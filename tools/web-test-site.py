@@ -1218,6 +1218,78 @@ CSS6D = """<!DOCTYPE html>
 </body></html>
 """
 
+CSS7A = """<!DOCTYPE html>
+<html><head><title>弹性甲页</title><style>
+#grow { display: flex; width: 900px; }
+#grow div { flex: 1; height: 50px; }
+#g1 { background-color: #aa0000; }
+#g2 { background-color: #00aa00; }
+#g3 { background-color: #0000aa; }
+#between { display: flex; width: 900px; justify-content: space-between; }
+#between div { width: 100px; height: 40px; background-color: #aa5500; }
+#rev { display: flex; flex-direction: row-reverse; width: 600px; }
+#rev div { width: 100px; height: 40px; background-color: #005555; }
+</style></head><body>
+<div id="grow"><div id="g1">甲一</div><div id="g2">甲二</div><div id="g3">甲三</div></div>
+<div id="between"><div>甲四</div><div>甲五</div><div>甲六</div></div>
+<div id="rev"><div>甲七</div><div>甲八</div><div>甲九</div></div>
+</body></html>
+"""
+
+CSS7B = """<!DOCTYPE html>
+<html><head><title>弹性乙页</title><style>
+#wrap { display: flex; flex-wrap: wrap; gap: 10px; width: 500px; align-items: center; }
+#wrap div { width: 200px; background-color: #336699; }
+#w1 { height: 40px; }
+#w2 { height: 60px; }
+#w3 { height: 40px; }
+#w4 { height: 40px; }
+#ac { display: flex; flex-wrap: wrap; gap: 10px; width: 500px; height: 200px; align-content: center; }
+#ac div { width: 200px; height: 40px; background-color: #996633; }
+</style></head><body>
+<div id="wrap"><div id="w1">乙一</div><div id="w2">乙二</div><div id="w3">乙三</div><div id="w4">乙四</div></div>
+<div id="ac"><div>乙五</div><div>乙六</div><div>乙七</div></div>
+</body></html>
+"""
+
+CSS7C = """<!DOCTYPE html>
+<html><head><title>弹性三页</title><style>
+#col { display: flex; flex-direction: column; width: 400px; height: 300px; align-items: center; }
+#col div { width: 100px; flex: 1; background-color: #663399; }
+#c2 { align-self: flex-end; }
+#ord { display: flex; width: 600px; }
+#ord div { width: 100px; height: 40px; background-color: #339966; }
+#o1 { order: 2; }
+#o2 { order: 1; }
+#o3 { order: 3; }
+</style></head><body>
+<div id="col"><div id="c1">三一</div><div id="c2">三二</div></div>
+<div id="ord"><div id="o1">三三</div><div id="o2">三四</div><div id="o3">三五</div></div>
+</body></html>
+"""
+
+CSS7D = """<!DOCTYPE html>
+<html><head><title>弹性四页</title><style>
+#shr { display: flex; width: 600px; }
+#shr div { flex: 0 1 300px; height: 40px; background-color: #996699; }
+#self { display: flex; width: 600px; height: 120px; }
+#s1 { width: 100px; height: 40px; align-self: flex-end; background-color: #aa0000; }
+#s2 { width: 100px; height: 40px; align-self: center; background-color: #00aa00; }
+#s3 { width: 100px; background-color: #0000aa; }
+#outer { display: flex; width: 600px; }
+#inner { display: flex; width: 300px; height: 60px; }
+#inner div { flex: 1; height: 60px; background-color: #cc6600; }
+#side { width: 100px; height: 60px; background-color: #006666; }
+#anon { display: flex; width: 400px; }
+#anon div { width: 100px; height: 40px; background-color: #666600; }
+</style></head><body>
+<div id="shr"><div>四一</div><div>四二</div><div>四三</div></div>
+<div id="self"><div id="s1">四四</div><div id="s2">四五</div><div id="s3">四六</div></div>
+<div id="outer"><div id="inner"><div>四七</div><div>四八</div></div><div id="side">四九</div></div>
+<div id="anon">甲乙<div>四十</div></div>
+</body></html>
+"""
+
 TBL1 = """<!DOCTYPE html>
 <html><head><title>表格甲页</title>
 <style>
@@ -1435,6 +1507,111 @@ DISP_HTML = """<!DOCTYPE html>
 </body></html>
 """
 
+CSS8 = """<!DOCTYPE html>
+<html><head><title>Media MQ</title>
+<style>
+.mq { background-color: #202020; color: #eeeeee; }
+@media (max-width: 1200px) { .t1 { background-color: #aa0000; } }
+@media (max-width: 900px) { .t2 { background-color: #00aa00; } }
+@media (min-width: 900px) { .t3 { background-color: #0000aa; } }
+@media (min-width: 1200px) { .t4 { background-color: #aaaa00; } }
+@media (orientation: portrait) { .t5 { background-color: #aa00aa; } }
+@media (orientation: landscape) { .t5 { background-color: #00aaaa; } }
+@media screen and (min-width: 700px) and (max-width: 1100px) { .t6 { background-color: #aa5500; } }
+@media not screen and (min-width: 700px) { .t6 { background-color: #0055aa; } }
+@media (min-width: 600px) {
+@media (max-width: 900px) { .t7 { background-color: #5500aa; } }
+@media (min-width: 950px) { .t7 { background-color: #55aa00; } }
+}
+@media (max-width: 500px), (min-height: 2000px) { .t8 { background-color: #005555; } }
+@media (prefers-color-scheme: dark) { .t9 { background-color: #ffffff; } }
+@media (min-resolution: 2dppx) { .t9 { background-color: #dddddd; } }
+</style>
+<link rel="stylesheet" media="(max-width: 900px)" href="css8-skip.css">
+<link rel="stylesheet" media="(min-width: 900px)" href="css8-hit.css">
+</head><body>
+<div class="mq t1">MQ1</div>
+<div class="mq t2">MQ2</div>
+<div class="mq t3">MQ3</div>
+<div class="mq t4">MQ4</div>
+<div class="mq t5">MQ5</div>
+<div class="mq t6">MQ6</div>
+<div class="mq t7">MQ7</div>
+<div class="mq t8">MQ8</div>
+<div class="mq t9">MQ9</div>
+<div class="mq t10">MQ10</div>
+</body></html>
+"""
+
+CSS8_HIT_CSS = """.t10 { background-color: #aa2222; }
+"""
+
+CSS8_SKIP_CSS = """.t10 { background-color: #22aa22; }
+.t1 { background-color: #22aa22; }
+"""
+
+CSS9A = """<!DOCTYPE html>
+<html><head><title>甲页</title><style>
+#fr3 { display: grid; grid-template-columns: 1fr 1fr 1fr; width: 900px; }
+#fr3 div { height: 50px; }
+#a1 { background-color: #aa0000; }
+#a2 { background-color: #00aa00; }
+#a3 { background-color: #0000aa; }
+#rep { display: grid; grid-template-columns: repeat(2, 100px 1fr); gap: 10px 20px; width: 700px; }
+#rep div { height: 40px; background-color: #aa5500; }
+</style></head><body>
+<div id="fr3"><div id="a1">甲一</div><div id="a2">甲二</div><div id="a3">甲三</div></div>
+<div id="rep"><div>甲四</div><div>甲五</div><div>甲六</div><div>甲七</div></div>
+</body></html>
+"""
+
+CSS9B = """<!DOCTYPE html>
+<html><head><title>乙页</title><style>
+#sp { display: grid; grid-template-columns: 200px 200px 200px; gap: 10px; width: 620px; }
+#sp div { background-color: #336699; }
+#s1 { grid-column: 1 / span 2; height: 40px; }
+#s2 { height: 60px; }
+#s3 { height: 30px; }
+#s4 { height: 50px; }
+#rsp { display: grid; grid-template-columns: 150px 150px; grid-template-rows: 60px 60px; gap: 10px; width: 310px; }
+#rsp div { background-color: #996699; }
+#t1 { grid-row: 1 / span 2; }
+</style></head><body>
+<div id="sp"><div id="s1">乙一</div><div id="s2">乙二</div><div id="s3">乙三</div><div id="s4">乙四</div></div>
+<div id="rsp"><div id="t1">乙五</div><div id="t2">乙六</div><div id="t3">乙七</div></div>
+</body></html>
+"""
+
+CSS9C = """<!DOCTYPE html>
+<html><head><title>三页</title><style>
+#mix { display: grid; grid-template-columns: 25% 1fr 100px; grid-template-rows: 200px; width: 800px; height: 200px; justify-items: center; align-items: center; }
+#mix div { background-color: #663399; }
+#m1 { width: 100px; height: 40px; }
+#m2 { width: 120px; height: 60px; }
+#m3 { height: 50px; }
+#nest { display: grid; grid-template-columns: 300px 1fr; width: 700px; }
+#nest .cell { background-color: #996633; }
+#n2 { height: 40px; }
+</style></head><body>
+<div id="mix"><div id="m1">三一</div><div id="m2">三二</div><div id="m3">三三</div></div>
+<div id="nest"><div class="cell" id="n1">三四<br>三五</div><div class="cell" id="n2">三六</div></div>
+</body></html>
+"""
+
+CSS9D = """<!DOCTYPE html>
+<html><head><title>四页</title><style>
+#rows { display: grid; grid-template-columns: auto auto; grid-template-rows: 80px 1fr; height: 300px; width: 600px; gap: 10px; }
+#rows div { background-color: #339966; }
+#r3 { height: 50px; }
+#r4 { height: 50px; }
+#mm { display: grid; grid-template-columns: minmax(120px, 1fr) 2fr; width: 600px; }
+#mm div { height: 44px; background-color: #666600; }
+</style></head><body>
+<div id="rows"><div id="r1">四一四一</div><div id="r2">四二</div><div id="r3">四三</div><div id="r4">四四</div></div>
+<div id="mm"><div>四五</div><div>四六</div></div>
+</body></html>
+"""
+
 ROUTES = {
     "/": (200, INDEX),
     "/index.html": (200, INDEX),
@@ -1470,6 +1647,17 @@ ROUTES = {
     "/css6b.html": (200, CSS6B),
     "/css6c.html": (200, CSS6C),
     "/css6d.html": (200, CSS6D),
+    "/css7a.html": (200, CSS7A),
+    "/css7b.html": (200, CSS7B),
+    "/css7c.html": (200, CSS7C),
+    "/css7d.html": (200, CSS7D),
+    "/css8.html": (200, CSS8),
+    "/css8-hit.css": (200, CSS8_HIT_CSS),
+    "/css8-skip.css": (200, CSS8_SKIP_CSS),
+    "/css9a.html": (200, CSS9A),
+    "/css9b.html": (200, CSS9B),
+    "/css9c.html": (200, CSS9C),
+    "/css9d.html": (200, CSS9D),
     "/tbl1.html": (200, TBL1),
     "/tbl2.html": (200, TBL2),
     "/tbl3.html": (200, TBL3),

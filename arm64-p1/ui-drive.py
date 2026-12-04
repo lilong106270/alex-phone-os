@@ -14163,6 +14163,16 @@ def main_css3():
             raise RuntimeError("css3a css line wrong "
                                "(rules/extlink/imports)")
         steps.append("css3a css rules=2 extlink=1 imports=1")
+        # CSS-S8: the sheet's two @media blocks now go
+        # through real evaluation - screen hits, print
+        # misses - and the tallies ride the css line
+        mm = _re.search(r"UI WEB css rules=2 extlink=1 "
+                        r"imports=1 mqhit=1 mqmiss=1", chunk)
+        if not mm:
+            raise RuntimeError("css3a mq tallies wrong "
+                               "(want mqhit=1 mqmiss=1)")
+        steps.append("css3a mqhit=1 mqmiss=1 (CSS-S8 "
+                     "evaluation)")
         bx = boxes(chunk)
         expect("css3a panel box", bx.get(0), (40, 130, 928, 86))
         ppm = shot("parallel-css3-panel")
@@ -16335,7 +16345,1166 @@ def main_table():
     return rc
 
 
+def main_css7():
+    """CSS-S7: flex layout (subset) - display:flex,
+    direction/wrap/gap, grow/shrink/basis, justify and
+    align resolution, order, column direction.
+
+    Every leg asserts the UI FLEX / UI FLEXITEM marker
+    geometry against hand-computed values (first
+    container content top = 106, as in CSS-S6: the
+    scale-2 title line is 90 tall and the block chain
+    gap is 16; sibling containers follow by height+16):
+    Leg A (css7a.html): flex:1 thirds of 900 (300
+    each), space-between 100px items at 0/400/800,
+    row-reverse mirroring to 500/400/300.
+    Leg B (css7b.html): wrap at 500px with gap 10 -
+    two 200px items per row, align-items:center drops
+    the 40px item by 10 in the 60px row, second row at
+    +70, container height 110; then align-content:
+    center in a 200px wrap container (rows at +55).
+    Leg C (css7c.html): column - two flex:1 items
+    split 300 into 150+150, align-items:center puts
+    the 100px items at x=150, align-self:flex-end at
+    x=300; then order 2/1/3 lays out as 1/2/3.
+    Leg D (css7d.html): shrink - three 300px bases in
+    600 compress to 200 each; align-self in a 120px
+    row (flex-end +80, center +40, stretch = 120);
+    a nested flex container is itself an item (its
+    children split its 300 into 150+150); an anonymous
+    text item takes its measured width (two CJK
+    glyphs at 38px advance = 76).
+    Leg E (openbsd.org): the CSS-S4 real-page leg -
+    rules >= 40, nav background and callout red
+    unchanged (flex must not disturb block pages).
+    Evidence: logs/parallel-css7-serial.log,
+    results/parallel-css7-{row,wrap,col,mix}.png.
+    """
+    import re as _re
+    tag = "parallel-css7"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            time.sleep(0.2)
+        return False
+
+    def open_url(url):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        return off
+
+    def flexes(chunk):
+        out = []
+        for line in chunk.splitlines():
+            mm = _re.match(r"UI FLEX dir=(\d+) items=(\d+) "
+                           r"rows=(\d+)", line)
+            if mm:
+                out.append(tuple(int(mm.group(k))
+                                 for k in (1, 2, 3)))
+        return out
+
+    def flexitems(chunk):
+        out = []
+        for line in chunk.splitlines():
+            mm = _re.match(r"UI FLEXITEM i=(\d+) x=(-?\d+) "
+                           r"y=(-?\d+) w=(\d+) h=(\d+)",
+                           line)
+            if mm:
+                out.append(tuple(int(mm.group(k))
+                                 for k in (1, 2, 3, 4, 5)))
+        return out
+
+    def expect(what, got, want):
+        if got != want:
+            raise RuntimeError(f"{what}: got {got}, "
+                               f"want {want}")
+        steps.append(f"{what} = {want}")
+
+    def px(ppm, x, y, want, what, tol=14):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if any(abs(got[k] - want[k]) > tol for k in range(3)):
+            raise RuntimeError(f"pixel {what} at ({x},{y}): "
+                               f"got {got}, want {want}")
+        steps.append(f"pixel {what} = {got}")
+
+    def count_color(ppm, box, rgb):
+        from PIL import Image
+        img = Image.open(ppm).convert("RGB")
+        crop = img.crop(box)
+        n = 0
+        for cnt, col in crop.getcolors(1 << 24) or []:
+            if col == rgb:
+                n += cnt
+        return n
+
+    def shot(name):
+        ppm = f"/tmp/{name}.ppm"
+        time.sleep(0.8)
+        qmp.screendump(ppm)
+        time.sleep(0.3)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser open")
+
+        # ---------- leg A: grow / between / reverse ----
+        off = open_url("127.0.0.1:8130/css7a.html")
+        if not wait_marker(off, "UI WEB textend", 60):
+            raise RuntimeError("css7a never finished loading")
+        chunk = log_from(off)
+        expect("css7a FLEX markers", flexes(chunk),
+               [(0, 3, 1), (0, 3, 1), (1, 3, 1)])
+        expect("css7a FLEXITEM geometry", flexitems(chunk),
+               [(0, 0, 106, 300, 50), (1, 300, 106, 300, 50),
+                (2, 600, 106, 300, 50),
+                (0, 0, 172, 100, 40), (1, 400, 172, 100, 40),
+                (2, 800, 172, 100, 40),
+                (0, 500, 228, 100, 40), (1, 400, 228, 100, 40),
+                (2, 300, 228, 100, 40)])
+        ppm = shot("parallel-css7-row")
+        px(ppm, 46, 368 + 116, (0xAA, 0, 0), "grow item 1")
+        px(ppm, 346, 368 + 116, (0, 0xAA, 0), "grow item 2")
+        px(ppm, 646, 368 + 116, (0, 0, 0xAA), "grow item 3")
+        px(ppm, 446, 368 + 182, (0xAA, 0x55, 0),
+           "space-between middle item")
+        steps.append("css7a row leg PASS")
+
+        # ---------- leg B: wrap + gap + align ----------
+        off = open_url("127.0.0.1:8130/css7b.html")
+        if not wait_marker(off, "UI WEB textend", 60):
+            raise RuntimeError("css7b never finished loading")
+        chunk = log_from(off)
+        expect("css7b FLEX markers", flexes(chunk),
+               [(0, 4, 2), (0, 3, 2)])
+        expect("css7b FLEXITEM geometry", flexitems(chunk),
+               [(0, 0, 116, 200, 40), (1, 210, 106, 200, 60),
+                (2, 0, 176, 200, 40), (3, 210, 176, 200, 40),
+                (0, 0, 287, 200, 40), (1, 210, 287, 200, 40),
+                (2, 0, 337, 200, 40)])
+        ppm = shot("parallel-css7-wrap")
+        px(ppm, 246, 368 + 116, (0x33, 0x66, 0x99),
+           "wrap row1 tall item")
+        px(ppm, 46, 368 + 186, (0x33, 0x66, 0x99),
+           "wrap row2 item")
+        px(ppm, 46, 368 + 297, (0x99, 0x66, 0x33),
+           "align-content centered row")
+        steps.append("css7b wrap leg PASS")
+
+        # ---------- leg C: column + order --------------
+        off = open_url("127.0.0.1:8130/css7c.html")
+        if not wait_marker(off, "UI WEB textend", 60):
+            raise RuntimeError("css7c never finished loading")
+        chunk = log_from(off)
+        expect("css7c FLEX markers", flexes(chunk),
+               [(2, 2, 1), (0, 3, 1)])
+        expect("css7c FLEXITEM geometry", flexitems(chunk),
+               [(0, 150, 106, 100, 150),
+                (1, 300, 256, 100, 150),
+                (0, 100, 422, 100, 40), (1, 0, 422, 100, 40),
+                (2, 200, 422, 100, 40)])
+        ppm = shot("parallel-css7-col")
+        px(ppm, 196, 368 + 116, (0x66, 0x33, 0x99),
+           "column item 1 (centered)")
+        px(ppm, 346, 368 + 266, (0x66, 0x33, 0x99),
+           "column item 2 (align-self end)")
+        px(ppm, 46, 368 + 432, (0x33, 0x99, 0x66),
+           "order-first item at x=0")
+        steps.append("css7c column leg PASS")
+
+        # ---------- leg D: shrink/self/nested/anon -----
+        off = open_url("127.0.0.1:8130/css7d.html")
+        if not wait_marker(off, "UI WEB textend", 60):
+            raise RuntimeError("css7d never finished loading")
+        chunk = log_from(off)
+        expect("css7d FLEX markers", flexes(chunk),
+               [(0, 3, 1), (0, 3, 1), (0, 2, 1), (0, 2, 1),
+                (0, 2, 1)])
+        expect("css7d FLEXITEM geometry", flexitems(chunk),
+               [(0, 0, 106, 200, 40), (1, 200, 106, 200, 40),
+                (2, 400, 106, 200, 40),
+                (0, 0, 242, 100, 40), (1, 100, 202, 100, 40),
+                (2, 200, 162, 100, 120),
+                (0, 0, 298, 150, 60), (1, 150, 298, 150, 60),
+                (0, 0, 298, 300, 60), (1, 300, 298, 100, 60),
+                (0, 0, 374, 76, 54), (1, 76, 374, 100, 40)])
+        ppm = shot("parallel-css7-mix")
+        px(ppm, 46, 368 + 252, (0xAA, 0, 0),
+           "align-self flex-end item")
+        px(ppm, 246, 368 + 172, (0, 0, 0xAA),
+           "align-self stretch item")
+        px(ppm, 186, 368 + 308, (0xCC, 0x66, 0),
+           "nested flex second child")
+        steps.append("css7d mixed leg PASS")
+
+        # ---------- leg E: real page, openbsd.org ------
+        off = open_url("https://www.openbsd.org/")
+        if not wait_marker(off, "UI WEB extcss url=https://"
+                                 "www.openbsd.org/openbsd.css",
+                           150):
+            raise RuntimeError("openbsd extcss marker never "
+                               "appeared")
+        if not wait_marker(off, "UI WEB textend", 150):
+            raise RuntimeError("openbsd never finished "
+                               "loading")
+        chunk = log_from(off)
+        mm = _re.search(r"UI WEB extcss url=https://www\."
+                        r"openbsd\.org/openbsd\.css "
+                        r"status=200 bytes=(\d+) rules=(\d+)",
+                        chunk)
+        if not mm:
+            raise RuntimeError("openbsd extcss marker wrong: "
+                               + chunk[-2000:])
+        nbytes, nrules = int(mm.group(1)), int(mm.group(2))
+        if nrules < 40:
+            raise RuntimeError(f"openbsd rules {nrules} < 40")
+        steps.append(f"openbsd extcss bytes={nbytes} "
+                     f"rules={nrules}")
+        if "remote holes" not in chunk:
+            raise RuntimeError("openbsd callout text absent")
+        ppm = shot("parallel-css7-openbsd")
+        n = count_color(ppm, (36, 368, 1044, 2390),
+                        (107, 189, 214))
+        if n < 5000:
+            raise RuntimeError(f"openbsd nav bg pixels "
+                               f"{n} < 5000")
+        steps.append(f"openbsd nav bg #6bbdd6 pixels = {n}")
+        n = count_color(ppm, (36, 368, 1044, 2390),
+                        (0xE0, 0, 0))
+        if n < 100:
+            for _ in range(3):
+                qmp.drag(540, 1800, 540, 700, steps=8)
+                time.sleep(0.4)
+            ppm = shot("parallel-css7-openbsd")
+            n = count_color(ppm, (36, 368, 1044, 2390),
+                            (0xE0, 0, 0))
+        if n < 100:
+            raise RuntimeError(f"openbsd #callout red "
+                               f"pixels {n} < 100")
+        steps.append(f"openbsd #callout #e00000 pixels = {n}")
+        steps.append("css7 real-page leg PASS")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(")", 1)[1].split()[0]
+                    if comm.startswith("qemu-system") and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes {left}")
+    print("UI DRIVE CSS7 " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_flexprobe():
+    """CSS-S7 real-page probe: load www.wikipedia.org
+    (the portal page carries display:flex in its inline
+    stylesheet) and report the UI FLEX markers the
+    guest emits for it - the flex hit evidence on a
+    real page. PASS = the page finished loading and at
+    least one flex container resolved with items."""
+    import re as _re
+    tag = "parallel-flexprobe"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    for p in (proxylog,):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            time.sleep(0.2)
+        return False
+
+    def open_url(url):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        return off
+
+    def shot(name):
+        ppm = f"/tmp/{name}.ppm"
+        time.sleep(0.8)
+        qmp.screendump(ppm)
+        time.sleep(0.3)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy]
+        deadline = time.time() + 15
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", 8126),
+                                         timeout=2).close()
+                break
+            except OSError:
+                if time.time() > deadline:
+                    raise RuntimeError("web proxy did not "
+                                       "come up")
+                time.sleep(0.3)
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        target = sys.argv[2] if len(sys.argv) > 2 else \
+            "https://www.wikipedia.org/"
+        off = open_url(target)
+        if not wait_marker(off, "UI WEB textend", 180):
+            raise RuntimeError("wikipedia portal never "
+                               "finished loading")
+        chunk = log_from(off)
+        flexes = _re.findall(r"UI FLEX dir=(\d+) items=(\d+) "
+                             r"rows=(\d+)", chunk)
+        items = _re.findall(r"UI FLEXITEM i=\d+ x=-?\d+ "
+                            r"y=-?\d+ w=\d+ h=\d+", chunk)
+        steps.append(f"wikipedia portal: {len(flexes)} flex "
+                     f"containers, {len(items)} item "
+                     f"geometries")
+        for f in flexes[:12]:
+            steps.append(f"container dir={f[0]} "
+                         f"items={f[1]} rows={f[2]}")
+        if not flexes:
+            raise RuntimeError("no flex containers resolved "
+                               "on the portal page")
+        shot("parallel-css7-wiki")
+        steps.append("flexprobe leg PASS")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+    print("UI DRIVE FLEXPROBE " + ("PASS" if rc == 0
+                                   else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_css8():
+    """CSS-S8: media query evaluation.
+
+    The layout viewport is 1008x2032 CSS px (portrait,
+    DPR 1, no scaling). Leg 1 (css8.html) brackets the
+    viewport from both sides: (max-width:1200px) hits,
+    (max-width:900px) misses, (min-width:900px) hits,
+    (min-width:1200px) misses; (orientation:portrait)
+    hits and the later landscape rule must not leak;
+    an and-chain hits while the matching "not" query
+    misses; a nested @media pair resolves through the
+    outer query; a comma list hits on its min-height
+    alternative; unknown features (prefers-color-scheme,
+    min-resolution) never apply. Two <link media>
+    sheets ride the same evaluator: (max-width:900px)
+    is skipped at registration, (min-width:900px) is
+    fetched and wins .t10. Expected tallies on the final
+    parse: rules=8 (base .mq + 6 media rules + the hit
+    sheet), extlink=2, mqhit=7, mqmiss=7. The ten bands
+    are plain one-line divs: tops 106 + 70*k, h=54.
+    Leg 2 (www.wikipedia.org portal): the footer's
+    display:flex lives in @media screen and
+    (max-width:768px) - at 1008 wide it must NOT fire,
+    so the whole load must emit zero UI FLEX markers,
+    while the css line shows both mq hits (e.g.
+    (min-width:720px)) and misses.
+    Leg 3 (openbsd.org): zero regression - the sheet's
+    pure-condition blocks still skip, rules >= 40, the
+    nav background and #callout red unchanged.
+    Evidence: logs/parallel-css8-serial.log,
+    results/parallel-css8-{media,wiki,openbsd}.png.
+    """
+    import re as _re
+    tag = "parallel-css8"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            time.sleep(0.2)
+        return False
+
+    def open_url(url):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        return off
+
+    def px(ppm, x, y, want, what, tol=14):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if any(abs(got[k] - want[k]) > tol for k in range(3)):
+            raise RuntimeError(f"pixel {what} at ({x},{y}): "
+                               f"got {got}, want {want}")
+        steps.append(f"pixel {what} = {got}")
+
+    def count_color(ppm, box, rgb):
+        from PIL import Image
+        img = Image.open(ppm).convert("RGB")
+        crop = img.crop(box)
+        n = 0
+        for cnt, col in crop.getcolors(1 << 24) or []:
+            if col == rgb:
+                n += cnt
+        return n
+
+    def shot(name):
+        ppm = f"/tmp/{name}.ppm"
+        time.sleep(0.8)
+        qmp.screendump(ppm)
+        time.sleep(0.3)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser open")
+
+        # ---------- leg 1: controlled media page --------
+        off = open_url("127.0.0.1:8130/css8.html")
+        if not wait_marker(off, "UI WEB textend", 60):
+            raise RuntimeError("css8 never finished loading")
+        chunk = log_from(off)
+        if "css8-skip.css status=skip" not in chunk:
+            raise RuntimeError("css8 skip-media sheet was not "
+                               "skipped: " + chunk[-1500:])
+        steps.append("link media (max-width:900px) skipped")
+        mm = _re.search(r"css8-hit\.css status=200 "
+                        r"bytes=(\d+) rules=1", chunk)
+        if not mm:
+            raise RuntimeError("css8 hit-media sheet marker "
+                               "wrong: " + chunk[-1500:])
+        steps.append("link media (min-width:900px) fetched, "
+                     "rules=1")
+        mm = _re.search(r"UI WEB css rules=8 extlink=2 "
+                        r"imports=0 mqhit=7 mqmiss=7", chunk)
+        if not mm:
+            raise RuntimeError("css8 css line wrong (want "
+                               "rules=8 mqhit=7 mqmiss=7): "
+                               + chunk[-1500:])
+        steps.append("css8 css rules=8 mqhit=7 mqmiss=7")
+        ppm = shot("parallel-css8-media")
+        bands = [
+            ((0xAA, 0, 0), "max-width:1200 hit"),
+            ((0x20, 0x20, 0x20), "max-width:900 miss"),
+            ((0, 0, 0xAA), "min-width:900 hit"),
+            ((0x20, 0x20, 0x20), "min-width:1200 miss"),
+            ((0xAA, 0, 0xAA), "orientation portrait hit"),
+            ((0xAA, 0x55, 0), "and-chain hit / not miss"),
+            ((0x55, 0xAA, 0), "nested min-width:950 hit"),
+            ((0, 0x55, 0x55), "comma min-height hit"),
+            ((0x20, 0x20, 0x20), "unknown features miss"),
+            ((0xAA, 0x22, 0x22), "link media hit sheet"),
+        ]
+        for k, (rgb, what) in enumerate(bands):
+            top = 106 + 70 * k
+            px(ppm, 1000, 368 + top + 27, rgb, f"band{k+1} "
+               f"{what}")
+        for bad, nm in (((0, 0xAA, 0), "max-width:900 green"),
+                        ((0xAA, 0xAA, 0), "min-width:1200 "
+                                          "yellow"),
+                        ((0, 0xAA, 0xAA), "landscape teal"),
+                        ((0xFF, 0xFF, 0xFF), "dark-scheme "
+                                             "white"),
+                        ((0x22, 0xAA, 0x22), "skip-sheet "
+                                             "green")):
+            n = count_color(ppm, (36, 368, 1044, 1200), bad)
+            if n != 0:
+                raise RuntimeError(f"css8 leaked color {nm} "
+                                   f"x{n}")
+        steps.append("css8 no leaked miss-colors")
+        steps.append("css8 controlled leg PASS")
+
+        # ---------- leg 2: wikipedia portal -------------
+        off = open_url("https://www.wikipedia.org/")
+        if not wait_marker(off, "UI WEB textend", 180):
+            raise RuntimeError("wikipedia portal never "
+                               "finished loading")
+        chunk = log_from(off)
+        flexes = _re.findall(r"UI FLEX dir=\d+ items=\d+ "
+                             r"rows=\d+", chunk)
+        if flexes:
+            raise RuntimeError(f"wikipedia portal: "
+                               f"{len(flexes)} flex containers "
+                               f"- the max-width:768px footer "
+                               f"block must not fire at 1008")
+        steps.append("wikipedia portal: 0 flex containers "
+                     "(max-width:768px correctly missed)")
+        mm = _re.search(r"UI WEB css rules=(\d+) extlink="
+                        r"\d+ imports=\d+ mqhit=(\d+) "
+                        r"mqmiss=(\d+)", chunk)
+        if not mm:
+            raise RuntimeError("wikipedia css line missing "
+                               "mq tallies")
+        mqhit, mqmiss = int(mm.group(2)), int(mm.group(3))
+        if mqhit < 1 or mqmiss < 1:
+            raise RuntimeError(f"wikipedia mq tallies "
+                               f"hit={mqhit} miss={mqmiss}, "
+                               f"want both >= 1")
+        steps.append(f"wikipedia mqhit={mqhit} "
+                     f"mqmiss={mqmiss}")
+        shot("parallel-css8-wiki")
+        steps.append("css8 wikipedia leg PASS")
+
+        # ---------- leg 3: openbsd zero regression ------
+        off = open_url("https://www.openbsd.org/")
+        if not wait_marker(off, "UI WEB extcss url=https://"
+                                 "www.openbsd.org/openbsd.css",
+                           150):
+            raise RuntimeError("openbsd extcss marker never "
+                               "appeared")
+        if not wait_marker(off, "UI WEB textend", 150):
+            raise RuntimeError("openbsd never finished "
+                               "loading")
+        chunk = log_from(off)
+        mm = _re.search(r"UI WEB extcss url=https://www\."
+                        r"openbsd\.org/openbsd\.css "
+                        r"status=200 bytes=(\d+) rules=(\d+)",
+                        chunk)
+        if not mm:
+            raise RuntimeError("openbsd extcss marker wrong: "
+                               + chunk[-2000:])
+        nbytes, nrules = int(mm.group(1)), int(mm.group(2))
+        if nrules < 40:
+            raise RuntimeError(f"openbsd rules {nrules} < 40 "
+                               f"(want 47: pure-condition "
+                               f"blocks still skipped)")
+        steps.append(f"openbsd extcss bytes={nbytes} "
+                     f"rules={nrules}")
+        if "remote holes" not in chunk:
+            raise RuntimeError("openbsd callout text absent")
+        ppm = shot("parallel-css8-openbsd")
+        n = count_color(ppm, (36, 368, 1044, 2390),
+                        (107, 189, 214))
+        if n < 5000:
+            raise RuntimeError(f"openbsd nav bg pixels "
+                               f"{n} < 5000")
+        steps.append(f"openbsd nav bg #6bbdd6 pixels = {n}")
+        n = count_color(ppm, (36, 368, 1044, 2390),
+                        (0xE0, 0, 0))
+        if n < 100:
+            for _ in range(3):
+                qmp.drag(540, 1800, 540, 700, steps=8)
+                time.sleep(0.4)
+            ppm = shot("parallel-css8-openbsd")
+            n = count_color(ppm, (36, 368, 1044, 2390),
+                            (0xE0, 0, 0))
+        if n < 100:
+            raise RuntimeError(f"openbsd #callout red "
+                               f"pixels {n} < 100")
+        steps.append(f"openbsd #callout #e00000 pixels = {n}")
+        steps.append("css8 openbsd leg PASS")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(")", 1)[1].split()[0]
+                    if comm.startswith("qemu-system") and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes {left}")
+    print("UI DRIVE CSS8 " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_css9():
+    """CSS-S9: grid layout (subset) - display:grid,
+    template columns/rows (px / % / fr / auto /
+    repeat / minmax), gap, explicit placement
+    (line numbers and spans on both axes), the
+    auto-flow cursor, justify-items / align-items.
+
+    Every leg asserts the UI GRID / UI GRIDITEM marker
+    geometry against hand-computed values (first
+    container content top = 106, as in CSS-S6/S7: the
+    scale-2 title line is 90 tall and the block chain
+    gap is 16; sibling containers follow by
+    height+16; a scale-1 text line is 54 tall; a CJK
+    glyph advances 38):
+    Leg A (css9a.html): three 1fr columns in 900 split
+    300/300/300 (min-content floors 76 are below the
+    equal shares); repeat(2, 100px 1fr) with column
+    gap 20 in 700 - fixed 200 + gaps 60 leave 440, fr
+    floors 76+76, shares 144+144, tracks
+    100/220/100/220 at x 0/120/360/480.
+    Leg B (css9b.html): 3x200px + gap 10 in 620 - an
+    item with grid-column: 1 / span 2 takes 410 in
+    row 0, the auto cursor puts the next item at
+    (0,2) and wraps two more into row 1 (row heights
+    60 from the tallest item, then 50); a second
+    container with 60px template rows has a
+    grid-row: 1 / span 2 item stretched over
+    60+10+60 = 130.
+    Leg C (css9c.html): 25% + 1fr + 100px in 800
+    (200/500/100), justify-items/align-items center
+    in a 200px template row - explicit-width items
+    center in their areas, an auto-width item takes
+    its fit-content 76; a nested-content item (two
+    text lines = 108) sizes its row next to a 40px
+    item.
+    Leg D (css9d.html): auto columns sized by the
+    widest item (152/76), template rows 80px + 1fr
+    in a 300px container (fr row = 210 after the
+    80px row and the 10 gap, floored at its 50
+    content); minmax(120px, 1fr) 2fr in 600 - floors
+    120/76, extra 404 split 134/270, tracks 254/346.
+    Leg E (openbsd.org): the CSS-S4/S8 real-page leg -
+    rules >= 40, nav background and callout red
+    unchanged (grid must not disturb block pages);
+    any UI GRID markers are recorded as evidence.
+    Leg F (go.dev): a grid probe - the UI GRID count
+    is recorded either way (real-page hit evidence,
+    or an honest zero).
+    Evidence: logs/parallel-css9-serial.log,
+    results/parallel-css9-{fr,span,mix,rows,openbsd}.png.
+    """
+    import re as _re
+    tag = "parallel-css9"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            time.sleep(0.2)
+        return False
+
+    def open_url(url):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        return off
+
+    def grids(chunk):
+        out = []
+        for line in chunk.splitlines():
+            mm = _re.match(r"UI GRID cols=(\d+) rows=(\d+) "
+                           r"items=(\d+)", line)
+            if mm:
+                out.append(tuple(int(mm.group(k))
+                                 for k in (1, 2, 3)))
+        return out
+
+    def griditems(chunk):
+        out = []
+        for line in chunk.splitlines():
+            mm = _re.match(r"UI GRIDITEM i=(\d+) x=(-?\d+) "
+                           r"y=(-?\d+) w=(\d+) h=(\d+)",
+                           line)
+            if mm:
+                out.append(tuple(int(mm.group(k))
+                                 for k in (1, 2, 3, 4, 5)))
+        return out
+
+    def expect(what, got, want):
+        if got != want:
+            raise RuntimeError(f"{what}: got {got}, "
+                               f"want {want}")
+        steps.append(f"{what} = {want}")
+
+    def px(ppm, x, y, want, what, tol=14):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if any(abs(got[k] - want[k]) > tol for k in range(3)):
+            raise RuntimeError(f"pixel {what} at ({x},{y}): "
+                               f"got {got}, want {want}")
+        steps.append(f"pixel {what} = {got}")
+
+    def count_color(ppm, box, rgb):
+        from PIL import Image
+        img = Image.open(ppm).convert("RGB")
+        crop = img.crop(box)
+        n = 0
+        for cnt, col in crop.getcolors(1 << 24) or []:
+            if col == rgb:
+                n += cnt
+        return n
+
+    def shot(name):
+        ppm = f"/tmp/{name}.ppm"
+        time.sleep(0.8)
+        qmp.screendump(ppm)
+        time.sleep(0.3)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser open")
+
+        # ---------- leg A: fr thirds + repeat ---------
+        off = open_url("127.0.0.1:8130/css9a.html")
+        if not wait_marker(off, "UI WEB textend", 60):
+            raise RuntimeError("css9a never finished loading")
+        chunk = log_from(off)
+        expect("css9a GRID markers", grids(chunk),
+               [(3, 1, 3), (4, 1, 4)])
+        expect("css9a GRIDITEM geometry", griditems(chunk),
+               [(0, 0, 106, 300, 50),
+                (1, 300, 106, 300, 50),
+                (2, 600, 106, 300, 50),
+                (0, 0, 172, 100, 40),
+                (1, 120, 172, 220, 40),
+                (2, 360, 172, 100, 40),
+                (3, 480, 172, 220, 40)])
+        ppm = shot("parallel-css9-fr")
+        px(ppm, 36 + 150, 368 + 106 + 25, (170, 0, 0),
+           "fr3 item1 red")
+        px(ppm, 36 + 450, 368 + 106 + 25, (0, 170, 0),
+           "fr3 item2 green")
+        px(ppm, 36 + 750, 368 + 106 + 25, (0, 0, 170),
+           "fr3 item3 blue")
+        px(ppm, 36 + 230, 368 + 172 + 20, (170, 85, 0),
+           "repeat fr track orange")
+        steps.append("css9a fr/repeat leg PASS")
+
+        # ---------- leg B: spans + auto flow ----------
+        off = open_url("127.0.0.1:8130/css9b.html")
+        if not wait_marker(off, "UI WEB textend", 60):
+            raise RuntimeError("css9b never finished loading")
+        chunk = log_from(off)
+        expect("css9b GRID markers", grids(chunk),
+               [(3, 2, 4), (2, 2, 3)])
+        expect("css9b GRIDITEM geometry", griditems(chunk),
+               [(0, 0, 106, 410, 40),
+                (1, 420, 106, 200, 60),
+                (2, 0, 176, 200, 30),
+                (3, 210, 176, 200, 50),
+                (0, 0, 242, 150, 130),
+                (1, 160, 242, 150, 60),
+                (2, 160, 312, 150, 60)])
+        ppm = shot("parallel-css9-span")
+        px(ppm, 36 + 200, 368 + 106 + 20, (51, 102, 153),
+           "span2 item bg")
+        px(ppm, 36 + 310, 368 + 176 + 25, (51, 102, 153),
+           "row2 item bg")
+        px(ppm, 36 + 75, 368 + 242 + 65, (153, 102, 153),
+           "rowspan item bg")
+        steps.append("css9b span/flow leg PASS")
+
+        # ---------- leg C: % + fr + align -------------
+        off = open_url("127.0.0.1:8130/css9c.html")
+        if not wait_marker(off, "UI WEB textend", 60):
+            raise RuntimeError("css9c never finished loading")
+        chunk = log_from(off)
+        expect("css9c GRID markers", grids(chunk),
+               [(3, 1, 3), (2, 1, 2)])
+        expect("css9c GRIDITEM geometry", griditems(chunk),
+               [(0, 50, 186, 100, 40),
+                (1, 390, 176, 120, 60),
+                (2, 712, 181, 76, 50),
+                (0, 0, 322, 300, 108),
+                (1, 300, 322, 400, 40)])
+        ppm = shot("parallel-css9-mix")
+        px(ppm, 36 + 450, 368 + 176 + 30, (102, 51, 153),
+           "centered fr item bg")
+        px(ppm, 36 + 750, 368 + 181 + 25, (102, 51, 153),
+           "fit-content item bg")
+        px(ppm, 36 + 200, 368 + 322 + 81, (153, 102, 51),
+           "nested two-line item bg")
+        px(ppm, 36 + 500, 368 + 322 + 20, (153, 102, 51),
+           "second row item bg")
+        steps.append("css9c mix/align leg PASS")
+
+        # ---------- leg D: rows + minmax -------------
+        off = open_url("127.0.0.1:8130/css9d.html")
+        if not wait_marker(off, "UI WEB textend", 60):
+            raise RuntimeError("css9d never finished loading")
+        chunk = log_from(off)
+        expect("css9d GRID markers", grids(chunk),
+               [(2, 2, 4), (2, 1, 2)])
+        expect("css9d GRIDITEM geometry", griditems(chunk),
+               [(0, 0, 106, 152, 80),
+                (1, 162, 106, 76, 80),
+                (2, 0, 196, 152, 50),
+                (3, 162, 196, 76, 50),
+                (0, 0, 422, 254, 44),
+                (1, 254, 422, 346, 44)])
+        ppm = shot("parallel-css9-rows")
+        px(ppm, 36 + 76, 368 + 106 + 40, (51, 153, 102),
+           "stretched row0 item bg")
+        px(ppm, 36 + 200, 368 + 196 + 25, (51, 153, 102),
+           "fr row item bg")
+        px(ppm, 36 + 127, 368 + 422 + 22, (102, 102, 0),
+           "minmax fr item bg")
+        steps.append("css9d rows/minmax leg PASS")
+
+        # ---------- leg E: openbsd zero regression ----
+        off = open_url("https://www.openbsd.org/")
+        if not wait_marker(off, "UI WEB extcss url=https://"
+                                 "www.openbsd.org/openbsd.css",
+                           150):
+            raise RuntimeError("openbsd extcss marker never "
+                               "appeared")
+        if not wait_marker(off, "UI WEB textend", 150):
+            raise RuntimeError("openbsd never finished "
+                               "loading")
+        chunk = log_from(off)
+        mm = _re.search(r"UI WEB extcss url=https://www\."
+                        r"openbsd\.org/openbsd\.css "
+                        r"status=200 bytes=(\d+) rules=(\d+)",
+                        chunk)
+        if not mm:
+            raise RuntimeError("openbsd extcss marker wrong: "
+                               + chunk[-2000:])
+        nbytes, nrules = int(mm.group(1)), int(mm.group(2))
+        if nrules < 40:
+            raise RuntimeError(f"openbsd rules {nrules} < 40 "
+                               f"(want the CSS-S8 surface "
+                               f"of 48)")
+        steps.append(f"openbsd extcss bytes={nbytes} "
+                     f"rules={nrules}")
+        if "remote holes" not in chunk:
+            raise RuntimeError("openbsd callout text absent")
+        ngrid = len(grids(chunk))
+        steps.append(f"openbsd UI GRID containers = {ngrid} "
+                     f"(recorded, not asserted)")
+        ppm = shot("parallel-css9-openbsd")
+        n = count_color(ppm, (36, 368, 1044, 2390),
+                        (107, 189, 214))
+        if n < 5000:
+            raise RuntimeError(f"openbsd nav bg pixels "
+                               f"{n} < 5000")
+        steps.append(f"openbsd nav bg #6bbdd6 pixels = {n}")
+        n = count_color(ppm, (36, 368, 1044, 2390),
+                        (0xE0, 0, 0))
+        if n < 100:
+            for _ in range(3):
+                qmp.drag(540, 1800, 540, 700, steps=8)
+                time.sleep(0.4)
+            ppm = shot("parallel-css9-openbsd")
+            n = count_color(ppm, (36, 368, 1044, 2390),
+                            (0xE0, 0, 0))
+        if n < 100:
+            raise RuntimeError(f"openbsd #callout red "
+                               f"pixels {n} < 100")
+        steps.append(f"openbsd #callout #e00000 pixels = {n}")
+        steps.append("css9 openbsd leg PASS")
+
+        # ---------- leg F: go.dev grid probe ----------
+        off = open_url("https://go.dev/")
+        if not wait_marker(off, "UI WEB textend", 150):
+            steps.append("go.dev probe: page never "
+                         "finished (recorded, not "
+                         "asserted)")
+        else:
+            chunk = log_from(off)
+            gs = grids(chunk)
+            tot = sum(g[2] for g in gs)
+            steps.append(f"go.dev probe: {len(gs)} grid "
+                         f"containers, {tot} items "
+                         f"(recorded, not asserted)")
+        steps.append("css9 go.dev probe done")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(")", 1)[1].split()[0]
+                    if comm.startswith("qemu-system") and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes {left}")
+    print("UI DRIVE CSS9 " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "flexprobe":
+        sys.exit(main_flexprobe())
+    if len(sys.argv) > 1 and sys.argv[1] == "css8":
+        sys.exit(main_css8())
+    if len(sys.argv) > 1 and sys.argv[1] == "css9":
+        sys.exit(main_css9())
+    if len(sys.argv) > 1 and sys.argv[1] == "css7":
+        sys.exit(main_css7())
     if len(sys.argv) > 1 and sys.argv[1] == "gifanim":
         sys.exit(main_gifanim())
     if len(sys.argv) > 1 and sys.argv[1] == "table":

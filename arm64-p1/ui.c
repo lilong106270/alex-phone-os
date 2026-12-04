@@ -16844,6 +16844,8 @@ static int g_web_skip_text; /* the character data right
    descendants, so the effective value is the nearest
    ancestor-or-self that sets it ("paint-through"). Margins
    and display are the element's own only. */
+#define WEB_GRID_MAXTRACK 8 /* CSS-S9: template tracks
+                               kept per axis */
 struct web_cstyle {
     int color;  /* PX() value or -1 = UA default text color */
     int bg;     /* PX() value or -1 = transparent */
@@ -16914,6 +16916,61 @@ struct web_cstyle {
     int otpx, otpct, obpx, obpct;
     int olpx, olpct, orpx, orpct;
     int z, zhas;
+    /* CSS-S7: flex. The container fields are meaningful
+       when disp is 4 (flex) or 5 (inline-flex, laid out
+       exactly like flex in this engine - both are
+       block-level containers here); the item fields are
+       meaningful on a child of a flex container. All of
+       it is the element's own only, never inherited.
+       fdir: 0 row, 1 row-reverse, 2 column,
+       3 column-reverse (laid out as column - stated).
+       fjustify: 0 flex-start, 1 center, 2 flex-end,
+       3 space-between, 4 space-around, 5 space-evenly.
+       falign (align-items) / falign_self (align-self,
+       -1 = auto): 0 stretch, 1 flex-start, 2 center,
+       3 flex-end. facontent (align-content): 0
+       flex-start, 1 center, 2 flex-end, 3 space-between.
+       gapr/gapc: row-gap / column-gap in px (percent
+       gaps are not resolved - stated). fgrow100 /
+       fshrink100: the flex factors x100 (grow default
+       0, shrink default 100). fbasis: a length or
+       -1/-1 = auto. forder: the order property. */
+    int fdir, fwrap, fjustify, falign, facontent;
+    int gapr, gapc;
+    int fgrow100, fshrink100;
+    int fbasis_px, fbasis_pct;
+    int falign_self;
+    int forder;
+    /* CSS-S9: grid. The container fields are meaningful
+       when disp is 6 (grid) or 7 (inline-grid, laid out
+       exactly like grid - both are block-level
+       containers here): the parsed track lists of
+       grid-template-columns / grid-template-rows, at
+       most WEB_GRID_MAXTRACK tracks per axis. A track
+       is (kind, val, min): kind 0 auto, 1 px, 2 pct,
+       3 fr (val = the factor x100); min is a px floor
+       taken from a minmax() min end (0 = none).
+       gjitems is justify-items in the flex alignment
+       encoding (0 stretch, 1 flex-start, 2 center,
+       3 flex-end); align-items reuses falign. The item
+       fields are meaningful on a child of a grid
+       container: gcol_s / grow_s are 1-based start
+       lines (0 = auto), gcol_span / grow_span >= 1;
+       gjself is justify-self in the same encoding
+       with -1 = auto (align-self reuses falign_self).
+       All of it is the element's own only, never
+       inherited. */
+    int gtc_n;
+    int gtc_kind[WEB_GRID_MAXTRACK];
+    int gtc_val[WEB_GRID_MAXTRACK];
+    int gtc_min[WEB_GRID_MAXTRACK];
+    int gtr_n;
+    int gtr_kind[WEB_GRID_MAXTRACK];
+    int gtr_val[WEB_GRID_MAXTRACK];
+    int gtr_min[WEB_GRID_MAXTRACK];
+    int gjitems;
+    int gcol_s, gcol_span, grow_s, grow_span;
+    int gjself;
 };
 #define WEB_STYLE_DEPTH 32
 struct web_elen {
@@ -16976,9 +17033,24 @@ static const struct web_cstyle *web_eff(void)
         36000, /* CSS-S5: the initial font-size is the
                   gear-1 nominal, FONT_H px */
         100, 100, 0, 0, 0, /* op, op_eff, deco, vis, ls100 */
-        0, 0, 0, -1, 0, -1, 0, -1, 0, -1, 0, 0
+        0, 0, 0, -1, 0, -1, 0, -1, 0, -1, 0, 0,
         /* CSS-S6: pos, ohas, the four offset pairs,
            z, zhas */
+        0, 0, 0, 0, 0, /* CSS-S7: fdir, fwrap, fjustify,
+                          falign, facontent */
+        0, 0,          /* gapr, gapc */
+        0, 100,        /* fgrow100, fshrink100 */
+        -1, -1,        /* fbasis_px, fbasis_pct */
+        -1,            /* falign_self */
+        0,             /* forder */
+        /* CSS-S9: no template tracks, justify-items
+           stretch, placement auto with span 1,
+           justify-self auto */
+        0, { 0 }, { 0 }, { 0 },
+        0, { 0 }, { 0 }, { 0 },
+        0,
+        0, 1, 0, 1,
+        -1
     };
     return g_web_sp > 0 ? &web_stack[g_web_sp - 1].st : &root;
 }
@@ -17111,6 +17183,25 @@ struct web_frame {
     int saved_boxpad; /* abs: pending boxpad at open,
                          restored at close so the
                          subtree's pads never leak out */
+    /* CSS-S7: flexc is the web_flexes index when this
+       frame IS a flex container (-1 otherwise); flexp /
+       flexi say which container / item this frame is
+       when it is a flex item (-1 otherwise). A flex
+       item frame also carries detach = 1 (its lines
+       pin and its extent stays its own, exactly like
+       an abs frame) but is finalized by the flex
+       branch, not the abs branch. */
+    int flexc;
+    int flexp, flexi;
+    /* CSS-S9: gridc is the web_grids index when this
+       frame IS a grid container (-1 otherwise);
+       gridp / gridi say which container / item this
+       frame is when it is a grid item (-1 otherwise).
+       A grid item frame also carries detach = 1 and is
+       finalized by the grid branch, exactly like a
+       flex item. */
+    int gridc;
+    int gridp, gridi;
 };
 static struct web_frame web_frames[WEB_STYLE_DEPTH];
 static int g_web_nframes;
@@ -17168,6 +17259,196 @@ static int g_web_abs_depth;   /* open abs/fixed frames:
 static int g_web_fixed_depth; /* open fixed frames:
                                  records born inside are
                                  scroll-immune (fx) */
+
+/* ================= CSS-S7: flex state =================
+   A flex container's children do not take part in the
+   ordinary block flow: each child (a flex item) is laid
+   out in a detached frame at a slot the container's
+   plan assigns, and when the container closes the
+   items' paint records are translated into their final
+   cross-axis (row direction) or main-axis (column
+   direction) positions - the same record-translation
+   idiom CSS-S6 uses for relative shifts and the abs
+   fixup. The plan comes from a shadow measurement scan
+   over the container's byte span (the TABLE-S1 idiom):
+   it enumerates the items in document order with their
+   flex properties and content widths, so the live pass
+   can claim them one by one in the same order.
+   Item records: element children that open a layout
+   frame, <img> children (wrapped in a synthetic item
+   frame), and anonymous items (runs of inline content
+   between element items, laid out as lines directly in
+   the container frame and captured as a line range).
+   Caps are stated, not silent: at most WEB_FLEX_MAXC
+   containers open at once and WEB_FLEX_MAXITEMS items
+   per container; a container that exceeds either, or
+   whose scan finds no items, lays out as a plain
+   block. */
+#define WEB_FLEX_MAXC 4
+#define WEB_FLEX_MAXITEMS 24
+struct web_flexitem {
+    int anon;          /* anonymous run item */
+    int isimg;         /* an <img> element item */
+    int order;
+    int grow100, shrink100;
+    int basis_px, basis_pct; /* -1/-1 = auto */
+    int wpx, wpct, hpx, hpct;
+    int ml, mr, mt, mb, pl, pr, pt, pb, bw;
+    int prefW, minW;   /* content widths from the scan */
+    int align_self;    /* -1 = auto */
+    /* the plan (row direction: filled by the scan-end
+       resolution; column: the cross plan) */
+    int main_sz;       /* final content main size */
+    int main_off;      /* margin-box main offset */
+    int row;           /* wrap row index */
+    int cross_off;     /* column: margin-box cross
+                          offset */
+    int cross_sz;      /* column: content cross size */
+    /* the live pass */
+    int live;          /* an item frame was opened */
+    int box;           /* web_boxes index or -1 */
+    int l0, l1, b0, b1, f0, f1, t0, t1, g0, g1;
+    int nat_h;         /* measured border-box height */
+    int prov_top;      /* column: provisional border-
+                          box top the item was laid at */
+    int fin_x, fin_y, fin_w, fin_h; /* final geometry,
+                                       for the markers */
+};
+struct web_flex {
+    int dir, wrap, justify, align, acontent;
+    int gapr, gapc;
+    int cx, cw, ct;    /* the container's content box:
+                          left, width, top (page coords) */
+    int chspec;        /* its content height when the
+                          container's height is specified,
+                          else -1 */
+    struct web_flexitem it[WEB_FLEX_MAXITEMS];
+    int n;
+    int next;          /* the next item the live pass
+                          will claim */
+    int anon_open;     /* an anonymous run is being
+                          collected right now */
+    int anon_l0, anon_b0, anon_f0, anon_t0, anon_g0;
+    int sv_cb_x, sv_cb_w; /* the container cb the anon
+                             run displaced, restored at
+                             its close */
+    int col_run;       /* column: the running main
+                          offset the next item opens at
+                          (margins/gaps included) */
+    int nrows;
+    int row_cross[WEB_FLEX_MAXITEMS];
+};
+static struct web_flex web_flexes[WEB_FLEX_MAXC];
+static int g_web_nflexes;
+/* the flex engine proper lives with the layout passes
+   below (after the table engine); these are the entry
+   points the frame machinery and the parser call */
+static int web_flex_item_begin(struct web_frame *fr,
+                               const struct web_cstyle *st);
+static void web_flex_item_finalize(struct web_frame *fr);
+static void web_flex_close(struct web_frame *fr);
+static void web_flex_anon_ensure(void);
+static void web_flex_anon_close(struct web_flex *F);
+
+/* ================= CSS-S9: grid state =================
+   A grid container's children do not take part in the
+   ordinary block flow either: each child (a grid item)
+   is laid out in a detached frame in the cell the
+   container's plan assigns, and when the container
+   closes the items' paint records are translated to
+   their rows' final tops - the flex idiom, with the
+   column axis resolved before the live pass (widths
+   feed text wrapping) and the row axis at close
+   (heights feed nothing back). The plan comes from a
+   shadow measurement scan over the container's byte
+   span (the TABLE-S1 / CSS-S7 idiom): it enumerates
+   the items in document order with their placement
+   properties and content widths, places them on an
+   occupancy grid (explicit placements first, then
+   column-locked, row-locked, and finally the auto-flow
+   cursor), and resolves the column tracks. Caps are
+   stated, not silent: at most WEB_GRID_MAXC containers
+   open at once, WEB_GRID_MAXITEMS items per container,
+   WEB_GRID_MAXCOLS columns and WEB_GRID_MAXROWS rows;
+   a container that exceeds the container cap, or whose
+   scan finds no items, lays out as a plain block. */
+#define WEB_GRID_MAXC 4
+#define WEB_GRID_MAXITEMS 24
+#define WEB_GRID_MAXCOLS 12
+#define WEB_GRID_MAXROWS 24
+struct web_griditem {
+    int anon;          /* anonymous run item */
+    int isimg;         /* an <img> element item */
+    int ml, mr, mt, mb, pl, pr, pt, pb, bw;
+    int wpx, wpct, hpx, hpct;
+    int prefW, minW;   /* content widths from the scan */
+    int col_s, row_s;  /* placement: 0-based start,
+                          -1 while auto (pre-plan) */
+    int col_span, row_span;
+    int jself, aself;  /* -1 = auto; else the flex
+                          alignment encoding */
+    /* the plan */
+    int area_x;        /* margin-box left of the cell
+                          area, rel to the container's
+                          content left */
+    int area_w;        /* the cell area's width */
+    int mb_off;        /* the item's margin-box offset
+                          inside its area (justify) */
+    int slot_cw;       /* final content width */
+    /* the live pass */
+    int live;          /* an item frame was opened */
+    int box;           /* web_boxes index or -1 */
+    int l0, l1, b0, b1, f0, f1, t0, t1, g0, g1;
+    int nat_h;         /* measured border-box height */
+    int prov_top;      /* provisional border-box top */
+    int fin_x, fin_y, fin_w, fin_h; /* final geometry,
+                                       for the markers */
+};
+struct web_grid {
+    /* the container's style snapshot */
+    int tc_n;
+    int tc_kind[WEB_GRID_MAXTRACK];
+    int tc_val[WEB_GRID_MAXTRACK];
+    int tc_min[WEB_GRID_MAXTRACK];
+    int tr_n;
+    int tr_kind[WEB_GRID_MAXTRACK];
+    int tr_val[WEB_GRID_MAXTRACK];
+    int tr_min[WEB_GRID_MAXTRACK];
+    int gapr, gapc;
+    int jitems, aitems; /* justify-items / align-items */
+    int cx, cw, ct;    /* the container's content box */
+    int chspec;        /* its content height when the
+                          container's height is specified,
+                          else -1 */
+    int ncols;
+    int colw[WEB_GRID_MAXCOLS];  /* track widths
+                                     (margin-box basis) */
+    int colx[WEB_GRID_MAXCOLS];  /* track lefts, rel cx */
+    int nrows;
+    int rowh[WEB_GRID_MAXROWS];
+    int rowy[WEB_GRID_MAXROWS];  /* row tops, rel ct */
+    int occ[WEB_GRID_MAXROWS][WEB_GRID_MAXCOLS];
+    struct web_griditem it[WEB_GRID_MAXITEMS];
+    int n;
+    int next;          /* the next item the live pass
+                          will claim */
+    int anon_open;     /* an anonymous run is being
+                          collected right now */
+    int anon_l0, anon_b0, anon_f0, anon_t0, anon_g0;
+    int sv_cb_x, sv_cb_w; /* the container cb the anon
+                             run displaced */
+};
+static struct web_grid web_grids[WEB_GRID_MAXC];
+static int g_web_ngrids;
+/* the grid engine proper lives with the layout passes
+   below (after the flex engine); these are the entry
+   points the frame machinery and the parser call */
+static int web_grid_item_begin(struct web_frame *fr,
+                               const struct web_cstyle *st);
+static void web_grid_item_finalize(struct web_frame *fr);
+static void web_grid_close(struct web_frame *fr);
+static void web_grid_anon_ensure(void);
+static void web_grid_anon_close(struct web_grid *G);
 
 /* the innermost open positioned element, or -1: the
    owner every paint record born right now belongs to */
@@ -19313,7 +19594,16 @@ static void web_line_commit(struct web_line *L)
     int h = web_line_h(L), i;
     g_web_chain = 0; /* a committed line ends any
                         first-child open chain */
-    if (g_web_float_depth > 0 || g_web_abs_depth > 0)
+    if (g_web_float_depth > 0 || g_web_abs_depth > 0 ||
+        (g_web_nframes > 0 &&
+         (web_frames[g_web_nframes - 1].flexc >= 0 ||
+          web_frames[g_web_nframes - 1].gridc >= 0)))
+        /* CSS-S7: lines born directly inside a flex
+           container are an anonymous item's - they pin
+           like a detached subtree's, so the container
+           close can translate them to their slot.
+           CSS-S9: the same holds inside a grid
+           container (an anonymous grid item's lines) */
         L->yfix = top;
     for (i = g_web_nframes - 1; i >= 0; i--) {
         struct web_frame *fr = &web_frames[i];
@@ -20152,6 +20442,31 @@ struct web_cssdecl {
     int has_ol, olpx, olpct;
     int has_or, orpx, orpct;
     int has_z, z;
+    /* CSS-S7 */
+    int has_fdir, fdir;
+    int has_fwrap, fwrap;
+    int has_fjustify, fjustify;
+    int has_falign, falign;
+    int has_facontent, facontent;
+    int has_gap, gapr, gapc;
+    int has_fgrow, fgrow100;
+    int has_fshrink, fshrink100;
+    int has_fbasis, fbasis_px, fbasis_pct;
+    int has_fself, falign_self;
+    int has_forder, forder;
+    /* CSS-S9 */
+    int has_gtc, gtc_n;
+    int gtc_kind[WEB_GRID_MAXTRACK];
+    int gtc_val[WEB_GRID_MAXTRACK];
+    int gtc_min[WEB_GRID_MAXTRACK];
+    int has_gtr, gtr_n;
+    int gtr_kind[WEB_GRID_MAXTRACK];
+    int gtr_val[WEB_GRID_MAXTRACK];
+    int gtr_min[WEB_GRID_MAXTRACK];
+    int has_gcol, gcol_s, gcol_span;
+    int has_growp, grow_s, grow_span;
+    int has_gjitems, gjitems;
+    int has_gjself, gjself;
 };
 #define WEB_MAXRULES 128 /* CSS-S1: 48; CSS-S3: external
                             sheets join the same table */
@@ -21299,6 +21614,45 @@ static int css_off_len(const char *v, int *px, int *pct)
     return 1;
 }
 
+/* CSS-S7: a unitless decimal number as fixed point
+   x100 (flex-grow / flex-shrink factors); a leading
+   sign is accepted and left to the caller to clamp.
+   Returns 1 when the whole string is one number. */
+static int css_num100(const char *v, int *out)
+{
+    int i = 0, sign = 1, ip = 0, fr = 0, fd = 0, any = 0;
+    if (v[i] == '-') {
+        sign = -1;
+        i++;
+    } else if (v[i] == '+') {
+        i++;
+    }
+    while (v[i] >= '0' && v[i] <= '9') {
+        ip = ip * 10 + v[i] - '0';
+        i++;
+        any = 1;
+    }
+    if (v[i] == '.') {
+        i++;
+        while (v[i] >= '0' && v[i] <= '9' && fd < 2) {
+            fr = fr * 10 + v[i] - '0';
+            i++;
+            fd++;
+        }
+        while (fd < 2) {
+            fr *= 10;
+            fd++;
+        }
+        while (v[i] >= '0' && v[i] <= '9')
+            i++;
+        any = 1;
+    }
+    if (!any || v[i])
+        return 0;
+    *out = sign * (ip * 100 + fr);
+    return 1;
+}
+
 /* CSS-S2: a margin/padding shorthand of 1-4 px values
    (the CSS clock: all / v+h / t+h+b / t+r+b+l). The
    token "auto" counts as 0 (no auto-margin centering
@@ -21517,6 +21871,345 @@ static int css_deco(const char *v, int *out)
     return 1;
 }
 
+/* CSS-S9: does tok start with the function name fn
+   followed by '(' (case-insensitive)? */
+static int css_tok_fn(const char *tok, const char *fn)
+{
+    int i = 0;
+    while (fn[i]) {
+        if (web_lower((u8)tok[i]) != web_lower((u8)fn[i]))
+            return 0;
+        i++;
+    }
+    return tok[i] == '(';
+}
+
+/* CSS-S9: one plain track size (no functions): px / %
+   via css_len2, auto, or an fr factor. kind: 0 auto,
+   1 px, 2 pct, 3 fr (val = factor x100). */
+static int css_track_size(const char *t, int *kind,
+                          int *val)
+{
+    int px, pct, n;
+    if (s_eq(t, "auto")) {
+        *kind = 0;
+        *val = 0;
+        return 1;
+    }
+    n = web_slen(t);
+    if (n > 2 && t[n - 2] == 'f' && t[n - 1] == 'r') {
+        char buf[20];
+        int i, f;
+        if (n - 2 >= (int)sizeof buf)
+            return 0;
+        for (i = 0; i < n - 2; i++)
+            buf[i] = t[i];
+        buf[n - 2] = 0;
+        if (!css_num100(buf, &f))
+            return 0;
+        *kind = 3;
+        *val = f < 0 ? 0 : f;
+        return 1;
+    }
+    if (css_len2(t, &px, &pct)) {
+        if (pct >= 0) {
+            *kind = 2;
+            *val = pct;
+        } else {
+            *kind = 1;
+            *val = px;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* CSS-S9: one template token: a plain track size or
+   minmax(A, B) whose ends are plain track sizes.
+   minmax resolves to its max end's kind; the min end
+   survives only as a px floor. */
+static int css_track_one(const char *tok, int *kind,
+                         int *val, int *min)
+{
+    *min = 0;
+    if (css_tok_fn(tok, "minmax")) {
+        char ina[32], inb[32];
+        int i = 0, n = 0, ka, va, kb, vb;
+        while (tok[i] && tok[i] != '(')
+            i++;
+        if (!tok[i])
+            return 0;
+        i++;
+        while (tok[i] == ' ')
+            i++;
+        while (tok[i] && tok[i] != ',' &&
+               n < (int)sizeof ina - 1)
+            ina[n++] = tok[i++];
+        while (n > 0 && ina[n - 1] == ' ')
+            n--;
+        ina[n] = 0;
+        if (tok[i] != ',')
+            return 0;
+        i++;
+        n = 0;
+        while (tok[i] == ' ')
+            i++;
+        while (tok[i] && tok[i] != ')' &&
+               n < (int)sizeof inb - 1)
+            inb[n++] = tok[i++];
+        while (n > 0 && inb[n - 1] == ' ')
+            n--;
+        inb[n] = 0;
+        if (tok[i] != ')')
+            return 0;
+        if (!css_track_size(ina, &ka, &va) ||
+            !css_track_size(inb, &kb, &vb))
+            return 0;
+        if (ka == 1)
+            *min = va;
+        if (kb == 0) {
+            *kind = 0;
+            *val = 0;
+        } else {
+            *kind = kb;
+            *val = vb;
+        }
+        return 1;
+    }
+    return css_track_size(tok, kind, val);
+}
+
+/* CSS-S9: a grid-template-columns / -rows value: a
+   whitespace-separated track list (split at paren
+   depth 0), with repeat(n, ...) expanded inline (the
+   inner list is parsed recursively). Fills up to
+   WEB_GRID_MAXTRACK tracks and returns the count, or
+   -1 when any token is outside the subset (named
+   lines, min-content, nested functions) - the caller
+   then drops the declaration whole, never
+   half-applied. */
+static int css_track_list(const char *v, int *kind,
+                          int *val, int *min)
+{
+    int n = 0, i = 0;
+    while (v[i]) {
+        char tok[72];
+        int tn = 0, depth = 0;
+        while (v[i] == ' ' || v[i] == '\t')
+            i++;
+        if (!v[i])
+            break;
+        while (v[i] && (depth > 0 ||
+                        (v[i] != ' ' && v[i] != '\t'))) {
+            if (v[i] == '(')
+                depth++;
+            else if (v[i] == ')')
+                depth--;
+            if (tn < (int)sizeof tok - 1)
+                tok[tn++] = v[i];
+            i++;
+        }
+        tok[tn] = 0;
+        if (depth != 0)
+            return -1;
+        if (css_tok_fn(tok, "repeat")) {
+            /* repeat(n, <list>) */
+            int j = 0, cnt = 0, any = 0, sn, r, k;
+            int sk[WEB_GRID_MAXTRACK], sv[WEB_GRID_MAXTRACK],
+                sm[WEB_GRID_MAXTRACK];
+            char inner[72];
+            int in2 = 0;
+            while (tok[j] && tok[j] != '(')
+                j++;
+            if (!tok[j])
+                return -1;
+            j++;
+            while (tok[j] >= '0' && tok[j] <= '9') {
+                cnt = cnt * 10 + tok[j] - '0';
+                j++;
+                any = 1;
+            }
+            if (!any || cnt < 1 || tok[j] != ',')
+                return -1;
+            j++;
+            while (tok[j] == ' ')
+                j++;
+            while (tok[j] && tok[j] != ')' &&
+                   in2 < (int)sizeof inner - 1)
+                inner[in2++] = tok[j++];
+            inner[in2] = 0;
+            if (tok[j] != ')')
+                return -1;
+            sn = css_track_list(inner, sk, sv, sm);
+            if (sn <= 0)
+                return -1;
+            if (n + sn * cnt > WEB_GRID_MAXTRACK)
+                return -1;
+            for (r = 0; r < cnt; r++)
+                for (k = 0; k < sn; k++) {
+                    kind[n] = sk[k];
+                    val[n] = sv[k];
+                    min[n] = sm[k];
+                    n++;
+                }
+            continue;
+        }
+        if (n >= WEB_GRID_MAXTRACK)
+            return -1;
+        if (!css_track_one(tok, &kind[n], &val[n],
+                           &min[n]))
+            return -1;
+        n++;
+    }
+    return n;
+}
+
+/* CSS-S9: one side of a grid-column / grid-row value:
+   an integer line >= 1 (negative lines are outside
+   the subset and fail), "span N", or "auto". Fills
+   *line (0 = auto) and *span (0 = not a span side). */
+static int css_grid_side(const char *t, int *line,
+                         int *span)
+{
+    int i = 0, n = 0, any = 0;
+    while (t[i] == ' ' || t[i] == '\t')
+        i++;
+    *line = 0;
+    *span = 0;
+    if (!t[i])
+        return 0;
+    if (s_eq(t + i, "auto"))
+        return 1;
+    if (t[i] == 's' && t[i + 1] == 'p' && t[i + 2] == 'a' &&
+        t[i + 3] == 'n' &&
+        (t[i + 4] == ' ' || t[i + 4] == '\t')) {
+        i += 4;
+        while (t[i] == ' ' || t[i] == '\t')
+            i++;
+        while (t[i] >= '0' && t[i] <= '9') {
+            n = n * 10 + t[i] - '0';
+            i++;
+            any = 1;
+        }
+        if (!any || t[i] || n < 1)
+            return 0;
+        *span = n;
+        return 1;
+    }
+    if (t[i] == '+')
+        i++;
+    while (t[i] >= '0' && t[i] <= '9') {
+        n = n * 10 + t[i] - '0';
+        i++;
+        any = 1;
+    }
+    if (!any || t[i] || n < 1)
+        return 0;
+    *line = n;
+    return 1;
+}
+
+/* CSS-S9: a grid-column / grid-row shorthand value:
+   one side, or two sides around '/'. Resolves to a
+   1-based start line (0 = auto) and a span >= 1.
+   Returns 0 when the value is outside the subset. */
+static int css_grid_place(const char *v, int *start,
+                          int *span)
+{
+    char a[28], b[28];
+    int i = 0, n = 0, has_b = 0;
+    int la, sa, lb, sb;
+    while (v[i] && v[i] != '/' && n < (int)sizeof a - 1)
+        a[n++] = v[i++];
+    while (n > 0 && (a[n - 1] == ' ' || a[n - 1] == '\t'))
+        n--;
+    a[n] = 0;
+    if (v[i] == '/') {
+        i++;
+        n = 0;
+        while (v[i] && n < (int)sizeof b - 1)
+            b[n++] = v[i++];
+        while (n > 0 && (b[n - 1] == ' ' || b[n - 1] == '\t'))
+            n--;
+        b[n] = 0;
+        has_b = 1;
+    } else if (v[i]) {
+        return 0;
+    }
+    if (!css_grid_side(a, &la, &sa))
+        return 0;
+    if (!has_b) {
+        if (sa > 0) {
+            *start = 0;
+            *span = sa;
+        } else if (la > 0) {
+            *start = la;
+            *span = 1;
+        } else {
+            *start = 0;
+            *span = 1;
+        }
+        return 1;
+    }
+    if (!css_grid_side(b, &lb, &sb))
+        return 0;
+    if (sa > 0 && sb > 0)
+        return 0; /* span / span is invalid */
+    if (la > 0 && lb > 0) {
+        if (lb > la) {
+            *start = la;
+            *span = lb - la;
+        } else if (lb < la) {
+            *start = lb;
+            *span = la - lb;
+        } else {
+            *start = la;
+            *span = 1;
+        }
+        return 1;
+    }
+    if (la > 0 && sb > 0) {
+        *start = la;
+        *span = sb;
+        return 1;
+    }
+    if (sa > 0 && lb > 0) {
+        int st = lb - sa;
+        int sp = sa;
+        if (st < 1) {
+            sp += st - 1;
+            st = 1;
+        }
+        if (sp < 1)
+            return 0;
+        *start = st;
+        *span = sp;
+        return 1;
+    }
+    if (la > 0) { /* B auto */
+        *start = la;
+        *span = 1;
+        return 1;
+    }
+    if (lb > 0) { /* A auto, B a line: span 1 ending
+                     at B */
+        if (lb < 2)
+            return 0;
+        *start = lb - 1;
+        *span = 1;
+        return 1;
+    }
+    if (sb > 0) { /* A auto, B span */
+        *start = 0;
+        *span = sb;
+        return 1;
+    }
+    /* both auto */
+    *start = 0;
+    *span = 1;
+    return 1;
+}
+
 static void css_apply_decl(struct web_cssdecl *d,
                            const char *prop, const char *val)
 {
@@ -21610,6 +22303,26 @@ static void css_apply_decl(struct web_cssdecl *d,
         } else if (s_eq(val, "block")) {
             d->hidden = 0;
             d->disp = 3;
+        } else if (s_eq(val, "flex")) {
+            /* CSS-S7 */
+            d->hidden = 0;
+            d->disp = 4;
+        } else if (s_eq(val, "inline-flex")) {
+            /* CSS-S7: laid out exactly like flex
+               (both are block-level containers in
+               this engine) */
+            d->hidden = 0;
+            d->disp = 5;
+        } else if (s_eq(val, "grid")) {
+            /* CSS-S9 */
+            d->hidden = 0;
+            d->disp = 6;
+        } else if (s_eq(val, "inline-grid")) {
+            /* CSS-S9: laid out exactly like grid
+               (both are block-level containers in
+               this engine) */
+            d->hidden = 0;
+            d->disp = 7;
         } else {
             /* inline and everything else: natural */
             d->hidden = 0;
@@ -21892,8 +22605,388 @@ static void css_apply_decl(struct web_cssdecl *d,
                 d->lh_px = 0;
             }
         }
+    } else if (s_eq(prop, "flex-direction")) {
+        /* CSS-S7 */
+        d->has_fdir = 1;
+        if (s_eq(val, "row-reverse"))
+            d->fdir = 1;
+        else if (s_eq(val, "column"))
+            d->fdir = 2;
+        else if (s_eq(val, "column-reverse"))
+            d->fdir = 3;
+        else if (s_eq(val, "row"))
+            d->fdir = 0;
+        else
+            d->has_fdir = 0;
+    } else if (s_eq(prop, "flex-wrap")) {
+        d->has_fwrap = 1;
+        if (s_eq(val, "wrap"))
+            d->fwrap = 1;
+        else if (s_eq(val, "nowrap") ||
+                 s_eq(val, "wrap-reverse"))
+            /* wrap-reverse: parsed, laid out as
+               nowrap (stated) */
+            d->fwrap = 0;
+        else
+            d->has_fwrap = 0;
+    } else if (s_eq(prop, "justify-content")) {
+        d->has_fjustify = 1;
+        if (s_eq(val, "center"))
+            d->fjustify = 1;
+        else if (s_eq(val, "flex-end") || s_eq(val, "end"))
+            d->fjustify = 2;
+        else if (s_eq(val, "space-between"))
+            d->fjustify = 3;
+        else if (s_eq(val, "space-around"))
+            d->fjustify = 4;
+        else if (s_eq(val, "space-evenly"))
+            d->fjustify = 5;
+        else if (s_eq(val, "flex-start") ||
+                 s_eq(val, "start"))
+            d->fjustify = 0;
+        else
+            d->has_fjustify = 0;
+    } else if (s_eq(prop, "align-items")) {
+        d->has_falign = 1;
+        if (s_eq(val, "flex-start") || s_eq(val, "start"))
+            d->falign = 1;
+        else if (s_eq(val, "center"))
+            d->falign = 2;
+        else if (s_eq(val, "flex-end") || s_eq(val, "end"))
+            d->falign = 3;
+        else if (s_eq(val, "stretch") ||
+                 s_eq(val, "baseline"))
+            /* baseline: no baseline tracking in this
+               engine - it degrades to stretch (stated) */
+            d->falign = 0;
+        else
+            d->has_falign = 0;
+    } else if (s_eq(prop, "align-content")) {
+        d->has_facontent = 1;
+        if (s_eq(val, "center"))
+            d->facontent = 1;
+        else if (s_eq(val, "flex-end") || s_eq(val, "end"))
+            d->facontent = 2;
+        else if (s_eq(val, "space-between"))
+            d->facontent = 3;
+        else if (s_eq(val, "flex-start") ||
+                 s_eq(val, "start") || s_eq(val, "stretch") ||
+                 s_eq(val, "space-around") ||
+                 s_eq(val, "space-evenly"))
+            /* stretch / distributed values beyond
+               space-between are not resolved for row
+               groups in this subset (stated) */
+            d->facontent = 0;
+        else
+            d->has_facontent = 0;
+    } else if (s_eq(prop, "align-self")) {
+        d->has_fself = 1;
+        if (s_eq(val, "stretch"))
+            d->falign_self = 0;
+        else if (s_eq(val, "flex-start") ||
+                 s_eq(val, "start"))
+            d->falign_self = 1;
+        else if (s_eq(val, "center"))
+            d->falign_self = 2;
+        else if (s_eq(val, "flex-end") || s_eq(val, "end"))
+            d->falign_self = 3;
+        else if (s_eq(val, "auto") || s_eq(val, "baseline"))
+            d->falign_self = -1;
+        else
+            d->has_fself = 0;
+    } else if (s_eq(prop, "gap")) {
+        /* CSS-S7: one px value for both axes, or two
+           (row-gap then column-gap); percent gaps are
+           not resolved (stated) */
+        int i = 0, nv = 0, vals[2];
+        while (val[i] && nv < 2) {
+            char tok[24];
+            int n = 0, px2;
+            while (val[i] == ' ' || val[i] == '\t')
+                i++;
+            if (!val[i])
+                break;
+            while (val[i] && val[i] != ' ' &&
+                   val[i] != '\t' && n < 23)
+                tok[n++] = val[i++];
+            tok[n] = 0;
+            if (!css_px(tok, &px2))
+                break;
+            vals[nv++] = px2;
+        }
+        if (nv >= 1) {
+            d->has_gap = 1;
+            d->gapr = vals[0];
+            d->gapc = nv > 1 ? vals[1] : vals[0];
+        }
+    } else if (s_eq(prop, "row-gap")) {
+        if (css_px(val, &px)) {
+            d->has_gap = 1;
+            d->gapr = px;
+            d->gapc = -9999; /* keep the other axis */
+        }
+    } else if (s_eq(prop, "column-gap")) {
+        if (css_px(val, &px)) {
+            d->has_gap = 1;
+            d->gapc = px;
+            d->gapr = -9999; /* keep the other axis */
+        }
+    } else if (s_eq(prop, "flex-grow")) {
+        if (css_num100(val, &px)) {
+            d->has_fgrow = 1;
+            d->fgrow100 = px < 0 ? 0 : px;
+        }
+    } else if (s_eq(prop, "flex-shrink")) {
+        if (css_num100(val, &px)) {
+            d->has_fshrink = 1;
+            d->fshrink100 = px < 0 ? 0 : px;
+        }
+    } else if (s_eq(prop, "flex-basis")) {
+        int px2, pct;
+        if (s_eq(val, "auto") || s_eq(val, "content")) {
+            d->has_fbasis = 1;
+            d->fbasis_px = -1;
+            d->fbasis_pct = -1;
+        } else if (css_len2(val, &px2, &pct)) {
+            d->has_fbasis = 1;
+            d->fbasis_px = px2;
+            d->fbasis_pct = pct;
+        }
+    } else if (s_eq(prop, "flex")) {
+        /* CSS-S7 shorthand: "none" = 0 0 auto, "auto"
+           = 1 1 auto, "initial" = 0 1 auto; otherwise
+           up to two unitless numbers (grow, shrink)
+           and one length (basis) in any order. A
+           number-only form leaves the basis at 0%
+           (the spec rule); a basis-only form leaves
+           grow/shrink at 1/1. */
+        if (s_eq(val, "none")) {
+            d->has_fgrow = 1;
+            d->fgrow100 = 0;
+            d->has_fshrink = 1;
+            d->fshrink100 = 0;
+            d->has_fbasis = 1;
+            d->fbasis_px = -1;
+            d->fbasis_pct = -1;
+        } else if (s_eq(val, "auto")) {
+            d->has_fgrow = 1;
+            d->fgrow100 = 100;
+            d->has_fshrink = 1;
+            d->fshrink100 = 100;
+            d->has_fbasis = 1;
+            d->fbasis_px = -1;
+            d->fbasis_pct = -1;
+        } else if (s_eq(val, "initial")) {
+            d->has_fgrow = 1;
+            d->fgrow100 = 0;
+            d->has_fshrink = 1;
+            d->fshrink100 = 100;
+            d->has_fbasis = 1;
+            d->fbasis_px = -1;
+            d->fbasis_pct = -1;
+        } else {
+            int i = 0, nnum = 0, grow = -1, shrink = -1;
+            int bpx = -1, bpct = -1, bset = 0, bad = 0;
+            while (val[i]) {
+                char tok[24];
+                int n = 0, num;
+                while (val[i] == ' ' || val[i] == '\t')
+                    i++;
+                if (!val[i])
+                    break;
+                while (val[i] && val[i] != ' ' &&
+                       val[i] != '\t' && n < 23)
+                    tok[n++] = val[i++];
+                tok[n] = 0;
+                if (s_eq(tok, "auto") ||
+                    s_eq(tok, "content")) {
+                    bset = 1;
+                    bpx = -1;
+                    bpct = -1;
+                } else if (css_num100(tok, &num)) {
+                    if (nnum == 0)
+                        grow = num;
+                    else if (nnum == 1)
+                        shrink = num;
+                    else
+                        bad = 1;
+                    nnum++;
+                } else if (css_len2(tok, &bpx, &bpct)) {
+                    bset = 1;
+                } else {
+                    bad = 1;
+                }
+            }
+            if (!bad && (nnum > 0 || bset)) {
+                d->has_fgrow = 1;
+                d->fgrow100 = grow >= 0 ? grow : 100;
+                if (d->fgrow100 < 0)
+                    d->fgrow100 = 0;
+                d->has_fshrink = 1;
+                d->fshrink100 = shrink >= 0 ? shrink : 100;
+                if (d->fshrink100 < 0)
+                    d->fshrink100 = 0;
+                d->has_fbasis = 1;
+                if (bset) {
+                    d->fbasis_px = bpx;
+                    d->fbasis_pct = bpct;
+                } else {
+                    d->fbasis_px = 0;
+                    d->fbasis_pct = 0;
+                }
+            }
+        }
+    } else if (s_eq(prop, "order")) {
+        if (!s_eq(val, "auto")) {
+            int i = 0, sign = 1, n = 0, any = 0;
+            if (val[i] == '-') {
+                sign = -1;
+                i++;
+            } else if (val[i] == '+') {
+                i++;
+            }
+            while (val[i] >= '0' && val[i] <= '9') {
+                n = n * 10 + val[i] - '0';
+                i++;
+                any = 1;
+            }
+            if (any && !val[i]) {
+                d->has_forder = 1;
+                d->forder = sign * n;
+            }
+        }
+    } else if (s_eq(prop, "grid-template-columns")) {
+        /* CSS-S9 */
+        int k[WEB_GRID_MAXTRACK], vv[WEB_GRID_MAXTRACK],
+            mn[WEB_GRID_MAXTRACK];
+        int n = css_track_list(val, k, vv, mn), i2;
+        if (n > 0) {
+            d->has_gtc = 1;
+            d->gtc_n = n;
+            for (i2 = 0; i2 < WEB_GRID_MAXTRACK; i2++) {
+                d->gtc_kind[i2] = i2 < n ? k[i2] : 0;
+                d->gtc_val[i2] = i2 < n ? vv[i2] : 0;
+                d->gtc_min[i2] = i2 < n ? mn[i2] : 0;
+            }
+        }
+    } else if (s_eq(prop, "grid-template-rows")) {
+        int k[WEB_GRID_MAXTRACK], vv[WEB_GRID_MAXTRACK],
+            mn[WEB_GRID_MAXTRACK];
+        int n = css_track_list(val, k, vv, mn), i2;
+        if (n > 0) {
+            d->has_gtr = 1;
+            d->gtr_n = n;
+            for (i2 = 0; i2 < WEB_GRID_MAXTRACK; i2++) {
+                d->gtr_kind[i2] = i2 < n ? k[i2] : 0;
+                d->gtr_val[i2] = i2 < n ? vv[i2] : 0;
+                d->gtr_min[i2] = i2 < n ? mn[i2] : 0;
+            }
+        }
+    } else if (s_eq(prop, "grid-column")) {
+        int st2, sp2;
+        if (css_grid_place(val, &st2, &sp2)) {
+            d->has_gcol = 1;
+            d->gcol_s = st2;
+            d->gcol_span = sp2;
+        }
+    } else if (s_eq(prop, "grid-row")) {
+        int st2, sp2;
+        if (css_grid_place(val, &st2, &sp2)) {
+            d->has_growp = 1;
+            d->grow_s = st2;
+            d->grow_span = sp2;
+        }
+    } else if (s_eq(prop, "grid-column-start") ||
+               s_eq(prop, "grid-row-start")) {
+        /* a longhand resolves against the placement
+           accumulated so far in this declaration list
+           (stated) */
+        int ln, sp2, iscol = s_eq(prop, "grid-column-start");
+        if (css_grid_side(val, &ln, &sp2)) {
+            if (iscol) {
+                d->has_gcol = 1;
+                if (sp2 > 0) {
+                    d->gcol_s = 0;
+                    d->gcol_span = sp2;
+                } else {
+                    d->gcol_s = ln;
+                    if (d->gcol_span < 1)
+                        d->gcol_span = 1;
+                }
+            } else {
+                d->has_growp = 1;
+                if (sp2 > 0) {
+                    d->grow_s = 0;
+                    d->grow_span = sp2;
+                } else {
+                    d->grow_s = ln;
+                    if (d->grow_span < 1)
+                        d->grow_span = 1;
+                }
+            }
+        }
+    } else if (s_eq(prop, "grid-column-end") ||
+               s_eq(prop, "grid-row-end")) {
+        int ln, sp2, iscol = s_eq(prop, "grid-column-end");
+        if (css_grid_side(val, &ln, &sp2)) {
+            int *ps = iscol ? &d->gcol_s : &d->grow_s;
+            int *pp = iscol ? &d->gcol_span : &d->grow_span;
+            if (iscol)
+                d->has_gcol = 1;
+            else
+                d->has_growp = 1;
+            if (*pp < 1)
+                *pp = 1;
+            if (sp2 > 0) {
+                *pp = sp2;
+            } else if (ln > 0) {
+                if (*ps > 0) {
+                    *pp = ln - *ps;
+                    if (*pp < 1)
+                        *pp = 1;
+                } else if (ln - *pp >= 1) {
+                    *ps = ln - *pp;
+                } else if (ln >= 2) {
+                    *ps = 1;
+                    *pp = ln - 1;
+                }
+            }
+        }
+    } else if (s_eq(prop, "justify-items")) {
+        /* CSS-S9: the align-items value set, written
+           to the grid slot */
+        d->has_gjitems = 1;
+        if (s_eq(val, "flex-start") || s_eq(val, "start"))
+            d->gjitems = 1;
+        else if (s_eq(val, "center"))
+            d->gjitems = 2;
+        else if (s_eq(val, "flex-end") || s_eq(val, "end"))
+            d->gjitems = 3;
+        else if (s_eq(val, "stretch") ||
+                 s_eq(val, "baseline"))
+            d->gjitems = 0;
+        else
+            d->has_gjitems = 0;
+    } else if (s_eq(prop, "justify-self")) {
+        d->has_gjself = 1;
+        if (s_eq(val, "stretch"))
+            d->gjself = 0;
+        else if (s_eq(val, "flex-start") ||
+                 s_eq(val, "start"))
+            d->gjself = 1;
+        else if (s_eq(val, "center"))
+            d->gjself = 2;
+        else if (s_eq(val, "flex-end") || s_eq(val, "end"))
+            d->gjself = 3;
+        else if (s_eq(val, "auto") || s_eq(val, "baseline"))
+            d->gjself = -1;
+        else
+            d->has_gjself = 0;
     }
-    /* any other property: outside the CSS-S1 subset, ignored */
+    /* grid-auto-flow: only the row flow exists in
+       this engine; the property is parsed over like
+       any other outside the subset. Any other
+       property: outside the CSS-S1 subset, ignored */
 }
 
 static void css_parse_decls(const u8 *s, int len,
@@ -21960,67 +23053,344 @@ static int css_at_name(const u8 *s, int len, const char *name)
     return 1;
 }
 
-/* CSS-S3 media subset, one query: a query applies when its
-   media type is all or screen, or when it carries no type at
-   all (conditions only). Conditions are NOT evaluated (the
-   stated subset: a type-matching query applies whatever its
-   conditions say); "not" queries never apply; any other type
-   (print, tv, speech ...) never applies. */
-static int css_media_query(const u8 *s, int len)
+/* CSS-S8 media query evaluation (replaces the CSS-S3
+   type-only subset). The environment is the browser's
+   layout viewport: CSS_MQ_VIEW_W x CSS_MQ_VIEW_H CSS px
+   (WEB_TEXTW x WEB_BOT-WEB_TOP = 1008x2032, portrait;
+   devicePixelRatio is 1 and there is no viewport scaling,
+   so CSS px are layout px - js_host_view_w/h report the
+   same numbers to scripts). The UI has no resizable
+   browser window, so the values are fixed for the life of
+   a page: evaluation is static per load, no resize re-run.
+   Grammar per comma alternative:
+     [not|only] [type] [and (feature)]*
+     [not|only] (feature) [and (feature)]*
+   Types: all/screen match this device; the other known
+   types (print, speech, tv, projection, handheld,
+   braille, embossed, tty) do not; an unknown type poisons
+   the alternative. "not" negates the whole alternative
+   (type and conditions together); "only" is ignored.
+   Features: width/min-width/max-width, height/min-height/
+   max-height (lengths: px, em/rem at the media-query
+   initial font size of 16px - NOT the page root size,
+   pt at 4/3, vw/vh at 1% of the viewport), orientation
+   (portrait when height >= width). A feature in boolean
+   context ((width)) tests non-zero. ANY unknown feature
+   (prefers-color-scheme, min-resolution, vendor-prefixed
+   ratio features, ...) poisons the whole alternative to
+   false - never true - even under "not": environment
+   adaptation blocks must not fire on a guess (the CSS-S3
+   openbsd.css dark-block lesson). Range syntax
+   ((width >= 100px)) and "or" chains are not in the
+   grammar and also evaluate false. Nested @media blocks
+   compose naturally: css_parse_sheet recurses, so an
+   inner block applies only when every enclosing query
+   applied. The same evaluator serves <link media>. */
+#define CSS_MQ_VIEW_W WEB_TEXTW
+#define CSS_MQ_VIEW_H (WEB_BOT - WEB_TOP)
+
+static int g_web_mq_hit, g_web_mq_miss; /* @media block
+    outcomes over this page's sheets (css line evidence) */
+
+struct mq_cur {
+    const u8 *s;
+    int len, i, bad;
+};
+
+static void mq_skip(struct mq_cur *q)
 {
-    int j = 0, reads = 0;
-    while (reads < 2) {
-        char tok[16];
-        int tn = 0;
-        while (j < len && (s[j] == ' ' || s[j] == '\t' ||
-                           s[j] == '\r' || s[j] == '\n'))
-            j++;
-        if (j >= len)
-            return 1; /* empty query: no restriction */
-        if (s[j] == '(')
-            /* CSS-S3: a condition-only query (no media
-             * type, e.g. (prefers-color-scheme: dark))
-             * cannot be evaluated in this subset; skip the
-             * block rather than applying it unconditionally
-             * — real sheets use such blocks exactly for
-             * environment adaptation (openbsd.css's dark
-             * block recolors #callout #E05434). */
-            return 0;
-        while (j < len && (web_isalnum(s[j]) || s[j] == '-')) {
-            if (tn < 15)
-                tok[tn++] = (char)web_lower(s[j]);
-            j++;
+    q->i = css_skip_ws(q->s, q->len, q->i);
+}
+
+/* read a lowercase identifier (letters, digits, '-', '_');
+   returns 0 when the cursor is not at an identifier */
+static int mq_ident(struct mq_cur *q, char *tok, int cap)
+{
+    int n = 0;
+    mq_skip(q);
+    if (q->i >= q->len ||
+        !(web_isalpha(q->s[q->i]) || q->s[q->i] == '-' ||
+          q->s[q->i] == '_'))
+        return 0;
+    while (q->i < q->len &&
+           (web_isalnum(q->s[q->i]) || q->s[q->i] == '-' ||
+            q->s[q->i] == '_')) {
+        if (n < cap - 1)
+            tok[n++] = (char)web_lower(q->s[q->i]);
+        q->i++;
+    }
+    tok[n] = 0;
+    return 1;
+}
+
+/* skip from inside a parenthesised feature to just past
+   its matching close paren (used on the poison path) */
+static void mq_skip_parens(struct mq_cur *q)
+{
+    int depth = 1;
+    while (q->i < q->len && depth) {
+        if (q->s[q->i] == '(')
+            depth++;
+        else if (q->s[q->i] == ')')
+            depth--;
+        q->i++;
+    }
+}
+
+/* parse a media length at the cursor into px*1000.
+   Units: px (and unitless), em/rem x16px (the MQ initial
+   font size), pt x4/3, vw/vh x viewport/100. Anything
+   else poisons the query. */
+static int mq_length(struct mq_cur *q, int *out_milli)
+{
+    long num = 0, frac = 0;
+    int ndig = 0, fdig = 0;
+    char unit[8];
+    mq_skip(q);
+    while (q->i < q->len && q->s[q->i] >= '0' &&
+           q->s[q->i] <= '9') {
+        num = num * 10 + (q->s[q->i] - '0');
+        q->i++;
+        ndig++;
+    }
+    if (q->i < q->len && q->s[q->i] == '.') {
+        q->i++;
+        while (q->i < q->len && q->s[q->i] >= '0' &&
+               q->s[q->i] <= '9' && fdig < 3) {
+            frac = frac * 10 + (q->s[q->i] - '0');
+            q->i++;
+            fdig++;
         }
-        if (tn == 0)
-            return 1;
-        tok[tn] = 0;
-        reads++;
-        if (s_eq(tok, "not"))
-            return 0;
-        if (s_eq(tok, "only"))
-            continue;
-        return s_eq(tok, "all") || s_eq(tok, "screen");
+        while (q->i < q->len && q->s[q->i] >= '0' &&
+               q->s[q->i] <= '9')
+            q->i++; /* past 3 decimals: value already set */
+        while (fdig < 3) {
+            frac *= 10;
+            fdig++;
+        }
+    }
+    if (!ndig) {
+        q->bad = 1;
+        return 0;
+    }
+    num = num * 1000 + frac; /* the value in milli-units */
+    if (!mq_ident(q, unit, (int)sizeof unit)) {
+        *out_milli = (int)num; /* unitless: read as px */
+        return 1;
+    }
+    if (s_eq(unit, "px"))
+        *out_milli = (int)num;
+    else if (s_eq(unit, "em") || s_eq(unit, "rem"))
+        *out_milli = (int)(num * 16);
+    else if (s_eq(unit, "pt"))
+        *out_milli = (int)(num * 4 / 3);
+    else if (s_eq(unit, "vw"))
+        *out_milli = (int)(num * CSS_MQ_VIEW_W / 100000);
+    else if (s_eq(unit, "vh"))
+        *out_milli = (int)(num * CSS_MQ_VIEW_H / 100000);
+    else {
+        q->bad = 1;
+        return 0;
     }
     return 1;
 }
 
-/* a media query list applies when any of its queries does;
+/* evaluate one parenthesised feature; the cursor is at
+   '('. Poison (unknown/malformed) sets q->bad and the
+   whole alternative evaluates false. */
+static int mq_feature(struct mq_cur *q)
+{
+    char name[32], val[16];
+    int is_w, is_h, mode; /* mode: 0 exact, 1 min, 2 max */
+    q->i++; /* the '(' */
+    if (!mq_ident(q, name, (int)sizeof name)) {
+        q->bad = 1;
+        mq_skip_parens(q);
+        return 0;
+    }
+    is_w = is_h = 0;
+    mode = 0;
+    if (s_eq(name, "width") || s_eq(name, "min-width") ||
+        s_eq(name, "max-width")) {
+        is_w = 1;
+        mode = s_eq(name, "min-width") ? 1
+               : s_eq(name, "max-width") ? 2 : 0;
+    } else if (s_eq(name, "height") ||
+               s_eq(name, "min-height") ||
+               s_eq(name, "max-height")) {
+        is_h = 1;
+        mode = s_eq(name, "min-height") ? 1
+               : s_eq(name, "max-height") ? 2 : 0;
+    } else if (!s_eq(name, "orientation")) {
+        q->bad = 1; /* unknown feature poisons the query */
+        mq_skip_parens(q);
+        return 0;
+    }
+    mq_skip(q);
+    if (q->i < q->len && q->s[q->i] == ')') {
+        q->i++;
+        /* boolean context: a dimension is non-zero; the
+           orientation always has a value; a min-/max-
+           prefix in boolean context is malformed */
+        if (mode)
+            q->bad = 1;
+        return !q->bad;
+    }
+    if (q->i >= q->len || q->s[q->i] != ':') {
+        q->bad = 1; /* range syntax etc: not supported */
+        mq_skip_parens(q);
+        return 0;
+    }
+    q->i++; /* the ':' */
+    if (!is_w && !is_h) { /* orientation: portrait|landscape */
+        int portrait = CSS_MQ_VIEW_H >= CSS_MQ_VIEW_W, r;
+        if (!mq_ident(q, val, (int)sizeof val)) {
+            q->bad = 1;
+            mq_skip_parens(q);
+            return 0;
+        }
+        if (s_eq(val, "portrait"))
+            r = portrait;
+        else if (s_eq(val, "landscape"))
+            r = !portrait;
+        else {
+            q->bad = 1;
+            mq_skip_parens(q);
+            return 0;
+        }
+        mq_skip(q);
+        if (q->i >= q->len || q->s[q->i] != ')') {
+            q->bad = 1;
+            mq_skip_parens(q);
+            return 0;
+        }
+        q->i++;
+        return r;
+    }
+    {
+        int lmilli = 0, actual = (is_w ? CSS_MQ_VIEW_W
+                                       : CSS_MQ_VIEW_H) * 1000, r;
+        if (!mq_length(q, &lmilli)) {
+            mq_skip_parens(q);
+            return 0;
+        }
+        mq_skip(q);
+        if (q->i >= q->len || q->s[q->i] != ')') {
+            q->bad = 1;
+            mq_skip_parens(q);
+            return 0;
+        }
+        q->i++;
+        r = mode == 1 ? actual >= lmilli
+            : mode == 2 ? actual <= lmilli
+                        : actual == lmilli;
+        return r;
+    }
+}
+
+/* one comma alternative of a media query list */
+static int mq_query(const u8 *s, int len)
+{
+    struct mq_cur q;
+    char tok[24];
+    int negate = 0, have_type = 0, type_ok = 1, result = 1;
+    int save;
+    q.s = s;
+    q.len = len;
+    q.i = 0;
+    q.bad = 0;
+    mq_skip(&q);
+    if (q.i >= len)
+        return 1; /* empty alternative: no restriction */
+    save = q.i;
+    if (mq_ident(&q, tok, (int)sizeof tok)) {
+        if (s_eq(tok, "not"))
+            negate = 1;
+        else if (!s_eq(tok, "only"))
+            q.i = save;
+    }
+    save = q.i;
+    if (mq_ident(&q, tok, (int)sizeof tok)) {
+        if (s_eq(tok, "and")) {
+            q.bad = 1; /* a query cannot start with "and" */
+        } else {
+            have_type = 1;
+            if (s_eq(tok, "all") || s_eq(tok, "screen"))
+                type_ok = 1;
+            else if (s_eq(tok, "print") || s_eq(tok, "speech") ||
+                     s_eq(tok, "tv") || s_eq(tok, "projection") ||
+                     s_eq(tok, "handheld") || s_eq(tok, "braille") ||
+                     s_eq(tok, "embossed") || s_eq(tok, "tty"))
+                type_ok = 0;
+            else
+                q.bad = 1; /* unknown type poisons */
+        }
+    } else
+        q.i = save;
+    {
+        int need_and = have_type;
+        for (;;) {
+            mq_skip(&q);
+            if (q.i >= q.len)
+                break;
+            if (need_and) {
+                if (!mq_ident(&q, tok, (int)sizeof tok) ||
+                    !s_eq(tok, "and")) {
+                    q.bad = 1;
+                    break;
+                }
+                mq_skip(&q);
+            }
+            if (q.i >= q.len || q.s[q.i] != '(') {
+                q.bad = 1;
+                break;
+            }
+            if (!mq_feature(&q))
+                result = 0;
+            if (q.bad)
+                break;
+            need_and = 1;
+        }
+    }
+    if (q.bad)
+        return 0;
+    result = type_ok && result;
+    return negate ? !result : result;
+}
+
+/* a media query list applies when any of its comma
+   alternatives does (commas inside parens do not split);
    an empty list applies (no restriction stated) */
 static int css_media_applies(const u8 *s, int len)
 {
-    int i = 0;
+    int i = 0, any = 0;
     if (len <= 0)
         return 1;
     while (i < len) {
-        int qs = i;
-        while (i < len && s[i] != ',')
+        int qs = i, depth = 0;
+        char quote = 0;
+        while (i < len) {
+            char c = (char)s[i];
+            if (quote) {
+                if (c == quote)
+                    quote = 0;
+            } else if (c == '"' || c == '\'')
+                quote = c;
+            else if (c == '(')
+                depth++;
+            else if (c == ')') {
+                if (depth)
+                    depth--;
+            } else if (c == ',' && depth == 0)
+                break;
             i++;
-        if (css_media_query(s + qs, i - qs))
-            return 1;
+        }
+        if (mq_query(s + qs, i - qs))
+            any = 1;
         if (i < len)
-            i++;
+            i++; /* the comma */
     }
-    return 0;
+    return any;
 }
 
 /* parse one <style> element's text into the rule table */
@@ -22071,12 +23441,16 @@ static void css_parse_sheet(const u8 *s, int len)
             }
             be = depth == 0 ? i - 1 : len;
             /* @media: the block's rules join the table when
-               its query list applies to our screen (CSS-S3);
+               its query list applies under CSS-S8 evaluation;
                every other @-block (@font-face, @keyframes
                ...) is skipped whole, as before */
-            if (css_at_name(s + ps, pe - ps, "@media") &&
-                css_media_applies(s + ps + 6, pe - ps - 6))
-                css_parse_sheet(s + bs, be - bs);
+            if (css_at_name(s + ps, pe - ps, "@media")) {
+                if (css_media_applies(s + ps + 6, pe - ps - 6)) {
+                    g_web_mq_hit++;
+                    css_parse_sheet(s + bs, be - bs);
+                } else
+                    g_web_mq_miss++;
+            }
             continue;
         }
         ds = i;
@@ -22130,6 +23504,11 @@ enum {
     CSP_OP, CSP_DECO, CSP_VIS, CSP_LS, /* CSS-S5 */
     CSP_POS, CSP_OT, CSP_OB, CSP_OL, CSP_OR,
     CSP_Z, /* CSS-S6 */
+    CSP_FDIR, CSP_FWRAP, CSP_FJUST, CSP_FALIGN,
+    CSP_FACONT, CSP_GAP, CSP_FGROW, CSP_FSHRINK,
+    CSP_FBASIS, CSP_FSELF, CSP_FORDER, /* CSS-S7 */
+    CSP_GTC, CSP_GTR, CSP_GCOL, CSP_GROWP,
+    CSP_GJITEMS, CSP_GJSELF, /* CSS-S9 */
     CSP_N
 };
 /* CSS-S5: the font-size resolution bases for the
@@ -22306,6 +23685,94 @@ static void css_apply(struct web_cstyle *st,
         st->zhas = 1;
         specs[CSP_Z] = spec;
     }
+    /* CSS-S7 */
+    if (d->has_fdir && spec >= specs[CSP_FDIR]) {
+        st->fdir = d->fdir;
+        specs[CSP_FDIR] = spec;
+    }
+    if (d->has_fwrap && spec >= specs[CSP_FWRAP]) {
+        st->fwrap = d->fwrap;
+        specs[CSP_FWRAP] = spec;
+    }
+    if (d->has_fjustify && spec >= specs[CSP_FJUST]) {
+        st->fjustify = d->fjustify;
+        specs[CSP_FJUST] = spec;
+    }
+    if (d->has_falign && spec >= specs[CSP_FALIGN]) {
+        st->falign = d->falign;
+        specs[CSP_FALIGN] = spec;
+    }
+    if (d->has_facontent && spec >= specs[CSP_FACONT]) {
+        st->facontent = d->facontent;
+        specs[CSP_FACONT] = spec;
+    }
+    if (d->has_gap && spec >= specs[CSP_GAP]) {
+        if (d->gapr != -9999)
+            st->gapr = d->gapr;
+        if (d->gapc != -9999)
+            st->gapc = d->gapc;
+        specs[CSP_GAP] = spec;
+    }
+    if (d->has_fgrow && spec >= specs[CSP_FGROW]) {
+        st->fgrow100 = d->fgrow100;
+        specs[CSP_FGROW] = spec;
+    }
+    if (d->has_fshrink && spec >= specs[CSP_FSHRINK]) {
+        st->fshrink100 = d->fshrink100;
+        specs[CSP_FSHRINK] = spec;
+    }
+    if (d->has_fbasis && spec >= specs[CSP_FBASIS]) {
+        st->fbasis_px = d->fbasis_px;
+        st->fbasis_pct = d->fbasis_pct;
+        specs[CSP_FBASIS] = spec;
+    }
+    if (d->has_fself && spec >= specs[CSP_FSELF]) {
+        st->falign_self = d->falign_self;
+        specs[CSP_FSELF] = spec;
+    }
+    if (d->has_forder && spec >= specs[CSP_FORDER]) {
+        st->forder = d->forder;
+        specs[CSP_FORDER] = spec;
+    }
+    /* CSS-S9 */
+    if (d->has_gtc && spec >= specs[CSP_GTC]) {
+        int k;
+        st->gtc_n = d->gtc_n;
+        for (k = 0; k < WEB_GRID_MAXTRACK; k++) {
+            st->gtc_kind[k] = d->gtc_kind[k];
+            st->gtc_val[k] = d->gtc_val[k];
+            st->gtc_min[k] = d->gtc_min[k];
+        }
+        specs[CSP_GTC] = spec;
+    }
+    if (d->has_gtr && spec >= specs[CSP_GTR]) {
+        int k;
+        st->gtr_n = d->gtr_n;
+        for (k = 0; k < WEB_GRID_MAXTRACK; k++) {
+            st->gtr_kind[k] = d->gtr_kind[k];
+            st->gtr_val[k] = d->gtr_val[k];
+            st->gtr_min[k] = d->gtr_min[k];
+        }
+        specs[CSP_GTR] = spec;
+    }
+    if (d->has_gcol && spec >= specs[CSP_GCOL]) {
+        st->gcol_s = d->gcol_s;
+        st->gcol_span = d->gcol_span;
+        specs[CSP_GCOL] = spec;
+    }
+    if (d->has_growp && spec >= specs[CSP_GROWP]) {
+        st->grow_s = d->grow_s;
+        st->grow_span = d->grow_span;
+        specs[CSP_GROWP] = spec;
+    }
+    if (d->has_gjitems && spec >= specs[CSP_GJITEMS]) {
+        st->gjitems = d->gjitems;
+        specs[CSP_GJITEMS] = spec;
+    }
+    if (d->has_gjself && spec >= specs[CSP_GJSELF]) {
+        st->gjself = d->gjself;
+        specs[CSP_GJSELF] = spec;
+    }
 }
 
 /* the computed style for one element: inheritance from the
@@ -22381,6 +23848,38 @@ static void web_cascade(const struct sel_ops *ops, int h,
     out->orpct = -1;
     out->z = 0;
     out->zhas = 0;
+    /* CSS-S7: flex fields are the element's own only */
+    out->fdir = 0;
+    out->fwrap = 0;
+    out->fjustify = 0;
+    out->falign = 0;
+    out->facontent = 0;
+    out->gapr = 0;
+    out->gapc = 0;
+    out->fgrow100 = 0;
+    out->fshrink100 = 100;
+    out->fbasis_px = -1;
+    out->fbasis_pct = -1;
+    out->falign_self = -1;
+    out->forder = 0;
+    /* CSS-S9: grid fields are the element's own only */
+    {
+        int k;
+        out->gtc_n = 0;
+        out->gtr_n = 0;
+        for (k = 0; k < WEB_GRID_MAXTRACK; k++) {
+            out->gtc_kind[k] = out->gtc_val[k] =
+                out->gtc_min[k] = 0;
+            out->gtr_kind[k] = out->gtr_val[k] =
+                out->gtr_min[k] = 0;
+        }
+    }
+    out->gjitems = 0;
+    out->gcol_s = 0;
+    out->gcol_span = 1;
+    out->grow_s = 0;
+    out->grow_span = 1;
+    out->gjself = -1;
     out->bcollapse = par->bcollapse; /* TABLE-S1: inherited */
     for (i = 0; i < CSP_N; i++)
         specs[i] = 0;
@@ -22562,6 +24061,18 @@ static int web_frame_finalize(struct web_frame *fr,
                               int idx)
 {
     int pad = 0, j;
+    /* CSS-S7: a flex container resolves its items
+       (translations, its own content height) before
+       any of the branches below finalize its box -
+       the item frames above it on the stack have
+       already recorded their ranges and heights. */
+    if (fr->flexc >= 0)
+        web_flex_close(fr);
+    /* CSS-S9: a grid container resolves its items
+       before its own box finalizes, exactly like a
+       flex container */
+    if (fr->gridc >= 0)
+        web_grid_close(fr);
     if (fr->flt >= 0) {
         struct web_float *F = &web_floats[fr->flt];
         int ctop = F->y + fr->bw2 + fr->pt;
@@ -22581,6 +24092,17 @@ static int web_frame_finalize(struct web_frame *fr,
             if (F->y + F->h > of->y_last)
                 of->y_last = F->y + F->h;
         }
+    } else if (fr->flexi >= 0) {
+        /* CSS-S7: a flex item frame closes (items carry
+           detach = 1 like abs frames, so this branch
+           must precede the detach branch) - its box and
+           ranges land in the container's plan for the
+           container-close resolution */
+        web_flex_item_finalize(fr);
+    } else if (fr->gridi >= 0) {
+        /* CSS-S9: a grid item frame closes (same
+           branch-order rule as the flex item branch) */
+        web_grid_item_finalize(fr);
     } else if (fr->detach) {
         /* CSS-S6: an abs/fixed frame closes. Its box
            takes its bottom edge from the subtree's
@@ -22883,6 +24405,12 @@ static void web_frame_push(const char *name,
     fr->pos = st->pos;
     fr->posidx = -1;
     fr->detach = 0;
+    fr->flexc = -1; /* CSS-S7 */
+    fr->flexp = -1;
+    fr->flexi = -1;
+    fr->gridc = -1; /* CSS-S9 */
+    fr->gridp = -1;
+    fr->gridi = -1;
     fr->lfirst = g_web_nlines;
     fr->bfirst = g_web_nboxes;
     fr->ffirst = g_web_nfloats;
@@ -23003,6 +24531,31 @@ static void web_frame_push(const char *name,
         g_web_line_gap = 0;
         g_web_cb_x = boxx + bw + st->pl;
         g_web_cb_w = cw;
+        return;
+    }
+    if (st->pos < 2 && g_web_nframes >= 2 &&
+        web_frames[g_web_nframes - 2].gridc >= 0 &&
+        web_grid_item_begin(fr, st)) {
+        /* CSS-S9: a direct child of a grid container
+           is claimed as a grid item (same rules as the
+           flex claim beside it: position < 2, float
+           ignored; a failed claim falls through to the
+           ordinary paths - a stated degradation, never
+           a crash) */
+        return;
+    }
+    if (st->pos < 2 && g_web_nframes >= 2 &&
+        web_frames[g_web_nframes - 2].flexc >= 0 &&
+        web_flex_item_begin(fr, st)) {
+        /* CSS-S7: a direct child of a flex container
+           (position < 2 - an abs child is not a flex
+           item and took the branch above) is claimed
+           as a flex item; float on an item is ignored,
+           as the spec says. When the claim fails (the
+           scan and the live pass disagree, or the plan
+           has no slot left) the element falls through
+           to the ordinary paths below - a stated
+           degradation, never a crash. */
         return;
     }
     if (st->fl) {
@@ -23416,6 +24969,11 @@ static void web_field_block(int fi)
     static char txt[384];
     struct web_line *L;
     int n = 0, i;
+    /* CSS-S7: a control directly inside a flex
+       container is anonymous-run content */
+    web_flex_anon_ensure();
+    /* CSS-S9: the same inside a grid container */
+    web_grid_anon_ensure();
     web_flush_line();
     web_text_break();
     txt[0] = 0;
@@ -27879,7 +29437,7 @@ static void web_table_scan(const u8 *s, int from, int to,
                     web_push(name, &cst);
                     if (st.in_cell && !st.cell_ignored &&
                         (web_is_block(name) ||
-                         s_eq(name, "h1") || cst.disp == 3))
+                         s_eq(name, "h1") || cst.disp >= 3))
                         web_tblscan_finish_line(&st);
                     if (selfclose)
                         web_pop_through(name, 0);
@@ -28706,6 +30264,2841 @@ static int web_tbl_open_table(const u8 *s, int len, int p,
     return content_from;
 }
 
+/* ================= CSS-S7: the flex engine =================
+   The model, stated once here:
+
+   - When a block-level element's computed display is
+     flex / inline-flex, web_flex_begin (called from
+     web_parse right after its frame opens) runs a
+     shadow measurement scan over the element's byte
+     span (web_flex_scan, the TABLE-S1 idiom: same
+     style-stack discipline, selector state snapshotted
+     and rolled back, no layout side effects). The scan
+     enumerates the container's items in document order:
+     element children that open a layout frame, <img>
+     children, and anonymous items (runs of inline
+     content between them). Per item it records the
+     flex properties and the content's preferred width
+     (widest unwrapped line, mirroring web_put_tok) and
+     min-content width (widest unbreakable word).
+   - Row direction resolves sizes before the live pass
+     (text must wrap at the final width): the base size
+     is flex-basis, else width, else the preferred
+     width; free space goes to flex-grow factors
+     (integer shares, remainder to the last grower);
+     overflow comes off by flex-shrink weighted by
+     shrink x base, floored at min-content. Lines wrap
+     greedily by hypothetical sizes when flex-wrap is
+     on. justify-content distributes whatever free
+     space the factors left. row-reverse mirrors the
+     resolved margin-box offsets.
+   - The live pass lays each item out in a detached
+     frame at its slot (web_flex_item_begin): row items
+     at their final x and content width, provisional
+     y = the container's content top; column items at
+     their final x/width (the align plan) and a
+     provisional stacked y. Anonymous runs are laid out
+     as lines directly in the container frame with the
+     cb temporarily set to the run's slot.
+   - At container close (web_flex_close, from
+     web_frame_finalize) the cross axis (row) or the
+     main axis (column: grow/shrink/justify over the
+     measured heights) is resolved and every item's
+     paint records are translated by the resulting dy
+     (all close-time motion is vertical - the other
+     axis was final at open). The container's content
+     height is handed to its frame as hspec, so its own
+     box and the following flow come out right.
+   Stated approximations: column-reverse lays out as
+   column; an item's height never feeds back into its
+   width (no aspect-ratio / two-pass sizing); shrink
+   in column direction clamps the item's box (content
+   may overflow); anonymous items cannot grow in
+   column direction (no box to extend - the space is
+   still reserved); inline-block children merge into
+   anonymous runs; a <table> child is not an item (the
+   table engine lays it out in flow); percent gaps and
+   percent flex-basis resolve against the container's
+   content width (basis) or are not resolved (gap);
+   items paint in document order (no order-aware
+   stacking). */
+
+/* the '<' of the matching close tag for the element
+   whose content starts at from (same-name nesting
+   counted, raw text and comments skipped); len when
+   there is none - the web_tbl_find_end idiom */
+static int web_flex_find_end(const u8 *s, int len, int from,
+                              const char *name)
+{
+    int i = from, depth = 1;
+    char tname[20];
+    int closing, p, tend;
+    while (i < len) {
+        if (s[i] != '<') {
+            i++;
+            continue;
+        }
+        if (i + 3 < len && s[i + 1] == '!' &&
+            s[i + 2] == '-' && s[i + 3] == '-') {
+            i += 4;
+            while (i + 2 < len &&
+                   !(s[i] == '-' && s[i + 1] == '-' &&
+                     s[i + 2] == '>'))
+                i++;
+            i = i + 2 < len ? i + 3 : len;
+            continue;
+        }
+        if (i + 1 < len && (s[i + 1] == '!' ||
+                            s[i + 1] == '?')) {
+            while (i < len && s[i] != '>')
+                i++;
+            if (i < len)
+                i++;
+            continue;
+        }
+        if (!web_tbl_tag(s, len, i, tname, &closing, &p,
+                         &tend)) {
+            i++;
+            continue;
+        }
+        if (!closing && web_tbl_is_raw(tname)) {
+            i = web_skip_content(
+                s, len, tend < len ? tend + 1 : len, tname);
+            continue;
+        }
+        if (s_eq(tname, name)) {
+            if (closing) {
+                depth--;
+                if (depth == 0)
+                    return i;
+            } else if (!(tend > p && s[tend - 1] == '/')) {
+                depth++;
+            }
+        }
+        i = tend < len ? tend + 1 : len;
+    }
+    return len;
+}
+
+/* the measurement accumulator: web_tblscan's, restated
+   for items (the widest unwrapped line and the widest
+   unbreakable word of a subtree's text) */
+struct web_fxmeas {
+    int line, pref, word, minw, prev_space, any;
+};
+static void web_fx_finish_word(struct web_fxmeas *m)
+{
+    if (m->word > m->minw)
+        m->minw = m->word;
+    m->word = 0;
+}
+static void web_fx_finish_line(struct web_fxmeas *m)
+{
+    web_fx_finish_word(m);
+    if (m->line > m->pref)
+        m->pref = m->line;
+    m->line = 0;
+    m->prev_space = 1;
+}
+static void web_fx_cp(struct web_fxmeas *m, u32 cp)
+{
+    if (cp == 0x7F || (cp < 0x20 && cp != ' '))
+        cp = ' ';
+    if (cp == ' ') {
+        web_fx_finish_word(m);
+        if (m->prev_space)
+            return;
+        m->prev_space = 1;
+    } else {
+        m->prev_space = 0;
+        m->any = 1;
+        if (!glyph_exists(cp))
+            cp = 0xB7;
+    }
+    m->line += web_adv_cp(cp);
+    if (cp != ' ')
+        m->word += web_adv_cp(cp);
+}
+static void web_fx_text(struct web_fxmeas *m, const u8 *s,
+                        int i, int j)
+{
+    while (i < j) {
+        u32 cp;
+        int adv;
+        if (s[i] == '&') {
+            u32 ecp;
+            int used;
+            if (web_entity(s + i, j - i, &ecp, &used)) {
+                web_fx_cp(m, ecp);
+                i += used;
+                continue;
+            }
+        }
+        if (j - i >= 4) {
+            adv = utf8_next((const char *)s + i, &cp);
+        } else {
+            char tmp[8];
+            int k;
+            for (k = 0; k < 8; k++)
+                tmp[k] = 0;
+            for (k = 0; k < j - i; k++)
+                tmp[k] = (char)s[i + k];
+            adv = utf8_next(tmp, &cp);
+            if (adv > j - i)
+                adv = j - i;
+        }
+        web_fx_cp(m, cp);
+        i += adv;
+    }
+}
+
+static void web_flex_facts(struct web_flexitem *IT,
+                           const struct web_cstyle *cst)
+{
+    int z;
+    for (z = 0; z < (int)sizeof *IT; z++)
+        ((char *)IT)[z] = 0;
+    IT->box = -1;
+    IT->l0 = IT->l1 = -1;
+    IT->order = cst->forder;
+    IT->grow100 = cst->fgrow100;
+    IT->shrink100 = cst->fshrink100;
+    IT->basis_px = cst->fbasis_px;
+    IT->basis_pct = cst->fbasis_pct;
+    IT->wpx = cst->wpx;
+    IT->wpct = cst->wpct;
+    IT->hpx = cst->hpx;
+    IT->hpct = cst->hpct;
+    IT->ml = cst->ml;
+    IT->mr = cst->mr;
+    IT->mt = cst->mt;
+    IT->mb = cst->mb;
+    IT->pl = cst->pl;
+    IT->pr = cst->pr;
+    IT->pt = cst->pt;
+    IT->pb = cst->pb;
+    IT->bw = cst->bsolid ? cst->bw : 0;
+    IT->align_self = cst->falign_self;
+}
+
+/* selector-state snapshot for the scan (the table
+   scan's discipline, one level - scans never nest) */
+static struct sel_desc fx_sv_stack[SEL_DEPTH];
+static struct sel_desc fx_sv_hist[SEL_DEPTH][SEL_HISTN];
+static struct sel_desc fx_sv_last;
+static char fx_sv_last_name[20];
+static int fx_sv_cnt[SEL_DEPTH], fx_sv_histn[SEL_DEPTH];
+static int fx_sv_selsp, fx_sv_fresh;
+static int g_flex_scan_busy;
+
+static int web_flex_scan(const u8 *s, int len, int from,
+                         const char *name,
+                         const struct web_cstyle *cst,
+                         struct web_flex *F)
+{
+    int end, i, sv_sp = g_web_sp, depth = 0, ok = 1;
+    int sv_base = sv_sp < SEL_DEPTH ? sv_sp : SEL_DEPTH;
+    struct web_fxmeas anon, meas;
+    int cur = -1; /* item being measured; -1 = the
+                     anonymous accumulator is current */
+    int a, b2;
+    if (g_flex_scan_busy)
+        return 0;
+    end = web_flex_find_end(s, len, from, name);
+    for (a = 0; a < (int)sizeof anon; a++)
+        ((char *)&anon)[a] = 0;
+    for (a = 0; a < (int)sizeof meas; a++)
+        ((char *)&meas)[a] = 0;
+    anon.prev_space = 1;
+    meas.prev_space = 1;
+    fx_sv_selsp = g_sel_sp;
+    for (a = 0; a < SEL_DEPTH; a++) {
+        fx_sv_cnt[a] = sel_cnt[a];
+        fx_sv_histn[a] = sel_histn[a];
+    }
+    for (a = sv_base; a < SEL_DEPTH; a++) {
+        fx_sv_stack[a] = sel_stack[a];
+        for (b2 = 0; b2 < SEL_HISTN; b2++)
+            fx_sv_hist[a][b2] = sel_hist[a][b2];
+    }
+    fx_sv_last = g_sel_last;
+    web_scopy(fx_sv_last_name, g_sel_last_name, 20);
+    fx_sv_fresh = g_sel_last_fresh;
+    g_flex_scan_busy = 1;
+    g_web_in_scan++;
+    web_push(name, cst);
+    i = from;
+    while (i < end && ok) {
+        if (s[i] != '<') {
+            int j = i;
+            while (j < end && s[j] != '<')
+                j++;
+            web_fx_text(cur >= 0 ? &meas : &anon, s, i, j);
+            i = j;
+            continue;
+        }
+        if (i + 3 < end && s[i + 1] == '!' &&
+            s[i + 2] == '-' && s[i + 3] == '-') {
+            i += 4;
+            while (i + 2 < end &&
+                   !(s[i] == '-' && s[i + 1] == '-' &&
+                     s[i + 2] == '>'))
+                i++;
+            i = i + 2 < end ? i + 3 : end;
+            continue;
+        }
+        if (i + 1 < end && (s[i + 1] == '!' ||
+                            s[i + 1] == '?')) {
+            while (i < end && s[i] != '>')
+                i++;
+            if (i < end)
+                i++;
+            continue;
+        }
+        {
+            char tname[20];
+            int closing, p, tend, selfclose;
+            struct web_cstyle cst2;
+            if (!web_tbl_tag(s, end, i, tname, &closing,
+                             &p, &tend)) {
+                web_fx_cp(cur >= 0 ? &meas : &anon, '<');
+                i++;
+                continue;
+            }
+            selfclose = tend > p && s[tend - 1] == '/';
+            if (!closing &&
+                (s_eq(tname, "script") ||
+                 s_eq(tname, "style") ||
+                 s_eq(tname, "title"))) {
+                i = web_skip_content(
+                    s, end, tend < end ? tend + 1 : end,
+                    tname);
+                continue;
+            }
+            if (!closing && (s_eq(tname, "textarea") ||
+                             s_eq(tname, "select"))) {
+                struct web_fxmeas *m =
+                    cur >= 0 ? &meas : &anon;
+                web_fx_finish_line(m);
+                if (m->line + 200 > m->pref)
+                    m->pref = m->line + 200;
+                m->any = 1;
+                i = web_skip_content(
+                    s, end, tend < end ? tend + 1 : end,
+                    tname);
+                continue;
+            }
+            if (!closing && s_eq(tname, "table") &&
+                depth == 0) {
+                /* a table child is not a flex item:
+                   the table engine lays it out in
+                   flow (stated); skip its span so its
+                   text cannot pollute a run */
+                int te = web_flex_find_end(
+                    s, end, tend < end ? tend + 1 : end,
+                    "table");
+                if (te < end) {
+                    int cl, cp2, ct2;
+                    if (web_tbl_tag(s, end, te, tname,
+                                    &cl, &cp2, &ct2))
+                        te = ct2 < end ? ct2 + 1 : end;
+                    else
+                        te = end;
+                }
+                i = te;
+                continue;
+            }
+            if (closing) {
+                int fp = web_is_block(tname) ||
+                         s_eq(tname, "h1");
+                web_pop_through(tname, 0);
+                if (fp && depth >= 2) {
+                    web_fx_finish_line(&meas);
+                    depth--;
+                } else if (fp && depth == 1) {
+                    web_fx_finish_line(&meas);
+                    F->it[cur].prefW = meas.pref;
+                    F->it[cur].minW = meas.minw;
+                    cur = -1;
+                    depth = 0;
+                }
+                i = tend < end ? tend + 1 : end;
+                continue;
+            }
+            /* a start tag: its computed style first */
+            web_compute_style(tname, s, p, tend,
+                              s_eq(tname, "a"), &cst2);
+            {
+                int is_void = s_eq(tname, "br") ||
+                    s_eq(tname, "img") ||
+                    s_eq(tname, "hr") ||
+                    s_eq(tname, "meta") ||
+                    s_eq(tname, "input") ||
+                    s_eq(tname, "area") ||
+                    s_eq(tname, "base") ||
+                    s_eq(tname, "col") ||
+                    s_eq(tname, "embed") ||
+                    s_eq(tname, "source") ||
+                    s_eq(tname, "track") ||
+                    s_eq(tname, "wbr");
+                int fp;
+                if (cst2.hidden && !is_void) {
+                    i = web_skip_content(
+                        s, end,
+                        tend < end ? tend + 1 : end, tname);
+                    continue;
+                }
+                if (s_eq(tname, "br")) {
+                    web_fx_finish_line(cur >= 0 ? &meas
+                                                : &anon);
+                    i = tend < end ? tend + 1 : end;
+                    continue;
+                }
+                if (s_eq(tname, "img")) {
+                    static char wab[16], hab[16];
+                    int wattr = 0, hattr = 0, pxv, fw, fh;
+                    if (web_attr(s, p, tend, "width", wab,
+                                 (int)sizeof wab) &&
+                        css_px(wab, &pxv))
+                        wattr = pxv;
+                    if (web_attr(s, p, tend, "height", hab,
+                                 (int)sizeof hab) &&
+                        css_px(hab, &pxv))
+                        hattr = pxv;
+                    web_img_fixed(&cst2, wattr, hattr,
+                                  &fw, &fh);
+                    if (fw <= 0)
+                        fw = 240;
+                    if (depth == 0 && !cst2.fl) {
+                        /* an <img> child is its own
+                           item (a floated one merges
+                           into the run instead - the
+                           live pass floats it) */
+                        web_fx_finish_line(&anon);
+                        if (anon.any) {
+                            if (F->n >= WEB_FLEX_MAXITEMS) {
+                                ok = 0;
+                                break;
+                            }
+                            web_flex_facts(&F->it[F->n],
+                                           &cst2);
+                            F->it[F->n].anon = 1;
+                            F->it[F->n].order = 0;
+                            F->it[F->n].grow100 = 0;
+                            F->it[F->n].shrink100 = 100;
+                            F->it[F->n].basis_px = -1;
+                            F->it[F->n].basis_pct = -1;
+                            F->it[F->n].wpx = -1;
+                            F->it[F->n].wpct = -1;
+                            F->it[F->n].hpx = -1;
+                            F->it[F->n].hpct = -1;
+                            F->it[F->n].align_self = -1;
+                            F->it[F->n].ml = F->it[F->n].mr =
+                                F->it[F->n].mt = F->it[F->n].mb =
+                                F->it[F->n].pl = F->it[F->n].pr =
+                                F->it[F->n].pt = F->it[F->n].pb =
+                                F->it[F->n].bw = 0;
+                            F->it[F->n].prefW = anon.pref;
+                            F->it[F->n].minW = anon.minw;
+                            F->n++;
+                            for (a = 0;
+                                 a < (int)sizeof anon; a++)
+                                ((char *)&anon)[a] = 0;
+                            anon.prev_space = 1;
+                        }
+                        if (F->n >= WEB_FLEX_MAXITEMS) {
+                            ok = 0;
+                            break;
+                        }
+                        web_flex_facts(&F->it[F->n], &cst2);
+                        F->it[F->n].isimg = 1;
+                        F->it[F->n].prefW = fw;
+                        F->it[F->n].minW = fw;
+                        F->n++;
+                    } else {
+                        struct web_fxmeas *m =
+                            cur >= 0 ? &meas : &anon;
+                        web_fx_finish_line(m);
+                        if (fw > m->pref)
+                            m->pref = fw;
+                        if (fw > m->minw)
+                            m->minw = fw;
+                        m->any = 1;
+                    }
+                    i = tend < end ? tend + 1 : end;
+                    continue;
+                }
+                if (s_eq(tname, "input")) {
+                    struct web_fxmeas *m =
+                        cur >= 0 ? &meas : &anon;
+                    m->line += 160;
+                    m->any = 1;
+                    i = tend < end ? tend + 1 : end;
+                    continue;
+                }
+                fp = web_is_block(tname) ||
+                     s_eq(tname, "h1") || cst2.disp >= 3;
+                if (fp && depth == 0 && cst2.pos >= 2) {
+                    /* an abs/fixed child is not a flex
+                       item (the spec rule the live
+                       pass follows); skip its span */
+                    int te = web_flex_find_end(
+                        s, end,
+                        tend < end ? tend + 1 : end, tname);
+                    if (te < end) {
+                        int cl, cp2, ct2;
+                        char tn2[20];
+                        if (web_tbl_tag(s, end, te, tn2,
+                                        &cl, &cp2, &ct2))
+                            te = ct2 < end ? ct2 + 1 : end;
+                        else
+                            te = end;
+                    }
+                    i = te;
+                    continue;
+                }
+                if (fp && depth == 0) {
+                    /* an element item starts: the
+                       anonymous run before it closes
+                       first */
+                    web_fx_finish_line(&anon);
+                    if (anon.any) {
+                        if (F->n >= WEB_FLEX_MAXITEMS) {
+                            ok = 0;
+                            break;
+                        }
+                        web_flex_facts(&F->it[F->n],
+                                       &cst2);
+                        F->it[F->n].anon = 1;
+                        F->it[F->n].order = 0;
+                        F->it[F->n].grow100 = 0;
+                        F->it[F->n].shrink100 = 100;
+                        F->it[F->n].basis_px = -1;
+                        F->it[F->n].basis_pct = -1;
+                        F->it[F->n].wpx = -1;
+                        F->it[F->n].wpct = -1;
+                        F->it[F->n].hpx = -1;
+                        F->it[F->n].hpct = -1;
+                        F->it[F->n].align_self = -1;
+                        F->it[F->n].ml = F->it[F->n].mr =
+                            F->it[F->n].mt = F->it[F->n].mb =
+                            F->it[F->n].pl = F->it[F->n].pr =
+                            F->it[F->n].pt = F->it[F->n].pb =
+                            F->it[F->n].bw = 0;
+                        F->it[F->n].prefW = anon.pref;
+                        F->it[F->n].minW = anon.minw;
+                        F->n++;
+                        for (a = 0; a < (int)sizeof anon;
+                             a++)
+                            ((char *)&anon)[a] = 0;
+                        anon.prev_space = 1;
+                    }
+                    if (F->n >= WEB_FLEX_MAXITEMS) {
+                        ok = 0;
+                        break;
+                    }
+                    cur = F->n++;
+                    web_flex_facts(&F->it[cur], &cst2);
+                    for (a = 0; a < (int)sizeof meas; a++)
+                        ((char *)&meas)[a] = 0;
+                    meas.prev_space = 1;
+                    depth = 1;
+                    web_push(tname, &cst2);
+                    if (selfclose) {
+                        F->it[cur].prefW = 0;
+                        F->it[cur].minW = 0;
+                        cur = -1;
+                        depth = 0;
+                        web_pop_through(tname, 0);
+                    }
+                    i = tend < end ? tend + 1 : end;
+                    continue;
+                }
+                if (fp) {
+                    web_fx_finish_line(&meas);
+                    depth++;
+                    web_push(tname, &cst2);
+                    if (selfclose) {
+                        depth--;
+                        web_pop_through(tname, 0);
+                    }
+                    i = tend < end ? tend + 1 : end;
+                    continue;
+                }
+                /* inline content: style bookkeeping
+                   only; its text feeds the current
+                   measurement */
+                if (!is_void) {
+                    web_push(tname, &cst2);
+                    if (selfclose)
+                        web_pop_through(tname, 0);
+                }
+                i = tend < end ? tend + 1 : end;
+                continue;
+            }
+        }
+    }
+    if (cur >= 0) {
+        web_fx_finish_line(&meas);
+        F->it[cur].prefW = meas.pref;
+        F->it[cur].minW = meas.minw;
+    } else if (ok) {
+        web_fx_finish_line(&anon);
+        if (anon.any && F->n < WEB_FLEX_MAXITEMS) {
+            struct web_cstyle cst2;
+            int z;
+            for (z = 0; z < (int)sizeof cst2; z++)
+                ((char *)&cst2)[z] = 0;
+            web_flex_facts(&F->it[F->n], &cst2);
+            F->it[F->n].anon = 1;
+            F->it[F->n].shrink100 = 100;
+            F->it[F->n].basis_px = -1;
+            F->it[F->n].basis_pct = -1;
+            F->it[F->n].wpx = -1;
+            F->it[F->n].wpct = -1;
+            F->it[F->n].hpx = -1;
+            F->it[F->n].hpct = -1;
+            F->it[F->n].align_self = -1;
+            F->it[F->n].prefW = anon.pref;
+            F->it[F->n].minW = anon.minw;
+            F->n++;
+        } else if (anon.any) {
+            ok = 0;
+        }
+    }
+    g_web_sp = sv_sp;
+    g_web_cur_scale = web_eff()->scale;
+    g_web_cur_fs = web_eff()->fs1000;
+    g_web_in_scan--;
+    {
+        int a2, b3;
+        g_sel_sp = fx_sv_selsp;
+        for (a2 = 0; a2 < SEL_DEPTH; a2++) {
+            sel_cnt[a2] = fx_sv_cnt[a2];
+            sel_histn[a2] = fx_sv_histn[a2];
+        }
+        for (a2 = sv_base; a2 < SEL_DEPTH; a2++) {
+            sel_stack[a2] = fx_sv_stack[a2];
+            for (b3 = 0; b3 < SEL_HISTN; b3++)
+                sel_hist[a2][b3] = fx_sv_hist[a2][b3];
+        }
+        g_sel_last = fx_sv_last;
+        web_scopy(g_sel_last_name, fx_sv_last_name, 20);
+        g_sel_last_fresh = fx_sv_fresh;
+    }
+    g_flex_scan_busy = 0;
+    return ok && F->n > 0;
+}
+
+/* visual order: indices sorted by (order, document
+   order), the CSS painting/layout order for items */
+static void web_flex_visual(const struct web_flex *F,
+                            int *idx)
+{
+    int i, j;
+    for (i = 0; i < F->n; i++)
+        idx[i] = i;
+    for (i = 1; i < F->n; i++) {
+        int v = idx[i];
+        j = i - 1;
+        while (j >= 0 &&
+               (F->it[idx[j]].order > F->it[v].order ||
+                (F->it[idx[j]].order == F->it[v].order &&
+                 idx[j] > v))) {
+            idx[j + 1] = idx[j];
+            j--;
+        }
+        idx[j + 1] = v;
+    }
+}
+
+static int web_flex_resolve(int px, int pct, int basis)
+{
+    if (px < 0 && pct < 0)
+        return -1;
+    return web_resolve_len(px, pct, basis);
+}
+
+static void web_flex_plan_row(struct web_flex *F)
+{
+    int idx[WEB_FLEX_MAXITEMS];
+    int base[WEB_FLEX_MAXITEMS];
+    int extras[WEB_FLEX_MAXITEMS];
+    int i, r, cw = F->cw > 0 ? F->cw : 1;
+    web_flex_visual(F, idx);
+    for (i = 0; i < F->n; i++) {
+        struct web_flexitem *IT = &F->it[i];
+        int b = web_flex_resolve(IT->basis_px,
+                                 IT->basis_pct, cw);
+        if (b < 0)
+            b = web_flex_resolve(IT->wpx, IT->wpct, cw);
+        if (b < 0)
+            b = IT->prefW;
+        if (b < 0)
+            b = 0;
+        base[i] = b;
+        extras[i] = IT->ml + IT->mr + IT->pl + IT->pr +
+                    2 * IT->bw;
+        IT->main_sz = b;
+        IT->row = 0;
+    }
+    F->nrows = F->n > 0 ? 1 : 0;
+    if (F->wrap) {
+        int used = 0, row = 0;
+        for (i = 0; i < F->n; i++) {
+            int id = idx[i];
+            int need = base[id] + extras[id];
+            if (used > 0 && used + F->gapc + need > cw) {
+                row++;
+                used = 0;
+            }
+            F->it[id].row = row;
+            used += (used > 0 ? F->gapc : 0) + need;
+        }
+        F->nrows = F->n > 0 ? row + 1 : 0;
+    }
+    for (r = 0; r < F->nrows; r++) {
+        int k = 0, total = 0, free, sgrow = 0, i2;
+        int lastgrow = -1, distributed = 0;
+        for (i = 0; i < F->n; i++) {
+            int id = idx[i];
+            if (F->it[id].row != r)
+                continue;
+            k++;
+            total += base[id] + extras[id];
+            if (F->it[id].grow100 > 0) {
+                sgrow += F->it[id].grow100;
+                lastgrow = id;
+            }
+        }
+        if (k > 1)
+            total += F->gapc * (k - 1);
+        free = cw - total;
+        if (free > 0 && sgrow > 0) {
+            for (i = 0; i < F->n; i++) {
+                int id = idx[i], share = 0;
+                if (F->it[id].row != r ||
+                    F->it[id].grow100 <= 0)
+                    continue;
+                if (id == lastgrow)
+                    share = free - distributed;
+                else {
+                    share = free * F->it[id].grow100 /
+                            sgrow;
+                    distributed += share;
+                }
+                F->it[id].main_sz = base[id] + share;
+            }
+        } else if (free < 0) {
+            int deficit = -free, denom = 0, lastshrink = -1;
+            int dcut = 0;
+            for (i = 0; i < F->n; i++) {
+                int id = idx[i];
+                if (F->it[id].row == r &&
+                    F->it[id].shrink100 > 0 &&
+                    base[id] > 0) {
+                    denom += F->it[id].shrink100 *
+                             base[id];
+                    lastshrink = id;
+                }
+            }
+            if (denom > 0) {
+                for (i = 0; i < F->n; i++) {
+                    int id = idx[i], cut = 0, ns;
+                    if (F->it[id].row != r ||
+                        F->it[id].shrink100 <= 0)
+                        continue;
+                    if (id == lastshrink)
+                        cut = deficit - dcut;
+                    else {
+                        cut = deficit *
+                              (F->it[id].shrink100 *
+                               base[id]) /
+                              denom;
+                        dcut += cut;
+                    }
+                    ns = base[id] - cut;
+                    if (ns < F->it[id].minW)
+                        ns = F->it[id].minW;
+                    if (ns < 0)
+                        ns = 0;
+                    F->it[id].main_sz = ns;
+                }
+            }
+        }
+        /* justify whatever free space the factors
+           left (none when grow consumed it) */
+        {
+            int total2 = 0, free2, jo = 0, extra = 0,
+                cursor, seen = 0;
+            for (i = 0; i < F->n; i++) {
+                int id = idx[i];
+                if (F->it[id].row != r)
+                    continue;
+                total2 += F->it[id].main_sz + extras[id];
+            }
+            if (k > 1)
+                total2 += F->gapc * (k - 1);
+            free2 = cw - total2;
+            if (free2 > 0) {
+                if (F->justify == 1) {
+                    jo = free2 / 2;
+                } else if (F->justify == 2) {
+                    jo = free2;
+                } else if (F->justify == 3 && k > 1) {
+                    extra = free2 / (k - 1);
+                } else if (F->justify == 4 && k > 0) {
+                    extra = free2 / k;
+                    jo = extra / 2;
+                } else if (F->justify == 5) {
+                    extra = free2 / (k + 1);
+                    jo = extra;
+                }
+            }
+            cursor = jo;
+            for (i2 = 0; i2 < F->n; i2++) {
+                int id = idx[i2];
+                if (F->it[id].row != r)
+                    continue;
+                F->it[id].main_off = cursor;
+                cursor += F->it[id].main_sz + extras[id] +
+                          F->gapc + extra;
+                seen++;
+                (void)seen;
+            }
+            if (F->dir == 1) {
+                for (i = 0; i < F->n; i++) {
+                    int id = idx[i];
+                    if (F->it[id].row != r)
+                        continue;
+                    F->it[id].main_off =
+                        cw - (F->it[id].main_off +
+                              F->it[id].main_sz +
+                              extras[id]);
+                }
+            }
+        }
+    }
+}
+
+static void web_flex_plan_col(struct web_flex *F)
+{
+    int i, cw = F->cw > 0 ? F->cw : 1;
+    F->nrows = 1;
+    for (i = 0; i < F->n; i++) {
+        struct web_flexitem *IT = &F->it[i];
+        int align = IT->align_self >= 0 ? IT->align_self
+                                        : F->align;
+        int extras = IT->pl + IT->pr + 2 * IT->bw;
+        int content = web_flex_resolve(IT->wpx, IT->wpct,
+                                       cw);
+        int mbw;
+        if (content < 0) {
+            if (align == 0) {
+                content = cw - IT->ml - IT->mr - extras;
+            } else {
+                int avail = cw - IT->ml - IT->mr - extras;
+                content = IT->prefW;
+                if (content > avail)
+                    content = avail;
+            }
+        }
+        if (content < 0)
+            content = 0;
+        IT->cross_sz = content;
+        mbw = content + extras + IT->ml + IT->mr;
+        IT->cross_off = align == 2
+                            ? (cw - mbw) / 2
+                            : align == 3 ? cw - mbw : 0;
+        if (IT->cross_off < 0)
+            IT->cross_off = 0;
+    }
+}
+
+/* line tops, recomputed the renderer's way (pinned
+   lines at their yfix, the rest accumulated) */
+static int web_flex_tops[WEB_MAXLINES];
+static void web_flex_compute_tops(void)
+{
+    int i, ry = 0;
+    for (i = 0; i < g_web_nlines; i++) {
+        struct web_line *L = &web_lines[i];
+        if (L->yfix >= 0) {
+            web_flex_tops[i] = L->yfix;
+        } else {
+            ry += L->gap;
+            web_flex_tops[i] = ry;
+            ry += web_line_h(L);
+        }
+    }
+}
+static int web_flex_box_h(const struct web_box *B)
+{
+    if (B->l0 < 0 || B->l0 >= g_web_nlines ||
+        B->l1 < B->l0 || B->l1 >= g_web_nlines)
+        return 0;
+    web_flex_compute_tops();
+    return web_flex_tops[B->l1] +
+           web_line_h(&web_lines[B->l1]) + B->ebot -
+           (web_flex_tops[B->l0] - B->etop);
+}
+static int web_flex_box_top(const struct web_box *B)
+{
+    if (B->l0 < 0 || B->l0 >= g_web_nlines)
+        return 0;
+    web_flex_compute_tops();
+    return web_flex_tops[B->l0] - B->etop;
+}
+static int web_flex_range_h(int l0, int l1)
+{
+    if (l0 < 0 || l1 < l0 || l1 >= g_web_nlines)
+        return 0;
+    web_flex_compute_tops();
+    return web_flex_tops[l1] +
+           web_line_h(&web_lines[l1]) -
+           web_flex_tops[l0];
+}
+static int web_flex_range_top(int l0)
+{
+    if (l0 < 0 || l0 >= g_web_nlines)
+        return 0;
+    web_flex_compute_tops();
+    return web_flex_tops[l0];
+}
+
+static void web_flex_translate(struct web_flexitem *IT,
+                               int dy)
+{
+    int i;
+    if (!dy)
+        return;
+    for (i = IT->l0; i <= IT->l1 && i < g_web_nlines;
+         i++) {
+        if (web_lines[i].yfix >= 0)
+            web_lines[i].yfix += dy;
+    }
+    for (i = IT->f0; i < IT->f1 && i < g_web_nfloats;
+         i++) {
+        web_floats[i].y += dy;
+        web_floats[i].oy += dy;
+    }
+    for (i = IT->t0; i < IT->t1 && i < g_web_ntblboxes;
+         i++)
+        web_tblboxes[i].y += dy;
+    for (i = IT->g0; i < IT->g1 && i < g_web_ngridlines;
+         i++)
+        web_gridlines[i].y += dy;
+}
+
+static void web_flex_begin(const char *name,
+                           const struct web_cstyle *st,
+                           const u8 *s, int len,
+                           int content_from)
+{
+    struct web_frame *fr;
+    struct web_flex *F;
+    int z;
+    if (g_web_nframes <= 0 ||
+        g_web_nflexes >= WEB_FLEX_MAXC)
+        return;
+    fr = &web_frames[g_web_nframes - 1];
+    if (!s_eq(fr->name, name))
+        return;
+    F = &web_flexes[g_web_nflexes];
+    for (z = 0; z < (int)sizeof *F; z++)
+        ((char *)F)[z] = 0;
+    F->dir = st->fdir;
+    F->wrap = st->fwrap;
+    F->justify = st->fjustify;
+    F->align = st->falign;
+    F->acontent = st->facontent;
+    F->gapr = st->gapr;
+    F->gapc = st->gapc;
+    F->cx = g_web_cb_x;
+    F->cw = g_web_cb_w;
+    F->ct = g_web_y + g_web_line_gap;
+    F->chspec = fr->hspec;
+    if (!web_flex_scan(s, len, content_from, name, st, F))
+        return;
+    /* a flex container always carries a box, styled
+       or not: its items are all pinned, so without one
+       the finalize has no line to hang the resolved
+       content height on and the following flow would
+       overlap the container. (A container that is
+       itself a flex item already has its item box.) */
+    if (fr->box < 0 && g_web_nboxes < WEB_BOX_MAX) {
+        struct web_box *B = &web_boxes[g_web_nboxes];
+        int bw = st->bsolid ? st->bw : 0;
+        int cw2, boxw, boxx;
+        if (st->wpx >= 0 || st->wpct >= 0) {
+            cw2 = web_resolve_len(st->wpx, st->wpct,
+                                  fr->cb_w);
+            boxw = cw2 + st->pl + st->pr + 2 * bw;
+            boxx = fr->cb_x + st->ml;
+        } else {
+            boxw = fr->cb_w - st->ml - st->mr;
+            boxx = fr->cb_x + st->ml;
+        }
+        fr->box = g_web_nboxes++;
+        B->l0 = g_web_nlines;
+        B->l1 = -1;
+        B->x = boxx;
+        B->w = boxw;
+        B->etop = st->pt + bw;
+        B->ebot = st->pb + bw;
+        B->bg = st->bg;
+        B->bw = bw;
+        B->bc = st->bc;
+        B->op = st->op_eff;
+        B->vis = st->vis;
+        B->pdx = 0;
+        B->pdy = 0;
+        B->own = web_cur_owner();
+        B->fx = g_web_fixed_depth > 0;
+        B->pdone = 0;
+        if (fr->posidx >= 0) {
+            struct web_pos *P = &web_pos_tab[fr->posidx];
+            P->own_kind = 1;
+            P->own_idx = fr->box;
+        }
+    }
+    if (F->dir <= 1)
+        web_flex_plan_row(F);
+    else
+        web_flex_plan_col(F);
+    fr->flexc = g_web_nflexes++;
+}
+
+static void web_flex_anon_ensure(void)
+{
+    struct web_frame *fr;
+    struct web_flex *F;
+    struct web_flexitem *IT;
+    if (g_web_nframes <= 0)
+        return;
+    fr = &web_frames[g_web_nframes - 1];
+    if (fr->flexc < 0)
+        return;
+    F = &web_flexes[fr->flexc];
+    if (F->anon_open || F->next >= F->n)
+        return;
+    IT = &F->it[F->next];
+    if (!IT->anon)
+        return;
+    F->anon_open = 1;
+    F->anon_l0 = g_web_nlines;
+    F->anon_b0 = g_web_nboxes;
+    F->anon_f0 = g_web_nfloats;
+    F->anon_t0 = g_web_ntblboxes;
+    F->anon_g0 = g_web_ngridlines;
+    F->sv_cb_x = g_web_cb_x;
+    F->sv_cb_w = g_web_cb_w;
+    if (F->dir <= 1) {
+        g_web_cb_x = F->cx + IT->main_off + IT->ml;
+        g_web_cb_w = IT->main_sz < 1 ? 1 : IT->main_sz;
+    } else {
+        g_web_cb_x = F->cx + IT->cross_off + IT->ml;
+        g_web_cb_w = IT->cross_sz < 1 ? 1 : IT->cross_sz;
+    }
+}
+
+static void web_flex_anon_close(struct web_flex *F)
+{
+    struct web_flexitem *IT;
+    int j;
+    if (!F->anon_open)
+        return;
+    F->anon_open = 0;
+    IT = &F->it[F->next];
+    IT->live = 1;
+    IT->box = -1;
+    IT->l0 = F->anon_l0;
+    IT->l1 = g_web_nlines - 1;
+    IT->b0 = F->anon_b0;
+    IT->b1 = g_web_nboxes;
+    IT->f0 = F->anon_f0;
+    IT->f1 = g_web_nfloats;
+    IT->t0 = F->anon_t0;
+    IT->t1 = g_web_ntblboxes;
+    IT->g0 = F->anon_g0;
+    IT->g1 = g_web_ngridlines;
+    IT->nat_h = web_flex_range_h(IT->l0, IT->l1);
+    IT->prov_top = IT->l0 <= IT->l1
+                       ? web_flex_range_top(IT->l0)
+                       : F->ct;
+    for (j = IT->f0; j < IT->f1; j++)
+        web_floats[j].detached = 1;
+    F->next++;
+    g_web_cb_x = F->sv_cb_x;
+    g_web_cb_w = F->sv_cb_w;
+    if (F->dir >= 2)
+        F->col_run += IT->mt + IT->nat_h + IT->mb +
+                      F->gapr;
+}
+
+static int web_flex_item_begin(struct web_frame *fr,
+                               const struct web_cstyle *st)
+{
+    struct web_frame *par;
+    struct web_flex *F;
+    struct web_flexitem *IT;
+    int bw = st->bsolid ? st->bw : 0;
+    int is_img_frame = s_eq(fr->name, "img");
+    if (g_web_nframes < 2)
+        return 0;
+    par = &web_frames[g_web_nframes - 2];
+    if (par->flexc < 0)
+        return 0;
+    F = &web_flexes[par->flexc];
+    web_flex_anon_close(F);
+    if (F->next >= F->n)
+        return 0;
+    IT = &F->it[F->next];
+    if (IT->anon)
+        return 0;
+    if (is_img_frame ? !IT->isimg : IT->isimg)
+        return 0;
+    F->next++;
+    fr->flexp = par->flexc;
+    fr->flexi = (int)(IT - F->it);
+    fr->detach = 1;
+    fr->gap0 = 0;
+    IT->live = 1;
+    IT->box = -1;
+    IT->l0 = fr->lfirst;
+    IT->b0 = fr->bfirst;
+    IT->f0 = fr->ffirst;
+    IT->t0 = fr->tfirst;
+    IT->g0 = fr->glfirst;
+    {
+        int borderx, contentw;
+        if (F->dir <= 1) {
+            borderx = F->cx + IT->main_off + IT->ml;
+            contentw = IT->main_sz;
+            IT->prov_top = F->ct + IT->mt;
+        } else {
+            borderx = F->cx + IT->cross_off + IT->ml;
+            contentw = IT->cross_sz;
+            IT->prov_top = F->ct + F->col_run + IT->mt;
+        }
+        if (contentw < 1)
+            contentw = 1;
+        if (g_web_nboxes < WEB_BOX_MAX) {
+            struct web_box *B = &web_boxes[g_web_nboxes];
+            fr->box = g_web_nboxes++;
+            IT->box = fr->box;
+            B->l0 = g_web_nlines;
+            B->l1 = -1;
+            B->x = borderx;
+            B->w = contentw + st->pl + st->pr + 2 * bw;
+            B->etop = st->pt + bw;
+            B->ebot = st->pb + bw;
+            B->bg = st->bg;
+            B->bw = bw;
+            B->bc = st->bc;
+            B->op = st->op_eff;
+            B->vis = st->vis;
+            B->pdx = 0;
+            B->pdy = 0;
+            B->own = web_cur_owner();
+            B->fx = g_web_fixed_depth > 0;
+            B->pdone = 0;
+            if (fr->posidx >= 0) {
+                struct web_pos *P =
+                    &web_pos_tab[fr->posidx];
+                P->own_kind = 1;
+                P->own_idx = fr->box;
+            }
+        }
+        g_web_y = IT->prov_top + bw + st->pt;
+        g_web_abs_depth++;
+        g_web_line_gap = 0;
+        g_web_cb_x = borderx + bw + st->pl;
+        g_web_cb_w = contentw;
+        fr->cb_x = F->cx;
+        fr->cb_w = F->cw;
+    }
+    return 1;
+}
+
+static void web_flex_item_finalize(struct web_frame *fr)
+{
+    struct web_flex *F = &web_flexes[fr->flexp];
+    struct web_flexitem *IT = &F->it[fr->flexi];
+    int j;
+    if (fr->box >= 0) {
+        struct web_box *B = &web_boxes[fr->box];
+        int deeppad = g_web_pending_boxpad -
+                      fr->saved_boxpad;
+        if (deeppad < 0)
+            deeppad = 0;
+        if (g_web_nlines > fr->lfirst) {
+            B->l1 = g_web_nlines - 1;
+            B->ebot += deeppad;
+        } else if (g_web_nlines < WEB_MAXLINES) {
+            struct web_line *L = &web_lines[g_web_nlines];
+            int i2;
+            L->off = g_web_pool_len;
+            L->len = 0;
+            L->scale = 1;
+            L->gap = 0;
+            L->img = 0;
+            L->field = -1;
+            L->pic = -1;
+            L->align = 0;
+            L->bg = -1;
+            L->bg_op = 100;
+            L->bg_vis = 0;
+            L->vis = 0;
+            L->pic_op = 100;
+            L->lh100 = 100;
+            L->lh_px = 0;
+            L->nseg = 0;
+            L->xoff = g_web_cb_x;
+            L->lw = g_web_cb_w;
+            L->yfix = g_web_y;
+            L->hfix = fr->hspec > 0 ? fr->hspec : 0;
+            L->nib = 0;
+            for (i2 = 0; i2 < WEB_MAXIB; i2++) {
+                L->ib_x0[i2] = L->ib_x1[i2] = 0;
+                L->ib_bg[i2] = -1;
+                L->ib_bw[i2] = 0;
+                L->ib_bc[i2] = -1;
+                L->ib_op[i2] = 100;
+                L->ib_vis[i2] = 0;
+            }
+            L->pdx = 0;
+            L->pdy = 0;
+            L->own = fr->posidx >= 0 ? fr->posidx
+                                     : web_cur_owner();
+            L->fx = g_web_fixed_depth > 0;
+            B->l0 = B->l1 = g_web_nlines;
+            g_web_nlines++;
+            B->ebot += deeppad;
+        } else {
+            B->l1 = B->l0;
+            B->ebot += deeppad;
+        }
+        if (fr->hspec >= 0) {
+            /* a specified height sizes the item's box
+               exactly (the content may overflow it) -
+               unlike the abs branch, which only grows,
+               a flex item's cross size is an input to
+               the container's row resolution, so it
+               must hold in both directions */
+            int target = fr->bw2 + fr->pt + fr->hspec +
+                         fr->padbot;
+            int h = web_flex_box_h(B);
+            if (target != h)
+                B->ebot += target - h;
+        }
+    }
+    IT->l1 = g_web_nlines - 1;
+    IT->b1 = g_web_nboxes;
+    IT->f1 = g_web_nfloats;
+    IT->t1 = g_web_ntblboxes;
+    IT->g1 = g_web_ngridlines;
+    IT->nat_h = fr->box >= 0
+                    ? web_flex_box_h(&web_boxes[fr->box])
+                    : web_flex_range_h(IT->l0, IT->l1);
+    for (j = IT->f0; j < IT->f1; j++)
+        web_floats[j].detached = 1;
+    g_web_y = fr->saved_y;
+    g_web_abs_depth--;
+    g_web_pending_mb = 0;
+    g_web_pending_boxpad = fr->saved_boxpad;
+    if (F->dir >= 2)
+        F->col_run += IT->mt + IT->nat_h + IT->mb +
+                      F->gapr;
+}
+
+static void web_flex_close(struct web_frame *fr)
+{
+    struct web_flex *F = &web_flexes[fr->flexc];
+    int contentH = 0, i;
+    web_flex_anon_close(F);
+    if (F->dir <= 1) {
+        int total = 0, extra, r;
+        int row_y[WEB_FLEX_MAXITEMS];
+        for (r = 0; r < F->nrows; r++) {
+            int cross = 0;
+            for (i = 0; i < F->n; i++) {
+                struct web_flexitem *IT = &F->it[i];
+                int mb;
+                if (!IT->live || IT->row != r)
+                    continue;
+                mb = IT->mt +
+                     (IT->box >= 0
+                          ? web_flex_box_h(
+                                &web_boxes[IT->box])
+                          : IT->nat_h) +
+                     IT->mb;
+                if (mb > cross)
+                    cross = mb;
+            }
+            F->row_cross[r] = cross;
+            total += cross;
+        }
+        /* a single-line container with a definite
+           cross size gives its one line the full
+           content height (the CSS rule - align-items
+           resolves against the container, not against
+           the tallest item) */
+        if (F->nrows == 1 && F->chspec >= 0 &&
+            F->row_cross[0] < F->chspec) {
+            F->row_cross[0] = F->chspec;
+            total = F->chspec;
+        }
+        if (F->nrows > 1)
+            total += F->gapr * (F->nrows - 1);
+        contentH = F->chspec >= 0 ? F->chspec : total;
+        extra = contentH - total;
+        if (extra < 0)
+            extra = 0;
+        {
+            int y = F->acontent == 1
+                        ? extra / 2
+                        : F->acontent == 2 ? extra : 0;
+            int between = (F->acontent == 3 &&
+                           F->nrows > 1)
+                              ? extra / (F->nrows - 1)
+                              : 0;
+            for (r = 0; r < F->nrows; r++) {
+                row_y[r] = y;
+                y += F->row_cross[r] + F->gapr + between;
+            }
+        }
+        for (i = 0; i < F->n; i++) {
+            struct web_flexitem *IT = &F->it[i];
+            int align, bh, mb, off, target, cur, dy;
+            if (!IT->live) {
+                IT->fin_x = IT->fin_y = IT->fin_w =
+                    IT->fin_h = 0;
+                continue;
+            }
+            align = IT->align_self >= 0 ? IT->align_self
+                                        : F->align;
+            bh = IT->box >= 0
+                     ? web_flex_box_h(&web_boxes[IT->box])
+                     : IT->nat_h;
+            mb = IT->mt + bh + IT->mb;
+            if (align == 0 && IT->hpx < 0 &&
+                IT->hpct < 0 && IT->box >= 0) {
+                web_boxes[IT->box].ebot +=
+                    F->row_cross[IT->row] - mb;
+                bh = F->row_cross[IT->row] - IT->mt -
+                     IT->mb;
+                off = 0;
+            } else {
+                off = align == 2
+                          ? (F->row_cross[IT->row] - mb) / 2
+                          : align == 3
+                                ? F->row_cross[IT->row] - mb
+                                : 0;
+            }
+            target = F->ct + row_y[IT->row] + off +
+                     IT->mt;
+            cur = IT->box >= 0
+                      ? web_flex_box_top(
+                            &web_boxes[IT->box])
+                      : (IT->l0 <= IT->l1
+                             ? web_flex_range_top(IT->l0)
+                             : F->ct);
+            dy = target - cur;
+            web_flex_translate(IT, dy);
+            IT->fin_x = IT->box >= 0
+                            ? web_boxes[IT->box].x
+                            : F->cx + IT->main_off + IT->ml;
+            IT->fin_y = target;
+            IT->fin_w = IT->box >= 0
+                            ? web_boxes[IT->box].w
+                            : IT->main_sz + IT->pl +
+                                  IT->pr + 2 * IT->bw;
+            IT->fin_h = bh;
+        }
+    } else {
+        int idx[WEB_FLEX_MAXITEMS];
+        int nat[WEB_FLEX_MAXITEMS];
+        int total_nat = 0, nl = 0, free, i2;
+        web_flex_visual(F, idx);
+        for (i = 0; i < F->n; i++) {
+            struct web_flexitem *IT = &F->it[i];
+            nat[i] = 0;
+            if (!IT->live) {
+                IT->fin_x = IT->fin_y = IT->fin_w =
+                    IT->fin_h = 0;
+                continue;
+            }
+            nat[i] = IT->box >= 0
+                         ? web_flex_box_h(
+                               &web_boxes[IT->box])
+                         : IT->nat_h;
+            total_nat += IT->mt + nat[i] + IT->mb;
+            nl++;
+        }
+        if (nl > 1)
+            total_nat += F->gapr * (nl - 1);
+        contentH = F->chspec >= 0 ? F->chspec : total_nat;
+        free = contentH - total_nat;
+        if (free > 0) {
+            int sgrow = 0, lastgrow = -1, distributed = 0;
+            for (i = 0; i < F->n; i++)
+                if (F->it[idx[i]].live &&
+                    F->it[idx[i]].grow100 > 0) {
+                    sgrow += F->it[idx[i]].grow100;
+                    lastgrow = idx[i];
+                }
+            if (sgrow > 0) {
+                for (i = 0; i < F->n; i++) {
+                    int id = idx[i], share;
+                    if (!F->it[id].live ||
+                        F->it[id].grow100 <= 0)
+                        continue;
+                    if (id == lastgrow)
+                        share = free - distributed;
+                    else {
+                        share = free *
+                                F->it[id].grow100 / sgrow;
+                        distributed += share;
+                    }
+                    if (F->it[id].box >= 0)
+                        web_boxes[F->it[id].box].ebot +=
+                            share;
+                    nat[id] += share;
+                }
+                free = 0;
+            }
+        }
+        if (free < 0) {
+            int deficit = -free, denom = 0;
+            int lastshrink = -1, dcut = 0, applied = 0;
+            for (i = 0; i < F->n; i++) {
+                int id = idx[i];
+                if (F->it[id].live &&
+                    F->it[id].shrink100 > 0 && nat[id] > 0) {
+                    denom += F->it[id].shrink100 * nat[id];
+                    lastshrink = id;
+                }
+            }
+            if (denom > 0) {
+                for (i = 0; i < F->n; i++) {
+                    int id = idx[i], cut, ns, minH;
+                    struct web_flexitem *IT = &F->it[id];
+                    if (!IT->live || IT->shrink100 <= 0)
+                        continue;
+                    if (id == lastshrink)
+                        cut = deficit - dcut;
+                    else {
+                        cut = deficit *
+                              (IT->shrink100 * nat[id]) /
+                              denom;
+                        dcut += cut;
+                    }
+                    minH = 2 * IT->bw + IT->pt + IT->pb;
+                    if (IT->l0 <= IT->l1) {
+                        int li, tallest = 0;
+                        for (li = IT->l0; li <= IT->l1;
+                             li++) {
+                            int lh = web_line_h(
+                                &web_lines[li]);
+                            if (lh > tallest)
+                                tallest = lh;
+                        }
+                        minH += tallest;
+                    }
+                    ns = nat[id] - cut;
+                    if (ns < minH)
+                        ns = minH;
+                    cut = nat[id] - ns;
+                    if (cut < 0)
+                        cut = 0;
+                    if (IT->box >= 0)
+                        web_boxes[IT->box].ebot -= cut;
+                    nat[id] = ns;
+                    applied += cut;
+                }
+                free += applied;
+            }
+        }
+        {
+            int jo = 0, extra = 0, cursor;
+            if (free > 0) {
+                if (F->justify == 1)
+                    jo = free / 2;
+                else if (F->justify == 2)
+                    jo = free;
+                else if (F->justify == 3 && nl > 1)
+                    extra = free / (nl - 1);
+                else if (F->justify == 4 && nl > 0) {
+                    extra = free / nl;
+                    jo = extra / 2;
+                } else if (F->justify == 5) {
+                    extra = free / (nl + 1);
+                    jo = extra;
+                }
+            }
+            cursor = jo;
+            for (i2 = 0; i2 < F->n; i2++) {
+                int id = idx[i2];
+                struct web_flexitem *IT = &F->it[id];
+                int target, cur, dy;
+                if (!IT->live)
+                    continue;
+                target = F->ct + cursor + IT->mt;
+                cur = IT->box >= 0
+                          ? web_flex_box_top(
+                                &web_boxes[IT->box])
+                          : (IT->l0 <= IT->l1
+                                 ? web_flex_range_top(
+                                       IT->l0)
+                                 : IT->prov_top);
+                dy = target - cur;
+                web_flex_translate(IT, dy);
+                IT->fin_x = IT->box >= 0
+                                ? web_boxes[IT->box].x
+                                : F->cx + IT->cross_off +
+                                      IT->ml;
+                IT->fin_y = target;
+                IT->fin_w = IT->box >= 0
+                                ? web_boxes[IT->box].w
+                                : IT->cross_sz + IT->pl +
+                                      IT->pr + 2 * IT->bw;
+                IT->fin_h = nat[id];
+                cursor += IT->mt + nat[id] + IT->mb +
+                          F->gapr + extra;
+            }
+        }
+    }
+    fr->hspec = contentH;
+    fr->y_first = F->ct;
+    fr->y_last = F->ct + contentH;
+    u_puts("UI FLEX dir=");
+    u_dec((u64)F->dir);
+    u_puts(" items=");
+    u_dec((u64)F->n);
+    u_puts(" rows=");
+    u_dec((u64)(F->dir <= 1 ? F->nrows : 1));
+    u_putc('\n');
+    for (i = 0; i < F->n; i++) {
+        struct web_flexitem *IT = &F->it[i];
+        if (!IT->live)
+            continue;
+        u_puts("UI FLEXITEM i=");
+        u_dec((u64)i);
+        u_puts(" x=");
+        u_dec((u64)IT->fin_x);
+        u_puts(" y=");
+        u_dec((u64)IT->fin_y);
+        u_puts(" w=");
+        u_dec((u64)IT->fin_w);
+        u_puts(" h=");
+        u_dec((u64)IT->fin_h);
+        u_putc('\n');
+    }
+    if (fr->flexc == g_web_nflexes - 1)
+        g_web_nflexes--;
+}
+
+/* ================= CSS-S9: the grid engine =================
+   The model, stated once here:
+
+   - When a block-level element's computed display is
+     grid / inline-grid, web_grid_begin (called from
+     web_parse right after its frame opens) runs a
+     shadow measurement scan over the element's byte
+     span (the TABLE-S1 / CSS-S7 idiom: style-stack
+     discipline, selector state snapshotted and rolled
+     back, no layout side effects). The scan enumerates
+     the container's items in document order: element
+     children that open a layout frame, <img> children,
+     and anonymous items (runs of inline content between
+     them). Per item it records the box facts, the
+     placement properties and the content's preferred
+     width (widest unwrapped line) and min-content
+     width (widest unbreakable word).
+   - web_grid_plan then places the items on an
+     occupancy grid: items explicit on both axes first
+     (overlaps allowed, as in CSS), then column-locked
+     items (first row their span fits), row-locked
+     items (first column their span fits), and finally
+     the auto-flow items behind a row-major cursor that
+     skips occupied cells. The column count is the
+     template's track count, extended by explicit
+     placements (implicit columns are auto tracks),
+     at least 1. Column tracks resolve before the live
+     pass (widths feed text wrapping): px, then % of
+     the container's content width, then auto (the
+     widest span-1 item's preferred margin-box width),
+     then fr shares of what is left, floored at each
+     column's min-content (the widest unbreakable word
+     of its span-1 items, plus the minmax() floor).
+     With no fr tracks, leftover space stays unused
+     (track alignment - justify-content on the track
+     list - is not in the subset); when the fixed
+     tracks overflow, auto tracks compress
+     proportionally toward their min-content floors
+     (the engine's table idiom) and fixed tracks never
+     shrink.
+   - The live pass lays each item out in a detached
+     frame at its cell's final x and content width
+     (web_grid_item_begin): the item's content width is
+     its explicit width, else the cell area minus its
+     margins/padding/border under justify stretch, else
+     its preferred width clamped to the area
+     (fit-content), positioned inside the area by
+     justify-self / justify-items. The provisional top
+     is the container's content top for every row.
+   - At container close (web_grid_close, from
+     web_frame_finalize) the rows resolve: px rows are
+     fixed; % rows resolve against the container's
+     content height when it is specified, else against
+     its content width (the engine's stated % basis);
+     fr rows share the specified height's leftover,
+     floored at their content, and behave as auto when
+     the container's height is auto; auto and implicit
+     rows take the tallest span-1 item's margin-box
+     height. Items are then aligned inside their cell
+     area (align-self / align-items; stretch grows the
+     box of an item with no specified height) and every
+     item's paint records are translated by the
+     resulting dy (all close-time motion is vertical -
+     the column axis was final at open). The
+     container's content height is handed to its frame
+     as hspec, so its own box and the following flow
+     come out right.
+   Stated approximations: grid-auto-flow is row only
+   (the column flow is not resolved); items spanning
+   several rows do not size the rows they span (their
+   box keeps its natural height and is aligned inside
+   the spanned area); items spanning several columns
+   do not size auto columns (only span-1 items do);
+   named lines, min-content / max-content track sizes
+   and grid-area / grid-template-areas are outside the
+   subset (a template token outside the subset drops
+   the whole declaration); a <table> child is not an
+   item (the table engine lays it out in flow, the
+   CSS-S7 rule); percent gaps are not resolved (the
+   flex gap fields carry px only). */
+
+static void web_grid_facts(struct web_griditem *IT,
+                           const struct web_cstyle *cst)
+{
+    int z;
+    for (z = 0; z < (int)sizeof *IT; z++)
+        ((char *)IT)[z] = 0;
+    IT->box = -1;
+    IT->l0 = IT->l1 = -1;
+    IT->ml = cst->ml;
+    IT->mr = cst->mr;
+    IT->mt = cst->mt;
+    IT->mb = cst->mb;
+    IT->pl = cst->pl;
+    IT->pr = cst->pr;
+    IT->pt = cst->pt;
+    IT->pb = cst->pb;
+    IT->bw = cst->bsolid ? cst->bw : 0;
+    IT->wpx = cst->wpx;
+    IT->wpct = cst->wpct;
+    IT->hpx = cst->hpx;
+    IT->hpct = cst->hpct;
+    IT->col_s = cst->gcol_s > 0 ? cst->gcol_s - 1 : -1;
+    IT->col_span = cst->gcol_span;
+    IT->row_s = cst->grow_s > 0 ? cst->grow_s - 1 : -1;
+    IT->row_span = cst->grow_span;
+    IT->jself = cst->gjself;
+    IT->aself = cst->falign_self;
+}
+
+/* an anonymous run becomes an item with no box facts
+   and automatic placement (unlike the flex scan's
+   borrow-the-next-element facts - placement and
+   margins have no meaning for a run) */
+static void web_grid_anon_add(struct web_grid *G,
+                              const struct web_fxmeas *m)
+{
+    struct web_griditem *IT = &G->it[G->n];
+    int z;
+    for (z = 0; z < (int)sizeof *IT; z++)
+        ((char *)IT)[z] = 0;
+    IT->box = -1;
+    IT->l0 = IT->l1 = -1;
+    IT->anon = 1;
+    IT->col_s = -1;
+    IT->col_span = 1;
+    IT->row_s = -1;
+    IT->row_span = 1;
+    IT->jself = -1;
+    IT->aself = -1;
+    IT->wpx = IT->wpct = IT->hpx = IT->hpct = -1;
+    IT->prefW = m->pref;
+    IT->minW = m->minw;
+    G->n++;
+}
+
+/* selector-state snapshot for the scan (the flex
+   scan's discipline, its own statics - scans never
+   nest) */
+static struct sel_desc gr_sv_stack[SEL_DEPTH];
+static struct sel_desc gr_sv_hist[SEL_DEPTH][SEL_HISTN];
+static struct sel_desc gr_sv_last;
+static char gr_sv_last_name[20];
+static int gr_sv_cnt[SEL_DEPTH], gr_sv_histn[SEL_DEPTH];
+static int gr_sv_selsp, gr_sv_fresh;
+static int g_grid_scan_busy;
+
+static int web_grid_scan(const u8 *s, int len, int from,
+                         const char *name,
+                         const struct web_cstyle *cst,
+                         struct web_grid *G)
+{
+    int end, i, sv_sp = g_web_sp, depth = 0, ok = 1;
+    int sv_base = sv_sp < SEL_DEPTH ? sv_sp : SEL_DEPTH;
+    struct web_fxmeas anon, meas;
+    int cur = -1; /* item being measured; -1 = the
+                     anonymous accumulator is current */
+    int a, b2;
+    if (g_grid_scan_busy)
+        return 0;
+    end = web_flex_find_end(s, len, from, name);
+    for (a = 0; a < (int)sizeof anon; a++)
+        ((char *)&anon)[a] = 0;
+    for (a = 0; a < (int)sizeof meas; a++)
+        ((char *)&meas)[a] = 0;
+    anon.prev_space = 1;
+    meas.prev_space = 1;
+    gr_sv_selsp = g_sel_sp;
+    for (a = 0; a < SEL_DEPTH; a++) {
+        gr_sv_cnt[a] = sel_cnt[a];
+        gr_sv_histn[a] = sel_histn[a];
+    }
+    for (a = sv_base; a < SEL_DEPTH; a++) {
+        gr_sv_stack[a] = sel_stack[a];
+        for (b2 = 0; b2 < SEL_HISTN; b2++)
+            gr_sv_hist[a][b2] = sel_hist[a][b2];
+    }
+    gr_sv_last = g_sel_last;
+    web_scopy(gr_sv_last_name, g_sel_last_name, 20);
+    gr_sv_fresh = g_sel_last_fresh;
+    g_grid_scan_busy = 1;
+    g_web_in_scan++;
+    web_push(name, cst);
+    i = from;
+    while (i < end && ok) {
+        if (s[i] != '<') {
+            int j = i;
+            while (j < end && s[j] != '<')
+                j++;
+            web_fx_text(cur >= 0 ? &meas : &anon, s, i, j);
+            i = j;
+            continue;
+        }
+        if (i + 3 < end && s[i + 1] == '!' &&
+            s[i + 2] == '-' && s[i + 3] == '-') {
+            i += 4;
+            while (i + 2 < end &&
+                   !(s[i] == '-' && s[i + 1] == '-' &&
+                     s[i + 2] == '>'))
+                i++;
+            i = i + 2 < end ? i + 3 : end;
+            continue;
+        }
+        if (i + 1 < end && (s[i + 1] == '!' ||
+                            s[i + 1] == '?')) {
+            while (i < end && s[i] != '>')
+                i++;
+            if (i < end)
+                i++;
+            continue;
+        }
+        {
+            char tname[20];
+            int closing, p, tend, selfclose;
+            struct web_cstyle cst2;
+            if (!web_tbl_tag(s, end, i, tname, &closing,
+                             &p, &tend)) {
+                web_fx_cp(cur >= 0 ? &meas : &anon, '<');
+                i++;
+                continue;
+            }
+            selfclose = tend > p && s[tend - 1] == '/';
+            if (!closing &&
+                (s_eq(tname, "script") ||
+                 s_eq(tname, "style") ||
+                 s_eq(tname, "title"))) {
+                i = web_skip_content(
+                    s, end, tend < end ? tend + 1 : end,
+                    tname);
+                continue;
+            }
+            if (!closing && (s_eq(tname, "textarea") ||
+                             s_eq(tname, "select"))) {
+                struct web_fxmeas *m =
+                    cur >= 0 ? &meas : &anon;
+                web_fx_finish_line(m);
+                if (m->line + 200 > m->pref)
+                    m->pref = m->line + 200;
+                m->any = 1;
+                i = web_skip_content(
+                    s, end, tend < end ? tend + 1 : end,
+                    tname);
+                continue;
+            }
+            if (!closing && s_eq(tname, "table") &&
+                depth == 0) {
+                /* a table child is not a grid item:
+                   the table engine lays it out in
+                   flow (stated); skip its span so its
+                   text cannot pollute a run */
+                int te = web_flex_find_end(
+                    s, end, tend < end ? tend + 1 : end,
+                    "table");
+                if (te < end) {
+                    int cl, cp2, ct2;
+                    if (web_tbl_tag(s, end, te, tname,
+                                    &cl, &cp2, &ct2))
+                        te = ct2 < end ? ct2 + 1 : end;
+                    else
+                        te = end;
+                }
+                i = te;
+                continue;
+            }
+            if (closing) {
+                int fp = web_is_block(tname) ||
+                         s_eq(tname, "h1");
+                web_pop_through(tname, 0);
+                if (fp && depth >= 2) {
+                    web_fx_finish_line(&meas);
+                    depth--;
+                } else if (fp && depth == 1) {
+                    web_fx_finish_line(&meas);
+                    G->it[cur].prefW = meas.pref;
+                    G->it[cur].minW = meas.minw;
+                    cur = -1;
+                    depth = 0;
+                }
+                i = tend < end ? tend + 1 : end;
+                continue;
+            }
+            /* a start tag: its computed style first */
+            web_compute_style(tname, s, p, tend,
+                              s_eq(tname, "a"), &cst2);
+            {
+                int is_void = s_eq(tname, "br") ||
+                    s_eq(tname, "img") ||
+                    s_eq(tname, "hr") ||
+                    s_eq(tname, "meta") ||
+                    s_eq(tname, "input") ||
+                    s_eq(tname, "area") ||
+                    s_eq(tname, "base") ||
+                    s_eq(tname, "col") ||
+                    s_eq(tname, "embed") ||
+                    s_eq(tname, "source") ||
+                    s_eq(tname, "track") ||
+                    s_eq(tname, "wbr");
+                int fp;
+                if (cst2.hidden && !is_void) {
+                    i = web_skip_content(
+                        s, end,
+                        tend < end ? tend + 1 : end, tname);
+                    continue;
+                }
+                if (s_eq(tname, "br")) {
+                    web_fx_finish_line(cur >= 0 ? &meas
+                                                : &anon);
+                    i = tend < end ? tend + 1 : end;
+                    continue;
+                }
+                if (s_eq(tname, "img")) {
+                    static char wab[16], hab[16];
+                    int wattr = 0, hattr = 0, pxv, fw, fh;
+                    if (web_attr(s, p, tend, "width", wab,
+                                 (int)sizeof wab) &&
+                        css_px(wab, &pxv))
+                        wattr = pxv;
+                    if (web_attr(s, p, tend, "height", hab,
+                                 (int)sizeof hab) &&
+                        css_px(hab, &pxv))
+                        hattr = pxv;
+                    web_img_fixed(&cst2, wattr, hattr,
+                                  &fw, &fh);
+                    if (fw <= 0)
+                        fw = 240;
+                    if (depth == 0 && !cst2.fl) {
+                        /* an <img> child is its own
+                           item (a floated one merges
+                           into the run instead - the
+                           live pass floats it) */
+                        web_fx_finish_line(&anon);
+                        if (anon.any) {
+                            if (G->n >= WEB_GRID_MAXITEMS) {
+                                ok = 0;
+                                break;
+                            }
+                            web_grid_anon_add(G, &anon);
+                            for (a = 0;
+                                 a < (int)sizeof anon; a++)
+                                ((char *)&anon)[a] = 0;
+                            anon.prev_space = 1;
+                        }
+                        if (G->n >= WEB_GRID_MAXITEMS) {
+                            ok = 0;
+                            break;
+                        }
+                        web_grid_facts(&G->it[G->n], &cst2);
+                        G->it[G->n].isimg = 1;
+                        G->it[G->n].prefW = fw;
+                        G->it[G->n].minW = fw;
+                        G->n++;
+                    } else {
+                        struct web_fxmeas *m =
+                            cur >= 0 ? &meas : &anon;
+                        web_fx_finish_line(m);
+                        if (fw > m->pref)
+                            m->pref = fw;
+                        if (fw > m->minw)
+                            m->minw = fw;
+                        m->any = 1;
+                    }
+                    i = tend < end ? tend + 1 : end;
+                    continue;
+                }
+                if (s_eq(tname, "input")) {
+                    struct web_fxmeas *m =
+                        cur >= 0 ? &meas : &anon;
+                    m->line += 160;
+                    m->any = 1;
+                    i = tend < end ? tend + 1 : end;
+                    continue;
+                }
+                fp = web_is_block(tname) ||
+                     s_eq(tname, "h1") || cst2.disp >= 3;
+                if (fp && depth == 0 && cst2.pos >= 2) {
+                    /* an abs/fixed child is not a grid
+                       item (the spec rule the live
+                       pass follows); skip its span */
+                    int te = web_flex_find_end(
+                        s, end,
+                        tend < end ? tend + 1 : end, tname);
+                    if (te < end) {
+                        int cl, cp2, ct2;
+                        char tn2[20];
+                        if (web_tbl_tag(s, end, te, tn2,
+                                        &cl, &cp2, &ct2))
+                            te = ct2 < end ? ct2 + 1 : end;
+                        else
+                            te = end;
+                    }
+                    i = te;
+                    continue;
+                }
+                if (fp && depth == 0) {
+                    /* an element item starts: the
+                       anonymous run before it closes
+                       first */
+                    web_fx_finish_line(&anon);
+                    if (anon.any) {
+                        if (G->n >= WEB_GRID_MAXITEMS) {
+                            ok = 0;
+                            break;
+                        }
+                        web_grid_anon_add(G, &anon);
+                        for (a = 0; a < (int)sizeof anon;
+                             a++)
+                            ((char *)&anon)[a] = 0;
+                        anon.prev_space = 1;
+                    }
+                    if (G->n >= WEB_GRID_MAXITEMS) {
+                        ok = 0;
+                        break;
+                    }
+                    cur = G->n++;
+                    web_grid_facts(&G->it[cur], &cst2);
+                    for (a = 0; a < (int)sizeof meas; a++)
+                        ((char *)&meas)[a] = 0;
+                    meas.prev_space = 1;
+                    depth = 1;
+                    web_push(tname, &cst2);
+                    if (selfclose) {
+                        G->it[cur].prefW = 0;
+                        G->it[cur].minW = 0;
+                        cur = -1;
+                        depth = 0;
+                        web_pop_through(tname, 0);
+                    }
+                    i = tend < end ? tend + 1 : end;
+                    continue;
+                }
+                if (fp) {
+                    web_fx_finish_line(&meas);
+                    depth++;
+                    web_push(tname, &cst2);
+                    if (selfclose) {
+                        depth--;
+                        web_pop_through(tname, 0);
+                    }
+                    i = tend < end ? tend + 1 : end;
+                    continue;
+                }
+                /* inline content: style bookkeeping
+                   only; its text feeds the current
+                   measurement */
+                if (!is_void) {
+                    web_push(tname, &cst2);
+                    if (selfclose)
+                        web_pop_through(tname, 0);
+                }
+                i = tend < end ? tend + 1 : end;
+                continue;
+            }
+        }
+    }
+    if (cur >= 0) {
+        web_fx_finish_line(&meas);
+        G->it[cur].prefW = meas.pref;
+        G->it[cur].minW = meas.minw;
+    } else if (ok) {
+        web_fx_finish_line(&anon);
+        if (anon.any && G->n < WEB_GRID_MAXITEMS) {
+            web_grid_anon_add(G, &anon);
+        } else if (anon.any) {
+            ok = 0;
+        }
+    }
+    g_web_sp = sv_sp;
+    g_web_cur_scale = web_eff()->scale;
+    g_web_cur_fs = web_eff()->fs1000;
+    g_web_in_scan--;
+    {
+        int a2, b3;
+        g_sel_sp = gr_sv_selsp;
+        for (a2 = 0; a2 < SEL_DEPTH; a2++) {
+            sel_cnt[a2] = gr_sv_cnt[a2];
+            sel_histn[a2] = gr_sv_histn[a2];
+        }
+        for (a2 = sv_base; a2 < SEL_DEPTH; a2++) {
+            sel_stack[a2] = gr_sv_stack[a2];
+            for (b3 = 0; b3 < SEL_HISTN; b3++)
+                sel_hist[a2][b3] = gr_sv_hist[a2][b3];
+        }
+        g_sel_last = gr_sv_last;
+        web_scopy(g_sel_last_name, gr_sv_last_name, 20);
+        g_sel_last_fresh = gr_sv_fresh;
+    }
+    g_grid_scan_busy = 0;
+    return ok && G->n > 0;
+}
+
+static int web_grid_free(struct web_grid *G, int r, int c,
+                         int rs, int cs)
+{
+    int i, j;
+    if (r < 0 || c < 0 || r + rs > WEB_GRID_MAXROWS ||
+        c + cs > G->ncols)
+        return 0;
+    for (i = r; i < r + rs; i++)
+        for (j = c; j < c + cs; j++)
+            if (G->occ[i][j])
+                return 0;
+    return 1;
+}
+
+static void web_grid_mark(struct web_grid *G,
+                          struct web_griditem *IT)
+{
+    int i, j;
+    for (i = IT->row_s; i < IT->row_s + IT->row_span &&
+                        i < WEB_GRID_MAXROWS;
+         i++)
+        for (j = IT->col_s;
+             j < IT->col_s + IT->col_span &&
+             j < WEB_GRID_MAXCOLS;
+             j++)
+            G->occ[i][j] = 1;
+}
+
+/* placement, column resolution and the per-item slot
+   plan - see the model comment above */
+static void web_grid_plan(struct web_grid *G)
+{
+    int i, c, r, ncols = G->tc_n;
+    int cw = G->cw > 0 ? G->cw : 1;
+    for (i = 0; i < G->n; i++) {
+        struct web_griditem *IT = &G->it[i];
+        if (IT->col_span < 1)
+            IT->col_span = 1;
+        if (IT->row_span < 1)
+            IT->row_span = 1;
+        if (IT->col_span > WEB_GRID_MAXCOLS)
+            IT->col_span = WEB_GRID_MAXCOLS;
+        if (IT->row_span > WEB_GRID_MAXROWS)
+            IT->row_span = WEB_GRID_MAXROWS;
+        if (IT->col_s >= WEB_GRID_MAXCOLS)
+            IT->col_s = WEB_GRID_MAXCOLS - 1;
+        if (IT->col_s >= 0 &&
+            IT->col_s + IT->col_span > WEB_GRID_MAXCOLS)
+            IT->col_span = WEB_GRID_MAXCOLS - IT->col_s;
+        if (IT->row_s >= WEB_GRID_MAXROWS)
+            IT->row_s = WEB_GRID_MAXROWS - 1;
+        if (IT->row_s >= 0 &&
+            IT->row_s + IT->row_span > WEB_GRID_MAXROWS)
+            IT->row_span = WEB_GRID_MAXROWS - IT->row_s;
+        if (IT->col_s >= 0 &&
+            IT->col_s + IT->col_span > ncols)
+            ncols = IT->col_s + IT->col_span;
+    }
+    if (ncols < 1)
+        ncols = 1;
+    if (ncols > WEB_GRID_MAXCOLS)
+        ncols = WEB_GRID_MAXCOLS;
+    G->ncols = ncols;
+    /* phase 1: explicit on both axes (overlaps stand,
+       as in CSS) */
+    for (i = 0; i < G->n; i++) {
+        struct web_griditem *IT = &G->it[i];
+        if (IT->col_s >= 0 && IT->row_s >= 0)
+            web_grid_mark(G, IT);
+    }
+    /* phase 2: column-locked - the first row the span
+       fits; when the grid is full the item lands on
+       the last row, overlapping (stated cap) */
+    for (i = 0; i < G->n; i++) {
+        struct web_griditem *IT = &G->it[i];
+        if (IT->col_s >= 0 && IT->row_s < 0) {
+            for (r = 0; r + IT->row_span <= WEB_GRID_MAXROWS;
+                 r++)
+                if (web_grid_free(G, r, IT->col_s,
+                                  IT->row_span,
+                                  IT->col_span)) {
+                    IT->row_s = r;
+                    break;
+                }
+            if (IT->row_s < 0)
+                IT->row_s = WEB_GRID_MAXROWS - IT->row_span;
+            web_grid_mark(G, IT);
+        }
+    }
+    /* phase 3: row-locked - the first column the span
+       fits in that row */
+    for (i = 0; i < G->n; i++) {
+        struct web_griditem *IT = &G->it[i];
+        if (IT->row_s >= 0 && IT->col_s < 0) {
+            if (IT->col_span > ncols)
+                IT->col_span = ncols;
+            for (c = 0; c + IT->col_span <= ncols; c++)
+                if (web_grid_free(G, IT->row_s, c,
+                                  IT->row_span,
+                                  IT->col_span)) {
+                    IT->col_s = c;
+                    break;
+                }
+            if (IT->col_s < 0)
+                IT->col_s = 0;
+            web_grid_mark(G, IT);
+        }
+    }
+    /* phase 4: the auto-flow cursor, row-major */
+    {
+        int cr = 0, cc = 0;
+        for (i = 0; i < G->n; i++) {
+            struct web_griditem *IT = &G->it[i];
+            if (IT->col_s >= 0)
+                continue;
+            if (IT->col_span > ncols)
+                IT->col_span = ncols;
+            for (;;) {
+                if (cc + IT->col_span > ncols) {
+                    cc = 0;
+                    cr++;
+                }
+                if (cr + IT->row_span > WEB_GRID_MAXROWS) {
+                    IT->row_s = WEB_GRID_MAXROWS -
+                                IT->row_span;
+                    IT->col_s = 0;
+                    break;
+                }
+                if (web_grid_free(G, cr, cc, IT->row_span,
+                                  IT->col_span)) {
+                    IT->row_s = cr;
+                    IT->col_s = cc;
+                    cc += IT->col_span;
+                    break;
+                }
+                cc++;
+            }
+            web_grid_mark(G, IT);
+        }
+    }
+    /* the row count: template rows, placed rows */
+    {
+        int nr = G->tr_n;
+        for (i = 0; i < G->n; i++)
+            if (G->it[i].row_s + G->it[i].row_span > nr)
+                nr = G->it[i].row_s + G->it[i].row_span;
+        if (nr < 1)
+            nr = 1;
+        if (nr > WEB_GRID_MAXROWS)
+            nr = WEB_GRID_MAXROWS;
+        G->nrows = nr;
+    }
+    /* column tracks */
+    {
+        int kind[WEB_GRID_MAXCOLS], val[WEB_GRID_MAXCOLS];
+        int pref[WEB_GRID_MAXCOLS], minc[WEB_GRID_MAXCOLS];
+        int total = G->gapc * (ncols - 1), frsum = 0;
+        for (c = 0; c < ncols; c++) {
+            kind[c] = c < G->tc_n ? G->tc_kind[c] : 0;
+            val[c] = c < G->tc_n ? G->tc_val[c] : 0;
+            pref[c] = 0;
+            minc[c] = c < G->tc_n ? G->tc_min[c] : 0;
+        }
+        for (i = 0; i < G->n; i++) {
+            struct web_griditem *IT = &G->it[i];
+            int ex;
+            if (IT->col_span != 1 || IT->col_s < 0)
+                continue;
+            ex = IT->ml + IT->mr + IT->pl + IT->pr +
+                 2 * IT->bw;
+            if (IT->prefW + ex > pref[IT->col_s])
+                pref[IT->col_s] = IT->prefW + ex;
+            if (IT->minW + ex > minc[IT->col_s])
+                minc[IT->col_s] = IT->minW + ex;
+        }
+        for (c = 0; c < ncols; c++) {
+            if (kind[c] == 1)
+                G->colw[c] = val[c];
+            else if (kind[c] == 2)
+                G->colw[c] = cw * val[c] / 100;
+            else if (kind[c] == 3) {
+                G->colw[c] = 0;
+                frsum += val[c];
+            } else
+                G->colw[c] = pref[c];
+            if (kind[c] != 3)
+                total += G->colw[c];
+        }
+        if (frsum > 0) {
+            int remain = cw - total, floorsum = 0;
+            int lastfr = -1, distributed = 0;
+            for (c = 0; c < ncols; c++)
+                if (kind[c] == 3) {
+                    floorsum += minc[c];
+                    lastfr = c;
+                }
+            for (c = 0; c < ncols; c++) {
+                int share = 0;
+                if (kind[c] != 3)
+                    continue;
+                if (remain > floorsum) {
+                    if (c == lastfr)
+                        share = remain - floorsum -
+                                distributed;
+                    else {
+                        share = (remain - floorsum) *
+                                val[c] / frsum;
+                        distributed += share;
+                    }
+                    if (share < 0)
+                        share = 0;
+                }
+                G->colw[c] = minc[c] + share;
+            }
+        } else if (total > cw) {
+            /* no fr tracks to absorb the overflow:
+               auto tracks compress proportionally
+               toward their min-content floors (the
+               table idiom); fixed tracks never shrink */
+            int deficit = total - cw, denom = 0;
+            int lastauto = -1, dcut = 0;
+            for (c = 0; c < ncols; c++)
+                if (kind[c] == 0 &&
+                    G->colw[c] > minc[c]) {
+                    denom += G->colw[c] - minc[c];
+                    lastauto = c;
+                }
+            if (denom > 0) {
+                for (c = 0; c < ncols; c++) {
+                    int cut, ns;
+                    if (kind[c] != 0 ||
+                        G->colw[c] <= minc[c])
+                        continue;
+                    if (c == lastauto)
+                        cut = deficit - dcut;
+                    else {
+                        cut = deficit *
+                              (G->colw[c] - minc[c]) / denom;
+                        dcut += cut;
+                    }
+                    ns = G->colw[c] - cut;
+                    if (ns < minc[c])
+                        ns = minc[c];
+                    G->colw[c] = ns;
+                }
+            }
+        }
+        G->colx[0] = 0;
+        for (c = 1; c < ncols; c++)
+            G->colx[c] = G->colx[c - 1] + G->colw[c - 1] +
+                         G->gapc;
+    }
+    /* per-item slots */
+    for (i = 0; i < G->n; i++) {
+        struct web_griditem *IT = &G->it[i];
+        int ex = IT->ml + IT->mr + IT->pl + IT->pr +
+                 2 * IT->bw;
+        int justify = IT->jself >= 0 ? IT->jself
+                                     : G->jitems;
+        int contentw, mbw, off;
+        IT->area_x = G->colx[IT->col_s];
+        IT->area_w = G->colx[IT->col_s + IT->col_span - 1] +
+                     G->colw[IT->col_s + IT->col_span - 1] -
+                     IT->area_x;
+        if (IT->wpx >= 0 || IT->wpct >= 0) {
+            contentw = web_resolve_len(IT->wpx, IT->wpct,
+                                       cw);
+            mbw = contentw + ex;
+            off = justify == 2
+                      ? (IT->area_w - mbw) / 2
+                      : justify == 3 ? IT->area_w - mbw : 0;
+        } else if (justify == 0) {
+            /* stretch */
+            contentw = IT->area_w - ex;
+            off = 0;
+        } else {
+            contentw = IT->prefW;
+            if (contentw > IT->area_w - ex)
+                contentw = IT->area_w - ex;
+            mbw = contentw + ex;
+            off = justify == 2
+                      ? (IT->area_w - mbw) / 2
+                      : justify == 3 ? IT->area_w - mbw : 0;
+        }
+        if (contentw < 0)
+            contentw = 0;
+        if (off < 0)
+            off = 0;
+        IT->mb_off = off;
+        IT->slot_cw = contentw;
+    }
+}
+
+static void web_grid_begin(const char *name,
+                           const struct web_cstyle *st,
+                           const u8 *s, int len,
+                           int content_from)
+{
+    struct web_frame *fr;
+    struct web_grid *G;
+    int z;
+    if (g_web_nframes <= 0 ||
+        g_web_ngrids >= WEB_GRID_MAXC)
+        return;
+    fr = &web_frames[g_web_nframes - 1];
+    if (!s_eq(fr->name, name))
+        return;
+    G = &web_grids[g_web_ngrids];
+    for (z = 0; z < (int)sizeof *G; z++)
+        ((char *)G)[z] = 0;
+    G->tc_n = st->gtc_n;
+    G->tr_n = st->gtr_n;
+    for (z = 0; z < WEB_GRID_MAXTRACK; z++) {
+        G->tc_kind[z] = st->gtc_kind[z];
+        G->tc_val[z] = st->gtc_val[z];
+        G->tc_min[z] = st->gtc_min[z];
+        G->tr_kind[z] = st->gtr_kind[z];
+        G->tr_val[z] = st->gtr_val[z];
+        G->tr_min[z] = st->gtr_min[z];
+    }
+    G->gapr = st->gapr;
+    G->gapc = st->gapc;
+    G->jitems = st->gjitems;
+    G->aitems = st->falign;
+    G->cx = g_web_cb_x;
+    G->cw = g_web_cb_w;
+    G->ct = g_web_y + g_web_line_gap;
+    G->chspec = fr->hspec;
+    if (!web_grid_scan(s, len, content_from, name, st, G))
+        return;
+    /* a grid container always carries a box, styled or
+       not (the flex rule): its items are all pinned, so
+       without one the finalize has no line to hang the
+       resolved content height on */
+    if (fr->box < 0 && g_web_nboxes < WEB_BOX_MAX) {
+        struct web_box *B = &web_boxes[g_web_nboxes];
+        int bw = st->bsolid ? st->bw : 0;
+        int cw2, boxw, boxx;
+        if (st->wpx >= 0 || st->wpct >= 0) {
+            cw2 = web_resolve_len(st->wpx, st->wpct,
+                                  fr->cb_w);
+            boxw = cw2 + st->pl + st->pr + 2 * bw;
+            boxx = fr->cb_x + st->ml;
+        } else {
+            boxw = fr->cb_w - st->ml - st->mr;
+            boxx = fr->cb_x + st->ml;
+        }
+        fr->box = g_web_nboxes++;
+        B->l0 = g_web_nlines;
+        B->l1 = -1;
+        B->x = boxx;
+        B->w = boxw;
+        B->etop = st->pt + bw;
+        B->ebot = st->pb + bw;
+        B->bg = st->bg;
+        B->bw = bw;
+        B->bc = st->bc;
+        B->op = st->op_eff;
+        B->vis = st->vis;
+        B->pdx = 0;
+        B->pdy = 0;
+        B->own = web_cur_owner();
+        B->fx = g_web_fixed_depth > 0;
+        B->pdone = 0;
+        if (fr->posidx >= 0) {
+            struct web_pos *P = &web_pos_tab[fr->posidx];
+            P->own_kind = 1;
+            P->own_idx = fr->box;
+        }
+    }
+    web_grid_plan(G);
+    fr->gridc = g_web_ngrids++;
+}
+
+static void web_grid_anon_ensure(void)
+{
+    struct web_frame *fr;
+    struct web_grid *G;
+    struct web_griditem *IT;
+    if (g_web_nframes <= 0)
+        return;
+    fr = &web_frames[g_web_nframes - 1];
+    if (fr->gridc < 0)
+        return;
+    G = &web_grids[fr->gridc];
+    if (G->anon_open || G->next >= G->n)
+        return;
+    IT = &G->it[G->next];
+    if (!IT->anon)
+        return;
+    G->anon_open = 1;
+    G->anon_l0 = g_web_nlines;
+    G->anon_b0 = g_web_nboxes;
+    G->anon_f0 = g_web_nfloats;
+    G->anon_t0 = g_web_ntblboxes;
+    G->anon_g0 = g_web_ngridlines;
+    G->sv_cb_x = g_web_cb_x;
+    G->sv_cb_w = g_web_cb_w;
+    g_web_cb_x = G->cx + IT->area_x + IT->mb_off + IT->ml;
+    g_web_cb_w = IT->slot_cw < 1 ? 1 : IT->slot_cw;
+}
+
+static void web_grid_anon_close(struct web_grid *G)
+{
+    struct web_griditem *IT;
+    int j;
+    if (!G->anon_open)
+        return;
+    G->anon_open = 0;
+    IT = &G->it[G->next];
+    IT->live = 1;
+    IT->box = -1;
+    IT->l0 = G->anon_l0;
+    IT->l1 = g_web_nlines - 1;
+    IT->b0 = G->anon_b0;
+    IT->b1 = g_web_nboxes;
+    IT->f0 = G->anon_f0;
+    IT->f1 = g_web_nfloats;
+    IT->t0 = G->anon_t0;
+    IT->t1 = g_web_ntblboxes;
+    IT->g0 = G->anon_g0;
+    IT->g1 = g_web_ngridlines;
+    IT->nat_h = web_flex_range_h(IT->l0, IT->l1);
+    IT->prov_top = IT->l0 <= IT->l1
+                       ? web_flex_range_top(IT->l0)
+                       : G->ct;
+    for (j = IT->f0; j < IT->f1; j++)
+        web_floats[j].detached = 1;
+    G->next++;
+    g_web_cb_x = G->sv_cb_x;
+    g_web_cb_w = G->sv_cb_w;
+}
+
+static int web_grid_item_begin(struct web_frame *fr,
+                               const struct web_cstyle *st)
+{
+    struct web_frame *par;
+    struct web_grid *G;
+    struct web_griditem *IT;
+    int bw = st->bsolid ? st->bw : 0;
+    int is_img_frame = s_eq(fr->name, "img");
+    if (g_web_nframes < 2)
+        return 0;
+    par = &web_frames[g_web_nframes - 2];
+    if (par->gridc < 0)
+        return 0;
+    G = &web_grids[par->gridc];
+    web_grid_anon_close(G);
+    if (G->next >= G->n)
+        return 0;
+    IT = &G->it[G->next];
+    if (IT->anon)
+        return 0;
+    if (is_img_frame ? !IT->isimg : IT->isimg)
+        return 0;
+    G->next++;
+    fr->gridp = par->gridc;
+    fr->gridi = (int)(IT - G->it);
+    fr->detach = 1;
+    fr->gap0 = 0;
+    IT->live = 1;
+    IT->box = -1;
+    IT->l0 = fr->lfirst;
+    IT->b0 = fr->bfirst;
+    IT->f0 = fr->ffirst;
+    IT->t0 = fr->tfirst;
+    IT->g0 = fr->glfirst;
+    {
+        int borderx, contentw;
+        borderx = G->cx + IT->area_x + IT->mb_off + IT->ml;
+        contentw = IT->slot_cw;
+        IT->prov_top = G->ct + IT->mt;
+        if (contentw < 1)
+            contentw = 1;
+        if (g_web_nboxes < WEB_BOX_MAX) {
+            struct web_box *B = &web_boxes[g_web_nboxes];
+            fr->box = g_web_nboxes++;
+            IT->box = fr->box;
+            B->l0 = g_web_nlines;
+            B->l1 = -1;
+            B->x = borderx;
+            B->w = contentw + st->pl + st->pr + 2 * bw;
+            B->etop = st->pt + bw;
+            B->ebot = st->pb + bw;
+            B->bg = st->bg;
+            B->bw = bw;
+            B->bc = st->bc;
+            B->op = st->op_eff;
+            B->vis = st->vis;
+            B->pdx = 0;
+            B->pdy = 0;
+            B->own = web_cur_owner();
+            B->fx = g_web_fixed_depth > 0;
+            B->pdone = 0;
+            if (fr->posidx >= 0) {
+                struct web_pos *P =
+                    &web_pos_tab[fr->posidx];
+                P->own_kind = 1;
+                P->own_idx = fr->box;
+            }
+        }
+        g_web_y = IT->prov_top + bw + st->pt;
+        g_web_abs_depth++;
+        g_web_line_gap = 0;
+        g_web_cb_x = borderx + bw + st->pl;
+        g_web_cb_w = contentw;
+        fr->cb_x = G->cx;
+        fr->cb_w = G->cw;
+    }
+    return 1;
+}
+
+static void web_grid_item_finalize(struct web_frame *fr)
+{
+    struct web_grid *G = &web_grids[fr->gridp];
+    struct web_griditem *IT = &G->it[fr->gridi];
+    int j;
+    if (fr->box >= 0) {
+        struct web_box *B = &web_boxes[fr->box];
+        int deeppad = g_web_pending_boxpad -
+                      fr->saved_boxpad;
+        if (deeppad < 0)
+            deeppad = 0;
+        if (g_web_nlines > fr->lfirst) {
+            B->l1 = g_web_nlines - 1;
+            B->ebot += deeppad;
+        } else if (g_web_nlines < WEB_MAXLINES) {
+            struct web_line *L = &web_lines[g_web_nlines];
+            int i2;
+            L->off = g_web_pool_len;
+            L->len = 0;
+            L->scale = 1;
+            L->gap = 0;
+            L->img = 0;
+            L->field = -1;
+            L->pic = -1;
+            L->align = 0;
+            L->bg = -1;
+            L->bg_op = 100;
+            L->bg_vis = 0;
+            L->vis = 0;
+            L->pic_op = 100;
+            L->lh100 = 100;
+            L->lh_px = 0;
+            L->nseg = 0;
+            L->xoff = g_web_cb_x;
+            L->lw = g_web_cb_w;
+            L->yfix = g_web_y;
+            L->hfix = fr->hspec > 0 ? fr->hspec : 0;
+            L->nib = 0;
+            for (i2 = 0; i2 < WEB_MAXIB; i2++) {
+                L->ib_x0[i2] = L->ib_x1[i2] = 0;
+                L->ib_bg[i2] = -1;
+                L->ib_bw[i2] = 0;
+                L->ib_bc[i2] = -1;
+                L->ib_op[i2] = 100;
+                L->ib_vis[i2] = 0;
+            }
+            L->pdx = 0;
+            L->pdy = 0;
+            L->own = fr->posidx >= 0 ? fr->posidx
+                                     : web_cur_owner();
+            L->fx = g_web_fixed_depth > 0;
+            B->l0 = B->l1 = g_web_nlines;
+            g_web_nlines++;
+            B->ebot += deeppad;
+        } else {
+            B->l1 = B->l0;
+            B->ebot += deeppad;
+        }
+        if (fr->hspec >= 0) {
+            /* a specified height sizes the item's box
+               exactly (the content may overflow it) -
+               the flex item rule, kept for the same
+               reason: the height is an input to the
+               container's row resolution */
+            int target = fr->bw2 + fr->pt + fr->hspec +
+                         fr->padbot;
+            int h = web_flex_box_h(B);
+            if (target != h)
+                B->ebot += target - h;
+        }
+    }
+    IT->l1 = g_web_nlines - 1;
+    IT->b1 = g_web_nboxes;
+    IT->f1 = g_web_nfloats;
+    IT->t1 = g_web_ntblboxes;
+    IT->g1 = g_web_ngridlines;
+    IT->nat_h = fr->box >= 0
+                    ? web_flex_box_h(&web_boxes[fr->box])
+                    : web_flex_range_h(IT->l0, IT->l1);
+    for (j = IT->f0; j < IT->f1; j++)
+        web_floats[j].detached = 1;
+    g_web_y = fr->saved_y;
+    g_web_abs_depth--;
+    g_web_pending_mb = 0;
+    g_web_pending_boxpad = fr->saved_boxpad;
+}
+
+static void web_grid_translate(struct web_griditem *IT,
+                               int dy)
+{
+    int i;
+    if (!dy)
+        return;
+    for (i = IT->l0; i <= IT->l1 && i < g_web_nlines;
+         i++) {
+        if (web_lines[i].yfix >= 0)
+            web_lines[i].yfix += dy;
+    }
+    for (i = IT->f0; i < IT->f1 && i < g_web_nfloats;
+         i++) {
+        web_floats[i].y += dy;
+        web_floats[i].oy += dy;
+    }
+    for (i = IT->t0; i < IT->t1 && i < g_web_ntblboxes;
+         i++)
+        web_tblboxes[i].y += dy;
+    for (i = IT->g0; i < IT->g1 && i < g_web_ngridlines;
+         i++)
+        web_gridlines[i].y += dy;
+}
+
+static void web_grid_close(struct web_frame *fr)
+{
+    struct web_grid *G = &web_grids[fr->gridc];
+    int content[WEB_GRID_MAXROWS];
+    int contentH = 0, i, r;
+    int cw = G->cw > 0 ? G->cw : 1;
+    web_grid_anon_close(G);
+    /* row content heights (span-1 items only - a
+       row-spanning item does not size its rows,
+       stated) */
+    for (r = 0; r < G->nrows; r++) {
+        int cross = 0;
+        for (i = 0; i < G->n; i++) {
+            struct web_griditem *IT = &G->it[i];
+            int mb;
+            if (!IT->live || IT->row_s != r ||
+                IT->row_span != 1)
+                continue;
+            mb = IT->mt +
+                 (IT->box >= 0
+                      ? web_flex_box_h(
+                            &web_boxes[IT->box])
+                      : IT->nat_h) +
+                 IT->mb;
+            if (mb > cross)
+                cross = mb;
+        }
+        content[r] = cross;
+    }
+    /* template rows: px fixed, % against the specified
+       content height or (the engine's basis) the
+       content width, fr deferred, auto = content */
+    {
+        int frsum = 0, used = 0, lastfr = -1;
+        int distributed = 0, floorsum = 0;
+        for (r = 0; r < G->nrows; r++) {
+            if (r >= G->tr_n) {
+                G->rowh[r] = content[r];
+                used += G->rowh[r];
+                continue;
+            }
+            if (G->tr_kind[r] == 1)
+                G->rowh[r] = G->tr_val[r];
+            else if (G->tr_kind[r] == 2)
+                G->rowh[r] = (G->chspec >= 0
+                                  ? G->chspec
+                                  : cw) *
+                             G->tr_val[r] / 100;
+            else if (G->tr_kind[r] == 3) {
+                G->rowh[r] = -1; /* fr, resolved below */
+                frsum += G->tr_val[r];
+                floorsum += content[r] > G->tr_min[r]
+                                ? content[r]
+                                : G->tr_min[r];
+                lastfr = r;
+                continue;
+            } else
+                G->rowh[r] = content[r];
+            used += G->rowh[r];
+        }
+        if (frsum > 0) {
+            if (G->chspec >= 0) {
+                int remain = G->chspec - used -
+                             G->gapr * (G->nrows - 1);
+                for (r = 0; r < G->nrows; r++) {
+                    int share = 0;
+                    if (G->rowh[r] >= 0)
+                        continue;
+                    if (remain > floorsum) {
+                        if (r == lastfr)
+                            share = remain - floorsum -
+                                    distributed;
+                        else {
+                            share = (remain -
+                                     floorsum) *
+                                    G->tr_val[r] / frsum;
+                            distributed += share;
+                        }
+                        if (share < 0)
+                            share = 0;
+                    }
+                    G->rowh[r] =
+                        (content[r] > G->tr_min[r]
+                             ? content[r]
+                             : G->tr_min[r]) +
+                        share;
+                }
+            } else {
+                /* an fr row in an auto-height container
+                   behaves as auto (stated) */
+                for (r = 0; r < G->nrows; r++)
+                    if (G->rowh[r] < 0)
+                        G->rowh[r] =
+                            content[r] > G->tr_min[r]
+                                ? content[r]
+                                : G->tr_min[r];
+            }
+        }
+    }
+    G->rowy[0] = 0;
+    for (r = 1; r < G->nrows; r++)
+        G->rowy[r] = G->rowy[r - 1] + G->rowh[r - 1] +
+                     G->gapr;
+    contentH = G->chspec >= 0
+                   ? G->chspec
+                   : (G->nrows > 0
+                          ? G->rowy[G->nrows - 1] +
+                                G->rowh[G->nrows - 1]
+                          : 0);
+    for (i = 0; i < G->n; i++) {
+        struct web_griditem *IT = &G->it[i];
+        int align, bh, mb, off, target, cur, dy, area_h, k;
+        if (!IT->live) {
+            IT->fin_x = IT->fin_y = IT->fin_w =
+                IT->fin_h = 0;
+            continue;
+        }
+        area_h = G->gapr * (IT->row_span - 1);
+        for (k = 0; k < IT->row_span; k++)
+            area_h += G->rowh[IT->row_s + k];
+        align = IT->aself >= 0 ? IT->aself : G->aitems;
+        bh = IT->box >= 0
+                 ? web_flex_box_h(&web_boxes[IT->box])
+                 : IT->nat_h;
+        mb = IT->mt + bh + IT->mb;
+        if (align == 0 && IT->hpx < 0 && IT->hpct < 0 &&
+            IT->box >= 0) {
+            web_boxes[IT->box].ebot += area_h - mb;
+            bh = area_h - IT->mt - IT->mb;
+            off = 0;
+        } else {
+            off = align == 2
+                      ? (area_h - mb) / 2
+                      : align == 3 ? area_h - mb : 0;
+            if (off < 0)
+                off = 0;
+        }
+        target = G->ct + G->rowy[IT->row_s] + off + IT->mt;
+        cur = IT->box >= 0
+                  ? web_flex_box_top(&web_boxes[IT->box])
+                  : (IT->l0 <= IT->l1
+                         ? web_flex_range_top(IT->l0)
+                         : G->ct);
+        dy = target - cur;
+        web_grid_translate(IT, dy);
+        IT->fin_x = IT->box >= 0
+                        ? web_boxes[IT->box].x
+                        : G->cx + IT->area_x + IT->mb_off +
+                              IT->ml;
+        IT->fin_y = target;
+        IT->fin_w = IT->box >= 0
+                        ? web_boxes[IT->box].w
+                        : IT->slot_cw + IT->pl + IT->pr +
+                              2 * IT->bw;
+        IT->fin_h = bh;
+    }
+    fr->hspec = contentH;
+    fr->y_first = G->ct;
+    fr->y_last = G->ct + contentH;
+    u_puts("UI GRID cols=");
+    u_dec((u64)G->ncols);
+    u_puts(" rows=");
+    u_dec((u64)G->nrows);
+    u_puts(" items=");
+    u_dec((u64)G->n);
+    u_putc('\n');
+    for (i = 0; i < G->n; i++) {
+        struct web_griditem *IT = &G->it[i];
+        if (!IT->live)
+            continue;
+        u_puts("UI GRIDITEM i=");
+        u_dec((u64)i);
+        u_puts(" x=");
+        u_dec((u64)IT->fin_x);
+        u_puts(" y=");
+        u_dec((u64)IT->fin_y);
+        u_puts(" w=");
+        u_dec((u64)IT->fin_w);
+        u_puts(" h=");
+        u_dec((u64)IT->fin_h);
+        u_putc('\n');
+    }
+    if (fr->gridc == g_web_ngrids - 1)
+        g_web_ngrids--;
+}
+
+
 static void web_parse(const u8 *s, int len)
 {
     int i = 0;
@@ -28735,6 +33128,8 @@ static void web_parse(const u8 *s, int len)
     g_web_extcss = 0;
     g_web_nrules = 0;
     g_web_css_imports = 0;
+    g_web_mq_hit = 0;
+    g_web_mq_miss = 0;
     /* CSS-S4: fresh selector stream state; the bookkeeping
        runs for the duration of this parse (web_parse's
        tail turns it back off) */
@@ -28782,6 +33177,8 @@ static void web_parse(const u8 *s, int len)
     g_web_npos = 0;
     g_web_abs_depth = 0;
     g_web_fixed_depth = 0;
+    /* CSS-S7: fresh flex state */
+    g_web_nflexes = 0;
     /* TABLE-S1: fresh table state */
     g_web_ntblboxes = 0;
     g_web_ngridlines = 0;
@@ -28836,6 +33233,13 @@ static void web_parse(const u8 *s, int len)
                 /* TABLE-S1: stray text inside a table but
                    outside any cell is not laid out */
             } else {
+                /* CSS-S7: text directly inside a flex
+                   container belongs to an anonymous
+                   item - claim its slot first */
+                web_flex_anon_ensure();
+                /* CSS-S9: the same inside a grid
+                   container */
+                web_grid_anon_ensure();
                 web_feed(s + i, j - i, 1);
             }
             i = j;
@@ -29312,7 +33716,24 @@ static void web_parse(const u8 *s, int len)
                         if (st.fl)
                             web_img_float(src, alt, &st,
                                           wattr, hattr);
-                        else
+                        else if (g_web_nframes > 0 &&
+                                 (web_frames[g_web_nframes - 1]
+                                          .flexc >= 0 ||
+                                  web_frames[g_web_nframes - 1]
+                                          .gridc >= 0)) {
+                            /* CSS-S7: an <img> child of a
+                               flex container is an item -
+                               wrap it in a synthetic
+                               frame the item machinery
+                               claims, lays the picture
+                               line out in, and finalizes.
+                               CSS-S9: the same for a
+                               grid container */
+                            web_frame_push("img", &st);
+                            web_img_block(src, alt, &st,
+                                          wattr, hattr);
+                            web_frames_pop_through("img");
+                        } else
                             web_img_block(src, alt, &st,
                                           wattr, hattr);
                     } else {
@@ -29489,7 +33910,7 @@ static void web_parse(const u8 *s, int len)
                     /* TABLE-S1: a block-level start
                        implicitly closes an open <p>
                        (the CSS-S3 observation) */
-                    if (is_block || st.disp == 3)
+                    if (is_block || st.disp >= 3)
                         web_autoclose_p();
                     dom_generic(name, s, p, tend,
                                 selfclose);
@@ -29498,9 +33919,12 @@ static void web_parse(const u8 *s, int len)
                         /* CSS-S2: display:block makes an
                            inline element a block here;
                            the break gap also carries
-                           the box's top border+padding */
+                           the box's top border+padding.
+                           CSS-S7: flex / inline-flex are
+                           block-level containers here
+                           (both blockified, stated) */
                         int eff_block = is_block ||
-                                        st.disp == 3;
+                                        st.disp >= 3;
                         if (eff_block) {
                             web_break_open(
                                 16 + g_web_pending_mb +
@@ -29509,6 +33933,20 @@ static void web_parse(const u8 *s, int len)
                                 st.pt);
                             g_web_pending_mb = 0;
                             web_frame_push(name, &st);
+                            if (!selfclose &&
+                                (st.disp == 4 ||
+                                 st.disp == 5))
+                                web_flex_begin(
+                                    name, &st, s, len,
+                                    tend < len ? tend + 1
+                                               : len);
+                            if (!selfclose &&
+                                (st.disp == 6 ||
+                                 st.disp == 7))
+                                web_grid_begin(
+                                    name, &st, s, len,
+                                    tend < len ? tend + 1
+                                               : len);
                             if (s_eq(name, "li")) {
                                 web_put_tok(0xB7);
                                 web_put_tok(' ');
@@ -29941,6 +34379,10 @@ static void web_load_m(const char *url, int method,
         u_dec((u64)g_web_extcss);
         u_puts(" imports=");
         u_dec((u64)g_web_css_imports);
+        u_puts(" mqhit=");
+        u_dec((u64)g_web_mq_hit);
+        u_puts(" mqmiss=");
+        u_dec((u64)g_web_mq_miss);
         u_putc('\n');
         /* the submission (if any) is fully spent: the
            image fetches below and every later load are

@@ -420,6 +420,80 @@
   px 且每字形后加（含行末）、混合公式为整数近
   似。细节见 CHECKPOINT.md CSS-S5 节。
 
+- **CSS-S6 定位（2026-12-04 收官，真页绝对定位
+  元素不再堆错位置）**：position 四值入级联
+  （sticky→static 明标）；relative＝流内几何不动
+  ＋子树记录绘制偏移（% 以包含块宽为基准、left/
+  top 优先、嵌套累加）；absolute/fixed＝仿 float
+  脱流（行钉住、extent 不外传）＋解析后 fixup 按
+  注册表把子树平移到偏移解算点——CB＝最近
+  positioned 祖先的 padding 盒（relative 祖先含
+  其视觉偏移）、无则页面根，fixed 的 CB＝视口
+  且记录免滚动；未给偏移一侧落静态位置（不拉
+  伸）。z-index 改所有者分组绘制（负 z 升序→流
+  →auto/0 文档序→正 z 升序，负 z 先画 DOM 父背
+  景记录再画自身＝沉到父背景之上、流之下），绘
+  制序即堆叠序（命中逆序扫描天然一致）；无定位
+  元素时逐位同旧遍。新标记 UI POS 输出最终视觉
+  几何。css6 模式五腿全过（relative 偏移留空＋
+  兄弟不补位、absolute 相对祖先 (74,170,120,80)
+  与相对根 (10,200,80,80) 手算合、fixed 滚动
+  934 前后同像素、z 三层叠压＋负 z 降格/被流盖
+  双验、OpenBSD rules=47＋nav 1,622,793px＋
+  callout 4,389px 零回归）。**48 模式 47 PASS
+  ＋search 环境单列**（客机 Bing 页完整、宿主参
+  考地理分流 0/5，同前例）；批内 https/table 败
+  于窗口内 VM 二度换代致根束过期，刷新后单跑
+  PASS（恒 121 根仅第 120 号换新）；persist/
+  ime 为拖拽时序/出口窗口、单跑 PASS。门禁不
+  变；字库未动；UI 构建 39,310,192 B／MD5
+  5682fd36…。**无新包**（商店仍 23 包）。残余：
+  inline/inline-block 与表格元素 position 不生
+  效、positioned img 不支持、无嵌套堆叠上下文
+  （z 全页平坦排序）、脱流双侧偏移不决定尺寸、
+  注册表上限 48 触顶回落静态。细节见
+  CHECKPOINT.md CSS-S6 节。
+
+- **CSS-S7 弹性布局（2026-12-04 收官，flex 子集
+  落地）**：display:flex/inline-flex 入级联（均
+  块化为容器）；flex-direction row/row-reverse/
+  column、flex-wrap nowrap/wrap、gap（px 两轴）、
+  justify-content 六值、align-items 四值（baseline
+  降级 stretch）、align-content 四值、子项
+  flex-grow/shrink/basis（＋flex 简写）、order、
+  align-self。布局＝既有三件套组合：容器开标签
+  先跑影子量测扫描（仿表格扫描，量 pref/min-
+  content 宽）、子项走脱流帧（仿 abs 帧；img 项
+  合成帧包裹、行内 run 为匿名项）、容器关闭时
+  解算（basis→grow 分余量/shrink 按权重压到
+  min-content 下限、wrap 贪心分行、justify 处理
+  行剩余、row-reverse 末尾镜像；列向主轴按实测
+  高度在关闭时解算）并平移落位（仿 CSS-S6）。
+  新标记 UI FLEX/FLEXITEM 输出最终几何。css7 模
+  式四腿逐项几何全合手算（grow 等分 300×3、
+  space-between 0/400/800、wrap 两行＋gap 10、
+  column grow 150/150、order 换位、shrink 三子
+  300→200、align-self 三态、嵌套 flex、匿名文
+  本项 76px）。**真页命中：go.dev 首页 44 个 flex
+  容器/60 条子项几何实载解析**（维基门户 0 命中
+  经查为正确行为：flex 全在 JS 注入横幅与
+  max-width:768px 媒体查询内）。OpenBSD 零回归
+  （rules=47、nav 1,622,793px、callout 4,389px）。
+  **49 模式 44 PASS＋5 环境单列**（search 地理分
+  流、live 宿主 429、nettiles/sattiles 瓦片 CDN
+  限速断连、css7 仅 OpenBSD 表空回窗——夹具腿全
+  过、同构建 css4 同页同表 PASS 旁证）；窗口内
+  VM 三度换代、出口 CA 多次轮换致中段诸真页腿
+  齐败，根束刷新（恒 121 根仅第 120 号）后
+  https/table/css4 转 PASS。门禁不变；字库未
+  动；UI 构建 39,333,200 B／MD5 218be8e6…。
+  **无新包**（商店仍 23 包）。残余：column-
+  reverse 按 column、wrap-reverse 按 nowrap、
+  % gap 不解算、align-content 的 stretch/
+  around/evenly 不解算、绘制序＝文档序、表格子
+  元素不作项、容器上限 4/项上限 24 触顶降级。
+  细节见 CHECKPOINT.md CSS-S7 节。
+
 - **SETTINGS-S1 真设置（2026-12-01 收官）**：设置应用五个二级占位页全换真
   功能——显示（自动锁屏 20 秒/60 秒/5 分钟/从不，锁轮询读配置、立即生效）、
   声音（主音量低/中/高＝合成 PCM 幅度缩放，试听/闹钟/提示音统一生效，录音
@@ -854,3 +928,38 @@
 - PERSIST：真机闪存（eMMC/UFS）驱动与掉电一致性实测（QEMU 口径的提交/压实语义已验，见 PERSIST-S1）。
 - TIME：真机 RTC 与基带/网络时间（QEMU 口径的代理校时已验，见 TIME-S1；无网/无 RTC 时的基准行为待真机定）。
 - P2/P3/P7/P8 全部真机验收点不变，仍以 P1 真机点亮为前置。
+
+- **CSS-S8 媒体查询求值（2026-12-05 收官，@media 条件
+  真求值）**：css_media_query 整段重写为真求值器
+  css_media_applies（@media 块与 link media 同引擎）：
+  类型 all/screen 命中、已知非屏类型不命中、未知类型
+  毒化整条为假；only 忽略、not 对整条 alternative 取
+  反；and 链、逗号或（括号/引号感知切分）；特性仅
+  width/height 六形＋orientation；长度 px/em/rem
+  （MQ 初始字号 16px）/pt/vw/vh；**未知特性毒化判
+  假、带 not 不许误真**（prefers-color-scheme、
+  min-resolution 等）；range 语法与 or 链不支持判
+  假；嵌套 @media 递归复合。视口口径明标：1008×
+  2032 CSS px、portrait、DPR 1、**只按初始视口静态
+  求值、无 resize 重算**。新计数 mqhit/mqmiss 入
+  UI WEB css 行；css3 断言按新口径更新（mqhit=1
+  mqmiss=1）。css8 模式三腿：受控页十带逐带像素全
+  合（双断点夹 1008 的 max/min-width 各命中/不命中、
+  portrait、and 链＋not、嵌套、逗号或靠 min-height、
+  未知特性全假、link media 取/跳各一；mqhit=7
+  mqmiss=7、泄漏色 0）；维基门户负例对拍（rules=
+  128、mqhit=1 mqmiss=25、FLEX=0——max-width:768px
+  块在 1008 宽正确不命中，命中 1 条为 min-width:
+  720px 块）；OpenBSD 零回归＋正例（rules=48＝原
+  47 零丢失＋min-width:57em 块真命中净增 1、nav/
+  callout 像素全过）。**50 模式 45 PASS＋5 环境单
+  列**（css4 仅 OpenBSD 表空回窗、同构建 css3/
+  css6/css7/css8 同页 PASS 旁证；search/live/
+  nettiles/sattiles 出口窗两轮无判定）；窗口内 VM
+  一度换代打断回归链，replay 自补工具链、根束刷新
+  （恒 121 根仅第 120 号）后续跑收官。门禁不变；
+  字库未动；UI 构建 39,337,536 B／MD5 ac58ba07…。
+  **无新包**（商店仍 23 包）。残余：无 resize 重
+  算、range/or 链不支持、未知特性全判假、MQ 内
+  em/rem 按 16px 与页面根字号两套基准并存（规范
+  口径）。细节见 CHECKPOINT.md CSS-S8 节。
