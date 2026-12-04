@@ -1,0 +1,1772 @@
+#!/usr/bin/env python3
+"""web-test-site.py - NET-S3 controlled test pages.
+
+A tiny static site on :8130 whose pages exercise exactly
+what the guest's minimal browser implements: a <title>,
+Chinese paragraphs, HTML entities (named + decimal + hex),
+an <img> placeholder, navigable / non-navigable links,
+relative and multi-hop redirects, <br>, <li>, skipped
+<script>/<style> content, one codepoint outside the guest
+font (counted as a miss), and enough paragraphs to scroll.
+
+Routes:
+  /index.html  page 1 (links, entities, img, scroll fill)
+  /page2.html  page 2 (list, <br>, link back)
+  /demo.png    WEB-S2 known-pattern PNG (quadrants+gradient)
+  /demo.jpg    JPEG-S1 known-pattern JPEG (four quadrants)
+  /demo-prog.jpg  PJPEG-S1 same pattern, progressive SOF2
+  /redir       302 -> /page2.html (absolute-path Location)
+  /hop1        302 -> hop2 (relative Location)
+  /hop2        302 -> /page2.html
+  /par.html    TCP-S2 parallel-fetch page: 8 images
+  /parimg/N.png  per-image PNG, response delayed 300 ms so
+               serial fetching costs ~8x300 ms while a
+               4-connection fetch costs ~2x300 ms
+  /saveimg.html  SAVEIMG-S1: three images - demo.png and
+               demo.jpg (saveable) plus big.png (decodes
+               fine but exceeds the guest's 128 KiB save cap)
+  /js.html     JS-S1: one inline script - console output
+               (strings, integer + float formatting), fib(25)
+               timing, document.title / location.href reads,
+               and 400 ms / 2000 ms setTimeout callbacks
+  /jsnav.html  JS-S1: a script that sets location.href to
+               page2.html (relative) - the guest must land
+               on the second page
+  /jsloop.html JS-S1: console.log then while(1){} - the
+               guest's interrupt budget must cut it, report
+               it, and still finish the load
+  /jsext.html  JS-S1: external script, an inline script
+               after it, a 404 script, and a final inline
+               script - order + failure isolation
+  /ext.js      JS-S1: the external script body
+  /big.png     SAVEIMG-S1 oversize fixture: 280x200 RGB of
+               deterministic hash noise (~168 KB served -
+               above the 128 KiB save cap, below the 256 KiB
+               fetch cap)
+  /sticky      COOKIE-S1: sets sess=alex-s1 on the first
+               visit, echoes it once the guest sends it
+  /settemp     COOKIE-S1: sets temp + old (Max-Age=3600)
+  /expire      COOKIE-S1: kills temp (Max-Age=0) and old
+               (Expires in the past)
+  /echo        COOKIE-S1: reports which of the tracked
+               cookies arrived with the request
+  /form.html   FORMS-S1: a GET search form (text + hidden
+               + textarea + submit) and a POST login form
+               (text + password + hidden token + checkbox
+               + read-only select + submit)
+  /search      FORMS-S1: echoes the decoded q parameter;
+               the request log keeps the RAW query string,
+               the host-side encoding evidence
+  /login       FORMS-S1 (POST only): alex/phoneos with
+               token tok123 earns Set-Cookie auth=alex-ok
+               and a 302 to /welcome; anything else gets
+               the failure page and no cookie. The request
+               log records the raw POST body verbatim.
+  /welcome     FORMS-S1: greets alex when the auth cookie
+               arrives, says 未登录 otherwise
+  anything else: 404 with a tiny page
+
+Every request is logged (`WEBTEST GET <path> -> <status>`)
+to argv[1] as host-side evidence for ui-drive's web mode.
+
+Usage: web-test-site.py [logpath] [port]
+"""
+import base64
+import os
+import struct
+import sys
+import time
+import urllib.parse
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LOGPATH = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "logs", "parallel-web-site.log")
+PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8130
+
+_CN = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+
+
+def cn(n):
+    if n < 10:
+        return _CN[n]
+    if n < 20:
+        return "十" + (_CN[n - 10] if n > 10 else "")
+    return _CN[n // 10] + "十" + (_CN[n % 10] if n % 10 else "")
+
+
+SCROLL = "\n".join(f"<p>滚动行{cn(i)}</p>" for i in range(1, 41))
+
+INDEX = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>测试页 · Alex 浏览器</title>
+<style>body {{ color: red; }}</style>
+<script>var hidden = "脚本内容不应出现";</script>
+</head>
+<body>
+<h1>欢迎来到测试页</h1>
+<p>这是第一段中文内容，用来验证标题与正文的逐字渲染。</p>
+<p>实体演示：5 &lt; 6 &amp; 7 &gt; 2，&#65;&#66; &#x43;。</p>
+<p>引号实体：&quot;你好&quot; 与 &apos;世界&apos;。</p>
+<p>生僻字演示：龘。此字不在字库，显示为圆点并计数。</p>
+<img src="demo.png" alt="示意图">
+<img src="demo.jpg" alt="JPEG 图">
+<img src="demo-prog.jpg" alt="渐进图">
+<p><a href="page2.html">跳转到第二页</a></p>
+<p><a href="redir">重定向到第二页</a></p>
+<p><a href="https://example.com/">外部安全链接</a></p>
+<p><a href="#top">页内锚点</a></p>
+{SCROLL}
+<p>尾行：已经滚动到底部了。</p>
+</body>
+</html>
+"""
+
+PAGE2 = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>第二页</title>
+</head>
+<body>
+<h1>这是第二页</h1>
+<p>这里是第二页的正文。</p>
+<ul>
+<li>列表第一项</li>
+<li>列表第二项</li>
+</ul>
+<p>第二行<br>换行后的文字。</p>
+<p><a href="index.html">回到第一页</a></p>
+</body>
+</html>
+"""
+
+STYLE = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>样式页</title>
+<link rel="stylesheet" href="never.css">
+<style>
+h2 { color: #e11d48; }
+.center { text-align: center; }
+.big { font-size: 72px; }
+.bold { font-weight: bold; }
+.gone { display: none; }
+.box { background-color: #1d4ed8; color: #ffffff; }
+.spaced { margin-top: 40px; margin-bottom: 24px; line-height: 2; }
+#special { color: #16a34a; }
+#special2 { color: #2563eb; }
+.warm { color: #ea580c; }
+.grp1, .grp2 { color: #0891b2; }
+</style>
+</head>
+<body>
+<h1>样式测试</h1>
+<h2>彩色标题</h2>
+<p class="center">居中段落文字</p>
+<p class="big">大字号段</p>
+<p class="bold">粗体对比文字</p>
+<p>粗体对比文字</p>
+<p class="box">背景色块段落</p>
+<p id="special" class="warm">编号选择器段落</p>
+<p id="special2" style="color: #9333ea">内联样式段落</p>
+<p class="grp1">分组一</p>
+<p class="grp2">分组二</p>
+<p class="gone">隐藏段落不应出现</p>
+<p class="spaced">行距与边距段落</p>
+<p>普通收尾段落</p>
+</body>
+</html>
+"""
+
+NOTFOUND = """<!DOCTYPE html>
+<html><head><title>404</title></head>
+<body><p>页面不存在</p></body></html>
+"""
+
+
+def _demo_png():
+    """WEB-S2 known-pattern image, 240x160 RGB: four solid
+    quadrants (red / green / blue / yellow) over a horizontal
+    grayscale gradient strip. Built by hand so the drive can
+    assert exact source colors at the quadrant centers."""
+    def chunk(typ, data):
+        c = struct.pack(">I", len(data)) + typ + data
+        return c + struct.pack(
+            ">I", zlib.crc32(typ + data) & 0xFFFFFFFF)
+
+    raw = bytearray()
+    for y in range(160):
+        raw.append(0)
+        for x in range(240):
+            if y < 60:
+                px = (255, 0, 0) if x < 120 else (0, 200, 0)
+            elif y < 120:
+                px = (0, 0, 255) if x < 120 else (255, 215, 0)
+            else:
+                v = x * 255 // 239
+                px = (v, v, v)
+            raw += bytes(px)
+    png = bytearray(b"\x89PNG\r\n\x1a\n")
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", 240, 160,
+                                       8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(bytes(raw)))
+    png += chunk(b"IEND", b"")
+    return bytes(png)
+
+
+DEMO_PNG = _demo_png()
+
+# JPEG-S1 known-pattern image: the same 120x80 four-quadrant
+# pattern as the selftest vectors, encoded by Pillow
+# (quality=90, 4:4:4) in tools/gen-jpeg-tests.py and
+# embedded here as base64; bytes are served verbatim.
+DEMO_JPG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYI"
+    "DAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkF"
+    "BQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"
+    "FBQUFBT/wAARCABQAHgDAREAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQF"
+    "BgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEI"
+    "I0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNk"
+    "ZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLD"
+    "xMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEB"
+    "AQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJB"
+    "UQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZH"
+    "SElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaan"
+    "qKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oA"
+    "DAMBAAIRAxEAPwDyKvyI/wBGAoAKACgAoAKACgDtfht/zEf+2f8A7NXPV6H8IfSi/wCZ"
+    "N/3Mf+4Tta5z+EQoAKACgAoAKACgDxWvQP8Ad0KACgAoAKACgAoA7X4bf8xH/tn/AOzV"
+    "z1eh/CH0ov8AmTf9zH/uE7Wuc/hEKACgAoAKACgAoA8Vr0D/AHdCgAoAKACgAoAKAO1+"
+    "G3/MR/7Z/wDs1c9Xofwh9KL/AJk3/cx/7hO1rnP4RCgAoAKACgAoAKAPFa9A/wB3QoAK"
+    "ACgAoAKACgDtfht/zEf+2f8A7NXPV6H8IfSi/wCZN/3Mf+4Tta5z+EQoAKACgAoAKACg"
+    "DxWvQP8Ad0KACgAoAKACgAoA7X4bf8xH/tn/AOzVz1eh/CH0ov8AmTf9zH/uE7Wuc/hE"
+    "KACgAoAKACgAoA+X6/1YP6FCgAoAKACgAoAKAPqf9hz/AJnX/ty/9uK/gv6U3/Ml/wC5"
+    "j/3AfpHB3/MR/wBu/wDtx9T1/BZ+kBQAUAFABQAUAFAH5Y1/vQfzeFABQAUAFABQAUAf"
+    "U/7Dn/M6/wDbl/7cV/Bf0pv+ZL/3Mf8AuA/SODv+Yj/t3/24+p6/gs/SAoAKACgAoAKA"
+    "CgD8sa/3oP5vCgAoAKACgAoAKAPqf9hz/mdf+3L/ANuK/gv6U3/Ml/7mP/cB+kcHf8xH"
+    "/bv/ALcfU9fwWfpAUAFABQAUAFABQB+WNf70H83hQAUAFABQAUAFAH1P+w5/zOv/AG5f"
+    "+3FfwX9Kb/mS/wDcx/7gP0jg7/mI/wC3f/bj6nr+Cz9ICgAoAKACgAoAKAPyxr/eg/m8"
+    "KACgAoAKACgAoA+p/wBhz/mdf+3L/wBuK/gv6U3/ADJf+5j/ANwH6Rwd/wAxH/bv/tx9"
+    "T1/BZ+kBQAUAFABQAUAFAH//2Q==")
+
+# PJPEG-S1 known-pattern image: the same 120x80 four-quadrant
+# pattern, encoded by Pillow as a progressive (SOF2) JPEG
+# (quality=90, 4:4:4) in tools/gen-jpeg-tests.py and
+# embedded here as base64; bytes are served verbatim.
+DEMO_PROG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYI"
+    "DAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkF"
+    "BQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"
+    "FBQUFBT/wgARCABQAHgDAREAAhEBAxEB/8QAGAABAQEBAQAAAAAAAAAAAAAAAAcFBgj/"
+    "xAAZAQEBAAMBAAAAAAAAAAAAAAAABwMGCAT/2gAMAwEAAhADEAAAAeQ1DowAADbxwfax"
+    "wgAADivR3eAABt44PtY4QAABxXo7vAAA28cH2scIAAA4r0d3gAAbeOD7WOEAAAcV6O7w"
+    "AANvHB9rHCAAAJf1ZQwAAKpBdkqcF2QAADyx3pNwAAKpBdkqcF2QAADyx3pNwAAKpBdk"
+    "qcF2QAADyx3pNwAAKpBdkqcF2QAADyx3pNwAAKpBdkqcF2QAAD//xAAXEAEBAQEAAAAA"
+    "AAAAAAAAAAAwBQYg/9oACAEBAAEFAu5rzXmvNea+HfDvh3w74cP/xAAdEQABAwUBAAAA"
+    "AAAAAAAAAAAwBQdDRIGDwcIg/9oACAEDAQE/Afbo0eTg7o0eTg7o0eTg7o0eTg7o0eTg"
+    "6PJbZ0eS2zo8ltnR5LbOjyW2D//EABoRAAEFAQAAAAAAAAAAAAAAADACB0SDwiD/2gAI"
+    "AQIBAT8B7UdR1HUdR3ThWYO6cKzB3ThWYO6cKzB3ThWYB//EABoQAAEFAQAAAAAAAAAA"
+    "AAAAADADBIGCwiD/2gAIAQEABj8C7Ug6kHUg6kHUg72mjvaaO9po72mjvaaB/8QAGBAA"
+    "AwEBAAAAAAAAAAAAAAAAMIHwIGD/2gAIAQEAAT8h3BngzwZ4M8HycRER/9oADAMBAAIA"
+    "AwAAABDbbbP/AP8A/tttn/8A/wD222z/AP8A/wC222f/AP8A/bbbP/8A/wDtttlttttt"
+    "tstttttttlttttttstttttttltttv//EABQRAQAAAAAAAAAAAAAAAAAAAHD/2gAIAQMB"
+    "AT8QFkRESIiI/8QAFxEBAQEBAAAAAAAAAAAAAAAAQTAgYP/aAAgBAgEBPxDZubm5ueTE"
+    "REf/xAAUEAEAAAAAAAAAAAAAAAAAAABw/9oACAEBAAE/EBbMzM7u7v/Z")
+
+def _par_png(i):
+    """TCP-S2 known-pattern image i (120x80): four quadrants
+    whose colors are a function of the index, so the drive
+    can tell the eight images apart pixel-wise."""
+    def chunk(typ, data):
+        c = struct.pack(">I", len(data)) + typ + data
+        return c + struct.pack(
+            ">I", zlib.crc32(typ + data) & 0xFFFFFFFF)
+
+    tl = (255, 32 * i, 0)
+    tr = (0, 255, 32 * i)
+    bl = (32 * i, 0, 255)
+    br = (200, 200, 200)
+    raw = bytearray()
+    for y in range(80):
+        raw.append(0)
+        for x in range(120):
+            if y < 40:
+                px = tl if x < 60 else tr
+            else:
+                px = bl if x < 60 else br
+            raw += bytes(px)
+    png = bytearray(b"\x89PNG\r\n\x1a\n")
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", 120, 80,
+                                       8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(bytes(raw)))
+    png += chunk(b"IEND", b"")
+    return bytes(png)
+
+
+PAR_PNGS = [_par_png(i) for i in range(8)]
+
+PAR = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>并行页</title>
+</head>
+<body>
+<h1>并行取图测试页</h1>
+<p>本页有八张图，每张在服务器侧延迟应答。</p>
+""" + "\n".join(
+    f'<img src="parimg/{i}.png" alt="图{i}">'
+    for i in range(8)) + """
+<p>八张图到齐。</p>
+</body>
+</html>
+"""
+
+# COOKIE-S1 routes: a tiny stateful corner of the site.
+# /sticky sets sess on the first visit (page says so) and
+# echoes it once the guest sends it back; /settemp sets
+# two short-lived cookies; /expire kills both (Max-Age=0
+# and a past Expires); /echo reports, per tracked name,
+# exactly which cookies arrived with the request. The
+# handler logs the received Cookie header for these
+# routes as host-side evidence.
+STICKY_NONE = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>会话页</title>
+</head>
+<body>
+<h1>会话测试</h1>
+<p>状态 无cookie</p>
+<p>已下发 sess</p>
+</body>
+</html>
+"""
+
+STICKY_HAVE = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>会话页</title>
+</head>
+<body>
+<h1>会话测试</h1>
+<p>状态 已带cookie</p>
+<p>回显 sess=alex-s1</p>
+</body>
+</html>
+"""
+
+SETTEMP = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>设值页</title>
+</head>
+<body>
+<h1>设值测试</h1>
+<p>已下发 temp 与 old</p>
+</body>
+</html>
+"""
+
+EXPIRE = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>过期页</title>
+</head>
+<body>
+<h1>过期测试</h1>
+<p>已过期 temp 与 old</p>
+</body>
+</html>
+"""
+
+ECHO_NAMES = ("sess", "temp", "old", "plainck", "secck")
+
+
+def _echo_page(cks):
+    lines = []
+    for name in ECHO_NAMES:
+        if name in cks:
+            lines.append(f"<p>收到 {name} {cks[name]}</p>")
+        else:
+            lines.append(f"<p>未收到 {name}</p>")
+    return """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>回显页</title>
+</head>
+<body>
+<h1>回显测试</h1>
+""" + "\n".join(lines) + """
+</body>
+</html>
+"""
+
+
+# FORMS-S1 pages. The form page's control order is part of
+# the contract (the drive asserts the guest's field table
+# and text dump line by line): search form = q(text),
+# from(hidden), note(textarea), submit; login form =
+# user(text), pass(password), token(hidden),
+# remember(checkbox, label = the text node after it),
+# city(select, first option 无锡/wx), submit.
+FORM = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>表单页</title>
+</head>
+<body>
+<h1>表单测试</h1>
+<h2>搜索表单</h2>
+<form action="/search" method="get">
+<p>关键词</p>
+<input type="text" name="q" placeholder="输入关键词">
+<input type="hidden" name="from" value="表单">
+<p>备注</p>
+<textarea name="note">hello</textarea>
+<input type="submit" value="搜索">
+</form>
+<h2>登录表单</h2>
+<form action="/login" method="post">
+<p>用户名</p>
+<input type="text" name="user">
+<p>密码</p>
+<input type="password" name="pass">
+<input type="hidden" name="token" value="tok123">
+<input type="checkbox" name="remember" value="yes">记住我
+<p>城市</p>
+<select name="city"><option value="wx">无锡</option><option value="sh">上海</option></select>
+<input type="submit" value="登录">
+</form>
+</body>
+</html>
+"""
+
+
+def _search_page(q):
+    esc = (q.replace("&", "&amp;").replace("<", "&lt;")
+           .replace(">", "&gt;"))
+    return """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>结果页</title>
+</head>
+<body>
+<h1>搜索结果</h1>
+<p>搜索词 """ + esc + """</p>
+</body>
+</html>
+"""
+
+
+LOGIN_FAIL = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>登录失败</title>
+</head>
+<body>
+<h1>登录失败</h1>
+<p>密码错误</p>
+</body>
+</html>
+"""
+
+WELCOME_IN = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>欢迎页</title>
+</head>
+<body>
+<h1>欢迎你 alex</h1>
+<p>已登录状态</p>
+</body>
+</html>
+"""
+
+WELCOME_OUT = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>欢迎页</title>
+</head>
+<body>
+<h1>欢迎页</h1>
+<p>未登录</p>
+</body>
+</html>
+"""
+
+SAVEIMG = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>存图测试页</title>
+</head>
+<body>
+<h1>存图测试</h1>
+<p>点图片选中，再点存图按钮保存到相册。</p>
+<img src="demo.png" alt="示意图">
+<img src="demo.jpg" alt="JPEG 图">
+<img src="big.png" alt="大图">
+<p>存图测试结束。</p>
+</body>
+</html>
+"""
+
+
+JSMAIN = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>JS 测试页</title>
+</head>
+<body>
+<h1>脚本测试</h1>
+<p>脚本前的段落。</p>
+<script>
+console.log("hello js");
+console.log("sum=" + (1 + 2));
+console.log("float=" + (0.1 + 0.2));
+console.log("pi=" + Math.PI);
+console.log("title=" + document.title);
+console.log("href=" + location.href);
+function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+var t0 = Date.now();
+var r = fib(25);
+console.log("fib25 r=" + r + " ms=" + (Date.now() - t0));
+setTimeout(function () { console.log("timer400 fired"); }, 400);
+setTimeout(function () { console.log("timer2000 fired"); }, 2000);
+</script>
+<p>脚本后的段落。</p>
+</body>
+</html>
+"""
+
+JSNAV = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>跳转页</title>
+</head>
+<body>
+<h1>脚本跳转</h1>
+<p>本页脚本会改地址。</p>
+<script>location.href = "page2.html";</script>
+</body>
+</html>
+"""
+
+JSLOOP = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>死循环页</title>
+</head>
+<body>
+<h1>死循环测试</h1>
+<p>环前段落</p>
+<script>console.log("loop start"); while (1) { }</script>
+<p>环后段落</p>
+</body>
+</html>
+"""
+
+JSEXT = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>外链页</title>
+</head>
+<body>
+<h1>外链脚本测试</h1>
+<script src="ext.js"></script>
+<script>console.log("inline after ext");</script>
+<script src="nope.js"></script>
+<script>console.log("after 404 ok");</script>
+<p>外链页正文</p>
+</body>
+</html>
+"""
+
+EXT_JS = 'console.log("ext script ran x=" + (6 * 7));\n'
+
+JSDOM = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>DOM 测试页</title>
+<style>#box{background-color:#1d4ed8}</style>
+</head>
+<body>
+<h1>DOM 测试</h1>
+<p id="msg">原始文本</p>
+<div id="host"></div>
+<p><button id="btn">计数</button> <span id="count">0</span></p>
+<div id="box">色块</div>
+<form method="post" action="/domform">
+<p><input type="text" id="qf" name="q" value=""> <input type="submit" value="提交"></p>
+</form>
+<script>
+var m = document.getElementById("msg");
+console.log("byid=" + (m ? m.tagName : "null"));
+console.log("old=" + m.textContent);
+m.textContent = "脚本改过的文本";
+console.log("new=" + m.textContent);
+var host = document.getElementById("host");
+host.innerHTML = '<p>注入的段落 <a href="page2.html">去第二页</a></p>';
+console.log("host=" + host.innerHTML);
+console.log("pcount=" + document.querySelectorAll("p").length);
+console.log("qs=" + document.querySelector("#msg").textContent);
+var box = document.getElementById("box");
+box.style.backgroundColor = "#22c55e";
+console.log("boxbg=" + box.style.backgroundColor);
+var qf = document.getElementById("qf");
+qf.value = "脚本填的值";
+console.log("qval=" + qf.value);
+var d = document.createElement("div");
+d.textContent = "新建节点文本";
+document.body.appendChild(d);
+console.log("created=" + d.tagName);
+var c = 0;
+var cnt = document.getElementById("count");
+document.getElementById("btn").addEventListener("click", function () { c++; cnt.textContent = "" + c; });
+</script>
+</body>
+</html>
+"""
+
+DOM3 = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>DOM3 测试页</title>
+</head>
+<body>
+<h1>DOM3 测试</h1>
+<div id="wrap"><p id="a1" class="item hot">一段</p><p id="a2" class="item">二段</p><span id="a3" class="item hot">三段</span></div>
+<div id="host2"></div>
+<ul id="list"><li id="li1">项一</li><li id="li2">项二</li><li id="li3">项三</li></ul>
+<div id="outer"><p><button id="inner">点我</button> <span id="bubout">未点</span></p></div>
+<form method="post" action="/domform">
+<p><input type="text" id="tf" name="q" value=""> <input type="checkbox" id="ck" name="agree" value="yes"> 同意 <input type="submit" value="提交"></p>
+</form>
+<script>
+var a1 = document.getElementById("a1");
+var a2 = document.getElementById("a2");
+var a3 = document.getElementById("a3");
+var wrap = document.getElementById("wrap");
+a1.setAttribute("data-note", "n1");
+console.log("attr1=" + a1.getAttribute("data-note"));
+a1.setAttribute("data-note", "n2");
+console.log("attr2=" + a1.getAttribute("data-note"));
+a1.removeAttribute("data-note");
+console.log("attr3=" + (a1.getAttribute("data-note") === null ? "null" : "bad"));
+console.log("qcls=" + document.querySelectorAll(".hot").length);
+console.log("qcls1=" + document.querySelector(".hot").id);
+console.log("qtag1=" + document.querySelectorAll("p.hot").length);
+console.log("qtag2=" + document.querySelectorAll("span.hot").length);
+console.log("qtag3=" + document.querySelectorAll("p.item").length);
+console.log("qtag4=" + document.querySelector("span.item").id);
+console.log("elqs=" + wrap.querySelector("span").id);
+console.log("elqsa=" + wrap.querySelectorAll(".item").length);
+console.log("elqs2=" + (wrap.querySelector("#a2") === a2));
+console.log("par=" + a1.parentElement.id);
+console.log("kids=" + wrap.children.length);
+console.log("kid0=" + wrap.children[0].id);
+console.log("kid2=" + wrap.children[2].id);
+console.log("root=" + document.documentElement.tagName);
+console.log("bodyok=" + (document.body === document.querySelector("body")));
+console.log("parroot=" + (document.documentElement.parentElement === null));
+a2.id = "a2new";
+console.log("idw=" + (document.getElementById("a2new") === a2));
+console.log("idw2=" + (document.getElementById("a2") === null));
+a2.title = "标题二";
+console.log("titlew=" + a2.title);
+console.log("titlea=" + a2.getAttribute("title"));
+a2.className = "item marked";
+console.log("clsnm=" + a2.className);
+console.log("clsnmq=" + document.querySelectorAll(".marked").length);
+var cl = a3.classList;
+console.log("cl0=" + cl.contains("hot"));
+cl.remove("hot");
+console.log("cl1=" + cl.contains("hot"));
+console.log("cl2=" + a3.className);
+cl.add("hot");
+console.log("cl3=" + a3.className);
+console.log("cl4=" + cl.toggle("hot"));
+console.log("cl5=" + cl.toggle("hot"));
+console.log("cl6=" + cl.toggle("hot", true));
+console.log("cl7=" + cl.toggle("hot", false));
+cl.add("x1", "x2");
+console.log("cl8=" + a3.className);
+console.log("cl9=" + document.querySelectorAll(".x2").length);
+var ck = document.getElementById("ck");
+console.log("ck0=" + ck.checked);
+ck.checked = true;
+console.log("ck1=" + ck.checked);
+var tf = document.getElementById("tf");
+tf.value = "dom3";
+console.log("tfv=" + tf.value);
+var list = document.getElementById("list");
+var li2 = document.getElementById("li2");
+var rm = list.removeChild(li2);
+console.log("rm=" + (rm === li2));
+console.log("rmkids=" + list.children.length);
+console.log("rmq=" + document.querySelectorAll("li").length);
+try { list.removeChild(li2); console.log("rmerr=none"); }
+catch (e) { console.log("rmerr=threw"); }
+list.appendChild(li2);
+console.log("rmkids2=" + list.children.length);
+var host2 = document.getElementById("host2");
+host2.insertAdjacentHTML("beforeend", '<p id="ib1">尾段</p>');
+console.log("ia1=" + document.getElementById("ib1").textContent);
+host2.insertAdjacentHTML("afterbegin", '<p id="ib0">首段</p>');
+console.log("ia2=" + host2.children[0].id);
+console.log("ia3=" + host2.children[1].id);
+var ib1 = document.getElementById("ib1");
+ib1.insertAdjacentHTML("beforebegin", '<p id="ibA">前段</p>');
+ib1.insertAdjacentHTML("afterend", '<p id="ibB">后段</p>');
+console.log("ia4=" + host2.children.length);
+console.log("ia5=" + host2.children[1].id);
+console.log("ia6=" + host2.children[3].id);
+console.log("ia7=" + host2.textContent);
+try { host2.insertAdjacentHTML("middle", "<p>x</p>"); console.log("iapos=none"); }
+catch (e) { console.log("iapos=threw"); }
+document.getElementById("inner").addEventListener("click", function () {
+    console.log("bub=inner");
+});
+document.getElementById("outer").addEventListener("click", function (ev) {
+    console.log("bub=outer target=" + ev.target.id + " cur=" + ev.currentTarget.id);
+    document.getElementById("bubout").textContent = "到外层";
+});
+</script>
+</body>
+</html>
+"""
+
+JS4 = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>JS4 测试页</title>
+<style>
+.csx { color:#334155; }
+</style>
+</head>
+<body>
+<h1>JS4 测试</h1>
+<div id="mx"><span id="mid">中</span></div>
+<div id="mx2"></div>
+<div id="ds" data-user-name="初始" data-count-num="3">数据</div>
+<p id="lg">反射</p>
+<p id="cs1" style="color:#22c55e;background-color:#fedcba;font-size:40px">样式一</p>
+<div id="csp" style="color:#1111ee"><p id="cs2">样式二</p></div>
+<p id="cs3" class="csx">样式三</p>
+<script>
+console.log("ua=" + (navigator.userAgent.indexOf("AlexPhoneOS/1.0") >= 0 && navigator.userAgent.indexOf("AlexBrowser/1.0") >= 0 ? "alex" : "bad"));
+console.log("nlang=" + navigator.language);
+console.log("nlangs=" + navigator.languages.join(","));
+console.log("nplat=" + navigator.platform);
+console.log("online=" + navigator.onLine);
+console.log("cores=" + navigator.hardwareConcurrency);
+console.log("iw=" + innerWidth + "x" + innerHeight);
+console.log("iw2=" + (window.innerWidth === innerWidth && window.innerHeight === innerHeight));
+console.log("dpr=" + devicePixelRatio);
+var mx = document.getElementById("mx");
+var mid = document.getElementById("mid");
+var nb = document.createElement("b");
+nb.textContent = "新";
+mx.append("甲", nb);
+console.log("ap1=" + mx.textContent);
+mx.prepend("头");
+console.log("pp1=" + mx.textContent);
+mx.append(mid);
+console.log("ap2=" + mx.textContent);
+console.log("mxkids=" + mx.children.length);
+var mx2 = document.getElementById("mx2");
+console.log("apret=" + (mx2.append("a") === undefined ? "undefined" : "bad"));
+console.log("ppret=" + (mx2.prepend("b") === undefined ? "undefined" : "bad"));
+console.log("mx2=" + mx2.textContent);
+var ds = document.getElementById("ds");
+console.log("ds1=" + ds.dataset.userName);
+console.log("ds2=" + ds.dataset.countNum);
+ds.dataset.userName = "新值";
+console.log("ds3=" + ds.getAttribute("data-user-name"));
+ds.setAttribute("data-count-num", "7");
+console.log("ds4=" + ds.dataset.countNum);
+ds.dataset.extraInfo = "e1";
+console.log("ds5=" + ds.getAttribute("data-extra-info"));
+delete ds.dataset.extraInfo;
+console.log("ds6=" + (ds.getAttribute("data-extra-info") === null ? "null" : "bad"));
+console.log("ds7=" + Object.keys(ds.dataset).sort().join(","));
+console.log("ds8=" + ("userName" in ds.dataset));
+console.log("ds9=" + ("extraInfo" in ds.dataset));
+var lg = document.getElementById("lg");
+lg.lang = "fr";
+console.log("lg1=" + lg.getAttribute("lang"));
+lg.setAttribute("lang", "de");
+console.log("lg2=" + lg.lang);
+lg.dir = "rtl";
+console.log("lg3=" + lg.getAttribute("dir"));
+var cs1 = document.getElementById("cs1");
+var g1 = getComputedStyle(cs1);
+console.log("gcs1=" + g1.color);
+console.log("gcs2=" + g1.backgroundColor);
+console.log("gcs3=" + g1.fontSize);
+console.log("gcs4=" + g1.getPropertyValue("color"));
+console.log("gcs5=" + (g1.getPropertyValue("margin-top") === "" ? "empty" : "bad"));
+console.log("gcs6=" + getComputedStyle(document.getElementById("cs2")).color);
+console.log("gcs7=" + getComputedStyle(document.getElementById("cs2")).backgroundColor);
+console.log("gcs8=" + getComputedStyle(document.getElementById("cs3")).color);
+console.log("gcs9=" + getComputedStyle(mx).color);
+cs1.style.color = "#0000ee";
+console.log("gcs10=" + getComputedStyle(cs1).color);
+</script>
+</body>
+</html>
+"""
+
+DOMFORM_OK = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>已收到</title>
+</head>
+<body>
+<h1>表单已收到</h1>
+<p>收到：{q}</p>
+</body>
+</html>
+"""
+
+JSNET = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>动态页测试</title>
+</head>
+<body>
+<h1>动态数据</h1>
+<p id="out">等待数据</p>
+<p id="xout">等待 XHR</p>
+<p id="pout">等待 POST</p>
+<p id="dout">等待错误</p>
+<p id="sout">等待慢数据</p>
+<p><button id="btn">计数</button> <span id="count">0</span></p>
+<script>
+var c = 0;
+var cnt = document.getElementById("count");
+document.getElementById("btn").addEventListener("click", function () { c++; cnt.textContent = "" + c; console.log("clicked=" + c); });
+fetch("api.json").then(function (r) { return r.json(); }).then(function (d) {
+    document.getElementById("out").textContent = "城市" + d.city + "温度" + d.temp;
+    console.log("fetchjson name=" + d.name + " city=" + d.city + " temp=" + d.temp + " unit=" + d.unit);
+});
+var x = new XMLHttpRequest();
+x.open("GET", "hello.txt");
+x.onload = function () {
+    document.getElementById("xout").textContent = "XHR:" + x.responseText;
+    console.log("xhr status=" + x.status + " body=" + x.responseText);
+};
+x.send();
+var x2 = new XMLHttpRequest();
+x2.open("POST", "apiecho");
+x2.onload = function () { console.log("xhrpost=" + x2.responseText); };
+x2.send("x=9&y=zz");
+fetch("apiecho", {method: "POST", body: "alpha=1&beta=two"}).then(function (r) { return r.text(); }).then(function (t) {
+    document.getElementById("pout").textContent = "POST:" + t;
+    console.log("post echo=" + t);
+});
+fetch("nope.json").then(function (r) {
+    console.log("nf status=" + r.status + " ok=" + r.ok);
+    return r.text();
+}).then(function (t) { console.log("nf body len=" + t.length); });
+fetch("https://127.0.0.1:9/dead").then(function (r) {
+    console.log("dead unexpected ok");
+}).catch(function (e) {
+    console.log("dead caught");
+    document.getElementById("dout").textContent = "网络错误";
+});
+fetch("slow.json").then(function (r) { return r.json(); }).then(function (d) {
+    document.getElementById("sout").textContent = "慢数据" + d.slow;
+    console.log("slow arrived=" + d.slow);
+});
+</script>
+</body>
+</html>
+"""
+
+API_JSON = '{"name":"alex","city":"无锡","temp":31,"unit":"C"}'
+SLOW_JSON = '{"slow":"已到"}'
+HELLO_TXT = "hello from xhr"
+
+
+def _big_png():
+    """SAVEIMG-S1 oversize fixture: 280x200 RGB filled with
+    deterministic per-pixel hash noise, so zlib cannot
+    shrink it - the served size lands ~168 KB, above the
+    guest's 128 KiB save cap and below its 256 KiB fetch
+    cap. The guest must decode it fine yet refuse the
+    save."""
+    def chunk(typ, data):
+        c = struct.pack(">I", len(data)) + typ + data
+        return c + struct.pack(
+            ">I", zlib.crc32(typ + data) & 0xFFFFFFFF)
+
+    raw = bytearray()
+    for y in range(200):
+        raw.append(0)
+        for x in range(280):
+            v = (x * 374761393 + y * 668265263) & 0xFFFFFFFF
+            v ^= v >> 13
+            v = (v * 1274126177) & 0xFFFFFFFF
+            v ^= v >> 16
+            raw += bytes((v & 0xFF, (v >> 8) & 0xFF,
+                          (v >> 16) & 0xFF))
+    png = bytearray(b"\x89PNG\r\n\x1a\n")
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", 280, 200,
+                                       8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+    png += chunk(b"IEND", b"")
+    return bytes(png)
+
+
+BIG_PNG = _big_png()
+
+CSS2A = """<!DOCTYPE html>
+<html><head><title>布局甲</title><style>
+#outer{margin:20px 30px;padding:10px 15px;border:4px solid #111111;background-color:#dddddd}
+#inner{margin:12px 8px;padding:6px;border:2px solid #222222;background-color:#bbbbbb}
+#w50{width:50%;margin-top:10px;padding:4px;border:2px solid #333333;background-color:#999999}
+</style></head><body>
+<div id="outer"><div id="inner">内层文字</div><div id="w50">半分</div></div>
+</body></html>
+"""
+
+CSS2B = """<!DOCTYPE html>
+<html><head><title>布局乙</title><style>
+.fl{float:left}
+.fr{float:right}
+.cl{clear:both}
+</style></head><body>
+<p><img class="fl" src="demo.png" width="200" height="160">文字排版显示出来了文字排版显示出来了文字排版显示出来了文字排版显示出来了显示出来</p>
+<p class="cl">清除段落</p>
+<p><img class="fr" src="demo.png" width="150" height="90">文字排版显示出来了文字排版显示出来了文字排版显示出来了文字排版显示出来了</p>
+</body></html>
+"""
+
+CSS2C = """<!DOCTYPE html>
+<html><head><title>布局丙</title><style>
+.ib{display:inline-block;width:180px;height:70px;padding:3px;border:2px solid #222222;background-color:#bbbbbb}
+.ib2{display:inline-block;width:150px;height:70px;padding:3px;border:2px solid #222222;background-color:#dddddd}
+#tall{height:90px;margin-top:10px;padding:4px;border:2px solid #333333;background-color:#999999}
+</style></head><body>
+<p><span class="ib">块一</span><span class="ib2">块二</span>同行文字</p>
+<div id="tall"></div>
+</body></html>
+"""
+CSS3A = """<!DOCTYPE html>
+<html><head><title>外部表页</title>
+<link rel="stylesheet" href="css3a.css">
+</head><body>
+<div class="panel">外部表定版式</div>
+</body></html>
+"""
+
+CSS3A_CSS = """@import url("never-fetched.css");
+.panel { margin-top: 24px; margin-left: 40px; margin-right: 40px; padding: 12px; border: 4px solid #123456; background-color: #fedcba; color: #101010; }
+@media screen { .panel { color: #204060; } }
+@media print { .panel { color: #ff0000; background-color: #00ff00; } }
+"""
+
+CSS3B = """<!DOCTYPE html>
+<html><head><title>样式序页</title>
+<link rel="stylesheet" href="css3b.css">
+<style>
+.c1 { color: #1111ee; }
+.c2 { color: #11ee11; }
+#win { color: #ee1111; }
+</style>
+<link rel="stylesheet" href="css3b2.css">
+</head><body>
+<p class="c1">甲段文字</p>
+<p class="c2">乙段文字</p>
+<p id="win" style="color:#ee11ee">三段文字</p>
+</body></html>
+"""
+
+CSS3B_CSS = """.c1 { color: #ee1111; }
+"""
+
+CSS3B2_CSS = """.c2 { color: #ee8811; }
+"""
+
+CSS4A = """<!DOCTYPE html>
+<html><head><title>选择器甲</title><style>
+#a1 p { color: #d11111; }
+#a1 > p { background-color: #1111d1; }
+p + p { color: #11d111; }
+.x1 .x2 .x3 { color: #d1d111; }
+div section p { color: #11d1d1; }
+</style></head><body>
+<div id="a1">
+<p>甲一</p>
+<p>甲二</p>
+<div><p>甲三</p></div>
+</div>
+<p>甲四</p>
+<div class="x1"><div class="x2"><p class="x3">甲五</p></div></div>
+<div><section><p>甲六</p></section></div>
+<div id="a2"><p>甲七</p><p>甲八</p></div>
+</body></html>
+"""
+
+CSS4B = """<!DOCTYPE html>
+<html><head><title>选择器乙</title><style>
+[data-k] { color: #aa1111; }
+[data-k="v2"] { color: #11aa11; }
+[href^="https"] { color: #1111aa; }
+[href$=".pdf"] { color: #aa11aa; }
+[data-u*="mid"] { background-color: #aaaa11; }
+li:first-child { color: #11aaaa; }
+li:last-child { background-color: #aa5511; }
+li:nth-child(even) { color: #555555; }
+li:nth-child(2) { color: #aa1111; }
+li:nth-child(odd) { font-weight: bold; }
+#nb p:not(.skip) { color: #cc6611; }
+</style></head><body>
+<p data-k="v1">乙一</p>
+<p data-k="v2">乙二</p>
+<p><a href="https://example.com/x">乙三</a></p>
+<p><a href="http://example.com/f.pdf">乙四</a></p>
+<p data-u="xxmidxx">乙五</p>
+<ul>
+<li>项一</li>
+<li>项二</li>
+<li>项三</li>
+<li>项四</li>
+</ul>
+<div id="nb"><p class="skip">乙六</p>
+<p>乙七</p></div>
+</body></html>
+"""
+
+CSS4C = """<!DOCTYPE html>
+<html><head><title>选择器丙</title></head><body>
+<div id="w1">
+<p class="m">丙一</p>
+<p>丙二</p>
+<section><p class="m">丙三</p></section>
+</div>
+<ul id="w2">
+<li>丁一</li>
+<li>丁二</li>
+<li>丁三</li>
+</ul>
+<script>
+var q = function(s){ return document.querySelectorAll(s).length; };
+console.log("c-desc=" + q("#w1 p"));
+console.log("c-child=" + q("#w1 > p"));
+console.log("c-adj=" + q("p + p"));
+console.log("c-attr=" + q("[class]"));
+console.log("c-attreq=" + q('[class="m"]'));
+console.log("c-first=" + q("li:first-child"));
+console.log("c-last=" + q("li:last-child"));
+console.log("c-nth=" + q("li:nth-child(2)"));
+console.log("c-odd=" + q("li:nth-child(odd)"));
+console.log("c-not=" + q("p:not(.m)"));
+console.log("c-one=" + (document.querySelector("#w1 .m").textContent === "丙一"));
+console.log("c-chain=" + q("#w1 section p"));
+console.log("c-el=" + document.getElementById("w1").querySelectorAll("p").length);
+console.log("c-bad=" + q("p:hover"));
+console.log("c-list=" + q("p, li"));
+</script>
+</body></html>
+"""
+
+CSS5A = """<!DOCTYPE html>
+<html><head><title>字号页</title><style>
+.half { font-size: 50%; }
+.dbl { font-size: 2em; }
+.qtr { font-size: 0.5em; }
+.pt { font-size: 12pt; }
+.rem { font-size: 1.5rem; }
+.px72 { font-size: 72px; }
+.pct200 { font-size: 200%; }
+</style></head><body>
+<div style="font-size:40px">
+<p id="pa">基准四十</p>
+<p class="half" id="pb">半分之五</p>
+<p class="dbl" id="pc">相对大小</p>
+<div class="dbl"><p class="qtr" id="pd">内层半分</p></div>
+</div>
+<p class="pt" id="pe">点制十六</p>
+<p class="rem" id="pf">根一五号</p>
+<p class="px72" id="pg">七二像素</p>
+<p class="pct200" id="ph">百分二百</p>
+<script>
+var q = function(id){ return getComputedStyle(document.getElementById(id)).fontSize; };
+console.log("fa=" + q("pa"));
+console.log("fb=" + q("pb"));
+console.log("fc=" + q("pc"));
+console.log("fd=" + q("pd"));
+console.log("fe=" + q("pe"));
+console.log("ff=" + q("pf"));
+console.log("fg=" + q("pg"));
+console.log("fh=" + q("ph"));
+</script>
+</body></html>
+"""
+
+CSS5B = """<!DOCTYPE html>
+<html><head><title>淡显页</title><style>
+.halfbg { background-color: #c81e1e; opacity: 0.5; }
+.halftx { color: #22c55e; opacity: 0.5; }
+</style></head><body>
+<p class="halfbg">半淡背景</p>
+<p class="halftx">半淡文字</p>
+<div style="opacity:0.5"><p style="opacity:0.5; background-color:#1111cc; color:#ffffff">内外乘积</p></div>
+<p style="opacity:0">全淡不见</p>
+<p><img src="demo.png" width="120" height="80" style="opacity:0.5"></p>
+</body></html>
+"""
+
+CSS5C = """<!DOCTYPE html>
+<html><head><title>划线页</title><style>
+.u { color: #eab308; text-decoration: underline; }
+.s { color: #eab308; text-decoration: line-through; }
+.b2 { color: #eab308; text-decoration: underline line-through; }
+.hid { visibility: hidden; }
+.ls { letter-spacing: 6px; }
+</style></head><body>
+<p class="u">下划线段</p>
+<p class="s">删除线段</p>
+<p class="b2">双线段落</p>
+<p class="hid">隐形段落</p>
+<p class="hid">隐形<span style="visibility:visible">现形</span>段落</p>
+<p>可见收尾</p>
+<p class="ls">字距排排</p>
+<p>字距排排</p>
+</body></html>
+"""
+
+CSS5D = """<!DOCTYPE html>
+<html><head><title>复刻页</title><style>
+p + p { font-size: .875em; opacity: .6; }
+</style></head><body>
+<p>First para text</p>
+<p>Second para text</p>
+<script>
+var ps = document.querySelectorAll("p");
+console.log("pp1=" + getComputedStyle(ps[0]).fontSize);
+console.log("pp2=" + getComputedStyle(ps[1]).fontSize);
+</script>
+</body></html>
+"""
+
+CSS6A = """<!DOCTYPE html>
+<html><head><title>定位甲页</title><style>
+#r1 { position: relative; left: 40px; top: 30px; width: 200px; height: 60px; background-color: #112233; }
+#sib { width: 200px; height: 60px; background-color: #445566; }
+#r2 { position: relative; right: 20px; bottom: 10px; width: 100px; height: 40px; background-color: #778899; }
+</style></head><body>
+<div id="r1">甲一相对</div>
+<div id="sib">甲二兄弟</div>
+<div id="r2">甲三</div>
+</body></html>
+"""
+
+CSS6B = """<!DOCTYPE html>
+<html><head><title>定位乙页</title></head><body>
+<div id="anc" style="position:relative; width:600px; height:300px; margin:20px; padding:10px; border:4px solid #101010; background-color:#202020">
+<div id="ab" style="position:absolute; left:50px; top:40px; width:120px; height:80px; background-color:#aa0000">乙一</div>
+<div id="ab2" style="position:absolute; right:30px; bottom:20px; width:100px; height:50px; background-color:#00aa00">乙二</div>
+</div>
+<div id="after" style="height:40px; background-color:#0000aa">乙三后续</div>
+<div id="free" style="position:absolute; left:10px; top:200px; width:80px; height:80px; background-color:#aa5500">乙四</div>
+</body></html>
+"""
+
+CSS6C = """<!DOCTYPE html>
+<html><head><title>定位丙页</title></head><body>
+<div id="fx" style="position:fixed; right:20px; top:10px; width:150px; height:70px; background-color:#aa00aa">丙一</div>
+<div style="background-color:#005500; height:60px">丙二流块</div>
+""" + "".join(f"<p>丙段{i:02d}填充文字行</p>\n" for i in range(40)) + """</body></html>
+"""
+
+CSS6D = """<!DOCTYPE html>
+<html><head><title>定位丁页</title></head><body>
+<div id="z1" style="position:absolute; left:0px; top:100px; width:200px; height:120px; background-color:#aa0000; z-index:1">丁一层一</div>
+<div id="z2" style="position:absolute; left:60px; top:130px; width:100px; height:60px; background-color:#00aa00; z-index:3">丁二</div>
+<div id="z3" style="position:absolute; left:120px; top:160px; width:200px; height:120px; background-color:#0000aa; z-index:2">丁三层二</div>
+<div id="negp" style="width:400px; height:200px; background-color:#666666">
+<div id="neg" style="position:absolute; left:20px; top:250px; width:200px; height:100px; background-color:#aaaa00; z-index:-1">丁四负层</div>
+</div>
+<div id="flow" style="background-color:#006666">丁五流内</div>
+</body></html>
+"""
+
+TBL1 = """<!DOCTYPE html>
+<html><head><title>表格甲页</title>
+<style>
+table { border-collapse: collapse; }
+th { border: 2px solid #334155; padding: 6px 10px; background-color: #dddddd; }
+td { border: 2px solid #334155; padding: 6px 10px; }
+.hot { background-color: #ffe08a; }
+</style>
+</head><body>
+<table>
+<caption>数据表</caption>
+<tr><th>Name</th><th>Qty</th><th>Price</th></tr>
+<tr><td>apple</td><td>12</td><td>3.5</td></tr>
+<tr><td class="hot">banana</td><td><a href="page2.html">34</a></td><td>2.75</td></tr>
+</table>
+</body></html>
+"""
+
+TBL2 = """<!DOCTYPE html>
+<html><head><title>表格乙页</title>
+<style>
+table { border-collapse: collapse; }
+td { border: 2px solid #334155; padding: 6px 10px; }
+</style>
+</head><body>
+<table>
+<tr><td colspan="2">WideCell</td><td>C</td></tr>
+<tr><td rowspan="2">TallCell</td><td>E</td><td>F</td></tr>
+<tr><td>H</td><td>I</td></tr>
+</table>
+</body></html>
+"""
+
+TBL3 = """<!DOCTYPE html>
+<html><head><title>表格三页</title>
+<style>
+td { border: 2px solid #334155; padding: 6px 10px; }
+.wide { width: 200px; }
+</style>
+</head><body>
+<table>
+<tr><td class="wide">aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj</td><td>Top</td></tr>
+<tr><td>Short</td><td>End</td></tr>
+</table>
+</body></html>
+"""
+
+# ---- GIFANIM-S1: hand-built multi-frame fixtures ----
+# Same LZW packing discipline as the GIF-S1 host corpus.
+
+
+def _anim_lzw(indices, min_code):
+    clear = 1 << min_code
+    eoi = clear + 1
+    codes = []
+    width = min_code + 1
+    nxt = eoi + 1
+    d = {}
+
+    def emit(c):
+        codes.append((c, width))
+
+    emit(clear)
+    if indices:
+        w = (indices[0],)
+        for k in indices[1:]:
+            wk = w + (k,)
+            if wk in d:
+                w = wk
+            else:
+                emit(w[0] if len(w) == 1 else d[w])
+                d[wk] = nxt
+                nxt += 1
+                if nxt - 1 == (1 << width) and width < 12:
+                    width += 1
+                w = (k,)
+        emit(w[0] if len(w) == 1 else d[w])
+    emit(eoi)
+    acc = 0
+    nbits = 0
+    out = bytearray()
+    for c, wd in codes:
+        acc |= c << nbits
+        nbits += wd
+        while nbits >= 8:
+            out.append(acc & 0xFF)
+            acc >>= 8
+            nbits -= 8
+    if nbits:
+        out.append(acc & 0xFF)
+    return bytes(out)
+
+
+def _anim_subblocks(data):
+    out = bytearray()
+    for i in range(0, len(data), 255):
+        chunk = data[i:i + 255]
+        out.append(len(chunk))
+        out += chunk
+    out.append(0)
+    return bytes(out)
+
+
+def _anim_gif(w, h, palette, frames, loop=None, bg=0):
+    """frames: (left, top, fw, fh, indices, delay_cs,
+    disposal, trans_index_or_None)"""
+    n = 1
+    while (1 << n) < len(palette):
+        n += 1
+    size = max(n, 2)
+    out = bytearray(b"GIF89a")
+    out += struct.pack("<HH", w, h)
+    out += bytes([0x80 | ((size - 1) << 4) | (size - 1),
+                  bg, 0])
+    for i in range(1 << size):
+        out += bytes(palette[i]) if i < len(palette) \
+            else b"\x00\x00\x00"
+    if loop is not None:
+        out += b"\x21\xff\x0bNETSCAPE2.0\x03\x01"
+        out += struct.pack("<H", loop) + b"\x00"
+    for (left, top, fw, fh, idx, delay, disp,
+         trans) in frames:
+        g = bytearray(b"\x21\xf9\x04\x00\x00\x00\x00\x00")
+        g[3] = ((disp & 7) << 2) | (1 if trans is not None
+                                    else 0)
+        g[4] = delay & 0xFF
+        g[5] = (delay >> 8) & 0xFF
+        g[6] = trans if trans is not None else 0
+        out += bytes(g)
+        out.append(0x2C)
+        out += struct.pack("<HHHH", left, top, fw, fh)
+        out.append(0)
+        mc = max(2, size)
+        out.append(mc)
+        out += _anim_subblocks(_anim_lzw(idx, mc))
+    out.append(0x3B)
+    return bytes(out)
+
+
+_ANIM_DIGITS = {
+    1: ("010", "110", "010", "010", "111"),
+    2: ("111", "001", "111", "100", "111"),
+    3: ("111", "001", "111", "001", "111"),
+    4: ("101", "101", "111", "001", "001"),
+}
+
+
+def _anim_frame(color, digit):
+    px = [color] * (120 * 80)
+    pat = _ANIM_DIGITS[digit]
+    for r in range(5):
+        for c in range(3):
+            if pat[r][c] == "1":
+                for dy in range(4):
+                    for dx in range(4):
+                        px[(8 + 4 * r + dy) * 120 +
+                           8 + 4 * c + dx] = 0
+    return px
+
+
+# palette: 0 white, 1 red, 2 green, 3 blue, 4 yellow
+_ANIM_PAL = [(255, 255, 255), (255, 59, 48),
+             (52, 199, 89), (10, 132, 255),
+             (255, 204, 0)]
+ANIM_GIF = _anim_gif(
+    120, 80, _ANIM_PAL,
+    [(0, 0, 120, 80, _anim_frame(1, 1), 100, 1, None),
+     (0, 0, 120, 80, _anim_frame(2, 2), 100, 1, None),
+     (0, 0, 120, 80, _anim_frame(3, 3), 100, 1, None),
+     (0, 0, 120, 80, _anim_frame(4, 4), 100, 1, None)],
+    loop=0)
+
+ANIM_HTML = """<!DOCTYPE html>
+<html><head><title>GIF Anim</title></head>
+<body>
+<p>GIF ANIM TEST</p>
+<img src="/anim.gif" alt="animpic">
+<p>END OF PAGE</p>
+</body></html>
+"""
+
+
+def _disp_rect(px, x, y, w, h, color):
+    for yy in range(y, y + h):
+        for xx in range(x, x + w):
+            px[yy * 120 + xx] = color
+
+
+# disposal showcase - true sub-rectangle frames, so
+# untouched canvas really persists: F0 full red keep;
+# F1 green rect, disposal 2 (its rect restores to the
+# background colour, white); F2 blue rect keep; F3
+# yellow rect, disposal 3 (restores the pre-F3
+# canvas); F4 green rect bottom-right keep.
+_d0 = [1] * (120 * 80)
+_d1 = [2] * (30 * 20)
+_d2 = [3] * (30 * 20)
+_d3 = [4] * (30 * 20)
+_d4 = [2] * (30 * 20)
+DISP_GIF = _anim_gif(
+    120, 80, _ANIM_PAL,
+    [(0, 0, 120, 80, _d0, 100, 1, None),
+     (45, 30, 30, 20, _d1, 100, 2, None),
+     (0, 0, 30, 20, _d2, 100, 1, None),
+     (45, 30, 30, 20, _d3, 100, 3, None),
+     (90, 60, 30, 20, _d4, 100, 1, None)],
+    loop=0)
+
+DISP_HTML = """<!DOCTYPE html>
+<html><head><title>GIF Disp</title></head>
+<body>
+<p>GIF DISP TEST</p>
+<img src="/disp.gif" alt="disppic">
+<p>END OF PAGE</p>
+</body></html>
+"""
+
+ROUTES = {
+    "/": (200, INDEX),
+    "/index.html": (200, INDEX),
+    "/page2.html": (200, PAGE2),
+    "/style.html": (200, STYLE),
+    "/par.html": (200, PAR),
+    "/form.html": (200, FORM),
+    "/saveimg.html": (200, SAVEIMG),
+    "/js.html": (200, JSMAIN),
+    "/jsnav.html": (200, JSNAV),
+    "/jsloop.html": (200, JSLOOP),
+    "/jsext.html": (200, JSEXT),
+    "/jsdom.html": (200, JSDOM),
+    "/dom3.html": (200, DOM3),
+    "/js4.html": (200, JS4),
+    "/jsnet.html": (200, JSNET),
+    "/css2a.html": (200, CSS2A),
+    "/css2b.html": (200, CSS2B),
+    "/css2c.html": (200, CSS2C),
+    "/css3a.html": (200, CSS3A),
+    "/css3a.css": (200, CSS3A_CSS),
+    "/css3b.html": (200, CSS3B),
+    "/css3b.css": (200, CSS3B_CSS),
+    "/css3b2.css": (200, CSS3B2_CSS),
+    "/css4a.html": (200, CSS4A),
+    "/css4b.html": (200, CSS4B),
+    "/css4c.html": (200, CSS4C),
+    "/css5a.html": (200, CSS5A),
+    "/css5b.html": (200, CSS5B),
+    "/css5c.html": (200, CSS5C),
+    "/css5d.html": (200, CSS5D),
+    "/css6a.html": (200, CSS6A),
+    "/css6b.html": (200, CSS6B),
+    "/css6c.html": (200, CSS6C),
+    "/css6d.html": (200, CSS6D),
+    "/tbl1.html": (200, TBL1),
+    "/tbl2.html": (200, TBL2),
+    "/tbl3.html": (200, TBL3),
+    "/anim.html": (200, ANIM_HTML),
+    "/disp.html": (200, DISP_HTML),
+    "/ext.js": (200, EXT_JS),
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *args):
+        pass
+
+    def _log(self, status):
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST GET {self.path} -> {status}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+
+    def _cookies(self):
+        out = {}
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                out[k.strip()] = v.strip()
+        return out
+
+    def _log_ck(self, status):
+        raw = self.headers.get("Cookie") or "-"
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST GET {self.path} -> {status} "
+                f"cookie={raw}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+
+    def _log_post(self, status, body):
+        # FORMS-S1: the raw url-encoded body, verbatim -
+        # the host-side evidence the POST leg is checked
+        # against byte for byte
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST POST {self.path} -> {status} "
+                f"body={body}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+
+    def _send_page(self, body, set_cookies=()):
+        raw = body.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type",
+                         "text/html; charset=utf-8")
+        for sc in set_cookies:
+            self.send_header("Set-Cookie", sc)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path.startswith("/parimg/") and \
+                path.endswith(".png"):
+            try:
+                idx = int(path[len("/parimg/"):-len(".png")])
+            except ValueError:
+                idx = -1
+            if 0 <= idx < len(PAR_PNGS):
+                # TCP-S2: the artificial 300 ms delay is
+                # the whole point - serial fetch pays it
+                # eight times, parallel fetch ~twice.
+                time.sleep(0.3)
+                body = PAR_PNGS[idx]
+                self._log(200)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length",
+                                 str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+        if path == "/demo.png":
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length",
+                             str(len(DEMO_PNG)))
+            self.end_headers()
+            self.wfile.write(DEMO_PNG)
+            return
+        if path == "/demo.jpg":
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length",
+                             str(len(DEMO_JPG)))
+            self.end_headers()
+            self.wfile.write(DEMO_JPG)
+            return
+        if path == "/demo-prog.jpg":
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length",
+                             str(len(DEMO_PROG)))
+            self.end_headers()
+            self.wfile.write(DEMO_PROG)
+            return
+        if path == "/anim.gif":
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/gif")
+            self.send_header("Content-Length",
+                             str(len(ANIM_GIF)))
+            self.end_headers()
+            self.wfile.write(ANIM_GIF)
+            return
+        if path == "/disp.gif":
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/gif")
+            self.send_header("Content-Length",
+                             str(len(DISP_GIF)))
+            self.end_headers()
+            self.wfile.write(DISP_GIF)
+            return
+        if path == "/big.png":
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length",
+                             str(len(BIG_PNG)))
+            self.end_headers()
+            self.wfile.write(BIG_PNG)
+            return
+        if path == "/api.json":
+            self._log(200)
+            raw = API_JSON.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path == "/slow.json":
+            # JS-S3 coexistence leg: the 2.5 s delay keeps
+            # the fetch in flight long enough for the
+            # drive to tap the counter twice mid-flight
+            time.sleep(2.5)
+            self._log(200)
+            raw = SLOW_JSON.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path == "/hello.txt":
+            self._log(200)
+            raw = HELLO_TXT.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path == "/sticky":
+            have = self._cookies().get("sess") == "alex-s1"
+            self._log_ck(200)
+            if have:
+                self._send_page(STICKY_HAVE)
+            else:
+                self._send_page(
+                    STICKY_NONE,
+                    ("sess=alex-s1; Path=/",))
+            return
+        if path == "/settemp":
+            self._log_ck(200)
+            self._send_page(
+                SETTEMP,
+                ("temp=tmp-s1; Path=/; Max-Age=3600",
+                 "old=old-s1; Path=/; Max-Age=3600"))
+            return
+        if path == "/expire":
+            self._log_ck(200)
+            self._send_page(
+                EXPIRE,
+                ("temp=tmp-s1; Path=/; Max-Age=0",
+                 "old=old-s1; Path=/; "
+                 "Expires=Wed, 01 Jan 2020 00:00:00 GMT"))
+            return
+        if path == "/echo":
+            self._log_ck(200)
+            self._send_page(_echo_page(self._cookies()))
+            return
+        if path == "/search":
+            # _log keeps self.path whole: the RAW query
+            # string is the encoding evidence
+            self._log(200)
+            qs = urllib.parse.urlsplit(self.path).query
+            q = urllib.parse.parse_qs(qs).get("q", [""])[0]
+            self._send_page(_search_page(q))
+            return
+        if path == "/welcome":
+            self._log_ck(200)
+            if self._cookies().get("auth") == "alex-ok":
+                self._send_page(WELCOME_IN)
+            else:
+                self._send_page(WELCOME_OUT)
+            return
+        if path == "/redir":
+            self._log(302)
+            self.send_response(302)
+            self.send_header("Location", "/page2.html")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/hop1":
+            self._log(302)
+            self.send_response(302)
+            self.send_header("Location", "hop2")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/hop2":
+            self._log(302)
+            self.send_response(302)
+            self.send_header("Location", "/page2.html")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        status, body = ROUTES.get(path, (404, NOTFOUND))
+        raw = body.encode("utf-8")
+        self._log(status)
+        self.send_response(status)
+        self.send_header("Content-Type",
+                         "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n > 0 else b""
+        body = raw.decode("utf-8", "replace")
+        if path == "/apiecho":
+            # JS-S3: echo the raw body straight back; the
+            # log line is the byte-level evidence
+            self._log_post(200, body)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path == "/domform":
+            params = urllib.parse.parse_qs(body)
+            q = (params.get("q") or [""])[0]
+            self._log_post(200, body)
+            self._send_page(DOMFORM_OK.replace("{q}", q))
+            return
+        if path == "/login":
+            params = urllib.parse.parse_qs(body)
+            ok = (params.get("user") == ["alex"] and
+                  params.get("pass") == ["phoneos"] and
+                  params.get("token") == ["tok123"])
+            if ok:
+                self._log_post(302, body)
+                self.send_response(302)
+                self.send_header("Set-Cookie",
+                                 "auth=alex-ok; Path=/")
+                self.send_header("Location", "/welcome")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                # wrong credentials: an honest failure page
+                # and NO cookie - the guest must not come
+                # away believing it is logged in
+                self._log_post(200, body)
+                self._send_page(LOGIN_FAIL)
+            return
+        self._log_post(404, body)
+        raw404 = NOTFOUND.encode("utf-8")
+        self.send_response(404)
+        self.send_header("Content-Type",
+                         "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw404)))
+        self.end_headers()
+        self.wfile.write(raw404)
+
+
+if __name__ == "__main__":
+    os.makedirs(os.path.dirname(LOGPATH), exist_ok=True)
+    with open(LOGPATH, "a") as fh:
+        fh.write(time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                 f"web-test-site up on :{PORT}\n")
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

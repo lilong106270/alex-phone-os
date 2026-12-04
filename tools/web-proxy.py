@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""web-proxy.py - NET-S3 web forwarding proxy.
+
+Runs on the QEMU host (the guest reaches it at 10.0.2.2:8126
+through user-net). The guest's minimal browser sends an
+absolute-form request for the page it wants:
+
+    GET http://example.com/ HTTP/1.0
+
+and this proxy does the two things the guest cannot do in
+this sandbox (the NET-S2 pattern, same as tile-proxy.py):
+resolve the host name (the sandbox blocks host UDP, so the
+guest's own DNS client is starved here) and fetch the page
+over plain http. The response - status line, the headers
+the guest cares about (Content-Type, Content-Length,
+Location) and the body - is relayed verbatim. Redirects
+are NOT followed here: the guest follows up to 5 hops
+itself, so its address bar and history see every hop.
+
+Honest scope: response bodies capped at 2 MiB. Every
+request is logged (one line: url, status, body bytes) to
+the log path given as argv[1] - the host-side evidence for
+ui-drive's web mode.
+
+MAP-S4 extension: https:// absolute targets are accepted
+too. The guest still speaks plain http to this proxy and
+receives the raw upstream bytes - TLS terminates here, on
+the same sandbox-egress route every proxy in this project
+uses (the guest has no TLS stack; that boundary is
+unchanged and stated in CHECKPOINT.md). What changed is
+only *what the bytes are for*: the map now fetches raw
+tile PNGs (https://tile.openstreetmap.de/<z>/<x>/<y>.png)
+through this proxy and decodes them in the guest with its
+own PNG decoder, retiring tile-proxy.py's transcode.
+
+TLS-S1 extension: CONNECT tunnels. This is the opposite
+split from MAP-S4 and the two must not be conflated: for
+the browser's https:// pages the proxy opens a raw TCP
+connection to the target and forwards bytes in both
+directions without ever seeing plaintext - the guest runs
+its own TLS 1.2 stack (arm64-p1/tls.h) end-to-end with the
+origin server: handshake, certificate verification and
+record encryption all happen inside the guest. The proxy
+logs only the CONNECT target and the up/down byte counts.
+
+TLS-S2 extension: CONNECT chaining. Loopback targets
+still connect directly (the TLS-S1 test legs), but this
+sandbox intercepts raw outbound TCP with a plain HTTP
+proxy endpoint, so a public target is reached by chaining
+the CONNECT through the egress proxy named in the
+environment (https_proxy) - the same route urllib already
+takes for plain fetches. Chaining is transport plumbing
+only: the egress proxy sees the same ciphertext tunnel,
+TLS still terminates in the guest, and the log gains only
+a via=egress suffix on the byte-count line.
+
+Usage: web-proxy.py [logpath] [port]
+"""
+import os
+import select
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+LOGPATH = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+    ROOT, "logs", "parallel-web-proxy.log")
+PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8126
+UA = ("AlexPhoneOS/0.1 web-proxy (text browser fetch for a "
+      "self-written phone OS)")
+MAX_BODY = 2 * 1024 * 1024
+_log_lock = threading.Lock()
+
+
+def logline(msg):
+    line = time.strftime("%Y-%m-%dT%H:%M:%S ") + msg
+    with _log_lock:
+        with open(LOGPATH, "a") as fh:
+            fh.write(line + "\n")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Redirects are returned to the guest, not followed:
+    it walks the hops itself (address bar + history)."""
+
+    def redirect_request(self, req, fp, code, msg, headers,
+                         newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def fetch(url, cookie=None, data=None, ctype=None):
+    """(status, headers dict, body bytes) for one http or
+    https URL. Redirects are returned, not followed. The
+    fetch goes through urllib so it honours the sandbox's
+    egress proxy from the environment (direct TCP egress
+    from arbitrary processes is denied in this VM; loopback
+    stays direct via no_proxy) - the same route
+    tile-proxy.py used.
+
+    COOKIE-S1: the guest owns the cookie jar. Its Cookie
+    header (when it sent one) is forwarded verbatim, and
+    the upstream's Set-Cookie headers are collected into
+    hdrs["set-cookie"] as a list, relayed to the guest by
+    do_GET. The proxy itself keeps no cookie state (the
+    opener is built without a cookie processor on
+    purpose)."""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("only http(s):// URLs")
+    hdrs_out = {
+        "User-Agent": UA,
+        "Accept": "text/html, */*",
+        "Connection": "close",
+    }
+    if cookie:
+        hdrs_out["Cookie"] = cookie
+    # FORMS-S1: a form POST body rides along byte-for-byte
+    # with its Content-Type (urllib switches to POST when
+    # data is given)
+    if data is not None and ctype:
+        hdrs_out["Content-Type"] = ctype
+    req = urllib.request.Request(url, data=data,
+                                 headers=hdrs_out)
+    # JPEG-S1-era fix (found by the nettiles regression,
+    # not by any guest change): this egress route drops
+    # tile fetches two ways - mid-body cuts (a single
+    # resp.read(amt) returned 24,276 of 28,397 bytes and
+    # the proxy relayed the short body as a verbatim 200;
+    # the guest's PNG decoder quite correctly reported
+    # TRUNC) and whole-connection drops before any
+    # response ("Remote end closed connection"). A
+    # forwarding proxy's contract is verbatim bytes, so:
+    # read to EOF in chunks, verify Content-Length when
+    # the upstream sent one, retry transient failures up
+    # to 3 attempts, and let a persistent failure surface
+    # as an honest proxy error - never a truncated relay.
+    # HTTPError statuses are answers, relayed at once.
+    last_exc = None
+    for attempt in (1, 2, 3):
+        try:
+            resp = _OPENER.open(req, timeout=30)
+        except urllib.error.HTTPError as exc:
+            resp = exc  # 3xx/4xx/5xx are answers too
+        except Exception as exc:
+            last_exc = exc
+            continue
+        try:
+            parts = []
+            got = 0
+            while got <= MAX_BODY:
+                chunk = resp.read(
+                    min(65536, MAX_BODY + 1 - got))
+                if not chunk:
+                    break
+                parts.append(chunk)
+                got += len(chunk)
+            body = b"".join(parts)
+        except Exception as exc:
+            last_exc = exc
+            continue
+        finally:
+            resp.close()
+        hdrs = {}
+        for k, v in resp.headers.items():
+            hdrs[k.lower()] = v
+        # a response may carry several Set-Cookie headers;
+        # the dict above collapses them, so keep the full
+        # list on the side for do_GET to relay verbatim
+        get_all = getattr(resp.headers, "get_all", None)
+        hdrs["set-cookie"] = list(
+            get_all("Set-Cookie") or []) if get_all else []
+        status = getattr(resp, "status", None) or \
+            resp.getcode()
+        clen = hdrs.get("content-length")
+        if clen is not None and len(body) < int(clen):
+            last_exc = IOError(
+                f"short body {len(body)} < "
+                f"content-length {clen}")
+            continue
+        if len(body) > MAX_BODY:
+            body = body[:MAX_BODY]
+        return status, hdrs, body
+    raise last_exc if last_exc is not None else \
+        IOError("fetch failed")
+
+
+def _is_loopback(host):
+    return host in ("localhost", "::1") or \
+        host.startswith("127.")
+
+
+def _egress_proxy():
+    """The sandbox egress proxy named by the environment
+    (https_proxy et al.), or None. This sandbox intercepts
+    raw outbound TCP with a plain HTTP proxy endpoint, so a
+    direct socket to a public host cannot speak TLS - the
+    CONNECT below has to be chained through the egress
+    proxy, exactly as urllib already does for the plain
+    fetch path. The address and any credential are read
+    from the environment at runtime and never logged."""
+    import base64
+    import urllib.parse
+    for var in ("https_proxy", "HTTPS_PROXY",
+                "http_proxy", "HTTP_PROXY"):
+        val = os.environ.get(var)
+        if not val:
+            continue
+        u = urllib.parse.urlparse(val)
+        if not u.hostname:
+            continue
+        auth = None
+        if u.username:
+            raw = (urllib.parse.unquote(u.username) + ":" +
+                   urllib.parse.unquote(u.password or ""))
+            auth = "Basic " + base64.b64encode(
+                raw.encode()).decode()
+        return {"host": u.hostname,
+                "port": u.port or 3128,
+                "auth": auth}
+    return None
+
+
+def _open_upstream(host, port):
+    """Open the raw tunnel socket for a CONNECT target.
+    Returns (socket, leftover, via): leftover is any tunnel
+    bytes that arrived with a chained CONNECT response head
+    (they belong to the client, in order); via is "direct"
+    or "egress". Loopback targets always connect directly
+    (the TLS-S1 test legs); other targets chain through the
+    egress proxy when the environment names one. Either
+    way the socket carries ciphertext only - TLS runs
+    end-to-end between the guest and the origin server."""
+    px = None if _is_loopback(host) else _egress_proxy()
+    if px is None:
+        return socket.create_connection((host, port),
+                                        timeout=15), b"", \
+            "direct"
+    raw = socket.create_connection((px["host"], px["port"]),
+                                   timeout=15)
+    try:
+        req = (f"CONNECT {host}:{port} HTTP/1.1\r\n"
+               f"Host: {host}:{port}\r\n")
+        if px["auth"]:
+            req += f"Proxy-Authorization: {px['auth']}\r\n"
+        req += "\r\n"
+        raw.sendall(req.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = raw.recv(4096)
+            if not chunk:
+                raise ConnectionError("egress proxy closed "
+                                      "during CONNECT")
+            buf += chunk
+            if len(buf) > 65536:
+                raise ConnectionError("egress CONNECT head "
+                                      "too large")
+        head, _, leftover = buf.partition(b"\r\n\r\n")
+        status = head.split(b"\r\n", 1)[0]
+        if b" 200 " not in status and \
+                not status.endswith(b" 200"):
+            raise ConnectionError("egress proxy refused "
+                                  "CONNECT")
+        return raw, leftover, "egress"
+    except Exception:
+        raw.close()
+        raise
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        url = self.path
+        if not (url.startswith("http://") or
+                url.startswith("https://")):
+            logline(f"WEB {url} REJECT not-absolute-http")
+            self.send_error(400,
+                            "absolute http(s):// URL required")
+            return
+        try:
+            status, hdrs, body = fetch(
+                url, cookie=self.headers.get("Cookie"))
+        except Exception as exc:
+            logline(f"WEB {url} ERROR {exc}")
+            self.send_error(502, "upstream fetch failed")
+            return
+        logline(f"WEB {url} status={status} bytes={len(body)}")
+        self._relay(status, hdrs, body)
+
+    def _relay(self, status, hdrs, body):
+        self.send_response(status)
+        self.send_header("Content-Type",
+                         hdrs.get("content-type",
+                                  "application/octet-stream"))
+        if "location" in hdrs:
+            self.send_header("Location", hdrs["location"])
+        for sc in hdrs.get("set-cookie", []):
+            self.send_header("Set-Cookie", sc)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        """FORMS-S1: the guest's form submission - same
+        absolute-URL form as do_GET, the url-encoded body
+        forwarded byte-for-byte; the response (Set-Cookie,
+        Location) is relayed exactly like a GET's, so the
+        guest's own cookie jar and redirect walk see the
+        login leg whole."""
+        url = self.path
+        if not (url.startswith("http://") or
+                url.startswith("https://")):
+            logline(f"WEB POST {url} REJECT not-absolute-http")
+            self.send_error(400,
+                            "absolute http(s):// URL required")
+            return
+        n = int(self.headers.get("Content-Length") or 0)
+        data = self.rfile.read(n) if n > 0 else b""
+        try:
+            status, hdrs, body = fetch(
+                url, cookie=self.headers.get("Cookie"),
+                data=data,
+                ctype=self.headers.get("Content-Type"))
+        except Exception as exc:
+            logline(f"WEB POST {url} ERROR {exc}")
+            self.send_error(502, "upstream fetch failed")
+            return
+        logline(f"WEB POST {url} status={status} "
+                f"bytes={len(body)}")
+        self._relay(status, hdrs, body)
+
+    def do_CONNECT(self):
+        """TLS-S1: raw byte tunnel. The proxy connects to
+        the target and shuttles bytes both ways; it cannot
+        see plaintext (the guest terminates TLS itself).
+        Logged: target + up/down byte counts, nothing else.
+        """
+        target = self.path
+        host, sep, port_s = target.rpartition(":")
+        if not sep or not host:
+            logline(f"CONNECT {target} REJECT bad-target")
+            self.send_error(400, "CONNECT host:port required")
+            return
+        try:
+            port = int(port_s)
+        except ValueError:
+            logline(f"CONNECT {target} REJECT bad-port")
+            self.send_error(400, "CONNECT host:port required")
+            return
+        try:
+            upstream, leftover, via = _open_upstream(host,
+                                                     port)
+        except Exception as exc:
+            logline(f"CONNECT {target} ERROR "
+                    f"{type(exc).__name__}")
+            self.send_error(502, "upstream connect failed")
+            return
+        self.close_connection = True
+        try:
+            self.connection.sendall(
+                b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        except OSError:
+            upstream.close()
+            return
+        up = 0
+        down = 0
+        client = self.connection
+        if leftover:
+            # tunnel bytes that arrived with the chained
+            # CONNECT head: the client's, ahead of anything
+            # the tunnel loop will move
+            try:
+                client.sendall(leftover)
+                down += len(leftover)
+            except OSError:
+                upstream.close()
+                return
+        client.setblocking(False)
+        upstream.setblocking(False)
+        socks = [client, upstream]
+        try:
+            while True:
+                readable, _, _ = select.select(socks, [], [],
+                                               60)
+                if not readable:
+                    break  # idle for 60 s: drop the tunnel
+                for src in readable:
+                    try:
+                        data = src.recv(65536)
+                    except OSError:
+                        data = b""
+                    if not data:
+                        raise ConnectionResetError("eof")
+                    dst = upstream if src is client else client
+                    dst.sendall(data)
+                    if src is client:
+                        up += len(data)
+                    else:
+                        down += len(data)
+        except (ConnectionResetError, OSError):
+            pass
+        finally:
+            upstream.close()
+        suffix = f" via={via}" if via != "direct" else ""
+        logline(f"CONNECT {target} up={up} down={down}"
+                f"{suffix}")
+
+
+if __name__ == "__main__":
+    os.makedirs(os.path.dirname(LOGPATH), exist_ok=True)
+    logline(f"web-proxy up on :{PORT}")
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
