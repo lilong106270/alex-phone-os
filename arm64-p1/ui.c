@@ -16826,6 +16826,23 @@ struct js_net_desc {
 extern int js_net_take(struct js_net_desc *d);
 extern void js_net_deliver(int id, int status,
                            const char *body, int blen);
+/* WS-S1: the WebSocket bridge - jsrun.c owns the socket
+   records, ui.c's WS engine (below the JSF engine) takes
+   connect / send / close requests and reports events
+   (the descriptor mirrors the one in jsrun.c) */
+struct js_ws_desc {
+    int id;
+    const char *url;
+    int code;
+};
+extern int js_ws_take_connect(struct js_ws_desc *d);
+extern int js_ws_take_send(int id,
+                           const unsigned char **ptr,
+                           int *len);
+extern void js_ws_send_done(int id);
+extern int js_ws_take_close(struct js_ws_desc *d);
+extern void js_ws_event(int id, int ev, const char *data,
+                        int dlen, int code);
 
 static int g_web_cur_form; /* form being parsed, -1 = none */
 static int g_web_skip_text; /* the character data right
@@ -19362,6 +19379,1072 @@ void js_host_net_reset(void)
         if (jsf_jobs[i].used)
             jsf_free(&jsf_jobs[i]);
     jsf_hold_used = 0;
+}
+
+/* ================= WS-S1: WebSocket engine ======
+   RFC 6455 client subset for the JS WebSocket API
+   (records live in jsrun.c; this engine takes connect /
+   send / close requests and reports events, in the JSF
+   mould: one ws_pump pass per UI pass while the browser
+   is foreground, events delivered as JS bursts).
+   Both schemes ride the web proxy's CONNECT tunnel -
+   the same route https uses: ws:// runs the upgrade
+   handshake in cleartext inside the tunnel, wss://
+   runs the guest TLS stack inside it. Plain sockets
+   advance incrementally on TCP engine slots; a wss
+   handshake runs synchronously at connect time (the
+   JSF serial-https precedent) on a DEDICATED tls_conn
+   with its own stage/raw/app buffers and io callbacks
+   bound to the socket's slot, after which application
+   data is pulled through tls_read_app only when new
+   bytes have actually arrived, so an idle wss socket
+   costs one buffer check per pass.
+   Stated caps: WS_MAXCONN sockets, one reassembled
+   message at most WS_MSG_MAX bytes (past that the
+   engine sends close 1009 and fails the socket),
+   handshake (TCP + CONNECT + upgrade) inside 20 s,
+   close handshake given 2 s. Binary frames reach JS
+   as base64 strings (jsrun.c states the deviation). */
+#define WS_MAXCONN 2
+#define WS_MSG_MAX 65536
+#define WS_STREAM_CAP (80 * 1024)
+#define WS_TX_CAP (WS_MSG_MAX + 16)
+#define WS_STAGE_CAP 49152
+
+struct ws_tls_ctx {
+    int slot;
+    int rx_off; /* consumed prefix of the slot stage */
+    u8 *stage;
+};
+struct ws_conn {
+    int used;
+    int id;
+    int phase; /* 1 tcp, 2 connect, 3 upgrade, 4 open,
+                  5 closing */
+    int secure;
+    int slot;
+    char host[256];
+    int port;
+    char path[WEB_URL_MAX];
+    char key[28]; /* base64 of the 16-byte nonce */
+    u64 t_start, t_close;
+    int sent_code; /* our close code, once sent */
+    /* plaintext stream: for ws:// this array IS the TC
+       receive buffer; for wss:// it is filled from
+       tls_read_app */
+    u8 stream[WS_STREAM_CAP];
+    int s_len, s_off;
+    /* one staged outbound frame (plain path), resent
+       from the unacked offset on a 2 s timer, JSF-style */
+    u8 tx[WS_TX_CAP];
+    int tx_len;
+    u32 tx_seq;
+    u64 tx_t;
+    int tx_active;
+    /* fragmentation reassembly */
+    u8 msg[WS_MSG_MAX];
+    int msg_len;
+    int msg_op; /* 0 = no partial message */
+    /* one pending control frame (pong reply / close) */
+    u8 ctrl[125];
+    int ctrl_len;
+    int ctrl_op; /* 0 none, 8 close, 10 pong */
+    int err_fired, close_fired;
+    /* wss state (the config must live as long as the
+       connection: tls_init_conn stores the pointer) */
+    tls_conn tls;
+    tls_config tcfg;
+    struct ws_tls_ctx tctx;
+    u8 tstage[WS_STAGE_CAP];
+    u8 traw[18432];
+    u8 tapp[16640];
+    int tls_up;
+};
+static struct ws_conn ws_conns[WS_MAXCONN];
+static u8 ws_frame[WS_TX_CAP]; /* frame build scratch */
+
+static void ws_marker(const char *what, int id,
+                      const char *tail)
+{
+    u_puts("UI WS ");
+    u_puts(what);
+    u_puts(" id=");
+    u_dec((u64)id);
+    if (tail) {
+        u_putc(' ');
+        u_puts(tail);
+    }
+    u_putc('\n');
+}
+
+static struct ws_conn *ws_by_id(int id)
+{
+    int i;
+    for (i = 0; i < WS_MAXCONN; i++)
+        if (ws_conns[i].used && ws_conns[i].id == id)
+            return &ws_conns[i];
+    return 0;
+}
+
+static void ws_teardown(struct ws_conn *w)
+{
+    if (w->slot >= 0)
+        tcp_xclose(&TC[w->slot]);
+    w->slot = -1;
+    w->used = 0;
+}
+
+/* final close event, exactly once */
+static void ws_fire_close(struct ws_conn *w, int code)
+{
+    char tail[24];
+    int n = 0;
+    const char *p = "code=";
+    if (w->close_fired)
+        return;
+    w->close_fired = 1;
+    while (*p)
+        tail[n++] = *p++;
+    {
+        char num[12];
+        int tl = 0, v = code;
+        if (v == 0)
+            num[tl++] = '0';
+        while (v) {
+            num[tl++] = (char)('0' + v % 10);
+            v /= 10;
+        }
+        while (tl > 0)
+            tail[n++] = num[--tl];
+    }
+    tail[n] = 0;
+    ws_marker("close", w->id, tail);
+    js_ws_event(w->id, 3, 0, 0, code);
+}
+
+/* error event (at most once) followed by abnormal
+   closure 1006 and teardown */
+static void ws_fail(struct ws_conn *w, const char *why)
+{
+    int id = w->id;
+    ws_marker("err", id, why);
+    if (!w->err_fired) {
+        w->err_fired = 1;
+        js_ws_event(id, 2, 0, 0, 0);
+    }
+    ws_fire_close(w, 1006);
+    ws_teardown(w);
+}
+
+/* ----- wss transport: io callbacks bound to the
+   socket's own slot and stage buffer (the shared TLS
+   path's globals belong to tls_https_get; a live socket
+   must never disturb them) ----- */
+static struct ws_tls_ctx *g_ws_tls_cur;
+static int pred_ws_tls_avail(void)
+{
+    struct ws_tls_ctx *x = g_ws_tls_cur;
+    return TC[x->slot].rx_len > x->rx_off ||
+           TC[x->slot].fin || TC[x->slot].rst;
+}
+static int ws_tls_io_read(void *io, u8 *buf, int cap)
+{
+    struct ws_tls_ctx *x = (struct ws_tls_ctx *)io;
+    struct tcp_conn *c = &TC[x->slot];
+    int avail, n, i, save;
+    if (x->rx_off >= c->rx_len) {
+        if (c->fin || c->rst)
+            return -1;
+        save = g_tcp_cur;
+        g_tcp_cur = x->slot;
+        g_ws_tls_cur = x;
+        net_until(pred_ws_tls_avail, 100);
+        g_tcp_cur = save;
+    }
+    avail = c->rx_len - x->rx_off;
+    if (avail <= 0)
+        return (c->fin || c->rst) ? -1 : 0;
+    n = avail < cap ? avail : cap;
+    for (i = 0; i < n; i++)
+        buf[i] = x->stage[x->rx_off + i];
+    x->rx_off += n;
+    if (x->rx_off >= c->rx_len) {
+        x->rx_off = 0;
+        c->rx_len = 0;
+    }
+    return n;
+}
+static int ws_tls_io_write(void *io, const u8 *buf,
+                           int len)
+{
+    struct ws_tls_ctx *x = (struct ws_tls_ctx *)io;
+    int save = g_tcp_cur, r = 0;
+    g_tcp_cur = x->slot;
+    while (len > 0) {
+        int take = len > 1200 ? 1200 : len;
+        if (tcp_send_data(buf, take) != 0) {
+            r = -1;
+            break;
+        }
+        buf += take;
+        len -= take;
+    }
+    g_tcp_cur = save;
+    return r;
+}
+
+/* pull decrypted bytes into the plaintext stream; only
+   calls tls_read_app when the app buffer holds data or
+   new raw bytes arrived, so an idle socket never blocks
+   the pass. Returns 1 = stream grew, 0 = nothing new,
+   -1 = TLS closed / failed (transport drop). */
+static int ws_tls_pull(struct ws_conn *w)
+{
+    struct tcp_conn *c = &TC[w->slot];
+    int n;
+    if (w->tls.app_off >= w->tls.app_len &&
+        c->rx_len <= w->tctx.rx_off && !c->fin && !c->rst)
+        return 0;
+    if (w->s_len >= WS_STREAM_CAP)
+        return 0;
+    n = tls_read_app(&w->tls, w->stream + w->s_len,
+                     WS_STREAM_CAP - w->s_len);
+    if (n > 0) {
+        w->s_len += n;
+        return 1;
+    }
+    if (n == 0 || n == TLS_E_IO)
+        return -1;
+    if (n == TLS_E_TIMEOUT)
+        return 0;
+    return -1;
+}
+
+/* ----- outbound frames ----- */
+/* build one masked client frame into ws_frame */
+static int ws_build_frame(int op, const u8 *pl, int len)
+{
+    u8 mask[4];
+    int n = 0, i;
+    tls_rng_bytes(0, mask, 4);
+    ws_frame[n++] = (u8)(0x80 | (op & 0x0F));
+    if (len < 126) {
+        ws_frame[n++] = (u8)(0x80 | len);
+    } else if (len <= 0xFFFF) {
+        ws_frame[n++] = (u8)(0x80 | 126);
+        ws_frame[n++] = (u8)(len >> 8);
+        ws_frame[n++] = (u8)len;
+    } else {
+        ws_frame[n++] = (u8)(0x80 | 127);
+        ws_frame[n++] = 0;
+        ws_frame[n++] = 0;
+        ws_frame[n++] = 0;
+        ws_frame[n++] = 0;
+        ws_frame[n++] = (u8)(len >> 24);
+        ws_frame[n++] = (u8)(len >> 16);
+        ws_frame[n++] = (u8)(len >> 8);
+        ws_frame[n++] = (u8)len;
+    }
+    for (i = 0; i < 4; i++)
+        ws_frame[n++] = mask[i];
+    for (i = 0; i < len; i++)
+        ws_frame[n++] = (u8)(pl[i] ^ mask[i & 3]);
+    return n;
+}
+
+/* stage a raw byte run on the plain path (CONNECT and
+   upgrade requests, and built frames) */
+static void ws_tx_send(struct ws_conn *w, const u8 *data,
+                       int len)
+{
+    struct tcp_conn *c = &TC[w->slot];
+    int off = 0;
+    net_copy(w->tx, data, len);
+    w->tx_len = len;
+    w->tx_seq = c->snd_nxt;
+    while (off < len) {
+        int take = len - off > 1400 ? 1400 : len - off;
+        tcp_xsend(c, w->tx_seq + (u32)off, w->tx + off,
+                  take);
+        off += take;
+    }
+    w->tx_t = rd_cntpct();
+    w->tx_active = 1;
+}
+static void ws_tx_progress(struct ws_conn *w)
+{
+    struct tcp_conn *c = &TC[w->slot];
+    u64 now = rd_cntpct(), freq = rd_cntfrq();
+    if (!freq)
+        freq = 62500000;
+    if (!w->tx_active)
+        return;
+    if ((int)(c->snd_una - (w->tx_seq + (u32)w->tx_len)) >=
+        0) {
+        w->tx_active = 0;
+        return;
+    }
+    if (now - w->tx_t >= 2 * freq) {
+        int off = (int)(c->snd_una - w->tx_seq);
+        if (off < 0)
+            off = 0;
+        while (off < w->tx_len) {
+            int take = w->tx_len - off > 1400
+                           ? 1400
+                           : w->tx_len - off;
+            tcp_xsend(c, w->tx_seq + (u32)off,
+                      w->tx + off, take);
+            off += take;
+        }
+        w->tx_t = now;
+    }
+}
+
+/* send one built frame now: staged on the plain path,
+   straight through the TLS stack on wss */
+static int ws_send_frame(struct ws_conn *w, int op,
+                         const u8 *pl, int len)
+{
+    int n = ws_build_frame(op, pl, len);
+    if (w->secure)
+        return tls_write_app(&w->tls, ws_frame, n) ==
+                       TLS_OK
+                   ? 0
+                   : -1;
+    if (w->tx_active)
+        return -1;
+    ws_tx_send(w, ws_frame, n);
+    return 0;
+}
+
+/* queue a control frame (close / pong) - control jumps
+   queued data, per the RFC's spirit; one pending max */
+static void ws_queue_ctrl(struct ws_conn *w, int op,
+                          const u8 *pl, int len)
+{
+    if (len > 125)
+        len = 125;
+    net_copy(w->ctrl, pl, len);
+    w->ctrl_len = len;
+    w->ctrl_op = op;
+    if (op == 8 && len >= 2)
+        w->sent_code = (pl[0] << 8) | pl[1];
+}
+
+/* flush what can go out: pending control first, then
+   one queued script message */
+static void ws_try_send(struct ws_conn *w)
+{
+    if (w->phase != 4 && w->phase != 5)
+        return;
+    if (!w->secure && w->tx_active)
+        return;
+    if (w->ctrl_op) {
+        int op = w->ctrl_op;
+        if (ws_send_frame(w, op, w->ctrl, w->ctrl_len) ==
+            0)
+            w->ctrl_op = 0;
+        return;
+    }
+    if (w->phase == 4) {
+        const unsigned char *p;
+        int len;
+        if (js_ws_take_send(w->id, &p, &len)) {
+            if (len > WS_MSG_MAX)
+                len = WS_MSG_MAX;
+            if (ws_send_frame(w, 1, p, len) == 0)
+                js_ws_send_done(w->id);
+        }
+    }
+}
+
+/* ----- handshake ----- */
+static void ws_cat(char *dst, int *n, const char *s)
+{
+    while (*s)
+        dst[(*n)++] = *s++;
+}
+static void ws_cat_dec(char *dst, int *n, int v)
+{
+    char tmp[12];
+    int tl = 0;
+    if (v == 0)
+        tmp[tl++] = '0';
+    while (v) {
+        tmp[tl++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    while (tl > 0)
+        dst[(*n)++] = tmp[--tl];
+}
+/* authority for CONNECT / Host: the port rides along
+   except on the scheme default */
+static void ws_authority(struct ws_conn *w, char *out)
+{
+    int n = 0, def = w->secure ? 443 : 80;
+    const char *s = w->host;
+    while (*s)
+        out[n++] = *s++;
+    if (w->port != def) {
+        out[n++] = ':';
+        ws_cat_dec(out, &n, w->port);
+    }
+    out[n] = 0;
+}
+
+static int ws_find_head(const u8 *b, int len)
+{
+    int i;
+    for (i = 0; i + 3 < len; i++)
+        if (b[i] == '\r' && b[i + 1] == '\n' &&
+            b[i + 2] == '\r' && b[i + 3] == '\n')
+            return i + 4;
+    return -1;
+}
+
+/* expected Sec-WebSocket-Accept for our nonce */
+static void ws_expected_accept(struct ws_conn *w,
+                               char *out)
+{
+    static const char GUID[] =
+        "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    char buf[64];
+    u8 dig[20];
+    int n = 0;
+    const char *s = w->key;
+    while (*s)
+        buf[n++] = *s++;
+    s = GUID;
+    while (*s)
+        buf[n++] = *s++;
+    sha1((const u8 *)buf, n, dig);
+    b64_encode((const char *)dig, 20, out);
+}
+
+/* case-insensitive header lookup inside a head block;
+   the value is copied trimmed ("" when absent) */
+static void ws_hdr_val(const u8 *b, int len,
+                       const char *name, char *out,
+                       int cap)
+{
+    int i, nl = 0;
+    out[0] = 0;
+    while (name[nl])
+        nl++;
+    for (i = 0; i + nl < len; i++) {
+        int k, ok = 1;
+        if (i > 0 && b[i - 1] != '\n')
+            continue;
+        for (k = 0; k < nl; k++) {
+            u8 c = b[i + k];
+            if (c >= 'A' && c <= 'Z')
+                c = (u8)(c + 32);
+            if (c != (u8)name[k]) {
+                ok = 0;
+                break;
+            }
+        }
+        if (!ok || b[i + nl] != ':')
+            continue;
+        i += nl + 1;
+        while (i < len && (b[i] == ' ' || b[i] == '\t'))
+            i++;
+        {
+            int o = 0;
+            while (i < len && b[i] != '\r' && b[i] != '\n' &&
+                   o < cap - 1)
+                out[o++] = (char)b[i++];
+            out[o] = 0;
+        }
+        return;
+    }
+}
+
+/* the CONNECT is answered: for wss run the TLS
+   handshake now (blocking, the serial precedent - the
+   JSF https walk does the same inside its pump), then
+   stage the upgrade on whichever transport applies */
+static int ws_after_connect(struct ws_conn *w, int hend)
+{
+    static char req[1024];
+    static char auth[320];
+    int n = 0;
+    if (w->secure) {
+        tls_config *cfg = &w->tcfg;
+        int st;
+        w->tctx.slot = w->slot;
+        w->tctx.rx_off = hend;
+        w->tctx.stage = w->tstage;
+        cfg->io = &w->tctx;
+        cfg->write_all = ws_tls_io_write;
+        cfg->read_some = ws_tls_io_read;
+        cfg->rng_ctx = 0;
+        cfg->rand_bytes = tls_rng_bytes;
+        cfg->time_ctx = 0;
+        cfg->now = tls_now_epoch;
+        cfg->root_der = TLS_ROOT_CA_DER;
+        cfg->root_der_len = TLS_ROOT_CA_LEN;
+        cfg->roots_blob = TLS_PUB_ROOTS_BLOB;
+        cfg->roots_off = TLS_PUB_ROOTS_OFF;
+        cfg->roots_len = TLS_PUB_ROOTS_LEN;
+        cfg->roots_count = TLS_PUB_ROOTS_COUNT;
+        cfg->server_name = w->host;
+        cfg->max_empty = 150;
+        cfg->force_group = 0;
+        tls_init_conn(&w->tls, cfg);
+        tls_set_buffers(&w->tls, w->traw,
+                        (int)sizeof(w->traw), w->tapp,
+                        (int)sizeof(w->tapp));
+        st = tls_handshake(&w->tls);
+        if (st != TLS_OK)
+            return -1;
+        w->tls_up = 1;
+    }
+    ws_authority(w, auth);
+    ws_cat(req, &n, "GET ");
+    ws_cat(req, &n, w->path);
+    ws_cat(req, &n, " HTTP/1.1\r\nHost: ");
+    ws_cat(req, &n, auth);
+    ws_cat(req, &n, "\r\nUpgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Key: ");
+    ws_cat(req, &n, w->key);
+    ws_cat(req, &n, "\r\nSec-WebSocket-Version: 13\r\n"
+                    "\r\n");
+    req[n] = 0;
+    if (w->secure) {
+        if (tls_write_app(&w->tls, (const u8 *)req, n) !=
+            TLS_OK)
+            return -1;
+    } else {
+        w->tx_active = 0; /* the CONNECT bytes are proven
+                             delivered by the reply head */
+        ws_tx_send(w, (const u8 *)req, n);
+    }
+    w->phase = 3;
+    return 0;
+}
+
+/* the upgrade is answered: verify 101 + the accept
+   proof, then the socket is open */
+static int ws_after_upgrade(struct ws_conn *w, int hend)
+{
+    static char acc[128], exp[40];
+    const u8 *b = w->stream + w->s_off;
+    int len = hend;
+    if (len < 12 || b[9] != '1' || b[10] != '0' ||
+        b[11] != '1')
+        return -1;
+    ws_hdr_val(b, len, "sec-websocket-accept", acc,
+               (int)sizeof acc);
+    ws_expected_accept(w, exp);
+    if (!s_eq(acc, exp))
+        return -2;
+    w->s_off += hend;
+    w->phase = 4;
+    ws_marker("open", w->id, w->secure ? "wss" : "ws");
+    js_ws_event(w->id, 0, 0, 0, 0);
+    return 0;
+}
+
+/* ----- frame layer ----- */
+static void ws_deliver(struct ws_conn *w, int op,
+                       const u8 *pl, int len)
+{
+    if (op == 1) {
+        char tail[32];
+        int n = 0;
+        const char *p = "len=";
+        while (*p)
+            tail[n++] = *p++;
+        ws_cat_dec(tail, &n, len);
+        tail[n] = 0;
+        ws_marker("msg", w->id, tail);
+        js_ws_event(w->id, 1, (const char *)pl, len, 0);
+    } else {
+        /* binary: JS receives a base64 string (stated
+           subset; the marker keeps the raw size) */
+        static char b64[(WS_MSG_MAX * 4) / 3 + 8];
+        char tail[48];
+        int n = 0;
+        const char *p = "len=";
+        b64_encode((const char *)pl, len, b64);
+        while (*p)
+            tail[n++] = *p++;
+        ws_cat_dec(tail, &n, len);
+        ws_cat(tail, &n, " b64");
+        tail[n] = 0;
+        ws_marker("bin", w->id, tail);
+        js_ws_event(w->id, 1, b64, web_slen(b64), 0);
+    }
+}
+
+/* consume every complete frame in the stream; returns
+   -1 when the socket died inside (caller stops) */
+static int ws_parse_frames(struct ws_conn *w)
+{
+    for (;;) {
+        u8 *b = w->stream + w->s_off;
+        int avail = w->s_len - w->s_off;
+        int fin, op, masked, hdr, i;
+        long plen;
+        if (avail < 2)
+            return 0;
+        fin = (b[0] & 0x80) != 0;
+        op = b[0] & 0x0F;
+        masked = (b[1] & 0x80) != 0;
+        plen = b[1] & 0x7F;
+        hdr = 2;
+        if (plen == 126) {
+            if (avail < 4)
+                return 0;
+            plen = (b[2] << 8) | b[3];
+            hdr = 4;
+        } else if (plen == 127) {
+            if (avail < 10)
+                return 0;
+            plen = 0;
+            for (i = 0; i < 8; i++)
+                plen = (plen << 8) | b[2 + i];
+            hdr = 10;
+        }
+        if (masked)
+            hdr += 4;
+        if (op >= 8) {
+            /* control frames: never fragmented, payload
+               at most 125 (RFC 6455 section 5.5) */
+            if (!fin || plen > 125) {
+                ws_fail(w, "why=proto");
+                return -1;
+            }
+        } else if (plen > WS_MSG_MAX) {
+            /* one frame alone busts the message cap:
+               close 1009 and fail (RFC: fail the
+               connection) */
+            u8 cd[2];
+            cd[0] = (u8)(1009 >> 8);
+            cd[1] = (u8)1009;
+            ws_send_frame(w, 8, cd, 2);
+            ws_fire_close(w, 1009);
+            ws_teardown(w);
+            return -1;
+        }
+        if (avail < hdr + plen)
+            return 0; /* wait for the rest */
+        {
+            u8 *pl = b + hdr;
+            if (masked) {
+                const u8 *mk = b + hdr - 4;
+                for (i = 0; i < plen; i++)
+                    pl[i] ^= mk[i & 3];
+            }
+            if (op == 8) {
+                int code = plen >= 2
+                               ? ((pl[0] << 8) | pl[1])
+                               : 1005;
+                w->s_off += hdr + (int)plen;
+                if (w->phase == 4) {
+                    /* echo the close, then report the
+                       peer's code and drop the transport */
+                    u8 cd[2];
+                    cd[0] = (u8)(code >> 8);
+                    cd[1] = (u8)code;
+                    if (code != 1005)
+                        ws_send_frame(w, 8, cd, 2);
+                    else
+                        ws_send_frame(w, 8, cd, 0);
+                }
+                ws_fire_close(w, code);
+                ws_teardown(w);
+                return -1;
+            }
+            if (op == 9) {
+                ws_queue_ctrl(w, 10, pl, (int)plen);
+                ws_marker("ping", w->id, "pong queued");
+            } else if (op == 10) {
+                ws_marker("pong", w->id, 0);
+            } else if (op == 1 || op == 2) {
+                if (w->msg_op) {
+                    ws_fail(w, "why=proto");
+                    return -1;
+                }
+                if (fin) {
+                    w->s_off += hdr + (int)plen;
+                    ws_deliver(w, op, pl, (int)plen);
+                    if (!w->used)
+                        return -1;
+                } else {
+                    net_copy(w->msg, pl, (int)plen);
+                    w->msg_len = (int)plen;
+                    w->msg_op = op;
+                    w->s_off += hdr + (int)plen;
+                }
+                continue;
+            } else if (op == 0) {
+                if (!w->msg_op) {
+                    ws_fail(w, "why=proto");
+                    return -1;
+                }
+                if (w->msg_len + plen > WS_MSG_MAX) {
+                    u8 cd[2];
+                    cd[0] = (u8)(1009 >> 8);
+                    cd[1] = (u8)1009;
+                    ws_send_frame(w, 8, cd, 2);
+                    ws_fire_close(w, 1009);
+                    ws_teardown(w);
+                    return -1;
+                }
+                net_copy(w->msg + w->msg_len, pl,
+                         (int)plen);
+                w->msg_len += (int)plen;
+                w->s_off += hdr + (int)plen;
+                if (fin) {
+                    int mop = w->msg_op;
+                    w->msg_op = 0;
+                    ws_deliver(w, mop, w->msg, w->msg_len);
+                    w->msg_len = 0;
+                    if (!w->used)
+                        return -1;
+                }
+                continue;
+            } else {
+                ws_fail(w, "why=proto");
+                return -1;
+            }
+            w->s_off += hdr + (int)plen;
+        }
+    }
+}
+
+static void ws_compact(struct ws_conn *w)
+{
+    if (w->s_off == 0)
+        return;
+    if (w->s_off >= w->s_len) {
+        w->s_len = 0;
+        w->s_off = 0;
+    } else {
+        net_copy(w->stream, w->stream + w->s_off,
+                 w->s_len - w->s_off);
+        w->s_len -= w->s_off;
+        w->s_off = 0;
+    }
+    if (!w->secure && w->slot >= 0)
+        TC[w->slot].rx_len = w->s_len;
+}
+
+/* ----- per-socket progress ----- */
+static void ws_progress(struct ws_conn *w)
+{
+    struct tcp_conn *c = &TC[w->slot];
+    u64 now = rd_cntpct(), freq = rd_cntfrq();
+    if (!freq)
+        freq = 62500000;
+    if (c->rst && w->phase != 5) {
+        ws_fail(w, "why=rst");
+        return;
+    }
+    ws_tx_progress(w);
+    switch (w->phase) {
+    case 1: /* TCP to the proxy */
+        if (c->state == 2) {
+            static char req[512];
+            static char auth[320];
+            int n = 0;
+            ws_authority(w, auth);
+            ws_cat(req, &n, "CONNECT ");
+            ws_cat(req, &n, auth);
+            {
+                int k, has_colon = 0;
+                for (k = 0; auth[k]; k++)
+                    if (auth[k] == ':')
+                        has_colon = 1;
+                if (auth[0] && !has_colon) {
+                    /* authority carries no port on the
+                       scheme default; CONNECT wants it */
+                    req[n++] = ':';
+                    ws_cat_dec(req, &n, w->port);
+                }
+            }
+            ws_cat(req, &n, " HTTP/1.0\r\nHost: ");
+            ws_cat(req, &n, auth);
+            ws_cat(req, &n, "\r\n\r\n");
+            req[n] = 0;
+            ws_tx_send(w, (const u8 *)req, n);
+            w->phase = 2;
+        } else if (now - w->t_start >= 20 * freq) {
+            ws_fail(w, "why=timeout");
+            return;
+        } else if (now - w->tx_t >= 2 * freq) {
+            /* tx_t doubles as the SYN timer here */
+            tcp_xsyn(c);
+            w->tx_t = now;
+        }
+        break;
+    case 2: { /* CONNECT head */
+        int hend = ws_find_head(c->rx, c->rx_len);
+        if (hend < 0) {
+            if (c->fin) {
+                ws_fail(w, "why=closed");
+                return;
+            }
+            if (c->rx_len > 4096) {
+                ws_fail(w, "why=head");
+                return;
+            }
+            if (now - w->t_start >= 20 * freq) {
+                ws_fail(w, "why=timeout");
+                return;
+            }
+            break;
+        }
+        if (c->rx_len < 12 || c->rx[9] != '2' ||
+            c->rx[10] != '0' || c->rx[11] != '0') {
+            ws_fail(w, "why=connect");
+            return;
+        }
+        if (!w->secure) {
+            w->s_len = c->rx_len;
+            w->s_off = hend;
+        }
+        if (ws_after_connect(w, hend) != 0) {
+            ws_fail(w, "why=tls");
+            return;
+        }
+        break;
+    }
+    case 3: { /* upgrade head */
+        int hend;
+        if (w->secure) {
+            int r = ws_tls_pull(w);
+            if (r < 0) {
+                ws_fail(w, "why=closed");
+                return;
+            }
+        } else {
+            w->s_len = c->rx_len;
+            if (c->fin && w->s_len == w->s_off) {
+                ws_fail(w, "why=closed");
+                return;
+            }
+        }
+        hend = ws_find_head(w->stream + w->s_off,
+                            w->s_len - w->s_off);
+        if (hend < 0) {
+            if (w->s_len - w->s_off > 8192) {
+                ws_fail(w, "why=head");
+                return;
+            }
+            if (now - w->t_start >= 20 * freq) {
+                ws_fail(w, "why=timeout");
+                return;
+            }
+            break;
+        }
+        {
+            int r = ws_after_upgrade(w, hend);
+            if (r != 0) {
+                ws_fail(w, r == -2 ? "why=accept"
+                                   : "why=upgrade");
+                return;
+            }
+        }
+        /* fall through: bytes past the head are frames */
+    }
+    /* FALLTHROUGH */
+    case 4:   /* open */
+    case 5: { /* closing: the peer's close may still
+                 arrive */
+        int dropped = 0;
+        if (w->secure) {
+            int r = ws_tls_pull(w);
+            if (r < 0)
+                dropped = 1;
+        } else {
+            w->s_len = c->rx_len;
+            if (c->fin || c->rst)
+                dropped = 1;
+        }
+        if (w->s_len > w->s_off) {
+            if (ws_parse_frames(w) != 0)
+                return; /* died inside */
+            ws_compact(w);
+        }
+        if (dropped) {
+            if (w->phase == 5) {
+                ws_fire_close(w, w->sent_code
+                                     ? w->sent_code
+                                     : 1006);
+                ws_teardown(w);
+            } else {
+                ws_fail(w, "why=drop");
+            }
+            return;
+        }
+        if (w->phase == 5 &&
+            now - w->t_close >= 2 * freq) {
+            ws_fire_close(w, w->sent_code ? w->sent_code
+                                          : 1000);
+            ws_teardown(w);
+            return;
+        }
+        ws_try_send(w);
+        break;
+    }
+    }
+}
+
+/* ----- connect ----- */
+static int ws_slot_free(int s)
+{
+    int i;
+    if (TC[s].state != 0)
+        return 0;
+    for (i = 0; i < JSF_MAX; i++)
+        if (jsf_jobs[i].used && jsf_jobs[i].slot == s)
+            return 0;
+    for (i = 0; i < WS_MAXCONN; i++)
+        if (ws_conns[i].used && ws_conns[i].slot == s)
+            return 0;
+    return 1;
+}
+
+static int ws_parse_url(struct ws_conn *w,
+                        const char *url)
+{
+    const char *p;
+    int n = 0;
+    if (web_starts_ci(url, "wss://")) {
+        w->secure = 1;
+        w->port = 443;
+        p = url + 6;
+    } else if (web_starts_ci(url, "ws://")) {
+        w->secure = 0;
+        w->port = 80;
+        p = url + 5;
+    } else {
+        return -1;
+    }
+    while (*p && *p != '/' && *p != ':' && n < 250)
+        w->host[n++] = *p++;
+    w->host[n] = 0;
+    if (!w->host[0])
+        return -1;
+    if (*p == ':') {
+        int v = 0;
+        p++;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10 + (*p - '0');
+            p++;
+        }
+        if (v > 0)
+            w->port = v;
+    }
+    if (*p == '/')
+        web_scopy(w->path, p, WEB_URL_MAX);
+    else
+        web_scopy(w->path, "/", WEB_URL_MAX);
+    return 0;
+}
+
+static void ws_start(struct ws_conn *w,
+                     const struct js_ws_desc *d)
+{
+    int s;
+    u8 raw[16];
+    memset(w, 0, sizeof *w);
+    w->used = 1;
+    w->id = d->id;
+    w->slot = -1;
+    if (ws_parse_url(w, d->url) != 0) {
+        ws_fail(w, "why=url");
+        return;
+    }
+    for (s = TCP_NCONN - 1; s >= 0; s--)
+        if (ws_slot_free(s))
+            break;
+    if (s < 0) {
+        ws_fail(w, "why=noslot");
+        return;
+    }
+    w->slot = s;
+    tls_rng_bytes(0, raw, 16);
+    b64_encode((const char *)raw, 16, w->key);
+    tcp_xstart(&TC[s], NET_WEB_IP, (u16)NET_WEB_PORT,
+               w->secure ? w->tstage : w->stream,
+               w->secure ? WS_STAGE_CAP : WS_STREAM_CAP);
+    w->t_start = rd_cntpct();
+    w->tx_t = w->t_start;
+    w->phase = 1;
+    ws_marker("start", w->id, d->url);
+}
+
+/* one UI pass of the WebSocket engine */
+static void ws_pump(void)
+{
+    static int busy;
+    int i;
+    if (busy)
+        return;
+    busy = 1;
+    net_pump();
+    /* script-requested closes */
+    for (;;) {
+        struct js_ws_desc d;
+        struct ws_conn *w;
+        if (!js_ws_take_close(&d))
+            break;
+        w = ws_by_id(d.id);
+        if (!w)
+            continue;
+        if (w->phase == 4) {
+            u8 cd[2];
+            cd[0] = (u8)(d.code >> 8);
+            cd[1] = (u8)d.code;
+            ws_queue_ctrl(w, 8, cd, 2);
+            w->phase = 5;
+            w->t_close = rd_cntpct();
+        } else if (w->phase < 4) {
+            /* close() while still connecting: the
+               browser fails the connection; only the
+               close event fires (stated subset) */
+            ws_fire_close(w, 1006);
+            ws_teardown(w);
+        }
+    }
+    /* new connect requests */
+    for (;;) {
+        struct js_ws_desc d;
+        struct ws_conn *w = 0;
+        for (i = 0; i < WS_MAXCONN; i++)
+            if (!ws_conns[i].used) {
+                w = &ws_conns[i];
+                break;
+            }
+        if (!w)
+            break;
+        if (!js_ws_take_connect(&d))
+            break;
+        ws_start(w, &d);
+    }
+    for (i = 0; i < WS_MAXCONN; i++)
+        if (ws_conns[i].used) {
+            g_last_activity = rd_cntpct(); /* busy, not
+                idle: a live socket must not auto-lock
+                the engine away (the JSF precedent) */
+            ws_progress(&ws_conns[i]);
+        }
+    busy = 0;
+}
+
+/* jsrun.c's page teardown: drop every socket silently
+   (their records die with the page) */
+void js_host_ws_reset(void)
+{
+    int i;
+    for (i = 0; i < WS_MAXCONN; i++)
+        if (ws_conns[i].used)
+            ws_teardown(&ws_conns[i]);
 }
 
 static void web_set_err(const char *msg)
@@ -34169,6 +35252,61 @@ int js_host_resolve(const char *ref, char *out, int cap)
     return tmp[n] ? -1 : 0;
 }
 
+/* WS-S1: validate / resolve a WebSocket URL. Absolute
+   ws:// and wss:// pass through; http:// and https://
+   map onto them; anything else is resolved against the
+   page URL as a web reference and its scheme mapped the
+   same way (the stated subset). */
+int js_host_ws_url(const char *ref, char *out, int cap)
+{
+    static char tmp[WEB_URL_MAX];
+    int n = 0;
+    const char *src = ref;
+    char mapped[WEB_URL_MAX];
+    if (web_starts_ci(ref, "wss://") ||
+        web_starts_ci(ref, "ws://")) {
+        src = ref;
+    } else if (web_starts_ci(ref, "https://") ||
+               web_starts_ci(ref, "http://")) {
+        int secure = web_starts_ci(ref, "https://") != 0;
+        const char *rest = ref + (secure ? 8 : 7);
+        const char *pre = secure ? "wss://" : "ws://";
+        int k = 0;
+        while (*pre)
+            mapped[k++] = *pre++;
+        web_scopy(mapped + k, rest, WEB_URL_MAX - k);
+        src = mapped;
+    } else {
+        if (web_resolve(g_web_url, ref, tmp) != 0)
+            return -1;
+        if (web_starts_ci(tmp, "https://")) {
+            int k = 0;
+            const char *pre = "wss://";
+            while (*pre)
+                mapped[k++] = *pre++;
+            web_scopy(mapped + k, tmp + 8,
+                      WEB_URL_MAX - k);
+            src = mapped;
+        } else if (web_starts_ci(tmp, "http://")) {
+            int k = 0;
+            const char *pre = "ws://";
+            while (*pre)
+                mapped[k++] = *pre++;
+            web_scopy(mapped + k, tmp + 7,
+                      WEB_URL_MAX - k);
+            src = mapped;
+        } else {
+            return -1;
+        }
+    }
+    while (src[n] && n < cap - 1) {
+        out[n] = src[n];
+        n++;
+    }
+    out[n] = 0;
+    return src[n] ? -1 : 0;
+}
+
 /* CSS-S3: fetch the external stylesheets the parse
    registered, then run one DOM relayout so the sheets'
    rules enter the rule table at their document positions
@@ -40926,6 +42064,9 @@ void ui_main(const void *dtb_ptr)
                run their callbacks here, in main-loop
                context, before the timer pump */
             jsf_pump();
+            /* WS-S1: advance WebSocket connections on
+               the same pass discipline */
+            ws_pump();
             js_tick();
             /* GIFANIM-S1: advance animated GIF frames
                on the same main-loop pump (pauses with

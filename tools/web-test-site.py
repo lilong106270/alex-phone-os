@@ -908,6 +908,78 @@ fetch("slow.json").then(function (r) { return r.json(); }).then(function (d) {
 </html>
 """
 
+WS = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WS Test</title>
+</head>
+<body>
+<h1>WebSocket</h1>
+<p id="st">connecting</p>
+<script>
+var ws = new WebSocket("ws://127.0.0.1:8131/ws");
+ws.onopen = function () {
+    console.log("ws open");
+    document.getElementById("st").textContent = "open";
+    ws.send("hello-ws-123");
+};
+ws.addEventListener("message", function (e) {
+    console.log("ws lst " + e.data);
+});
+ws.onmessage = function (e) {
+    console.log("ws msg " + e.data);
+    if (e.data === "QklOAQI=") {
+        ws.close();
+    }
+};
+ws.onerror = function () { console.log("ws error"); };
+ws.onclose = function (e) {
+    console.log("ws close code=" + e.code);
+    document.getElementById("st").textContent = "closed " + e.code;
+};
+var dead = new WebSocket("ws://127.0.0.1:9/ws");
+dead.onerror = function () { console.log("ws dead error"); };
+dead.onclose = function (e) {
+    console.log("ws dead close code=" + e.code);
+};
+</script>
+</body>
+</html>
+"""
+
+WSS = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WSS Test</title>
+</head>
+<body>
+<h1>WebSocket Secure</h1>
+<p id="st">connecting</p>
+<script>
+var ws = new WebSocket("wss://localhost:8132/ws");
+ws.onopen = function () {
+    console.log("wss open");
+    document.getElementById("st").textContent = "open";
+    ws.send("hello-wss-7");
+};
+ws.onmessage = function (e) {
+    console.log("wss msg " + e.data);
+    if (e.data === "hello-wss-7") {
+        ws.close();
+    }
+};
+ws.onerror = function () { console.log("wss error"); };
+ws.onclose = function (e) {
+    console.log("wss close code=" + e.code);
+    document.getElementById("st").textContent = "closed " + e.code;
+};
+</script>
+</body>
+</html>
+"""
+
 API_JSON = '{"name":"alex","city":"无锡","temp":31,"unit":"C"}'
 SLOW_JSON = '{"slow":"已到"}'
 HELLO_TXT = "hello from xhr"
@@ -1628,6 +1700,8 @@ ROUTES = {
     "/dom3.html": (200, DOM3),
     "/js4.html": (200, JS4),
     "/jsnet.html": (200, JSNET),
+    "/ws.html": (200, WS),
+    "/wss.html": (200, WSS),
     "/css2a.html": (200, CSS2A),
     "/css2b.html": (200, CSS2B),
     "/css2c.html": (200, CSS2C),

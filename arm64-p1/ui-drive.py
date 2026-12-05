@@ -13283,6 +13283,242 @@ def main_jsnet():
     return rc
 
 
+def main_ws():
+    """WS-S1: WebSocket. Two controlled pages:
+    - ws.html opens ws://127.0.0.1:8131/ws against the
+      hand-rolled echo fixture (tools/ws-echo-server.py):
+      the server pushes "srv-push-hello" on connect and
+      pings "probe42" (the guest must pong it back - the
+      fixture log is the proof); the page's onopen sends
+      "hello-ws-123", which must echo back verbatim; the
+      fixture then sends one binary frame, which JS must
+      see as the base64 string "QklOAQI=" (the stated
+      binary口径); onmessage and the addEventListener
+      listener must BOTH fire (msg + lst markers); seeing
+      the binary makes the script close(), and the close
+      event must carry the echoed code 1000. A second
+      socket to a dead port (127.0.0.1:9, the proxy
+      refuses the CONNECT) must fire onerror and then
+      onclose with 1006.
+    - wss.html opens wss://localhost:8132/ws against the
+      same fixture wrapped in the TLS-S1 test PKI: open,
+      one echo round trip, clean close 1000 - the guest
+      TLS stack carrying a live socket inside the CONNECT
+      tunnel.
+    Evidence: logs/parallel-ws-serial.log,
+    logs/parallel-ws-{proxy,site,echo,echotls}.log,
+    results/parallel-ws{,s}-page.png.
+    """
+    tag = "parallel-ws"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    echolog = os.path.join(ROOT, "logs", f"{tag}-echo.log")
+    echotlslog = os.path.join(ROOT, "logs",
+                              f"{tag}-echotls.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def read_file(path):
+        try:
+            with open(path, encoding="utf-8",
+                      errors="replace") as fh:
+                return fh.read()
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def open_url(url):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        return off
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        echo = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "ws-echo-server.py"),
+             echolog, "8131"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        echotls = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "ws-echo-server.py"),
+             echotlslog, "8132", "--tls"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site, echo, echotls]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site"),
+                           (8131, "ws echo"),
+                           (8132, "wss echo")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("proxy + site + ws/wss echo fixtures up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser open")
+
+        # ---------- leg 1: ws:// echo round trip ------
+        off = open_url("127.0.0.1:8130/ws.html")
+        if not wait_marker(off, "UI JS log ws open", 120):
+            raise RuntimeError("ws onopen never fired")
+        steps.append("leg1a: ws handshake complete, onopen "
+                     "fired")
+        if not wait_marker(off, "UI JS log ws msg "
+                                "srv-push-hello", 60):
+            raise RuntimeError("server push missing")
+        if "UI JS log ws lst srv-push-hello" not in \
+                log_from(off):
+            raise RuntimeError("addEventListener message "
+                               "listener never fired")
+        steps.append("leg1b: server push delivered to "
+                     "onmessage AND addEventListener")
+        if not wait_marker(off, "UI JS log ws msg "
+                                "hello-ws-123", 60):
+            raise RuntimeError("echo of hello-ws-123 "
+                               "missing")
+        steps.append("leg1c: send -> echo verbatim")
+        if not wait_marker(off, "UI JS log ws msg "
+                                "QklOAQI=", 60):
+            raise RuntimeError("binary frame not delivered "
+                               "as base64")
+        steps.append("leg1d: binary frame delivered as "
+                     "base64 string QklOAQI=")
+        if not wait_marker(off, "UI JS log ws close "
+                                "code=1000", 60):
+            raise RuntimeError("clean close code 1000 "
+                               "missing")
+        steps.append("leg1e: script close() completed "
+                     "with code 1000")
+        etxt = read_file(echolog)
+        for w in ("WSECHO pong probe42",
+                  "WSECHO echo hello-ws-123",
+                  "WSECHO close code=1000"):
+            if w not in etxt:
+                raise RuntimeError(f"echo log lacks: {w}")
+        steps.append("leg1f: fixture saw the guest pong "
+                     "(probe42), the echo and close 1000")
+
+        # ---------- leg 2: dead endpoint --------------
+        if not wait_marker(off, "UI JS log ws dead error",
+                           90):
+            raise RuntimeError("dead socket never errored")
+        if not wait_marker(off, "UI JS log ws dead close "
+                                "code=1006", 30):
+            raise RuntimeError("dead socket close not 1006")
+        if "UI JS log ws error" in log_from(off):
+            raise RuntimeError("the healthy socket must "
+                               "not fire onerror")
+        steps.append("leg2: dead endpoint -> onerror + "
+                     "onclose 1006; healthy socket clean")
+
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-page.ppm")
+        ppm_to_png(f"/tmp/{tag}-page.ppm",
+                   os.path.join(RESULTS, "parallel-ws-page.png"))
+        steps.append("ws page screenshot saved")
+
+        # ---------- leg 3: wss:// echo round trip -----
+        off = open_url("127.0.0.1:8130/wss.html")
+        if not wait_marker(off, "UI JS log wss open", 150):
+            raise RuntimeError("wss onopen never fired")
+        steps.append("leg3a: wss handshake over guest TLS "
+                     "complete, onopen fired")
+        if not wait_marker(off, "UI JS log wss msg "
+                                "hello-wss-7", 60):
+            raise RuntimeError("wss echo missing")
+        if not wait_marker(off, "UI JS log wss close "
+                                "code=1000", 60):
+            raise RuntimeError("wss clean close missing")
+        ttxt = read_file(echotlslog)
+        for w in ("WSECHO echo hello-wss-7",
+                  "WSECHO close code=1000"):
+            if w not in ttxt:
+                raise RuntimeError(f"wss echo log lacks: {w}")
+        steps.append("leg3b: wss echo round trip + close "
+                     "1000, fixture log agrees")
+
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}s-page.ppm")
+        ppm_to_png(f"/tmp/{tag}s-page.ppm",
+                   os.path.join(RESULTS,
+                                "parallel-wss-page.png"))
+        steps.append("wss page screenshot saved")
+
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    print("UI DRIVE WS " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 def main_saveimg():
     """SAVEIMG-S1: browser save-image -> IMG region -> gallery.
     Three boots:
@@ -17531,6 +17767,8 @@ if __name__ == "__main__":
         sys.exit(main_js4())
     if len(sys.argv) > 1 and sys.argv[1] == "jsnet":
         sys.exit(main_jsnet())
+    if len(sys.argv) > 1 and sys.argv[1] == "ws":
+        sys.exit(main_ws())
     if len(sys.argv) > 1 and sys.argv[1] == "power":
         sys.exit(main_power())
     if len(sys.argv) > 1 and sys.argv[1] == "mail":

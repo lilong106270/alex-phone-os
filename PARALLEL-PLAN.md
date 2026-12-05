@@ -963,3 +963,29 @@
   算、range/or 链不支持、未知特性全判假、MQ 内
   em/rem 按 16px 与页面根字号两套基准并存（规范
   口径）。细节见 CHECKPOINT.md CSS-S8 节。
+
+- **CSS-S9 网格布局（2026-12-05 收官，display:grid
+  子集）**：沿 CSS-S7 三件套（影子量测扫描＋脱流帧
+  ＋关闭解算）实现 grid 引擎：模板双轴 px/%/fr/
+  auto/repeat 五形＋minmax 两端归约、gap 双轴、放
+  置四阶段（双轴显式→列锁定→行锁定→行优先自动
+  流）、列解算 固定→%→auto→fr 分余量（min-content
+  下限）、行高＝模板/内容最高、justify/align-items
+  四值。css9 模式六腿：受控四腿几何与手算逐值全
+  等（fr 等分 300×3、repeat＋gap 轨道 100/220/100/
+  220、跨列 span 410＋自动流换行、行跨拉伸 130、
+  %＋fr 200/500/100＋居中对齐、auto 列 152/76、
+  fr 行 210、minmax 轨道 254/346）；OpenBSD 零回
+  归（rules=48 维持）；go.dev 探针如实记未命中
+  （其样式表宿主核实含 13 处 display:grid，客机三
+  度未载完该页）。**51 模式 46 PASS＋5 环境单列**
+  （https/search/ime/table/css8 全为真页出口窗逐
+  个复核定性，table/css8 受控腿复跑全过、css8 同
+  日单跑全 PASS）。链中两度 VM 换代打断、replay
+  自补工具链后续跑。门禁不变；字库未动；UI 构建
+  39,358,480 B／MD5 6f09ae2f…。**无新包**（商店仍
+  23 包）。残余：auto-flow 只有 row、跨行/跨列项
+  不撑轨道、justify/align-content 不解算、具名线
+  与 grid-area 不支持、% gap 不解算。**布局三件
+  套＋表格＋grid 至此齐全。**细节见 CHECKPOINT.md
+  CSS-S9 节。

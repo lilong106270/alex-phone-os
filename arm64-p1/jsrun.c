@@ -2313,6 +2313,475 @@ static void js_net_reset_reqs(void)
     }
 }
 
+/* ---------- WS-S1: WebSocket ----------
+ * A long-lived socket is a record in the table below,
+ * exactly like a fetch request, except it never
+ * "settles": ui.c's WS engine takes connect requests
+ * (js_ws_take_connect), queued sends (js_ws_take_send /
+ * js_ws_send_done) and close requests (js_ws_take_close),
+ * and reports lifecycle back with js_ws_event, which
+ * dispatches on the JS stack in a burst like a timer.
+ *
+ * Subset, stated: new WebSocket(url) for ws:// and
+ * wss:// (relative refs resolve against the page URL
+ * with the scheme mapped http->ws / https->wss);
+ * readyState / url / protocol (always "") properties;
+ * send(string) - any value is stringified, sends while
+ * CONNECTING throw, sends after close begins are
+ * dropped silently; close([code]) - code defaults to
+ * 1000; onopen / onmessage / onerror / onclose handler
+ * properties plus addEventListener for the same four
+ * types (property handler runs first, then listeners
+ * in registration order). Message events carry {data}
+ * where data is the text payload; a BINARY frame is
+ * delivered as a base64 string (stated deviation: no
+ * Blob / ArrayBuffer in this engine). Close events
+ * carry {code}: the peer's code when a close frame was
+ * exchanged, 1006 when the transport dropped or the
+ * handshake failed. Caps are stated, not silent: at
+ * most JS_WS_MAXCONN sockets per page, at most
+ * JS_WS_MAXSEND queued sends per socket (a send past
+ * the cap is dropped and marked), one message at most
+ * 64 KiB (enforced engine-side, close 1009). Absent,
+ * not faked: no extensions, no subprotocol negotiation
+ * (a protocols argument is ignored), no bufferedAmount,
+ * no removeEventListener. */
+extern int js_host_ws_url(const char *ref, char *out,
+                          int cap);
+extern void js_host_ws_reset(void);
+
+#define JS_WS_MAXCONN 2
+#define JS_WS_URL_MAX 512
+#define JS_WS_MAXSEND 4
+#define JS_WS_MAXLST 4
+
+struct js_ws_desc {
+    int id;
+    const char *url;
+    int code; /* js_ws_take_close: the close code */
+};
+
+struct js_ws_send {
+    char *data;
+    int len;
+};
+struct js_ws_lst {
+    char type[10];
+    JSValue fn;
+};
+struct js_ws_conn {
+    int used;
+    int id;
+    int state; /* 0 connecting, 1 open, 2 closing,
+                  3 closed */
+    int taken; /* the engine took the connect request */
+    int want_close;
+    int close_code;
+    int close_taken;
+    char url[JS_WS_URL_MAX];
+    JSValue self;
+    int has_self;
+    struct js_ws_lst lst[JS_WS_MAXLST];
+    int nlst;
+    struct js_ws_send sq[JS_WS_MAXSEND];
+    int sq_head, sq_count;
+};
+static struct js_ws_conn g_ws_conns[JS_WS_MAXCONN];
+static int g_ws_seq = 1;
+static JSClassID g_ws_class_id;
+
+static int js_ws_alloc(void)
+{
+    int i;
+    for (i = 0; i < JS_WS_MAXCONN; i++)
+        if (!g_ws_conns[i].used)
+            return i;
+    return -1;
+}
+static int js_ws_idx(JSContext *ctx, JSValueConst this_val)
+{
+    void *op;
+    (void)ctx;
+    op = JS_GetOpaque(this_val, g_ws_class_id);
+    if (!op)
+        return -1;
+    return (int)(uintptr_t)op - 1;
+}
+static struct js_ws_conn *js_ws_by_id(int id)
+{
+    int i;
+    for (i = 0; i < JS_WS_MAXCONN; i++)
+        if (g_ws_conns[i].used && g_ws_conns[i].id == id)
+            return &g_ws_conns[i];
+    return 0;
+}
+
+static JSValue js_ws_ctor(JSContext *ctx,
+                          JSValueConst this_val, int argc,
+                          JSValueConst *argv)
+{
+    JSValue o;
+    const char *u;
+    char resolved[JS_WS_URL_MAX];
+    int i;
+    (void)this_val;
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx,
+                                 "WebSocket: url required");
+    u = JS_ToCString(ctx, argv[0]);
+    if (!u || js_host_ws_url(u, resolved,
+                              (int)sizeof resolved) != 0) {
+        if (u)
+            JS_FreeCString(ctx, u);
+        return JS_ThrowTypeError(ctx,
+                                 "WebSocket: bad url");
+    }
+    JS_FreeCString(ctx, u);
+    i = js_ws_alloc();
+    if (i < 0)
+        return JS_ThrowTypeError(
+            ctx, "WebSocket: too many sockets");
+    o = JS_NewObjectClass(ctx, g_ws_class_id);
+    if (JS_IsException(o))
+        return o;
+    {
+        struct js_ws_conn *w = &g_ws_conns[i];
+        char mbuf[JS_WS_URL_MAX + 32];
+        memset(w, 0, sizeof *w);
+        w->used = 1;
+        w->id = g_ws_seq++;
+        w->state = 0;
+        js_scopy(w->url, resolved, JS_WS_URL_MAX);
+        w->self = JS_DupValue(ctx, o);
+        w->has_self = 1;
+        JS_SetOpaque(o, (void *)(uintptr_t)(i + 1));
+        snprintf(mbuf, sizeof mbuf, "ws url=%s", w->url);
+        js_host_marker(mbuf);
+    }
+    JS_SetPropertyStr(ctx, o, "readyState",
+                      JS_NewInt32(ctx, 0));
+    JS_SetPropertyStr(ctx, o, "url",
+                      JS_NewString(ctx, resolved));
+    JS_SetPropertyStr(ctx, o, "protocol",
+                      JS_NewString(ctx, ""));
+    return o;
+}
+
+static JSValue js_ws_send(JSContext *ctx,
+                          JSValueConst this_val, int argc,
+                          JSValueConst *argv)
+{
+    int i = js_ws_idx(ctx, this_val);
+    struct js_ws_conn *w;
+    const char *s;
+    if (i < 0 || argc < 1)
+        return JS_UNDEFINED;
+    w = &g_ws_conns[i];
+    if (w->state == 0)
+        return JS_ThrowTypeError(
+            ctx, "WebSocket: send while CONNECTING");
+    if (w->state != 1)
+        return JS_UNDEFINED; /* closing/closed: dropped */
+    if (w->sq_count >= JS_WS_MAXSEND) {
+        js_host_marker("ws send dropped (queue full)");
+        return JS_UNDEFINED;
+    }
+    s = JS_ToCString(ctx, argv[0]);
+    if (!s)
+        return JS_UNDEFINED;
+    {
+        int n = 0, tail;
+        char *buf;
+        while (s[n])
+            n++;
+        buf = (char *)malloc((size_t)n + 1);
+        if (!buf) {
+            JS_FreeCString(ctx, s);
+            return JS_UNDEFINED;
+        }
+        memcpy(buf, s, (size_t)n + 1);
+        JS_FreeCString(ctx, s);
+        tail = (w->sq_head + w->sq_count) % JS_WS_MAXSEND;
+        w->sq[tail].data = buf;
+        w->sq[tail].len = n;
+        w->sq_count++;
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_ws_close(JSContext *ctx,
+                           JSValueConst this_val, int argc,
+                           JSValueConst *argv)
+{
+    int i = js_ws_idx(ctx, this_val);
+    struct js_ws_conn *w;
+    int code = 1000;
+    if (i < 0)
+        return JS_UNDEFINED;
+    w = &g_ws_conns[i];
+    if (argc >= 1 && JS_IsNumber(argv[0])) {
+        int32_t v = 0;
+        JS_ToInt32(ctx, &v, argv[0]);
+        if (v == 1000 || (v >= 3000 && v <= 4999))
+            code = (int)v;
+    }
+    if (w->state == 0 || w->state == 1) {
+        w->state = 2;
+        w->want_close = 1;
+        w->close_code = code;
+        JS_SetPropertyStr(ctx, w->self, "readyState",
+                          JS_NewInt32(ctx, 2));
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_ws_addlst(JSContext *ctx,
+                            JSValueConst this_val, int argc,
+                            JSValueConst *argv)
+{
+    int i = js_ws_idx(ctx, this_val);
+    struct js_ws_conn *w;
+    const char *t;
+    if (i < 0 || argc < 2 ||
+        !JS_IsFunction(ctx, argv[1]))
+        return JS_UNDEFINED;
+    w = &g_ws_conns[i];
+    if (w->nlst >= JS_WS_MAXLST)
+        return JS_UNDEFINED;
+    t = JS_ToCString(ctx, argv[0]);
+    if (!t)
+        return JS_UNDEFINED;
+    if (strcmp(t, "open") != 0 && strcmp(t, "message") != 0 &&
+        strcmp(t, "error") != 0 && strcmp(t, "close") != 0) {
+        JS_FreeCString(ctx, t);
+        return JS_UNDEFINED;
+    }
+    js_scopy(w->lst[w->nlst].type, t,
+             (int)sizeof w->lst[w->nlst].type);
+    JS_FreeCString(ctx, t);
+    w->lst[w->nlst].fn = JS_DupValue(ctx, argv[1]);
+    w->nlst++;
+    return JS_UNDEFINED;
+}
+
+static const JSCFunctionListEntry js_ws_proto_funcs[] = {
+    JS_CFUNC_DEF("send", 1, js_ws_send),
+    JS_CFUNC_DEF("close", 1, js_ws_close),
+    JS_CFUNC_DEF("addEventListener", 2, js_ws_addlst),
+};
+
+static void js_ws_install_class(JSContext *ctx)
+{
+    JSClassDef def;
+    JSValue proto;
+    JS_NewClassID(&g_ws_class_id);
+    memset(&def, 0, sizeof def);
+    def.class_name = "PhoneWebSocket";
+    JS_NewClass(g_rt, g_ws_class_id, &def);
+    proto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(
+        ctx, proto, js_ws_proto_funcs,
+        (int)(sizeof js_ws_proto_funcs /
+              sizeof js_ws_proto_funcs[0]));
+    JS_SetClassProto(ctx, g_ws_class_id, proto);
+}
+
+/* ----- engine bridge (called from ui.c) ----- */
+/* hand the oldest unclaimed connect request to the
+   engine; the record stays put until the close event
+   or page teardown */
+int js_ws_take_connect(struct js_ws_desc *d)
+{
+    int i;
+    for (i = 0; i < JS_WS_MAXCONN; i++) {
+        struct js_ws_conn *w = &g_ws_conns[i];
+        if (w->used && w->state != 3 && !w->taken) {
+            w->taken = 1;
+            d->id = w->id;
+            d->url = w->url;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* peek the oldest queued send of one socket (the bytes
+   belong to the record; the engine copies them out and
+   then calls js_ws_send_done) */
+int js_ws_take_send(int id, const unsigned char **ptr,
+                    int *len)
+{
+    struct js_ws_conn *w = js_ws_by_id(id);
+    if (!w || w->sq_count == 0)
+        return 0;
+    *ptr = (const unsigned char *)w->sq[w->sq_head].data;
+    *len = w->sq[w->sq_head].len;
+    return 1;
+}
+void js_ws_send_done(int id)
+{
+    struct js_ws_conn *w = js_ws_by_id(id);
+    if (!w || w->sq_count == 0)
+        return;
+    free(w->sq[w->sq_head].data);
+    w->sq[w->sq_head].data = 0;
+    w->sq[w->sq_head].len = 0;
+    w->sq_head = (w->sq_head + 1) % JS_WS_MAXSEND;
+    w->sq_count--;
+}
+
+/* a script-requested close the engine has not acted on
+   yet (reported once) */
+int js_ws_take_close(struct js_ws_desc *d)
+{
+    int i;
+    for (i = 0; i < JS_WS_MAXCONN; i++) {
+        struct js_ws_conn *w = &g_ws_conns[i];
+        if (w->used && w->want_close && !w->close_taken) {
+            w->close_taken = 1;
+            d->id = w->id;
+            d->code = w->close_code;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+struct js_ws_job {
+    int idx;
+    int ev; /* 0 open, 1 message, 2 error, 3 close */
+    int code;
+    char *data;
+    int dlen;
+};
+static void js_ws_dispatch(void *arg)
+{
+    struct js_ws_job *j = (struct js_ws_job *)arg;
+    struct js_ws_conn *w = &g_ws_conns[j->idx];
+    JSValue self, ev, h;
+    const char *type;
+    int k;
+    g_js_interrupted = 0;
+    g_js_deadline = js_host_millis() + JS_TIMER_BUDGET_MS;
+    if (j->ev == 0) {
+        w->state = 1;
+        type = "open";
+    } else if (j->ev == 1) {
+        type = "message";
+    } else if (j->ev == 2) {
+        type = "error";
+    } else {
+        w->state = 3;
+        type = "close";
+    }
+    self = w->self;
+    JS_SetPropertyStr(g_ctx, self, "readyState",
+                      JS_NewInt32(g_ctx, w->state));
+    ev = JS_NewObject(g_ctx);
+    JS_SetPropertyStr(g_ctx, ev, "type",
+                      JS_NewString(g_ctx, type));
+    if (j->ev == 1)
+        JS_SetPropertyStr(
+            g_ctx, ev, "data",
+            JS_NewStringLen(g_ctx, j->data ? j->data : "",
+                            (size_t)j->dlen));
+    if (j->ev == 3)
+        JS_SetPropertyStr(g_ctx, ev, "code",
+                          JS_NewInt32(g_ctx, j->code));
+    {
+        char prop[16];
+        int n = 0;
+        prop[n++] = 'o';
+        prop[n++] = 'n';
+        while (*type && n < 15)
+            prop[n++] = *type++;
+        prop[n] = 0;
+        h = JS_GetPropertyStr(g_ctx, self, prop);
+        if (JS_IsFunction(g_ctx, h)) {
+            JSValue v = JS_Call(g_ctx, h, self, 1, &ev);
+            if (JS_IsException(v))
+                js_report_exception(g_ctx);
+            JS_FreeValue(g_ctx, v);
+        }
+        JS_FreeValue(g_ctx, h);
+    }
+    for (k = 0; k < w->nlst; k++) {
+        JSValue v;
+        if (strcmp(w->lst[k].type,
+                   j->ev == 0   ? "open"
+                   : j->ev == 1 ? "message"
+                   : j->ev == 2 ? "error"
+                                : "close") != 0)
+            continue;
+        v = JS_Call(g_ctx, w->lst[k].fn, self, 1, &ev);
+        if (JS_IsException(v))
+            js_report_exception(g_ctx);
+        JS_FreeValue(g_ctx, v);
+    }
+    JS_FreeValue(g_ctx, ev);
+    g_js_deadline = 0;
+    js_drain_jobs();
+    js_host_after_burst();
+}
+
+/* the ui.c engine reports a socket event: open, a
+   complete message (text, or base64 for a binary frame
+   - the engine encodes), an error, or the final close
+   with its code. The payload is copied before any JS
+   runs (the caller's buffer is the network stream). */
+void js_ws_event(int id, int ev, const char *data,
+                 int dlen, int code)
+{
+    int i;
+    struct js_ws_job job;
+    if (!g_ctx)
+        return;
+    for (i = 0; i < JS_WS_MAXCONN; i++)
+        if (g_ws_conns[i].used && g_ws_conns[i].id == id &&
+            g_ws_conns[i].state != 3)
+            break;
+    if (i >= JS_WS_MAXCONN)
+        return;
+    job.idx = i;
+    job.ev = ev;
+    job.code = code;
+    job.data = 0;
+    job.dlen = 0;
+    if (ev == 1 && data && dlen > 0) {
+        job.data = (char *)malloc((size_t)dlen + 1);
+        if (job.data) {
+            memcpy(job.data, data, (size_t)dlen);
+            job.data[dlen] = 0;
+            job.dlen = dlen;
+        }
+    }
+    js_invoke((void *)js_ws_dispatch, &job,
+              (void *)(g_js_stack + (1 << 20)));
+    if (job.data)
+        free(job.data);
+}
+
+static void js_ws_reset_conns(void)
+{
+    int i, k;
+    for (i = 0; i < JS_WS_MAXCONN; i++) {
+        struct js_ws_conn *w = &g_ws_conns[i];
+        if (!w->used)
+            continue;
+        while (w->sq_count > 0) {
+            free(w->sq[w->sq_head].data);
+            w->sq_head =
+                (w->sq_head + 1) % JS_WS_MAXSEND;
+            w->sq_count--;
+        }
+        for (k = 0; k < w->nlst; k++)
+            JS_FreeValue(g_ctx, w->lst[k].fn);
+        if (w->has_self)
+            JS_FreeValue(g_ctx, w->self);
+        memset(w, 0, sizeof *w);
+    }
+}
+
 /* ---------- location / document ---------- */
 static JSValue js_loc_get(JSContext *ctx, JSValueConst this_val)
 {
@@ -2533,6 +3002,23 @@ static void js_install_globals(JSContext *ctx)
                                        "XMLHttpRequest", 0,
                                        JS_CFUNC_constructor,
                                        0));
+    /* WS-S1: WebSocket (subset stated at the WS
+       section above); the readyState constants ride
+       on the constructor, as in browsers */
+    {
+        JSValue ctor = JS_NewCFunction2(
+            ctx, js_ws_ctor, "WebSocket", 1,
+            JS_CFUNC_constructor, 0);
+        JS_SetPropertyStr(ctx, ctor, "CONNECTING",
+                          JS_NewInt32(ctx, 0));
+        JS_SetPropertyStr(ctx, ctor, "OPEN",
+                          JS_NewInt32(ctx, 1));
+        JS_SetPropertyStr(ctx, ctor, "CLOSING",
+                          JS_NewInt32(ctx, 2));
+        JS_SetPropertyStr(ctx, ctor, "CLOSED",
+                          JS_NewInt32(ctx, 3));
+        JS_SetPropertyStr(ctx, glob, "WebSocket", ctor);
+    }
     JS_FreeValue(ctx, glob);
 }
 
@@ -2544,8 +3030,11 @@ void js_end_page(void)
        delivery may land in a dying page), then release
        the request records while the context still lives */
     js_host_net_reset();
-    if (g_ctx)
+    js_host_ws_reset();
+    if (g_ctx) {
         js_net_reset_reqs();
+        js_ws_reset_conns();
+    }
     if (g_ctx) {
         for (i = 0; i < g_nlisteners; i++)
             JS_FreeValue(g_ctx, g_listeners[i].fn);
@@ -2613,6 +3102,7 @@ void js_begin_page(const char *url, const char *title)
     js_install_globals(g_ctx);
     js_dom_install_classes(g_ctx);
     js_net_install_classes(g_ctx);
+    js_ws_install_class(g_ctx);
     snprintf(mbuf, sizeof(mbuf), "begin url=%s", g_js_url);
     js_host_marker(mbuf);
 }
