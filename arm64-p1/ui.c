@@ -16724,11 +16724,18 @@ static char g_web_savemsg[80]; /* save outcome line for the
    keeps the parse-time snapshot, exactly like the rest of
    the dump. Submission walks the form's fields in document
    order and url-encodes them (application/x-www-form-
-   urlencoded). Honest scope: <select> renders read-only
-   with its first option (its value still submits, as a
-   browser's default selection would); no file upload, no
-   script validation, Enter in a field only ends the edit -
-   submission is by the submit control. */
+   urlencoded). FORMS-S2: <select> is interactive - a tap
+   opens a dropdown panel over the page (up to
+   WEB_DD_VIS rows, drag-scrolls when longer), picking a
+   row sets the selection (value/text mirror the chosen
+   option) and fires the JS change event; radio inputs
+   are their own type with same-name group exclusivity;
+   disabled controls neither focus nor submit, readonly
+   text controls focus but take no input. Still honest
+   scope: no multiple-select (a multiple select behaves
+   as single), no file upload, no script validation,
+   Enter in a field only ends the edit - submission is
+   by the submit control. */
 #define WEB_MAXFORMS 4
 #define WEB_MAXFIELDS 24
 #define WEB_FNAME_MAX 48
@@ -16742,6 +16749,17 @@ static char g_web_savemsg[80]; /* save outcome line for the
 #define FT_CHECK 4
 #define FT_AREA 5
 #define FT_SELECT 6
+#define FT_RADIO 7 /* FORMS-S2: group-exclusive radio */
+/* FORMS-S2: the option pool behind every select field.
+   Options beyond the pool are dropped at parse time (the
+   select still works with the ones that fit - the cap is
+   stated, like every other cap in this engine) */
+#define WEB_MAXOPTS 96
+struct web_opt {
+    char value[WEB_FVAL_MAX]; /* value attr, or the text */
+    char text[WEB_FLABEL_MAX];
+    int dis;                  /* disabled option */
+};
 struct web_form {
     char action[WEB_URL_MAX]; /* resolved at parse time */
     int method;               /* 0 GET, 1 POST */
@@ -16757,9 +16775,21 @@ struct web_field {
                                    checkbox: the text node
                                    right after the control */
     char ph[WEB_FLABEL_MAX];    /* placeholder text */
-    char disp[WEB_FLABEL_MAX];  /* select: first option's
-                                   visible text */
+    char disp[WEB_FLABEL_MAX];  /* select: the selected
+                                   option's visible text */
     int checked;                /* checkbox initial/current */
+    int dis;                    /* FORMS-S2: disabled -
+                                   no focus, no submit */
+    int ro;                     /* FORMS-S2: readonly -
+                                   focuses, takes no input */
+    int opt0;                   /* FORMS-S2 select: first
+                                   option in web_opts */
+    int nopt;                   /* FORMS-S2 select: option
+                                   count */
+    int selidx;                 /* FORMS-S2 select: the
+                                   selected option's index
+                                   within the field, -1 =
+                                   no selection */
     int line;                   /* widget line index, -1 =
                                    no line (hidden) */
     int node;                   /* JS-S2: dom_nodes index
@@ -16771,6 +16801,21 @@ static struct web_form web_forms[WEB_MAXFORMS];
 static int g_web_nforms;
 static struct web_field web_fields[WEB_MAXFIELDS];
 static int g_web_nfields;
+static struct web_opt web_opts[WEB_MAXOPTS];
+static int g_web_optpool; /* options consumed, pool-wide */
+/* FORMS-S2: the open select dropdown (-1 = closed). The
+   panel geometry is recomputed by every draw_browser and
+   read back by web_hit; drags scroll the list (seloff)
+   instead of the page while it is open */
+static int g_web_selopen = -1;
+static int g_web_seloff;      /* first visible option */
+static int g_web_dd_y0, g_web_dd_y1; /* panel, screen px */
+static int g_web_dd_anchor;   /* field line's screen y in
+                                 the last frame, -1 = the
+                                 field is off-screen */
+static int g_web_dd_dragacc;  /* list-scroll accumulator */
+#define WEB_DD_VIS 8          /* option rows on the panel */
+#define WEB_DD_ROWH 72        /* one option row, px */
 /* JS-S2: the dom_nodes index of the element the parser is
    currently registering a control or picture for (set by
    the DOM hooks in web_parse, consumed by web_field_add
@@ -16813,6 +16858,9 @@ extern int js_take_nav(char *out, int cap);
 /* JS-S2: dispatch a tap as a DOM click event (bubbling)
    on a retained-tree node */
 extern void js_dom_click(int node);
+/* FORMS-S2: dispatch a user-driven value change as a DOM
+   change event (bubbling) on a retained-tree node */
+extern void js_dom_change(int node);
 /* JS-S3: the script-network bridge - ui.c's engine
    takes queued requests and delivers outcomes (the
    descriptor mirrors the one in jsrun.c) */
@@ -18416,30 +18464,51 @@ static int web_split_response(int total, char *loc, int loccap)
         i++;
     }
     blen = total - hoff;
-    for (i = 0; i + 15 < hoff; i++) {
-        if (net_httpbuf[i] == 'C' &&
-            net_httpbuf[i + 1] == 'o' &&
-            net_httpbuf[i + 2] == 'n' &&
-            net_httpbuf[i + 3] == 't' &&
-            net_httpbuf[i + 4] == 'e' &&
-            net_httpbuf[i + 5] == 'n' &&
-            net_httpbuf[i + 6] == 't' &&
-            net_httpbuf[i + 7] == '-' &&
-            net_httpbuf[i + 8] == 'L') {
-            int j = i + 9, cl = 0;
-            while (j < hoff && net_httpbuf[j] != ':')
-                j++;
-            j++;
-            while (j < hoff && net_httpbuf[j] == ' ')
-                j++;
-            while (j < hoff && net_httpbuf[j] >= '0' &&
-                   net_httpbuf[j] <= '9') {
-                cl = cl * 10 + (net_httpbuf[j] - '0');
-                j++;
+    /* HTTP-S1: Content-Length, matched per header line -
+       line-anchored and case-insensitive (web_ci_word),
+       the same discipline as the Location and Set-Cookie
+       walks below. The previous byte scan was
+       case-sensitive and matched anywhere in the head, so
+       on an ATS-shaped response (all-lowercase header
+       names plus an access-control-expose-headers line
+       whose value names "Content-Length") it missed the
+       real lowercase line, matched the token inside the
+       expose-headers value, found no ':' after it inside
+       the head, parsed cl=0 and clamped the body to 0
+       (the upload.wikimedia.org badge failure recorded in
+       TLS-S4). Only the clamp itself is unchanged: a
+       well-formed value still bounds the body exactly as
+       before. */
+    {
+        int p = 0;
+        while (p + 1 < hoff &&
+               !(net_httpbuf[p] == '\r' && net_httpbuf[p + 1] == '\n'))
+            p++;
+        p += 2;
+        while (p < hoff) {
+            int ls = p;
+            while (p + 1 < hoff &&
+                   !(net_httpbuf[p] == '\r' &&
+                     net_httpbuf[p + 1] == '\n'))
+                p++;
+            if (p == ls)
+                break;
+            if (p - ls > 15 &&
+                web_ci_word(net_httpbuf + ls,
+                            "content-length:", 15)) {
+                int j = ls + 15, cl = 0;
+                while (j < p && net_httpbuf[j] == ' ')
+                    j++;
+                while (j < p && net_httpbuf[j] >= '0' &&
+                       net_httpbuf[j] <= '9') {
+                    cl = cl * 10 + (net_httpbuf[j] - '0');
+                    j++;
+                }
+                if (cl >= 0 && cl < blen)
+                    blen = cl;
+                break;
             }
-            if (cl >= 0 && cl < blen)
-                blen = cl;
-            break;
+            p += 2;
         }
     }
     /* Location header, for the guest-side redirect walk */
@@ -18617,59 +18686,94 @@ static long long tls_now_epoch(void *ctx)
     return (long long)unix_now();
 }
 
-/* --- TLS transport over the NET-S1 TCP client --- */
+/* --- TLS transport over the NET-S1 TCP client ---
+   TLS-S4: all per-session transport state lives in a
+   tls_xport object - the stage buffer (the TC slot's
+   receive buffer while the session runs), the record
+   layer's raw/app buffers, the tls_conn itself and the
+   consumed-prefix offset. tls.h never had globals (its
+   whole protocol state was always in tls_conn); the
+   serial walk below owns one xport (tls_serial) and the
+   TLS-S4 pool owns four more, so no TLS session state
+   sits in loose globals any more. g_tls_err /
+   g_web_tls_ver further down are result reporting for
+   the serial walk, not session state. */
 #define TLS_STAGE_CAP 49152
-static u8 tls_stage[TLS_STAGE_CAP] __attribute__((aligned(16)));
-static u8 tls_rawbuf[18432] __attribute__((aligned(16)));
-static u8 tls_appbuf[16640] __attribute__((aligned(16)));
-static tls_conn g_tls_conn;
-static int g_tls_rx_off; /* consumed prefix of tls_stage */
-static int g_tls_err;    /* TLS_E_* of the last https fetch */
+struct tls_xport {
+    int tcpi;   /* TC slot whose rx buffer is stage */
+    int rx_off; /* consumed prefix of stage */
+    int block;  /* 1: reads wait via net_until (serial
+                   walk, handshake); 0: reads poll only
+                   (TLS-S4 read phase) */
+    u8 stage[TLS_STAGE_CAP] __attribute__((aligned(16)));
+    u8 raw[18432] __attribute__((aligned(16)));
+    u8 app[16640] __attribute__((aligned(16)));
+    tls_conn conn;
+};
+static struct tls_xport tls_serial;
+static int g_tls_err;    /* TLS_E_* of the last serial
+                            https fetch */
 static int g_web_tls_ver; /* TLS-S3: negotiated version of
-                             the last https fetch (12 / 13),
-                             shown in the browser status strip */
+                             the last serial https fetch
+                             (12 / 13), shown in the browser
+                             status strip */
 
+static struct tls_xport *g_tls_xcur;
 static int pred_tls_avail(void)
 {
-    return TC[g_tcp_cur].rx_len > g_tls_rx_off || TC[g_tcp_cur].fin || TC[g_tcp_cur].rst;
+    struct tls_xport *x = g_tls_xcur;
+    return TC[x->tcpi].rx_len > x->rx_off ||
+           TC[x->tcpi].fin || TC[x->tcpi].rst;
 }
 
 static int tls_io_read(void *io, u8 *buf, int cap)
 {
-    int avail, n, i;
-    (void)io;
-    if (g_tls_rx_off >= TC[g_tcp_cur].rx_len) {
-        if (TC[g_tcp_cur].fin || TC[g_tcp_cur].rst)
+    struct tls_xport *x = (struct tls_xport *)io;
+    struct tcp_conn *c = &TC[x->tcpi];
+    int avail, n, i, save;
+    if (x->rx_off >= c->rx_len) {
+        if (c->fin || c->rst)
             return -1;
+        if (!x->block)
+            return 0;
+        save = g_tcp_cur;
+        g_tcp_cur = x->tcpi;
+        g_tls_xcur = x;
         net_until(pred_tls_avail, 100);
+        g_tcp_cur = save;
     }
-    avail = TC[g_tcp_cur].rx_len - g_tls_rx_off;
+    avail = c->rx_len - x->rx_off;
     if (avail <= 0)
-        return (TC[g_tcp_cur].fin || TC[g_tcp_cur].rst) ? -1 : 0;
+        return (c->fin || c->rst) ? -1 : 0;
     n = avail < cap ? avail : cap;
     for (i = 0; i < n; i++)
-        buf[i] = tls_stage[g_tls_rx_off + i];
-    g_tls_rx_off += n;
-    if (g_tls_rx_off >= TC[g_tcp_cur].rx_len) {
-        g_tls_rx_off = 0;
-        TC[g_tcp_cur].rx_len = 0;
+        buf[i] = x->stage[x->rx_off + i];
+    x->rx_off += n;
+    if (x->rx_off >= c->rx_len) {
+        x->rx_off = 0;
+        c->rx_len = 0;
     }
     return n;
 }
 
 static int tls_io_write(void *io, const u8 *buf, int len)
 {
-    (void)io;
+    struct tls_xport *x = (struct tls_xport *)io;
+    int save = g_tcp_cur, r = 0;
+    g_tcp_cur = x->tcpi;
     /* tcp_send_data's segment buffer caps one call at
        ~1.4 KB; chunk larger writes (records up to 16 KB) */
     while (len > 0) {
         int take = len > 1200 ? 1200 : len;
-        if (tcp_send_data(buf, take) != 0)
-            return -1;
+        if (tcp_send_data(buf, take) != 0) {
+            r = -1;
+            break;
+        }
         buf += take;
         len -= take;
     }
-    return 0;
+    g_tcp_cur = save;
+    return r;
 }
 
 static const char *tls_err_name(int e)
@@ -18734,10 +18838,12 @@ static int tls_https_get(const char *url, char *loc, int loccap)
     else
         web_scopy(path, "/", WEB_URL_MAX);
 
-    TC[g_tcp_cur].rx = tls_stage;
+    TC[g_tcp_cur].rx = tls_serial.stage;
     TC[g_tcp_cur].rx_cap = TLS_STAGE_CAP;
     TC[g_tcp_cur].rx_len = 0;
-    g_tls_rx_off = 0;
+    tls_serial.tcpi = g_tcp_cur;
+    tls_serial.rx_off = 0;
+    tls_serial.block = 1;
     if (tcp_connect(NET_WEB_IP, (u16)NET_WEB_PORT) != 0) {
         g_tls_err = TLS_E_IO;
         u_puts("UI WEB tls err=io\n");
@@ -18796,17 +18902,17 @@ static int tls_https_get(const char *url, char *loc, int loccap)
         return -2;
     }
     /* the proxy's CONNECT reply head; bytes past it are
-       already TLS stream (g_tls_rx_off keeps them) */
+       already TLS stream (tls_serial.rx_off keeps them) */
     {
         u64 dl = net_deadline(15000);
         int hend = -1;
         while (rd_cntpct() < dl) {
             net_pump();
             for (i = 0; i + 3 < TC[g_tcp_cur].rx_len; i++) {
-                if (tls_stage[i] == '\r' &&
-                    tls_stage[i + 1] == '\n' &&
-                    tls_stage[i + 2] == '\r' &&
-                    tls_stage[i + 3] == '\n') {
+                if (tls_serial.stage[i] == '\r' &&
+                    tls_serial.stage[i + 1] == '\n' &&
+                    tls_serial.stage[i + 2] == '\r' &&
+                    tls_serial.stage[i + 3] == '\n') {
                     hend = i + 4;
                     break;
                 }
@@ -18817,17 +18923,18 @@ static int tls_https_get(const char *url, char *loc, int loccap)
                 break;
         }
         if (hend < 0 || TC[g_tcp_cur].rx_len < 12 ||
-            !(tls_stage[9] == '2' && tls_stage[10] == '0' &&
-              tls_stage[11] == '0')) {
+            !(tls_serial.stage[9] == '2' &&
+              tls_serial.stage[10] == '0' &&
+              tls_serial.stage[11] == '0')) {
             tcp_close();
             g_tls_err = TLS_E_IO;
             u_puts("UI WEB tls err=io (CONNECT refused)\n");
             return -2;
         }
-        g_tls_rx_off = hend;
+        tls_serial.rx_off = hend;
     }
 
-    cfg.io = 0;
+    cfg.io = &tls_serial;
     cfg.write_all = tls_io_write;
     cfg.read_some = tls_io_read;
     cfg.rng_ctx = 0;
@@ -18850,11 +18957,12 @@ static int tls_https_get(const char *url, char *loc, int loccap)
     cfg.force_group = 0; /* TLS-S3: offer both key shares
                             (X25519 + secp256r1); the host
                             test knob stays host-side */
-    tls_init_conn(&g_tls_conn, &cfg);
-    tls_set_buffers(&g_tls_conn, tls_rawbuf,
-                    (int)sizeof(tls_rawbuf), tls_appbuf,
-                    (int)sizeof(tls_appbuf));
-    st = tls_handshake(&g_tls_conn);
+    tls_init_conn(&tls_serial.conn, &cfg);
+    tls_set_buffers(&tls_serial.conn, tls_serial.raw,
+                    (int)sizeof(tls_serial.raw),
+                    tls_serial.app,
+                    (int)sizeof(tls_serial.app));
+    st = tls_handshake(&tls_serial.conn);
     if (st != TLS_OK) {
         g_tls_err = st;
         u_puts("UI WEB tls err=");
@@ -18864,20 +18972,20 @@ static int tls_https_get(const char *url, char *loc, int loccap)
         return -2;
     }
     u_puts("UI WEB tls ok suite=");
-    u_hex((u64)g_tls_conn.suite);
+    u_hex((u64)tls_serial.conn.suite);
     /* TLS-S2: name the anchor set that verified the chain -
        test = the TLS-S1 test root, pub<N> = public bundle
        index N (tls_roots_pub.h) */
-    if (g_tls_conn.anchor == -1) {
+    if (tls_serial.conn.anchor == -1) {
         u_puts(" anchor=test");
-    } else if (g_tls_conn.anchor >= 0) {
+    } else if (tls_serial.conn.anchor >= 0) {
         u_puts(" anchor=pub");
-        u_dec((u64)g_tls_conn.anchor);
+        u_dec((u64)tls_serial.conn.anchor);
     }
     /* TLS-S3: the negotiated version (the suite number
        already implies it, but the marker names it) */
-    g_web_tls_ver = g_tls_conn.ver;
-    u_puts(g_tls_conn.ver == 13 ? " ver=1.3" : " ver=1.2");
+    g_web_tls_ver = tls_serial.conn.ver;
+    u_puts(tls_serial.conn.ver == 13 ? " ver=1.3" : " ver=1.2");
     u_putc('\n');
 
     /* origin-form request inside the tunnel (FORMS-S1:
@@ -18938,7 +19046,7 @@ static int tls_https_get(const char *url, char *loc, int loccap)
             g_tls_err = TLS_E_IO;
             u_puts("UI WEB tls err=io (form body too "
                    "large)\n");
-            tls_close(&g_tls_conn);
+            tls_close(&tls_serial.conn);
             tcp_close();
             return -2;
         }
@@ -18946,16 +19054,16 @@ static int tls_https_get(const char *url, char *loc, int loccap)
             req[n++] = g_fetch_body[k];
     }
     req[n] = 0;
-    if (tls_write_app(&g_tls_conn, (const u8 *)req, n) != TLS_OK) {
+    if (tls_write_app(&tls_serial.conn, (const u8 *)req, n) != TLS_OK) {
         g_tls_err = TLS_E_IO;
         u_puts("UI WEB tls err=io\n");
-        tls_close(&g_tls_conn);
+        tls_close(&tls_serial.conn);
         tcp_close();
         return -2;
     }
     total = 0;
     for (;;) {
-        int rd = tls_read_app(&g_tls_conn, net_httpbuf + total,
+        int rd = tls_read_app(&tls_serial.conn, net_httpbuf + total,
                               NET_HTTP_CAP - total);
         if (rd > 0) {
             total += rd;
@@ -18971,11 +19079,11 @@ static int tls_https_get(const char *url, char *loc, int loccap)
         u_puts("UI WEB tls err=");
         u_puts(tls_err_name(rd));
         u_putc('\n');
-        tls_close(&g_tls_conn);
+        tls_close(&tls_serial.conn);
         tcp_close();
         return -2;
     }
-    tls_close(&g_tls_conn);
+    tls_close(&tls_serial.conn);
     tcp_close();
     return web_split_response(total, loc, loccap);
 }
@@ -18988,6 +19096,507 @@ static int web_fetch_once(const char *url, char *loc, int loccap)
     if (web_starts_ci(url, "https://"))
         return tls_https_get(url, loc, loccap);
     return web_http_once(url, loc, loccap);
+}
+
+/* ================= TLS-S4: concurrent TLS sessions =====
+   TCP-S2 made plain-http subresources parallel but every
+   https fetch still ran through the one serial session
+   (tls_https_get): a page with four https images paid
+   four tunnel + handshake + delayed-response rounds one
+   after another. This engine runs up to TLS_PAR_N
+   independent TLS sessions at once - one per TC slot,
+   aligned with TCP_NCONN - for the page's subresources
+   (images, external stylesheets, external scripts).
+   Each session is a self-contained object (tls_pslot:
+   its own tls_xport + tls_config + response buffer);
+   tls.h itself is untouched (its state was always all
+   in tls_conn).
+
+   Shape, in the TCP-S2 mould: a job walks phases -
+   0 queued, 1 TCP connect to the web proxy (xstart /
+   xsyn on engine timers), 2 CONNECT tunnel (request
+   out, reply head scanned incrementally), 3 handshake +
+   GET + read. The handshake itself runs inside the
+   2 -> 3 transition and is the serial stack's blocking
+   tls_handshake (local handshakes are short; the waits
+   that dominate page loads - the servers' response
+   delays - are all in phase 3, which is cooperative:
+   tls_read_app with poll-only reads, TIMEOUT treated
+   as would-block, the connection's raw/app buffers
+   holding partial records between passes). GET only;
+   redirects are followed by requeueing the job (<= 3
+   hops, the subresource walks' limit). A completed
+   response is copied into net_httpbuf and split by
+   web_split_response exactly like a serial fetch, then
+   the consumer's done callback runs with
+   g_http_body / g_http_len valid.
+
+   Stated caps: TLS_PAR_N sessions; per session a
+   TLS_STAGE_CAP stage, 18432 raw, 16640 app and one
+   NET_HTTP_CAP response buffer (so a subresource body
+   keeps the serial path's size limit); per-attempt
+   deadlines 20 s connect / 15 s tunnel / 30 s total.
+   No session reuse (every job opens a fresh tunnel +
+   handshake, like the serial walk). The inherently
+   serial walks - the main document, form posts, JSF
+   fetch/XHR - keep using tls_https_get on tls_serial. */
+#define TLS_PAR_N 4
+
+struct tls_pslot {
+    struct tls_xport x;
+    tls_config cfg; /* owned copy: tls_init_conn stores
+                       the pointer, so the config must
+                       outlive the handshake (WS-S1) */
+    char name[256]; /* cfg.server_name points here */
+    int busy;
+    int live;       /* handshake completed: a close_notify
+                       is meaningful (and safe) to send */
+    int job;        /* index into the running job array */
+    int resp_len;
+    u8 resp[NET_HTTP_CAP] __attribute__((aligned(16)));
+};
+
+struct tls_pjob {
+    char cur[WEB_URL_MAX];
+    int idx;    /* consumer's own index (image / sheet /
+                   script number) */
+    int hops;
+    int phase;  /* 0 queued, 1 tcp, 2 tunnel, 3 read,
+                   4 finished */
+    int slot;   /* tls_pool index, -1 while queued */
+    int status; /* HTTP status; -1 split/transport,
+                   -2 TLS-class (err says which) */
+    int err;    /* TLS_E_* when status == -2 */
+    int ver;    /* negotiated version (12 / 13) */
+    int suite, anchor;
+    int blen;   /* body bytes of the final response */
+    /* per-attempt state */
+    char host[320];
+    char name[256];
+    int port;
+    char path[WEB_URL_MAX];
+    char req[2048];
+    int req_len;
+    u32 req_seq;
+    u64 t_start, t_tx;
+};
+
+typedef void (*tls_pjob_done_fn)(struct tls_pjob *j);
+
+static struct tls_pslot tls_pool[TLS_PAR_N];
+static tls_pjob_done_fn g_tls_par_done;
+
+/* split a job URL into host / name / port / path (the
+   tls_https_get parse, per job) */
+static void tls_pjob_parse(struct tls_pjob *j)
+{
+    const char *s;
+    int k = 0;
+    web_url_host(j->cur, j->host, (int)sizeof(j->host));
+    while (j->host[k] && j->host[k] != ':' && k < 255) {
+        j->name[k] = j->host[k];
+        k++;
+    }
+    j->name[k] = 0;
+    j->port = 443;
+    if (j->host[k] == ':') {
+        int p = 0;
+        k++;
+        while (j->host[k] >= '0' && j->host[k] <= '9') {
+            p = p * 10 + (j->host[k] - '0');
+            k++;
+        }
+        if (p > 0)
+            j->port = p;
+    }
+    s = j->cur + 8; /* past https:// */
+    while (*s && *s != '/')
+        s++;
+    web_scopy(j->path, *s ? s : "/", WEB_URL_MAX);
+}
+
+/* the CONNECT request for a job's tunnel (the serial
+   walk's construction, per job) */
+static int tls_par_build_connect(struct tls_pjob *j,
+                                 char *req, int cap)
+{
+    int n = 0, i;
+    const char *s;
+    (void)cap;
+    for (s = "CONNECT "; *s; s++)
+        req[n++] = *s;
+    for (s = j->host; *s; s++)
+        req[n++] = *s;
+    {
+        int has_port = 0;
+        for (i = 0; j->host[i]; i++)
+            if (j->host[i] == ':')
+                has_port = 1;
+        if (!has_port) {
+            char pb[8], tmp[8];
+            int pl = 0, tl = 0, pv = j->port;
+            req[n++] = ':';
+            if (pv == 0)
+                pb[pl++] = '0';
+            while (pv) {
+                tmp[tl++] = (char)('0' + pv % 10);
+                pv /= 10;
+            }
+            while (tl > 0)
+                pb[pl++] = tmp[--tl];
+            pb[pl] = 0;
+            for (i = 0; pb[i]; i++)
+                req[n++] = pb[i];
+        }
+    }
+    for (s = " HTTP/1.0\r\nHost: "; *s; s++)
+        req[n++] = *s;
+    for (s = j->host; *s; s++)
+        req[n++] = *s;
+    for (s = "\r\n\r\n"; *s; s++)
+        req[n++] = *s;
+    req[n] = 0;
+    return n;
+}
+
+/* the origin-form GET inside the tunnel (the serial
+   walk's construction, per job; GET only) */
+static int tls_par_build_get(struct tls_pjob *j,
+                             char *req, int cap)
+{
+    int n = 0;
+    const char *s;
+    for (s = "GET "; *s; s++)
+        req[n++] = *s;
+    for (s = j->path; *s && n < 1100; s++)
+        req[n++] = *s;
+    for (s = " HTTP/1.0\r\nHost: "; *s; s++)
+        req[n++] = *s;
+    for (s = j->host; *s; s++)
+        req[n++] = *s;
+    for (s = "\r\n"; *s; s++)
+        req[n++] = *s;
+    {
+        /* the jar's Cookie header for this URL (Secure
+           cookies eligible: https by construction) */
+        static char ckh[1024];
+        int cl = cookie_header(j->cur, ckh,
+                               (int)sizeof(ckh)), k;
+        if (cl > 0 && n + cl + 12 < cap - 40) {
+            for (s = "Cookie: "; *s; s++)
+                req[n++] = *s;
+            for (k = 0; k < cl; k++)
+                req[n++] = ckh[k];
+            req[n++] = '\r';
+            req[n++] = '\n';
+        }
+    }
+    for (s = "User-Agent: AlexPhoneOS/0.1\r\n\r\n"; *s; s++)
+        req[n++] = *s;
+    req[n] = 0;
+    return n;
+}
+
+/* free a session's slot: a best-effort close_notify when
+   the transport is still open (mirrors the serial walk),
+   then the engine close that frees the TC slot at once */
+static void tls_par_release(struct tls_pslot *ps)
+{
+    struct tcp_conn *c = &TC[ps->x.tcpi];
+    if (ps->live && !c->fin && !c->rst &&
+        !ps->x.conn.closed)
+        tls_close(&ps->x.conn);
+    ps->live = 0;
+    tcp_xclose(c);
+    ps->busy = 0;
+    ps->job = -1;
+}
+
+/* finish a job as failed: status -2 with a TLS_E_* class
+   (the serial walk's failure shape for https fetches) */
+static void tls_par_fail(struct tls_pslot *ps,
+                         struct tls_pjob *j, int err)
+{
+    j->status = -2;
+    j->err = err;
+    j->blen = 0;
+    if (ps)
+        tls_par_release(ps);
+    j->slot = -1;
+    j->phase = 4;
+    g_tls_par_done(j);
+}
+
+/* a full response is in the slot buffer: hand it to the
+   shared split (Set-Cookie harvest included, in the
+   job's URL context), follow a redirect by requeueing,
+   else deliver to the consumer */
+static int tls_par_complete(struct tls_pslot *ps,
+                            struct tls_pjob *j)
+{
+    static char loc[WEB_URL_MAX], nxt[WEB_URL_MAX];
+    int st;
+    net_copy(net_httpbuf, ps->resp, ps->resp_len);
+    web_scopy(g_ck_ctx_url, j->cur, WEB_URL_MAX);
+    st = web_split_response(ps->resp_len, loc,
+                            (int)sizeof(loc));
+    if (st >= 300 && st < 400 && loc[0] && j->hops < 3 &&
+        web_resolve(j->cur, loc, nxt) == 0) {
+        web_scopy(j->cur, nxt, WEB_URL_MAX);
+        j->hops++;
+        tls_par_release(ps);
+        j->slot = -1;
+        j->phase = 0;
+        return 1;
+    }
+    j->status = st;
+    j->blen = (st == 200) ? g_http_len : 0;
+    tls_par_release(ps);
+    j->slot = -1;
+    j->phase = 4;
+    g_tls_par_done(j);
+    return 1;
+}
+
+/* the 2 -> 3 transition: blocking handshake on the
+   job's own session object, then the GET goes out and
+   the session flips to poll-only reads. Returns 1 when
+   the job finished (handshake / write failure). */
+static int tls_par_handshake(struct tls_pslot *ps,
+                             struct tls_pjob *j)
+{
+    int st;
+    ps->cfg.io = &ps->x;
+    ps->cfg.write_all = tls_io_write;
+    ps->cfg.read_some = tls_io_read;
+    ps->cfg.rng_ctx = 0;
+    ps->cfg.rand_bytes = tls_rng_bytes;
+    ps->cfg.time_ctx = 0;
+    ps->cfg.now = tls_now_epoch;
+    /* both anchor sets, as in the serial walk (TLS-S2) */
+    ps->cfg.root_der = TLS_ROOT_CA_DER;
+    ps->cfg.root_der_len = TLS_ROOT_CA_LEN;
+    ps->cfg.roots_blob = TLS_PUB_ROOTS_BLOB;
+    ps->cfg.roots_off = TLS_PUB_ROOTS_OFF;
+    ps->cfg.roots_len = TLS_PUB_ROOTS_LEN;
+    ps->cfg.roots_count = TLS_PUB_ROOTS_COUNT;
+    web_scopy(ps->name, j->name, (int)sizeof(ps->name));
+    ps->cfg.server_name = ps->name;
+    ps->cfg.max_empty = 150;
+    ps->cfg.force_group = 0;
+    ps->x.block = 1;
+    tls_init_conn(&ps->x.conn, &ps->cfg);
+    tls_set_buffers(&ps->x.conn, ps->x.raw,
+                    (int)sizeof(ps->x.raw), ps->x.app,
+                    (int)sizeof(ps->x.app));
+    st = tls_handshake(&ps->x.conn);
+    if (st != TLS_OK) {
+        u_puts("UI WEB tls err=");
+        u_puts(tls_err_name(st));
+        u_putc('\n');
+        tls_par_fail(ps, j, st);
+        return 1;
+    }
+    /* the tls-ok marker, same shape as the serial walk */
+    u_puts("UI WEB tls ok suite=");
+    u_hex((u64)ps->x.conn.suite);
+    if (ps->x.conn.anchor == -1) {
+        u_puts(" anchor=test");
+    } else if (ps->x.conn.anchor >= 0) {
+        u_puts(" anchor=pub");
+        u_dec((u64)ps->x.conn.anchor);
+    }
+    j->ver = ps->x.conn.ver;
+    j->suite = ps->x.conn.suite;
+    j->anchor = ps->x.conn.anchor;
+    u_puts(ps->x.conn.ver == 13 ? " ver=1.3" : " ver=1.2");
+    u_putc('\n');
+    j->req_len = tls_par_build_get(j, j->req,
+                                   (int)sizeof(j->req));
+    ps->live = 1;
+    ps->cfg.max_empty = 1; /* poll-only from here: an empty
+                              poll pair means would-block */
+    ps->x.block = 0;
+    if (tls_write_app(&ps->x.conn, (const u8 *)j->req,
+                      j->req_len) != TLS_OK) {
+        u_puts("UI WEB tls err=io\n");
+        tls_par_fail(ps, j, TLS_E_IO);
+        return 1;
+    }
+    ps->resp_len = 0;
+    return 0;
+}
+
+/* one cooperative pass over a phase-3 job: drain what
+   has arrived, complete / fail the job when the stream
+   ends, an error bites, the buffer fills or the total
+   deadline passes. Returns 1 when the job finished. */
+static int tls_par_drain(struct tls_pslot *ps,
+                         struct tls_pjob *j, u64 now,
+                         u64 freq)
+{
+    int k;
+    for (k = 0; k < 32; k++) {
+        int rd;
+        if (ps->resp_len >= NET_HTTP_CAP)
+            return tls_par_complete(ps, j);
+        rd = tls_read_app(&ps->x.conn, ps->resp + ps->resp_len,
+                          NET_HTTP_CAP - ps->resp_len);
+        if (rd > 0) {
+            ps->resp_len += rd;
+            continue;
+        }
+        if (rd == 0)
+            return tls_par_complete(ps, j);
+        if (rd == TLS_E_TIMEOUT)
+            break; /* would-block: retry next pass */
+        u_puts("UI WEB tls err=");
+        u_puts(tls_err_name(rd));
+        u_putc('\n');
+        tls_par_fail(ps, j, rd);
+        return 1;
+    }
+    if (now - j->t_start >= 30 * freq) {
+        if (ps->resp_len > 0)
+            return tls_par_complete(ps, j);
+        u_puts("UI WEB tls err=timeout\n");
+        tls_par_fail(ps, j, TLS_E_TIMEOUT);
+        return 1;
+    }
+    return 0;
+}
+
+/* run a batch of https GET jobs, at most TLS_PAR_N
+   sessions in flight; done(j) fires per job with the
+   split response in g_http_body / g_http_len (or with
+   j->status < 0 on failure). Returns the peak number
+   of sessions simultaneously in the read phase. */
+static int tls_par_run(struct tls_pjob *jobs, int njobs,
+                       tls_pjob_done_fn done)
+{
+    int i, s, finished = 0, peak = 0;
+    u64 freq = rd_cntfrq();
+    if (!freq)
+        freq = 62500000;
+    g_tls_par_done = done;
+    for (i = 0; i < njobs; i++) {
+        jobs[i].phase = 0;
+        jobs[i].slot = -1;
+        jobs[i].status = -1;
+        jobs[i].err = 0;
+        jobs[i].ver = 0;
+        jobs[i].blen = 0;
+    }
+    while (finished < njobs) {
+        /* launch queued jobs into free sessions */
+        for (i = 0; i < njobs; i++) {
+            struct tls_pjob *j = &jobs[i];
+            struct tls_pslot *ps;
+            if (j->phase != 0)
+                continue;
+            for (s = 0; s < TLS_PAR_N; s++)
+                if (!tls_pool[s].busy && TC[s].state == 0)
+                    break;
+            if (s == TLS_PAR_N)
+                break;
+            ps = &tls_pool[s];
+            tls_pjob_parse(j);
+            ps->busy = 1;
+            ps->live = 0;
+            ps->job = i;
+            ps->resp_len = 0;
+            ps->x.tcpi = s;
+            ps->x.rx_off = 0;
+            ps->x.block = 0;
+            j->slot = s;
+            tcp_xstart(&TC[s], NET_WEB_IP,
+                       (u16)NET_WEB_PORT, ps->x.stage,
+                       TLS_STAGE_CAP);
+            j->phase = 1;
+            j->t_start = j->t_tx = rd_cntpct();
+        }
+        net_pump();
+        {
+            int n3 = 0;
+            for (i = 0; i < njobs; i++)
+                if (jobs[i].phase == 3)
+                    n3++;
+            if (n3 > peak)
+                peak = n3;
+        }
+        /* progress every launched job */
+        for (i = 0; i < njobs; i++) {
+            struct tls_pjob *j = &jobs[i];
+            struct tls_pslot *ps;
+            struct tcp_conn *c;
+            u64 now;
+            if (j->phase == 0 || j->phase == 4)
+                continue;
+            ps = &tls_pool[j->slot];
+            c = &TC[j->slot];
+            now = rd_cntpct();
+            if (j->phase == 1) {
+                if (c->rst) {
+                    u_puts("UI WEB tls err=io\n");
+                    tls_par_fail(ps, j, TLS_E_IO);
+                    finished++;
+                } else if (c->state == 2) {
+                    j->req_len = tls_par_build_connect(
+                        j, j->req, (int)sizeof(j->req));
+                    j->req_seq = c->snd_nxt;
+                    tcp_xsend(c, j->req_seq,
+                              (const u8 *)j->req, j->req_len);
+                    j->t_tx = now;
+                    j->phase = 2;
+                } else if (now - j->t_tx >= 2 * freq) {
+                    if (now - j->t_start >= 20 * freq) {
+                        u_puts("UI WEB tls err=io\n");
+                        tls_par_fail(ps, j, TLS_E_IO);
+                        finished++;
+                    } else {
+                        tcp_xsyn(c);
+                        j->t_tx = now;
+                    }
+                }
+            } else if (j->phase == 2) {
+                int hend = -1, k;
+                for (k = 0; k + 3 < c->rx_len; k++) {
+                    if (ps->x.stage[k] == '\r' &&
+                        ps->x.stage[k + 1] == '\n' &&
+                        ps->x.stage[k + 2] == '\r' &&
+                        ps->x.stage[k + 3] == '\n') {
+                        hend = k + 4;
+                        break;
+                    }
+                }
+                if (hend >= 0) {
+                    if (c->rx_len < 12 ||
+                        !(ps->x.stage[9] == '2' &&
+                          ps->x.stage[10] == '0' &&
+                          ps->x.stage[11] == '0')) {
+                        u_puts("UI WEB tls err=io\n");
+                        tls_par_fail(ps, j, TLS_E_IO);
+                        finished++;
+                    } else {
+                        ps->x.rx_off = hend;
+                        if (tls_par_handshake(ps, j))
+                            finished++;
+                        else
+                            j->phase = 3;
+                    }
+                } else if (c->rst || c->fin ||
+                           now - j->t_start >= 15 * freq) {
+                    u_puts("UI WEB tls err=io\n");
+                    tls_par_fail(ps, j, TLS_E_IO);
+                    finished++;
+                }
+            } else { /* phase 3: cooperative read */
+                if (tls_par_drain(ps, j, now, freq))
+                    finished++;
+            }
+        }
+    }
+    return peak;
 }
 
 /* ================= JS-S3: script network engine ======
@@ -26027,9 +26636,63 @@ static int web_field_add(int form, int type, const char *name,
     F->ph[0] = 0;
     F->disp[0] = 0;
     F->checked = 0;
+    F->dis = 0;
+    F->ro = 0;
+    F->opt0 = 0;
+    F->nopt = 0;
+    F->selidx = -1;
     F->line = -1;
     F->node = g_dom_cur; /* JS-S2: the element being parsed */
     return g_web_nfields++;
+}
+
+/* FORMS-S2: mirror a select field's value/disp from its
+   selected option (selidx < 0 mirrors the empty value) */
+static void web_select_sync(int fi)
+{
+    struct web_field *F = &web_fields[fi];
+    if (F->selidx >= 0 && F->selidx < F->nopt) {
+        struct web_opt *O = &web_opts[F->opt0 + F->selidx];
+        web_scopy(F->value, O->value, WEB_FVAL_MAX);
+        web_scopy(F->disp, O->text[0] ? O->text : O->value,
+                  WEB_FLABEL_MAX);
+    } else {
+        F->value[0] = 0;
+        F->disp[0] = 0;
+    }
+}
+
+/* FORMS-S2: select the option whose value matches (the
+   JS value setter's semantics); no match clears the
+   selection, as in a browser */
+static void web_select_set_value(int fi, const char *val)
+{
+    struct web_field *F = &web_fields[fi];
+    int i;
+    F->selidx = -1;
+    for (i = 0; i < F->nopt; i++) {
+        if (s_eq(val, web_opts[F->opt0 + i].value)) {
+            F->selidx = i;
+            break;
+        }
+    }
+    web_select_sync(fi);
+}
+
+/* FORMS-S2: uncheck every radio in fi's group (same form,
+   same non-empty name) except fi itself */
+static void web_radio_clear_group(int fi)
+{
+    struct web_field *F = &web_fields[fi];
+    int i;
+    if (!F->name[0])
+        return;
+    for (i = 0; i < g_web_nfields; i++) {
+        struct web_field *G = &web_fields[i];
+        if (i != fi && G->type == FT_RADIO &&
+            G->form == F->form && s_eq(G->name, F->name))
+            G->checked = 0;
+    }
 }
 
 /* append src to dst at *n (bounded, always NUL-terminated
@@ -26062,6 +26725,7 @@ static void web_field_block(int fi)
     txt[0] = 0;
     switch (F->type) {
     case FT_CHECK:
+    case FT_RADIO:
         web_cat(txt, &n, (int)sizeof txt,
                 F->label[0] ? F->label : F->name);
         web_cat(txt, &n, (int)sizeof txt,
@@ -26074,10 +26738,12 @@ static void web_field_block(int fi)
         web_cat(txt, &n, (int)sizeof txt, "]");
         break;
     case FT_SELECT:
+        /* FORMS-S2: the dump carries the selected
+           option's text (parse-time snapshot, like every
+           field) */
         web_cat(txt, &n, (int)sizeof txt, F->name);
         web_cat(txt, &n, (int)sizeof txt, "=");
         web_cat(txt, &n, (int)sizeof txt, F->disp);
-        web_cat(txt, &n, (int)sizeof txt, " 只读");
         break;
     case FT_PASS:
         web_cat(txt, &n, (int)sizeof txt, F->name);
@@ -26116,6 +26782,7 @@ static void web_field_block(int fi)
         L->pic_op = 100;
         L->lh100 = 100;
         L->lh_px = (F->type == FT_CHECK ||
+                    F->type == FT_RADIO ||
                     F->type == FT_SELECT) ? 60 : 76;
         L->nseg = 0;
         L->xoff = g_web_cb_x;
@@ -26348,10 +27015,30 @@ static void web_img_decode(struct web_img *im,
     }
 }
 
+/* TLS-S4: https images go through the concurrent TLS
+   engine; the completion callback does the same
+   bookkeeping the serial walk did (the split response is
+   in g_http_body / g_http_len when it runs) */
+static struct tls_pjob tls_img_jobs[WEB_MAXIMG];
+static void tls_img_done(struct tls_pjob *j)
+{
+    struct web_img *im = &web_imgs[j->idx];
+    struct web_imgrec *rec = &web_imgrecs[j->idx];
+    rec->status = j->status;
+    rec->bytes = (j->status == 200) ? g_http_len : 0;
+    if (j->status == 200)
+        web_img_decode(im, rec);
+    else {
+        im->state = 2;
+        im->rc = j->status;
+    }
+}
+
 /* fetch one image the classic serial way (the redirect
    walk over web_fetch_once) and record the outcome; on a
-   200 the image is decoded too. Used for https images:
-   TLS-S1 runs one end-to-end TLS session at a time. */
+   200 the image is decoded too. TLS-S4 keeps this only
+   as the A/B baseline path (TLS_S4_SERIAL_BASELINE);
+   https images normally run on the concurrent engine. */
 static void web_img_fetch_serial(int idx)
 {
     static char loc[WEB_URL_MAX], cur[WEB_URL_MAX],
@@ -26585,16 +27272,18 @@ static int web_par_fetch(void)
 }
 
 /* fetch + decode every registered image (post-parse).
-   https images keep the serial path (one end-to-end TLS
-   session at a time); http images go through the TCP-S2
-   parallel engine. Redirects are followed up to 3 hops
-   on both paths. The UI WEB img markers print from the
-   records in registry order, followed by the summary and
-   the TCP-S2 evidence markers (max simultaneous
-   established connections, guest-side fetch time). */
+   https images go through the TLS-S4 concurrent engine
+   (up to 4 end-to-end TLS sessions at once); http images
+   go through the TCP-S2 parallel engine. Redirects are
+   followed up to 3 hops on both paths. The UI WEB img
+   markers print from the records in registry order,
+   followed by the summary and the evidence markers
+   (TLS-S4 peak concurrent sessions, TCP-S2 max
+   simultaneous established connections, guest-side
+   fetch time). */
 static void web_fetch_images(void)
 {
-    int i, ok = 0, maxconn = 0;
+    int i, ok = 0, maxconn = 0, tlspeak = -1;
     u64 t0 = rd_cntpct(), freq = rd_cntfrq();
     if (!freq)
         freq = 62500000;
@@ -26605,10 +27294,31 @@ static void web_fetch_images(void)
         web_imgrecs[i].anim_frames = 0;
         web_imgrecs[i].anim_capped = 0;
     }
+#ifdef TLS_S4_SERIAL_BASELINE
+    /* A/B baseline only: the pre-TLS-S4 serial walk */
     for (i = 0; i < g_web_nimg; i++)
         if (web_imgs[i].state == 0 &&
             web_starts_ci(web_imgs[i].url, "https://"))
             web_img_fetch_serial(i);
+#else
+    /* TLS-S4: every https image is a job on the
+       concurrent TLS engine (up to 4 sessions at once) */
+    {
+        int nj = 0;
+        for (i = 0; i < g_web_nimg; i++)
+            if (web_imgs[i].state == 0 &&
+                web_starts_ci(web_imgs[i].url, "https://")) {
+                struct tls_pjob *j = &tls_img_jobs[nj++];
+                web_scopy(j->cur, web_imgs[i].url,
+                          WEB_URL_MAX);
+                j->idx = i;
+                j->hops = 0;
+            }
+        if (nj)
+            tlspeak = tls_par_run(tls_img_jobs, nj,
+                                  tls_img_done);
+    }
+#endif
     maxconn = web_par_fetch();
     for (i = 0; i < g_web_nimg; i++) {
         struct web_img *im = &web_imgs[i];
@@ -26669,6 +27379,11 @@ static void web_fetch_images(void)
     u_puts("UI WEB par maxconn=");
     u_dec((u64)maxconn);
     u_putc('\n');
+    if (tlspeak >= 0) {
+        u_puts("UI WEB tlspar maxsess=");
+        u_dec((u64)tlspeak);
+        u_putc('\n');
+    }
     u_puts("UI WEB fetch ms=");
     u_dec((rd_cntpct() - t0) * 1000 / freq);
     u_putc('\n');
@@ -27992,6 +28707,13 @@ void dom_field_set_value(int fi, const char *val)
     if (fi < 0 || fi >= g_web_nfields)
         return;
     F = &web_fields[fi];
+    if (F->type == FT_SELECT) {
+        /* FORMS-S2: setting a select's value selects the
+           matching option (or clears the selection) */
+        web_select_set_value(fi, val);
+        dom_note_mutation();
+        return;
+    }
     web_scopy(F->value, val, WEB_FVAL_MAX);
     if (F->node > 0) {
         if (F->type == FT_AREA)
@@ -28014,6 +28736,11 @@ void dom_field_set_checked(int fi, int on)
         return;
     F = &web_fields[fi];
     F->checked = on ? 1 : 0;
+    if (F->type == FT_RADIO && on)
+        /* FORMS-S2: checking one radio unchecks its
+           group, in the field table and (via the sync
+           at relayout) in the tree */
+        web_radio_clear_group(fi);
     if (F->node > 0) {
         if (on)
             dom_set_attr(F->node, "checked", "");
@@ -28021,6 +28748,116 @@ void dom_field_set_checked(int fi, int on)
             dom_del_attr(F->node, "checked");
     }
     dom_note_mutation();
+}
+/* FORMS-S2: select access for the JS binding */
+int dom_field_selidx(int fi)
+{
+    if (fi < 0 || fi >= g_web_nfields ||
+        web_fields[fi].type != FT_SELECT)
+        return -1;
+    return web_fields[fi].selidx;
+}
+void dom_field_set_selidx(int fi, int idx)
+{
+    struct web_field *F;
+    if (fi < 0 || fi >= g_web_nfields)
+        return;
+    F = &web_fields[fi];
+    if (F->type != FT_SELECT)
+        return;
+    if (idx < -1)
+        idx = -1;
+    if (idx >= F->nopt)
+        idx = -1; /* out of range clears, browser-style */
+    F->selidx = idx;
+    web_select_sync(fi);
+    dom_note_mutation();
+}
+/* FORMS-S2: node-level select access for elements with
+   no field behind them (script-built selects): the
+   selection lives on the option children's selected
+   attributes. dom_node_selidx returns the selected
+   option's index (defaulting to the first option), or
+   -1 when there are no options at all */
+static int dom_option_value(int on, char *buf, int cap)
+{
+    if (dom_get_attr(on, "value", buf, cap) >= 0)
+        return 1;
+    return dom_text_get(on, buf, cap) >= 0;
+}
+int dom_node_selidx(int node)
+{
+    int c, idx = 0, first = -1;
+    if (node <= 0)
+        return -1;
+    c = dom_first_elem_child(node);
+    while (c >= 0) {
+        if (s_eq(dom_nodes[c].tag, "option")) {
+            if (first < 0)
+                first = idx;
+            if (dom_has_attr(c, "selected"))
+                return idx;
+            idx++;
+        }
+        c = dom_next_elem_sib(c);
+    }
+    return first;
+}
+void dom_node_set_selidx(int node, int idx)
+{
+    int c, i = 0;
+    if (node <= 0)
+        return;
+    c = dom_first_elem_child(node);
+    while (c >= 0) {
+        if (s_eq(dom_nodes[c].tag, "option")) {
+            if (i == idx)
+                dom_set_attr(c, "selected", "");
+            else
+                dom_del_attr(c, "selected");
+            i++;
+        }
+        c = dom_next_elem_sib(c);
+    }
+    dom_note_mutation();
+}
+int dom_node_select_value(int node, char *buf, int cap)
+{
+    int c, idx = 0, want = dom_node_selidx(node);
+    if (node <= 0 || want < 0)
+        return -1;
+    c = dom_first_elem_child(node);
+    while (c >= 0) {
+        if (s_eq(dom_nodes[c].tag, "option")) {
+            if (idx == want)
+                return dom_option_value(c, buf, cap)
+                           ? web_slen(buf)
+                           : -1;
+            idx++;
+        }
+        c = dom_next_elem_sib(c);
+    }
+    return -1;
+}
+void dom_node_select_set_value(int node, const char *val)
+{
+    int c, idx = 0, hit = -1;
+    char buf[WEB_FVAL_MAX];
+    if (node <= 0)
+        return;
+    c = dom_first_elem_child(node);
+    while (c >= 0) {
+        if (s_eq(dom_nodes[c].tag, "option")) {
+            if (dom_option_value(c, buf, (int)sizeof buf) &&
+                s_eq(buf, val)) {
+                hit = idx;
+                break;
+            }
+            idx++;
+        }
+        c = dom_next_elem_sib(c);
+    }
+    dom_node_set_selidx(node, hit);
 }
 
 /* ---------- create / append ---------- */
@@ -28932,6 +29769,8 @@ static void web_dom_mark_elems(void)
             tn = "submit";
         else if (F->type == FT_CHECK)
             tn = "check";
+        else if (F->type == FT_RADIO)
+            tn = "radio";
         else if (F->type == FT_AREA)
             tn = "area";
         else if (F->type == FT_SELECT)
@@ -28960,18 +29799,28 @@ static void dom_sync_field(int fi)
         return;
     if (F->type == FT_AREA) {
         dom_replace_text(n, F->value);
-    } else if (F->type == FT_CHECK) {
+    } else if (F->type == FT_CHECK || F->type == FT_RADIO) {
         dom_set_attr(n, "value", F->value);
         if (F->checked)
             dom_set_attr(n, "checked", "");
         else
             dom_del_attr(n, "checked");
     } else if (F->type == FT_SELECT) {
+        /* FORMS-S2: the selection rides on the option
+           children's selected attributes, by index - the
+           reparse re-derives selidx from them */
+        int oi = 0;
         c = dom_first_elem_child(n);
-        while (c >= 0 && !s_eq(dom_nodes[c].tag, "option"))
+        while (c >= 0) {
+            if (s_eq(dom_nodes[c].tag, "option")) {
+                if (oi == F->selidx)
+                    dom_set_attr(c, "selected", "");
+                else
+                    dom_del_attr(c, "selected");
+                oi++;
+            }
             c = dom_next_elem_sib(c);
-        if (c >= 0)
-            dom_set_attr(c, "value", F->value);
+        }
     } else {
         dom_set_attr(n, "value", F->value);
     }
@@ -28986,6 +29835,7 @@ static void web_dom_relayout(void)
 {
     static char snap_val[WEB_MAXFIELDS][WEB_FVAL_MAX];
     static int snap_chk[WEB_MAXFIELDS];
+    static int snap_sel[WEB_MAXFIELDS]; /* FORMS-S2 */
     static struct web_img isnap[WEB_MAXIMG];
     static int iused[WEB_MAXIMG];
     static struct web_script ssnap[WEB_MAXSCRIPTS];
@@ -29000,6 +29850,7 @@ static void web_dom_relayout(void)
         web_scopy(snap_val[i], web_fields[i].value,
                   WEB_FVAL_MAX);
         snap_chk[i] = web_fields[i].checked;
+        snap_sel[i] = web_fields[i].selidx;
     }
     for (i = 0; i < nsnap; i++)
         dom_sync_field(i);
@@ -29041,6 +29892,21 @@ static void web_dom_relayout(void)
         web_scopy(web_fields[i].value, snap_val[i],
                   WEB_FVAL_MAX);
         web_fields[i].checked = snap_chk[i];
+        if (web_fields[i].type == FT_SELECT) {
+            /* FORMS-S2: the reparse rebuilt the option
+               pool; restore the selection by index (the
+               snapshot is the truth), falling back to a
+               value match if the index fell out of range */
+            struct web_field *F = &web_fields[i];
+            if (snap_sel[i] >= 0 && snap_sel[i] < F->nopt) {
+                F->selidx = snap_sel[i];
+                web_select_sync(i);
+            } else {
+                static char rv[WEB_FVAL_MAX];
+                web_scopy(rv, snap_val[i], WEB_FVAL_MAX);
+                web_select_set_value(i, rv);
+            }
+        }
     }
     for (i = 0; i < g_web_nimg; i++) {
         int node = web_imgs[i].node;
@@ -34243,6 +35109,8 @@ static void web_parse(const u8 *s, int len)
        field edit from the old page is over */
     g_web_nforms = 0;
     g_web_nfields = 0;
+    g_web_optpool = 0; /* FORMS-S2 */
+    g_web_selopen = -1;
     g_web_cur_form = -1;
     g_web_skip_text = 0;
     g_web_fedit = -1;
@@ -34535,6 +35403,12 @@ static void web_parse(const u8 *s, int len)
                                        FT_AREA, tname, tval);
                     if (fi >= 0) {
                         web_fields[fi].vis = st.vis;
+                        web_fields[fi].dis =
+                            web_attr_present(s, p, tend,
+                                             "disabled");
+                        web_fields[fi].ro =
+                            web_attr_present(s, p, tend,
+                                             "readonly");
                         web_attr(s, p, tend, "placeholder",
                                  web_fields[fi].ph,
                                  WEB_FLABEL_MAX);
@@ -34547,9 +35421,14 @@ static void web_parse(const u8 *s, int len)
                 continue;
             }
             if (!closing && s_eq(name, "select")) {
-                /* FORMS-S1: a select renders read-only
-                   with its first option (see the model
-                   comment); the option list is consumed
+                /* FORMS-S2: every option goes into the
+                   pool (value attr or its text, selected /
+                   disabled flags); the field's selection
+                   defaults to the LAST option carrying
+                   selected, else the first option - the
+                   HTML rules. A multiple select is parsed
+                   the same and behaves as single (stated
+                   scope). The option list is consumed
                    here so it never leaks into page text */
                 struct web_cstyle st;
                 int cs = tend < len ? tend + 1 : len, ce = cs;
@@ -34559,20 +35438,21 @@ static void web_parse(const u8 *s, int len)
                 if (!st.hidden) {
                     dom_branch("select", s, p, tend);
                     static char tname[WEB_FNAME_MAX];
-                    static char oval[WEB_FVAL_MAX];
-                    static char odisp[WEB_FLABEL_MAX];
-                    int fi, k = cs;
+                    int fi, k = cs, opt0 = g_web_optpool,
+                        sel = -1;
                     tname[0] = 0;
-                    oval[0] = 0;
-                    odisp[0] = 0;
                     web_attr(s, p, tend, "name", tname,
                              (int)sizeof tname);
+                    fi = web_field_add(g_web_cur_form,
+                                       FT_SELECT, tname, "");
                     while (k + 7 < ce) {
                         if (s[k] == '<' &&
                             web_ci_word(s + k + 1, "option",
                                         6)) {
                             int op = k + 7, ot = op, q = 0,
-                                have_v;
+                                have_v, te, e2, cl;
+                            static char oval[WEB_FVAL_MAX];
+                            static char odisp[WEB_FLABEL_MAX];
                             while (ot < ce) {
                                 if (q) {
                                     if (s[ot] == q)
@@ -34588,32 +35468,48 @@ static void web_parse(const u8 *s, int len)
                             have_v = web_attr(
                                 s, op, ot, "value", oval,
                                 (int)sizeof oval);
-                            {
-                                int te = ot + 1, e2 = te,
-                                    cl;
-                                while (e2 < ce &&
-                                       s[e2] != '<')
-                                    e2++;
-                                cl = web_clean_text(
-                                    s + te, e2 - te, odisp,
-                                    (int)sizeof odisp, 0);
-                                odisp[cl] = 0;
-                            }
+                            te = ot + 1;
+                            e2 = te;
+                            while (e2 < ce && s[e2] != '<')
+                                e2++;
+                            cl = web_clean_text(
+                                s + te, e2 - te, odisp,
+                                (int)sizeof odisp, 0);
+                            odisp[cl] = 0;
                             if (!have_v)
                                 web_scopy(oval, odisp,
                                           (int)sizeof oval);
-                            break;
+                            if (g_web_optpool < WEB_MAXOPTS) {
+                                struct web_opt *O =
+                                    &web_opts[g_web_optpool];
+                                web_scopy(O->value, oval,
+                                          WEB_FVAL_MAX);
+                                web_scopy(O->text, odisp,
+                                          WEB_FLABEL_MAX);
+                                O->dis = web_attr_present(
+                                    s, op, ot, "disabled");
+                                if (web_attr_present(
+                                        s, op, ot, "selected"))
+                                    sel = g_web_optpool -
+                                          opt0;
+                                g_web_optpool++;
+                            }
+                            k = e2;
+                        } else {
+                            k++;
                         }
-                        k++;
                     }
-                    fi = web_field_add(g_web_cur_form,
-                                       FT_SELECT, tname,
-                                       oval);
                     if (fi >= 0) {
-                        web_fields[fi].vis = st.vis;
-                        web_scopy(web_fields[fi].disp,
-                                  odisp[0] ? odisp : oval,
-                                  WEB_FLABEL_MAX);
+                        struct web_field *F =
+                            &web_fields[fi];
+                        F->vis = st.vis;
+                        F->dis = web_attr_present(
+                            s, p, tend, "disabled");
+                        F->opt0 = opt0;
+                        F->nopt = g_web_optpool - opt0;
+                        F->selidx = sel >= 0 ? sel :
+                                    (F->nopt > 0 ? 0 : -1);
+                        web_select_sync(fi);
                         web_field_block(fi);
                     }
                     dom_select_options(s, cs, ce);
@@ -34853,11 +35749,12 @@ static void web_parse(const u8 *s, int len)
                             ft = FT_HIDDEN;
                         else if (s_eq(itype, "submit"))
                             ft = FT_SUBMIT;
-                        else if (s_eq(itype, "checkbox") ||
-                                 s_eq(itype, "radio"))
-                            /* radio is approximated as a
-                               checkbox (residual) */
+                        else if (s_eq(itype, "checkbox"))
                             ft = FT_CHECK;
+                        else if (s_eq(itype, "radio"))
+                            /* FORMS-S2: a real radio, with
+                               group exclusivity */
+                            ft = FT_RADIO;
                         else if (s_eq(itype, "button") ||
                                  s_eq(itype, "reset") ||
                                  s_eq(itype, "image"))
@@ -34874,11 +35771,16 @@ static void web_parse(const u8 *s, int len)
                                 struct web_field *F =
                                     &web_fields[fi];
                                 F->vis = st.vis;
+                                F->dis = web_attr_present(
+                                    s, p, tend, "disabled");
+                                F->ro = web_attr_present(
+                                    s, p, tend, "readonly");
                                 if (ft == FT_SUBMIT)
                                     web_scopy(
                                         F->label, ival,
                                         WEB_FLABEL_MAX);
-                                if (ft == FT_CHECK) {
+                                if (ft == FT_CHECK ||
+                                    ft == FT_RADIO) {
                                     F->checked =
                                         web_attr_present(
                                             s, p, tend,
@@ -34887,6 +35789,15 @@ static void web_parse(const u8 *s, int len)
                                         web_scopy(
                                             F->value, "on",
                                             WEB_FVAL_MAX);
+                                    if (ft == FT_RADIO &&
+                                        F->checked)
+                                        /* HTML: in one
+                                           group the LAST
+                                           radio parsed
+                                           with checked
+                                           wins */
+                                        web_radio_clear_group(
+                                            fi);
                                     web_label_ahead(
                                         s, len, tend + 1,
                                         F->label,
@@ -35311,22 +36222,72 @@ int js_host_ws_url(const char *ref, char *out, int cap)
    registered, then run one DOM relayout so the sheets'
    rules enter the rule table at their document positions
    (the link handler applies a cached sheet when the
-   reparse meets its <link>). The fetch walk mirrors
-   web_js_load's (shared receive buffer, at most 3 hops).
+   reparse meets its <link>). The http fetch walk mirrors
+   web_js_load's (shared receive buffer, at most 3 hops);
+   https sheets are batched onto the TLS-S4 concurrent
+   engine instead (same 3-hop limit, per job).
    One marker per registered sheet reports the outcome;
    sheets skipped by their media attribute are never
    fetched. Returns 1 when at least one sheet was fetched
    and applied through the relayout. */
+/* copy the just-split response body (g_http_body /
+   g_http_len) into the stylesheet pool for e; returns 1
+   when the sheet landed (state 1) */
+static int web_css_store(struct web_extcss *e)
+{
+    int n = g_http_len, k;
+    if (n > WEB_EXTCSS_MAX)
+        n = WEB_EXTCSS_MAX;
+    if (n > WEB_EXTCSS_POOL - g_web_css_pool_len)
+        n = WEB_EXTCSS_POOL - g_web_css_pool_len;
+    if (n <= 0) {
+        e->state = 2;
+        return 0;
+    }
+    e->off = g_web_css_pool_len;
+    e->len = n;
+    for (k = 0; k < n; k++)
+        web_css_pool[g_web_css_pool_len++] =
+            (char)g_http_body[k];
+    e->state = 1;
+    return 1;
+}
+
+/* TLS-S4: an https sheet finished on the concurrent
+   engine (the split response is in g_http_body) */
+static int g_tls_css_any;
+static struct tls_pjob tls_css_jobs[WEB_MAXEXTCSS];
+static void tls_css_done(struct tls_pjob *j)
+{
+    struct web_extcss *e = &web_extcss_tab[j->idx];
+    e->status = j->status;
+    if (j->status == 200) {
+        if (web_css_store(e))
+            g_tls_css_any = 1;
+    } else {
+        e->state = 2;
+    }
+}
+
 static int web_css_load(void)
 {
     static char loc[WEB_URL_MAX], nxt[WEB_URL_MAX],
         tgt[WEB_URL_MAX];
-    int i, any = 0, applied = 0;
+    int i, any = 0, applied = 0, nj = 0;
     for (i = 0; i < g_web_nextcss_tab; i++) {
         struct web_extcss *e = &web_extcss_tab[i];
         int st, hops = 0;
         if (e->state != 0)
             continue;
+        if (web_starts_ci(e->url, "https://")) {
+            /* TLS-S4: batch https sheets onto the
+               concurrent engine below */
+            struct tls_pjob *j = &tls_css_jobs[nj++];
+            web_scopy(j->cur, e->url, WEB_URL_MAX);
+            j->idx = i;
+            j->hops = 0;
+            continue;
+        }
         web_scopy(nxt, e->url, WEB_URL_MAX);
         for (;;) {
             st = web_fetch_once(nxt, loc, (int)sizeof(loc));
@@ -35340,25 +36301,17 @@ static int web_css_load(void)
         }
         e->status = st;
         if (st == 200) {
-            int n = g_http_len, k;
-            if (n > WEB_EXTCSS_MAX)
-                n = WEB_EXTCSS_MAX;
-            if (n > WEB_EXTCSS_POOL - g_web_css_pool_len)
-                n = WEB_EXTCSS_POOL - g_web_css_pool_len;
-            if (n > 0) {
-                e->off = g_web_css_pool_len;
-                e->len = n;
-                for (k = 0; k < n; k++)
-                    web_css_pool[g_web_css_pool_len++] =
-                        (char)g_http_body[k];
-                e->state = 1;
+            if (web_css_store(e))
                 any = 1;
-            } else {
-                e->state = 2;
-            }
         } else {
             e->state = 2;
         }
+    }
+    if (nj) {
+        g_tls_css_any = 0;
+        tls_par_run(tls_css_jobs, nj, tls_css_done);
+        if (g_tls_css_any)
+            any = 1;
     }
     if (any && g_dom_nnodes > 1) {
         g_dom_track_ok = 0;
@@ -35551,6 +36504,8 @@ static void web_load_m(const char *url, int method,
                     tn = "submit";
                 else if (F->type == FT_CHECK)
                     tn = "checkbox";
+                else if (F->type == FT_RADIO)
+                    tn = "radio";
                 else if (F->type == FT_AREA)
                     tn = "textarea";
                 else if (F->type == FT_SELECT)
@@ -35673,18 +36628,69 @@ static void web_load_m(const char *url, int method,
    when a script set location.href: the target is loaded
    by a nested web_load and the caller (web_load_m) is
    done. Script redirect chains are capped at 5. */
+/* per-script fetch outcome of the current web_js_load,
+   recorded by both fetch paths so the evidence markers
+   print in document order after every fetch is done */
+static int web_script_st[WEB_MAXSCRIPTS];
+static int web_script_bl[WEB_MAXSCRIPTS];
+
+/* land a fetched script body (g_http_body / g_http_len)
+   in the script pool; 1 when the script is ready */
+static int web_script_store(struct web_script *sc)
+{
+    int k;
+    if (g_web_script_pool_len + g_http_len >
+        WEB_SCRIPT_POOL) {
+        sc->state = 2;
+        return 0;
+    }
+    sc->off = g_web_script_pool_len;
+    sc->len = g_http_len;
+    for (k = 0; k < g_http_len; k++)
+        web_script_pool[g_web_script_pool_len++] =
+            (char)g_http_body[k];
+    sc->state = 1;
+    return 1;
+}
+
+/* TLS-S4: an https script finished on the concurrent
+   engine (the split response is in g_http_body) */
+static struct tls_pjob tls_js_jobs[WEB_MAXSCRIPTS];
+static void tls_js_done(struct tls_pjob *j)
+{
+    struct web_script *sc = &web_scripts[j->idx];
+    web_script_st[j->idx] = j->status;
+    web_script_bl[j->idx] =
+        (j->status == 200) ? g_http_len : 0;
+    if (j->status == 200)
+        web_script_store(sc);
+    else
+        sc->state = 2;
+}
+
 static int web_js_load(void)
 {
     static char loc[WEB_URL_MAX], nxt[WEB_URL_MAX],
         tgt[WEB_URL_MAX];
-    int i;
+    static int was_pending[WEB_MAXSCRIPTS];
+    int i, nj = 0;
     if (g_web_nscripts == 0)
         return 0;
     for (i = 0; i < g_web_nscripts; i++) {
         struct web_script *sc = &web_scripts[i];
         int st, hops = 0;
-        if (!sc->ext || sc->state != 0)
+        was_pending[i] = (sc->ext && sc->state == 0);
+        if (!was_pending[i])
             continue;
+        if (web_starts_ci(sc->url, "https://")) {
+            /* TLS-S4: batch https scripts onto the
+               concurrent engine below */
+            struct tls_pjob *j = &tls_js_jobs[nj++];
+            web_scopy(j->cur, sc->url, WEB_URL_MAX);
+            j->idx = i;
+            j->hops = 0;
+            continue;
+        }
         web_scopy(nxt, sc->url, WEB_URL_MAX);
         for (;;) {
             st = web_fetch_once(nxt, loc, (int)sizeof(loc));
@@ -35696,29 +36702,29 @@ static int web_js_load(void)
             }
             break;
         }
+        web_script_st[i] = st;
+        web_script_bl[i] = (st == 200) ? g_http_len : 0;
+        if (st == 200)
+            web_script_store(sc);
+        else
+            sc->state = 2;
+    }
+    if (nj)
+        tls_par_run(tls_js_jobs, nj, tls_js_done);
+    for (i = 0; i < g_web_nscripts; i++) {
+        struct web_script *sc = &web_scripts[i];
+        if (!was_pending[i])
+            continue;
         u_puts("UI JS ext url=");
         u_puts(sc->url);
         u_puts(" status=");
-        if (st < 0)
+        if (web_script_st[i] < 0)
             u_puts("-1");
         else
-            u_dec((u64)st);
+            u_dec((u64)web_script_st[i]);
         u_puts(" bytes=");
-        u_dec((u64)(st == 200 ? g_http_len : 0));
+        u_dec((u64)web_script_bl[i]);
         u_putc('\n');
-        if (st == 200 &&
-            g_web_script_pool_len + g_http_len <=
-                WEB_SCRIPT_POOL) {
-            int k;
-            sc->off = g_web_script_pool_len;
-            sc->len = g_http_len;
-            for (k = 0; k < g_http_len; k++)
-                web_script_pool[g_web_script_pool_len++] =
-                    (char)g_http_body[k];
-            sc->state = 1;
-        } else {
-            sc->state = 2;
-        }
     }
     js_begin_page(g_web_url, g_web_title);
     for (i = 0; i < g_web_nscripts; i++) {
@@ -35797,15 +36803,23 @@ static void web_submit_form(int si)
         int inc = 0, el;
         if (F->form != form || !F->name[0])
             continue;
+        if (F->dis)
+            continue; /* FORMS-S2: a disabled control is
+                         never successful */
         switch (F->type) {
         case FT_TEXT:
         case FT_PASS:
         case FT_HIDDEN:
         case FT_AREA:
-        case FT_SELECT:
             inc = 1;
             break;
+        case FT_SELECT:
+            /* FORMS-S2: only with a selection (always
+               true unless a script cleared it) */
+            inc = F->selidx >= 0;
+            break;
         case FT_CHECK:
+        case FT_RADIO:
             inc = F->checked;
             break;
         case FT_SUBMIT:
@@ -36514,6 +37528,9 @@ static void draw_browser(void)
 {
     int can_back = g_web_hist_i > 0;
     int can_fwd = g_web_hist_i + 1 < g_web_hist_n;
+    /* FORMS-S2: the dropdown anchor is this frame's
+       business - the select's draw below re-records it */
+    g_web_dd_anchor = -1;
     draw_app_header("浏览器");
     /* toolbar: history back / forward + the address bar */
     fill_round_rect(24, 208, 126, 88, 16,
@@ -36744,7 +37761,9 @@ static void draw_browser(void)
                     if (F->type == FT_CHECK) {
                         fill_round_rect(WEB_MARGIN, y + 10,
                                         40, 40, 6,
-                                        F->checked
+                                        F->dis
+                                            ? PX(51, 65, 85)
+                                            : F->checked
                                             ? PX(37, 99, 235)
                                             : PX(30, 41, 59));
                         if (F->checked)
@@ -36753,7 +37772,36 @@ static void draw_browser(void)
                                       COL_WHITE);
                         draw_text_n(
                             WEB_MARGIN + 56, y + 16, 1,
-                            PX(226, 232, 240),
+                            F->dis ? PX(100, 116, 139)
+                                   : PX(226, 232, 240),
+                            F->label[0] ? F->label : F->name,
+                            web_slen(F->label[0] ? F->label
+                                                  : F->name),
+                            0);
+                    } else if (F->type == FT_RADIO) {
+                        /* FORMS-S2: a round button - a
+                           filled ring when unchecked, a
+                           blue disc with a white core
+                           when checked */
+                        fill_round_rect(WEB_MARGIN, y + 10,
+                                        40, 40, 20,
+                                        F->dis
+                                            ? PX(51, 65, 85)
+                                            : F->checked
+                                            ? PX(37, 99, 235)
+                                            : PX(30, 41, 59));
+                        if (F->checked)
+                            fill_round_rect(
+                                WEB_MARGIN + 12, y + 22,
+                                16, 16, 8, COL_WHITE);
+                        else
+                            fill_round_rect(
+                                WEB_MARGIN + 6, y + 16,
+                                28, 28, 14, PX(15, 23, 42));
+                        draw_text_n(
+                            WEB_MARGIN + 56, y + 16, 1,
+                            F->dis ? PX(100, 116, 139)
+                                   : PX(226, 232, 240),
                             F->label[0] ? F->label : F->name,
                             web_slen(F->label[0] ? F->label
                                                   : F->name),
@@ -36761,24 +37809,47 @@ static void draw_browser(void)
                     } else if (F->type == FT_SUBMIT) {
                         fill_round_rect(WEB_MARGIN, y + 6, 320,
                                         64, 12,
-                                        PX(37, 99, 235));
+                                        F->dis
+                                            ? PX(51, 65, 85)
+                                            : PX(37, 99, 235));
                         draw_text_c(WEB_MARGIN + 160, y + 24,
                                     1, COL_WHITE,
                                     F->label[0] ? F->label
                                                  : "提交");
                     } else if (F->type == FT_SELECT) {
-                        static char stxt[192];
-                        int sn = 0;
+                        /* FORMS-S2: the selected option's
+                           text and a dropdown triangle;
+                           the draw also records the
+                           field's screen position - the
+                           open panel anchors to it */
+                        int tx0 = WEB_MARGIN + WEB_TEXTW -
+                                  64;
+                        if (L->field == g_web_selopen)
+                            g_web_dd_anchor = y;
                         fill_round_rect(WEB_MARGIN, y + 8,
                                         WEB_TEXTW, 60, 10,
-                                        PX(30, 41, 59));
-                        web_cat(stxt, &sn, (int)sizeof stxt,
-                                F->disp);
-                        web_cat(stxt, &sn, (int)sizeof stxt,
-                                " · 选择不支持");
+                                        F->dis
+                                            ? PX(51, 65, 85)
+                                            : PX(30, 41, 59));
                         draw_text_n(WEB_MARGIN + 20, y + 26, 1,
-                                    PX(148, 163, 184), stxt,
-                                    sn, 0);
+                                    F->dis
+                                        ? PX(100, 116, 139)
+                                        : PX(226, 232, 240),
+                                    F->disp, web_slen(F->disp),
+                                    0);
+                        {
+                            /* a small filled triangle,
+                               three shrinking bars */
+                            u32 tc = F->dis
+                                         ? PX(100, 116, 139)
+                                         : PX(148, 163, 184);
+                            fill_rect(tx0 + 8, y + 26, 32, 6,
+                                      tc);
+                            fill_rect(tx0 + 13, y + 32, 22,
+                                      6, tc);
+                            fill_rect(tx0 + 18, y + 38, 12,
+                                      6, tc);
+                        }
                     } else {
                         /* text / password / textarea: the
                            input box - value tail-fitted,
@@ -36823,8 +37894,10 @@ static void draw_browser(void)
                             }
                             draw_text_n(WEB_MARGIN + 20,
                                         y + 24, 1,
-                                        PX(226, 232, 240), v,
-                                        web_slen(v), 0);
+                                        F->dis
+                                            ? PX(100, 116, 139)
+                                            : PX(226, 232, 240),
+                                        v, web_slen(v), 0);
                             if (editing)
                                 fill_rect(
                                     WEB_MARGIN + 24 +
@@ -37119,16 +38192,139 @@ static void draw_browser(void)
                             PX(37, 99, 235));
             draw_text_c(928, 2292, 1, COL_WHITE, "存图");
         }
+        if (g_web_selopen >= 0 &&
+            g_web_selopen < g_web_nfields) {
+            /* FORMS-S2: the select dropdown panel, drawn
+               over the page and anchored to the field's
+               frame position (above it when the space
+               below runs out); the geometry is published
+               in g_web_dd_* for web_hit, the row window
+               follows g_web_seloff */
+            struct web_field *F =
+                &web_fields[g_web_selopen];
+            int vis = F->nopt < WEB_DD_VIS ? F->nopt
+                                           : WEB_DD_VIS;
+            if (vis <= 0) {
+                g_web_selopen = -1;
+            } else {
+                int ph = vis * WEB_DD_ROWH + 16, py, r;
+                if (g_web_seloff > F->nopt - vis)
+                    g_web_seloff = F->nopt - vis;
+                if (g_web_seloff < 0)
+                    g_web_seloff = 0;
+                py = (g_web_dd_anchor >= 0
+                          ? g_web_dd_anchor + 84
+                          : WEB_TOP + 24);
+                if (py + ph > WEB_BOT - 8)
+                    py = (g_web_dd_anchor >= 0
+                              ? g_web_dd_anchor
+                              : WEB_TOP + 24) -
+                         ph - 12;
+                if (py < WEB_TOP)
+                    py = WEB_TOP;
+                if (py + ph > WEB_BOT)
+                    py = WEB_BOT - ph;
+                g_web_dd_y0 = py;
+                g_web_dd_y1 = py + ph;
+                fill_round_rect(WEB_MARGIN - 8, py,
+                                WEB_TEXTW + 16, ph, 14,
+                                PX(2, 6, 23));
+                fill_round_rect(WEB_MARGIN - 4, py + 4,
+                                WEB_TEXTW + 8, ph - 8, 10,
+                                PX(30, 41, 59));
+                for (r = 0; r < vis; r++) {
+                    int oi = g_web_seloff + r;
+                    struct web_opt *O =
+                        &web_opts[F->opt0 + oi];
+                    int ry = py + 8 + r * WEB_DD_ROWH;
+                    const char *ot = O->text[0]
+                                         ? O->text
+                                         : O->value;
+                    if (oi == F->selidx)
+                        fill_round_rect(
+                            WEB_MARGIN, ry + 4, WEB_TEXTW,
+                            WEB_DD_ROWH - 8, 8,
+                            PX(37, 99, 235));
+                    draw_text_n(WEB_MARGIN + 20, ry + 20,
+                                1,
+                                O->dis ? PX(100, 116, 139)
+                                       : PX(226, 232, 240),
+                                ot, web_slen(ot), 0);
+                }
+                if (g_web_seloff > 0)
+                    draw_text_n(WEB_MARGIN + WEB_TEXTW - 44,
+                                py + 12, 1, PX(148, 163, 184),
+                                "^", 1, 0);
+                if (g_web_seloff + vis < F->nopt)
+                    draw_text_n(WEB_MARGIN + WEB_TEXTW - 44,
+                                py + ph - 48, 1,
+                                PX(148, 163, 184), "v", 1, 0);
+            }
+        }
     }
+}
+
+/* FORMS-S2: a tap on a dropdown row - a disabled option
+   is ignored (the panel stays open), any other row
+   becomes the selection; the change event fires only
+   when the selection actually moved */
+static void web_select_pick(int oi)
+{
+    int fi = g_web_selopen;
+    struct web_field *F;
+    struct web_opt *O;
+    int changed;
+    if (fi < 0 || fi >= g_web_nfields)
+        return;
+    F = &web_fields[fi];
+    if (oi < 0 || oi >= F->nopt)
+        return;
+    O = &web_opts[F->opt0 + oi];
+    if (O->dis) {
+        u_puts("UI WEB selskip i=");
+        u_dec((u64)fi);
+        u_puts(" idx=");
+        u_dec((u64)oi);
+        u_putc('\n');
+        return;
+    }
+    changed = oi != F->selidx;
+    F->selidx = oi;
+    web_select_sync(fi);
+    g_web_selopen = -1;
+    u_puts("UI WEB selpick i=");
+    u_dec((u64)fi);
+    u_puts(" name=");
+    u_puts(F->name);
+    u_puts(" idx=");
+    u_dec((u64)oi);
+    u_puts(" value=");
+    u_puts(F->value);
+    u_putc('\n');
+    draw_browser();
+    present();
+    if (changed && F->node > 0)
+        js_dom_change(F->node);
 }
 
 /* FORMS-S1: a tap on a control - a text-like field enters
    the keyboard edit (the address bar's channel), a
-   checkbox toggles, a submit control submits its form, a
-   select only reports itself (read-only by design) */
+   checkbox toggles, a submit control submits its form.
+   FORMS-S2: a select opens its dropdown, a radio selects
+   itself (and unselects its group), a disabled control
+   only reports itself, a readonly text field focuses
+   but the keyboard handler takes no input for it */
 static void web_field_tap(int fi)
 {
     struct web_field *F = &web_fields[fi];
+    if (F->dis) {
+        u_puts("UI WEB fdis i=");
+        u_dec((u64)fi);
+        u_puts(" name=");
+        u_puts(F->name);
+        u_putc('\n');
+        return;
+    }
     if (F->type == FT_TEXT || F->type == FT_PASS ||
         F->type == FT_AREA) {
         g_web_fedit = fi;
@@ -37137,6 +38333,8 @@ static void web_field_tap(int fi)
         u_dec((u64)fi);
         u_puts(" name=");
         u_puts(F->name);
+        if (F->ro)
+            u_puts(" ro=1");
         u_putc('\n');
         draw_browser();
         present();
@@ -37153,18 +38351,69 @@ static void web_field_tap(int fi)
         u_putc('\n');
         draw_browser();
         present();
+        if (F->node > 0)
+            js_dom_change(F->node);
+        return;
+    }
+    if (F->type == FT_RADIO) {
+        int was = F->checked;
+        if (!was) {
+            web_radio_clear_group(fi);
+            F->checked = 1;
+        }
+        u_puts("UI WEB radio i=");
+        u_dec((u64)fi);
+        u_puts(" name=");
+        u_puts(F->name);
+        u_puts(" on=1");
+        u_putc('\n');
+        draw_browser();
+        present();
+        if (!was && F->node > 0)
+            js_dom_change(F->node);
         return;
     }
     if (F->type == FT_SUBMIT) {
         web_submit_form(fi);
         return;
     }
-    /* select: read-only, honestly reported, no fake menu */
-    u_puts("UI WEB selectro i=");
-    u_dec((u64)fi);
-    u_puts(" name=");
-    u_puts(F->name);
-    u_putc('\n');
+    if (F->type == FT_SELECT) {
+        if (F->nopt <= 0) {
+            u_puts("UI WEB selnone i=");
+            u_dec((u64)fi);
+            u_putc('\n');
+            return;
+        }
+        g_web_fedit = -1; /* an edit elsewhere is over */
+        g_web_selopen = fi;
+        g_web_seloff = F->selidx > 0 ? F->selidx : 0;
+        if (g_web_seloff > F->nopt - WEB_DD_VIS)
+            g_web_seloff = F->nopt - WEB_DD_VIS;
+        if (g_web_seloff < 0)
+            g_web_seloff = 0;
+        g_web_dd_dragacc = 0;
+        u_puts("UI WEB selopen i=");
+        u_dec((u64)fi);
+        u_puts(" name=");
+        u_puts(F->name);
+        u_puts(" opts=");
+        u_dec((u64)F->nopt);
+        u_puts(" sel=");
+        u_dec((u64)F->selidx);
+        u_putc('\n');
+        draw_browser();
+        present();
+        /* the panel geometry this frame published, so
+           the driver can tap rows */
+        u_puts("UI WEB selgeom y0=");
+        u_dec((u64)g_web_dd_y0);
+        u_puts(" y1=");
+        u_dec((u64)g_web_dd_y1);
+        u_puts(" off=");
+        u_dec((u64)g_web_seloff);
+        u_putc('\n');
+        return;
+    }
 }
 
 /* JS-S2: follow a script-requested navigation out of a
@@ -37291,6 +38540,29 @@ static void web_hit(int tx, int ty)
         }
         return;
     }
+    if (g_web_selopen >= 0 && g_web_state == 1) {
+        /* FORMS-S2: the open dropdown claims every tap -
+           a row picks (a disabled row is ignored), a tap
+           in the panel's padding keeps it open, a tap
+           anywhere else closes it and is spent */
+        struct web_field *F = &web_fields[g_web_selopen];
+        int vis = F->nopt < WEB_DD_VIS ? F->nopt
+                                       : WEB_DD_VIS;
+        if (tx >= WEB_MARGIN - 8 &&
+            tx < WEB_MARGIN + WEB_TEXTW + 8 &&
+            ty >= g_web_dd_y0 && ty < g_web_dd_y1) {
+            int r = (ty - g_web_dd_y0 - 8) / WEB_DD_ROWH;
+            if (r >= 0 && r < vis &&
+                g_web_seloff + r < F->nopt)
+                web_select_pick(g_web_seloff + r);
+            return;
+        }
+        g_web_selopen = -1;
+        u_puts("UI WEB selclose\n");
+        draw_browser();
+        present();
+        return;
+    }
     if (g_web_state == 1) {
         /* JS-S2: the node pass runs first - an element
            with a click listener claims its whole line
@@ -37390,6 +38662,14 @@ static void web_hit(int tx, int ty)
 
 static void web_key(int ch)
 {
+    if (g_web_selopen >= 0 && ch == 0x1B) {
+        /* FORMS-S2: Esc closes an open dropdown */
+        g_web_selopen = -1;
+        u_puts("UI WEB selclose esc\n");
+        draw_browser();
+        present();
+        return;
+    }
     if (g_web_sedit) {
         /* WEB-S3: search box editing on the address
            bar's keyboard channel (printable ASCII;
@@ -37466,6 +38746,11 @@ static void web_key(int ch)
             g_web_fedit = -1;
             draw_browser();
             present();
+            return;
+        }
+        if (F->ro) {
+            /* FORMS-S2: readonly - the field holds the
+               focus (and the caret) but takes no input */
             return;
         }
         if (ch == 0x08) {
@@ -41672,12 +42957,44 @@ void ui_main(const void *dtb_ptr)
                 present();
             } else if (g_state == STATE_APP &&
                        app_at(g_app)->page == 25) {
-                /* browser: drag scrolls the page in pixels */
-                g_web_scroll -= ev_drag_dy;
-                if (g_web_scroll < 0)
-                    g_web_scroll = 0;
-                if (g_web_scroll > web_max_scroll())
-                    g_web_scroll = web_max_scroll();
+                if (g_web_selopen >= 0) {
+                    /* FORMS-S2: with a dropdown open the
+                       drag scrolls its option list, not
+                       the page */
+                    struct web_field *F =
+                        &web_fields[g_web_selopen];
+                    int vis = F->nopt < WEB_DD_VIS
+                                  ? F->nopt
+                                  : WEB_DD_VIS;
+                    int maxoff = F->nopt - vis, before =
+                        g_web_seloff;
+                    if (maxoff < 0)
+                        maxoff = 0;
+                    g_web_dd_dragacc -= ev_drag_dy;
+                    while (g_web_dd_dragacc >= WEB_DD_ROWH) {
+                        g_web_dd_dragacc -= WEB_DD_ROWH;
+                        if (g_web_seloff < maxoff)
+                            g_web_seloff++;
+                    }
+                    while (g_web_dd_dragacc <= -WEB_DD_ROWH) {
+                        g_web_dd_dragacc += WEB_DD_ROWH;
+                        if (g_web_seloff > 0)
+                            g_web_seloff--;
+                    }
+                    if (g_web_seloff != before) {
+                        u_puts("UI WEB seloff n=");
+                        u_dec((u64)g_web_seloff);
+                        u_putc('\n');
+                    }
+                } else {
+                    /* browser: drag scrolls the page in
+                       pixels */
+                    g_web_scroll -= ev_drag_dy;
+                    if (g_web_scroll < 0)
+                        g_web_scroll = 0;
+                    if (g_web_scroll > web_max_scroll())
+                        g_web_scroll = web_max_scroll();
+                }
                 draw_browser();
                 present();
             }

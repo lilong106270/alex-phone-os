@@ -64,6 +64,19 @@ Routes:
                log records the raw POST body verbatim.
   /welcome     FORMS-S1: greets alex when the auth cookie
                arrives, says 未登录 otherwise
+  /form2.html  FORMS-S2: one POST form - two selects
+               (one with a selected + a disabled option
+               and a text-valued option, one with ten
+               options), two radio groups, a checkbox, a
+               readonly and a disabled text field, a
+               disabled checked checkbox, a named submit;
+               a script counts change events into #out
+               and a #setbtn paragraph drives selectedIndex
+               / value / checked writes whose readbacks
+               land in #out2
+  /fecho       FORMS-S2 (POST only): logs the raw body
+               verbatim (like /login) and returns a page
+               listing the decoded pairs in order
   anything else: 404 with a tiny page
 
 Every request is logged (`WEBTEST GET <path> -> <status>`)
@@ -448,6 +461,115 @@ FORM = """<!DOCTYPE html>
 <select name="city"><option value="wx">无锡</option><option value="sh">上海</option></select>
 <input type="submit" value="登录">
 </form>
+</body>
+</html>
+"""
+
+
+# FORMS-S2 page. Control order is the contract, as with
+# FORM: city select (wx / sh / bj-disabled / 苏州 selected
+# with NO value attr, so its submitted value is its
+# text), color select (ten options r..t), size radios
+# (s / m checked / l), ship radios (kd / zt, none
+# checked), agree checkbox, inv readonly text, coupon
+# disabled text, vip disabled checked checkbox, go
+# submit. The script counts change events into #out and
+# #setbtn performs the JS-write leg (selectedIndex,
+# select value, radio checked) with readbacks in #out2.
+FORM2 = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>表单二页</title>
+</head>
+<body>
+<h1>表单二测试</h1>
+<p id="out">CHG 0</p>
+<p id="out2">SET -</p>
+<p id="setbtn">JSSET</p>
+<form action="/fecho" method="post">
+<p>城市</p>
+<select name="city" id="fcity"><option value="wx">无锡</option><option value="sh">上海</option><option value="bj" disabled>北京</option><option selected>苏州</option></select>
+<p>颜色</p>
+<select name="color" id="fcolor"><option value="r">红</option><option value="o">橙</option><option value="y">黄</option><option value="g">绿</option><option value="c">青</option><option value="b">蓝</option><option value="p">紫</option><option value="k">黑</option><option value="w">白</option><option value="t">茶</option></select>
+<p>大小</p>
+<input type="radio" name="size" id="sz1" value="s">小号
+<input type="radio" name="size" id="sz2" value="m" checked>中号
+<input type="radio" name="size" id="sz3" value="l">大号
+<p>方式</p>
+<input type="radio" name="ship" id="sh1" value="kd">送货
+<input type="radio" name="ship" id="sh2" value="zt">自提
+<p>同意</p>
+<input type="checkbox" name="agree" id="fag" value="yes">同意
+<p>单号</p>
+<input type="text" name="inv" value="INV-7" readonly>
+<p>礼品码</p>
+<input type="text" name="coupon" value="CODE9" disabled>
+<input type="checkbox" name="vip" value="1" checked disabled>会员
+<input type="submit" name="go" value="提交">
+</form>
+<script>
+var nch = 0;
+function bump(tag, v) {
+  nch++;
+  document.getElementById("out").textContent =
+    "CHG " + nch + " " + tag + "=" + v;
+}
+var c = document.getElementById("fcity");
+c.addEventListener("change", function () {
+  bump("city", c.value + ":" + c.selectedIndex);
+});
+var cl = document.getElementById("fcolor");
+cl.addEventListener("change", function () {
+  bump("color", cl.value + ":" + cl.selectedIndex);
+});
+var ag = document.getElementById("fag");
+ag.addEventListener("change", function () {
+  bump("agree", ag.checked ? "1" : "0");
+});
+var sz1 = document.getElementById("sz1");
+var sz2 = document.getElementById("sz2");
+var sz3 = document.getElementById("sz3");
+function szchg(r) {
+  r.addEventListener("change", function () {
+    bump("size", r.value);
+  });
+}
+szchg(sz1); szchg(sz2); szchg(sz3);
+var sh1 = document.getElementById("sh1");
+sh1.addEventListener("change", function () {
+  bump("ship", sh1.value);
+});
+document.getElementById("setbtn").addEventListener(
+  "click", function () {
+    c.selectedIndex = 0;
+    cl.value = "b";
+    sz3.checked = true;
+    document.getElementById("out2").textContent =
+      "SET city=" + c.value + ":" + c.selectedIndex +
+      " color=" + cl.value + ":" + cl.selectedIndex +
+      " m=" + (sz2.checked ? "1" : "0") +
+      " l=" + (sz3.checked ? "1" : "0");
+  });
+</script>
+</body>
+</html>
+"""
+
+
+def _fecho_page(body):
+    pairs = urllib.parse.parse_qsl(body,
+                                   keep_blank_values=True)
+    lines = [f"<p>{n} {v}</p>" for n, v in pairs]
+    return """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>表单回显</title>
+</head>
+<body>
+<h1>表单回显</h1>
+""" + "\n".join(lines) + """
 </body>
 </html>
 """
@@ -1691,6 +1813,7 @@ ROUTES = {
     "/style.html": (200, STYLE),
     "/par.html": (200, PAR),
     "/form.html": (200, FORM),
+    "/form2.html": (200, FORM2),
     "/saveimg.html": (200, SAVEIMG),
     "/js.html": (200, JSMAIN),
     "/jsnav.html": (200, JSNAV),
@@ -1995,6 +2118,13 @@ class Handler(BaseHTTPRequestHandler):
             q = (params.get("q") or [""])[0]
             self._log_post(200, body)
             self._send_page(DOMFORM_OK.replace("{q}", q))
+            return
+        if path == "/fecho":
+            # FORMS-S2: the raw body is the evidence
+            # (logged verbatim); the page lists the
+            # decoded pairs in submission order
+            self._log_post(200, body)
+            self._send_page(_fecho_page(body))
             return
         if path == "/login":
             params = urllib.parse.parse_qs(body)

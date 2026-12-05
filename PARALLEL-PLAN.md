@@ -59,11 +59,12 @@
   （`TC[4]`＋当前槽下标；`tcp_input` 按三元组分发、本地端口扫描避撞、每槽独立
   状态机/重传计时），旧消费者恒驱动槽 0、行为逐字不变。浏览器 http 取图改
   **并行引擎**（至多 4 并发、完成即解码、重定向回队列 ≤3 跳、结果记录制使
-  `UI WEB img` 标记仍按注册序打印）；https 图仍串行（TLS 一次一会话）。
+  `UI WEB img` 标记仍按注册序打印）；https 图仍串行（TLS 一次一会话，
+  **已由 TLS-S4 销账，见下 TLS-S4 条**）。
   ui-drive 新 par 模式 PASS：8 图页每图宿主延迟 300ms，取图窗口串行基线
   2.53s → 并行 **0.71s（28%）**、串口实证 `maxconn=4`、像素/正文全等；libpng
   外站页 8 图全解码 fetch 980ms。WEB_MAXIMG 6→8。30 模式有效全 PASS、门禁
-  不变、字库未动。残余：并发上限 4、https 图串行、无 IPv6（不变）、DNS 单发
+  不变、字库未动。残余：并发上限 4、https 图串行（**已由 TLS-S4 销账**）、无 IPv6（不变）、DNS 单发
   查询不变。细节见 CHECKPOINT.md TCP-S2 节。
 - **NET-S2 地图联网实时拉块（2026-12-01 收官）**：标准层内嵌未命中时经 NET-S1
   栈实时取块进同一 LRU。取舍＝**代理转码**（tools/tile-proxy.py :8125 用与
@@ -989,3 +990,91 @@
   与 grid-area 不支持、% gap 不解算。**布局三件
   套＋表格＋grid 至此齐全。**细节见 CHECKPOINT.md
   CSS-S9 节。
+
+- **WS-S1 WebSocket（2026-12-05 收官，RFC 6455
+  客户端子集＋JS API 子集，JS-S3 残余销账）**：
+  ui.c 新 WS 引擎＋jsrun.c 新 PhoneWebSocket 类；
+  双路都走 web 代理 CONNECT 隧道——ws 明文走 TCP
+  引擎槽非阻塞增量、wss 走独立 tls_conn（握手同
+  步、JSF https 串行先例）；握手 Accept 校验、分
+  片重组、ping→pong、close 握手、发送必掩码；连
+  接 ≤2、单消息 ≤64KiB（超限 close 1009）。JS
+  API：构造/readyState/send/close/on* 四事件＋
+  addEventListener、页面卸载关连接；**二进制帧
+  转 base64 字符串交付（明标）**、子协议不协商。
+  ws 模式全腿 PASS：onopen、服务端推帧双路交付、
+  echo 逐字、二进制 base64、close 1000、夹具实
+  证客机 pong、死口 onerror＋close 1006；wss 腿
+  握手＋echo＋close 1000 全过（测试 PKI 链口径）。
+  本步定罪修复 tls cfg 栈悬空一处（cfg 移进连接
+  结构体）。**52 模式 51 PASS＋1 环境单列**
+  （search，Bing 出口窗同族）。窗口内 VM 两度换
+  代、工具链按流程恢复、根束两度刷新（恒 121 根
+  仅第 120 号）。门禁不变；字库未动；UI 构建
+  39,375,632 B／MD5 c0c2d16e…。**无新包**（商店仍
+  23 包）。残余：无 Blob/ArrayBuffer、bufferedAmount、
+  removeEventListener、permessage-deflate；wss 握
+  手同步阻塞泵。**脚本网络面（fetch/XHR/WebSocket）
+  至此齐全。**细节见 CHECKPOINT.md WS-S1 节。
+- **FORMS-S2 表单补完（2026-12-05 收官，select
+  可交互＋radio 组语义，FORMS-S1 明标缺口销账）**：
+  select 解析全 option（value/selected/disabled、
+  value 缺省取文本）、点击弹下拉（8 行可见＋拖拽
+  滚动、disabled 行不选、选后回显）、JS value/
+  selectedIndex 读写＋点选发 change、提交按
+  name=value；radio 独立类型同 name 组单选互斥
+  （点选/JS checked 均联动清组友、已选项重点不
+  重发 change、只交选中项）；disabled 全类型真
+  禁用（不聚焦不提交）、readonly 可聚焦不改值。
+  **新 forms2 模式全腿 PASS**（下拉展开/滚动/点
+  选/change 计数/JS 三写读回/两腿提交 body 与站
+  点日志逐字节对拍）；forms 模式零回归全 PASS
+  （顺手修测试站 /login 一处 parse_qs 笔误）。
+  真页旁证：Wikipedia 门户页实载出真 radio 组
+  （amount×8＋monthly×2）；select 真页证据未单
+  独取到、如实记。**53 模式 52 PASS＋1 环境单
+  列**（search，Bing 出口窗同族）。链中 VM 换
+  代一次、断点续跑＋根束刷新（恒 121 根仅第
+  120 号）后 https 转 PASS。门禁不变；字库未
+  动；UI 构建 39,384,144 B／MD5 68e4dbfc…。
+  **无新包**（商店仍 23 包）。残余：multiple
+  按单选、选项池 96 上限、无 options 集合 API、
+  下拉无键盘导航。**表单明标缺口至此全销账。**
+  细节见 CHECKPOINT.md FORMS-S2 节。
+- **TLS-S4 并发 TLS 连接（2026-12-05 收官，TCP-S2
+  明标残余「https 图仍串行」销账）**：TLS 串行路
+  径全局缓冲对象化（tls_xport：tcpi/rx_off/
+  block/stage 48KiB/raw 18KiB/app 16KiB/conn 全
+  挂连接对象；tls.h 握手状态本就在 tls_conn 内）；
+  新并发引擎 TLS_PAR_N=4（与 TCP 4 槽对齐、每
+  会话另备 256KiB 响应缓冲），相位机 tcp→
+  CONNECT 隧道→握手→协同读，3xx ≤3 跳重入队、
+  完成走同一 web_split_response（Set-Cookie 同
+  路收割）；图片/外部 CSS/外部脚本三消费者接入
+  （标记仍按文档序）。**附带密码学加速**：P-256
+  mulmod 改 Barrett 约化（标量乘 36.6→1.25ms、
+  fuzz 90 万例与旧实现全等）、RSA modexp 改
+  Montgomery 乘法（对 python pow 30/30）；原生
+  全握手 217→94ms、客机握手 ~650→~100ms。
+  **新 tlspar 模式全腿 PASS**：本地 PKI 4 图页
+  （各 300ms 宿主延迟）TLS 1.2 fetch **720ms**、
+  1.3 **535ms**，同构建串行基线 1727/1489ms →
+  **2.41×/2.81×**；宿主日志实证 4 图峰值同时在
+  飞；4/4 图像素精确；混合页（https 表+2 图+
+  脚本）全走引擎；并发下错 CA 仍拒（err=cert、
+  好图照载）。**56 模式 47 PASS＋9 环境单列**
+  （css3/4/6/7/8/9＝出口对 openbsd 走 TLS 直通、
+  真 LE 新层级链与 TLS-S2 期验证器名称匹配不
+  合、本地腿全 PASS；flexprobe＝真门户页 CSS
+  漂移；nettiles/sattiles＝出口图块拉取；search
+  ＝Bing 漂移）。新发现既有缺陷单列待修：
+  web_split_response 的 Content-Length 扫描大小
+  写敏感且未锚定行首，遇小写响应头＋
+  access-control-expose-headers 值内含
+  "Content-Length" 时误钳 body=0（串行/引擎同
+  病、非本步引入）。门禁不变；字库未动；UI 构
+  建 39,394,432 B。残余：握手在相位转换内阻塞
+  执行（~100ms/连接）、无会话复用、引擎仅
+  GET、JSF 的 https fetch/XHR 仍串行、加载器相
+  位间不重叠（混合页并发只在同类资源内成立）。
+  细节见 CHECKPOINT.md TLS-S4 节。

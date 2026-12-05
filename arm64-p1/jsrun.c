@@ -232,9 +232,14 @@ static JSValue js_clear_fn(JSContext *ctx, JSValueConst this_val,
  * get/set/removeAttribute, id/className/title, value +
  * checked against the FORMS-S1 field model, style
  * display/color/backgroundColor, addEventListener
- * ('click' only, bubbling), createElement, appendChild,
+ * ('click', bubbling), createElement, appendChild,
  * parentElement, children (a snapshot array), document
- * .body/.documentElement. DOM-S3 adds: classList
+ * .body/.documentElement. FORMS-S2 adds: addEventListener
+ * ('change', bubbling, fired by ui.c for user-driven
+ * control changes only - programmatic sets stay silent,
+ * as in a browser) and selectedIndex on selects (the
+ * field model, or the option children's selected
+ * attributes for script-built selects). DOM-S3 adds: classList
  * (add/remove/contains/toggle over the class attribute),
  * removeChild (detach, re-appendable), and
  * insertAdjacentHTML (all four positions). JS-S4 adds:
@@ -279,6 +284,14 @@ extern int dom_field_value(int fi, char *buf, int cap);
 extern void dom_field_set_value(int fi, const char *val);
 extern int dom_field_checked(int fi);
 extern void dom_field_set_checked(int fi, int on);
+extern int dom_field_selidx(int fi);
+extern void dom_field_set_selidx(int fi, int idx);
+extern int dom_node_selidx(int n);
+extern void dom_node_set_selidx(int n, int idx);
+extern int dom_node_select_value(int n, char *buf,
+                                 int cap);
+extern void dom_node_select_set_value(int n,
+                                      const char *val);
 extern void dom_set_clickflag(int n, int on);
 extern void js_host_after_burst(void);
 /* JS-S4 */
@@ -311,6 +324,7 @@ static unsigned char g_cs_filled[JS_DOM_MAXNODES];
 
 struct js_listener {
     int node;
+    int type; /* 0 = click, 1 = change (FORMS-S2) */
     JSValue fn;
 };
 static struct js_listener g_listeners[JS_MAX_LISTENERS];
@@ -552,6 +566,14 @@ static JSValue js_el_html_set(JSContext *ctx,
 }
 
 /* ----- form values (the FORMS-S1 field model) ----- */
+static int js_el_is_select(int node)
+{
+    char tag[24];
+    if (node < 0)
+        return 0;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    return strcmp(tag, "select") == 0;
+}
 static JSValue js_el_value_get(JSContext *ctx,
                                JSValueConst this_val)
 {
@@ -564,6 +586,11 @@ static JSValue js_el_value_get(JSContext *ctx,
         dom_field_value(fi, buf, (int)sizeof buf);
         return JS_NewString(ctx, buf);
     }
+    if (js_el_is_select(node) &&
+        dom_node_select_value(node, buf, (int)sizeof buf) >= 0)
+        /* FORMS-S2: a script-built select's value is its
+           selected option's value */
+        return JS_NewString(ctx, buf);
     return js_attr_get(ctx, this_val, "value");
 }
 static JSValue js_el_value_set(JSContext *ctx,
@@ -576,10 +603,42 @@ static JSValue js_el_value_set(JSContext *ctx,
         fi = dom_node_field(node);
         if (fi >= 0)
             dom_field_set_value(fi, s);
+        else if (js_el_is_select(node))
+            dom_node_select_set_value(node, s);
         else
             dom_set_attr(node, "value", s);
     }
     JS_FreeCString(ctx, s);
+    return JS_UNDEFINED;
+}
+/* FORMS-S2: selectedIndex against the field model, or
+   the option children's selected attributes for a
+   script-built select */
+static JSValue js_el_selidx_get(JSContext *ctx,
+                                JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val), fi;
+    if (node < 0)
+        return JS_NewInt32(ctx, -1);
+    fi = dom_node_field(node);
+    if (fi >= 0)
+        return JS_NewInt32(ctx, dom_field_selidx(fi));
+    return JS_NewInt32(ctx, dom_node_selidx(node));
+}
+static JSValue js_el_selidx_set(JSContext *ctx,
+                                JSValueConst this_val,
+                                JSValueConst arg)
+{
+    int node = js_el_node(ctx, this_val), fi;
+    int32_t v = -1;
+    if (node < 0)
+        return JS_UNDEFINED;
+    JS_ToInt32(ctx, &v, arg);
+    fi = dom_node_field(node);
+    if (fi >= 0)
+        dom_field_set_selidx(fi, v);
+    else
+        dom_node_set_selidx(node, v);
     return JS_UNDEFINED;
 }
 static JSValue js_el_checked_get(JSContext *ctx,
@@ -1428,13 +1487,17 @@ static JSValue js_el_addlistener(JSContext *ctx,
         !JS_IsFunction(ctx, argv[1]))
         return JS_UNDEFINED;
     ty = JS_ToCString(ctx, argv[0]);
-    if (ty && strcmp(ty, "click") == 0 &&
+    if (ty && (strcmp(ty, "click") == 0 ||
+               strcmp(ty, "change") == 0) &&
         g_nlisteners < JS_MAX_LISTENERS) {
         g_listeners[g_nlisteners].node = node;
+        g_listeners[g_nlisteners].type =
+            strcmp(ty, "change") == 0 ? 1 : 0;
         g_listeners[g_nlisteners].fn =
             JS_DupValue(ctx, argv[1]);
         g_nlisteners++;
-        dom_set_clickflag(node, 1);
+        if (g_listeners[g_nlisteners - 1].type == 0)
+            dom_set_clickflag(node, 1);
     }
     JS_FreeCString(ctx, ty);
     return JS_UNDEFINED;
@@ -1507,6 +1570,8 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("innerHTML", js_el_html_get,
                    js_el_html_set),
     JS_CGETSET_DEF("value", js_el_value_get, js_el_value_set),
+    JS_CGETSET_DEF("selectedIndex", js_el_selidx_get,
+                   js_el_selidx_set),
     JS_CGETSET_DEF("checked", js_el_checked_get,
                    js_el_checked_set),
     JS_CGETSET_DEF("style", js_el_style_get, js_noop_set),
@@ -1677,13 +1742,21 @@ static JSValue js_doc_root_get(JSContext *ctx,
     return js_qs_common(ctx, "html", 0);
 }
 
-/* ----- click dispatch (called from ui.c's web_hit) ----- */
+/* ----- event dispatch (called from ui.c) -----
+ * js_dom_click: a tap, dispatched by web_hit. js_dom_
+ * change (FORMS-S2): a user-driven value change on a
+ * form control, dispatched by the control's own tap /
+ * pick path after the field state moved. Both bubble
+ * through the same chain walk; listeners fire only for
+ * their registered type. */
 struct js_click_job {
     int node;
+    int type; /* 0 = click, 1 = change */
 };
 static void js_click_body(void *arg)
 {
     struct js_click_job *j = (struct js_click_job *)arg;
+    const char *tname = j->type == 1 ? "change" : "click";
     int chain[64], nc = 0, n, i, k;
     /* the bubble chain is collected first: a handler may
        mutate the tree while it runs */
@@ -1695,14 +1768,15 @@ static void js_click_body(void *arg)
     for (i = 0; i < nc; i++) {
         JSValue ev = JS_NewObject(g_ctx);
         JS_SetPropertyStr(g_ctx, ev, "type",
-                          JS_NewString(g_ctx, "click"));
+                          JS_NewString(g_ctx, tname));
         JS_SetPropertyStr(g_ctx, ev, "target",
                           js_el_wrap(j->node));
         JS_SetPropertyStr(g_ctx, ev, "currentTarget",
                           js_el_wrap(chain[i]));
         for (k = 0; k < g_nlisteners; k++) {
             JSValue r, th;
-            if (g_listeners[k].node != chain[i])
+            if (g_listeners[k].node != chain[i] ||
+                g_listeners[k].type != j->type)
                 continue;
             th = js_el_wrap(chain[i]);
             g_js_interrupted = 0;
@@ -1722,19 +1796,30 @@ static void js_click_body(void *arg)
     js_host_after_burst();
 }
 
-void js_dom_click(int node)
+static void js_dom_event(int node, int type)
 {
     struct js_click_job job;
     char mbuf[80], tag[24];
     if (!g_ctx || node <= 0)
         return;
     dom_tag_name(node, tag, (int)sizeof tag);
-    snprintf(mbuf, sizeof mbuf, "domclick node=%d tag=%s",
-             node, tag);
+    snprintf(mbuf, sizeof mbuf, "dom%s node=%d tag=%s",
+             type == 1 ? "change" : "click", node, tag);
     js_host_marker(mbuf);
     job.node = node;
+    job.type = type;
     js_invoke((void *)js_click_body, &job,
               (void *)(g_js_stack + (1 << 20)));
+}
+
+void js_dom_click(int node)
+{
+    js_dom_event(node, 0);
+}
+
+void js_dom_change(int node)
+{
+    js_dom_event(node, 1);
 }
 
 /* ---------- JS-S3: fetch / XMLHttpRequest ----------

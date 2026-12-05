@@ -6412,6 +6412,655 @@ def main_par():
     return rc
 
 
+def main_http1():
+    """HTTP-S1: web_split_response header parsing. The
+    fixture (tools/tls-par-server.py) serves /ats.html and
+    /atsimg.png with the ATS response shape - all header
+    names lowercase, the real content-length NOT last, and
+    a trailing access-control-expose-headers line whose
+    value names "Content-Length" capitalised. The old
+    Content-Length scan in web_split_response was
+    case-sensitive and unanchored: it missed the real
+    lowercase line, matched the value's capitalised token,
+    found no ':' after it inside the head, and clamped
+    the body to 0 (the upload.wikimedia.org badge failure
+    recorded in TLS-S4). Legs:
+      1. serial path: the /ats.html document itself via
+         tls_https_get -> status/title/paragraph dump must
+         match the host extraction (pre-fix: title empty,
+         no paragraphs, body clamped to 0).
+      2. engine path: /atsimg.html's image via the TLS-S4
+         parallel engine -> img marker bytes must equal
+         the real PNG length with result=ok, and the
+         quadrant pixels must match (pre-fix: bytes=0,
+         result=fail).
+      3. plain-http regression: /page2.html through the
+         web proxy (canonical relayed headers) must render
+         exactly as the host extraction.
+    Evidence: logs/parallel-http1-serial.log,
+    logs/parallel-http1-{proxy,site,fixture}.log,
+    results/parallel-http1-{ats,atsimg}.png.
+    """
+    import re as _re
+    import ssl as _ssl
+    import urllib.request
+    tag = "parallel-http1"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    fixlog = os.path.join(ROOT, "logs", f"{tag}-fixture.log")
+    for p in (proxylog, sitelog, fixlog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    font_cps = _font_codepoints()
+    procs = []
+    procs.append(subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-proxy.py"),
+         proxylog, "8126"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    procs.append(subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-test-site.py"),
+         sitelog, "8130"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    procs.append(subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "tls-par-server.py"),
+         fixlog, "8450", "srv-rsa", "12"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    qemu = None
+    qmp = None
+    rc = 1
+
+    def serial_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def ensure_unlocked():
+        locks = log_count("UI LOCK", log)
+        unlocks = log_count("UI UNLOCK", log)
+        if locks > unlocks:
+            qmp.drag(540, 2360, 540, 1650)
+            if not wait_serial_count("UI UNLOCK", unlocks + 1,
+                                     30, log):
+                raise RuntimeError("could not unlock")
+            time.sleep(0.4)
+            open_home_app(qmp, log, "browser")
+            time.sleep(0.4)
+
+    def type_url(url):
+        off = _log_size(log)
+        for _attempt in (1, 2):
+            ensure_unlocked()
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log)
+            type_rich(qmp, url)
+            qmp.key("ret")
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if "UI WEB open url=" in serial_from(off):
+                    return off
+                time.sleep(0.3)
+        return off
+
+    def fetch_https(port, path):
+        ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = _ssl.CERT_NONE
+        with ctx.wrap_socket(socket.create_connection(
+                ("127.0.0.1", port), timeout=10)) as s:
+            s.sendall(f"GET {path} HTTP/1.0\r\n"
+                      "Host: x\r\n\r\n".encode())
+            data = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        head, _, body = data.partition(b"\r\n\r\n")
+        return head.decode("utf-8", "replace"), body
+
+    try:
+        for port in (8126, 8130, 8450):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"port {port} did "
+                                           "not come up")
+                    time.sleep(0.3)
+        steps = ["web proxy + test site + tls fixture up"]
+
+        # host-side fixture shape proof: the head the guest
+        # will split really is the ATS shape (lowercase
+        # names, expose-headers naming Content-Length last)
+        head, ats_body = fetch_https(8450, "/ats.html")
+        hlines = head.split("\r\n")
+        if not any(l.startswith("content-length: ")
+                   for l in hlines):
+            raise RuntimeError(f"fixture head lacks lowercase "
+                               f"content-length: {hlines!r}")
+        if not hlines[-1].startswith(
+                "access-control-expose-headers: "
+                "Content-Length"):
+            raise RuntimeError(f"fixture head does not end "
+                               f"with the expose line: "
+                               f"{hlines!r}")
+        steps.append(f"fixture /ats.html head is the ATS "
+                     f"shape; body {len(ats_body)} bytes")
+
+        qemu, qmp = start_qemu(log, net=True, rng=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser start page ok")
+
+        # --- leg 1: serial document path ---
+        url1 = "https://127.0.0.1:8450/ats.html"
+        ex1 = _Extractor(url1).feed(
+            ats_body.decode("utf-8"))
+        off = type_url(url1)
+        m = _wait_web_load(log, off, 60)
+        if m.get("status") != 200:
+            raise RuntimeError(f"ats status {m.get('status')}")
+        if m.get("title") != ex1.title:
+            raise RuntimeError(
+                f"ats title {m.get('title')!r} != "
+                f"{ex1.title!r} (body clamped by the header "
+                f"split?)")
+        if m["paras"] != ex1.substituted_paras(font_cps):
+            raise RuntimeError(
+                f"ats paragraphs differ: {m['paras']!r} != "
+                f"{ex1.substituted_paras(font_cps)!r}")
+        steps.append(f"leg1 serial: /ats.html title + "
+                     f"{len(m['paras'])} paragraphs match the "
+                     f"host extraction (body "
+                     f"{len(ats_body)} bytes survived the "
+                     f"split)")
+
+        # --- leg 2: TLS-S4 engine path (image) ---
+        _, png_body = fetch_https(8450, "/atsimg.png")
+        url2 = "https://127.0.0.1:8450/atsimg.html"
+        img_dims = {"https://127.0.0.1:8450/atsimg.png":
+                    (120, 80)}
+        ex2 = _Extractor(url2, img_dims=img_dims).feed(
+            fetch_https(8450, "/atsimg.html")[1]
+            .decode("utf-8"))
+        off = type_url(url2)
+        deadline = time.time() + 90
+        chunk = ""
+        while time.time() < deadline:
+            chunk = serial_from(off)
+            if "UI WEB imgs n=" in chunk:
+                break
+            time.sleep(0.05)
+        m = _wait_web_load(log, off, 60)
+        if m.get("status") != 200:
+            raise RuntimeError(f"atsimg status "
+                               f"{m.get('status')}")
+        if m.get("imgs_n") != 1 or m.get("imgs_ok") != 1:
+            raise RuntimeError(f"atsimg imgs "
+                               f"{m.get('imgs_n')}/"
+                               f"{m.get('imgs_ok')}, want 1/1")
+        im = m["imgs"][0] if m["imgs"] else {}
+        if im.get("url") != \
+                "https://127.0.0.1:8450/atsimg.png" or \
+                im.get("status") != 200 or \
+                im.get("result") != "ok" or \
+                im.get("fmt") != "png" or \
+                (im.get("w"), im.get("h")) != (120, 80):
+            raise RuntimeError(f"atsimg marker wrong: {im}")
+        if im.get("bytes") != len(png_body):
+            raise RuntimeError(
+                f"atsimg bytes {im.get('bytes')} != real "
+                f"{len(png_body)} (body clamped by the "
+                f"header split?)")
+        steps.append(f"leg2 engine: /atsimg.png bytes="
+                     f"{im['bytes']} == real PNG length, "
+                     f"result=ok png 120x80")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-atsimg.ppm")
+        pics = [l for l in ex2.lines() if l.get("pic")]
+        if len(pics) != 1:
+            raise RuntimeError("extractor pic lines != 1")
+        top = pics[0]["top"]
+        # PNGS[1] quadrant colours (tls-par-server scheme)
+        for sx, sy, want, name in (
+                (36 + 30, top + 20, (255, 32, 0), "TL"),
+                (36 + 90, top + 20, (0, 255, 32), "TR"),
+                (36 + 30, top + 60, (32, 0, 255), "BL"),
+                (36 + 90, top + 60, (200, 200, 200),
+                 "BR")):
+            got = ppm_pixel(f"/tmp/{tag}-atsimg.ppm",
+                            sx, sy)[:3]
+            if any(abs(g - w) > 26 for g, w in
+                   zip(got, want)):
+                raise RuntimeError(
+                    f"atsimg pixel {name} at ({sx},{sy}): "
+                    f"got {got}, want ~{want}")
+        steps.append("leg2 pixels: atsimg quadrant centres "
+                     "match the source colours")
+        size = ppm_to_png(f"/tmp/{tag}-atsimg.ppm",
+                          os.path.join(
+                              RESULTS,
+                              "parallel-http1-atsimg.png"))
+        steps.append(f"parallel-http1-atsimg.png "
+                     f"{size[0]}x{size[1]}")
+
+        # --- leg 3: plain http through the proxy ---
+        base3 = "http://127.0.0.1:8130/page2.html"
+        html3 = urllib.request.urlopen(base3, timeout=15) \
+            .read().decode("utf-8")
+        ex3 = _Extractor(base3).feed(html3)
+        off = type_url("127.0.0.1:8130/page2.html")
+        m = _wait_web_load(log, off, 60)
+        if m.get("status") != 200:
+            raise RuntimeError(f"page2 status "
+                               f"{m.get('status')}")
+        if m.get("title") != ex3.title:
+            raise RuntimeError(f"page2 title "
+                               f"{m.get('title')!r}")
+        if m["paras"] != ex3.substituted_paras(font_cps):
+            raise RuntimeError("page2 paragraphs differ")
+        steps.append("leg3 http: /page2.html via the proxy "
+                     "matches the host extraction (no "
+                     "regression on canonical headers)")
+
+        qmp.tap(*BACK_C)
+        if not wait_serial("UI BACK state=home", 30, log):
+            raise RuntimeError("back home from browser failed")
+        steps.append("header back -> home ok")
+        rc = 0
+        print("UI DRIVE HTTP1 PASS")
+        for s in steps:
+            print(" -", s)
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for proc in procs:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return rc
+
+
+def main_tlspar():
+    """TLS-S4: concurrent TLS sessions for subresources.
+    A threaded python TLS fixture (tools/tls-par-server.py,
+    TLS-S1 test PKI) serves /tpar.html - four https images
+    each delayed 300 ms server-side - on :8450 (TLS <= 1.2)
+    and :8451 (TLS >= 1.3), plus a wrong-CA image server
+    on :8452. A serial fetch pays ~4x300 ms of pure delay;
+    the concurrent engine should pay ~1x300 ms. The drive
+    times Return -> 'UI WEB imgs n=4 ok=4' on the host
+    wall clock (the TCP-S2 par procedure; run against a
+    TLS_S4_SERIAL_BASELINE build with TLSPAR_BASELINE=1
+    for the A/B baseline), asserts every image marker +
+    quadrant pixels + the paragraph dump, the tls-ok
+    markers' negotiated version per leg, and the guest's
+    'UI WEB tlspar maxsess=' peak. The fixture log's
+    timestamps prove the four image requests overlapped
+    server-side. Further legs: /tmix.html (https sheet +
+    two https images + https script, all through the
+    engine) and /tbad.html (one wrong-CA image refused
+    with err=cert while the good image on the same page
+    still loads).
+    Evidence: logs/parallel-tlspar-serial.log,
+    logs/parallel-tlspar-{proxy,srv12,srv13,srvbad}.log,
+    results/parallel-tlspar-{page,mix,bad}.png.
+    """
+    import re as _re
+    import ssl as _ssl
+    tag = "parallel-tlspar"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    srv12log = os.path.join(ROOT, "logs", f"{tag}-srv12.log")
+    srv13log = os.path.join(ROOT, "logs", f"{tag}-srv13.log")
+    srvbadlog = os.path.join(ROOT, "logs", f"{tag}-srvbad.log")
+    for p in (proxylog, srv12log, srv13log, srvbadlog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    font_cps = _font_codepoints()
+    baseline = bool(os.environ.get("TLSPAR_BASELINE"))
+    procs = []
+    procs.append(subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-proxy.py"),
+         proxylog, "8126"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    for lg, port, cert, ver in (
+            (srv12log, 8450, "srv-rsa", "12"),
+            (srv13log, 8451, "srv-rsa", "13"),
+            (srvbadlog, 8452, "srv-wrong", "any")):
+        procs.append(subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "tls-par-server.py"),
+             lg, str(port), cert, ver],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    qemu = None
+    qmp = None
+    rc = 1
+
+    def serial_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def ensure_unlocked():
+        locks = log_count("UI LOCK", log)
+        unlocks = log_count("UI UNLOCK", log)
+        if locks > unlocks:
+            qmp.drag(540, 2360, 540, 1650)
+            if not wait_serial_count("UI UNLOCK", unlocks + 1,
+                                     30, log):
+                raise RuntimeError("could not unlock")
+            time.sleep(0.4)
+            open_home_app(qmp, log, "browser")
+            time.sleep(0.4)
+
+    def type_url(url):
+        off = _log_size(log)
+        for _attempt in (1, 2):
+            ensure_unlocked()
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log)
+            type_rich(qmp, url)
+            qmp.key("ret")
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if "UI WEB open url=" in serial_from(off):
+                    return off
+                time.sleep(0.3)
+        return off
+
+    def fetch_https(port, path):
+        ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = _ssl.CERT_NONE
+        with ctx.wrap_socket(socket.create_connection(
+                ("127.0.0.1", port), timeout=10)) as s:
+            s.sendall(f"GET {path} HTTP/1.0\r\n"
+                      "Host: x\r\n\r\n".encode())
+            data = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        return data.split(b"\r\n\r\n", 1)[1].decode("utf-8")
+
+    def tpar_leg(port, ver, pngname):
+        url = f"https://127.0.0.1:{port}/tpar.html"
+        img_dims = {f"https://127.0.0.1:{port}/timg/{i}.png":
+                    (120, 80) for i in range(4)}
+        ex = _Extractor(url, img_dims=img_dims) \
+            .feed(fetch_https(port, "/tpar.html"))
+        off = type_url(url)
+        t0 = time.time()
+        deadline = time.time() + 120
+        chunk = ""
+        while time.time() < deadline:
+            chunk = serial_from(off)
+            if "UI WEB imgs n=4 ok=4" in chunk:
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError(f"tpar :{port} images never "
+                               "completed")
+        fetch_s = time.time() - t0
+        mm = _re.search(r"UI WEB tlspar maxsess=(\d+)", chunk)
+        maxsess = int(mm.group(1)) if mm else None
+        mm = _re.search(r"UI WEB fetch ms=(\d+)", chunk)
+        guest_ms = int(mm.group(1)) if mm else None
+        if baseline:
+            if maxsess is not None:
+                raise RuntimeError("baseline build printed a "
+                                   "tlspar marker")
+        else:
+            if maxsess != 4:
+                raise RuntimeError(f"tpar :{port} maxsess="
+                                   f"{maxsess}, want 4")
+            if fetch_s > 2.0:
+                raise RuntimeError(f"tpar :{port} fetch "
+                                   f"window {fetch_s:.2f}s "
+                                   "> 2.0s (concurrency not "
+                                   "effective)")
+        nok = chunk.count("UI WEB tls ok ")
+        if nok != 5:  # page + 4 images
+            raise RuntimeError(f"tpar :{port} tls ok "
+                               f"markers {nok} != 5")
+        if chunk.count(f"ver={ver}") < 5:
+            raise RuntimeError(f"tpar :{port} not all "
+                               f"sessions ver={ver}")
+        m = _wait_web_load(log, off, 60)
+        if m.get("status") != 200:
+            raise RuntimeError(f"tpar :{port} status "
+                               f"{m.get('status')}")
+        if m.get("title") != ex.title:
+            raise RuntimeError(f"tpar :{port} title "
+                               f"{m.get('title')!r}")
+        if m["paras"] != ex.substituted_paras(font_cps):
+            raise RuntimeError(f"tpar :{port} paragraphs "
+                               "differ")
+        if m.get("imgs_n") != 4 or m.get("imgs_ok") != 4:
+            raise RuntimeError(f"tpar :{port} imgs "
+                               f"{m.get('imgs_n')}/"
+                               f"{m.get('imgs_ok')}")
+        for i in range(4):
+            im = m["imgs"][i] if i < len(m["imgs"]) else {}
+            want_url = (f"https://127.0.0.1:{port}/timg/"
+                        f"{i}.png")
+            if im.get("url") != want_url or \
+                    im.get("status") != 200 or \
+                    im.get("result") != "ok" or \
+                    im.get("fmt") != "png" or \
+                    (im.get("w"), im.get("h")) != (120, 80):
+                raise RuntimeError(f"tpar :{port} img {i} "
+                                   f"marker wrong: {im}")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-leg.ppm")
+        pics = [l for l in ex.lines() if l.get("pic")]
+        if len(pics) != 4:
+            raise RuntimeError("extractor pic lines != 4")
+        for i, pic in enumerate(pics):
+            top = pic["top"]
+            samples = [
+                (36 + 30, top + 20, (255, 32 * i, 0), "TL"),
+                (36 + 90, top + 20, (0, 255, 32 * i), "TR"),
+                (36 + 30, top + 60, (32 * i, 0, 255), "BL"),
+                (36 + 90, top + 60, (200, 200, 200), "BR"),
+            ]
+            for sx, sy, want, name in samples:
+                got = ppm_pixel(f"/tmp/{tag}-leg.ppm",
+                                sx, sy)[:3]
+                if any(abs(g - w) > 26 for g, w in
+                       zip(got, want)):
+                    raise RuntimeError(
+                        f"tpar :{port} img {i} pixel {name}: "
+                        f"got {got}, want ~{want}")
+        size = ppm_to_png(f"/tmp/{tag}-leg.ppm",
+                          os.path.join(RESULTS, pngname))
+        return (f"tpar :{port} (TLS {ver}) fetch window "
+                f"{fetch_s:.2f}s wall, guest fetch "
+                f"{guest_ms} ms, maxsess={maxsess}, "
+                f"4/4 images pixel-exact, screenshot "
+                f"{pngname} {size[0]}x{size[1]}")
+
+    try:
+        for port in (8126, 8450, 8451, 8452):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"port {port} did "
+                                           "not come up")
+                    time.sleep(0.3)
+        steps = ["web proxy + 3 tls-par fixture servers up "
+                 f"({'baseline' if baseline else 'parallel'} "
+                 "build)"]
+
+        qemu, qmp = start_qemu(log, net=True, rng=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser start page ok")
+
+        steps.append(tpar_leg(8450, "1.2",
+                              "parallel-tlspar-page.png"))
+        # server-side overlap proof for leg 1: all four
+        # delayed image requests began before the first one
+        # ended (parallel builds only; a serial walk cannot
+        # overlap by construction)
+        if not baseline:
+            with open(srv12log) as f:
+                lines = f.read().splitlines()
+            begins = [float(l.split()[0]) for l in lines
+                      if "GET /timg/" in l and
+                      l.endswith("begin")]
+            ends = [float(l.split()[0]) for l in lines
+                    if "GET /timg/" in l and
+                    l.endswith("end")]
+            if len(begins) != 4 or len(ends) != 4:
+                raise RuntimeError(f"fixture log timg "
+                                   f"begins={len(begins)} "
+                                   f"ends={len(ends)}")
+            # peak simultaneous in-flight requests, swept
+            # from the fixture's own timestamps. With the
+            # guest's (post-TLS-S4) ~100 ms handshake spacing
+            # and the fixture's 300 ms delay, the fourth
+            # request begins about when the first ends, so
+            # the honest criterion is a peak of >= 3, not
+            # the all-four identity (last begin < first
+            # end) the first fixture version suggested.
+            events = sorted([(t, 1) for t in begins] +
+                            [(t, -1) for t in ends])
+            peak_open, cur = 0, 0
+            for _, d in sorted(events,
+                               key=lambda e: (e[0], -e[1])):
+                cur += d
+                peak_open = max(peak_open, cur)
+            if peak_open < 3:
+                raise RuntimeError("fixture log shows no "
+                                   "request overlap")
+            steps.append(f"fixture log proves request "
+                         f"overlap: peak {peak_open} of 4 "
+                         f"image requests in flight at once")
+
+        steps.append(tpar_leg(8451, "1.3",
+                              "parallel-tlspar-page13.png"))
+
+        # mixed leg: sheet + images + script over https
+        off = type_url("https://127.0.0.1:8450/tmix.html")
+        m = _wait_web_load(log, off, 90)
+        chunk = serial_from(off)
+        if m.get("status") != 200:
+            raise RuntimeError(f"tmix status {m.get('status')}")
+        if "UI WEB extcss url=https://127.0.0.1:8450/" \
+                "tmix.css status=200" not in chunk:
+            raise RuntimeError("tmix extcss marker missing")
+        if m.get("imgs_n") != 2 or m.get("imgs_ok") != 2:
+            raise RuntimeError(f"tmix imgs {m.get('imgs_n')}"
+                               f"/{m.get('imgs_ok')}")
+        if "UI JS ext url=https://127.0.0.1:8450/tmix.js " \
+                "status=200" not in chunk:
+            raise RuntimeError("tmix script marker missing")
+        if "UI JS log tmix-js-ok" not in chunk:
+            raise RuntimeError("tmix script did not run")
+        mm = _re.search(r"UI WEB tlspar maxsess=(\d+)",
+                        chunk)
+        if not baseline and (not mm or int(mm.group(1)) < 2):
+            raise RuntimeError("tmix images did not run "
+                               "concurrently")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-mix.ppm")
+        size = ppm_to_png(f"/tmp/{tag}-mix.ppm", os.path.join(
+            RESULTS, "parallel-tlspar-mix.png"))
+        steps.append(f"tmix ok: https sheet + 2 https images "
+                     f"+ https script all via the engine, "
+                     f"script log seen, screenshot "
+                     f"parallel-tlspar-mix.png "
+                     f"{size[0]}x{size[1]}")
+
+        # bad-cert leg: one image from the wrong-CA server
+        off = type_url("https://127.0.0.1:8450/tbad.html")
+        m = _wait_web_load(log, off, 90)
+        chunk = serial_from(off)
+        if m.get("status") != 200:
+            raise RuntimeError(f"tbad status {m.get('status')}")
+        if "UI WEB tls err=cert" not in chunk:
+            raise RuntimeError("tbad: no err=cert marker")
+        if m.get("imgs_n") != 2 or m.get("imgs_ok") != 1:
+            raise RuntimeError(f"tbad imgs {m.get('imgs_n')}"
+                               f"/{m.get('imgs_ok')}, "
+                               "want 2/1")
+        bad = m["imgs"][0] if m["imgs"] else {}
+        good = m["imgs"][1] if len(m["imgs"]) > 1 else {}
+        if bad.get("result") != "fail" or \
+                good.get("result") != "ok":
+            raise RuntimeError(f"tbad img markers wrong: "
+                               f"{bad} / {good}")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-bad.ppm")
+        size = ppm_to_png(f"/tmp/{tag}-bad.ppm", os.path.join(
+            RESULTS, "parallel-tlspar-bad.png"))
+        steps.append(f"tbad ok: wrong-CA image refused "
+                     f"(err=cert) under concurrency, good "
+                     f"image loaded, screenshot "
+                     f"parallel-tlspar-bad.png "
+                     f"{size[0]}x{size[1]}")
+
+        with open(proxylog, errors="replace") as f:
+            plog = f.read()
+        for port in (8450, 8451, 8452):
+            if f"CONNECT 127.0.0.1:{port} up=" not in plog:
+                raise RuntimeError(f"proxy log lacks CONNECT "
+                                   f"for :{port}")
+        steps.append("proxy log shows CONNECT tunnels for "
+                     "all three fixture ports (ciphertext "
+                     "only)")
+
+        rc = 0
+        print("UI DRIVE TLSPAR PASS")
+        for s in steps:
+            print(" -", s)
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for proc in procs:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return rc
+
+
 def main_https():
     """TLS-S1: the browser's HTTPS, end-to-end from the
     guest. Four openssl s_server legs serve the TLS-S1 test
@@ -7281,7 +7930,8 @@ def main_forms():
       fields=10 and the text dump must equal the 16 lines
       the two forms produce (hidden controls leave no
       line; the checkbox shows its label + 未选; the
-      select shows its first option + 只读).
+      select shows its selected option - FORMS-S2 made
+      it interactive; its own mode proves the picking).
     - search leg (GET): type "hello world & you" into q,
       tap the submit control; the result page echoes the
       decoded word and the SITE log's raw request line is
@@ -7455,7 +8105,7 @@ def main_forms():
     form_paras = ["表单测试", "搜索表单", "关键词", "q=",
                   "备注", "note=hello", "[搜索]", "登录表单",
                   "用户名", "user=", "密码", "pass=",
-                  "记住我 未选", "城市", "city=无锡 只读",
+                  "记住我 未选", "城市", "city=无锡",
                   "[登录]"]
     try:
         for port in (8126, 8130):
@@ -7501,7 +8151,8 @@ def main_forms():
             raise RuntimeError("expected 2 submit controls")
         steps.append("form page: forms=2 fields=10, dump = "
                      "the 16 expected lines, hidden controls "
-                     "lineless, select read-only")
+                     "lineless, select shows its default "
+                     "option")
         shot("form")
 
         # ---------------- search leg (GET) ----------------
@@ -7662,6 +8313,502 @@ def main_forms():
 
         rc = 0
         print("UI DRIVE FORMS PASS")
+        for s in steps:
+            print(" -", s)
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for proc in procs:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return rc
+
+
+def main_forms2():
+    """FORMS-S2: interactive selects, radio groups,
+    disabled / readonly.
+
+    One boot, host services like the forms mode (proxy
+    :8126, test site :8130 with /form2.html and /fecho).
+
+    - the page: forms=1 fields=12 and the exact dump
+      (the city select shows 苏州 - the option carrying
+      selected, whose submitted value is its TEXT since
+      it has no value attribute; the color select shows
+      its first option; the m radio is 已选 from its
+      checked attribute; the disabled vip checkbox is
+      已选 in the snapshot but must never submit).
+    - dropdown leg: tapping the city select opens the
+      panel (selopen + selgeom markers, screenshot);
+      tapping the disabled 北京 row is ignored (selskip,
+      panel stays open); tapping 上海 picks it (selpick
+      value=sh) and the page script's change counter
+      shows CHG 1 city=sh:1 in the dump.
+    - scroll leg: the color select has ten options and
+      an eight-row panel; a drag inside the panel
+      scrolls the list (seloff n=2, clamped), and the
+      last visible row picks 茶 (idx 9, value t) ->
+      CHG 2 color=t:9.
+    - radio legs: tapping ship's 送货 fires radio on=1
+      and CHG 3 ship=kd; tapping size's 小号 fires
+      CHG 4 size=s; tapping 小号 AGAIN keeps it selected
+      and fires no further change (no CHG 5 in the log).
+    - JS leg: tapping the #setbtn paragraph runs the
+      script's writes - city.selectedIndex = 0, color
+      .value = "b", size l .checked = true - and the
+      readbacks land in #out2 (SET city=wx:0 color=b:5
+      m=0 l=1: the group mate m was cleared by the JS
+      checked write).
+    - checkbox leg: tapping agree fires CHG 5 agree=1.
+    - readonly leg: inv enters the edit (fedit ro=1),
+      typed XX changes nothing (fedit end len=5).
+    - disabled legs: coupon and vip only report fdis.
+    - submit leg 1: the raw POST body in the site log
+      is byte-exact (city=wx&color=b&size=l&ship=kd&
+      agree=yes&inv=INV-7&go=<提交 percent-encoded>) -
+      the disabled coupon/vip are absent - and the
+      /fecho page lists the decoded pairs in order.
+    - submit leg 2 (fresh page, no interaction): the
+      defaults submit byte-exact (city=<苏州 UTF-8
+      percent-encoded>&color=r&size=m&inv=INV-7&go=...)
+      - no ship (no radio chosen), no agree, nothing
+      disabled.
+    Evidence: logs/parallel-forms2-{serial,proxy,site}
+    .log, results/parallel-forms2-{page,dropdown}.png.
+    """
+    import re as _re
+    tag = "parallel-forms2"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    procs = []
+    for args in (("web-proxy.py", proxylog, "8126"),
+                 ("web-test-site.py", sitelog, "8130")):
+        procs.append(subprocess.Popen(
+            [sys.executable,
+             os.path.join(ROOT, "tools", args[0]),
+             args[1], args[2]],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL))
+    qemu = None
+    qmp = None
+    rc = 1
+
+    def serial_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def serial_all():
+        try:
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def ensure_unlocked():
+        locks = log_count("UI LOCK", log)
+        unlocks = log_count("UI UNLOCK", log)
+        if locks > unlocks:
+            qmp.drag(540, 2360, 540, 1650)
+            if not wait_serial_count("UI UNLOCK", unlocks + 1,
+                                     30, log):
+                raise RuntimeError("could not unlock the "
+                                   "screen")
+            time.sleep(0.4)
+            open_home_app(qmp, log, "browser")
+            time.sleep(0.4)
+
+    def type_url(url):
+        off = _log_size(log)
+        for _attempt in (1, 2):
+            ensure_unlocked()
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log)
+            type_rich(qmp, url)
+            qmp.key("ret")
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if "UI WEB open url=" in serial_from(off):
+                    return off
+                time.sleep(0.3)
+        return off
+
+    def visit(url, title, paras):
+        off = type_url(url)
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"{url} status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"{url} title "
+                               f"{m.get('title')!r} != {title!r}")
+        if m["paras"] != paras:
+            raise RuntimeError(f"{url} paras {m['paras']!r} "
+                               f"!= {paras!r}")
+        if m.get("miss") != 0:
+            raise RuntimeError(f"{url} miss {m.get('miss')}")
+        return serial_from(off)
+
+    def fields_of(seg):
+        counts = _re.search(r"UI WEB forms=(\d+) fields=(\d+)",
+                            seg)
+        allf = []
+        for mm in _re.finditer(
+                r"UI WEB field i=(\d+) name=(\S*) type=(\w+)"
+                r"(?: y=(\d+) h=(\d+))?", seg):
+            allf.append((int(mm.group(1)), mm.group(2),
+                         mm.group(3),
+                         int(mm.group(4)) if mm.group(4)
+                         else None,
+                         int(mm.group(5)) if mm.group(5)
+                         else None))
+        if not counts:
+            return None, None, allf
+        return (int(counts.group(1)), int(counts.group(2)),
+                allf)
+
+    def wait_for(substr, off, timeout=25):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            seg = serial_from(off)
+            if substr in seg:
+                return seg
+            time.sleep(0.3)
+        raise RuntimeError(f"never saw {substr!r}")
+
+    def wait_dump(text, off, timeout=25):
+        return wait_for("UI WEB t: " + text, off, timeout)
+
+    def cur_scroll():
+        ms = _re.findall(r"UI WEB scroll=(\d+)",
+                         serial_all())
+        return int(ms[-1]) if ms else 0
+
+    def drag_page(dy):
+        n = log_count("UI WEB scroll=", log)
+        if dy >= 0:
+            qmp.drag(540, 1500, 540, 1500 - dy)
+        else:
+            qmp.drag(540, 900, 540, 900 - dy)
+        if not wait_serial_count("UI WEB scroll=", n + 1,
+                                 30, log):
+            raise RuntimeError("page drag made no scroll "
+                               "marker")
+
+    def ensure_visible(docy):
+        # the tap lands at docy - scroll + h/2; the whole
+        # control just has to sit inside the viewport
+        # (WEB_TOP 368 .. 2400) with a little margin
+        for _ in range(14):
+            sc = cur_scroll()
+            sy = docy - sc
+            if 400 <= sy <= 2280:
+                return sc
+            if sy > 2280:
+                drag_page(min(1000, sy - 1400))
+            else:
+                drag_page(max(-1000, sy - 1400))
+        raise RuntimeError(f"field at doc y={docy} never "
+                           "scrolled into view")
+
+    def tap_field(allf, name, nth=0, x=540):
+        ents = [e for e in allf if e[1] == name]
+        if len(ents) <= nth:
+            raise RuntimeError(f"field {name}[{nth}] missing")
+        i, _nm, _ty, y, h = ents[nth]
+        if y is None:
+            raise RuntimeError(f"field {name} has no line")
+        sc = ensure_visible(y)
+        qmp.tap(x, y - sc + h // 2)
+        time.sleep(0.4)
+        return i
+
+    def elem_pos(eid):
+        ms = _re.findall(
+            r"UI DOM elem id=" + eid +
+            r" tag=\w+ y=(\d+) h=(\d+)", serial_all())
+        if not ms:
+            raise RuntimeError(f"no elem marker for {eid}")
+        return int(ms[-1][0]), int(ms[-1][1])
+
+    def open_select(allf, name):
+        off = _log_size(log)
+        tap_field(allf, name)
+        seg = wait_for("UI WEB selgeom", off, 25)
+        m = _re.search(r"UI WEB selopen i=(\d+) name=" +
+                       name + r" opts=(\d+) sel=(-?\d+)", seg)
+        g = _re.search(r"UI WEB selgeom y0=(\d+) y1=(\d+) "
+                       r"off=(\d+)", seg)
+        if not m or not g:
+            raise RuntimeError(f"select {name} did not "
+                               f"open: {seg[-400:]!r}")
+        return m, g
+
+    def tap_row(g, r):
+        y0 = int(g.group(1))
+        qmp.tap(540, y0 + 8 + r * 72 + 36)
+        time.sleep(0.4)
+
+    def shot(name):
+        time.sleep(0.9)
+        ppm = f"/tmp/{tag}-{name}.ppm"
+        qmp.screendump(ppm)
+        time.sleep(0.3)
+        size = ppm_to_png(ppm, os.path.join(
+            RESULTS, f"{tag}-{name}.png"))
+        steps.append(f"{tag}-{name}.png {size[0]}x{size[1]}")
+
+    site = "http://127.0.0.1:8130"
+    form_paras = ["表单二测试", "CHG 0", "SET -", "JSSET",
+                  "城市", "city=苏州", "颜色", "color=红",
+                  "大小", "小号 未选", "中号 已选",
+                  "大号 未选", "方式", "送货 未选",
+                  "自提 未选", "同意", "同意 未选", "单号",
+                  "inv=INV-7", "礼品码", "coupon=CODE9",
+                  "会员 已选", "[提交]"]
+    try:
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"port {port} did "
+                                           "not come up")
+                    time.sleep(0.3)
+        steps.append("web proxy + test site up")
+
+        qemu, qmp = start_qemu(log, net=True, rng=True)
+        if not wait_serial("UI READY state=home", 90, log):
+            raise RuntimeError("guest never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+
+        # ---------------- the page ----------------------
+        seg = visit(f"{site}/form2.html", "表单二页",
+                    form_paras)
+        nf, nfd, allf = fields_of(seg)
+        if (nf, nfd) != (1, 12):
+            raise RuntimeError(f"forms/fields {(nf, nfd)} "
+                               "!= (1, 12)")
+        types = [e[2] for e in allf]
+        want_types = ["select", "select", "radio", "radio",
+                      "radio", "radio", "radio", "checkbox",
+                      "text", "text", "checkbox", "submit"]
+        if types != want_types:
+            raise RuntimeError(f"field types {types} != "
+                               f"{want_types}")
+        steps.append("form2 page: forms=1 fields=12, dump "
+                     "exact (selected-attr default 苏州, "
+                     "checked-attr radio, disabled checked "
+                     "box in snapshot)")
+        shot("page")
+
+        # ---------------- dropdown leg ------------------
+        m, g = open_select(allf, "city")
+        if (int(m.group(2)), int(m.group(3))) != (4, 3):
+            raise RuntimeError(f"city opts/sel {m.groups()} "
+                               "!= 4/3")
+        shot("dropdown")
+        off = _log_size(log)
+        tap_row(g, 2)  # 北京: disabled
+        wait_for("UI WEB selskip", off, 15)
+        if "UI WEB selpick" in serial_from(off):
+            raise RuntimeError("disabled option was picked")
+        steps.append("dropdown: disabled option row "
+                     "ignored (selskip), panel stays open")
+        off = _log_size(log)
+        tap_row(g, 1)  # 上海
+        seg = wait_for("UI WEB selpick", off, 15)
+        if "name=city idx=1 value=sh" not in seg:
+            raise RuntimeError(f"selpick wrong: "
+                               f"{seg[-300:]!r}")
+        wait_dump("CHG 1 city=sh:1", off, 20)
+        steps.append("dropdown: 上海 picked (selpick "
+                     "value=sh), change fired (CHG 1 "
+                     "city=sh:1)")
+
+        # ---------------- dropdown scroll leg -----------
+        m, g = open_select(allf, "color")
+        if (int(m.group(2)), int(m.group(3))) != (10, 0):
+            raise RuntimeError(f"color opts/sel "
+                               f"{m.groups()} != 10/0")
+        y0 = int(g.group(1))
+        off = _log_size(log)
+        qmp.drag(540, y0 + 400, 540, y0 + 100)
+        seg = wait_for("UI WEB seloff", off, 20)
+        if "UI WEB seloff n=2" not in seg:
+            raise RuntimeError(f"list did not scroll to "
+                               f"the clamp: {seg[-300:]!r}")
+        off = _log_size(log)
+        tap_row(g, 7)  # last visible row = idx 9 茶
+        seg = wait_for("UI WEB selpick", off, 15)
+        if "name=color idx=9 value=t" not in seg:
+            raise RuntimeError(f"scrolled pick wrong: "
+                               f"{seg[-300:]!r}")
+        wait_dump("CHG 2 color=t:9", off, 20)
+        steps.append("dropdown scroll: drag scrolls the "
+                     "list (seloff n=2 clamped), last row "
+                     "picks 茶 (CHG 2 color=t:9)")
+
+        # ---------------- radio legs --------------------
+        off = _log_size(log)
+        tap_field(allf, "ship", 0)
+        seg = wait_for("UI WEB radio", off, 15)
+        if "name=ship on=1" not in seg:
+            raise RuntimeError("ship radio did not select")
+        wait_dump("CHG 3 ship=kd", off, 20)
+        steps.append("radio tap: ship 送货 selected, "
+                     "change fired (CHG 3 ship=kd)")
+        off = _log_size(log)
+        tap_field(allf, "size", 0)
+        wait_for("UI WEB radio", off, 15)
+        wait_dump("CHG 4 size=s", off, 20)
+        steps.append("radio tap: size 小号 selected "
+                     "(group mate m cleared), CHG 4 size=s")
+        off = _log_size(log)
+        tap_field(allf, "size", 0)
+        wait_for("UI WEB radio", off, 15)
+        time.sleep(2.5)
+        if "UI WEB t: CHG 5" in serial_from(off):
+            raise RuntimeError("re-tapping a checked "
+                               "radio fired change")
+        steps.append("radio re-tap: stays selected, no "
+                     "second change event")
+
+        # ---------------- JS write leg ------------------
+        ey, eh = elem_pos("setbtn")
+        sc = ensure_visible(ey)
+        off = _log_size(log)
+        qmp.tap(540, ey - sc + eh // 2)
+        time.sleep(0.4)
+        wait_dump("SET city=wx:0 color=b:5 m=0 l=1", off,
+                  25)
+        steps.append("JS writes: selectedIndex=0, value="
+                     "\"b\", radio checked=true all land; "
+                     "readbacks SET city=wx:0 color=b:5 "
+                     "m=0 l=1 (group mate cleared)")
+
+        # ---------------- checkbox leg ------------------
+        off = _log_size(log)
+        tap_field(allf, "agree")
+        seg = wait_for("UI WEB check", off, 15)
+        if "name=agree on=1" not in seg:
+            raise RuntimeError("agree did not toggle on")
+        wait_dump("CHG 5 agree=1", off, 20)
+        steps.append("checkbox tap: agree on, change "
+                     "fired (CHG 5 agree=1)")
+
+        # ---------------- readonly leg ------------------
+        off = _log_size(log)
+        ii = tap_field(allf, "inv")
+        seg = wait_for("UI WEB fedit", off, 15)
+        if f"fedit i={ii} name=inv ro=1" not in seg:
+            raise RuntimeError(f"inv edit wrong: "
+                               f"{seg[-300:]!r}")
+        type_rich(qmp, "XX")
+        time.sleep(0.3)
+        qmp.key("ret")
+        seg = wait_for("UI WEB fedit end", off, 15)
+        if f"name=inv len=5" not in seg:
+            raise RuntimeError(f"readonly value changed: "
+                               f"{seg[-300:]!r}")
+        steps.append("readonly: inv focuses (ro=1), "
+                     "typed XX ignored (len stays 5)")
+
+        # ---------------- disabled legs -----------------
+        off = _log_size(log)
+        tap_field(allf, "coupon")
+        seg = wait_for("UI WEB fdis", off, 15)
+        if "name=coupon" not in seg:
+            raise RuntimeError("coupon tap not reported "
+                               "disabled")
+        if "UI WEB fedit" in seg:
+            raise RuntimeError("disabled field took focus")
+        off = _log_size(log)
+        tap_field(allf, "vip")
+        seg = wait_for("UI WEB fdis", off, 15)
+        if "name=vip" not in seg:
+            raise RuntimeError("vip tap not reported "
+                               "disabled")
+        steps.append("disabled: coupon + vip taps only "
+                     "report fdis, no focus, no toggle")
+
+        # ---------------- submit leg 1 ------------------
+        off = _log_size(log)
+        tap_field(allf, "go", 0, x=196)
+        m = _wait_web_load(log, off, 120)
+        if m.get("title") != "表单回显":
+            raise RuntimeError(f"fecho title "
+                               f"{m.get('title')!r}")
+        want1 = ["表单回显", "city wx", "color b",
+                 "size l", "ship kd", "agree yes",
+                 "inv INV-7", "go 提交"]
+        if m["paras"] != want1:
+            raise RuntimeError(f"fecho paras {m['paras']!r}"
+                               f" != {want1!r}")
+        steps.append("submit 1: /fecho lists the pairs "
+                     "in order (wx/b/l/kd/yes/INV-7)")
+
+        # ---------------- submit leg 2 ------------------
+        seg = visit(f"{site}/form2.html", "表单二页",
+                    form_paras)
+        nf, nfd, allf = fields_of(seg)
+        off = _log_size(log)
+        tap_field(allf, "go", 0, x=196)
+        m = _wait_web_load(log, off, 120)
+        want2 = ["表单回显", "city 苏州", "color r",
+                 "size m", "inv INV-7", "go 提交"]
+        if m.get("title") != "表单回显" or \
+                m["paras"] != want2:
+            raise RuntimeError(f"fecho2 wrong: "
+                               f"{m.get('title')!r} "
+                               f"{m['paras']!r}")
+        steps.append("submit 2: untouched defaults echo "
+                     "(苏州/r/m/INV-7), unchosen group "
+                     "and unchecked box absent")
+
+        # ---------------- host-side log evidence --------
+        with open(sitelog, encoding="utf-8",
+                  errors="replace") as f:
+            site_txt = f.read()
+        go_enc = "go=%E6%8F%90%E4%BA%A4"
+        want_b1 = ("WEBTEST POST /fecho -> 200 body="
+                   "city=wx&color=b&size=l&ship=kd&"
+                   "agree=yes&inv=INV-7&" + go_enc)
+        if want_b1 not in site_txt:
+            raise RuntimeError(f"site log lacks body 1: "
+                               f"{want_b1}")
+        want_b2 = ("WEBTEST POST /fecho -> 200 body="
+                   "city=%E8%8B%8F%E5%B7%9E&color=r&"
+                   "size=m&inv=INV-7&" + go_enc)
+        if want_b2 not in site_txt:
+            raise RuntimeError(f"site log lacks body 2: "
+                               f"{want_b2}")
+        steps.append("site log: both raw POST bodies "
+                     "byte-exact (disabled absent, "
+                     "text-valued option as UTF-8 %XX)")
+
+        rc = 0
+        print("UI DRIVE FORMS2 PASS")
         for s in steps:
             print(" -", s)
     finally:
@@ -17791,10 +18938,16 @@ if __name__ == "__main__":
         sys.exit(main_par())
     if len(sys.argv) > 1 and sys.argv[1] == "https":
         sys.exit(main_https())
+    if len(sys.argv) > 1 and sys.argv[1] == "tlspar":
+        sys.exit(main_tlspar())
+    if len(sys.argv) > 1 and sys.argv[1] == "http1":
+        sys.exit(main_http1())
     if len(sys.argv) > 1 and sys.argv[1] == "cookies":
         sys.exit(main_cookies())
     if len(sys.argv) > 1 and sys.argv[1] == "forms":
         sys.exit(main_forms())
+    if len(sys.argv) > 1 and sys.argv[1] == "forms2":
+        sys.exit(main_forms2())
     if len(sys.argv) > 1 and sys.argv[1] == "search":
         sys.exit(main_search())
     if len(sys.argv) > 1 and sys.argv[1] == "ime":

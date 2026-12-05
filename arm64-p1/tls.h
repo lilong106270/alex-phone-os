@@ -967,9 +967,14 @@ static int tls_gcm_crypt(tls_gcm_ctx *g, const u8 nonce[12],
    Little-endian u32 limbs. The modulus is a parameter
    throughout: the same code serves the P-256 field prime
    and the group order. Multiplication is schoolbook into
-   512 bits followed by a bit-serial reduction - not fast,
-   but small and obviously correct, and a handshake needs
-   only a handful of scalar multiplications. */
+   512 bits followed by a Barrett reduction (TLS-S4: the
+   original bit-serial reduction cost ~20k limb ops per
+   mulmod and made a guest handshake ~650 ms under TCG,
+   ~400 ms of it in the two P-256/X25519 scalar
+   multiplications; Barrett brings a mulmod to ~600 limb
+   ops. Validated against the bit-serial reference by a
+   host fuzz over all three moduli plus the usual vector
+   and live-handshake suites). */
 
 typedef struct {
     u32 v[8];
@@ -1077,26 +1082,98 @@ static void tls_u256_submod(tls_u256 *r, const tls_u256 *a,
         r->v[i] = t[i];
 }
 
-/* is the 257-bit accumulator >= m? */
-static int tls_acc_ge_mod(const u32 acc[9], const tls_u256 *m)
+/* ---- Barrett reduction (TLS-S4) ----
+   mu = floor(2^512 / m), computed once per modulus by a
+   bit-serial division (513 steps, cached; only three
+   moduli exist in this file: the P-256 prime, the P-256
+   group order and the Curve25519 prime, all > 2^224 as
+   HAC 14.42 requires). The cache is keyed by the full
+   modulus value, so a miss only ever costs a recompute,
+   never a wrong result. */
+typedef struct {
+    tls_u256 m;
+    u32 mu[9]; /* 257 bits */
+    int used;
+} tls_barrett_ctx;
+static tls_barrett_ctx g_barrett[4];
+
+static void tls_barrett_compute(const tls_u256 *m, u32 mu[9])
 {
-    int k;
-    if (acc[8])
-        return 1;
-    for (k = 7; k >= 0; k--) {
-        if (acc[k] != m->v[k])
-            return acc[k] > m->v[k];
+    u32 r[9];
+    int i, bit;
+    for (i = 0; i < 9; i++) {
+        r[i] = 0;
+        mu[i] = 0;
     }
-    return 1; /* equal */
+    for (bit = 512; bit >= 0; bit--) {
+        u32 carry = (bit == 512) ? 1u : 0u;
+        int ge, k;
+        for (i = 0; i < 9; i++) {
+            u32 nc = r[i] >> 31;
+            r[i] = (r[i] << 1) | carry;
+            carry = nc;
+        }
+        if (r[8]) {
+            ge = 1;
+        } else {
+            ge = 1;
+            for (k = 7; k >= 0; k--) {
+                if (r[k] != m->v[k]) {
+                    ge = r[k] > m->v[k];
+                    break;
+                }
+            }
+        }
+        if (ge) {
+            u64 bor = 0;
+            for (i = 0; i < 8; i++) {
+                u64 d = (u64)r[i] - m->v[i] - bor;
+                r[i] = (u32)d;
+                bor = (d >> 63) & 1;
+            }
+            r[8] -= (u32)bor;
+            mu[bit / 32] |= 1u << (bit % 32);
+        }
+    }
 }
 
-/* r = a * b (mod m), inputs < m */
+static const u32 *tls_barrett_mu(const tls_u256 *m)
+{
+    int i, j;
+    for (i = 0; i < 4; i++) {
+        if (g_barrett[i].used) {
+            int same = 1;
+            for (j = 0; j < 8; j++)
+                if (g_barrett[i].m.v[j] != m->v[j])
+                    same = 0;
+            if (same)
+                return g_barrett[i].mu;
+        }
+    }
+    for (i = 0; i < 4; i++)
+        if (!g_barrett[i].used)
+            break;
+    if (i == 4)
+        i = 0; /* full: evict slot 0 (recompute is safe) */
+    g_barrett[i].m = *m;
+    tls_barrett_compute(m, g_barrett[i].mu);
+    g_barrett[i].used = 1;
+    return g_barrett[i].mu;
+}
+
+/* r = a * b (mod m), inputs < m. Schoolbook product into
+   512 bits, then Barrett (HAC 14.42, b = 2^32, k = 8):
+   q3 = ((x >> 7 limbs) * mu) >> 9 limbs approximates
+   x / m with an error of at most 2, absorbed by the
+   final conditional subtractions. */
 static void tls_u256_mulmod(tls_u256 *r, const tls_u256 *a,
                             const tls_u256 *b, const tls_u256 *m)
 {
     u32 p[16];
-    u32 acc[9];
-    int i, j, bit;
+    u32 q2[18];
+    u32 t[9];
+    const u32 *mu;
+    int i, j;
     for (i = 0; i < 16; i++)
         p[i] = 0;
     for (i = 0; i < 8; i++) {
@@ -1108,29 +1185,81 @@ static void tls_u256_mulmod(tls_u256 *r, const tls_u256 *a,
         }
         p[i + 8] = (u32)carry;
     }
-    for (i = 0; i < 9; i++)
-        acc[i] = 0;
-    for (bit = 511; bit >= 0; bit--) {
-        /* acc = 2*acc + next product bit */
-        u32 carry = (p[bit / 32] >> (bit % 32)) & 1;
-        for (i = 0; i < 9; i++) {
-            u32 nc = acc[i] >> 31;
-            acc[i] = (acc[i] << 1) | carry;
-            carry = nc;
+    mu = tls_barrett_mu(m);
+    /* q2 = (p >> 7 limbs) * mu; only limbs >= 9 of q2 are
+       needed (q3), but the low limbs feed the carries of
+       the high ones, so compute the full 9x9 product */
+    for (i = 0; i < 18; i++)
+        q2[i] = 0;
+    for (i = 0; i < 9; i++) {
+        u64 carry = 0;
+        for (j = 0; j < 9; j++) {
+            u64 s = (u64)p[7 + i] * mu[j] + q2[i + j] + carry;
+            q2[i + j] = (u32)s;
+            carry = s >> 32;
         }
-        /* if acc >= m (as a 257-bit value) subtract m */
-        if (tls_acc_ge_mod(acc, m)) {
+        q2[i + 9] = (u32)carry;
+    }
+    /* t = p mod 2^288 - (q3 * m) mod 2^288, in 9 limbs;
+       q3 occupies q2[9..17]. First the low 9 limbs of
+       q3 * m by schoolbook (one product at a time, so the
+       u64 accumulator cannot overflow). The subtraction
+       is done modulo 2^288: when it underflows, the true
+       value's +2^288 correction (HAC step 5) only affects
+       limb 9, so the low 9 limbs are correct either way. */
+    {
+        u32 r2[9];
+        u64 bor = 0;
+        for (i = 0; i < 9; i++)
+            r2[i] = 0;
+        for (i = 0; i < 9; i++) {
+            u64 carry = 0;
+            for (j = 0; j < 8 && i + j < 9; j++) {
+                u64 s = (u64)q2[9 + i] * m->v[j] + r2[i + j] +
+                        carry;
+                r2[i + j] = (u32)s;
+                carry = s >> 32;
+            }
+            /* the row's final carry lands at limb i + 8:
+               kept when it is limb 8 (i == 0), beyond the
+               window otherwise */
+            if (i + 8 < 9)
+                r2[i + 8] += (u32)carry;
+        }
+        for (i = 0; i < 9; i++) {
+            u64 d = (u64)p[i] - r2[i] - bor;
+            t[i] = (u32)d;
+            bor = (d >> 63) & 1;
+        }
+    }
+    /* while t >= m (as a 9-limb value), subtract m */
+    for (;;) {
+        int ge;
+        if (t[8]) {
+            ge = 1;
+        } else {
+            ge = 1;
+            for (i = 7; i >= 0; i--) {
+                if (t[i] != m->v[i]) {
+                    ge = t[i] > m->v[i];
+                    break;
+                }
+            }
+        }
+        if (!ge)
+            break;
+        {
             u64 bor = 0;
             for (i = 0; i < 8; i++) {
-                u64 d = (u64)acc[i] - m->v[i] - bor;
-                acc[i] = (u32)d;
+                u64 d = (u64)t[i] - m->v[i] - bor;
+                t[i] = (u32)d;
                 bor = (d >> 63) & 1;
             }
-            acc[8] -= (u32)bor;
+            t[8] -= (u32)bor;
         }
     }
     for (i = 0; i < 8; i++)
-        r->v[i] = acc[i];
+        r->v[i] = t[i];
 }
 
 /* r = a^(m-2) (mod m); m must be prime (both P-256 moduli
@@ -1329,6 +1458,81 @@ static void tls_big_mulmod(tls_big *r, const tls_big *a,
     tls_big_copy(r, &acc);
 }
 
+/* ---- Montgomery multiplication (TLS-S4) ----
+   For odd moduli (every RSA modulus), modexp below runs
+   in the Montgomery domain: with R = 2^(32n) (n = limb
+   count of m), a product costs one schoolbook multiply
+   plus one schoolbook reduction pass - about 9k limb ops
+   for a 2048-bit modulus, against ~700k for the
+   double-and-add tls_big_mulmod it replaces. The slow
+   path is kept for setup (one multiply) and as the
+   fallback for even moduli. Validated by host fuzz
+   against python pow() and by the RSA/PSS verify vectors
+   and live handshakes of the host suite. */
+
+/* r = a * b * R^-1 mod m; inputs < m, m odd */
+static void tls_big_montmul(tls_big *r, const tls_big *a,
+                            const tls_big *b, const tls_big *m,
+                            u32 minv)
+{
+    int n = m->n, i, j;
+    u32 t[2 * TLS_BIG_LIMBS + 2];
+    for (i = 0; i < 2 * n + 2; i++)
+        t[i] = 0;
+    for (i = 0; i < n; i++) {
+        u64 carry = 0;
+        u32 av = i < a->n ? a->v[i] : 0;
+        for (j = 0; j < n; j++) {
+            u64 s = (u64)av * (j < b->n ? b->v[j] : 0) +
+                    t[i + j] + carry;
+            t[i + j] = (u32)s;
+            carry = s >> 32;
+        }
+        t[i + n] = (u32)carry;
+    }
+    for (i = 0; i < n; i++) {
+        u32 u = t[i] * minv;
+        u64 carry = 0;
+        int k;
+        for (j = 0; j < n; j++) {
+            u64 s = (u64)u * m->v[j] + t[i + j] + carry;
+            t[i + j] = (u32)s;
+            carry = s >> 32;
+        }
+        k = i + n;
+        while (carry) {
+            u64 s = (u64)t[k] + carry;
+            t[k] = (u32)s;
+            carry = s >> 32;
+            k++;
+        }
+    }
+    /* result in t[n..2n]; it is < 2m */
+    r->n = n + 1;
+    for (i = 0; i <= n; i++)
+        r->v[i] = t[n + i];
+    for (i = n + 1; i < TLS_BIG_LIMBS; i++)
+        r->v[i] = 0;
+    while (r->n > 1 && r->v[r->n - 1] == 0)
+        r->n--;
+    while (tls_big_cmp(r, m) >= 0) {
+        tls_big sub;
+        tls_big_sub(&sub, r, m, r->n);
+        tls_big_copy(r, &sub);
+    }
+}
+
+/* -m^-1 mod 2^32 for odd m (Newton, 5 doublings of the
+   precision: 1 -> 2 -> 4 -> 8 -> 16 -> 32 bits) */
+static u32 tls_big_minv(const tls_big *m)
+{
+    u32 x = 1;
+    int i;
+    for (i = 0; i < 5; i++)
+        x = x * (2 - m->v[0] * x);
+    return 0u - x; /* -x mod 2^32, unsigned wrap */
+}
+
 /* r = base^e mod m; e given as bytes (any length up to the
    modulus size), scanned MSB-first */
 static void tls_big_modexp(tls_big *r, const tls_big *base,
@@ -1337,9 +1541,33 @@ static void tls_big_modexp(tls_big *r, const tls_big *base,
 {
     tls_big acc, b;
     int i, bit, started = 0;
-    acc.n = 1;
-    acc.v[0] = 1;
-    tls_big_copy(&b, base);
+    int mont = (m->v[0] & 1) != 0;
+    u32 minv = 0;
+    if (mont) {
+        tls_big rm, t;
+        int k;
+        minv = tls_big_minv(m);
+        /* rm = R mod m, by doubling 1 exactly 32n times */
+        rm.n = 1;
+        rm.v[0] = 1;
+        for (i = 1; i < TLS_BIG_LIMBS; i++)
+            rm.v[i] = 0;
+        for (k = 0; k < 32 * m->n; k++) {
+            tls_big_dblmod(&t, &rm, m);
+            tls_big_copy(&rm, &t);
+        }
+        /* acc = mont(1) = R mod m; b = mont(base) via one
+           slow-path multiply by rm */
+        tls_big_copy(&acc, &rm);
+        tls_big_mulmod(&t, base, &rm, m);
+        tls_big_copy(&b, &t);
+    } else {
+        acc.n = 1;
+        acc.v[0] = 1;
+        for (i = 1; i < TLS_BIG_LIMBS; i++)
+            acc.v[i] = 0;
+        tls_big_copy(&b, base);
+    }
     for (i = 0; i < elen; i++) {
         for (bit = 7; bit >= 0; bit--) {
             int set = (e[i] >> bit) & 1;
@@ -1347,13 +1575,19 @@ static void tls_big_modexp(tls_big *r, const tls_big *base,
                 continue;
             if (started) {
                 tls_big t;
-                tls_big_mulmod(&t, &acc, &acc, m);
+                if (mont)
+                    tls_big_montmul(&t, &acc, &acc, m, minv);
+                else
+                    tls_big_mulmod(&t, &acc, &acc, m);
                 tls_big_copy(&acc, &t);
             }
             started = 1;
             if (set) {
                 tls_big t;
-                tls_big_mulmod(&t, &acc, &b, m);
+                if (mont)
+                    tls_big_montmul(&t, &acc, &b, m, minv);
+                else
+                    tls_big_mulmod(&t, &acc, &b, m);
                 tls_big_copy(&acc, &t);
             }
         }
@@ -1361,14 +1595,20 @@ static void tls_big_modexp(tls_big *r, const tls_big *base,
     if (!started) { /* e == 0 */
         acc.n = 1;
         acc.v[0] = 1;
+        for (i = 1; i < TLS_BIG_LIMBS; i++)
+            acc.v[i] = 0;
+    } else if (mont) {
+        tls_big one, t;
+        one.n = 1;
+        one.v[0] = 1;
+        for (i = 1; i < TLS_BIG_LIMBS; i++)
+            one.v[i] = 0;
+        tls_big_montmul(&t, &acc, &one, m, minv);
+        tls_big_copy(&acc, &t);
     }
     tls_big_copy(r, &acc);
 }
 
-/* RSA PKCS#1 v1.5 verification against a caller-supplied
-   digest. mod/exp/sig are big-endian byte strings; sig must
-   be exactly modlen bytes. hashalg: 4/5/6 as in tls_hash.
-   Returns 0 on a valid signature. */
 static int tls_rsa_verify_digest(const u8 *mod, int modlen,
                                  const u8 *exp, int explen,
                                  int hashalg, const u8 *digest,
