@@ -199,7 +199,9 @@
   残余：无流式 body、无 Headers/Request/FormData 类、
   无 abort、无跨页长连接/WebSocket、Response.url 非
   重定向后最终 URL、https 脚本请求串行独占、XHR 无进度
-  事件。细节见 CHECKPOINT.md JS-S3 节。
+  事件。细节见 CHECKPOINT.md JS-S3 节。【Headers/FormData/
+  AbortController 已由 FETCH-S1 销账（2026-12-06，见文末
+  FETCH-S1 条目）；Request 类仍无。】
 
 - **CSS-S2 盒模型与浮动（2026-12-03 收官，浏览器真盒模型排版）**：
   块级盒 margin/padding（简写 1–4 值）/border（真边框）/
@@ -1225,3 +1227,40 @@
   ChaCha 套件 0xCCA8 未做；无 0-RTT/ALPN/会话恢复、根束快照
   须随出口代际刷新。细节见 CHECKPOINT.md TLS-S5 节。**TLS-S3
   残余「无 ChaCha（0x1303）」至此销账。**
+
+- **FETCH-S1 fetch API 补完（2026-12-06 收官，JS-S3 残余
+  「无 Headers/FormData/AbortController」销账）**：jsrun.c 新写
+  Headers 类（构造三形/get/set/has/append/delete/forEach、
+  fetch 与 XHR 共用、请求侧真发线上、响应侧 Response.headers
+  可读）、FormData（append/get/getAll/has/delete＋multipart/
+  form-data 规范编码发送）、AbortController/AbortSignal
+  （abort 真取消在飞请求、Promise 以 AbortError 拒绝、不占
+  槽位）；fetch(url,{method,headers,body}) 支持自定义方法与
+  字符串/FormData body；XHR 补 setRequestHeader/
+  getResponseHeader/getAllResponseHeaders。ui.c 引擎泛化
+  （web_build_req3、js_net_desc/tls_pjob/jsf_job 扩
+  method/hdrs/ctype、响应头块捕获、js_host_net_cancel）。
+  新 jsfetch 模式全腿 PASS（Headers 单元、PUT＋自定义头
+  回显逐字节、FormData 服务端字段序对拍、XHR 头合并回显、
+  慢端点 abort 后快速 AbortError＋后续请求照常；截图
+  parallel-jsfetch-page.png）。63 模式回归 **55 PASS＋8
+  环境单列**（css3/css4/css6/css7/css8/css9＋table＋
+  flexprobe，与 MAIL-S3 同集：本地腿全过、真页腿出口呈现
+  链 tls err=cert/proto）。门禁全过（默认构建 MD5 不变、
+  s8 diff 零、字库未动）；UI 构建 39,451,456 B／MD5
+  025fb8ef…。**无新包**（商店仍 23 包）。途中：VM 换代
+  杀链一次（工具链按既定流程恢复、出口 CA 轮换致根束
+  刷新复建）；自家代理夹具日志格式回归一处已定罪修复
+  （WEB 行误加方法令牌、与驱动断言格式不符，波及
+  web/nettiles/sattiles，改回 `WEB <url> status=…` 后三者
+  单跑全 PASS）；ws 模式批内 FAIL 定案为驱动一次性检查
+  与串口落盘的竞态（客机侧 msg/lst 双标记同突发实证、
+  单跑 PASS，非客机回归）。残余：无 Request 类、无流式
+  body；字符串 body 的 Content-Type 沿用引擎 urlencoded
+  默认（非浏览器 text/plain）；XHR 无 abort/timeout、
+  open 第三参接受但忽略（恒异步）；getAllResponseHeaders
+  回原始头块（不 lowercase/重排）；响应头块上限 4096 B
+  截断明标；signal 仅 fetch、每 signal 最多看 8 请求；
+  Headers 上限 24 条目/名 64 B/值 512 B、FormData 上限
+  32 条目（超限响亮失败不截断）。细节见 CHECKPOINT.md
+  FETCH-S1 节。

@@ -1292,6 +1292,58 @@ CSS2C = """<!DOCTYPE html>
 <div id="tall"></div>
 </body></html>
 """
+MGN1 = """<!DOCTYPE html>
+<html><head><title>MGN1</title><style>
+.a1{margin-bottom:30px;background-color:#c00000}
+.b1{margin-top:20px;background-color:#00c000}
+.a2{margin-bottom:-10px;background-color:#c00000}
+.b2{margin-top:-24px;background-color:#00c000}
+.a3{margin-bottom:30px;background-color:#c00000}
+.b3{margin-top:-12px;background-color:#00c000}
+</style></head><body>
+<div class="a1">内层文字</div><div class="b1">内层文字</div><div class="a2">内层文字</div><div class="b2">内层文字</div><div class="a3">内层文字</div><div class="b3">内层文字</div>
+</body></html>
+"""
+
+MGN2 = """<!DOCTYPE html>
+<html><head><title>MGN2</title><style>
+.s{background-color:#888888}
+.p1{margin-top:10px;background-color:#aaaaaa}
+.c1{margin-top:40px;background-color:#bbbbbb}
+.p2{margin-top:10px;border:3px solid #333333;background-color:#aaaaaa}
+.c2{margin-top:40px;background-color:#bbbbbb}
+.p3{margin-top:-10px;background-color:#aaaaaa}
+.c3{margin-top:30px;background-color:#bbbbbb}
+</style></head><body>
+<div class="s">内层文字</div><div class="p1"><div class="c1">内层文字</div></div><div class="p2"><div class="c2">内层文字</div></div><div class="p3"><div class="c3">内层文字</div></div>
+</body></html>
+"""
+
+MGN3 = """<!DOCTYPE html>
+<html><head><title>MGN3</title><style>
+.pp{margin-bottom:10px;background-color:#aaaaaa}
+.cc{margin-bottom:44px;background-color:#bbbbbb}
+.bb{margin-top:6px;background-color:#00c000}
+.e{margin-top:26px;margin-bottom:14px}
+.b2{margin-top:10px;background-color:#00c000}
+</style></head><body>
+<div class="pp"><div class="cc">内层文字</div></div><div class="bb">内层文字</div><div class="e"></div><div class="b2">内层文字</div>
+</body></html>
+"""
+
+MGN4 = """<!DOCTYPE html>
+<html><head><title>MGN4</title><style>
+.s{background-color:#888888}
+.fl2{float:left;width:200px;margin-bottom:30px;background-color:#c00000}
+.nb{margin-top:20px;background-color:#00c000}
+.s2{margin-bottom:22px;background-color:#888888}
+.ab{position:absolute;margin-top:25px;background-color:#c00000}
+.b3{margin-top:15px;background-color:#00c000}
+</style></head><body>
+<div class="s">内层文字</div><div class="fl2">半分</div><div class="nb">内层文字</div><div class="s2">内层文字</div><div class="ab">半分</div><div class="b3">内层文字</div>
+</body></html>
+"""
+
 CSS3A = """<!DOCTYPE html>
 <html><head><title>外部表页</title>
 <link rel="stylesheet" href="css3a.css">
@@ -2049,6 +2101,10 @@ ROUTES = {
     "/jsfetch.html": (200, JSFETCH),
     "/ws.html": (200, WS),
     "/wss.html": (200, WSS),
+    "/mgn1.html": (200, MGN1),
+    "/mgn2.html": (200, MGN2),
+    "/mgn3.html": (200, MGN3),
+    "/mgn4.html": (200, MGN4),
     "/css2a.html": (200, CSS2A),
     "/css2b.html": (200, CSS2B),
     "/css2c.html": (200, CSS2C),

@@ -18876,6 +18876,53 @@ static int g_web_sp;
 static int g_web_pending_mb; /* margin-bottom of the last
                                 closed block, folded into the
                                 next block's gap */
+/* MARGIN-S1: margin collapsing (CSS 2.1 8.3.1 subset).
+   The engine keeps its 16px base inter-block spacing;
+   only the MARGIN component of a gap collapses:
+   collapse(a, b) = (largest positive part) + (most
+   negative part), so two positives take the max, two
+   negatives the min, mixed signs the algebraic sum.
+   Bottom pads (pb + bw) never collapse - they ride in
+   g_web_pending_mb exactly as before and are recovered
+   at a fold as (pending_mb - pend_mb0). The pend_*
+   triple is the collapsible view of the pending chain,
+   recomputed from the frames at every
+   web_frames_pop_through: pend_marg is the closed
+   element's EFFECTIVE bottom margin (its own mb,
+   collapsed through a qualifying last child, or - for
+   an empty qualifying block - its own mt/mb
+   self-collapse), pend_mb0 its raw mb, pend_ok whether
+   the next in-flow block's margin-top may collapse
+   with it (0 after floats, abs/fixed, flex/grid items
+   and tables' internal closes - those keep the old
+   additive fold). The seg_* triple is the live
+   first-child chain segment: seg_marg is the segment's
+   single collapsed margin so far, seg_frame the frame
+   index of the innermost block that joined or rooted
+   it, seg_root the frame index where the segment
+   started (frames in [seg_root, parent] share the
+   segment margin above their own border tops via
+   web_frame.thru). Non-collapse faces, per spec and
+   per this engine's capabilities: floats and
+   abs/fixed (margins never collapse, pending consumed
+   additively as before), flex/grid ITEMS (their
+   margins stay inside the container's plan), children
+   of flex/grid containers and of floats/detached
+   frames (independent formatting contexts), the root
+   element's frame (its children's margins do not
+   collapse with it), an element with clear (clearance
+   inhibits), and any parent/child pair separated by
+   the parent's top/bottom border or padding. The
+   engine parses no overflow property, so overflow is
+   not a formatting-context trigger here; table cells
+   are one (the table path saves/restores the pend_*
+   and seg_* state around cell content). */
+static int g_web_pend_marg, g_web_pend_mb0;
+static int g_web_pend_ok, g_web_pend_valid;
+static int g_web_seg_marg, g_web_seg_frame,
+           g_web_seg_root, g_web_seg_ok;
+static int g_web_mgn_fold, g_web_mgn_join,
+           g_web_mgn_thru; /* serial-marker counters */
 static int g_web_extcss;     /* <link rel=stylesheet> count
                                 (CSS-S1: recorded only; CSS-S3:
                                 also registered below and fetched) */
@@ -19105,6 +19152,25 @@ struct web_frame {
                          border width and margin-bottom
                          (a float's occupation needs them
                          at close) */
+    /* MARGIN-S1: mt is the element's own margin-top
+       (an empty block's self-collapse needs it at
+       close); thru is the amount of the first line's
+       gap above gap0 that is collapsed-through margin
+       of descendants in this frame's chain segment -
+       web_line_commit subtracts it from the etop
+       chain so a segment's boxes share one top edge;
+       ebm is the frame's effective bottom margin,
+       computed at finalize (own mb, collapsed through
+       a qualifying last child, or the empty block's
+       self-collapse); last_ebm / last_ebm_ok carry the
+       most recent in-flow child's ebm up one level
+       (poisoned by an out-of-flow child or by a line
+       committed directly in this frame afterwards);
+       nkids counts finalized child frames; root marks
+       the outermost (html) frame, whose children's
+       margins never collapse with it. */
+    int mt, thru, ebm, last_ebm, last_ebm_ok, nkids,
+        root;
     /* CSS-S6: positioning state. pos mirrors the
        element's style; posidx is its web_pos_tab entry
        (-1 when static or the registry is full - a
@@ -23811,6 +23877,21 @@ static void web_line_commit(struct web_line *L)
     int h = web_line_h(L), i;
     g_web_chain = 0; /* a committed line ends any
                         first-child open chain */
+    g_web_seg_ok = 0; /* MARGIN-S1: and any live chain
+                         segment with it */
+    /* MARGIN-S1: a line committed directly inside the
+       innermost in-flow frame means that frame's last
+       child is no longer its last in-flow content - a
+       later bottom collapse-through must not use the
+       stale child margin (lines inside a child frame
+       clear the child's own flag, not this frame's) */
+    if (g_web_nframes > 0) {
+        struct web_frame *tf =
+            &web_frames[g_web_nframes - 1];
+        if (tf->flt < 0 && !tf->detach && tf->flexi < 0 &&
+            tf->gridi < 0)
+            tf->last_ebm_ok = 0;
+    }
     if (g_web_float_depth > 0 || g_web_abs_depth > 0 ||
         (g_web_nframes > 0 &&
          (web_frames[g_web_nframes - 1].flexc >= 0 ||
@@ -23833,8 +23914,17 @@ static void web_line_commit(struct web_line *L)
                the frame opened */
             if (fr->box >= 0) {
                 struct web_box *B = &web_boxes[fr->box];
+                /* MARGIN-S1: the collapsed-through
+                   part of the chain (fr->thru) is
+                   margin that belongs ABOVE this box's
+                   border top, not inside it - exclude
+                   it from the etop chain so every box
+                   of a chain segment shares the
+                   segment's top edge */
                 int et = fr->pt + fr->bw2 +
-                         (L->gap - fr->gap0);
+                         (L->gap - fr->gap0) - fr->thru;
+                if (et < fr->pt + fr->bw2)
+                    et = fr->pt + fr->bw2;
                 if (et > B->etop)
                     B->etop = et;
             }
@@ -28470,6 +28560,150 @@ static int web_is_block(const char *name)
     return 0;
 }
 
+/* MARGIN-S1: the CSS 2.1 margin-collapsing combine:
+   the largest positive part plus the most negative
+   part (both positive -> max, both negative -> min,
+   mixed -> algebraic sum, zero is neutral). */
+static int web_collapse(int a, int b)
+{
+    int pos = a > 0 ? a : 0, neg = a < 0 ? a : 0;
+    if (b > 0 && b > pos)
+        pos = b;
+    if (b < 0 && b < neg)
+        neg = b;
+    return pos + neg;
+}
+
+/* MARGIN-S1: compute the gap argument for a block
+   open's web_break_open, applying margin collapsing,
+   and consume / update the pending and segment state.
+   bw is the border width that rides in the top chain
+   (the table path passes its own tbl_bw; pt and mt
+   come from the style either way). Two shapes:
+   - chain start (the previous block closed or a line
+     committed since the last open): the pending chain
+     folds with this block's margin-top - collapsed
+     when both sides may collapse (pend_ok and this
+     block is an ordinary in-flow block without
+     clearance), added exactly as before otherwise.
+     The pad part of the pending chain
+     (pending_mb - pend_mb0, clamped) always adds.
+   - chain continuation (this block is the first child
+     of the frame on top of the stack, no line or text
+     pending): the block JOINS the live segment when
+     the parent frame is an ordinary in-flow block
+     with no top border/padding, is not the root
+     frame and not a formatting-context boundary
+     (float / detached / flex or grid container or
+     item) and this block is itself ordinary in-flow
+     without clearance: only the collapse DELTA is
+     added to the gap, and the delta is charged to
+     every segment frame's thru so their boxes rise
+     with the shared margin. Otherwise the margin
+     stacks additively (as before) and roots a new
+     segment at this block - except floats and
+     abs/fixed, which root nothing. */
+static int web_block_open_gap(const struct web_cstyle *st,
+                              int bw, int nojoin)
+{
+    int mt = st->mt;
+#ifdef MGN_DEBUG
+    {
+        struct web_frame *par = g_web_nframes > 0
+            ? &web_frames[g_web_nframes - 1] : 0;
+        u_puts("DBG gap chain=");
+        u_dec((u64)g_web_chain);
+        u_puts(" nf=");
+        u_dec((u64)g_web_nframes);
+        u_puts(" segok=");
+        u_dec((u64)g_web_seg_ok);
+        u_puts(" segfr=");
+        u_dec((u64)g_web_seg_frame);
+        u_puts(" llen=");
+        u_dec((u64)g_web_llen);
+        u_puts(" mt=");
+        u_dec((u64)(mt < 0 ? 0 : mt));
+        if (par) {
+            u_puts(" parbw=");
+            u_dec((u64)par->bw2);
+            u_puts(" parpt=");
+            u_dec((u64)par->pt);
+            u_puts(" parroot=");
+            u_dec((u64)par->root);
+            u_puts(" parflt=");
+            u_dec((u64)(par->flt + 1));
+            u_puts(" pardet=");
+            u_dec((u64)par->detach);
+            u_puts(" parfc=");
+            u_dec((u64)(par->flexc + 1));
+            u_puts(" pargc=");
+            u_dec((u64)(par->gridc + 1));
+            u_puts(" parfi=");
+            u_dec((u64)(par->flexi + 1));
+            u_puts(" pargi=");
+            u_dec((u64)(par->gridi + 1));
+        }
+        u_putc('\n');
+    }
+#endif
+    if (g_web_chain && g_web_nframes > 0) {
+        struct web_frame *par =
+            &web_frames[g_web_nframes - 1];
+        int join = !nojoin && g_web_seg_ok &&
+            g_web_seg_frame == g_web_nframes - 1 &&
+            g_web_llen == 0 && !st->fl && st->pos < 2 &&
+            !st->cl && par->flt < 0 && !par->detach &&
+            par->flexi < 0 && par->gridi < 0 &&
+            par->flexc < 0 && par->gridc < 0 &&
+            par->bw2 == 0 && par->pt == 0 && !par->root;
+        if (join) {
+            int nc = web_collapse(g_web_seg_marg, mt);
+            int delta = nc - g_web_seg_marg, j;
+            for (j = g_web_seg_root; j < g_web_nframes;
+                 j++)
+                web_frames[j].thru += delta;
+            g_web_seg_marg = nc;
+            g_web_seg_frame = g_web_nframes;
+            g_web_mgn_join++;
+            return 16 + delta + bw + st->pt;
+        }
+        if (st->fl || st->pos >= 2 || nojoin) {
+            g_web_seg_ok = 0;
+        } else {
+            g_web_seg_marg = mt;
+            g_web_seg_frame = g_web_nframes;
+            g_web_seg_root = g_web_nframes;
+            g_web_seg_ok = 1;
+        }
+        return 16 + mt + bw + st->pt;
+    }
+    {
+        int marg, padpart = 0;
+        if (g_web_pend_valid) {
+            padpart = g_web_pending_mb - g_web_pend_mb0;
+            if (padpart < 0)
+                padpart = 0;
+            if (g_web_pend_ok && !st->fl && st->pos < 2 &&
+                !st->cl) {
+                marg = web_collapse(g_web_pend_marg, mt);
+                g_web_seg_marg = marg;
+                g_web_mgn_fold++;
+            } else {
+                marg = g_web_pend_marg + mt;
+                g_web_seg_marg = mt;
+            }
+            g_web_pend_valid = 0;
+        } else {
+            marg = mt;
+            g_web_seg_marg = mt;
+        }
+        g_web_seg_frame = g_web_nframes;
+        g_web_seg_root = g_web_nframes;
+        g_web_seg_ok = !(st->fl || st->pos >= 2 || nojoin);
+        return 16 + padpart + marg + bw + st->pt;
+    }
+}
+
 /* CSS-S2: block layout frames. web_frame_push runs at
    a block's open (after its break): it resolves the
    box geometry against the current containing block,
@@ -28756,12 +28990,57 @@ static int web_frame_finalize(struct web_frame *fr,
         P->l1 = g_web_nlines - 1;
         P->done = 1;
     }
+    /* MARGIN-S1: this frame's effective bottom margin
+       and its propagation to the parent frame (whose
+       bottom collapse-through may consume it at its own
+       close). Out-of-flow frames (float / detached /
+       flex or grid item) never collapse: they hand
+       their parent a poisoned last-child state. An
+       in-flow frame collapses through when it has no
+       bottom border/padding (padbot 0), auto height
+       and no formatting-context boundary of its own
+       (flex/grid containers are boundaries) and its
+       last in-flow child's margin is still live; an
+       in-flow frame with no content at all (no
+       committed line, no finalized child) and no
+       border/padding on either side self-collapses
+       its own mt with its mb. */
+    {
+        int inflow = fr->flt < 0 && !fr->detach &&
+                     fr->flexi < 0 && fr->gridi < 0;
+        if (!inflow) {
+            fr->ebm = fr->mb;
+        } else if (fr->llast < 0 && fr->nkids == 0 &&
+                   fr->hspec <= 0 && fr->pt == 0 &&
+                   fr->bw2 == 0 && fr->padbot == 0 &&
+                   fr->flexc < 0 && fr->gridc < 0) {
+            fr->ebm = web_collapse(fr->mt, fr->mb);
+            g_web_mgn_thru++;
+        } else if (fr->last_ebm_ok && fr->padbot == 0 &&
+                   fr->hspec <= 0 && fr->flexc < 0 &&
+                   fr->gridc < 0) {
+            fr->ebm = web_collapse(fr->mb, fr->last_ebm);
+            g_web_mgn_thru++;
+        } else {
+            fr->ebm = fr->mb;
+        }
+        if (idx > 0) {
+            struct web_frame *par = &web_frames[idx - 1];
+            par->nkids++;
+            if (inflow) {
+                par->last_ebm = fr->ebm;
+                par->last_ebm_ok = 1;
+            } else {
+                par->last_ebm_ok = 0;
+            }
+        }
+    }
     return pad;
 }
 
 static void web_frames_pop_through(const char *name)
 {
-    int i, idx = -1, pad = 0;
+    int i, idx = -1, pad = 0, matched = -1;
     for (i = g_web_nframes - 1; i >= 0; i--)
         if (s_eq(web_frames[i].name, name)) {
             idx = i;
@@ -28771,8 +29050,35 @@ static void web_frames_pop_through(const char *name)
         return;
     while (g_web_nframes > idx) {
         g_web_nframes--;
+        matched = g_web_nframes;
         pad += web_frame_finalize(&web_frames[g_web_nframes],
                                   g_web_nframes);
+    }
+    /* MARGIN-S1: the pending chain now describes the
+       MATCHED (outermost finalized) element, mirroring
+       how the style pop overwrote g_web_pending_mb with
+       its mb: an in-flow element hands over its
+       effective bottom margin as collapsible; a float
+       hands over its raw mb as non-collapsible (the old
+       additive fold); a detached or flex/grid item
+       element hands over nothing (its finalize zeroed
+       g_web_pending_mb the same way). */
+    if (matched >= 0) {
+        struct web_frame *mf = &web_frames[matched];
+        if (mf->flt >= 0) {
+            g_web_pend_marg = mf->mb;
+            g_web_pend_mb0 = mf->mb;
+            g_web_pend_ok = 0;
+            g_web_pend_valid = 1;
+        } else if (mf->detach || mf->flexi >= 0 ||
+                   mf->gridi >= 0) {
+            g_web_pend_valid = 0;
+        } else {
+            g_web_pend_marg = mf->ebm;
+            g_web_pend_mb0 = mf->mb;
+            g_web_pend_ok = 1;
+            g_web_pend_valid = 1;
+        }
     }
     if (pad > 0) {
         g_web_line_gap += pad;
@@ -28816,6 +29122,14 @@ static void web_frame_push(const char *name,
     fr->pt = st->pt;
     fr->bw2 = bw;
     fr->mb = st->mb;
+    /* MARGIN-S1: per-frame collapsing state */
+    fr->mt = st->mt;
+    fr->thru = 0;
+    fr->ebm = st->mb;
+    fr->last_ebm = 0;
+    fr->last_ebm_ok = 0;
+    fr->nkids = 0;
+    fr->root = g_web_nframes == 0;
     /* CSS-S6: positioning bookkeeping. The registry
        entry (when the element is positioned and the
        registry has room) snapshots everything the
@@ -33027,6 +33341,19 @@ static void web_layout_markers(void)
         u_dec((u64)h);
         u_putc('\n');
     }
+    /* MARGIN-S1: collapsing engagement counters for
+       this parse (printed only when something engaged,
+       so quiet pages keep their old marker shape) */
+    if (g_web_mgn_fold > 0 || g_web_mgn_join > 0 ||
+        g_web_mgn_thru > 0) {
+        u_puts("UI MGN fold=");
+        u_dec((u64)g_web_mgn_fold);
+        u_puts(" join=");
+        u_dec((u64)g_web_mgn_join);
+        u_puts(" thru=");
+        u_dec((u64)g_web_mgn_thru);
+        u_putc('\n');
+    }
     for (i = 0; i < g_web_ntblboxes; i++) {
         struct web_tblbox *B = &web_tblboxes[i];
         if (B->istbl) {
@@ -33255,6 +33582,11 @@ struct web_tbl {
     int cell_content_y, cell_padt, cell_padb;
     int sv_sp, sv_frames, sv_cb_x, sv_cb_w, sv_y, sv_gap;
     int sv_pmb, sv_pbpad, sv_chain, sv_link;
+    /* MARGIN-S1: the pend/segment state rides the same
+       save/restore - a cell is a formatting-context
+       boundary, so nothing collapses across it */
+    int sv_pmarg, sv_pmb0, sv_pok, sv_pvalid;
+    int sv_segmarg, sv_segframe, sv_segroot, sv_segok;
     struct web_tblspanrec spans[WEB_TBL_MAXSPANREC];
     int nspans;
     int row_Y[WEB_TBL_MAXROW];
@@ -34424,6 +34756,14 @@ static void web_tbl_close_cell(struct web_tbl *T)
     g_web_pending_mb = T->sv_pmb;
     g_web_pending_boxpad = T->sv_pbpad;
     g_web_chain = T->sv_chain;
+    g_web_pend_marg = T->sv_pmarg;
+    g_web_pend_mb0 = T->sv_pmb0;
+    g_web_pend_ok = T->sv_pok;
+    g_web_pend_valid = T->sv_pvalid;
+    g_web_seg_marg = T->sv_segmarg;
+    g_web_seg_frame = T->sv_segframe;
+    g_web_seg_root = T->sv_segroot;
+    g_web_seg_ok = T->sv_segok;
     g_web_cur_link = T->sv_link;
     g_web_float_depth--;
     web_pop_through(T->cell_name, 0);
@@ -34722,6 +35062,14 @@ static int web_tbl_open_cell(struct web_tbl *T,
     T->sv_pmb = g_web_pending_mb;
     T->sv_pbpad = g_web_pending_boxpad;
     T->sv_chain = g_web_chain;
+    T->sv_pmarg = g_web_pend_marg;
+    T->sv_pmb0 = g_web_pend_mb0;
+    T->sv_pok = g_web_pend_ok;
+    T->sv_pvalid = g_web_pend_valid;
+    T->sv_segmarg = g_web_seg_marg;
+    T->sv_segframe = g_web_seg_frame;
+    T->sv_segroot = g_web_seg_root;
+    T->sv_segok = g_web_seg_ok;
     T->sv_link = g_web_cur_link;
     dom_generic(name, s, p, tend, 0);
     web_push(name, &st);
@@ -34762,6 +35110,10 @@ static int web_tbl_open_cell(struct web_tbl *T,
     g_web_pending_mb = 0;
     g_web_pending_boxpad = 0;
     g_web_chain = 0;
+    /* MARGIN-S1: cell content starts a fresh pending /
+       segment state (saved above, restored at cell end) */
+    g_web_pend_valid = 0;
+    g_web_seg_ok = 0;
     return tend < len ? tend + 1 : len;
 }
 
@@ -34894,6 +35246,13 @@ static void web_tbl_close_table(void)
     g_web_line_gap += bot;
     g_web_pending_mb = T->st.mb + bot;
     g_web_pending_boxpad += bot;
+    /* MARGIN-S1: the table wrapper's own margin enters
+       the pending chain as a normal collapsible block
+       margin (its internal structure never does) */
+    g_web_pend_marg = T->st.mb;
+    g_web_pend_mb0 = T->st.mb;
+    g_web_pend_ok = 1;
+    g_web_pend_valid = 1;
     g_web_chain = 0; /* like a block close's break */
     dom_end("table");
     web_pop_through("table", 0);
@@ -34993,9 +35352,11 @@ static int web_tbl_open_table(const u8 *s, int len, int p,
     T->grid_y = -1;
     T->tbl_pb = st.pb;
     /* a block open's break chain, with the table's
-       border in place of the CSS border width */
-    web_break_open(16 + g_web_pending_mb + st.mt + tbl_bw +
-                   st.pt);
+       border in place of the CSS border width;
+       MARGIN-S1: the pending fold collapses like a
+       block's, but a table never joins a first-child
+       chain segment (nojoin) */
+    web_break_open(web_block_open_gap(&st, tbl_bw, 1));
     g_web_pending_mb = 0;
     T->tbl_y = g_web_y + g_web_line_gap - tbl_bw - st.pt;
     if (T->tbl_y < 0)
@@ -37880,6 +38241,13 @@ static void web_parse(const u8 *s, int len)
     g_web_text_on = 1;
     g_web_sp = 0;
     g_web_pending_mb = 0;
+    /* MARGIN-S1: pending / segment / counter state is
+       per-parse, like the rest of the layout state */
+    g_web_pend_valid = 0;
+    g_web_seg_ok = 0;
+    g_web_mgn_fold = 0;
+    g_web_mgn_join = 0;
+    g_web_mgn_thru = 0;
     g_web_extcss = 0;
     g_web_nrules = 0;
     g_web_css_imports = 0;
@@ -38675,6 +39043,7 @@ static void web_parse(const u8 *s, int len)
                     if (s_eq(name, "hr")) {
                         web_break(16 + g_web_pending_mb);
                         g_web_pending_mb = 0;
+                        g_web_pend_valid = 0;
                     }
                 } else {
                     struct web_cstyle st;
@@ -38765,11 +39134,15 @@ static void web_parse(const u8 *s, int len)
                         int eff_block = is_block ||
                                         st.disp >= 3;
                         if (eff_block) {
+                            /* MARGIN-S1: the gap's
+                               margin component may
+                               collapse (see
+                               web_block_open_gap) */
                             web_break_open(
-                                16 + g_web_pending_mb +
-                                st.mt +
-                                (st.bsolid ? st.bw : 0) +
-                                st.pt);
+                                web_block_open_gap(
+                                    &st,
+                                    st.bsolid ? st.bw : 0,
+                                    0));
                             g_web_pending_mb = 0;
                             web_frame_push(name, &st);
                             if (!selfclose &&

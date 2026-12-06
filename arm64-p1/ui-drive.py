@@ -17920,6 +17920,306 @@ def main_css2():
     return rc
 
 
+def main_mgn():
+    """MARGIN-S1: margin collapsing (CSS 2.1 8.3.1 subset).
+
+    Four controlled pages; geometry comes from the
+    guest's UI BOX / UI FLOAT / UI LINE markers (page
+    coordinates, line 0 = the title heading h=90) and
+    is asserted as RELATIVE gaps between border boxes
+    under the engine's stated model: inter-block
+    spacing = 16 base + ONE collapsed margin component
+    (collapse(a,b) = max positive part + min negative
+    part), with bottom pads (pb+bw) always additive.
+    Old (pre-MARGIN-S1, additive) values in brackets.
+
+    mgn1 siblings: a1 mb30 / b1 mt20 -> gap 46 [66];
+    a2 mb-10 / b2 mt-24 -> gap -8 [-18];
+    a3 mb30 / b3 mt-12 -> gap 34 [34, mixed signs sum
+    under both models].
+    mgn2 parent/first-child top: p1 mt10 > c1 mt40
+    (no border/padding) -> c1.y == p1.y and
+    p1.y - s.bottom == 56 [26, c1 40 below p1];
+    p2 has a 3px border -> c2.y - p2.y == 43 and
+    p2.y - p1.bottom == 26 (border blocks the join,
+    margins inside stack); p3 mt-10 > c3 mt30 ->
+    p3.y - p2.bottom == 36 [6], c3.y == p3.y.
+    mgn3 bottom collapse-through + empty self-fold:
+    pp mb10 > cc mb44, then bb mt6 -> bb.y - pp.bottom
+    == 60 [32], cc.y == pp.y, cc.bottom == pp.bottom;
+    empty .e (mt26/mb14, no box) then b2 mt10 ->
+    b2.y - bb.bottom == 42 [40], and .e owns no box
+    (4 boxes total on the page).
+    mgn4 non-collapse faces: float (mb30) then nb mt20
+    -> nb.y - s.bottom == 66 under BOTH models (float
+    margins never collapse; the pending chain stays
+    additive), nb's line intruded x=200; abs between
+    s2 (mb22) and b3 (mt15) -> b3.y - s2.bottom == 31
+    under both models (abs consumes the pending chain
+    at open and contributes nothing, as before).
+    Every page must also print the UI MGN counter
+    marker with fold/join/thru engagements > 0 on the
+    collapsing pages (mgn4: fold may be 0 - counters
+    are summed over the whole run instead).
+    Evidence: logs/parallel-mgn-serial.log,
+    results/parallel-mgn{1,2,3,4}.png.
+    """
+    import re as _re
+    tag = "parallel-mgn"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    fails = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            time.sleep(0.2)
+        return False
+
+    def open_url(url):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        return off
+
+    def boxes(chunk):
+        out = {}
+        for line in chunk.splitlines():
+            mm = _re.match(r"UI BOX i=(\d+) x=(-?\d+) y=(-?\d+) "
+                           r"w=(\d+) h=(\d+)", line)
+            if mm:
+                out[int(mm.group(1))] = tuple(
+                    int(mm.group(k)) for k in (2, 3, 4, 5))
+        return out
+
+    def floats(chunk):
+        out = {}
+        for line in chunk.splitlines():
+            mm = _re.match(r"UI FLOAT i=(\d+) side=(\d+) "
+                           r"x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+) "
+                           r"pic=(\d+)", line)
+            if mm:
+                out[int(mm.group(1))] = tuple(
+                    int(mm.group(k)) for k in range(2, 8))
+        return out
+
+    def lines(chunk):
+        out = {}
+        for line in chunk.splitlines():
+            mm = _re.match(r"UI LINE i=(\d+) x=(-?\d+) w=(\d+) "
+                           r"y=(-?\d+) h=(\d+) ib=(\S+)", line)
+            if mm:
+                out[int(mm.group(1))] = (
+                    int(mm.group(2)), int(mm.group(3)),
+                    int(mm.group(4)), int(mm.group(5)),
+                    mm.group(6))
+        return out
+
+    def expect(what, got, want):
+        if got != want:
+            fails.append(f"{what}: got {got}, want {want}")
+            steps.append(f"MISMATCH {what}: got {got}, "
+                         f"want {want}")
+        else:
+            steps.append(f"{what} = {want}")
+
+    def gap(bx, upper, lower):
+        return bx[lower][1] - (bx[upper][1] + bx[upper][3])
+
+    def px(ppm, x, y, want, what, tol=14):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if any(abs(got[k] - want[k]) > tol for k in range(3)):
+            fails.append(f"pixel {what} at ({x},{y}): "
+                         f"got {got}, want {want}")
+            steps.append(f"MISMATCH pixel {what}: got {got}")
+        else:
+            steps.append(f"pixel {what} = {got}")
+
+    def shot(name):
+        ppm = f"/tmp/{name}.ppm"
+        time.sleep(0.8)
+        qmp.screendump(ppm)
+        time.sleep(0.3)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    mgn_tot = [0, 0, 0]
+
+    def load(page):
+        off = open_url(f"127.0.0.1:8130/{page}")
+        if not wait_marker(off, "UI WEB textend", 60):
+            raise RuntimeError(f"{page} never finished loading")
+        chunk = log_from(off)
+        mm = _re.search(r"UI MGN fold=(\d+) join=(\d+) "
+                        r"thru=(\d+)", chunk)
+        if mm:
+            for k in range(3):
+                mgn_tot[k] += int(mm.group(k + 1))
+        return chunk
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser open")
+
+        # ---------- mgn1: siblings ----------
+        bx = boxes(load("mgn1.html"))
+        expect("mgn1 box count", len(bx), 6)
+        expect("mgn1 a1 y", bx[0][1], 106)
+        expect("mgn1 gap pos/pos", gap(bx, 0, 1), 46)
+        expect("mgn1 gap neg/neg", gap(bx, 2, 3), -8)
+        expect("mgn1 gap pos/neg", gap(bx, 4, 5), 34)
+        ppm = shot("parallel-mgn1")
+        px(ppm, 536, 368 + bx[1][1] + 27, (0, 192, 0),
+           "b1 green body")
+        px(ppm, 536, 368 + bx[3][1] + 4, (0, 192, 0),
+           "b2 green over a2 tail")
+        steps.append("mgn1 sibling leg done")
+
+        # ---------- mgn2: parent/first-child ----------
+        bx = boxes(load("mgn2.html"))
+        expect("mgn2 box count", len(bx), 7)
+        expect("mgn2 s y", bx[0][1], 106)
+        expect("mgn2 p1 above gap", gap(bx, 0, 1), 56)
+        expect("mgn2 c1 tops coincide", bx[2][1] - bx[1][1], 0)
+        expect("mgn2 p2 above gap", gap(bx, 1, 3), 26)
+        expect("mgn2 c2 inside p2", bx[4][1] - bx[3][1], 43)
+        expect("mgn2 p3 above gap", gap(bx, 3, 5), 36)
+        expect("mgn2 c3 tops coincide", bx[6][1] - bx[5][1], 0)
+        ppm = shot("parallel-mgn2")
+        px(ppm, 536, 368 + bx[2][1] + 27, (187, 187, 187),
+           "c1 body at p1 top")
+        steps.append("mgn2 parent/top leg done")
+
+        # ---------- mgn3: bottom through + empty ----------
+        bx = boxes(load("mgn3.html"))
+        expect("mgn3 box count", len(bx), 4)
+        expect("mgn3 cc tops coincide", bx[1][1] - bx[0][1], 0)
+        expect("mgn3 cc bottom == pp bottom",
+               (bx[1][1] + bx[1][3]) - (bx[0][1] + bx[0][3]), 0)
+        expect("mgn3 bb above gap (through)", gap(bx, 0, 2), 60)
+        expect("mgn3 b2 above gap (empty self-fold)",
+               gap(bx, 2, 3), 42)
+        ppm = shot("parallel-mgn3")
+        px(ppm, 536, 368 + bx[2][1] + 27, (0, 192, 0),
+           "bb green body")
+        steps.append("mgn3 bottom/empty leg done")
+
+        # ---------- mgn4: float / abs keep additive ----------
+        chunk = load("mgn4.html")
+        bx, fl, ln = boxes(chunk), floats(chunk), lines(chunk)
+        expect("mgn4 float", fl.get(0), (1, 0, 160, 200, 54, -1 + 1))
+        expect("mgn4 nb above gap (float additive)",
+               gap(bx, 0, 1), 66)
+        expect("mgn4 nb line intruded x", ln.get(3),
+               (200, 808, bx[1][1], 54, "-"))
+        expect("mgn4 b3 above gap (abs neutral)",
+               gap(bx, 2, 4), 31)
+        ppm = shot("parallel-mgn4")
+        px(ppm, 136, 368 + 170, (192, 0, 0), "float red body")
+        steps.append("mgn4 float/abs leg done")
+
+        expect("mgn counters fold>0", mgn_tot[0] > 0, True)
+        expect("mgn counters join>0", mgn_tot[1] > 0, True)
+        expect("mgn counters thru>0", mgn_tot[2] > 0, True)
+        steps.append(f"mgn counters total fold={mgn_tot[0]} "
+                     f"join={mgn_tot[1]} thru={mgn_tot[2]}")
+        rc = 0 if not fails else 1
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+        fails.append(str(e))
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(")", 1)[1].split()[0]
+                    if comm.startswith("qemu-system") and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes {left}")
+    print("UI DRIVE MGN " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 def main_css3():
     """CSS-S3: external stylesheets.
 
@@ -21451,6 +21751,8 @@ if __name__ == "__main__":
         sys.exit(main_css3())
     if len(sys.argv) > 1 and sys.argv[1] == "css2":
         sys.exit(main_css2())
+    if len(sys.argv) > 1 and sys.argv[1] == "mgn":
+        sys.exit(main_mgn())
     if len(sys.argv) > 1 and sys.argv[1] == "saveimg":
         sys.exit(main_saveimg())
     if len(sys.argv) > 1 and sys.argv[1] == "js":
