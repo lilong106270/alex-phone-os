@@ -843,7 +843,7 @@
   UI 构建 38,080,712 B／MD5 7313f303…。**无新包**（商店仍
   23 包）。浏览器现行边界：http＋https（**TLS 1.3＋1.2**、测
   试 CA＋公共根束双锚）、CSS 仅 S1 子集、无 JS。残余：**无
-  0x1303（ChaCha）【TLS-S5 已销账，见文末 TLS-S5 条】**、无 0-RTT/会话恢复、KeyUpdate 回应路径
+  0x1303（ChaCha）【TLS-S5 已销账，见文末 TLS-S5 条】**、无 0-RTT/会话恢复【会话恢复已由 TLS-S6 销账，见文末 TLS-S6 条】、KeyUpdate 回应路径
   未获活体触发、根束快照（换代须刷新、本步再实证一次）、无
   ALPN、非常量时间、无 CRL/OCSP。细节见 CHECKPOINT.md
   TLS-S3 节。
@@ -1225,7 +1225,7 @@
   单列（css 真页 err=cert 族 7＋search Bing 族＋ws 真站 wss
   族，本地腿全过），门禁不变；UI 构建 39,400,864 B／MD5
   2bc0c7aa…。**无新包**（商店仍 23 包）。残余：TLS 1.2 的
-  ChaCha 套件 0xCCA8 未做；无 0-RTT/ALPN/会话恢复、根束快照
+  ChaCha 套件 0xCCA8 未做；无 0-RTT/ALPN/会话恢复【其后已由 TLS-S6 销账，见文末 TLS-S6 条】、根束快照
   须随出口代际刷新。细节见 CHECKPOINT.md TLS-S5 节。**TLS-S3
   残余「无 ChaCha（0x1303）」至此销账。**
 

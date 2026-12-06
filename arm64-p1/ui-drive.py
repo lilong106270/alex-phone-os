@@ -235,7 +235,7 @@ def ppm_to_png(ppm, png):
 
 
 def start_qemu(log, net=False, disk=None, audio=None,
-               rng=False):
+               rng=False, rtc_base=None):
     if os.path.exists(log):
         os.unlink(log)
     if os.path.exists(SOCK):
@@ -280,6 +280,13 @@ def start_qemu(log, net=False, disk=None, audio=None,
         # https mode attaches it, so every other mode's QEMU
         # invocation stays byte-identical
         argv += ["-device", "virtio-rng-device"]
+    if rtc_base:
+        # TLS-S6: shift the guest RTC base. (The resume
+        # mode's expiry leg ended up not using it -
+        # unix_now() is epoch-base + elapsed, never the
+        # RTC - but the knob stays available and only a
+        # caller that passes it changes the argv.)
+        argv += ["-rtc", f"base={rtc_base}"]
     argv += ["-qmp", f"unix:{SOCK},server,nowait"]
     qemu = subprocess.Popen(argv)
     for _ in range(100):
@@ -21734,6 +21741,453 @@ def main_css9():
     return rc
 
 
+def main_resume():
+    """TLS-S6: session resumption, end to end from the
+    guest. Fixture: openssl s_server legs on the TLS-S1
+    test PKI - :8470 TLS 1.3 serving a page with two
+    same-origin https images (state/tls-s6/www), :8472
+    TLS 1.3 on another port, :8473 TLS 1.3 (restarted
+    mid-mode), :8474 TLS 1.2. Three boots share one kv
+    disk (state/tls-s6/disk.img):
+
+    boot 1 - first :8470 load: the document's handshake
+      is a full one (no ticket marker may be preceded by
+      a resumed marker), an engine image then claims the
+      document's ticket one-shot and resumes; a second
+      load resumes again. :8472 (same name, other port)
+      gets no offer (its server trace shows no PSK
+      extensions in the ClientHello) but harvests its own
+      ticket. :8473's server is restarted between loads:
+      the stale ticket is declined and the guest falls
+      back to a full handshake that still serves the
+      page. :8474 is fetched twice; the second load
+      resumes via the TLS 1.2 session id (the server
+      trace shows exactly one Certificate message across
+      both connections).
+    boot 2 - same disk: UI LOAD tlstix restores the
+      cache and :8470 resumes across the reboot.
+    boot 3 - same disk, but this time the boot pull's
+      /time sync runs (data proxy on :8127): boots 1-2
+      stamped their tickets on the guest's built-in
+      epoch base (2026-11-24 + uptime, TIME-S1), so once
+      the clock syncs to real time the cached entries
+      are far past their 7200 s lifetime - :8470 goes
+      full-handshake again and harvests a fresh ticket.
+      (An RTC-base shift was tried first and is inert
+      here: unix_now() is base + elapsed, never the
+      RTC.)
+
+    Handshake wall times ride the serial markers
+    (UI WEB tls hs ms=): the first resumed handshake of
+    boot 1 must beat the first full one.
+    Evidence: logs/parallel-resume-*-serial.log,
+    logs/parallel-resume-srv*.log (s_server -trace)."""
+    import re as _re
+    tag = "parallel-resume"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    log3 = os.path.join(ROOT, "logs", f"{tag}-boot3-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    tlsdir = os.path.join(ROOT, "state", "tls-s1")
+    wwwdir = os.path.join(ROOT, "state", "tls-s6", "www")
+    disk = os.path.join(ROOT, "state", "tls-s6", "disk.img")
+    steps = []
+    procs = []
+    rc = 1
+    qemu = None
+    qmp = None
+
+    def serial_from(log, off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def ensure_unlocked(qmp, log):
+        locks = log_count("UI LOCK", log)
+        unlocks = log_count("UI UNLOCK", log)
+        if locks > unlocks:
+            qmp.drag(540, 2360, 540, 1650)
+            if not wait_serial_count("UI UNLOCK", unlocks + 1,
+                                     30, log):
+                raise RuntimeError("could not unlock")
+            time.sleep(0.4)
+            open_home_app(qmp, log, "browser")
+            time.sleep(0.4)
+
+    def type_url(qmp, log, url):
+        off = _log_size(log)
+        for _attempt in (1, 2):
+            ensure_unlocked(qmp, log)
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log)
+            type_rich(qmp, url)
+            qmp.key("ret")
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if "UI WEB open url=" in serial_from(log, off):
+                    return off
+                time.sleep(0.3)
+        return off
+
+    def fetch(qmp, log, url):
+        off = type_url(qmp, log, url)
+        m = _wait_web_load(log, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"fetch {url} status "
+                               f"{m.get('status')}")
+        return off
+
+    def seg_wait(log, off, needle, count=1, timeout=45):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if serial_from(log, off).count(needle) >= count:
+                return True
+            time.sleep(0.5)
+        return False
+
+    def hs_pairs(seg):
+        pairs = []
+        pending = False
+        for line in seg.splitlines():
+            if "UI WEB tls resumed" in line:
+                pending = True
+            m = _re.search(r"UI WEB tls hs ms=(\d+)", line)
+            if m:
+                pairs.append((pending, int(m.group(1))))
+                pending = False
+        return pairs
+
+    def boot(log, rtc=None):
+        q, m = start_qemu(log, net=True, disk=disk, rng=True,
+                          rtc_base=rtc)
+        if not wait_serial("UI READY state=home", 90, log):
+            stop_qemu(q, m)
+            raise RuntimeError("guest never reached UI READY")
+        boot_seg = serial_from(log, 0)
+        if "UI TLS selftest pass=10 fail=0" not in boot_seg:
+            stop_qemu(q, m)
+            raise RuntimeError("TLS boot selftest marker "
+                               "missing/failing")
+        open_home_app(m, log, "browser")
+        time.sleep(0.6)
+        return q, m
+
+    def start_server(port, cwd, ver, trace_name=None):
+        argv = ["openssl", "s_server", "-accept", str(port),
+                "-cert", os.path.join(tlsdir, "srv-rsa.crt"),
+                "-key", os.path.join(tlsdir, "srv-rsa.key"),
+                "-WWW", ver]
+        out = subprocess.DEVNULL
+        if trace_name:
+            argv.append("-trace")
+            out = open(os.path.join(ROOT, "logs", trace_name),
+                       "wb")
+        p = subprocess.Popen(argv, cwd=cwd, stdout=out,
+                             stderr=out)
+        procs.append(p)
+        return p
+
+    try:
+        os.makedirs(os.path.dirname(disk), exist_ok=True)
+        with open(disk, "wb") as fh:
+            fh.truncate(16 * 1024 * 1024)
+        for p in (proxylog,):
+            if os.path.exists(p):
+                os.unlink(p)
+        procs.append(subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL))
+        # :8470 serves the image-bearing page to the
+        # parallel engine: s_server's one-connection-at-
+        # a-time loop starved the second concurrent
+        # handshake past the guest's read patience, so
+        # this leg is the threaded python TLS server
+        # (state/tls-s6/tls_server.py; same OpenSSL
+        # ticket crypto, and it logs session_reused -
+        # the server-side resumption proof)
+        pylog = os.path.join(ROOT, "logs",
+                             f"{tag}-srv8470.log")
+        if os.path.exists(pylog):
+            os.unlink(pylog)
+        procs.append(subprocess.Popen(
+            [sys.executable,
+             os.path.join(ROOT, "state", "tls-s6",
+                          "tls_server.py"),
+             "8470",
+             os.path.join(tlsdir, "srv-rsa.crt"),
+             os.path.join(tlsdir, "srv-rsa.key"),
+             wwwdir, pylog],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL))
+        start_server(8472, tlsdir, "-tls1_3",
+                     f"{tag}-srv8472.log")
+        srv73 = start_server(8473, tlsdir, "-tls1_3")
+        start_server(8474, tlsdir, "-tls1_2",
+                     f"{tag}-srv8474.log")
+        for port in (8126, 8470, 8472, 8473, 8474):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"port {port} did "
+                                           "not come up")
+                    time.sleep(0.3)
+        steps.append("web proxy + 4 TLS legs up "
+                     "(8470 threaded py 1.3, 8472/8473 "
+                     "s_server 1.3, 8474 s_server 1.2)")
+
+        rp = "https://127.0.0.1:8470/rpage.html"
+        p72 = "https://127.0.0.1:8472/page.html"
+        p73 = "https://127.0.0.1:8473/page.html"
+        p74 = "https://127.0.0.1:8474/page.html"
+
+        # ---------- boot 1 ----------
+        qemu, qmp = boot(log1)
+        off = fetch(qmp, log1, rp)
+        if not seg_wait(log1, off,
+                        "UI WEB tls ticket "
+                        "host=127.0.0.1:8470"):
+            raise RuntimeError("no ticket harvested from "
+                               "the first :8470 load")
+        seg = serial_from(log1, off)
+        tix_at = seg.find("UI WEB tls ticket")
+        res_at = seg.find("UI WEB tls resumed")
+        if res_at >= 0 and res_at < tix_at:
+            raise RuntimeError("a handshake resumed before "
+                               "any ticket existed")
+        steps.append("boot1 :8470 first load: document "
+                     "handshake full, ticket harvested")
+        if not seg_wait(log1, off, "UI WEB tls resumed "
+                        "ver=1.3"):
+            raise RuntimeError("no engine session resumed "
+                               "on the first :8470 load")
+        if not seg_wait(log1, off, "UI WEB tls ticket "
+                        "host=127.0.0.1:8470", count=2):
+            raise RuntimeError("second :8470 ticket (engine "
+                               "full handshake) not harvested")
+        seg = serial_from(log1, off)
+        pairs = hs_pairs(seg)
+        full = [ms for r, ms in pairs if not r]
+        res = [ms for r, ms in pairs if r]
+        if not full or not res:
+            raise RuntimeError(f"hs pairs incomplete: {pairs}")
+        if not res[0] < full[0]:
+            raise RuntimeError(f"resumed hs {res[0]} ms not "
+                               f"faster than full {full[0]} ms")
+        steps.append(f"boot1 :8470 engine resumed one-shot; "
+                     f"hs full={full[0]} ms resumed="
+                     f"{res[0]} ms")
+        with open(pylog) as f:
+            pytxt = f.read()
+        if "CONN reused=True" not in pytxt:
+            raise RuntimeError("server side never saw a "
+                               "resumed connection on :8470")
+        steps.append("boot1 :8470 server-side session_reused "
+                     "confirmed in the python TLS log")
+        off = fetch(qmp, log1, rp)
+        seg = serial_from(log1, off)
+        if "UI WEB tls resumed ver=1.3" not in seg:
+            raise RuntimeError("second :8470 load did not "
+                               "resume")
+        steps.append("boot1 :8470 second load resumed "
+                     "(serial walk claimed the parked entry)")
+
+        off = fetch(qmp, log1, p72)
+        seg = serial_from(log1, off)
+        if "UI WEB tls resumed" in seg:
+            raise RuntimeError(":8472 resumed - the cache "
+                               "key ignored the port")
+        if "UI WEB tls ticket host=127.0.0.1:8472" not in seg:
+            raise RuntimeError(":8472 ticket not harvested")
+        tr72 = serial_from(os.path.join(
+            ROOT, "logs", f"{tag}-srv8472.log"), 0)
+        if "extension_type=psk" in tr72:
+            raise RuntimeError(":8472 ClientHello carried "
+                               "PSK extensions (offer leaked "
+                               "across ports)")
+        steps.append("boot1 :8472 other port: no offer "
+                     "(server trace clean), own ticket "
+                     "harvested")
+
+        off = fetch(qmp, log1, p73)
+        seg = serial_from(log1, off)
+        if "UI WEB tls ticket host=127.0.0.1:8473" not in seg:
+            raise RuntimeError(":8473 ticket not harvested")
+        srv73.kill()
+        srv73.wait(timeout=10)
+        procs.remove(srv73)
+        srv73 = start_server(8473, tlsdir, "-tls1_3")
+        time.sleep(1)
+        off = fetch(qmp, log1, p73)
+        seg = serial_from(log1, off)
+        if "UI WEB tls resumed" in seg:
+            raise RuntimeError(":8473 resumed after the "
+                               "server restart (stale ticket "
+                               "accepted)")
+        if "UI WEB tls ticket host=127.0.0.1:8473" not in seg:
+            raise RuntimeError(":8473 fallback handshake "
+                               "harvested no fresh ticket")
+        steps.append("boot1 :8473 server restart: stale "
+                     "ticket declined, clean full-handshake "
+                     "fallback, fresh ticket harvested")
+
+        off = fetch(qmp, log1, p74)
+        seg = serial_from(log1, off)
+        if "UI WEB tls resumed" in seg:
+            raise RuntimeError(":8474 first load resumed "
+                               "with an empty cache")
+        off = fetch(qmp, log1, p74)
+        seg = serial_from(log1, off)
+        if "UI WEB tls resumed ver=1.2" not in seg:
+            raise RuntimeError(":8474 second load did not "
+                               "resume via session id")
+        tr74 = serial_from(os.path.join(
+            ROOT, "logs", f"{tag}-srv8474.log"), 0)
+        ncert = tr74.count("Certificate, Length")
+        if ncert != 1:
+            raise RuntimeError(f":8474 trace shows {ncert} "
+                               "Certificate messages over "
+                               "two connections (want 1: "
+                               "the resumed flight has none)")
+        steps.append("boot1 :8474 TLS 1.2 session-id "
+                     "resumption ok (trace: one Certificate "
+                     "message across both connections)")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        steps.append("boot1 done")
+
+        # ---------- boot 2: persistence ----------
+        qemu, qmp = boot(log2)
+        boot_seg = serial_from(log2, 0)
+        m = _re.search(r"UI LOAD tlstix n=(\d+)", boot_seg)
+        if not m or int(m.group(1)) < 1:
+            raise RuntimeError("boot2: tlstix not restored "
+                               "from the disk")
+        steps.append(f"boot2: UI LOAD tlstix "
+                     f"n={m.group(1)} restored")
+        off = fetch(qmp, log2, rp)
+        seg = serial_from(log2, off)
+        if "UI WEB tls resumed ver=1.3" not in seg:
+            raise RuntimeError("boot2: :8470 did not resume "
+                               "from the persisted cache")
+        steps.append("boot2 :8470 resumed across the reboot")
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- boot 3: expiry ----------
+        # the data proxy joins only now: boots 1-2 ran on
+        # the built-in epoch base, so a real-time sync
+        # puts every cached entry past its lifetime
+        datalog = os.path.join(ROOT, "logs",
+                               f"{tag}-data.log")
+        if os.path.exists(datalog):
+            os.unlink(datalog)
+        procs.append(subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "data-proxy.py"),
+             datalog, "8127"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL))
+        deadline = time.time() + 15
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", 8127),
+                                         timeout=2).close()
+                break
+            except OSError:
+                if time.time() > deadline:
+                    raise RuntimeError("data proxy did not "
+                                       "come up")
+                time.sleep(0.3)
+        qemu, qmp = boot(log3)
+        if not wait_serial("src=proxy", 90, log3):
+            raise RuntimeError("boot3: guest clock never "
+                               "synced to real time")
+        steps.append("boot3: clock synced to real time "
+                     "(cached entries now past their "
+                     "7200 s lifetime)")
+        off = fetch(qmp, log3, rp)
+        if not seg_wait(log3, off,
+                        "UI WEB tls ticket "
+                        "host=127.0.0.1:8470"):
+            raise RuntimeError("boot3: no fresh ticket "
+                               "harvested after expiry")
+        seg = serial_from(log3, off)
+        # the expiry claim is about the STALE entry: the
+        # first (document) handshake of this load must be
+        # full - no resumed marker before the first fresh
+        # ticket. (Engine images resuming on the ticket
+        # harvested seconds earlier in this same load is
+        # correct behaviour, same as boot 1.)
+        tpos = seg.find("UI WEB tls ticket "
+                        "host=127.0.0.1:8470")
+        rpos = seg.find("UI WEB tls resumed")
+        if 0 <= rpos < tpos:
+            raise RuntimeError("boot3: an expired ticket "
+                               "was offered/accepted")
+        steps.append("boot3: expired entry not offered "
+                     "(document handshake full), fresh "
+                     "ticket harvested")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(")", 1)[1].split()[0]
+                    # only this line's binary counts: the
+                    # desktop line's x86_64 QEMU shares the
+                    # VM and is not this mode's leftover
+                    if comm.startswith("qemu-system-aarch64") \
+                            and state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes {left}")
+    print("UI DRIVE RESUME " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "flexprobe":
         sys.exit(main_flexprobe())
@@ -21759,6 +22213,8 @@ if __name__ == "__main__":
         sys.exit(main_css2())
     if len(sys.argv) > 1 and sys.argv[1] == "mgn":
         sys.exit(main_mgn())
+    if len(sys.argv) > 1 and sys.argv[1] == "resume":
+        sys.exit(main_resume())
     if len(sys.argv) > 1 and sys.argv[1] == "saveimg":
         sys.exit(main_saveimg())
     if len(sys.argv) > 1 and sys.argv[1] == "js":

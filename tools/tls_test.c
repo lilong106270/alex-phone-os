@@ -846,6 +846,30 @@ static int cmd_pssverify(const char *certpath,
 
 /* ---------------- live handshake ---------------- */
 
+#ifdef TLS_DBG_BINDER
+void tls_dbg_partial(const u8 *p, int n)
+{
+    FILE *f = fopen("/tmp/partial.bin", "wb");
+    if (f) {
+        fwrite(p, 1, (size_t)n, f);
+        fclose(f);
+    }
+}
+
+void tls_dbg_nst(const u8 *p, int n)
+{
+    static int cnt;
+    char path[64];
+    FILE *f;
+    snprintf(path, sizeof path, "/tmp/nst%d.bin", ++cnt);
+    f = fopen(path, "wb");
+    if (f) {
+        fwrite(p, 1, (size_t)n, f);
+        fclose(f);
+    }
+}
+#endif
+
 struct host_io {
     int fd;
 };
@@ -997,6 +1021,297 @@ static int cmd_live(int port, const char *rootpath,
     return 0;
 }
 
+/* ---------------- live session resumption (TLS-S6) ----
+   resume <port> <root> <name> <plain|tamper|expire>
+   Two connections to the same server (start it with
+   -naccept 2). Connection 1 runs a full handshake and
+   reads the page (which is when a TLS 1.3 server's
+   NewSessionTickets arrive); whatever it captured - a
+   1.3 ticket + PSK or a 1.2 session id + master - is
+   offered on connection 2.
+     plain:  connection 2 MUST resume (resumed == 1).
+     tamper: the offered ticket / session id is
+             corrupted first; the server must decline
+             and the full handshake must still succeed
+             (resumed == 0, page intact).
+     expire: connection 2 runs with now() pushed past
+             the ticket's expiry; the client must not
+             offer at all (full handshake, resumed == 0).
+             TLS 1.3 tickets only - the 1.2 session-id
+             TTL is a caller-side cache policy, not a
+             tls.h property. */
+
+struct fetch_res {
+    int rc;          /* 0 ok, else the cmd_live-style code */
+    int suite, ver, resumed, nst_valid, sid12_valid;
+    unsigned int lifetime;
+    int body_ok;
+};
+
+static int resume_fetch(int port, const u8 *root, int rl,
+                        const char *name, long long now_ovr,
+                        tls_config *offer, tls_conn **keep,
+                        struct fetch_res *fr)
+{
+    struct host_io hio;
+    struct sockaddr_in sin;
+    tls_config cfg;
+    tls_conn *conn;
+    static u8 raw[18432], app[16640];
+    int r;
+    memset(fr, 0, sizeof *fr);
+    hio.fd = socket(AF_INET, SOCK_STREAM, 0);
+    memset(&sin, 0, sizeof sin);
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons((unsigned short)port);
+    sin.sin_addr.s_addr = inet_addr("127.0.0.1");
+    if (connect(hio.fd, (struct sockaddr *)&sin,
+                sizeof sin) != 0) {
+        fprintf(stderr, "connect failed\n");
+        fr->rc = 2;
+        return fr->rc;
+    }
+    memset(&cfg, 0, sizeof cfg);
+    cfg.io = &hio;
+    cfg.write_all = host_write;
+    cfg.read_some = host_read;
+    cfg.rand_bytes = host_rand;
+    cfg.now = host_now;
+    cfg.time_ctx = &now_ovr;
+    cfg.root_der = root;
+    cfg.root_der_len = rl;
+    cfg.server_name = name;
+    cfg.max_empty = 100;
+    if (offer) {
+        cfg.psk = offer->psk;
+        cfg.psk_len = offer->psk_len;
+        cfg.psk_ticket = offer->psk_ticket;
+        cfg.psk_ticket_len = offer->psk_ticket_len;
+        cfg.psk_hash = offer->psk_hash;
+        cfg.psk_age_add = offer->psk_age_add;
+        cfg.psk_obtained = offer->psk_obtained;
+        cfg.psk_expiry = offer->psk_expiry;
+        cfg.sid12 = offer->sid12;
+        cfg.sid12_len = offer->sid12_len;
+        cfg.master12 = offer->master12;
+    }
+    conn = calloc(1, sizeof(tls_conn));
+    tls_init_conn(conn, &cfg);
+    tls_set_buffers(conn, raw, sizeof raw, app, sizeof app);
+    r = tls_handshake(conn);
+    if (r != TLS_OK) {
+        fprintf(stderr, "ERR %s (%d)\n", err_class(r), r);
+        fr->rc = 10;
+        return fr->rc;
+    }
+    fr->suite = conn->suite;
+    fr->ver = conn->ver;
+    fr->resumed = conn->resumed;
+    {
+        static const char req[] =
+            "GET /page.html HTTP/1.0\r\nHost: x\r\n\r\n";
+        static u8 body[65536];
+        int bl = 0, rd;
+        if (tls_write_app(conn, (const u8 *)req,
+                          (int)sizeof(req) - 1) != TLS_OK) {
+            fprintf(stderr, "ERR write\n");
+            fr->rc = 11;
+            return fr->rc;
+        }
+        while ((rd = tls_read_app(conn, body + bl,
+                                  (int)sizeof body - bl)) > 0)
+            bl += rd;
+        if (rd < 0) {
+            fprintf(stderr, "ERR read %s\n", err_class(rd));
+            fr->rc = 12;
+            return fr->rc;
+        }
+        tls_close(conn);
+        body[bl < (int)sizeof body ? bl : (int)sizeof body - 1] = 0;
+        fr->body_ok = strstr((const char *)body,
+                             "安全连接已建立") != NULL;
+    }
+    fr->nst_valid = conn->nst_valid;
+    fr->lifetime = conn->nst_lifetime;
+    fr->sid12_valid = conn->sid12_valid;
+    if (keep)
+        *keep = conn;
+    else
+        free(conn);
+    close(hio.fd);
+    return 0;
+}
+
+static int cmd_resume(int port, const char *rootpath,
+                      const char *name, const char *mode)
+{
+    int rl;
+    u8 *root = load_cert(rootpath, &rl);
+    tls_conn *c1 = NULL;
+    tls_config offer;
+    struct fetch_res f1, f2;
+    long long now1 = -1, now2 = -1;
+    int want_resumed;
+    if (!root) {
+        fprintf(stderr, "root load failed\n");
+        return 2;
+    }
+    if (resume_fetch(port, root, rl, name, now1, NULL,
+                     &c1, &f1) != 0)
+        return f1.rc;
+    fprintf(stderr,
+            "CONN1 suite=0x%04x ver=1.%d nst=%d "
+            "lifetime=%u sid12=%d body=%d\n",
+            f1.suite, f1.ver == 13 ? 3 : 2, f1.nst_valid,
+            f1.lifetime, f1.sid12_valid, f1.body_ok);
+    if (getenv("TLS_TEST_DEBUG") && c1 && c1->nst_valid) {
+        int k;
+#ifdef TLS_DBG_BINDER
+        {
+            extern u8 tls_dbg_thr[48];
+            extern u8 tls_dbg_master[48];
+            fprintf(stderr, "DBG thr=");
+            for (k = 0; k < 32; k++)
+                fprintf(stderr, "%02x", tls_dbg_thr[k]);
+            fprintf(stderr, "\nDBG master=");
+            for (k = 0; k < 48; k++)
+                fprintf(stderr, "%02x", tls_dbg_master[k]);
+            fprintf(stderr, "\n");
+        }
+#endif
+        fprintf(stderr, "DBG psk=");
+        for (k = 0; k < c1->nst_psk_len; k++)
+            fprintf(stderr, "%02x", c1->nst_psk[k]);
+        fprintf(stderr, "\nDBG ticket=");
+        for (k = 0; k < c1->nst_ticket_len; k++)
+            fprintf(stderr, "%02x", c1->nst_ticket[k]);
+        fprintf(stderr, "\nDBG resmaster=");
+        for (k = 0; k < 48; k++)
+            fprintf(stderr, "%02x", c1->res_master[k]);
+        fprintf(stderr, "\n");
+    }
+    if (!f1.body_ok) {
+        fprintf(stderr, "RESUME-FAIL conn1 body\n");
+        return 20;
+    }
+    memset(&offer, 0, sizeof offer);
+    if (f1.ver == 13) {
+        static u8 tix[256];
+        int tl;
+        if (!f1.nst_valid || !c1) {
+            fprintf(stderr,
+                    "RESUME-FAIL conn1 captured no ticket\n");
+            return 21;
+        }
+        tl = c1->nst_ticket_len;
+        memcpy(tix, c1->nst_ticket, tl);
+        if (strcmp(mode, "tamper") == 0)
+            tix[tl / 2] ^= 0xFF;
+        offer.psk = c1->nst_psk;
+        offer.psk_len = c1->nst_psk_len;
+        offer.psk_ticket = tix;
+        offer.psk_ticket_len = tl;
+        offer.psk_hash = c1->nst_hash;
+        offer.psk_age_add = c1->nst_age_add;
+        offer.psk_obtained = (long long)time(0);
+        offer.psk_expiry = offer.psk_obtained +
+                           (long long)f1.lifetime;
+        if (strcmp(mode, "expire") == 0)
+            now2 = offer.psk_expiry + 120;
+    } else {
+        static u8 sid[32];
+        if (!f1.sid12_valid || !c1) {
+            fprintf(stderr,
+                    "RESUME-FAIL conn1 captured no sid\n");
+            return 22;
+        }
+        memcpy(sid, c1->sid12, c1->sid12_len);
+        if (strcmp(mode, "tamper") == 0)
+            sid[0] ^= 0xFF;
+        offer.sid12 = sid;
+        offer.sid12_len = c1->sid12_len;
+        offer.master12 = c1->master;
+        if (strcmp(mode, "expire") == 0) {
+            fprintf(stderr,
+                    "RESUME-FAIL expire is a 1.3-ticket "
+                    "mode\n");
+            return 23;
+        }
+    }
+    {
+        int frc = resume_fetch(port, root, rl, name, now2,
+                               &offer, NULL, &f2);
+        if (frc != 0) {
+#ifdef TLS_DBG_BINDER
+            if (getenv("TLS_TEST_DEBUG")) {
+                extern u8 tls_dbg_th[48], tls_dbg_bk[48],
+                          tls_dbg_fk[48], tls_dbg_binder[48],
+                          tls_dbg_early[48];
+                extern int tls_dbg_hl;
+                int k;
+                fprintf(stderr, "DBG early=");
+                for (k = 0; k < tls_dbg_hl; k++)
+                    fprintf(stderr, "%02x",
+                            tls_dbg_early[k]);
+                fprintf(stderr, "\nDBG th=");
+                for (k = 0; k < tls_dbg_hl; k++)
+                    fprintf(stderr, "%02x", tls_dbg_th[k]);
+                fprintf(stderr, "\nDBG bk=");
+                for (k = 0; k < tls_dbg_hl; k++)
+                    fprintf(stderr, "%02x", tls_dbg_bk[k]);
+                fprintf(stderr, "\nDBG fk=");
+                for (k = 0; k < tls_dbg_hl; k++)
+                    fprintf(stderr, "%02x", tls_dbg_fk[k]);
+                fprintf(stderr, "\nDBG binder=");
+                for (k = 0; k < tls_dbg_hl; k++)
+                    fprintf(stderr, "%02x",
+                            tls_dbg_binder[k]);
+                fprintf(stderr, "\n");
+            }
+#endif
+            return f2.rc;
+        }
+    }
+#ifdef TLS_DBG_BINDER
+    if (getenv("TLS_TEST_DEBUG")) {
+        extern u8 tls_dbg_th[48], tls_dbg_bk[48],
+                  tls_dbg_fk[48], tls_dbg_binder[48],
+                  tls_dbg_early[48];
+        extern int tls_dbg_hl;
+        int k;
+        fprintf(stderr, "DBG early=");
+        for (k = 0; k < tls_dbg_hl; k++)
+            fprintf(stderr, "%02x", tls_dbg_early[k]);
+        fprintf(stderr, "\nDBG th=");
+        for (k = 0; k < tls_dbg_hl; k++)
+            fprintf(stderr, "%02x", tls_dbg_th[k]);
+        fprintf(stderr, "\nDBG bk=");
+        for (k = 0; k < tls_dbg_hl; k++)
+            fprintf(stderr, "%02x", tls_dbg_bk[k]);
+        fprintf(stderr, "\nDBG fk=");
+        for (k = 0; k < tls_dbg_hl; k++)
+            fprintf(stderr, "%02x", tls_dbg_fk[k]);
+        fprintf(stderr, "\nDBG binder=");
+        for (k = 0; k < tls_dbg_hl; k++)
+            fprintf(stderr, "%02x", tls_dbg_binder[k]);
+        fprintf(stderr, "\n");
+    }
+#endif
+    fprintf(stderr,
+            "CONN2 suite=0x%04x ver=1.%d resumed=%d "
+            "body=%d\n",
+            f2.suite, f2.ver == 13 ? 3 : 2, f2.resumed,
+            f2.body_ok);
+    want_resumed = strcmp(mode, "plain") == 0;
+    if (!f2.body_ok || f2.resumed != want_resumed) {
+        fprintf(stderr, "RESUME-FAIL mode=%s\n", mode);
+        return 24;
+    }
+    fprintf(stderr, "RESUME-OK mode=%s ver=1.%d\n", mode,
+            f2.ver == 13 ? 3 : 2);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "vectors") == 0) {
@@ -1022,11 +1337,15 @@ int main(int argc, char **argv)
                                   : 0);
     if (argc >= 6 && strcmp(argv[1], "aead") == 0)
         return cmd_aead(argv[2], argv[3], argv[4], argv[5]);
+    if (argc >= 6 && strcmp(argv[1], "resume") == 0)
+        return cmd_resume(atoi(argv[2]), argv[3], argv[4],
+                          argv[5]);
     fprintf(stderr,
             "usage: tls_test vectors|certinfo f|verifychain "
             "root leaf...|rsaverify c m s|ecdsaverify c m s|"
             "pssverify c m s halg|"
             "live port root name now [fgroup]|"
-            "aead key nonce aad|- pt|-\n");
+            "aead key nonce aad|- pt|-|"
+            "resume port root name plain|tamper|expire\n");
     return 2;
 }

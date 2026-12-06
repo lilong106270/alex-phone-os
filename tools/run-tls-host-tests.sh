@@ -335,6 +335,38 @@ leg13c 18458 srv-ec.crt srv-ec.key localhost "$S/ca.crt"
 leg13 18459 srv-rsa.crt srv-rsa.key 127.0.0.1 "$S/ca.crt" ok \
     0 "" TLS_AES_128_GCM_SHA256
 
+# --- TLS-S6: session resumption (tickets + session ids) ---
+# Each leg runs one server accepting two connections:
+# the client captures the first connection's ticket /
+# session id and offers it on the second. plain must
+# resume; tamper (corrupted ticket/id) and expire
+# (client clock past the ticket expiry) must fall back
+# to a clean full handshake.
+resume_leg() { # port tlsver suites mode
+    port=$1 tlsver=$2 suites=$3 mode=$4
+    extra=""
+    if [ -n "$suites" ]; then
+        extra="-ciphersuites $suites"
+    fi
+    (cd "$S" && openssl s_server -accept "$port" \
+        -cert srv-rsa.crt -key srv-rsa.key -WWW "$tlsver" \
+        $extra -naccept 2 >/dev/null 2>&1 &)
+    sleep 1
+    if "$BIN" resume "$port" "$S/ca.crt" 127.0.0.1 "$mode" \
+            2>/tmp/tls_resume_err; then
+        say "resume port $port $tlsver $mode OK"
+    else
+        bad "resume port $port $tlsver $mode: \
+$(cat /tmp/tls_resume_err)"
+    fi
+}
+resume_leg 18468 -tls1_3 "" plain
+resume_leg 18469 -tls1_3 "" tamper
+resume_leg 18470 -tls1_3 "" expire
+resume_leg 18471 -tls1_3 TLS_AES_256_GCM_SHA384 plain
+resume_leg 18472 -tls1_2 "" plain
+resume_leg 18473 -tls1_2 "" tamper
+
 if [ $FAIL -eq 0 ]; then
     say "ALL HOST TESTS PASS"
 else

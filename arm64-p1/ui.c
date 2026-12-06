@@ -20893,6 +20893,245 @@ static const char *tls_err_name(int e)
    tunnel. Same contract as web_http_once (status out,
    Location in loc, body in g_http_body/g_http_len) plus
    -2 for TLS-class failures with g_tls_err set. */
+/* ================= TLS-S6: session resumption cache ====
+   TLS 1.3 tickets (PSK + ticket from NewSessionTicket)
+   and TLS 1.2 session ids (+ master secret), cached per
+   (server name, port). The key is the SNI/verify name,
+   so an entry is only ever offered back to the exact
+   host it came from. The cache persists in the kv store
+   under "tlstix" - the same trust zone as the mail
+   password and the TOTP secrets (the guest's own disk;
+   serial markers never carry ticket or PSK bytes).
+
+   Claim discipline: ONE-SHOT. Claiming an entry removes
+   it from the table (and the store) before the handshake
+   runs, so the parallel engine's slots can never race
+   the same ticket: the first session to claim a host's
+   entry owns it, the rest do full handshakes (and
+   usually earn fresh entries of their own). A declined
+   or failed resume costs nothing extra - the entry was
+   single-use anyway, and the full handshake that follows
+   mints a new one.
+
+   Expiry: a 1.3 entry dies at obtained + ticket
+   lifetime, checked at claim time here and again inside
+   tls13_send_ch against cfg.now. A 1.2 entry lives
+   TIX12_TTL seconds from capture (the OpenSSL session
+   cache default); tls.h keeps no 1.2 expiry of its own,
+   so the TTL is enforced only here. */
+#define TIX_MAX 6
+#define TIX12_TTL 300
+
+struct tix13_ent {
+    char host[256];
+    int port;
+    int hash; /* tls_hash alg of the PSK (4 / 5) */
+    int psk_len;
+    u8 psk[48];
+    int ticket_len;
+    u8 ticket[256];
+    u32 age_add;
+    long long obtained, expiry;
+};
+struct tix12_ent {
+    char host[256];
+    int port;
+    int sid_len;
+    u8 sid[32];
+    u8 master[48];
+    long long obtained;
+};
+static struct tix13_ent g_tix13[TIX_MAX];
+static int g_tix13_n;
+static struct tix12_ent g_tix12[TIX_MAX];
+static int g_tix12_n;
+
+static void store_save_tickets(void); /* saver section */
+
+/* zero a config's TLS-S6 offer fields: every tls_config
+   in this file is assembled field by field, so sites
+   that never resume (mail, WebSocket) call this to keep
+   stack/static garbage out of the offer path */
+static void tls_cfg_no_offer(tls_config *cfg)
+{
+    cfg->psk = 0;
+    cfg->psk_len = 0;
+    cfg->psk_ticket = 0;
+    cfg->psk_ticket_len = 0;
+    cfg->psk_hash = 0;
+    cfg->psk_age_add = 0;
+    cfg->psk_obtained = 0;
+    cfg->psk_expiry = 0;
+    cfg->sid12 = 0;
+    cfg->sid12_len = 0;
+    cfg->master12 = 0;
+}
+
+static void tix13_drop(int i)
+{
+    int k;
+    for (k = i; k + 1 < g_tix13_n; k++)
+        g_tix13[k] = g_tix13[k + 1];
+    g_tix13_n--;
+}
+static void tix12_drop(int i)
+{
+    int k;
+    for (k = i; k + 1 < g_tix12_n; k++)
+        g_tix12[k] = g_tix12[k + 1];
+    g_tix12_n--;
+}
+
+/* claim the (name, port) entries: one-shot, so a claimed
+   entry leaves the table (and the store) before the
+   handshake runs; an expired entry is dropped the same
+   way. 1.3 is preferred when both exist. */
+static int tix13_take(const char *name, int port,
+                      struct tix13_ent *out)
+{
+    int i;
+    long long now = tls_now_epoch(0);
+    for (i = 0; i < g_tix13_n; i++) {
+        if (g_tix13[i].port != port ||
+            !s_eq(g_tix13[i].host, name))
+            continue;
+        if (now >= g_tix13[i].expiry) {
+            tix13_drop(i);
+            store_save_tickets();
+            return 0;
+        }
+        *out = g_tix13[i];
+        tix13_drop(i);
+        store_save_tickets();
+        return 1;
+    }
+    return 0;
+}
+static int tix12_take(const char *name, int port,
+                      struct tix12_ent *out)
+{
+    int i;
+    long long now = tls_now_epoch(0);
+    for (i = 0; i < g_tix12_n; i++) {
+        if (g_tix12[i].port != port ||
+            !s_eq(g_tix12[i].host, name))
+            continue;
+        if (now - g_tix12[i].obtained > TIX12_TTL) {
+            tix12_drop(i);
+            store_save_tickets();
+            return 0;
+        }
+        *out = g_tix12[i];
+        tix12_drop(i);
+        store_save_tickets();
+        return 1;
+    }
+    return 0;
+}
+
+/* fill a config's offer fields from the cache before a
+   handshake to (name, port). The claimed entries live in
+   caller-owned storage (e13 / e12) because the config
+   points into them for the whole handshake. */
+static void tix_offer(tls_config *cfg, const char *name,
+                      int port, struct tix13_ent *e13,
+                      struct tix12_ent *e12)
+{
+    tls_cfg_no_offer(cfg);
+    if (tix13_take(name, port, e13)) {
+        cfg->psk = e13->psk;
+        cfg->psk_len = e13->psk_len;
+        cfg->psk_ticket = e13->ticket;
+        cfg->psk_ticket_len = e13->ticket_len;
+        cfg->psk_hash = e13->hash;
+        cfg->psk_age_add = e13->age_add;
+        cfg->psk_obtained = e13->obtained;
+        cfg->psk_expiry = e13->expiry;
+    } else if (tix12_take(name, port, e12)) {
+        cfg->sid12 = e12->sid;
+        cfg->sid12_len = e12->sid_len;
+        cfg->master12 = e12->master;
+    }
+}
+
+/* park what a finished connection minted: a 1.3 ticket
+   (conn->nst_*, filled while tls_read_app consumed the
+   NewSessionTickets) or a fresh 1.2 session id + the
+   master secret it belongs to */
+static void tix_harvest(const char *name, int port,
+                        const tls_conn *conn)
+{
+    int i;
+    if (conn->ver == 13 && conn->nst_valid) {
+        struct tix13_ent *e;
+        for (i = 0; i < g_tix13_n; i++)
+            if (g_tix13[i].port == port &&
+                s_eq(g_tix13[i].host, name)) {
+                tix13_drop(i);
+                break;
+            }
+        if (g_tix13_n >= TIX_MAX)
+            tix13_drop(0);
+        e = &g_tix13[g_tix13_n++];
+        s_copy(e->host, name);
+        e->port = port;
+        e->hash = conn->nst_hash;
+        e->psk_len = conn->nst_psk_len;
+        for (i = 0; i < e->psk_len; i++)
+            e->psk[i] = conn->nst_psk[i];
+        e->ticket_len = conn->nst_ticket_len;
+        for (i = 0; i < e->ticket_len; i++)
+            e->ticket[i] = conn->nst_ticket[i];
+        e->age_add = conn->nst_age_add;
+        e->obtained = tls_now_epoch(0);
+        e->expiry = e->obtained +
+                    (long long)conn->nst_lifetime;
+        store_save_tickets();
+        u_puts("UI WEB tls ticket host=");
+        u_puts(name);
+        u_putc(':');
+        u_dec((u64)port);
+        u_putc('\n');
+    } else if (conn->ver == 12 && conn->sid12_valid) {
+        struct tix12_ent *e;
+        for (i = 0; i < g_tix12_n; i++)
+            if (g_tix12[i].port == port &&
+                s_eq(g_tix12[i].host, name)) {
+                tix12_drop(i);
+                break;
+            }
+        if (g_tix12_n >= TIX_MAX)
+            tix12_drop(0);
+        e = &g_tix12[g_tix12_n++];
+        s_copy(e->host, name);
+        e->port = port;
+        e->sid_len = conn->sid12_len;
+        for (i = 0; i < e->sid_len; i++)
+            e->sid[i] = conn->sid12[i];
+        for (i = 0; i < 48; i++)
+            e->master[i] = conn->master[i];
+        e->obtained = tls_now_epoch(0);
+        store_save_tickets();
+    }
+}
+
+/* the post-handshake marker pair shared by the serial
+   walk and the engine: resumed (when the server took
+   the offer) and the handshake wall time */
+static void tix_hs_markers(const tls_conn *conn, u64 hs0)
+{
+    u64 ms = (rd_cntpct() - hs0) * 1000 /
+             (g_freq ? g_freq : 62500000);
+    if (conn->resumed) {
+        u_puts("UI WEB tls resumed ver=");
+        u_puts(conn->ver == 13 ? "1.3" : "1.2");
+        u_putc('\n');
+    }
+    u_puts("UI WEB tls hs ms=");
+    u_dec(ms);
+    u_putc('\n');
+}
+
 static int tls_https_get(const char *url, char *loc, int loccap)
 {
     char host[320], name[256];
@@ -20901,6 +21140,7 @@ static int tls_https_get(const char *url, char *loc, int loccap)
     int port = 443, i, n = 0, st, total;
     const char *s;
     tls_config cfg;
+    u64 hs0 = 0; /* TLS-S6: handshake timing */
 
     web_scopy(g_ck_ctx_url, url, WEB_URL_MAX);
     web_url_host(url, host, sizeof(host));
@@ -21050,11 +21290,20 @@ static int tls_https_get(const char *url, char *loc, int loccap)
     cfg.force_group = 0; /* TLS-S3: offer both key shares
                             (X25519 + secp256r1); the host
                             test knob stays host-side */
+    /* TLS-S6: claim any cached ticket / session id for
+       this exact (name, port) - one-shot, see the cache
+       block above */
+    {
+        static struct tix13_ent e13;
+        static struct tix12_ent e12;
+        tix_offer(&cfg, name, port, &e13, &e12);
+    }
     tls_init_conn(&tls_serial.conn, &cfg);
     tls_set_buffers(&tls_serial.conn, tls_serial.raw,
                     (int)sizeof(tls_serial.raw),
                     tls_serial.app,
                     (int)sizeof(tls_serial.app));
+    hs0 = rd_cntpct();
     st = tls_handshake(&tls_serial.conn);
     if (st != TLS_OK) {
         g_tls_err = st;
@@ -21080,6 +21329,7 @@ static int tls_https_get(const char *url, char *loc, int loccap)
     g_web_tls_ver = tls_serial.conn.ver;
     u_puts(tls_serial.conn.ver == 13 ? " ver=1.3" : " ver=1.2");
     u_putc('\n');
+    tix_hs_markers(&tls_serial.conn, hs0); /* TLS-S6 */
 
     /* origin-form request inside the tunnel (FORMS-S1:
        a form POST rides the same tunnel, body appended
@@ -21176,6 +21426,9 @@ static int tls_https_get(const char *url, char *loc, int loccap)
         tcp_close();
         return -2;
     }
+    /* TLS-S6: the reads above consumed any post-handshake
+       tickets - park them for this host's next visit */
+    tix_harvest(name, port, &tls_serial.conn);
     tls_close(&tls_serial.conn);
     tcp_close();
     return web_split_response(total, loc, loccap);
@@ -21246,6 +21499,8 @@ static int mail_tls_begin(const char *name, const char *tag,
     cfg.server_name = name;
     cfg.max_empty = 150;
     cfg.force_group = 0;
+    tls_cfg_no_offer(&cfg); /* TLS-S6: mail never offers
+                               a browser-cached ticket */
     *cfgp = cfg; /* park it in the static before use */
     tls_init_conn(&g_mail_tlsx.conn, cfgp);
     tls_set_buffers(&g_mail_tlsx.conn, g_mail_tlsx.raw,
@@ -21354,6 +21609,12 @@ struct tls_pslot {
                        the pointer, so the config must
                        outlive the handshake (WS-S1) */
     char name[256]; /* cfg.server_name points here */
+    int port;       /* TLS-S6: the job's port, with name
+                       the resumption cache key */
+    struct tix13_ent tix13; /* TLS-S6: the claimed entry
+                               the cfg points into for
+                               this handshake (one-shot) */
+    struct tix12_ent tix12;
     int busy;
     int live;       /* handshake completed: a close_notify
                        is meaningful (and safe) to send */
@@ -21594,6 +21855,11 @@ static int tls_par_build_get(struct tls_pjob *j,
 static void tls_par_release(struct tls_pslot *ps)
 {
     struct tcp_conn *c = &TC[ps->x.tcpi];
+    /* TLS-S6: harvest whatever this session minted
+       (tickets arrive with the response reads, so by
+       release time they are all in the conn) */
+    if (ps->live)
+        tix_harvest(ps->name, ps->port, &ps->x.conn);
     if (ps->live && !c->fin && !c->rst &&
         !ps->x.conn.closed)
         tls_close(&ps->x.conn);
@@ -21662,6 +21928,7 @@ static int tls_sess_handshake(struct tls_pslot *ps,
                               struct tls_pjob *j)
 {
     int st;
+    u64 hs0 = 0; /* TLS-S6: handshake timing */
     ps->cfg.io = &ps->x;
     ps->cfg.write_all = tls_io_write;
     ps->cfg.read_some = tls_io_read;
@@ -21680,11 +21947,18 @@ static int tls_sess_handshake(struct tls_pslot *ps,
     ps->cfg.server_name = ps->name;
     ps->cfg.max_empty = 150;
     ps->cfg.force_group = 0;
+    /* TLS-S6: claim this host's cached entry (one-shot;
+       a same-host sibling session in another slot does
+       a full handshake instead) */
+    ps->port = j->port;
+    tix_offer(&ps->cfg, ps->name, ps->port, &ps->tix13,
+              &ps->tix12);
     ps->x.block = 1;
     tls_init_conn(&ps->x.conn, &ps->cfg);
     tls_set_buffers(&ps->x.conn, ps->x.raw,
                     (int)sizeof(ps->x.raw), ps->x.app,
                     (int)sizeof(ps->x.app));
+    hs0 = rd_cntpct();
     st = tls_handshake(&ps->x.conn);
     if (st != TLS_OK) {
         u_puts("UI WEB tls err=");
@@ -21706,6 +21980,7 @@ static int tls_sess_handshake(struct tls_pslot *ps,
     j->anchor = ps->x.conn.anchor;
     u_puts(ps->x.conn.ver == 13 ? " ver=1.3" : " ver=1.2");
     u_putc('\n');
+    tix_hs_markers(&ps->x.conn, hs0); /* TLS-S6 */
     j->req_len = tls_par_build_get(j, j->req,
                                    (int)sizeof(j->req));
     if (j->req_len < 0) {
@@ -23094,6 +23369,8 @@ static int ws_after_connect(struct ws_conn *w, int hend)
         cfg->server_name = w->host;
         cfg->max_empty = 150;
         cfg->force_group = 0;
+        tls_cfg_no_offer(cfg); /* TLS-S6: wss never offers
+                                  a browser-cached ticket */
         tls_init_conn(&w->tls, cfg);
         tls_set_buffers(&w->tls, w->traw,
                         (int)sizeof(w->traw), w->tapp,
@@ -44425,6 +44702,14 @@ static int rd_u16(struct rdr *r)
     int lo = rd_u8(r), hi = rd_u8(r);
     return lo | (hi << 8);
 }
+static u64 rd_u64(struct rdr *r)
+{
+    u64 v = 0;
+    int i;
+    for (i = 0; i < 8; i++)
+        v |= (u64)rd_u8(r) << (8 * i);
+    return v;
+}
 static void rd_bytes(struct rdr *r, u8 *dst, int n)
 {
     int k;
@@ -44561,6 +44846,107 @@ static void store_save_mailacct(void)
     ser_u8(&s, g_acct_smtp_mode);
     ser_u8(&s, g_acct_smtp_auth);
     kv_put("mailacct", kv_ser, s.n);
+}
+/* --- TLS-S6: the session resumption cache (the tables
+   live with the TLS hooks above; this is their on-disk
+   form - version byte first, then the 1.3 entries, then
+   the 1.2 entries). PSKs and master secrets are session
+   credentials: same disk, same trust as the mail
+   password above, never logged. --- */
+static void store_save_tickets(void)
+{
+    struct ser s = {kv_ser, 0};
+    int i;
+    if (!g_store_ok)
+        return;
+    ser_u8(&s, 1);
+    ser_u8(&s, g_tix13_n);
+    for (i = 0; i < g_tix13_n; i++) {
+        struct tix13_ent *e = &g_tix13[i];
+        ser_str(&s, e->host);
+        ser_u16(&s, e->port);
+        ser_u8(&s, e->hash);
+        ser_u8(&s, e->psk_len);
+        ser_bytes(&s, e->psk, e->psk_len);
+        ser_u16(&s, e->ticket_len);
+        ser_bytes(&s, e->ticket, e->ticket_len);
+        ser_u64(&s, (u64)e->age_add);
+        ser_u64(&s, (u64)e->obtained);
+        ser_u64(&s, (u64)e->expiry);
+    }
+    ser_u8(&s, g_tix12_n);
+    for (i = 0; i < g_tix12_n; i++) {
+        struct tix12_ent *e = &g_tix12[i];
+        ser_str(&s, e->host);
+        ser_u16(&s, e->port);
+        ser_u8(&s, e->sid_len);
+        ser_bytes(&s, e->sid, e->sid_len);
+        ser_bytes(&s, e->master, 48);
+        ser_u64(&s, (u64)e->obtained);
+    }
+    kv_put("tlstix", kv_ser, s.n);
+}
+/* parse a saved "tlstix" payload into the tables;
+   returns the entry count, or -1 when malformed (the
+   tables keep whatever they held, normally empty) */
+static int tix_parse(const u8 *p, int len)
+{
+    struct rdr r = {p, len, 0, 0};
+    int ver = rd_u8(&r), n13, n12, i, total = 0;
+    struct tix13_ent t13[TIX_MAX];
+    struct tix12_ent t12[TIX_MAX];
+    if (r.err || ver != 1)
+        return -1;
+    n13 = rd_u8(&r);
+    if (r.err || n13 > TIX_MAX)
+        return -1;
+    for (i = 0; i < n13 && !r.err; i++) {
+        struct tix13_ent *e = &t13[i];
+        int tl;
+        rd_str(&r, e->host, (int)sizeof e->host);
+        e->port = rd_u16(&r);
+        e->hash = rd_u8(&r);
+        e->psk_len = rd_u8(&r);
+        if (e->psk_len < 0 || e->psk_len > 48)
+            r.err = 1;
+        rd_bytes(&r, e->psk, e->psk_len);
+        tl = rd_u16(&r);
+        if (tl < 0 || tl > 256)
+            r.err = 1;
+        e->ticket_len = tl;
+        rd_bytes(&r, e->ticket, tl);
+        e->age_add = (u32)rd_u64(&r);
+        e->obtained = (long long)rd_u64(&r);
+        e->expiry = (long long)rd_u64(&r);
+        if (e->hash != 4 && e->hash != 5)
+            r.err = 1;
+    }
+    if (r.err)
+        return -1;
+    n12 = rd_u8(&r);
+    if (r.err || n12 > TIX_MAX)
+        return -1;
+    for (i = 0; i < n12 && !r.err; i++) {
+        struct tix12_ent *e = &t12[i];
+        rd_str(&r, e->host, (int)sizeof e->host);
+        e->port = rd_u16(&r);
+        e->sid_len = rd_u8(&r);
+        if (e->sid_len < 0 || e->sid_len > 32)
+            r.err = 1;
+        rd_bytes(&r, e->sid, e->sid_len);
+        rd_bytes(&r, e->master, 48);
+        e->obtained = (long long)rd_u64(&r);
+    }
+    if (r.err)
+        return -1;
+    for (i = 0; i < n13; i++)
+        g_tix13[i] = t13[i];
+    g_tix13_n = n13;
+    for (i = 0; i < n12; i++)
+        g_tix12[i] = t12[i];
+    g_tix12_n = n12;
+    total = n13 + n12;
+    return total;
 }
 /* --- COOKIE-S1: the browser cookie jar. Strings go out
    with u16 lengths (ser_str's u8 length would clip long
@@ -45444,6 +45830,18 @@ static void store_load_all(void)
             u_dec((u64)sm);
             u_puts(" auth=");
             u_dec((u64)au);
+            u_putc('\n');
+        }
+    }
+    /* TLS-S6: the session resumption cache (entries are
+       validated structurally here; expiry is enforced at
+       claim time against the live clock) */
+    p = kv_get("tlstix", &len);
+    if (p) {
+        int tn = tix_parse(p, len);
+        if (tn >= 0) {
+            u_puts("UI LOAD tlstix n=");
+            u_dec((u64)tn);
             u_putc('\n');
         }
     }

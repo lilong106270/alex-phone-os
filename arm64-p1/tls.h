@@ -4328,11 +4328,14 @@ static int tls_build_ch(tls_conn *c, int group_filter,
             ch[n++] = 0x01;
             ch[n++] = 0x01;
             /* pre_shared_key - MUST be the last
-               extension. Partial form: the identities
-               vector only; tls13_send_ch appends the
-               binders vector (and patches this length)
-               after computing the binder over exactly
-               the bytes built so far. */
+               extension. Only the identities vector is
+               written here; tls13_send_ch lays down the
+               binders vector, grows this length and the
+               extensions total to their final values,
+               and computes the binder over the truncated
+               prefix (RFC 8446 4.2.11.2: length fields
+               stay at their as-if-binders-present
+               values). */
             ch[n++] = 0x00;
             ch[n++] = 0x29;
             offer->ext_len_at = n;
@@ -5301,6 +5304,17 @@ static int tls13_rest(tls_conn *c, tls_sh_info *si, int ccs_sent,
                             "res master", thr,
                             c->res_master);
         c->res_master_ok = 1;
+#ifdef TLS_DBG_BINDER
+        {
+            extern u8 tls_dbg_thr[48];
+            extern u8 tls_dbg_master[48];
+            int k;
+            for (k = 0; k < 48; k++) {
+                tls_dbg_thr[k] = thr[k];
+                tls_dbg_master[k] = master[k];
+            }
+        }
+#endif
     }
     /* switch both directions to the application keys */
     tls13_install(c, c->c_ap13, &c->wgc13, c->wiv13, c->wck13);
@@ -5329,6 +5343,17 @@ static int tls13_rest(tls_conn *c, tls_sh_info *si, int ccs_sent,
    the PSK. An expired ticket is never offered (the
    caller checks too - this is the second gate, on the
    same now() clock the caller stamped it with). */
+#ifdef TLS_DBG_BINDER
+/* host-test instrumentation: the binder pipeline's
+   intermediate values from the last tls13_send_ch, for
+   cross-checking against an independent implementation.
+   Never defined in the guest build. */
+u8 tls_dbg_th[48], tls_dbg_bk[48], tls_dbg_fk[48],
+   tls_dbg_binder[48], tls_dbg_early[48], tls_dbg_thr[48],
+   tls_dbg_master[48];
+int tls_dbg_hl;
+#endif
+
 static int tls13_send_ch(tls_conn *c, int group_filter,
                          const u8 *cookie, int cookie_len,
                          const u8 *sid, int sid_len,
@@ -5372,8 +5397,33 @@ static int tls13_send_ch(tls_conn *c, int group_filter,
                      offer ? &off : 0, ch);
     if (offer) {
         int halg = cfg->psk_hash;
+        int npart = n, grow = 2 + 1 + hl, el;
         u8 th[48], eh[48], bkey[48], fkey[48], binder[48];
         u8 hdr[4];
+        /* RFC 8446 4.2.11.2: the binder is an HMAC over
+           the transcript hash of the ClientHello
+           truncated right after the PSK identities, but
+           with every length field (message, extensions
+           block, pre_shared_key extension) set AS IF
+           binders of the correct length were present.
+           So: lay down the binders vector placeholder
+           first, grow both length fields to their final
+           values, hash only the truncated prefix under
+           the full-length header, then write the binder
+           into its slot. */
+        ch[n++] = (u8)((1 + hl) >> 8);
+        ch[n++] = (u8)(1 + hl);
+        ch[n++] = (u8)hl;
+        for (i = 0; i < hl; i++)
+            ch[n++] = 0;
+        el = ((ch[off.ext_len_at] << 8) |
+              ch[off.ext_len_at + 1]) + grow;
+        ch[off.ext_len_at] = (u8)(el >> 8);
+        ch[off.ext_len_at + 1] = (u8)el;
+        el = ((ch[off.ext_total_at] << 8) |
+              ch[off.ext_total_at + 1]) + grow;
+        ch[off.ext_total_at] = (u8)(el >> 8);
+        ch[off.ext_total_at + 1] = (u8)el;
         hdr[0] = 1;
         hdr[1] = (u8)(n >> 16);
         hdr[2] = (u8)(n >> 8);
@@ -5382,40 +5432,37 @@ static int tls13_send_ch(tls_conn *c, int group_filter,
             tls_sha512_ctx t;
             tls_sha512_copy(&t, &c->hs_hash13);
             tls_sha512_update(&t, hdr, 4);
-            tls_sha512_update(&t, ch, n);
+            tls_sha512_update(&t, ch, npart);
             tls_sha512_final(&t, th);
         } else {
             tls_sha256_ctx t;
             tls_sha256_copy(&t, &c->hs_hash);
             tls_sha256_update(&t, hdr, 4);
-            tls_sha256_update(&t, ch, n);
+            tls_sha256_update(&t, ch, npart);
             tls_sha256_final(&t, th);
         }
         tls_hash(halg, (const u8 *)"", 0, eh);
+        /* a resumption PSK's binder key takes the
+           "res binder" label (RFC 8446 7.1); "ext
+           binder" is only for externally provisioned
+           PSKs, which this client never offers */
         tls13_derive_secret(halg, c->early_psk,
-                            "ext binder", eh, bkey);
+                            "res binder", eh, bkey);
         tls13_expand_label(halg, bkey, "finished", 0, 0,
                            fkey, hl);
         tls13_hmac(halg, fkey, hl, th, hl, binder);
-        /* append the binders vector; the PSK extension
-           length and the extensions total both grow by
-           the vector's size */
-        ch[n++] = (u8)((1 + hl) >> 8);
-        ch[n++] = (u8)(1 + hl);
-        ch[n++] = (u8)hl;
         for (i = 0; i < hl; i++)
-            ch[n++] = binder[i];
-        {
-            int grow = 2 + 1 + hl, el;
-            el = ((ch[off.ext_len_at] << 8) |
-                  ch[off.ext_len_at + 1]) + grow;
-            ch[off.ext_len_at] = (u8)(el >> 8);
-            ch[off.ext_len_at + 1] = (u8)el;
-            el = ((ch[off.ext_total_at] << 8) |
-                  ch[off.ext_total_at + 1]) + grow;
-            ch[off.ext_total_at] = (u8)(el >> 8);
-            ch[off.ext_total_at + 1] = (u8)el;
+            ch[npart + 3 + i] = binder[i];
+#ifdef TLS_DBG_BINDER
+        tls_dbg_hl = hl;
+        for (i = 0; i < hl; i++) {
+            tls_dbg_th[i] = th[i];
+            tls_dbg_bk[i] = bkey[i];
+            tls_dbg_fk[i] = fkey[i];
+            tls_dbg_binder[i] = binder[i];
+            tls_dbg_early[i] = c->early_psk[i];
         }
+#endif
     }
     return tls13_send_hs(c, 1, ch, n);
 }
@@ -5573,6 +5620,13 @@ static int tls_read_app(tls_conn *c, u8 *buf, int cap)
                     if (off + 4 + ml > outlen)
                         return TLS_E_PROTO;
                     if (mt == 4) {
+#ifdef TLS_DBG_BINDER
+                        {
+                            extern void tls_dbg_nst(
+                                const u8 *p, int n2);
+                            tls_dbg_nst(bd, ml);
+                        }
+#endif
                         /* NewSessionTicket (TLS-S6): parse
                            it and derive the resumption PSK
                            (HKDF-Expand-Label over the
