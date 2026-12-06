@@ -3385,6 +3385,31 @@ typedef struct {
                                     offer only this group's
                                     share (0x001D / 0x0017).
                                     Production callers set 0. */
+    /* TLS-S6: session resumption offers. psk/psk_ticket:
+       a TLS 1.3 resumption PSK and its ticket bytes,
+       captured from a NewSessionTicket on an earlier
+       connection to this same server (the caller binds
+       them to server_name - a ticket is never offered
+       to a different name). psk_hash is the issuing
+       suite's hash (4 = SHA-256, 5 = SHA-384);
+       psk_obtained / psk_expiry are now() epochs and
+       the offer is suppressed once now >= psk_expiry.
+       sid12/master12: a TLS 1.2 session id and master
+       secret from an earlier full handshake with this
+       server, offered in the legacy session-id field.
+       All zero/NULL (the memset case) = no offer: the
+       pre-TLS-S6 behaviour, byte for byte. */
+    const u8 *psk;
+    int psk_len;
+    const u8 *psk_ticket;
+    int psk_ticket_len;
+    int psk_hash;
+    unsigned int psk_age_add;
+    long long psk_obtained;
+    long long psk_expiry;
+    const u8 *sid12;
+    int sid12_len;
+    const u8 *master12; /* 48 bytes when sid12_len > 0 */
 } tls_config;
 
 #define TLS_MAX_CERTS 4
@@ -3433,6 +3458,47 @@ typedef struct {
                                 unused on that suite) */
     u8 c_ap13[48], s_ap13[48]; /* application traffic
                                   secrets (KeyUpdate input) */
+    /* TLS-S6: session resumption. resumed: the server
+       accepted our offer (1.3: PSK selected; 1.2:
+       session id echoed) and this connection ran the
+       abbreviated handshake. res_master: the TLS 1.3
+       resumption master secret, kept so a
+       NewSessionTicket arriving in tls_read_app can be
+       turned into the next PSK. early_psk / psk_offered
+       / psk_hash: the offered PSK's early secret and
+       hash, computed when the ClientHello went out;
+       tls13_rest consumes them only if the server
+       selected the PSK. */
+    int resumed;
+    u8 res_master[48];
+    int res_master_ok;
+    u8 early_psk[48];
+    int psk_offered;
+    int psk_hash;
+    /* TLS-S6: the newest NewSessionTicket captured on
+       this connection (filled by tls_read_app; the
+       caller persists it per server). nst_psk is the
+       resumption PSK derived from res_master and the
+       ticket nonce. Tickets over 256 bytes and nonces
+       over 64 are not stored - the connection is
+       unaffected, that server just gets no cache
+       entry. */
+    int nst_valid;
+    u8 nst_psk[48];
+    int nst_psk_len;
+    int nst_hash;
+    int nst_suite;
+    u8 nst_ticket[256];
+    int nst_ticket_len;
+    unsigned int nst_lifetime;
+    unsigned int nst_age_add;
+    /* TLS-S6: the session id a TLS 1.2 server assigned
+       on a full handshake (c->master then holds the
+       matching master secret); the caller caches the
+       pair for the abbreviated offer. */
+    int sid12_valid;
+    u8 sid12[32];
+    int sid12_len;
 } tls_conn;
 
 static void tls_init_conn(tls_conn *c, const tls_config *cfg)
@@ -3458,6 +3524,15 @@ static void tls_init_conn(tls_conn *c, const tls_config *cfg)
         c->wiv13[i] = c->riv13[i] = 0;
     for (i = 0; i < 48; i++)
         c->c_ap13[i] = c->s_ap13[i] = 0;
+    c->resumed = 0;
+    c->res_master_ok = 0;
+    c->psk_offered = 0;
+    c->psk_hash = 0;
+    c->nst_valid = 0;
+    c->nst_psk_len = 0;
+    c->nst_ticket_len = 0;
+    c->sid12_valid = 0;
+    c->sid12_len = 0;
     tls_sha256_init(&c->hs_hash);
     tls_sha512_init(&c->hs_hash13, 1);
 }
@@ -4062,17 +4137,42 @@ static void tls13_install(tls_conn *c, const u8 *secret,
     tls_gcm_init(g, key, klen);
 }
 
+/* TLS-S6: a resumption offer for tls_build_ch - the
+   ticket identity to place in a pre_shared_key
+   extension, built in its binder-less partial form
+   (tls13_send_ch computes the binder over this form,
+   appends the binders vector and grows the extension
+   length field at ext_len_at by the same amount). */
+typedef struct {
+    const u8 *ticket;
+    int ticket_len;
+    unsigned int obf_age; /* obfuscated ticket age */
+    int ext_len_at;       /* out: offset of the PSK
+                             extension's length field */
+    int ext_total_at;     /* out: offset of the whole
+                             extensions block's length
+                             field (the binders grow it
+                             too) */
+} tls_psk_offer;
+
 /* Build the ClientHello body (shared by the 1.2 and 1.3
    flows: one hello offers both). group_filter: 0 = key
    shares for both groups, else only that group (the
    HelloRetryRequest answer, or the host test knob).
    cookie/cookie_len echo a HelloRetryRequest cookie.
-   sid is the 32-byte legacy session id (middlebox
-   compatibility mode). Returns the body length. */
+   sid/sid_len are the legacy session id (middlebox
+   compatibility mode: 32 random bytes - or, TLS-S6, a
+   cached TLS 1.2 session id offered for abbreviation).
+   offer, when non-NULL, appends the resumption
+   extensions (psk_key_exchange_modes, then
+   pre_shared_key LAST, as the RFC requires). Returns
+   the body length. */
 static int tls_build_ch(tls_conn *c, int group_filter,
                         const u8 *cookie, int cookie_len,
-                        const u8 *sid, const u8 xpub[32],
-                        const u8 ppub[65], u8 *ch)
+                        const u8 *sid, int sid_len,
+                        const u8 xpub[32],
+                        const u8 ppub[65],
+                        tls_psk_offer *offer, u8 *ch)
 {
     const tls_config *cfg = c->cfg;
     int n = 0, i;
@@ -4080,8 +4180,8 @@ static int tls_build_ch(tls_conn *c, int group_filter,
     ch[n++] = 0x03; /* legacy_version */
     for (i = 0; i < 32; i++)
         ch[n++] = c->crand[i];
-    ch[n++] = 32; /* legacy session id (compat mode) */
-    for (i = 0; i < 32; i++)
+    ch[n++] = (u8)sid_len; /* legacy session id */
+    for (i = 0; i < sid_len; i++)
         ch[n++] = sid[i];
     ch[n++] = 0;
     ch[n++] = 10; /* cipher suites length */
@@ -4108,6 +4208,8 @@ static int tls_build_ch(tls_conn *c, int group_filter,
     {
         int ext_at = n;
         n += 2; /* extensions length placeholder */
+        if (offer)
+            offer->ext_total_at = ext_at;
         if (!tls_is_ip_literal(cfg->server_name)) {
             int nl = tls_slen(cfg->server_name);
             ch[n++] = 0x00;
@@ -4215,6 +4317,44 @@ static int tls_build_ch(tls_conn *c, int group_filter,
         ch[n++] = 0x00;
         ch[n++] = 0x01;
         ch[n++] = 0x00;
+        if (offer) {
+            /* psk_key_exchange_modes: psk_dhe_ke only
+               (the DHE share still goes out, so a
+               resumed session keeps forward secrecy) */
+            ch[n++] = 0x00;
+            ch[n++] = 0x2D;
+            ch[n++] = 0x00;
+            ch[n++] = 0x02;
+            ch[n++] = 0x01;
+            ch[n++] = 0x01;
+            /* pre_shared_key - MUST be the last
+               extension. Partial form: the identities
+               vector only; tls13_send_ch appends the
+               binders vector (and patches this length)
+               after computing the binder over exactly
+               the bytes built so far. */
+            ch[n++] = 0x00;
+            ch[n++] = 0x29;
+            offer->ext_len_at = n;
+            n += 2; /* extension length placeholder */
+            {
+                int idl = 2 + offer->ticket_len + 4;
+                ch[n++] = (u8)(idl >> 8);
+                ch[n++] = (u8)idl;
+                ch[n++] = (u8)(offer->ticket_len >> 8);
+                ch[n++] = (u8)offer->ticket_len;
+                for (i = 0; i < offer->ticket_len; i++)
+                    ch[n++] = offer->ticket[i];
+                ch[n++] = (u8)(offer->obf_age >> 24);
+                ch[n++] = (u8)(offer->obf_age >> 16);
+                ch[n++] = (u8)(offer->obf_age >> 8);
+                ch[n++] = (u8)offer->obf_age;
+            }
+            ch[offer->ext_len_at] =
+                (u8)((n - offer->ext_len_at - 2) >> 8);
+            ch[offer->ext_len_at + 1] =
+                (u8)(n - offer->ext_len_at - 2);
+        }
         ch[ext_at] = (u8)((n - ext_at - 2) >> 8);
         ch[ext_at + 1] = (u8)(n - ext_at - 2);
     }
@@ -4232,6 +4372,10 @@ typedef struct {
     int ks_len;
     const u8 *cookie;
     int cookie_len;
+    int psk_sel; /* TLS-S6: the pre_shared_key extension's
+                    selected identity index, -1 when the
+                    extension is absent (the server declined
+                    resumption and a full handshake follows) */
 } tls_sh_info;
 
 static const u8 TLS_HRR_MAGIC[32] = {
@@ -4261,6 +4405,7 @@ static int tls_scan_sh(const u8 *body, int blen,
     si->ks_len = 0;
     si->cookie = 0;
     si->cookie_len = 0;
+    si->psk_sel = -1;
     if (blen < 35)
         return -1;
     p = 34;
@@ -4303,11 +4448,39 @@ static int tls_scan_sh(const u8 *body, int blen,
                 si->cookie = e + 2;
                 if (si->cookie_len > el - 2)
                     return -1;
+            } else if (et == 41 && el >= 2) {
+                /* pre_shared_key in a ServerHello carries
+                   only the selected identity index
+                   (TLS-S6) */
+                si->psk_sel = (e[0] << 8) | e[1];
             }
             p += 4 + el;
         }
     }
     return 0;
+}
+
+/* TLS 1.2 record keys from c->master and the two
+   randoms (PRF "key expansion"): AES-128-GCM key block
+   client key || server key || client IV || server IV.
+   Shared by the full handshake and the TLS-S6
+   abbreviated (session-id resumed) one. */
+static void tls12_install_keys(tls_conn *c)
+{
+    u8 seed[64], kb[40];
+    int i;
+    for (i = 0; i < 32; i++) {
+        seed[i] = c->srand[i];
+        seed[32 + i] = c->crand[i];
+    }
+    tls_prf(c->master, 48, "key expansion", seed, 64, kb,
+            40);
+    tls_gcm_init(&c->wgc, kb, 16);
+    tls_gcm_init(&c->rgc, kb + 16, 16);
+    for (i = 0; i < 4; i++) {
+        c->wiv[i] = kb[32 + i];
+        c->riv[i] = kb[36 + i];
+    }
 }
 
 /* the TLS 1.2 handshake from the server flight on. The
@@ -4321,6 +4494,7 @@ static int tls12_rest(tls_conn *c, const u8 *eph_priv_in,
     const tls_config *cfg = c->cfg;
     int r, i;
     int got_sh = 0, got_cert = 0, got_ske = 0, cert_req = 0;
+    int resumed12 = 0, ccs12 = 0;
     u8 ske_pub[65];
     int ske_hash_alg = 0, ske_sig_alg = 0, ske_curve = 0;
     u8 ske_params[70];
@@ -4337,15 +4511,27 @@ static int tls12_rest(tls_conn *c, const u8 *eph_priv_in,
     }
     for (i = 0; i < 65; i++)
         eph_pub[i] = eph_pub_in[i];
-    (void)cfg;
 
     /* ---- server flight ---- */
     for (;;) {
         int mtype, blen;
         const u8 *body;
         r = tls_next_hs(c, &mtype, &body, &blen);
+        if (r == -20 && resumed12) {
+            /* TLS-S6: the server's ChangeCipherSpec in
+               an abbreviated flight - the next record
+               is its Finished under the resumed keys */
+            ccs12 = 1;
+            break;
+        }
         if (r != TLS_OK)
             return r;
+        if (resumed12)
+            /* the session-id echo promised the
+               abbreviated flight (ServerHello, CCS,
+               Finished); any other message after the
+               hello is a protocol violation */
+            return TLS_E_PROTO;
         if (mtype == 2) { /* ServerHello */
             if (blen < 38)
                 return TLS_E_PROTO;
@@ -4353,6 +4539,34 @@ static int tls12_rest(tls_conn *c, const u8 *eph_priv_in,
                 return TLS_E_HANDSHAKE;
             for (i = 0; i < 32; i++)
                 c->srand[i] = body[2 + i];
+            /* TLS-S6: session-id resumption. If the
+               hello's session id comes back byte-equal,
+               the server resumed our cached session and
+               the abbreviated flight follows. Otherwise
+               the id in this hello is the server's fresh
+               assignment: capture it (with the master
+               secret this handshake is about to derive)
+               for the caller to cache. */
+            {
+                int sl = body[34];
+                if (35 + sl > blen)
+                    return TLS_E_PROTO;
+                if (cfg->sid12 && cfg->master12 &&
+                    sl > 0 && sl == cfg->sid12_len) {
+                    int same = 1;
+                    for (i = 0; i < sl; i++)
+                        if (body[35 + i] != cfg->sid12[i])
+                            same = 0;
+                    if (same)
+                        resumed12 = 1;
+                }
+                if (!resumed12 && sl > 0 && sl <= 32) {
+                    for (i = 0; i < sl; i++)
+                        c->sid12[i] = body[35 + i];
+                    c->sid12_len = sl;
+                    c->sid12_valid = 1;
+                }
+            }
             /* RFC 8446 4.1.3 downgrade sentinel: the hello
                offered TLS 1.3, so a server that supports it
                must not land us on 1.2 with the sentinel in
@@ -4573,6 +4787,58 @@ static int tls12_rest(tls_conn *c, const u8 *eph_priv_in,
             return TLS_E_PROTO;
         }
     }
+    if (resumed12) {
+        /* TLS-S6 abbreviated flight: the CCS is in and
+           the server Finished is next, encrypted under
+           keys expanded from the CACHED master secret
+           and this hello's fresh randoms. */
+        if (!got_sh || !ccs12)
+            return TLS_E_HANDSHAKE;
+        for (i = 0; i < 48; i++)
+            c->master[i] = cfg->master12[i];
+        tls12_install_keys(c);
+        c->renc = 1;
+        {
+            int mtype, blen;
+            const u8 *body;
+            u8 hfin[32], vd[12];
+            tls_sha256_ctx tmp;
+            r = tls_next_hs(c, &mtype, &body, &blen);
+            if (r != TLS_OK)
+                return r;
+            if (mtype != 20 || blen != 12)
+                return TLS_E_PROTO;
+            tls_sha256_copy(&tmp, &c->hs_hash);
+            tls_sha256_final(&tmp, hfin);
+            tls_prf(c->master, 48, "server finished",
+                    hfin, 32, vd, 12);
+            for (i = 0; i < 12; i++)
+                if (body[i] != vd[i])
+                    return TLS_E_PROTO;
+            tls_hs_consume(c, mtype, blen);
+        }
+        {
+            static const u8 ccs[1] = {1};
+            r = tls_write_record(c, 20, ccs, 1);
+            if (r != TLS_OK)
+                return r;
+        }
+        c->wenc = 1;
+        {
+            u8 hfin[32], vd[12];
+            tls_sha256_ctx tmp;
+            tls_sha256_copy(&tmp, &c->hs_hash);
+            tls_sha256_final(&tmp, hfin);
+            tls_prf(c->master, 48, "client finished",
+                    hfin, 32, vd, 12);
+            r = tls_send_hs(c, 20, vd, 12);
+            if (r != TLS_OK)
+                return r;
+        }
+        c->ver = 12;
+        c->resumed = 1;
+        return TLS_OK;
+    }
     if (!got_sh || !got_cert || !got_ske)
         return TLS_E_HANDSHAKE;
 
@@ -4592,21 +4858,7 @@ static int tls12_rest(tls_conn *c, const u8 *eph_priv_in,
         }
         tls_prf(premaster, 32, "master secret", seed, 64,
                 c->master, 48);
-        for (i2 = 0; i2 < 32; i2++) {
-            seed[i2] = c->srand[i2];
-            seed[32 + i2] = c->crand[i2];
-        }
-        {
-            u8 kb[40];
-            tls_prf(c->master, 48, "key expansion", seed, 64,
-                    kb, 40);
-            tls_gcm_init(&c->wgc, kb, 16);
-            tls_gcm_init(&c->rgc, kb + 16, 16);
-            for (i2 = 0; i2 < 4; i2++) {
-                c->wiv[i2] = kb[32 + i2];
-                c->riv[i2] = kb[36 + i2];
-            }
-        }
+        tls12_install_keys(c);
     }
 
     /* ---- client flight ---- */
@@ -4783,6 +5035,7 @@ static int tls13_rest(tls_conn *c, tls_sh_info *si, int ccs_sent,
     u8 cr_ctx[256];
     int cr_ctx_len = 0;
     int sh_blen;
+    int psk_sel = 0;
 
     if (si->suite != 0x1301 && si->suite != 0x1302 &&
         si->suite != 0x1303)
@@ -4792,6 +5045,21 @@ static int tls13_rest(tls_conn *c, tls_sh_info *si, int ccs_sent,
        only 0x1302 switches the schedule to SHA-384 */
     c->hash13 = si->suite == 0x1302 ? 5 : 4;
     hl = tls13_hlen(c->hash13);
+
+    /* TLS-S6: the server selected our resumption PSK
+       (pre_shared_key in the ServerHello). We offer
+       exactly one identity, so only index 0 is legal;
+       the negotiated suite's hash must be the PSK's
+       hash (a ticket is bound to its issuing hash).
+       A selection runs the abbreviated flight: no
+       Certificate / CertificateVerify follows. */
+    if (si->psk_sel >= 0) {
+        if (!c->psk_offered || si->psk_sel != 0 ||
+            c->psk_hash != c->hash13)
+            return TLS_E_HANDSHAKE;
+        psk_sel = 1;
+        c->resumed = 1;
+    }
 
     /* (EC)DHE with the server's key share */
     if (si->ks_group == 0x1D) {
@@ -4815,12 +5083,21 @@ static int tls13_rest(tls_conn *c, tls_sh_info *si, int ccs_sent,
     tls13_consume(c, 2, sh_blen);
 
     /* key schedule down to the handshake traffic secrets
-       (no PSK: the early secret's IKM is all zeros) */
+       (no PSK selected: the early secret's IKM is all
+       zeros; TLS-S6: with a PSK selected, the early
+       secret parked by tls13_send_ch - extracted from
+       the PSK itself - takes its place) */
     {
         u8 zero[48], eh[48];
-        for (i = 0; i < 48; i++)
-            zero[i] = 0;
-        tls13_extract(c->hash13, 0, 0, zero, hl, early);
+        if (psk_sel) {
+            for (i = 0; i < hl; i++)
+                early[i] = c->early_psk[i];
+        } else {
+            for (i = 0; i < 48; i++)
+                zero[i] = 0;
+            tls13_extract(c->hash13, 0, 0, zero, hl,
+                          early);
+        }
         tls_hash(c->hash13, (const u8 *)"", 0, eh);
         tls13_derive_secret(c->hash13, early, "derived", eh,
                             derived);
@@ -4862,8 +5139,12 @@ static int tls13_rest(tls_conn *c, tls_sh_info *si, int ccs_sent,
             tls13_consume(c, mtype, blen);
         } else if (mtype == 11) {
             /* Certificate, TLS 1.3 form: request context,
-               then per-entry cert + extensions */
+               then per-entry cert + extensions. A resumed
+               session (TLS-S6) never carries one - the
+               server already proved itself via the PSK. */
             int p = 0, total, off = 0, ctxlen;
+            if (psk_sel)
+                return TLS_E_PROTO;
             if (blen < 1)
                 return TLS_E_PROTO;
             ctxlen = body[p++];
@@ -4922,7 +5203,7 @@ static int tls13_rest(tls_conn *c, tls_sh_info *si, int ccs_sent,
         } else if (mtype == 15) { /* CertificateVerify */
             int scheme, slen;
             u8 thcv[48];
-            if (!got_cert)
+            if (psk_sel || !got_cert)
                 return TLS_E_PROTO;
             if (blen < 4)
                 return TLS_E_PROTO;
@@ -4941,7 +5222,10 @@ static int tls13_rest(tls_conn *c, tls_sh_info *si, int ccs_sent,
             got_cv = 1;
             tls13_consume(c, mtype, blen);
         } else if (mtype == 20) { /* Finished */
-            if (!got_cert || !got_cv)
+            /* a full handshake must have shown a
+               certificate and its verify; a resumed one
+               (TLS-S6) shows neither, by design */
+            if (!psk_sel && (!got_cert || !got_cv))
                 return TLS_E_PROTO;
             if (blen != hl)
                 return TLS_E_PROTO;
@@ -5003,12 +5287,137 @@ static int tls13_rest(tls_conn *c, tls_sh_info *si, int ccs_sent,
         if (r != TLS_OK)
             return r;
     }
+    /* TLS-S6: the resumption master secret rides the
+       transcript through the client Finished (just
+       sent); park it in the conn so a NewSessionTicket
+       arriving later in tls_read_app can be turned
+       into the next connection's PSK. Computed on
+       full and resumed handshakes alike - a resumed
+       session earns fresh tickets the same way. */
+    {
+        u8 thr[48];
+        tls13_transcript(c, thr);
+        tls13_derive_secret(c->hash13, master,
+                            "res master", thr,
+                            c->res_master);
+        c->res_master_ok = 1;
+    }
     /* switch both directions to the application keys */
     tls13_install(c, c->c_ap13, &c->wgc13, c->wiv13, c->wck13);
     c->wseq = 0;
     tls13_install(c, c->s_ap13, &c->rgc13, c->riv13, c->rck13);
     c->rseq = 0;
     return TLS_OK;
+}
+
+/* TLS-S6: send the ClientHello (the first flight, or
+   the HelloRetryRequest answer). When the config
+   carries a live resumption PSK for this server, the
+   hello offers it: tls_build_ch appends
+   psk_key_exchange_modes and a binder-less
+   pre_shared_key (partial form), the binder is
+   computed over the partial hello's transcript hash
+   (RFC 8446 4.4.1 + 4.2.11.2: binder_key =
+   Derive-Secret(Early Secret, "ext binder", Hash("")),
+   binder = HMAC(Expand-Label(binder_key, "finished"),
+   partial hash)), then the binders vector is appended,
+   both length fields grow by its size, and the message
+   goes out whole - the running transcripts therefore
+   see the full hello, exactly as the server does. The
+   offered PSK's early secret is parked in the conn;
+   tls13_rest consumes it only when the server selects
+   the PSK. An expired ticket is never offered (the
+   caller checks too - this is the second gate, on the
+   same now() clock the caller stamped it with). */
+static int tls13_send_ch(tls_conn *c, int group_filter,
+                         const u8 *cookie, int cookie_len,
+                         const u8 *sid, int sid_len,
+                         const u8 *xpub, const u8 *ppub)
+{
+    const tls_config *cfg = c->cfg;
+    static u8 ch[1600];
+    tls_psk_offer off;
+    int offer = 0, n, i, hl = 0;
+
+    if (cfg->psk && cfg->psk_ticket && cfg->psk_len > 0 &&
+        cfg->psk_ticket_len > 0 &&
+        cfg->psk_ticket_len <= 256 &&
+        (cfg->psk_hash == 4 || cfg->psk_hash == 5) &&
+        cfg->psk_len == tls13_hlen(cfg->psk_hash)) {
+        long long now = cfg->now ? cfg->now(cfg->time_ctx)
+                                  : 0;
+        if (!cfg->now || cfg->psk_expiry == 0 ||
+            now < cfg->psk_expiry) {
+            long long age_ms =
+                (now - cfg->psk_obtained) * 1000;
+            if (age_ms < 0)
+                age_ms = 0;
+            off.ticket = cfg->psk_ticket;
+            off.ticket_len = cfg->psk_ticket_len;
+            off.obf_age = (unsigned int)(
+                (unsigned long long)age_ms +
+                cfg->psk_age_add);
+            off.ext_len_at = 0;
+            off.ext_total_at = 0;
+            hl = tls13_hlen(cfg->psk_hash);
+            tls13_extract(cfg->psk_hash, 0, 0, cfg->psk,
+                          cfg->psk_len, c->early_psk);
+            c->psk_offered = 1;
+            c->psk_hash = cfg->psk_hash;
+            offer = 1;
+        }
+    }
+    n = tls_build_ch(c, group_filter, cookie, cookie_len,
+                     sid, sid_len, xpub, ppub,
+                     offer ? &off : 0, ch);
+    if (offer) {
+        int halg = cfg->psk_hash;
+        u8 th[48], eh[48], bkey[48], fkey[48], binder[48];
+        u8 hdr[4];
+        hdr[0] = 1;
+        hdr[1] = (u8)(n >> 16);
+        hdr[2] = (u8)(n >> 8);
+        hdr[3] = (u8)n;
+        if (halg == 5) {
+            tls_sha512_ctx t;
+            tls_sha512_copy(&t, &c->hs_hash13);
+            tls_sha512_update(&t, hdr, 4);
+            tls_sha512_update(&t, ch, n);
+            tls_sha512_final(&t, th);
+        } else {
+            tls_sha256_ctx t;
+            tls_sha256_copy(&t, &c->hs_hash);
+            tls_sha256_update(&t, hdr, 4);
+            tls_sha256_update(&t, ch, n);
+            tls_sha256_final(&t, th);
+        }
+        tls_hash(halg, (const u8 *)"", 0, eh);
+        tls13_derive_secret(halg, c->early_psk,
+                            "ext binder", eh, bkey);
+        tls13_expand_label(halg, bkey, "finished", 0, 0,
+                           fkey, hl);
+        tls13_hmac(halg, fkey, hl, th, hl, binder);
+        /* append the binders vector; the PSK extension
+           length and the extensions total both grow by
+           the vector's size */
+        ch[n++] = (u8)((1 + hl) >> 8);
+        ch[n++] = (u8)(1 + hl);
+        ch[n++] = (u8)hl;
+        for (i = 0; i < hl; i++)
+            ch[n++] = binder[i];
+        {
+            int grow = 2 + 1 + hl, el;
+            el = ((ch[off.ext_len_at] << 8) |
+                  ch[off.ext_len_at + 1]) + grow;
+            ch[off.ext_len_at] = (u8)(el >> 8);
+            ch[off.ext_len_at + 1] = (u8)el;
+            el = ((ch[off.ext_total_at] << 8) |
+                  ch[off.ext_total_at + 1]) + grow;
+            ch[off.ext_total_at] = (u8)(el >> 8);
+            ch[off.ext_total_at + 1] = (u8)el;
+        }
+    }
+    return tls13_send_hs(c, 1, ch, n);
 }
 
 /* handshake entry: one ClientHello offering TLS 1.3 and
@@ -5021,20 +5430,30 @@ static int tls_handshake(tls_conn *c)
     const tls_config *cfg = c->cfg;
     u8 xpriv[32], xpub[32], ppriv[32], ppub[65];
     u8 sid[32], rnd[32];
-    u8 ch[640];
-    int r, n, ccs_sent = 0, hrr_done = 0;
+    int r, ccs_sent = 0, hrr_done = 0, sid_len = 32, i;
     tls_sh_info si;
 
     cfg->rand_bytes(cfg->rng_ctx, c->crand, 32);
-    cfg->rand_bytes(cfg->rng_ctx, sid, 32);
+    /* TLS-S6: a cached TLS 1.2 session id for this
+       server rides in the legacy session-id field (it
+       doubles as the 1.3 compatibility id - a 1.3
+       server simply echoes it back). Without one, a
+       fresh random compatibility id, as before. */
+    if (cfg->sid12 && cfg->master12 &&
+        cfg->sid12_len > 0 && cfg->sid12_len <= 32) {
+        for (i = 0; i < cfg->sid12_len; i++)
+            sid[i] = cfg->sid12[i];
+        sid_len = cfg->sid12_len;
+    } else {
+        cfg->rand_bytes(cfg->rng_ctx, sid, 32);
+    }
     cfg->rand_bytes(cfg->rng_ctx, rnd, 32);
     tls_x25519_keypair(rnd, xpriv, xpub);
     cfg->rand_bytes(cfg->rng_ctx, rnd, 32);
     tls_p256_keypair(rnd, ppriv, ppub);
 
-    n = tls_build_ch(c, cfg->force_group, 0, 0, sid, xpub,
-                     ppub, ch);
-    r = tls13_send_hs(c, 1, ch, n);
+    r = tls13_send_ch(c, cfg->force_group, 0, 0, sid,
+                      sid_len, xpub, ppub);
     if (r != TLS_OK)
         return r;
 
@@ -5070,9 +5489,13 @@ static int tls_handshake(tls_conn *c)
                 return r;
         }
         ccs_sent = 1;
-        n = tls_build_ch(c, si.ks_group, si.cookie,
-                         si.cookie_len, sid, xpub, ppub, ch);
-        r = tls13_send_hs(c, 1, ch, n);
+        /* TLS-S6: the second hello re-offers the PSK;
+           tls13_send_ch recomputes the binder over the
+           post-HRR transcript (message_hash(CH1) || HRR
+           || partial CH2), as the RFC requires */
+        r = tls13_send_ch(c, si.ks_group, si.cookie,
+                          si.cookie_len, sid, sid_len,
+                          xpub, ppub);
         if (r != TLS_OK)
             return r;
     }
@@ -5132,9 +5555,10 @@ static int tls_read_app(tls_conn *c, u8 *buf, int cap)
         if (type == 22) {
             /* post-handshake handshake messages: a TLS 1.2
                HelloRequest is ignored. TLS 1.3 carries
-               NewSessionTicket (consumed and discarded -
-               tickets are never stored, this client does
-               not resume) and KeyUpdate (honored: the read
+               NewSessionTicket (TLS-S6: parsed and turned
+               into a resumption PSK for the caller to
+               cache - see the mt == 4 branch below) and
+               KeyUpdate (honored: the read
                secret rolls at once, and a requested
                reciprocal update is answered under the
                current write keys before ours roll too) */
@@ -5149,7 +5573,67 @@ static int tls_read_app(tls_conn *c, u8 *buf, int cap)
                     if (off + 4 + ml > outlen)
                         return TLS_E_PROTO;
                     if (mt == 4) {
-                        /* NewSessionTicket: drop */
+                        /* NewSessionTicket (TLS-S6): parse
+                           it and derive the resumption PSK
+                           (HKDF-Expand-Label over the
+                           resumption master secret with
+                           the ticket nonce) for the caller
+                           to cache per server. A malformed
+                           or oversize ticket is dropped
+                           exactly like before - the
+                           connection itself is unaffected,
+                           that server just earns no cache
+                           entry. The trailing extensions
+                           (e.g. max_early_data_size) are
+                           ignored: this client sends no
+                           early data. */
+                        if (c->res_master_ok && ml >= 11) {
+                            int p = 0, nl, tl, ok = 1;
+                            u32 life, ageadd;
+                            u8 nonce[64];
+                            life = ((u32)bd[0] << 24) |
+                                   ((u32)bd[1] << 16) |
+                                   ((u32)bd[2] << 8) |
+                                   (u32)bd[3];
+                            ageadd = ((u32)bd[4] << 24) |
+                                     ((u32)bd[5] << 16) |
+                                     ((u32)bd[6] << 8) |
+                                     (u32)bd[7];
+                            p = 8;
+                            nl = bd[p++];
+                            if (nl > 64 || p + nl + 2 > ml)
+                                ok = 0;
+                            if (ok) {
+                                int k;
+                                for (k = 0; k < nl; k++)
+                                    nonce[k] = bd[p + k];
+                                p += nl;
+                                tl = (bd[p] << 8) | bd[p + 1];
+                                p += 2;
+                                if (tl <= 0 || tl > 256 ||
+                                    p + tl > ml)
+                                    ok = 0;
+                            }
+                            if (ok) {
+                                int hl2 =
+                                    tls13_hlen(c->hash13);
+                                int k;
+                                tls13_expand_label(
+                                    c->hash13, c->res_master,
+                                    "resumption", nonce, nl,
+                                    c->nst_psk, hl2);
+                                c->nst_psk_len = hl2;
+                                for (k = 0; k < tl; k++)
+                                    c->nst_ticket[k] =
+                                        bd[p + k];
+                                c->nst_ticket_len = tl;
+                                c->nst_lifetime = life;
+                                c->nst_age_add = ageadd;
+                                c->nst_hash = c->hash13;
+                                c->nst_suite = c->suite;
+                                c->nst_valid = 1;
+                            }
+                        }
                     } else if (mt == 24) {
                         int req, i, hl = tls13_hlen(c->hash13);
                         u8 nx[48];

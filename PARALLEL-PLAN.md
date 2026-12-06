@@ -223,7 +223,8 @@
   本轮 VM 两度换代、出口 CA 两度轮换、根束两度刷新。
   门禁不变；字库未动；UI 构建 39,231,016 B／MD5
   9d660f93…。**无新包**（商店仍 23 包）。残余：无 margin
-  折叠、行内元素横向 margin/padding 不生效、表单控件行
+  折叠【2026-12-07 已由 MARGIN-S1 销账，见文末 MARGIN-S1
+  条】、行内元素横向 margin/padding 不生效、表单控件行
   不参与盒偏移/绕排、dashed/dotted 画实线、auto margin
   按 0、无 position/弹性/网格。细节见 CHECKPOINT.md
   CSS-S2 节。
@@ -1264,3 +1265,43 @@
   Headers 上限 24 条目/名 64 B/值 512 B、FormData 上限
   32 条目（超限响亮失败不截断）。细节见 CHECKPOINT.md
   FETCH-S1 节。
+
+- **MARGIN-S1 margin 折叠（2026-12-07 收官，CSS-S2 残余
+  「无 margin 折叠」销账）**：按 CSS 2.1 §8.3.1 子集实现
+  真折叠——引擎 16 基础间距保留、仅 margin 分量折叠
+  （collapse＝正部取大＋负部取小：同正 max、同负 min、
+  混合代数和；padding/border 分量永不折叠）。兄弟折叠
+  用前块「有效下 margin」；父子穿透：无 border/padding
+  分隔、高 auto、普通流内父子间首子 mt 链式合并（整链
+  盒共用上缘、经帧 thru 记账＋etop 钳位实现）、末子 mb
+  穿透父 mb；空块自折叠（mt 与 mb 互折、无行无子无
+  边框/填充时）。不折叠面写明：浮动/绝对定位（旧加法
+  消耗 pending 不变）、flex/grid 子项与容器子元素、
+  浮动/脱流帧子元素、clear 元素、表格单元格（状态
+  保存/恢复为界；表格外框 margin 参与折叠但不入链
+  段）；根元素 html/body 本引擎无帧无 margin 入流、
+  规则真空满足（首版误以帧 0 为根帧拦截 join、DBG 定
+  罪撤销）；overflow 引擎不解析不作触发面。实现：
+  web_block_open_gap 统一两打开点＋pending/链段三元组
+  ＋帧 ebm/last_ebm 传播＋串口 `UI MGN fold/join/thru`
+  计数标记。新 mgn 模式四页全腿 PASS（兄弟三符号
+  46/−8/34、父子顶穿透 gap 56＋上缘重合/边框阻断 43/
+  负链 36、底穿透 60、空块自折 42、浮动加法 66 与 abs
+  中性 31 反例；计数 fold=12 join=3 thru=4；基线旧几何
+  先录后改逐值对拍）。既有腿影响仅 css2 一处：css2a
+  inner mb12/w50 mt10 折叠后 w50 上移 10（盒 260→250、
+  行 266→256、outer 高 214→204），三 expect＋两像素采样
+  已更新、新旧标记对拍存 state/margin-s1/css2-*-markers
+  .txt，css2b/css2c 逐项不变。64 模式回归 **56 PASS＋8
+  环境单列**（css3/css4/css6/css7/css8/css9/flexprobe 真
+  页腿 tls err=cert＋search Bing fetch −2，与 FETCH-S1
+  同集同裁；table 本轮单跑 PASS）、零未解释 FAIL；途中
+  VM 三度换代（工具链三度恢复、根束两度刷新、回归断
+  点续跑）。门禁全过（默认构建 MD5 不变、s8 diff 零、
+  字库未动）；UI 构建 39,453,536 B／MD5 a2f34020…。
+  **无新包**（商店仍 23 包）。残余：首子前有裸文本时
+  该首子走加法（保守少折叠）；穿透链毒化后已入链段
+  thru 不回滚（etop 钳位兜底）；abs 居中介消耗兄弟
+  margin 为既有行为；inline-block/行内盒 margin 不参
+  与折叠；单元格内折叠不跨格。细节见 CHECKPOINT.md
+  MARGIN-S1 节。
