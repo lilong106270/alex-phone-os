@@ -10559,9 +10559,16 @@ static int pop_parse_ints(const char *s, int *a, int *b)
    a sink: the message body (MAIL-S1 semantics - one LF per
    wire line), an HTML staging buffer (stripped later, only
    if no text/plain part exists), an attachment slot in the
-   session pool (byte-exact: the CRLF that precedes a
-   boundary belongs to the boundary, so attachment lines
-   are joined with a deferred newline), or the bit bucket. */
+   session pool, or the bit bucket. Attachment text lines
+   are joined with a deferred newline, and the newline
+   still owed at the end of the part IS flushed: the
+   line terminator in front of a boundary counts as the
+   part's last line ending (the convention mainstream
+   stacks - Python's email package among them - use so
+   text attachments round-trip; a text file that ends in
+   a newline keeps it, one that does not gains one, and
+   base64 parts are bit-exact regardless since they never
+   arm the deferred newline). */
 
 /* next body-phase line; see the block comment above */
 static int pop_next_line(void)
@@ -10781,6 +10788,12 @@ static void mime_att_end(struct mime_sink *sk)
 {
     struct mail_att *a = &sk->m->atts[sk->att];
     int i;
+    if (sk->pend_nl) {
+        /* the owed line ending is the part's last byte
+           (see the MAIL-S3 block comment) */
+        mime_putc(sk, '\n');
+        sk->pend_nl = 0;
+    }
     if (a->pool_off >= 0)
         g_rxatt_pool_used = sk->att_base + (int)a->size;
     /* a file already in the region under the same name and

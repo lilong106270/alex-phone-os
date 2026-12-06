@@ -8758,7 +8758,7 @@ def main_mail3():
         steps.append("mail app installed from the store")
         qmp.key("esc")
         time.sleep(0.5)
-        open_home_app(qmp, log, "mail", 14)
+        open_home_app(qmp, log, "mail")
         if not wait_serial("UI MAIL list n=6", 120, log):
             raise RuntimeError("inbox does not list 6")
         for want in (
@@ -8834,7 +8834,7 @@ def main_mail3():
         # files app: the attachment category lists both
         qmp.key("esc")
         time.sleep(0.5)
-        open_home_app(qmp, log, "files", 6)
+        open_home_app(qmp, log, "files")
         qmp.tap(540, 240 + 4 * 180 + 75)
         if not wait_serial("UI FILES open cat=att", 60,
                            log):
@@ -8849,7 +8849,7 @@ def main_mail3():
         qmp.key("esc")
         time.sleep(0.5)
         # compose with the saved PNG attached
-        open_home_app(qmp, log, "mail", 14)
+        open_home_app(qmp, log, "mail")
         if not wait_serial("UI MAIL list n=6", 60, log):
             raise RuntimeError("inbox did not reopen")
         qmp.tap(540, 2195)
@@ -8923,7 +8923,7 @@ def main_mail3():
         if not wait_serial("UI LOAD atts n=2", 60, logb):
             raise RuntimeError("saved attachments did not "
                                "reload in boot B")
-        open_home_app(qmp, logb, "mail", 14)
+        open_home_app(qmp, logb, "mail")
         if not wait_serial("UI MAIL list n=7", 120, logb):
             raise RuntimeError("boot B inbox is not 7 "
                                "(loop delivery missing)")
