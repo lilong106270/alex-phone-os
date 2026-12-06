@@ -555,6 +555,28 @@
   TLS、无附件、单收件人、无 IMAP。细节见 CHECKPOINT.md
   SMTP-S1 节。
 
+- **MAIL-S2 邮箱 AUTH＋TLS（2026-12-06 收官）**：MAIL-S1/SMTP-S1
+  残余「无 AUTH/TLS」销账——SMTP AUTH PLAIN/LOGIN（EHLO 能力解
+  析、未广告所选机制时在 MAIL 前明示失败不降级裸发）、STARTTLS
+  升级后重发 EHLO、SMTPS/POP3S 隐式 TLS、POP3 STLS（拒升级即
+  err tls、绝不裸发密码），全走自研 TLS 客户端（双锚：测试根＋
+  公共束）。账号进邮箱内账户设置页（用户/密码掩码/双端口/双安
+  全模式/认证方式），kv 新键 mailacct 落盘、开机读回（标记不含
+  密码；密码盘上明文存储，与 TOTP 密钥同信任口径、明标）。新夹
+  具 tools/mail-secure-server.py 四监听（8587/8465/8112/8995）＋
+  gen-mail-cert.py 测试 CA 签发。ui-drive 新 mail2 模式两启全
+  PASS：错密码落盘生效、STLS/STARTTLS+PLAIN/LOGIN/双隐式六腿、
+  535 明示拒、:8025 不降级实证、Boot B 凭落盘账户直开 TLS 收件
+  箱；串口＋服务日志脱敏自查零凭据。途中定罪一真 bug：tls config
+  指针悬空（mail_tls_begin 栈帧 config）致握手后首调用跳飞，已改
+  静态区。61 模式回归 52 PASS＋9 环境单列（css 族真页 err=cert
+  ＋search；persist 连败定案为 /tmp 被塞满的环境事件、隔离对照
+  旧构建同 PASS）、零未解释 FAIL；链中 VM 换代一次（工具链恢复
+  ＋根束刷新续跑）。mail 1.2 已发布（sha256 09f26b8d…、INDEX 仍
+  23 包）。残余：无 IMAP/附件/多收件人、多账号未做、安全模式手
+  动选择不自动探测、TLS 1.2 ChaCha 0xCCA8 未做。细节见
+  CHECKPOINT.md MAIL-S2 节。
+
 - **POWER-S1 电量模型（2026-12-02 收官）**：QEMU virt 无电量计——做
   **软件电量模型**（开发期标准做法、关于页明标「电量：软件模型
   （QEMU 无电量计）」、不冒充硬件读数）：微百分内部量由主循环按

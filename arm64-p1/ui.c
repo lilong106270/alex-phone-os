@@ -10065,6 +10065,36 @@ static void mus_hit(int tx, int ty)
     }
 }
 
+/* ---------- MAIL-S3: saved-attachment region (ATT) ----------
+   A SAVEIMG-S1-style byte heap for arbitrary files (mail
+   attachments): carved from the tail of the KV area on
+   >= 64 MiB disks, right behind the IMG region, with its
+   own sanity header ("APATT001") and a kv index ("atts").
+   Limits, all surfaced - never silently truncated: one
+   file <= ATT_MAX_BYTES (64 KiB), at most ATT_MAX files,
+   the region is ATT_SECTORS (4 MiB). The implementation
+   (region init / index load+save / store / read) sits with
+   the SAVEIMG-S1 region code further down; the state lives
+   here because the mail client and the files app both use
+   it. */
+#define ATT_MAX 8
+#define ATT_MAX_BYTES (64 * 1024)
+#define ATT_SECTORS 8192 /* 4 MiB region */
+#define ATT_ENT_BYTES 64
+struct att_sav {
+    char name[48];
+    u32 bytes;
+    u32 secoff; /* relative to the region base */
+};
+static struct att_sav g_atttab[ATT_MAX];
+static int g_att_n;
+static u64 g_att_sec0; /* first region sector, 0 = none */
+static char g_att_failmsg[64]; /* set by att_store on failure */
+static void att_region_init(void);
+static void atttab_load(void);
+static int att_store(const char *name, const u8 *data, int len);
+static int att_read(int idx, u8 *buf, int cap);
+
 /* ---------- mail client (page 27, MAIL-S1) ----------
    The guest's first real POP3 session, spoken over the
    NET-S1 TCP client to a test mailbox (tools/pop3-server.py
@@ -10096,7 +10126,18 @@ static void mus_hit(int tx, int ty)
    codebase's blocking style); the connection stays open
    while the app is front, and mail_close_session() - called
    from go_home() and from open_app() when switching away -
-   sends QUIT before the TCP close. */
+   sends QUIT before the TCP close.
+   MAIL-S3 adds MIME. Receive: multipart/mixed and
+   multipart/alternative are parsed (one nesting level);
+   the first text/plain leaf is the body, an HTML-only mail
+   falls back to tag-stripped text; base64 and
+   quoted-printable transfer encodings are decoded for
+   bodies and attachments alike. Attachments are listed in
+   the read view (name + decoded size) and can be saved
+   into the ATT region (MAIL-S3 state block below; region
+   code with the SAVEIMG-S1 impl); the compose view can
+   attach one saved file, and the send then goes out as
+   multipart/mixed with a base64 part. */
 #define MAIL_POP_IP IP4(10, 0, 2, 2)
 #define MAIL_MAXMSG 16
 #define MAIL_BODY_CAP 8192
@@ -10130,6 +10171,30 @@ static int mail_tls_read(u8 *p, int cap);
 /* the mail account saver, with the other store savers */
 static void store_save_mailacct(void);
 
+/* MAIL-S3: one decoded attachment of a received message.
+   The decoded bytes live in the session pool (g_rxatt_pool)
+   at pool_off while the message list is held; pool_off is
+   -1 when the bytes were not retained (oversize, or the
+   pool ran out) - the size is always the true decoded
+   size, so the read view can say so honestly. */
+#define MAIL_MAXATT 4
+#define MAIL_ATT_CAP (64 * 1024) /* == ATT_MAX_BYTES */
+#define MAIL_ATT_POOL (256 * 1024)
+struct mail_att {
+    char name[48];
+    u32 size;      /* decoded size, always exact */
+    int pool_off;  /* into g_rxatt_pool, -1 = not retained */
+    int oversize;  /* decoded size exceeded MAIL_ATT_CAP */
+    int saved;     /* already present in the ATT region */
+};
+static u8 g_rxatt_pool[MAIL_ATT_POOL];
+static int g_rxatt_pool_used;
+/* MAIL-S3: staging for an HTML part awaiting the
+   tag-strip fallback (kept 16 bytes short so entity
+   lookahead in the stripper never reads past the end) */
+static char g_html_stage[8192];
+static int g_html_len;
+
 struct mail_msg {
     char from[128];
     char subj[192];
@@ -10137,6 +10202,10 @@ struct mail_msg {
     int body_len;
     int deleted;
     char body[MAIL_BODY_CAP];
+    /* MAIL-S3 */
+    struct mail_att atts[MAIL_MAXATT];
+    int natt;
+    int html_fb;   /* body came from the HTML fallback */
 };
 
 static struct mail_msg g_mail_msgs[MAIL_MAXMSG];
@@ -10151,6 +10220,10 @@ static int g_mail_n;      /* messages in the session */
 static int g_mail_cur;    /* message open in read view */
 static int g_mail_page;   /* body page in read view */
 static int g_mail_deleted; /* DELEs this session */
+static char g_mail_att_msg[64]; /* MAIL-S3: read-view
+                                   attachment save status */
+static int g_mail_att_msg_ok;
+static void mail_att_save(int j);
 static int g_pop_off;     /* consumed offset in net_httpbuf */
 static char g_pop_line[1024];
 /* MAIL-S2: decrypted-stream state for TLS sessions -
@@ -10479,12 +10552,646 @@ static int pop_parse_ints(const char *s, int *a, int *b)
     return vi + in;
 }
 
+/* ---------- MAIL-S3: MIME machinery ----------
+   Line source for the body phase: pop_next_line() returns
+   1 with a content line in g_pop_line (dot-unstuffed), 0
+   at the POP3 terminator, -1 on I/O failure. Decoders feed
+   a sink: the message body (MAIL-S1 semantics - one LF per
+   wire line), an HTML staging buffer (stripped later, only
+   if no text/plain part exists), an attachment slot in the
+   session pool (byte-exact: the CRLF that precedes a
+   boundary belongs to the boundary, so attachment lines
+   are joined with a deferred newline), or the bit bucket. */
+
+/* next body-phase line; see the block comment above */
+static int pop_next_line(void)
+{
+    if (pop_readline() < 0)
+        return -1;
+    if (g_pop_line[0] == '.' && g_pop_line[1] == 0)
+        return 0; /* the terminator line */
+    if (g_pop_line[0] == '.') {
+        int i; /* dot-unstuffing */
+        for (i = 0; g_pop_line[i]; i++)
+            g_pop_line[i] = g_pop_line[i + 1];
+    }
+    return 1;
+}
+
+static void mail_copy_cap(char *dst, const char *src, int cap)
+{
+    int i = 0;
+    while (src[i] && i < cap - 1) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = 0;
+}
+
+static int mail_ci_eq(const char *a, const char *b, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z')
+            x += 32;
+        if (y >= 'A' && y <= 'Z')
+            y += 32;
+        if (x != y)
+            return 0;
+    }
+    return 1;
+}
+
+static int mail_ci_starts(const char *s, const char *pfx)
+{
+    return mail_ci_eq(s, pfx, mail_len(pfx));
+}
+
+/* find "; key=value" in a header value; the value may be
+   quoted. Returns 1 with the value in out when present. */
+static int mail_param(const char *v, const char *key,
+                      char *out, int cap)
+{
+    int kl = mail_len(key), o = 0;
+    const char *p = v;
+    out[0] = 0;
+    while (*p) {
+        if (*p != ';') {
+            p++;
+            continue;
+        }
+        p++;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (mail_ci_eq(p, key, kl) && p[kl] == '=') {
+            p += kl + 1;
+            if (*p == '"') {
+                p++;
+                while (*p && *p != '"' && o < cap - 1)
+                    out[o++] = *p++;
+            } else {
+                while (*p && *p != ';' && *p != ' ' &&
+                       *p != '\t' && o < cap - 1)
+                    out[o++] = *p++;
+            }
+            out[o] = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+struct mime_ct {
+    char type[44];    /* lowercased "type/subtype" */
+    char boundary[76];
+    char name[48];
+};
+
+static void mime_ct_parse(const char *v, struct mime_ct *ct)
+{
+    int o = 0;
+    const char *p = v;
+    ct->type[0] = 0;
+    ct->boundary[0] = 0;
+    ct->name[0] = 0;
+    while (*p && *p != ';' && o < (int)sizeof(ct->type) - 1) {
+        char c = *p++;
+        if (c >= 'A' && c <= 'Z')
+            c += 32;
+        if (c != ' ' && c != '\t')
+            ct->type[o++] = c;
+    }
+    ct->type[o] = 0;
+    mail_param(v, "boundary", ct->boundary,
+               sizeof(ct->boundary));
+    mail_param(v, "name", ct->name, sizeof(ct->name));
+}
+
+static int mime_is_multipart(const struct mime_ct *ct)
+{
+    return mail_ci_starts(ct->type, "multipart/");
+}
+
+/* transfer encoding: 0 raw (7bit/8bit/binary/none),
+   1 base64, 2 quoted-printable */
+static int mime_cte(const char *v)
+{
+    while (*v == ' ' || *v == '\t')
+        v++;
+    if (mail_ci_starts(v, "base64"))
+        return 1;
+    if (mail_ci_starts(v, "quoted-printable"))
+        return 2;
+    return 0;
+}
+
+/* Content-Disposition: attachment? and the filename */
+static void mime_disp_parse(const char *v, int *is_att,
+                            char *fname, int cap)
+{
+    *is_att = mail_ci_starts(v, "attachment");
+    fname[0] = 0;
+    if (mail_param(v, "filename", fname, cap) && fname[0])
+        *is_att = 1;
+}
+
+/* basename only, no control characters, no quotes */
+static void mime_san_name(char *name, const char *fallback)
+{
+    const char *base = name, *p;
+    char out[48];
+    int o = 0;
+    for (p = name; *p; p++)
+        if (*p == '/' || *p == '\\')
+            base = p + 1;
+    for (p = base; *p && o < 47; p++) {
+        char c = *p;
+        if (c < 0x20 || c == '"' || c == 0x7f)
+            c = '_';
+        out[o++] = c;
+    }
+    out[o] = 0;
+    if (o == 0)
+        s_copy(out, fallback);
+    mail_copy_cap(name, out, 48);
+}
+
+#define MIME_SINK_DROP 0
+#define MIME_SINK_BODY 1
+#define MIME_SINK_HTML 2
+#define MIME_SINK_ATT  3
+struct mime_sink {
+    int kind;
+    struct mail_msg *m;
+    int cte;
+    int b64_acc, b64_nb, b64_done;
+    int pend_nl;   /* ATT: a line break is owed */
+    int att;       /* attachment slot (ATT kind) */
+    int att_base;  /* pool offset the slot decodes at */
+};
+
+static void mime_putc(struct mime_sink *sk, int c)
+{
+    struct mail_msg *m = sk->m;
+    if (sk->kind == MIME_SINK_BODY) {
+        if (m->body_len < MAIL_BODY_CAP - 1)
+            m->body[m->body_len++] = (char)c;
+    } else if (sk->kind == MIME_SINK_HTML) {
+        if (g_html_len < (int)sizeof(g_html_stage) - 16)
+            g_html_stage[g_html_len++] = (char)c;
+    } else if (sk->kind == MIME_SINK_ATT) {
+        struct mail_att *a = &m->atts[sk->att];
+        a->size++;
+        if (a->oversize)
+            return;
+        if (a->size > MAIL_ATT_CAP) {
+            a->oversize = 1;
+            a->pool_off = -1;
+            return;
+        }
+        if (a->pool_off >= 0) {
+            if (sk->att_base + (int)a->size - 1 <
+                MAIL_ATT_POOL)
+                g_rxatt_pool[sk->att_base + (int)a->size -
+                             1] = (u8)c;
+            else
+                a->pool_off = -1; /* the pool ran out */
+        }
+    }
+}
+
+static void mime_att_begin(struct mime_sink *sk,
+                           const char *name)
+{
+    struct mail_att *a;
+    sk->kind = MIME_SINK_ATT;
+    sk->att = sk->m->natt;
+    a = &sk->m->atts[sk->att];
+    mail_copy_cap(a->name, name, sizeof(a->name));
+    a->size = 0;
+    a->oversize = 0;
+    a->saved = 0;
+    a->pool_off = g_rxatt_pool_used; /* tentative */
+    sk->att_base = g_rxatt_pool_used;
+    sk->m->natt++;
+}
+
+static void mime_att_end(struct mime_sink *sk)
+{
+    struct mail_att *a = &sk->m->atts[sk->att];
+    int i;
+    if (a->pool_off >= 0)
+        g_rxatt_pool_used = sk->att_base + (int)a->size;
+    /* a file already in the region under the same name and
+       size is shown as saved - it is the same bytes by the
+       only identity this step has */
+    for (i = 0; i < g_att_n; i++)
+        if (s_eq(g_atttab[i].name, a->name) &&
+            g_atttab[i].bytes == a->size)
+            a->saved = 1;
+}
+
+static void mime_sink_flush(struct mime_sink *sk)
+{
+    if (sk->cte == 1 && !sk->b64_done) {
+        /* an unpadded final group still decodes */
+        if (sk->b64_nb == 2)
+            mime_putc(sk, (sk->b64_acc >> 4) & 0xff);
+        else if (sk->b64_nb == 3) {
+            mime_putc(sk, (sk->b64_acc >> 10) & 0xff);
+            mime_putc(sk, (sk->b64_acc >> 2) & 0xff);
+        }
+        sk->b64_nb = 0;
+    }
+    if (sk->kind == MIME_SINK_ATT)
+        mime_att_end(sk);
+}
+
+/* decode one content line into the sink, with the sink's
+   line-break semantics (see the block comment) */
+static void mime_feed_line(struct mime_sink *sk,
+                           const char *line)
+{
+    const char *p;
+    if (sk->kind == MIME_SINK_DROP)
+        return;
+    if (sk->cte == 1) { /* base64: breaks are not data */
+        if (sk->b64_done)
+            return;
+        for (p = line; *p; p++) {
+            int v;
+            if (*p == '=') {
+                if (sk->b64_nb == 2)
+                    mime_putc(sk, (sk->b64_acc >> 4) & 0xff);
+                else if (sk->b64_nb == 3) {
+                    mime_putc(sk, (sk->b64_acc >> 10) &
+                              0xff);
+                    mime_putc(sk, (sk->b64_acc >> 2) &
+                              0xff);
+                }
+                sk->b64_done = 1;
+                return;
+            }
+            v = b64_val(*p);
+            if (v < 0)
+                continue;
+            sk->b64_acc = (sk->b64_acc << 6) | v;
+            if (++sk->b64_nb == 4) {
+                mime_putc(sk, (sk->b64_acc >> 16) & 0xff);
+                mime_putc(sk, (sk->b64_acc >> 8) & 0xff);
+                mime_putc(sk, sk->b64_acc & 0xff);
+                sk->b64_acc = 0;
+                sk->b64_nb = 0;
+            }
+        }
+        return;
+    }
+    if (sk->kind == MIME_SINK_ATT && sk->pend_nl) {
+        mime_putc(sk, '\n');
+        sk->pend_nl = 0;
+    }
+    if (sk->cte == 2) { /* quoted-printable */
+        int soft = 0;
+        for (p = line; *p; p++) {
+            if (*p == '=') {
+                if (p[1] && p[2] && hex_val(p[1]) >= 0 &&
+                    hex_val(p[2]) >= 0) {
+                    mime_putc(sk, hex_val(p[1]) * 16 +
+                              hex_val(p[2]));
+                    p += 2;
+                } else if (p[1] == 0) {
+                    soft = 1; /* '=' at EOL: soft break */
+                } else
+                    mime_putc(sk, '=');
+            } else
+                mime_putc(sk, (u8)*p);
+        }
+        if (soft)
+            return; /* no line break at all */
+    } else {
+        for (p = line; *p; p++)
+            mime_putc(sk, (u8)*p);
+    }
+    /* the line break itself */
+    if (sk->kind == MIME_SINK_ATT)
+        sk->pend_nl = 1; /* deferred: see the block comment */
+    else
+        mime_putc(sk, '\n');
+}
+
+struct mime_ctx {
+    struct mail_msg *m;
+    int parts;     /* leaf parts seen */
+    int body_done; /* a text/plain part was taken */
+    int html_done; /* an HTML part was staged */
+};
+
+/* choose the sink for one leaf part */
+static void mime_classify(struct mime_ctx *cx,
+                          const struct mime_ct *pct,
+                          const char *pdisp, int pcte,
+                          struct mime_sink *sk)
+{
+    int is_att = 0;
+    char fname[48];
+    sk->m = cx->m;
+    sk->cte = pcte;
+    sk->b64_acc = 0;
+    sk->b64_nb = 0;
+    sk->b64_done = 0;
+    sk->pend_nl = 0;
+    sk->att = -1;
+    sk->att_base = 0;
+    sk->kind = MIME_SINK_DROP;
+    if (mime_is_multipart(pct))
+        return; /* deeper than one nesting level: dropped */
+    fname[0] = 0;
+    if (pdisp[0])
+        mime_disp_parse(pdisp, &is_att, fname,
+                        sizeof(fname));
+    if (!is_att && pct->type[0] &&
+        !s_eq(pct->type, "text/plain") &&
+        !s_eq(pct->type, "text/html"))
+        is_att = 1; /* images, binaries, named files: any
+                       non-text leaf is an attachment */
+    if (is_att) {
+        if (cx->m->natt < MAIL_MAXATT) {
+            char nm[48];
+            if (fname[0])
+                mail_copy_cap(nm, fname, sizeof(nm));
+            else if (pct->name[0])
+                mail_copy_cap(nm, pct->name, sizeof(nm));
+            else
+                s_copy(nm, "attachment");
+            mime_san_name(nm, "attachment");
+            mime_att_begin(sk, nm);
+        }
+        return;
+    }
+    if (s_eq(pct->type, "text/html")) {
+        if (!cx->body_done && !cx->html_done)
+            sk->kind = MIME_SINK_HTML;
+        return;
+    }
+    /* text/plain (or undeclared): the body */
+    if (!cx->body_done) {
+        sk->kind = MIME_SINK_BODY;
+        cx->body_done = 1;
+    }
+}
+
+/* 0 = not a boundary line, 1 = part boundary, 2 = the
+   closing boundary; trailing transport padding is allowed */
+static int mime_bnd_kind(const char *line, const char *bnd)
+{
+    int i;
+    if (line[0] != '-' || line[1] != '-')
+        return 0;
+    if (!mail_starts(line + 2, bnd))
+        return 0;
+    i = 2 + mail_len(bnd);
+    if (line[i] == '-' && line[i + 1] == '-') {
+        i += 2;
+        while (line[i] == ' ' || line[i] == '\t')
+            i++;
+        return line[i] == 0 ? 2 : 0;
+    }
+    while (line[i] == ' ' || line[i] == '\t')
+        i++;
+    return line[i] == 0 ? 1 : 0;
+}
+
+static int mime_multipart(struct mime_ctx *cx,
+                          const char *bnd, int depth);
+
+/* flush the active part sink and record an HTML staging */
+#define MIME_FLUSH()                                   \
+    do {                                               \
+        if (state == 2) {                              \
+            mime_sink_flush(&sk);                      \
+            if (sk.kind == MIME_SINK_HTML)             \
+                cx->html_done = 1;                     \
+        }                                              \
+    } while (0)
+
+/* parse one multipart stream until its closing boundary;
+   nested multiparts recurse one level (depth < 1) */
+static int mime_multipart(struct mime_ctx *cx,
+                          const char *bnd, int depth)
+{
+    int state = 0; /* 0 between parts, 1 part headers,
+                      2 part body */
+    struct mime_ct pct;
+    char pdisp[256];
+    int pcte = 0;
+    struct mime_sink sk;
+    pct.type[0] = 0;
+    pct.boundary[0] = 0;
+    pct.name[0] = 0;
+    pdisp[0] = 0;
+    sk.kind = MIME_SINK_DROP;
+    for (;;) {
+        int r = pop_next_line(), bk;
+        if (r < 0)
+            return -1;
+        if (r == 0) { /* the message ended mid-multipart */
+            MIME_FLUSH();
+            return 0;
+        }
+        bk = mime_bnd_kind(g_pop_line, bnd);
+        if (state == 2 && bk == 0) {
+            mime_feed_line(&sk, g_pop_line);
+            continue;
+        }
+        if (bk == 2) {
+            MIME_FLUSH();
+            return 0;
+        }
+        if (bk == 1) {
+            MIME_FLUSH();
+            pct.type[0] = 0;
+            pct.boundary[0] = 0;
+            pct.name[0] = 0;
+            pdisp[0] = 0;
+            pcte = 0;
+            state = 1;
+            continue;
+        }
+        if (state == 1) {
+            if (g_pop_line[0] == 0) {
+                cx->parts++;
+                if (mime_is_multipart(&pct) &&
+                    pct.boundary[0] && depth < 1) {
+                    if (mime_multipart(cx, pct.boundary,
+                                       depth + 1) < 0)
+                        return -1;
+                    state = 0;
+                    continue;
+                }
+                mime_classify(cx, &pct, pdisp, pcte, &sk);
+                state = 2;
+                continue;
+            }
+            if (mail_hdr_is(g_pop_line, "Content-Type:")) {
+                const char *v = g_pop_line + 13;
+                while (*v == ' ')
+                    v++;
+                mime_ct_parse(v, &pct);
+            } else if (mail_hdr_is(g_pop_line,
+                                   "Content-Disposition:")) {
+                mail_copy_cap(pdisp, g_pop_line + 20,
+                              sizeof(pdisp));
+            } else if (mail_hdr_is(
+                           g_pop_line,
+                           "Content-Transfer-Encoding:")) {
+                pcte = mime_cte(g_pop_line + 26);
+            }
+            continue;
+        }
+        /* state 0: preamble / epilogue lines are dropped */
+    }
+}
+#undef MIME_FLUSH
+
+/* the HTML fallback: strip tags (script/style content
+   included in the skip), turn block ends into line breaks,
+   decode the common entities, collapse whitespace runs.
+   The staged HTML is in g_html_stage; the result replaces
+   the (empty) message body. */
+static void mail_html_to_body(struct mail_msg *m)
+{
+    int i = 0, o = 0;
+    g_html_stage[g_html_len] = 0;
+    while (i < g_html_len && o < MAIL_BODY_CAP - 1) {
+        char c = g_html_stage[i];
+        if (c == '<') {
+            int j = i + 1, closing = 0, k = 0, skip = 0;
+            char tn[12];
+            if (g_html_stage[j] == '/') {
+                closing = 1;
+                j++;
+            }
+            while (j < g_html_len && k < 11 &&
+                   ((g_html_stage[j] >= 'a' &&
+                     g_html_stage[j] <= 'z') ||
+                    (g_html_stage[j] >= 'A' &&
+                     g_html_stage[j] <= 'Z') ||
+                    (g_html_stage[j] >= '0' &&
+                     g_html_stage[j] <= '9'))) {
+                char t = g_html_stage[j];
+                if (t >= 'A' && t <= 'Z')
+                    t += 32;
+                tn[k++] = t;
+                j++;
+            }
+            tn[k] = 0;
+            while (j < g_html_len && g_html_stage[j] != '>')
+                j++;
+            i = j < g_html_len ? j + 1 : j;
+            if (!closing && (s_eq(tn, "script") ||
+                             s_eq(tn, "style")))
+                skip = 1;
+            if (s_eq(tn, "br") ||
+                (closing && (s_eq(tn, "p") || s_eq(tn, "div") ||
+                             s_eq(tn, "li") || s_eq(tn, "tr") ||
+                             s_eq(tn, "h1") || s_eq(tn, "h2") ||
+                             s_eq(tn, "h3") || s_eq(tn, "h4")))) {
+                if (o > 0 && m->body[o - 1] != '\n')
+                    m->body[o++] = '\n';
+            }
+            if (skip) {
+                /* swallow up to and including </script> */
+                while (i < g_html_len) {
+                    if (g_html_stage[i] == '<' &&
+                        g_html_stage[i + 1] == '/' &&
+                        mail_ci_eq(g_html_stage + i + 2, tn,
+                                   mail_len(tn))) {
+                        while (i < g_html_len &&
+                               g_html_stage[i] != '>')
+                            i++;
+                        if (i < g_html_len)
+                            i++;
+                        break;
+                    }
+                    i++;
+                }
+            }
+            continue;
+        }
+        if (c == '&') {
+            const char *s = g_html_stage + i;
+            int adv = 0;
+            char emit = 0;
+            if (mail_starts(s, "&amp;")) {
+                emit = '&';
+                adv = 5;
+            } else if (mail_starts(s, "&lt;")) {
+                emit = '<';
+                adv = 4;
+            } else if (mail_starts(s, "&gt;")) {
+                emit = '>';
+                adv = 4;
+            } else if (mail_starts(s, "&quot;")) {
+                emit = '"';
+                adv = 6;
+            } else if (mail_starts(s, "&nbsp;")) {
+                emit = ' ';
+                adv = 6;
+            } else if (s[1] == '#') {
+                int v = 0, k2 = 2;
+                while (s[k2] >= '0' && s[k2] <= '9') {
+                    v = v * 10 + (s[k2] - '0');
+                    k2++;
+                }
+                if (s[k2] == ';' && v > 0 && v < 128) {
+                    emit = (char)v;
+                    adv = k2 + 1;
+                }
+            }
+            if (adv) {
+                if (emit == ' ') {
+                    if (o > 0 && m->body[o - 1] != ' ' &&
+                        m->body[o - 1] != '\n')
+                        m->body[o++] = ' ';
+                } else
+                    m->body[o++] = emit;
+                i += adv;
+                continue;
+            }
+            m->body[o++] = '&';
+            i++;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r') {
+            if (o > 0 && m->body[o - 1] != ' ' &&
+                m->body[o - 1] != '\n')
+                m->body[o++] = ' ';
+            i++;
+            continue;
+        }
+        if (c == '\n') {
+            if (o > 0 && m->body[o - 1] != '\n')
+                m->body[o++] = '\n';
+            i++;
+            continue;
+        }
+        m->body[o++] = c;
+        i++;
+    }
+    m->body_len = o;
+    m->body[o] = 0;
+}
+
 /* RETR one message: headers into from/subj/date (RFC 2047
-   decoded), body dot-unstuffed with LF endings into m->body */
+   decoded); the body phase is MAIL-S3 MIME (see the MIME
+   block above) - a plain single-part text message takes
+   exactly the MAIL-S1 path through the BODY sink */
 static int pop_retr(int idx, struct mail_msg *m)
 {
     char cmd[24];
-    int in_hdr = 1;
+    char ct_line[256], disp_line[256];
+    int in_hdr = 1, cte = 0, parts = 0;
     s_copy(cmd, "RETR ");
     s_cat_int(cmd, idx + 1);
     if (pop_cmd(cmd) != 1)
@@ -10492,19 +11199,21 @@ static int pop_retr(int idx, struct mail_msg *m)
     m->from[0] = m->subj[0] = m->date[0] = 0;
     m->body_len = 0;
     m->deleted = 0;
+    m->natt = 0;
+    m->html_fb = 0;
+    ct_line[0] = 0;
+    disp_line[0] = 0;
     for (;;) {
-        const char *line;
-        if (pop_readline() < 0)
+        int r = pop_next_line();
+        if (r < 0)
             return -1;
-        if (mail_starts(g_pop_line, ".") && g_pop_line[1] == 0)
+        if (r == 0)
             break; /* the terminator line */
-        line = g_pop_line;
-        if (line[0] == '.')
-            line++; /* dot-unstuffing */
         if (in_hdr) {
+            const char *line = g_pop_line;
             if (line[0] == 0) {
                 in_hdr = 0;
-                continue;
+                break; /* the body phase runs below */
             }
             if (mail_hdr_is(line, "From:")) {
                 const char *v = line + 5;
@@ -10526,19 +11235,105 @@ static int pop_retr(int idx, struct mail_msg *m)
                     k++;
                 }
                 m->date[k] = 0;
+            } else if (mail_hdr_is(line, "Content-Type:")) {
+                const char *v = line + 13;
+                while (*v == ' ')
+                    v++;
+                mail_copy_cap(ct_line, v, sizeof(ct_line));
+            } else if (mail_hdr_is(line,
+                                   "Content-Disposition:")) {
+                const char *v = line + 20;
+                while (*v == ' ')
+                    v++;
+                mail_copy_cap(disp_line, v,
+                              sizeof(disp_line));
+            } else if (mail_hdr_is(
+                           line,
+                           "Content-Transfer-Encoding:")) {
+                cte = mime_cte(line + 26);
             }
-            /* other headers (To/MIME/Content-Type) are
-               consumed and ignored, like a minimal client */
+            /* other headers are consumed and ignored,
+               like a minimal client */
+            continue;
+        }
+        break; /* unreachable: the blank line breaks out */
+    }
+    if (!in_hdr) {
+        struct mime_ct ct;
+        mime_ct_parse(ct_line, &ct);
+        if (mime_is_multipart(&ct) && ct.boundary[0]) {
+            struct mime_ctx cx;
+            cx.m = m;
+            cx.parts = 0;
+            cx.body_done = 0;
+            cx.html_done = 0;
+            if (mime_multipart(&cx, ct.boundary, 0) < 0)
+                return -1;
+            parts = cx.parts;
+            if (!cx.body_done && cx.html_done) {
+                mail_html_to_body(m);
+                m->html_fb = 1;
+            }
+            /* drain any epilogue up to the terminator */
+            for (;;) {
+                int r2 = pop_next_line();
+                if (r2 <= 0)
+                    break;
+            }
         } else {
-            int k, n = mail_len(line);
-            for (k = 0; k < n && m->body_len < MAIL_BODY_CAP - 1;
-                 k++)
-                m->body[m->body_len++] = line[k];
-            if (m->body_len < MAIL_BODY_CAP - 1)
-                m->body[m->body_len++] = '\n';
+            /* single part: classify it like a leaf part */
+            struct mime_ctx cx;
+            struct mime_sink sk;
+            cx.m = m;
+            cx.parts = 1;
+            cx.body_done = 0;
+            cx.html_done = 0;
+            mime_classify(&cx, &ct, disp_line, cte, &sk);
+            for (;;) {
+                int r2 = pop_next_line();
+                if (r2 < 0)
+                    return -1;
+                if (r2 == 0)
+                    break;
+                mime_feed_line(&sk, g_pop_line);
+            }
+            mime_sink_flush(&sk);
+            parts = 1;
+            if (sk.kind == MIME_SINK_HTML) {
+                mail_html_to_body(m);
+                m->html_fb = 1;
+            }
         }
     }
     m->body[m->body_len] = 0;
+    if (parts > 1 || m->natt > 0 || m->html_fb) {
+        int j;
+        u_puts("UI MAIL mime i=");
+        u_dec((u64)idx);
+        u_puts(" parts=");
+        u_dec((u64)parts);
+        u_puts(" atts=");
+        u_dec((u64)m->natt);
+        u_puts(" html=");
+        u_dec((u64)m->html_fb);
+        u_putc('\n');
+        for (j = 0; j < m->natt; j++) {
+            const struct mail_att *a = &m->atts[j];
+            u_puts("UI MAIL att i=");
+            u_dec((u64)idx);
+            u_puts(" j=");
+            u_dec((u64)j);
+            u_puts(" name=");
+            u_puts(a->name);
+            u_puts(" size=");
+            u_dec((u64)a->size);
+            u_puts(" kept=");
+            u_dec((u64)(a->pool_off >= 0));
+            u_puts(" over=");
+            u_dec((u64)a->oversize);
+            u_putc('\n');
+        }
+    }
     return 0;
 }
 
@@ -10564,6 +11359,8 @@ static void mail_open_hook(void)
     g_mail_page = 0;
     g_mail_deleted = 0;
     g_mail_n = 0;
+    g_rxatt_pool_used = 0; /* MAIL-S3: attachment staging
+                              is per-session */
     if (g_mail_conn)
         mail_close_session(); /* stale session: QUIT first */
     if (!g_net_ok) {
@@ -10722,10 +11519,51 @@ static void mail_open_msg(int i)
     g_mail_cur = i;
     g_mail_view = 1;
     g_mail_page = 0;
+    g_mail_att_msg[0] = 0;
     u_puts("UI MAIL open i=");
     u_dec((u64)i);
     u_putc('\n');
     mail_dump_body(i);
+}
+
+/* MAIL-S3: the read view's save button for attachment j.
+   Every outcome is explicit: the ATT region's own marker
+   (UI ATT save / savefail) is the machine-readable truth,
+   g_mail_att_msg is the on-page text. Oversize and
+   not-retained attachments never reach the region - they
+   fail here with their own why, never a truncated save. */
+static void mail_att_fail(const char *why, const char *msg)
+{
+    u_puts("UI ATT savefail why=");
+    u_puts(why);
+    u_putc('\n');
+    g_mail_att_msg_ok = 0;
+    s_copy(g_mail_att_msg, msg);
+}
+
+static void mail_att_save(int j)
+{
+    struct mail_msg *m = &g_mail_msgs[g_mail_cur];
+    struct mail_att *a = &m->atts[j];
+    if (a->saved)
+        return;
+    if (a->oversize) {
+        mail_att_fail("toobig", "保存失败 · 附件过大");
+        return;
+    }
+    if (a->pool_off < 0) {
+        mail_att_fail("noraw", "保存失败 · 附件未保留");
+        return;
+    }
+    if (att_store(a->name, g_rxatt_pool + a->pool_off,
+                  (int)a->size) == 0) {
+        a->saved = 1;
+        g_mail_att_msg_ok = 1;
+        s_copy(g_mail_att_msg, "附件已保存");
+    } else {
+        g_mail_att_msg_ok = 0;
+        s_copy(g_mail_att_msg, g_att_failmsg);
+    }
 }
 
 /* --- mail pages --- */
@@ -10876,6 +11714,58 @@ static int mail_body_walk(int draw, int page)
     return (line + lpp - 1) / lpp;
 }
 
+/* MAIL-S3: attachment rows in the read view, between the
+   header block and the body (body still starts at
+   MAIL_BODY_Y0; four rows + the status line fit above it) */
+#define MAIL_ATT_Y0 430
+#define MAIL_ATT_PITCH 54
+#define MAIL_ATT_H 48
+
+static void draw_mail_atts(const struct mail_msg *m)
+{
+    int j;
+    for (j = 0; j < m->natt; j++) {
+        const struct mail_att *a = &m->atts[j];
+        int y = MAIL_ATT_Y0 + j * MAIL_ATT_PITCH;
+        char lb[128];
+        fill_round_rect(60, y, UI_W - 120, MAIL_ATT_H, 16,
+                        PX(24, 30, 54));
+        lb[0] = 0;
+        s_cat(lb, a->name);
+        s_cat(lb, " · ");
+        s_cat_int(lb, (int)a->size);
+        s_cat(lb, " 字节");
+        draw_text_trunc(84, y + 10, 1, PX(226, 232, 240), lb,
+                        700);
+        if (a->saved)
+            draw_text_r(1020, y + 10, 1, PX(148, 163, 184),
+                        "已保存");
+        else if (a->oversize)
+            draw_text_r(1020, y + 10, 1, PX(248, 113, 113),
+                        "附件过大");
+        else if (a->pool_off < 0)
+            draw_text_r(1020, y + 10, 1, PX(148, 163, 184),
+                        "未保留");
+        else {
+            fill_round_rect(820, y + 6, 200, MAIL_ATT_H - 12,
+                            12, PX(37, 99, 235));
+            draw_text_c(920, y + 10, 1, COL_WHITE, "保存");
+        }
+    }
+    if (g_mail_att_msg[0] &&
+        MAIL_ATT_Y0 + m->natt * MAIL_ATT_PITCH + 44 <
+            MAIL_BODY_Y0)
+        draw_text(64, MAIL_ATT_Y0 + m->natt * MAIL_ATT_PITCH +
+                      4,
+                  1,
+                  g_mail_att_msg_ok ? PX(74, 222, 128)
+                                    : PX(248, 113, 113),
+                  g_mail_att_msg);
+    if (m->html_fb)
+        draw_text(64, 388, 1, PX(148, 163, 184),
+                  "正文来自 HTML 转文本");
+}
+
 static void draw_mail_read(void)
 {
     const struct mail_msg *m = &g_mail_msgs[g_mail_cur];
@@ -10887,6 +11777,7 @@ static void draw_mail_read(void)
                     UI_W - 128);
     draw_text_trunc(64, 348, 1, PX(148, 163, 184), m->date,
                     UI_W - 128);
+    draw_mail_atts(m);
     mail_body_walk(1, g_mail_page);
     fill_round_rect(60, 2180, 240, 110, 24, PX(30, 38, 70));
     draw_text_c(180, 2214, 2, COL_WHITE, "列表");
@@ -10957,6 +11848,21 @@ static void mail_hit(int tx, int ty)
             ty < 2260)
             mail_compose_open();
         return;
+    }
+    /* read view: MAIL-S3 attachment save buttons */
+    if (g_mail_view == 1 && g_mail_cur >= 0) {
+        const struct mail_msg *m = &g_mail_msgs[g_mail_cur];
+        int j;
+        for (j = 0; j < m->natt; j++) {
+            int y = MAIL_ATT_Y0 + j * MAIL_ATT_PITCH;
+            if (tx >= 820 && tx < 1020 && ty >= y &&
+                ty < y + MAIL_ATT_H) {
+                mail_att_save(j);
+                draw_mail();
+                present();
+                return;
+            }
+        }
     }
     /* read view */
     if (ty >= 2160) {
@@ -11029,7 +11935,10 @@ static void mail_hit(int tx, int ty)
    RCPT TO, DATA with dot-stuffing and CRLF normalisation,
    QUIT. Honest scope, also in CHECKPOINT: TEST endpoint
    with the same throwaway identity as the POP3 side
-   (alex@alex.local), one recipient, no attachments.
+   (alex@alex.local), one recipient. MAIL-S3 lets the
+   compose view attach one file from the ATT region; the
+   send then goes out as multipart/mixed (see
+   smtp_build_wire).
    MAIL-S2 upgrades the session per the saved account:
    STARTTLS or implicit TLS (tools/mail-secure-server.py)
    and AUTH PLAIN/LOGIN when configured - with an explicit
@@ -11053,7 +11962,10 @@ static void mail_from_addr(char *out)
 #define SMTP_TO_CAP 64
 #define SMTP_SUBJ_CAP 160
 #define SMTP_BODY_CAP 4096
-#define SMTP_WIRE_CAP (SMTP_BODY_CAP * 2 + 1024)
+/* MAIL-S3: the wire buffer also carries a base64
+   attachment (<= ATT_MAX_BYTES decoded -> ~90 KiB on the
+   wire), so it grew from ~9 KiB to 128 KiB of BSS */
+#define SMTP_WIRE_CAP (128 * 1024)
 
 static char g_smtp_to[SMTP_TO_CAP];
 static int g_smtp_to_len;
@@ -11066,9 +11978,19 @@ static int g_smtp_fail;       /* 0 none, else stage:
                                  1 connect, 2 greet, 3 ehlo,
                                  4 mail, 5 rcpt, 6 data,
                                  7 body reply, 8 empty rcpt,
-                                 9 auth, 10 tls (MAIL-S2) */
+                                 9 auth, 10 tls (MAIL-S2),
+                                 11 attachment (MAIL-S3) */
 static int g_smtp_fail_code;  /* SMTP reply code, 0 if none */
 static char g_smtp_wire[SMTP_WIRE_CAP];
+/* MAIL-S3: the compose view's attachment choice - an index
+   into the ATT region table, -1 for none; the send reads
+   the bytes into g_att_send and smtp_build_wire wraps them
+   as the second part of a multipart/mixed message */
+static int g_smtp_att = -1;
+static int g_smtp_att_bytes;  /* bytes staged for the send */
+static char g_smtp_att_name[48];
+static char g_smtp_bnd[40];   /* the send's boundary */
+static u8 g_att_send[MAIL_ATT_CAP];
 
 /* fixed on-device templates (see the block comment: the
    keyboard channel is ASCII-only, these are composed in
@@ -11386,10 +12308,44 @@ static int smtp_send_raw(const char *s, int n)
     return 0;
 }
 
+/* MAIL-S3: the attachment part's Content-Type, by file
+   extension (the names in the ATT region are the received
+   files' own names) */
+static const char *att_ct_for(const char *name)
+{
+    int l = mail_len(name);
+    if (l > 4 && s_eq(name + l - 4, ".png"))
+        return "image/png";
+    if (l > 4 && s_eq(name + l - 4, ".gif"))
+        return "image/gif";
+    if (l > 4 && s_eq(name + l - 4, ".jpg"))
+        return "image/jpeg";
+    if (l > 5 && s_eq(name + l - 5, ".jpeg"))
+        return "image/jpeg";
+    if (l > 4 && s_eq(name + l - 4, ".txt"))
+        return "text/plain";
+    return "application/octet-stream";
+}
+
+/* append s at wire position n (the wire is built by offset
+   once the headers are in, so the binary-safe base64 body
+   never goes through the string helpers) */
+static int wire_cat(int n, const char *s)
+{
+    while (*s)
+        g_smtp_wire[n++] = *s++;
+    return n;
+}
+
 /* build the full DATA payload (headers + dot-stuffed body
    + terminator) into g_smtp_wire; returns its length. The
    body is the canonical field buffer (LF endings, ending
-   with a newline - mail_smtp_send normalises that first). */
+   with a newline - mail_smtp_send normalises that first).
+   MAIL-S3: with an attachment staged (g_smtp_att_bytes >
+   0) the payload is multipart/mixed instead - part 1 is
+   the same text body, part 2 the file base64-wrapped at
+   76 columns; without one the bytes are exactly the
+   SMTP-S1 single-part form. */
 static int smtp_build_wire(void)
 {
     char subj[256], date[48], from[48];
@@ -11410,9 +12366,20 @@ static int smtp_build_wire(void)
     s_cat(g_smtp_wire, "Date: ");
     s_cat(g_smtp_wire, date);
     s_cat(g_smtp_wire, "\r\n");
-    s_cat(g_smtp_wire, "MIME-Version: 1.0\r\n"
-                       "Content-Type: text/plain; charset=utf-8\r\n"
-                       "\r\n");
+    if (g_smtp_att_bytes > 0) {
+        s_cat(g_smtp_wire, "MIME-Version: 1.0\r\n"
+                           "Content-Type: multipart/mixed; "
+                           "boundary=\"");
+        s_cat(g_smtp_wire, g_smtp_bnd);
+        s_cat(g_smtp_wire, "\"\r\n\r\n--");
+        s_cat(g_smtp_wire, g_smtp_bnd);
+        s_cat(g_smtp_wire, "\r\nContent-Type: text/plain; "
+                           "charset=utf-8\r\n\r\n");
+    } else {
+        s_cat(g_smtp_wire, "MIME-Version: 1.0\r\n"
+                           "Content-Type: text/plain; "
+                           "charset=utf-8\r\n\r\n");
+    }
     n = mail_len(g_smtp_wire);
     while (i < g_smtp_body_len) {
         char c = g_smtp_body[i];
@@ -11427,6 +12394,40 @@ static int smtp_build_wire(void)
             bol = 0;
         }
         i++;
+    }
+    if (g_smtp_att_bytes > 0) {
+        /* the boundary must start on its own line */
+        if (n < 2 || g_smtp_wire[n - 2] != '\r' ||
+            g_smtp_wire[n - 1] != '\n')
+            n = wire_cat(n, "\r\n");
+        n = wire_cat(n, "--");
+        n = wire_cat(n, g_smtp_bnd);
+        n = wire_cat(n, "\r\nContent-Type: ");
+        n = wire_cat(n, att_ct_for(g_smtp_att_name));
+        n = wire_cat(n, "\r\nContent-Transfer-Encoding: "
+                        "base64\r\nContent-Disposition: "
+                        "attachment; filename=\"");
+        n = wire_cat(n, g_smtp_att_name);
+        n = wire_cat(n, "\"\r\n\r\n");
+        /* base64 in 57-byte groups: 76 chars + CRLF */
+        {
+            int off = 0;
+            while (off < g_smtp_att_bytes) {
+                int chunk = g_smtp_att_bytes - off, k;
+                char enc[84];
+                if (chunk > 57)
+                    chunk = 57;
+                b64_encode((const char *)g_att_send + off,
+                           chunk, enc);
+                for (k = 0; enc[k]; k++)
+                    g_smtp_wire[n++] = enc[k];
+                n = wire_cat(n, "\r\n");
+                off += chunk;
+            }
+        }
+        n = wire_cat(n, "--");
+        n = wire_cat(n, g_smtp_bnd);
+        n = wire_cat(n, "--\r\n");
     }
     g_smtp_wire[n++] = '.';
     g_smtp_wire[n++] = '\r';
@@ -11459,10 +12460,10 @@ static void smtp_dump_body(void)
 
 static void smtp_fail(int stage, int code)
 {
-    static const char *tok[11] = {"", "connect", "greet",
+    static const char *tok[12] = {"", "connect", "greet",
                                   "ehlo", "mail", "rcpt",
                                   "data", "body", "empty",
-                                  "auth", "tls"};
+                                  "auth", "tls", "att"};
     g_smtp_fail = stage;
     g_smtp_fail_code = code;
     u_puts("UI SMTP err ");
@@ -11484,6 +12485,8 @@ static const char *smtp_stage_text(int stage)
         return "登录认证失败";
     if (stage == 10)
         return "加密连接失败";
+    if (stage == 11)
+        return "附件读取失败";
     return "服务器应答异常";
 }
 
@@ -11510,6 +12513,48 @@ static void mail_smtp_send(void)
     u_puts(g_smtp_subj);
     u_putc('\n');
     smtp_dump_body();
+    /* MAIL-S3: stage the chosen attachment from the ATT
+       region and pick a boundary the body does not contain.
+       A read failure is an explicit send failure (stage
+       att) before anything is transmitted - the draft and
+       the POP3 session are both untouched. */
+    g_smtp_att_bytes = 0;
+    g_smtp_att_name[0] = 0;
+    if (g_smtp_att >= 0 && g_smtp_att < g_att_n) {
+        int r = att_read(g_smtp_att, g_att_send,
+                         MAIL_ATT_CAP);
+        if (r < 0 || (u32)r != g_atttab[g_smtp_att].bytes) {
+            smtp_fail(11, 0);
+            draw_mail();
+            present();
+            return;
+        }
+        g_smtp_att_bytes = r;
+        mail_copy_cap(g_smtp_att_name,
+                      g_atttab[g_smtp_att].name,
+                      sizeof(g_smtp_att_name));
+        {
+            static int bnd_seq;
+            int k, found;
+            s_copy(g_smtp_bnd, "APOSBND-");
+            s_cat_int(g_smtp_bnd, ++bnd_seq);
+            do {
+                found = 0;
+                for (k = 0; k + mail_len(g_smtp_bnd) <=
+                            g_smtp_body_len; k++)
+                    if (mail_starts(g_smtp_body + k,
+                                    g_smtp_bnd))
+                        found = 1;
+                if (found)
+                    s_cat(g_smtp_bnd, "x");
+            } while (found);
+        }
+        u_puts("UI SMTP att name=");
+        u_puts(g_smtp_att_name);
+        u_puts(" bytes=");
+        u_dec((u64)g_smtp_att_bytes);
+        u_putc('\n');
+    }
     wlen = smtp_build_wire();
     /* the mail code drives one connection (slot 0): the
        POP3 session must end first (its QUIT commits any
@@ -11632,6 +12677,12 @@ done:
         u_puts(g_smtp_to);
         u_puts(" bytes=");
         u_dec((u64)wlen);
+        if (g_smtp_att_bytes > 0) {
+            u_puts(" att=");
+            u_puts(g_smtp_att_name);
+            u_puts(" abytes=");
+            u_dec((u64)g_smtp_att_bytes);
+        }
         u_putc('\n');
         g_smtp_fail = 0;
         g_smtp_fail_code = 0;
@@ -11642,6 +12693,8 @@ done:
         g_smtp_body_len = 0;
         g_smtp_body[0] = 0;
         g_smtp_field = 0;
+        g_smtp_att = -1;      /* MAIL-S3 */
+        g_smtp_att_bytes = 0;
     } else {
         smtp_fail(stage, failcode);
     }
@@ -11660,6 +12713,8 @@ static void mail_compose_open(void)
     g_smtp_field = 0;
     g_smtp_fail = 0;
     g_smtp_fail_code = 0;
+    if (g_smtp_att >= g_att_n)
+        g_smtp_att = -1; /* MAIL-S3: stale choice */
     u_puts("UI SMTP compose\n");
     draw_mail();
     present();
@@ -11794,6 +12849,16 @@ static void draw_mail_compose(void)
     draw_text_c(800, 1499, 2, COL_WHITE, "中文正文");
     draw_text_c(UI_W / 2, 1620, 1, PX(148, 163, 184),
                 "点按字段切换 · 键盘输入文字");
+    /* MAIL-S3: the attachment picker - tap cycles through
+       the saved files in the ATT region (and 无附件) */
+    draw_text(80, 1700, 1, PX(148, 163, 184), "附件");
+    fill_round_rect(80, 1744, UI_W - 160, 104, 20,
+                    PX(24, 30, 54));
+    draw_text_trunc(110, 1772, 2, COL_WHITE,
+                    g_smtp_att >= 0 && g_smtp_att < g_att_n
+                        ? g_atttab[g_smtp_att].name
+                        : "无附件",
+                    UI_W - 220);
     fill_round_rect(60, 2160, 440, 130, 24, PX(37, 99, 235));
     draw_text_c(280, 2195, 2, COL_WHITE, "发送");
     fill_round_rect(580, 2160, 440, 130, 24, PX(30, 38, 70));
@@ -11865,6 +12930,24 @@ static void mail_compose_hit(int tx, int ty)
             present();
             return;
         }
+    }
+    /* MAIL-S3: the attachment picker row */
+    if (tx >= 80 && tx < UI_W - 80 && ty >= 1744 &&
+        ty < 1848) {
+        if (g_att_n == 0)
+            g_smtp_att = -1;
+        else {
+            g_smtp_att++;
+            if (g_smtp_att >= g_att_n)
+                g_smtp_att = -1;
+        }
+        u_puts("UI SMTP att sel=");
+        u_puts(g_smtp_att >= 0 ? g_atttab[g_smtp_att].name
+                               : "none");
+        u_putc('\n');
+        draw_mail();
+        present();
+        return;
     }
     if (ty >= 2160 && ty < 2290) {
         if (tx >= 60 && tx < 500) {
@@ -13763,14 +14846,15 @@ static void theme_hit(int tx, int ty)
    picture jumps to the gallery at that picture, a note jumps
    to its editor, the package jumps to the store. Everything
    is memory-resident; the root footer says so. */
-static const char *FILES_CATS[4] = {"图片", "应用", "文档",
-                                    "本机存储"};
-static const char *FILES_CAT_IDS[4] = {"img", "app", "doc",
-                                       "store"};
-static const u32 FILES_CAT_COL[4] = {PX(244, 114, 182),
+static const char *FILES_CATS[5] = {"图片", "应用", "文档",
+                                    "本机存储", "附件"};
+static const char *FILES_CAT_IDS[5] = {"img", "app", "doc",
+                                       "store", "att"};
+static const u32 FILES_CAT_COL[5] = {PX(244, 114, 182),
                                      PX(168, 85, 247),
                                      PX(245, 158, 11),
-                                     PX(14, 165, 233)};
+                                     PX(14, 165, 233),
+                                     PX(96, 165, 250)};
 static int files_cat_count(int cat)
 {
     if (cat == 0)
@@ -13779,10 +14863,13 @@ static int files_cat_count(int cat)
         return g_pkg_staged ? 1 : 0;
     if (cat == 3)
         return store_nkeys(); /* PERSIST-S2 */
+    if (cat == 4)
+        return g_att_n; /* MAIL-S3: saved attachments */
     return g_notes_n;
 }
 /* PERSIST-S2: the entry shown in the store detail view
-   (g_files_view == 5) */
+   (g_files_view == 6; view 5 is the MAIL-S3 attachment
+   category since MAIL-S3) */
 static int g_files_kv_sel;
 
 #define FILES_ROW_Y0 240
@@ -13792,7 +14879,7 @@ static void draw_files_root(void)
 {
     int i;
     draw_app_header("文件");
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 5; i++) {
         int y = FILES_ROW_Y0 + i * FILES_ROW_PITCH;
         char sub[24];
         fill_round_rect(60, y, UI_W - 120, FILES_ROW_H, 28,
@@ -13844,6 +14931,25 @@ static void draw_files_list(void)
         } else {
             draw_text_c(UI_W / 2, 800, 2, PX(148, 163, 184),
                         "无应用包");
+        }
+    } else if (cat == 4) {
+        /* MAIL-S3: the saved mail attachments, straight
+           from the ATT region index (name + byte count) */
+        if (g_att_n == 0)
+            draw_text_c(UI_W / 2, 800, 2, PX(148, 163, 184),
+                        "无附件");
+        for (i = 0; i < g_att_n; i++) {
+            int y = FILES_SUB_Y0 + i * FILES_SUB_PITCH;
+            if (y + FILES_SUB_H > 2320)
+                break;
+            fill_round_rect(60, y, UI_W - 120, FILES_SUB_H, 24,
+                            PX(30, 38, 70));
+            draw_text_trunc(100, y + 30, 2, COL_WHITE,
+                            g_atttab[i].name, UI_W - 200);
+            s_copy(sz, "");
+            s_cat_int(sz, (int)g_atttab[i].bytes);
+            s_cat(sz, " 字节");
+            draw_text(100, y + 92, 1, PX(148, 163, 184), sz);
         }
     } else if (cat == 3) {
         /* PERSIST-S2: the block store's live entries, straight
@@ -13949,7 +15055,7 @@ static void draw_files(void)
 {
     if (g_files_view == 0)
         draw_files_root();
-    else if (g_files_view == 5)
+    else if (g_files_view == 6)
         draw_files_detail();
     else
         draw_files_list();
@@ -13967,7 +15073,7 @@ static void files_hit(int tx, int ty)
 {
     int i;
     if (g_files_view == 0) {
-        for (i = 0; i < 4; i++) {
+        for (i = 0; i < 5; i++) {
             int y = FILES_ROW_Y0 + i * FILES_ROW_PITCH;
             if (tx >= 60 && tx < UI_W - 60 && ty >= y &&
                 ty < y + FILES_ROW_H) {
@@ -13982,7 +15088,7 @@ static void files_hit(int tx, int ty)
         }
         return;
     }
-    if (g_files_view == 5)
+    if (g_files_view == 6)
         return; /* PERSIST-S2: the store detail view is
                    read-only; the back key returns to root */
     {
@@ -14008,11 +15114,15 @@ static void files_hit(int tx, int ty)
             } else if (cat == 1) {
                 u_puts("UI FILES jump store\n");
                 open_app(7);
+            } else if (cat == 4) {
+                /* MAIL-S3: attachments are listed with
+                   their real names and sizes; there is no
+                   detail view for them in this step */
             } else if (cat == 3) {
                 /* PERSIST-S2: open the store entry read-only */
                 int istxt;
                 g_files_kv_sel = i;
-                g_files_view = 5;
+                g_files_view = 6;
                 istxt = store_entry_text(
                     i, files_body, (int)sizeof files_body);
                 u_puts("UI FILES kv key=");
@@ -43030,6 +44140,220 @@ static u8 img_load_buf[IMG_MAX_BYTES]
     __attribute__((aligned(16)));
 static u8 img_tab_ser[1 + IMG_MAX * IMG_ENT_BYTES];
 
+/* ==================================================================
+   MAIL-S3 impl: the ATT region + the "atts" KV index.
+   The IMG region's discipline verbatim: sector 0 is a
+   sanity header ("APATT001" + region size + CRC), files
+   live from sector 1 at the secoffsets the index records,
+   bytes are written (and flushed) before the index commit
+   through kv_put - a crash in between leaves orphan bytes
+   the next save's high-water mark overwrites. There is no
+   delete in this step, so no compaction is needed: the
+   high-water mark only ever grows, and the region (4 MiB)
+   holds eight times the largest possible table content
+   (8 files x 64 KiB). ================================================== */
+static u8 att_tab_ser[1 + ATT_MAX * ATT_ENT_BYTES];
+
+static void att_region_init(void)
+{
+    static u8 hdr[512] __attribute__((aligned(16)));
+    static const char mg[8] = {'A', 'P', 'A', 'T',
+                               'T', '0', '0', '1'};
+    int i, ok = 1;
+    if (!g_att_sec0 || !g_blk_ok)
+        return;
+    if (blk_read(g_att_sec0, 1, hdr) != 0)
+        return;
+    for (i = 0; i < 8; i++)
+        if (hdr[i] != (u8)mg[i])
+            ok = 0;
+    if (ok && (get32le(hdr + 8) != ATT_SECTORS ||
+               kv_crc32(hdr, 12) != get32le(hdr + 12)))
+        ok = 0;
+    if (!ok) {
+        for (i = 0; i < 512; i++)
+            hdr[i] = 0;
+        for (i = 0; i < 8; i++)
+            hdr[i] = (u8)mg[i];
+        put32le(hdr + 8, ATT_SECTORS);
+        put32le(hdr + 12, kv_crc32(hdr, 12));
+        if (blk_write(g_att_sec0, 1, hdr) == 0)
+            blk_flush();
+    }
+    u_puts("UI ATT region sec0=");
+    u_dec(g_att_sec0);
+    u_puts(" secs=");
+    u_dec((u64)ATT_SECTORS);
+    u_putc('\n');
+}
+
+static int atttab_save(void)
+{
+    int i, n = 0;
+    att_tab_ser[n++] = (u8)g_att_n;
+    for (i = 0; i < g_att_n; i++) {
+        u8 *e = att_tab_ser + 1 + i * ATT_ENT_BYTES;
+        struct att_sav *s = &g_atttab[i];
+        int k;
+        for (k = 0; k < ATT_ENT_BYTES; k++)
+            e[k] = 0;
+        for (k = 0; k < 47 && s->name[k]; k++)
+            e[k] = (u8)s->name[k];
+        put32le(e + 52, s->bytes);
+        put32le(e + 56, s->secoff);
+    }
+    return kv_put("atts", att_tab_ser,
+                  1 + g_att_n * ATT_ENT_BYTES);
+}
+
+static void atttab_load(void)
+{
+    const u8 *p;
+    int len, i;
+    p = kv_get("atts", &len);
+    if (!p)
+        return;
+    if (len < 1 || (len - 1) % ATT_ENT_BYTES != 0)
+        return;
+    {
+        int n = p[0];
+        if (n > ATT_MAX || len != 1 + n * ATT_ENT_BYTES)
+            return;
+        for (i = 0; i < n; i++) {
+            const u8 *e = p + 1 + i * ATT_ENT_BYTES;
+            struct att_sav *s = &g_atttab[i];
+            int k;
+            for (k = 0; k < 47; k++)
+                s->name[k] = (char)e[k];
+            s->name[47] = 0;
+            s->bytes = get32le(e + 52);
+            s->secoff = get32le(e + 56);
+            if (s->bytes == 0 || s->bytes > ATT_MAX_BYTES ||
+                s->secoff < 1 ||
+                s->secoff + (s->bytes + 511) / 512 >
+                    ATT_SECTORS)
+                return; /* malformed: keep the empty table */
+        }
+        g_att_n = n;
+    }
+    u_puts("UI LOAD atts n=");
+    u_dec((u64)g_att_n);
+    u_putc('\n');
+}
+
+static u32 att_highwater(void)
+{
+    u32 hw = 1;
+    int i;
+    for (i = 0; i < g_att_n; i++) {
+        u32 end = g_atttab[i].secoff +
+                  (g_atttab[i].bytes + 511) / 512;
+        if (end > hw)
+            hw = end;
+    }
+    return hw;
+}
+
+static int att_fail(const char *why, const char *msg)
+{
+    u_puts("UI ATT savefail why=");
+    u_puts(why);
+    u_putc('\n');
+    s_copy(g_att_failmsg, msg);
+    return -1;
+}
+
+/* persist one file into the region and commit its index
+   entry; 0 on success (UI ATT save marker printed), -1 on
+   an explicit failure (UI ATT savefail, g_att_failmsg set) */
+static int att_store(const char *name, const u8 *data,
+                     int len)
+{
+    struct att_sav *s;
+    u32 need, hw;
+    if (!g_store_ok || !g_att_sec0)
+        return att_fail("nostore", "保存失败 · 无本机附件区");
+    if (len <= 0 || len > ATT_MAX_BYTES)
+        return att_fail("toobig", "保存失败 · 附件过大");
+    if (g_att_n >= ATT_MAX)
+        return att_fail("full", "保存失败 · 附件已满");
+    need = ((u32)len + 511) / 512;
+    hw = att_highwater();
+    if (hw + need > ATT_SECTORS)
+        return att_fail("nospace", "保存失败 · 附件区已满");
+    /* bytes first, index commit second (see the header) */
+    {
+        u32 off = 0, total = (u32)len;
+        while (off < total) {
+            u32 chunk = total - off, t;
+            const u8 *sp = data + off;
+            u32 nsec;
+            if (chunk > 128 * 512)
+                chunk = 128 * 512;
+            nsec = (chunk + 511) / 512;
+            if (chunk % 512 != 0) {
+                /* the tail sector goes out zero-padded
+                   from the staging buffer */
+                for (t = 0; t < nsec * 512; t++)
+                    img_stage[t] = 0;
+                for (t = 0; t < chunk; t++)
+                    img_stage[t] = sp[t];
+                sp = img_stage;
+            }
+            if (blk_write(g_att_sec0 + hw + off / 512,
+                          (int)nsec, sp) != 0) {
+                atttab_load();
+                return att_fail("io", "保存失败 · 写入错误");
+            }
+            off += chunk;
+        }
+        blk_flush();
+    }
+    s = &g_atttab[g_att_n];
+    mail_copy_cap(s->name, name, sizeof(s->name));
+    s->bytes = (u32)len;
+    s->secoff = hw;
+    g_att_n++;
+    if (atttab_save() != 0) {
+        g_att_n--;
+        return att_fail("kv", "保存失败 · 索引写入错误");
+    }
+    u_puts("UI ATT save name=");
+    u_puts(s->name);
+    u_puts(" bytes=");
+    u_dec((u64)s->bytes);
+    u_puts(" total=");
+    u_dec((u64)g_att_n);
+    u_putc('\n');
+    return 0;
+}
+
+/* read saved file idx back out of the region; returns its
+   byte count, -1 on any failure (compose-send staging) */
+static int att_read(int idx, u8 *buf, int cap)
+{
+    struct att_sav *e;
+    u32 off = 0;
+    if (idx < 0 || idx >= g_att_n || !g_att_sec0)
+        return -1;
+    e = &g_atttab[idx];
+    if ((int)e->bytes > cap)
+        return -1;
+    while (off < e->bytes) {
+        u32 chunk = e->bytes - off, t;
+        if (chunk > sizeof img_stage)
+            chunk = sizeof img_stage;
+        if (blk_read(g_att_sec0 + e->secoff + off / 512,
+                     (int)((chunk + 511) / 512),
+                     img_stage) != 0)
+            return -1;
+        for (t = 0; t < chunk; t++)
+            buf[off + t] = img_stage[t];
+        off += chunk;
+    }
+    return (int)e->bytes;
+}
+
 static void img_region_init(void)
 {
     static u8 hdr[512] __attribute__((aligned(16)));
@@ -44380,10 +45704,22 @@ void ui_main(const void *dtb_ptr)
             g_img_sec0 = g_store_secs - IMG_SECTORS;
             g_store_secs = g_img_sec0;
         }
+        if (g_blk_ok && g_img_sec0 &&
+            g_store_secs > ATT_SECTORS + 8192) {
+            /* MAIL-S3: the ATT region sits right behind the
+               IMG region (same carve discipline; only disks
+               that have an IMG region get one, so every
+               pre-MAIL-S3 disk keeps its recorded geometry
+               and the 16 MiB disks are untouched) */
+            g_att_sec0 = g_store_secs - ATT_SECTORS;
+            g_store_secs = g_att_sec0;
+        }
         if (g_blk_ok)
             store_init();
         if (g_blk_ok && g_store_ok)
             img_region_init();
+        if (g_blk_ok && g_store_ok)
+            att_region_init();
     }
 
     /* AUDIO-S1: sound device (present only in audio runs);
@@ -44401,6 +45737,8 @@ void ui_main(const void *dtb_ptr)
     store_load_all(); /* PERSIST-S1: stored data overrides the
                          demo presets (no-op without a disk) */
     imgtab_load(); /* SAVEIMG-S1: the saved-image index
+                      (no-op without the key) */
+    atttab_load(); /* MAIL-S3: the saved-attachment index
                       (no-op without the key) */
     if (g_store_ok)
         store_save_power(); /* POWER-S1: the battery record

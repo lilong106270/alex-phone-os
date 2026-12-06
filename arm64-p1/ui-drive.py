@@ -8472,6 +8472,605 @@ def main_https():
     return rc
 
 
+def main_mail3():
+    """MAIL-S3: MIME multipart parsing, attachments in and
+    out. Fixtures (driver-seeded maildir, six messages):
+      001 nested mixed[alternative[plain, html], photo.png
+          base64] - the plain part wins, the PNG is kept
+      002 flat alternative - the plain part wins
+      003 singlepart text/html - stripped to text on the
+          guest (the documented degradation), html=1
+      004 mixed with a quoted-printable notes.txt
+      005 a MAIL-S1-era plain message (zero regression:
+          no mime marker at all)
+      006 mixed with a 70000-byte attachment - over the
+          64 KiB keep limit: counted exactly, kept=0,
+          labelled oversize in the read view
+    Boot A (fresh 96 MiB disk: IMG region at 163840, the
+    ATT region carved behind it at 155648): install mail
+    1.3, verify every mime marker and every body byte for
+    byte, save photo.png + notes.txt from the read view,
+    see both in the files app's attachment category, then
+    compose a mail with photo.png attached and verify the
+    SMTP server's stored copy part by part (the PNG part
+    byte for byte). Boot B (same disk): UI LOAD atts n=2,
+    the delivered loop message is in the inbox (n=7) with
+    its attachment parsed and already marked saved. Host
+    side: the disk's ATT header, the replayed "atts" KV
+    record (CRC-checked) and the region bytes themselves
+    are compared against the fixtures byte for byte."""
+    import base64 as _b64
+    import importlib.util
+    import quopri as _qp
+    import struct
+    import zlib as _zlib
+    from email import policy as _epolicy
+    from email.parser import BytesParser as _BP
+    tag = "parallel-mail3"
+    log = f"/tmp/{tag}-serial.log"
+    logb = f"/tmp/{tag}-serial-b.log"
+    for p in (log, logb):
+        if os.path.exists(p):
+            os.unlink(p)
+    for f in os.listdir("/tmp"):
+        if f.startswith(tag) and f.endswith(".ppm"):
+            os.unlink(os.path.join("/tmp", f))
+    steps = []
+
+    def _chunk(typ, data):
+        c = struct.pack(">I", len(data)) + typ + data
+        return c + struct.pack(
+            ">I", _zlib.crc32(typ + data) & 0xFFFFFFFF)
+
+    _raw = b""
+    for _y in range(16):
+        _raw += b"\x00" + b"".join(
+            bytes((_x * 10 % 256, _y * 16 % 256,
+                   (_x + _y) * 7 % 256))
+            for _x in range(24))
+    png_bytes = (b"\x89PNG\r\n\x1a\n" +
+                 _chunk(b"IHDR", struct.pack(
+                     ">IIBBBBB", 24, 16, 8, 2, 0, 0, 0)) +
+                 _chunk(b"IDAT", _zlib.compress(_raw)) +
+                 _chunk(b"IEND", b""))
+    notes_bytes = ("会议纪要\n"
+                   "第一项：附件解码测试。\n"
+                   "第二项 byte-exact check 12345。\n"
+                   ).encode("utf-8")
+    big_bytes = bytes(i % 251 for i in range(70000))
+
+    def b64_lines(data):
+        return _b64.encodebytes(data).decode().rstrip("\n")
+
+    m1 = "\n".join([
+        "From: Carol Mime <carol@example.com>",
+        "To: alex@alex.local",
+        "Subject: MIME nested photo",
+        "Date: Thu, 04 Dec 2026 10:00:00 +0800",
+        "MIME-Version: 1.0",
+        'Content-Type: multipart/mixed; boundary="MIXB"',
+        "",
+        "--MIXB",
+        'Content-Type: multipart/alternative; '
+        'boundary="ALTB"',
+        "",
+        "--ALTB",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "Nested plain body line one.",
+        "Nested plain body line two.",
+        "--ALTB",
+        "Content-Type: text/html; charset=utf-8",
+        "",
+        "<html><body><p>HTML version should not win</p>"
+        "</body></html>",
+        "--ALTB--",
+        "--MIXB",
+        'Content-Type: image/png; name="photo.png"',
+        "Content-Transfer-Encoding: base64",
+        'Content-Disposition: attachment; '
+        'filename="photo.png"',
+        "",
+        b64_lines(png_bytes),
+        "--MIXB--",
+        ""])
+    m2 = "\n".join([
+        "From: Dan Alt <dan@example.com>",
+        "To: alex@alex.local",
+        "Subject: MIME alternative",
+        "MIME-Version: 1.0",
+        'Content-Type: multipart/alternative; '
+        'boundary="ALTB2"',
+        "",
+        "--ALTB2",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "Alternative plain wins.",
+        "Second plain line.",
+        "--ALTB2",
+        "Content-Type: text/html; charset=utf-8",
+        "",
+        "<html><body><p>alt html</p></body></html>",
+        "--ALTB2--",
+        ""])
+    m3 = "\n".join([
+        "From: Erin Html <erin@example.com>",
+        "To: alex@alex.local",
+        "Subject: MIME html only",
+        "MIME-Version: 1.0",
+        "Content-Type: text/html; charset=utf-8",
+        "",
+        "<html><body><p>Hello <b>HTML</b> world</p>"
+        "<p>Second &amp; last</p></body></html>",
+        ""])
+    m4 = "\n".join([
+        "From: Fay Qp <fay@example.com>",
+        "To: alex@alex.local",
+        "Subject: MIME qp notes",
+        "MIME-Version: 1.0",
+        'Content-Type: multipart/mixed; boundary="MIXB4"',
+        "",
+        "--MIXB4",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "See the attached notes.",
+        "--MIXB4",
+        'Content-Type: text/plain; name="notes.txt"',
+        "Content-Transfer-Encoding: quoted-printable",
+        'Content-Disposition: attachment; '
+        'filename="notes.txt"',
+        "",
+        _qp.encodestring(notes_bytes).decode().rstrip("\n"),
+        "--MIXB4--",
+        ""])
+    m6 = "\n".join([
+        "From: Gus Big <gus@example.com>",
+        "To: alex@alex.local",
+        "Subject: MIME oversize",
+        "MIME-Version: 1.0",
+        'Content-Type: multipart/mixed; boundary="MIXB6"',
+        "",
+        "--MIXB6",
+        "Content-Type: text/plain; charset=utf-8",
+        "",
+        "Big file attached, too big to keep.",
+        "--MIXB6",
+        'Content-Type: application/octet-stream; '
+        'name="big.bin"',
+        "Content-Transfer-Encoding: base64",
+        'Content-Disposition: attachment; '
+        'filename="big.bin"',
+        "",
+        b64_lines(big_bytes),
+        "--MIXB6--",
+        ""])
+    spec = importlib.util.spec_from_file_location(
+        "pop3srv3", os.path.join(ROOT, "tools", "pop3-server.py"))
+    srv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(srv)
+    seed2 = srv.seed_messages()[1]
+    m5 = srv.message_bytes(seed2).decode()
+    want5 = seed2["body"].encode("utf-8")
+    want_bodies = [
+        b"Nested plain body line one.\n"
+        b"Nested plain body line two.\n",
+        b"Alternative plain wins.\nSecond plain line.\n",
+        b"Hello HTML world\nSecond & last\n",
+        b"See the attached notes.\n",
+        want5,
+        b"Big file attached, too big to keep.\n",
+    ]
+
+    state = os.path.join(ROOT, "state", "mail-s3")
+    os.makedirs(state, exist_ok=True)
+    mdir = os.path.join(state, "maildir3")
+    os.makedirs(mdir, exist_ok=True)
+    for old in os.listdir(mdir):
+        os.unlink(os.path.join(mdir, old))
+    for i, m in enumerate([m1, m2, m3, m4, m5, m6]):
+        with open(os.path.join(mdir, f"{i + 1:03d}.eml"),
+                  "w", encoding="utf-8") as fh:
+            fh.write(m)
+    outbox = os.path.join(state, "outbox3")
+    os.makedirs(outbox, exist_ok=True)
+    for old in os.listdir(outbox):
+        os.unlink(os.path.join(outbox, old))
+    disk = os.path.join(state, "disk.img")
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(96 * 1024 * 1024)
+
+    procs = []
+    qemu = None
+    rc = 1
+
+    def body_after_open(k, lg):
+        with open(lg, "rb") as f:
+            data = f.read()
+        marker = f"UI MAIL open i={k}".encode()
+        pos = data.rfind(marker)
+        if pos < 0:
+            raise RuntimeError(f"open marker missing i={k}")
+        got = b""
+        off = 0
+        for line in data[pos:].split(b"\n"):
+            if line.startswith(b"UI MAIL seg off="):
+                o = int(line.split(b"off=")[1].split(
+                    b" ")[0])
+                hx = line.split(b"hex=")[1].strip()
+                if o == 0 and got:
+                    break
+                if o != off:
+                    raise RuntimeError("seg gap in body dump")
+                got += bytes.fromhex(hx.decode())
+                off = len(got)
+        return got
+
+    try:
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        slog = open(os.path.join(state, "pop3-s3.log"),
+                    "wb")
+        procs.append(subprocess.Popen(
+            [sys.executable,
+             os.path.join(ROOT, "tools", "pop3-server.py"),
+             "--maildir", mdir, "--port", "8110"],
+            stdout=slog, stderr=subprocess.STDOUT, env=env))
+        slog2 = open(os.path.join(state, "smtp-s3.log"),
+                     "wb")
+        procs.append(subprocess.Popen(
+            [sys.executable,
+             os.path.join(ROOT, "tools", "smtp-server.py"),
+             "--port", "8025", "--outbox", outbox,
+             "--maildir", mdir],
+            stdout=slog2, stderr=subprocess.STDOUT, env=env))
+        time.sleep(1.0)
+
+        # ---------------- boot A ----------------
+        qemu, qmp = start_qemu(log, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 240, log):
+            raise RuntimeError("no UI READY (boot A)")
+        time.sleep(1.0)
+        with open(log, encoding="utf-8",
+                  errors="replace") as fh:
+            txt = fh.read()
+        if "UI ATT region sec0=155648 secs=8192" not in txt:
+            raise RuntimeError("ATT region header missing "
+                               "or geometry wrong (boot A)")
+        if "UI IMG region sec0=163840" not in txt:
+            raise RuntimeError("IMG region did not move "
+                               "behind ATT as designed")
+        steps.append("boot A: fresh 96 MiB disk - ATT "
+                     "region at sec0=155648 (4 MiB), IMG "
+                     "region intact behind it at 163840")
+        # install the mail app from the store
+        qmp.tap(*icon_center(7))
+        if not wait_serial("UI OPEN app=store", 60, log):
+            raise RuntimeError("store did not open")
+        if not store_scroll_to_bottom(qmp, log):
+            raise RuntimeError("store list did not reach "
+                               "the bottom")
+        cx, cy = store_row_center_at(21, 1980)
+        qmp.tap(cx, cy)
+        if not wait_serial("UI INSTALL app=mail", 120, log):
+            raise RuntimeError("mail install marker missing")
+        steps.append("mail app installed from the store")
+        qmp.key("esc")
+        time.sleep(0.5)
+        open_home_app(qmp, log, "mail", 14)
+        if not wait_serial("UI MAIL list n=6", 120, log):
+            raise RuntimeError("inbox does not list 6")
+        for want in (
+                "UI MAIL mime i=0 parts=4 atts=1 html=0",
+                f"UI MAIL att i=0 j=0 name=photo.png "
+                f"size={len(png_bytes)} kept=1 over=0",
+                "UI MAIL mime i=1 parts=2 atts=0 html=0",
+                "UI MAIL mime i=2 parts=1 atts=0 html=1",
+                "UI MAIL mime i=3 parts=2 atts=1 html=0",
+                f"UI MAIL att i=3 j=0 name=notes.txt "
+                f"size={len(notes_bytes)} kept=1 over=0",
+                "UI MAIL mime i=5 parts=2 atts=1 html=0",
+                "UI MAIL att i=5 j=0 name=big.bin "
+                "size=70000 kept=0 over=1"):
+            if not wait_serial(want, 60, log):
+                raise RuntimeError(f"marker missing: {want}")
+        with open(log, encoding="utf-8",
+                  errors="replace") as fh:
+            txt = fh.read()
+        if "UI MAIL mime i=4 " in txt:
+            raise RuntimeError("the plain legacy message "
+                               "gained a mime marker")
+        steps.append("mime markers: nested parts=4 with "
+                     "the PNG kept, alternative parts=2, "
+                     "html-only html=1, QP notes kept, "
+                     "70000-byte attachment counted "
+                     "exactly and kept=0 over=1, the "
+                     "legacy plain message has NO marker")
+        for k in range(6):
+            qmp.tap(540, 260 + k * 176 + 78)
+            if not wait_serial_count("UI MAIL open i=", k + 1,
+                                     60, log):
+                raise RuntimeError(f"open {k} failed")
+            got = body_after_open(k, log)
+            if got != want_bodies[k]:
+                raise RuntimeError(
+                    f"body {k} mismatch: got {got!r} "
+                    f"want {want_bodies[k]!r}")
+            if k == 0:
+                time.sleep(0.4)
+                qmp.screendump(f"/tmp/{tag}-read.ppm")
+                qmp.tap(920, 454)
+                if not wait_serial(
+                        f"UI ATT save name=photo.png "
+                        f"bytes={len(png_bytes)} total=1",
+                        60, log):
+                    raise RuntimeError("photo.png save "
+                                       "marker missing")
+                steps.append("msg 0: nested plain body "
+                             "byte-exact, photo.png saved "
+                             "from the read view")
+            elif k == 3:
+                qmp.tap(920, 454)
+                if not wait_serial(
+                        f"UI ATT save name=notes.txt "
+                        f"bytes={len(notes_bytes)} total=2",
+                        60, log):
+                    raise RuntimeError("notes.txt save "
+                                       "marker missing")
+                steps.append("msg 3: QP attachment "
+                             "notes.txt saved (bytes "
+                             "verified on disk below)")
+            elif k == 5:
+                time.sleep(0.4)
+                qmp.screendump(f"/tmp/{tag}-oversize.ppm")
+                steps.append("msg 5: oversize attachment "
+                             "labelled in the read view "
+                             "(screenshot)")
+            else:
+                steps.append(f"msg {k}: body byte-exact")
+            qmp.tap(180, 2230)
+            time.sleep(0.6)
+        # files app: the attachment category lists both
+        qmp.key("esc")
+        time.sleep(0.5)
+        open_home_app(qmp, log, "files", 6)
+        qmp.tap(540, 240 + 4 * 180 + 75)
+        if not wait_serial("UI FILES open cat=att", 60,
+                           log):
+            raise RuntimeError("files attachment category "
+                               "did not open")
+        time.sleep(0.4)
+        qmp.screendump(f"/tmp/{tag}-files.ppm")
+        steps.append("files app: the attachment category "
+                     "lists photo.png and notes.txt "
+                     "(screenshot; names/sizes also in "
+                     "the host disk parse below)")
+        qmp.key("esc")
+        time.sleep(0.5)
+        # compose with the saved PNG attached
+        open_home_app(qmp, log, "mail", 14)
+        if not wait_serial("UI MAIL list n=6", 60, log):
+            raise RuntimeError("inbox did not reopen")
+        qmp.tap(540, 2195)
+        if not wait_serial("UI SMTP compose", 60, log):
+            raise RuntimeError("compose did not open")
+        qmp.tap(540, 1796)
+        if not wait_serial("UI SMTP att sel=photo.png", 60,
+                           log):
+            raise RuntimeError("attachment picker did "
+                               "not select photo.png")
+        qmp.tap(540, 396)
+        type_rich(qmp, "alex@alex.local")
+        qmp.tap(540, 1000)
+        type_rich(qmp, "Attachment loop test.\n"
+                       "Second line stays.\n")
+        qmp.tap(280, 2225)
+        if not wait_serial("UI SMTP sent to=alex@alex.local",
+                           120, log):
+            raise RuntimeError("send with attachment "
+                               "failed")
+        with open(log, encoding="utf-8",
+                  errors="replace") as fh:
+            txt = fh.read()
+        if f"att=photo.png abytes={len(png_bytes)}" \
+                not in txt:
+            raise RuntimeError("sent marker lacks the "
+                               "attachment fields")
+        deadline = time.time() + 30
+        outs = []
+        while time.time() < deadline:
+            outs = sorted(os.listdir(outbox))
+            if outs:
+                break
+            time.sleep(0.3)
+        if len(outs) != 1:
+            raise RuntimeError(f"outbox holds {len(outs)} "
+                               "files, want 1")
+        raw = open(os.path.join(outbox, outs[0]),
+                   "rb").read()
+        msg = _BP(policy=_epolicy.default).parsebytes(raw)
+        if not msg.is_multipart() or \
+                msg.get_content_type() != "multipart/mixed":
+            raise RuntimeError("sent message is not "
+                               "multipart/mixed")
+        parts = list(msg.iter_parts())
+        if len(parts) != 2:
+            raise RuntimeError(f"sent parts {len(parts)} "
+                               "!= 2")
+        if parts[0].get_content_type() != "text/plain" or \
+                parts[0].get_content() != \
+                "Attachment loop test.\nSecond line stays.":
+            raise RuntimeError(
+                f"sent text part wrong: "
+                f"{parts[0].get_content()!r}")
+        if parts[1].get_filename() != "photo.png" or \
+                parts[1].get_content() != png_bytes:
+            raise RuntimeError("sent attachment part does "
+                               "not decode to the fixture "
+                               "PNG byte for byte")
+        steps.append("compose: multipart/mixed sent with "
+                     "photo.png attached; the server's "
+                     "stored copy parses back to the same "
+                     "text and the PNG byte for byte")
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------------- boot B ----------------
+        qemu, qmp = start_qemu(logb, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 240, logb):
+            raise RuntimeError("no UI READY (boot B)")
+        if not wait_serial("UI LOAD atts n=2", 60, logb):
+            raise RuntimeError("saved attachments did not "
+                               "reload in boot B")
+        open_home_app(qmp, logb, "mail", 14)
+        if not wait_serial("UI MAIL list n=7", 120, logb):
+            raise RuntimeError("boot B inbox is not 7 "
+                               "(loop delivery missing)")
+        for want in (
+                "UI MAIL mime i=6 parts=2 atts=1 html=0",
+                f"UI MAIL att i=6 j=0 name=photo.png "
+                f"size={len(png_bytes)} kept=1 over=0"):
+            if not wait_serial(want, 60, logb):
+                raise RuntimeError(f"boot B marker "
+                                   f"missing: {want}")
+        qmp.tap(540, 260 + 6 * 176 + 78)
+        if not wait_serial("UI MAIL open i=6", 60, logb):
+            raise RuntimeError("loop message did not open")
+        got = body_after_open(6, logb)
+        if got != b"Attachment loop test.\n" \
+                  b"Second line stays.\n":
+            raise RuntimeError(f"loop body mismatch: "
+                               f"{got!r}")
+        time.sleep(0.4)
+        qmp.screendump(f"/tmp/{tag}-loop.ppm")
+        steps.append("boot B: UI LOAD atts n=2; the "
+                     "self-sent mail is back in the "
+                     "inbox, its body byte-exact and its "
+                     "PNG attachment parsed again "
+                     "(already-saved state in the "
+                     "screenshot)")
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- host-side disk parse ----------
+        data = open(disk, "rb").read()
+        u32 = lambda b, o: struct.unpack_from("<I", b,
+                                              o)[0]
+        u16 = lambda b, o: struct.unpack_from("<H", b,
+                                              o)[0]
+        u64 = lambda b, o: struct.unpack_from("<Q", b,
+                                              o)[0]
+        if data[0:8] != b"APHNST01":
+            raise RuntimeError("disk superblock magic "
+                               "wrong")
+        log_secs = u32(data, 12)
+        used = u64(data, 16)
+        att_sec0 = log_secs + 1
+        if att_sec0 != 155648:
+            raise RuntimeError(f"att_sec0 {att_sec0} != "
+                               "155648")
+        hdr = data[att_sec0 * 512:att_sec0 * 512 + 16]
+        if hdr[0:8] != b"APATT001" or u32(hdr, 8) != 8192:
+            raise RuntimeError("ATT region header wrong")
+        if data[163840 * 512:163840 * 512 + 8] != \
+                b"APIMG001":
+            raise RuntimeError("IMG region header moved "
+                               "or damaged")
+        atts_payload = None
+        off = 1
+        end = 1 + used
+        while off < end:
+            rec = data[off * 512:(off + 1) * 512]
+            if rec == b"\x00" * 512:
+                break
+            if u32(rec, 0) != 0x4352564B:
+                off += 1
+                continue
+            tsec = u32(rec, 4)
+            klen, plen, typ = u16(rec, 12), u16(rec, 14), \
+                rec[16]
+            full = data[off * 512:(off + tsec) * 512]
+            key = full[24:24 + klen].decode("ascii")
+            payload = full[24 + klen:24 + klen + plen]
+            if key == "atts":
+                crc = _zlib.crc32(full[0:20]) & 0xFFFFFFFF
+                crc = _zlib.crc32(
+                    full[24:24 + klen + plen],
+                    crc) & 0xFFFFFFFF
+                if crc != u32(rec, 20):
+                    raise RuntimeError("atts record CRC "
+                                       "mismatch")
+                atts_payload = payload if typ == 1 else None
+            off += tsec
+        if atts_payload is None:
+            raise RuntimeError("no live atts record in "
+                               "the KV log")
+        if atts_payload[0] != 2 or \
+                len(atts_payload) != 1 + 2 * 64:
+            raise RuntimeError("atts payload shape wrong")
+        wants = [("photo.png", png_bytes),
+                 ("notes.txt", notes_bytes)]
+        for i, (nm, want) in enumerate(wants):
+            e = atts_payload[1 + i * 64:1 + (i + 1) * 64]
+            name = e[0:48].split(b"\x00")[0].decode(
+                "utf-8")
+            byt, secoff = u32(e, 52), u32(e, 56)
+            if name != nm or byt != len(want):
+                raise RuntimeError(
+                    f"atts entry {i} wrong: {name} "
+                    f"bytes={byt}")
+            stored = data[(att_sec0 + secoff) * 512:
+                          (att_sec0 + secoff) * 512 + byt]
+            if stored != want:
+                raise RuntimeError(
+                    f"region bytes for {nm} differ from "
+                    "the fixture byte for byte")
+        steps.append("host disk parse: geometry 155647 "
+                     "log sectors, APATT001 header ok, "
+                     "the atts KV record replays (CRC ok) "
+                     "to photo.png + notes.txt and both "
+                     "files' region bytes equal the "
+                     "fixtures byte for byte - the QP "
+                     "decode and the base64 decode are "
+                     "proven end to end")
+        for nm in ("read", "oversize", "files", "loop"):
+            ppm_to_png(f"/tmp/{tag}-{nm}.ppm",
+                       os.path.join(
+                           RESULTS, f"{tag}-{nm}.png"))
+        rc = 0
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        left = subprocess.run(["pgrep", "-x",
+                               "qemu-system-aarch64"],
+                              capture_output=True, text=True)
+        if left.stdout.strip():
+            steps.append("WARNING: qemu left running: " +
+                         left.stdout.strip())
+            rc = 1
+    print(f"RESULT mail3 rc={rc}")
+    for s in steps:
+        print("  ok:", s)
+    return rc
+
+
 def main_cookies():
     """COOKIE-S1: the browser cookie jar (RFC 6265 subset).
 
@@ -20596,6 +21195,8 @@ if __name__ == "__main__":
         sys.exit(main_ws())
     if len(sys.argv) > 1 and sys.argv[1] == "power":
         sys.exit(main_power())
+    if len(sys.argv) > 1 and sys.argv[1] == "mail3":
+        sys.exit(main_mail3())
     if len(sys.argv) > 1 and sys.argv[1] == "mail2":
         sys.exit(main_mail2())
     if len(sys.argv) > 1 and sys.argv[1] == "mail":
