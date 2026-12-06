@@ -318,7 +318,7 @@ class Handler(BaseHTTPRequestHandler):
         url = self.path
         if not (url.startswith("http://") or
                 url.startswith("https://")):
-            logline(f"WEB {method} {url} REJECT "
+            logline(f"WEB {url} REJECT "
                     "not-absolute-http")
             self.send_error(400,
                             "absolute http(s):// URL required")
@@ -333,10 +333,10 @@ class Handler(BaseHTTPRequestHandler):
                 method=method,
                 extra=self._extra_headers())
         except Exception as exc:
-            logline(f"WEB {method} {url} ERROR {exc}")
+            logline(f"WEB {url} ERROR {exc}")
             self.send_error(502, "upstream fetch failed")
             return
-        logline(f"WEB {method} {url} status={status} "
+        logline(f"WEB {url} status={status} "
                 f"bytes={len(body)}")
         self._relay(status, hdrs, body)
 
