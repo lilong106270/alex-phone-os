@@ -18908,11 +18908,17 @@ static int g_web_pending_mb; /* margin-bottom of the last
    additively as before), flex/grid ITEMS (their
    margins stay inside the container's plan), children
    of flex/grid containers and of floats/detached
-   frames (independent formatting contexts), the root
-   element's frame (its children's margins do not
-   collapse with it), an element with clear (clearance
-   inhibits), and any parent/child pair separated by
-   the parent's top/bottom border or padding. The
+   frames (independent formatting contexts), an
+   element with clear (clearance inhibits), and any
+   parent/child pair separated by the parent's
+   top/bottom border or padding. The root element
+   needs no guard: html and body are not in
+   web_is_block in this engine, so they never take a
+   layout frame and their margins never enter the
+   flow at all - the CSS rule that the root element's
+   margins do not collapse is satisfied vacuously,
+   and the outermost framed block is an ordinary
+   in-flow block whose margins collapse normally. The
    engine parses no overflow property, so overflow is
    not a formatting-context trigger here; table cells
    are one (the table path saves/restores the pend_*
@@ -19166,11 +19172,8 @@ struct web_frame {
        most recent in-flow child's ebm up one level
        (poisoned by an out-of-flow child or by a line
        committed directly in this frame afterwards);
-       nkids counts finalized child frames; root marks
-       the outermost (html) frame, whose children's
-       margins never collapse with it. */
-    int mt, thru, ebm, last_ebm, last_ebm_ok, nkids,
-        root;
+       nkids counts finalized child frames. */
+    int mt, thru, ebm, last_ebm, last_ebm_ok, nkids;
     /* CSS-S6: positioning state. pos mirrors the
        element's style; posidx is its web_pos_tab entry
        (-1 when static or the registry is full - a
@@ -28592,8 +28595,8 @@ static int web_collapse(int a, int b)
      of the frame on top of the stack, no line or text
      pending): the block JOINS the live segment when
      the parent frame is an ordinary in-flow block
-     with no top border/padding, is not the root
-     frame and not a formatting-context boundary
+     with no top border/padding and not a
+     formatting-context boundary
      (float / detached / flex or grid container or
      item) and this block is itself ordinary in-flow
      without clearance: only the collapse DELTA is
@@ -28607,45 +28610,6 @@ static int web_block_open_gap(const struct web_cstyle *st,
                               int bw, int nojoin)
 {
     int mt = st->mt;
-#ifdef MGN_DEBUG
-    {
-        struct web_frame *par = g_web_nframes > 0
-            ? &web_frames[g_web_nframes - 1] : 0;
-        u_puts("DBG gap chain=");
-        u_dec((u64)g_web_chain);
-        u_puts(" nf=");
-        u_dec((u64)g_web_nframes);
-        u_puts(" segok=");
-        u_dec((u64)g_web_seg_ok);
-        u_puts(" segfr=");
-        u_dec((u64)g_web_seg_frame);
-        u_puts(" llen=");
-        u_dec((u64)g_web_llen);
-        u_puts(" mt=");
-        u_dec((u64)(mt < 0 ? 0 : mt));
-        if (par) {
-            u_puts(" parbw=");
-            u_dec((u64)par->bw2);
-            u_puts(" parpt=");
-            u_dec((u64)par->pt);
-            u_puts(" parroot=");
-            u_dec((u64)par->root);
-            u_puts(" parflt=");
-            u_dec((u64)(par->flt + 1));
-            u_puts(" pardet=");
-            u_dec((u64)par->detach);
-            u_puts(" parfc=");
-            u_dec((u64)(par->flexc + 1));
-            u_puts(" pargc=");
-            u_dec((u64)(par->gridc + 1));
-            u_puts(" parfi=");
-            u_dec((u64)(par->flexi + 1));
-            u_puts(" pargi=");
-            u_dec((u64)(par->gridi + 1));
-        }
-        u_putc('\n');
-    }
-#endif
     if (g_web_chain && g_web_nframes > 0) {
         struct web_frame *par =
             &web_frames[g_web_nframes - 1];
@@ -28655,7 +28619,7 @@ static int web_block_open_gap(const struct web_cstyle *st,
             !st->cl && par->flt < 0 && !par->detach &&
             par->flexi < 0 && par->gridi < 0 &&
             par->flexc < 0 && par->gridc < 0 &&
-            par->bw2 == 0 && par->pt == 0 && !par->root;
+            par->bw2 == 0 && par->pt == 0;
         if (join) {
             int nc = web_collapse(g_web_seg_marg, mt);
             int delta = nc - g_web_seg_marg, j;
@@ -29129,7 +29093,6 @@ static void web_frame_push(const char *name,
     fr->last_ebm = 0;
     fr->last_ebm_ok = 0;
     fr->nkids = 0;
-    fr->root = g_web_nframes == 0;
     /* CSS-S6: positioning bookkeeping. The registry
        entry (when the element is positioned and the
        registry has room) snapshots everything the
