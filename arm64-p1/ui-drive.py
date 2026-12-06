@@ -17814,20 +17814,26 @@ def main_css2():
             raise RuntimeError("css2a never finished loading")
         chunk = log_from(off)
         bx, ln = boxes(chunk), lines(chunk)
-        expect("css2a outer box", bx.get(0), (30, 126, 948, 214))
+        # MARGIN-S1: the inner/w50 sibling margins now
+        # collapse (mb 12 vs mt 10 -> 12, was additive
+        # 22): w50 and everything below it sits 10px
+        # higher than the pre-collapse geometry, and
+        # the outer box is 10px shorter. Old-vs-new
+        # marker diff: state/margin-s1/css2-*-markers.txt
+        expect("css2a outer box", bx.get(0), (30, 126, 948, 204))
         expect("css2a inner box", bx.get(1), (57, 152, 894, 70))
-        expect("css2a w50 box", bx.get(2), (49, 260, 467, 66))
+        expect("css2a w50 box", bx.get(2), (49, 250, 467, 66))
         expect("css2a inner line", ln.get(1),
                (65, 878, 160, 54, "-"))
         expect("css2a w50 line", ln.get(2),
-               (55, 455, 266, 54, "-"))
+               (55, 455, 256, 54, "-"))
         ppm = shot("parallel-css2-box")
         px(ppm, 136, 495, (17, 17, 17), "outer top border")
         px(ppm, 71, 504, (221, 221, 221), "outer padding bg")
         px(ppm, 94, 521, (34, 34, 34), "inner top border")
         px(ppm, 96, 524, (187, 187, 187), "inner padding bg")
-        px(ppm, 86, 629, (51, 51, 51), "w50 top border")
-        px(ppm, 336, 654, (153, 153, 153), "w50 bg")
+        px(ppm, 86, 619, (51, 51, 51), "w50 top border")
+        px(ppm, 336, 644, (153, 153, 153), "w50 bg")
         steps.append("css2a box model leg PASS")
 
         # ---------- css2b: floats + clear ----------
