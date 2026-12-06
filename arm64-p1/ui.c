@@ -18691,11 +18691,18 @@ struct js_net_desc {
     const char *url;
     const char *body;
     int blen;
+    /* FETCH-S1: mirrors jsrun.c - method token,
+       serialized custom headers, explicit body
+       Content-Type ("" = builder default) */
+    const char *method;
+    const char *hdrs;
+    const char *ctype;
 };
 extern int js_net_take(struct js_net_desc *d);
 extern int js_net_peek(struct js_net_desc *d);
 extern void js_net_deliver(int id, int status,
-                           const char *body, int blen);
+                           const char *body, int blen,
+                           const char *hdrs, int hlen);
 /* WS-S1: the WebSocket bridge - jsrun.c owns the socket
    records, ui.c's WS engine (below the JSF engine) takes
    connect / send / close requests and reports events
@@ -20269,6 +20276,124 @@ static int web_build_req2(const char *url, const char *body,
     return n;
 }
 
+/* FETCH-S1: does a serialized custom-header block
+   already carry a Content-Type line? (line-anchored,
+   case-insensitive - the HTTP-S1 discipline) */
+static int hdr_block_has_ct(const char *hdrs)
+{
+    int p = 0;
+    if (!hdrs)
+        return 0;
+    while (hdrs[p]) {
+        if ((p == 0 || hdrs[p - 1] == '\n') &&
+            web_ci_word((const u8 *)(hdrs + p),
+                        "content-type:", 13))
+            return 1;
+        p++;
+    }
+    return 0;
+}
+
+/* FETCH-S1: the script engine's request builder -
+   web_build_req/web_build_req2 generalized with an
+   arbitrary method token, the script's custom headers
+   (serialized lines, after the Cookie header) and an
+   explicit body Content-Type. With method GET and no
+   custom headers the bytes are web_build_req's; with
+   POST, a body and neither custom headers nor an
+   explicit Content-Type they are web_build_req2's -
+   the legacy script traffic is byte-identical.
+   Returns -1 when the request cannot fit whole. */
+static int web_build_req3(const char *url,
+                          const char *method, int post,
+                          const char *hdrs,
+                          const char *ctype,
+                          const char *body, int blen,
+                          char *req, int cap)
+{
+    char host[320];
+    int n = 0;
+    const char *s;
+    web_url_host(url, host, sizeof(host));
+    for (s = method; *s; s++)
+        req[n++] = *s;
+    req[n++] = ' ';
+    for (s = url; *s && n < cap - 500; s++)
+        req[n++] = *s;
+    for (s = " HTTP/1.0\r\nHost: "; *s; s++)
+        req[n++] = *s;
+    for (s = host; *s && n < cap - 40; s++)
+        req[n++] = *s;
+    for (s = "\r\n"; *s; s++)
+        req[n++] = *s;
+    {
+        static char ckh[1024];
+        int cl = cookie_header(url, ckh, (int)sizeof(ckh));
+        if (cl > 0 && n + cl + 12 < cap - 200) {
+            int k;
+            for (s = "Cookie: "; *s; s++)
+                req[n++] = *s;
+            for (k = 0; k < cl; k++)
+                req[n++] = ckh[k];
+            req[n++] = '\r';
+            req[n++] = '\n';
+        }
+    }
+    if (hdrs && hdrs[0]) {
+        int hl = 0, k;
+        while (hdrs[hl])
+            hl++;
+        if (n + hl >= cap - 200)
+            return -1;
+        for (k = 0; k < hl; k++)
+            req[n++] = hdrs[k];
+    }
+    if (post) {
+        if (ctype && ctype[0]) {
+            for (s = "Content-Type: "; *s; s++)
+                req[n++] = *s;
+            for (s = ctype; *s && n < cap - 60; s++)
+                req[n++] = *s;
+            for (s = "\r\nContent-Length: "; *s; s++)
+                req[n++] = *s;
+        } else if (hdr_block_has_ct(hdrs)) {
+            for (s = "Content-Length: "; *s; s++)
+                req[n++] = *s;
+        } else {
+            for (s = "Content-Type: application/x-www-"
+                     "form-urlencoded\r\nContent-Length: ";
+                 *s; s++)
+                req[n++] = *s;
+        }
+        {
+            char tmp[8];
+            int tl = 0, v = blen;
+            if (v == 0)
+                tmp[tl++] = '0';
+            while (v) {
+                tmp[tl++] = (char)('0' + v % 10);
+                v /= 10;
+            }
+            while (tl > 0)
+                req[n++] = tmp[--tl];
+        }
+        for (s = "\r\n"; *s; s++)
+            req[n++] = *s;
+    }
+    for (s = "User-Agent: AlexPhoneOS/0.1\r\n\r\n"; *s;
+         s++)
+        req[n++] = *s;
+    if (post) {
+        int k;
+        if (n + blen > cap - 1)
+            return -1;
+        for (k = 0; k < blen; k++)
+            req[n++] = body[k];
+    }
+    req[n] = 0;
+    return n;
+}
+
 /* one HTTP round trip through the web proxy: the request
    target is the absolute URL (proxy form). Returns the HTTP
    status (Location, when any, in loc), or -1 on transport
@@ -20303,6 +20428,16 @@ static int web_http_once(const char *url, char *loc, int loccap)
     return web_split_response(TC[g_tcp_cur].rx_len, loc, loccap);
 }
 
+/* FETCH-S1: the most recent split's raw header block
+   (the lines after the status line, CRLF-terminated,
+   at most RESP_HDR_CAP bytes - a longer block is cut
+   at the cap, stated) for the script engine to hand
+   to JS as Response.headers / XHR header readers.
+   Other consumers simply ignore it. */
+#define RESP_HDR_CAP 4096
+static char g_resp_hdrs[RESP_HDR_CAP];
+static int g_resp_hdrs_len;
+
 /* split a complete HTTP response sitting in net_httpbuf
    (total bytes): status out, Location into loc, and
    g_http_body/g_http_len set. Shared by web_http_once
@@ -20313,6 +20448,8 @@ static int web_split_response(int total, char *loc, int loccap)
 {
     int i, hoff = -1, status = 0, blen;
     loc[0] = 0;
+    g_resp_hdrs_len = 0;
+    g_resp_hdrs[0] = 0;
     for (i = 0; i + 3 < total; i++) {
         if (net_httpbuf[i] == '\r' && net_httpbuf[i + 1] == '\n' &&
             net_httpbuf[i + 2] == '\r' && net_httpbuf[i + 3] == '\n') {
@@ -20322,6 +20459,25 @@ static int web_split_response(int total, char *loc, int loccap)
     }
     if (hoff < 0)
         return -1;
+    /* FETCH-S1: keep the header block (after the status
+       line, up to the blank line) for script consumers */
+    {
+        int s = 0, e, n;
+        while (s + 1 < hoff &&
+               !(net_httpbuf[s] == '\r' &&
+                 net_httpbuf[s + 1] == '\n'))
+            s++;
+        s += 2;
+        e = hoff - 2; /* drop the blank line's CRLF */
+        n = e - s;
+        if (n < 0)
+            n = 0;
+        if (n > RESP_HDR_CAP - 1)
+            n = RESP_HDR_CAP - 1;
+        net_copy((u8 *)g_resp_hdrs, net_httpbuf + s, n);
+        g_resp_hdrs[n] = 0;
+        g_resp_hdrs_len = n;
+    }
     i = 0;
     while (i < hoff && net_httpbuf[i] != ' ')
         i++;
@@ -21157,6 +21313,14 @@ struct tls_pjob {
     const char *req_body; /* points into the consumer's
                              own storage (a jsf_job) */
     int req_blen;
+    /* FETCH-S1: method token / serialized custom
+       headers / explicit body Content-Type, borrowed
+       from the consumer's storage like req_body (the
+       loader's jobs leave all three NULL: the legacy
+       GET/POST construction comes out byte-identical) */
+    const char *method;
+    const char *hdrs;
+    const char *ctype;
     /* per-attempt state */
     char host[320];
     char name[256];
@@ -21251,14 +21415,26 @@ static int tls_par_build_connect(struct tls_pjob *j,
    loader's jobs; JSF-S2 adds the serial walk's POST
    shape for script jobs (j->post): urlencoded body
    after the headers, -1 when it cannot fit whole -
-   the serial walk fails the same way) */
+   the serial walk fails the same way). FETCH-S1:
+   script jobs may carry an arbitrary method token
+   (j->method), custom headers (j->hdrs, inserted
+   after the Cookie header) and an explicit body
+   Content-Type (j->ctype, e.g. a FormData multipart);
+   with all three unset the bytes are exactly the
+   pre-FETCH-S1 construction. */
 static int tls_par_build_get(struct tls_pjob *j,
                              char *req, int cap)
 {
     int n = 0;
     const char *s;
-    for (s = j->post ? "POST " : "GET "; *s; s++)
-        req[n++] = *s;
+    if (j->method) {
+        for (s = j->method; *s; s++)
+            req[n++] = *s;
+        req[n++] = ' ';
+    } else {
+        for (s = j->post ? "POST " : "GET "; *s; s++)
+            req[n++] = *s;
+    }
     for (s = j->path; *s && n < 1100; s++)
         req[n++] = *s;
     for (s = " HTTP/1.0\r\nHost: "; *s; s++)
@@ -21282,10 +21458,39 @@ static int tls_par_build_get(struct tls_pjob *j,
             req[n++] = '\n';
         }
     }
+    if (j->hdrs && j->hdrs[0]) {
+        /* FETCH-S1: the script's custom headers,
+           verbatim (serialized "Name: Value\r\n"
+           lines); when they cannot fit whole the
+           request fails, exactly like an oversized
+           body - never silently dropped */
+        int hl = 0, k;
+        while (j->hdrs[hl])
+            hl++;
+        if (n + hl >= cap - 200)
+            return -1;
+        for (k = 0; k < hl; k++)
+            req[n++] = j->hdrs[k];
+    }
     if (j->post) {
-        for (s = "Content-Type: application/x-www-form-"
-                 "urlencoded\r\nContent-Length: "; *s; s++)
-            req[n++] = *s;
+        if (j->ctype && j->ctype[0]) {
+            for (s = "Content-Type: "; *s; s++)
+                req[n++] = *s;
+            for (s = j->ctype; *s && n < cap - 60; s++)
+                req[n++] = *s;
+            for (s = "\r\nContent-Length: "; *s; s++)
+                req[n++] = *s;
+        } else if (hdr_block_has_ct(j->hdrs)) {
+            /* the script set its own Content-Type via
+               the custom headers (already emitted) */
+            for (s = "Content-Length: "; *s; s++)
+                req[n++] = *s;
+        } else {
+            for (s = "Content-Type: application/x-www-"
+                     "form-urlencoded\r\nContent-Length: ";
+                 *s; s++)
+                req[n++] = *s;
+        }
         {
             char tmp[8];
             int tl = 0, v = j->req_blen;
@@ -21716,6 +21921,12 @@ struct jsf_job {
     u64 t_start, t_tx;
     char body[JSF_BODY_MAX];
     int blen;
+    /* FETCH-S1: method token, serialized custom
+       headers, explicit body Content-Type ("" =
+       builder default) */
+    char method[16];
+    char hdrs[1024]; /* == jsrun.c JS_HDR_TEXT_MAX */
+    char ctype[160];
 };
 static struct jsf_job jsf_jobs[JSF_MAX];
 static u8 jsf_rx[JSF_MAX][NET_HTTP_CAP]
@@ -21760,7 +21971,7 @@ static void jsf_fail(struct jsf_job *j, const char *why)
     int id = j->id;
     jsf_marker("err", id, why);
     jsf_free(j);
-    js_net_deliver(id, -1, "", 0);
+    js_net_deliver(id, -1, "", 0, 0, 0);
 }
 
 /* one job's response is complete: split it in the
@@ -21780,8 +21991,13 @@ static void jsf_http_complete(struct jsf_job *j)
     if (st >= 300 && st < 400 && loc[0] &&
         j->hops < JSF_MAXHOPS &&
         web_resolve(j->cur, loc, nxt) == 0) {
-        if (st == 301 || st == 302 || st == 303)
+        if (st == 301 || st == 302 || st == 303) {
             j->post = 0; /* the browser downgrade rule */
+            web_scopy(j->method, "GET",
+                      (int)sizeof(j->method));
+            j->blen = 0;
+            j->ctype[0] = 0;
+        }
         web_scopy(j->cur, nxt, WEB_URL_MAX);
         j->hops++;
         tcp_xclose(c);
@@ -21830,7 +22046,8 @@ static void jsf_http_complete(struct jsf_job *j)
         tail[n] = 0;
         jsf_free(j);
         jsf_marker("done", id, tail);
-        js_net_deliver(id, st, g_http_body, g_http_len);
+        js_net_deliver(id, st, g_http_body, g_http_len,
+                       g_resp_hdrs, g_resp_hdrs_len);
     }
 }
 
@@ -21880,14 +22097,13 @@ static void jsf_progress(struct jsf_job *j)
     }
     if (j->phase == 1) {
         if (c->state == 2) {
-            if (j->post) {
-                j->req_len = web_build_req2(
-                    j->cur, j->body, j->blen, j->req,
-                    (int)sizeof(j->req));
-            } else {
-                j->req_len = web_build_req(
-                    j->cur, j->req, (int)sizeof(j->req));
-            }
+            /* FETCH-S1: one builder for every script
+               request (byte-identical to req/req2 for
+               the legacy GET / urlencoded-POST shapes) */
+            j->req_len = web_build_req3(
+                j->cur, j->method, j->post, j->hdrs,
+                j->ctype, j->body, j->blen, j->req,
+                (int)sizeof(j->req));
             if (j->req_len < 0) {
                 jsf_fail(j, "why=toobig");
                 return;
@@ -21969,10 +22185,11 @@ static void jsf_run_serial(struct jsf_job *j)
         else
             jsf_marker("done", id, "via=serial");
         if (st < 0)
-            js_net_deliver(id, -1, "", 0);
+            js_net_deliver(id, -1, "", 0, 0, 0);
         else
             js_net_deliver(id, st, g_http_body,
-                           g_http_len);
+                           g_http_len, g_resp_hdrs,
+                           g_resp_hdrs_len);
     }
 }
 #endif /* JSF_S2_SERIAL_BASELINE */
@@ -21993,6 +22210,12 @@ static void jsf_tls_arm(struct jsf_job *j)
     tj->post = j->post;
     tj->req_body = j->post ? j->body : 0;
     tj->req_blen = j->post ? j->blen : 0;
+    /* FETCH-S1: the method/headers/ctype ride along
+       (pointers into the jsf_job, same lifetime as
+       req_body) */
+    tj->method = j->method;
+    tj->hdrs = j->hdrs;
+    tj->ctype = j->ctype;
 }
 
 /* claim a free pool session for a queued https job
@@ -22028,8 +22251,13 @@ static void jsf_https_complete(struct jsf_job *j)
     if (st >= 300 && st < 400 && loc[0] &&
         j->hops < JSF_MAXHOPS &&
         web_resolve(j->cur, loc, nxt) == 0) {
-        if (st == 301 || st == 302 || st == 303)
+        if (st == 301 || st == 302 || st == 303) {
             j->post = 0; /* the browser downgrade rule */
+            web_scopy(j->method, "GET",
+                      (int)sizeof(j->method));
+            j->blen = 0;
+            j->ctype[0] = 0;
+        }
         web_scopy(j->cur, nxt, WEB_URL_MAX);
         j->hops++;
         tls_par_release(ps);
@@ -22079,7 +22307,8 @@ static void jsf_https_complete(struct jsf_job *j)
         tail[n] = 0;
         jsf_free(j);
         jsf_marker("done", id, tail);
-        js_net_deliver(id, st, g_http_body, g_http_len);
+        js_net_deliver(id, st, g_http_body, g_http_len,
+                       g_resp_hdrs, g_resp_hdrs_len);
     }
 }
 
@@ -22116,6 +22345,17 @@ static void jsf_start(struct jsf_job *j,
     j->phase = 0;
     j->post = d->post;
     web_scopy(j->cur, d->url, WEB_URL_MAX);
+    /* FETCH-S1: method / custom headers / body
+       Content-Type ride along (the descriptor borrows
+       the jsrun record's storage, which outlives the
+       job until delivery) */
+    web_scopy(j->method, d->method ? d->method : "GET",
+              (int)sizeof(j->method));
+    if (d->hdrs)
+        web_scopy(j->hdrs, d->hdrs, (int)sizeof(j->hdrs));
+    if (d->ctype)
+        web_scopy(j->ctype, d->ctype,
+                  (int)sizeof(j->ctype));
     j->blen = 0;
     if (d->body && d->blen > 0) {
         for (k = 0; k < d->blen && k < JSF_BODY_MAX - 1;
@@ -22247,6 +22487,31 @@ void js_host_net_reset(void)
                                        via jsf_free */
 #ifdef JSF_S2_SERIAL_BASELINE
     jsf_hold_used = 0;
+#endif
+}
+
+/* FETCH-S1: cancel one in-flight request by id (the
+   AbortSignal drain in jsrun.c). The job is freed -
+   its TC slot / TLS session returns to the pool at
+   once - and NO delivery is made: jsrun settles the
+   record itself with the abort sentinel. Unknown ids
+   are ignored (the request may already have finished
+   and been delivered). */
+void js_host_net_cancel(int id)
+{
+    int i;
+    for (i = 0; i < JSF_MAX; i++) {
+        if (jsf_jobs[i].used && jsf_jobs[i].id == id) {
+            jsf_marker("cancel", id, "why=abort");
+            jsf_free(&jsf_jobs[i]);
+            return;
+        }
+    }
+#ifdef JSF_S2_SERIAL_BASELINE
+    if (jsf_hold_used && jsf_hold.id == id) {
+        jsf_marker("cancel", id, "why=abort");
+        jsf_hold_used = 0;
+    }
 #endif
 }
 

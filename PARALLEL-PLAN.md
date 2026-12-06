@@ -577,6 +577,31 @@
   动选择不自动探测、TLS 1.2 ChaCha 0xCCA8 未做。细节见
   CHECKPOINT.md MAIL-S2 节。
 
+- **MAIL-S3 附件与 MIME 多段（2026-12-06 收官）**：MAIL-S1/
+  SMTP-S1/MAIL-S2 残余「无附件、无 MIME 多段」销账——收信解析
+  multipart/mixed 与 alternative（嵌套一层）、正文取 text/plain
+  段、无纯文本段时 HTML 降级剥离为纯文本显示（读信页明示）；
+  附件列名/真实大小，base64 与 quoted-printable 双解码，超
+  64 KiB 只计数不保留、读信页标「附件过大」明示不截断。附件落
+  地新 ATT 区（镜像 IMG 纪律：APATT001、4 MiB、单件 ≤64 KiB/
+  8 件/512 KiB、kv "atts" 索引、字节先行索引后提交；仅有 IMG
+  区的盘才切、16 MiB 盘几何不变），文件应用加第 5 类「附件」。
+  写信页可选一已存文件组 multipart/mixed 发送（客机生成
+  boundary 并避撞、无附件时线上字节与单段口径逐字一致）。文
+  本附件末尾换行按主流栈往返口径计入（base64 逐字节精确不受
+  影响）。ui-drive 新 mail3 模式全 PASS：嵌套/alternative/
+  HTML 降级/QP/旧明文零回归/超限六腿正文逐字节、存盘后宿主解
+  析盘面（几何＋CRC 回放＋区域字节）逐字节对拍、发附件信宿主
+  Python email 解出 PNG 逐字节、回环信再解析。途中定罪：QP
+  文本附件差一字节（换行口径，已改明）、saveimg 宿主解析被新
+  几何绊倒（纯驱动修正、客机零改动）。62 模式回归 54 PASS＋
+  8 环境单列（css 族＋table＋flexprobe 真页 err=cert 同族）、
+  零未解释 FAIL；链中 VM 三度换代（工具链三度恢复、根束两度
+  刷新）。mail 1.3 已发布（sha256 f577cc4a…、INDEX 仍 23
+  包）。残余：无 IMAP/单收件人/单账号、嵌套仅一层、每封附件
+  ≤4、ATT 区无删除、头部折行不支持。细节见 CHECKPOINT.md
+  MAIL-S3 节。
+
 - **POWER-S1 电量模型（2026-12-02 收官）**：QEMU virt 无电量计——做
   **软件电量模型**（开发期标准做法、关于页明标「电量：软件模型
   （QEMU 无电量计）」、不冒充硬件读数）：微百分内部量由主循环按

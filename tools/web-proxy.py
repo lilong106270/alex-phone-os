@@ -97,7 +97,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def fetch(url, cookie=None, data=None, ctype=None):
+def fetch(url, cookie=None, data=None, ctype=None,
+          method=None, extra=None):
     """(status, headers dict, body bytes) for one http or
     https URL. Redirects are returned, not followed. The
     fetch goes through urllib so it honours the sandbox's
@@ -112,7 +113,14 @@ def fetch(url, cookie=None, data=None, ctype=None):
     hdrs["set-cookie"] as a list, relayed to the guest by
     do_GET. The proxy itself keeps no cookie state (the
     opener is built without a cookie processor on
-    purpose)."""
+    purpose).
+
+    FETCH-S1: a script request may carry any method and
+    custom headers (the guest's Headers table); method
+    and extra headers are forwarded as given (urllib
+    would otherwise pin the request to GET/POST and
+    drop the headers, and the guest's fetch/XHR legs
+    would test nothing)."""
     u = urllib.parse.urlsplit(url)
     if u.scheme not in ("http", "https") or not u.hostname:
         raise ValueError("only http(s):// URLs")
@@ -128,8 +136,12 @@ def fetch(url, cookie=None, data=None, ctype=None):
     # data is given)
     if data is not None and ctype:
         hdrs_out["Content-Type"] = ctype
+    if extra:
+        for k, v in extra.items():
+            hdrs_out[k] = v
     req = urllib.request.Request(url, data=data,
-                                 headers=hdrs_out)
+                                 headers=hdrs_out,
+                                 method=method)
     # JPEG-S1-era fix (found by the nettiles regression,
     # not by any guest change): this egress route drops
     # tile fetches two ways - mid-body cuts (a single
@@ -281,23 +293,55 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def do_GET(self):
+    # FETCH-S1: headers the guest set itself (its
+    # Headers table) ride upstream; hop-by-hop and
+    # proxy-owned headers do not
+    _SKIP_FWD = {"host", "connection", "content-length",
+                 "cookie", "content-type", "user-agent",
+                 "accept", "accept-encoding"}
+
+    def _extra_headers(self):
+        out = {}
+        for k, v in self.headers.items():
+            if k.lower() in self._SKIP_FWD:
+                continue
+            out[k] = v
+        return out
+
+    def _handle(self, method):
+        """One guest request of any method: absolute-URL
+        form, the body (when a Content-Length came with
+        it) forwarded byte-for-byte, the guest's own
+        headers forwarded, the response relayed like a
+        GET's so the guest's cookie jar and redirect
+        walk see every leg whole."""
         url = self.path
         if not (url.startswith("http://") or
                 url.startswith("https://")):
-            logline(f"WEB {url} REJECT not-absolute-http")
+            logline(f"WEB {method} {url} REJECT "
+                    "not-absolute-http")
             self.send_error(400,
                             "absolute http(s):// URL required")
             return
+        n = int(self.headers.get("Content-Length") or 0)
+        data = self.rfile.read(n) if n > 0 else None
         try:
             status, hdrs, body = fetch(
-                url, cookie=self.headers.get("Cookie"))
+                url, cookie=self.headers.get("Cookie"),
+                data=data,
+                ctype=self.headers.get("Content-Type"),
+                method=method,
+                extra=self._extra_headers())
         except Exception as exc:
-            logline(f"WEB {url} ERROR {exc}")
+            logline(f"WEB {method} {url} ERROR {exc}")
             self.send_error(502, "upstream fetch failed")
             return
-        logline(f"WEB {url} status={status} bytes={len(body)}")
+        logline(f"WEB {method} {url} status={status} "
+                f"bytes={len(body)}")
         self._relay(status, hdrs, body)
+
+    def do_GET(self):
+        self._handle("GET")
 
     def _relay(self, status, hdrs, body):
         self.send_response(status)
@@ -308,6 +352,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", hdrs["location"])
         for sc in hdrs.get("set-cookie", []):
             self.send_header("Set-Cookie", sc)
+        # FETCH-S1: script-readable response headers
+        # reach the guest (Response.headers / XHR
+        # getResponseHeader read the block the guest's
+        # split hands over): X-* plus a small allowlist
+        for k, v in hdrs.items():
+            if k.startswith("x-") or k in (
+                    "etag", "cache-control", "expires",
+                    "last-modified", "www-authenticate"):
+                self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -319,27 +372,23 @@ class Handler(BaseHTTPRequestHandler):
         Location) is relayed exactly like a GET's, so the
         guest's own cookie jar and redirect walk see the
         login leg whole."""
-        url = self.path
-        if not (url.startswith("http://") or
-                url.startswith("https://")):
-            logline(f"WEB POST {url} REJECT not-absolute-http")
-            self.send_error(400,
-                            "absolute http(s):// URL required")
-            return
-        n = int(self.headers.get("Content-Length") or 0)
-        data = self.rfile.read(n) if n > 0 else b""
-        try:
-            status, hdrs, body = fetch(
-                url, cookie=self.headers.get("Cookie"),
-                data=data,
-                ctype=self.headers.get("Content-Type"))
-        except Exception as exc:
-            logline(f"WEB POST {url} ERROR {exc}")
-            self.send_error(502, "upstream fetch failed")
-            return
-        logline(f"WEB POST {url} status={status} "
-                f"bytes={len(body)}")
-        self._relay(status, hdrs, body)
+        self._handle("POST")
+
+    # FETCH-S1: the remaining methods a script may use
+    def do_PUT(self):
+        self._handle("PUT")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+    def do_PATCH(self):
+        self._handle("PATCH")
+
+    def do_HEAD(self):
+        self._handle("HEAD")
+
+    def do_OPTIONS(self):
+        self._handle("OPTIONS")
 
     def do_CONNECT(self):
         """TLS-S1: raw byte tunnel. The proxy connects to

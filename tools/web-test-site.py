@@ -1143,6 +1143,90 @@ API_JSON = '{"name":"alex","city":"无锡","temp":31,"unit":"C"}'
 SLOW_JSON = '{"slow":"已到"}'
 HELLO_TXT = "hello from xhr"
 
+# FETCH-S1 fixture page: Headers (instance / array /
+# object init, append-merge, forEach), a custom-method
+# fetch with a Headers instance and a string body, a
+# FormData fetch, an XHR with setRequestHeader, response
+# header reads on both fetch and XHR, and an
+# AbortController leg against /veryslow.json (6 s
+# server delay, aborted at ~400 ms) followed by a
+# normal fetch that must still complete. All markers
+# are single-line console logs; the echo text comes
+# from /hdecho with newlines folded to '|'.
+JSFETCH = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Fetch API Test</title>
+</head>
+<body>
+<h1>Fetch API</h1>
+<p id="a">wait a</p>
+<p id="b">wait b</p>
+<p id="c">wait c</p>
+<p id="d">wait d</p>
+<script>
+var h = new Headers();
+h.append("X-One", "alpha");
+h.append("X-One", "beta");
+h.set("X-Two", "two");
+console.log("hdr get=" + h.get("x-one") + " has=" + h.has("X-TWO") + " miss=" + h.get("nope"));
+var ks = [];
+h.forEach(function (v, k) { ks.push(k + "=" + v); });
+console.log("hdr fe=" + ks.join(","));
+var h2 = new Headers([["X-Arr", "arrval"]]);
+var h3 = new Headers({"X-Obj": "objval"});
+console.log("hdr arr=" + h2.get("x-arr") + " obj=" + h3.get("x-obj"));
+fetch("hdecho", {method: "PUT", headers: h, body: "put-body-1"}).then(function (r) {
+    console.log("f1 status=" + r.status + " rhdr=" + r.headers.get("x-reply") + " ct=" + r.headers.get("Content-Type"));
+    return r.text();
+}).then(function (t) {
+    document.getElementById("a").textContent = t;
+    console.log("f1 " + t.replace(/\\n/g, "|"));
+});
+var fd = new FormData();
+fd.append("a", "1");
+fd.append("b", "2");
+fd.append("b", "3");
+console.log("fd get=" + fd.get("b") + " all=" + fd.getAll("b").join(",") + " has=" + fd.has("a") + " miss=" + fd.get("zz"));
+fetch("hdecho", {method: "POST", headers: {"X-Obj": "objval"}, body: fd}).then(function (r) {
+    return r.text();
+}).then(function (t) {
+    document.getElementById("b").textContent = t;
+    console.log("f2 " + t.replace(/\\n/g, "|"));
+});
+var x = new XMLHttpRequest();
+x.open("POST", "hdecho");
+x.setRequestHeader("X-Xhr", "yes");
+x.setRequestHeader("X-Xhr", "more");
+x.onload = function () {
+    console.log("xhr rhdr=" + x.getResponseHeader("X-Reply") + " all=" + (x.getAllResponseHeaders().indexOf("hello-hdr") >= 0));
+    document.getElementById("c").textContent = x.responseText;
+    console.log("xhr " + x.responseText.replace(/\\n/g, "|"));
+};
+x.send("xb=1");
+var ctl = new AbortController();
+var t0 = Date.now();
+fetch("veryslow.json", {signal: ctl.signal}).then(function (r) {
+    console.log("abort unexpected resolve");
+}).catch(function (e) {
+    console.log("abort caught name=" + e.name + " fast=" + (Date.now() - t0 < 4000));
+    document.getElementById("d").textContent = "aborted";
+});
+setTimeout(function () {
+    ctl.abort();
+    console.log("abort signaled aborted=" + ctl.signal.aborted);
+}, 400);
+setTimeout(function () {
+    fetch("api.json").then(function (r) { return r.json(); }).then(function (d) {
+        console.log("after abort fetch=" + d.name);
+    });
+}, 1200);
+</script>
+</body>
+</html>
+"""
+
 
 def _big_png():
     """SAVEIMG-S1 oversize fixture: 280x200 RGB filled with
@@ -1962,6 +2046,7 @@ ROUTES = {
     "/js4.html": (200, JS4),
     "/jsnet.html": (200, JSNET),
     "/jsmix.html": (200, JSMIX),
+    "/jsfetch.html": (200, JSFETCH),
     "/ws.html": (200, WS),
     "/wss.html": (200, WSS),
     "/css2a.html": (200, CSS2A),
@@ -2055,6 +2140,88 @@ class Handler(BaseHTTPRequestHandler):
                 f"body={body}\n")
         with open(LOGPATH, "a") as fh:
             fh.write(line)
+
+    def _hdecho(self):
+        """FETCH-S1: echo the request back as plain text
+        so the guest can byte-compare what the server
+        actually received: method line, the X-* headers
+        (lowercased names, sorted), then either the raw
+        body or - for multipart/form-data - the parsed
+        fields in document order. The raw request is
+        also written to the site log (the wire evidence
+        the drive checks). The response carries an
+        X-Reply header for the response-header legs."""
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n > 0 else b""
+        ctype = self.headers.get("Content-Type") or ""
+        lines = [f"method={self.command}"]
+        xs = []
+        for k, v in self.headers.items():
+            if k.lower().startswith("x-"):
+                xs.append((k.lower(), v))
+        for k, v in sorted(xs):
+            lines.append(f"{k}={v}")
+        if ctype.startswith("multipart/form-data"):
+            lines.append("ct=multipart/form-data")
+            bnd = ctype.split("boundary=", 1)[1].strip()
+            delim = ("--" + bnd).encode()
+            for part in raw.split(delim):
+                if part in (b"", b"--\r\n", b"--"):
+                    continue
+                if part.startswith(b"\r\n"):
+                    part = part[2:]
+                if part.endswith(b"\r\n"):
+                    part = part[:-2]
+                head, _, val = part.partition(b"\r\n\r\n")
+                name = ""
+                for hl in head.decode("utf-8",
+                                      "replace").split("\r\n"):
+                    if 'name="' in hl:
+                        name = hl.split('name="', 1)[1]
+                        name = name.split('"', 1)[0]
+                lines.append(
+                    f"field {name}="
+                    f"{val.decode('utf-8', 'replace')}")
+        else:
+            if ctype:
+                lines.append(f"ct={ctype}")
+            lines.append(
+                f"body={raw.decode('utf-8', 'replace')}")
+        text = "\n".join(lines) + "\n"
+        logline = (
+            time.strftime("%Y-%m-%dT%H:%M:%S ") +
+            f"WEBTEST HDECHO {self.command} {self.path} "
+            f"ct={ctype} body={raw!r}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(logline)
+        out = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("X-Reply", "hello-hdr")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def do_PUT(self):
+        if self.path.split("?")[0] == "/hdecho":
+            self._hdecho()
+            return
+        self._log(404)
+        self.send_error(404)
+
+    def do_DELETE(self):
+        if self.path.split("?")[0] == "/hdecho":
+            self._hdecho()
+            return
+        self._log(404)
+        self.send_error(404)
+
+    def do_PATCH(self):
+        if self.path.split("?")[0] == "/hdecho":
+            self._hdecho()
+            return
+        self._log(404)
+        self.send_error(404)
 
     def _send_page(self, body, set_cookies=()):
         raw = body.encode("utf-8")
@@ -2166,6 +2333,23 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path == "/hdecho":
+            self._hdecho()
+            return
+        if path == "/veryslow.json":
+            # FETCH-S1 abort leg: 6 s is far beyond the
+            # drive's abort deadline, so the catch marker
+            # can only appear if abort() really cancelled
+            time.sleep(6)
+            self._log(200)
+            raw = b'{"slow":"late"}'
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path == "/slow.json":
             # JS-S3 coexistence leg: the 2.5 s delay keeps
             # the fetch in flight long enough for the
@@ -2266,6 +2450,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
+        if path == "/hdecho":
+            self._hdecho()
+            return
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n > 0 else b""
         body = raw.decode("utf-8", "replace")

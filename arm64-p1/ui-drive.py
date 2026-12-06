@@ -16390,6 +16390,274 @@ def main_jsnet():
     return rc
 
 
+def main_jsfetch():
+    """FETCH-S1: Headers / FormData / AbortController.
+    One controlled page (jsfetch.html) whose load-time
+    script exercises the completed fetch surface against
+    the test site's /hdecho echo endpoint:
+    - Headers unit legs: append merges ("alpha, beta"),
+      get is case-insensitive, has/miss, forEach order,
+      array and object init forms;
+    - leg f1: fetch PUT with a Headers instance and a
+      string body - the echo proves method, merged
+      header and body arrived byte-exact; the response
+      legs read r.headers.get (x-reply / Content-Type);
+    - leg f2: fetch POST with object-init headers and
+      a FormData body - the echo proves the multipart
+      fields in order (a=1, b=2, b=3) and FormData's
+      own get/getAll/has markers;
+    - leg xhr: XHR POST with setRequestHeader called
+      twice (combined "yes, more") - echo byte-exact,
+      getResponseHeader and getAllResponseHeaders read
+      the reply block;
+    - leg abort: fetch /veryslow.json (6 s server
+      delay) with an AbortController signal, abort() at
+      ~400 ms - the promise must reject with AbortError
+      well inside the server delay (the drive enforces
+      a 5 s deadline from the engine start marker), the
+      engine's cancel marker must appear, and a normal
+      fetch issued afterwards must still complete.
+    Evidence: logs/parallel-jsfetch-serial.log,
+    logs/parallel-jsfetch-{proxy,site}.log,
+    results/parallel-jsfetch-page.png.
+    """
+    tag = "parallel-jsfetch"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def open_url(url):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        return off
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser open")
+
+        off = open_url("127.0.0.1:8130/jsfetch.html")
+        if not wait_marker(off, "UI JS log hdr get=", 120):
+            raise RuntimeError("page script never ran "
+                               "(no Headers marker)")
+        chunk = log_from(off)
+        m = _web_markers(chunk)
+        if m.get("status") != 200:
+            raise RuntimeError(f"jsfetch status "
+                               f"{m.get('status')}")
+        steps.append("jsfetch.html loaded; Headers unit "
+                     "legs running")
+
+        # ---------- Headers unit legs ----------
+        for want in (
+                "UI JS log hdr get=alpha, beta has=true "
+                "miss=null",
+                "UI JS log hdr fe=X-One=alpha, beta,"
+                "X-Two=two",
+                "UI JS log hdr arr=arrval obj=objval"):
+            if not wait_marker(off, want, 60):
+                raise RuntimeError(f"headers leg missing: "
+                                   f"{want}")
+        steps.append("Headers: append merge, "
+                     "case-insensitive get, has/miss, "
+                     "forEach order, array/object init")
+
+        # ---------- leg f1: PUT + Headers + resp hdrs --
+        if not wait_marker(
+                off, "UI JS log f1 status=200 "
+                     "rhdr=hello-hdr ct=text/plain", 60):
+            raise RuntimeError("f1: status/response-header "
+                               "marker missing")
+        if not wait_marker(
+                off,
+                "UI JS log f1 method=PUT|"
+                "x-one=alpha, beta|x-two=two|"
+                "ct=application/x-www-form-urlencoded|"
+                "body=put-body-1|", 60):
+            raise RuntimeError("f1: echo marker missing "
+                               "or not byte-exact")
+        steps.append("f1: PUT with Headers instance and "
+                     "string body echoed byte-exact; "
+                     "Response.headers read back")
+
+        # ---------- leg f2: FormData ----------
+        if not wait_marker(
+                off, "UI JS log fd get=2 all=2,3 "
+                     "has=true miss=null", 60):
+            raise RuntimeError("f2: FormData unit marker "
+                               "missing")
+        if not wait_marker(
+                off,
+                "UI JS log f2 method=POST|x-obj=objval|"
+                "ct=multipart/form-data|field a=1|"
+                "field b=2|field b=3|", 60):
+            raise RuntimeError("f2: multipart echo "
+                               "marker missing")
+        steps.append("f2: FormData encoded as "
+                     "multipart/form-data, fields in "
+                     "order server-side")
+
+        # ---------- leg xhr ----------
+        if not wait_marker(
+                off, "UI JS log xhr rhdr=hello-hdr "
+                     "all=true", 60):
+            raise RuntimeError("xhr: response-header "
+                               "marker missing")
+        if not wait_marker(
+                off,
+                "UI JS log xhr method=POST|"
+                "x-xhr=yes, more|"
+                "ct=application/x-www-form-urlencoded|"
+                "body=xb=1|", 60):
+            raise RuntimeError("xhr: echo marker missing "
+                               "or not byte-exact")
+        steps.append("xhr: setRequestHeader combined "
+                     "value echoed byte-exact; "
+                     "getResponseHeader/"
+                     "getAllResponseHeaders read back")
+
+        # ---------- leg abort ----------
+        if not wait_marker(off, "UI JSF start id=", 60):
+            raise RuntimeError("abort: engine never "
+                               "started a request")
+        if not wait_marker(
+                off, "UI JS log abort signaled "
+                     "aborted=true", 60):
+            raise RuntimeError("abort: signal never "
+                               "fired")
+        # the catch must land well inside the 6 s
+        # server delay: 5 s from now is the hard line
+        if not wait_marker(
+                off, "UI JS log abort caught "
+                     "name=AbortError fast=true", 5):
+            raise RuntimeError("abort: rejection did "
+                               "not arrive inside 5 s "
+                               "(not really cancelled)")
+        if "UI JS log abort unexpected resolve" in \
+                log_from(off):
+            raise RuntimeError("abort: slow fetch "
+                               "resolved instead of "
+                               "rejecting")
+        if not wait_marker(off, "UI JSF cancel id=", 30):
+            raise RuntimeError("abort: engine cancel "
+                               "marker missing")
+        steps.append("abort: in-flight fetch rejected "
+                     "with AbortError inside the delay; "
+                     "engine job cancelled")
+        if not wait_marker(
+                off, "UI JS log after abort fetch=alex",
+                60):
+            raise RuntimeError("abort: follow-up fetch "
+                               "never completed")
+        steps.append("abort: a later fetch completed "
+                     "normally (slot really freed)")
+
+        # ---------- site log wire evidence ----------
+        with open(sitelog, encoding="utf-8",
+                  errors="replace") as fh:
+            site_txt = fh.read()
+        for w in ("WEBTEST HDECHO PUT /hdecho",
+                  "body=b'put-body-1'",
+                  'name="a"',
+                  'name="b"'):
+            if w not in site_txt:
+                raise RuntimeError(f"site log lacks: {w}")
+        steps.append("site log: PUT body and multipart "
+                     "fields on the wire")
+
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-page.ppm")
+        ppm_to_png(f"/tmp/{tag}-page.ppm",
+                   os.path.join(RESULTS,
+                                "parallel-jsfetch-page.png"))
+        steps.append("fetch page screenshot saved")
+
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    print("UI DRIVE JSFETCH " +
+          ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 def main_jspar():
     """JSF-S2: script https concurrency. Controlled pages
     whose SCRIPTS (not the loader) issue the https
@@ -17274,6 +17542,12 @@ def main_saveimg():
         log_secs = u32(data, 12)
         used = u64(data, 16)
         img_sec0 = log_secs + 1
+        # MAIL-S3: on disks large enough for one, the ATT
+        # region (APATT001, 8192 sectors) sits between the
+        # log and the IMG region; skip over it
+        if data[img_sec0 * 512: img_sec0 * 512 + 8] == \
+                b"APATT001":
+            img_sec0 += 8192
         if img_sec0 != 98304:
             raise RuntimeError(f"img_sec0 {img_sec0} != "
                                "98304")
@@ -21189,6 +21463,8 @@ if __name__ == "__main__":
         sys.exit(main_js4())
     if len(sys.argv) > 1 and sys.argv[1] == "jsnet":
         sys.exit(main_jsnet())
+    if len(sys.argv) > 1 and sys.argv[1] == "jsfetch":
+        sys.exit(main_jsfetch())
     if len(sys.argv) > 1 and sys.argv[1] == "jspar":
         sys.exit(main_jspar())
     if len(sys.argv) > 1 and sys.argv[1] == "ws":
