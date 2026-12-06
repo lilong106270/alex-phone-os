@@ -6699,6 +6699,340 @@ def main_http1():
     return rc
 
 
+def main_imp():
+    """IMPORT-S1: CSS @import following. Fixtures on the
+    web test site (http legs) and the TLS fixture (https
+    leg):
+      1. imp1: a <link> sheet whose leading @import pulls
+         in imp1b.css - the imported sheet's .imark
+         background lands, and on the shared .iown
+         selector the importer's own rule wins (imported
+         rules sit earlier in the cascade).
+      2. imp2: a <style> @import (string form) into a
+         subdirectory, chaining a second level by bare
+         filename (per-sheet base resolution); the nearer
+         sheet wins the shared .a2 selector.
+      3. imp3: an import cycle (a <-> b) - the page must
+         finish loading and both sheets' own rules land;
+         the cyclic re-entry is skipped, never recursed.
+      4. imp4: an @import after a rule is invalid - it is
+         counted but never requested (the site log proves
+         no fetch) and its red never lands.
+      5. imp5: media-carrying @imports - print registers
+         status=skip and is never fetched/applied; screen
+         with a true feature condition applies.
+      6. timp (https): a <link> sheet @imports a second
+         https sheet over the TLS-S4 engine; same cascade
+         assertions as leg 1.
+    Evidence: logs/parallel-imp-serial.log,
+    logs/parallel-imp-{proxy,site,fixture}.log,
+    results/parallel-imp-*.png.
+    """
+    import re as _re
+    tag = "parallel-imp"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    fixlog = os.path.join(ROOT, "logs", f"{tag}-fixture.log")
+    for p in (proxylog, sitelog, fixlog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    procs = []
+    procs.append(subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-proxy.py"),
+         proxylog, "8126"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    procs.append(subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-test-site.py"),
+         sitelog, "8130"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    procs.append(subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "tls-par-server.py"),
+         fixlog, "8450", "srv-rsa", "12"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    qemu = None
+    qmp = None
+    rc = 1
+    steps = []
+
+    def serial_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def ensure_unlocked():
+        locks = log_count("UI LOCK", log)
+        unlocks = log_count("UI UNLOCK", log)
+        if locks > unlocks:
+            qmp.drag(540, 2360, 540, 1650)
+            if not wait_serial_count("UI UNLOCK", unlocks + 1,
+                                     30, log):
+                raise RuntimeError("could not unlock")
+            time.sleep(0.4)
+            open_home_app(qmp, log, "browser")
+            time.sleep(0.4)
+
+    def type_url(url):
+        off = _log_size(log)
+        for _attempt in (1, 2):
+            ensure_unlocked()
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log)
+            type_rich(qmp, url)
+            qmp.key("ret")
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if "UI WEB open url=" in serial_from(off):
+                    return off
+                time.sleep(0.3)
+        return off
+
+    def wait_chunk(off, timeout=90):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            chunk = serial_from(off)
+            if "UI WEB textend" in chunk:
+                return chunk
+            time.sleep(0.2)
+        raise RuntimeError("page never finished loading "
+                           "(textend missing)")
+
+    def count_color(ppm, rgb):
+        from PIL import Image
+        img = Image.open(ppm).convert("RGB")
+        n = 0
+        for cnt, col in img.getcolors(1 << 24) or []:
+            if col == rgb:
+                n += cnt
+        return n
+
+    def shot(name):
+        ppm = f"/tmp/{name}.ppm"
+        time.sleep(0.8)  # let the post-load redraw settle
+        qmp.screendump(ppm)
+        time.sleep(0.3)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def expect_marker(chunk, pattern, what):
+        if not _re.search(pattern, chunk):
+            raise RuntimeError(f"{what} marker wrong: "
+                               + chunk[-1500:])
+        steps.append(what)
+
+    def expect_colors(ppm, checks, leg):
+        for rgb, op, want, what in checks:
+            n = count_color(ppm, rgb)
+            ok = n >= want if op == ">=" else n == want
+            if not ok:
+                raise RuntimeError(
+                    f"{leg} {what}: colour {rgb} count {n}, "
+                    f"want {op} {want}")
+            steps.append(f"{leg} {what} = {n}")
+
+    try:
+        for port in (8126, 8130, 8450):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"port {port} did "
+                                           "not come up")
+                    time.sleep(0.3)
+        steps.append("web proxy + test site + tls fixture up")
+
+        qemu, qmp = start_qemu(log, net=True, rng=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser start page ok")
+
+        B = r"http://127\.0\.0\.1:8130/"
+
+        # ---------- leg 1: link sheet imports a sheet ----
+        off = type_url("127.0.0.1:8130/imp1.html")
+        chunk = wait_chunk(off)
+        expect_marker(chunk, B + r"imp1\.css status=200 "
+                             r"bytes=\d+ rules=3",
+                      "imp1 importer sheet rules=3")
+        expect_marker(chunk, B + r"imp1b\.css status=200 "
+                             r"bytes=\d+ rules=2",
+                      "imp1 imported sheet rules=2")
+        expect_marker(chunk, r"UI WEB css rules=3 extlink=1 "
+                             r"imports=1",
+                      "imp1 css rules=3 extlink=1 imports=1")
+        if "UI WEB extcss applied=1" not in chunk:
+            raise RuntimeError("imp1 sheets not applied")
+        ppm = shot("parallel-imp-imp1")
+        expect_colors(ppm, [
+            ((0x00, 0xBB, 0x00), ">=", 2000,
+             "imported .imark background landed"),
+            ((0x11, 0x22, 0x11), ">=", 30,
+             "importer .iown colour wins"),
+            ((0xBB, 0x00, 0x00), "==", 0,
+             "imported .iown colour loses"),
+        ], "imp1")
+        steps.append("leg1 link @import PASS")
+
+        # ---------- leg 2: style import, chain of two ----
+        off = type_url("127.0.0.1:8130/imp2.html")
+        chunk = wait_chunk(off)
+        expect_marker(chunk, B + r"imp/imp2a\.css status=200 "
+                             r"bytes=\d+ rules=3",
+                      "imp2 level-1 sheet rules=3")
+        expect_marker(chunk, B + r"imp/imp2b\.css status=200 "
+                             r"bytes=\d+ rules=2",
+                      "imp2 level-2 sheet rules=2")
+        expect_marker(chunk, r"UI WEB css rules=4 extlink=0 "
+                             r"imports=2",
+                      "imp2 css rules=4 extlink=0 imports=2")
+        ppm = shot("parallel-imp-imp2")
+        expect_colors(ppm, [
+            ((0xCC, 0x77, 0x00), ">=", 2000,
+             "level-2 .b2 background landed"),
+            ((0x00, 0x00, 0xCC), ">=", 30,
+             "nearer sheet .a2 colour wins"),
+            ((0xCC, 0x00, 0x00), "==", 0,
+             "level-2 .a2 colour loses"),
+        ], "imp2")
+        steps.append("leg2 chained @import PASS")
+
+        # ---------- leg 3: import cycle ------------------
+        off = type_url("127.0.0.1:8130/imp3.html")
+        chunk = wait_chunk(off)
+        expect_marker(chunk, B + r"imp3a\.css status=200 "
+                             r"bytes=\d+ rules=2",
+                      "imp3 sheet a rules=2")
+        expect_marker(chunk, B + r"imp3b\.css status=200 "
+                             r"bytes=\d+ rules=1",
+                      "imp3 sheet b rules=1")
+        expect_marker(chunk, r"UI WEB css rules=2 extlink=1 "
+                             r"imports=2",
+                      "imp3 css rules=2 extlink=1 imports=2")
+        ppm = shot("parallel-imp-imp3")
+        expect_colors(ppm, [
+            ((0x32, 0x13, 0x21), ">=", 2000,
+             "cycle partner .c3b background landed"),
+            ((0x12, 0x31, 0x23), ">=", 30,
+             "cycle entry .c3 colour landed"),
+        ], "imp3")
+        steps.append("leg3 import cycle PASS (no hang)")
+
+        # ---------- leg 4: late @import ignored ----------
+        off = type_url("127.0.0.1:8130/imp4.html")
+        chunk = wait_chunk(off)
+        expect_marker(chunk, r"UI WEB css rules=1 extlink=0 "
+                             r"imports=1",
+                      "imp4 css rules=1 imports=1 (counted)")
+        if "imp4b" in chunk:
+            raise RuntimeError("imp4 late @import was "
+                               "registered/fetched")
+        steps.append("imp4 no extcss entry for the late "
+                     "@import target")
+        with open(sitelog, "rb") as f:
+            site = f.read().decode("utf-8", "replace")
+        if "imp4b.css" in site:
+            raise RuntimeError("imp4 late @import target "
+                               "was requested from the site")
+        steps.append("imp4 site log: target never requested")
+        ppm = shot("parallel-imp-imp4")
+        expect_colors(ppm, [
+            ((0xFF, 0x00, 0x00), "==", 0,
+             "late-imported red never lands"),
+            ((0x10, 0x10, 0x10), ">=", 30,
+             "the rule before the @import still applies"),
+        ], "imp4")
+        steps.append("leg4 late @import PASS")
+
+        # ---------- leg 5: media-carrying @imports -------
+        off = type_url("127.0.0.1:8130/imp5.html")
+        chunk = wait_chunk(off)
+        expect_marker(chunk, B + r"imp5p\.css status=skip",
+                      "imp5 print import status=skip")
+        expect_marker(chunk, B + r"imp5s\.css status=200 "
+                             r"bytes=\d+ rules=1",
+                      "imp5 screen import rules=1")
+        expect_marker(chunk, r"UI WEB css rules=1 extlink=0 "
+                             r"imports=2",
+                      "imp5 css rules=1 imports=2")
+        with open(sitelog, "rb") as f:
+            site = f.read().decode("utf-8", "replace")
+        if "imp5p.css" in site:
+            raise RuntimeError("imp5 print import was "
+                               "fetched despite status=skip")
+        steps.append("imp5 print import never requested")
+        ppm = shot("parallel-imp-imp5")
+        expect_colors(ppm, [
+            ((0x00, 0xAA, 0x00), ">=", 30,
+             "screen import colour lands"),
+            ((0xFF, 0x00, 0x00), "==", 0,
+             "print import colour absent"),
+        ], "imp5")
+        steps.append("leg5 media @import PASS")
+
+        # ---------- leg 6: https @import -----------------
+        off = type_url("https://127.0.0.1:8450/timp.html")
+        chunk = wait_chunk(off, 120)
+        H = r"https://127\.0\.0\.1:8450/"
+        expect_marker(chunk, H + r"timp\.css status=200 "
+                             r"bytes=\d+ rules=3",
+                      "timp importer sheet rules=3")
+        expect_marker(chunk, H + r"timpb\.css status=200 "
+                             r"bytes=\d+ rules=2",
+                      "timp imported sheet rules=2")
+        expect_marker(chunk, r"UI WEB css rules=3 extlink=1 "
+                             r"imports=1",
+                      "timp css rules=3 extlink=1 imports=1")
+        ppm = shot("parallel-imp-timp")
+        expect_colors(ppm, [
+            ((0x00, 0xBB, 0x00), ">=", 2000,
+             "https imported .tmark background landed"),
+            ((0x0A, 0x1A, 0x0A), ">=", 30,
+             "https importer .town colour wins"),
+            ((0xBB, 0x00, 0x00), "==", 0,
+             "https imported .town colour loses"),
+        ], "timp")
+        steps.append("leg6 https @import PASS")
+
+        qmp.tap(*BACK_C)
+        if not wait_serial("UI BACK state=home", 30, log):
+            raise RuntimeError("back home from browser failed")
+        steps.append("header back -> home ok")
+        rc = 0
+        print("UI DRIVE IMP PASS")
+        for s in steps:
+            print(" -", s)
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+        print("UI DRIVE IMP FAIL")
+        for s in steps:
+            print(" -", s)
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for proc in procs:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return rc
+
+
 def main_tlspar():
     """TLS-S4: concurrent TLS sessions for subresources.
     A threaded python TLS fixture (tools/tls-par-server.py,
@@ -7061,6 +7395,564 @@ def main_tlspar():
     return rc
 
 
+def main_chacha():
+    """TLS-S5: ChaCha20-Poly1305 (TLS 1.3 suite 0x1303).
+
+    Fixture: openssl s_server -WWW (this python build
+    cannot pin TLS 1.3 ciphersuites - no set_ciphersuites,
+    and set_ciphers rejects 1.3 names - so the python
+    fixture cannot force the suite) serving a generated
+    www dir (state/tls-s5/www: cpage.html + two PNGs,
+    cfetch.html + cdata.json) with the TLS-S1 test cert:
+      :8460  -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256
+      :8463/:8464  the same, one per cpage image (an
+             s_server is single-threaded and lingers on
+             a served connection for its next request, so
+             the guest's concurrent image sessions would
+             starve each other on one instance - the
+             TLS-S4 fixture-threading lesson, applied by
+             port instead)
+      :8462  -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256
+             (fallback mirror: AES only on offer; serves
+             the imageless cpage2.html)
+      :8461  tamper relay -> :8460: flips one payload
+             byte in the first server->client
+             application-data record (the encrypted
+             handshake flight) and logs the flip
+    Legs:
+      0. host: an AES-only openssl s_client against
+         :8460 must be refused (the fixture speaks
+         nothing but 0x1303), and a python reference
+         fetch of /cpage.html must negotiate
+         TLS_CHACHA20_POLY1305_SHA256 (it also supplies
+         the host extraction for leg 1).
+      1. guest page + images on :8460: every tls-ok
+         marker shows suite=0x1303 + ver=1.3, the text
+         dump matches the host extraction, both images
+         decode pixel-exact.
+      2. guest fetch on :8460: cfetch.html's script
+         fetches cdata.json; the console marker carries
+         the exact JSON body back.
+      3. tamper leg via :8461: the flipped record must
+         be rejected - no tls-ok, status -2, a tls err
+         marker; the relay log proves the flip.
+      4. fallback on :8462: the guest negotiates
+         0x1301 and the page loads (no ChaCha required
+         of the peer).
+    Evidence: logs/parallel-chacha-serial.log,
+    logs/parallel-chacha-{proxy,srv,srvfb,relay}.log,
+    results/parallel-chacha-{page,fetch}.png.
+    """
+    import re as _re
+    import ssl as _ssl
+    import struct as _struct
+    import threading as _threading
+    import zlib as _zlib
+    tag = "parallel-chacha"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    srvlog = os.path.join(ROOT, "logs", f"{tag}-srv.log")
+    srvfblog = os.path.join(ROOT, "logs", f"{tag}-srvfb.log")
+    relaylog = os.path.join(ROOT, "logs", f"{tag}-relay.log")
+    for p in (proxylog, srvlog, srvfblog, relaylog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    font_cps = _font_codepoints()
+
+    # ---- fixture www dir (regenerated every run) ----
+    wwwdir = os.path.join(ROOT, "state", "tls-s5", "www")
+    os.makedirs(wwwdir, exist_ok=True)
+
+    def chunk(typ, data):
+        return (_struct.pack(">I", len(data)) + typ + data +
+                _struct.pack(
+                    ">I", _zlib.crc32(typ + data) & 0xFFFFFFFF))
+
+    def par_png(i):
+        tl = (255, 32 * i, 0)
+        tr = (0, 255, 32 * i)
+        bl = (32 * i, 0, 255)
+        br = (200, 200, 200)
+        raw = bytearray()
+        for y in range(80):
+            raw.append(0)
+            for x in range(120):
+                if y < 40:
+                    px = tl if x < 60 else tr
+                else:
+                    px = bl if x < 60 else br
+                raw += bytes(px)
+        png = bytearray(b"\x89PNG\r\n\x1a\n")
+        png += chunk(b"IHDR", _struct.pack(">IIBBBBB", 120,
+                                           80, 8, 2, 0, 0, 0))
+        png += chunk(b"IDAT", _zlib.compress(bytes(raw)))
+        png += chunk(b"IEND", b"")
+        return bytes(png)
+
+    with open(os.path.join(wwwdir, "cpage.html"), "w") as f:
+        f.write("""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ChaCha Page</title>
+</head>
+<body>
+<h1>ChaCha20-Poly1305 page</h1>
+<p>Served only with suite 0x1303.</p>
+<img src="https://127.0.0.1:8463/cpng0.png" alt="c0">
+<img src="https://127.0.0.1:8464/cpng1.png" alt="c1">
+<p>Images over chacha too.</p>
+</body>
+</html>
+""")
+    with open(os.path.join(wwwdir, "cpage2.html"), "w") as f:
+        f.write("""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ChaCha Fallback Page</title>
+</head>
+<body>
+<h1>Fallback page</h1>
+<p>This server only offers AES-128-GCM.</p>
+<p>The guest must fall back to 0x1301.</p>
+</body>
+</html>
+""")
+    for i in (0, 1):
+        with open(os.path.join(wwwdir, f"cpng{i}.png"),
+                  "wb") as f:
+            f.write(par_png(i))
+    with open(os.path.join(wwwdir, "cfetch.html"), "w") as f:
+        f.write("""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ChaCha Fetch</title>
+</head>
+<body>
+<h1>Fetch over chacha</h1>
+<p id="r">waiting</p>
+<script>
+fetch("cdata.json").then(function (r) { return r.text(); }).then(function (t) {
+    document.getElementById("r").textContent = "FETCH:" + t;
+    console.log("cfetch got " + t);
+});
+</script>
+</body>
+</html>
+""")
+    with open(os.path.join(wwwdir, "cdata.json"), "w") as f:
+        f.write('{"suite":"chacha","n":1303}')
+
+    tlsdir = os.path.join(ROOT, "state", "tls-s1")
+    cert = os.path.join(tlsdir, "srv-rsa.crt")
+    key = os.path.join(tlsdir, "srv-rsa.key")
+    procs = []
+    procs.append(subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-proxy.py"),
+         proxylog, "8126"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    srvimg0log = os.path.join(ROOT, "logs",
+                              f"{tag}-srvimg0.log")
+    srvimg1log = os.path.join(ROOT, "logs",
+                              f"{tag}-srvimg1.log")
+    for lg, port, suites in (
+            (srvlog, 8460, "TLS_CHACHA20_POLY1305_SHA256"),
+            (srvimg0log, 8463,
+             "TLS_CHACHA20_POLY1305_SHA256"),
+            (srvimg1log, 8464,
+             "TLS_CHACHA20_POLY1305_SHA256"),
+            (srvfblog, 8462, "TLS_AES_128_GCM_SHA256")):
+        fh = open(lg, "wb")
+        procs.append(subprocess.Popen(
+            ["openssl", "s_server", "-accept", str(port),
+             "-cert", cert, "-key", key, "-WWW", "-tls1_3",
+             "-ciphersuites", suites, "-naccept", "50"],
+            cwd=wwwdir, stdout=fh, stderr=subprocess.STDOUT))
+
+    # ---- tamper relay :8461 -> :8460 ----
+    relay_stop = []
+
+    def relay_log(line):
+        with open(relaylog, "a") as fh:
+            fh.write(line + "\n")
+
+    def pump_c2s(src, dst):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def pump_s2c(src, dst):
+        buf = bytearray()
+        flipped = [False]
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                buf += data
+                out = bytearray()
+                while len(buf) >= 5:
+                    rlen = (buf[3] << 8) | buf[4]
+                    if len(buf) < 5 + rlen:
+                        break
+                    rec = bytes(buf[:5 + rlen])
+                    del buf[:5 + rlen]
+                    if rec[0] == 23 and not flipped[0] and \
+                            rlen > 0:
+                        rec = rec[:5] + \
+                            bytes([rec[5] ^ 0x01]) + rec[6:]
+                        flipped[0] = True
+                        relay_log(
+                            "flipped payload byte 0 of "
+                            "first type-23 server record "
+                            f"(len {rlen})")
+                    out += rec
+                if out:
+                    dst.sendall(bytes(out))
+            if buf:
+                dst.sendall(bytes(buf))
+        except OSError:
+            pass
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def relay_main():
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET,
+                       socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 8461))
+        srv.listen(8)
+        srv.settimeout(0.5)
+        relay_log("tamper relay up :8461 -> :8460")
+        while not relay_stop:
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                up = socket.create_connection(
+                    ("127.0.0.1", 8460), timeout=10)
+            except OSError:
+                conn.close()
+                continue
+            _threading.Thread(target=pump_c2s,
+                              args=(conn, up),
+                              daemon=True).start()
+            _threading.Thread(target=pump_s2c,
+                              args=(up, conn),
+                              daemon=True).start()
+        srv.close()
+
+    relay_thread = _threading.Thread(target=relay_main,
+                                     daemon=True)
+    relay_thread.start()
+
+    qemu = None
+    qmp = None
+    rc = 1
+
+    def serial_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def ensure_unlocked():
+        locks = log_count("UI LOCK", log)
+        unlocks = log_count("UI UNLOCK", log)
+        if locks > unlocks:
+            qmp.drag(540, 2360, 540, 1650)
+            if not wait_serial_count("UI UNLOCK", unlocks + 1,
+                                     30, log):
+                raise RuntimeError("could not unlock")
+            time.sleep(0.4)
+            open_home_app(qmp, log, "browser")
+            time.sleep(0.4)
+
+    def type_url(url):
+        off = _log_size(log)
+        for _attempt in (1, 2):
+            ensure_unlocked()
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log)
+            type_rich(qmp, url)
+            qmp.key("ret")
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if "UI WEB open url=" in serial_from(off):
+                    return off
+                time.sleep(0.3)
+        return off
+
+    try:
+        for port in (8126, 8460, 8461, 8462, 8463, 8464):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port), timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"port {port} did "
+                                           "not come up")
+                    time.sleep(0.3)
+        steps = ["web proxy + chacha-only s_server :8460 + "
+                 "AES-only s_server :8462 + tamper relay "
+                 ":8461 up"]
+
+        # leg 0 (host): an AES-only client must be refused
+        # by the chacha-only server
+        neg = subprocess.run(
+            ["openssl", "s_client", "-connect",
+             "127.0.0.1:8460", "-tls1_3", "-ciphersuites",
+             "TLS_AES_128_GCM_SHA256", "-brief"],
+            input=b"", capture_output=True, timeout=20)
+        negout = (neg.stdout + neg.stderr).decode(
+            "utf-8", "replace")
+        if "Protocol version: TLSv1.3" in negout and \
+                "Ciphersuite: TLS_AES_128_GCM_SHA256" in \
+                negout:
+            raise RuntimeError("AES-only s_client got "
+                               "through the chacha-only "
+                               "server - fixture not pinned")
+        steps.append("host: AES-only s_client refused by "
+                     "the :8460 fixture (it speaks only "
+                     "0x1303)")
+
+        # host reference fetch (also proves the negotiated
+        # suite from the client side)
+        def fetch_https(port, path):
+            ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = _ssl.CERT_NONE
+            with ctx.wrap_socket(socket.create_connection(
+                    ("127.0.0.1", port), timeout=10)) as s:
+                cipher = s.cipher()[0]
+                s.sendall(f"GET {path} HTTP/1.0\r\n"
+                          "Host: x\r\n\r\n".encode())
+                data = b""
+                while True:
+                    ch2 = s.recv(65536)
+                    if not ch2:
+                        break
+                    data += ch2
+            return cipher, data.split(b"\r\n\r\n", 1)[1] \
+                .decode("utf-8")
+
+        cipher, page = fetch_https(8460, "/cpage.html")
+        if cipher != "TLS_CHACHA20_POLY1305_SHA256":
+            raise RuntimeError(f"host fetch negotiated "
+                               f"{cipher}, not chacha")
+        url1 = "https://127.0.0.1:8460/cpage.html"
+        img_dims = {
+            "https://127.0.0.1:8463/cpng0.png": (120, 80),
+            "https://127.0.0.1:8464/cpng1.png": (120, 80),
+        }
+        ex = _Extractor(url1, img_dims=img_dims).feed(page)
+        steps.append("host: python fetch of /cpage.html "
+                     "negotiated "
+                     "TLS_CHACHA20_POLY1305_SHA256; "
+                     "extraction ok")
+
+        qemu, qmp = start_qemu(log, net=True, rng=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached "
+                               "UI READY")
+        boot = serial_from(0)
+        if "UI TLS selftest pass=10 fail=0" not in boot:
+            raise RuntimeError("TLS boot selftest marker "
+                               "missing/failing (want the "
+                               "10th, ChaCha, check)")
+        steps.append("boot: TLS selftest 10/10 (ChaCha "
+                     "A.5 vector included)")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+
+        # leg 1: page + images, everything 0x1303
+        off = type_url(url1)
+        m = _wait_web_load(log, off, 180)
+        seg = serial_from(off)
+        if m.get("status") != 200:
+            raise RuntimeError(f"chacha page status "
+                               f"{m.get('status')}")
+        nok = seg.count("UI WEB tls ok ")
+        nch = seg.count("suite=0x0000000000001303")
+        if nok == 0 or nch != nok:
+            raise RuntimeError(f"chacha leg: tls ok x{nok},"
+                               f" suite 0x1303 x{nch} - "
+                               "not every session chacha")
+        if "ver=1.3" not in seg:
+            raise RuntimeError("chacha leg lacks ver=1.3")
+        if m.get("title") != ex.title:
+            raise RuntimeError(f"chacha title "
+                               f"{m.get('title')!r}")
+        if m["paras"] != ex.substituted_paras(font_cps):
+            raise RuntimeError("chacha paragraphs differ")
+        if m.get("imgs_n") != 2 or m.get("imgs_ok") != 2:
+            raise RuntimeError(f"chacha imgs "
+                               f"{m.get('imgs_n')}/"
+                               f"{m.get('imgs_ok')}, want 2/2")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-page.ppm")
+        pics = [l for l in ex.lines() if l.get("pic")]
+        if len(pics) != 2:
+            raise RuntimeError("extractor pic lines != 2")
+        for i, pic in enumerate(pics):
+            top = pic["top"]
+            samples = [
+                (36 + 30, top + 20, (255, 32 * i, 0), "TL"),
+                (36 + 90, top + 20, (0, 255, 32 * i), "TR"),
+                (36 + 30, top + 60, (32 * i, 0, 255), "BL"),
+                (36 + 90, top + 60, (200, 200, 200), "BR"),
+            ]
+            for sx, sy, want, name in samples:
+                got = ppm_pixel(f"/tmp/{tag}-page.ppm",
+                                sx, sy)[:3]
+                if any(abs(g - w) > 26 for g, w in
+                       zip(got, want)):
+                    raise RuntimeError(
+                        f"chacha img {i} pixel {name}: "
+                        f"got {got}, want ~{want}")
+        size = ppm_to_png(f"/tmp/{tag}-page.ppm",
+                          os.path.join(
+                              RESULTS,
+                              "parallel-chacha-page.png"))
+        steps.append(f"leg 1: page + 2 images all over "
+                     f"0x1303 ({nok} tls-ok markers, all "
+                     f"suite 0x1303, ver=1.3), dump "
+                     f"matches, pixels exact, screenshot "
+                     f"parallel-chacha-page.png "
+                     f"{size[0]}x{size[1]}")
+
+        # leg 2: script fetch over chacha
+        off = type_url("https://127.0.0.1:8460/cfetch.html")
+        m = _wait_web_load(log, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"cfetch status "
+                               f"{m.get('status')}")
+        deadline = time.time() + 60
+        seg = ""
+        while time.time() < deadline:
+            seg = serial_from(off)
+            if 'cfetch got {"suite":"chacha","n":1303}' \
+                    in seg:
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("cfetch console marker "
+                               "never appeared")
+        if "suite=0x0000000000001303" not in seg:
+            raise RuntimeError("cfetch leg lacks the "
+                               "0x1303 tls-ok marker")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-fetch.ppm")
+        size = ppm_to_png(f"/tmp/{tag}-fetch.ppm",
+                          os.path.join(
+                              RESULTS,
+                              "parallel-chacha-fetch.png"))
+        steps.append("leg 2: script fetch of cdata.json "
+                     "over 0x1303 returned the exact JSON "
+                     "body (console marker), screenshot "
+                     f"parallel-chacha-fetch.png "
+                     f"{size[0]}x{size[1]}")
+
+        # leg 3: tampered record must be rejected
+        off = type_url("https://127.0.0.1:8461/cpage.html")
+        m = _wait_web_load(log, off, 180)
+        seg = serial_from(off)
+        if m.get("status") == 200 or \
+                "UI WEB tls ok" in seg:
+            raise RuntimeError("tamper leg: the flipped "
+                               "record was ACCEPTED "
+                               f"(status={m.get('status')})")
+        if "UI WEB tls err=" not in seg:
+            raise RuntimeError("tamper leg: no tls err "
+                               "marker (status="
+                               f"{m.get('status')})")
+        with open(relaylog) as f:
+            rlog = f.read()
+        if "flipped payload byte" not in rlog:
+            raise RuntimeError("tamper leg: relay never "
+                               "flipped a byte")
+        mm = _re.search(r"UI WEB tls err=(\w+)", seg)
+        steps.append("leg 3: one flipped byte in the "
+                     "encrypted handshake flight -> "
+                     f"guest refused (tls err="
+                     f"{mm.group(1) if mm else '?'}, "
+                     f"status={m.get('status')}), relay "
+                     "log proves the flip")
+
+        # leg 4: AES-only server - fallback to 0x1301
+        cipher2, page2 = fetch_https(8462, "/cpage2.html")
+        if cipher2 != "TLS_AES_128_GCM_SHA256":
+            raise RuntimeError(f"fallback fixture "
+                               f"negotiated {cipher2}")
+        ex2 = _Extractor(
+            "https://127.0.0.1:8462/cpage2.html").feed(page2)
+        off = type_url("https://127.0.0.1:8462/cpage2.html")
+        m = _wait_web_load(log, off, 180)
+        seg = serial_from(off)
+        if m.get("status") != 200:
+            raise RuntimeError(f"fallback status "
+                               f"{m.get('status')}")
+        if "suite=0x0000000000001301" not in seg:
+            raise RuntimeError("fallback leg did not "
+                               "negotiate 0x1301")
+        if m["paras"] != ex2.substituted_paras(font_cps):
+            raise RuntimeError("fallback paragraphs differ")
+        steps.append("leg 4: AES-128-GCM-only server -> "
+                     "guest negotiated 0x1301, page + "
+                     "dump ok (fallback intact)")
+
+        with open(proxylog, errors="replace") as f:
+            plog = f.read()
+        for port in (8460, 8461, 8462, 8463, 8464):
+            if f"CONNECT 127.0.0.1:{port} up=" not in plog:
+                raise RuntimeError(f"proxy log lacks "
+                                   f"CONNECT for :{port}")
+        steps.append("proxy log shows CONNECT tunnels "
+                     "for all five ports (ciphertext "
+                     "only)")
+
+        rc = 0
+        print("UI DRIVE CHACHA PASS")
+        for s in steps:
+            print(" -", s)
+    finally:
+        relay_stop.append(True)
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for proc in procs:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return rc
+
+
 def main_https():
     """TLS-S1: the browser's HTTPS, end-to-end from the
     guest. Four openssl s_server legs serve the TLS-S1 test
@@ -7109,6 +8001,10 @@ def main_https():
     records the version the egress actually negotiated in
     its step line. Evidence gains
     results/parallel-https-tls13.png.
+
+    TLS-S5 grows the boot TLS selftest to 10 checks (the
+    ChaCha20-Poly1305 RFC 8439 A.5 AEAD vector added);
+    the forced-0x1303 acceptance lives in the chacha mode.
     """
     import ssl as _ssl
     import urllib.request
@@ -7265,12 +8161,12 @@ def main_https():
         if not wait_serial("UI READY state=home", 60, log):
             raise RuntimeError("kernel never reached UI READY")
         boot = serial_from(0)
-        if "UI TLS selftest pass=9 fail=0" not in boot:
+        if "UI TLS selftest pass=10 fail=0" not in boot:
             raise RuntimeError("TLS boot selftest marker "
                                "missing/failing")
         if "UI TLS rng ok" not in boot:
             raise RuntimeError("virtio-rng marker missing")
-        steps.append("boot: TLS selftest 9/9 + virtio-rng ok")
+        steps.append("boot: TLS selftest 10/10 + virtio-rng ok")
         # the sync line reads "UI TIME epoch=<n> src=proxy"
         if not wait_serial("src=proxy", 90, log):
             raise RuntimeError("guest clock never synced "
@@ -11531,6 +12427,471 @@ def main_mail():
     return rc
 
 
+def main_mail2():
+    """MAIL-S2: mail security - SMTP AUTH (PLAIN/LOGIN),
+    STARTTLS/STLS and implicit TLS on both protocols, and
+    the persisted account.
+
+    Fixtures: tools/mail-secure-server.py (SMTP+STARTTLS
+    :8587 requiring AUTH, SMTPS :8465, POP3+STLS :8112,
+    POP3S :8995; cert from tools/gen-mail-cert.py, signed
+    by the TLS-S1 test CA the guest trusts as anchor=test),
+    plus the MAIL-S1 plaintext servers (POP3 :8110, SMTP
+    :8025 - the latter advertises no AUTH, which the
+    no-downgrade leg relies on). All share one maildir.
+
+    Two boots over one fresh disk:
+      A0 factory defaults: plaintext POP3 inbox works.
+      A1 a wrong password saved in the settings view makes
+         the next open report UI MAIL err auth - proof the
+         persisted account, not the factory default, is
+         what logs in.
+      A2 settings -> POP3 STLS :8112, SMTP STARTTLS :8587,
+         AUTH PLAIN: inbox over STLS, send over STARTTLS
+         with auth PLAIN accepted server-side, delivered.
+      A3 AUTH LOGIN: second send, server log shows the
+         LOGIN authentication.
+      A4 implicit TLS both ways (POP3S :8995, SMTPS :8465).
+      A5 account demands AUTH LOGIN but the plaintext
+         :8025 server does not advertise AUTH: the send
+         must fail with UI SMTP err auth and the server
+         must never see a MAIL command (no silent
+         unauthenticated downgrade).
+      A6 wrong password against the secure server: AUTH
+         refused 535, nothing delivered; then the password
+         is fixed from the error page's settings chip and
+         the final known-good config is saved.
+      B  reboot on the same disk: UI LOAD mailacct restores
+         the saved account and the inbox opens over
+         implicit TLS with no settings visit at all.
+    Both serial logs are scanned at the end: neither the
+    password nor any base64 form of the credentials may
+    appear. Evidence: logs/parallel-mail2-*.log,
+    results/parallel-mail2-*.png."""
+    tag = "parallel-mail2"
+    logA = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    logB = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    srvlog_path = os.path.join(ROOT, "logs", f"{tag}-pop3.log")
+    seclog_path = os.path.join(ROOT, "logs", f"{tag}-secure.log")
+    smtplog_path = os.path.join(ROOT, "logs", f"{tag}-smtp.log")
+    sdir = os.path.join(ROOT, "state", "mail-s2")
+    maildir = os.path.join(sdir, "maildir")
+    outsec = os.path.join(sdir, "outbox-secure")
+    outold = os.path.join(sdir, "outbox-plain")
+    disk = os.path.join(sdir, "disk.img")
+    os.makedirs(RESULTS, exist_ok=True)
+    os.makedirs(sdir, exist_ok=True)
+    import importlib.util
+    import shutil
+    spec = importlib.util.spec_from_file_location(
+        "pop3_server", os.path.join(ROOT, "tools",
+                                    "pop3-server.py"))
+    pop3 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pop3)
+    steps = []
+    rc = 1
+    qemu = None
+    qmp = None
+    procs = []
+    logfiles = []
+
+    def start(cmd, logpath, ports):
+        lf = open(logpath, "wb")
+        logfiles.append(lf)
+        p = subprocess.Popen(cmd, stdout=lf,
+                             stderr=subprocess.STDOUT)
+        procs.append(p)
+        deadline = time.time() + 20
+        for port in ports:
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port), timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"server on {port} never came up")
+                    time.sleep(0.3)
+        return p
+
+    def stop_servers():
+        for p in procs:
+            p.terminate()
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        procs.clear()
+        for lf in logfiles:
+            lf.close()
+        logfiles.clear()
+
+    # tap points (mirror ui.c mail layouts)
+    ACCT_C = (923, 140)      # list/error settings chip
+    COMPOSE_C = (540, 2195)
+    SEND_C = (280, 2225)
+    BODY_C = (540, 1000)
+
+    def field_c(i):
+        return (540, 300 + i * 210 + 96)
+
+    def chip_c(i):
+        return (710, 1180 + i * 150 + 55)
+
+    SAVE_C = (280, 2225)
+    body_text = ("Mail two test line one.\n"
+                 "Mail two test line two.\n")
+
+    try:
+        # ---------- fixtures ----------
+        subprocess.run([sys.executable, os.path.join(
+            ROOT, "tools", "gen-mail-cert.py")], check=True,
+            capture_output=True)
+        shutil.rmtree(maildir, ignore_errors=True)
+        pop3.seed_maildir(maildir)
+        for d in (outsec, outold):
+            shutil.rmtree(d, ignore_errors=True)
+            os.makedirs(d, exist_ok=True)
+        with open(disk, "wb") as fh:
+            fh.truncate(16 * 1024 * 1024)
+        start([sys.executable, os.path.join(
+            ROOT, "tools", "pop3-server.py"),
+            "--maildir", maildir, "--port", "8110"],
+            srvlog_path, [8110])
+        start([sys.executable, os.path.join(
+            ROOT, "tools", "smtp-server.py"),
+            "--maildir", maildir, "--outbox", outold,
+            "--port", "8025"], smtplog_path, [8025])
+        start([sys.executable, os.path.join(
+            ROOT, "tools", "mail-secure-server.py"),
+            "--maildir", maildir, "--outbox", outsec],
+            seclog_path, [8587, 8465, 8112, 8995])
+        steps.append("fixtures up: plain POP3/SMTP + secure "
+                     "server (4 listeners), maildir seeded")
+
+        cnt = {}
+
+        def wn(marker, timeout=90, log=None):
+            cnt[marker] = cnt.get(marker, 0) + 1
+            if not wait_serial_count(marker, cnt[marker],
+                                     timeout, log or logA):
+                raise RuntimeError(
+                    f"marker missing x{cnt[marker]}: {marker}")
+
+        def open_settings(log=None):
+            qmp.tap(*ACCT_C)
+            wn("UI MAILACCT open", 30, log)
+
+        def set_field(i, text, log=None):
+            qmp.tap(*field_c(i))
+            wn(f"UI MAILACCT field={i}", 30, log)
+            if text is not None:
+                type_rich(qmp, "\b" * 24)
+                type_rich(qmp, text)
+                time.sleep(0.3)
+
+        def cycle(row, times, log=None):
+            for _ in range(times):
+                qmp.tap(*chip_c(row))
+                time.sleep(0.4)
+
+        def save_settings(want, log=None):
+            qmp.tap(*SAVE_C)
+            wn(want, 30, log)
+
+        def reopen_mail(log=None):
+            qmp.tap(*BACK_C)
+            wn("UI BACK state=home", 30, log)
+            time.sleep(0.6)
+            open_home_app(qmp, log or logA, "mail")
+
+        def send_test_mail(log=None):
+            qmp.tap(*COMPOSE_C)
+            wn("UI SMTP compose", 30, log)
+            # a failed send keeps its draft: clear both
+            # fields before typing (mail mode phase 5's
+            # discipline)
+            qmp.tap(540, 396)
+            wn("UI SMTP field=0", 30, log)
+            type_rich(qmp, "\b" * 24)
+            type_rich(qmp, "alex@alex.local")
+            qmp.tap(*BODY_C)
+            wn("UI SMTP field=2", 30, log)
+            type_rich(qmp, "\b" * 64)
+            type_rich(qmp, body_text)
+            qmp.tap(*SEND_C)
+
+        def outbox_bodies(path):
+            got = []
+            for name in sorted(os.listdir(path)):
+                with open(os.path.join(path, name),
+                          "rb") as f:
+                    raw = f.read()
+                _, _, b = raw.partition(b"\n\n")
+                got.append(b)
+            return got
+
+        # ---------- boot A ----------
+        qemu, qmp = start_qemu(logA, net=True, disk=disk,
+                               rng=True)
+        if not wait_serial("UI READY state=home", 90, logA):
+            raise RuntimeError("guest never reached UI READY")
+        if not wait_serial("UI NET dev mac=", 30, logA):
+            raise RuntimeError("virtio-net device not probed")
+        steps.append("boot A (fresh disk, rng) ok")
+
+        qmp.tap(*icon_center(7))
+        wn("UI OPEN app=store", 30)
+        time.sleep(0.6)
+        off = store_scroll_to_bottom(qmp, logA)
+        if off != 1980:
+            raise RuntimeError(f"store scroll offset {off}")
+        qmp.tap(*store_row_center_at(21, off))
+        wn("UI INSTALL app=mail", 30)
+        qmp.tap(*BACK_C)
+        wn("UI BACK state=home", 30)
+        time.sleep(0.6)
+        steps.append("mail installed from the store")
+
+        # A0: factory defaults over plaintext POP3
+        open_home_app(qmp, logA, "mail")
+        wn("UI MAIL list n=3", 90)
+        steps.append("A0 factory account: plaintext POP3 "
+                     "inbox n=3")
+
+        # A1: wrong password via settings -> err auth
+        open_settings()
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-settings.ppm")
+        set_field(1, "wrong-pass")
+        save_settings("UI MAILACCT saved user=alex "
+                      "pop=8110/0 smtp=8025/0 auth=0")
+        steps.append("A1 settings saved with a wrong "
+                     "password (persisted via kv)")
+        reopen_mail()
+        wn("UI MAIL err auth", 90)
+        steps.append("A1 reopened: UI MAIL err auth - the "
+                     "saved account is what logs in")
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-errauth.ppm")
+
+        # A2: STLS + STARTTLS + AUTH PLAIN
+        open_settings()
+        set_field(1, "phoneos-test")
+        set_field(2, "8112")
+        cycle(0, 1)            # pop security -> STLS
+        set_field(3, "8587")
+        cycle(1, 1)            # smtp security -> STARTTLS
+        cycle(2, 1)            # auth -> PLAIN
+        save_settings("UI MAILACCT saved user=alex "
+                      "pop=8112/1 smtp=8587/1 auth=1")
+        reopen_mail()
+        wn("UI MAIL tls ok mode=stls", 90)
+        wn("UI MAIL list n=3", 90)
+        steps.append("A2 POP3 over STLS: inbox n=3, "
+                     "tls ok marker with suite/ver")
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-inbox-tls.ppm")
+        send_test_mail()
+        wn("UI SMTP tls ok mode=starttls", 90)
+        wn("UI SMTP auth ok mech=PLAIN", 90)
+        wn("UI SMTP sent to=alex@alex.local", 120)
+        if outbox_bodies(outsec) != [body_text.encode()]:
+            raise RuntimeError("secure outbox body mismatch "
+                               "after the PLAIN send")
+        steps.append("A2 SMTP STARTTLS + AUTH PLAIN: sent "
+                     "and delivered byte-exact")
+
+        # A3: AUTH LOGIN
+        qmp.tap(*BACK_C)
+        wn("UI BACK state=home", 30)
+        time.sleep(0.6)
+        open_home_app(qmp, logA, "mail")
+        wn("UI MAIL list n=4", 90)
+        open_settings()
+        cycle(2, 1)            # auth -> LOGIN
+        save_settings("UI MAILACCT saved user=alex "
+                      "pop=8112/1 smtp=8587/1 auth=2")
+        reopen_mail()
+        wn("UI MAIL list n=4", 90)
+        send_test_mail()
+        wn("UI SMTP auth ok mech=LOGIN", 90)
+        wn("UI SMTP sent to=alex@alex.local", 120)
+        if len(outbox_bodies(outsec)) != 2:
+            raise RuntimeError("LOGIN send not delivered")
+        steps.append("A3 AUTH LOGIN: sent and delivered")
+
+        # A4: implicit TLS on both protocols
+        qmp.tap(*BACK_C)
+        wn("UI BACK state=home", 30)
+        time.sleep(0.6)
+        open_home_app(qmp, logA, "mail")
+        wn("UI MAIL list n=5", 90)
+        open_settings()
+        set_field(2, "8995")
+        cycle(0, 1)            # pop security -> implicit
+        set_field(3, "8465")
+        cycle(1, 1)            # smtp security -> implicit
+        save_settings("UI MAILACCT saved user=alex "
+                      "pop=8995/2 smtp=8465/2 auth=2")
+        reopen_mail()
+        wn("UI MAIL tls ok mode=tls", 90)
+        wn("UI MAIL list n=5", 90)
+        send_test_mail()
+        wn("UI SMTP tls ok mode=tls", 90)
+        wn("UI SMTP sent to=alex@alex.local", 120)
+        if len(outbox_bodies(outsec)) != 3:
+            raise RuntimeError("implicit-TLS send not "
+                               "delivered")
+        steps.append("A4 POP3S + SMTPS (implicit TLS): "
+                     "inbox and send both encrypted")
+
+        # A5: AUTH demanded but not advertised -> no downgrade
+        qmp.tap(*BACK_C)
+        wn("UI BACK state=home", 30)
+        time.sleep(0.6)
+        open_home_app(qmp, logA, "mail")
+        wn("UI MAIL list n=6", 90)
+        open_settings()
+        set_field(3, "8025")
+        cycle(1, 1)            # smtp security -> plaintext
+        save_settings("UI MAILACCT saved user=alex "
+                      "pop=8995/2 smtp=8025/0 auth=2")
+        reopen_mail()
+        wn("UI MAIL list n=6", 90)
+        send_test_mail()
+        wn("UI SMTP err auth", 90)
+        if os.listdir(outold):
+            raise RuntimeError("downgrade send reached the "
+                               "plain outbox")
+        steps.append("A5 no AUTH advertised on :8025: send "
+                     "failed explicitly (UI SMTP err auth), "
+                     "nothing delivered")
+
+        # A6: wrong SMTP password -> 535, then repair
+        qmp.tap(800, 2225)     # compose cancel -> list
+        wn("UI SMTP cancel", 30)
+        open_settings()
+        set_field(1, "wrong-pass")
+        set_field(3, "8587")
+        cycle(1, 1)            # smtp security -> STARTTLS
+        save_settings("UI MAILACCT saved user=alex "
+                      "pop=8995/2 smtp=8587/1 auth=2")
+        send_test_mail()
+        wn("UI SMTP err auth code=535", 90)
+        if len(outbox_bodies(outsec)) != 3:
+            raise RuntimeError("535 send was delivered "
+                               "anyway")
+        steps.append("A6 wrong password: AUTH refused 535, "
+                     "nothing delivered")
+        # the send's POP3 reopen failed auth too; fix the
+        # account from the error page and restore the final
+        # known-good configuration
+        open_settings()
+        set_field(1, "phoneos-test")
+        set_field(3, "8465")
+        cycle(1, 1)            # smtp security -> implicit
+        save_settings("UI MAILACCT saved user=alex "
+                      "pop=8995/2 smtp=8465/2 auth=2")
+        reopen_mail()
+        wn("UI MAIL list n=6", 90)
+        steps.append("A6 repaired from the error page: "
+                     "final config pop=8995/2 smtp=8465/2 "
+                     "auth=2 saved")
+        qmp.tap(*BACK_C)
+        wn("UI BACK state=home", 30)
+        stop_qemu(qemu, qmp)
+        qemu = None
+        steps.append("boot A done")
+
+        # ---------- boot B: persistence ----------
+        cnt.clear()
+        qemu, qmp = start_qemu(logB, net=True, disk=disk,
+                               rng=True)
+        if not wait_serial("UI READY state=home", 90, logB):
+            raise RuntimeError("boot B never reached READY")
+        if not wait_serial(
+                "UI LOAD mailacct user=alex pop=8995/2 "
+                "smtp=8465/2 auth=2", 30, logB):
+            raise RuntimeError("saved account not restored "
+                               "at boot")
+        steps.append("B: UI LOAD mailacct restored the "
+                     "saved account (no password in the "
+                     "marker)")
+        open_home_app(qmp, logB, "mail")
+        wn("UI MAIL tls ok mode=tls", 90, logB)
+        wn("UI MAIL list n=6", 90, logB)
+        steps.append("B: inbox opens over implicit TLS "
+                     "from the persisted account alone")
+        qmp.tap(*BACK_C)
+        wn("UI BACK state=home", 30, logB)
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- server-side cross-evidence ----------
+        stop_servers()
+        with open(seclog_path, "rb") as f:
+            sec = f.read().decode("utf-8", "replace")
+        for want in ("cmd STLS", "stls ok", "cmd STARTTLS",
+                     "starttls ok",
+                     "auth PLAIN user=alex -> 235",
+                     "auth LOGIN user=alex -> 235",
+                     "auth LOGIN user=alex -> 535"):
+            if want not in sec:
+                raise RuntimeError(f"secure log lacks {want}")
+        steps.append("secure server log: STLS/STARTTLS "
+                     "upgrades, PLAIN+LOGIN 235, LOGIN 535")
+        with open(smtplog_path, "rb") as f:
+            plain = f.read().decode("utf-8", "replace")
+        if "cmd MAIL" in plain or "cmd DATA" in plain:
+            raise RuntimeError("the no-downgrade leg sent "
+                               "MAIL/DATA to :8025 anyway")
+        steps.append("plain :8025 log: no MAIL/DATA - the "
+                     "A5 refusal happened before any send")
+
+        # ---------- credential hygiene ----------
+        import base64 as b64mod
+        forbidden = [
+            b"phoneos-test", b"wrong-pass",
+            b64mod.b64encode(b"phoneos-test"),
+            b64mod.b64encode(b"wrong-pass"),
+            b64mod.b64encode(b"\x00alex\x00phoneos-test"),
+            b64mod.b64encode(b"\x00alex\x00wrong-pass"),
+        ]
+        for path in (logA, logB, seclog_path):
+            with open(path, "rb") as f:
+                data = f.read()
+            for bad in forbidden:
+                if bad in data:
+                    raise RuntimeError(
+                        f"credential material {bad[:12]}... "
+                        f"found in {path}")
+        steps.append("serial + server logs scanned: no "
+                     "password, no base64 credential blob")
+
+        for name in ("settings", "errauth", "inbox-tls"):
+            size = ppm_to_png(f"/tmp/{tag}-{name}.ppm",
+                              os.path.join(
+                                  RESULTS, f"{tag}-{name}.png"))
+            steps.append(f"{tag}-{name}.png "
+                         f"{size[0]}x{size[1]}")
+        rc = 0
+        print("UI DRIVE MAIL2 PASS")
+        for s in steps:
+            print(" -", s)
+    except Exception as e:
+        print(f"UI DRIVE MAIL2 FAIL: {e}")
+        for s in steps:
+            print(" -", s)
+    finally:
+        stop_servers()
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+    return rc
+
+
 def main_music():
     """2026-12-01 MUSIC-S1: the music player (store package
     22, page 26) - three built-in public-domain melodies as
@@ -14425,6 +15786,321 @@ def main_jsnet():
             except Exception:
                 pass
     print("UI DRIVE JSNET " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_jspar():
+    """JSF-S2: script https concurrency. Controlled pages
+    whose SCRIPTS (not the loader) issue the https
+    requests, against the TLS-S4 fixture
+    (tools/tls-par-server.py, TLS-S1 test PKI):
+    - leg A/B: /jspar.html on :8450 (TLS 1.2) and :8451
+      (TLS 1.3) - the load-time script fires four https
+      requests at once (3 fetch + 1 XHR) at /japi/N.json
+      (300 ms server delay each), then a POST to /jecho
+      once the batch settles. The drive times first
+      'UI JSF start' -> 'jpar batch done' on the host
+      wall clock and checks the fixture log for request
+      overlap (peak >= 3 in flight); a serial engine
+      pays ~4x(handshake + 300 ms). Run against a
+      JSF_S2_SERIAL_BASELINE build with JSPAR_BASELINE=1
+      for the A/B baseline (timing/overlap asserts off).
+    - leg C: /jsmix.html on the http test site (:8130)
+      fires 2 http + 2 https fetches at once; all four
+      settle with byte-exact bodies.
+    - leg D: /jsbad.html mixes one wrong-CA fetch
+      (:8452) among three good ones: it must reject
+      into .catch (err=cert on the serial log) while
+      the good ones deliver exact bodies.
+    Evidence: logs/parallel-jspar-serial.log,
+    logs/parallel-jspar-{proxy,site,srv12,srv13,srvbad}.log,
+    results/parallel-jspar-page.png.
+    """
+    import re as _re
+    tag = "parallel-jspar"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    srv12log = os.path.join(ROOT, "logs", f"{tag}-srv12.log")
+    srv13log = os.path.join(ROOT, "logs", f"{tag}-srv13.log")
+    srvbadlog = os.path.join(ROOT, "logs", f"{tag}-srvbad.log")
+    for p in (proxylog, sitelog, srv12log, srv13log,
+              srvbadlog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    baseline = bool(os.environ.get("JSPAR_BASELINE"))
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout):
+        """poll for a serial marker; returns the host
+        time it was first seen, or None"""
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return time.time()
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.05)
+        return None
+
+    def ensure_unlocked():
+        locks = log_count("UI LOCK", log)
+        unlocks = log_count("UI UNLOCK", log)
+        if locks > unlocks:
+            qmp.drag(540, 2360, 540, 1650)
+            if not wait_serial_count("UI UNLOCK", unlocks + 1,
+                                     30, log):
+                raise RuntimeError("could not unlock")
+            time.sleep(0.4)
+            open_home_app(qmp, log, "browser")
+            time.sleep(0.4)
+
+    def type_url(url):
+        off = _log_size(log)
+        for _attempt in (1, 2):
+            ensure_unlocked()
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log)
+            type_rich(qmp, url)
+            qmp.key("ret")
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if "UI WEB open url=" in log_from(off):
+                    return off
+                time.sleep(0.3)
+        return off
+
+    def fixture_peak(path, skip_lines):
+        """peak simultaneous /japi requests, swept from
+        the fixture log's own timestamps (lines past
+        skip_lines only)"""
+        try:
+            with open(path) as f:
+                lines = f.read().splitlines()[skip_lines:]
+        except FileNotFoundError:
+            return 0, 0
+        events = []
+        n = 0
+        for l in lines:
+            if "GET /japi/" not in l:
+                continue
+            if l.endswith("begin"):
+                events.append((float(l.split()[0]), 1))
+                n += 1
+            elif l.endswith("end"):
+                events.append((float(l.split()[0]), -1))
+        peak, cur = 0, 0
+        for _, d in sorted(events,
+                           key=lambda e: (e[0], -e[1])):
+            cur += d
+            peak = max(peak, cur)
+        return peak, n
+
+    def jspar_leg(port, ver):
+        try:
+            with open(srv12log if port == 8450 else
+                      srv13log) as f:
+                skip = len(f.read().splitlines())
+        except FileNotFoundError:
+            skip = 0
+        off = type_url(f"https://127.0.0.1:{port}/jspar.html")
+        t0 = None
+        deadline = time.time() + 120
+        last_ka = time.time()
+        while time.time() < deadline:
+            chunk = log_from(off)
+            if t0 is None and "UI JSF start id=" in chunk \
+                    and "/japi/" in chunk:
+                t0 = time.time()
+            if "UI JS log jpar batch done" in chunk:
+                break
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.05)
+        else:
+            raise RuntimeError(f"jspar :{port} batch never "
+                               "settled")
+        batch_s = time.time() - (t0 or time.time())
+        chunk = log_from(off)
+        for n in range(4):
+            want = (f"UI JS log jpar r{n}="
+                    f'{{"n":{n},"tag":"jpar-{n}"}}')
+            if want not in chunk:
+                raise RuntimeError(f"jspar :{port} body "
+                                   f"marker missing: {want}")
+        if chunk.count("UI WEB tls ok ") < 5:
+            raise RuntimeError(f"jspar :{port} tls ok "
+                               "markers < 5")
+        if chunk.count(f"ver={ver}") < 5:
+            raise RuntimeError(f"jspar :{port} not all "
+                               f"sessions ver={ver}")
+        peak, nreq = fixture_peak(
+            srv12log if port == 8450 else srv13log, skip)
+        if not baseline:
+            if nreq < 4:
+                raise RuntimeError(f"jspar :{port} fixture "
+                                   f"saw {nreq} japi "
+                                   "requests, want >= 4")
+            if peak < 3:
+                raise RuntimeError(f"jspar :{port} fixture "
+                                   f"peak in-flight {peak} "
+                                   "< 3 (no concurrency)")
+            if batch_s > 1.8:
+                raise RuntimeError(f"jspar :{port} batch "
+                                   f"window {batch_s:.2f}s "
+                                   "> 1.8s (concurrency "
+                                   "not effective)")
+        if wait_marker(off, "UI JS log jpar "
+                             "post=jparpost=7&x=y", 60) is None:
+            raise RuntimeError(f"jspar :{port} POST echo "
+                               "marker missing")
+        return (f"jspar :{port} (TLS {ver}) batch window "
+                f"{batch_s:.2f}s, fixture peak {peak}/"
+                f"{nreq} in flight, 4 bodies byte-exact, "
+                "POST echo exact")
+
+    try:
+        procs.append(subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL))
+        procs.append(subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL))
+        for lg, port, cert, ver in (
+                (srv12log, 8450, "srv-rsa", "12"),
+                (srv13log, 8451, "srv-rsa", "13"),
+                (srvbadlog, 8452, "srv-wrong", "any")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools",
+                              "tls-par-server.py"),
+                 lg, str(port), cert, ver],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130, 8450, 8451, 8452):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"port {port} did "
+                                           "not come up")
+                    time.sleep(0.3)
+        steps.append("web proxy + test site + 3 tls-par "
+                     "fixture servers up "
+                     f"({'baseline' if baseline else 'engine'} "
+                     "build)")
+
+        qemu, qmp = start_qemu(log, net=True, rng=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser start page ok")
+
+        steps.append(jspar_leg(8450, "1.2"))
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-page.ppm")
+        size = ppm_to_png(f"/tmp/{tag}-page.ppm",
+                          os.path.join(
+                              RESULTS, "parallel-jspar-page.png"))
+        steps.append(f"screenshot parallel-jspar-page.png "
+                     f"{size[0]}x{size[1]}")
+        steps.append(jspar_leg(8451, "1.3"))
+
+        # ---------- leg C: mixed http + https ----------
+        off = type_url("127.0.0.1:8130/jsmix.html")
+        if wait_marker(off, "UI JS log jmix done",
+                       120) is None:
+            raise RuntimeError("jmix never settled")
+        chunk = log_from(off)
+        for want in ('UI JS log jmix h0={"via":"http","n":1}',
+                     'UI JS log jmix h1={"via":"http","n":1}',
+                     'UI JS log jmix s0={"n":0,"tag":"jpar-0"}',
+                     'UI JS log jmix s1={"n":1,"tag":"jpar-1"}'):
+            if want not in chunk:
+                raise RuntimeError(f"jmix marker missing: "
+                                   f"{want}")
+        steps.append("jmix ok: 2 http + 2 https script "
+                     "fetches in flight together, all "
+                     "bodies byte-exact")
+
+        # ---------- leg D: bad cert isolation ----------
+        off = type_url("https://127.0.0.1:8450/jsbad.html")
+        if wait_marker(off, "UI JS log jbad done ok=3",
+                       120) is None:
+            raise RuntimeError("jbad never settled with "
+                               "ok=3")
+        chunk = log_from(off)
+        if "UI JS log jbad caught" not in chunk:
+            raise RuntimeError("jbad: bad fetch never "
+                               "reached .catch")
+        if "UI JS log jbad unexpected ok" in chunk:
+            raise RuntimeError("jbad: bad fetch reported "
+                               "success")
+        if "UI WEB tls err=cert" not in chunk:
+            raise RuntimeError("jbad: no err=cert marker")
+        for n in range(3):
+            want = (f"UI JS log jbad r{n}="
+                    f'{{"n":{n},"tag":"jpar-{n}"}}')
+            if want not in chunk:
+                raise RuntimeError(f"jbad good body marker "
+                                   f"missing: {want}")
+        steps.append("jbad ok: wrong-CA fetch rejected "
+                     "(err=cert) while its 3 in-flight "
+                     "siblings delivered byte-exact bodies")
+
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    print("UI DRIVE JSPAR " + ("PASS" if rc == 0 else "FAIL"))
     for s in steps:
         print(" -", s)
     return rc
@@ -18914,10 +20590,14 @@ if __name__ == "__main__":
         sys.exit(main_js4())
     if len(sys.argv) > 1 and sys.argv[1] == "jsnet":
         sys.exit(main_jsnet())
+    if len(sys.argv) > 1 and sys.argv[1] == "jspar":
+        sys.exit(main_jspar())
     if len(sys.argv) > 1 and sys.argv[1] == "ws":
         sys.exit(main_ws())
     if len(sys.argv) > 1 and sys.argv[1] == "power":
         sys.exit(main_power())
+    if len(sys.argv) > 1 and sys.argv[1] == "mail2":
+        sys.exit(main_mail2())
     if len(sys.argv) > 1 and sys.argv[1] == "mail":
         sys.exit(main_mail())
     if len(sys.argv) > 1 and sys.argv[1] == "music":
@@ -18940,8 +20620,12 @@ if __name__ == "__main__":
         sys.exit(main_https())
     if len(sys.argv) > 1 and sys.argv[1] == "tlspar":
         sys.exit(main_tlspar())
+    if len(sys.argv) > 1 and sys.argv[1] == "chacha":
+        sys.exit(main_chacha())
     if len(sys.argv) > 1 and sys.argv[1] == "http1":
         sys.exit(main_http1())
+    if len(sys.argv) > 1 and sys.argv[1] == "imp":
+        sys.exit(main_imp())
     if len(sys.argv) > 1 and sys.argv[1] == "cookies":
         sys.exit(main_cookies())
     if len(sys.argv) > 1 and sys.argv[1] == "forms":

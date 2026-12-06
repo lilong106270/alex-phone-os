@@ -25,12 +25,32 @@ Serves, on one port, with the TLS-S1 test PKI certificates
                access-control-expose-headers naming
                "Content-Length"); /atsimg.html + /atsimg.png
                are the same shape wrapped around an image
+  /jspar.html  JSF-S2: page whose script fires four
+               https fetches at once (3 fetch + 1 XHR)
+               at /japi/N.json (300 ms delay each), then
+               a POST to /jecho; /jsbad.html mixes one
+               wrong-CA fetch (:8452) among three good
+               ones; /japi/N.json + /jecho are the
+               script-facing endpoints
+  /timp.html   IMPORT-S1: https page whose <link> sheet
+               @imports /timpb.css (both over this server);
+               the imported sheet paints .tmark, and the
+               importer's own .town rule must outrank the
+               imported sheet's
 
 Every request is logged with a wall-clock timestamp so
 the host can prove the guest's requests overlapped.
 
 Usage: tls-par-server.py <log> <port> <certname> <ver>
   ver: any | 12 (TLS <= 1.2) | 13 (TLS >= 1.3)
+
+Every accepted connection logs its negotiated cipher and
+version ("TLS negotiated ..."), so a drive can prove
+server-side which suite a guest session really used.
+(Suite-FORCED TLS 1.3 legs live in the chacha drive mode
+on openssl s_server instead: this python build has no
+set_ciphersuites and its set_ciphers rejects TLS 1.3
+suite names, so a python fixture cannot pin 0x1303.)
 """
 import os
 import socket
@@ -145,6 +165,124 @@ ATSIMG = f"""<!DOCTYPE html>
 TMIX_CSS = ".mixnote { color: #123456; }\n"
 TMIX_JS = 'console.log("tmix-js-ok");\n'
 
+# IMPORT-S1 pages: an https <link> sheet whose leading
+# @import pulls a second https sheet in over the TLS-S4
+# engine. The imported sheet paints .tmark's background;
+# on the shared .town selector the importer's own rule
+# must win (imported rules sit earlier in the cascade).
+TIMP = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>TLS Import Page</title>
+<link rel="stylesheet" href="https://127.0.0.1:{PORT}/timp.css">
+</head>
+<body>
+<h1>HTTPS stylesheet import</h1>
+<div class="tmark">Imported sheet paint</div>
+<p class="town">Importer wins this colour</p>
+</body>
+</html>
+"""
+
+TIMP_CSS = ('@import url("timpb.css");\n'
+            ".town { color: #0a1a0a; }\n")
+
+TIMPB_CSS = (".tmark { background-color: #00bb00; "
+             "padding: 20px; }\n"
+             ".town { color: #bb0000; }\n")
+
+# JSF-S2 pages: the script (not the loader) issues the
+# https requests, so the concurrency under test is the
+# script engine's. /japi/N.json answers after the same
+# 300 ms delay as /timg; /jecho echoes a POST body.
+JSPAR = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>JSF Parallel Page</title>
+</head>
+<body>
+<h1>Script-driven https concurrency</h1>
+<p id="r0">wait0</p>
+<p id="r1">wait1</p>
+<p id="r2">wait2</p>
+<p id="r3">wait3</p>
+<p id="rp">waitpost</p>
+<script>
+var done = 0;
+function fin() {{
+    done++;
+    if (done == 4) {{
+        console.log("jpar batch done");
+        fetch("jecho", {{method: "POST", body: "jparpost=7&x=y"}}).then(function (r) {{ return r.text(); }}).then(function (t) {{
+            document.getElementById("rp").textContent = "POST:" + t;
+            console.log("jpar post=" + t);
+        }});
+    }}
+}}
+function got(n, t) {{
+    document.getElementById("r" + n).textContent = "R" + n + ":" + t;
+    console.log("jpar r" + n + "=" + t);
+    fin();
+}}
+fetch("japi/0.json").then(function (r) {{ return r.text(); }}).then(function (t) {{ got(0, t); }});
+fetch("japi/1.json").then(function (r) {{ return r.text(); }}).then(function (t) {{ got(1, t); }});
+fetch("japi/2.json").then(function (r) {{ return r.text(); }}).then(function (t) {{ got(2, t); }});
+var x = new XMLHttpRequest();
+x.open("GET", "japi/3.json");
+x.onload = function () {{ got(3, x.responseText); }};
+x.send();
+</script>
+</body>
+</html>
+"""
+
+JSBAD = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>JSF Bad Cert Page</title>
+</head>
+<body>
+<h1>One bad fetch among good ones</h1>
+<p id="g0">wait</p>
+<p id="g1">wait</p>
+<p id="g2">wait</p>
+<p id="bd">wait</p>
+<script>
+var ok = 0, settled = 0;
+function fin() {{
+    settled++;
+    if (settled == 4)
+        console.log("jbad done ok=" + ok);
+}}
+function good(n, t) {{
+    ok++;
+    document.getElementById("g" + n).textContent = "G" + n + ":" + t;
+    console.log("jbad r" + n + "=" + t);
+    fin();
+}}
+fetch("japi/0.json").then(function (r) {{ return r.text(); }}).then(function (t) {{ good(0, t); }});
+fetch("https://127.0.0.1:{BADPORT}/japi/9.json").then(function (r) {{
+    console.log("jbad unexpected ok");
+    fin();
+}}).catch(function (e) {{
+    document.getElementById("bd").textContent = "bad rejected";
+    console.log("jbad caught");
+    fin();
+}});
+fetch("japi/1.json").then(function (r) {{ return r.text(); }}).then(function (t) {{ good(1, t); }});
+var x = new XMLHttpRequest();
+x.open("GET", "japi/2.json");
+x.onload = function () {{ good(2, x.responseText); }};
+x.onerror = function () {{ console.log("jbad xhr err"); fin(); }};
+x.send();
+</script>
+</body>
+</html>
+"""
+
 TBAD = f"""<!DOCTYPE html>
 <html>
 <head>
@@ -193,6 +331,9 @@ class Handler(BaseHTTPRequestHandler):
         # on the wrapped socket.)
         self.connection = self.server.tls_ctx.wrap_socket(
             self.request, server_side=True)
+        _log("TLS negotiated %s %s" % (
+            self.connection.cipher()[0],
+            self.connection.version()))
         if self.timeout is not None:
             self.connection.settimeout(self.timeout)
         if self.disable_nagle_algorithm:
@@ -255,6 +396,23 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(TMIX, "text/html; charset=utf-8")
             elif path == "/tbad.html":
                 self._send(TBAD, "text/html; charset=utf-8")
+            elif path == "/jspar.html":
+                self._send(JSPAR, "text/html; charset=utf-8")
+            elif path == "/jsbad.html":
+                self._send(JSBAD, "text/html; charset=utf-8")
+            elif path.startswith("/japi/") and \
+                    path.endswith(".json"):
+                idx = int(path[len("/japi/"):-len(".json")])
+                time.sleep(DELAY)
+                self._send('{"n":%d,"tag":"jpar-%d"}'
+                           % (idx, idx),
+                           "application/json")
+            elif path == "/timp.html":
+                self._send(TIMP, "text/html; charset=utf-8")
+            elif path == "/timp.css":
+                self._send(TIMP_CSS, "text/css")
+            elif path == "/timpb.css":
+                self._send(TIMPB_CSS, "text/css")
             elif path == "/tmix.css":
                 self._send(TMIX_CSS, "text/css")
             elif path == "/tmix.js":
@@ -270,6 +428,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
         finally:
             _log(f"GET {path} end")
+
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n > 0 else b""
+        _log(f"POST {path} body={raw.decode('utf-8', 'replace')}")
+        if path == "/jecho":
+            self._send(raw, "text/plain")
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
 
 def main():

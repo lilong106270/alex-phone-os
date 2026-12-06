@@ -1030,6 +1030,43 @@ fetch("slow.json").then(function (r) { return r.json(); }).then(function (d) {
 </html>
 """
 
+# JSF-S2 mixed leg: an http page whose script fires two
+# http fetches (/dapi.json, 300 ms server delay) and two
+# https fetches (the tls-par fixture on :8450) at the
+# same time; all four must settle with exact bodies.
+JSMIX = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>JSF Mixed Page</title>
+</head>
+<body>
+<h1>Mixed http and https fetches</h1>
+<p id="h0">wait</p>
+<p id="h1">wait</p>
+<p id="s0">wait</p>
+<p id="s1">wait</p>
+<script>
+var done = 0;
+function fin() {
+    done++;
+    if (done == 4)
+        console.log("jmix done");
+}
+function got(id, n, t) {
+    document.getElementById(id).textContent = t;
+    console.log("jmix " + n + "=" + t);
+    fin();
+}
+fetch("dapi.json?a=1").then(function (r) { return r.text(); }).then(function (t) { got("h0", "h0", t); });
+fetch("dapi.json?a=2").then(function (r) { return r.text(); }).then(function (t) { got("h1", "h1", t); });
+fetch("https://127.0.0.1:8450/japi/0.json").then(function (r) { return r.text(); }).then(function (t) { got("s0", "s0", t); });
+fetch("https://127.0.0.1:8450/japi/1.json").then(function (r) { return r.text(); }).then(function (t) { got("s1", "s1", t); });
+</script>
+</body>
+</html>
+"""
+
 WS = """<!DOCTYPE html>
 <html>
 <head>
@@ -1205,6 +1242,107 @@ CSS3B_CSS = """.c1 { color: #ee1111; }
 """
 
 CSS3B2_CSS = """.c2 { color: #ee8811; }
+"""
+
+# IMPORT-S1 fixtures: @import following.
+# imp1: a <link> sheet whose leading @import pulls in a
+# second sheet; the imported sheet's .imark background
+# must land, and on the shared .iown selector the
+# importer's own rule (later in cascade order) must win
+# over the imported one.
+IMP1 = """<!DOCTYPE html>
+<html><head><title>导入甲页</title>
+<link rel="stylesheet" href="imp1.css">
+</head><body>
+<div class="imark">导入标记</div>
+<p class="iown">导入者胜</p>
+</body></html>
+"""
+
+IMP1_CSS = """@import url("imp1b.css");
+.iown { color: #112211; }
+"""
+
+IMP1B_CSS = """.imark { background-color: #00bb00; padding: 20px; }
+.iown { color: #bb0000; }
+"""
+
+# imp2: a <style> block @import (string form) into a
+# subdirectory; that sheet imports a sibling by bare name
+# (per-sheet base resolution), two chain levels deep; the
+# nearer sheet wins the shared .a2 selector.
+IMP2 = """<!DOCTYPE html>
+<html><head><title>导入乙页</title><style>
+@import "imp/imp2a.css";
+.own2 { color: #222222; }
+</style></head><body>
+<div class="b2">链深二</div>
+<p class="a2">近者胜</p>
+<p class="own2">本页规则</p>
+</body></html>
+"""
+
+IMP2A_CSS = """@import url("imp2b.css");
+.a2 { color: #0000cc; }
+"""
+
+IMP2B_CSS = """.b2 { background-color: #cc7700; padding: 12px; }
+.a2 { color: #cc0000; }
+"""
+
+# imp3: an import cycle (a imports b, b imports a). The
+# page must load, both sheets' own rules must land, and
+# the cyclic re-entry must be skipped, not recursed.
+IMP3 = """<!DOCTYPE html>
+<html><head><title>导入环页</title>
+<link rel="stylesheet" href="imp3a.css">
+</head><body>
+<div class="c3b">环乙标记</div>
+<p class="c3">环甲文字</p>
+</body></html>
+"""
+
+IMP3A_CSS = """@import "imp3b.css";
+.c3 { color: #123123; }
+"""
+
+IMP3B_CSS = """@import "imp3a.css";
+.c3b { background-color: #321321; padding: 12px; }
+"""
+
+# imp4: an @import after a rule is invalid and must be
+# ignored - imp4b.css is never requested (the site log
+# proves it) and its red background never lands.
+IMP4 = """<!DOCTYPE html>
+<html><head><title>导入后页</title><style>
+.t4 { color: #101010; }
+@import "imp4b.css";
+</style></head><body>
+<p class="t4">晚到导入</p>
+<div class="t4b">不应红</div>
+</body></html>
+"""
+
+IMP4B_CSS = """.t4b { background-color: #ff0000; padding: 12px; }
+"""
+
+# imp5: media-carrying @imports - the print one registers
+# as skipped and is never fetched (its red must not
+# land); the screen one (with a real feature condition)
+# is fetched and applies.
+IMP5 = """<!DOCTYPE html>
+<html><head><title>导入条件页</title><style>
+@import "imp5p.css" print;
+@import "imp5s.css" screen and (min-width: 100px);
+</style></head><body>
+<p class="m5">条件导入</p>
+</body></html>
+"""
+
+IMP5P_CSS = """.m5 { color: #ff0000; }
+"""
+
+IMP5S_CSS = """.m5 { color: #00aa00; }
 """
 
 CSS4A = """<!DOCTYPE html>
@@ -1823,6 +1961,7 @@ ROUTES = {
     "/dom3.html": (200, DOM3),
     "/js4.html": (200, JS4),
     "/jsnet.html": (200, JSNET),
+    "/jsmix.html": (200, JSMIX),
     "/ws.html": (200, WS),
     "/wss.html": (200, WSS),
     "/css2a.html": (200, CSS2A),
@@ -1833,6 +1972,20 @@ ROUTES = {
     "/css3b.html": (200, CSS3B),
     "/css3b.css": (200, CSS3B_CSS),
     "/css3b2.css": (200, CSS3B2_CSS),
+    "/imp1.html": (200, IMP1),
+    "/imp1.css": (200, IMP1_CSS),
+    "/imp1b.css": (200, IMP1B_CSS),
+    "/imp2.html": (200, IMP2),
+    "/imp/imp2a.css": (200, IMP2A_CSS),
+    "/imp/imp2b.css": (200, IMP2B_CSS),
+    "/imp3.html": (200, IMP3),
+    "/imp3a.css": (200, IMP3A_CSS),
+    "/imp3b.css": (200, IMP3B_CSS),
+    "/imp4.html": (200, IMP4),
+    "/imp4b.css": (200, IMP4B_CSS),
+    "/imp5.html": (200, IMP5),
+    "/imp5p.css": (200, IMP5P_CSS),
+    "/imp5s.css": (200, IMP5S_CSS),
     "/css4a.html": (200, CSS4A),
     "/css4b.html": (200, CSS4B),
     "/css4c.html": (200, CSS4C),
@@ -1989,6 +2142,19 @@ class Handler(BaseHTTPRequestHandler):
                              str(len(BIG_PNG)))
             self.end_headers()
             self.wfile.write(BIG_PNG)
+            return
+        if path == "/dapi.json":
+            # JSF-S2 mixed leg: a short 300 ms delay so
+            # the http legs overlap the https ones
+            time.sleep(0.3)
+            self._log(200)
+            raw = b'{"via":"http","n":1}'
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
             return
         if path == "/api.json":
             self._log(200)

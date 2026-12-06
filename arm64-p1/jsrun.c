@@ -2273,6 +2273,32 @@ int js_net_take(struct js_net_desc *d)
     return 0;
 }
 
+/* JSF-S2: peek at the oldest queued request WITHOUT
+   taking it. The engine looks before it takes: until
+   this step, a take the engine could not accept on
+   the spot (a second https request while the serial
+   hold was occupied) had already flipped the record
+   to in-flight, orphaning it - its promise never
+   settled. Latent since JS-S3 (its fixture page had
+   exactly one https request); the jspar mixed page's
+   two https fetches exposed it. */
+int js_net_peek(struct js_net_desc *d)
+{
+    int i;
+    for (i = 0; i < JS_NET_MAXREQ; i++) {
+        struct js_net_req *r = &g_net_reqs[i];
+        if (r->used && r->state == 1) {
+            d->id = r->id;
+            d->post = r->post;
+            d->url = r->url;
+            d->body = r->body;
+            d->blen = r->blen;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 struct js_net_job {
     int idx;
     int status;

@@ -19,8 +19,8 @@
  *     1.2 -> 1.3 downgrade sentinel in ServerHello.random
  *     is checked and aborts the handshake (RFC 8446 4.1.3).
  *   - Cipher suites: TLS 1.3 TLS_AES_128_GCM_SHA256
- *     (0x1301) and TLS_AES_256_GCM_SHA384 (0x1302) - no
- *     ChaCha20-Poly1305 (0x1303); TLS 1.2
+ *     (0x1301), TLS_CHACHA20_POLY1305_SHA256 (0x1303,
+ *     TLS-S5) and TLS_AES_256_GCM_SHA384 (0x1302); TLS 1.2
  *     TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (0xC02F) and
  *     TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 (0xC02B).
  *     Key exchange: X25519 and ECDHE over secp256r1 (the
@@ -975,6 +975,344 @@ static int tls_gcm_crypt(tls_gcm_ctx *g, const u8 nonce[12],
    ops. Validated against the bit-serial reference by a
    host fuzz over all three moduli plus the usual vector
    and live-handshake suites). */
+
+/* ------------- ChaCha20-Poly1305 (RFC 8439) --------------
+   TLS-S5: the third TLS 1.3 AEAD (suite 0x1303). ChaCha20
+   stream cipher (2.3/2.4), Poly1305 one-time authenticator
+   (2.5, 26-bit limb form), combined per the AEAD
+   construction of 2.8: the Poly1305 one-time key is the
+   first 32 bytes of the counter-0 ChaCha20 block, the
+   stream starts at counter 1, and the MAC covers
+   aad || pad16 || ciphertext || pad16 || le64 lengths.
+   Host-validated before guest use against the RFC 8439
+   published vectors, a from-the-RFC pure-python reference
+   over randomized cases, and openssl interop (s_server
+   forcing TLS_CHACHA20_POLY1305_SHA256). */
+
+static u32 tls_load32_le(const u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) |
+           ((u32)p[3] << 24);
+}
+
+static void tls_store32_le(u8 *p, u32 v)
+{
+    p[0] = (u8)v;
+    p[1] = (u8)(v >> 8);
+    p[2] = (u8)(v >> 16);
+    p[3] = (u8)(v >> 24);
+}
+
+static void tls_store64_le(u8 *p, u64 v)
+{
+    int i;
+    for (i = 0; i < 8; i++)
+        p[i] = (u8)(v >> (8 * i));
+}
+
+#define TLS_CHACHA_QR(s, a, b, c, d)                              \
+    do {                                                          \
+        s[a] += s[b];                                             \
+        s[d] ^= s[a];                                             \
+        s[d] = (s[d] << 16) | (s[d] >> 16);                       \
+        s[c] += s[d];                                             \
+        s[b] ^= s[c];                                             \
+        s[b] = (s[b] << 12) | (s[b] >> 20);                       \
+        s[a] += s[b];                                             \
+        s[d] ^= s[a];                                             \
+        s[d] = (s[d] << 8) | (s[d] >> 24);                        \
+        s[c] += s[d];                                             \
+        s[b] ^= s[c];                                             \
+        s[b] = (s[b] << 7) | (s[b] >> 25);                        \
+    } while (0)
+
+static void tls_chacha20_block(const u8 key[32], u32 counter,
+                               const u8 nonce[12], u8 out[64])
+{
+    /* "expand 32-byte k" */
+    static const u8 sigma[16] = {
+        0x65, 0x78, 0x70, 0x61, 0x6e, 0x64, 0x20, 0x33,
+        0x32, 0x2d, 0x62, 0x79, 0x74, 0x65, 0x20, 0x6b,
+    };
+    u32 st[16], w[16];
+    int i;
+    for (i = 0; i < 4; i++)
+        st[i] = tls_load32_le(sigma + 4 * i);
+    for (i = 0; i < 8; i++)
+        st[4 + i] = tls_load32_le(key + 4 * i);
+    st[12] = counter;
+    for (i = 0; i < 3; i++)
+        st[13 + i] = tls_load32_le(nonce + 4 * i);
+    for (i = 0; i < 16; i++)
+        w[i] = st[i];
+    for (i = 0; i < 10; i++) {
+        TLS_CHACHA_QR(w, 0, 4, 8, 12);
+        TLS_CHACHA_QR(w, 1, 5, 9, 13);
+        TLS_CHACHA_QR(w, 2, 6, 10, 14);
+        TLS_CHACHA_QR(w, 3, 7, 11, 15);
+        TLS_CHACHA_QR(w, 0, 5, 10, 15);
+        TLS_CHACHA_QR(w, 1, 6, 11, 12);
+        TLS_CHACHA_QR(w, 2, 7, 8, 13);
+        TLS_CHACHA_QR(w, 3, 4, 9, 14);
+    }
+    for (i = 0; i < 16; i++)
+        tls_store32_le(out + 4 * i, w[i] + st[i]);
+}
+
+static void tls_chacha20_xor(const u8 key[32], u32 counter,
+                             const u8 nonce[12], const u8 *in,
+                             int len, u8 *out)
+{
+    u8 block[64];
+    int i, n;
+    for (n = 0; n < len; n += 64) {
+        int take = len - n < 64 ? len - n : 64;
+        tls_chacha20_block(key, counter++, nonce, block);
+        for (i = 0; i < take; i++)
+            out[n + i] = (u8)(in[n + i] ^ block[i]);
+    }
+}
+
+/* Poly1305 (RFC 8439 2.5) in 26-bit limbs: r is clamped at
+   load time by the limb masks, the accumulator runs mod
+   2^130 - 5 via the *5 wrap on the top limb's carry. */
+typedef struct {
+    u32 r[5];
+    u32 h[5];
+    u32 pad[4]; /* the s half of the key, as LE words */
+    u8 buf[16];
+    int buflen;
+} tls_poly1305_ctx;
+
+static void tls_poly1305_init(tls_poly1305_ctx *p,
+                              const u8 key[32])
+{
+    u32 t0 = tls_load32_le(key + 0);
+    u32 t1 = tls_load32_le(key + 4);
+    u32 t2 = tls_load32_le(key + 8);
+    u32 t3 = tls_load32_le(key + 12);
+    int i;
+    p->r[0] = t0 & 0x3ffffff;
+    p->r[1] = ((t0 >> 26) | (t1 << 6)) & 0x3ffff03;
+    p->r[2] = ((t1 >> 20) | (t2 << 12)) & 0x3ffc0ff;
+    p->r[3] = ((t2 >> 14) | (t3 << 18)) & 0x3f03fff;
+    p->r[4] = (t3 >> 8) & 0x00fffff;
+    for (i = 0; i < 5; i++)
+        p->h[i] = 0;
+    for (i = 0; i < 4; i++)
+        p->pad[i] = tls_load32_le(key + 16 + 4 * i);
+    p->buflen = 0;
+}
+
+/* absorb one 16-byte block; full = the block carries its
+   implicit 2^128 bit (a whole input block), otherwise the
+   block is the final partial one and already holds the
+   appended 0x01 byte inside data */
+static void tls_poly1305_block(tls_poly1305_ctx *p,
+                               const u8 *data, int full)
+{
+    u32 t0 = tls_load32_le(data + 0);
+    u32 t1 = tls_load32_le(data + 4);
+    u32 t2 = tls_load32_le(data + 8);
+    u32 t3 = tls_load32_le(data + 12);
+    u32 s1 = p->r[1] * 5, s2 = p->r[2] * 5;
+    u32 s3 = p->r[3] * 5, s4 = p->r[4] * 5;
+    u64 d0, d1, d2, d3, d4;
+    u32 c;
+    p->h[0] += t0 & 0x3ffffff;
+    p->h[1] += ((t0 >> 26) | (t1 << 6)) & 0x3ffffff;
+    p->h[2] += ((t1 >> 20) | (t2 << 12)) & 0x3ffffff;
+    p->h[3] += ((t2 >> 14) | (t3 << 18)) & 0x3ffffff;
+    p->h[4] += (t3 >> 8) + (full ? (1u << 24) : 0);
+    d0 = (u64)p->h[0] * p->r[0] + (u64)p->h[1] * s4 +
+         (u64)p->h[2] * s3 + (u64)p->h[3] * s2 +
+         (u64)p->h[4] * s1;
+    d1 = (u64)p->h[0] * p->r[1] + (u64)p->h[1] * p->r[0] +
+         (u64)p->h[2] * s4 + (u64)p->h[3] * s3 +
+         (u64)p->h[4] * s2;
+    d2 = (u64)p->h[0] * p->r[2] + (u64)p->h[1] * p->r[1] +
+         (u64)p->h[2] * p->r[0] + (u64)p->h[3] * s4 +
+         (u64)p->h[4] * s3;
+    d3 = (u64)p->h[0] * p->r[3] + (u64)p->h[1] * p->r[2] +
+         (u64)p->h[2] * p->r[1] + (u64)p->h[3] * p->r[0] +
+         (u64)p->h[4] * s4;
+    d4 = (u64)p->h[0] * p->r[4] + (u64)p->h[1] * p->r[3] +
+         (u64)p->h[2] * p->r[2] + (u64)p->h[3] * p->r[1] +
+         (u64)p->h[4] * p->r[0];
+    c = (u32)(d0 >> 26);
+    p->h[0] = (u32)d0 & 0x3ffffff;
+    d1 += c;
+    c = (u32)(d1 >> 26);
+    p->h[1] = (u32)d1 & 0x3ffffff;
+    d2 += c;
+    c = (u32)(d2 >> 26);
+    p->h[2] = (u32)d2 & 0x3ffffff;
+    d3 += c;
+    c = (u32)(d3 >> 26);
+    p->h[3] = (u32)d3 & 0x3ffffff;
+    d4 += c;
+    c = (u32)(d4 >> 26);
+    p->h[4] = (u32)d4 & 0x3ffffff;
+    p->h[0] += c * 5;
+    c = p->h[0] >> 26;
+    p->h[0] &= 0x3ffffff;
+    p->h[1] += c;
+}
+
+static void tls_poly1305_update(tls_poly1305_ctx *p,
+                                const u8 *msg, int len)
+{
+    int i;
+    while (len > 0) {
+        int take = 16 - p->buflen;
+        if (take > len)
+            take = len;
+        for (i = 0; i < take; i++)
+            p->buf[p->buflen + i] = msg[i];
+        p->buflen += take;
+        msg += take;
+        len -= take;
+        if (p->buflen == 16) {
+            tls_poly1305_block(p, p->buf, 1);
+            p->buflen = 0;
+        }
+    }
+}
+
+static void tls_poly1305_final(tls_poly1305_ctx *p, u8 tag[16])
+{
+    u32 g0, g1, g2, g3, g4, mask, c;
+    u64 f;
+    int i;
+    if (p->buflen > 0) {
+        p->buf[p->buflen] = 1;
+        for (i = p->buflen + 1; i < 16; i++)
+            p->buf[i] = 0;
+        tls_poly1305_block(p, p->buf, 0);
+        p->buflen = 0;
+    }
+    /* fully carry the accumulator */
+    c = p->h[1] >> 26;
+    p->h[1] &= 0x3ffffff;
+    p->h[2] += c;
+    c = p->h[2] >> 26;
+    p->h[2] &= 0x3ffffff;
+    p->h[3] += c;
+    c = p->h[3] >> 26;
+    p->h[3] &= 0x3ffffff;
+    p->h[4] += c;
+    c = p->h[4] >> 26;
+    p->h[4] &= 0x3ffffff;
+    p->h[0] += c * 5;
+    c = p->h[0] >> 26;
+    p->h[0] &= 0x3ffffff;
+    p->h[1] += c;
+    /* g = h + 5 - 2^130; take g instead of h iff h >= p
+       (i.e. g did not borrow, g4's top bit clear) */
+    g0 = p->h[0] + 5;
+    c = g0 >> 26;
+    g0 &= 0x3ffffff;
+    g1 = p->h[1] + c;
+    c = g1 >> 26;
+    g1 &= 0x3ffffff;
+    g2 = p->h[2] + c;
+    c = g2 >> 26;
+    g2 &= 0x3ffffff;
+    g3 = p->h[3] + c;
+    c = g3 >> 26;
+    g3 &= 0x3ffffff;
+    g4 = p->h[4] + c - (1u << 26);
+    mask = (g4 >> 31) - 1; /* h >= p: all ones; h < p: 0 */
+    g0 &= mask;
+    g1 &= mask;
+    g2 &= mask;
+    g3 &= mask;
+    g4 &= mask;
+    mask = ~mask;
+    p->h[0] = (p->h[0] & mask) | g0;
+    p->h[1] = (p->h[1] & mask) | g1;
+    p->h[2] = (p->h[2] & mask) | g2;
+    p->h[3] = (p->h[3] & mask) | g3;
+    p->h[4] = (p->h[4] & mask) | g4;
+    /* serialize h little-endian and add the pad (s) */
+    f = (u64)(p->h[0] | ((p->h[1] & 0x3f) << 26)) + p->pad[0];
+    tls_store32_le(tag + 0, (u32)f);
+    f = (u64)((p->h[1] >> 6) | ((p->h[2] & 0xfff) << 20)) +
+        p->pad[1] + (f >> 32);
+    tls_store32_le(tag + 4, (u32)f);
+    f = (u64)((p->h[2] >> 12) | ((p->h[3] & 0x3ffff) << 14)) +
+        p->pad[2] + (f >> 32);
+    tls_store32_le(tag + 8, (u32)f);
+    f = (u64)((p->h[3] >> 18) | ((p->h[4] & 0xffffff) << 8)) +
+        p->pad[3] + (f >> 32);
+    tls_store32_le(tag + 12, (u32)f);
+}
+
+static void tls_poly1305_mac(const u8 key[32], const u8 *msg,
+                             int len, u8 tag[16])
+{
+    tls_poly1305_ctx p;
+    tls_poly1305_init(&p, key);
+    tls_poly1305_update(&p, msg, len);
+    tls_poly1305_final(&p, tag);
+}
+
+/* the AEAD MAC input of RFC 8439 2.8, fed incrementally:
+   aad || pad16 || ct || pad16 || le64(|aad|) || le64(|ct|) */
+static void tls_chacha_aead_tag(const u8 pkey[32],
+                                const u8 *aad, int alen,
+                                const u8 *ct, int clen,
+                                u8 tag[16])
+{
+    static const u8 zero16[16] = {0};
+    u8 lens[16];
+    tls_poly1305_ctx p;
+    int pad;
+    tls_poly1305_init(&p, pkey);
+    tls_poly1305_update(&p, aad, alen);
+    pad = (16 - (alen & 15)) & 15;
+    if (pad)
+        tls_poly1305_update(&p, zero16, pad);
+    tls_poly1305_update(&p, ct, clen);
+    pad = (16 - (clen & 15)) & 15;
+    if (pad)
+        tls_poly1305_update(&p, zero16, pad);
+    tls_store64_le(lens, (u64)alen);
+    tls_store64_le(lens + 8, (u64)clen);
+    tls_poly1305_update(&p, lens, 16);
+    tls_poly1305_final(&p, tag);
+}
+
+/* one ChaCha20-Poly1305 AEAD operation (RFC 8439 2.8):
+   encrypt or decrypt in place-capable buffers, producing
+   or consuming the 16-byte tag. Returns 0 on success; on
+   decrypt, -1 when the tag differs (nothing is decrypted
+   in that case, matching tls_gcm_crypt's discipline). */
+static int tls_chacha_aead_crypt(const u8 key[32],
+                                 const u8 nonce[12],
+                                 const u8 *aad, int alen,
+                                 const u8 *in, int len,
+                                 u8 *out, u8 tag[16],
+                                 int enc)
+{
+    u8 block[64], pkey[32];
+    int i;
+    tls_chacha20_block(key, 0, nonce, block);
+    for (i = 0; i < 32; i++)
+        pkey[i] = block[i];
+    if (!enc) {
+        u8 want[16];
+        tls_chacha_aead_tag(pkey, aad, alen, in, len, want);
+        for (i = 0; i < 16; i++)
+            if (want[i] != tag[i])
+                return -1;
+        tls_chacha20_xor(key, 1, nonce, in, len, out);
+        return 0;
+    }
+    tls_chacha20_xor(key, 1, nonce, in, len, out);
+    tls_chacha_aead_tag(pkey, aad, alen, out, len, tag);
+    return 0;
+}
 
 typedef struct {
     u32 v[8];
@@ -3089,6 +3427,10 @@ typedef struct {
                                  the suite is known */
     tls_gcm_ctx wgc13, rgc13;
     u8 wiv13[12], riv13[12];
+    u8 wck13[32], rck13[32]; /* TLS-S5: ChaCha20-Poly1305
+                                traffic keys (suite 0x1303
+                                only; the GCM contexts stay
+                                unused on that suite) */
     u8 c_ap13[48], s_ap13[48]; /* application traffic
                                   secrets (KeyUpdate input) */
 } tls_conn;
@@ -3151,6 +3493,25 @@ static int tls_fill(tls_conn *c)
         return 1;
     }
     return n == 0 ? 0 : -1;
+}
+
+/* one TLS 1.3 record AEAD operation on the negotiated
+   suite (RFC 8446 5.2/5.3: the nonce is the traffic IV
+   XOR the record sequence, the AAD is the 5-byte record
+   header - both suite-independent): AES-GCM for
+   0x1301/0x1302, ChaCha20-Poly1305 for 0x1303. wr selects
+   the write (1) or read (0) key set. Returns 0 or -1. */
+static int tls13_aead_crypt(tls_conn *c, int wr,
+                            const u8 nonce[12], const u8 *aad,
+                            int alen, const u8 *in, int len,
+                            u8 *out, u8 tag[16], int enc)
+{
+    if (c->suite == 0x1303)
+        return tls_chacha_aead_crypt(wr ? c->wck13 : c->rck13,
+                                     nonce, aad, alen, in,
+                                     len, out, tag, enc);
+    return tls_gcm_crypt(wr ? &c->wgc13 : &c->rgc13, nonce,
+                         aad, alen, in, len, out, tag, enc);
 }
 
 /* read one record. Payload lands in out (cap bytes); the
@@ -3224,8 +3585,8 @@ static int tls_read_record(tls_conn *c, int *type, u8 *out,
                 aad[i] = c->raw[c->raw_off + i];
             for (i = 0; i < 16; i++)
                 tag[i] = pay[ctlen + i];
-            if (tls_gcm_crypt(&c->rgc13, nonce, aad, 5, pay,
-                              ctlen, out, tag, 0) != 0)
+            if (tls13_aead_crypt(c, 0, nonce, aad, 5, pay,
+                                 ctlen, out, tag, 0) != 0)
                 return TLS_E_PROTO;
             c->rseq++;
             {
@@ -3319,8 +3680,8 @@ static int tls_write_record(tls_conn *c, int type,
         aad[2] = 0x03;
         aad[3] = (u8)(paylen >> 8);
         aad[4] = (u8)paylen;
-        if (tls_gcm_crypt(&c->wgc13, nonce, aad, 5, enc_buf,
-                          len + 1, enc_buf, tag, 1) != 0)
+        if (tls13_aead_crypt(c, 1, nonce, aad, 5, enc_buf,
+                             len + 1, enc_buf, tag, 1) != 0)
             return TLS_E_PROTO;
         for (i = 0; i < 16; i++)
             enc_buf[len + 1 + i] = tag[i];
@@ -3677,12 +4038,24 @@ static void tls13_hrr_rehash(tls_conn *c)
 }
 
 /* install a TLS 1.3 traffic key/IV pair from a traffic
-   secret (RFC 8446 7.3) */
+   secret (RFC 8446 7.3). ck receives the ChaCha20 key when
+   the negotiated suite is 0x1303 (the GCM context is then
+   left untouched); otherwise the key lands in g. The key
+   schedule itself is suite-generic: 0x1303 hashes with
+   SHA-256 exactly like 0x1301, only the record AEAD and
+   its 32-byte key differ. */
 static void tls13_install(tls_conn *c, const u8 *secret,
-                          tls_gcm_ctx *g, u8 iv[12])
+                          tls_gcm_ctx *g, u8 iv[12], u8 *ck)
 {
     u8 key[32];
     int klen = c->suite == 0x1302 ? 32 : 16;
+    if (c->suite == 0x1303) {
+        tls13_expand_label(c->hash13, secret, "key", 0, 0,
+                           ck, 32);
+        tls13_expand_label(c->hash13, secret, "iv", 0, 0,
+                           iv, 12);
+        return;
+    }
     tls13_expand_label(c->hash13, secret, "key", 0, 0, key,
                        klen);
     tls13_expand_label(c->hash13, secret, "iv", 0, 0, iv, 12);
@@ -3711,9 +4084,19 @@ static int tls_build_ch(tls_conn *c, int group_filter,
     for (i = 0; i < 32; i++)
         ch[n++] = sid[i];
     ch[n++] = 0;
-    ch[n++] = 8; /* cipher suites length */
+    ch[n++] = 10; /* cipher suites length */
+    /* TLS 1.3 preference order (TLS-S5): AES-128-GCM
+       first (the suite every 1.3 server has and the one
+       hardware AES makes cheapest), then
+       ChaCha20-Poly1305 (the best software-only AEAD;
+       preferred over AES-256-GCM, whose wider key
+       schedule buys no practical margin at these record
+       sizes), then AES-256-GCM; the two TLS 1.2 ECDHE
+       suites trail. Same order Firefox offers. */
     ch[n++] = 0x13;
     ch[n++] = 0x01; /* TLS_AES_128_GCM_SHA256 */
+    ch[n++] = 0x13;
+    ch[n++] = 0x03; /* TLS_CHACHA20_POLY1305_SHA256 */
     ch[n++] = 0x13;
     ch[n++] = 0x02; /* TLS_AES_256_GCM_SHA384 */
     ch[n++] = 0xC0;
@@ -4401,9 +4784,12 @@ static int tls13_rest(tls_conn *c, tls_sh_info *si, int ccs_sent,
     int cr_ctx_len = 0;
     int sh_blen;
 
-    if (si->suite != 0x1301 && si->suite != 0x1302)
+    if (si->suite != 0x1301 && si->suite != 0x1302 &&
+        si->suite != 0x1303)
         return TLS_E_HANDSHAKE;
     c->suite = si->suite;
+    /* 0x1303 hashes with SHA-256, exactly like 0x1301;
+       only 0x1302 switches the schedule to SHA-384 */
     c->hash13 = si->suite == 0x1302 ? 5 : 4;
     hl = tls13_hlen(c->hash13);
 
@@ -4446,8 +4832,8 @@ static int tls13_rest(tls_conn *c, tls_sh_info *si, int ccs_sent,
         tls13_derive_secret(c->hash13, hssec, "s hs traffic",
                             th, shs);
     }
-    tls13_install(c, shs, &c->rgc13, c->riv13);
-    tls13_install(c, chs, &c->wgc13, c->wiv13);
+    tls13_install(c, shs, &c->rgc13, c->riv13, c->rck13);
+    tls13_install(c, chs, &c->wgc13, c->wiv13, c->wck13);
     c->ver = 13;
     c->rseq = 0;
     c->wseq = 0;
@@ -4618,9 +5004,9 @@ static int tls13_rest(tls_conn *c, tls_sh_info *si, int ccs_sent,
             return r;
     }
     /* switch both directions to the application keys */
-    tls13_install(c, c->c_ap13, &c->wgc13, c->wiv13);
+    tls13_install(c, c->c_ap13, &c->wgc13, c->wiv13, c->wck13);
     c->wseq = 0;
-    tls13_install(c, c->s_ap13, &c->rgc13, c->riv13);
+    tls13_install(c, c->s_ap13, &c->rgc13, c->riv13, c->rck13);
     c->rseq = 0;
     return TLS_OK;
 }
@@ -4777,7 +5163,7 @@ static int tls_read_app(tls_conn *c, u8 *buf, int cap)
                         for (i = 0; i < 48; i++)
                             c->s_ap13[i] = nx[i];
                         tls13_install(c, c->s_ap13, &c->rgc13,
-                                      c->riv13);
+                                      c->riv13, c->rck13);
                         c->rseq = 0;
                         if (req == 1) {
                             u8 kum[5];
@@ -4796,7 +5182,8 @@ static int tls_read_app(tls_conn *c, u8 *buf, int cap)
                             for (i = 0; i < 48; i++)
                                 c->c_ap13[i] = nx[i];
                             tls13_install(c, c->c_ap13,
-                                          &c->wgc13, c->wiv13);
+                                          &c->wgc13, c->wiv13,
+                                          c->wck13);
                             c->wseq = 0;
                         }
                     } else {

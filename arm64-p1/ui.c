@@ -10073,13 +10073,22 @@ static void mus_hit(int tx, int ty)
    (UTF-8, B and Q), DELE on request and QUIT when the app
    is left - the QUIT is what commits deletions server-side,
    exactly like a real client. Honest scope, also stated in
-   CHECKPOINT: this is a TEST mailbox with throwaway
-   credentials compiled in below - no real account is touched;
-   a real-account step swaps the endpoint + credentials on
-   this same protocol path. SMTP-S1 adds the sending half:
-   a compose view (view 2) speaking real SMTP to the host
-   test server (tools/smtp-server.py, :8025) - see the
-   SMTP block after mail_hit(). Still no IMAP.
+   CHECKPOINT: this is a TEST mailbox - no real account is
+   touched; a real-account step swaps the endpoint +
+   credentials on this same protocol path. SMTP-S1 adds the
+   sending half: a compose view (view 2) speaking real SMTP
+   to the host test server (tools/smtp-server.py, :8025) -
+   see the SMTP block after mail_hit(). Still no IMAP.
+   MAIL-S2 adds the security half: SMTP AUTH (PLAIN/LOGIN),
+   STARTTLS + implicit TLS on both protocols (POP3 STLS /
+   POP3S, SMTP STARTTLS / SMTPS) over the guest's own TLS
+   stack, and a persisted account - the settings view
+   (view 3) edits user/password/ports/security modes and
+   saves them to the kv store ("mailacct"); the compiled-in
+   values below are only the factory defaults of the test
+   box, used until a saved account overrides them. The
+   password is never printed to the serial log in any form
+   (the PASS/AUTH payloads are never dumped).
    Errors are surfaced, never papered over: no net device,
    link failure, connect failure and auth failure each get
    their own page text and serial marker.
@@ -10089,11 +10098,37 @@ static void mus_hit(int tx, int ty)
    from go_home() and from open_app() when switching away -
    sends QUIT before the TCP close. */
 #define MAIL_POP_IP IP4(10, 0, 2, 2)
-#define MAIL_POP_PORT 8110
-#define MAIL_USER "alex"          /* test mailbox only */
-#define MAIL_PASS "phoneos-test"  /* test mailbox only */
 #define MAIL_MAXMSG 16
 #define MAIL_BODY_CAP 8192
+
+/* MAIL-S2 account state. The initial values are the
+   MAIL-S1 test box's factory defaults; store_load_all()
+   overrides them from the "mailacct" kv record when one
+   was saved from the settings view. Security modes:
+   0 = plaintext, 1 = STARTTLS/STLS upgrade,
+   2 = implicit TLS. SMTP auth: 0 = none, 1 = PLAIN,
+   2 = LOGIN. */
+static char g_acct_user[32] = "alex";        /* test box */
+static char g_acct_pass[64] = "phoneos-test"; /* test box */
+static int g_acct_pop_port = 8110;
+static int g_acct_pop_mode;    /* factory: plaintext */
+static int g_acct_smtp_port = 8025;
+static int g_acct_smtp_mode;   /* factory: plaintext */
+static int g_acct_smtp_auth;   /* factory: no AUTH */
+
+/* MAIL-S2 TLS transport for the mail session, implemented
+   with the web TLS glue further down (the tls_xport type
+   lives there). mail_tls_begin() runs the handshake on the
+   already-connected mail TCP slot; on success the POP3 /
+   SMTP I/O below transparently switches to TLS records. */
+static int g_mail_tls_on;
+static int mail_tls_begin(const char *name, const char *tag,
+                          const char *mode);
+static void mail_tls_end(void);
+static int mail_tls_write(const u8 *p, int n);
+static int mail_tls_read(u8 *p, int cap);
+/* the mail account saver, with the other store savers */
+static void store_save_mailacct(void);
 
 struct mail_msg {
     char from[128];
@@ -10106,9 +10141,11 @@ struct mail_msg {
 
 static struct mail_msg g_mail_msgs[MAIL_MAXMSG];
 static int g_mail_view;   /* 0 = list, 1 = reading,
-                             2 = composing (SMTP-S1) */
+                             2 = composing (SMTP-S1),
+                             3 = account settings (MAIL-S2) */
 static int g_mail_err;    /* 0 ok, 1 nodev, 2 link,
-                             3 connect, 4 auth, 5 proto */
+                             3 connect, 4 auth, 5 proto,
+                             6 tls (MAIL-S2) */
 static int g_mail_conn;   /* POP3 session open */
 static int g_mail_n;      /* messages in the session */
 static int g_mail_cur;    /* message open in read view */
@@ -10116,12 +10153,24 @@ static int g_mail_page;   /* body page in read view */
 static int g_mail_deleted; /* DELEs this session */
 static int g_pop_off;     /* consumed offset in net_httpbuf */
 static char g_pop_line[1024];
+/* MAIL-S2: decrypted-stream state for TLS sessions -
+   net_httpbuf doubles as the plaintext stream buffer,
+   filled from tls_read_app; g_pop_off keeps its meaning
+   (consumed prefix) across both transports */
+static int g_mtls_len;    /* valid decrypted bytes */
+static int g_mtls_eof;    /* peer closed the TLS session */
 
 /* SMTP-S1 compose view, defined with the SMTP block below */
 static void draw_mail_compose(void);
 static void mail_compose_open(void);
 static void mail_compose_hit(int tx, int ty);
 static void mail_key(int ch);
+/* MAIL-S2 account settings view (view 3), defined with the
+   settings block below the SMTP block */
+static void draw_mail_settings(void);
+static void mail_acct_open(void);
+static void mail_acct_hit(int tx, int ty);
+static void mail_acct_key(int ch);
 
 static int mail_len(const char *s)
 {
@@ -10287,12 +10336,76 @@ static int pred_pop_line(void)
     return TC[g_tcp_cur].fin;
 }
 
+/* MAIL-S2: the TLS twin of pop_readline - same contract,
+   but the bytes come from the TLS record layer: decrypted
+   application data accumulates in net_httpbuf (g_mtls_len
+   valid, g_pop_off consumed) and lines are cut from it.
+   tls_read_app blocks inside the record waits (the xport
+   is in blocking mode); TLS_E_TIMEOUT just means the peer
+   was silent for one wait window, so the loop is governed
+   by an overall 30 s deadline like the plaintext path's
+   net_until budget. */
+static int mtls_readline(void)
+{
+    u64 dl = net_deadline(30000);
+    for (;;) {
+        int i = g_pop_off, len, c, k;
+        while (i < g_mtls_len && net_httpbuf[i] != '\n')
+            i++;
+        if (i < g_mtls_len) {
+            len = i - g_pop_off;
+            if (len > 0 && net_httpbuf[i - 1] == '\r')
+                len--;
+            c = len < (int)sizeof(g_pop_line) - 1
+                    ? len
+                    : (int)sizeof(g_pop_line) - 1;
+            for (k = 0; k < c; k++)
+                g_pop_line[k] =
+                    (char)net_httpbuf[g_pop_off + k];
+            g_pop_line[c] = 0;
+            g_pop_off = i + 1;
+            if (g_pop_off == g_mtls_len) {
+                g_pop_off = 0;
+                g_mtls_len = 0;
+            }
+            return len;
+        }
+        if (g_mtls_eof)
+            return -1;
+        if (rd_cntpct() >= dl)
+            return -1;
+        if (g_mtls_len >= NET_HTTP_CAP) {
+            if (g_pop_off == 0)
+                return -1; /* one line over the whole cap */
+            for (k = 0; k < g_mtls_len - g_pop_off; k++)
+                net_httpbuf[k] = net_httpbuf[g_pop_off + k];
+            g_mtls_len -= g_pop_off;
+            g_pop_off = 0;
+        }
+        {
+            int r = mail_tls_read(net_httpbuf + g_mtls_len,
+                                  NET_HTTP_CAP - g_mtls_len);
+            if (r > 0)
+                g_mtls_len += r;
+            else if (r == 0)
+                g_mtls_eof = 1;
+            else if (r != TLS_E_TIMEOUT)
+                return -1;
+        }
+    }
+}
+
 /* read one CRLF-terminated line into g_pop_line (NUL-ended,
    CRLF stripped); -1 on timeout/close. Lines longer than the
-   buffer are truncated in the copy but consumed whole. */
+   buffer are truncated in the copy but consumed whole.
+   MAIL-S2: dispatches to the TLS twin when the session is
+   encrypted, so every POP3/SMTP consumer above is
+   transport-blind. */
 static int pop_readline(void)
 {
     int i, len, c, k;
+    if (g_mail_tls_on)
+        return mtls_readline();
     if (net_until(pred_pop_line, 20000) != 0)
         return -1;
     i = g_pop_off;
@@ -10319,7 +10432,18 @@ static int pop_readline(void)
 
 static int pop_send(const char *s)
 {
+    if (g_mail_tls_on)
+        return mail_tls_write((const u8 *)s, mail_len(s));
     return tcp_send_data((const u8 *)s, mail_len(s));
+}
+
+/* close the mail session's transport: TLS first (sends
+   close_notify), then the TCP slot. Safe in plaintext
+   sessions (mail_tls_end is a no-op there). */
+static void mail_net_close(void)
+{
+    mail_tls_end();
+    tcp_close();
 }
 
 /* send a command, read its single-line reply into
@@ -10427,7 +10551,7 @@ static void mail_close_session(void)
     u_puts("UI MAIL quit deleted=");
     u_dec((u64)g_mail_deleted);
     u_putc('\n');
-    tcp_close();
+    mail_net_close();
     g_mail_conn = 0;
 }
 
@@ -10458,42 +10582,63 @@ static void mail_open_hook(void)
     TC[g_tcp_cur].rx_cap = NET_HTTP_CAP;
     TC[g_tcp_cur].rx_len = 0;
     g_pop_off = 0;
-    if (tcp_connect(MAIL_POP_IP, (u16)MAIL_POP_PORT) != 0) {
+    if (tcp_connect(MAIL_POP_IP, (u16)g_acct_pop_port) != 0) {
         g_mail_err = 3;
         u_puts("UI MAIL err connect\n");
+        return;
+    }
+    /* MAIL-S2: implicit TLS wraps the connection before
+       the greeting; STLS upgrades after it (below) */
+    if (g_acct_pop_mode == 2 &&
+        mail_tls_begin("mail.alex.local", "MAIL", "tls") != 0) {
+        g_mail_err = 6;
+        u_puts("UI MAIL err tls\n");
+        mail_net_close();
         return;
     }
     if (pop_readline() < 0 || !mail_starts(g_pop_line, "+OK")) {
         g_mail_err = 5;
         u_puts("UI MAIL err proto\n");
-        tcp_close();
+        mail_net_close();
         return;
     }
+    if (g_acct_pop_mode == 1) {
+        /* STLS: a server that refuses the upgrade is a
+           TLS failure, never a silent plaintext login */
+        if (pop_cmd("STLS") != 1 ||
+            mail_tls_begin("mail.alex.local", "MAIL",
+                           "stls") != 0) {
+            g_mail_err = 6;
+            u_puts("UI MAIL err tls\n");
+            mail_net_close();
+            return;
+        }
+    }
     {
-        char cmd[48];
+        char cmd[112];
         int r;
         s_copy(cmd, "USER ");
-        s_cat(cmd, MAIL_USER);
+        s_cat(cmd, g_acct_user);
         r = pop_cmd(cmd);
         if (r != 1) {
             g_mail_err = 5;
             u_puts("UI MAIL err proto\n");
-            tcp_close();
+            mail_net_close();
             return;
         }
         s_copy(cmd, "PASS ");
-        s_cat(cmd, MAIL_PASS);
+        s_cat(cmd, g_acct_pass);
         r = pop_cmd(cmd);
         if (r == 0) {
             g_mail_err = 4;
             u_puts("UI MAIL err auth\n");
-            tcp_close();
+            mail_net_close();
             return;
         }
         if (r != 1) {
             g_mail_err = 5;
             u_puts("UI MAIL err proto\n");
-            tcp_close();
+            mail_net_close();
             return;
         }
     }
@@ -10618,15 +10763,27 @@ static void draw_text_trunc(int x, int y, int scale, u32 color,
     draw_text(x, y, scale, color, buf);
 }
 
+/* MAIL-S2: the account-settings entry chip, drawn on the
+   list view AND on the error page (a wrong password can
+   only be fixed from here). Geometry mirrors the header's
+   back button; mail_hit tests the same rectangle. */
+static void draw_mail_acct_chip(void)
+{
+    fill_round_rect(796, 96, 254, 88, 20, PX(30, 38, 70));
+    draw_text_c(923, 122, 1, COL_WHITE, "账户设置");
+}
+
 static void draw_mail_list(void)
 {
     int i, k = 0;
     char tb[48];
     draw_app_header("邮箱");
+    draw_mail_acct_chip();
     if (g_mail_err) {
-        static const char *err_txt[6] = {
+        static const char *err_txt[7] = {
             "", "无网络设备", "网络连接失败", "连接服务器失败",
-            "登录失败：账号或密码错误", "服务器应答异常"};
+            "登录失败：账号或密码错误", "服务器应答异常",
+            "加密连接失败"};
         draw_text_c(UI_W / 2, 500, 2, PX(248, 113, 113),
                     err_txt[g_mail_err]);
         draw_text_c(UI_W / 2, 620, 1, PX(148, 163, 184),
@@ -10660,8 +10817,11 @@ static void draw_mail_list(void)
     fill_round_rect(60, 2130, UI_W - 120, 130, 36,
                     PX(37, 99, 235));
     draw_text_c(UI_W / 2, 2165, 2, COL_WHITE, "写信");
-    draw_text_c(UI_W / 2, 2300, 1, PX(148, 163, 184),
-                "测试邮箱 alex@alex.local · POP3 收信");
+    tb[0] = 0;
+    s_cat(tb, "测试邮箱 ");
+    s_cat(tb, g_acct_user);
+    s_cat(tb, "@alex.local · POP3 收信");
+    draw_text_c(UI_W / 2, 2300, 1, PX(148, 163, 184), tb);
 }
 
 static void draw_mail_line(const char *ls, const char *le,
@@ -10743,7 +10903,9 @@ static void draw_mail_read(void)
 
 static void draw_mail(void)
 {
-    if (g_mail_view == 2)
+    if (g_mail_view == 3)
+        draw_mail_settings();
+    else if (g_mail_view == 2)
         draw_mail_compose();
     else if (g_mail_view == 1 && g_mail_cur >= 0)
         draw_mail_read();
@@ -10754,6 +10916,19 @@ static void draw_mail(void)
 static void mail_hit(int tx, int ty)
 {
     int i, k;
+    if (g_mail_view == 3) {
+        mail_acct_hit(tx, ty);
+        return;
+    }
+    /* MAIL-S2: the settings chip is live even on the error
+       page - it is the only way to fix a bad password */
+    if (g_mail_view == 0 && tx >= 796 && tx < 1050 &&
+        ty >= 96 && ty < 184) {
+        mail_acct_open();
+        draw_mail();
+        present();
+        return;
+    }
     if (g_mail_err)
         return;
     if (g_mail_view == 2) {
@@ -10854,18 +11029,27 @@ static void mail_hit(int tx, int ty)
    RCPT TO, DATA with dot-stuffing and CRLF normalisation,
    QUIT. Honest scope, also in CHECKPOINT: TEST endpoint
    with the same throwaway identity as the POP3 side
-   (alex@alex.local), no AUTH, no TLS, one recipient, no
-   attachments. Failures are classified by stage and shown
-   on the compose page with the server's reply code - a
-   rejected recipient is a failure, never a fake success.
+   (alex@alex.local), one recipient, no attachments.
+   MAIL-S2 upgrades the session per the saved account:
+   STARTTLS or implicit TLS (tools/mail-secure-server.py)
+   and AUTH PLAIN/LOGIN when configured - with an explicit
+   failure, never a silent downgrade, when the server does
+   not offer what the account requires. Failures are
+   classified by stage and shown on the compose page with
+   the server's reply code - a rejected recipient is a
+   failure, never a fake success.
    The mail code drives one connection (slot 0), so sending
    first ends the POP3 session (QUIT, committing DELEs);
    after the SMTP session the POP3 session is reopened,
    which refreshes the inbox - after a successful send the
    delivered message is already listed. */
 #define MAIL_SMTP_IP IP4(10, 0, 2, 2)
-#define MAIL_SMTP_PORT 8025
-#define MAIL_FROM_ADDR "alex@alex.local"
+/* MAIL-S2: the From identity follows the account user */
+static void mail_from_addr(char *out)
+{
+    s_copy(out, g_acct_user);
+    s_cat(out, "@alex.local");
+}
 #define SMTP_TO_CAP 64
 #define SMTP_SUBJ_CAP 160
 #define SMTP_BODY_CAP 4096
@@ -10881,7 +11065,8 @@ static int g_smtp_field;      /* 0 to, 1 subject, 2 body */
 static int g_smtp_fail;       /* 0 none, else stage:
                                  1 connect, 2 greet, 3 ehlo,
                                  4 mail, 5 rcpt, 6 data,
-                                 7 body reply, 8 empty rcpt */
+                                 7 body reply, 8 empty rcpt,
+                                 9 auth, 10 tls (MAIL-S2) */
 static int g_smtp_fail_code;  /* SMTP reply code, 0 if none */
 static char g_smtp_wire[SMTP_WIRE_CAP];
 
@@ -11032,13 +11217,168 @@ static int smtp_cmd(const char *cmd)
     return smtp_reply();
 }
 
+/* ---------- MAIL-S2: EHLO capabilities + AUTH ----------
+   smtp_ehlo() reads the multiline 250 reply line by line
+   (smtp_reply would keep only the final line) and records
+   the capabilities the security flow depends on: STARTTLS
+   presence, the AUTH mechanism list and SIZE. The parse is
+   case-insensitive on the extension names, per RFC 5321. */
+static int g_smtp_cap_starttls;
+static int g_smtp_cap_plain;
+static int g_smtp_cap_login;
+static int g_smtp_cap_size;   /* advertised SIZE, 0 = none */
+
+static int smtp_ci_eq(const char *a, const char *b, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z')
+            x += 32;
+        if (y >= 'A' && y <= 'Z')
+            y += 32;
+        if (x != y)
+            return 0;
+    }
+    return 1;
+}
+
+/* whole-word search for tok in a space-separated list */
+static int smtp_word_in(const char *list, const char *tok)
+{
+    int tl = mail_len(tok);
+    const char *p = list;
+    while (*p) {
+        while (*p == ' ')
+            p++;
+        if (smtp_ci_eq(p, tok, tl) &&
+            (p[tl] == 0 || p[tl] == ' '))
+            return 1;
+        while (*p && *p != ' ')
+            p++;
+    }
+    return 0;
+}
+
+static int smtp_ehlo(void)
+{
+    int code = -1;
+    g_smtp_cap_starttls = 0;
+    g_smtp_cap_plain = 0;
+    g_smtp_cap_login = 0;
+    g_smtp_cap_size = 0;
+    if (pop_send("EHLO alex.local") != 0 ||
+        pop_send("\r\n") != 0)
+        return -1;
+    for (;;) {
+        const char *t;
+        if (pop_readline() < 0)
+            return -1;
+        if (code < 0) {
+            if (g_pop_line[0] >= '0' && g_pop_line[0] <= '9' &&
+                g_pop_line[1] >= '0' && g_pop_line[1] <= '9' &&
+                g_pop_line[2] >= '0' && g_pop_line[2] <= '9')
+                code = (g_pop_line[0] - '0') * 100 +
+                       (g_pop_line[1] - '0') * 10 +
+                       (g_pop_line[2] - '0');
+            else
+                return -2;
+        }
+        t = g_pop_line + 4; /* past "250-"/"250 " */
+        if (smtp_ci_eq(t, "STARTTLS", 8) &&
+            (t[8] == 0 || t[8] == ' '))
+            g_smtp_cap_starttls = 1;
+        else if (smtp_ci_eq(t, "AUTH ", 5)) {
+            if (smtp_word_in(t + 5, "PLAIN"))
+                g_smtp_cap_plain = 1;
+            if (smtp_word_in(t + 5, "LOGIN"))
+                g_smtp_cap_login = 1;
+        } else if (smtp_ci_eq(t, "AUTH=", 5)) {
+            /* the broken-but-seen "250-AUTH=PLAIN" form */
+            if (smtp_word_in(t + 5, "PLAIN"))
+                g_smtp_cap_plain = 1;
+            if (smtp_word_in(t + 5, "LOGIN"))
+                g_smtp_cap_login = 1;
+        } else if (smtp_ci_eq(t, "SIZE", 4) &&
+                   (t[4] == ' ' || t[4] == 0)) {
+            int v = 0;
+            t += 4;
+            while (*t == ' ')
+                t++;
+            while (*t >= '0' && *t <= '9') {
+                v = v * 10 + (*t - '0');
+                t++;
+            }
+            g_smtp_cap_size = v;
+        }
+        if (g_pop_line[3] != '-')
+            return code;
+    }
+}
+
+/* AUTH for the configured mechanism. Returns 0 on success,
+   the server's reply code on rejection, -1 on I/O failure
+   and -2 when the mechanism was not advertised in the EHLO
+   capabilities - the caller fails explicitly then; there
+   is no silent downgrade to an unauthenticated send. The
+   credential payloads are never written to the serial
+   log. */
+static int smtp_auth(void)
+{
+    static char cmd[256];
+    static char b64[192];
+    int code;
+    if (g_acct_smtp_auth == 1) {
+        char raw[128];
+        int n = 0, i;
+        if (!g_smtp_cap_plain)
+            return -2;
+        raw[n++] = 0; /* empty authzid */
+        for (i = 0; g_acct_user[i]; i++)
+            raw[n++] = g_acct_user[i];
+        raw[n++] = 0;
+        for (i = 0; g_acct_pass[i]; i++)
+            raw[n++] = g_acct_pass[i];
+        b64_encode(raw, n, b64);
+        s_copy(cmd, "AUTH PLAIN ");
+        s_cat(cmd, b64);
+        code = smtp_cmd(cmd);
+        if (code != 235)
+            return code < 0 ? -1 : code;
+    } else if (g_acct_smtp_auth == 2) {
+        if (!g_smtp_cap_login)
+            return -2;
+        code = smtp_cmd("AUTH LOGIN");
+        if (code != 334)
+            return code < 0 ? -1 : code;
+        b64_encode(g_acct_user, mail_len(g_acct_user), b64);
+        code = smtp_cmd(b64);
+        if (code != 334)
+            return code < 0 ? -1 : code;
+        b64_encode(g_acct_pass, mail_len(g_acct_pass), b64);
+        code = smtp_cmd(b64);
+        if (code != 235)
+            return code < 0 ? -1 : code;
+    } else {
+        return 0;
+    }
+    u_puts("UI SMTP auth ok mech=");
+    u_puts(g_acct_smtp_auth == 1 ? "PLAIN" : "LOGIN");
+    u_putc('\n');
+    return 0;
+}
+
 /* tcp_send_data carries one segment; stream long payloads
-   in 1 KiB chunks */
+   in 1 KiB chunks. MAIL-S2: under TLS the chunks go through
+   the record layer instead. */
 static int smtp_send_raw(const char *s, int n)
 {
     while (n > 0) {
         int c = n > 1024 ? 1024 : n;
-        if (tcp_send_data((const u8 *)s, c) != 0)
+        if (g_mail_tls_on) {
+            if (mail_tls_write((const u8 *)s, c) != 0)
+                return -1;
+        } else if (tcp_send_data((const u8 *)s, c) != 0)
             return -1;
         s += c;
         n -= c;
@@ -11052,12 +11392,15 @@ static int smtp_send_raw(const char *s, int n)
    with a newline - mail_smtp_send normalises that first). */
 static int smtp_build_wire(void)
 {
-    char subj[256], date[48];
+    char subj[256], date[48], from[48];
     int n, i = 0, bol = 1;
     smtp_subj_hdr(subj);
     smtp_date(date);
+    mail_from_addr(from);
     g_smtp_wire[0] = 0;
-    s_cat(g_smtp_wire, "From: " MAIL_FROM_ADDR "\r\n");
+    s_cat(g_smtp_wire, "From: ");
+    s_cat(g_smtp_wire, from);
+    s_cat(g_smtp_wire, "\r\n");
     s_cat(g_smtp_wire, "To: ");
     s_cat(g_smtp_wire, g_smtp_to);
     s_cat(g_smtp_wire, "\r\n");
@@ -11116,9 +11459,10 @@ static void smtp_dump_body(void)
 
 static void smtp_fail(int stage, int code)
 {
-    static const char *tok[9] = {"", "connect", "greet",
-                                 "ehlo", "mail", "rcpt",
-                                 "data", "body", "empty"};
+    static const char *tok[11] = {"", "connect", "greet",
+                                  "ehlo", "mail", "rcpt",
+                                  "data", "body", "empty",
+                                  "auth", "tls"};
     g_smtp_fail = stage;
     g_smtp_fail_code = code;
     u_puts("UI SMTP err ");
@@ -11136,6 +11480,10 @@ static const char *smtp_stage_text(int stage)
         return "连接服务器失败";
     if (stage == 5 || stage == 8)
         return "收件人错误";
+    if (stage == 9)
+        return "登录认证失败";
+    if (stage == 10)
+        return "加密连接失败";
     return "服务器应答异常";
 }
 
@@ -11177,8 +11525,15 @@ static void mail_smtp_send(void)
     if (!g_net_bound &&
         (dhcp_bind() != 0 || arp_resolve(g_gw_ip) != 0))
         goto done;
-    if (tcp_connect(MAIL_SMTP_IP, (u16)MAIL_SMTP_PORT) != 0)
+    if (tcp_connect(MAIL_SMTP_IP, (u16)g_acct_smtp_port) != 0)
         goto done;
+    /* MAIL-S2: implicit TLS wraps before the greeting */
+    if (g_acct_smtp_mode == 2) {
+        stage = 10;
+        if (mail_tls_begin("mail.alex.local", "SMTP",
+                           "tls") != 0)
+            goto out;
+    }
     stage = 2;
     code = smtp_reply();
     if (code != 220) {
@@ -11186,13 +11541,58 @@ static void mail_smtp_send(void)
         goto out;
     }
     stage = 3;
-    code = smtp_cmd("EHLO alex.local");
+    code = smtp_ehlo();
     if (code != 250) {
         failcode = code > 0 ? code : 0;
         goto out;
     }
+    /* MAIL-S2: STARTTLS - the server must have advertised
+       it, the upgrade must succeed, and EHLO is re-issued
+       inside the tunnel (RFC 3207 state reset); any
+       failure is a TLS failure, never a plaintext send */
+    if (g_acct_smtp_mode == 1) {
+        stage = 10;
+        if (!g_smtp_cap_starttls)
+            goto out;
+        code = smtp_cmd("STARTTLS");
+        if (code != 220) {
+            failcode = code > 0 ? code : 0;
+            goto out;
+        }
+        if (mail_tls_begin("mail.alex.local", "SMTP",
+                           "starttls") != 0)
+            goto out;
+        stage = 3;
+        code = smtp_ehlo();
+        if (code != 250) {
+            failcode = code > 0 ? code : 0;
+            goto out;
+        }
+    }
+    /* MAIL-S2: AUTH when configured. A mechanism the
+       server did not advertise fails the send explicitly
+       (stage auth, no code) - the message is never sent
+       unauthenticated behind the user's back. */
+    if (g_acct_smtp_auth != 0) {
+        int ar;
+        stage = 9;
+        ar = smtp_auth();
+        if (ar == -2)
+            goto out;
+        if (ar != 0) {
+            failcode = ar > 0 ? ar : 0;
+            goto out;
+        }
+    }
     stage = 4;
-    code = smtp_cmd("MAIL FROM:<" MAIL_FROM_ADDR ">");
+    {
+        char from[48];
+        mail_from_addr(from);
+        s_copy(cmd, "MAIL FROM:<");
+        s_cat(cmd, from);
+        s_cat(cmd, ">");
+    }
+    code = smtp_cmd(cmd);
     if (code != 250) {
         failcode = code > 0 ? code : 0;
         goto out;
@@ -11225,7 +11625,7 @@ out:
     pop_send("QUIT\r\n");
     if (ok)
         smtp_reply(); /* the 221, best effort */
-    tcp_close();
+    mail_net_close();
 done:
     if (ok) {
         u_puts("UI SMTP sent to=");
@@ -11398,8 +11798,15 @@ static void draw_mail_compose(void)
     draw_text_c(280, 2195, 2, COL_WHITE, "发送");
     fill_round_rect(580, 2160, 440, 130, 24, PX(30, 38, 70));
     draw_text_c(800, 2195, 2, COL_WHITE, "取消");
-    draw_text_c(UI_W / 2, 2330, 1, PX(148, 163, 184),
-                "测试邮箱 alex@alex.local · SMTP 发信");
+    {
+        char foot[64];
+        foot[0] = 0;
+        s_cat(foot, "测试邮箱 ");
+        s_cat(foot, g_acct_user);
+        s_cat(foot, "@alex.local · SMTP 发信");
+        draw_text_c(UI_W / 2, 2330, 1, PX(148, 163, 184),
+                    foot);
+    }
 }
 
 static void mail_compose_hit(int tx, int ty)
@@ -11472,10 +11879,301 @@ static void mail_compose_hit(int tx, int ty)
     }
 }
 
+/* ---------- MAIL-S2 account settings (mail view 3) -----
+   Edits a scratch copy of the account; 保存 commits it to
+   g_acct_* and to the kv store ("mailacct"), 取消 drops
+   it. Changes take effect on the next mail open (the live
+   session, if any, keeps the settings it logged in with -
+   the same contract as a desktop mail client). The
+   password field is masked on screen and the password is
+   never written to the serial log: the saved marker names
+   the user, ports, modes and auth choice only. */
+static char g_set_user[32];
+static int g_set_user_len;
+static char g_set_pass[64];
+static int g_set_pass_len;
+static char g_set_popport[8];
+static int g_set_popport_len;
+static char g_set_smtpport[8];
+static int g_set_smtpport_len;
+static int g_set_pop_mode, g_set_smtp_mode, g_set_auth;
+static int g_set_field;  /* 0 user, 1 pass, 2 pop port,
+                            3 smtp port */
+
+static void acct_copy(char *dst, int *lenp, const char *src)
+{
+    int n = 0;
+    while (src[n]) {
+        dst[n] = src[n];
+        n++;
+    }
+    dst[n] = 0;
+    *lenp = n;
+}
+
+static void mail_acct_open(void)
+{
+    acct_copy(g_set_user, &g_set_user_len, g_acct_user);
+    acct_copy(g_set_pass, &g_set_pass_len, g_acct_pass);
+    g_set_popport[0] = 0;
+    s_cat_int(g_set_popport, g_acct_pop_port);
+    g_set_popport_len = mail_len(g_set_popport);
+    g_set_smtpport[0] = 0;
+    s_cat_int(g_set_smtpport, g_acct_smtp_port);
+    g_set_smtpport_len = mail_len(g_set_smtpport);
+    g_set_pop_mode = g_acct_pop_mode;
+    g_set_smtp_mode = g_acct_smtp_mode;
+    g_set_auth = g_acct_smtp_auth;
+    g_set_field = 0;
+    g_mail_view = 3;
+    u_puts("UI MAILACCT open\n");
+}
+
+static void draw_acct_field(int i, const char *label,
+                              const char *val, int masked)
+{
+    int y = 300 + i * 210;
+    char buf[80];
+    int n = 0;
+    const char *p = val;
+    draw_text(80, y, 1, PX(148, 163, 184), label);
+    fill_round_rect(80, y + 44, UI_W - 160, 104, 20,
+                    i == g_set_field ? PX(37, 52, 92)
+                                     : PX(24, 30, 54));
+    while (*p && n < 70) {
+        u32 cp;
+        int nb = utf8_next(p, &cp);
+        if (masked) {
+            buf[n++] = '*';
+        } else {
+            int k;
+            for (k = 0; k < nb && n < 70; k++)
+                buf[n++] = p[k];
+        }
+        p += nb > 0 ? nb : 1;
+    }
+    buf[n] = 0;
+    draw_text(110, y + 72, 2, COL_WHITE, buf);
+    if (i == g_set_field && (now_tenths() / 5) % 2 == 0)
+        draw_text(110 + text_width(buf, 2), y + 72, 2,
+                  COL_WHITE, "|");
+}
+
+static const char *acct_pop_mode_name(int m)
+{
+    return m == 1 ? "STLS" : m == 2 ? "隐式 TLS" : "明文";
+}
+
+static const char *acct_smtp_mode_name(int m)
+{
+    return m == 1 ? "STARTTLS" : m == 2 ? "隐式 TLS" : "明文";
+}
+
+static const char *acct_auth_name(int a)
+{
+    return a == 1 ? "PLAIN" : a == 2 ? "LOGIN" : "无";
+}
+
+static void draw_acct_chip(int row, const char *label,
+                           const char *val)
+{
+    int y = 1180 + row * 150;
+    draw_text(80, y + 34, 1, PX(148, 163, 184), label);
+    fill_round_rect(400, y, 620, 110, 24, PX(30, 38, 70));
+    draw_text_c(710, y + 33, 2, COL_WHITE, val);
+}
+
+static void draw_mail_settings(void)
+{
+    draw_app_header("邮箱");
+    draw_text(60, 196, 2, COL_WHITE, "账户设置");
+    draw_acct_field(0, "用户名", g_set_user, 0);
+    draw_acct_field(1, "密码", g_set_pass, 1);
+    draw_acct_field(2, "收信端口", g_set_popport, 0);
+    draw_acct_field(3, "发信端口", g_set_smtpport, 0);
+    draw_acct_chip(0, "收信安全",
+                   acct_pop_mode_name(g_set_pop_mode));
+    draw_acct_chip(1, "发信安全",
+                   acct_smtp_mode_name(g_set_smtp_mode));
+    draw_acct_chip(2, "发信认证", acct_auth_name(g_set_auth));
+    draw_text_c(UI_W / 2, 1700, 1, PX(148, 163, 184),
+                "保存后写入本机存储 · 下次打开邮箱生效");
+    fill_round_rect(60, 2160, 440, 130, 24, PX(37, 99, 235));
+    draw_text_c(280, 2195, 2, COL_WHITE, "保存");
+    fill_round_rect(580, 2160, 440, 130, 24, PX(30, 38, 70));
+    draw_text_c(800, 2195, 2, COL_WHITE, "取消");
+}
+
+static int acct_parse_port(const char *s, int len)
+{
+    int v = 0, i;
+    if (len == 0)
+        return -1;
+    for (i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return -1;
+        v = v * 10 + (s[i] - '0');
+    }
+    return (v >= 1 && v <= 65535) ? v : -1;
+}
+
+static void mail_acct_save(void)
+{
+    int pp = acct_parse_port(g_set_popport, g_set_popport_len);
+    int sp = acct_parse_port(g_set_smtpport,
+                             g_set_smtpport_len);
+    if (g_set_user_len == 0 || pp < 0 || sp < 0) {
+        u_puts("UI MAILACCT err invalid\n");
+        return; /* stay in the settings view */
+    }
+    s_copy(g_acct_user, g_set_user);
+    s_copy(g_acct_pass, g_set_pass);
+    g_acct_pop_port = pp;
+    g_acct_pop_mode = g_set_pop_mode;
+    g_acct_smtp_port = sp;
+    g_acct_smtp_mode = g_set_smtp_mode;
+    g_acct_smtp_auth = g_set_auth;
+    store_save_mailacct();
+    /* the marker names everything except the password */
+    u_puts("UI MAILACCT saved user=");
+    u_puts(g_acct_user);
+    u_puts(" pop=");
+    u_dec((u64)g_acct_pop_port);
+    u_putc('/');
+    u_dec((u64)g_acct_pop_mode);
+    u_puts(" smtp=");
+    u_dec((u64)g_acct_smtp_port);
+    u_putc('/');
+    u_dec((u64)g_acct_smtp_mode);
+    u_puts(" auth=");
+    u_dec((u64)g_acct_smtp_auth);
+    u_putc('\n');
+    g_mail_view = 0;
+    draw_mail();
+    present();
+}
+
+static void mail_acct_hit(int tx, int ty)
+{
+    int i;
+    for (i = 0; i < 4; i++) {
+        int y = 300 + i * 210;
+        if (tx >= 80 && tx < UI_W - 80 && ty >= y + 44 &&
+            ty < y + 148) {
+            g_set_field = i;
+            u_puts("UI MAILACCT field=");
+            u_dec((u64)i);
+            u_putc('\n');
+            draw_mail();
+            present();
+            return;
+        }
+    }
+    for (i = 0; i < 3; i++) {
+        int y = 1180 + i * 150;
+        if (tx >= 380 && tx < 1040 && ty >= y &&
+            ty < y + 110) {
+            int v;
+            if (i == 0) {
+                g_set_pop_mode = (g_set_pop_mode + 1) % 3;
+                v = g_set_pop_mode;
+            } else if (i == 1) {
+                g_set_smtp_mode = (g_set_smtp_mode + 1) % 3;
+                v = g_set_smtp_mode;
+            } else {
+                g_set_auth = (g_set_auth + 1) % 3;
+                v = g_set_auth;
+            }
+            u_puts("UI MAILACCT cycle row=");
+            u_dec((u64)i);
+            u_puts(" val=");
+            u_dec((u64)v);
+            u_putc('\n');
+            draw_mail();
+            present();
+            return;
+        }
+    }
+    if (ty >= 2160 && ty < 2290) {
+        if (tx >= 60 && tx < 500) {
+            mail_acct_save();
+        } else if (tx >= 580 && tx < 1020) {
+            g_mail_view = 0;
+            u_puts("UI MAILACCT cancel\n");
+            draw_mail();
+            present();
+        }
+    }
+}
+
+static void mail_acct_key(int ch)
+{
+    char *buf;
+    int *lenp, cap, digits = 0;
+    if (g_set_field == 0) {
+        buf = g_set_user;
+        lenp = &g_set_user_len;
+        cap = (int)sizeof(g_set_user);
+    } else if (g_set_field == 1) {
+        buf = g_set_pass;
+        lenp = &g_set_pass_len;
+        cap = (int)sizeof(g_set_pass);
+    } else if (g_set_field == 2) {
+        buf = g_set_popport;
+        lenp = &g_set_popport_len;
+        cap = (int)sizeof(g_set_popport);
+        digits = 1;
+    } else {
+        buf = g_set_smtpport;
+        lenp = &g_set_smtpport_len;
+        cap = (int)sizeof(g_set_smtpport);
+        digits = 1;
+    }
+    if (ch == 0x08) {
+        if (*lenp > 0) {
+            int n = *lenp - 1;
+            while (n > 0 && ((u8)buf[n] & 0xC0) == 0x80)
+                n--;
+            *lenp = n;
+            buf[n] = 0;
+        }
+    } else if (ch == 0x0A) {
+        if (g_set_field < 3) {
+            g_set_field++;
+            u_puts("UI MAILACCT field=");
+            u_dec((u64)g_set_field);
+            u_putc('\n');
+        }
+    } else if (ch >= 0x20 && ch < 0x7F) {
+        if (digits && (ch < '0' || ch > '9'))
+            return;
+        if (*lenp < cap - 1) {
+            buf[(*lenp)++] = (char)ch;
+            buf[*lenp] = 0;
+        }
+    } else if (ch >= 0x80 && !digits) {
+        char u8b[4];
+        int n = utf8_encode((u32)ch, u8b), k;
+        if (*lenp + n < cap) {
+            for (k = 0; k < n; k++)
+                buf[(*lenp)++] = u8b[k];
+            buf[*lenp] = 0;
+        }
+    } else {
+        return;
+    }
+    draw_mail();
+    present();
+}
+
 static void mail_key(int ch)
 {
     char *buf;
     int *lenp, cap, single;
+    if (g_mail_view == 3) {
+        mail_acct_key(ch);
+        return;
+    }
     if (g_smtp_field == 0) {
         buf = g_smtp_to;
         lenp = &g_smtp_to_len;
@@ -16872,6 +17570,7 @@ struct js_net_desc {
     int blen;
 };
 extern int js_net_take(struct js_net_desc *d);
+extern int js_net_peek(struct js_net_desc *d);
 extern void js_net_deliver(int id, int status,
                            const char *body, int blen);
 /* WS-S1: the WebSocket bridge - jsrun.c owns the socket
@@ -17073,13 +17772,59 @@ struct web_extcss {
     int status; /* HTTP status of the fetch (state 1/2) */
     int off, len; /* body slice in web_css_pool (state 1) */
     int rules;  /* rules contributed at the last apply */
+    /* IMPORT-S1: @import targets live in this same table
+       (they count toward the WEB_MAXEXTCSS page cap) */
+    int depth;    /* 0 = document-level (link/style), else
+                     the @import chain depth of this sheet */
+    int applying; /* its body is being parsed right now -
+                     a cyclic @import back into it is
+                     skipped, never recursed */
+    int scanned;  /* web_css_load already scanned its body
+                     for @import statements */
 };
 static struct web_extcss web_extcss_tab[WEB_MAXEXTCSS];
 static int g_web_nextcss_tab;
 static char web_css_pool[WEB_EXTCSS_POOL];
 static int g_web_css_pool_len;
-static int g_web_css_imports; /* @import statements seen and
-                                 skipped (never fetched) */
+static int g_web_css_imports; /* @import statements seen
+                                 (IMPORT-S1: the valid
+                                 leading ones are fetched
+                                 and applied; late or
+                                 media-missed ones are only
+                                 counted, as in CSS-S3) */
+
+/* IMPORT-S1: @import following. A sheet may import other
+   sheets with @import, which per spec is only valid in the
+   sheet's leading statement run (before any rule or other
+   block; @charset may precede). Imported sheets are
+   registered in web_extcss_tab - they count toward the
+   same per-page caps as <link> sheets (at most
+   WEB_MAXEXTCSS sheets total per page, each truncated at
+   WEB_EXTCSS_MAX, the shared 192 KiB pool) - and fetched
+   by web_css_load like link sheets. The chain depth is
+   capped at WEB_CSS_IMPORT_DEPTH hops from a
+   document-level sheet; with the 3-sheet page cap the cap
+   usually binds first, and both limits are stated rather
+   than silent. Relative URLs resolve against the
+   *importing sheet's* URL, level by level. At apply time
+   (the relayout reparse) an imported sheet's rules are
+   parsed at the @import statement's exact position -
+   ahead of the importer's own rules - so the cascade
+   order is the spec's. An @import whose media list does
+   not apply under the CSS-S8 evaluator is registered
+   state 3 and never fetched (the <link media> rule).
+   Cycles cannot hang: a sheet whose body is being parsed
+   is marked applying, and an @import back into it (or
+   into itself) is skipped. */
+#define WEB_CSS_IMPORT_DEPTH 3
+/* parse context of the sheet css_parse_sheet is walking:
+   its base URL (for @import resolution) and chain depth;
+   set by every call site (style block, link sheet, import
+   application), inherited by the @media recursion */
+static char g_css_base[WEB_URL_MAX];
+static int g_css_depth;
+static int g_css_in_media; /* >0 inside an @media block:
+                              @import there is invalid */
 
 static int extcss_find(const char *url)
 {
@@ -19098,6 +19843,115 @@ static int web_fetch_once(const char *url, char *loc, int loccap)
     return web_http_once(url, loc, loccap);
 }
 
+/* ================= MAIL-S2: TLS transport for mail ======
+   The mail section's TLS hooks, implemented here where the
+   tls_xport glue lives. The mail session owns one xport
+   (its own stage/raw/app buffers, like every other TLS
+   consumer in this file); the handshake runs on the mail
+   TCP slot, which the caller has already connected -
+   directly to the server for implicit TLS, or after the
+   plaintext STARTTLS/STLS exchange for the upgrade modes.
+   At the upgrade point the plaintext receive buffer is
+   empty by protocol (the server sends nothing past the
+   220/+OK line before the ClientHello), so rebinding the
+   slot's rx to the TLS stage drops nothing. Trust anchors
+   and verification are the browser's: the TLS-S1 test root
+   plus the public bundle, with the marker naming which
+   anchor verified the chain. */
+static struct tls_xport g_mail_tlsx;
+/* tls_conn keeps a POINTER to its config (tls_init_conn),
+   so the config must outlive the session: it lives in
+   this static, never on mail_tls_begin's stack (a stack
+   config dangles the moment the handshake returns and
+   the first app-data call jumps through a reused frame -
+   the MAIL-S2 first-run hang, EXC with a garbage ELR). */
+static tls_config g_mail_tlscfg;
+
+static int mail_tls_begin(const char *name, const char *tag,
+                          const char *mode)
+{
+    tls_config *cfgp = &g_mail_tlscfg;
+    tls_config cfg;
+    int st;
+    TC[g_tcp_cur].rx = g_mail_tlsx.stage;
+    TC[g_tcp_cur].rx_cap = TLS_STAGE_CAP;
+    TC[g_tcp_cur].rx_len = 0;
+    g_mail_tlsx.tcpi = g_tcp_cur;
+    g_mail_tlsx.rx_off = 0;
+    g_mail_tlsx.block = 1;
+    g_pop_off = 0;
+    g_mtls_len = 0;
+    g_mtls_eof = 0;
+    cfg.io = &g_mail_tlsx;
+    cfg.write_all = tls_io_write;
+    cfg.read_some = tls_io_read;
+    cfg.rng_ctx = 0;
+    cfg.rand_bytes = tls_rng_bytes;
+    cfg.time_ctx = 0;
+    cfg.now = tls_now_epoch;
+    cfg.root_der = TLS_ROOT_CA_DER;
+    cfg.root_der_len = TLS_ROOT_CA_LEN;
+    cfg.roots_blob = TLS_PUB_ROOTS_BLOB;
+    cfg.roots_off = TLS_PUB_ROOTS_OFF;
+    cfg.roots_len = TLS_PUB_ROOTS_LEN;
+    cfg.roots_count = TLS_PUB_ROOTS_COUNT;
+    cfg.server_name = name;
+    cfg.max_empty = 150;
+    cfg.force_group = 0;
+    *cfgp = cfg; /* park it in the static before use */
+    tls_init_conn(&g_mail_tlsx.conn, cfgp);
+    tls_set_buffers(&g_mail_tlsx.conn, g_mail_tlsx.raw,
+                    (int)sizeof(g_mail_tlsx.raw),
+                    g_mail_tlsx.app,
+                    (int)sizeof(g_mail_tlsx.app));
+    st = tls_handshake(&g_mail_tlsx.conn);
+    if (st != TLS_OK) {
+        u_puts("UI ");
+        u_puts(tag);
+        u_puts(" tls err=");
+        u_puts(tls_err_name(st));
+        u_putc('\n');
+        return st;
+    }
+    g_mail_tls_on = 1;
+    u_puts("UI ");
+    u_puts(tag);
+    u_puts(" tls ok mode=");
+    u_puts(mode);
+    u_puts(" suite=");
+    u_hex((u64)g_mail_tlsx.conn.suite);
+    if (g_mail_tlsx.conn.anchor == -1)
+        u_puts(" anchor=test");
+    else if (g_mail_tlsx.conn.anchor >= 0) {
+        u_puts(" anchor=pub");
+        u_dec((u64)g_mail_tlsx.conn.anchor);
+    }
+    u_puts(g_mail_tlsx.conn.ver == 13 ? " ver=1.3"
+                                      : " ver=1.2");
+    u_putc('\n');
+    return 0;
+}
+
+static void mail_tls_end(void)
+{
+    if (!g_mail_tls_on)
+        return;
+    tls_close(&g_mail_tlsx.conn);
+    g_mail_tls_on = 0;
+}
+
+static int mail_tls_write(const u8 *p, int n)
+{
+    return tls_write_app(&g_mail_tlsx.conn, p, n) == TLS_OK
+               ? 0
+               : -1;
+}
+
+static int mail_tls_read(u8 *p, int cap)
+{
+    return tls_read_app(&g_mail_tlsx.conn, p, cap);
+}
+
 /* ================= TLS-S4: concurrent TLS sessions =====
    TCP-S2 made plain-http subresources parallel but every
    https fetch still ran through the one serial session
@@ -19138,8 +19992,12 @@ static int web_fetch_once(const char *url, char *loc, int loccap)
    deadlines 20 s connect / 15 s tunnel / 30 s total.
    No session reuse (every job opens a fresh tunnel +
    handshake, like the serial walk). The inherently
-   serial walks - the main document, form posts, JSF
-   fetch/XHR - keep using tls_https_get on tls_serial. */
+   serial walks - the main document, form posts - keep
+   using tls_https_get on tls_serial. JSF-S2: script
+   fetch/XHR drives these same sessions incrementally
+   from its pump (tls_sess_launch / tls_sess_step are
+   the shared transport; completion policy differs per
+   consumer and stays with the consumer). */
 #define TLS_PAR_N 4
 
 struct tls_pslot {
@@ -19170,6 +20028,12 @@ struct tls_pjob {
     int ver;    /* negotiated version (12 / 13) */
     int suite, anchor;
     int blen;   /* body bytes of the final response */
+    /* JSF-S2: in-tunnel method + request body (the
+       loader's jobs never set these: GET, no body) */
+    int post;
+    const char *req_body; /* points into the consumer's
+                             own storage (a jsf_job) */
+    int req_blen;
     /* per-attempt state */
     char host[320];
     char name[256];
@@ -19259,14 +20123,18 @@ static int tls_par_build_connect(struct tls_pjob *j,
     return n;
 }
 
-/* the origin-form GET inside the tunnel (the serial
-   walk's construction, per job; GET only) */
+/* the origin-form request inside the tunnel (the
+   serial walk's construction, per job). GET for the
+   loader's jobs; JSF-S2 adds the serial walk's POST
+   shape for script jobs (j->post): urlencoded body
+   after the headers, -1 when it cannot fit whole -
+   the serial walk fails the same way) */
 static int tls_par_build_get(struct tls_pjob *j,
                              char *req, int cap)
 {
     int n = 0;
     const char *s;
-    for (s = "GET "; *s; s++)
+    for (s = j->post ? "POST " : "GET "; *s; s++)
         req[n++] = *s;
     for (s = j->path; *s && n < 1100; s++)
         req[n++] = *s;
@@ -19291,8 +20159,34 @@ static int tls_par_build_get(struct tls_pjob *j,
             req[n++] = '\n';
         }
     }
+    if (j->post) {
+        for (s = "Content-Type: application/x-www-form-"
+                 "urlencoded\r\nContent-Length: "; *s; s++)
+            req[n++] = *s;
+        {
+            char tmp[8];
+            int tl = 0, v = j->req_blen;
+            if (v == 0)
+                tmp[tl++] = '0';
+            while (v) {
+                tmp[tl++] = (char)('0' + v % 10);
+                v /= 10;
+            }
+            while (tl > 0)
+                req[n++] = tmp[--tl];
+        }
+        req[n++] = '\r';
+        req[n++] = '\n';
+    }
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n\r\n"; *s; s++)
         req[n++] = *s;
+    if (j->post) {
+        int k;
+        if (n + j->req_blen > cap - 1)
+            return -1;
+        for (k = 0; k < j->req_blen; k++)
+            req[n++] = j->req_body[k];
+    }
     req[n] = 0;
     return n;
 }
@@ -19359,11 +20253,16 @@ static int tls_par_complete(struct tls_pslot *ps,
 }
 
 /* the 2 -> 3 transition: blocking handshake on the
-   job's own session object, then the GET goes out and
-   the session flips to poll-only reads. Returns 1 when
-   the job finished (handshake / write failure). */
-static int tls_par_handshake(struct tls_pslot *ps,
-                             struct tls_pjob *j)
+   job's own session object, then the request goes out
+   and the session flips to poll-only reads. Returns
+   TLS_OK on success or the TLS_E_* failure (markers
+   printed here, as the serial walk prints them); the
+   caller owns failure handling - tls_par_run fails
+   the job, the JSF engine fails the request - which
+   is what lets JSF-S2 drive sessions one pump pass at
+   a time through tls_sess_step below. */
+static int tls_sess_handshake(struct tls_pslot *ps,
+                              struct tls_pjob *j)
 {
     int st;
     ps->cfg.io = &ps->x;
@@ -19394,8 +20293,7 @@ static int tls_par_handshake(struct tls_pslot *ps,
         u_puts("UI WEB tls err=");
         u_puts(tls_err_name(st));
         u_putc('\n');
-        tls_par_fail(ps, j, st);
-        return 1;
+        return st;
     }
     /* the tls-ok marker, same shape as the serial walk */
     u_puts("UI WEB tls ok suite=");
@@ -19413,6 +20311,12 @@ static int tls_par_handshake(struct tls_pslot *ps,
     u_putc('\n');
     j->req_len = tls_par_build_get(j, j->req,
                                    (int)sizeof(j->req));
+    if (j->req_len < 0) {
+        /* POST body cannot fit the request buffer:
+           the serial walk fails this the same way */
+        u_puts("UI WEB tls err=io\n");
+        return TLS_E_IO;
+    }
     ps->live = 1;
     ps->cfg.max_empty = 1; /* poll-only from here: an empty
                               poll pair means would-block */
@@ -19420,26 +20324,26 @@ static int tls_par_handshake(struct tls_pslot *ps,
     if (tls_write_app(&ps->x.conn, (const u8 *)j->req,
                       j->req_len) != TLS_OK) {
         u_puts("UI WEB tls err=io\n");
-        tls_par_fail(ps, j, TLS_E_IO);
-        return 1;
+        return TLS_E_IO;
     }
     ps->resp_len = 0;
-    return 0;
+    return TLS_OK;
 }
 
 /* one cooperative pass over a phase-3 job: drain what
-   has arrived, complete / fail the job when the stream
-   ends, an error bites, the buffer fills or the total
-   deadline passes. Returns 1 when the job finished. */
-static int tls_par_drain(struct tls_pslot *ps,
-                         struct tls_pjob *j, u64 now,
-                         u64 freq)
+   has arrived. Returns 1 when the response is complete
+   (ps->resp / ps->resp_len ready for the caller's
+   split), -1 on failure (j->err set, marker printed),
+   0 while more is expected. */
+static int tls_sess_drain(struct tls_pslot *ps,
+                          struct tls_pjob *j, u64 now,
+                          u64 freq)
 {
     int k;
     for (k = 0; k < 32; k++) {
         int rd;
         if (ps->resp_len >= NET_HTTP_CAP)
-            return tls_par_complete(ps, j);
+            return 1;
         rd = tls_read_app(&ps->x.conn, ps->resp + ps->resp_len,
                           NET_HTTP_CAP - ps->resp_len);
         if (rd > 0) {
@@ -19447,23 +20351,127 @@ static int tls_par_drain(struct tls_pslot *ps,
             continue;
         }
         if (rd == 0)
-            return tls_par_complete(ps, j);
+            return 1;
         if (rd == TLS_E_TIMEOUT)
             break; /* would-block: retry next pass */
         u_puts("UI WEB tls err=");
         u_puts(tls_err_name(rd));
         u_putc('\n');
-        tls_par_fail(ps, j, rd);
-        return 1;
+        j->err = rd;
+        return -1;
     }
     if (now - j->t_start >= 30 * freq) {
         if (ps->resp_len > 0)
-            return tls_par_complete(ps, j);
+            return 1;
         u_puts("UI WEB tls err=timeout\n");
-        tls_par_fail(ps, j, TLS_E_TIMEOUT);
-        return 1;
+        j->err = TLS_E_TIMEOUT;
+        return -1;
     }
     return 0;
+}
+
+/* launch one job into a pool slot (the tls_par_run
+   launch block, factored out for JSF-S2): parse the
+   URL, claim the slot, open the TCP connection to
+   the web proxy. jobidx is the consumer's own index
+   bookkeeping (-1 when it has none). */
+static void tls_sess_launch(struct tls_pslot *ps,
+                            struct tls_pjob *j, int slot,
+                            int jobidx)
+{
+    tls_pjob_parse(j);
+    ps->busy = 1;
+    ps->live = 0;
+    ps->job = jobidx;
+    ps->resp_len = 0;
+    ps->x.tcpi = slot;
+    ps->x.rx_off = 0;
+    ps->x.block = 0;
+    j->slot = slot;
+    tcp_xstart(&TC[slot], NET_WEB_IP, (u16)NET_WEB_PORT,
+               ps->x.stage, TLS_STAGE_CAP);
+    j->phase = 1;
+    j->t_start = j->t_tx = rd_cntpct();
+}
+
+/* advance one session through its phases (1 tcp
+   connect, 2 CONNECT tunnel + handshake, 3 read).
+   Same return contract as tls_sess_drain: 1 response
+   complete, -1 failed (j->err set), 0 in progress.
+   The caller owns what happens next (split, redirect,
+   release, deliver) - tls_par_run and the JSF engine
+   share the transport, not the completion policy. */
+static int tls_sess_step(struct tls_pslot *ps,
+                         struct tls_pjob *j, u64 now,
+                         u64 freq)
+{
+    struct tcp_conn *c = &TC[j->slot];
+    if (j->phase == 1) {
+        if (c->rst) {
+            u_puts("UI WEB tls err=io\n");
+            j->err = TLS_E_IO;
+            return -1;
+        }
+        if (c->state == 2) {
+            j->req_len = tls_par_build_connect(
+                j, j->req, (int)sizeof(j->req));
+            j->req_seq = c->snd_nxt;
+            tcp_xsend(c, j->req_seq, (const u8 *)j->req,
+                      j->req_len);
+            j->t_tx = now;
+            j->phase = 2;
+            return 0;
+        }
+        if (now - j->t_tx >= 2 * freq) {
+            if (now - j->t_start >= 20 * freq) {
+                u_puts("UI WEB tls err=io\n");
+                j->err = TLS_E_IO;
+                return -1;
+            }
+            tcp_xsyn(c);
+            j->t_tx = now;
+        }
+        return 0;
+    }
+    if (j->phase == 2) {
+        int hend = -1, k, st;
+        for (k = 0; k + 3 < c->rx_len; k++) {
+            if (ps->x.stage[k] == '\r' &&
+                ps->x.stage[k + 1] == '\n' &&
+                ps->x.stage[k + 2] == '\r' &&
+                ps->x.stage[k + 3] == '\n') {
+                hend = k + 4;
+                break;
+            }
+        }
+        if (hend >= 0) {
+            if (c->rx_len < 12 ||
+                !(ps->x.stage[9] == '2' &&
+                  ps->x.stage[10] == '0' &&
+                  ps->x.stage[11] == '0')) {
+                u_puts("UI WEB tls err=io\n");
+                j->err = TLS_E_IO;
+                return -1;
+            }
+            ps->x.rx_off = hend;
+            st = tls_sess_handshake(ps, j);
+            if (st != TLS_OK) {
+                j->err = st;
+                return -1;
+            }
+            j->phase = 3;
+            return 0;
+        }
+        if (c->rst || c->fin ||
+            now - j->t_start >= 15 * freq) {
+            u_puts("UI WEB tls err=io\n");
+            j->err = TLS_E_IO;
+            return -1;
+        }
+        return 0;
+    }
+    /* phase 3: cooperative read */
+    return tls_sess_drain(ps, j, now, freq);
 }
 
 /* run a batch of https GET jobs, at most TLS_PAR_N
@@ -19491,7 +20499,6 @@ static int tls_par_run(struct tls_pjob *jobs, int njobs,
         /* launch queued jobs into free sessions */
         for (i = 0; i < njobs; i++) {
             struct tls_pjob *j = &jobs[i];
-            struct tls_pslot *ps;
             if (j->phase != 0)
                 continue;
             for (s = 0; s < TLS_PAR_N; s++)
@@ -19499,21 +20506,7 @@ static int tls_par_run(struct tls_pjob *jobs, int njobs,
                     break;
             if (s == TLS_PAR_N)
                 break;
-            ps = &tls_pool[s];
-            tls_pjob_parse(j);
-            ps->busy = 1;
-            ps->live = 0;
-            ps->job = i;
-            ps->resp_len = 0;
-            ps->x.tcpi = s;
-            ps->x.rx_off = 0;
-            ps->x.block = 0;
-            j->slot = s;
-            tcp_xstart(&TC[s], NET_WEB_IP,
-                       (u16)NET_WEB_PORT, ps->x.stage,
-                       TLS_STAGE_CAP);
-            j->phase = 1;
-            j->t_start = j->t_tx = rd_cntpct();
+            tls_sess_launch(&tls_pool[s], j, s, i);
         }
         net_pump();
         {
@@ -19524,75 +20517,25 @@ static int tls_par_run(struct tls_pjob *jobs, int njobs,
             if (n3 > peak)
                 peak = n3;
         }
-        /* progress every launched job */
+        /* progress every launched job one step; the
+           step shares its transport with the JSF engine
+           (JSF-S2) - completion policy stays here:
+           split / redirect / deliver via tls_par_complete
+           and tls_par_fail, counted exactly as before */
         for (i = 0; i < njobs; i++) {
             struct tls_pjob *j = &jobs[i];
             struct tls_pslot *ps;
-            struct tcp_conn *c;
-            u64 now;
+            int r;
             if (j->phase == 0 || j->phase == 4)
                 continue;
             ps = &tls_pool[j->slot];
-            c = &TC[j->slot];
-            now = rd_cntpct();
-            if (j->phase == 1) {
-                if (c->rst) {
-                    u_puts("UI WEB tls err=io\n");
-                    tls_par_fail(ps, j, TLS_E_IO);
-                    finished++;
-                } else if (c->state == 2) {
-                    j->req_len = tls_par_build_connect(
-                        j, j->req, (int)sizeof(j->req));
-                    j->req_seq = c->snd_nxt;
-                    tcp_xsend(c, j->req_seq,
-                              (const u8 *)j->req, j->req_len);
-                    j->t_tx = now;
-                    j->phase = 2;
-                } else if (now - j->t_tx >= 2 * freq) {
-                    if (now - j->t_start >= 20 * freq) {
-                        u_puts("UI WEB tls err=io\n");
-                        tls_par_fail(ps, j, TLS_E_IO);
-                        finished++;
-                    } else {
-                        tcp_xsyn(c);
-                        j->t_tx = now;
-                    }
-                }
-            } else if (j->phase == 2) {
-                int hend = -1, k;
-                for (k = 0; k + 3 < c->rx_len; k++) {
-                    if (ps->x.stage[k] == '\r' &&
-                        ps->x.stage[k + 1] == '\n' &&
-                        ps->x.stage[k + 2] == '\r' &&
-                        ps->x.stage[k + 3] == '\n') {
-                        hend = k + 4;
-                        break;
-                    }
-                }
-                if (hend >= 0) {
-                    if (c->rx_len < 12 ||
-                        !(ps->x.stage[9] == '2' &&
-                          ps->x.stage[10] == '0' &&
-                          ps->x.stage[11] == '0')) {
-                        u_puts("UI WEB tls err=io\n");
-                        tls_par_fail(ps, j, TLS_E_IO);
-                        finished++;
-                    } else {
-                        ps->x.rx_off = hend;
-                        if (tls_par_handshake(ps, j))
-                            finished++;
-                        else
-                            j->phase = 3;
-                    }
-                } else if (c->rst || c->fin ||
-                           now - j->t_start >= 15 * freq) {
-                    u_puts("UI WEB tls err=io\n");
-                    tls_par_fail(ps, j, TLS_E_IO);
-                    finished++;
-                }
-            } else { /* phase 3: cooperative read */
-                if (tls_par_drain(ps, j, now, freq))
-                    finished++;
+            r = tls_sess_step(ps, j, rd_cntpct(), freq);
+            if (r > 0) {
+                tls_par_complete(ps, j);
+                finished++;
+            } else if (r < 0) {
+                tls_par_fail(ps, j, j->err);
+                finished++;
             }
         }
     }
@@ -19607,28 +20550,42 @@ static int tls_par_run(struct tls_pjob *jobs, int njobs,
    call per UI pass while the browser is foreground - so
    the page stays responsive (a tap is dispatched while
    a slow fetch is still in flight; the coexistence leg
-   of the jsnet drive mode proves exactly that). https
-   goes through the serial web_fetch_once walk and runs
-   alone: the TLS stack owns TC[g_tcp_cur] while it runs,
-   so a queued https request waits for the http engine
-   to drain first. Redirects are followed up to
-   JSF_MAXHOPS hops (301/302/303 downgrade a POST to
-   GET, the browser rule); cookies ride along because
-   requests are built by web_build_req/web_build_req2
-   and responses are split by web_split_response, the
-   same pair the page loader uses. Completion is
-   reported with js_net_deliver; page teardown aborts
-   everything via js_host_net_reset. */
-#define JSF_MAX 2
+   of the jsnet drive mode proves exactly that).
+   JSF-S2: https rides the TLS-S4 concurrent engine -
+   each https job owns one tls_pool session, advanced
+   one tls_sess_step per pump pass, so up to JSF_MAX
+   https requests (GET or POST) are in flight at once
+   alongside http ones, sharing the four TC slots; a
+   failure on one session (bad cert, timeout) fails
+   only that request. (JS-S3 ran https through the
+   serial web_fetch_once walk, alone, after the http
+   engine drained; that walk survives only under
+   JSF_S2_SERIAL_BASELINE for A/B measurement.)
+   Redirects are followed up to JSF_MAXHOPS hops
+   (301/302/303 downgrade a POST to GET, the browser
+   rule); cookies ride along because requests are
+   built by web_build_req/web_build_req2 (http) or
+   tls_par_build_get (https) and responses are split
+   by web_split_response, the same paths the page
+   loader uses. Completion is reported with
+   js_net_deliver, in completion order exactly as
+   before; page teardown aborts everything via
+   js_host_net_reset. */
+#define JSF_MAX 4
 #define JSF_MAXHOPS 5
 #define JSF_BODY_MAX 2048
 struct jsf_job {
     int used;
     int id;
-    int slot;  /* TC index, -1 while not launched */
-    int phase; /* 0 queued, 1 connecting, 2 receiving */
+    int slot;  /* TC index (http) / tls_pool index
+                  (https), -1 while not launched */
+    int phase; /* 0 queued, 1 connecting, 2 receiving
+                  (https: 1 once the session launched) */
     int post;
     int hops;
+    int https;
+    struct tls_pjob tj; /* the https session's job
+                           (unused for http jobs) */
     char cur[WEB_URL_MAX];
     char req[2048];
     int req_len;
@@ -19640,10 +20597,14 @@ struct jsf_job {
 static struct jsf_job jsf_jobs[JSF_MAX];
 static u8 jsf_rx[JSF_MAX][NET_HTTP_CAP]
     __attribute__((aligned(16)));
+#ifdef JSF_S2_SERIAL_BASELINE
 /* a taken https request waiting for the http engine to
-   drain (executed by the serial walk, alone) */
+   drain (executed by the serial walk, alone) - the
+   pre-JSF-S2 behaviour, kept only so the jspar drive
+   mode can measure the serial A/B baseline */
 static struct jsf_job jsf_hold;
 static int jsf_hold_used;
+#endif
 
 static void jsf_marker(const char *what, int id,
                        const char *tail)
@@ -19661,8 +20622,12 @@ static void jsf_marker(const char *what, int id,
 
 static void jsf_free(struct jsf_job *j)
 {
-    if (j->slot >= 0)
-        tcp_xclose(&TC[j->slot]);
+    if (j->slot >= 0) {
+        if (j->https)
+            tls_par_release(&tls_pool[j->slot]);
+        else
+            tcp_xclose(&TC[j->slot]);
+    }
     j->slot = -1;
     j->used = 0;
 }
@@ -19836,9 +20801,11 @@ static void jsf_progress(struct jsf_job *j)
     }
 }
 
+#ifdef JSF_S2_SERIAL_BASELINE
 /* run one https request through the serial walk (the
    TLS stack owns the shared slot while it runs, so the
-   pump only calls this with the http engine drained) */
+   pump only calls this with the http engine drained) -
+   pre-JSF-S2 behaviour, A/B baseline only */
 static void jsf_run_serial(struct jsf_job *j)
 {
     static char loc[WEB_URL_MAX], nxt[WEB_URL_MAX];
@@ -19885,6 +20852,135 @@ static void jsf_run_serial(struct jsf_job *j)
                            g_http_len);
     }
 }
+#endif /* JSF_S2_SERIAL_BASELINE */
+
+#ifndef JSF_S2_SERIAL_BASELINE
+/* arm a job's TLS session job from the jsf_job (after
+   a start or a redirect requeue): the pjob borrows the
+   jsf_job's URL and body storage, which outlives the
+   request by construction */
+static void jsf_tls_arm(struct jsf_job *j)
+{
+    struct tls_pjob *tj = &j->tj;
+    memset(tj, 0, sizeof *tj);
+    web_scopy(tj->cur, j->cur, WEB_URL_MAX);
+    tj->slot = -1;
+    tj->phase = 0;
+    tj->status = -1;
+    tj->post = j->post;
+    tj->req_body = j->post ? j->body : 0;
+    tj->req_blen = j->post ? j->blen : 0;
+}
+
+/* claim a free pool session for a queued https job
+   (pool slot and TC slot are the same index; a slot
+   counts as free exactly as in tls_par_run) */
+static int jsf_tls_launch(struct jsf_job *j)
+{
+    int s;
+    for (s = 0; s < TLS_PAR_N; s++)
+        if (!tls_pool[s].busy && TC[s].state == 0)
+            break;
+    if (s == TLS_PAR_N)
+        return 0;
+    tls_sess_launch(&tls_pool[s], &j->tj, s, -1);
+    j->slot = s;
+    j->phase = 1;
+    return 1;
+}
+
+/* one https job's response is complete: split it in
+   the shared buffer (cookie harvest + body carve,
+   exactly like the http path), follow a redirect by
+   requeueing the session job, else deliver */
+static void jsf_https_complete(struct jsf_job *j)
+{
+    static char loc[WEB_URL_MAX], nxt[WEB_URL_MAX];
+    struct tls_pslot *ps = &tls_pool[j->slot];
+    int st;
+    net_copy(net_httpbuf, ps->resp, ps->resp_len);
+    web_scopy(g_ck_ctx_url, j->cur, WEB_URL_MAX);
+    st = web_split_response(ps->resp_len, loc,
+                            (int)sizeof(loc));
+    if (st >= 300 && st < 400 && loc[0] &&
+        j->hops < JSF_MAXHOPS &&
+        web_resolve(j->cur, loc, nxt) == 0) {
+        if (st == 301 || st == 302 || st == 303)
+            j->post = 0; /* the browser downgrade rule */
+        web_scopy(j->cur, nxt, WEB_URL_MAX);
+        j->hops++;
+        tls_par_release(ps);
+        j->slot = -1;
+        j->phase = 0;
+        jsf_tls_arm(j);
+        return;
+    }
+    if (st < 0) {
+        jsf_fail(j, "why=proto");
+        return;
+    }
+    {
+        int id = j->id;
+        char tail[64];
+        int n = 0;
+        const char *p = "status=";
+        while (*p)
+            tail[n++] = *p++;
+        {
+            char num[12];
+            int tl = 0, v = st;
+            if (v == 0)
+                num[tl++] = '0';
+            while (v) {
+                num[tl++] = (char)('0' + v % 10);
+                v /= 10;
+            }
+            while (tl > 0)
+                tail[n++] = num[--tl];
+        }
+        p = " bytes=";
+        while (*p)
+            tail[n++] = *p++;
+        {
+            char num[12];
+            int tl = 0, v = g_http_len;
+            if (v == 0)
+                num[tl++] = '0';
+            while (v) {
+                num[tl++] = (char)('0' + v % 10);
+                v /= 10;
+            }
+            while (tl > 0)
+                tail[n++] = num[--tl];
+        }
+        tail[n] = 0;
+        jsf_free(j);
+        jsf_marker("done", id, tail);
+        js_net_deliver(id, st, g_http_body, g_http_len);
+    }
+}
+
+/* advance one https job by one session step; a failed
+   session fails only this request (the step already
+   printed the UI WEB tls err marker) */
+static void jsf_tls_progress(struct jsf_job *j)
+{
+    u64 freq = rd_cntfrq();
+    int r;
+    if (!freq)
+        freq = 62500000;
+    if (j->phase == 0) {
+        jsf_tls_launch(j);
+        return;
+    }
+    r = tls_sess_step(&tls_pool[j->slot], &j->tj,
+                      rd_cntpct(), freq);
+    if (r > 0)
+        jsf_https_complete(j);
+    else if (r < 0)
+        jsf_fail(j, "why=tls");
+}
+#endif /* !JSF_S2_SERIAL_BASELINE */
 
 static void jsf_start(struct jsf_job *j,
                       const struct js_net_desc *d)
@@ -19909,9 +21005,9 @@ static void jsf_start(struct jsf_job *j,
 }
 
 /* one UI pass of the script network engine: progress
-   in-flight http jobs, run a held https request once
-   the engine is drained, and take new requests from
-   jsrun.c while there is room */
+   in-flight jobs (http incrementally, https one
+   session step each), launch queued ones, and take
+   new requests from jsrun.c while there is room */
 static void jsf_pump(void)
 {
     static int busy;
@@ -19924,45 +21020,73 @@ static void jsf_pump(void)
        in the idle main loop (the TCP-S2 engine does the
        same inside its own loop) */
     net_pump();
-    for (i = 0; i < JSF_MAX; i++)
-        if (jsf_jobs[i].used && jsf_jobs[i].phase != 0)
-            jsf_progress(&jsf_jobs[i]);
     for (i = 0; i < JSF_MAX; i++) {
-        if (!jsf_jobs[i].used)
+        struct jsf_job *j = &jsf_jobs[i];
+        if (!j->used)
             continue;
-        if (jsf_jobs[i].phase == 0)
-            jsf_launch(&jsf_jobs[i]);
-        if (jsf_jobs[i].phase != 0)
+#ifndef JSF_S2_SERIAL_BASELINE
+        if (j->https)
+            jsf_tls_progress(j);
+        else
+#endif
+        if (j->phase != 0)
+            jsf_progress(j);
+    }
+    for (i = 0; i < JSF_MAX; i++) {
+        struct jsf_job *j = &jsf_jobs[i];
+        if (!j->used)
+            continue;
+        if (!j->https && j->phase == 0)
+            jsf_launch(j);
+        if (j->phase != 0)
             inflight++;
     }
-    if (inflight > 0 || jsf_hold_used)
+    if (inflight > 0
+#ifdef JSF_S2_SERIAL_BASELINE
+        || jsf_hold_used
+#endif
+        )
         g_last_activity = rd_cntpct(); /* busy, not idle:
             a page mid-fetch must not auto-lock the
             engine away (the map's precedent) */
+#ifdef JSF_S2_SERIAL_BASELINE
     if (jsf_hold_used && inflight == 0) {
         struct jsf_job j = jsf_hold;
         jsf_hold_used = 0;
         jsf_run_serial(&j);
         inflight = 0;
     }
+#endif
     for (;;) {
         struct js_net_desc d;
         struct jsf_job *j = 0;
         if (inflight >= JSF_MAX)
             break;
-        if (!js_net_take(&d))
+        /* peek before taking: a request is only taken
+           once this pass can accept it (a job slot, or
+           the serial hold in the baseline build) - a
+           take that could not be accepted used to
+           orphan the request in jsrun's table, its
+           promise unsettled forever (JSF-S2) */
+        if (!js_net_peek(&d))
             break;
+#ifdef JSF_S2_SERIAL_BASELINE
         if (web_starts_ci(d.url, "https://")) {
-            if (inflight == 0 && !jsf_hold_used) {
+            if (jsf_hold_used)
+                break; /* stays queued for a later pass */
+            if (!js_net_take(&d))
+                break;
+            if (inflight == 0) {
                 jsf_start(&jsf_hold, &d);
                 jsf_hold_used = 0;
                 jsf_run_serial(&jsf_hold);
-            } else if (!jsf_hold_used) {
+            } else {
                 jsf_start(&jsf_hold, &d);
                 jsf_hold_used = 1;
             }
             break; /* one serial request per pass */
         }
+#endif
         for (i = 0; i < JSF_MAX; i++)
             if (!jsf_jobs[i].used) {
                 j = &jsf_jobs[i];
@@ -19970,8 +21094,17 @@ static void jsf_pump(void)
             }
         if (!j)
             break;
+        if (!js_net_take(&d))
+            break;
         jsf_start(j, &d);
-        jsf_launch(j);
+#ifndef JSF_S2_SERIAL_BASELINE
+        if (web_starts_ci(d.url, "https://")) {
+            j->https = 1;
+            jsf_tls_arm(j);
+            jsf_tls_launch(j);
+        } else
+#endif
+            jsf_launch(j);
         if (j->phase != 0)
             inflight++;
     }
@@ -19986,8 +21119,12 @@ void js_host_net_reset(void)
     int i;
     for (i = 0; i < JSF_MAX; i++)
         if (jsf_jobs[i].used)
-            jsf_free(&jsf_jobs[i]);
+            jsf_free(&jsf_jobs[i]); /* https jobs release
+                                       their pool session
+                                       via jsf_free */
+#ifdef JSF_S2_SERIAL_BASELINE
     jsf_hold_used = 0;
+#endif
 }
 
 /* ================= WS-S1: WebSocket engine ======
@@ -25085,10 +26222,211 @@ static int css_media_applies(const u8 *s, int len)
     return any;
 }
 
+static void css_parse_sheet(const u8 *s, int len);
+
+/* IMPORT-S1: split an @import statement (the slice covers
+   "@import ..." without the trailing ';') into its URL and
+   its trailing media list. Accepts url(".."), url('..'),
+   url(..), ".." and '..' forms. Returns 1 when a URL was
+   extracted; the media slice (possibly empty) is returned
+   as an offset/length into the statement. */
+static int css_import_parse(const u8 *s, int len, char *url,
+                            int cap, int *moff, int *mlen)
+{
+    int i = 7; /* strlen("@import") */
+    int us, ue, n = 0;
+    i = css_skip_ws(s, len, i);
+    *moff = len;
+    *mlen = 0;
+    if (i + 3 <= len && web_lower(s[i]) == 'u' &&
+        web_lower(s[i + 1]) == 'r' && web_lower(s[i + 2]) == 'l') {
+        int j = css_skip_ws(s, len, i + 3);
+        if (j >= len || s[j] != '(')
+            return 0;
+        i = css_skip_ws(s, len, j + 1);
+        if (i < len && (s[i] == '"' || s[i] == '\'')) {
+            char q = (char)s[i];
+            us = ++i;
+            while (i < len && s[i] != q)
+                i++;
+            ue = i;
+            if (i < len)
+                i++; /* the closing quote */
+            i = css_skip_ws(s, len, i);
+            if (i >= len || s[i] != ')')
+                return 0;
+            i++;
+        } else {
+            us = i;
+            while (i < len && s[i] != ')' && s[i] != ' ' &&
+                   s[i] != '\t' && s[i] != '\r' && s[i] != '\n')
+                i++;
+            ue = i;
+            while (i < len && s[i] != ')')
+                i++;
+            if (i >= len)
+                return 0;
+            i++;
+        }
+    } else if (i < len && (s[i] == '"' || s[i] == '\'')) {
+        char q = (char)s[i];
+        us = ++i;
+        while (i < len && s[i] != q)
+            i++;
+        ue = i;
+        if (i < len)
+            i++; /* the closing quote */
+    } else {
+        return 0;
+    }
+    while (ue > us && (s[ue - 1] == ' ' || s[ue - 1] == '\t'))
+        ue--;
+    if (ue <= us)
+        return 0;
+    while (us < ue && n < cap - 1)
+        url[n++] = (char)s[us++];
+    url[n] = 0;
+    if (us < ue)
+        return 0; /* the URL did not fit */
+    i = css_skip_ws(s, len, i);
+    *moff = i;
+    *mlen = len - i;
+    return 1;
+}
+
+/* IMPORT-S1: find-or-register an already-resolved import
+   target in web_extcss_tab. Media that does not apply
+   registers state 3 (counted, never fetched - the
+   CSS-S8/link rule); chain depth beyond
+   WEB_CSS_IMPORT_DEPTH and a full table refuse silently
+   here and are stated in the step record. Returns the
+   entry index or -1. */
+static int css_import_register(const char *resolved,
+                               const u8 *media, int mlen,
+                               int idepth)
+{
+    int ei = extcss_find(resolved);
+    struct web_extcss *e;
+    if (ei >= 0)
+        return ei;
+    if (idepth + 1 > WEB_CSS_IMPORT_DEPTH)
+        return -1;
+    if (g_web_nextcss_tab >= WEB_MAXEXTCSS)
+        return -1;
+    e = &web_extcss_tab[g_web_nextcss_tab];
+    web_scopy(e->url, resolved, WEB_URL_MAX);
+    e->state = mlen > 0 && !css_media_applies(media, mlen)
+                   ? 3
+                   : 0;
+    e->status = 0;
+    e->off = 0;
+    e->len = 0;
+    e->rules = 0;
+    e->depth = idepth + 1;
+    e->applying = 0;
+    e->scanned = 0;
+    return g_web_nextcss_tab++;
+}
+
+/* IMPORT-S1: one @import statement met by css_parse_sheet.
+   Every @import is counted; only a leading one (before
+   any rule/block of its sheet, outside @media) is acted
+   on: its target is registered for web_css_load, and when
+   a fetched body is already cached - the relayout
+   reparse - the target's rules are parsed in place,
+   ahead of the importer's remaining rules. */
+static void css_import_stmt(const u8 *s, int len, int lead)
+{
+    char raw[WEB_URL_MAX];
+    static char resolved[WEB_URL_MAX];
+    int moff, mlen, ei;
+    struct web_extcss *e;
+    g_web_css_imports++;
+    if (!lead || g_css_in_media > 0)
+        return; /* late or nested: counted, ignored */
+    if (!css_import_parse(s, len, raw, (int)sizeof raw,
+                          &moff, &mlen))
+        return;
+    if (web_resolve(g_css_base, raw, resolved) != 0)
+        return;
+    ei = extcss_find(resolved);
+    if (ei < 0) {
+        if (g_dom_reparse)
+            return; /* registration belongs to the first
+                       parse / the load-time scan */
+        ei = css_import_register(resolved, s + moff, mlen,
+                                 g_css_depth);
+        if (ei < 0)
+            return;
+    }
+    e = &web_extcss_tab[ei];
+    if (e->state == 1 && !e->applying &&
+        e->depth <= WEB_CSS_IMPORT_DEPTH) {
+        char save_base[WEB_URL_MAX];
+        int save_depth = g_css_depth, before = g_web_nrules;
+        web_scopy(save_base, g_css_base, WEB_URL_MAX);
+        e->applying = 1;
+        web_scopy(g_css_base, e->url, WEB_URL_MAX);
+        g_css_depth = e->depth;
+        css_parse_sheet((const u8 *)web_css_pool + e->off,
+                        e->len);
+        web_scopy(g_css_base, save_base, WEB_URL_MAX);
+        g_css_depth = save_depth;
+        e->applying = 0;
+        e->rules = g_web_nrules - before;
+    }
+}
+
+/* IMPORT-S1: register the leading @imports of a freshly
+   fetched sheet body (web_css_load cannot run the rule
+   parser - the rules must wait for the relayout reparse -
+   so the fetch frontier is discovered with this walk over
+   the leading statement run only: @charset and @import
+   statements; anything else ends the run). */
+static void css_scan_imports(const u8 *s, int len,
+                             const char *base, int depth)
+{
+    int i = 0;
+    for (;;) {
+        int ps;
+        char raw[WEB_URL_MAX];
+        static char resolved[WEB_URL_MAX];
+        int moff, mlen;
+        i = css_skip_ws(s, len, i);
+        if (i >= len || s[i] == '}')
+            return;
+        ps = i;
+        while (i < len && s[i] != '{' && s[i] != ';') {
+            if (s[i] == '/' && i + 1 < len && s[i + 1] == '*') {
+                i = css_skip_ws(s, len, i);
+                continue;
+            }
+            i++;
+        }
+        if (i >= len || s[i] == '{')
+            return; /* the first rule ends the leading run */
+        if (css_at_name(s + ps, i - ps, "@import")) {
+            if (css_import_parse(s + ps, i - ps, raw,
+                                 (int)sizeof raw,
+                                 &moff, &mlen) &&
+                web_resolve(base, raw, resolved) == 0)
+                css_import_register(resolved, s + ps + moff,
+                                    mlen, depth);
+        } else if (!css_at_name(s + ps, i - ps, "@charset")) {
+            return; /* another statement ends the run */
+        }
+        i++; /* the ';' */
+    }
+}
+
 /* parse one <style> element's text into the rule table */
 static void css_parse_sheet(const u8 *s, int len)
 {
     int i = 0;
+    /* IMPORT-S1: the leading statement run - @import is
+       valid only before any rule, block or other statement
+       of this sheet (a @charset may precede it) */
+    int lead = 1;
     while (i < len) {
         int ps, pe, ds, de;
         char pre[256];
@@ -25111,17 +26449,22 @@ static void css_parse_sheet(const u8 *s, int len)
         if (i >= len)
             break;
         if (s[i] == ';') {
-            /* a statement: @import is counted and skipped
-               (never fetched - the CSS-S3 stated boundary);
-               other statements (@charset ...) are just
-               skipped, as before */
+            /* a statement: @import is counted, and a
+               leading one is registered/fetched/applied
+               (IMPORT-S1; CSS-S3 only counted it); other
+               statements are just skipped, as before, and
+               end the leading run (only @charset may
+               precede an @import) */
             if (css_at_name(s + ps, i - ps, "@import"))
-                g_web_css_imports++;
+                css_import_stmt(s + ps, i - ps, lead);
+            else if (!css_at_name(s + ps, i - ps, "@charset"))
+                lead = 0;
             i++;
             continue;
         }
         pe = i;
         i++; /* the '{' */
+        lead = 0; /* any block ends the leading run */
         if (pe > ps && s[ps] == '@') {
             int bs = i, depth = 1, be;
             while (i < len && depth) {
@@ -25139,7 +26482,9 @@ static void css_parse_sheet(const u8 *s, int len)
             if (css_at_name(s + ps, pe - ps, "@media")) {
                 if (css_media_applies(s + ps + 6, pe - ps - 6)) {
                     g_web_mq_hit++;
+                    g_css_in_media++;
                     css_parse_sheet(s + bs, be - bs);
+                    g_css_in_media--;
                 } else
                     g_web_mq_miss++;
             }
@@ -27824,6 +29169,79 @@ static void tls_selftest(void)
             tls_rsa_pss_verify_digest(
                 root.rsa_mod, root.rsa_mod_len, root.rsa_exp,
                 root.rsa_exp_len, 4, 4, digest, sig) == 0)
+            pass++;
+        else
+            fail++;
+    }
+    {
+        /* TLS-S5: ChaCha20-Poly1305 AEAD against the
+           RFC 8439 A.5 vector (host-validated against the
+           RFC text, a from-the-RFC python reference and
+           openssl interop): encrypt must reproduce the
+           published ciphertext + tag byte for byte, a
+           flipped ciphertext byte must be rejected, and
+           the clean decrypt must round-trip */
+        u8 key[32], nonce[12], aad[12], ct[114], tag[16];
+        u8 back[114], btag[16];
+        static const char pt[] =
+            "Ladies and Gentlemen of the class of '99: "
+            "If I could offer you only one tip for the "
+            "future, sunscreen would be it.";
+        static const u8 want_ct[114] = {
+            0xd3, 0x1a, 0x8d, 0x34, 0x64, 0x8e, 0x60, 0xdb,
+            0x7b, 0x86, 0xaf, 0xbc, 0x53, 0xef, 0x7e, 0xc2,
+            0xa4, 0xad, 0xed, 0x51, 0x29, 0x6e, 0x08, 0xfe,
+            0xa9, 0xe2, 0xb5, 0xa7, 0x36, 0xee, 0x62, 0xd6,
+            0x3d, 0xbe, 0xa4, 0x5e, 0x8c, 0xa9, 0x67, 0x12,
+            0x82, 0xfa, 0xfb, 0x69, 0xda, 0x92, 0x72, 0x8b,
+            0x1a, 0x71, 0xde, 0x0a, 0x9e, 0x06, 0x0b, 0x29,
+            0x05, 0xd6, 0xa5, 0xb6, 0x7e, 0xcd, 0x3b, 0x36,
+            0x92, 0xdd, 0xbd, 0x7f, 0x2d, 0x77, 0x8b, 0x8c,
+            0x98, 0x03, 0xae, 0xe3, 0x28, 0x09, 0x1b, 0x58,
+            0xfa, 0xb3, 0x24, 0xe4, 0xfa, 0xd6, 0x75, 0x94,
+            0x55, 0x85, 0x80, 0x8b, 0x48, 0x31, 0xd7, 0xbc,
+            0x3f, 0xf4, 0xde, 0xf0, 0x8e, 0x4b, 0x7a, 0x9d,
+            0xe5, 0x76, 0xd2, 0x65, 0x86, 0xce, 0xc6, 0x4b,
+            0x61, 0x16,
+        };
+        static const u8 want_tag[16] = {
+            0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a,
+            0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60, 0x06, 0x91,
+        };
+        int ok = 1;
+        for (i = 0; i < 32; i++)
+            key[i] = (u8)(0x80 + i);
+        nonce[0] = 0x07;
+        nonce[1] = nonce[2] = nonce[3] = 0;
+        for (i = 0; i < 8; i++)
+            nonce[4 + i] = (u8)(0x40 + i);
+        aad[0] = 0x50; aad[1] = 0x51; aad[2] = 0x52;
+        aad[3] = 0x53;
+        for (i = 0; i < 8; i++)
+            aad[4 + i] = (u8)(0xc0 + i);
+        if (tls_chacha_aead_crypt(key, nonce, aad, 12,
+                                  (const u8 *)pt, 114,
+                                  ct, tag, 1) != 0 ||
+            !tls_bytes_eq(ct, 114, want_ct, 114) ||
+            !tls_bytes_eq(tag, 16, want_tag, 16))
+            ok = 0;
+        if (ok) {
+            for (i = 0; i < 16; i++)
+                btag[i] = tag[i];
+            ct[57] ^= 1;
+            if (tls_chacha_aead_crypt(key, nonce, aad, 12,
+                                      ct, 114, back, btag,
+                                      0) == 0)
+                ok = 0;
+            ct[57] ^= 1;
+            if (tls_chacha_aead_crypt(key, nonce, aad, 12,
+                                      ct, 114, back, btag,
+                                      0) != 0 ||
+                !tls_bytes_eq(back, 114, (const u8 *)pt,
+                              114))
+                ok = 0;
+        }
+        if (ok)
             pass++;
         else
             fail++;
@@ -35079,6 +36497,11 @@ static void web_parse(const u8 *s, int len)
     g_web_css_imports = 0;
     g_web_mq_hit = 0;
     g_web_mq_miss = 0;
+    /* IMPORT-S1: the sheet-parse context starts clean for
+       every parse (call sites set base/depth per sheet) */
+    g_css_base[0] = 0;
+    g_css_depth = 0;
+    g_css_in_media = 0;
     /* CSS-S4: fresh selector stream state; the bookkeeping
        runs for the duration of this parse (web_parse's
        tail turns it back off) */
@@ -35313,7 +36736,19 @@ static void web_parse(const u8 *s, int len)
                 sel_leaf_event("style", s, p, tend);
                 dom_leaf("style", s, p, tend, s + cs,
                          ce - cs, 1);
-                css_parse_sheet(s + cs, ce - cs);
+                /* IMPORT-S1: an inline sheet's base is the
+                   page URL and its chain depth is 0 */
+                {
+                    static char pb[WEB_URL_MAX];
+                    int pd = g_css_depth;
+                    web_scopy(pb, g_css_base, WEB_URL_MAX);
+                    web_scopy(g_css_base, g_web_url,
+                              WEB_URL_MAX);
+                    g_css_depth = 0;
+                    css_parse_sheet(s + cs, ce - cs);
+                    web_scopy(g_css_base, pb, WEB_URL_MAX);
+                    g_css_depth = pd;
+                }
                 continue;
             }
             if (!closing && s_eq(name, "link")) {
@@ -35345,12 +36780,31 @@ static void web_parse(const u8 *s, int len)
                         int ei = extcss_find(resolved);
                         if (ei >= 0 &&
                             web_extcss_tab[ei].state == 1) {
+                            struct web_extcss *e =
+                                &web_extcss_tab[ei];
                             int before = g_web_nrules;
+                            /* IMPORT-S1: the sheet's own URL
+                               is the base for its @imports,
+                               its chain depth rides along;
+                               the applying flag bars a
+                               cyclic @import back into it */
+                            static char pb[WEB_URL_MAX];
+                            int pd = g_css_depth;
+                            web_scopy(pb, g_css_base,
+                                      WEB_URL_MAX);
+                            web_scopy(g_css_base, e->url,
+                                      WEB_URL_MAX);
+                            g_css_depth = e->depth;
+                            e->applying = 1;
                             css_parse_sheet(
                                 (const u8 *)web_css_pool +
-                                    web_extcss_tab[ei].off,
-                                web_extcss_tab[ei].len);
-                            web_extcss_tab[ei].rules =
+                                    e->off,
+                                e->len);
+                            e->applying = 0;
+                            web_scopy(g_css_base, pb,
+                                      WEB_URL_MAX);
+                            g_css_depth = pd;
+                            e->rules =
                                 g_web_nrules - before;
                         } else if (ei < 0 && !g_dom_reparse &&
                                    g_web_nextcss_tab <
@@ -35371,6 +36825,9 @@ static void web_parse(const u8 *s, int len)
                             e->off = 0;
                             e->len = 0;
                             e->rules = 0;
+                            e->depth = 0;
+                            e->applying = 0;
+                            e->scanned = 0;
                         }
                     }
                 }
@@ -36226,6 +37683,10 @@ int js_host_ws_url(const char *ref, char *out, int cap)
    web_js_load's (shared receive buffer, at most 3 hops);
    https sheets are batched onto the TLS-S4 concurrent
    engine instead (same 3-hop limit, per job).
+   IMPORT-S1: @import targets register into the same
+   table (during the parse for <style> sheets, via
+   css_scan_imports for fetched sheets), so the fetch
+   below runs in rounds until no state-0 entry remains.
    One marker per registered sheet reports the outcome;
    sheets skipped by their media attribute are never
    fetched. Returns 1 when at least one sheet was fetched
@@ -36273,45 +37734,74 @@ static int web_css_load(void)
 {
     static char loc[WEB_URL_MAX], nxt[WEB_URL_MAX],
         tgt[WEB_URL_MAX];
-    int i, any = 0, applied = 0, nj = 0;
-    for (i = 0; i < g_web_nextcss_tab; i++) {
-        struct web_extcss *e = &web_extcss_tab[i];
-        int st, hops = 0;
-        if (e->state != 0)
-            continue;
-        if (web_starts_ci(e->url, "https://")) {
-            /* TLS-S4: batch https sheets onto the
-               concurrent engine below */
-            struct tls_pjob *j = &tls_css_jobs[nj++];
-            web_scopy(j->cur, e->url, WEB_URL_MAX);
-            j->idx = i;
-            j->hops = 0;
-            continue;
-        }
-        web_scopy(nxt, e->url, WEB_URL_MAX);
-        for (;;) {
-            st = web_fetch_once(nxt, loc, (int)sizeof(loc));
-            if (st >= 300 && st < 400 && loc[0] && hops < 3 &&
-                web_resolve(nxt, loc, tgt) == 0) {
-                web_scopy(nxt, tgt, WEB_URL_MAX);
-                hops++;
+    int i, any = 0, applied = 0, round;
+    /* IMPORT-S1: fetching a sheet can reveal @imports
+       inside it, which register as new state-0 entries -
+       so the fetch runs in rounds (fetch everything
+       pending, scan the new bodies for imports, repeat)
+       until the frontier is exhausted. The table cap
+       bounds the rounds; the round bound is a backstop. */
+    for (round = 0; round < 8; round++) {
+        int nj = 0, pending = 0;
+        for (i = 0; i < g_web_nextcss_tab; i++) {
+            struct web_extcss *e = &web_extcss_tab[i];
+            int st, hops = 0;
+            if (e->state != 0)
+                continue;
+            pending = 1;
+            if (web_starts_ci(e->url, "https://")) {
+                /* TLS-S4: batch https sheets onto the
+                   concurrent engine below */
+                struct tls_pjob *j = &tls_css_jobs[nj++];
+                web_scopy(j->cur, e->url, WEB_URL_MAX);
+                j->idx = i;
+                j->hops = 0;
                 continue;
             }
-            break;
+            web_scopy(nxt, e->url, WEB_URL_MAX);
+            for (;;) {
+                st = web_fetch_once(nxt, loc,
+                                    (int)sizeof(loc));
+                if (st >= 300 && st < 400 && loc[0] &&
+                    hops < 3 &&
+                    web_resolve(nxt, loc, tgt) == 0) {
+                    web_scopy(nxt, tgt, WEB_URL_MAX);
+                    hops++;
+                    continue;
+                }
+                break;
+            }
+            e->status = st;
+            if (st == 200) {
+                if (web_css_store(e))
+                    any = 1;
+            } else {
+                e->state = 2;
+            }
         }
-        e->status = st;
-        if (st == 200) {
-            if (web_css_store(e))
+        if (nj) {
+            g_tls_css_any = 0;
+            tls_par_run(tls_css_jobs, nj, tls_css_done);
+            if (g_tls_css_any)
                 any = 1;
-        } else {
-            e->state = 2;
         }
-    }
-    if (nj) {
-        g_tls_css_any = 0;
-        tls_par_run(tls_css_jobs, nj, tls_css_done);
-        if (g_tls_css_any)
-            any = 1;
+        if (!pending)
+            break;
+        for (i = 0; i < g_web_nextcss_tab; i++) {
+            struct web_extcss *e = &web_extcss_tab[i];
+            if (e->state == 1 && !e->scanned) {
+                e->scanned = 1;
+                css_scan_imports(
+                    (const u8 *)web_css_pool + e->off,
+                    e->len, e->url, e->depth);
+            }
+        }
+        pending = 0;
+        for (i = 0; i < g_web_nextcss_tab; i++)
+            if (web_extcss_tab[i].state == 0)
+                pending = 1;
+        if (!pending)
+            break;
     }
     if (any && g_dom_nnodes > 1) {
         g_dom_track_ok = 0;
@@ -38958,7 +40448,7 @@ static int ime_context(void)
     if (page == 25 && (g_web_edit || g_web_fedit >= 0 ||
                        g_web_sedit))
         return 1;
-    if (page == 27 && g_mail_view == 2)
+    if (page == 27 && (g_mail_view == 2 || g_mail_view == 3))
         return 1;
     return 0;
 }
@@ -39405,7 +40895,7 @@ static void route_key(int ch)
         web_key(ch);
     else if (g_state == STATE_APP &&
              app_at(g_app)->page == 27 &&
-             g_mail_view == 2)
+             (g_mail_view == 2 || g_mail_view == 3))
         mail_key(ch);
     else if (ch == 0x08)
         ev_esc = 1;
@@ -39886,7 +41376,9 @@ static void blk_setup(u64 base)
 #define KV_MAX_KEY 24
 #define KV_MAX_PAYLOAD 8192
 #define KV_REC_BYTES 8704 /* 17 sectors: hdr + key + payload */
-#define KV_MAXKEYS 16
+#define KV_MAXKEYS 24 /* 16 through TLS-S5; MAIL-S2's
+                         "mailacct" is key 16 - headroom
+                         for the next savers */
 #define KV_ARENA 49152
 static u8 kv_rec[KV_REC_BYTES] __attribute__((aligned(16)));
 static u8 kv_ser[KV_MAX_PAYLOAD];
@@ -41327,6 +42819,25 @@ static void store_save_settings(void)
     ser_u8(&s, g_vol);
     kv_put("settings", kv_ser, s.n);
 }
+/* --- MAIL-S2: the mail account. The password is part of
+   the account data itself and lives on the guest's own
+   disk - the same trust as the TOTP secrets; it is never
+   written to the serial log (the load marker below names
+   the user, ports, modes and auth choice only). --- */
+static void store_save_mailacct(void)
+{
+    struct ser s = {kv_ser, 0};
+    if (!g_store_ok)
+        return;
+    ser_str(&s, g_acct_user);
+    ser_str(&s, g_acct_pass);
+    ser_u16(&s, g_acct_pop_port);
+    ser_u8(&s, g_acct_pop_mode);
+    ser_u16(&s, g_acct_smtp_port);
+    ser_u8(&s, g_acct_smtp_mode);
+    ser_u8(&s, g_acct_smtp_auth);
+    kv_put("mailacct", kv_ser, s.n);
+}
 /* --- COOKIE-S1: the browser cookie jar. Strings go out
    with u16 lengths (ser_str's u8 length would clip long
    values); the payload budget keeps the NEWEST suffix of
@@ -41956,6 +43467,45 @@ static void store_load_all(void)
             u_dec((u64)g_set_lock);
             u_puts(" vol=");
             u_dec((u64)g_vol);
+            u_putc('\n');
+        }
+    }
+    /* MAIL-S2: the saved mail account overrides the
+       factory defaults (validated on the way in; the
+       marker never carries the password) */
+    p = kv_get("mailacct", &len);
+    if (p) {
+        struct rdr r = {p, len, 0, 0};
+        char ubuf[32], pbuf[64];
+        int pp, pm, sp, sm, au;
+        rd_str(&r, ubuf, (int)sizeof ubuf);
+        rd_str(&r, pbuf, (int)sizeof pbuf);
+        pp = rd_u16(&r);
+        pm = rd_u8(&r);
+        sp = rd_u16(&r);
+        sm = rd_u8(&r);
+        au = rd_u8(&r);
+        if (!r.err && ubuf[0] && pp >= 1 && sp >= 1 &&
+            pm <= 2 && sm <= 2 && au <= 2) {
+            s_copy(g_acct_user, ubuf);
+            s_copy(g_acct_pass, pbuf);
+            g_acct_pop_port = pp;
+            g_acct_pop_mode = pm;
+            g_acct_smtp_port = sp;
+            g_acct_smtp_mode = sm;
+            g_acct_smtp_auth = au;
+            u_puts("UI LOAD mailacct user=");
+            u_puts(g_acct_user);
+            u_puts(" pop=");
+            u_dec((u64)pp);
+            u_putc('/');
+            u_dec((u64)pm);
+            u_puts(" smtp=");
+            u_dec((u64)sp);
+            u_putc('/');
+            u_dec((u64)sm);
+            u_puts(" auth=");
+            u_dec((u64)au);
             u_putc('\n');
         }
     }

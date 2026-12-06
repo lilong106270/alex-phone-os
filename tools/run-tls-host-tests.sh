@@ -247,6 +247,94 @@ print("[tls-host] python ssl 1.3 body == page.html (%d bytes)"
       % len(body))
 PYEOF
 
+# --- TLS-S5: ChaCha20-Poly1305 (RFC 8439) ---
+# the from-the-RFC python reference must first anchor
+# itself on the published vectors; then it cross-checks
+# the C AEAD over randomized cases (edge lengths
+# included), and openssl interop proves the suite
+# end-to-end (the C "vectors" run above carries the same
+# RFC vectors through the C code itself).
+python3 tools/chacha_ref.py >/tmp/chacha_ref.log 2>&1 ||
+    bad "chacha_ref RFC vector anchor"
+grep -q "ALL PASS" /tmp/chacha_ref.log ||
+    bad "chacha_ref RFC vector anchor (log)"
+
+python3 - "$BIN" <<'PYEOF' || bad "chacha randomized cross-check"
+import random, subprocess, sys
+sys.path.insert(0, "tools")
+from chacha_ref import aead_encrypt
+binpath = sys.argv[1]
+rng = random.Random(8439)
+cases = []
+for plen in (0, 1, 15, 16, 17, 63, 64, 65, 114, 255, 1024):
+    for alen in (0, 5, 12, 16, 31):
+        cases.append((plen, alen))
+for _ in range(40):
+    cases.append((rng.randrange(0, 600), rng.randrange(0, 64)))
+for plen, alen in cases:
+    key = bytes(rng.randrange(256) for _ in range(32))
+    nonce = bytes(rng.randrange(256) for _ in range(12))
+    aad = bytes(rng.randrange(256) for _ in range(alen))
+    pt = bytes(rng.randrange(256) for _ in range(plen))
+    ct, tag = aead_encrypt(key, nonce, aad, pt)
+    out = subprocess.run(
+        [binpath, "aead", key.hex(), nonce.hex(),
+         aad.hex() or "-", pt.hex() or "-"],
+        capture_output=True, text=True)
+    if out.returncode != 0:
+        print("aead rc", out.returncode, plen, alen)
+        sys.exit(1)
+    parts = out.stdout.split()
+    got_ct = parts[0] if len(parts) == 2 else ""
+    got_tag = parts[-1]
+    if bytes.fromhex(got_ct) != ct or \
+            bytes.fromhex(got_tag) != tag:
+        print("MISMATCH plen", plen, "alen", alen)
+        sys.exit(1)
+print("[tls-host] chacha randomized cross-check: %d cases "
+      "byte-exact vs chacha_ref" % len(cases))
+PYEOF
+
+# TLS 1.3 with the server restricted to ChaCha20-Poly1305:
+# the guest-side stack must negotiate exactly 0x1303
+leg13c() { # port cert key name root
+    port=$1 cert=$2 key=$3 name=$4 root=$5
+    (cd "$S" && openssl s_server -accept "$port" -cert "$cert" \
+        -key "$key" -WWW -tls1_3 \
+        -ciphersuites TLS_CHACHA20_POLY1305_SHA256 \
+        -naccept 1 >/dev/null 2>&1 &)
+    sleep 1
+    out=$("$BIN" live "$port" "$root" "$name" -1 0 \
+        2>/tmp/tls_live_err)
+    rc=$?
+    err=$(cat /tmp/tls_live_err)
+    if [ $rc -ne 0 ]; then
+        bad "live13c port $port: rc=$rc $err"
+        return
+    fi
+    if ! printf '%s' "$err" | grep -q "ver=1.3"; then
+        bad "live13c port $port: not TLS 1.3: $err"
+        return
+    fi
+    if ! printf '%s' "$err" | grep -q "suite=0x1303"; then
+        bad "live13c port $port: suite not 0x1303: $err"
+        return
+    fi
+    if ! printf '%s' "$out" | grep -q "安全连接已建立"; then
+        bad "live13c port $port: marker missing in body"
+        return
+    fi
+    say "live13c port $port OK ($err)"
+}
+leg13c 18457 srv-rsa.crt srv-rsa.key 127.0.0.1 "$S/ca.crt"
+leg13c 18458 srv-ec.crt srv-ec.key localhost "$S/ca.crt"
+
+# and the mirror image: a server offering ONLY
+# TLS_AES_128_GCM_SHA256 must still be served (fallback
+# to 0x1301, no ChaCha required of the peer)
+leg13 18459 srv-rsa.crt srv-rsa.key 127.0.0.1 "$S/ca.crt" ok \
+    0 "" TLS_AES_128_GCM_SHA256
+
 if [ $FAIL -eq 0 ]; then
     say "ALL HOST TESTS PASS"
 else

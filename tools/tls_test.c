@@ -441,7 +441,134 @@ static int test_vectors(void)
                            "1d447b2aacddc13d371168bd07239206",
                            32));
     }
+    /* ChaCha20-Poly1305 (RFC 8439, TLS-S5): the block
+       function vector of 2.3.2, the Poly1305 authenticator
+       vector of 2.5.2, and the full AEAD vector of A.5
+       (encrypt + decrypt + tampered-tag rejection). The
+       expected bytes were cross-checked against
+       tools/chacha_ref.py, a from-the-RFC python
+       implementation anchored on the same published
+       vectors. */
+    {
+        u8 key[32], nonce[12], blk[64];
+        int i;
+        static const char *blk_hex =
+            "10f1e7e4d13b5915500fdd1fa32071c4"
+            "c7d1f4c733c068030422aa9ac3d46c4e"
+            "d2826446079faa0914c2d705d98b02a2"
+            "b5129cd1de164eb9cbd083e8a2503c4e";
+        for (i = 0; i < 32; i++)
+            key[i] = (u8)i;
+        unhex("000000090000004a00000000", nonce, 12);
+        tls_chacha20_block(key, 1, nonce, blk);
+        check("chacha20 block rfc8439 2.3.2",
+              bytes_eq_hex(blk, blk_hex, 64));
+    }
+    {
+        u8 pkey[32], tag[16];
+        static const char *msg =
+            "Cryptographic Forum Research Group";
+        unhex("85d6be7857556d337f4452fe42d506a8"
+              "0103808afb0db2fd4abff6af4149f51b",
+              pkey, 32);
+        tls_poly1305_mac(pkey, (const u8 *)msg, 34, tag);
+        check("poly1305 rfc8439 2.5.2",
+              bytes_eq_hex(tag,
+                           "a8061dc1305136c6c22b8baf"
+                           "0c0127a9",
+                           16));
+    }
+    {
+        u8 key[32], nonce[12], aad[12], out[114], tag[16];
+        u8 back[114], btag[16];
+        int i;
+        static const char *pt =
+            "Ladies and Gentlemen of the class of '99: "
+            "If I could offer you only one tip for the "
+            "future, sunscreen would be it.";
+        static const char *ct_hex =
+            "d31a8d34648e60db7b86afbc53ef7ec2"
+            "a4aded51296e08fea9e2b5a736ee62d6"
+            "3dbea45e8ca9671282fafb69da92728b"
+            "1a71de0a9e060b2905d6a5b67ecd3b36"
+            "92ddbd7f2d778b8c9803aee328091b58"
+            "fab324e4fad675945585808b4831d7bc"
+            "3ff4def08e4b7a9de576d26586cec64b"
+            "6116";
+        for (i = 0; i < 32; i++)
+            key[i] = (u8)(0x80 + i);
+        unhex("070000004041424344454647", nonce, 12);
+        unhex("50515253c0c1c2c3c4c5c6c7", aad, 12);
+        check("chacha aead rfc8439 A.5 encrypt",
+              tls_chacha_aead_crypt(key, nonce, aad, 12,
+                                    (const u8 *)pt, 114,
+                                    out, tag, 1) == 0 &&
+              bytes_eq_hex(out, ct_hex, 114) &&
+              bytes_eq_hex(tag,
+                           "1ae10b594f09e26a7e902ecb"
+                           "d0600691",
+                           16));
+        for (i = 0; i < 16; i++)
+            btag[i] = tag[i];
+        check("chacha aead rfc8439 A.5 decrypt",
+              tls_chacha_aead_crypt(key, nonce, aad, 12,
+                                    out, 114, back, btag,
+                                    0) == 0 &&
+              memcmp(back, pt, 114) == 0);
+        tag[0] ^= 1;
+        check("chacha aead bad tag rejected",
+              tls_chacha_aead_crypt(key, nonce, aad, 12,
+                                    out, 114, back, tag,
+                                    0) != 0);
+        out[57] ^= 1;
+        check("chacha aead tampered ct rejected",
+              tls_chacha_aead_crypt(key, nonce, aad, 12,
+                                    out, 114, back, btag,
+                                    0) != 0);
+        out[57] ^= 1;
+        /* empty plaintext + empty aad edge */
+        check("chacha aead empty",
+              tls_chacha_aead_crypt(key, nonce, aad, 0,
+                                    (const u8 *)"", 0, back,
+                                    btag, 1) == 0 &&
+              tls_chacha_aead_crypt(key, nonce, aad, 0,
+                                    back, 0, back, btag,
+                                    0) == 0);
+    }
     return fails;
+}
+
+/* aead <key-hex> <nonce-hex> <aad-hex|-> <pt-hex|->
+   ChaCha20-Poly1305 encrypt; prints "<ct-hex> <tag-hex>"
+   on stdout. Feeds the randomized cross-check against
+   tools/chacha_ref.py in run-tls-host-tests.sh. */
+static int cmd_aead(const char *khex, const char *nhex,
+                    const char *ahex, const char *phex)
+{
+    u8 key[32], nonce[12], aad[4096], pt[8192], ct[8192],
+        tag[16];
+    int alen = 0, plen = 0, i;
+    memset(aad, 0, sizeof aad);
+    memset(pt, 0, sizeof pt);
+    if (unhex(khex, key, 32) != 32 ||
+        unhex(nhex, nonce, 12) != 12) {
+        fprintf(stderr, "bad key/nonce\n");
+        return 2;
+    }
+    if (strcmp(ahex, "-") != 0)
+        alen = unhex(ahex, aad, (int)sizeof aad);
+    if (strcmp(phex, "-") != 0)
+        plen = unhex(phex, pt, (int)sizeof pt);
+    if (tls_chacha_aead_crypt(key, nonce, aad, alen, pt,
+                              plen, ct, tag, 1) != 0)
+        return 1;
+    for (i = 0; i < plen; i++)
+        printf("%02x", ct[i]);
+    printf(" ");
+    for (i = 0; i < 16; i++)
+        printf("%02x", tag[i]);
+    printf("\n");
+    return 0;
 }
 
 /* ---------------- file loading ---------------- */
@@ -893,10 +1020,13 @@ int main(int argc, char **argv)
                         atoll(argv[5]),
                         argc >= 7 ? (int)strtol(argv[6], 0, 0)
                                   : 0);
+    if (argc >= 6 && strcmp(argv[1], "aead") == 0)
+        return cmd_aead(argv[2], argv[3], argv[4], argv[5]);
     fprintf(stderr,
             "usage: tls_test vectors|certinfo f|verifychain "
             "root leaf...|rsaverify c m s|ecdsaverify c m s|"
             "pssverify c m s halg|"
-            "live port root name now [fgroup]\n");
+            "live port root name now [fgroup]|"
+            "aead key nonce aad|- pt|-\n");
     return 2;
 }

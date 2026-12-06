@@ -242,8 +242,10 @@
   live 单跑 PASS＋https/search/ime 刷根束后 PASS（本步
   VM 再换代、出口 CA 第十二度轮换），最终 41/41。门禁
   不变；字库未动；UI 构建 39,233,192 B／MD5 afb62df3…。
-  **无新包**（商店仍 23 包）。残余：@import 不取、媒体
-  条件不求值（纯条件查询跳过）、取表依赖重排可用、无
+  **无新包**（商店仍 23 包）。残余：@import 不取
+  （**已由 IMPORT-S1 销账，2026-12-06，见文末
+  IMPORT-S1 条**）、媒体条件不求值（纯条件查询跳过；
+  其后 CSS-S8 已补真求值）、取表依赖重排可用、无
   @charset 处理。细节见 CHECKPOINT.md CSS-S3 节。
 
 - **TABLE-S1 表格布局（2026-12-03 收官，浏览器认表格）**：
@@ -791,7 +793,7 @@
   UI 构建 38,080,712 B／MD5 7313f303…。**无新包**（商店仍
   23 包）。浏览器现行边界：http＋https（**TLS 1.3＋1.2**、测
   试 CA＋公共根束双锚）、CSS 仅 S1 子集、无 JS。残余：**无
-  0x1303（ChaCha）**、无 0-RTT/会话恢复、KeyUpdate 回应路径
+  0x1303（ChaCha）【TLS-S5 已销账，见文末 TLS-S5 条】**、无 0-RTT/会话恢复、KeyUpdate 回应路径
   未获活体触发、根束快照（换代须刷新、本步再实证一次）、无
   ALPN、非常量时间、无 CRL/OCSP。细节见 CHECKPOINT.md
   TLS-S3 节。
@@ -1072,9 +1074,107 @@
   写敏感且未锚定行首，遇小写响应头＋
   access-control-expose-headers 值内含
   "Content-Length" 时误钳 body=0（串行/引擎同
-  病、非本步引入）。门禁不变；字库未动；UI 构
+  病、非本步引入）——**已由 HTTP-S1 销账
+  （2026-12-05），见下 HTTP-S1 条**。门禁不变；字库未动；UI 构
   建 39,394,432 B。残余：握手在相位转换内阻塞
   执行（~100ms/连接）、无会话复用、引擎仅
-  GET、JSF 的 https fetch/XHR 仍串行、加载器相
+  GET、JSF 的 https fetch/XHR 仍串行（**已由
+  JSF-S2 销账，见下 JSF-S2 条**）、加载器相
   位间不重叠（混合页并发只在同类资源内成立）。
   细节见 CHECKPOINT.md TLS-S4 节。
+- **HTTP-S1 响应头解析修复（2026-12-05 收官，
+  TLS-S4 明标既有缺陷销账）**：web_split_response
+  的 Content-Length 裸字节扫描（大小写敏感、未
+  锚行首）改逐行锚定＋web_ci_word 大小写不敏感
+  匹配，与 Location/Set-Cookie 同口径；钳制语
+  义不变。复刻端点先行定罪（测试站 /ats.html
+  全小写头＋expose 值含 "Content-Length"、修复
+  前客机 bytes=0/title 空实锤），新 http1 模式
+  三腿 PASS（串行文档 244B 对拍、引擎图 314B
+  像素对上、http 回归无恙）。同函数审计：其余
+  头已合规、Transfer-Encoding 不解析（HTTP/1.0
+  口径）；http_get_at 有孪生扫描、本步只记不修
+  （服务端为自家商店后端、明标待收编）。**57
+  模式 47 PASS＋10 环境单列**（css3/4/6/7/8/9
+  ＋table＋flexprobe＝真页腿 tls err=cert 出口
+  呈现链族、本地腿全 PASS；search＝Bing 族；
+  ime＝长跑中客机自动锁屏无裁决、组词腿在案
+  全过）；链中两次 VM 换代、根束刷新后 https
+  复跑转 PASS。门禁不变；字库未动；UI 构建
+  39,394,448 B。细节见 CHECKPOINT.md HTTP-S1
+  节。
+- **JSF-S2 脚本 https 并发（2026-12-06 收官，
+  TLS-S4 明标残余「JSF 的 https fetch/XHR 仍
+  串行独占」销账）**：TLS-S4 引擎的传输层析出
+  pump 可驱动的 tls_sess_launch/step（完成政策
+  留消费者），引擎补 POST（串行路同形）；JSF
+  的 https 作业各占一个 tls_pool 会话、每 pass
+  推进一步，JSF_MAX 2→4 与 TCP/TLS 槽对齐，
+  http/https 可同飞、失败只失败该请求。顺手
+  定罪修复 JS-S3 潜伏 bug：js_net_take 先翻在
+  飞态再交引擎，旧串行路遇第二个 https 请求
+  直接吞掉（Promise 永不结算）——加
+  js_net_peek 改 peek 先行、能接纳才 take。
+  **新 jspar 模式全腿 PASS**：本地 PKI 页脚本
+  同发 3 fetch＋1 XHR（各 300ms 延迟）批窗
+  TLS 1.2 **0.95–1.03s**／1.3 **0.90–0.91s**、
+  夹具峰值 4/4 在飞、四 body 对拍＋POST 回显；
+  串行基线构建同测 2.26/1.97s → **2.2–2.4×**；
+  混合腿 2 http＋2 https 同飞全对拍；错证腿
+  err=cert 进 .catch、同批三好腿不受扰。
+  **58 模式 49 PASS＋9 环境单列**（css3/4/6/
+  7/8/9＋flexprobe＝真页腿出口呈现链/页面漂
+  移族、本地腿全 PASS；search＝Bing 族；
+  ime＝组词腿在案全过、长跑无裁决；https/
+  table 批内无裁决系换代后根束陈旧、刷新复
+  建后单跑 PASS）；链中 VM 两度换代、工具链
+  两度按既定流程恢复。门禁不变；字库未动；
+  UI 构建 39,394,416 B。残余：握手在 step 内
+  阻塞（~100ms/连接）、无会话复用、引擎
+  POST 受 2048B 请求缓冲约束。细节见
+  CHECKPOINT.md JSF-S2 节。
+- **IMPORT-S1 CSS @import 取表（2026-12-06 收官，
+  CSS-S3 明标残余「@import 不取」销账）**：@import
+  目标与 link 表共用 extcss 登记/取表/应用机器
+  （style 块的在解析期登记、已取回表的由
+  css_scan_imports 扫前导段登记、web_css_load 多
+  轮取表至前沿穷尽）；应用在重排重解析的语句位
+  置就地递归——导入规则排在导入者自身规则之前
+  入表、同特异度导入者胜，级联序合规范。有效
+  性：只认前导语句段（前置只许 @charset）、
+  @media 内无效；尾随媒体列表按 CSS-S8 求值、
+  不命中登记 status=skip 永不取（link media 同
+  口径），layer/supports 判不命中。防护：导入
+  计入 ≤3 表/页＋单表 ≤64KiB＋池 192KiB 合并
+  上限、链深 ≤3 跳、applying 标记断循环导入、
+  相对 URL 按导入表自身基址逐层解析、同 URL
+  只取一次。**新 imp 模式六腿全 PASS**（link 表
+  导入＋共享选择器导入者胜、style 链式两层＋逐
+  层基址、a↔b 循环不挂死且双规则落地、规则后
+  @import 只计数且站点日志实证零请求、print
+  skip／screen 条件真取、https 表经 TLS-S4 引
+  擎导入第二张 https 表）。**59 模式 51 PASS＋
+  8 环境单列**（css3/4/6/7/8/9＋flexprobe＝真
+  页腿出口呈现链 err=cert 族、本地腿全 PASS；
+  search＝Bing 族）；链中 VM 一度换代、工具链
+  按既定流程恢复＋根束刷新后断点续跑，table/
+  ws 复跑转 PASS。门禁不变；字库未动；UI 构
+  建 39,398,528 B。残余：layer/supports 条件不
+  解、3 表上限下真页深层链式表仍可缺席、重复
+  导入规则重复入表（级联等价）。细节见
+  CHECKPOINT.md IMPORT-S1 节。
+- **TLS-S5 ChaCha20-Poly1305 套件（2026-12-06 收官）**：`tls.h`
+  新写 RFC 8439 ChaCha20＋Poly1305 AEAD 接入 TLS 1.3 套件
+  **0x1303**（记录层按套件分发、密钥调度与 AES 同路）；ClientHello
+  顺序 0x1301→0x1303→0x1302→0xC02F→0xC02B（AES-128-GCM 居首、
+  ChaCha 先于 AES-256-GCM、与 Firefox 同序，注释在案）。宿主
+  对拍全绿（独立参考实现锚 RFC 三组向量＋随机 95 例逐字节全等
+  ＋openssl 强制腿协商 0x1303／回落 0x1301）；客机新 chacha
+  模式五腿 PASS（页面/图片/fetch 全 0x1303、篡改密文必拒、
+  AES-only 回落正常），自检 9→10 项。60 模式 51 PASS＋9 环境
+  单列（css 真页 err=cert 族 7＋search Bing 族＋ws 真站 wss
+  族，本地腿全过），门禁不变；UI 构建 39,400,864 B／MD5
+  2bc0c7aa…。**无新包**（商店仍 23 包）。残余：TLS 1.2 的
+  ChaCha 套件 0xCCA8 未做；无 0-RTT/ALPN/会话恢复、根束快照
+  须随出口代际刷新。细节见 CHECKPOINT.md TLS-S5 节。**TLS-S3
+  残余「无 ChaCha（0x1303）」至此销账。**
