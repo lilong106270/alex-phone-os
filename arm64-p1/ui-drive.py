@@ -6706,6 +6706,501 @@ def main_http1():
     return rc
 
 
+def main_http11():
+    """HTTP11-S1: HTTP/1.1 requests, chunked responses,
+    framing-driven completion. Fixtures:
+    tools/http11-fixture.py (raw-socket HTTPS on :8461,
+    test PKI) writes raw chunked streams and then holds
+    each connection open for 120 s, ignoring the guest's
+    Connection: close; the web proxy's http://chunked.test
+    route does the same on the http path for 45 s. A
+    close-driven guest would stall to its read timeout
+    on every leg; a framing-driven one finishes in
+    seconds and closes first (the fixture logs the
+    peer-close elapsed). Legs:
+      1. serial https: /chk.html - chunked document
+         (5 chunks, one extension, trailers); title and
+         paragraphs match the host-side de-chunked
+         extraction, the split's chunked marker names the
+         decoded length, the fixture log shows the
+         guest's HTTP/1.1 request line with Host and
+         Connection: close, and the hold ends by the
+         guest's close in < 10 s.
+      2. TLS engine: /chkimg.html's image /chkimg.png
+         chunked - marker bytes equal the real PNG
+         length, result ok, quadrant pixels match.
+      3. JSF https: /chkjs.html's script fetches the
+         chunked /chk.json - the console marker carries
+         the parsed values.
+      4. serial https, no chunking: /cl.html under
+         Content-Length alone, connection held - prompt
+         completion, and no chunked marker on this leg.
+      5. http via the proxy fixture: chunked.test
+         /page.html (serial loader) and /imgpage.html's
+         image (parallel http engine) - decoded bodies
+         match, each load's wall time < 20 s against
+         the proxy's 45 s hold.
+      6. regression: /page2.html through the proxy with
+         canonical relayed headers, as in http1 leg 3.
+    Evidence: logs/parallel-http11-serial.log,
+    logs/parallel-http11-{proxy,site,fixture}.log,
+    results/parallel-http11-{chunked,chkimg}.png.
+    """
+    import http.client as _hc
+    import re as _re
+    import ssl as _ssl
+    tag = "parallel-http11"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    fixlog = os.path.join(ROOT, "logs", f"{tag}-fixture.log")
+    for p in (proxylog, sitelog, fixlog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    font_cps = _font_codepoints()
+    procs = []
+    procs.append(subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-proxy.py"),
+         proxylog, "8126"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    procs.append(subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-test-site.py"),
+         sitelog, "8130"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    procs.append(subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "http11-fixture.py"),
+         fixlog, "8461"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    qemu = None
+    qmp = None
+    rc = 1
+
+    def serial_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def fixture_from(off):
+        try:
+            with open(fixlog, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def ensure_unlocked():
+        locks = log_count("UI LOCK", log)
+        unlocks = log_count("UI UNLOCK", log)
+        if locks > unlocks:
+            qmp.drag(540, 2360, 540, 1650)
+            if not wait_serial_count("UI UNLOCK", unlocks + 1,
+                                     30, log):
+                raise RuntimeError("could not unlock")
+            time.sleep(0.4)
+            open_home_app(qmp, log, "browser")
+            time.sleep(0.4)
+
+    def type_url(url):
+        off = _log_size(log)
+        for _attempt in (1, 2):
+            ensure_unlocked()
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log)
+            type_rich(qmp, url)
+            qmp.key("ret")
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if "UI WEB open url=" in serial_from(off):
+                    return off
+                time.sleep(0.3)
+        return off
+
+    def fetch_fixture(path):
+        """Host-side de-chunked body of a fixture path
+        (http.client owns the framing here)."""
+        ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = _ssl.CERT_NONE
+        conn = _hc.HTTPSConnection("127.0.0.1", 8461,
+                                   context=ctx, timeout=20)
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        return body
+
+    def fetch_proxy(url):
+        conn = _hc.HTTPConnection("127.0.0.1", 8126,
+                                  timeout=20)
+        conn.request("GET", url)
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        return body
+
+    def hold_elapsed(seg, path):
+        m = _re.search(
+            r"HOLD %s peer-closed after ([0-9.]+)s"
+            % _re.escape(path), seg)
+        return float(m.group(1)) if m else None
+
+    def img_origin(ppm, tl):
+        """Locate the rendered test image in a screendump
+        by its top-left quadrant colour and return its
+        (x, y) origin. (The extractor's modelled pic top
+        is exact for some pages and a wrapped-heading
+        away for others; the pixels themselves are the
+        ground truth for where the image landed.)"""
+        with open(ppm, "rb") as f:
+            data = f.read()
+        parts = data.split(b"\n", 3)
+        w, h = (int(v) for v in parts[1].split())
+        px = parts[3]
+        best = None
+        for y in range(0, h - 80, 2):
+            for x in range(0, w - 120, 2):
+                i = (y * w + x) * 3
+                if all(abs(px[i + k] - tl[k]) <= 26
+                       for k in range(3)):
+                    best = (x, y)
+                    break
+            if best:
+                break
+        if best is None:
+            raise RuntimeError(f"image origin colour {tl} "
+                               f"not found in {ppm}")
+        return best
+
+    try:
+        for port in (8126, 8130, 8461):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"port {port} did "
+                                           "not come up")
+                    time.sleep(0.3)
+        steps = ["web proxy + test site + http11 fixture up"]
+
+        # host-side expectations (decoded bodies)
+        doc_body = fetch_fixture("/chk.html")
+        png_body = fetch_fixture("/chkimg.png")
+        cl_body = fetch_fixture("/cl.html")
+        pdoc_body = fetch_proxy("http://chunked.test/page.html")
+        ppng_body = fetch_proxy("http://chunked.test/img.png")
+        steps.append(f"host expectations: chk.html "
+                     f"{len(doc_body)}B, chkimg.png "
+                     f"{len(png_body)}B, cl.html "
+                     f"{len(cl_body)}B, proxy page "
+                     f"{len(pdoc_body)}B, proxy png "
+                     f"{len(ppng_body)}B (all de-chunked "
+                     f"host-side)")
+        # only fixture traffic after this offset is the
+        # guest's (the host fetches above also held lines)
+        fix_off = _log_size(fixlog)
+
+        qemu, qmp = start_qemu(log, net=True, rng=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser start page ok")
+
+        # --- leg 1: serial https chunked document ---
+        url1 = "https://127.0.0.1:8461/chk.html"
+        ex1 = _Extractor(url1).feed(doc_body.decode("utf-8"))
+        off = type_url(url1)
+        t0 = time.time()
+        m = _wait_web_load(log, off, 60)
+        wall = time.time() - t0
+        if m.get("status") != 200:
+            raise RuntimeError(f"chk status {m.get('status')}")
+        if m.get("title") != ex1.title:
+            raise RuntimeError(f"chk title {m.get('title')!r} "
+                               f"!= {ex1.title!r}")
+        if m["paras"] != ex1.substituted_paras(font_cps):
+            raise RuntimeError(
+                f"chk paragraphs differ: {m['paras']!r} != "
+                f"{ex1.substituted_paras(font_cps)!r}")
+        seg = serial_from(off)
+        if f"UI WEB chunked body={len(doc_body)}" not in seg:
+            raise RuntimeError("split's chunked marker with "
+                               "the decoded length missing")
+        steps.append(f"leg1 serial https: /chk.html decoded "
+                     f"whole ({len(doc_body)}B), title + "
+                     f"{len(m['paras'])} paragraphs match, "
+                     f"wall {wall:.1f}s against the 120 s hold")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-chunked.ppm")
+        size = ppm_to_png(f"/tmp/{tag}-chunked.ppm",
+                          os.path.join(
+                              RESULTS,
+                              "parallel-http11-chunked.png"))
+        steps.append(f"parallel-http11-chunked.png "
+                     f"{size[0]}x{size[1]}")
+        # the guest's request shape + prompt close, from
+        # the fixture log (guest traffic only)
+        deadline = time.time() + 15
+        fseg = ""
+        while time.time() < deadline:
+            fseg = fixture_from(fix_off)
+            if "HOLD /chk.html" in fseg:
+                break
+            time.sleep(0.3)
+        reqs = [l for l in fseg.splitlines()
+                if "AlexPhoneOS" in l and "REQ " in l]
+        if not any("GET /chk.html HTTP/1.1" in l and
+                   "Host: 127.0.0.1:8461" in l and
+                   "Connection: close" in l for l in reqs):
+            raise RuntimeError(f"guest request shape not "
+                               f"HTTP/1.1 + Host + close: "
+                               f"{reqs!r}")
+        el = hold_elapsed(fseg, "/chk.html")
+        if el is None or el >= 10:
+            raise RuntimeError(f"hold peer-close elapsed "
+                               f"{el}, want < 10 s (framing, "
+                               f"not the 120 s hold, ended it)")
+        steps.append(f"leg1 fixture: guest request is "
+                     f"HTTP/1.1 with Host + Connection: "
+                     f"close; hold ended by guest close "
+                     f"after {el:.2f}s")
+
+        # --- leg 2: TLS engine chunked image ---
+        url2 = "https://127.0.0.1:8461/chkimg.html"
+        img_dims = {"https://127.0.0.1:8461/chkimg.png":
+                    (120, 80)}
+        ex2 = _Extractor(url2, img_dims=img_dims).feed(
+            fetch_fixture("/chkimg.html").decode("utf-8"))
+        off = type_url(url2)
+        m = _wait_web_load(log, off, 60)
+        if m.get("status") != 200:
+            raise RuntimeError(f"chkimg status "
+                               f"{m.get('status')}")
+        if m.get("imgs_n") != 1 or m.get("imgs_ok") != 1:
+            raise RuntimeError(f"chkimg imgs "
+                               f"{m.get('imgs_n')}/"
+                               f"{m.get('imgs_ok')}, want 1/1")
+        im = m["imgs"][0] if m["imgs"] else {}
+        if im.get("bytes") != len(png_body) or \
+                im.get("result") != "ok" or \
+                im.get("fmt") != "png" or \
+                (im.get("w"), im.get("h")) != (120, 80):
+            raise RuntimeError(f"chkimg marker wrong: {im}")
+        seg = serial_from(off)
+        if f"UI WEB chunked body={len(png_body)}" not in seg:
+            raise RuntimeError("engine leg: chunked marker "
+                               "missing")
+        steps.append(f"leg2 engine: /chkimg.png bytes="
+                     f"{im['bytes']} == real PNG length, "
+                     f"decoded by the shared split")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-chkimg.ppm")
+        pics = [l for l in ex2.lines() if l.get("pic")]
+        if len(pics) != 1:
+            raise RuntimeError("extractor pic lines != 1")
+        ox, oy = img_origin(f"/tmp/{tag}-chkimg.ppm",
+                            (255, 64, 0))
+        # fixture PNG index 2 quadrant colours
+        for sx, sy, want, name in (
+                (ox + 30, oy + 20, (255, 64, 0), "TL"),
+                (ox + 90, oy + 20, (0, 255, 64), "TR"),
+                (ox + 30, oy + 60, (64, 0, 255), "BL"),
+                (ox + 90, oy + 60, (200, 200, 200),
+                 "BR")):
+            got = ppm_pixel(f"/tmp/{tag}-chkimg.ppm",
+                            sx, sy)[:3]
+            if any(abs(g - w) > 26 for g, w in
+                   zip(got, want)):
+                raise RuntimeError(
+                    f"chkimg pixel {name} at ({sx},{sy}): "
+                    f"got {got}, want ~{want}")
+        steps.append("leg2 pixels: chkimg quadrant centres "
+                     "match the source colours")
+        size = ppm_to_png(f"/tmp/{tag}-chkimg.ppm",
+                          os.path.join(
+                              RESULTS,
+                              "parallel-http11-chkimg.png"))
+        steps.append(f"parallel-http11-chkimg.png "
+                     f"{size[0]}x{size[1]}")
+
+        # --- leg 3: JSF https fetch of a chunked body ---
+        off = type_url("https://127.0.0.1:8461/chkjs.html")
+        deadline = time.time() + 90
+        seg = ""
+        while time.time() < deadline:
+            seg = serial_from(off)
+            if "UI JS log chkjson n=11 tag=chk-11" in seg:
+                break
+            time.sleep(0.3)
+        if "UI JS log chkjson n=11 tag=chk-11" not in seg:
+            raise RuntimeError("chkjs console marker never "
+                               "landed (chunked fetch failed?)")
+        if "UI WEB chunked body=23" not in seg:
+            raise RuntimeError("chkjs: /chk.json was not "
+                               "de-chunked (marker missing)")
+        steps.append("leg3 JSF: fetch of chunked /chk.json "
+                     "delivered the parsed values to the "
+                     "script (console marker)")
+
+        # --- leg 4: Content-Length framing under hold ---
+        url4 = "https://127.0.0.1:8461/cl.html"
+        ex4 = _Extractor(url4).feed(cl_body.decode("utf-8"))
+        off = type_url(url4)
+        m = _wait_web_load(log, off, 60)
+        if m.get("status") != 200:
+            raise RuntimeError(f"cl status {m.get('status')}")
+        if m.get("title") != ex4.title or \
+                m["paras"] != ex4.substituted_paras(font_cps):
+            raise RuntimeError("cl title/paragraphs differ")
+        if "UI WEB chunked" in serial_from(off):
+            raise RuntimeError("cl leg grew a chunked marker")
+        deadline = time.time() + 15
+        fseg = ""
+        while time.time() < deadline:
+            fseg = fixture_from(fix_off)
+            if "HOLD /cl.html" in fseg:
+                break
+            time.sleep(0.3)
+        el = hold_elapsed(fseg, "/cl.html")
+        if el is None or el >= 10:
+            raise RuntimeError(f"cl hold peer-close elapsed "
+                               f"{el}, want < 10 s")
+        steps.append(f"leg4 serial https: /cl.html complete "
+                     f"by Content-Length alone, hold ended "
+                     f"by guest close after {el:.2f}s, no "
+                     f"chunked marker")
+
+        # --- leg 5: http chunked through the proxy ---
+        url5 = "http://chunked.test/page.html"
+        ex5 = _Extractor(url5).feed(
+            pdoc_body.decode("utf-8"))
+        off = type_url("chunked.test/page.html")
+        t0 = time.time()
+        m = _wait_web_load(log, off, 60)
+        wall = time.time() - t0
+        if m.get("status") != 200:
+            raise RuntimeError(f"proxy page status "
+                               f"{m.get('status')}")
+        if m.get("title") != ex5.title or \
+                m["paras"] != ex5.substituted_paras(font_cps):
+            raise RuntimeError("proxy page title/paragraphs "
+                               "differ")
+        if f"UI WEB chunked body={len(pdoc_body)}" not in \
+                serial_from(off):
+            raise RuntimeError("proxy page: chunked marker "
+                               "missing")
+        if wall >= 20:
+            raise RuntimeError(f"proxy page wall {wall:.1f}s "
+                               f">= 20 s (the 45 s hold or "
+                               f"the 30 s read deadline ended "
+                               f"it, not the framing)")
+        steps.append(f"leg5a http serial: chunked.test page "
+                     f"decoded whole, wall {wall:.1f}s "
+                     f"against the proxy's 45 s hold")
+        url6 = "http://chunked.test/imgpage.html"
+        img_dims6 = {"http://chunked.test/img.png": (120, 80)}
+        ex6 = _Extractor(url6, img_dims=img_dims6).feed(
+            fetch_proxy("http://chunked.test/imgpage.html")
+            .decode("utf-8"))
+        off = type_url("chunked.test/imgpage.html")
+        t0 = time.time()
+        m = _wait_web_load(log, off, 60)
+        wall = time.time() - t0
+        if m.get("status") != 200:
+            raise RuntimeError(f"proxy imgpage status "
+                               f"{m.get('status')}")
+        if m.get("imgs_n") != 1 or m.get("imgs_ok") != 1:
+            raise RuntimeError(f"proxy img imgs "
+                               f"{m.get('imgs_n')}/"
+                               f"{m.get('imgs_ok')}, want 1/1")
+        im = m["imgs"][0] if m["imgs"] else {}
+        if im.get("bytes") != len(ppng_body) or \
+                im.get("result") != "ok":
+            raise RuntimeError(f"proxy img marker wrong: "
+                               f"{im}")
+        if wall >= 20:
+            raise RuntimeError(f"proxy img wall {wall:.1f}s "
+                               f">= 20 s")
+        steps.append(f"leg5b http engine: chunked.test image "
+                     f"bytes={im['bytes']} == real PNG "
+                     f"length, wall {wall:.1f}s")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-pimg.ppm")
+        pics = [l for l in ex6.lines() if l.get("pic")]
+        if len(pics) != 1:
+            raise RuntimeError("extractor pic lines != 1")
+        ox, oy = img_origin(f"/tmp/{tag}-pimg.ppm",
+                            (255, 96, 0))
+        # proxy PNG index 3 quadrant colours
+        for sx, sy, want, name in (
+                (ox + 30, oy + 20, (255, 96, 0), "TL"),
+                (ox + 90, oy + 20, (0, 255, 96), "TR"),
+                (ox + 30, oy + 60, (96, 0, 255), "BL"),
+                (ox + 90, oy + 60, (200, 200, 200),
+                 "BR")):
+            got = ppm_pixel(f"/tmp/{tag}-pimg.ppm",
+                            sx, sy)[:3]
+            if any(abs(g - w) > 26 for g, w in
+                   zip(got, want)):
+                raise RuntimeError(
+                    f"proxy img pixel {name} at ({sx},{sy}): "
+                    f"got {got}, want ~{want}")
+        steps.append("leg5b pixels: proxy image quadrant "
+                     "centres match")
+
+        # --- leg 6: canonical-header regression ---
+        import urllib.request
+        base6 = "http://127.0.0.1:8130/page2.html"
+        html6 = urllib.request.urlopen(base6, timeout=15) \
+            .read().decode("utf-8")
+        ex6b = _Extractor(base6).feed(html6)
+        off = type_url("127.0.0.1:8130/page2.html")
+        m = _wait_web_load(log, off, 60)
+        if m.get("status") != 200:
+            raise RuntimeError(f"page2 status "
+                               f"{m.get('status')}")
+        if m.get("title") != ex6b.title or \
+                m["paras"] != ex6b.substituted_paras(
+                    font_cps):
+            raise RuntimeError("page2 title/paragraphs "
+                               "differ")
+        steps.append("leg6 http: /page2.html via the proxy "
+                     "matches the host extraction (no "
+                     "regression on canonical headers)")
+
+        qmp.tap(*BACK_C)
+        if not wait_serial("UI BACK state=home", 30, log):
+            raise RuntimeError("back home from browser failed")
+        steps.append("header back -> home ok")
+        rc = 0
+        print("UI DRIVE HTTP11 PASS")
+        for s in steps:
+            print(" -", s)
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for proc in procs:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return rc
+
+
 def main_imp():
     """IMPORT-S1: CSS @import following. Fixtures on the
     web test site (http legs) and the TLS fixture (https
@@ -22265,6 +22760,8 @@ if __name__ == "__main__":
         sys.exit(main_chacha())
     if len(sys.argv) > 1 and sys.argv[1] == "http1":
         sys.exit(main_http1())
+    if len(sys.argv) > 1 and sys.argv[1] == "http11":
+        sys.exit(main_http11())
     if len(sys.argv) > 1 and sys.argv[1] == "imp":
         sys.exit(main_imp())
     if len(sys.argv) > 1 and sys.argv[1] == "cookies":

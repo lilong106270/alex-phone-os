@@ -323,6 +323,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400,
                             "absolute http(s):// URL required")
             return
+        if url.startswith("http://chunked.test/"):
+            # HTTP11-S1 fixture: the one route where the
+            # proxy itself speaks chunked to the guest
+            self._chunked_fixture(url)
+            return
         n = int(self.headers.get("Content-Length") or 0)
         data = self.rfile.read(n) if n > 0 else None
         try:
@@ -339,6 +344,120 @@ class Handler(BaseHTTPRequestHandler):
         logline(f"WEB {url} status={status} "
                 f"bytes={len(body)}")
         self._relay(status, hdrs, body)
+
+    # HTTP11-S1 fixture: http://chunked.test/* is served
+    # by the proxy itself as a raw chunked stream - the
+    # only way chunked bytes can reach the guest on the
+    # http path, whose upstream fetches the proxy always
+    # de-chunks and re-serves with a Content-Length. The
+    # response is HTTP/1.1 with Transfer-Encoding:
+    # chunked (one chunk carries an extension, trailer
+    # lines follow the terminal chunk) and the socket is
+    # then HELD OPEN for 45 s: a guest that finishes the
+    # load promptly proves its completion is framing-
+    # driven, exactly like the https fixture's hold. The
+    # drive reads the same URLs with a framing-aware
+    # client to obtain the decoded bodies for its
+    # expectations.
+    _CHK_DOC = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Chunked Proxy Page</title>
+</head>
+<body>
+<h1>Chunked through the proxy</h1>
+<p>The proxy itself framed this one.</p>
+<p>Decoded whole or not at all.</p>
+</body>
+</html>
+"""
+    _CHK_IMGPAGE = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Chunked Proxy Image Page</title>
+</head>
+<body>
+<h1>One chunked image via the proxy</h1>
+<img src="http://chunked.test/img.png" alt="chkimg">
+</body>
+</html>
+"""
+
+    @staticmethod
+    def _chk_png():
+        import struct
+        import zlib
+
+        def chunk(typ, data):
+            return (struct.pack(">I", len(data)) + typ +
+                    data + struct.pack(
+                        ">I", zlib.crc32(typ + data)
+                        & 0xFFFFFFFF))
+
+        i = 3
+        tl = (255, 32 * i, 0)
+        tr = (0, 255, 32 * i)
+        bl = (32 * i, 0, 255)
+        br = (200, 200, 200)
+        raw = bytearray()
+        for y in range(80):
+            raw.append(0)
+            for x in range(120):
+                if y < 40:
+                    px = tl if x < 60 else tr
+                else:
+                    px = bl if x < 60 else br
+                raw += bytes(px)
+        png = bytearray(b"\x89PNG\r\n\x1a\n")
+        png += chunk(b"IHDR", struct.pack(">IIBBBBB",
+                                           120, 80, 8, 2,
+                                           0, 0, 0))
+        png += chunk(b"IDAT", zlib.compress(bytes(raw)))
+        png += chunk(b"IEND", b"")
+        return bytes(png)
+
+    def _chunked_fixture(self, url):
+        path = url[len("http://chunked.test"):]
+        if path == "/page.html":
+            body = self._CHK_DOC.encode()
+            ctype = "text/html; charset=utf-8"
+            pieces = 4
+        elif path == "/imgpage.html":
+            body = self._CHK_IMGPAGE.encode()
+            ctype = "text/html; charset=utf-8"
+            pieces = 2
+        elif path == "/img.png":
+            body = self._chk_png()
+            ctype = "image/png"
+            pieces = 3
+        else:
+            self.send_error(404, "no such fixture path")
+            return
+        n = len(body)
+        base = n // pieces
+        sizes = [base] * pieces
+        sizes[-1] += n - base * pieces
+        out = bytearray()
+        out += ("HTTP/1.1 200 OK\r\n"
+                f"Content-Type: {ctype}\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "\r\n").encode()
+        off = 0
+        for i, sz in enumerate(sizes):
+            ext = ";x-proxy=1" if i == 1 else ""
+            out += ("%x%s\r\n" % (sz, ext)).encode()
+            out += body[off:off + sz]
+            out += b"\r\n"
+            off += sz
+        out += b"0\r\nX-Trailer: proxy-end\r\n\r\n"
+        self.connection.sendall(bytes(out))
+        logline(f"WEB chunked-fixture {path} "
+                f"body={n} hold=45s")
+        time.sleep(45)
+        logline(f"WEB chunked-fixture {path} "
+                f"hold released")
 
     def do_GET(self):
         self._handle("GET")
