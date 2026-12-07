@@ -18740,6 +18740,31 @@ static int g_web_skip_text; /* the character data right
    and display are the element's own only. */
 #define WEB_GRID_MAXTRACK 8 /* CSS-S9: template tracks
                                kept per axis */
+/* GRID-S2: named lines and template areas. A template
+   with N tracks has N+1 lines; each line carries at
+   most WEB_GRID_NPERLINE names of at most
+   WEB_GRID_NAMELEN-1 chars (declaration values reach
+   the parser already lowercased by css_copy, so names
+   are matched in that lowercased form on both the
+   template and the placement side). A grid-area
+   rectangle is kept as its start track and spans. A
+   web_gref is one unresolved side of a placement
+   property: kind 0 auto, 1 line number, 2 span count,
+   3 line name, 4 span name; num is the line number /
+   span count / name occurrence (>= 1), oexp whether
+   the occurrence was written explicitly. */
+#define WEB_GRID_NLINES (WEB_GRID_MAXTRACK + 1)
+#define WEB_GRID_NPERLINE 2
+#define WEB_GRID_NAMELEN 16
+#define WEB_GRID_MAXAREAS 12
+struct web_garea {
+    char name[WEB_GRID_NAMELEN];
+    short r1, c1, rs, cs;
+};
+struct web_gref {
+    int kind, num, oexp;
+    char name[WEB_GRID_NAMELEN];
+};
 struct web_cstyle {
     int color;  /* PX() value or -1 = UA default text color */
     int bg;     /* PX() value or -1 = transparent */
@@ -18865,6 +18890,23 @@ struct web_cstyle {
     int gjitems;
     int gcol_s, gcol_span, grow_s, grow_span;
     int gjself;
+    /* GRID-S2: line names of the two templates (line
+       index = line number - 1), the parsed
+       grid-template-areas rectangles (gareas_n < 0
+       never happens; 0 = none declared or "none"), and
+       the item side: when gcol_def / grow_def is set,
+       the axis placement is carried by the gref pair
+       and resolved against the container at plan time
+       (the numeric gcol_s / gcol_span then hold the
+       placeholder 0 / 1). */
+    char gtc_ln[WEB_GRID_NLINES][WEB_GRID_NPERLINE]
+               [WEB_GRID_NAMELEN];
+    char gtr_ln[WEB_GRID_NLINES][WEB_GRID_NPERLINE]
+               [WEB_GRID_NAMELEN];
+    int gareas_n, garea_rows, garea_cols;
+    struct web_garea gareas[WEB_GRID_MAXAREAS];
+    struct web_gref gcol_ra, gcol_rb, grow_ra, grow_rb;
+    int gcol_def, grow_def;
 };
 #define WEB_STYLE_DEPTH 32
 struct web_elen {
@@ -19396,6 +19438,13 @@ struct web_griditem {
     int col_span, row_span;
     int jself, aself;  /* -1 = auto; else the flex
                           alignment encoding */
+    /* GRID-S2: unresolved placement refs, copied from
+       the item's style when its axis is deferred
+       (col_def / row_def); web_grid_plan resolves them
+       against the container's line names and areas
+       before the numeric clamps run */
+    struct web_gref col_ra, col_rb, row_ra, row_rb;
+    int col_def, row_def;
     /* the plan */
     int area_x;        /* margin-box left of the cell
                           area, rel to the container's
@@ -19425,6 +19474,15 @@ struct web_grid {
     int tr_min[WEB_GRID_MAXTRACK];
     int gapr, gapc;
     int jitems, aitems; /* justify-items / align-items */
+    /* GRID-S2: the container's line names (with the
+       areas' implied <name>-start / <name>-end lines
+       merged in at begin) and its area rectangles */
+    char tc_ln[WEB_GRID_NLINES][WEB_GRID_NPERLINE]
+              [WEB_GRID_NAMELEN];
+    char tr_ln[WEB_GRID_NLINES][WEB_GRID_NPERLINE]
+              [WEB_GRID_NAMELEN];
+    int areas_n, area_rows, area_cols;
+    struct web_garea areas[WEB_GRID_MAXAREAS];
     int cx, cw, ct;    /* the container's content box */
     int chspec;        /* its content height when the
                           container's height is specified,
@@ -25366,6 +25424,15 @@ struct web_cssdecl {
     int has_growp, grow_s, grow_span;
     int has_gjitems, gjitems;
     int has_gjself, gjself;
+    /* GRID-S2 */
+    char gtc_ln[WEB_GRID_NLINES][WEB_GRID_NPERLINE]
+               [WEB_GRID_NAMELEN];
+    char gtr_ln[WEB_GRID_NLINES][WEB_GRID_NPERLINE]
+               [WEB_GRID_NAMELEN];
+    int has_gareas, gareas_n, garea_rows, garea_cols;
+    struct web_garea gareas[WEB_GRID_MAXAREAS];
+    struct web_gref gcol_ra, gcol_rb, grow_ra, grow_rb;
+    int gcol_def, grow_def;
 };
 #define WEB_MAXRULES 128 /* CSS-S1: 48; CSS-S3: external
                             sheets join the same table */
@@ -26878,17 +26945,84 @@ static int css_track_one(const char *tok, int *kind,
     return css_track_size(tok, kind, val);
 }
 
+/* GRID-S2: a grid custom-ident as this subset accepts
+   it: letters, digits, '-' and '_', not starting with
+   a digit (a leading '-' is fine, a '-' followed by a
+   digit is not), at most WEB_GRID_NAMELEN-1 chars, and
+   not one of the placement keywords (auto / span are
+   grammar, never names). Values reach here lowercased
+   (css_copy), so the keyword tests are exact. */
+static int grid_ident_ok(const char *t)
+{
+    int i = 0;
+    if (!t[0])
+        return 0;
+    if (t[0] >= '0' && t[0] <= '9')
+        return 0;
+    if (t[0] == '-' && t[1] >= '0' && t[1] <= '9')
+        return 0;
+    while (t[i]) {
+        char c = t[i];
+        if (!((c >= 'a' && c <= 'z') ||
+              (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' ||
+              c == '_'))
+            return 0;
+        i++;
+    }
+    if (i >= WEB_GRID_NAMELEN)
+        return 0;
+    if (s_eq(t, "auto") || s_eq(t, "span"))
+        return 0;
+    return 1;
+}
+
+/* GRID-S2: attach a name to a line (0-based line
+   index) of a name table; a duplicate on the same
+   line is a no-op. Returns 0, or -1 when the line's
+   name slots are full (the caller drops the whole
+   declaration, never half-applies it). */
+static int grid_ln_add(
+    char ln[][WEB_GRID_NPERLINE][WEB_GRID_NAMELEN],
+    int line, const char *name)
+{
+    int k;
+    if (line < 0 || line >= WEB_GRID_NLINES)
+        return -1;
+    for (k = 0; k < WEB_GRID_NPERLINE; k++)
+        if (ln[line][k][0] && s_eq(ln[line][k], name))
+            return 0;
+    for (k = 0; k < WEB_GRID_NPERLINE; k++)
+        if (!ln[line][k][0]) {
+            web_scopy(ln[line][k], name,
+                      WEB_GRID_NAMELEN);
+            return 0;
+        }
+    return -1;
+}
+
 /* CSS-S9: a grid-template-columns / -rows value: a
    whitespace-separated track list (split at paren
    depth 0), with repeat(n, ...) expanded inline (the
    inner list is parsed recursively). Fills up to
    WEB_GRID_MAXTRACK tracks and returns the count, or
-   -1 when any token is outside the subset (named
-   lines, min-content, nested functions) - the caller
-   then drops the declaration whole, never
-   half-applied. */
+   -1 when any token is outside the subset
+   (min-content, nested functions) - the caller then
+   drops the declaration whole, never half-applied.
+   GRID-S2: [name ...] line-name groups may appear
+   anywhere a track boundary is; they attach to the
+   line the next track will follow (line index = the
+   track count so far) and are collected into ln,
+   which the caller zeroes first. A name that does
+   not fit the ident rules, or a third name on one
+   line, fails the whole list like any other bad
+   token. Names inside repeat() expand with their
+   copies; the boundary line shared by two copies
+   takes both copies' names. */
 static int css_track_list(const char *v, int *kind,
-                          int *val, int *min)
+                          int *val, int *min,
+                          char ln[][WEB_GRID_NPERLINE]
+                                  [WEB_GRID_NAMELEN])
 {
     int n = 0, i = 0;
     while (v[i]) {
@@ -26898,6 +27032,34 @@ static int css_track_list(const char *v, int *kind,
             i++;
         if (!v[i])
             break;
+        if (v[i] == '[') {
+            /* GRID-S2: a line-names group */
+            i++;
+            for (;;) {
+                char nm[WEB_GRID_NAMELEN];
+                int nn = 0;
+                while (v[i] == ' ' || v[i] == '\t')
+                    i++;
+                if (v[i] == ']') {
+                    i++;
+                    break;
+                }
+                if (!v[i])
+                    return -1;
+                while (v[i] && v[i] != ' ' &&
+                       v[i] != '\t' && v[i] != ']') {
+                    if (nn >= WEB_GRID_NAMELEN - 1)
+                        return -1;
+                    nm[nn++] = v[i++];
+                }
+                nm[nn] = 0;
+                if (!grid_ident_ok(nm))
+                    return -1;
+                if (grid_ln_add(ln, n, nm) < 0)
+                    return -1;
+            }
+            continue;
+        }
         while (v[i] && (depth > 0 ||
                         (v[i] != ' ' && v[i] != '\t'))) {
             if (v[i] == '(')
@@ -26916,6 +27078,8 @@ static int css_track_list(const char *v, int *kind,
             int j = 0, cnt = 0, any = 0, sn, r, k;
             int sk[WEB_GRID_MAXTRACK], sv[WEB_GRID_MAXTRACK],
                 sm[WEB_GRID_MAXTRACK];
+            char sln[WEB_GRID_NLINES][WEB_GRID_NPERLINE]
+                    [WEB_GRID_NAMELEN];
             char inner[72];
             int in2 = 0;
             while (tok[j] && tok[j] != '(')
@@ -26939,18 +27103,35 @@ static int css_track_list(const char *v, int *kind,
             inner[in2] = 0;
             if (tok[j] != ')')
                 return -1;
-            sn = css_track_list(inner, sk, sv, sm);
+            for (j = 0; j < WEB_GRID_NLINES; j++) {
+                int k2;
+                for (k2 = 0; k2 < WEB_GRID_NPERLINE; k2++)
+                    sln[j][k2][0] = 0;
+            }
+            sn = css_track_list(inner, sk, sv, sm, sln);
             if (sn <= 0)
                 return -1;
             if (n + sn * cnt > WEB_GRID_MAXTRACK)
                 return -1;
-            for (r = 0; r < cnt; r++)
+            /* GRID-S2: the copies' line names land on
+               the expanded lines; the line two copies
+               share takes both copies' names for it */
+            for (r = 0; r < cnt; r++) {
+                int lj, k2;
+                for (lj = 0; lj <= sn; lj++)
+                    for (k2 = 0; k2 < WEB_GRID_NPERLINE;
+                         k2++)
+                        if (sln[lj][k2][0] &&
+                            grid_ln_add(ln, n + r * sn + lj,
+                                        sln[lj][k2]) < 0)
+                            return -1;
                 for (k = 0; k < sn; k++) {
                     kind[n] = sk[k];
                     val[n] = sv[k];
                     min[n] = sm[k];
                     n++;
                 }
+            }
             continue;
         }
         if (n >= WEB_GRID_MAXTRACK)
