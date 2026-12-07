@@ -1344,3 +1344,5 @@
   23 包）。残余：无 0-RTT；缓存 6＋6 条目、单 host
   一条；1.2 ChaCha 0xCCA8 未做不变。细节见
   CHECKPOINT.md TLS-S6 节。
+
+- **HTTP11-S1 HTTP/1.1 与 chunked（2026-12-07 收官，HTTP-S1 审计残余销账）**：请求六处构造统一升 HTTP/1.1＋Host 完备＋明示 `Connection: close`；chunked 真解码进 `web_split_response` 公共路径（串行／并发引擎／JSF 三路同享、串口 `UI WEB chunked body=<n>`），CL 与 chunked 并存时 chunked 胜出（RFC 9112 §6.3），四路读取完成判定改 framing 驱动、不再靠关连接定界。**连接复用不做（明标口径）**：每取一连接，服务端回 keep-alive 由 framing 判定收齐即主动关（夹具 120 s 保持实测 0.04 s 关闭）。新 http11 模式六腿全 PASS（本地 PKI TLS 夹具 chunked 文档 245 B 逐字节对拍＋chunked 图 313 B 像素对＋JSF fetch chunked JSON＋CL 老端点零回归＋代理中继 http chunked 页/图）；真页 chunked 证据未取到、如实标夹具级（Bing/DDG/Cloudflare HEAD 均不回 chunked）。66 模式回归 **55 PASS＋11 环境单列**（css3/4/6/7/8/9＋table＋flexprobe 真页 err=cert、nettiles/sattiles 上游图块 301、persist2 标记时序；jsnet/ws/gifanim/https/mail3/ime/search 单跑转 PASS）。门禁全过（默认构建 MD5 不变、s8 diff 零、字库未动）；UI 构建 39,464,016 B／MD5 eba78030…。**无新包**（商店仍 23 包）。残余：keep-alive 连接池未做；http_get_at 与 WS CONNECT 保留 HTTP/1.0（受控路径明标）。细节见 CHECKPOINT.md HTTP11-S1 节。
