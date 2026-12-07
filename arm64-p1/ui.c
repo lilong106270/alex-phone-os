@@ -20254,7 +20254,7 @@ static int web_build_req(const char *url, char *req, int cap)
         req[n++] = *s;
     for (s = url; *s && n < cap - 400; s++)
         req[n++] = *s;
-    for (s = " HTTP/1.0\r\nHost: "; *s; s++)
+    for (s = " HTTP/1.1\r\nHost: "; *s; s++)
         req[n++] = *s;
     for (s = host; *s && n < cap - 40; s++)
         req[n++] = *s;
@@ -20275,7 +20275,12 @@ static int web_build_req(const char *url, char *req, int cap)
             req[n++] = '\n';
         }
     }
-    for (s = "User-Agent: AlexPhoneOS/0.1\r\n\r\n"; *s; s++)
+    /* HTTP11-S1: Connection: close - no keep-alive
+       reuse is implemented, so the request says so
+       (the framing layer still ends the wait early
+       when a peer ignores it and holds the line) */
+    for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
+             "Connection: close\r\n\r\n"; *s; s++)
         req[n++] = *s;
     req[n] = 0;
     return n;
@@ -20297,7 +20302,7 @@ static int web_build_req2(const char *url, const char *body,
         req[n++] = *s;
     for (s = url; *s && n < cap - 500; s++)
         req[n++] = *s;
-    for (s = " HTTP/1.0\r\nHost: "; *s; s++)
+    for (s = " HTTP/1.1\r\nHost: "; *s; s++)
         req[n++] = *s;
     for (s = host; *s && n < cap - 40; s++)
         req[n++] = *s;
@@ -20331,7 +20336,8 @@ static int web_build_req2(const char *url, const char *body,
         while (tl > 0)
             req[n++] = tmp[--tl];
     }
-    for (s = "\r\nUser-Agent: AlexPhoneOS/0.1\r\n\r\n"; *s;
+    for (s = "\r\nUser-Agent: AlexPhoneOS/0.1\r\n"
+             "Connection: close\r\n\r\n"; *s;
          s++)
         req[n++] = *s;
     if (n + blen > cap - 1)
@@ -20389,7 +20395,7 @@ static int web_build_req3(const char *url,
     req[n++] = ' ';
     for (s = url; *s && n < cap - 500; s++)
         req[n++] = *s;
-    for (s = " HTTP/1.0\r\nHost: "; *s; s++)
+    for (s = " HTTP/1.1\r\nHost: "; *s; s++)
         req[n++] = *s;
     for (s = host; *s && n < cap - 40; s++)
         req[n++] = *s;
@@ -20449,7 +20455,8 @@ static int web_build_req3(const char *url,
         for (s = "\r\n"; *s; s++)
             req[n++] = *s;
     }
-    for (s = "User-Agent: AlexPhoneOS/0.1\r\n\r\n"; *s;
+    for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
+             "Connection: close\r\n\r\n"; *s;
          s++)
         req[n++] = *s;
     if (post) {
@@ -20461,6 +20468,272 @@ static int web_build_req3(const char *url,
     }
     req[n] = 0;
     return n;
+}
+
+/* ================= HTTP11-S1: HTTP/1.1 framing =====
+   The browser's request builders now speak HTTP/1.1
+   (with an explicit Connection: close - this stack
+   opens a fresh connection per fetch and implements no
+   keep-alive reuse, so it says so). Two consequences
+   are handled here, in the one place every browser
+   response path shares:
+
+   - chunked transfer coding is real now: servers may
+     answer a 1.1 request with Transfer-Encoding:
+     chunked (Bing does; the WEB-S3 note that kept the
+     request line at 1.0 existed only because there was
+     no de-chunker). web_split_response de-chunks the
+     body in place; per RFC 9112 6.3 a Content-Length
+     beside chunked is ignored - chunked wins.
+   - completion is framing-driven, not close-driven:
+     web_framing_done() lets every read loop stop as
+     soon as the framed body is whole (Content-Length
+     satisfied, or the chunk stream's terminal chunk +
+     trailer end seen, or a no-body status), so a peer
+     that ignores Connection: close and holds the
+     connection open no longer stalls a fetch until
+     the read timeout. Close-delimited bodies (no
+     length, no chunking) still end at FIN, exactly as
+     before. */
+
+static int web_hexv(u8 c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* offset just past the blank line that ends the head,
+   or -1 while it has not fully arrived */
+static int web_head_end(const u8 *b, int len)
+{
+    int i;
+    for (i = 0; i + 3 < len; i++) {
+        if (b[i] == '\r' && b[i + 1] == '\n' &&
+            b[i + 2] == '\r' && b[i + 3] == '\n')
+            return i + 4;
+    }
+    return -1;
+}
+
+/* the response's Content-Length, or -1 (line-anchored,
+   case-insensitive - the HTTP-S1 discipline) */
+static int web_resp_cl(const u8 *b, int hoff)
+{
+    int p = 0;
+    while (p + 1 < hoff &&
+           !(b[p] == '\r' && b[p + 1] == '\n'))
+        p++;
+    p += 2;
+    while (p < hoff) {
+        int ls = p;
+        while (p + 1 < hoff &&
+               !(b[p] == '\r' && b[p + 1] == '\n'))
+            p++;
+        if (p == ls)
+            break;
+        if (p - ls > 15 &&
+            web_ci_word(b + ls, "content-length:", 15)) {
+            int j = ls + 15, cl = 0, digits = 0;
+            while (j < p && b[j] == ' ')
+                j++;
+            while (j < p && b[j] >= '0' && b[j] <= '9') {
+                cl = cl * 10 + (b[j] - '0');
+                j++;
+                digits++;
+            }
+            return digits ? cl : -1;
+        }
+        p += 2;
+    }
+    return -1;
+}
+
+/* 1 when a Transfer-Encoding header line names the
+   chunked coding (a token in its value, matched
+   case-insensitively) */
+static int web_resp_chunked(const u8 *b, int hoff)
+{
+    int p = 0;
+    while (p + 1 < hoff &&
+           !(b[p] == '\r' && b[p + 1] == '\n'))
+        p++;
+    p += 2;
+    while (p < hoff) {
+        int ls = p;
+        while (p + 1 < hoff &&
+               !(b[p] == '\r' && b[p + 1] == '\n'))
+            p++;
+        if (p == ls)
+            break;
+        if (p - ls > 18 &&
+            web_ci_word(b + ls, "transfer-encoding:", 18)) {
+            int j;
+            for (j = ls + 18; j + 6 < p; j++) {
+                int k, ok = 1;
+                if (j > ls + 18 &&
+                    !(b[j - 1] == ' ' || b[j - 1] == ',' ||
+                      b[j - 1] == '\t'))
+                    continue;
+                for (k = 0; k < 7; k++)
+                    if (web_lower(b[j + k]) !=
+                        (u8)"chunked"[k])
+                        ok = 0;
+                if (ok &&
+                    (j + 7 >= p || b[j + 7] == ' ' ||
+                     b[j + 7] == ',' || b[j + 7] == ';' ||
+                     b[j + 7] == '\t'))
+                    return 1;
+            }
+        }
+        p += 2;
+    }
+    return 0;
+}
+
+/* scan the chunk stream starting at p: 1 when the
+   terminal zero chunk and the trailer's closing blank
+   line are fully inside [0, len), 0 when more bytes
+   could still complete it, -1 when it is malformed */
+static int web_chunks_scan(const u8 *b, int p, int len)
+{
+    for (;;) {
+        int sz = 0, digits = 0, v, ls = p;
+        while (p < len && (v = web_hexv(b[p])) >= 0) {
+            sz = sz * 16 + v;
+            p++;
+            digits++;
+            if (sz > (1 << 28))
+                return -1;
+        }
+        if (!digits)
+            return p >= len ? 0 : -1;
+        while (p < len && b[p] != '\n')
+            p++;
+        if (p >= len)
+            return 0; /* size line not fully in */
+        if (p - ls > 1024)
+            return -1;
+        p++; /* past LF */
+        if (sz == 0) {
+            /* trailer lines until an empty line */
+            for (;;) {
+                int e = p;
+                while (e + 1 < len &&
+                       !(b[e] == '\r' && b[e + 1] == '\n'))
+                    e++;
+                if (e + 1 >= len)
+                    return 0; /* line end not in yet */
+                if (e == p)
+                    return 1; /* blank line: done */
+                p = e + 2;
+            }
+        }
+        if (p + sz > len)
+            return 0; /* chunk data incomplete */
+        p += sz;
+        if (p + 1 < len) {
+            if (b[p] == '\r' && b[p + 1] == '\n') {
+                p += 2;
+                continue;
+            }
+            return -1;
+        }
+        return 0; /* data in, its CRLF not yet */
+    }
+}
+
+/* decode a chunked body in place at [hoff, total):
+   returns the decoded length, or -1 when the framing
+   is malformed (the caller then keeps the raw bytes).
+   A stream cut short - receive cap reached, peer gone
+   mid-chunk - decodes its complete prefix. The copy is
+   forward and safe: the write cursor never passes the
+   read cursor, because every chunk's framing overhead
+   is at least three bytes. */
+static int web_dechunk(u8 *b, int hoff, int total)
+{
+    int p = hoff, w = hoff;
+    for (;;) {
+        int sz = 0, digits = 0, v, ls = p;
+        while (p < total && (v = web_hexv(b[p])) >= 0) {
+            sz = sz * 16 + v;
+            p++;
+            digits++;
+            if (sz > (1 << 28))
+                return -1;
+        }
+        if (!digits)
+            return -1;
+        while (p < total && b[p] != '\n')
+            p++;
+        if (p >= total)
+            break; /* cut inside the size line */
+        if (p - ls > 1024)
+            return -1;
+        p++; /* past LF */
+        if (sz == 0)
+            break; /* terminal chunk; trailers ignored */
+        if (p + sz > total) {
+            /* truncated final chunk: keep its prefix */
+            while (p < total)
+                b[w++] = b[p++];
+            break;
+        }
+        while (sz-- > 0)
+            b[w++] = b[p++];
+        if (p + 1 < total && b[p] == '\r' &&
+            b[p + 1] == '\n')
+            p += 2;
+        else if (p < total && b[p] == '\n')
+            p++;
+    }
+    return w - hoff;
+}
+
+/* 1 when the response held in b[0, len) is complete by
+   its own framing: a no-body status (1xx, 204, 304 -
+   this stack never sends Expect, so no interim head
+   precedes the real one), a satisfied Content-Length,
+   or a finished chunk stream. Close-delimited bodies
+   report 0 and still end at FIN, as before. */
+static int web_framing_done(const u8 *b, int len)
+{
+    int hoff = web_head_end(b, len), status = 0, i = 0;
+    if (hoff < 0)
+        return 0;
+    while (i < hoff && b[i] != ' ')
+        i++;
+    i++;
+    while (i < hoff && b[i] >= '0' && b[i] <= '9') {
+        status = status * 10 + (b[i] - '0');
+        i++;
+    }
+    if ((status >= 100 && status < 200) || status == 204 ||
+        status == 304)
+        return 1;
+    if (web_resp_chunked(b, hoff))
+        return web_chunks_scan(b, hoff, len) == 1;
+    {
+        int cl = web_resp_cl(b, hoff);
+        if (cl >= 0)
+            return len - hoff >= cl;
+    }
+    return 0;
+}
+
+/* the serial http wait: FIN/RST, or the framed body is
+   whole (HTTP11-S1) - whichever comes first */
+static int pred_web_resp(void)
+{
+    if (TC[g_tcp_cur].fin || TC[g_tcp_cur].rst)
+        return 1;
+    return web_framing_done(net_httpbuf,
+                            TC[g_tcp_cur].rx_len);
 }
 
 /* one HTTP round trip through the web proxy: the request
@@ -20492,7 +20765,9 @@ static int web_http_once(const char *url, char *loc, int loccap)
         tcp_close();
         return -1;
     }
-    net_until(pred_fin, 30000); /* HTTP/1.0: body ends at close */
+    net_until(pred_web_resp, 30000); /* HTTP11-S1: the
+        framed body ends the wait; FIN still ends a
+        close-delimited one, the deadline caps both */
     tcp_close();
     return web_split_response(TC[g_tcp_cur].rx_len, loc, loccap);
 }
@@ -20557,6 +20832,27 @@ static int web_split_response(int total, char *loc, int loccap)
         i++;
     }
     blen = total - hoff;
+    /* HTTP11-S1: a chunked body is de-chunked in place
+       and the Content-Length clamp below does not apply
+       (RFC 9112 6.3: when both arrive, chunked wins and
+       the length is ignored, not cross-checked). A
+       malformed chunk stream leaves the raw bytes to
+       the clamp, exactly as if no coding were named. */
+    {
+        int dechunked = 0;
+        if (web_resp_chunked(net_httpbuf, hoff)) {
+            int d = web_dechunk(net_httpbuf, hoff, total);
+            if (d >= 0) {
+                blen = d;
+                dechunked = 1;
+                u_puts("UI WEB chunked body=");
+                u_dec((u64)blen);
+                u_putc('\n');
+            }
+        }
+        if (dechunked)
+            goto body_framed;
+    }
     /* HTTP-S1: Content-Length, matched per header line -
        line-anchored and case-insensitive (web_ci_word),
        the same discipline as the Location and Set-Cookie
@@ -20604,6 +20900,7 @@ static int web_split_response(int total, char *loc, int loccap)
             p += 2;
         }
     }
+body_framed:
     /* Location header, for the guest-side redirect walk */
     {
         int p = 0;
@@ -21215,13 +21512,16 @@ static int tls_https_get(const char *url, char *loc, int loccap)
                 req[n++] = pb[i];
         }
     }
-    /* WEB-S3: the request line says HTTP/1.0 on purpose -
-       this stack has no de-chunker and the read loop
-       consumes close-delimited bodies; servers answer a
-       1.0 request without chunked framing (Bing does:
-       1.1 gets Transfer-Encoding: chunked, 1.0 gets a
-       plain close-delimited body - both probed) */
-    for (s = " HTTP/1.0\r\nHost: "; *s; s++)
+    /* WEB-S3 (superseded by HTTP11-S1): the request
+       line said HTTP/1.0 on purpose while this stack
+       had no de-chunker - servers answer a 1.1 request
+       with chunked framing (Bing does) and the read
+       loop consumed close-delimited bodies. The
+       de-chunker and the framing-driven completion
+       live in web_split_response / web_framing_done
+       now, so the CONNECT line and the origin request
+       below both speak 1.1. */
+    for (s = " HTTP/1.1\r\nHost: "; *s; s++)
         req[n++] = *s;
     for (s = host; *s; s++)
         req[n++] = *s;
@@ -21339,7 +21639,7 @@ static int tls_https_get(const char *url, char *loc, int loccap)
         req[n++] = *s;
     for (s = path; *s && n < 1100; s++)
         req[n++] = *s;
-    for (s = " HTTP/1.0\r\nHost: "; *s; s++)
+    for (s = " HTTP/1.1\r\nHost: "; *s; s++)
         req[n++] = *s;
     for (s = host; *s; s++)
         req[n++] = *s;
@@ -21381,7 +21681,8 @@ static int tls_https_get(const char *url, char *loc, int loccap)
         req[n++] = '\r';
         req[n++] = '\n';
     }
-    for (s = "User-Agent: AlexPhoneOS/0.1\r\n\r\n"; *s; s++)
+    for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
+             "Connection: close\r\n\r\n"; *s; s++)
         req[n++] = *s;
     if (g_fetch_method == 1) {
         int k;
@@ -21412,6 +21713,11 @@ static int tls_https_get(const char *url, char *loc, int loccap)
             total += rd;
             if (total >= NET_HTTP_CAP)
                 break;
+            if (web_framing_done(net_httpbuf, total))
+                break; /* HTTP11-S1: the framed body is
+                          whole; a peer holding the tunnel
+                          open (keep-alive) no longer stalls
+                          the walk to the silence timeout */
             continue;
         }
         if (rd == 0)
@@ -21730,7 +22036,7 @@ static int tls_par_build_connect(struct tls_pjob *j,
                 req[n++] = pb[i];
         }
     }
-    for (s = " HTTP/1.0\r\nHost: "; *s; s++)
+    for (s = " HTTP/1.1\r\nHost: "; *s; s++)
         req[n++] = *s;
     for (s = j->host; *s; s++)
         req[n++] = *s;
@@ -21767,7 +22073,7 @@ static int tls_par_build_get(struct tls_pjob *j,
     }
     for (s = j->path; *s && n < 1100; s++)
         req[n++] = *s;
-    for (s = " HTTP/1.0\r\nHost: "; *s; s++)
+    for (s = " HTTP/1.1\r\nHost: "; *s; s++)
         req[n++] = *s;
     for (s = j->host; *s; s++)
         req[n++] = *s;
@@ -21836,7 +22142,8 @@ static int tls_par_build_get(struct tls_pjob *j,
         req[n++] = '\r';
         req[n++] = '\n';
     }
-    for (s = "User-Agent: AlexPhoneOS/0.1\r\n\r\n"; *s; s++)
+    for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
+             "Connection: close\r\n\r\n"; *s; s++)
         req[n++] = *s;
     if (j->post) {
         int k;
@@ -22020,6 +22327,10 @@ static int tls_sess_drain(struct tls_pslot *ps,
                           NET_HTTP_CAP - ps->resp_len);
         if (rd > 0) {
             ps->resp_len += rd;
+            if (web_framing_done(ps->resp, ps->resp_len))
+                return 1; /* HTTP11-S1: framed body whole;
+                             do not wait out a keep-alive
+                             peer's silence */
             continue;
         }
         if (rd == 0)
@@ -22466,7 +22777,8 @@ static void jsf_progress(struct jsf_job *j)
             }
         }
     } else { /* receiving */
-        if (c->fin) {
+        if (c->fin ||
+            web_framing_done(c->rx, c->rx_len)) {
             jsf_http_complete(j);
         } else if (now - j->t_start >= 30 * freq) {
             if (c->rx_len > 0)
@@ -30527,7 +30839,8 @@ static int web_par_fetch(void)
                     }
                 }
             } else { /* receiving */
-                if (c->fin) {
+                if (c->fin ||
+                    web_framing_done(c->rx, c->rx_len)) {
                     if (web_pjob_complete(j))
                         done++;
                 } else if (now - j->t_start >=

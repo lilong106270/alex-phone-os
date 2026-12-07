@@ -1305,3 +1305,42 @@
   margin 为既有行为；inline-block/行内盒 margin 不参
   与折叠；单元格内折叠不跨格。细节见 CHECKPOINT.md
   MARGIN-S1 节。
+
+- **TLS-S6 会话恢复（2026-12-07 收官，TLS-S3 残余
+  「无会话恢复」销账）**：TLS 1.3 收存 NewSessionTicket
+  （PSK＝res_master 经 Expand-Label "resumption" 派生）
+  按 (host, 端口) 缓存、再连带 psk_key_exchange_modes
+  ＋pre_shared_key 恢复，只提供 psk_dhe_ke（ECDHE 照
+  常、保前向保密）；TLS 1.2 顺带 session-id 复用
+  （echo 全等＋缓存 master 才走 abbreviated、sid
+  300 s TTL）。binder 两处 RFC 口径定案修复：恢复型
+  PSK 的 binder_key label 为 "res binder"（§7.1）、
+  partial 转录哈希长度字段按 binders 已就位的全长
+  口径（§4.2.11.2）——初版被 s_server 拒、抓包＋
+  python 复算＋s_client 真值对拍后修复。安全口径：
+  键精确命中才 offer（SNI 一致性由此保证）；**领用
+  一刷一用**（offer 即消耗内存＋kv 条目，并发引擎同
+  host 只有首个握手领到、余者全握手，无竞态）；过
+  期双查（领用＋发送前）；落盘走凭据同区 kv 键
+  "tlstix"（明文口径同邮箱密码/TOTP、已明示）。
+  验收：宿主 6 条 resume 腿全过（1.3 双套件恢复、
+  篡改/过期回落、1.2 恢复/回落）；客机新 resume 模
+  式 PASS——时延对拍 full 95/57/129 ms 对 resumed
+  55/27/29 ms（恒快 2–4.4 倍）、服务端 session_
+  reused 双侧实证、换端口不 offer、服务端重启清票
+  据自动回落、1.2 abbreviated（两连接一份 Certifi-
+  cate）、跨重启落盘恢复（tlstix n=3）、时钟同步真
+  实时间后过期条目不 offer（客机时钟为 epoch 基＋
+  elapsed 不读 RTC、RTC 拨钟口径已证伪换 /time 同
+  步）。夹具教训：s_server 单连接串行饿死并发引擎
+  第二握手——带图腿改线程版 python TLS 服务器
+  （state/tls-s6/tls_server.py）。65 模式回归 **56
+  PASS＋9 环境单列**（css3/css4/css6/css7/css8/
+  css9/flexprobe 真页腿 err=cert＋search＋ime 终局
+  Bing 搜索腿；途中 VM 两度换代、工具链两度恢复、
+  根束刷新后 https 复验 PASS、断点续跑）。门禁全
+  过（默认构建 MD5 不变、字库未动）；UI 构建
+  39,461,888 B／MD5 97e2e5ba…。**无新包**（商店仍
+  23 包）。残余：无 0-RTT；缓存 6＋6 条目、单 host
+  一条；1.2 ChaCha 0xCCA8 未做不变。细节见
+  CHECKPOINT.md TLS-S6 节。
