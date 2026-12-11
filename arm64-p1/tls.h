@@ -21,8 +21,13 @@
  *   - Cipher suites: TLS 1.3 TLS_AES_128_GCM_SHA256
  *     (0x1301), TLS_CHACHA20_POLY1305_SHA256 (0x1303,
  *     TLS-S5) and TLS_AES_256_GCM_SHA384 (0x1302); TLS 1.2
- *     TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (0xC02F) and
- *     TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 (0xC02B).
+ *     TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (0xC02F),
+ *     TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 (0xC02B) and,
+ *     since TLS-S7, the RFC 7905 pair
+ *     TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 (0xCCA8)
+ *     and TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+ *     (0xCCA9) - the 1.2 ChaCha record shape differs from
+ *     1.3's (see tls12_install_keys and the record layer).
  *     Key exchange: X25519 and ECDHE over secp256r1 (the
  *     ClientHello carries both key shares; a
  *     HelloRetryRequest for either group is answered once).
@@ -75,6 +80,25 @@
 
 #define TLS_SUITE_ECDHE_RSA_GCM    0xC02F
 #define TLS_SUITE_ECDHE_ECDSA_GCM  0xC02B
+#define TLS_SUITE_ECDHE_RSA_CHACHA   0xCCA8
+#define TLS_SUITE_ECDHE_ECDSA_CHACHA 0xCCA9
+
+/* TLS-S7: the two RFC 7905 ChaCha suites share their
+   TLS 1.2 handshake shape with the two GCM suites -
+   0xCCA8 signs like 0xC02F (RSA), 0xCCA9 like 0xC02B
+   (ECDSA); only the record AEAD and the key block
+   differ. These two predicates carry that split. */
+static int tls12_suite_is_chacha(int suite)
+{
+    return suite == TLS_SUITE_ECDHE_RSA_CHACHA ||
+           suite == TLS_SUITE_ECDHE_ECDSA_CHACHA;
+}
+
+static int tls12_suite_is_rsa(int suite)
+{
+    return suite == TLS_SUITE_ECDHE_RSA_GCM ||
+           suite == TLS_SUITE_ECDHE_RSA_CHACHA;
+}
 
 /* ---------------- SHA-256 (FIPS 180-4) ---------------- */
 
@@ -3278,9 +3302,93 @@ static int tls_bytes_eq(const u8 *a, int alen, const u8 *b,
     return 1;
 }
 
+/* IPV6-S2: parse an IPv6 literal (full or ::-compressed
+   form) into 16 bytes; 0 ok, -1 not an IPv6 literal.
+   (No embedded-IPv4 tail: the URL layer's literals are
+   pure hex groups.) */
+static int tls_parse_ip6(const char *s, int len, u8 *out)
+{
+    u16 g[8];
+    int n = 0, i, dbl = -1, j;
+    const char *p = s, *end = s + len;
+    if (len < 2)
+        return -1;
+    if (p[0] == ':') {
+        if (p[1] != ':')
+            return -1;
+        dbl = 0;
+        p += 2;
+        if (p == end) { /* "::" */
+            for (i = 0; i < 16; i++)
+                out[i] = 0;
+            return 0;
+        }
+    }
+    while (p < end) {
+        unsigned v = 0;
+        int nd = 0;
+        if (n >= 8)
+            return -1;
+        while (p < end && *p != ':') {
+            char c = *p;
+            int dgt;
+            if (c >= '0' && c <= '9')
+                dgt = c - '0';
+            else if (c >= 'a' && c <= 'f')
+                dgt = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F')
+                dgt = c - 'A' + 10;
+            else
+                return -1;
+            v = v * 16 + (unsigned)dgt;
+            if (v > 0xffff)
+                return -1;
+            nd++;
+            p++;
+        }
+        if (nd == 0)
+            return -1;
+        g[n++] = (u16)v;
+        if (p < end) { /* sitting on ':' */
+            if (p + 1 < end && p[1] == ':') {
+                if (dbl >= 0)
+                    return -1;
+                dbl = n;
+                p += 2;
+                if (p == end)
+                    break; /* trailing "::" */
+            } else {
+                p++;
+                if (p == end)
+                    return -1; /* trailing single ':' */
+            }
+        }
+    }
+    if (dbl < 0) {
+        if (n != 8)
+            return -1;
+        dbl = 8;
+    }
+    j = 0;
+    for (i = 0; i < dbl; i++) {
+        out[j++] = (u8)(g[i] >> 8);
+        out[j++] = (u8)g[i];
+    }
+    for (i = 0; i < 8 - n; i++) {
+        out[j++] = 0;
+        out[j++] = 0;
+    }
+    for (i = dbl; i < n; i++) {
+        out[j++] = (u8)(g[i] >> 8);
+        out[j++] = (u8)g[i];
+    }
+    return 0;
+}
+
 /* does the leaf's SAN cover host? host is either a DNS name
-   (exact or single-label wildcard match) or an IPv4 literal
-   (iPAddress entry). CN fallback is deliberately NOT done:
+   (exact or single-label wildcard match) or an IP literal
+   (iPAddress entry, 4 or 16 bytes - IPV6-S2 added the v6
+   form). CN fallback is deliberately NOT done:
    every certificate in this profile carries a SAN. */
 static int tls_cert_san_match(const tls_cert *leaf,
                               const char *host, int hostlen)
@@ -3290,6 +3398,8 @@ static int tls_cert_san_match(const tls_cert *leaf,
     const u8 *val, *raw;
     int is_ip = 1, i;
     u8 ipb[4] = {0, 0, 0, 0};
+    u8 ipb6[16];
+    int is_ip6 = 0;
     /* parse the IPv4 literal, if it is one */
     {
         int part = 0, val_acc = 0, ndig = 0;
@@ -3314,6 +3424,17 @@ static int tls_cert_san_match(const tls_cert *leaf,
         if (part != 4)
             is_ip = 0;
     }
+    /* IPV6-S2: an IPv6 literal host (a ':' gives it
+       away - a DNS name in this profile has none) */
+    if (!is_ip) {
+        int has_colon = 0;
+        for (i = 0; i < hostlen; i++)
+            if (host[i] == ':')
+                has_colon = 1;
+        if (has_colon &&
+            tls_parse_ip6(host, hostlen, ipb6) == 0)
+            is_ip6 = 1;
+    }
     if (!leaf->san)
         return 0;
     d.p = leaf->san;
@@ -3330,7 +3451,11 @@ static int tls_cert_san_match(const tls_cert *leaf,
             if (val[0] == ipb[0] && val[1] == ipb[1] &&
                 val[2] == ipb[2] && val[3] == ipb[3])
                 return 1;
-        } else if (tag == 0x82 && !is_ip) { /* dNSName */
+        } else if (tag == 0x87 && is_ip6 && vlen == 16) {
+            /* IPV6-S2: iPAddress, IPv6 form */
+            if (tls_bytes_eq(val, 16, ipb6, 16))
+                return 1;
+        } else if (tag == 0x82 && !is_ip && !is_ip6) { /* dNSName */
             /* exact */
             if (vlen == hostlen &&
                 tls_bytes_eq(val, vlen, (const u8 *)host, hostlen))
@@ -3425,6 +3550,11 @@ typedef struct {
     int wenc, renc;
     tls_gcm_ctx wgc, rgc;
     u8 wiv[4], riv[4];
+    u8 wck12[32], rck12[32]; /* TLS-S7: TLS 1.2 ChaCha20-
+                                Poly1305 record keys and
+                                fixed IVs (suites
+                                0xCCA8/0xCCA9 only) */
+    u8 wiv12[12], riv12[12];
     u64 wseq, rseq;
     u8 hs[TLS_HS_CAP];
     int hs_len;
@@ -3674,6 +3804,48 @@ static int tls_read_record(tls_conn *c, int *type, u8 *out,
                 *outlen = pl - 1;
             }
         }
+    } else if (tls12_suite_is_chacha(c->suite)) {
+        /* TLS-S7, RFC 7905 section 2: the ChaCha record
+           carries NO explicit nonce - the payload is
+           ciphertext || tag (16). The nonce is the full
+           12-byte fixed IV from the key block XORed
+           with the 8-byte record sequence number (the
+           sequence occupies the last 8 nonce bytes) -
+           pinned empirically against OpenSSL: its
+           Finished only verifies under this
+           construction, NOT under a 4-byte salt
+           concatenated with the sequence. The AAD is
+           the stock RFC 5246 additional_data: seq ||
+           type || 0x0303 || plaintext length. */
+        u8 nonce[12], aad[13], tag[16];
+        int i, ctlen;
+        if (*type != 21 && *type != 22 && *type != 23)
+            return TLS_E_PROTO;
+        if (paylen < 16)
+            return TLS_E_PROTO;
+        ctlen = paylen - 16;
+        if (ctlen > cap)
+            return TLS_E_TOOBIG;
+        for (i = 0; i < 12; i++)
+            nonce[i] = c->riv12[i];
+        for (i = 0; i < 8; i++)
+            nonce[4 + i] ^=
+                (u8)(c->rseq >> (56 - 8 * i));
+        for (i = 0; i < 8; i++)
+            aad[i] = (u8)(c->rseq >> (56 - 8 * i));
+        aad[8] = (u8)*type;
+        aad[9] = 0x03;
+        aad[10] = 0x03;
+        aad[11] = (u8)(ctlen >> 8);
+        aad[12] = (u8)ctlen;
+        for (i = 0; i < 16; i++)
+            tag[i] = pay[ctlen + i];
+        if (tls_chacha_aead_crypt(c->rck12, nonce, aad, 13,
+                                  pay, ctlen, out, tag,
+                                  0) != 0)
+            return TLS_E_PROTO;
+        c->rseq++;
+        *outlen = ctlen;
     } else {
         u8 nonce[12], aad[13], tag[16];
         int i, ctlen;
@@ -3767,6 +3939,47 @@ static int tls_write_record(tls_conn *c, int type,
         hdr[4] = (u8)paylen;
         if (c->cfg->write_all(c->cfg->io, hdr, 5) != 0 ||
             c->cfg->write_all(c->cfg->io, enc_buf, paylen) != 0)
+            return TLS_E_IO;
+        c->wseq++;
+        return TLS_OK;
+    }
+    if (tls12_suite_is_chacha(c->suite)) {
+        /* TLS-S7, RFC 7905 section 2: payload is
+           ciphertext || tag (16) - no explicit nonce
+           on the wire; nonce = the 12-byte fixed IV
+           XOR the sequence, AAD as on the read side. */
+        static u8 enc_buf[16416 + 16];
+        u8 nonce[12], aad[13], tag[16];
+        int i, paylen = len + 16;
+        u64 seq = c->wseq;
+        if (len > 16384)
+            return TLS_E_TOOBIG;
+        for (i = 0; i < 12; i++)
+            nonce[i] = c->wiv12[i];
+        for (i = 0; i < 8; i++)
+            nonce[4 + i] ^=
+                (u8)(seq >> (56 - 8 * i));
+        for (i = 0; i < 8; i++)
+            aad[i] = (u8)(seq >> (56 - 8 * i));
+        aad[8] = (u8)type;
+        aad[9] = 0x03;
+        aad[10] = 0x03;
+        aad[11] = (u8)(len >> 8); /* plaintext length */
+        aad[12] = (u8)len;
+        if (tls_chacha_aead_crypt(c->wck12, nonce, aad,
+                                  13, data, len, enc_buf,
+                                  tag, 1) != 0)
+            return TLS_E_PROTO;
+        for (i = 0; i < 16; i++)
+            enc_buf[len + i] = tag[i];
+        hdr[0] = (u8)type;
+        hdr[1] = 0x03;
+        hdr[2] = 0x03;
+        hdr[3] = (u8)(paylen >> 8);
+        hdr[4] = (u8)paylen;
+        if (c->cfg->write_all(c->cfg->io, hdr, 5) != 0 ||
+            c->cfg->write_all(c->cfg->io, enc_buf,
+                              paylen) != 0)
             return TLS_E_IO;
         c->wseq++;
         return TLS_OK;
@@ -4184,21 +4397,34 @@ static int tls_build_ch(tls_conn *c, int group_filter,
     for (i = 0; i < sid_len; i++)
         ch[n++] = sid[i];
     ch[n++] = 0;
-    ch[n++] = 10; /* cipher suites length */
+    ch[n++] = 14; /* cipher suites length */
     /* TLS 1.3 preference order (TLS-S5): AES-128-GCM
        first (the suite every 1.3 server has and the one
        hardware AES makes cheapest), then
        ChaCha20-Poly1305 (the best software-only AEAD;
        preferred over AES-256-GCM, whose wider key
        schedule buys no practical margin at these record
-       sizes), then AES-256-GCM; the two TLS 1.2 ECDHE
-       suites trail. Same order Firefox offers. */
+       sizes), then AES-256-GCM; the TLS 1.2 ECDHE
+       suites trail. Same order Firefox offers.
+       TLS-S7: within the trailing 1.2 group the RFC
+       7905 ChaCha pair (0xCCA8/0xCCA9) now leads the
+       AES-GCM pair (0xC02F/0xC02B) - nothing in this
+       stack has AES hardware, so on the 1.2 side the
+       software-cheapest AEAD goes first (the same
+       reason 0x1303 outranks 0x1302 above); the GCM
+       pair stays offered behind it for servers that
+       only speak AES-GCM. RSA-signed before
+       ECDSA-signed inside each pair, as before. */
     ch[n++] = 0x13;
     ch[n++] = 0x01; /* TLS_AES_128_GCM_SHA256 */
     ch[n++] = 0x13;
     ch[n++] = 0x03; /* TLS_CHACHA20_POLY1305_SHA256 */
     ch[n++] = 0x13;
     ch[n++] = 0x02; /* TLS_AES_256_GCM_SHA384 */
+    ch[n++] = 0xCC;
+    ch[n++] = 0xA8; /* ECDHE-RSA-CHACHA20-POLY1305 */
+    ch[n++] = 0xCC;
+    ch[n++] = 0xA9; /* ECDHE-ECDSA-CHACHA20-POLY1305 */
     ch[n++] = 0xC0;
     ch[n++] = 0x2F;
     ch[n++] = 0xC0;
@@ -4467,14 +4693,32 @@ static int tls_scan_sh(const u8 *body, int blen,
    randoms (PRF "key expansion"): AES-128-GCM key block
    client key || server key || client IV || server IV.
    Shared by the full handshake and the TLS-S6
-   abbreviated (session-id resumed) one. */
+   abbreviated (session-id resumed) one. TLS-S7: the
+   ChaCha suites take an 88-byte key block instead
+   (RFC 7905 section 3: client key 32 || server key 32
+   || client IV 12 || server IV 12) under the same
+   PRF and label - only the AEAD and the split
+   differ. */
 static void tls12_install_keys(tls_conn *c)
 {
-    u8 seed[64], kb[40];
+    u8 seed[64], kb[88];
     int i;
     for (i = 0; i < 32; i++) {
         seed[i] = c->srand[i];
         seed[32 + i] = c->crand[i];
+    }
+    if (tls12_suite_is_chacha(c->suite)) {
+        tls_prf(c->master, 48, "key expansion", seed, 64,
+                kb, 88);
+        for (i = 0; i < 32; i++) {
+            c->wck12[i] = kb[i];
+            c->rck12[i] = kb[32 + i];
+        }
+        for (i = 0; i < 12; i++) {
+            c->wiv12[i] = kb[64 + i];
+            c->riv12[i] = kb[76 + i];
+        }
+        return;
     }
     tls_prf(c->master, 48, "key expansion", seed, 64, kb,
             40);
@@ -4591,7 +4835,8 @@ static int tls12_rest(tls_conn *c, const u8 *eph_priv_in,
                     return TLS_E_PROTO;
                 c->suite = (body[p] << 8) | body[p + 1];
                 if (c->suite != TLS_SUITE_ECDHE_RSA_GCM &&
-                    c->suite != TLS_SUITE_ECDHE_ECDSA_GCM)
+                    c->suite != TLS_SUITE_ECDHE_ECDSA_GCM &&
+                    !tls12_suite_is_chacha(c->suite))
                     return TLS_E_HANDSHAKE;
                 if (body[p + 2] != 0)
                     return TLS_E_HANDSHAKE;
@@ -4689,7 +4934,7 @@ static int tls12_rest(tls_conn *c, const u8 *eph_priv_in,
                 }
                 for (i = 0; i < ske_params_len; i++)
                     signed_buf[64 + i] = ske_params[i];
-                if (c->suite == TLS_SUITE_ECDHE_RSA_GCM &&
+                if (tls12_suite_is_rsa(c->suite) &&
                     ske_hash_alg == 8) {
                     /* rsa_pss_rsae_sha256/384/512 (0x0804/5/6):
                        now that the hello advertises the PSS
@@ -4710,7 +4955,7 @@ static int tls12_rest(tls_conn *c, const u8 *eph_priv_in,
                             leaf.rsa_exp, leaf.rsa_exp_len,
                             halg, halg, digest, ske_sig_buf) != 0)
                         return TLS_E_CERT;
-                } else if (c->suite == TLS_SUITE_ECDHE_RSA_GCM) {
+                } else if (tls12_suite_is_rsa(c->suite)) {
                     hlen = tls_hash(ske_hash_alg, signed_buf,
                                     64 + ske_params_len, digest);
                     if (hlen < 0)

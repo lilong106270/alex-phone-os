@@ -25,6 +25,9 @@ Routes:
   /saveimg.html  SAVEIMG-S1: three images - demo.png and
                demo.jpg (saveable) plus big.png (decodes
                fine but exceeds the guest's 128 KiB save cap)
+  /webp.html   WEBP-S1: one WebP image (demo.webp)
+  /demo.webp   WEBP-S1 known-pattern WebP (160x100
+               quadrants + gray ramp, VP8 lossy)
   /js.html     JS-S1: one inline script - console output
                (strings, integer + float formatting), fib(25)
                timing, document.title / location.href reads,
@@ -39,6 +42,10 @@ Routes:
                after it, a 404 script, and a final inline
                script - order + failure isolation
   /ext.js      JS-S1: the external script body
+  /storage.html STORAGE-S1: Web Storage legs, phase via ?p=
+  /canvas.html CANVAS-S1: Canvas 2D combination picture
+  /canvas2.html CANVAS-S2: gradients/patterns/clip/
+               ImageData/PNG export
   /big.png     SAVEIMG-S1 oversize fixture: 280x200 RGB of
                deterministic hash noise (~168 KB served -
                above the 128 KiB save cap, below the 256 KiB
@@ -234,6 +241,39 @@ def _demo_png():
 
 DEMO_PNG = _demo_png()
 
+# WEBP-S1 known-pattern image: 160x100 four-quadrant
+# pattern (red/green/blue/yellow) with a gray ramp band
+# across the middle, encoded by Pillow (quality=88) in
+# tools/gen-webp-tests.py and embedded here as base64;
+# bytes are served verbatim.
+DEMO_WEBP = base64.b64decode(
+    "UklGRk4BAABXRUJQVlA4IEIBAAAQEgCdASqgAGQAPj0ei0OiIaEV/YwAIAPEsbdur3jS"
+    "n4B+Ju1r8A/DD9nf9jyAXYD9gLVn/QPxVu/+7AP8B2f+n32o+gSf2PbDFUzzfmAQrd73"
+    "txsO98gIAz8hqxc55IeNHsPOrw0S9oZI/78ri2QXNRrPKaBO3uP/2/iQE+BnzaQyIbH9"
+    "NNkeIjBlpCLVwkSU+jUhDtSKpQAA/vIjXVtORhmrMzV1lJxVv/fSk3ANv17A/uqYwADa"
+    "4XX/zXCgGtex+n6gUwcERtr+H8t4cHCh0OganXKDIe5kX8jXIcTFtNlpoebmGwUpdWnC"
+    "wuTv70N1VToIlMHw5KL5xrtLOSZn0a7d//ynz/xHwzeSG/oY4RYcZ5YpGhXkURh0/S+i"
+    "KU//qnwqfRsIMz1fVzdTLmwGON6emAJMOTSALcPABiQj4AAA")
+
+# WEBP-S2 fixture images (160x100 each), produced by
+# tools/gen-webp2-tests.py and embedded as base64;
+# bytes are served verbatim. lossless2.webp is a VP8L
+# still (four exact color blocks over a gray ramp);
+# alpha2.webp is a lossy still with an ALPH chunk:
+# left third opaque red, middle third green at
+# alpha 128, right third fully transparent.
+LOSSLESS2_WEBP = base64.b64decode(
+    "UklGRoIAAABXRUJQVlA4THUAAAAvn8AYAE0YbdtGLU3/PzloGo7o/wREVt6DnOSTLICE8H+9"
+    "GNH/VABFjaQwxynBKm6QhZ32LQSBIKGMM+YY45EJQyymeE4RxAu1bdsw0uq0KT/ogWn6As5l"
+    "33+iBCIQUpvL7mSWWbbpwv3299XH4ek47lvffwAA")
+ALPHA2_WEBP = base64.b64decode(
+    "UklGRiYBAABXRUJQVlA4WAoAAAAQAAAAnwAAYwAAQUxQSCMAAAABFyAQSFKffI2ICAeFbCRB"
+    "y7M+h/iDjsJF9H8Cgudhi//dAABWUDgg3AAAADANAJ0BKqAAZAA+KRKIQqGhIRN8RIAYAoSy"
+    "t3C5RfVvyv8ANM1+AH7Hf3KnAfwD8QPn/zf+fJboB/gOsA/QDg/wEimrtI5c0jV53OLbAEWC"
+    "zMGXkdlsw2hECSNQjfCe5izfa/krAp6++yrnBoVBtsKbgAD+/lqClcCfGj+1dkZH5s4DH/us"
+    "75OL/1sP180aDPNx/WQ4kaNhJ+ZFM3rQGil/sfCoVLCahUf+x8Kj/4LCbQblTQbckTSeakFJ"
+    "nLm/QTI3/YFXrvxKOzm1GyxZjQAIQ456WkeL9nzAAAA=")
+
 # JPEG-S1 known-pattern image: the same 120x80 four-quadrant
 # pattern as the selftest vectors, encoded by Pillow
 # (quality=90, 4:4:4) in tools/gen-jpeg-tests.py and
@@ -335,6 +375,28 @@ PAR = """<!DOCTYPE html>
     f'<img src="parimg/{i}.png" alt="图{i}">'
     for i in range(8)) + """
 <p>八张图到齐。</p>
+</body>
+</html>
+"""
+
+# CONN-S1 route: six same-origin images, no artificial
+# delay - the conn drive mode counts the guest<->proxy
+# connections this page costs (pooled: the document's
+# connection plus one per parallel lane; baseline: one
+# per request).
+CIMGS = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>连接复用页</title>
+</head>
+<body>
+<h1>连接复用测试页</h1>
+<p>本页有六张同源图。</p>
+""" + "\n".join(
+    f'<img src="cimg/{i}.png" alt="图{i}">'
+    for i in range(6)) + """
+<p>六张图到齐。</p>
 </body>
 </html>
 """
@@ -648,6 +710,38 @@ SAVEIMG = """<!DOCTYPE html>
 </html>
 """
 
+WEBP = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WebP 测试页</title>
+</head>
+<body>
+<h1>WebP 测试</h1>
+<p>下面是一张 WebP 图片。</p>
+<img src="demo.webp" alt="WebP 图">
+<p>WebP 测试结束。</p>
+</body>
+</html>
+"""
+
+WEBP2 = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WebP2 测试页</title>
+</head>
+<body>
+<h1>WebP2 测试</h1>
+<p>下面是无损 WebP 图片。</p>
+<img src="lossless2.webp" alt="无损图">
+<p>下面是透明 WebP 图片。</p>
+<img src="alpha2.webp" alt="透明图">
+<p>WebP2 测试结束。</p>
+</body>
+</html>
+"""
+
 
 JSMAIN = """<!DOCTYPE html>
 <html>
@@ -949,13 +1043,130 @@ console.log("gcs1=" + g1.color);
 console.log("gcs2=" + g1.backgroundColor);
 console.log("gcs3=" + g1.fontSize);
 console.log("gcs4=" + g1.getPropertyValue("color"));
-console.log("gcs5=" + (g1.getPropertyValue("margin-top") === "" ? "empty" : "bad"));
+console.log("gcs5=" + g1.getPropertyValue("margin-top"));
+console.log("gcs5b=" + (g1.getPropertyValue("font-family") === "" ? "empty" : "bad"));
 console.log("gcs6=" + getComputedStyle(document.getElementById("cs2")).color);
 console.log("gcs7=" + getComputedStyle(document.getElementById("cs2")).backgroundColor);
 console.log("gcs8=" + getComputedStyle(document.getElementById("cs3")).color);
 console.log("gcs9=" + getComputedStyle(mx).color);
 cs1.style.color = "#0000ee";
 console.log("gcs10=" + getComputedStyle(cs1).color);
+</script>
+</body>
+</html>
+"""
+
+STYLE1 = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>STYLE 测试页</title>
+<style>
+#a { color:#102030; background-color:#fedcba; font-size:20px; font-weight:bold; margin:10px 20px 30px 40px; padding:5px 15px; width:400px; height:90px; text-align:center; line-height:2; opacity:0.6; letter-spacing:2px; text-decoration:underline; border:3px solid #ff0000; }
+#b { width:50%; margin-top:-8px; float:left; clear:both; position:relative; top:12px; left:5%; z-index:7; visibility:hidden; }
+#c { font-size:10px; line-height:30px; }
+#par { color:#0a141e; letter-spacing:1px; }
+.d1 { display:inline-block; }
+</style>
+</head>
+<body>
+<div id="a">甲</div>
+<div id="b">乙</div>
+<p id="c">文</p>
+<div id="par"><span id="kid">字</span></div>
+<span id="d" class="d1">国</span>
+<span id="e">人</span>
+<script>
+var A = getComputedStyle(document.getElementById("a"));
+console.log("a-color=" + A.color);
+console.log("a-bg=" + A.backgroundColor);
+console.log("a-fs=" + A.fontSize);
+console.log("a-fw=" + A.fontWeight);
+console.log("a-disp=" + A.display);
+console.log("a-vis=" + A.visibility);
+console.log("a-op=" + A.opacity);
+console.log("a-w=" + A.width);
+console.log("a-h=" + A.height);
+console.log("a-mg=" + A.margin);
+console.log("a-mt=" + A.marginTop);
+console.log("a-mr=" + A.marginRight);
+console.log("a-mb=" + A.marginBottom);
+console.log("a-ml=" + A.marginLeft);
+console.log("a-pd=" + A.padding);
+console.log("a-pt=" + A.paddingTop);
+console.log("a-pr=" + A.paddingRight);
+console.log("a-pb=" + A.paddingBottom);
+console.log("a-pl=" + A.paddingLeft);
+console.log("a-pos=" + A.position);
+console.log("a-fl=" + A.cssFloat);
+console.log("a-cl=" + A.clear);
+console.log("a-ta=" + A.textAlign);
+console.log("a-lh=" + A.lineHeight);
+console.log("a-zi=" + A.zIndex);
+console.log("a-td=" + A.textDecorationLine);
+console.log("a-ls=" + A.letterSpacing);
+console.log("a-bw=" + A.borderWidth);
+console.log("a-bc=" + A.borderColor);
+console.log("a-top=" + A.top);
+console.log("a-left=" + A.left);
+console.log("a-gpv=" + A.getPropertyValue("margin-bottom"));
+console.log("a-gpv2=" + A.getPropertyValue("float"));
+var B = getComputedStyle(document.getElementById("b"));
+console.log("b-w=" + B.width);
+console.log("b-h=" + B.height);
+console.log("b-mt=" + B.marginTop);
+console.log("b-mg=" + B.margin);
+console.log("b-fl=" + B.cssFloat);
+console.log("b-cl=" + B.clear);
+console.log("b-pos=" + B.position);
+console.log("b-top=" + B.top);
+console.log("b-left=" + B.left);
+console.log("b-right=" + B.right);
+console.log("b-zi=" + B.zIndex);
+console.log("b-vis=" + B.visibility);
+console.log("b-disp=" + B.display);
+console.log("b-lh=" + B.lineHeight);
+console.log("b-op=" + B.opacity);
+var C = getComputedStyle(document.getElementById("c"));
+console.log("c-fs=" + C.fontSize);
+console.log("c-lh=" + C.lineHeight);
+console.log("c-w=" + C.width);
+console.log("c-fw=" + C.fontWeight);
+console.log("c-disp=" + C.display);
+console.log("c-ta=" + C.textAlign);
+var K = getComputedStyle(document.getElementById("kid"));
+console.log("k-color=" + K.color);
+console.log("k-ls=" + K.letterSpacing);
+console.log("k-disp=" + K.display);
+console.log("k-w=" + K.width);
+var D = getComputedStyle(document.getElementById("d"));
+console.log("d-disp=" + D.display);
+console.log("d-w=" + D.width);
+var E = getComputedStyle(document.getElementById("e"));
+console.log("e-disp=" + E.display);
+console.log("e-color=" + E.color);
+console.log("e-bg=" + E.backgroundColor);
+console.log("e-op=" + E.opacity);
+console.log("e-ls=" + E.letterSpacing);
+console.log("e-td=" + E.textDecorationLine);
+console.log("e-lh=" + E.lineHeight);
+console.log("e-mt=" + E.marginTop);
+console.log("e-ff=" + (E.getPropertyValue("font-family") === "" ? "empty" : "bad"));
+var ea = document.getElementById("a");
+ea.style.marginTop = "33px";
+console.log("w-mt=" + getComputedStyle(ea).marginTop);
+console.log("w-mt-rd=" + ea.style.marginTop);
+ea.style.width = "222px";
+console.log("w-w=" + getComputedStyle(ea).width);
+ea.style.opacity = "0.25";
+console.log("w-op=" + getComputedStyle(ea).opacity);
+ea.style.position = "absolute";
+console.log("w-pos=" + getComputedStyle(ea).position);
+ea.style.fontSize = "30px";
+console.log("w-fs=" + getComputedStyle(ea).fontSize);
+var eb = document.getElementById("b");
+eb.style.zIndex = "9";
+console.log("w-zi=" + getComputedStyle(eb).zIndex);
 </script>
 </body>
 </html>
@@ -1139,6 +1350,76 @@ ws.onclose = function (e) {
 </html>
 """
 
+# DNS-S4 pages: the WS-S1 dances, but against the NAMED
+# host "localhost" for both schemes, so the WS engine's
+# route decision (resolver first, proxy fallback) is
+# what carries them. Locally the resolver is starved
+# and the sockets must arrive via the fallback; on the
+# spare host the same URLs resolve and connect direct.
+WSDNS = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WSDNS Test</title>
+</head>
+<body>
+<h1>WebSocket Named</h1>
+<p id="st">connecting</p>
+<script>
+var ws = new WebSocket("ws://localhost:8131/ws");
+ws.onopen = function () {
+    console.log("wsd open");
+    document.getElementById("st").textContent = "open";
+    ws.send("hello-wsd-123");
+};
+ws.onmessage = function (e) {
+    console.log("wsd msg " + e.data);
+    if (e.data === "QklOAQI=") {
+        ws.close();
+    }
+};
+ws.onerror = function () { console.log("wsd error"); };
+ws.onclose = function (e) {
+    console.log("wsd close code=" + e.code);
+    document.getElementById("st").textContent = "closed " + e.code;
+};
+</script>
+</body>
+</html>
+"""
+
+WSSDNS = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WSSDNS Test</title>
+</head>
+<body>
+<h1>WebSocket Secure Named</h1>
+<p id="st">connecting</p>
+<script>
+var ws = new WebSocket("wss://localhost:8132/ws");
+ws.onopen = function () {
+    console.log("wssd open");
+    document.getElementById("st").textContent = "open";
+    ws.send("hello-wssd-7");
+};
+ws.onmessage = function (e) {
+    console.log("wssd msg " + e.data);
+    if (e.data === "hello-wssd-7") {
+        ws.close();
+    }
+};
+ws.onerror = function () { console.log("wssd error"); };
+ws.onclose = function (e) {
+    console.log("wssd close code=" + e.code);
+    document.getElementById("st").textContent = "closed " + e.code;
+};
+</script>
+</body>
+</html>
+"""
+
 API_JSON = '{"name":"alex","city":"无锡","temp":31,"unit":"C"}'
 SLOW_JSON = '{"slow":"已到"}'
 HELLO_TXT = "hello from xhr"
@@ -1227,6 +1508,96 @@ setTimeout(function () {
 </html>
 """
 
+# XHR-S1 fixture page: XHR abort() against
+# /veryslow.json (6 s delay, aborted at ~400 ms;
+# onabort must fire with readyState 4 inside the
+# handler and readyState must read 0 afterwards,
+# onerror must not fire), a follow-up request proving
+# the engine slot really freed, an XHR timeout leg
+# (timeout=800 against the same 6 s endpoint;
+# ontimeout must fire, onload/onerror must not), a
+# responseType "json" leg (response is the parsed
+# object, responseText reads "", withCredentials
+# accepted), a json parse-failure leg (response is
+# null), and an unsupported responseType leg ("blob"
+# behaves as text). All markers are single-line
+# console logs.
+JSXHR = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>XHR Test</title>
+</head>
+<body>
+<h1>XHR</h1>
+<p id="a">wait a</p>
+<p id="b">wait b</p>
+<p id="c">wait c</p>
+<p id="d">wait d</p>
+<script>
+var j = new XMLHttpRequest();
+j.open("GET", "api.json");
+j.responseType = "json";
+j.withCredentials = true;
+j.onload = function () {
+    console.log("xhr json name=" + j.response.name + " temp=" + j.response.temp + " textlen=" + j.responseText.length + " wc=" + j.withCredentials);
+    document.getElementById("a").textContent = "json " + j.response.name;
+};
+j.send();
+var jb = new XMLHttpRequest();
+jb.open("GET", "hello.txt");
+jb.responseType = "json";
+jb.onload = function () {
+    console.log("xhr jsonbad resp=" + (jb.response === null ? "null" : "obj"));
+};
+jb.send();
+var b = new XMLHttpRequest();
+b.open("GET", "hello.txt");
+b.responseType = "blob";
+b.onload = function () {
+    console.log("xhr blob resp=" + b.response + " rt=" + b.responseType);
+    document.getElementById("b").textContent = "blob " + b.response;
+};
+b.send();
+var a = new XMLHttpRequest();
+var aerr = "no";
+a.open("GET", "veryslow.json");
+a.onerror = function () { aerr = "yes"; };
+a.onabort = function () {
+    console.log("xhr abort fired rs=" + a.readyState);
+    document.getElementById("c").textContent = "aborted";
+    setTimeout(function () {
+        console.log("xhr abort after rs=" + a.readyState + " err=" + aerr);
+    }, 50);
+};
+a.send();
+setTimeout(function () { a.abort(); }, 400);
+setTimeout(function () {
+    var f = new XMLHttpRequest();
+    f.open("GET", "hello.txt");
+    f.onload = function () {
+        console.log("xhr after status=" + f.status + " body=" + f.responseText);
+        document.getElementById("d").textContent = "after " + f.responseText;
+    };
+    f.send();
+}, 1500);
+setTimeout(function () {
+    var t = new XMLHttpRequest();
+    var t0 = Date.now();
+    t.open("GET", "veryslow.json");
+    t.timeout = 800;
+    t.ontimeout = function () {
+        console.log("xhr timeout fired dt=" + (Date.now() - t0));
+    };
+    t.onload = function () { console.log("xhr timeout bad load"); };
+    t.onerror = function () { console.log("xhr timeout bad err"); };
+    t.send();
+}, 2200);
+</script>
+</body>
+</html>
+"""
+
 
 def _big_png():
     """SAVEIMG-S1 oversize fixture: 280x200 RGB filled with
@@ -1259,6 +1630,39 @@ def _big_png():
 
 
 BIG_PNG = _big_png()
+
+# DL-S1: download fixtures. The binary bodies are a
+# deterministic arithmetic pattern (every byte value
+# occurs, no structure an HTML parser could mistake for
+# markup); the drive fetches the same endpoints with
+# urllib and compares byte for byte against what the
+# guest lands in its ATT region.
+def _dl_bytes(n, seed):
+    return bytes((((i * 37) ^ (i >> 3) ^ seed) & 0xFF)
+                 for i in range(n))
+
+
+DL_BIN = _dl_bytes(40000, 0x5A)     # under the 64 KiB cap
+DL_BIG = _dl_bytes(100000, 0xA5)    # over the cap, under
+                                    # the 256 KiB fetch cap
+DL_REPORT = (b"Quarterly report download fixture.\n"
+             b"Second line stays.\n")
+
+DL_PAGE = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>DL Page</title>
+</head>
+<body>
+<h1>Download fixtures</h1>
+<p><a href="/dl.bin">binary file</a></p>
+<p><a href="/report">report file</a></p>
+<p><a href="/dlbig.bin">big file</a></p>
+<p><a href="/page2.html">page two</a></p>
+</body>
+</html>
+"""
 
 CSS2A = """<!DOCTYPE html>
 <html><head><title>布局甲</title><style>
@@ -1930,6 +2334,80 @@ ANIM_GIF = _anim_gif(
      (0, 0, 120, 80, _anim_frame(4, 4), 100, 1, None)],
     loop=0)
 
+# ANIM-S1 fixture images (120x80, 4 frames, 1 s each,
+# loop forever, digit frames like the GIF anim fixture),
+# produced by tools/gen-anim-tests.py and embedded as
+# base64; bytes are served verbatim. anim.png is an
+# APNG (default image = frame 0), anim.webp a lossless
+# animated WebP with the same visuals.
+ANIM_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAHgAAABQCAYAAADSm7GJAAAACGFjVEwAAAAEAAAAAHzN"
+    "ZtAAAAAaZmNUTAAAAAAAAAB4AAAAUAAAAAAAAAAAAAEAAQAAx8XcAAAAAQNJREFUeJzt"
+    "2TEKg0AQQNEYciB7z58+NzJ1bESiJPt5r7MQFj7D4Dqty7zeyLr/+gBcS+A4geMEjhM4"
+    "TuA4geMeR1+Ynq+P53WZTzoKVzDBcQLHCRy3u4O3O5exmOA4geMEjtvdwdvvXDt5LCY4"
+    "TuA4geMEjhM4TuA4geO+vov2f/i/meA4geMEjjt8F81YTHCcwHECxwkcJ3CcwHECxwkc"
+    "J3CcwHECxwkcJ3CcwHECxwkcJ3CcwHECxwkcJ3CcwHECxwkcJ3CcwHECxwkcJ3CcwHEC"
+    "xwkcJ3CcwHECxwkcJ3CcwHECxwkcJ3CcwHECxwkcJ3CcwHECxwkcJ3CcwHECx70BHLIQ"
+    "qeSE0wsAAAAaZmNUTAAAAAEAAAB4AAAAUAAAAAAAAAAAAAEAAQAAXLY21AAAAIpmZEFU"
+    "AAAAAnic7dnBDYJAEEBRNZbExVKo0FK42JPevWxQVPx570zIJj+TycJxWub7gazTrw/A"
+    "ZwkcJ3CcwHECxwkcJ3DcefTA7XJd9cJpmV8+DNszwXECxwkcN9zBo526dkfzXSY4TuA4"
+    "geM2vwezLyY4TuA4geOGO/iZb83/xQTHCRwncNzqHTy6F9vRtkL5KgAAAIpmZEFUAAAA"
+    "A/tiguMEjhM47u3/weybCY4TOE7gOIHjBI4TOE7gOIHjBI4TOE7gOIHjBI4TOE7gOIHj"
+    "BI4TOE7gOIHjBI4TOE7gOIHjBI4TOE7gOIHjBI4TOE7gOIHjBI4TOE7gOIHjBI4TOE7g"
+    "OIHjBI4TOE7gOIHjBI4TOE7gOIHjBI4TOE7guAd4IRBTryjPdwAAABpmY1RMAAAABAAA"
+    "AHgAAABQAAAAAAAAAAAAAQABAADHmX2TAAAAgWZkQVQAAAAFeJzt10EKg0AQAMEYPPnm"
+    "HH1zrvqERZKYpak6iyw0wzDLth/Hg6znvx/AbwkcJ3CcwHECxwkcJ3DcOvrg/Vou/XDb"
+    "ndUzMcFxAscJHDfcwaOdenVHcy8THCdwnMBxX7+DmYsJjhM4TuA4d3CcCY4TOE7gOHdw"
+    "nAmOEzhO4LjfLFrRAAAAgWZkQVQAAAAGj+9g5maC4wSOEzhO4DiB4wSOEzhO4DiB4wSO"
+    "EzhO4DiB4wSOEzhO4DiB4wSOEzhO4DiB4wSOEzhO4DiB4wSOEzhO4DiB4wSOEzhO4DiB"
+    "4wSOEzhO4DiB4wSOEzhO4DiB4wSOEzhO4DiB4wSOEzhO4DiB4wSOEzjuBHXxEKvosceb"
+    "AAAAGmZjVEwAAAAHAAAAeAAAAFAAAAAAAAAAAAABAAEAALF8RK4AAACDZmRBVAAAAAh4"
+    "nO3asQnDMBRAQTtkpOw/gXdS6qgRLoLF464zVmF4fISEz3Ed4yDr9fQH8F8CxwkcJ3Cc"
+    "wHECxwkc914tOD+/z+O6955nmeA4geMEjhM4TuA4geMEjlueg2fzuZe9meA4geMEjlvu"
+    "wau7ZXvy3kxwnMBxAscJHCdwnMBxAsfdkpFgoAAAAINmZEFUAAAACb6LnvkHa28mOE7g"
+    "OIHjBI4TOE7gOIHjBI4TOE7gOIHjBI4TOE7gOIHjBI4TOE7gOIHjBI4TOE7gOIHjBI4T"
+    "OE7gOIHjBI4TOE7gOIHjBI4TOE7gOIHjBI4TOE7gOIHjBI4TOE7gOIHjBI4TOE7gOIHj"
+    "BI4TOE7gOIHjvp4uC3KQb4JMAAAAAElFTkSuQmCC")
+
+ANIM_WEBP = base64.b64decode(
+    "UklGRiIEAABXRUJQVlA4WAoAAAASAAAAdwAATwAAQU5JTQYAAAAAAAAAAABBTk1GqgAA"
+    "AAAAAAAAAHcAAE8AAOgDAAJWUDhMkgAAAC93wBMADzA78z8w8x94MNNGCg7w7xIH3R/Y"
+    "I/qvIG0Dpg52RQAAAAAAAAAAAAAAAAAAAOhVKsyu3lNezSYAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAA/L0rQU5NRhQBAAAAAAAAAAB3AABPAADoAwAAVlA4TPsAAAAv"
+    "d8ATEBcwx0MzWfMfgAdFbRtJJTkkzXRm9vhG9F9t2zaMVm8l5QYAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAqdTJN+Wie5PO9GSS5FAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+PCXAwBBTk1G"
+    "EAEAAAAAAAAAAHcAAE8AAOgDAABWUDhM+AAAAC93wBMQFzCEozD/8x+AB0VtG0klOSTN"
+    "dGb2+Eb0n2jaJnauajcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACQ5GTN+WiP"
+    "6lwne1RnAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAA+/HIAQU5NRhABAAAAAAAAAAB3AABPAADoAwAAVlA4TPcA"
+    "AAAvd8ATEBcwzPMf8x/goKhtI6kkh6SZzswe34j+q23bhtHsrSU3AAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAELmUOpmuJEfTdPi/AAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADw4S8HAA==")
+
+ANIM2 = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>动图相册测试页</title>
+</head>
+<body>
+<h1>动图相册测试</h1>
+<p>点图片选中，再点存图保存到相册。</p>
+<img src="anim.png" alt="动图">
+<img src="anim.webp" alt="动图">
+<p>动图相册测试结束。</p>
+</body>
+</html>
+"""
+
 ANIM_HTML = """<!DOCTYPE html>
 <html><head><title>GIF Anim</title></head>
 <body>
@@ -1973,6 +2451,44 @@ DISP_HTML = """<!DOCTYPE html>
 <img src="/disp.gif" alt="disppic">
 <p>END OF PAGE</p>
 </body></html>
+"""
+
+# ---- GIF-S2: gallery animation fixtures ----
+# oneframe.gif: a single-frame GIF (blue field, digit
+# 3) - the gallery must show it statically, no anim
+# state. biganim.gif: 800x600 x 3 frames = 1,440,000
+# pixels, beyond the gallery frame budget (gal_px =
+# 1024*1024 across all frames), so the gallery must
+# fall back to the static first frame (red) with a
+# capped marker; the file itself is tiny (solid frames
+# LZW-crush) and well under the 128 KiB save cap.
+ONEFRAME_GIF = _anim_gif(
+    120, 80, _ANIM_PAL,
+    [(0, 0, 120, 80, _anim_frame(3, 3), 100, 1, None)],
+    loop=None)
+
+BIGANIM_GIF = _anim_gif(
+    800, 600, _ANIM_PAL,
+    [(0, 0, 800, 600, [1] * (800 * 600), 100, 1, None),
+     (0, 0, 800, 600, [2] * (800 * 600), 100, 1, None),
+     (0, 0, 800, 600, [3] * (800 * 600), 100, 1, None)],
+    loop=0)
+
+GIFGAL = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>GIF 相册测试页</title>
+</head>
+<body>
+<h1>GIF 相册测试</h1>
+<p>点图片选中，再点存图保存到相册。</p>
+<img src="anim.gif" alt="动图">
+<img src="oneframe.gif" alt="静态图">
+<img src="biganim.gif" alt="大动图">
+<p>GIF 相册测试结束。</p>
+</body>
+</html>
 """
 
 CSS8 = """<!DOCTYPE html>
@@ -2080,15 +2596,1175 @@ CSS9D = """<!DOCTYPE html>
 </body></html>
 """
 
+GRID2A = """<!DOCTYPE html>
+<html><head><title>GRID2A</title><style>
+#nl { display: grid; width: 900px; grid-template-columns: [main-start] 200px [content-start] 300px [content-end] 200px [main-end]; }
+#nl div { height: 50px; }
+#n1 { grid-column: main-start / content-end; background-color: #aa0000; }
+#n2 { grid-column: content-end / main-end; background-color: #00aa00; }
+#n3 { grid-column: content-start; background-color: #0000aa; }
+#nr { display: grid; width: 400px; grid-template-columns: 200px 200px; grid-template-rows: [top] 60px [mid] 80px [bot]; }
+#nr div { background-color: #336699; }
+#r1 { grid-row: top / mid; grid-column: 1; }
+#r2 { grid-row: mid / bot; grid-column: 2; }
+#r3 { grid-row: 2; grid-column: 1; }
+</style></head><body>
+<div id="nl"><div id="n1">N1</div><div id="n2">N2</div><div id="n3">N3</div></div>
+<div id="nr"><div id="r1">R1</div><div id="r2">R2</div><div id="r3">R3</div></div>
+</body></html>
+"""
+
+GRID2B = """<!DOCTYPE html>
+<html><head><title>GRID2B</title><style>
+#lay { display: grid; width: 900px; gap: 10px; grid-template-columns: 200px 1fr 200px; grid-template-rows: 60px 120px 60px; grid-template-areas: "head head head" "nav main side" "foot foot foot"; }
+.hd { grid-area: head; background-color: #aa0000; }
+.nv { grid-area: nav; background-color: #00aa00; }
+.mn { grid-area: main; background-color: #0000aa; }
+.sd { grid-area: side; background-color: #aa5500; }
+.ft { grid-area: foot; background-color: #5500aa; }
+#x1 { grid-column: side-start / side-end; grid-row: 1; background-color: #00aaaa; }
+</style></head><body>
+<div id="lay"><div class="hd">HD</div><div class="nv">NV</div><div class="mn">MN</div><div class="sd">SD</div><div class="ft">FT</div><div id="x1">X1</div></div>
+</body></html>
+"""
+
+GRID2C = """<!DOCTYPE html>
+<html><head><title>GRID2C</title><style>
+#bad { display: grid; width: 600px; grid-template-columns: 100px 100px 100px; grid-template-areas: "a a b" "a b b"; }
+#bad div { height: 40px; }
+#b1 { grid-area: a; background-color: #aa0000; }
+#b2 { grid-area: b; background-color: #00aa00; }
+#b3 { background-color: #0000aa; }
+#spn { display: grid; width: 800px; grid-template-columns: [x] 100px [x] 100px [x] 100px 100px; }
+#spn div { height: 40px; }
+#p1 { grid-column: x 2 / span x; background-color: #aa0000; }
+#p2 { grid-column: span x / 4; background-color: #00aa00; }
+#p3 { grid-column: x / x; background-color: #0000aa; }
+#p4 { grid-column: 3 / span 2; background-color: #aa5500; }
+</style></head><body>
+<div id="bad"><div id="b1">B1</div><div id="b2">B2</div><div id="b3">B3</div></div>
+<div id="spn"><div id="p1">P1</div><div id="p2">P2</div><div id="p3">P3</div><div id="p4">P4</div></div>
+</body></html>
+"""
+
+GRID2D = """<!DOCTYPE html>
+<html><head><title>GRID2D</title><style>
+#ga { display: grid; width: 450px; grid-template-columns: 150px [c2] 150px [c3] 150px; grid-template-rows: 60px 60px 60px; grid-template-areas: "nav nav main" "nav nav main" "foot foot foot"; }
+#g1 { grid-area: 1 / 2 / 3 / 4; background-color: #aa0000; }
+#g2 { grid-area: main; background-color: #00aa00; }
+#g3 { grid-column-start: c2; grid-column-end: c3; grid-row: 3; background-color: #0000aa; }
+#g4 { grid-area: 3 / foot-start / 4 / foot-end; background-color: #aa5500; }
+#g5 { grid-column: nav-start / nav-end; grid-row: 1; background-color: #00aaaa; }
+</style></head><body>
+<div id="ga"><div id="g1">G1</div><div id="g2">G2</div><div id="g3">G3</div><div id="g4">G4</div><div id="g5">G5</div></div>
+</body></html>
+"""
+
+TAB1 = """<!DOCTYPE html>
+<html><head><title>Tab One Page</title></head><body>
+<h1>Tab One</h1>
+<script>
+tabmark = "one";
+console.log("tabmark set " + tabmark);
+</script>
+<p>alpha tab one body</p>
+""" + "".join(
+    f"<p>filler paragraph {i:02d} for the long first tab page</p>\n"
+    for i in range(48)) + """
+</body></html>
+"""
+
+TAB2 = """<!DOCTYPE html>
+<html><head><title>Tab Two Page</title></head><body>
+<h1>Tab Two</h1>
+<p>beta tab two body</p>
+</body></html>
+"""
+
+TAB3 = """<!DOCTYPE html>
+<html><head><title>Tab Three Page</title></head><body>
+<h1>Tab Three</h1>
+<script>
+console.log("tabmark typeof " + (typeof tabmark));
+</script>
+<p>gamma tab three body</p>
+</body></html>
+"""
+
+CANVAS = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Canvas Page</title>
+</head>
+<body>
+<h1>Canvas 2D</h1>
+<p id="out">canvas fixture</p>
+<canvas id="cv" width="900" height="1000">FALLBACKXYZ</canvas>
+<div id="slot"></div>
+<p><img id="im" src="demo.png" width="120" height="80" alt="src"></p>
+<div style="height:1600px;background-color:#334155"></div>
+<p>canvas end</p>
+<script>
+function ck(name, cond) {
+  console.log("CV " + name + "=" + (cond ? "ok" : "FAIL"));
+}
+var cv = document.getElementById("cv");
+var ctx = cv.getContext("2d");
+ck("ctx", !!ctx && typeof ctx.fillRect === "function");
+ck("identity", cv.getContext("2d") === ctx);
+ck("webgl-null", cv.getContext("webgl") === null);
+ck("size", cv.width === 900 && cv.height === 1000);
+ck("canvas-backref", ctx.canvas === cv);
+ck("defaults", ctx.fillStyle === "#000000" &&
+   ctx.globalAlpha === 1 && ctx.lineWidth === 1);
+ctx.fillStyle = "notacolor";
+ck("badcolor-ignored", ctx.fillStyle === "#000000");
+ctx.globalAlpha = 2;
+ck("alpha-clamp-ignored", ctx.globalAlpha === 1);
+ck("s2-present", typeof cv.toDataURL === "function" &&
+   typeof ctx.createLinearGradient === "function" &&
+   typeof ctx.getImageData === "function");
+var arcErr = "";
+try { ctx.beginPath(); ctx.arc(0, 0, -5, 0, 1); }
+catch (e) { arcErr = e.name; }
+ck("arc-neg-radius", arcErr === "RangeError");
+
+/* the combination picture; the driver samples these
+   exact canvas coordinates (origin = magenta corner) */
+ctx.fillStyle = "#ffffff";
+ctx.fillRect(0, 0, 900, 1000);
+ctx.fillStyle = "#ff00ff";
+ctx.fillRect(0, 0, 24, 24);
+ctx.fillStyle = "red";
+ctx.fillRect(40, 40, 120, 80);
+ctx.fillStyle = "#00c853";
+ctx.fillRect(200, 40, 120, 80);
+ctx.fillStyle = "rgb(30, 100, 220)";
+ctx.fillRect(360, 40, 120, 80);
+ctx.fillStyle = "rgba(255, 128, 0, 0.5)";
+ctx.fillRect(520, 40, 120, 80);
+ctx.save();
+ctx.globalAlpha = 0.5;
+ctx.fillStyle = "blue";
+ctx.fillRect(680, 40, 120, 80);
+ctx.restore();
+ck("save-restore-alpha", ctx.globalAlpha === 1);
+ctx.lineWidth = 10;
+ctx.strokeStyle = "#123456";
+ctx.strokeRect(45, 165, 110, 70);
+ctx.fillStyle = "purple";
+ctx.fillRect(200, 160, 120, 80);
+ctx.clearRect(240, 180, 40, 40);
+ctx.fillStyle = "teal";
+ctx.beginPath();
+ctx.arc(420, 200, 50, 0, Math.PI * 2);
+ctx.fill();
+ctx.fillStyle = "orange";
+ctx.beginPath();
+ctx.moveTo(520, 240);
+ctx.lineTo(640, 240);
+ctx.lineTo(580, 150);
+ctx.closePath();
+ctx.fill();
+ctx.strokeStyle = "crimson";
+ctx.lineWidth = 12;
+ctx.beginPath();
+ctx.moveTo(680, 240);
+ctx.lineTo(800, 160);
+ctx.stroke();
+ctx.save();
+ctx.translate(40, 300);
+ctx.scale(2, 2);
+ctx.fillStyle = "limegreen";
+ctx.fillRect(0, 0, 60, 40);
+ctx.restore();
+ctx.fillStyle = "navy";
+ctx.fillRect(200, 300, 20, 20);
+ctx.save();
+ctx.translate(300, 340);
+ctx.rotate(Math.PI / 4);
+ctx.fillStyle = "gold";
+ctx.fillRect(-30, -30, 60, 60);
+ctx.restore();
+ctx.font = "48px sans-serif";
+ck("font", ctx.font === "48px sans-serif");
+ctx.fillStyle = "#000000";
+ctx.fillText("Canvas \\u753b\\u5e03", 40, 470);
+var mw = ctx.measureText("Canvas").width;
+ck("measure", mw > 50 && mw < 400);
+ctx.strokeStyle = "#0000ff";
+ctx.lineWidth = 2;
+ctx.strokeText("Stroke", 40, 560);
+ctx.textAlign = "center";
+ck("align", ctx.textAlign === "center");
+ctx.textAlign = "start";
+
+/* script-created canvas, drawn before it is appended */
+var c2 = document.createElement("canvas");
+c2.width = 200;
+c2.height = 100;
+var x2 = c2.getContext("2d");
+x2.fillStyle = "#00bfff";
+x2.fillRect(0, 0, 200, 100);
+document.getElementById("slot").appendChild(c2);
+ck("created-size", c2.width === 200 && c2.height === 100);
+
+/* resize resets bitmap + context state */
+var rz = document.createElement("canvas");
+rz.width = 100;
+rz.height = 100;
+var xr = rz.getContext("2d");
+xr.fillStyle = "red";
+xr.fillRect(0, 0, 100, 100);
+rz.width = 50;
+ck("resize-reset", rz.width === 50 && rz.height === 100 &&
+   xr.fillStyle === "#000000");
+xr.fillStyle = "#00ff00";
+xr.fillRect(0, 0, 50, 100);
+document.getElementById("slot").appendChild(rz);
+
+/* drawImage: the source image decodes asynchronously,
+   so redraw on a poll until the final DONE2 */
+var off = document.createElement("canvas");
+off.width = 60;
+off.height = 60;
+var xo = off.getContext("2d");
+xo.fillStyle = "#ff1493";
+xo.fillRect(0, 0, 60, 60);
+var im = document.getElementById("im");
+function drawImgs() {
+  ctx.drawImage(im, 40, 600, 240, 160);
+  ctx.drawImage(im, 0, 0, 120, 60, 360, 600, 120, 60);
+  ctx.drawImage(off, 520, 600);
+}
+drawImgs();
+var polls = 0;
+var iv = setInterval(function() {
+  drawImgs();
+  polls++;
+  if (polls >= 8) {
+    clearInterval(iv);
+    console.log("CV DONE2");
+  }
+}, 250);
+
+/* a DOM mutation forces a relayout; the drawn surface
+   must survive it (keyed by node, not by line) */
+setTimeout(function() {
+  document.getElementById("out").textContent =
+    "canvas fixture relaid";
+  setTimeout(function() {
+    console.log("CV RELAYOUT");
+  }, 400);
+}, 600);
+console.log("CV DONE");
+</script>
+</body>
+</html>
+"""
+
+CANVAS2 = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Canvas2 Page</title>
+</head>
+<body>
+<h1>Canvas 2D S2</h1>
+<p id="out">canvas2 fixture</p>
+<canvas id="cv" width="900" height="1000">FALLBACKXYZ</canvas>
+<p><img id="im" src="demo.png" width="120" height="80" alt="src"></p>
+<p>canvas2 end</p>
+<script>
+function ck(name, cond) {
+  console.log("CV2 " + name + "=" + (cond ? "ok" : "FAIL"));
+}
+var cv = document.getElementById("cv");
+var ctx = cv.getContext("2d");
+
+/* --- API checks --- */
+var g0 = ctx.createLinearGradient(0, 0, 100, 0);
+ck("grad-type", typeof ctx.createLinearGradient ===
+   "function" && g0 instanceof CanvasGradient &&
+   typeof g0.addColorStop === "function");
+var e1 = "", e2 = "";
+try { g0.addColorStop(1.5, "red"); } catch (e) { e1 = e.name; }
+try { g0.addColorStop(0, "notacolor"); }
+catch (e) { e2 = e.name; }
+ck("stop-errs", e1 === "RangeError" && e2 === "SyntaxError");
+g0.addColorStop(0, "red");
+g0.addColorStop(1, "blue");
+ctx.fillStyle = g0;
+var assignOk = ctx.fillStyle === g0;
+ctx.fillStyle = "red";
+ck("grad-assign", assignOk && ctx.fillStyle === "red");
+var e3 = "";
+try { ctx.createRadialGradient(0, 0, -1, 0, 0, 10); }
+catch (e) { e3 = e.name; }
+ck("radial-neg", e3 === "RangeError");
+
+/* pattern source: 40x40 four quadrants */
+var tile = document.createElement("canvas");
+tile.width = 40;
+tile.height = 40;
+var tx = tile.getContext("2d");
+tx.fillStyle = "#ff0000"; tx.fillRect(0, 0, 20, 20);
+tx.fillStyle = "#00c800"; tx.fillRect(20, 0, 20, 20);
+tx.fillStyle = "#0000ff"; tx.fillRect(0, 20, 20, 20);
+tx.fillStyle = "#ffd700"; tx.fillRect(20, 20, 20, 20);
+var pat = ctx.createPattern(tile, "repeat");
+ctx.fillStyle = pat;
+var patOk = pat instanceof CanvasPattern &&
+            ctx.fillStyle === pat;
+ctx.fillStyle = "red";
+ck("pattern-type", patOk);
+ck("pattern-settransform",
+   typeof pat.setTransform === "function");
+var e4 = "";
+try { ctx.createPattern(tile, "tile-x"); }
+catch (e) { e4 = e.name; }
+ck("pattern-bad-rep", e4 === "SyntaxError");
+var noimg = document.createElement("img");
+ck("pattern-img-null",
+   ctx.createPattern(noimg, "repeat") === null);
+
+/* ImageData family */
+var id0 = new ImageData(4, 3);
+ck("imagedata-ctor", id0.width === 4 && id0.height === 3 &&
+   id0.data.length === 48 &&
+   id0.data instanceof Uint8ClampedArray &&
+   id0.data[0] === 0 && id0 instanceof ImageData);
+var id1 = new ImageData(
+  new Uint8ClampedArray([255,0,0,255, 0,255,0,255,
+                         0,0,255,255, 9,8,7,6]), 2, 2);
+ck("imagedata-data-ctor", id1.width === 2 &&
+   id1.height === 2 && id1.data[12] === 9 &&
+   id1.data[15] === 6);
+var id2 = ctx.createImageData(5, 2);
+var id3 = ctx.createImageData(id1);
+ck("create-imagedata", id2.width === 5 && id2.height === 2 &&
+   id2.data.length === 40 && id3.width === 2 &&
+   id3.height === 2 && id3.data[0] === 0);
+
+/* pixel read/write on an offscreen canvas */
+var off = document.createElement("canvas");
+off.width = 60;
+off.height = 60;
+var ox = off.getContext("2d");
+ox.fillStyle = "#ff0000";
+ox.fillRect(0, 0, 60, 60);
+var px1 = ox.getImageData(10, 10, 1, 1).data;
+var craft = new ImageData(2, 1);
+craft.data[0] = 10; craft.data[1] = 20;
+craft.data[2] = 30; craft.data[3] = 40;
+craft.data[4] = 200; craft.data[5] = 150;
+craft.data[6] = 100; craft.data[7] = 255;
+ox.putImageData(craft, 20, 20);
+var px2 = ox.getImageData(20, 20, 2, 1).data;
+ck("get-put", px1[0] === 255 && px1[1] === 0 &&
+   px1[3] === 255 && px2[0] === 10 && px2[1] === 20 &&
+   px2[2] === 30 && px2[3] === 40 && px2[4] === 200 &&
+   px2[7] === 255);
+var oob = ox.getImageData(-2, -2, 4, 4).data;
+ck("get-oob", oob[3] === 0 &&
+   oob[(2 * 4 + 2) * 4] === 255 &&
+   oob[(2 * 4 + 2) * 4 + 3] === 255);
+var neg = ox.getImageData(12, 12, -4, -4);
+ck("get-neg-flip", neg.width === 4 && neg.height === 4 &&
+   neg.data[0] === 255);
+var e5 = "";
+try { ox.getImageData(0, 0, 0, 4); } catch (e) { e5 = e.name; }
+ck("get-zero-err", e5 === "RangeError");
+/* dirty rect: only the right pixel of craft lands */
+ox.fillStyle = "#0000ff";
+ox.fillRect(30, 30, 10, 10);
+ox.putImageData(craft, 30, 30, 1, 0, 1, 1);
+var px3 = ox.getImageData(30, 30, 2, 1).data;
+ck("put-dirty", px3[2] === 255 && px3[3] === 255 &&
+   px3[4] === 200 && px3[5] === 150);
+/* putImageData ignores transform and clip */
+ox.save();
+ox.translate(50, 50);
+ox.beginPath();
+ox.rect(0, 0, 5, 5);
+ox.clip();
+var one = new ImageData(1, 1);
+one.data[0] = 1; one.data[1] = 2;
+one.data[2] = 3; one.data[3] = 255;
+ox.putImageData(one, 40, 40);
+ox.restore();
+var px4 = ox.getImageData(40, 40, 1, 1).data;
+ck("put-ignores-clip-transform", px4[0] === 1 &&
+   px4[1] === 2 && px4[2] === 3);
+/* clip state + restore, read back through getImageData */
+ox.fillStyle = "#ffffff";
+ox.fillRect(0, 0, 60, 60);
+ox.save();
+ox.beginPath();
+ox.rect(0, 0, 30, 60);
+ox.clip();
+ox.fillStyle = "#00c800";
+ox.fillRect(0, 0, 60, 60);
+ox.restore();
+var inPx = ox.getImageData(10, 10, 1, 1).data;
+var outPx = ox.getImageData(50, 10, 1, 1).data;
+ox.fillStyle = "#0000ff";
+ox.fillRect(40, 0, 20, 60);
+var outPx2 = ox.getImageData(50, 10, 1, 1).data;
+ck("clip-state", inPx[1] === 200 && outPx[0] === 255 &&
+   outPx[1] === 255 && outPx2[2] === 255 &&
+   outPx2[0] === 0);
+/* a gradient with no stops paints nothing */
+ox.fillStyle = "#ffffff";
+ox.fillRect(0, 0, 60, 60);
+ox.fillStyle = ox.createLinearGradient(0, 0, 60, 0);
+ox.fillRect(0, 0, 60, 60);
+var nsPx = ox.getImageData(30, 30, 1, 1).data;
+ck("grad-nostops", nsPx[0] === 255 && nsPx[1] === 255 &&
+   nsPx[2] === 255);
+
+/* --- the combination picture --- */
+ctx.fillStyle = "#ffffff";
+ctx.fillRect(0, 0, 900, 1000);
+ctx.fillStyle = "#ff00ff";
+ctx.fillRect(0, 0, 24, 24);
+/* linear red->blue */
+var lg = ctx.createLinearGradient(40, 0, 440, 0);
+lg.addColorStop(0, "red");
+lg.addColorStop(1, "blue");
+ctx.fillStyle = lg;
+ctx.fillRect(40, 40, 400, 80);
+/* premultiplied: transparent red -> opaque blue */
+var pg = ctx.createLinearGradient(480, 0, 880, 0);
+pg.addColorStop(0, "rgba(255,0,0,0)");
+pg.addColorStop(1, "rgba(0,0,255,1)");
+ctx.fillStyle = pg;
+ctx.fillRect(480, 40, 400, 80);
+/* radial red->blue */
+var rg = ctx.createRadialGradient(140, 260, 0, 140, 260, 100);
+rg.addColorStop(0, "red");
+rg.addColorStop(1, "blue");
+ctx.fillStyle = rg;
+ctx.fillRect(40, 160, 200, 200);
+/* gradient stroke */
+var sg = ctx.createLinearGradient(300, 0, 500, 0);
+sg.addColorStop(0, "black");
+sg.addColorStop(1, "white");
+ctx.strokeStyle = sg;
+ctx.lineWidth = 20;
+ctx.strokeRect(300, 180, 200, 120);
+/* pattern repeat (canvas source) */
+ctx.save();
+ctx.translate(560, 160);
+ctx.fillStyle = pat;
+ctx.fillRect(0, 0, 240, 200);
+ctx.restore();
+/* pattern repeat-x */
+ctx.save();
+ctx.translate(40, 400);
+ctx.fillStyle = ctx.createPattern(tile, "repeat-x");
+ctx.fillRect(0, 0, 400, 120);
+ctx.restore();
+/* pattern no-repeat */
+ctx.save();
+ctx.translate(480, 400);
+ctx.fillStyle = ctx.createPattern(tile, "no-repeat");
+ctx.fillRect(0, 0, 400, 120);
+ctx.restore();
+/* clip: circle */
+ctx.save();
+ctx.beginPath();
+ctx.arc(700, 640, 80, 0, Math.PI * 2);
+ctx.clip();
+ctx.fillStyle = "#00c800";
+ctx.fillRect(600, 540, 200, 200);
+ctx.restore();
+/* clip: intersect rect + circle */
+ctx.save();
+ctx.beginPath();
+ctx.rect(40, 760, 200, 120);
+ctx.clip();
+ctx.beginPath();
+ctx.arc(140, 820, 100, 0, Math.PI * 2);
+ctx.clip();
+ctx.fillStyle = "purple";
+ctx.fillRect(0, 720, 300, 200);
+ctx.restore();
+/* clip: evenodd hole */
+ctx.save();
+ctx.beginPath();
+ctx.rect(320, 760, 200, 120);
+ctx.rect(370, 790, 100, 60);
+ctx.clip("evenodd");
+ctx.fillStyle = "orange";
+ctx.fillRect(320, 760, 200, 120);
+ctx.restore();
+/* multi-stop gradient */
+var mg = ctx.createLinearGradient(560, 0, 880, 0);
+mg.addColorStop(0, "red");
+mg.addColorStop(0.5, "#00c800");
+mg.addColorStop(1, "blue");
+ctx.fillStyle = mg;
+ctx.fillRect(560, 760, 320, 120);
+
+/* pattern from <img> decodes async: redraw on a poll */
+var im = document.getElementById("im");
+function drawImgPat() {
+  var p = ctx.createPattern(im, "repeat");
+  if (!p)
+    return;
+  ctx.save();
+  ctx.translate(40, 560);
+  ctx.fillStyle = p;
+  ctx.fillRect(0, 0, 480, 160);
+  ctx.restore();
+}
+drawImgPat();
+var polls = 0;
+var iv = setInterval(function() {
+  drawImgPat();
+  polls++;
+  if (polls >= 8) {
+    clearInterval(iv);
+    asyncLegs();
+  }
+}, 250);
+
+/* --- export legs --- */
+function b64head(s, n) {
+  var tab = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" +
+            "abcdefghijklmnopqrstuvwxyz0123456789+/";
+  var out = [], acc = 0, bits = 0, i, v;
+  for (i = 0; i < s.length && out.length < n; i++) {
+    v = tab.indexOf(s[i]);
+    if (v < 0)
+      break;
+    acc = (acc << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((acc >> bits) & 255);
+    }
+  }
+  return out;
+}
+var exp = document.createElement("canvas");
+exp.width = 16;
+exp.height = 12;
+var ex = exp.getContext("2d");
+ex.fillStyle = "#ffffff";
+ex.fillRect(0, 0, 16, 12);
+var eg = ex.createLinearGradient(0, 0, 16, 0);
+eg.addColorStop(0, "red");
+eg.addColorStop(1, "blue");
+ex.fillStyle = eg;
+ex.fillRect(0, 0, 16, 12);
+ex.fillStyle = "#00c800";
+ex.fillRect(0, 9, 6, 3);
+var durl = exp.toDataURL();
+var head = b64head(durl.substring(22), 32);
+ck("dataurl-png",
+   durl.substring(0, 22) === "data:image/png;base64," &&
+   head[0] === 137 && head[1] === 80 && head[2] === 78 &&
+   head[3] === 71 && head[16] === 0 && head[19] === 16 &&
+   head[23] === 12);
+var blob0 = new Blob(["hello"], {type: "text/plain"});
+ck("blob-ctor", blob0.size === 5 &&
+   blob0.type === "text/plain" && blob0 instanceof Blob);
+
+function asyncLegs() {
+  blob0.text().then(function(t) {
+    ck("blob-text", t === "hello");
+    exp.toBlob(function(b) {
+      b.arrayBuffer().then(function(ab) {
+        var u = new Uint8Array(ab);
+        ck("toblob", b.type === "image/png" &&
+           b.size > 100 && u[0] === 137 && u[1] === 80 &&
+           u[2] === 78 && u[3] === 71);
+        fetch("/canvas2-png", {method: "POST",
+                                body: durl})
+          .then(function(r) {
+            ck("upload", r.status === 200);
+            console.log("CV2 DONE");
+          })
+          .catch(function(e) {
+            ck("upload", false);
+            console.log("CV2 DONE");
+          });
+      });
+    });
+  });
+}
+console.log("CV2 DRAWN");
+</script>
+</body>
+</html>
+"""
+
+STORAGE = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Storage Page</title>
+</head>
+<body>
+<h1>Web Storage</h1>
+<p id="out">storage fixture</p>
+<script>
+var phase = (location.href.split("p=")[1] || "1").split("&")[0];
+function log(s) { console.log("ST" + phase + " " + s); }
+function ck(name, cond) { log(name + "=" + (cond ? "ok" : "FAIL")); }
+var L = localStorage, S = sessionStorage;
+if (phase === "1") {
+  ck("typeof", typeof L === "object" && typeof S === "object");
+  ck("instanceof", L instanceof Storage && S instanceof Storage);
+  ck("identity", L === window.localStorage && L !== S);
+  var ctorErr = "";
+  try { Storage(); } catch (e) { ctorErr = e.name; }
+  ck("ctor", ctorErr === "TypeError");
+  L.clear(); S.clear();
+  ck("empty", L.length === 0 && S.length === 0);
+  L.setItem("alpha", "one");
+  L.setItem("beta", "two");
+  ck("get", L.getItem("alpha") === "one" && L.getItem("beta") === "two");
+  ck("len", L.length === 2);
+  ck("keyorder", L.key(0) === "alpha" && L.key(1) === "beta");
+  ck("keyoob", L.key(2) === null && L.key(-1) === null && L.key(1.9) === "beta");
+  L.setItem("beta", "2");
+  ck("update", L.length === 2 && L.key(1) === "beta" && L.getItem("beta") === "2");
+  L.setItem(42, true);
+  L.setItem("nul", null);
+  L.setItem("und", undefined);
+  ck("stringify", L.getItem("42") === "true" && L.getItem("nul") === "null" &&
+     L.getItem("und") === "undefined" && L.length === 5);
+  L.removeItem("42"); L.removeItem("nul"); L.removeItem("und");
+  ck("remove", L.length === 2 && L.getItem("42") === null);
+  ck("missing", L.getItem("nope") === null);
+  L.removeItem("nope");
+  ck("removemissing", L.length === 2);
+  L.foo = "bar";
+  ck("named", L.foo === "bar" && L.getItem("foo") === "bar" && ("foo" in L));
+  ck("keys", Object.keys(L).join(",") === "alpha,beta,foo");
+  delete L.foo;
+  ck("namedel", L.getItem("foo") === null && !("foo" in L) && L.length === 2);
+  L.setItem("length", "x");
+  ck("shadow", typeof L.length === "number" && L.length === 3 &&
+     L.getItem("length") === "x");
+  L.removeItem("length");
+  var argcErr = "";
+  try { L.getItem(); } catch (e) { argcErr = e.name; }
+  var argcErr2 = "";
+  try { L.setItem("a"); } catch (e) { argcErr2 = e.name; }
+  ck("argc", argcErr === "TypeError" && argcErr2 === "TypeError");
+  S.setItem("skey", "sval");
+  ck("session", S.getItem("skey") === "sval" && S.length === 1 &&
+     L.getItem("skey") === null);
+  var big = "";
+  for (var i = 0; i < 4000; i++) big += "x";
+  L.setItem("big", big);
+  ck("bigok", L.getItem("big").length === 4000);
+  var qErr = "", qCode = 0;
+  try { L.setItem("big2", big.substring(0, 200)); }
+  catch (e) { qErr = e.name; qCode = e.code; }
+  ck("quota", qErr === "QuotaExceededError" && qCode === 22 &&
+     L.getItem("big2") === null);
+  var qErr2 = "";
+  try { L.setItem("huge", big + big.substring(0, 1000)); }
+  catch (e) { qErr2 = e.name; }
+  ck("quota2", qErr2 === "QuotaExceededError" && L.getItem("huge") === null);
+  L.removeItem("big");
+  ck("bigdel", L.length === 2);
+  S.setItem("tmp", "1");
+  S.clear();
+  ck("clear", S.length === 0 && S.getItem("skey") === null);
+  S.setItem("skey", "sval");
+  document.getElementById("out").textContent = "phase1 alpha=" + L.getItem("alpha");
+} else if (phase === "x") {
+  ck("isolated", L.getItem("alpha") === null && L.length === 0);
+  ck("sessiso", S.getItem("skey") === null && S.length === 0);
+  L.setItem("gamma", "three");
+  S.setItem("xsess", "1");
+  ck("own", L.getItem("gamma") === "three" && L.length === 1);
+} else if (phase === "3") {
+  ck("back", L.getItem("alpha") === "one" && L.getItem("beta") === "2" &&
+     L.getItem("gamma") === null && L.length === 2);
+  ck("sesskept", S.getItem("skey") === "sval" && S.getItem("tkey") === null);
+} else if (phase === "4") {
+  ck("newtab", L.getItem("alpha") === "one" && L.length === 2);
+  ck("newsess", S.getItem("skey") === null && S.length === 0);
+  S.setItem("tkey", "tval");
+  ck("tset", S.getItem("tkey") === "tval");
+} else if (phase === "2") {
+  ck("persist", L.getItem("alpha") === "one" && L.getItem("beta") === "2" &&
+     L.length === 2 && L.key(0) === "alpha" && L.key(1) === "beta");
+  ck("sessgone", S.length === 0 && S.getItem("skey") === null);
+} else if (phase === "y") {
+  ck("persistx", L.getItem("gamma") === "three" && L.length === 1 &&
+     L.getItem("alpha") === null);
+  ck("sessgone", S.length === 0);
+}
+log("DONE");
+</script>
+</body>
+</html>
+"""
+
+# FETCH-S2: Request + streamed bodies + XHR
+# progress; sequential legs against stream.test
+# (proxy slow fixture), /hdecho, and the tls
+# fixture /slowchunk (port via ?tls=). Self-counts
+# ok/fail and logs the verdict line.
+JSFETCH2 = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Fetch Streaming Test</title>
+</head>
+<body>
+<h1>Fetch streaming</h1>
+<p id="a">running</p>
+<script>
+var ok = 0, fail = 0;
+function ck(name, cond, extra) {
+  if (cond) { ok++; console.log("fetch2 ok " + name); }
+  else {
+    fail++;
+    console.log("fetch2 FAIL " + name + " " +
+                (extra === undefined ? "" : extra));
+  }
+}
+function dec(u8) {
+  var s = "", i;
+  for (i = 0; i < u8.length; i++)
+    s += String.fromCharCode(u8[i]);
+  return s;
+}
+var tlsport = "8450";
+(function () {
+  var m = /tls=([0-9]+)/.exec(location.href);
+  if (m) tlsport = m[1];
+})();
+var chain = Promise.resolve();
+function step(fn) {
+  chain = chain.then(fn).catch(function (e) {
+    fail++;
+    console.log("fetch2 FAIL step-throw " +
+                (e && e.message ? e.message : e));
+  });
+}
+
+/* leg 1: Request attributes, clone, consume rules */
+step(function () {
+  var req = new Request("hdecho", {
+    method: "POST",
+    headers: {"X-Req": "r1"},
+    body: "req-body"
+  });
+  ck("req-method", req.method === "POST", req.method);
+  ck("req-url", req.url.indexOf("hdecho") >= 0, req.url);
+  ck("req-hdr", req.headers.get("x-req") === "r1");
+  req.headers.set("X-Live", "live1");
+  ck("req-hdr-live",
+     req.headers.get("x-live") === "live1");
+  ck("req-bodyused0", req.bodyUsed === false);
+  ck("req-instanceof", req instanceof Request);
+  var threw = false;
+  try {
+    new Request("hdecho", {method: "GET", body: "x"});
+  } catch (e) { threw = true; }
+  ck("req-get-body-throws", threw);
+  var c = req.clone();
+  return req.text().then(function (t) {
+    ck("req-text", t === "req-body", t);
+    ck("req-bodyused1", req.bodyUsed === true);
+    return c.text();
+  }).then(function (t) {
+    ck("req-clone-text", t === "req-body", t);
+    var threw2 = false;
+    try { req.clone(); } catch (e) { threw2 = true; }
+    ck("req-clone-disturbed-throws", threw2);
+    return req.text().then(function () {
+      ck("req-second-text-rejects", false);
+    }, function () {
+      ck("req-second-text-rejects", true);
+    });
+  });
+});
+
+/* leg 2: fetch(request) and init override */
+step(function () {
+  var req = new Request("hdecho", {
+    method: "POST",
+    headers: {"X-Req": "yes"},
+    body: "via-request"
+  });
+  return fetch(req).then(function (r) {
+    return r.text();
+  }).then(function (t) {
+    ck("fetch-req-echo",
+       t.indexOf("method=POST") >= 0 &&
+       t.indexOf("x-req=yes") >= 0 &&
+       t.indexOf("body=via-request") >= 0,
+       t.split(String.fromCharCode(10)).join(\"|\"));
+    ck("fetch-req-disturbed", req.bodyUsed === true);
+    return fetch(req).then(function () {
+      ck("fetch-req-reuse-rejects", false);
+    }, function () {
+      ck("fetch-req-reuse-rejects", true);
+    });
+  }).then(function () {
+    var r2 = new Request("hdecho", {
+      method: "POST", body: "orig"
+    });
+    return fetch(r2, {method: "PUT",
+                      body: "override"});
+  }).then(function (r) { return r.text(); })
+  .then(function (t) {
+    ck("fetch-req-override",
+       t.indexOf("method=PUT") >= 0 &&
+       t.indexOf("body=override") >= 0,
+       t.split(String.fromCharCode(10)).join(\"|\"));
+  });
+});
+
+/* leg 3: chunked stream reader, arrival timing */
+step(function () {
+  var t0 = Date.now(), thead = 0;
+  return fetch("http://stream.test/chunked")
+  .then(function (r) {
+    thead = Date.now() - t0;
+    ck("stream-status", r.status === 200, r.status);
+    ck("stream-hdr",
+       r.headers.get("x-stream") === "slow",
+       r.headers.get("x-stream"));
+    ck("stream-body-obj",
+       r.body instanceof ReadableStream);
+    ck("stream-bodyused0", r.bodyUsed === false);
+    var rd = r.body.getReader();
+    ck("stream-locked", r.body.locked === true);
+    ck("stream-bodyused1", r.bodyUsed === true);
+    var threw = false;
+    try { r.body.getReader(); } catch (e) {
+      threw = true;
+    }
+    ck("stream-second-reader-throws", threw);
+    var parts = [], times = [];
+    function pump() {
+      return rd.read().then(function (res) {
+        if (res.done) return null;
+        parts.push(dec(res.value));
+        times.push(Date.now() - t0);
+        return pump();
+      });
+    }
+    return pump().then(function () {
+      var all = parts.join("");
+      ck("stream-content",
+         all === "STREAM-ONE|STREAM-TWO|STREAM-THREE",
+         all);
+      ck("stream-chunks", parts.length >= 2,
+         parts.length);
+      var span = times[times.length - 1] - times[0];
+      ck("stream-span", span >= 800, span);
+      ck("stream-head-early",
+         thead < times[times.length - 1] - 500,
+         thead + "/" + times[times.length - 1]);
+      console.log("fetch2 stream times head=" + thead +
+                  " chunks=" + times.join(","));
+      return r.text().then(function () {
+        ck("stream-text-after-reader-rejects", false);
+      }, function () {
+        ck("stream-text-after-reader-rejects", true);
+      });
+    });
+  });
+});
+
+/* leg 4: Content-Length stream + arrayBuffer */
+step(function () {
+  var t0 = Date.now();
+  return fetch("http://stream.test/cl")
+  .then(function (r) {
+    var rd = r.body.getReader();
+    var parts = [], times = [];
+    function pump() {
+      return rd.read().then(function (res) {
+        if (res.done) return null;
+        parts.push(dec(res.value));
+        times.push(Date.now() - t0);
+        return pump();
+      });
+    }
+    return pump().then(function () {
+      ck("cl-content",
+         parts.join("") ===
+           "STREAM-ONE|STREAM-TWO|STREAM-THREE",
+         parts.join(""));
+      ck("cl-span",
+         times[times.length - 1] - times[0] >= 800,
+         times.join(","));
+    });
+  }).then(function () {
+    return fetch("http://stream.test/cl");
+  }).then(function (r) { return r.arrayBuffer(); })
+  .then(function (ab) {
+    var u8 = new Uint8Array(ab);
+    ck("arraybuffer",
+       ab.byteLength === 34 && dec(u8).indexOf(
+         "STREAM-ONE|") === 0,
+       ab.byteLength);
+  });
+});
+
+/* leg 5: cancel mid-stream */
+step(function () {
+  return fetch("http://stream.test/cancel")
+  .then(function (r) {
+    var rd = r.body.getReader();
+    return rd.read().then(function (res) {
+      ck("cancel-first",
+         !res.done &&
+           dec(res.value).indexOf("CANCEL") >= 0,
+         res.done ? "done" : dec(res.value));
+      return rd.cancel();
+    }).then(function () {
+      return rd.read();
+    }).then(function (res) {
+      ck("cancel-done", res.done === true);
+    });
+  });
+});
+
+/* leg 6: text() waits for the whole body; clone */
+step(function () {
+  var t0 = Date.now();
+  return fetch("http://stream.test/chunked")
+  .then(function (r) { return r.text(); })
+  .then(function (t) {
+    var dt = Date.now() - t0;
+    ck("text-waits", dt >= 1100, dt);
+    ck("text-content",
+       t === "STREAM-ONE|STREAM-TWO|STREAM-THREE", t);
+    return fetch("hdecho");
+  }).then(function (r) {
+    /* clone is completed-body only in this subset:
+       let the small echo body finish landing first */
+    return new Promise(function (res) {
+      setTimeout(function () { res(r); }, 900);
+    });
+  }).then(function (r) {
+    var c = r.clone();
+    return r.text().then(function (t1) {
+      return c.text().then(function (t2) {
+        ck("resp-clone",
+           t1 === t2 &&
+             t1.indexOf("method=GET") >= 0,
+           t1.split(String.fromCharCode(10)).join(\"|\"));
+        var threw = false;
+        try { r.clone(); } catch (e) { threw = true; }
+        ck("resp-clone-disturbed-throws", threw);
+      });
+    });
+  });
+});
+
+/* leg 7: XHR progress, chunked (no total) */
+step(function () {
+  return new Promise(function (resolve) {
+    var x = new XMLHttpRequest();
+    var ev = [], prog = [], rss = [];
+    x.onreadystatechange = function () {
+      rss.push(x.readyState);
+    };
+    x.onloadstart = function () { ev.push("start"); };
+    x.onprogress = function (e) {
+      ev.push("prog");
+      prog.push(e.loaded + "/" + e.total + "/" +
+                e.lengthComputable);
+    };
+    x.onload = function () { ev.push("load"); };
+    x.onloadend = function () {
+      ev.push("end");
+      ck("xhr-chunked-status", x.status === 200,
+         x.status);
+      ck("xhr-chunked-text",
+         x.responseText ===
+           "STREAM-ONE|STREAM-TWO|STREAM-THREE",
+         x.responseText);
+      ck("xhr-chunked-prog-count", prog.length >= 2,
+         prog.join(" "));
+      var last = prog[prog.length - 1];
+      ck("xhr-chunked-prog-final",
+         last === "34/0/false", last);
+      var mono = true, prev = -1, i;
+      for (i = 0; i < prog.length; i++) {
+        var ld = parseInt(prog[i], 10);
+        if (ld < prev) mono = false;
+        prev = ld;
+      }
+      ck("xhr-chunked-prog-mono", mono, prog.join(" "));
+      ck("xhr-chunked-seq",
+         ev[0] === "start" &&
+           ev[ev.length - 2] === "load" &&
+           ev[ev.length - 1] === "end",
+         ev.join(","));
+      ck("xhr-chunked-rs",
+         rss.indexOf(2) >= 0 &&
+           rss.indexOf(2) < rss.indexOf(3) &&
+           rss.indexOf(3) < rss.indexOf(4),
+         rss.join(","));
+      console.log("fetch2 xhr-chunked ev=" +
+                  ev.join(",") + " prog=" +
+                  prog.join(" ") + " rs=" +
+                  rss.join(","));
+      resolve();
+    };
+    x.onerror = function () {
+      ck("xhr-chunked-noerror", false);
+      resolve();
+    };
+    x.open("GET", "http://stream.test/chunked");
+    x.send();
+  });
+});
+
+/* leg 8: XHR progress, Content-Length (total known) */
+step(function () {
+  return new Promise(function (resolve) {
+    var x = new XMLHttpRequest();
+    var prog = [], ev = [];
+    x.onprogress = function (e) {
+      prog.push(e.loaded + "/" + e.total + "/" +
+                e.lengthComputable);
+    };
+    x.onload = function () { ev.push("load"); };
+    x.onloadend = function () {
+      ev.push("end");
+      ck("xhr-cl-text",
+         x.responseText ===
+           "STREAM-ONE|STREAM-TWO|STREAM-THREE",
+         x.responseText);
+      ck("xhr-cl-prog-final",
+         prog[prog.length - 1] === "34/34/true",
+         prog.join(" "));
+      ck("xhr-cl-seq",
+         ev.join(",") === "load,end", ev.join(","));
+      console.log("fetch2 xhr-cl prog=" +
+                  prog.join(" "));
+      resolve();
+    };
+    x.onerror = function () {
+      ck("xhr-cl-noerror", false);
+      resolve();
+    };
+    x.open("GET", "http://stream.test/cl");
+    x.send();
+  });
+});
+
+/* leg 9: XHR upload progress */
+step(function () {
+  return new Promise(function (resolve) {
+    var x = new XMLHttpRequest();
+    var body = "", i;
+    for (i = 0; i < 600; i++) body += "u";
+    var uev = [], uprog = [], xload = false;
+    x.upload.onloadstart = function () {
+      uev.push("start");
+    };
+    x.upload.onprogress = function (e) {
+      uev.push("prog");
+      uprog.push(e.loaded + "/" + e.total + "/" +
+                 e.lengthComputable);
+    };
+    x.upload.onload = function () { uev.push("load"); };
+    x.upload.onloadend = function () {
+      uev.push("end");
+    };
+    x.onload = function () { xload = true; };
+    x.onloadend = function () {
+      ck("upload-seq",
+         uev[0] === "start" &&
+           uev.indexOf("load") >= 0 &&
+           uev[uev.length - 1] === "end",
+         uev.join(","));
+      ck("upload-final",
+         uprog[uprog.length - 1] === "600/600/true",
+         uprog.join(" "));
+      ck("upload-before-load", xload === true);
+      ck("upload-echo",
+         x.responseText.indexOf("method=POST") >= 0 &&
+           x.responseText.length > 600,
+         x.responseText.length);
+      console.log("fetch2 upload ev=" + uev.join(",") +
+                  " prog=" + uprog.join(" "));
+      resolve();
+    };
+    x.onerror = function () {
+      ck("upload-noerror", false);
+      resolve();
+    };
+    x.open("POST", "hdecho");
+    x.send(body);
+  });
+});
+
+/* leg 10: https streamed body */
+step(function () {
+  var t0 = Date.now();
+  return fetch("https://127.0.0.1:" + tlsport +
+               "/slowchunk")
+  .then(function (r) {
+    ck("tls-stream-status", r.status === 200,
+       r.status);
+    var rd = r.body.getReader();
+    var parts = [], times = [];
+    function pump() {
+      return rd.read().then(function (res) {
+        if (res.done) return null;
+        parts.push(dec(res.value));
+        times.push(Date.now() - t0);
+        return pump();
+      });
+    }
+    return pump().then(function () {
+      ck("tls-stream-content",
+         parts.join("") ===
+           "TLS-ONE|TLS-TWO|TLS-THREE",
+         parts.join(""));
+      ck("tls-stream-span",
+         times[times.length - 1] - times[0] >= 800,
+         times.join(","));
+      console.log("fetch2 tls-stream times=" +
+                  times.join(","));
+    });
+  });
+});
+
+chain.then(function () {
+  document.getElementById("a").textContent =
+    "fetch2 done ok=" + ok + " fail=" + fail;
+  console.log("fetch2 done ok=" + ok + " fail=" + fail);
+});
+</script>
+</body>
+</html>
+"""
+
 ROUTES = {
     "/": (200, INDEX),
     "/index.html": (200, INDEX),
     "/page2.html": (200, PAGE2),
     "/style.html": (200, STYLE),
     "/par.html": (200, PAR),
+    "/cimgs.html": (200, CIMGS),
     "/form.html": (200, FORM),
     "/form2.html": (200, FORM2),
     "/saveimg.html": (200, SAVEIMG),
+    "/webp.html": (200, WEBP),
+    "/webp2.html": (200, WEBP2),
+    "/gifgal.html": (200, GIFGAL),
     "/js.html": (200, JSMAIN),
     "/jsnav.html": (200, JSNAV),
     "/jsloop.html": (200, JSLOOP),
@@ -2096,11 +3772,19 @@ ROUTES = {
     "/jsdom.html": (200, JSDOM),
     "/dom3.html": (200, DOM3),
     "/js4.html": (200, JS4),
+    "/style1.html": (200, STYLE1),
     "/jsnet.html": (200, JSNET),
     "/jsmix.html": (200, JSMIX),
     "/jsfetch.html": (200, JSFETCH),
+    "/jsfetch2.html": (200, JSFETCH2),
+    "/jsxhr.html": (200, JSXHR),
+    "/tab1.html": (200, TAB1),
+    "/tab2.html": (200, TAB2),
+    "/tab3.html": (200, TAB3),
     "/ws.html": (200, WS),
     "/wss.html": (200, WSS),
+    "/wsdns.html": (200, WSDNS),
+    "/wssdns.html": (200, WSSDNS),
     "/mgn1.html": (200, MGN1),
     "/mgn2.html": (200, MGN2),
     "/mgn3.html": (200, MGN3),
@@ -2145,6 +3829,10 @@ ROUTES = {
     "/css8.html": (200, CSS8),
     "/css8-hit.css": (200, CSS8_HIT_CSS),
     "/css8-skip.css": (200, CSS8_SKIP_CSS),
+    "/grid2a.html": (200, GRID2A),
+    "/grid2b.html": (200, GRID2B),
+    "/grid2c.html": (200, GRID2C),
+    "/grid2d.html": (200, GRID2D),
     "/css9a.html": (200, CSS9A),
     "/css9b.html": (200, CSS9B),
     "/css9c.html": (200, CSS9C),
@@ -2153,6 +3841,10 @@ ROUTES = {
     "/tbl2.html": (200, TBL2),
     "/tbl3.html": (200, TBL3),
     "/anim.html": (200, ANIM_HTML),
+    "/anim2.html": (200, ANIM2),
+    "/storage.html": (200, STORAGE),
+    "/canvas.html": (200, CANVAS),
+    "/canvas2.html": (200, CANVAS2),
     "/disp.html": (200, DISP_HTML),
     "/ext.js": (200, EXT_JS),
 }
@@ -2292,6 +3984,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path.startswith("/cimg/") and \
+                path.endswith(".png"):
+            try:
+                idx = int(path[len("/cimg/"):-len(".png")])
+            except ValueError:
+                idx = -1
+            if 0 <= idx < len(PAR_PNGS):
+                body = PAR_PNGS[idx]
+                self._log(200)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length",
+                                 str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
         if path.startswith("/parimg/") and \
                 path.endswith(".png"):
             try:
@@ -2330,6 +4038,33 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(DEMO_JPG)
             return
+        if path == "/demo.webp":
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/webp")
+            self.send_header("Content-Length",
+                             str(len(DEMO_WEBP)))
+            self.end_headers()
+            self.wfile.write(DEMO_WEBP)
+            return
+        if path == "/lossless2.webp":
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/webp")
+            self.send_header("Content-Length",
+                             str(len(LOSSLESS2_WEBP)))
+            self.end_headers()
+            self.wfile.write(LOSSLESS2_WEBP)
+            return
+        if path == "/alpha2.webp":
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/webp")
+            self.send_header("Content-Length",
+                             str(len(ALPHA2_WEBP)))
+            self.end_headers()
+            self.wfile.write(ALPHA2_WEBP)
+            return
         if path == "/demo-prog.jpg":
             self._log(200)
             self.send_response(200)
@@ -2338,6 +4073,24 @@ class Handler(BaseHTTPRequestHandler):
                              str(len(DEMO_PROG)))
             self.end_headers()
             self.wfile.write(DEMO_PROG)
+            return
+        if path == "/anim.png":
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length",
+                             str(len(ANIM_PNG)))
+            self.end_headers()
+            self.wfile.write(ANIM_PNG)
+            return
+        if path == "/anim.webp":
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/webp")
+            self.send_header("Content-Length",
+                             str(len(ANIM_WEBP)))
+            self.end_headers()
+            self.wfile.write(ANIM_WEBP)
             return
         if path == "/anim.gif":
             self._log(200)
@@ -2356,6 +4109,24 @@ class Handler(BaseHTTPRequestHandler):
                              str(len(DISP_GIF)))
             self.end_headers()
             self.wfile.write(DISP_GIF)
+            return
+        if path == "/oneframe.gif":
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/gif")
+            self.send_header("Content-Length",
+                             str(len(ONEFRAME_GIF)))
+            self.end_headers()
+            self.wfile.write(ONEFRAME_GIF)
+            return
+        if path == "/biganim.gif":
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/gif")
+            self.send_header("Content-Length",
+                             str(len(BIGANIM_GIF)))
+            self.end_headers()
+            self.wfile.write(BIGANIM_GIF)
             return
         if path == "/big.png":
             self._log(200)
@@ -2494,6 +4265,50 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if path == "/dl.html":
+            self._log(200)
+            self._send_page(DL_PAGE)
+            return
+        if path == "/dl.bin":
+            # DL-S1: a bare binary - no disposition, so
+            # the name must come from the URL tail
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "application/octet-stream")
+            self.send_header("Content-Length",
+                             str(len(DL_BIN)))
+            self.end_headers()
+            self.wfile.write(DL_BIN)
+            return
+        if path == "/report":
+            # DL-S1: text/plain BUT Content-Disposition:
+            # attachment with a filename - the header
+            # name must win over the URL tail ("report")
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="report-dl.txt"')
+            self.send_header("Content-Length",
+                             str(len(DL_REPORT)))
+            self.end_headers()
+            self.wfile.write(DL_REPORT)
+            return
+        if path == "/dlbig.bin":
+            # DL-S1: over the 64 KiB store cap - the
+            # guest must refuse it whole, never land a
+            # truncated file
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "application/octet-stream")
+            self.send_header("Content-Length",
+                             str(len(DL_BIG)))
+            self.end_headers()
+            self.wfile.write(DL_BIG)
+            return
         status, body = ROUTES.get(path, (404, NOTFOUND))
         raw = body.encode("utf-8")
         self._log(status)
@@ -2512,6 +4327,20 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n > 0 else b""
         body = raw.decode("utf-8", "replace")
+        if path == "/canvas2-png":
+            # CANVAS-S2: the guest uploads its toDataURL
+            # output; the drive decodes it host-side
+            up = os.path.join(os.path.dirname(LOGPATH),
+                              "canvas2-upload.b64")
+            with open(up, "w") as fh:
+                fh.write(body)
+            self._log_post(200, "canvas2-png %d" % len(body))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
         if path == "/apiecho":
             # JS-S3: echo the raw body straight back; the
             # log line is the byte-level evidence

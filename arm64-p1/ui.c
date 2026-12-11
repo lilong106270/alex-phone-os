@@ -3116,6 +3116,11 @@ static int snd_tone_start(void);
 static int snd_present(void);
 static int store_rows(void);
 static int net_state(u32 *ip, u32 *gw, u32 *dns);
+/* IME-S2: the pinyin learning table (defined with the IME
+   section / KV store below); the storage section shows its
+   size and offers the clear button */
+static int ime_learn_entries(void);
+static void ime_learn_clear(void);
 static void draw_text_r(int xr, int y, int scale, u32 color,
                         const char *s);
 
@@ -3212,6 +3217,10 @@ static void draw_info_row(int i, const char *label,
 /* the wide action button under a section's rows */
 #define SETB_Y 1060
 #define SETB_H 130
+/* IME-S2: a second, shorter action button (the storage
+   section's clear-learning button) above the main one */
+#define SETB2_Y 905
+#define SETB2_H 110
 static void draw_action_button(const char *label, int enabled)
 {
     fill_round_rect(60, SETB_Y, UI_W - 120, SETB_H, 28,
@@ -3363,6 +3372,24 @@ static void draw_set_storage(const struct setsec *s)
         draw_info_row(2, "键数", nb);
         nb[append_uint(nb, 0, bad)] = 0;
         draw_info_row(3, "坏记录", nb);
+        /* IME-S2: the pinyin learning table lives in the
+           same store - show its size and offer the clear
+           button above the compact button */
+        {
+            int q = append_uint(nb, 0, ime_learn_entries());
+            const char *t;
+            for (t = " 条"; *t;)
+                nb[q++] = *t++;
+            nb[q] = 0;
+        }
+        draw_info_row(4, "输入法学习", nb);
+        fill_round_rect(60, SETB2_Y, UI_W - 120, SETB2_H, 28,
+                        PX(37, 99, 235));
+        draw_text_c(UI_W / 2, SETB2_Y + 24, 2, COL_WHITE,
+                    "清除输入法学习记录");
+        u_puts("UI IME learn n=");
+        u_dec((u64)ime_learn_entries());
+        u_putc('\n');
         draw_action_button("整理", 1);
     }
     u_puts("UI SET store ok=");
@@ -3557,6 +3584,14 @@ static void settings_section_hit(int tx, int ty)
             present();
         }
     } else if (g_page == 3) {
+        if (tx >= 60 && tx < UI_W - 60 && ty >= SETB2_Y &&
+            ty < SETB2_Y + SETB2_H && store_present()) {
+            /* IME-S2: clear the pinyin learning table */
+            ime_learn_clear();
+            draw_settings_section(&SETSECS[3]);
+            present();
+            return;
+        }
         if (action_hit(tx, ty) && store_present()) {
             u64 capb, before, after, diskb;
             int keys, bad;
@@ -3805,9 +3840,11 @@ static void uninstall_app(int slot)
 #include "pngdec.h"
 #include "jpegdec.h"
 #include "gifdec.h"
+#include "webpdec.h"
 #include "ime_data.h" /* IME-S1: generated pinyin dictionary */
 #include "gif_test_data.h"
 #include "gifanim_test_data.h"
+#include "anim_test_data.h"
 #include "tls.h"
 #include "tls_root_ca.h"
 #include "tls_roots_pub.h"
@@ -4291,7 +4328,7 @@ static u8 net_httpbuf[NET_HTTP_CAP] __attribute__((aligned(16)));
 static const u8 *g_http_body;
 static int g_http_len;
 
-static u32 g_my_ip, g_gw_ip, g_dns_ip;
+static u32 g_my_ip, g_gw_ip, g_dns_ip, g_net_mask;
 static int g_net_bound;
 /* SETTINGS-S1 accessor for the settings pages (defined before
    them): -1 no device, 0 device present but unbound, 1 bound;
@@ -4320,6 +4357,12 @@ static int g_ping_done;
 static u8 net_udp_buf[2048];
 static int net_udp_len;
 static u16 net_udp_sport, net_udp_dport;
+static int g_udp6;         /* IPV6-S1: the last UDP
+                              delivery arrived over IPv6
+                              (its source is in
+                              g_udp6_src); v4 deliveries
+                              clear it */
+static u8 g_udp6_src[16];
 static u8 net_dhcp_buf[1024];
 static int net_dhcp_len;
 static u32 g_dhcp_xid;
@@ -4467,6 +4510,8 @@ static void eth_send(const u8 *dstmac, u16 type, const u8 *pl, int len)
 
 /* --- receive pump: one dispatcher feeds ARP/ICMP/UDP/TCP --- */
 static void ip_input(const u8 *p, int len); /* below */
+static void ip6_input(const u8 *p, int len,
+                      const u8 *srcmac); /* IPV6-S1 */
 
 static void net_rx_frame(const u8 *f, int len)
 {
@@ -4481,7 +4526,10 @@ static void net_rx_frame(const u8 *f, int len)
         if (f[i] != bcast[i])
             bc = 0;
     }
-    if (!ours && !bc)
+    /* IPV6-S1: IPv6 multicast (33:33:*) is a third
+       accepted class - NDP and RA live there; ip6_input
+       filters by destination address */
+    if (!ours && !bc && !(f[0] == 0x33 && f[1] == 0x33))
         return;
     type = get16be(f + 12);
     if (type == 0x0806) { /* ARP */
@@ -4514,6 +4562,8 @@ static void net_rx_frame(const u8 *f, int len)
     }
     if (type == 0x0800)
         ip_input(f + 14, len - 14);
+    else if (type == 0x86DD)
+        ip6_input(f + 14, len - 14, f + 6);
 }
 
 static void net_pump(void)
@@ -4608,7 +4658,18 @@ static void ip_send2(u32 src, u32 dst, int proto, const u8 *pl, int len)
     if (dst == 0xFFFFFFFFu) {
         dm = bcast;
     } else {
-        if ((!g_arp_ok || g_arp_ip != dst) && arp_resolve(dst) != 0)
+        /* next hop: on-subnet destinations are ARPed
+           directly; anything else goes to the gateway's
+           MAC (DNS-S2: until the direct route existed,
+           every destination was the on-subnet host
+           10.0.2.2, so ARPing the destination itself
+           went unnoticed - a public address never
+           answers ARP, and the SYN never left) */
+        u32 nh = dst;
+        if (g_net_mask &&
+            (dst & g_net_mask) != (g_my_ip & g_net_mask))
+            nh = g_gw_ip;
+        if ((!g_arp_ok || g_arp_ip != nh) && arp_resolve(nh) != 0)
             return;
         dm = g_arp_mac;
     }
@@ -4761,10 +4822,785 @@ static void ip_input(const u8 *p, int len)
         net_udp_sport = get16be(pl + 0);
         net_udp_dport = get16be(pl + 2);
         net_copy(net_udp_buf, pl + 8, ul);
+        g_udp6 = 0; /* IPV6-S1: this delivery is v4 */
         net_udp_len = ul;
     } else if (proto == 6)
         tcp_input(src, pl, plen);
 }
+
+/* --- IPv6 (IPV6-S1: dual-stack basics beside the v4
+   stack above) ---
+   Scope, stated once and kept honest:
+   - Ethernet demux by EtherType (0x86DD joins 0x0800/
+     0x0806); frames to IPv6 multicast MACs (33:33:*)
+     are accepted at the frame filter and sorted by
+     destination address inside ip6_input.
+   - Addresses: a link-local (fe80::/64, EUI-64 IID
+     from the NIC MAC) formed on first use, and at
+     most one SLAAC global from a Router
+     Advertisement's prefix option (A flag, /64) with
+     the same IID; the RA's source is the default
+     router. The RDNSS option (25) is learned when
+     offered.
+   - ICMPv6: echo answer + client, Neighbor
+     Solicitation answer, Neighbor Advertisement
+     capture, RS send / RA receive. Neighbor
+     resolution is a one-entry cache with an
+     ARP-shaped resolve loop - the stack only ever
+     talks to the router and one peer at a time,
+     exactly the v4 one's terms.
+   - UDP over v6 (checksum mandatory, computed over
+     the pseudo-header) - the DNS AAAA resolver after
+     the v4 resolver is its first consumer.
+   - TCP over v6 shares the TCP-S2 state machine: a
+     slot is v4 or v6 by its v6 flag and the segment
+     builder branches on it. IPV6-S1 widened only
+     the blocking connect path (tcp6_connect);
+     IPV6-S2 widens the non-blocking engine primitive
+     too (tcp_xstart6), so the fetch engines, JSF,
+     the WebSocket engine and the connection pool
+     all speak v6 - their route rules live with the
+     DNS-S3/S4 engine sections and the pool section.
+   Bring-up is lazy: net6_ensure() forms the
+   link-local and spends one bounded RS/RA wait per
+   boot; every later call is free. Serial markers
+   keep the v6 surface audible: UI NET6 ll / slaac /
+   ra none / ndp / ping6. */
+
+static void tcp6_input(const u8 *src6, const u8 *p,
+                       int len); /* with the TCP section */
+static void ip6_send2(const u8 *src, const u8 *dst,
+                      int proto, const u8 *pl, int len,
+                      int hlim);
+static void icmp6_send(const u8 *src, const u8 *dst,
+                       int type, int code,
+                       const u8 *body, int blen);
+static int ndp_resolve(const u8 *ip6, u8 *mac_out);
+static void net6_form_ll(void);
+
+static u8 g_ll6[16];        /* fe80::/64 + EUI-64 */
+static int g_ll6_ok;
+static u8 g_ip6[16];        /* SLAAC global */
+static u8 g_ip6_pfx[8];     /* its /64 prefix */
+static int g_ip6_ok;
+static u8 g_gw6[16];        /* default router (RA src) */
+static int g_gw6_ok;
+static u8 g_dns6_srv[16];   /* RDNSS-learned DNS server */
+static int g_dns6_srv_ok;
+static int g_net6_tried;    /* the one RS/RA wait */
+static int g_ra_count;      /* RAs processed */
+static int g_ra_mark;       /* g_ra_count at RS send */
+
+/* one-entry neighbor cache (the v4 ARP cache's twin)
+   plus the resolve handshake state */
+static u8 g_ndp_c6[16];
+static u8 g_ndp_cmac[6];
+static int g_ndp_cok;
+static u8 g_ndp_wait6[16];
+static int g_ndp_done;
+static u8 g_ndp_got[6];
+static int g_ping6_done;
+
+static int ip6_eq(const u8 *a, const u8 *b)
+{
+    int i;
+    for (i = 0; i < 16; i++)
+        if (a[i] != b[i])
+            return 0;
+    return 1;
+}
+
+static int ip6_is_zero(const u8 *a)
+{
+    int i;
+    for (i = 0; i < 16; i++)
+        if (a[i])
+            return 0;
+    return 1;
+}
+
+static int ip6_is_ll(const u8 *a)
+{
+    return a[0] == 0xFE && (a[1] & 0xC0) == 0x80;
+}
+
+static int ip6_is_mcast(const u8 *a)
+{
+    return a[0] == 0xFF;
+}
+
+/* the solicited-node group of a unicast address:
+   ff02::1:ff00:0/104 plus its low 24 bits */
+static void ip6_snode(const u8 *a, u8 *out)
+{
+    static const u8 base[13] = {0xFF, 0x02, 0, 0, 0, 0,
+                                0, 0, 0, 0, 0, 0x01, 0xFF};
+    net_copy(out, base, 13);
+    out[13] = a[13];
+    out[14] = a[14];
+    out[15] = a[15];
+}
+
+/* is dst an address a packet may be delivered to:
+   one of our unicasts, the all-nodes group, or the
+   solicited-node group of one of our unicasts */
+static int ip6_addr_ours(const u8 *a)
+{
+    u8 sn[16];
+    if (g_ll6_ok && ip6_eq(a, g_ll6))
+        return 1;
+    if (g_ip6_ok && ip6_eq(a, g_ip6))
+        return 1;
+    if (a[0] == 0xFF && a[1] == 0x02) {
+        int i, rest = 1;
+        for (i = 2; i < 15; i++)
+            if (a[i])
+                rest = 0;
+        if (rest && a[15] == 1)
+            return 1; /* ff02::1 */
+        if (g_ll6_ok) {
+            ip6_snode(g_ll6, sn);
+            if (ip6_eq(a, sn))
+                return 1;
+        }
+        if (g_ip6_ok) {
+            ip6_snode(g_ip6, sn);
+            if (ip6_eq(a, sn))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static void u_hex16n(u16 v)
+{
+    static const char hexd[] = "0123456789abcdef";
+    char tmp[4];
+    int tl = 0;
+    if (!v) {
+        u_putc('0');
+        return;
+    }
+    while (v) {
+        tmp[tl++] = hexd[v & 15];
+        v >>= 4;
+    }
+    while (tl > 0)
+        u_putc(tmp[--tl]);
+}
+
+/* RFC 5952-lite: the longest run of two or more zero
+   groups collapses to "::" (first run wins ties);
+   groups print without leading zeros */
+static void u_ip6(const u8 *a)
+{
+    int i, bs = -1, bl = 0, cs = -1, cl = 0, colon = 0;
+    for (i = 0; i < 8; i++) {
+        if (a[2 * i] == 0 && a[2 * i + 1] == 0) {
+            if (cs < 0)
+                cs = i;
+            if (++cl > bl) {
+                bl = cl;
+                bs = cs;
+            }
+        } else {
+            cs = -1;
+            cl = 0;
+        }
+    }
+    if (bl < 2)
+        bs = -1;
+    i = 0;
+    while (i < 8) {
+        if (i == bs) {
+            u_puts("::");
+            i += bl;
+            colon = 0;
+            continue;
+        }
+        if (colon)
+            u_putc(':');
+        u_hex16n((u16)((a[2 * i] << 8) | a[2 * i + 1]));
+        colon = 1;
+        i++;
+    }
+}
+
+static int hexv(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* parse the text form (optional "::", optional
+   trailing dotted-quad) into 16 bytes; 0 ok, -1 bad */
+static int ip6_parse(const char *s, u8 *out)
+{
+    u16 g[8], tmp[8];
+    int n = 0, dbl = -1, i;
+    const char *p = s;
+    for (i = 0; i < 8; i++)
+        g[i] = 0;
+    if (p[0] == ':' && p[1] == ':') {
+        dbl = 0;
+        p += 2;
+    } else if (p[0] == ':')
+        return -1;
+    while (*p) {
+        const char *t = p;
+        int hasdot = 0;
+        while (*t && *t != ':') {
+            if (*t == '.')
+                hasdot = 1;
+            t++;
+        }
+        if (hasdot) {
+            /* dotted-quad tail: two groups at once */
+            u32 part = 0;
+            int nd = 0, dig = 0, v = 0;
+            const char *q = p;
+            for (;;) {
+                if (*q >= '0' && *q <= '9') {
+                    v = v * 10 + (*q - '0');
+                    if (v > 255)
+                        return -1;
+                    dig++;
+                    q++;
+                } else if (*q == '.' || *q == 0) {
+                    if (!dig || nd >= 4)
+                        return -1;
+                    part = (part << 8) | (u32)v;
+                    nd++;
+                    v = 0;
+                    dig = 0;
+                    if (*q == 0)
+                        break;
+                    q++;
+                } else
+                    return -1;
+            }
+            if (nd != 4 || n > 6)
+                return -1;
+            g[n++] = (u16)(part >> 16);
+            g[n++] = (u16)(part & 0xFFFF);
+            p = q;
+            break;
+        }
+        {
+            int val = 0, ndig = 0;
+            while (*p && *p != ':') {
+                int h = hexv(*p);
+                if (h < 0 || ndig == 4)
+                    return -1;
+                val = val * 16 + h;
+                ndig++;
+                p++;
+            }
+            if (!ndig || n >= 8)
+                return -1;
+            g[n++] = (u16)val;
+        }
+        if (*p == ':') {
+            p++;
+            if (*p == ':') {
+                if (dbl >= 0)
+                    return -1;
+                dbl = n;
+                p++;
+                if (!*p)
+                    break;
+            } else if (!*p)
+                return -1; /* trailing single colon */
+        }
+    }
+    if (dbl < 0) {
+        if (n != 8)
+            return -1;
+    } else {
+        int m = 0, zeros = 8 - n;
+        for (i = 0; i < 8; i++)
+            tmp[i] = 0;
+        for (i = 0; i < dbl; i++)
+            tmp[m++] = g[i];
+        m += zeros;
+        for (i = dbl; i < n; i++)
+            tmp[m++] = g[i];
+        for (i = 0; i < 8; i++)
+            g[i] = tmp[i];
+    }
+    for (i = 0; i < 8; i++) {
+        out[2 * i] = (u8)(g[i] >> 8);
+        out[2 * i + 1] = (u8)g[i];
+    }
+    return 0;
+}
+
+/* pseudo-header accumulator shared by ICMPv6, UDP6
+   and TCP6 checksums */
+static u32 cksum6_acc(const u8 *src, const u8 *dst,
+                      int proto, int len)
+{
+    u32 sum = 0;
+    u8 tail[8];
+    sum = cksum_acc(sum, src, 16);
+    sum = cksum_acc(sum, dst, 16);
+    tail[0] = 0;
+    tail[1] = 0;
+    put16be(tail + 2, (u16)len);
+    tail[4] = 0;
+    tail[5] = 0;
+    tail[6] = 0;
+    tail[7] = (u8)proto;
+    return cksum_acc(sum, tail, 8);
+}
+
+/* the source address for traffic to dst: link-local
+   destinations are spoken to from the link-local;
+   anything else from the SLAAC global when we hold
+   one, else the link-local */
+static const u8 *ip6_src_for(const u8 *dst)
+{
+    if (ip6_is_ll(dst))
+        return g_ll6;
+    if (g_ip6_ok)
+        return g_ip6;
+    return g_ll6;
+}
+
+/* next hop for a unicast destination: the destination
+   itself when it is link-local or inside our SLAAC
+   /64, else the RA's router, else (no router known)
+   the destination - a same-link peer still answers */
+static const u8 *ip6_nexthop(const u8 *dst)
+{
+    static u8 buf[16];
+    if (ip6_is_ll(dst))
+        return dst;
+    if (g_ip6_ok) {
+        int i, same = 1;
+        for (i = 0; i < 8; i++)
+            if (dst[i] != g_ip6_pfx[i])
+                same = 0;
+        if (same)
+            return dst;
+    }
+    if (g_gw6_ok) {
+        net_copy(buf, g_gw6, 16);
+        return buf;
+    }
+    return dst;
+}
+
+static void ndp_learn(const u8 *ip6, const u8 *mac)
+{
+    net_copy(g_ndp_c6, ip6, 16);
+    net_copy(g_ndp_cmac, mac, 6);
+    g_ndp_cok = 1;
+}
+
+static int pred_ndp(void)
+{
+    return g_ndp_done;
+}
+
+/* IPv6 output. Like ip_send2, the neighbor is
+   resolved BEFORE the packet buffer is touched:
+   ndp_resolve pumps, and a nested send must never
+   find a half-built packet in the shared buffer. */
+static void ip6_send2(const u8 *src, const u8 *dst,
+                      int proto, const u8 *pl, int len,
+                      int hlim)
+{
+    static u8 pkt[1540];
+    u8 dm[6];
+    if (40 + len > (int)sizeof(pkt))
+        return; /* the stack's frame envelope, as v4 */
+    if (ip6_is_mcast(dst)) {
+        dm[0] = 0x33;
+        dm[1] = 0x33;
+        dm[2] = dst[12];
+        dm[3] = dst[13];
+        dm[4] = dst[14];
+        dm[5] = dst[15];
+    } else {
+        const u8 *nh = ip6_nexthop(dst);
+        u8 nmac[6];
+        if (ndp_resolve(nh, nmac) != 0)
+            return;
+        net_copy(dm, nmac, 6);
+    }
+    pkt[0] = 0x60;
+    pkt[1] = 0;
+    pkt[2] = 0;
+    pkt[3] = 0;
+    put16be(pkt + 4, (u16)len);
+    pkt[6] = (u8)proto;
+    pkt[7] = (u8)hlim;
+    net_copy(pkt + 8, src, 16);
+    net_copy(pkt + 24, dst, 16);
+    net_copy(pkt + 40, pl, len);
+    eth_send(dm, 0x86DD, pkt, 40 + len);
+}
+
+/* --- ICMPv6 --- */
+static void icmp6_send(const u8 *src, const u8 *dst,
+                       int type, int code, const u8 *body,
+                       int blen)
+{
+    static u8 m[1600];
+    u32 sum;
+    if (blen + 4 > (int)sizeof(m))
+        return;
+    /* resolve first, build second (ip_send2's rule,
+       one level up): the message lives in this static
+       buffer, and ip6_send2's neighbor resolution
+       sends an NS through THIS function - a nested
+       call would overwrite the message mid-build (it
+       did: a ping6 left as a second NS wearing the
+       echo's addresses). Resolving here first makes
+       the nested resolve a cache hit that never
+       re-enters. Multicast destinations need no
+       resolution. */
+    if (!ip6_is_mcast(dst)) {
+        u8 nmac[6];
+        (void)ndp_resolve(ip6_nexthop(dst), nmac);
+    }
+    m[0] = (u8)type;
+    m[1] = (u8)code;
+    put16be(m + 2, 0);
+    if (blen > 0)
+        net_copy(m + 4, body, blen);
+    sum = cksum6_acc(src, dst, 58, 4 + blen);
+    sum = cksum_acc(sum, m, 4 + blen);
+    put16be(m + 2, cksum_done(sum));
+    /* NDP messages (RS/RA/NS/NA) travel with hop
+       limit 255 - receivers are required to check
+       it, slirp's router included */
+    ip6_send2(src, dst, 58, m, 4 + blen,
+              (type >= 133 && type <= 136) ? 255 : 64);
+}
+
+/* neighbor resolution, ARP's shape: broadcast the
+   question to the target's solicited-node group and
+   wait for its advertisement */
+static int ndp_resolve(const u8 *ip6, u8 *mac_out)
+{
+    int tries;
+    if (g_ndp_cok && ip6_eq(g_ndp_c6, ip6)) {
+        net_copy(mac_out, g_ndp_cmac, 6);
+        return 0;
+    }
+    for (tries = 0; tries < 3; tries++) {
+        u8 sn[16], body[28];
+        net_copy(g_ndp_wait6, ip6, 16);
+        g_ndp_done = 0;
+        ip6_snode(ip6, sn);
+        net_zero(body, 4);
+        net_copy(body + 4, ip6, 16);
+        body[20] = 1; /* source link-layer option */
+        body[21] = 1;
+        net_copy(body + 22, g_net_mac, 6);
+        icmp6_send(ip6_src_for(ip6), sn, 135, 0,
+                   body, 28);
+        if (net_until(pred_ndp, 2000) == 0) {
+            net_copy(mac_out, g_ndp_got, 6);
+            ndp_learn(ip6, g_ndp_got);
+            u_puts("UI NET6 ndp ip6=");
+            u_ip6(ip6);
+            u_puts(" mac=");
+            u_mac(mac_out);
+            u_putc('\n');
+            return 0;
+        }
+    }
+    u_puts("UI NET6 ndp fail ip6=");
+    u_ip6(ip6);
+    u_putc('\n');
+    return -1;
+}
+
+/* walk an ICMPv6 option list for a link-layer option
+   (want = 1 source, 2 target); 0 ok, mac filled */
+static int icmp6_ll_opt(const u8 *p, int len, int off,
+                        int want, u8 *mac)
+{
+    while (off + 2 <= len) {
+        int t = p[off], ol = p[off + 1] * 8;
+        if (ol < 8 || off + ol > len)
+            return -1;
+        if (t == want) {
+            net_copy(mac, p + off + 2, 6);
+            return 0;
+        }
+        off += ol;
+    }
+    return -1;
+}
+
+static void icmp6_input(const u8 *src, const u8 *dst,
+                        const u8 *p, int len,
+                        const u8 *srcmac)
+{
+    u32 sum;
+    int type;
+    if (len < 4)
+        return;
+    sum = cksum6_acc(src, dst, 58, len);
+    sum = cksum_acc(sum, p, len);
+    if (cksum_done(sum) != 0)
+        return; /* bad checksum: not a packet for us */
+    type = p[0];
+    if (type == 128) { /* echo request -> echo reply */
+        icmp6_send(dst, src, 129, 0, p + 4, len - 4);
+    } else if (type == 129) { /* echo reply */
+        if (len >= 8 && get16be(p + 4) == 0x504E)
+            g_ping6_done = 1;
+    } else if (type == 134) { /* Router Advertisement */
+        int off;
+        u8 mac[6];
+        g_ra_count++;
+        if (len < 16)
+            return;
+        if (get16be(p + 6) > 0) { /* router lifetime */
+            net_copy(g_gw6, src, 16);
+            g_gw6_ok = 1;
+        }
+        if (icmp6_ll_opt(p, len, 16, 1, mac) == 0)
+            ndp_learn(src, mac);
+        for (off = 16; off + 2 <= len;) {
+            int t = p[off], ol = p[off + 1] * 8;
+            if (ol < 8 || off + ol > len)
+                break;
+            if (t == 3 && ol == 32 && p[off + 2] == 64 &&
+                (p[off + 3] & 0x40)) {
+                net6_form_ll(); /* the IID source must
+                                   exist before a SLAAC
+                                   address is composed
+                                   (an unsolicited RA
+                                   can beat the first
+                                   net6_ensure) */
+                /* prefix information, autonomous flag:
+                   SLAAC = prefix high half + our IID */
+                u8 cand[16];
+                int i, changed;
+                net_copy(cand, p + off + 16, 8);
+                for (i = 0; i < 8; i++)
+                    cand[8 + i] = g_ll6[8 + i];
+                changed = !g_ip6_ok ||
+                          !ip6_eq(cand, g_ip6);
+                if (changed) {
+                    net_copy(g_ip6, cand, 16);
+                    net_copy(g_ip6_pfx,
+                             p + off + 16, 8);
+                    g_ip6_ok = 1;
+                    u_puts("UI NET6 slaac ip6=");
+                    u_ip6(g_ip6);
+                    u_puts(" gw6=");
+                    u_ip6(src);
+                    u_putc('\n');
+                }
+            } else if (t == 25 && ol >= 24) {
+                /* RDNSS: first server wins */
+                if (!g_dns6_srv_ok) {
+                    net_copy(g_dns6_srv,
+                             p + off + 8, 16);
+                    g_dns6_srv_ok = 1;
+                }
+            }
+            off += ol;
+        }
+    } else if (type == 135) { /* Neighbor Solicitation */
+        const u8 *target = p + 8;
+        u8 mac[6];
+        if (len < 24)
+            return;
+        if (!(g_ll6_ok && ip6_eq(target, g_ll6)) &&
+            !(g_ip6_ok && ip6_eq(target, g_ip6)))
+            return; /* not probing one of ours */
+        /* the prober's own option teaches its MAC */
+        if (!ip6_is_zero(src) &&
+            icmp6_ll_opt(p, len, 24, 1, mac) == 0)
+            ndp_learn(src, mac);
+        {
+            u8 body[32];
+            static const u8 allnodes[16] =
+                {0xFF, 0x02, 0, 0, 0, 0, 0, 0,
+                 0, 0, 0, 0, 0, 0, 0, 1};
+            const u8 *rdst = ip6_is_zero(src)
+                                 ? allnodes
+                                 : src;
+            body[0] = 0x60; /* S + O (not a router) */
+            body[1] = 0;
+            body[2] = 0;
+            body[3] = 0;
+            net_copy(body + 4, target, 16);
+            body[20] = 2; /* target link-layer option */
+            body[21] = 1;
+            net_copy(body + 22, g_net_mac, 6);
+            icmp6_send(target, rdst, 136, 0, body, 28);
+        }
+    } else if (type == 136) { /* Neighbor Advertisement */
+        const u8 *target = p + 8;
+        u8 mac[6];
+        if (len < 24)
+            return;
+        if (icmp6_ll_opt(p, len, 24, 2, mac) != 0)
+            net_copy(mac, srcmac, 6);
+        ndp_learn(target, mac);
+        if (g_ndp_wait6[0] && ip6_eq(target, g_ndp_wait6)) {
+            net_copy(g_ndp_got, mac, 6);
+            g_ndp_done = 1;
+        }
+    }
+    /* 133 (RS) and everything else: we are a host,
+       not a router - nothing to answer */
+}
+
+static int pred_ra(void)
+{
+    return g_ra_count != g_ra_mark;
+}
+
+static int pred_ping6(void)
+{
+    return g_ping6_done;
+}
+
+/* form the link-local address (EUI-64 IID from the
+   NIC MAC); idempotent */
+static void net6_form_ll(void)
+{
+    if (g_ll6_ok)
+        return;
+    net_zero(g_ll6, 16);
+    g_ll6[0] = 0xFE;
+    g_ll6[1] = 0x80;
+    g_ll6[8] = g_net_mac[0] ^ 0x02;
+    g_ll6[9] = g_net_mac[1];
+    g_ll6[10] = g_net_mac[2];
+    g_ll6[11] = 0xFF;
+    g_ll6[12] = 0xFE;
+    g_ll6[13] = g_net_mac[3];
+    g_ll6[14] = g_net_mac[4];
+    g_ll6[15] = g_net_mac[5];
+    g_ll6_ok = 1;
+    u_puts("UI NET6 ll ip6=");
+    u_ip6(g_ll6);
+    u_putc('\n');
+}
+
+/* lazy v6 bring-up: form the link-local (always),
+   then spend ONE bounded RS/RA wait per boot on
+   SLAAC. Later calls return at once. */
+static void net6_ensure(void)
+{
+    if (!g_net_ok)
+        return;
+    net6_form_ll();
+    if (g_net6_tried)
+        return;
+    g_net6_tried = 1;
+    {
+        static const u8 allr[16] =
+            {0xFF, 0x02, 0, 0, 0, 0, 0, 0,
+             0, 0, 0, 0, 0, 0, 0, 2};
+        u8 body[12];
+        net_zero(body, 4);
+        body[4] = 1; /* source link-layer option */
+        body[5] = 1;
+        net_copy(body + 6, g_net_mac, 6);
+        g_ra_mark = g_ra_count;
+        icmp6_send(g_ll6, allr, 133, 0, body, 12);
+        net_until(pred_ra, 2500);
+    }
+    if (!g_ip6_ok)
+        u_puts("UI NET6 ra none\n");
+}
+
+static int ping6_host(const u8 *ip6)
+{
+    u8 body[20];
+    int i;
+    put16be(body + 0, 0x504E);
+    put16be(body + 2, 1);
+    for (i = 0; i < 16; i++)
+        body[4 + i] = (u8)('a' + i);
+    g_ping6_done = 0;
+    icmp6_send(ip6_src_for(ip6), ip6, 128, 0, body, 20);
+    return net_until(pred_ping6, 4000);
+}
+
+/* --- UDP over IPv6 --- */
+static void udp_send6(const u8 *src, u16 sport,
+                      const u8 *dst, u16 dport,
+                      const u8 *data, int len)
+{
+    static u8 u[2048];
+    u32 sum;
+    u16 c;
+    put16be(u + 0, sport);
+    put16be(u + 2, dport);
+    put16be(u + 4, (u16)(8 + len));
+    put16be(u + 6, 0);
+    net_copy(u + 8, data, len);
+    sum = cksum6_acc(src, dst, 17, 8 + len);
+    sum = cksum_acc(sum, u, 8 + len);
+    c = cksum_done(sum);
+    if (!c)
+        c = 0xFFFF; /* v6: a computed zero is sent as
+                       all-ones (0 means "no checksum",
+                       which v6 forbids) */
+    put16be(u + 6, c);
+    ip6_send2(src, dst, 17, u, 8 + len, 64);
+}
+
+/* --- IPv6 input dispatch --- */
+static void ip6_input(const u8 *p, int len,
+                      const u8 *srcmac)
+{
+    int proto, plen;
+    const u8 *dst, *src, *pl;
+    if (len < 40 || (p[0] >> 4) != 6)
+        return;
+    plen = get16be(p + 4);
+    if (40 + plen <= len)
+        len = 40 + plen;
+    else if (plen > len - 40)
+        return; /* truncated frame */
+    proto = p[6];
+    src = p + 8;
+    dst = p + 24;
+    if (!ip6_addr_ours(dst))
+        return;
+    pl = p + 40;
+    if (proto == 58)
+        icmp6_input(src, dst, pl, plen, srcmac);
+    else if (proto == 17) {
+        int ul;
+        if (plen < 8)
+            return;
+        ul = get16be(pl + 4) - 8;
+        if (ul < 0)
+            ul = 0;
+        if (ul > (int)sizeof(net_udp_buf))
+            ul = sizeof(net_udp_buf);
+        if (ul > plen - 8)
+            ul = plen - 8;
+        net_udp_sport = get16be(pl + 0);
+        net_udp_dport = get16be(pl + 2);
+        net_copy(net_udp_buf, pl + 8, ul);
+        net_copy(g_udp6_src, src, 16);
+        g_udp6 = 1;
+        net_udp_len = ul;
+    } else if (proto == 6)
+        tcp6_input(src, pl, plen);
+}
+
 
 /* --- DHCP client --- */
 static const u8 *dhcp_opt(const u8 *b, int len, int code, int *olen)
@@ -4869,6 +5705,9 @@ static int dhcp_bind(void)
         udp_send2(0, 68, 0xFFFFFFFFu, 67, tx, 300);
         if (net_until(pred_ack, 8000) == 0) {
             g_my_ip = get32be(net_dhcp_buf + 16);
+            o = dhcp_opt(net_dhcp_buf, net_dhcp_len, 1, &ol);
+            g_net_mask = (o && ol >= 4) ? get32be(o)
+                                        : IP4(255, 255, 255, 0);
             o = dhcp_opt(net_dhcp_buf, net_dhcp_len, 3, &ol);
             g_gw_ip = (o && ol >= 4) ? get32be(o) : IP4(10, 0, 2, 2);
             o = dhcp_opt(net_dhcp_buf, net_dhcp_len, 6, &ol);
@@ -4887,79 +5726,809 @@ static int dhcp_bind(void)
     return -1;
 }
 
-/* --- DNS client (A query over UDP) --- */
+/* --- DNS client (DNS-S2: production resolver) ---
+   Inventory (DNS-S2): NET-S1 shipped a minimal A-query
+   client - fixed transaction id, one attempt with a 6 s
+   wait, no cache - and its only caller was the store
+   refresh probe (dns_resolve(NET_DNS_TEST)); every real
+   fetch path let a host-side proxy resolve (browser http
+   via the :8126 absolute-form proxy, https via its
+   CONNECT tunnel, tiles/weather through their proxies,
+   the store by literal IP). In this sandbox the probe
+   always failed: the host sandbox refuses every UDP
+   sendto, so slirp's DNS forwarder can never reach a
+   resolver - an environment limit, not a stack defect
+   (NET-S1's own note). DNS-S2 upgrades the client into
+   the resolver the URL path actually uses:
+   - rotating transaction id (seeded from the cycle
+     counter), replies validated against it AND against
+     the echoed question section (name case-insensitive,
+     qtype A / qclass IN); non-matching packets are
+     consumed and the wait continues within the attempt;
+   - two attempts (1.2 s, then 2 s) per query;
+   - an 8-entry cache keyed by name: positive entries
+     live for the answer's TTL (clamped to 3600 s),
+     failures are remembered for DNS_NEG_SECS so a dead
+     environment costs one stall per host per window,
+     not one per fetch;
+   - CNAME answers without an A record are followed by
+     re-querying the target (depth <= 2); the result is
+     cached under the original name;
+   - AAAA is never queried (this stack is IPv4-only);
+     AAAA records riding along in an answer are skipped
+     like any other non-A record.
+   Serial markers keep every outcome audible:
+   UI DNS ok / hit / neghit / fail. The browser's serial
+   fetch paths (web_http_once / tls_https_get) consult
+   this resolver first for named hosts and fall back to
+   the proxy path - with a UI DNS fallback marker -
+   when resolution or the direct connect fails.
+   Literal-IP hosts never resolve and keep the proxy
+   path they have always used (the 10.0.2.2 fixture
+   world is proxy-shaped by design). The parallel
+   fetch engines still ride the proxy in this step;
+   adopting the resolver there is a stated residual
+   [closed by DNS-S3: dns_engine_route below now
+   serves the TLS engine, the plain image engine and
+   JSF with the same rule; DNS-S4 extends it to the
+   WS engine (ws_start), the last proxy-only
+   consumer].
+   DNS2_FIXTURE (test builds only) points the resolver
+   at a fixture server on the host (10.0.2.2:8053) so
+   the cache/CNAME/validation legs can be driven
+   deterministically in an unrestricted environment;
+   production builds always use the DHCP-provided
+   server on port 53. */
+#define DNS_CACHE_N 8
+#define DNS_NEG_SECS 30
+#define DNS_TTL_MAX 3600
+
+struct dns_ent {
+    char name[128];
+    u32 ip;
+    u64 expiry; /* elapsed_sec() deadline; neg: ip == 0 */
+    int neg;
+};
+static struct dns_ent g_dns_cache[DNS_CACHE_N];
+static int g_dns_rr;
+static u16 g_dns_txid;
+
+static int dns_ci_eq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        char x = *a, y = *b;
+        if (x >= 'A' && x <= 'Z')
+            x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z')
+            y = (char)(y + 32);
+        if (x != y)
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+/* 1 = positive hit, -1 = negative hit, 0 = miss */
+static int dns_cache_find(const char *name, u32 *out)
+{
+    int i;
+    u64 now = elapsed_sec();
+    for (i = 0; i < DNS_CACHE_N; i++) {
+        struct dns_ent *e = &g_dns_cache[i];
+        if (!e->name[0])
+            continue;
+        if (now >= e->expiry) {
+            e->name[0] = 0; /* expired: free the slot */
+            continue;
+        }
+        if (dns_ci_eq(e->name, name)) {
+            if (e->neg)
+                return -1;
+            *out = e->ip;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void dns_cache_put(const char *name, u32 ip,
+                          int ttl, int neg)
+{
+    struct dns_ent *e;
+    int i;
+    for (i = 0; i < DNS_CACHE_N; i++)
+        if (g_dns_cache[i].name[0] &&
+            dns_ci_eq(g_dns_cache[i].name, name)) {
+            e = &g_dns_cache[i];
+            goto fill;
+        }
+    e = &g_dns_cache[g_dns_rr];
+    g_dns_rr = (g_dns_rr + 1) % DNS_CACHE_N;
+fill:
+    {
+        int k = 0;
+        while (name[k] && k < (int)sizeof(e->name) - 1) {
+            e->name[k] = name[k];
+            k++;
+        }
+        e->name[k] = 0;
+    }
+    e->ip = ip;
+    e->neg = neg;
+    e->expiry = elapsed_sec() +
+        (u64)(neg ? DNS_NEG_SECS :
+              (ttl > DNS_TTL_MAX ? DNS_TTL_MAX : ttl));
+}
+
+/* decode a possibly compressed domain name at p[off]
+   into out as dotted text; 0 ok, -1 malformed. Pointer
+   jumps are capped and may only point backwards from
+   the pointer's own position, so a crafted packet
+   cannot loop the parser. */
+static int dns_name_decode(const u8 *p, int len, int off,
+                           char *out, int cap)
+{
+    int olen = 0, jumps = 0;
+    if (cap > 0)
+        out[0] = 0;
+    while (off < len) {
+        int l = p[off];
+        if (l == 0)
+            return 0;
+        if ((l & 0xC0) == 0xC0) {
+            int tgt;
+            if (off + 1 >= len)
+                return -1;
+            tgt = ((l & 0x3F) << 8) | p[off + 1];
+            if (tgt >= off || ++jumps > 8)
+                return -1;
+            off = tgt;
+            continue;
+        }
+        if (l & 0xC0)
+            return -1;
+        if (off + 1 + l > len)
+            return -1;
+        if (olen > 0) {
+            if (olen + 1 >= cap)
+                return -1;
+            out[olen++] = '.';
+        }
+        if (olen + l >= cap)
+            return -1;
+        {
+            int i;
+            for (i = 0; i < l; i++)
+                out[olen++] = (char)p[off + 1 + i];
+        }
+        out[olen] = 0;
+        off += 1 + l;
+    }
+    return -1;
+}
+
+/* bytes an encoded name occupies at p[off] in the
+   stream (the walk stops at the root label or at a
+   compression pointer), or -1 when malformed */
+static int dns_name_span(const u8 *p, int len, int off)
+{
+    int start = off;
+    while (off < len) {
+        int l = p[off];
+        if (l == 0)
+            return off - start + 1;
+        if ((l & 0xC0) == 0xC0) {
+            if (off + 1 >= len)
+                return -1;
+            return off - start + 2;
+        }
+        if (l & 0xC0)
+            return -1;
+        off += 1 + l;
+    }
+    return -1;
+}
+
+static u16 g_dns_srv_port = 53; /* set per query: the
+                                   fixture build's
+                                   server answers from
+                                   8053, production
+                                   from 53 */
+
 static int pred_dns(void)
 {
-    return net_udp_len > 0 && net_udp_sport == 53 &&
+    return net_udp_len > 0 &&
+           net_udp_sport == g_dns_srv_port &&
            net_udp_dport == NET_DNS_PORT;
 }
 
-static int dns_resolve(const char *name, u32 *out)
+/* one query/answer round against the DNS server.
+   Returns 0 with ip/ttl set, 1 for a definitive
+   negative (error rcode, or no A and no CNAME), -1
+   when no usable reply arrived within timeout_ms.
+   A CNAME target (when no A rode along) lands in
+   cname for the caller to follow. Packets that fail
+   validation are consumed and the wait continues. */
+static int dns_query_once(const char *name, int timeout_ms,
+                          u32 *ip, int *ttl,
+                          char *cname, int cnamecap)
 {
     static u8 q[256];
-    int n = 0, i, an;
-    const u8 *p;
+    int n = 0, i;
+    u16 txid;
+    u64 dl;
+#ifdef DNS2_FIXTURE
+    const u32 srv_ip = IP4(10, 0, 2, 2);
+    const u16 srv_port = 8053;
+#else
+    const u32 srv_ip = g_dns_ip;
+    const u16 srv_port = 53;
+#endif
+    if (cnamecap > 0)
+        cname[0] = 0;
+    /* build the query: header + QNAME + A/IN */
     net_zero(q, sizeof(q));
-    put16be(q + 0, 0x444E);
+    if (!g_dns_txid)
+        g_dns_txid = (u16)(rd_cntpct() | 1);
+    txid = ++g_dns_txid;
+    put16be(q + 0, txid);
     put16be(q + 2, 0x0100); /* RD */
     put16be(q + 4, 1);
     n = 12;
-    while (*name) {
-        int l = 0;
-        while (name[l] && name[l] != '.')
-            l++;
-        q[n++] = (u8)l;
-        for (i = 0; i < l; i++)
-            q[n++] = (u8)name[i];
-        name += l;
-        if (*name == '.')
-            name++;
+    {
+        const char *s = name;
+        int total = 0;
+        while (*s) {
+            int l = 0;
+            while (s[l] && s[l] != '.')
+                l++;
+            if (l == 0 && s[1] == 0)
+                break; /* trailing root dot: done */
+            if (l == 0 || l > 63 || total + l + 1 > 200)
+                return 1; /* unqueryable name: definitive */
+            q[n++] = (u8)l;
+            for (i = 0; i < l; i++)
+                q[n++] = (u8)s[i];
+            total += l + 1;
+            s += l;
+            if (*s == '.')
+                s++;
+        }
     }
     q[n++] = 0;
     put16be(q + n, 1); /* A */
     put16be(q + n + 2, 1); /* IN */
     n += 4;
     net_udp_len = 0;
-    udp_send2(g_my_ip, NET_DNS_PORT, g_dns_ip, 53, q, n);
-    if (net_until(pred_dns, 6000) != 0)
-        return -1;
-    p = net_udp_buf;
-    if (net_udp_len < 12 || get16be(p + 0) != 0x444E)
-        return -1;
-    an = get16be(p + 6);
-    i = 12;
-    /* skip the question section */
-    while (i < net_udp_len && p[i]) {
-        if (p[i] & 0xC0) {
-            i += 2;
-            goto qdone;
+    g_dns_srv_port = srv_port;
+    udp_send2(g_my_ip, NET_DNS_PORT, srv_ip, srv_port,
+              q, n);
+    dl = net_deadline(timeout_ms);
+    while (rd_cntpct() < dl) {
+        const u8 *p;
+        int flags, qd, an, off;
+        net_pump();
+        if (!pred_dns())
+            continue;
+        p = net_udp_buf;
+        /* consume whatever this packet is; only a fully
+           validated answer ends the wait */
+        if (net_udp_len < 12 || get16be(p + 0) != txid ||
+            !(get16be(p + 2) & 0x8000)) {
+            net_udp_len = 0;
+            continue;
         }
-        i += p[i] + 1;
-    }
-    i++;
-qdone:
-    i += 4;
-    for (; an > 0 && i + 12 <= net_udp_len; an--) {
-        int type, rdlen;
-        if (p[i] & 0xC0)
-            i += 2;
-        else {
-            while (i < net_udp_len && p[i])
-                i += p[i] + 1;
-            i++;
+        flags = get16be(p + 2);
+        qd = get16be(p + 4);
+        an = get16be(p + 6);
+        if ((flags & 0xF) != 0 || qd < 1) {
+            net_udp_len = 0;
+            return 1; /* rcode error / no question echoed */
         }
-        if (i + 10 > net_udp_len)
-            return -1;
-        type = get16be(p + i);
-        rdlen = get16be(p + i + 8);
-        i += 10;
-        if (type == 1 && rdlen == 4 && i + 4 <= net_udp_len) {
-            *out = get32be(p + i);
-            return 0;
+        /* the echoed question must be our name, A/IN */
+        {
+            char qn[192];
+            int sp = dns_name_span(p, net_udp_len, 12);
+            if (sp < 0 ||
+                dns_name_decode(p, net_udp_len, 12, qn,
+                                (int)sizeof(qn)) < 0 ||
+                !dns_ci_eq(qn, name)) {
+                net_udp_len = 0;
+                continue;
+            }
+            off = 12 + sp;
+            if (off + 4 > net_udp_len ||
+                get16be(p + off) != 1 ||
+                get16be(p + off + 2) != 1) {
+                net_udp_len = 0;
+                continue;
+            }
+            off += 4;
         }
-        i += rdlen;
+        /* walk the answers: first A wins; a CNAME is
+           remembered in case no A rides along */
+        {
+            int got = 0;
+            for (i = 0; i < an; i++) {
+                int sp = dns_name_span(p, net_udp_len, off);
+                int type, rttl, rdlen;
+                if (sp < 0)
+                    break;
+                off += sp;
+                if (off + 10 > net_udp_len)
+                    break;
+                type = get16be(p + off);
+                rttl = (int)get32be(p + off + 4);
+                rdlen = get16be(p + off + 8);
+                off += 10;
+                if (off + rdlen > net_udp_len)
+                    break;
+                if (type == 1 && rdlen == 4) {
+                    *ip = get32be(p + off);
+                    *ttl = rttl;
+                    got = 1;
+                    break;
+                }
+                if (type == 5 && cnamecap > 0 &&
+                    !cname[0])
+                    dns_name_decode(p, net_udp_len, off,
+                                    cname, cnamecap);
+                off += rdlen;
+            }
+            net_udp_len = 0;
+            if (got)
+                return 0;
+            if (cnamecap > 0 && cname[0])
+                return 2; /* alias only: follow it */
+            return 1; /* NODATA */
+        }
     }
     return -1;
+}
+
+static int dns_resolve_d(const char *name, u32 *out,
+                         int *ttl_out, int depth)
+{
+    static const int waits[2] = { 1200, 2000 };
+    char cname[192];
+    int a, r = -1, ttl = 0;
+    u32 ip = 0;
+    int hit = dns_cache_find(name, &ip);
+    if (hit > 0) {
+        *out = ip;
+        if (ttl_out)
+            *ttl_out = 60;
+        u_puts("UI DNS hit name=");
+        u_puts(name);
+        u_puts(" ip=");
+        u_ip4(ip);
+        u_putc('\n');
+        return 0;
+    }
+    if (hit < 0) {
+        u_puts("UI DNS neghit name=");
+        u_puts(name);
+        u_putc('\n');
+        return -1;
+    }
+    cname[0] = 0;
+    for (a = 0; a < 2; a++) {
+        r = dns_query_once(name, waits[a], &ip, &ttl,
+                           cname, (int)sizeof(cname));
+        if (r >= 0)
+            break;
+    }
+    if (r == 2 && depth < 2) {
+        /* alias without an A record: re-query the
+           target and cache the result under the name
+           the caller asked for */
+        u32 tip = 0;
+        int tttl = 0;
+        if (dns_resolve_d(cname, &tip, &tttl, depth + 1)
+                == 0) {
+            *out = tip;
+            if (ttl_out)
+                *ttl_out = tttl;
+            if (tttl > 0)
+                dns_cache_put(name, tip, tttl, 0);
+            u_puts("UI DNS ok name=");
+            u_puts(name);
+            u_puts(" ip=");
+            u_ip4(tip);
+            u_puts(" ttl=");
+            u_dec((u64)tttl);
+            u_putc('\n');
+            return 0;
+        }
+        r = 1;
+    }
+    if (r == 0) {
+        *out = ip;
+        if (ttl_out)
+            *ttl_out = ttl;
+        if (ttl > 0)
+            dns_cache_put(name, ip, ttl, 0);
+        u_puts("UI DNS ok name=");
+        u_puts(name);
+        u_puts(" ip=");
+        u_ip4(ip);
+        u_puts(" ttl=");
+        u_dec((u64)ttl);
+        u_putc('\n');
+        return 0;
+    }
+    dns_cache_put(name, 0, 0, 1);
+    u_puts("UI DNS fail name=");
+    u_puts(name);
+    u_putc('\n');
+    return -1;
+}
+
+/* resolve a host name to an IPv4 address (cache +
+   retries + validation above). 0 ok, -1 no answer.
+   The NET-S1 store probe remains a caller; the
+   browser's serial URL paths are the production ones. */
+static int dns_resolve(const char *name, u32 *out)
+{
+    return dns_resolve_d(name, out, 0, 0);
+}
+
+/* --- DNS over IPv6 (IPV6-S1): the DNS-S2 resolver's
+   AAAA twin ---
+   AAAA records are fetched with their own query
+   (type 28) rather than harvested from A answers'
+   extra sections - one question, one answer type.
+   Everything else mirrors the A side line for line:
+   the same query builder shape, the same validation
+   loop (bad packets are consumed and the wait
+   continues), CNAME following to depth 2, positive
+   caching for the answer's TTL (clamped by
+   DNS_TTL_MAX in the put), negative caching for
+   DNS_NEG_SECS. The cache is its own (4 entries,
+   session-only) and the markers are the DNS6
+   family: UI DNS6 ok / hit / neghit / fail.
+   Server choice, stated: the RDNSS server learned
+   from the RA when one was offered; else, when the
+   DHCP DNS server is slirp's 10.0.2.3, slirp's v6
+   DNS service at fec0::3 (the same operator, the
+   other family); else there is no v6 DNS server
+   and the query fails honestly. Queries are
+   sourced from the SLAAC global, so a global
+   address is required first. */
+
+#define DNS6_CACHE_N 4
+struct dns6_ent {
+    char name[128];
+    u8 ip6[16];
+    u64 expiry; /* elapsed_sec() deadline */
+    int neg;
+};
+static struct dns6_ent g_dns6_cache[DNS6_CACHE_N];
+static int g_dns6_rr;
+static u8 g_dns6_srv_cur[16];
+static u16 g_dns6_srv_port;
+
+static int pred_dns6(void)
+{
+    return g_udp6 && net_udp_len > 0 &&
+           net_udp_dport == NET_DNS_PORT &&
+           net_udp_sport == g_dns6_srv_port &&
+           ip6_eq(g_udp6_src, g_dns6_srv_cur);
+}
+
+static int dns6_pick_server(u8 *srv, u16 *port)
+{
+    if (g_dns6_srv_ok) {
+        net_copy(srv, g_dns6_srv, 16);
+        *port = 53;
+        return 0;
+    }
+    if (g_dns_ip == IP4(10, 0, 2, 3)) {
+        static const u8 s6[16] =
+            {0xFE, 0xC0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3};
+        net_copy(srv, s6, 16);
+        *port = 53;
+        return 0;
+    }
+    return -1;
+}
+
+/* 1 = positive hit, -1 = negative hit, 0 = miss */
+static int dns6_cache_find(const char *name, u8 *out)
+{
+    int i;
+    u64 now = elapsed_sec();
+    for (i = 0; i < DNS6_CACHE_N; i++) {
+        struct dns6_ent *e = &g_dns6_cache[i];
+        if (!e->name[0])
+            continue;
+        if (now >= e->expiry) {
+            e->name[0] = 0; /* expired: free the slot */
+            continue;
+        }
+        if (dns_ci_eq(e->name, name)) {
+            if (e->neg)
+                return -1;
+            net_copy(out, e->ip6, 16);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void dns6_cache_put(const char *name,
+                           const u8 *ip6, int ttl,
+                           int neg)
+{
+    struct dns6_ent *e;
+    int i;
+    for (i = 0; i < DNS6_CACHE_N; i++)
+        if (g_dns6_cache[i].name[0] &&
+            dns_ci_eq(g_dns6_cache[i].name, name)) {
+            e = &g_dns6_cache[i];
+            goto fill;
+        }
+    e = &g_dns6_cache[g_dns6_rr];
+    g_dns6_rr = (g_dns6_rr + 1) % DNS6_CACHE_N;
+fill:
+    {
+        int k = 0;
+        while (name[k] && k < (int)sizeof(e->name) - 1) {
+            e->name[k] = name[k];
+            k++;
+        }
+        e->name[k] = 0;
+    }
+    if (ip6)
+        net_copy(e->ip6, ip6, 16);
+    else
+        net_zero(e->ip6, 16);
+    e->neg = neg;
+    e->expiry = elapsed_sec() +
+        (u64)(neg ? DNS_NEG_SECS :
+              (ttl > DNS_TTL_MAX ? DNS_TTL_MAX : ttl));
+}
+
+/* one AAAA query/answer round against the picked
+   server. Returns 0 with the address/ttl set, 2 for
+   an alias alone (target in cname), 1 for a
+   definitive negative (error rcode, or no AAAA and
+   no CNAME), -1 when no usable reply arrived within
+   timeout_ms. Packets that fail validation are
+   consumed and the wait continues - the A side's
+   discipline, unchanged. */
+static int dns6_query_once(const char *name,
+                           int timeout_ms, u8 *out,
+                           int *ttl, char *cname,
+                           int cnamecap)
+{
+    static u8 q[256];
+    int n = 0, i;
+    u16 txid;
+    u64 dl;
+    if (cnamecap > 0)
+        cname[0] = 0;
+    /* build the query: header + QNAME + AAAA/IN */
+    net_zero(q, sizeof(q));
+    if (!g_dns_txid)
+        g_dns_txid = (u16)(rd_cntpct() | 1);
+    txid = ++g_dns_txid;
+    put16be(q + 0, txid);
+    put16be(q + 2, 0x0100); /* RD */
+    put16be(q + 4, 1);
+    n = 12;
+    {
+        const char *s = name;
+        int total = 0;
+        while (*s) {
+            int l = 0;
+            while (s[l] && s[l] != '.')
+                l++;
+            if (l == 0 && s[1] == 0)
+                break; /* trailing root dot: done */
+            if (l == 0 || l > 63 || total + l + 1 > 200)
+                return 1; /* unqueryable: definitive */
+            q[n++] = (u8)l;
+            for (i = 0; i < l; i++)
+                q[n++] = (u8)s[i];
+            total += l + 1;
+            s += l;
+            if (*s == '.')
+                s++;
+        }
+    }
+    q[n++] = 0;
+    put16be(q + n, 28); /* AAAA */
+    put16be(q + n + 2, 1); /* IN */
+    n += 4;
+    net_udp_len = 0;
+    udp_send6(g_ip6, NET_DNS_PORT, g_dns6_srv_cur,
+              g_dns6_srv_port, q, n);
+    dl = net_deadline(timeout_ms);
+    while (rd_cntpct() < dl) {
+        const u8 *p;
+        int flags, qd, an, off;
+        net_pump();
+        if (!pred_dns6())
+            continue;
+        p = net_udp_buf;
+        /* consume whatever this packet is; only a
+           fully validated answer ends the wait */
+        if (net_udp_len < 12 || get16be(p + 0) != txid ||
+            !(get16be(p + 2) & 0x8000)) {
+            net_udp_len = 0;
+            continue;
+        }
+        flags = get16be(p + 2);
+        qd = get16be(p + 4);
+        an = get16be(p + 6);
+        if ((flags & 0xF) != 0 || qd < 1) {
+            net_udp_len = 0;
+            return 1; /* rcode error / no question
+                         echoed */
+        }
+        /* the echoed question must be our name,
+           AAAA/IN */
+        {
+            char qn[192];
+            int sp = dns_name_span(p, net_udp_len, 12);
+            if (sp < 0 ||
+                dns_name_decode(p, net_udp_len, 12, qn,
+                                (int)sizeof(qn)) < 0 ||
+                !dns_ci_eq(qn, name)) {
+                net_udp_len = 0;
+                continue;
+            }
+            off = 12 + sp;
+            if (off + 4 > net_udp_len ||
+                get16be(p + off) != 28 ||
+                get16be(p + off + 2) != 1) {
+                net_udp_len = 0;
+                continue;
+            }
+            off += 4;
+        }
+        /* walk the answers: first AAAA wins; a CNAME
+           is remembered in case none rides along */
+        {
+            int got = 0;
+            for (i = 0; i < an; i++) {
+                int sp = dns_name_span(p, net_udp_len,
+                                       off);
+                int type, rttl, rdlen;
+                if (sp < 0)
+                    break;
+                off += sp;
+                if (off + 10 > net_udp_len)
+                    break;
+                type = get16be(p + off);
+                rttl = (int)get32be(p + off + 4);
+                rdlen = get16be(p + off + 8);
+                off += 10;
+                if (off + rdlen > net_udp_len)
+                    break;
+                if (type == 28 && rdlen == 16) {
+                    net_copy(out, p + off, 16);
+                    *ttl = rttl;
+                    got = 1;
+                    break;
+                }
+                if (type == 5 && cnamecap > 0 &&
+                    !cname[0])
+                    dns_name_decode(p, net_udp_len, off,
+                                    cname, cnamecap);
+                off += rdlen;
+            }
+            net_udp_len = 0;
+            if (got)
+                return 0;
+            if (cnamecap > 0 && cname[0])
+                return 2; /* alias only: follow it */
+            return 1; /* NODATA */
+        }
+    }
+    return -1;
+}
+
+static int dns_resolve_aaaa_d(const char *name, u8 *out,
+                              int *ttl_out, int depth)
+{
+    static const int waits[2] = { 1200, 2000 };
+    char cname[192];
+    int a, r = -1, ttl = 0;
+    u8 ip6[16];
+    int hit = dns6_cache_find(name, ip6);
+    if (hit > 0) {
+        net_copy(out, ip6, 16);
+        if (ttl_out)
+            *ttl_out = 60;
+        u_puts("UI DNS6 hit name=");
+        u_puts(name);
+        u_puts(" ip6=");
+        u_ip6(out);
+        u_putc('\n');
+        return 0;
+    }
+    if (hit < 0) {
+        u_puts("UI DNS6 neghit name=");
+        u_puts(name);
+        u_putc('\n');
+        return -1;
+    }
+    net6_ensure();
+    if (!g_ip6_ok) {
+        /* no global address: nowhere to ask from.
+           Not negative-cached - a later RA heals it */
+        u_puts("UI DNS6 fail name=");
+        u_puts(name);
+        u_puts(" why=noaddr\n");
+        return -1;
+    }
+    if (dns6_pick_server(g_dns6_srv_cur,
+                         &g_dns6_srv_port) != 0) {
+        u_puts("UI DNS6 fail name=");
+        u_puts(name);
+        u_puts(" why=noserver\n");
+        dns6_cache_put(name, 0, 0, 1);
+        return -1;
+    }
+    cname[0] = 0;
+    for (a = 0; a < 2; a++) {
+        r = dns6_query_once(name, waits[a], ip6, &ttl,
+                            cname, (int)sizeof(cname));
+        if (r >= 0)
+            break;
+    }
+    if (r == 2 && depth < 2) {
+        /* alias without an AAAA record: re-query the
+           target and cache the result under the name
+           the caller asked for */
+        u8 tip6[16];
+        int tttl = 0;
+        if (dns_resolve_aaaa_d(cname, tip6, &tttl,
+                               depth + 1) == 0) {
+            net_copy(out, tip6, 16);
+            if (ttl_out)
+                *ttl_out = tttl;
+            if (tttl > 0)
+                dns6_cache_put(name, tip6, tttl, 0);
+            u_puts("UI DNS6 ok name=");
+            u_puts(name);
+            u_puts(" ip6=");
+            u_ip6(tip6);
+            u_puts(" ttl=");
+            u_dec((u64)tttl);
+            u_putc('\n');
+            return 0;
+        }
+        r = 1;
+    }
+    if (r == 0) {
+        net_copy(out, ip6, 16);
+        if (ttl_out)
+            *ttl_out = ttl;
+        if (ttl > 0)
+            dns6_cache_put(name, ip6, ttl, 0);
+        u_puts("UI DNS6 ok name=");
+        u_puts(name);
+        u_puts(" ip6=");
+        u_ip6(ip6);
+        u_puts(" ttl=");
+        u_dec((u64)ttl);
+        u_putc('\n');
+        return 0;
+    }
+    dns6_cache_put(name, 0, 0, 1);
+    u_puts("UI DNS6 fail name=");
+    u_puts(name);
+    u_putc('\n');
+    return -1;
+}
+
+static int dns_resolve_aaaa(const char *name, u8 *out)
+{
+    return dns_resolve_aaaa_d(name, out, 0, 0);
 }
 
 /* --- TCP client: a table of TCP_NCONN connections,
@@ -4978,11 +6547,27 @@ struct tcp_conn {
     u16 dst_port, src_port;
     u32 snd_nxt, snd_una, rcv_nxt;
     int fin, rst;
+    int v6; /* IPV6-S1: this slot speaks IPv6; its
+               endpoints are d6/s6 and dst_ip is unused */
+    u8 d6[16], s6[16];
     u8 *rx;
     int rx_cap, rx_len;
 };
 static struct tcp_conn TC[TCP_NCONN];
 static int g_tcp_cur; /* slot the helpers below work on */
+static int g_in6;        /* IPV6-S1: the segment being
+                            dispatched arrived over IPv6
+                            (its peer is g_in_src6); the
+                            v4 dispatcher clears it */
+static u8 g_in_src6[16];
+/* CONN-S1: per-slot generation, bumped every time a
+   slot (re)connects. A parked (keep-alive) connection
+   record keys on the generation it was parked under;
+   any later connect on the same slot bumps it, which
+   structurally invalidates the stale record - the
+   claimant then forgets the record without touching a
+   transport that no longer belongs to it. */
+static int g_tcp_gen[TCP_NCONN];
 
 static void tcp_send_seg(u32 seq, int flags, const u8 *data, int len)
 {
@@ -5000,6 +6585,18 @@ static void tcp_send_seg(u32 seq, int flags, const u8 *data, int len)
     put16be(seg + 18, 0);
     if (len > 0)
         net_copy(seg + 20, data, len);
+    if (TC[g_tcp_cur].v6) {
+        /* IPV6-S1: same segment, the other family's
+           pseudo-header (addresses, length, next
+           header 6) and the v6 wire */
+        u32 s6 = cksum6_acc(TC[g_tcp_cur].s6,
+                            TC[g_tcp_cur].d6, 6, 20 + len);
+        s6 = cksum_acc(s6, seg, 20 + len);
+        put16be(seg + 16, cksum_done(s6));
+        ip6_send2(TC[g_tcp_cur].s6, TC[g_tcp_cur].d6,
+                  6, seg, 20 + len, 64);
+        return;
+    }
     put32be(ph, g_my_ip);
     sum = cksum_acc(0, ph, 4);
     put32be(ph, TC[g_tcp_cur].dst_ip);
@@ -5025,8 +6622,9 @@ static void tcp_input(u32 src, const u8 *p, int len)
     int i, save;
     if (len < 20)
         return;
+    g_in6 = 0; /* IPV6-S1: this segment arrived over v4 */
     for (i = 0; i < TCP_NCONN; i++) {
-        if (TC[i].state == 0)
+        if (TC[i].state == 0 || TC[i].v6)
             continue;
         if (src == TC[i].dst_ip &&
             get16be(p + 0) == TC[i].dst_port &&
@@ -5046,7 +6644,13 @@ static void tcp_input_conn(u32 src, const u8 *p, int len)
     u32 seq, ack;
     int flags, doff, dlen;
     const u8 *data;
-    if (src != TC[g_tcp_cur].dst_ip || len < 20)
+    if (TC[g_tcp_cur].v6) {
+        /* IPV6-S1: the peer is an address, not a u32 */
+        if (!g_in6 || len < 20 ||
+            !ip6_eq(g_in_src6, TC[g_tcp_cur].d6))
+            return;
+    } else if (g_in6 || src != TC[g_tcp_cur].dst_ip ||
+               len < 20)
         return;
     if (get16be(p + 0) != TC[g_tcp_cur].dst_port || get16be(p + 2) != TC[g_tcp_cur].src_port)
         return;
@@ -5137,6 +6741,8 @@ static int tcp_connect(u32 ip, u16 port)
 {
     u32 iss = (u32)rd_cntpct() ^ 0x13579BDFu;
     u64 dl = net_deadline(20000);
+    g_tcp_gen[g_tcp_cur]++; /* CONN-S1: stale-park guard */
+    TC[g_tcp_cur].v6 = 0;
     TC[g_tcp_cur].dst_ip = ip;
     TC[g_tcp_cur].dst_port = port;
     TC[g_tcp_cur].src_port = tcp_alloc_port();
@@ -5156,6 +6762,67 @@ static int tcp_connect(u32 ip, u16 port)
             return -1;
     }
     TC[g_tcp_cur].state = 0;
+    return -1;
+}
+
+/* IPV6-S1: the v6 segment dispatcher - tcp_input's
+   twin. It finds the v6 slot by (peer address, peer
+   port, our port), marks the dispatch family, and
+   hands the segment to the shared state machine. */
+static void tcp6_input(const u8 *src6, const u8 *p,
+                       int len)
+{
+    int i, save;
+    if (len < 20)
+        return;
+    for (i = 0; i < TCP_NCONN; i++) {
+        if (!TC[i].v6 || TC[i].state == 0)
+            continue;
+        if (ip6_eq(src6, TC[i].d6) &&
+            get16be(p + 0) == TC[i].dst_port &&
+            get16be(p + 2) == TC[i].src_port)
+            break;
+    }
+    if (i == TCP_NCONN)
+        return;
+    save = g_tcp_cur;
+    g_tcp_cur = i;
+    g_in6 = 1;
+    net_copy(g_in_src6, src6, 16);
+    tcp_input_conn(0, p, len);
+    g_in6 = 0;
+    g_tcp_cur = save;
+}
+
+/* IPV6-S1: tcp_connect's twin over IPv6 - same
+   blocking handshake against the shared machine */
+static int tcp6_connect(const u8 *ip6, u16 port)
+{
+    u32 iss = (u32)rd_cntpct() ^ 0x13579BDFu;
+    u64 dl = net_deadline(20000);
+    struct tcp_conn *c = &TC[g_tcp_cur];
+    g_tcp_gen[g_tcp_cur]++;
+    c->v6 = 1;
+    net_copy(c->d6, ip6, 16);
+    net_copy(c->s6, ip6_src_for(ip6), 16);
+    c->dst_port = port;
+    c->src_port = tcp_alloc_port();
+    c->snd_una = iss;
+    c->snd_nxt = iss;
+    c->rcv_nxt = 0;
+    c->state = 1;
+    c->fin = 0;
+    c->rst = 0;
+    c->rx_len = 0;
+    while (rd_cntpct() < dl) {
+        tcp_send_seg(iss, 0x02, 0, 0);
+        c->snd_nxt = iss + 1;
+        if (net_until(pred_estab, 2000) == 0)
+            return 0;
+        if (c->rst)
+            return -1;
+    }
+    c->state = 0;
     return -1;
 }
 
@@ -5204,8 +6871,43 @@ static void tcp_xstart(struct tcp_conn *c, u32 ip, u16 port,
     int save = g_tcp_cur;
     u32 iss = (u32)rd_cntpct() ^ 0x13579BDFu ^
               ((u32)(c - TC) << 12);
+    g_tcp_gen[c - TC]++; /* CONN-S1: stale-park guard */
     c->src_port = tcp_alloc_port();
+    c->v6 = 0;
     c->dst_ip = ip;
+    c->dst_port = port;
+    c->snd_una = iss;
+    c->snd_nxt = iss;
+    c->rcv_nxt = 0;
+    c->fin = 0;
+    c->rst = 0;
+    c->rx = rx;
+    c->rx_cap = rx_cap;
+    c->rx_len = 0;
+    c->state = 1;
+    g_tcp_cur = (int)(c - TC);
+    tcp_send_seg(iss, 0x02, 0, 0);
+    c->snd_nxt = iss + 1;
+    g_tcp_cur = save;
+}
+
+/* IPV6-S2: tcp_xstart's twin over IPv6 - same slot
+   contract, the other family's endpoints. The shared
+   segment builder and dispatcher branch on c->v6, so
+   xsyn / xsend / xclose serve both families as-is. */
+static void tcp_xstart6(struct tcp_conn *c,
+                        const u8 *ip6, u16 port,
+                        u8 *rx, int rx_cap)
+{
+    int save = g_tcp_cur;
+    u32 iss = (u32)rd_cntpct() ^ 0x13579BDFu ^
+              ((u32)(c - TC) << 12);
+    net6_ensure();
+    g_tcp_gen[c - TC]++; /* CONN-S1: stale-park guard */
+    c->src_port = tcp_alloc_port();
+    c->v6 = 1;
+    net_copy(c->d6, ip6, 16);
+    net_copy(c->s6, ip6_src_for(ip6), 16);
     c->dst_port = port;
     c->snd_una = iss;
     c->snd_nxt = iss;
@@ -5501,6 +7203,30 @@ static void net_store_refresh(void)
         } else {
             u_puts("UI NET dns fail\n");
         }
+    }
+    /* IPV6-S1 probe, riding the same refresh: the v6
+       bring-up, a ping6 of the router the RA named,
+       and an AAAA query for the same test name - each
+       with its own marker */
+    {
+        u8 a6[16];
+        net6_ensure();
+        if (g_ip6_ok && g_gw6_ok) {
+            if (ping6_host(g_gw6) == 0) {
+                u_puts("UI NET6 ping6 ip6=");
+                u_ip6(g_gw6);
+                u_puts(" ok\n");
+            } else
+                u_puts("UI NET6 ping6 fail\n");
+        }
+        if (dns_resolve_aaaa(NET_DNS_TEST, a6) == 0) {
+            u_puts("UI NET6 aaaa name=");
+            u_puts(NET_DNS_TEST);
+            u_puts(" ip6=");
+            u_ip6(a6);
+            u_putc('\n');
+        } else
+            u_puts("UI NET6 aaaa fail\n");
     }
     if (http_get("/INDEX.TXT") < 0)
         return;
@@ -13578,10 +15304,39 @@ static u16 gal_px[1024 * 1024];
 static int g_gal_dec_i = -1; /* saved index decoded, -1 none */
 static int g_gal_dec_w, g_gal_dec_h, g_gal_dec_ok;
 
+/* GIF-S2: animation state for the saved GIF on show.
+   Mirrors the browser's web_anim discipline (GIFANIM-S1):
+   the frames are composited into gal_px (frame f at
+   gal_px + f*w*h) by gifdec_decode_frames - the same
+   decoder, disposal and delay-clamp rules, no second
+   implementation. idx is the saved index being
+   animated (-1 = none / static); the frame budget is
+   the gal_px capacity itself (1024*1024 pixels across
+   all frames) - a GIF beyond it (or beyond the 32-frame
+   cap) falls back to the static first frame with a
+   capped marker, never a crash. Playback control: the
+   animation auto-plays and loops per its NETSCAPE
+   count; tapping the picture centre toggles pause;
+   navigating to another picture stops playback and the
+   state is dropped on the next decode. */
+static struct {
+    int idx;
+    int nframes;
+    int loop;  /* NETSCAPE count, -1 = absent */
+    int loops; /* wraps completed */
+    int done;  /* finite loop count exhausted */
+    int cur;
+    int paused;
+    int delay[GIFDEC_MAX_FRAMES]; /* ms per frame */
+    u64 due;                      /* cntpct deadline */
+} g_gal_anim = { -1 };
+
 static const char *img_fmt_name(int fmt)
 {
     return fmt == 1 ? "png" : fmt == 2 ? "jpg" : fmt == 3
                                                   ? "gif"
+                                                  : fmt == 4
+                                                  ? "webp"
                                                   : "bin";
 }
 /* string-builder helpers shared by the gallery and the
@@ -13675,6 +15430,13 @@ static void draw_gallery(void)
         struct img_sav *e = &g_imgtab[s];
         if (img_decode_saved(s) == 0) {
             int dw = UI_W, dh, x0, y0, r, c;
+            /* GIF-S2: the frame currently shown (0 for
+               static pictures); frames sit back to back
+               in gal_px */
+            int cur = g_gal_anim.idx == s ? g_gal_anim.cur
+                                          : 0;
+            const u16 *fbase = gal_px +
+                (long)cur * g_gal_dec_w * g_gal_dec_h;
             dh = (int)((long)g_gal_dec_h * dw / g_gal_dec_w);
             if (dh > 1440) {
                 dh = 1440;
@@ -13689,7 +15451,7 @@ static void draw_gallery(void)
             y0 = 300 + (1440 - dh) / 2;
             for (r = 0; r < dh; r++) {
                 int sy = r * g_gal_dec_h / dh;
-                const u16 *srow = gal_px + sy * g_gal_dec_w;
+                const u16 *srow = fbase + sy * g_gal_dec_w;
                 u32 *drow = &fb[(y0 + r) * UI_W + x0];
                 for (c = 0; c < dw; c++) {
                     u32 vv = srow[c * g_gal_dec_w / dw];
@@ -13700,6 +15462,15 @@ static void draw_gallery(void)
                                  (g6 << 2) | (g6 >> 4),
                                  (b5 << 3) | (b5 >> 2));
                 }
+            }
+            /* GIF-S2: paused animation gets a label pill
+               at the top of the picture area */
+            if (g_gal_anim.idx == s && g_gal_anim.paused) {
+                fill_round_rect_cov(UI_W / 2 - 110, 316,
+                                    220, 64, 32,
+                                    PX(24, 30, 54), 200);
+                draw_text_c(UI_W / 2, 330, 2, COL_WHITE,
+                            "已暂停");
             }
         } else {
             draw_text_c(UI_W / 2, 900, 2, PX(248, 113, 113),
@@ -13779,10 +15550,78 @@ static void gal_hit(int tx, int ty)
         gal_marker();
         return;
     }
+    if (tx >= UI_W / 3 && tx <= 2 * UI_W / 3 &&
+        g_gal_i >= GAL_N &&
+        g_gal_anim.idx == g_gal_i - GAL_N &&
+        !g_gal_anim.done) {
+        /* GIF-S2: a tap on the picture centre toggles
+           pause; resuming re-arms the current frame's
+           full delay (no catch-up jump) */
+        g_gal_anim.paused = !g_gal_anim.paused;
+        if (!g_gal_anim.paused) {
+            u64 freq = rd_cntfrq();
+            if (!freq)
+                freq = 62500000;
+            g_gal_anim.due = rd_cntpct() +
+                (u64)g_gal_anim.delay[g_gal_anim.cur] *
+                    freq / 1000;
+        }
+        u_puts("UI GAL anim pause=");
+        u_dec((u64)g_gal_anim.paused);
+        u_putc('\n');
+        draw_gallery();
+        present();
+        return;
+    }
     if (tx < UI_W / 3)
         gal_nav(-1);
     else if (tx > 2 * UI_W / 3)
         gal_nav(1);
+}
+
+/* GIF-S2: advance the gallery animation whose current
+   frame's delay has elapsed. Called from the main loop
+   only while the gallery is the open app - leaving the
+   app pauses playback, exactly like the browser's
+   web_anim_tick. One frame per pass at most (the
+   deadline is re-armed from now), so a long absence
+   never causes a catch-up burst. A finite NETSCAPE
+   count ends holding the last frame. While frames keep
+   advancing the idle clock is refreshed - watching an
+   animation holds the screen awake, like video. */
+static void gal_anim_tick(void)
+{
+    u64 now = rd_cntpct(), freq = rd_cntfrq();
+    if (!freq)
+        freq = 62500000;
+    if (g_gal_anim.idx < 0 || g_gal_anim.paused ||
+        g_gal_anim.done)
+        return;
+    if (g_gal_i < GAL_N || g_gal_i - GAL_N != g_gal_anim.idx)
+        return;
+    if (now < g_gal_anim.due)
+        return;
+    g_gal_anim.cur++;
+    if (g_gal_anim.cur >= g_gal_anim.nframes) {
+        int allowed; /* total plays; -1 = forever */
+        g_gal_anim.cur = 0;
+        g_gal_anim.loops++;
+        allowed = g_gal_anim.loop == 0 ? -1 :
+                  g_gal_anim.loop < 0 ? 1 :
+                                        g_gal_anim.loop + 1;
+        if (allowed > 0 && g_gal_anim.loops >= allowed) {
+            g_gal_anim.cur = g_gal_anim.nframes - 1;
+            g_gal_anim.done = 1;
+        }
+    }
+    g_gal_anim.due = now +
+        (u64)g_gal_anim.delay[g_gal_anim.cur] * freq / 1000;
+    g_last_activity = now;
+    u_puts("UI GAL anim frame=");
+    u_dec((u64)g_gal_anim.cur);
+    u_putc('\n');
+    draw_gallery();
+    present();
 }
 
 /* ==================================================================
@@ -18355,6 +20194,9 @@ struct web_line {
                         that image decoded, this line renders
                         as the picture (height = its dh) and
                         the pool text stays as the fallback */
+    int canv;        /* CANVAS-S1: web_canvases index or
+                        -1; the line renders that RGBA
+                        surface (height = its display dh) */
     int nseg;
     int seg_link[WEB_MAXSEG]; /* link index per segment, -1 = text */
     int seg_boff[WEB_MAXSEG]; /* byte offset in the line */
@@ -18439,7 +20281,88 @@ static char g_web_addr[WEB_URL_MAX]; /* address-bar text (last
                                         attempted URL) */
 static char g_web_hist[WEB_HIST_MAX][WEB_URL_MAX];
 static int g_web_hist_n, g_web_hist_i;
-static int g_web_state; /* 0 start, 1 loaded, 2 error, 3 loading */
+/* HIST-S1: the persistent visit history and the bookmark
+   list - the session stack above only lives for this
+   boot's back/forward; these two tables are the record
+   that survives it. Both are newest-first, live in RAM
+   and are written through to the KV store (keys
+   "webhist" / "webbmk") on every change, restored by
+   store_load_all; without a disk they still work for the
+   session. History: every document load that lands on
+   HTTP 200 is recorded once with its final (post-
+   redirect) URL, title and unix time - redirect hops and
+   failed loads never appear; a revisit of the URL that
+   is already the newest entry just refreshes it.
+   Capacity 40 entries AND a serialized-size budget (the
+   KV payload cap is 8192): whichever binds first evicts
+   the oldest. Bookmarks: capacity 20, an add past the
+   cap (or past the size budget) is refused with a marker,
+   never a silent drop. */
+#define WEB_PHIST_MAX 40
+#define WEB_BMK_MAX 20
+#define WEB_HTITLE_MAX 96
+/* the KV payload cap, mirrored here because the store
+   section that defines KV_MAX_PAYLOAD sits below the
+   browser section; the two must stay equal */
+#define WEB_KV_BUDGET 8192
+struct web_hent {
+    u64 when;
+    char url[WEB_URL_MAX];
+    char title[WEB_HTITLE_MAX];
+};
+static struct web_hent g_web_phist[WEB_PHIST_MAX];
+static int g_web_phist_n;
+struct web_bent {
+    char url[WEB_URL_MAX];
+    char title[WEB_HTITLE_MAX];
+};
+static struct web_bent g_web_bmk[WEB_BMK_MAX];
+static int g_web_bmk_n;
+/* the list views (0 = off, 1 = history, 2 = bookmarks)
+   and the toolbar menu overlay; the views replace the
+   page area under the same toolbar */
+static int g_web_view;
+static int g_web_menu;
+static int g_web_list_off; /* list view scroll, px */
+/* TAB-S1: browser tabs. The engine stays single-page:
+   the live globals (history stack, url, addr, title,
+   err, scroll) always describe the CURRENT tab, and a
+   tab slot is a snapshot of exactly those globals -
+   taken when the tab is left, restored when it is
+   entered. A tab's live page (DOM / JS runtime) is
+   NOT kept: entering a tab reloads its URL, which the
+   CONN-S1 pool and TLS-S6 session resumption keep
+   cheap, and script state therefore cannot leak from
+   one tab into another. Cap 6 tabs: the header strip
+   fits six chips beside the back button, and a
+   snapshot (session history stack included) stays
+   small. Tabs are session state only - they are not
+   persisted; the durable record is HIST-S1's history
+   and bookmarks. Closing the last tab resets it to a
+   fresh start tab (the strip always shows one tab). */
+#define WEB_TAB_MAX 6
+struct web_tab {
+    char hist[WEB_HIST_MAX][WEB_URL_MAX];
+    int hist_n, hist_i;
+    char url[WEB_URL_MAX];
+    char addr[WEB_URL_MAX];
+    char title[256];
+    char err[160];
+    int state; /* 0 start, 1 loaded, 2 error */
+    int scroll;
+    u32 sess_id; /* STORAGE-S1: sessionStorage identity;
+                    moves with the tab on close-shift,
+                    a fresh tab gets a fresh id */
+};
+static struct web_tab g_web_tabs[WEB_TAB_MAX];
+static int g_web_tab_n = 1;
+static int g_web_tab_cur;
+static u32 g_ws_sess_seq;
+static void ws_session_drop(u32 sess);
+static void web_hist_save(void);
+static void web_bmk_save(void);
+static int g_web_state; /* 0 start, 1 loaded, 2 error, 3 loading,
+                           4 notice (DL-S1 download outcome) */
 static char g_web_err[160];
 static int g_web_scroll;
 static int g_web_miss;
@@ -18523,6 +20446,50 @@ struct web_anim {
     u64 due;     /* cntpct when the current frame ends */
 };
 static struct web_anim web_anims[WEB_MAXIMG];
+
+/* CANVAS-S1: <canvas> surfaces. Each canvas element owns
+   one straight-alpha RGBA8888 bitmap in a shared pool
+   (1M pixels = 4 MiB BSS, the image pool's budget twin);
+   the registry is keyed by DOM node so the bitmap and
+   everything drawn on it survive a DOM relayout reparse
+   (the parser rebinds the same slot) and ordinary
+   scrolling (the line renderer re-composites from the
+   surface every frame). Caps, stated: at most 8 canvas
+   elements per page, each dimension at most 1024, and
+   the shared pool bounds the total - a canvas past any
+   cap keeps its layout line but has no surface (off<0)
+   and drawing on it is a no-op. dw/dh are the display
+   size the layout line uses (CSS size, else bitmap
+   size, capped to the text column). */
+#define WEB_MAXCANVAS 8
+#define WEB_CANVAS_POOL_PX (1024 * 1024)
+#define WEB_CANVAS_DIM_MAX 1024
+static u32 web_canvas_pool[WEB_CANVAS_POOL_PX];
+static int g_web_canvas_pool_used;
+struct web_canvas {
+    int node;      /* dom_nodes index of the <canvas> */
+    int w, h;      /* bitmap size */
+    int dw, dh;    /* display size */
+    int off;       /* pool offset in pixels, -1 = none */
+    int cap;       /* pool pixels reserved at off */
+};
+static struct web_canvas web_canvases[WEB_MAXCANVAS];
+/* CANVAS-S2: clip mask owner (mask buffer itself is
+   declared with the rasterizer below) */
+static int g_web_clip_node = -1;
+static int g_web_clip_ver = 0;
+static int g_web_clip_w = 0, g_web_clip_h = 0;
+static int g_web_ncanvas;
+static int g_web_canvas_dirty; /* a draw op landed since
+                                  the last present */
+static void web_canvas_reset_page(void)
+{
+    g_web_ncanvas = 0;
+    g_web_canvas_pool_used = 0;
+    g_web_canvas_dirty = 0;
+    g_web_clip_node = -1; /* CANVAS-S2 */
+    g_web_clip_ver = 0;
+}
 
 /* SAVEIMG-S1: the original bytes of each decoded picture,
    retained next to the pixel pool so "save image" can
@@ -18703,6 +20670,15 @@ extern int js_net_peek(struct js_net_desc *d);
 extern void js_net_deliver(int id, int status,
                            const char *body, int blen,
                            const char *hdrs, int hlen);
+/* FETCH-S2: the streaming bridge - head, decoded body
+   chunks as they arrive, stream end, upload progress */
+extern void js_net_head(int id, int status,
+                        const char *hdrs, int hlen,
+                        int total);
+extern void js_net_chunk(int id, const char *data,
+                         int len);
+extern void js_net_end(int id, int status);
+extern void js_net_upload(int id, int loaded, int total);
 /* WS-S1: the WebSocket bridge - jsrun.c owns the socket
    records, ui.c's WS engine (below the JSF engine) takes
    connect / send / close requests and reports events
@@ -20333,12 +22309,13 @@ static int web_build_req(const char *url, char *req, int cap)
             req[n++] = '\n';
         }
     }
-    /* HTTP11-S1: Connection: close - no keep-alive
-       reuse is implemented, so the request says so
-       (the framing layer still ends the wait early
-       when a peer ignores it and holds the line) */
+    /* CONN-S1: requests ask for keep-alive - a cleanly
+       framed response may park its connection in the
+       page pool for the next same-host request (the
+       HTTP11-S1 framing layer still ends the wait
+       early when a peer holds the line) */
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
-             "Connection: close\r\n\r\n"; *s; s++)
+             "Connection: keep-alive\r\n\r\n"; *s; s++)
         req[n++] = *s;
     req[n] = 0;
     return n;
@@ -20395,7 +22372,122 @@ static int web_build_req2(const char *url, const char *body,
             req[n++] = tmp[--tl];
     }
     for (s = "\r\nUser-Agent: AlexPhoneOS/0.1\r\n"
-             "Connection: close\r\n\r\n"; *s;
+             "Connection: keep-alive\r\n\r\n"; *s;
+         s++)
+        req[n++] = *s;
+    if (n + blen > cap - 1)
+        return -1;
+    {
+        int k;
+        for (k = 0; k < blen; k++)
+            req[n++] = body[k];
+    }
+    req[n] = 0;
+    return n;
+}
+
+/* DNS-S2: origin-form twins of web_build_req /
+   web_build_req2 for direct connections - same Host,
+   cookie and tail headers, but the request target is
+   the URL's path: a direct origin server has no use
+   for the absolute form the proxy requires. */
+static const char *web_url_path(const char *url)
+{
+    const char *s = url;
+    while (*s && *s != ':')
+        s++;
+    if (s[0] == ':' && s[1] == '/' && s[2] == '/')
+        s += 3;
+    while (*s && *s != '/')
+        s++;
+    return *s ? s : "/";
+}
+
+static int web_build_req_o(const char *url, char *req,
+                           int cap)
+{
+    char host[320];
+    int n = 0;
+    const char *s;
+    web_url_host(url, host, sizeof(host));
+    for (s = "GET "; *s; s++)
+        req[n++] = *s;
+    for (s = web_url_path(url); *s && n < cap - 400; s++)
+        req[n++] = *s;
+    for (s = " HTTP/1.1\r\nHost: "; *s; s++)
+        req[n++] = *s;
+    for (s = host; *s && n < cap - 40; s++)
+        req[n++] = *s;
+    for (s = "\r\n"; *s; s++)
+        req[n++] = *s;
+    {
+        static char ckh[1024];
+        int cl = cookie_header(url, ckh, (int)sizeof(ckh));
+        if (cl > 0 && n + cl + 12 < cap) {
+            int k;
+            for (s = "Cookie: "; *s; s++)
+                req[n++] = *s;
+            for (k = 0; k < cl; k++)
+                req[n++] = ckh[k];
+            req[n++] = '\r';
+            req[n++] = '\n';
+        }
+    }
+    for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
+             "Connection: keep-alive\r\n\r\n"; *s; s++)
+        req[n++] = *s;
+    req[n] = 0;
+    return n;
+}
+
+static int web_build_req2_o(const char *url,
+                            const char *body, int blen,
+                            char *req, int cap)
+{
+    char host[320];
+    int n = 0;
+    const char *s;
+    web_url_host(url, host, sizeof(host));
+    for (s = "POST "; *s; s++)
+        req[n++] = *s;
+    for (s = web_url_path(url); *s && n < cap - 500; s++)
+        req[n++] = *s;
+    for (s = " HTTP/1.1\r\nHost: "; *s; s++)
+        req[n++] = *s;
+    for (s = host; *s && n < cap - 40; s++)
+        req[n++] = *s;
+    for (s = "\r\n"; *s; s++)
+        req[n++] = *s;
+    {
+        static char ckh[1024];
+        int cl = cookie_header(url, ckh, (int)sizeof(ckh));
+        if (cl > 0 && n + cl + 12 < cap - 200) {
+            int k;
+            for (s = "Cookie: "; *s; s++)
+                req[n++] = *s;
+            for (k = 0; k < cl; k++)
+                req[n++] = ckh[k];
+            req[n++] = '\r';
+            req[n++] = '\n';
+        }
+    }
+    for (s = "Content-Type: application/x-www-form-"
+             "urlencoded\r\nContent-Length: "; *s; s++)
+        req[n++] = *s;
+    {
+        char tmp[8];
+        int tl = 0, v = blen;
+        if (v == 0)
+            tmp[tl++] = '0';
+        while (v) {
+            tmp[tl++] = (char)('0' + v % 10);
+            v /= 10;
+        }
+        while (tl > 0)
+            req[n++] = tmp[--tl];
+    }
+    for (s = "\r\nUser-Agent: AlexPhoneOS/0.1\r\n"
+             "Connection: keep-alive\r\n\r\n"; *s;
          s++)
         req[n++] = *s;
     if (n + blen > cap - 1)
@@ -20437,12 +22529,12 @@ static int hdr_block_has_ct(const char *hdrs)
    explicit Content-Type they are web_build_req2's -
    the legacy script traffic is byte-identical.
    Returns -1 when the request cannot fit whole. */
-static int web_build_req3(const char *url,
-                          const char *method, int post,
-                          const char *hdrs,
-                          const char *ctype,
-                          const char *body, int blen,
-                          char *req, int cap)
+static int web_build_req3_v(const char *url,
+                            const char *method, int post,
+                            const char *hdrs,
+                            const char *ctype,
+                            const char *body, int blen,
+                            char *req, int cap, int origin)
 {
     char host[320];
     int n = 0;
@@ -20451,7 +22543,12 @@ static int web_build_req3(const char *url,
     for (s = method; *s; s++)
         req[n++] = *s;
     req[n++] = ' ';
-    for (s = url; *s && n < cap - 500; s++)
+    /* DNS-S3: on a direct connection the target is the
+       origin form (the URL's path), exactly as in
+       web_build_req_o; the proxy form keeps the
+       absolute URL */
+    for (s = origin ? web_url_path(url) : url;
+         *s && n < cap - 500; s++)
         req[n++] = *s;
     for (s = " HTTP/1.1\r\nHost: "; *s; s++)
         req[n++] = *s;
@@ -20514,7 +22611,7 @@ static int web_build_req3(const char *url,
             req[n++] = *s;
     }
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
-             "Connection: close\r\n\r\n"; *s;
+             "Connection: keep-alive\r\n\r\n"; *s;
          s++)
         req[n++] = *s;
     if (post) {
@@ -20528,13 +22625,42 @@ static int web_build_req3(const char *url,
     return n;
 }
 
+/* the proxy-form builder (every pre-DNS-S3 caller) */
+static int web_build_req3(const char *url,
+                          const char *method, int post,
+                          const char *hdrs,
+                          const char *ctype,
+                          const char *body, int blen,
+                          char *req, int cap)
+{
+    return web_build_req3_v(url, method, post, hdrs,
+                            ctype, body, blen, req, cap,
+                            0);
+}
+
+/* DNS-S3: the origin-form twin for JSF's direct
+   route - identical headers and body, path target */
+static int web_build_req3_o(const char *url,
+                            const char *method, int post,
+                            const char *hdrs,
+                            const char *ctype,
+                            const char *body, int blen,
+                            char *req, int cap)
+{
+    return web_build_req3_v(url, method, post, hdrs,
+                            ctype, body, blen, req, cap,
+                            1);
+}
+
 /* ================= HTTP11-S1: HTTP/1.1 framing =====
    The browser's request builders now speak HTTP/1.1
-   (with an explicit Connection: close - this stack
-   opens a fresh connection per fetch and implements no
-   keep-alive reuse, so it says so). Two consequences
-   are handled here, in the one place every browser
-   response path shares:
+   (HTTP11-S1 sent an explicit Connection: close - the
+   stack then opened a fresh connection per fetch;
+   CONN-S1 supersedes that: requests now ask for
+   keep-alive and cleanly framed connections join the
+   page pool, see the CONN-S1 section below). Two
+   consequences are handled here, in the one place
+   every browser response path shares:
 
    - chunked transfer coding is real now: servers may
      answer a 1.1 request with Transfer-Encoding:
@@ -20784,6 +22910,139 @@ static int web_framing_done(const u8 *b, int len)
     return 0;
 }
 
+/* CONN-S1: the exact byte count a complete response
+   occupies (head + framed body), or -1 when the
+   response in b[0, len) is not (yet) a whole framed
+   message: head incomplete, close-delimited body, or
+   a chunk stream that has not terminated inside len.
+   A parked connection is only sound when the receive
+   buffer holds exactly this many bytes - one byte
+   more would be misread as the next response's head. */
+static int web_chunks_end(const u8 *b, int p, int len)
+{
+    for (;;) {
+        int sz = 0, digits = 0, v, ls = p;
+        while (p < len && (v = web_hexv(b[p])) >= 0) {
+            sz = sz * 16 + v;
+            p++;
+            digits++;
+            if (sz > (1 << 28))
+                return -1;
+        }
+        if (!digits || p >= len)
+            return -1;
+        while (p < len && b[p] != '\n')
+            p++;
+        if (p >= len || p - ls > 1024)
+            return -1;
+        p++; /* past LF */
+        if (sz == 0) {
+            for (;;) {
+                int e = p;
+                while (e + 1 < len &&
+                       !(b[e] == '\r' && b[e + 1] == '\n'))
+                    e++;
+                if (e + 1 >= len)
+                    return -1;
+                if (e == p)
+                    return e + 2; /* past the blank line */
+                p = e + 2;
+            }
+        }
+        if (p + sz > len)
+            return -1;
+        p += sz;
+        if (p + 1 < len && b[p] == '\r' && b[p + 1] == '\n')
+            p += 2;
+        else if (p < len && b[p] == '\n')
+            p++;
+        else
+            return -1;
+    }
+}
+
+static int web_framed_total(const u8 *b, int len)
+{
+    int hoff = web_head_end(b, len), status = 0, i = 0;
+    if (hoff < 0)
+        return -1;
+    while (i < hoff && b[i] != ' ')
+        i++;
+    i++;
+    while (i < hoff && b[i] >= '0' && b[i] <= '9') {
+        status = status * 10 + (b[i] - '0');
+        i++;
+    }
+    if ((status >= 100 && status < 200) || status == 204 ||
+        status == 304)
+        return hoff;
+    if (web_resp_chunked(b, hoff))
+        return web_chunks_end(b, hoff, len);
+    {
+        int cl = web_resp_cl(b, hoff);
+        if (cl >= 0 && len - hoff >= cl)
+            return hoff + cl;
+    }
+    return -1;
+}
+
+/* 1 when a Connection header line in the head names
+   the close token (the peer will not serve another
+   request on this connection) */
+static int web_head_says_close(const u8 *b, int hoff)
+{
+    int p = 0;
+    while (p + 1 < hoff &&
+           !(b[p] == '\r' && b[p + 1] == '\n'))
+        p++;
+    p += 2;
+    while (p < hoff) {
+        int ls = p;
+        while (p + 1 < hoff &&
+               !(b[p] == '\r' && b[p + 1] == '\n'))
+            p++;
+        if (p == ls)
+            break;
+        if (p - ls > 11 &&
+            web_ci_word(b + ls, "connection:", 11)) {
+            int j;
+            for (j = ls + 11; j + 4 < p; j++) {
+                int k, ok = 1;
+                if (j > ls + 11 &&
+                    !(b[j - 1] == ' ' || b[j - 1] == ',' ||
+                      b[j - 1] == '\t'))
+                    continue;
+                for (k = 0; k < 5; k++)
+                    if (web_lower(b[j + k]) !=
+                        (u8)"close"[k])
+                        ok = 0;
+                if (ok &&
+                    (j + 5 >= p || b[j + 5] == ' ' ||
+                     b[j + 5] == ',' || b[j + 5] == ';' ||
+                     b[j + 5] == '\t'))
+                    return 1;
+            }
+        }
+        p += 2;
+    }
+    return 0;
+}
+
+/* CONN-S1 park eligibility of a raw response: exactly
+   one whole framed message (no trailing bytes) and
+   the peer did not declare the connection closing.
+   Transport liveness is the caller's own check (FIN /
+   RST / TLS close state), since it differs per path. */
+static int web_may_pool(const u8 *b, int len)
+{
+    int hoff = web_head_end(b, len);
+    if (hoff < 0)
+        return 0;
+    if (web_framed_total(b, len) != len)
+        return 0;
+    return !web_head_says_close(b, hoff);
+}
+
 /* the serial http wait: FIN/RST, or the framed body is
    whole (HTTP11-S1) - whichever comes first */
 static int pred_web_resp(void)
@@ -20794,40 +23053,660 @@ static int pred_web_resp(void)
                             TC[g_tcp_cur].rx_len);
 }
 
-/* one HTTP round trip through the web proxy: the request
-   target is the absolute URL (proxy form). Returns the HTTP
-   status (Location, when any, in loc), or -1 on transport
-   failure. Body lands in g_http_body/g_http_len, exactly as
-   http_get_at leaves it. */
-static int web_http_once(const char *url, char *loc, int loccap)
+/* ================= CONN-S1: connection reuse ========
+   HTTP11-S1 left reuse explicitly unevaluated: every
+   fetch opened a fresh connection and said so. This
+   step builds the page-scoped pool the framing layer
+   now makes sound:
+
+   - Scope: one page load - the document fetch, the
+     subresource batches (stylesheets, images, scripts)
+     and the page's script fetch/XHR traffic. The pool
+     is cleared when the page unloads / navigates
+     (js_host_net_reset, via js_end_page in web_load_m).
+   - Key: (origin host name, port, TLS or not). Plain
+     connections live in TC slots (a small record per
+     slot, below); TLS sessions park inside the TLS-S4
+     engine's slots (tls_pslot.parked) and, for the
+     serial walk, in tls_serial - see those sections.
+     Capacity is TCP_NCONN connections in total: parked
+     connections occupy TC slots, one per slot, shared
+     between http and https. When an engine needs a
+     slot and every slot is parked or busy, the
+     least-recently-parked connection is evicted
+     (cpool_evict_any, with the TLS engine below).
+   - A connection may park only when its response was
+     exactly one whole framed message (web_may_pool),
+     the peer did not declare Connection: close, and
+     the transport is still open. Anything else closes
+     exactly as before.
+   - Stale-park healing (the browser rule): a claimed
+     connection that turns out to be already closed
+     (write failure, or EOF/RST before the first
+     response byte) is dropped and the request retried
+     once on a fresh connection - GET only. A POST is
+     never resent: it fails exactly as it would have
+     failed before this step.
+   - Priority: a pooled connection is claimed before
+     any new handshake; only a pool miss reaches the
+     CONNECT + TLS handshake (where TLS-S6 ticket
+     resumption then applies as before).
+   - CONN_S1_NO_POOL builds the A/B baseline: requests
+     still ask for keep-alive, but nothing parks or is
+     claimed, so connection counts are the pre-CONN-S1
+     ones. */
+
+static int cpool_on(void)
+{
+#ifdef CONN_S1_NO_POOL
+    return 0;
+#else
+    return 1;
+#endif
+}
+
+static void cpool_marker(const char *what,
+                         const char *name, int port)
+{
+    u_puts("UI WEB pool ");
+    u_puts(what);
+    u_putc(' ');
+    u_puts(name);
+    u_putc(':');
+    u_dec((u64)port);
+    u_putc('\n');
+}
+
+/* the pool key of a URL: origin name + port (scheme
+   defaults 80 / 443). IPV6-S2: a bracketed IPv6
+   authority keys by its bracketed text ("[2001:db8::1]"
+   - the brackets are part of the key, so a literal can
+   never collide with a DNS name) and the port follows
+   the closing bracket. */
+static void cpool_url_key(const char *url, char *name,
+                          int cap, int *port_out)
+{
+    char host[320];
+    int k = 0, p;
+    web_url_host(url, host, (int)sizeof(host));
+    p = web_starts_ci(url, "https://") ? 443 : 80;
+    if (host[0] == '[') {
+        while (host[k] && host[k] != ']' && k < cap - 1) {
+            name[k] = host[k];
+            k++;
+        }
+        if (host[k] == ']' && k < cap - 1)
+            name[k++] = ']';
+        name[k] = 0;
+    } else {
+        while (host[k] && host[k] != ':' && k < cap - 1) {
+            name[k] = host[k];
+            k++;
+        }
+        name[k] = 0;
+    }
+    if (host[k] == ':') {
+        int v = 0;
+        k++;
+        while (host[k] >= '0' && host[k] <= '9') {
+            v = v * 10 + (host[k] - '0');
+            k++;
+        }
+        if (v > 0)
+            p = v;
+    }
+    *port_out = p;
+}
+
+struct cpool_ent {
+    int used;
+    char host[256];
+    int port;
+    int gen; /* g_tcp_gen of the slot at park time */
+    u64 at;  /* park time (cntpct), for LRU eviction */
+    int via; /* DNS-S2: 0 = the connection runs to the
+                web proxy (absolute-form requests only),
+                1 = direct to the origin over IPv4
+                (origin-form only). The two are never
+                interchangeable, so claims must match
+                the route. IPV6-S2 adds 2 = direct to
+                the origin over IPv6: the pool is
+                family-split - a v6 park is claimed
+                only by a v6 attempt, never across
+                families. */
+};
+static struct cpool_ent g_cpool[TCP_NCONN];
+
+static void cpool_plain_close(int s)
+{
+    tcp_xclose(&TC[s]);
+    g_cpool[s].used = 0;
+}
+
+static void cpool_plain_park(int s, const char *name,
+                             int port, int via)
+{
+    struct cpool_ent *e = &g_cpool[s];
+    web_scopy(e->host, name, (int)sizeof(e->host));
+    e->port = port;
+    e->gen = g_tcp_gen[s];
+    e->at = rd_cntpct();
+    e->via = via;
+    e->used = 1;
+    cpool_marker("park http", name, port);
+}
+
+/* park slot s's connection under (name, port) when the
+   raw response in resp[0, len) is poolable, else close
+   the connection - the one decision every plain-http
+   completion path shares */
+static void cpool_plain_park_or_close(int s,
+                                      const u8 *resp,
+                                      int len,
+                                      const char *name,
+                                      int port, int via)
+{
+    if (cpool_on() && TC[s].state == 2 && !TC[s].fin &&
+        !TC[s].rst && web_may_pool(resp, len))
+        cpool_plain_park(s, name, port, via);
+    else
+        tcp_xclose(&TC[s]);
+}
+
+/* find a live parked plain connection for (name,
+   port), or -1. Records whose slot generation moved
+   on are forgotten without touching the transport
+   (someone else owns the slot now); records whose
+   transport died under a still-current generation are
+   reaped (closed for real) on the way past. A found
+   record is CONSUMED (cleared before the return): the
+   claimant owns the connection from here, and a
+   second claimant in the same launch pass must not
+   be handed the same connection - if the owner parks
+   it again on completion, park re-creates the record. */
+static int cpool_plain_find(const char *name, int port,
+                            int via)
+{
+    int s, found = -1;
+    if (!cpool_on())
+        return -1;
+    for (s = 0; s < TCP_NCONN; s++) {
+        struct cpool_ent *e = &g_cpool[s];
+        if (!e->used)
+            continue;
+        if (e->gen != g_tcp_gen[s]) {
+            e->used = 0;
+            continue;
+        }
+        if (TC[s].state != 2 || TC[s].rst || TC[s].fin) {
+            if (TC[s].state != 0)
+                tcp_xclose(&TC[s]);
+            e->used = 0;
+            continue;
+        }
+        if (found < 0 && e->port == port &&
+            e->via == via && s_eq(e->host, name))
+            found = s;
+    }
+    if (found >= 0)
+        g_cpool[found].used = 0; /* consumed by the
+                                    claimant */
+    return found;
+}
+
+/* defined with the TLS engine below: free whatever
+   park occupies TC slot s (any kind), free the LRU
+   park overall, and clear the whole pool */
+static void cpool_evict_slot(int s);
+static void cpool_evict_any(void);
+static void cpool_clear_all(void);
+
+/* one HTTP round trip on one route (DNS-S2): via=0 is
+   the NET-S3 web-proxy route (absolute-form request to
+   NET_WEB_IP:NET_WEB_PORT), via=1 is a direct connection
+   to dip:port with an origin-form request. Returns the
+   HTTP status (Location, when any, in loc), or -1 on
+   transport failure. Body lands in g_http_body/
+   g_http_len, exactly as http_get_at leaves it.
+   *sent_out (when given) reports whether the request
+   bytes were successfully handed to the transport -
+   the caller's no-replay rule for POSTs keys on it. */
+static int web_http_once_route(const char *url, char *loc,
+                               int loccap, int via, u32 dip,
+                               int *sent_out)
 {
     static char req[2048];
     int n;
     loc[0] = 0;
     web_scopy(g_ck_ctx_url, url, WEB_URL_MAX);
     if (g_fetch_method == 1) {
-        n = web_build_req2(url, g_fetch_body,
-                           g_fetch_body_len, req,
-                           (int)sizeof(req));
+        n = via ? web_build_req2_o(url, g_fetch_body,
+                                   g_fetch_body_len, req,
+                                   (int)sizeof(req))
+                : web_build_req2(url, g_fetch_body,
+                                 g_fetch_body_len, req,
+                                 (int)sizeof(req));
         if (n < 0)
             return -1;
     } else {
-        n = web_build_req(url, req, (int)sizeof(req));
+        n = via ? web_build_req_o(url, req,
+                                  (int)sizeof(req))
+                : web_build_req(url, req,
+                                (int)sizeof(req));
     }
-    TC[g_tcp_cur].rx = net_httpbuf;
-    TC[g_tcp_cur].rx_cap = NET_HTTP_CAP;
-    TC[g_tcp_cur].rx_len = 0;
-    if (tcp_connect(NET_WEB_IP, (u16)NET_WEB_PORT) != 0)
-        return -1;
-    if (tcp_send_data((const u8 *)req, n) != 0) {
-        tcp_close();
-        return -1;
+    /* CONN-S1: claim this origin's parked connection
+       when one is pooled (DNS-S2: only a park of the
+       same route - a proxy connection cannot take an
+       origin-form request, nor the reverse); the
+       fresh-connect path is unchanged, and a stale
+       claim heals into it once (GET only - see the
+       pool section comment) */
+    {
+        char name[256];
+        int port, slot, reused = 0, save = g_tcp_cur;
+        cpool_url_key(url, name, (int)sizeof(name),
+                      &port);
+        slot = cpool_plain_find(name, port, via);
+        for (;;) {
+            int rc;
+            if (slot >= 0) {
+                g_tcp_cur = slot;
+                TC[slot].rx = net_httpbuf;
+                TC[slot].rx_cap = NET_HTTP_CAP;
+                TC[slot].rx_len = 0;
+                reused = 1;
+                cpool_marker("hit http", name, port);
+            } else {
+                /* fresh: another origin's park on our
+                   own slot is closed properly before
+                   the connect reuses the slot */
+                cpool_evict_slot(g_tcp_cur);
+                TC[g_tcp_cur].rx = net_httpbuf;
+                TC[g_tcp_cur].rx_cap = NET_HTTP_CAP;
+                TC[g_tcp_cur].rx_len = 0;
+                if (tcp_connect(via ? dip : NET_WEB_IP,
+                                via ? (u16)port
+                                    : (u16)NET_WEB_PORT)
+                        != 0) {
+                    g_tcp_cur = save;
+                    return -1;
+                }
+            }
+            rc = tcp_send_data((const u8 *)req, n);
+            if (rc == 0 && sent_out)
+                *sent_out = 1;
+            if (rc == 0)
+                net_until(pred_web_resp, 30000);
+                /* HTTP11-S1: the framed body ends the
+                   wait; FIN still ends a close-delimited
+                   one, the deadline caps both */
+            if (reused && g_fetch_method == 0 &&
+                (rc != 0 ||
+                 (TC[g_tcp_cur].rx_len == 0 &&
+                  (TC[g_tcp_cur].fin ||
+                   TC[g_tcp_cur].rst)))) {
+                /* the parked connection was already
+                   gone: close it out, retry fresh once */
+                cpool_marker("heal http", name, port);
+                tcp_close();
+                if (g_cpool[g_tcp_cur].used &&
+                    g_cpool[g_tcp_cur].gen ==
+                        g_tcp_gen[g_tcp_cur])
+                    g_cpool[g_tcp_cur].used = 0;
+                g_tcp_cur = save;
+                slot = -1;
+                reused = 0;
+                continue;
+            }
+            if (rc != 0) {
+                tcp_close();
+                g_tcp_cur = save;
+                return -1;
+            }
+            {
+                int st, s2 = g_tcp_cur;
+                if (reused)
+                    g_cpool[s2].used = 0; /* the park
+                        decision below re-sets it when
+                        the connection parks again */
+                if (cpool_on() && !TC[s2].fin &&
+                    !TC[s2].rst &&
+                    web_may_pool(net_httpbuf,
+                                 TC[s2].rx_len))
+                    cpool_plain_park(s2, name, port, via);
+                else
+                    tcp_close();
+                st = web_split_response(TC[s2].rx_len,
+                                        loc, loccap);
+                g_tcp_cur = save;
+                return st;
+            }
+        }
     }
-    net_until(pred_web_resp, 30000); /* HTTP11-S1: the
-        framed body ends the wait; FIN still ends a
-        close-delimited one, the deadline caps both */
-    tcp_close();
-    return web_split_response(TC[g_tcp_cur].rx_len, loc, loccap);
+}
+
+/* DNS-S2: is this host text a dotted-quad literal?
+   Literals never go to the resolver - and they keep
+   the proxy route they have always used (see the
+   resolver section comment for the reasoning). */
+static int web_host_is_ip4(const char *h)
+{
+    int ndot = 0, ndig = 0;
+    if (!*h)
+        return 0;
+    for (; *h; h++) {
+        if (*h >= '0' && *h <= '9')
+            ndig++;
+        else if (*h == '.') {
+            if (!ndig)
+                return 0;
+            ndot++;
+            ndig = 0;
+        } else
+            return 0;
+    }
+    return ndot == 3 && ndig > 0;
+}
+
+/* DNS-S2: the fallback is always audible - taking the
+   proxy route for a named host, for whatever reason,
+   leaves this marker in the serial log. */
+static void dns_fallback_marker(const char *name)
+{
+    u_puts("UI DNS fallback host=");
+    u_puts(name);
+    u_puts(" via=proxy\n");
+}
+
+/* DNS-S3: one engine attempt's route decision - the
+   serial walk's DNS-S2 rule restated for the parallel
+   engines (the TLS fetch engine, the plain image
+   engine and JSF, whose launches the resolver never
+   reached in DNS-S2). Returns 1 with *dip set when a
+   named host resolves: the attempt connects direct.
+   Returns 0 when the attempt takes the proxy route -
+   literal-IP hosts (which never resolve) and resolve
+   misses alike; the caller tells the two apart with
+   web_host_is_ip4 and prints the fallback marker at
+   the moment it commits to the proxy route, so a
+   resolve miss and a direct-connect failure each
+   leave exactly one marker, never a silent reroute.
+   In-flight merging needs no extra machinery: every
+   engine launches its jobs from a serialized scan
+   (tls_par_run's launch loop, web_par_fetch's launch
+   loop, jsf_pump's launch pass) and the resolver is
+   synchronous, so the first same-host leg of a batch
+   pays the one query and every sibling launched after
+   it reads the cache (UI DNS hit; in a dead
+   environment the first leg negative-caches and the
+   siblings neghit) - one query per host per batch,
+   never one per leg. The price is the serial walk's
+   price too: a launch can block on the resolver for
+   one query's duration while siblings wait their
+   turn; their per-attempt deadlines are sized for
+   far worse. */
+static int dns_engine_route(const char *name, u32 *dip)
+{
+    if (web_host_is_ip4(name))
+        return 0;
+    return dns_resolve(name, dip) == 0;
+}
+
+/* IPV6-S2: the engines' route decision, one family
+   wider - the serial walk's A-first rule (IPV6-S1)
+   restated for the parallel engines, JSF and WS.
+   Returns 1 with *dip set when the A answer dials
+   direct over IPv4, 2 with *dip6 set when A gave
+   nothing and the AAAA answer dials direct over
+   IPv6, and 0 when the attempt takes the proxy
+   route (literal-IP hosts, which never resolve, and
+   double misses alike). The caller's marker
+   discipline is DNS-S3's, unchanged: the fallback
+   marker prints at the moment the attempt commits
+   to the proxy route, exactly once per attempt.
+   The merging argument is DNS-S3's too: engines
+   launch from serialized scans and both resolvers
+   are synchronous with caches, so a batch pays at
+   most one A and one AAAA query per host. No Happy
+   Eyeballs: families are tried in order, never
+   raced - the AAAA query is only paid when A gave
+   nothing, which in a dead environment is one
+   negative-cached miss per host per window. */
+#define ROUTE_PROXY 0
+#define ROUTE_DIRECT4 1
+#define ROUTE_DIRECT6 2
+static int dns_engine_route6(const char *name, u32 *dip,
+                             u8 *dip6)
+{
+    if (dns_engine_route(name, dip))
+        return ROUTE_DIRECT4;
+    if (web_host_is_ip4(name))
+        return ROUTE_PROXY;
+    if (dns_resolve_aaaa(name, dip6) == 0)
+        return ROUTE_DIRECT6;
+    return ROUTE_PROXY;
+}
+
+/* IPV6-S2: a pool-key name in bracket form
+   ("[2001:db8::1]") is an IPv6 literal, not a name:
+   fill dip6 and return 1. Literal attempts never
+   resolve and never fall back - the serial walk's
+   literal rule (IPV6-S1), restated for the engines:
+   the address is the whole route decision. */
+static int host6lit_parse(const char *name, u8 *dip6)
+{
+    char txt[128];
+    int n = 0;
+    if (name[0] != '[')
+        return 0;
+    while (name[n + 1] && name[n + 1] != ']' && n < 120) {
+        txt[n] = name[n + 1];
+        n++;
+    }
+    if (name[n + 1] != ']')
+        return 0;
+    txt[n] = 0;
+    return ip6_parse(txt, dip6) == 0;
+}
+
+/* IPV6-S1: is this URL's host a bracketed IPv6
+   literal - http://[fec0::2]:8131/page? Fills addr6
+   and *port_out (the bracket's port, else the
+   scheme's default) and returns 1; 0 otherwise. */
+static int web_url_host6(const char *url, u8 *addr6,
+                         int *port_out)
+{
+    char host[320], txt[128];
+    int i, n, p;
+    web_url_host(url, host, (int)sizeof(host));
+    if (host[0] != '[')
+        return 0;
+    for (i = 1; host[i] && host[i] != ']'; i++)
+        ;
+    if (host[i] != ']' || i < 2)
+        return 0;
+    n = i - 1;
+    if (n >= (int)sizeof(txt))
+        return 0;
+    net_copy((u8 *)txt, (const u8 *)host + 1, n);
+    txt[n] = 0;
+    if (ip6_parse(txt, addr6) != 0)
+        return 0;
+    p = web_starts_ci(url, "https://") ? 443 : 80;
+    if (host[i + 1] == ':') {
+        int v = 0, k = i + 2;
+        while (host[k] >= '0' && host[k] <= '9') {
+            v = v * 10 + (host[k] - '0');
+            k++;
+        }
+        if (v > 0)
+            p = v;
+    }
+    *port_out = p;
+    return 1;
+}
+
+/* IPV6-S1: one HTTP round trip over TCP6 - the
+   route function's direct leg with the other
+   family's connect. The request bytes are the
+   origin-form builders' (the Host header keeps the
+   bracketed authority, its legal form).
+   IPV6-S2: the trip joins the connection pool under
+   via 2 (the family-split key): a parked v6
+   connection for this exact origin is claimed
+   first, a dead claim heals into a fresh connect
+   once (GET only, the v4 walk's rule), and a
+   poolable response parks for the next trip. */
+static int web_http_once6(const char *url, char *loc,
+                          int loccap, const u8 *a6,
+                          int port, int *sent_out)
+{
+    static char req[2048];
+    int n, st;
+    loc[0] = 0;
+    web_scopy(g_ck_ctx_url, url, WEB_URL_MAX);
+    if (g_fetch_method == 1)
+        n = web_build_req2_o(url, g_fetch_body,
+                             g_fetch_body_len, req,
+                             (int)sizeof(req));
+    else
+        n = web_build_req_o(url, req, (int)sizeof(req));
+    if (n < 0)
+        return -1;
+    {
+        char name[256];
+        int kport, slot, reused = 0, save = g_tcp_cur;
+        cpool_url_key(url, name, (int)sizeof(name),
+                      &kport);
+        slot = cpool_plain_find(name, kport, 2);
+        for (;;) {
+            int rc;
+            if (slot >= 0) {
+                g_tcp_cur = slot;
+                TC[slot].rx = net_httpbuf;
+                TC[slot].rx_cap = NET_HTTP_CAP;
+                TC[slot].rx_len = 0;
+                reused = 1;
+                cpool_marker("hit http", name, kport);
+            } else {
+                /* fresh: another origin's park on
+                   our own slot is closed properly
+                   before the connect reuses it */
+                cpool_evict_slot(g_tcp_cur);
+                TC[g_tcp_cur].rx = net_httpbuf;
+                TC[g_tcp_cur].rx_cap = NET_HTTP_CAP;
+                TC[g_tcp_cur].rx_len = 0;
+                if (tcp6_connect(a6, (u16)port) != 0) {
+                    g_tcp_cur = save;
+                    return -1;
+                }
+            }
+            rc = tcp_send_data((const u8 *)req, n);
+            if (rc == 0 && sent_out)
+                *sent_out = 1;
+            if (rc == 0)
+                net_until(pred_web_resp, 30000);
+            if (reused && g_fetch_method == 0 &&
+                (rc != 0 ||
+                 (TC[g_tcp_cur].rx_len == 0 &&
+                  (TC[g_tcp_cur].fin ||
+                   TC[g_tcp_cur].rst)))) {
+                /* the parked connection was already
+                   gone: close it out, retry fresh
+                   once (the v4 walk's heal, verbatim) */
+                cpool_marker("heal http", name, kport);
+                tcp_close();
+                if (g_cpool[g_tcp_cur].used &&
+                    g_cpool[g_tcp_cur].gen ==
+                        g_tcp_gen[g_tcp_cur])
+                    g_cpool[g_tcp_cur].used = 0;
+                g_tcp_cur = save;
+                slot = -1;
+                reused = 0;
+                continue;
+            }
+            if (rc != 0) {
+                tcp_close();
+                g_tcp_cur = save;
+                return -1;
+            }
+            {
+                int s2 = g_tcp_cur;
+                if (reused)
+                    g_cpool[s2].used = 0; /* the park
+                        decision below re-sets it when
+                        the connection parks again */
+                if (cpool_on() && !TC[s2].fin &&
+                    !TC[s2].rst &&
+                    web_may_pool(net_httpbuf,
+                                 TC[s2].rx_len))
+                    cpool_plain_park(s2, name, kport,
+                                     2);
+                else
+                    tcp_close();
+                st = web_split_response(TC[s2].rx_len,
+                                        loc, loccap);
+                g_tcp_cur = save;
+                return st;
+            }
+        }
+    }
+}
+
+/* one HTTP round trip, route chosen by DNS-S2: a named
+   host is resolved by the guest's own resolver first
+   and fetched direct on success. Any failure - no
+   answer, or a direct transport failure - falls back
+   to the proxy route with a serial marker, never
+   silently; a POST whose bytes already left on the
+   direct route is never replayed through the proxy
+   (the CONN-S1 no-replay discipline). Literal-IP
+   hosts skip resolution and keep the proxy route. */
+static int web_http_once(const char *url, char *loc,
+                         int loccap)
+{
+    char name[256];
+    int port, sent = 0, st;
+    u32 dip = 0;
+    u8 a6[16];
+    int p6;
+    /* IPV6-S1: a bracketed IPv6 literal is dialed
+       direct over TCP6 - never resolved, never
+       proxied (the proxy route is an IPv4 door, and
+       a literal needs no route decision at all).
+       Failure is a plain load failure. */
+    if (web_url_host6(url, a6, &p6)) {
+        net6_ensure();
+        return web_http_once6(url, loc, loccap, a6, p6,
+                              &sent);
+    }
+    cpool_url_key(url, name, (int)sizeof(name), &port);
+    if (!web_host_is_ip4(name)) {
+        if (dns_resolve(name, &dip) == 0) {
+            st = web_http_once_route(url, loc, loccap,
+                                     1, dip, &sent);
+            if (st >= 0)
+                return st;
+            if (g_fetch_method == 1 && sent)
+                return st;
+        } else if (dns_resolve_aaaa(name, a6) == 0) {
+            /* DNS-S2's rule, one family wider
+               (IPV6-S1): A first - AAAA is asked only
+               when A gave nothing, and a v6 answer
+               dials direct over TCP6. No Happy
+               Eyeballs: the families are tried in
+               order, never raced. */
+            st = web_http_once6(url, loc, loccap, a6,
+                                port, &sent);
+            if (st >= 0)
+                return st;
+            if (g_fetch_method == 1 && sent)
+                return st;
+        }
+        dns_fallback_marker(name);
+    }
+    return web_http_once_route(url, loc, loccap, 0, 0,
+                               &sent);
 }
 
 /* FETCH-S1: the most recent split's raw header block
@@ -20839,6 +23718,15 @@ static int web_http_once(const char *url, char *loc, int loccap)
 #define RESP_HDR_CAP 4096
 static char g_resp_hdrs[RESP_HDR_CAP];
 static int g_resp_hdrs_len;
+
+/* DL-S1: the response's Content-Type (value lowercased,
+   parameters cut at ';') and Content-Disposition (the
+   attachment flag + its filename= parameter), parsed by
+   web_split_response with the header block - the page
+   loader's download trigger reads these two */
+static char g_resp_ctype[64];
+static char g_resp_disp_name[64];
+static int g_resp_disp_att;
 
 /* split a complete HTTP response sitting in net_httpbuf
    (total bytes): status out, Location into loc, and
@@ -20852,6 +23740,9 @@ static int web_split_response(int total, char *loc, int loccap)
     loc[0] = 0;
     g_resp_hdrs_len = 0;
     g_resp_hdrs[0] = 0;
+    g_resp_ctype[0] = 0;
+    g_resp_disp_name[0] = 0;
+    g_resp_disp_att = 0;
     for (i = 0; i + 3 < total; i++) {
         if (net_httpbuf[i] == '\r' && net_httpbuf[i + 1] == '\n' &&
             net_httpbuf[i + 2] == '\r' && net_httpbuf[i + 3] == '\n') {
@@ -21021,6 +23912,98 @@ body_framed:
             p += 2;
         }
     }
+    /* DL-S1: Content-Type and Content-Disposition for
+       the loader's download trigger - the same
+       line-anchored, case-insensitive walk as the
+       headers above. The type value is lowercased and
+       cut at ';' (parameters are not the type). The
+       disposition scan works on the value range only:
+       the token "attachment" anywhere in it sets the
+       flag, and filename= takes a quoted string or a
+       bare token (filename*= is a different parameter
+       and deliberately not matched - the RFC 5987 form
+       is outside this subset, stated in CHECKPOINT) */
+    {
+        int p = 0;
+        while (p + 1 < hoff &&
+               !(net_httpbuf[p] == '\r' && net_httpbuf[p + 1] == '\n'))
+            p++;
+        p += 2;
+        while (p < hoff) {
+            int ls = p;
+            while (p + 1 < hoff &&
+                   !(net_httpbuf[p] == '\r' &&
+                     net_httpbuf[p + 1] == '\n'))
+                p++;
+            if (p == ls)
+                break;
+            if (p - ls > 13 &&
+                web_ci_word(net_httpbuf + ls,
+                            "content-type:", 13)) {
+                int v = ls + 13, k = 0;
+                while (v < p && net_httpbuf[v] == ' ')
+                    v++;
+                while (v < p && net_httpbuf[v] != ';' &&
+                       k < (int)sizeof(g_resp_ctype) - 1) {
+                    char c = net_httpbuf[v++];
+                    if (c >= 'A' && c <= 'Z')
+                        c = (char)(c - 'A' + 'a');
+                    g_resp_ctype[k++] = c;
+                }
+                while (k > 0 && g_resp_ctype[k - 1] == ' ')
+                    k--;
+                g_resp_ctype[k] = 0;
+            } else if (p - ls > 20 &&
+                       web_ci_word(net_httpbuf + ls,
+                                   "content-disposition:",
+                                   20)) {
+                int v = ls + 20, j;
+                for (j = v; j + 10 <= p; j++) {
+                    if (web_ci_word(net_httpbuf + j,
+                                    "attachment", 10)) {
+                        g_resp_disp_att = 1;
+                        break;
+                    }
+                }
+                for (j = v; j + 9 <= p; j++) {
+                    if (!web_ci_word(net_httpbuf + j,
+                                     "filename=", 9))
+                        continue;
+                    j += 9;
+                    while (j < p && net_httpbuf[j] == ' ')
+                        j++;
+                    if (j < p && net_httpbuf[j] == '"') {
+                        int k = 0;
+                        j++;
+                        while (j < p &&
+                               net_httpbuf[j] != '"' &&
+                               k < (int)sizeof(
+                                       g_resp_disp_name) -
+                                       1)
+                            g_resp_disp_name[k++] =
+                                net_httpbuf[j++];
+                        g_resp_disp_name[k] = 0;
+                    } else {
+                        int k = 0;
+                        while (j < p &&
+                               net_httpbuf[j] != ';' &&
+                               k < (int)sizeof(
+                                       g_resp_disp_name) -
+                                       1)
+                            g_resp_disp_name[k++] =
+                                net_httpbuf[j++];
+                        while (k > 0 &&
+                               g_resp_disp_name[k - 1] ==
+                                   ' ')
+                            k--;
+                        g_resp_disp_name[k] = 0;
+                    }
+                    break;
+                }
+            }
+            p += 2;
+        }
+    }
     g_http_body = net_httpbuf + hoff;
     g_http_len = blen;
     return status;
@@ -21159,6 +24142,51 @@ struct tls_xport {
     tls_conn conn;
 };
 static struct tls_xport tls_serial;
+/* CONN-S1: the serial session's park record. A parked
+   serial session keeps its whole TLS channel (and its
+   config - the config struct lives in tls_https_get as
+   a static for exactly this reason: tls_init_conn
+   stores the pointer, so a stack config would dangle
+   the moment the fetch returned). Validity is the
+   park invariant: same slot generation, transport
+   still established, no close_notify / EOF seen. */
+static int g_tser_parked;
+static char g_tser_host[256];
+static int g_tser_port;
+static int g_tser_fam; /* IPV6-S2: the parked
+                          session's route class
+                          (0 proxy, 4 direct IPv4,
+                          6 direct IPv6) - claims must
+                          match it, the pool is
+                          family-split */
+static int g_tser_gen;
+static u64 g_tser_at;
+
+static int tser_park_valid(void)
+{
+    struct tcp_conn *c = &TC[tls_serial.tcpi];
+    return g_tser_parked &&
+           g_tcp_gen[tls_serial.tcpi] == g_tser_gen &&
+           c->state == 2 && !c->fin && !c->rst &&
+           !tls_serial.conn.closed;
+}
+
+/* close a parked serial session for real (it is still
+   ours); a stale record is only forgotten */
+static void tser_close_parked(void)
+{
+    if (!g_tser_parked)
+        return;
+    if (tser_park_valid()) {
+        int save = g_tcp_cur;
+        g_tcp_cur = tls_serial.tcpi;
+        tls_close(&tls_serial.conn);
+        tcp_xclose(&TC[tls_serial.tcpi]);
+        g_tcp_cur = save;
+    }
+    g_tser_parked = 0;
+}
+
 static int g_tls_err;    /* TLS_E_* of the last serial
                             https fetch */
 static int g_web_tls_ver; /* TLS-S3: negotiated version of
@@ -21494,28 +24522,77 @@ static int tls_https_get(const char *url, char *loc, int loccap)
     static char req[2048];
     int port = 443, i, n = 0, st, total;
     const char *s;
-    tls_config cfg;
+    /* CONN-S1: the config is static on purpose -
+       tls_init_conn stores this pointer in the conn,
+       and a parked session must keep a live config
+       (and a live server-name buffer) after the fetch
+       returns - the MAIL-S2 dangling-config lesson,
+       applied to the pool */
+    static tls_config cfg;
+    static char srvname[256];
+    int claimed = 0, retried = 0; /* CONN-S1 */
+    int route_done = 0; /* DNS-S2 route */
+    int rfam = 0; /* IPV6-S2: this fetch's route class
+                     - 0 proxy, 4 direct IPv4, 6 direct
+                     IPv6 (the DNS-S2 boolean 'direct',
+                     one family wider) */
+    int route_mark = 0; /* the proxy commitment owes
+                           its fallback marker */
+    int lit6 = 0; /* bracketed IPv6 literal host */
+    u32 dip = 0; /* DNS-S2: resolved origin address */
+    u8 dip6[16];
     u64 hs0 = 0; /* TLS-S6: handshake timing */
 
     web_scopy(g_ck_ctx_url, url, WEB_URL_MAX);
     web_url_host(url, host, sizeof(host));
-    /* name = host without the port; port when present */
+    /* name = host without the port; port when present.
+       IPV6-S2: a bracketed authority parses to the
+       bare literal (the SNI / certificate name) with
+       the port after the bracket, as in the TLS
+       engine's parse */
     {
         int k = 0;
-        while (host[k] && host[k] != ':' && k < 255) {
-            name[k] = host[k];
-            k++;
-        }
-        name[k] = 0;
-        if (host[k] == ':') {
-            int p = 0;
-            k++;
-            while (host[k] >= '0' && host[k] <= '9') {
-                p = p * 10 + (host[k] - '0');
+        if (host[0] == '[') {
+            k = 1;
+            while (host[k] && host[k] != ']' &&
+                   k - 1 < 255) {
+                name[k - 1] = host[k];
                 k++;
             }
-            if (p > 0)
-                port = p;
+            name[k - 1] = 0;
+            if (host[k] == ']') {
+                lit6 = 1;
+                k++;
+                if (host[k] == ':') {
+                    int p = 0;
+                    k++;
+                    while (host[k] >= '0' &&
+                           host[k] <= '9') {
+                        p = p * 10 + (host[k] - '0');
+                        k++;
+                    }
+                    if (p > 0)
+                        port = p;
+                }
+            }
+        } else {
+            while (host[k] && host[k] != ':' &&
+                   k < 255) {
+                name[k] = host[k];
+                k++;
+            }
+            name[k] = 0;
+            if (host[k] == ':') {
+                int p = 0;
+                k++;
+                while (host[k] >= '0' &&
+                       host[k] <= '9') {
+                    p = p * 10 + (host[k] - '0');
+                    k++;
+                }
+                if (p > 0)
+                    port = p;
+            }
         }
     }
     s = url + 8; /* past https:// */
@@ -21526,17 +24603,103 @@ static int tls_https_get(const char *url, char *loc, int loccap)
     else
         web_scopy(path, "/", WEB_URL_MAX);
 
+    /* DNS-S2 route, IPV6-S2 dual-family: the route is
+       decided once, BEFORE the claim - the claim must
+       match the route's family (the pool is
+       family-split), and deciding first is what the
+       engines do too. A bracketed literal needs no
+       decision: it dials direct over TCP6 and never
+       falls back. A named host resolves A first,
+       AAAA only when A gave nothing (no Happy
+       Eyeballs - the serial walk's rule since
+       IPV6-S1). The fallback marker is not printed
+       here: it is owed (route_mark) and printed at
+       the commitment point in connect_path, so a
+       claim served from the pool stays marker-free,
+       exactly as when the decision followed the
+       claim. Heal re-entries keep the route they are
+       already on. Handshake failures never fall
+       back - they are definitive answers about the
+       origin, not about the route. */
+    if (!route_done) {
+        route_done = 1;
+        if (lit6) {
+            if (ip6_parse(name, dip6) == 0)
+                rfam = 6;
+        } else if (!web_host_is_ip4(name)) {
+            if (dns_resolve(name, &dip) == 0)
+                rfam = 4;
+            else if (dns_resolve_aaaa(name, dip6) == 0)
+                rfam = 6;
+            else
+                route_mark = 1;
+        }
+    }
+
+    /* CONN-S1: claim the parked serial session for this
+       exact (name, port) when it is still live - a pool
+       hit skips the CONNECT and the handshake entirely
+       (and outranks TLS-S6 resumption, which serves
+       pool misses). A live park for a different origin
+       is closed properly before its slot is reused; a
+       stale record is only forgotten. IPV6-S2: the
+       claim must also match the route class
+       (g_tser_fam) - no cross-family claims. */
+    if (cpool_on() && g_tser_parked) {
+        if (tser_park_valid() &&
+            tls_serial.tcpi == g_tcp_cur &&
+            g_tser_port == port &&
+            g_tser_fam == rfam &&
+            s_eq(g_tser_host, name)) {
+            claimed = 1;
+            g_tser_parked = 0; /* claimed: ours again */
+            g_web_tls_ver = tls_serial.conn.ver;
+            cpool_marker("hit https", name, port);
+        } else if (tser_park_valid()) {
+            tser_close_parked();
+        } else {
+            g_tser_parked = 0;
+        }
+    }
+    if (claimed)
+        goto have_tunnel;
+connect_path:
+    n = 0;
     TC[g_tcp_cur].rx = tls_serial.stage;
     TC[g_tcp_cur].rx_cap = TLS_STAGE_CAP;
     TC[g_tcp_cur].rx_len = 0;
     tls_serial.tcpi = g_tcp_cur;
     tls_serial.rx_off = 0;
     tls_serial.block = 1;
-    if (tcp_connect(NET_WEB_IP, (u16)NET_WEB_PORT) != 0) {
+    /* the commitment point: taking the proxy route
+       pays the owed fallback marker now (a claim
+       would have skipped this whole path) */
+    if (route_mark) {
+        route_mark = 0;
+        dns_fallback_marker(name);
+    }
+    if ((rfam == 6
+             ? tcp6_connect(dip6, (u16)port)
+             : tcp_connect(rfam == 4 ? dip
+                                     : NET_WEB_IP,
+                           rfam == 4 ? (u16)port
+                                     : (u16)NET_WEB_PORT))
+            != 0) {
+        if (rfam != 0) {
+            /* a direct connect failure falls back to
+               the proxy route once, also marked
+               (DNS-S2); tcp_connect re-opens the slot
+               from scratch, so the v6 attempt's state
+               needs no unwinding here */
+            rfam = 0;
+            dns_fallback_marker(name);
+            goto connect_path;
+        }
         g_tls_err = TLS_E_IO;
         u_puts("UI WEB tls err=io\n");
         return -2;
     }
+    if (rfam == 0) {
     /* CONNECT host:port - the proxy forwards raw bytes
        from here on; it never sees plaintext */
     for (s = "CONNECT "; *s; s++)
@@ -21624,6 +24787,7 @@ static int tls_https_get(const char *url, char *loc, int loccap)
         }
         tls_serial.rx_off = hend;
     }
+    } /* if (rfam == 0): end of the CONNECT exchange */
 
     cfg.io = &tls_serial;
     cfg.write_all = tls_io_write;
@@ -21643,7 +24807,10 @@ static int tls_https_get(const char *url, char *loc, int loccap)
     cfg.roots_off = TLS_PUB_ROOTS_OFF;
     cfg.roots_len = TLS_PUB_ROOTS_LEN;
     cfg.roots_count = TLS_PUB_ROOTS_COUNT;
-    cfg.server_name = name;
+    web_scopy(srvname, name, (int)sizeof(srvname));
+    cfg.server_name = srvname; /* CONN-S1: the static
+        buffer - the local name[] dies with the call,
+        a parked conn must not point into it */
     cfg.max_empty = 150; /* 150 x ~100 ms of silence */
     cfg.force_group = 0; /* TLS-S3: offer both key shares
                             (X25519 + secp256r1); the host
@@ -21689,6 +24856,7 @@ static int tls_https_get(const char *url, char *loc, int loccap)
     u_putc('\n');
     tix_hs_markers(&tls_serial.conn, hs0); /* TLS-S6 */
 
+have_tunnel:
     /* origin-form request inside the tunnel (FORMS-S1:
        a form POST rides the same tunnel, body appended
        after the headers) */
@@ -21740,7 +24908,7 @@ static int tls_https_get(const char *url, char *loc, int loccap)
         req[n++] = '\n';
     }
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
-             "Connection: close\r\n\r\n"; *s; s++)
+             "Connection: keep-alive\r\n\r\n"; *s; s++)
         req[n++] = *s;
     if (g_fetch_method == 1) {
         int k;
@@ -21757,6 +24925,18 @@ static int tls_https_get(const char *url, char *loc, int loccap)
     }
     req[n] = 0;
     if (tls_write_app(&tls_serial.conn, (const u8 *)req, n) != TLS_OK) {
+        if (claimed && !retried && g_fetch_method == 0) {
+            /* CONN-S1 heal: the parked channel was
+               already dead - drop it and retry once on
+               a fresh tunnel (GET only; a POST is never
+               resent) */
+            cpool_marker("heal https", name, port);
+            tls_close(&tls_serial.conn);
+            tcp_close();
+            claimed = 0;
+            retried = 1;
+            goto connect_path;
+        }
         g_tls_err = TLS_E_IO;
         u_puts("UI WEB tls err=io\n");
         tls_close(&tls_serial.conn);
@@ -21778,10 +24958,34 @@ static int tls_https_get(const char *url, char *loc, int loccap)
                           the walk to the silence timeout */
             continue;
         }
-        if (rd == 0)
-            break; /* close_notify / EOF: response complete */
+        if (rd == 0) {
+            /* close_notify / EOF: response complete -
+               unless a claimed channel died before the
+               first byte: then heal (CONN-S1) */
+            if (claimed && !retried &&
+                g_fetch_method == 0 && total == 0) {
+                cpool_marker("heal https", name, port);
+                tls_close(&tls_serial.conn);
+                tcp_close();
+                claimed = 0;
+                retried = 1;
+                goto connect_path;
+            }
+            break;
+        }
         if (rd == TLS_E_TIMEOUT && total > 0)
             break; /* silent peer after a full-looking body */
+        if (claimed && !retried && g_fetch_method == 0 &&
+            total == 0) {
+            /* CONN-S1 heal: error before the first byte
+               on a claimed channel */
+            cpool_marker("heal https", name, port);
+            tls_close(&tls_serial.conn);
+            tcp_close();
+            claimed = 0;
+            retried = 1;
+            goto connect_path;
+        }
         g_tls_err = rd;
         u_puts("UI WEB tls err=");
         u_puts(tls_err_name(rd));
@@ -21793,8 +24997,27 @@ static int tls_https_get(const char *url, char *loc, int loccap)
     /* TLS-S6: the reads above consumed any post-handshake
        tickets - park them for this host's next visit */
     tix_harvest(name, port, &tls_serial.conn);
-    tls_close(&tls_serial.conn);
-    tcp_close();
+    /* CONN-S1: park the whole channel when the response
+       was exactly one whole framed message and the
+       record layer holds no undecrypted residue - the
+       next same-host fetch then skips CONNECT and the
+       handshake entirely */
+    if (cpool_on() && !tls_serial.conn.closed &&
+        tls_serial.conn.app_off >= tls_serial.conn.app_len &&
+        !TC[g_tcp_cur].fin && !TC[g_tcp_cur].rst &&
+        web_may_pool(net_httpbuf, total)) {
+        g_tser_parked = 1;
+        web_scopy(g_tser_host, name,
+                  (int)sizeof(g_tser_host));
+        g_tser_port = port;
+        g_tser_fam = rfam; /* IPV6-S2 */
+        g_tser_gen = g_tcp_gen[g_tcp_cur];
+        g_tser_at = rd_cntpct();
+        cpool_marker("park https", name, port);
+    } else {
+        tls_close(&tls_serial.conn);
+        tcp_close();
+    }
     return web_split_response(total, loc, loccap);
 }
 
@@ -21957,14 +25180,31 @@ static int mail_tls_read(u8 *p, int cap)
    NET_HTTP_CAP response buffer (so a subresource body
    keeps the serial path's size limit); per-attempt
    deadlines 20 s connect / 15 s tunnel / 30 s total.
-   No session reuse (every job opens a fresh tunnel +
-   handshake, like the serial walk). The inherently
+   CONN-S1 supersedes the TLS-S4 "no session reuse"
+   line: a session whose response completed cleanly
+   may park in its slot and be claimed by the next
+   same-(name, port) job (tls_sess_try_claim), skipping
+   the tunnel + handshake; the serial walk parks in
+   tls_serial the same way. The inherently
    serial walks - the main document, form posts - keep
    using tls_https_get on tls_serial. JSF-S2: script
    fetch/XHR drives these same sessions incrementally
    from its pump (tls_sess_launch / tls_sess_step are
    the shared transport; completion policy differs per
-   consumer and stays with the consumer). */
+   consumer and stays with the consumer).
+   DNS-S3: a launch resolves the job's named host
+   first (dns_engine_route) and connects direct when
+   the resolver answers - no CONNECT tunnel; the
+   handshake that follows is byte-for-byte the proxy
+   route's, with SNI and the certificate-name check
+   still keyed on the URL's name (ps->name), never on
+   the dialed address. A resolve miss takes the proxy
+   route with the fallback marker; a direct TCP
+   connect failure switches to the proxy route once,
+   also marked (no request bytes have left the guest
+   at that point - they wait for the handshake - so
+   no method is replayed); a handshake failure never
+   falls back, exactly as in the serial walk. */
 #define TLS_PAR_N 4
 
 struct tls_pslot {
@@ -21984,6 +25224,20 @@ struct tls_pslot {
                        is meaningful (and safe) to send */
     int job;        /* index into the running job array */
     int resp_len;
+    /* CONN-S1: a completed session may park here instead
+       of being released - busy stays 1, job goes -1, and
+       the park is keyed by (name, port) + the TC slot's
+       generation, exactly like the serial park.
+       IPV6-S2: rfam is the route class the live session
+       was opened under (0 proxy tunnel, 4 direct IPv4,
+       6 direct IPv6); pfam is its copy in the park
+       record - claims must match it, the pool is
+       family-split just like the plain pool's via */
+    int parked;
+    int park_gen;
+    int rfam;
+    int pfam;
+    u64 park_at;
     u8 resp[NET_HTTP_CAP] __attribute__((aligned(16)));
 };
 
@@ -22007,6 +25261,30 @@ struct tls_pjob {
     const char *req_body; /* points into the consumer's
                              own storage (a jsf_job) */
     int req_blen;
+    /* CONN-S1: this attempt rides a claimed (parked)
+       session; retried marks the one permitted stale-
+       park heal as spent */
+    int reused;
+    int retried;
+    /* DNS-S3: this attempt's route - direct dials dip
+       (the resolved origin, no CONNECT tunnel), 0
+       rides the proxy; dnsfb marks the one permitted
+       DNS fallback as spent. IPV6-S2: fam is the full
+       route class (0 proxy, 4 direct IPv4, 6 direct
+       IPv6 - direct is fam != 0); a fam-6 attempt
+       dials dip6. lit6 marks a bracketed-literal URL:
+       its name is the address itself, it never
+       resolves, and (an unparseable literal aside) it
+       never rides the proxy. routed marks the route
+       as decided for this attempt (a redirect requeue
+       clears it: the target decides its own) */
+    int direct;
+    u32 dip;
+    u8 dip6[16];
+    int fam;
+    int lit6;
+    int routed;
+    int dnsfb;
     /* FETCH-S1: method token / serialized custom
        headers / explicit body Content-Type, borrowed
        from the consumer's storage like req_body (the
@@ -22032,27 +25310,63 @@ static struct tls_pslot tls_pool[TLS_PAR_N];
 static tls_pjob_done_fn g_tls_par_done;
 
 /* split a job URL into host / name / port / path (the
-   tls_https_get parse, per job) */
+   tls_https_get parse, per job). IPV6-S2: a bracketed
+   authority parses to the bare literal as the name
+   (the SNI / certificate name - the TLS profile
+   matches it against iPAddress SANs) with the port
+   after the closing bracket, and sets lit6; j->host
+   keeps the full bracketed authority for the Host
+   header and CONNECT, its legal form. Parsing also
+   resets the attempt's route decision (routed), so
+   every fresh attempt - first launch, redirect
+   requeue, heal - decides its own route. */
 static void tls_pjob_parse(struct tls_pjob *j)
 {
     const char *s;
     int k = 0;
     web_url_host(j->cur, j->host, (int)sizeof(j->host));
-    while (j->host[k] && j->host[k] != ':' && k < 255) {
-        j->name[k] = j->host[k];
-        k++;
-    }
-    j->name[k] = 0;
+    j->lit6 = 0;
+    j->routed = 0;
     j->port = 443;
-    if (j->host[k] == ':') {
-        int p = 0;
-        k++;
-        while (j->host[k] >= '0' && j->host[k] <= '9') {
-            p = p * 10 + (j->host[k] - '0');
+    if (j->host[0] == '[') {
+        k = 1;
+        while (j->host[k] && j->host[k] != ']' &&
+               k - 1 < 255) {
+            j->name[k - 1] = j->host[k];
             k++;
         }
-        if (p > 0)
-            j->port = p;
+        j->name[k - 1] = 0;
+        if (j->host[k] == ']') {
+            j->lit6 = 1;
+            k++;
+            if (j->host[k] == ':') {
+                int p = 0;
+                k++;
+                while (j->host[k] >= '0' &&
+                       j->host[k] <= '9') {
+                    p = p * 10 + (j->host[k] - '0');
+                    k++;
+                }
+                if (p > 0)
+                    j->port = p;
+            }
+        }
+    } else {
+        while (j->host[k] && j->host[k] != ':' && k < 255) {
+            j->name[k] = j->host[k];
+            k++;
+        }
+        j->name[k] = 0;
+        if (j->host[k] == ':') {
+            int p = 0;
+            k++;
+            while (j->host[k] >= '0' && j->host[k] <= '9') {
+                p = p * 10 + (j->host[k] - '0');
+                k++;
+            }
+            if (p > 0)
+                j->port = p;
+        }
     }
     s = j->cur + 8; /* past https:// */
     while (*s && *s != '/')
@@ -22201,7 +25515,7 @@ static int tls_par_build_get(struct tls_pjob *j,
         req[n++] = '\n';
     }
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
-             "Connection: close\r\n\r\n"; *s; s++)
+             "Connection: keep-alive\r\n\r\n"; *s; s++)
         req[n++] = *s;
     if (j->post) {
         int k;
@@ -22232,6 +25546,55 @@ static void tls_par_release(struct tls_pslot *ps)
     tcp_xclose(c);
     ps->busy = 0;
     ps->job = -1;
+    ps->parked = 0;
+}
+
+/* CONN-S1: the park invariant for an engine session -
+   record set, slot generation unchanged, transport
+   still established, no close_notify / EOF seen */
+static int tls_park_valid(struct tls_pslot *ps)
+{
+    struct tcp_conn *c = &TC[ps->x.tcpi];
+    return ps->parked &&
+           g_tcp_gen[ps->x.tcpi] == ps->park_gen &&
+           c->state == 2 && !c->fin && !c->rst &&
+           !ps->x.conn.closed;
+}
+
+/* forget a park whose transport is no longer ours to
+   touch (the slot moved on); the session object is
+   free again without any wire action */
+static void tls_park_forget(struct tls_pslot *ps)
+{
+    ps->parked = 0;
+    ps->busy = 0;
+    ps->job = -1;
+}
+
+/* CONN-S1: park a just-completed session for its
+   (name, port) when the response in ps->resp is
+   exactly one whole framed message and the record
+   layer holds no undecrypted residue; otherwise
+   release it exactly as before. The job detaches
+   either way (the caller sets j->slot = -1). */
+static void tls_sess_park_or_release(struct tls_pslot *ps)
+{
+    struct tcp_conn *c = &TC[ps->x.tcpi];
+    if (cpool_on() && ps->live && !ps->x.conn.closed &&
+        ps->x.conn.app_off >= ps->x.conn.app_len &&
+        !c->fin && !c->rst &&
+        web_may_pool(ps->resp, ps->resp_len)) {
+        tix_harvest(ps->name, ps->port, &ps->x.conn);
+        ps->parked = 1;
+        ps->pfam = ps->rfam; /* IPV6-S2: the park
+                                carries its route class */
+        ps->park_gen = g_tcp_gen[ps->x.tcpi];
+        ps->park_at = rd_cntpct();
+        ps->job = -1;
+        cpool_marker("park https", ps->name, ps->port);
+        return;
+    }
+    tls_par_release(ps);
 }
 
 /* finish a job as failed: status -2 with a TLS_E_* class
@@ -22266,14 +25629,16 @@ static int tls_par_complete(struct tls_pslot *ps,
         web_resolve(j->cur, loc, nxt) == 0) {
         web_scopy(j->cur, nxt, WEB_URL_MAX);
         j->hops++;
-        tls_par_release(ps);
+        tls_sess_park_or_release(ps); /* CONN-S1: the
+            redirect's own response may park under the
+            OLD (name, port) - ps->name still holds it */
         j->slot = -1;
         j->phase = 0;
         return 1;
     }
     j->status = st;
     j->blen = (st == 200) ? g_http_len : 0;
-    tls_par_release(ps);
+    tls_sess_park_or_release(ps); /* CONN-S1 */
     j->slot = -1;
     j->phase = 4;
     g_tls_par_done(j);
@@ -22411,10 +25776,116 @@ static int tls_sess_drain(struct tls_pslot *ps,
     return 0;
 }
 
+/* IPV6-S2: one TLS attempt's route decision -
+   DNS-S3's rule, dual-family (dns_engine_route6),
+   plus the bracketed literal. Decided once per
+   attempt (tls_pjob_parse clears routed; a redirect
+   requeue re-decides for its target). The decision
+   itself prints no fallback marker: the marker is
+   the launch's, printed when the attempt actually
+   commits to the proxy route - so a claim served
+   from the pool stays marker-free exactly as in
+   DNS-S3, even though the decision now precedes the
+   claim scan (the family match below needs it
+   first; the resolvers' caches make the decision
+   itself nearly free after the first attempt). */
+static void tls_job_route(struct tls_pjob *j)
+{
+    if (j->routed)
+        return;
+    j->routed = 1;
+    j->direct = 0;
+    j->dip = 0;
+    j->fam = 0;
+    if (j->lit6) {
+        if (ip6_parse(j->name, j->dip6) == 0) {
+            j->fam = 6;
+            j->direct = 1;
+        }
+        return;
+    }
+    {
+        int r = dns_engine_route6(j->name, &j->dip,
+                                  j->dip6);
+        if (r == ROUTE_DIRECT4) {
+            j->fam = 4;
+            j->direct = 1;
+        } else if (r == ROUTE_DIRECT6) {
+            j->fam = 6;
+            j->direct = 1;
+        }
+    }
+}
+
+/* CONN-S1: claim a parked session for the job's exact
+   (name, port), when one is pooled and still live.
+   The request is written immediately (a claim has no
+   phases 1-2) and the job lands in phase 3. Returns 1
+   on a live claim. A claim whose channel turns out
+   dead at write time is released on the spot and the
+   job's one heal is marked spent (retried), so the
+   caller's fresh launch that follows is the retry -
+   the GET is never sent twice on live channels.
+   Stale parks met on the scan are forgotten.
+   IPV6-S2: the claim must also match the attempt's
+   route class (ps->pfam == j->fam) - a v6-opened
+   session is never claimed by a v4 or proxy attempt,
+   nor the reverse; the pool is family-split. */
+static int tls_sess_try_claim(struct tls_pjob *j,
+                              int jobidx)
+{
+    int s;
+    if (!cpool_on())
+        return 0;
+    tls_pjob_parse(j);
+    tls_job_route(j);
+    for (s = 0; s < TLS_PAR_N; s++) {
+        struct tls_pslot *ps = &tls_pool[s];
+        if (!ps->parked)
+            continue;
+        if (!tls_park_valid(ps)) {
+            tls_park_forget(ps);
+            continue;
+        }
+        if (ps->port != j->port || ps->pfam != j->fam ||
+            !s_eq(ps->name, j->name))
+            continue;
+        ps->parked = 0;
+        ps->job = jobidx;
+        ps->resp_len = 0;
+        j->slot = s;
+        j->reused = 1;
+        j->ver = ps->x.conn.ver;
+        j->suite = ps->x.conn.suite;
+        j->anchor = ps->x.conn.anchor;
+        cpool_marker("hit https", j->name, j->port);
+        j->req_len = tls_par_build_get(j, j->req,
+                                       (int)sizeof(j->req));
+        if (j->req_len < 0 ||
+            tls_write_app(&ps->x.conn,
+                          (const u8 *)j->req,
+                          j->req_len) != TLS_OK) {
+            cpool_marker("heal https", j->name, j->port);
+            tls_par_release(ps);
+            j->slot = -1;
+            j->reused = 0;
+            j->retried = 1;
+            return 0;
+        }
+        j->phase = 3;
+        j->t_start = j->t_tx = rd_cntpct();
+        return 1;
+    }
+    return 0;
+}
+
 /* launch one job into a pool slot (the tls_par_run
    launch block, factored out for JSF-S2): parse the
-   URL, claim the slot, open the TCP connection to
-   the web proxy. jobidx is the consumer's own index
+   URL, claim the slot, decide the route (DNS-S3:
+   resolve first, direct when the resolver answers,
+   the proxy otherwise - a resolve miss is marked
+   here, at the commitment point) and open the TCP
+   connection. jobidx is the consumer's own index
    bookkeeping (-1 when it has none). */
 static void tls_sess_launch(struct tls_pslot *ps,
                             struct tls_pjob *j, int slot,
@@ -22425,14 +25896,65 @@ static void tls_sess_launch(struct tls_pslot *ps,
     ps->live = 0;
     ps->job = jobidx;
     ps->resp_len = 0;
+    ps->parked = 0;
     ps->x.tcpi = slot;
     ps->x.rx_off = 0;
     ps->x.block = 0;
     j->slot = slot;
-    tcp_xstart(&TC[slot], NET_WEB_IP, (u16)NET_WEB_PORT,
-               ps->x.stage, TLS_STAGE_CAP);
+    j->reused = 0; /* CONN-S1: a fresh attempt (retried
+                      keeps whatever the claim path set) */
+    j->dnsfb = 0;
+    /* IPV6-S2: the route decision (dual-family; the
+       claim scan may already have paid it - the parse
+       above reset it, so it is re-read from the
+       resolver caches). Committing to the proxy route
+       is marked here, exactly as DNS-S3 marked it. */
+    tls_job_route(j);
+    if (!j->direct && !web_host_is_ip4(j->name)) {
+        j->dnsfb = 1;
+        dns_fallback_marker(j->name);
+    }
+    ps->rfam = j->fam;
+    if (j->fam == 6)
+        tcp_xstart6(&TC[slot], j->dip6, (u16)j->port,
+                    ps->x.stage, TLS_STAGE_CAP);
+    else
+        tcp_xstart(&TC[slot],
+                   j->direct ? j->dip : NET_WEB_IP,
+                   j->direct ? (u16)j->port
+                             : (u16)NET_WEB_PORT,
+                   ps->x.stage, TLS_STAGE_CAP);
     j->phase = 1;
     j->t_start = j->t_tx = rd_cntpct();
+}
+
+/* DNS-S3: a direct attempt whose TCP connect failed
+   (refused, or no answer inside the connect window)
+   switches to the proxy route once, marked - the
+   serial walk's rule. The session restarts in
+   phase 1 against the proxy; nothing has been sent
+   on either route yet. */
+static void tls_sess_dns_fallback(struct tls_pslot *ps,
+                                  struct tls_pjob *j,
+                                  u64 now)
+{
+    j->dnsfb = 1;
+    j->direct = 0;
+    j->fam = 0; /* IPV6-S2: the attempt rides the proxy
+                   from here - its park, if any, records
+                   the proxy class */
+    ps->rfam = 0;
+    dns_fallback_marker(j->name);
+    tcp_xclose(&TC[j->slot]);
+    ps->live = 0;
+    ps->resp_len = 0;
+    ps->x.rx_off = 0;
+    ps->x.block = 0;
+    tcp_xstart(&TC[j->slot], NET_WEB_IP,
+               (u16)NET_WEB_PORT, ps->x.stage,
+               TLS_STAGE_CAP);
+    j->phase = 1;
+    j->t_start = j->t_tx = now;
 }
 
 /* advance one session through its phases (1 tcp
@@ -22449,11 +25971,32 @@ static int tls_sess_step(struct tls_pslot *ps,
     struct tcp_conn *c = &TC[j->slot];
     if (j->phase == 1) {
         if (c->rst) {
+            if (j->direct && !j->dnsfb && !j->lit6) {
+                tls_sess_dns_fallback(ps, j, now);
+                return 0;
+            }
             u_puts("UI WEB tls err=io\n");
             j->err = TLS_E_IO;
             return -1;
         }
         if (c->state == 2) {
+            if (j->direct) {
+                /* DNS-S3: no CONNECT on the direct
+                   route - the dialed peer IS the
+                   origin. The handshake is the proxy
+                   route's own (SNI and the cert-name
+                   check key on j->name via ps->name,
+                   never on the dialed address), and a
+                   handshake failure is definitive: it
+                   never falls back. */
+                int st = tls_sess_handshake(ps, j);
+                if (st != TLS_OK) {
+                    j->err = st;
+                    return -1;
+                }
+                j->phase = 3;
+                return 0;
+            }
             j->req_len = tls_par_build_connect(
                 j, j->req, (int)sizeof(j->req));
             j->req_seq = c->snd_nxt;
@@ -22465,6 +26008,10 @@ static int tls_sess_step(struct tls_pslot *ps,
         }
         if (now - j->t_tx >= 2 * freq) {
             if (now - j->t_start >= 20 * freq) {
+                if (j->direct && !j->dnsfb && !j->lit6) {
+                    tls_sess_dns_fallback(ps, j, now);
+                    return 0;
+                }
                 u_puts("UI WEB tls err=io\n");
                 j->err = TLS_E_IO;
                 return -1;
@@ -22535,16 +26082,35 @@ static int tls_par_run(struct tls_pjob *jobs, int njobs,
         jobs[i].err = 0;
         jobs[i].ver = 0;
         jobs[i].blen = 0;
+        jobs[i].reused = 0;  /* CONN-S1 */
+        jobs[i].retried = 0; /* CONN-S1 */
     }
     while (finished < njobs) {
-        /* launch queued jobs into free sessions */
+        /* launch queued jobs into free sessions -
+           CONN-S1: a parked session for the job's
+           origin is claimed before any fresh launch;
+           when every slot is parked or busy, the LRU
+           park is evicted once and the scan retried */
         for (i = 0; i < njobs; i++) {
             struct tls_pjob *j = &jobs[i];
             if (j->phase != 0)
                 continue;
-            for (s = 0; s < TLS_PAR_N; s++)
+            if (tls_sess_try_claim(j, i))
+                continue;
+            for (s = 0; s < TLS_PAR_N; s++) {
+                if (tls_pool[s].parked &&
+                    !tls_park_valid(&tls_pool[s]))
+                    tls_park_forget(&tls_pool[s]);
                 if (!tls_pool[s].busy && TC[s].state == 0)
                     break;
+            }
+            if (s == TLS_PAR_N) {
+                cpool_evict_any();
+                for (s = 0; s < TLS_PAR_N; s++)
+                    if (!tls_pool[s].busy &&
+                        TC[s].state == 0)
+                        break;
+            }
             if (s == TLS_PAR_N)
                 break;
             tls_sess_launch(&tls_pool[s], j, s, i);
@@ -22571,6 +26137,22 @@ static int tls_par_run(struct tls_pjob *jobs, int njobs,
                 continue;
             ps = &tls_pool[j->slot];
             r = tls_sess_step(ps, j, rd_cntpct(), freq);
+            if (j->reused && !j->retried && !j->post &&
+                ps->resp_len == 0 && r != 0) {
+                /* CONN-S1 heal: the claimed channel was
+                   already gone (EOF or error before the
+                   first response byte) - release it and
+                   requeue the job fresh, once. A POST
+                   never reaches this branch. */
+                cpool_marker("heal https", j->name,
+                             j->port);
+                tls_par_release(ps);
+                j->slot = -1;
+                j->reused = 0;
+                j->retried = 1;
+                j->phase = 0;
+                continue;
+            }
             if (r > 0) {
                 tls_par_complete(ps, j);
                 finished++;
@@ -22581,6 +26163,151 @@ static int tls_par_run(struct tls_pjob *jobs, int njobs,
         }
     }
     return peak;
+}
+
+/* ================= CONN-S1: pool eviction + clear ====
+   The pool's three kinds share the TC slots: plain
+   records (g_cpool, by the serial walk), the serial
+   TLS park (tls_serial) and engine TLS parks
+   (tls_pool[].parked). Capacity is therefore
+   TCP_NCONN parked connections in total. Eviction is
+   least-recently-parked first; clearing (page unload /
+   navigation) closes every live park for real. */
+
+/* reap whatever DEAD park still occupies TC slot s:
+   a park whose peer has already closed it (FIN/RST
+   seen, transport no longer established) is forgotten
+   by the validity checks, but the slot itself stays
+   established-shaped (state 2) and every slot
+   allocator in this file requires state 0 - an
+   unreaped dead park therefore starves later launches
+   on that slot forever. When the record's generation
+   is still current the transport is ours, so close
+   it for real and free the slot; a stale-generation
+   record is only forgotten (the slot has a new
+   owner). Live parks are never reaped - callers close
+   those properly first. */
+static void cpool_reap_slot(int s)
+{
+    if (g_cpool[s].used &&
+        g_cpool[s].gen == g_tcp_gen[s]) {
+        if (TC[s].state != 0)
+            tcp_xclose(&TC[s]);
+        g_cpool[s].used = 0;
+    }
+    if (tls_pool[s].parked &&
+        tls_pool[s].park_gen == g_tcp_gen[s]) {
+        if (TC[s].state != 0)
+            tcp_xclose(&TC[s]);
+        tls_park_forget(&tls_pool[s]);
+    }
+    if (g_tser_parked && tls_serial.tcpi == s &&
+        g_tser_gen == g_tcp_gen[s]) {
+        if (TC[s].state != 0)
+            tcp_xclose(&TC[s]);
+        g_tser_parked = 0;
+    }
+}
+
+/* free whatever park occupies TC slot s (any kind):
+   live parks are closed properly, dead ones reaped */
+static void cpool_evict_slot(int s)
+{
+    if (g_cpool[s].used &&
+        g_cpool[s].gen == g_tcp_gen[s] &&
+        TC[s].state == 2 && !TC[s].fin && !TC[s].rst)
+        cpool_plain_close(s);
+    if (g_tser_parked && tls_serial.tcpi == s &&
+        tser_park_valid())
+        tser_close_parked();
+    if (tls_pool[s].parked &&
+        tls_park_valid(&tls_pool[s]))
+        tls_par_release(&tls_pool[s]);
+    cpool_reap_slot(s);
+}
+
+/* free the least-recently-parked live connection,
+   whichever kind it is; when nothing is validly
+   parked, stale records are forgotten instead (which
+   can still unblock a slot whose generation moved) */
+static void cpool_evict_any(void)
+{
+    int s, best = -1, kind = -1;
+    u64 bestat = 0;
+    for (s = 0; s < TCP_NCONN; s++) {
+        if (g_cpool[s].used &&
+            g_cpool[s].gen == g_tcp_gen[s] &&
+            TC[s].state == 2 &&
+            (best < 0 || g_cpool[s].at < bestat)) {
+            best = s;
+            kind = 0;
+            bestat = g_cpool[s].at;
+        }
+        if (tls_pool[s].parked &&
+            tls_park_valid(&tls_pool[s]) &&
+            (best < 0 || tls_pool[s].park_at < bestat)) {
+            best = s;
+            kind = 1;
+            bestat = tls_pool[s].park_at;
+        }
+    }
+    if (tser_park_valid() &&
+        (best < 0 || g_tser_at < bestat)) {
+        best = tls_serial.tcpi;
+        kind = 2;
+    }
+    if (best < 0) {
+        /* nothing validly parked: reap the dead ones
+           so their slots unblock (see cpool_reap_slot) */
+        for (s = 0; s < TCP_NCONN; s++)
+            cpool_reap_slot(s);
+        if (g_tser_parked && !tser_park_valid() &&
+            tls_serial.tcpi >= 0)
+            cpool_reap_slot(tls_serial.tcpi);
+        return;
+    }
+    if (kind == 0)
+        cpool_plain_close(best);
+    else if (kind == 1)
+        tls_par_release(&tls_pool[best]);
+    else
+        tser_close_parked();
+}
+
+/* page unload / navigation: close every parked
+   connection (the pool is page-scoped); dead parks
+   are reaped so their slots unblock for the next
+   page (see cpool_reap_slot) */
+static void cpool_clear_all(void)
+{
+    int s, n = 0;
+    for (s = 0; s < TCP_NCONN; s++) {
+        if (g_cpool[s].used &&
+            g_cpool[s].gen == g_tcp_gen[s] &&
+            TC[s].state == 2 && !TC[s].fin && !TC[s].rst) {
+            cpool_plain_close(s);
+            n++;
+        }
+        if (tls_pool[s].parked &&
+            tls_park_valid(&tls_pool[s])) {
+            tls_par_release(&tls_pool[s]);
+            n++;
+        }
+        cpool_reap_slot(s);
+    }
+    if (g_tser_parked) {
+        if (tser_park_valid()) {
+            tser_close_parked();
+            n++;
+        } else if (tls_serial.tcpi >= 0) {
+            cpool_reap_slot(tls_serial.tcpi);
+        }
+    }
+    if (n) {
+        u_puts("UI WEB pool clear n=");
+        u_dec((u64)n);
+        u_putc('\n');
+    }
 }
 
 /* ================= JS-S3: script network engine ======
@@ -22598,7 +26325,12 @@ static int tls_par_run(struct tls_pjob *jobs, int njobs,
    https requests (GET or POST) are in flight at once
    alongside http ones, sharing the four TC slots; a
    failure on one session (bad cert, timeout) fails
-   only that request. (JS-S3 ran https through the
+   only that request. DNS-S3: both halves adopt the
+   guest resolver for named hosts - https through the
+   shared TLS transport (see the TLS-S4 section), http
+   through jsf_launch's own route decision, with the
+   same marked fallback to the proxy route.
+   (JS-S3 ran https through the
    serial web_fetch_once walk, alone, after the http
    engine drained; that walk survives only under
    JSF_S2_SERIAL_BASELINE for A/B measurement.)
@@ -22611,7 +26343,12 @@ static int tls_par_run(struct tls_pjob *jobs, int njobs,
    loader uses. Completion is reported with
    js_net_deliver, in completion order exactly as
    before; page teardown aborts everything via
-   js_host_net_reset. */
+   js_host_net_reset. FETCH-S2 streams the final
+   response: head and decoded body chunks cross to
+   jsrun.c as they arrive (jsf_stream_scan), and
+   completion ends the stream (js_net_end); the
+   whole-body deliver remains for pre-head failures
+   and the serial baseline. */
 #define JSF_MAX 4
 #define JSF_MAXHOPS 5
 #define JSF_BODY_MAX 2048
@@ -22625,6 +26362,24 @@ struct jsf_job {
     int post;
     int hops;
     int https;
+    int reused;  /* CONN-S1: this attempt rides a
+                    claimed (parked) connection */
+    int retried; /* CONN-S1: the one stale-park heal
+                    already spent */
+    /* DNS-S3: http jobs only - this attempt's route
+       (via 1 = direct to dip, 0 = the proxy), decided
+       once per attempt (routed); dnsfb marks the one
+       permitted DNS fallback as spent. https jobs
+       carry their route on tj instead. IPV6-S2:
+       via 2 = direct to dip6 over IPv6; lit6 marks a
+       bracketed-literal attempt (never falls back),
+       exactly as in the plain image engine. */
+    int via;
+    u32 dip;
+    u8 dip6[16];
+    int lit6;
+    int dnsfb;
+    int routed;
     struct tls_pjob tj; /* the https session's job
                            (unused for http jobs) */
     char cur[WEB_URL_MAX];
@@ -22640,6 +26395,20 @@ struct jsf_job {
     char method[16];
     char hdrs[1024]; /* == jsrun.c JS_HDR_TEXT_MAX */
     char ctype[160];
+    /* FETCH-S2: per-attempt stream state (see
+       jsf_stream_scan below) */
+    int st_head;     /* head delivered to jsrun */
+    int st_nostream; /* redirect hop / bad head */
+    int st_broken;   /* chunk framing broke mid-body */
+    int st_hoff;
+    int st_chunked;
+    int st_cl;
+    int st_nobody;
+    int st_sent; /* decoded body bytes handed over */
+    int st_scan; /* chunked: raw cursor */
+    int st_left; /* chunked: data left, -1 = size line */
+    int st_up;   /* upload loaded last reported */
+    int st_up_done;
 };
 static struct jsf_job jsf_jobs[JSF_MAX];
 static u8 jsf_rx[JSF_MAX][NET_HTTP_CAP]
@@ -22652,6 +26421,229 @@ static u8 jsf_rx[JSF_MAX][NET_HTTP_CAP]
 static struct jsf_job jsf_hold;
 static int jsf_hold_used;
 #endif
+
+/* ================= FETCH-S2: streamed delivery ======
+   The head and the decoded body bytes of a script
+   request are handed to jsrun.c as they arrive, not
+   when the whole response lands: jsf_stream_scan runs
+   over the raw receive buffer (http c->rx, https
+   ps->resp) on every pump pass, parses the head once
+   it is whole, and extracts newly arrived body bytes
+   - Content-Length slicing, close-delimited slicing,
+   and an incremental de-chunker that delivers partial
+   chunk data as it lands. The buffer itself is never
+   mutated here; completion still runs the shared
+   split (cookie harvest, redirect walk) on a copy,
+   exactly as before, and then ends the stream instead
+   of delivering the whole body a second time.
+   A redirect head is never streamed: the fetch
+   promise must resolve with the FINAL response, so a
+   3xx-with-Location head (hops remaining) marks the
+   attempt nostream and the existing complete/redirect
+   path owns it. Upload progress reports request-body
+   bytes the peer has acknowledged (http, from
+   snd_una); https reports 0 at launch and the whole
+   body once the request is written (the TLS record
+   layer exposes no acknowledgement stream - stated). */
+static int jsf_head_location(const u8 *b, int hoff)
+{
+    int p = 0;
+    while (p + 1 < hoff &&
+           !(b[p] == '\r' && b[p + 1] == '\n'))
+        p++;
+    p += 2;
+    while (p < hoff) {
+        int ls = p;
+        while (p + 1 < hoff &&
+               !(b[p] == '\r' && b[p + 1] == '\n'))
+            p++;
+        if (p == ls)
+            break;
+        if (p - ls > 9 &&
+            web_ci_word(b + ls, "location:", 9)) {
+            int v = ls + 9;
+            while (v < p && b[v] == ' ')
+                v++;
+            if (v < p)
+                return 1;
+        }
+        p += 2;
+    }
+    return 0;
+}
+
+static void jsf_stream_scan(struct jsf_job *j,
+                            const u8 *b, int len)
+{
+    if (j->st_nostream || j->st_broken)
+        return;
+    if (!j->st_head) {
+        int hoff = web_head_end(b, len), status = 0,
+            i = 0, s, e, n;
+        static char hdrs[4096];
+        if (hoff < 0)
+            return;
+        while (i < hoff && b[i] != ' ')
+            i++;
+        i++;
+        while (i < hoff && b[i] >= '0' && b[i] <= '9') {
+            status = status * 10 + (b[i] - '0');
+            i++;
+        }
+        if (status < 100 || status > 999) {
+            j->st_nostream = 1; /* not an HTTP head; the
+                                   complete path owns
+                                   the failure */
+            return;
+        }
+        if (status >= 300 && status < 400 &&
+            j->hops < JSF_MAXHOPS &&
+            jsf_head_location(b, hoff)) {
+            j->st_nostream = 1; /* redirect hop: only
+                                   the final response
+                                   streams */
+            return;
+        }
+        j->st_head = 1;
+        j->st_hoff = hoff;
+        j->st_chunked = web_resp_chunked(b, hoff);
+        j->st_cl = j->st_chunked ? -1
+                                 : web_resp_cl(b, hoff);
+        j->st_nobody =
+            (status >= 100 && status < 200) ||
+            status == 204 || status == 304 ||
+            s_eq(j->method, "HEAD");
+        if (j->st_nobody && !s_eq(j->method, "HEAD")) {
+            j->st_chunked = 0;
+            j->st_cl = 0;
+        }
+        j->st_scan = hoff;
+        j->st_left = -1;
+        j->st_sent = 0;
+        s = 0;
+        while (s + 1 < hoff &&
+               !(b[s] == '\r' && b[s + 1] == '\n'))
+            s++;
+        s += 2;
+        e = hoff - 2;
+        n = e - s;
+        if (n < 0)
+            n = 0;
+        if (n > (int)sizeof(hdrs) - 1)
+            n = (int)sizeof(hdrs) - 1;
+        net_copy((u8 *)hdrs, b + s, n);
+        hdrs[n] = 0;
+        js_net_head(j->id, status, hdrs, n,
+                    j->st_chunked ? -1 : j->st_cl);
+    }
+    if (j->st_nobody)
+        return;
+    if (!j->st_chunked) {
+        int have = len - j->st_hoff, target, avail;
+        if (j->st_cl >= 0 && have > j->st_cl)
+            have = j->st_cl;
+        target = have;
+        avail = target - j->st_sent;
+        if (avail > 0) {
+            js_net_chunk(j->id,
+                         (const char *)b + j->st_hoff +
+                             j->st_sent,
+                         avail);
+            j->st_sent += avail;
+        }
+        return;
+    }
+    /* incremental de-chunking over b[st_scan, len) */
+    for (;;) {
+        if (j->st_left < 0) {
+            int p = j->st_scan, sz = 0, digits = 0, v;
+            while (p < len && (v = web_hexv(b[p])) >= 0) {
+                sz = sz * 16 + v;
+                p++;
+                digits++;
+                if (sz > (1 << 28)) {
+                    j->st_broken = 1;
+                    return;
+                }
+            }
+            if (!digits) {
+                if (p < len)
+                    j->st_broken = 1;
+                return; /* size line not in yet, or bad */
+            }
+            while (p < len && b[p] != '\n')
+                p++;
+            if (p >= len)
+                return; /* size line incomplete */
+            if (p - j->st_scan > 1024) {
+                j->st_broken = 1;
+                return;
+            }
+            j->st_scan = p + 1;
+            j->st_left = sz;
+            if (sz == 0)
+                return; /* terminal chunk; trailers
+                           are the complete path's */
+            continue;
+        }
+        if (j->st_left > 0) {
+            int avail = len - j->st_scan;
+            if (avail <= 0)
+                return;
+            if (avail > j->st_left)
+                avail = j->st_left;
+            js_net_chunk(j->id,
+                         (const char *)b + j->st_scan,
+                         avail);
+            j->st_scan += avail;
+            j->st_sent += avail;
+            j->st_left -= avail;
+            if (j->st_left > 0)
+                return;
+            continue;
+        }
+        /* st_left == 0: the chunk's trailing CRLF */
+        if (j->st_scan >= len)
+            return;
+        if (b[j->st_scan] == '\n') {
+            j->st_scan++;
+            j->st_left = -1;
+            continue;
+        }
+        if (b[j->st_scan] == '\r') {
+            if (j->st_scan + 1 >= len)
+                return;
+            if (b[j->st_scan + 1] == '\n') {
+                j->st_scan += 2;
+                j->st_left = -1;
+                continue;
+            }
+        }
+        j->st_broken = 1;
+        return;
+    }
+}
+
+/* reset the per-attempt stream state (redirect
+   requeue, heal requeue): the next attempt decides
+   streaming afresh; upload reporting restarts too */
+static void jsf_stream_reset(struct jsf_job *j)
+{
+    j->st_head = 0;
+    j->st_nostream = 0;
+    j->st_broken = 0;
+    j->st_hoff = 0;
+    j->st_chunked = 0;
+    j->st_cl = -1;
+    j->st_nobody = 0;
+    j->st_sent = 0;
+    j->st_scan = 0;
+    j->st_left = -1;
+    j->st_up = -1;
+    j->st_up_done = 0;
+    if (j->blen > 0)
+        js_net_upload(j->id, -1, j->blen);
+}
 
 static void jsf_marker(const char *what, int id,
                        const char *tail)
@@ -22682,9 +26674,16 @@ static void jsf_free(struct jsf_job *j)
 static void jsf_fail(struct jsf_job *j, const char *why)
 {
     int id = j->id;
+    int streamed = j->st_head;
     jsf_marker("err", id, why);
     jsf_free(j);
-    js_net_deliver(id, -1, "", 0, 0, 0);
+    /* FETCH-S2: a failure after the head ends the
+       stream with an error; before the head it is the
+       legacy whole-request failure */
+    if (streamed)
+        js_net_end(id, -1);
+    else
+        js_net_deliver(id, -1, "", 0, 0, 0);
 }
 
 /* one job's response is complete: split it in the
@@ -22697,6 +26696,10 @@ static void jsf_http_complete(struct jsf_job *j)
     static char loc[WEB_URL_MAX], nxt[WEB_URL_MAX];
     struct tcp_conn *c = &TC[j->slot];
     int st;
+    /* FETCH-S2: flush any body bytes the pump scan
+       has not handed over yet (completion can land in
+       the same pass as the last bytes) */
+    jsf_stream_scan(j, c->rx, c->rx_len);
     net_copy(net_httpbuf, c->rx, c->rx_len);
     web_scopy(g_ck_ctx_url, j->cur, WEB_URL_MAX);
     st = web_split_response(c->rx_len, loc,
@@ -22704,6 +26707,12 @@ static void jsf_http_complete(struct jsf_job *j)
     if (st >= 300 && st < 400 && loc[0] &&
         j->hops < JSF_MAXHOPS &&
         web_resolve(j->cur, loc, nxt) == 0) {
+        char name[256];
+        int port;
+        cpool_url_key(j->cur, name, (int)sizeof(name),
+                      &port); /* the OLD origin: the
+                        redirect's response parks under
+                        the URL that was fetched */
         if (st == 301 || st == 302 || st == 303) {
             j->post = 0; /* the browser downgrade rule */
             web_scopy(j->method, "GET",
@@ -22713,17 +26722,42 @@ static void jsf_http_complete(struct jsf_job *j)
         }
         web_scopy(j->cur, nxt, WEB_URL_MAX);
         j->hops++;
-        tcp_xclose(c);
+        cpool_plain_park_or_close(j->slot, c->rx,
+                                  c->rx_len, name, port,
+                                  j->via);
         j->slot = -1;
         j->phase = 0;
+        j->routed = 0; /* DNS-S3: the redirect target
+                          gets its own route decision */
+        j->dnsfb = 0;
+        jsf_stream_reset(j); /* FETCH-S2 */
         return;
     }
     if (st < 0) {
+        if (j->reused && !j->retried && !j->post &&
+            s_eq(j->method, "GET") && c->rx_len == 0) {
+            /* CONN-S1 heal: the claimed connection was
+               already gone (EOF before any byte) -
+               requeue fresh, once */
+            char name[256];
+            int port;
+            cpool_url_key(j->cur, name,
+                          (int)sizeof(name), &port);
+            cpool_marker("heal http", name, port);
+            tcp_xclose(c);
+            j->slot = -1;
+            j->phase = 0;
+            j->retried = 1;
+            jsf_stream_reset(j); /* FETCH-S2 */
+            return;
+        }
         jsf_fail(j, "why=proto");
         return;
     }
     {
         int id = j->id;
+        int streamed = j->st_head;
+        int broken = j->st_broken;
         char tail[64];
         int n = 0;
         const char *p = "status=";
@@ -22757,10 +26791,29 @@ static void jsf_http_complete(struct jsf_job *j)
                 tail[n++] = num[--tl];
         }
         tail[n] = 0;
+        /* CONN-S1: park the connection for the page's
+           next same-origin request when it is clean */
+        {
+            char name[256];
+            int port;
+            cpool_url_key(j->cur, name,
+                          (int)sizeof(name), &port);
+            cpool_plain_park_or_close(j->slot, c->rx,
+                                      c->rx_len, name,
+                                      port, j->via);
+            j->slot = -1; /* jsf_free must not close a
+                             parked connection */
+        }
         jsf_free(j);
         jsf_marker("done", id, tail);
-        js_net_deliver(id, st, g_http_body, g_http_len,
-                       g_resp_hdrs, g_resp_hdrs_len);
+        /* FETCH-S2: a streamed response ends; the body
+           already crossed in chunks */
+        if (streamed)
+            js_net_end(id, broken ? -1 : st);
+        else
+            js_net_deliver(id, st, g_http_body,
+                           g_http_len, g_resp_hdrs,
+                           g_resp_hdrs_len);
     }
 }
 
@@ -22782,14 +26835,73 @@ static int jsf_slot_free(int s)
 static void jsf_launch(struct jsf_job *j)
 {
     int s;
+    char name[256];
+    int port;
+    cpool_url_key(j->cur, name, (int)sizeof(name),
+                  &port);
+    /* DNS-S3: decide this attempt's route before the
+       claim scan (claims match on the route); a
+       resolve miss is marked here, at the commitment
+       point. IPV6-S2: dual-family decision and the
+       bracketed-literal route, as in the plain
+       image engine */
+    if (!j->routed) {
+        j->routed = 1;
+        j->via = 0;
+        j->lit6 = 0;
+        if (host6lit_parse(name, j->dip6)) {
+            j->via = 2;
+            j->lit6 = 1;
+        } else {
+            int r = dns_engine_route6(name, &j->dip,
+                                      j->dip6);
+            if (r == ROUTE_DIRECT4)
+                j->via = 1;
+            else if (r == ROUTE_DIRECT6)
+                j->via = 2;
+            else if (!web_host_is_ip4(name)) {
+                j->dnsfb = 1;
+                dns_fallback_marker(name);
+            }
+        }
+    }
+    /* CONN-S1: claim this origin's parked connection
+       first - it is already established, so the job
+       goes straight to the send phase */
+    s = cpool_plain_find(name, port, j->via);
+    if (s >= 0) {
+        j->slot = s;
+        TC[s].rx = jsf_rx[j - jsf_jobs];
+        TC[s].rx_len = 0;
+        j->reused = 1;
+        j->phase = 1;
+        j->t_start = j->t_tx = rd_cntpct();
+        cpool_marker("hit http", name, port);
+        return;
+    }
     for (s = TCP_NCONN - 1; s >= 0; s--)
         if (jsf_slot_free(s))
             break;
+    if (s < 0) {
+        /* every slot parked or busy: free the LRU park
+           and retry once (CONN-S1) */
+        cpool_evict_any();
+        for (s = TCP_NCONN - 1; s >= 0; s--)
+            if (jsf_slot_free(s))
+                break;
+    }
     if (s < 0)
         return;
     j->slot = s;
-    tcp_xstart(&TC[s], NET_WEB_IP, (u16)NET_WEB_PORT,
-               jsf_rx[j - jsf_jobs], NET_HTTP_CAP);
+    j->reused = 0;
+    if (j->via == 2)
+        tcp_xstart6(&TC[s], j->dip6, (u16)port,
+                    jsf_rx[j - jsf_jobs], NET_HTTP_CAP);
+    else
+        tcp_xstart(&TC[s], j->via ? j->dip : NET_WEB_IP,
+                   j->via ? (u16)port
+                          : (u16)NET_WEB_PORT,
+                   jsf_rx[j - jsf_jobs], NET_HTTP_CAP);
     j->phase = 1;
     j->t_start = j->t_tx = rd_cntpct();
 }
@@ -22805,6 +26917,43 @@ static void jsf_progress(struct jsf_job *j)
     c = &TC[j->slot];
     now = rd_cntpct();
     if (c->rst) {
+        if (j->phase == 1 && j->via && !j->dnsfb &&
+            !j->lit6) {
+            /* DNS-S3: the direct connect was refused -
+               fall back to the proxy route once,
+               marked. Phase 1 means no request bytes
+               have left the guest, so even a POST is
+               not replayed by the switch. IPV6-S2:
+               a literal attempt (lit6) never falls
+               back - it fails below. */
+            char name[256];
+            int port;
+            cpool_url_key(j->cur, name,
+                          (int)sizeof(name), &port);
+            j->dnsfb = 1;
+            j->via = 0;
+            dns_fallback_marker(name);
+            tcp_xclose(c);
+            j->slot = -1;
+            j->phase = 0;
+            return;
+        }
+        if (j->reused && !j->retried && !j->post &&
+            s_eq(j->method, "GET") && c->rx_len == 0) {
+            /* CONN-S1 heal: the claimed connection was
+               already gone - requeue fresh, once */
+            char name[256];
+            int port;
+            cpool_url_key(j->cur, name,
+                          (int)sizeof(name), &port);
+            cpool_marker("heal http", name, port);
+            tcp_xclose(c);
+            j->slot = -1;
+            j->phase = 0;
+            j->retried = 1;
+            jsf_stream_reset(j); /* FETCH-S2 */
+            return;
+        }
         jsf_fail(j, "why=rst");
         return;
     }
@@ -22812,11 +26961,18 @@ static void jsf_progress(struct jsf_job *j)
         if (c->state == 2) {
             /* FETCH-S1: one builder for every script
                request (byte-identical to req/req2 for
-               the legacy GET / urlencoded-POST shapes) */
-            j->req_len = web_build_req3(
-                j->cur, j->method, j->post, j->hdrs,
-                j->ctype, j->body, j->blen, j->req,
-                (int)sizeof(j->req));
+               the legacy GET / urlencoded-POST shapes);
+               DNS-S3: the origin-form twin on the
+               direct route */
+            j->req_len = j->via
+                ? web_build_req3_o(
+                      j->cur, j->method, j->post, j->hdrs,
+                      j->ctype, j->body, j->blen, j->req,
+                      (int)sizeof(j->req))
+                : web_build_req3(
+                      j->cur, j->method, j->post, j->hdrs,
+                      j->ctype, j->body, j->blen, j->req,
+                      (int)sizeof(j->req));
             if (j->req_len < 0) {
                 jsf_fail(j, "why=toobig");
                 return;
@@ -22826,8 +26982,30 @@ static void jsf_progress(struct jsf_job *j)
                       j->req_len);
             j->t_tx = now;
             j->phase = 2;
+            /* FETCH-S2: upload reporting opens */
+            if (j->blen > 0 && j->st_up < 0) {
+                j->st_up = 0;
+                js_net_upload(j->id, 0, j->blen);
+            }
         } else if (now - j->t_tx >= 2 * freq) {
             if (now - j->t_start >= 20 * freq) {
+                if (j->via && !j->dnsfb && !j->lit6) {
+                    /* DNS-S3: an unanswered direct
+                       connect falls back like a
+                       refused one */
+                    char name[256];
+                    int port;
+                    cpool_url_key(j->cur, name,
+                                  (int)sizeof(name),
+                                  &port);
+                    j->dnsfb = 1;
+                    j->via = 0;
+                    dns_fallback_marker(name);
+                    tcp_xclose(c);
+                    j->slot = -1;
+                    j->phase = 0;
+                    return;
+                }
                 jsf_fail(j, "why=timeout");
             } else {
                 tcp_xsyn(c);
@@ -22835,6 +27013,27 @@ static void jsf_progress(struct jsf_job *j)
             }
         }
     } else { /* receiving */
+        /* FETCH-S2: upload progress from the peer's
+           acknowledgements, then stream whatever body
+           bytes have landed */
+        if (j->blen > 0 && !j->st_up_done) {
+            int acked = (int)(c->snd_una - j->req_seq);
+            int loaded;
+            if (acked < 0)
+                acked = 0;
+            loaded = acked - (j->req_len - j->blen);
+            if (loaded < 0)
+                loaded = 0;
+            if (loaded > j->blen)
+                loaded = j->blen;
+            if (loaded != j->st_up) {
+                j->st_up = loaded;
+                js_net_upload(j->id, loaded, j->blen);
+                if (loaded >= j->blen)
+                    j->st_up_done = 1;
+            }
+        }
+        jsf_stream_scan(j, c->rx, c->rx_len);
         if (c->fin ||
             web_framing_done(c->rx, c->rx_len)) {
             jsf_http_complete(j);
@@ -22938,14 +27137,39 @@ static void jsf_tls_arm(struct jsf_job *j)
 static int jsf_tls_launch(struct jsf_job *j)
 {
     int s;
-    for (s = 0; s < TLS_PAR_N; s++)
+    /* CONN-S1: claim a parked session for this origin
+       before opening anything new */
+    if (tls_sess_try_claim(&j->tj, -1)) {
+        j->slot = j->tj.slot;
+        j->phase = 1;
+        if (j->blen > 0 && j->st_up < 0) {
+            j->st_up = 0;
+            js_net_upload(j->id, 0, j->blen);
+        }
+        return 1;
+    }
+    for (s = 0; s < TLS_PAR_N; s++) {
+        if (tls_pool[s].parked &&
+            !tls_park_valid(&tls_pool[s]))
+            tls_park_forget(&tls_pool[s]);
         if (!tls_pool[s].busy && TC[s].state == 0)
             break;
+    }
+    if (s == TLS_PAR_N) {
+        cpool_evict_any();
+        for (s = 0; s < TLS_PAR_N; s++)
+            if (!tls_pool[s].busy && TC[s].state == 0)
+                break;
+    }
     if (s == TLS_PAR_N)
         return 0;
     tls_sess_launch(&tls_pool[s], &j->tj, s, -1);
     j->slot = s;
     j->phase = 1;
+    if (j->blen > 0 && j->st_up < 0) {
+        j->st_up = 0;
+        js_net_upload(j->id, 0, j->blen);
+    }
     return 1;
 }
 
@@ -22958,6 +27182,7 @@ static void jsf_https_complete(struct jsf_job *j)
     static char loc[WEB_URL_MAX], nxt[WEB_URL_MAX];
     struct tls_pslot *ps = &tls_pool[j->slot];
     int st;
+    jsf_stream_scan(j, ps->resp, ps->resp_len);
     net_copy(net_httpbuf, ps->resp, ps->resp_len);
     web_scopy(g_ck_ctx_url, j->cur, WEB_URL_MAX);
     st = web_split_response(ps->resp_len, loc,
@@ -22974,13 +27199,30 @@ static void jsf_https_complete(struct jsf_job *j)
         }
         web_scopy(j->cur, nxt, WEB_URL_MAX);
         j->hops++;
-        tls_par_release(ps);
+        tls_sess_park_or_release(ps); /* CONN-S1: parks
+            under the OLD (name, port), as tls_par_run */
         j->slot = -1;
         j->phase = 0;
         jsf_tls_arm(j);
+        jsf_stream_reset(j); /* FETCH-S2 */
         return;
     }
     if (st < 0) {
+        if (j->tj.reused && !j->tj.retried && !j->post &&
+            s_eq(j->method, "GET") && ps->resp_len == 0) {
+            /* CONN-S1 heal: the claimed channel was
+               already gone (EOF before any byte) -
+               requeue fresh, once */
+            cpool_marker("heal https", j->tj.name,
+                         j->tj.port);
+            tls_par_release(ps);
+            j->slot = -1;
+            j->phase = 0;
+            jsf_tls_arm(j);
+            j->tj.retried = 1;
+            jsf_stream_reset(j); /* FETCH-S2 */
+            return;
+        }
         jsf_fail(j, "why=proto");
         return;
     }
@@ -23019,10 +27261,23 @@ static void jsf_https_complete(struct jsf_job *j)
                 tail[n++] = num[--tl];
         }
         tail[n] = 0;
-        jsf_free(j);
-        jsf_marker("done", id, tail);
-        js_net_deliver(id, st, g_http_body, g_http_len,
-                       g_resp_hdrs, g_resp_hdrs_len);
+        /* CONN-S1: park the channel for the page's next
+           same-origin request when it is clean */
+        tls_sess_park_or_release(ps);
+        j->slot = -1; /* jsf_free must not release a
+                         parked session */
+        {
+            int streamed = j->st_head;
+            int broken = j->st_broken;
+            jsf_free(j);
+            jsf_marker("done", id, tail);
+            if (streamed)
+                js_net_end(id, broken ? -1 : st);
+            else
+                js_net_deliver(id, st, g_http_body,
+                               g_http_len, g_resp_hdrs,
+                               g_resp_hdrs_len);
+        }
     }
 }
 
@@ -23041,10 +27296,39 @@ static void jsf_tls_progress(struct jsf_job *j)
     }
     r = tls_sess_step(&tls_pool[j->slot], &j->tj,
                       rd_cntpct(), freq);
+    /* FETCH-S2: https upload completes when the
+       request is written (phase 3 = reading); the
+       record layer exposes no ack stream */
+    if (j->blen > 0 && !j->st_up_done &&
+        j->tj.phase >= 3) {
+        j->st_up = j->blen;
+        j->st_up_done = 1;
+        js_net_upload(j->id, j->blen, j->blen);
+    }
+    if (r == 0)
+        jsf_stream_scan(j, tls_pool[j->slot].resp,
+                        tls_pool[j->slot].resp_len);
     if (r > 0)
         jsf_https_complete(j);
-    else if (r < 0)
+    else if (r < 0) {
+        struct tls_pslot *ps = &tls_pool[j->slot];
+        if (j->tj.reused && !j->tj.retried && !j->post &&
+            s_eq(j->method, "GET") && ps->resp_len == 0) {
+            /* CONN-S1 heal: the claimed channel died
+               before the first response byte - requeue
+               fresh, once (a POST never heals) */
+            cpool_marker("heal https", j->tj.name,
+                         j->tj.port);
+            tls_par_release(ps);
+            j->slot = -1;
+            j->phase = 0;
+            jsf_tls_arm(j);
+            j->tj.retried = 1;
+            jsf_stream_reset(j); /* FETCH-S2 */
+            return;
+        }
         jsf_fail(j, "why=tls");
+    }
 }
 #endif /* !JSF_S2_SERIAL_BASELINE */
 
@@ -23078,6 +27362,9 @@ static void jsf_start(struct jsf_job *j,
         j->body[k] = 0;
         j->blen = k;
     }
+    j->st_up = -1;
+    j->st_cl = -1;
+    j->st_left = -1;
     jsf_marker("start", j->id, j->cur);
 }
 
@@ -23202,6 +27489,10 @@ void js_host_net_reset(void)
 #ifdef JSF_S2_SERIAL_BASELINE
     jsf_hold_used = 0;
 #endif
+    /* CONN-S1: the pool is page-scoped - page teardown
+       (js_end_page runs on every navigation) closes
+       every parked connection */
+    cpool_clear_all();
 }
 
 /* FETCH-S1: cancel one in-flight request by id (the
@@ -23235,10 +27526,17 @@ void js_host_net_cancel(int id)
    send / close requests and reports events, in the JSF
    mould: one ws_pump pass per UI pass while the browser
    is foreground, events delivered as JS bursts).
-   Both schemes ride the web proxy's CONNECT tunnel -
+   Both schemes rode the web proxy's CONNECT tunnel -
    the same route https uses: ws:// runs the upgrade
    handshake in cleartext inside the tunnel, wss://
-   runs the guest TLS stack inside it. Plain sockets
+   runs the guest TLS stack inside it. DNS-S4 adds the
+   resolver-first route every other engine already
+   had: a named host is resolved at start and dialed
+   directly (the upgrade, or the TLS handshake then
+   the upgrade, straight to the resolved address; SNI
+   and certificate naming stay on the original host),
+   and only a connect-stage failure reroutes the
+   attempt through the proxy, marked. Plain sockets
    advance incrementally on TCP engine slots; a wss
    handshake runs synchronously at connect time (the
    JSF serial-https precedent) on a DEDICATED tls_conn
@@ -23273,6 +27571,30 @@ struct ws_conn {
     int slot;
     char host[256];
     int port;
+    /* DNS-S4 route state: direct=1 when host is a name
+       the resolver answered and dip holds its address -
+       the connection (and, for wss, the TLS session on
+       top of it) dials dip:port directly, no CONNECT;
+       the TLS layer still authenticates the original
+       name (tcfg.server_name is w->host, never the
+       dialed IP). direct=0 is the WS-S1 proxy route.
+       dnsfb records that the one permitted fallback -
+       a direct attempt whose TCP connect failed - has
+       been taken and marked; a resolve miss sets it at
+       start instead, so the marker prints exactly once
+       per connection. IPV6-S2: dfam is the route class
+       (0 proxy, 4 direct IPv4, 6 direct IPv6 - direct
+       is dfam != 0) and dip6 the v6 dial target;
+       host6lit marks a bracketed-literal URL, whose
+       host text is the bare literal (w->host - the
+       authority builder re-adds the brackets) and
+       which never resolves and never falls back. */
+    int direct;
+    u32 dip;
+    u8 dip6[16];
+    int dfam;
+    int host6lit;
+    int dnsfb;
     char path[WEB_URL_MAX];
     char key[28]; /* base64 of the 16-byte nonce */
     u64 t_start, t_close;
@@ -23631,8 +27953,14 @@ static void ws_authority(struct ws_conn *w, char *out)
 {
     int n = 0, def = w->secure ? 443 : 80;
     const char *s = w->host;
+    if (w->host6lit)
+        out[n++] = '['; /* IPV6-S2: the authority form
+                           keeps the brackets w->host
+                           itself dropped */
     while (*s)
         out[n++] = *s++;
+    if (w->host6lit)
+        out[n++] = ']';
     if (w->port != def) {
         out[n++] = ':';
         ws_cat_dec(out, &n, w->port);
@@ -23984,20 +28312,67 @@ static void ws_compact(struct ws_conn *w)
 }
 
 /* ----- per-socket progress ----- */
+/* DNS-S4: a direct attempt whose TCP connect failed
+   (refused, or no answer inside the connect window)
+   switches to the proxy route once, marked - the
+   DNS-S3 engines' rule restated for the WS engine.
+   Nothing has been sent on the direct route (no
+   upgrade bytes, no TLS), so the restart is clean:
+   close the slot, redial the proxy, phase 1 again.
+   Failures past this point - the TLS handshake, the
+   upgrade proof - never fall back. */
+static void ws_dns_fallback(struct ws_conn *w, u64 now)
+{
+    w->dnsfb = 1;
+    w->direct = 0;
+    w->dfam = 0;
+    dns_fallback_marker(w->host);
+    tcp_xclose(&TC[w->slot]);
+    w->tx_active = 0;
+    tcp_xstart(&TC[w->slot], NET_WEB_IP,
+               (u16)NET_WEB_PORT,
+               w->secure ? w->tstage : w->stream,
+               w->secure ? WS_STAGE_CAP : WS_STREAM_CAP);
+    w->t_start = now;
+    w->tx_t = now;
+    w->phase = 1;
+}
+
 static void ws_progress(struct ws_conn *w)
 {
     struct tcp_conn *c = &TC[w->slot];
     u64 now = rd_cntpct(), freq = rd_cntfrq();
     if (!freq)
         freq = 62500000;
-    if (c->rst && w->phase != 5) {
+    if (c->rst && w->phase != 5 &&
+        !(w->phase == 1 && w->direct && !w->dnsfb &&
+          !w->host6lit)) {
+        /* a phase-1 rst on a direct attempt whose
+           fallback is still unspent is not a failure
+           yet: the phase-1 case below reroutes it
+           (DNS-S4). IPV6-S2: a literal attempt has no
+           fallback to spend - it fails here. */
         ws_fail(w, "why=rst");
         return;
     }
     ws_tx_progress(w);
     switch (w->phase) {
-    case 1: /* TCP to the proxy */
-        if (c->state == 2) {
+    case 1: /* TCP connect: to the proxy (CONNECT
+               follows), or - the DNS-S4 direct route -
+               straight to the resolved address, where
+               the upgrade follows at once */
+        if (c->state == 2 && w->direct) {
+            if (!w->secure) {
+                w->s_len = c->rx_len;
+                w->s_off = 0;
+            }
+            if (ws_after_connect(w, 0) != 0) {
+                /* a failed TLS handshake is past the
+                   one fallback point: final (DNS-S4) */
+                ws_fail(w, "why=tls");
+                return;
+            }
+        } else if (c->state == 2) {
             static char req[512];
             static char auth[320];
             int n = 0;
@@ -24022,8 +28397,17 @@ static void ws_progress(struct ws_conn *w)
             req[n] = 0;
             ws_tx_send(w, (const u8 *)req, n);
             w->phase = 2;
-        } else if (now - w->t_start >= 20 * freq) {
-            ws_fail(w, "why=timeout");
+        } else if (c->rst ||
+                   now - w->t_start >= 20 * freq) {
+            if (w->direct && !w->dnsfb &&
+                !w->host6lit) {
+                /* connect-stage failure on the direct
+                   route: reroute via the proxy, once,
+                   marked (DNS-S4) */
+                ws_dns_fallback(w, now);
+                return;
+            }
+            ws_fail(w, c->rst ? "why=rst" : "why=timeout");
             return;
         } else if (now - w->tx_t >= 2 * freq) {
             /* tx_t doubles as the SYN timer here */
@@ -24175,11 +28559,26 @@ static int ws_parse_url(struct ws_conn *w,
     } else {
         return -1;
     }
-    while (*p && *p != '/' && *p != ':' && n < 250)
-        w->host[n++] = *p++;
-    w->host[n] = 0;
-    if (!w->host[0])
-        return -1;
+    if (*p == '[') {
+        /* IPV6-S2: a bracketed IPv6 literal - the host
+           is the bare literal (the TLS layer's name;
+           the authority builder re-adds the brackets)
+           and the port follows the closing bracket */
+        p++;
+        while (*p && *p != ']' && n < 250)
+            w->host[n++] = *p++;
+        w->host[n] = 0;
+        if (!w->host[0] || *p != ']')
+            return -1;
+        w->host6lit = 1;
+        p++;
+    } else {
+        while (*p && *p != '/' && *p != ':' && n < 250)
+            w->host[n++] = *p++;
+        w->host[n] = 0;
+        if (!w->host[0])
+            return -1;
+    }
     if (*p == ':') {
         int v = 0;
         p++;
@@ -24220,9 +28619,67 @@ static void ws_start(struct ws_conn *w,
     w->slot = s;
     tls_rng_bytes(0, raw, 16);
     b64_encode((const char *)raw, 16, w->key);
-    tcp_xstart(&TC[s], NET_WEB_IP, (u16)NET_WEB_PORT,
-               w->secure ? w->tstage : w->stream,
-               w->secure ? WS_STAGE_CAP : WS_STREAM_CAP);
+    /* DNS-S4: the resolver reaches the last engine.
+       A named host is resolved first (dns_engine_route,
+       the helper the DNS-S3 fetch engines share): on
+       an answer the attempt dials the address directly
+       - plain TCP for ws, TCP then a TLS handshake for
+       wss, with SNI and certificate naming still on
+       w->host - and only a connect-stage failure may
+       reroute it to the proxy (ws_dns_fallback). A
+       resolve miss commits to the proxy here and is
+       marked here, once. Literal-IP hosts never
+       resolve and keep the proxy route unmarked, as
+       everywhere else. The resolver is synchronous, so
+       the launch pays at most one query: with two
+       sockets per page the second start reads the
+       cache (the DNS-S3 merging argument).
+       IPV6-S2: the decision is the shared dual-family
+       one (dns_engine_route6 - A first, AAAA when A
+       gave nothing), and a bracketed IPv6 literal
+       dials direct with no decision at all. */
+    w->direct = 0;
+    w->dip = 0;
+    w->dfam = 0;
+    w->dnsfb = 0;
+    if (w->host6lit) {
+        /* IPV6-S2: the literal is the whole decision -
+           dial it direct, never resolve, never fall
+           back (an unparseable literal keeps the proxy
+           route, whose CONNECT will fail on the name) */
+        if (ip6_parse(w->host, w->dip6) == 0) {
+            w->direct = 1;
+            w->dfam = 6;
+        }
+    } else {
+        /* IPV6-S2: the shared dual-family decision -
+           A first, AAAA when A gave nothing */
+        int r = dns_engine_route6(w->host, &w->dip,
+                                  w->dip6);
+        if (r == ROUTE_DIRECT4) {
+            w->direct = 1;
+            w->dfam = 4;
+        } else if (r == ROUTE_DIRECT6) {
+            w->direct = 1;
+            w->dfam = 6;
+        } else if (!web_host_is_ip4(w->host)) {
+            w->dnsfb = 1;
+            dns_fallback_marker(w->host);
+        }
+    }
+    if (w->dfam == 6)
+        tcp_xstart6(&TC[s], w->dip6, (u16)w->port,
+                    w->secure ? w->tstage : w->stream,
+                    w->secure ? WS_STAGE_CAP
+                              : WS_STREAM_CAP);
+    else
+        tcp_xstart(&TC[s],
+                   w->direct ? w->dip : NET_WEB_IP,
+                   w->direct ? (u16)w->port
+                             : (u16)NET_WEB_PORT,
+                   w->secure ? w->tstage : w->stream,
+                   w->secure ? WS_STAGE_CAP
+                             : WS_STREAM_CAP);
     w->t_start = rd_cntpct();
     w->tx_t = w->t_start;
     w->phase = 1;
@@ -24662,6 +29119,7 @@ static void web_flush_line(void)
     L->img = 0;
     L->field = -1;
     L->pic = -1;
+        L->canv = -1;
     L->align = g_web_lalign;
     L->bg = g_web_lbg;
     L->bg_op = g_web_lbg_op;
@@ -27116,15 +31574,21 @@ static int css_track_list(const char *v, int *kind,
             /* GRID-S2: the copies' line names land on
                the expanded lines; the line two copies
                share takes both copies' names for it */
+            {
+                int base = n;
+                for (r = 0; r < cnt; r++) {
+                    int lj, k2;
+                    for (lj = 0; lj <= sn; lj++)
+                        for (k2 = 0;
+                             k2 < WEB_GRID_NPERLINE; k2++)
+                            if (sln[lj][k2][0] &&
+                                grid_ln_add(
+                                    ln, base + r * sn + lj,
+                                    sln[lj][k2]) < 0)
+                                return -1;
+                }
+            }
             for (r = 0; r < cnt; r++) {
-                int lj, k2;
-                for (lj = 0; lj <= sn; lj++)
-                    for (k2 = 0; k2 < WEB_GRID_NPERLINE;
-                         k2++)
-                        if (sln[lj][k2][0] &&
-                            grid_ln_add(ln, n + r * sn + lj,
-                                        sln[lj][k2]) < 0)
-                            return -1;
                 for (k = 0; k < sn; k++) {
                     kind[n] = sk[k];
                     val[n] = sv[k];
@@ -27144,97 +31608,124 @@ static int css_track_list(const char *v, int *kind,
     return n;
 }
 
-/* CSS-S9: one side of a grid-column / grid-row value:
-   an integer line >= 1 (negative lines are outside
-   the subset and fail), "span N", or "auto". Fills
-   *line (0 = auto) and *span (0 = not a span side). */
-static int css_grid_side(const char *t, int *line,
-                         int *span)
+/* GRID-S2: one side of a grid-column / grid-row /
+   grid-area value, parsed into a web_gref. Grammar
+   (the CSS <grid-line> subset): "auto"; an integer
+   line >= 1 (negative lines stay outside the subset
+   and fail, as in CSS-S9); "span N"; a custom-ident
+   (a line name, occurrence 1); a name and an integer
+   in either order (the Nth line of that name); and
+   the span forms of the last three ("span name",
+   "span name N", "span N name"). */
+static int css_grid_ref(const char *t, struct web_gref *R)
 {
-    int i = 0, n = 0, any = 0;
-    while (t[i] == ' ' || t[i] == '\t')
-        i++;
-    *line = 0;
-    *span = 0;
-    if (!t[i])
-        return 0;
-    if (s_eq(t + i, "auto"))
-        return 1;
-    if (t[i] == 's' && t[i + 1] == 'p' && t[i + 2] == 'a' &&
-        t[i + 3] == 'n' &&
-        (t[i + 4] == ' ' || t[i + 4] == '\t')) {
-        i += 4;
+    char w[3][WEB_GRID_NAMELEN + 4];
+    int nw = 0, i = 0, k, isspan = 0, i0 = 0;
+    int num = -1, hasname = 0;
+    R->kind = 0;
+    R->num = 0;
+    R->oexp = 0;
+    R->name[0] = 0;
+    while (t[i]) {
+        int tn = 0;
         while (t[i] == ' ' || t[i] == '\t')
             i++;
-        while (t[i] >= '0' && t[i] <= '9') {
-            n = n * 10 + t[i] - '0';
-            i++;
-            any = 1;
-        }
-        if (!any || t[i] || n < 1)
+        if (!t[i])
+            break;
+        if (nw >= 3)
             return 0;
-        *span = n;
-        return 1;
+        while (t[i] && t[i] != ' ' && t[i] != '\t') {
+            if (tn < (int)sizeof w[0] - 1)
+                w[nw][tn++] = t[i];
+            else
+                return 0;
+            i++;
+        }
+        w[nw][tn] = 0;
+        nw++;
     }
-    if (t[i] == '+')
-        i++;
-    while (t[i] >= '0' && t[i] <= '9') {
-        n = n * 10 + t[i] - '0';
-        i++;
-        any = 1;
-    }
-    if (!any || t[i] || n < 1)
+    if (nw == 0)
         return 0;
-    *line = n;
+    if (s_eq(w[0], "span")) {
+        isspan = 1;
+        i0 = 1;
+        if (nw == 1)
+            return 0;
+    }
+    if (!isspan && nw == 1 && s_eq(w[0], "auto"))
+        return 1; /* kind 0 */
+    for (k = i0; k < nw; k++) {
+        const char *s2 = w[k];
+        int j = 0, v = 0, digs = 0;
+        if (s2[0] == '+')
+            j++;
+        while (s2[j] >= '0' && s2[j] <= '9') {
+            v = v * 10 + s2[j] - '0';
+            j++;
+            digs = 1;
+        }
+        if (digs && !s2[j]) {
+            if (num >= 0)
+                return 0;
+            num = v;
+            continue;
+        }
+        if (!grid_ident_ok(s2) || hasname)
+            return 0;
+        hasname = 1;
+        web_scopy(R->name, s2, WEB_GRID_NAMELEN);
+    }
+    if (isspan) {
+        if (hasname) {
+            R->kind = 4;
+            R->num = num > 0 ? num : 1;
+            R->oexp = num > 0;
+        } else {
+            if (num < 1)
+                return 0;
+            R->kind = 2;
+            R->num = num;
+        }
+    } else {
+        if (hasname) {
+            R->kind = 3;
+            R->num = num > 0 ? num : 1;
+            R->oexp = num > 0;
+        } else if (num >= 1) {
+            R->kind = 1;
+            R->num = num;
+        } else
+            return 0;
+    }
     return 1;
 }
 
-/* CSS-S9: a grid-column / grid-row shorthand value:
-   one side, or two sides around '/'. Resolves to a
-   1-based start line (0 = auto) and a span >= 1.
-   Returns 0 when the value is outside the subset. */
-static int css_grid_place(const char *v, int *start,
-                          int *span)
+/* the (line, span) view of a numeric ref: line 0 =
+   auto, span 0 = not a span side */
+static void grid_ref_ls(const struct web_gref *R,
+                        int *line, int *span)
 {
-    char a[28], b[28];
-    int i = 0, n = 0, has_b = 0;
-    int la, sa, lb, sb;
-    while (v[i] && v[i] != '/' && n < (int)sizeof a - 1)
-        a[n++] = v[i++];
-    while (n > 0 && (a[n - 1] == ' ' || a[n - 1] == '\t'))
-        n--;
-    a[n] = 0;
-    if (v[i] == '/') {
-        i++;
-        n = 0;
-        while (v[i] && n < (int)sizeof b - 1)
-            b[n++] = v[i++];
-        while (n > 0 && (b[n - 1] == ' ' || b[n - 1] == '\t'))
-            n--;
-        b[n] = 0;
-        has_b = 1;
-    } else if (v[i]) {
+    *line = R->kind == 1 ? R->num : 0;
+    *span = R->kind == 2 ? R->num : 0;
+}
+
+/* CSS-S9's combination of two numeric sides (line /
+   span pairs, 0 = absent) into a 1-based start line
+   (0 = auto) and a span >= 1. Unchanged semantics;
+   GRID-S2 runs the same combination at plan time on
+   name-resolved lines. */
+static int css_grid_combine(int la, int sa, int lb,
+                            int sb, int *start,
+                            int *span)
+{
+    if (sa > 0 && sb > 0) {
+        /* span / span is invalid (CSS-S9 dropped the
+           declaration; the plan-time resolver degrades
+           to auto / span 1 instead) */
+        *start = 0;
+        *span = 1;
         return 0;
     }
-    if (!css_grid_side(a, &la, &sa))
-        return 0;
-    if (!has_b) {
-        if (sa > 0) {
-            *start = 0;
-            *span = sa;
-        } else if (la > 0) {
-            *start = la;
-            *span = 1;
-        } else {
-            *start = 0;
-            *span = 1;
-        }
-        return 1;
-    }
-    if (!css_grid_side(b, &lb, &sb))
-        return 0;
-    if (sa > 0 && sb > 0)
-        return 0; /* span / span is invalid */
     if (la > 0 && lb > 0) {
         if (lb > la) {
             *start = la;
@@ -27260,8 +31751,11 @@ static int css_grid_place(const char *v, int *start,
             sp += st - 1;
             st = 1;
         }
-        if (sp < 1)
+        if (sp < 1) {
+            *start = 0;
+            *span = 1;
             return 0;
+        }
         *start = st;
         *span = sp;
         return 1;
@@ -27272,9 +31766,13 @@ static int css_grid_place(const char *v, int *start,
         return 1;
     }
     if (lb > 0) { /* A auto, B a line: span 1 ending
-                     at B */
-        if (lb < 2)
+                     at B (line 1 has no track before
+                     it: invalid, as in CSS-S9) */
+        if (lb < 2) {
+            *start = 0;
+            *span = 1;
             return 0;
+        }
         *start = lb - 1;
         *span = 1;
         return 1;
@@ -27284,10 +31782,255 @@ static int css_grid_place(const char *v, int *start,
         *span = sb;
         return 1;
     }
+    if (sa > 0) { /* A span, B auto */
+        *start = 0;
+        *span = sa;
+        return 1;
+    }
     /* both auto */
     *start = 0;
     *span = 1;
     return 1;
+}
+
+/* GRID-S2: a grid-column / grid-row shorthand value:
+   one side, or two sides around '/'. When every side
+   is numeric the value resolves on the spot (CSS-S9's
+   outcome, *def = 0); when any side names a line, the
+   two refs are carried verbatim (*def = 1) for the
+   plan-time resolver. A single named side is copied
+   to the other side, as the shorthand grammar
+   requires (grid-column: foo means start and end are
+   both "foo"); a single span-name side leaves the
+   start automatic. Returns 0 outside the subset. */
+static int css_grid_place2(const char *v, int *start,
+                           int *span,
+                           struct web_gref *ra,
+                           struct web_gref *rb,
+                           int *def)
+{
+    char a[44], b[44];
+    int i = 0, n = 0, has_b = 0;
+    struct web_gref A, B;
+    int la, sa, lb, sb;
+    while (v[i] && v[i] != '/' && n < (int)sizeof a - 1)
+        a[n++] = v[i++];
+    while (n > 0 && (a[n - 1] == ' ' || a[n - 1] == '\t'))
+        n--;
+    a[n] = 0;
+    if (v[i] == '/') {
+        i++;
+        n = 0;
+        while (v[i] && n < (int)sizeof b - 1)
+            b[n++] = v[i++];
+        while (n > 0 && (b[n - 1] == ' ' ||
+                         b[n - 1] == '\t'))
+            n--;
+        b[n] = 0;
+        has_b = 1;
+    } else if (v[i]) {
+        return 0;
+    }
+    if (!css_grid_ref(a, &A))
+        return 0;
+    if (!has_b) {
+        if (A.kind == 3) {
+            *ra = A;
+            *rb = A;
+            *def = 1;
+            *start = 0;
+            *span = 1;
+            return 1;
+        }
+        if (A.kind == 4) {
+            ra->kind = 0;
+            ra->num = 0;
+            ra->oexp = 0;
+            ra->name[0] = 0;
+            *rb = A;
+            *def = 1;
+            *start = 0;
+            *span = 1;
+            return 1;
+        }
+        grid_ref_ls(&A, &la, &sa);
+        if (!css_grid_combine(la, sa, 0, 0, start, span))
+            return 0;
+        *def = 0;
+        return 1;
+    }
+    if (!css_grid_ref(b, &B))
+        return 0;
+    if (A.kind >= 3 || B.kind >= 3) {
+        *ra = A;
+        *rb = B;
+        *def = 1;
+        *start = 0;
+        *span = 1;
+        return 1;
+    }
+    grid_ref_ls(&A, &la, &sa);
+    grid_ref_ls(&B, &lb, &sb);
+    if (sa > 0 && sb > 0)
+        return 0; /* span / span is invalid */
+    if (!css_grid_combine(la, sa, lb, sb, start, span))
+        return 0;
+    *def = 0;
+    return 1;
+}
+
+/* GRID-S2: switch one axis of a declaration from the
+   numeric (start, span) form to the deferred ref
+   form, preserving the placement accumulated so far:
+   a definite start becomes line / line+span refs, an
+   auto start with a span becomes a span ref. */
+static void grid_axis_defer(struct web_cssdecl *d,
+                            int iscol)
+{
+    int s = iscol ? d->gcol_s : d->grow_s;
+    int sp = iscol ? d->gcol_span : d->grow_span;
+    struct web_gref *ra = iscol ? &d->gcol_ra
+                                : &d->grow_ra;
+    struct web_gref *rb = iscol ? &d->gcol_rb
+                                : &d->grow_rb;
+    ra->kind = 0;
+    ra->num = 0;
+    ra->oexp = 0;
+    ra->name[0] = 0;
+    *rb = *ra;
+    if (s > 0) {
+        ra->kind = 1;
+        ra->num = s;
+        rb->kind = 1;
+        rb->num = s + (sp >= 1 ? sp : 1);
+    } else if (sp > 1) {
+        ra->kind = 2;
+        ra->num = sp;
+    }
+    if (iscol)
+        d->gcol_def = 1;
+    else
+        d->grow_def = 1;
+}
+
+/* GRID-S2: grid-template-areas. Parses the string
+   rows into area rectangles (ar, at most
+   WEB_GRID_MAXAREAS), validating as the spec
+   requires: every row the same column count, and
+   each name's cells forming one filled rectangle -
+   any violation invalidates the WHOLE declaration
+   (returns -1), never a partial set. "none" is a
+   valid empty value (returns 0). Row strings are
+   capped by the engine's track/column caps (8 rows,
+   12 columns) and the 96-byte declaration value
+   buffer upstream. */
+static int css_grid_areas(const char *v,
+                          struct web_garea *ar,
+                          int *prows, int *pcols)
+{
+    char names[WEB_GRID_MAXAREAS][WEB_GRID_NAMELEN];
+    unsigned char cells[WEB_GRID_MAXTRACK]
+                         [WEB_GRID_MAXCOLS];
+    int nn = 0, rows = 0, cols = -1, i = 0, k;
+    if (s_eq(v, "none")) {
+        *prows = 0;
+        *pcols = 0;
+        return 0;
+    }
+    while (v[i]) {
+        char q;
+        int c = 0;
+        while (v[i] == ' ' || v[i] == '\t')
+            i++;
+        if (!v[i])
+            break;
+        if (v[i] != '"' && v[i] != '\'')
+            return -1;
+        q = v[i++];
+        if (rows >= WEB_GRID_MAXTRACK)
+            return -1;
+        while (v[i] && v[i] != q) {
+            char tok[WEB_GRID_NAMELEN];
+            int tn = 0, dots;
+            while (v[i] == ' ' || v[i] == '\t')
+                i++;
+            if (!v[i] || v[i] == q)
+                break;
+            while (v[i] && v[i] != q && v[i] != ' ' &&
+                   v[i] != '\t') {
+                if (tn >= WEB_GRID_NAMELEN - 1)
+                    return -1;
+                tok[tn++] = v[i++];
+            }
+            tok[tn] = 0;
+            if (c >= WEB_GRID_MAXCOLS)
+                return -1;
+            dots = tn > 0;
+            for (k = 0; k < tn; k++)
+                if (tok[k] != '.')
+                    dots = 0;
+            if (dots) {
+                cells[rows][c] = 0;
+            } else {
+                int idx = -1;
+                if (!grid_ident_ok(tok))
+                    return -1;
+                for (k = 0; k < nn; k++)
+                    if (s_eq(names[k], tok)) {
+                        idx = k;
+                        break;
+                    }
+                if (idx < 0) {
+                    if (nn >= WEB_GRID_MAXAREAS)
+                        return -1;
+                    idx = nn++;
+                    web_scopy(names[idx], tok,
+                              WEB_GRID_NAMELEN);
+                }
+                cells[rows][c] = (unsigned char)(idx + 1);
+            }
+            c++;
+        }
+        if (v[i] != q)
+            return -1;
+        i++;
+        if (c == 0)
+            return -1;
+        if (cols < 0)
+            cols = c;
+        else if (c != cols)
+            return -1;
+        rows++;
+    }
+    if (rows == 0)
+        return -1;
+    for (k = 0; k < nn; k++) {
+        int r1 = WEB_GRID_MAXTRACK, c1 = WEB_GRID_MAXCOLS;
+        int r2 = -1, c2 = -1, r, c;
+        for (r = 0; r < rows; r++)
+            for (c = 0; c < cols; c++)
+                if (cells[r][c] == k + 1) {
+                    if (r < r1) r1 = r;
+                    if (r > r2) r2 = r;
+                    if (c < c1) c1 = c;
+                    if (c > c2) c2 = c;
+                }
+        if (r2 < 0)
+            return -1;
+        for (r = r1; r <= r2; r++)
+            for (c = c1; c <= c2; c++)
+                if (cells[r][c] != k + 1)
+                    return -1; /* not a rectangle */
+        web_scopy(ar[k].name, names[k],
+                  WEB_GRID_NAMELEN);
+        ar[k].r1 = (short)r1;
+        ar[k].c1 = (short)c1;
+        ar[k].rs = (short)(r2 - r1 + 1);
+        ar[k].cs = (short)(c2 - c1 + 1);
+    }
+    *prows = rows;
+    *pcols = cols;
+    return nn;
 }
 
 static void css_apply_decl(struct web_cssdecl *d,
@@ -27936,10 +32679,16 @@ static void css_apply_decl(struct web_cssdecl *d,
             }
         }
     } else if (s_eq(prop, "grid-template-columns")) {
-        /* CSS-S9 */
+        /* CSS-S9; GRID-S2 collects the line names */
         int k[WEB_GRID_MAXTRACK], vv[WEB_GRID_MAXTRACK],
             mn[WEB_GRID_MAXTRACK];
-        int n = css_track_list(val, k, vv, mn), i2;
+        char ln[WEB_GRID_NLINES][WEB_GRID_NPERLINE]
+               [WEB_GRID_NAMELEN];
+        int n, i2, i3, i4;
+        for (i2 = 0; i2 < WEB_GRID_NLINES; i2++)
+            for (i3 = 0; i3 < WEB_GRID_NPERLINE; i3++)
+                ln[i2][i3][0] = 0;
+        n = css_track_list(val, k, vv, mn, ln);
         if (n > 0) {
             d->has_gtc = 1;
             d->gtc_n = n;
@@ -27948,11 +32697,24 @@ static void css_apply_decl(struct web_cssdecl *d,
                 d->gtc_val[i2] = i2 < n ? vv[i2] : 0;
                 d->gtc_min[i2] = i2 < n ? mn[i2] : 0;
             }
+            for (i2 = 0; i2 < WEB_GRID_NLINES; i2++)
+                for (i3 = 0; i3 < WEB_GRID_NPERLINE;
+                     i3++)
+                    for (i4 = 0; i4 < WEB_GRID_NAMELEN;
+                         i4++)
+                        d->gtc_ln[i2][i3][i4] =
+                            ln[i2][i3][i4];
         }
     } else if (s_eq(prop, "grid-template-rows")) {
         int k[WEB_GRID_MAXTRACK], vv[WEB_GRID_MAXTRACK],
             mn[WEB_GRID_MAXTRACK];
-        int n = css_track_list(val, k, vv, mn), i2;
+        char ln[WEB_GRID_NLINES][WEB_GRID_NPERLINE]
+               [WEB_GRID_NAMELEN];
+        int n, i2, i3, i4;
+        for (i2 = 0; i2 < WEB_GRID_NLINES; i2++)
+            for (i3 = 0; i3 < WEB_GRID_NPERLINE; i3++)
+                ln[i2][i3][0] = 0;
+        n = css_track_list(val, k, vv, mn, ln);
         if (n > 0) {
             d->has_gtr = 1;
             d->gtr_n = n;
@@ -27961,74 +32723,245 @@ static void css_apply_decl(struct web_cssdecl *d,
                 d->gtr_val[i2] = i2 < n ? vv[i2] : 0;
                 d->gtr_min[i2] = i2 < n ? mn[i2] : 0;
             }
+            for (i2 = 0; i2 < WEB_GRID_NLINES; i2++)
+                for (i3 = 0; i3 < WEB_GRID_NPERLINE;
+                     i3++)
+                    for (i4 = 0; i4 < WEB_GRID_NAMELEN;
+                         i4++)
+                        d->gtr_ln[i2][i3][i4] =
+                            ln[i2][i3][i4];
+        }
+    } else if (s_eq(prop, "grid-template-areas")) {
+        /* GRID-S2 */
+        struct web_garea ar[WEB_GRID_MAXAREAS];
+        int rows = 0, cols = 0;
+        int n = css_grid_areas(val, ar, &rows, &cols), i2;
+        if (n >= 0) {
+            d->has_gareas = 1;
+            d->gareas_n = n;
+            d->garea_rows = rows;
+            d->garea_cols = cols;
+            for (i2 = 0; i2 < WEB_GRID_MAXAREAS; i2++)
+                d->gareas[i2] = i2 < n ? ar[i2]
+                    : d->gareas[i2];
         }
     } else if (s_eq(prop, "grid-column")) {
-        int st2, sp2;
-        if (css_grid_place(val, &st2, &sp2)) {
+        int st2, sp2, def2;
+        struct web_gref ra, rb;
+        if (css_grid_place2(val, &st2, &sp2, &ra, &rb,
+                            &def2)) {
             d->has_gcol = 1;
             d->gcol_s = st2;
             d->gcol_span = sp2;
+            d->gcol_ra = ra;
+            d->gcol_rb = rb;
+            d->gcol_def = def2;
         }
     } else if (s_eq(prop, "grid-row")) {
-        int st2, sp2;
-        if (css_grid_place(val, &st2, &sp2)) {
+        int st2, sp2, def2;
+        struct web_gref ra, rb;
+        if (css_grid_place2(val, &st2, &sp2, &ra, &rb,
+                            &def2)) {
             d->has_growp = 1;
             d->grow_s = st2;
             d->grow_span = sp2;
+            d->grow_ra = ra;
+            d->grow_rb = rb;
+            d->grow_def = def2;
         }
-    } else if (s_eq(prop, "grid-column-start") ||
-               s_eq(prop, "grid-row-start")) {
-        /* a longhand resolves against the placement
-           accumulated so far in this declaration list
-           (stated) */
-        int ln, sp2, iscol = s_eq(prop, "grid-column-start");
-        if (css_grid_side(val, &ln, &sp2)) {
-            if (iscol) {
-                d->has_gcol = 1;
-                if (sp2 > 0) {
-                    d->gcol_s = 0;
-                    d->gcol_span = sp2;
-                } else {
-                    d->gcol_s = ln;
-                    if (d->gcol_span < 1)
-                        d->gcol_span = 1;
-                }
+    } else if (s_eq(prop, "grid-area")) {
+        /* GRID-S2: one to four grid-lines around '/',
+           in row-start / column-start / row-end /
+           column-end order. An omitted end side
+           copies its start side when that is a name
+           (so the single-ident form lands on the
+           named area through the ordinary name
+           resolution), else it is auto. */
+        char parts[4][44];
+        int np = 0, i = 0, ok = 1, k2;
+        struct web_gref P[4];
+        while (np < 4) {
+            int nn = 0;
+            while (val[i] && val[i] != '/' &&
+                   nn < (int)sizeof parts[0] - 1)
+                parts[np][nn++] = val[i++];
+            while (nn > 0 && (parts[np][nn - 1] == ' ' ||
+                              parts[np][nn - 1] == '\t'))
+                nn--;
+            parts[np][nn] = 0;
+            np++;
+            if (val[i] == '/')
+                i++;
+            else
+                break;
+        }
+        if (val[i])
+            ok = 0;
+        for (k2 = 0; k2 < np && ok; k2++)
+            if (!css_grid_ref(parts[k2], &P[k2]))
+                ok = 0;
+        if (ok) {
+            struct web_gref ra_r, rb_r, ra_c, rb_c;
+            int defr = 0, defc = 0, st2, sp2;
+            ra_r = P[0];
+            ra_c = np >= 2 ? P[1] : (P[0].kind == 3
+                                         ? P[0]
+                                         : P[0]);
+            if (np < 2 && P[0].kind != 3) {
+                ra_c.kind = 0;
+                ra_c.num = 0;
+                ra_c.oexp = 0;
+                ra_c.name[0] = 0;
+            }
+            rb_r = np >= 3 ? P[2]
+                           : (ra_r.kind == 3 ? ra_r
+                                             : ra_c);
+            if (np < 3 && ra_r.kind != 3) {
+                rb_r.kind = 0;
+                rb_r.num = 0;
+                rb_r.oexp = 0;
+                rb_r.name[0] = 0;
+            }
+            rb_c = np >= 4 ? P[3]
+                           : (ra_c.kind == 3 ? ra_c
+                                             : rb_r);
+            if (np < 4 && ra_c.kind != 3) {
+                rb_c.kind = 0;
+                rb_c.num = 0;
+                rb_c.oexp = 0;
+                rb_c.name[0] = 0;
+            }
+            /* each axis resolves now when fully
+               numeric, else defers with its refs */
+            if (ra_r.kind >= 3 || rb_r.kind >= 3) {
+                d->grow_ra = ra_r;
+                d->grow_rb = rb_r;
+                d->grow_def = 1;
+                d->grow_s = 0;
+                d->grow_span = 1;
+                defr = 1;
             } else {
-                d->has_growp = 1;
-                if (sp2 > 0) {
-                    d->grow_s = 0;
+                int la, sa, lb, sb;
+                grid_ref_ls(&ra_r, &la, &sa);
+                grid_ref_ls(&rb_r, &lb, &sb);
+                if (sa > 0 && sb > 0)
+                    ok = 0;
+                else if (css_grid_combine(la, sa, lb, sb,
+                                          &st2, &sp2)) {
+                    d->grow_s = st2;
                     d->grow_span = sp2;
-                } else {
-                    d->grow_s = ln;
-                    if (d->grow_span < 1)
-                        d->grow_span = 1;
-                }
+                    d->grow_def = 0;
+                } else
+                    ok = 0;
+            }
+            if (ok && (ra_c.kind >= 3 || rb_c.kind >= 3)) {
+                d->gcol_ra = ra_c;
+                d->gcol_rb = rb_c;
+                d->gcol_def = 1;
+                d->gcol_s = 0;
+                d->gcol_span = 1;
+                defc = 1;
+            } else if (ok) {
+                int la, sa, lb, sb;
+                grid_ref_ls(&ra_c, &la, &sa);
+                grid_ref_ls(&rb_c, &lb, &sb);
+                if (sa > 0 && sb > 0)
+                    ok = 0;
+                else if (css_grid_combine(la, sa, lb, sb,
+                                          &st2, &sp2)) {
+                    d->gcol_s = st2;
+                    d->gcol_span = sp2;
+                    d->gcol_def = 0;
+                } else
+                    ok = 0;
+            }
+            if (ok) {
+                d->has_growp = 1;
+                d->has_gcol = 1;
+                (void)defr;
+                (void)defc;
             }
         }
-    } else if (s_eq(prop, "grid-column-end") ||
+    } else if (s_eq(prop, "grid-column-start") ||
+               s_eq(prop, "grid-row-start") ||
+               s_eq(prop, "grid-column-end") ||
                s_eq(prop, "grid-row-end")) {
-        int ln, sp2, iscol = s_eq(prop, "grid-column-end");
-        if (css_grid_side(val, &ln, &sp2)) {
-            int *ps = iscol ? &d->gcol_s : &d->grow_s;
-            int *pp = iscol ? &d->gcol_span : &d->grow_span;
+        /* a longhand resolves against the placement
+           accumulated so far in this declaration list
+           (stated, as in CSS-S9). GRID-S2: a named
+           side - or any side once the axis went
+           deferred - switches the axis to the ref
+           form; the longhand then replaces that
+           side's ref. */
+        int iscol = s_eq(prop, "grid-column-start") ||
+                    s_eq(prop, "grid-column-end");
+        int isstart = s_eq(prop, "grid-column-start") ||
+                      s_eq(prop, "grid-row-start");
+        struct web_gref R;
+        if (css_grid_ref(val, &R)) {
+            int *pdef = iscol ? &d->gcol_def
+                              : &d->grow_def;
             if (iscol)
                 d->has_gcol = 1;
             else
                 d->has_growp = 1;
-            if (*pp < 1)
-                *pp = 1;
-            if (sp2 > 0) {
-                *pp = sp2;
-            } else if (ln > 0) {
-                if (*ps > 0) {
-                    *pp = ln - *ps;
-                    if (*pp < 1)
-                        *pp = 1;
-                } else if (ln - *pp >= 1) {
-                    *ps = ln - *pp;
-                } else if (ln >= 2) {
-                    *ps = 1;
-                    *pp = ln - 1;
+            if (R.kind >= 3 || *pdef) {
+                if (!*pdef)
+                    grid_axis_defer(d, iscol);
+                if (isstart) {
+                    if (iscol)
+                        d->gcol_ra = R;
+                    else
+                        d->grow_ra = R;
+                } else {
+                    if (iscol)
+                        d->gcol_rb = R;
+                    else
+                        d->grow_rb = R;
+                }
+            } else if (isstart) {
+                int ln, sp2;
+                grid_ref_ls(&R, &ln, &sp2);
+                if (iscol) {
+                    if (sp2 > 0) {
+                        d->gcol_s = 0;
+                        d->gcol_span = sp2;
+                    } else {
+                        d->gcol_s = ln;
+                        if (d->gcol_span < 1)
+                            d->gcol_span = 1;
+                    }
+                } else {
+                    if (sp2 > 0) {
+                        d->grow_s = 0;
+                        d->grow_span = sp2;
+                    } else {
+                        d->grow_s = ln;
+                        if (d->grow_span < 1)
+                            d->grow_span = 1;
+                    }
+                }
+            } else {
+                int ln, sp2;
+                int *ps = iscol ? &d->gcol_s : &d->grow_s;
+                int *pp = iscol ? &d->gcol_span
+                                : &d->grow_span;
+                grid_ref_ls(&R, &ln, &sp2);
+                if (*pp < 1)
+                    *pp = 1;
+                if (sp2 > 0) {
+                    *pp = sp2;
+                } else if (ln > 0) {
+                    if (*ps > 0) {
+                        *pp = ln - *ps;
+                        if (*pp < 1)
+                            *pp = 1;
+                    } else if (ln - *pp >= 1) {
+                        *ps = ln - *pp;
+                    } else if (ln >= 2) {
+                        *ps = 1;
+                        *pp = ln - 1;
+                    }
                 }
             }
         }
@@ -28797,6 +33730,7 @@ enum {
     CSP_FBASIS, CSP_FSELF, CSP_FORDER, /* CSS-S7 */
     CSP_GTC, CSP_GTR, CSP_GCOL, CSP_GROWP,
     CSP_GJITEMS, CSP_GJSELF, /* CSS-S9 */
+    CSP_GTAREAS, /* GRID-S2 */
     CSP_N
 };
 /* CSS-S5: the font-size resolution bases for the
@@ -29022,35 +33956,61 @@ static void css_apply(struct web_cstyle *st,
         st->forder = d->forder;
         specs[CSP_FORDER] = spec;
     }
-    /* CSS-S9 */
+    /* CSS-S9; GRID-S2 copies the line names with the
+       tracks and the refs with the placement */
     if (d->has_gtc && spec >= specs[CSP_GTC]) {
-        int k;
+        int k, k2, k3;
         st->gtc_n = d->gtc_n;
         for (k = 0; k < WEB_GRID_MAXTRACK; k++) {
             st->gtc_kind[k] = d->gtc_kind[k];
             st->gtc_val[k] = d->gtc_val[k];
             st->gtc_min[k] = d->gtc_min[k];
         }
+        for (k = 0; k < WEB_GRID_NLINES; k++)
+            for (k2 = 0; k2 < WEB_GRID_NPERLINE; k2++)
+                for (k3 = 0; k3 < WEB_GRID_NAMELEN; k3++)
+                    st->gtc_ln[k][k2][k3] =
+                        d->gtc_ln[k][k2][k3];
         specs[CSP_GTC] = spec;
     }
     if (d->has_gtr && spec >= specs[CSP_GTR]) {
-        int k;
+        int k, k2, k3;
         st->gtr_n = d->gtr_n;
         for (k = 0; k < WEB_GRID_MAXTRACK; k++) {
             st->gtr_kind[k] = d->gtr_kind[k];
             st->gtr_val[k] = d->gtr_val[k];
             st->gtr_min[k] = d->gtr_min[k];
         }
+        for (k = 0; k < WEB_GRID_NLINES; k++)
+            for (k2 = 0; k2 < WEB_GRID_NPERLINE; k2++)
+                for (k3 = 0; k3 < WEB_GRID_NAMELEN; k3++)
+                    st->gtr_ln[k][k2][k3] =
+                        d->gtr_ln[k][k2][k3];
         specs[CSP_GTR] = spec;
+    }
+    if (d->has_gareas && spec >= specs[CSP_GTAREAS]) {
+        int k;
+        st->gareas_n = d->gareas_n;
+        st->garea_rows = d->garea_rows;
+        st->garea_cols = d->garea_cols;
+        for (k = 0; k < WEB_GRID_MAXAREAS; k++)
+            st->gareas[k] = d->gareas[k];
+        specs[CSP_GTAREAS] = spec;
     }
     if (d->has_gcol && spec >= specs[CSP_GCOL]) {
         st->gcol_s = d->gcol_s;
         st->gcol_span = d->gcol_span;
+        st->gcol_ra = d->gcol_ra;
+        st->gcol_rb = d->gcol_rb;
+        st->gcol_def = d->gcol_def;
         specs[CSP_GCOL] = spec;
     }
     if (d->has_growp && spec >= specs[CSP_GROWP]) {
         st->grow_s = d->grow_s;
         st->grow_span = d->grow_span;
+        st->grow_ra = d->grow_ra;
+        st->grow_rb = d->grow_rb;
+        st->grow_def = d->grow_def;
         specs[CSP_GROWP] = spec;
     }
     if (d->has_gjitems && spec >= specs[CSP_GJITEMS]) {
@@ -29152,7 +34112,7 @@ static void web_cascade(const struct sel_ops *ops, int h,
     out->forder = 0;
     /* CSS-S9: grid fields are the element's own only */
     {
-        int k;
+        int k, k2;
         out->gtc_n = 0;
         out->gtr_n = 0;
         for (k = 0; k < WEB_GRID_MAXTRACK; k++) {
@@ -29161,6 +34121,23 @@ static void web_cascade(const struct sel_ops *ops, int h,
             out->gtr_kind[k] = out->gtr_val[k] =
                 out->gtr_min[k] = 0;
         }
+        /* GRID-S2 */
+        for (k = 0; k < WEB_GRID_NLINES; k++)
+            for (k2 = 0; k2 < WEB_GRID_NPERLINE; k2++) {
+                out->gtc_ln[k][k2][0] = 0;
+                out->gtr_ln[k][k2][0] = 0;
+            }
+        out->gareas_n = 0;
+        out->garea_rows = 0;
+        out->garea_cols = 0;
+        out->gcol_ra.kind = out->gcol_rb.kind = 0;
+        out->gcol_ra.num = out->gcol_rb.num = 0;
+        out->gcol_ra.oexp = out->gcol_rb.oexp = 0;
+        out->gcol_ra.name[0] = out->gcol_rb.name[0] = 0;
+        out->grow_ra = out->gcol_ra;
+        out->grow_rb = out->gcol_rb;
+        out->gcol_def = 0;
+        out->grow_def = 0;
     }
     out->gjitems = 0;
     out->gcol_s = 0;
@@ -29540,6 +34517,7 @@ static int web_frame_finalize(struct web_frame *fr,
                 L->img = 0;
                 L->field = -1;
                 L->pic = -1;
+        L->canv = -1;
                 L->align = 0;
                 L->bg = -1;
                 L->bg_op = 100;
@@ -29628,6 +34606,7 @@ static int web_frame_finalize(struct web_frame *fr,
             L->img = 0;
             L->field = -1;
             L->pic = -1;
+        L->canv = -1;
             L->align = 0;
             L->bg = -1;
             L->bg_op = 100;
@@ -30352,6 +35331,7 @@ static void web_img_block(const char *src_raw,
         L->img = 1;
         L->field = -1;
         L->pic = slot;
+        L->canv = -1;
         L->align = 0;
         L->bg = -1;
         L->bg_op = 100;
@@ -30396,6 +35376,1612 @@ static void web_img_block(const char *src_raw,
         web_flush_line();
         g_web_text_on = 1;
     }
+}
+
+
+/* ---------- CANVAS-S1: canvas surfaces + rasterizer ----------
+   The JS binding (jsrun.c) owns the context state (styles,
+   transform, current path) and hands this side plain
+   integers only: coordinates in milli-pixels, the matrix
+   as [a b c d e f] with a..d in milli-units and e/f in
+   milli-pixels, colors packed straight-alpha RGBA8888
+   (a<<24|r<<16|g<<8|b), globalAlpha 0..255. ui.c is
+   -mgeneral-regs-only, so no FP value ever crosses.
+   Rasterization is 4x4-supersampled coverage accumulated
+   in a bitmask buffer, then composited once per pixel
+   (source-over for paint, destination-out for clearRect)
+   - overlapping path segments therefore never double-
+   blend. Fill is scanline with the nonzero rule (or
+   even-odd on request); stroke marks samples within
+   lineWidth/2 of a segment (round caps/joins by
+   construction). Text uses the house glyph bitmaps at
+   the requested px size (FONT_H=36 is the 36px em);
+   rotation/shear in the matrix moves/scales the text
+   origin but glyphs stay axis-aligned (stated subset).
+   drawImage is nearest-neighbor with pixel-center
+   sampling through the inverse matrix.
+   CANVAS-S2 adds paint descriptors (linear/radial
+   gradients with premultiplied stop interpolation,
+   patterns), a clip mask intersected into every
+   composite, and raw pixel read/write for
+   getImageData/putImageData. */
+static u16 web_canvas_cov[WEB_CANVAS_POOL_PX];
+static u32 web_canvas_snap[WEB_CANVAS_POOL_PX];
+
+/* CANVAS-S2: paint descriptor handed down by jsrun.c
+   (plain integers only, same boundary rule). kind
+   0 = solid rgba, 1 = linear gradient, 2 = radial
+   gradient, 3 = pattern. Gradient geometry and stop
+   offsets are user-space milli-pixels / milli-units;
+   m is the current transform (a..d milli-units, e/f
+   milli-pixels) - gradient and pattern coordinates
+   live in the user space in effect when painting, so
+   the rasterizer maps each device pixel back through
+   the inverse. Pattern src_node is an <img> or
+   <canvas> DOM node, repeat 0 both / 1 x / 2 y /
+   3 none. The layout is mirrored in jsrun.c. */
+#define WEB_CANVAS_MAXSTOPS 32
+struct dom_canvas_paint {
+    int kind;
+    u32 rgba;
+    int x0, y0, x1, y1, r0, r1;
+    int nstops;
+    int stop_off[WEB_CANVAS_MAXSTOPS];
+    u32 stop_rgba[WEB_CANVAS_MAXSTOPS];
+    int src_node;
+    int repeat;
+    int m[6];
+};
+
+/* CANVAS-S2: clip mask. One mask buffer, owned by one
+   canvas node at a version (the JS clip state's id);
+   jsrun.c re-syncs before drawing whenever the current
+   clip differs, so interleaved canvases stay correct.
+   Mask bytes are coverage 0..255 indexed y*w+x of the
+   owner canvas. */
+static u8 web_canvas_clipmask[WEB_CANVAS_POOL_PX];
+
+static int web_canvas_clip_at(struct web_canvas *C, int x,
+                              int y)
+{
+    if (g_web_clip_node != C->node || g_web_clip_w != C->w ||
+        g_web_clip_h != C->h)
+        return 255;
+    return web_canvas_clipmask[y * C->w + x];
+}
+
+int dom_get_attr(int n, const char *name, char *buf, int cap);
+void dom_mark_dirty(void);
+static void dom_canvas_branch(const u8 *s, int p, int tend,
+                              const u8 *text, int tlen);
+static void dom_canvas_line(int node, int line);
+
+static int web_canvas_find(int node)
+{
+    int i;
+    for (i = 0; i < g_web_ncanvas; i++)
+        if (web_canvases[i].node == node)
+            return i;
+    return -1;
+}
+
+/* reserve need pool pixels for slot C; compacts the pool
+   (moving live surfaces down) when a plain bump does not
+   fit. Returns 1 when C->off is usable. */
+static int web_canvas_alloc(struct web_canvas *C, int need)
+{
+    int i, dst;
+    if (need <= 0) {
+        C->off = -1;
+        C->cap = 0;
+        return 1;
+    }
+    if (C->off >= 0 && C->cap >= need)
+        return 1;
+    if (g_web_canvas_pool_used + need <= WEB_CANVAS_POOL_PX) {
+        C->off = g_web_canvas_pool_used;
+        C->cap = need;
+        g_web_canvas_pool_used += need;
+        return 1;
+    }
+    dst = 0;
+    for (i = 0; i < g_web_ncanvas; i++) {
+        struct web_canvas *O = &web_canvases[i];
+        int px, k;
+        if (O == C || O->off < 0)
+            continue;
+        px = O->w * O->h;
+        if (px <= 0)
+            continue;
+        if (O->off != dst)
+            for (k = 0; k < px; k++)
+                web_canvas_pool[dst + k] =
+                    web_canvas_pool[O->off + k];
+        O->off = dst;
+        O->cap = px;
+        dst += px;
+    }
+    g_web_canvas_pool_used = dst;
+    if (dst + need <= WEB_CANVAS_POOL_PX) {
+        C->off = dst;
+        C->cap = need;
+        g_web_canvas_pool_used = dst + need;
+        return 1;
+    }
+    C->off = -1;
+    C->cap = 0;
+    return 0;
+}
+
+static int web_canvas_set_size(struct web_canvas *C, int w,
+                               int h)
+{
+    int i, need;
+    if (w < 0)
+        w = 0;
+    if (h < 0)
+        h = 0;
+    if (w > WEB_CANVAS_DIM_MAX)
+        w = WEB_CANVAS_DIM_MAX;
+    if (h > WEB_CANVAS_DIM_MAX)
+        h = WEB_CANVAS_DIM_MAX;
+    need = w * h;
+    C->w = w;
+    C->h = h;
+    if (!web_canvas_alloc(C, need)) {
+        u_puts("UI CANVAS node=");
+        u_dec((u64)C->node);
+        u_puts(" w=");
+        u_dec((u64)w);
+        u_puts(" h=");
+        u_dec((u64)h);
+        u_puts(" nosurface\n");
+        g_web_canvas_dirty = 1;
+        return 0;
+    }
+    if (g_web_clip_node == C->node)
+        g_web_clip_node = -1; /* CANVAS-S2: size changed */
+    if (C->off >= 0)
+        for (i = 0; i < need; i++)
+            web_canvas_pool[C->off + i] = 0;
+    u_puts("UI CANVAS node=");
+    u_dec((u64)C->node);
+    u_puts(" w=");
+    u_dec((u64)w);
+    u_puts(" h=");
+    u_dec((u64)h);
+    u_puts(" slot=");
+    u_dec((u64)(C - web_canvases));
+    u_putc('\n');
+    g_web_canvas_dirty = 1;
+    return 1;
+}
+
+/* the width/height attribute as a non-negative integer;
+   absent/invalid keeps the HTML default (300x150) */
+static int web_canvas_attr_dim(int node, const char *name,
+                               int dflt)
+{
+    char buf[32];
+    int i = 0, n = 0, any = 0;
+    if (dom_get_attr(node, name, buf, (int)sizeof buf) < 0)
+        return dflt;
+    while (buf[i] == ' ' || buf[i] == '\t')
+        i++;
+    while (buf[i] >= '0' && buf[i] <= '9') {
+        n = n * 10 + buf[i] - '0';
+        if (n > 100000)
+            n = 100000;
+        i++;
+        any = 1;
+    }
+    return any ? n : dflt;
+}
+
+/* find or create the slot for a canvas node and bring its
+   bitmap size in line with the width/height attributes
+   (a size change resets the bitmap, the HTML rule).
+   Returns the slot index or -1 (registry full). */
+int dom_canvas_ensure(int node)
+{
+    int slot;
+    struct web_canvas *C;
+    int w, h;
+    if (node < 0)
+        return -1;
+    slot = web_canvas_find(node);
+    if (slot < 0) {
+        if (g_web_ncanvas >= WEB_MAXCANVAS)
+            return -1;
+        slot = g_web_ncanvas++;
+        C = &web_canvases[slot];
+        C->node = node;
+        C->w = -1;
+        C->h = -1;
+        C->dw = 0;
+        C->dh = 0;
+        C->off = -1;
+        C->cap = 0;
+    }
+    C = &web_canvases[slot];
+    w = web_canvas_attr_dim(node, "width", 300);
+    h = web_canvas_attr_dim(node, "height", 150);
+    if (w > WEB_CANVAS_DIM_MAX)
+        w = WEB_CANVAS_DIM_MAX;
+    if (h > WEB_CANVAS_DIM_MAX)
+        h = WEB_CANVAS_DIM_MAX;
+    if (C->w != w || C->h != h)
+        web_canvas_set_size(C, w, h);
+    return slot;
+}
+
+int dom_canvas_size(int node, int *w, int *h)
+{
+    int slot = dom_canvas_ensure(node);
+    if (slot < 0)
+        return -1;
+    *w = web_canvases[slot].w;
+    *h = web_canvases[slot].h;
+    return slot;
+}
+
+/* explicit resize from the JS width/height setters: the
+   bitmap resets even when the size is unchanged */
+int dom_canvas_resize(int node, int w, int h)
+{
+    int slot = dom_canvas_ensure(node);
+    if (slot < 0)
+        return -1;
+    web_canvas_set_size(&web_canvases[slot], w, h);
+    dom_mark_dirty();
+    return slot;
+}
+
+/* CANVAS-S1: a decoded <img>'s natural size, for
+   drawImage's 3/5-argument forms (the width/height
+   attributes are the display size, not the source) */
+int dom_canvas_img_size(int node, int *w, int *h)
+{
+    int i;
+    for (i = 0; i < g_web_nimg; i++)
+        if (web_imgs[i].node == node &&
+            web_imgs[i].state == 1) {
+            *w = web_imgs[i].w;
+            *h = web_imgs[i].h;
+            return 1;
+        }
+    return 0;
+}
+
+static struct web_canvas *web_canvas_of(int node)
+{
+    int slot = dom_canvas_ensure(node);
+    if (slot < 0)
+        return 0;
+    return &web_canvases[slot];
+}
+
+/* source-over one pixel: straight-alpha src (packed
+   RGBA) scaled by alpha255 (globalAlpha) and cov255
+   (geometric coverage) over the surface pixel */
+static void web_canvas_blend(struct web_canvas *C, int x,
+                             int y, u32 rgba, int alpha255,
+                             int cov255)
+{
+    u32 *dstp, d;
+    int sa, da, outa;
+    if (C->off < 0 || x < 0 || y < 0 || x >= C->w ||
+        y >= C->h)
+        return;
+    sa = (int)((rgba >> 24) & 0xFF) * alpha255 / 255;
+    sa = sa * cov255 / 255;
+    if (sa <= 0)
+        return;
+    dstp = &web_canvas_pool[C->off + y * C->w + x];
+    if (sa >= 255) {
+        *dstp = rgba | 0xFF000000u;
+        return;
+    }
+    d = *dstp;
+    da = (int)((d >> 24) & 0xFF);
+    outa = sa + da * (255 - sa) / 255;
+    if (outa <= 0) {
+        *dstp = 0;
+        return;
+    }
+    {
+        int sr = (int)((rgba >> 16) & 0xFF);
+        int sg = (int)((rgba >> 8) & 0xFF);
+        int sb = (int)(rgba & 0xFF);
+        int dr = (int)((d >> 16) & 0xFF);
+        int dg = (int)((d >> 8) & 0xFF);
+        int db = (int)(d & 0xFF);
+        int keep = da * (255 - sa);
+        int r = (sr * sa * 255 + dr * keep) / (outa * 255);
+        int g = (sg * sa * 255 + dg * keep) / (outa * 255);
+        int b = (sb * sa * 255 + db * keep) / (outa * 255);
+        *dstp = ((u32)outa << 24) | ((u32)r << 16) |
+                ((u32)g << 8) | (u32)b;
+    }
+}
+
+/* destination-out (clearRect): coverage eats alpha */
+static void web_canvas_erase(struct web_canvas *C, int x,
+                             int y, int cov255)
+{
+    u32 *dstp, d;
+    int da;
+    if (C->off < 0 || x < 0 || y < 0 || x >= C->w ||
+        y >= C->h || cov255 <= 0)
+        return;
+    dstp = &web_canvas_pool[C->off + y * C->w + x];
+    d = *dstp;
+    da = (int)((d >> 24) & 0xFF) * (255 - cov255) / 255;
+    *dstp = da <= 0 ? 0 : (d & 0x00FFFFFFu) | ((u32)da << 24);
+}
+
+static int web_canvas_floordiv1000(int v)
+{
+    return v >= 0 ? v / 1000 : -((-v + 999) / 1000);
+}
+
+/* clear the coverage bitmask over a pixel bbox (clipped
+   to the surface); returns the clipped bbox via out */
+static void web_canvas_cov_clear(struct web_canvas *C,
+                                 int x0, int y0, int x1,
+                                 int y1, int *ox0, int *oy0,
+                                 int *ox1, int *oy1)
+{
+    int x, y;
+    if (x0 < 0)
+        x0 = 0;
+    if (y0 < 0)
+        y0 = 0;
+    if (x1 > C->w)
+        x1 = C->w;
+    if (y1 > C->h)
+        y1 = C->h;
+    *ox0 = x0;
+    *oy0 = y0;
+    *ox1 = x1;
+    *oy1 = y1;
+    for (y = y0; y < y1; y++)
+        for (x = x0; x < x1; x++)
+            web_canvas_cov[y * C->w + x] = 0;
+}
+
+static int web_canvas_cov_count(u16 bits)
+{
+    int n = 0;
+    while (bits) {
+        n += bits & 1;
+        bits >>= 1;
+    }
+    return n;
+}
+
+/* CANVAS-S2: resolved paint source for one draw call
+   (single-threaded rasterizer; prepared once, then
+   evaluated per pixel) */
+static const struct web_canvas *g_paint_sc;
+static const struct web_img *g_paint_im;
+static int g_paint_srcw, g_paint_srch, g_paint_snap;
+
+static void web_canvas_paint_prepare(
+    struct web_canvas *C, const struct dom_canvas_paint *P)
+{
+    int i;
+    g_paint_sc = 0;
+    g_paint_im = 0;
+    g_paint_srcw = g_paint_srch = 0;
+    g_paint_snap = 0;
+    if (!P || P->kind != 3)
+        return;
+    for (i = 0; i < g_web_ncanvas; i++)
+        if (web_canvases[i].node == P->src_node &&
+            web_canvases[i].off >= 0) {
+            g_paint_sc = &web_canvases[i];
+            break;
+        }
+    if (g_paint_sc) {
+        g_paint_srcw = g_paint_sc->w;
+        g_paint_srch = g_paint_sc->h;
+        if (g_paint_sc == C) {
+            int px;
+            for (px = 0; px < C->w * C->h; px++)
+                web_canvas_snap[px] =
+                    web_canvas_pool[C->off + px];
+            g_paint_snap = 1;
+        }
+        return;
+    }
+    for (i = 0; i < g_web_nimg; i++)
+        if (web_imgs[i].node == P->src_node &&
+            web_imgs[i].state == 1) {
+            g_paint_im = &web_imgs[i];
+            break;
+        }
+    if (g_paint_im) {
+        g_paint_srcw = g_paint_im->w;
+        g_paint_srch = g_paint_im->h;
+    }
+}
+
+/* gradient color at t (q16, clamped by caller):
+   premultiplied-alpha interpolation between the
+   bracketing stops, per spec; before the first stop
+   and after the last the end colors hold */
+static u32 web_canvas_stop_color(
+    const struct dom_canvas_paint *P, int t)
+{
+    int i, a0, a1, frac;
+    u32 c0, c1;
+    if (P->nstops <= 0)
+        return 0;
+    if (t <= P->stop_off[0] * 65536 / 1000)
+        return P->stop_rgba[0];
+    if (t >= P->stop_off[P->nstops - 1] * 65536 / 1000)
+        return P->stop_rgba[P->nstops - 1];
+    for (i = 1; i < P->nstops; i++) {
+        int o1 = P->stop_off[i] * 65536 / 1000;
+        if (t <= o1) {
+            int o0 = P->stop_off[i - 1] * 65536 / 1000;
+            c0 = P->stop_rgba[i - 1];
+            c1 = P->stop_rgba[i];
+            frac = o1 > o0
+                       ? (int)((long long)(t - o0) * 65536 /
+                               (o1 - o0))
+                       : 65536;
+            goto interp;
+        }
+    }
+    return P->stop_rgba[P->nstops - 1];
+interp:
+    a0 = (int)((c0 >> 24) & 0xFF);
+    a1 = (int)((c1 >> 24) & 0xFF);
+    {
+        int pa = a0 + (a1 - a0) * frac / 65536;
+        int ch[3], k;
+        if (pa <= 0)
+            return 0;
+        for (k = 0; k < 3; k++) {
+            int v0 = (int)((c0 >> (16 - 8 * k)) & 0xFF) *
+                     a0 / 255;
+            int v1 = (int)((c1 >> (16 - 8 * k)) & 0xFF) *
+                     a1 / 255;
+            int pv = v0 + (v1 - v0) * frac / 65536;
+            ch[k] = pv * 255 / pa;
+            if (ch[k] > 255)
+                ch[k] = 255;
+        }
+        return ((u32)pa << 24) | ((u32)ch[0] << 16) |
+               ((u32)ch[1] << 8) | (u32)ch[2];
+    }
+}
+
+/* evaluate the paint at device pixel (x, y): maps back
+   to user space through the inverse transform (pixel
+   center sampling, as drawImage) */
+static u32 web_canvas_paint_at(
+    struct web_canvas *C, const struct dom_canvas_paint *P,
+    int x, int y)
+{
+    long long det, X, Y, ux, uy;
+    (void)C;
+    if (P->kind == 0)
+        return P->rgba;
+    det = (long long)P->m[0] * P->m[3] -
+          (long long)P->m[2] * P->m[1];
+    if (det == 0)
+        return 0;
+    X = x * 1000 + 500 - P->m[4];
+    Y = y * 1000 + 500 - P->m[5];
+    ux = ((long long)P->m[3] * X - (long long)P->m[2] * Y) *
+         1000 / det;
+    uy = (-(long long)P->m[1] * X + (long long)P->m[0] * Y) *
+         1000 / det;
+    if (P->kind == 1) {
+        long long dx = P->x1 - P->x0, dy = P->y1 - P->y0;
+        long long den = dx * dx + dy * dy, num, t;
+        int sh = 0;
+        if (den == 0)
+            return 0; /* coincident endpoints paint nothing */
+        num = (ux - P->x0) * dx + (uy - P->y0) * dy;
+        while (den > (1LL << 40) || num > (1LL << 40) ||
+               num < -(1LL << 40)) {
+            den >>= 1;
+            num >>= 1;
+            sh++;
+        }
+        (void)sh;
+        t = num * 65536 / den;
+        if (t < 0)
+            t = 0;
+        if (t > 65536)
+            t = 65536;
+        return web_canvas_stop_color(P, (int)t);
+    }
+    if (P->kind == 2) {
+        /* solve |P - C(t)| = r(t); coordinates scaled
+           down until the quadratic fits in 64 bits
+           (t precision ~1/8192 of the extent) */
+        long long fx = ux - P->x0, fy = uy - P->y0;
+        long long dcx = P->x1 - P->x0, dcy = P->y1 - P->y0;
+        long long r0 = P->r0, dr = (long long)P->r1 - P->r0;
+        long long mx = 0, A, B, Cc, disc, sq, t;
+        long long vals[6];
+        int i;
+        vals[0] = fx; vals[1] = fy; vals[2] = dcx;
+        vals[3] = dcy; vals[4] = r0; vals[5] = dr;
+        for (i = 0; i < 6; i++) {
+            long long v = vals[i] < 0 ? -vals[i] : vals[i];
+            if (v > mx)
+                mx = v;
+        }
+        while (mx > 8192) {
+            fx >>= 1; fy >>= 1; dcx >>= 1; dcy >>= 1;
+            r0 >>= 1; dr >>= 1; mx >>= 1;
+        }
+        A = dcx * dcx + dcy * dcy - dr * dr;
+        B = -2 * (fx * dcx + fy * dcy + r0 * dr);
+        Cc = fx * fx + fy * fy - r0 * r0;
+        if (A == 0) {
+            if (B == 0)
+                return 0;
+            t = -Cc * 65536 / B;
+        } else {
+            disc = B * B - 4 * A * Cc;
+            if (disc < 0)
+                return 0;
+            sq = (long long)isqrt64((u64)disc);
+            /* the larger root, sign-aware */
+            if (A > 0)
+                t = (-B + sq) * 65536 / (2 * A);
+            else
+                t = (-B - sq) * 65536 / (2 * A);
+        }
+        if (t < 0)
+            t = 0;
+        if (t > 65536)
+            t = 65536;
+        return web_canvas_stop_color(P, (int)t);
+    }
+    /* pattern */
+    if (g_paint_srcw <= 0 || g_paint_srch <= 0)
+        return 0;
+    {
+        int tx = web_canvas_floordiv1000((int)ux);
+        int ty = web_canvas_floordiv1000((int)uy);
+        if (P->repeat == 0 || P->repeat == 1) {
+            tx %= g_paint_srcw;
+            if (tx < 0)
+                tx += g_paint_srcw;
+        } else if (tx < 0 || tx >= g_paint_srcw)
+            return 0;
+        if (P->repeat == 0 || P->repeat == 2) {
+            ty %= g_paint_srch;
+            if (ty < 0)
+                ty += g_paint_srch;
+        } else if (ty < 0 || ty >= g_paint_srch)
+            return 0;
+        if (g_paint_sc)
+            return g_paint_snap
+                       ? web_canvas_snap[ty * g_paint_srcw +
+                                         tx]
+                       : web_canvas_pool[g_paint_sc->off +
+                                         ty * g_paint_srcw +
+                                         tx];
+        {
+            u32 v = web_png_pool[g_paint_im->off +
+                                 g_paint_im->cur *
+                                     g_paint_im->w *
+                                     g_paint_im->h +
+                                 ty * g_paint_im->w + tx];
+            u32 r5 = (v >> 11) & 31, g6 = (v >> 5) & 63,
+                b5 = v & 31;
+            return 0xFF000000u |
+                   (((r5 << 3) | (r5 >> 2)) << 16) |
+                   (((g6 << 2) | (g6 >> 4)) << 8) |
+                   ((b5 << 3) | (b5 >> 2));
+        }
+    }
+}
+
+/* composite the coverage bbox: mode 0 = paint,
+   mode 1 = erase. Coverage is scaled by the clip
+   mask (CANVAS-S2) before compositing. */
+static void web_canvas_cov_apply(
+    struct web_canvas *C, int x0, int y0, int x1, int y1,
+    int mode, const struct dom_canvas_paint *P,
+    int alpha255)
+{
+    int x, y;
+    if (mode == 0)
+        web_canvas_paint_prepare(C, P);
+    for (y = y0; y < y1; y++)
+        for (x = x0; x < x1; x++) {
+            int n = web_canvas_cov_count(
+                web_canvas_cov[y * C->w + x]);
+            int cov;
+            if (!n)
+                continue;
+            cov = n * 255 / 16;
+            cov = cov * web_canvas_clip_at(C, x, y) / 255;
+            if (!cov)
+                continue;
+            if (mode == 1)
+                web_canvas_erase(C, x, y, cov);
+            else
+                web_canvas_blend(
+                    C, x, y, web_canvas_paint_at(C, P, x, y),
+                    alpha255, cov);
+        }
+    g_web_canvas_dirty = 1;
+}
+
+/* transform a user point (milli) by the matrix */
+static void web_canvas_xform(const int *m, int x, int y,
+                             int *ox, int *oy)
+{
+    *ox = (int)(((long long)m[0] * x +
+                 (long long)m[2] * y) /
+                1000) +
+          m[4];
+    *oy = (int)(((long long)m[1] * x +
+                 (long long)m[3] * y) /
+                1000) +
+          m[5];
+}
+
+/* scanline fill of device-space subpaths (points in
+   milli-pixels; starts/lens/closed per subpath) into
+   the coverage buffer, then composite */
+static void web_canvas_fill_cov(struct web_canvas *C,
+                                const int *pts,
+                                const int *starts,
+                                const int *lens, int nsub,
+                                int evenodd, int *obx0,
+                                int *oby0, int *obx1,
+                                int *oby1)
+{
+    int i, s, minx = 0, miny = 0, maxx = 0, maxy = 0, any = 0;
+    int bx0, by0, bx1, by1, py, sub;
+    static int cross_x[4096];
+    static int cross_d[4096];
+    for (s = 0; s < nsub; s++)
+        for (i = 0; i < lens[s]; i++) {
+            int x = pts[(starts[s] + i) * 2];
+            int y = pts[(starts[s] + i) * 2 + 1];
+            if (!any || x < minx)
+                minx = x;
+            if (!any || x > maxx)
+                maxx = x;
+            if (!any || y < miny)
+                miny = y;
+            if (!any || y > maxy)
+                maxy = y;
+            any = 1;
+        }
+    *obx0 = *oby0 = *obx1 = *oby1 = 0;
+    if (!any || C->off < 0)
+        return;
+    web_canvas_cov_clear(
+        C, web_canvas_floordiv1000(minx),
+        web_canvas_floordiv1000(miny),
+        web_canvas_floordiv1000(maxx) + 1,
+        web_canvas_floordiv1000(maxy) + 1, &bx0, &by0,
+        &bx1, &by1);
+    for (py = by0; py < by1; py++)
+        for (sub = 0; sub < 4; sub++) {
+            int sy = py * 1000 + 125 + sub * 250;
+            int nc = 0, a, b;
+            for (s = 0; s < nsub; s++) {
+                int n = lens[s];
+                for (i = 0; i < n; i++) {
+                    int j = (i + 1) % n;
+                    int x0 = pts[(starts[s] + i) * 2];
+                    int y0 = pts[(starts[s] + i) * 2 + 1];
+                    int x1 = pts[(starts[s] + j) * 2];
+                    int y1 = pts[(starts[s] + j) * 2 + 1];
+                    int dir;
+                    if (y0 == y1)
+                        continue;
+                    if (y0 < y1) {
+                        if (sy < y0 || sy >= y1)
+                            continue;
+                        dir = 1;
+                    } else {
+                        if (sy < y1 || sy >= y0)
+                            continue;
+                        dir = -1;
+                    }
+                    if (nc < 4096) {
+                        cross_x[nc] = x0 + (int)(((long long)(sy - y0) *
+                                                  (x1 - x0)) /
+                                                 (y1 - y0));
+                        cross_d[nc] = dir;
+                        nc++;
+                    }
+                }
+            }
+            /* insertion sort by x (crossings are few) */
+            for (a = 1; a < nc; a++) {
+                int vx = cross_x[a], vd = cross_d[a];
+                b = a - 1;
+                while (b >= 0 && cross_x[b] > vx) {
+                    cross_x[b + 1] = cross_x[b];
+                    cross_d[b + 1] = cross_d[b];
+                    b--;
+                }
+                cross_x[b + 1] = vx;
+                cross_d[b + 1] = vd;
+            }
+            {
+                int wind = 0, ci = 0, px, k;
+                for (px = bx0; px < bx1; px++)
+                    for (k = 0; k < 4; k++) {
+                        int sx = px * 1000 + 125 + k * 250;
+                        int inside;
+                        while (ci < nc && cross_x[ci] <= sx) {
+                            wind += cross_d[ci];
+                            ci++;
+                        }
+                        inside = evenodd ? (ci & 1) : (wind != 0);
+                        if (inside)
+                            web_canvas_cov[py * C->w + px] |=
+                                (u16)(1u << (sub * 4 + k));
+                    }
+            }
+        }
+    *obx0 = bx0;
+    *oby0 = by0;
+    *obx1 = bx1;
+    *oby1 = by1;
+}
+
+static void web_canvas_fill_path(
+    struct web_canvas *C, const int *pts,
+    const int *starts, const int *lens, int nsub,
+    int evenodd, int mode,
+    const struct dom_canvas_paint *P, int alpha255)
+{
+    int bx0, by0, bx1, by1;
+    web_canvas_fill_cov(C, pts, starts, lens, nsub,
+                        evenodd, &bx0, &by0, &bx1, &by1);
+    if (bx1 > bx0 && by1 > by0)
+        web_canvas_cov_apply(C, bx0, by0, bx1, by1, mode, P,
+                             alpha255);
+}
+
+/* CANVAS-S2: sync the clip mask for a canvas. paths are
+   groups of subpaths (path_sub0/path_nsub index into
+   starts/lens/closed), each with its own fill rule;
+   the mask is their intersection. version 0 (or no
+   paths) clears the clip. Re-syncing the same
+   node+version is a no-op. */
+void dom_canvas_clip_sync(int node, int version,
+                          const int *pts,
+                          const int *starts,
+                          const int *lens,
+                          const int *closed, int nsub,
+                          const int *path_sub0,
+                          const int *path_nsub,
+                          const int *path_evenodd,
+                          int npaths)
+{
+    struct web_canvas *C;
+    int i, x, y, p;
+    (void)closed;
+    (void)nsub;
+    if (version == 0 || npaths <= 0) {
+        if (g_web_clip_node == node)
+            g_web_clip_node = -1;
+        g_web_clip_ver = version;
+        return;
+    }
+    if (g_web_clip_node == node && g_web_clip_ver == version)
+        return;
+    C = web_canvas_of(node);
+    if (!C || C->off < 0 || C->w <= 0 || C->h <= 0) {
+        g_web_clip_node = -1;
+        g_web_clip_ver = version;
+        return;
+    }
+    for (i = 0; i < C->w * C->h; i++)
+        web_canvas_clipmask[i] = 255;
+    for (p = 0; p < npaths; p++) {
+        int bx0, by0, bx1, by1;
+        web_canvas_fill_cov(
+            C, pts, starts + path_sub0[p],
+            lens + path_sub0[p], path_nsub[p],
+            path_evenodd[p], &bx0, &by0, &bx1, &by1);
+        for (y = 0; y < C->h; y++)
+            for (x = 0; x < C->w; x++) {
+                int cov = 0;
+                if (x >= bx0 && x < bx1 && y >= by0 &&
+                    y < by1)
+                    cov = web_canvas_cov_count(
+                              web_canvas_cov[y * C->w + x]) *
+                          255 / 16;
+                web_canvas_clipmask[y * C->w + x] =
+                    (u8)(web_canvas_clipmask[y * C->w + x] *
+                         cov / 255);
+            }
+    }
+    g_web_clip_node = node;
+    g_web_clip_ver = version;
+    g_web_clip_w = C->w;
+    g_web_clip_h = C->h;
+}
+
+/* CANVAS-S2: getImageData backing - straight-alpha
+   RGBA bytes, out-of-bounds transparent black.
+   Negative w/h flip the rect (spec). */
+int dom_canvas_get_pixels(int node, int x, int y, int w,
+                          int h, unsigned char *out)
+{
+    struct web_canvas *C = web_canvas_of(node);
+    int i, j;
+    if (w < 0) {
+        x += w;
+        w = -w;
+    }
+    if (h < 0) {
+        y += h;
+        h = -h;
+    }
+    for (j = 0; j < h; j++)
+        for (i = 0; i < w; i++) {
+            unsigned char *o = out + (j * w + i) * 4;
+            int sx = x + i, sy = y + j;
+            u32 v = 0;
+            if (C && C->off >= 0 && sx >= 0 && sy >= 0 &&
+                sx < C->w && sy < C->h)
+                v = web_canvas_pool[C->off + sy * C->w + sx];
+            o[0] = (unsigned char)((v >> 16) & 0xFF);
+            o[1] = (unsigned char)((v >> 8) & 0xFF);
+            o[2] = (unsigned char)(v & 0xFF);
+            o[3] = (unsigned char)((v >> 24) & 0xFF);
+        }
+    return 0;
+}
+
+/* CANVAS-S2: putImageData backing - replaces pixels
+   outright (no compositing; transform, clip and
+   globalAlpha do not apply, per spec). The dirty rect
+   is in image coordinates, already normalized. */
+void dom_canvas_put_pixels(int node, int x, int y, int w,
+                           int h,
+                           const unsigned char *in,
+                           int dx, int dy, int dw, int dh)
+{
+    struct web_canvas *C = web_canvas_of(node);
+    int i, j;
+    if (!C || C->off < 0)
+        return;
+    if (dx < 0) {
+        dw += dx;
+        dx = 0;
+    }
+    if (dy < 0) {
+        dh += dy;
+        dy = 0;
+    }
+    if (dx + dw > w)
+        dw = w - dx;
+    if (dy + dh > h)
+        dh = h - dy;
+    for (j = 0; j < dh; j++)
+        for (i = 0; i < dw; i++) {
+            int sx = dx + i, sy = dy + j;
+            int tx = x + sx, ty = y + sy;
+            const unsigned char *o = in + (sy * w + sx) * 4;
+            if (tx < 0 || ty < 0 || tx >= C->w ||
+                ty >= C->h)
+                continue;
+            web_canvas_pool[C->off + ty * C->w + tx] =
+                ((u32)o[3] << 24) | ((u32)o[0] << 16) |
+                ((u32)o[1] << 8) | (u32)o[2];
+        }
+    g_web_canvas_dirty = 1;
+}
+
+/* stroke device-space subpaths: a sample is covered
+   when its distance to some segment is within half the
+   line width (milli-pixels) */
+static void web_canvas_stroke_path(
+    struct web_canvas *C, const int *pts,
+    const int *starts, const int *lens, const int *closed,
+    int nsub, int lw_milli,
+    const struct dom_canvas_paint *P, int alpha255)
+{
+    int s, i, half = lw_milli / 2;
+    int bx0 = C->w, by0 = C->h, bx1 = 0, by1 = 0;
+    if (C->off < 0 || lw_milli <= 0)
+        return;
+    /* first pass: overall bbox for the coverage clear */
+    for (s = 0; s < nsub; s++)
+        for (i = 0; i < lens[s]; i++) {
+            int x = web_canvas_floordiv1000(
+                        pts[(starts[s] + i) * 2] - half) -
+                    1;
+            int y = web_canvas_floordiv1000(
+                        pts[(starts[s] + i) * 2 + 1] - half) -
+                    1;
+            int x2 = web_canvas_floordiv1000(
+                         pts[(starts[s] + i) * 2] + half) +
+                     2;
+            int y2 = web_canvas_floordiv1000(
+                         pts[(starts[s] + i) * 2 + 1] + half) +
+                     2;
+            if (x < bx0)
+                bx0 = x;
+            if (y < by0)
+                by0 = y;
+            if (x2 > bx1)
+                bx1 = x2;
+            if (y2 > by1)
+                by1 = y2;
+        }
+    if (bx1 <= bx0 || by1 <= by0)
+        return;
+    web_canvas_cov_clear(C, bx0, by0, bx1, by1, &bx0, &by0,
+                         &bx1, &by1);
+    for (s = 0; s < nsub; s++) {
+        int n = lens[s];
+        int nseg = closed[s] ? n : n - 1;
+        int e;
+        if (n == 1)
+            nseg = 1; /* a lone point strokes as a dot */
+        for (e = 0; e < nseg; e++) {
+            int i0 = e % n, i1 = (e + 1) % n;
+            int x0 = pts[(starts[s] + i0) * 2];
+            int y0 = pts[(starts[s] + i0) * 2 + 1];
+            int x1 = pts[(starts[s] + i1) * 2];
+            int y1 = pts[(starts[s] + i1) * 2 + 1];
+            int ex0 = web_canvas_floordiv1000(
+                          (x0 < x1 ? x0 : x1) - half) -
+                      1;
+            int ey0 = web_canvas_floordiv1000(
+                          (y0 < y1 ? y0 : y1) - half) -
+                      1;
+            int ex1 = web_canvas_floordiv1000(
+                          (x0 > x1 ? x0 : x1) + half) +
+                      2;
+            int ey1 = web_canvas_floordiv1000(
+                          (y0 > y1 ? y0 : y1) + half) +
+                      2;
+            long long dx = x1 - x0, dy = y1 - y0;
+            long long len2 = dx * dx + dy * dy;
+            long long half2 = (long long)half * half;
+            int px, py, kx, ky;
+            if (ex0 < bx0)
+                ex0 = bx0;
+            if (ey0 < by0)
+                ey0 = by0;
+            if (ex1 > bx1)
+                ex1 = bx1;
+            if (ey1 > by1)
+                ey1 = by1;
+            for (py = ey0; py < ey1; py++)
+                for (px = ex0; px < ex1; px++) {
+                    u16 bits =
+                        web_canvas_cov[py * C->w + px];
+                    if (bits == 0xFFFF)
+                        continue;
+                    for (ky = 0; ky < 4; ky++)
+                        for (kx = 0; kx < 4; kx++) {
+                            int bit = ky * 4 + kx;
+                            long long sx, sy2, t, qx, qy,
+                                ddx, ddy;
+                            if (bits & (1u << bit))
+                                continue;
+                            sx = px * 1000 + 125 + kx * 250;
+                            sy2 = py * 1000 + 125 + ky * 250;
+                            if (len2 == 0) {
+                                qx = x0;
+                                qy = y0;
+                            } else {
+                                t = (sx - x0) * dx +
+                                    (sy2 - y0) * dy;
+                                if (t < 0)
+                                    t = 0;
+                                if (t > len2)
+                                    t = len2;
+                                qx = x0 + t * dx / len2;
+                                qy = y0 + t * dy / len2;
+                            }
+                            ddx = sx - qx;
+                            ddy = sy2 - qy;
+                            if (ddx * ddx + ddy * ddy <= half2)
+                                bits |= (u16)(1u << bit);
+                        }
+                    web_canvas_cov[py * C->w + px] = bits;
+                }
+        }
+    }
+    web_canvas_cov_apply(C, bx0, by0, bx1, by1, 0, P,
+                         alpha255);
+}
+
+/* host entry: fill/stroke the current path (device-space
+   points built by jsrun.c). op 0 = fill, 1 = stroke. */
+void dom_canvas_path(int node, int op, const int *pts,
+                     const int *starts, const int *lens,
+                     const int *closed, int nsub,
+                     int evenodd, int lw_milli,
+                     const struct dom_canvas_paint *P,
+                     int alpha255)
+{
+    struct web_canvas *C = web_canvas_of(node);
+    if (!C)
+        return;
+    if (op == 1)
+        web_canvas_stroke_path(C, pts, starts, lens, closed,
+                               nsub, lw_milli, P, alpha255);
+    else
+        web_canvas_fill_path(C, pts, starts, lens, nsub,
+                             evenodd, 0, P, alpha255);
+}
+
+/* host entry: fillRect / strokeRect / clearRect.
+   op 0 = fill, 1 = stroke, 2 = clear. x/y/w/h user-space
+   milli-pixels; m the current matrix. */
+void dom_canvas_rect(int node, int op, int x, int y, int w,
+                     int h, const int *m, int lw_milli,
+                     const struct dom_canvas_paint *P,
+                     int alpha255)
+{
+    struct web_canvas *C = web_canvas_of(node);
+    int pts[8], starts[1], lens[1], closed[1];
+    int cx[4], cy[4], i;
+    if (!C)
+        return;
+    if (w < 0) {
+        x += w;
+        w = -w;
+    }
+    if (h < 0) {
+        y += h;
+        h = -h;
+    }
+    cx[0] = x;
+    cy[0] = y;
+    cx[1] = x + w;
+    cy[1] = y;
+    cx[2] = x + w;
+    cy[2] = y + h;
+    cx[3] = x;
+    cy[3] = y + h;
+    for (i = 0; i < 4; i++)
+        web_canvas_xform(m, cx[i], cy[i], &pts[i * 2],
+                         &pts[i * 2 + 1]);
+    starts[0] = 0;
+    lens[0] = 4;
+    closed[0] = 1;
+    if (op == 1) {
+        /* line width scales with the matrix's mean axis */
+        int sx = (int)isqrt64((u64)((long long)m[0] * m[0] +
+                                    (long long)m[1] * m[1]));
+        int sy = (int)isqrt64((u64)((long long)m[2] * m[2] +
+                                    (long long)m[3] * m[3]));
+        int lw = (int)(((long long)lw_milli * (sx + sy)) /
+                       2000);
+        web_canvas_stroke_path(C, pts, starts, lens, closed,
+                               1, lw, P, alpha255);
+    } else {
+        web_canvas_fill_path(C, pts, starts, lens, 1, 0,
+                             op == 2 ? 1 : 0, P, alpha255);
+    }
+}
+
+/* text width in milli-pixels at font_milli (px*1000);
+   the advance formula matches web_draw_seg's */
+int dom_canvas_text_width(const char *text, int font_milli)
+{
+    const char *p = text;
+    long long total = 0;
+    while (*p) {
+        u32 cp;
+        int n = utf8_next(p, &cp), w, rb;
+        (void)glyph_bmp(cp, &w, &rb);
+        total += (long long)(w + 2) * font_milli / 36;
+        p += n;
+    }
+    return (int)total;
+}
+
+/* host entry: fillText / strokeText. align 0 left/start,
+   1 center, 2 right/end; baseline 0 alphabetic,
+   1 top, 2 middle, 3 bottom. Glyphs are the house
+   bitmaps scaled to font_milli px; the matrix moves and
+   scales the origin (rotation keeps glyphs upright,
+   stated). strokeText paints the dilated-minus-filled
+   outline band (stated approximation). */
+void dom_canvas_text(int node, const char *text, int x,
+                     int y, int font_milli, int align,
+                     int baseline, int stroke,
+                     int lw_milli, const int *m,
+                     const struct dom_canvas_paint *P,
+                     int alpha255)
+{
+    struct web_canvas *C = web_canvas_of(node);
+    int tw, ox, oy, sxm, sym, cx;
+    const char *p;
+    if (!C || C->off < 0 || font_milli <= 0)
+        return;
+    web_canvas_paint_prepare(C, P);
+    tw = dom_canvas_text_width(text, font_milli);
+    if (align == 1)
+        x -= tw / 2;
+    else if (align == 2)
+        x -= tw;
+    if (baseline == 0)
+        y -= font_milli * 4 / 5;
+    else if (baseline == 2)
+        y -= font_milli / 2;
+    else if (baseline == 3)
+        y -= font_milli;
+    web_canvas_xform(m, x, y, &ox, &oy);
+    sxm = (int)isqrt64((u64)((long long)m[0] * m[0] +
+                             (long long)m[1] * m[1]));
+    sym = (int)isqrt64((u64)((long long)m[2] * m[2] +
+                             (long long)m[3] * m[3]));
+    if (sxm <= 0)
+        sxm = 1000;
+    if (sym <= 0)
+        sym = 1000;
+    /* device-space origin in milli-pixels; glyph boxes
+       derive from it so fractional origins stay put */
+    cx = ox;
+    p = text;
+    if (stroke) {
+        /* coverage pass over the whole string bbox */
+        int gw = (int)(((long long)tw * sxm) / 1000000) + 2;
+        int gh = (int)(((long long)font_milli * sym) /
+                       1000000) +
+                 2;
+        int bx0, by0, bx1, by1, px, py, r;
+        web_canvas_cov_clear(
+            C, web_canvas_floordiv1000(ox) - 16,
+            web_canvas_floordiv1000(oy) - 16,
+            web_canvas_floordiv1000(ox) + gw + 16,
+            web_canvas_floordiv1000(oy) + gh + 16, &bx0,
+            &by0, &bx1, &by1);
+        /* stamp glyph coverage (0..255) into the buffer */
+        {
+            int gx = cx;
+            const char *q = p;
+            while (*q) {
+                u32 cp;
+                int n = utf8_next(q, &cp), w, rb, dx, dy;
+                const u8 *bmp = glyph_bmp(cp, &w, &rb);
+                int dw = (int)(((long long)w * font_milli *
+                                sxm) /
+                               36000000);
+                int dh = (int)(((long long)FONT_H *
+                                font_milli * sym) /
+                               36000000);
+                int x0 = web_canvas_floordiv1000(gx);
+                int y0 = web_canvas_floordiv1000(oy);
+                if (dw < 1)
+                    dw = 1;
+                if (dh < 1)
+                    dh = 1;
+                for (dy = 0; dy < dh; dy++)
+                    for (dx = 0; dx < dw; dx++) {
+                        int sx2 = (dx * 2 + 1) * w * 128 / dw -
+                                  128;
+                        int sy2 = (dy * 2 + 1) * FONT_H * 128 /
+                                      dh -
+                                  128;
+                        int c0 = sx2 >> 8, fx = sx2 - (c0 << 8);
+                        int r0 = sy2 >> 8, fy = sy2 - (r0 << 8);
+                        int sum =
+                            glyph_alpha(bmp, rb, w, r0, c0) *
+                                (256 - fx) * (256 - fy) +
+                            glyph_alpha(bmp, rb, w, r0,
+                                        c0 + 1) *
+                                fx * (256 - fy) +
+                            glyph_alpha(bmp, rb, w, r0 + 1,
+                                        c0) *
+                                (256 - fx) * fy +
+                            glyph_alpha(bmp, rb, w, r0 + 1,
+                                        c0 + 1) *
+                                fx * fy;
+                        int cov = (sum + 1920) / 3840;
+                        int tx = x0 + dx, ty = y0 + dy;
+                        if (tx >= bx0 && tx < bx1 &&
+                            ty >= by0 && ty < by1 &&
+                            cov > web_canvas_cov[ty * C->w +
+                                                 tx])
+                            web_canvas_cov[ty * C->w + tx] =
+                                (u16)cov;
+                    }
+                gx += (int)(((long long)(w + 2) * font_milli *
+                             sxm) /
+                            36000000) *
+                      1000;
+                q += n;
+            }
+        }
+        r = lw_milli * (sxm + sym) / 2000000;
+        if (r < 1)
+            r = 1;
+        if (r > 8)
+            r = 8;
+        for (py = by0; py < by1; py++)
+            for (px = bx0; px < bx1; px++) {
+                int own = web_canvas_cov[py * C->w + px];
+                int best = 0, ddx, ddy;
+                if (own >= 128)
+                    continue;
+                for (ddy = -r; ddy <= r; ddy++)
+                    for (ddx = -r; ddx <= r; ddx++) {
+                        int tx = px + ddx, ty = py + ddy;
+                        int v;
+                        if (tx < bx0 || tx >= bx1 ||
+                            ty < by0 || ty >= by1)
+                            continue;
+                        v = web_canvas_cov[ty * C->w + tx];
+                        if (v > best)
+                            best = v;
+                    }
+                if (best > 0)
+                    web_canvas_blend(
+                        C, px, py,
+                        web_canvas_paint_at(C, P, px, py),
+                        alpha255,
+                        best * web_canvas_clip_at(C, px, py) /
+                            255);
+            }
+        g_web_canvas_dirty = 1;
+        return;
+    }
+    while (*p) {
+        u32 cp;
+        int n = utf8_next(p, &cp), w, rb, dx, dy;
+        const u8 *bmp = glyph_bmp(cp, &w, &rb);
+        int dw = (int)(((long long)w * font_milli * sxm) /
+                       36000000);
+        int dh = (int)(((long long)FONT_H * font_milli *
+                        sym) /
+                       36000000);
+        int x0 = web_canvas_floordiv1000(cx);
+        int y0 = web_canvas_floordiv1000(oy);
+        if (dw < 1)
+            dw = 1;
+        if (dh < 1)
+            dh = 1;
+        for (dy = 0; dy < dh; dy++)
+            for (dx = 0; dx < dw; dx++) {
+                int sx2 = (dx * 2 + 1) * w * 128 / dw - 128;
+                int sy2 =
+                    (dy * 2 + 1) * FONT_H * 128 / dh - 128;
+                int c0 = sx2 >> 8, fx = sx2 - (c0 << 8);
+                int r0 = sy2 >> 8, fy = sy2 - (r0 << 8);
+                int sum = glyph_alpha(bmp, rb, w, r0, c0) *
+                              (256 - fx) * (256 - fy) +
+                          glyph_alpha(bmp, rb, w, r0, c0 + 1) *
+                              fx * (256 - fy) +
+                          glyph_alpha(bmp, rb, w, r0 + 1, c0) *
+                              (256 - fx) * fy +
+                          glyph_alpha(bmp, rb, w, r0 + 1,
+                                      c0 + 1) *
+                              fx * fy;
+                int cov = (sum + 1920) / 3840;
+                if (cov > 0)
+                    web_canvas_blend(
+                        C, x0 + dx, y0 + dy,
+                        web_canvas_paint_at(C, P, x0 + dx,
+                                            y0 + dy),
+                        alpha255,
+                        cov * web_canvas_clip_at(C, x0 + dx,
+                                                 y0 + dy) /
+                            255);
+            }
+        cx += (int)(((long long)(w + 2) * font_milli * sxm) /
+                    36000000) *
+              1000;
+        p += n;
+    }
+    g_web_canvas_dirty = 1;
+}
+
+/* host entry: drawImage. The source is an <img> element
+   (its decoded RGB565 frame) or another <canvas> (its
+   RGBA surface), by DOM node. Source/dest rects are
+   milli-pixels (source in source pixels, dest in user
+   space); the matrix applies to the dest rect. Nearest
+   neighbor, pixel-center sampling; a same-canvas source
+   is snapshotted first so overlap cannot smear. */
+void dom_canvas_draw_image(int dst_node, int src_node,
+                           int sx, int sy, int sw, int sh,
+                           int dx, int dy, int dw, int dh,
+                           const int *m, int alpha255)
+{
+    struct web_canvas *C = web_canvas_of(dst_node);
+    struct web_canvas *SC = 0;
+    const struct web_img *im = 0;
+    int srcw = 0, srch = 0, i;
+    int corners_x[4], corners_y[4], bx0, by0, bx1, by1;
+    long long det;
+    if (!C || C->off < 0 || dw == 0 || dh == 0 || sw == 0 ||
+        sh == 0)
+        return;
+    /* negative source/dest sizes flip, per spec */
+    if (sw < 0) {
+        sx += sw;
+        sw = -sw;
+    }
+    if (sh < 0) {
+        sy += sh;
+        sh = -sh;
+    }
+    if (dw < 0) {
+        dx += dw;
+        dw = -dw;
+    }
+    if (dh < 0) {
+        dy += dh;
+        dh = -dh;
+    }
+    for (i = 0; i < g_web_ncanvas; i++)
+        if (web_canvases[i].node == src_node &&
+            web_canvases[i].off >= 0) {
+            SC = &web_canvases[i];
+            break;
+        }
+    if (SC) {
+        srcw = SC->w;
+        srch = SC->h;
+    } else {
+        for (i = 0; i < g_web_nimg; i++)
+            if (web_imgs[i].node == src_node &&
+                web_imgs[i].state == 1) {
+                im = &web_imgs[i];
+                break;
+            }
+        if (!im)
+            return; /* not decoded (yet): a no-op */
+        srcw = im->w;
+        srch = im->h;
+    }
+    /* clip the source rect to the source, shrinking the
+       dest rect proportionally */
+    if (sx < 0) {
+        dx += (int)(((long long)dw * -sx) / sw);
+        dw -= (int)(((long long)dw * -sx) / sw);
+        sw += sx;
+        sx = 0;
+    }
+    if (sy < 0) {
+        dy += (int)(((long long)dh * -sy) / sh);
+        dh -= (int)(((long long)dh * -sy) / sh);
+        sh += sy;
+        sy = 0;
+    }
+    if (sx + sw > srcw * 1000) {
+        dw = (int)(((long long)dw * (srcw * 1000 - sx)) / sw);
+        sw = srcw * 1000 - sx;
+    }
+    if (sy + sh > srch * 1000) {
+        dh = (int)(((long long)dh * (srch * 1000 - sy)) / sh);
+        sh = srch * 1000 - sy;
+    }
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0)
+        return;
+    if (SC == C) {
+        int px;
+        for (px = 0; px < C->w * C->h; px++)
+            web_canvas_snap[px] =
+                web_canvas_pool[C->off + px];
+    }
+    {
+        int cx4[4], cy4[4];
+        cx4[0] = dx;
+        cy4[0] = dy;
+        cx4[1] = dx + dw;
+        cy4[1] = dy;
+        cx4[2] = dx + dw;
+        cy4[2] = dy + dh;
+        cx4[3] = dx;
+        cy4[3] = dy + dh;
+        bx0 = by0 = 1000000;
+        bx1 = by1 = -1000000;
+        for (i = 0; i < 4; i++) {
+            web_canvas_xform(m, cx4[i], cy4[i],
+                             &corners_x[i], &corners_y[i]);
+            if (corners_x[i] < bx0)
+                bx0 = corners_x[i];
+            if (corners_x[i] > bx1)
+                bx1 = corners_x[i];
+            if (corners_y[i] < by0)
+                by0 = corners_y[i];
+            if (corners_y[i] > by1)
+                by1 = corners_y[i];
+        }
+    }
+    bx0 = web_canvas_floordiv1000(bx0);
+    by0 = web_canvas_floordiv1000(by0);
+    bx1 = web_canvas_floordiv1000(bx1) + 1;
+    by1 = web_canvas_floordiv1000(by1) + 1;
+    if (bx0 < 0)
+        bx0 = 0;
+    if (by0 < 0)
+        by0 = 0;
+    if (bx1 > C->w)
+        bx1 = C->w;
+    if (by1 > C->h)
+        by1 = C->h;
+    det = (long long)m[0] * m[3] - (long long)m[2] * m[1];
+    if (det == 0)
+        return;
+    {
+        int px, py;
+        for (py = by0; py < by1; py++)
+            for (px = bx0; px < bx1; px++) {
+                long long X = px * 1000 + 500 - m[4];
+                long long Y = py * 1000 + 500 - m[5];
+                long long ux =
+                    ((long long)m[3] * X -
+                     (long long)m[2] * Y) *
+                    1000 / det;
+                long long uy =
+                    (-(long long)m[1] * X +
+                     (long long)m[0] * Y) *
+                    1000 / det;
+                int spx, spy;
+                u32 rgba;
+                if (ux < dx || ux >= dx + dw || uy < dy ||
+                    uy >= dy + dh)
+                    continue;
+                spx = (int)(sx + (ux - dx) * sw / dw);
+                spy = (int)(sy + (uy - dy) * sh / dh);
+                spx /= 1000;
+                spy /= 1000;
+                if (spx < 0)
+                    spx = 0;
+                if (spy < 0)
+                    spy = 0;
+                if (spx >= srcw)
+                    spx = srcw - 1;
+                if (spy >= srch)
+                    spy = srch - 1;
+                if (SC) {
+                    rgba = (SC == C)
+                               ? web_canvas_snap[spy * SC->w +
+                                                 spx]
+                               : web_canvas_pool[SC->off +
+                                                 spy * SC->w +
+                                                 spx];
+                } else {
+                    u32 v = web_png_pool[im->off +
+                                         im->cur * im->w *
+                                             im->h +
+                                         spy * im->w + spx];
+                    u32 r5 = (v >> 11) & 31;
+                    u32 g6 = (v >> 5) & 63;
+                    u32 b5 = v & 31;
+                    rgba = 0xFF000000u |
+                           (((r5 << 3) | (r5 >> 2)) << 16) |
+                           (((g6 << 2) | (g6 >> 4)) << 8) |
+                           ((b5 << 3) | (b5 >> 2));
+                }
+                web_canvas_blend(
+                    C, px, py, rgba, alpha255,
+                    web_canvas_clip_at(C, px, py));
+            }
+    }
+    g_web_canvas_dirty = 1;
+}
+
+/* one <canvas>: a replaced-element line carrying the
+   surface slot. The fallback content is consumed (never
+   laid out - it exists for browsers without canvas);
+   the DOM keeps it as a text child. Display size: CSS
+   width/height when set, else the bitmap size, capped
+   to the text column with the aspect kept. Returns the
+   parse index just past the element. */
+static int web_canvas_block(const u8 *s, int len, int p,
+                            int tend,
+                            const struct web_cstyle *st,
+                            int selfclose)
+{
+    int cs = tend < len ? tend + 1 : len, ce = cs, next;
+    int slot, node, bw, bh, fw, fh;
+    struct web_line *L;
+    static const char txt[] = "[canvas]";
+    if (selfclose) {
+        next = cs;
+        dom_canvas_branch(s, p, tend, 0, 0);
+    } else {
+        next = web_close_span(s, len, cs, "canvas", &ce);
+        dom_canvas_branch(s, p, tend, s + cs, ce - cs);
+    }
+    node = g_dom_cur;
+    web_flush_line();
+    web_text_break();
+    slot = node >= 0 ? dom_canvas_ensure(node) : -1;
+    bw = slot >= 0 ? web_canvases[slot].w : 300;
+    bh = slot >= 0 ? web_canvases[slot].h : 150;
+    if (bw < 0)
+        bw = 300;
+    if (bh < 0)
+        bh = 150;
+    web_img_fixed(st, bw, bh, &fw, &fh);
+    if ((st->wpx >= 0 || st->wpct >= 0) &&
+        st->hpx < 0 && st->hpct < 0 && bw > 0)
+        fh = fw * bh / bw;
+    if ((st->hpx >= 0 || st->hpct >= 0) &&
+        st->wpx < 0 && st->wpct < 0 && bh > 0) {
+        fw = fh * bw / bh;
+        if (fw > g_web_cb_w) {
+            fh = fh * g_web_cb_w / fw;
+            fw = g_web_cb_w;
+        }
+    }
+    if (fw < 0)
+        fw = 0;
+    if (fh < 0)
+        fh = 0;
+    if (slot >= 0) {
+        web_canvases[slot].dw = fw;
+        web_canvases[slot].dh = fh;
+    }
+    if (g_web_nlines < WEB_MAXLINES &&
+        g_web_pool_len + 8 <= WEB_POOL_SZ) {
+        int i;
+        L = &web_lines[g_web_nlines++];
+        L->off = g_web_pool_len;
+        L->len = 8;
+        for (i = 0; i < 8; i++)
+            web_pool[g_web_pool_len + i] = txt[i];
+        g_web_pool_len += 8;
+        L->scale = 1;
+        L->gap = 8;
+        L->pdx = 0;
+        L->pdy = 0;
+        L->own = web_cur_owner();
+        L->fx = g_web_fixed_depth > 0;
+        L->img = 2;
+        L->field = -1;
+        L->pic = -1;
+        L->canv = slot;
+        L->align = st ? st->align : 0;
+        L->bg = st ? st->bg : -1;
+        L->bg_op = 100;
+        L->bg_vis = 0;
+        L->vis = st ? st->vis : 0;
+        L->pic_op = st ? st->op_eff : 100;
+        L->lh100 = 100;
+        L->lh_px = 0;
+        L->nseg = 0;
+        L->xoff = g_web_cb_x;
+        L->lw = g_web_cb_w;
+        L->yfix = -1;
+        L->hfix = fh;
+        L->nib = 0;
+        for (i = 0; i < WEB_MAXIB; i++) {
+            L->ib_x0[i] = L->ib_x1[i] = 0;
+            L->ib_bg[i] = -1;
+            L->ib_bw[i] = 0;
+            L->ib_bc[i] = -1;
+            L->ib_op[i] = 100;
+        }
+        web_line_commit(L);
+        if (node >= 0)
+            dom_canvas_line(node, g_web_nlines - 1);
+    }
+    if (g_web_text_on) {
+        int i;
+        for (i = 0; i < 8 && g_web_textlen < WEB_TEXT_SZ - 1;
+             i++)
+            web_text[g_web_textlen++] = txt[i];
+        web_text_break();
+    }
+    g_web_prev_space = 1;
+    return next;
 }
 
 /* FORMS-S1: register one control; returns its index or
@@ -30554,6 +37140,7 @@ static void web_field_block(int fi)
         L->img = 0;
         L->field = fi;
         L->pic = -1;
+        L->canv = -1;
         L->align = 0;
         L->bg = -1;
         L->bg_op = 100;
@@ -30663,12 +37250,33 @@ struct web_imgrec {
 };
 static struct web_imgrec web_imgrecs[WEB_MAXIMG];
 
+/* ANIM-S1: arm the browser animation state for a
+   decoded APNG / animated WebP, exactly the state
+   GIFANIM-S1 arms for a GIF (same tick, same loop
+   discipline); delays are the clamped per-frame ms */
+static void web_anim_arm(struct web_img *im,
+                         struct web_imgrec *rec, int nf,
+                         int loop, const int *delays)
+{
+    struct web_anim *A = &web_anims[im - web_imgs];
+    int k;
+    A->nframes = nf;
+    A->loop = loop;
+    A->loops = 0;
+    A->done = 0;
+    for (k = 0; k < nf; k++)
+        A->delay[k] = delays[k];
+    A->due = rd_cntpct() +
+        (u64)A->delay[0] * rd_cntfrq() / 1000;
+    rec->anim_frames = nf;
+}
+
 /* decode the body in g_http_body/g_http_len into the
    shared pixel pool for im; fills im and rec */
 static void web_img_decode(struct web_img *im,
                            struct web_imgrec *rec)
 {
-    int rc = 0, isjpg = 0, isgif = 0, dw = 0, dh = 0;
+    int rc = 0, isjpg = 0, isgif = 0, iswebp = 0, dw = 0, dh = 0;
     int poolpx = 0; /* GIFANIM-S1: pool pixels consumed
                        (frames*w*h when animated; the
                        success path falls back to dw*dh
@@ -30687,6 +37295,19 @@ static void web_img_decode(struct web_img *im,
             g_http_body[1] == 'I' &&
             g_http_body[2] == 'F' &&
             g_http_body[3] == '8';
+    /* WEBP-S1: RIFF/WEBP magic goes to webpdec.h
+       (VP8 lossy; VP8L/animated streams come back
+       E_UNSUP and land in the placeholder, as an
+       undecodable PNG would) */
+    iswebp = !isjpg && !isgif && g_http_len >= 12 &&
+             g_http_body[0] == 'R' &&
+             g_http_body[1] == 'I' &&
+             g_http_body[2] == 'F' &&
+             g_http_body[3] == 'F' &&
+             g_http_body[8] == 'W' &&
+             g_http_body[9] == 'E' &&
+             g_http_body[10] == 'B' &&
+             g_http_body[11] == 'P';
     if (isjpg) {
         jpegdec_info jinfo;
         rc = jpegdec_decode(
@@ -30741,14 +37362,97 @@ static void web_img_decode(struct web_img *im,
             dw = ginfo.w;
             dh = ginfo.h;
         }
-    } else {
-        pngdec_info pinfo;
-        rc = pngdec_decode(
+    } else if (iswebp) {
+        /* WEBP-S2: decode through the background-aware
+           entry so VP8L/ALPH alpha composites over the
+           page backdrop (13,17,38) instead of rendering
+           transparent pixels opaque. ANIM-S1: try the
+           multi-frame decode first, the GIFANIM-S1
+           discipline - animated within budget plays,
+           over budget falls back to the static first
+           frame with a capped marker, a still file
+           (nf == 1, not animated) decodes as before */
+        webpdec_info winfo;
+        webpdec_frame meta[WEBPDEC_MAX_FRAMES];
+        int nf = 0, loop = -1, frc;
+        frc = webpdec_decode_frames_bg(
             (const u8 *)g_http_body, g_http_len,
             web_png_pool + g_web_png_pool_used,
-            WEB_PNG_POOL_PX - g_web_png_pool_used, &pinfo);
-        dw = pinfo.w;
-        dh = pinfo.h;
+            WEB_PNG_POOL_PX - g_web_png_pool_used, meta,
+            WEBPDEC_MAX_FRAMES, &winfo, &nf, &loop,
+            13, 17, 38);
+        if (frc == WEBPDEC_OK && winfo.animated &&
+            nf >= 2) {
+            int delays[WEBPDEC_MAX_FRAMES], k;
+            rc = 0;
+            dw = winfo.w;
+            dh = winfo.h;
+            poolpx = nf * dw * dh;
+            for (k = 0; k < nf; k++)
+                delays[k] = meta[k].delay_ms;
+            web_anim_arm(im, rec, nf, loop, delays);
+        } else if (frc == WEBPDEC_OK && winfo.animated) {
+            /* single-frame animation: the one composited
+               frame is already in the pool */
+            rc = 0;
+            dw = winfo.w;
+            dh = winfo.h;
+        } else {
+            if (frc == WEBPDEC_E_TOOMANY) {
+                rec->anim_frames = nf;
+                rec->anim_capped = 1;
+            }
+            rc = webpdec_decode_bg(
+                (const u8 *)g_http_body, g_http_len,
+                web_png_pool + g_web_png_pool_used,
+                WEB_PNG_POOL_PX - g_web_png_pool_used,
+                &winfo, 13, 17, 38);
+            dw = winfo.w;
+            dh = winfo.h;
+        }
+    } else {
+        /* ANIM-S1: APNG through the multi-frame entry
+           first, same discipline as WebP above; frames
+           composite over white, the static PNG entry's
+           long-standing alpha backdrop. A still PNG
+           (nf == 1, not animated) decodes as before,
+           bit-identical */
+        pngdec_info pinfo;
+        pngdec_frame meta[PNGDEC_MAX_FRAMES];
+        int nf = 0, loop = -1, frc;
+        frc = pngdec_decode_frames(
+            (const u8 *)g_http_body, g_http_len,
+            web_png_pool + g_web_png_pool_used,
+            WEB_PNG_POOL_PX - g_web_png_pool_used, meta,
+            PNGDEC_MAX_FRAMES, &pinfo, &nf, &loop,
+            255, 255, 255);
+        if (frc == PNGDEC_OK && pinfo.animated &&
+            nf >= 2) {
+            int delays[PNGDEC_MAX_FRAMES], k;
+            rc = 0;
+            dw = pinfo.w;
+            dh = pinfo.h;
+            poolpx = nf * dw * dh;
+            for (k = 0; k < nf; k++)
+                delays[k] = meta[k].delay_ms;
+            web_anim_arm(im, rec, nf, loop, delays);
+        } else if (frc == PNGDEC_OK && pinfo.animated) {
+            rc = 0;
+            dw = pinfo.w;
+            dh = pinfo.h;
+        } else {
+            if (frc == PNGDEC_E_TOOMANY) {
+                rec->anim_frames = nf;
+                rec->anim_capped = 1;
+            }
+            rc = pngdec_decode(
+                (const u8 *)g_http_body, g_http_len,
+                web_png_pool + g_web_png_pool_used,
+                WEB_PNG_POOL_PX - g_web_png_pool_used,
+                &pinfo);
+            dw = pinfo.w;
+            dh = pinfo.h;
+        }
     }
     if (rc == 0) {
         im->state = 1;
@@ -30772,7 +37476,7 @@ static void web_img_decode(struct web_img *im,
             im->dh = 1;
         if (im->dh > 1600)
             im->dh = 1600;
-        rec->fmt = isjpg ? 2 : isgif ? 3 : 1;
+        rec->fmt = isjpg ? 2 : isgif ? 3 : iswebp ? 4 : 1;
         /* SAVEIMG-S1: retain the original bytes for a
            possible save (the pool is sized for the worst
            case; the guard stays as defence in depth) */
@@ -30854,7 +37558,11 @@ static void web_img_fetch_serial(int idx)
    path would have produced; a redirect requeues its job.
    Per-slot receive buffers are the serial path's
    NET_HTTP_CAP each, so per-image size limits are the
-   serial path's too. --- */
+   serial path's too. DNS-S3: jobs for named hosts
+   resolve first and connect direct when the resolver
+   answers (the proxy remains the marked fallback),
+   so "against the web proxy" is now only the
+   literal-IP and fallback shape. --- */
 static u8 web_par_rx[TCP_NCONN][NET_HTTP_CAP];
 struct web_pjob {
     int img;    /* web_imgs index */
@@ -30862,6 +37570,22 @@ struct web_pjob {
     int phase;  /* 0 queued, 1 connecting, 2 receiving,
                    3 finished */
     int hops;
+    int reused;  /* CONN-S1: rides a claimed connection */
+    int retried; /* CONN-S1: the heal already spent */
+    /* DNS-S3: this attempt's route (via/dip/dnsfb as
+       in the pool records: via 1 = direct to dip,
+       0 = the proxy), decided once per attempt
+       (routed) before the claim scan. IPV6-S2:
+       via 2 = direct to dip6 over IPv6 (a named
+       host's AAAA answer, or a bracketed literal -
+       lit6 marks the literal, which never falls
+       back, the serial walk's literal rule) */
+    int via;
+    u32 dip;
+    u8 dip6[16];
+    int lit6;
+    int dnsfb;
+    int routed;
     char cur[WEB_URL_MAX];
     char req[2048];
     int req_len;
@@ -30888,11 +37612,20 @@ static int web_pjob_complete(struct web_pjob *j)
                             (int)sizeof(loc));
     if (st >= 300 && st < 400 && loc[0] && j->hops < 3 &&
         web_resolve(j->cur, loc, nxt) == 0) {
+        char name[256];
+        int port;
+        cpool_url_key(j->cur, name, (int)sizeof(name),
+                      &port); /* the OLD origin */
         web_scopy(j->cur, nxt, WEB_URL_MAX);
         j->hops++;
-        tcp_xclose(c);
+        cpool_plain_park_or_close(j->slot, c->rx,
+                                  c->rx_len, name, port,
+                                  j->via);
         j->slot = -1;
         j->phase = 0;
+        j->routed = 0; /* DNS-S3: the redirect target
+                          gets its own route decision */
+        j->dnsfb = 0;
         return 0;
     }
     rec->status = st;
@@ -30903,7 +37636,15 @@ static int web_pjob_complete(struct web_pjob *j)
         im->state = 2;
         im->rc = st;
     }
-    tcp_xclose(c);
+    {
+        char name[256];
+        int port;
+        cpool_url_key(j->cur, name, (int)sizeof(name),
+                      &port);
+        cpool_plain_park_or_close(j->slot, c->rx,
+                                  c->rx_len, name, port,
+                                  j->via);
+    }
     j->slot = -1;
     j->phase = 3;
     return 1;
@@ -30956,23 +37697,91 @@ static int web_par_fetch(void)
         j->slot = -1;
         j->phase = 0;
         j->hops = 0;
+        j->reused = 0;  /* CONN-S1 */
+        j->retried = 0; /* CONN-S1 */
+        j->via = 0;     /* DNS-S3 */
+        j->dip = 0;
+        memset(j->dip6, 0, sizeof(j->dip6));
+        j->lit6 = 0;    /* IPV6-S2 */
+        j->dnsfb = 0;
+        j->routed = 0;
         web_scopy(j->cur, web_imgs[i].url, WEB_URL_MAX);
     }
     while (done < njobs) {
-        /* launch queued jobs into free slots */
+        /* launch queued jobs into free slots -
+           CONN-S1: claim this origin's parked
+           connection first; when every slot is parked
+           or busy, evict the LRU park and retry */
         for (i = 0; i < njobs; i++) {
             struct web_pjob *j = &web_pjobs[i];
+            char name[256];
+            int port, s2;
             if (j->phase != 0)
                 continue;
+            cpool_url_key(j->cur, name,
+                          (int)sizeof(name), &port);
+            /* DNS-S3: decide this attempt's route
+               before the claim scan (claims match on
+               the route); a resolve miss is marked
+               here, at the commitment point. IPV6-S2:
+               the decision is dual-family
+               (dns_engine_route6) and a bracketed
+               literal keys its own via-2 route - no
+               resolution, no fallback */
+            if (!j->routed) {
+                j->routed = 1;
+                j->via = 0;
+                j->lit6 = 0;
+                if (host6lit_parse(name, j->dip6)) {
+                    j->via = 2;
+                    j->lit6 = 1;
+                } else {
+                    int r = dns_engine_route6(
+                        name, &j->dip, j->dip6);
+                    if (r == ROUTE_DIRECT4)
+                        j->via = 1;
+                    else if (r == ROUTE_DIRECT6)
+                        j->via = 2;
+                    else if (!web_host_is_ip4(name)) {
+                        j->dnsfb = 1;
+                        dns_fallback_marker(name);
+                    }
+                }
+            }
+            s2 = cpool_plain_find(name, port, j->via);
+            if (s2 >= 0) {
+                j->slot = s2;
+                TC[s2].rx = web_par_rx[s2];
+                TC[s2].rx_len = 0;
+                j->phase = 1;
+                j->t_start = j->t_tx = rd_cntpct();
+                j->reused = 1;
+                cpool_marker("hit http", name, port);
+                continue;
+            }
             for (s = 0; s < TCP_NCONN; s++)
                 if (web_slot_free(s, njobs))
                     break;
+            if (s == TCP_NCONN) {
+                cpool_evict_any();
+                for (s = 0; s < TCP_NCONN; s++)
+                    if (web_slot_free(s, njobs))
+                        break;
+            }
             if (s == TCP_NCONN)
                 break;
             j->slot = s;
-            tcp_xstart(&TC[s], NET_WEB_IP,
-                       (u16)NET_WEB_PORT, web_par_rx[s],
-                       NET_HTTP_CAP);
+            j->reused = 0;
+            if (j->via == 2)
+                tcp_xstart6(&TC[s], j->dip6,
+                            (u16)port, web_par_rx[s],
+                            NET_HTTP_CAP);
+            else
+                tcp_xstart(&TC[s],
+                           j->via ? j->dip : NET_WEB_IP,
+                           j->via ? (u16)port
+                                  : (u16)NET_WEB_PORT,
+                           web_par_rx[s], NET_HTTP_CAP);
             j->phase = 1;
             j->t_start = j->t_tx = rd_cntpct();
         }
@@ -30995,15 +37804,63 @@ static int web_par_fetch(void)
             c = &TC[j->slot];
             now = rd_cntpct();
             if (c->rst) {
+                if (j->phase == 1 && j->via &&
+                    !j->dnsfb && !j->lit6) {
+                    /* DNS-S3: the direct connect was
+                       refused - fall back to the proxy
+                       route once, marked. Nothing was
+                       sent yet (phase 1), so no request
+                       is replayed by the switch.
+                       IPV6-S2: a literal never falls
+                       back (lit6) - it fails below. */
+                    char name[256];
+                    int port;
+                    cpool_url_key(j->cur, name,
+                                  (int)sizeof(name),
+                                  &port);
+                    j->dnsfb = 1;
+                    j->via = 0;
+                    dns_fallback_marker(name);
+                    tcp_xclose(c);
+                    j->slot = -1;
+                    j->phase = 0;
+                    continue;
+                }
+                if (j->reused && !j->retried &&
+                    c->rx_len == 0) {
+                    /* CONN-S1 heal: the claimed
+                       connection was already gone -
+                       requeue fresh, once (image GETs
+                       are idempotent) */
+                    char name[256];
+                    int port;
+                    cpool_url_key(j->cur, name,
+                                  (int)sizeof(name),
+                                  &port);
+                    cpool_marker("heal http", name,
+                                 port);
+                    tcp_xclose(c);
+                    j->slot = -1;
+                    j->phase = 0;
+                    j->retried = 1;
+                    continue;
+                }
                 web_pjob_fail(j);
                 done++;
                 continue;
             }
             if (j->phase == 1) {
                 if (c->state == 2) {
-                    j->req_len = web_build_req(
-                        j->cur, j->req,
-                        (int)sizeof(j->req));
+                    /* DNS-S3: the request form follows
+                       the route - origin form direct,
+                       absolute form to the proxy */
+                    j->req_len = j->via
+                        ? web_build_req_o(
+                              j->cur, j->req,
+                              (int)sizeof(j->req))
+                        : web_build_req(
+                              j->cur, j->req,
+                              (int)sizeof(j->req));
                     j->req_seq = c->snd_nxt;
                     tcp_xsend(c, j->req_seq,
                               (const u8 *)j->req,
@@ -31012,6 +37869,25 @@ static int web_par_fetch(void)
                     j->phase = 2;
                 } else if (now - j->t_tx >= 2 * freq) {
                     if (now - j->t_start >= 20 * freq) {
+                        if (j->via && !j->dnsfb &&
+                            !j->lit6) {
+                            /* DNS-S3: an unanswered
+                               direct connect falls back
+                               like a refused one */
+                            char name[256];
+                            int port;
+                            cpool_url_key(
+                                j->cur, name,
+                                (int)sizeof(name),
+                                &port);
+                            j->dnsfb = 1;
+                            j->via = 0;
+                            dns_fallback_marker(name);
+                            tcp_xclose(c);
+                            j->slot = -1;
+                            j->phase = 0;
+                            continue;
+                        }
                         web_pjob_fail(j);
                         done++;
                     } else {
@@ -31020,6 +37896,24 @@ static int web_par_fetch(void)
                     }
                 }
             } else { /* receiving */
+                if (c->fin && j->reused && !j->retried &&
+                    c->rx_len == 0) {
+                    /* CONN-S1 heal: FIN before any byte
+                       on a claimed connection - the
+                       peer had already closed it */
+                    char name[256];
+                    int port;
+                    cpool_url_key(j->cur, name,
+                                  (int)sizeof(name),
+                                  &port);
+                    cpool_marker("heal http", name,
+                                 port);
+                    tcp_xclose(c);
+                    j->slot = -1;
+                    j->phase = 0;
+                    j->retried = 1;
+                    continue;
+                }
                 if (c->fin ||
                     web_framing_done(c->rx, c->rx_len)) {
                     if (web_pjob_complete(j))
@@ -31115,7 +38009,8 @@ static void web_fetch_images(void)
         u_dec((u64)rec->bytes);
         if (im->state == 1) {
             u_puts(rec->fmt == 2 ? " jpg=" :
-                   rec->fmt == 3 ? " gif=" : " png=");
+                   rec->fmt == 3 ? " gif=" :
+                   rec->fmt == 4 ? " webp=" : " png=");
             u_dec((u64)im->w);
             u_putc('x');
             u_dec((u64)im->h);
@@ -31132,8 +38027,9 @@ static void web_fetch_images(void)
         /* GIFANIM-S1: the animation verdict, on its own
            line so the img marker above keeps its
            GIF-S1 shape */
-        if (rec->fmt == 3 && im->state == 1 &&
-            rec->anim_frames >= 2) {
+        if ((rec->fmt == 1 || rec->fmt == 3 ||
+             rec->fmt == 4) &&
+            im->state == 1 && rec->anim_frames >= 2) {
             u_puts("UI WEB anim img=");
             u_dec((u64)i);
             u_puts(" frames=");
@@ -31302,6 +38198,231 @@ static void jpeg_selftest(void)
             fail++;
     }
     u_puts("UI JPEG selftest pass=");
+    u_dec((u64)pass);
+    u_puts(" fail=");
+    u_dec((u64)fail);
+    u_putc('\n');
+}
+
+#include "webp_test_data.h"
+
+/* WEBP-S1 boot self-test: the three embedded vectors
+   from tools/gen-webp-tests.py (photo-like, graphics,
+   gradient) must decode through webpdec.h within the
+   JPEG selftest's tolerance - the host run of the
+   full 21-sample set against Pillow measured
+   MAE <= 0.004 and max <= 10 per 8-bit channel
+   (the non-zero tail is the reference's YUV->RGB
+   dithering, which webpdec.h deliberately omits).
+   The guest vectors' expectations are Pillow's
+   decode folded through the 565 truncation, so the
+   same mx <= 16 / mean <= 6 standard applies. */
+static void webp_selftest(void)
+{
+    static u16 px[384];
+    webpdec_info info;
+    int pass = 0, fail = 0, i, k, rc;
+    const u8 *imgs[3];
+    int lens[3], ws[3], hs[3];
+    const u16 *wants[3];
+    imgs[0] = webptest_photo24;
+    lens[0] = (int)sizeof(webptest_photo24);
+    ws[0] = WEBPTEST_PHOTO24_W;
+    hs[0] = WEBPTEST_PHOTO24_H;
+    wants[0] = webptest_photo24_px;
+    imgs[1] = webptest_gfx16;
+    lens[1] = (int)sizeof(webptest_gfx16);
+    ws[1] = WEBPTEST_GFX16_W;
+    hs[1] = WEBPTEST_GFX16_H;
+    wants[1] = webptest_gfx16_px;
+    imgs[2] = webptest_grad32;
+    lens[2] = (int)sizeof(webptest_grad32);
+    ws[2] = WEBPTEST_GRAD32_W;
+    hs[2] = WEBPTEST_GRAD32_H;
+    wants[2] = webptest_grad32_px;
+    for (i = 0; i < 3; i++) {
+        long sum = 0;
+        int mx = 0, n = ws[i] * hs[i];
+        rc = webpdec_decode(imgs[i], lens[i], px, 384, &info);
+        if (rc != WEBPDEC_OK || info.w != ws[i] ||
+            info.h != hs[i]) {
+            fail++;
+            continue;
+        }
+        for (k = 0; k < n; k++) {
+            int gr = (px[k] >> 11) & 31, gg = (px[k] >> 5) & 63,
+                gb = px[k] & 31;
+            int wr = (wants[i][k] >> 11) & 31,
+                wg = (wants[i][k] >> 5) & 63,
+                wb = wants[i][k] & 31;
+            int d;
+            gr = (gr << 3) | (gr >> 2);
+            gg = (gg << 2) | (gg >> 4);
+            gb = (gb << 3) | (gb >> 2);
+            wr = (wr << 3) | (wr >> 2);
+            wg = (wg << 2) | (wg >> 4);
+            wb = (wb << 3) | (wb >> 2);
+            d = gr - wr;
+            if (d < 0) d = -d;
+            sum += d;
+            if (d > mx) mx = d;
+            d = gg - wg;
+            if (d < 0) d = -d;
+            sum += d;
+            if (d > mx) mx = d;
+            d = gb - wb;
+            if (d < 0) d = -d;
+            sum += d;
+            if (d > mx) mx = d;
+        }
+        if (mx <= 16 && sum <= 6L * 3 * n)
+            pass++;
+        else
+            fail++;
+    }
+    u_puts("UI WEBP selftest pass=");
+    u_dec((u64)pass);
+    u_puts(" fail=");
+    u_dec((u64)fail);
+    u_putc('\n');
+}
+
+#include "webp2_test_data.h"
+
+/* WEBP-S2 boot self-test: the three embedded vectors
+   from tools/gen-webp2-tests.py - a lossless still, a
+   lossless still with alpha and a lossy+ALPH still -
+   decode through webpdec_decode_bg over the guest
+   backdrop (13,17,38). The two lossless vectors must
+   match the expected 565 pixels EXACTLY (the lossless
+   yardstick); the lossy+ALPH vector uses the WEBP-S1
+   tolerance (mx <= 16, mean <= 6 per expanded channel),
+   its alpha having been verified exact on the host. */
+static void webp2_selftest(void)
+{
+    static u16 px[384];
+    webpdec_info info;
+    int pass = 0, fail = 0, i, k, rc;
+    const u8 *imgs[3];
+    int lens[3], ws[3], hs[3];
+    const u16 *wants[3];
+    imgs[0] = webp2test_l1;
+    lens[0] = (int)sizeof(webp2test_l1);
+    ws[0] = WEBP2_L1_W;
+    hs[0] = WEBP2_L1_H;
+    wants[0] = webp2test_l1_px;
+    imgs[1] = webp2test_l2;
+    lens[1] = (int)sizeof(webp2test_l2);
+    ws[1] = WEBP2_L2_W;
+    hs[1] = WEBP2_L2_H;
+    wants[1] = webp2test_l2_px;
+    imgs[2] = webp2test_a3;
+    lens[2] = (int)sizeof(webp2test_a3);
+    ws[2] = WEBP2_A3_W;
+    hs[2] = WEBP2_A3_H;
+    wants[2] = webp2test_a3_px;
+    for (i = 0; i < 3; i++) {
+        int n = ws[i] * hs[i];
+        rc = webpdec_decode_bg(imgs[i], lens[i], px, 384,
+                               &info, 13, 17, 38);
+        if (rc != WEBPDEC_OK || info.w != ws[i] ||
+            info.h != hs[i]) {
+            fail++;
+            continue;
+        }
+        if (i < 2) {
+            int bad = 0;
+            for (k = 0; k < n; k++)
+                if (px[k] != wants[i][k])
+                    bad = 1;
+            if (bad)
+                fail++;
+            else
+                pass++;
+        } else {
+            long sum = 0;
+            int mx = 0;
+            for (k = 0; k < n; k++) {
+                int gr = (px[k] >> 11) & 31,
+                    gg = (px[k] >> 5) & 63, gb = px[k] & 31;
+                int wr = (wants[i][k] >> 11) & 31,
+                    wg = (wants[i][k] >> 5) & 63,
+                    wb = wants[i][k] & 31;
+                int d;
+                gr = (gr << 3) | (gr >> 2);
+                gg = (gg << 2) | (gg >> 4);
+                gb = (gb << 3) | (gb >> 2);
+                wr = (wr << 3) | (wr >> 2);
+                wg = (wg << 2) | (wg >> 4);
+                wb = (wb << 3) | (wb >> 2);
+                d = gr - wr;
+                if (d < 0) d = -d;
+                sum += d;
+                if (d > mx) mx = d;
+                d = gg - wg;
+                if (d < 0) d = -d;
+                sum += d;
+                if (d > mx) mx = d;
+                d = gb - wb;
+                if (d < 0) d = -d;
+                sum += d;
+                if (d > mx) mx = d;
+            }
+            if (mx <= 16 && sum <= 6L * 3 * n)
+                pass++;
+            else
+                fail++;
+        }
+    }
+    u_puts("UI WEBP2 selftest pass=");
+    u_dec((u64)pass);
+    u_puts(" fail=");
+    u_dec((u64)fail);
+    u_putc('\n');
+}
+
+/* ANIM-S1 boot self-test: the embedded 2-frame APNG
+   (red -> green) and 2-frame animated WebP (blue ->
+   yellow) from tools/gen-anim-tests.py must decode
+   through the multi-frame entries with both composited
+   frames pixel-exact, loop 0 and 100 ms delays. The
+   full 32-case set runs on the host in
+   tools/anim_test.c. */
+static void anim_selftest(void)
+{
+    static u16 px[16 * 16 * 2];
+    pngdec_frame pmeta[PNGDEC_MAX_FRAMES];
+    webpdec_frame wmeta[WEBPDEC_MAX_FRAMES];
+    pngdec_info pi;
+    webpdec_info wi;
+    int nf = 0, loop = -1, rc, pass = 0, fail = 0;
+    rc = pngdec_decode_frames(animtest_png,
+                              (int)sizeof(animtest_png),
+                              px, 16 * 16 * 2, pmeta,
+                              PNGDEC_MAX_FRAMES, &pi,
+                              &nf, &loop, 255, 255, 255);
+    if (rc == PNGDEC_OK && pi.animated && nf == 2 &&
+        loop == 0 && pi.w == 16 && pi.h == 16 &&
+        pmeta[0].delay_ms == 100 &&
+        px[0] == 0xF800 && px[16 * 16] == 0x07E0)
+        pass++;
+    else
+        fail++;
+    nf = 0;
+    loop = -1;
+    rc = webpdec_decode_frames_bg(animtest_webp,
+                                  (int)sizeof(animtest_webp),
+                                  px, 16 * 16 * 2, wmeta,
+                                  WEBPDEC_MAX_FRAMES, &wi,
+                                  &nf, &loop, 13, 17, 38);
+    if (rc == WEBPDEC_OK && wi.animated && nf == 2 &&
+        loop == 0 && wi.w == 16 && wi.h == 16 &&
+        wmeta[0].delay_ms == 100 &&
+        px[0] == 0x001F && px[16 * 16] == 0xFFE0)
+        pass++;
+    else
+        fail++;
+    u_puts("UI ANIM selftest pass=");
     u_dec((u64)pass);
     u_puts(" fail=");
     u_dec((u64)fail);
@@ -32826,6 +39947,132 @@ int dom_attr_names(int n, char names[][16], int cap)
     return cnt;
 }
 
+/* STYLE-S1: small formatters for the computed-style
+   strings below (ui.c has no snprintf of its own; all
+   writes are cap-bounded and NUL-terminated). */
+static char *cs_cat(char *p, char *end, const char *s)
+{
+    while (*s && p < end)
+        *p++ = *s++;
+    return p;
+}
+static char *cs_catint(char *p, char *end, int v)
+{
+    char tmp[12];
+    int tl = 0;
+    unsigned int u;
+    if (v < 0) {
+        if (p < end)
+            *p++ = '-';
+        u = (unsigned int)(-(v + 1)) + 1;
+    } else {
+        u = (unsigned int)v;
+    }
+    do {
+        tmp[tl++] = (char)('0' + (int)(u % 10));
+        u /= 10;
+    } while (u && tl < 11);
+    while (tl > 0 && p < end)
+        *p++ = tmp[--tl];
+    return p;
+}
+static int cs_px(char *buf, int cap, int v)
+{
+    char *p = buf, *end;
+    if (cap <= 0)
+        return -1;
+    end = buf + cap - 1;
+    p = cs_catint(p, end, v);
+    p = cs_cat(p, end, "px");
+    *p = 0;
+    return 0;
+}
+static int cs_int(char *buf, int cap, int v)
+{
+    char *p = buf, *end;
+    if (cap <= 0)
+        return -1;
+    end = buf + cap - 1;
+    p = cs_catint(p, end, v);
+    *p = 0;
+    return 0;
+}
+static int cs_str(char *buf, int cap, const char *s)
+{
+    char *p = buf, *end;
+    if (cap <= 0)
+        return -1;
+    end = buf + cap - 1;
+    p = cs_cat(p, end, s);
+    *p = 0;
+    return 0;
+}
+static int cs_rgb(char *buf, int cap, int c)
+{
+    char *p = buf, *end;
+    if (cap <= 0)
+        return -1;
+    end = buf + cap - 1;
+    p = cs_cat(p, end, "rgb(");
+    p = cs_catint(p, end, (c >> 16) & 255);
+    p = cs_cat(p, end, ", ");
+    p = cs_catint(p, end, (c >> 8) & 255);
+    p = cs_cat(p, end, ", ");
+    p = cs_catint(p, end, c & 255);
+    p = cs_cat(p, end, ")");
+    *p = 0;
+    return 0;
+}
+/* a box shorthand: "Tpx Rpx Bpx Lpx" */
+static int cs_box4(char *buf, int cap, int t, int r, int b,
+                   int l)
+{
+    char *p = buf, *end;
+    int vals[4], vi;
+    if (cap <= 0)
+        return -1;
+    end = buf + cap - 1;
+    vals[0] = t;
+    vals[1] = r;
+    vals[2] = b;
+    vals[3] = l;
+    for (vi = 0; vi < 4; vi++) {
+        if (vi)
+            p = cs_cat(p, end, " ");
+        p = cs_catint(p, end, vals[vi]);
+        p = cs_cat(p, end, "px");
+    }
+    *p = 0;
+    return 0;
+}
+/* a value in hundredths with up to two decimals,
+   trailing zeros trimmed: 100 -> "1", 60 -> "0.6",
+   5 -> "0.05", 250 -> "2.5" (opacity percent and
+   letter-spacing px*100 share this shape) */
+static int cs_hund(char *buf, int cap, int h)
+{
+    char *p = buf, *end;
+    int a = h < 0 ? -h : h, fr = a % 100;
+    if (cap <= 0)
+        return -1;
+    end = buf + cap - 1;
+    if (h < 0)
+        p = cs_cat(p, end, "-");
+    p = cs_catint(p, end, a / 100);
+    if (fr) {
+        p = cs_cat(p, end, ".");
+        if (fr % 10 == 0) {
+            p = cs_catint(p, end, fr / 10);
+        } else {
+            if (fr < 10)
+                p = cs_cat(p, end, "0");
+            p = cs_catint(p, end, fr);
+        }
+    }
+    *p = 0;
+    return 0;
+}
+
 /* JS-S4: computed style of a DOM node for
    getComputedStyle. The cascade is re-run off the tree:
    the element chain from the outermost ancestor down to
@@ -32837,20 +40084,48 @@ int dom_attr_names(int n, char names[][16], int cap)
    inheritance resolves exactly as at parse time. The
    style stack is saved and restored around the walk -
    scripts run between parses, when the stack is empty.
-   Only the three properties the JS binding exposes are
-   formatted; anything else returns -1 (the binding then
-   reports "", stated). Value formats are the browser
-   ones: color as rgb(r, g, b) with the UA default text
-   color (PX(226,232,240), the value the line painter
+   Value formats are the browser ones: color as
+   rgb(r, g, b) with the UA default text color
+   (PX(226,232,240), the value the line painter
    falls back to) when no rule sets one; background-color
    as rgb() or rgba(0, 0, 0, 0) when transparent;
    font-size as the true computed size in px (CSS-S5:
    the value the cascade resolved, decimals kept; the
-   JS-S4 gear-nominal reporting is retired). */
+   JS-S4 gear-nominal reporting is retired).
+   STYLE-S1: the exposed set grows to everything the
+   cascade genuinely computes. The walk also tracks the
+   containing-block content width down the chain (the
+   layout's own formula: a set width resolves against
+   it, a block-level auto width fills it minus margins,
+   padding and effective border, clamped at 24 - the
+   same clamp the layout paths apply), so width and the
+   percentage forms of height and the four offsets
+   resolve against the same basis the layout uses.
+   Stated limits: an auto width on an inline-level box
+   reports "auto" (shrink-to-fit needs the layout pass
+   this off-tree re-run does not perform); an auto
+   height reports "auto" (content height likewise);
+   line-height reports the engine's used line height -
+   the absolute px when one is set, else the gear line
+   height (web_lineh) times the cascade multiplier,
+   exactly what the line painter uses; border-width
+   reports the effective width (0 when the style is
+   none, per the CSS computed-value rule, matching the
+   layout's bsolid gate); border-color falls back to
+   the element's own color (currentColor) when no
+   border color is set. Anything the cascade does not
+   compute returns -1 (the binding then reports "",
+   stated). */
 int dom_computed(int n, const char *prop, char *buf,
                  int cap)
 {
     int chain[DOM_STACK], nc = 0, i, saved_sp, saved_scale;
+    /* STYLE-S1: the containing-block content width the
+       element being computed resolves against, tracked
+       down the chain; tgt_cb is the target's own basis
+       and tgt_cw its content width (-1 = shrink-to-fit,
+       reported "auto") */
+    int cbw = WEB_TEXTW, tgt_cb = WEB_TEXTW, tgt_cw = -1;
     struct web_cstyle st;
     if (n <= 0 || n >= g_dom_nnodes || cap <= 0 ||
         dom_nodes[n].tag[0] == '#')
@@ -32874,6 +40149,33 @@ int dom_computed(int n, const char *prop, char *buf,
         web_cascade(sel_ops_dom(), node, dom_nodes[node].tag,
                     inl, has_inl,
                     s_eq(dom_nodes[node].tag, "a"), &st);
+        {
+            /* STYLE-S1: this element's content width by
+               the layout's own formula (web_block_open
+               and the float/abs paths agree on it) */
+            int bw = st.bsolid ? st.bw : 0, cw = -1;
+            if (st.wpx >= 0 || st.wpct >= 0)
+                cw = web_resolve_len(st.wpx, st.wpct, cbw);
+            else if (st.disp >= 3 || st.fl || st.pos >= 2 ||
+                     web_is_block(dom_nodes[node].tag) ||
+                     s_eq(dom_nodes[node].tag, "h1") ||
+                     s_eq(dom_nodes[node].tag, "body") ||
+                     s_eq(dom_nodes[node].tag, "html"))
+                cw = cbw - st.ml - st.mr - st.pl - st.pr -
+                     2 * bw;
+            if (cw >= 0) {
+                if (cw < 24)
+                    cw = 24;
+                if (i == 0) {
+                    tgt_cb = cbw;
+                    tgt_cw = cw;
+                }
+                cbw = cw;
+            } else if (i == 0) {
+                tgt_cb = cbw;
+                tgt_cw = -1;
+            }
+        }
         if (i > 0)
             web_push(dom_nodes[node].tag, &st);
     }
@@ -32954,6 +40256,157 @@ int dom_computed(int n, const char *prop, char *buf,
         if (o < cap - 1)
             buf[o++] = 'x';
         buf[o] = 0;
+    } else if (s_eq(prop, "font-weight")) {
+        return cs_str(buf, cap, st.bold ? "700" : "400");
+    } else if (s_eq(prop, "display")) {
+        const char *tag = dom_nodes[n].tag;
+        const char *d;
+        if (st.hidden || st.disp == 1)
+            d = "none";
+        else if (st.disp == 2)
+            d = "inline-block";
+        else if (st.disp == 3)
+            d = "block";
+        else if (st.disp == 4)
+            d = "flex";
+        else if (st.disp == 5)
+            d = "inline-flex";
+        else if (st.disp == 6)
+            d = "grid";
+        else if (st.disp == 7)
+            d = "inline-grid";
+        else if (web_is_block(tag) || s_eq(tag, "h1") ||
+                 s_eq(tag, "body") || s_eq(tag, "html"))
+            d = "block";
+        else
+            d = "inline";
+        return cs_str(buf, cap, d);
+    } else if (s_eq(prop, "visibility")) {
+        return cs_str(buf, cap,
+                      st.vis ? "hidden" : "visible");
+    } else if (s_eq(prop, "opacity")) {
+        /* the element's own opacity (the cascade field,
+           not the op_eff stack product - the group
+           effect is a painting matter, as in CSS) */
+        return cs_hund(buf, cap, st.op);
+    } else if (s_eq(prop, "width")) {
+        if (tgt_cw < 0)
+            return cs_str(buf, cap, "auto");
+        return cs_px(buf, cap, tgt_cw);
+    } else if (s_eq(prop, "height")) {
+        if (st.hpx >= 0 || st.hpct >= 0)
+            return cs_px(buf, cap,
+                         web_resolve_len(st.hpx, st.hpct,
+                                         tgt_cb));
+        return cs_str(buf, cap, "auto");
+    } else if (s_eq(prop, "margin-top")) {
+        return cs_px(buf, cap, st.mt);
+    } else if (s_eq(prop, "margin-right")) {
+        return cs_px(buf, cap, st.mr);
+    } else if (s_eq(prop, "margin-bottom")) {
+        return cs_px(buf, cap, st.mb);
+    } else if (s_eq(prop, "margin-left")) {
+        return cs_px(buf, cap, st.ml);
+    } else if (s_eq(prop, "margin")) {
+        return cs_box4(buf, cap, st.mt, st.mr, st.mb,
+                       st.ml);
+    } else if (s_eq(prop, "padding-top")) {
+        return cs_px(buf, cap, st.pt);
+    } else if (s_eq(prop, "padding-right")) {
+        return cs_px(buf, cap, st.pr);
+    } else if (s_eq(prop, "padding-bottom")) {
+        return cs_px(buf, cap, st.pb);
+    } else if (s_eq(prop, "padding-left")) {
+        return cs_px(buf, cap, st.pl);
+    } else if (s_eq(prop, "padding")) {
+        return cs_box4(buf, cap, st.pt, st.pr, st.pb,
+                       st.pl);
+    } else if (s_eq(prop, "position")) {
+        return cs_str(buf, cap,
+                      st.pos == 1 ? "relative"
+                      : st.pos == 2 ? "absolute"
+                      : st.pos == 3 ? "fixed"
+                                    : "static");
+    } else if (s_eq(prop, "float")) {
+        return cs_str(buf, cap,
+                      st.fl == 1 ? "left"
+                      : st.fl == 2 ? "right"
+                                   : "none");
+    } else if (s_eq(prop, "clear")) {
+        return cs_str(buf, cap,
+                      st.cl == 1 ? "left"
+                      : st.cl == 2 ? "right"
+                      : st.cl == 3 ? "both"
+                                   : "none");
+    } else if (s_eq(prop, "text-align")) {
+        return cs_str(buf, cap,
+                      st.align == 1 ? "center"
+                      : st.align == 2 ? "right"
+                                      : "left");
+    } else if (s_eq(prop, "line-height")) {
+        int lh = st.lh_px > 0
+                     ? st.lh_px
+                     : web_lineh(st.scale) * st.lh100 / 100;
+        return cs_px(buf, cap, lh);
+    } else if (s_eq(prop, "z-index")) {
+        if (!st.zhas)
+            return cs_str(buf, cap, "auto");
+        return cs_int(buf, cap, st.z);
+    } else if (s_eq(prop, "text-decoration") ||
+               s_eq(prop, "text-decoration-line")) {
+        return cs_str(buf, cap,
+                      st.deco == 3
+                          ? "underline line-through"
+                      : st.deco == 1 ? "underline"
+                      : st.deco == 2 ? "line-through"
+                                     : "none");
+    } else if (s_eq(prop, "letter-spacing")) {
+        char tmp[16];
+        char *p = buf, *end;
+        if (cap <= 0)
+            return -1;
+        end = buf + cap - 1;
+        if (st.ls100 == 0)
+            return cs_str(buf, cap, "normal");
+        if (cs_hund(tmp, (int)sizeof tmp, st.ls100) != 0)
+            return -1;
+        p = cs_cat(p, end, tmp);
+        p = cs_cat(p, end, "px");
+        *p = 0;
+        return 0;
+    } else if (s_eq(prop, "border-width")) {
+        return cs_px(buf, cap, st.bsolid ? st.bw : 0);
+    } else if (s_eq(prop, "border-color")) {
+        int c = st.bc >= 0
+                    ? st.bc
+                    : (st.color >= 0
+                           ? st.color
+                           : (int)PX(226, 232, 240));
+        return cs_rgb(buf, cap, c);
+    } else if (s_eq(prop, "top") || s_eq(prop, "bottom") ||
+               s_eq(prop, "left") || s_eq(prop, "right")) {
+        int has, px, pct;
+        if (s_eq(prop, "top")) {
+            has = st.ohas & 1;
+            px = st.otpx;
+            pct = st.otpct;
+        } else if (s_eq(prop, "bottom")) {
+            has = st.ohas & 2;
+            px = st.obpx;
+            pct = st.obpct;
+        } else if (s_eq(prop, "left")) {
+            has = st.ohas & 4;
+            px = st.olpx;
+            pct = st.olpct;
+        } else {
+            has = st.ohas & 8;
+            px = st.orpx;
+            pct = st.orpct;
+        }
+        if (!has)
+            return cs_str(buf, cap, "auto");
+        return cs_px(buf, cap,
+                     web_resolve_len(px, pct, tgt_cb));
     } else {
         return -1;
     }
@@ -33289,6 +40742,68 @@ static void dom_skip_leaf(const char *name)
     dom_nodes[node].line1 = -1;
     g_dom_cursor = node;
     g_dom_cur = -1;
+}
+/* CANVAS-S1: mark the tree dirty from the canvas host
+   API (a width/height resize needs a relayout so the
+   display line follows the new bitmap size) */
+void dom_mark_dirty(void)
+{
+    g_dom_dirty = 1;
+}
+/* CANVAS-S1: bind a <canvas> node. Fresh parse: build
+   the element and keep the fallback content as a text
+   child (never laid out). Track reparse: consume the
+   whole subtree (element + fallback text) so the
+   preorder cursor stays in step, keeping the node's
+   identity - the canvas surface registry is keyed by
+   it, which is how drawn content survives relayout. */
+static void dom_canvas_branch(const u8 *s, int p, int tend,
+                              const u8 *text, int tlen)
+{
+    int node, last, nx, a, inside;
+    if (g_dom_mode != 2) {
+        node = dom_build_elem("canvas", s, p, tend);
+        if (node >= 0 && text && tlen > 0)
+            dom_add_text(node, text, tlen, 0);
+        return;
+    }
+    if (!g_dom_track_ok) {
+        g_dom_cur = -1;
+        return;
+    }
+    node = dom_pre_next(g_dom_cursor);
+    if (node < 0 || !s_eq(dom_nodes[node].tag, "canvas")) {
+        g_dom_track_ok = 0;
+        u_puts("UI DOM track lost at canvas\n");
+        g_dom_cur = -1;
+        return;
+    }
+    last = node;
+    for (;;) {
+        nx = dom_pre_next(last);
+        if (nx < 0)
+            break;
+        inside = 0;
+        for (a = nx; a > 0; a = dom_nodes[a].parent)
+            if (a == node) {
+                inside = 1;
+                break;
+            }
+        if (!inside)
+            break;
+        last = nx;
+    }
+    dom_nodes[node].line0 = g_web_nlines;
+    dom_nodes[node].line1 = g_web_nlines;
+    g_dom_cursor = last;
+    g_dom_cur = node;
+}
+/* CANVAS-S1: the canvas line's index lands on the node
+   so click-listener hit registration covers it */
+static void dom_canvas_line(int node, int line)
+{
+    if (node > 0 && node < g_dom_nnodes)
+        dom_nodes[node].line1 = line;
 }
 /* <option> children of the <select> just bound; the main
    parser reads them as field data, the tree keeps them as
@@ -33806,6 +41321,16 @@ void js_host_after_burst(void)
     if (g_dom_dirty && !g_dom_relaying) {
         g_dom_dirty = 0;
         web_dom_relayout();
+    }
+    /* CANVAS-S1: painting alone does not dirty the DOM;
+       repaint the page so timer/click drawing shows */
+    if (g_web_canvas_dirty) {
+        g_web_canvas_dirty = 0;
+        if (g_state == STATE_APP &&
+            app_at(g_app)->page == 25) {
+            draw_browser();
+            present();
+        }
     }
 }
 
@@ -35534,6 +43059,7 @@ static void web_tbl_row_spacer(struct web_tbl *T)
         L->img = 0;
         L->field = -1;
         L->pic = -1;
+        L->canv = -1;
         L->align = 0;
         L->bg = -1;
         L->bg_op = 100;
@@ -37295,6 +44821,7 @@ static void web_flex_item_finalize(struct web_frame *fr)
             L->img = 0;
             L->field = -1;
             L->pic = -1;
+        L->canv = -1;
             L->align = 0;
             L->bg = -1;
             L->bg_op = 100;
@@ -37722,13 +45249,15 @@ static void web_flex_close(struct web_frame *fr)
    box keeps its natural height and is aligned inside
    the spanned area); items spanning several columns
    do not size auto columns (only span-1 items do);
-   named lines, min-content / max-content track sizes
-   and grid-area / grid-template-areas are outside the
-   subset (a template token outside the subset drops
-   the whole declaration); a <table> child is not an
-   item (the table engine lays it out in flow, the
-   CSS-S7 rule); percent gaps are not resolved (the
-   flex gap fields carry px only). */
+   min-content / max-content track sizes are outside
+   the subset (a template token outside the subset
+   drops the whole declaration); a <table> child is
+   not an item (the table engine lays it out in flow,
+   the CSS-S7 rule); percent gaps are not resolved
+   (the flex gap fields carry px only). GRID-S2 adds
+   named lines, grid-template-areas and grid-area on
+   top: see the resolver block above web_grid_plan
+   for the stated name-resolution order and caps. */
 
 static void web_grid_facts(struct web_griditem *IT,
                            const struct web_cstyle *cst)
@@ -37757,6 +45286,14 @@ static void web_grid_facts(struct web_griditem *IT,
     IT->row_span = cst->grow_span;
     IT->jself = cst->gjself;
     IT->aself = cst->falign_self;
+    /* GRID-S2: deferred placements ride along for the
+       plan-time resolver */
+    IT->col_ra = cst->gcol_ra;
+    IT->col_rb = cst->gcol_rb;
+    IT->row_ra = cst->grow_ra;
+    IT->row_rb = cst->grow_rb;
+    IT->col_def = cst->gcol_def;
+    IT->row_def = cst->grow_def;
 }
 
 /* an anonymous run becomes an item with no box facts
@@ -38169,10 +45706,202 @@ static void web_grid_mark(struct web_grid *G,
 
 /* placement, column resolution and the per-item slot
    plan - see the model comment above */
+/* ================= GRID-S2: name resolution =================
+   Deferred placements (an axis whose shorthand or
+   longhands named a line) resolve here, against the
+   container's line-name tables (explicit template
+   names with the areas' implied lines merged in) and
+   its area rectangles. The stated resolution order
+   for a named side: an exact line name wins (the
+   Nth such line when the occurrence was written;
+   for an end side without an explicit occurrence,
+   the first such line AFTER the resolved start);
+   failing that, a grid area of that name gives its
+   start (start side) or end (end side) line; failing
+   that, a line named <name>-start (start side) or
+   <name>-end (end side). An occurrence past the last
+   match takes the last match. A span name scans from
+   the other side's resolved line for the Nth line of
+   that name in the span's direction (area names do
+   not serve as span targets - only real line names,
+   the areas' implied ones included). Anything that
+   still does not resolve degrades to auto / span 1,
+   and the combination of the two sides then follows
+   the exact rules css_grid_combine encodes. */
+static int grid_line_matches(
+    char ln[][WEB_GRID_NPERLINE][WEB_GRID_NAMELEN],
+    const char *name, int *pos)
+{
+    int n = 0, L, k;
+    for (L = 0; L < WEB_GRID_NLINES; L++)
+        for (k = 0; k < WEB_GRID_NPERLINE; k++)
+            if (ln[L][k][0] && s_eq(ln[L][k], name)) {
+                pos[n++] = L + 1;
+                break;
+            }
+    return n;
+}
+
+static int grid_resolve_name(struct web_grid *G,
+                             int iscol,
+                             const struct web_gref *R,
+                             int is_end, int start_line)
+{
+    char(*ln)[WEB_GRID_NPERLINE][WEB_GRID_NAMELEN] =
+        iscol ? G->tc_ln : G->tr_ln;
+    int pos[WEB_GRID_NLINES];
+    int nm = grid_line_matches(ln, R->name, pos), k;
+    if (nm > 0) {
+        if (R->oexp) {
+            int o = R->num;
+            if (o > nm)
+                o = nm;
+            if (o < 1)
+                o = 1;
+            return pos[o - 1];
+        }
+        if (is_end && start_line > 0) {
+            for (k = 0; k < nm; k++)
+                if (pos[k] > start_line)
+                    return pos[k];
+            return 0; /* no later line of that name */
+        }
+        return pos[0];
+    }
+    for (k = 0; k < G->areas_n; k++) {
+        struct web_garea *A = &G->areas[k];
+        if (s_eq(A->name, R->name)) {
+            if (iscol)
+                return is_end ? A->c1 + A->cs + 1
+                              : A->c1 + 1;
+            return is_end ? A->r1 + A->rs + 1
+                          : A->r1 + 1;
+        }
+    }
+    {
+        char buf[WEB_GRID_NAMELEN + 8];
+        int nl = web_slen(R->name);
+        web_scopy(buf, R->name, sizeof buf);
+        web_scopy(buf + nl, is_end ? "-end" : "-start",
+                  (int)sizeof buf - nl);
+        if (web_slen(buf) < WEB_GRID_NAMELEN) {
+            nm = grid_line_matches(ln, buf, pos);
+            if (nm > 0) {
+                if (is_end && start_line > 0) {
+                    for (k = 0; k < nm; k++)
+                        if (pos[k] > start_line)
+                            return pos[k];
+                    return 0;
+                }
+                return pos[0];
+            }
+        }
+    }
+    return 0;
+}
+
+static int grid_span_name(struct web_grid *G, int iscol,
+                          const char *name, int occ,
+                          int from_line, int dir)
+{
+    char(*ln)[WEB_GRID_NPERLINE][WEB_GRID_NAMELEN] =
+        iscol ? G->tc_ln : G->tr_ln;
+    int pos[WEB_GRID_NLINES];
+    int nm = grid_line_matches(ln, name, pos), k, seen = 0;
+    if (occ < 1)
+        occ = 1;
+    if (dir > 0) {
+        for (k = 0; k < nm; k++)
+            if (pos[k] > from_line && ++seen == occ)
+                return pos[k];
+    } else {
+        for (k = nm - 1; k >= 0; k--)
+            if (pos[k] < from_line && ++seen == occ)
+                return pos[k];
+    }
+    return 0;
+}
+
+static void grid_resolve_axis(struct web_grid *G,
+                              int iscol,
+                              struct web_griditem *IT)
+{
+    struct web_gref *ra = iscol ? &IT->col_ra
+                                : &IT->row_ra;
+    struct web_gref *rb = iscol ? &IT->col_rb
+                                : &IT->row_rb;
+    int sl = 0, el = 0, sspan = 0;
+    int start = 0, span = 1;
+    if (ra->kind == 1)
+        sl = ra->num;
+    else if (ra->kind == 3)
+        sl = grid_resolve_name(G, iscol, ra, 0, 0);
+    if (rb->kind == 1)
+        el = rb->num;
+    else if (rb->kind == 3)
+        el = grid_resolve_name(G, iscol, rb, 1, sl);
+    if (ra->kind == 4 && el > 0) {
+        int f = grid_span_name(G, iscol, ra->name,
+                               ra->num, el, -1);
+        if (f > 0)
+            sl = f;
+    }
+    if (rb->kind == 4 && sl > 0) {
+        int f = grid_span_name(G, iscol, rb->name,
+                               rb->num, sl, 1);
+        if (f > 0)
+            el = f;
+    }
+    if (ra->kind == 2)
+        sspan = ra->num;
+    if (rb->kind == 2)
+        sspan = rb->num;
+    {
+        int la = sl, lb = el, sa = 0, sb = 0;
+        if (sl > 0 && el == 0 && sspan > 0) {
+            sb = sspan;
+            sspan = 0;
+        }
+        if (el > 0 && sl == 0 && sspan > 0) {
+            sa = sspan;
+            sspan = 0;
+        }
+        if (sspan > 0) {
+            /* a lone span count (its partner side is
+               auto or an unresolvable span name) */
+            start = 0;
+            span = sspan;
+        } else
+            (void)css_grid_combine(la, sa, lb, sb,
+                                   &start, &span);
+    }
+    if (iscol) {
+        IT->col_s = start > 0 ? start - 1 : -1;
+        IT->col_span = span;
+        IT->col_def = 0;
+    } else {
+        IT->row_s = start > 0 ? start - 1 : -1;
+        IT->row_span = span;
+        IT->row_def = 0;
+    }
+}
+
 static void web_grid_plan(struct web_grid *G)
 {
     int i, c, r, ncols = G->tc_n;
     int cw = G->cw > 0 ? G->cw : 1;
+    /* GRID-S2: deferred (named) placements resolve
+       against this container before the numeric
+       clamps and the placement phases run */
+    for (i = 0; i < G->n; i++) {
+        struct web_griditem *IT = &G->it[i];
+        if (IT->col_def)
+            grid_resolve_axis(G, 1, IT);
+        if (IT->row_def)
+            grid_resolve_axis(G, 0, IT);
+    }
+    if (G->area_cols > ncols)
+        ncols = G->area_cols;
     for (i = 0; i < G->n; i++) {
         struct web_griditem *IT = &G->it[i];
         if (IT->col_span < 1)
@@ -38282,6 +46011,8 @@ static void web_grid_plan(struct web_grid *G)
     /* the row count: template rows, placed rows */
     {
         int nr = G->tr_n;
+        if (G->area_rows > nr)
+            nr = G->area_rows; /* GRID-S2 */
         for (i = 0; i < G->n; i++)
             if (G->it[i].row_s + G->it[i].row_span > nr)
                 nr = G->it[i].row_s + G->it[i].row_span;
@@ -38463,6 +46194,46 @@ static void web_grid_begin(const char *name,
     G->gapc = st->gapc;
     G->jitems = st->gjitems;
     G->aitems = st->falign;
+    /* GRID-S2: the container's line names and areas;
+       each area also contributes its implied
+       <name>-start / <name>-end lines to both axes
+       (a suffixed name that would not fit the
+       16-char slot is skipped - the area itself
+       still resolves through the rectangle table) */
+    {
+        int a2, b2, c2;
+        for (a2 = 0; a2 < WEB_GRID_NLINES; a2++)
+            for (b2 = 0; b2 < WEB_GRID_NPERLINE; b2++)
+                for (c2 = 0; c2 < WEB_GRID_NAMELEN; c2++) {
+                    G->tc_ln[a2][b2][c2] =
+                        st->gtc_ln[a2][b2][c2];
+                    G->tr_ln[a2][b2][c2] =
+                        st->gtr_ln[a2][b2][c2];
+                }
+        G->areas_n = st->gareas_n;
+        G->area_rows = st->garea_rows;
+        G->area_cols = st->garea_cols;
+        for (a2 = 0; a2 < WEB_GRID_MAXAREAS; a2++)
+            G->areas[a2] = st->gareas[a2];
+        for (a2 = 0; a2 < G->areas_n; a2++) {
+            struct web_garea *A = &G->areas[a2];
+            char buf[WEB_GRID_NAMELEN + 8];
+            int nl = web_slen(A->name);
+            web_scopy(buf, A->name, sizeof buf);
+            web_scopy(buf + nl, "-start",
+                      (int)sizeof buf - nl);
+            if (web_slen(buf) < WEB_GRID_NAMELEN) {
+                grid_ln_add(G->tc_ln, A->c1, buf);
+                grid_ln_add(G->tr_ln, A->r1, buf);
+            }
+            web_scopy(buf + nl, "-end",
+                      (int)sizeof buf - nl);
+            if (web_slen(buf) < WEB_GRID_NAMELEN) {
+                grid_ln_add(G->tc_ln, A->c1 + A->cs, buf);
+                grid_ln_add(G->tr_ln, A->r1 + A->rs, buf);
+            }
+        }
+    }
     G->cx = g_web_cb_x;
     G->cw = g_web_cb_w;
     G->ct = g_web_y + g_web_line_gap;
@@ -38675,6 +46446,7 @@ static void web_grid_item_finalize(struct web_frame *fr)
             L->img = 0;
             L->field = -1;
             L->pic = -1;
+        L->canv = -1;
             L->align = 0;
             L->bg = -1;
             L->bg_op = 100;
@@ -38959,6 +46731,8 @@ static void web_parse(const u8 *s, int len)
     g_web_miss = 0;
     g_web_nimg = 0;
     g_web_png_pool_used = 0;
+    if (!g_dom_reparse)
+        web_canvas_reset_page(); /* CANVAS-S1 */
     g_web_raw_used = 0;
     g_web_selpic = -1;
     g_web_savemsg[0] = 0;
@@ -39615,6 +47389,37 @@ static void web_parse(const u8 *s, int len)
                     }
                     if (s_eq(name, "form"))
                         g_web_cur_form = -1;
+                } else if (s_eq(name, "canvas")) {
+                    /* CANVAS-S1: a replaced-element line;
+                       the fallback content is consumed by
+                       web_canvas_block, never laid out.
+                       A flex/grid child gets the synthetic
+                       frame the item machinery claims (the
+                       <img> pattern); float is not honoured
+                       (the line stays in flow, stated) */
+                    struct web_cstyle st;
+                    web_compute_style(name, s, p, tend, 0, &st);
+                    if (st.hidden) {
+                        dom_skip_subtree(name);
+                        i = web_skip_content(
+                            s, len,
+                            tend < len ? tend + 1 : len, name);
+                        continue;
+                    }
+                    if (g_web_nframes > 0 &&
+                        (web_frames[g_web_nframes - 1]
+                                 .flexc >= 0 ||
+                         web_frames[g_web_nframes - 1]
+                                 .gridc >= 0)) {
+                        web_frame_push("canvas", &st);
+                        i = web_canvas_block(s, len, p, tend,
+                                             &st, selfclose);
+                        web_frames_pop_through("canvas");
+                    } else {
+                        i = web_canvas_block(s, len, p, tend,
+                                             &st, selfclose);
+                    }
+                    continue;
                 } else if (s_eq(name, "img")) {
                     struct web_cstyle st;
                     web_compute_style(name, s, p, tend, 0, &st);
@@ -40328,6 +48133,388 @@ static int web_css_load(void)
     return any;
 }
 
+/* the serialized sizes of the two tables, in the exact
+   formats web_hist_save / web_bmk_save write; the KV
+   payload cap (8192) is the budget both respect */
+static int web_phist_ser_size(void)
+{
+    int i, n = 2;
+    for (i = 0; i < g_web_phist_n; i++)
+        n += 12 + web_slen(g_web_phist[i].url) +
+             web_slen(g_web_phist[i].title);
+    return n;
+}
+
+static int web_bmk_ser_size(void)
+{
+    int i, n = 2;
+    for (i = 0; i < g_web_bmk_n; i++)
+        n += 4 + web_slen(g_web_bmk[i].url) +
+             web_slen(g_web_bmk[i].title);
+    return n;
+}
+
+/* HIST-S1: record one landed visit (see the table
+   comment at the globals). Called only from web_load_m's
+   HTTP-200 landing, with the final URL and the parsed
+   title, so redirect hops and failures are excluded by
+   construction. */
+static void web_phist_record(const char *url,
+                             const char *title)
+{
+    int i;
+    if (g_web_phist_n > 0 &&
+        s_eq(g_web_phist[0].url, url)) {
+        /* the newest entry already names this URL (a
+           reload, or back/forward onto the same page):
+           refresh it in place, no duplicate */
+        g_web_phist[0].when = unix_now();
+        web_scopy(g_web_phist[0].title, title,
+                  WEB_HTITLE_MAX);
+    } else {
+        if (g_web_phist_n == WEB_PHIST_MAX)
+            g_web_phist_n--;
+        for (i = g_web_phist_n; i > 0; i--)
+            g_web_phist[i] = g_web_phist[i - 1];
+        g_web_phist[0].when = unix_now();
+        web_scopy(g_web_phist[0].url, url, WEB_URL_MAX);
+        web_scopy(g_web_phist[0].title, title,
+                  WEB_HTITLE_MAX);
+        g_web_phist_n++;
+        /* the size budget evicts the oldest, like the
+           count cap does */
+        while (g_web_phist_n > 1 &&
+               web_phist_ser_size() > WEB_KV_BUDGET)
+            g_web_phist_n--;
+    }
+    web_hist_save();
+    u_puts("UI WEB hist n=");
+    u_dec((u64)g_web_phist_n);
+    u_puts(" url=");
+    u_puts(url);
+    u_putc('\n');
+}
+
+/* HIST-S1: the bookmark toggle behind the toolbar star.
+   Finds url in the bookmark table, or -1. */
+static int web_bmk_find(const char *url)
+{
+    int i;
+    for (i = 0; i < g_web_bmk_n; i++)
+        if (s_eq(g_web_bmk[i].url, url))
+            return i;
+    return -1;
+}
+
+static void web_bmk_remove(int idx)
+{
+    int i;
+    for (i = idx; i + 1 < g_web_bmk_n; i++)
+        g_web_bmk[i] = g_web_bmk[i + 1];
+    g_web_bmk_n--;
+    web_bmk_save();
+    u_puts("UI WEB bmk del n=");
+    u_dec((u64)g_web_bmk_n);
+    u_putc('\n');
+}
+
+/* toggle a bookmark for (url, title): an existing entry
+   is removed; a new one is unshifted newest-first. A
+   refused add (table full) prints its marker and changes
+   nothing - the size budget is enforced inside
+   web_bmk_save's caller check here via the serialized
+   estimate, so a save never silently truncates */
+static void web_bmk_toggle(const char *url,
+                           const char *title)
+{
+    int i, at = web_bmk_find(url);
+    if (at >= 0) {
+        web_bmk_remove(at);
+        return;
+    }
+    if (g_web_bmk_n == WEB_BMK_MAX ||
+        web_bmk_ser_size() + 4 + web_slen(url) +
+                web_slen(title) > WEB_KV_BUDGET) {
+        /* full - by count or by the serialized-size
+           budget; refused loudly, never a silent drop */
+        u_puts("UI WEB bmk full n=");
+        u_dec((u64)g_web_bmk_n);
+        u_putc('\n');
+        return;
+    }
+    for (i = g_web_bmk_n; i > 0; i--)
+        g_web_bmk[i] = g_web_bmk[i - 1];
+    web_scopy(g_web_bmk[0].url, url, WEB_URL_MAX);
+    web_scopy(g_web_bmk[0].title, title, WEB_HTITLE_MAX);
+    g_web_bmk_n++;
+    web_bmk_save();
+    u_puts("UI WEB bmk add n=");
+    u_dec((u64)g_web_bmk_n);
+    u_puts(" url=");
+    u_puts(url);
+    u_putc('\n');
+}
+
+/* ================= DL-S1: file downloads =================
+   Before this step a top-level navigation at a non-HTML
+   target parsed the body as markup whatever it was: a
+   40,000-byte binary came back as 180 lines of garbage
+   text (miss=1307 in the DL-S1 inventory run), and a
+   Content-Disposition: attachment response was rendered
+   as a text page (on the http path the header did not
+   even reach the guest - the proxy relay dropped it;
+   the relay forwards it now). The rule, applied in
+   web_load_m to the FINAL response of the redirect walk
+   (link taps and address-bar typing share that funnel,
+   so both get it identically):
+
+   - Content-Disposition: attachment -> download, any
+     Content-Type;
+   - else a Content-Type that is present and is neither
+     text/html nor application/xhtml+xml -> download;
+   - no Content-Type at all -> page, as before (the
+     parser sniffs as it always did).
+
+   The file lands in the MAIL-S3 ATT region through
+   att_store itself (no second store): same index, same
+   limits (one file <= ATT_MAX_BYTES = 64 KiB, at most
+   ATT_MAX = 8 files), so downloads sit in the files
+   app's attachment category next to mail attachments.
+   The name is the disposition's filename= when it has
+   one, else the URL's last path segment (percent-decoded,
+   query/fragment cut), else "download.bin"; it is
+   sanitized (path separators and :*?"<>| become '_',
+   control bytes are dropped, an empty or all-dots result
+   falls back) and de-duplicated against the index with
+   -1..-9 renames before the extension. Every outcome is
+   spoken: UI DL start/done/fail on the serial line, and
+   on screen the status strip shows the result - green
+   in the notice state (4) on success, the error state
+   on failure. A download is not a navigation: it is
+   never recorded in the persistent history, g_web_url
+   keeps naming the page the user was on (the address
+   bar is restored to it), and the session stack keeps
+   the entry web_navigate already pushed - the same
+   treatment error pages get. Loads are synchronous in
+   this browser, so there is no progress state anywhere
+   and none is faked here. */
+
+static int web_dl_is_download(void)
+{
+    if (g_resp_disp_att)
+        return 1;
+    if (!g_resp_ctype[0])
+        return 0;
+    if (s_eq(g_resp_ctype, "text/html"))
+        return 0;
+    if (s_eq(g_resp_ctype, "application/xhtml+xml"))
+        return 0;
+    return 1;
+}
+
+/* keep only filename-safe bytes of src in dst; returns
+   0 on a usable name, -1 when nothing usable remains */
+static int web_dl_sanitize(char *dst, int cap,
+                           const char *src)
+{
+    int k = 0, dots = 1;
+    const u8 *s = (const u8 *)src;
+    for (; *s; s++) {
+        u8 c = *s;
+        if (c < 0x20 || c == 0x7f)
+            continue;
+        if (c == '/' || c == '\\' || c == ':' || c == '*' ||
+            c == '?' || c == '"' || c == '<' || c == '>' ||
+            c == '|')
+            c = '_';
+        if (c != '.')
+            dots = 0;
+        if (k < cap - 1)
+            dst[k++] = (char)c;
+    }
+    dst[k] = 0;
+    if (k == 0 || dots)
+        return -1;
+    return 0;
+}
+
+static int web_dl_hex(u8 c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static void web_dl_name(const char *url, char *out,
+                        int cap)
+{
+    char raw[128];
+    if (g_resp_disp_name[0] &&
+        web_dl_sanitize(raw, (int)sizeof(raw),
+                        g_resp_disp_name) == 0) {
+        web_scopy(out, raw, cap);
+        return;
+    }
+    {
+        const char *p = url, *seg, *e;
+        int k = 0;
+        while (*p && !(p[0] == ':' && p[1] == '/' &&
+                       p[2] == '/'))
+            p++;
+        if (*p) {
+            p += 3;
+            while (*p && *p != '/' && *p != '?' &&
+                   *p != '#')
+                p++;
+        }
+        seg = p;
+        for (e = p; *e && *e != '?' && *e != '#'; e++)
+            if (*e == '/')
+                seg = e + 1;
+        while (seg < e && k < (int)sizeof(raw) - 1) {
+            u8 c = (u8)*seg++;
+            if (c == '%' && seg + 1 < e &&
+                web_dl_hex((u8)seg[0]) >= 0 &&
+                web_dl_hex((u8)seg[1]) >= 0) {
+                c = (u8)(web_dl_hex((u8)seg[0]) * 16 +
+                         web_dl_hex((u8)seg[1]));
+                seg += 2;
+            }
+            raw[k++] = (char)c;
+        }
+        raw[k] = 0;
+        if (web_dl_sanitize(out, cap, raw) == 0)
+            return;
+    }
+    web_scopy(out, "download.bin", cap);
+}
+
+static int web_dl_taken(const char *name)
+{
+    int i;
+    for (i = 0; i < g_att_n; i++)
+        if (s_eq(g_atttab[i].name, name))
+            return 1;
+    return 0;
+}
+
+/* rename-on-collision: dl.bin -> dl-1.bin -> ... ->
+   dl-9.bin (the suffix goes before the last extension,
+   or at the end when there is none); 0 = name now free,
+   -1 = base name and all nine renames are taken */
+static int web_dl_dedup(char *name, int cap)
+{
+    char stem[48], ext[20], cand[48];
+    int i, dot = -1, n;
+    if (!web_dl_taken(name))
+        return 0;
+    for (i = 0; name[i]; i++)
+        if (name[i] == '.')
+            dot = i;
+    if (dot <= 0) {
+        web_scopy(stem, name, (int)sizeof(stem));
+        ext[0] = 0;
+    } else {
+        int k;
+        for (k = 0; k < dot && k < (int)sizeof(stem) - 1;
+             k++)
+            stem[k] = name[k];
+        stem[k] = 0;
+        web_scopy(ext, name + dot, (int)sizeof(ext));
+    }
+    for (n = 1; n <= 9; n++) {
+        int k = 0, sl = 0, el = 0;
+        while (stem[sl])
+            sl++;
+        while (ext[el])
+            el++;
+        /* stem may have to give up tail room so that
+           stem + "-n" + ext stays inside the 47-byte
+           name field */
+        while (sl > 0 && sl + 2 + el > cap - 1)
+            sl--;
+        for (i = 0; i < sl; i++)
+            cand[k++] = stem[i];
+        cand[k++] = '-';
+        cand[k++] = (char)('0' + n);
+        for (i = 0; i < el; i++)
+            cand[k++] = ext[i];
+        cand[k] = 0;
+        if (!web_dl_taken(cand)) {
+            web_scopy(name, cand, cap);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void web_download(const char *url)
+{
+    char name[48];
+    web_dl_name(url, name, (int)sizeof(name));
+    u_puts("UI DL start name=");
+    u_puts(name);
+    u_puts(" bytes=");
+    u_dec((u64)g_http_len);
+    u_putc('\n');
+    if (g_http_len <= 0) {
+        u_puts("UI DL fail why=empty\n");
+        web_set_err("下载失败 · 空文件");
+        return;
+    }
+    if (g_http_len > ATT_MAX_BYTES) {
+        u_puts("UI DL fail why=toobig\n");
+        web_set_err("下载失败 · 文件过大");
+        return;
+    }
+    if (!g_store_ok || !g_att_sec0) {
+        u_puts("UI DL fail why=nostore\n");
+        web_set_err("下载失败 · 无本机存储区");
+        return;
+    }
+    if (g_att_n >= ATT_MAX) {
+        u_puts("UI DL fail why=full\n");
+        web_set_err("下载失败 · 附件已满");
+        return;
+    }
+    if (web_dl_dedup(name, (int)sizeof(name)) != 0) {
+        u_puts("UI DL fail why=dup\n");
+        web_set_err("下载失败 · 同名文件过多");
+        return;
+    }
+    if (att_store(name, (const u8 *)g_http_body,
+                  g_http_len) != 0) {
+        /* att_store already printed its own savefail;
+           the remaining causes are io/kv (the region is
+           eight times the largest table content, so
+           nospace cannot occur past the checks above) */
+        u_puts("UI DL fail why=io\n");
+        web_set_err("下载失败 · 写入错误");
+        return;
+    }
+    u_puts("UI DL done name=");
+    u_puts(name);
+    u_puts(" bytes=");
+    u_dec((u64)g_http_len);
+    u_puts(" total=");
+    u_dec((u64)g_att_n);
+    u_putc('\n');
+    /* the notice rides the error state's text buffer
+       (the tab snapshot carries it like an error text);
+       state 4 is what paints it green instead of red */
+    g_web_err[0] = 0;
+    s_cat(g_web_err, "已下载 ");
+    s_cat(g_web_err, name);
+    s_cat(g_web_err, " · 见文件应用");
+    g_web_state = 4;
+    if (g_web_url[0])
+        web_scopy(g_web_addr, g_web_url, WEB_URL_MAX);
+}
+
 /* fetch + parse one URL (redirects followed here), filling
    the layout and printing the UI WEB evidence markers.
    FORMS-S1: web_load_m is the general form - method 1 arms
@@ -40340,6 +48527,11 @@ static void web_load_m(const char *url, int method,
     static char cur[WEB_URL_MAX], nxt[WEB_URL_MAX],
         loc[WEB_URL_MAX];
     int hops = 0, st;
+    /* HIST-S1: any new load closes the history/bookmark
+       list views and the toolbar menu - what is about to
+       be displayed is a page (or an error), never a list */
+    g_web_view = 0;
+    g_web_menu = 0;
     /* JS-S1: any new load ends the previous page's script
        context (its timers die with it) */
     js_end_page();
@@ -40405,7 +48597,16 @@ static void web_load_m(const char *url, int method,
         u_dec((u64)st);
         u_putc('\n');
     }
-    if (st == 200) {
+    if (st == 200 && web_dl_is_download()) {
+        /* DL-S1: the final response is a file, not a
+           page - land it in the ATT region and report;
+           no parse, no history record (see the DL-S1
+           block above web_dl_is_download) */
+        u_puts("UI WEB bytes=");
+        u_dec((u64)g_http_len);
+        u_putc('\n');
+        web_download(cur);
+    } else if (st == 200) {
         web_scopy(g_web_url, cur, WEB_URL_MAX);
         web_scopy(g_web_addr, cur, WEB_URL_MAX);
         u_puts("UI WEB bytes=");
@@ -40460,6 +48661,9 @@ static void web_load_m(const char *url, int method,
         u_puts(" mqmiss=");
         u_dec((u64)g_web_mq_miss);
         u_putc('\n');
+        /* HIST-S1: this load landed - record the visit
+           with its final URL and parsed title */
+        web_phist_record(g_web_url, g_web_title);
         /* the submission (if any) is fully spent: the
            image fetches below and every later load are
            plain GETs again */
@@ -40942,6 +49146,215 @@ static int web_unwrap_bing(const char *url, char *out)
         !web_starts_ci(out, "https://"))
         return 0;
     return 1;
+}
+
+/* ---------- TAB-S1: tab bookkeeping ----------
+   The live globals describe the current tab; a slot is
+   their snapshot. All three tab operations funnel
+   through web_tab_activate(): save the outgoing tab,
+   fix the bookkeeping, then activate the target. */
+static int web_max_scroll(void);
+
+static void web_tab_clear(int i)
+{
+    struct web_tab *T = &g_web_tabs[i];
+    int k;
+    for (k = 0; k < WEB_HIST_MAX; k++)
+        T->hist[k][0] = 0;
+    T->hist_n = 0;
+    T->hist_i = 0;
+    T->url[0] = 0;
+    T->addr[0] = 0;
+    T->title[0] = 0;
+    T->err[0] = 0;
+    T->state = 0;
+    T->scroll = 0;
+    T->sess_id = ++g_ws_sess_seq;
+}
+
+static void web_tab_save(int i)
+{
+    struct web_tab *T = &g_web_tabs[i];
+    int k;
+    for (k = 0; k < WEB_HIST_MAX; k++)
+        web_scopy(T->hist[k], g_web_hist[k], WEB_URL_MAX);
+    T->hist_n = g_web_hist_n;
+    T->hist_i = g_web_hist_i;
+    web_scopy(T->url, g_web_url, WEB_URL_MAX);
+    web_scopy(T->addr, g_web_addr, WEB_URL_MAX);
+    web_scopy(T->title, g_web_title, (int)sizeof(T->title));
+    web_scopy(T->err, g_web_err, (int)sizeof(T->err));
+    T->state = g_web_state;
+    T->scroll = g_web_scroll;
+}
+
+static void web_tab_restore(int i)
+{
+    struct web_tab *T = &g_web_tabs[i];
+    int k;
+    for (k = 0; k < WEB_HIST_MAX; k++)
+        web_scopy(g_web_hist[k], T->hist[k], WEB_URL_MAX);
+    g_web_hist_n = T->hist_n;
+    g_web_hist_i = T->hist_i;
+    web_scopy(g_web_url, T->url, WEB_URL_MAX);
+    web_scopy(g_web_addr, T->addr, WEB_URL_MAX);
+    web_scopy(g_web_title, T->title, (int)sizeof(g_web_title));
+    web_scopy(g_web_err, T->err, (int)sizeof(g_web_err));
+    g_web_scroll = T->scroll;
+}
+
+static void web_tab_dup(int d, int s)
+{
+    struct web_tab *D = &g_web_tabs[d], *S = &g_web_tabs[s];
+    int k;
+    for (k = 0; k < WEB_HIST_MAX; k++)
+        web_scopy(D->hist[k], S->hist[k], WEB_URL_MAX);
+    D->hist_n = S->hist_n;
+    D->hist_i = S->hist_i;
+    web_scopy(D->url, S->url, WEB_URL_MAX);
+    web_scopy(D->addr, S->addr, WEB_URL_MAX);
+    web_scopy(D->title, S->title, (int)sizeof(D->title));
+    web_scopy(D->err, S->err, (int)sizeof(D->err));
+    D->state = S->state;
+    D->scroll = S->scroll;
+    D->sess_id = S->sess_id;
+}
+
+static void web_tab_print(void)
+{
+    u_puts("UI TAB n=");
+    u_dec((u64)g_web_tab_n);
+    u_puts(" cur=");
+    u_dec((u64)g_web_tab_cur);
+    u_putc('\n');
+}
+
+/* enter tab i (its snapshot is in its slot): restore
+   the snapshot, tear down the outgoing page's transient
+   UI, and - when the tab holds a page - reload it. The
+   live DOM/JS are deliberately not preserved (see the
+   TAB-S1 block above); a failed tab (state 2) retries
+   its attempted address instead of the stale URL. */
+static void web_tab_activate(int i)
+{
+    static char url[WEB_URL_MAX];
+    int want_scroll, was_err;
+    web_tab_restore(i);
+    g_web_tab_cur = i;
+    want_scroll = g_web_scroll;
+    was_err = g_web_tabs[i].state == 2;
+    g_web_edit = 0;
+    g_web_sedit = 0;
+    g_web_fedit = -1;
+    g_web_menu = 0;
+    g_web_view = 0;
+    g_web_selopen = -1;
+    if (g_web_url[0] || (was_err && g_web_addr[0])) {
+        web_scopy(url, was_err && g_web_addr[0]
+                           ? g_web_addr
+                           : g_web_url,
+                  WEB_URL_MAX);
+        g_web_state = 3;
+        draw_browser();
+        present();
+        web_load(url);
+        if (g_web_state == 1) {
+            int ms = web_max_scroll();
+            g_web_scroll = want_scroll <= ms ? want_scroll
+                                              : ms;
+        }
+        /* keep the slot truthful about the reload's
+           outcome (final URL, title, state, scroll) */
+        web_tab_save(i);
+    } else {
+        /* a start-page tab: end the outgoing page's
+           script context (the same teardown a load
+           performs) and show the start page */
+        js_end_page();
+        g_web_state = 0;
+        g_web_scroll = 0;
+    }
+    draw_browser();
+    present();
+    u_puts("UI TAB cur=");
+    u_dec((u64)g_web_tab_cur);
+    u_puts(" url=");
+    u_puts(g_web_url);
+    u_putc('\n');
+    web_tab_print();
+}
+
+static void web_tab_switch(int i)
+{
+    if (i == g_web_tab_cur || i < 0 || i >= g_web_tab_n)
+        return;
+    web_tab_save(g_web_tab_cur);
+    u_puts("UI TAB switch to=");
+    u_dec((u64)i);
+    u_putc('\n');
+    web_tab_activate(i);
+}
+
+static void web_tab_new(void)
+{
+    if (g_web_tab_n >= WEB_TAB_MAX) {
+        /* refused loudly, never a silent no-op */
+        u_puts("UI TAB full n=");
+        u_dec((u64)g_web_tab_n);
+        u_putc('\n');
+        return;
+    }
+    web_tab_save(g_web_tab_cur);
+    web_tab_clear(g_web_tab_n);
+    g_web_tab_n++;
+    u_puts("UI TAB open idx=");
+    u_dec((u64)(g_web_tab_n - 1));
+    u_putc('\n');
+    web_tab_activate(g_web_tab_n - 1);
+}
+
+static void web_tab_close(int i)
+{
+    int k, cur_was;
+    if (i < 0 || i >= g_web_tab_n)
+        return;
+    u_puts("UI TAB close idx=");
+    u_dec((u64)i);
+    u_putc('\n');
+    if (g_web_tab_n == 1) {
+        /* closing the only tab resets it to a fresh
+           start tab - the strip always has one tab */
+        ws_session_drop(g_web_tabs[0].sess_id);
+        web_tab_clear(0);
+        web_tab_activate(0);
+        return;
+    }
+    cur_was = g_web_tab_cur;
+    web_tab_save(cur_was);
+    ws_session_drop(g_web_tabs[i].sess_id);
+    for (k = i; k + 1 < g_web_tab_n; k++)
+        web_tab_dup(k, k + 1);
+    g_web_tab_n--;
+    if (i < cur_was) {
+        /* a background tab left of the current one: the
+           live page is untouched, only its index moved */
+        g_web_tab_cur = cur_was - 1;
+        draw_browser();
+        present();
+        web_tab_print();
+        return;
+    }
+    if (i > cur_was) {
+        g_web_tab_cur = cur_was;
+        draw_browser();
+        present();
+        web_tab_print();
+        return;
+    }
+    /* the current tab closed: the right neighbour (now
+       in this slot) takes over, or the left one when
+       the closed tab was the last */
+    web_tab_activate(i < g_web_tab_n ? i : g_web_tab_n - 1);
 }
 
 static void web_navigate(const char *url)
@@ -41509,6 +49922,211 @@ static void web_paint_cb_bg(int owner)
     }
 }
 
+/* ---------- HIST-S1: the history / bookmark list views
+   ---------- */
+#define WEB_LIST_Y0 470
+#define WEB_LIST_PITCH 118
+#define WEB_LIST_RH 106
+
+static int web_list_n(void)
+{
+    return g_web_view == 1 ? g_web_phist_n : g_web_bmk_n;
+}
+
+static int web_list_max_off(void)
+{
+    int total = web_list_n() * WEB_LIST_PITCH;
+    int vis = 2400 - WEB_LIST_Y0 - 16;
+    return total > vis ? total - vis : 0;
+}
+
+/* "MM-DD HH:MM" in the guest's local frame (UTC+8, the
+   same +28800 the calendar uses) */
+static void web_fmt_when(u64 when, char *buf)
+{
+    long z = (long)((when + 28800) / 86400);
+    int sec = (int)((when + 28800) % 86400);
+    int y, m, d;
+    civil_from_days(z, &y, &m, &d);
+    s_copy(buf, "");
+    if (m < 10)
+        s_cat(buf, "0");
+    s_cat_int(buf, m);
+    s_cat(buf, "-");
+    if (d < 10)
+        s_cat(buf, "0");
+    s_cat_int(buf, d);
+    s_cat(buf, " ");
+    if (sec / 3600 < 10)
+        s_cat(buf, "0");
+    s_cat_int(buf, sec / 3600);
+    s_cat(buf, ":");
+    if ((sec / 60) % 60 < 10)
+        s_cat(buf, "0");
+    s_cat_int(buf, (sec / 60) % 60);
+}
+
+static void draw_web_list(void)
+{
+    int i, n = web_list_n();
+    char label[64];
+    /* header: the view name + count, a clear button on
+       the history view, a close button on both */
+    s_copy(label, g_web_view == 1 ? "历史记录 · "
+                                  : "收藏 · ");
+    s_cat_int(label, n);
+    s_cat(label, " 条");
+    draw_text(36, 372, 2, COL_WHITE, label);
+    if (g_web_view == 1 && n > 0) {
+        fill_round_rect(724, 356, 150, 84, 16,
+                        PX(51, 65, 85));
+        draw_text_c(724 + 75, 382, 1, COL_WHITE, "清空");
+    }
+    fill_round_rect(890, 356, 150, 84, 16, PX(51, 65, 85));
+    draw_text_c(890 + 75, 382, 1, COL_WHITE, "关闭");
+    if (n == 0) {
+        draw_text_c(UI_W / 2, 1100, 2, PX(148, 163, 184),
+                    g_web_view == 1 ? "历史为空"
+                                    : "收藏为空");
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        int y = WEB_LIST_Y0 + i * WEB_LIST_PITCH -
+                g_web_list_off;
+        const char *url, *title;
+        if (y + WEB_LIST_RH < WEB_LIST_Y0 - 40 ||
+            y > 2400)
+            continue;
+        if (g_web_view == 1) {
+            url = g_web_phist[i].url;
+            title = g_web_phist[i].title;
+        } else {
+            url = g_web_bmk[i].url;
+            title = g_web_bmk[i].title;
+        }
+        fill_round_rect(24, y, 1032, WEB_LIST_RH, 16,
+                        PX(30, 41, 59));
+        if (title[0])
+            web_draw_tail(48, y + 10, 1, COL_WHITE, title,
+                          g_web_view == 2 ? 660 : 730);
+        else
+            web_draw_tail(48, y + 10, 1, PX(148, 163, 184),
+                          url, g_web_view == 2 ? 660 : 730);
+        web_draw_tail(48, y + 56, 1, PX(100, 116, 139), url,
+                      g_web_view == 2 ? 840 : 960);
+        if (g_web_view == 1) {
+            char wb[32];
+            web_fmt_when(g_web_phist[i].when, wb);
+            draw_text(1032 - text_width(wb, 1), y + 10, 1,
+                      PX(148, 163, 184), wb);
+        } else {
+            draw_text_c(936 + 60, y + 36, 1,
+                        PX(248, 113, 113), "删除");
+        }
+    }
+}
+
+/* HIST-S1: the toolbar menu overlay (drawn over the top
+   of whatever page area is showing) */
+static void draw_web_menu(void)
+{
+    char label[64];
+    fill_round_rect(616, 316, 440, 224, 16,
+                    PX(37, 48, 66));
+    s_copy(label, "历史记录 · ");
+    s_cat_int(label, g_web_phist_n);
+    s_cat(label, " 条");
+    draw_text(648, 356, 1, COL_WHITE, label);
+    s_copy(label, "收藏 · ");
+    s_cat_int(label, g_web_bmk_n);
+    s_cat(label, " 条");
+    draw_text(648, 452, 1, COL_WHITE, label);
+}
+
+/* TAB-S1: the tab strip lives in the browser's header
+   row, right of the back button (whose generic hit zone
+   ends at x=330): chips for the open tabs plus a "+"
+   button after the last chip. The centred app title
+   other apps draw gives way - the active tab's title
+   names the page now. The toolbar (y 208), the status
+   strip (y 316) and WEB_TOP are exactly where they
+   were, so no page geometry moves. Only the current
+   tab carries a close "x" (its right end - closing
+   the last tab resets it to a fresh start tab);
+   tapping any other chip switches to it. */
+#define WEB_TAB_X0 342
+#define WEB_TAB_Y0 104
+#define WEB_TAB_H 72
+#define WEB_TAB_GAP 6
+#define WEB_TAB_PLUS_W 60
+#define WEB_TAB_CLOSE_W 44
+
+static int web_tab_chip_w(void)
+{
+    int n = g_web_tab_n > 0 ? g_web_tab_n : 1;
+    /* the strip spans WEB_TAB_X0..UI_W-24, the "+"
+       button and one gap reserved at its right end */
+    int w = (UI_W - 24 - WEB_TAB_X0 - WEB_TAB_PLUS_W -
+             WEB_TAB_GAP - (n - 1) * WEB_TAB_GAP) / n;
+    if (w > 232)
+        w = 232;
+    return w;
+}
+
+static int web_tab_plus_x(void)
+{
+    return WEB_TAB_X0 +
+           g_web_tab_n * (web_tab_chip_w() + WEB_TAB_GAP);
+}
+
+static const char *web_tab_label(int i)
+{
+    const char *t, *u;
+    if (i == g_web_tab_cur) {
+        t = g_web_title;
+        u = g_web_url;
+    } else {
+        t = g_web_tabs[i].title;
+        u = g_web_tabs[i].url;
+    }
+    if (t && t[0])
+        return t;
+    if (u && u[0])
+        return u;
+    return "起始页";
+}
+
+static void draw_browser_header(void)
+{
+    int i, cw = web_tab_chip_w();
+    fill_rect(0, 0, UI_W, UI_H, PX(13, 17, 38));
+    draw_statusbar();
+    fill_round_rect(30, 96, 264, 88, 20, theme_accent());
+    draw_text(60, 122, 1, COL_WHITE, "< 返回");
+    for (i = 0; i < g_web_tab_n; i++) {
+        int x = WEB_TAB_X0 + i * (cw + WEB_TAB_GAP);
+        int act = i == g_web_tab_cur;
+        fill_round_rect(x, WEB_TAB_Y0, cw, WEB_TAB_H, 14,
+                        act ? PX(51, 65, 85)
+                            : PX(30, 41, 59));
+        web_draw_tail(x + 14, WEB_TAB_Y0 + 18, 1,
+                      act ? COL_WHITE : PX(148, 163, 184),
+                      web_tab_label(i),
+                      cw - 28 - (act ? WEB_TAB_CLOSE_W : 0));
+        if (act)
+            draw_text_c(x + cw - WEB_TAB_CLOSE_W / 2,
+                        WEB_TAB_Y0 + 18, 1,
+                        PX(203, 213, 225), "×");
+    }
+    {
+        int x = web_tab_plus_x();
+        fill_round_rect(x, WEB_TAB_Y0, WEB_TAB_PLUS_W,
+                        WEB_TAB_H, 14, PX(30, 41, 59));
+        draw_text_c(x + WEB_TAB_PLUS_W / 2, WEB_TAB_Y0, 2,
+                    COL_WHITE, "+");
+    }
+}
+
 static void draw_browser(void)
 {
     int can_back = g_web_hist_i > 0;
@@ -41516,7 +50134,7 @@ static void draw_browser(void)
     /* FORMS-S2: the dropdown anchor is this frame's
        business - the select's draw below re-records it */
     g_web_dd_anchor = -1;
-    draw_app_header("浏览器");
+    draw_browser_header();
     /* toolbar: history back / forward + the address bar */
     fill_round_rect(24, 208, 126, 88, 16,
                     can_back ? PX(51, 65, 85) : PX(30, 41, 59));
@@ -41526,7 +50144,7 @@ static void draw_browser(void)
                     can_fwd ? PX(51, 65, 85) : PX(30, 41, 59));
     draw_text_c(162 + 63, 234, 1,
                 can_fwd ? COL_WHITE : PX(100, 116, 139), "前进");
-    fill_round_rect(300, 208, 756, 88, 16,
+    fill_round_rect(300, 208, 500, 88, 16,
                     g_web_edit ? PX(51, 65, 85) : PX(30, 41, 59));
     {
         const char *at = g_web_edit ? g_web_editbuf
@@ -41536,16 +50154,37 @@ static void draw_browser(void)
             ph = 1;
         web_draw_tail(324, 234, 1,
                       ph ? PX(100, 116, 139) : COL_WHITE,
-                      ph ? "输入网址" : at, 708);
+                      ph ? "输入网址" : at, 452);
         if (g_web_edit) {
             int w = text_width(g_web_editbuf, 1);
-            int cx = 324 + (w < 708 ? w : 708);
+            int cx = 324 + (w < 452 ? w : 452);
             fill_rect(cx + 4, 230, 4, 44, COL_WHITE);
         }
     }
+    /* HIST-S1: the bookmark star (filled amber when the
+       loaded page is bookmarked, outline otherwise) and
+       the menu button */
+    {
+        int bmkd = g_web_state == 1 &&
+                   web_bmk_find(g_web_url) >= 0;
+        fill_round_rect(812, 208, 120, 88, 16,
+                        PX(30, 41, 59));
+        draw_text_c(812 + 60, 218, 2,
+                    bmkd ? PX(245, 158, 11)
+                         : PX(100, 116, 139),
+                    bmkd ? "★" : "☆");
+    }
+    fill_round_rect(944, 208, 112, 88, 16,
+                    g_web_menu ? PX(51, 65, 85)
+                               : PX(30, 41, 59));
+    draw_text_c(944 + 56, 234, 1, COL_WHITE, "菜单");
     /* status strip */
     if (g_web_state == 2)
         draw_text(36, 316, 1, PX(248, 113, 113), g_web_err);
+    else if (g_web_state == 4)
+        /* DL-S1: the notice state - the download outcome
+           rides the same text buffer, painted green */
+        draw_text(36, 316, 1, PX(74, 222, 128), g_web_err);
     else if (g_web_state == 3)
         draw_text(36, 316, 1, PX(148, 163, 184), "加载中…");
     else if (g_web_state == 1)
@@ -41558,6 +50197,14 @@ static void draw_browser(void)
     else
         draw_text(36, 316, 1, PX(148, 163, 184),
                   "在上方输入网址");
+    /* HIST-S1: the list views replace the page area
+       under the toolbar, whatever the page state */
+    if (g_web_view) {
+        draw_web_list();
+        if (g_web_menu)
+            draw_web_menu();
+        return;
+    }
     if (g_web_state == 0) {
         /* start page */
         draw_text_c(UI_W / 2, 640, 4, COL_WHITE, "浏览器");
@@ -41638,6 +50285,66 @@ static void draw_browser(void)
                             PX(30, 41, 59));
             draw_text_c(UI_W / 2, 1617, 1, COL_WHITE,
                         ckbuf);
+        }
+        /* HIST-S1: the history and bookmark entries,
+           with their live counts (same label builder
+           pattern as the cookie row) */
+        {
+            static char hbuf[64];
+            const char *pre = "历史记录 · ";
+            const char *post = " 条";
+            int n = 0, v = g_web_phist_n;
+            char tmp[8];
+            int tl = 0;
+            while (pre[n]) {
+                hbuf[n] = pre[n];
+                n++;
+            }
+            if (v == 0)
+                tmp[tl++] = '0';
+            while (v) {
+                tmp[tl++] = (char)('0' + v % 10);
+                v /= 10;
+            }
+            while (tl > 0)
+                hbuf[n++] = tmp[--tl];
+            while (*post)
+                hbuf[n++] = *post++;
+            hbuf[n] = 0;
+            fill_round_rect(190, 1730, 700, 110, 20,
+                            PX(30, 41, 59));
+            draw_text_c(UI_W / 2, 1767, 1, COL_WHITE,
+                        hbuf);
+        }
+        {
+            static char bbuf[64];
+            const char *pre = "收藏 · ";
+            int n = 0, v = g_web_bmk_n;
+            char tmp[8];
+            int tl = 0;
+            while (pre[n]) {
+                bbuf[n] = pre[n];
+                n++;
+            }
+            if (v == 0)
+                tmp[tl++] = '0';
+            while (v) {
+                tmp[tl++] = (char)('0' + v % 10);
+                v /= 10;
+            }
+            while (tl > 0)
+                bbuf[n++] = tmp[--tl];
+            {
+                const char *post = " 条";
+                int k = 0;
+                while (post[k])
+                    bbuf[n++] = post[k++];
+                bbuf[n] = 0;
+            }
+            fill_round_rect(190, 1880, 700, 110, 20,
+                            PX(30, 41, 59));
+            draw_text_c(UI_W / 2, 1917, 1, COL_WHITE,
+                        bbuf);
         }
         return;
     }
@@ -41903,6 +50610,58 @@ static void draw_browser(void)
                                           PX(96, 165, 250));
                         }
                     }
+                } else if (L->img == 2 && L->canv >= 0) {
+                    /* CANVAS-S1: composite the RGBA surface
+                       into its display box (nearest
+                       neighbor, alpha over the page - the
+                       surface is re-read every frame, so
+                       scrolling and repaints keep the
+                       drawn content) */
+                    const struct web_canvas *cv =
+                        &web_canvases[L->canv];
+                    int r, c, ax = lx0;
+                    if (L->align == 1)
+                        ax += (L->lw - cv->dw) / 2;
+                    else if (L->align == 2)
+                        ax += L->lw - cv->dw;
+                    if (ax < lx0)
+                        ax = lx0;
+                    if (L->bg >= 0)
+                        fill_rect(ax, y, cv->dw, cv->dh,
+                                  (u32)L->bg);
+                    if (cv->off >= 0 && cv->w > 0 &&
+                        cv->h > 0)
+                        for (r = 0; r < cv->dh &&
+                                    y + r < WEB_BOT;
+                             r++) {
+                            int sy2 = r * cv->h / cv->dh;
+                            const u32 *srow =
+                                web_canvas_pool + cv->off +
+                                sy2 * cv->w;
+                            if (y + r < 0)
+                                continue;
+                            for (c = 0; c < cv->dw &&
+                                        ax + c < UI_W;
+                                 c++) {
+                                u32 v = srow[c * cv->w /
+                                             cv->dw];
+                                int a = (int)(v >> 24);
+                                u32 pc;
+                                if (!a)
+                                    continue;
+                                pc = PX((v >> 16) & 0xFF,
+                                        (v >> 8) & 0xFF,
+                                        v & 0xFF);
+                                a = a * L->pic_op / 100;
+                                if (a >= 255)
+                                    fb[(y + r) * UI_W +
+                                       ax + c] = pc;
+                                else if (a > 0)
+                                    blend_px(ax + c, y + r,
+                                             pc,
+                                             a * 256 / 255);
+                            }
+                        }
                 } else if (L->img && L->pic >= 0 &&
                     web_imgs[L->pic].state == 1) {
                     /* the decoded picture, nearest-neighbor
@@ -42247,6 +51006,9 @@ static void draw_browser(void)
             }
         }
     }
+    /* HIST-S1: the menu overlay floats over the page */
+    if (g_web_menu)
+        draw_web_menu();
 }
 
 /* FORMS-S2: a tap on a dropdown row - a disabled option
@@ -42418,10 +51180,121 @@ static int web_js_nav_pending(void)
     return 1;
 }
 
+/* HIST-S1: open one of the list views (from the menu
+   or the start-page rows) */
+static void web_open_view(int v)
+{
+    g_web_view = v;
+    g_web_menu = 0;
+    g_web_list_off = 0;
+    u_puts(v == 1 ? "UI WEB view=hist n="
+                  : "UI WEB view=bmk n=");
+    u_dec((u64)web_list_n());
+    u_putc('\n');
+    draw_browser();
+    present();
+}
+
+static void web_menu_hit(int tx, int ty)
+{
+    if (tx >= 616 && tx < 1056 && ty >= 316 && ty < 428) {
+        web_open_view(1);
+        return;
+    }
+    if (tx >= 616 && tx < 1056 && ty >= 428 &&
+        ty < 540) {
+        web_open_view(2);
+        return;
+    }
+    /* any other tap just closes the menu, and is spent */
+    g_web_menu = 0;
+    draw_browser();
+    present();
+}
+
+static void web_list_hit(int tx, int ty)
+{
+    if (ty >= 356 && ty < 440) {
+        if (tx >= 890 && tx < 1040) {
+            g_web_view = 0;
+            u_puts("UI WEB view=off\n");
+            draw_browser();
+            present();
+            return;
+        }
+        if (g_web_view == 1 && tx >= 724 && tx < 874 &&
+            g_web_phist_n > 0) {
+            g_web_phist_n = 0;
+            g_web_list_off = 0;
+            web_hist_save();
+            u_puts("UI WEB hist clear\n");
+            draw_browser();
+            present();
+            return;
+        }
+        return;
+    }
+    if (ty >= WEB_LIST_Y0) {
+        int rel = ty - WEB_LIST_Y0 + g_web_list_off;
+        int idx = rel / WEB_LIST_PITCH;
+        int frac = rel % WEB_LIST_PITCH;
+        if (idx >= 0 && idx < web_list_n() &&
+            frac < WEB_LIST_RH) {
+            if (g_web_view == 2 && tx >= 924) {
+                web_bmk_remove(idx);
+                draw_browser();
+                present();
+                return;
+            }
+            {
+                static char url[WEB_URL_MAX];
+                web_scopy(url,
+                          g_web_view == 1
+                              ? g_web_phist[idx].url
+                              : g_web_bmk[idx].url,
+                          WEB_URL_MAX);
+                web_navigate(url);
+            }
+            return;
+        }
+    }
+}
+
 static void web_hit(int tx, int ty)
 {
     int i;
+    /* TAB-S1: the tab strip in the header row (the
+       generic back-button zone ends at x=330, the
+       strip starts at WEB_TAB_X0) */
+    if (ty >= 96 && ty < 184 && tx >= WEB_TAB_X0) {
+        int cw = web_tab_chip_w();
+        int px = web_tab_plus_x();
+        if (tx >= px && tx < px + WEB_TAB_PLUS_W) {
+            web_tab_new();
+            return;
+        }
+        for (i = 0; i < g_web_tab_n; i++) {
+            int x = WEB_TAB_X0 + i * (cw + WEB_TAB_GAP);
+            if (tx >= x && tx < x + cw) {
+                if (i == g_web_tab_cur &&
+                    tx >= x + cw - WEB_TAB_CLOSE_W)
+                    web_tab_close(i);
+                else
+                    web_tab_switch(i);
+                return;
+            }
+        }
+        return; /* strip band between chips: spent */
+    }
     if (ty >= 208 && ty < 296) {
+        if (g_web_menu) {
+            /* a toolbar tap while the menu is open just
+               closes it, and is spent */
+            g_web_menu = 0;
+            draw_browser();
+            present();
+            return;
+        }
         if (tx >= 24 && tx < 150) {
             if (g_web_hist_i > 0)
                 web_back();
@@ -42432,7 +51305,31 @@ static void web_hit(int tx, int ty)
                 web_forward();
             return;
         }
-        if (tx >= 300 && tx < 1056) {
+        if (tx >= 812 && tx < 932) {
+            /* HIST-S1: the bookmark star */
+            if (g_web_edit) {
+                g_web_edit = 0;
+                draw_browser();
+                present();
+                return;
+            }
+            if (g_web_state == 1)
+                web_bmk_toggle(g_web_url, g_web_title);
+            draw_browser();
+            present();
+            return;
+        }
+        if (tx >= 944 && tx < 1056) {
+            /* HIST-S1: the menu button */
+            g_web_menu = !g_web_menu;
+            g_web_edit = 0;
+            g_web_sedit = 0;
+            g_web_fedit = -1;
+            draw_browser();
+            present();
+            return;
+        }
+        if (tx >= 300 && tx < 800) {
             if (!g_web_edit) {
                 web_scopy(g_web_editbuf, g_web_addr,
                           WEB_URL_MAX);
@@ -42465,6 +51362,14 @@ static void web_hit(int tx, int ty)
             draw_browser();
             present();
         }
+        return;
+    }
+    if (g_web_menu) {
+        web_menu_hit(tx, ty);
+        return;
+    }
+    if (g_web_view) {
+        web_list_hit(tx, ty);
         return;
     }
     if (g_web_fedit >= 0) {
@@ -42521,6 +51426,16 @@ static void web_hit(int tx, int ty)
             cookies_clear();
             draw_browser();
             present();
+            return;
+        }
+        if (tx >= 190 && tx < 890 && ty >= 1730 &&
+            ty < 1840) {
+            web_open_view(1);
+            return;
+        }
+        if (tx >= 190 && tx < 890 && ty >= 1880 &&
+            ty < 1990) {
+            web_open_view(2);
             return;
         }
         return;
@@ -42895,9 +51810,42 @@ static void web_key(int ch)
    corpus frequency. Polyphonic characters keep pypinyin's
    default (most common) reading only. Residuals, stated:
    full pinyin only (no initials shorthand), no sentence
-   prediction, no user dictionary / learning, word list is
+   prediction, no user-created words, word list is
    one public corpus's ranking (colloquial words like
-   nihao rank below the 600 cut and are typed as chars). */
+   nihao rank below the 600 cut and are typed as chars).
+
+   IME-S2 adds learning and association on top:
+
+   - Learning: every committed candidate (word or single
+     character, however it was picked - digit, space, tap,
+     or an association pick) increments its identity's
+     count in a table persisted in the KV store under
+     "imelearn" (written through on each commit, restored
+     by store_load_all: UI LOAD imelearn n=). Candidate
+     order becomes corpus order re-ranked by
+     key = base position - min(count, 12): each selection
+     climbs a candidate exactly one place, a learned
+     candidate wins ties, and the 12-place cap means no
+     amount of repetition can push a rare candidate more
+     than two pages up - the corpus ranking stays the
+     backbone. Table capacity 128 identities; a new
+     identity on a full table evicts the lowest count
+     (the latest entry on ties); counts saturate at 999.
+     The storage settings section shows the table size
+     and has the clear button (UI IME learnclear); with
+     no store disk the table is session-only and the
+     button is not offered, like the section's other
+     disk-backed controls.
+   - Association: a commit that drains the composition
+     offers, in the same bar, every dictionary word whose
+     first character is the committed text's last
+     character (corpus order, learned re-rank applied):
+     UI IME assoc n= from=. Only taps select an
+     association (which commits it and chains one more
+     round from its own last character); any key first
+     dismisses the association and then behaves exactly
+     as in IME-S1, so no keyboard flow changes. With no
+     matching word the bar simply goes empty, as before. */
 #define IME_COMP_MAX 24
 #define IME_CAND_MAX 64
 #define IME_PAGE_N 6
@@ -42913,6 +51861,16 @@ static u32 g_ime_cand_cp[IME_CAND_MAX][2];
 static u8 g_ime_cand_ncp[IME_CAND_MAX];
 static u8 g_ime_cand_keylen[IME_CAND_MAX];
 static int g_ime_cand_n;
+/* IME-S2: per-candidate learning identity (bit 31 set =
+   ime_words index, clear = ime_syl_chars index) */
+static u32 g_ime_cand_id[IME_CAND_MAX];
+static int g_ime_assoc;      /* the bar shows associations */
+static u32 g_ime_assoc_from; /* their trigger codepoint */
+
+/* IME-S2: the learning table itself lives with the KV
+   store (defined below); these are its two hot paths */
+static int ime_learn_count(u32 id);
+static void ime_learn_note(u32 id);
 /* bar tap geometry, recomputed by ime_bar_layout() */
 static int g_ime_slot_x[IME_PAGE_N], g_ime_slot_w[IME_PAGE_N];
 static int g_ime_prev_x, g_ime_next_x; /* -1 when absent */
@@ -42986,11 +51944,65 @@ static void ime_cand_text(int idx, char *out)
     out[n] = 0;
 }
 
+/* IME-S2: re-rank the freshly built candidate list by the
+   learned counts. Sort key = base position - promotion,
+   promotion = min(count, IME_LEARN_PROMOTE_CAP) with the
+   cap defined by the learning table below; a learned
+   candidate wins a key tie against an unlearned one, and
+   full ties keep dictionary order (the pass is stable).
+   With an empty table every key equals its base position,
+   so the IME-S1 order comes out byte-identical. */
+#define IME_LEARN_PROMOTE_CAP 12
+static void ime_rank_apply(void)
+{
+    int i, j, key[IME_CAND_MAX], cnt[IME_CAND_MAX];
+    for (i = 0; i < g_ime_cand_n; i++) {
+        int c = ime_learn_count(g_ime_cand_id[i]);
+        cnt[i] = c;
+        if (c > IME_LEARN_PROMOTE_CAP)
+            c = IME_LEARN_PROMOTE_CAP;
+        key[i] = i - c;
+    }
+    for (i = 1; i < g_ime_cand_n; i++) {
+        j = i;
+        while (j > 0) {
+            int a = j - 1, b = j;
+            u32 tc;
+            if (key[a] < key[b] ||
+                (key[a] == key[b] && cnt[a] >= cnt[b]))
+                break;
+            tc = g_ime_cand_cp[a][0];
+            g_ime_cand_cp[a][0] = g_ime_cand_cp[b][0];
+            g_ime_cand_cp[b][0] = tc;
+            tc = g_ime_cand_cp[a][1];
+            g_ime_cand_cp[a][1] = g_ime_cand_cp[b][1];
+            g_ime_cand_cp[b][1] = tc;
+            tc = (u32)g_ime_cand_ncp[a];
+            g_ime_cand_ncp[a] = g_ime_cand_ncp[b];
+            g_ime_cand_ncp[b] = (u8)tc;
+            tc = (u32)g_ime_cand_keylen[a];
+            g_ime_cand_keylen[a] = g_ime_cand_keylen[b];
+            g_ime_cand_keylen[b] = (u8)tc;
+            tc = g_ime_cand_id[a];
+            g_ime_cand_id[a] = g_ime_cand_id[b];
+            g_ime_cand_id[b] = tc;
+            tc = (u32)key[a];
+            key[a] = key[b];
+            key[b] = (int)tc;
+            tc = (u32)cnt[a];
+            cnt[a] = cnt[b];
+            cnt[b] = (int)tc;
+            j--;
+        }
+    }
+}
+
 /* greedy longest-match candidate computation */
 static void ime_recompute(void)
 {
     int klen, i;
     g_ime_cand_n = 0;
+    g_ime_assoc = 0; /* any recompute leaves association */
     if (!g_ime_comp_len)
         return;
     for (klen = g_ime_comp_len; klen >= 1; klen--) {
@@ -43015,6 +52027,8 @@ static void ime_recompute(void)
                 g_ime_cand_cp[g_ime_cand_n][1] = cp;
                 g_ime_cand_ncp[g_ime_cand_n] = 2;
                 g_ime_cand_keylen[g_ime_cand_n] = (u8)klen;
+                g_ime_cand_id[g_ime_cand_n] =
+                    0x80000000u | (u32)i;
                 g_ime_cand_n++;
             }
         }
@@ -43029,12 +52043,15 @@ static void ime_recompute(void)
                         ime_syl_chars[i];
                     g_ime_cand_ncp[g_ime_cand_n] = 1;
                     g_ime_cand_keylen[g_ime_cand_n] = (u8)klen;
+                    g_ime_cand_id[g_ime_cand_n] = (u32)i;
                     g_ime_cand_n++;
                 }
             }
         }
-        if (g_ime_cand_n)
+        if (g_ime_cand_n) {
+            ime_rank_apply();
             return;
+        }
     }
 }
 
@@ -43059,6 +52076,52 @@ static void ime_print_state(void)
     u_putc('\n');
 }
 
+/* IME-S2: build the association list for a commit whose
+   text ends in cp: every dictionary word whose first
+   character is cp, corpus order with the learned re-rank
+   applied. Returns the candidate count (0 = none, the bar
+   just goes empty as in IME-S1). */
+static int ime_build_assoc(u32 cp)
+{
+    int i;
+    g_ime_cand_n = 0;
+    for (i = 0; i < IME_WORD_COUNT; i++) {
+        const char *t = ime_words[i].text;
+        u32 c0, c1;
+        int n = utf8_next(t, &c0);
+        if (c0 != cp)
+            continue;
+        utf8_next(t + n, &c1);
+        g_ime_cand_cp[g_ime_cand_n][0] = c0;
+        g_ime_cand_cp[g_ime_cand_n][1] = c1;
+        g_ime_cand_ncp[g_ime_cand_n] = 2;
+        g_ime_cand_keylen[g_ime_cand_n] = 0;
+        g_ime_cand_id[g_ime_cand_n] = 0x80000000u | (u32)i;
+        g_ime_cand_n++;
+        if (g_ime_cand_n >= IME_CAND_MAX)
+            break;
+    }
+    if (!g_ime_cand_n)
+        return 0;
+    ime_rank_apply();
+    g_ime_assoc = 1;
+    g_ime_assoc_from = cp;
+    return g_ime_cand_n;
+}
+
+/* IME-S2: drop a showing association without committing
+   anything (any key does this first; see ime_feed) */
+static void ime_assoc_clear(void)
+{
+    if (!g_ime_assoc)
+        return;
+    g_ime_assoc = 0;
+    g_ime_cand_n = 0;
+    g_ime_page = 0;
+    ime_print_state();
+    g_ime_dirty = 1;
+}
+
 static void ime_after_change(void)
 {
     ime_recompute();
@@ -43074,7 +52137,9 @@ static void ime_commit(int idx)
 {
     char t[16];
     int klen = g_ime_cand_keylen[idx], k, i;
+    u32 last_cp = g_ime_cand_cp[idx][g_ime_cand_ncp[idx] - 1];
     ime_cand_text(idx, t);
+    ime_learn_note(g_ime_cand_id[idx]); /* IME-S2 */
     for (k = 0; k < g_ime_cand_ncp[idx]; k++)
         route_key((int)g_ime_cand_cp[idx][k]);
     for (i = klen; i < g_ime_comp_len; i++)
@@ -43086,6 +52151,23 @@ static void ime_commit(int idx)
     u_puts(" rest=");
     u_puts(g_ime_comp_len ? g_ime_comp : "-");
     u_putc('\n');
+    /* IME-S2: a commit that drains the composition offers
+       associations from the committed text's last
+       character; picking one chains the next round */
+    if (!g_ime_comp_len && ime_build_assoc(last_cp)) {
+        char fb[8];
+        int fn = utf8_encode(last_cp, fb);
+        g_ime_page = 0;
+        fb[fn] = 0;
+        u_puts("UI IME assoc n=");
+        u_dec((u64)g_ime_cand_n);
+        u_puts(" from=");
+        u_puts(fb);
+        u_putc('\n');
+        ime_print_state();
+        g_ime_dirty = 1;
+        return;
+    }
     ime_after_change();
 }
 
@@ -43138,9 +52220,23 @@ static int ime_feed(int ch)
             g_ime_comp[0] = 0;
             ime_recompute();
         }
+        if (g_ime_assoc) {
+            g_ime_assoc = 0;
+            g_ime_cand_n = 0;
+        }
         return 0;
     }
     if (!g_ime_comp_len) {
+        /* IME-S2: while associations are up, only taps
+           select them. Any key first dismisses the
+           association, then behaves exactly as IME-S1:
+           a letter falls through and opens a composition,
+           everything else passes through to the field. */
+        if (g_ime_assoc) {
+            ime_assoc_clear();
+            if (!is_letter)
+                return 0;
+        }
         if (!is_letter)
             return 0;
         g_ime_comp[0] = (char)(ch >= 'A' && ch <= 'Z'
@@ -43213,12 +52309,30 @@ static int ime_feed(int ch)
     return 0;
 }
 
+/* the bar's lead text: the composition, or - while an
+   association shows (IME-S2) - its trigger character */
+static void ime_lead_text(char *out)
+{
+    if (g_ime_comp_len) {
+        int i;
+        for (i = 0; i < g_ime_comp_len; i++)
+            out[i] = g_ime_comp[i];
+        out[i] = 0;
+    } else if (g_ime_assoc) {
+        out[utf8_encode(g_ime_assoc_from, out)] = 0;
+    } else
+        out[0] = 0;
+}
+
 /* lay out the candidate slots of the current page; returns
    how many slots are live. Shared by paint and tap so the
    two can never disagree. */
 static int ime_bar_layout(void)
 {
-    int x = 196 + text_width(g_ime_comp, 2) + 48, i, n = 0;
+    char lead[IME_COMP_MAX + 8];
+    int x, i, n = 0;
+    ime_lead_text(lead);
+    x = 196 + text_width(lead, 2) + 48;
     g_ime_prev_x = g_ime_next_x = -1;
     for (i = 0; i < IME_PAGE_N; i++) {
         int idx = g_ime_page * IME_PAGE_N + i;
@@ -43269,7 +52383,11 @@ static void ime_bar_paint(void)
     if (g_ime_comp_len)
         draw_text(196, IME_BAR_Y + 43, 2, PX(125, 211, 252),
                   g_ime_comp);
-    else
+    else if (g_ime_assoc) {
+        char lead[8];
+        ime_lead_text(lead);
+        draw_text(196, IME_BAR_Y + 43, 2, COL_WHITE, lead);
+    } else
         draw_text(196, IME_BAR_Y + 43, 2, PX(100, 116, 139),
                   "拼音");
     n = ime_bar_layout();
@@ -44126,6 +53244,127 @@ static int kv_del(const char *key)
     u_puts(key);
     u_putc('\n');
     return 0;
+}
+
+/* ---------- IME-S2: the pinyin learning table ----------
+   One entry per candidate identity ever committed (see
+   the IME section for the identity encoding and the
+   re-rank rule). Persisted under the KV key "imelearn":
+   u8 version (1), u8 count, then per entry a u32 identity
+   and a u16 count, little-endian. Written through on
+   every commit (ime_learn_note -> kv_put), restored by
+   store_load_all via ime_learn_parse. Capacity
+   IME_LEARN_MAX identities; a new identity on a full
+   table evicts the lowest count (the latest entry on
+   ties). Counts saturate at IME_LEARN_COUNT_MAX - far
+   above the re-rank's promotion cap, so the stored
+   number stays an honest use count while the ranking
+   effect stays bounded. */
+#define IME_LEARN_MAX 128
+#define IME_LEARN_COUNT_MAX 999
+static u32 g_learn_id[IME_LEARN_MAX];
+static u16 g_learn_cnt[IME_LEARN_MAX];
+static int g_learn_n;
+
+static int ime_learn_count(u32 id)
+{
+    int i;
+    for (i = 0; i < g_learn_n; i++)
+        if (g_learn_id[i] == id)
+            return g_learn_cnt[i];
+    return 0;
+}
+
+static void ime_learn_save(void)
+{
+    u8 buf[2 + IME_LEARN_MAX * 6];
+    int i, n = 0;
+    if (!g_store_ok)
+        return;
+    buf[n++] = 1;
+    buf[n++] = (u8)g_learn_n;
+    for (i = 0; i < g_learn_n; i++) {
+        u32 id = g_learn_id[i];
+        buf[n++] = (u8)id;
+        buf[n++] = (u8)(id >> 8);
+        buf[n++] = (u8)(id >> 16);
+        buf[n++] = (u8)(id >> 24);
+        kv_put16(buf + n, g_learn_cnt[i]);
+        n += 2;
+    }
+    kv_put("imelearn", buf, n);
+}
+
+static void ime_learn_note(u32 id)
+{
+    int i, slot = -1;
+    for (i = 0; i < g_learn_n; i++)
+        if (g_learn_id[i] == id) {
+            slot = i;
+            break;
+        }
+    if (slot < 0) {
+        if (g_learn_n < IME_LEARN_MAX) {
+            slot = g_learn_n++;
+        } else {
+            int min = 0x7fffffff;
+            for (i = 0; i < g_learn_n; i++)
+                if ((int)g_learn_cnt[i] <= min) {
+                    min = g_learn_cnt[i];
+                    slot = i;
+                }
+        }
+        g_learn_id[slot] = id;
+        g_learn_cnt[slot] = 0;
+    }
+    if (g_learn_cnt[slot] < IME_LEARN_COUNT_MAX)
+        g_learn_cnt[slot]++;
+    ime_learn_save();
+}
+
+static int ime_learn_entries(void)
+{
+    return g_learn_n;
+}
+
+/* restore a saved table; returns the entry count, or -1
+   on a malformed blob (the caller then keeps the table
+   empty - a corrupt record must not invent counts) */
+static int ime_learn_parse(const u8 *p, int len)
+{
+    int i, n;
+    if (len < 2 || p[0] != 1)
+        return -1;
+    n = p[1];
+    if (n > IME_LEARN_MAX || len < 2 + n * 6)
+        return -1;
+    g_learn_n = 0;
+    for (i = 0; i < n; i++) {
+        const u8 *e = p + 2 + i * 6;
+        u32 id = (u32)e[0] | ((u32)e[1] << 8) |
+                 ((u32)e[2] << 16) | ((u32)e[3] << 24);
+        if (id & 0x80000000u) {
+            if ((id & 0x7fffffffu) >= (u32)IME_WORD_COUNT) {
+                g_learn_n = 0;
+                return -1;
+            }
+        } else if (id >= (u32)ime_syl_char_off[IME_SYL_COUNT]) {
+            g_learn_n = 0;
+            return -1;
+        }
+        g_learn_id[g_learn_n] = id;
+        g_learn_cnt[g_learn_n] = kv_get16(e + 4);
+        g_learn_n++;
+    }
+    return g_learn_n;
+}
+
+static void ime_learn_clear(void)
+{
+    g_learn_n = 0;
+    if (g_store_ok)
+        kv_del("imelearn");
+    u_puts("UI IME learnclear n=0\n");
 }
 
 /* scan the committed log region into the RAM index */
@@ -45498,6 +54737,502 @@ static void store_save_cookies(void)
     }
     kv_put("cookies", kv_ser, s.n);
 }
+/* --- STORAGE-S1: Web Storage backing store. The JS
+   surface is jsrun.c's Storage exotic class; this is
+   the host side (origin, quota, persistence). Stated
+   semantics:
+   - origin = scheme://host[:port] of the loaded page,
+     scheme and host lowercased, userinfo stripped, the
+     default port (80/443) dropped. A page that is not
+     http(s) (none is navigable today) shares the single
+     "opaque" bucket.
+   - local entries are per origin and persist in the KV
+     store under the one key "webstore" (all origins in
+     a single payload, flat records in insertion order);
+     they survive reboot. Without a disk they are
+     RAM-only for the session, the usual no-disk
+     degradation. Every mutation writes through.
+   - session entries are per (tab, origin): they survive
+     reload, navigation and tab switches inside the tab,
+     die when the tab closes (ws_session_drop from the
+     tab code), and never touch the disk. A fresh tab
+     starts empty - no copy on duplicate, stated.
+   - quota (UA-defined, stated): per bucket (local:
+     origin; session: tab+origin) the sum of key+value
+     UTF-8 bytes <= WS_QUOTA and <= WS_MAX_PER entries;
+     local is further bounded by the serialized
+     all-origins payload fitting one KV payload, session
+     by the shared pool. A setItem that would exceed
+     any bound fails with QuotaExceededError (jsrun.c)
+     and changes nothing.
+   - enumeration order is insertion order; updating an
+     existing key keeps its position.
+   Keys/values arrive as C strings from jsrun.c, so a
+   JS string containing U+0000 truncates at the host
+   boundary - stated subset. */
+#define WS_QUOTA 4096
+#define WS_MAX_PER 64
+#define WS_MAX_ENT 256
+#define WS_ORIGIN_CAP 128
+#define WS_POOL 49152
+struct ws_ent {
+    u8 kind; /* 0 local, 1 session */
+    u32 sess; /* session only */
+    int ooff, olen, koff, klen, voff, vlen;
+};
+static struct ws_ent g_ws_ent[WS_MAX_ENT];
+static int g_ws_nent;
+static char g_ws_pool[2][WS_POOL];
+static int g_ws_pool_cur, g_ws_pool_used;
+
+static void ws_origin(char *out, int cap)
+{
+    const char *u = g_web_url, *auth, *end, *hp, *colon;
+    int secure, i, n = 0, port = -1, hlen;
+    if (web_starts_ci(u, "https://")) {
+        secure = 1;
+        auth = u + 8;
+    } else if (web_starts_ci(u, "http://")) {
+        secure = 0;
+        auth = u + 7;
+    } else {
+        web_scopy(out, "opaque", cap);
+        return;
+    }
+    end = auth;
+    while (*end && *end != '/' && *end != '?' && *end != '#')
+        end++;
+    hp = auth; /* strip userinfo: host starts after last @ */
+    for (i = 0; auth + i < end; i++)
+        if (auth[i] == '@')
+            hp = auth + i + 1;
+    colon = 0;
+    if (hp < end && *hp == '[') { /* IPv6 literal */
+        const char *rb = hp;
+        while (rb < end && *rb != ']')
+            rb++;
+        if (rb < end && rb + 1 < end && rb[1] == ':')
+            colon = rb + 1;
+        hlen = (int)((colon ? colon : end) - hp);
+    } else {
+        const char *c;
+        for (c = hp; c < end; c++)
+            if (*c == ':')
+                colon = c;
+        hlen = (int)((colon ? colon : end) - hp);
+    }
+    if (hlen <= 0) {
+        web_scopy(out, "opaque", cap);
+        return;
+    }
+    if (colon) {
+        port = 0;
+        for (i = 1; colon + i < end; i++) {
+            if (colon[i] < '0' || colon[i] > '9') {
+                port = -1;
+                break;
+            }
+            port = port * 10 + (colon[i] - '0');
+            if (port > 65535) {
+                port = -1;
+                break;
+            }
+        }
+        if (colon + 1 == end)
+            port = -1;
+    }
+    {
+        const char *sch = secure ? "https://" : "http://";
+        while (*sch && n < cap - 1)
+            out[n++] = *sch++;
+    }
+    for (i = 0; i < hlen && n < cap - 1; i++)
+        out[n++] = (char)web_lower((u8)hp[i]);
+    if (port >= 0 && port != (secure ? 443 : 80)) {
+        char pb[8];
+        int pn = 0, pv = port;
+        if (n < cap - 1)
+            out[n++] = ':';
+        if (pv == 0)
+            pb[pn++] = '0';
+        while (pv > 0) {
+            pb[pn++] = (char)('0' + pv % 10);
+            pv /= 10;
+        }
+        while (pn > 0 && n < cap - 1)
+            out[n++] = pb[--pn];
+    }
+    out[n] = 0;
+}
+
+static u32 ws_cur_sess(void)
+{
+    return g_web_tabs[g_web_tab_cur].sess_id;
+}
+static int ws_bucket_match(const struct ws_ent *e, int kind,
+                           const char *origin, int olen)
+{
+    int i;
+    if (e->kind != kind)
+        return 0;
+    if (kind == 1 && e->sess != ws_cur_sess())
+        return 0;
+    if (e->olen != olen)
+        return 0;
+    for (i = 0; i < olen; i++)
+        if (g_ws_pool[g_ws_pool_cur][e->ooff + i] != origin[i])
+            return 0;
+    return 1;
+}
+static int ws_find(int kind, const char *origin, int olen,
+                   const char *key, int klen)
+{
+    int i, j;
+    for (i = 0; i < g_ws_nent; i++) {
+        struct ws_ent *e = &g_ws_ent[i];
+        if (!ws_bucket_match(e, kind, origin, olen))
+            continue;
+        if (e->klen != klen)
+            continue;
+        for (j = 0; j < klen; j++)
+            if (g_ws_pool[g_ws_pool_cur][e->koff + j] != key[j])
+                break;
+        if (j == klen)
+            return i;
+    }
+    return -1;
+}
+static void ws_pool_gc(void)
+{
+    int dst = 1 - g_ws_pool_cur, used = 0, i, j;
+    for (i = 0; i < g_ws_nent; i++) {
+        struct ws_ent *e = &g_ws_ent[i];
+        int offs[3], lens[3];
+        offs[0] = e->ooff; lens[0] = e->olen;
+        offs[1] = e->koff; lens[1] = e->klen;
+        offs[2] = e->voff; lens[2] = e->vlen;
+        for (j = 0; j < 3; j++) {
+            int k;
+            for (k = 0; k < lens[j]; k++)
+                g_ws_pool[dst][used + k] =
+                    g_ws_pool[g_ws_pool_cur][offs[j] + k];
+            if (j == 0)
+                e->ooff = used;
+            else if (j == 1)
+                e->koff = used;
+            else
+                e->voff = used;
+            used += lens[j];
+        }
+    }
+    g_ws_pool_cur = dst;
+    g_ws_pool_used = used;
+}
+/* bump-allocate n pool bytes (GC once if needed);
+   -1 when the live set itself does not fit */
+static int ws_pool_alloc(int n)
+{
+    int off;
+    if (g_ws_pool_used + n > WS_POOL)
+        ws_pool_gc();
+    if (g_ws_pool_used + n > WS_POOL)
+        return -1;
+    off = g_ws_pool_used;
+    g_ws_pool_used += n;
+    return off;
+}
+static int ws_pool_put(const char *s, int len)
+{
+    int off = ws_pool_alloc(len), i;
+    if (off < 0)
+        return -1;
+    for (i = 0; i < len; i++)
+        g_ws_pool[g_ws_pool_cur][off + i] = s[i];
+    return off;
+}
+static void ws_ent_del(int idx)
+{
+    int i;
+    for (i = idx; i + 1 < g_ws_nent; i++)
+        g_ws_ent[i] = g_ws_ent[i + 1];
+    g_ws_nent--;
+}
+/* serialized size of the local set (payload format in
+   ws_save_local) */
+static int ws_local_ser_size(void)
+{
+    int i, total = 1; /* version byte */
+    for (i = 0; i < g_ws_nent; i++) {
+        struct ws_ent *e = &g_ws_ent[i];
+        if (e->kind != 0)
+            continue;
+        total += 2 + e->olen + 2 + e->klen + 2 + e->vlen;
+    }
+    return total;
+}
+static void ws_save_local(void)
+{
+    struct ser s = {kv_ser, 0};
+    int i;
+    if (!g_store_ok)
+        return;
+    ser_u8(&s, 1); /* version */
+    for (i = 0; i < g_ws_nent; i++) {
+        struct ws_ent *e = &g_ws_ent[i];
+        if (e->kind != 0)
+            continue;
+        ser_u16(&s, e->olen);
+        ser_bytes(&s, (const u8 *)g_ws_pool[g_ws_pool_cur] +
+                          e->ooff,
+                  e->olen);
+        ser_u16(&s, e->klen);
+        ser_bytes(&s, (const u8 *)g_ws_pool[g_ws_pool_cur] +
+                          e->koff,
+                  e->klen);
+        ser_u16(&s, e->vlen);
+        ser_bytes(&s, (const u8 *)g_ws_pool[g_ws_pool_cur] +
+                          e->voff,
+                  e->vlen);
+    }
+    kv_put("webstore", kv_ser, s.n);
+}
+/* parse the persisted local set (store_load_all);
+   returns entry count, -1 when malformed (nothing
+   kept - the payload is ours, CRC already vouched
+   for the record, this is format-drift defence) */
+static int ws_load_local(const u8 *p, int len)
+{
+    struct rdr r = {p, len, 0, 0};
+    int ver = rd_u8(&r), n = 0, origins = 0;
+    int base_nent = g_ws_nent;
+    if (r.err || ver != 1)
+        return -1;
+    while (r.i < r.n) {
+        int olen = rd_u16(&r), klen, vlen, ooff, koff, voff;
+        const u8 *ob, *kb, *vb;
+        if (r.err || olen <= 0 || olen >= WS_ORIGIN_CAP ||
+            r.i + olen > r.n)
+            { g_ws_nent = base_nent; return -1; }
+        ob = r.b + r.i;
+        r.i += olen;
+        klen = rd_u16(&r);
+        if (r.err || klen < 0 || r.i + klen > r.n)
+            { g_ws_nent = base_nent; return -1; }
+        kb = r.b + r.i;
+        r.i += klen;
+        vlen = rd_u16(&r);
+        if (r.err || vlen < 0 || r.i + vlen > r.n)
+            { g_ws_nent = base_nent; return -1; }
+        vb = r.b + r.i;
+        r.i += vlen;
+        if (g_ws_nent >= WS_MAX_ENT)
+            { g_ws_nent = base_nent; return -1; }
+        ooff = ws_pool_put((const char *)ob, olen);
+        koff = ws_pool_put((const char *)kb, klen);
+        voff = ws_pool_put((const char *)vb, vlen);
+        if (ooff < 0 || koff < 0 || voff < 0)
+            { g_ws_nent = base_nent; return -1; }
+        {
+            struct ws_ent *e = &g_ws_ent[g_ws_nent++];
+            int j, seen = 0;
+            e->kind = 0;
+            e->sess = 0;
+            e->ooff = ooff; e->olen = olen;
+            e->koff = koff; e->klen = klen;
+            e->voff = voff; e->vlen = vlen;
+            for (j = 0; j + 1 < g_ws_nent; j++)
+                if (g_ws_ent[j].kind == 0 &&
+                    g_ws_ent[j].olen == olen) {
+                    int k, same = 1;
+                    for (k = 0; k < olen; k++)
+                        if (g_ws_pool[g_ws_pool_cur]
+                                [g_ws_ent[j].ooff + k] !=
+                            (char)ob[k])
+                            same = 0;
+                    if (same)
+                        seen = 1;
+                }
+            if (!seen)
+                origins++;
+        }
+        n++;
+    }
+    u_puts("UI LOAD webstore n=");
+    u_dec((u64)n);
+    u_puts(" origins=");
+    u_dec((u64)origins);
+    u_putc('\n');
+    return n;
+}
+static void ws_session_drop(u32 sess)
+{
+    int i = 0, dropped = 0;
+    while (i < g_ws_nent) {
+        if (g_ws_ent[i].kind == 1 &&
+            g_ws_ent[i].sess == sess) {
+            ws_ent_del(i);
+            dropped++;
+        } else
+            i++;
+    }
+    if (dropped) {
+        u_puts("UI STORE web sessdrop n=");
+        u_dec((u64)dropped);
+        u_putc('\n');
+    }
+}
+
+/* host API for jsrun.c (kind: 0 local, 1 session) */
+int js_host_store_len(int kind)
+{
+    char origin[WS_ORIGIN_CAP];
+    int olen, i, n = 0;
+    ws_origin(origin, (int)sizeof origin);
+    olen = web_slen(origin);
+    for (i = 0; i < g_ws_nent; i++)
+        if (ws_bucket_match(&g_ws_ent[i], kind, origin, olen))
+            n++;
+    return n;
+}
+int js_host_store_key(int kind, int idx, char *out, int cap)
+{
+    char origin[WS_ORIGIN_CAP];
+    int olen, i, n = 0;
+    if (idx < 0)
+        return -1;
+    ws_origin(origin, (int)sizeof origin);
+    olen = web_slen(origin);
+    for (i = 0; i < g_ws_nent; i++) {
+        struct ws_ent *e = &g_ws_ent[i];
+        int j;
+        if (!ws_bucket_match(e, kind, origin, olen))
+            continue;
+        if (n++ != idx)
+            continue;
+        if (e->klen >= cap)
+            return -1;
+        for (j = 0; j < e->klen; j++)
+            out[j] = g_ws_pool[g_ws_pool_cur][e->koff + j];
+        out[e->klen] = 0;
+        return e->klen;
+    }
+    return -1;
+}
+int js_host_store_get(int kind, const char *key, char *out,
+                      int cap)
+{
+    char origin[WS_ORIGIN_CAP];
+    int olen, idx, j;
+    ws_origin(origin, (int)sizeof origin);
+    olen = web_slen(origin);
+    idx = ws_find(kind, origin, olen, key, web_slen(key));
+    if (idx < 0)
+        return -1;
+    if (g_ws_ent[idx].vlen >= cap)
+        return -1;
+    for (j = 0; j < g_ws_ent[idx].vlen; j++)
+        out[j] =
+            g_ws_pool[g_ws_pool_cur][g_ws_ent[idx].voff + j];
+    out[g_ws_ent[idx].vlen] = 0;
+    return g_ws_ent[idx].vlen;
+}
+/* 0 ok, 1 quota (nothing changed) */
+int js_host_store_set(int kind, const char *key,
+                      const char *val)
+{
+    char origin[WS_ORIGIN_CAP];
+    int olen, klen = web_slen(key), vlen = web_slen(val);
+    int idx, i, bucket_n = 0, bucket_bytes = 0;
+    int ooff, koff, voff;
+    ws_origin(origin, (int)sizeof origin);
+    olen = web_slen(origin);
+    idx = ws_find(kind, origin, olen, key, klen);
+    for (i = 0; i < g_ws_nent; i++) {
+        struct ws_ent *e = &g_ws_ent[i];
+        if (!ws_bucket_match(e, kind, origin, olen))
+            continue;
+        bucket_n++;
+        bucket_bytes += e->klen + e->vlen;
+    }
+    if (idx >= 0)
+        bucket_bytes -=
+            g_ws_ent[idx].klen + g_ws_ent[idx].vlen;
+    else if (bucket_n >= WS_MAX_PER)
+        goto quota;
+    if (bucket_bytes + klen + vlen > WS_QUOTA)
+        goto quota;
+    if (kind == 0) {
+        int ser = ws_local_ser_size() + 2 + olen + 2 +
+                  klen + 2 + vlen;
+        if (idx >= 0)
+            ser -= 2 + g_ws_ent[idx].olen + 2 +
+                   g_ws_ent[idx].klen + 2 +
+                   g_ws_ent[idx].vlen;
+        if (ser > KV_MAX_PAYLOAD - 16)
+            goto quota;
+    }
+    if (idx < 0 && g_ws_nent >= WS_MAX_ENT)
+        goto quota;
+    /* allocate the new strings first; on pool failure
+       nothing has changed yet. An update reuses the
+       entry slot (position kept); the old strings
+       become pool garbage for the GC. */
+    ooff = ws_pool_put(origin, olen);
+    koff = ws_pool_put(key, klen);
+    voff = ws_pool_put(val, vlen);
+    if (ooff < 0 || koff < 0 || voff < 0)
+        goto quota;
+    if (idx < 0)
+        idx = g_ws_nent++;
+    {
+        struct ws_ent *e = &g_ws_ent[idx];
+        e->kind = (u8)kind;
+        e->sess = kind == 1 ? ws_cur_sess() : 0;
+        e->ooff = ooff; e->olen = olen;
+        e->koff = koff; e->klen = klen;
+        e->voff = voff; e->vlen = vlen;
+    }
+    if (kind == 0)
+        ws_save_local();
+    return 0;
+quota:
+    u_puts("UI STORE web quota kind=");
+    u_puts(kind ? "session" : "local");
+    u_puts(" origin=");
+    u_puts(origin);
+    u_putc('\n');
+    return 1;
+}
+void js_host_store_remove(int kind, const char *key)
+{
+    char origin[WS_ORIGIN_CAP];
+    int olen, idx;
+    ws_origin(origin, (int)sizeof origin);
+    olen = web_slen(origin);
+    idx = ws_find(kind, origin, olen, key, web_slen(key));
+    if (idx < 0)
+        return;
+    ws_ent_del(idx);
+    if (kind == 0)
+        ws_save_local();
+}
+void js_host_store_clear(int kind)
+{
+    char origin[WS_ORIGIN_CAP];
+    int olen, i = 0, dropped = 0;
+    ws_origin(origin, (int)sizeof origin);
+    olen = web_slen(origin);
+    while (i < g_ws_nent) {
+        if (ws_bucket_match(&g_ws_ent[i], kind, origin,
+                            olen)) {
+            ws_ent_del(i);
+            dropped++;
+        } else
+            i++;
+    }
+    if (dropped && kind == 0)
+        ws_save_local();
+}
 /* --- POWER-S1: the battery model's level + charging flag.
    The payload is the model's state verbatim (u64 micro-
    percent + u8 flag); restoring it needs no conversion. --- */
@@ -45928,7 +55663,7 @@ static void imgtab_load(void)
             s->h = kv_get16(e + 36);
             s->bytes = get32le(e + 40);
             s->secoff = get32le(e + 44);
-            if (s->fmt < 1 || s->fmt > 3 || s->bytes == 0 ||
+            if (s->fmt < 1 || s->fmt > 4 || s->bytes == 0 ||
                 s->bytes > IMG_MAX_BYTES || s->secoff < 1 ||
                 s->secoff + (s->bytes + 511) / 512 >
                     IMG_SECTORS)
@@ -46129,6 +55864,46 @@ static void img_save_pic(void)
 
 /* read saved image s from the region and decode it into
    gal_px; 0 on success (g_gal_dec_w/h filled) */
+/* ANIM-S1: arm the gallery animation state for a
+   decoded APNG / animated WebP, exactly the state
+   GIF-S2 arms for a GIF (same tick, pause and loop
+   discipline); prints the same anim marker */
+static void gal_anim_arm(int s, const char *name, int nf,
+                         int loop, const int *delays)
+{
+    int i;
+    u64 freq = rd_cntfrq();
+    if (!freq)
+        freq = 62500000;
+    g_gal_anim.idx = s;
+    g_gal_anim.nframes = nf;
+    g_gal_anim.loop = loop;
+    g_gal_anim.loops = 0;
+    g_gal_anim.cur = 0;
+    for (i = 0; i < nf; i++)
+        g_gal_anim.delay[i] = delays[i];
+    g_gal_anim.due = rd_cntpct() +
+        (u64)g_gal_anim.delay[0] * freq / 1000;
+    u_puts("UI GAL anim name=");
+    u_puts(name);
+    u_puts(" frames=");
+    u_dec((u64)nf);
+    u_puts(" loop=");
+    if (loop < 0)
+        u_putc('-');
+    u_dec((u64)(loop < 0 ? -loop : loop));
+    u_putc('\n');
+}
+
+static void gal_anim_capped(const char *name, int nf)
+{
+    u_puts("UI GAL anim name=");
+    u_puts(name);
+    u_puts(" capped=1 frames=");
+    u_dec((u64)nf);
+    u_putc('\n');
+}
+
 static int img_decode_saved(int s)
 {
     struct img_sav *e;
@@ -46154,6 +55929,11 @@ static int img_decode_saved(int s)
             img_load_buf[off + t] = img_stage[t];
         off += chunk;
     }
+    /* any fresh decode drops the previous picture's
+       animation state (GIF-S2) */
+    g_gal_anim.idx = -1;
+    g_gal_anim.paused = 0;
+    g_gal_anim.done = 0;
     if (e->fmt == 2) {
         jpegdec_info ji;
         rc = jpegdec_decode(img_load_buf, (int)e->bytes,
@@ -46161,17 +55941,132 @@ static int img_decode_saved(int s)
         g_gal_dec_w = ji.w;
         g_gal_dec_h = ji.h;
     } else if (e->fmt == 3) {
+        /* GIF-S2: try the multi-frame decode first
+           (GIFANIM-S1's gifdec_decode_frames, same
+           disposal/delay rules as the browser). The
+           frame budget is the gal_px capacity; beyond
+           it the picture falls back to the static first
+           frame below, with a capped marker - never a
+           fake animation, never a crash. */
+        gifdec_frame meta[GIFDEC_MAX_FRAMES];
         gifdec_info gi;
-        rc = gifdec_decode(img_load_buf, (int)e->bytes,
-                           gal_px, 1024 * 1024, &gi);
-        g_gal_dec_w = gi.w;
-        g_gal_dec_h = gi.h;
+        int nf = 0, loop = -1, frc;
+        frc = gifdec_decode_frames(img_load_buf,
+                                   (int)e->bytes, gal_px,
+                                   1024 * 1024, meta,
+                                   GIFDEC_MAX_FRAMES, &gi,
+                                   &nf, &loop);
+        if (frc == 0 && nf >= 2) {
+            int i;
+            g_gal_dec_w = gi.w;
+            g_gal_dec_h = gi.h;
+            g_gal_anim.idx = s;
+            g_gal_anim.nframes = nf;
+            g_gal_anim.loop = loop;
+            g_gal_anim.loops = 0;
+            g_gal_anim.cur = 0;
+            for (i = 0; i < nf; i++)
+                g_gal_anim.delay[i] = meta[i].delay_ms;
+            {
+                u64 freq = rd_cntfrq();
+                if (!freq)
+                    freq = 62500000;
+                g_gal_anim.due = rd_cntpct() +
+                    (u64)g_gal_anim.delay[0] * freq / 1000;
+            }
+            u_puts("UI GAL anim name=");
+            u_puts(e->name);
+            u_puts(" frames=");
+            u_dec((u64)nf);
+            u_puts(" loop=");
+            if (loop < 0)
+                u_putc('-');
+            u_dec((u64)(loop < 0 ? -loop : loop));
+            u_putc('\n');
+            rc = 0;
+        } else {
+            if (frc == GIFDEC_E_TOOMANY) {
+                u_puts("UI GAL anim name=");
+                u_puts(e->name);
+                u_puts(" capped=1 frames=");
+                u_dec((u64)nf);
+                u_putc('\n');
+            }
+            rc = gifdec_decode(img_load_buf, (int)e->bytes,
+                               gal_px, 1024 * 1024, &gi);
+            g_gal_dec_w = gi.w;
+            g_gal_dec_h = gi.h;
+        }
+    } else if (e->fmt == 4) {
+        /* WEBP-S1: saved WebP pictures decode through
+           the same webpdec.h as the browser path;
+           WEBP-S2: the background-aware entry, over the
+           same viewer backdrop (13,17,38) as the
+           browser, so alpha composites identically.
+           ANIM-S1: animated WebP plays in the gallery
+           under the GIF-S2 discipline (gal_px budget,
+           capped fallback to the first frame) */
+        webpdec_info wi;
+        webpdec_frame meta[WEBPDEC_MAX_FRAMES];
+        int nf = 0, loop = -1, frc;
+        frc = webpdec_decode_frames_bg(
+            img_load_buf, (int)e->bytes, gal_px,
+            1024 * 1024, meta, WEBPDEC_MAX_FRAMES, &wi,
+            &nf, &loop, 13, 17, 38);
+        if (frc == 0 && wi.animated && nf >= 2) {
+            int delays[WEBPDEC_MAX_FRAMES], i;
+            g_gal_dec_w = wi.w;
+            g_gal_dec_h = wi.h;
+            for (i = 0; i < nf; i++)
+                delays[i] = meta[i].delay_ms;
+            gal_anim_arm(s, e->name, nf, loop, delays);
+            rc = 0;
+        } else if (frc == 0 && wi.animated) {
+            g_gal_dec_w = wi.w;
+            g_gal_dec_h = wi.h;
+            rc = 0;
+        } else {
+            if (frc == WEBPDEC_E_TOOMANY)
+                gal_anim_capped(e->name, nf);
+            rc = webpdec_decode_bg(img_load_buf,
+                                   (int)e->bytes, gal_px,
+                                   1024 * 1024, &wi,
+                                   13, 17, 38);
+            g_gal_dec_w = wi.w;
+            g_gal_dec_h = wi.h;
+        }
     } else {
+        /* ANIM-S1: APNG plays in the gallery under the
+           same discipline; frames composite over white
+           (the static PNG backdrop); still PNGs decode
+           as before */
         pngdec_info pi;
-        rc = pngdec_decode(img_load_buf, (int)e->bytes,
-                           gal_px, 1024 * 1024, &pi);
-        g_gal_dec_w = pi.w;
-        g_gal_dec_h = pi.h;
+        pngdec_frame meta[PNGDEC_MAX_FRAMES];
+        int nf = 0, loop = -1, frc;
+        frc = pngdec_decode_frames(
+            img_load_buf, (int)e->bytes, gal_px,
+            1024 * 1024, meta, PNGDEC_MAX_FRAMES, &pi,
+            &nf, &loop, 255, 255, 255);
+        if (frc == 0 && pi.animated && nf >= 2) {
+            int delays[PNGDEC_MAX_FRAMES], i;
+            g_gal_dec_w = pi.w;
+            g_gal_dec_h = pi.h;
+            for (i = 0; i < nf; i++)
+                delays[i] = meta[i].delay_ms;
+            gal_anim_arm(s, e->name, nf, loop, delays);
+            rc = 0;
+        } else if (frc == 0 && pi.animated) {
+            g_gal_dec_w = pi.w;
+            g_gal_dec_h = pi.h;
+            rc = 0;
+        } else {
+            if (frc == PNGDEC_E_TOOMANY)
+                gal_anim_capped(e->name, nf);
+            rc = pngdec_decode(img_load_buf, (int)e->bytes,
+                               gal_px, 1024 * 1024, &pi);
+            g_gal_dec_w = pi.w;
+            g_gal_dec_h = pi.h;
+        }
     }
     g_gal_dec_i = s;
     g_gal_dec_ok = rc == 0;
@@ -46201,6 +56096,7 @@ static void img_delete(int s)
         g_imgtab[i] = g_imgtab[i + 1];
     g_img_n--;
     g_gal_dec_i = -1;
+    g_gal_anim.idx = -1; /* indices just shifted (GIF-S2) */
     imgtab_save();
     u_puts("UI IMG del name=");
     u_puts(nm);
@@ -46221,6 +56117,122 @@ static struct health_rec load_health[HEALTH_MAX];
 static struct totp_acct load_totp[TOTP_MAX];
 static struct vault_ent load_vault[VAULT_MAX];
 static struct web_cookie load_cookies[CK_MAX];
+
+/* ---------- HIST-S1: the browser history + bookmarks
+   on disk. Formats (version byte first):
+     webhist: u8 ver=1, u8 n, then per entry (newest
+       first) u64 when, u16 url_len + url bytes,
+       u16 title_len + title bytes.
+     webbmk:  u8 ver=1, u8 n, then per entry
+       u16 url_len + url bytes, u16 title_len + title
+       bytes.
+   The tables and their invariants live with the browser
+   globals; the byte budgets are enforced there, before
+   anything is serialized (the ser writer does not
+   bounds-check). ---------- */
+static void web_hist_save(void)
+{
+    struct ser s = {kv_ser, 0};
+    int i;
+    if (!g_store_ok)
+        return;
+    ser_u8(&s, 1);
+    ser_u8(&s, g_web_phist_n);
+    for (i = 0; i < g_web_phist_n; i++) {
+        int ul = web_slen(g_web_phist[i].url);
+        int tl = web_slen(g_web_phist[i].title);
+        ser_u64(&s, g_web_phist[i].when);
+        ser_u16(&s, ul);
+        ser_bytes(&s, (const u8 *)g_web_phist[i].url, ul);
+        ser_u16(&s, tl);
+        ser_bytes(&s, (const u8 *)g_web_phist[i].title,
+                  tl);
+    }
+    kv_put("webhist", kv_ser, s.n);
+}
+
+static void web_bmk_save(void)
+{
+    struct ser s = {kv_ser, 0};
+    int i;
+    if (!g_store_ok)
+        return;
+    ser_u8(&s, 1);
+    ser_u8(&s, g_web_bmk_n);
+    for (i = 0; i < g_web_bmk_n; i++) {
+        int ul = web_slen(g_web_bmk[i].url);
+        int tl = web_slen(g_web_bmk[i].title);
+        ser_u16(&s, ul);
+        ser_bytes(&s, (const u8 *)g_web_bmk[i].url, ul);
+        ser_u16(&s, tl);
+        ser_bytes(&s, (const u8 *)g_web_bmk[i].title, tl);
+    }
+    kv_put("webbmk", kv_ser, s.n);
+}
+
+/* the parsers fill the tables directly and truncate at
+   the first malformed entry (the good newest-first
+   prefix survives); a bad version byte discards all */
+static void web_hist_parse(const u8 *p, int len)
+{
+    struct rdr r = {p, len, 0, 0};
+    int ver = rd_u8(&r), n = rd_u8(&r), i, got = 0;
+    g_web_phist_n = 0;
+    if (r.err || ver != 1 || n > WEB_PHIST_MAX)
+        return;
+    for (i = 0; i < n && !r.err; i++) {
+        struct web_hent *e = &g_web_phist[i];
+        int ul, tl;
+        e->when = rd_u64(&r);
+        ul = rd_u16(&r);
+        if (ul >= WEB_URL_MAX) {
+            r.err = 1;
+            break;
+        }
+        memset(e->url, 0, sizeof(e->url));
+        rd_bytes(&r, (u8 *)e->url, ul);
+        tl = rd_u16(&r);
+        if (tl >= WEB_HTITLE_MAX) {
+            r.err = 1;
+            break;
+        }
+        memset(e->title, 0, sizeof(e->title));
+        rd_bytes(&r, (u8 *)e->title, tl);
+        if (!r.err)
+            got++;
+    }
+    g_web_phist_n = got;
+}
+
+static void web_bmk_parse(const u8 *p, int len)
+{
+    struct rdr r = {p, len, 0, 0};
+    int ver = rd_u8(&r), n = rd_u8(&r), i, got = 0;
+    g_web_bmk_n = 0;
+    if (r.err || ver != 1 || n > WEB_BMK_MAX)
+        return;
+    for (i = 0; i < n && !r.err; i++) {
+        struct web_bent *e = &g_web_bmk[i];
+        int ul, tl;
+        ul = rd_u16(&r);
+        if (ul >= WEB_URL_MAX) {
+            r.err = 1;
+            break;
+        }
+        memset(e->url, 0, sizeof(e->url));
+        rd_bytes(&r, (u8 *)e->url, ul);
+        tl = rd_u16(&r);
+        if (tl >= WEB_HTITLE_MAX) {
+            r.err = 1;
+            break;
+        }
+        memset(e->title, 0, sizeof(e->title));
+        rd_bytes(&r, (u8 *)e->title, tl);
+        if (!r.err)
+            got++;
+    }
+    g_web_bmk_n = got;
+}
 
 static void store_load_all(void)
 {
@@ -46339,6 +56351,17 @@ static void store_load_all(void)
             u_putc('\n');
         }
     }
+    /* IME-S2: the pinyin learning table (identities are
+       validated against the dictionary on the way in) */
+    p = kv_get("imelearn", &len);
+    if (p) {
+        int ln = ime_learn_parse(p, len);
+        if (ln >= 0) {
+            u_puts("UI LOAD imelearn n=");
+            u_dec((u64)ln);
+            u_putc('\n');
+        }
+    }
     /* POWER-S1: the battery model (level + charging flag);
        a malformed payload keeps the boot defaults */
     p = kv_get("power", &len);
@@ -46398,6 +56421,27 @@ static void store_load_all(void)
                 u_putc('\n');
             }
         }
+    }
+    /* STORAGE-S1: the persisted localStorage set (all
+       origins, flat records; malformed keeps nothing) */
+    p = kv_get("webstore", &len);
+    if (p)
+        ws_load_local(p, len);
+    /* HIST-S1: the browser's persistent history and
+       bookmarks */
+    p = kv_get("webhist", &len);
+    if (p) {
+        web_hist_parse(p, len);
+        u_puts("UI LOAD webhist n=");
+        u_dec((u64)g_web_phist_n);
+        u_putc('\n');
+    }
+    p = kv_get("webbmk", &len);
+    if (p) {
+        web_bmk_parse(p, len);
+        u_puts("UI LOAD webbmk n=");
+        u_dec((u64)g_web_bmk_n);
+        u_putc('\n');
     }
     p = kv_get("notes", &len);
     if (p) {
@@ -47149,6 +57193,21 @@ void ui_main(const void *dtb_ptr)
        gifdec_decode_frames */
     gifanim_selftest();
 
+    /* WEBP-S1 boot self-test: the embedded WebP
+       vectors must decode within tolerance through
+       webpdec.h */
+    webp_selftest();
+
+    /* WEBP-S2 boot self-test: the embedded lossless
+       and ALPH vectors must decode through
+       webpdec_decode_bg (lossless ones pixel-exact) */
+    webp2_selftest();
+
+    /* ANIM-S1 boot self-test: the embedded APNG and
+       animated WebP vectors must decode both frames
+       pixel-exact through the multi-frame entries */
+    anim_selftest();
+
     /* TLS-S1 boot self-test: tls.h vector subset plus the
        embedded root CA's self-signature */
     tls_selftest();
@@ -47380,6 +57439,17 @@ void ui_main(const void *dtb_ptr)
                         u_dec((u64)g_web_seloff);
                         u_putc('\n');
                     }
+                } else if (g_web_view) {
+                    /* HIST-S1: with a list view open the
+                       drag scrolls the list, not the
+                       page underneath */
+                    g_web_list_off -= ev_drag_dy;
+                    if (g_web_list_off < 0)
+                        g_web_list_off = 0;
+                    if (g_web_list_off >
+                        web_list_max_off())
+                        g_web_list_off =
+                            web_list_max_off();
                 } else {
                     /* browser: drag scrolls the page in
                        pixels */
@@ -47791,6 +57861,13 @@ void ui_main(const void *dtb_ptr)
                     web_navigate(jsnav);
             }
         }
+        /* GIF-S2: pump the gallery GIF animation while
+           the gallery is the open app (same main-loop
+           discipline as the browser's web_anim_tick -
+           leaving the app pauses playback) */
+        if (g_state == STATE_APP &&
+            app_at(g_app)->page == 13)
+            gal_anim_tick();
         wall_time(&hh, &mm, &ss, &wd);
         if (g_alarm_ring >= 0) {
             /* the silent alert flashes at 2 Hz */

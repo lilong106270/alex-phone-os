@@ -5537,7 +5537,7 @@ def _web_markers(chunk):
         elif line.startswith("UI WEB img url="):
             mm = _re.match(
                 r"UI WEB img url=(\S+) status=(-?\d+) "
-                r"bytes=(\d+)(?: (png|jpg|gif)=(\d+)x(\d+))? "
+                r"bytes=(\d+)(?: (png|jpg|gif|webp)=(\d+)x(\d+))? "
                 r"result=(ok|fail)(?: rc=(-?\d+))?", line)
             if mm:
                 m["imgs"].append({
@@ -6710,22 +6710,27 @@ def main_http11():
     """HTTP11-S1: HTTP/1.1 requests, chunked responses,
     framing-driven completion. Fixtures:
     tools/http11-fixture.py (raw-socket HTTPS on :8461,
-    test PKI) writes raw chunked streams and then holds
-    each connection open for 120 s, ignoring the guest's
-    Connection: close; the web proxy's http://chunked.test
-    route does the same on the http path for 45 s. A
-    close-driven guest would stall to its read timeout
+    test PKI) writes raw chunked streams and keeps each
+    connection open (CONN-S1: a keep-alive loop; the
+    HTTP11-S1 fixture held a one-shot connection for
+    120 s instead); the web proxy's http://chunked.test
+    route likewise stays open after its chunked body.
+    A close-driven guest would stall to its read timeout
     on every leg; a framing-driven one finishes in
-    seconds and closes first (the fixture logs the
-    peer-close elapsed). Legs:
+    seconds with the fixture connection still open -
+    HTTP11-S1 asserted the guest's prompt close as the
+    proof, CONN-S1 parks the connection by design, so
+    the proof is now the connection's survival at load
+    completion (no peer-closed line for it yet). Legs:
       1. serial https: /chk.html - chunked document
          (5 chunks, one extension, trailers); title and
          paragraphs match the host-side de-chunked
          extraction, the split's chunked marker names the
          decoded length, the fixture log shows the
          guest's HTTP/1.1 request line with Host and
-         Connection: close, and the hold ends by the
-         guest's close in < 10 s.
+         Connection: keep-alive (CONN-S1; was close),
+         and the fixture connection is still open when
+         the load completes.
       2. TLS engine: /chkimg.html's image /chkimg.png
          chunked - marker bytes equal the real PNG
          length, result ok, quadrant pixels match.
@@ -6847,12 +6852,6 @@ def main_http11():
         conn.close()
         return body
 
-    def hold_elapsed(seg, path):
-        m = _re.search(
-            r"HOLD %s peer-closed after ([0-9.]+)s"
-            % _re.escape(path), seg)
-        return float(m.group(1)) if m else None
-
     def img_origin(ppm, tl):
         """Locate the rendered test image in a screendump
         by its top-left quadrant colour and return its
@@ -6942,7 +6941,8 @@ def main_http11():
         steps.append(f"leg1 serial https: /chk.html decoded "
                      f"whole ({len(doc_body)}B), title + "
                      f"{len(m['paras'])} paragraphs match, "
-                     f"wall {wall:.1f}s against the 120 s hold")
+                     f"wall {wall:.1f}s with the fixture "
+                     f"connection held open")
         time.sleep(0.6)
         qmp.screendump(f"/tmp/{tag}-chunked.ppm")
         size = ppm_to_png(f"/tmp/{tag}-chunked.ppm",
@@ -6951,32 +6951,38 @@ def main_http11():
                               "parallel-http11-chunked.png"))
         steps.append(f"parallel-http11-chunked.png "
                      f"{size[0]}x{size[1]}")
-        # the guest's request shape + prompt close, from
-        # the fixture log (guest traffic only)
-        deadline = time.time() + 15
-        fseg = ""
-        while time.time() < deadline:
-            fseg = fixture_from(fix_off)
-            if "HOLD /chk.html" in fseg:
-                break
-            time.sleep(0.3)
+        # the guest's request shape + the framing proof,
+        # from the fixture log (guest traffic only):
+        # CONN-S1 - the request asks for keep-alive now,
+        # and the load completed while the fixture
+        # connection was still open (no peer-closed line
+        # for it yet): framing, not the close, ended the
+        # wait. (HTTP11-S1 asserted the guest's prompt
+        # close here; the pool keeps the connection by
+        # design now, so the proof moved to the
+        # connection's survival.)
+        fseg = fixture_from(fix_off)
         reqs = [l for l in fseg.splitlines()
                 if "AlexPhoneOS" in l and "REQ " in l]
         if not any("GET /chk.html HTTP/1.1" in l and
                    "Host: 127.0.0.1:8461" in l and
-                   "Connection: close" in l for l in reqs):
+                   "Connection: keep-alive" in l
+                   for l in reqs):
             raise RuntimeError(f"guest request shape not "
-                               f"HTTP/1.1 + Host + close: "
-                               f"{reqs!r}")
-        el = hold_elapsed(fseg, "/chk.html")
-        if el is None or el >= 10:
-            raise RuntimeError(f"hold peer-close elapsed "
-                               f"{el}, want < 10 s (framing, "
-                               f"not the 120 s hold, ended it)")
-        steps.append(f"leg1 fixture: guest request is "
-                     f"HTTP/1.1 with Host + Connection: "
-                     f"close; hold ended by guest close "
-                     f"after {el:.2f}s")
+                               f"HTTP/1.1 + Host + "
+                               f"keep-alive: {reqs!r}")
+        if "HOLD /chk.html peer-closed" in fseg:
+            raise RuntimeError("chk connection already "
+                               "closed at load completion "
+                               "(want: still open, parked)")
+        if wall >= 20:
+            raise RuntimeError(f"chk wall {wall:.1f}s "
+                               f">= 20 s")
+        steps.append("leg1 fixture: guest request is "
+                     "HTTP/1.1 with Host + Connection: "
+                     "keep-alive; load completed with the "
+                     "fixture connection still open "
+                     "(framing-driven, parked for reuse)")
 
         # --- leg 2: TLS engine chunked image ---
         url2 = "https://127.0.0.1:8461/chkimg.html"
@@ -7067,21 +7073,15 @@ def main_http11():
             raise RuntimeError("cl title/paragraphs differ")
         if "UI WEB chunked" in serial_from(off):
             raise RuntimeError("cl leg grew a chunked marker")
-        deadline = time.time() + 15
-        fseg = ""
-        while time.time() < deadline:
-            fseg = fixture_from(fix_off)
-            if "HOLD /cl.html" in fseg:
-                break
-            time.sleep(0.3)
-        el = hold_elapsed(fseg, "/cl.html")
-        if el is None or el >= 10:
-            raise RuntimeError(f"cl hold peer-close elapsed "
-                               f"{el}, want < 10 s")
-        steps.append(f"leg4 serial https: /cl.html complete "
-                     f"by Content-Length alone, hold ended "
-                     f"by guest close after {el:.2f}s, no "
-                     f"chunked marker")
+        fseg = fixture_from(fix_off)
+        if "HOLD /cl.html peer-closed" in fseg:
+            raise RuntimeError("cl connection already "
+                               "closed at load completion "
+                               "(want: still open, parked)")
+        steps.append("leg4 serial https: /cl.html complete "
+                     "by Content-Length alone with the "
+                     "fixture connection still open, no "
+                     "chunked marker")
 
         # --- leg 5: http chunked through the proxy ---
         url5 = "http://chunked.test/page.html"
@@ -7109,7 +7109,8 @@ def main_http11():
                                f"it, not the framing)")
         steps.append(f"leg5a http serial: chunked.test page "
                      f"decoded whole, wall {wall:.1f}s "
-                     f"against the proxy's 45 s hold")
+                     f"against the proxy's stays-open "
+                     f"connection")
         url6 = "http://chunked.test/imgpage.html"
         img_dims6 = {"http://chunked.test/img.png": (120, 80)}
         ex6 = _Extractor(url6, img_dims=img_dims6).feed(
@@ -7187,6 +7188,423 @@ def main_http11():
         steps.append("header back -> home ok")
         rc = 0
         print("UI DRIVE HTTP11 PASS")
+        for s in steps:
+            print(" -", s)
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for proc in procs:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return rc
+
+
+def main_conn():
+    """CONN-S1: page-scoped connection reuse. The
+    conn fixture (tools/conn-fixture.py, raw TLS on
+    :8470 with a 0.7 s server idle-close and :8471
+    without) counts every connection and request; the
+    web proxy's new CONN accept lines do the same for
+    the http path. CONN_EXPECT selects the assertion
+    set: pool (the CONN-S1 build) or base (the
+    -DCONN_S1_NO_POOL A/B build, where nothing parks
+    or is claimed and every request pays a fresh
+    connection, exactly as before this step).
+
+    Legs:
+      1. https count: /cp.html + six same-origin images
+         - pool: 5 server connections for 7 requests
+         (document 1 + four engine lanes: the engine
+         cannot claim the serial walk's parked session,
+         so launching the fourth image evicts it and
+         opens fresh; the last two images claim parked
+         engine sessions), park + hit markers in the
+         serial log; base: 7.
+      2. http count: /cimgs.html + six images through
+         the proxy - pool: 4 CONN accepts (an image job
+         claims the document's parked plain connection,
+         three open fresh, the rest claim); base: 7.
+      3. timing: /ct.html (six images, 250 ms server
+         delay each) - wall recorded for the A/B
+         comparison in the step lines.
+      4. heal: /cslow.html's script fetches, idles past
+         the server's 0.7 s close, fetches again - the
+         second fetch succeeds on a NEW connection and
+         the serial log carries the heal marker (pool);
+         base succeeds too (fresh connection anyway).
+      5. POST never resends: /cpost.html's script POSTs
+         on the dead pooled connection - pool: the POST
+         fails, the fixture received exactly ONE POST
+         (the control); base: it succeeds on a fresh
+         connection and the fixture received two.
+      6. cross-origin: /cx.html's images live on
+         127.0.0.1:8470, localhost:8470 and
+         127.0.0.1:8471 - three distinct connections,
+         each request on its own origin's connection.
+    Evidence: logs/parallel-conn-serial.log,
+    logs/parallel-conn-{proxy,site,fixture}.log,
+    results/parallel-conn-pool.png.
+    """
+    import re as _re
+    tag = "parallel-conn"
+    pool = os.environ.get("CONN_EXPECT", "pool") != "base"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    fixlog = os.path.join(ROOT, "logs", f"{tag}-fixture.log")
+    for p in (proxylog, sitelog, fixlog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = [f"CONN_EXPECT={'pool' if pool else 'base'}"]
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def read_from(path, off):
+        try:
+            with open(path, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def serial_from(off):
+        return read_from(log, off)
+
+    def wait_serial_seg(off, needle, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            seg = serial_from(off)
+            if needle in seg:
+                return seg
+            time.sleep(0.3)
+        return serial_from(off)
+
+    def ensure_unlocked():
+        locks = log_count("UI LOCK", log)
+        unlocks = log_count("UI UNLOCK", log)
+        if locks > unlocks:
+            qmp.drag(540, 2360, 540, 1650)
+            if not wait_serial_count("UI UNLOCK", unlocks + 1,
+                                     30, log):
+                raise RuntimeError("could not unlock")
+            time.sleep(0.4)
+            open_home_app(qmp, log, "browser")
+            time.sleep(0.4)
+
+    def type_url(url):
+        off = _log_size(log)
+        for _attempt in (1, 2):
+            ensure_unlocked()
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log)
+            type_rich(qmp, url)
+            qmp.key("ret")
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if "UI WEB open url=" in serial_from(off):
+                    return off
+                time.sleep(0.3)
+        return off
+
+    def creqs(seg):
+        """[(conn, method, path)] from a fixture segment."""
+        out = []
+        for line in seg.splitlines():
+            m = _re.search(r"CREQ conn=(\d+) (\S+) (\S+)", line)
+            if m:
+                out.append((int(m.group(1)), m.group(2),
+                            m.group(3)))
+        return out
+
+    def copen_port(seg, conn):
+        for line in seg.splitlines():
+            m = _re.search(r"COPEN conn=(\d+) port=(\d+)",
+                           line)
+            if m and int(m.group(1)) == conn:
+                return int(m.group(2))
+        return None
+
+    try:
+        procs.append(subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        procs.append(subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        procs.append(subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "conn-fixture.py"),
+             fixlog, "8470", "8471"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        for port in (8126, 8130, 8470, 8471):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"port {port} did "
+                                           "not come up")
+                    time.sleep(0.3)
+        steps.append("web proxy + test site + conn fixture up")
+
+        qemu, qmp = start_qemu(log, net=True, rng=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser start page ok")
+
+        # --- leg 1: https connection count ---
+        foff = _log_size(fixlog)
+        off = type_url("https://127.0.0.1:8470/cp.html")
+        m = _wait_web_load(log, off, 60)
+        if m.get("status") != 200:
+            raise RuntimeError(f"cp status {m.get('status')}")
+        if m.get("imgs_n") != 6 or m.get("imgs_ok") != 6:
+            raise RuntimeError(f"cp imgs {m.get('imgs_n')}/"
+                               f"{m.get('imgs_ok')}, want 6/6")
+        time.sleep(0.5)
+        reqs = creqs(read_from(fixlog, foff))
+        paths = sorted(p for _, _, p in reqs)
+        want_paths = sorted(["/cp.html"] +
+                            [f"/ci/{i}.png" for i in range(6)])
+        if paths != want_paths:
+            raise RuntimeError(f"cp requests {paths} != "
+                               f"{want_paths}")
+        conns = sorted(set(c for c, _, _ in reqs))
+        want_conns = 5 if pool else 7
+        if len(conns) != want_conns:
+            raise RuntimeError(f"cp connections "
+                               f"{len(conns)} {conns}, want "
+                               f"{want_conns} for 7 requests")
+        seg = serial_from(off)
+        if pool:
+            if "UI WEB pool park https 127.0.0.1:8470" \
+                    not in seg:
+                raise RuntimeError("cp: no park https marker")
+            if "UI WEB pool hit https 127.0.0.1:8470" \
+                    not in seg:
+                raise RuntimeError("cp: no hit https marker")
+        steps.append(f"leg1 https count: 7 requests on "
+                     f"{len(conns)} connections "
+                     f"({conns}) - "
+                     f"{'pool' if pool else 'baseline'}")
+        time.sleep(0.6)
+        qmp.screendump("/tmp/parallel-conn-pool.ppm")
+        size = ppm_to_png("/tmp/parallel-conn-pool.ppm",
+                          os.path.join(
+                              RESULTS, "parallel-conn-pool.png"))
+        steps.append(f"parallel-conn-pool.png "
+                     f"{size[0]}x{size[1]}")
+
+        # --- leg 2: http connection count via the proxy ---
+        poff = _log_size(proxylog)
+        off = type_url("http://127.0.0.1:8130/cimgs.html")
+        m = _wait_web_load(log, off, 60)
+        if m.get("status") != 200:
+            raise RuntimeError(f"cimgs status "
+                               f"{m.get('status')}")
+        if m.get("imgs_n") != 6 or m.get("imgs_ok") != 6:
+            raise RuntimeError(f"cimgs imgs "
+                               f"{m.get('imgs_n')}/"
+                               f"{m.get('imgs_ok')}, want 6/6")
+        time.sleep(0.5)
+        pseg = read_from(proxylog, poff)
+        accepts = [l for l in pseg.splitlines()
+                   if "CONN accept" in l]
+        want_acc = 4 if pool else 7
+        if len(accepts) != want_acc:
+            raise RuntimeError(f"cimgs proxy accepts "
+                               f"{len(accepts)}, want "
+                               f"{want_acc} for 7 requests")
+        seg = serial_from(off)
+        if pool and "UI WEB pool hit http 127.0.0.1:8130" \
+                not in seg:
+            raise RuntimeError("cimgs: no hit http marker")
+        steps.append(f"leg2 http count: 7 requests on "
+                     f"{len(accepts)} proxy connections - "
+                     f"{'pool' if pool else 'baseline'}")
+
+        # --- leg 3: timing (six 250 ms-delayed images) ---
+        off = type_url("https://127.0.0.1:8470/ct.html")
+        t0 = time.time()
+        m = _wait_web_load(log, off, 90)
+        wall = time.time() - t0
+        if m.get("status") != 200:
+            raise RuntimeError(f"ct status {m.get('status')}")
+        if m.get("imgs_n") != 6 or m.get("imgs_ok") != 6:
+            raise RuntimeError(f"ct imgs {m.get('imgs_n')}/"
+                               f"{m.get('imgs_ok')}, want 6/6")
+        steps.append(f"leg3 timing: /ct.html wall "
+                     f"{wall:.2f}s "
+                     f"({'pool' if pool else 'baseline'})")
+
+        # --- leg 4: stale-park heal (JSF https) ---
+        foff = _log_size(fixlog)
+        off = type_url("https://127.0.0.1:8470/cslow.html")
+        seg = wait_serial_seg(off, "UI JS log cslow second",
+                              90)
+        if "UI JS log cslow second n=2" not in seg:
+            raise RuntimeError("cslow: second fetch never "
+                               "delivered n=2")
+        reqs = creqs(read_from(fixlog, foff))
+        by_path = {}
+        for c, meth, p in reqs:
+            by_path.setdefault(p, []).append(c)
+        c1 = by_path.get("/cdata.json", [None])[0]
+        c2 = by_path.get("/cdata2.json", [None])[0]
+        if c1 is None or c2 is None:
+            raise RuntimeError(f"cslow fixture requests "
+                               f"missing: {by_path}")
+        if c1 == c2:
+            raise RuntimeError(f"cslow: second fetch rode "
+                               f"the dead connection "
+                               f"conn={c1}")
+        # the self-heal has two honest shapes, and which
+        # one occurs is a race: if the guest's network
+        # pump processed the server's FIN while the
+        # connection sat pooled, the claim check finds
+        # it dead and discards it silently (fresh launch,
+        # no marker); if the death is only discovered by
+        # using the connection, the heal marker prints
+        # and the request is retried fresh. Both end
+        # here: success on a NEW connection.
+        healed = "UI WEB pool heal https " \
+                 "127.0.0.1:8470" in seg
+        steps.append(f"leg4 heal: /cdata.json on conn={c1},"
+                     f" /cdata2.json on conn={c2} after the"
+                     f" server's idle close - "
+                     f"{'healed at use' if healed else 'dead park discarded at claim'}"
+                     if pool else "fresh anyway (baseline)")
+
+        # --- leg 5: POST never resends ---
+        foff = _log_size(fixlog)
+        off = type_url("https://127.0.0.1:8470/cpost.html")
+        seg = wait_serial_seg(off, "UI JS log cpost control",
+                              90)
+        fseg = read_from(fixlog, foff)
+        posts = [l for l in fseg.splitlines()
+                 if "CPOST count=" in l]
+        if pool:
+            if "UI JS log cpost control ok ok" not in seg:
+                raise RuntimeError("cpost: control POST "
+                                   "never succeeded")
+            heal = "UI WEB pool heal https" in seg
+            if "UI JS log cpost stale-post failed" in seg:
+                # shape A: the death was discovered by
+                # using the pooled connection - the POST
+                # failed and was NOT resent; only the
+                # control POST ever reached the fixture
+                if len(posts) != 1:
+                    raise RuntimeError(
+                        f"cpost: fixture saw {len(posts)} "
+                        f"POSTs, want exactly 1 (the "
+                        f"control - the stale POST must "
+                        f"not arrive)")
+                steps.append("leg5 POST: death discovered "
+                             "at use - stale POST failed, "
+                             "never resent; fixture saw "
+                             "exactly 1 POST (control)")
+            elif "UI JS log cpost stale-post ok" in seg:
+                # shape B: the dead park was discarded at
+                # claim time (its FIN already processed),
+                # so the POST went out exactly once, on a
+                # fresh connection - never a resend,
+                # which the absence of any heal marker
+                # (the retry signature) proves
+                if heal:
+                    raise RuntimeError("cpost: POST "
+                                       "succeeded WITH a "
+                                       "heal marker - it "
+                                       "was resent after "
+                                       "a failure")
+                if len(posts) != 2:
+                    raise RuntimeError(
+                        f"cpost: fixture saw {len(posts)} "
+                        f"POSTs, want 2 (stale-on-fresh + "
+                        f"control)")
+                steps.append("leg5 POST: dead park "
+                             "discarded at claim - POST "
+                             "sent once on a fresh "
+                             "connection, no heal marker "
+                             "(no resend); fixture saw 2 "
+                             "POSTs")
+            else:
+                raise RuntimeError("cpost: neither stale "
+                                   "outcome logged")
+        else:
+            if "UI JS log cpost stale-post ok" not in seg:
+                raise RuntimeError("cpost: baseline stale "
+                                   "POST did not succeed "
+                                   "on a fresh connection")
+            if len(posts) != 2:
+                raise RuntimeError(f"cpost: baseline "
+                                   f"fixture saw "
+                                   f"{len(posts)} POSTs, "
+                                   f"want 2")
+            steps.append("leg5 POST (baseline): no pool, "
+                         "the POST went out fresh and "
+                         "succeeded; fixture saw 2 POSTs")
+
+        # --- leg 6: cross-origin no-mixing ---
+        foff = _log_size(fixlog)
+        off = type_url("https://127.0.0.1:8470/cx.html")
+        m = _wait_web_load(log, off, 60)
+        if m.get("status") != 200:
+            raise RuntimeError(f"cx status {m.get('status')}")
+        if m.get("imgs_n") != 3 or m.get("imgs_ok") != 3:
+            raise RuntimeError(f"cx imgs {m.get('imgs_n')}/"
+                               f"{m.get('imgs_ok')}, want 3/3")
+        time.sleep(0.5)
+        fseg = read_from(fixlog, foff)
+        reqs = creqs(fseg)
+        by_path = {}
+        for c, meth, p in reqs:
+            if p.startswith("/ci/"):
+                by_path[p] = c
+        if sorted(by_path) != ["/ci/0.png", "/ci/1.png",
+                               "/ci/2.png"]:
+            raise RuntimeError(f"cx fixture requests "
+                               f"{by_path}")
+        ids = [by_path["/ci/0.png"], by_path["/ci/1.png"],
+               by_path["/ci/2.png"]]
+        if len(set(ids)) != 3:
+            raise RuntimeError(f"cx: origins shared a "
+                               f"connection: {by_path}")
+        p0 = copen_port(fseg, ids[0])
+        p1 = copen_port(fseg, ids[1])
+        p2 = copen_port(fseg, ids[2])
+        if (p0, p1, p2) != (8470, 8470, 8471):
+            raise RuntimeError(f"cx: conn ports "
+                               f"{(p0, p1, p2)}, want "
+                               f"(8470, 8470, 8471)")
+        steps.append(f"leg6 cross-origin: /ci/0 on "
+                     f"conn={ids[0]} (:8470), /ci/1 on "
+                     f"conn={ids[1]} (localhost:8470), "
+                     f"/ci/2 on conn={ids[2]} (:8471) - "
+                     f"no pool mixing")
+
+        qmp.tap(*BACK_C)
+        if not wait_serial("UI BACK state=home", 30, log):
+            raise RuntimeError("back home from browser failed")
+        steps.append("header back -> home ok")
+        rc = 0
+        print("UI DRIVE CONN PASS")
         for s in steps:
             print(" -", s)
     finally:
@@ -8455,6 +8873,590 @@ fetch("cdata.json").then(function (r) { return r.text(); }).then(function (t) {
     return rc
 
 
+def main_cha12():
+    """TLS-S7: ChaCha20-Poly1305 for TLS 1.2 (RFC 7905
+    suites 0xCCA8/0xCCA9) - the TLS-S5 residual, closed.
+
+    Fixture: openssl s_server -WWW -tls1_2 with the
+    cipher pinned per port, serving a generated www dir
+    (state/tls-s7/www: dpage.html + two PNGs,
+    dpage-ec.html, dpage-fb.html) with the TLS-S1 test
+    certs:
+      :8480  RSA cert, ECDHE-RSA-CHACHA20-POLY1305 only
+      :8483/:8484  the same, one per dpage image (an
+             s_server is single-threaded; the TLS-S4
+             fixture-threading lesson, applied by port)
+      :8481  EC cert, ECDHE-ECDSA-CHACHA20-POLY1305 only
+      :8482  tamper relay -> :8480: flips one payload
+             byte in the first server record after its
+             ChangeCipherSpec (the encrypted Finished)
+             and logs the flip
+      :8485  RSA cert, ECDHE-RSA-AES128-GCM-SHA256 only
+             (fallback mirror: the guest must land on
+             0xC02F, the pre-TLS-S7 behaviour)
+    Legs:
+      0. host: a GCM-only openssl s_client against :8480
+         must be refused (the fixture speaks nothing but
+         0xCCA8), and python reference fetches must
+         negotiate exactly ECDHE-RSA-CHACHA20-POLY1305
+         on :8480 and ECDHE-ECDSA-CHACHA20-POLY1305 on
+         :8481 (they also supply the host extractions).
+      1. guest page + images on :8480: every tls-ok
+         marker shows suite=0xCCA8 + ver=1.2, the text
+         dump matches the host extraction, both images
+         decode pixel-exact.
+      2. guest page on :8481: suite=0xCCA9 + ver=1.2,
+         dump matches.
+      3. tamper leg via :8482: the flipped Finished must
+         be rejected - no tls-ok, a tls err marker; the
+         relay log proves the flip.
+      4. fallback on :8485: the guest negotiates 0xC02F
+         + ver=1.2 and the page loads.
+    The record shape under test is the one OpenSSL
+    interop pinned: 88-byte key block (32/32/12/12),
+    nonce = the 12-byte fixed IV XOR the sequence
+    number, no explicit nonce on the wire.
+    Evidence: logs/parallel-cha12-serial.log,
+    logs/parallel-cha12-{proxy,srv,srvec,srvfb,relay}.log,
+    results/parallel-cha12-{page,ec}.png.
+    """
+    import re as _re
+    import ssl as _ssl
+    import struct as _struct
+    import threading as _threading
+    import zlib as _zlib
+    tag = "parallel-cha12"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    srvlog = os.path.join(ROOT, "logs", f"{tag}-srv.log")
+    srveclog = os.path.join(ROOT, "logs", f"{tag}-srvec.log")
+    srvfblog = os.path.join(ROOT, "logs", f"{tag}-srvfb.log")
+    relaylog = os.path.join(ROOT, "logs", f"{tag}-relay.log")
+    for p in (proxylog, srvlog, srveclog, srvfblog,
+              relaylog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    font_cps = _font_codepoints()
+
+    # ---- fixture www dir (regenerated every run) ----
+    wwwdir = os.path.join(ROOT, "state", "tls-s7", "www")
+    os.makedirs(wwwdir, exist_ok=True)
+
+    def chunk(typ, data):
+        return (_struct.pack(">I", len(data)) + typ + data +
+                _struct.pack(
+                    ">I", _zlib.crc32(typ + data) & 0xFFFFFFFF))
+
+    def par_png(i):
+        tl = (255, 32 * i, 0)
+        tr = (0, 255, 32 * i)
+        bl = (32 * i, 0, 255)
+        br = (200, 200, 200)
+        raw = bytearray()
+        for y in range(80):
+            raw.append(0)
+            for x in range(120):
+                if y < 40:
+                    px = tl if x < 60 else tr
+                else:
+                    px = bl if x < 60 else br
+                raw += bytes(px)
+        png = bytearray(b"\x89PNG\r\n\x1a\n")
+        png += chunk(b"IHDR", _struct.pack(">IIBBBBB", 120,
+                                           80, 8, 2, 0, 0, 0))
+        png += chunk(b"IDAT", _zlib.compress(bytes(raw)))
+        png += chunk(b"IEND", b"")
+        return bytes(png)
+
+    with open(os.path.join(wwwdir, "dpage.html"), "w") as f:
+        f.write("""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ChaCha12 Page</title>
+</head>
+<body>
+<h1>TLS 1.2 ChaCha page</h1>
+<p>Served only with suite 0xCCA8.</p>
+<img src="https://127.0.0.1:8483/dpng0.png" alt="d0">
+<img src="https://127.0.0.1:8484/dpng1.png" alt="d1">
+<p>Images over cha12 too.</p>
+</body>
+</html>
+""")
+    with open(os.path.join(wwwdir, "dpage-ec.html"),
+              "w") as f:
+        f.write("""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ChaCha12 EC Page</title>
+</head>
+<body>
+<h1>TLS 1.2 ChaCha EC page</h1>
+<p>Served only with suite 0xCCA9.</p>
+<p>The ECDSA twin of the RFC 7905 pair.</p>
+</body>
+</html>
+""")
+    with open(os.path.join(wwwdir, "dpage-fb.html"),
+              "w") as f:
+        f.write("""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ChaCha12 Fallback Page</title>
+</head>
+<body>
+<h1>Fallback page</h1>
+<p>This server only offers AES-128-GCM for TLS 1.2.</p>
+<p>The guest must fall back to 0xC02F.</p>
+</body>
+</html>
+""")
+    for i in (0, 1):
+        with open(os.path.join(wwwdir, f"dpng{i}.png"),
+                  "wb") as f:
+            f.write(par_png(i))
+
+    tlsdir = os.path.join(ROOT, "state", "tls-s1")
+    rsacert = os.path.join(tlsdir, "srv-rsa.crt")
+    rsakey = os.path.join(tlsdir, "srv-rsa.key")
+    eccert = os.path.join(tlsdir, "srv-ec.crt")
+    eckey = os.path.join(tlsdir, "srv-ec.key")
+    procs = []
+    procs.append(subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-proxy.py"),
+         proxylog, "8126"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    srvimg0log = os.path.join(ROOT, "logs",
+                              f"{tag}-srvimg0.log")
+    srvimg1log = os.path.join(ROOT, "logs",
+                              f"{tag}-srvimg1.log")
+    for lg, port, cert, key, cipher in (
+            (srvlog, 8480, rsacert, rsakey,
+             "ECDHE-RSA-CHACHA20-POLY1305"),
+            (srvimg0log, 8483, rsacert, rsakey,
+             "ECDHE-RSA-CHACHA20-POLY1305"),
+            (srvimg1log, 8484, rsacert, rsakey,
+             "ECDHE-RSA-CHACHA20-POLY1305"),
+            (srveclog, 8481, eccert, eckey,
+             "ECDHE-ECDSA-CHACHA20-POLY1305"),
+            (srvfblog, 8485, rsacert, rsakey,
+             "ECDHE-RSA-AES128-GCM-SHA256")):
+        fh = open(lg, "wb")
+        procs.append(subprocess.Popen(
+            ["openssl", "s_server", "-accept", str(port),
+             "-cert", cert, "-key", key, "-WWW", "-tls1_2",
+             "-cipher", cipher, "-naccept", "50"],
+            cwd=wwwdir, stdout=fh, stderr=subprocess.STDOUT))
+
+    # ---- tamper relay :8482 -> :8480 ----
+    relay_stop = []
+
+    def relay_log(line):
+        with open(relaylog, "a") as fh:
+            fh.write(line + "\n")
+
+    def pump_c2s(src, dst):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def pump_s2c(src, dst):
+        buf = bytearray()
+        state = [0]  # 0: pre-CCS, 1: CCS seen, 2: flipped
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                buf += data
+                out = bytearray()
+                while len(buf) >= 5:
+                    rlen = (buf[3] << 8) | buf[4]
+                    if len(buf) < 5 + rlen:
+                        break
+                    rec = bytes(buf[:5 + rlen])
+                    del buf[:5 + rlen]
+                    if rec[0] == 20 and state[0] == 0:
+                        state[0] = 1
+                    elif state[0] == 1 and rlen > 0:
+                        rec = rec[:5] + \
+                            bytes([rec[5] ^ 0x01]) + rec[6:]
+                        state[0] = 2
+                        relay_log(
+                            "flipped payload byte 0 of "
+                            "first post-CCS server record "
+                            f"(type {rec[0]}, len {rlen})")
+                    out += rec
+                if out:
+                    dst.sendall(bytes(out))
+            if buf:
+                dst.sendall(bytes(buf))
+        except OSError:
+            pass
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def relay_main():
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET,
+                       socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 8482))
+        srv.listen(8)
+        srv.settimeout(0.5)
+        relay_log("tamper relay up :8482 -> :8480")
+        while not relay_stop:
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                up = socket.create_connection(
+                    ("127.0.0.1", 8480), timeout=10)
+            except OSError:
+                conn.close()
+                continue
+            _threading.Thread(target=pump_c2s,
+                              args=(conn, up),
+                              daemon=True).start()
+            _threading.Thread(target=pump_s2c,
+                              args=(up, conn),
+                              daemon=True).start()
+        srv.close()
+
+    relay_thread = _threading.Thread(target=relay_main,
+                                     daemon=True)
+    relay_thread.start()
+
+    qemu = None
+    qmp = None
+    rc = 1
+
+    def serial_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def ensure_unlocked():
+        locks = log_count("UI LOCK", log)
+        unlocks = log_count("UI UNLOCK", log)
+        if locks > unlocks:
+            qmp.drag(540, 2360, 540, 1650)
+            if not wait_serial_count("UI UNLOCK", unlocks + 1,
+                                     30, log):
+                raise RuntimeError("could not unlock")
+            time.sleep(0.4)
+            open_home_app(qmp, log, "browser")
+            time.sleep(0.4)
+
+    def type_url(url):
+        off = _log_size(log)
+        for _attempt in (1, 2):
+            ensure_unlocked()
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log)
+            type_rich(qmp, url)
+            qmp.key("ret")
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if "UI WEB open url=" in serial_from(off):
+                    return off
+                time.sleep(0.3)
+        return off
+
+    try:
+        for port in (8126, 8480, 8481, 8482, 8483, 8484,
+                     8485):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port), timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"port {port} did "
+                                           "not come up")
+                    time.sleep(0.3)
+        steps = ["web proxy + cha12-only s_servers :8480 "
+                 "(RSA) + :8481 (EC) + GCM-only s_server "
+                 ":8485 + tamper relay :8482 up"]
+
+        # leg 0 (host): a GCM-only client must be refused
+        # by the cha12-only server
+        neg = subprocess.run(
+            ["openssl", "s_client", "-connect",
+             "127.0.0.1:8480", "-tls1_2", "-cipher",
+             "ECDHE-RSA-AES128-GCM-SHA256", "-brief"],
+            input=b"", capture_output=True, timeout=20)
+        negout = (neg.stdout + neg.stderr).decode(
+            "utf-8", "replace")
+        if "Protocol version: TLSv1.2" in negout and \
+                "Ciphersuite: " \
+                "ECDHE-RSA-AES128-GCM-SHA256" in negout:
+            raise RuntimeError("GCM-only s_client got "
+                               "through the cha12-only "
+                               "server - fixture not pinned")
+        steps.append("host: GCM-only s_client refused by "
+                     "the :8480 fixture (it speaks only "
+                     "0xCCA8)")
+
+        # host reference fetches (also prove the
+        # negotiated suites from the client side)
+        def fetch_https(port, path, cipher):
+            ctx = _ssl.SSLContext(
+                _ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = _ssl.CERT_NONE
+            ctx.minimum_version = _ssl.TLSVersion.TLSv1_2
+            ctx.maximum_version = _ssl.TLSVersion.TLSv1_2
+            ctx.set_ciphers(cipher)
+            with ctx.wrap_socket(socket.create_connection(
+                    ("127.0.0.1", port), timeout=10)) as s:
+                got = s.cipher()[0]
+                s.sendall(f"GET {path} HTTP/1.0\r\n"
+                          "Host: x\r\n\r\n".encode())
+                data = b""
+                while True:
+                    ch2 = s.recv(65536)
+                    if not ch2:
+                        break
+                    data += ch2
+            return got, data.split(b"\r\n\r\n", 1)[1] \
+                .decode("utf-8")
+
+        cipher, page = fetch_https(
+            8480, "/dpage.html",
+            "ECDHE-RSA-CHACHA20-POLY1305")
+        if cipher != "ECDHE-RSA-CHACHA20-POLY1305":
+            raise RuntimeError(f"host fetch negotiated "
+                               f"{cipher}, not 0xCCA8")
+        url1 = "https://127.0.0.1:8480/dpage.html"
+        img_dims = {
+            "https://127.0.0.1:8483/dpng0.png": (120, 80),
+            "https://127.0.0.1:8484/dpng1.png": (120, 80),
+        }
+        ex = _Extractor(url1, img_dims=img_dims).feed(page)
+        cipher_ec, page_ec = fetch_https(
+            8481, "/dpage-ec.html",
+            "ECDHE-ECDSA-CHACHA20-POLY1305")
+        if cipher_ec != "ECDHE-ECDSA-CHACHA20-POLY1305":
+            raise RuntimeError(f"host EC fetch negotiated "
+                               f"{cipher_ec}, not 0xCCA9")
+        ex_ec = _Extractor(
+            "https://127.0.0.1:8481/dpage-ec.html").feed(
+            page_ec)
+        steps.append("host: python fetches negotiated "
+                     "ECDHE-RSA-CHACHA20-POLY1305 (:8480) "
+                     "and ECDHE-ECDSA-CHACHA20-POLY1305 "
+                     "(:8481); extractions ok")
+
+        qemu, qmp = start_qemu(log, net=True, rng=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached "
+                               "UI READY")
+        boot = serial_from(0)
+        if "UI TLS selftest pass=10 fail=0" not in boot:
+            raise RuntimeError("TLS boot selftest marker "
+                               "missing/failing (want "
+                               "pass=10: no new primitive, "
+                               "record wiring is covered "
+                               "host-side + by these legs)")
+        steps.append("boot: TLS selftest 10/10 (unchanged "
+                     "by TLS-S7)")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+
+        # leg 1: RSA page + images, everything 0xCCA8/1.2
+        off = type_url(url1)
+        m = _wait_web_load(log, off, 180)
+        seg = serial_from(off)
+        if m.get("status") != 200:
+            raise RuntimeError(f"cha12 page status "
+                               f"{m.get('status')}")
+        nok = seg.count("UI WEB tls ok ")
+        nch = seg.count("suite=0x000000000000cca8")
+        if nok == 0 or nch != nok:
+            raise RuntimeError(f"cha12 leg: tls ok x{nok},"
+                               f" suite 0xCCA8 x{nch} - "
+                               "not every session cha12")
+        if "ver=1.2" not in seg:
+            raise RuntimeError("cha12 leg lacks ver=1.2")
+        if m.get("title") != ex.title:
+            raise RuntimeError(f"cha12 title "
+                               f"{m.get('title')!r}")
+        if m["paras"] != ex.substituted_paras(font_cps):
+            raise RuntimeError("cha12 paragraphs differ")
+        if m.get("imgs_n") != 2 or m.get("imgs_ok") != 2:
+            raise RuntimeError(f"cha12 imgs "
+                               f"{m.get('imgs_n')}/"
+                               f"{m.get('imgs_ok')}, want 2/2")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-page.ppm")
+        pics = [l for l in ex.lines() if l.get("pic")]
+        if len(pics) != 2:
+            raise RuntimeError("extractor pic lines != 2")
+        for i, pic in enumerate(pics):
+            top = pic["top"]
+            samples = [
+                (36 + 30, top + 20, (255, 32 * i, 0), "TL"),
+                (36 + 90, top + 20, (0, 255, 32 * i), "TR"),
+                (36 + 30, top + 60, (32 * i, 0, 255), "BL"),
+                (36 + 90, top + 60, (200, 200, 200), "BR"),
+            ]
+            for sx, sy, want, name in samples:
+                got = ppm_pixel(f"/tmp/{tag}-page.ppm",
+                                sx, sy)[:3]
+                if any(abs(g - w) > 26 for g, w in
+                       zip(got, want)):
+                    raise RuntimeError(
+                        f"cha12 img {i} pixel {name}: "
+                        f"got {got}, want ~{want}")
+        size = ppm_to_png(f"/tmp/{tag}-page.ppm",
+                          os.path.join(
+                              RESULTS,
+                              "parallel-cha12-page.png"))
+        steps.append(f"leg 1: page + 2 images all over "
+                     f"0xCCA8 ({nok} tls-ok markers, all "
+                     f"suite 0xCCA8, ver=1.2), dump "
+                     f"matches, pixels exact, screenshot "
+                     f"parallel-cha12-page.png "
+                     f"{size[0]}x{size[1]}")
+
+        # leg 2: EC page, 0xCCA9/1.2
+        off = type_url(
+            "https://127.0.0.1:8481/dpage-ec.html")
+        m = _wait_web_load(log, off, 180)
+        seg = serial_from(off)
+        if m.get("status") != 200:
+            raise RuntimeError(f"cha12 EC status "
+                               f"{m.get('status')}")
+        if "suite=0x000000000000cca9" not in seg:
+            raise RuntimeError("cha12 EC leg lacks the "
+                               "0xCCA9 tls-ok marker")
+        if "ver=1.2" not in seg:
+            raise RuntimeError("cha12 EC leg lacks "
+                               "ver=1.2")
+        if m.get("title") != ex_ec.title:
+            raise RuntimeError(f"cha12 EC title "
+                               f"{m.get('title')!r}")
+        if m["paras"] != ex_ec.substituted_paras(font_cps):
+            raise RuntimeError("cha12 EC paragraphs "
+                               "differ")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-ec.ppm")
+        size = ppm_to_png(f"/tmp/{tag}-ec.ppm",
+                          os.path.join(
+                              RESULTS,
+                              "parallel-cha12-ec.png"))
+        steps.append("leg 2: EC page over 0xCCA9 "
+                     "(ver=1.2), dump matches, screenshot "
+                     f"parallel-cha12-ec.png "
+                     f"{size[0]}x{size[1]}")
+
+        # leg 3: tampered Finished must be rejected
+        off = type_url("https://127.0.0.1:8482/dpage.html")
+        m = _wait_web_load(log, off, 180)
+        seg = serial_from(off)
+        if m.get("status") == 200 or \
+                "UI WEB tls ok" in seg:
+            raise RuntimeError("tamper leg: the flipped "
+                               "record was ACCEPTED "
+                               f"(status={m.get('status')})")
+        if "UI WEB tls err=" not in seg:
+            raise RuntimeError("tamper leg: no tls err "
+                               "marker (status="
+                               f"{m.get('status')})")
+        with open(relaylog) as f:
+            rlog = f.read()
+        if "flipped payload byte" not in rlog:
+            raise RuntimeError("tamper leg: relay never "
+                               "flipped a byte")
+        mm = _re.search(r"UI WEB tls err=(\w+)", seg)
+        steps.append("leg 3: one flipped byte in the "
+                     "server Finished -> guest refused "
+                     f"(tls err={mm.group(1) if mm else '?'}, "
+                     f"status={m.get('status')}), relay "
+                     "log proves the flip")
+
+        # leg 4: GCM-only 1.2 server - fallback to 0xC02F
+        cipher2, page2 = fetch_https(
+            8485, "/dpage-fb.html",
+            "ECDHE-RSA-AES128-GCM-SHA256")
+        if cipher2 != "ECDHE-RSA-AES128-GCM-SHA256":
+            raise RuntimeError(f"fallback fixture "
+                               f"negotiated {cipher2}")
+        ex2 = _Extractor(
+            "https://127.0.0.1:8485/dpage-fb.html").feed(
+            page2)
+        off = type_url(
+            "https://127.0.0.1:8485/dpage-fb.html")
+        m = _wait_web_load(log, off, 180)
+        seg = serial_from(off)
+        if m.get("status") != 200:
+            raise RuntimeError(f"fallback status "
+                               f"{m.get('status')}")
+        if "suite=0x000000000000c02f" not in seg:
+            raise RuntimeError("fallback leg did not "
+                               "negotiate 0xC02F")
+        if "ver=1.2" not in seg:
+            raise RuntimeError("fallback leg lacks "
+                               "ver=1.2")
+        if m["paras"] != ex2.substituted_paras(font_cps):
+            raise RuntimeError("fallback paragraphs "
+                               "differ")
+        steps.append("leg 4: AES-128-GCM-only TLS 1.2 "
+                     "server -> guest negotiated 0xC02F, "
+                     "page + dump ok (fallback intact)")
+
+        with open(proxylog, errors="replace") as f:
+            plog = f.read()
+        for port in (8480, 8481, 8482, 8483, 8484, 8485):
+            if f"CONNECT 127.0.0.1:{port} up=" not in plog:
+                raise RuntimeError(f"proxy log lacks "
+                                   f"CONNECT for :{port}")
+        steps.append("proxy log shows CONNECT tunnels "
+                     "for all six ports (ciphertext only)")
+
+        rc = 0
+        print("UI DRIVE CHA12 PASS")
+        for s in steps:
+            print(" -", s)
+    finally:
+        relay_stop.append(True)
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for proc in procs:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return rc
+
+
 def main_https():
     """TLS-S1: the browser's HTTPS, end-to-end from the
     guest. Four openssl s_server legs serve the TLS-S1 test
@@ -8686,7 +9688,14 @@ def main_https():
             raise RuntimeError(f"https rsa status "
                                f"{m.get('status')}")
         seg = serial_from(off)
-        if "UI WEB tls ok suite=0x000000000000c02f" not in seg:
+        # TLS-S7: the default-cipher fixture now picks
+        # the guest's first-choice 1.2 RSA suite 0xCCA8
+        # (ChaCha); 0xC02F remains acceptable - the leg
+        # verifies chain + page, not the suite pin.
+        if "UI WEB tls ok suite=0x000000000000cca8" \
+                not in seg and \
+                "UI WEB tls ok suite=0x000000000000c02f" \
+                not in seg:
             raise RuntimeError("rsa leg tls-ok marker missing")
         if m.get("title") != ex1.title:
             raise RuntimeError(f"https title {m.get('title')!r}"
@@ -8735,12 +9744,19 @@ def main_https():
             raise RuntimeError(f"https ec status "
                                f"{m.get('status')}")
         seg = serial_from(off)
-        if "UI WEB tls ok suite=0x000000000000c02b" not in seg:
+        # TLS-S7: as on the RSA leg, the fixture now
+        # picks 0xCCA9 (ChaCha) over 0xC02B.
+        if "UI WEB tls ok suite=0x000000000000cca9" \
+                not in seg and \
+                "UI WEB tls ok suite=0x000000000000c02b" \
+                not in seg:
             raise RuntimeError("ec leg tls-ok marker missing")
         if m["paras"] != ex1.substituted_paras(font_cps):
             raise RuntimeError("ec leg paragraphs differ")
-        steps.append("ECDSA leg: suite ECDHE_ECDSA/"
-                     "AES128-GCM, SNI sent, dump matches")
+        steps.append("ECDSA leg: suite ECDHE_ECDSA "
+                     "(0xCCA9 ChaCha since TLS-S7, "
+                     "0xC02B before), SNI sent, dump "
+                     "matches")
 
         # --- TLS-S3: TLS 1.3 legs (servers refuse 1.2) ---
         import re as _re13
@@ -15304,6 +16320,538 @@ def main_ime():
     return rc
 
 
+def main_ime2():
+    """IME-S2: pinyin learning + association.
+
+    Three boots on one fresh 16 MiB disk in
+    state/ime-s2/:
+
+    - boot A (learning): the baseline candidate order of
+      "shi" (27 candidates, the char at base position 12
+      is the target) is recorded from the guest's own
+      serial state lines; the target is then picked seven
+      times (each pick must also produce exactly one
+      UI SAVE key=imelearn write-through); a fresh "shi"
+      must then show the target at position 12 - 7 = 5
+      with the five corpus heads untouched, and the saved
+      note must be exactly the seven picked characters.
+    - boot B (persistence + association + clear): the
+      boot log must carry UI LOAD imelearn n=1 and the
+      target must still sit at position 5. Association
+      legs in a new note: zhongguo commits the word and
+      offers the three words starting with its last
+      character; a tap picks the first, which chains one
+      more round (one word), whose pick chains no
+      further; a single committed character offers the
+      words starting with it; a letter key dismisses a
+      showing association and starts a composition. The
+      note text is asserted byte-exact. Then the
+      settings storage section (which must report
+      UI IME learn n=5: boot A's entry plus this boot's
+      four distinct association-leg commits) clears the
+      table via its button (UI IME learnclear), and
+      "shi" is back to the baseline order in the same
+      boot.
+    - boot C (clear persisted): no UI LOAD imelearn line
+      may appear - the tombstone held.
+
+    Evidence: logs/parallel-ime2{a,b,c}-serial.log,
+    results/parallel-ime2-{learn,assoc}.png.
+    """
+    import re as _re
+    tag = "parallel-ime2"
+    sdir = os.path.join(ROOT, "state", "ime-s2")
+    disk = os.path.join(sdir, "disk.img")
+    os.makedirs(RESULTS, exist_ok=True)
+    os.makedirs(sdir, exist_ok=True)
+    steps = []
+    rc = 1
+    PAGE = 6
+    TARGET = "始"          # shi base position 12
+    BASE_IDX = 12
+    PICKS = 7
+    WANT_IDX = BASE_IDX - PICKS   # 5
+
+    def make_helpers(log):
+        def serial_all():
+            try:
+                with open(log, "rb") as f:
+                    return f.read().decode("utf-8", "replace")
+            except FileNotFoundError:
+                return ""
+
+        def waitnext(marker, timeout=60):
+            n = log_count(marker, log)
+            if not wait_serial_count(marker, n + 1, timeout,
+                                     log):
+                raise RuntimeError(f"marker never came: "
+                                   f"{marker}")
+            time.sleep(0.3)
+
+        def last_ime_state():
+            comp, cand, page, cands = None, None, None, []
+            assoc = None
+            for line in serial_all().splitlines():
+                m = _re.match(
+                    r"UI IME comp=(\S*) cand=(\d+) page=(\d+)",
+                    line)
+                if m:
+                    comp = m.group(1)
+                    cand = int(m.group(2))
+                    page = int(m.group(3))
+                    # a state line with an empty candidate
+                    # list, or with a live composition,
+                    # supersedes any earlier association;
+                    # the state line an association prints
+                    # for itself has comp empty, cand > 0
+                    if cand == 0 or comp != "":
+                        assoc = None
+                elif line.startswith("UI IME cands="):
+                    cands = [t for t in
+                             line[len("UI IME cands="):]
+                             .split(",") if t]
+                else:
+                    m2 = _re.match(
+                        r"UI IME assoc n=(\d+) from=(\S+)",
+                        line)
+                    if m2:
+                        assoc = (int(m2.group(1)),
+                                 m2.group(2))
+            return comp, cand, page, cands, assoc
+
+        def wait_comp(want, timeout=30):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                comp, cand, page, cands, assoc = \
+                    last_ime_state()
+                if comp == want:
+                    return cand, page, cands
+                time.sleep(0.3)
+            raise RuntimeError(
+                f"composition never became {want!r}; last "
+                f"state {last_ime_state()!r}")
+
+        def wait_page(want, timeout=15):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                comp, cand, page, cands, assoc = \
+                    last_ime_state()
+                if page == want:
+                    return cands
+                time.sleep(0.3)
+            raise RuntimeError("candidate page never became "
+                               f"{want}")
+
+        def wait_assoc(n, frm, timeout=30):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                comp, cand, page, cands, assoc = \
+                    last_ime_state()
+                if assoc == (n, frm) and comp == "":
+                    return cands
+                time.sleep(0.3)
+            raise RuntimeError(
+                f"association n={n} from={frm} never came; "
+                f"last state {last_ime_state()!r}")
+
+        def ime_mode_now():
+            s = serial_all()
+            return "py" if s.rfind("UI IME mode=py") > \
+                s.rfind("UI IME mode=en") else "en"
+
+        def set_mode(qmp, want):
+            if ime_mode_now() == want:
+                return
+            n = log_count(f"UI IME mode={want}", log)
+            qmp.key_combo("ctrl", "spc")
+            if not wait_serial_count(f"UI IME mode={want}",
+                                     n + 1, 30, log):
+                raise RuntimeError("IME mode never became "
+                                   f"{want}")
+            time.sleep(0.3)
+
+        def collect_cands(qmp):
+            """The full ordered candidate list of the
+            current composition, gathered by flipping
+            through every page (ends on the last page)."""
+            comp, cand, page, cands, assoc = last_ime_state()
+            if cand is None:
+                raise RuntimeError("no IME state yet")
+            total = (cand + PAGE - 1) // PAGE
+            pages = {page: list(cands)}
+            while page > 0:
+                qmp.key("minus")
+                pages[page - 1] = list(wait_page(page - 1))
+                page -= 1
+            for p in range(1, total):
+                qmp.key("equal")
+                pages[p] = list(wait_page(p))
+            full = []
+            for p in range(total):
+                full += pages[p]
+            return full[:cand]
+
+        def pick_full(qmp, target):
+            full = collect_cands(qmp)
+            if target not in full:
+                raise RuntimeError(
+                    f"candidate {target} not in {full}")
+            idx = full.index(target)
+            comp, cand, page, cands, assoc = last_ime_state()
+            want = idx // PAGE
+            while page > want:
+                qmp.key("minus")
+                wait_page(page - 1)
+                page -= 1
+            while page < want:
+                qmp.key("equal")
+                wait_page(page + 1)
+                page += 1
+            n = log_count(f"UI IME commit={target} ", log)
+            qmp.key(str(idx % PAGE + 1))
+            if not wait_serial_count(
+                    f"UI IME commit={target} ", n + 1, 30,
+                    log):
+                raise RuntimeError(f"commit of {target} "
+                                   "never printed")
+            time.sleep(0.3)
+            return idx
+
+        def pick_space(qmp, target):
+            n = log_count(f"UI IME commit={target} ", log)
+            qmp.key("spc")
+            if not wait_serial_count(
+                    f"UI IME commit={target} ", n + 1, 30,
+                    log):
+                raise RuntimeError(f"space-commit of "
+                                   f"{target} never printed")
+            time.sleep(0.3)
+
+        def tap_assoc_first(qmp, target):
+            """Tap the first association slot (geometry
+            mirrors ime_bar_layout for a one-character
+            lead and a two-character first candidate:
+            x0 = 196 + 72 + 48, slot width 256)."""
+            n = log_count(f"UI IME commit={target} ", log)
+            qmp.tap(444, 2315)
+            if not wait_serial_count(
+                    f"UI IME commit={target} ", n + 1, 30,
+                    log):
+                raise RuntimeError(f"tap-commit of "
+                                   f"{target} never printed")
+            time.sleep(0.3)
+
+        def clear_comp(qmp):
+            for _ in range(3):
+                qmp.key("backspace")
+                time.sleep(0.25)
+            wait_comp("")
+
+        def shot(qmp, name):
+            time.sleep(0.9)
+            ppm = f"/tmp/{tag}-{name}.ppm"
+            qmp.screendump(ppm)
+            time.sleep(0.3)
+            size = ppm_to_png(ppm, os.path.join(
+                RESULTS, f"{tag}-{name}.png"))
+            steps.append(f"{tag}-{name}.png "
+                         f"{size[0]}x{size[1]}")
+
+        def back_home(qmp):
+            qmp.tap(*BACK_C)
+            waitnext("UI BACK state=home", 30)
+            time.sleep(0.5)
+
+        return (serial_all, waitnext, last_ime_state,
+                wait_comp, wait_page, wait_assoc,
+                ime_mode_now, set_mode, collect_cands,
+                pick_full, pick_space, tap_assoc_first,
+                clear_comp, shot, back_home)
+
+    def boot(log, fn):
+        (serial_all, waitnext, last_ime_state, wait_comp,
+         wait_page, wait_assoc, ime_mode_now, set_mode,
+         collect_cands, pick_full, pick_space,
+         tap_assoc_first, clear_comp, shot,
+         back_home) = make_helpers(log)
+        qemu = qmp = None
+        try:
+            qemu, qmp = start_qemu(log, disk=disk)
+            if not wait_serial("UI READY state=home", 90,
+                               log):
+                raise RuntimeError("guest never reached "
+                                   "UI READY")
+            fn(qmp, serial_all, waitnext, last_ime_state,
+               wait_comp, wait_page, wait_assoc,
+               ime_mode_now, set_mode, collect_cands,
+               pick_full, pick_space, tap_assoc_first,
+               clear_comp, shot, back_home)
+        finally:
+            if qmp is not None:
+                try:
+                    qmp.close()
+                except Exception:
+                    pass
+            if qemu is not None:
+                qemu.terminate()
+                try:
+                    qemu.wait(timeout=10)
+                except Exception:
+                    qemu.kill()
+
+    # ---------- boot A: learning ----------
+    def boot_a(qmp, serial_all, waitnext, last_ime_state,
+               wait_comp, wait_page, wait_assoc,
+               ime_mode_now, set_mode, collect_cands,
+               pick_full, pick_space, tap_assoc_first,
+               clear_comp, shot, back_home):
+        log = os.path.join(ROOT, "logs", f"{tag}a-serial.log")
+        if "UI LOAD imelearn" in serial_all():
+            raise RuntimeError("fresh disk already carries "
+                               "an imelearn record")
+        qmp.tap(*icon_center(7))
+        waitnext("UI OPEN app=store", 30)
+        time.sleep(0.6)
+        qmp.tap(*store_row_center(4))
+        waitnext("UI INSTALL app=notes", 30)
+        back_home(qmp)
+        open_home_app(qmp, log, "notes")
+        qmp.tap(*NOTES_NEW)
+        waitnext("UI NOTES new", 30)
+        if ime_mode_now() != "en":
+            raise RuntimeError("IME did not power on in "
+                               "English mode")
+        set_mode(qmp, "py")
+        # baseline order, straight from the guest
+        type_text(qmp, "shi")
+        wait_comp("shi")
+        full = collect_cands(qmp)
+        if len(full) != 27 or full[0] != "是" or \
+                full.index(TARGET) != BASE_IDX or \
+                full[7] != "石":
+            raise RuntimeError(f"baseline shi order wrong: "
+                               f"{full}")
+        steps.append(f"boot A baseline: shi 27 candidates, "
+                     f"{TARGET} at {BASE_IDX}")
+        clear_comp(qmp)
+        # seven picks of the same low candidate
+        for r in range(1, PICKS + 1):
+            type_text(qmp, "shi")
+            wait_comp("shi")
+            pick_full(qmp, TARGET)
+            wait_comp("")
+            saves = log_count("UI SAVE key=imelearn", log)
+            if saves != r:
+                raise RuntimeError(f"after pick {r}: "
+                                   f"{saves} imelearn saves")
+        steps.append(f"boot A: {PICKS} picks of {TARGET}, "
+                     f"each written through to the store")
+        # same-boot re-rank: exactly PICKS places up
+        type_text(qmp, "shi")
+        wait_comp("shi")
+        full = collect_cands(qmp)
+        if full.index(TARGET) != WANT_IDX or \
+                full[:5] != ["是", "时", "市", "事", "实"] or \
+                full[6] != "十":
+            raise RuntimeError(f"learned shi order wrong: "
+                               f"{full}")
+        steps.append(f"boot A learned: {TARGET} at "
+                     f"{WANT_IDX} (= {BASE_IDX} - {PICKS}), "
+                     f"corpus heads untouched")
+        shot(qmp, "learn")
+        clear_comp(qmp)
+        qmp.tap(*BACK_C)
+        waitnext("UI NOTES list", 30)
+        texts = [ln for ln in serial_all().splitlines()
+                 if ln.startswith("UI NOTES text=")]
+        if not texts or texts[-1] != \
+                "UI NOTES text=" + TARGET * PICKS:
+            raise RuntimeError(f"saved note text wrong: "
+                               f"{texts[-1:]!r}")
+        steps.append("boot A: saved note is exactly the "
+                     "seven picked characters")
+        back_home(qmp)
+
+    # ---------- boot B: persistence, association, clear --
+    def boot_b(qmp, serial_all, waitnext, last_ime_state,
+               wait_comp, wait_page, wait_assoc,
+               ime_mode_now, set_mode, collect_cands,
+               pick_full, pick_space, tap_assoc_first,
+               clear_comp, shot, back_home):
+        log = os.path.join(ROOT, "logs", f"{tag}b-serial.log")
+        if "UI LOAD imelearn n=1" not in serial_all():
+            raise RuntimeError("boot B: UI LOAD imelearn "
+                               "n=1 missing - learning did "
+                               "not persist")
+        steps.append("boot B: UI LOAD imelearn n=1 - the "
+                     "table survived the reboot")
+        open_home_app(qmp, log, "notes")
+        qmp.tap(*NOTES_NEW)
+        waitnext("UI NOTES new", 30)
+        set_mode(qmp, "py")
+        type_text(qmp, "shi")
+        wait_comp("shi")
+        full = collect_cands(qmp)
+        if full.index(TARGET) != WANT_IDX:
+            raise RuntimeError(f"boot B shi order wrong: "
+                               f"{full}")
+        steps.append(f"boot B: {TARGET} still at "
+                     f"{WANT_IDX} after the reboot")
+        clear_comp(qmp)
+        # --- association: word -> word -> word (chain) ---
+        type_text(qmp, "zhongguo")
+        cand, page, cands = wait_comp("zhongguo")
+        if not cands or cands[0] != "中国":
+            raise RuntimeError(f"zhongguo candidates "
+                               f"{cands}")
+        pick_space(qmp, "中国")
+        cands = wait_assoc(3, "国")
+        if cands != ["国家", "国际", "国内"]:
+            raise RuntimeError(f"assoc after 中国 wrong: "
+                               f"{cands}")
+        steps.append("boot B assoc: 中国 offers 国家/国际/"
+                     "国内 (words starting with 国)")
+        shot(qmp, "assoc")
+        tap_assoc_first(qmp, "国家")
+        cands = wait_assoc(1, "家")
+        if cands != ["家庭"]:
+            raise RuntimeError(f"assoc after 国家 wrong: "
+                               f"{cands}")
+        steps.append("boot B assoc chain: 国家 offers "
+                     "家庭 (one more round)")
+        n_assoc = log_count("UI IME assoc", log)
+        tap_assoc_first(qmp, "家庭")
+        time.sleep(1.2)
+        if log_count("UI IME assoc", log) != n_assoc:
+            raise RuntimeError("家庭 unexpectedly chained "
+                               "a further association")
+        comp, cand, page, cands, assoc = last_ime_state()
+        if cand != 0 or assoc is not None:
+            raise RuntimeError(f"after 家庭: state "
+                               f"{last_ime_state()!r}")
+        steps.append("boot B assoc chain ends: 家庭 has no "
+                     "successor words, bar empty")
+        # --- association from a single character ---
+        type_text(qmp, "zhong")
+        wait_comp("zhong")
+        pick_space(qmp, "中")
+        cands = wait_assoc(4, "中")
+        if cands != ["中国", "中心", "中央", "中学"]:
+            raise RuntimeError(f"assoc after 中 wrong: "
+                               f"{cands}")
+        steps.append("boot B assoc: single char 中 offers "
+                     "中国/中心/中央/中学")
+        tap_assoc_first(qmp, "中国")
+        wait_assoc(3, "国")
+        # a letter dismisses the association and composes
+        type_text(qmp, "s")
+        cand, page, cands = wait_comp("s")
+        comp, cand2, page, cands, assoc = last_ime_state()
+        if assoc is not None:
+            raise RuntimeError("letter did not dismiss "
+                               "the association")
+        qmp.key("backspace")
+        wait_comp("")
+        steps.append("boot B assoc: a letter key dismisses "
+                     "the association and starts a "
+                     "composition (IME-S1 key behaviour)")
+        qmp.tap(*BACK_C)
+        waitnext("UI NOTES list", 30)
+        texts = [ln for ln in serial_all().splitlines()
+                 if ln.startswith("UI NOTES text=")]
+        want = "UI NOTES text=" + "中国国家家庭中中国"
+        if not texts or texts[-1] != want:
+            raise RuntimeError(f"boot B note text wrong: "
+                               f"{texts[-1:]!r} want "
+                               f"{want!r}")
+        steps.append("boot B: note text byte-exact - "
+                     "中国国家家庭中中国")
+        back_home(qmp)
+        # --- clear from the settings storage section ---
+        qmp.tap(*icon_center(4))
+        waitnext("UI OPEN app=settings", 30)
+        time.sleep(0.6)
+        qmp.tap(*set_row_center(3))
+        waitnext("UI OPEN page=storage", 30)
+        # the table now holds five identities: the target
+        # char from boot A plus the four distinct commits
+        # of this boot's association legs (中国 twice)
+        if not wait_serial_count("UI IME learn n=5", 1, 30,
+                                 log):
+            raise RuntimeError("storage section never "
+                               "reported learn n=5")
+        n = log_count("UI IME learnclear", log)
+        qmp.tap(540, 960)   # SETB2 clear button center
+        if not wait_serial_count("UI IME learnclear", n + 1,
+                                 30, log):
+            raise RuntimeError("learnclear never printed")
+        if not wait_serial_count("UI IME learn n=0", 1, 30,
+                                 log):
+            raise RuntimeError("storage section never "
+                               "re-reported learn n=0")
+        steps.append("boot B: settings storage section "
+                     "cleared the table (learnclear, "
+                     "learn n=0)")
+        qmp.tap(*BACK_C)
+        waitnext("UI BACK page=settings", 30)
+        back_home(qmp)
+        open_home_app(qmp, log, "notes")
+        qmp.tap(*NOTES_NEW)
+        waitnext("UI NOTES new", 30)
+        set_mode(qmp, "py")
+        type_text(qmp, "shi")
+        wait_comp("shi")
+        full = collect_cands(qmp)
+        if full.index(TARGET) != BASE_IDX:
+            raise RuntimeError(f"after clear, shi order "
+                               f"wrong: {full}")
+        steps.append(f"boot B: after the clear, {TARGET} "
+                     f"is back at its baseline {BASE_IDX}")
+        clear_comp(qmp)
+        qmp.tap(*BACK_C)
+        waitnext("UI NOTES list", 30)
+        back_home(qmp)
+
+    # ---------- boot C: the clear persisted ----------
+    def boot_c(qmp, serial_all, waitnext, last_ime_state,
+               wait_comp, wait_page, wait_assoc,
+               ime_mode_now, set_mode, collect_cands,
+               pick_full, pick_space, tap_assoc_first,
+               clear_comp, shot, back_home):
+        if "UI LOAD imelearn" in serial_all():
+            raise RuntimeError("boot C: imelearn record "
+                               "came back after the clear")
+        steps.append("boot C: no UI LOAD imelearn - the "
+                     "clear persisted (tombstone held)")
+
+    try:
+        if os.path.exists(disk):
+            os.unlink(disk)
+        with open(disk, "wb") as fh:
+            fh.truncate(16 * 1024 * 1024)
+        boot(os.path.join(ROOT, "logs", f"{tag}a-serial.log"),
+             boot_a)
+        steps.append("boot A PASS")
+        boot(os.path.join(ROOT, "logs", f"{tag}b-serial.log"),
+             boot_b)
+        steps.append("boot B PASS")
+        boot(os.path.join(ROOT, "logs", f"{tag}c-serial.log"),
+             boot_c)
+        steps.append("boot C PASS")
+        left = subprocess.run(["pgrep", "-x",
+                               "qemu-system-aarch64"],
+                              capture_output=True, text=True)
+        if left.stdout.strip():
+            raise RuntimeError("leftover qemu process")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    print("UI DRIVE IME2 " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print("  -", s)
+    return rc
+
+
 def main_js():
     """JS-S1: the browser runs scripts (QuickJS in the
     guest). Five legs over the controlled site:
@@ -16354,7 +17902,10 @@ def main_js4():
       for an unsupported property, inherited color,
       transparent background, a stylesheet-class color,
       the UA default color, and a live re-read after a
-      style write.
+      style write. STYLE-S1 note: gcs5's probe property
+      (margin-top) is supported since STYLE-S1 and now
+      reports the computed "0px"; the unsupported-
+      property empty string moved to font-family (gcs5b).
     example.com's /s.js is then retested as-is (leg last):
     DOM-S3 stopped it at `navigator`; wherever it stops
     now is recorded verbatim, and the document dump must
@@ -16488,7 +18039,8 @@ def main_js4():
             ("getComputedStyle subset",
              ("gcs1=rgb(34, 197, 94)",
               "gcs2=rgb(254, 220, 186)", "gcs3=40px",
-              "gcs4=rgb(34, 197, 94)", "gcs5=empty",
+              "gcs4=rgb(34, 197, 94)", "gcs5=0px",
+              "gcs5b=empty",
               "gcs6=rgb(17, 17, 238)",
               "gcs7=rgba(0, 0, 0, 0)",
               "gcs8=rgb(51, 65, 85)",
@@ -16562,6 +18114,230 @@ def main_js4():
             except Exception:
                 pass
     print("UI DRIVE JS4 " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_style():
+    """STYLE-S1: getComputedStyle expansion. One controlled
+    page (style1.html) whose load-time script reads back,
+    with one console.log assertion per value, every
+    property STYLE-S1 exposes - all expectations hand-
+    computed from the cascade rules the engine implements
+    (host model in the step section of CHECKPOINT):
+    - #a: a fully styled div (colors, true font-size,
+      font-weight 700, margin/padding shorthands and
+      longhands, fixed width/height, text-align,
+      line-height multiplier over the gear height,
+      opacity decimal, letter-spacing, text-decoration,
+      border width/color, static position, auto offsets,
+      getPropertyValue agreement);
+    - #b: percentage width against the 1008px content
+      basis, negative margin, float/clear, relative
+      position with px and % offsets, z-index, hidden
+      visibility;
+    - #c: absolute line-height px, block fill width;
+    - #kid: inherited color and letter-spacing, inline
+      display, shrink-to-fit width "auto";
+    - #d: inline-block display; #e: UA defaults;
+    - live writes: el.style assignments (marginTop,
+      width, opacity, position, fontSize, zIndex) must
+      be visible to the next getComputedStyle read, and
+      the style view reads its own write back.
+    Evidence: logs/parallel-style-serial.log,
+    logs/parallel-style-{proxy,site}.log,
+    results/parallel-style-page.png.
+    """
+    tag = "parallel-style"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            time.sleep(0.2)
+        return False
+
+    def open_url(url):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        return off
+
+    def last_dump(chunk):
+        m = _web_markers(chunk)
+        parts = chunk.split("UI WEB textend")
+        if len(parts) >= 2:
+            seg = _web_markers(parts[-2])
+            m["paras"] = seg["paras"]
+            m["console"] = seg["console"]
+        return m
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser open")
+
+        # ---------- load style1.html ----------
+        off = open_url("127.0.0.1:8130/style1.html")
+        if not wait_marker(off, "UI DOM relayout", 120):
+            raise RuntimeError("no relayout after the "
+                               "load-time script")
+        deadline = time.time() + 60
+        chunk = ""
+        while time.time() < deadline:
+            chunk = log_from(off)
+            tail = chunk.split("UI DOM relayout", 1)[1] \
+                if "UI DOM relayout" in chunk else ""
+            if "UI WEB textend" in tail:
+                break
+            time.sleep(0.3)
+        m = last_dump(chunk)
+        if m.get("status") != 200:
+            raise RuntimeError(f"style status {m.get('status')}")
+        if m.get("title") != "STYLE 测试页":
+            raise RuntimeError(f"style title {m.get('title')!r}")
+        steps.append("style1.html loaded; the load-time "
+                     "script ran and the page re-laid out")
+
+        groups = (
+            ("#a colors, font, decoration",
+             ("a-color=rgb(16, 32, 48)",
+              "a-bg=rgb(254, 220, 186)", "a-fs=20px",
+              "a-fw=700", "a-td=underline",
+              "a-ls=2px", "a-bw=3px",
+              "a-bc=rgb(255, 0, 0)")),
+            ("#a box model",
+             ("a-w=400px", "a-h=90px",
+              "a-mg=10px 20px 30px 40px",
+              "a-mt=10px", "a-mr=20px", "a-mb=30px",
+              "a-ml=40px",
+              "a-pd=5px 15px 5px 15px",
+              "a-pt=5px", "a-pr=15px", "a-pb=5px",
+              "a-pl=15px")),
+            ("#a layout misc",
+             ("a-disp=block", "a-vis=visible", "a-op=0.6",
+              "a-pos=static", "a-fl=none", "a-cl=none",
+              "a-ta=center", "a-lh=108px", "a-zi=auto",
+              "a-top=auto", "a-left=auto",
+              "a-gpv=30px", "a-gpv2=none")),
+            ("#b percentage, float, position",
+             ("b-w=504px", "b-h=auto", "b-mt=-8px",
+              "b-mg=-8px 0px 0px 0px",
+              "b-fl=left", "b-cl=both",
+              "b-pos=relative", "b-top=12px",
+              "b-left=50px", "b-right=auto", "b-zi=7",
+              "b-vis=hidden", "b-disp=block",
+              "b-lh=54px", "b-op=1")),
+            ("#c absolute line-height, fill width",
+             ("c-fs=10px", "c-lh=30px", "c-w=1008px",
+              "c-fw=400", "c-disp=block", "c-ta=left")),
+            ("inheritance and inline boxes",
+             ("k-color=rgb(10, 20, 30)", "k-ls=1px",
+              "k-disp=inline", "k-w=auto",
+              "d-disp=inline-block", "d-w=auto")),
+            ("#e UA defaults",
+             ("e-disp=inline",
+              "e-color=rgb(226, 232, 240)",
+              "e-bg=rgba(0, 0, 0, 0)", "e-op=1",
+              "e-ls=normal", "e-td=none", "e-lh=54px",
+              "e-mt=0px", "e-ff=empty")),
+            ("live style writes",
+             ("w-mt=33px", "w-mt-rd=33px", "w-w=222px",
+              "w-op=0.25", "w-pos=absolute",
+              "w-fs=30px", "w-zi=9")),
+        )
+        for gname, wants in groups:
+            for w in wants:
+                if f"UI JS log {w}" not in chunk:
+                    raise RuntimeError(
+                        f"console assertion missing "
+                        f"[{gname}]: {w}")
+            steps.append(f"verified: {gname}")
+
+        joined = "\n".join(m["paras"])
+        for t in ("甲", "乙", "文", "字", "国", "人"):
+            if t not in joined:
+                raise RuntimeError(f"fixture text {t} "
+                                   f"missing from dump")
+        steps.append("dump: fixture sections all present "
+                     "after the script mutations")
+
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-page.ppm")
+        ppm_to_png(f"/tmp/{tag}-page.ppm",
+                   os.path.join(RESULTS,
+                                "parallel-style-page.png"))
+        steps.append("style page screenshot saved")
+
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    print("UI DRIVE STYLE " + ("PASS" if rc == 0 else "FAIL"))
     for s in steps:
         print(" -", s)
     return rc
@@ -17160,6 +18936,455 @@ def main_jsfetch():
     return rc
 
 
+def main_jsfetch2():
+    """FETCH-S2: Request + streamed bodies + XHR
+    progress. One controlled page (jsfetch2.html)
+    whose sequential legs run against the proxy's slow
+    stream fixture (stream.test: three body pieces
+    700 ms apart, chunked and Content-Length), the
+    test site's /hdecho, and the TLS fixture's
+    /slowchunk:
+    - Request: attributes, live headers, clone fork,
+      disturbed rules, GET-with-body throw,
+      fetch(request) echo + reuse rejection, init
+      override;
+    - reader: chunked and CL bodies arrive as timed
+      chunks (first-to-last span >= 800 ms against
+      700 ms piece spacing - a buffered-then-sliced
+      fake would span ~0), head resolves before the
+      last piece, locked/bodyUsed rules, second
+      reader throws, text() after reader rejects;
+    - cancel mid-stream, then read() reports done;
+    - text() waits for the whole slow body;
+      arrayBuffer byte count; Response.clone fork;
+    - XHR onprogress (chunked: lengthComputable
+      false, loaded monotonic to 34; CL: total 34),
+      readyState 2->3->4, load before loadend;
+    - XHR upload progress to 600/600 before load;
+    - https streamed reader with the same timing.
+    The page self-counts ok/fail; the drive requires
+    fail=0, checks the serial stream markers and the
+    proxy fixture's own send timestamps.
+    Evidence: logs/parallel-jsfetch2-serial.log,
+    logs/parallel-jsfetch2-{proxy,site,tls}.log,
+    results/parallel-jsfetch2-page.png.
+    """
+    import re as _re
+    tag = "parallel-jsfetch2"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs",
+                            f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    tlslog = os.path.join(ROOT, "logs", f"{tag}-tls.log")
+    for p in (proxylog, sitelog, tlslog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 5:
+                try:
+                    if "UI LOCK" in log_from(off):
+                        qmp.drag(540, 2360, 540, 1650)
+                    else:
+                        qmp.tap(540, 2250)
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def open_url(url):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        return off
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(
+                ROOT, "tools", "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(
+                ROOT, "tools", "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        tls = subprocess.Popen(
+            [sys.executable, os.path.join(
+                ROOT, "tools", "tls-par-server.py"),
+             tlslog, "8450", "srv-rsa", "12"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        procs = [proxy, site, tls]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site"),
+                           (8450, "tls fixture")):
+            deadline = time.time() + 30
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"{name} did not come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 "
+                     "+ tls fixture :8450 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError(
+                "kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser open")
+
+        off = open_url(
+            "127.0.0.1:8130/jsfetch2.html?tls=8450")
+        if not wait_marker(off, "UI JS log fetch2 done",
+                           240):
+            raise RuntimeError(
+                "page legs never finished "
+                "(no fetch2 done marker)")
+        chunk = log_from(off)
+        m = _re.search(
+            r"fetch2 done ok=(\d+) fail=(\d+)", chunk)
+        if not m:
+            raise RuntimeError("fetch2 verdict unparsable")
+        ok_n, fail_n = int(m.group(1)), int(m.group(2))
+        if fail_n != 0 or ok_n < 48:
+            fails = [ln for ln in chunk.splitlines()
+                     if "fetch2 FAIL" in ln]
+            raise RuntimeError(
+                f"page legs ok={ok_n} fail={fail_n}: "
+                + "; ".join(fails[:8]))
+        steps.append(
+            f"page legs all green: ok={ok_n} fail=0 "
+            "(Request/clone/disturbed, chunked+CL "
+            "reader timing, cancel, text-waits, "
+            "arrayBuffer, Response.clone, XHR progress "
+            "chunked+CL, upload progress, https stream)")
+
+        for want in ("fetch head status=200 total=-1",
+                     "fetch head status=200 total=34",
+                     "stream cancelled id=",
+                     "fetch2 stream times head=",
+                     "fetch2 xhr-chunked ev=",
+                     "fetch2 upload ev=",
+                     "fetch2 tls-stream times="):
+            if want not in chunk:
+                raise RuntimeError(
+                    f"serial marker missing: {want}")
+        steps.append("serial: head markers (chunked "
+                     "total=-1, CL total=34), stream "
+                     "cancelled, timing/event evidence "
+                     "lines present")
+
+        with open(proxylog, encoding="utf-8",
+                  errors="replace") as fh:
+            proxy_txt = fh.read()
+        ts = [float(x) for x in _re.findall(
+            r"stream-fixture /chunked piece=\d+ "
+            r"bytes=\d+ t=([0-9.]+)", proxy_txt)]
+        if len(ts) < 3 or max(ts) - min(ts) < 1.2:
+            raise RuntimeError(
+                f"proxy chunked send span "
+                f"{ts} (fixture did not stream slow)")
+        if "stream-fixture /cancel" not in proxy_txt:
+            raise RuntimeError(
+                "proxy never served the cancel leg")
+        steps.append(
+            "proxy log: chunked pieces sent over "
+            f"{max(ts) - min(ts):.2f}s (slow fixture "
+            "really streamed); cancel leg served")
+
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-page.ppm")
+        ppm_to_png(f"/tmp/{tag}-page.ppm",
+                   os.path.join(
+                       RESULTS,
+                       "parallel-jsfetch2-page.png"))
+        steps.append("fetch2 page screenshot saved")
+
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    print("UI DRIVE JSFETCH2 " +
+          ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_jsxhr():
+    """XHR-S1: XHR abort() / timeout / responseType /
+    withCredentials. One controlled page (jsxhr.html)
+    against the test site:
+    - leg json: responseType "json" GET /api.json -
+      response is the parsed object (name/temp read
+      off it), responseText reads "", withCredentials
+      accepted and read back true;
+    - leg jsonbad: responseType "json" on a non-JSON
+      body - onload still fires, response is null;
+    - leg blob: responseType "blob" (unsupported
+      here) - stored and read back, behaves as text;
+    - leg abort: XHR GET /veryslow.json (6 s delay),
+      abort() at ~400 ms - onabort must fire with
+      readyState 4 inside the handler, well inside
+      the server delay (5 s hard deadline from the
+      engine start marker), the engine cancel marker
+      must appear, onerror must not fire, readyState
+      must read 0 afterwards, and a follow-up XHR must
+      complete (slot really freed);
+    - leg timeout: XHR GET /veryslow.json with
+      timeout=800 - ontimeout must fire inside 5 s of
+      the send marker; onload/onerror markers for
+      that request must never appear.
+    Evidence: logs/parallel-jsxhr-serial.log,
+    logs/parallel-jsxhr-{proxy,site}.log,
+    results/parallel-jsxhr-page.png.
+    """
+    tag = "parallel-jsxhr"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def open_url(url):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        return off
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser open")
+
+        off = open_url("127.0.0.1:8130/jsxhr.html")
+        if not wait_marker(off, "UI JS log xhr json ", 120):
+            raise RuntimeError("page script never ran "
+                               "(no json marker)")
+        chunk = log_from(off)
+        m = _web_markers(chunk)
+        if m.get("status") != 200:
+            raise RuntimeError(f"jsxhr status "
+                               f"{m.get('status')}")
+        steps.append("jsxhr.html loaded; legs running")
+
+        # ---------- leg json ----------
+        if not wait_marker(
+                off, "UI JS log xhr json name=alex "
+                     "temp=31 textlen=0 wc=true", 60):
+            raise RuntimeError("json: parsed-response "
+                               "marker missing")
+        steps.append("json: response is the parsed "
+                     "object, responseText empty, "
+                     "withCredentials accepted")
+
+        # ---------- leg jsonbad ----------
+        if not wait_marker(
+                off, "UI JS log xhr jsonbad resp=null",
+                60):
+            raise RuntimeError("jsonbad: null-response "
+                               "marker missing")
+        steps.append("jsonbad: unparseable body gives "
+                     "response null, onload still fired")
+
+        # ---------- leg blob ----------
+        if not wait_marker(
+                off, "UI JS log xhr blob "
+                     "resp=hello from xhr rt=blob", 60):
+            raise RuntimeError("blob: text-fallback "
+                               "marker missing")
+        steps.append("blob: unsupported responseType "
+                     "stored, behaves as text")
+
+        # ---------- leg abort ----------
+        if not wait_marker(off, "UI JSF start id=", 60):
+            raise RuntimeError("abort: engine never "
+                               "started a request")
+        # onabort must land well inside the 6 s server
+        # delay: 5 s from the start marker is the hard
+        # line
+        if not wait_marker(
+                off, "UI JS log xhr abort fired rs=4",
+                5):
+            raise RuntimeError("abort: onabort did not "
+                               "fire inside 5 s (not "
+                               "really cancelled)")
+        if not wait_marker(off, "UI JSF cancel id=", 30):
+            raise RuntimeError("abort: engine cancel "
+                               "marker missing")
+        steps.append("abort: onabort fired with "
+                     "readyState 4 inside the delay; "
+                     "engine job cancelled")
+        if not wait_marker(
+                off, "UI JS log xhr abort after rs=0 "
+                     "err=no", 60):
+            raise RuntimeError("abort: post-abort state "
+                               "marker missing (readyState "
+                               "must read 0, onerror "
+                               "must not have fired)")
+        steps.append("abort: readyState fell back to "
+                     "0, onerror never fired")
+        if not wait_marker(
+                off, "UI JS log xhr after status=200 "
+                     "body=hello from xhr", 60):
+            raise RuntimeError("abort: follow-up XHR "
+                               "never completed")
+        steps.append("abort: a later XHR completed "
+                     "normally (slot really freed)")
+
+        # ---------- leg timeout ----------
+        if not wait_marker(
+                off, "UI JS log xhr timeout fired", 30):
+            raise RuntimeError("timeout: ontimeout "
+                               "never fired")
+        if not wait_marker(off, "UI JS xhr timeout id=",
+                           30):
+            raise RuntimeError("timeout: engine-side "
+                               "timeout marker missing")
+        chunk = log_from(off)
+        for bad in ("UI JS log xhr timeout bad load",
+                    "UI JS log xhr timeout bad err"):
+            if bad in chunk:
+                raise RuntimeError(f"timeout: wrong "
+                                   f"handler fired: {bad}")
+        steps.append("timeout: ontimeout fired at "
+                     "~800 ms, onload/onerror never "
+                     "fired")
+
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-page.ppm")
+        ppm_to_png(f"/tmp/{tag}-page.ppm",
+                   os.path.join(RESULTS,
+                                "parallel-jsxhr-page.png"))
+        steps.append("xhr page screenshot saved")
+
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    print("UI DRIVE JSXHR " +
+          ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 def main_jspar():
     """JSF-S2: script https concurrency. Controlled pages
     whose SCRIPTS (not the loader) issue the https
@@ -17711,6 +19936,237 @@ def main_ws():
     return rc
 
 
+def main_dns4():
+    """DNS-S4: the resolver reaches the WebSocket engine,
+    the last proxy-only consumer. Local legs only (this
+    sandbox starves host UDP, so the guest resolver can
+    never answer here - the direct legs run on the spare
+    host, state/dns-s4/spare/): both sockets are opened
+    against the NAMED host "localhost", so each ws_start
+    must first consult the resolver; here it fails (or
+    neghits), prints one UI DNS fallback marker per
+    socket, and the sockets still complete over the
+    proxy CONNECT route - whose log must then show the
+    two CONNECTs the markers claim. If a future
+    environment lets UDP through, UI DNS ok markers are
+    accepted instead and no proxy evidence is required.
+
+    - leg 1: /wsdns.html opens ws://localhost:8131/ws
+      against the plain echo fixture: open, server push,
+      echo of hello-wsd-123, binary frame as base64,
+      script close 1000; the fixture log must show the
+      pong, the echo and the close.
+    - leg 2: /wssdns.html opens wss://localhost:8132/ws
+      against the TLS echo fixture (test PKI): open,
+      echo of hello-wssd-7, close 1000.
+    Evidence: logs/parallel-dns4-serial.log,
+    logs/parallel-dns4-{proxy,site,echo,echotls}.log.
+    """
+    tag = "parallel-dns4"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    echolog = os.path.join(ROOT, "logs", f"{tag}-echo.log")
+    echotlslog = os.path.join(ROOT, "logs",
+                              f"{tag}-echotls.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def serial():
+        return log_from(0)
+
+    def read_file(path):
+        try:
+            with open(path, encoding="utf-8",
+                      errors="replace") as fh:
+                return fh.read()
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def open_url(url):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        return off
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        echo = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "ws-echo-server.py"),
+             echolog, "8131"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        echotls = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "ws-echo-server.py"),
+             echotlslog, "8132", "--tls"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site, echo, echotls]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site"),
+                           (8131, "ws echo"),
+                           (8132, "wss echo")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("proxy + site + ws/wss echo fixtures up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser open")
+
+        # ---------- leg 1: ws:// named host -----------
+        off = open_url("127.0.0.1:8130/wsdns.html")
+        if not wait_marker(off, "UI JS log wsd open", 180):
+            raise RuntimeError("wsd onopen never fired")
+        steps.append("leg1a: ws://localhost handshake "
+                     "complete, onopen fired")
+        if not wait_marker(off, "UI JS log wsd msg "
+                                "srv-push-hello", 60):
+            raise RuntimeError("server push missing")
+        if not wait_marker(off, "UI JS log wsd msg "
+                                "hello-wsd-123", 60):
+            raise RuntimeError("echo of hello-wsd-123 "
+                               "missing")
+        steps.append("leg1b: push + echo verbatim")
+        if not wait_marker(off, "UI JS log wsd msg "
+                                "QklOAQI=", 60):
+            raise RuntimeError("binary frame not delivered "
+                               "as base64")
+        if not wait_marker(off, "UI JS log wsd close "
+                                "code=1000", 60):
+            raise RuntimeError("clean close code 1000 "
+                               "missing")
+        steps.append("leg1c: binary as base64, close 1000")
+        etxt = read_file(echolog)
+        for w in ("WSECHO pong probe42",
+                  "WSECHO echo hello-wsd-123",
+                  "WSECHO close code=1000"):
+            if w not in etxt:
+                raise RuntimeError(f"echo log lacks: {w}")
+        steps.append("leg1d: fixture saw pong, echo, "
+                     "close 1000")
+
+        # ---------- leg 2: wss:// named host ----------
+        off = open_url("127.0.0.1:8130/wssdns.html")
+        if not wait_marker(off, "UI JS log wssd open", 180):
+            raise RuntimeError("wssd onopen never fired")
+        steps.append("leg2a: wss://localhost handshake "
+                     "complete, onopen fired")
+        if not wait_marker(off, "UI JS log wssd msg "
+                                "hello-wssd-7", 60):
+            raise RuntimeError("wss echo missing")
+        if not wait_marker(off, "UI JS log wssd close "
+                                "code=1000", 60):
+            raise RuntimeError("wss clean close missing")
+        ttxt = read_file(echotlslog)
+        for w in ("WSECHO echo hello-wssd-7",
+                  "WSECHO close code=1000"):
+            if w not in ttxt:
+                raise RuntimeError(f"wss echo log lacks: {w}")
+        steps.append("leg2b: wss echo round trip + close "
+                     "1000, fixture log agrees")
+
+        # ---------- route evidence --------------------
+        s = serial()
+        fbs = s.count("UI DNS fallback host=localhost")
+        oks = s.count("UI DNS ok name=localhost")
+        if fbs + oks == 0:
+            raise RuntimeError("no DNS route evidence for "
+                               "localhost at all (the WS "
+                               "engine never consulted the "
+                               "resolver)")
+        if fbs >= 2 and oks == 0:
+            plog = read_file(proxylog)
+            for t in ("CONNECT localhost:8131",
+                      "CONNECT localhost:8132"):
+                if t not in plog:
+                    raise RuntimeError(f"fallback claimed "
+                                       f"but proxy log "
+                                       f"lacks {t}")
+            steps.append(f"route: resolver consulted per "
+                         f"socket, {fbs} fallback markers, "
+                         "proxy CONNECTs for both ports "
+                         "on record (local starved-UDP "
+                         "face)")
+        else:
+            steps.append(f"route: {oks} resolve-ok, {fbs} "
+                         "fallback markers (direct route "
+                         "environment)")
+
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    print("UI DRIVE DNS4 " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 def main_saveimg():
     """SAVEIMG-S1: browser save-image -> IMG region -> gallery.
     Three boots:
@@ -18138,6 +20594,379 @@ def main_saveimg():
             steps.append("FAIL leftover qemu process")
     print("UI DRIVE SAVEIMG " + ("PASS" if rc == 0 else
                                  "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_dl():
+    """DL-S1: browser file downloads.
+
+    Inventory (pre-step, TAB-S1 build): navigating
+    straight at /dl.bin returned status=200 and parsed
+    the 40,000 binary bytes as markup - 180 lines of
+    garbage, miss=1307 - and a Content-Disposition:
+    attachment response was rendered as a text page
+    (on the http path the proxy relay did not even
+    forward the header). This mode proves the fix:
+
+    - boot 1 (net + a fresh 64 MiB disk): /dl.html
+      loads as a normal page (title DL Page, NO DL
+      markers - HTML is never mistaken for a download);
+      tapping its binary link downloads dl.bin (name
+      from the URL tail, UI DL done total=1); typing
+      /report downloads report-dl.txt (the disposition
+      filename wins over the URL tail, total=2); typing
+      /dl.bin again lands dl-1.bin (same-name rename,
+      total=3); /dlbig.bin (100,000 B, over the 64 KiB
+      store cap) fails loudly with UI DL fail
+      why=toobig and lands NOTHING; /page2.html still
+      loads as a page; the files app's attachment
+      category opens over the three downloads.
+    - boot 2 (same disk): UI LOAD atts n=3.
+    - host-side closure: the disk is parsed directly -
+      superblock, KV log replay to the live "atts"
+      record (CRC checked), and all three files' region
+      bytes must equal the served fixtures byte for byte
+      (dl-1.bin equals dl.bin's bytes).
+
+    Evidence: logs/parallel-dl{,-boot2}-serial.log,
+    logs/parallel-dl-{proxy,site}.log,
+    results/parallel-dl-{done,toobig,files}.png.
+    """
+    import re as _re
+    import struct
+    import urllib.request
+    import zlib as _zlib
+    tag = "parallel-dl"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs",
+                        f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "dl-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off, path=log1):
+        try:
+            with open(path, encoding="utf-8",
+                      errors="replace") as fh:
+                fh.seek(off)
+                return fh.read()
+        except FileNotFoundError:
+            return ""
+
+    def open_url(url):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)  # clear the previous URL
+        off = _log_size(log1)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        return off
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        dl_bin = urllib.request.urlopen(
+            "http://127.0.0.1:8130/dl.bin", timeout=15).read()
+        report = urllib.request.urlopen(
+            "http://127.0.0.1:8130/report", timeout=15).read()
+        dl_big = urllib.request.urlopen(
+            "http://127.0.0.1:8130/dlbig.bin",
+            timeout=15).read()
+        if not (0 < len(dl_bin) <= 65536):
+            raise RuntimeError(f"dl.bin fixture "
+                               f"{len(dl_bin)} B outside "
+                               "(0, 64 KiB]")
+        if not (65536 < len(dl_big) <= 262144):
+            raise RuntimeError(f"dlbig.bin fixture "
+                               f"{len(dl_big)} B outside "
+                               "(64 KiB, 256 KiB]")
+        steps.append(f"fixtures: dl.bin {len(dl_bin)} B, "
+                     f"report body {len(report)} B, "
+                     f"dlbig.bin {len(dl_big)} B (over the "
+                     "store cap)")
+
+        # ---------- boot 1: the download legs ----------
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI STORE fmt", 60, log1):
+            raise RuntimeError("boot1: store did not format")
+        if not wait_serial("UI ATT region sec0=90112 "
+                           "secs=8192", 30, log1):
+            raise RuntimeError("boot1: ATT region header "
+                               "marker missing")
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("boot1: never READY")
+        steps.append("boot1: 64 MiB disk formatted, ATT "
+                     "region at sector 90112 (4 MiB)")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        # the index page is HTML: a page, not a download
+        off = open_url("127.0.0.1:8130/dl.html")
+        m = _wait_web_load(log1, off, 120)
+        if m.get("status") != 200 or \
+                m.get("title") != "DL Page":
+            raise RuntimeError(f"dl.html wrong: status="
+                               f"{m.get('status')} title="
+                               f"{m.get('title')!r}")
+        if "UI DL start" in log_from(0):
+            raise RuntimeError("dl.html was mistaken for "
+                               "a download")
+        steps.append("dl.html loads as a page (title DL "
+                     "Page) with no DL markers")
+
+        # tap the binary link -> download dl.bin
+        links = {}
+        for line in log_from(off).splitlines():
+            mm = _re.match(r"UI WEB link i=(\d+) y=(\d+) "
+                           r"x=(\d+) url=(\S+)", line)
+            if mm:
+                links[mm.group(4)] = (int(mm.group(3)),
+                                      int(mm.group(2)))
+        key = "http://127.0.0.1:8130/dl.bin"
+        if key not in links:
+            raise RuntimeError(f"dl.bin link marker "
+                               f"missing: {sorted(links)}")
+        lx, ly = links[key]
+        qmp.tap(lx + 20, ly + 20)
+        if not wait_serial(f"UI DL done name=dl.bin "
+                           f"bytes={len(dl_bin)} total=1",
+                           60, log1):
+            raise RuntimeError("dl.bin download marker "
+                               "missing")
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-done.ppm")
+        steps.append("link tap: dl.bin downloaded (name "
+                     "from the URL tail, total=1)")
+
+        # address bar: /report -> the disposition name wins
+        open_url("127.0.0.1:8130/report")
+        if not wait_serial(
+                f"UI DL done name=report-dl.txt "
+                f"bytes={len(report)} total=2", 60, log1):
+            raise RuntimeError("report download marker "
+                               "missing (disposition "
+                               "filename not honoured?)")
+        steps.append("address bar: /report downloaded as "
+                     "report-dl.txt (Content-Disposition "
+                     "filename wins over the URL tail, "
+                     "total=2)")
+
+        # the same file again -> renamed, never overwritten
+        open_url("127.0.0.1:8130/dl.bin")
+        if not wait_serial(f"UI DL done name=dl-1.bin "
+                           f"bytes={len(dl_bin)} total=3",
+                           60, log1):
+            raise RuntimeError("dl-1.bin rename marker "
+                               "missing")
+        steps.append("second /dl.bin landed as dl-1.bin "
+                     "(same-name rename, total=3)")
+
+        # oversize: loud failure, nothing landed
+        open_url("127.0.0.1:8130/dlbig.bin")
+        if not wait_serial("UI DL fail why=toobig", 60,
+                           log1):
+            raise RuntimeError("dlbig.bin toobig refusal "
+                               "missing")
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-toobig.ppm")
+        whole = log_from(0)
+        if "UI ATT save name=dlbig" in whole:
+            raise RuntimeError("oversize download landed "
+                               "a file")
+        if whole.count("UI DL done") != 3:
+            raise RuntimeError("DL done count != 3 after "
+                               "the oversize refusal")
+        steps.append("dlbig.bin refused: UI DL fail "
+                     "why=toobig, still exactly 3 downloads")
+
+        # a plain HTML page still loads as a page
+        off = open_url("127.0.0.1:8130/page2.html")
+        m = _wait_web_load(log1, off, 120)
+        if m.get("status") != 200 or \
+                m.get("title") != "第二页":
+            raise RuntimeError(f"page2 wrong: status="
+                               f"{m.get('status')} title="
+                               f"{m.get('title')!r}")
+        steps.append("page2.html still loads as a page "
+                     "(no download false positive)")
+
+        # the files app shows the downloads
+        qmp.key("esc")
+        time.sleep(0.5)
+        open_home_app(qmp, log1, "files")
+        qmp.tap(540, 240 + 4 * 180 + 75)
+        if not wait_serial("UI FILES open cat=att", 60,
+                           log1):
+            raise RuntimeError("files attachment category "
+                               "did not open")
+        time.sleep(0.4)
+        qmp.screendump(f"/tmp/{tag}-files.ppm")
+        steps.append("files app: the attachment category "
+                     "opens over the three downloads "
+                     "(screenshot; names/bytes proven by "
+                     "the host disk parse below)")
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- boot 2: the index reloads ----------
+        qemu, qmp = start_qemu(log2, net=False, disk=disk)
+        if not wait_serial("UI LOAD atts n=3", 60, log2):
+            raise RuntimeError("boot2: atts index did not "
+                               "reload with n=3")
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("boot2: never READY")
+        steps.append("boot2: UI LOAD atts n=3 after reboot")
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- host-side disk parse ----------
+        data = open(disk, "rb").read()
+        u32 = lambda b, o: struct.unpack_from("<I", b,
+                                               o)[0]
+        u16 = lambda b, o: struct.unpack_from("<H", b,
+                                               o)[0]
+        u64 = lambda b, o: struct.unpack_from("<Q", b,
+                                               o)[0]
+        if data[0:8] != b"APHNST01":
+            raise RuntimeError("disk superblock magic "
+                               "wrong")
+        log_secs = u32(data, 12)
+        used = u64(data, 16)
+        att_sec0 = log_secs + 1
+        if att_sec0 != 90112:
+            raise RuntimeError(f"att_sec0 {att_sec0} != "
+                               "90112")
+        hdr = data[att_sec0 * 512:att_sec0 * 512 + 16]
+        if hdr[0:8] != b"APATT001" or u32(hdr, 8) != 8192:
+            raise RuntimeError("ATT region header wrong")
+        atts_payload = None
+        off = 1
+        end = 1 + used
+        while off < end:
+            rec = data[off * 512:(off + 1) * 512]
+            if rec == b"\x00" * 512:
+                break
+            if u32(rec, 0) != 0x4352564B:
+                off += 1
+                continue
+            tsec = u32(rec, 4)
+            klen, plen, typ = u16(rec, 12), u16(rec, 14), \
+                rec[16]
+            full = data[off * 512:(off + tsec) * 512]
+            key = full[24:24 + klen].decode("ascii")
+            payload = full[24 + klen:24 + klen + plen]
+            if key == "atts":
+                crc = _zlib.crc32(full[0:20]) & 0xFFFFFFFF
+                crc = _zlib.crc32(
+                    full[24:24 + klen + plen],
+                    crc) & 0xFFFFFFFF
+                if crc != u32(rec, 20):
+                    raise RuntimeError("atts record CRC "
+                                       "mismatch")
+                atts_payload = payload if typ == 1 else None
+            off += tsec
+        if atts_payload is None:
+            raise RuntimeError("no live atts record in "
+                               "the KV log")
+        if atts_payload[0] != 3 or \
+                len(atts_payload) != 1 + 3 * 64:
+            raise RuntimeError("atts payload shape wrong")
+        wants = [("dl.bin", dl_bin),
+                 ("report-dl.txt", report),
+                 ("dl-1.bin", dl_bin)]
+        for i, (nm, want) in enumerate(wants):
+            e = atts_payload[1 + i * 64:1 + (i + 1) * 64]
+            name = e[0:48].split(b"\x00")[0].decode(
+                "utf-8")
+            byt, secoff = u32(e, 52), u32(e, 56)
+            if name != nm or byt != len(want):
+                raise RuntimeError(
+                    f"atts entry {i} wrong: {name} "
+                    f"bytes={byt}")
+            stored = data[(att_sec0 + secoff) * 512:
+                          (att_sec0 + secoff) * 512 + byt]
+            if stored != want:
+                raise RuntimeError(
+                    f"region bytes for {nm} differ from "
+                    "the fixture byte for byte")
+        steps.append("host disk parse: APATT001 header "
+                     "ok, the atts KV record replays (CRC "
+                     "ok) to dl.bin + report-dl.txt + "
+                     "dl-1.bin and every file's region "
+                     "bytes equal the fixtures byte for "
+                     "byte")
+        for nm in ("done", "toobig", "files"):
+            ppm_to_png(f"/tmp/{tag}-{nm}.ppm",
+                       os.path.join(RESULTS,
+                                    f"{tag}-{nm}.png"))
+        rc = 0
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        left = subprocess.run(["pgrep", "-x",
+                               "qemu-system-aarch64"],
+                              capture_output=True, text=True)
+        if left.stdout.strip():
+            rc = 1
+            steps.append("FAIL leftover qemu processes "
+                         + left.stdout.strip())
+    print("UI DRIVE DL " + ("PASS" if rc == 0 else "FAIL"))
     for s in steps:
         print(" -", s)
     return rc
@@ -20748,6 +23577,2366 @@ def main_gifanim():
     return rc
 
 
+def main_webp():
+    """WEBP-S1: WebP (VP8 lossy) image decode.
+
+    Boot 1 (net + a fresh 64 MiB disk): the guest's WEBP
+    boot selftest must pass 3/3; the browser opens
+    /webp.html whose single <img> is the known-pattern
+    160x100 WebP (four quadrants + a gray ramp band,
+    Pillow q88). The drive asserts the guest's
+    webp=160x100 decode marker and samples the rendered
+    picture at the quadrant centres against Pillow's
+    decode of the same bytes; the picture is then saved
+    (UI IMG save fmt=webp, 342 B).
+    Boot 2 (same disk): UI LOAD imgs n=1; the gallery
+    shows the saved WebP (fmt=webp) and decodes it from
+    the IMG region through the same webpdec.h
+    (UI GAL decode name=demo.webp 160x100), with a
+    scan-based colour-presence check on the screenshot.
+    Evidence: logs/parallel-webp{,-boot2}-serial.log,
+    results/parallel-webp-page.png / -gallery.png.
+    """
+    import urllib.request
+    tag = "parallel-webp"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "webp-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    RED = (217, 32, 33)
+    GREEN = (31, 200, 32)
+    BLUE = (33, 32, 217)
+    YELLOW = (232, 201, 32)
+
+    def px(ppm, x, y, want, what, tol=18):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if any(abs(got[k] - want[k]) > tol for k in range(3)):
+            raise RuntimeError(f"pixel {what} at ({x},{y}): "
+                               f"got {got}, want {want}")
+        steps.append(f"pixel {what} = {got}")
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        webp_url = "http://127.0.0.1:8130/demo.webp"
+        demo_webp = urllib.request.urlopen(webp_url,
+                                           timeout=15).read()
+        html = urllib.request.urlopen(
+            "http://127.0.0.1:8130/webp.html",
+            timeout=15).read().decode("utf-8")
+        ex = _Extractor("http://127.0.0.1:8130/webp.html",
+                        img_dims={webp_url: (160, 100)}) \
+            .feed(html)
+        pics = [l for l in ex.lines() if l.get("pic")]
+        if len(pics) != 1:
+            raise RuntimeError(f"extractor found {len(pics)} "
+                               "pictures, want 1")
+        steps.append(f"fixture demo.webp {len(demo_webp)} B")
+
+        # ---------- boot 1: render + save ----------
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI STORE fmt", 60, log1):
+            raise RuntimeError("boot1: store did not format")
+        if not wait_serial("UI WEBP selftest pass=3 fail=0",
+                           60, log1):
+            raise RuntimeError("boot1: WEBP selftest failed")
+        steps.append("guest WEBP selftest pass=3 fail=0")
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("boot1: never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        off = _log_size(log1)
+        type_rich(qmp, "127.0.0.1:8130/webp.html")
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"webp page status "
+                               f"{m.get('status')}")
+        if m.get("imgs_n") != 1 or m.get("imgs_ok") != 1:
+            raise RuntimeError(f"webp imgs n={m.get('imgs_n')} "
+                               f"ok={m.get('imgs_ok')}, want 1/1")
+        im = m["imgs"][0] if m.get("imgs") else {}
+        if im.get("url") != webp_url or im.get("fmt") != "webp" \
+                or (im.get("w"), im.get("h")) != (160, 100) \
+                or im.get("bytes") != len(demo_webp) \
+                or im.get("result") != "ok":
+            raise RuntimeError(f"webp img marker wrong: {im}")
+        steps.append("webp=160x100 decode marker ok "
+                     f"({len(demo_webp)} B)")
+        time.sleep(0.5)
+        ppm = "/tmp/parallel-webp-page.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     "parallel-webp-page.png"))
+        dw, dh = pics[0]["pic"]
+        top = pics[0]["top"]
+        px(ppm, 36 + dw // 4, top + dh // 4, RED, "TL red")
+        px(ppm, 36 + 3 * dw // 4, top + dh // 4, GREEN,
+           "TR green")
+        px(ppm, 36 + dw // 4, top + 3 * dh // 4, BLUE,
+           "BL blue")
+        px(ppm, 36 + 3 * dw // 4, top + 3 * dh // 4, YELLOW,
+           "BR yellow")
+        steps.append("browser webp quadrant pixels PASS")
+        # save it into the IMG region
+        qmp.tap(36 + dw // 2, top + dh // 2)
+        if not wait_serial("UI WEB picsel i=0", 30, log1):
+            raise RuntimeError("picsel i=0 missing")
+        time.sleep(0.5)
+        qmp.tap(928, 2309)
+        if not wait_serial(f"UI IMG save name=demo.webp "
+                           f"fmt=webp bytes={len(demo_webp)} "
+                           f"total=1", 30, log1):
+            raise RuntimeError("demo.webp save marker missing")
+        steps.append("demo.webp saved (fmt=webp, total=1)")
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- boot 2: gallery decode ----------
+        qemu, qmp = start_qemu(log2, net=False, disk=disk)
+        if not wait_serial("UI LOAD imgs n=1", 60, log2):
+            raise RuntimeError("boot2: imgs index did not "
+                               "reload with n=1")
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("boot2: never READY")
+        steps.append("boot2: UI LOAD imgs n=1 after reboot")
+        open_home_app(qmp, log2, "gallery")
+        time.sleep(0.6)
+
+        def gal_right():
+            n = log_count("UI GAL show n=", log2) + 1
+            qmp.tap(900, 1000)
+            if not wait_serial_count("UI GAL show n=", n, 30,
+                                     log2):
+                raise RuntimeError("gallery nav marker "
+                                   "missing")
+
+        for _ in range(6):
+            gal_right()
+        if not wait_serial("UI GAL saved name=demo.webp "
+                           "fmt=webp bytes="
+                           f"{len(demo_webp)}", 30, log2):
+            raise RuntimeError("boot2: saved demo.webp not "
+                               "shown in gallery")
+        if not wait_serial("UI GAL decode name=demo.webp "
+                           "160x100", 30, log2):
+            raise RuntimeError("boot2: demo.webp region "
+                               "decode marker missing")
+        steps.append("boot2 gallery: saved demo.webp decoded "
+                     "from the region (fmt=webp, 160x100)")
+        time.sleep(0.6)
+        ppm2 = "/tmp/parallel-webp-gallery.ppm"
+        qmp.screendump(ppm2)
+        ppm_to_png(ppm2, os.path.join(
+            RESULTS, "parallel-webp-gallery.png"))
+
+        def scan(ppm, x0, x1, y0, y1, want, what, tol=26):
+            for yy in range(y0, y1, 6):
+                for xx in range(x0, x1, 6):
+                    got = ppm_pixel(ppm, xx, yy)[:3]
+                    if all(abs(got[k] - want[k]) <= tol
+                           for k in range(3)):
+                        steps.append(f"gallery scan {what} "
+                                     f"found at ({xx},{yy})")
+                        return
+            raise RuntimeError(f"gallery scan: {what} colour "
+                               "not present")
+
+        scan(ppm2, 80, 520, 640, 1000, RED, "TL red")
+        scan(ppm2, 560, 1000, 1000, 1400, YELLOW, "BR yellow")
+        steps.append("boot2 gallery colour presence PASS")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(")", 1)[1] \
+                            .split()[0]
+                    if comm.startswith("qemu-system") and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes {left}")
+    print("UI DRIVE WEBP " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_webp2():
+    """WEBP-S2: VP8L lossless + ALPH alpha compositing.
+
+    Boot 1 (net + a fresh 64 MiB disk): the guest's WEBP
+    and WEBP2 boot selftests must both pass 3/3; the
+    browser opens /webp2.html with two 160x100 images:
+    lossless2.webp (VP8L: the known quadrant pattern
+    (216,32,32)/(32,200,32)/(32,32,216)/(232,200,32)
+    with a gray ramp band across the middle) and
+    alpha2.webp (lossy + ALPH thirds: red opaque /
+    green at alpha 128 / blue fully transparent). The
+    drive asserts both decode markers and samples the
+    rendered pixels: the lossless quadrants exactly
+    (565 quantisation aside), the alpha thirds against
+    the backdrop composite over (13,17,38) - middle
+    (24,111,37), right the backdrop itself. Both
+    pictures are then saved into the IMG region.
+    Boot 2 (same disk): UI LOAD imgs n=2; the gallery
+    decodes both saved WebPs through the same
+    webpdec_decode_bg (UI GAL decode markers), with
+    scan-based colour-presence checks (the lossless red
+    block; the alpha middle composite green).
+    Evidence: logs/parallel-webp2{,-boot2}-serial.log,
+    results/parallel-webp2-page.png / -gallery.png.
+    """
+    import urllib.request
+    tag = "parallel-webp2"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "webp2-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def px(ppm, x, y, want, what, tol=18):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if any(abs(got[k] - want[k]) > tol for k in range(3)):
+            raise RuntimeError(f"pixel {what} at ({x},{y}): "
+                               f"got {got}, want {want}")
+        steps.append(f"pixel {what} = {got}")
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        ll_url = "http://127.0.0.1:8130/lossless2.webp"
+        al_url = "http://127.0.0.1:8130/alpha2.webp"
+        ll_webp = urllib.request.urlopen(ll_url,
+                                         timeout=15).read()
+        al_webp = urllib.request.urlopen(al_url,
+                                         timeout=15).read()
+        html = urllib.request.urlopen(
+            "http://127.0.0.1:8130/webp2.html",
+            timeout=15).read().decode("utf-8")
+        ex = _Extractor("http://127.0.0.1:8130/webp2.html",
+                        img_dims={ll_url: (160, 100),
+                                  al_url: (160, 100)}) \
+            .feed(html)
+        pics = [l for l in ex.lines() if l.get("pic")]
+        if len(pics) != 2:
+            raise RuntimeError(f"extractor found {len(pics)} "
+                               "pictures, want 2")
+        steps.append(f"fixtures lossless2 {len(ll_webp)} B, "
+                     f"alpha2 {len(al_webp)} B")
+
+        # ---------- boot 1: render + save ----------
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI STORE fmt", 60, log1):
+            raise RuntimeError("boot1: store did not format")
+        if not wait_serial("UI WEBP selftest pass=3 fail=0",
+                           60, log1):
+            raise RuntimeError("boot1: WEBP selftest failed")
+        if not wait_serial("UI WEBP2 selftest pass=3 fail=0",
+                           60, log1):
+            raise RuntimeError("boot1: WEBP2 selftest failed")
+        steps.append("guest WEBP + WEBP2 selftests pass=3 "
+                     "fail=0")
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("boot1: never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        off = _log_size(log1)
+        type_rich(qmp, "127.0.0.1:8130/webp2.html")
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"webp2 page status "
+                               f"{m.get('status')}")
+        if m.get("imgs_n") != 2 or m.get("imgs_ok") != 2:
+            raise RuntimeError(f"webp2 imgs n={m.get('imgs_n')} "
+                               f"ok={m.get('imgs_ok')}, want 2/2")
+        want_imgs = [(ll_url, len(ll_webp)),
+                     (al_url, len(al_webp))]
+        for i, (url, nbytes) in enumerate(want_imgs):
+            im = m["imgs"][i] if m.get("imgs") else {}
+            if im.get("url") != url or im.get("fmt") != "webp" \
+                    or (im.get("w"), im.get("h")) != (160, 100) \
+                    or im.get("bytes") != nbytes \
+                    or im.get("result") != "ok":
+                raise RuntimeError(f"webp2 img {i} marker "
+                                   f"wrong: {im}")
+        steps.append("webp2 imgs 2/2 decode markers ok")
+        time.sleep(0.5)
+        ppm = "/tmp/parallel-webp2-page.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     "parallel-webp2-page.png"))
+        dw, dh = pics[0]["pic"]
+        top = pics[0]["top"]
+        px(ppm, 36 + dw // 4, top + dh // 4, (216, 32, 32),
+           "lossless TL red", tol=10)
+        px(ppm, 36 + 3 * dw // 4, top + dh // 4, (32, 200, 32),
+           "lossless TR green", tol=10)
+        px(ppm, 36 + dw // 4, top + 5 * dh // 8, (32, 32, 216),
+           "lossless BL blue", tol=10)
+        px(ppm, 36 + 3 * dw // 4, top + 5 * dh // 8,
+           (232, 200, 32), "lossless BR yellow", tol=10)
+        steps.append("browser lossless2 block pixels PASS")
+        dw, dh = pics[1]["pic"]
+        top = pics[1]["top"]
+        px(ppm, 36 + dw // 6, top + dh // 2, (226, 35, 36),
+           "alpha left opaque red")
+        px(ppm, 36 + dw // 2, top + dh // 2, (24, 111, 37),
+           "alpha middle composite")
+        px(ppm, 36 + 5 * dw // 6, top + dh // 2, (13, 17, 38),
+           "alpha right backdrop", tol=8)
+        steps.append("browser alpha2 composite pixels PASS")
+        # save both into the IMG region
+        for i, (name, nbytes) in enumerate(
+                (("lossless2.webp", len(ll_webp)),
+                 ("alpha2.webp", len(al_webp)))):
+            dw, dh = pics[i]["pic"]
+            top = pics[i]["top"]
+            qmp.tap(36 + dw // 2, top + dh // 2)
+            if not wait_serial(f"UI WEB picsel i={i}", 30,
+                               log1):
+                raise RuntimeError(f"picsel i={i} missing")
+            time.sleep(0.5)
+            qmp.tap(928, 2309)
+            if not wait_serial(f"UI IMG save name={name} "
+                               f"fmt=webp bytes={nbytes} "
+                               f"total={i + 1}", 30, log1):
+                raise RuntimeError(f"{name} save marker "
+                                   "missing")
+            steps.append(f"{name} saved (fmt=webp, "
+                         f"total={i + 1})")
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- boot 2: gallery decode ----------
+        qemu, qmp = start_qemu(log2, net=False, disk=disk)
+        if not wait_serial("UI LOAD imgs n=2", 60, log2):
+            raise RuntimeError("boot2: imgs index did not "
+                               "reload with n=2")
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("boot2: never READY")
+        steps.append("boot2: UI LOAD imgs n=2 after reboot")
+        open_home_app(qmp, log2, "gallery")
+        time.sleep(0.6)
+
+        def ensure_unlocked():
+            # the idle lock can engage mid-browse (it did
+            # on the first run, after the seventh show).
+            # The unlock swipe also fires GESTURE home,
+            # so recovery re-opens the gallery (which
+            # restarts on the first picture; gal_find
+            # re-navigates from there)
+            if log_count("UI LOCK", log2) > \
+                    log_count("UI UNLOCK", log2):
+                qmp.drag(540, 2360, 540, 1650)
+                if not wait_serial_count(
+                        "UI UNLOCK",
+                        log_count("UI UNLOCK", log2) + 1,
+                        30, log2):
+                    raise RuntimeError("unlock swipe failed")
+                # the unlock does not reset the idle
+                # clock: the checker re-locks at its next
+                # tick unless a real tap lands first, so
+                # tap immediately (a harmless middle tap
+                # on the home screen), then re-open the
+                # gallery. GESTURE home lands back on
+                # page 1 (where the gallery lives), so try
+                # its icon directly; fall back to the
+                # full open_home_app page flip if not
+                qmp.tap(540, 1000)
+                time.sleep(0.3)
+                nopen = log_count("UI OPEN app=gallery",
+                                  log2) + 1
+                qmp.tap(*page1_center(2))
+                if not wait_serial_count(
+                        "UI OPEN app=gallery", nopen, 5,
+                        log2):
+                    open_home_app(qmp, log2, "gallery")
+                steps.append("boot2: idle lock recovered "
+                             "(unlock + gallery re-open)")
+                time.sleep(0.6)
+
+        def gal_right():
+            ensure_unlocked()
+            n = log_count("UI GAL show n=", log2) + 1
+            qmp.tap(900, 1000)
+            if not wait_serial_count("UI GAL show n=", n, 30,
+                                     log2):
+                raise RuntimeError("gallery nav marker "
+                                   "missing")
+
+        def gal_find(name, nbytes):
+            for _ in range(8):
+                if wait_serial(f"UI GAL saved name={name} "
+                               f"fmt=webp bytes={nbytes}", 2,
+                               log2):
+                    break
+                gal_right()
+            else:
+                raise RuntimeError(f"boot2: saved {name} not "
+                                   "shown in gallery")
+            if not wait_serial(f"UI GAL decode name={name} "
+                               "160x100", 30, log2):
+                raise RuntimeError(f"boot2: {name} region "
+                                   "decode marker missing")
+            steps.append(f"boot2 gallery: saved {name} "
+                         "decoded from the region (fmt=webp, "
+                         "160x100)")
+
+        def scan(ppm, x0, x1, y0, y1, want, what, tol=26):
+            for yy in range(y0, y1, 6):
+                for xx in range(x0, x1, 6):
+                    got = ppm_pixel(ppm, xx, yy)[:3]
+                    if all(abs(got[k] - want[k]) <= tol
+                           for k in range(3)):
+                        steps.append(f"gallery scan {what} "
+                                     f"found at ({xx},{yy})")
+                        return
+            raise RuntimeError(f"gallery scan: {what} colour "
+                               "not present")
+
+        gal_find("lossless2.webp", len(ll_webp))
+        time.sleep(0.6)
+        ppm2 = "/tmp/parallel-webp2-gallery.ppm"
+        qmp.screendump(ppm2)
+        ppm_to_png(ppm2, os.path.join(
+            RESULTS, "parallel-webp2-gallery.png"))
+        scan(ppm2, 80, 1000, 500, 1600, (216, 32, 32),
+             "lossless TL red")
+        gal_find("alpha2.webp", len(al_webp))
+        time.sleep(0.6)
+        qmp.screendump(ppm2)
+        scan(ppm2, 80, 1000, 500, 1600, (24, 111, 37),
+             "alpha composite green")
+        steps.append("boot2 gallery colour presence PASS")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(")", 1)[1] \
+                            .split()[0]
+                    if comm.startswith("qemu-system") and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes {left}")
+    print("UI DRIVE WEBP2 " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_gifgal():
+    """GIF-S2: the gallery plays saved multi-frame GIFs.
+
+    Two boots on one fresh 64 MiB disk:
+    - boot 1 (net): the browser opens /gifgal.html
+      (anim.gif 120x80 4 frames / oneframe.gif single
+      frame / biganim.gif 800x600 3 frames) and saves
+      all three into the IMG region.
+    - boot 2: UI LOAD imgs n=3; the gallery's saved
+      tail is walked. anim.gif must animate in the
+      gallery (anim marker frames=4 loop=0; screenshots
+      at the frame=1 and frame=3 markers pixel-checked
+      against the GIFANIM-S1 frame table - centre colour
+      plus the digit discriminators); a centre tap
+      pauses (marker + two screenshots 2.6 s apart
+      identical, no advance markers between), a second
+      tap resumes. oneframe.gif shows statically (blue,
+      no anim markers). biganim.gif exceeds the gallery
+      frame budget (3 x 800x600 > 1024x1024 px): capped
+      marker, static red first frame, no advances.
+    Evidence: logs/parallel-gifgal{,-boot2}-serial.log,
+    results/parallel-gifgal-{f1,f3,pause,big}.png.
+    """
+    import urllib.request
+    tag = "parallel-gifgal"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "gifgal-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    RED = (255, 59, 48)
+    GREEN = (52, 199, 89)
+    BLUE = (10, 132, 255)
+    YELLOW = (255, 204, 0)
+    WHITE = (255, 255, 255)
+
+    def log_from(off, path):
+        try:
+            with open(path, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout, path):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if needle in log_from(off, path):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def px(ppm, x, y, want, what, tol=14):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if any(abs(got[k] - want[k]) > tol for k in range(3)):
+            raise RuntimeError(f"pixel {what} at ({x},{y}): "
+                               f"got {got}, want {want}")
+        steps.append(f"pixel {what} = {got}")
+        return got
+
+    def shot(name):
+        time.sleep(0.35)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        base = "http://127.0.0.1:8130/gifgal.html"
+        html = urllib.request.urlopen(base, timeout=15) \
+            .read().decode("utf-8")
+        fixtures = []
+        for nm in ("anim.gif", "oneframe.gif", "biganim.gif"):
+            body = urllib.request.urlopen(
+                f"http://127.0.0.1:8130/{nm}",
+                timeout=15).read()
+            fixtures.append((nm, body))
+        if not (len(fixtures[2][1]) <= 131072):
+            raise RuntimeError("biganim.gif over the save "
+                               "cap on the host side")
+        ex = _Extractor(
+            base,
+            img_dims={
+                "http://127.0.0.1:8130/anim.gif": (120, 80),
+                "http://127.0.0.1:8130/oneframe.gif":
+                    (120, 80),
+                "http://127.0.0.1:8130/biganim.gif":
+                    (800, 600)}) \
+            .feed(html)
+        pics = [l for l in ex.lines() if l.get("pic")]
+        if len(pics) != 3:
+            raise RuntimeError(f"extractor found "
+                               f"{len(pics)} pictures, want 3")
+        steps.append("fixtures: " + ", ".join(
+            f"{nm} {len(b)} B" for nm, b in fixtures))
+
+        # ---------- boot 1: save all three ----------
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI STORE fmt", 60, log1):
+            raise RuntimeError("boot1: store did not format")
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("boot1: never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        off = _log_size(log1)
+        type_rich(qmp, "127.0.0.1:8130/gifgal.html")
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"gifgal page status "
+                               f"{m.get('status')}")
+        if m.get("imgs_n") != 3 or m.get("imgs_ok") != 3:
+            raise RuntimeError(f"gifgal imgs n="
+                               f"{m.get('imgs_n')} ok="
+                               f"{m.get('imgs_ok')}, want 3/3")
+        want = [("anim.gif", (120, 80)),
+                ("oneframe.gif", (120, 80)),
+                ("biganim.gif", (800, 600))]
+        for i, (nm, dims) in enumerate(want):
+            im = m["imgs"][i] if i < len(m["imgs"]) else {}
+            if im.get("fmt") != "gif" \
+                    or (im.get("w"), im.get("h")) != dims \
+                    or im.get("bytes") != len(fixtures[i][1]) \
+                    or im.get("result") != "ok":
+                raise RuntimeError(f"gifgal img {i} marker "
+                                   f"wrong: {im}")
+        steps.append("gifgal page: all three GIFs decoded "
+                     "in the guest")
+
+        def pic_tap(i):
+            dw, dh = pics[i]["pic"]
+            return (36 + dw // 2, pics[i]["top"] + dh // 2)
+
+        for i, (nm, body) in enumerate(fixtures):
+            qmp.tap(*pic_tap(i))
+            if not wait_serial(f"UI WEB picsel i={i}", 30,
+                               log1):
+                raise RuntimeError(f"picsel i={i} missing")
+            time.sleep(0.4)
+            qmp.tap(928, 2309)
+            if not wait_serial(
+                    f"UI IMG save name={nm} fmt=gif bytes="
+                    f"{len(body)} total={i + 1}", 30, log1):
+                raise RuntimeError(f"{nm} save marker "
+                                   "missing")
+            steps.append(f"{nm} saved (total={i + 1})")
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- boot 2: gallery playback ----------
+        qemu, qmp = start_qemu(log2, net=False, disk=disk)
+        if not wait_serial("UI LOAD imgs n=3", 60, log2):
+            raise RuntimeError("boot2: imgs index did not "
+                               "reload with n=3")
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("boot2: never READY")
+        open_home_app(qmp, log2, "gallery")
+        time.sleep(0.6)
+
+        def gal_right():
+            n = log_count("UI GAL show n=", log2) + 1
+            qmp.tap(900, 1000)
+            if not wait_serial_count("UI GAL show n=", n,
+                                     30, log2):
+                raise RuntimeError("gallery nav marker "
+                                   "missing")
+
+        for _ in range(6):
+            gal_right()
+        if not wait_serial("UI GAL saved name=anim.gif "
+                           "fmt=gif", 30, log2):
+            raise RuntimeError("boot2: saved anim.gif not "
+                               "shown in gallery")
+        if not wait_serial("UI GAL anim name=anim.gif "
+                           "frames=4 loop=0", 30, log2):
+            raise RuntimeError("boot2: gallery anim "
+                               "marker missing")
+        steps.append("gallery: anim.gif animating "
+                     "(frames=4 loop=0)")
+        # fitted: dw=1080 dh=720 y0=660; digit samples at
+        # image (10,10)/(10,14) -> screen (90,750)/(90,786)
+        off = _log_size(log2)
+        if not wait_marker(off, "UI GAL anim frame=1", 30,
+                           log2):
+            raise RuntimeError("no gallery frame=1 marker")
+        ppm = shot("parallel-gifgal-f1")
+        px(ppm, 540, 1020, GREEN, "gal f1 centre")
+        px(ppm, 90, 750, WHITE, "gal f1 d00")
+        px(ppm, 90, 786, GREEN, "gal f1 d10")
+        steps.append("gallery frame 1 pixels PASS")
+        off = _log_size(log2)
+        if not wait_marker(off, "UI GAL anim frame=3", 30,
+                           log2):
+            raise RuntimeError("no gallery frame=3 marker")
+        ppm = shot("parallel-gifgal-f3")
+        px(ppm, 540, 1020, YELLOW, "gal f3 centre")
+        px(ppm, 90, 750, WHITE, "gal f3 d00")
+        px(ppm, 90, 786, WHITE, "gal f3 d10")
+        steps.append("gallery frame 3 pixels PASS (frame "
+                     "numbers differ across the two "
+                     "moments, digits 2 vs 4)")
+
+        # pause: centre tap freezes the frame
+        off = _log_size(log2)
+        qmp.tap(540, 1020)
+        if not wait_marker(off, "UI GAL anim pause=1", 30,
+                           log2):
+            raise RuntimeError("pause marker missing")
+        ppm_a = shot("parallel-gifgal-pause")
+        frozen = [ppm_pixel(ppm_a, x, y)[:3]
+                  for x, y in ((540, 1020), (90, 750),
+                               (90, 786))]
+        off = _log_size(log2)
+        time.sleep(2.6)
+        ppm_b = f"/tmp/{tag}-pause2.ppm"
+        qmp.screendump(ppm_b)
+        for (x, y), wantc in zip(((540, 1020), (90, 750),
+                                  (90, 786)), frozen):
+            got = ppm_pixel(ppm_b, x, y)[:3]
+            if got != wantc:
+                raise RuntimeError(
+                    f"paused frame moved at ({x},{y}): "
+                    f"{got} vs frozen {wantc}")
+        if "UI GAL anim frame=" in log_from(off, log2):
+            raise RuntimeError("frame advanced while "
+                               "paused")
+        steps.append("pause: frame frozen for 2.6 s, no "
+                     "advance markers, pixels identical")
+        # resume: centre tap again, frames advance again
+        off = _log_size(log2)
+        qmp.tap(540, 1020)
+        if not wait_marker(off, "UI GAL anim pause=0", 30,
+                           log2):
+            raise RuntimeError("resume marker missing")
+        if not wait_marker(off, "UI GAL anim frame=", 8,
+                           log2):
+            raise RuntimeError("no frame advance after "
+                               "resume")
+        steps.append("resume: pause=0 and frames advance "
+                     "again")
+
+        # oneframe.gif: static, no animation at all
+        gal_right()
+        if not wait_serial("UI GAL saved "
+                           "name=oneframe.gif fmt=gif", 30,
+                           log2):
+            raise RuntimeError("oneframe.gif not shown")
+        off = _log_size(log2)
+        time.sleep(2.6)
+        seg = log_from(off, log2)
+        if "UI GAL anim" in seg:
+            raise RuntimeError("oneframe.gif produced "
+                               "anim markers")
+        ppm = shot("parallel-gifgal-one")
+        px(ppm, 540, 1020, BLUE, "oneframe centre")
+        steps.append("oneframe.gif: static blue, zero "
+                     "anim markers in 2.6 s")
+
+        # biganim.gif: over the frame budget -> capped,
+        # static first frame (red), no advances
+        gal_right()
+        if not wait_serial("UI GAL saved "
+                           "name=biganim.gif fmt=gif", 30,
+                           log2):
+            raise RuntimeError("biganim.gif not shown")
+        if not wait_serial("UI GAL anim name=biganim.gif "
+                           "capped=1 frames=3", 30, log2):
+            raise RuntimeError("biganim capped marker "
+                               "missing")
+        steps.append("biganim.gif: capped=1 frames=3 "
+                     "marker (over the frame budget)")
+        off = _log_size(log2)
+        time.sleep(2.6)
+        seg = log_from(off, log2)
+        if "UI GAL anim frame=" in seg:
+            raise RuntimeError("capped GIF advanced "
+                               "frames")
+        ppm = shot("parallel-gifgal-big")
+        # fitted: dw=1080 dh=810 y0=615, centre (540,1020)
+        px(ppm, 540, 1020, RED, "biganim centre (frame "
+                                "0 red, static)")
+        steps.append("biganim.gif: static red first "
+                     "frame, no advances in 2.6 s")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    print("UI DRIVE GIFGAL " + ("PASS" if rc == 0 else
+                                "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+
+def main_storage():
+    """STORAGE-S1: Web Storage (local/session).
+
+    Two boots on one fresh 64 MiB disk; the test site
+    runs on two ports so 127.0.0.1:8130 and
+    127.0.0.1:8131 are two origins serving the same
+    /storage.html fixture (phase via ?p=):
+    - boot 1 p=1 (8130): the API battery - typeof/
+      instanceof/identity, illegal constructor, clear,
+      set/get/length/key order + out-of-range, update
+      keeps position, ToString conversion, remove,
+      missing-key null, named properties + Object.keys
+      + delete, built-in name shadowing, WebIDL argc,
+      session separation, quota (4000 B value fits,
+      the next write and a 5000 B value throw
+      QuotaExceededError code 22 and change nothing),
+      session clear. Serial must show the webstore KV
+      write-through and two quota markers.
+    - p=x (8131): cross-origin isolation both stores,
+      writes gamma under the second origin.
+    - p=3 (8130): alpha/beta intact, gamma invisible,
+      session skey kept across navigation.
+    - new tab p=4: local visible, session empty
+      (fresh tab identity), writes tkey; switching
+      back reloads p=3 with skey kept and tkey absent
+      (per-tab session); closing tab 1 drops its
+      session entries (sessdrop marker).
+    - boot 2 (same disk): UI LOAD webstore n=3
+      origins=2; p=2 alpha/beta persisted in order,
+      session gone; p=y (8131) gamma persisted.
+    Evidence: logs/parallel-storage{,-boot2}-serial.log,
+    results/parallel-storage-{page,boot2}.png.
+    """
+    tag = "parallel-storage"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    sitelog2 = os.path.join(ROOT, "logs", f"{tag}-site2.log")
+    for p in (proxylog, sitelog, sitelog2):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "storage-disk.img")
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+    cur_log = [log1]
+
+    def log_from(off, path):
+        try:
+            with open(path, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off, cur_log[0]):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(cur_log[0])
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(cur_log[0], off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != "Storage Page":
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def phase(typed, ph, want_ok):
+        off = nav(typed)
+        if not wait_marker(off, f"UI JS log ST{ph} DONE"):
+            raise RuntimeError(f"phase {ph}: DONE missing")
+        chunk = log_from(off, cur_log[0])
+        # console lines only: the page text dump repeats
+        # them as "JS> ST.." lines
+        fails = [ln for ln in chunk.splitlines()
+                 if ln.startswith(f"UI JS log ST{ph} ")
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"phase {ph} failures: "
+                               f"{fails}")
+        oks = sum(1 for ln in chunk.splitlines()
+                  if ln.startswith(f"UI JS log ST{ph} ")
+                  and ln.endswith("=ok"))
+        if oks != want_ok:
+            raise RuntimeError(f"phase {ph}: {oks} ok "
+                               f"lines, want {want_ok}")
+        steps.append(f"phase {ph}: {oks} checks ok")
+        return off
+
+    def chip_w(n):
+        return min(232, (648 - (n - 1) * 6) // n)
+
+    def chip_tap(n, i):
+        cw = chip_w(n)
+        return (342 + i * (cw + 6) + cw // 2, 140)
+
+    def chip_close(n, i):
+        cw = chip_w(n)
+        return (342 + i * (cw + 6) + cw - 22, 140)
+
+    def plus_tap(n):
+        cw = chip_w(n)
+        return (342 + n * (cw + 6) + 30, 140)
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site2 = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog2, "8131"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site, site2]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site"),
+                           (8131, "test site 2")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + sites :8130/:8131 up")
+
+        # ---------- boot 1 ----------
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI STORE fmt", 60, log1):
+            raise RuntimeError("boot1: store did not format")
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("boot1: never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+        phase("127.0.0.1:8130/storage.html?p=1", "1", 25)
+        if log_count("UI SAVE key=webstore", log1) < 1:
+            raise RuntimeError("no webstore write-through")
+        steps.append("webstore KV write-through on serial")
+        if log_count("UI STORE web quota kind=local "
+                     "origin=http://127.0.0.1:8130",
+                     log1) != 2:
+            raise RuntimeError("quota markers != 2")
+        steps.append("two quota markers with origin")
+        shot("parallel-storage-page")
+
+        phase("127.0.0.1:8131/storage.html?p=x", "x", 3)
+        phase("127.0.0.1:8130/storage.html?p=3", "3", 2)
+
+        # new tab: fresh session identity
+        off = _log_size(log1)
+        qmp.tap(*plus_tap(1))
+        if not wait_marker(off, "UI TAB open idx=1"):
+            raise RuntimeError("new tab: no open marker")
+        if not wait_marker(off, "UI TAB n=2 cur=1"):
+            raise RuntimeError("new tab: no n=2 marker")
+        steps.append("second tab opened")
+        phase("127.0.0.1:8130/storage.html?p=4", "4", 3)
+
+        # switch back: tab 1 reloads p=3, session kept
+        off = _log_size(log1)
+        qmp.tap(*chip_tap(2, 0))
+        if not wait_marker(off, "UI TAB switch to=0"):
+            raise RuntimeError("switch back: no marker")
+        if not wait_marker(off, "UI JS log ST3 DONE"):
+            raise RuntimeError("switch back: p=3 not "
+                               "reloaded")
+        chunk = log_from(off, log1)
+        if "ST3 sesskept=ok" not in chunk or \
+                "=FAIL" in chunk:
+            raise RuntimeError("switch back: session not "
+                               "kept per tab")
+        steps.append("switch back: p=3 reloaded, skey "
+                     "kept, tkey absent")
+
+        # close tab 1: the close zone lives on the
+        # current chip only (TAB-S1), so switch to it
+        # first (its p=4 reload re-runs; only DONE is
+        # awaited), then close it current - its session
+        # entries must drop and tab 0 takes over
+        off = _log_size(log1)
+        qmp.tap(*chip_tap(2, 1))
+        if not wait_marker(off, "UI TAB switch to=1"):
+            raise RuntimeError("switch to tab1: no marker")
+        if not wait_marker(off, "UI JS log ST4 DONE"):
+            raise RuntimeError("switch to tab1: p=4 not "
+                               "reloaded")
+        off = _log_size(log1)
+        qmp.tap(*chip_close(2, 1))
+        if not wait_marker(off, "UI TAB close idx=1"):
+            raise RuntimeError("close tab: no marker")
+        if not wait_marker(off, "UI STORE web sessdrop "
+                                "n=1"):
+            raise RuntimeError("close tab: no sessdrop")
+        if not wait_marker(off, "UI TAB n=1 cur=0"):
+            raise RuntimeError("close tab: no n=1 marker")
+        if not wait_marker(off, "UI JS log ST3 DONE"):
+            raise RuntimeError("close tab: tab0 p=3 not "
+                               "reloaded")
+        chunk = log_from(off, log1)
+        if "ST3 sesskept=ok" not in chunk:
+            raise RuntimeError("close tab: tab0 session "
+                               "lost")
+        steps.append("closing tab 1 dropped its session "
+                     "entries; tab 0 session intact")
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- boot 2: persistence ----------
+        cur_log[0] = log2
+        qemu, qmp = start_qemu(log2, net=True, disk=disk)
+        if not wait_serial("UI LOAD webstore n=3 origins=2",
+                           60, log2):
+            raise RuntimeError("boot2: webstore reload "
+                               "marker missing/wrong")
+        steps.append("boot2: UI LOAD webstore n=3 "
+                     "origins=2")
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("boot2: never READY")
+        open_home_app(qmp, log2, "browser")
+        time.sleep(0.6)
+        phase("127.0.0.1:8130/storage.html?p=2", "2", 2)
+        phase("127.0.0.1:8131/storage.html?p=y", "y", 2)
+        shot("parallel-storage-boot2")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    print("UI DRIVE STORAGE " + ("PASS" if rc == 0 else
+                                 "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_canvas():
+    """CANVAS-S1: Canvas 2D basics.
+
+    One boot, the /canvas.html fixture: API self-checks
+    on the console (16 CV ..=ok lines), then the
+    combination picture is pixel-asserted. Coordinates
+    are canvas-space; the driver finds the canvas origin
+    from the magenta corner block (0,0,24,24) in the
+    screenshot and samples shape centres (never edges,
+    so antialiasing cannot flake a leg). Colour
+    tolerance: +-3 per channel for opaque paint (the
+    surface is RGBA8888 composited over the page; the
+    screenshot is the framebuffer verbatim), +-5 for
+    the alpha legs (rounding in the source-over math).
+    Legs: colour name / hex / rgb() / rgba() over white,
+    globalAlpha, strokeRect edge+interior, clearRect
+    hole showing the page background, arc fill, path
+    triangle fill, line stroke, translate+scale,
+    restore, rotate, fillText ink, strokeText ink,
+    drawImage 5-arg (demo.png quadrants), 9-arg crop,
+    3-arg canvas-to-canvas, script-created canvas,
+    resize-reset canvas. Then: a DOM mutation relayout
+    keeps the surface, and a scroll drag moves the
+    picture with the page, content intact.
+    Evidence: logs/parallel-canvas-serial.log,
+    results/parallel-canvas-{page,scroll}.png.
+    """
+    tag = "parallel-canvas"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def load(ppm):
+        from PIL import Image
+        return Image.open(ppm).convert("RGB")
+
+    def find_origin(img):
+        # the magenta corner block: topmost-leftmost
+        # cluster of (255,0,255) below the browser header
+        w, h = img.size
+        px = img.load()
+        best = None
+        for y in range(368, h):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r > 240 and g < 16 and b > 240:
+                    if best is None or y < best[1]:
+                        best = (x, y)
+                    break
+            if best is not None and y > best[1] + 30:
+                break
+        if best is None:
+            raise RuntimeError("magenta origin block "
+                               "not found")
+        # refine: leftmost magenta on the top row band
+        ox = best[0]
+        for y in range(best[1], best[1] + 24):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r > 240 and g < 16 and b > 240:
+                    ox = min(ox, x)
+                    break
+        return ox, best[1]
+
+    def sample(img, ox, oy, cx, cy, want, what, tol=3):
+        got = img.getpixel((ox + cx, oy + cy))
+        if any(abs(got[i] - want[i]) > tol for i in range(3)):
+            raise RuntimeError(
+                f"pixel {what} at canvas ({cx},{cy}) "
+                f"screen ({ox + cx},{oy + cy}): got {got} "
+                f"want {want} tol {tol}")
+        steps.append(f"pixel {what} = {got}")
+
+    def ink(img, ox, oy, x0, y0, x1, y1, pred, want_min,
+            what):
+        px = img.load()
+        n = 0
+        for y in range(oy + y0, oy + y1):
+            for x in range(ox + x0, ox + x1):
+                if pred(px[x, y]):
+                    n += 1
+        if n < want_min:
+            raise RuntimeError(f"{what}: {n} ink pixels, "
+                               f"want >= {want_min}")
+        steps.append(f"{what}: {n} ink pixels")
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "127.0.0.1:8130/canvas.html")
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != "Canvas Page":
+            raise RuntimeError(f"title {m.get('title')!r}")
+        if not wait_marker(off, "UI JS log CV DONE"):
+            raise RuntimeError("CV DONE missing")
+        if not wait_marker(off, "UI JS log CV DONE2"):
+            raise RuntimeError("CV DONE2 (drawImage poll) "
+                               "missing")
+        if not wait_marker(off, "UI JS log CV RELAYOUT"):
+            raise RuntimeError("CV RELAYOUT missing")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if ln.startswith("UI JS log CV ")
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"fixture failures: {fails}")
+        oks = sum(1 for ln in chunk.splitlines()
+                  if ln.startswith("UI JS log CV ")
+                  and ln.endswith("=ok"))
+        if oks != 16:
+            raise RuntimeError(f"{oks} CV ok lines, want 16")
+        steps.append("16 fixture API checks ok")
+        if "UI CANVAS node=" not in chunk:
+            raise RuntimeError("no UI CANVAS surface marker")
+        steps.append("UI CANVAS surface markers on serial")
+        if "FALLBACKXYZ" in chunk:
+            raise RuntimeError("fallback content leaked "
+                               "into the page dump")
+        steps.append("fallback content not rendered")
+
+        ppm = shot("parallel-canvas-page")
+        img = load(ppm)
+        ox, oy = find_origin(img)
+        steps.append(f"canvas origin at screen ({ox},{oy})")
+        page_bg = img.getpixel((10, oy + 200))
+        sample(img, ox, oy, 12, 12, (255, 0, 255),
+               "origin magenta")
+        sample(img, ox, oy, 100, 80, (255, 0, 0),
+               "fillRect colour name red")
+        sample(img, ox, oy, 260, 80, (0, 200, 83),
+               "fillRect hex #00c853")
+        sample(img, ox, oy, 420, 80, (30, 100, 220),
+               "fillRect rgb()")
+        sample(img, ox, oy, 580, 80, (255, 191, 127),
+               "rgba() 0.5 over white", tol=5)
+        sample(img, ox, oy, 740, 80, (127, 127, 255),
+               "globalAlpha 0.5 blue over white", tol=5)
+        sample(img, ox, oy, 45, 200, (18, 52, 86),
+               "strokeRect edge")
+        sample(img, ox, oy, 100, 200, (255, 255, 255),
+               "strokeRect interior untouched")
+        sample(img, ox, oy, 220, 200, (128, 0, 128),
+               "purple beside clear hole")
+        sample(img, ox, oy, 260, 200, page_bg,
+               "clearRect hole = page background", tol=5)
+        sample(img, ox, oy, 420, 200, (0, 128, 128),
+               "arc fill centre teal")
+        sample(img, ox, oy, 420, 140, (255, 255, 255),
+               "outside arc untouched")
+        sample(img, ox, oy, 580, 210, (255, 165, 0),
+               "path triangle fill orange")
+        sample(img, ox, oy, 740, 200, (220, 20, 60),
+               "line stroke midpoint crimson")
+        sample(img, ox, oy, 100, 340, (50, 205, 50),
+               "translate+scale fillRect limegreen")
+        sample(img, ox, oy, 210, 310, (0, 0, 128),
+               "restore: untransformed navy")
+        sample(img, ox, oy, 300, 340, (255, 215, 0),
+               "rotate fillRect centre gold")
+        sample(img, ox, oy, 345, 295, (255, 255, 255),
+               "rotate: corner outside diamond")
+        ink(img, ox, oy, 40, 415, 560, 478,
+            lambda p: p[0] < 60 and p[1] < 60 and p[2] < 60,
+            200, "fillText ink")
+        ink(img, ox, oy, 40, 505, 420, 568,
+            lambda p: p[2] > 150 and p[0] < 90 and p[1] < 90,
+            50, "strokeText ink")
+        sample(img, ox, oy, 100, 630, (255, 0, 0),
+               "drawImage 5-arg red quadrant")
+        sample(img, ox, oy, 220, 630, (0, 200, 0),
+               "drawImage 5-arg green quadrant")
+        sample(img, ox, oy, 100, 690, (0, 0, 255),
+               "drawImage 5-arg blue quadrant")
+        sample(img, ox, oy, 220, 690, (255, 215, 0),
+               "drawImage 5-arg yellow quadrant")
+        sample(img, ox, oy, 420, 630, (255, 0, 0),
+               "drawImage 9-arg crop red")
+        sample(img, ox, oy, 550, 630, (255, 20, 147),
+               "drawImage 3-arg canvas-to-canvas")
+        # script-created + resize canvases below the main
+        # one: scan for their solid colours
+        px = img.load()
+        w, h = img.size
+        found = {}
+        for y in range(oy + 1000, h):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r < 16 and abs(g - 191) < 16 and b > 240:
+                    found.setdefault("created", (x, y))
+                if r < 16 and g > 240 and b < 16:
+                    found.setdefault("resized", (x, y))
+        if "created" not in found:
+            raise RuntimeError("script-created canvas "
+                               "(#00bfff) not on screen")
+        steps.append(f"script-created canvas at "
+                     f"{found['created']}")
+        if "resized" not in found:
+            raise RuntimeError("resize-reset canvas "
+                               "(#00ff00) not on screen")
+        steps.append(f"resize-reset canvas at "
+                     f"{found['resized']}")
+
+        # scroll: the picture moves with the page and the
+        # surface content is intact after the repaint
+        qmp.drag(540, 1800, 540, 1680)
+        time.sleep(0.8)
+        ppm2 = shot("parallel-canvas-scroll")
+        img2 = load(ppm2)
+        ox2, oy2 = find_origin(img2)
+        dy = oy - oy2
+        if ox2 != ox or not (40 <= dy <= 260):
+            raise RuntimeError(
+                f"scroll: origin ({ox},{oy}) -> "
+                f"({ox2},{oy2}), want same x, dy 40..260")
+        steps.append(f"scroll moved canvas up {dy}px")
+        sample(img2, ox2, oy2, 100, 80, (255, 0, 0),
+               "after scroll: red rect intact")
+        sample(img2, ox2, oy2, 420, 200, (0, 128, 128),
+               "after scroll: arc intact")
+        sample(img2, ox2, oy2, 100, 630, (255, 0, 0),
+               "after scroll: drawImage intact")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    print("UI DRIVE CANVAS " + ("PASS" if rc == 0 else
+                                "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_canvas2():
+    """CANVAS-S2: gradients / patterns / clip / pixels.
+
+    One boot, the /canvas2.html fixture: 24 CV2 API
+    self-checks on the console (gradient/pattern types
+    and errors, ImageData family, get/putImageData
+    incl. dirty rect + clip/transform immunity, clip
+    state, toDataURL PNG header, Blob, toBlob, upload),
+    then the combination picture is pixel-asserted from
+    the magenta origin block, and the guest's uploaded
+    toDataURL output is decoded host-side with PIL and
+    sampled (the PNG round-trip leg). Gradient samples
+    sit at computed t positions; the premultiplied leg
+    (transparent red -> opaque blue over white) reads
+    (127,127,255) at the midpoint, where straight-alpha
+    interpolation would read purple. Tolerance +-4
+    opaque, +-6 alpha legs.
+    Evidence: logs/parallel-canvas2-serial.log,
+    results/parallel-canvas2-page.png,
+    logs/canvas2-upload.b64.
+    """
+    tag = "parallel-canvas2"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    upload = os.path.join(ROOT, "logs", "canvas2-upload.b64")
+    for p in (proxylog, sitelog, upload):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def load(ppm):
+        from PIL import Image
+        return Image.open(ppm).convert("RGB")
+
+    def find_origin(img):
+        w, h = img.size
+        px = img.load()
+        best = None
+        for y in range(368, h):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r > 240 and g < 16 and b > 240:
+                    if best is None or y < best[1]:
+                        best = (x, y)
+                    break
+            if best is not None and y > best[1] + 30:
+                break
+        if best is None:
+            raise RuntimeError("magenta origin block "
+                               "not found")
+        ox = best[0]
+        for y in range(best[1], best[1] + 24):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r > 240 and g < 16 and b > 240:
+                    ox = min(ox, x)
+                    break
+        return ox, best[1]
+
+    def sample(img, ox, oy, cx, cy, want, what, tol=4):
+        got = img.getpixel((ox + cx, oy + cy))
+        if any(abs(got[i] - want[i]) > tol for i in range(3)):
+            raise RuntimeError(
+                f"pixel {what} at canvas ({cx},{cy}) "
+                f"screen ({ox + cx},{oy + cy}): got {got} "
+                f"want {want} tol {tol}")
+        steps.append(f"pixel {what} = {got}")
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "127.0.0.1:8130/canvas2.html")
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != "Canvas2 Page":
+            raise RuntimeError(f"title {m.get('title')!r}")
+        if not wait_marker(off, "UI JS log CV2 DONE"):
+            raise RuntimeError("CV2 DONE missing")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if ln.startswith("UI JS log CV2 ")
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"fixture failures: {fails}")
+        oks = sum(1 for ln in chunk.splitlines()
+                  if ln.startswith("UI JS log CV2 ")
+                  and ln.endswith("=ok"))
+        if oks != 24:
+            raise RuntimeError(f"{oks} CV2 ok lines, want 24")
+        steps.append("24 fixture API checks ok")
+
+        ppm = shot("parallel-canvas2-page")
+        img = load(ppm)
+        ox, oy = find_origin(img)
+        steps.append(f"canvas origin at screen ({ox},{oy})")
+        sample(img, ox, oy, 12, 12, (255, 0, 255),
+               "origin magenta", tol=3)
+        # linear gradient red->blue, t by position
+        sample(img, ox, oy, 60, 80, (242, 0, 13),
+               "linear t~0.05")
+        sample(img, ox, oy, 240, 80, (127, 0, 128),
+               "linear midpoint")
+        sample(img, ox, oy, 420, 80, (12, 0, 243),
+               "linear t~0.95")
+        # premultiplied interpolation over white
+        sample(img, ox, oy, 680, 80, (127, 127, 255),
+               "premult midpoint (not purple)", tol=6)
+        sample(img, ox, oy, 500, 80, (242, 242, 255),
+               "premult t~0.05", tol=6)
+        # radial gradient
+        sample(img, ox, oy, 140, 260, (254, 0, 1),
+               "radial centre")
+        sample(img, ox, oy, 190, 260, (126, 0, 129),
+               "radial half radius")
+        sample(img, ox, oy, 45, 165, (0, 0, 255),
+               "radial beyond r1 clamps blue", tol=3)
+        # gradient stroke
+        sample(img, ox, oy, 400, 180, (128, 128, 128),
+               "stroke gradient midpoint")
+        sample(img, ox, oy, 310, 180, (13, 13, 13),
+               "stroke gradient t~0.05")
+        sample(img, ox, oy, 400, 240, (255, 255, 255),
+               "stroke interior untouched", tol=3)
+        # pattern repeat, canvas source
+        sample(img, ox, oy, 570, 170, (255, 0, 0),
+               "pattern tile red", tol=3)
+        sample(img, ox, oy, 590, 170, (0, 200, 0),
+               "pattern tile green", tol=3)
+        sample(img, ox, oy, 570, 190, (0, 0, 255),
+               "pattern tile blue", tol=3)
+        sample(img, ox, oy, 590, 190, (255, 215, 0),
+               "pattern tile yellow", tol=3)
+        sample(img, ox, oy, 770, 330, (255, 0, 0),
+               "pattern far tile red", tol=3)
+        # pattern repeat-x / no-repeat
+        sample(img, ox, oy, 50, 410, (255, 0, 0),
+               "repeat-x tile red", tol=3)
+        sample(img, ox, oy, 430, 410, (0, 200, 0),
+               "repeat-x far tile green", tol=3)
+        sample(img, ox, oy, 50, 470, (255, 255, 255),
+               "repeat-x below tile empty", tol=3)
+        sample(img, ox, oy, 490, 410, (255, 0, 0),
+               "no-repeat tile red", tol=3)
+        sample(img, ox, oy, 550, 410, (255, 255, 255),
+               "no-repeat right empty", tol=3)
+        sample(img, ox, oy, 490, 470, (255, 255, 255),
+               "no-repeat below empty", tol=3)
+        # pattern from <img>
+        sample(img, ox, oy, 100, 600, (255, 0, 0),
+               "img pattern red quadrant", tol=3)
+        sample(img, ox, oy, 420, 600, (0, 200, 0),
+               "img pattern green quadrant", tol=3)
+        sample(img, ox, oy, 100, 650, (0, 0, 255),
+               "img pattern blue quadrant", tol=3)
+        sample(img, ox, oy, 420, 650, (255, 215, 0),
+               "img pattern yellow quadrant", tol=3)
+        # clip circle
+        sample(img, ox, oy, 700, 640, (0, 200, 0),
+               "clip circle inside", tol=3)
+        sample(img, ox, oy, 620, 560, (255, 255, 255),
+               "clip circle corner outside", tol=3)
+        sample(img, ox, oy, 770, 700, (255, 255, 255),
+               "clip circle edge outside", tol=3)
+        # clip intersect rect + circle
+        sample(img, ox, oy, 140, 820, (128, 0, 128),
+               "clip intersect centre", tol=3)
+        sample(img, ox, oy, 50, 770, (255, 255, 255),
+               "clip intersect rect-only corner", tol=3)
+        sample(img, ox, oy, 260, 820, (255, 255, 255),
+               "clip intersect outside rect", tol=3)
+        # clip evenodd hole
+        sample(img, ox, oy, 340, 780, (255, 165, 0),
+               "clip evenodd ring", tol=3)
+        sample(img, ox, oy, 420, 820, (255, 255, 255),
+               "clip evenodd hole", tol=3)
+        # multi-stop gradient
+        sample(img, ox, oy, 720, 820, (0, 200, 0),
+               "multi-stop centre stop", tol=3)
+        sample(img, ox, oy, 640, 820, (127, 101, 0),
+               "multi-stop quarter mix", tol=5)
+
+        # toDataURL round-trip: decode the upload host-side
+        import base64
+        import io
+        from PIL import Image
+        if not os.path.exists(upload):
+            raise RuntimeError("canvas2 upload missing")
+        durl = open(upload).read().strip()
+        if not durl.startswith("data:image/png;base64,"):
+            raise RuntimeError("upload is not a PNG data URL")
+        raw = base64.b64decode(durl.split(",", 1)[1])
+        pim = Image.open(io.BytesIO(raw)).convert("RGBA")
+        if pim.size != (16, 12):
+            raise RuntimeError(f"uploaded PNG size "
+                               f"{pim.size}, want (16, 12)")
+        for cx, cy, want, what in (
+                (8, 6, (120, 0, 136, 255),
+                 "uploaded gradient midpoint"),
+                (3, 10, (0, 200, 0, 255),
+                 "uploaded green block"),
+                (2, 2, (215, 0, 40, 255),
+                 "uploaded gradient t~0.16")):
+            got = pim.getpixel((cx, cy))
+            if any(abs(got[i] - want[i]) > 5
+                   for i in range(4)):
+                raise RuntimeError(
+                    f"{what}: got {got} want {want}")
+            steps.append(f"{what} = {got}")
+        steps.append(f"uploaded PNG {len(raw)} B decoded "
+                     "host-side, pixels match")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    print("UI DRIVE CANVAS2 " + ("PASS" if rc == 0 else
+                                 "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_anim():
+    """ANIM-S1: APNG + animated WebP in browser+gallery.
+
+    Two boots on one fresh 64 MiB disk:
+    - boot 1 (net): /anim2.html carries anim.png (APNG)
+      and anim.webp (lossless animated WebP), both
+      120x80, 4 digit frames at 1 s, loop forever.
+      Both must decode with anim markers (frames=4
+      loop=0); centre pixels sampled 1.15 s apart must
+      change frame colour for BOTH pictures (browser
+      frame-advance proof; the browser tick prints no
+      per-frame marker, GIFANIM-S1 precedent). Both
+      are then saved (fmt=png / fmt=webp, whole file).
+    - boot 2: gallery plays anim.png (anim marker,
+      frame=1/frame=3 screenshots pixel-checked,
+      centre-tap pause/resume), then anim.webp (anim
+      marker, frame advance, frame=2 centre blue).
+    Evidence: logs/parallel-anim{,-boot2}-serial.log,
+    results/parallel-anim-{page,page2,gal-f1,gal-f3,
+    gal-webp}.png.
+    """
+    import urllib.request
+    tag = "parallel-anim"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "anim-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    RED = (255, 59, 48)
+    GREEN = (52, 199, 89)
+    BLUE = (10, 132, 255)
+    YELLOW = (255, 204, 0)
+    BLACK = (0, 0, 0)
+    FRAME_COLORS = [RED, GREEN, BLUE, YELLOW]
+
+    def log_from(off, path):
+        try:
+            with open(path, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout, path):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if needle in log_from(off, path):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def px(ppm, x, y, want, what, tol=14):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if any(abs(got[k] - want[k]) > tol for k in range(3)):
+            raise RuntimeError(f"pixel {what} at ({x},{y}): "
+                               f"got {got}, want {want}")
+        steps.append(f"pixel {what} = {got}")
+        return got
+
+    def frame_of(got):
+        best = min(range(4), key=lambda i: sum(
+            abs(got[k] - FRAME_COLORS[i][k]) for k in range(3)))
+        if sum(abs(got[k] - FRAME_COLORS[best][k])
+               for k in range(3)) > 60:
+            return -1
+        return best
+
+    def shot(name):
+        time.sleep(0.35)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        base = "http://127.0.0.1:8130/anim2.html"
+        html = urllib.request.urlopen(base, timeout=15) \
+            .read().decode("utf-8")
+        fixtures = []
+        for nm in ("anim.png", "anim.webp"):
+            body = urllib.request.urlopen(
+                f"http://127.0.0.1:8130/{nm}",
+                timeout=15).read()
+            fixtures.append((nm, body))
+        ex = _Extractor(
+            base,
+            img_dims={
+                "http://127.0.0.1:8130/anim.png": (120, 80),
+                "http://127.0.0.1:8130/anim.webp":
+                    (120, 80)}) \
+            .feed(html)
+        pics = [l for l in ex.lines() if l.get("pic")]
+        if len(pics) != 2:
+            raise RuntimeError(f"extractor found "
+                               f"{len(pics)} pictures, want 2")
+        steps.append("fixtures: " + ", ".join(
+            f"{nm} {len(b)} B" for nm, b in fixtures))
+
+        # ---------- boot 1: browser play + save ----------
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI ANIM selftest pass=2 fail=0",
+                           60, log1):
+            raise RuntimeError("boot1: ANIM selftest "
+                               "marker missing")
+        steps.append("boot selftest pass=2 fail=0")
+        if not wait_serial("UI STORE fmt", 60, log1):
+            raise RuntimeError("boot1: store did not format")
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("boot1: never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        off = _log_size(log1)
+        type_rich(qmp, "127.0.0.1:8130/anim2.html")
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"anim2 page status "
+                               f"{m.get('status')}")
+        if m.get("imgs_n") != 2 or m.get("imgs_ok") != 2:
+            raise RuntimeError(f"anim2 imgs n="
+                               f"{m.get('imgs_n')} ok="
+                               f"{m.get('imgs_ok')}, want 2/2")
+        want = [("anim.png", "png"), ("anim.webp", "webp")]
+        for i, (nm, fmt) in enumerate(want):
+            im = m["imgs"][i] if i < len(m["imgs"]) else {}
+            if im.get("fmt") != fmt \
+                    or (im.get("w"), im.get("h")) != (120, 80) \
+                    or im.get("bytes") != len(fixtures[i][1]) \
+                    or im.get("result") != "ok":
+                raise RuntimeError(f"anim2 img {i} marker "
+                                   f"wrong: {im}")
+        for i in (0, 1):
+            if not wait_serial(
+                    f"UI WEB anim img={i} frames=4 loop=0",
+                    30, log1):
+                raise RuntimeError(f"browser anim marker "
+                                   f"img={i} missing")
+        steps.append("browser: APNG + animated WebP "
+                     "decoded, anim markers frames=4 "
+                     "loop=0 for both")
+        # frame advance: centre colours must change
+        centres = []
+        for i in (0, 1):
+            dw, dh = pics[i]["pic"]
+            centres.append((36 + dw // 2,
+                            pics[i]["top"] + dh // 2))
+        ppm = shot("parallel-anim-page")
+        first = [frame_of(ppm_pixel(ppm, x, y)[:3])
+                 for x, y in centres]
+        time.sleep(1.15)
+        ppm = shot("parallel-anim-page2")
+        second = [frame_of(ppm_pixel(ppm, x, y)[:3])
+                  for x, y in centres]
+        if -1 in first or -1 in second:
+            raise RuntimeError(f"browser centre colours "
+                               f"not frame colours: "
+                               f"{first} -> {second}")
+        if first[0] == second[0] or first[1] == second[1]:
+            raise RuntimeError(f"browser frame did not "
+                               f"advance: {first} -> "
+                               f"{second}")
+        steps.append(f"browser frames advanced: APNG "
+                     f"{first[0]}->{second[0]}, WebP "
+                     f"{first[1]}->{second[1]} (centre "
+                     f"colours, 1.15 s apart)")
+
+        def pic_tap(i):
+            dw, dh = pics[i]["pic"]
+            return (36 + dw // 2, pics[i]["top"] + dh // 2)
+
+        for i, (nm, body) in enumerate(fixtures):
+            fmt = "png" if nm.endswith(".png") else "webp"
+            qmp.tap(*pic_tap(i))
+            if not wait_serial(f"UI WEB picsel i={i}", 30,
+                               log1):
+                raise RuntimeError(f"picsel i={i} missing")
+            time.sleep(0.4)
+            qmp.tap(928, 2309)
+            if not wait_serial(
+                    f"UI IMG save name={nm} fmt={fmt} bytes="
+                    f"{len(body)} total={i + 1}", 30, log1):
+                raise RuntimeError(f"{nm} save marker "
+                                   "missing")
+            steps.append(f"{nm} saved (fmt={fmt}, "
+                         f"total={i + 1})")
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- boot 2: gallery playback ----------
+        qemu, qmp = start_qemu(log2, net=False, disk=disk)
+        if not wait_serial("UI LOAD imgs n=2", 60, log2):
+            raise RuntimeError("boot2: imgs index did not "
+                               "reload with n=2")
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("boot2: never READY")
+        open_home_app(qmp, log2, "gallery")
+        time.sleep(0.6)
+
+        def ensure_unlocked():
+            if log_count("UI LOCK", log2) > \
+                    log_count("UI UNLOCK", log2):
+                qmp.drag(540, 2360, 540, 1650)
+                if not wait_serial_count(
+                        "UI UNLOCK",
+                        log_count("UI UNLOCK", log2) + 1,
+                        30, log2):
+                    raise RuntimeError("unlock swipe failed")
+                qmp.tap(540, 1000)
+                time.sleep(0.3)
+                nopen = log_count("UI OPEN app=gallery",
+                                  log2) + 1
+                qmp.tap(*page1_center(2))
+                if not wait_serial_count(
+                        "UI OPEN app=gallery", nopen, 5,
+                        log2):
+                    open_home_app(qmp, log2, "gallery")
+                steps.append("boot2: idle lock recovered")
+                time.sleep(0.6)
+
+        def gal_right():
+            ensure_unlocked()
+            n = log_count("UI GAL show n=", log2) + 1
+            qmp.tap(900, 1000)
+            if not wait_serial_count("UI GAL show n=", n,
+                                     30, log2):
+                raise RuntimeError("gallery nav marker "
+                                   "missing")
+
+        def gal_find(name, fmt, nbytes):
+            for _ in range(8):
+                if wait_serial(f"UI GAL saved name={name} "
+                               f"fmt={fmt} bytes={nbytes}",
+                               2, log2):
+                    break
+                gal_right()
+            else:
+                raise RuntimeError(f"boot2: saved {name} "
+                                   "not shown in gallery")
+            if not wait_serial(
+                    f"UI GAL anim name={name} frames=4 "
+                    f"loop=0", 30, log2):
+                raise RuntimeError(f"boot2: gallery anim "
+                                   f"marker {name} missing")
+            steps.append(f"gallery: {name} animating "
+                         f"(frames=4 loop=0)")
+
+        gal_find("anim.png", "png", len(fixtures[0][1]))
+        # fitted: dw=1080 dh=720 y0=660; digit samples at
+        # image (10,10)/(10,14) -> screen (90,750)/(90,786)
+        off = _log_size(log2)
+        if not wait_marker(off, "UI GAL anim frame=1", 30,
+                           log2):
+            raise RuntimeError("no gallery frame=1 marker")
+        ppm = shot("parallel-anim-gal-f1")
+        px(ppm, 540, 1020, GREEN, "gal APNG f1 centre")
+        px(ppm, 90, 750, BLACK, "gal APNG f1 d00")
+        px(ppm, 90, 786, GREEN, "gal APNG f1 d10")
+        steps.append("gallery APNG frame 1 pixels PASS")
+        off = _log_size(log2)
+        if not wait_marker(off, "UI GAL anim frame=3", 30,
+                           log2):
+            raise RuntimeError("no gallery frame=3 marker")
+        ppm = shot("parallel-anim-gal-f3")
+        px(ppm, 540, 1020, YELLOW, "gal APNG f3 centre")
+        px(ppm, 90, 750, BLACK, "gal APNG f3 d00")
+        px(ppm, 90, 786, BLACK, "gal APNG f3 d10")
+        steps.append("gallery APNG frame 3 pixels PASS")
+
+        # pause/resume on the APNG
+        off = _log_size(log2)
+        qmp.tap(540, 1020)
+        if not wait_marker(off, "UI GAL anim pause=1", 30,
+                           log2):
+            raise RuntimeError("pause marker missing")
+        ppm_a = shot("parallel-anim-gal-pause")
+        frozen = [ppm_pixel(ppm_a, x, y)[:3]
+                  for x, y in ((540, 1020), (90, 750),
+                               (90, 786))]
+        off = _log_size(log2)
+        time.sleep(2.6)
+        ppm_b = f"/tmp/{tag}-pause2.ppm"
+        qmp.screendump(ppm_b)
+        for (x, y), wantc in zip(((540, 1020), (90, 750),
+                                  (90, 786)), frozen):
+            got = ppm_pixel(ppm_b, x, y)[:3]
+            if got != wantc:
+                raise RuntimeError(
+                    f"paused frame moved at ({x},{y}): "
+                    f"{got} vs frozen {wantc}")
+        if "UI GAL anim frame=" in log_from(off, log2):
+            raise RuntimeError("frame advanced while "
+                               "paused")
+        steps.append("pause: APNG frame frozen 2.6 s, "
+                     "no advance markers")
+        off = _log_size(log2)
+        qmp.tap(540, 1020)
+        if not wait_marker(off, "UI GAL anim pause=0", 30,
+                           log2):
+            raise RuntimeError("resume marker missing")
+        if not wait_marker(off, "UI GAL anim frame=", 8,
+                           log2):
+            raise RuntimeError("no frame advance after "
+                               "resume")
+        steps.append("resume: pause=0, frames advance")
+
+        gal_find("anim.webp", "webp", len(fixtures[1][1]))
+        off = _log_size(log2)
+        if not wait_marker(off, "UI GAL anim frame=2", 30,
+                           log2):
+            raise RuntimeError("no WebP frame=2 marker")
+        ppm = shot("parallel-anim-gal-webp")
+        px(ppm, 540, 1020, BLUE, "gal WebP f2 centre")
+        px(ppm, 90, 750, BLACK, "gal WebP f2 d00")
+        px(ppm, 90, 786, BLUE, "gal WebP f2 d10")
+        steps.append("gallery animated WebP frame 2 "
+                     "pixels PASS")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    print("UI DRIVE ANIM " + ("PASS" if rc == 0 else
+                              "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 def main_table():
     """TABLE-S1: table layout.
 
@@ -22235,6 +27424,290 @@ def main_css9():
         print(" -", s)
     return rc
 
+def main_grid2():
+    """GRID-S2: named grid lines and template areas -
+    [name] line names in both template axes,
+    placement by line name (single-name copy,
+    explicit occurrence "name N"), span <name> in
+    both directions, grid-template-areas with the
+    classic header/nav/main/side/footer shape,
+    grid-area in its name / numeric / mixed forms,
+    named longhands, the areas' implied
+    <name>-start / <name>-end lines, and the
+    non-rectangular-areas invalidation fallback.
+
+    Geometry conventions as in CSS-S9: the first
+    container's content top is 106 (title line 90 +
+    gap 16), sibling containers follow by height+16.
+    Leg A (grid2a.html): #nl columns
+    [main-start] 200 [content-start] 300
+    [content-end] 200 [main-end] - n1 spans lines
+    1..3 (0,106,500,50), n2 lines 3..4 (500,106,
+    200,50), n3's single name takes line 2 and wraps
+    to row 1 (200,156,300,50); #nr rows [top] 60
+    [mid] 80 [bot] named-line placement at top 222.
+    Leg B (grid2b.html): areas over 200/1fr/200
+    (fr = 480) and 60/120/60 rows with gap 10 - the
+    five area items tile the classic shape, and #x1
+    rides the side area's implied lines in row 1.
+    Leg C (grid2c.html): "a a b" / "a b b" is not
+    rectangular, so the areas declaration is void
+    and grid-area: a / b fall back to auto flow;
+    #spn then exercises occurrence and span-name
+    resolution over three lines all named x.
+    Leg D (grid2d.html): grid-area numeric
+    (1/2/3/4), grid-area: main, named longhands
+    (c2..c3), a mixed grid-area riding foot's
+    implied lines, and nav's implied lines used
+    directly from grid-column.
+    Evidence: logs/parallel-grid2-serial.log,
+    results/parallel-grid2-{lines,areas,span,names}.png.
+    """
+    import re as _re
+    tag = "parallel-grid2"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            time.sleep(0.2)
+        return False
+
+    def open_url(url):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        return off
+
+    def grids(chunk):
+        out = []
+        for line in chunk.splitlines():
+            mm = _re.match(r"UI GRID cols=(\d+) rows=(\d+) "
+                           r"items=(\d+)", line)
+            if mm:
+                out.append(tuple(int(mm.group(k))
+                                 for k in (1, 2, 3)))
+        return out
+
+    def griditems(chunk):
+        out = []
+        for line in chunk.splitlines():
+            mm = _re.match(r"UI GRIDITEM i=(\d+) x=(-?\d+) "
+                           r"y=(-?\d+) w=(\d+) h=(\d+)",
+                           line)
+            if mm:
+                out.append(tuple(int(mm.group(k))
+                                 for k in (1, 2, 3, 4, 5)))
+        return out
+
+    def expect(what, got, want):
+        if got != want:
+            raise RuntimeError(f"{what}: got {got}, "
+                               f"want {want}")
+        steps.append(f"{what} = {want}")
+
+    def px(ppm, x, y, want, what, tol=14):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if any(abs(got[k] - want[k]) > tol for k in range(3)):
+            raise RuntimeError(f"pixel {what} at ({x},{y}): "
+                               f"got {got}, want {want}")
+        steps.append(f"pixel {what} = {got}")
+
+    def shot(name):
+        ppm = f"/tmp/{name}.ppm"
+        time.sleep(0.8)
+        qmp.screendump(ppm)
+        time.sleep(0.3)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser open")
+
+        # ---------- leg A: named lines, both axes ----
+        off = open_url("127.0.0.1:8130/grid2a.html")
+        if not wait_marker(off, "UI WEB textend", 60):
+            raise RuntimeError("grid2a never finished loading")
+        chunk = log_from(off)
+        expect("grid2a GRID markers", grids(chunk),
+               [(3, 2, 3), (2, 2, 3)])
+        expect("grid2a GRIDITEM geometry", griditems(chunk),
+               [(0, 0, 106, 500, 50),
+                (1, 500, 106, 200, 50),
+                (2, 200, 156, 300, 50),
+                (0, 0, 222, 200, 60),
+                (1, 200, 282, 200, 80),
+                (2, 0, 282, 200, 80)])
+        ppm = shot("parallel-grid2-lines")
+        px(ppm, 436, 498, (170, 0, 0), "n1 main-start..content-end")
+        px(ppm, 686, 498, (0, 170, 0), "n2 content-end..main-end")
+        px(ppm, 486, 548, (0, 0, 170), "n3 single name, row 2")
+        px(ppm, 426, 718, (51, 102, 153), "r2 mid..bot row lines")
+        steps.append("grid2a named-lines leg PASS")
+
+        # ---------- leg B: template areas ------------
+        off = open_url("127.0.0.1:8130/grid2b.html")
+        if not wait_marker(off, "UI WEB textend", 60):
+            raise RuntimeError("grid2b never finished loading")
+        chunk = log_from(off)
+        expect("grid2b GRID markers", grids(chunk),
+               [(3, 3, 6)])
+        expect("grid2b GRIDITEM geometry", griditems(chunk),
+               [(0, 0, 106, 900, 60),
+                (1, 0, 176, 200, 120),
+                (2, 210, 176, 480, 120),
+                (3, 700, 176, 200, 120),
+                (4, 0, 306, 900, 60),
+                (5, 700, 106, 200, 60)])
+        ppm = shot("parallel-grid2-areas")
+        px(ppm, 436, 498, (170, 0, 0), "head area")
+        px(ppm, 186, 648, (0, 170, 0), "nav area")
+        px(ppm, 636, 648, (0, 0, 170), "main area")
+        px(ppm, 886, 648, (170, 85, 0), "side area")
+        px(ppm, 836, 708, (85, 0, 170), "foot area")
+        px(ppm, 886, 518, (0, 170, 170), "x1 implied side lines")
+        steps.append("grid2b areas leg PASS")
+
+        # ---------- leg C: invalid areas + span name -
+        off = open_url("127.0.0.1:8130/grid2c.html")
+        if not wait_marker(off, "UI WEB textend", 60):
+            raise RuntimeError("grid2c never finished loading")
+        chunk = log_from(off)
+        expect("grid2c GRID markers", grids(chunk),
+               [(3, 1, 3), (4, 2, 4)])
+        expect("grid2c GRIDITEM geometry", griditems(chunk),
+               [(0, 0, 106, 100, 40),
+                (1, 100, 106, 100, 40),
+                (2, 200, 106, 100, 40),
+                (0, 100, 162, 100, 40),
+                (1, 200, 162, 100, 40),
+                (2, 0, 162, 100, 40),
+                (3, 200, 202, 200, 40)])
+        ppm = shot("parallel-grid2-span")
+        px(ppm, 126, 558, (0, 0, 170), "p3 x / x")
+        px(ppm, 226, 558, (170, 0, 0), "p1 x 2 / span x")
+        px(ppm, 426, 603, (170, 85, 0), "p4 numeric span, row 2")
+        steps.append("grid2c invalid/span-name leg PASS")
+
+        # ---------- leg D: grid-area forms ----------
+        off = open_url("127.0.0.1:8130/grid2d.html")
+        if not wait_marker(off, "UI WEB textend", 60):
+            raise RuntimeError("grid2d never finished loading")
+        chunk = log_from(off)
+        expect("grid2d GRID markers", grids(chunk),
+               [(3, 3, 5)])
+        expect("grid2d GRIDITEM geometry", griditems(chunk),
+               [(0, 150, 106, 300, 120),
+                (1, 300, 106, 150, 120),
+                (2, 150, 226, 150, 60),
+                (3, 0, 226, 450, 60),
+                (4, 0, 106, 300, 60)])
+        ppm = shot("parallel-grid2-names")
+        px(ppm, 286, 568, (170, 0, 0), "g1 numeric grid-area")
+        px(ppm, 476, 568, (0, 170, 0), "g2 grid-area: main")
+        px(ppm, 476, 648, (170, 85, 0), "g4 foot implied lines")
+        px(ppm, 326, 528, (0, 170, 170), "g5 nav implied lines")
+        steps.append("grid2d grid-area forms leg PASS")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(")", 1)[1].split()[0]
+                    # only this line's binary counts: the
+                    # desktop line's x86_64 QEMU shares the
+                    # VM and is not this mode's leftover
+                    if comm.startswith("qemu-system-aarch64") \
+                            and state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes {left}")
+    print("UI DRIVE GRID2 " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
 
 def main_resume():
     """TLS-S6: session resumption, end to end from the
@@ -22683,17 +28156,1915 @@ def main_resume():
     return rc
 
 
+def main_tabs():
+    """TAB-S1: browser tabs. The strip lives in the
+    header row (chips from x=342, the "+" button after
+    the last chip, the current chip's right end is its
+    close zone); the toolbar and WEB_TOP never moved.
+    One boot, no disk (tabs are session state):
+    - tab A loads tab1.html (its script sets a global
+      `tabmark`), then scrolls down the long page;
+    - "+" opens tab B on the start page; tab3.html
+      there must log `tabmark typeof undefined` - tab
+      A's script state did not leak (entering a tab
+      reloads its page; live DOM/JS are not kept);
+    - "+" opens tab C on tab2.html; a screendump checks
+      the active/inactive chip fills;
+    - switching back to A reloads tab1 and restores
+      A's saved scroll offset (a small drag reports a
+      scroll value continuous with the pre-switch one,
+      not 0);
+    - history stacks are per-tab: A navigates to tab2
+      and goes back to tab1; C's back button stays
+      greyed (no nav marker) and C still shows tab2;
+      A's forward stack survives the round trip;
+    - closing the middle tab (B, while current) hands
+      over to its right neighbour C; closing C then
+      hands back to A; closing the only tab resets it
+      to a fresh, usable start tab;
+    - the strip fills to 6 tabs and a seventh "+" is
+      refused with UI TAB full.
+    Evidence: logs/parallel-tabs-serial.log,
+    logs/parallel-tabs-{proxy,site}.log,
+    results/parallel-tabs-strip.png.
+    """
+    tag = "parallel-tabs"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    T1 = "127.0.0.1:8130/tab1.html"
+    T2 = "127.0.0.1:8130/tab2.html"
+    T3 = "127.0.0.1:8130/tab3.html"
+    TT1 = "Tab One Page"
+    TT2 = "Tab Two Page"
+    TT3 = "Tab Three Page"
+    FWD = (225, 252)
+
+    # strip geometry, mirroring ui.c (WEB_TAB_*)
+    def chip_w(n):
+        return min(232, (648 - (n - 1) * 6) // n)
+
+    def chip_tap(n, i):
+        cw = chip_w(n)
+        return (342 + i * (cw + 6) + cw // 2, 140)
+
+    def chip_close(n, i):
+        cw = chip_w(n)
+        return (342 + i * (cw + 6) + cw - 22, 140)
+
+    def chip_fill_pt(n, i):
+        cw = chip_w(n)
+        return (342 + i * (cw + 6) + 8, 112)
+
+    def plus_tap(n):
+        cw = chip_w(n)
+        return (342 + n * (cw + 6) + 30, 140)
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def serial_all():
+        return log_from(0)
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, want_title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != want_title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r} != "
+                               f"{want_title!r}")
+        return m
+
+    def switch(i, n, want_title):
+        off = _log_size(log)
+        qmp.tap(*chip_tap(n, i))
+        if not wait_marker(off, f"UI TAB switch to={i}"):
+            raise RuntimeError(f"switch to tab {i}: no "
+                               "switch marker")
+        m = _wait_web_load(log, off, 120)
+        if m.get("title") != want_title:
+            raise RuntimeError(f"switch to tab {i}: title "
+                               f"{m.get('title')!r} != "
+                               f"{want_title!r}")
+
+    def cur_scroll():
+        import re as _re
+        ms = _re.findall(r"UI WEB scroll=(\d+)",
+                         serial_all())
+        return int(ms[-1]) if ms else 0
+
+    def drag(dy):
+        n = log_count("UI WEB scroll=", log)
+        qmp.drag(540, 1500, 540, 1500 - dy)
+        if not wait_serial_count("UI WEB scroll=", n + 1,
+                                 30, log):
+            raise RuntimeError("drag made no scroll marker")
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 90, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        steps.append("browser open (single start tab)")
+
+        # ---- tab A: tab1 + its script, then scroll ----
+        nav(T1, TT1)
+        if not wait_marker(0, "UI JS log tabmark set one"):
+            raise RuntimeError("tab1 script never ran in "
+                               "tab A")
+        steps.append("tab A on tab1; its script set the "
+                     "tabmark global")
+        drag(600)
+        s1 = cur_scroll()
+        if s1 < 400:
+            raise RuntimeError(f"tab A scroll too small: "
+                               f"{s1}")
+        steps.append(f"tab A scrolled to {s1}")
+
+        # ---- tab B: fresh start tab, tab3, leak check ----
+        off = _log_size(log)
+        qmp.tap(*plus_tap(1))
+        if not wait_marker(off, "UI TAB open idx=1"):
+            raise RuntimeError("new tab B: no open marker")
+        if not wait_marker(off, "UI TAB n=2 cur=1"):
+            raise RuntimeError("new tab B: no n=2 marker")
+        steps.append("tab B opened on the start page")
+        nav(T3, TT3)
+        if not wait_marker(0, "UI JS log tabmark typeof "
+                              "undefined"):
+            raise RuntimeError("tab3 in tab B saw tab A's "
+                               "script global (leak)")
+        steps.append("tab B on tab3; tab A's JS global "
+                     "absent (no cross-tab leak)")
+
+        # ---- tab C: tab2 + strip pixel evidence ----
+        off = _log_size(log)
+        qmp.tap(*plus_tap(2))
+        if not wait_marker(off, "UI TAB open idx=2"):
+            raise RuntimeError("new tab C: no open marker")
+        if not wait_marker(off, "UI TAB n=3 cur=2"):
+            raise RuntimeError("new tab C: no n=3 marker")
+        nav(T2, TT2)
+        steps.append("tab C opened on tab2")
+        time.sleep(0.5)
+        shot = f"/tmp/{tag}-strip.ppm"
+        qmp.screendump(shot)
+        for (n, i), want, name in (
+                ((3, 2), (51, 65, 85), "active chip"),
+                ((3, 0), (30, 41, 59), "inactive chip")):
+            got = ppm_pixel(shot, *chip_fill_pt(n, i))[:3]
+            if tuple(got) != want:
+                raise RuntimeError(f"{name} fill at "
+                                   f"{chip_fill_pt(n, i)}: "
+                                   f"got {got}, want {want}")
+        steps.append("strip pixels: current chip lit, "
+                     "background chip dim")
+        qmp.screendump(os.path.join(
+            RESULTS, "parallel-tabs-strip.png"))
+
+        # ---- back to A: reload + scroll restored ----
+        switch(0, 3, TT1)
+        steps.append("switch to A reloaded tab1")
+        drag(60)
+        s2 = cur_scroll()
+        if abs(s2 - (s1 + 60)) > 8 or s2 < 200:
+            raise RuntimeError(f"tab A scroll not restored: "
+                               f"before {s1}, after {s2}")
+        steps.append(f"tab A scroll restored ({s1} -> "
+                     f"{s2} after a 60px drag)")
+
+        # ---- per-tab history stacks ----
+        nav(T2, TT2)  # A: tab1 -> tab2
+        off = _log_size(log)
+        qmp.tap(*WEB_BACK_BTN)
+        if not wait_marker(off, "UI WEB nav back url="):
+            raise RuntimeError("tab A back: no nav marker")
+        m = _wait_web_load(log, off, 120)
+        if m.get("title") != TT1:
+            raise RuntimeError("tab A back landed on "
+                               f"{m.get('title')!r}")
+        steps.append("tab A back -> tab1 (its own stack)")
+        switch(2, 3, TT2)  # C still on its tab2
+        nback = log_count("UI WEB nav back", log)
+        qmp.tap(*WEB_BACK_BTN)  # greyed in C: must do nothing
+        time.sleep(3)
+        if log_count("UI WEB nav back", log) != nback:
+            raise RuntimeError("tab C back button acted "
+                               "(stacks shared?)")
+        steps.append("tab C back stays greyed; C still on "
+                     "tab2 (stacks independent)")
+        switch(0, 3, TT1)  # A still where its back left it
+        off = _log_size(log)
+        qmp.tap(*FWD)
+        if not wait_marker(off, "UI WEB nav fwd url="):
+            raise RuntimeError("tab A forward: no marker")
+        m = _wait_web_load(log, off, 120)
+        if m.get("title") != TT2:
+            raise RuntimeError("tab A forward landed on "
+                               f"{m.get('title')!r}")
+        steps.append("tab A forward -> tab2 (forward stack "
+                     "survived the tab round trip)")
+
+        # ---- close the middle tab while current ----
+        switch(1, 3, TT3)  # B reloads its tab3
+        off = _log_size(log)
+        qmp.tap(*chip_close(3, 1))
+        if not wait_marker(off, "UI TAB close idx=1"):
+            raise RuntimeError("close B: no close marker")
+        if not wait_marker(off, "UI TAB n=2 cur=1"):
+            raise RuntimeError("close B: no n=2 marker")
+        m = _wait_web_load(log, off, 120)
+        if m.get("title") != TT2:
+            raise RuntimeError("close B handed over to "
+                               f"{m.get('title')!r}, "
+                               "want C (tab2)")
+        steps.append("closing current middle tab B handed "
+                     "over to its right neighbour C")
+
+        # ---- close current again: A takes over ----
+        off = _log_size(log)
+        qmp.tap(*chip_close(2, 1))
+        if not wait_marker(off, "UI TAB close idx=1"):
+            raise RuntimeError("close C: no close marker")
+        if not wait_marker(off, "UI TAB n=1 cur=0"):
+            raise RuntimeError("close C: no n=1 marker")
+        m = _wait_web_load(log, off, 120)
+        if m.get("title") != TT2:
+            raise RuntimeError("close C handed over to "
+                               f"{m.get('title')!r}, "
+                               "want A (on tab2)")
+        steps.append("closing C handed back to A")
+
+        # ---- close the only tab: resets to a start tab ----
+        off = _log_size(log)
+        qmp.tap(*chip_close(1, 0))
+        if not wait_marker(off, "UI TAB close idx=0"):
+            raise RuntimeError("close last: no close marker")
+        if not wait_marker(off, "UI TAB cur=0 url=\n"):
+            raise RuntimeError("close last: tab not reset "
+                               "to a start tab")
+        nback = log_count("UI WEB nav back", log)
+        qmp.tap(*WEB_BACK_BTN)
+        time.sleep(3)
+        if log_count("UI WEB nav back", log) != nback:
+            raise RuntimeError("reset tab kept the old "
+                               "history stack")
+        nav(T2, TT2)
+        steps.append("closing the only tab reset it to a "
+                     "fresh, usable start tab")
+
+        # ---- fill to the cap; the seventh is refused ----
+        for k in range(2, 7):
+            off = _log_size(log)
+            qmp.tap(*plus_tap(k - 1))
+            if not wait_marker(off, f"UI TAB n={k} "
+                                    f"cur={k - 1}"):
+                raise RuntimeError(f"open tab #{k}: no "
+                                   "marker")
+        steps.append("strip filled to 6 tabs")
+        off = _log_size(log)
+        qmp.tap(*plus_tap(6))
+        if not wait_marker(off, "UI TAB full n=6"):
+            raise RuntimeError("seventh tab not refused")
+        time.sleep(1)
+        if "UI TAB n=7" in serial_all():
+            raise RuntimeError("a seventh tab appeared")
+        steps.append("seventh new tab refused (UI TAB "
+                     "full), count stays 6")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    print("UI DRIVE TABS " + ("PASS" if rc == 0 else
+                              "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_hist():
+    """HIST-S1: browser history + bookmarks. The session
+    back/forward stack already existed (WEB-S1); this mode
+    covers what it lacked - the persistent visit history
+    and the bookmark list - over three boots on ONE disk
+    (state/hist-s1/hist-disk.img, 16 MiB, fresh):
+    - boot 1: visit index/page2/style; back/back/fwd
+      legs; back + a fresh navigation truncates the
+      forward stack (the forward button then does
+      nothing); a 302 visit records only the landed URL
+      (and dedupes against the identical newest entry);
+      a 404 visit records nothing. Then the star toggles
+      two bookmarks (add/add/del/add), the history view
+      opens from the toolbar menu, its newest row is
+      tapped back to the style page, and the history is
+      cleared from the view's own button.
+    - boot 2: UI LOAD webbmk n=2 / webhist n=0 prove the
+      disk state; the bookmark view (menu) opens, its
+      first row revisits the style page, and the other
+      bookmark is deleted from its row's delete zone.
+    - boot 3: UI LOAD webbmk n=1 / webhist n=1 - the
+      deletion and boot 2's visit both persisted.
+    Evidence: logs/parallel-hist{-boot2,-boot3}-serial.log,
+    results/parallel-hist-{list,bmk}.png."""
+    tag = "parallel-hist"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    log3 = os.path.join(ROOT, "logs", f"{tag}-boot3-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    disk = os.path.join(ROOT, "state", "hist-s1",
+                        "hist-disk.img")
+    os.makedirs(RESULTS, exist_ok=True)
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    with open(disk, "wb") as f:
+        f.truncate(16 * 1024 * 1024)
+    steps = []
+    rc = 1
+    proxy = subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-proxy.py"),
+         proxylog, "8126"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    site = subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-test-site.py"),
+         sitelog, "8130"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    qemu = None
+    qmp = None
+
+    A = "http://127.0.0.1:8130/index.html"
+    B = "http://127.0.0.1:8130/page2.html"
+    C = "http://127.0.0.1:8130/style.html"
+    TA = "测试页 · Alex 浏览器"
+    TB = "第二页"
+    TC = "样式页"
+    STAR = (872, 252)
+    MENU = (1000, 252)
+    FWD = (225, 252)
+
+    def boot(log):
+        q, p = start_qemu(log, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 90, log):
+            stop_qemu(q, p)
+            raise RuntimeError("guest never reached READY")
+        return q, p
+
+    def nav(qmp, log, typed, want_title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != want_title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r} != "
+                               f"{want_title!r}")
+        return m
+
+    def hist_entry(log, k):
+        """the k-th (1-based) hist marker as (n, url)"""
+        with open(log, encoding="utf-8",
+                  errors="replace") as f:
+            txt = f.read()
+        ms = re.findall(r"UI WEB hist n=(\d+) url=(\S+)",
+                        txt)
+        if len(ms) < k:
+            raise RuntimeError(f"hist marker #{k} missing "
+                               f"(saw {len(ms)})")
+        return int(ms[k - 1][0]), ms[k - 1][1]
+
+    def wait_hist(log, k, n, url):
+        if not wait_serial_count("UI WEB hist n=", k, 60,
+                                 log):
+            raise RuntimeError(f"hist marker #{k} never "
+                               "came")
+        got = hist_entry(log, k)
+        if got != (n, url):
+            raise RuntimeError(f"hist #{k}: {got} != "
+                               f"{(n, url)}")
+
+    def wait_bmk(log, kind, k, n):
+        if not wait_serial_count(f"UI WEB bmk {kind} n=",
+                                 k, 60, log):
+            raise RuntimeError(f"bmk {kind} #{k} never "
+                               "came")
+        with open(log, encoding="utf-8",
+                  errors="replace") as f:
+            txt = f.read()
+        ms = re.findall(rf"UI WEB bmk {kind} n=(\d+)", txt)
+        if int(ms[k - 1]) != n:
+            raise RuntimeError(f"bmk {kind} #{k}: n="
+                               f"{ms[k - 1]} != {n}")
+
+    try:
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        # ---------------- boot 1 ----------------
+        qemu, qmp = boot(log1)
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.5)
+        nav(qmp, log1, "127.0.0.1:8130/index.html", TA)
+        wait_hist(log1, 1, 1, A)
+        nav(qmp, log1, "127.0.0.1:8130/page2.html", TB)
+        wait_hist(log1, 2, 2, B)
+        nav(qmp, log1, "127.0.0.1:8130/style.html", TC)
+        wait_hist(log1, 3, 3, C)
+        steps.append("three visits recorded newest-first "
+                     "(n=1,2,3 with final URLs)")
+
+        off = _log_size(log1)
+        qmp.tap(*WEB_BACK_BTN)
+        if not wait_serial("UI WEB nav back url=" + B, 60,
+                           log1):
+            raise RuntimeError("back to page2 marker "
+                               "missing")
+        m = _wait_web_load(log1, off, 120)
+        if m.get("title") != TB:
+            raise RuntimeError("back did not land on page2")
+        wait_hist(log1, 4, 4, B)
+        off = _log_size(log1)
+        qmp.tap(*WEB_BACK_BTN)
+        m = _wait_web_load(log1, off, 120)
+        if m.get("title") != TA:
+            raise RuntimeError("back did not land on index")
+        wait_hist(log1, 5, 5, A)
+        off = _log_size(log1)
+        qmp.tap(*FWD)
+        if not wait_serial("UI WEB nav fwd url=" + B, 60,
+                           log1):
+            raise RuntimeError("fwd to page2 marker "
+                               "missing")
+        m = _wait_web_load(log1, off, 120)
+        if m.get("title") != TB:
+            raise RuntimeError("fwd did not land on page2")
+        wait_hist(log1, 6, 6, B)
+        steps.append("back/back/fwd legs land and record "
+                     "(n=4,5,6)")
+
+        off = _log_size(log1)
+        qmp.tap(*WEB_BACK_BTN)
+        m = _wait_web_load(log1, off, 120)
+        if m.get("title") != TA:
+            raise RuntimeError("back (pre-truncate) failed")
+        wait_hist(log1, 7, 7, A)
+        nav(qmp, log1, "127.0.0.1:8130/page2.html", TB)
+        wait_hist(log1, 8, 8, B)
+        nfwd = log_count("UI WEB nav fwd", log1)
+        qmp.tap(*FWD)
+        time.sleep(6)
+        if log_count("UI WEB nav fwd", log1) != nfwd:
+            raise RuntimeError("forward stack was not "
+                               "truncated by the new "
+                               "navigation")
+        steps.append("back + fresh navigation truncates "
+                     "the forward stack (fwd tap is a "
+                     "no-op)")
+
+        off = _log_size(log1)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        type_rich(qmp, "127.0.0.1:8130/redir")
+        qmp.key("ret")
+        if not wait_serial("UI WEB redir url=" + B, 60,
+                           log1):
+            raise RuntimeError("redirect marker missing")
+        m = _wait_web_load(log1, off, 120)
+        if m.get("title") != TB:
+            raise RuntimeError("redirect did not land on "
+                               "page2")
+        wait_hist(log1, 9, 8, B)
+        steps.append("302 visit records only the landed "
+                     "URL, deduped against the identical "
+                     "newest entry (n stays 8)")
+
+        off = _log_size(log1)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        type_rich(qmp, "127.0.0.1:8130/nope.html")
+        qmp.key("ret")
+        if not wait_serial("UI WEB status=404", 60, log1):
+            raise RuntimeError("404 status marker missing")
+        time.sleep(1)
+        with open(log1, encoding="utf-8",
+                  errors="replace") as f:
+            f.seek(off)
+            chunk = f.read()
+        if "UI WEB hist" in chunk:
+            raise RuntimeError("the 404 visit was "
+                               "recorded in history")
+        steps.append("404 visit records nothing (history "
+                     "hook sits on the 200 landing only)")
+
+        nav(qmp, log1, "127.0.0.1:8130/index.html", TA)
+        wait_hist(log1, 10, 9, A)
+        qmp.tap(*STAR)
+        wait_bmk(log1, "add", 1, 1)
+        nav(qmp, log1, "127.0.0.1:8130/style.html", TC)
+        wait_hist(log1, 11, 10, C)
+        qmp.tap(*STAR)
+        wait_bmk(log1, "add", 2, 2)
+        qmp.tap(*STAR)
+        wait_bmk(log1, "del", 1, 1)
+        qmp.tap(*STAR)
+        wait_bmk(log1, "add", 3, 2)
+        steps.append("star toggles bookmarks: add A, add "
+                     "C, del C, add C (n=1,2,1,2), each "
+                     "written through to the disk")
+
+        qmp.tap(*MENU)
+        time.sleep(0.4)
+        qmp.tap(836, 372)
+        if not wait_serial("UI WEB view=hist n=10", 30,
+                           log1):
+            raise RuntimeError("history view did not "
+                               "open with n=10")
+        time.sleep(0.5)
+        qmp.screendump("/tmp/parallel-hist-list.ppm")
+        ppm_to_png("/tmp/parallel-hist-list.ppm",
+                   os.path.join(RESULTS,
+                                "parallel-hist-list.png"))
+        off = _log_size(log1)
+        qmp.tap(400, 523)
+        m = _wait_web_load(log1, off, 120)
+        if m.get("title") != TC:
+            raise RuntimeError("history row 0 did not "
+                               "revisit the style page")
+        wait_hist(log1, 12, 10, C)
+        steps.append("history view lists 10 entries; row "
+                     "0 revisits the newest (style) and "
+                     "dedupes in place")
+
+        qmp.tap(*MENU)
+        time.sleep(0.4)
+        qmp.tap(836, 372)
+        if not wait_serial_count("UI WEB view=hist", 2,
+                                 30, log1):
+            raise RuntimeError("history view did not "
+                               "reopen")
+        qmp.tap(799, 398)
+        if not wait_serial("UI WEB hist clear", 30, log1):
+            raise RuntimeError("hist clear marker missing")
+        qmp.tap(965, 398)
+        if not wait_serial("UI WEB view=off", 30, log1):
+            raise RuntimeError("view close marker missing")
+        steps.append("history cleared from the view's own "
+                     "button; view closed")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        steps.append("boot 1 done")
+
+        # ---------------- boot 2 ----------------
+        qemu, qmp = boot(log2)
+        if not wait_serial("UI LOAD webbmk n=2", 30, log2):
+            raise RuntimeError("boot2: webbmk n=2 not "
+                               "restored")
+        if not wait_serial("UI LOAD webhist n=0", 30,
+                           log2):
+            raise RuntimeError("boot2: cleared webhist "
+                               "not restored as n=0")
+        steps.append("boot 2 restores bookmarks n=2 and "
+                     "the cleared history n=0 from disk")
+        open_home_app(qmp, log2, "browser")
+        time.sleep(0.5)
+        qmp.tap(*MENU)
+        time.sleep(0.4)
+        qmp.tap(836, 484)
+        if not wait_serial("UI WEB view=bmk n=2", 30,
+                           log2):
+            raise RuntimeError("bookmark view did not "
+                               "open with n=2")
+        time.sleep(0.5)
+        qmp.screendump("/tmp/parallel-hist-bmk.ppm")
+        ppm_to_png("/tmp/parallel-hist-bmk.ppm",
+                   os.path.join(RESULTS,
+                                "parallel-hist-bmk.png"))
+        off = _log_size(log2)
+        qmp.tap(400, 523)
+        m = _wait_web_load(log2, off, 120)
+        if m.get("title") != TC:
+            raise RuntimeError("bookmark row 0 did not "
+                               "open the style page")
+        wait_hist(log2, 1, 1, C)
+        steps.append("bookmark row 0 opens the style page "
+                     "after a reboot (and the visit "
+                     "records into the fresh history)")
+        qmp.tap(*MENU)
+        time.sleep(0.4)
+        qmp.tap(836, 484)
+        if not wait_serial_count("UI WEB view=bmk", 2,
+                                 30, log2):
+            raise RuntimeError("bookmark view did not "
+                               "reopen")
+        qmp.tap(996, 641)
+        wait_bmk(log2, "del", 1, 1)
+        steps.append("bookmark row 1 (index) deleted "
+                     "from its row delete zone (n=1)")
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------------- boot 3 ----------------
+        qemu, qmp = boot(log3)
+        if not wait_serial("UI LOAD webbmk n=1", 30, log3):
+            raise RuntimeError("boot3: webbmk n=1 not "
+                               "restored")
+        if not wait_serial("UI LOAD webhist n=1", 30,
+                           log3):
+            raise RuntimeError("boot3: webhist n=1 not "
+                               "restored")
+        steps.append("boot 3 restores webbmk n=1 and "
+                     "webhist n=1 - the deletion and boot "
+                     "2's visit both persisted")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        proxy.terminate()
+        site.terminate()
+    # the leftover-qemu gate, same as the other modes:
+    # only this line's aarch64 binary counts
+    left = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/comm") as f:
+                comm = f.read().strip()
+            with open(f"/proc/{pid}/stat") as f:
+                state = f.read().rsplit(")", 1)[1].split()[0]
+            if comm.startswith("qemu-system-aarch64") \
+                    and state != "Z":
+                left.append(pid)
+        except OSError:
+            pass
+    if left:
+        rc = 1
+        steps.append(f"FAIL leftover qemu processes {left}")
+    print("UI DRIVE HIST " + ("PASS" if rc == 0 else
+                              "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_dns2():
+    """DNS-S2: the guest's own resolver becomes the
+    browser serial path's first route. Local legs (this
+    sandbox starves every host UDP sendto, so slirp can
+    never deliver the guest's query anywhere - the
+    resolver cannot answer here): a named-host
+    navigation must print UI DNS fail, then the
+    UI DNS fallback marker, and still load through the
+    proxy; a second navigation inside the negative
+    cache window must print UI DNS neghit and fall back
+    again. A literal-IP navigation must produce no DNS
+    markers at all and load through the proxy as
+    always. If a future environment lets UDP through,
+    the ok/hit markers are accepted instead and the
+    loads must still complete (direct route). The
+    direct-route legs themselves - fixture resolver
+    with cache/CNAME/bad-txid cases plus the real
+    example.com over the production build - are
+    verified on the spare host, where UDP is
+    unrestricted (state/dns-s2/spare/).
+    Evidence: logs/parallel-dns2-serial.log,
+    logs/parallel-dns2-proxy.log."""
+    tag = "parallel-dns2"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    proxy = subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-proxy.py"),
+         proxylog, "8126"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    site = subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-test-site.py"),
+         sitelog, "8130"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    qemu = None
+    qmp = None
+    rc = 1
+    try:
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps = ["web proxy :8126 + test site :8130 up"]
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        steps.append("browser open ok")
+
+        def serial():
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+
+        def navigate(text):
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)  # clear the field,
+                                        # as main_web does
+            off = _log_size(log)
+            type_rich(qmp, text)
+            qmp.key("ret")
+            return _wait_web_load(log, off, 180)
+
+        # --- leg A: literal-IP navigation stays on the
+        # proxy route and never touches the resolver ---
+        m = navigate("127.0.0.1:8130/index.html")
+        if m.get("status") != 200:
+            raise RuntimeError(f"literal leg status "
+                               f"{m.get('status')}")
+        s = serial()
+        if "UI DNS" in s:
+            raise RuntimeError("literal-IP navigation "
+                               "produced DNS markers")
+        steps.append("literal-IP leg: page via proxy, "
+                     "zero DNS markers")
+
+        # --- leg B: named host, first navigation ---
+        m = navigate("example.com")
+        if m.get("status") != 200 or \
+                m.get("title") != "Example Domain":
+            raise RuntimeError(f"named leg 1: status "
+                               f"{m.get('status')} title "
+                               f"{m.get('title')!r}")
+        s = serial()
+        if "UI DNS ok name=example.com ip=" in s:
+            route = "direct"
+            steps.append("named leg 1: resolver answered, "
+                         "direct route taken")
+        elif "UI DNS fail name=example.com" in s and \
+                "UI DNS fallback host=example.com " \
+                "via=proxy" in s:
+            route = "fallback"
+            steps.append("named leg 1: resolver starved "
+                         "(sandbox UDP), fallback marker "
+                         "printed, page via proxy")
+            with open(proxylog, "rb") as f:
+                pl = f.read().decode("utf-8", "replace")
+            if "example.com" not in pl:
+                raise RuntimeError("proxy log lacks the "
+                                   "example.com fetch the "
+                                   "fallback claims")
+            steps.append("proxy log confirms the "
+                         "fallback fetch")
+        else:
+            raise RuntimeError("named leg 1: no DNS route "
+                               "evidence in serial log")
+
+        # --- leg C: same host again - the cache speaks
+        # (positive hit on the direct route, negative
+        # hit on the fallback route) ---
+        m = navigate("example.com")
+        if m.get("status") != 200 or \
+                m.get("title") != "Example Domain":
+            raise RuntimeError(f"named leg 2: status "
+                               f"{m.get('status')} title "
+                               f"{m.get('title')!r}")
+        s = serial()
+        if route == "direct":
+            if "UI DNS hit name=example.com" not in s:
+                raise RuntimeError("named leg 2: no "
+                                   "positive cache hit "
+                                   "marker")
+            steps.append("named leg 2: positive cache "
+                         "hit (UI DNS hit)")
+        else:
+            if "UI DNS neghit name=example.com" not in s:
+                raise RuntimeError("named leg 2: no "
+                                   "negative cache hit "
+                                   "marker")
+            if s.count("UI DNS fallback "
+                       "host=example.com") < 2:
+                raise RuntimeError("named leg 2: fallback "
+                                   "marker did not repeat")
+            steps.append("named leg 2: negative cache "
+                         "hit (UI DNS neghit), fallback "
+                         "repeated without a new stall")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-ext.ppm")
+        size = ppm_to_png(f"/tmp/{tag}-ext.ppm",
+                          os.path.join(RESULTS,
+                                       f"{tag}-ext.png"))
+        steps.append(f"{tag}-ext.png {size[0]}x{size[1]}")
+        rc = 0
+        print("UI DRIVE DNS2 PASS")
+        for s2 in steps:
+            print(" -", s2)
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        proxy.terminate()
+        site.terminate()
+    return rc
+
+
+def main_ipv6peer():
+    """IPV6-S1 positive legs against a virtual peer
+    (tools/ipv6-peer.py) on QEMU's socket netdev - the
+    local environment where every v6 leg can pass:
+    slirp forwards no DNS here (sandbox UDP block) and
+    does not answer ICMPv6 echo, so the slirp mode
+    (ipv6) proves the fallbacks while this mode proves
+    the round trips.
+
+    - leg P1: example.com in the browser - the peer's
+      v4 DNS answers A with NODATA, the guest falls
+      through to AAAA (RDNSS server from the peer's
+      RA), gets 2001:db8:1::99, and loads the peer's
+      page over TCP6. No fallback marker may appear.
+    - leg P2: http://[2001:db8:1::99]:8131/v6.html
+      loads over TCP6 as well.
+    - leg P3: the store refresh probe pings the
+      peer's link-local router address (echo round
+      trip) and prints the positive AAAA verdict.
+    Evidence: logs/parallel-ipv6peer-serial.log,
+    logs/parallel-ipv6peer-peer.log."""
+    tag = "parallel-ipv6peer"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    peerlog = os.path.join(ROOT, "logs", f"{tag}-peer.log")
+    if os.path.exists(peerlog):
+        os.unlink(peerlog)
+    os.makedirs(RESULTS, exist_ok=True)
+    peer = subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "ipv6-peer.py"),
+         peerlog, "10098"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    qemu = None
+    qmp = None
+    rc = 1
+    try:
+        steps = ["ipv6 peer up (router/DNS/HTTP on "
+                 "2001:db8:1::99 + fe80::99)"]
+        if os.path.exists(log):
+            os.unlink(log)
+        if os.path.exists(SOCK):
+            os.unlink(SOCK)
+        argv = [
+            "qemu-system-aarch64",
+            "-machine", "virt,gic-version=3",
+            "-cpu", "cortex-a72",
+            "-m", "512M",
+            "-display", "none",
+            "-serial", f"file:{log}",
+            "-kernel", os.path.join(HERE, "Image"),
+            "-device", "virtio-gpu-device,xres=1080,"
+                       "yres=2400",
+            "-device", "virtio-tablet-device",
+            "-device", "virtio-keyboard-device",
+            "-netdev", "socket,id=n0,"
+                       "listen=127.0.0.1:10098",
+            "-device", "virtio-net-device,netdev=n0",
+            "-qmp", f"unix:{SOCK},server,nowait",
+        ]
+        qemu = subprocess.Popen(argv)
+        for _ in range(100):
+            if os.path.exists(SOCK):
+                break
+            if qemu.poll() is not None:
+                raise RuntimeError("qemu exited early "
+                                   f"rc={qemu.returncode}")
+            time.sleep(0.1)
+        qmp = QMP(SOCK)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached "
+                               "UI READY")
+        # the home screen's own boot fetch (weather)
+        # runs first; let it settle before tapping -
+        # against the peer its connect is refused at
+        # once, so this is quick
+        wait_serial("UI WX fetch=", 60, log)
+        open_home_app(qmp, log, "browser")
+        steps.append("browser open ok")
+
+        def serial():
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+
+        def navigate(text):
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log)
+            type_rich(qmp, text)
+            qmp.key("ret")
+            return _wait_web_load(log, off, 180)
+
+        # --- leg P1: A NODATA -> AAAA positive ->
+        # TCP6 page, no fallback anywhere ---
+        m = navigate("example.com")
+        if m.get("status") != 200 or \
+                m.get("title") != "IPv6 Fixture Page":
+            raise RuntimeError(f"peer named leg: status "
+                               f"{m.get('status')} title "
+                               f"{m.get('title')!r}")
+        s = serial()
+        if "UI DNS fail name=example.com" not in s:
+            raise RuntimeError("peer named leg: the A "
+                               "NODATA did not surface as "
+                               "UI DNS fail")
+        if "UI DNS6 ok name=example.com " \
+                "ip6=2001:db8:1::99" not in s:
+            raise RuntimeError("peer named leg: no "
+                               "positive AAAA marker")
+        if "UI DNS fallback host=example.com" in s:
+            raise RuntimeError("peer named leg: fallback "
+                               "marker appeared on the "
+                               "positive route")
+        if "UI NET6 slaac ip6=2001:db8:1:" not in s:
+            raise RuntimeError("peer named leg: no "
+                               "SLAAC address from the "
+                               "peer's RA")
+        steps.append("named leg: A NODATA -> AAAA "
+                     "2001:db8:1::99 -> page over TCP6, "
+                     "zero fallback markers")
+
+        # --- leg P2: bracketed literal to the peer ---
+        m = navigate("http://[2001:db8:1::99]:8131/"
+                     "v6.html")
+        if m.get("status") != 200 or \
+                m.get("title") != "IPv6 Fixture Page":
+            raise RuntimeError(f"peer literal leg: "
+                               f"status {m.get('status')} "
+                               f"title {m.get('title')!r}")
+        steps.append("literal leg: [2001:db8:1::99]:8131 "
+                     "page over TCP6")
+
+        # --- leg P3: store probe - ping6 round trip +
+        # positive AAAA verdict ---
+        qmp.key("esc")
+        if not wait_serial("UI BACK state=home", 30, log):
+            raise RuntimeError("ESC did not return home")
+        qmp.tap(*icon_center(7))
+        if not wait_serial("UI OPEN app=store", 30, log):
+            raise RuntimeError("store app did not open")
+        time.sleep(0.6)
+        qmp.tap(872, 140)  # refresh (see main_net)
+        deadline = time.time() + 150
+        ping6_ok = aaaa_ok = False
+        while time.time() < deadline:
+            s = serial()
+            ping6_ok = "UI NET6 ping6 ip6=fe80::99 ok" in s
+            aaaa_ok = ("UI NET6 aaaa name=example.com "
+                       "ip6=2001:db8:1::99") in s
+            if ping6_ok and aaaa_ok:
+                break
+            time.sleep(1.0)
+        if not ping6_ok:
+            raise RuntimeError("store probe: no ping6 "
+                               "round trip to fe80::99")
+        if not aaaa_ok:
+            raise RuntimeError("store probe: no positive "
+                               "AAAA verdict")
+        steps.append("store probe: ping6 fe80::99 ok "
+                     "(echo round trip), AAAA "
+                     "example.com -> 2001:db8:1::99")
+        with open(peerlog, "rb") as f:
+            pl = f.read().decode("utf-8", "replace")
+        for want in ("ECHO", "DNS6 qtype=28 "
+                             "name=example.com",
+                     "TCP GET"):
+            if want not in pl:
+                raise RuntimeError(f"peer log lacks "
+                                   f"{want!r}")
+        steps.append("peer log confirms echo, AAAA "
+                     "query and TCP fetches")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-ext.ppm")
+        size = ppm_to_png(f"/tmp/{tag}-ext.ppm",
+                          os.path.join(RESULTS,
+                                       f"{tag}-ext.png"))
+        steps.append(f"{tag}-ext.png {size[0]}x{size[1]}")
+        rc = 0
+        print("UI DRIVE IPV6PEER PASS")
+        for s2 in steps:
+            print(" -", s2)
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        peer.terminate()
+    return rc
+
+
+def main_ipv6eng():
+    """IPV6-S2: the engines go dual-stack, proven against
+    the IPV6-S1 virtual peer (tools/ipv6-peer.py with
+    the S2 services: path-aware HTTP, a keep-alive
+    port, a WebSocket port, and TLS ports via
+    MemoryBIO - good cert on 8443/8445, wrong-name
+    cert on 8444). Every leg runs on the direct v6
+    route: no UI DNS fallback marker for example.com
+    or the literal may appear anywhere in the run.
+
+    - E1 plain engine, named: example.com:8131
+      /multi6.html - A NODATA -> AAAA -> 3 images over
+      TCP6 through the parallel image engine.
+    - E2 plain engine, literal: the same page shape
+      with [2001:db8:1::99] image URLs.
+    - E3 JSF http: fetch() to the named host and to
+      the literal, both over TCP6.
+    - E4 plain pool: example.com:8133/pool6.html -
+      5 keep-alive images; a "UI WEB pool hit http"
+      marker must appear and the peer must see the 5
+      GETs on at most 4 connections.
+    - E5 TLS engine: example.com:8443/tmulti6.html -
+      tls ok anchor=test, 5 images ok, a
+      "UI WEB pool hit https" marker (a v6-opened
+      session claimed by a v6 attempt).
+    - E6 JSF https: fetch() on the TLS page rides
+      the engine's AAAA route.
+    - E7 wrong-name cert on the AAAA route:
+      example.com:8444 must fail with tls err=cert
+      (and, per the global rule, no fallback marker).
+    - E8 https literal: [2001:db8:1::99]:8443 page
+      loads - the cert carries the v6 IP SAN and the
+      TLS profile now matches it.
+    - E9 WS legs: ws://example.com:8132 (named AAAA)
+      and ws://[2001:db8:1::99]:8132 (literal) on
+      ws6.html, wss://example.com:8445 (AAAA + TLS)
+      on ws6b.html - the guest caps a page at
+      JS_WS_MAXCONN=2 WebSocket records for the
+      page's lifetime, so three sockets cannot share
+      one page (pre-existing WS-S1 design).
+    Evidence: logs/parallel-ipv6eng-serial.log,
+    logs/parallel-ipv6eng-peer.log."""
+    tag = "parallel-ipv6eng"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    peerlog = os.path.join(ROOT, "logs", f"{tag}-peer.log")
+    if os.path.exists(peerlog):
+        os.unlink(peerlog)
+    os.makedirs(RESULTS, exist_ok=True)
+    tls1 = os.path.join(ROOT, "state", "tls-s1")
+    s2 = os.path.join(ROOT, "state", "ipv6-s2")
+    peer = subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "ipv6-peer.py"),
+         peerlog, "10099",
+         os.path.join(s2, "peer6.crt"),
+         os.path.join(s2, "peer6.key"),
+         os.path.join(s2, "peer6bad.crt"),
+         os.path.join(s2, "peer6bad.key")],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    qemu = None
+    qmp = None
+    rc = 1
+    try:
+        steps = ["ipv6 peer up (S2 services: HTTP/KA/WS/"
+                 "TLS on 2001:db8:1::99)"]
+        if os.path.exists(log):
+            os.unlink(log)
+        if os.path.exists(SOCK):
+            os.unlink(SOCK)
+        argv = [
+            "qemu-system-aarch64",
+            "-machine", "virt,gic-version=3",
+            "-cpu", "cortex-a72",
+            "-m", "512M",
+            "-display", "none",
+            "-serial", f"file:{log}",
+            "-kernel", os.path.join(HERE, "Image"),
+            "-device", "virtio-gpu-device,xres=1080,"
+                       "yres=2400",
+            "-device", "virtio-tablet-device",
+            "-device", "virtio-keyboard-device",
+            "-netdev", "socket,id=n0,"
+                       "listen=127.0.0.1:10099",
+            "-device", "virtio-net-device,netdev=n0",
+            "-qmp", f"unix:{SOCK},server,nowait",
+        ]
+        qemu = subprocess.Popen(argv)
+        for _ in range(100):
+            if os.path.exists(SOCK):
+                break
+            if qemu.poll() is not None:
+                raise RuntimeError("qemu exited early "
+                                   f"rc={qemu.returncode}")
+            time.sleep(0.1)
+        qmp = QMP(SOCK)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached "
+                               "UI READY")
+        wait_serial("UI WX fetch=", 60, log)
+        open_home_app(qmp, log, "browser")
+        steps.append("browser open ok")
+
+        def serial():
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+
+        def peer_log():
+            try:
+                with open(peerlog, "rb") as f:
+                    return f.read().decode("utf-8",
+                                           "replace")
+            except FileNotFoundError:
+                return ""
+
+        def wait_text(needle, timeout, src=serial):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                if needle in src():
+                    return True
+                time.sleep(0.5)
+            return False
+
+        def navigate(text):
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log)
+            type_rich(qmp, text)
+            qmp.key("ret")
+            return _wait_web_load(log, off, 240)
+
+        # --- E1: plain engine, named host over AAAA ---
+        m = navigate("http://example.com:8131/multi6.html")
+        if m.get("status") != 200 or \
+                m.get("title") != "IPv6 Engine Multi":
+            raise RuntimeError(f"E1: status "
+                               f"{m.get('status')} title "
+                               f"{m.get('title')!r}")
+        if not wait_text("UI WEB imgs n=3 ok=3", 120):
+            raise RuntimeError("E1: image summary missing")
+        s = serial()
+        if "UI DNS6 ok name=example.com " \
+                "ip6=2001:db8:1::99" not in s:
+            raise RuntimeError("E1: no positive AAAA "
+                               "marker")
+        if "TCP GET /i/2.png" not in peer_log():
+            raise RuntimeError("E1: peer did not serve "
+                               "the images")
+        steps.append("E1 plain engine named: AAAA -> "
+                     "3 images over TCP6")
+
+        # --- E2: plain engine, bracketed literal ---
+        m = navigate("http://[2001:db8:1::99]:8131/"
+                     "litmulti6.html")
+        if m.get("status") != 200 or \
+                m.get("title") != "IPv6 Literal Multi":
+            raise RuntimeError(f"E2: status "
+                               f"{m.get('status')} title "
+                               f"{m.get('title')!r}")
+        if not wait_text("UI WEB imgs n=3 ok=3", 120):
+            raise RuntimeError("E2: image summary missing")
+        if serial().count("UI WEB imgs n=3 ok=3") < 2:
+            raise RuntimeError("E2: second image summary "
+                               "missing")
+        steps.append("E2 plain engine literal: 3 images "
+                     "over TCP6")
+
+        # --- E3: JSF http fetch, named + literal ---
+        m = navigate("http://example.com:8131/fetch6.html")
+        if m.get("status") != 200:
+            raise RuntimeError(f"E3: status "
+                               f"{m.get('status')}")
+        if not wait_text("fetch6 named ", 120):
+            raise RuntimeError("E3: named fetch never "
+                               "delivered")
+        if not wait_text("fetch6 lit ", 60):
+            raise RuntimeError("E3: literal fetch never "
+                               "delivered")
+        steps.append("E3 JSF http: fetch named + literal "
+                     "over TCP6")
+
+        # --- E4: plain pool over v6 ---
+        m = navigate("http://example.com:8133/pool6.html")
+        if m.get("status") != 200 or \
+                m.get("title") != "IPv6 Pool":
+            raise RuntimeError(f"E4: status "
+                               f"{m.get('status')} title "
+                               f"{m.get('title')!r}")
+        if not wait_text("UI WEB imgs n=5 ok=5", 120):
+            raise RuntimeError("E4: image summary missing")
+        if "UI WEB pool hit http" not in serial():
+            raise RuntimeError("E4: no plain pool hit "
+                               "over v6")
+        ka = [ln for ln in peer_log().splitlines()
+              if "KA GET /k/" in ln]
+        if len(ka) != 5:
+            raise RuntimeError(f"E4: peer saw {len(ka)} "
+                               "keep-alive GETs, want 5")
+        conns = {ln.rsplit("conn ", 1)[1] for ln in ka}
+        if len(conns) > 4:
+            raise RuntimeError(f"E4: 5 GETs spread over "
+                               f"{len(conns)} connections "
+                               "- no reuse")
+        steps.append(f"E4 plain pool: 5 GETs on "
+                     f"{len(conns)} v6 connections, "
+                     "pool hit marked")
+
+        # --- E5: TLS engine over AAAA + TLS pool ---
+        m = navigate("https://example.com:8443/"
+                     "tmulti6.html")
+        if m.get("status") != 200 or \
+                m.get("title") != "IPv6 TLS Multi":
+            raise RuntimeError(f"E5: status "
+                               f"{m.get('status')} title "
+                               f"{m.get('title')!r}")
+        if not wait_text("UI WEB imgs n=5 ok=5", 180):
+            raise RuntimeError("E5: image summary missing")
+        s = serial()
+        if "UI WEB tls ok" not in s or \
+                "anchor=test" not in s:
+            raise RuntimeError("E5: no tls ok anchor=test")
+        if "UI WEB tls err" in s:
+            raise RuntimeError("E5: a tls err marker "
+                               "appeared")
+        if "UI WEB pool hit https" not in s:
+            raise RuntimeError("E5: no TLS pool hit "
+                               "over v6")
+        pl = peer_log()
+        if "TLS6 handshake ok port 8443" not in pl or \
+                "TLS6 GET /i/4.png" not in pl:
+            raise RuntimeError("E5: peer TLS evidence "
+                               "missing")
+        steps.append("E5 TLS engine: AAAA -> 5 images, "
+                     "tls ok anchor=test, pool hit https")
+
+        # --- E6: JSF https fetch over AAAA ---
+        m = navigate("https://example.com:8443/tjs6.html")
+        if m.get("status") != 200:
+            raise RuntimeError(f"E6: status "
+                               f"{m.get('status')}")
+        if not wait_text("tjs6 fetch ", 120):
+            raise RuntimeError("E6: https fetch never "
+                               "delivered")
+        steps.append("E6 JSF https: fetch over AAAA")
+
+        # --- E7: wrong-name certificate on 8444 ---
+        off = _log_size(log)
+        try:
+            m = navigate("https://example.com:8444/")
+            bad_status = m.get("status")
+        except RuntimeError:
+            bad_status = "timeout"
+        seg = serial()[off:]
+        if bad_status == 200:
+            raise RuntimeError("E7: the wrong-name page "
+                               "LOADED - cert check lost")
+        if "UI WEB tls err=cert" not in serial():
+            raise RuntimeError("E7: no tls err=cert "
+                               "marker")
+        steps.append(f"E7 bad cert: status {bad_status}, "
+                     "tls err=cert, no fallback")
+
+        # --- E8: https literal with a v6 IP SAN ---
+        m = navigate("https://[2001:db8:1::99]:8443/"
+                     "tpage.html")
+        if m.get("status") != 200 or \
+                m.get("title") != "IPv6 TLS Page":
+            raise RuntimeError(f"E8: status "
+                               f"{m.get('status')} title "
+                               f"{m.get('title')!r}")
+        steps.append("E8 https literal: v6 IP SAN "
+                     "matched, page over TCP6")
+
+        # --- E9: WebSocket legs (named, literal, wss) --
+        # Two pages: the guest caps a page at
+        # JS_WS_MAXCONN=2 WebSocket records for its
+        # whole lifetime (WS-S1 design), so the plain
+        # pair rides ws6.html and the wss leg rides
+        # ws6b.html.
+        m = navigate("http://example.com:8131/ws6.html")
+        if m.get("status") != 200:
+            raise RuntimeError(f"E9: status "
+                               f"{m.get('status')}")
+        for needle in ("ws6 named echo ws6-named",
+                       "ws6 lit echo ws6-lit",
+                       "ws6 plain done"):
+            if not wait_text(needle, 120):
+                raise RuntimeError(f"E9: {needle!r} never "
+                                   "appeared")
+        m = navigate("http://example.com:8131/ws6b.html")
+        if m.get("status") != 200:
+            raise RuntimeError(f"E9b: status "
+                               f"{m.get('status')}")
+        for needle in ("ws6 wss echo ws6-wss",
+                       "ws6 wss done"):
+            if not wait_text(needle, 120):
+                raise RuntimeError(f"E9b: {needle!r} never "
+                                   "appeared")
+        pl = peer_log()
+        for want in ("WS6 open port 8132",
+                     "WS6 open port 8445",
+                     "WS6 echo ws6-wss"):
+            if want not in pl:
+                raise RuntimeError(f"E9: peer log lacks "
+                                   f"{want!r}")
+        steps.append("E9 WS: named AAAA + literal + wss "
+                     "echoes all over v6 (two pages, the "
+                     "per-page 2-socket cap)")
+
+        # --- global: no fallback anywhere ---
+        s = serial()
+        for bad in ("UI DNS fallback host=example.com",
+                    "UI DNS fallback "
+                    "host=[2001:db8:1::99]"):
+            if bad in s:
+                raise RuntimeError(f"global: {bad!r} "
+                                   "appeared - a leg "
+                                   "silently rerouted")
+        steps.append("global: zero DNS fallback markers "
+                     "for example.com / the literal")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-ext.ppm")
+        size = ppm_to_png(f"/tmp/{tag}-ext.ppm",
+                          os.path.join(RESULTS,
+                                       f"{tag}-ext.png"))
+        steps.append(f"{tag}-ext.png {size[0]}x{size[1]}")
+        rc = 0
+        print("UI DRIVE IPV6ENG PASS")
+        for s2 in steps:
+            print(" -", s2)
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        peer.terminate()
+    return rc
+
+
+def main_ipv6():
+    """IPV6-S1: IPv6 dual-stack basics. Local legs (this
+    sandbox starves every host UDP sendto, so slirp can
+    forward no DNS query, v4 or v6 - the AAAA positive
+    leg runs on the spare host, state/ipv6-s1/spare/):
+
+    - leg A: a named-host navigation (example.com) must
+      try A, fail (sandbox), then try AAAA, fail, print
+      exactly the DNS-S2 fallback marker and still load
+      through the proxy. The v6 bring-up markers must
+      show the EUI-64 link-local and either a SLAAC
+      global from slirp's RA or an honest ra none.
+    - leg B: http://[fec0::2]:8131/v6.html must load
+      over TCP6 from the dual-stack fixture: status
+      200, the fixture title, an NDP resolution marker
+      for fec0::2 in the serial log, and an AF_INET6
+      request line in the fixture's own log.
+    - leg C: the store refresh probe must print the
+      ping6 verdict for the RA's router and the AAAA
+      verdict for example.com (fail locally - the
+      query cannot leave the sandbox; ok on the spare
+      host).
+    Evidence: logs/parallel-ipv6-serial.log,
+    logs/parallel-ipv6-proxy.log,
+    logs/parallel-ipv6-fixture.log."""
+    tag = "parallel-ipv6"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    fxlog = os.path.join(ROOT, "logs", f"{tag}-fixture.log")
+    for p in (proxylog, fxlog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    proxy = subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-proxy.py"),
+         proxylog, "8126"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    fx = subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "ipv6-fixture.py"),
+         fxlog, "8131"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    qemu = None
+    qmp = None
+    rc = 1
+    try:
+        for port, name in ((8126, "web proxy"),
+                           (8131, "ipv6 fixture")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps = ["web proxy :8126 + ipv6 fixture :8131 up"]
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        steps.append("browser open ok")
+
+        def serial():
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+
+        def navigate(text):
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log)
+            type_rich(qmp, text)
+            qmp.key("ret")
+            return _wait_web_load(log, off, 180)
+
+        # --- leg A: named host - A fails, AAAA is
+        # asked, the fallback marker closes the route
+        # decision, the page still loads via proxy ---
+        m = navigate("example.com")
+        if m.get("status") != 200 or \
+                m.get("title") != "Example Domain":
+            raise RuntimeError(f"named leg: status "
+                               f"{m.get('status')} title "
+                               f"{m.get('title')!r}")
+        s = serial()
+        if "UI DNS ok name=example.com ip=" in s:
+            steps.append("named leg: resolver answered A, "
+                         "direct route (UDP-friendly "
+                         "environment); AAAA not needed")
+        elif "UI DNS fail name=example.com" in s:
+            if "UI DNS6 fail name=example.com" not in s:
+                raise RuntimeError("named leg: A failed "
+                                   "but no AAAA attempt "
+                                   "followed")
+            if "UI DNS fallback host=example.com " \
+                    "via=proxy" not in s:
+                raise RuntimeError("named leg: no "
+                                   "fallback marker after "
+                                   "the AAAA attempt")
+            if s.index("UI DNS6 fail name=example.com") > \
+                    s.index("UI DNS fallback "
+                            "host=example.com"):
+                raise RuntimeError("named leg: fallback "
+                                   "marker preceded the "
+                                   "AAAA attempt")
+            steps.append("named leg: A fail -> AAAA fail "
+                         "-> fallback marker -> page "
+                         "via proxy (a redirect "
+                         "refetch may repeat the cycle, "
+                         "as on the A-only path)")
+        else:
+            raise RuntimeError("named leg: no DNS route "
+                               "evidence in serial log")
+        if "UI NET6 ll ip6=fe80::" not in s:
+            raise RuntimeError("no link-local marker "
+                               "(UI NET6 ll)")
+        if "UI NET6 slaac ip6=fec0::" in s:
+            steps.append("SLAAC global from slirp RA "
+                         "(UI NET6 slaac ip6=fec0::...)")
+        elif "UI NET6 ra none" in s:
+            steps.append("no RA answered: UI NET6 ra "
+                         "none (honest marker)")
+        else:
+            raise RuntimeError("no SLAAC/ra-none marker")
+
+        # --- leg B: bracketed v6 literal over TCP6 ---
+        m = navigate("http://[fec0::2]:8131/v6.html")
+        if m.get("status") != 200 or \
+                m.get("title") != "IPv6 Fixture Page":
+            raise RuntimeError(f"v6 literal leg: status "
+                               f"{m.get('status')} title "
+                               f"{m.get('title')!r}")
+        s = serial()
+        if "UI NET6 ndp ip6=fec0::2 mac=" not in s:
+            raise RuntimeError("v6 literal leg: no NDP "
+                               "resolution of fec0::2")
+        with open(fxlog, "rb") as f:
+            fl = f.read().decode("utf-8", "replace")
+        if "AF_INET6" not in fl or "/v6.html" not in fl:
+            raise RuntimeError("fixture log lacks the "
+                               "AF_INET6 /v6.html request")
+        steps.append("v6 literal leg: [fec0::2]:8131 "
+                     "page over TCP6, NDP marker + "
+                     "fixture AF_INET6 log line")
+
+        # --- leg C: store refresh probe (ping6 +
+        # AAAA verdicts) ---
+        qmp.key("esc")
+        if not wait_serial("UI BACK state=home", 30, log):
+            raise RuntimeError("ESC did not return home")
+        qmp.tap(*icon_center(7))
+        if not wait_serial("UI OPEN app=store", 30, log):
+            raise RuntimeError("store app did not open")
+        time.sleep(0.6)
+        qmp.tap(872, 140)  # refresh (see main_net)
+        deadline = time.time() + 150
+        ping6_verdict = None
+        aaaa_verdict = None
+        while time.time() < deadline:
+            s = serial()
+            if "UI NET6 ping6 fail" in s:
+                ping6_verdict = "fail"
+            elif "UI NET6 ping6 ip6=" in s:
+                ping6_verdict = "ok"
+            if "UI NET6 aaaa name=example.com ip6=" in s:
+                aaaa_verdict = "ok"
+            elif "UI NET6 aaaa fail" in s:
+                aaaa_verdict = "fail"
+            if ping6_verdict and aaaa_verdict:
+                break
+            time.sleep(1.0)
+        if not ping6_verdict:
+            raise RuntimeError("store probe: no ping6 "
+                               "verdict marker")
+        if not aaaa_verdict:
+            raise RuntimeError("store probe: no AAAA "
+                               "verdict marker")
+        steps.append(f"store probe: ping6 router "
+                     f"{ping6_verdict}, AAAA example.com "
+                     f"{aaaa_verdict} (fail expected in "
+                     f"this sandbox; the positive AAAA "
+                     f"leg runs on the spare host)")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-ext.ppm")
+        size = ppm_to_png(f"/tmp/{tag}-ext.ppm",
+                          os.path.join(RESULTS,
+                                       f"{tag}-ext.png"))
+        steps.append(f"{tag}-ext.png {size[0]}x{size[1]}")
+        rc = 0
+        print("UI DRIVE IPV6 PASS")
+        for s2 in steps:
+            print(" -", s2)
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        proxy.terminate()
+        fx.terminate()
+    return rc
+
+
+def main_dns3():
+    """DNS-S3: the resolver reaches the parallel engines.
+    Local legs only (this sandbox starves host UDP, so
+    the guest resolver can never answer here - the
+    direct-route legs run on the spare host,
+    state/dns-s3/spare/): every engine leg against the
+    NAMED host 'localhost' must print the DNS fail (or
+    neghit) evidence plus one UI DNS fallback marker
+    per attempt, and still load through the proxy.
+
+    - leg H1: http://localhost:8131/multi.html - the
+      serial document load, four parallel plain-engine
+      images and one JSF http fetch; the fallback
+      marker must appear at least five times (document
+      + images + fetch), all four images ok, the fetch
+      delivers its JSON, and the proxy log shows the
+      absolute-form fetches.
+    - leg H2: https://localhost:8453/tmulti.html - the
+      serial document load plus four TLS-engine images;
+      tls ok with anchor=test, all four images ok, and
+      the proxy log shows the CONNECT localhost:8453
+      tunnels the fallback claims.
+    If a future environment lets UDP through, the ok
+    markers are accepted instead and the loads must
+    still complete (direct route, no proxy evidence
+    required).
+    Evidence: logs/parallel-dns3-serial.log,
+    logs/parallel-dns3-proxy.log,
+    logs/parallel-dns3-fixture.log."""
+    tag = "parallel-dns3"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs",
+                            f"{tag}-proxy.log")
+    fxlog = os.path.join(ROOT, "logs",
+                         f"{tag}-fixture.log")
+    for p in (proxylog, fxlog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    tls1 = os.path.join(ROOT, "state", "tls-s1")
+    dns3 = os.path.join(ROOT, "state", "dns-s3")
+    proxy = subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "web-proxy.py"),
+         proxylog, "8126"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    fx = subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "dns3-fixture.py"),
+         fxlog,
+         os.path.join(tls1, "srv-rsa.crt"),
+         os.path.join(tls1, "srv-rsa.key"),
+         os.path.join(dns3, "dns3bad.crt"),
+         os.path.join(dns3, "dns3bad.key")],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    qemu = None
+    qmp = None
+    rc = 1
+    try:
+        for port, name in ((8126, "web proxy"),
+                           (8131, "dns3 http"),
+                           (8453, "dns3 https"),
+                           (8454, "dns3 badcert")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps = ["web proxy :8126 + dns3 fixture "
+                 ":8131/:8453/:8454 up"]
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("kernel never reached "
+                               "UI READY")
+        open_home_app(qmp, log, "browser")
+        steps.append("browser open ok")
+
+        def serial():
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+
+        def wait_count(needle, n, timeout):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                if serial().count(needle) >= n:
+                    return True
+                time.sleep(0.5)
+            return False
+
+        def navigate(text):
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.4)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log)
+            type_rich(qmp, text)
+            qmp.key("ret")
+            return _wait_web_load(log, off, 240)
+
+        # --- leg H1: http multi-image page + JSF fetch
+        # on a named host, all through the engines ---
+        m = navigate("http://localhost:8131/multi.html")
+        if m.get("status") != 200 or \
+                m.get("title") != "DNS3 Multi Page":
+            raise RuntimeError(f"H1: status "
+                               f"{m.get('status')} title "
+                               f"{m.get('title')!r}")
+        if not wait_count("UI WEB imgs n=4 ok=4", 1, 120):
+            raise RuntimeError("H1: image summary "
+                               "'imgs n=4 ok=4' missing")
+        if not wait_count("dns3-1", 1, 60):
+            raise RuntimeError("H1: JSF fetch body "
+                               "(dns3-1) never logged")
+        s = serial()
+        if "UI DNS ok name=localhost ip=" in s:
+            route = "direct"
+            steps.append("H1: resolver answered - "
+                         "direct route (env lets UDP "
+                         "through)")
+        elif "UI DNS fail name=localhost" in s or \
+                "UI DNS neghit name=localhost" in s:
+            route = "fallback"
+            fb = s.count("UI DNS fallback "
+                         "host=localhost")
+            if fb < 5:
+                raise RuntimeError(f"H1: only {fb} "
+                                   "fallback markers "
+                                   "(want >= 5: document "
+                                   "+ 4 images + fetch)")
+            steps.append(f"H1: fallback markers x{fb} "
+                         "(document + images + fetch), "
+                         "page + 4 images + fetch via "
+                         "proxy")
+            with open(proxylog, "rb") as f:
+                pl = f.read().decode("utf-8", "replace")
+            for u in ("http://localhost:8131/multi.html",
+                      "http://localhost:8131/i/0.png",
+                      "http://localhost:8131/i/3.png",
+                      "http://localhost:8131/japi/1.json"):
+                if u not in pl:
+                    raise RuntimeError(f"H1: proxy log "
+                                       f"lacks {u}")
+            steps.append("H1: proxy log confirms the "
+                         "engine fetches")
+        else:
+            raise RuntimeError("H1: no DNS route "
+                               "evidence in serial log")
+        with open(fxlog, "rb") as f:
+            fl = f.read().decode("utf-8", "replace")
+        for u in ("/multi.html", "/i/0.png", "/i/1.png",
+                  "/i/2.png", "/i/3.png", "/japi/1.json"):
+            if ("REQ 8131 " + u) not in fl:
+                raise RuntimeError(f"H1: fixture log "
+                                   f"lacks {u}")
+        steps.append("H1: fixture served document, "
+                     "4 images, fetch JSON")
+
+        # --- leg H2: https multi-image page through
+        # the TLS engine on a named host ---
+        m = navigate("https://localhost:8453/tmulti.html")
+        if m.get("status") != 200 or \
+                m.get("title") != "DNS3 TLS Multi Page":
+            raise RuntimeError(f"H2: status "
+                               f"{m.get('status')} title "
+                               f"{m.get('title')!r}")
+        if not wait_count("UI WEB imgs n=4 ok=4", 2, 120):
+            raise RuntimeError("H2: second 'imgs n=4 "
+                               "ok=4' summary missing")
+        s = serial()
+        if "UI WEB tls ok" not in s or \
+                "anchor=test" not in s:
+            raise RuntimeError("H2: no tls ok "
+                               "anchor=test marker")
+        if "UI WEB tls err" in s:
+            raise RuntimeError("H2: a tls err marker "
+                               "appeared on the good page")
+        if route == "fallback":
+            with open(proxylog, "rb") as f:
+                pl = f.read().decode("utf-8", "replace")
+            if "CONNECT localhost:8453" not in pl:
+                raise RuntimeError("H2: proxy log lacks "
+                                   "CONNECT "
+                                   "localhost:8453")
+            steps.append("H2: TLS engine images via "
+                         "proxy CONNECT, tls ok "
+                         "anchor=test, 4 images ok")
+        else:
+            steps.append("H2: TLS engine images on the "
+                         "direct route, tls ok "
+                         "anchor=test, 4 images ok")
+        with open(fxlog, "rb") as f:
+            fl = f.read().decode("utf-8", "replace")
+        for u in ("/tmulti.html", "/i/0.png", "/i/1.png",
+                  "/i/2.png", "/i/3.png"):
+            if ("REQ 8453 " + u) not in fl:
+                raise RuntimeError(f"H2: fixture log "
+                                   f"lacks {u}")
+        steps.append("H2: fixture served document + "
+                     "4 TLS images")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-ext.ppm")
+        size = ppm_to_png(f"/tmp/{tag}-ext.ppm",
+                          os.path.join(RESULTS,
+                                       f"{tag}-ext.png"))
+        steps.append(f"{tag}-ext.png {size[0]}x{size[1]}")
+        rc = 0
+        print("UI DRIVE DNS3 PASS")
+        for s2 in steps:
+            print(" -", s2)
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        proxy.terminate()
+        fx.terminate()
+    return rc
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "ipv6eng":
+        sys.exit(main_ipv6eng())
+    if len(sys.argv) > 1 and sys.argv[1] == "ipv6peer":
+        sys.exit(main_ipv6peer())
+    if len(sys.argv) > 1 and sys.argv[1] == "ipv6":
+        sys.exit(main_ipv6())
+    if len(sys.argv) > 1 and sys.argv[1] == "dns3":
+        sys.exit(main_dns3())
+    if len(sys.argv) > 1 and sys.argv[1] == "dns2":
+        sys.exit(main_dns2())
+    if len(sys.argv) > 1 and sys.argv[1] == "style":
+        sys.exit(main_style())
+    if len(sys.argv) > 1 and sys.argv[1] == "tabs":
+        sys.exit(main_tabs())
+    if len(sys.argv) > 1 and sys.argv[1] == "dl":
+        sys.exit(main_dl())
+    if len(sys.argv) > 1 and sys.argv[1] == "hist":
+        sys.exit(main_hist())
     if len(sys.argv) > 1 and sys.argv[1] == "flexprobe":
         sys.exit(main_flexprobe())
     if len(sys.argv) > 1 and sys.argv[1] == "css8":
         sys.exit(main_css8())
     if len(sys.argv) > 1 and sys.argv[1] == "css9":
         sys.exit(main_css9())
+    if len(sys.argv) > 1 and sys.argv[1] == "grid2":
+        sys.exit(main_grid2())
     if len(sys.argv) > 1 and sys.argv[1] == "css7":
         sys.exit(main_css7())
     if len(sys.argv) > 1 and sys.argv[1] == "gifanim":
         sys.exit(main_gifanim())
+    if len(sys.argv) > 1 and sys.argv[1] == "gifgal":
+        sys.exit(main_gifgal())
     if len(sys.argv) > 1 and sys.argv[1] == "table":
         sys.exit(main_table())
     if len(sys.argv) > 1 and sys.argv[1] == "css4":
@@ -22712,6 +30083,18 @@ if __name__ == "__main__":
         sys.exit(main_resume())
     if len(sys.argv) > 1 and sys.argv[1] == "saveimg":
         sys.exit(main_saveimg())
+    if len(sys.argv) > 1 and sys.argv[1] == "webp":
+        sys.exit(main_webp())
+    if len(sys.argv) > 1 and sys.argv[1] == "webp2":
+        sys.exit(main_webp2())
+    if len(sys.argv) > 1 and sys.argv[1] == "anim":
+        sys.exit(main_anim())
+    if len(sys.argv) > 1 and sys.argv[1] == "canvas":
+        sys.exit(main_canvas())
+    if len(sys.argv) > 1 and sys.argv[1] == "canvas2":
+        sys.exit(main_canvas2())
+    if len(sys.argv) > 1 and sys.argv[1] == "storage":
+        sys.exit(main_storage())
     if len(sys.argv) > 1 and sys.argv[1] == "js":
         sys.exit(main_js())
     if len(sys.argv) > 1 and sys.argv[1] == "jsdom":
@@ -22724,10 +30107,16 @@ if __name__ == "__main__":
         sys.exit(main_jsnet())
     if len(sys.argv) > 1 and sys.argv[1] == "jsfetch":
         sys.exit(main_jsfetch())
+    if len(sys.argv) > 1 and sys.argv[1] == "jsfetch2":
+        sys.exit(main_jsfetch2())
+    if len(sys.argv) > 1 and sys.argv[1] == "jsxhr":
+        sys.exit(main_jsxhr())
     if len(sys.argv) > 1 and sys.argv[1] == "jspar":
         sys.exit(main_jspar())
     if len(sys.argv) > 1 and sys.argv[1] == "ws":
         sys.exit(main_ws())
+    if len(sys.argv) > 1 and sys.argv[1] == "dns4":
+        sys.exit(main_dns4())
     if len(sys.argv) > 1 and sys.argv[1] == "power":
         sys.exit(main_power())
     if len(sys.argv) > 1 and sys.argv[1] == "mail3":
@@ -22758,10 +30147,14 @@ if __name__ == "__main__":
         sys.exit(main_tlspar())
     if len(sys.argv) > 1 and sys.argv[1] == "chacha":
         sys.exit(main_chacha())
+    if len(sys.argv) > 1 and sys.argv[1] == "cha12":
+        sys.exit(main_cha12())
     if len(sys.argv) > 1 and sys.argv[1] == "http1":
         sys.exit(main_http1())
     if len(sys.argv) > 1 and sys.argv[1] == "http11":
         sys.exit(main_http11())
+    if len(sys.argv) > 1 and sys.argv[1] == "conn":
+        sys.exit(main_conn())
     if len(sys.argv) > 1 and sys.argv[1] == "imp":
         sys.exit(main_imp())
     if len(sys.argv) > 1 and sys.argv[1] == "cookies":
@@ -22774,6 +30167,8 @@ if __name__ == "__main__":
         sys.exit(main_search())
     if len(sys.argv) > 1 and sys.argv[1] == "ime":
         sys.exit(main_ime())
+    if len(sys.argv) > 1 and sys.argv[1] == "ime2":
+        sys.exit(main_ime2())
     if len(sys.argv) > 1 and sys.argv[1] == "nettiles":
         sys.exit(main_nettiles())
     if len(sys.argv) > 1 and sys.argv[1] == "sattiles":

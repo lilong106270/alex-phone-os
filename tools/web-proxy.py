@@ -288,7 +288,32 @@ def _open_upstream(host, port):
 
 
 class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.0"
+    # CONN-S1: the handler speaks HTTP/1.1 so a guest
+    # connection can carry more than one request - the
+    # pre-CONN-S1 guest always sent Connection: close
+    # and is unaffected; the pool guest's keep-alive
+    # requests now actually reuse the connection, and
+    # the CONN accept/close lines below count server-
+    # side connections for the drive's evidence.
+    protocol_version = "HTTP/1.1"
+
+    _conn_seq = 0
+    _conn_lock = threading.Lock()
+
+    def setup(self):
+        super().setup()
+        with Handler._conn_lock:
+            Handler._conn_seq += 1
+            self._conn_id = Handler._conn_seq
+        logline(f"CONN accept id={self._conn_id} "
+                f"from={self.client_address[0]}:"
+                f"{self.client_address[1]}")
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            logline(f"CONN close id={self._conn_id}")
 
     def log_message(self, *args):
         pass
@@ -323,6 +348,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400,
                             "absolute http(s):// URL required")
             return
+        if url.startswith("http://stream.test/"):
+            # FETCH-S2 fixture: slow streamed bodies
+            self._stream_fixture(url)
+            return
         if url.startswith("http://chunked.test/"):
             # HTTP11-S1 fixture: the one route where the
             # proxy itself speaks chunked to the guest
@@ -352,10 +381,15 @@ class Handler(BaseHTTPRequestHandler):
     # de-chunks and re-serves with a Content-Length. The
     # response is HTTP/1.1 with Transfer-Encoding:
     # chunked (one chunk carries an extension, trailer
-    # lines follow the terminal chunk) and the socket is
-    # then HELD OPEN for 45 s: a guest that finishes the
-    # load promptly proves its completion is framing-
-    # driven, exactly like the https fixture's hold. The
+    # lines follow the terminal chunk). HTTP11-S1 held
+    # the socket open for 45 s after the body to prove
+    # framing-driven completion; CONN-S1 retires the
+    # sleep - the handler simply returns and the
+    # connection stays open for the next request, so
+    # the proof is now twofold: the load finishes while
+    # the fixture connection is still open (no CONN
+    # close line for it), and a pooled guest may serve
+    # its next request on this very connection. The
     # drive reads the same URLs with a framing-aware
     # client to obtain the decoded bodies for its
     # expectations.
@@ -454,10 +488,68 @@ class Handler(BaseHTTPRequestHandler):
         out += b"0\r\nX-Trailer: proxy-end\r\n\r\n"
         self.connection.sendall(bytes(out))
         logline(f"WEB chunked-fixture {path} "
-                f"body={n} hold=45s")
-        time.sleep(45)
-        logline(f"WEB chunked-fixture {path} "
-                f"hold released")
+                f"body={n} stays-open conn="
+                f"{self._conn_id}")
+
+    # FETCH-S2 fixture: http://stream.test/* is served
+    # by the proxy itself as a SLOW stream - three body
+    # pieces 700 ms apart, chunked or Content-Length -
+    # so the guest's reader/XHR progress timing proves
+    # bytes are delivered as they arrive, not buffered
+    # whole and re-sliced. /cancel sends eight pieces
+    # for the reader.cancel() leg (the guest closing
+    # the connection mid-stream is the evidence).
+    # Every send is logged with a timestamp.
+    _STREAM_PIECES = [b"STREAM-ONE|", b"STREAM-TWO|",
+                      b"STREAM-THREE"]
+
+    def _stream_fixture(self, url):
+        import time as _time
+        path = url[len("http://stream.test"):]
+        if path in ("/chunked", "/cl"):
+            pieces = self._STREAM_PIECES
+            chunked = path == "/chunked"
+        elif path == "/cancel":
+            pieces = [("CANCEL-PIECE-%d|" % i).encode()
+                      for i in range(8)]
+            chunked = True
+        else:
+            self.send_error(404, "no such fixture path")
+            return
+        total = sum(len(p) for p in pieces)
+        head = ("HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/plain\r\n"
+                "X-Stream: slow\r\n")
+        if chunked:
+            head += "Transfer-Encoding: chunked\r\n"
+        else:
+            head += f"Content-Length: {total}\r\n"
+        head += "\r\n"
+        try:
+            self.connection.sendall(head.encode())
+            logline(f"WEB stream-fixture {path} head "
+                    f"t={_time.time():.3f}")
+            for i, piece in enumerate(pieces):
+                if i:
+                    _time.sleep(0.7)
+                if chunked:
+                    frame = (("%x\r\n" % len(piece))
+                             .encode() + piece + b"\r\n")
+                else:
+                    frame = piece
+                self.connection.sendall(frame)
+                logline(f"WEB stream-fixture {path} "
+                        f"piece={i} bytes={len(piece)} "
+                        f"t={_time.time():.3f}")
+            if chunked:
+                self.connection.sendall(b"0\r\n\r\n")
+            logline(f"WEB stream-fixture {path} done "
+                    f"t={_time.time():.3f}")
+        except OSError as exc:
+            logline(f"WEB stream-fixture {path} "
+                    f"send-failed {exc} "
+                    f"t={_time.time():.3f}")
+            self.close_connection = True
 
     def do_GET(self):
         self._handle("GET")
@@ -469,6 +561,15 @@ class Handler(BaseHTTPRequestHandler):
                                   "application/octet-stream"))
         if "location" in hdrs:
             self.send_header("Location", hdrs["location"])
+        # DL-S1: Content-Disposition rides along - the
+        # guest's download trigger reads the attachment
+        # flag and filename from it, so dropping it here
+        # would silently disarm the feature on the http
+        # path (the https path terminates in the guest
+        # and always saw the raw header)
+        if "content-disposition" in hdrs:
+            self.send_header("Content-Disposition",
+                             hdrs["content-disposition"])
         for sc in hdrs.get("set-cookie", []):
             self.send_header("Set-Cookie", sc)
         # FETCH-S1: script-readable response headers

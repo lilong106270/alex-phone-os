@@ -571,6 +571,168 @@ static int cmd_aead(const char *khex, const char *nhex,
     return 0;
 }
 
+/* ---------------- TLS 1.2 ChaCha record shape --------
+   rec12 (TLS-S7): drive the REAL TLS 1.2 record layer
+   in its RFC 7905 shape with a fixed key/salt - write
+   an application-data record (seq 0) and a handshake
+   record (seq 1) through tls_write_record, print the
+   wire bytes as hex, read them back through
+   tls_read_record, and require a flipped ciphertext
+   byte to be refused. run-tls-host-tests.sh compares
+   the printed bytes against an independent python
+   construction (tools/chacha_ref.py): nonce = the
+   12-byte fixed IV XOR seq, AAD = seq || type ||
+   0x0303 || plaintext len, payload = ct || tag with
+   NO explicit nonce. (The IV-XOR-seq construction is
+   the one OpenSSL interop proved; an earlier
+   salt||seq reading of RFC 7905 was self-consistent
+   in this very test and still wrong on the wire.) */
+struct mem_io {
+    u8 buf[40960];
+    int len; /* bytes written */
+    int off; /* read cursor */
+};
+
+static int mem_write(void *io, const u8 *buf, int len)
+{
+    struct mem_io *m = io;
+    if (m->len + len > (int)sizeof m->buf)
+        return -1;
+    memcpy(m->buf + m->len, buf, (size_t)len);
+    m->len += len;
+    return 0;
+}
+
+static int mem_read(void *io, u8 *buf, int cap)
+{
+    struct mem_io *m = io;
+    int n = m->len - m->off;
+    if (n <= 0)
+        return 0;
+    if (n > cap)
+        n = cap;
+    memcpy(buf, m->buf + m->off, (size_t)n);
+    m->off += n;
+    return n;
+}
+
+static int cmd_rec12(void)
+{
+    static const char pt1[] = "hello tls12 chacha";
+    static const char pt2[] = "second record, seq one";
+    static struct mem_io mem;
+    static u8 raw[18432], app[16640];
+    tls_config cfg;
+    tls_conn *conn;
+    u8 key[32], iv[12], out[256];
+    int i, type, outlen, r;
+
+    for (i = 0; i < 32; i++)
+        key[i] = (u8)i;
+    for (i = 0; i < 12; i++)
+        iv[i] = (u8)(0xa0 + i);
+    memset(&mem, 0, sizeof mem);
+    memset(&cfg, 0, sizeof cfg);
+    cfg.io = &mem;
+    cfg.write_all = mem_write;
+    cfg.read_some = mem_read;
+    cfg.max_empty = 10;
+    conn = calloc(1, sizeof(tls_conn));
+    tls_init_conn(conn, &cfg);
+    tls_set_buffers(conn, raw, sizeof raw, app, sizeof app);
+    conn->ver = 12;
+    conn->suite = TLS_SUITE_ECDHE_RSA_CHACHA;
+    for (i = 0; i < 32; i++) {
+        conn->wck12[i] = key[i];
+        conn->rck12[i] = key[i];
+    }
+    for (i = 0; i < 12; i++) {
+        conn->wiv12[i] = iv[i];
+        conn->riv12[i] = iv[i];
+    }
+    conn->wenc = 1;
+    if (tls_write_record(conn, 23, (const u8 *)pt1,
+                         (int)sizeof(pt1) - 1) != TLS_OK ||
+        tls_write_record(conn, 22, (const u8 *)pt2,
+                         (int)sizeof(pt2) - 1) != TLS_OK) {
+        fprintf(stderr, "rec12: write failed\n");
+        return 1;
+    }
+    for (i = 0; i < mem.len; i++)
+        printf("%02x", mem.buf[i]);
+    printf("\n");
+    /* read both records back */
+    conn->renc = 1;
+    r = tls_read_record(conn, &type, out, sizeof out,
+                        &outlen);
+    if (r != TLS_OK || type != 23 ||
+        outlen != (int)sizeof(pt1) - 1 ||
+        memcmp(out, pt1, (size_t)outlen) != 0) {
+        fprintf(stderr, "rec12: readback 1 failed r=%d\n",
+                r);
+        return 1;
+    }
+    r = tls_read_record(conn, &type, out, sizeof out,
+                        &outlen);
+    if (r != TLS_OK || type != 22 ||
+        outlen != (int)sizeof(pt2) - 1 ||
+        memcmp(out, pt2, (size_t)outlen) != 0) {
+        fprintf(stderr, "rec12: readback 2 failed r=%d\n",
+                r);
+        return 1;
+    }
+    /* a flipped ciphertext byte must be refused */
+    mem.buf[8] ^= 0x01;
+    mem.off = 0;
+    conn->rseq = 0;
+    conn->raw_len = conn->raw_off = 0;
+    r = tls_read_record(conn, &type, out, sizeof out,
+                        &outlen);
+    if (r == TLS_OK) {
+        fprintf(stderr, "rec12: tampered record accepted\n");
+        return 1;
+    }
+    fprintf(stderr, "REC12 OK (readback + tamper refusal)\n");
+    return 0;
+}
+
+/* kb12 (TLS-S7 debug): print the TLS 1.2 key block
+   material installed for a fixed master/randoms, for
+   the ChaCha suite and (keys only, via a GCM decrypt
+   probe not needed) - used once to isolate the key
+   schedule against an independent PRF implementation;
+   kept as a regression probe. */
+static int cmd_kb12(void)
+{
+    tls_config cfg;
+    tls_conn *conn;
+    int i;
+    memset(&cfg, 0, sizeof cfg);
+    conn = calloc(1, sizeof(tls_conn));
+    tls_init_conn(conn, &cfg);
+    for (i = 0; i < 48; i++)
+        conn->master[i] = (u8)i;
+    for (i = 0; i < 32; i++) {
+        conn->crand[i] = (u8)(0x20 + i);
+        conn->srand[i] = (u8)(0x40 + i);
+    }
+    conn->suite = TLS_SUITE_ECDHE_RSA_CHACHA;
+    tls12_install_keys(conn);
+    for (i = 0; i < 32; i++)
+        printf("%02x", conn->wck12[i]);
+    printf(" ");
+    for (i = 0; i < 32; i++)
+        printf("%02x", conn->rck12[i]);
+    printf(" ");
+    for (i = 0; i < 12; i++)
+        printf("%02x", conn->wiv12[i]);
+    printf(" ");
+    for (i = 0; i < 12; i++)
+        printf("%02x", conn->riv12[i]);
+    printf("\n");
+    return 0;
+}
+
 /* ---------------- file loading ---------------- */
 
 static u8 *read_file(const char *path, int *len)
@@ -1337,6 +1499,10 @@ int main(int argc, char **argv)
                                   : 0);
     if (argc >= 6 && strcmp(argv[1], "aead") == 0)
         return cmd_aead(argv[2], argv[3], argv[4], argv[5]);
+    if (argc >= 2 && strcmp(argv[1], "rec12") == 0)
+        return cmd_rec12();
+    if (argc >= 2 && strcmp(argv[1], "kb12") == 0)
+        return cmd_kb12();
     if (argc >= 6 && strcmp(argv[1], "resume") == 0)
         return cmd_resume(atoi(argv[2]), argv[3], argv[4],
                           argv[5]);

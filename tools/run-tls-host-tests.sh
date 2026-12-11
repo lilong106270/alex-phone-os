@@ -335,6 +335,87 @@ leg13c 18458 srv-ec.crt srv-ec.key localhost "$S/ca.crt"
 leg13 18459 srv-rsa.crt srv-rsa.key 127.0.0.1 "$S/ca.crt" ok \
     0 "" TLS_AES_128_GCM_SHA256
 
+# --- TLS-S7: TLS 1.2 ChaCha suites (RFC 7905) ---
+# rec12 drives the stack's real 1.2 record layer with a
+# fixed key/IV; the wire bytes must equal an
+# independent python construction of the RFC 7905
+# record (nonce = the 12-byte fixed IV XOR seq, AAD =
+# seq || type || 0x0303 || plaintext length, payload =
+# ct || tag, no explicit nonce), and the C side must
+# read its own records back and refuse a flipped
+# ciphertext byte. The IV-XOR-seq shape is not a
+# guess: OpenSSL's own Finished record only verifies
+# under it (a salt||seq construction is self-
+# consistent here and still gets bad_record_mac from
+# a real server - the live legs below are the judge).
+"$BIN" rec12 >/tmp/rec12.hex 2>/tmp/rec12.err ||
+    bad "rec12 self-check"
+grep -q "REC12 OK" /tmp/rec12.err ||
+    bad "rec12 self-check (log)"
+python3 - <<'PYEOF' || bad "rec12 wire cross-check"
+import sys
+sys.path.insert(0, "tools")
+from chacha_ref import aead_encrypt
+key = bytes(range(32))
+iv = bytes(range(0xa0, 0xac))
+
+def rec(seq, typ, pt):
+    nonce = bytes(b ^ s for b, s in
+                  zip(iv, b"\0" * 4 + seq.to_bytes(8, "big")))
+    aad = seq.to_bytes(8, "big") + bytes([typ, 0x03, 0x03]) \
+        + len(pt).to_bytes(2, "big")
+    ct, tag = aead_encrypt(key, nonce, aad, pt)
+    body = ct + tag
+    return bytes([typ, 0x03, 0x03]) \
+        + len(body).to_bytes(2, "big") + body
+
+want = rec(0, 23, b"hello tls12 chacha") \
+    + rec(1, 22, b"second record, seq one")
+got = bytes.fromhex(open("/tmp/rec12.hex").read().strip())
+assert got == want, (got.hex(), want.hex())
+print("[tls-host] rec12 wire bytes == independent "
+      "RFC 7905 construction (%d bytes)" % len(want))
+PYEOF
+
+# live TLS 1.2 handshakes with the server pinned to one
+# suite: the two ChaCha suites must be negotiated
+# exactly, and an AES-GCM-only server must still fall
+# back to 0xC02F (the pre-TLS-S7 behaviour).
+leg12c() { # port cert key name cipher wantsuite
+    port=$1 cert=$2 key=$3 name=$4 cipher=$5 want=$6
+    (cd "$S" && openssl s_server -accept "$port" -cert "$cert" \
+        -key "$key" -WWW -tls1_2 -cipher "$cipher" \
+        -naccept 1 >/dev/null 2>&1 &)
+    sleep 1
+    out=$("$BIN" live "$port" "$S/ca.crt" "$name" -1 \
+        2>/tmp/tls_live_err)
+    rc=$?
+    err=$(cat /tmp/tls_live_err)
+    if [ $rc -ne 0 ]; then
+        bad "live12c port $port: rc=$rc $err"
+        return
+    fi
+    if ! printf '%s' "$err" | grep -q "ver=1.2"; then
+        bad "live12c port $port: not TLS 1.2: $err"
+        return
+    fi
+    if ! printf '%s' "$err" | grep -q "suite=$want"; then
+        bad "live12c port $port: suite not $want: $err"
+        return
+    fi
+    if ! printf '%s' "$out" | grep -q "安全连接已建立"; then
+        bad "live12c port $port: marker missing in body"
+        return
+    fi
+    say "live12c port $port OK ($err)"
+}
+leg12c 18460 srv-rsa.crt srv-rsa.key 127.0.0.1 \
+    ECDHE-RSA-CHACHA20-POLY1305 0xcca8
+leg12c 18461 srv-ec.crt srv-ec.key localhost \
+    ECDHE-ECDSA-CHACHA20-POLY1305 0xcca9
+leg12c 18462 srv-rsa.crt srv-rsa.key 127.0.0.1 \
+    ECDHE-RSA-AES128-GCM-SHA256 0xc02f
+
 # --- TLS-S6: session resumption (tickets + session ids) ---
 # Each leg runs one server accepting two connections:
 # the client captures the first connection's ticket /

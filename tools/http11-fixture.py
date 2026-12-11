@@ -5,16 +5,26 @@ HTTP/1.1 + chunked acceptance legs.
 Unlike tls-par-server.py (BaseHTTPRequestHandler, which
 frames and closes on its own), this server writes raw
 response bytes and deliberately IGNORES the guest's
-Connection: close: after a chunked (or Content-Length)
-response it holds the TLS connection open for HOLD
-seconds. A guest that still completes the load promptly
-therefore proves its completion is framing-driven, not
-close-driven - the exact behaviour HTTP11-S1 adds. Every
-request head is logged verbatim (request line + headers)
-so the drive can assert the guest really speaks
-HTTP/1.1 with a complete Host header, and the moment the
-guest closes during a hold is logged with its elapsed
-time.
+Connection header: after a chunked (or Content-Length)
+response it keeps the TLS connection open. A guest that
+still completes the load promptly therefore proves its
+completion is framing-driven, not close-driven - the
+exact behaviour HTTP11-S1 adds. Every request head is
+logged verbatim (request line + headers) so the drive
+can assert the guest really speaks HTTP/1.1 with a
+complete Host header, and the moment the guest closes
+an idle connection is logged with its elapsed time.
+
+CONN-S1: serve() is a keep-alive loop now - one TLS
+connection serves request after request, each logged
+with its connection id (conn=<n>), until the peer
+closes or the connection idles for HOLD seconds. The
+HOLD <path> peer-closed / released lines keep their
+shape (plus the conn id): they are now emitted when
+the peer closes an IDLE pooled connection, which is
+the same framing evidence one level up - and two REQ
+lines sharing a conn id are the server-side proof of
+reuse.
 
 Endpoints (all on one TLS port, test PKI srv-rsa):
   /chk.html    chunked document: five chunks, one with a
@@ -48,6 +58,7 @@ PORT = int(sys.argv[2])
 HOLD = 120.0
 
 _lock = threading.Lock()
+_conn_seq = 0
 
 
 def _log(line):
@@ -179,89 +190,98 @@ def split_pieces(body, k):
     return pieces
 
 
+def _response(path):
+    if path == "/chk.html":
+        raw = chunk_stream(DOC, split_pieces(
+            DOC.encode(), 5), ext_at=2)
+        return ("HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/html; charset=utf-8\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "\r\n").encode() + raw
+    if path == "/chkimg.html":
+        b = IMG.encode()
+        return ("HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/html; charset=utf-8\r\n"
+                f"Content-Length: {len(b)}\r\n"
+                "\r\n").encode() + b
+    if path == "/chkimg.png":
+        raw = chunk_stream(PNG, split_pieces(PNG, 3))
+        return ("HTTP/1.1 200 OK\r\n"
+                "Content-Type: image/png\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "\r\n").encode() + raw
+    if path == "/chkjs.html":
+        b = JS.encode()
+        return ("HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/html; charset=utf-8\r\n"
+                f"Content-Length: {len(b)}\r\n"
+                "\r\n").encode() + b
+    if path == "/chk.json":
+        raw = chunk_stream(JSON, split_pieces(
+            JSON.encode(), 2))
+        return ("HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/json\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "\r\n").encode() + raw
+    if path == "/cl.html":
+        b = CLDOC.encode()
+        return ("HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/html; charset=utf-8\r\n"
+                f"Content-Length: {len(b)}\r\n"
+                "\r\n").encode() + b
+    return (b"HTTP/1.1 404 Not Found\r\n"
+            b"Content-Length: 0\r\n\r\n")
+
+
 def serve(conn, addr):
+    global _conn_seq
+    with _lock:
+        _conn_seq += 1
+        cid = _conn_seq
     try:
+        buf = b""
+        last = None  # last path served on this connection
+        t_last = time.time()
         conn.settimeout(30)
-        head = b""
-        while b"\r\n\r\n" not in head:
-            data = conn.recv(4096)
-            if not data:
-                return
-            head += data
-        text = head.decode("utf-8", "replace")
-        lines = text.split("\r\n")
-        _log("REQ " + " | ".join(lines[:-2]))
-        path = lines[0].split(" ")[1]
-        body = None
-        hold = True
-        if path == "/chk.html":
-            raw = chunk_stream(DOC, split_pieces(
-                DOC.encode(), 5), ext_at=2)
-            resp = ("HTTP/1.1 200 OK\r\n"
-                    "Content-Type: text/html; charset=utf-8\r\n"
-                    "Transfer-Encoding: chunked\r\n"
-                    "\r\n").encode() + raw
-        elif path == "/chkimg.html":
-            b = IMG.encode()
-            resp = ("HTTP/1.1 200 OK\r\n"
-                    "Content-Type: text/html; charset=utf-8\r\n"
-                    f"Content-Length: {len(b)}\r\n"
-                    "\r\n").encode() + b
-            hold = False
-        elif path == "/chkimg.png":
-            raw = chunk_stream(PNG, split_pieces(PNG, 3))
-            resp = ("HTTP/1.1 200 OK\r\n"
-                    "Content-Type: image/png\r\n"
-                    "Transfer-Encoding: chunked\r\n"
-                    "\r\n").encode() + raw
-        elif path == "/chkjs.html":
-            b = JS.encode()
-            resp = ("HTTP/1.1 200 OK\r\n"
-                    "Content-Type: text/html; charset=utf-8\r\n"
-                    f"Content-Length: {len(b)}\r\n"
-                    "\r\n").encode() + b
-            hold = False
-        elif path == "/chk.json":
-            raw = chunk_stream(JSON, split_pieces(
-                JSON.encode(), 2))
-            resp = ("HTTP/1.1 200 OK\r\n"
-                    "Content-Type: application/json\r\n"
-                    "Transfer-Encoding: chunked\r\n"
-                    "\r\n").encode() + raw
-        elif path == "/cl.html":
-            b = CLDOC.encode()
-            resp = ("HTTP/1.1 200 OK\r\n"
-                    "Content-Type: text/html; charset=utf-8\r\n"
-                    f"Content-Length: {len(b)}\r\n"
-                    "\r\n").encode() + b
-        else:
-            resp = (b"HTTP/1.1 404 Not Found\r\n"
-                    b"Content-Length: 0\r\n\r\n")
-            hold = False
-        conn.sendall(resp)
-        _log(f"RESP {path} bytes={len(resp)} hold={hold}")
-        if hold:
-            # Ignore Connection: close on purpose: stay
-            # open until the peer closes or HOLD passes.
-            t0 = time.time()
-            conn.settimeout(HOLD)
+        while True:
             try:
-                while True:
+                while b"\r\n\r\n" not in buf:
                     data = conn.recv(4096)
                     if not data:
-                        _log(f"HOLD {path} peer-closed "
-                             f"after {time.time() - t0:.2f}s")
+                        if last:
+                            _log(f"HOLD {last} peer-closed "
+                                 f"after "
+                                 f"{time.time() - t_last:.2f}s"
+                                 f" conn={cid}")
+                        else:
+                            _log(f"CONN {cid} closed-empty")
                         return
-                    _log(f"HOLD {path} extra "
-                         f"{len(data)} bytes")
-            except (socket.timeout, ssl.SSLError,
-                    ConnectionResetError, OSError):
-                _log(f"HOLD {path} released after "
-                     f"{time.time() - t0:.2f}s")
+                    buf += data
+            except (socket.timeout, ssl.SSLError):
+                if last:
+                    _log(f"HOLD {last} released after "
+                         f"{time.time() - t_last:.2f}s "
+                         f"conn={cid}")
+                else:
+                    _log(f"CONN {cid} idle-timeout")
                 return
+            idx = buf.index(b"\r\n\r\n") + 4
+            reqhead, buf = buf[:idx], buf[idx:]
+            text = reqhead.decode("utf-8", "replace")
+            lines = text.split("\r\n")
+            _log(f"REQ conn={cid} " +
+                 " | ".join(lines[:-2]))
+            path = lines[0].split(" ")[1]
+            resp = _response(path)
+            conn.sendall(resp)
+            _log(f"RESP conn={cid} {path} "
+                 f"bytes={len(resp)} stays-open")
+            last = path
+            t_last = time.time()
+            conn.settimeout(HOLD)
     except (ssl.SSLError, ConnectionResetError, OSError) \
             as exc:
-        _log(f"conn error {type(exc).__name__}")
+        _log(f"conn error {type(exc).__name__} conn={cid}")
     finally:
         try:
             conn.close()

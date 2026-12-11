@@ -400,6 +400,29 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(JSPAR, "text/html; charset=utf-8")
             elif path == "/jsbad.html":
                 self._send(JSBAD, "text/html; charset=utf-8")
+            elif path == "/slowchunk":
+                # FETCH-S2: slow chunked https body -
+                # three pieces 700 ms apart, raw framing
+                # (BaseHTTPRequestHandler cannot chunk)
+                pieces = [b"TLS-ONE|", b"TLS-TWO|",
+                          b"TLS-THREE"]
+                self.wfile.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/plain\r\n"
+                    b"X-Stream: slow\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"\r\n")
+                self.wfile.flush()
+                for i, piece in enumerate(pieces):
+                    if i:
+                        time.sleep(0.7)
+                    self.wfile.write(
+                        ("%x\r\n" % len(piece)).encode()
+                        + piece + b"\r\n")
+                    self.wfile.flush()
+                    _log(f"GET /slowchunk piece={i}")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
             elif path.startswith("/japi/") and \
                     path.endswith(".json"):
                 idx = int(path[len("/japi/"):-len(".json")])

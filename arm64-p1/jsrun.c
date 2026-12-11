@@ -38,6 +38,8 @@
 #include <stdio.h>
 #include "quickjs.h"
 
+extern void *malloc(size_t); /* CANVAS-S2: was implicit */
+
 typedef uint64_t u64;
 
 extern void js_host_marker(const char *text);
@@ -1256,12 +1258,16 @@ static JSValue js_el_dataset_get(JSContext *ctx,
     return js_ds_wrap(node);
 }
 
-/* ----- getComputedStyle (JS-S4) -----
- * A per-node view whose three supported properties are
- * read live from ui.c's cascade (dom_computed) on every
+/* ----- getComputedStyle (JS-S4, STYLE-S1) -----
+ * A per-node view whose supported properties are read
+ * live from ui.c's cascade (dom_computed) on every
  * access - no snapshot, so a style write is visible to
- * the next read. getPropertyValue answers the same three
- * (CSS spellings) and "" for everything else, stated. */
+ * the next read. JS-S4 shipped color/backgroundColor/
+ * fontSize; STYLE-S1 grows the set to everything the
+ * cascade genuinely computes (see dom_computed's
+ * stated list and limits). getPropertyValue answers
+ * the same set (CSS spellings) and "" for everything
+ * else, stated. */
 static int js_cs_node(JSContext *ctx, JSValueConst obj)
 {
     void *op;
@@ -1330,11 +1336,102 @@ static JSValue js_cs_getprop(JSContext *ctx,
         return JS_NewString(ctx, "");
     return JS_NewString(ctx, buf);
 }
+/* STYLE-S1: one generated getter per added property,
+   all of them the generic dom_computed read above */
+#define JS_CS_GETTER(fname, prop)                              \
+    static JSValue js_cs_##fname##_get(JSContext *ctx,         \
+                                       JSValueConst t)         \
+    {                                                          \
+        return js_cs_fixed(ctx, t, prop);                      \
+    }
+JS_CS_GETTER(font_weight, "font-weight")
+JS_CS_GETTER(display, "display")
+JS_CS_GETTER(visibility, "visibility")
+JS_CS_GETTER(opacity, "opacity")
+JS_CS_GETTER(width, "width")
+JS_CS_GETTER(height, "height")
+JS_CS_GETTER(margin, "margin")
+JS_CS_GETTER(margin_top, "margin-top")
+JS_CS_GETTER(margin_right, "margin-right")
+JS_CS_GETTER(margin_bottom, "margin-bottom")
+JS_CS_GETTER(margin_left, "margin-left")
+JS_CS_GETTER(padding, "padding")
+JS_CS_GETTER(padding_top, "padding-top")
+JS_CS_GETTER(padding_right, "padding-right")
+JS_CS_GETTER(padding_bottom, "padding-bottom")
+JS_CS_GETTER(padding_left, "padding-left")
+JS_CS_GETTER(position, "position")
+JS_CS_GETTER(css_float, "float")
+JS_CS_GETTER(clear, "clear")
+JS_CS_GETTER(text_align, "text-align")
+JS_CS_GETTER(line_height, "line-height")
+JS_CS_GETTER(z_index, "z-index")
+JS_CS_GETTER(text_decoration, "text-decoration")
+JS_CS_GETTER(text_decoration_line, "text-decoration-line")
+JS_CS_GETTER(letter_spacing, "letter-spacing")
+JS_CS_GETTER(border_width, "border-width")
+JS_CS_GETTER(border_color, "border-color")
+JS_CS_GETTER(top, "top")
+JS_CS_GETTER(right, "right")
+JS_CS_GETTER(bottom, "bottom")
+JS_CS_GETTER(left, "left")
+
 static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("color", js_cs_color_get, js_noop_set),
     JS_CGETSET_DEF("backgroundColor", js_cs_bg_get,
                    js_noop_set),
     JS_CGETSET_DEF("fontSize", js_cs_fs_get, js_noop_set),
+    JS_CGETSET_DEF("fontWeight", js_cs_font_weight_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("display", js_cs_display_get, js_noop_set),
+    JS_CGETSET_DEF("visibility", js_cs_visibility_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("opacity", js_cs_opacity_get, js_noop_set),
+    JS_CGETSET_DEF("width", js_cs_width_get, js_noop_set),
+    JS_CGETSET_DEF("height", js_cs_height_get, js_noop_set),
+    JS_CGETSET_DEF("margin", js_cs_margin_get, js_noop_set),
+    JS_CGETSET_DEF("marginTop", js_cs_margin_top_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("marginRight", js_cs_margin_right_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("marginBottom", js_cs_margin_bottom_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("marginLeft", js_cs_margin_left_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("padding", js_cs_padding_get, js_noop_set),
+    JS_CGETSET_DEF("paddingTop", js_cs_padding_top_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("paddingRight", js_cs_padding_right_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("paddingBottom", js_cs_padding_bottom_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("paddingLeft", js_cs_padding_left_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("position", js_cs_position_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("cssFloat", js_cs_css_float_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("clear", js_cs_clear_get, js_noop_set),
+    JS_CGETSET_DEF("textAlign", js_cs_text_align_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("lineHeight", js_cs_line_height_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("zIndex", js_cs_z_index_get, js_noop_set),
+    JS_CGETSET_DEF("textDecoration", js_cs_text_decoration_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("textDecorationLine",
+                   js_cs_text_decoration_line_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("letterSpacing", js_cs_letter_spacing_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("borderWidth", js_cs_border_width_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("borderColor", js_cs_border_color_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("top", js_cs_top_get, js_noop_set),
+    JS_CGETSET_DEF("right", js_cs_right_get, js_noop_set),
+    JS_CGETSET_DEF("bottom", js_cs_bottom_get, js_noop_set),
+    JS_CGETSET_DEF("left", js_cs_left_get, js_noop_set),
     JS_CFUNC_DEF("getPropertyValue", 1, js_cs_getprop),
 };
 static JSValue js_gcs_fn(JSContext *ctx, JSValueConst t,
@@ -1555,6 +1652,2585 @@ static JSValue js_el_qsa(JSContext *ctx, JSValueConst t,
     return r;
 }
 
+
+/* ---------- CANVAS-S1: Canvas 2D ----------
+ * The binding owns the context state (styles, transform,
+ * current path); ui.c owns the RGBA surface and the
+ * rasterizer. Everything crossing to ui.c is integers
+ * (milli-pixels / milli-units / packed RGBA), because
+ * ui.c is compiled -mgeneral-regs-only.
+ *
+ * Subset, stated: getContext('2d') only (other types
+ * return null, as in browsers); fillRect/strokeRect/
+ * clearRect; paths beginPath/moveTo/lineTo/arc/ellipse/
+ * rect/quadraticCurveTo/bezierCurveTo/closePath/fill
+ * (nonzero + 'evenodd')/stroke; fillStyle/strokeStyle
+ * as color names, #rgb/#rgba/#rrggbb/#rrggbbaa and
+ * rgb()/rgba() (comma and space/slash forms, percents);
+ * lineWidth, globalAlpha, save/restore, translate/
+ * scale/rotate/transform/setTransform/resetTransform;
+ * fillText/strokeText/measureText on the house glyph
+ * bitmaps (font's px size is the em height in device
+ * pixels; the family name is recorded, not honoured -
+ * one house font); drawImage from a same-page <img> or
+ * <canvas> in the 3/5/9-argument forms, nearest
+ * neighbor. lineCap/lineJoin accept their values but
+ * every join/cap rasterizes round (stated).
+ * CANVAS-S2 adds: linear/radial gradients (premultiplied
+ * stop interpolation) and patterns as fill/stroke
+ * styles, clip() (intersecting, save/restore aware),
+ * getImageData/putImageData/createImageData + the
+ * ImageData constructor, and canvas.toDataURL/toBlob
+ * (PNG, stored-block deflate) with a minimal Blob.
+ * Absent, not faked: shadows, WebGL, Path2D,
+ * composite operations other than source-over,
+ * pattern transforms (setTransform on CanvasPattern). */
+extern double strtod(const char *, char **);
+extern double cos(double), sin(double), sqrt(double),
+    fabs(double);
+extern void *calloc(size_t, size_t);
+extern void *realloc(void *, size_t);
+extern void free(void *);
+extern int atoi(const char *);
+extern int dom_canvas_ensure(int node);
+extern int dom_canvas_size(int node, int *w, int *h);
+extern int dom_canvas_resize(int node, int w, int h);
+extern int dom_canvas_img_size(int node, int *w, int *h);
+/* CANVAS-S2 paint descriptor; layout mirrored in ui.c */
+#define JS_CX_MAXSTOPS 32
+struct dom_canvas_paint {
+    int kind; /* 0 solid 1 linear 2 radial 3 pattern */
+    unsigned rgba;
+    int x0, y0, x1, y1, r0, r1;
+    int nstops;
+    int stop_off[JS_CX_MAXSTOPS];
+    unsigned stop_rgba[JS_CX_MAXSTOPS];
+    int src_node;
+    int repeat;
+    int m[6];
+};
+extern void dom_canvas_rect(int node, int op, int x, int y,
+                            int w, int h, const int *m,
+                            int lw_milli,
+                            const struct dom_canvas_paint *P,
+                            int alpha255);
+extern void dom_canvas_path(int node, int op,
+                            const int *pts,
+                            const int *starts,
+                            const int *lens,
+                            const int *closed, int nsub,
+                            int evenodd, int lw_milli,
+                            const struct dom_canvas_paint *P,
+                            int alpha255);
+extern void dom_canvas_text(int node, const char *text,
+                            int x, int y, int font_milli,
+                            int align, int baseline,
+                            int stroke, int lw_milli,
+                            const int *m,
+                            const struct dom_canvas_paint *P,
+                            int alpha255);
+extern void dom_canvas_clip_sync(int node, int version,
+                                 const int *pts,
+                                 const int *starts,
+                                 const int *lens,
+                                 const int *closed, int nsub,
+                                 const int *path_sub0,
+                                 const int *path_nsub,
+                                 const int *path_evenodd,
+                                 int npaths);
+extern int dom_canvas_get_pixels(int node, int x, int y,
+                                 int w, int h,
+                                 unsigned char *out);
+extern void dom_canvas_put_pixels(int node, int x, int y,
+                                  int w, int h,
+                                  const unsigned char *in,
+                                  int dx, int dy, int dw,
+                                  int dh);
+extern int dom_canvas_text_width(const char *text,
+                                 int font_milli);
+extern void dom_canvas_draw_image(int dst, int src, int sx,
+                                  int sy, int sw, int sh,
+                                  int dx, int dy, int dw,
+                                  int dh, const int *m,
+                                  int alpha255);
+
+#define JS_CX_MAXSUB 256
+#define JS_CX_MAXPTS 8192
+#define JS_CX_MAXSTACK 32
+
+struct js_gradient {
+    int kind; /* 1 linear 2 radial */
+    double x0, y0, x1, y1, r0, r1;
+    int nstops;
+    double off[JS_CX_MAXSTOPS];
+    unsigned rgba[JS_CX_MAXSTOPS];
+};
+struct js_pattern {
+    int node;
+    int repeat; /* 0 both 1 x 2 y 3 none */
+};
+/* an immutable, refcounted clip: a list of device-space
+   paths (each a group of subpaths) to intersect */
+struct js_cx_clip {
+    int ref;
+    int id; /* sync version for ui.c, never 0 */
+    int *pts;
+    int npts;
+    int *starts, *lens, *closed;
+    int nsub;
+    int *path_sub0, *path_nsub, *path_evenodd;
+    int npaths;
+};
+struct js_cx_state {
+    unsigned fill, stroke; /* packed straight RGBA */
+    char fill_str[64], stroke_str[64];
+    int fill_kind, stroke_kind; /* 0 color 1 grad 2 pat */
+    JSValue fill_obj, stroke_obj;
+    struct js_cx_clip *clip;
+    double alpha, lw;
+    char font[96];
+    double font_px;
+    int align;    /* 0 left/start 1 center 2 right/end */
+    int baseline; /* 0 alphabetic 1 top 2 middle 3 bottom */
+    double m[6];  /* a b c d e f */
+    char cap[12], join[12];
+};
+struct js_canvas {
+    int node;
+    struct js_cx_state st;
+    struct js_cx_state stack[JS_CX_MAXSTACK];
+    int nstack;
+    int *pts; /* device-space milli-pixels, x/y pairs */
+    int npts, cappts;
+    int starts[JS_CX_MAXSUB], lens[JS_CX_MAXSUB],
+        closed[JS_CX_MAXSUB];
+    int nsub;
+    int has_cur;
+    double curx, cury; /* user space */
+};
+static JSClassID g_cx_class_id;
+static JSClassID g_grad_class_id, g_pat_class_id;
+static JSClassID g_imgdata_class_id, g_blob_class_id;
+static int g_cx_clip_seq;
+static JSValue g_cx_cache[JS_DOM_MAXNODES];
+static unsigned char g_cx_filled[JS_DOM_MAXNODES];
+static struct js_canvas *g_cx_state[JS_DOM_MAXNODES];
+
+static void js_cx_clip_unref(struct js_cx_clip *cl)
+{
+    if (!cl)
+        return;
+    if (--cl->ref > 0)
+        return;
+    free(cl->pts);
+    free(cl->starts);
+    free(cl->lens);
+    free(cl->closed);
+    free(cl->path_sub0);
+    free(cl->path_nsub);
+    free(cl->path_evenodd);
+    free(cl);
+}
+static void js_cx_state_release(JSContext *ctx,
+                                struct js_cx_state *st)
+{
+    if (!JS_IsUndefined(st->fill_obj))
+        JS_FreeValue(ctx, st->fill_obj);
+    if (!JS_IsUndefined(st->stroke_obj))
+        JS_FreeValue(ctx, st->stroke_obj);
+    st->fill_obj = JS_UNDEFINED;
+    st->stroke_obj = JS_UNDEFINED;
+    js_cx_clip_unref(st->clip);
+    st->clip = 0;
+}
+/* page teardown: release every state's owned values */
+static void js_cx_free_all(JSContext *ctx,
+                           struct js_canvas *C)
+{
+    int i;
+    js_cx_state_release(ctx, &C->st);
+    for (i = 0; i < C->nstack; i++)
+        js_cx_state_release(ctx, &C->stack[i]);
+    C->nstack = 0;
+}
+static void js_cx_reset_state(JSContext *ctx,
+                              struct js_canvas *C)
+{
+    int i;
+    js_cx_state_release(ctx, &C->st);
+    for (i = 0; i < C->nstack; i++)
+        js_cx_state_release(ctx, &C->stack[i]);
+    memset(&C->st, 0, sizeof C->st);
+    C->st.fill_obj = JS_UNDEFINED;
+    C->st.stroke_obj = JS_UNDEFINED;
+    C->st.fill = 0xFF000000u;
+    C->st.stroke = 0xFF000000u;
+    strcpy(C->st.fill_str, "#000000");
+    strcpy(C->st.stroke_str, "#000000");
+    C->st.alpha = 1;
+    C->st.lw = 1;
+    strcpy(C->st.font, "10px sans-serif");
+    C->st.font_px = 10;
+    C->st.m[0] = 1;
+    C->st.m[3] = 1;
+    strcpy(C->st.cap, "butt");
+    strcpy(C->st.join, "miter");
+    C->nstack = 0;
+    C->npts = 0;
+    C->nsub = 0;
+    C->has_cur = 0;
+}
+
+static struct js_canvas *js_cx_of(JSContext *ctx,
+                                  JSValueConst t)
+{
+    void *op = JS_GetOpaque(t, g_cx_class_id);
+    (void)ctx;
+    return (struct js_canvas *)op;
+}
+
+static int js_cx_milli(double v)
+{
+    if (!(v == v))
+        return 0;
+    if (v > 2000000)
+        v = 2000000;
+    if (v < -2000000)
+        v = -2000000;
+    return (int)(v * 1000 + (v >= 0 ? 0.5 : -0.5));
+}
+static double js_cx_num(JSContext *ctx, int argc,
+                        JSValueConst *argv, int i,
+                        double dflt)
+{
+    double v;
+    if (i >= argc)
+        return dflt;
+    if (JS_ToFloat64(ctx, &v, argv[i]) < 0)
+        return dflt;
+    if (!(v == v) || v > 1e9 || v < -1e9)
+        return dflt;
+    return v;
+}
+static void js_cx_matrix(struct js_canvas *C, int *m)
+{
+    int i;
+    for (i = 0; i < 6; i++)
+        m[i] = js_cx_milli(C->st.m[i]);
+}
+static int js_cx_alpha255(struct js_canvas *C)
+{
+    int a = (int)(C->st.alpha * 255 + 0.5);
+    return a < 0 ? 0 : a > 255 ? 255 : a;
+}
+
+/* ----- colors ----- */
+static const struct {
+    const char *name;
+    unsigned rgb;
+} js_cx_names[] = {
+    {"black", 0x000000}, {"silver", 0xC0C0C0},
+    {"gray", 0x808080}, {"grey", 0x808080},
+    {"white", 0xFFFFFF}, {"maroon", 0x800000},
+    {"red", 0xFF0000}, {"purple", 0x800080},
+    {"fuchsia", 0xFF00FF}, {"green", 0x008000},
+    {"lime", 0x00FF00}, {"olive", 0x808000},
+    {"yellow", 0xFFFF00}, {"navy", 0x000080},
+    {"blue", 0x0000FF}, {"teal", 0x008080},
+    {"aqua", 0x00FFFF}, {"cyan", 0x00FFFF},
+    {"magenta", 0xFF00FF}, {"orange", 0xFFA500},
+    {"pink", 0xFFC0CB}, {"brown", 0xA52A2A},
+    {"gold", 0xFFD700}, {"violet", 0xEE82EE},
+    {"indigo", 0x4B0082}, {"coral", 0xFF7F50},
+    {"salmon", 0xFA8072}, {"khaki", 0xF0E68C},
+    {"beige", 0xF5F5DC}, {"ivory", 0xFFFFF0},
+    {"turquoise", 0x40E0D0}, {"tan", 0xD2B48C},
+    {"skyblue", 0x87CEEB}, {"steelblue", 0x4682B4},
+    {"seagreen", 0x2E8B57}, {"forestgreen", 0x228B22},
+    {"darkgreen", 0x006400}, {"darkblue", 0x00008B},
+    {"darkred", 0x8B0000}, {"darkgray", 0xA9A9A9},
+    {"darkgrey", 0xA9A9A9}, {"lightgray", 0xD3D3D3},
+    {"lightgrey", 0xD3D3D3}, {"lightblue", 0xADD8E6},
+    {"lightgreen", 0x90EE90}, {"crimson", 0xDC143C},
+    {"tomato", 0xFF6347}, {"royalblue", 0x4169E1},
+    {"midnightblue", 0x191970}, {"slategray", 0x708090},
+    {"dimgray", 0x696969}, {"whitesmoke", 0xF5F5F5},
+    {"snow", 0xFFFAFA}, {"azure", 0xF0FFFF},
+    {"lavender", 0xE6E6FA}, {"plum", 0xDDA0DD},
+    {"orchid", 0xDA70D6}, {"chocolate", 0xD2691E},
+    {"peru", 0xCD853F}, {"sienna", 0xA0522D},
+    {"firebrick", 0xB22222}, {"goldenrod", 0xDAA520},
+    {"limegreen", 0x32CD32}, {"mediumblue", 0x0000CD},
+    {"springgreen", 0x00FF7F}, {"hotpink", 0xFF69B4},
+    {"deeppink", 0xFF1493}, {"deepskyblue", 0x00BFFF},
+    {"dodgerblue", 0x1E90FF}, {"cornflowerblue", 0x6495ED},
+    {"rebeccapurple", 0x663399},
+};
+static int js_cx_strncmp(const char *a, const char *b, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        if (a[i] != b[i])
+            return (unsigned char)a[i] - (unsigned char)b[i];
+        if (!a[i])
+            return 0;
+    }
+    return 0;
+}
+static int js_cx_hexv(int c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+/* parse a CSS color into packed straight RGBA; 0 = not a
+   color (the assignment is then ignored, per spec) */
+static int js_cx_parse_color(const char *s, unsigned *out)
+{
+    char buf[96];
+    int i, n = 0;
+    for (i = 0; s[i] && n < 95; i++) {
+        int c = (unsigned char)s[i];
+        if (c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+        buf[n++] = (char)c;
+    }
+    buf[n] = 0;
+    while (n > 0 && (buf[n - 1] == ' ' || buf[n - 1] == '\t'))
+        buf[--n] = 0;
+    i = 0;
+    while (buf[i] == ' ' || buf[i] == '\t')
+        i++;
+    if (strcmp(buf + i, "transparent") == 0) {
+        *out = 0;
+        return 1;
+    }
+    if (buf[i] == '#') {
+        int len = n - i - 1, v[8], k;
+        if (len != 3 && len != 4 && len != 6 && len != 8)
+            return 0;
+        for (k = 0; k < len; k++) {
+            v[k] = js_cx_hexv(buf[i + 1 + k]);
+            if (v[k] < 0)
+                return 0;
+        }
+        if (len <= 4) {
+            int r = v[0] * 17, g = v[1] * 17, b = v[2] * 17;
+            int a = len == 4 ? v[3] * 17 : 255;
+            *out = ((unsigned)a << 24) | ((unsigned)r << 16) |
+                   ((unsigned)g << 8) | (unsigned)b;
+        } else {
+            int r = v[0] * 16 + v[1], g = v[2] * 16 + v[3];
+            int b = v[4] * 16 + v[5];
+            int a = len == 8 ? v[6] * 16 + v[7] : 255;
+            *out = ((unsigned)a << 24) | ((unsigned)r << 16) |
+                   ((unsigned)g << 8) | (unsigned)b;
+        }
+        return 1;
+    }
+    if (js_cx_strncmp(buf + i, "rgb", 3) == 0) {
+        /* rgb()/rgba(), comma or space/slash separated;
+           channels may be percents, alpha 0..1 or percent */
+        const char *p = buf + i + 3;
+        double ch[4];
+        int nc = 0;
+        if (*p == 'a')
+            p++;
+        if (*p != '(')
+            return 0;
+        p++;
+        while (*p && nc < 4) {
+            char *end;
+            double v;
+            while (*p == ' ' || *p == '\t' || *p == ',' ||
+                   *p == '/')
+                p++;
+            if (!*p || *p == ')')
+                break;
+            v = strtod(p, &end);
+            if (end == p)
+                return 0;
+            p = end;
+            if (*p == '%') {
+                v = nc < 3 ? v * 255 / 100 : v / 100;
+                p++;
+            }
+            ch[nc++] = v;
+        }
+        if (nc < 3)
+            return 0;
+        {
+            int r = (int)(ch[0] + 0.5), g = (int)(ch[1] + 0.5);
+            int b = (int)(ch[2] + 0.5);
+            double a = nc > 3 ? ch[3] : 1;
+            int ai;
+            if (r < 0)
+                r = 0;
+            if (r > 255)
+                r = 255;
+            if (g < 0)
+                g = 0;
+            if (g > 255)
+                g = 255;
+            if (b < 0)
+                b = 0;
+            if (b > 255)
+                b = 255;
+            if (a < 0)
+                a = 0;
+            if (a > 1)
+                a = 1;
+            ai = (int)(a * 255 + 0.5);
+            *out = ((unsigned)ai << 24) | ((unsigned)r << 16) |
+                   ((unsigned)g << 8) | (unsigned)b;
+        }
+        return 1;
+    }
+    for (i = 0; i < (int)(sizeof js_cx_names /
+                          sizeof js_cx_names[0]);
+         i++)
+        if (strcmp(buf, js_cx_names[i].name) == 0) {
+            *out = 0xFF000000u | js_cx_names[i].rgb;
+            return 1;
+        }
+    /* the name table compares against the trimmed buffer;
+       a leading-space name retries without it */
+    {
+        const char *t = buf;
+        while (*t == ' ' || *t == '\t')
+            t++;
+        if (t != buf)
+            for (i = 0; i < (int)(sizeof js_cx_names /
+                                  sizeof js_cx_names[0]);
+                 i++)
+                if (strcmp(t, js_cx_names[i].name) == 0) {
+                    *out = 0xFF000000u | js_cx_names[i].rgb;
+                    return 1;
+                }
+    }
+    return 0;
+}
+
+/* ----- CANVAS-S2: gradients, patterns, clip,
+   ImageData, Blob, PNG export ----- */
+static JSValue js_cx_illegal_ctor(JSContext *ctx,
+                                  JSValueConst this_val,
+                                  int argc,
+                                  JSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return JS_ThrowTypeError(ctx, "Illegal constructor");
+}
+static int js_cx_finite(JSContext *ctx, int argc,
+                        JSValueConst *argv, int i,
+                        double *out)
+{
+    double v;
+    if (i >= argc)
+        return 0;
+    if (JS_ToFloat64(ctx, &v, argv[i]) < 0)
+        return 0;
+    if (!(v == v) || v > 1e9 || v < -1e9)
+        return 0;
+    *out = v;
+    return 1;
+}
+static void js_grad_finalizer(JSRuntime *rt, JSValue val)
+{
+    (void)rt;
+    free(JS_GetOpaque(val, g_grad_class_id));
+}
+static void js_pat_finalizer(JSRuntime *rt, JSValue val)
+{
+    (void)rt;
+    free(JS_GetOpaque(val, g_pat_class_id));
+}
+static JSValue js_cx_create_linear(JSContext *ctx,
+                                   JSValueConst t, int argc,
+                                   JSValueConst *argv)
+{
+    struct js_gradient *g;
+    JSValue o;
+    (void)t;
+    g = (struct js_gradient *)calloc(1, sizeof *g);
+    if (!g)
+        return JS_ThrowOutOfMemory(ctx);
+    g->kind = 1;
+    if (!js_cx_finite(ctx, argc, argv, 0, &g->x0) ||
+        !js_cx_finite(ctx, argc, argv, 1, &g->y0) ||
+        !js_cx_finite(ctx, argc, argv, 2, &g->x1) ||
+        !js_cx_finite(ctx, argc, argv, 3, &g->y1)) {
+        free(g);
+        return JS_ThrowTypeError(
+            ctx, "gradient coordinates must be finite");
+    }
+    o = JS_NewObjectClass(ctx, g_grad_class_id);
+    if (JS_IsException(o)) {
+        free(g);
+        return o;
+    }
+    JS_SetOpaque(o, g);
+    return o;
+}
+static JSValue js_cx_create_radial(JSContext *ctx,
+                                   JSValueConst t, int argc,
+                                   JSValueConst *argv)
+{
+    struct js_gradient *g;
+    JSValue o;
+    (void)t;
+    g = (struct js_gradient *)calloc(1, sizeof *g);
+    if (!g)
+        return JS_ThrowOutOfMemory(ctx);
+    g->kind = 2;
+    if (!js_cx_finite(ctx, argc, argv, 0, &g->x0) ||
+        !js_cx_finite(ctx, argc, argv, 1, &g->y0) ||
+        !js_cx_finite(ctx, argc, argv, 2, &g->r0) ||
+        !js_cx_finite(ctx, argc, argv, 3, &g->x1) ||
+        !js_cx_finite(ctx, argc, argv, 4, &g->y1) ||
+        !js_cx_finite(ctx, argc, argv, 5, &g->r1)) {
+        free(g);
+        return JS_ThrowTypeError(
+            ctx, "gradient coordinates must be finite");
+    }
+    if (g->r0 < 0 || g->r1 < 0) {
+        free(g);
+        return JS_ThrowRangeError(
+            ctx, "The radius provided is negative");
+    }
+    o = JS_NewObjectClass(ctx, g_grad_class_id);
+    if (JS_IsException(o)) {
+        free(g);
+        return o;
+    }
+    JS_SetOpaque(o, g);
+    return o;
+}
+static JSValue js_grad_add_stop(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv)
+{
+    struct js_gradient *g =
+        (struct js_gradient *)JS_GetOpaque(t,
+                                           g_grad_class_id);
+    double off;
+    const char *s;
+    unsigned v;
+    int i;
+    if (!g)
+        return JS_UNDEFINED;
+    if (!js_cx_finite(ctx, argc, argv, 0, &off) ||
+        off < 0 || off > 1)
+        return JS_ThrowRangeError(
+            ctx, "The offset provided is outside [0, 1]");
+    s = argc > 1 ? JS_ToCString(ctx, argv[1]) : 0;
+    if (!s || !js_cx_parse_color(s, &v)) {
+        if (s)
+            JS_FreeCString(ctx, s);
+        return JS_ThrowSyntaxError(
+            ctx, "The color provided could not be parsed");
+    }
+    JS_FreeCString(ctx, s);
+    if (g->nstops >= JS_CX_MAXSTOPS)
+        return JS_UNDEFINED; /* cap stated: extra stops
+                                 are dropped */
+    /* stable insertion by offset */
+    i = g->nstops;
+    while (i > 0 && g->off[i - 1] > off) {
+        g->off[i] = g->off[i - 1];
+        g->rgba[i] = g->rgba[i - 1];
+        i--;
+    }
+    g->off[i] = off;
+    g->rgba[i] = v;
+    g->nstops++;
+    return JS_UNDEFINED;
+}
+static const JSCFunctionListEntry js_grad_proto_funcs[] = {
+    JS_CFUNC_DEF("addColorStop", 2, js_grad_add_stop),
+};
+static JSValue js_cx_create_pattern(JSContext *ctx,
+                                    JSValueConst t, int argc,
+                                    JSValueConst *argv)
+{
+    struct js_pattern *p;
+    JSValue o;
+    int src, repeat = 0, w, h;
+    char tag[24];
+    (void)t;
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx, "image required");
+    src = js_el_node(ctx, argv[0]);
+    if (src < 0)
+        return JS_ThrowTypeError(
+            ctx, "pattern source must be an img or canvas");
+    dom_tag_name(src, tag, (int)sizeof tag);
+    if (strcmp(tag, "canvas") != 0 && strcmp(tag, "img") != 0)
+        return JS_ThrowTypeError(
+            ctx, "pattern source must be an img or canvas");
+    if (argc > 1 && !JS_IsNull(argv[1]) &&
+        !JS_IsUndefined(argv[1])) {
+        const char *s = JS_ToCString(ctx, argv[1]);
+        int ok = 1;
+        if (!s)
+            return JS_EXCEPTION;
+        if (strcmp(s, "repeat") == 0 || s[0] == 0)
+            repeat = 0;
+        else if (strcmp(s, "repeat-x") == 0)
+            repeat = 1;
+        else if (strcmp(s, "repeat-y") == 0)
+            repeat = 2;
+        else if (strcmp(s, "no-repeat") == 0)
+            repeat = 3;
+        else
+            ok = 0;
+        JS_FreeCString(ctx, s);
+        if (!ok)
+            return JS_ThrowSyntaxError(
+                ctx, "The repetition value is invalid");
+    }
+    if (strcmp(tag, "canvas") == 0) {
+        dom_canvas_ensure(src);
+    } else if (!dom_canvas_img_size(src, &w, &h)) {
+        return JS_NULL; /* not decoded yet, per spec */
+    }
+    p = (struct js_pattern *)calloc(1, sizeof *p);
+    if (!p)
+        return JS_ThrowOutOfMemory(ctx);
+    p->node = src;
+    p->repeat = repeat;
+    o = JS_NewObjectClass(ctx, g_pat_class_id);
+    if (JS_IsException(o)) {
+        free(p);
+        return o;
+    }
+    JS_SetOpaque(o, p);
+    return o;
+}
+/* pattern transforms are accepted but not honoured
+   (stated subset) */
+static JSValue js_pat_set_transform(JSContext *ctx,
+                                    JSValueConst t, int argc,
+                                    JSValueConst *argv)
+{
+    (void)ctx;
+    (void)t;
+    (void)argc;
+    (void)argv;
+    return JS_UNDEFINED;
+}
+static const JSCFunctionListEntry js_pat_proto_funcs[] = {
+    JS_CFUNC_DEF("setTransform", 0, js_pat_set_transform),
+};
+
+/* build the paint descriptor for the current style */
+static void js_cx_paint(struct js_canvas *C, int stroke,
+                        struct dom_canvas_paint *P)
+{
+    int kind = stroke ? C->st.stroke_kind : C->st.fill_kind;
+    JSValue obj = stroke ? C->st.stroke_obj : C->st.fill_obj;
+    int i;
+    memset(P, 0, sizeof *P);
+    P->kind = 0;
+    P->rgba = stroke ? C->st.stroke : C->st.fill;
+    js_cx_matrix(C, P->m);
+    if (kind == 1) {
+        struct js_gradient *g =
+            (struct js_gradient *)JS_GetOpaque(
+                obj, g_grad_class_id);
+        if (!g)
+            return;
+        P->kind = g->kind;
+        P->x0 = js_cx_milli(g->x0);
+        P->y0 = js_cx_milli(g->y0);
+        P->x1 = js_cx_milli(g->x1);
+        P->y1 = js_cx_milli(g->y1);
+        P->r0 = js_cx_milli(g->r0);
+        P->r1 = js_cx_milli(g->r1);
+        P->nstops = g->nstops;
+        for (i = 0; i < g->nstops; i++) {
+            P->stop_off[i] = js_cx_milli(g->off[i]);
+            P->stop_rgba[i] = g->rgba[i];
+        }
+    } else if (kind == 2) {
+        struct js_pattern *p =
+            (struct js_pattern *)JS_GetOpaque(obj,
+                                              g_pat_class_id);
+        if (!p)
+            return;
+        P->kind = 3;
+        P->src_node = p->node;
+        P->repeat = p->repeat;
+    }
+}
+/* push the current clip (or its absence) to ui.c */
+static void js_cx_sync_clip(struct js_canvas *C)
+{
+    struct js_cx_clip *cl = C->st.clip;
+    if (!cl) {
+        dom_canvas_clip_sync(C->node, 0, 0, 0, 0, 0, 0, 0,
+                             0, 0, 0);
+        return;
+    }
+    dom_canvas_clip_sync(C->node, cl->id, cl->pts,
+                         cl->starts, cl->lens, cl->closed,
+                         cl->nsub, cl->path_sub0,
+                         cl->path_nsub, cl->path_evenodd,
+                         cl->npaths);
+}
+static JSValue js_cx_clip(JSContext *ctx, JSValueConst t,
+                          int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    struct js_cx_clip *old, *cl;
+    int evenodd = 0, i;
+    if (!C)
+        return JS_UNDEFINED;
+    if (argc > 0) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s && strcmp(s, "evenodd") == 0)
+            evenodd = 1;
+        if (s)
+            JS_FreeCString(ctx, s);
+    }
+    old = C->st.clip;
+    cl = (struct js_cx_clip *)calloc(1, sizeof *cl);
+    if (!cl)
+        return JS_ThrowOutOfMemory(ctx);
+    cl->ref = 1;
+    cl->id = ++g_cx_clip_seq;
+    cl->npts = (old ? old->npts : 0) + C->npts;
+    cl->nsub = (old ? old->nsub : 0) + C->nsub;
+    cl->npaths = (old ? old->npaths : 0) + 1;
+    cl->pts = (int *)calloc(cl->npts > 0 ? cl->npts * 2 : 1,
+                            sizeof(int));
+    cl->starts = (int *)calloc(cl->nsub > 0 ? cl->nsub : 1,
+                               sizeof(int));
+    cl->lens = (int *)calloc(cl->nsub > 0 ? cl->nsub : 1,
+                             sizeof(int));
+    cl->closed = (int *)calloc(cl->nsub > 0 ? cl->nsub : 1,
+                               sizeof(int));
+    cl->path_sub0 = (int *)calloc(cl->npaths, sizeof(int));
+    cl->path_nsub = (int *)calloc(cl->npaths, sizeof(int));
+    cl->path_evenodd =
+        (int *)calloc(cl->npaths, sizeof(int));
+    if (!cl->pts || !cl->starts || !cl->lens ||
+        !cl->closed || !cl->path_sub0 || !cl->path_nsub ||
+        !cl->path_evenodd) {
+        cl->ref = 1;
+        js_cx_clip_unref(cl);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    if (old) {
+        memcpy(cl->pts, old->pts,
+               (size_t)old->npts * 2 * sizeof(int));
+        memcpy(cl->starts, old->starts,
+               (size_t)old->nsub * sizeof(int));
+        memcpy(cl->lens, old->lens,
+               (size_t)old->nsub * sizeof(int));
+        memcpy(cl->closed, old->closed,
+               (size_t)old->nsub * sizeof(int));
+        memcpy(cl->path_sub0, old->path_sub0,
+               (size_t)old->npaths * sizeof(int));
+        memcpy(cl->path_nsub, old->path_nsub,
+               (size_t)old->npaths * sizeof(int));
+        memcpy(cl->path_evenodd, old->path_evenodd,
+               (size_t)old->npaths * sizeof(int));
+    }
+    {
+        int poff = old ? old->npts : 0;
+        int soff = old ? old->nsub : 0;
+        if (C->npts > 0)
+            memcpy(cl->pts + poff * 2, C->pts,
+                   (size_t)C->npts * 2 * sizeof(int));
+        for (i = 0; i < C->nsub; i++) {
+            cl->starts[soff + i] = C->starts[i] + poff;
+            cl->lens[soff + i] = C->lens[i];
+            cl->closed[soff + i] = C->closed[i];
+        }
+        cl->path_sub0[cl->npaths - 1] = soff;
+        cl->path_nsub[cl->npaths - 1] = C->nsub;
+        cl->path_evenodd[cl->npaths - 1] = evenodd;
+    }
+    C->st.clip = cl;
+    js_cx_clip_unref(old);
+    return JS_UNDEFINED;
+}
+
+/* ----- ImageData ----- */
+#define JS_CX_MAXPIXELS (2 * 1024 * 1024)
+struct js_imgdata {
+    int w, h;
+    unsigned char *px; /* owned by the ArrayBuffer */
+    JSValue data;      /* Uint8ClampedArray over px */
+};
+static void js_imgdata_buf_free(JSRuntime *rt, void *opaque,
+                                void *ptr)
+{
+    (void)rt;
+    (void)opaque;
+    free(ptr);
+}
+static void js_imgdata_finalizer(JSRuntime *rt, JSValue val)
+{
+    struct js_imgdata *d =
+        (struct js_imgdata *)JS_GetOpaque(val,
+                                          g_imgdata_class_id);
+    if (!d)
+        return;
+    JS_FreeValueRT(rt, d->data);
+    free(d);
+}
+static JSValue js_imgdata_wrap(JSContext *ctx, int w, int h,
+                               unsigned char *px)
+{
+    struct js_imgdata *d;
+    JSValue o, buf, ctor, glob, arr;
+    d = (struct js_imgdata *)calloc(1, sizeof *d);
+    if (!d) {
+        free(px);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    d->w = w;
+    d->h = h;
+    d->px = px;
+    buf = JS_NewArrayBuffer(ctx, px, (size_t)w * h * 4,
+                            js_imgdata_buf_free, 0, 0);
+    if (JS_IsException(buf)) {
+        free(d);
+        return buf;
+    }
+    glob = JS_GetGlobalObject(ctx);
+    ctor = JS_GetPropertyStr(ctx, glob, "Uint8ClampedArray");
+    arr = JS_CallConstructor(ctx, ctor, 1, &buf);
+    JS_FreeValue(ctx, ctor);
+    JS_FreeValue(ctx, glob);
+    JS_FreeValue(ctx, buf);
+    if (JS_IsException(arr)) {
+        free(d);
+        return arr;
+    }
+    d->data = arr;
+    o = JS_NewObjectClass(ctx, g_imgdata_class_id);
+    if (JS_IsException(o)) {
+        JS_FreeValue(ctx, arr);
+        free(d);
+        return o;
+    }
+    JS_SetOpaque(o, d);
+    return o;
+}
+static JSValue js_imgdata_make(JSContext *ctx, int w, int h)
+{
+    unsigned char *px;
+    if (w <= 0 || h <= 0 ||
+        (long long)w * h > JS_CX_MAXPIXELS)
+        return JS_ThrowRangeError(
+            ctx, "ImageData size out of range");
+    px = (unsigned char *)calloc((size_t)w * h, 4);
+    if (!px)
+        return JS_ThrowOutOfMemory(ctx);
+    return js_imgdata_wrap(ctx, w, h, px);
+}
+static JSValue js_imgdata_w_get(JSContext *ctx,
+                                JSValueConst t)
+{
+    struct js_imgdata *d =
+        (struct js_imgdata *)JS_GetOpaque(t,
+                                          g_imgdata_class_id);
+    return JS_NewInt32(ctx, d ? d->w : 0);
+}
+static JSValue js_imgdata_h_get(JSContext *ctx,
+                                JSValueConst t)
+{
+    struct js_imgdata *d =
+        (struct js_imgdata *)JS_GetOpaque(t,
+                                          g_imgdata_class_id);
+    return JS_NewInt32(ctx, d ? d->h : 0);
+}
+static JSValue js_imgdata_data_get(JSContext *ctx,
+                                   JSValueConst t)
+{
+    struct js_imgdata *d =
+        (struct js_imgdata *)JS_GetOpaque(t,
+                                          g_imgdata_class_id);
+    if (!d)
+        return JS_UNDEFINED;
+    return JS_DupValue(ctx, d->data);
+}
+static const JSCFunctionListEntry js_imgdata_proto_funcs[] = {
+    JS_CGETSET_DEF("width", js_imgdata_w_get, js_noop_set),
+    JS_CGETSET_DEF("height", js_imgdata_h_get, js_noop_set),
+    JS_CGETSET_DEF("data", js_imgdata_data_get, js_noop_set),
+};
+static JSValue js_imgdata_ctor(JSContext *ctx,
+                               JSValueConst this_val,
+                               int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    if (argc >= 1 && JS_IsObject(argv[0])) {
+        /* (data, width[, height]) */
+        size_t off = 0, len = 0, bpe = 1;
+        JSValue buf = JS_GetTypedArrayBuffer(
+            ctx, argv[0], &off, &len, &bpe);
+        unsigned char *src, *px;
+        size_t blen = 0;
+        int w, h;
+        double dw, dh;
+        if (JS_IsException(buf))
+            return buf;
+        src = JS_GetArrayBuffer(ctx, &blen, buf);
+        if (!src || len % 4 != 0) {
+            JS_FreeValue(ctx, buf);
+            return JS_ThrowRangeError(
+                ctx, "data length must be a multiple of 4");
+        }
+        if (!js_cx_finite(ctx, argc, argv, 1, &dw)) {
+            JS_FreeValue(ctx, buf);
+            return JS_ThrowTypeError(ctx, "width required");
+        }
+        w = (int)dw;
+        if (w <= 0) {
+            JS_FreeValue(ctx, buf);
+            return JS_ThrowRangeError(
+                ctx, "width must be positive");
+        }
+        if (argc > 2 && js_cx_finite(ctx, argc, argv, 2, &dh))
+            h = (int)dh;
+        else
+            h = (int)(len / 4 / (size_t)w);
+        if (h <= 0 || (size_t)w * h * 4 != len) {
+            JS_FreeValue(ctx, buf);
+            return JS_ThrowRangeError(
+                ctx, "data length does not match dimensions");
+        }
+        px = (unsigned char *)malloc(len);
+        if (!px) {
+            JS_FreeValue(ctx, buf);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        memcpy(px, src + off, len);
+        JS_FreeValue(ctx, buf);
+        return js_imgdata_wrap(ctx, w, h, px);
+    }
+    {
+        double dw, dh;
+        int w, h;
+        if (!js_cx_finite(ctx, argc, argv, 0, &dw) ||
+            !js_cx_finite(ctx, argc, argv, 1, &dh))
+            return JS_ThrowTypeError(
+                ctx, "width and height required");
+        w = (int)dw;
+        h = (int)dh;
+        if (w < 0)
+            w = -w;
+        if (h < 0)
+            h = -h;
+        return js_imgdata_make(ctx, w, h);
+    }
+}
+static JSValue js_cx_get_image_data(JSContext *ctx,
+                                    JSValueConst t, int argc,
+                                    JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    double dx, dy, dw, dh;
+    int x, y, w, h;
+    unsigned char *px;
+    if (!C)
+        return JS_UNDEFINED;
+    if (!js_cx_finite(ctx, argc, argv, 0, &dx) ||
+        !js_cx_finite(ctx, argc, argv, 1, &dy) ||
+        !js_cx_finite(ctx, argc, argv, 2, &dw) ||
+        !js_cx_finite(ctx, argc, argv, 3, &dh))
+        return JS_ThrowTypeError(
+            ctx, "getImageData arguments must be finite");
+    x = (int)dx;
+    y = (int)dy;
+    w = (int)dw;
+    h = (int)dh;
+    if (w == 0 || h == 0)
+        return JS_ThrowRangeError(
+            ctx, "The source width is 0 or the source "
+                 "height is 0");
+    if (w < 0) {
+        x += w;
+        w = -w;
+    }
+    if (h < 0) {
+        y += h;
+        h = -h;
+    }
+    if ((long long)w * h > JS_CX_MAXPIXELS)
+        return JS_ThrowRangeError(
+            ctx, "ImageData size out of range");
+    px = (unsigned char *)calloc((size_t)w * h, 4);
+    if (!px)
+        return JS_ThrowOutOfMemory(ctx);
+    dom_canvas_get_pixels(C->node, x, y, w, h, px);
+    return js_imgdata_wrap(ctx, w, h, px);
+}
+static JSValue js_cx_put_image_data(JSContext *ctx,
+                                    JSValueConst t, int argc,
+                                    JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    struct js_imgdata *d;
+    double dx, dy;
+    int x, y, ddx = 0, ddy = 0, dw, dh;
+    if (!C || argc < 3)
+        return JS_UNDEFINED;
+    d = (struct js_imgdata *)JS_GetOpaque(argv[0],
+                                          g_imgdata_class_id);
+    if (!d)
+        return JS_ThrowTypeError(
+            ctx, "parameter 1 is not of type ImageData");
+    if (!js_cx_finite(ctx, argc, argv, 1, &dx) ||
+        !js_cx_finite(ctx, argc, argv, 2, &dy))
+        return JS_UNDEFINED;
+    x = (int)dx;
+    y = (int)dy;
+    dw = d->w;
+    dh = d->h;
+    if (argc >= 7) {
+        double a, b, cw, ch;
+        if (js_cx_finite(ctx, argc, argv, 3, &a) &&
+            js_cx_finite(ctx, argc, argv, 4, &b) &&
+            js_cx_finite(ctx, argc, argv, 5, &cw) &&
+            js_cx_finite(ctx, argc, argv, 6, &ch)) {
+            ddx = (int)a;
+            ddy = (int)b;
+            dw = (int)cw;
+            dh = (int)ch;
+            if (dw < 0) {
+                ddx += dw;
+                dw = -dw;
+            }
+            if (dh < 0) {
+                ddy += dh;
+                dh = -dh;
+            }
+        }
+    }
+    dom_canvas_put_pixels(C->node, x, y, d->w, d->h, d->px,
+                          ddx, ddy, dw, dh);
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_create_image_data(JSContext *ctx,
+                                       JSValueConst t,
+                                       int argc,
+                                       JSValueConst *argv)
+{
+    struct js_imgdata *d;
+    double dw, dh;
+    int w, h;
+    (void)t;
+    if (argc >= 1 &&
+        (d = (struct js_imgdata *)JS_GetOpaque(
+             argv[0], g_imgdata_class_id)) != 0)
+        return js_imgdata_make(ctx, d->w, d->h);
+    if (!js_cx_finite(ctx, argc, argv, 0, &dw) ||
+        !js_cx_finite(ctx, argc, argv, 1, &dh))
+        return JS_ThrowTypeError(
+            ctx, "width and height required");
+    w = (int)dw;
+    h = (int)dh;
+    if (w < 0)
+        w = -w;
+    if (h < 0)
+        h = -h;
+    return js_imgdata_make(ctx, w, h);
+}
+
+/* ----- Blob + PNG export ----- */
+struct js_blob {
+    unsigned char *data;
+    size_t len;
+    char type[64];
+};
+static void js_blob_finalizer(JSRuntime *rt, JSValue val)
+{
+    struct js_blob *b =
+        (struct js_blob *)JS_GetOpaque(val, g_blob_class_id);
+    (void)rt;
+    if (!b)
+        return;
+    free(b->data);
+    free(b);
+}
+static JSValue js_blob_wrap(JSContext *ctx,
+                            unsigned char *data, size_t len,
+                            const char *type)
+{
+    struct js_blob *b =
+        (struct js_blob *)calloc(1, sizeof *b);
+    JSValue o;
+    if (!b) {
+        free(data);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    b->data = data;
+    b->len = len;
+    js_scopy(b->type, type ? type : "", (int)sizeof b->type);
+    o = JS_NewObjectClass(ctx, g_blob_class_id);
+    if (JS_IsException(o)) {
+        free(data);
+        free(b);
+        return o;
+    }
+    JS_SetOpaque(o, b);
+    return o;
+}
+static JSValue js_blob_size_get(JSContext *ctx,
+                                JSValueConst t)
+{
+    struct js_blob *b =
+        (struct js_blob *)JS_GetOpaque(t, g_blob_class_id);
+    return JS_NewInt64(ctx, b ? (int64_t)b->len : 0);
+}
+static JSValue js_blob_type_get(JSContext *ctx,
+                                JSValueConst t)
+{
+    struct js_blob *b =
+        (struct js_blob *)JS_GetOpaque(t, g_blob_class_id);
+    return JS_NewString(ctx, b ? b->type : "");
+}
+static JSValue js_blob_resolved(JSContext *ctx, JSValue v)
+{
+    JSValue fns[2], prom;
+    prom = JS_NewPromiseCapability(ctx, fns);
+    if (JS_IsException(prom)) {
+        JS_FreeValue(ctx, v);
+        return prom;
+    }
+    {
+        JSValue r = JS_Call(ctx, fns[0], JS_UNDEFINED, 1, &v);
+        JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, v);
+    JS_FreeValue(ctx, fns[0]);
+    JS_FreeValue(ctx, fns[1]);
+    return prom;
+}
+static JSValue js_blob_array_buffer(JSContext *ctx,
+                                    JSValueConst t, int argc,
+                                    JSValueConst *argv)
+{
+    struct js_blob *b =
+        (struct js_blob *)JS_GetOpaque(t, g_blob_class_id);
+    (void)argc;
+    (void)argv;
+    if (!b)
+        return JS_UNDEFINED;
+    return js_blob_resolved(
+        ctx, JS_NewArrayBufferCopy(ctx, b->data, b->len));
+}
+static JSValue js_blob_text(JSContext *ctx, JSValueConst t,
+                            int argc, JSValueConst *argv)
+{
+    struct js_blob *b =
+        (struct js_blob *)JS_GetOpaque(t, g_blob_class_id);
+    (void)argc;
+    (void)argv;
+    if (!b)
+        return JS_UNDEFINED;
+    return js_blob_resolved(
+        ctx, JS_NewStringLen(ctx, (const char *)b->data,
+                             b->len));
+}
+static JSValue js_blob_slice(JSContext *ctx, JSValueConst t,
+                             int argc, JSValueConst *argv)
+{
+    struct js_blob *b =
+        (struct js_blob *)JS_GetOpaque(t, g_blob_class_id);
+    double ds = 0, de;
+    long long start, end;
+    unsigned char *out;
+    const char *type = "";
+    char tbuf[64];
+    tbuf[0] = 0;
+    if (!b)
+        return JS_UNDEFINED;
+    de = (double)b->len;
+    if (argc > 0)
+        js_cx_finite(ctx, argc, argv, 0, &ds);
+    if (argc > 1)
+        js_cx_finite(ctx, argc, argv, 1, &de);
+    start = (long long)ds;
+    end = (long long)de;
+    if (start < 0)
+        start += (long long)b->len;
+    if (end < 0)
+        end += (long long)b->len;
+    if (start < 0)
+        start = 0;
+    if (end > (long long)b->len)
+        end = (long long)b->len;
+    if (end < start)
+        end = start;
+    if (argc > 2) {
+        const char *s = JS_ToCString(ctx, argv[2]);
+        if (s) {
+            js_scopy(tbuf, s, (int)sizeof tbuf);
+            JS_FreeCString(ctx, s);
+            type = tbuf;
+        }
+    }
+    out = (unsigned char *)malloc(end > start
+                                      ? (size_t)(end - start)
+                                      : 1);
+    if (!out)
+        return JS_ThrowOutOfMemory(ctx);
+    memcpy(out, b->data + start, (size_t)(end - start));
+    return js_blob_wrap(ctx, out, (size_t)(end - start),
+                        type);
+}
+static const JSCFunctionListEntry js_blob_proto_funcs[] = {
+    JS_CGETSET_DEF("size", js_blob_size_get, js_noop_set),
+    JS_CGETSET_DEF("type", js_blob_type_get, js_noop_set),
+    JS_CFUNC_DEF("arrayBuffer", 0, js_blob_array_buffer),
+    JS_CFUNC_DEF("text", 0, js_blob_text),
+    JS_CFUNC_DEF("slice", 0, js_blob_slice),
+};
+static JSValue js_blob_ctor(JSContext *ctx,
+                            JSValueConst this_val, int argc,
+                            JSValueConst *argv)
+{
+    unsigned char *data = 0;
+    size_t len = 0, cap = 0;
+    char type[64];
+    (void)this_val;
+    type[0] = 0;
+    if (argc > 1 && JS_IsObject(argv[1])) {
+        JSValue tv = JS_GetPropertyStr(ctx, argv[1], "type");
+        const char *s = JS_ToCString(ctx, tv);
+        if (s) {
+            js_scopy(type, s, (int)sizeof type);
+            JS_FreeCString(ctx, s);
+        }
+        JS_FreeValue(ctx, tv);
+    }
+    if (argc > 0 && JS_IsObject(argv[0])) {
+        JSValue lv = JS_GetPropertyStr(ctx, argv[0], "length");
+        int64_t n = 0, i;
+        JS_ToInt64(ctx, &n, lv);
+        JS_FreeValue(ctx, lv);
+        for (i = 0; i < n; i++) {
+            JSValue part = JS_GetPropertyUint32(
+                ctx, argv[0], (uint32_t)i);
+            const unsigned char *src = 0;
+            size_t plen = 0;
+            char *str = 0;
+            struct js_blob *pb;
+            if ((pb = (struct js_blob *)JS_GetOpaque(
+                     part, g_blob_class_id)) != 0) {
+                src = pb->data;
+                plen = pb->len;
+            } else if (JS_IsObject(part)) {
+                size_t off = 0, tl = 0, bpe = 1, blen = 0;
+                JSValue buf = JS_GetTypedArrayBuffer(
+                    ctx, part, &off, &tl, &bpe);
+                if (!JS_IsException(buf)) {
+                    unsigned char *bp =
+                        JS_GetArrayBuffer(ctx, &blen, buf);
+                    if (bp) {
+                        src = bp + off;
+                        plen = tl;
+                    }
+                    JS_FreeValue(ctx, buf);
+                } else {
+                    JS_FreeValue(ctx, JS_GetException(ctx));
+                    size_t bl = 0;
+                    unsigned char *bp =
+                        JS_GetArrayBuffer(ctx, &bl, part);
+                    if (bp) {
+                        src = bp;
+                        plen = bl;
+                    }
+                }
+            }
+            if (!src) {
+                size_t sl = 0;
+                const char *cs =
+                    JS_ToCStringLen(ctx, &sl, part);
+                if (cs) {
+                    str = (char *)malloc(sl + 1);
+                    if (str) {
+                        memcpy(str, cs, sl);
+                        str[sl] = 0;
+                        src = (const unsigned char *)str;
+                        plen = sl;
+                    }
+                    JS_FreeCString(ctx, cs);
+                }
+            }
+            if (plen > 0) {
+                if (len + plen > cap) {
+                    size_t ncap = (len + plen) * 2 + 64;
+                    unsigned char *nd =
+                        (unsigned char *)realloc(data, ncap);
+                    if (!nd) {
+                        free(str);
+                        JS_FreeValue(ctx, part);
+                        free(data);
+                        return JS_ThrowOutOfMemory(ctx);
+                    }
+                    data = nd;
+                    cap = ncap;
+                }
+                memcpy(data + len, src, plen);
+                len += plen;
+            }
+            free(str);
+            JS_FreeValue(ctx, part);
+        }
+    }
+    if (!data)
+        data = (unsigned char *)malloc(1);
+    return js_blob_wrap(ctx, data, len, type);
+}
+
+/* minimal PNG encoder: RGBA8, filter-none rows, zlib
+   stream of stored deflate blocks (valid PNG, larger
+   than compressed - stated) */
+static unsigned js_png_crc_table[256];
+static int js_png_crc_ready;
+static unsigned js_png_crc(const unsigned char *buf,
+                           size_t len)
+{
+    unsigned c = 0xFFFFFFFFu;
+    size_t i;
+    if (!js_png_crc_ready) {
+        int n, k;
+        for (n = 0; n < 256; n++) {
+            unsigned v = (unsigned)n;
+            for (k = 0; k < 8; k++)
+                v = v & 1 ? 0xEDB88320u ^ (v >> 1) : v >> 1;
+            js_png_crc_table[n] = v;
+        }
+        js_png_crc_ready = 1;
+    }
+    for (i = 0; i < len; i++)
+        c = js_png_crc_table[(c ^ buf[i]) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+static void js_png_put32(unsigned char *p, unsigned v)
+{
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+static unsigned char *js_canvas_png(int node, size_t *outlen)
+{
+    int w = 0, h = 0, y;
+    size_t rawlen, zlen, total, pos;
+    unsigned char *px, *raw, *out, *z;
+    unsigned adler_a = 1, adler_b = 0;
+    size_t i, off;
+    dom_canvas_size(node, &w, &h);
+    if (w <= 0 || h <= 0) {
+        w = w > 0 ? w : 1;
+        h = h > 0 ? h : 1;
+    }
+    px = (unsigned char *)calloc((size_t)w * h, 4);
+    if (!px)
+        return 0;
+    dom_canvas_get_pixels(node, 0, 0, w, h, px);
+    rawlen = (size_t)h * (1 + (size_t)w * 4);
+    raw = (unsigned char *)malloc(rawlen);
+    if (!raw) {
+        free(px);
+        return 0;
+    }
+    for (y = 0; y < h; y++) {
+        raw[y * (1 + (size_t)w * 4)] = 0;
+        memcpy(raw + y * (1 + (size_t)w * 4) + 1,
+               px + (size_t)y * w * 4, (size_t)w * 4);
+    }
+    free(px);
+    for (i = 0; i < rawlen; i++) {
+        adler_a = (adler_a + raw[i]) % 65521;
+        adler_b = (adler_b + adler_a) % 65521;
+    }
+    zlen = 2 + rawlen + 5 * (rawlen / 65535 + 1) + 4;
+    total = 8 + (12 + 13) + (12 + zlen) + 12;
+    out = (unsigned char *)malloc(total);
+    if (!out) {
+        free(raw);
+        return 0;
+    }
+    memcpy(out, "\x89PNG\r\n\x1a\n", 8);
+    pos = 8;
+    js_png_put32(out + pos, 13);
+    memcpy(out + pos + 4, "IHDR", 4);
+    js_png_put32(out + pos + 8, (unsigned)w);
+    js_png_put32(out + pos + 12, (unsigned)h);
+    out[pos + 16] = 8; /* bit depth */
+    out[pos + 17] = 6; /* RGBA */
+    out[pos + 18] = 0;
+    out[pos + 19] = 0;
+    out[pos + 20] = 0;
+    js_png_put32(out + pos + 21,
+                 js_png_crc(out + pos + 4, 17));
+    pos += 25;
+    js_png_put32(out + pos, (unsigned)zlen);
+    memcpy(out + pos + 4, "IDAT", 4);
+    z = out + pos + 8;
+    z[0] = 0x78;
+    z[1] = 0x01;
+    off = 0;
+    i = 2;
+    while (off < rawlen) {
+        size_t chunk = rawlen - off;
+        int last;
+        if (chunk > 65535)
+            chunk = 65535;
+        last = off + chunk >= rawlen;
+        z[i++] = (unsigned char)(last ? 1 : 0);
+        z[i++] = (unsigned char)(chunk & 0xFF);
+        z[i++] = (unsigned char)((chunk >> 8) & 0xFF);
+        z[i++] = (unsigned char)(~chunk & 0xFF);
+        z[i++] = (unsigned char)(((~chunk) >> 8) & 0xFF);
+        memcpy(z + i, raw + off, chunk);
+        i += chunk;
+        off += chunk;
+    }
+    js_png_put32(z + i, (adler_b << 16) | adler_a);
+    i += 4;
+    js_png_put32(out + pos + 8 + zlen,
+                 js_png_crc(out + pos + 4, 4 + zlen));
+    pos += 12 + zlen;
+    js_png_put32(out + pos, 0);
+    memcpy(out + pos + 4, "IEND", 4);
+    js_png_put32(out + pos + 8, js_png_crc(out + pos + 4, 4));
+    pos += 12;
+    free(raw);
+    *outlen = pos;
+    return out;
+}
+static const char js_b64_tab[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    "0123456789+/";
+static char *js_b64_encode(const unsigned char *in,
+                           size_t len)
+{
+    char *out = (char *)malloc((len + 2) / 3 * 4 + 1);
+    size_t i, o = 0;
+    if (!out)
+        return 0;
+    for (i = 0; i < len; i += 3) {
+        unsigned v = (unsigned)in[i] << 16;
+        int rem = (int)(len - i);
+        if (rem > 1)
+            v |= (unsigned)in[i + 1] << 8;
+        if (rem > 2)
+            v |= in[i + 2];
+        out[o++] = js_b64_tab[(v >> 18) & 63];
+        out[o++] = js_b64_tab[(v >> 12) & 63];
+        out[o++] = rem > 1 ? js_b64_tab[(v >> 6) & 63] : '=';
+        out[o++] = rem > 2 ? js_b64_tab[v & 63] : '=';
+    }
+    out[o] = 0;
+    return out;
+}
+
+/* ----- style properties ----- */
+static JSValue js_cx_style_get(JSContext *ctx,
+                               struct js_canvas *C,
+                               int stroke)
+{
+    if (!C)
+        return JS_NewString(ctx, "#000000");
+    if ((stroke ? C->st.stroke_kind : C->st.fill_kind) != 0)
+        return JS_DupValue(
+            ctx, stroke ? C->st.stroke_obj : C->st.fill_obj);
+    return JS_NewString(ctx, stroke ? C->st.stroke_str
+                                    : C->st.fill_str);
+}
+static JSValue js_cx_style_set(JSContext *ctx,
+                               struct js_canvas *C,
+                               int stroke, JSValueConst a)
+{
+    int *kind = stroke ? &C->st.stroke_kind : &C->st.fill_kind;
+    JSValue *obj =
+        stroke ? &C->st.stroke_obj : &C->st.fill_obj;
+    if (JS_GetOpaque(a, g_grad_class_id) ||
+        JS_GetOpaque(a, g_pat_class_id)) {
+        if (!JS_IsUndefined(*obj))
+            JS_FreeValue(ctx, *obj);
+        *obj = JS_DupValue(ctx, a);
+        *kind = JS_GetOpaque(a, g_grad_class_id) ? 1 : 2;
+        return JS_DupValue(ctx, a);
+    }
+    {
+        const char *s = JS_ToCString(ctx, a);
+        unsigned v;
+        if (s && js_cx_parse_color(s, &v)) {
+            if (stroke) {
+                C->st.stroke = v;
+                js_scopy(C->st.stroke_str, s,
+                         (int)sizeof C->st.stroke_str);
+            } else {
+                C->st.fill = v;
+                js_scopy(C->st.fill_str, s,
+                         (int)sizeof C->st.fill_str);
+            }
+            if (!JS_IsUndefined(*obj))
+                JS_FreeValue(ctx, *obj);
+            *obj = JS_UNDEFINED;
+            *kind = 0;
+        }
+        if (s)
+            JS_FreeCString(ctx, s);
+    }
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_cx_fill_get(JSContext *ctx, JSValueConst t)
+{
+    return js_cx_style_get(ctx, js_cx_of(ctx, t), 0);
+}
+static JSValue js_cx_fill_set(JSContext *ctx, JSValueConst t,
+                              JSValueConst a)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    if (!C)
+        return JS_DupValue(ctx, a);
+    return js_cx_style_set(ctx, C, 0, a);
+}
+static JSValue js_cx_stroke_get(JSContext *ctx,
+                                JSValueConst t)
+{
+    return js_cx_style_get(ctx, js_cx_of(ctx, t), 1);
+}
+static JSValue js_cx_stroke_set(JSContext *ctx,
+                                JSValueConst t,
+                                JSValueConst a)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    if (!C)
+        return JS_DupValue(ctx, a);
+    return js_cx_style_set(ctx, C, 1, a);
+}
+static JSValue js_cx_alpha_get(JSContext *ctx,
+                               JSValueConst t)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    return JS_NewFloat64(ctx, C ? C->st.alpha : 1);
+}
+static JSValue js_cx_alpha_set(JSContext *ctx,
+                               JSValueConst t,
+                               JSValueConst a)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    double v;
+    if (C && JS_ToFloat64(ctx, &v, a) >= 0 && v == v &&
+        v >= 0 && v <= 1)
+        C->st.alpha = v;
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_cx_lw_get(JSContext *ctx, JSValueConst t)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    return JS_NewFloat64(ctx, C ? C->st.lw : 1);
+}
+static JSValue js_cx_lw_set(JSContext *ctx, JSValueConst t,
+                            JSValueConst a)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    double v;
+    if (C && JS_ToFloat64(ctx, &v, a) >= 0 && v == v &&
+        v > 0 && v < 1e6)
+        C->st.lw = v;
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_cx_font_get(JSContext *ctx, JSValueConst t)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    return JS_NewString(ctx, C ? C->st.font : "10px sans-serif");
+}
+static JSValue js_cx_font_set(JSContext *ctx, JSValueConst t,
+                              JSValueConst a)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    const char *s = JS_ToCString(ctx, a);
+    if (C && s) {
+        /* the size is the first number carrying a unit:
+           px as-is, pt at 4/3, em/rem at 16px */
+        const char *p = s;
+        int found = 0;
+        double px = 0;
+        while (*p && !found) {
+            if ((*p >= '0' && *p <= '9') || *p == '.') {
+                char *end;
+                double v = strtod(p, &end);
+                if (end > p) {
+                    if (js_cx_strncmp(end, "px", 2) == 0) {
+                        px = v;
+                        found = 1;
+                    } else if (js_cx_strncmp(end, "pt", 2) == 0) {
+                        px = v * 4 / 3;
+                        found = 1;
+                    } else if (js_cx_strncmp(end, "em", 2) == 0 ||
+                               js_cx_strncmp(end, "rem", 3) == 0) {
+                        px = v * 16;
+                        found = 1;
+                    }
+                    p = end;
+                    continue;
+                }
+            }
+            p++;
+        }
+        if (found && px > 0 && px < 1000) {
+            C->st.font_px = px;
+            js_scopy(C->st.font, s, (int)sizeof C->st.font);
+        }
+    }
+    if (s)
+        JS_FreeCString(ctx, s);
+    return JS_DupValue(ctx, a);
+}
+static const char *js_cx_align_names[] = {"start", "center",
+                                          "end"};
+static JSValue js_cx_align_get(JSContext *ctx,
+                               JSValueConst t)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    return JS_NewString(ctx,
+                        js_cx_align_names[C ? C->st.align : 0]);
+}
+static JSValue js_cx_align_set(JSContext *ctx,
+                               JSValueConst t,
+                               JSValueConst a)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    const char *s = JS_ToCString(ctx, a);
+    if (C && s) {
+        if (strcmp(s, "left") == 0 || strcmp(s, "start") == 0)
+            C->st.align = 0;
+        else if (strcmp(s, "center") == 0)
+            C->st.align = 1;
+        else if (strcmp(s, "right") == 0 ||
+                 strcmp(s, "end") == 0)
+            C->st.align = 2;
+    }
+    if (s)
+        JS_FreeCString(ctx, s);
+    return JS_DupValue(ctx, a);
+}
+static const char *js_cx_base_names[] = {"alphabetic", "top",
+                                         "middle", "bottom"};
+static JSValue js_cx_base_get(JSContext *ctx, JSValueConst t)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    return JS_NewString(
+        ctx, js_cx_base_names[C ? C->st.baseline : 0]);
+}
+static JSValue js_cx_base_set(JSContext *ctx, JSValueConst t,
+                              JSValueConst a)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    const char *s = JS_ToCString(ctx, a);
+    if (C && s) {
+        if (strcmp(s, "alphabetic") == 0 ||
+            strcmp(s, "ideographic") == 0 ||
+            strcmp(s, "hanging") == 0)
+            C->st.baseline = 0;
+        else if (strcmp(s, "top") == 0)
+            C->st.baseline = 1;
+        else if (strcmp(s, "middle") == 0)
+            C->st.baseline = 2;
+        else if (strcmp(s, "bottom") == 0)
+            C->st.baseline = 3;
+    }
+    if (s)
+        JS_FreeCString(ctx, s);
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_cx_cap_get(JSContext *ctx, JSValueConst t)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    return JS_NewString(ctx, C ? C->st.cap : "butt");
+}
+static JSValue js_cx_cap_set(JSContext *ctx, JSValueConst t,
+                             JSValueConst a)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    const char *s = JS_ToCString(ctx, a);
+    if (C && s && (strcmp(s, "butt") == 0 ||
+                   strcmp(s, "round") == 0 ||
+                   strcmp(s, "square") == 0))
+        js_scopy(C->st.cap, s, (int)sizeof C->st.cap);
+    if (s)
+        JS_FreeCString(ctx, s);
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_cx_join_get(JSContext *ctx, JSValueConst t)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    return JS_NewString(ctx, C ? C->st.join : "miter");
+}
+static JSValue js_cx_join_set(JSContext *ctx, JSValueConst t,
+                              JSValueConst a)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    const char *s = JS_ToCString(ctx, a);
+    if (C && s && (strcmp(s, "miter") == 0 ||
+                   strcmp(s, "round") == 0 ||
+                   strcmp(s, "bevel") == 0))
+        js_scopy(C->st.join, s, (int)sizeof C->st.join);
+    if (s)
+        JS_FreeCString(ctx, s);
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_cx_canvas_get(JSContext *ctx,
+                                JSValueConst t)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    if (!C)
+        return JS_NULL;
+    return js_el_wrap(C->node);
+}
+
+/* ----- state stack + transforms ----- */
+static JSValue js_cx_save(JSContext *ctx, JSValueConst t,
+                          int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    (void)argc;
+    (void)argv;
+    if (C && C->nstack < JS_CX_MAXSTACK) {
+        C->stack[C->nstack] = C->st;
+        if (!JS_IsUndefined(C->st.fill_obj))
+            JS_DupValue(ctx, C->st.fill_obj);
+        if (!JS_IsUndefined(C->st.stroke_obj))
+            JS_DupValue(ctx, C->st.stroke_obj);
+        if (C->st.clip)
+            C->st.clip->ref++;
+        C->nstack++;
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_restore(JSContext *ctx, JSValueConst t,
+                             int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    (void)argc;
+    (void)argv;
+    if (C && C->nstack > 0) {
+        js_cx_state_release(ctx, &C->st);
+        C->st = C->stack[--C->nstack];
+    }
+    return JS_UNDEFINED;
+}
+static void js_cx_mul(struct js_canvas *C, double a, double b,
+                      double c, double d, double e, double f)
+{
+    double *m = C->st.m;
+    double na = m[0] * a + m[2] * b;
+    double nb = m[1] * a + m[3] * b;
+    double nc = m[0] * c + m[2] * d;
+    double nd = m[1] * c + m[3] * d;
+    double ne = m[0] * e + m[2] * f + m[4];
+    double nf = m[1] * e + m[3] * f + m[5];
+    m[0] = na;
+    m[1] = nb;
+    m[2] = nc;
+    m[3] = nd;
+    m[4] = ne;
+    m[5] = nf;
+}
+static JSValue js_cx_translate(JSContext *ctx, JSValueConst t,
+                               int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    if (C)
+        js_cx_mul(C, 1, 0, 0, 1, js_cx_num(ctx, argc, argv, 0, 0),
+                  js_cx_num(ctx, argc, argv, 1, 0));
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_scale(JSContext *ctx, JSValueConst t,
+                           int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    if (C)
+        js_cx_mul(C, js_cx_num(ctx, argc, argv, 0, 1), 0, 0,
+                  js_cx_num(ctx, argc, argv, 1, 1), 0, 0);
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_rotate(JSContext *ctx, JSValueConst t,
+                            int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    if (C) {
+        double a = js_cx_num(ctx, argc, argv, 0, 0);
+        double cs = cos(a), sn = sin(a);
+        js_cx_mul(C, cs, sn, -sn, cs, 0, 0);
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_transform(JSContext *ctx, JSValueConst t,
+                               int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    if (C)
+        js_cx_mul(C, js_cx_num(ctx, argc, argv, 0, 1),
+                  js_cx_num(ctx, argc, argv, 1, 0),
+                  js_cx_num(ctx, argc, argv, 2, 0),
+                  js_cx_num(ctx, argc, argv, 3, 1),
+                  js_cx_num(ctx, argc, argv, 4, 0),
+                  js_cx_num(ctx, argc, argv, 5, 0));
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_set_transform(JSContext *ctx,
+                                   JSValueConst t, int argc,
+                                   JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    if (C) {
+        C->st.m[0] = js_cx_num(ctx, argc, argv, 0, 1);
+        C->st.m[1] = js_cx_num(ctx, argc, argv, 1, 0);
+        C->st.m[2] = js_cx_num(ctx, argc, argv, 2, 0);
+        C->st.m[3] = js_cx_num(ctx, argc, argv, 3, 1);
+        C->st.m[4] = js_cx_num(ctx, argc, argv, 4, 0);
+        C->st.m[5] = js_cx_num(ctx, argc, argv, 5, 0);
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_reset_transform(JSContext *ctx,
+                                     JSValueConst t, int argc,
+                                     JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    (void)argc;
+    (void)argv;
+    if (C) {
+        C->st.m[0] = 1;
+        C->st.m[1] = 0;
+        C->st.m[2] = 0;
+        C->st.m[3] = 1;
+        C->st.m[4] = 0;
+        C->st.m[5] = 0;
+    }
+    return JS_UNDEFINED;
+}
+
+/* ----- rects ----- */
+static JSValue js_cx_rect_common(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv, int op)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    int m[6];
+    struct dom_canvas_paint P;
+    if (!C)
+        return JS_UNDEFINED;
+    js_cx_matrix(C, m);
+    js_cx_paint(C, op == 1, &P);
+    js_cx_sync_clip(C);
+    dom_canvas_rect(
+        C->node, op,
+        js_cx_milli(js_cx_num(ctx, argc, argv, 0, 0)),
+        js_cx_milli(js_cx_num(ctx, argc, argv, 1, 0)),
+        js_cx_milli(js_cx_num(ctx, argc, argv, 2, 0)),
+        js_cx_milli(js_cx_num(ctx, argc, argv, 3, 0)), m,
+        js_cx_milli(C->st.lw), &P, js_cx_alpha255(C));
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_fill_rect(JSContext *ctx, JSValueConst t,
+                               int argc, JSValueConst *argv)
+{
+    return js_cx_rect_common(ctx, t, argc, argv, 0);
+}
+static JSValue js_cx_stroke_rect(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv)
+{
+    return js_cx_rect_common(ctx, t, argc, argv, 1);
+}
+static JSValue js_cx_clear_rect(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv)
+{
+    return js_cx_rect_common(ctx, t, argc, argv, 2);
+}
+
+/* ----- path ----- */
+static void js_cx_pt(struct js_canvas *C, double x, double y)
+{
+    double dx = C->st.m[0] * x + C->st.m[2] * y + C->st.m[4];
+    double dy = C->st.m[1] * x + C->st.m[3] * y + C->st.m[5];
+    if (C->npts >= JS_CX_MAXPTS || C->nsub == 0)
+        return;
+    if (C->npts >= C->cappts) {
+        int ncap = C->cappts ? C->cappts * 2 : 256;
+        int *np;
+        if (ncap > JS_CX_MAXPTS)
+            ncap = JS_CX_MAXPTS;
+        np = (int *)realloc(C->pts,
+                            (size_t)ncap * 2 * sizeof(int));
+        if (!np)
+            return;
+        C->pts = np;
+        C->cappts = ncap;
+    }
+    C->pts[C->npts * 2] = js_cx_milli(dx);
+    C->pts[C->npts * 2 + 1] = js_cx_milli(dy);
+    C->npts++;
+    C->lens[C->nsub - 1]++;
+    C->curx = x;
+    C->cury = y;
+    C->has_cur = 1;
+}
+static void js_cx_move(struct js_canvas *C, double x, double y)
+{
+    if (C->nsub >= JS_CX_MAXSUB)
+        return;
+    C->starts[C->nsub] = C->npts;
+    C->lens[C->nsub] = 0;
+    C->closed[C->nsub] = 0;
+    C->nsub++;
+    js_cx_pt(C, x, y);
+}
+static JSValue js_cx_begin(JSContext *ctx, JSValueConst t,
+                           int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    (void)argc;
+    (void)argv;
+    if (C) {
+        C->npts = 0;
+        C->nsub = 0;
+        C->has_cur = 0;
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_move_to(JSContext *ctx, JSValueConst t,
+                             int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    if (C)
+        js_cx_move(C, js_cx_num(ctx, argc, argv, 0, 0),
+                   js_cx_num(ctx, argc, argv, 1, 0));
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_line_to(JSContext *ctx, JSValueConst t,
+                             int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    double x, y;
+    if (!C)
+        return JS_UNDEFINED;
+    x = js_cx_num(ctx, argc, argv, 0, 0);
+    y = js_cx_num(ctx, argc, argv, 1, 0);
+    if (C->nsub == 0 || !C->has_cur)
+        js_cx_move(C, x, y);
+    else
+        js_cx_pt(C, x, y);
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_close(JSContext *ctx, JSValueConst t,
+                           int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    (void)argc;
+    (void)argv;
+    if (C && C->nsub > 0 && C->lens[C->nsub - 1] > 0) {
+        C->closed[C->nsub - 1] = 1;
+        /* the current point becomes the subpath start;
+           recover it approximately from the device point
+           only for a following lineTo's continuity - the
+           stored start is device-space, so keep cur as
+           the last user point instead (stated) */
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_rect_path(JSContext *ctx, JSValueConst t,
+                               int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    double x, y, w, h;
+    if (!C)
+        return JS_UNDEFINED;
+    x = js_cx_num(ctx, argc, argv, 0, 0);
+    y = js_cx_num(ctx, argc, argv, 1, 0);
+    w = js_cx_num(ctx, argc, argv, 2, 0);
+    h = js_cx_num(ctx, argc, argv, 3, 0);
+    js_cx_move(C, x, y);
+    js_cx_pt(C, x + w, y);
+    js_cx_pt(C, x + w, y + h);
+    js_cx_pt(C, x, y + h);
+    if (C->nsub > 0)
+        C->closed[C->nsub - 1] = 1;
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_arc_common(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv,
+                                int ellipse)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    double x, y, rx, ry, rot, a0, a1, sweep;
+    int ccw = 0, i, segs;
+    if (!C)
+        return JS_UNDEFINED;
+    x = js_cx_num(ctx, argc, argv, 0, 0);
+    y = js_cx_num(ctx, argc, argv, 1, 0);
+    rx = js_cx_num(ctx, argc, argv, 2, 0);
+    if (ellipse) {
+        ry = js_cx_num(ctx, argc, argv, 3, 0);
+        rot = js_cx_num(ctx, argc, argv, 4, 0);
+        a0 = js_cx_num(ctx, argc, argv, 5, 0);
+        a1 = js_cx_num(ctx, argc, argv, 6, 0);
+        if (argc > 7)
+            ccw = JS_ToBool(ctx, argv[7]);
+    } else {
+        ry = rx;
+        rot = 0;
+        a0 = js_cx_num(ctx, argc, argv, 3, 0);
+        a1 = js_cx_num(ctx, argc, argv, 4, 0);
+        if (argc > 5)
+            ccw = JS_ToBool(ctx, argv[5]);
+    }
+    if (rx < 0 || ry < 0)
+        return JS_ThrowRangeError(
+            ctx, "The radius provided is negative");
+    sweep = a1 - a0;
+    if (!ccw) {
+        while (sweep < 0)
+            sweep += 6.283185307179586;
+        if (sweep > 6.283185307179586)
+            sweep = 6.283185307179586;
+    } else {
+        while (sweep > 0)
+            sweep -= 6.283185307179586;
+        if (sweep < -6.283185307179586)
+            sweep = -6.283185307179586;
+    }
+    segs = (int)(fabs(sweep) * (rx > ry ? rx : ry) / 3) + 8;
+    if (segs < 8)
+        segs = 8;
+    if (segs > 256)
+        segs = 256;
+    for (i = 0; i <= segs; i++) {
+        double a = a0 + sweep * i / segs;
+        double ex = rx * cos(a), ey = ry * sin(a);
+        double px = x + ex * cos(rot) - ey * sin(rot);
+        double py = y + ex * sin(rot) + ey * cos(rot);
+        if (i == 0) {
+            if (C->nsub == 0 || !C->has_cur)
+                js_cx_move(C, px, py);
+            else
+                js_cx_pt(C, px, py); /* the joining line */
+        } else {
+            js_cx_pt(C, px, py);
+        }
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_arc(JSContext *ctx, JSValueConst t,
+                         int argc, JSValueConst *argv)
+{
+    return js_cx_arc_common(ctx, t, argc, argv, 0);
+}
+static JSValue js_cx_ellipse(JSContext *ctx, JSValueConst t,
+                             int argc, JSValueConst *argv)
+{
+    return js_cx_arc_common(ctx, t, argc, argv, 1);
+}
+static JSValue js_cx_quad(JSContext *ctx, JSValueConst t,
+                          int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    double cpx, cpy, x, y, x0, y0;
+    int i;
+    if (!C)
+        return JS_UNDEFINED;
+    cpx = js_cx_num(ctx, argc, argv, 0, 0);
+    cpy = js_cx_num(ctx, argc, argv, 1, 0);
+    x = js_cx_num(ctx, argc, argv, 2, 0);
+    y = js_cx_num(ctx, argc, argv, 3, 0);
+    if (C->nsub == 0 || !C->has_cur)
+        js_cx_move(C, cpx, cpy);
+    x0 = C->curx;
+    y0 = C->cury;
+    for (i = 1; i <= 16; i++) {
+        double u = i / 16.0, v = 1 - u;
+        js_cx_pt(C, v * v * x0 + 2 * v * u * cpx + u * u * x,
+                 v * v * y0 + 2 * v * u * cpy + u * u * y);
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_bezier(JSContext *ctx, JSValueConst t,
+                            int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    double c1x, c1y, c2x, c2y, x, y, x0, y0;
+    int i;
+    if (!C)
+        return JS_UNDEFINED;
+    c1x = js_cx_num(ctx, argc, argv, 0, 0);
+    c1y = js_cx_num(ctx, argc, argv, 1, 0);
+    c2x = js_cx_num(ctx, argc, argv, 2, 0);
+    c2y = js_cx_num(ctx, argc, argv, 3, 0);
+    x = js_cx_num(ctx, argc, argv, 4, 0);
+    y = js_cx_num(ctx, argc, argv, 5, 0);
+    if (C->nsub == 0 || !C->has_cur)
+        js_cx_move(C, c1x, c1y);
+    x0 = C->curx;
+    y0 = C->cury;
+    for (i = 1; i <= 24; i++) {
+        double u = i / 24.0, v = 1 - u;
+        js_cx_pt(C,
+                 v * v * v * x0 + 3 * v * v * u * c1x +
+                     3 * v * u * u * c2x + u * u * u * x,
+                 v * v * v * y0 + 3 * v * v * u * c1y +
+                     3 * v * u * u * c2y + u * u * u * y);
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_fill(JSContext *ctx, JSValueConst t,
+                          int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    int evenodd = 0;
+    if (!C)
+        return JS_UNDEFINED;
+    if (argc > 0) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s && strcmp(s, "evenodd") == 0)
+            evenodd = 1;
+        if (s)
+            JS_FreeCString(ctx, s);
+    }
+    {
+        struct dom_canvas_paint P;
+        js_cx_paint(C, 0, &P);
+        js_cx_sync_clip(C);
+        dom_canvas_path(C->node, 0, C->pts, C->starts,
+                        C->lens, C->closed, C->nsub, evenodd,
+                        0, &P, js_cx_alpha255(C));
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_stroke_path(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    double sx, sy, lw;
+    (void)argc;
+    (void)argv;
+    if (!C)
+        return JS_UNDEFINED;
+    /* the pen width scales with the matrix's mean axis
+       (points are already device-space) */
+    sx = sqrt(C->st.m[0] * C->st.m[0] +
+              C->st.m[1] * C->st.m[1]);
+    sy = sqrt(C->st.m[2] * C->st.m[2] +
+              C->st.m[3] * C->st.m[3]);
+    lw = C->st.lw * (sx + sy) / 2;
+    {
+        struct dom_canvas_paint P;
+        js_cx_paint(C, 1, &P);
+        js_cx_sync_clip(C);
+        dom_canvas_path(C->node, 1, C->pts, C->starts,
+                        C->lens, C->closed, C->nsub, 0,
+                        js_cx_milli(lw), &P,
+                        js_cx_alpha255(C));
+    }
+    return JS_UNDEFINED;
+}
+
+/* ----- text ----- */
+static JSValue js_cx_text_common(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv,
+                                 int stroke)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    const char *s;
+    int m[6];
+    if (!C || argc < 3)
+        return JS_UNDEFINED;
+    s = JS_ToCString(ctx, argv[0]);
+    if (!s)
+        return JS_UNDEFINED;
+    js_cx_matrix(C, m);
+    {
+        struct dom_canvas_paint P;
+        js_cx_paint(C, stroke, &P);
+        js_cx_sync_clip(C);
+        dom_canvas_text(
+            C->node, s,
+            js_cx_milli(js_cx_num(ctx, argc, argv, 1, 0)),
+            js_cx_milli(js_cx_num(ctx, argc, argv, 2, 0)),
+            js_cx_milli(C->st.font_px), C->st.align,
+            C->st.baseline, stroke, js_cx_milli(C->st.lw),
+            m, &P, js_cx_alpha255(C));
+    }
+    JS_FreeCString(ctx, s);
+    return JS_UNDEFINED;
+}
+static JSValue js_cx_fill_text(JSContext *ctx, JSValueConst t,
+                               int argc, JSValueConst *argv)
+{
+    return js_cx_text_common(ctx, t, argc, argv, 0);
+}
+static JSValue js_cx_stroke_text(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv)
+{
+    return js_cx_text_common(ctx, t, argc, argv, 1);
+}
+static JSValue js_cx_measure(JSContext *ctx, JSValueConst t,
+                             int argc, JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    const char *s;
+    JSValue o = JS_NewObject(ctx);
+    double w = 0;
+    if (C && argc >= 1) {
+        s = JS_ToCString(ctx, argv[0]);
+        if (s) {
+            w = dom_canvas_text_width(
+                    s, js_cx_milli(C->st.font_px)) /
+                1000.0;
+            JS_FreeCString(ctx, s);
+        }
+    }
+    JS_SetPropertyStr(ctx, o, "width", JS_NewFloat64(ctx, w));
+    return o;
+}
+
+/* ----- drawImage ----- */
+static JSValue js_cx_draw_image(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    int src, m[6];
+    double sx = 0, sy = 0, sw = 0, sh = 0, dx, dy, dw, dh;
+    char tag[24];
+    if (!C || argc < 3)
+        return JS_UNDEFINED;
+    src = js_el_node(ctx, argv[0]);
+    if (src < 0)
+        return JS_UNDEFINED;
+    dom_tag_name(src, tag, (int)sizeof tag);
+    if (strcmp(tag, "canvas") != 0 && strcmp(tag, "img") != 0)
+        return JS_UNDEFINED; /* stated: element sources only */
+    if (argc >= 9) {
+        sx = js_cx_num(ctx, argc, argv, 1, 0);
+        sy = js_cx_num(ctx, argc, argv, 2, 0);
+        sw = js_cx_num(ctx, argc, argv, 3, 0);
+        sh = js_cx_num(ctx, argc, argv, 4, 0);
+        dx = js_cx_num(ctx, argc, argv, 5, 0);
+        dy = js_cx_num(ctx, argc, argv, 6, 0);
+        dw = js_cx_num(ctx, argc, argv, 7, 0);
+        dh = js_cx_num(ctx, argc, argv, 8, 0);
+    } else {
+        int w = 0, h = 0;
+        dx = js_cx_num(ctx, argc, argv, 1, 0);
+        dy = js_cx_num(ctx, argc, argv, 2, 0);
+        if (strcmp(tag, "canvas") == 0)
+            dom_canvas_size(src, &w, &h);
+        else
+            dom_canvas_img_size(src, &w, &h);
+        /* not decoded yet: sw/sh stay 0 and the host
+           no-ops; the page redraws when it lands */
+        sw = w;
+        sh = h;
+        if (argc >= 5) {
+            dw = js_cx_num(ctx, argc, argv, 3, 0);
+            dh = js_cx_num(ctx, argc, argv, 4, 0);
+        } else {
+            dw = sw;
+            dh = sh;
+        }
+        sx = 0;
+        sy = 0;
+    }
+    js_cx_matrix(C, m);
+    js_cx_sync_clip(C);
+    dom_canvas_draw_image(C->node, src, js_cx_milli(sx),
+                          js_cx_milli(sy), js_cx_milli(sw),
+                          js_cx_milli(sh), js_cx_milli(dx),
+                          js_cx_milli(dy), js_cx_milli(dw),
+                          js_cx_milli(dh), m,
+                          js_cx_alpha255(C));
+    return JS_UNDEFINED;
+}
+
+static const JSCFunctionListEntry js_cx_proto_funcs[] = {
+    JS_CGETSET_DEF("canvas", js_cx_canvas_get, js_noop_set),
+    JS_CGETSET_DEF("fillStyle", js_cx_fill_get, js_cx_fill_set),
+    JS_CGETSET_DEF("strokeStyle", js_cx_stroke_get,
+                   js_cx_stroke_set),
+    JS_CGETSET_DEF("globalAlpha", js_cx_alpha_get,
+                   js_cx_alpha_set),
+    JS_CGETSET_DEF("lineWidth", js_cx_lw_get, js_cx_lw_set),
+    JS_CGETSET_DEF("font", js_cx_font_get, js_cx_font_set),
+    JS_CGETSET_DEF("textAlign", js_cx_align_get,
+                   js_cx_align_set),
+    JS_CGETSET_DEF("textBaseline", js_cx_base_get,
+                   js_cx_base_set),
+    JS_CGETSET_DEF("lineCap", js_cx_cap_get, js_cx_cap_set),
+    JS_CGETSET_DEF("lineJoin", js_cx_join_get, js_cx_join_set),
+    JS_CFUNC_DEF("save", 0, js_cx_save),
+    JS_CFUNC_DEF("restore", 0, js_cx_restore),
+    JS_CFUNC_DEF("translate", 2, js_cx_translate),
+    JS_CFUNC_DEF("scale", 2, js_cx_scale),
+    JS_CFUNC_DEF("rotate", 1, js_cx_rotate),
+    JS_CFUNC_DEF("transform", 6, js_cx_transform),
+    JS_CFUNC_DEF("setTransform", 6, js_cx_set_transform),
+    JS_CFUNC_DEF("resetTransform", 0, js_cx_reset_transform),
+    JS_CFUNC_DEF("fillRect", 4, js_cx_fill_rect),
+    JS_CFUNC_DEF("strokeRect", 4, js_cx_stroke_rect),
+    JS_CFUNC_DEF("clearRect", 4, js_cx_clear_rect),
+    JS_CFUNC_DEF("beginPath", 0, js_cx_begin),
+    JS_CFUNC_DEF("moveTo", 2, js_cx_move_to),
+    JS_CFUNC_DEF("lineTo", 2, js_cx_line_to),
+    JS_CFUNC_DEF("closePath", 0, js_cx_close),
+    JS_CFUNC_DEF("rect", 4, js_cx_rect_path),
+    JS_CFUNC_DEF("arc", 5, js_cx_arc),
+    JS_CFUNC_DEF("ellipse", 7, js_cx_ellipse),
+    JS_CFUNC_DEF("quadraticCurveTo", 4, js_cx_quad),
+    JS_CFUNC_DEF("bezierCurveTo", 6, js_cx_bezier),
+    JS_CFUNC_DEF("fill", 0, js_cx_fill),
+    JS_CFUNC_DEF("stroke", 0, js_cx_stroke_path),
+    JS_CFUNC_DEF("fillText", 3, js_cx_fill_text),
+    JS_CFUNC_DEF("strokeText", 3, js_cx_stroke_text),
+    JS_CFUNC_DEF("measureText", 1, js_cx_measure),
+    JS_CFUNC_DEF("drawImage", 3, js_cx_draw_image),
+    /* CANVAS-S2 */
+    JS_CFUNC_DEF("createLinearGradient", 4,
+                 js_cx_create_linear),
+    JS_CFUNC_DEF("createRadialGradient", 6,
+                 js_cx_create_radial),
+    JS_CFUNC_DEF("createPattern", 2, js_cx_create_pattern),
+    JS_CFUNC_DEF("clip", 0, js_cx_clip),
+    JS_CFUNC_DEF("getImageData", 4, js_cx_get_image_data),
+    JS_CFUNC_DEF("putImageData", 3, js_cx_put_image_data),
+    JS_CFUNC_DEF("createImageData", 2,
+                 js_cx_create_image_data),
+};
+
+/* ----- the element side: getContext + width/height ----- */
+static int js_el_is_canvas(JSContext *ctx, JSValueConst t,
+                           int *node)
+{
+    char tag[24];
+    *node = js_el_node(ctx, t);
+    if (*node < 0)
+        return 0;
+    dom_tag_name(*node, tag, (int)sizeof tag);
+    return strcmp(tag, "canvas") == 0;
+}
+static JSValue js_el_get_context(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv)
+{
+    int node;
+    const char *type;
+    JSValue o;
+    if (!js_el_is_canvas(ctx, t, &node) || argc < 1)
+        return JS_NULL;
+    type = JS_ToCString(ctx, argv[0]);
+    if (!type || strcmp(type, "2d") != 0) {
+        if (type)
+            JS_FreeCString(ctx, type);
+        return JS_NULL;
+    }
+    JS_FreeCString(ctx, type);
+    if (node >= JS_DOM_MAXNODES)
+        return JS_NULL;
+    if (g_cx_filled[node])
+        return JS_DupValue(ctx, g_cx_cache[node]);
+    if (!g_cx_state[node]) {
+        g_cx_state[node] =
+            (struct js_canvas *)calloc(1, sizeof(struct js_canvas));
+        if (!g_cx_state[node])
+            return JS_NULL;
+        g_cx_state[node]->node = node;
+        js_cx_reset_state(ctx, g_cx_state[node]);
+    }
+    dom_canvas_ensure(node);
+    o = JS_NewObjectClass(ctx, g_cx_class_id);
+    if (JS_IsException(o))
+        return o;
+    JS_SetOpaque(o, g_cx_state[node]);
+    g_cx_cache[node] = o;
+    g_cx_filled[node] = 1;
+    return JS_DupValue(ctx, o);
+}
+static JSValue js_el_canvas_dim_get(JSContext *ctx,
+                                    JSValueConst t, int is_w)
+{
+    int node, w = 0, h = 0;
+    char tag[24], buf[32];
+    if (js_el_is_canvas(ctx, t, &node)) {
+        dom_canvas_size(node, &w, &h);
+        return JS_NewInt32(ctx, is_w ? w : h);
+    }
+    /* <img> width/height reflect the display size
+       attribute, falling back to the natural size */
+    node = js_el_node(ctx, t);
+    if (node < 0)
+        return JS_UNDEFINED;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "img") != 0)
+        return JS_UNDEFINED;
+    if (dom_get_attr(node, is_w ? "width" : "height", buf,
+                     (int)sizeof buf) >= 0)
+        return JS_NewInt32(ctx, atoi(buf));
+    if (dom_canvas_img_size(node, &w, &h))
+        return JS_NewInt32(ctx, is_w ? w : h);
+    return JS_NewInt32(ctx, 0);
+}
+static JSValue js_el_canvas_w_get(JSContext *ctx,
+                                  JSValueConst t)
+{
+    return js_el_canvas_dim_get(ctx, t, 1);
+}
+static JSValue js_el_canvas_h_get(JSContext *ctx,
+                                  JSValueConst t)
+{
+    return js_el_canvas_dim_get(ctx, t, 0);
+}
+static JSValue js_el_canvas_dim_set(JSContext *ctx,
+                                    JSValueConst t,
+                                    JSValueConst a, int is_w)
+{
+    int node, w = 0, h = 0, v;
+    char buf[24], tag[24];
+    if (!js_el_is_canvas(ctx, t, &node)) {
+        node = js_el_node(ctx, t);
+        if (node >= 0) {
+            dom_tag_name(node, tag, (int)sizeof tag);
+            if (strcmp(tag, "img") == 0 &&
+                JS_ToInt32(ctx, &v, a) >= 0) {
+                snprintf(buf, sizeof buf, "%d", v);
+                dom_set_attr(node,
+                             is_w ? "width" : "height", buf);
+            }
+        }
+        return JS_DupValue(ctx, a);
+    }
+    if (JS_ToInt32(ctx, &v, a) < 0)
+        return JS_DupValue(ctx, a);
+    if (v < 0)
+        v = 0;
+    if (v > 100000)
+        v = 100000;
+    dom_canvas_size(node, &w, &h);
+    if (is_w)
+        w = v;
+    else
+        h = v;
+    snprintf(buf, sizeof buf, "%d", v);
+    dom_set_attr(node, is_w ? "width" : "height", buf);
+    dom_canvas_resize(node, w, h);
+    /* resizing resets the context state (HTML rule) */
+    if (node < JS_DOM_MAXNODES && g_cx_state[node])
+        js_cx_reset_state(ctx, g_cx_state[node]);
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_el_canvas_w_set(JSContext *ctx,
+                                  JSValueConst t,
+                                  JSValueConst a)
+{
+    return js_el_canvas_dim_set(ctx, t, a, 1);
+}
+static JSValue js_el_canvas_h_set(JSContext *ctx,
+                                  JSValueConst t,
+                                  JSValueConst a)
+{
+    return js_el_canvas_dim_set(ctx, t, a, 0);
+}
+
+/* CANVAS-S2: canvas export. toDataURL always returns
+   PNG (the spec fallback for unsupported types);
+   toBlob delivers asynchronously via the job queue. */
+static JSValue js_el_to_data_url(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv)
+{
+    int node;
+    unsigned char *png;
+    size_t len = 0;
+    char *b64, *url;
+    JSValue r;
+    (void)argc;
+    (void)argv;
+    if (!js_el_is_canvas(ctx, t, &node))
+        return JS_UNDEFINED;
+    png = js_canvas_png(node, &len);
+    if (!png)
+        return JS_ThrowOutOfMemory(ctx);
+    b64 = js_b64_encode(png, len);
+    free(png);
+    if (!b64)
+        return JS_ThrowOutOfMemory(ctx);
+    url = (char *)malloc(strlen(b64) + 24);
+    if (!url) {
+        free(b64);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    strcpy(url, "data:image/png;base64,");
+    strcat(url, b64);
+    free(b64);
+    r = JS_NewString(ctx, url);
+    free(url);
+    return r;
+}
+static JSValue js_el_to_blob_job(JSContext *ctx, int argc,
+                                 JSValueConst *argv)
+{
+    JSValue cb, blob, r;
+    if (argc < 2)
+        return JS_UNDEFINED;
+    cb = argv[0];
+    blob = argv[1];
+    r = JS_Call(ctx, cb, JS_UNDEFINED, 1, &blob);
+    return r;
+}
+static JSValue js_el_to_blob(JSContext *ctx, JSValueConst t,
+                             int argc, JSValueConst *argv)
+{
+    int node;
+    unsigned char *png;
+    size_t len = 0;
+    JSValue blob, args[2];
+    if (!js_el_is_canvas(ctx, t, &node))
+        return JS_UNDEFINED;
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0]))
+        return JS_ThrowTypeError(
+            ctx, "toBlob requires a callback");
+    png = js_canvas_png(node, &len);
+    if (!png)
+        return JS_ThrowOutOfMemory(ctx);
+    blob = js_blob_wrap(ctx, png, len, "image/png");
+    if (JS_IsException(blob))
+        return blob;
+    args[0] = argv[0];
+    args[1] = blob;
+    if (JS_EnqueueJob(ctx, js_el_to_blob_job, 2, args) < 0) {
+        JSValue r = JS_Call(ctx, argv[0], JS_UNDEFINED, 1,
+                            &blob);
+        JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, blob);
+    return JS_UNDEFINED;
+}
+
 static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("tagName", js_el_tagname, js_noop_set),
     JS_CGETSET_DEF("id", js_el_id_get, js_el_id_set),
@@ -1592,6 +4268,16 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CFUNC_DEF("insertAdjacentHTML", 2, js_el_insert_adj),
     JS_CFUNC_DEF("querySelector", 1, js_el_qs),
     JS_CFUNC_DEF("querySelectorAll", 1, js_el_qsa),
+    /* CANVAS-S1 (canvas elements; other tags report
+       undefined / null, stated) */
+    JS_CGETSET_DEF("width", js_el_canvas_w_get,
+                   js_el_canvas_w_set),
+    JS_CGETSET_DEF("height", js_el_canvas_h_get,
+                   js_el_canvas_h_set),
+    JS_CFUNC_DEF("getContext", 1, js_el_get_context),
+    /* CANVAS-S2 (canvas elements only) */
+    JS_CFUNC_DEF("toDataURL", 0, js_el_to_data_url),
+    JS_CFUNC_DEF("toBlob", 1, js_el_to_blob),
 };
 static const JSCFunctionListEntry js_cl_proto_funcs[] = {
     JS_CFUNC_DEF("add", 1, js_cl_add),
@@ -1599,12 +4285,120 @@ static const JSCFunctionListEntry js_cl_proto_funcs[] = {
     JS_CFUNC_DEF("contains", 1, js_cl_contains),
     JS_CFUNC_DEF("toggle", 1, js_cl_toggle),
 };
+/* STYLE-S1: the style view grows the same property set
+   the computed view exposes - every pair is the generic
+   attribute-text get/set above under a CSS spelling, so
+   a write lands in the style attribute (and therefore
+   in the cascade and in getComputedStyle's next read)
+   and a read returns the attribute's own text. */
+#define JS_ST_PAIR(fname, prop)                                \
+    static JSValue js_st_##fname##_get(JSContext *ctx,         \
+                                       JSValueConst t)         \
+    {                                                          \
+        return js_st_get(ctx, t, prop);                        \
+    }                                                          \
+    static JSValue js_st_##fname##_set(JSContext *ctx,         \
+                                       JSValueConst t,         \
+                                       JSValueConst a)         \
+    {                                                          \
+        return js_st_set(ctx, t, a, prop);                     \
+    }
+JS_ST_PAIR(font_size, "font-size")
+JS_ST_PAIR(font_weight, "font-weight")
+JS_ST_PAIR(visibility, "visibility")
+JS_ST_PAIR(opacity, "opacity")
+JS_ST_PAIR(width, "width")
+JS_ST_PAIR(height, "height")
+JS_ST_PAIR(margin, "margin")
+JS_ST_PAIR(margin_top, "margin-top")
+JS_ST_PAIR(margin_right, "margin-right")
+JS_ST_PAIR(margin_bottom, "margin-bottom")
+JS_ST_PAIR(margin_left, "margin-left")
+JS_ST_PAIR(padding, "padding")
+JS_ST_PAIR(padding_top, "padding-top")
+JS_ST_PAIR(padding_right, "padding-right")
+JS_ST_PAIR(padding_bottom, "padding-bottom")
+JS_ST_PAIR(padding_left, "padding-left")
+JS_ST_PAIR(position, "position")
+JS_ST_PAIR(css_float, "float")
+JS_ST_PAIR(clear, "clear")
+JS_ST_PAIR(text_align, "text-align")
+JS_ST_PAIR(line_height, "line-height")
+JS_ST_PAIR(z_index, "z-index")
+JS_ST_PAIR(text_decoration, "text-decoration")
+JS_ST_PAIR(text_decoration_line, "text-decoration-line")
+JS_ST_PAIR(letter_spacing, "letter-spacing")
+JS_ST_PAIR(border_width, "border-width")
+JS_ST_PAIR(border_color, "border-color")
+JS_ST_PAIR(top, "top")
+JS_ST_PAIR(right, "right")
+JS_ST_PAIR(bottom, "bottom")
+JS_ST_PAIR(left, "left")
+
 static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("display", js_st_display_get,
                    js_st_display_set),
     JS_CGETSET_DEF("color", js_st_color_get, js_st_color_set),
     JS_CGETSET_DEF("backgroundColor", js_st_bg_get,
                    js_st_bg_set),
+    JS_CGETSET_DEF("fontSize", js_st_font_size_get,
+                   js_st_font_size_set),
+    JS_CGETSET_DEF("fontWeight", js_st_font_weight_get,
+                   js_st_font_weight_set),
+    JS_CGETSET_DEF("visibility", js_st_visibility_get,
+                   js_st_visibility_set),
+    JS_CGETSET_DEF("opacity", js_st_opacity_get,
+                   js_st_opacity_set),
+    JS_CGETSET_DEF("width", js_st_width_get, js_st_width_set),
+    JS_CGETSET_DEF("height", js_st_height_get,
+                   js_st_height_set),
+    JS_CGETSET_DEF("margin", js_st_margin_get,
+                   js_st_margin_set),
+    JS_CGETSET_DEF("marginTop", js_st_margin_top_get,
+                   js_st_margin_top_set),
+    JS_CGETSET_DEF("marginRight", js_st_margin_right_get,
+                   js_st_margin_right_set),
+    JS_CGETSET_DEF("marginBottom", js_st_margin_bottom_get,
+                   js_st_margin_bottom_set),
+    JS_CGETSET_DEF("marginLeft", js_st_margin_left_get,
+                   js_st_margin_left_set),
+    JS_CGETSET_DEF("padding", js_st_padding_get,
+                   js_st_padding_set),
+    JS_CGETSET_DEF("paddingTop", js_st_padding_top_get,
+                   js_st_padding_top_set),
+    JS_CGETSET_DEF("paddingRight", js_st_padding_right_get,
+                   js_st_padding_right_set),
+    JS_CGETSET_DEF("paddingBottom", js_st_padding_bottom_get,
+                   js_st_padding_bottom_set),
+    JS_CGETSET_DEF("paddingLeft", js_st_padding_left_get,
+                   js_st_padding_left_set),
+    JS_CGETSET_DEF("position", js_st_position_get,
+                   js_st_position_set),
+    JS_CGETSET_DEF("cssFloat", js_st_css_float_get,
+                   js_st_css_float_set),
+    JS_CGETSET_DEF("clear", js_st_clear_get, js_st_clear_set),
+    JS_CGETSET_DEF("textAlign", js_st_text_align_get,
+                   js_st_text_align_set),
+    JS_CGETSET_DEF("lineHeight", js_st_line_height_get,
+                   js_st_line_height_set),
+    JS_CGETSET_DEF("zIndex", js_st_z_index_get,
+                   js_st_z_index_set),
+    JS_CGETSET_DEF("textDecoration", js_st_text_decoration_get,
+                   js_st_text_decoration_set),
+    JS_CGETSET_DEF("textDecorationLine",
+                   js_st_text_decoration_line_get,
+                   js_st_text_decoration_line_set),
+    JS_CGETSET_DEF("letterSpacing", js_st_letter_spacing_get,
+                   js_st_letter_spacing_set),
+    JS_CGETSET_DEF("borderWidth", js_st_border_width_get,
+                   js_st_border_width_set),
+    JS_CGETSET_DEF("borderColor", js_st_border_color_get,
+                   js_st_border_color_set),
+    JS_CGETSET_DEF("top", js_st_top_get, js_st_top_set),
+    JS_CGETSET_DEF("right", js_st_right_get, js_st_right_set),
+    JS_CGETSET_DEF("bottom", js_st_bottom_get,
+                   js_st_bottom_set),
+    JS_CGETSET_DEF("left", js_st_left_get, js_st_left_set),
 };
 
 static void js_dom_install_classes(JSContext *ctx)
@@ -1660,6 +4454,90 @@ static void js_dom_install_classes(JSContext *ctx)
         (int)(sizeof js_cs_proto_funcs /
               sizeof js_cs_proto_funcs[0]));
     JS_SetClassProto(ctx, g_cs_class_id, proto);
+    /* CANVAS-S1: the 2d context */
+    JS_NewClassID(&g_cx_class_id);
+    memset(&def, 0, sizeof def);
+    def.class_name = "CanvasRenderingContext2D";
+    JS_NewClass(g_rt, g_cx_class_id, &def);
+    proto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(
+        ctx, proto, js_cx_proto_funcs,
+        (int)(sizeof js_cx_proto_funcs /
+              sizeof js_cx_proto_funcs[0]));
+    JS_SetClassProto(ctx, g_cx_class_id, proto);
+    /* CANVAS-S2: gradient / pattern / ImageData / Blob */
+    {
+        JSValue glob = JS_GetGlobalObject(ctx);
+        JSValue ctor;
+        JS_NewClassID(&g_grad_class_id);
+        memset(&def, 0, sizeof def);
+        def.class_name = "CanvasGradient";
+        def.finalizer = js_grad_finalizer;
+        JS_NewClass(g_rt, g_grad_class_id, &def);
+        proto = JS_NewObject(ctx);
+        JS_SetPropertyFunctionList(
+            ctx, proto, js_grad_proto_funcs,
+            (int)(sizeof js_grad_proto_funcs /
+                  sizeof js_grad_proto_funcs[0]));
+        JS_SetClassProto(ctx, g_grad_class_id, proto);
+        ctor = JS_NewCFunction2(ctx, js_cx_illegal_ctor,
+                                "CanvasGradient", 0,
+                                JS_CFUNC_constructor, 0);
+        JS_SetPropertyStr(ctx, ctor, "prototype",
+                          JS_DupValue(ctx, proto));
+        JS_SetPropertyStr(ctx, glob, "CanvasGradient", ctor);
+        JS_NewClassID(&g_pat_class_id);
+        memset(&def, 0, sizeof def);
+        def.class_name = "CanvasPattern";
+        def.finalizer = js_pat_finalizer;
+        JS_NewClass(g_rt, g_pat_class_id, &def);
+        proto = JS_NewObject(ctx);
+        JS_SetPropertyFunctionList(
+            ctx, proto, js_pat_proto_funcs,
+            (int)(sizeof js_pat_proto_funcs /
+                  sizeof js_pat_proto_funcs[0]));
+        JS_SetClassProto(ctx, g_pat_class_id, proto);
+        ctor = JS_NewCFunction2(ctx, js_cx_illegal_ctor,
+                                "CanvasPattern", 0,
+                                JS_CFUNC_constructor, 0);
+        JS_SetPropertyStr(ctx, ctor, "prototype",
+                          JS_DupValue(ctx, proto));
+        JS_SetPropertyStr(ctx, glob, "CanvasPattern", ctor);
+        JS_NewClassID(&g_imgdata_class_id);
+        memset(&def, 0, sizeof def);
+        def.class_name = "ImageData";
+        def.finalizer = js_imgdata_finalizer;
+        JS_NewClass(g_rt, g_imgdata_class_id, &def);
+        proto = JS_NewObject(ctx);
+        JS_SetPropertyFunctionList(
+            ctx, proto, js_imgdata_proto_funcs,
+            (int)(sizeof js_imgdata_proto_funcs /
+                  sizeof js_imgdata_proto_funcs[0]));
+        JS_SetClassProto(ctx, g_imgdata_class_id, proto);
+        ctor = JS_NewCFunction2(ctx, js_imgdata_ctor,
+                                "ImageData", 2,
+                                JS_CFUNC_constructor, 0);
+        JS_SetPropertyStr(ctx, ctor, "prototype",
+                          JS_DupValue(ctx, proto));
+        JS_SetPropertyStr(ctx, glob, "ImageData", ctor);
+        JS_NewClassID(&g_blob_class_id);
+        memset(&def, 0, sizeof def);
+        def.class_name = "Blob";
+        def.finalizer = js_blob_finalizer;
+        JS_NewClass(g_rt, g_blob_class_id, &def);
+        proto = JS_NewObject(ctx);
+        JS_SetPropertyFunctionList(
+            ctx, proto, js_blob_proto_funcs,
+            (int)(sizeof js_blob_proto_funcs /
+                  sizeof js_blob_proto_funcs[0]));
+        JS_SetClassProto(ctx, g_blob_class_id, proto);
+        ctor = JS_NewCFunction2(ctx, js_blob_ctor, "Blob", 0,
+                                JS_CFUNC_constructor, 0);
+        JS_SetPropertyStr(ctx, ctor, "prototype",
+                          JS_DupValue(ctx, proto));
+        JS_SetPropertyStr(ctx, glob, "Blob", ctor);
+        JS_FreeValue(ctx, glob);
+    }
 }
 
 /* ----- document functions ----- */
@@ -1856,6 +4734,9 @@ void js_dom_change(int node)
 
 struct js_headers {
     int n;
+    int borrowed; /* FETCH-S2: a live Headers object
+                     over a Request's table - the
+                     finalizer must not free it */
     char name[JS_HDR_MAXENT][JS_HDR_NAME_MAX];
     char val[JS_HDR_MAXENT][JS_HDR_VAL_MAX];
 };
@@ -2216,9 +5097,12 @@ static int js_hdr_fill(JSContext *ctx, struct js_headers *h,
 /* ----- Headers (JS class) ----- */
 static void js_hdr_finalizer(JSRuntime *rt, JSValue val)
 {
+    struct js_headers *h =
+        (struct js_headers *)JS_GetOpaque(val,
+                                          g_hdr_class_id);
     (void)rt;
-    js_hdr_free((struct js_headers *)JS_GetOpaque(
-        val, g_hdr_class_id));
+    if (h && !h->borrowed)
+        js_hdr_free(h);
 }
 static JSValue js_hdr_wrap(struct js_headers *h)
 {
@@ -2227,6 +5111,19 @@ static JSValue js_hdr_wrap(struct js_headers *h)
         js_hdr_free(h);
         return o;
     }
+    JS_SetOpaque(o, h);
+    return o;
+}
+
+/* FETCH-S2: wrap a table the caller still owns (a
+   Request's): mutations through the object write
+   through to the table; the finalizer leaves it */
+static JSValue js_hdr_wrap_b(struct js_headers *h)
+{
+    JSValue o = JS_NewObjectClass(g_ctx, g_hdr_class_id);
+    if (JS_IsException(o))
+        return o;
+    h->borrowed = 1;
     JS_SetOpaque(o, h);
     return o;
 }
@@ -2762,11 +5659,15 @@ static const JSCFunctionListEntry js_sig_proto_funcs[] = {
  *
  * Subset, stated: fetch(url[, {method, headers, body,
  * signal}]) -> Promise of a Response with status / ok
- * / url / headers / text() / json(); XMLHttpRequest
- * with open / send / setRequestHeader /
+ * / url / headers / body / bodyUsed / text() / json() /
+ * arrayBuffer() / clone(); XMLHttpRequest
+ * with open / send / abort / setRequestHeader /
  * getResponseHeader / getAllResponseHeaders / onload /
- * onerror / onreadystatechange / readyState / status /
- * responseText. Caps are stated, not silent: at most
+ * onerror / onabort / ontimeout / onloadend /
+ * onprogress / upload / onreadystatechange /
+ * readyState / status / responseText / response /
+ * responseType / timeout / withCredentials. Caps are
+ * stated, not silent: at most
  * JS_NET_MAXREQ requests outstanding per page, request
  * bodies at most JS_NET_BODY_MAX bytes, the ui.c
  * engine runs at most JSF_MAX requests at once (http
@@ -2775,10 +5676,22 @@ static const JSCFunctionListEntry js_sig_proto_funcs[] = {
  * and XHR, request side and response side), arbitrary
  * request methods with string or FormData bodies,
  * FormData itself, and AbortController/AbortSignal
- * for fetch. Still absent, not faked: no Request
- * class, no streaming bodies, no credentials option,
- * no XHR abort()/timeout, open()'s async argument is
- * accepted and ignored (requests are always async),
+ * for fetch. XHR-S1 adds: XHR abort() (same js_tick
+ * drain as fetch's signal), the timeout property
+ * (ontimeout), responseType ""/text/json shaping the
+ * response property, and withCredentials (accepted,
+ * inert - every request rides the browser's own
+ * cookie jar). FETCH-S2 adds: the Request class,
+ * streaming response bodies (the fetch promise
+ * resolves at the head; response.body.getReader()
+ * yields decoded bytes as the transport delivers
+ * them, chunked and Content-Length alike), and XHR
+ * progress (onprogress / onloadend / upload progress
+ * from peer acknowledgements, readyState 2/3 as the
+ * head and body land). Still absent, not faked: no
+ * credentials option for fetch, open()'s async
+ * argument is accepted and ignored (requests are
+ * always async),
  * a FormData body overrides any explicit Content-Type
  * (the spec rule) - cookies ride along automatically
  * because the engine shares the browser's fetch path
@@ -2788,7 +5701,12 @@ extern int js_host_resolve(const char *ref, char *out,
 extern void js_host_net_reset(void);
 extern void js_host_net_cancel(int id);
 
-#define JS_NET_MAXREQ 8
+/* FETCH-S2: 8 -> 24. Records are held until page
+   teardown (Response/XHR objects reference them by
+   slot), so the cap is requests per page, not just
+   in flight; a page doing more than eight fetches
+   over its life used to fail the ninth. */
+#define JS_NET_MAXREQ 24
 #define JS_NET_URL_MAX 512
 #define JS_NET_BODY_MAX 2048
 
@@ -2839,6 +5757,37 @@ struct js_net_req {
     int has_signal;
     int abort_pending; /* abort() marked this record;
                           js_tick drains it */
+    /* XHR-S1 */
+    int xhr_timeout_ms; /* xhr.timeout; 0 = none */
+    u64 xhr_t0; /* host millis at send() */
+    char rtype[16]; /* responseType ("" default) */
+    /* FETCH-S2: streaming state. resp accumulates the
+       decoded body as chunks land (rcap its capacity);
+       head_done marks js_net_head delivered (fetch
+       resolved / XHR at readyState 2); ended and
+       stream_err are the terminal pair; disturbed and
+       locked are the bodyUsed rules; rd_off is the
+       reader cursor; the rd_/bd_ pairs park a pending
+       read() / text()-family capability. */
+    int rcap;
+    int head_done;
+    int ended;
+    int stream_err;
+    int total; /* Content-Length, -1 unknown */
+    int disturbed;
+    int locked;
+    int rd_off;
+    int cancelled;
+    int cancel_pending;
+    JSValue stream_obj;
+    int has_stream;
+    JSValue rd_resolve, rd_reject;
+    int has_rd_pend;
+    JSValue bd_resolve, bd_reject;
+    int has_bd_pend;
+    int bd_kind; /* 0 text, 1 json, 2 arrayBuffer */
+    int xhr_rs;  /* last readyState fired (2/3) */
+    int up_started, up_done;
 };
 static struct js_net_req g_net_reqs[JS_NET_MAXREQ];
 static int g_net_seq = 1;
@@ -2862,6 +5811,99 @@ static JSValue js_net_error(JSContext *ctx,
     return e;
 }
 
+/* ----- FETCH-S2: body streams (ReadableStream subset) -----
+ * A stream object is a view over a body source: a fetch
+ * record (kind 0, bytes accumulate in the record as the
+ * engine delivers chunks) or a Request (kind 1, the
+ * stored body bytes). getReader() locks the body;
+ * read() resolves {done, value:Uint8Array} slices as
+ * bytes arrive - for a fetch record that is genuinely
+ * as the transport delivers them (ui.c scans the raw
+ * receive buffer each pump pass and hands over decoded
+ * body bytes; nothing is buffered-then-sliced here).
+ * cancel() ends the stream and, for a fetch record
+ * still in flight, asks the engine to drop the job
+ * (the js_tick drain, like abort). Disturbed/locked
+ * rules follow the spec: text()/json()/arrayBuffer()
+ * and getReader() disturb the body, a second disturb
+ * rejects (or throws, for getReader/clone), and a
+ * locked body cannot be disturbed at all. Stated
+ * subset: no BYOB readers, no tee, no pipeTo/pipeThrough,
+ * no underlying-source ReadableStream constructor (the
+ * class exists so response.body has the right shape and
+ * instanceof works), reader.closed is absent. */
+struct js_request; /* below */
+struct js_stream_src {
+    int kind; /* 0 fetch record, 1 request */
+    int idx;  /* record index (kind 0) */
+    struct js_request *req; /* kind 1 */
+};
+static JSClassID g_stream_class_id, g_reader_class_id,
+    g_req_class_id;
+
+static JSValue js_u8_from(JSContext *ctx, const char *data,
+                          int len)
+{
+    JSValue buf, ctor, arr, glob;
+    buf = JS_NewArrayBufferCopy(ctx, (const uint8_t *)data,
+                                (size_t)len);
+    if (JS_IsException(buf))
+        return buf;
+    glob = JS_GetGlobalObject(ctx);
+    ctor = JS_GetPropertyStr(ctx, glob, "Uint8Array");
+    arr = JS_CallConstructor(ctx, ctor, 1, &buf);
+    JS_FreeValue(ctx, ctor);
+    JS_FreeValue(ctx, glob);
+    JS_FreeValue(ctx, buf);
+    return arr;
+}
+static JSValue js_type_error(JSContext *ctx,
+                             const char *msg)
+{
+    JSValue e = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, e, "name",
+                      JS_NewString(ctx, "TypeError"));
+    JS_SetPropertyStr(ctx, e, "message",
+                      JS_NewString(ctx, msg));
+    return e;
+}
+/* resolve/reject a stored promise capability pair,
+   consuming the stored values */
+static void js_pend_settle(JSValue *res, JSValue *rej,
+                           int *has, JSValue val,
+                           int is_reject)
+{
+    if (!*has) {
+        JS_FreeValue(g_ctx, val);
+        return;
+    }
+    *has = 0;
+    JS_Call(g_ctx, is_reject ? *rej : *res, JS_UNDEFINED,
+            1, &val);
+    JS_FreeValue(g_ctx, val);
+    JS_FreeValue(g_ctx, *res);
+    JS_FreeValue(g_ctx, *rej);
+}
+/* build the value a disturbed-body consumer asked for
+   (0 text, 1 json, 2 arrayBuffer) from a complete
+   body; json parse failure yields an exception value
+   the caller turns into a rejection */
+static JSValue js_body_value(JSContext *ctx, int kind,
+                             const char *data, int len)
+{
+    if (kind == 1)
+        return JS_ParseJSON(ctx, data ? data : "",
+                            (size_t)len, "<json>");
+    if (kind == 2)
+        return JS_NewArrayBufferCopy(
+            ctx, (const uint8_t *)(data ? data : ""),
+            (size_t)len);
+    return JS_NewStringLen(ctx, data ? data : "",
+                           (size_t)len);
+}
+
+static JSValue js_abort_error(JSContext *ctx);
+
 /* ----- Response (fetch) ----- */
 static int js_resp_idx(JSContext *ctx,
                        JSValueConst this_val)
@@ -2873,6 +5915,26 @@ static int js_resp_idx(JSContext *ctx,
         return -1;
     return (int)(uintptr_t)op - 1;
 }
+struct js_request {
+    char url[JS_NET_URL_MAX];
+    char method[16];
+    struct js_headers *hdrs; /* owned */
+    char *body;              /* owned, NULL = no body */
+    int blen;
+    char ctype[160]; /* explicit body Content-Type */
+    int disturbed;
+    int locked;
+    int rd_off;
+    int cancelled;
+    JSValue signal;
+    int has_signal;
+    JSValue hdr_obj; /* cached live Headers object */
+    int has_hdr_obj;
+    JSValue stream_obj;
+    int has_stream;
+};
+static JSValue js_stream_wrap(int kind, int idx,
+                              struct js_request *q);
 static JSValue js_resp_wrap(int idx)
 {
     JSValue o = JS_NewObjectClass(g_ctx, g_resp_class_id);
@@ -2924,50 +5986,49 @@ static JSValue js_resp_headers_get(JSContext *ctx,
                          g_net_reqs[i].hdlen);
     return js_hdr_wrap(h);
 }
-static JSValue js_resp_text(JSContext *ctx,
-                            JSValueConst t, int argc,
-                            JSValueConst *argv)
+/* FETCH-S2: consuming a Response body. The fetch
+   promise resolves at the head, so text()/json()/
+   arrayBuffer() may be called while the body is
+   still streaming: the capability parks on the record
+   and js_net_end wakes it with the whole body. A
+   disturbed or locked body rejects with a TypeError
+   (the spec's bodyUsed rule); a transport failure
+   mid-body rejects with the network error. */
+static JSValue js_resp_consume(JSContext *ctx, int i,
+                               int kind)
 {
-    int i = js_resp_idx(ctx, t);
     JSValue fns[2], prom;
-    (void)argc;
-    (void)argv;
+    struct js_net_req *r;
     prom = JS_NewPromiseCapability(ctx, fns);
     if (JS_IsException(prom))
         return prom;
-    if (i < 0 || !g_net_reqs[i].resp) {
+    if (i < 0) {
         JSValue e = js_net_error(ctx, "no body");
         JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
         JS_FreeValue(ctx, e);
-    } else {
-        JSValue s = JS_NewStringLen(ctx, g_net_reqs[i].resp,
-                                    (size_t)g_net_reqs[i].rlen);
-        JS_Call(ctx, fns[0], JS_UNDEFINED, 1, &s);
-        JS_FreeValue(ctx, s);
+        goto out;
     }
-    JS_FreeValue(ctx, fns[0]);
-    JS_FreeValue(ctx, fns[1]);
-    return prom;
-}
-static JSValue js_resp_json(JSContext *ctx,
-                            JSValueConst t, int argc,
-                            JSValueConst *argv)
-{
-    int i = js_resp_idx(ctx, t);
-    JSValue fns[2], prom, v;
-    (void)argc;
-    (void)argv;
-    prom = JS_NewPromiseCapability(ctx, fns);
-    if (JS_IsException(prom))
-        return prom;
-    if (i < 0 || !g_net_reqs[i].resp) {
-        JSValue e = js_net_error(ctx, "no body");
+    r = &g_net_reqs[i];
+    if (r->disturbed || r->locked) {
+        JSValue e = js_type_error(
+            ctx, "Body has already been used");
         JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
         JS_FreeValue(ctx, e);
-    } else {
-        v = JS_ParseJSON(ctx, g_net_reqs[i].resp,
-                         (size_t)g_net_reqs[i].rlen,
-                         "<json>");
+        goto out;
+    }
+    r->disturbed = 1;
+    if (r->stream_err) {
+        JSValue e = r->status == -2
+                        ? js_abort_error(ctx)
+                        : js_net_error(ctx,
+                                       "network error");
+        JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
+        JS_FreeValue(ctx, e);
+        goto out;
+    }
+    if (r->ended) {
+        JSValue v = js_body_value(ctx, kind, r->resp,
+                                  r->rlen);
         if (JS_IsException(v)) {
             JSValue e = JS_GetException(ctx);
             JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
@@ -2976,10 +6037,127 @@ static JSValue js_resp_json(JSContext *ctx,
             JS_Call(ctx, fns[0], JS_UNDEFINED, 1, &v);
             JS_FreeValue(ctx, v);
         }
+        goto out;
     }
+    r->bd_resolve = fns[0];
+    r->bd_reject = fns[1];
+    r->has_bd_pend = 1;
+    r->bd_kind = kind;
+    return prom;
+out:
     JS_FreeValue(ctx, fns[0]);
     JS_FreeValue(ctx, fns[1]);
     return prom;
+}
+static JSValue js_resp_text(JSContext *ctx,
+                            JSValueConst t, int argc,
+                            JSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return js_resp_consume(ctx, js_resp_idx(ctx, t), 0);
+}
+static JSValue js_resp_json(JSContext *ctx,
+                            JSValueConst t, int argc,
+                            JSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return js_resp_consume(ctx, js_resp_idx(ctx, t), 1);
+}
+static JSValue js_resp_arraybuf(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return js_resp_consume(ctx, js_resp_idx(ctx, t), 2);
+}
+/* FETCH-S2: response.body - the stream over the
+   accumulating record (null for null-body statuses);
+   the same object on every access */
+static JSValue js_resp_body_get(JSContext *ctx,
+                                JSValueConst t)
+{
+    int i = js_resp_idx(ctx, t);
+    struct js_net_req *r;
+    if (i < 0)
+        return JS_NULL;
+    r = &g_net_reqs[i];
+    if (r->status == 204 || r->status == 304)
+        return JS_NULL;
+    if (!r->has_stream) {
+        r->stream_obj = js_stream_wrap(0, i, 0);
+        r->has_stream = 1;
+    }
+    return JS_DupValue(ctx, r->stream_obj);
+}
+static JSValue js_resp_bodyused_get(JSContext *ctx,
+                                    JSValueConst t)
+{
+    int i = js_resp_idx(ctx, t);
+    return JS_NewBool(ctx,
+                      i >= 0 ? g_net_reqs[i].disturbed
+                             : 0);
+}
+/* FETCH-S2: clone() of a completed, undisturbed
+   response - a detached record slot holding copies.
+   Cloning mid-stream (the spec's tee) is not
+   implemented and throws, stated; a disturbed body
+   throws as in browsers. */
+static JSValue js_resp_clone(JSContext *ctx,
+                             JSValueConst t, int argc,
+                             JSValueConst *argv)
+{
+    int i = js_resp_idx(ctx, t), n;
+    struct js_net_req *r, *nr;
+    (void)argc;
+    (void)argv;
+    if (i < 0)
+        return JS_ThrowTypeError(ctx, "not a Response");
+    r = &g_net_reqs[i];
+    if (r->disturbed || r->locked)
+        return JS_ThrowTypeError(
+            ctx, "Cannot clone a disturbed body");
+    if (!r->ended)
+        return JS_ThrowTypeError(
+            ctx, "Cannot clone a streaming body");
+    n = js_net_alloc();
+    if (n < 0)
+        return JS_ThrowTypeError(
+            ctx, "too many requests in flight");
+    nr = &g_net_reqs[n];
+    memset(nr, 0, sizeof *nr);
+    nr->used = 1;
+    nr->id = g_net_seq++;
+    nr->kind = 0;
+    nr->state = 3;
+    nr->head_done = 1;
+    nr->ended = 1;
+    nr->stream_err = r->stream_err;
+    nr->status = r->status;
+    nr->total = r->total;
+    js_scopy(nr->url, r->url, JS_NET_URL_MAX);
+    js_scopy(nr->method, r->method,
+             (int)sizeof nr->method);
+    if (r->resp) {
+        nr->resp = (char *)malloc((size_t)r->rlen + 1);
+        if (nr->resp) {
+            memcpy(nr->resp, r->resp,
+                   (size_t)r->rlen + 1);
+            nr->rlen = r->rlen;
+            nr->rcap = r->rlen + 1;
+        }
+    }
+    if (r->hdrs) {
+        nr->hdrs = (char *)malloc((size_t)r->hdlen + 1);
+        if (nr->hdrs) {
+            memcpy(nr->hdrs, r->hdrs,
+                   (size_t)r->hdlen + 1);
+            nr->hdlen = r->hdlen;
+        }
+    }
+    return js_resp_wrap(n);
 }
 static const JSCFunctionListEntry js_resp_proto_funcs[] = {
     JS_CGETSET_DEF("status", js_resp_status_get,
@@ -2988,8 +6166,14 @@ static const JSCFunctionListEntry js_resp_proto_funcs[] = {
     JS_CGETSET_DEF("url", js_resp_url_get, js_noop_set),
     JS_CGETSET_DEF("headers", js_resp_headers_get,
                    js_noop_set),
+    JS_CGETSET_DEF("body", js_resp_body_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("bodyUsed", js_resp_bodyused_get,
+                   js_noop_set),
     JS_CFUNC_DEF("text", 0, js_resp_text),
     JS_CFUNC_DEF("json", 0, js_resp_json),
+    JS_CFUNC_DEF("arrayBuffer", 0, js_resp_arraybuf),
+    JS_CFUNC_DEF("clone", 0, js_resp_clone),
 };
 
 /* ----- fetch ----- */
@@ -3054,203 +6238,1074 @@ static int js_method_norm(const char *ms, char *out,
     return 0;
 }
 
+/* ----- FETCH-S2: stream + reader objects ----- */
+struct js_stream_obj {
+    int kind; /* 0 fetch record, 1 request */
+    int idx;
+    struct js_request *req;
+    JSValue owner; /* keeps a Request alive (kind 1) */
+    int has_owner;
+};
+static void js_stream_finalizer(JSRuntime *rt,
+                                JSValue val)
+{
+    struct js_stream_obj *s =
+        (struct js_stream_obj *)JS_GetOpaque(
+            val, g_stream_class_id);
+    (void)rt;
+    if (!s)
+        return;
+    if (s->has_owner)
+        JS_FreeValue(g_ctx, s->owner);
+    free(s);
+}
+static void js_reader_finalizer(JSRuntime *rt,
+                                JSValue val)
+{
+    struct js_stream_obj *s =
+        (struct js_stream_obj *)JS_GetOpaque(
+            val, g_reader_class_id);
+    (void)rt;
+    if (!s)
+        return;
+    if (s->has_owner)
+        JS_FreeValue(g_ctx, s->owner);
+    free(s);
+}
+static JSValue js_stream_wrap2(int kind, int idx,
+                               struct js_request *q,
+                               JSValueConst owner)
+{
+    struct js_stream_obj *s =
+        (struct js_stream_obj *)calloc(1, sizeof *s);
+    JSValue o;
+    if (!s)
+        return JS_ThrowOutOfMemory(g_ctx);
+    s->kind = kind;
+    s->idx = idx;
+    s->req = q;
+    if (kind == 1) {
+        s->owner = JS_DupValue(g_ctx, owner);
+        s->has_owner = 1;
+    }
+    o = JS_NewObjectClass(g_ctx, g_stream_class_id);
+    if (JS_IsException(o)) {
+        if (s->has_owner)
+            JS_FreeValue(g_ctx, s->owner);
+        free(s);
+        return o;
+    }
+    JS_SetOpaque(o, s);
+    return o;
+}
+static JSValue js_stream_wrap(int kind, int idx,
+                              struct js_request *q)
+{
+    return js_stream_wrap2(kind, idx, q, JS_UNDEFINED);
+}
+static JSValue js_reader_wrap2(struct js_stream_obj *src)
+{
+    struct js_stream_obj *s =
+        (struct js_stream_obj *)calloc(1, sizeof *s);
+    JSValue o;
+    if (!s)
+        return JS_ThrowOutOfMemory(g_ctx);
+    *s = *src;
+    if (s->has_owner)
+        s->owner = JS_DupValue(g_ctx, src->owner);
+    o = JS_NewObjectClass(g_ctx, g_reader_class_id);
+    if (JS_IsException(o)) {
+        if (s->has_owner)
+            JS_FreeValue(g_ctx, s->owner);
+        free(s);
+        return o;
+    }
+    JS_SetOpaque(o, s);
+    return o;
+}
+static int *js_src_locked(struct js_stream_obj *s)
+{
+    if (s->kind == 1)
+        return &s->req->locked;
+    return &g_net_reqs[s->idx].locked;
+}
+static int *js_src_disturbed(struct js_stream_obj *s)
+{
+    if (s->kind == 1)
+        return &s->req->disturbed;
+    return &g_net_reqs[s->idx].disturbed;
+}
+static JSValue js_stream_locked_get(JSContext *ctx,
+                                    JSValueConst t)
+{
+    struct js_stream_obj *s =
+        (struct js_stream_obj *)JS_GetOpaque(
+            t, g_stream_class_id);
+    if (!s)
+        return JS_NewBool(ctx, 0);
+    return JS_NewBool(ctx, *js_src_locked(s));
+}
+static JSValue js_stream_get_reader(JSContext *ctx,
+                                    JSValueConst t, int argc,
+                                    JSValueConst *argv)
+{
+    struct js_stream_obj *s =
+        (struct js_stream_obj *)JS_GetOpaque(
+            t, g_stream_class_id);
+    (void)argc;
+    (void)argv;
+    if (!s)
+        return JS_ThrowTypeError(ctx, "not a stream");
+    if (*js_src_locked(s))
+        return JS_ThrowTypeError(
+            ctx, "ReadableStream is locked");
+    if (*js_src_disturbed(s))
+        return JS_ThrowTypeError(
+            ctx, "Body has already been used");
+    *js_src_locked(s) = 1;
+    *js_src_disturbed(s) = 1;
+    return js_reader_wrap2(s);
+}
+static const JSCFunctionListEntry
+    js_stream_proto_funcs[] = {
+        JS_CGETSET_DEF("locked", js_stream_locked_get,
+                       js_noop_set),
+        JS_CFUNC_DEF("getReader", 0,
+                     js_stream_get_reader),
+    };
+
+/* one read() result object {done, value} */
+static JSValue js_read_result(JSContext *ctx, int done,
+                              const char *data, int len)
+{
+    JSValue o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "done",
+                      JS_NewBool(ctx, done));
+    if (done)
+        JS_SetPropertyStr(ctx, o, "value", JS_UNDEFINED);
+    else
+        JS_SetPropertyStr(ctx, o, "value",
+                          js_u8_from(ctx, data, len));
+    return o;
+}
+#define JS_STREAM_CHUNK_MAX 16384
+static JSValue js_reader_read(JSContext *ctx,
+                              JSValueConst t, int argc,
+                              JSValueConst *argv)
+{
+    struct js_stream_obj *s =
+        (struct js_stream_obj *)JS_GetOpaque(
+            t, g_reader_class_id);
+    JSValue fns[2], prom;
+    (void)argc;
+    (void)argv;
+    prom = JS_NewPromiseCapability(ctx, fns);
+    if (JS_IsException(prom))
+        return prom;
+    if (!s || !*js_src_locked(s)) {
+        JSValue e = js_type_error(
+            ctx, "Reader is not locked to a stream");
+        JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
+        JS_FreeValue(ctx, e);
+        goto out;
+    }
+    if (s->kind == 1) {
+        struct js_request *q = s->req;
+        if (q->cancelled || q->rd_off >= q->blen) {
+            JSValue v = js_read_result(ctx, 1, 0, 0);
+            JS_Call(ctx, fns[0], JS_UNDEFINED, 1, &v);
+            JS_FreeValue(ctx, v);
+        } else {
+            int n = q->blen - q->rd_off;
+            JSValue v;
+            if (n > JS_STREAM_CHUNK_MAX)
+                n = JS_STREAM_CHUNK_MAX;
+            v = js_read_result(ctx, 0, q->body + q->rd_off,
+                               n);
+            q->rd_off += n;
+            JS_Call(ctx, fns[0], JS_UNDEFINED, 1, &v);
+            JS_FreeValue(ctx, v);
+        }
+        goto out;
+    }
+    {
+        struct js_net_req *r = &g_net_reqs[s->idx];
+        if (r->cancelled) {
+            JSValue v = js_read_result(ctx, 1, 0, 0);
+            JS_Call(ctx, fns[0], JS_UNDEFINED, 1, &v);
+            JS_FreeValue(ctx, v);
+        } else if (r->rd_off < r->rlen) {
+            int n = r->rlen - r->rd_off;
+            JSValue v;
+            if (n > JS_STREAM_CHUNK_MAX)
+                n = JS_STREAM_CHUNK_MAX;
+            v = js_read_result(ctx, 0,
+                               r->resp + r->rd_off, n);
+            r->rd_off += n;
+            JS_Call(ctx, fns[0], JS_UNDEFINED, 1, &v);
+            JS_FreeValue(ctx, v);
+        } else if (r->stream_err) {
+            JSValue e = r->status == -2
+                            ? js_abort_error(ctx)
+                            : js_net_error(
+                                  ctx, "network error");
+            JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
+            JS_FreeValue(ctx, e);
+        } else if (r->ended) {
+            JSValue v = js_read_result(ctx, 1, 0, 0);
+            JS_Call(ctx, fns[0], JS_UNDEFINED, 1, &v);
+            JS_FreeValue(ctx, v);
+        } else if (r->has_rd_pend) {
+            JSValue e = js_type_error(
+                ctx, "A read is already pending");
+            JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
+            JS_FreeValue(ctx, e);
+        } else {
+            /* park the capability; js_net_chunk /
+               js_net_end wakes it as bytes land */
+            r->rd_resolve = fns[0];
+            r->rd_reject = fns[1];
+            r->has_rd_pend = 1;
+            return prom;
+        }
+    }
+out:
+    JS_FreeValue(ctx, fns[0]);
+    JS_FreeValue(ctx, fns[1]);
+    return prom;
+}
+static JSValue js_reader_cancel(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv)
+{
+    struct js_stream_obj *s =
+        (struct js_stream_obj *)JS_GetOpaque(
+            t, g_reader_class_id);
+    JSValue fns[2], prom;
+    (void)argc;
+    (void)argv;
+    prom = JS_NewPromiseCapability(ctx, fns);
+    if (JS_IsException(prom))
+        return prom;
+    if (s && *js_src_locked(s)) {
+        if (s->kind == 1) {
+            s->req->cancelled = 1;
+        } else {
+            struct js_net_req *r = &g_net_reqs[s->idx];
+            if (!r->ended && !r->cancelled) {
+                r->cancelled = 1;
+                /* the engine job is dropped by the
+                   js_tick drain (host context), the
+                   same discipline as abort() */
+                r->cancel_pending = 1;
+                js_host_marker("stream cancel");
+            }
+            if (r->has_rd_pend) {
+                JSValue v = js_read_result(ctx, 1, 0, 0);
+                js_pend_settle(&r->rd_resolve,
+                               &r->rd_reject,
+                               &r->has_rd_pend, v, 0);
+            }
+        }
+    }
+    {
+        JSValue u = JS_UNDEFINED;
+        JS_Call(ctx, fns[0], JS_UNDEFINED, 1, &u);
+    }
+    JS_FreeValue(ctx, fns[0]);
+    JS_FreeValue(ctx, fns[1]);
+    return prom;
+}
+static JSValue js_reader_release(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv)
+{
+    struct js_stream_obj *s =
+        (struct js_stream_obj *)JS_GetOpaque(
+            t, g_reader_class_id);
+    (void)argc;
+    (void)argv;
+    if (s && *js_src_locked(s)) {
+        /* a pending read rejects, per spec */
+        if (s->kind == 0) {
+            struct js_net_req *r = &g_net_reqs[s->idx];
+            if (r->has_rd_pend) {
+                JSValue e = js_type_error(
+                    ctx, "Reader was released");
+                js_pend_settle(&r->rd_resolve,
+                               &r->rd_reject,
+                               &r->has_rd_pend, e, 1);
+            }
+        }
+        *js_src_locked(s) = 0;
+    }
+    return JS_UNDEFINED;
+}
+static const JSCFunctionListEntry
+    js_reader_proto_funcs[] = {
+        JS_CFUNC_DEF("read", 0, js_reader_read),
+        JS_CFUNC_DEF("cancel", 0, js_reader_cancel),
+        JS_CFUNC_DEF("releaseLock", 0, js_reader_release),
+    };
+
+/* wake a parked reader / body consumer after new
+   bytes or the end landed (JS burst context) */
+static void js_net_wake(struct js_net_req *r)
+{
+    if (r->has_rd_pend) {
+        if (r->cancelled) {
+            JSValue v = js_read_result(g_ctx, 1, 0, 0);
+            js_pend_settle(&r->rd_resolve, &r->rd_reject,
+                           &r->has_rd_pend, v, 0);
+        } else if (r->rd_off < r->rlen) {
+            int n = r->rlen - r->rd_off;
+            JSValue v;
+            if (n > JS_STREAM_CHUNK_MAX)
+                n = JS_STREAM_CHUNK_MAX;
+            v = js_read_result(g_ctx, 0,
+                               r->resp + r->rd_off, n);
+            r->rd_off += n;
+            js_pend_settle(&r->rd_resolve, &r->rd_reject,
+                           &r->has_rd_pend, v, 0);
+        } else if (r->stream_err) {
+            JSValue e = r->status == -2
+                            ? js_abort_error(g_ctx)
+                            : js_net_error(
+                                  g_ctx, "network error");
+            js_pend_settle(&r->rd_resolve, &r->rd_reject,
+                           &r->has_rd_pend, e, 1);
+        } else if (r->ended) {
+            JSValue v = js_read_result(g_ctx, 1, 0, 0);
+            js_pend_settle(&r->rd_resolve, &r->rd_reject,
+                           &r->has_rd_pend, v, 0);
+        }
+    }
+    if (r->has_bd_pend && (r->ended || r->stream_err)) {
+        if (r->stream_err) {
+            JSValue e = r->status == -2
+                            ? js_abort_error(g_ctx)
+                            : js_net_error(
+                                  g_ctx, "network error");
+            js_pend_settle(&r->bd_resolve, &r->bd_reject,
+                           &r->has_bd_pend, e, 1);
+        } else {
+            JSValue v = js_body_value(g_ctx, r->bd_kind,
+                                      r->resp, r->rlen);
+            if (JS_IsException(v)) {
+                JSValue e = JS_GetException(g_ctx);
+                js_pend_settle(&r->bd_resolve,
+                               &r->bd_reject,
+                               &r->has_bd_pend, e, 1);
+            } else
+                js_pend_settle(&r->bd_resolve,
+                               &r->bd_reject,
+                               &r->has_bd_pend, v, 0);
+        }
+    }
+}
+
+/* ----- FETCH-S2: Request -----
+ * new Request(url[, init]) / new Request(request[, init]).
+ * Properties: url, method, headers (a live Headers
+ * object over the request's own table - mutations
+ * write through and ride the fetch), body (a stream
+ * over the stored bytes, or null), bodyUsed, signal.
+ * text()/json()/arrayBuffer() consume the stored body;
+ * clone() deep-copies it (the two bodies then disturb
+ * independently - the spec's tee, exact here because
+ * the body is stored bytes). fetch(request) disturbs
+ * the request's body; a disturbed request rejects.
+ * Stated subset: init honours method/headers/body/
+ * signal only (mode/credentials/cache/redirect are
+ * accepted and ignored - every request rides the
+ * browser's own cookie jar and redirect walk, the
+ * FETCH-S1口径); GET/HEAD with a body and forbidden
+ * methods throw TypeError from the constructor, as in
+ * browsers; the body cap is the engine's
+ * JS_NET_BODY_MAX, exceeded loudly, never truncated. */
+static void js_req_free(struct js_request *q)
+{
+    if (!q)
+        return;
+    if (q->hdrs)
+        js_hdr_free(q->hdrs);
+    free(q->body);
+    if (q->has_signal)
+        JS_FreeValue(g_ctx, q->signal);
+    if (q->has_hdr_obj) {
+        /* the live Headers object may outlive the
+           Request in JS hands: hand it a private copy
+           of the table before freeing ours */
+        struct js_headers *cp = js_hdr_new();
+        if (cp && q->hdrs) {
+            int i;
+            for (i = 0; i < q->hdrs->n; i++)
+                js_hdr_append(cp, q->hdrs->name[i],
+                              q->hdrs->val[i]);
+            JS_SetOpaque(q->hdr_obj, cp);
+        }
+        JS_FreeValue(g_ctx, q->hdr_obj);
+    }
+    if (q->has_stream)
+        JS_FreeValue(g_ctx, q->stream_obj);
+    free(q);
+}
+static void js_req_finalizer(JSRuntime *rt, JSValue val)
+{
+    (void)rt;
+    js_req_free((struct js_request *)JS_GetOpaque(
+        val, g_req_class_id));
+}
+static struct js_request *js_req_self(JSValueConst t)
+{
+    return (struct js_request *)JS_GetOpaque(
+        t, g_req_class_id);
+}
+/* a Headers object that borrows the table (finalizer
+   must not free it): the borrowed flag rides in the
+   table's spare entry count sign - see js_hdr_wrap_b */
+static JSValue js_hdr_wrap_b(struct js_headers *h);
+
+
+/* extract a request body value (string / FormData /
+   ArrayBuffer / typed array / Blob) into out[cap];
+   sets *blen, *has_body and ctype (explicit
+   Content-Type, "" for the builder default). Returns
+   0, or a static failure message. FormData overrides
+   an explicit Content-Type header in hh (spec rule),
+   exactly as FETCH-S1 did inline. */
+static const char *js_body_extract(JSContext *ctx,
+                                   JSValueConst bv,
+                                   char *out, int cap,
+                                   int *blen, int *has_body,
+                                   char *ctype, int ccap,
+                                   struct js_headers *hh)
+{
+    struct js_formdata *fd =
+        (struct js_formdata *)JS_GetOpaque(bv,
+                                           g_fd_class_id);
+    struct js_blob *bl;
+    *blen = 0;
+    *has_body = 0;
+    ctype[0] = 0;
+    if (fd) {
+        static unsigned fd_seq = 0;
+        char bnd[64];
+        int en;
+        snprintf(bnd, sizeof bnd,
+                 "----AlexPhoneFormBoundary%lx",
+                 (unsigned long)(js_host_millis() &
+                                 0xffffff) +
+                     (fd_seq++ << 24));
+        en = js_fd_encode(fd, bnd, out, cap);
+        if (en < 0)
+            return "form data too large";
+        *blen = en;
+        *has_body = 1;
+        snprintf(ctype, (size_t)ccap,
+                 "multipart/form-data; boundary=%s", bnd);
+        if (hh)
+            js_hdr_delete(hh, "Content-Type");
+        return 0;
+    }
+    bl = (struct js_blob *)JS_GetOpaque(bv,
+                                        g_blob_class_id);
+    if (bl) {
+        if (bl->len > (size_t)(cap - 1))
+            return "body too large";
+        memcpy(out, bl->data, bl->len);
+        out[bl->len] = 0;
+        *blen = (int)bl->len;
+        *has_body = 1;
+        js_scopy(ctype,
+                 bl->type[0] ? bl->type
+                             : "application/octet-stream",
+                 ccap);
+        return 0;
+    }
+    {
+        size_t alen = 0;
+        uint8_t *ap = JS_GetArrayBuffer(ctx, &alen, bv);
+        if (ap) {
+            if (alen > (size_t)(cap - 1))
+                return "body too large";
+            memcpy(out, ap, alen);
+            out[alen] = 0;
+            *blen = (int)alen;
+            *has_body = 1;
+            js_scopy(ctype, "application/octet-stream",
+                     ccap);
+            return 0;
+        }
+        if (JS_IsException(JS_GetException(ctx))) {
+            JSValue e = JS_GetException(ctx);
+            JS_FreeValue(ctx, e);
+        }
+    }
+    {
+        JSValue buf = JS_GetTypedArrayBuffer(ctx, bv, 0,
+                                             0, 0);
+        if (!JS_IsException(buf)) {
+            size_t alen = 0;
+            uint8_t *ap =
+                JS_GetArrayBuffer(ctx, &alen, buf);
+            JS_FreeValue(ctx, buf);
+            if (ap) {
+                if (alen > (size_t)(cap - 1))
+                    return "body too large";
+                memcpy(out, ap, alen);
+                out[alen] = 0;
+                *blen = (int)alen;
+                *has_body = 1;
+                js_scopy(ctype,
+                         "application/octet-stream",
+                         ccap);
+                return 0;
+            }
+        } else {
+            JSValue e = JS_GetException(ctx);
+            JS_FreeValue(ctx, e);
+        }
+    }
+    {
+        const char *bs = JS_ToCString(ctx, bv);
+        size_t n;
+        if (!bs) {
+            JSValue e = JS_GetException(ctx);
+            JS_FreeValue(ctx, e);
+            return "bad body";
+        }
+        n = strlen(bs);
+        if (n > (size_t)(cap - 1)) {
+            JS_FreeCString(ctx, bs);
+            return "body too large";
+        }
+        memcpy(out, bs, n + 1);
+        *blen = (int)n;
+        *has_body = 1;
+        JS_FreeCString(ctx, bs);
+        return 0;
+    }
+}
+
+/* consume a stored body (Request): disturbed/locked
+   rules, then an already-resolved promise (the bytes
+   are in hand) */
+static JSValue js_req_consume(JSContext *ctx,
+                              struct js_request *q,
+                              int kind)
+{
+    JSValue fns[2], prom, v;
+    prom = JS_NewPromiseCapability(ctx, fns);
+    if (JS_IsException(prom))
+        return prom;
+    if (q->disturbed || q->locked) {
+        JSValue e = js_type_error(
+            ctx, "Body has already been used");
+        JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
+        JS_FreeValue(ctx, e);
+    } else {
+        q->disturbed = 1;
+        v = js_body_value(ctx, kind, q->body, q->blen);
+        if (JS_IsException(v)) {
+            JSValue e = JS_GetException(ctx);
+            JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
+            JS_FreeValue(ctx, e);
+        } else {
+            JS_Call(ctx, fns[0], JS_UNDEFINED, 1, &v);
+            JS_FreeValue(ctx, v);
+        }
+    }
+    JS_FreeValue(ctx, fns[0]);
+    JS_FreeValue(ctx, fns[1]);
+    return prom;
+}
+static JSValue js_req_text(JSContext *ctx,
+                           JSValueConst t, int argc,
+                           JSValueConst *argv)
+{
+    struct js_request *q = js_req_self(t);
+    (void)argc;
+    (void)argv;
+    if (!q)
+        return JS_ThrowTypeError(ctx, "not a Request");
+    return js_req_consume(ctx, q, 0);
+}
+static JSValue js_req_json(JSContext *ctx,
+                           JSValueConst t, int argc,
+                           JSValueConst *argv)
+{
+    struct js_request *q = js_req_self(t);
+    (void)argc;
+    (void)argv;
+    if (!q)
+        return JS_ThrowTypeError(ctx, "not a Request");
+    return js_req_consume(ctx, q, 1);
+}
+static JSValue js_req_arraybuf(JSContext *ctx,
+                               JSValueConst t, int argc,
+                               JSValueConst *argv)
+{
+    struct js_request *q = js_req_self(t);
+    (void)argc;
+    (void)argv;
+    if (!q)
+        return JS_ThrowTypeError(ctx, "not a Request");
+    return js_req_consume(ctx, q, 2);
+}
+static JSValue js_req_url_get(JSContext *ctx,
+                              JSValueConst t)
+{
+    struct js_request *q = js_req_self(t);
+    return JS_NewString(ctx, q ? q->url : "");
+}
+static JSValue js_req_method_get(JSContext *ctx,
+                                 JSValueConst t)
+{
+    struct js_request *q = js_req_self(t);
+    return JS_NewString(ctx, q ? q->method : "GET");
+}
+static JSValue js_req_headers_get(JSContext *ctx,
+                                  JSValueConst t)
+{
+    struct js_request *q = js_req_self(t);
+    if (!q)
+        return JS_NULL;
+    if (!q->has_hdr_obj) {
+        q->hdr_obj = js_hdr_wrap_b(q->hdrs);
+        q->has_hdr_obj = 1;
+    }
+    return JS_DupValue(ctx, q->hdr_obj);
+}
+static JSValue js_req_body_get(JSContext *ctx,
+                               JSValueConst t)
+{
+    struct js_request *q = js_req_self(t);
+    if (!q || !q->body)
+        return JS_NULL;
+    if (!q->has_stream) {
+        q->stream_obj = js_stream_wrap2(1, -1, q, t);
+        q->has_stream = 1;
+    }
+    return JS_DupValue(ctx, q->stream_obj);
+}
+static JSValue js_req_bodyused_get(JSContext *ctx,
+                                   JSValueConst t)
+{
+    struct js_request *q = js_req_self(t);
+    return JS_NewBool(ctx, q ? q->disturbed : 0);
+}
+static JSValue js_req_signal_get(JSContext *ctx,
+                                 JSValueConst t)
+{
+    struct js_request *q = js_req_self(t);
+    if (!q || !q->has_signal)
+        return JS_NULL;
+    return JS_DupValue(ctx, q->signal);
+}
+static JSValue js_req_clone(JSContext *ctx,
+                            JSValueConst t, int argc,
+                            JSValueConst *argv)
+{
+    struct js_request *q = js_req_self(t), *nq;
+    JSValue o;
+    int i;
+    (void)argc;
+    (void)argv;
+    if (!q)
+        return JS_ThrowTypeError(ctx, "not a Request");
+    if (q->disturbed || q->locked)
+        return JS_ThrowTypeError(
+            ctx, "Cannot clone a disturbed body");
+    nq = (struct js_request *)calloc(1, sizeof *nq);
+    if (!nq)
+        return JS_ThrowOutOfMemory(ctx);
+    js_scopy(nq->url, q->url, JS_NET_URL_MAX);
+    js_scopy(nq->method, q->method,
+             (int)sizeof nq->method);
+    js_scopy(nq->ctype, q->ctype, (int)sizeof nq->ctype);
+    nq->hdrs = js_hdr_new();
+    if (nq->hdrs && q->hdrs)
+        for (i = 0; i < q->hdrs->n; i++)
+            js_hdr_append(nq->hdrs, q->hdrs->name[i],
+                          q->hdrs->val[i]);
+    if (q->body) {
+        nq->body = (char *)malloc((size_t)q->blen + 1);
+        if (!nq->body) {
+            js_req_free(nq);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        memcpy(nq->body, q->body, (size_t)q->blen + 1);
+        nq->blen = q->blen;
+    }
+    if (q->has_signal) {
+        nq->signal = JS_DupValue(ctx, q->signal);
+        nq->has_signal = 1;
+    }
+    o = JS_NewObjectClass(ctx, g_req_class_id);
+    if (JS_IsException(o)) {
+        js_req_free(nq);
+        return o;
+    }
+    JS_SetOpaque(o, nq);
+    return o;
+}
+static const JSCFunctionListEntry js_req_proto_funcs[] = {
+    JS_CGETSET_DEF("url", js_req_url_get, js_noop_set),
+    JS_CGETSET_DEF("method", js_req_method_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("headers", js_req_headers_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("body", js_req_body_get, js_noop_set),
+    JS_CGETSET_DEF("bodyUsed", js_req_bodyused_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("signal", js_req_signal_get,
+                   js_noop_set),
+    JS_CFUNC_DEF("text", 0, js_req_text),
+    JS_CFUNC_DEF("json", 0, js_req_json),
+    JS_CFUNC_DEF("arrayBuffer", 0, js_req_arraybuf),
+    JS_CFUNC_DEF("clone", 0, js_req_clone),
+};
+
+/* parse an init object onto (method, hh, body fields,
+   signal): shared by the Request constructor and
+   fetch(). Returns 0 or a static failure message;
+   *fail_abort set when the signal is already aborted
+   (fetch rejects with AbortError; the constructor
+   accepts an aborted signal, as browsers do - the
+   caller decides). */
+struct js_init_out {
+    char method[16];
+    struct js_headers *hh; /* owned by caller */
+    char body[JS_NET_BODY_MAX];
+    int blen;
+    int has_body;
+    char ctype[160];
+    JSValue signal;
+    int has_signal;
+};
+static const char *js_init_parse(JSContext *ctx,
+                                 JSValueConst init,
+                                 struct js_init_out *o,
+                                 int *fail_abort)
+{
+    JSValue mv, hv, bv, sv;
+    *fail_abort = 0;
+    if (!JS_IsObject(init))
+        return 0;
+    mv = JS_GetPropertyStr(ctx, init, "method");
+    if (!JS_IsUndefined(mv) && !JS_IsNull(mv)) {
+        const char *ms = JS_ToCString(ctx, mv);
+        if (!ms ||
+            js_method_norm(ms, o->method,
+                           (int)sizeof o->method) != 0) {
+            if (ms)
+                JS_FreeCString(ctx, ms);
+            JS_FreeValue(ctx, mv);
+            return "bad method";
+        }
+        JS_FreeCString(ctx, ms);
+    }
+    JS_FreeValue(ctx, mv);
+    hv = JS_GetPropertyStr(ctx, init, "headers");
+    if (!JS_IsUndefined(hv) && !JS_IsNull(hv)) {
+        struct js_headers *nh = js_hdr_new();
+        if (!nh || js_hdr_fill(ctx, nh, hv) != 0) {
+            if (nh)
+                js_hdr_free(nh);
+            JS_FreeValue(ctx, hv);
+            return "bad headers";
+        }
+        if (o->hh)
+            js_hdr_free(o->hh);
+        o->hh = nh;
+    }
+    JS_FreeValue(ctx, hv);
+    bv = JS_GetPropertyStr(ctx, init, "body");
+    if (!JS_IsUndefined(bv) && !JS_IsNull(bv)) {
+        const char *f = js_body_extract(
+            ctx, bv, o->body, (int)sizeof o->body,
+            &o->blen, &o->has_body, o->ctype,
+            (int)sizeof o->ctype, o->hh);
+        if (f) {
+            JS_FreeValue(ctx, bv);
+            return f;
+        }
+    }
+    JS_FreeValue(ctx, bv);
+    sv = JS_GetPropertyStr(ctx, init, "signal");
+    if (JS_IsObject(sv) &&
+        JS_GetOpaque(sv, g_sig_class_id)) {
+        if (o->has_signal)
+            JS_FreeValue(ctx, o->signal);
+        o->signal = JS_DupValue(ctx, sv);
+        o->has_signal = 1;
+        if (js_signal_is_aborted(sv))
+            *fail_abort = 1;
+    }
+    JS_FreeValue(ctx, sv);
+    return 0;
+}
+
+static JSValue js_req_ctor(JSContext *ctx,
+                           JSValueConst this_val, int argc,
+                           JSValueConst *argv)
+{
+    struct js_init_out o;
+    struct js_request *q, *src = 0;
+    char resolved[JS_NET_URL_MAX];
+    const char *fail;
+    int fail_abort = 0, i;
+    JSValue obj;
+    (void)this_val;
+    memset(&o, 0, sizeof o);
+    js_scopy(o.method, "GET", (int)sizeof o.method);
+    if (argc < 1)
+        return JS_ThrowTypeError(
+            ctx, "Request requires a URL");
+    src = js_req_self(argv[0]);
+    if (src) {
+        if (src->disturbed || src->locked)
+            return JS_ThrowTypeError(
+                ctx, "Request body is disturbed");
+        js_scopy(resolved, src->url, JS_NET_URL_MAX);
+        js_scopy(o.method, src->method,
+                 (int)sizeof o.method);
+        o.hh = js_hdr_new();
+        if (o.hh && src->hdrs)
+            for (i = 0; i < src->hdrs->n; i++)
+                js_hdr_append(o.hh, src->hdrs->name[i],
+                              src->hdrs->val[i]);
+        if (src->body) {
+            memcpy(o.body, src->body,
+                   (size_t)src->blen + 1);
+            o.blen = src->blen;
+            o.has_body = 1;
+            js_scopy(o.ctype, src->ctype,
+                     (int)sizeof o.ctype);
+        }
+        if (src->has_signal) {
+            o.signal = JS_DupValue(ctx, src->signal);
+            o.has_signal = 1;
+        }
+    } else {
+        const char *u = JS_ToCString(ctx, argv[0]);
+        if (!u ||
+            js_host_resolve(u, resolved,
+                            (int)sizeof resolved) != 0) {
+            if (u)
+                JS_FreeCString(ctx, u);
+            return JS_ThrowTypeError(ctx,
+                                     "Request: bad URL");
+        }
+        JS_FreeCString(ctx, u);
+    }
+    if (argc >= 2) {
+        fail = js_init_parse(ctx, argv[1], &o,
+                             &fail_abort);
+        if (fail) {
+            if (o.hh)
+                js_hdr_free(o.hh);
+            if (o.has_signal)
+                JS_FreeValue(ctx, o.signal);
+            return JS_ThrowTypeError(ctx, fail);
+        }
+    }
+    if (o.has_body &&
+        (strcmp(o.method, "GET") == 0 ||
+         strcmp(o.method, "HEAD") == 0)) {
+        if (o.hh)
+            js_hdr_free(o.hh);
+        if (o.has_signal)
+            JS_FreeValue(ctx, o.signal);
+        return JS_ThrowTypeError(
+            ctx, "GET/HEAD cannot have a body");
+    }
+    q = (struct js_request *)calloc(1, sizeof *q);
+    if (!q) {
+        if (o.hh)
+            js_hdr_free(o.hh);
+        if (o.has_signal)
+            JS_FreeValue(ctx, o.signal);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    js_scopy(q->url, resolved, JS_NET_URL_MAX);
+    js_scopy(q->method, o.method, (int)sizeof q->method);
+    js_scopy(q->ctype, o.ctype, (int)sizeof q->ctype);
+    q->hdrs = o.hh ? o.hh : js_hdr_new();
+    if (o.has_body) {
+        q->body = (char *)malloc((size_t)o.blen + 1);
+        if (!q->body) {
+            js_req_free(q);
+            if (o.has_signal)
+                JS_FreeValue(ctx, o.signal);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        memcpy(q->body, o.body, (size_t)o.blen + 1);
+        q->blen = o.blen;
+    }
+    if (o.has_signal) {
+        q->signal = o.signal;
+        q->has_signal = 1;
+    }
+    obj = JS_NewObjectClass(ctx, g_req_class_id);
+    if (JS_IsException(obj)) {
+        js_req_free(q);
+        return obj;
+    }
+    JS_SetOpaque(obj, q);
+    return obj;
+}
+
 static JSValue js_fetch_fn(JSContext *ctx,
                            JSValueConst this_val, int argc,
                            JSValueConst *argv)
 {
     JSValue fns[2], prom;
-    const char *u;
     char resolved[JS_NET_URL_MAX];
-    char method[16];
-    char hdrtext[JS_HDR_TEXT_MAX];
-    char ctype[160];
-    char bodybuf[JS_NET_BODY_MAX];
-    int blen = 0, has_body = 0, post = 0, i;
-    struct js_headers *hh = 0;
-    JSValue sigobj = JS_UNDEFINED;
+    struct js_init_out o;
+    struct js_request *src = 0;
     const char *fail = 0;
-    int fail_abort = 0;
+    int fail_abort = 0, post = 0, i;
     (void)this_val;
-    js_scopy(method, "GET", (int)sizeof method);
-    hdrtext[0] = 0;
-    ctype[0] = 0;
+    memset(&o, 0, sizeof o);
+    js_scopy(o.method, "GET", (int)sizeof o.method);
     prom = JS_NewPromiseCapability(ctx, fns);
     if (JS_IsException(prom))
         return prom;
     if (argc < 1) {
-        JSValue e = js_net_error(ctx, "fetch: no url");
-        JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
-        JS_FreeValue(ctx, e);
-        goto out;
+        fail = "fetch: no url";
+        goto reject;
     }
-    u = JS_ToCString(ctx, argv[0]);
-    if (!u || js_host_resolve(u, resolved,
-                              (int)sizeof resolved) != 0) {
-        JSValue e = js_net_error(ctx, "fetch: bad url");
-        if (u)
-            JS_FreeCString(ctx, u);
-        JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
-        JS_FreeValue(ctx, e);
-        goto out;
+    /* FETCH-S2: the input may be a Request - its
+       fields seed the init, an init object overrides
+       them, and fetching disturbs its body (a
+       disturbed request rejects, the spec rule) */
+    src = js_req_self(argv[0]);
+    if (src) {
+        if (src->disturbed || src->locked) {
+            fail = "fetch: request body already used";
+            goto reject;
+        }
+        js_scopy(resolved, src->url, JS_NET_URL_MAX);
+        js_scopy(o.method, src->method,
+                 (int)sizeof o.method);
+        o.hh = js_hdr_new();
+        if (o.hh && src->hdrs) {
+            int k;
+            for (k = 0; k < src->hdrs->n; k++)
+                js_hdr_append(o.hh, src->hdrs->name[k],
+                              src->hdrs->val[k]);
+        }
+        if (src->body) {
+            memcpy(o.body, src->body,
+                   (size_t)src->blen + 1);
+            o.blen = src->blen;
+            o.has_body = 1;
+            js_scopy(o.ctype, src->ctype,
+                     (int)sizeof o.ctype);
+        }
+        if (src->has_signal) {
+            o.signal = JS_DupValue(ctx, src->signal);
+            o.has_signal = 1;
+            if (js_signal_is_aborted(src->signal))
+                fail_abort = 1;
+        }
+    } else {
+        const char *u = JS_ToCString(ctx, argv[0]);
+        if (!u || js_host_resolve(u, resolved,
+                                  (int)sizeof resolved) !=
+                      0) {
+            if (u)
+                JS_FreeCString(ctx, u);
+            fail = "fetch: bad url";
+            goto reject;
+        }
+        JS_FreeCString(ctx, u);
     }
-    JS_FreeCString(ctx, u);
     if (argc >= 2 && JS_IsObject(argv[1])) {
-        JSValue mv = JS_GetPropertyStr(ctx, argv[1],
-                                       "method");
-        if (!JS_IsUndefined(mv) && !JS_IsNull(mv)) {
-            const char *ms = JS_ToCString(ctx, mv);
-            if (!ms || js_method_norm(ms, method,
-                                      (int)sizeof method) !=
-                           0)
-                fail = "fetch: bad method";
-            if (ms)
-                JS_FreeCString(ctx, ms);
+        fail = js_init_parse(ctx, argv[1], &o,
+                             &fail_abort);
+        if (fail)
+            goto reject;
+    }
+    if (!fail_abort && o.has_body &&
+        (strcmp(o.method, "GET") == 0 ||
+         strcmp(o.method, "HEAD") == 0))
+        fail = "fetch: GET/HEAD cannot have a body";
+    if (fail || fail_abort)
+        goto reject;
+    {
+        char hdrtext[JS_HDR_TEXT_MAX];
+        hdrtext[0] = 0;
+        if (o.hh &&
+            js_hdr_serialize(o.hh, hdrtext,
+                             (int)sizeof hdrtext) < 0) {
+            fail = "fetch: headers too large";
+            goto reject;
         }
-        JS_FreeValue(ctx, mv);
-        if (!fail) {
-            JSValue hv = JS_GetPropertyStr(ctx, argv[1],
-                                           "headers");
-            if (!JS_IsUndefined(hv) && !JS_IsNull(hv)) {
-                hh = js_hdr_new();
-                if (!hh || js_hdr_fill(ctx, hh, hv) != 0)
-                    fail = "fetch: bad headers";
-            }
-            JS_FreeValue(ctx, hv);
+        post = o.has_body || strcmp(o.method, "POST") == 0;
+        i = js_net_alloc();
+        if (i < 0) {
+            fail = "fetch: too many requests in flight";
+            goto reject;
         }
-        if (!fail) {
-            JSValue bv = JS_GetPropertyStr(ctx, argv[1],
-                                           "body");
-            if (!JS_IsUndefined(bv) && !JS_IsNull(bv)) {
-                struct js_formdata *fd =
-                    (struct js_formdata *)JS_GetOpaque(
-                        bv, g_fd_class_id);
-                if (fd) {
-                    static unsigned fd_seq = 0;
-                    char bnd[64];
-                    int en;
-                    snprintf(
-                        bnd, sizeof bnd,
-                        "----AlexPhoneFormBoundary%lx",
-                        (unsigned long)(js_host_millis() &
-                                        0xffffff) +
-                            (fd_seq++ << 24));
-                    en = js_fd_encode(fd, bnd, bodybuf,
-                                      (int)sizeof bodybuf);
-                    if (en < 0) {
-                        fail = "fetch: form data too "
-                               "large";
-                    } else {
-                        blen = en;
-                        has_body = 1;
-                        snprintf(
-                            ctype, sizeof ctype,
-                            "multipart/form-data; "
-                            "boundary=%s",
-                            bnd);
-                        /* the spec rule: a FormData
-                           body's Content-Type wins over
-                           an explicit one */
-                        if (hh)
-                            js_hdr_delete(hh,
-                                          "Content-Type");
-                    }
-                } else {
-                    const char *bs =
-                        JS_ToCString(ctx, bv);
-                    if (bs) {
-                        int n = 0;
-                        while (bs[n] &&
-                               n < JS_NET_BODY_MAX - 1) {
-                            bodybuf[n] = bs[n];
-                            n++;
-                        }
-                        bodybuf[n] = 0;
-                        blen = n;
-                        has_body = 1;
-                        JS_FreeCString(ctx, bs);
-                    }
-                }
+        {
+            struct js_net_req *r = &g_net_reqs[i];
+            memset(r, 0, sizeof *r);
+            r->used = 1;
+            r->id = g_net_seq++;
+            r->kind = 0;
+            r->state = 1;
+            r->total = -1;
+            js_scopy(r->url, resolved, JS_NET_URL_MAX);
+            js_scopy(r->method, o.method,
+                     (int)sizeof r->method);
+            js_scopy(r->hdrtext, hdrtext,
+                     (int)sizeof r->hdrtext);
+            js_scopy(r->ctype, o.ctype,
+                     (int)sizeof r->ctype);
+            if (o.has_body) {
+                memcpy(r->body, o.body, (size_t)o.blen);
+                r->body[o.blen] = 0;
+                r->blen = o.blen;
             }
-            JS_FreeValue(ctx, bv);
-        }
-        if (!fail) {
-            JSValue sv = JS_GetPropertyStr(ctx, argv[1],
-                                           "signal");
-            if (JS_IsObject(sv) &&
-                JS_GetOpaque(sv, g_sig_class_id)) {
-                sigobj = sv;
-                if (js_signal_is_aborted(sv))
-                    fail_abort = 1;
+            r->post = post;
+            r->resolve = fns[0];
+            r->reject = fns[1];
+            r->has_promise = 1;
+            if (o.has_signal) {
+                r->signal = o.signal;
+                o.has_signal = 0;
+                r->has_signal = 1;
+                js_signal_watch(r->signal, i);
             }
-            JS_FreeValue(ctx, sv);
+            if (src && src->body)
+                src->disturbed = 1;
+            {
+                char mbuf[JS_NET_URL_MAX + 32];
+                snprintf(mbuf, sizeof mbuf,
+                         "fetch url=%s method=%s", r->url,
+                         r->method);
+                js_host_marker(mbuf);
+            }
+            if (o.hh)
+                js_hdr_free(o.hh);
+            return prom;
         }
     }
-    if (!fail && !fail_abort && has_body &&
-        (strcmp(method, "GET") == 0 ||
-         strcmp(method, "HEAD") == 0))
-        fail = "fetch: GET/HEAD cannot have a body";
-    if (!fail && !fail_abort && hh &&
-        js_hdr_serialize(hh, hdrtext,
-                         (int)sizeof hdrtext) < 0)
-        fail = "fetch: headers too large";
-    if (fail || fail_abort) {
+reject:
+    {
         JSValue e = fail_abort
                         ? js_abort_error(ctx)
                         : js_net_error(ctx, fail);
         JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
         JS_FreeValue(ctx, e);
-        goto out;
     }
-    post = has_body || strcmp(method, "POST") == 0;
-    i = js_net_alloc();
-    if (i < 0) {
-        JSValue e = js_net_error(
-            ctx, "fetch: too many requests in flight");
-        JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
-        JS_FreeValue(ctx, e);
-        goto out;
-    }
-    {
-        struct js_net_req *r = &g_net_reqs[i];
-        memset(r, 0, sizeof *r);
-        r->used = 1;
-        r->id = g_net_seq++;
-        r->kind = 0;
-        r->state = 1;
-        js_scopy(r->url, resolved, JS_NET_URL_MAX);
-        js_scopy(r->method, method,
-                 (int)sizeof r->method);
-        js_scopy(r->hdrtext, hdrtext,
-                 (int)sizeof r->hdrtext);
-        js_scopy(r->ctype, ctype, (int)sizeof r->ctype);
-        if (has_body) {
-            memcpy(r->body, bodybuf, (size_t)blen);
-            r->body[blen] = 0;
-            r->blen = blen;
-        }
-        r->post = post;
-        r->resolve = fns[0];
-        r->reject = fns[1];
-        r->has_promise = 1;
-        if (!JS_IsUndefined(sigobj)) {
-            r->signal = JS_DupValue(ctx, sigobj);
-            r->has_signal = 1;
-            js_signal_watch(sigobj, i);
-        }
-        {
-            char mbuf[JS_NET_URL_MAX + 32];
-            snprintf(mbuf, sizeof mbuf, "fetch url=%s "
-                                        "method=%s",
-                     r->url, r->method);
-            js_host_marker(mbuf);
-        }
-        if (hh)
-            js_hdr_free(hh);
-        return prom;
-    }
-out:
-    if (hh)
-        js_hdr_free(hh);
+    if (o.hh)
+        js_hdr_free(o.hh);
+    if (o.has_signal)
+        JS_FreeValue(ctx, o.signal);
     JS_FreeValue(ctx, fns[0]);
     JS_FreeValue(ctx, fns[1]);
     return prom;
@@ -3301,6 +7356,23 @@ static JSValue js_xhr_ctor(JSContext *ctx,
                       JS_NewInt32(ctx, 0));
     JS_SetPropertyStr(ctx, o, "responseText",
                       JS_NewString(ctx, ""));
+    /* XHR-S1: response mirrors responseText for the
+       text types and is the parsed value (or null)
+       for responseType "json"; withCredentials is
+       accepted and stored - it changes nothing here
+       because every request rides the browser's own
+       cookie jar (COOKIE-S1 governs the jar itself) */
+    JS_SetPropertyStr(ctx, o, "response",
+                      JS_NewString(ctx, ""));
+    JS_SetPropertyStr(ctx, o, "withCredentials",
+                      JS_NewBool(ctx, 0));
+    /* FETCH-S2: the upload object - handler properties
+       (onloadstart/onprogress/onload/onloadend) are
+       read fresh by the settle path, like the XHR's
+       own; progress counts request-body bytes the
+       peer has acknowledged */
+    JS_SetPropertyStr(ctx, o, "upload",
+                      JS_NewObject(ctx));
     return o;
 }
 static JSValue js_xhr_open(JSContext *ctx,
@@ -3407,6 +7479,9 @@ static JSValue js_xhr_getallrh(JSContext *ctx,
     return JS_NewStringLen(ctx, r->hdrs,
                            (size_t)r->hdlen);
 }
+static void js_xhr_fire(struct js_net_req *r,
+                        const char *name, int loaded,
+                        int total, int computable);
 static JSValue js_xhr_send(JSContext *ctx,
                            JSValueConst this_val, int argc,
                            JSValueConst *argv)
@@ -3489,6 +7564,12 @@ static JSValue js_xhr_send(JSContext *ctx,
         return JS_UNDEFINED;
     }
     r->state = 1;
+    r->xhr_t0 = js_host_millis(); /* XHR-S1: the
+                       timeout clock starts at send() */
+    /* FETCH-S2: loadstart opens the event sequence */
+    js_xhr_fire(r, "loadstart", 0,
+                r->total >= 0 ? r->total : 0,
+                r->total >= 0);
     {
         char mbuf[JS_NET_URL_MAX + 32];
         snprintf(mbuf, sizeof mbuf, "xhr url=%s method=%s",
@@ -3497,15 +7578,127 @@ static JSValue js_xhr_send(JSContext *ctx,
     }
     return JS_UNDEFINED;
 }
+/* ----- XHR-S1: abort / timeout / responseType -----
+ * abort() on a queued or in-flight request marks the
+ * record abort_pending; the js_tick drain shared with
+ * fetch's AbortController cancels the engine job (its
+ * slot frees at once) and settles the record with the
+ * -2 sentinel, which js_net_settle turns into the
+ * browser's abort sequence. abort() in any other
+ * state (unsent, opened but not sent, already
+ * settled) has no effect - stated subset. */
+static JSValue js_xhr_abort(JSContext *ctx,
+                            JSValueConst this_val,
+                            int argc, JSValueConst *argv)
+{
+    int i = js_xhr_idx(ctx, this_val);
+    (void)argc;
+    (void)argv;
+    if (i < 0)
+        return JS_UNDEFINED;
+    if (g_net_reqs[i].state == 1 ||
+        g_net_reqs[i].state == 2)
+        g_net_reqs[i].abort_pending = 1;
+    return JS_UNDEFINED;
+}
+/* timeout: milliseconds from send() until the request
+   settles through ontimeout (the -4 sentinel),
+   enforced by js_net_timeout_drain in js_tick. 0
+   disables it - the pre-XHR-S1 behaviour; a negative
+   assignment clamps to 0 (browsers wrap it to a huge
+   unsigned value; stated deviation). */
+static JSValue js_xhr_timeout_get(JSContext *ctx,
+                                  JSValueConst this_val)
+{
+    int i = js_xhr_idx(ctx, this_val);
+    if (i < 0)
+        return JS_NewInt32(ctx, 0);
+    return JS_NewInt32(ctx,
+                       g_net_reqs[i].xhr_timeout_ms);
+}
+static JSValue js_xhr_timeout_set(JSContext *ctx,
+                                  JSValueConst this_val,
+                                  JSValueConst arg)
+{
+    int i = js_xhr_idx(ctx, this_val);
+    double d = 0;
+    if (i < 0)
+        return JS_UNDEFINED;
+    if (JS_ToFloat64(ctx, &d, arg) == 0) {
+        if (!(d > 0))
+            d = 0; /* negatives and NaN disable */
+        if (d > 2147483647.0)
+            d = 2147483647.0;
+        g_net_reqs[i].xhr_timeout_ms = (int)d;
+    }
+    return JS_UNDEFINED;
+}
+/* responseType: "", "text" and "json" have effects
+   (see js_net_settle); any other value is accepted
+   and stored - the getter reads it back - but behaves
+   as text. Stated subset: browsers throw on values
+   outside the enum and offer blob/document/arraybuffer
+   types this engine has no value to give for them. */
+static JSValue js_xhr_rtype_get(JSContext *ctx,
+                                JSValueConst this_val)
+{
+    int i = js_xhr_idx(ctx, this_val);
+    if (i < 0)
+        return JS_NewString(ctx, "");
+    return JS_NewString(ctx, g_net_reqs[i].rtype);
+}
+static JSValue js_xhr_rtype_set(JSContext *ctx,
+                                JSValueConst this_val,
+                                JSValueConst arg)
+{
+    int i = js_xhr_idx(ctx, this_val);
+    const char *s;
+    if (i < 0)
+        return JS_UNDEFINED;
+    s = JS_ToCString(ctx, arg);
+    if (s) {
+        struct js_net_req *r = &g_net_reqs[i];
+        js_scopy(r->rtype, s, (int)sizeof r->rtype);
+        JS_FreeCString(ctx, s);
+        if (r->state != 3) {
+            /* before completion, response reads ""
+               for the text types, null for json */
+            if (strcmp(r->rtype, "json") == 0)
+                JS_SetPropertyStr(ctx, this_val,
+                                  "response", JS_NULL);
+            else
+                JS_SetPropertyStr(
+                    ctx, this_val, "response",
+                    JS_NewString(ctx, ""));
+        }
+    }
+    return JS_UNDEFINED;
+}
 static const JSCFunctionListEntry js_xhr_proto_funcs[] = {
     JS_CFUNC_DEF("open", 2, js_xhr_open),
     JS_CFUNC_DEF("send", 1, js_xhr_send),
+    JS_CFUNC_DEF("abort", 0, js_xhr_abort),
     JS_CFUNC_DEF("setRequestHeader", 2, js_xhr_setrh),
     JS_CFUNC_DEF("getResponseHeader", 1, js_xhr_getrh),
     JS_CFUNC_DEF("getAllResponseHeaders", 0,
                  js_xhr_getallrh),
+    JS_CGETSET_DEF("timeout", js_xhr_timeout_get,
+                   js_xhr_timeout_set),
+    JS_CGETSET_DEF("responseType", js_xhr_rtype_get,
+                   js_xhr_rtype_set),
 };
 
+static JSValue js_stream_ctor(JSContext *ctx,
+                              JSValueConst this_val,
+                              int argc,
+                              JSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return JS_ThrowTypeError(
+        ctx, "ReadableStream constructor not supported");
+}
 static void js_net_install_classes(JSContext *ctx)
 {
     JSClassDef def;
@@ -3564,6 +7757,40 @@ static void js_net_install_classes(JSContext *ctx)
         (int)(sizeof js_sig_proto_funcs /
               sizeof js_sig_proto_funcs[0]));
     JS_SetClassProto(ctx, g_sig_class_id, proto);
+    /* FETCH-S2: stream / reader / Request */
+    JS_NewClassID(&g_stream_class_id);
+    memset(&def, 0, sizeof def);
+    def.class_name = "ReadableStream";
+    def.finalizer = js_stream_finalizer;
+    JS_NewClass(g_rt, g_stream_class_id, &def);
+    proto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(
+        ctx, proto, js_stream_proto_funcs,
+        (int)(sizeof js_stream_proto_funcs /
+              sizeof js_stream_proto_funcs[0]));
+    JS_SetClassProto(ctx, g_stream_class_id, proto);
+    JS_NewClassID(&g_reader_class_id);
+    memset(&def, 0, sizeof def);
+    def.class_name = "ReadableStreamDefaultReader";
+    def.finalizer = js_reader_finalizer;
+    JS_NewClass(g_rt, g_reader_class_id, &def);
+    proto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(
+        ctx, proto, js_reader_proto_funcs,
+        (int)(sizeof js_reader_proto_funcs /
+              sizeof js_reader_proto_funcs[0]));
+    JS_SetClassProto(ctx, g_reader_class_id, proto);
+    JS_NewClassID(&g_req_class_id);
+    memset(&def, 0, sizeof def);
+    def.class_name = "Request";
+    def.finalizer = js_req_finalizer;
+    JS_NewClass(g_rt, g_req_class_id, &def);
+    proto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(
+        ctx, proto, js_req_proto_funcs,
+        (int)(sizeof js_req_proto_funcs /
+              sizeof js_req_proto_funcs[0]));
+    JS_SetClassProto(ctx, g_req_class_id, proto);
 }
 
 /* ----- engine bridge (called from ui.c) ----- */
@@ -3623,17 +7850,289 @@ int js_net_peek(struct js_net_desc *d)
 struct js_net_job {
     int idx;
     int status;
+    int kind; /* 0 settle (legacy deliver / sentinel),
+                 1 head, 2 chunk, 3 end, 4 upload */
+    int loaded, total; /* upload progress */
 };
+
+/* FETCH-S2: fire one XHR event (on<name>) with a
+   ProgressEvent-shaped argument; the handler property
+   is read fresh, as the terminal dispatch always did */
+static void js_xhr_fire(struct js_net_req *r,
+                        const char *name, int loaded,
+                        int total, int computable)
+{
+    JSValue o = r->xhr, h, ev;
+    char prop[24];
+    snprintf(prop, sizeof prop, "on%s", name);
+    h = JS_GetPropertyStr(g_ctx, o, prop);
+    if (JS_IsFunction(g_ctx, h)) {
+        JSValue v;
+        ev = JS_NewObject(g_ctx);
+        JS_SetPropertyStr(g_ctx, ev, "type",
+                          JS_NewString(g_ctx, name));
+        JS_SetPropertyStr(g_ctx, ev, "loaded",
+                          JS_NewInt32(g_ctx, loaded));
+        JS_SetPropertyStr(g_ctx, ev, "total",
+                          JS_NewInt32(g_ctx, total));
+        JS_SetPropertyStr(
+            g_ctx, ev, "lengthComputable",
+            JS_NewBool(g_ctx, computable));
+        JS_SetPropertyStr(g_ctx, ev, "target",
+                          JS_DupValue(g_ctx, o));
+        v = JS_Call(g_ctx, h, o, 1, &ev);
+        if (JS_IsException(v))
+            js_report_exception(g_ctx);
+        JS_FreeValue(g_ctx, v);
+        JS_FreeValue(g_ctx, ev);
+    }
+    JS_FreeValue(g_ctx, h);
+}
+static void js_xhr_rsc(struct js_net_req *r)
+{
+    JSValue h = JS_GetPropertyStr(g_ctx, r->xhr,
+                                  "onreadystatechange");
+    if (JS_IsFunction(g_ctx, h)) {
+        JSValue v = JS_Call(g_ctx, h, r->xhr, 0, 0);
+        if (JS_IsException(v))
+            js_report_exception(g_ctx);
+        JS_FreeValue(g_ctx, v);
+    }
+    JS_FreeValue(g_ctx, h);
+}
+/* the XHR terminal sequence, shared by the legacy
+   deliver, the stream end and the abort/timeout
+   sentinels: readyState 4, status, response shaping,
+   readystatechange, the outcome handler, loadend
+   (FETCH-S2), and the abort readyState fallback */
+static void js_xhr_terminal(struct js_net_req *r, int st)
+{
+    JSValue o = r->xhr;
+    JS_SetPropertyStr(g_ctx, o, "readyState",
+                      JS_NewInt32(g_ctx, 4));
+    JS_SetPropertyStr(g_ctx, o, "status",
+                      JS_NewInt32(g_ctx, st < 0 ? 0 : st));
+    if (strcmp(r->rtype, "json") == 0) {
+        JSValue rv = JS_NULL;
+        if (st >= 0 && r->resp && r->rlen > 0) {
+            JSValue pv = JS_ParseJSON(
+                g_ctx, r->resp, (size_t)r->rlen, "<xhr>");
+            if (JS_IsException(pv)) {
+                JSValue e = JS_GetException(g_ctx);
+                JS_FreeValue(g_ctx, e);
+            } else
+                rv = pv;
+        }
+        JS_SetPropertyStr(g_ctx, o, "responseText",
+                          JS_NewString(g_ctx, ""));
+        JS_SetPropertyStr(g_ctx, o, "response", rv);
+    } else {
+        JSValue tv = JS_NewStringLen(
+            g_ctx, r->resp ? r->resp : "",
+            (size_t)r->rlen);
+        JS_SetPropertyStr(g_ctx, o, "responseText",
+                          JS_DupValue(g_ctx, tv));
+        JS_SetPropertyStr(g_ctx, o, "response", tv);
+    }
+    js_xhr_rsc(r);
+    js_xhr_fire(r,
+                st == -2 ? "abort"
+                         : st == -4 ? "timeout"
+                                    : st < 0 ? "error"
+                                             : "load",
+                r->rlen, r->total >= 0 ? r->total : 0,
+                r->total >= 0);
+    /* FETCH-S2: loadend follows every terminal
+       outcome, as in browsers */
+    js_xhr_fire(r, "loadend", r->rlen,
+                r->total >= 0 ? r->total : 0,
+                r->total >= 0);
+    if (st == -2)
+        JS_SetPropertyStr(g_ctx, o, "readyState",
+                          JS_NewInt32(g_ctx, 0));
+}
+
 static void js_net_settle(void *arg)
 {
     struct js_net_job *j = (struct js_net_job *)arg;
     struct js_net_req *r = &g_net_reqs[j->idx];
     g_js_interrupted = 0;
     g_js_deadline = js_host_millis() + JS_TIMER_BUDGET_MS;
-    if (r->kind == 0) {
-        if (j->status == -2) {
-            /* FETCH-S1: an abort drain settled this
-               record - reject with an AbortError */
+    if (j->kind == 1) {
+        /* FETCH-S2 head: the final response's status
+           and headers are in; fetch resolves NOW (the
+           body streams behind it), XHR enters
+           HEADERS_RECEIVED */
+        if (r->kind == 0) {
+            JSValue resp = js_resp_wrap(j->idx);
+            JS_Call(g_ctx, r->resolve, JS_UNDEFINED, 1,
+                    &resp);
+            JS_FreeValue(g_ctx, resp);
+        } else {
+            JS_SetPropertyStr(g_ctx, r->xhr,
+                              "readyState",
+                              JS_NewInt32(g_ctx, 2));
+            JS_SetPropertyStr(g_ctx, r->xhr, "status",
+                              JS_NewInt32(g_ctx,
+                                          r->status));
+            r->xhr_rs = 2;
+            js_xhr_rsc(r);
+        }
+    } else if (j->kind == 2) {
+        /* FETCH-S2 chunk: bytes already appended to the
+           record in host context */
+        if (r->kind == 0) {
+            js_net_wake(r);
+        } else {
+            if (r->xhr_rs < 3) {
+                r->xhr_rs = 3;
+                JS_SetPropertyStr(g_ctx, r->xhr,
+                                  "readyState",
+                                  JS_NewInt32(g_ctx, 3));
+                js_xhr_rsc(r);
+            }
+            if (strcmp(r->rtype, "json") != 0) {
+                JSValue tv = JS_NewStringLen(
+                    g_ctx, r->resp ? r->resp : "",
+                    (size_t)r->rlen);
+                JS_SetPropertyStr(g_ctx, r->xhr,
+                                  "responseText",
+                                  JS_DupValue(g_ctx, tv));
+                JS_SetPropertyStr(g_ctx, r->xhr,
+                                  "response", tv);
+            }
+            js_xhr_fire(r, "progress", r->rlen,
+                        r->total >= 0 ? r->total : 0,
+                        r->total >= 0);
+        }
+    } else if (j->kind == 4) {
+        /* FETCH-S2 upload progress (XHR only): the
+           engine reports request-body bytes the peer
+           has acknowledged */
+        if (r->kind == 1) {
+            JSValue up = JS_GetPropertyStr(g_ctx, r->xhr,
+                                           "upload");
+            if (JS_IsObject(up)) {
+                JSValue h;
+                if (!r->up_started) {
+                    r->up_started = 1;
+                    h = JS_GetPropertyStr(
+                        g_ctx, up, "onloadstart");
+                    if (JS_IsFunction(g_ctx, h)) {
+                        JSValue ev = JS_NewObject(g_ctx);
+                        JSValue v;
+                        JS_SetPropertyStr(
+                            g_ctx, ev, "type",
+                            JS_NewString(g_ctx,
+                                         "loadstart"));
+                        JS_SetPropertyStr(
+                            g_ctx, ev, "loaded",
+                            JS_NewInt32(g_ctx, 0));
+                        JS_SetPropertyStr(
+                            g_ctx, ev, "total",
+                            JS_NewInt32(g_ctx,
+                                        j->total));
+                        JS_SetPropertyStr(
+                            g_ctx, ev,
+                            "lengthComputable",
+                            JS_NewBool(g_ctx, 1));
+                        v = JS_Call(g_ctx, h, up, 1, &ev);
+                        if (JS_IsException(v))
+                            js_report_exception(g_ctx);
+                        JS_FreeValue(g_ctx, v);
+                        JS_FreeValue(g_ctx, ev);
+                    }
+                    JS_FreeValue(g_ctx, h);
+                }
+                h = JS_GetPropertyStr(g_ctx, up,
+                                      "onprogress");
+                if (JS_IsFunction(g_ctx, h)) {
+                    JSValue ev = JS_NewObject(g_ctx);
+                    JSValue v;
+                    JS_SetPropertyStr(
+                        g_ctx, ev, "type",
+                        JS_NewString(g_ctx, "progress"));
+                    JS_SetPropertyStr(
+                        g_ctx, ev, "loaded",
+                        JS_NewInt32(g_ctx, j->loaded));
+                    JS_SetPropertyStr(
+                        g_ctx, ev, "total",
+                        JS_NewInt32(g_ctx, j->total));
+                    JS_SetPropertyStr(
+                        g_ctx, ev, "lengthComputable",
+                        JS_NewBool(g_ctx, 1));
+                    v = JS_Call(g_ctx, h, up, 1, &ev);
+                    if (JS_IsException(v))
+                        js_report_exception(g_ctx);
+                    JS_FreeValue(g_ctx, v);
+                    JS_FreeValue(g_ctx, ev);
+                }
+                JS_FreeValue(g_ctx, h);
+                if (j->loaded >= j->total && !r->up_done) {
+                    const char *names[2] = { "load",
+                                             "loadend" };
+                    int k;
+                    r->up_done = 1;
+                    for (k = 0; k < 2; k++) {
+                        char prop[16];
+                        snprintf(prop, sizeof prop, "on%s",
+                                 names[k]);
+                        h = JS_GetPropertyStr(g_ctx, up,
+                                              prop);
+                        if (JS_IsFunction(g_ctx, h)) {
+                            JSValue ev =
+                                JS_NewObject(g_ctx);
+                            JSValue v;
+                            JS_SetPropertyStr(
+                                g_ctx, ev, "type",
+                                JS_NewString(g_ctx,
+                                             names[k]));
+                            JS_SetPropertyStr(
+                                g_ctx, ev, "loaded",
+                                JS_NewInt32(g_ctx,
+                                            j->loaded));
+                            JS_SetPropertyStr(
+                                g_ctx, ev, "total",
+                                JS_NewInt32(g_ctx,
+                                            j->total));
+                            JS_SetPropertyStr(
+                                g_ctx, ev,
+                                "lengthComputable",
+                                JS_NewBool(g_ctx, 1));
+                            v = JS_Call(g_ctx, h, up, 1,
+                                        &ev);
+                            if (JS_IsException(v))
+                                js_report_exception(
+                                    g_ctx);
+                            JS_FreeValue(g_ctx, v);
+                            JS_FreeValue(g_ctx, ev);
+                        }
+                        JS_FreeValue(g_ctx, h);
+                    }
+                }
+            }
+            JS_FreeValue(g_ctx, up);
+        }
+    } else if (j->kind == 3) {
+        /* FETCH-S2 stream end: status >= 0 is the final
+           status (body whole, or the partial body the
+           engine's timeout口径 already accepted);
+           status < 0 is a transport failure mid-body */
+        if (r->kind == 0) {
+            js_net_wake(r);
+        } else {
+            js_xhr_terminal(r, j->status);
+        }
+    } else if (r->kind == 0) {
+        if (r->head_done && j->status < 0) {
+            /* abort/timeout after the head: the fetch
+               promise already resolved; the body
+               stream errors instead (spec) */
+            r->ended = 1;
+            r->stream_err = 1;
+            r->status = j->status;
+            js_net_wake(r);
+        } else if (j->status == -2) {
             JSValue e = js_abort_error(g_ctx);
             JS_Call(g_ctx, r->reject, JS_UNDEFINED, 1,
                     &e);
@@ -3651,36 +8150,7 @@ static void js_net_settle(void *arg)
             JS_FreeValue(g_ctx, resp);
         }
     } else {
-        JSValue o = r->xhr;
-        JSValue h;
-        JS_SetPropertyStr(g_ctx, o, "readyState",
-                          JS_NewInt32(g_ctx, 4));
-        JS_SetPropertyStr(
-            g_ctx, o, "status",
-            JS_NewInt32(g_ctx,
-                        j->status < 0 ? 0 : j->status));
-        JS_SetPropertyStr(
-            g_ctx, o, "responseText",
-            JS_NewStringLen(g_ctx, r->resp ? r->resp : "",
-                            (size_t)r->rlen));
-        h = JS_GetPropertyStr(g_ctx, o,
-                              "onreadystatechange");
-        if (JS_IsFunction(g_ctx, h)) {
-            JSValue v = JS_Call(g_ctx, h, o, 0, 0);
-            if (JS_IsException(v))
-                js_report_exception(g_ctx);
-            JS_FreeValue(g_ctx, v);
-        }
-        JS_FreeValue(g_ctx, h);
-        h = JS_GetPropertyStr(
-            g_ctx, o, j->status < 0 ? "onerror" : "onload");
-        if (JS_IsFunction(g_ctx, h)) {
-            JSValue v = JS_Call(g_ctx, h, o, 0, 0);
-            if (JS_IsException(v))
-                js_report_exception(g_ctx);
-            JS_FreeValue(g_ctx, v);
-        }
-        JS_FreeValue(g_ctx, h);
+        js_xhr_terminal(r, j->status);
     }
     g_js_deadline = 0;
     js_drain_jobs();
@@ -3693,7 +8163,11 @@ static void js_net_settle(void *arg)
    buffer is the shared network buffer). FETCH-S1:
    hdrs/hlen carry the response's raw header block
    (lines after the status line), copied the same way
-   for Response.headers and the XHR header readers. */
+   for Response.headers and the XHR header readers.
+   FETCH-S2: this legacy whole-body delivery now only
+   carries failures before the head and the serial
+   baseline path; a streamed response ends through
+   js_net_end instead. */
 void js_net_deliver(int id, int status, const char *body,
                     int blen, const char *hdrs, int hlen)
 {
@@ -3713,10 +8187,14 @@ void js_net_deliver(int id, int status, const char *body,
         char mbuf[96];
         r->state = 3;
         r->status = status;
+        r->ended = 1;
+        if (status < 0)
+            r->stream_err = 1;
         if (r->resp) {
             free(r->resp);
             r->resp = 0;
             r->rlen = 0;
+            r->rcap = 0;
         }
         if (r->hdrs) {
             free(r->hdrs);
@@ -3737,14 +8215,159 @@ void js_net_deliver(int id, int status, const char *body,
                 memcpy(r->resp, body, (size_t)blen);
                 r->resp[blen] = 0;
                 r->rlen = blen;
+                r->rcap = blen + 1;
             }
         }
         snprintf(mbuf, sizeof mbuf, "%s done status=%d",
                  r->kind ? "xhr" : "fetch", status);
         js_host_marker(mbuf);
     }
+    memset(&job, 0, sizeof job);
     job.idx = i;
     job.status = status;
+    js_invoke((void *)js_net_settle, &job,
+              (void *)(g_js_stack + (1 << 20)));
+}
+
+/* ----- FETCH-S2 streaming bridge (called from ui.c) --
+ * head: the final response's status + raw header block
+ * + Content-Length (-1 when chunked/unknown). chunk:
+ * decoded body bytes as they arrive (appended to the
+ * record here, in host context, before any JS runs -
+ * the caller's buffer is the engine's receive buffer).
+ * end: the body is whole (status >= 0) or the
+ * transport failed mid-body (status < 0). upload:
+ * request-body bytes acknowledged by the peer. */
+static struct js_net_req *js_net_by_id(int id, int *idx)
+{
+    int i;
+    for (i = 0; i < JS_NET_MAXREQ; i++)
+        if (g_net_reqs[i].used &&
+            g_net_reqs[i].id == id &&
+            g_net_reqs[i].state == 2) {
+            *idx = i;
+            return &g_net_reqs[i];
+        }
+    return 0;
+}
+void js_net_head(int id, int status, const char *hdrs,
+                 int hlen, int total)
+{
+    int i;
+    struct js_net_req *r;
+    struct js_net_job job;
+    char mbuf[96];
+    if (!g_ctx)
+        return;
+    r = js_net_by_id(id, &i);
+    if (!r || r->head_done)
+        return;
+    r->head_done = 1;
+    r->status = status;
+    r->total = total;
+    if (hdrs && hlen > 0) {
+        r->hdrs = (char *)malloc((size_t)hlen + 1);
+        if (r->hdrs) {
+            memcpy(r->hdrs, hdrs, (size_t)hlen);
+            r->hdrs[hlen] = 0;
+            r->hdlen = hlen;
+        }
+    }
+    snprintf(mbuf, sizeof mbuf,
+             "%s head status=%d total=%d",
+             r->kind ? "xhr" : "fetch", status, total);
+    js_host_marker(mbuf);
+    memset(&job, 0, sizeof job);
+    job.idx = i;
+    job.status = status;
+    job.kind = 1;
+    js_invoke((void *)js_net_settle, &job,
+              (void *)(g_js_stack + (1 << 20)));
+}
+#define JS_NET_RESP_MAX (256 * 1024)
+void js_net_chunk(int id, const char *data, int len)
+{
+    int i;
+    struct js_net_req *r;
+    struct js_net_job job;
+    if (!g_ctx || len <= 0)
+        return;
+    r = js_net_by_id(id, &i);
+    if (!r || !r->head_done || r->ended)
+        return;
+    if (r->rlen + len > JS_NET_RESP_MAX)
+        len = JS_NET_RESP_MAX - r->rlen;
+    if (len <= 0)
+        return;
+    if (r->rlen + len + 1 > r->rcap) {
+        int ncap = r->rcap ? r->rcap * 2 : 8192;
+        char *nb;
+        while (ncap < r->rlen + len + 1)
+            ncap *= 2;
+        nb = (char *)realloc(r->resp, (size_t)ncap);
+        if (!nb)
+            return;
+        r->resp = nb;
+        r->rcap = ncap;
+    }
+    memcpy(r->resp + r->rlen, data, (size_t)len);
+    r->rlen += len;
+    r->resp[r->rlen] = 0;
+    memset(&job, 0, sizeof job);
+    job.idx = i;
+    job.kind = 2;
+    js_invoke((void *)js_net_settle, &job,
+              (void *)(g_js_stack + (1 << 20)));
+}
+void js_net_end(int id, int status)
+{
+    int i;
+    struct js_net_req *r;
+    struct js_net_job job;
+    char mbuf[96];
+    if (!g_ctx)
+        return;
+    r = js_net_by_id(id, &i);
+    if (!r)
+        return;
+    r->state = 3;
+    r->ended = 1;
+    if (status < 0)
+        r->stream_err = 1;
+    else
+        r->status = status;
+    snprintf(mbuf, sizeof mbuf, "%s done status=%d",
+             r->kind ? "xhr" : "fetch", status);
+    js_host_marker(mbuf);
+    memset(&job, 0, sizeof job);
+    job.idx = i;
+    job.status = status;
+    job.kind = 3;
+    js_invoke((void *)js_net_settle, &job,
+              (void *)(g_js_stack + (1 << 20)));
+}
+void js_net_upload(int id, int loaded, int total)
+{
+    int i;
+    struct js_net_req *r;
+    struct js_net_job job;
+    if (!g_ctx)
+        return;
+    r = js_net_by_id(id, &i);
+    if (!r || r->kind != 1)
+        return;
+    if (loaded < 0) {
+        /* the engine requeued the attempt (redirect /
+           heal): upload reporting restarts */
+        r->up_started = 0;
+        r->up_done = 0;
+        return;
+    }
+    memset(&job, 0, sizeof job);
+    job.idx = i;
+    job.kind = 4;
+    job.loaded = loaded;
+    job.total = total;
     js_invoke((void *)js_net_settle, &job,
               (void *)(g_js_stack + (1 << 20)));
 }
@@ -3770,6 +8393,16 @@ static void js_net_reset_reqs(void)
             JS_FreeValue(g_ctx, r->xhr);
         if (r->has_signal)
             JS_FreeValue(g_ctx, r->signal);
+        if (r->has_stream)
+            JS_FreeValue(g_ctx, r->stream_obj);
+        if (r->has_rd_pend) {
+            JS_FreeValue(g_ctx, r->rd_resolve);
+            JS_FreeValue(g_ctx, r->rd_reject);
+        }
+        if (r->has_bd_pend) {
+            JS_FreeValue(g_ctx, r->bd_resolve);
+            JS_FreeValue(g_ctx, r->bd_reject);
+        }
         memset(r, 0, sizeof *r);
     }
 }
@@ -3796,8 +8429,10 @@ static void js_net_reset_reqs(void)
  * delivered normally - the abort lost that race,
  * which the drain's state check honours. Without a
  * signal nothing changes anywhere. Subset, stated:
- * signals wire to fetch only (no XHR abort), and a
- * signal can watch at most JS_SIG_MAXREQ requests. */
+ * signals wire to fetch only, and a signal can watch
+ * at most JS_SIG_MAXREQ requests. XHR-S1: XHR has its
+ * own abort(), which marks abort_pending directly and
+ * rides this same drain (no signal involved). */
 static JSValue js_abort_fn(JSContext *ctx,
                            JSValueConst this_val, int argc,
                            JSValueConst *argv)
@@ -3900,10 +8535,80 @@ static void js_net_abort_drain(void)
                      r->kind ? "xhr" : "fetch", r->id);
             js_host_marker(mbuf);
         }
+        memset(&job, 0, sizeof job);
         job.idx = i;
         job.status = -2;
         js_invoke((void *)js_net_settle, &job,
                   (void *)(g_js_stack + (1 << 20)));
+    }
+}
+
+/* XHR-S1 host-context drain (js_tick, right after the
+   abort drain, so an abort marked in the same pass
+   wins): settle every XHR whose timeout has elapsed
+   since send(). The engine job is cancelled first -
+   the same slot-freeing path as abort - then the
+   record settles with the -4 sentinel, which
+   js_net_settle turns into the ontimeout sequence
+   (readyState stays DONE, unlike abort). */
+static void js_net_timeout_drain(void)
+{
+    int i;
+    u64 now = js_host_millis();
+    for (i = 0; i < JS_NET_MAXREQ; i++) {
+        struct js_net_req *r = &g_net_reqs[i];
+        struct js_net_job job;
+        if (!r->used || r->kind != 1 ||
+            r->xhr_timeout_ms <= 0)
+            continue;
+        if (r->state != 1 && r->state != 2)
+            continue;
+        if (now - r->xhr_t0 < (u64)r->xhr_timeout_ms)
+            continue;
+        if (r->state == 2)
+            js_host_net_cancel(r->id);
+        r->state = 3;
+        r->status = -4;
+        {
+            char mbuf[64];
+            snprintf(mbuf, sizeof mbuf,
+                     "xhr timeout id=%d", r->id);
+            js_host_marker(mbuf);
+        }
+        memset(&job, 0, sizeof job);
+        job.idx = i;
+        job.status = -4;
+        js_invoke((void *)js_net_settle, &job,
+                  (void *)(g_js_stack + (1 << 20)));
+    }
+}
+
+/* FETCH-S2 host-context drain (js_tick, after the
+   abort/timeout drains): a reader.cancel() marked the
+   record; drop the engine job so the download really
+   stops. The record ends silently - the reader
+   already saw done, the fetch promise already
+   resolved at the head. */
+static void js_net_cancel_drain(void)
+{
+    int i;
+    for (i = 0; i < JS_NET_MAXREQ; i++) {
+        struct js_net_req *r = &g_net_reqs[i];
+        if (!r->used || !r->cancel_pending)
+            continue;
+        r->cancel_pending = 0;
+        if (r->state != 1 && r->state != 2)
+            continue;
+        if (r->state == 2)
+            js_host_net_cancel(r->id);
+        r->state = 3;
+        r->ended = 1;
+        {
+            char mbuf[64];
+            snprintf(mbuf, sizeof mbuf,
+                     "stream cancelled id=%d", r->id);
+            js_host_marker(mbuf);
+        }
     }
 }
 
@@ -4376,6 +9081,359 @@ static void js_ws_reset_conns(void)
     }
 }
 
+/* ---------- Web Storage (STORAGE-S1) ----------
+ * localStorage / sessionStorage over the ui.c host
+ * store (origin isolation, quota and persistence live
+ * there; see the STORAGE-S1 block in ui.c for the
+ * stated semantics). The surface here:
+ *  - Storage exotic class: named properties are the
+ *    stored keys (get/set/delete/enumerate straight
+ *    through to the host store), except the built-in
+ *    names length/getItem/setItem/removeItem/clear/key,
+ *    which always resolve to the prototype members -
+ *    a stored key of the same name is reachable only
+ *    via getItem, as in browsers;
+ *  - getItem/setItem/removeItem/clear/key/length with
+ *    WebIDL argument counts (missing argument throws
+ *    TypeError) and ToString conversion of key/value
+ *    (null -> "null", 42 -> "42", Symbol throws);
+ *    getItem of a missing key and key() out of range
+ *    return null;
+ *  - key(n): n is truncated toward zero; negative or
+ *    >= length returns null (the unsigned-long wrap
+ *    for huge n is not modelled, stated);
+ *  - quota failure throws an Error named
+ *    "QuotaExceededError" with legacy code 22 (no
+ *    DOMException class, stated);
+ *  - window.Storage exists and instances pass
+ *    instanceof; calling it throws TypeError
+ *    ("Illegal constructor"), as in browsers.
+ * Fresh objects per page realm; the backing store is
+ * host-side, so values survive the realm. */
+extern int js_host_store_len(int kind);
+extern int js_host_store_key(int kind, int idx, char *out,
+                             int cap);
+extern int js_host_store_get(int kind, const char *key,
+                             char *out, int cap);
+extern int js_host_store_set(int kind, const char *key,
+                             const char *val);
+extern void js_host_store_remove(int kind, const char *key);
+extern void js_host_store_clear(int kind);
+
+static JSClassID g_storage_class_id;
+
+static int js_storage_kind(JSContext *ctx, JSValueConst obj)
+{
+    void *op = JS_GetOpaque(obj, g_storage_class_id);
+    (void)ctx;
+    if (!op)
+        return -1;
+    return (int)(uintptr_t)op - 1;
+}
+static JSValue js_storage_quota_err(JSContext *ctx)
+{
+    JSValue e = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, e, "name",
+                      JS_NewString(ctx,
+                                   "QuotaExceededError"));
+    JS_SetPropertyStr(
+        ctx, e, "message",
+        JS_NewString(ctx, "storage quota exceeded"));
+    JS_SetPropertyStr(ctx, e, "code", JS_NewInt32(ctx, 22));
+    return JS_Throw(ctx, e);
+}
+static int js_storage_is_builtin(const char *name)
+{
+    static const char *const names[] = {
+        "length", "getItem", "setItem",
+        "removeItem", "clear", "key",
+    };
+    size_t i;
+    for (i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (strcmp(name, names[i]) == 0)
+            return 1;
+    return 0;
+}
+static JSValue js_storage_length_get(JSContext *ctx,
+                                     JSValueConst this_val)
+{
+    int kind = js_storage_kind(ctx, this_val);
+    if (kind < 0)
+        return JS_ThrowTypeError(ctx, "not a Storage");
+    return JS_NewInt32(ctx, js_host_store_len(kind));
+}
+static JSValue js_storage_get_item(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   int argc, JSValueConst *argv)
+{
+    int kind = js_storage_kind(ctx, this_val), n;
+    const char *key;
+    char buf[4200];
+    JSValue r;
+    if (kind < 0)
+        return JS_ThrowTypeError(ctx, "not a Storage");
+    if (argc < 1)
+        return JS_ThrowTypeError(
+            ctx, "getItem requires 1 argument");
+    key = JS_ToCString(ctx, argv[0]);
+    if (!key)
+        return JS_EXCEPTION;
+    n = js_host_store_get(kind, key, buf, (int)sizeof buf);
+    JS_FreeCString(ctx, key);
+    if (n < 0)
+        return JS_NULL;
+    r = JS_NewStringLen(ctx, buf, (size_t)n);
+    return r;
+}
+static JSValue js_storage_set_item(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   int argc, JSValueConst *argv)
+{
+    int kind = js_storage_kind(ctx, this_val), rc;
+    const char *key, *val;
+    if (kind < 0)
+        return JS_ThrowTypeError(ctx, "not a Storage");
+    if (argc < 2)
+        return JS_ThrowTypeError(
+            ctx, "setItem requires 2 arguments");
+    key = JS_ToCString(ctx, argv[0]);
+    if (!key)
+        return JS_EXCEPTION;
+    val = JS_ToCString(ctx, argv[1]);
+    if (!val) {
+        JS_FreeCString(ctx, key);
+        return JS_EXCEPTION;
+    }
+    rc = js_host_store_set(kind, key, val);
+    JS_FreeCString(ctx, key);
+    JS_FreeCString(ctx, val);
+    if (rc != 0)
+        return js_storage_quota_err(ctx);
+    return JS_UNDEFINED;
+}
+static JSValue js_storage_remove_item(JSContext *ctx,
+                                      JSValueConst this_val,
+                                      int argc,
+                                      JSValueConst *argv)
+{
+    int kind = js_storage_kind(ctx, this_val);
+    const char *key;
+    if (kind < 0)
+        return JS_ThrowTypeError(ctx, "not a Storage");
+    if (argc < 1)
+        return JS_ThrowTypeError(
+            ctx, "removeItem requires 1 argument");
+    key = JS_ToCString(ctx, argv[0]);
+    if (!key)
+        return JS_EXCEPTION;
+    js_host_store_remove(kind, key);
+    JS_FreeCString(ctx, key);
+    return JS_UNDEFINED;
+}
+static JSValue js_storage_clear(JSContext *ctx,
+                                JSValueConst this_val,
+                                int argc, JSValueConst *argv)
+{
+    int kind = js_storage_kind(ctx, this_val);
+    (void)argc;
+    (void)argv;
+    if (kind < 0)
+        return JS_ThrowTypeError(ctx, "not a Storage");
+    js_host_store_clear(kind);
+    return JS_UNDEFINED;
+}
+static JSValue js_storage_key(JSContext *ctx,
+                              JSValueConst this_val, int argc,
+                              JSValueConst *argv)
+{
+    int kind = js_storage_kind(ctx, this_val), n;
+    double d;
+    char buf[4200];
+    if (kind < 0)
+        return JS_ThrowTypeError(ctx, "not a Storage");
+    if (argc < 1)
+        return JS_ThrowTypeError(
+            ctx, "key requires 1 argument");
+    if (JS_ToFloat64(ctx, &d, argv[0]) != 0)
+        return JS_EXCEPTION;
+    if (!(d >= 0) || d >= 2147483647.0)
+        return JS_NULL;
+    n = js_host_store_key(kind, (int)d, buf,
+                          (int)sizeof buf);
+    if (n < 0)
+        return JS_NULL;
+    return JS_NewStringLen(ctx, buf, (size_t)n);
+}
+static const JSCFunctionListEntry js_storage_proto_funcs[] = {
+    JS_CGETSET_DEF("length", js_storage_length_get,
+                   js_noop_set),
+    JS_CFUNC_DEF("getItem", 1, js_storage_get_item),
+    JS_CFUNC_DEF("setItem", 2, js_storage_set_item),
+    JS_CFUNC_DEF("removeItem", 1, js_storage_remove_item),
+    JS_CFUNC_DEF("clear", 0, js_storage_clear),
+    JS_CFUNC_DEF("key", 1, js_storage_key),
+};
+static int js_storage_get_own(JSContext *ctx,
+                              JSPropertyDescriptor *desc,
+                              JSValueConst obj, JSAtom prop)
+{
+    int kind = js_storage_kind(ctx, obj), bad, n;
+    const char *name;
+    char buf[4200];
+    if (kind < 0)
+        return 0;
+    name = js_ds_atom_str(ctx, prop, &bad);
+    if (bad)
+        return 0;
+    if (js_storage_is_builtin(name)) {
+        JS_FreeCString(ctx, name);
+        return 0;
+    }
+    n = js_host_store_get(kind, name, buf, (int)sizeof buf);
+    JS_FreeCString(ctx, name);
+    if (n < 0)
+        return 0;
+    if (desc) {
+        desc->flags = JS_PROP_CONFIGURABLE |
+                      JS_PROP_ENUMERABLE | JS_PROP_WRITABLE;
+        desc->value = JS_NewStringLen(ctx, buf, (size_t)n);
+        desc->getter = JS_UNDEFINED;
+        desc->setter = JS_UNDEFINED;
+    }
+    return 1;
+}
+static int js_storage_get_names(JSContext *ctx,
+                                JSPropertyEnum **ptab,
+                                uint32_t *plen,
+                                JSValueConst obj)
+{
+    int kind = js_storage_kind(ctx, obj), cnt, i;
+    JSPropertyEnum *tab;
+    *ptab = 0;
+    *plen = 0;
+    if (kind < 0)
+        return 0;
+    cnt = js_host_store_len(kind);
+    tab = (JSPropertyEnum *)malloc(
+        sizeof(JSPropertyEnum) * (size_t)(cnt > 0 ? cnt : 1));
+    if (!tab)
+        return -1;
+    for (i = 0; i < cnt; i++) {
+        char buf[4200];
+        int n = js_host_store_key(kind, i, buf,
+                                  (int)sizeof buf);
+        if (n < 0) {
+            int j;
+            for (j = 0; j < i; j++)
+                JS_FreeAtom(ctx, tab[j].atom);
+            free(tab);
+            return -1;
+        }
+        tab[i].atom = JS_NewAtomLen(ctx, buf, (size_t)n);
+        tab[i].is_enumerable = 1;
+    }
+    *ptab = tab;
+    *plen = (uint32_t)cnt;
+    return 0;
+}
+static int js_storage_delete(JSContext *ctx,
+                             JSValueConst obj, JSAtom prop)
+{
+    int kind = js_storage_kind(ctx, obj), bad;
+    const char *name;
+    if (kind < 0)
+        return 0;
+    name = js_ds_atom_str(ctx, prop, &bad);
+    if (bad)
+        return 0;
+    if (!js_storage_is_builtin(name))
+        js_host_store_remove(kind, name);
+    JS_FreeCString(ctx, name);
+    return 1;
+}
+static int js_storage_define(JSContext *ctx,
+                             JSValueConst this_obj,
+                             JSAtom prop, JSValueConst val,
+                             JSValueConst getter,
+                             JSValueConst setter, int flags)
+{
+    int kind = js_storage_kind(ctx, this_obj), bad, rc;
+    const char *name, *v;
+    (void)getter;
+    (void)setter;
+    if (kind < 0)
+        return 0;
+    if ((flags & JS_PROP_HAS_GET) ||
+        (flags & JS_PROP_HAS_SET))
+        return 0; /* no accessors on Storage, stated */
+    if (!(flags & JS_PROP_HAS_VALUE))
+        return 1;
+    name = js_ds_atom_str(ctx, prop, &bad);
+    if (bad)
+        return 0;
+    if (js_storage_is_builtin(name)) {
+        JS_FreeCString(ctx, name);
+        return 0; /* built-ins are not shadowable */
+    }
+    v = JS_ToCString(ctx, val);
+    if (!v) {
+        JS_FreeCString(ctx, name);
+        return -1;
+    }
+    rc = js_host_store_set(kind, name, v);
+    JS_FreeCString(ctx, name);
+    JS_FreeCString(ctx, v);
+    if (rc != 0) {
+        js_storage_quota_err(ctx);
+        return -1;
+    }
+    return 1;
+}
+static JSClassExoticMethods js_storage_exotic = {
+    .get_own_property = js_storage_get_own,
+    .get_own_property_names = js_storage_get_names,
+    .delete_property = js_storage_delete,
+    .define_own_property = js_storage_define,
+};
+static JSValue js_storage_ctor(JSContext *ctx,
+                               JSValueConst this_val, int argc,
+                               JSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return JS_ThrowTypeError(ctx, "Illegal constructor");
+}
+static void js_storage_install_class(JSContext *ctx)
+{
+    JSClassDef def;
+    JSValue proto, ctor, glob, local, session;
+    JS_NewClassID(&g_storage_class_id);
+    memset(&def, 0, sizeof def);
+    def.class_name = "Storage";
+    def.exotic = &js_storage_exotic;
+    JS_NewClass(g_rt, g_storage_class_id, &def);
+    proto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(
+        ctx, proto, js_storage_proto_funcs,
+        (int)(sizeof js_storage_proto_funcs /
+              sizeof js_storage_proto_funcs[0]));
+    JS_SetClassProto(ctx, g_storage_class_id, proto);
+    ctor = JS_NewCFunction2(ctx, js_storage_ctor, "Storage",
+                            0, JS_CFUNC_constructor, 0);
+    JS_SetPropertyStr(ctx, ctor, "prototype",
+                      JS_DupValue(ctx, proto));
+    glob = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, glob, "Storage", ctor);
+    local = JS_NewObjectClass(ctx, g_storage_class_id);
+    JS_SetOpaque(local, (void *)(uintptr_t)1);
+    JS_SetPropertyStr(ctx, glob, "localStorage", local);
+    session = JS_NewObjectClass(ctx, g_storage_class_id);
+    JS_SetOpaque(session, (void *)(uintptr_t)2);
+    JS_SetPropertyStr(ctx, glob, "sessionStorage", session);
+    JS_FreeValue(ctx, glob);
+}
+
 /* ---------- location / document ---------- */
 static JSValue js_loc_get(JSContext *ctx, JSValueConst this_val)
 {
@@ -4607,6 +9665,29 @@ static void js_install_globals(JSContext *ctx)
                                        "FormData", 0,
                                        JS_CFUNC_constructor,
                                        0));
+    /* FETCH-S2: Request + ReadableStream (the stream
+       constructor itself is not implemented - bodies
+       come from fetch/Request - but the class and its
+       prototype are real, so instanceof works) */
+    {
+        JSValue ctor = JS_NewCFunction2(
+            ctx, js_req_ctor, "Request", 2,
+            JS_CFUNC_constructor, 0);
+        JSValue proto =
+            JS_GetClassProto(ctx, g_req_class_id);
+        JS_SetPropertyStr(ctx, ctor, "prototype", proto);
+        JS_SetPropertyStr(ctx, glob, "Request", ctor);
+    }
+    {
+        JSValue ctor = JS_NewCFunction2(
+            ctx, js_stream_ctor, "ReadableStream", 0,
+            JS_CFUNC_constructor, 0);
+        JSValue proto =
+            JS_GetClassProto(ctx, g_stream_class_id);
+        JS_SetPropertyStr(ctx, ctor, "prototype", proto);
+        JS_SetPropertyStr(ctx, glob, "ReadableStream",
+                          ctor);
+    }
     JS_SetPropertyStr(ctx, glob, "AbortController",
                       JS_NewCFunction2(ctx, js_abortctrl_ctor,
                                        "AbortController", 0,
@@ -4670,6 +9751,16 @@ void js_end_page(void)
                 JS_FreeValue(g_ctx, g_cs_cache[i]);
                 g_cs_filled[i] = 0;
             }
+            if (g_cx_filled[i]) {
+                JS_FreeValue(g_ctx, g_cx_cache[i]);
+                g_cx_filled[i] = 0;
+            }
+            if (g_cx_state[i]) {
+                js_cx_free_all(g_ctx, g_cx_state[i]);
+                free(g_cx_state[i]->pts);
+                free(g_cx_state[i]);
+                g_cx_state[i] = 0;
+            }
         }
         for (i = 0; i < JS_MAX_TIMERS; i++) {
             if (g_timers[i].active) {
@@ -4709,10 +9800,14 @@ void js_begin_page(const char *url, const char *title)
         js_end_page();
         return;
     }
-    js_install_globals(g_ctx);
+    /* FETCH-S2: classes first - the Request and
+       ReadableStream globals read their class
+       prototypes for instanceof */
     js_dom_install_classes(g_ctx);
     js_net_install_classes(g_ctx);
+    js_install_globals(g_ctx);
     js_ws_install_class(g_ctx);
+    js_storage_install_class(g_ctx);
     snprintf(mbuf, sizeof(mbuf), "begin url=%s", g_js_url);
     js_host_marker(mbuf);
 }
@@ -4812,6 +9907,9 @@ void js_tick(void)
        section); runs before timers so a rejection is
        queued ahead of this pass's callbacks */
     js_net_abort_drain();
+    js_net_cancel_drain();
+    /* XHR-S1: settle XHRs whose timeout has elapsed */
+    js_net_timeout_drain();
     for (i = 0; i < JS_MAX_TIMERS && fired < 16; i++) {
         struct js_timer *t = &g_timers[i];
         struct js_call_job job;
