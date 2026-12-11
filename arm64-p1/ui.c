@@ -18,6 +18,7 @@ typedef unsigned int u32;
 typedef unsigned long u64;
 
 #include "font_data.h"
+#include "mediadec.h"
 
 #define UI_W 1080
 #define UI_H 2400
@@ -731,6 +732,13 @@ static int g_idev_count;
 /* pending UI events, filled by input_poll() */
 static volatile int ev_tap;
 static volatile int ev_tap_x, ev_tap_y; /* screen pixels */
+/* CSS-S10: raw press/release channels beside the tap
+   channel - :active/:hover need the finger-down moment,
+   which the tap (fired on release) cannot express. The
+   tap semantics are untouched: press/release only feed
+   the dynamic-pseudo state machine in the main loop. */
+static volatile int ev_press, ev_press_x, ev_press_y;
+static volatile int ev_release;
 static volatile int ev_esc;
 static volatile int ev_gesture; /* P4-S3/S5: 1 = home, 2 = back, 3 = shade */
 /* keyboard character channel (2026-12-01 apps batch 2, notes app):
@@ -966,6 +974,9 @@ static void input_poll_dev(struct idev *d)
                 g_ges_ly = py;
                 g_ges_max = 0;
                 g_ges_active = 1;
+                ev_press_x = px; /* CSS-S10 */
+                ev_press_y = py;
+                ev_press = 1;
                 u_puts("UI RAW DOWN raw_x=");
                 u_dec((u64)cur_raw_x);
                 u_puts(" raw_y=");
@@ -979,6 +990,7 @@ static void input_poll_dev(struct idev *d)
                 adx = dx < 0 ? -dx : dx;
                 ady = dy < 0 ? -dy : dy;
                 g_ges_active = 0;
+                ev_release = 1; /* CSS-S10 */
                 u_puts("UI RAW UP raw_x=");
                 u_dec((u64)cur_raw_x);
                 u_puts(" raw_y=");
@@ -11023,7 +11035,8 @@ static int g_snd_tx_mode;  /* TX engine state owned by the
                               AUDIO-S1 section: 0 idle,
                               1 tone, 2 clip playback,
                               3 alarm ring, 4 countdown beep
-                              (AUDIO-S2), 5 melody (MUSIC-S1) */
+                              (AUDIO-S2), 5 melody (MUSIC-S1),
+                              6 web media element (MEDIA-S1) */
 static int snd_tone_start(void);
 static int snd_alarm_start(void); /* AUDIO-S2 */
 static void snd_alarm_stop(void); /* AUDIO-S2 */
@@ -11039,6 +11052,8 @@ static void snd_mel_stop(void);                   /* MUSIC-S1 */
 static int snd_tx_played(void); /* MUSIC-S1: bytes completed
                                    in the live TX stream */
 static void snd_poll(void);
+static int snd_tx_begin(const u8 *src, int total,
+                        int mode); /* MEDIA-S1 */
 static void rec_finish(void); /* shared stop path (button and
                                  staging-full auto-stop) */
 
@@ -20197,6 +20212,9 @@ struct web_line {
     int canv;        /* CANVAS-S1: web_canvases index or
                         -1; the line renders that RGBA
                         surface (height = its display dh) */
+    int media;       /* MEDIA-S1: web_medias index or -1;
+                        the line renders native audio
+                        controls (img == 3) */
     int nseg;
     int seg_link[WEB_MAXSEG]; /* link index per segment, -1 = text */
     int seg_boff[WEB_MAXSEG]; /* byte offset in the line */
@@ -20387,6 +20405,7 @@ struct web_hitrect {
                   picture hit */
     int node;  /* JS-S2: dom_nodes index when this rect is
                   an element-with-listener target, else -1 */
+    int media; /* MEDIA-S1: web_medias index, else -1 */
 };
 static struct web_hitrect web_hits[WEB_MAXHITS];
 static int g_web_nhits;
@@ -20491,6 +20510,70 @@ static void web_canvas_reset_page(void)
     g_web_clip_ver = 0;
 }
 
+
+/* MEDIA-S1: <audio> elements. At most four per page,
+   keyed by DOM node so playback state and decoded PCM
+   survive a DOM relayout reparse (the canvas rule).
+   Scope, stated: the whole source is fetched before
+   playback (no streaming; the fetch layer caps a body
+   at NET_HTTP_CAP = 256 KiB), decoded once to mono
+   s16 at the virtio-snd rate (8000 Hz), at most
+   WEB_MEDIA_SAMPLES = 60 s retained per element -
+   duration still reports the full source length, and
+   playback ends at the retained cap. WAV and MPEG-1
+   Layer III decode in mediadec.c; OGG/Opus/AAC/FLAC
+   and MPEG-2/2.5 are refused, never misdecoded. One
+   element owns the TX engine at a time (mode 6);
+   starting another pauses the first. Progress is
+   TX-completed samples (snd_tx_played), never wall
+   clock. Events queue here and dispatch from the
+   main-loop poll, outside any JS burst, so a play()
+   call from script cannot re-enter the engine. */
+#define WEB_MAXMEDIA 4
+#define WEB_MEDIA_SAMPLES (8000 * 60)
+#define WEB_MEDIA_H 96
+#define WEB_MEDIA_EV_LOADEDMETADATA 0
+#define WEB_MEDIA_EV_PLAY 1
+#define WEB_MEDIA_EV_PAUSE 2
+#define WEB_MEDIA_EV_ENDED 3
+#define WEB_MEDIA_EV_TIMEUPDATE 4
+#define WEB_MEDIA_EV_ERROR 5
+struct web_media {
+    int node;      /* dom_nodes index of the <audio> */
+    int line;      /* controls line index, -1 = none */
+    int state;     /* 0 no source, 1 pending fetch,
+                      2 ready, 3 failed */
+    int fmt;       /* MEDIA_FMT_* when ready */
+    int rate;      /* native sample rate */
+    int channels;  /* native channel count */
+    int dur_ms;    /* full source duration */
+    int samples;   /* retained decoded samples (8 kHz) */
+    int pos;       /* frozen position, samples */
+    int tx_base;   /* position where the live TX began */
+    int playing;
+    int ended;
+    int controls, autoplay, loop, muted;
+    int volume_milli; /* element volume x1000 */
+    int err;       /* MEDIA_E* / HTTP status on failure */
+    int status;    /* HTTP status of the fetch */
+    int bytes;     /* fetched source bytes */
+    int last_tu_ms; /* last timeupdate position */
+    int saw_tx;    /* TX mode 6 seen live this play */
+    char url[WEB_URL_MAX]; /* resolved source URL */
+};
+static struct web_media web_medias[WEB_MAXMEDIA];
+static int g_web_nmedia;
+static short web_media_pcm[WEB_MAXMEDIA]
+                          [WEB_MEDIA_SAMPLES];
+static short web_media_play[WEB_MEDIA_SAMPLES];
+static int g_web_media_owner = -1; /* TX owner slot */
+static int g_web_media_dirty;      /* controls repaint */
+struct web_media_ev {
+    int node, type;
+};
+static struct web_media_ev web_media_evs[64];
+static int g_web_media_ev_head, g_web_media_ev_n;
+
 /* SAVEIMG-S1: the original bytes of each decoded picture,
    retained next to the pixel pool so "save image" can
    persist exactly what the server sent. Sized for the worst
@@ -20584,6 +20667,13 @@ struct web_field {
                                    of the control's element */
     int vis;                    /* CSS-S5: visibility:hidden
                                    on the control's element */
+    /* CSS-S10: the control element's own computed paint
+       (background / border / color), captured at parse
+       time so the live widget honours author CSS - this
+       is what makes :focus/:disabled/:checked visible on
+       the control itself. -1 = no author value, the
+       historical fixed widget colours stand. */
+    int css_bg, css_bc, css_bw, css_color;
 };
 static struct web_form web_forms[WEB_MAXFORMS];
 static int g_web_nforms;
@@ -20649,6 +20739,9 @@ extern void js_dom_click(int node);
 /* FORMS-S2: dispatch a user-driven value change as a DOM
    change event (bubbling) on a retained-tree node */
 extern void js_dom_change(int node);
+/* MEDIA-S1: dispatch a named media event on a node */
+extern void js_dom_media_event(int node, const char *type);
+static int web_js_nav_pending(void);
 /* JS-S3: the script-network bridge - ui.c's engine
    takes queued requests and delivers outcomes (the
    descriptor mirrors the one in jsrun.c) */
@@ -20866,6 +20959,12 @@ struct web_cstyle {
     int gjitems;
     int gcol_s, gcol_span, grow_s, grow_span;
     int gjself;
+    int bg_own; /* CSS-S10: the element's OWN background
+                   (bg itself is paint-through from the
+                   ancestors); -1 = none declared. Form
+                   controls paint this, never the
+                   paint-through value. Appended last so
+                   the root initializer stays valid. */
     /* GRID-S2: line names of the two templates (line
        index = line number - 1), the parsed
        grid-template-areas rectangles (gareas_n < 0
@@ -29120,6 +29219,7 @@ static void web_flush_line(void)
     L->field = -1;
     L->pic = -1;
         L->canv = -1;
+        L->media = -1;
     L->align = g_web_lalign;
     L->bg = g_web_lbg;
     L->bg_op = g_web_lbg_op;
@@ -29908,13 +30008,15 @@ struct web_cssdecl {
    classes, up to SEL_MAXATTRC attribute selectors
    ([a], [a="v"], [a^="v"], [a$="v"], [a*="v"]) and up to
    SEL_MAXPS pseudo-classes from the stated set:
-   :first-child, :last-child, :nth-child(n | odd | even)
-   and :not(one simple selector). Anything else -
-   dynamic pseudos (:hover, :link, ...), the ~= / |=
-   operators, An+B notation (2n+1), chains longer than
-   four compounds - fails the parse: the rule is dropped
-   (or the query matches nothing), as CSS-S1 did for
-   unsupported selectors.
+   :first-child, :last-child, :nth-child(n | odd | even),
+   :not(one simple selector) and - CSS-S10 - the dynamic
+   set :active / :hover / :focus / :focus-within /
+   :checked / :disabled / :enabled (state bits ride the
+   desc, see DYN_* below). Anything else - :link, the
+   ~= / |= operators, An+B notation (2n+1), chains
+   longer than four compounds - fails the parse: the
+   rule is dropped (or the query matches nothing), as
+   CSS-S1 did for unsupported selectors.
    Specificity is the standard (a, b, c) triple summed
    over the whole chain (:not itself scores nothing, its
    argument scores as usual), encoded a*100000 + b*1000 +
@@ -29941,6 +30043,24 @@ struct sel_aval {
     char val[48]; /* first 47 bytes of the value */
     int vlen;     /* the value's full length */
 };
+/* CSS-S10 dynamic-state bits on a desc. :active and
+   :hover match the pressed/hovered element AND its
+   ancestors (the browser rule); :focus matches only the
+   focused control, :focus-within it and its ancestors;
+   :checked/:disabled/:enabled are the form-control
+   states. The DOM backend fills these from the live
+   state globals + field table; the stream backend can
+   only answer the attribute-derived states
+   (checked/disabled/enabled) on a first parse - touch
+   and focus state exist only after a relayout, which
+   runs the DOM backend. */
+#define DYN_ACTIVE   1
+#define DYN_HOVER    2
+#define DYN_FOCUS    4
+#define DYN_FWITHIN  8
+#define DYN_CHECKED  16
+#define DYN_DISABLED 32
+#define DYN_ENABLED  64
 struct sel_desc { /* one element, as the matcher sees it */
     char tag[20];
     char cls[64];
@@ -29951,6 +30071,7 @@ struct sel_desc { /* one element, as the matcher sees it */
                       0 = unknown */
     int sib_last;  /* 1 = last element sibling,
                       0 = known not last, -1 = unknown */
+    int dyn;       /* CSS-S10: DYN_* state bits */
 };
 struct sel_atom { /* a :not() argument: ONE simple selector */
     int kind; /* 1 tag, 2 class, 3 id, 4 attr, 5 pseudo */
@@ -29973,7 +30094,9 @@ struct sel_comp { /* one compound selector */
     int nattr;
     struct {
         int kind; /* 1 first-child, 2 last-child,
-                     3 nth-child */
+                     3 nth-child; CSS-S10: 4 active,
+                     5 hover, 6 focus, 7 focus-within,
+                     8 checked, 9 disabled, 10 enabled */
         int arg;  /* nth: n >= 0, -1 odd, -2 even */
     } ps[SEL_MAXPS];
     int nps;
@@ -29989,6 +30112,7 @@ struct sel_chain { /* one complex selector */
     struct sel_comp c[SEL_MAXCHAIN];
     int spec;
     int has_last; /* a :last-child occurs anywhere in it */
+    int has_dyn;  /* CSS-S10: a dynamic pseudo occurs */
 };
 struct web_rule {
     struct sel_chain sel;
@@ -30031,6 +30155,22 @@ static int g_sel_last_fresh;
 static int g_web_need_lastfix; /* a :last-child rule was
                                   added during a build-mode
                                   parse */
+/* CSS-S10 dynamic state: the pressed / hovered / focused
+   element as dom_nodes indexes (-1 = none). Touch
+  口径 (the mobile-browser rule): a press makes the hit
+   element both :active and :hover; release clears
+   :active only - :hover stays on that element until the
+   next press lands elsewhere. Focus is the field being
+   edited (or the open select); it is kept as a node
+   index here because the relayout reparse resets the
+   field-edit globals before the cascade runs. */
+static int g_dyn_active_node = -1;
+static int g_dyn_hover_node = -1;
+static int g_dyn_focus_node = -1;
+static int g_web_dyn_rules; /* rules using a dynamic
+                               pseudo on the current page:
+                               state changes only pay a
+                               relayout when this is > 0 */
 
 static int web_is_block(const char *name);
 static int dom_peek_next(const char *name);
@@ -30051,6 +30191,7 @@ static void sel_desc_clear(struct sel_desc *d)
     }
     d->sib_index = 0;
     d->sib_last = -1;
+    d->dyn = 0; /* CSS-S10 */
 }
 static struct web_rule web_rules[WEB_MAXRULES];
 static int g_web_nrules;
@@ -30172,6 +30313,20 @@ static int sel_parse_pseudo(struct sel_ps *p, int *kind, int *arg)
         *kind = 2;
         *arg = 0;
         return 1;
+    }
+    /* CSS-S10: the dynamic set (no argument) */
+    {
+        static const char *dyn_names[] = {
+            "active", "hover", "focus", "focus-within",
+            "checked", "disabled", "enabled", 0
+        };
+        int di;
+        for (di = 0; dyn_names[di]; di++)
+            if (s_eq(nm, dyn_names[di])) {
+                *kind = 4 + di;
+                *arg = 0;
+                return 1;
+            }
     }
     if (s_eq(nm, "nth-child")) {
         char tok[16];
@@ -30369,6 +30524,7 @@ static int sel_parse_chain(const char *s, int len,
     ch->n = 0;
     ch->spec = 0;
     ch->has_last = 0;
+    ch->has_dyn = 0; /* CSS-S10 */
     for (i = 0; i < SEL_MAXCHAIN - 1; i++)
         ch->comb[i] = 0;
     p.s = s;
@@ -30406,12 +30562,18 @@ static int sel_parse_chain(const char *s, int len,
     }
     ch->n = n;
     for (i = 0; i < n; i++) {
-        for (j = 0; j < ch->c[i].nps; j++)
+        for (j = 0; j < ch->c[i].nps; j++) {
             if (ch->c[i].ps[j].kind == 2)
                 ch->has_last = 1;
+            if (ch->c[i].ps[j].kind >= 4) /* CSS-S10 */
+                ch->has_dyn = 1;
+        }
         if (ch->c[i].has_not && ch->c[i].notc.kind == 5 &&
             ch->c[i].notc.pkind == 2)
             ch->has_last = 1;
+        if (ch->c[i].has_not && ch->c[i].notc.kind == 5 &&
+            ch->c[i].notc.pkind >= 4)
+            ch->has_dyn = 1;
     }
     return n > 0;
 }
@@ -30549,6 +30711,8 @@ static int sel_pseudo_match(int kind, int arg,
         return d->sib_index == 1;
     if (kind == 2)
         return d->sib_last == 1;
+    if (kind >= 4) /* CSS-S10: the dynamic set */
+        return (d->dyn & (1 << (kind - 4))) != 0;
     if (d->sib_index <= 0)
         return 0;
     if (arg >= 0)
@@ -30826,6 +30990,44 @@ static void sel_desc_span(const char *name, const u8 *s,
             i++; /* zero-progress guard (the WEB-S3
                     lesson): no walk of an attribute
                     region may spin in place */
+    }
+    /* CSS-S10: the attribute-derived dynamic states, so
+       a first parse already styles :checked/:disabled/
+       :enabled correctly (touch/focus bits are filled
+       by the DOM backend on relayout). The element set
+       is the HTML one: button/input/select/textarea/
+       option/optgroup/fieldset can be disabled (hence
+       enabled); :checked is a checkbox/radio input with
+       the checked attribute or a selected option. */
+    {
+        static const char *dis_tags[] = {
+            "button", "input", "select", "textarea",
+            "option", "optgroup", "fieldset", 0
+        };
+        int di, can_dis = 0;
+        for (di = 0; dis_tags[di]; di++)
+            if (s_eq(d->tag, dis_tags[di]))
+                can_dis = 1;
+        if (can_dis) {
+            const struct sel_aval *ty =
+                sel_desc_attr(d, "type");
+            int hidden = s_eq(d->tag, "input") && ty &&
+                         s_eq(ty->val, "hidden");
+            if (!hidden) {
+                if (sel_desc_attr(d, "disabled"))
+                    d->dyn |= DYN_DISABLED;
+                else
+                    d->dyn |= DYN_ENABLED;
+            }
+            if (s_eq(d->tag, "input") && ty &&
+                (s_eq(ty->val, "checkbox") ||
+                 s_eq(ty->val, "radio")) &&
+                sel_desc_attr(d, "checked"))
+                d->dyn |= DYN_CHECKED;
+            if (s_eq(d->tag, "option") &&
+                sel_desc_attr(d, "selected"))
+                d->dyn |= DYN_CHECKED;
+        }
     }
 }
 /* File an element into its depth's sibling history and
@@ -33710,6 +33912,8 @@ static void css_parse_sheet(const u8 *s, int len)
                     r->d = d;
                     if (ch.has_last && !g_dom_reparse)
                         g_web_need_lastfix = 1;
+                    if (ch.has_dyn) /* CSS-S10 */
+                        g_web_dyn_rules++;
                 }
             }
         }
@@ -33749,6 +33953,7 @@ static void css_apply(struct web_cstyle *st,
     }
     if (d->has_bg && spec >= specs[CSP_BG]) {
         st->bg = d->bg;
+        st->bg_own = d->bg; /* CSS-S10 */
         specs[CSP_BG] = spec;
     }
     if (d->has_fs && spec >= specs[CSP_FS]) {
@@ -34044,6 +34249,7 @@ static void web_cascade(const struct sel_ops *ops, int h,
     int i;
     out->color = par->color;
     out->bg = par->bg;
+    out->bg_own = -1; /* CSS-S10: own only, never inherited */
     out->scale = par->scale;
     out->bold = par->bold;
     out->align = par->align;
@@ -34518,6 +34724,7 @@ static int web_frame_finalize(struct web_frame *fr,
                 L->field = -1;
                 L->pic = -1;
         L->canv = -1;
+        L->media = -1;
                 L->align = 0;
                 L->bg = -1;
                 L->bg_op = 100;
@@ -34607,6 +34814,7 @@ static int web_frame_finalize(struct web_frame *fr,
             L->field = -1;
             L->pic = -1;
         L->canv = -1;
+        L->media = -1;
             L->align = 0;
             L->bg = -1;
             L->bg_op = 100;
@@ -35332,6 +35540,7 @@ static void web_img_block(const char *src_raw,
         L->field = -1;
         L->pic = slot;
         L->canv = -1;
+        L->media = -1;
         L->align = 0;
         L->bg = -1;
         L->bg_op = 100;
@@ -35455,6 +35664,9 @@ void dom_mark_dirty(void);
 static void dom_canvas_branch(const u8 *s, int p, int tend,
                               const u8 *text, int tlen);
 static void dom_canvas_line(int node, int line);
+static void dom_audio_branch(const u8 *s, int p, int tend,
+                             const u8 *inner, int ilen);
+static void dom_audio_line(int node, int line);
 
 static int web_canvas_find(int node)
 {
@@ -36948,6 +37160,7 @@ static int web_canvas_block(const u8 *s, int len, int p,
         L->field = -1;
         L->pic = -1;
         L->canv = slot;
+        L->media = -1;
         L->align = st ? st->align : 0;
         L->bg = st ? st->bg : -1;
         L->bg_op = 100;
@@ -36984,6 +37197,680 @@ static int web_canvas_block(const u8 *s, int len, int p,
     return next;
 }
 
+
+/* ---------- MEDIA-S1: <audio> element ---------- */
+static int web_media_find(int node)
+{
+    int i;
+    for (i = 0; i < g_web_nmedia; i++)
+        if (web_medias[i].node == node)
+            return i;
+    return -1;
+}
+static void web_media_queue(int node, int type)
+{
+    int tail;
+    if (node <= 0 || g_web_media_ev_n >= 64)
+        return;
+    tail = (g_web_media_ev_head + g_web_media_ev_n) % 64;
+    web_media_evs[tail].node = node;
+    web_media_evs[tail].type = type;
+    g_web_media_ev_n++;
+}
+static int web_media_pos_samples(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    int p = M->pos;
+    if (M->playing && g_web_media_owner == idx &&
+        g_snd_tx_mode == 6)
+        p = M->tx_base + snd_tx_played() / 2;
+    if (p < 0)
+        p = 0;
+    if (p > M->samples)
+        p = M->samples;
+    return p;
+}
+static int web_media_pos_ms(int idx)
+{
+    return web_media_pos_samples(idx) / 8;
+}
+static void web_media_marker(const char *what, int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    u_puts("UI MEDIA ");
+    u_puts(what);
+    u_puts(" i=");
+    u_dec((u64)idx);
+    u_puts(" node=");
+    u_dec((u64)M->node);
+    u_puts(" pos_ms=");
+    u_dec((u64)web_media_pos_ms(idx));
+    u_puts(" dur_ms=");
+    u_dec((u64)M->dur_ms);
+    u_putc('\n');
+}
+/* freeze + stop this element's TX stream, if it owns it */
+static void web_media_stop_tx(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    if (M->playing && g_web_media_owner == idx) {
+        M->pos = web_media_pos_samples(idx);
+        if (g_snd_tx_mode == 6)
+            snd_play_stop();
+        g_web_media_owner = -1;
+    }
+    M->playing = 0;
+    M->saw_tx = 0;
+}
+static void web_media_reset_page(void)
+{
+    int i;
+    for (i = 0; i < g_web_nmedia; i++)
+        if (web_medias[i].playing)
+            web_media_stop_tx(i);
+    g_web_nmedia = 0;
+    g_web_media_owner = -1;
+    g_web_media_ev_head = 0;
+    g_web_media_ev_n = 0;
+    g_web_media_dirty = 0;
+}
+static void web_media_scale(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    int i, gain = M->muted ? 0 : M->volume_milli;
+    /* element volume x SETTINGS-S1 master volume */
+    for (i = 0; i < M->samples; i++) {
+        int v = web_media_pcm[idx][i];
+        v = v * vol_amp() / 12000;
+        v = v * gain / 1000;
+        web_media_play[i] = (short)v;
+    }
+}
+static int web_media_start(int idx, int from)
+{
+    struct web_media *M = &web_medias[idx];
+    int i;
+    if (M->state != 2 || M->samples <= 0)
+        return -1;
+    if (!g_snd_ok) {
+        u_puts("UI MEDIA nosnd i=");
+        u_dec((u64)idx);
+        u_putc('\n');
+        return -2;
+    }
+    if (g_snd_tx_mode == 3 || g_snd_tx_mode == 4)
+        return -3; /* alarm / beep outrank media */
+    for (i = 0; i < g_web_nmedia; i++)
+        if (i != idx && web_medias[i].playing) {
+            web_media_stop_tx(i);
+            web_media_queue(web_medias[i].node,
+                            WEB_MEDIA_EV_PAUSE);
+            web_media_marker("pause", i);
+        }
+    if (g_snd_tx_mode && g_web_media_owner != idx)
+        snd_play_stop(); /* tone / clip / melody yields */
+    if (M->playing)
+        web_media_stop_tx(idx);
+    if (from < 0 || from >= M->samples)
+        from = 0;
+    web_media_scale(idx);
+    if (snd_tx_begin((const u8 *)(web_media_play + from),
+                     (M->samples - from) * 2, 6) != 0) {
+        M->playing = 0;
+        return -1;
+    }
+    g_web_media_owner = idx;
+    M->tx_base = from;
+    M->pos = from;
+    M->playing = 1;
+    M->ended = 0;
+    M->saw_tx = 1;
+    M->last_tu_ms = from / 8;
+    g_web_media_dirty = 1;
+    web_media_queue(M->node, WEB_MEDIA_EV_PLAY);
+    web_media_marker("play", idx);
+    return 0;
+}
+static void web_media_pause(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    if (!M->playing)
+        return;
+    web_media_stop_tx(idx);
+    g_web_media_dirty = 1;
+    web_media_queue(M->node, WEB_MEDIA_EV_PAUSE);
+    web_media_marker("pause", idx);
+}
+static void web_media_seek_ms(int idx, int ms)
+{
+    struct web_media *M = &web_medias[idx];
+    int was = M->playing, pos;
+    if (M->state != 2)
+        return;
+    if (ms < 0)
+        ms = 0;
+    pos = ms * 8;
+    if (pos > M->samples)
+        pos = M->samples;
+    if (was)
+        web_media_stop_tx(idx);
+    M->pos = pos;
+    M->ended = pos >= M->samples && M->samples > 0;
+    M->last_tu_ms = pos / 8;
+    g_web_media_dirty = 1;
+    web_media_marker("seek", idx);
+    web_media_queue(M->node, WEB_MEDIA_EV_TIMEUPDATE);
+    if (was && !M->ended)
+        web_media_start(idx, pos);
+}
+/* fetch + decode one pending element (whole source,
+   then decode - the stated non-streaming scope) */
+static void web_media_fetch_one(int idx)
+{
+    static char cur[WEB_URL_MAX], nxt[WEB_URL_MAX],
+        loc[WEB_URL_MAX];
+    struct web_media *M = &web_medias[idx];
+    struct media_info info;
+    int st = -1, hops = 0, n;
+    if (M->state != 1 || !M->url[0])
+        return;
+    web_scopy(cur, M->url, WEB_URL_MAX);
+    for (;;) {
+        st = web_fetch_once(cur, loc, (int)sizeof(loc));
+        if (st >= 300 && st < 400 && loc[0] && hops < 3 &&
+            web_resolve(cur, loc, nxt) == 0) {
+            web_scopy(cur, nxt, WEB_URL_MAX);
+            hops++;
+            continue;
+        }
+        break;
+    }
+    M->status = st;
+    M->bytes = st == 200 ? g_http_len : 0;
+    if (st != 200) {
+        M->state = 3;
+        M->err = st;
+        u_puts("UI MEDIA load i=");
+        u_dec((u64)idx);
+        u_puts(" url=");
+        u_puts(M->url);
+        u_puts(" status=");
+        if (st < 0)
+            u_puts("-1");
+        else
+            u_dec((u64)st);
+        u_puts(" result=fail\n");
+        web_media_queue(M->node, WEB_MEDIA_EV_ERROR);
+        g_web_media_dirty = 1;
+        return;
+    }
+    n = media_decode(g_http_body, g_http_len,
+                     web_media_pcm[idx],
+                     WEB_MEDIA_SAMPLES, 8000, &info);
+    if (n < 0) {
+        M->state = 3;
+        M->err = n;
+        u_puts("UI MEDIA load i=");
+        u_dec((u64)idx);
+        u_puts(" url=");
+        u_puts(M->url);
+        u_puts(" status=200 bytes=");
+        u_dec((u64)M->bytes);
+        u_puts(" result=fail rc=");
+        u_putc('-');
+        u_dec((u64)(-n));
+        u_putc('\n');
+        web_media_queue(M->node, WEB_MEDIA_EV_ERROR);
+        g_web_media_dirty = 1;
+        return;
+    }
+    M->state = 2;
+    M->fmt = info.fmt;
+    M->rate = info.rate;
+    M->channels = info.channels;
+    M->dur_ms = info.dur_ms > 0 ? info.dur_ms : n / 8;
+    M->samples = n;
+    M->pos = 0;
+    M->ended = 0;
+    u_puts("UI MEDIA load i=");
+    u_dec((u64)idx);
+    u_puts(" url=");
+    u_puts(M->url);
+    u_puts(" status=200 bytes=");
+    u_dec((u64)M->bytes);
+    u_puts(info.fmt == MEDIA_FMT_MP3 ? " fmt=mp3"
+                                     : " fmt=wav");
+    u_puts(" rate=");
+    u_dec((u64)info.rate);
+    u_puts(" ch=");
+    u_dec((u64)info.channels);
+    u_puts(" dur_ms=");
+    u_dec((u64)M->dur_ms);
+    u_puts(" samples=");
+    u_dec((u64)n);
+    if (M->dur_ms > n / 8 + 250)
+        u_puts(" capped=1");
+    u_puts(" result=ok\n");
+    g_web_media_dirty = 1;
+    web_media_queue(M->node,
+                    WEB_MEDIA_EV_LOADEDMETADATA);
+    if (M->autoplay)
+        web_media_start(idx, 0);
+}
+static void web_fetch_media(void)
+{
+    int i;
+    for (i = 0; i < g_web_nmedia; i++)
+        if (web_medias[i].state == 1)
+            web_media_fetch_one(i);
+}
+/* register (or rebind, on relayout) one <audio>; the
+   source is the src attribute, else the first <source>
+   child's src (the HTML rule, first wins). Returns
+   the slot or -1 past the cap. */
+static int web_media_register(int node, const char *src_raw,
+                              int controls, int autoplay,
+                              int loop, int muted)
+{
+    static char resolved[WEB_URL_MAX];
+    struct web_media *M;
+    int idx = web_media_find(node);
+    if (idx < 0) {
+        if (g_web_nmedia >= WEB_MAXMEDIA || node < 0)
+            return -1;
+        idx = g_web_nmedia++;
+        M = &web_medias[idx];
+        M->node = node;
+        M->line = -1;
+        M->state = 0;
+        M->fmt = M->rate = M->channels = 0;
+        M->dur_ms = M->samples = M->pos = M->tx_base = 0;
+        M->playing = M->ended = 0;
+        M->volume_milli = 1000;
+        M->err = M->status = M->bytes = 0;
+        M->last_tu_ms = 0;
+        M->saw_tx = 0;
+        M->url[0] = 0;
+    }
+    M = &web_medias[idx];
+    M->controls = controls;
+    M->autoplay = autoplay;
+    M->loop = loop;
+    M->muted = muted;
+    if (src_raw && src_raw[0] &&
+        web_resolve(g_web_url, src_raw, resolved) == 0) {
+        if (!s_eq(M->url, resolved)) {
+            if (M->playing)
+                web_media_stop_tx(idx);
+            web_scopy(M->url, resolved, WEB_URL_MAX);
+            M->state = 1;
+            M->samples = M->dur_ms = M->pos = 0;
+            M->ended = 0;
+        }
+    } else if (M->state == 1 && !M->url[0]) {
+        M->state = 0;
+    }
+    return idx;
+}
+/* one <audio>: fallback content consumed (never laid
+   out); with controls, one replaced-element line
+   carrying the native controls; without, no line
+   (the UA display:none rule). Returns the parse
+   index just past the element. */
+static int web_audio_block(const u8 *s, int len, int p,
+                           int tend,
+                           const struct web_cstyle *st,
+                           int selfclose)
+{
+    int cs = tend < len ? tend + 1 : len, ce = cs, next;
+    int slot, node, controls;
+    static char src[WEB_URL_MAX];
+    struct web_line *L;
+    static const char txt[] = "[audio]";
+    if (selfclose) {
+        next = cs;
+        dom_audio_branch(s, p, tend, 0, 0);
+    } else {
+        next = web_close_span(s, len, cs, "audio", &ce);
+        dom_audio_branch(s, p, tend, s + cs, ce - cs);
+    }
+    node = g_dom_cur;
+    src[0] = 0;
+    if (web_attr(s, p, tend, "src", src,
+                 (int)sizeof(src)))
+        web_decode_attr(src);
+    if (!src[0] && !selfclose) {
+        /* first <source src> child wins */
+        int k = cs;
+        while (k + 7 < ce) {
+            if (s[k] == '<' &&
+                web_ci_word(s + k + 1, "source", 6)) {
+                int ot = k + 7, q = 0;
+                while (ot < ce) {
+                    if (q) {
+                        if (s[ot] == q)
+                            q = 0;
+                    } else if (s[ot] == '"' ||
+                               s[ot] == '\'') {
+                        q = s[ot];
+                    } else if (s[ot] == '>') {
+                        break;
+                    }
+                    ot++;
+                }
+                if (web_attr(s, k, ot, "src", src,
+                             (int)sizeof(src))) {
+                    web_decode_attr(src);
+                    break;
+                }
+                k = ot;
+            }
+            k++;
+        }
+    }
+    controls = web_attr_present(s, p, tend, "controls");
+    slot = web_media_register(
+        node, src, controls,
+        web_attr_present(s, p, tend, "autoplay"),
+        web_attr_present(s, p, tend, "loop"),
+        web_attr_present(s, p, tend, "muted"));
+    if (slot >= 0)
+        web_medias[slot].line = -1;
+    if (!controls)
+        return next;
+    web_flush_line();
+    web_text_break();
+    if (g_web_nlines < WEB_MAXLINES &&
+        g_web_pool_len + 7 <= WEB_POOL_SZ) {
+        int i;
+        L = &web_lines[g_web_nlines++];
+        L->off = g_web_pool_len;
+        L->len = 7;
+        for (i = 0; i < 7; i++)
+            web_pool[g_web_pool_len + i] = txt[i];
+        g_web_pool_len += 7;
+        L->scale = 1;
+        L->gap = 8;
+        L->pdx = 0;
+        L->pdy = 0;
+        L->own = web_cur_owner();
+        L->fx = g_web_fixed_depth > 0;
+        L->img = 3;
+        L->field = -1;
+        L->pic = -1;
+        L->canv = -1;
+        L->media = slot;
+        L->align = st ? st->align : 0;
+        L->bg = st ? st->bg : -1;
+        L->bg_op = 100;
+        L->bg_vis = 0;
+        L->vis = st ? st->vis : 0;
+        L->pic_op = st ? st->op_eff : 100;
+        L->lh100 = 100;
+        L->lh_px = 0;
+        L->nseg = 0;
+        L->xoff = g_web_cb_x;
+        L->lw = g_web_cb_w;
+        L->yfix = -1;
+        L->hfix = WEB_MEDIA_H;
+        L->nib = 0;
+        for (i = 0; i < WEB_MAXIB; i++) {
+            L->ib_x0[i] = L->ib_x1[i] = 0;
+            L->ib_bg[i] = -1;
+            L->ib_bw[i] = 0;
+            L->ib_bc[i] = -1;
+            L->ib_op[i] = 100;
+            L->ib_vis[i] = 0;
+        }
+        web_line_commit(L);
+        if (slot >= 0)
+            web_medias[slot].line = g_web_nlines - 1;
+        if (node >= 0)
+            dom_audio_line(node, g_web_nlines - 1);
+    }
+    if (g_web_text_on) {
+        int i;
+        for (i = 0; i < 7 && g_web_textlen < WEB_TEXT_SZ - 1;
+             i++)
+            web_text[g_web_textlen++] = txt[i];
+        web_text_break();
+    }
+    g_web_prev_space = 1;
+    return next;
+}
+/* main-loop poll: settle completion / preemption,
+   throttle timeupdate to TX progress, dispatch the
+   queued events (browser open only - background
+   pages keep their queue, like their timers), and
+   repaint controls whose position moved */
+static void web_media_poll(void)
+{
+    static const char *evnames[] = {
+        "loadedmetadata", "play", "pause",
+        "ended", "timeupdate", "error"
+    };
+    int i, browser = g_state == STATE_APP &&
+                     app_at(g_app)->page == 25;
+    for (i = 0; i < g_web_nmedia; i++) {
+        struct web_media *M = &web_medias[i];
+        if (!M->playing)
+            continue;
+        if (g_snd_tx_mode == 6 &&
+            g_web_media_owner == i) {
+            int ms = web_media_pos_ms(i);
+            M->saw_tx = 1;
+            if (ms - M->last_tu_ms >= 250) {
+                M->last_tu_ms = ms;
+                web_media_queue(M->node,
+                                WEB_MEDIA_EV_TIMEUPDATE);
+                g_web_media_dirty = 1;
+            }
+        } else if (M->saw_tx) {
+            /* drained (mode 0) or preempted (alarm) */
+            int drained = g_snd_tx_mode == 0;
+            M->playing = 0;
+            M->saw_tx = 0;
+            if (g_web_media_owner == i)
+                g_web_media_owner = -1;
+            g_web_media_dirty = 1;
+            if (drained) {
+                M->pos = M->samples;
+                web_media_queue(M->node,
+                                WEB_MEDIA_EV_TIMEUPDATE);
+                if (M->loop) {
+                    web_media_marker("loop", i);
+                    web_media_start(i, 0);
+                } else {
+                    M->ended = 1;
+                    web_media_queue(M->node,
+                                    WEB_MEDIA_EV_ENDED);
+                    web_media_marker("ended", i);
+                }
+            } else {
+                M->pos = web_media_pos_samples(i);
+                web_media_queue(M->node,
+                                WEB_MEDIA_EV_PAUSE);
+                web_media_marker("preempt", i);
+            }
+        }
+    }
+    if (browser) {
+        while (g_web_media_ev_n > 0) {
+            struct web_media_ev ev =
+                web_media_evs[g_web_media_ev_head];
+            g_web_media_ev_head =
+                (g_web_media_ev_head + 1) % 64;
+            g_web_media_ev_n--;
+            if (ev.type >= 0 && ev.type <= 5)
+                js_dom_media_event(ev.node,
+                                   evnames[ev.type]);
+            if (web_js_nav_pending())
+                return;
+        }
+        if (g_web_media_dirty && g_web_state == 1) {
+            g_web_media_dirty = 0;
+            draw_browser();
+            present();
+        }
+    }
+}
+/* a tap on the native controls: play/pause button
+   (left 88px) toggles; the progress track seeks */
+static void web_media_tap(int idx, int tx, int x0, int w)
+{
+    struct web_media *M = &web_medias[idx];
+    int rel = tx - x0;
+    if (M->state != 2) {
+        u_puts("UI MEDIA tapnotready i=");
+        u_dec((u64)idx);
+        u_puts(" state=");
+        u_dec((u64)M->state);
+        u_putc('\n');
+        return;
+    }
+    if (rel < 88) {
+        if (M->playing)
+            web_media_pause(idx);
+        else
+            web_media_start(idx,
+                            M->ended ? 0 : M->pos);
+    } else {
+        int track_x = 104, track_w = w - 104 - 350;
+        int frac;
+        if (track_w < 40)
+            track_w = 40;
+        frac = rel - track_x;
+        if (frac < 0)
+            frac = 0;
+        if (frac > track_w)
+            frac = track_w;
+        web_media_seek_ms(idx, M->dur_ms * frac /
+                                   track_w);
+    }
+    draw_browser();
+    present();
+    if (M->node > 0)
+        js_dom_click(M->node);
+}
+/* ----- jsrun.c host API (integers only across) ----- */
+int dom_media_state(int node, int *dur_ms, int *pos_ms,
+                    int *paused, int *ended,
+                    int *ready, int *vol_milli,
+                    int *muted, int *loop,
+                    int *controls)
+{
+    int idx = web_media_find(node);
+    struct web_media *M;
+    if (idx < 0)
+        return -1;
+    M = &web_medias[idx];
+    *dur_ms = M->state == 2 ? M->dur_ms : -1;
+    *pos_ms = web_media_pos_ms(idx);
+    *paused = !M->playing;
+    *ended = M->ended;
+    *ready = M->state == 2 ? 4 : M->state == 1 ? 0 : 0;
+    *vol_milli = M->volume_milli;
+    *muted = M->muted;
+    *loop = M->loop;
+    *controls = M->controls;
+    return 0;
+}
+int dom_media_play(int node)
+{
+    int idx = web_media_find(node);
+    if (idx < 0)
+        return -1;
+    if (web_medias[idx].playing)
+        return 0;
+    return web_media_start(
+        idx, web_medias[idx].ended
+                 ? 0
+                 : web_medias[idx].pos);
+}
+void dom_media_pause(int node)
+{
+    int idx = web_media_find(node);
+    if (idx >= 0)
+        web_media_pause(idx);
+}
+void dom_media_seek_ms(int node, int ms)
+{
+    int idx = web_media_find(node);
+    if (idx >= 0)
+        web_media_seek_ms(idx, ms);
+}
+void dom_media_set_volume(int node, int vol_milli)
+{
+    int idx = web_media_find(node);
+    struct web_media *M;
+    if (idx < 0)
+        return;
+    if (vol_milli < 0)
+        vol_milli = 0;
+    if (vol_milli > 1000)
+        vol_milli = 1000;
+    M = &web_medias[idx];
+    M->volume_milli = vol_milli;
+    if (M->playing && g_web_media_owner == idx)
+        web_media_scale(idx); /* in-flight periods
+                                 pick it up as they drain */
+    web_media_marker("volume", idx);
+}
+void dom_media_set_muted(int node, int on)
+{
+    int idx = web_media_find(node);
+    if (idx < 0)
+        return;
+    web_medias[idx].muted = on ? 1 : 0;
+    if (web_medias[idx].playing &&
+        g_web_media_owner == idx)
+        web_media_scale(idx);
+}
+void dom_media_set_loop(int node, int on)
+{
+    int idx = web_media_find(node);
+    if (idx >= 0)
+        web_medias[idx].loop = on ? 1 : 0;
+}
+void dom_media_set_controls(int node, int on)
+{
+    int idx = web_media_find(node);
+    if (idx >= 0)
+        web_medias[idx].controls = on ? 1 : 0;
+}
+/* src setter / load(): (re)fetch through the poll -
+   the fetch itself is synchronous in this engine, so
+   it runs here, in main-loop-adjacent JS burst
+   context exactly like a script-driven navigation */
+void dom_media_load(int node, const char *src_raw)
+{
+    static char resolved[WEB_URL_MAX];
+    int idx = web_media_find(node);
+    struct web_media *M;
+    if (idx < 0) {
+        idx = web_media_register(node, src_raw, 0, 0, 0, 0);
+        if (idx < 0)
+            return;
+    }
+    M = &web_medias[idx];
+    if (src_raw && src_raw[0]) {
+        if (web_resolve(g_web_url, src_raw,
+                        resolved) != 0)
+            return;
+        if (M->playing)
+            web_media_stop_tx(idx);
+        web_scopy(M->url, resolved, WEB_URL_MAX);
+    }
+    if (!M->url[0])
+        return;
+    if (M->playing)
+        web_media_stop_tx(idx);
+    M->state = 1;
+    M->samples = M->dur_ms = M->pos = 0;
+    M->ended = 0;
+    web_media_fetch_one(idx);
+}
+
 /* FORMS-S1: register one control; returns its index or
    -1 when the table is full (the control then simply does
    not exist - the page text around it is unaffected) */
@@ -37008,8 +37895,23 @@ static int web_field_add(int form, int type, const char *name,
     F->nopt = 0;
     F->selidx = -1;
     F->line = -1;
+    F->css_bg = F->css_bc = F->css_color = -1; /* CSS-S10 */
+    F->css_bw = 0;
     F->node = g_dom_cur; /* JS-S2: the element being parsed */
     return g_web_nfields++;
+}
+
+/* CSS-S10: capture a control element's own computed
+   paint into its field record (see web_field.css_*).
+   color is the inherited computed color - a control's
+   text inherits like any other text. */
+static void web_field_css(int fi, const struct web_cstyle *st)
+{
+    struct web_field *F = &web_fields[fi];
+    F->css_bg = st->bg_own;
+    F->css_bc = st->bc;
+    F->css_bw = st->bsolid ? st->bw : 0;
+    F->css_color = st->color;
 }
 
 /* FORMS-S2: mirror a select field's value/disp from its
@@ -37141,6 +38043,7 @@ static void web_field_block(int fi)
         L->field = fi;
         L->pic = -1;
         L->canv = -1;
+        L->media = -1;
         L->align = 0;
         L->bg = -1;
         L->bg_op = 100;
@@ -39540,6 +40443,90 @@ static int sel_dom_desc(void *ud, int h, struct sel_desc *out)
             V->val[k] = dom_vpool[A->voff + k];
         V->val[m] = 0;
     }
+    /* CSS-S10: dynamic-state bits from the live state.
+       Ancestor-or-self tests walk up from the state
+       element; the form states come from the field
+       table when this node is a live control (its
+       checked/disabled may have moved since the
+       attributes were captured), else from attributes
+       (button/option/fieldset and friends). */
+    {
+        int t;
+        for (t = g_dyn_active_node; t > 0;
+             t = dom_nodes[t].parent)
+            if (t == h) {
+                out->dyn |= DYN_ACTIVE;
+                break;
+            }
+        for (t = g_dyn_hover_node; t > 0;
+             t = dom_nodes[t].parent)
+            if (t == h) {
+                out->dyn |= DYN_HOVER;
+                break;
+            }
+        if (h == g_dyn_focus_node)
+            out->dyn |= DYN_FOCUS;
+        for (t = g_dyn_focus_node; t > 0;
+             t = dom_nodes[t].parent)
+            if (t == h) {
+                out->dyn |= DYN_FWITHIN;
+                break;
+            }
+        {
+            int fi = -1, i2;
+            for (i2 = 0; i2 < g_web_nfields; i2++)
+                if (web_fields[i2].node == h) {
+                    fi = i2;
+                    break;
+                }
+            if (fi >= 0) {
+                struct web_field *F = &web_fields[fi];
+                if ((F->type == FT_CHECK ||
+                     F->type == FT_RADIO) && F->checked)
+                    out->dyn |= DYN_CHECKED;
+                if (F->type != FT_HIDDEN) {
+                    if (F->dis)
+                        out->dyn |= DYN_DISABLED;
+                    else
+                        out->dyn |= DYN_ENABLED;
+                }
+            } else {
+                static const char *dis_tags[] = {
+                    "button", "input", "select",
+                    "textarea", "option", "optgroup",
+                    "fieldset", 0
+                };
+                int di, can_dis = 0;
+                char ty[24];
+                for (di = 0; dis_tags[di]; di++)
+                    if (s_eq(out->tag, dis_tags[di]))
+                        can_dis = 1;
+                if (can_dis) {
+                    int hidden =
+                        s_eq(out->tag, "input") &&
+                        dom_get_attr(h, "type", ty,
+                                     (int)sizeof ty) >= 0 &&
+                        s_eq(ty, "hidden");
+                    if (!hidden) {
+                        if (dom_has_attr(h, "disabled"))
+                            out->dyn |= DYN_DISABLED;
+                        else
+                            out->dyn |= DYN_ENABLED;
+                    }
+                    if (s_eq(out->tag, "input") &&
+                        dom_get_attr(h, "type", ty,
+                                     (int)sizeof ty) >= 0 &&
+                        (s_eq(ty, "checkbox") ||
+                         s_eq(ty, "radio")) &&
+                        dom_has_attr(h, "checked"))
+                        out->dyn |= DYN_CHECKED;
+                    if (s_eq(out->tag, "option") &&
+                        dom_has_attr(h, "selected"))
+                        out->dyn |= DYN_CHECKED;
+                }
+            }
+        }
+    }
     parent = dom_nodes[h].parent;
     if (parent >= 0) {
         int cnt = 0, seen = 0;
@@ -40805,6 +41792,86 @@ static void dom_canvas_line(int node, int line)
     if (node > 0 && node < g_dom_nnodes)
         dom_nodes[node].line1 = line;
 }
+
+/* MEDIA-S1: bind an <audio> node. Fresh parse: build
+   the element and keep <source> children as elements
+   (fallback text is dropped - it exists for browsers
+   without audio). Track reparse: consume the whole
+   subtree, keeping node identity for the registry. */
+static void dom_audio_branch(const u8 *s, int p, int tend,
+                             const u8 *inner, int ilen)
+{
+    int node, last, nx, a, inside, k;
+    if (g_dom_mode != 2) {
+        node = dom_build_elem("audio", s, p, tend);
+        if (node >= 0 && inner && ilen > 0) {
+            k = 0;
+            while (k + 7 < ilen) {
+                if (inner[k] == '<' &&
+                    web_ci_word(inner + k + 1,
+                                "source", 6)) {
+                    int ot = k + 7, q = 0, sn;
+                    while (ot < ilen) {
+                        if (q) {
+                            if (inner[ot] == q)
+                                q = 0;
+                        } else if (inner[ot] == '"' ||
+                                   inner[ot] == '\'') {
+                            q = inner[ot];
+                        } else if (inner[ot] == '>') {
+                            break;
+                        }
+                        ot++;
+                    }
+                    sn = dom_new_node("source");
+                    if (sn >= 0) {
+                        dom_capture_attrs(sn, inner, k, ot);
+                        dom_attach(node, sn);
+                    }
+                    k = ot;
+                }
+                k++;
+            }
+        }
+        g_dom_cur = node;
+        return;
+    }
+    if (!g_dom_track_ok) {
+        g_dom_cur = -1;
+        return;
+    }
+    node = dom_pre_next(g_dom_cursor);
+    if (node < 0 || !s_eq(dom_nodes[node].tag, "audio")) {
+        g_dom_track_ok = 0;
+        u_puts("UI DOM track lost at audio\n");
+        g_dom_cur = -1;
+        return;
+    }
+    last = node;
+    for (;;) {
+        nx = dom_pre_next(last);
+        if (nx < 0)
+            break;
+        inside = 0;
+        for (a = nx; a > 0; a = dom_nodes[a].parent)
+            if (a == node) {
+                inside = 1;
+                break;
+            }
+        if (!inside)
+            break;
+        last = nx;
+    }
+    dom_nodes[node].line0 = g_web_nlines;
+    dom_nodes[node].line1 = g_web_nlines;
+    g_dom_cursor = last;
+    g_dom_cur = node;
+}
+static void dom_audio_line(int node, int line)
+{
+    if (node > 0 && node < g_dom_nnodes)
+        dom_nodes[node].line1 = line;
+}
 /* <option> children of the <select> just bound; the main
    parser reads them as field data, the tree keeps them as
    elements so a script can see them */
@@ -41118,6 +42185,27 @@ static void web_dom_mark_elems(void)
     /* field positions, repeated after every relayout
        (the web_load_m field markers predate the script,
        and a script's edits move the lines below them) */
+    for (i = 0; i < g_web_nmedia; i++) {
+        struct web_media *M = &web_medias[i];
+        int ly = WEB_TOP, li3;
+        if (M->line < 0)
+            continue;
+        for (li3 = 0; li3 <= M->line; li3++) {
+            ly += web_lines[li3].gap;
+            if (li3 == M->line)
+                break;
+            ly += web_line_h(&web_lines[li3]);
+        }
+        u_puts("UI DOM media i=");
+        u_dec((u64)i);
+        u_puts(" node=");
+        u_dec((u64)M->node);
+        u_puts(" y=");
+        u_dec((u64)ly);
+        u_puts(" h=");
+        u_dec((u64)web_line_h(&web_lines[M->line]));
+        u_putc('\n');
+    }
     for (i = 0; i < g_web_nfields; i++) {
         struct web_field *F = &web_fields[i];
         const char *tn = "text";
@@ -41211,6 +42299,14 @@ static void web_dom_relayout(void)
     struct dom_wr w;
     int i, j, nsnap, nisnap, nssnap, spool, png_used,
         raw_used, c;
+    /* CSS-S10: the reparse resets the field-edit and
+       select-open globals; snapshot and restore them so
+       a state-change relayout (focus/checked/active)
+       does not end the edit it is restyling. Field
+       order is stable across the reparse, so the
+       indexes stay valid. */
+    int sv_fedit = g_web_fedit;
+    int sv_selopen = g_web_selopen;
     if (g_dom_nnodes <= 1)
         return;
     g_dom_relaying = 1;
@@ -41295,6 +42391,10 @@ static void web_dom_relayout(void)
             web_scripts[i] = ssnap[i];
         g_web_script_pool_len = spool;
     }
+    if (sv_fedit >= 0 && sv_fedit < g_web_nfields)
+        g_web_fedit = sv_fedit; /* CSS-S10 */
+    if (sv_selopen >= 0 && sv_selopen < g_web_nfields)
+        g_web_selopen = sv_selopen;
     for (i = 0; i < g_dom_ncons; i++)
         web_console_line(dom_cons_kind[i], dom_cons_text[i]);
     u_puts("UI DOM relayout lines=");
@@ -43060,6 +44160,7 @@ static void web_tbl_row_spacer(struct web_tbl *T)
         L->field = -1;
         L->pic = -1;
         L->canv = -1;
+        L->media = -1;
         L->align = 0;
         L->bg = -1;
         L->bg_op = 100;
@@ -44822,6 +45923,7 @@ static void web_flex_item_finalize(struct web_frame *fr)
             L->field = -1;
             L->pic = -1;
         L->canv = -1;
+        L->media = -1;
             L->align = 0;
             L->bg = -1;
             L->bg_op = 100;
@@ -46447,6 +47549,7 @@ static void web_grid_item_finalize(struct web_frame *fr)
             L->field = -1;
             L->pic = -1;
         L->canv = -1;
+        L->media = -1;
             L->align = 0;
             L->bg = -1;
             L->bg_op = 100;
@@ -46731,8 +47834,10 @@ static void web_parse(const u8 *s, int len)
     g_web_miss = 0;
     g_web_nimg = 0;
     g_web_png_pool_used = 0;
-    if (!g_dom_reparse)
+    if (!g_dom_reparse) {
         web_canvas_reset_page(); /* CANVAS-S1 */
+        web_media_reset_page();  /* MEDIA-S1 */
+    }
     g_web_raw_used = 0;
     g_web_selpic = -1;
     g_web_savemsg[0] = 0;
@@ -46758,6 +47863,15 @@ static void web_parse(const u8 *s, int len)
     g_web_mgn_thru = 0;
     g_web_extcss = 0;
     g_web_nrules = 0;
+    g_web_dyn_rules = 0; /* CSS-S10: recounted per parse */
+    if (!g_dom_reparse) {
+        /* a fresh page starts with no touch/focus state
+           (a relayout reparse must keep it - that state
+           is exactly what the relayout is restyling) */
+        g_dyn_active_node = -1;
+        g_dyn_hover_node = -1;
+        g_dyn_focus_node = -1;
+    }
     g_web_css_imports = 0;
     g_web_mq_hit = 0;
     g_web_mq_miss = 0;
@@ -47124,6 +48238,7 @@ static void web_parse(const u8 *s, int len)
                                        FT_AREA, tname, tval);
                     if (fi >= 0) {
                         web_fields[fi].vis = st.vis;
+                        web_field_css(fi, &st);
                         web_fields[fi].dis =
                             web_attr_present(s, p, tend,
                                              "disabled");
@@ -47224,6 +48339,7 @@ static void web_parse(const u8 *s, int len)
                         struct web_field *F =
                             &web_fields[fi];
                         F->vis = st.vis;
+                        web_field_css(fi, &st);
                         F->dis = web_attr_present(
                             s, p, tend, "disabled");
                         F->opt0 = opt0;
@@ -47420,6 +48536,37 @@ static void web_parse(const u8 *s, int len)
                                              &st, selfclose);
                     }
                     continue;
+                } else if (s_eq(name, "audio")) {
+                    /* MEDIA-S1: a replaced-element
+                       controls line (or no line without
+                       controls); fallback content is
+                       consumed by web_audio_block. A
+                       flex/grid child gets the synthetic
+                       frame (the <canvas> pattern);
+                       float is not honoured (stated) */
+                    struct web_cstyle st;
+                    web_compute_style(name, s, p, tend, 0, &st);
+                    if (st.hidden) {
+                        dom_skip_subtree(name);
+                        i = web_skip_content(
+                            s, len,
+                            tend < len ? tend + 1 : len, name);
+                        continue;
+                    }
+                    if (g_web_nframes > 0 &&
+                        (web_frames[g_web_nframes - 1]
+                                 .flexc >= 0 ||
+                         web_frames[g_web_nframes - 1]
+                                 .gridc >= 0)) {
+                        web_frame_push("audio", &st);
+                        i = web_audio_block(s, len, p, tend,
+                                            &st, selfclose);
+                        web_frames_pop_through("audio");
+                    } else {
+                        i = web_audio_block(s, len, p, tend,
+                                            &st, selfclose);
+                    }
+                    continue;
                 } else if (s_eq(name, "img")) {
                     struct web_cstyle st;
                     web_compute_style(name, s, p, tend, 0, &st);
@@ -47523,6 +48670,7 @@ static void web_parse(const u8 *s, int len)
                                 struct web_field *F =
                                     &web_fields[fi];
                                 F->vis = st.vis;
+                                web_field_css(fi, &st);
                                 F->dis = web_attr_present(
                                     s, p, tend, "disabled");
                                 F->ro = web_attr_present(
@@ -48535,6 +49683,7 @@ static void web_load_m(const char *url, int method,
     /* JS-S1: any new load ends the previous page's script
        context (its timers die with it) */
     js_end_page();
+    web_media_reset_page(); /* MEDIA-S1 */
     g_fetch_method = method;
     g_fetch_body_len = 0;
     if (method == 1 && body && blen > 0) {
@@ -48628,6 +49777,12 @@ static void web_load_m(const char *url, int method,
                 web_dom_relayout();
         }
         web_fetch_images();
+        /* MEDIA-S1: fetch + decode <audio> sources
+           before scripts run, so duration/readyState
+           are true at first script; loadedmetadata
+           queues for the main-loop poll, after the
+           scripts have registered their listeners */
+        web_fetch_media();
         /* JS-S1: fetch external scripts and run them all;
            a script navigation loads its target instead and
            this frame is done (the nested load printed its
@@ -49271,6 +50426,7 @@ static void web_tab_activate(int i)
            script context (the same teardown a load
            performs) and show the start page */
         js_end_page();
+        web_media_reset_page(); /* MEDIA-S1 */
         g_web_state = 0;
         g_web_scroll = 0;
     }
@@ -49787,6 +50943,7 @@ static void web_paint_float_rec(struct web_float *F)
             h->field = -1;
             h->pic = F->pic;
             h->node = -1;
+                        h->media = -1;
         }
         for (r = 0; r < F->h && fy + r < WEB_BOT; r++) {
             int sy = r * im->h / F->h;
@@ -50449,11 +51606,24 @@ static void draw_browser(void)
                         h->field = L->field;
                         h->pic = -1;
                         h->node = -1;
+                        h->media = -1;
                     }
                     if (F->type == FT_CHECK) {
+                        /* CSS-S10: author background/border
+                           on the control wins over the
+                           fixed widget colours */
+                        if (F->css_bc >= 0 && F->css_bw > 0)
+                            fill_round_rect(
+                                WEB_MARGIN - F->css_bw,
+                                y + 10 - F->css_bw,
+                                40 + 2 * F->css_bw,
+                                40 + 2 * F->css_bw, 6,
+                                (u32)F->css_bc);
                         fill_round_rect(WEB_MARGIN, y + 10,
                                         40, 40, 6,
-                                        F->dis
+                                        F->css_bg >= 0
+                                            ? (u32)F->css_bg
+                                            : F->dis
                                             ? PX(51, 65, 85)
                                             : F->checked
                                             ? PX(37, 99, 235)
@@ -50464,8 +51634,11 @@ static void draw_browser(void)
                                       COL_WHITE);
                         draw_text_n(
                             WEB_MARGIN + 56, y + 16, 1,
-                            F->dis ? PX(100, 116, 139)
-                                   : PX(226, 232, 240),
+                            F->css_color >= 0
+                                ? (u32)F->css_color
+                                : F->dis
+                                ? PX(100, 116, 139)
+                                : PX(226, 232, 240),
                             F->label[0] ? F->label : F->name,
                             web_slen(F->label[0] ? F->label
                                                   : F->name),
@@ -50477,7 +51650,9 @@ static void draw_browser(void)
                            when checked */
                         fill_round_rect(WEB_MARGIN, y + 10,
                                         40, 40, 20,
-                                        F->dis
+                                        F->css_bg >= 0
+                                            ? (u32)F->css_bg
+                                            : F->dis
                                             ? PX(51, 65, 85)
                                             : F->checked
                                             ? PX(37, 99, 235)
@@ -50492,20 +51667,35 @@ static void draw_browser(void)
                                 28, 28, 14, PX(15, 23, 42));
                         draw_text_n(
                             WEB_MARGIN + 56, y + 16, 1,
-                            F->dis ? PX(100, 116, 139)
-                                   : PX(226, 232, 240),
+                            F->css_color >= 0
+                                ? (u32)F->css_color
+                                : F->dis
+                                ? PX(100, 116, 139)
+                                : PX(226, 232, 240),
                             F->label[0] ? F->label : F->name,
                             web_slen(F->label[0] ? F->label
                                                   : F->name),
                             0);
                     } else if (F->type == FT_SUBMIT) {
+                        if (F->css_bc >= 0 && F->css_bw > 0)
+                            fill_round_rect(
+                                WEB_MARGIN - F->css_bw,
+                                y + 6 - F->css_bw,
+                                320 + 2 * F->css_bw,
+                                64 + 2 * F->css_bw, 12,
+                                (u32)F->css_bc);
                         fill_round_rect(WEB_MARGIN, y + 6, 320,
                                         64, 12,
-                                        F->dis
+                                        F->css_bg >= 0
+                                            ? (u32)F->css_bg
+                                            : F->dis
                                             ? PX(51, 65, 85)
                                             : PX(37, 99, 235));
                         draw_text_c(WEB_MARGIN + 160, y + 24,
-                                    1, COL_WHITE,
+                                    1,
+                                    F->css_color >= 0
+                                        ? (u32)F->css_color
+                                        : COL_WHITE,
                                     F->label[0] ? F->label
                                                  : "提交");
                     } else if (F->type == FT_SELECT) {
@@ -50518,13 +51708,24 @@ static void draw_browser(void)
                                   64;
                         if (L->field == g_web_selopen)
                             g_web_dd_anchor = y;
+                        if (F->css_bc >= 0 && F->css_bw > 0)
+                            fill_round_rect(
+                                WEB_MARGIN - F->css_bw,
+                                y + 8 - F->css_bw,
+                                WEB_TEXTW + 2 * F->css_bw,
+                                60 + 2 * F->css_bw, 10,
+                                (u32)F->css_bc);
                         fill_round_rect(WEB_MARGIN, y + 8,
                                         WEB_TEXTW, 60, 10,
-                                        F->dis
+                                        F->css_bg >= 0
+                                            ? (u32)F->css_bg
+                                            : F->dis
                                             ? PX(51, 65, 85)
                                             : PX(30, 41, 59));
                         draw_text_n(WEB_MARGIN + 20, y + 26, 1,
-                                    F->dis
+                                    F->css_color >= 0
+                                        ? (u32)F->css_color
+                                        : F->dis
                                         ? PX(100, 116, 139)
                                         : PX(226, 232, 240),
                                     F->disp, web_slen(F->disp),
@@ -50551,14 +51752,27 @@ static void draw_browser(void)
                         int editing = g_web_fedit == L->field;
                         static char vbuf[WEB_FVAL_MAX];
                         const char *v = F->value;
-                        if (editing)
+                        /* CSS-S10: an author border (the
+                           :focus border-color case) frames
+                           the box; without one the editing
+                           frame is the historical blue */
+                        if (F->css_bc >= 0 && F->css_bw > 0)
+                            fill_round_rect(
+                                WEB_MARGIN - F->css_bw,
+                                y + 6 - F->css_bw,
+                                WEB_TEXTW + 2 * F->css_bw,
+                                64 + 2 * F->css_bw, 12,
+                                (u32)F->css_bc);
+                        else if (editing)
                             fill_round_rect(
                                 WEB_MARGIN - 4, y + 2,
                                 WEB_TEXTW + 8, 72, 12,
                                 PX(37, 99, 235));
                         fill_round_rect(WEB_MARGIN, y + 6,
                                         WEB_TEXTW, 64, 10,
-                                        PX(15, 23, 42));
+                                        F->css_bg >= 0
+                                            ? (u32)F->css_bg
+                                            : PX(15, 23, 42));
                         if (F->type == FT_PASS) {
                             int q;
                             for (q = 0;
@@ -50586,7 +51800,9 @@ static void draw_browser(void)
                             }
                             draw_text_n(WEB_MARGIN + 20,
                                         y + 24, 1,
-                                        F->dis
+                                        F->css_color >= 0
+                                            ? (u32)F->css_color
+                                            : F->dis
                                             ? PX(100, 116, 139)
                                             : PX(226, 232, 240),
                                         v, web_slen(v), 0);
@@ -50609,6 +51825,102 @@ static void draw_browser(void)
                                           y + 20, 3, 32,
                                           PX(96, 165, 250));
                         }
+                    }
+                } else if (L->img == 3 && L->media >= 0) {
+                    /* MEDIA-S1: native controls - play /
+                       pause button, progress track with
+                       filled portion, m:ss / m:ss time.
+                       Geometry is fixed so the driver
+                       taps by the UI DOM media marker:
+                       button x lx0..lx0+88, track from
+                       lx0+104, time right-aligned. */
+                    struct web_media *M =
+                        &web_medias[L->media];
+                    int bw = L->lw, pos_ms, dur_ms;
+                    int track_x = lx0 + 104;
+                    int track_w = bw - 104 - 350;
+                    char tb[32];
+                    int tn = 0, ps, ds;
+                    if (track_w < 40)
+                        track_w = 40;
+                    if (g_web_nhits < WEB_MAXHITS) {
+                        struct web_hitrect *h =
+                            &web_hits[g_web_nhits++];
+                        h->x0 = lx0;
+                        h->x1 = lx0 + bw;
+                        h->y0 = y;
+                        h->y1 = y + lh;
+                        h->link = -1;
+                        h->field = -1;
+                        h->pic = -1;
+                        h->node = -1;
+                        h->media = L->media;
+                    }
+                    fill_round_rect(lx0, y + 6, bw, lh - 12,
+                                    14, PX(30, 41, 59));
+                    /* button disc + glyph */
+                    fill_round_rect(lx0 + 14, y + 18, 60,
+                                    60, 30,
+                                    M->state == 2
+                                        ? PX(37, 99, 235)
+                                        : PX(51, 65, 85));
+                    if (M->playing) {
+                        fill_rect(lx0 + 34, y + 34, 8, 28,
+                                  COL_WHITE);
+                        fill_rect(lx0 + 48, y + 34, 8, 28,
+                                  COL_WHITE);
+                    } else {
+                        int r;
+                        for (r = 0; r < 28; r++) {
+                            int half = r < 14 ? r : 27 - r;
+                            fill_rect(lx0 + 36, y + 34 + r,
+                                      4 + half, 1,
+                                      COL_WHITE);
+                        }
+                    }
+                    pos_ms = web_media_pos_ms(L->media);
+                    dur_ms = M->dur_ms;
+                    /* track + fill + knob */
+                    fill_round_rect(track_x, y + 42,
+                                    track_w, 12, 6,
+                                    PX(51, 65, 85));
+                    if (dur_ms > 0 && pos_ms > 0) {
+                        int fw = track_w * pos_ms / dur_ms;
+                        if (fw > track_w)
+                            fw = track_w;
+                        if (fw > 0)
+                            fill_round_rect(track_x, y + 42,
+                                            fw, 12, 6,
+                                            PX(59, 130, 246));
+                        fill_round_rect(track_x + fw - 9,
+                                        y + 39, 18, 18, 9,
+                                        COL_WHITE);
+                    }
+                    /* "m:ss / m:ss" (or the failure) */
+                    if (M->state == 3) {
+                        draw_text_n(lx0 + bw - 330, y + 30,
+                                    1, PX(248, 113, 113),
+                                    "无法播放", 12, 0);
+                    } else {
+                        ps = pos_ms / 1000;
+                        ds = dur_ms / 1000;
+                        tb[tn++] = (char)('0' + ps / 600);
+                        tb[tn++] = (char)('0' + (ps / 60) % 10);
+                        tb[tn++] = ':';
+                        tb[tn++] = (char)('0' + (ps % 60) / 10);
+                        tb[tn++] = (char)('0' + ps % 10);
+                        tb[tn++] = ' ';
+                        tb[tn++] = '/';
+                        tb[tn++] = ' ';
+                        tb[tn++] = (char)('0' + ds / 600);
+                        tb[tn++] = (char)('0' + (ds / 60) % 10);
+                        tb[tn++] = ':';
+                        tb[tn++] = (char)('0' + (ds % 60) / 10);
+                        tb[tn++] = (char)('0' + ds % 10);
+                        tb[tn] = 0;
+                        draw_text_n(lx0 + bw - 330, y + 30,
+                                    1, PX(226, 232, 240),
+                                    tb, tn, 0);
                     }
                 } else if (L->img == 2 && L->canv >= 0) {
                     /* CANVAS-S1: composite the RGBA surface
@@ -50683,6 +51995,7 @@ static void draw_browser(void)
                         h->field = -1;
                         h->pic = L->pic;
                         h->node = -1;
+                        h->media = -1;
                     }
                     for (r = 0; r < im->dh && y + r < WEB_BOT;
                          r++) {
@@ -50875,6 +52188,7 @@ static void draw_browser(void)
                                 h->field = -1;
                                 h->pic = -1;
                                 h->node = -1;
+                        h->media = -1;
                             }
                         }
                     }
@@ -50897,6 +52211,7 @@ static void draw_browser(void)
                     h->field = -1;
                     h->pic = -1;
                     h->node = dn;
+                        h->media = -1;
                 }
             }
             } /* CSS-S6: end of the line loop */
@@ -51061,6 +52376,170 @@ static void web_select_pick(int oi)
    itself (and unselects its group), a disabled control
    only reports itself, a readonly text field focuses
    but the keyboard handler takes no input for it */
+/* ---------- CSS-S10: dynamic pseudo state machine ----
+   Press: the hit element becomes :active and :hover
+   (ancestors match through the desc fill); release
+   clears :active, :hover stays until the next press
+   lands elsewhere (the mobile-browser rule). Focus and
+   checked are watched by signature each main-loop pass
+   (their change sites are many - field tap, blank tap,
+   Enter/Esc, JS - the watcher is the one place). Every
+   state change on a page that uses dynamic pseudos
+   pays one relayout, the engine's only restyle path;
+   pages without such rules never relayout for this. */
+static int web_dyn_hit_node(int tx, int ty)
+{
+    int i, line = -1, best = -1, bestd = -1, bestr = 0;
+    /* registered hit rects first: fields, pictures,
+       listener nodes and links know their element */
+    for (i = 0; i < g_web_nhits; i++) {
+        struct web_hitrect *h = &web_hits[i];
+        if (tx < h->x0 || tx >= h->x1 ||
+            ty < h->y0 || ty >= h->y1)
+            continue;
+        if (h->field >= 0 &&
+            h->field < g_web_nfields)
+            return web_fields[h->field].node;
+        if (h->node > 0)
+            return h->node;
+        if (h->media >= 0 && h->media < g_web_nmedia)
+            return web_medias[h->media].node;
+        if (h->pic >= 0 && h->pic < g_web_nimg)
+            return web_imgs[h->pic].node;
+        if (h->link >= 0) {
+            int n;
+            for (n = 1; n < g_dom_nnodes; n++)
+                if (!dom_nodes[n].dead &&
+                    dom_nodes[n].link == h->link)
+                    return n;
+        }
+    }
+    /* otherwise: the laid-out line under the point, then
+       the deepest element whose line range covers it
+       (line-range geometry, the dom_line_node pattern;
+       inline x-extents inside a line are not resolved -
+       stated) */
+    web_compute_tops();
+    for (i = 0; i < g_web_nlines; i++) {
+        struct web_line *L = &web_lines[i];
+        int y = WEB_TOP - (L->fx ? 0 : g_web_scroll) +
+                web_ltop[i] + L->pdy;
+        int x0 = WEB_MARGIN + L->xoff + L->pdx;
+        if (ty >= y && ty < y + web_line_h(L) &&
+            tx >= x0 - 8 && tx < x0 + L->lw + 8) {
+            line = i;
+            break;
+        }
+    }
+    if (line < 0)
+        return -1;
+    for (i = 1; i < g_dom_nnodes; i++) {
+        struct dom_node *N = &dom_nodes[i];
+        int d, r;
+        if (N->dead || N->tag[0] == '#' ||
+            N->line1 < N->line0 ||
+            N->line0 > line || line > N->line1)
+            continue;
+        /* leaf elements keep the line index they were
+           parsed at, not a laid-out range: never hit */
+        if (s_eq(N->tag, "head") || s_eq(N->tag, "title") ||
+            s_eq(N->tag, "style") ||
+            s_eq(N->tag, "script") ||
+            s_eq(N->tag, "meta") || s_eq(N->tag, "link") ||
+            s_eq(N->tag, "base"))
+            continue;
+        d = dom_depth(i);
+        r = N->line1 - N->line0;
+        if (d > bestd || (d == bestd && r <= bestr)) {
+            bestd = d;
+            bestr = r;
+            best = i;
+        }
+    }
+    return best;
+}
+static void web_dyn_relayout(const char *what, int node)
+{
+    if (g_web_dyn_rules <= 0)
+        return; /* state still tracked; nothing to restyle */
+    u_puts("UI WEB dyn ");
+    u_puts(what);
+    u_puts(" node=");
+    if (node < 0)
+        u_puts("-1");
+    else
+        u_dec((u64)node);
+    u_puts(" tag=");
+    u_puts(node > 0 && node < g_dom_nnodes
+               ? dom_nodes[node].tag
+               : "-");
+    u_putc('\n');
+    if (g_web_dyn_rules > 0 && g_web_state == 1 &&
+        !g_dom_relaying)
+        web_dom_relayout();
+}
+static void web_dyn_press(int tx, int ty)
+{
+    int node;
+    if (g_web_state != 1 || g_web_view || g_web_menu ||
+        g_web_selopen >= 0 || ty < WEB_TOP) {
+        /* a press on chrome / a list / the dropdown is a
+           press elsewhere: hover and active clear */
+        if (g_dyn_active_node >= 0 ||
+            g_dyn_hover_node >= 0) {
+            g_dyn_active_node = -1;
+            g_dyn_hover_node = -1;
+            web_dyn_relayout("clear", -1);
+        }
+        return;
+    }
+    node = web_dyn_hit_node(tx, ty);
+    if (node == g_dyn_hover_node &&
+        node == g_dyn_active_node)
+        return;
+    g_dyn_active_node = node;
+    g_dyn_hover_node = node;
+    web_dyn_relayout("press", node);
+}
+static void web_dyn_release(void)
+{
+    if (g_dyn_active_node < 0)
+        return;
+    g_dyn_active_node = -1;
+    web_dyn_relayout("release", g_dyn_hover_node);
+}
+/* focus/checked signature watcher, once per main-loop
+   pass: any change restyles (when the page uses dynamic
+   pseudos) and re-anchors the focus node the desc fill
+   reads. The signature is tracked even on pages without
+   dynamic rules so a later page never sees a stale one. */
+static void web_dyn_watch(void)
+{
+    static int sig_fedit = -2, sig_selopen = -2;
+    static int sig_chk = -1, sig_nf = -1;
+    int chk = 0, i;
+    for (i = 0; i < g_web_nfields && i < 24; i++)
+        if (web_fields[i].checked)
+            chk |= 1 << i;
+    if (g_web_fedit == sig_fedit &&
+        g_web_selopen == sig_selopen && chk == sig_chk &&
+        g_web_nfields == sig_nf)
+        return;
+    sig_fedit = g_web_fedit;
+    sig_selopen = g_web_selopen;
+    sig_chk = chk;
+    sig_nf = g_web_nfields;
+    if (g_web_fedit >= 0 && g_web_fedit < g_web_nfields)
+        g_dyn_focus_node = web_fields[g_web_fedit].node;
+    else if (g_web_selopen >= 0 &&
+             g_web_selopen < g_web_nfields)
+        g_dyn_focus_node = web_fields[g_web_selopen].node;
+    else
+        g_dyn_focus_node = -1;
+    if (g_web_state == 1)
+        web_dyn_relayout("state", g_dyn_focus_node);
+}
+
 static void web_field_tap(int fi)
 {
     struct web_field *F = &web_fields[fi];
@@ -51497,6 +52976,15 @@ static void web_hit(int tx, int ty)
                 int li;
                 if (web_hits[i].node >= 0)
                     continue; /* claimed by the node pass */
+                if (web_hits[i].media >= 0) {
+                    web_media_tap(web_hits[i].media, tx,
+                                  web_hits[i].x0,
+                                  web_hits[i].x1 -
+                                      web_hits[i].x0);
+                    if (web_js_nav_pending())
+                        return;
+                    return;
+                }
                 if (web_hits[i].pic >= 0) {
                     g_web_selpic = web_hits[i].pic;
                     g_web_savemsg[0] = 0;
@@ -54282,6 +55770,12 @@ static void snd_poll(void)
                 u_putc('\n');
             } else if (mode == 4) {
                 u_puts("UI SND beep done frames=");
+                u_dec((u64)frames);
+                u_puts(" bytes=");
+                u_dec((u64)bytes);
+                u_putc('\n');
+            } else if (mode == 6) {
+                u_puts("UI SND media done frames=");
                 u_dec((u64)frames);
                 u_puts(" bytes=");
                 u_dec((u64)bytes);
@@ -57348,6 +58842,28 @@ void ui_main(const void *dtb_ptr)
     for (;;) {
         int hh, mm, ss, wd;
         input_poll();
+        /* CSS-S10: press/release feed :active/:hover
+           before anything else this pass, so the pressed
+           style paints ahead of the tap the release is
+           about to deliver; the tap flow itself is
+           untouched */
+        if (ev_press) {
+            int px = ev_press_x, py = ev_press_y;
+            ev_press = 0;
+            if (g_state == STATE_APP &&
+                app_at(g_app)->page == 25)
+                web_dyn_press(px, py);
+            else if (g_dyn_active_node >= 0 ||
+                     g_dyn_hover_node >= 0) {
+                g_dyn_active_node = -1;
+                g_dyn_hover_node = -1;
+                web_dyn_relayout("clear", -1);
+            }
+        }
+        if (ev_release) {
+            ev_release = 0;
+            web_dyn_release();
+        }
         if ((ev_tap || ev_gesture || ev_esc) && g_state != STATE_LOCK)
             g_last_activity = rd_cntpct();
         /* keyboard character channel: the notes editor consumes
@@ -57451,6 +58967,15 @@ void ui_main(const void *dtb_ptr)
                         g_web_list_off =
                             web_list_max_off();
                 } else {
+                    /* CSS-S10: a press that turns into a
+                       scroll drag stops being :active
+                       (hover stays, per the touch rule) */
+                    if (g_dyn_active_node >= 0 &&
+                        g_ges_max > GES_TAP_SLOP) {
+                        g_dyn_active_node = -1;
+                        web_dyn_relayout("drag",
+                                         g_dyn_hover_node);
+                    }
                     /* browser: drag scrolls the page in
                        pixels */
                     g_web_scroll -= ev_drag_dy;
@@ -57812,6 +59337,9 @@ void ui_main(const void *dtb_ptr)
             else if (g_state == STATE_SHADE)
                 close_shade();
         }
+        /* CSS-S10: focus/checked changes from this pass
+           (tap, key, JS) restyle before the pumps */
+        web_dyn_watch();
         /* POWER-S1: integrate the battery model over the
            time since the previous pass (its rate follows the
            lock state this pass finds) */
@@ -57833,6 +59361,9 @@ void ui_main(const void *dtb_ptr)
            rec_poll still calls it too; a second poll in the
            same pass is a no-op. */
         snd_poll();
+        /* MEDIA-S1: settle <audio> completion, dispatch
+           queued media events, repaint controls */
+        web_media_poll();
         /* JS-S1: pump script timers while the browser is
            the open app (background pages' timers pause -
            the S1 boundary). A timer callback that set

@@ -25200,6 +25200,578 @@ def main_canvas():
     return rc
 
 
+def main_css10():
+    """CSS-S10: dynamic pseudo-classes.
+
+    One boot, /css10.html. Legs, all pixel-asserted:
+    - load: JS querySelector counts for :checked (1, the
+      radio), :disabled (2), :enabled (4), :hover/:focus/
+      :active (0), div:not(:hover); the checked radio's
+      sibling label already paints its :checked colour,
+      the disabled text field its :disabled grey, the
+      enabled field its :enabled green (first-paint,
+      attribute-derived states).
+    - :active/:hover: press-and-hold on #btn paints the
+      :active background while held; release restores it
+      but the :hover text colour stays (touch rule:
+      hover persists until the next press elsewhere);
+      pressing #plain moves hover off #btn.
+    - :focus/:focus-within: tapping the input paints its
+      :focus border/background and the wrapper's
+      :focus-within background; tapping #plain blurs and
+      both restore.
+    - :checked: tapping the checkbox paints the sibling
+      label via #cb:checked + .lab; tapping again
+      restores it.
+    Evidence: logs/parallel-css10-serial.log,
+    results/parallel-css10-{page,press,focus,checked}.png.
+    """
+    import re as _re
+    tag = "parallel-css10"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_all():
+        try:
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_count(needle, count, timeout=60):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if log_all().count(needle) >= count:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def px(ppm, x, y, want, what, tol=16):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if any(abs(got[k] - want[k]) > tol for k in range(3)):
+            raise RuntimeError(
+                f"pixel {what} at ({x},{y}): got {got}, "
+                f"want {want}")
+        steps.append(f"pixel {what} = {got}")
+
+    def count_color(ppm, box, rgb, tol=24):
+        from PIL import Image
+        img = Image.open(ppm).convert("RGB").crop(box)
+        n = 0
+        for cnt, col in img.getcolors(1 << 24) or []:
+            if all(abs(col[k] - rgb[k]) <= tol
+                   for k in range(3)):
+                n += cnt
+        return n
+
+    def elem(eid):
+        ms = _re.findall(
+            r"UI DOM elem id=" + eid +
+            r" tag=\S+ y=(\d+) h=(\d+)", log_all())
+        if not ms:
+            raise RuntimeError(f"no elem marker for {eid}")
+        return int(ms[-1][0]), int(ms[-1][1])
+
+    def field(name):
+        ms = _re.findall(
+            r"UI DOM field i=\d+ name=" + name +
+            r" type=\w+ y=(\d+) h=(\d+)", log_all())
+        if not ms:
+            raise RuntimeError(f"no field marker for {name}")
+        return int(ms[-1][0]), int(ms[-1][1])
+
+    def press(px_, py_):
+        ax = round(px_ * 32767 / (W - 1))
+        ay = round(py_ * 32767 / (H - 1))
+        qmp.send_events([
+            {"type": "abs",
+             "data": {"axis": "x", "value": ax}},
+            {"type": "abs",
+             "data": {"axis": "y", "value": ay}}])
+        time.sleep(0.2)
+        qmp.send_events([
+            {"type": "btn",
+             "data": {"button": "left", "down": True}}])
+
+    def release():
+        qmp.send_events([
+            {"type": "btn",
+             "data": {"button": "left", "down": False}}])
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port), timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "127.0.0.1:8130/css10.html")
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != "Dynamic Pseudo Page":
+            raise RuntimeError(f"title {m.get('title')!r}")
+        if not wait_count("UI JS log DYN DONE", 1):
+            raise RuntimeError("DYN DONE missing")
+        for want in ("DYN checked=1", "DYN disabled=2",
+                     "DYN enabled=4", "DYN hover=0",
+                     "DYN focus=0", "DYN active=0"):
+            if f"UI JS log {want}" not in log_all():
+                raise RuntimeError(f"missing {want}")
+        steps.append("JS dynamic-pseudo counts ok")
+        time.sleep(0.8)
+
+        btn_y, btn_h = elem("btn")
+        wrap_y, wrap_h = elem("wrap")
+        lab_y, lab_h = elem("lab")
+        rlab_y, rlab_h = elem("rlab")
+        plain_y, plain_h = elem("plain")
+        inp_y, _ = field("inp")
+        cb_y, _ = field("cb")
+        dis_y, _ = field("dis")
+        en_y, _ = field("en")
+        btn_cy = btn_y + btn_h // 2
+        plain_cy = plain_y + plain_h // 2
+
+        ppm = shot("parallel-css10-page")
+        px(ppm, 900, btn_cy, (0x22, 0x44, 0x66),
+           "btn resting bg")
+        px(ppm, 900, rlab_y + rlab_h // 2,
+           (0x44, 0x11, 0x44), "radio checked label bg")
+        px(ppm, 900, lab_y + lab_h // 2,
+           (0x1a, 0x22, 0x2c), "checkbox label resting bg")
+        px(ppm, 900, dis_y + 38, (0x55, 0x55, 0x55),
+           "disabled field bg")
+        px(ppm, 900, en_y + 38, (0x22, 0x55, 0x22),
+           "enabled field bg")
+        px(ppm, 200, inp_y + 4, (0x44, 0x55, 0x66),
+           "input resting border")
+        px(ppm, 1000, inp_y + 84, (0x22, 0x33, 0x22),
+           "wrap resting bg")
+
+        # :active while held, :hover after release
+        n = log_all().count("UI WEB dyn press")
+        press(540, btn_cy)
+        if not wait_count("UI WEB dyn press", n + 1, 30):
+            raise RuntimeError("dyn press marker missing")
+        time.sleep(0.6)
+        ppm = shot("parallel-css10-press")
+        px(ppm, 900, btn_cy, (0xcc, 0x22, 0x22),
+           "btn :active bg while held")
+        px(ppm, 900, plain_cy, (0x66, 0x22, 0x66),
+           "plain bg via body:active ancestor chain")
+        n = log_all().count("UI WEB dyn release")
+        release()
+        if not wait_count("UI WEB dyn release", n + 1, 30):
+            raise RuntimeError("dyn release marker missing")
+        time.sleep(0.8)
+        ppm = shot("parallel-css10-hover")
+        px(ppm, 900, btn_cy, (0x22, 0x44, 0x66),
+           "btn bg restored after release")
+        px(ppm, 900, plain_cy, (0x22, 0x2a, 0x33),
+           "plain bg restored after release")
+        yell = count_color(
+            ppm, (36, btn_y, 1044, btn_y + btn_h),
+            (0xff, 0xee, 0x00))
+        if yell < 60:
+            raise RuntimeError(
+                f"hover text pixels {yell} < 60 after "
+                "release (hover must persist)")
+        steps.append(f"hover text persists ({yell} px)")
+        # press elsewhere: hover moves off the button
+        press(540, plain_cy)
+        time.sleep(0.6)
+        release()
+        time.sleep(0.8)
+        ppm = shot("parallel-css10-hoveroff")
+        yell = count_color(
+            ppm, (36, btn_y, 1044, btn_y + btn_h),
+            (0xff, 0xee, 0x00))
+        if yell != 0:
+            raise RuntimeError(
+                f"hover text pixels {yell} != 0 after "
+                "pressing elsewhere")
+        steps.append("hover cleared by press elsewhere")
+
+        # :focus + :focus-within, then blur
+        qmp.tap(540, inp_y + 38)
+        if not wait_count("UI WEB fedit", 1, 30):
+            raise RuntimeError("fedit marker missing")
+        time.sleep(1.0)
+        ppm = shot("parallel-css10-focus")
+        px(ppm, 200, inp_y + 4, (0xff, 0x88, 0x00),
+           "input :focus border")
+        px(ppm, 900, inp_y + 38, (0x33, 0x22, 0x11),
+           "input :focus bg")
+        px(ppm, 1000, inp_y + 84, (0x22, 0x66, 0x22),
+           "wrap :focus-within bg")
+        qmp.tap(540, plain_cy)
+        time.sleep(1.0)
+        ppm = shot("parallel-css10-blur")
+        px(ppm, 200, inp_y + 4, (0x44, 0x55, 0x66),
+           "input border restored after blur")
+        px(ppm, 1000, inp_y + 84, (0x22, 0x33, 0x22),
+           "wrap bg restored after blur")
+
+        # :checked sibling label, on and off
+        qmp.tap(56, cb_y + 30)
+        if not wait_count("UI WEB check", 1, 30):
+            raise RuntimeError("check marker missing")
+        time.sleep(1.0)
+        ppm = shot("parallel-css10-checked")
+        px(ppm, 900, lab_y + lab_h // 2,
+           (0x11, 0x44, 0x22), "label :checked bg")
+        qmp.tap(56, cb_y + 30)
+        time.sleep(1.0)
+        ppm = shot("parallel-css10-unchecked")
+        px(ppm, 900, lab_y + lab_h // 2,
+           (0x1a, 0x22, 0x2c), "label bg after uncheck")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    print("UI DRIVE CSS10 " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+
+
+def main_media():
+    """MEDIA-S1: the <audio> element.
+
+    One boot (net + virtio-snd wav capture), /media.html
+    with three elements: WAV 440 Hz/3.0 s (src attr),
+    MP3 660 Hz/4.0 s (<source> child), OGG stub
+    (refused). Legs:
+    - load: UI MEDIA load markers (fmt/rate/dur/samples)
+      for wav+mp3, result=fail for ogg; JS init reads
+      duration/readyState/paused/volume; loadedmetadata
+      and error events fire.
+    - JS transport: play() promise resolves, play event,
+      currentTime advances ~1.2 s, pause freezes it,
+      seek to 2.6, play to ended (ended event,
+      paused+ended true, timeupdate counted).
+    - MP3 leg: volume=0.5 sticks, play advances
+      currentTime, pause freezes.
+    - native controls: tap the MP3 play button (UI DOM
+      media marker geometry) -> UI MEDIA play; tap the
+      progress track -> UI MEDIA seek; tap button ->
+      pause. Pixel-asserted control bar colours.
+    - capture: the QEMU wav backend file holds both
+      tones (Goertzel 440 and 660 bands) - pipeline
+      proof, not a claim about real speakers.
+    Evidence: logs/parallel-media-serial.log,
+    results/parallel-media-{page,playing}.png,
+    results/parallel-media-capture.wav.
+    """
+    import re as _re
+    tag = "parallel-media"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    wav = os.path.join(RESULTS, f"{tag}-capture.wav")
+    for pth in (proxylog, sitelog, wav):
+        if os.path.exists(pth):
+            os.unlink(pth)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_all():
+        try:
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_count(needle, count, timeout=90):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if log_all().count(needle) >= count:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def px(ppm, x, y, want, what, tol=16):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if any(abs(got[k] - want[k]) > tol for k in range(3)):
+            raise RuntimeError(
+                f"pixel {what} at ({x},{y}): got {got}, "
+                f"want {want}")
+        steps.append(f"pixel {what} = {got}")
+
+    def jsval(pat):
+        ms = _re.findall(r"UI JS log MEDIA " + pat, log_all())
+        if not ms:
+            raise RuntimeError(f"no MEDIA log for {pat}")
+        return ms[-1]
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port), timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        qemu, qmp = start_qemu(
+            log, net=True,
+            audio=f"wav,id=aud0,path={wav}")
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "127.0.0.1:8130/media.html")
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != "Media Page":
+            raise RuntimeError(f"title {m.get('title')!r}")
+        # load legs (serial markers from the decoder)
+        for want in ("fmt=wav rate=16000 ch=2 dur_ms=3000",
+                     "fmt=mp3 rate=44100 ch=1",
+                     "tone.ogg", "result=fail"):
+            if not wait_count(want, 1, 60):
+                raise RuntimeError(f"missing load {want}")
+        steps.append("wav+mp3 decoded, ogg refused")
+        if not wait_count("UI JS log MEDIA DONE", 1, 120):
+            raise RuntimeError("MEDIA DONE missing")
+        init = jsval(r"init wavDur=([\d.]+) mp3Dur=([\d.]+) "
+                     r"ready=(\d+)/(\d+) paused=(\w+) "
+                     r"vol=([\d.]+) badReady=(\d+)")
+        if abs(float(init[0]) - 3.0) > 0.05:
+            raise RuntimeError(f"wav duration {init[0]}")
+        if abs(float(init[1]) - 4.0) > 0.15:
+            raise RuntimeError(f"mp3 duration {init[1]}")
+        if init[2] != "4" or init[3] != "4":
+            raise RuntimeError(f"readyState {init[2]}/{init[3]}")
+        if init[4] != "true" or float(init[5]) != 1.0:
+            raise RuntimeError(f"paused/vol {init[4]}/{init[5]}")
+        if init[6] != "0":
+            raise RuntimeError(f"bad readyState {init[6]}")
+        steps.append(f"init dur wav={init[0]} mp3={init[1]} "
+                     "ready 4/4 paused vol=1")
+        for want in ("MEDIA lm wav dur=3",
+                     "MEDIA bad error ready=0",
+                     "MEDIA ev play paused=false",
+                     "MEDIA wav playing paused=false",
+                     "MEDIA vol set=0.5",
+                     "MEDIA mp3 playing paused=false"):
+            if f"UI JS log {want}" not in log_all():
+                raise RuntimeError(f"missing {want}")
+        if "MEDIA lm mp3 dur=" not in log_all():
+            raise RuntimeError("mp3 loadedmetadata missing")
+        ct1 = float(jsval(r"wav ct1=([\d.]+)"))
+        if not (0.6 < ct1 < 2.2):
+            raise RuntimeError(f"wav ct1 {ct1}")
+        fr = jsval(r"wav frozen ct=([\d.]+) d=([\d.]+)")
+        if abs(float(fr[1])) > 0.06:
+            raise RuntimeError(f"pause not frozen d={fr[1]}")
+        seek = float(jsval(r"wav seek ct=([\d.]+)"))
+        if abs(seek - 2.6) > 0.06:
+            raise RuntimeError(f"seek ct {seek}")
+        end = jsval(r"ev ended ct=([\d.]+) paused=(\w+) "
+                    r"ended=(\w+) tu=(\d+)")
+        if end[1] != "true" or end[2] != "true":
+            raise RuntimeError(f"ended state {end}")
+        if int(end[3]) < 1:
+            raise RuntimeError("no timeupdate events")
+        mct = float(jsval(r"mp3 ct=([\d.]+)"))
+        if not (0.4 < mct < 2.0):
+            raise RuntimeError(f"mp3 ct {mct}")
+        steps.append(f"transport ct1={ct1} frozen d={fr[1]} "
+                     f"seek={seek} ended tu={end[3]} "
+                     f"mp3ct={mct}")
+        # native controls: geometry from the marker
+        ms = _re.findall(r"UI DOM media i=(\d+) node=\d+ "
+                         r"y=(\d+) h=(\d+)", log_all())
+        if len(ms) < 3:
+            raise RuntimeError(f"media markers {ms}")
+        geo = {int(a): (int(b), int(c)) for a, b, c in ms}
+        wav_y, wav_h = geo[0]
+        mp3_y, mp3_h = geo[1]
+        ppm = shot("parallel-media-page")
+        px(ppm, 500, wav_y + 12, (30, 41, 59),
+           "wav control bar bg")
+        px(ppm, 58, wav_y + 30, (37, 99, 235),
+           "wav play button disc")
+        px(ppm, 58, mp3_y + 30, (37, 99, 235),
+           "mp3 play button disc")
+        # tap mp3 play button -> playing
+        n = log_all().count("UI MEDIA play i=1")
+        qmp.tap(80, mp3_y + 48)
+        if not wait_count("UI MEDIA play i=1", n + 1, 30):
+            raise RuntimeError("tap play marker missing")
+        time.sleep(1.0)
+        ppm = shot("parallel-media-playing")
+        # progress fill blue present on the track
+        px(ppm, 200, mp3_y + 48, (59, 130, 246),
+           "mp3 progress fill")
+        # tap track near 75% -> seek
+        n = log_all().count("UI MEDIA seek i=1")
+        qmp.tap(36 + 104 + int((1008 - 454) * 0.75),
+                mp3_y + 48)
+        if not wait_count("UI MEDIA seek i=1", n + 1, 30):
+            raise RuntimeError("tap seek marker missing")
+        seek_ms = int(_re.findall(
+            r"UI MEDIA seek i=1 node=\d+ pos_ms=(\d+)",
+            log_all())[-1])
+        if not (2400 < seek_ms < 3600):
+            raise RuntimeError(f"tap seek pos {seek_ms}")
+        steps.append(f"native tap play+seek pos_ms={seek_ms}")
+        # tap button -> pause
+        n = log_all().count("UI MEDIA pause i=1")
+        qmp.tap(80, mp3_y + 48)
+        if not wait_count("UI MEDIA pause i=1", n + 1, 30):
+            raise RuntimeError("tap pause marker missing")
+        steps.append("native tap pause ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    if rc == 0:
+        # capture proof: both tones reached the backend.
+        # Per-window Goertzel at each tone (the loudest
+        # window overall is the 440 leg, so a single
+        # window cannot testify for 660).
+        try:
+            import math as _math
+            import struct as _struct
+            import wave as _wave
+            w = _wave.open(wav, "rb")
+            nch, rate = w.getnchannels(), w.getframerate()
+            raw = w.readframes(w.getnframes())
+            w.close()
+            vals = _struct.unpack(f"<{len(raw) // 2}h", raw)
+            mono = vals[::nch] if nch > 1 else vals
+            win = max(1, rate // 2)
+
+            def tone_amp(freq):
+                k = 2 * _math.cos(2 * _math.pi * freq / rate)
+                best = 0.0
+                for i in range(0, max(1, len(mono) - win),
+                               win // 2):
+                    s1 = s2 = 0.0
+                    for v in mono[i:i + win]:
+                        s0 = v + k * s1 - s2
+                        s2, s1 = s1, s0
+                    amp = _math.sqrt(
+                        max(0.0, s1 * s1 + s2 * s2 -
+                            k * s1 * s2)) * 2 / win
+                    best = max(best, amp)
+                return best
+
+            sec = len(mono) / rate
+            a440, a660 = tone_amp(440), tone_amp(660)
+            steps.append(f"capture {sec:.1f}s amp440="
+                         f"{a440:.0f} amp660={a660:.0f}")
+            if a440 < 1000:
+                raise RuntimeError("440 tone not in capture")
+            if a660 < 1000:
+                raise RuntimeError("660 tone not in capture")
+        except Exception as e:
+            steps.append(f"FAIL capture {e}")
+            rc = 1
+    # no aarch64 qemu residue (exact comm match)
+    try:
+        out = subprocess.run(
+            ["pgrep", "-x", "qemu-system-aar"],
+            capture_output=True, text=True).stdout.strip()
+        if out:
+            steps.append(f"FAIL qemu residue pids={out}")
+            rc = 1
+    except Exception:
+        pass
+    print("UI DRIVE MEDIA " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
 def main_canvas2():
     """CANVAS-S2: gradients / patterns / clip / pixels.
 
@@ -30093,6 +30665,10 @@ if __name__ == "__main__":
         sys.exit(main_canvas())
     if len(sys.argv) > 1 and sys.argv[1] == "canvas2":
         sys.exit(main_canvas2())
+    if len(sys.argv) > 1 and sys.argv[1] == "css10":
+        sys.exit(main_css10())
+    if len(sys.argv) > 1 and sys.argv[1] == "media":
+        sys.exit(main_media())
     if len(sys.argv) > 1 and sys.argv[1] == "storage":
         sys.exit(main_storage())
     if len(sys.argv) > 1 and sys.argv[1] == "js":

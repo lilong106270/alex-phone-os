@@ -297,9 +297,13 @@ if [ "$BUILD_UI" = "1" ]; then
   done
   $CC $JSCFLAGS -Ijs/inc -Ijs -c js_shim.c -o js_shim.o
   $CC $JSCFLAGS -Ijs/inc -Ijs -c jsrun.c -o jsrun.o
+  # MEDIA-S1: the float WAV/MP3 decoder joins the JS
+  # group (same no-general-regs flags + musl libm);
+  # ui.c stays integer-only and calls it via mediadec.h
+  $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c mediadec.c -o mediadec.o
   $CC $CFLAGS $EXTRA_CFLAGS -c js_tramp.S -o js_tramp.o
   LIBGCC=$(aarch64-linux-gnu-gcc -print-libgcc-file-name)
-  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o js_tramp.o $LIBGCC"
+  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o js_tramp.o $LIBGCC"
 fi
 $LD -T $LDSCRIPT $OBJS -o $OUTELF
 $OBJCOPY -O binary $OUTELF $OUTIMG

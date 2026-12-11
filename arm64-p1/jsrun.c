@@ -326,7 +326,8 @@ static unsigned char g_cs_filled[JS_DOM_MAXNODES];
 
 struct js_listener {
     int node;
-    int type; /* 0 = click, 1 = change (FORMS-S2) */
+    int type; /* 0 = click, 1 = change (FORMS-S2),
+                 2..7 = media events (MEDIA-S1) */
     JSValue fn;
 };
 static struct js_listener g_listeners[JS_MAX_LISTENERS];
@@ -1584,12 +1585,25 @@ static JSValue js_el_addlistener(JSContext *ctx,
         !JS_IsFunction(ctx, argv[1]))
         return JS_UNDEFINED;
     ty = JS_ToCString(ctx, argv[0]);
-    if (ty && (strcmp(ty, "click") == 0 ||
-               strcmp(ty, "change") == 0) &&
-        g_nlisteners < JS_MAX_LISTENERS) {
+    if (ty && g_nlisteners < JS_MAX_LISTENERS) {
+        /* MEDIA-S1: the media event names join click /
+           change; anything else stays unregistered
+           (the stated subset) */
+        static const char *names[] = {
+            "click", "change", "loadedmetadata",
+            "play", "pause", "ended", "timeupdate",
+            "error"
+        };
+        int t = -1, k;
+        for (k = 0; k < 8; k++)
+            if (strcmp(ty, names[k]) == 0)
+                t = k;
+        if (t < 0) {
+            JS_FreeCString(ctx, ty);
+            return JS_UNDEFINED;
+        }
         g_listeners[g_nlisteners].node = node;
-        g_listeners[g_nlisteners].type =
-            strcmp(ty, "change") == 0 ? 1 : 0;
+        g_listeners[g_nlisteners].type = t;
         g_listeners[g_nlisteners].fn =
             JS_DupValue(ctx, argv[1]);
         g_nlisteners++;
@@ -1692,6 +1706,22 @@ extern void *calloc(size_t, size_t);
 extern void *realloc(void *, size_t);
 extern void free(void *);
 extern int atoi(const char *);
+/* MEDIA-S1 host API (ui.c); integers only across */
+extern int dom_media_state(int node, int *dur_ms,
+                           int *pos_ms, int *paused,
+                           int *ended, int *ready,
+                           int *vol_milli, int *muted,
+                           int *loop, int *controls);
+extern int dom_media_play(int node);
+extern void dom_media_pause(int node);
+extern void dom_media_seek_ms(int node, int ms);
+extern void dom_media_set_volume(int node,
+                                 int vol_milli);
+extern void dom_media_set_muted(int node, int on);
+extern void dom_media_set_loop(int node, int on);
+extern void dom_media_set_controls(int node, int on);
+extern void dom_media_load(int node,
+                           const char *src_raw);
 extern int dom_canvas_ensure(int node);
 extern int dom_canvas_size(int node, int *w, int *h);
 extern int dom_canvas_resize(int node, int w, int h);
@@ -4231,6 +4261,303 @@ static JSValue js_el_to_blob(JSContext *ctx, JSValueConst t,
     return JS_UNDEFINED;
 }
 
+
+/* ----- MEDIA-S1: the <audio> element side -----
+   Tag-gated on the shared PhoneElement prototype (the
+   canvas pattern; other tags report undefined).
+   Stated scope: play() returns a Promise that resolves
+   when playback actually starts and rejects when the
+   source is not ready / no device / alarm holds the
+   output; currentTime and duration are seconds
+   (duration NaN until metadata, the HTML rule);
+   volume is 0..1 (out-of-range assignment throws
+   IndexSizeError, the HTML rule); readyState is 0
+   before load and 4 once decoded (whole-source fetch,
+   so no intermediate states); src reflects the
+   attribute and setting it (or load()) refetches. */
+static int js_el_is_audio(JSContext *ctx, JSValueConst t,
+                          int *node)
+{
+    char tag[24];
+    *node = js_el_node(ctx, t);
+    if (*node < 0)
+        return 0;
+    dom_tag_name(*node, tag, (int)sizeof tag);
+    return strcmp(tag, "audio") == 0;
+}
+struct js_media_st {
+    int dur_ms, pos_ms, paused, ended, ready;
+    int vol_milli, muted, loop, controls;
+};
+static int js_media_state_of(JSContext *ctx,
+                             JSValueConst t, int *node,
+                             struct js_media_st *st)
+{
+    if (!js_el_is_audio(ctx, t, node))
+        return 0;
+    if (dom_media_state(*node, &st->dur_ms, &st->pos_ms,
+                        &st->paused, &st->ended,
+                        &st->ready, &st->vol_milli,
+                        &st->muted, &st->loop,
+                        &st->controls) != 0) {
+        /* parsed but past the registry cap / never
+           registered: the empty-media defaults */
+        st->dur_ms = -1;
+        st->pos_ms = 0;
+        st->paused = 1;
+        st->ended = 0;
+        st->ready = 0;
+        st->vol_milli = 1000;
+        st->muted = st->loop = st->controls = 0;
+    }
+    return 1;
+}
+static JSValue js_el_media_play(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv)
+{
+    int node, rc;
+    JSValue fns[2], prom, r;
+    (void)argc;
+    (void)argv;
+    if (!js_el_is_audio(ctx, t, &node))
+        return JS_UNDEFINED;
+    prom = JS_NewPromiseCapability(ctx, fns);
+    if (JS_IsException(prom))
+        return prom;
+    rc = dom_media_play(node);
+    if (rc == 0) {
+        r = JS_Call(ctx, fns[0], JS_UNDEFINED, 0, 0);
+    } else {
+        JSValue e = JS_NewError(ctx);
+        JS_SetPropertyStr(
+            ctx, e, "name",
+            JS_NewString(ctx, rc == -2 ? "NotSupportedError"
+                                       : "NotAllowedError"));
+        JS_SetPropertyStr(
+            ctx, e, "message",
+            JS_NewString(ctx,
+                         rc == -2 ? "no audio device"
+                         : rc == -3
+                             ? "output held by alarm"
+                             : "source not ready"));
+        r = JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
+        JS_FreeValue(ctx, e);
+    }
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, fns[0]);
+    JS_FreeValue(ctx, fns[1]);
+    return prom;
+}
+static JSValue js_el_media_pause(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv)
+{
+    int node;
+    (void)argc;
+    (void)argv;
+    if (js_el_is_audio(ctx, t, &node))
+        dom_media_pause(node);
+    return JS_UNDEFINED;
+}
+static JSValue js_el_media_load(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv)
+{
+    int node;
+    (void)argc;
+    (void)argv;
+    if (js_el_is_audio(ctx, t, &node))
+        dom_media_load(node, 0);
+    return JS_UNDEFINED;
+}
+static JSValue js_el_media_paused_get(JSContext *ctx,
+                                      JSValueConst t)
+{
+    int node;
+    struct js_media_st st;
+    if (!js_media_state_of(ctx, t, &node, &st))
+        return JS_UNDEFINED;
+    return JS_NewBool(ctx, st.paused);
+}
+static JSValue js_el_media_ended_get(JSContext *ctx,
+                                     JSValueConst t)
+{
+    int node;
+    struct js_media_st st;
+    if (!js_media_state_of(ctx, t, &node, &st))
+        return JS_UNDEFINED;
+    return JS_NewBool(ctx, st.ended);
+}
+static JSValue js_el_media_ready_get(JSContext *ctx,
+                                     JSValueConst t)
+{
+    int node;
+    struct js_media_st st;
+    if (!js_media_state_of(ctx, t, &node, &st))
+        return JS_UNDEFINED;
+    return JS_NewInt32(ctx, st.ready);
+}
+static JSValue js_el_media_dur_get(JSContext *ctx,
+                                   JSValueConst t)
+{
+    int node;
+    struct js_media_st st;
+    if (!js_media_state_of(ctx, t, &node, &st))
+        return JS_UNDEFINED;
+    if (st.dur_ms < 0)
+        return JS_NewFloat64(ctx, 0.0 / 0.0);
+    return JS_NewFloat64(ctx, st.dur_ms / 1000.0);
+}
+static JSValue js_el_media_ct_get(JSContext *ctx,
+                                  JSValueConst t)
+{
+    int node;
+    struct js_media_st st;
+    if (!js_media_state_of(ctx, t, &node, &st))
+        return JS_UNDEFINED;
+    return JS_NewFloat64(ctx, st.pos_ms / 1000.0);
+}
+static JSValue js_el_media_ct_set(JSContext *ctx,
+                                  JSValueConst t,
+                                  JSValueConst a)
+{
+    int node;
+    double v;
+    if (js_el_is_audio(ctx, t, &node) &&
+        JS_ToFloat64(ctx, &v, a) >= 0 && v == v) {
+        int ms = (int)(v * 1000.0);
+        if (v < 0)
+            ms = 0;
+        if (v > 3600.0)
+            ms = 3600000;
+        dom_media_seek_ms(node, ms);
+    }
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_el_media_vol_get(JSContext *ctx,
+                                   JSValueConst t)
+{
+    int node;
+    struct js_media_st st;
+    if (!js_media_state_of(ctx, t, &node, &st))
+        return JS_UNDEFINED;
+    return JS_NewFloat64(ctx, st.vol_milli / 1000.0);
+}
+static JSValue js_el_media_vol_set(JSContext *ctx,
+                                   JSValueConst t,
+                                   JSValueConst a)
+{
+    int node;
+    double v;
+    if (!js_el_is_audio(ctx, t, &node))
+        return JS_DupValue(ctx, a);
+    if (JS_ToFloat64(ctx, &v, a) < 0)
+        return JS_EXCEPTION;
+    if (!(v >= 0.0 && v <= 1.0)) {
+        JSValue e = JS_NewError(ctx);
+        JS_SetPropertyStr(ctx, e, "name",
+                          JS_NewString(ctx,
+                                       "IndexSizeError"));
+        return JS_Throw(ctx, e);
+    }
+    dom_media_set_volume(node, (int)(v * 1000.0 + 0.5));
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_el_media_bool_get(JSContext *ctx,
+                                    JSValueConst t,
+                                    int which)
+{
+    int node;
+    struct js_media_st st;
+    if (!js_media_state_of(ctx, t, &node, &st))
+        return JS_UNDEFINED;
+    return JS_NewBool(ctx, which == 0 ? st.muted
+                           : which == 1 ? st.loop
+                                        : st.controls);
+}
+static JSValue js_el_media_muted_get(JSContext *ctx,
+                                     JSValueConst t)
+{
+    return js_el_media_bool_get(ctx, t, 0);
+}
+static JSValue js_el_media_loop_get(JSContext *ctx,
+                                    JSValueConst t)
+{
+    return js_el_media_bool_get(ctx, t, 1);
+}
+static JSValue js_el_media_controls_get(JSContext *ctx,
+                                        JSValueConst t)
+{
+    return js_el_media_bool_get(ctx, t, 2);
+}
+static JSValue js_el_media_bool_set(JSContext *ctx,
+                                    JSValueConst t,
+                                    JSValueConst a,
+                                    int which)
+{
+    int node, on = JS_ToBool(ctx, a);
+    if (js_el_is_audio(ctx, t, &node)) {
+        if (which == 0)
+            dom_media_set_muted(node, on);
+        else if (which == 1)
+            dom_media_set_loop(node, on);
+        else
+            dom_media_set_controls(node, on);
+        dom_set_attr(node,
+                     which == 0 ? "muted"
+                     : which == 1 ? "loop"
+                                  : "controls",
+                     on ? "" : 0);
+    }
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_el_media_muted_set(JSContext *ctx,
+                                     JSValueConst t,
+                                     JSValueConst a)
+{
+    return js_el_media_bool_set(ctx, t, a, 0);
+}
+static JSValue js_el_media_loop_set(JSContext *ctx,
+                                    JSValueConst t,
+                                    JSValueConst a)
+{
+    return js_el_media_bool_set(ctx, t, a, 1);
+}
+static JSValue js_el_media_controls_set(JSContext *ctx,
+                                        JSValueConst t,
+                                        JSValueConst a)
+{
+    return js_el_media_bool_set(ctx, t, a, 2);
+}
+static JSValue js_el_media_src_get(JSContext *ctx,
+                                   JSValueConst t)
+{
+    int node;
+    char buf[512];
+    if (!js_el_is_audio(ctx, t, &node))
+        return JS_UNDEFINED;
+    if (dom_get_attr(node, "src", buf, (int)sizeof buf) < 0)
+        buf[0] = 0;
+    return JS_NewString(ctx, buf);
+}
+static JSValue js_el_media_src_set(JSContext *ctx,
+                                   JSValueConst t,
+                                   JSValueConst a)
+{
+    int node;
+    const char *v;
+    if (!js_el_is_audio(ctx, t, &node))
+        return JS_DupValue(ctx, a);
+    v = JS_ToCString(ctx, a);
+    if (v) {
+        dom_set_attr(node, "src", v);
+        dom_media_load(node, v);
+        JS_FreeCString(ctx, v);
+    }
+    return JS_DupValue(ctx, a);
+}
+
 static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("tagName", js_el_tagname, js_noop_set),
     JS_CGETSET_DEF("id", js_el_id_get, js_el_id_set),
@@ -4278,6 +4605,32 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     /* CANVAS-S2 (canvas elements only) */
     JS_CFUNC_DEF("toDataURL", 0, js_el_to_data_url),
     JS_CFUNC_DEF("toBlob", 1, js_el_to_blob),
+    /* MEDIA-S1 (audio elements; other tags report
+       undefined, stated) */
+    JS_CFUNC_DEF("play", 0, js_el_media_play),
+    JS_CFUNC_DEF("pause", 0, js_el_media_pause),
+    JS_CFUNC_DEF("load", 0, js_el_media_load),
+    JS_CGETSET_DEF("paused", js_el_media_paused_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("ended", js_el_media_ended_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("readyState", js_el_media_ready_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("duration", js_el_media_dur_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("currentTime", js_el_media_ct_get,
+                   js_el_media_ct_set),
+    JS_CGETSET_DEF("volume", js_el_media_vol_get,
+                   js_el_media_vol_set),
+    JS_CGETSET_DEF("muted", js_el_media_muted_get,
+                   js_el_media_muted_set),
+    JS_CGETSET_DEF("loop", js_el_media_loop_get,
+                   js_el_media_loop_set),
+    JS_CGETSET_DEF("controls",
+                   js_el_media_controls_get,
+                   js_el_media_controls_set),
+    JS_CGETSET_DEF("src", js_el_media_src_get,
+                   js_el_media_src_set),
 };
 static const JSCFunctionListEntry js_cl_proto_funcs[] = {
     JS_CFUNC_DEF("add", 1, js_cl_add),
@@ -4629,19 +4982,33 @@ static JSValue js_doc_root_get(JSContext *ctx,
  * their registered type. */
 struct js_click_job {
     int node;
-    int type; /* 0 = click, 1 = change */
+    int type; /* 0 = click, 1 = change, 2..7 media */
 };
 static void js_click_body(void *arg)
 {
     struct js_click_job *j = (struct js_click_job *)arg;
-    const char *tname = j->type == 1 ? "change" : "click";
+    static const char *tnames[] = {
+        "click", "change", "loadedmetadata", "play",
+        "pause", "ended", "timeupdate", "error"
+    };
+    const char *tname =
+        (j->type >= 0 && j->type < 8) ? tnames[j->type]
+                                      : "click";
     int chain[64], nc = 0, n, i, k;
     /* the bubble chain is collected first: a handler may
        mutate the tree while it runs */
     n = j->node;
-    while (n > 0 && nc < 64) {
-        chain[nc++] = n;
-        n = dom_parent(n);
+    if (j->type >= 2) {
+        /* MEDIA-S1: media events do not bubble (the
+           HTML rule for loadedmetadata/play/pause/
+           ended/timeupdate) */
+        if (n > 0)
+            chain[nc++] = n;
+    } else {
+        while (n > 0 && nc < 64) {
+            chain[nc++] = n;
+            n = dom_parent(n);
+        }
     }
     for (i = 0; i < nc; i++) {
         JSValue ev = JS_NewObject(g_ctx);
@@ -4681,8 +5048,17 @@ static void js_dom_event(int node, int type)
     if (!g_ctx || node <= 0)
         return;
     dom_tag_name(node, tag, (int)sizeof tag);
-    snprintf(mbuf, sizeof mbuf, "dom%s node=%d tag=%s",
-             type == 1 ? "change" : "click", node, tag);
+    {
+        static const char *tnames[] = {
+            "click", "change", "loadedmetadata",
+            "play", "pause", "ended", "timeupdate",
+            "error"
+        };
+        snprintf(mbuf, sizeof mbuf, "dom%s node=%d tag=%s",
+                 (type >= 0 && type < 8) ? tnames[type]
+                                         : "click",
+                 node, tag);
+    }
     js_host_marker(mbuf);
     job.node = node;
     job.type = type;
@@ -4698,6 +5074,22 @@ void js_dom_click(int node)
 void js_dom_change(int node)
 {
     js_dom_event(node, 1);
+}
+
+/* MEDIA-S1: ui.c dispatches queued media events by
+   name from its main-loop poll */
+void js_dom_media_event(int node, const char *type)
+{
+    static const char *names[] = {
+        "loadedmetadata", "play", "pause", "ended",
+        "timeupdate", "error"
+    };
+    int k;
+    for (k = 0; k < 6; k++)
+        if (strcmp(type, names[k]) == 0) {
+            js_dom_event(node, k + 2);
+            return;
+        }
 }
 
 /* ---------- FETCH-S1: Headers / FormData / signal --
