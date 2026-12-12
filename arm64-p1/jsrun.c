@@ -13842,6 +13842,175 @@ void js_end_page(void)
     g_timer_seq = 1;
 }
 
+
+/* ---------- TAB-S2: live-page slots ----------
+   A background tab's script state stays alive: its
+   JSRuntime/JSContext plus every per-page table in
+   this file (timers, listeners, element/style/class/
+   dataset/computed/canvas wrapper caches, canvas 2d
+   states, fetch/XHR records, WebSocket records) are
+   copied into a slot blob and the live globals are
+   detached (zeroed - ownership moved to the slot, so
+   a foreground js_end_page can never free a kept
+   page). Restore copies back and shifts timer dues
+   and XHR send stamps by the time spent in the slot:
+   background timers are PAUSED, not throttled - a
+   kept page's clock freezes and resumes without a
+   catch-up burst (the stated TAB-S2 rule). The id
+   sequences (timer/net/ws/clip) stay global and
+   monotonic across pages, so engine ids never repeat
+   while a kept page holds paused requests. Class ids
+   are likewise global (JS_NewClassID is a no-op once
+   assigned; each runtime registers the same ids).
+   Discard runs the ordinary js_end_page teardown on
+   the slot's context (which also frees that page's
+   engine jobs through the host resets - ui.c points
+   its live-page id at the discarded page first), then
+   puts the foreground page back. */
+#define JS_LIVE_SLOTS 2
+#define JS_LIVE_BLOB (384 * 1024)
+struct js_live_ent {
+    void *ptr;
+    int size;
+};
+#define JS_LIVE_ENT(name) { &(name), (int)sizeof(name) }
+static struct js_live_ent js_live_ents[] = {
+    JS_LIVE_ENT(g_rt),
+    JS_LIVE_ENT(g_ctx),
+    JS_LIVE_ENT(g_js_url),
+    JS_LIVE_ENT(g_js_title),
+    JS_LIVE_ENT(g_js_nav),
+    JS_LIVE_ENT(g_js_nav_set),
+    JS_LIVE_ENT(g_timers),
+    JS_LIVE_ENT(g_nlisteners),
+    JS_LIVE_ENT(g_listeners),
+    JS_LIVE_ENT(g_el_cache),
+    JS_LIVE_ENT(g_el_filled),
+    JS_LIVE_ENT(g_st_cache),
+    JS_LIVE_ENT(g_st_filled),
+    JS_LIVE_ENT(g_cl_cache),
+    JS_LIVE_ENT(g_cl_filled),
+    JS_LIVE_ENT(g_ds_cache),
+    JS_LIVE_ENT(g_ds_filled),
+    JS_LIVE_ENT(g_cs_cache),
+    JS_LIVE_ENT(g_cs_filled),
+    JS_LIVE_ENT(g_cx_cache),
+    JS_LIVE_ENT(g_cx_filled),
+    JS_LIVE_ENT(g_cx_state),
+    JS_LIVE_ENT(g_net_reqs),
+    JS_LIVE_ENT(g_ws_conns),
+};
+#define JS_LIVE_NENT \
+    (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
+struct js_live_slot {
+    int used;
+    u64 saved_ms;
+    unsigned char blob[JS_LIVE_BLOB];
+};
+static struct js_live_slot js_live_slots[JS_LIVE_SLOTS];
+static unsigned char js_live_tmp[JS_LIVE_BLOB];
+
+static int js_live_total(void)
+{
+    int i, off = 0;
+    for (i = 0; i < JS_LIVE_NENT; i++) {
+        off = (off + 7) & ~7;
+        off += js_live_ents[i].size;
+    }
+    return off;
+}
+static void js_live_copy(unsigned char *blob, int to_blob)
+{
+    int i, off = 0;
+    for (i = 0; i < JS_LIVE_NENT; i++) {
+        off = (off + 7) & ~7;
+        if (to_blob)
+            memcpy(blob + off, js_live_ents[i].ptr,
+                   (size_t)js_live_ents[i].size);
+        else
+            memcpy(js_live_ents[i].ptr, blob + off,
+                   (size_t)js_live_ents[i].size);
+        off += js_live_ents[i].size;
+    }
+}
+static void js_live_detach(void)
+{
+    int i;
+    for (i = 0; i < JS_LIVE_NENT; i++)
+        memset(js_live_ents[i].ptr, 0,
+               (size_t)js_live_ents[i].size);
+    g_js_deadline = 0;
+    g_js_interrupted = 0;
+}
+/* move the live page into slot (must be free); the
+   live globals are left detached (no context) */
+void js_live_save(int slot)
+{
+    struct js_live_slot *S;
+    if (slot < 0 || slot >= JS_LIVE_SLOTS)
+        return;
+    S = &js_live_slots[slot];
+    if (js_live_total() > JS_LIVE_BLOB) {
+        js_host_marker("live blob too small");
+        return;
+    }
+    js_live_copy(S->blob, 1);
+    S->used = 1;
+    S->saved_ms = js_host_millis();
+    js_live_detach();
+}
+/* bring slot's page back to live; timers and XHR
+   stamps shift by the slot stay (paused clock) */
+void js_live_restore(int slot)
+{
+    struct js_live_slot *S;
+    u64 elapsed;
+    int i;
+    if (slot < 0 || slot >= JS_LIVE_SLOTS)
+        return;
+    S = &js_live_slots[slot];
+    if (!S->used)
+        return;
+    js_live_copy(S->blob, 0);
+    S->used = 0;
+    elapsed = js_host_millis() - S->saved_ms;
+    if (elapsed) {
+        for (i = 0; i < JS_MAX_TIMERS; i++)
+            if (g_timers[i].active)
+                g_timers[i].due += elapsed;
+        for (i = 0; i < JS_NET_MAXREQ; i++)
+            if (g_net_reqs[i].used && g_net_reqs[i].xhr_t0)
+                g_net_reqs[i].xhr_t0 += elapsed;
+    }
+    g_js_deadline = 0;
+    g_js_interrupted = 0;
+}
+int js_live_used(int slot)
+{
+    if (slot < 0 || slot >= JS_LIVE_SLOTS)
+        return 0;
+    return js_live_slots[slot].used;
+}
+/* free slot's page for good (LRU discard / tab close):
+   run the ordinary teardown on its context, then put
+   the foreground page back untouched */
+void js_live_discard(int slot)
+{
+    struct js_live_slot *S;
+    if (slot < 0 || slot >= JS_LIVE_SLOTS)
+        return;
+    S = &js_live_slots[slot];
+    if (!S->used)
+        return;
+    js_live_copy(js_live_tmp, 1); /* foreground aside */
+    js_live_copy(S->blob, 0);     /* victim live */
+    S->used = 0;
+    js_end_page();                /* frees victim */
+    js_live_copy(js_live_tmp, 0); /* foreground back */
+    g_js_deadline = 0;
+    g_js_interrupted = 0;
+}
+
 void js_begin_page(const char *url, const char *title)
 {
     char mbuf[JS_URL_MAX + 16];

@@ -2711,6 +2711,92 @@ console.log("tabmark typeof " + (typeof tabmark));
 </body></html>
 """
 
+# TAB-S2: kept live pages. keep1 carries every state
+# kind the step must preserve - a JS counter on an
+# interval (logs each tick with the input's current
+# value), a form field the driver types into, a
+# painted canvas, and a slow fetch (veryslow.json,
+# 6 s) that must pause in the background and deliver
+# on return. keep2 proves script isolation and runs
+# its own counter. keep3/keep4 fill the live slots
+# for the LRU discard leg. keepaudio autoplays the
+# 3 s tone: background audio keeps playing while its
+# timers pause, so currentTime jumps on return.
+KEEP1 = """<!DOCTYPE html>
+<html><head><title>Keep One Page</title></head><body>
+<h1>Keep One</h1>
+<canvas id="cv" width="240" height="120"></canvas>
+<form><input id="inp" name="inp" type="text"></form>
+<p>keep one body</p>
+<script>
+keepmark = "one";
+var n = 0;
+var cx = document.getElementById("cv").getContext("2d");
+cx.fillStyle = "#ff0000";
+cx.fillRect(0, 0, 240, 120);
+console.log("keep1 load");
+setInterval(function() {
+  n++;
+  console.log("keep1 tick " + n + " val=" +
+    document.getElementById("inp").value);
+}, 500);
+fetch("veryslow.json").then(function(r) {
+  return r.json();
+}).then(function(d) {
+  console.log("keep1 slow arrived");
+});
+</script>
+</body></html>
+"""
+
+KEEP2 = """<!DOCTYPE html>
+<html><head><title>Keep Two Page</title></head><body>
+<h1>Keep Two</h1>
+<p>keep two body</p>
+<script>
+var m = 0;
+console.log("keep2 load mark=" + (typeof keepmark));
+setInterval(function() {
+  m++;
+  console.log("keep2 tick " + m);
+}, 500);
+</script>
+</body></html>
+"""
+
+KEEP3 = """<!DOCTYPE html>
+<html><head><title>Keep Three Page</title></head><body>
+<h1>Keep Three</h1>
+<script>console.log("keep3 load");</script>
+</body></html>
+"""
+
+KEEP4 = """<!DOCTYPE html>
+<html><head><title>Keep Four Page</title></head><body>
+<h1>Keep Four</h1>
+<script>console.log("keep4 load");</script>
+</body></html>
+"""
+
+KEEPAUDIO = """<!DOCTYPE html>
+<html><head><title>Keep Audio Page</title></head><body>
+<h1>Keep Audio</h1>
+<audio id="au" src="tone.wav" controls autoplay></audio>
+<script>
+var au = document.getElementById("au");
+console.log("keepaudio load");
+au.addEventListener("ended", function() {
+  console.log("keepaudio ended ct=" + au.currentTime);
+});
+setInterval(function() {
+  console.log("keepaudio t=" +
+    Math.round(au.currentTime * 100) / 100 +
+    " paused=" + au.paused);
+}, 500);
+</script>
+</body></html>
+"""
+
 CANVAS = """<!DOCTYPE html>
 <html>
 <head>
@@ -5076,6 +5162,11 @@ ROUTES = {
     "/jsfetch.html": (200, JSFETCH),
     "/jsfetch2.html": (200, JSFETCH2),
     "/jsxhr.html": (200, JSXHR),
+    "/keep1.html": (200, KEEP1),
+    "/keep2.html": (200, KEEP2),
+    "/keep3.html": (200, KEEP3),
+    "/keep4.html": (200, KEEP4),
+    "/keepaudio.html": (200, KEEPAUDIO),
     "/tab1.html": (200, TAB1),
     "/tab2.html": (200, TAB2),
     "/tab3.html": (200, TAB3),

@@ -24815,34 +24815,32 @@ def main_storage():
         steps.append("second tab opened")
         phase("127.0.0.1:8130/storage.html?p=4", "4", 3)
 
-        # switch back: tab 1 reloads p=3, session kept
+        # switch back: TAB-S2 keep-restores tab 0's
+        # p=3 live page (no rerun); re-navigating p=3
+        # then re-asserts the per-tab session
         off = _log_size(log1)
         qmp.tap(*chip_tap(2, 0))
         if not wait_marker(off, "UI TAB switch to=0"):
             raise RuntimeError("switch back: no marker")
-        if not wait_marker(off, "UI JS log ST3 DONE"):
-            raise RuntimeError("switch back: p=3 not "
-                               "reloaded")
-        chunk = log_from(off, log1)
-        if "ST3 sesskept=ok" not in chunk or \
-                "=FAIL" in chunk:
-            raise RuntimeError("switch back: session not "
-                               "kept per tab")
-        steps.append("switch back: p=3 reloaded, skey "
-                     "kept, tkey absent")
+        if not wait_marker(off, "UI TAB keep idx=0 "):
+            raise RuntimeError("switch back: p=3 page "
+                               "not kept")
+        phase("127.0.0.1:8130/storage.html?p=3", "3", 2)
+        steps.append("switch back: p=3 kept live, "
+                     "session kept per tab on re-nav")
 
         # close tab 1: the close zone lives on the
         # current chip only (TAB-S1), so switch to it
-        # first (its p=4 reload re-runs; only DONE is
-        # awaited), then close it current - its session
+        # first (TAB-S2 keep-restores p=4), then close
+        # it current - its session
         # entries must drop and tab 0 takes over
         off = _log_size(log1)
         qmp.tap(*chip_tap(2, 1))
         if not wait_marker(off, "UI TAB switch to=1"):
             raise RuntimeError("switch to tab1: no marker")
-        if not wait_marker(off, "UI JS log ST4 DONE"):
-            raise RuntimeError("switch to tab1: p=4 not "
-                               "reloaded")
+        if not wait_marker(off, "UI TAB keep idx=1 "):
+            raise RuntimeError("switch to tab1: p=4 page "
+                               "not kept")
         off = _log_size(log1)
         qmp.tap(*chip_close(2, 1))
         if not wait_marker(off, "UI TAB close idx=1"):
@@ -24852,13 +24850,10 @@ def main_storage():
             raise RuntimeError("close tab: no sessdrop")
         if not wait_marker(off, "UI TAB n=1 cur=0"):
             raise RuntimeError("close tab: no n=1 marker")
-        if not wait_marker(off, "UI JS log ST3 DONE"):
-            raise RuntimeError("close tab: tab0 p=3 not "
-                               "reloaded")
-        chunk = log_from(off, log1)
-        if "ST3 sesskept=ok" not in chunk:
-            raise RuntimeError("close tab: tab0 session "
-                               "lost")
+        if not wait_marker(off, "UI TAB keep idx=0 "):
+            raise RuntimeError("close tab: tab0 page "
+                               "not kept")
+        phase("127.0.0.1:8130/storage.html?p=3", "3", 2)
         steps.append("closing tab 1 dropped its session "
                      "entries; tab 0 session intact")
         stop_qemu(qemu, qmp)
@@ -29738,17 +29733,30 @@ def main_tabs():
                                f"{want_title!r}")
         return m
 
-    def switch(i, n, want_title):
+    def switch(i, n, want_title, keep=True):
+        # TAB-S2: a kept tab returns from its live
+        # page - keep marker, no reload markers. A
+        # discarded tab (LRU, two background slots)
+        # reloads instead: keep=False there.
         off = _log_size(log)
         qmp.tap(*chip_tap(n, i))
         if not wait_marker(off, f"UI TAB switch to={i}"):
             raise RuntimeError(f"switch to tab {i}: no "
                                "switch marker")
-        m = _wait_web_load(log, off, 120)
-        if m.get("title") != want_title:
-            raise RuntimeError(f"switch to tab {i}: title "
-                               f"{m.get('title')!r} != "
-                               f"{want_title!r}")
+        if keep:
+            if not wait_marker(off,
+                               f"UI TAB keep idx={i} "):
+                raise RuntimeError(f"switch to tab {i}: "
+                                   "page not kept")
+            if "UI WEB open" in log_from(off):
+                raise RuntimeError(f"switch to tab {i}: "
+                                   "reloaded despite keep")
+        else:
+            m = _wait_web_load(log, off, 120)
+            if m.get("title") != want_title:
+                raise RuntimeError(
+                    f"switch to tab {i}: title "
+                    f"{m.get('title')!r} != {want_title!r}")
 
     def cur_scroll():
         import re as _re
@@ -29853,9 +29861,10 @@ def main_tabs():
         qmp.screendump(os.path.join(
             RESULTS, "parallel-tabs-strip.png"))
 
-        # ---- back to A: reload + scroll restored ----
+        # ---- back to A: kept page + scroll restored ----
         switch(0, 3, TT1)
-        steps.append("switch to A reloaded tab1")
+        steps.append("switch to A kept tab1 live "
+                     "(TAB-S2, no reload)")
         drag(60)
         s2 = cur_scroll()
         if abs(s2 - (s1 + 60)) > 8 or s2 < 200:
@@ -29897,18 +29906,19 @@ def main_tabs():
                      "survived the tab round trip)")
 
         # ---- close the middle tab while current ----
-        switch(1, 3, TT3)  # B reloads its tab3
+        # B was the LRU discard when C was kept (two
+        # background slots, target never victim), so
+        # B reloads its tab3 here
+        switch(1, 3, TT3, keep=False)
         off = _log_size(log)
         qmp.tap(*chip_close(3, 1))
         if not wait_marker(off, "UI TAB close idx=1"):
             raise RuntimeError("close B: no close marker")
         if not wait_marker(off, "UI TAB n=2 cur=1"):
             raise RuntimeError("close B: no n=2 marker")
-        m = _wait_web_load(log, off, 120)
-        if m.get("title") != TT2:
-            raise RuntimeError("close B handed over to "
-                               f"{m.get('title')!r}, "
-                               "want C (tab2)")
+        if not wait_marker(off, "UI TAB keep idx=1 "):
+            raise RuntimeError("close B: C not kept-"
+                               "restored")
         steps.append("closing current middle tab B handed "
                      "over to its right neighbour C")
 
@@ -29919,11 +29929,9 @@ def main_tabs():
             raise RuntimeError("close C: no close marker")
         if not wait_marker(off, "UI TAB n=1 cur=0"):
             raise RuntimeError("close C: no n=1 marker")
-        m = _wait_web_load(log, off, 120)
-        if m.get("title") != TT2:
-            raise RuntimeError("close C handed over to "
-                               f"{m.get('title')!r}, "
-                               "want A (on tab2)")
+        if not wait_marker(off, "UI TAB keep idx=0 "):
+            raise RuntimeError("close C: A not kept-"
+                               "restored")
         steps.append("closing C handed back to A")
 
         # ---- close the only tab: resets to a start tab ----
@@ -29975,6 +29983,422 @@ def main_tabs():
                 pass
     print("UI DRIVE TABS " + ("PASS" if rc == 0 else
                               "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+def main_tabs2():
+    """TAB-S2: kept live pages. One boot, no disk:
+    - tab A loads keep1 (JS counter interval logging
+      the input's value, a painted canvas, a 6 s slow
+      fetch); the driver types "hello" into the field;
+    - tab B loads keep2 (script isolation: keepmark
+      undefined); while away, A's counter is frozen
+      (timers pause) and its slow fetch does not
+      deliver even after the server has answered
+      (engine pause);
+    - switching back to A keep-restores it: zero new
+      requests for keep1.html in the site log, the
+      counter resumes at n+1 with val=hello, the slow
+      fetch then delivers, the canvas red survives;
+    - tabs C/D (keep3/keep4) fill the two background
+      slots; saving C discards LRU tab A (discard +
+      livefree markers); B still keep-restores, A
+      reloads on return (site count 2, counter reset)
+      and that save discards C;
+    - closing tab D frees its page (neighbour
+      reloads);
+    - an autoplay audio tab keeps playing in the
+      background while its timers pause: currentTime
+      has advanced on return, tone.wav fetched once;
+    - closing the foreground audio tab hands over to
+      its neighbour.
+    Evidence: logs/parallel-tabs2-{serial,proxy,site}.log,
+    results/parallel-tabs2-keep.png.
+    """
+    import re as _re
+    tag = "parallel-tabs2"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def chip_w(n):
+        return min(232, (648 - (n - 1) * 6) // n)
+
+    def chip_tap(n, i):
+        cw = chip_w(n)
+        return (342 + i * (cw + 6) + cw // 2, 140)
+
+    def chip_close(n, i):
+        cw = chip_w(n)
+        return (342 + i * (cw + 6) + cw - 22, 140)
+
+    def plus_tap(n):
+        cw = chip_w(n)
+        return (342 + n * (cw + 6) + 30, 140)
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def serial_all():
+        return log_from(0)
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def sleep_ka(secs):
+        # idle auto-lock is 20 s; a shift keypress is
+        # activity without disturbing the page
+        end = time.time() + secs
+        while time.time() < end:
+            time.sleep(min(4, max(0, end - time.time())))
+            try:
+                qmp.key("shift")
+            except Exception:
+                pass
+
+    def site_count(path):
+        try:
+            with open(sitelog, "rb") as f:
+                return f.read().decode(
+                    "utf-8", "replace").count(
+                        f"WEBTEST GET {path} ")
+        except FileNotFoundError:
+            return 0
+
+    def ticks(name):
+        return [int(x) for x in _re.findall(
+            rf"UI JS log {name} tick (\d+)", serial_all())]
+
+    def nav(typed, want_title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != want_title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r} != "
+                               f"{want_title!r}")
+        return off
+
+    def switch(i, n, keep=True):
+        off = _log_size(log)
+        qmp.tap(*chip_tap(n, i))
+        if not wait_marker(off, f"UI TAB switch to={i}"):
+            raise RuntimeError(f"switch to {i}: no marker")
+        if keep:
+            if not wait_marker(off, f"UI TAB keep idx={i} "):
+                raise RuntimeError(f"switch to {i}: not "
+                                   "kept-restored")
+            if "UI WEB open" in log_from(off):
+                raise RuntimeError(f"switch to {i}: "
+                                   "reloaded despite keep")
+        return off
+
+    def new_tab(n):
+        off = _log_size(log)
+        qmp.tap(*plus_tap(n))
+        if not wait_marker(off, f"UI TAB open idx={n}"):
+            raise RuntimeError("new tab: no open marker")
+        if not wait_marker(off, f"UI TAB n={n + 1} cur={n}"):
+            raise RuntimeError("new tab: no n marker")
+        return off
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        wav = os.path.join(RESULTS,
+                           "parallel-tabs2-capture.wav")
+        if os.path.exists(wav):
+            os.unlink(wav)
+        qemu, qmp = start_qemu(
+            log, net=True,
+            audio=f"wav,id=aud0,path={wav}")
+        if not wait_serial("UI READY state=home", 90, log):
+            raise RuntimeError("kernel never reached UI READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+
+        # ---- tab A: keep1, type into the field ----
+        t_load = time.time()
+        off = nav("127.0.0.1:8130/keep1.html",
+                  "Keep One Page")
+        if not wait_marker(0, "UI JS log keep1 load"):
+            raise RuntimeError("keep1 script never ran")
+        seg = log_from(off)
+        fm = _re.search(
+            r"UI WEB field i=(\d+) name=inp type=text"
+            r" y=(\d+) h=(\d+)", seg)
+        if not fm:
+            raise RuntimeError("keep1 field marker missing")
+        qmp.tap(540, int(fm.group(2)) + int(fm.group(3)) // 2)
+        time.sleep(0.5)
+        type_rich(qmp, "hello")
+        if not wait_marker(0, "val=hello", 30):
+            raise RuntimeError("keep1 input never read hello")
+        n1 = ticks("keep1")[-1]
+        steps.append(f"tab A keep1 live, counter at {n1}, "
+                     "input=hello, canvas painted, slow "
+                     "fetch in flight")
+
+        # ---- tab B: keep2, isolation + pause legs ----
+        new_tab(1)
+        if "UI TAB keep-save idx=0" not in serial_all():
+            raise RuntimeError("tab A page not keep-saved")
+        nav("127.0.0.1:8130/keep2.html", "Keep Two Page")
+        if not wait_marker(0, "keep2 load mark=undefined"):
+            raise RuntimeError("keep2 saw keep1's global "
+                               "(leak) or never loaded")
+        if not wait_marker(0, "UI JS log keep2 tick 2", 30):
+            raise RuntimeError("keep2 counter not running")
+        frozen = len(ticks("keep1"))
+        # wait until the slow fetch's 6 s server delay
+        # has certainly elapsed, then prove neither the
+        # counter nor the delivery moved while away
+        while time.time() - t_load < 9:
+            sleep_ka(1)
+        sleep_ka(2)
+        if len(ticks("keep1")) != frozen:
+            raise RuntimeError("keep1 counter ran in "
+                               "background (timers not "
+                               "paused)")
+        if "keep1 slow arrived" in serial_all():
+            raise RuntimeError("keep1 slow fetch delivered "
+                               "in background (engine not "
+                               "paused)")
+        steps.append("tab B keep2 isolated; A counter "
+                     "frozen and slow fetch undelivered "
+                     "while backgrounded")
+
+        # ---- back to A: keep-restore, zero reload ----
+        switch(0, 2)
+        if site_count("/keep1.html") != 1:
+            raise RuntimeError("keep1.html re-requested: "
+                               f"{site_count('/keep1.html')}")
+        if not wait_marker(0, f"keep1 tick {n1 + 1} "
+                              "val=hello", 30):
+            raise RuntimeError("keep1 counter/form not "
+                               "resumed as left")
+        if not wait_marker(0, "keep1 slow arrived", 30):
+            raise RuntimeError("paused fetch never "
+                               "delivered on return")
+        time.sleep(0.9)
+        shot = f"/tmp/{tag}-keep.ppm"
+        qmp.screendump(shot)
+        time.sleep(0.3)
+        with open(shot, "rb") as f:
+            data = f.read()
+        # P6 header: three whitespace-separated tokens
+        parts = data.split(b"\n", 3)
+        w_h = parts[1].split()
+        w, h = int(w_h[0]), int(w_h[1])
+        px = parts[3]
+        red = 0
+        for y in range(368, min(h, 1600)):
+            row = y * w * 3
+            for x in range(0, w, 2):
+                o = row + x * 3
+                if px[o] > 200 and px[o + 1] < 60 and \
+                        px[o + 2] < 60:
+                    red += 1
+        if red < 3000:
+            raise RuntimeError(f"canvas red lost: {red} "
+                               "sampled red pixels")
+        ppm_to_png(shot, os.path.join(
+            RESULTS, "parallel-tabs2-keep.png"))
+        steps.append("A keep-restored: zero reload, "
+                     "counter+form resumed, fetch "
+                     f"delivered, canvas red x{red}")
+
+        # ---- C/D fill slots; saving C discards A ----
+        switch(1, 2)
+        new_tab(2)
+        nav("127.0.0.1:8130/keep3.html", "Keep Three Page")
+        if not wait_marker(0, "UI JS log keep3 load"):
+            raise RuntimeError("keep3 never loaded")
+        off = new_tab(3)
+        if not wait_marker(off, "UI TAB discard idx=0"):
+            raise RuntimeError("LRU discard of A missing")
+        if not wait_marker(off, "UI TAB livefree idx=0"):
+            raise RuntimeError("discard did not free A")
+        nav("127.0.0.1:8130/keep4.html", "Keep Four Page")
+        if not wait_marker(0, "UI JS log keep4 load"):
+            raise RuntimeError("keep4 never loaded")
+        steps.append("slots full: LRU tab A discarded "
+                     "when C was kept")
+
+        # ---- B still kept (saving D discards C, never
+        # the switch target); A reloads ----
+        off = switch(1, 4)
+        if not wait_marker(off, "UI TAB discard idx=2"):
+            raise RuntimeError("saving D did not discard C")
+        if site_count("/keep2.html") != 1:
+            raise RuntimeError("keep2.html re-requested")
+        off = switch(0, 4, keep=False)
+        m = _wait_web_load(log, off, 120)
+        if m.get("title") != "Keep One Page":
+            raise RuntimeError("discarded A did not reload")
+        if site_count("/keep1.html") != 2:
+            raise RuntimeError("keep1 reload not in site "
+                               "log")
+        if not wait_marker(off, "keep1 tick 1 val=", 30):
+            raise RuntimeError("reloaded keep1 counter "
+                               "did not reset")
+        steps.append("B kept (C discarded in turn, "
+                     "target never victim), discarded A "
+                     "reloaded, counter reset")
+
+        # ---- close D: only the current chip carries
+        # a close zone, so switch to D (kept; saving A
+        # discards B, never the target) then close it;
+        # neighbour C was discarded, so it reloads ----
+        off = switch(3, 4)
+        if not wait_marker(off, "UI TAB discard idx=1"):
+            raise RuntimeError("saving A did not discard B")
+        off = _log_size(log)
+        qmp.tap(*chip_close(4, 3))
+        if not wait_marker(off, "UI TAB close idx=3"):
+            raise RuntimeError("close D: no marker")
+        if not wait_marker(off, "UI TAB n=3 cur=2"):
+            raise RuntimeError("close D: strip wrong")
+        m = _wait_web_load(log, off, 120)
+        if m.get("title") != "Keep Three Page":
+            raise RuntimeError("close D: neighbour "
+                               f"{m.get('title')!r}")
+        steps.append("closing foreground tab D freed "
+                     "its page, neighbour C reloaded")
+
+        # ---- audio tab: plays on in background ----
+        new_tab(3)
+        nav("127.0.0.1:8130/keepaudio.html",
+            "Keep Audio Page")
+        if not wait_marker(0, "UI JS log keepaudio load"):
+            raise RuntimeError("keepaudio never loaded")
+        if not wait_marker(0, "UI MEDIA play", 30):
+            raise RuntimeError("keepaudio never played")
+        if not wait_marker(0, "keepaudio t=", 30):
+            raise RuntimeError("keepaudio ticks missing")
+        ts = [float(x) for x in _re.findall(
+            r"keepaudio t=([\d.]+)", serial_all())]
+        t0 = ts[-1]
+        switch(0, 4)
+        frozen = len(_re.findall(r"keepaudio t=",
+                                 serial_all()))
+        sleep_ka(2.0)
+        if len(_re.findall(r"keepaudio t=",
+                           serial_all())) != frozen:
+            raise RuntimeError("audio tab timers ran in "
+                               "background")
+        if "keepaudio ended" in serial_all():
+            raise RuntimeError("audio ended event "
+                               "dispatched in background")
+        switch(3, 4)
+        deadline = time.time() + 30
+        advanced = False
+        while time.time() < deadline:
+            ts = [float(x) for x in _re.findall(
+                r"keepaudio t=([\d.]+)", serial_all())]
+            if ts and ts[-1] > t0 + 1.0:
+                advanced = True
+                break
+            if "keepaudio ended" in serial_all():
+                advanced = True
+                break
+            time.sleep(0.3)
+        if not advanced:
+            raise RuntimeError("background audio did not "
+                               f"advance (t0={t0}, "
+                               f"ts={ts[-3:]})")
+        if site_count("/tone.wav") != 1:
+            raise RuntimeError("tone.wav re-fetched")
+        steps.append("audio kept playing in background "
+                     f"(t {t0} -> advanced on return), "
+                     "timers paused, one fetch")
+
+        # ---- close fg audio: neighbour C (discarded
+        # earlier) reloads - takeover still works ----
+        off = _log_size(log)
+        qmp.tap(*chip_close(4, 3))
+        if not wait_marker(off, "UI TAB close idx=3"):
+            raise RuntimeError("close audio: no marker")
+        m = _wait_web_load(log, off, 120)
+        if m.get("title") != "Keep Three Page":
+            raise RuntimeError("close audio: neighbour "
+                               f"{m.get('title')!r} != "
+                               "Keep Three Page")
+        steps.append("closing foreground audio tab "
+                     "handed over to neighbour C")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    print("UI DRIVE TABS2 " + ("PASS" if rc == 0 else
+                               "FAIL"))
     for s in steps:
         print(" -", s)
     return rc
@@ -31840,6 +32264,8 @@ if __name__ == "__main__":
         sys.exit(main_style())
     if len(sys.argv) > 1 and sys.argv[1] == "tabs":
         sys.exit(main_tabs())
+    if len(sys.argv) > 1 and sys.argv[1] == "tabs2":
+        sys.exit(main_tabs2())
     if len(sys.argv) > 1 and sys.argv[1] == "dl":
         sys.exit(main_dl())
     if len(sys.argv) > 1 and sys.argv[1] == "hist":

@@ -20382,11 +20382,30 @@ struct web_tab {
     u32 sess_id; /* STORAGE-S1: sessionStorage identity;
                     moves with the tab on close-shift,
                     a fresh tab gets a fresh id */
+    int live_slot; /* TAB-S2: kept-page slot index while
+                      this tab is in the background with
+                      its live page preserved, else -1 */
+    u32 live_id;   /* TAB-S2: identity of the tab's live
+                      page instance (engine/media owner
+                      tag); 0 = start page / no page */
+    u64 live_used; /* TAB-S2: LRU stamp of last use */
 };
-static struct web_tab g_web_tabs[WEB_TAB_MAX];
+static struct web_tab g_web_tabs[WEB_TAB_MAX] = {
+    [0] = { .live_slot = -1 }
+};
 static int g_web_tab_n = 1;
 static int g_web_tab_cur;
 static u32 g_ws_sess_seq;
+/* TAB-S2: the foreground page instance's identity.
+   Every page load mints a fresh id; script-network
+   jobs, WebSocket connections and <audio> elements
+   are tagged with their page's id so a kept
+   background page's engine work can pause (and its
+   audio keep playing) without ever delivering into
+   the foreground page. 0 = no live page (start tab). */
+static u32 g_live_id;
+static u32 g_live_seq;
+static u64 g_live_clock; /* LRU stamp source */
 static void ws_session_drop(u32 sess);
 static void web_hist_save(void);
 static void web_bmk_save(void);
@@ -20551,6 +20570,12 @@ static void web_canvas_reset_page(void)
 #define WEB_MEDIA_EV_TIMEUPDATE 4
 #define WEB_MEDIA_EV_ERROR 5
 struct web_media {
+    int owner;     /* TAB-S2: live-page id of the owning
+                      tab's page, 0 = free slot. Elements
+                      are NOT swapped with the page: a
+                      background tab's audio keeps
+                      playing (the phone rule), so the
+                      table is global and owner-tagged */
     int node;      /* dom_nodes index of the <audio> */
     int line;      /* controls line index, -1 = none */
     int state;     /* 0 no source, 1 pending fetch,
@@ -20582,6 +20607,8 @@ static int g_web_media_owner = -1; /* TX owner slot */
 static int g_web_media_dirty;      /* controls repaint */
 struct web_media_ev {
     int node, type;
+    u32 owner; /* TAB-S2: page the event belongs to;
+                  dispatched only while it is live */
 };
 static struct web_media_ev web_media_evs[64];
 static int g_web_media_ev_head, g_web_media_ev_n;
@@ -20740,6 +20767,10 @@ static int g_js_hops;
 
 /* jsrun.c engine API (JS-S1) */
 extern void js_begin_page(const char *url, const char *title);
+extern void js_live_save(int slot);
+extern void js_live_restore(int slot);
+extern void js_live_discard(int slot);
+extern int js_live_used(int slot);
 extern void js_eval_script(const char *src, int len,
                            const char *name);
 extern void js_end_page(void);
@@ -26711,6 +26742,10 @@ static void cpool_clear_all(void)
 struct jsf_job {
     int used;
     int id;
+    u32 owner; /* TAB-S2: live-page id; a kept
+                  background page's jobs pause (not
+                  progressed, not delivered) until
+                  its tab returns */
     int slot;  /* TC index (http) / tls_pool index
                   (https), -1 while not launched */
     int phase; /* 0 queued, 1 connecting, 2 receiving
@@ -27769,6 +27804,7 @@ static void jsf_start(struct jsf_job *j,
     memset(j, 0, sizeof *j);
     j->used = 1;
     j->id = d->id;
+    j->owner = g_live_id;
     j->slot = -1;
     j->phase = 0;
     j->post = d->post;
@@ -27816,8 +27852,8 @@ static void jsf_pump(void)
     net_pump();
     for (i = 0; i < JSF_MAX; i++) {
         struct jsf_job *j = &jsf_jobs[i];
-        if (!j->used)
-            continue;
+        if (!j->used || j->owner != g_live_id)
+            continue; /* TAB-S2: background job paused */
 #ifndef JSF_S2_SERIAL_BASELINE
         if (j->https)
             jsf_tls_progress(j);
@@ -27828,7 +27864,7 @@ static void jsf_pump(void)
     }
     for (i = 0; i < JSF_MAX; i++) {
         struct jsf_job *j = &jsf_jobs[i];
-        if (!j->used)
+        if (!j->used || j->owner != g_live_id)
             continue;
         if (!j->https && j->phase == 0)
             jsf_launch(j);
@@ -27910,9 +27946,13 @@ static void jsf_pump(void)
    delivery is attempted for them) */
 void js_host_net_reset(void)
 {
+    /* TAB-S2: only the dying page's jobs - a kept
+       background page's paused requests survive a
+       foreground navigation */
     int i;
     for (i = 0; i < JSF_MAX; i++)
-        if (jsf_jobs[i].used)
+        if (jsf_jobs[i].used &&
+            jsf_jobs[i].owner == g_live_id)
             jsf_free(&jsf_jobs[i]); /* https jobs release
                                        their pool session
                                        via jsf_free */
@@ -27936,7 +27976,8 @@ void js_host_net_cancel(int id)
 {
     int i;
     for (i = 0; i < JSF_MAX; i++) {
-        if (jsf_jobs[i].used && jsf_jobs[i].id == id) {
+        if (jsf_jobs[i].used && jsf_jobs[i].id == id &&
+            jsf_jobs[i].owner == g_live_id) {
             jsf_marker("cancel", id, "why=abort");
             jsf_free(&jsf_jobs[i]);
             return;
@@ -28010,6 +28051,9 @@ struct ws_tls_ctx {
 struct ws_conn {
     int used;
     int id;
+    u32 owner; /* TAB-S2: live-page id; a kept
+                  background page's sockets pause
+                  (unread, undelivered) until return */
     int phase; /* 1 tcp, 2 connect, 3 upgrade, 4 open,
                   5 closing */
     int secure;
@@ -28097,7 +28141,8 @@ static struct ws_conn *ws_by_id(int id)
 {
     int i;
     for (i = 0; i < WS_MAXCONN; i++)
-        if (ws_conns[i].used && ws_conns[i].id == id)
+        if (ws_conns[i].used && ws_conns[i].id == id &&
+            ws_conns[i].owner == g_live_id)
             return &ws_conns[i];
     return 0;
 }
@@ -29077,6 +29122,7 @@ static void ws_start(struct ws_conn *w,
     memset(w, 0, sizeof *w);
     w->used = 1;
     w->id = d->id;
+    w->owner = g_live_id;
     w->slot = -1;
     if (ws_parse_url(w, d->url) != 0) {
         ws_fail(w, "why=url");
@@ -29246,10 +29292,13 @@ static void ws_pump(void)
         ws_start(w, &d);
     }
     for (i = 0; i < WS_MAXCONN; i++)
-        if (ws_conns[i].used) {
+        if (ws_conns[i].used &&
+            ws_conns[i].owner == g_live_id) {
             g_last_activity = rd_cntpct(); /* busy, not
                 idle: a live socket must not auto-lock
-                the engine away (the JSF precedent) */
+                the engine away (the JSF precedent);
+                TAB-S2: a background socket is paused
+                and does not hold the screen awake */
             ws_progress(&ws_conns[i]);
         }
     busy = 0;
@@ -29259,9 +29308,11 @@ static void ws_pump(void)
    (their records die with the page) */
 void js_host_ws_reset(void)
 {
+    /* TAB-S2: only the dying page's sockets */
     int i;
     for (i = 0; i < WS_MAXCONN; i++)
-        if (ws_conns[i].used)
+        if (ws_conns[i].used &&
+            ws_conns[i].owner == g_live_id)
             ws_teardown(&ws_conns[i]);
 }
 
@@ -38170,19 +38221,33 @@ static int web_canvas_block(const u8 *s, int len, int p,
 static int web_media_find(int node)
 {
     int i;
-    for (i = 0; i < g_web_nmedia; i++)
-        if (web_medias[i].node == node)
+    for (i = 0; i < WEB_MAXMEDIA; i++)
+        if (web_medias[i].owner == g_live_id &&
+            g_live_id != 0 &&
+            web_medias[i].node == node)
             return i;
     return -1;
 }
-static void web_media_queue(int node, int type)
+static void web_media_queue(int idx, int type)
 {
+    /* TAB-S2: tag the event with its page (by slot,
+       never by node - two kept pages can share a
+       node index); a timeupdate for a background
+       page is dropped (position keeps advancing
+       with the TX stream, the next foreground tick
+       reports it) so a long background play cannot
+       flood the queue */
+    struct web_media *M = &web_medias[idx];
     int tail;
-    if (node <= 0 || g_web_media_ev_n >= 64)
+    if (M->node <= 0 || g_web_media_ev_n >= 64)
+        return;
+    if (type == WEB_MEDIA_EV_TIMEUPDATE &&
+        M->owner != g_live_id)
         return;
     tail = (g_web_media_ev_head + g_web_media_ev_n) % 64;
-    web_media_evs[tail].node = node;
+    web_media_evs[tail].node = M->node;
     web_media_evs[tail].type = type;
+    web_media_evs[tail].owner = M->owner;
     g_web_media_ev_n++;
 }
 static int web_media_pos_samples(int idx)
@@ -38232,14 +38297,37 @@ static void web_media_stop_tx(int idx)
 }
 static void web_media_reset_page(void)
 {
-    int i;
-    for (i = 0; i < g_web_nmedia; i++)
-        if (web_medias[i].playing)
-            web_media_stop_tx(i);
+    /* TAB-S2: free only the live (dying) page's
+       elements - a kept background page's audio is
+       not this page's to stop. Queued events of the
+       dying page are purged; other pages' events
+       stay queued for their return. */
+    int i, r, w;
+    for (i = 0; i < WEB_MAXMEDIA; i++)
+        if (web_medias[i].owner == g_live_id &&
+            g_live_id != 0) {
+            if (web_medias[i].playing)
+                web_media_stop_tx(i);
+            web_medias[i].owner = 0;
+            web_medias[i].playing = 0;
+            web_medias[i].state = 0;
+        }
     g_web_nmedia = 0;
-    g_web_media_owner = -1;
-    g_web_media_ev_head = 0;
-    g_web_media_ev_n = 0;
+    for (i = 0; i < WEB_MAXMEDIA; i++)
+        if (web_medias[i].owner == g_live_id &&
+            g_live_id != 0)
+            g_web_nmedia++;
+    w = 0;
+    for (r = 0; r < g_web_media_ev_n; r++) {
+        struct web_media_ev ev = web_media_evs[
+            (g_web_media_ev_head + r) % 64];
+        if (ev.owner == g_live_id && g_live_id != 0)
+            continue;
+        web_media_evs[(g_web_media_ev_head + w) % 64] =
+            ev;
+        w++;
+    }
+    g_web_media_ev_n = w;
     g_web_media_dirty = 0;
 }
 static void web_media_scale(int idx)
@@ -38268,10 +38356,11 @@ static int web_media_start(int idx, int from)
     }
     if (g_snd_tx_mode == 3 || g_snd_tx_mode == 4)
         return -3; /* alarm / beep outrank media */
-    for (i = 0; i < g_web_nmedia; i++)
-        if (i != idx && web_medias[i].playing) {
+    for (i = 0; i < WEB_MAXMEDIA; i++)
+        if (i != idx && web_medias[i].owner &&
+            web_medias[i].playing) {
             web_media_stop_tx(i);
-            web_media_queue(web_medias[i].node,
+            web_media_queue(i,
                             WEB_MEDIA_EV_PAUSE);
             web_media_marker("pause", i);
         }
@@ -38295,7 +38384,7 @@ static int web_media_start(int idx, int from)
     M->saw_tx = 1;
     M->last_tu_ms = from / 8;
     g_web_media_dirty = 1;
-    web_media_queue(M->node, WEB_MEDIA_EV_PLAY);
+    web_media_queue(idx, WEB_MEDIA_EV_PLAY);
     web_media_marker("play", idx);
     return 0;
 }
@@ -38306,7 +38395,7 @@ static void web_media_pause(int idx)
         return;
     web_media_stop_tx(idx);
     g_web_media_dirty = 1;
-    web_media_queue(M->node, WEB_MEDIA_EV_PAUSE);
+    web_media_queue(idx, WEB_MEDIA_EV_PAUSE);
     web_media_marker("pause", idx);
 }
 static void web_media_seek_ms(int idx, int ms)
@@ -38327,7 +38416,7 @@ static void web_media_seek_ms(int idx, int ms)
     M->last_tu_ms = pos / 8;
     g_web_media_dirty = 1;
     web_media_marker("seek", idx);
-    web_media_queue(M->node, WEB_MEDIA_EV_TIMEUPDATE);
+    web_media_queue(idx, WEB_MEDIA_EV_TIMEUPDATE);
     if (was && !M->ended)
         web_media_start(idx, pos);
 }
@@ -38368,7 +38457,7 @@ static void web_media_fetch_one(int idx)
         else
             u_dec((u64)st);
         u_puts(" result=fail\n");
-        web_media_queue(M->node, WEB_MEDIA_EV_ERROR);
+        web_media_queue(idx, WEB_MEDIA_EV_ERROR);
         g_web_media_dirty = 1;
         return;
     }
@@ -38388,7 +38477,7 @@ static void web_media_fetch_one(int idx)
         u_putc('-');
         u_dec((u64)(-n));
         u_putc('\n');
-        web_media_queue(M->node, WEB_MEDIA_EV_ERROR);
+        web_media_queue(idx, WEB_MEDIA_EV_ERROR);
         g_web_media_dirty = 1;
         return;
     }
@@ -38420,7 +38509,7 @@ static void web_media_fetch_one(int idx)
         u_puts(" capped=1");
     u_puts(" result=ok\n");
     g_web_media_dirty = 1;
-    web_media_queue(M->node,
+    web_media_queue(idx,
                     WEB_MEDIA_EV_LOADEDMETADATA);
     if (M->autoplay)
         web_media_start(idx, 0);
@@ -38428,8 +38517,10 @@ static void web_media_fetch_one(int idx)
 static void web_fetch_media(void)
 {
     int i;
-    for (i = 0; i < g_web_nmedia; i++)
-        if (web_medias[i].state == 1)
+    for (i = 0; i < WEB_MAXMEDIA; i++)
+        if (web_medias[i].owner == g_live_id &&
+            g_live_id != 0 &&
+            web_medias[i].state == 1)
             web_media_fetch_one(i);
 }
 /* register (or rebind, on relayout) one <audio>; the
@@ -38444,10 +38535,19 @@ static int web_media_register(int node, const char *src_raw,
     struct web_media *M;
     int idx = web_media_find(node);
     if (idx < 0) {
-        if (g_web_nmedia >= WEB_MAXMEDIA || node < 0)
+        /* TAB-S2: WEB_MAXMEDIA elements across ALL
+           kept pages (the PCM table is global); a
+           full table refuses like the old cap did */
+        if (node < 0 || g_live_id == 0)
             return -1;
-        idx = g_web_nmedia++;
+        for (idx = 0; idx < WEB_MAXMEDIA; idx++)
+            if (!web_medias[idx].owner)
+                break;
+        if (idx >= WEB_MAXMEDIA)
+            return -1;
+        g_web_nmedia++;
         M = &web_medias[idx];
+        M->owner = g_live_id;
         M->node = node;
         M->line = -1;
         M->state = 0;
@@ -38619,9 +38719,9 @@ static void web_media_poll(void)
     };
     int i, browser = g_state == STATE_APP &&
                      app_at(g_app)->page == 25;
-    for (i = 0; i < g_web_nmedia; i++) {
+    for (i = 0; i < WEB_MAXMEDIA; i++) {
         struct web_media *M = &web_medias[i];
-        if (!M->playing)
+        if (!M->owner || !M->playing)
             continue;
         if (g_snd_tx_mode == 6 &&
             g_web_media_owner == i) {
@@ -38629,7 +38729,7 @@ static void web_media_poll(void)
             M->saw_tx = 1;
             if (ms - M->last_tu_ms >= 250) {
                 M->last_tu_ms = ms;
-                web_media_queue(M->node,
+                web_media_queue(i,
                                 WEB_MEDIA_EV_TIMEUPDATE);
                 g_web_media_dirty = 1;
             }
@@ -38643,32 +38743,44 @@ static void web_media_poll(void)
             g_web_media_dirty = 1;
             if (drained) {
                 M->pos = M->samples;
-                web_media_queue(M->node,
+                web_media_queue(i,
                                 WEB_MEDIA_EV_TIMEUPDATE);
                 if (M->loop) {
                     web_media_marker("loop", i);
                     web_media_start(i, 0);
                 } else {
                     M->ended = 1;
-                    web_media_queue(M->node,
+                    web_media_queue(i,
                                     WEB_MEDIA_EV_ENDED);
                     web_media_marker("ended", i);
                 }
             } else {
                 M->pos = web_media_pos_samples(i);
-                web_media_queue(M->node,
+                web_media_queue(i,
                                 WEB_MEDIA_EV_PAUSE);
                 web_media_marker("preempt", i);
             }
         }
     }
     if (browser) {
-        while (g_web_media_ev_n > 0) {
+        /* TAB-S2: dispatch only the live page's
+           events; a background page's play/pause/
+           ended stay queued until its tab returns */
+        int scanned = 0, total = g_web_media_ev_n;
+        while (scanned < total && g_web_media_ev_n > 0) {
             struct web_media_ev ev =
                 web_media_evs[g_web_media_ev_head];
             g_web_media_ev_head =
                 (g_web_media_ev_head + 1) % 64;
             g_web_media_ev_n--;
+            scanned++;
+            if (ev.owner != g_live_id) {
+                int tail = (g_web_media_ev_head +
+                            g_web_media_ev_n) % 64;
+                web_media_evs[tail] = ev;
+                g_web_media_ev_n++;
+                continue;
+            }
             if (ev.type >= 0 && ev.type <= 5)
                 js_dom_media_event(ev.node,
                                    evnames[ev.type]);
@@ -53974,6 +54086,10 @@ static void web_load_m(const char *url, int method,
        context (its timers die with it) */
     js_end_page();
     web_media_reset_page(); /* MEDIA-S1 */
+    /* TAB-S2: the incoming page instance gets a
+       fresh identity; engine/media work from here
+       is tagged with it */
+    g_live_id = ++g_live_seq;
     g_fetch_method = method;
     g_fetch_body_len = 0;
     if (method == 1 && body && blen > 0) {
@@ -54593,6 +54709,324 @@ static int web_unwrap_bing(const char *url, char *out)
     return 1;
 }
 
+
+/* ---------- TAB-S2: kept live pages ----------
+   TAB-S1 switched tabs by reloading the URL. TAB-S2
+   keeps the page itself: when a tab with a loaded
+   page (state 1, or the DL-S1 notice state 4 whose
+   DOM is still on screen) goes to the background,
+   every page-scoped global below - layout pool and
+   lines, text, links, hit rects, decoded images and
+   their raw bytes, canvas surfaces, forms/fields,
+   script pool, stylesheet rules, layout registries,
+   the DOM tree and its pools, dynamic-pseudo nodes -
+   is copied into a slot blob, and jsrun.c moves the
+   script context (runtime, timers, listeners,
+   wrapper caches, fetch/XHR and WebSocket records)
+   into its half of the same slot. Returning restores
+   both halves: DOM, JS variables, scroll, form
+   values and canvas pixels are exactly as left, and
+   no request is re-issued. Pointers inside the
+   copied tables stay valid because restore writes
+   back to the same live addresses.
+   Budget (stated): WEB_LIVE_SLOTS background pages
+   are kept, plus the foreground one - three live
+   pages at most. Saving a fourth discards the
+   least-recently-used kept page (UI TAB discard
+   marker); its tab falls back to the TAB-S1 reload
+   on return. A slot blob is ~11.4 MiB of BSS (two
+   slots); copies are partial - pools and tables
+   copy only their used prefix. The JS heap arena
+   (16 MiB) is shared by all live runtimes.
+   Background rules (stated):
+   - timers PAUSE (dues shift by the slot stay on
+     return; no catch-up burst) - jsrun.c;
+   - fetch/XHR and WebSocket engine work PAUSES:
+     jobs/sockets are owner-tagged and neither
+     progressed nor delivered while their page is
+     kept; in-flight bytes wait in the transport,
+     engine time stamps shift on return so nothing
+     times out for having been backgrounded. A
+     paused job keeps its TCP/TLS slot meanwhile;
+   - <audio> KEEPS PLAYING: media elements are
+     global and owner-tagged, not swapped; events
+     for a background page queue (timeupdate is
+     dropped, position still advances) and dispatch
+     on return; a foreground play preempts as
+     before (single TX owner);
+   - animated images pause with the page (the tick
+     only ever sees the live globals).
+   Closing a tab frees its kept page in full
+   (runtime, engine jobs, sockets, media). Back/
+   forward and in-tab navigation still reload (no
+   back-forward cache - stated). Error tabs (state
+   2) are not kept: return retries the address, the
+   TAB-S1 rule. */
+#define WEB_LIVE_SLOTS 2
+#define WEB_LIVE_BLOB (12 * 1024 * 1024)
+struct web_live_ent {
+    void *ptr;
+    int max;
+    int *count; /* used-prefix count, 0 = whole */
+    int elem;
+};
+#define LE(name) { &(name), (int)sizeof(name), 0, 0 }
+#define LEC(name, cnt)                                     \
+    { &(name), (int)sizeof(name), &(cnt),                  \
+      (int)sizeof((name)[0]) }
+static struct web_live_ent web_live_ents[] = {
+    LE(g_web_pool_len), LE(g_web_nlines),
+    LE(g_web_textlen), LE(g_web_nlinks),
+    LE(g_web_state), LE(g_web_scroll), LE(g_web_miss),
+    LE(g_web_nhits), LE(g_web_png_pool_used),
+    LE(g_web_nimg), LE(g_web_canvas_pool_used),
+    LE(g_web_ncanvas), LE(g_web_clip_node),
+    LE(g_web_clip_ver), LE(g_web_clip_w),
+    LE(g_web_clip_h), LE(g_web_canvas_dirty),
+    LE(g_web_raw_used), LE(g_web_selpic),
+    LE(g_web_nforms), LE(g_web_nfields),
+    LE(g_web_optpool), LE(g_web_script_pool_len),
+    LE(g_web_nscripts), LE(g_web_nextcss_tab),
+    LE(g_web_css_pool_len), LE(g_web_nrules),
+    LE(g_web_root_fs), LE(g_casc_par_fs),
+    LE(g_casc_root_fs), LE(g_web_nboxes),
+    LE(g_web_nfloats), LE(g_web_ntblboxes),
+    LE(g_web_ngridlines), LE(g_web_nframes),
+    LE(g_web_npos), LE(g_web_nflexes),
+    LE(g_web_ngrids), LE(g_web_ntbl),
+    LE(g_dom_nnodes), LE(g_dom_nattrs),
+    LE(g_dom_vlen), LE(g_dom_tlen),
+    LE(g_dom_track_ok), LE(g_dom_tree_full),
+    LE(g_dom_ncons), LE(g_dom_cur), LE(g_dom_dirty),
+    LE(g_dyn_active_node), LE(g_dyn_hover_node),
+    LE(g_dyn_focus_node), LE(g_js_hops),
+    LE(g_web_dyn_rules), LE(g_web_tls_ver),
+    LE(g_web_extcss), LE(g_web_css_imports),
+    LE(g_web_mq_hit), LE(g_web_mq_miss),
+    LE(g_svg_clip_ver), LE(g_web_need_lastfix),
+    LE(g_web_title), LE(g_web_url), LE(g_web_addr),
+    LE(g_web_err), LE(g_web_savemsg), LE(g_css_base),
+    LE(web_script_st), LE(web_script_bl),
+    LEC(web_pool, g_web_pool_len),
+    LEC(web_lines, g_web_nlines),
+    LEC(web_text, g_web_textlen),
+    LEC(g_web_links, g_web_nlinks),
+    LEC(web_hits, g_web_nhits),
+    LEC(web_png_pool, g_web_png_pool_used),
+    LEC(web_imgs, g_web_nimg),
+    LEC(web_anims, g_web_nimg),
+    LEC(web_imgrecs, g_web_nimg),
+    LEC(web_canvas_pool, g_web_canvas_pool_used),
+    LEC(web_canvases, g_web_ncanvas),
+    LEC(web_raw_pool, g_web_raw_used),
+    LEC(web_forms, g_web_nforms),
+    LEC(web_fields, g_web_nfields),
+    LEC(web_opts, g_web_optpool),
+    LEC(web_script_pool, g_web_script_pool_len),
+    LEC(web_scripts, g_web_nscripts),
+    LEC(web_extcss_tab, g_web_nextcss_tab),
+    LEC(web_css_pool, g_web_css_pool_len),
+    LEC(web_rules, g_web_nrules),
+    LEC(web_boxes, g_web_nboxes),
+    LEC(web_floats, g_web_nfloats),
+    LEC(web_tblboxes, g_web_ntblboxes),
+    LEC(web_gridlines, g_web_ngridlines),
+    LEC(web_frames, g_web_nframes),
+    LEC(web_pos_tab, g_web_npos),
+    LEC(web_flexes, g_web_nflexes),
+    LEC(web_grids, g_web_ngrids),
+    LEC(web_tbls, g_web_ntbl),
+    LEC(dom_nodes, g_dom_nnodes),
+    LEC(dom_attrs, g_dom_nattrs),
+    LEC(dom_vpool, g_dom_vlen),
+    LEC(dom_tpool, g_dom_tlen),
+    LEC(dom_cons_text, g_dom_ncons),
+    LEC(dom_cons_kind, g_dom_ncons),
+};
+#define WEB_LIVE_NENT \
+    (int)(sizeof(web_live_ents) / sizeof(web_live_ents[0]))
+struct web_live_slot {
+    int used;
+    u64 saved_at; /* cntpct at save */
+    u8 blob[WEB_LIVE_BLOB];
+};
+static struct web_live_slot web_live_slots[WEB_LIVE_SLOTS];
+
+static int web_live_ent_used(struct web_live_ent *e)
+{
+    int u;
+    if (!e->count)
+        return e->max;
+    u = *e->count * e->elem;
+    if (u < 0)
+        u = 0;
+    if (u > e->max)
+        u = e->max;
+    return u;
+}
+static int web_live_total(void)
+{
+    int i, off = 0;
+    for (i = 0; i < WEB_LIVE_NENT; i++) {
+        off = (off + 7) & ~7;
+        off += web_live_ents[i].max;
+    }
+    return off;
+}
+static void web_live_copy(int slot, int to_blob)
+{
+    u8 *blob = web_live_slots[slot].blob;
+    int i, off, pass;
+    if (to_blob) {
+        off = 0;
+        for (i = 0; i < WEB_LIVE_NENT; i++) {
+            struct web_live_ent *e = &web_live_ents[i];
+            off = (off + 7) & ~7;
+            memcpy(blob + off, e->ptr,
+                   web_live_ent_used(e));
+            off += e->max;
+        }
+        return;
+    }
+    /* restore: scalars/counts first, then the
+       used-prefix tables sized by restored counts */
+    for (pass = 0; pass < 2; pass++) {
+        off = 0;
+        for (i = 0; i < WEB_LIVE_NENT; i++) {
+            struct web_live_ent *e = &web_live_ents[i];
+            off = (off + 7) & ~7;
+            if ((pass == 0) == (e->count == 0))
+                memcpy(e->ptr, blob + off,
+                       web_live_ent_used(e));
+            off += e->max;
+        }
+    }
+}
+static void web_media_recount(void)
+{
+    int i;
+    g_web_nmedia = 0;
+    for (i = 0; i < WEB_MAXMEDIA; i++)
+        if (web_medias[i].owner == g_live_id &&
+            g_live_id != 0)
+            g_web_nmedia++;
+}
+/* free tab ti's kept page in full (LRU discard and
+   tab close share this): runtime and engine work die
+   through the ordinary teardown with the live-page
+   id pointed at the victim, media elements freed */
+static void web_live_discard_tab(int ti)
+{
+    struct web_tab *T = &g_web_tabs[ti];
+    u32 save_id;
+    if (T->live_slot < 0)
+        return;
+    save_id = g_live_id;
+    g_live_id = T->live_id;
+    js_live_discard(T->live_slot);
+    web_media_reset_page();
+    web_live_slots[T->live_slot].used = 0;
+    T->live_slot = -1;
+    g_live_id = save_id;
+    web_media_recount();
+    u_puts("UI TAB livefree idx=");
+    u_dec((u64)ti);
+    u_putc('\n');
+}
+/* keep the foreground page of tab ti in a slot;
+   discards the LRU kept page when slots are full.
+   No-op for start/error tabs (they reload). */
+static void web_live_save_tab(int ti, int avoid)
+{
+    struct web_tab *T = &g_web_tabs[ti];
+    int slot, i, victim;
+    if (T->live_slot >= 0 || g_live_id == 0)
+        return;
+    if (g_web_state != 1 && g_web_state != 4)
+        return;
+    if (web_live_total() > WEB_LIVE_BLOB) {
+        u_puts("UI TAB keepfail why=blob\n");
+        return;
+    }
+    slot = -1;
+    for (i = 0; i < WEB_LIVE_SLOTS; i++)
+        if (!web_live_slots[i].used) {
+            slot = i;
+            break;
+        }
+    if (slot < 0) {
+        victim = -1;
+        for (i = 0; i < g_web_tab_n; i++) {
+            /* never discard the tab being switched to */
+            if (i == ti || i == avoid ||
+                g_web_tabs[i].live_slot < 0)
+                continue;
+            if (victim < 0 ||
+                g_web_tabs[i].live_used <
+                    g_web_tabs[victim].live_used)
+                victim = i;
+        }
+        if (victim < 0)
+            return; /* cannot happen: slots full */
+        u_puts("UI TAB discard idx=");
+        u_dec((u64)victim);
+        u_putc('\n');
+        slot = g_web_tabs[victim].live_slot;
+        web_live_discard_tab(victim);
+    }
+    web_live_copy(slot, 1);
+    js_live_save(slot);
+    web_live_slots[slot].used = 1;
+    web_live_slots[slot].saved_at = rd_cntpct();
+    T->live_slot = slot;
+    T->live_id = g_live_id;
+    T->live_used = ++g_live_clock;
+    u_puts("UI TAB keep-save idx=");
+    u_dec((u64)ti);
+    u_puts(" slot=");
+    u_dec((u64)slot);
+    u_putc('\n');
+}
+/* restore tab ti's kept page to live (no reload);
+   engine time stamps shift by the slot stay */
+static void web_live_restore_tab(int ti)
+{
+    struct web_tab *T = &g_web_tabs[ti];
+    int slot = T->live_slot, i;
+    u64 elapsed = rd_cntpct() -
+                  web_live_slots[slot].saved_at;
+    web_live_copy(slot, 0);
+    js_live_restore(slot);
+    web_live_slots[slot].used = 0;
+    T->live_slot = -1;
+    T->live_used = ++g_live_clock;
+    g_live_id = T->live_id;
+    for (i = 0; i < JSF_MAX; i++)
+        if (jsf_jobs[i].used &&
+            jsf_jobs[i].owner == g_live_id) {
+            if (jsf_jobs[i].t_start)
+                jsf_jobs[i].t_start += elapsed;
+            if (jsf_jobs[i].t_tx)
+                jsf_jobs[i].t_tx += elapsed;
+        }
+    for (i = 0; i < WS_MAXCONN; i++)
+        if (ws_conns[i].used &&
+            ws_conns[i].owner == g_live_id) {
+            if (ws_conns[i].t_start)
+                ws_conns[i].t_start += elapsed;
+            if (ws_conns[i].t_close)
+                ws_conns[i].t_close += elapsed;
+            if (ws_conns[i].tx_t)
+                ws_conns[i].tx_t += elapsed;
+        }
+    web_media_recount();
+    u_puts("UI TAB keep idx=");
+    u_dec((u64)ti);
+    u_puts(" url=");
+    u_puts(g_web_url);
+    u_putc('\n');
+}
+
 /* ---------- TAB-S1: tab bookkeeping ----------
    The live globals describe the current tab; a slot is
    their snapshot. All three tab operations funnel
@@ -54615,6 +55049,9 @@ static void web_tab_clear(int i)
     T->state = 0;
     T->scroll = 0;
     T->sess_id = ++g_ws_sess_seq;
+    T->live_slot = -1;
+    T->live_id = 0;
+    T->live_used = 0;
 }
 
 static void web_tab_save(int i)
@@ -54631,6 +55068,8 @@ static void web_tab_save(int i)
     web_scopy(T->err, g_web_err, (int)sizeof(T->err));
     T->state = g_web_state;
     T->scroll = g_web_scroll;
+    if (g_live_id)
+        T->live_id = g_live_id;
 }
 
 static void web_tab_restore(int i)
@@ -54663,6 +55102,9 @@ static void web_tab_dup(int d, int s)
     D->state = S->state;
     D->scroll = S->scroll;
     D->sess_id = S->sess_id;
+    D->live_slot = S->live_slot;
+    D->live_id = S->live_id;
+    D->live_used = S->live_used;
 }
 
 static void web_tab_print(void)
@@ -54694,6 +55136,27 @@ static void web_tab_activate(int i)
     g_web_menu = 0;
     g_web_view = 0;
     g_web_selopen = -1;
+    /* TAB-S2: the outgoing page is either kept in a
+       slot (detached) or already dead; clear the live
+       id so a reload's teardown frees nothing of a
+       kept page's paused engine work. The keep path
+       and web_load_m mint/set the next id. */
+    g_live_id = 0;
+    if (g_web_tabs[i].live_slot >= 0) {
+        /* TAB-S2: the kept page returns as-is - DOM,
+           JS, scroll, form values, canvas - with no
+           request re-issued */
+        web_live_restore_tab(i);
+        draw_browser();
+        present();
+        u_puts("UI TAB cur=");
+        u_dec((u64)g_web_tab_cur);
+        u_puts(" url=");
+        u_puts(g_web_url);
+        u_putc('\n');
+        web_tab_print();
+        return;
+    }
     if (g_web_url[0] || (was_err && g_web_addr[0])) {
         web_scopy(url, was_err && g_web_addr[0]
                            ? g_web_addr
@@ -54714,9 +55177,13 @@ static void web_tab_activate(int i)
     } else {
         /* a start-page tab: end the outgoing page's
            script context (the same teardown a load
-           performs) and show the start page */
+           performs) and show the start page. TAB-S2:
+           after a keep-save the context is already
+           detached, so this only fires for a page
+           that was not kept (error/start). */
         js_end_page();
         web_media_reset_page(); /* MEDIA-S1 */
+        g_live_id = 0;
         g_web_state = 0;
         g_web_scroll = 0;
     }
@@ -54735,6 +55202,7 @@ static void web_tab_switch(int i)
     if (i == g_web_tab_cur || i < 0 || i >= g_web_tab_n)
         return;
     web_tab_save(g_web_tab_cur);
+    web_live_save_tab(g_web_tab_cur, i); /* TAB-S2 */
     u_puts("UI TAB switch to=");
     u_dec((u64)i);
     u_putc('\n');
@@ -54751,6 +55219,7 @@ static void web_tab_new(void)
         return;
     }
     web_tab_save(g_web_tab_cur);
+    web_live_save_tab(g_web_tab_cur, -1); /* TAB-S2 */
     web_tab_clear(g_web_tab_n);
     g_web_tab_n++;
     u_puts("UI TAB open idx=");
@@ -54769,7 +55238,11 @@ static void web_tab_close(int i)
     u_putc('\n');
     if (g_web_tab_n == 1) {
         /* closing the only tab resets it to a fresh
-           start tab - the strip always has one tab */
+           start tab - the strip always has one tab.
+           TAB-S2: the foreground page dies in full. */
+        js_end_page();
+        web_media_reset_page();
+        g_live_id = 0;
         ws_session_drop(g_web_tabs[0].sess_id);
         web_tab_clear(0);
         web_tab_activate(0);
@@ -54777,6 +55250,18 @@ static void web_tab_close(int i)
     }
     cur_was = g_web_tab_cur;
     web_tab_save(cur_was);
+    if (i == cur_was) {
+        /* TAB-S2: closing the foreground tab frees
+           its live page before the neighbour takes
+           over (kept or reloaded) */
+        js_end_page();
+        web_media_reset_page();
+        g_live_id = 0;
+    } else if (g_web_tabs[i].live_slot >= 0) {
+        /* TAB-S2: closing a background tab frees
+           its kept page */
+        web_live_discard_tab(i);
+    }
     ws_session_drop(g_web_tabs[i].sess_id);
     for (k = i; k + 1 < g_web_tab_n; k++)
         web_tab_dup(k, k + 1);
