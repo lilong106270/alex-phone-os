@@ -570,6 +570,15 @@ class Handler(BaseHTTPRequestHandler):
         if "content-disposition" in hdrs:
             self.send_header("Content-Disposition",
                              hdrs["content-disposition"])
+        # DL-S2: Content-Range rides along - the guest's
+        # chunked download validates each 206 against
+        # its resume record, so dropping it here would
+        # silently disarm resume on the http path (the
+        # Range request header already forwards via
+        # _extra_headers; https terminates in the guest)
+        if "content-range" in hdrs:
+            self.send_header("Content-Range",
+                             hdrs["content-range"])
         for sc in hdrs.get("set-cookie", []):
             self.send_header("Set-Cookie", sc)
         # FETCH-S1: script-readable response headers

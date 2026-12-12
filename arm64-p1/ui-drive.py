@@ -10558,6 +10558,11 @@ def main_mail3():
         log_secs = u32(data, 12)
         used = u64(data, 16)
         att_sec0 = log_secs + 1
+        # DL-S2: the DL region sits between the KV log
+        # and ATT; skip it by its header when present
+        if data[att_sec0 * 512:att_sec0 * 512 + 8] == \
+                b"APDL0001":
+            att_sec0 += u32(data, att_sec0 * 512 + 8)
         if att_sec0 != 155648:
             raise RuntimeError(f"att_sec0 {att_sec0} != "
                                "155648")
@@ -20573,6 +20578,11 @@ def main_saveimg():
         log_secs = u32(data, 12)
         used = u64(data, 16)
         img_sec0 = log_secs + 1
+        # DL-S2: the DL region (APDL0001, 65536 sectors)
+        # sits between the log and ATT; skip over it
+        if data[img_sec0 * 512: img_sec0 * 512 + 8] == \
+                b"APDL0001":
+            img_sec0 += u32(data, img_sec0 * 512 + 8)
         # MAIL-S3: on disks large enough for one, the ATT
         # region (APATT001, 8192 sectors) sits between the
         # log and the IMG region; skip over it
@@ -20874,23 +20884,25 @@ def main_dl():
         steps.append("second /dl.bin landed as dl-1.bin "
                      "(same-name rename, total=3)")
 
-        # oversize: loud failure, nothing landed
+        # DL-S2: the 100,000 B binary DL-S1 refused as
+        # toobig (64 KiB ATT cap) now lands whole under
+        # the 1.5 MiB DL cap, in the DL region
         open_url("127.0.0.1:8130/dlbig.bin")
-        if not wait_serial("UI DL fail why=toobig", 60,
-                           log1):
-            raise RuntimeError("dlbig.bin toobig refusal "
-                               "missing")
+        if not wait_serial(
+                f"UI DL done name=dlbig.bin "
+                f"bytes={len(dl_big)} total=4", 60, log1):
+            raise RuntimeError("dlbig.bin download marker "
+                               "missing under the new cap")
         time.sleep(0.5)
         qmp.screendump(f"/tmp/{tag}-toobig.ppm")
         whole = log_from(0)
         if "UI ATT save name=dlbig" in whole:
-            raise RuntimeError("oversize download landed "
-                               "a file")
-        if whole.count("UI DL done") != 3:
-            raise RuntimeError("DL done count != 3 after "
-                               "the oversize refusal")
-        steps.append("dlbig.bin refused: UI DL fail "
-                     "why=toobig, still exactly 3 downloads")
+            raise RuntimeError("download landed in the "
+                               "ATT region")
+        if whole.count("UI DL done") != 4:
+            raise RuntimeError("DL done count != 4")
+        steps.append("dlbig.bin downloaded whole (DL-S2 "
+                     "cap), 4 downloads, none in ATT")
 
         # a plain HTML page still loads as a page
         off = open_url("127.0.0.1:8130/page2.html")
@@ -20907,15 +20919,15 @@ def main_dl():
         qmp.key("esc")
         time.sleep(0.5)
         open_home_app(qmp, log1, "files")
-        qmp.tap(540, 240 + 4 * 180 + 75)
-        if not wait_serial("UI FILES open cat=att", 60,
+        qmp.tap(540, 240 + 5 * 180 + 75)
+        if not wait_serial("UI FILES open cat=dl", 60,
                            log1):
-            raise RuntimeError("files attachment category "
+            raise RuntimeError("files download category "
                                "did not open")
         time.sleep(0.4)
         qmp.screendump(f"/tmp/{tag}-files.ppm")
-        steps.append("files app: the attachment category "
-                     "opens over the three downloads "
+        steps.append("files app: the download category "
+                     "opens over the four downloads "
                      "(screenshot; names/bytes proven by "
                      "the host disk parse below)")
         stop_qemu(qemu, qmp)
@@ -20923,12 +20935,12 @@ def main_dl():
 
         # ---------- boot 2: the index reloads ----------
         qemu, qmp = start_qemu(log2, net=False, disk=disk)
-        if not wait_serial("UI LOAD atts n=3", 60, log2):
-            raise RuntimeError("boot2: atts index did not "
-                               "reload with n=3")
+        if not wait_serial("UI LOAD dls n=4", 60, log2):
+            raise RuntimeError("boot2: dls index did not "
+                               "reload with n=4")
         if not wait_serial("UI READY state=home", 60, log2):
             raise RuntimeError("boot2: never READY")
-        steps.append("boot2: UI LOAD atts n=3 after reboot")
+        steps.append("boot2: UI LOAD dls n=4 after reboot")
         stop_qemu(qemu, qmp)
         qemu = None
 
@@ -20945,7 +20957,13 @@ def main_dl():
                                "wrong")
         log_secs = u32(data, 12)
         used = u64(data, 16)
-        att_sec0 = log_secs + 1
+        # DL-S2: DL region right behind the KV log, ATT
+        # unmoved behind it at its DL-S1 position
+        dl_sec0 = log_secs + 1
+        hdr = data[dl_sec0 * 512:dl_sec0 * 512 + 16]
+        if hdr[0:8] != b"APDL0001" or u32(hdr, 8) != 65536:
+            raise RuntimeError("DL region header wrong")
+        att_sec0 = dl_sec0 + 65536
         if att_sec0 != 90112:
             raise RuntimeError(f"att_sec0 {att_sec0} != "
                                "90112")
@@ -20968,46 +20986,49 @@ def main_dl():
             full = data[off * 512:(off + tsec) * 512]
             key = full[24:24 + klen].decode("ascii")
             payload = full[24 + klen:24 + klen + plen]
-            if key == "atts":
+            if key == "dls":
                 crc = _zlib.crc32(full[0:20]) & 0xFFFFFFFF
                 crc = _zlib.crc32(
                     full[24:24 + klen + plen],
                     crc) & 0xFFFFFFFF
                 if crc != u32(rec, 20):
-                    raise RuntimeError("atts record CRC "
+                    raise RuntimeError("dls record CRC "
                                        "mismatch")
                 atts_payload = payload if typ == 1 else None
             off += tsec
         if atts_payload is None:
-            raise RuntimeError("no live atts record in "
+            raise RuntimeError("no live dls record in "
                                "the KV log")
-        if atts_payload[0] != 3 or \
-                len(atts_payload) != 1 + 3 * 64:
-            raise RuntimeError("atts payload shape wrong")
+        if atts_payload[0] != 4 or \
+                len(atts_payload) != 1 + 4 * 208:
+            raise RuntimeError("dls payload shape wrong")
         wants = [("dl.bin", dl_bin),
                  ("report-dl.txt", report),
-                 ("dl-1.bin", dl_bin)]
+                 ("dl-1.bin", dl_bin),
+                 ("dlbig.bin", dl_big)]
         for i, (nm, want) in enumerate(wants):
-            e = atts_payload[1 + i * 64:1 + (i + 1) * 64]
+            e = atts_payload[1 + i * 208:1 + (i + 1) * 208]
             name = e[0:48].split(b"\x00")[0].decode(
                 "utf-8")
-            byt, secoff = u32(e, 52), u32(e, 56)
-            if name != nm or byt != len(want):
+            total, got, secoff = (u32(e, 176), u32(e, 180),
+                                  u32(e, 184))
+            if name != nm or total != len(want) or \
+                    got != total or e[188] != 2:
                 raise RuntimeError(
-                    f"atts entry {i} wrong: {name} "
-                    f"bytes={byt}")
-            stored = data[(att_sec0 + secoff) * 512:
-                          (att_sec0 + secoff) * 512 + byt]
+                    f"dls entry {i} wrong: {name} "
+                    f"total={total} got={got}")
+            stored = data[(dl_sec0 + secoff) * 512:
+                          (dl_sec0 + secoff) * 512 + total]
             if stored != want:
                 raise RuntimeError(
                     f"region bytes for {nm} differ from "
                     "the fixture byte for byte")
-        steps.append("host disk parse: APATT001 header "
-                     "ok, the atts KV record replays (CRC "
-                     "ok) to dl.bin + report-dl.txt + "
-                     "dl-1.bin and every file's region "
-                     "bytes equal the fixtures byte for "
-                     "byte")
+        steps.append("host disk parse: APDL0001 header "
+                     "ok, ATT unmoved at 90112, the dls "
+                     "KV record replays (CRC ok) to the "
+                     "four downloads and every file's "
+                     "region bytes equal the fixtures "
+                     "byte for byte")
         for nm in ("done", "toobig", "files"):
             ppm_to_png(f"/tmp/{tag}-{nm}.ppm",
                        os.path.join(RESULTS,
@@ -32247,6 +32268,565 @@ def main_dns3():
     return rc
 
 
+def main_dl2():
+    """DL-S2: download quota + progress + Range resume.
+
+    - boot 1 (net + fresh 64 MiB disk): /dl2big.bin
+      (1.25 MiB, over 1 MiB and over the 256 KiB fetch
+      buffer) downloads in Range chunks with UI DL prog
+      markers; /dl2name lands under its RFC 5987
+      filename* name (报告文件.txt, winning over
+      filename=fallback.txt); /dl2huge.bin (1.75 MiB)
+      is refused why=toobig over the 1.5 MiB cap;
+      /dl2norange.bin (server ignores Range) fails loud
+      why=norange and its record is dropped;
+      /dl2cut.bin is cut mid-download (zero-byte chunk)
+      leaving a partial record, and navigating to the
+      same URL resumes by Range from the partial's got
+      (the site log's Range header is the wire proof);
+      /dl2slow.bin is cancelled with Esc after a
+      progress marker (screenshot of the progress
+      strip), then resumed by tapping its partial row
+      in the files app download category.
+    - boot 2 (same disk): UI LOAD dls n=4, category
+      opens.
+    - host parse: APDL0001 header, dls KV record
+      replays (CRC ok), all four files byte-exact.
+    - migration boot: a host-built DL-S1-geometry disk
+      (log 90111 sectors, one mail attachment in ATT)
+      boots, migrates the KV geometry, keeps the
+      attachment, downloads a small file into DL;
+      reboot keeps both indexes.
+    - full boot: a host-built disk with 32 dls records
+      refuses a new download why=full.
+
+    Evidence: logs/parallel-dl2{,-boot2,-mig,-mig2,
+    -full}-serial.log, logs/parallel-dl2-{proxy,site}
+    .log, results/parallel-dl2-{prog,files}.png.
+    """
+    import re as _re
+    import struct
+    import urllib.request
+    import zlib as _zlib
+    tag = "parallel-dl2"
+    logs = {}
+    for nm in ("serial", "boot2", "mig", "mig2", "full"):
+        logs[nm] = os.path.join(
+            ROOT, "logs",
+            f"{tag}-serial.log" if nm == "serial"
+            else f"{tag}-{nm}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "dl2-disk.img")
+    migdisk = os.path.join(ROOT, "state", "dl2-mig-disk.img")
+    fulldisk = os.path.join(ROOT, "state",
+                            "dl2-full-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    for d in (disk, migdisk, fulldisk):
+        if os.path.exists(d):
+            os.unlink(d)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+    log1 = logs["serial"]
+
+    def log_from(off, path=log1):
+        try:
+            with open(path, encoding="utf-8",
+                      errors="replace") as fh:
+                fh.seek(off)
+                return fh.read()
+        except FileNotFoundError:
+            return ""
+
+    def open_url(url):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        return off
+
+    def kv_record(key, payload):
+        kb = key.encode("ascii")
+        tsec = (24 + len(kb) + len(payload) + 511) // 512
+        rec = bytearray(tsec * 512)
+        struct.pack_into("<I", rec, 0, 0x4352564B)
+        struct.pack_into("<I", rec, 4, tsec)
+        struct.pack_into("<Q", rec, 8, 1)
+        struct.pack_into("<H", rec, 12, len(kb))
+        struct.pack_into("<H", rec, 14, len(payload))
+        rec[16] = 1
+        rec[24:24 + len(kb)] = kb
+        rec[24 + len(kb):24 + len(kb) + len(payload)] = payload
+        crc = _zlib.crc32(bytes(rec[0:20])) & 0xFFFFFFFF
+        crc = _zlib.crc32(
+            bytes(rec[24:24 + len(kb) + len(payload)]),
+            crc) & 0xFFFFFFFF
+        struct.pack_into("<I", rec, 20, crc)
+        return bytes(rec), tsec
+
+    def superblock(log_secs, used):
+        sb = bytearray(512)
+        sb[0:8] = b"APHNST01"
+        struct.pack_into("<I", sb, 8, 1)
+        struct.pack_into("<I", sb, 12, log_secs)
+        struct.pack_into("<Q", sb, 16, used)
+        struct.pack_into("<I", sb, 24, 1)
+        crc = _zlib.crc32(bytes(sb[0:28])) & 0xFFFFFFFF
+        struct.pack_into("<I", sb, 28, crc)
+        return bytes(sb)
+
+    def region_hdr(magic, secs):
+        hdr = bytearray(512)
+        hdr[0:8] = magic
+        struct.pack_into("<I", hdr, 8, secs)
+        crc = _zlib.crc32(bytes(hdr[0:12])) & 0xFFFFFFFF
+        struct.pack_into("<I", hdr, 12, crc)
+        return bytes(hdr)
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 20
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("web proxy :8126 + test site :8130 up")
+
+        def fetch(path):
+            return urllib.request.urlopen(
+                f"http://127.0.0.1:8130{path}",
+                timeout=20).read()
+
+        want_big = fetch("/dl2big.bin")
+        want_cut = fetch("/dl2cut.bin")
+        want_slow = fetch("/dl2slow.bin")
+        want_name = fetch("/dl2name")
+        want_small = fetch("/dl.bin")
+        if len(want_big) != 1310720 or \
+                len(want_cut) != 700000 or \
+                len(want_slow) != 1310720:
+            raise RuntimeError("dl2 fixture sizes wrong")
+        steps.append("fixtures: dl2big 1310720 B, dl2cut "
+                     "700000 B, dl2slow 1310720 B")
+
+        # ---------- boot 1 ----------
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI DL region sec0=24576 "
+                           "secs=65536", 60, log1):
+            raise RuntimeError("boot1: DL region marker "
+                               "missing")
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("boot1: never READY")
+        steps.append("boot1: DL region at sector 24576 "
+                     "(32 MiB)")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        # big file: chunked Range download with progress
+        off = open_url("127.0.0.1:8130/dl2big.bin")
+        if not wait_serial(
+                "UI DL done name=dl2big.bin bytes=1310720 "
+                "total=1", 120, log1):
+            raise RuntimeError("dl2big download marker "
+                               "missing")
+        seg = log_from(off)
+        nprog = seg.count("UI DL prog name=dl2big.bin")
+        if nprog < 3:
+            raise RuntimeError(f"dl2big progress markers "
+                               f"{nprog} < 3")
+        if "pct=100" not in seg:
+            raise RuntimeError("dl2big never reached "
+                               "pct=100")
+        steps.append(f"dl2big.bin: 1.25 MiB chunked "
+                     f"download done, {nprog} progress "
+                     "markers to pct=100")
+
+        # filename* wins
+        open_url("127.0.0.1:8130/dl2name")
+        if not wait_serial(
+                f"UI DL done name=报告文件.txt "
+                f"bytes={len(want_name)} total=2", 60, log1):
+            raise RuntimeError("filename* download marker "
+                               "missing")
+        steps.append("dl2name landed as 报告文件.txt "
+                     "(RFC 5987 filename* wins)")
+
+        # over the 1.5 MiB cap: refused, nothing landed
+        open_url("127.0.0.1:8130/dl2huge.bin")
+        if not wait_serial("UI DL fail why=toobig", 60,
+                           log1):
+            raise RuntimeError("dl2huge toobig refusal "
+                               "missing")
+        steps.append("dl2huge.bin (1.75 MiB) refused "
+                     "why=toobig")
+
+        # server ignores Range: loud failure, dropped
+        open_url("127.0.0.1:8130/dl2norange.bin")
+        if not wait_serial("UI DL fail why=norange", 90,
+                           log1):
+            raise RuntimeError("dl2norange norange failure "
+                               "missing")
+        if not wait_serial(
+                "UI DL drop name=dl2norange.bin "
+                "why=norange", 30, log1):
+            raise RuntimeError("dl2norange record not "
+                               "dropped")
+        steps.append("dl2norange.bin: why=norange, "
+                     "record dropped")
+
+        # cut mid-download: partial, then resume by URL
+        off = open_url("127.0.0.1:8130/dl2cut.bin")
+        m = wait_serial_re(
+            r"UI DL partial name=dl2cut\.bin got=(\d+) "
+            r"total=700000 why=interrupt", 90, log1)
+        if not m:
+            raise RuntimeError("dl2cut partial marker "
+                               "missing")
+        cut_got = int(m.group(1))
+        if not (0 < cut_got < 700000):
+            raise RuntimeError(f"dl2cut partial got="
+                               f"{cut_got} out of range")
+        steps.append(f"dl2cut.bin cut mid-download: "
+                     f"partial got={cut_got}/700000 kept")
+        open_url("127.0.0.1:8130/dl2cut.bin")
+        if not wait_serial(
+                f"UI DL resume name=dl2cut.bin "
+                f"got={cut_got} total=700000", 60, log1):
+            raise RuntimeError("dl2cut resume marker "
+                               "missing")
+        if not wait_serial(
+                "UI DL done name=dl2cut.bin bytes=700000 "
+                "total=3", 90, log1):
+            raise RuntimeError("dl2cut resumed download "
+                               "did not finish")
+        site_txt = open(sitelog, encoding="utf-8",
+                        errors="replace").read()
+        if f"GET /dl2cut.bin -> 206 range=bytes=" \
+                f"{cut_got}-" not in site_txt:
+            raise RuntimeError(
+                f"site log has no Range resume at "
+                f"bytes={cut_got}- (wire proof missing)")
+        if "CUT" not in site_txt:
+            raise RuntimeError("site log has no CUT line")
+        steps.append("dl2cut resumed by Range from "
+                     f"got={cut_got} (site log Range "
+                     "header proves it) and finished")
+
+        # slow file: progress screenshot, Esc cancel,
+        # files-app tap resume
+        off = open_url("127.0.0.1:8130/dl2slow.bin")
+        if not wait_serial("UI DL prog name=dl2slow.bin",
+                           90, log1):
+            raise RuntimeError("dl2slow progress marker "
+                               "missing")
+        time.sleep(0.3)
+        qmp.screendump(f"/tmp/{tag}-prog.ppm")
+        qmp.key("esc")
+        m = wait_serial_re(
+            r"UI DL partial name=dl2slow\.bin got=(\d+) "
+            r"total=1310720 why=cancel", 90, log1)
+        if not m:
+            raise RuntimeError("dl2slow cancel partial "
+                               "marker missing")
+        slow_got = int(m.group(1))
+        steps.append(f"dl2slow.bin: progress strip shot, "
+                     f"Esc cancelled at got={slow_got}, "
+                     "partial kept")
+        qmp.key("esc")
+        time.sleep(0.5)
+        open_home_app(qmp, log1, "files")
+        qmp.tap(540, 240 + 5 * 180 + 75)
+        if not wait_serial("UI FILES open cat=dl", 60,
+                           log1):
+            raise RuntimeError("download category did "
+                               "not open")
+        time.sleep(0.4)
+        qmp.screendump(f"/tmp/{tag}-files.ppm")
+        # rows: dl2big, 报告文件, dl2cut, dl2slow(partial)
+        qmp.tap(540, 240 + 3 * 180 + 75)
+        if not wait_serial(
+                f"UI DL resume name=dl2slow.bin "
+                f"got={slow_got} total=1310720", 60, log1):
+            raise RuntimeError("files-app resume marker "
+                               "missing")
+        if not wait_serial(
+                "UI DL done name=dl2slow.bin "
+                "bytes=1310720 total=4", 120, log1):
+            raise RuntimeError("dl2slow files-app resume "
+                               "did not finish")
+        steps.append("files app: partial row tapped, "
+                     "dl2slow resumed and finished "
+                     "(total=4)")
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- boot 2: records reload ----------
+        qemu, qmp = start_qemu(logs["boot2"], net=False,
+                               disk=disk)
+        if not wait_serial("UI LOAD dls n=4", 60,
+                           logs["boot2"]):
+            raise RuntimeError("boot2: dls index did not "
+                               "reload with n=4")
+        if not wait_serial("UI READY state=home", 60,
+                           logs["boot2"]):
+            raise RuntimeError("boot2: never READY")
+        open_home_app(qmp, logs["boot2"], "files")
+        qmp.tap(540, 240 + 5 * 180 + 75)
+        if not wait_serial("UI FILES open cat=dl", 60,
+                           logs["boot2"]):
+            raise RuntimeError("boot2 download category "
+                               "did not open")
+        steps.append("boot2: UI LOAD dls n=4, download "
+                     "category opens after reboot")
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- host-side disk parse ----------
+        data = open(disk, "rb").read()
+        u32 = lambda b, o: struct.unpack_from("<I", b, o)[0]
+        u16 = lambda b, o: struct.unpack_from("<H", b, o)[0]
+        u64 = lambda b, o: struct.unpack_from("<Q", b, o)[0]
+        if data[0:8] != b"APHNST01":
+            raise RuntimeError("disk superblock magic wrong")
+        log_secs = u32(data, 12)
+        used = u64(data, 16)
+        dl_sec0 = log_secs + 1
+        if dl_sec0 != 24576:
+            raise RuntimeError(f"dl_sec0 {dl_sec0} != 24576")
+        hdr = data[dl_sec0 * 512:dl_sec0 * 512 + 16]
+        if hdr[0:8] != b"APDL0001" or u32(hdr, 8) != 65536:
+            raise RuntimeError("DL region header wrong")
+        att_sec0 = dl_sec0 + 65536
+        if att_sec0 != 90112 or \
+                data[att_sec0 * 512:att_sec0 * 512 + 8] != \
+                b"APATT001":
+            raise RuntimeError("ATT region moved or damaged")
+        dls_payload = None
+        off = 1
+        end = 1 + used
+        while off < end:
+            rec = data[off * 512:(off + 1) * 512]
+            if rec == b"\x00" * 512:
+                break
+            if u32(rec, 0) != 0x4352564B:
+                off += 1
+                continue
+            tsec = u32(rec, 4)
+            klen, plen, typ = u16(rec, 12), u16(rec, 14), \
+                rec[16]
+            full = data[off * 512:(off + tsec) * 512]
+            key = full[24:24 + klen].decode("ascii")
+            payload = full[24 + klen:24 + klen + plen]
+            if key == "dls":
+                crc = _zlib.crc32(full[0:20]) & 0xFFFFFFFF
+                crc = _zlib.crc32(
+                    full[24:24 + klen + plen],
+                    crc) & 0xFFFFFFFF
+                if crc != u32(rec, 20):
+                    raise RuntimeError("dls record CRC "
+                                       "mismatch")
+                dls_payload = payload if typ == 1 else None
+            off += tsec
+        if dls_payload is None or dls_payload[0] != 4 or \
+                len(dls_payload) != 1 + 4 * 208:
+            raise RuntimeError("dls payload shape wrong")
+        wants = [("dl2big.bin", want_big),
+                 ("报告文件.txt", want_name),
+                 ("dl2cut.bin", want_cut),
+                 ("dl2slow.bin", want_slow)]
+        for i, (nm, want) in enumerate(wants):
+            e = dls_payload[1 + i * 208:1 + (i + 1) * 208]
+            name = e[0:48].split(b"\x00")[0].decode("utf-8")
+            total, got, secoff = (u32(e, 176), u32(e, 180),
+                                  u32(e, 184))
+            if name != nm or total != len(want) or \
+                    got != total or e[188] != 2:
+                raise RuntimeError(
+                    f"dls entry {i} wrong: {name} "
+                    f"total={total} got={got}")
+            stored = data[(dl_sec0 + secoff) * 512:
+                          (dl_sec0 + secoff) * 512 + total]
+            if stored != want:
+                raise RuntimeError(
+                    f"region bytes for {nm} differ from "
+                    "the fixture byte for byte")
+        steps.append("host disk parse: APDL0001 ok, ATT "
+                     "unmoved at 90112, dls replays (CRC "
+                     "ok) and all four files byte-exact")
+
+        # ---------- migration: DL-S1 geometry disk ----
+        att_body = bytes(range(256)) * 40  # 10240 B
+        att_ent = bytearray(64)
+        att_ent[0:9] = b"notes.txt"
+        struct.pack_into("<I", att_ent, 52, len(att_body))
+        struct.pack_into("<I", att_ent, 56, 1)
+        atts_payload = bytes([1]) + bytes(att_ent)
+        rec, tsec = kv_record("atts", atts_payload)
+        img = bytearray(64 * 1024 * 1024)
+        img[0:512] = superblock(90111, tsec)
+        img[512:512 + len(rec)] = rec
+        img[90112 * 512:90112 * 512 + 512] = \
+            region_hdr(b"APATT001", 8192)
+        img[90113 * 512:90113 * 512 + len(att_body)] = att_body
+        img[98304 * 512:98304 * 512 + 512] = \
+            region_hdr(b"APIMG001", 32768)
+        with open(migdisk, "wb") as fh:
+            fh.write(img)
+        qemu, qmp = start_qemu(logs["mig"], net=True,
+                               disk=migdisk)
+        if not wait_serial("UI STORE migrate old=90112 "
+                           "new=24576", 60, logs["mig"]):
+            raise RuntimeError("migration marker missing")
+        if not wait_serial("UI LOAD atts n=1", 60,
+                           logs["mig"]):
+            raise RuntimeError("migrated disk lost its "
+                               "attachment index")
+        if not wait_serial("UI READY state=home", 60,
+                           logs["mig"]):
+            raise RuntimeError("mig boot never READY")
+        steps.append("migration: old geometry 90112 -> "
+                     "24576, attachment index kept")
+        open_home_app(qmp, logs["mig"], "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        type_rich(qmp, "127.0.0.1:8130/dl.bin")
+        qmp.key("ret")
+        if not wait_serial(
+                f"UI DL done name=dl.bin "
+                f"bytes={len(want_small)} total=1", 60,
+                logs["mig"]):
+            raise RuntimeError("post-migration download "
+                               "missing")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        qemu, qmp = start_qemu(logs["mig2"], net=False,
+                               disk=migdisk)
+        if not wait_serial("UI LOAD atts n=1", 60,
+                           logs["mig2"]):
+            raise RuntimeError("mig2 lost attachment index")
+        if not wait_serial("UI LOAD dls n=1", 60,
+                           logs["mig2"]):
+            raise RuntimeError("mig2 lost download index")
+        if not wait_serial("UI READY state=home", 60,
+                           logs["mig2"]):
+            raise RuntimeError("mig2 never READY")
+        steps.append("migration reboot: atts n=1 and "
+                     "dls n=1 both reload; new download "
+                     "worked on the migrated disk")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        mdata = open(migdisk, "rb").read()
+        if mdata[90113 * 512:90113 * 512 + len(att_body)] != \
+                att_body:
+            raise RuntimeError("migrated attachment bytes "
+                               "damaged")
+
+        # ---------- full: 32 records refuse ----------
+        payload = bytearray([32])
+        for i in range(32):
+            e = bytearray(208)
+            nm = f"f{i:02d}.bin".encode("ascii")
+            e[0:len(nm)] = nm
+            struct.pack_into("<I", e, 176, 10)
+            struct.pack_into("<I", e, 180, 10)
+            struct.pack_into("<I", e, 184, 1 + i)
+            e[188] = 2
+            payload += e
+        rec, tsec = kv_record("dls", bytes(payload))
+        img = bytearray(64 * 1024 * 1024)
+        img[0:512] = superblock(24575, tsec)
+        img[512:512 + len(rec)] = rec
+        img[24576 * 512:24576 * 512 + 512] = \
+            region_hdr(b"APDL0001", 65536)
+        img[90112 * 512:90112 * 512 + 512] = \
+            region_hdr(b"APATT001", 8192)
+        img[98304 * 512:98304 * 512 + 512] = \
+            region_hdr(b"APIMG001", 32768)
+        with open(fulldisk, "wb") as fh:
+            fh.write(img)
+        qemu, qmp = start_qemu(logs["full"], net=True,
+                               disk=fulldisk)
+        if not wait_serial("UI LOAD dls n=32", 60,
+                           logs["full"]):
+            raise RuntimeError("full disk dls n=32 not "
+                               "loaded")
+        if not wait_serial("UI READY state=home", 60,
+                           logs["full"]):
+            raise RuntimeError("full boot never READY")
+        open_home_app(qmp, logs["full"], "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        type_rich(qmp, "127.0.0.1:8130/dl.bin")
+        qmp.key("ret")
+        if not wait_serial("UI DL fail why=full", 60,
+                           logs["full"]):
+            raise RuntimeError("33rd download not refused "
+                               "why=full")
+        steps.append("full: 32 records loaded, 33rd "
+                     "download refused why=full")
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        for nm in ("prog", "files"):
+            ppm_to_png(f"/tmp/{tag}-{nm}.ppm",
+                       os.path.join(RESULTS,
+                                    f"{tag}-{nm}.png"))
+        rc = 0
+        print("UI DRIVE DL2 PASS")
+        for s2 in steps:
+            print(" -", s2)
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                pass
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -32268,6 +32848,8 @@ if __name__ == "__main__":
         sys.exit(main_tabs2())
     if len(sys.argv) > 1 and sys.argv[1] == "dl":
         sys.exit(main_dl())
+    if len(sys.argv) > 1 and sys.argv[1] == "dl2":
+        sys.exit(main_dl2())
     if len(sys.argv) > 1 and sys.argv[1] == "hist":
         sys.exit(main_hist())
     if len(sys.argv) > 1 and sys.argv[1] == "flexprobe":

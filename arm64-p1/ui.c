@@ -11847,6 +11847,45 @@ static void atttab_load(void);
 static int att_store(const char *name, const u8 *data, int len);
 static int att_read(int idx, u8 *buf, int cap);
 
+/* ---------- DL-S2: download region (DL) ----------
+   Downloads get their own region and quota, decoupled
+   from the mail-attachment ATT region above: carved in
+   front of ATT (IMG/ATT positions unchanged), 32 MiB,
+   at most DL_MAX records, one file <= DL_MAX_BYTES.
+   A record is also the resume state: name + URL +
+   total/got + region offset + state (1 partial,
+   2 done), persisted under the kv key "dls" on every
+   chunk, so an interrupted download survives reboot
+   and resumes by Range - from the browser (same URL
+   again) or by tapping its row in the files app.
+   The region/index implementation sits with the ATT
+   code further down; the download engine sits with
+   the DL-S1 block in the browser section. */
+#define DL_MAX 32
+#define DL_MAX_BYTES (1536 * 1024)
+#define DL_SECTORS 65536 /* 32 MiB region */
+#define DL_ENT_BYTES 208
+struct dl_rec {
+    char name[48];
+    char url[128]; /* empty when the URL was too long
+                      to record: no resume identity */
+    u32 total;
+    u32 got;
+    u32 secoff; /* relative to the region base */
+    u8 state;   /* 1 partial, 2 done */
+};
+static struct dl_rec g_dltab[DL_MAX];
+static int g_dl_n;
+static u64 g_dl_sec0; /* first region sector, 0 = none */
+static void dl_region_init(void);
+static void dltab_load(void);
+static int dltab_save(void);
+static void dl_files_resume(int idx);
+/* block layer (defined with the store, further down) */
+static int blk_read(u64 sector, int nsec, u8 *buf);
+static int blk_write(u64 sector, int nsec, const u8 *buf);
+static int blk_flush(void);
+
 /* ---------- mail client (page 27, MAIL-S1) ----------
    The guest's first real POP3 session, spoken over the
    NET-S1 TCP client to a test mailbox (tools/pop3-server.py
@@ -16724,15 +16763,18 @@ static void theme_hit(int tx, int ty)
    picture jumps to the gallery at that picture, a note jumps
    to its editor, the package jumps to the store. Everything
    is memory-resident; the root footer says so. */
-static const char *FILES_CATS[5] = {"图片", "应用", "文档",
-                                    "本机存储", "附件"};
-static const char *FILES_CAT_IDS[5] = {"img", "app", "doc",
-                                       "store", "att"};
-static const u32 FILES_CAT_COL[5] = {PX(244, 114, 182),
+static const char *FILES_CATS[6] = {"图片", "应用", "文档",
+                                    "本机存储", "附件",
+                                    "下载"};
+static const char *FILES_CAT_IDS[6] = {"img", "app", "doc",
+                                       "store", "att",
+                                       "dl"};
+static const u32 FILES_CAT_COL[6] = {PX(244, 114, 182),
                                      PX(168, 85, 247),
                                      PX(245, 158, 11),
                                      PX(14, 165, 233),
-                                     PX(96, 165, 250)};
+                                     PX(96, 165, 250),
+                                     PX(52, 211, 153)};
 static int files_cat_count(int cat)
 {
     if (cat == 0)
@@ -16743,11 +16785,14 @@ static int files_cat_count(int cat)
         return store_nkeys(); /* PERSIST-S2 */
     if (cat == 4)
         return g_att_n; /* MAIL-S3: saved attachments */
+    if (cat == 5)
+        return g_dl_n; /* DL-S2: download records */
     return g_notes_n;
 }
 /* PERSIST-S2: the entry shown in the store detail view
-   (g_files_view == 6; view 5 is the MAIL-S3 attachment
-   category since MAIL-S3) */
+   (g_files_view == 7 since DL-S2 added the download
+   category as view 6; view 5 is the MAIL-S3 attachment
+   category) */
 static int g_files_kv_sel;
 
 #define FILES_ROW_Y0 240
@@ -16757,7 +16802,7 @@ static void draw_files_root(void)
 {
     int i;
     draw_app_header("文件");
-    for (i = 0; i < 5; i++) {
+    for (i = 0; i < 6; i++) {
         int y = FILES_ROW_Y0 + i * FILES_ROW_PITCH;
         char sub[24];
         fill_round_rect(60, y, UI_W - 120, FILES_ROW_H, 28,
@@ -16827,6 +16872,36 @@ static void draw_files_list(void)
             s_copy(sz, "");
             s_cat_int(sz, (int)g_atttab[i].bytes);
             s_cat(sz, " 字节");
+            draw_text(100, y + 92, 1, PX(148, 163, 184), sz);
+        }
+    } else if (cat == 5) {
+        /* DL-S2: download records from the DL region
+           index - done files with their byte count,
+           partial ones with progress and the resume
+           affordance (tap the row) */
+        if (g_dl_n == 0)
+            draw_text_c(UI_W / 2, 800, 2, PX(148, 163, 184),
+                        "无下载");
+        for (i = 0; i < g_dl_n; i++) {
+            int y = FILES_SUB_Y0 + i * FILES_SUB_PITCH;
+            struct dl_rec *r = &g_dltab[i];
+            if (y + FILES_SUB_H > 2320)
+                break;
+            fill_round_rect(60, y, UI_W - 120, FILES_SUB_H, 24,
+                            PX(30, 38, 70));
+            draw_text_trunc(100, y + 30, 2, COL_WHITE,
+                            r->name, UI_W - 200);
+            s_copy(sz, "");
+            if (r->state == 2) {
+                s_cat_int(sz, (int)r->total);
+                s_cat(sz, " 字节 · 已完成");
+            } else {
+                s_cat(sz, "已下载 ");
+                s_cat_int(sz, (int)r->got);
+                s_cat(sz, "/");
+                s_cat_int(sz, (int)r->total);
+                s_cat(sz, " 字节 · 点按续传");
+            }
             draw_text(100, y + 92, 1, PX(148, 163, 184), sz);
         }
     } else if (cat == 3) {
@@ -16933,7 +17008,7 @@ static void draw_files(void)
 {
     if (g_files_view == 0)
         draw_files_root();
-    else if (g_files_view == 6)
+    else if (g_files_view == 7)
         draw_files_detail();
     else
         draw_files_list();
@@ -16951,7 +17026,7 @@ static void files_hit(int tx, int ty)
 {
     int i;
     if (g_files_view == 0) {
-        for (i = 0; i < 5; i++) {
+        for (i = 0; i < 6; i++) {
             int y = FILES_ROW_Y0 + i * FILES_ROW_PITCH;
             if (tx >= 60 && tx < UI_W - 60 && ty >= y &&
                 ty < y + FILES_ROW_H) {
@@ -16966,7 +17041,7 @@ static void files_hit(int tx, int ty)
         }
         return;
     }
-    if (g_files_view == 6)
+    if (g_files_view == 7)
         return; /* PERSIST-S2: the store detail view is
                    read-only; the back key returns to root */
     {
@@ -16992,6 +17067,17 @@ static void files_hit(int tx, int ty)
             } else if (cat == 1) {
                 u_puts("UI FILES jump store\n");
                 open_app(7);
+            } else if (cat == 5) {
+                /* DL-S2: a partial download resumes on
+                   tap; a done one just reports itself
+                   (no detail view, like attachments) */
+                if (g_dltab[i].state == 1) {
+                    dl_files_resume(i);
+                } else {
+                    u_puts("UI FILES dl i=");
+                    u_dec((u64)i);
+                    u_puts(" state=done\n");
+                }
             } else if (cat == 4) {
                 /* MAIL-S3: attachments are listed with
                    their real names and sizes; there is no
@@ -17000,7 +17086,7 @@ static void files_hit(int tx, int ty)
                 /* PERSIST-S2: open the store entry read-only */
                 int istxt;
                 g_files_kv_sel = i;
-                g_files_view = 6;
+                g_files_view = 7;
                 istxt = store_entry_text(
                     i, files_body, (int)sizeof files_body);
                 u_puts("UI FILES kv key=");
@@ -22416,6 +22502,50 @@ static int g_fetch_method; /* 0 GET, 1 POST */
 static char g_fetch_body[WEB_FBODY_MAX];
 static int g_fetch_body_len;
 
+/* DL-S2: the pending Range request. The download
+   engine arms these around one serial chunk fetch
+   (web_fetch_once) and clears them right after, so
+   page loads and subresources never carry a Range
+   header; the GET request builders below (proxy form,
+   origin form, and the https origin request in
+   tls_https_get) append it when armed. */
+static int g_req_range_from = -1;
+static int g_req_range_to = -1;
+static int web_range_hdr(char *req, int n, int cap)
+{
+    const char *s;
+    int v, tl;
+    char tmp[12];
+    if (g_req_range_from < 0 || n + 40 >= cap)
+        return n;
+    for (s = "Range: bytes="; *s; s++)
+        req[n++] = *s;
+    v = g_req_range_from;
+    tl = 0;
+    if (!v)
+        tmp[tl++] = '0';
+    while (v) {
+        tmp[tl++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    while (tl > 0)
+        req[n++] = tmp[--tl];
+    req[n++] = '-';
+    v = g_req_range_to;
+    tl = 0;
+    if (!v)
+        tmp[tl++] = '0';
+    while (v) {
+        tmp[tl++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    while (tl > 0)
+        req[n++] = tmp[--tl];
+    req[n++] = '\r';
+    req[n++] = '\n';
+    return n;
+}
+
 /* build the proxy-form GET request for url into req
    (cap bytes incl. NUL); returns its length. Shared by
    web_http_once and the TCP-S2 parallel fetch engine,
@@ -22436,6 +22566,7 @@ static int web_build_req(const char *url, char *req, int cap)
         req[n++] = *s;
     for (s = "\r\n"; *s; s++)
         req[n++] = *s;
+    n = web_range_hdr(req, n, cap); /* DL-S2 */
     {
         /* COOKIE-S1: the jar's Cookie header for this
            URL, when it fits whole */
@@ -22562,6 +22693,7 @@ static int web_build_req_o(const char *url, char *req,
         req[n++] = *s;
     for (s = "\r\n"; *s; s++)
         req[n++] = *s;
+    n = web_range_hdr(req, n, cap); /* DL-S2 */
     {
         static char ckh[1024];
         int cl = cookie_header(url, ckh, (int)sizeof(ckh));
@@ -23993,6 +24125,19 @@ static int g_resp_hdrs_len;
 static char g_resp_ctype[64];
 static char g_resp_disp_name[64];
 static int g_resp_disp_att;
+/* DL-S2: framing facts the download engine reads -
+   the declared Content-Length (-1 = none/chunked),
+   whether the body arrived chunked and de-chunked
+   whole, the raw response byte count (a buffer-full
+   response is a truncated prefix), and the
+   Content-Range triple of a 206 (-1 = absent) */
+static int g_resp_clen;
+static int g_resp_chunked;
+static int g_resp_chunked_ok;
+static int g_resp_raw_total;
+static int g_resp_cr_start;
+static int g_resp_cr_end;
+static int g_resp_cr_total;
 
 /* split a complete HTTP response sitting in net_httpbuf
    (total bytes): status out, Location into loc, and
@@ -24009,6 +24154,13 @@ static int web_split_response(int total, char *loc, int loccap)
     g_resp_ctype[0] = 0;
     g_resp_disp_name[0] = 0;
     g_resp_disp_att = 0;
+    g_resp_clen = -1;
+    g_resp_chunked = 0;
+    g_resp_chunked_ok = 0;
+    g_resp_raw_total = total;
+    g_resp_cr_start = -1;
+    g_resp_cr_end = -1;
+    g_resp_cr_total = -1;
     for (i = 0; i + 3 < total; i++) {
         if (net_httpbuf[i] == '\r' && net_httpbuf[i + 1] == '\n' &&
             net_httpbuf[i + 2] == '\r' && net_httpbuf[i + 3] == '\n') {
@@ -24056,10 +24208,13 @@ static int web_split_response(int total, char *loc, int loccap)
     {
         int dechunked = 0;
         if (web_resp_chunked(net_httpbuf, hoff)) {
-            int d = web_dechunk(net_httpbuf, hoff, total);
+            int d;
+            g_resp_chunked = 1;
+            d = web_dechunk(net_httpbuf, hoff, total);
             if (d >= 0) {
                 blen = d;
                 dechunked = 1;
+                g_resp_chunked_ok = 1;
                 u_puts("UI WEB chunked body=");
                 u_dec((u64)blen);
                 u_putc('\n');
@@ -24108,6 +24263,7 @@ static int web_split_response(int total, char *loc, int loccap)
                     cl = cl * 10 + (net_httpbuf[j] - '0');
                     j++;
                 }
+                g_resp_clen = cl; /* DL-S2 */
                 if (cl >= 0 && cl < blen)
                     blen = cl;
                 break;
@@ -24231,7 +24387,73 @@ body_framed:
                         break;
                     }
                 }
-                for (j = v; j + 9 <= p; j++) {
+                /* DL-S2: filename*= (RFC 5987
+                   charset'lang'percent-encoded) wins
+                   over filename= when its charset is
+                   one we decode (UTF-8 / US-ASCII);
+                   any other charset falls through to
+                   the plain parameter below */
+                for (j = v; j + 10 <= p; j++) {
+                    int q1, q2, k, okc;
+                    if (!web_ci_word(net_httpbuf + j,
+                                     "filename*=", 10))
+                        continue;
+                    j += 10;
+                    while (j < p && net_httpbuf[j] == ' ')
+                        j++;
+                    q1 = j;
+                    while (q1 < p && net_httpbuf[q1] != '\'')
+                        q1++;
+                    q2 = q1 + 1;
+                    while (q2 < p && net_httpbuf[q2] != '\'')
+                        q2++;
+                    if (q1 >= p || q2 >= p)
+                        break;
+                    okc = (q1 - j == 5 &&
+                           web_ci_word(net_httpbuf + j,
+                                       "utf-8", 5)) ||
+                          (q1 - j == 8 &&
+                           web_ci_word(net_httpbuf + j,
+                                       "us-ascii", 8)) ||
+                          (q1 - j == 5 &&
+                           web_ci_word(net_httpbuf + j,
+                                       "ascii", 5));
+                    if (!okc)
+                        break;
+                    k = 0;
+                    j = q2 + 1;
+                    while (j < p && net_httpbuf[j] != ';' &&
+                           k < (int)sizeof(
+                                   g_resp_disp_name) - 1) {
+                        u8 c = net_httpbuf[j++];
+                        if (c == '%' && j + 1 < p) {
+                            int h1 = -1, h2 = -1;
+                            u8 a = net_httpbuf[j];
+                            u8 b = net_httpbuf[j + 1];
+                            if (a >= '0' && a <= '9')
+                                h1 = a - '0';
+                            else if (a >= 'a' && a <= 'f')
+                                h1 = a - 'a' + 10;
+                            else if (a >= 'A' && a <= 'F')
+                                h1 = a - 'A' + 10;
+                            if (b >= '0' && b <= '9')
+                                h2 = b - '0';
+                            else if (b >= 'a' && b <= 'f')
+                                h2 = b - 'a' + 10;
+                            else if (b >= 'A' && b <= 'F')
+                                h2 = b - 'A' + 10;
+                            if (h1 >= 0 && h2 >= 0) {
+                                c = (u8)(h1 * 16 + h2);
+                                j += 2;
+                            }
+                        }
+                        g_resp_disp_name[k++] = (char)c;
+                    }
+                    g_resp_disp_name[k] = 0;
+                    break;
+                }
+                for (j = v; !g_resp_disp_name[0] &&
+                     j + 9 <= p; j++) {
                     if (!web_ci_word(net_httpbuf + j,
                                      "filename=", 9))
                         continue;
@@ -24265,6 +24487,51 @@ body_framed:
                         g_resp_disp_name[k] = 0;
                     }
                     break;
+                }
+            } else if (p - ls > 14 &&
+                       web_ci_word(net_httpbuf + ls,
+                                   "content-range:",
+                                   14)) {
+                /* DL-S2: bytes <start>-<end>/<total>
+                   (total may be '*'); the download
+                   engine validates start/total against
+                   its record before appending */
+                int v = ls + 14, vals[3], vi;
+                while (v < p && net_httpbuf[v] == ' ')
+                    v++;
+                if (v + 6 <= p &&
+                    web_ci_word(net_httpbuf + v,
+                                "bytes ", 6)) {
+                    v += 6;
+                    for (vi = 0; vi < 3; vi++) {
+                        int val = -1;
+                        while (v < p &&
+                               net_httpbuf[v] == ' ')
+                            v++;
+                        if (v < p && net_httpbuf[v] == '*') {
+                            v++;
+                        } else {
+                            val = 0;
+                            while (v < p &&
+                                   net_httpbuf[v] >= '0' &&
+                                   net_httpbuf[v] <= '9') {
+                                val = val * 10 +
+                                      (net_httpbuf[v] -
+                                       '0');
+                                v++;
+                            }
+                        }
+                        vals[vi] = val;
+                        if (vi == 0 && v < p &&
+                            net_httpbuf[v] == '-')
+                            v++;
+                        else if (vi == 1 && v < p &&
+                                 net_httpbuf[v] == '/')
+                            v++;
+                    }
+                    g_resp_cr_start = vals[0];
+                    g_resp_cr_end = vals[1];
+                    g_resp_cr_total = vals[2];
                 }
             }
             p += 2;
@@ -25182,6 +25449,8 @@ have_tunnel:
         req[n++] = *s;
     for (s = "\r\n"; *s; s++)
         req[n++] = *s;
+    if (g_fetch_method == 0)
+        n = web_range_hdr(req, n, (int)sizeof(req));
     {
         /* COOKIE-S1: the jar's Cookie header for this
            URL, when it fits whole (Secure cookies are
@@ -53825,11 +54094,12 @@ static void web_bmk_toggle(const char *url,
    - no Content-Type at all -> page, as before (the
      parser sniffs as it always did).
 
-   The file lands in the MAIL-S3 ATT region through
-   att_store itself (no second store): same index, same
-   limits (one file <= ATT_MAX_BYTES = 64 KiB, at most
-   ATT_MAX = 8 files), so downloads sit in the files
-   app's attachment category next to mail attachments.
+   DL-S1 landed the file in the MAIL-S3 ATT region
+   through att_store (one file <= 64 KiB, at most 8
+   files shared with mail attachments); DL-S2 moves
+   downloads to their own DL region and quota (see
+   the engine block below web_dl_dedup) and lists
+   them in the files app's download category.
    The name is the disposition's filename= when it has
    one, else the URL's last path segment (percent-decoded,
    query/fragment cut), else "download.bin"; it is
@@ -53845,9 +54115,9 @@ static void web_bmk_toggle(const char *url,
    keeps naming the page the user was on (the address
    bar is restored to it), and the session stack keeps
    the entry web_navigate already pushed - the same
-   treatment error pages get. Loads are synchronous in
-   this browser, so there is no progress state anywhere
-   and none is faked here. */
+   treatment error pages get. DL-S1 had no progress
+   state (synchronous load, nothing faked); DL-S2's
+   chunk loop draws real per-chunk progress. */
 
 static int web_dl_is_download(void)
 {
@@ -53946,8 +54216,8 @@ static void web_dl_name(const char *url, char *out,
 static int web_dl_taken(const char *name)
 {
     int i;
-    for (i = 0; i < g_att_n; i++)
-        if (s_eq(g_atttab[i].name, name))
+    for (i = 0; i < g_dl_n; i++)
+        if (s_eq(g_dltab[i].name, name))
             return 1;
     return 0;
 }
@@ -54002,33 +54272,477 @@ static int web_dl_dedup(char *name, int cap)
     return -1;
 }
 
+/* ================= DL-S2: chunked download engine =====
+   DL-S1 landed whatever one response carried (the
+   256 KiB fetch buffer bounded it, the ATT quota
+   capped it at 64 KiB). DL-S2: the file lands in the
+   DL region under its own quota (DL_MAX records,
+   DL_MAX_BYTES each), and a body larger than the
+   fetch buffer is pulled in Range chunks of
+   DL_CHUNK bytes through the same serial fetch
+   (web_fetch_once with the Range header armed), each
+   chunk written to the region and the record's got
+   persisted before the next request - so a transport
+   failure, a cancel (Esc, or a tap on the status
+   strip, polled between chunks), or a reboot leaves
+   a partial record that resumes where it stopped:
+   navigating to the same URL again, or tapping the
+   partial row in the files app, re-enters the chunk
+   loop at got. Every chunk is validated against the
+   record (206 Content-Range start must equal got,
+   total must not change); a server that answers a
+   Range request with 200 does not support resume -
+   at got=0 a whole body in hand is stored as the
+   explicit re-download, anything else fails loud
+   (why=norange) and the record is dropped, since it
+   could never resume. Progress is spoken per chunk
+   (UI DL prog) and drawn in the browser status strip
+   (or over the files list when resumed from there).
+   Input that arrives during a download is drained
+   and dropped between chunks (only Esc / strip tap
+   act) - stated, not silent: the markers say
+   why=cancel. */
+#define DL_CHUNK (192 * 1024)
+static char g_dl_prog[128];
+static int g_dl_prog_pct = -1;
+static int g_dl_prog_ctx; /* 0 browser, 1 files app */
+static u8 dl_stage[512] __attribute__((aligned(16)));
+
+static u32 dl_highwater(void)
+{
+    u32 hw = 1;
+    int i;
+    for (i = 0; i < g_dl_n; i++) {
+        u32 end = g_dltab[i].secoff +
+                  (g_dltab[i].total + 511) / 512;
+        if (end > hw)
+            hw = end;
+    }
+    return hw;
+}
+
+/* write len bytes at byte offset off inside the DL
+   region (read-modify-write on partial sectors);
+   flushed before return, so the index commit that
+   follows never points at unwritten bytes */
+static int dl_write_at(u32 off, const u8 *data, int len)
+{
+    while (len > 0) {
+        u32 sec = off / 512;
+        int so = (int)(off % 512);
+        int chunk = 512 - so;
+        if (chunk > len)
+            chunk = len;
+        if (so == 0 && chunk == 512) {
+            /* whole sectors straight from the body */
+            int nsec = len / 512;
+            if (blk_write(g_dl_sec0 + sec, nsec,
+                          data) != 0)
+                return -1;
+            off += (u32)nsec * 512;
+            data += nsec * 512;
+            len -= nsec * 512;
+            continue;
+        }
+        if (blk_read(g_dl_sec0 + sec, 1, dl_stage) != 0)
+            return -1;
+        {
+            int k;
+            for (k = 0; k < chunk; k++)
+                dl_stage[so + k] = data[k];
+        }
+        if (blk_write(g_dl_sec0 + sec, 1, dl_stage) != 0)
+            return -1;
+        off += (u32)chunk;
+        data += chunk;
+        len -= chunk;
+    }
+    blk_flush();
+    return 0;
+}
+
+static void dl_prog_draw(void)
+{
+    if (g_dl_prog_ctx == 1) {
+        draw_files_list();
+        fill_round_rect(60, 2120, UI_W - 120, 130, 24,
+                        PX(15, 23, 42));
+        draw_text_trunc(100, 2148, 1, COL_WHITE,
+                        g_dl_prog, UI_W - 200);
+        fill_rect(100, 2206, UI_W - 200, 10,
+                  PX(30, 41, 59));
+        if (g_dl_prog_pct > 0)
+            fill_rect(100, 2206,
+                      (UI_W - 200) * g_dl_prog_pct / 100,
+                      10, PX(52, 211, 153));
+    } else {
+        draw_browser();
+    }
+    present();
+}
+
+static void dl_progress(struct dl_rec *r)
+{
+    int pct = r->total
+                  ? (int)((u64)r->got * 100 / r->total)
+                  : 100;
+    u_puts("UI DL prog name=");
+    u_puts(r->name);
+    u_puts(" got=");
+    u_dec((u64)r->got);
+    u_puts(" total=");
+    u_dec((u64)r->total);
+    u_puts(" pct=");
+    u_dec((u64)pct);
+    u_putc('\n');
+    g_dl_prog[0] = 0;
+    s_cat(g_dl_prog, "下载中 ");
+    s_cat(g_dl_prog, r->name);
+    s_cat(g_dl_prog, " · ");
+    s_cat_int(g_dl_prog, pct);
+    s_cat(g_dl_prog, "% · ");
+    s_cat_int(g_dl_prog, (int)r->got);
+    s_cat(g_dl_prog, "/");
+    s_cat_int(g_dl_prog, (int)r->total);
+    s_cat(g_dl_prog, " 字节 · Esc 取消");
+    g_dl_prog_pct = pct;
+    dl_prog_draw();
+}
+
+/* between chunks: drain input, act only on cancel
+   (Esc, or a tap on the browser status strip) */
+static int dl_cancel_poll(void)
+{
+    int cancel = 0;
+    input_poll();
+    if (ev_esc)
+        cancel = 1;
+    if (ev_tap && g_dl_prog_ctx == 0 &&
+        ev_tap_y >= 296 && ev_tap_y < 368)
+        cancel = 1;
+    ev_esc = 0;
+    ev_tap = 0;
+    ev_press = 0;
+    ev_release = 0;
+    ev_gesture = 0;
+    ev_dragend = 0;
+    ev_drag_dx = 0;
+    ev_drag_dy = 0;
+    return cancel;
+}
+
+static void dl_drop(int idx, const char *why)
+{
+    int i;
+    u_puts("UI DL drop name=");
+    u_puts(g_dltab[idx].name);
+    u_puts(" why=");
+    u_puts(why);
+    u_putc('\n');
+    for (i = idx; i + 1 < g_dl_n; i++)
+        g_dltab[i] = g_dltab[i + 1];
+    g_dl_n--;
+    dltab_save();
+}
+
+/* one Range chunk fetch through the serial path;
+   redirects are the caller's walk (loc out) */
+static int dl_fetch_range(const char *url, u32 from,
+                          u32 to, char *loc, int loccap)
+{
+    int st;
+    g_req_range_from = (int)from;
+    g_req_range_to = (int)to;
+    st = web_fetch_once(url, loc, loccap);
+    g_req_range_from = -1;
+    g_req_range_to = -1;
+    return st;
+}
+
+/* the chunk loop: pull record idx from got to total.
+   Returns 0 done, 1 partial kept (interrupt/cancel),
+   -1 failed (record dropped or never usable).
+   The outcome text is left in g_web_err with
+   g_web_state set (4 notice / 2 error) for the
+   browser; the files-app caller redraws its list. */
+static int dl_run(int idx, const char *url0)
+{
+    static char cur[WEB_URL_MAX], nxt[WEB_URL_MAX],
+        loc[WEB_URL_MAX];
+    struct dl_rec *r = &g_dltab[idx];
+    int hops = 0;
+    web_scopy(cur, url0, WEB_URL_MAX);
+    while (r->got < r->total) {
+        u32 to;
+        int st;
+        if (dl_cancel_poll()) {
+            u_puts("UI DL partial name=");
+            u_puts(r->name);
+            u_puts(" got=");
+            u_dec((u64)r->got);
+            u_puts(" total=");
+            u_dec((u64)r->total);
+            u_puts(" why=cancel\n");
+            web_set_err("下载已取消 · 已保存进度");
+            return 1;
+        }
+        to = r->got + DL_CHUNK;
+        if (to > r->total)
+            to = r->total;
+        st = dl_fetch_range(cur, r->got, to - 1, loc,
+                            (int)sizeof(loc));
+        if (st >= 300 && st < 400 && loc[0] &&
+            hops < 5) {
+            if (web_resolve(cur, loc, nxt) != 0)
+                break;
+            u_puts("UI DL redir url=");
+            u_puts(nxt);
+            u_putc('\n');
+            web_scopy(cur, nxt, WEB_URL_MAX);
+            hops++;
+            continue;
+        }
+        if (st == 206) {
+            int body = g_http_len;
+            if (g_resp_cr_start >= 0 &&
+                g_resp_cr_start != (int)r->got) {
+                u_puts("UI DL partial name=");
+                u_puts(r->name);
+                u_puts(" got=");
+                u_dec((u64)r->got);
+                u_puts(" total=");
+                u_dec((u64)r->total);
+                u_puts(" why=range\n");
+                web_set_err("下载中断 · 已保存进度");
+                return 1;
+            }
+            if (g_resp_cr_total > 0 &&
+                g_resp_cr_total != (int)r->total) {
+                /* the file changed under the partial:
+                   appending would corrupt it */
+                u_puts("UI DL fail why=changed\n");
+                dl_drop(idx, "changed");
+                web_set_err("下载失败 · 文件已变化");
+                return -1;
+            }
+            if (body <= 0)
+                break; /* no progress: interrupt below */
+            if (r->got + (u32)body > r->total)
+                body = (int)(r->total - r->got);
+            if (dl_write_at(r->secoff * 512 + r->got,
+                            (const u8 *)g_http_body,
+                            body) != 0) {
+                u_puts("UI DL fail why=io\n");
+                web_set_err("下载失败 · 写入错误");
+                return -1;
+            }
+            r->got += (u32)body;
+            dltab_save();
+            dl_progress(r);
+            continue;
+        }
+        if (st == 200) {
+            /* the server ignored Range: no resume is
+               possible against it. At got=0 with the
+               whole body in hand, store it as the
+               explicit re-download; otherwise fail
+               loud and drop the record. */
+            int complete =
+                g_resp_chunked_ok ||
+                (g_resp_clen >= 0 &&
+                 g_http_len >= g_resp_clen) ||
+                (g_resp_clen < 0 && !g_resp_chunked &&
+                 g_resp_raw_total < NET_HTTP_CAP);
+            if (r->got == 0 && complete &&
+                g_http_len == (int)r->total &&
+                dl_write_at(r->secoff * 512,
+                            (const u8 *)g_http_body,
+                            g_http_len) == 0) {
+                r->got = r->total;
+                u_puts("UI DL norange name=");
+                u_puts(r->name);
+                u_puts(" redownload=1\n");
+                break;
+            }
+            u_puts("UI DL fail why=norange\n");
+            dl_drop(idx, "norange");
+            web_set_err("下载失败 · 服务器不支持续传");
+            return -1;
+        }
+        if (st == 416 && r->got >= r->total)
+            break;
+        break; /* transport failure / other status */
+    }
+    if (r->got >= r->total) {
+        r->state = 2;
+        dltab_save();
+        u_puts("UI DL done name=");
+        u_puts(r->name);
+        u_puts(" bytes=");
+        u_dec((u64)r->total);
+        u_puts(" total=");
+        u_dec((u64)g_dl_n);
+        u_putc('\n');
+        g_web_err[0] = 0;
+        s_cat(g_web_err, "已下载 ");
+        s_cat(g_web_err, r->name);
+        s_cat(g_web_err, " · 见文件应用");
+        g_web_state = 4;
+        return 0;
+    }
+    u_puts("UI DL partial name=");
+    u_puts(r->name);
+    u_puts(" got=");
+    u_dec((u64)r->got);
+    u_puts(" total=");
+    u_dec((u64)r->total);
+    u_puts(" why=interrupt\n");
+    web_set_err("下载中断 · 已保存进度");
+    return 1;
+}
+
+/* resume record idx (browser same-URL navigation or
+   files-app tap); ctx selects the progress surface */
+static int dl_resume_idx(int idx, int ctx)
+{
+    struct dl_rec *r = &g_dltab[idx];
+    int rc;
+    if (!r->url[0]) {
+        u_puts("UI DL noresume name=");
+        u_puts(r->name);
+        u_putc('\n');
+        return -1;
+    }
+    u_puts("UI DL resume name=");
+    u_puts(r->name);
+    u_puts(" got=");
+    u_dec((u64)r->got);
+    u_puts(" total=");
+    u_dec((u64)r->total);
+    u_putc('\n');
+    g_dl_prog_ctx = ctx;
+    if (ctx == 0) {
+        g_web_state = 3;
+        dl_progress(r);
+    }
+    rc = dl_run(idx, r->url);
+    g_dl_prog[0] = 0;
+    g_dl_prog_pct = -1;
+    return rc;
+}
+
+static void dl_files_resume(int idx)
+{
+    dl_resume_idx(idx, 1);
+    draw_files_list();
+    present();
+}
+
+/* the partial record for this exact URL, or -1 */
+static int web_dl_partial_for(const char *url)
+{
+    int i;
+    for (i = 0; i < g_dl_n; i++)
+        if (g_dltab[i].state == 1 &&
+            g_dltab[i].url[0] &&
+            s_eq(g_dltab[i].url, url))
+            return i;
+    return -1;
+}
+
 static void web_download(const char *url)
 {
     char name[48];
+    int total = g_resp_clen;
+    int complete, prefix = 0, idx;
+    struct dl_rec *r;
     web_dl_name(url, name, (int)sizeof(name));
+    complete = g_resp_chunked_ok ||
+               (total >= 0 && g_http_len >= total) ||
+               (total < 0 && !g_resp_chunked &&
+                g_resp_raw_total < NET_HTTP_CAP);
     u_puts("UI DL start name=");
     u_puts(name);
     u_puts(" bytes=");
-    u_dec((u64)g_http_len);
+    u_dec((u64)(total >= 0 ? total : g_http_len));
     u_putc('\n');
-    if (g_http_len <= 0) {
-        u_puts("UI DL fail why=empty\n");
-        web_set_err("下载失败 · 空文件");
-        return;
-    }
-    if (g_http_len > ATT_MAX_BYTES) {
-        u_puts("UI DL fail why=toobig\n");
-        web_set_err("下载失败 · 文件过大");
-        return;
-    }
-    if (!g_store_ok || !g_att_sec0) {
+    if (!g_store_ok || !g_dl_sec0) {
         u_puts("UI DL fail why=nostore\n");
         web_set_err("下载失败 · 无本机存储区");
         return;
     }
-    if (g_att_n >= ATT_MAX) {
+    if (complete && g_http_len <= 0) {
+        u_puts("UI DL fail why=empty\n");
+        web_set_err("下载失败 · 空文件");
+        return;
+    }
+    if (total > DL_MAX_BYTES) {
+        u_puts("UI DL fail why=toobig\n");
+        web_set_err("下载失败 · 文件过大");
+        return;
+    }
+    if (complete) {
+        total = g_http_len;
+        prefix = g_http_len;
+    } else if (total >= 0) {
+        /* a truncated prefix of a known-size file:
+           keep it, the chunk loop pulls the rest */
+        prefix = g_http_len;
+        if (prefix > total)
+            prefix = total;
+    }
+    /* total unknown and body incomplete (chunked or
+       close-delimited past the fetch buffer): the
+       prefix is not a usable file prefix (chunk
+       framing) or not preservable across the probe,
+       so probe with a Range request from 0 - the
+       206 Content-Range names the total and its body
+       is the first chunk. A 200 answer is the
+       no-Range server: whole body in hand stores,
+       anything else fails loud. */
+    if (!complete && total < 0) {
+        static char loc[WEB_URL_MAX];
+        int st = dl_fetch_range(url, 0, DL_CHUNK - 1,
+                                loc, (int)sizeof(loc));
+        if (st == 206 && g_resp_cr_total > 0) {
+            total = g_resp_cr_total;
+            if (total > DL_MAX_BYTES) {
+                u_puts("UI DL fail why=toobig\n");
+                web_set_err("下载失败 · 文件过大");
+                return;
+            }
+            prefix = g_http_len;
+            if (prefix > total)
+                prefix = total;
+        } else if (st == 200 &&
+                   (g_resp_chunked_ok ||
+                    (g_resp_clen >= 0 &&
+                     g_http_len >= g_resp_clen) ||
+                    (g_resp_clen < 0 &&
+                     !g_resp_chunked &&
+                     g_resp_raw_total <
+                         NET_HTTP_CAP)) &&
+                   g_http_len > 0 &&
+                   g_http_len <= DL_MAX_BYTES) {
+            total = g_http_len;
+            prefix = g_http_len;
+            complete = 1;
+            u_puts("UI DL norange name=");
+            u_puts(name);
+            u_puts(" redownload=1\n");
+        } else if (st == 200) {
+            u_puts("UI DL fail why=norange\n");
+            web_set_err("下载失败 · 服务器不支持续传");
+            return;
+        } else {
+            u_puts("UI DL fail why=interrupt\n");
+            web_set_err("下载中断 · 未保存进度");
+            return;
+        }
+    }
+    if (g_dl_n >= DL_MAX) {
         u_puts("UI DL fail why=full\n");
-        web_set_err("下载失败 · 附件已满");
+        web_set_err("下载失败 · 下载已满");
         return;
     }
     if (web_dl_dedup(name, (int)sizeof(name)) != 0) {
@@ -54036,31 +54750,75 @@ static void web_download(const char *url)
         web_set_err("下载失败 · 同名文件过多");
         return;
     }
-    if (att_store(name, (const u8 *)g_http_body,
-                  g_http_len) != 0) {
-        /* att_store already printed its own savefail;
-           the remaining causes are io/kv (the region is
-           eight times the largest table content, so
-           nospace cannot occur past the checks above) */
-        u_puts("UI DL fail why=io\n");
-        web_set_err("下载失败 · 写入错误");
-        return;
+    idx = g_dl_n;
+    r = &g_dltab[idx];
+    {
+        u32 need = ((u32)total + 511) / 512;
+        u32 hw = dl_highwater();
+        int k;
+        if (hw + need > DL_SECTORS) {
+            u_puts("UI DL fail why=nospace\n");
+            web_set_err("下载失败 · 下载区已满");
+            return;
+        }
+        for (k = 0; k < 48; k++)
+            r->name[k] = 0;
+        for (k = 0; name[k] && k < 47; k++)
+            r->name[k] = name[k];
+        for (k = 0; k < 128; k++)
+            r->url[k] = 0;
+        {
+            int ul = 0;
+            while (url[ul])
+                ul++;
+            if (ul < 128)
+                for (k = 0; k < ul; k++)
+                    r->url[k] = url[k];
+        }
+        r->total = (u32)total;
+        r->got = 0;
+        r->secoff = hw;
+        r->state = 1;
     }
-    u_puts("UI DL done name=");
-    u_puts(name);
-    u_puts(" bytes=");
-    u_dec((u64)g_http_len);
-    u_puts(" total=");
-    u_dec((u64)g_att_n);
-    u_putc('\n');
-    /* the notice rides the error state's text buffer
-       (the tab snapshot carries it like an error text);
-       state 4 is what paints it green instead of red */
-    g_web_err[0] = 0;
-    s_cat(g_web_err, "已下载 ");
-    s_cat(g_web_err, name);
-    s_cat(g_web_err, " · 见文件应用");
-    g_web_state = 4;
+    g_dl_n++;
+    if (prefix > 0) {
+        if (dl_write_at(r->secoff * 512,
+                        (const u8 *)g_http_body,
+                        prefix) != 0) {
+            g_dl_n--;
+            u_puts("UI DL fail why=io\n");
+            web_set_err("下载失败 · 写入错误");
+            return;
+        }
+        r->got = (u32)prefix;
+    }
+    dltab_save();
+    g_dl_prog_ctx = 0;
+    g_web_state = 3;
+    dl_progress(r);
+    if (r->got < r->total)
+        dl_run(idx, url);
+    else {
+        r->state = 2;
+        dltab_save();
+        u_puts("UI DL done name=");
+        u_puts(r->name);
+        u_puts(" bytes=");
+        u_dec((u64)r->total);
+        u_puts(" total=");
+        u_dec((u64)g_dl_n);
+        u_putc('\n');
+        g_web_err[0] = 0;
+        s_cat(g_web_err, "已下载 ");
+        s_cat(g_web_err, r->name);
+        s_cat(g_web_err, " · 见文件应用");
+        g_web_state = 4;
+    }
+    g_dl_prog[0] = 0;
+    g_dl_prog_pct = -1;
+    /* the notice rides the error state's text buffer;
+       the address bar returns to the page the user
+       was on (DL-S1) */
     if (g_web_url[0])
         web_scopy(g_web_addr, g_web_url, WEB_URL_MAX);
 }
@@ -54118,6 +54876,20 @@ static void web_load_m(const char *url, int method,
         }
     }
     web_scopy(cur, url, WEB_URL_MAX);
+    if (method == 0) {
+        /* DL-S2: navigating to a partial download's URL
+           resumes it by Range instead of re-fetching
+           the whole file as a page load */
+        int di = web_dl_partial_for(cur);
+        if (di >= 0) {
+            dl_resume_idx(di, 0);
+            if (g_web_url[0])
+                web_scopy(g_web_addr, g_web_url,
+                          WEB_URL_MAX);
+            g_last_activity = rd_cntpct();
+            return;
+        }
+    }
     for (;;) {
         st = web_fetch_once(cur, loc, (int)sizeof(loc));
         if (st >= 300 && st < 400 && loc[0] && hops < 5) {
@@ -56117,8 +56889,24 @@ static void draw_browser(void)
         /* DL-S1: the notice state - the download outcome
            rides the same text buffer, painted green */
         draw_text(36, 316, 1, PX(74, 222, 128), g_web_err);
-    else if (g_web_state == 3)
-        draw_text(36, 316, 1, PX(148, 163, 184), "加载中…");
+    else if (g_web_state == 3) {
+        /* DL-S2: a running download owns the strip -
+           progress text plus a bar above the page top */
+        if (g_dl_prog[0]) {
+            draw_text_trunc(36, 316, 1, PX(52, 211, 153),
+                            g_dl_prog, UI_W - 72);
+            fill_rect(36, 356, UI_W - 72, 8,
+                      PX(30, 41, 59));
+            if (g_dl_prog_pct > 0)
+                fill_rect(36, 356,
+                          (UI_W - 72) * g_dl_prog_pct /
+                              100,
+                          8, PX(52, 211, 153));
+        } else {
+            draw_text(36, 316, 1, PX(148, 163, 184),
+                      "加载中…");
+        }
+    }
     else if (g_web_state == 1)
         draw_text(36, 316, 1, PX(148, 163, 184),
                   web_starts_ci(g_web_url, "https://")
@@ -59856,6 +60644,22 @@ static void store_scan(void)
     }
 }
 
+/* DL-S2: superblock header valid (magic, version,
+   CRC) without the geometry field - the migration
+   path below decides what a geometry mismatch means */
+static int store_sb_hdr_ok(void)
+{
+    static const char mg[8] = {'A', 'P', 'H', 'N',
+                               'S', 'T', '0', '1'};
+    int i;
+    for (i = 0; i < 8; i++)
+        if (blk_sb[i] != (u8)mg[i])
+            return 0;
+    if (get32le(blk_sb + 8) != 1)
+        return 0;
+    return kv_crc32(blk_sb, 28) == get32le(blk_sb + 28);
+}
+
 static void store_init(void)
 {
     if (blk_read(0, 1, blk_sb) != 0) {
@@ -59869,6 +60673,42 @@ static void store_init(void)
             g_sb_used = g_store_secs - 1; /* clamp, paranoia */
         g_store_ok = 1;
         store_scan();
+    } else if (store_sb_hdr_ok() &&
+               (u64)get32le(blk_sb + 12) + 1 >
+                   g_store_secs) {
+        /* DL-S2 geometry shrink migration: the disk was
+           formatted when the KV log area was larger
+           (before a later region carve - DL, or ATT/IMG
+           before it). The log still starts at sector 1
+           and the carved regions sit behind it, so scan
+           the committed log whole, then either rewrite
+           the superblock with the new geometry (log
+           fits) or compact the live set into the
+           smaller area first. Nothing is reformatted:
+           kv data and the region indexes survive. A
+           geometry GROWTH (disk formatted with more
+           regions than this boot carves, e.g. the sound
+           device absent) keeps the legacy format path
+           below - region positions would shift, and
+           that case is stated, not papered over. */
+        u64 recorded = (u64)get32le(blk_sb + 12) + 1;
+        g_sb_used = kv_get64(blk_sb + 16);
+        g_sb_gen = get32le(blk_sb + 24);
+        if (g_sb_used > recorded - 1)
+            g_sb_used = recorded - 1; /* clamp, paranoia */
+        g_store_ok = 1;
+        store_scan();
+        if (1 + g_sb_used > g_store_secs)
+            kv_compact();
+        else if (store_sb_write() == 0)
+            blk_flush();
+        u_puts("UI STORE migrate old=");
+        u_dec(recorded);
+        u_puts(" new=");
+        u_dec(g_store_secs);
+        u_puts(" keys=");
+        u_dec((u64)kv_nkeys);
+        u_putc('\n');
     } else {
         /* no valid superblock: format the log empty */
         g_sb_used = 0;
@@ -62731,6 +63571,119 @@ static int att_read(int idx, u8 *buf, int cap)
     return (int)e->bytes;
 }
 
+/* ==================================================================
+   DL-S2 impl: the DL region + the "dls" KV index.
+   The ATT region's discipline verbatim: sector 0 is a
+   sanity header ("APDL0001" + region size + CRC),
+   files live from sector 1 at the secoffsets the
+   index records (the full total is reserved at
+   allocation, so a partial's growth never collides),
+   chunk bytes are written and flushed before the
+   index commit that advances got. No delete/compaction
+   in this step: the high-water mark only grows, and a
+   dropped record's space is reclaimed only when it
+   was the last allocation (stated residual). */
+static u8 dl_tab_ser[1 + DL_MAX * DL_ENT_BYTES];
+
+static void dl_region_init(void)
+{
+    static u8 hdr[512] __attribute__((aligned(16)));
+    static const char mg[8] = {'A', 'P', 'D', 'L',
+                               '0', '0', '0', '1'};
+    int i, ok = 1;
+    if (!g_dl_sec0 || !g_blk_ok)
+        return;
+    if (blk_read(g_dl_sec0, 1, hdr) != 0)
+        return;
+    for (i = 0; i < 8; i++)
+        if (hdr[i] != (u8)mg[i])
+            ok = 0;
+    if (ok && (get32le(hdr + 8) != DL_SECTORS ||
+               kv_crc32(hdr, 12) != get32le(hdr + 12)))
+        ok = 0;
+    if (!ok) {
+        for (i = 0; i < 512; i++)
+            hdr[i] = 0;
+        for (i = 0; i < 8; i++)
+            hdr[i] = (u8)mg[i];
+        put32le(hdr + 8, DL_SECTORS);
+        put32le(hdr + 12, kv_crc32(hdr, 12));
+        if (blk_write(g_dl_sec0, 1, hdr) == 0)
+            blk_flush();
+    }
+    u_puts("UI DL region sec0=");
+    u_dec(g_dl_sec0);
+    u_puts(" secs=");
+    u_dec((u64)DL_SECTORS);
+    u_putc('\n');
+}
+
+static int dltab_save(void)
+{
+    int i, n = 0;
+    dl_tab_ser[n++] = (u8)g_dl_n;
+    for (i = 0; i < g_dl_n; i++) {
+        u8 *e = dl_tab_ser + 1 + i * DL_ENT_BYTES;
+        struct dl_rec *r = &g_dltab[i];
+        int k;
+        for (k = 0; k < DL_ENT_BYTES; k++)
+            e[k] = 0;
+        for (k = 0; k < 47 && r->name[k]; k++)
+            e[k] = (u8)r->name[k];
+        for (k = 0; k < 127 && r->url[k]; k++)
+            e[48 + k] = (u8)r->url[k];
+        put32le(e + 176, r->total);
+        put32le(e + 180, r->got);
+        put32le(e + 184, r->secoff);
+        e[188] = r->state;
+    }
+    return kv_put("dls", dl_tab_ser,
+                  1 + g_dl_n * DL_ENT_BYTES);
+}
+
+static void dltab_load(void)
+{
+    const u8 *p;
+    int len, i;
+    p = kv_get("dls", &len);
+    if (!p)
+        return;
+    if (len < 1 || (len - 1) % DL_ENT_BYTES != 0)
+        return;
+    {
+        int n = p[0];
+        if (n > DL_MAX || len != 1 + n * DL_ENT_BYTES)
+            return;
+        for (i = 0; i < n; i++) {
+            const u8 *e = p + 1 + i * DL_ENT_BYTES;
+            struct dl_rec *r = &g_dltab[i];
+            int k;
+            for (k = 0; k < 47; k++)
+                r->name[k] = (char)e[k];
+            r->name[47] = 0;
+            for (k = 0; k < 127; k++)
+                r->url[k] = (char)e[48 + k];
+            r->url[127] = 0;
+            r->total = get32le(e + 176);
+            r->got = get32le(e + 180);
+            r->secoff = get32le(e + 184);
+            r->state = e[188];
+            if (!r->name[0] || r->total == 0 ||
+                r->total > DL_MAX_BYTES ||
+                r->got > r->total || r->secoff < 1 ||
+                r->secoff + (r->total + 511) / 512 >
+                    DL_SECTORS ||
+                (r->state != 1 && r->state != 2) ||
+                (r->state == 2 && r->got != r->total))
+                return; /* malformed: empty table */
+        }
+        g_dl_n = n;
+    }
+    u_puts("UI LOAD dls n=");
+    u_dec((u64)g_dl_n);
+    u_putc('\n');
+}
+
 static void img_region_init(void)
 {
     static u8 hdr[512] __attribute__((aligned(16)));
@@ -64445,12 +65398,27 @@ void ui_main(const void *dtb_ptr)
             g_att_sec0 = g_store_secs - ATT_SECTORS;
             g_store_secs = g_att_sec0;
         }
+        if (g_blk_ok && g_att_sec0 &&
+            g_store_secs > DL_SECTORS + 8192) {
+            /* DL-S2: the DL region sits in front of ATT
+               (same carve discipline; IMG/ATT positions
+               do not move). An older disk whose recorded
+               KV geometry is larger migrates in
+               store_init - the log is scanned and, if it
+               no longer fits, compacted into the smaller
+               area - so kv data and the attachment /
+               image indexes survive the carve. */
+            g_dl_sec0 = g_store_secs - DL_SECTORS;
+            g_store_secs = g_dl_sec0;
+        }
         if (g_blk_ok)
             store_init();
         if (g_blk_ok && g_store_ok)
             img_region_init();
         if (g_blk_ok && g_store_ok)
             att_region_init();
+        if (g_blk_ok && g_store_ok)
+            dl_region_init(); /* DL-S2 */
     }
 
     /* AUDIO-S1: sound device (present only in audio runs);
@@ -64471,6 +65439,8 @@ void ui_main(const void *dtb_ptr)
                       (no-op without the key) */
     atttab_load(); /* MAIL-S3: the saved-attachment index
                       (no-op without the key) */
+    dltab_load(); /* DL-S2: the download index
+                     (no-op without the key) */
     if (g_store_ok)
         store_save_power(); /* POWER-S1: the battery record
                                exists from the first boot on,

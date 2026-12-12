@@ -1668,6 +1668,28 @@ DL_BIG = _dl_bytes(100000, 0xA5)    # over the cap, under
 DL_REPORT = (b"Quarterly report download fixture.\n"
              b"Second line stays.\n")
 
+# DL-S2 fixtures: Range-honouring big files for the
+# chunked download engine. Sizes are chosen against
+# the guest caps (fetch buffer 256 KiB, single-file
+# cap 1.5 MiB) and the proxy relay cap (2 MiB):
+# dl2big 1.25 MiB (over 1 MiB, under the cap),
+# dl2huge 1.75 MiB (over the cap, relayed whole so
+# the guest sees the true Content-Length),
+# dl2cut/dl2norange/dl2slow 700000 B / 1.25 MiB.
+DL2_BIG = _dl_bytes(1310720, 0x3C)
+DL2_HUGE = _dl_bytes(1835008, 0xC3)
+DL2_CUT = _dl_bytes(700000, 0x96)
+DL2_NORANGE = _dl_bytes(700000, 0x69)
+DL2_SLOW = _dl_bytes(1310720, 0xF0)
+DL2_NAME_BODY = b"named-by-filename-star\n"
+# dl2cut state: Range requests starting past 300000
+# are cut with zero body bytes for the first three
+# attempts - the proxy retries a short body three
+# times, then surfaces an honest 502, so the guest
+# keeps a partial record; the fourth attempt - the
+# guest's resume - is served whole.
+_dl2cut_attempts = [0]
+
 DL_PAGE = """<!DOCTYPE html>
 <html>
 <head>
@@ -5254,6 +5276,109 @@ class Handler(BaseHTTPRequestHandler):
         with open(LOGPATH, "a") as fh:
             fh.write(line)
 
+    def _dl2(self, path):
+        """DL-S2 download fixtures. Every request is
+        logged with its Range header (the wire evidence
+        the drive checks resume against)."""
+        import re as _re
+        bodies = {
+            "/dl2big.bin": DL2_BIG,
+            "/dl2huge.bin": DL2_HUGE,
+            "/dl2cut.bin": DL2_CUT,
+            "/dl2norange.bin": DL2_NORANGE,
+            "/dl2slow.bin": DL2_SLOW,
+            "/dl2name": DL2_NAME_BODY,
+        }
+        body = bodies[path]
+        rng = self.headers.get("Range") or "-"
+        start = end = None
+        m = _re.match(r"bytes=(\d+)-(\d*)$", rng)
+        if m and path != "/dl2norange.bin":
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) \
+                else len(body) - 1
+            end = min(end, len(body) - 1)
+        if path == "/dl2cut.bin" and start is not None \
+                and start > 300000:
+            _dl2cut_attempts[0] += 1
+            if _dl2cut_attempts[0] <= 3:
+                # cut mid-body: promise the chunk, send
+                # a prefix, drop the connection
+                piece = body[start:end + 1]
+                line = (time.strftime(
+                            "%Y-%m-%dT%H:%M:%S ") +
+                        f"WEBTEST GET {self.path} -> "
+                        f"206 range={rng} CUT "
+                        f"attempt={_dl2cut_attempts[0]}\n")
+                with open(LOGPATH, "a") as fh:
+                    fh.write(line)
+                self.send_response(206)
+                self.send_header(
+                    "Content-Type",
+                    "application/octet-stream")
+                self.send_header(
+                    "Content-Range",
+                    f"bytes {start}-{end}/{len(body)}")
+                self.send_header("Content-Length",
+                                 str(len(piece)))
+                self.end_headers()
+                try:
+                    self.wfile.write(piece[:0])
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                self.close_connection = True
+                return
+        if path == "/dl2slow.bin" and start is not None:
+            time.sleep(0.5)
+        if start is not None and start >= len(body):
+            line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                    f"WEBTEST GET {self.path} -> 416 "
+                    f"range={rng}\n")
+            with open(LOGPATH, "a") as fh:
+                fh.write(line)
+            self.send_response(416)
+            self.send_header(
+                "Content-Range",
+                f"bytes */{len(body)}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if start is not None:
+            piece = body[start:end + 1]
+            status = 206
+        else:
+            piece = body
+            status = 200
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST GET {self.path} -> {status} "
+                f"range={rng}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+        self.send_response(status)
+        if path == "/dl2name":
+            self.send_header("Content-Type", "text/plain")
+            # filename* (RFC 5987, UTF-8 percent-encoded
+            # 报告文件.txt) must win over filename=
+            self.send_header(
+                "Content-Disposition",
+                "attachment; "
+                "filename=\"fallback.txt\"; "
+                "filename*=UTF-8''"
+                "%E6%8A%A5%E5%91%8A%E6%96%87"
+                "%E4%BB%B6.txt")
+        else:
+            self.send_header(
+                "Content-Type", "application/octet-stream")
+        if start is not None:
+            self.send_header(
+                "Content-Range",
+                f"bytes {start}-{end}/{len(body)}")
+        self.send_header("Content-Length",
+                         str(len(piece)))
+        self.end_headers()
+        self.wfile.write(piece)
+
     def _cookies(self):
         out = {}
         raw = self.headers.get("Cookie") or ""
@@ -5711,6 +5836,11 @@ class Handler(BaseHTTPRequestHandler):
                              str(len(DL_REPORT)))
             self.end_headers()
             self.wfile.write(DL_REPORT)
+            return
+        if path in ("/dl2big.bin", "/dl2huge.bin",
+                    "/dl2cut.bin", "/dl2norange.bin",
+                    "/dl2slow.bin", "/dl2name"):
+            self._dl2(path)
             return
         if path == "/dlbig.bin":
             # DL-S1: over the 64 KiB store cap - the
