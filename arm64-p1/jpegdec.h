@@ -3,18 +3,24 @@
    guest browser's second image format (WEB-S2 did PNG).
  *
  * Coverage: SOF0/SOF1 (baseline / extended sequential,
-   Huffman) and SOF2 progressive (PJPEG-S1: multi-scan
+   Huffman), SOF2 progressive (PJPEG-S1: multi-scan
    spectral selection + successive approximation, DC first
    and refinement, AC first and refinement with EOB runs,
-   restart markers across scans) at 8-bit precision;
+   restart markers across scans) and the arithmetic-coded
+   twins SOF9/SOF10 (JPEG-S2: QM-coder entropy decoding
+   with DAC conditioning tables, sequential and
+   progressive, restart markers; the statistical models
+   follow T.81 Annex F, the probability table is the
+   normative Table D.2 in jpeg_arith_tab.h) at 8-bit
+   precision;
    1-component grayscale and 3-component YCbCr;
    per-component sampling H,V in {1,2}, which covers
    4:4:4, 4:2:2, 4:2:0 (and 2x1/1x2 mixes); DRI restart
    markers; 8- and 16-bit quant tables.
  * Honest rejections (error, caller shows the placeholder):
- * every other SOF process, arithmetic coding (DAC),
- * 12-bit precision, 4-component images, sampling factors
- * above 2. EXIF orientation is not
+ * every other SOF process (lossless, hierarchical,
+ * differential), 12-bit precision, 4-component images,
+ * sampling factors above 2. EXIF orientation is not
  * applied (the rotation tag is ignored, as in pngdec's
  * tRNS stance). Chroma upsampling is the separable
  * (3,1)/4 triangle filter - bilinear at the JFIF chroma
@@ -32,7 +38,7 @@
  * failure is an error code, never a crash or OOM.
  *
  * Integer arithmetic only. The includer must typedef
- * u8/u16/u32 before including this header, and include
+ * u8/u16/u32/u64 before including this header, and include
  * it exactly once. The same file is compiled by the
  * host-side test (tools/jpeg_test.c) so the guest runs
  * bit-identical code to the one validated on the host. */
@@ -42,7 +48,7 @@
 #define JPEGDEC_E_SIGNATURE   1 /* not a JPEG (no SOI) */
 #define JPEGDEC_E_TRUNC       2 /* input ends early */
 #define JPEGDEC_E_FORMAT      3 /* bad marker structure */
-#define JPEGDEC_E_UNSUP       4 /* progressive/arith/other */
+#define JPEGDEC_E_UNSUP       4 /* unsupported process */
 #define JPEGDEC_E_TOOBIG      5 /* dimensions over cap */
 #define JPEGDEC_E_HUFF        6 /* Huffman decode failure */
 #define JPEGDEC_E_NOSCAN      7 /* no SOS segment found */
@@ -57,8 +63,9 @@ typedef struct {
     int ncomp;      /* 1 (gray) or 3 (YCbCr) */
     int hsamp;      /* component 0 sampling factors */
     int vsamp;
-    int sof;        /* SOF marker seen (0xC0/0xC1/0xC2) */
-    int progressive;/* a SOF2 was seen */
+    int sof;        /* SOF marker seen (C0/C1/C2/C9/CA) */
+    int progressive;/* a SOF2/SOF10 was seen */
+    int arithmetic; /* a SOF9/SOF10 was seen */
     int restarts;   /* restart markers consumed */
 } jpegdec_info;
 
@@ -100,6 +107,7 @@ struct jpg_comp {
     int std, sta;       /* per-scan table ids (progressive) */
     int cw, ch;         /* plane dimensions in samples */
     int pred;           /* DC prediction */
+    int actx;           /* arithmetic DC context offset */
 };
 static struct jpg_comp jpg_comps[4];
 static int jpg_ncomp, jpg_img_w, jpg_img_h;
@@ -728,6 +736,582 @@ static int jpg_decode_prog_scan(const u8 *data, int start,
     }
 }
 
+/* ---------------- arithmetic coding (SOF9/SOF10) -------
+   Entropy decoding for the arithmetic processes: the
+   QM-coder of T.81 Annex D driven by the Annex F
+   statistical models (DC difference with conditioning
+   categories from the DAC lower/upper bounds, AC
+   coefficients with the Kx-conditioned magnitude area,
+   progressive DC/AC first and refinement scans - note
+   there are no EOB runs here, the EOB flag is per block).
+   A statistics bin is one byte: bit 7 is the MPS sense,
+   bits 0..6 the probability-estimation state (Table D.2,
+   jpeg_arith_tab.h); state 113 is the fixed p = 0.5 bin
+   used for sign and refinement bits. Conditioning table
+   ids in SOS select DAC tables exactly where Huffman
+   table ids sit in the Huffman processes. */
+#include "jpeg_arith_tab.h"
+
+#define JPG_DC_BINS 64
+#define JPG_AC_BINS 256
+static u8 jpg_dc_stats[4][JPG_DC_BINS];
+static u8 jpg_ac_stats[4][JPG_AC_BINS];
+static u8 jpg_fixed_bin; /* state 113, never adapted */
+static int jpg_arithmetic;
+static int jpg_cond_dc_L[4], jpg_cond_dc_U[4];
+static int jpg_cond_ac_K[4];
+
+/* QM decoder state. The scan's entropy data is bounded to
+   [start, len) by jpg_scan_data_end; filelen bounds the
+   one-byte lookahead past a trailing FF. When the data
+   runs out or a marker is met, zero bytes are supplied
+   from then on (the convention arithmetic encoders flush
+   for: the final interval bytes are emitted so that the
+   remaining decisions are already determined) and pad
+   records what was met: 1 = a restart marker, 3 = any
+   other marker, 2 = end of input with no marker at all.
+   Marker padding is legal anywhere: the encoder flush
+   leaves the tail decisions already determined by the
+   bits in the C register, and a run of well-adapted EOB
+   decisions can decode several blocks past the last
+   entropy byte. Only end-of-input padding before the
+   final MCU is truncation, and the scan walkers report
+   it as E_TRUNC instead of decoding zero-fed garbage
+   to a clean finish. */
+typedef struct {
+    const u8 *data;
+    int len;     /* consumption bound */
+    int filelen; /* lookahead bound */
+    int pos;
+    u32 a;       /* interval size, normalised to [0x8000, */
+    u64 c;       /* 0x10000]; code register + input bits */
+    int ct;      /* bits of c already consumed from below */
+    int pad;
+} jqm;
+
+static void jpg_qm_init(jqm *q, const u8 *data, int start,
+                        int end, int filelen)
+{
+    q->data = data;
+    q->pos = start;
+    q->len = end;
+    q->filelen = filelen;
+    q->a = 0;
+    q->c = 0;
+    q->ct = -16; /* force loading two initial bytes */
+    q->pad = 0;
+}
+
+static int jpg_qm_byte(jqm *q)
+{
+    int i, n;
+    if (q->pad)
+        return 0;
+    if (q->pos >= q->len) {
+        /* bound stopped at a marker, or input just ends */
+        q->pad = q->len < q->filelen ? 3 : 2;
+        return 0;
+    }
+    if (q->data[q->pos] != 0xFF)
+        return q->data[q->pos++];
+    /* FF: stuffed data byte, fill bytes, or a marker */
+    i = q->pos;
+    while (i < q->filelen && q->data[i] == 0xFF)
+        i++;
+    if (i >= q->filelen) {
+        q->pad = 2; /* dangling FF at end of input */
+        return 0;
+    }
+    n = q->data[i];
+    if (n == 0x00) { /* stuffed data FF */
+        q->pos = i + 1;
+        return 0xFF;
+    }
+    /* a marker: supply zeros and leave pos at the marker
+       for the restart walker / segment walk */
+    q->pad = (n >= 0xD0 && n <= 0xD7) ? 1 : 3;
+    return 0;
+}
+
+/* one binary decision from bin *bin (T.81 D.2.4-D.2.6:
+   renormalise, conditional LPS/MPS exchange, probability
+   estimation state transition) */
+static int jpg_qm_dec(jqm *q, u8 *bin)
+{
+    u32 a = q->a, qe, temp;
+    u64 c = q->c;
+    int ct = q->ct, sv, idx, mps, res;
+    while (a < 0x8000) {
+        if (--ct < 0) {
+            c = (c << 8) | (u64)jpg_qm_byte(q);
+            if ((ct += 8) < 0 && ++ct == 0)
+                a = 0x8000; /* two initial bytes in */
+        }
+        a <<= 1;
+    }
+    sv = *bin;
+    idx = sv & 0x7F;
+    mps = sv >> 7;
+    qe = jpg_qm_qe[idx];
+    temp = a - qe;
+    a = temp;
+    if (c >= ((u64)temp << ct)) {
+        /* LPS sub-interval */
+        c -= (u64)temp << ct;
+        a = qe;
+        if (temp < qe) { /* conditional exchange */
+            *bin = (u8)((mps << 7) | jpg_qm_nmps[idx]);
+            res = mps;
+        } else {
+            *bin = (u8)(((mps ^ jpg_qm_sw[idx]) << 7) |
+                        jpg_qm_nlps[idx]);
+            res = mps ^ 1;
+        }
+    } else if (a < 0x8000) {
+        /* MPS sub-interval, renormalisation due */
+        if (a < qe) { /* conditional exchange */
+            *bin = (u8)(((mps ^ jpg_qm_sw[idx]) << 7) |
+                        jpg_qm_nlps[idx]);
+            res = mps ^ 1;
+        } else {
+            *bin = (u8)((mps << 7) | jpg_qm_nmps[idx]);
+            res = mps;
+        }
+    } else {
+        res = mps; /* fast path: no state change */
+    }
+    q->a = a;
+    q->c = c;
+    q->ct = ct;
+    return res;
+}
+
+static void jpg_arith_clear(int dc_mask, int ac_mask)
+{
+    int t, i;
+    for (t = 0; t < 4; t++) {
+        if (dc_mask & (1 << t))
+            for (i = 0; i < JPG_DC_BINS; i++)
+                jpg_dc_stats[t][i] = 0;
+        if (ac_mask & (1 << t))
+            for (i = 0; i < JPG_AC_BINS; i++)
+                jpg_ac_stats[t][i] = 0;
+    }
+}
+
+/* consume the RSTn that ends a restart interval. Unread
+   flush bytes may precede it (the decoder's lookahead is
+   shorter than the encoder's flush), so scan forward the
+   way a marker reader does: skip plain bytes, fill FFs
+   and stuffed FF 00 pairs, then require the marker. */
+static int jpg_arith_restart(jqm *q, int expect,
+                             jpegdec_info *info)
+{
+    int i = q->pos;
+    for (;;) {
+        int n;
+        if (i >= q->filelen)
+            return JPEGDEC_E_TRUNC;
+        if (q->data[i] != 0xFF) {
+            i++;
+            continue;
+        }
+        if (i + 1 >= q->filelen)
+            return JPEGDEC_E_TRUNC;
+        n = q->data[i + 1];
+        if (n == 0xFF) { /* fill byte */
+            i++;
+            continue;
+        }
+        if (n == 0x00) { /* stuffed flush byte */
+            i += 2;
+            continue;
+        }
+        if (n != 0xD0 + expect)
+            return JPEGDEC_E_DECODE;
+        i += 2;
+        break;
+    }
+    q->pos = i;
+    q->a = 0;
+    q->c = 0;
+    q->ct = -16;
+    q->pad = 0;
+    if (info)
+        info->restarts++;
+    return JPEGDEC_OK;
+}
+
+/* pad discipline shared by the arithmetic scan walkers,
+   checked after each MCU/block but the last: only
+   end-of-input padding (pad 2) is truncation; marker
+   padding is the encoder-flush lookahead and is fine
+   wherever it starts. */
+static int jpg_arith_pad_check(jqm *q)
+{
+    return q->pad == 2 ? JPEGDEC_E_TRUNC : JPEGDEC_OK;
+}
+
+/* Annex F DC difference (sequential and DC-first scans).
+   Magnitude categories are {1}, {2}, {3,4}, {5..8}, ...:
+   the first two category bits have their own bins, higher
+   categories walk the X1 area at bin 20, and the
+   magnitude bit pattern shares one bin 14 past wherever
+   the category walk ended. cp->actx carries the
+   conditioning category (zero / small / large, by sign)
+   into the next block. */
+static int jpg_arith_dc_diff(jqm *q, struct jpg_comp *cp,
+                             int tbl, int *diff)
+{
+    u8 *base = jpg_dc_stats[tbl];
+    u8 *st = base + cp->actx;
+    int sign, m, v;
+    if (jpg_qm_dec(q, st) == 0) {
+        cp->actx = 0;
+        *diff = 0;
+        return JPEGDEC_OK;
+    }
+    sign = jpg_qm_dec(q, st + 1);
+    st += 2 + sign;
+    m = jpg_qm_dec(q, st);
+    if (m) {
+        st = base + 20;
+        while (jpg_qm_dec(q, st)) {
+            m <<= 1;
+            if (m == 0x8000)
+                return JPEGDEC_E_DECODE;
+            st++;
+        }
+    }
+    if (m < ((1 << jpg_cond_dc_L[tbl]) >> 1))
+        cp->actx = 0;
+    else if (m > ((1 << jpg_cond_dc_U[tbl]) >> 1))
+        cp->actx = 12 + sign * 4;
+    else
+        cp->actx = 4 + sign * 4;
+    v = m;
+    st += 14;
+    while (m >>= 1)
+        if (jpg_qm_dec(q, st))
+            v |= m;
+    v += 1;
+    *diff = sign ? -v : v;
+    return JPEGDEC_OK;
+}
+
+/* Annex F AC coefficients, first scan (the sequential
+   process is Ss=1, Se=63, Al=0). Three bins per spectral
+   position: EOB flag, zero-run continuation, magnitude
+   category start; categories above {2} continue in the
+   Kx-conditioned area at bin 189 or 217. */
+static int jpg_arith_ac_first(jqm *q, int tbl, short *blk,
+                              int Ss, int Se, int Al)
+{
+    u8 *base = jpg_ac_stats[tbl];
+    int k;
+    for (k = Ss; k <= Se; k++) {
+        u8 *st = base + 3 * (k - 1);
+        int sign, m, v;
+        if (jpg_qm_dec(q, st))
+            break; /* EOB */
+        while (jpg_qm_dec(q, st + 1) == 0) {
+            st += 3;
+            k++;
+            if (k > Se)
+                return JPEGDEC_E_DECODE;
+        }
+        sign = jpg_qm_dec(q, &jpg_fixed_bin);
+        st += 2;
+        m = jpg_qm_dec(q, st);
+        if (m && jpg_qm_dec(q, st)) {
+            m <<= 1;
+            st = base + (k <= jpg_cond_ac_K[tbl]
+                             ? 189 : 217);
+            while (jpg_qm_dec(q, st)) {
+                m <<= 1;
+                if (m == 0x8000)
+                    return JPEGDEC_E_DECODE;
+                st++;
+            }
+        }
+        v = m;
+        st += 14;
+        while (m >>= 1)
+            if (jpg_qm_dec(q, st))
+                v |= m;
+        v += 1;
+        if (sign)
+            v = -v;
+        blk[jpg_zigzag[k]] = (short)(v << Al);
+    }
+    return JPEGDEC_OK;
+}
+
+/* DC refinement: one fixed-probability bit at position Al
+   of the two's-complement coefficient (as in the Huffman
+   process; the bit is always clear before this scan) */
+static void jpg_arith_dc_refine(jqm *q, short *blk, int Al)
+{
+    if (jpg_qm_dec(q, &jpg_fixed_bin))
+        blk[0] = (short)(blk[0] | (1 << Al));
+}
+
+/* AC refinement: past the previous stage's last nonzero
+   coefficient (kex) each position first answers the EOB
+   flag; nonzero coefficients take a correction bit on
+   the third bin, zero coefficients become newly nonzero
+   on the second (sign on the fixed bin) or stay zero. */
+static int jpg_arith_ac_refine(jqm *q, int tbl, short *blk,
+                               int Ss, int Se, int Al)
+{
+    u8 *base = jpg_ac_stats[tbl];
+    int p1 = 1 << Al, k, kex;
+    for (kex = Se; kex > 0; kex--)
+        if (blk[jpg_zigzag[kex]])
+            break;
+    for (k = Ss; k <= Se; k++) {
+        u8 *st = base + 3 * (k - 1);
+        if (k > kex && jpg_qm_dec(q, st))
+            break; /* EOB */
+        for (;;) {
+            short *c = &blk[jpg_zigzag[k]];
+            if (*c) {
+                if (jpg_qm_dec(q, st + 2))
+                    *c = (short)(*c + (*c < 0 ? -p1 : p1));
+                break;
+            }
+            if (jpg_qm_dec(q, st + 1)) {
+                *c = (short)(jpg_qm_dec(q, &jpg_fixed_bin)
+                                 ? -p1 : p1);
+                break;
+            }
+            st += 3;
+            k++;
+            if (k > Se)
+                return JPEGDEC_E_DECODE;
+        }
+    }
+    return JPEGDEC_OK;
+}
+
+/* sequential arithmetic scan (SOF9): the baseline MCU
+   walk with arithmetic block decoding. The DC prediction
+   is kept modulo 2^16, as the process defines it. */
+static int jpg_decode_scan_arith(const u8 *data, int len,
+                                 int start, int end,
+                                 jpegdec_info *info)
+{
+    jqm q;
+    int mcux, mcuy, total, m, ci;
+    int rst_expect = 0, since_rst = 0;
+    int dc_mask = 0, ac_mask = 0;
+    jpg_qm_init(&q, data, start, end, len);
+    mcux = (jpg_img_w + jpg_hmax * 8 - 1) / (jpg_hmax * 8);
+    mcuy = (jpg_img_h + jpg_vmax * 8 - 1) / (jpg_vmax * 8);
+    total = mcux * mcuy;
+    for (ci = 0; ci < jpg_ncomp; ci++) {
+        jpg_comps[ci].pred = 0;
+        jpg_comps[ci].actx = 0;
+        dc_mask |= 1 << jpg_comps[ci].td;
+        ac_mask |= 1 << jpg_comps[ci].ta;
+    }
+    jpg_arith_clear(dc_mask, ac_mask);
+    for (m = 0; m < total; m++) {
+        int mx = m % mcux, my = m / mcux, rc;
+        if (jpg_restart_iv > 0 && since_rst == jpg_restart_iv) {
+            rc = jpg_arith_restart(&q, rst_expect, info);
+            if (rc != JPEGDEC_OK)
+                return rc;
+            rst_expect = (rst_expect + 1) & 7;
+            for (ci = 0; ci < jpg_ncomp; ci++) {
+                jpg_comps[ci].pred = 0;
+                jpg_comps[ci].actx = 0;
+            }
+            jpg_arith_clear(dc_mask, ac_mask);
+            since_rst = 0;
+        }
+        for (ci = 0; ci < jpg_ncomp; ci++) {
+            struct jpg_comp *cp = &jpg_comps[ci];
+            const u16 *qt = jpg_qtab[cp->tq];
+            int bx, by;
+            for (by = 0; by < cp->v; by++) {
+                for (bx = 0; bx < cp->h; bx++) {
+                    short blk[64];
+                    int coef[64], diff, k;
+                    for (k = 0; k < 64; k++)
+                        blk[k] = 0;
+                    rc = jpg_arith_dc_diff(&q, cp, cp->td,
+                                           &diff);
+                    if (rc != JPEGDEC_OK)
+                        return rc;
+                    cp->pred = (cp->pred + diff) & 0xFFFF;
+                    blk[0] = (short)cp->pred;
+                    rc = jpg_arith_ac_first(&q, cp->ta, blk,
+                                            1, 63, 0);
+                    if (rc != JPEGDEC_OK)
+                        return rc;
+                    for (k = 0; k < 64; k++)
+                        coef[k] = blk[k] * qt[k];
+                    jpg_idct_block(coef, jpg_plane[ci],
+                                   cp->cw, cp->ch,
+                                   (mx * cp->h + bx) * 8,
+                                   (my * cp->v + by) * 8);
+                }
+            }
+        }
+        since_rst++;
+        if (m < total - 1) {
+            rc = jpg_arith_pad_check(&q);
+            if (rc != JPEGDEC_OK)
+                return rc;
+        }
+    }
+    return JPEGDEC_OK;
+}
+
+/* progressive arithmetic scan (SOF10): the Huffman
+   progressive geometry with arithmetic block decoding.
+   Statistics reset rules follow the scan kind: a DC-first
+   scan resets DC statistics, predictions and contexts;
+   AC scans reset AC statistics; a DC-refinement scan
+   resets nothing (it runs on the fixed bin). */
+static int jpg_decode_prog_scan_arith(const u8 *data,
+                                      int len, int start,
+                                      int end,
+                                      const struct jpg_scan *sc,
+                                      jpegdec_info *info)
+{
+    jqm q;
+    int rst_expect = 0, since_rst = 0, rc, ci;
+    int dc_mask = 0, ac_mask = 0;
+    jpg_qm_init(&q, data, start, end, len);
+    if (sc->Ss == 0 && sc->Ah == 0) {
+        for (ci = 0; ci < sc->ns; ci++) {
+            struct jpg_comp *cp =
+                &jpg_comps[sc->comp_idx[ci]];
+            cp->pred = 0;
+            cp->actx = 0;
+            dc_mask |= 1 << cp->std;
+        }
+    }
+    if (sc->Ss > 0)
+        ac_mask = 1 << jpg_comps[sc->comp_idx[0]].sta;
+    jpg_arith_clear(dc_mask, ac_mask);
+    if (sc->ns > 1) {
+        /* interleaved DC scan */
+        int mcux = (jpg_img_w + jpg_hmax * 8 - 1) /
+                   (jpg_hmax * 8);
+        int mcuy = (jpg_img_h + jpg_vmax * 8 - 1) /
+                   (jpg_vmax * 8);
+        int total = mcux * mcuy, m;
+        for (m = 0; m < total; m++) {
+            int mx = m % mcux, my = m / mcux, ii;
+            if (jpg_restart_iv > 0 &&
+                since_rst == jpg_restart_iv) {
+                rc = jpg_arith_restart(&q, rst_expect,
+                                       info);
+                if (rc != JPEGDEC_OK)
+                    return rc;
+                rst_expect = (rst_expect + 1) & 7;
+                for (ci = 0; ci < sc->ns; ci++) {
+                    struct jpg_comp *cp =
+                        &jpg_comps[sc->comp_idx[ci]];
+                    cp->pred = 0;
+                    cp->actx = 0;
+                }
+                jpg_arith_clear(dc_mask, ac_mask);
+                since_rst = 0;
+            }
+            for (ii = 0; ii < sc->ns; ii++) {
+                struct jpg_comp *cp =
+                    &jpg_comps[sc->comp_idx[ii]];
+                int cix = sc->comp_idx[ii], bx, by;
+                for (by = 0; by < cp->v; by++) {
+                    for (bx = 0; bx < cp->h; bx++) {
+                        short *blk = &jpg_coef[cix][
+                            ((my * cp->v + by) * jpg_bw[cix]
+                             + mx * cp->h + bx) * 64];
+                        if (sc->Ah == 0) {
+                            int diff;
+                            rc = jpg_arith_dc_diff(
+                                &q, cp, cp->std, &diff);
+                            if (rc != JPEGDEC_OK)
+                                return rc;
+                            cp->pred = (cp->pred + diff) &
+                                       0xFFFF;
+                            blk[0] = (short)(cp->pred
+                                             << sc->Al);
+                        } else {
+                            jpg_arith_dc_refine(&q, blk,
+                                                sc->Al);
+                        }
+                    }
+                }
+            }
+            since_rst++;
+            if (m < total - 1) {
+                rc = jpg_arith_pad_check(&q);
+                if (rc != JPEGDEC_OK)
+                    return rc;
+            }
+        }
+        return JPEGDEC_OK;
+    }
+    {
+        /* single-component scan: block raster */
+        int cix = sc->comp_idx[0];
+        struct jpg_comp *cp = &jpg_comps[cix];
+        int total = jpg_bw[cix] * jpg_bh[cix], b;
+        for (b = 0; b < total; b++) {
+            short *blk = &jpg_coef[cix][b * 64];
+            if (jpg_restart_iv > 0 &&
+                since_rst == jpg_restart_iv) {
+                rc = jpg_arith_restart(&q, rst_expect,
+                                       info);
+                if (rc != JPEGDEC_OK)
+                    return rc;
+                rst_expect = (rst_expect + 1) & 7;
+                cp->pred = 0;
+                cp->actx = 0;
+                jpg_arith_clear(dc_mask, ac_mask);
+                since_rst = 0;
+            }
+            if (sc->Ss == 0) {
+                if (sc->Ah == 0) {
+                    int diff;
+                    rc = jpg_arith_dc_diff(&q, cp, cp->std,
+                                           &diff);
+                    if (rc != JPEGDEC_OK)
+                        return rc;
+                    cp->pred = (cp->pred + diff) & 0xFFFF;
+                    blk[0] = (short)(cp->pred << sc->Al);
+                } else {
+                    jpg_arith_dc_refine(&q, blk, sc->Al);
+                }
+            } else if (sc->Ah == 0) {
+                rc = jpg_arith_ac_first(&q, cp->sta, blk,
+                                        sc->Ss, sc->Se,
+                                        sc->Al);
+                if (rc != JPEGDEC_OK)
+                    return rc;
+            } else {
+                rc = jpg_arith_ac_refine(&q, cp->sta, blk,
+                                         sc->Ss, sc->Se,
+                                         sc->Al);
+                if (rc != JPEGDEC_OK)
+                    return rc;
+            }
+            since_rst++;
+            if (b < total - 1) {
+                rc = jpg_arith_pad_check(&q);
+                if (rc != JPEGDEC_OK)
+                    return rc;
+            }
+        }
+        return JPEGDEC_OK;
+    }
+}
+
 /* ---------------- upsampling + colour ----------------
    (3,1)/4 triangle filter per axis where the component
    is half resolution: at even output coordinates the
@@ -899,12 +1483,13 @@ static int jpg_parse_sof(const u8 *seg, int n, int marker,
         info->hsamp = jpg_comps[0].h;
         info->vsamp = jpg_comps[0].v;
         info->sof = marker;
-        info->progressive = marker == 0xC2;
+        info->progressive = marker == 0xC2 || marker == 0xCA;
+        info->arithmetic = marker == 0xC9 || marker == 0xCA;
     }
     return JPEGDEC_OK;
 }
 
-static int jpg_parse_sos(const u8 *seg, int n)
+static int jpg_parse_sos(const u8 *seg, int n, int arith)
 {
     int ns, i;
     if (n < 1)
@@ -926,7 +1511,8 @@ static int jpg_parse_sos(const u8 *seg, int n)
         cp->ta = tt & 15;
         if (cp->td > 3 || cp->ta > 3)
             return JPEGDEC_E_FORMAT;
-        if (!jpg_huff_ok[0][cp->td] || !jpg_huff_ok[1][cp->ta])
+        if (!arith &&
+            (!jpg_huff_ok[0][cp->td] || !jpg_huff_ok[1][cp->ta]))
             return JPEGDEC_E_FORMAT;
         if (!jpg_qtab_ok[cp->tq])
             return JPEGDEC_E_FORMAT;
@@ -942,7 +1528,7 @@ static int jpg_parse_sos(const u8 *seg, int n)
    scan is a DC scan, an AC scan (Ss > 0) is always
    single-component (T.81 frame/scans rules) */
 static int jpg_parse_sos_prog(const u8 *seg, int n,
-                              struct jpg_scan *sc)
+                              struct jpg_scan *sc, int arith)
 {
     int ns, i;
     if (n < 1)
@@ -983,10 +1569,39 @@ static int jpg_parse_sos_prog(const u8 *seg, int n,
         struct jpg_comp *cp = &jpg_comps[sc->comp_idx[i]];
         if (!jpg_qtab_ok[cp->tq])
             return JPEGDEC_E_FORMAT;
-        if (!jpg_huff_ok[0][cp->std])
+        if (!arith && !jpg_huff_ok[0][cp->std])
             return JPEGDEC_E_FORMAT;
-        if (sc->Ss > 0 && !jpg_huff_ok[1][cp->sta])
+        if (!arith && sc->Ss > 0 && !jpg_huff_ok[1][cp->sta])
             return JPEGDEC_E_FORMAT;
+    }
+    return JPEGDEC_OK;
+}
+
+/* DAC: arithmetic conditioning tables. Each entry is a
+   class/id byte (Tc in the high nibble: 0 = DC, 1 = AC;
+   Tb the table id) and a value byte: for DC the lower
+   bound L in the low nibble and the upper bound U in the
+   high nibble, for AC the Kx threshold. Tables never
+   defined keep the defaults (L=0, U=1, Kx=5). */
+static int jpg_parse_dac(const u8 *seg, int n)
+{
+    int p = 0;
+    if (n % 2)
+        return JPEGDEC_E_FORMAT;
+    while (p < n) {
+        int tc = seg[p] >> 4, tb = seg[p] & 15;
+        int cs = seg[p + 1];
+        p += 2;
+        if (tb > 3)
+            return JPEGDEC_E_FORMAT;
+        if (tc == 0) {
+            jpg_cond_dc_L[tb] = cs & 15;
+            jpg_cond_dc_U[tb] = cs >> 4;
+        } else if (tc == 1) {
+            jpg_cond_ac_K[tb] = cs;
+        } else {
+            return JPEGDEC_E_FORMAT;
+        }
     }
     return JPEGDEC_OK;
 }
@@ -1002,6 +1617,7 @@ static int jpegdec_decode_ex(const u8 *jpg, int len,
         info->hsamp = info->vsamp = 0;
         info->sof = 0;
         info->progressive = 0;
+        info->arithmetic = 0;
         info->restarts = 0;
     }
     for (i = 0; i < 4; i++) {
@@ -1012,6 +1628,13 @@ static int jpegdec_decode_ex(const u8 *jpg, int len,
     jpg_ncomp = 0;
     jpg_restart_iv = 0;
     jpg_progressive = 0;
+    jpg_arithmetic = 0;
+    jpg_fixed_bin = 113;
+    for (i = 0; i < 4; i++) {
+        jpg_cond_dc_L[i] = 0;
+        jpg_cond_dc_U[i] = 1;
+        jpg_cond_ac_K[i] = 5;
+    }
     if (len < 2)
         return JPEGDEC_E_TRUNC;
     if (jpg[0] != 0xFF || jpg[1] != 0xD8)
@@ -1070,12 +1693,15 @@ static int jpegdec_decode_ex(const u8 *jpg, int len,
             have_sof = 1;
             break;
         case 0xC2:
+        case 0xCA:
             rc = jpg_parse_sof(seg, seglen - 2, marker,
                                cap_px, info);
             if (rc != JPEGDEC_OK)
                 return rc;
             have_sof = 1;
             jpg_progressive = 1;
+            if (marker == 0xCA)
+                jpg_arithmetic = 1;
             for (i = 0; i < jpg_ncomp; i++) {
                 jpg_bw[i] = (jpg_comps[i].cw + 7) / 8;
                 jpg_bh[i] = (jpg_comps[i].ch + 7) / 8;
@@ -1088,10 +1714,22 @@ static int jpegdec_decode_ex(const u8 *jpg, int len,
                         jpg_coef[ci2][k2] = 0;
             }
             break;
+        case 0xC9:
+            rc = jpg_parse_sof(seg, seglen - 2, marker,
+                               cap_px, info);
+            if (rc != JPEGDEC_OK)
+                return rc;
+            have_sof = 1;
+            jpg_arithmetic = 1;
+            break;
+        case 0xCC:
+            rc = jpg_parse_dac(seg, seglen - 2);
+            if (rc != JPEGDEC_OK)
+                return rc;
+            break;
         case 0xC3: case 0xC5: case 0xC6: case 0xC7:
-        case 0xC9: case 0xCA: case 0xCB: case 0xCD:
-        case 0xCE: case 0xCF: case 0xCC:
-            return JPEGDEC_E_UNSUP; /* other processes / DAC */
+        case 0xCB: case 0xCD: case 0xCE: case 0xCF:
+            return JPEGDEC_E_UNSUP; /* other processes */
         case 0xDA: {
             int scan_at;
             if (!have_sof)
@@ -1100,13 +1738,16 @@ static int jpegdec_decode_ex(const u8 *jpg, int len,
                 struct jpg_scan sc;
                 int send;
                 rc = jpg_parse_sos_prog(seg, seglen - 2,
-                                        &sc);
+                                        &sc, jpg_arithmetic);
                 if (rc != JPEGDEC_OK)
                     return rc;
                 scan_at = pos + seglen;
                 send = jpg_scan_data_end(jpg, len, scan_at);
-                rc = jpg_decode_prog_scan(jpg, scan_at, send,
-                                          &sc, info);
+                rc = jpg_arithmetic
+                    ? jpg_decode_prog_scan_arith(
+                          jpg, len, scan_at, send, &sc, info)
+                    : jpg_decode_prog_scan(jpg, scan_at, send,
+                                           &sc, info);
                 if (rc != JPEGDEC_OK)
                     return rc;
                 scans_done++;
@@ -1114,11 +1755,19 @@ static int jpegdec_decode_ex(const u8 *jpg, int len,
                 continue; /* resume the segment walk at the
                              marker that ended the scan */
             }
-            rc = jpg_parse_sos(seg, seglen - 2);
+            rc = jpg_parse_sos(seg, seglen - 2,
+                               jpg_arithmetic);
             if (rc != JPEGDEC_OK)
                 return rc;
             scan_at = pos + seglen;
-            rc = jpg_decode_scan(jpg, len, scan_at, info);
+            if (jpg_arithmetic) {
+                int send = jpg_scan_data_end(jpg, len,
+                                             scan_at);
+                rc = jpg_decode_scan_arith(jpg, len, scan_at,
+                                           send, info);
+            } else {
+                rc = jpg_decode_scan(jpg, len, scan_at, info);
+            }
             if (rc != JPEGDEC_OK)
                 return rc;
             /* full image decoded: convert and finish.

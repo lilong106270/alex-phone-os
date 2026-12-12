@@ -101,9 +101,10 @@ int main(int argc, char **argv)
             continue;
         }
         printf("PASS %s (%dx%d ncomp=%d samp=%dx%d "
-               "rst=%d) mae=%.3f max=%d\n",
+               "rst=%d prog=%d arith=%d) mae=%.3f max=%d\n",
                name, w, h, info.ncomp, info.hsamp, info.vsamp,
-               info.restarts, mae, mx);
+               info.restarts, info.progressive,
+               info.arithmetic, mae, mx);
         pass++;
     }
     fclose(mf);

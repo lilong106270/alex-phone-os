@@ -15,6 +15,7 @@ Routes:
   /demo.png    WEB-S2 known-pattern PNG (quadrants+gradient)
   /demo.jpg    JPEG-S1 known-pattern JPEG (four quadrants)
   /demo-prog.jpg  PJPEG-S1 same pattern, progressive SOF2
+  /demo-arith.jpg JPEG-S2 same pattern, arithmetic SOF9+DAC
   /redir       302 -> /page2.html (absolute-path Location)
   /hop1        302 -> hop2 (relative Location)
   /hop2        302 -> /page2.html
@@ -137,6 +138,7 @@ INDEX = f"""<!DOCTYPE html>
 <img src="demo.png" alt="示意图">
 <img src="demo.jpg" alt="JPEG 图">
 <img src="demo-prog.jpg" alt="渐进图">
+<img src="demo-arith.jpg" alt="算术图">
 <p><a href="page2.html">跳转到第二页</a></p>
 <p><a href="redir">重定向到第二页</a></p>
 <p><a href="https://example.com/">外部安全链接</a></p>
@@ -331,6 +333,22 @@ DEMO_PROG = base64.b64decode(
     "tstttttttlttttttstttttttltttv//EABQRAQAAAAAAAAAAAAAAAAAAAHD/2gAIAQMB"
     "AT8QFkRESIiI/8QAFxEBAQEBAAAAAAAAAAAAAAAAQTAgYP/aAAgBAgEBPxDZubm5ueTE"
     "REf/xAAUEAEAAAAAAAAAAAAAAAAAAABw/9oACAEBAAE/EBbMzM7u7v/Z")
+
+# JPEG-S2 known-pattern image: the same 120x80 four-quadrant
+# pattern, encoded by cjpeg -arithmetic (SOF9 + DAC,
+# quality=90, 4:4:4) in tools/gen-jpeg-tests.py and
+# embedded here as base64; bytes are served verbatim.
+DEMO_ARITH = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYI"
+    "DAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkF"
+    "BQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"
+    "FBQUFBT/yQARCABQAHgDAREAAhEBAxEB/8wACgAQEAUBEBEF/9oADAMBAAIRAxEAPwD/"
+    "ALkX9SHhgS6hJX67tcNUpyGlP9Ibu27lBoP/AHVYtngE2ofW1ImP5R1LjtJBjR/jPTmC"
+    "GIwSzKuuRGVCQcSj7c1GUnsLEthlF4kvoz2xLlQwCtplbvbo92rnWfTi4JOtuWzZlK97"
+    "l9PE7iuoQv7n0tMlEHvrG+YggSUxKHtjpfxJ8b73TmTtqXQDLVBA1otpxRNmXln4f98x"
+    "gRVN2JFXNO9+7fhMWJkQXWP5JrMQeTEaIpRCcaH0cOrTINQhrg4v+zy8/wAX7KcBBM6w"
+    "E4Z28msaFO2LNDP4WTQ8JmQEi4F8eUbmA3hDLOleUiBlJO+yS01eL+RUai5nzPlEi+6A"
+    "1pTekw1i/gl1JrANh0IbPe/ZizhR5rTZEVKPfb2qbhtPyw92QP/Z")
 
 def _par_png(i):
     """TCP-S2 known-pattern image i (120x80): four quadrants
@@ -5371,6 +5389,15 @@ class Handler(BaseHTTPRequestHandler):
                              str(len(DEMO_PROG)))
             self.end_headers()
             self.wfile.write(DEMO_PROG)
+            return
+        if path == "/demo-arith.jpg":
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length",
+                             str(len(DEMO_ARITH)))
+            self.end_headers()
+            self.wfile.write(DEMO_ARITH)
             return
         if path == "/anim.png":
             self._log(200)

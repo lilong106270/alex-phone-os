@@ -5656,6 +5656,10 @@ def main_web():
     and checks the SOF2 marker is really in the bytes,
     so "progressive decoded" cannot pass on a baseline
     file by accident.
+    JPEG-S2 extends page 1 once more: a fourth <img>, an
+    arithmetic-coded (SOF9 + DAC) JPEG (/demo-arith.jpg,
+    same pattern), asserted the same way, with the
+    fixture bytes checked for the SOF9 and DAC markers.
     CSS-S1 adds the styled page (/style.html): 12 rules +
     one recorded-not-fetched <link>, verified by markers
     (rules/extlink), an exact 13-paragraph dump with the
@@ -5713,9 +5717,11 @@ def main_web():
         demo_url = "http://127.0.0.1:8130/demo.png"
         jpg_url = "http://127.0.0.1:8130/demo.jpg"
         prog_url = "http://127.0.0.1:8130/demo-prog.jpg"
+        arith_url = "http://127.0.0.1:8130/demo-arith.jpg"
         ex1 = _Extractor(base1, img_dims={demo_url: (240, 160),
                                           jpg_url: (120, 80),
-                                          prog_url: (120, 80)}) \
+                                          prog_url: (120, 80),
+                                          arith_url: (120, 80)}) \
             .feed(html1)
         # PJPEG-S1 fixture check: the served demo-prog bytes
         # must really be a progressive (SOF2) file
@@ -5726,6 +5732,17 @@ def main_web():
                                "SOF2 marker - not progressive")
         steps.append("demo-prog.jpg fixture verified "
                      "progressive (SOF2 in served bytes)")
+        # JPEG-S2 fixture check: the served demo-arith
+        # bytes must really be arithmetic-coded (SOF9+DAC)
+        arith_bytes = urllib.request.urlopen(arith_url,
+                                             timeout=15).read()
+        if b"\xff\xc9" not in arith_bytes or \
+                b"\xff\xcc" not in arith_bytes:
+            raise RuntimeError("demo-arith.jpg fixture lacks "
+                               "SOF9/DAC markers - not "
+                               "arithmetic-coded")
+        steps.append("demo-arith.jpg fixture verified "
+                     "arithmetic (SOF9+DAC in served bytes)")
         base2 = "http://127.0.0.1:8130/page2.html"
         html2 = urllib.request.urlopen(base2, timeout=15) \
             .read().decode("utf-8")
@@ -5775,10 +5792,10 @@ def main_web():
                      f"{len(ex1.paras)} paragraphs match the "
                      "host extraction exactly")
 
-        # --- WEB-S2 + JPEG-S1 + PJPEG-S1: demo images ---
-        if m.get("imgs_n") != 3 or m.get("imgs_ok") != 3:
+        # --- WEB-S2 + JPEG-S1 + PJPEG-S1 + JPEG-S2: images ---
+        if m.get("imgs_n") != 4 or m.get("imgs_ok") != 4:
             raise RuntimeError(f"page1 imgs n={m.get('imgs_n')} "
-                               f"ok={m.get('imgs_ok')}, want 3/3")
+                               f"ok={m.get('imgs_ok')}, want 4/4")
         im = m["imgs"][0] if m["imgs"] else {}
         if im.get("url") != demo_url or im.get("status") != 200 \
                 or im.get("result") != "ok" \
@@ -5809,6 +5826,18 @@ def main_web():
                      "the proxy and decoded in the guest as "
                      "progressive JPEG (120x80, "
                      f"{imp['bytes']} bytes)")
+        ima = m["imgs"][3] if len(m["imgs"]) > 3 else {}
+        if ima.get("url") != arith_url \
+                or ima.get("status") != 200 \
+                or ima.get("result") != "ok" \
+                or ima.get("fmt") != "jpg" \
+                or (ima.get("w"), ima.get("h")) != (120, 80):
+            raise RuntimeError(f"page1 arith marker wrong: "
+                               f"{ima}")
+        steps.append("page1 demo-arith.jpg fetched through "
+                     "the proxy and decoded in the guest as "
+                     "arithmetic JPEG (120x80, "
+                     f"{ima['bytes']} bytes)")
         time.sleep(0.6)
         qmp.screendump(f"/tmp/{tag}-page1.ppm")
         pics = [l for l in ex1.lines() if l.get("pic")]
@@ -5867,6 +5896,24 @@ def main_web():
                     f"page1 prog pixel {name} at ({sx},{sy}): "
                     f"got {got}, want ~{want}")
         steps.append("page1 progressive JPEG picture pixels "
+                     "match the source at all four quadrant "
+                     "centres (JPEG tolerance)")
+        # JPEG-S2: the arithmetic picture's quadrant
+        # centres (same pattern, same tolerance)
+        atop = pics[3]["top"]
+        asamples = [
+            (36 + 30, atop + 20, (240, 30, 30), "A TL red"),
+            (36 + 90, atop + 20, (30, 200, 60), "A TR green"),
+            (36 + 30, atop + 60, (40, 60, 230), "A BL blue"),
+            (36 + 90, atop + 60, (240, 210, 30), "A BR yellow"),
+        ]
+        for sx, sy, want, name in asamples:
+            got = ppm_pixel(f"/tmp/{tag}-page1.ppm", sx, sy)[:3]
+            if any(abs(g - w) > 20 for g, w in zip(got, want)):
+                raise RuntimeError(
+                    f"page1 arith pixel {name} at ({sx},{sy}): "
+                    f"got {got}, want ~{want}")
+        steps.append("page1 arithmetic JPEG picture pixels "
                      "match the source at all four quadrant "
                      "centres (JPEG tolerance)")
 
@@ -24881,6 +24928,206 @@ def main_storage():
     return rc
 
 
+def main_kv():
+    """JPEG-S2: KV_MAXKEYS 24 -> 48, old-disk proof.
+
+    The on-disk append log has no key-count field, so the
+    expansion is a RAM-table change; this mode proves the
+    compatibility claim end to end instead of assuming it:
+    - the host crafts a disk in the exact on-disk format
+      (superblock + CRC'd records) holding a FULL old-cap
+      set of 24 keys: the real "power" key (42% charging,
+      observable at boot) plus 23 dummy keys with distinct
+      payloads, one of them a maximum 8192-byte payload;
+    - boot 1 must load all 24 (UI STORE ready keys=24
+      bad=0, no format), restore power pct=42, and pass
+      the 6-vector JPEG selftest (JPEG-S2 arithmetic
+      vectors included);
+    - installing the notes app then writes "installed" -
+      key 25, beyond the old cap;
+    - boot 2 on the same disk must load 25 keys bad=0
+      with power and installed restored;
+    - finally the host re-parses the disk image and checks
+      every crafted dummy payload byte-exact in the latest
+      record for its key, plus the installed record.
+    Evidence: logs/parallel-kv{,-boot2}-serial.log,
+    results/parallel-kv-{boot1,boot2}.png.
+    """
+    import binascii
+    import struct as _struct
+    tag = "parallel-kv"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    disk = os.path.join(ROOT, "state", "kv-disk.img")
+    os.makedirs(RESULTS, exist_ok=True)
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    steps = []
+    rc = 1
+    qemu = None
+    qmp = None
+
+    # ---- craft the old-format disk: 24 keys, full old cap ----
+    secs = 16 * 1024 * 1024 // 512
+    crafted = {}
+    crafted["power"] = _struct.pack("<Q", 42000000) + b"\x01"
+    for i in range(1, 23):
+        crafted[f"zzold{i:02d}"] = \
+            (f"old-key-{i:02d}-".encode() * i)[:200]
+    crafted["zzold23"] = bytes((j * 7 + 23) & 0xFF
+                                for j in range(8192))
+    assert len(crafted) == 24
+    recs = b""
+    seq = 0
+    for key in sorted(crafted):
+        payload = crafted[key]
+        kb = key.encode()
+        tsec = (24 + len(kb) + len(payload) + 511) // 512
+        hdr = bytearray(24)
+        _struct.pack_into("<I", hdr, 0, 0x4352564B)  # "KVRC"
+        _struct.pack_into("<I", hdr, 4, tsec)
+        seq += 1
+        _struct.pack_into("<I", hdr, 8, seq)
+        _struct.pack_into("<H", hdr, 12, len(kb))
+        _struct.pack_into("<H", hdr, 14, len(payload))
+        hdr[16] = 1  # put
+        crc = binascii.crc32(bytes(hdr[:20]) + kb + payload)
+        _struct.pack_into("<I", hdr, 20, crc & 0xFFFFFFFF)
+        rec = bytes(hdr) + kb + payload
+        recs += rec + b"\x00" * (tsec * 512 - len(rec))
+    sb = bytearray(512)
+    sb[0:8] = b"APHNST01"
+    _struct.pack_into("<I", sb, 8, 1)            # version
+    _struct.pack_into("<I", sb, 12, secs - 1)    # last sector
+    _struct.pack_into("<Q", sb, 16, len(recs) // 512)
+    _struct.pack_into("<I", sb, 24, 1)           # gen
+    _struct.pack_into("<I", sb, 28,
+                      binascii.crc32(bytes(sb[:28]))
+                      & 0xFFFFFFFF)
+    with open(disk, "wb") as fh:
+        fh.write(bytes(sb) + recs)
+        fh.truncate(16 * 1024 * 1024)
+    steps.append(f"crafted old-format disk: 24 keys, "
+                 f"{len(recs) // 512} record sectors")
+
+    def boot(log):
+        q, m = start_qemu(log, disk=disk)
+        if not wait_serial("UI READY state=home", 90, log):
+            stop_qemu(q, m)
+            raise RuntimeError("guest never reached UI READY")
+        return q, m
+
+    try:
+        # ---------------- boot 1: old disk loads ------------
+        qemu, qmp = boot(log1)
+        if not wait_serial("UI STORE ready keys=24 bad=0", 30,
+                           log1):
+            raise RuntimeError("boot1: 24-key old disk did "
+                               "not load clean")
+        if log_count("UI STORE fmt", log1):
+            raise RuntimeError("boot1: old disk was "
+                               "reformatted")
+        if not wait_serial("UI LOAD power pct=42 mpct=42000 "
+                           "chg=1", 30, log1):
+            raise RuntimeError("boot1: crafted power payload "
+                               "not restored")
+        if not wait_serial("UI JPEG selftest pass=6 fail=0",
+                           30, log1):
+            raise RuntimeError("boot1: JPEG selftest "
+                               "pass=6 missing")
+        steps.append("boot1: old disk loads 24/24 keys "
+                     "bad=0, power pct=42 restored, JPEG "
+                     "selftest pass=6 fail=0")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-boot1.ppm")
+
+        # ---- write key 25: install notes ("installed") ----
+        qmp.tap(*icon_center(7))
+        if not wait_serial("UI OPEN app=store", 30, log1):
+            raise RuntimeError("store did not open")
+        time.sleep(0.5)
+        qmp.tap(*store_row_center(4))
+        if not wait_serial("UI INSTALL app=notes", 30, log1):
+            raise RuntimeError("notes install missing")
+        if not wait_serial("UI SAVE key=installed", 30, log1):
+            raise RuntimeError("installed key (25th) not "
+                               "saved")
+        steps.append("boot1: notes installed, 'installed' "
+                     "written as key 25 (past the old cap)")
+        stop_qemu(qemu, qmp)
+        qemu = qmp = None
+
+        # ---------------- boot 2: 25 keys read back ---------
+        qemu, qmp = boot(log2)
+        if not wait_serial("UI STORE ready keys=25 bad=0", 30,
+                           log2):
+            raise RuntimeError("boot2: 25 keys did not read "
+                               "back clean")
+        if not wait_serial("UI LOAD installed n=1", 30, log2):
+            raise RuntimeError("boot2: installed registry "
+                               "not restored")
+        mm = wait_serial_re(
+            r"UI LOAD power pct=(\d+) mpct=(\d+) chg=1",
+            30, log2)
+        if not mm or int(mm.group(2)) < 42000:
+            raise RuntimeError("boot2: power payload lost "
+                               "or regressed")
+        steps.append("boot2: 25/25 keys bad=0, installed "
+                     "n=1 and power restored from the "
+                     "same disk")
+        time.sleep(0.6)
+        qmp.screendump(f"/tmp/{tag}-boot2.ppm")
+        stop_qemu(qemu, qmp)
+        qemu = qmp = None
+
+        # ---- host re-parse: payloads byte-exact -----------
+        img = open(disk, "rb").read()
+        assert img[0:8] == b"APHNST01"
+        used = _struct.unpack_from("<Q", img, 16)[0]
+        latest = {}
+        off = 1
+        while off < 1 + used:
+            sec = img[off * 512:(off + 1) * 512]
+            if not any(sec):
+                break
+            magic, tsec = _struct.unpack_from("<II", sec, 0)
+            assert magic == 0x4352564B, f"bad magic @{off}"
+            klen, plen = _struct.unpack_from("<HH", sec, 12)
+            typ = sec[16]
+            body = img[off * 512 + 24:
+                       off * 512 + 24 + klen + plen]
+            crc = _struct.unpack_from("<I", sec, 20)[0]
+            assert crc == binascii.crc32(
+                sec[:20] + body) & 0xFFFFFFFF, \
+                f"bad crc @{off}"
+            key = body[:klen].decode()
+            if typ == 1:
+                latest[key] = body[klen:]
+            else:
+                latest.pop(key, None)
+            off += tsec
+        for key, payload in crafted.items():
+            if key == "power":
+                continue  # rewritten at boot (charging)
+            assert latest.get(key) == payload, \
+                f"payload mismatch for {key}"
+        assert "installed" in latest and "power" in latest
+        assert len(latest) == 25, f"latest keys {len(latest)}"
+        steps.append("host re-parse: all 23 dummy payloads "
+                     "byte-exact, power+installed present, "
+                     "25 live keys, every record CRC ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+    for st in steps:
+        print(f"kv: {st}")
+    print("UI DRIVE KV PASS" if rc == 0
+          else "UI DRIVE KV FAIL")
+    return rc
+
+
 def main_idb():
     """IDB-S1: IndexedDB subset.
 
@@ -31649,6 +31896,8 @@ if __name__ == "__main__":
         sys.exit(main_storage())
     if len(sys.argv) > 1 and sys.argv[1] == "idb":
         sys.exit(main_idb())
+    if len(sys.argv) > 1 and sys.argv[1] == "kv":
+        sys.exit(main_kv())
     if len(sys.argv) > 1 and sys.argv[1] == "js":
         sys.exit(main_js())
     if len(sys.argv) > 1 and sys.argv[1] == "jsdom":

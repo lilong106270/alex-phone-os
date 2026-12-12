@@ -20185,8 +20185,8 @@ static void health_hit(int tx, int ty)
    style. JPEG-S1 adds the second image format: bytes are
    dispatched on their magic - PNG to pngdec.h, JPEG (FFD8)
    to jpegdec.h (baseline DCT; PJPEG-S1 adds progressive
-   SOF2 multi-scan - arithmetic-coded JPEG still falls
-   back to the placeholder).
+   SOF2 multi-scan; JPEG-S2 adds the arithmetic-coded
+   SOF9/SOF10 processes).
    The serial marker names the format (png=/jpg=). */
 #define NET_WEB_IP IP4(10, 0, 2, 2)
 #define NET_WEB_PORT 8126
@@ -40100,7 +40100,7 @@ static void png_selftest(void)
 
 #include "jpeg_test_data.h"
 
-/* JPEG-S1 boot self-test: the four embedded vectors from
+/* JPEG-S1 boot self-test: the six embedded vectors from
    tools/gen-jpeg-tests.py must decode to the right size
    and land within tolerance of Pillow's decode on every
    sampled pixel (JPEG is lossy and this decoder's IDCT is
@@ -40110,15 +40110,17 @@ static void png_selftest(void)
    statistics (MAE <= 2, max <= 12 on RGB888) live in the
    host test, tools/jpeg_test.c. PJPEG-S1 adds the fourth
    vector: the same photo as rgb420 but progressive -
-   it exercises the multi-scan coefficient path at boot. */
+   it exercises the multi-scan coefficient path at boot.
+   JPEG-S2 adds the fifth and sixth: arithmetic-coded
+   sequential and progressive (SOF9/SOF10 + DAC). */
 static void jpeg_selftest(void)
 {
     static u16 px[256];
     jpegdec_info info;
     int pass = 0, fail = 0, i, k, rc;
-    const u8 *jpgs[4];
-    int lens[4], ws[4], hs[4];
-    const u16 *wants[4];
+    const u8 *jpgs[6];
+    int lens[6], ws[6], hs[6];
+    const u16 *wants[6];
     jpgs[0] = jpgtest_rgb444;
     lens[0] = (int)sizeof(jpgtest_rgb444);
     ws[0] = JPGTEST_RGB444_W;
@@ -40139,7 +40141,17 @@ static void jpeg_selftest(void)
     ws[3] = JPGTEST_PROG420_W;
     hs[3] = JPGTEST_PROG420_H;
     wants[3] = jpgtest_prog420_px;
-    for (i = 0; i < 4; i++) {
+    jpgs[4] = jpgtest_arith444;
+    lens[4] = (int)sizeof(jpgtest_arith444);
+    ws[4] = JPGTEST_ARITH444_W;
+    hs[4] = JPGTEST_ARITH444_H;
+    wants[4] = jpgtest_arith444_px;
+    jpgs[5] = jpgtest_arithprog420;
+    lens[5] = (int)sizeof(jpgtest_arithprog420);
+    ws[5] = JPGTEST_ARITHPROG420_W;
+    hs[5] = JPGTEST_ARITHPROG420_H;
+    wants[5] = jpgtest_arithprog420_px;
+    for (i = 0; i < 6; i++) {
         long sum = 0;
         int mx = 0, n = ws[i] * hs[i];
         rc = jpegdec_decode(jpgs[i], lens[i], px, 256, &info);
@@ -58755,11 +58767,22 @@ static void blk_setup(u64 base)
 #define KV_MAX_KEY 24
 #define KV_MAX_PAYLOAD 8192
 #define KV_REC_BYTES 8704 /* 17 sectors: hdr + key + payload */
-#define KV_MAXKEYS 24 /* 16 through TLS-S5; MAIL-S2's
+#define KV_MAXKEYS 48 /* 16 through TLS-S5; MAIL-S2's
                          "mailacct" is key 16, NET-S3's
-                         "dnscache" the 23rd - one slot
-                         of headroom remains */
-#define KV_ARENA 49152
+                         "dnscache" the 23rd, IDB-S1's
+                         "idb" the 24th and last of the
+                         old cap - JPEG-S2 doubles the
+                         table to 48 (24 slots of
+                         headroom). The on-disk log has
+                         no key-count field, so old disks
+                         load unchanged; the kv drive
+                         mode proves a full 24-key old
+                         disk plus a 25th key. */
+#define KV_ARENA 98304 /* doubled with KV_MAXKEYS (JPEG-S2):
+                          live payloads must fit one arena
+                          after GC, and 48 keys at the old
+                          48 KiB would have made the arena,
+                          not the key table, the real cap */
 static u8 kv_rec[KV_REC_BYTES] __attribute__((aligned(16)));
 static u8 kv_ser[KV_MAX_PAYLOAD];
 static u64 g_sb_used;  /* committed log length, in sectors */
@@ -59015,8 +59038,8 @@ static int kv_del(const char *key)
 
 /* ---------- NET-S3: DNS cache persistence ----------
    The A (8) and AAAA (4) positive caches persist
-   under the KV key "dnscache" (the 23rd key;
-   KV_MAXKEYS is 24): u8 version (1), u8 count, then
+   under the KV key "dnscache" (the 23rd key):
+   u8 version (1), u8 count, then
    per entry u8 family (4/6), u8 name length, the
    name, the address (4 or 16 bytes), u64 absolute
    expiry (unix seconds, little-endian) and u64 the
@@ -61169,8 +61192,9 @@ void js_host_store_clear(int kind)
    STORAGE-S1 does (ws_origin), never passed in, so a page
    can only ever reach its own origin's databases.
    Persistence: the whole IDB state serializes into the one
-   KV key "idb" (the 24th and last KV slot; KV_MAXKEYS is
-   24) and is written through on every mutation. Quota
+   KV key "idb" (the 24th key; KV_MAXKEYS was 24 then,
+   doubled to 48 in JPEG-S2) and is written through on
+   every mutation. Quota
    (checked before any change; a rejected write changes
    nothing and prints a marker): the serialized state of
    ALL origins must stay within KV_MAX_PAYLOAD-16 bytes,
