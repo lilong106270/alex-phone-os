@@ -43,6 +43,7 @@ Routes:
                script - order + failure isolation
   /ext.js      JS-S1: the external script body
   /storage.html STORAGE-S1: Web Storage legs, phase via ?p=
+  /idb.html IDB-S1: IndexedDB legs, phase via ?p=
   /canvas.html CANVAS-S1: Canvas 2D combination picture
   /canvas2.html CANVAS-S2: gradients/patterns/clip/
                ImageData/PNG export
@@ -3311,6 +3312,425 @@ log("DONE");
 </html>
 """
 
+# IDB-S1: IndexedDB legs, phase via ?p= (1/x/3 on boot 1,
+# 2/y on boot 2; two origins by port, as STORAGE-S1)
+IDB = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>IDB Page</title>
+</head>
+<body>
+<h1>IndexedDB</h1>
+<p id="out">idb fixture</p>
+<script>
+var phase = (location.href.split("p=")[1] || "1").split("&")[0];
+function log(s) { console.log("IDB" + phase + " " + s); }
+function ck(name, cond) { log(name + "=" + (cond ? "ok" : "FAIL")); }
+function reqP(r) {
+  return new Promise(function (res, rej) {
+    r.onsuccess = function () { res(r.result); };
+    r.onerror = function () { rej(r.error); };
+  });
+}
+function openP(name, ver) {
+  return reqP(ver === undefined ? indexedDB.open(name)
+                               : indexedDB.open(name, ver));
+}
+function done() {
+  document.getElementById("out").textContent =
+    "idb phase " + phase + " done";
+  log("DONE");
+}
+function fail(e) {
+  log("chain=FAIL " + (e && e.name) + " " + (e && e.message));
+  done();
+}
+if (phase === "1") {
+  ck("typeof", typeof indexedDB === "object" &&
+     indexedDB instanceof IDBFactory);
+  var ctorErr = "";
+  try { IDBDatabase(); } catch (e) { ctorErr = e.name; }
+  ck("ctor", ctorErr === "TypeError");
+  ck("cmp", indexedDB.cmp(1, "a") < 0 &&
+     indexedDB.cmp("a", [1]) < 0 &&
+     indexedDB.cmp([1, 2], [1, 3]) < 0 &&
+     indexedDB.cmp(2, 2) === 0 &&
+     indexedDB.cmp(new Date(5), "a") < 0);
+  var db = null, upgraded = "";
+  reqP(indexedDB.deleteDatabase("lib"))
+  .then(function () { return reqP(indexedDB.deleteDatabase("big")); })
+  .then(function () {
+    var r = indexedDB.open("lib", 1);
+    r.onupgradeneeded = function (e) {
+      upgraded = e.oldVersion + "->" + e.newVersion;
+      var d = r.result;
+      var books = d.createObjectStore("books",
+                                      { keyPath: "id" });
+      books.createIndex("byAuthor", "author");
+      books.createIndex("byIsbn", "isbn", { unique: true });
+      d.createObjectStore("kv", { autoIncrement: true });
+      d.createObjectStore("notes");
+    };
+    return reqP(r);
+  })
+  .then(function (d) {
+    db = d;
+    ck("upgrade", upgraded === "0->1");
+    ck("dbmeta", db.name === "lib" && db.version === 1 &&
+       db.objectStoreNames.join(",") === "books,kv,notes");
+    var tx = db.transaction("books", "readwrite");
+    var st = tx.objectStore("books");
+    ck("storemeta", st.name === "books" &&
+       st.keyPath === "id" && st.autoIncrement === false &&
+       st.indexNames.join(",") === "byAuthor,byIsbn");
+    var keys = [];
+    var p1 = reqP(st.put({ id: 1, title: "T1",
+                           author: "ann", isbn: "A" }));
+    var p2 = reqP(st.put({ id: 2, title: "T2",
+                           author: "ann", isbn: "B" }));
+    var p3 = reqP(st.put({ id: 3, title: "T3",
+                           author: "bob", isbn: "C" }));
+    var completed = new Promise(function (res) {
+      tx.oncomplete = function () { res(true); };
+    });
+    return Promise.all([p1, p2, p3, completed])
+      .then(function (v) {
+        ck("putkeys", v[0] === 1 && v[1] === 2 &&
+           v[2] === 3 && v[3] === true);
+      });
+  })
+  .then(function () {
+    var st = db.transaction("books").objectStore("books");
+    return Promise.all([
+      reqP(st.get(2)), reqP(st.get(99)),
+      reqP(st.getAll(IDBKeyRange.bound(1, 2))),
+      reqP(st.getAllKeys()), reqP(st.count()),
+      reqP(st.count(IDBKeyRange.lowerBound(2))),
+      reqP(st.index("byAuthor").get("ann")),
+      reqP(st.index("byAuthor").getAll("ann")),
+      reqP(st.index("byAuthor").count("bob")),
+      reqP(st.index("byIsbn").getKey("B"))
+    ]).then(function (v) {
+      ck("get", v[0].title === "T2" && v[1] === undefined);
+      ck("getall", v[2].length === 2 &&
+         v[2][0].id === 1 && v[2][1].id === 2);
+      ck("getallkeys", v[3].join(",") === "1,2,3");
+      ck("count", v[4] === 3 && v[5] === 2);
+      ck("indexget", v[6].id === 1 && v[7].length === 2 &&
+         v[7][1].id === 2 && v[8] === 1 && v[9] === 2);
+    });
+  })
+  .then(function () {
+    /* constraint error + preventDefault keeps tx alive */
+    return new Promise(function (res) {
+      var tx = db.transaction("books", "readwrite");
+      var st = tx.objectStore("books");
+      var r1 = st.add({ id: 1, title: "dup",
+                        author: "x", isbn: "Z" });
+      var errName = "";
+      r1.onerror = function (e) {
+        errName = r1.error.name;
+        e.preventDefault();
+        var r2 = st.put({ id: 4, title: "T4",
+                          author: "bob", isbn: "D" });
+        r2.onsuccess = function () {
+          var r3 = st.delete(4);
+          r3.onsuccess = function () { res(errName); };
+        };
+      };
+    }).then(function (errName) {
+      ck("constraint", errName === "ConstraintError");
+    });
+  })
+  .then(function () {
+    /* unique index violation */
+    return new Promise(function (res) {
+      var tx = db.transaction("books", "readwrite");
+      var st = tx.objectStore("books");
+      var r = st.put({ id: 9, title: "T9", author: "x",
+                       isbn: "A" });
+      r.onerror = function (e) {
+        e.preventDefault();
+        res(r.error.name);
+      };
+      r.onsuccess = function () { res("no-error"); };
+    }).then(function (n) {
+      ck("unique", n === "ConstraintError");
+    });
+  })
+  .then(function () {
+    var tx = db.transaction(["kv", "notes"], "readwrite");
+    var kv = tx.objectStore("kv");
+    var notes = tx.objectStore("notes");
+    return Promise.all([reqP(kv.put("a")), reqP(kv.put("b"))])
+      .then(function (v) {
+        ck("autoinc", v[0] === 1 && v[1] === 2);
+        /* a fresh transaction per awaited step: reusing
+           a drained transaction throws
+           TransactionInactiveError, as in browsers */
+        return reqP(db.transaction("kv").objectStore("kv")
+                      .get(1));
+      })
+      .then(function (v) {
+        ck("kvget", v === "a");
+        function notes(mode) {
+          return db.transaction("notes", mode)
+                   .objectStore("notes");
+        }
+        return reqP(notes("readwrite").put({ t: "x" }, "k1"))
+          .then(function () {
+            return reqP(notes().get("k1"));
+          })
+          .then(function (v2) {
+            ck("outline", v2.t === "x");
+            return reqP(notes("readwrite").delete("k1"));
+          })
+          .then(function () {
+            return reqP(notes().get("k1"));
+          })
+          .then(function (v3) {
+            ck("delete", v3 === undefined);
+            return reqP(notes("readwrite").put(1, "k2"));
+          })
+          .then(function () {
+            return reqP(notes("readwrite").clear());
+          })
+          .then(function () {
+            return reqP(notes().count());
+          })
+          .then(function (c) { ck("clear", c === 0); });
+      });
+  })
+  .then(function () {
+    var tx = db.transaction("kv", "readwrite");
+    var kv = tx.objectStore("kv");
+    var ab = new ArrayBuffer(3);
+    new Uint8Array(ab).set([9, 8, 7]);
+    return reqP(kv.put({
+      d: new Date(1234567890), arr: [1, "x", null, true],
+      u8: new Uint8Array([7, 8]), ab: ab,
+      blob: new Blob(["hi"], { type: "text/plain" }),
+      nested: { a: { b: 2 } }, u: undefined
+    }, 100)).then(function () {
+      return reqP(db.transaction("kv").objectStore("kv")
+                    .get(100));
+    }).then(function (v) {
+      ck("roundtrip",
+         v.d instanceof Date &&
+         v.d.getTime() === 1234567890 &&
+         v.arr.join(",") === "1,x,,true" &&
+         v.u8 instanceof Uint8Array && v.u8[0] === 7 &&
+         v.u8[1] === 8 &&
+         v.ab instanceof ArrayBuffer &&
+         new Uint8Array(v.ab)[2] === 7 &&
+         v.blob instanceof Blob && v.blob.size === 2 &&
+         v.blob.type === "text/plain" &&
+         v.nested.a.b === 2 && "u" in v &&
+         v.u === undefined);
+    });
+  })
+  .then(function () {
+    var e1 = "", e2 = "", e3 = "", e4 = "";
+    var tx = db.transaction("books", "readwrite");
+    try { tx.objectStore("books").put({ id: 5, f: function () {} }); }
+    catch (e) { e1 = e.name; }
+    try { tx.objectStore("books").put({ title: "nokey" }); }
+    catch (e) { e2 = e.name; }
+    tx.abort();
+    var ro = db.transaction("books");
+    try { ro.objectStore("books").put({ id: 5 }); }
+    catch (e) { e3 = e.name; }
+    try { ro.objectStore("books").get(NaN); }
+    catch (e) { e4 = e.name; }
+    ck("syncerrors", e1 === "DataCloneError" &&
+       e2 === "DataError" && e3 === "ReadOnlyError" &&
+       e4 === "DataError");
+    /* abort rolls back an executed write */
+    return new Promise(function (res) {
+      var tx2 = db.transaction("books", "readwrite");
+      var st = tx2.objectStore("books");
+      var aborted = false;
+      tx2.onabort = function () { aborted = true; };
+      var r = st.put({ id: 50, title: "T50",
+                       author: "z", isbn: "Y" });
+      r.onsuccess = function () {
+        tx2.abort();
+        var st2 = db.transaction("books")
+                    .objectStore("books");
+        reqP(st2.get(50)).then(function (v) {
+          ck("rollback", aborted && v === undefined);
+          res();
+        });
+      };
+    });
+  })
+  .then(function () {
+    /* addEventListener delivery + inactive tx */
+    return new Promise(function (res) {
+      var tx = db.transaction("books");
+      var st = tx.objectStore("books");
+      var r = st.get(1);
+      r.addEventListener("success", function (e) {
+        var inactive = "";
+        tx.oncomplete = function () {
+          try { st.get(1); } catch (err) {
+            inactive = err.name;
+          }
+          ck("listener", e.target.result.title === "T1" &&
+             inactive === "TransactionInactiveError");
+          res();
+        };
+      });
+    });
+  })
+  .then(function () {
+    /* host quota: third 3000-char value overflows the
+       serialized-state cap and fails asynchronously */
+    var big = "";
+    for (var i = 0; i < 3000; i++) big += "x";
+    var r = indexedDB.open("big", 1);
+    r.onupgradeneeded = function () {
+      r.result.createObjectStore("s");
+    };
+    return reqP(r).then(function (bdb) {
+      function putBig(k) {
+        var tx = bdb.transaction("s", "readwrite");
+        return reqP(tx.objectStore("s").put(big, k));
+      }
+      return putBig("a").then(function () {
+        return putBig("b");
+      }).then(function () {
+        return new Promise(function (res) {
+          var tx = bdb.transaction("s", "readwrite");
+          var rq = tx.objectStore("s").put(big, "c");
+          rq.onerror = function () { res(rq.error.name); };
+          rq.onsuccess = function () { res("no-error"); };
+        });
+      }).then(function (n) {
+        ck("quota", n === "QuotaExceededError");
+        var tx = bdb.transaction("s");
+        return reqP(tx.objectStore("s").count());
+      }).then(function (c) {
+        ck("quota-keep", c === 2);
+        bdb.close();
+        return reqP(indexedDB.deleteDatabase("big"));
+      });
+    });
+  })
+  .then(function () {
+    var tx = db.transaction("books", "readwrite");
+    return reqP(tx.objectStore("books").delete(3))
+      .then(function () {
+        return reqP(db.transaction("books")
+                      .objectStore("books").count());
+      })
+      .then(function (c) { ck("finalcount", c === 2); });
+  })
+  .then(function () {
+    var sawUpgrade = false;
+    var r = indexedDB.open("lib");
+    r.onupgradeneeded = function () { sawUpgrade = true; };
+    return reqP(r).then(function (d2) {
+      ck("reopen", !sawUpgrade && d2.version === 1);
+      d2.close();
+      var e = "";
+      try { d2.transaction("books"); } catch (err) {
+        e = err.name;
+      }
+      ck("closed", e === "InvalidStateError");
+    });
+  })
+  .then(done, fail);
+} else if (phase === "x") {
+  var sawUpgrade = false;
+  var r = indexedDB.open("lib", 1);
+  r.onupgradeneeded = function () {
+    sawUpgrade = true;
+    r.result.createObjectStore("books", { keyPath: "id" });
+  };
+  reqP(r).then(function (db) {
+    var st = db.transaction("books", "readwrite")
+               .objectStore("books");
+    return reqP(st.count()).then(function (c) {
+      ck("isolated", sawUpgrade && c === 0);
+      return reqP(db.transaction("books", "readwrite")
+                    .objectStore("books")
+                    .put({ id: 7, title: "X7" }));
+    }).then(function () {
+      return reqP(db.transaction("books")
+                    .objectStore("books").get(1));
+    }).then(function (v) {
+      ck("own", v === undefined);
+    });
+  }).then(done, fail);
+} else if (phase === "3") {
+  var sawUpgrade = false;
+  var r = indexedDB.open("lib");
+  r.onupgradeneeded = function () { sawUpgrade = true; };
+  reqP(r).then(function (db) {
+    var st = db.transaction("books").objectStore("books");
+    return Promise.all([reqP(st.get(1)), reqP(st.get(7)),
+                        reqP(st.count())])
+      .then(function (v) {
+        ck("back", !sawUpgrade && v[0].title === "T1" &&
+           v[1] === undefined && v[2] === 2);
+      });
+  }).then(done, fail);
+} else if (phase === "2") {
+  var upgraded = "";
+  var r = indexedDB.open("lib", 2);
+  r.onupgradeneeded = function (e) {
+    upgraded = e.oldVersion + "->" + e.newVersion;
+    r.result.createObjectStore("extra", { keyPath: "id" });
+  };
+  reqP(r).then(function (db) {
+    ck("upgrade2", upgraded === "1->2" && db.version === 2 &&
+       db.objectStoreNames.join(",") ===
+         "books,extra,kv,notes");
+    var tx = db.transaction(["books", "kv", "extra"],
+                            "readwrite");
+    return Promise.all([
+      reqP(tx.objectStore("books").get(1)),
+      reqP(tx.objectStore("kv").get(2)),
+      reqP(tx.objectStore("extra").put({ id: 1, v: "e" }))
+    ]).then(function (v) {
+      ck("persist", v[0].title === "T1" && v[1] === "b");
+      db.close();
+    });
+  }).then(function () {
+    return new Promise(function (res) {
+      var r2 = indexedDB.open("lib", 1);
+      r2.onerror = function () { res(r2.error.name); };
+      r2.onsuccess = function () { res("no-error"); };
+    });
+  }).then(function (n) {
+    ck("versionerror", n === "VersionError");
+    var sawUpgrade = false;
+    var r3 = indexedDB.open("lib", 2);
+    r3.onupgradeneeded = function () { sawUpgrade = true; };
+    return reqP(r3).then(function (db) {
+      var st = db.transaction("extra").objectStore("extra");
+      return reqP(st.get(1)).then(function (v) {
+        ck("persist2", !sawUpgrade && v.v === "e");
+      });
+    });
+  }).then(done, fail);
+} else if (phase === "y") {
+  openP("lib").then(function (db) {
+    var st = db.transaction("books").objectStore("books");
+    return Promise.all([reqP(st.get(7)), reqP(st.get(1))])
+      .then(function (v) {
+        ck("persistx", v[0].title === "X7" &&
+           v[1] === undefined);
+      });
+  }).then(done, fail);
+}
+</script>
+</body>
+</html>
+"""
+
 # FETCH-S2: Request + streamed bodies + XHR
 # progress; sequential legs against stream.test
 # (proxy slow fixture), /hdecho, and the tls
@@ -4703,6 +5123,7 @@ ROUTES = {
     "/anim.html": (200, ANIM_HTML),
     "/anim2.html": (200, ANIM2),
     "/storage.html": (200, STORAGE),
+    "/idb.html": (200, IDB),
     "/canvas.html": (200, CANVAS),
     "/svg.html": (200, SVG),
     "/canvas2.html": (200, CANVAS2),

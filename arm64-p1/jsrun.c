@@ -9830,6 +9830,3672 @@ static void js_storage_install_class(JSContext *ctx)
     JS_FreeValue(ctx, glob);
 }
 
+/* ---------- IndexedDB (IDB-S1) ----------
+ * Subset over the ui.c host engine (origin isolation,
+ * quota and persistence live there; see the IDB-S1 block
+ * in ui.c for the stated caps). The surface here:
+ *  - indexedDB.open/deleteDatabase/cmp, IDBDatabase
+ *    (name/version/objectStoreNames/transaction/
+ *    createObjectStore/deleteObjectStore/close),
+ *    IDBTransaction (objectStore/abort/commit, mode
+ *    readonly/readwrite/versionchange), IDBObjectStore
+ *    (put/add/get/getKey/getAll/getAllKeys/delete/
+ *    clear/count/createIndex/deleteIndex/index),
+ *    IDBIndex (get/getKey/getAll/getAllKeys/count),
+ *    IDBKeyRange (only/bound/lowerBound/upperBound/
+ *    includes), IDBRequest/IDBOpenDBRequest with
+ *    result/error/readyState/source/transaction;
+ *    illegal constructors throw TypeError and instances
+ *    pass instanceof, as in browsers. Errors are plain
+ *    Error objects with the DOM name (no DOMException
+ *    class, the STORAGE-S1 rule).
+ *  - keys: number (not NaN), string, Date (valid),
+ *    ArrayBuffer/Uint8Array (binary), and arrays of
+ *    keys nested; ordering number < Date < string <
+ *    binary < array, arrays lexicographic. keyPath is
+ *    a dotted identifier path (compound array keyPaths
+ *    throw SyntaxError, stated). autoIncrement key
+ *    generators persist and are not rolled back by an
+ *    abort (the spec rule); a numeric key above the
+ *    generator advances it.
+ *  - values: structured-clone subset - undefined,
+ *    null, boolean, number, string, Date, Array, plain
+ *    object (own enumerable string keys; class
+ *    instances clone as plain objects), ArrayBuffer,
+ *    the nine numeric typed arrays, Blob (type+bytes).
+ *    Functions, symbols, RegExp, Map/Set and cycles
+ *    throw DataCloneError synchronously at put/add;
+ *    a serialized value over 4096 bytes throws
+ *    QuotaExceededError synchronously (host quota
+ *    failures at execution are async request errors).
+ *  - async model: requests execute FIFO on the job
+ *    queue (microtask timing; the spec task queue is
+ *    not modelled, stated). A transaction stays alive
+ *    while it has pending requests, including ones
+ *    created inside a success handler; it completes
+ *    (oncomplete) when the last request's handler has
+ *    returned, and creating a request afterwards
+ *    throws TransactionInactiveError. Request errors
+ *    bubble request -> transaction -> database;
+ *    preventDefault() keeps the transaction alive,
+ *    otherwise it aborts: queued requests fail with
+ *    AbortError and every write of the transaction is
+ *    rolled back (undo log), including schema changes
+ *    of a versionchange transaction. on* handlers and
+ *    addEventListener both work; event objects carry
+ *    type/target/currentTarget/preventDefault/
+ *    stopPropagation (oldVersion/newVersion on
+ *    upgradeneeded).
+ *  - single-connection model: no blocked/versionchange
+ *    events, deleteDatabase never waits (stated).
+ *    Cursors (openCursor) are not implemented (stated;
+ *    getAll covers the fixture surface). Navigating
+ *    away mid-transaction drops queued requests;
+ *    executed writes stay (stated). */
+extern int js_host_idb_info(const char *name, uint32_t *ver);
+extern int js_host_idb_create(const char *name, uint32_t ver);
+extern int js_host_idb_set_version(const char *name,
+                                   uint32_t ver);
+extern int js_host_idb_delete_db(const char *name);
+extern int js_host_idb_store_list(const char *db, int idx,
+                                  char *out, int cap);
+extern int js_host_idb_store_info(const char *db,
+                                  const char *store,
+                                  char *kp_out, int kp_cap,
+                                  int *kp_len, int *autoinc);
+extern int js_host_idb_store_add(const char *db,
+                                 const char *store,
+                                 const char *kp, int autoinc);
+extern int js_host_idb_store_del(const char *db,
+                                 const char *store);
+extern int js_host_idb_index_list(const char *db,
+                                  const char *store, int idx,
+                                  char *out, int cap,
+                                  char *kp_out, int kp_cap,
+                                  int *unique, int *multi);
+extern int js_host_idb_index_add(const char *db,
+                                 const char *store,
+                                 const char *name,
+                                 const char *kp, int unique,
+                                 int multi);
+extern int js_host_idb_index_del(const char *db,
+                                 const char *store,
+                                 const char *name);
+extern int js_host_idb_put(const char *db, const char *store,
+                           const unsigned char *k, int klen,
+                           const unsigned char *v, int vlen,
+                           int add_only);
+extern int js_host_idb_get(const char *db, const char *store,
+                           const unsigned char *k, int klen,
+                           unsigned char *out, int cap);
+extern int js_host_idb_del(const char *db, const char *store,
+                           const unsigned char *k, int klen);
+extern int js_host_idb_clear(const char *db,
+                             const char *store);
+extern int js_host_idb_count(const char *db,
+                             const char *store);
+extern int js_host_idb_rec(const char *db, const char *store,
+                           int idx, unsigned char *kout,
+                           int kcap, int *klen,
+                           unsigned char *vout, int vcap,
+                           int *vlen);
+extern uint64_t js_host_idb_keygen_next(const char *db,
+                                        const char *store);
+extern void js_host_idb_keygen_observe(const char *db,
+                                       const char *store,
+                                       uint64_t v);
+
+#define IDB_VAL_MAX 4096
+#define IDB_KEY_MAX 1024
+#define IDB_NAME_MAX 127
+#define IDB_LIS_MAX 8
+enum {
+    IDB_K_FACTORY, IDB_K_DB, IDB_K_TX, IDB_K_STORE,
+    IDB_K_INDEX, IDB_K_REQ, IDB_K_RANGE
+};
+struct idb_lis {
+    char type[20];
+    JSValue fn;
+};
+struct idb_hdr {
+    int kind;
+    int nlis;
+    struct idb_lis lis[IDB_LIS_MAX];
+};
+static JSClassID g_idb_factory_class_id, g_idb_db_class_id,
+    g_idb_tx_class_id, g_idb_store_class_id,
+    g_idb_index_class_id, g_idb_req_class_id,
+    g_idb_openreq_class_id, g_idb_range_class_id;
+
+static JSValue idb_err(JSContext *ctx, const char *name,
+                       const char *msg)
+{
+    JSValue e = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, e, "name", JS_NewString(ctx, name));
+    JS_SetPropertyStr(ctx, e, "message",
+                      JS_NewString(ctx, msg));
+    return e;
+}
+static JSValue idb_throw(JSContext *ctx, const char *name,
+                         const char *msg)
+{
+    return JS_Throw(ctx, idb_err(ctx, name, msg));
+}
+static void idb_hdr_free(JSRuntime *rt, struct idb_hdr *h)
+{
+    int i;
+    for (i = 0; i < h->nlis; i++)
+        JS_FreeValueRT(rt, h->lis[i].fn);
+    h->nlis = 0;
+}
+static JSValue idb_illegal_ctor(JSContext *ctx,
+                                JSValueConst this_val,
+                                int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return JS_ThrowTypeError(ctx, "Illegal constructor");
+}
+/* add/removeEventListener shared by every IDB object;
+   the opaque of each class starts with struct idb_hdr */
+static struct idb_hdr *idb_hdr_of(JSContext *ctx,
+                                  JSValueConst v)
+{
+    static const JSClassID *const ids[] = {
+        &g_idb_factory_class_id, &g_idb_db_class_id,
+        &g_idb_tx_class_id, &g_idb_store_class_id,
+        &g_idb_index_class_id, &g_idb_req_class_id,
+        &g_idb_openreq_class_id, &g_idb_range_class_id,
+    };
+    size_t i;
+    (void)ctx;
+    for (i = 0; i < sizeof ids / sizeof ids[0]; i++) {
+        void *op = JS_GetOpaque(v, *ids[i]);
+        if (op)
+            return (struct idb_hdr *)op;
+    }
+    return 0;
+}
+static JSValue idb_add_listener(JSContext *ctx,
+                                JSValueConst this_val,
+                                int argc, JSValueConst *argv)
+{
+    struct idb_hdr *h = idb_hdr_of(ctx, this_val);
+    const char *type;
+    int i;
+    if (!h || argc < 2 || !JS_IsFunction(ctx, argv[1]))
+        return JS_UNDEFINED;
+    type = JS_ToCString(ctx, argv[0]);
+    if (!type)
+        return JS_EXCEPTION;
+    for (i = 0; i < h->nlis; i++)
+        if (strcmp(h->lis[i].type, type) == 0 &&
+            JS_VALUE_GET_PTR(h->lis[i].fn) ==
+                JS_VALUE_GET_PTR(argv[1])) {
+            JS_FreeCString(ctx, type);
+            return JS_UNDEFINED;
+        }
+    if (h->nlis < IDB_LIS_MAX) {
+        js_scopy(h->lis[h->nlis].type, type,
+                 (int)sizeof h->lis[0].type);
+        h->lis[h->nlis].fn = JS_DupValue(ctx, argv[1]);
+        h->nlis++;
+    }
+    JS_FreeCString(ctx, type);
+    return JS_UNDEFINED;
+}
+static JSValue idb_remove_listener(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   int argc,
+                                   JSValueConst *argv)
+{
+    struct idb_hdr *h = idb_hdr_of(ctx, this_val);
+    const char *type;
+    int i;
+    if (!h || argc < 2)
+        return JS_UNDEFINED;
+    type = JS_ToCString(ctx, argv[0]);
+    if (!type)
+        return JS_EXCEPTION;
+    for (i = 0; i < h->nlis; i++)
+        if (strcmp(h->lis[i].type, type) == 0 &&
+            JS_VALUE_GET_PTR(h->lis[i].fn) ==
+                JS_VALUE_GET_PTR(argv[1])) {
+            JS_FreeValue(ctx, h->lis[i].fn);
+            memmove(&h->lis[i], &h->lis[i + 1],
+                    (size_t)(h->nlis - i - 1) *
+                        sizeof h->lis[0]);
+            h->nlis--;
+            break;
+        }
+    JS_FreeCString(ctx, type);
+    return JS_UNDEFINED;
+}
+static JSValue idb_ev_flag(JSContext *ctx,
+                           JSValueConst this_val, int argc,
+                           JSValueConst *argv, int magic)
+{
+    (void)argc;
+    (void)argv;
+    JS_SetPropertyStr(ctx, this_val,
+                      magic ? "__sp" : "__pd",
+                      JS_NewBool(ctx, 1));
+    return JS_UNDEFINED;
+}
+/* dispatch an event at target; chain[] lists the bubble
+   path starting at target (length nchain). Returns 1 if
+   preventDefault was called, 2 if a handler threw (the
+   exception is reported and consumed), 0 otherwise;
+   both bits may be set. */
+static int idb_dispatch(JSContext *ctx, JSValueConst *chain,
+                        int nchain, const char *type,
+                        uint32_t old_ver, uint32_t new_ver,
+                        int has_versions)
+{
+    JSValue ev = JS_NewObject(ctx);
+    char onname[24];
+    int i, flags = 0;
+    JS_SetPropertyStr(ctx, ev, "type",
+                      JS_NewString(ctx, type));
+    JS_SetPropertyStr(ctx, ev, "target",
+                      JS_DupValue(ctx, chain[0]));
+    JS_SetPropertyStr(ctx, ev, "bubbles",
+                      JS_NewBool(ctx, nchain > 1));
+    JS_SetPropertyStr(ctx, ev, "cancelable",
+                      JS_NewBool(ctx, 1));
+    if (has_versions) {
+        JS_SetPropertyStr(ctx, ev, "oldVersion",
+                          JS_NewInt64(ctx, old_ver));
+        JS_SetPropertyStr(ctx, ev, "newVersion",
+                          JS_NewInt64(ctx, new_ver));
+    }
+    JS_SetPropertyStr(
+        ctx, ev, "preventDefault",
+        JS_NewCFunction2(ctx, idb_ev_flag, "preventDefault",
+                         0, JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(
+        ctx, ev, "stopPropagation",
+        JS_NewCFunction2(ctx, idb_ev_flag, "stopPropagation",
+                         0, JS_CFUNC_generic_magic, 1));
+    snprintf(onname, sizeof onname, "on%s", type);
+    for (i = 0; i < nchain; i++) {
+        struct idb_hdr *h = idb_hdr_of(ctx, chain[i]);
+        JSValue on, r;
+        int j, nlis;
+        JSValue fns[IDB_LIS_MAX];
+        JS_SetPropertyStr(ctx, ev, "currentTarget",
+                          JS_DupValue(ctx, chain[i]));
+        on = JS_GetPropertyStr(ctx, chain[i], onname);
+        if (JS_IsFunction(ctx, on)) {
+            r = JS_Call(ctx, on, chain[i], 1, &ev);
+            if (JS_IsException(r)) {
+                js_report_exception(ctx);
+                flags |= 2;
+            }
+            JS_FreeValue(ctx, r);
+        }
+        JS_FreeValue(ctx, on);
+        nlis = 0;
+        if (h)
+            for (j = 0; j < h->nlis; j++)
+                if (strcmp(h->lis[j].type, type) == 0)
+                    fns[nlis++] = JS_DupValue(ctx,
+                                              h->lis[j].fn);
+        for (j = 0; j < nlis; j++) {
+            r = JS_Call(ctx, fns[j], chain[i], 1, &ev);
+            if (JS_IsException(r)) {
+                js_report_exception(ctx);
+                flags |= 2;
+            }
+            JS_FreeValue(ctx, r);
+            JS_FreeValue(ctx, fns[j]);
+        }
+        r = JS_GetPropertyStr(ctx, ev, "__sp");
+        if (JS_ToBool(ctx, r) == 1) {
+            JS_FreeValue(ctx, r);
+            break;
+        }
+        JS_FreeValue(ctx, r);
+    }
+    {
+        JSValue r = JS_GetPropertyStr(ctx, ev, "__pd");
+        if (JS_ToBool(ctx, r) == 1)
+            flags |= 1;
+        JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, ev);
+    return flags;
+}
+
+/* ----- value serialization (structured-clone subset) -- */
+struct idb_w {
+    unsigned char *buf;
+    int len, cap, err;
+};
+static void idb_w_bytes(struct idb_w *w, const void *p, int n)
+{
+    if (w->err)
+        return;
+    if (w->len + n > w->cap) {
+        int ncap = w->cap ? w->cap : 256;
+        unsigned char *nb;
+        while (ncap < w->len + n)
+            ncap *= 2;
+        nb = (unsigned char *)realloc(w->buf, (size_t)ncap);
+        if (!nb) {
+            w->err = 1;
+            return;
+        }
+        w->buf = nb;
+        w->cap = ncap;
+    }
+    memcpy(w->buf + w->len, p, (size_t)n);
+    w->len += n;
+}
+static void idb_w_u8(struct idb_w *w, int v)
+{
+    unsigned char b = (unsigned char)v;
+    idb_w_bytes(w, &b, 1);
+}
+static void idb_w_u32(struct idb_w *w, uint32_t v)
+{
+    unsigned char b[4];
+    b[0] = (unsigned char)v;
+    b[1] = (unsigned char)(v >> 8);
+    b[2] = (unsigned char)(v >> 16);
+    b[3] = (unsigned char)(v >> 24);
+    idb_w_bytes(w, b, 4);
+}
+static void idb_w_f64(struct idb_w *w, double d)
+{
+    unsigned char b[8];
+    memcpy(b, &d, 8);
+    idb_w_bytes(w, b, 8);
+}
+struct idb_r {
+    const unsigned char *buf;
+    int len, pos, err;
+};
+static int idb_r_u8(struct idb_r *r)
+{
+    if (r->pos + 1 > r->len) {
+        r->err = 1;
+        return 0;
+    }
+    return r->buf[r->pos++];
+}
+static uint32_t idb_r_u32(struct idb_r *r)
+{
+    uint32_t v = 0;
+    int i;
+    for (i = 0; i < 4; i++)
+        v |= (uint32_t)idb_r_u8(r) << (8 * i);
+    return v;
+}
+static double idb_r_f64(struct idb_r *r)
+{
+    double d = 0;
+    if (r->pos + 8 > r->len) {
+        r->err = 1;
+        return 0;
+    }
+    memcpy(&d, r->buf + r->pos, 8);
+    r->pos += 8;
+    return d;
+}
+static int idb_is_instance(JSContext *ctx, JSValueConst v,
+                           const char *ctor_name)
+{
+    JSValue glob = JS_GetGlobalObject(ctx);
+    JSValue ctor = JS_GetPropertyStr(ctx, glob, ctor_name);
+    int r = 0;
+    if (JS_IsFunction(ctx, ctor))
+        r = JS_IsInstanceOf(ctx, v, ctor);
+    JS_FreeValue(ctx, ctor);
+    JS_FreeValue(ctx, glob);
+    return r == 1;
+}
+static const char *const idb_ta_names[] = {
+    "Int8Array", "Uint8Array", "Uint8ClampedArray",
+    "Int16Array", "Uint16Array", "Int32Array",
+    "Uint32Array", "Float32Array", "Float64Array",
+};
+/* returns 0 ok, -1 not cloneable, -2 exception pending */
+static int idb_ser_value(JSContext *ctx, JSValueConst v,
+                         struct idb_w *w, int depth,
+                         void **seen, int nseen)
+{
+    int tag = JS_VALUE_GET_TAG(v);
+    if (depth > 32)
+        return -1;
+    if (tag == JS_TAG_UNDEFINED) {
+        idb_w_u8(w, 'u');
+        return 0;
+    }
+    if (tag == JS_TAG_NULL) {
+        idb_w_u8(w, 'n');
+        return 0;
+    }
+    if (tag == JS_TAG_BOOL) {
+        idb_w_u8(w, JS_ToBool(ctx, v) ? 't' : 'f');
+        return 0;
+    }
+    if (tag == JS_TAG_INT || tag == JS_TAG_FLOAT64) {
+        double d;
+        JS_ToFloat64(ctx, &d, v);
+        idb_w_u8(w, 'd');
+        idb_w_f64(w, d);
+        return 0;
+    }
+    if (tag == JS_TAG_STRING) {
+        size_t slen;
+        const char *s = JS_ToCStringLen(ctx, &slen, v);
+        if (!s)
+            return -2;
+        idb_w_u8(w, 's');
+        idb_w_u32(w, (uint32_t)slen);
+        idb_w_bytes(w, s, (int)slen);
+        JS_FreeCString(ctx, s);
+        return 0;
+    }
+    if (tag != JS_TAG_OBJECT)
+        return -1; /* symbol, bigint, ... */
+    if (JS_IsFunction(ctx, v))
+        return -1;
+    {
+        void *ptr = JS_VALUE_GET_PTR(v);
+        int i;
+        struct js_blob *blob;
+        for (i = 0; i < nseen; i++)
+            if (seen[i] == ptr)
+                return -1; /* cycle */
+        if (nseen >= 64)
+            return -1;
+        blob = (struct js_blob *)JS_GetOpaque(
+            v, g_blob_class_id);
+        if (blob) {
+            int tl = (int)strlen(blob->type);
+            idb_w_u8(w, 'b');
+            idb_w_u32(w, (uint32_t)tl);
+            idb_w_bytes(w, blob->type, tl);
+            idb_w_u32(w, (uint32_t)blob->len);
+            idb_w_bytes(w, blob->data, (int)blob->len);
+            return 0;
+        }
+        if (idb_is_instance(ctx, v, "Date")) {
+            JSValue t = JS_GetPropertyStr(ctx, v, "getTime");
+            JSValue r = JS_Call(ctx, t, v, 0, 0);
+            double d;
+            JS_FreeValue(ctx, t);
+            if (JS_IsException(r))
+                return -2;
+            JS_ToFloat64(ctx, &d, r);
+            JS_FreeValue(ctx, r);
+            idb_w_u8(w, 'D');
+            idb_w_f64(w, d);
+            return 0;
+        }
+        if (idb_is_instance(ctx, v, "ArrayBuffer")) {
+            size_t blen;
+            uint8_t *p = JS_GetArrayBuffer(ctx, &blen, v);
+            if (!p) {
+                JSValue e = JS_GetException(ctx);
+                JS_FreeValue(ctx, e);
+                return -1;
+            }
+            idb_w_u8(w, 'B');
+            idb_w_u32(w, (uint32_t)blen);
+            idb_w_bytes(w, p, (int)blen);
+            return 0;
+        }
+        for (i = 0; i < 9; i++) {
+            if (idb_is_instance(ctx, v, idb_ta_names[i])) {
+                size_t off, blen, bpe;
+                JSValue buf = JS_GetTypedArrayBuffer(
+                    ctx, v, &off, &blen, &bpe);
+                size_t alen;
+                uint8_t *p;
+                if (JS_IsException(buf)) {
+                    JSValue e = JS_GetException(ctx);
+                    JS_FreeValue(ctx, e);
+                    return -1;
+                }
+                p = JS_GetArrayBuffer(ctx, &alen, buf);
+                if (!p) {
+                    JSValue e = JS_GetException(ctx);
+                    JS_FreeValue(ctx, e);
+                    JS_FreeValue(ctx, buf);
+                    return -1;
+                }
+                idb_w_u8(w, 'y');
+                idb_w_u8(w, i);
+                idb_w_u32(w, (uint32_t)blen);
+                idb_w_bytes(w, p + off, (int)blen);
+                JS_FreeValue(ctx, buf);
+                return 0;
+            }
+        }
+        if (idb_is_instance(ctx, v, "RegExp") ||
+            idb_is_instance(ctx, v, "Map") ||
+            idb_is_instance(ctx, v, "Set") ||
+            idb_is_instance(ctx, v, "WeakMap") ||
+            idb_is_instance(ctx, v, "WeakSet") ||
+            idb_is_instance(ctx, v, "Promise") ||
+            idb_is_instance(ctx, v, "Error"))
+            return -1;
+        seen[nseen] = ptr;
+        if (JS_IsArray(ctx, v)) {
+            JSValue lv = JS_GetPropertyStr(ctx, v, "length");
+            int64_t n = 0, k;
+            if (JS_IsException(lv))
+                return -2;
+            JS_ToInt64(ctx, &n, lv);
+            JS_FreeValue(ctx, lv);
+            if (n < 0 || n > 100000)
+                return -1;
+            idb_w_u8(w, 'a');
+            idb_w_u32(w, (uint32_t)n);
+            for (k = 0; k < n; k++) {
+                JSValue item = JS_GetPropertyUint32(
+                    ctx, v, (uint32_t)k);
+                int rc;
+                if (JS_IsException(item))
+                    return -2;
+                rc = idb_ser_value(ctx, item, w, depth + 1,
+                                   seen, nseen + 1);
+                JS_FreeValue(ctx, item);
+                if (rc)
+                    return rc;
+            }
+            return 0;
+        }
+        {
+            JSPropertyEnum *tab = 0;
+            uint32_t count = 0, k;
+            struct idb_w body = {0, 0, 0, 0};
+            int nprops = 0, rc = 0;
+            if (JS_GetOwnPropertyNames(
+                    ctx, &tab, &count, v,
+                    JS_GPN_STRING_MASK |
+                        JS_GPN_ENUM_ONLY) < 0)
+                return -2;
+            for (k = 0; k < count && !rc; k++) {
+                const char *name =
+                    JS_AtomToCString(ctx, tab[k].atom);
+                JSValue item;
+                if (!name) {
+                    rc = -2;
+                    break;
+                }
+                item = JS_GetProperty(ctx, v, tab[k].atom);
+                if (JS_IsException(item)) {
+                    JS_FreeCString(ctx, name);
+                    rc = -2;
+                    break;
+                }
+                idb_w_u32(&body, (uint32_t)strlen(name));
+                idb_w_bytes(&body, name, (int)strlen(name));
+                JS_FreeCString(ctx, name);
+                rc = idb_ser_value(ctx, item, &body,
+                                   depth + 1, seen,
+                                   nseen + 1);
+                JS_FreeValue(ctx, item);
+                if (!rc)
+                    nprops++;
+            }
+            for (k = 0; k < count; k++)
+                JS_FreeAtom(ctx, tab[k].atom);
+            free(tab);
+            if (rc) {
+                free(body.buf);
+                return rc;
+            }
+            idb_w_u8(w, 'o');
+            idb_w_u32(w, (uint32_t)nprops);
+            idb_w_bytes(w, body.buf, body.len);
+            free(body.buf);
+            return 0;
+        }
+    }
+}
+static JSValue idb_deser_value(JSContext *ctx,
+                               struct idb_r *r, int depth)
+{
+    int tag;
+    if (depth > 32) {
+        r->err = 1;
+        return JS_UNDEFINED;
+    }
+    tag = idb_r_u8(r);
+    switch (tag) {
+    case 'u':
+        return JS_UNDEFINED;
+    case 'n':
+        return JS_NULL;
+    case 't':
+        return JS_NewBool(ctx, 1);
+    case 'f':
+        return JS_NewBool(ctx, 0);
+    case 'd':
+        return JS_NewFloat64(ctx, idb_r_f64(r));
+    case 's': {
+        uint32_t n = idb_r_u32(r);
+        JSValue v;
+        if (r->err || r->pos + (int)n > r->len) {
+            r->err = 1;
+            return JS_UNDEFINED;
+        }
+        v = JS_NewStringLen(ctx, (const char *)r->buf +
+                                     r->pos, n);
+        r->pos += (int)n;
+        return v;
+    }
+    case 'D': {
+        double ms = idb_r_f64(r);
+        JSValue glob = JS_GetGlobalObject(ctx);
+        JSValue ctor = JS_GetPropertyStr(ctx, glob, "Date");
+        JSValue arg = JS_NewFloat64(ctx, ms);
+        JSValue v = JS_CallConstructor(ctx, ctor, 1, &arg);
+        JS_FreeValue(ctx, arg);
+        JS_FreeValue(ctx, ctor);
+        JS_FreeValue(ctx, glob);
+        return v;
+    }
+    case 'B': {
+        uint32_t n = idb_r_u32(r);
+        if (r->err || r->pos + (int)n > r->len) {
+            r->err = 1;
+            return JS_UNDEFINED;
+        }
+        {
+            JSValue v = JS_NewArrayBufferCopy(
+                ctx, r->buf + r->pos, n);
+            r->pos += (int)n;
+            return v;
+        }
+    }
+    case 'y': {
+        int code = idb_r_u8(r);
+        uint32_t n = idb_r_u32(r);
+        JSValue buf, glob, ctor, v;
+        if (r->err || code > 8 || r->pos + (int)n > r->len) {
+            r->err = 1;
+            return JS_UNDEFINED;
+        }
+        buf = JS_NewArrayBufferCopy(ctx, r->buf + r->pos, n);
+        r->pos += (int)n;
+        glob = JS_GetGlobalObject(ctx);
+        ctor = JS_GetPropertyStr(ctx, glob,
+                                 idb_ta_names[code]);
+        v = JS_CallConstructor(ctx, ctor, 1, &buf);
+        JS_FreeValue(ctx, buf);
+        JS_FreeValue(ctx, ctor);
+        JS_FreeValue(ctx, glob);
+        return v;
+    }
+    case 'b': {
+        uint32_t tl = idb_r_u32(r);
+        char type[64];
+        uint32_t n;
+        unsigned char *data;
+        if (r->err || tl >= sizeof type ||
+            r->pos + (int)tl > r->len) {
+            r->err = 1;
+            return JS_UNDEFINED;
+        }
+        memcpy(type, r->buf + r->pos, tl);
+        type[tl] = 0;
+        r->pos += (int)tl;
+        n = idb_r_u32(r);
+        if (r->err || r->pos + (int)n > r->len) {
+            r->err = 1;
+            return JS_UNDEFINED;
+        }
+        data = (unsigned char *)malloc(n ? n : 1);
+        if (!data)
+            return JS_ThrowOutOfMemory(ctx);
+        memcpy(data, r->buf + r->pos, n);
+        r->pos += (int)n;
+        return js_blob_wrap(ctx, data, n, type);
+    }
+    case 'a': {
+        uint32_t n = idb_r_u32(r), k;
+        JSValue v = JS_NewArray(ctx);
+        if (n > 100000) {
+            r->err = 1;
+            JS_FreeValue(ctx, v);
+            return JS_UNDEFINED;
+        }
+        for (k = 0; k < n; k++) {
+            JSValue item =
+                idb_deser_value(ctx, r, depth + 1);
+            if (r->err) {
+                JS_FreeValue(ctx, item);
+                JS_FreeValue(ctx, v);
+                return JS_UNDEFINED;
+            }
+            JS_SetPropertyUint32(ctx, v, k, item);
+        }
+        return v;
+    }
+    case 'o': {
+        uint32_t n = idb_r_u32(r), k;
+        JSValue v = JS_NewObject(ctx);
+        if (n > 100000) {
+            r->err = 1;
+            JS_FreeValue(ctx, v);
+            return JS_UNDEFINED;
+        }
+        for (k = 0; k < n; k++) {
+            uint32_t nl = idb_r_u32(r);
+            char *name;
+            JSValue item;
+            if (r->err || r->pos + (int)nl > r->len) {
+                r->err = 1;
+                JS_FreeValue(ctx, v);
+                return JS_UNDEFINED;
+            }
+            name = (char *)malloc(nl + 1);
+            if (!name) {
+                JS_FreeValue(ctx, v);
+                return JS_ThrowOutOfMemory(ctx);
+            }
+            memcpy(name, r->buf + r->pos, nl);
+            name[nl] = 0;
+            r->pos += (int)nl;
+            item = idb_deser_value(ctx, r, depth + 1);
+            if (r->err) {
+                free(name);
+                JS_FreeValue(ctx, item);
+                JS_FreeValue(ctx, v);
+                return JS_UNDEFINED;
+            }
+            JS_SetPropertyStr(ctx, v, name, item);
+            free(name);
+        }
+        return v;
+    }
+    default:
+        r->err = 1;
+        return JS_UNDEFINED;
+    }
+}
+
+/* ----- keys ----- */
+/* rank: 1 number, 2 Date, 3 string, 4 binary, 5 array;
+   -1 invalid key */
+static int idb_key_rank(JSContext *ctx, JSValueConst v)
+{
+    int tag = JS_VALUE_GET_TAG(v);
+    if (tag == JS_TAG_INT || tag == JS_TAG_FLOAT64) {
+        double d;
+        JS_ToFloat64(ctx, &d, v);
+        return d != d ? -1 : 1;
+    }
+    if (tag == JS_TAG_STRING)
+        return 3;
+    if (tag != JS_TAG_OBJECT || JS_IsFunction(ctx, v))
+        return -1;
+    if (JS_IsArray(ctx, v))
+        return 5;
+    if (idb_is_instance(ctx, v, "Date")) {
+        JSValue t = JS_GetPropertyStr(ctx, v, "getTime");
+        JSValue r = JS_Call(ctx, t, v, 0, 0);
+        double d = 0;
+        JS_FreeValue(ctx, t);
+        if (JS_IsException(r)) {
+            JSValue e = JS_GetException(ctx);
+            JS_FreeValue(ctx, e);
+            return -1;
+        }
+        JS_ToFloat64(ctx, &d, r);
+        JS_FreeValue(ctx, r);
+        return d != d ? -1 : 2;
+    }
+    if (idb_is_instance(ctx, v, "ArrayBuffer") ||
+        idb_is_instance(ctx, v, "Uint8Array"))
+        return 4;
+    return -1;
+}
+static int idb_key_valid(JSContext *ctx, JSValueConst v,
+                         int depth)
+{
+    int rank;
+    if (depth > 16)
+        return 0;
+    rank = idb_key_rank(ctx, v);
+    if (rank < 0)
+        return 0;
+    if (rank == 5) {
+        JSValue lv = JS_GetPropertyStr(ctx, v, "length");
+        int64_t n = 0, k;
+        JS_ToInt64(ctx, &n, lv);
+        JS_FreeValue(ctx, lv);
+        if (n < 0 || n > 1024)
+            return 0;
+        for (k = 0; k < n; k++) {
+            JSValue item =
+                JS_GetPropertyUint32(ctx, v, (uint32_t)k);
+            int ok = !JS_IsException(item) &&
+                     idb_key_valid(ctx, item, depth + 1);
+            JS_FreeValue(ctx, item);
+            if (!ok)
+                return 0;
+        }
+    }
+    return 1;
+}
+/* encode a validated key; canonical so equality is
+   memcmp (-0 normalized to 0) */
+static void idb_key_encode(JSContext *ctx, JSValueConst v,
+                           struct idb_w *w)
+{
+    int rank = idb_key_rank(ctx, v);
+    if (rank == 1) {
+        double d;
+        JS_ToFloat64(ctx, &d, v);
+        if (d == 0)
+            d = 0;
+        idb_w_u8(w, 'd');
+        idb_w_f64(w, d);
+    } else if (rank == 2) {
+        JSValue t = JS_GetPropertyStr(ctx, v, "getTime");
+        JSValue r = JS_Call(ctx, t, v, 0, 0);
+        double d = 0;
+        JS_FreeValue(ctx, t);
+        JS_ToFloat64(ctx, &d, r);
+        JS_FreeValue(ctx, r);
+        idb_w_u8(w, 'D');
+        idb_w_f64(w, d);
+    } else if (rank == 3) {
+        size_t slen;
+        const char *s = JS_ToCStringLen(ctx, &slen, v);
+        idb_w_u8(w, 's');
+        idb_w_u32(w, (uint32_t)slen);
+        if (s) {
+            idb_w_bytes(w, s, (int)slen);
+            JS_FreeCString(ctx, s);
+        }
+    } else if (rank == 4) {
+        if (idb_is_instance(ctx, v, "ArrayBuffer")) {
+            size_t blen;
+            uint8_t *p = JS_GetArrayBuffer(ctx, &blen, v);
+            idb_w_u8(w, 'B');
+            idb_w_u32(w, (uint32_t)(p ? blen : 0));
+            if (p)
+                idb_w_bytes(w, p, (int)blen);
+            else {
+                JSValue e = JS_GetException(ctx);
+                JS_FreeValue(ctx, e);
+            }
+        } else {
+            size_t off, blen, bpe, alen;
+            JSValue buf = JS_GetTypedArrayBuffer(ctx, v, &off,
+                                                 &blen, &bpe);
+            uint8_t *p = 0;
+            if (!JS_IsException(buf))
+                p = JS_GetArrayBuffer(ctx, &alen, buf);
+            idb_w_u8(w, 'B');
+            idb_w_u32(w, (uint32_t)(p ? blen : 0));
+            if (p)
+                idb_w_bytes(w, p + off, (int)blen);
+            if (JS_IsException(buf)) {
+                JSValue e = JS_GetException(ctx);
+                JS_FreeValue(ctx, e);
+            } else
+                JS_FreeValue(ctx, buf);
+        }
+    } else if (rank == 5) {
+        JSValue lv = JS_GetPropertyStr(ctx, v, "length");
+        int64_t n = 0, k;
+        JS_ToInt64(ctx, &n, lv);
+        JS_FreeValue(ctx, lv);
+        idb_w_u8(w, 'a');
+        idb_w_u32(w, (uint32_t)n);
+        for (k = 0; k < n; k++) {
+            JSValue item =
+                JS_GetPropertyUint32(ctx, v, (uint32_t)k);
+            idb_key_encode(ctx, item, w);
+            JS_FreeValue(ctx, item);
+        }
+    }
+}
+static JSValue idb_key_decode(JSContext *ctx, struct idb_r *r)
+{
+    /* key blobs share the value tag space for d/D/s/B/a */
+    return idb_deser_value(ctx, r, 0);
+}
+static double idb_date_ms(JSContext *ctx, JSValueConst v)
+{
+    JSValue t = JS_GetPropertyStr(ctx, v, "getTime");
+    JSValue r = JS_Call(ctx, t, v, 0, 0);
+    double d = 0;
+    JS_FreeValue(ctx, t);
+    if (!JS_IsException(r))
+        JS_ToFloat64(ctx, &d, r);
+    else {
+        JSValue e = JS_GetException(ctx);
+        JS_FreeValue(ctx, e);
+    }
+    JS_FreeValue(ctx, r);
+    return d;
+}
+static int idb_key_cmp_js(JSContext *ctx, JSValueConst a,
+                          JSValueConst b)
+{
+    int ra = idb_key_rank(ctx, a), rb = idb_key_rank(ctx, b);
+    if (ra != rb)
+        return ra < rb ? -1 : 1;
+    if (ra == 1) {
+        double da, db;
+        JS_ToFloat64(ctx, &da, a);
+        JS_ToFloat64(ctx, &db, b);
+        return da < db ? -1 : da > db ? 1 : 0;
+    }
+    if (ra == 2) {
+        double da = idb_date_ms(ctx, a);
+        double db = idb_date_ms(ctx, b);
+        return da < db ? -1 : da > db ? 1 : 0;
+    }
+    if (ra == 3) {
+        size_t la, lb, n;
+        const char *sa = JS_ToCStringLen(ctx, &la, a);
+        const char *sb = JS_ToCStringLen(ctx, &lb, b);
+        int c = 0;
+        if (sa && sb) {
+            n = la < lb ? la : lb;
+            c = memcmp(sa, sb, n);
+            if (c == 0)
+                c = la < lb ? -1 : la > lb ? 1 : 0;
+            else
+                c = c < 0 ? -1 : 1;
+        }
+        if (sa)
+            JS_FreeCString(ctx, sa);
+        if (sb)
+            JS_FreeCString(ctx, sb);
+        return c;
+    }
+    if (ra == 4) {
+        /* compare via canonical encodings */
+        struct idb_w wa = {0, 0, 0, 0}, wb = {0, 0, 0, 0};
+        int c, n;
+        idb_key_encode(ctx, a, &wa);
+        idb_key_encode(ctx, b, &wb);
+        /* skip tag + length */
+        n = (wa.len - 5) < (wb.len - 5) ? wa.len - 5
+                                        : wb.len - 5;
+        c = n > 0 ? memcmp(wa.buf + 5, wb.buf + 5,
+                           (size_t)n) : 0;
+        if (c == 0)
+            c = wa.len < wb.len ? -1 : wa.len > wb.len ? 1 : 0;
+        else
+            c = c < 0 ? -1 : 1;
+        free(wa.buf);
+        free(wb.buf);
+        return c;
+    }
+    /* arrays, lexicographic */
+    {
+        JSValue la = JS_GetPropertyStr(ctx, a, "length");
+        JSValue lb = JS_GetPropertyStr(ctx, b, "length");
+        int64_t na = 0, nb = 0, k, n;
+        JS_ToInt64(ctx, &na, la);
+        JS_ToInt64(ctx, &nb, lb);
+        JS_FreeValue(ctx, la);
+        JS_FreeValue(ctx, lb);
+        n = na < nb ? na : nb;
+        for (k = 0; k < n; k++) {
+            JSValue ia =
+                JS_GetPropertyUint32(ctx, a, (uint32_t)k);
+            JSValue ib =
+                JS_GetPropertyUint32(ctx, b, (uint32_t)k);
+            int c = idb_key_cmp_js(ctx, ia, ib);
+            JS_FreeValue(ctx, ia);
+            JS_FreeValue(ctx, ib);
+            if (c)
+                return c;
+        }
+        return na < nb ? -1 : na > nb ? 1 : 0;
+    }
+}
+/* keyPath: dotted identifier segments (ASCII subset) */
+static int idb_kp_valid(const char *kp)
+{
+    const char *p = kp;
+    if (!*p)
+        return 0;
+    for (;;) {
+        if (!((*p >= 'A' && *p <= 'Z') ||
+              (*p >= 'a' && *p <= 'z') || *p == '_' ||
+              *p == '$'))
+            return 0;
+        p++;
+        while ((*p >= 'A' && *p <= 'Z') ||
+               (*p >= 'a' && *p <= 'z') ||
+               (*p >= '0' && *p <= '9') || *p == '_' ||
+               *p == '$')
+            p++;
+        if (*p == 0)
+            return 1;
+        if (*p != '.')
+            return 0;
+        p++;
+    }
+}
+/* extract keyPath from value; *found=0 when any step is
+   missing or not an object. Caller frees the result. */
+static JSValue idb_kp_extract(JSContext *ctx, JSValueConst v,
+                              const char *kp, int *found)
+{
+    JSValue cur = JS_DupValue(ctx, v);
+    const char *p = kp;
+    *found = 0;
+    for (;;) {
+        const char *dot = strchr(p, '.');
+        int n = dot ? (int)(dot - p) : (int)strlen(p);
+        char seg[64];
+        JSValue next;
+        if (n <= 0 || n >= (int)sizeof seg ||
+            JS_VALUE_GET_TAG(cur) != JS_TAG_OBJECT) {
+            JS_FreeValue(ctx, cur);
+            return JS_UNDEFINED;
+        }
+        memcpy(seg, p, (size_t)n);
+        seg[n] = 0;
+        next = JS_GetPropertyStr(ctx, cur, seg);
+        JS_FreeValue(ctx, cur);
+        if (JS_IsException(next) ||
+            JS_VALUE_GET_TAG(next) == JS_TAG_UNDEFINED) {
+            JS_FreeValue(ctx, next);
+            return JS_UNDEFINED;
+        }
+        cur = next;
+        if (!dot)
+            break;
+        p = dot + 1;
+    }
+    *found = 1;
+    return cur;
+}
+/* set keyPath on value (autoIncrement injection);
+   intermediate steps must already be objects */
+static int idb_kp_inject(JSContext *ctx, JSValueConst v,
+                         const char *kp, JSValueConst key)
+{
+    JSValue cur = JS_DupValue(ctx, v);
+    const char *p = kp;
+    for (;;) {
+        const char *dot = strchr(p, '.');
+        int n = dot ? (int)(dot - p) : (int)strlen(p);
+        char seg[64];
+        if (n <= 0 || n >= (int)sizeof seg ||
+            JS_VALUE_GET_TAG(cur) != JS_TAG_OBJECT) {
+            JS_FreeValue(ctx, cur);
+            return -1;
+        }
+        memcpy(seg, p, (size_t)n);
+        seg[n] = 0;
+        if (!dot) {
+            int rc = JS_SetPropertyStr(
+                ctx, cur, seg, JS_DupValue(ctx, key));
+            JS_FreeValue(ctx, cur);
+            return rc < 0 ? -1 : 0;
+        }
+        {
+            JSValue next = JS_GetPropertyStr(ctx, cur, seg);
+            JS_FreeValue(ctx, cur);
+            if (JS_IsException(next) ||
+                JS_VALUE_GET_TAG(next) != JS_TAG_OBJECT) {
+                JS_FreeValue(ctx, next);
+                return -1;
+            }
+            cur = next;
+        }
+        p = dot + 1;
+    }
+}
+
+/* ----- IDB objects ----- */
+struct idb_dbobj {
+    struct idb_hdr h;
+    char name[IDB_NAME_MAX + 1];
+    uint32_t version;
+    int closed;
+    JSValue vc_tx; /* live versionchange tx or UNDEFINED */
+};
+struct idb_snap_rec {
+    unsigned char *k, *v;
+    int klen, vlen;
+};
+enum {
+    IDB_U_PUT, IDB_U_DEL, IDB_U_CLEAR, IDB_U_STORE_ADD,
+    IDB_U_STORE_DEL, IDB_U_INDEX_ADD, IDB_U_INDEX_DEL,
+    IDB_U_DB_CREATE, IDB_U_VERSION
+};
+struct idb_undo {
+    int type;
+    char store[64];
+    char name[64]; /* index name */
+    unsigned char *k, *v;
+    int klen, vlen, existed;
+    char kp[128];
+    int kp_len; /* -1 none */
+    int autoinc, unique, multi;
+    uint32_t version;
+    struct idb_snap_rec *snap;
+    int nsnap;
+    char idxname[4][64];
+    char idxkp[4][128];
+    int idxflags[4];
+    int nidx;
+};
+enum { IDB_MODE_RO, IDB_MODE_RW, IDB_MODE_VC };
+enum { IDB_TX_ACTIVE, IDB_TX_DONE, IDB_TX_ABORTED };
+struct idb_txobj {
+    struct idb_hdr h;
+    JSValue db;
+    char dbname[IDB_NAME_MAX + 1];
+    int mode, state, pending, committing;
+    char scope[6][64];
+    int nscope;
+    struct idb_undo *undo;
+    int nundo, capundo;
+    JSValue open_req; /* vc tx: request to finish */
+    JSValue err;      /* abort error or NULL */
+};
+struct idb_storeobj {
+    struct idb_hdr h;
+    JSValue db, tx;
+    char dbname[IDB_NAME_MAX + 1];
+    char name[64];
+};
+struct idb_indexobj {
+    struct idb_hdr h;
+    JSValue db, tx;
+    char dbname[IDB_NAME_MAX + 1];
+    char store[64];
+    char name[64];
+    char kp[128];
+    int unique, multi;
+};
+enum {
+    IDB_OP_OPEN, IDB_OP_DELETE_DB, IDB_OP_PUT, IDB_OP_GET,
+    IDB_OP_GETALL, IDB_OP_COUNT, IDB_OP_DELETE,
+    IDB_OP_CLEAR
+};
+struct idb_reqobj {
+    struct idb_hdr h;
+    JSValue tx, source;
+    int ready; /* 0 pending, 1 done */
+    JSValue result, error;
+    int op;
+    char dbname[IDB_NAME_MAX + 1];
+    char store[64];
+    char index[64]; /* "" = store operation */
+    int add_only, key_only;
+    unsigned char *key;
+    int keylen; /* -1: no exact key (range query) */
+    unsigned char *val;
+    int vallen;
+    int has_lo, lo_open, has_hi, hi_open;
+    unsigned char *lo, *hi;
+    int lolen, hilen;
+    int64_t count; /* getAll limit, 0 = all */
+    uint32_t open_version; /* 0 = unspecified */
+    int open_done;         /* success/error delivered */
+};
+struct idb_rangeobj {
+    struct idb_hdr h;
+    int has_lo, lo_open, has_hi, hi_open;
+    unsigned char *lo, *hi;
+    int lolen, hilen;
+};
+static void idb_undo_free_entry(struct idb_undo *u)
+{
+    int i;
+    free(u->k);
+    free(u->v);
+    for (i = 0; i < u->nsnap; i++) {
+        free(u->snap[i].k);
+        free(u->snap[i].v);
+    }
+    free(u->snap);
+    u->k = u->v = 0;
+    u->snap = 0;
+    u->nsnap = 0;
+}
+static void idb_db_finalizer(JSRuntime *rt, JSValue val)
+{
+    struct idb_dbobj *d =
+        (struct idb_dbobj *)JS_GetOpaque(val,
+                                         g_idb_db_class_id);
+    if (!d)
+        return;
+    idb_hdr_free(rt, &d->h);
+    JS_FreeValueRT(rt, d->vc_tx);
+    free(d);
+}
+static void idb_tx_finalizer(JSRuntime *rt, JSValue val)
+{
+    struct idb_txobj *t =
+        (struct idb_txobj *)JS_GetOpaque(val,
+                                         g_idb_tx_class_id);
+    int i;
+    if (!t)
+        return;
+    idb_hdr_free(rt, &t->h);
+    JS_FreeValueRT(rt, t->db);
+    JS_FreeValueRT(rt, t->open_req);
+    JS_FreeValueRT(rt, t->err);
+    for (i = 0; i < t->nundo; i++)
+        idb_undo_free_entry(&t->undo[i]);
+    free(t->undo);
+    free(t);
+}
+static void idb_store_finalizer(JSRuntime *rt, JSValue val)
+{
+    struct idb_storeobj *s = (struct idb_storeobj *)
+        JS_GetOpaque(val, g_idb_store_class_id);
+    if (!s)
+        return;
+    idb_hdr_free(rt, &s->h);
+    JS_FreeValueRT(rt, s->db);
+    JS_FreeValueRT(rt, s->tx);
+    free(s);
+}
+static void idb_index_finalizer(JSRuntime *rt, JSValue val)
+{
+    struct idb_indexobj *s = (struct idb_indexobj *)
+        JS_GetOpaque(val, g_idb_index_class_id);
+    if (!s)
+        return;
+    idb_hdr_free(rt, &s->h);
+    JS_FreeValueRT(rt, s->db);
+    JS_FreeValueRT(rt, s->tx);
+    free(s);
+}
+static void idb_req_finalizer(JSRuntime *rt, JSValue val)
+{
+    struct idb_reqobj *r = (struct idb_reqobj *)JS_GetOpaque(
+        val, g_idb_req_class_id);
+    if (!r)
+        r = (struct idb_reqobj *)JS_GetOpaque(
+            val, g_idb_openreq_class_id);
+    if (!r)
+        return;
+    idb_hdr_free(rt, &r->h);
+    JS_FreeValueRT(rt, r->tx);
+    JS_FreeValueRT(rt, r->source);
+    JS_FreeValueRT(rt, r->result);
+    JS_FreeValueRT(rt, r->error);
+    free(r->key);
+    free(r->val);
+    free(r->lo);
+    free(r->hi);
+    free(r);
+}
+static void idb_range_finalizer(JSRuntime *rt, JSValue val)
+{
+    struct idb_rangeobj *r = (struct idb_rangeobj *)
+        JS_GetOpaque(val, g_idb_range_class_id);
+    if (!r)
+        return;
+    idb_hdr_free(rt, &r->h);
+    free(r->lo);
+    free(r->hi);
+    free(r);
+}
+static void idb_factory_finalizer(JSRuntime *rt, JSValue val)
+{
+    struct idb_hdr *h = (struct idb_hdr *)JS_GetOpaque(
+        val, g_idb_factory_class_id);
+    if (!h)
+        return;
+    idb_hdr_free(rt, h);
+    free(h);
+}
+static JSValue idb_wrap(JSContext *ctx, JSClassID id,
+                        void *opaque)
+{
+    JSValue o = JS_NewObjectClass(ctx, id);
+    if (JS_IsException(o)) {
+        free(opaque);
+        return o;
+    }
+    JS_SetOpaque(o, opaque);
+    return o;
+}
+static struct idb_dbobj *idb_db_of(JSValueConst v)
+{
+    return (struct idb_dbobj *)JS_GetOpaque(
+        v, g_idb_db_class_id);
+}
+static struct idb_txobj *idb_tx_of(JSValueConst v)
+{
+    return (struct idb_txobj *)JS_GetOpaque(
+        v, g_idb_tx_class_id);
+}
+static struct idb_storeobj *idb_store_of(JSValueConst v)
+{
+    return (struct idb_storeobj *)JS_GetOpaque(
+        v, g_idb_store_class_id);
+}
+static struct idb_indexobj *idb_index_of(JSValueConst v)
+{
+    return (struct idb_indexobj *)JS_GetOpaque(
+        v, g_idb_index_class_id);
+}
+static struct idb_reqobj *idb_req_of(JSValueConst v)
+{
+    struct idb_reqobj *r = (struct idb_reqobj *)JS_GetOpaque(
+        v, g_idb_req_class_id);
+    if (!r)
+        r = (struct idb_reqobj *)JS_GetOpaque(
+            v, g_idb_openreq_class_id);
+    return r;
+}
+static struct idb_rangeobj *idb_range_of(JSValueConst v)
+{
+    return (struct idb_rangeobj *)JS_GetOpaque(
+        v, g_idb_range_class_id);
+}
+static JSValue idb_new_db(JSContext *ctx, const char *name,
+                          uint32_t version)
+{
+    struct idb_dbobj *d =
+        (struct idb_dbobj *)calloc(1, sizeof *d);
+    if (!d)
+        return JS_ThrowOutOfMemory(ctx);
+    d->h.kind = IDB_K_DB;
+    js_scopy(d->name, name, (int)sizeof d->name);
+    d->version = version;
+    d->vc_tx = JS_UNDEFINED;
+    return idb_wrap(ctx, g_idb_db_class_id, d);
+}
+static JSValue idb_new_store(JSContext *ctx, JSValueConst db,
+                             JSValueConst tx,
+                             const char *dbname,
+                             const char *name)
+{
+    struct idb_storeobj *s =
+        (struct idb_storeobj *)calloc(1, sizeof *s);
+    if (!s)
+        return JS_ThrowOutOfMemory(ctx);
+    s->h.kind = IDB_K_STORE;
+    s->db = JS_DupValue(ctx, db);
+    s->tx = JS_DupValue(ctx, tx);
+    js_scopy(s->dbname, dbname, (int)sizeof s->dbname);
+    js_scopy(s->name, name, (int)sizeof s->name);
+    return idb_wrap(ctx, g_idb_store_class_id, s);
+}
+static JSValue idb_new_index(JSContext *ctx, JSValueConst db,
+                             JSValueConst tx,
+                             const char *dbname,
+                             const char *store,
+                             const char *name, const char *kp,
+                             int unique, int multi)
+{
+    struct idb_indexobj *s =
+        (struct idb_indexobj *)calloc(1, sizeof *s);
+    if (!s)
+        return JS_ThrowOutOfMemory(ctx);
+    s->h.kind = IDB_K_INDEX;
+    s->db = JS_DupValue(ctx, db);
+    s->tx = JS_DupValue(ctx, tx);
+    js_scopy(s->dbname, dbname, (int)sizeof s->dbname);
+    js_scopy(s->store, store, (int)sizeof s->store);
+    js_scopy(s->name, name, (int)sizeof s->name);
+    js_scopy(s->kp, kp, (int)sizeof s->kp);
+    s->unique = unique;
+    s->multi = multi;
+    return idb_wrap(ctx, g_idb_index_class_id, s);
+}
+static void idb_undo_push(struct idb_txobj *t,
+                          struct idb_undo *u)
+{
+    if (t->nundo >= t->capundo) {
+        int ncap = t->capundo ? t->capundo * 2 : 16;
+        struct idb_undo *nu = (struct idb_undo *)realloc(
+            t->undo, (size_t)ncap * sizeof *nu);
+        if (!nu) {
+            idb_undo_free_entry(u);
+            return;
+        }
+        t->undo = nu;
+        t->capundo = ncap;
+    }
+    t->undo[t->nundo++] = *u;
+}
+static unsigned char *idb_dup_bytes(const unsigned char *p,
+                                    int n)
+{
+    unsigned char *q =
+        (unsigned char *)malloc(n > 0 ? (size_t)n : 1);
+    if (q && n > 0)
+        memcpy(q, p, (size_t)n);
+    return q;
+}
+/* snapshot every record of a store (clear / store
+   delete undo); returns count or -1 */
+static int idb_snapshot_store(const char *db,
+                              const char *store,
+                              struct idb_snap_rec **out)
+{
+    int n = js_host_idb_count(db, store), i;
+    struct idb_snap_rec *snap;
+    *out = 0;
+    if (n < 0)
+        return -1;
+    if (n == 0)
+        return 0;
+    snap = (struct idb_snap_rec *)calloc(
+        (size_t)n, sizeof *snap);
+    if (!snap)
+        return -1;
+    for (i = 0; i < n; i++) {
+        unsigned char kb[IDB_KEY_MAX], vb[IDB_VAL_MAX];
+        int klen, vlen;
+        if (js_host_idb_rec(db, store, i, kb,
+                            (int)sizeof kb, &klen, vb,
+                            (int)sizeof vb, &vlen) != 0) {
+            int j;
+            for (j = 0; j < i; j++) {
+                free(snap[j].k);
+                free(snap[j].v);
+            }
+            free(snap);
+            return -1;
+        }
+        snap[i].k = idb_dup_bytes(kb, klen);
+        snap[i].klen = klen;
+        snap[i].v = idb_dup_bytes(vb, vlen);
+        snap[i].vlen = vlen;
+    }
+    *out = snap;
+    return n;
+}
+static void idb_tx_rollback(struct idb_txobj *t)
+{
+    int i, j;
+    for (i = t->nundo - 1; i >= 0; i--) {
+        struct idb_undo *u = &t->undo[i];
+        switch (u->type) {
+        case IDB_U_PUT:
+            if (u->existed)
+                js_host_idb_put(t->dbname, u->store, u->k,
+                                u->klen, u->v, u->vlen, 0);
+            else
+                js_host_idb_del(t->dbname, u->store, u->k,
+                                u->klen);
+            break;
+        case IDB_U_DEL:
+            js_host_idb_put(t->dbname, u->store, u->k,
+                            u->klen, u->v, u->vlen, 0);
+            break;
+        case IDB_U_CLEAR:
+            js_host_idb_clear(t->dbname, u->store);
+            for (j = 0; j < u->nsnap; j++)
+                js_host_idb_put(t->dbname, u->store,
+                                u->snap[j].k, u->snap[j].klen,
+                                u->snap[j].v, u->snap[j].vlen,
+                                0);
+            break;
+        case IDB_U_STORE_ADD:
+            js_host_idb_store_del(t->dbname, u->store);
+            break;
+        case IDB_U_STORE_DEL:
+            js_host_idb_store_add(
+                t->dbname, u->store,
+                u->kp_len >= 0 ? u->kp : 0, u->autoinc);
+            for (j = 0; j < u->nidx; j++)
+                js_host_idb_index_add(
+                    t->dbname, u->store, u->idxname[j],
+                    u->idxkp[j], u->idxflags[j] & 1,
+                    (u->idxflags[j] >> 1) & 1);
+            for (j = 0; j < u->nsnap; j++)
+                js_host_idb_put(t->dbname, u->store,
+                                u->snap[j].k, u->snap[j].klen,
+                                u->snap[j].v, u->snap[j].vlen,
+                                0);
+            break;
+        case IDB_U_INDEX_ADD:
+            js_host_idb_index_del(t->dbname, u->store,
+                                  u->name);
+            break;
+        case IDB_U_INDEX_DEL:
+            js_host_idb_index_add(t->dbname, u->store,
+                                  u->name, u->kp, u->unique,
+                                  u->multi);
+            break;
+        case IDB_U_DB_CREATE:
+            js_host_idb_delete_db(t->dbname);
+            break;
+        case IDB_U_VERSION:
+            js_host_idb_set_version(t->dbname, u->version);
+            break;
+        }
+        idb_undo_free_entry(u);
+    }
+    t->nundo = 0;
+}
+
+/* ----- record rows for query execution ----- */
+struct idb_row {
+    unsigned char *k, *v;
+    int klen, vlen;
+    JSValue kjs;
+};
+static void idb_rows_free(JSContext *ctx, struct idb_row *rows,
+                          int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        free(rows[i].k);
+        free(rows[i].v);
+        JS_FreeValue(ctx, rows[i].kjs);
+    }
+    free(rows);
+}
+static int idb_fetch_rows(JSContext *ctx, const char *db,
+                          const char *store,
+                          struct idb_row **out)
+{
+    int n = js_host_idb_count(db, store), i, j;
+    struct idb_row *rows;
+    *out = 0;
+    if (n < 0)
+        return -1;
+    rows = (struct idb_row *)calloc(n > 0 ? (size_t)n : 1,
+                                    sizeof *rows);
+    if (!rows)
+        return -1;
+    for (i = 0; i < n; i++) {
+        unsigned char kb[IDB_KEY_MAX], vb[IDB_VAL_MAX];
+        int klen, vlen;
+        struct idb_r r;
+        if (js_host_idb_rec(db, store, i, kb,
+                            (int)sizeof kb, &klen, vb,
+                            (int)sizeof vb, &vlen) != 0) {
+            idb_rows_free(ctx, rows, i);
+            return -1;
+        }
+        rows[i].k = idb_dup_bytes(kb, klen);
+        rows[i].klen = klen;
+        rows[i].v = idb_dup_bytes(vb, vlen);
+        rows[i].vlen = vlen;
+        r.buf = kb;
+        r.len = klen;
+        r.pos = 0;
+        r.err = 0;
+        rows[i].kjs = idb_key_decode(ctx, &r);
+    }
+    /* insertion sort by primary key (n <= 48) */
+    for (i = 1; i < n; i++) {
+        struct idb_row tmp = rows[i];
+        j = i - 1;
+        while (j >= 0 &&
+               idb_key_cmp_js(ctx, rows[j].kjs, tmp.kjs) > 0) {
+            rows[j + 1] = rows[j];
+            j--;
+        }
+        rows[j + 1] = tmp;
+    }
+    *out = rows;
+    return n;
+}
+static int idb_range_match(JSContext *ctx,
+                           struct idb_reqobj *rq,
+                           JSValueConst key)
+{
+    if (rq->has_lo) {
+        struct idb_r r = {rq->lo, rq->lolen, 0, 0};
+        JSValue lo = idb_key_decode(ctx, &r);
+        int c = idb_key_cmp_js(ctx, key, lo);
+        JS_FreeValue(ctx, lo);
+        if (c < 0 || (c == 0 && rq->lo_open))
+            return 0;
+    }
+    if (rq->has_hi) {
+        struct idb_r r = {rq->hi, rq->hilen, 0, 0};
+        JSValue hi = idb_key_decode(ctx, &r);
+        int c = idb_key_cmp_js(ctx, key, hi);
+        JS_FreeValue(ctx, hi);
+        if (c > 0 || (c == 0 && rq->hi_open))
+            return 0;
+    }
+    return 1;
+}
+struct idb_entry {
+    int row;
+    JSValue ikey;
+};
+/* build index entries sorted by (index key, primary
+   key); rows must already be primary-sorted */
+static int idb_index_entries(JSContext *ctx,
+                             struct idb_row *rows, int n,
+                             const char *kp, int multi,
+                             struct idb_entry **out)
+{
+    struct idb_entry *ents = 0;
+    int nent = 0, cap = 0, i, j;
+    *out = 0;
+    for (i = 0; i < n; i++) {
+        struct idb_r r = {rows[i].v, rows[i].vlen, 0, 0};
+        JSValue val = idb_deser_value(ctx, &r, 0);
+        JSValue ik;
+        int found = 0;
+        if (r.err) {
+            JS_FreeValue(ctx, val);
+            continue;
+        }
+        ik = idb_kp_extract(ctx, val, kp, &found);
+        JS_FreeValue(ctx, val);
+        if (!found)
+            continue;
+        if (multi && JS_IsArray(ctx, ik)) {
+            JSValue lv = JS_GetPropertyStr(ctx, ik, "length");
+            int64_t m = 0, k;
+            JS_ToInt64(ctx, &m, lv);
+            JS_FreeValue(ctx, lv);
+            for (k = 0; k < m; k++) {
+                JSValue item =
+                    JS_GetPropertyUint32(ctx, ik,
+                                         (uint32_t)k);
+                if (idb_key_valid(ctx, item, 0)) {
+                    if (nent >= cap) {
+                        cap = cap ? cap * 2 : 16;
+                        ents = (struct idb_entry *)realloc(
+                            ents, (size_t)cap *
+                                      sizeof *ents);
+                    }
+                    ents[nent].row = i;
+                    ents[nent].ikey = item;
+                    nent++;
+                } else
+                    JS_FreeValue(ctx, item);
+            }
+            JS_FreeValue(ctx, ik);
+        } else if (idb_key_valid(ctx, ik, 0)) {
+            if (nent >= cap) {
+                cap = cap ? cap * 2 : 16;
+                ents = (struct idb_entry *)realloc(
+                    ents, (size_t)cap * sizeof *ents);
+            }
+            ents[nent].row = i;
+            ents[nent].ikey = ik;
+            nent++;
+        } else
+            JS_FreeValue(ctx, ik);
+    }
+    for (i = 1; i < nent; i++) {
+        struct idb_entry tmp = ents[i];
+        j = i - 1;
+        while (j >= 0) {
+            int c = idb_key_cmp_js(ctx, ents[j].ikey,
+                                   tmp.ikey);
+            if (c == 0)
+                c = idb_key_cmp_js(
+                    ctx, rows[ents[j].row].kjs,
+                    rows[tmp.row].kjs);
+            if (c <= 0)
+                break;
+            ents[j + 1] = ents[j];
+            j--;
+        }
+        ents[j + 1] = tmp;
+    }
+    *out = ents;
+    return nent;
+}
+static void idb_entries_free(JSContext *ctx,
+                             struct idb_entry *ents, int n)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        JS_FreeValue(ctx, ents[i].ikey);
+    free(ents);
+}
+
+/* ----- transaction lifecycle + request execution ----- */
+static JSValue idb_req_job(JSContext *ctx, int argc,
+                           JSValueConst *argv);
+static JSValue idb_tx_check_job(JSContext *ctx, int argc,
+                                JSValueConst *argv);
+static JSValue idb_tx_complete_job(JSContext *ctx, int argc,
+                                   JSValueConst *argv);
+static JSValue idb_open_error_job(JSContext *ctx, int argc,
+                                  JSValueConst *argv);
+static void idb_tx_maybe_complete(JSContext *ctx,
+                                  JSValueConst tx_val)
+{
+    struct idb_txobj *t = idb_tx_of(tx_val);
+    JSValue arg;
+    if (!t || t->state != IDB_TX_ACTIVE || t->pending > 0)
+        return;
+    t->state = IDB_TX_DONE;
+    arg = JS_DupValue(ctx, tx_val);
+    if (JS_EnqueueJob(ctx, idb_tx_complete_job, 1, &arg) < 0)
+        JS_FreeValue(ctx, arg);
+}
+static void idb_clear_vc_tx(JSContext *ctx,
+                            struct idb_txobj *t,
+                            JSValueConst tx_val)
+{
+    struct idb_dbobj *d = idb_db_of(t->db);
+    if (d && JS_VALUE_GET_PTR(d->vc_tx) ==
+                 JS_VALUE_GET_PTR(tx_val)) {
+        JS_FreeValue(ctx, d->vc_tx);
+        d->vc_tx = JS_UNDEFINED;
+    }
+}
+static JSValue idb_tx_complete_job(JSContext *ctx, int argc,
+                                   JSValueConst *argv)
+{
+    struct idb_txobj *t;
+    JSValueConst chain[1];
+    if (argc < 1)
+        return JS_UNDEFINED;
+    t = idb_tx_of(argv[0]);
+    if (!t)
+        return JS_UNDEFINED;
+    chain[0] = argv[0];
+    idb_dispatch(ctx, chain, 1, "complete", 0, 0, 0);
+    idb_clear_vc_tx(ctx, t, argv[0]);
+    if (JS_VALUE_GET_TAG(t->open_req) == JS_TAG_OBJECT) {
+        struct idb_reqobj *rq = idb_req_of(t->open_req);
+        if (rq && !rq->open_done) {
+            JSValueConst rchain[1];
+            rq->open_done = 1;
+            rq->ready = 1;
+            JS_FreeValue(ctx, rq->tx);
+            rq->tx = JS_UNDEFINED;
+            rchain[0] = t->open_req;
+            idb_dispatch(ctx, rchain, 1, "success", 0, 0, 0);
+        }
+    }
+    return JS_UNDEFINED;
+}
+static JSValue idb_tx_check_job(JSContext *ctx, int argc,
+                                JSValueConst *argv)
+{
+    if (argc >= 1)
+        idb_tx_maybe_complete(ctx, argv[0]);
+    return JS_UNDEFINED;
+}
+static JSValue idb_open_error_job(JSContext *ctx, int argc,
+                                  JSValueConst *argv)
+{
+    struct idb_reqobj *rq;
+    JSValueConst chain[1];
+    if (argc < 1)
+        return JS_UNDEFINED;
+    rq = idb_req_of(argv[0]);
+    if (!rq || rq->open_done)
+        return JS_UNDEFINED;
+    rq->open_done = 1;
+    rq->ready = 1;
+    JS_FreeValue(ctx, rq->error);
+    rq->error = idb_err(ctx, "AbortError",
+                        "transaction aborted");
+    JS_FreeValue(ctx, rq->tx);
+    rq->tx = JS_UNDEFINED;
+    chain[0] = argv[0];
+    idb_dispatch(ctx, chain, 1, "error", 0, 0, 0);
+    return JS_UNDEFINED;
+}
+static void idb_tx_do_abort(JSContext *ctx,
+                            JSValueConst tx_val,
+                            const char *errname)
+{
+    struct idb_txobj *t = idb_tx_of(tx_val);
+    JSValueConst chain[1];
+    if (!t || t->state != IDB_TX_ACTIVE)
+        return;
+    t->state = IDB_TX_ABORTED;
+    idb_tx_rollback(t);
+    JS_FreeValue(ctx, t->err);
+    t->err = idb_err(ctx, errname, "transaction aborted");
+    chain[0] = tx_val;
+    idb_dispatch(ctx, chain, 1, "abort", 0, 0, 0);
+    idb_clear_vc_tx(ctx, t, tx_val);
+    if (JS_VALUE_GET_TAG(t->open_req) == JS_TAG_OBJECT) {
+        JSValue arg = JS_DupValue(ctx, t->open_req);
+        if (JS_EnqueueJob(ctx, idb_open_error_job, 1,
+                          &arg) < 0)
+            JS_FreeValue(ctx, arg);
+    }
+}
+static JSValue idb_new_tx(JSContext *ctx, JSValueConst db,
+                          const char *dbname, int mode)
+{
+    struct idb_txobj *t =
+        (struct idb_txobj *)calloc(1, sizeof *t);
+    JSValue o, arg;
+    if (!t)
+        return JS_ThrowOutOfMemory(ctx);
+    t->h.kind = IDB_K_TX;
+    t->db = JS_DupValue(ctx, db);
+    js_scopy(t->dbname, dbname, (int)sizeof t->dbname);
+    t->mode = mode;
+    t->state = IDB_TX_ACTIVE;
+    t->open_req = JS_UNDEFINED;
+    t->err = JS_NULL;
+    o = idb_wrap(ctx, g_idb_tx_class_id, t);
+    if (JS_IsException(o))
+        return o;
+    arg = JS_DupValue(ctx, o);
+    if (JS_EnqueueJob(ctx, idb_tx_check_job, 1, &arg) < 0)
+        JS_FreeValue(ctx, arg);
+    return o;
+}
+static JSValue idb_new_request(JSContext *ctx,
+                               JSValueConst tx,
+                               JSValueConst source, int op,
+                               const char *dbname,
+                               const char *store,
+                               const char *index, int openreq)
+{
+    struct idb_reqobj *rq =
+        (struct idb_reqobj *)calloc(1, sizeof *rq);
+    JSValue o, arg;
+    struct idb_txobj *t;
+    if (!rq)
+        return JS_ThrowOutOfMemory(ctx);
+    rq->h.kind = IDB_K_REQ;
+    rq->tx = JS_DupValue(ctx, tx);
+    rq->source = JS_DupValue(ctx, source);
+    rq->result = JS_UNDEFINED;
+    rq->error = JS_NULL;
+    rq->op = op;
+    rq->keylen = -1;
+    js_scopy(rq->dbname, dbname, (int)sizeof rq->dbname);
+    js_scopy(rq->store, store ? store : "",
+             (int)sizeof rq->store);
+    js_scopy(rq->index, index ? index : "",
+             (int)sizeof rq->index);
+    o = idb_wrap(ctx, openreq ? g_idb_openreq_class_id
+                              : g_idb_req_class_id,
+                 rq);
+    if (JS_IsException(o))
+        return o;
+    t = idb_tx_of(tx);
+    if (t)
+        t->pending++;
+    arg = JS_DupValue(ctx, o);
+    if (JS_EnqueueJob(ctx, idb_req_job, 1, &arg) < 0)
+        JS_FreeValue(ctx, arg);
+    return o;
+}
+/* find an index definition in the host schema */
+static int idb_index_def(const char *db, const char *store,
+                         const char *name, char *kp,
+                         int kp_cap, int *unique, int *multi)
+{
+    int i;
+    for (i = 0; i < 4; i++) {
+        char nm[64];
+        int rc = js_host_idb_index_list(db, store, i, nm,
+                                        (int)sizeof nm, kp,
+                                        kp_cap, unique,
+                                        multi);
+        if (rc < 0)
+            return 0;
+        if (strcmp(nm, name) == 0)
+            return 1;
+    }
+    return 0;
+}
+/* execute one request; NULL on success (result set),
+   else the DOM error name */
+static const char *idb_exec(JSContext *ctx,
+                            struct idb_reqobj *rq,
+                            JSValue *result)
+{
+    *result = JS_UNDEFINED;
+    if (rq->op == IDB_OP_PUT) {
+        struct idb_txobj *t = idb_tx_of(rq->tx);
+        int i;
+        /* unique index enforcement */
+        for (i = 0; i < 4; i++) {
+            char nm[64], kp[128];
+            int unique, multi;
+            if (js_host_idb_index_list(
+                    rq->dbname, rq->store, i, nm,
+                    (int)sizeof nm, kp, (int)sizeof kp,
+                    &unique, &multi) < 0)
+                break;
+            if (!unique)
+                continue;
+            {
+                struct idb_r vr = {rq->val, rq->vallen, 0,
+                                   0};
+                JSValue val = idb_deser_value(ctx, &vr, 0);
+                JSValue ik;
+                int found = 0, n, ne, e;
+                struct idb_row *rows = 0;
+                struct idb_entry *ents = 0;
+                const char *conflict = 0;
+                if (vr.err) {
+                    JS_FreeValue(ctx, val);
+                    continue;
+                }
+                ik = idb_kp_extract(ctx, val, kp, &found);
+                JS_FreeValue(ctx, val);
+                if (!found)
+                    continue;
+                n = idb_fetch_rows(ctx, rq->dbname,
+                                   rq->store, &rows);
+                if (n < 0) {
+                    JS_FreeValue(ctx, ik);
+                    return "InvalidStateError";
+                }
+                ne = idb_index_entries(ctx, rows, n, kp,
+                                       multi, &ents);
+                for (e = 0; e < ne && !conflict; e++) {
+                    /* skip the record being replaced */
+                    if (rows[ents[e].row].klen ==
+                            rq->keylen &&
+                        memcmp(rows[ents[e].row].k, rq->key,
+                               (size_t)rq->keylen) == 0)
+                        continue;
+                    if (multi && JS_IsArray(ctx, ik)) {
+                        JSValue lv = JS_GetPropertyStr(
+                            ctx, ik, "length");
+                        int64_t m = 0, k;
+                        JS_ToInt64(ctx, &m, lv);
+                        JS_FreeValue(ctx, lv);
+                        for (k = 0; k < m; k++) {
+                            JSValue item =
+                                JS_GetPropertyUint32(
+                                    ctx, ik, (uint32_t)k);
+                            if (idb_key_valid(ctx, item, 0) &&
+                                idb_key_cmp_js(
+                                    ctx, item,
+                                    ents[e].ikey) == 0)
+                                conflict = "ConstraintError";
+                            JS_FreeValue(ctx, item);
+                            if (conflict)
+                                break;
+                        }
+                    } else if (idb_key_valid(ctx, ik, 0) &&
+                               idb_key_cmp_js(
+                                   ctx, ik, ents[e].ikey) ==
+                                   0)
+                        conflict = "ConstraintError";
+                }
+                idb_entries_free(ctx, ents, ne);
+                idb_rows_free(ctx, rows, n);
+                JS_FreeValue(ctx, ik);
+                if (conflict)
+                    return conflict;
+            }
+        }
+        {
+            unsigned char old[IDB_VAL_MAX];
+            int oldlen = js_host_idb_get(
+                rq->dbname, rq->store, rq->key, rq->keylen,
+                old, (int)sizeof old);
+            int rc = js_host_idb_put(
+                rq->dbname, rq->store, rq->key, rq->keylen,
+                rq->val, rq->vallen, rq->add_only);
+            struct idb_r kr = {rq->key, rq->keylen, 0, 0};
+            if (rc == 1)
+                return "ConstraintError";
+            if (rc == 2)
+                return "QuotaExceededError";
+            if (rc != 0)
+                return "InvalidStateError";
+            if (t) {
+                struct idb_undo u;
+                memset(&u, 0, sizeof u);
+                u.type = IDB_U_PUT;
+                js_scopy(u.store, rq->store,
+                         (int)sizeof u.store);
+                u.k = idb_dup_bytes(rq->key, rq->keylen);
+                u.klen = rq->keylen;
+                u.existed = oldlen >= 0;
+                if (u.existed) {
+                    u.v = idb_dup_bytes(old, oldlen);
+                    u.vlen = oldlen;
+                }
+                idb_undo_push(t, &u);
+            }
+            *result = idb_key_decode(ctx, &kr);
+            return 0;
+        }
+    }
+    if (rq->op == IDB_OP_CLEAR) {
+        struct idb_txobj *t = idb_tx_of(rq->tx);
+        struct idb_snap_rec *snap = 0;
+        int nsnap = idb_snapshot_store(rq->dbname, rq->store,
+                                       &snap);
+        if (nsnap < 0)
+            return "InvalidStateError";
+        if (js_host_idb_clear(rq->dbname, rq->store) != 0) {
+            int i;
+            for (i = 0; i < nsnap; i++) {
+                free(snap[i].k);
+                free(snap[i].v);
+            }
+            free(snap);
+            return "InvalidStateError";
+        }
+        if (t) {
+            struct idb_undo u;
+            memset(&u, 0, sizeof u);
+            u.type = IDB_U_CLEAR;
+            js_scopy(u.store, rq->store,
+                     (int)sizeof u.store);
+            u.snap = snap;
+            u.nsnap = nsnap;
+            idb_undo_push(t, &u);
+        } else {
+            int i;
+            for (i = 0; i < nsnap; i++) {
+                free(snap[i].k);
+                free(snap[i].v);
+            }
+            free(snap);
+        }
+        return 0;
+    }
+    /* query operations over rows or index entries */
+    {
+        struct idb_row *rows = 0;
+        struct idb_entry *ents = 0;
+        int n = idb_fetch_rows(ctx, rq->dbname, rq->store,
+                               &rows);
+        int ne = 0, i, matched = 0;
+        JSValue arr = JS_UNDEFINED;
+        if (n < 0)
+            return "InvalidStateError";
+        if (rq->index[0]) {
+            char kp[128];
+            int unique, multi;
+            if (!idb_index_def(rq->dbname, rq->store,
+                               rq->index, kp,
+                               (int)sizeof kp, &unique,
+                               &multi)) {
+                idb_rows_free(ctx, rows, n);
+                return "InvalidStateError";
+            }
+            ne = idb_index_entries(ctx, rows, n, kp, multi,
+                                   &ents);
+        }
+        if (rq->op == IDB_OP_GETALL)
+            arr = JS_NewArray(ctx);
+        for (i = 0; i < (rq->index[0] ? ne : n); i++) {
+            int row = rq->index[0] ? ents[i].row : i;
+            JSValue qkey = rq->index[0] ? ents[i].ikey
+                                        : rows[row].kjs;
+            if (!idb_range_match(ctx, rq, qkey))
+                continue;
+            if (rq->op == IDB_OP_GET) {
+                if (rq->key_only)
+                    *result =
+                        JS_DupValue(ctx, rows[row].kjs);
+                else {
+                    struct idb_r vr = {rows[row].v,
+                                       rows[row].vlen, 0,
+                                       0};
+                    *result = idb_deser_value(ctx, &vr, 0);
+                }
+                matched = 1;
+                break;
+            }
+            if (rq->op == IDB_OP_GETALL) {
+                if (rq->count > 0 && matched >= rq->count)
+                    break;
+                if (rq->key_only)
+                    JS_SetPropertyUint32(
+                        ctx, arr, (uint32_t)matched,
+                        JS_DupValue(ctx, rows[row].kjs));
+                else {
+                    struct idb_r vr = {rows[row].v,
+                                       rows[row].vlen, 0,
+                                       0};
+                    JS_SetPropertyUint32(
+                        ctx, arr, (uint32_t)matched,
+                        idb_deser_value(ctx, &vr, 0));
+                }
+                matched++;
+                continue;
+            }
+            if (rq->op == IDB_OP_COUNT) {
+                matched++;
+                continue;
+            }
+            if (rq->op == IDB_OP_DELETE) {
+                struct idb_txobj *t = idb_tx_of(rq->tx);
+                if (t) {
+                    struct idb_undo u;
+                    memset(&u, 0, sizeof u);
+                    u.type = IDB_U_DEL;
+                    js_scopy(u.store, rq->store,
+                             (int)sizeof u.store);
+                    u.k = idb_dup_bytes(rows[row].k,
+                                        rows[row].klen);
+                    u.klen = rows[row].klen;
+                    u.v = idb_dup_bytes(rows[row].v,
+                                        rows[row].vlen);
+                    u.vlen = rows[row].vlen;
+                    idb_undo_push(t, &u);
+                }
+                js_host_idb_del(rq->dbname, rq->store,
+                                rows[row].k, rows[row].klen);
+                matched++;
+                continue;
+            }
+        }
+        if (rq->op == IDB_OP_GETALL)
+            *result = arr;
+        else if (rq->op == IDB_OP_COUNT)
+            *result = JS_NewInt32(ctx, matched);
+        idb_entries_free(ctx, ents, ne);
+        idb_rows_free(ctx, rows, n);
+        return 0;
+    }
+}
+static void idb_finish_request(JSContext *ctx,
+                               JSValueConst req_val,
+                               const char *errname,
+                               JSValue result)
+{
+    struct idb_reqobj *rq = idb_req_of(req_val);
+    struct idb_txobj *t = idb_tx_of(rq->tx);
+    JSValueConst chain[3];
+    int nchain = 1, flags;
+    rq->ready = 1;
+    if (errname) {
+        JS_FreeValue(ctx, rq->error);
+        rq->error = idb_err(ctx, errname, errname);
+        JS_FreeValue(ctx, result);
+    } else {
+        JS_FreeValue(ctx, rq->result);
+        rq->result = result;
+    }
+    chain[0] = req_val;
+    if (t) {
+        chain[nchain++] = rq->tx;
+        chain[nchain++] = t->db;
+    }
+    flags = idb_dispatch(ctx, chain, nchain,
+                         errname ? "error" : "success", 0,
+                         0, 0);
+    if (t && t->state == IDB_TX_ACTIVE &&
+        ((errname && !(flags & 1)) || (flags & 2)))
+        idb_tx_do_abort(ctx, rq->tx,
+                        errname ? errname : "AbortError");
+    if (t) {
+        t->pending--;
+        idb_tx_maybe_complete(ctx, rq->tx);
+    }
+}
+static JSValue idb_req_job(JSContext *ctx, int argc,
+                           JSValueConst *argv)
+{
+    struct idb_reqobj *rq;
+    struct idb_txobj *t;
+    JSValue result;
+    const char *err;
+    if (argc < 1)
+        return JS_UNDEFINED;
+    rq = idb_req_of(argv[0]);
+    if (!rq)
+        return JS_UNDEFINED;
+    if (rq->op == IDB_OP_DELETE_DB) {
+        js_host_idb_delete_db(rq->dbname);
+        rq->ready = 1;
+        {
+            JSValueConst chain[1];
+            chain[0] = argv[0];
+            idb_dispatch(ctx, chain, 1, "success", 0, 0, 0);
+        }
+        return JS_UNDEFINED;
+    }
+    if (rq->op == IDB_OP_OPEN) {
+        uint32_t cur = 0;
+        int info = js_host_idb_info(rq->dbname, &cur);
+        uint32_t want = rq->open_version;
+        if (info == 0 && want && want < cur) {
+            rq->ready = 1;
+            rq->open_done = 1;
+            JS_FreeValue(ctx, rq->error);
+            rq->error = idb_err(ctx, "VersionError",
+                                "requested version is "
+                                "lower than existing");
+            {
+                JSValueConst chain[1];
+                chain[0] = argv[0];
+                idb_dispatch(ctx, chain, 1, "error", 0, 0,
+                             0);
+            }
+            return JS_UNDEFINED;
+        }
+        if (info == 1 || (want && want > cur)) {
+            uint32_t newver = want ? want : 1;
+            uint32_t oldver = info ? 0 : cur;
+            JSValue db = idb_new_db(ctx, rq->dbname, newver);
+            JSValue tx;
+            struct idb_dbobj *d;
+            struct idb_txobj *tt;
+            int flags;
+            JSValueConst chain[1];
+            if (JS_IsException(db))
+                return db;
+            tx = idb_new_tx(ctx, db, rq->dbname,
+                            IDB_MODE_VC);
+            if (JS_IsException(tx)) {
+                JS_FreeValue(ctx, db);
+                return tx;
+            }
+            tt = idb_tx_of(tx);
+            tt->open_req = JS_DupValue(ctx, argv[0]);
+            if (info == 1) {
+                int rc = js_host_idb_create(rq->dbname,
+                                            newver);
+                if (rc != 0) {
+                    rq->ready = 1;
+                    rq->open_done = 1;
+                    JS_FreeValue(ctx, rq->error);
+                    rq->error = idb_err(
+                        ctx, "QuotaExceededError",
+                        "database quota exceeded");
+                    chain[0] = argv[0];
+                    idb_dispatch(ctx, chain, 1, "error", 0,
+                                 0, 0);
+                    JS_FreeValue(ctx, tx);
+                    JS_FreeValue(ctx, db);
+                    return JS_UNDEFINED;
+                }
+                {
+                    struct idb_undo u;
+                    memset(&u, 0, sizeof u);
+                    u.type = IDB_U_DB_CREATE;
+                    idb_undo_push(tt, &u);
+                }
+            } else {
+                struct idb_undo u;
+                memset(&u, 0, sizeof u);
+                u.type = IDB_U_VERSION;
+                u.version = cur;
+                idb_undo_push(tt, &u);
+                js_host_idb_set_version(rq->dbname, newver);
+            }
+            d = idb_db_of(db);
+            d->vc_tx = JS_DupValue(ctx, tx);
+            JS_FreeValue(ctx, rq->result);
+            rq->result = JS_DupValue(ctx, db);
+            JS_FreeValue(ctx, rq->tx);
+            rq->tx = JS_DupValue(ctx, tx);
+            chain[0] = argv[0];
+            flags = idb_dispatch(ctx, chain, 1,
+                                 "upgradeneeded", oldver,
+                                 newver, 1);
+            if ((flags & 2) && tt->state == IDB_TX_ACTIVE)
+                idb_tx_do_abort(ctx, tx, "AbortError");
+            JS_FreeValue(ctx, tx);
+            JS_FreeValue(ctx, db);
+            return JS_UNDEFINED;
+        }
+        {
+            JSValue db = idb_new_db(ctx, rq->dbname, cur);
+            JSValueConst chain[1];
+            if (JS_IsException(db))
+                return db;
+            rq->ready = 1;
+            rq->open_done = 1;
+            JS_FreeValue(ctx, rq->result);
+            rq->result = db;
+            chain[0] = argv[0];
+            idb_dispatch(ctx, chain, 1, "success", 0, 0, 0);
+            return JS_UNDEFINED;
+        }
+    }
+    t = idb_tx_of(rq->tx);
+    if (t && t->state == IDB_TX_ABORTED) {
+        idb_finish_request(ctx, argv[0], "AbortError",
+                           JS_UNDEFINED);
+        return JS_UNDEFINED;
+    }
+    err = idb_exec(ctx, rq, &result);
+    idb_finish_request(ctx, argv[0], err, result);
+    return JS_UNDEFINED;
+}
+
+/* ----- API methods ----- */
+static int idb_name_arg(JSContext *ctx, JSValueConst v,
+                        char *out, int cap)
+{
+    const char *s = JS_ToCString(ctx, v);
+    int n;
+    if (!s)
+        return -1;
+    n = (int)strlen(s);
+    if (n >= cap) {
+        JS_FreeCString(ctx, s);
+        idb_throw(ctx, "DataError", "name too long");
+        return -1;
+    }
+    memcpy(out, s, (size_t)n + 1);
+    JS_FreeCString(ctx, s);
+    return 0;
+}
+static int idb_tx_check(JSContext *ctx, JSValueConst tx_val,
+                        int write)
+{
+    struct idb_txobj *t = idb_tx_of(tx_val);
+    if (!t) {
+        JS_ThrowTypeError(ctx, "not a transaction");
+        return -1;
+    }
+    if (t->state != IDB_TX_ACTIVE || t->committing) {
+        idb_throw(ctx, "TransactionInactiveError",
+                  "transaction is not active");
+        return -1;
+    }
+    if (write && t->mode == IDB_MODE_RO) {
+        idb_throw(ctx, "ReadOnlyError",
+                  "transaction is read-only");
+        return -1;
+    }
+    return 0;
+}
+static int idb_parse_query(JSContext *ctx,
+                           struct idb_reqobj *rq,
+                           JSValueConst q, int allow_none)
+{
+    struct idb_rangeobj *r = idb_range_of(q);
+    struct idb_w w = {0, 0, 0, 0};
+    if (JS_VALUE_GET_TAG(q) == JS_TAG_UNDEFINED ||
+        JS_VALUE_GET_TAG(q) == JS_TAG_NULL) {
+        if (allow_none)
+            return 0;
+        idb_throw(ctx, "DataError", "invalid key");
+        return -1;
+    }
+    if (r) {
+        rq->has_lo = r->has_lo;
+        rq->lo_open = r->lo_open;
+        rq->has_hi = r->has_hi;
+        rq->hi_open = r->hi_open;
+        rq->lo = idb_dup_bytes(r->lo, r->lolen);
+        rq->lolen = r->lolen;
+        rq->hi = idb_dup_bytes(r->hi, r->hilen);
+        rq->hilen = r->hilen;
+        return 0;
+    }
+    if (!idb_key_valid(ctx, q, 0)) {
+        idb_throw(ctx, "DataError", "invalid key");
+        return -1;
+    }
+    idb_key_encode(ctx, q, &w);
+    rq->has_lo = rq->has_hi = 1;
+    rq->lo = idb_dup_bytes(w.buf, w.len);
+    rq->lolen = w.len;
+    rq->hi = idb_dup_bytes(w.buf, w.len);
+    rq->hilen = w.len;
+    free(w.buf);
+    return 0;
+}
+static JSValue idb_store_put(JSContext *ctx,
+                             JSValueConst this_val, int argc,
+                             JSValueConst *argv, int magic)
+{
+    struct idb_storeobj *s = idb_store_of(this_val);
+    char kp[128];
+    int kp_len = -1, autoinc = 0, has_key_arg, rc;
+    JSValue key = JS_UNDEFINED, req;
+    struct idb_w kw = {0, 0, 0, 0}, vw = {0, 0, 0, 0};
+    void *seen[64];
+    struct idb_reqobj *rq;
+    if (!s)
+        return JS_ThrowTypeError(ctx, "not an object store");
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx,
+                                 "put requires a value");
+    if (idb_tx_check(ctx, s->tx, 1) < 0)
+        return JS_EXCEPTION;
+    if (js_host_idb_store_info(s->dbname, s->name, kp,
+                               (int)sizeof kp, &kp_len,
+                               &autoinc) != 0)
+        return idb_throw(ctx, "InvalidStateError",
+                         "object store deleted");
+    has_key_arg = argc >= 2 &&
+                  JS_VALUE_GET_TAG(argv[1]) !=
+                      JS_TAG_UNDEFINED;
+    if (kp_len >= 0 && has_key_arg)
+        return idb_throw(ctx, "DataError",
+                         "key argument with keyPath store");
+    /* serialize the value first (clone), then resolve
+       the key against the clone so autoIncrement
+       injection never mutates the caller's object */
+    rc = idb_ser_value(ctx, argv[0], &vw, 0, seen, 0);
+    if (rc == -2) {
+        free(vw.buf);
+        return JS_EXCEPTION;
+    }
+    if (rc != 0) {
+        free(vw.buf);
+        return idb_throw(ctx, "DataCloneError",
+                         "value is not cloneable");
+    }
+    if (kp_len >= 0) {
+        struct idb_r r = {vw.buf, vw.len, 0, 0};
+        JSValue clone = idb_deser_value(ctx, &r, 0);
+        int found = 0;
+        key = idb_kp_extract(ctx, clone, kp, &found);
+        if (!found) {
+            if (!autoinc) {
+                JS_FreeValue(ctx, clone);
+                free(vw.buf);
+                return idb_throw(ctx, "DataError",
+                                 "keyPath did not yield "
+                                 "a key");
+            }
+            key = JS_NewInt64(
+                ctx, (int64_t)js_host_idb_keygen_next(
+                         s->dbname, s->name));
+            if (idb_kp_inject(ctx, clone, kp, key) < 0) {
+                JS_FreeValue(ctx, clone);
+                JS_FreeValue(ctx, key);
+                free(vw.buf);
+                return idb_throw(ctx, "DataError",
+                                 "cannot inject key");
+            }
+            free(vw.buf);
+            memset(&vw, 0, sizeof vw);
+            rc = idb_ser_value(ctx, clone, &vw, 0, seen, 0);
+            JS_FreeValue(ctx, clone);
+            if (rc != 0) {
+                JS_FreeValue(ctx, key);
+                free(vw.buf);
+                return idb_throw(ctx, "DataCloneError",
+                                 "value is not cloneable");
+            }
+        } else
+            JS_FreeValue(ctx, clone);
+    } else if (has_key_arg) {
+        key = JS_DupValue(ctx, argv[1]);
+    } else if (autoinc) {
+        key = JS_NewInt64(
+            ctx, (int64_t)js_host_idb_keygen_next(s->dbname,
+                                                  s->name));
+    } else {
+        free(vw.buf);
+        return idb_throw(ctx, "DataError",
+                         "no key provided");
+    }
+    if (!idb_key_valid(ctx, key, 0)) {
+        JS_FreeValue(ctx, key);
+        free(vw.buf);
+        return idb_throw(ctx, "DataError", "invalid key");
+    }
+    if (autoinc &&
+        (JS_VALUE_GET_TAG(key) == JS_TAG_INT ||
+         JS_VALUE_GET_TAG(key) == JS_TAG_FLOAT64)) {
+        double d;
+        JS_ToFloat64(ctx, &d, key);
+        if (d >= 1 && d < 9007199254740992.0)
+            js_host_idb_keygen_observe(s->dbname, s->name,
+                                       (uint64_t)d);
+    }
+    idb_key_encode(ctx, key, &kw);
+    JS_FreeValue(ctx, key);
+    if (kw.len > IDB_KEY_MAX) {
+        free(kw.buf);
+        free(vw.buf);
+        return idb_throw(ctx, "DataError", "key too large");
+    }
+    if (vw.len > IDB_VAL_MAX) {
+        free(kw.buf);
+        free(vw.buf);
+        return idb_throw(ctx, "QuotaExceededError",
+                         "value too large");
+    }
+    req = idb_new_request(ctx, s->tx, this_val, IDB_OP_PUT,
+                          s->dbname, s->name, 0, 0);
+    if (JS_IsException(req)) {
+        free(kw.buf);
+        free(vw.buf);
+        return req;
+    }
+    rq = idb_req_of(req);
+    rq->add_only = magic;
+    rq->key = kw.buf;
+    rq->keylen = kw.len;
+    rq->val = vw.buf;
+    rq->vallen = vw.len;
+    return req;
+}
+static JSValue idb_query_request(JSContext *ctx,
+                                 JSValueConst tx,
+                                 JSValueConst source,
+                                 const char *dbname,
+                                 const char *store,
+                                 const char *index, int op,
+                                 int key_only, int argc,
+                                 JSValueConst *argv,
+                                 int allow_none)
+{
+    struct idb_reqobj tmp;
+    JSValue req;
+    struct idb_reqobj *rq;
+    memset(&tmp, 0, sizeof tmp);
+    if (argc >= 1) {
+        if (idb_parse_query(ctx, &tmp, argv[0],
+                            allow_none) < 0) {
+            free(tmp.lo);
+            free(tmp.hi);
+            return JS_EXCEPTION;
+        }
+    } else if (!allow_none) {
+        return JS_ThrowTypeError(ctx,
+                                 "query argument required");
+    }
+    req = idb_new_request(ctx, tx, source, op, dbname,
+                          store, index, 0);
+    if (JS_IsException(req)) {
+        free(tmp.lo);
+        free(tmp.hi);
+        return req;
+    }
+    rq = idb_req_of(req);
+    rq->key_only = key_only;
+    rq->has_lo = tmp.has_lo;
+    rq->lo_open = tmp.lo_open;
+    rq->lo = tmp.lo;
+    rq->lolen = tmp.lolen;
+    rq->has_hi = tmp.has_hi;
+    rq->hi_open = tmp.hi_open;
+    rq->hi = tmp.hi;
+    rq->hilen = tmp.hilen;
+    if (op == IDB_OP_GETALL && argc >= 2 &&
+        JS_VALUE_GET_TAG(argv[1]) != JS_TAG_UNDEFINED) {
+        double d = 0;
+        JS_ToFloat64(ctx, &d, argv[1]);
+        rq->count = d > 0 ? (int64_t)d : 0;
+    }
+    return req;
+}
+static JSValue idb_store_query(JSContext *ctx,
+                               JSValueConst this_val,
+                               int argc, JSValueConst *argv,
+                               int magic)
+{
+    struct idb_storeobj *s = idb_store_of(this_val);
+    int op, key_only = 0, allow_none = 0, write = 0;
+    if (!s)
+        return JS_ThrowTypeError(ctx, "not an object store");
+    switch (magic) {
+    case 0: op = IDB_OP_GET; break;
+    case 1: op = IDB_OP_GET; key_only = 1; break;
+    case 2: op = IDB_OP_GETALL; allow_none = 1; break;
+    case 3: op = IDB_OP_GETALL; key_only = 1;
+            allow_none = 1; break;
+    case 4: op = IDB_OP_COUNT; allow_none = 1; break;
+    case 5: op = IDB_OP_DELETE; write = 1; break;
+    default: op = IDB_OP_CLEAR; write = 1;
+             allow_none = 1; break;
+    }
+    if (idb_tx_check(ctx, s->tx, write) < 0)
+        return JS_EXCEPTION;
+    if (js_host_idb_count(s->dbname, s->name) < 0)
+        return idb_throw(ctx, "InvalidStateError",
+                         "object store deleted");
+    if (op == IDB_OP_CLEAR)
+        return idb_query_request(ctx, s->tx, this_val,
+                                 s->dbname, s->name, 0, op,
+                                 0, 0, argv, 1);
+    return idb_query_request(ctx, s->tx, this_val, s->dbname,
+                             s->name, 0, op, key_only, argc,
+                             argv, allow_none);
+}
+static JSValue idb_index_query(JSContext *ctx,
+                               JSValueConst this_val,
+                               int argc, JSValueConst *argv,
+                               int magic)
+{
+    struct idb_indexobj *s = idb_index_of(this_val);
+    int op, key_only = 0, allow_none = 0;
+    char kp[128];
+    int unique, multi;
+    if (!s)
+        return JS_ThrowTypeError(ctx, "not an index");
+    switch (magic) {
+    case 0: op = IDB_OP_GET; break;
+    case 1: op = IDB_OP_GET; key_only = 1; break;
+    case 2: op = IDB_OP_GETALL; allow_none = 1; break;
+    case 3: op = IDB_OP_GETALL; key_only = 1;
+            allow_none = 1; break;
+    default: op = IDB_OP_COUNT; allow_none = 1; break;
+    }
+    if (idb_tx_check(ctx, s->tx, 0) < 0)
+        return JS_EXCEPTION;
+    if (!idb_index_def(s->dbname, s->store, s->name, kp,
+                       (int)sizeof kp, &unique, &multi))
+        return idb_throw(ctx, "InvalidStateError",
+                         "index deleted");
+    return idb_query_request(ctx, s->tx, this_val, s->dbname,
+                             s->store, s->name, op,
+                             key_only, argc, argv,
+                             allow_none);
+}
+static JSValue idb_store_create_index(JSContext *ctx,
+                                      JSValueConst this_val,
+                                      int argc,
+                                      JSValueConst *argv)
+{
+    struct idb_storeobj *s = idb_store_of(this_val);
+    struct idb_txobj *t;
+    char name[64], kp[128];
+    int unique = 0, multi = 0, rc;
+    if (!s)
+        return JS_ThrowTypeError(ctx, "not an object store");
+    t = idb_tx_of(s->tx);
+    if (!t || t->mode != IDB_MODE_VC ||
+        t->state != IDB_TX_ACTIVE)
+        return idb_throw(ctx, "InvalidStateError",
+                         "createIndex outside "
+                         "versionchange");
+    if (argc < 2)
+        return JS_ThrowTypeError(
+            ctx, "createIndex requires name and keyPath");
+    if (idb_name_arg(ctx, argv[0], name,
+                     (int)sizeof name) < 0)
+        return JS_EXCEPTION;
+    if (JS_VALUE_GET_TAG(argv[1]) != JS_TAG_STRING ||
+        idb_name_arg(ctx, argv[1], kp, (int)sizeof kp) < 0 ||
+        !idb_kp_valid(kp))
+        return idb_throw(ctx, "SyntaxError",
+                         "invalid index keyPath");
+    if (argc >= 3 &&
+        JS_VALUE_GET_TAG(argv[2]) == JS_TAG_OBJECT) {
+        JSValue v = JS_GetPropertyStr(ctx, argv[2],
+                                      "unique");
+        unique = JS_ToBool(ctx, v) == 1;
+        JS_FreeValue(ctx, v);
+        v = JS_GetPropertyStr(ctx, argv[2], "multiEntry");
+        multi = JS_ToBool(ctx, v) == 1;
+        JS_FreeValue(ctx, v);
+    }
+    rc = js_host_idb_index_add(s->dbname, s->name, name, kp,
+                               unique, multi);
+    if (rc == 3)
+        return idb_throw(ctx, "ConstraintError",
+                         "index already exists");
+    if (rc == 2)
+        return idb_throw(ctx, "QuotaExceededError",
+                         "index quota exceeded");
+    if (rc != 0)
+        return idb_throw(ctx, "InvalidStateError",
+                         "object store deleted");
+    {
+        struct idb_undo u;
+        memset(&u, 0, sizeof u);
+        u.type = IDB_U_INDEX_ADD;
+        js_scopy(u.store, s->name, (int)sizeof u.store);
+        js_scopy(u.name, name, (int)sizeof u.name);
+        idb_undo_push(t, &u);
+    }
+    return idb_new_index(ctx, s->db, s->tx, s->dbname,
+                         s->name, name, kp, unique, multi);
+}
+static JSValue idb_store_delete_index(JSContext *ctx,
+                                      JSValueConst this_val,
+                                      int argc,
+                                      JSValueConst *argv)
+{
+    struct idb_storeobj *s = idb_store_of(this_val);
+    struct idb_txobj *t;
+    char name[64], kp[128];
+    int unique, multi;
+    if (!s)
+        return JS_ThrowTypeError(ctx, "not an object store");
+    t = idb_tx_of(s->tx);
+    if (!t || t->mode != IDB_MODE_VC ||
+        t->state != IDB_TX_ACTIVE)
+        return idb_throw(ctx, "InvalidStateError",
+                         "deleteIndex outside "
+                         "versionchange");
+    if (argc < 1 ||
+        idb_name_arg(ctx, argv[0], name,
+                     (int)sizeof name) < 0)
+        return JS_EXCEPTION;
+    if (!idb_index_def(s->dbname, s->name, name, kp,
+                       (int)sizeof kp, &unique, &multi))
+        return idb_throw(ctx, "NotFoundError",
+                         "no such index");
+    js_host_idb_index_del(s->dbname, s->name, name);
+    {
+        struct idb_undo u;
+        memset(&u, 0, sizeof u);
+        u.type = IDB_U_INDEX_DEL;
+        js_scopy(u.store, s->name, (int)sizeof u.store);
+        js_scopy(u.name, name, (int)sizeof u.name);
+        js_scopy(u.kp, kp, (int)sizeof u.kp);
+        u.unique = unique;
+        u.multi = multi;
+        idb_undo_push(t, &u);
+    }
+    return JS_UNDEFINED;
+}
+static JSValue idb_store_index(JSContext *ctx,
+                               JSValueConst this_val,
+                               int argc, JSValueConst *argv)
+{
+    struct idb_storeobj *s = idb_store_of(this_val);
+    char name[64], kp[128];
+    int unique, multi;
+    if (!s)
+        return JS_ThrowTypeError(ctx, "not an object store");
+    if (argc < 1 ||
+        idb_name_arg(ctx, argv[0], name,
+                     (int)sizeof name) < 0)
+        return JS_EXCEPTION;
+    if (!idb_index_def(s->dbname, s->name, name, kp,
+                       (int)sizeof kp, &unique, &multi))
+        return idb_throw(ctx, "NotFoundError",
+                         "no such index");
+    return idb_new_index(ctx, s->db, s->tx, s->dbname,
+                         s->name, name, kp, unique, multi);
+}
+static JSValue idb_name_list(JSContext *ctx, char names[][64],
+                             int n)
+{
+    JSValue arr = JS_NewArray(ctx);
+    int i, j;
+    for (i = 1; i < n; i++) {
+        char tmp[64];
+        strcpy(tmp, names[i]);
+        j = i - 1;
+        while (j >= 0 && strcmp(names[j], tmp) > 0) {
+            strcpy(names[j + 1], names[j]);
+            j--;
+        }
+        strcpy(names[j + 1], tmp);
+    }
+    for (i = 0; i < n; i++)
+        JS_SetPropertyUint32(ctx, arr, (uint32_t)i,
+                             JS_NewString(ctx, names[i]));
+    return arr;
+}
+static JSValue idb_store_name_get(JSContext *ctx,
+                                  JSValueConst this_val)
+{
+    struct idb_storeobj *s = idb_store_of(this_val);
+    return JS_NewString(ctx, s ? s->name : "");
+}
+static JSValue idb_store_kp_get(JSContext *ctx,
+                                JSValueConst this_val)
+{
+    struct idb_storeobj *s = idb_store_of(this_val);
+    char kp[128];
+    int kp_len = -1, autoinc = 0;
+    if (!s || js_host_idb_store_info(s->dbname, s->name, kp,
+                                     (int)sizeof kp,
+                                     &kp_len,
+                                     &autoinc) != 0)
+        return JS_NULL;
+    return kp_len >= 0 ? JS_NewString(ctx, kp) : JS_NULL;
+}
+static JSValue idb_store_autoinc_get(JSContext *ctx,
+                                     JSValueConst this_val)
+{
+    struct idb_storeobj *s = idb_store_of(this_val);
+    char kp[128];
+    int kp_len = -1, autoinc = 0;
+    if (s)
+        js_host_idb_store_info(s->dbname, s->name, kp,
+                               (int)sizeof kp, &kp_len,
+                               &autoinc);
+    return JS_NewBool(ctx, autoinc);
+}
+static JSValue idb_store_indexes_get(JSContext *ctx,
+                                     JSValueConst this_val)
+{
+    struct idb_storeobj *s = idb_store_of(this_val);
+    char names[4][64];
+    int n = 0, i;
+    if (s)
+        for (i = 0; i < 4; i++) {
+            char kp[128];
+            int unique, multi;
+            if (js_host_idb_index_list(
+                    s->dbname, s->name, i, names[n],
+                    64, kp, (int)sizeof kp, &unique,
+                    &multi) < 0)
+                break;
+            n++;
+        }
+    return idb_name_list(ctx, names, n);
+}
+static JSValue idb_store_tx_get(JSContext *ctx,
+                                JSValueConst this_val)
+{
+    struct idb_storeobj *s = idb_store_of(this_val);
+    return s ? JS_DupValue(ctx, s->tx) : JS_UNDEFINED;
+}
+static JSValue idb_index_name_get(JSContext *ctx,
+                                  JSValueConst this_val)
+{
+    struct idb_indexobj *s = idb_index_of(this_val);
+    return JS_NewString(ctx, s ? s->name : "");
+}
+static JSValue idb_index_kp_get(JSContext *ctx,
+                                JSValueConst this_val)
+{
+    struct idb_indexobj *s = idb_index_of(this_val);
+    return JS_NewString(ctx, s ? s->kp : "");
+}
+static JSValue idb_index_unique_get(JSContext *ctx,
+                                    JSValueConst this_val)
+{
+    struct idb_indexobj *s = idb_index_of(this_val);
+    return JS_NewBool(ctx, s ? s->unique : 0);
+}
+static JSValue idb_index_multi_get(JSContext *ctx,
+                                   JSValueConst this_val)
+{
+    struct idb_indexobj *s = idb_index_of(this_val);
+    return JS_NewBool(ctx, s ? s->multi : 0);
+}
+static JSValue idb_index_store_get(JSContext *ctx,
+                                   JSValueConst this_val)
+{
+    struct idb_indexobj *s = idb_index_of(this_val);
+    if (!s)
+        return JS_UNDEFINED;
+    return idb_new_store(ctx, s->db, s->tx, s->dbname,
+                         s->store);
+}
+static const JSCFunctionListEntry idb_store_proto_funcs[] = {
+    JS_CFUNC_MAGIC_DEF("put", 1, idb_store_put, 0),
+    JS_CFUNC_MAGIC_DEF("add", 1, idb_store_put, 1),
+    JS_CFUNC_MAGIC_DEF("get", 1, idb_store_query, 0),
+    JS_CFUNC_MAGIC_DEF("getKey", 1, idb_store_query, 1),
+    JS_CFUNC_MAGIC_DEF("getAll", 0, idb_store_query, 2),
+    JS_CFUNC_MAGIC_DEF("getAllKeys", 0, idb_store_query, 3),
+    JS_CFUNC_MAGIC_DEF("count", 0, idb_store_query, 4),
+    JS_CFUNC_MAGIC_DEF("delete", 1, idb_store_query, 5),
+    JS_CFUNC_MAGIC_DEF("clear", 0, idb_store_query, 6),
+    JS_CFUNC_DEF("createIndex", 2, idb_store_create_index),
+    JS_CFUNC_DEF("deleteIndex", 1, idb_store_delete_index),
+    JS_CFUNC_DEF("index", 1, idb_store_index),
+    JS_CFUNC_DEF("addEventListener", 2, idb_add_listener),
+    JS_CFUNC_DEF("removeEventListener", 2,
+                 idb_remove_listener),
+    JS_CGETSET_DEF("name", idb_store_name_get, 0),
+    JS_CGETSET_DEF("keyPath", idb_store_kp_get, 0),
+    JS_CGETSET_DEF("autoIncrement", idb_store_autoinc_get,
+                   0),
+    JS_CGETSET_DEF("indexNames", idb_store_indexes_get, 0),
+    JS_CGETSET_DEF("transaction", idb_store_tx_get, 0),
+};
+static const JSCFunctionListEntry idb_index_proto_funcs[] = {
+    JS_CFUNC_MAGIC_DEF("get", 1, idb_index_query, 0),
+    JS_CFUNC_MAGIC_DEF("getKey", 1, idb_index_query, 1),
+    JS_CFUNC_MAGIC_DEF("getAll", 0, idb_index_query, 2),
+    JS_CFUNC_MAGIC_DEF("getAllKeys", 0, idb_index_query, 3),
+    JS_CFUNC_MAGIC_DEF("count", 0, idb_index_query, 4),
+    JS_CFUNC_DEF("addEventListener", 2, idb_add_listener),
+    JS_CFUNC_DEF("removeEventListener", 2,
+                 idb_remove_listener),
+    JS_CGETSET_DEF("name", idb_index_name_get, 0),
+    JS_CGETSET_DEF("keyPath", idb_index_kp_get, 0),
+    JS_CGETSET_DEF("unique", idb_index_unique_get, 0),
+    JS_CGETSET_DEF("multiEntry", idb_index_multi_get, 0),
+    JS_CGETSET_DEF("objectStore", idb_index_store_get, 0),
+};
+/* ----- transaction methods ----- */
+static JSValue idb_tx_object_store(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   int argc,
+                                   JSValueConst *argv)
+{
+    struct idb_txobj *t = idb_tx_of(this_val);
+    char name[64];
+    int i, in_scope = 0;
+    if (!t)
+        return JS_ThrowTypeError(ctx, "not a transaction");
+    if (argc < 1 ||
+        idb_name_arg(ctx, argv[0], name,
+                     (int)sizeof name) < 0)
+        return JS_EXCEPTION;
+    if (t->mode == IDB_MODE_VC)
+        in_scope = js_host_idb_count(t->dbname, name) >= 0;
+    else {
+        for (i = 0; i < t->nscope; i++)
+            if (strcmp(t->scope[i], name) == 0)
+                in_scope = 1;
+    }
+    if (!in_scope)
+        return idb_throw(ctx, "NotFoundError",
+                         "store not in transaction scope");
+    return idb_new_store(ctx, t->db, this_val, t->dbname,
+                         name);
+}
+static JSValue idb_tx_abort(JSContext *ctx,
+                            JSValueConst this_val, int argc,
+                            JSValueConst *argv)
+{
+    struct idb_txobj *t = idb_tx_of(this_val);
+    (void)argc;
+    (void)argv;
+    if (!t)
+        return JS_ThrowTypeError(ctx, "not a transaction");
+    if (t->state != IDB_TX_ACTIVE)
+        return idb_throw(ctx, "InvalidStateError",
+                         "transaction already finished");
+    idb_tx_do_abort(ctx, this_val, "AbortError");
+    return JS_UNDEFINED;
+}
+static JSValue idb_tx_commit(JSContext *ctx,
+                             JSValueConst this_val, int argc,
+                             JSValueConst *argv)
+{
+    struct idb_txobj *t = idb_tx_of(this_val);
+    (void)argc;
+    (void)argv;
+    if (!t)
+        return JS_ThrowTypeError(ctx, "not a transaction");
+    if (t->state != IDB_TX_ACTIVE)
+        return idb_throw(ctx, "InvalidStateError",
+                         "transaction already finished");
+    t->committing = 1;
+    idb_tx_maybe_complete(ctx, this_val);
+    return JS_UNDEFINED;
+}
+static JSValue idb_tx_db_get(JSContext *ctx,
+                             JSValueConst this_val)
+{
+    struct idb_txobj *t = idb_tx_of(this_val);
+    return t ? JS_DupValue(ctx, t->db) : JS_UNDEFINED;
+}
+static JSValue idb_tx_mode_get(JSContext *ctx,
+                               JSValueConst this_val)
+{
+    struct idb_txobj *t = idb_tx_of(this_val);
+    return JS_NewString(
+        ctx, !t ? "readonly"
+                : t->mode == IDB_MODE_RW ? "readwrite"
+                : t->mode == IDB_MODE_VC ? "versionchange"
+                                         : "readonly");
+}
+static JSValue idb_tx_scope_get(JSContext *ctx,
+                                JSValueConst this_val)
+{
+    struct idb_txobj *t = idb_tx_of(this_val);
+    char names[6][64];
+    int n = 0, i;
+    if (t && t->mode == IDB_MODE_VC) {
+        for (i = 0; i < 6; i++) {
+            if (js_host_idb_store_list(t->dbname, i,
+                                       names[n], 64) < 0)
+                break;
+            n++;
+        }
+    } else if (t) {
+        n = t->nscope;
+        for (i = 0; i < n; i++)
+            strcpy(names[i], t->scope[i]);
+    }
+    return idb_name_list(ctx, names, n);
+}
+static JSValue idb_tx_error_get(JSContext *ctx,
+                                JSValueConst this_val)
+{
+    struct idb_txobj *t = idb_tx_of(this_val);
+    return t ? JS_DupValue(ctx, t->err) : JS_NULL;
+}
+static JSValue idb_tx_durability_get(JSContext *ctx,
+                                     JSValueConst this_val)
+{
+    (void)this_val;
+    return JS_NewString(ctx, "default");
+}
+static const JSCFunctionListEntry idb_tx_proto_funcs[] = {
+    JS_CFUNC_DEF("objectStore", 1, idb_tx_object_store),
+    JS_CFUNC_DEF("abort", 0, idb_tx_abort),
+    JS_CFUNC_DEF("commit", 0, idb_tx_commit),
+    JS_CFUNC_DEF("addEventListener", 2, idb_add_listener),
+    JS_CFUNC_DEF("removeEventListener", 2,
+                 idb_remove_listener),
+    JS_CGETSET_DEF("db", idb_tx_db_get, 0),
+    JS_CGETSET_DEF("mode", idb_tx_mode_get, 0),
+    JS_CGETSET_DEF("objectStoreNames", idb_tx_scope_get, 0),
+    JS_CGETSET_DEF("error", idb_tx_error_get, 0),
+    JS_CGETSET_DEF("durability", idb_tx_durability_get, 0),
+};
+/* ----- database methods ----- */
+static JSValue idb_db_name_get(JSContext *ctx,
+                               JSValueConst this_val)
+{
+    struct idb_dbobj *d = idb_db_of(this_val);
+    return JS_NewString(ctx, d ? d->name : "");
+}
+static JSValue idb_db_version_get(JSContext *ctx,
+                                  JSValueConst this_val)
+{
+    struct idb_dbobj *d = idb_db_of(this_val);
+    return JS_NewInt64(ctx, d ? d->version : 0);
+}
+static JSValue idb_db_stores_get(JSContext *ctx,
+                                 JSValueConst this_val)
+{
+    struct idb_dbobj *d = idb_db_of(this_val);
+    char names[6][64];
+    int n = 0, i;
+    if (d)
+        for (i = 0; i < 6; i++) {
+            if (js_host_idb_store_list(d->name, i, names[n],
+                                       64) < 0)
+                break;
+            n++;
+        }
+    return idb_name_list(ctx, names, n);
+}
+static JSValue idb_db_transaction(JSContext *ctx,
+                                  JSValueConst this_val,
+                                  int argc,
+                                  JSValueConst *argv)
+{
+    struct idb_dbobj *d = idb_db_of(this_val);
+    char names[6][64];
+    int n = 0, mode = IDB_MODE_RO, i;
+    JSValue tx;
+    struct idb_txobj *t;
+    if (!d)
+        return JS_ThrowTypeError(ctx, "not a database");
+    if (d->closed)
+        return idb_throw(ctx, "InvalidStateError",
+                         "database connection closed");
+    if (argc < 1)
+        return JS_ThrowTypeError(
+            ctx, "transaction requires store names");
+    if (JS_IsArray(ctx, argv[0])) {
+        JSValue lv = JS_GetPropertyStr(ctx, argv[0],
+                                       "length");
+        int64_t m = 0;
+        JS_ToInt64(ctx, &m, lv);
+        JS_FreeValue(ctx, lv);
+        if (m <= 0)
+            return idb_throw(ctx, "InvalidStateError",
+                             "empty store list");
+        if (m > 6)
+            return idb_throw(ctx, "DataError",
+                             "too many stores");
+        for (i = 0; i < m; i++) {
+            JSValue item =
+                JS_GetPropertyUint32(ctx, argv[0],
+                                     (uint32_t)i);
+            int rc = idb_name_arg(ctx, item, names[n], 64);
+            JS_FreeValue(ctx, item);
+            if (rc < 0)
+                return JS_EXCEPTION;
+            n++;
+        }
+    } else {
+        if (idb_name_arg(ctx, argv[0], names[0], 64) < 0)
+            return JS_EXCEPTION;
+        n = 1;
+    }
+    if (argc >= 2 &&
+        JS_VALUE_GET_TAG(argv[1]) != JS_TAG_UNDEFINED) {
+        const char *m = JS_ToCString(ctx, argv[1]);
+        if (!m)
+            return JS_EXCEPTION;
+        if (strcmp(m, "readonly") == 0)
+            mode = IDB_MODE_RO;
+        else if (strcmp(m, "readwrite") == 0)
+            mode = IDB_MODE_RW;
+        else {
+            JS_FreeCString(ctx, m);
+            return JS_ThrowTypeError(ctx,
+                                     "invalid mode");
+        }
+        JS_FreeCString(ctx, m);
+    }
+    for (i = 0; i < n; i++)
+        if (js_host_idb_count(d->name, names[i]) < 0)
+            return idb_throw(ctx, "NotFoundError",
+                             "no such object store");
+    tx = idb_new_tx(ctx, this_val, d->name, mode);
+    if (JS_IsException(tx))
+        return tx;
+    t = idb_tx_of(tx);
+    t->nscope = n;
+    for (i = 0; i < n; i++)
+        strcpy(t->scope[i], names[i]);
+    return tx;
+}
+static JSValue idb_db_create_store(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   int argc,
+                                   JSValueConst *argv)
+{
+    struct idb_dbobj *d = idb_db_of(this_val);
+    struct idb_txobj *t;
+    char name[64], kp[128];
+    int has_kp = 0, autoinc = 0, rc;
+    if (!d)
+        return JS_ThrowTypeError(ctx, "not a database");
+    t = idb_tx_of(d->vc_tx);
+    if (!t || t->state != IDB_TX_ACTIVE)
+        return idb_throw(ctx, "InvalidStateError",
+                         "createObjectStore outside "
+                         "versionchange");
+    if (argc < 1 ||
+        idb_name_arg(ctx, argv[0], name,
+                     (int)sizeof name) < 0)
+        return JS_EXCEPTION;
+    if (argc >= 2 &&
+        JS_VALUE_GET_TAG(argv[1]) == JS_TAG_OBJECT) {
+        JSValue v = JS_GetPropertyStr(ctx, argv[1],
+                                      "keyPath");
+        if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING) {
+            if (idb_name_arg(ctx, v, kp,
+                             (int)sizeof kp) < 0 ||
+                !idb_kp_valid(kp)) {
+                JS_FreeValue(ctx, v);
+                return idb_throw(ctx, "SyntaxError",
+                                 "invalid keyPath");
+            }
+            has_kp = 1;
+        } else if (JS_VALUE_GET_TAG(v) != JS_TAG_UNDEFINED &&
+                   JS_VALUE_GET_TAG(v) != JS_TAG_NULL) {
+            JS_FreeValue(ctx, v);
+            return idb_throw(ctx, "SyntaxError",
+                             "invalid keyPath");
+        }
+        JS_FreeValue(ctx, v);
+        v = JS_GetPropertyStr(ctx, argv[1], "autoIncrement");
+        autoinc = JS_ToBool(ctx, v) == 1;
+        JS_FreeValue(ctx, v);
+    }
+    rc = js_host_idb_store_add(d->name, name,
+                               has_kp ? kp : 0, autoinc);
+    if (rc == 3)
+        return idb_throw(ctx, "ConstraintError",
+                         "object store already exists");
+    if (rc == 2)
+        return idb_throw(ctx, "QuotaExceededError",
+                         "object store quota exceeded");
+    if (rc != 0)
+        return idb_throw(ctx, "InvalidStateError",
+                         "database gone");
+    {
+        struct idb_undo u;
+        memset(&u, 0, sizeof u);
+        u.type = IDB_U_STORE_ADD;
+        js_scopy(u.store, name, (int)sizeof u.store);
+        idb_undo_push(t, &u);
+    }
+    return idb_new_store(ctx, this_val, d->vc_tx, d->name,
+                         name);
+}
+static JSValue idb_db_delete_store(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   int argc,
+                                   JSValueConst *argv)
+{
+    struct idb_dbobj *d = idb_db_of(this_val);
+    struct idb_txobj *t;
+    char name[64], kp[128];
+    int kp_len = -1, autoinc = 0, i;
+    struct idb_undo u;
+    if (!d)
+        return JS_ThrowTypeError(ctx, "not a database");
+    t = idb_tx_of(d->vc_tx);
+    if (!t || t->state != IDB_TX_ACTIVE)
+        return idb_throw(ctx, "InvalidStateError",
+                         "deleteObjectStore outside "
+                         "versionchange");
+    if (argc < 1 ||
+        idb_name_arg(ctx, argv[0], name,
+                     (int)sizeof name) < 0)
+        return JS_EXCEPTION;
+    if (js_host_idb_store_info(d->name, name, kp,
+                               (int)sizeof kp, &kp_len,
+                               &autoinc) != 0)
+        return idb_throw(ctx, "NotFoundError",
+                         "no such object store");
+    memset(&u, 0, sizeof u);
+    u.type = IDB_U_STORE_DEL;
+    js_scopy(u.store, name, (int)sizeof u.store);
+    u.kp_len = kp_len;
+    if (kp_len > 0)
+        js_scopy(u.kp, kp, (int)sizeof u.kp);
+    u.autoinc = autoinc;
+    for (i = 0; i < 4; i++) {
+        char ikp[128];
+        int unique, multi;
+        if (js_host_idb_index_list(d->name, name, i,
+                                   u.idxname[u.nidx], 64,
+                                   ikp, (int)sizeof ikp,
+                                   &unique, &multi) < 0)
+            break;
+        js_scopy(u.idxkp[u.nidx], ikp,
+                 (int)sizeof u.idxkp[0]);
+        u.idxflags[u.nidx] = unique | (multi << 1);
+        u.nidx++;
+    }
+    u.nsnap = idb_snapshot_store(d->name, name, &u.snap);
+    if (u.nsnap < 0)
+        u.nsnap = 0;
+    js_host_idb_store_del(d->name, name);
+    idb_undo_push(t, &u);
+    return JS_UNDEFINED;
+}
+static JSValue idb_db_close(JSContext *ctx,
+                            JSValueConst this_val, int argc,
+                            JSValueConst *argv)
+{
+    struct idb_dbobj *d = idb_db_of(this_val);
+    (void)argc;
+    (void)argv;
+    if (d)
+        d->closed = 1;
+    return JS_UNDEFINED;
+}
+static const JSCFunctionListEntry idb_db_proto_funcs[] = {
+    JS_CFUNC_DEF("transaction", 1, idb_db_transaction),
+    JS_CFUNC_DEF("createObjectStore", 1,
+                 idb_db_create_store),
+    JS_CFUNC_DEF("deleteObjectStore", 1,
+                 idb_db_delete_store),
+    JS_CFUNC_DEF("close", 0, idb_db_close),
+    JS_CFUNC_DEF("addEventListener", 2, idb_add_listener),
+    JS_CFUNC_DEF("removeEventListener", 2,
+                 idb_remove_listener),
+    JS_CGETSET_DEF("name", idb_db_name_get, 0),
+    JS_CGETSET_DEF("version", idb_db_version_get, 0),
+    JS_CGETSET_DEF("objectStoreNames", idb_db_stores_get, 0),
+};
+/* ----- request properties ----- */
+static JSValue idb_req_result_get(JSContext *ctx,
+                                  JSValueConst this_val)
+{
+    struct idb_reqobj *rq = idb_req_of(this_val);
+    if (!rq)
+        return JS_UNDEFINED;
+    if (!rq->ready && rq->op != IDB_OP_OPEN)
+        return idb_throw(ctx, "InvalidStateError",
+                         "request not finished");
+    if (!rq->ready &&
+        JS_VALUE_GET_TAG(rq->result) == JS_TAG_UNDEFINED)
+        return idb_throw(ctx, "InvalidStateError",
+                         "request not finished");
+    return JS_DupValue(ctx, rq->result);
+}
+static JSValue idb_req_error_get(JSContext *ctx,
+                                 JSValueConst this_val)
+{
+    struct idb_reqobj *rq = idb_req_of(this_val);
+    if (!rq)
+        return JS_NULL;
+    if (!rq->ready)
+        return idb_throw(ctx, "InvalidStateError",
+                         "request not finished");
+    return JS_DupValue(ctx, rq->error);
+}
+static JSValue idb_req_ready_get(JSContext *ctx,
+                                 JSValueConst this_val)
+{
+    struct idb_reqobj *rq = idb_req_of(this_val);
+    return JS_NewString(ctx,
+                        rq && rq->ready ? "done"
+                                        : "pending");
+}
+static JSValue idb_req_source_get(JSContext *ctx,
+                                  JSValueConst this_val)
+{
+    struct idb_reqobj *rq = idb_req_of(this_val);
+    return rq ? JS_DupValue(ctx, rq->source) : JS_NULL;
+}
+static JSValue idb_req_tx_get(JSContext *ctx,
+                              JSValueConst this_val)
+{
+    struct idb_reqobj *rq = idb_req_of(this_val);
+    if (!rq ||
+        JS_VALUE_GET_TAG(rq->tx) != JS_TAG_OBJECT)
+        return JS_NULL;
+    return JS_DupValue(ctx, rq->tx);
+}
+static const JSCFunctionListEntry idb_req_proto_funcs[] = {
+    JS_CFUNC_DEF("addEventListener", 2, idb_add_listener),
+    JS_CFUNC_DEF("removeEventListener", 2,
+                 idb_remove_listener),
+    JS_CGETSET_DEF("result", idb_req_result_get, 0),
+    JS_CGETSET_DEF("error", idb_req_error_get, 0),
+    JS_CGETSET_DEF("readyState", idb_req_ready_get, 0),
+    JS_CGETSET_DEF("source", idb_req_source_get, 0),
+    JS_CGETSET_DEF("transaction", idb_req_tx_get, 0),
+};
+/* ----- key range ----- */
+static JSValue idb_new_range(JSContext *ctx, int has_lo,
+                             JSValueConst lo, int lo_open,
+                             int has_hi, JSValueConst hi,
+                             int hi_open)
+{
+    struct idb_rangeobj *r =
+        (struct idb_rangeobj *)calloc(1, sizeof *r);
+    struct idb_w w = {0, 0, 0, 0};
+    if (!r)
+        return JS_ThrowOutOfMemory(ctx);
+    r->h.kind = IDB_K_RANGE;
+    r->has_lo = has_lo;
+    r->lo_open = lo_open;
+    r->has_hi = has_hi;
+    r->hi_open = hi_open;
+    if (has_lo) {
+        idb_key_encode(ctx, lo, &w);
+        r->lo = w.buf;
+        r->lolen = w.len;
+        memset(&w, 0, sizeof w);
+    }
+    if (has_hi) {
+        idb_key_encode(ctx, hi, &w);
+        r->hi = w.buf;
+        r->hilen = w.len;
+    }
+    return idb_wrap(ctx, g_idb_range_class_id, r);
+}
+static JSValue idb_range_only(JSContext *ctx,
+                              JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    if (argc < 1 || !idb_key_valid(ctx, argv[0], 0))
+        return idb_throw(ctx, "DataError", "invalid key");
+    return idb_new_range(ctx, 1, argv[0], 0, 1, argv[0], 0);
+}
+static JSValue idb_range_bound(JSContext *ctx,
+                               JSValueConst this_val, int argc,
+                               JSValueConst *argv)
+{
+    int lo_open, hi_open, c;
+    (void)this_val;
+    if (argc < 2 || !idb_key_valid(ctx, argv[0], 0) ||
+        !idb_key_valid(ctx, argv[1], 0))
+        return idb_throw(ctx, "DataError", "invalid key");
+    lo_open = argc >= 3 && JS_ToBool(ctx, argv[2]) == 1;
+    hi_open = argc >= 4 && JS_ToBool(ctx, argv[3]) == 1;
+    c = idb_key_cmp_js(ctx, argv[0], argv[1]);
+    if (c > 0 || (c == 0 && (lo_open || hi_open)))
+        return idb_throw(ctx, "DataError",
+                         "invalid key range");
+    return idb_new_range(ctx, 1, argv[0], lo_open, 1, argv[1],
+                         hi_open);
+}
+static JSValue idb_range_lower(JSContext *ctx,
+                               JSValueConst this_val,
+                               int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    if (argc < 1 || !idb_key_valid(ctx, argv[0], 0))
+        return idb_throw(ctx, "DataError", "invalid key");
+    return idb_new_range(
+        ctx, 1, argv[0],
+        argc >= 2 && JS_ToBool(ctx, argv[1]) == 1, 0,
+        JS_UNDEFINED, 0);
+}
+static JSValue idb_range_upper(JSContext *ctx,
+                               JSValueConst this_val,
+                               int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    if (argc < 1 || !idb_key_valid(ctx, argv[0], 0))
+        return idb_throw(ctx, "DataError", "invalid key");
+    return idb_new_range(
+        ctx, 0, JS_UNDEFINED, 0, 1, argv[0],
+        argc >= 2 && JS_ToBool(ctx, argv[1]) == 1);
+}
+static JSValue idb_range_lower_get(JSContext *ctx,
+                                   JSValueConst this_val)
+{
+    struct idb_rangeobj *r = idb_range_of(this_val);
+    struct idb_r rd;
+    if (!r || !r->has_lo)
+        return JS_UNDEFINED;
+    rd.buf = r->lo;
+    rd.len = r->lolen;
+    rd.pos = 0;
+    rd.err = 0;
+    return idb_key_decode(ctx, &rd);
+}
+static JSValue idb_range_upper_get(JSContext *ctx,
+                                   JSValueConst this_val)
+{
+    struct idb_rangeobj *r = idb_range_of(this_val);
+    struct idb_r rd;
+    if (!r || !r->has_hi)
+        return JS_UNDEFINED;
+    rd.buf = r->hi;
+    rd.len = r->hilen;
+    rd.pos = 0;
+    rd.err = 0;
+    return idb_key_decode(ctx, &rd);
+}
+static JSValue idb_range_lo_open_get(JSContext *ctx,
+                                     JSValueConst this_val)
+{
+    struct idb_rangeobj *r = idb_range_of(this_val);
+    return JS_NewBool(ctx, r ? r->lo_open : 0);
+}
+static JSValue idb_range_hi_open_get(JSContext *ctx,
+                                     JSValueConst this_val)
+{
+    struct idb_rangeobj *r = idb_range_of(this_val);
+    return JS_NewBool(ctx, r ? r->hi_open : 0);
+}
+static JSValue idb_range_includes(JSContext *ctx,
+                                  JSValueConst this_val,
+                                  int argc,
+                                  JSValueConst *argv)
+{
+    struct idb_rangeobj *r = idb_range_of(this_val);
+    struct idb_reqobj rq;
+    if (!r)
+        return JS_ThrowTypeError(ctx, "not a key range");
+    if (argc < 1 || !idb_key_valid(ctx, argv[0], 0))
+        return idb_throw(ctx, "DataError", "invalid key");
+    memset(&rq, 0, sizeof rq);
+    rq.has_lo = r->has_lo;
+    rq.lo_open = r->lo_open;
+    rq.lo = r->lo;
+    rq.lolen = r->lolen;
+    rq.has_hi = r->has_hi;
+    rq.hi_open = r->hi_open;
+    rq.hi = r->hi;
+    rq.hilen = r->hilen;
+    return JS_NewBool(ctx,
+                      idb_range_match(ctx, &rq, argv[0]));
+}
+static const JSCFunctionListEntry idb_range_proto_funcs[] = {
+    JS_CFUNC_DEF("includes", 1, idb_range_includes),
+    JS_CGETSET_DEF("lower", idb_range_lower_get, 0),
+    JS_CGETSET_DEF("upper", idb_range_upper_get, 0),
+    JS_CGETSET_DEF("lowerOpen", idb_range_lo_open_get, 0),
+    JS_CGETSET_DEF("upperOpen", idb_range_hi_open_get, 0),
+};
+/* ----- factory ----- */
+static JSValue idb_factory_open(JSContext *ctx,
+                                JSValueConst this_val,
+                                int argc, JSValueConst *argv)
+{
+    char name[IDB_NAME_MAX + 1];
+    uint32_t version = 0;
+    JSValue req;
+    struct idb_reqobj *rq;
+    (void)this_val;
+    if (argc < 1 ||
+        idb_name_arg(ctx, argv[0], name,
+                     (int)sizeof name) < 0)
+        return JS_EXCEPTION;
+    if (argc >= 2 &&
+        JS_VALUE_GET_TAG(argv[1]) != JS_TAG_UNDEFINED) {
+        double d;
+        if (JS_ToFloat64(ctx, &d, argv[1]) < 0)
+            return JS_EXCEPTION;
+        d = (double)(int64_t)d;
+        if (!(d >= 1) || d > 2147483647.0)
+            return JS_ThrowTypeError(ctx,
+                                     "invalid version");
+        version = (uint32_t)d;
+    }
+    req = idb_new_request(ctx, JS_UNDEFINED, JS_NULL,
+                          IDB_OP_OPEN, name, 0, 0, 1);
+    if (JS_IsException(req))
+        return req;
+    rq = idb_req_of(req);
+    rq->open_version = version;
+    return req;
+}
+static JSValue idb_factory_delete(JSContext *ctx,
+                                  JSValueConst this_val,
+                                  int argc,
+                                  JSValueConst *argv)
+{
+    char name[IDB_NAME_MAX + 1];
+    (void)this_val;
+    if (argc < 1 ||
+        idb_name_arg(ctx, argv[0], name,
+                     (int)sizeof name) < 0)
+        return JS_EXCEPTION;
+    return idb_new_request(ctx, JS_UNDEFINED, JS_NULL,
+                           IDB_OP_DELETE_DB, name, 0, 0, 1);
+}
+static JSValue idb_factory_cmp(JSContext *ctx,
+                               JSValueConst this_val,
+                               int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    if (argc < 2 || !idb_key_valid(ctx, argv[0], 0) ||
+        !idb_key_valid(ctx, argv[1], 0))
+        return idb_throw(ctx, "DataError", "invalid key");
+    return JS_NewInt32(ctx,
+                       idb_key_cmp_js(ctx, argv[0], argv[1]));
+}
+static const JSCFunctionListEntry idb_factory_proto_funcs[] = {
+    JS_CFUNC_DEF("open", 1, idb_factory_open),
+    JS_CFUNC_DEF("deleteDatabase", 1, idb_factory_delete),
+    JS_CFUNC_DEF("cmp", 2, idb_factory_cmp),
+    JS_CFUNC_DEF("addEventListener", 2, idb_add_listener),
+    JS_CFUNC_DEF("removeEventListener", 2,
+                 idb_remove_listener),
+};
+static void idb_install_one_class(
+    JSContext *ctx, JSClassID *id, const char *name,
+    JSClassFinalizer *fin,
+    const JSCFunctionListEntry *funcs, int nfuncs,
+    const char *global_name)
+{
+    JSClassDef def;
+    JSValue proto, ctor, glob;
+    JS_NewClassID(id);
+    memset(&def, 0, sizeof def);
+    def.class_name = name;
+    def.finalizer = fin;
+    JS_NewClass(g_rt, *id, &def);
+    proto = JS_NewObject(ctx);
+    if (funcs)
+        JS_SetPropertyFunctionList(ctx, proto, funcs,
+                                   nfuncs);
+    JS_SetClassProto(ctx, *id, proto);
+    if (global_name) {
+        ctor = JS_NewCFunction2(ctx, idb_illegal_ctor, name,
+                                0, JS_CFUNC_constructor, 0);
+        JS_SetPropertyStr(ctx, ctor, "prototype",
+                          JS_DupValue(ctx, proto));
+        glob = JS_GetGlobalObject(ctx);
+        JS_SetPropertyStr(ctx, glob, global_name, ctor);
+        JS_FreeValue(ctx, glob);
+    }
+}
+#define IDB_NFUNCS(a) \
+    ((int)(sizeof(a) / sizeof((a)[0])))
+static void js_idb_install_class(JSContext *ctx)
+{
+    JSValue glob, factory;
+    struct idb_hdr *fh;
+    idb_install_one_class(ctx, &g_idb_factory_class_id,
+                          "IDBFactory",
+                          idb_factory_finalizer,
+                          idb_factory_proto_funcs,
+                          IDB_NFUNCS(
+                              idb_factory_proto_funcs),
+                          "IDBFactory");
+    idb_install_one_class(ctx, &g_idb_db_class_id,
+                          "IDBDatabase", idb_db_finalizer,
+                          idb_db_proto_funcs,
+                          IDB_NFUNCS(idb_db_proto_funcs),
+                          "IDBDatabase");
+    idb_install_one_class(ctx, &g_idb_tx_class_id,
+                          "IDBTransaction",
+                          idb_tx_finalizer,
+                          idb_tx_proto_funcs,
+                          IDB_NFUNCS(idb_tx_proto_funcs),
+                          "IDBTransaction");
+    idb_install_one_class(ctx, &g_idb_store_class_id,
+                          "IDBObjectStore",
+                          idb_store_finalizer,
+                          idb_store_proto_funcs,
+                          IDB_NFUNCS(idb_store_proto_funcs),
+                          "IDBObjectStore");
+    idb_install_one_class(ctx, &g_idb_index_class_id,
+                          "IDBIndex", idb_index_finalizer,
+                          idb_index_proto_funcs,
+                          IDB_NFUNCS(idb_index_proto_funcs),
+                          "IDBIndex");
+    idb_install_one_class(ctx, &g_idb_req_class_id,
+                          "IDBRequest", idb_req_finalizer,
+                          idb_req_proto_funcs,
+                          IDB_NFUNCS(idb_req_proto_funcs),
+                          "IDBRequest");
+    idb_install_one_class(ctx, &g_idb_openreq_class_id,
+                          "IDBOpenDBRequest",
+                          idb_req_finalizer,
+                          idb_req_proto_funcs,
+                          IDB_NFUNCS(idb_req_proto_funcs),
+                          "IDBOpenDBRequest");
+    idb_install_one_class(ctx, &g_idb_range_class_id,
+                          "IDBKeyRange",
+                          idb_range_finalizer,
+                          idb_range_proto_funcs,
+                          IDB_NFUNCS(idb_range_proto_funcs),
+                          "IDBKeyRange");
+    /* IDBKeyRange statics live on the constructor */
+    glob = JS_GetGlobalObject(ctx);
+    {
+        JSValue ctor = JS_GetPropertyStr(ctx, glob,
+                                         "IDBKeyRange");
+        JS_SetPropertyStr(
+            ctx, ctor, "only",
+            JS_NewCFunction(ctx, idb_range_only, "only", 1));
+        JS_SetPropertyStr(
+            ctx, ctor, "bound",
+            JS_NewCFunction(ctx, idb_range_bound, "bound",
+                            2));
+        JS_SetPropertyStr(
+            ctx, ctor, "lowerBound",
+            JS_NewCFunction(ctx, idb_range_lower,
+                            "lowerBound", 1));
+        JS_SetPropertyStr(
+            ctx, ctor, "upperBound",
+            JS_NewCFunction(ctx, idb_range_upper,
+                            "upperBound", 1));
+        JS_FreeValue(ctx, ctor);
+    }
+    fh = (struct idb_hdr *)calloc(1, sizeof *fh);
+    fh->kind = IDB_K_FACTORY;
+    factory = idb_wrap(ctx, g_idb_factory_class_id, fh);
+    JS_SetPropertyStr(ctx, glob, "indexedDB", factory);
+    JS_FreeValue(ctx, glob);
+}
+
 /* ---------- location / document ---------- */
 static JSValue js_loc_get(JSContext *ctx, JSValueConst this_val)
 {
@@ -10204,6 +13870,7 @@ void js_begin_page(const char *url, const char *title)
     js_install_globals(g_ctx);
     js_ws_install_class(g_ctx);
     js_storage_install_class(g_ctx);
+    js_idb_install_class(g_ctx);
     snprintf(mbuf, sizeof(mbuf), "begin url=%s", g_js_url);
     js_host_marker(mbuf);
 }

@@ -24881,6 +24881,253 @@ def main_storage():
     return rc
 
 
+def main_idb():
+    """IDB-S1: IndexedDB subset.
+
+    Two boots on one fresh 64 MiB disk; the test site
+    runs on two ports so 127.0.0.1:8130 and
+    127.0.0.1:8131 are two origins serving the same
+    /idb.html fixture (phase via ?p=):
+    - boot 1 p=1 (8130): the API battery - typeof/
+      instanceof/illegal ctor/cmp ordering, open v1
+      upgrade creating keyPath+index (unique and not),
+      autoIncrement and out-of-line stores, put keys,
+      get/getAll(range)/getAllKeys/count, index
+      get/getAll/count/getKey, ConstraintError with
+      preventDefault keeping the transaction alive,
+      unique-index violation, autoIncrement keys,
+      out-of-line put/delete/clear, structured-clone
+      roundtrip (Date/Array/Uint8Array/ArrayBuffer/
+      Blob/nested/undefined), synchronous
+      DataCloneError/DataError/ReadOnlyError, abort
+      rollback of an executed write, addEventListener
+      delivery + TransactionInactiveError after
+      complete, host quota (third 3000-char value fails
+      asynchronously with QuotaExceededError, prior
+      records kept), delete + final count, reopen
+      without upgrade, closed-connection error.
+      Serial must show the idb KV write-through and
+      exactly one quota marker (db=big).
+    - p=x (8131): same database name is a fresh
+      database under the second origin (upgrade fires,
+      empty), writes id 7.
+    - p=3 (8130): first origin intact, id 7 invisible.
+    - boot 2 (same disk): UI LOAD idb dbs=2 recs=6;
+      p=2 upgrades lib to v2 adding a store with old
+      data intact, VersionError on a lower open,
+      reopen at v2 without upgrade; p=y (8131) the
+      second origin's record persisted.
+    Evidence: logs/parallel-idb{,-boot2}-serial.log,
+    results/parallel-idb-{page,boot2}.png.
+    """
+    tag = "parallel-idb"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    sitelog2 = os.path.join(ROOT, "logs", f"{tag}-site2.log")
+    for p in (proxylog, sitelog, sitelog2):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "idb-disk.img")
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+    cur_log = [log1]
+
+    def log_from(off, path):
+        try:
+            with open(path, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off, cur_log[0]):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(cur_log[0])
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(cur_log[0], off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != "IDB Page":
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def phase(typed, ph, want_ok):
+        off = nav(typed)
+        if not wait_marker(off, f"UI JS log IDB{ph} DONE"):
+            raise RuntimeError(f"phase {ph}: DONE missing")
+        chunk = log_from(off, cur_log[0])
+        fails = [ln for ln in chunk.splitlines()
+                 if ln.startswith(f"UI JS log IDB{ph} ")
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"phase {ph} failures: "
+                               f"{fails}")
+        oks = sum(1 for ln in chunk.splitlines()
+                  if ln.startswith(f"UI JS log IDB{ph} ")
+                  and ln.endswith("=ok"))
+        if oks != want_ok:
+            raise RuntimeError(f"phase {ph}: {oks} ok "
+                               f"lines, want {want_ok}")
+        steps.append(f"phase {ph}: {oks} checks ok")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site2 = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog2, "8131"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site, site2]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site"),
+                           (8131, "test site 2")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + sites :8130/:8131 up")
+
+        # ---------- boot 1 ----------
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI STORE fmt", 60, log1):
+            raise RuntimeError("boot1: store did not format")
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("boot1: never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+        phase("127.0.0.1:8130/idb.html?p=1", "1", 28)
+        if log_count("UI SAVE key=idb", log1) < 1:
+            raise RuntimeError("no idb write-through")
+        steps.append("idb KV write-through on serial")
+        if log_count("UI IDB quota origin="
+                     "http://127.0.0.1:8130 db=big",
+                     log1) != 1:
+            raise RuntimeError("quota markers != 1")
+        steps.append("one quota marker with origin+db")
+        shot("parallel-idb-page")
+
+        phase("127.0.0.1:8131/idb.html?p=x", "x", 2)
+        phase("127.0.0.1:8130/idb.html?p=3", "3", 1)
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- boot 2: persistence ----------
+        cur_log[0] = log2
+        qemu, qmp = start_qemu(log2, net=True, disk=disk)
+        if not wait_serial("UI LOAD idb dbs=2 recs=6",
+                           60, log2):
+            raise RuntimeError("boot2: idb reload "
+                               "marker missing/wrong")
+        steps.append("boot2: UI LOAD idb dbs=2 recs=6")
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("boot2: never READY")
+        open_home_app(qmp, log2, "browser")
+        time.sleep(0.6)
+        phase("127.0.0.1:8130/idb.html?p=2", "2", 4)
+        phase("127.0.0.1:8131/idb.html?p=y", "y", 1)
+        shot("parallel-idb-boot2")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    print("UI DRIVE IDB " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 def main_canvas():
     """CANVAS-S1: Canvas 2D basics.
 
@@ -31400,6 +31647,8 @@ if __name__ == "__main__":
         sys.exit(main_media())
     if len(sys.argv) > 1 and sys.argv[1] == "storage":
         sys.exit(main_storage())
+    if len(sys.argv) > 1 and sys.argv[1] == "idb":
+        sys.exit(main_idb())
     if len(sys.argv) > 1 and sys.argv[1] == "js":
         sys.exit(main_js())
     if len(sys.argv) > 1 and sys.argv[1] == "jsdom":

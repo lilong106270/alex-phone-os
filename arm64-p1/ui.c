@@ -61161,6 +61161,717 @@ void js_host_store_clear(int kind)
     if (dropped && kind == 0)
         ws_save_local();
 }
+/* --- IDB-S1: IndexedDB subset, host engine. All state
+   lives here (every origin); jsrun.c owns the API objects,
+   key encoding/ordering and value serialization, and hands
+   the host opaque key/value blobs (equality is memcmp).
+   The origin is computed here from the page URL exactly as
+   STORAGE-S1 does (ws_origin), never passed in, so a page
+   can only ever reach its own origin's databases.
+   Persistence: the whole IDB state serializes into the one
+   KV key "idb" (the 24th and last KV slot; KV_MAXKEYS is
+   24) and is written through on every mutation. Quota
+   (checked before any change; a rejected write changes
+   nothing and prints a marker): the serialized state of
+   ALL origins must stay within KV_MAX_PAYLOAD-16 bytes,
+   at most 8 databases total, 6 object stores per database,
+   4 indexes per store, 48 records per store; jsrun caps a
+   single value blob at 4096 bytes. Payload format v1:
+   u8 ver=1, u8 ndb; per db: str origin, str name,
+   u32 version, u8 nstore; per store: str name,
+   i16 keypath len (-1 = none) + bytes, u8 autoIncrement,
+   u64 keygen, u8 nindex; per index: str name, str
+   keypath, u8 flags (1 unique, 2 multiEntry); u16 nrec;
+   per record: u16 klen + key blob, u16 vlen + value blob.
+   (str = u16 length + bytes.) A malformed payload at boot
+   drops the whole table rather than half-loading it. --- */
+#define IDB_MAX_DB 8
+#define IDB_MAX_STORE 6
+#define IDB_MAX_IDX 4
+#define IDB_MAX_REC 48
+#define IDB_POOL_CAP 49152
+#define IDB_SER_MAX (KV_MAX_PAYLOAD - 16)
+struct idb_rec {
+    int koff, klen, voff, vlen;
+};
+struct idb_idx {
+    int noff, nlen, koff, klen; /* name, keypath */
+    u8 unique, multi;
+};
+struct idb_store {
+    int noff, nlen;
+    int kpoff, kplen; /* kplen -1: no keyPath */
+    u8 autoinc;
+    u64 keygen;
+    struct idb_idx idx[IDB_MAX_IDX];
+    int nidx;
+    struct idb_rec rec[IDB_MAX_REC];
+    int nrec;
+};
+struct idb_db {
+    int ooff, olen, noff, nlen;
+    u32 version;
+    struct idb_store store[IDB_MAX_STORE];
+    int nstore;
+};
+static struct idb_db g_idb[IDB_MAX_DB];
+static int g_idb_ndb;
+static u8 g_idb_pool[2][IDB_POOL_CAP];
+static int g_idb_pool_cur, g_idb_pool_used;
+
+static int idb_pool_gc(void)
+{
+    u8 *dst = g_idb_pool[g_idb_pool_cur ^ 1];
+    int n = 0, i, j, k;
+    for (i = 0; i < g_idb_ndb; i++) {
+        struct idb_db *d = &g_idb[i];
+        struct { int *off, len; } spans[1 +
+            IDB_MAX_STORE * (2 + IDB_MAX_IDX * 2 +
+                             IDB_MAX_REC * 2) + 1];
+        int ns = 0;
+        spans[ns].off = &d->ooff; spans[ns++].len = d->olen;
+        spans[ns].off = &d->noff; spans[ns++].len = d->nlen;
+        for (j = 0; j < d->nstore; j++) {
+            struct idb_store *s = &d->store[j];
+            spans[ns].off = &s->noff; spans[ns++].len = s->nlen;
+            if (s->kplen > 0) {
+                spans[ns].off = &s->kpoff;
+                spans[ns++].len = s->kplen;
+            }
+            for (k = 0; k < s->nidx; k++) {
+                spans[ns].off = &s->idx[k].noff;
+                spans[ns++].len = s->idx[k].nlen;
+                spans[ns].off = &s->idx[k].koff;
+                spans[ns++].len = s->idx[k].klen;
+            }
+            for (k = 0; k < s->nrec; k++) {
+                spans[ns].off = &s->rec[k].koff;
+                spans[ns++].len = s->rec[k].klen;
+                spans[ns].off = &s->rec[k].voff;
+                spans[ns++].len = s->rec[k].vlen;
+            }
+        }
+        for (j = 0; j < ns; j++) {
+            int off = *spans[j].off, len = spans[j].len, t;
+            if (len <= 0) {
+                *spans[j].off = n;
+                continue;
+            }
+            if (n + len > IDB_POOL_CAP)
+                return -1;
+            for (t = 0; t < len; t++)
+                dst[n + t] =
+                    g_idb_pool[g_idb_pool_cur][off + t];
+            *spans[j].off = n;
+            n += len;
+        }
+    }
+    g_idb_pool_cur ^= 1;
+    g_idb_pool_used = n;
+    return 0;
+}
+static int idb_pool_put(const u8 *p, int len)
+{
+    int off, i;
+    if (len < 0 || len > IDB_POOL_CAP)
+        return -1;
+    if (g_idb_pool_used + len > IDB_POOL_CAP) {
+        if (idb_pool_gc() != 0)
+            return -1;
+        if (g_idb_pool_used + len > IDB_POOL_CAP)
+            return -1;
+    }
+    off = g_idb_pool_used;
+    for (i = 0; i < len; i++)
+        g_idb_pool[g_idb_pool_cur][off + i] = p[i];
+    g_idb_pool_used += len;
+    return off;
+}
+static int idb_ser_size(void)
+{
+    int n = 2, i, j, k;
+    for (i = 0; i < g_idb_ndb; i++) {
+        struct idb_db *d = &g_idb[i];
+        n += 2 + d->olen + 2 + d->nlen + 4 + 1;
+        for (j = 0; j < d->nstore; j++) {
+            struct idb_store *s = &d->store[j];
+            n += 2 + s->nlen + 2 +
+                 (s->kplen > 0 ? s->kplen : 0) + 1 + 8 + 1;
+            for (k = 0; k < s->nidx; k++)
+                n += 2 + s->idx[k].nlen + 2 +
+                     s->idx[k].klen + 1;
+            n += 2;
+            for (k = 0; k < s->nrec; k++)
+                n += 2 + s->rec[k].klen + 2 + s->rec[k].vlen;
+        }
+    }
+    return n;
+}
+static void idb_ser_u32(struct ser *s, u32 v)
+{
+    ser_u8(s, (int)(v & 0xff));
+    ser_u8(s, (int)((v >> 8) & 0xff));
+    ser_u8(s, (int)((v >> 16) & 0xff));
+    ser_u8(s, (int)((v >> 24) & 0xff));
+}
+static void idb_ser_blob(struct ser *s, int off, int len)
+{
+    ser_u16(s, len);
+    ser_bytes(s, &g_idb_pool[g_idb_pool_cur][off], len);
+}
+static void idb_save(void)
+{
+    struct ser s = {kv_ser, 0};
+    int i, j, k;
+    if (!g_store_ok)
+        return;
+    ser_u8(&s, 1);
+    ser_u8(&s, g_idb_ndb);
+    for (i = 0; i < g_idb_ndb; i++) {
+        struct idb_db *d = &g_idb[i];
+        idb_ser_blob(&s, d->ooff, d->olen);
+        idb_ser_blob(&s, d->noff, d->nlen);
+        idb_ser_u32(&s, d->version);
+        ser_u8(&s, d->nstore);
+        for (j = 0; j < d->nstore; j++) {
+            struct idb_store *st = &d->store[j];
+            idb_ser_blob(&s, st->noff, st->nlen);
+            ser_u16(&s, st->kplen < 0 ? 0xffff : st->kplen);
+            if (st->kplen > 0)
+                ser_bytes(&s,
+                    &g_idb_pool[g_idb_pool_cur][st->kpoff],
+                    st->kplen);
+            ser_u8(&s, st->autoinc);
+            ser_u64(&s, st->keygen);
+            ser_u8(&s, st->nidx);
+            for (k = 0; k < st->nidx; k++) {
+                idb_ser_blob(&s, st->idx[k].noff,
+                             st->idx[k].nlen);
+                idb_ser_blob(&s, st->idx[k].koff,
+                             st->idx[k].klen);
+                ser_u8(&s, st->idx[k].unique |
+                           (st->idx[k].multi << 1));
+            }
+            ser_u16(&s, st->nrec);
+            for (k = 0; k < st->nrec; k++) {
+                idb_ser_blob(&s, st->rec[k].koff,
+                             st->rec[k].klen);
+                idb_ser_blob(&s, st->rec[k].voff,
+                             st->rec[k].vlen);
+            }
+        }
+    }
+    kv_put("idb", kv_ser, s.n);
+}
+static u32 idb_rd_u32(struct rdr *r)
+{
+    u32 lo = (u32)rd_u16(r), hi = (u32)rd_u16(r);
+    return lo | (hi << 16);
+}
+static int idb_rd_blob(struct rdr *r, int *off, int *len,
+                       int maxlen)
+{
+    int n = rd_u16(r);
+    if (r->err || n > maxlen || r->i + n > r->n) {
+        r->err = 1;
+        return -1;
+    }
+    *off = idb_pool_put(r->b + r->i, n);
+    if (*off < 0) {
+        r->err = 1;
+        return -1;
+    }
+    *len = n;
+    r->i += n;
+    return 0;
+}
+static void idb_load(const u8 *p, int len)
+{
+    struct rdr r = {p, len, 0, 0};
+    int ver, ndb, i, j, k, recs = 0;
+    g_idb_ndb = 0;
+    g_idb_pool_used = 0;
+    ver = rd_u8(&r);
+    ndb = rd_u8(&r);
+    if (r.err || ver != 1 || ndb > IDB_MAX_DB)
+        goto bad;
+    for (i = 0; i < ndb; i++) {
+        struct idb_db *d = &g_idb[i];
+        int nstore;
+        d->nstore = 0;
+        if (idb_rd_blob(&r, &d->ooff, &d->olen, 255) ||
+            idb_rd_blob(&r, &d->noff, &d->nlen, 255))
+            goto bad;
+        d->version = idb_rd_u32(&r);
+        nstore = rd_u8(&r);
+        if (r.err || nstore > IDB_MAX_STORE)
+            goto bad;
+        for (j = 0; j < nstore; j++) {
+            struct idb_store *st = &d->store[j];
+            int kplen, nidx, nrec;
+            st->nidx = 0;
+            st->nrec = 0;
+            if (idb_rd_blob(&r, &st->noff, &st->nlen, 255))
+                goto bad;
+            kplen = rd_u16(&r);
+            if (kplen == 0xffff) {
+                st->kplen = -1;
+                st->kpoff = 0;
+            } else {
+                if (kplen > 255 || r.i + kplen > r.n)
+                    goto bad;
+                st->kpoff = idb_pool_put(r.b + r.i, kplen);
+                if (st->kpoff < 0)
+                    goto bad;
+                st->kplen = kplen;
+                r.i += kplen;
+            }
+            st->autoinc = (u8)rd_u8(&r);
+            st->keygen = rd_u64(&r);
+            nidx = rd_u8(&r);
+            if (r.err || nidx > IDB_MAX_IDX)
+                goto bad;
+            for (k = 0; k < nidx; k++) {
+                int fl;
+                if (idb_rd_blob(&r, &st->idx[k].noff,
+                                &st->idx[k].nlen, 255) ||
+                    idb_rd_blob(&r, &st->idx[k].koff,
+                                &st->idx[k].klen, 255))
+                    goto bad;
+                fl = rd_u8(&r);
+                st->idx[k].unique = (u8)(fl & 1);
+                st->idx[k].multi = (u8)((fl >> 1) & 1);
+                st->nidx++;
+            }
+            nrec = rd_u16(&r);
+            if (r.err || nrec > IDB_MAX_REC)
+                goto bad;
+            for (k = 0; k < nrec; k++) {
+                if (idb_rd_blob(&r, &st->rec[k].koff,
+                                &st->rec[k].klen, 1024) ||
+                    idb_rd_blob(&r, &st->rec[k].voff,
+                                &st->rec[k].vlen, 4096))
+                    goto bad;
+                st->nrec++;
+                recs++;
+            }
+            d->nstore++;
+        }
+        g_idb_ndb++;
+    }
+    if (r.err || r.i != r.n)
+        goto bad;
+    u_puts("UI LOAD idb dbs=");
+    u_dec((u64)g_idb_ndb);
+    u_puts(" recs=");
+    u_dec((u64)recs);
+    u_putc('\n');
+    return;
+bad:
+    g_idb_ndb = 0;
+    g_idb_pool_used = 0;
+    u_puts("UI LOAD idb bad\n");
+}
+static int idb_blob_eq(int off, int len, const u8 *p, int plen)
+{
+    int i;
+    if (len != plen)
+        return 0;
+    for (i = 0; i < len; i++)
+        if (g_idb_pool[g_idb_pool_cur][off + i] != p[i])
+            return 0;
+    return 1;
+}
+static struct idb_db *idb_find_db(const char *name)
+{
+    char origin[WS_ORIGIN_CAP];
+    int olen, nlen = web_slen(name), i;
+    ws_origin(origin, (int)sizeof origin);
+    olen = web_slen(origin);
+    for (i = 0; i < g_idb_ndb; i++)
+        if (idb_blob_eq(g_idb[i].ooff, g_idb[i].olen,
+                        (const u8 *)origin, olen) &&
+            idb_blob_eq(g_idb[i].noff, g_idb[i].nlen,
+                        (const u8 *)name, nlen))
+            return &g_idb[i];
+    return 0;
+}
+static struct idb_store *idb_find_store(struct idb_db *d,
+                                        const char *name)
+{
+    int nlen = web_slen(name), j;
+    if (!d)
+        return 0;
+    for (j = 0; j < d->nstore; j++)
+        if (idb_blob_eq(d->store[j].noff, d->store[j].nlen,
+                        (const u8 *)name, nlen))
+            return &d->store[j];
+    return 0;
+}
+static void idb_quota_marker(const char *dbname)
+{
+    char origin[WS_ORIGIN_CAP];
+    ws_origin(origin, (int)sizeof origin);
+    u_puts("UI IDB quota origin=");
+    u_puts(origin);
+    u_puts(" db=");
+    u_puts(dbname);
+    u_putc('\n');
+}
+static int idb_copy_out(int off, int len, char *out, int cap)
+{
+    int i;
+    if (len >= cap)
+        return -1;
+    for (i = 0; i < len; i++)
+        out[i] = (char)g_idb_pool[g_idb_pool_cur][off + i];
+    out[len] = 0;
+    return len;
+}
+/* host API for jsrun.c. Return codes: 0 ok, 1 absent /
+   already-exists (add), 2 quota, 3 exists, 4 no such
+   database/store/index. The origin is implicit. */
+int js_host_idb_info(const char *name, u32 *ver)
+{
+    struct idb_db *d = idb_find_db(name);
+    if (!d)
+        return 1;
+    *ver = d->version;
+    return 0;
+}
+int js_host_idb_create(const char *name, u32 ver)
+{
+    char origin[WS_ORIGIN_CAP];
+    struct idb_db *d;
+    int olen, nlen = web_slen(name);
+    if (idb_find_db(name))
+        return 3;
+    ws_origin(origin, (int)sizeof origin);
+    olen = web_slen(origin);
+    if (g_idb_ndb >= IDB_MAX_DB ||
+        idb_ser_size() + 2 + olen + 2 + nlen + 4 + 1 >
+            IDB_SER_MAX) {
+        idb_quota_marker(name);
+        return 2;
+    }
+    d = &g_idb[g_idb_ndb];
+    d->ooff = idb_pool_put((const u8 *)origin, olen);
+    d->olen = olen;
+    d->noff = idb_pool_put((const u8 *)name, nlen);
+    d->nlen = nlen;
+    d->version = ver;
+    d->nstore = 0;
+    if (d->ooff < 0 || d->noff < 0)
+        return 2;
+    g_idb_ndb++;
+    idb_save();
+    return 0;
+}
+int js_host_idb_set_version(const char *name, u32 ver)
+{
+    struct idb_db *d = idb_find_db(name);
+    if (!d)
+        return 4;
+    d->version = ver;
+    idb_save();
+    return 0;
+}
+int js_host_idb_delete_db(const char *name)
+{
+    struct idb_db *d = idb_find_db(name);
+    int i;
+    if (!d)
+        return 1;
+    i = (int)(d - g_idb);
+    for (; i + 1 < g_idb_ndb; i++)
+        g_idb[i] = g_idb[i + 1];
+    g_idb_ndb--;
+    idb_save();
+    return 0;
+}
+int js_host_idb_store_list(const char *db, int idx,
+                           char *out, int cap)
+{
+    struct idb_db *d = idb_find_db(db);
+    if (!d || idx < 0 || idx >= d->nstore)
+        return -1;
+    return idb_copy_out(d->store[idx].noff,
+                        d->store[idx].nlen, out, cap);
+}
+int js_host_idb_store_info(const char *db, const char *store,
+                           char *kp_out, int kp_cap,
+                           int *kp_len, int *autoinc)
+{
+    struct idb_store *st =
+        idb_find_store(idb_find_db(db), store);
+    if (!st)
+        return 4;
+    *kp_len = st->kplen;
+    *autoinc = st->autoinc;
+    if (st->kplen > 0 &&
+        idb_copy_out(st->kpoff, st->kplen, kp_out,
+                     kp_cap) < 0)
+        return 4;
+    if (st->kplen <= 0 && kp_cap > 0)
+        kp_out[0] = 0;
+    return 0;
+}
+int js_host_idb_store_add(const char *db, const char *store,
+                          const char *kp, int autoinc)
+{
+    struct idb_db *d = idb_find_db(db);
+    struct idb_store *st;
+    int nlen = web_slen(store);
+    int kplen = kp ? web_slen(kp) : -1;
+    if (!d)
+        return 4;
+    if (idb_find_store(d, store))
+        return 3;
+    if (d->nstore >= IDB_MAX_STORE ||
+        idb_ser_size() + 2 + nlen + 2 +
+            (kplen > 0 ? kplen : 0) + 1 + 8 + 1 + 2 >
+            IDB_SER_MAX) {
+        idb_quota_marker(db);
+        return 2;
+    }
+    st = &d->store[d->nstore];
+    st->noff = idb_pool_put((const u8 *)store, nlen);
+    st->nlen = nlen;
+    st->kplen = kplen;
+    st->kpoff = kplen > 0
+        ? idb_pool_put((const u8 *)kp, kplen) : 0;
+    st->autoinc = (u8)(autoinc ? 1 : 0);
+    st->keygen = 1;
+    st->nidx = 0;
+    st->nrec = 0;
+    if (st->noff < 0 || (kplen > 0 && st->kpoff < 0))
+        return 2;
+    d->nstore++;
+    idb_save();
+    return 0;
+}
+int js_host_idb_store_del(const char *db, const char *store)
+{
+    struct idb_db *d = idb_find_db(db);
+    struct idb_store *st = idb_find_store(d, store);
+    int j;
+    if (!st)
+        return 4;
+    j = (int)(st - d->store);
+    for (; j + 1 < d->nstore; j++)
+        d->store[j] = d->store[j + 1];
+    d->nstore--;
+    idb_save();
+    return 0;
+}
+int js_host_idb_index_list(const char *db, const char *store,
+                           int idx, char *out, int cap,
+                           char *kp_out, int kp_cap,
+                           int *unique, int *multi)
+{
+    struct idb_store *st =
+        idb_find_store(idb_find_db(db), store);
+    if (!st || idx < 0 || idx >= st->nidx)
+        return -1;
+    *unique = st->idx[idx].unique;
+    *multi = st->idx[idx].multi;
+    if (idb_copy_out(st->idx[idx].koff, st->idx[idx].klen,
+                     kp_out, kp_cap) < 0)
+        return -1;
+    return idb_copy_out(st->idx[idx].noff,
+                        st->idx[idx].nlen, out, cap);
+}
+int js_host_idb_index_add(const char *db, const char *store,
+                          const char *name, const char *kp,
+                          int unique, int multi)
+{
+    struct idb_store *st =
+        idb_find_store(idb_find_db(db), store);
+    struct idb_idx *ix;
+    int nlen = web_slen(name), kplen = web_slen(kp), k;
+    if (!st)
+        return 4;
+    for (k = 0; k < st->nidx; k++)
+        if (idb_blob_eq(st->idx[k].noff, st->idx[k].nlen,
+                        (const u8 *)name, nlen))
+            return 3;
+    if (st->nidx >= IDB_MAX_IDX ||
+        idb_ser_size() + 2 + nlen + 2 + kplen + 1 >
+            IDB_SER_MAX) {
+        idb_quota_marker(db);
+        return 2;
+    }
+    ix = &st->idx[st->nidx];
+    ix->noff = idb_pool_put((const u8 *)name, nlen);
+    ix->nlen = nlen;
+    ix->koff = idb_pool_put((const u8 *)kp, kplen);
+    ix->klen = kplen;
+    ix->unique = (u8)(unique ? 1 : 0);
+    ix->multi = (u8)(multi ? 1 : 0);
+    if (ix->noff < 0 || ix->koff < 0)
+        return 2;
+    st->nidx++;
+    idb_save();
+    return 0;
+}
+int js_host_idb_index_del(const char *db, const char *store,
+                          const char *name)
+{
+    struct idb_store *st =
+        idb_find_store(idb_find_db(db), store);
+    int nlen = web_slen(name), k;
+    if (!st)
+        return 4;
+    for (k = 0; k < st->nidx; k++)
+        if (idb_blob_eq(st->idx[k].noff, st->idx[k].nlen,
+                        (const u8 *)name, nlen))
+            break;
+    if (k >= st->nidx)
+        return 4;
+    for (; k + 1 < st->nidx; k++)
+        st->idx[k] = st->idx[k + 1];
+    st->nidx--;
+    idb_save();
+    return 0;
+}
+static int idb_rec_find(struct idb_store *st, const u8 *k,
+                        int klen)
+{
+    int i;
+    for (i = 0; i < st->nrec; i++)
+        if (idb_blob_eq(st->rec[i].koff, st->rec[i].klen,
+                        k, klen))
+            return i;
+    return -1;
+}
+int js_host_idb_put(const char *db, const char *store,
+                    const u8 *k, int klen, const u8 *v,
+                    int vlen, int add_only)
+{
+    struct idb_store *st =
+        idb_find_store(idb_find_db(db), store);
+    int i, delta;
+    if (!st)
+        return 4;
+    i = idb_rec_find(st, k, klen);
+    if (i >= 0 && add_only)
+        return 1;
+    delta = (i >= 0) ? (vlen - st->rec[i].vlen)
+                     : (2 + klen + 2 + vlen);
+    if ((i < 0 && st->nrec >= IDB_MAX_REC) ||
+        idb_ser_size() + delta > IDB_SER_MAX) {
+        idb_quota_marker(db);
+        return 2;
+    }
+    if (i < 0) {
+        i = st->nrec;
+        st->rec[i].koff = idb_pool_put(k, klen);
+        st->rec[i].klen = klen;
+        if (st->rec[i].koff < 0)
+            return 2;
+        st->nrec++;
+    }
+    st->rec[i].voff = idb_pool_put(v, vlen);
+    st->rec[i].vlen = vlen;
+    if (st->rec[i].voff < 0)
+        return 2;
+    idb_save();
+    return 0;
+}
+int js_host_idb_get(const char *db, const char *store,
+                    const u8 *k, int klen, u8 *out, int cap)
+{
+    struct idb_store *st =
+        idb_find_store(idb_find_db(db), store);
+    int i, j;
+    if (!st)
+        return -2;
+    i = idb_rec_find(st, k, klen);
+    if (i < 0)
+        return -1;
+    if (st->rec[i].vlen > cap)
+        return -2;
+    for (j = 0; j < st->rec[i].vlen; j++)
+        out[j] = g_idb_pool[g_idb_pool_cur]
+                           [st->rec[i].voff + j];
+    return st->rec[i].vlen;
+}
+int js_host_idb_del(const char *db, const char *store,
+                    const u8 *k, int klen)
+{
+    struct idb_store *st =
+        idb_find_store(idb_find_db(db), store);
+    int i;
+    if (!st)
+        return 4;
+    i = idb_rec_find(st, k, klen);
+    if (i < 0)
+        return 1;
+    for (; i + 1 < st->nrec; i++)
+        st->rec[i] = st->rec[i + 1];
+    st->nrec--;
+    idb_save();
+    return 0;
+}
+int js_host_idb_clear(const char *db, const char *store)
+{
+    struct idb_store *st =
+        idb_find_store(idb_find_db(db), store);
+    if (!st)
+        return 4;
+    st->nrec = 0;
+    idb_save();
+    return 0;
+}
+int js_host_idb_count(const char *db, const char *store)
+{
+    struct idb_store *st =
+        idb_find_store(idb_find_db(db), store);
+    return st ? st->nrec : -1;
+}
+int js_host_idb_rec(const char *db, const char *store,
+                    int idx, u8 *kout, int kcap, int *klen,
+                    u8 *vout, int vcap, int *vlen)
+{
+    struct idb_store *st =
+        idb_find_store(idb_find_db(db), store);
+    int j;
+    if (!st || idx < 0 || idx >= st->nrec)
+        return -1;
+    if (st->rec[idx].klen > kcap || st->rec[idx].vlen > vcap)
+        return -2;
+    for (j = 0; j < st->rec[idx].klen; j++)
+        kout[j] = g_idb_pool[g_idb_pool_cur]
+                            [st->rec[idx].koff + j];
+    for (j = 0; j < st->rec[idx].vlen; j++)
+        vout[j] = g_idb_pool[g_idb_pool_cur]
+                            [st->rec[idx].voff + j];
+    *klen = st->rec[idx].klen;
+    *vlen = st->rec[idx].vlen;
+    return 0;
+}
+u64 js_host_idb_keygen_next(const char *db, const char *store)
+{
+    struct idb_store *st =
+        idb_find_store(idb_find_db(db), store);
+    u64 v;
+    if (!st)
+        return 0;
+    v = st->keygen;
+    st->keygen = v + 1;
+    idb_save();
+    return v;
+}
+void js_host_idb_keygen_observe(const char *db,
+                                const char *store, u64 v)
+{
+    struct idb_store *st =
+        idb_find_store(idb_find_db(db), store);
+    if (st && v >= st->keygen) {
+        st->keygen = v + 1;
+        idb_save();
+    }
+}
 /* --- POWER-S1: the battery model's level + charging flag.
    The payload is the model's state verbatim (u64 micro-
    percent + u8 flag); restoring it needs no conversion. --- */
@@ -62358,6 +63069,12 @@ static void store_load_all(void)
     /* NET-S3: the persisted DNS positive caches
        (expired entries dropped on the way in; the
        clock folding is stated at dns_cache_parse) */
+    /* IDB-S1: the IndexedDB state (all origins in the
+       one "idb" key; a malformed payload drops the
+       table inside idb_load) */
+    p = kv_get("idb", &len);
+    if (p)
+        idb_load(p, len);
     p = kv_get("dnscache", &len);
     if (p) {
         int dn = dns_cache_parse(p, len);
