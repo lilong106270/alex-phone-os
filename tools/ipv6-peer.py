@@ -44,7 +44,9 @@ PEER_LL = ipaddress.IPv6Address("fe80::99").packed
 PEER_G = ipaddress.IPv6Address("2001:db8:1::99").packed
 PREFIX8 = ipaddress.IPv6Address("2001:db8:1::").packed[:8]
 ALLNODES = ipaddress.IPv6Address("ff02::1").packed
-PEER_V4 = {bytes([10, 0, 2, 2]), bytes([10, 0, 2, 3])}
+PEER_V4 = {bytes([10, 0, 2, 2]), bytes([10, 0, 2, 3]),
+           bytes([10, 0, 2, 99])}
+PEER4 = bytes([10, 0, 2, 99])  # NET-S3: the v4 server
 GW4 = bytes([10, 0, 2, 2])
 DNS4 = bytes([10, 0, 2, 3])
 GUEST4 = bytes([10, 0, 2, 15])
@@ -65,6 +67,23 @@ GOOD_KEY = sys.argv[4] if len(sys.argv) > 4 else None
 BAD_CRT = sys.argv[5] if len(sys.argv) > 5 else None
 BAD_KEY = sys.argv[6] if len(sys.argv) > 6 else None
 TLS_PORTS = (8443, 8444, 8445) if GOOD_CRT else ()
+
+# NET-S3: argv[7] == "dual" also answers A for
+# example.com (the race legs need a name with both
+# families AND a certificate; the legacy modes keep
+# the A-NODATA shape byte-identical). Race ports
+# encode the connect behaviour per family:
+#   8141  v6 SYNACK delayed 0.6 s, v4 delayed 3 s
+#   8142  v4 SYNACK delayed 0.6 s, v6 delayed 3 s
+# (the winner is delayed past the guest's 250 ms
+# race stagger so both legs really engage)
+#   8143  both families RST at once
+# The v4 server (10.0.2.99) mirrors the v6 services
+# on 8131/8132/8133 and the TLS ports.
+DUAL = len(sys.argv) > 7 and sys.argv[7] == "dual"
+RACE_PORTS = (8141, 8142, 8143)
+SLOW_SECS = 3.0
+DUAL_NAMES = ("he.example.com", "cache.example.com")
 
 
 def par_png(idx):
@@ -177,6 +196,29 @@ TJS6 = _page(
     "</script>")
 DATA_JSON = b'{"ipv6":"ok"}'
 TJAPI_JSON = b'{"t6":"ok"}'
+HEPAGE = _page("HE Fixture Page",
+               "<h1>HE Fixture Page</h1>")
+CACHEPAGE = _page("Cache Fixture Page",
+                  "<h1>Cache Fixture Page</h1>")
+HEMULTI = _page(
+    "HE Multi",
+    _imgs("http://he.example.com:8142/i/%d.png", 3))
+WS4 = _page(
+    "WS Four",
+    "<script>"
+    "var done = 0;"
+    "function leg(n){"
+    "var w = new WebSocket('ws://example.com:8132/ws');"
+    "w.onopen = function(){ w.send('ws4-' + n); };"
+    "w.onmessage = function(e){"
+    "console.log('ws4 echo ' + e.data); w.close(); };"
+    "w.onclose = function(){ done++;"
+    "if (done == 4) console.log('ws4 done'); };"
+    "w.onerror = function(){"
+    "console.log('ws4 error ' + n); };"
+    "}"
+    "leg(0); leg(1); leg(2); leg(3);"
+    "</script>")
 
 
 def content_for(path):
@@ -200,6 +242,14 @@ def content_for(path):
         return TMULTI6, "text/html"
     if path == "/tjs6.html":
         return TJS6, "text/html"
+    if path == "/he.html":
+        return HEPAGE, "text/html"
+    if path == "/cache.html":
+        return CACHEPAGE, "text/html"
+    if path == "/hemulti.html":
+        return HEMULTI, "text/html"
+    if path == "/ws4.html":
+        return WS4, "text/html"
     if path == "/data.json":
         return DATA_JSON, "application/json"
     if path == "/japi/1.json":
@@ -351,8 +401,13 @@ def dns_reply(query):
                                    query[qend:qend + 4])
     question = query[12:qend + 4]
     rdata = None
-    if qtype == 28 and name == "example.com":
+    if qtype == 28 and (name == "example.com" or
+                        name in DUAL_NAMES):
         rdata = PEER_G
+    elif qtype == 1 and (name in DUAL_NAMES or
+                         (DUAL and
+                          name == "example.com")):
+        rdata = PEER4
     an = 0
     ans = b""
     if rdata is not None:
@@ -370,7 +425,8 @@ def handle_dns6(src, dst, payload, src_mac):
     log("DNS6 qtype=%d name=%s -> %s" %
         (qtype, name,
          "AAAA " + ip6_str(PEER_G) if qtype == 28 and
-         name == "example.com" else "NODATA"))
+         (name == "example.com" or
+          name in DUAL_NAMES) else "NODATA"))
     return resp
 
 
@@ -395,8 +451,10 @@ def handle_dns6(src, dst, payload, src_mac):
 # frames in order), a pure ACK for retransmitted
 # data, FIN answered with FIN.
 
-conns = {}  # (src, sport, dport) -> state dict
+conns = {}  # (fam, src, sport, dport) -> state dict
 _conn_ids = [0]
+pending_syn = []  # NET-S3 delayed SYNACKs (race legs)
+SERVED_PORTS = (80, 8131, 8132, 8133) + RACE_PORTS
 
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -410,21 +468,37 @@ def send_tcp6(src, dst, dst_mac, sport, dport, seq, ack,
     send_ip6(src, dst, dst_mac, 6, hdr + data)
 
 
+def send_tcp4(dst, dst_mac, sport, dport, seq, ack,
+              flags, data=b""):
+    hdr = struct.pack(">HHIIBBHHH", sport, dport, seq,
+                      ack, 5 << 4, flags, 60000, 0, 0)
+    ph = PEER4 + dst + struct.pack(">BBH", 0, 6,
+                                   len(hdr) + len(data))
+    c = cksum(ph + hdr + data)
+    hdr = hdr[:16] + struct.pack(">H", c) + hdr[18:]
+    send_ip4(PEER4, dst, dst_mac, 6, hdr + data)
+
+
+def _tcp_seg(st, seq, ack, flags, data=b""):
+    if st["fam"] == 6:
+        send_tcp6(PEER_G, st["src"], st["mac"],
+                  st["dport"], st["sport"], seq, ack,
+                  flags, data)
+    else:
+        send_tcp4(st["src"], st["mac"], st["dport"],
+                  st["sport"], seq, ack, flags, data)
+
+
 def tcp_send(st, data, flags=0x18):
     if data:
-        send_tcp6(PEER_G, st["src"], st["mac"],
-                  st["dport"], st["sport"], st["seq"],
-                  st["ack"], flags, data)
+        _tcp_seg(st, st["seq"], st["ack"], flags, data)
         st["seq"] += len(data)
     elif flags != 0x18:
-        send_tcp6(PEER_G, st["src"], st["mac"],
-                  st["dport"], st["sport"], st["seq"],
-                  st["ack"], flags)
+        _tcp_seg(st, st["seq"], st["ack"], flags)
 
 
 def tcp_fin(st):
-    send_tcp6(PEER_G, st["src"], st["mac"], st["dport"],
-              st["sport"], st["seq"], st["ack"], 0x19)
+    _tcp_seg(st, st["seq"], st["ack"], 0x19)
     st["seq"] += 1
     st["fin_sent"] = True
 
@@ -606,42 +680,73 @@ def tls_pump(st):
     return bytes(got)
 
 
-def handle_tcp6(src, dst, payload, src_mac):
-    if dst != PEER_G:
-        return
+def _accept(fam, src, src_mac, sport, dport, ack):
+    _conn_ids[0] += 1
+    st = {"id": _conn_ids[0], "fam": fam, "src": src,
+          "mac": src_mac, "sport": sport,
+          "dport": dport, "seq": 1001,
+          "ack": ack, "rx": bytearray(),
+          "answered": False, "fin_sent": False,
+          "dead": False, "ws_open": False,
+          "ws_close": False,
+          "wsbuf": bytearray()}
+    conns[(fam, src, sport, dport)] = st
+    if dport in TLS_PORTS:
+        tls_new_state(st)
+    _tcp_seg(st, 1000, ack, 0x12)
+    log("TCP SYN fam", fam, "sport", sport,
+        "port", dport, "conn", st["id"])
+    return st
+
+
+def handle_tcp(fam, src, dst, payload, src_mac):
     sport, dport, seq, ack = struct.unpack(">HHII",
                                            payload[:12])
-    if dport not in (80, 8131, 8132, 8133) + TLS_PORTS:
+    if dport not in SERVED_PORTS + TLS_PORTS:
         return
     flags = payload[13]
     hlen = (payload[12] >> 4) * 4
     data = payload[hlen:]
-    key = (src, sport, dport)
+    key = (fam, src, sport, dport)
     if flags & 0x04:  # RST
         conns.pop(key, None)
         return
     if flags & 0x02:  # SYN
         if key in conns:
             # retransmitted SYN: resend the SYNACK
-            send_tcp6(PEER_G, src, src_mac, dport, sport,
-                      1000, conns[key]["ack"], 0x12)
+            _tcp_seg(conns[key], 1000,
+                     conns[key]["ack"], 0x12)
             return
-        _conn_ids[0] += 1
-        st = {"id": _conn_ids[0], "src": src,
-              "mac": src_mac, "sport": sport,
-              "dport": dport, "seq": 1001,
-              "ack": seq + 1, "rx": bytearray(),
-              "answered": False, "fin_sent": False,
-              "dead": False, "ws_open": False,
-              "ws_close": False,
-              "wsbuf": bytearray()}
-        conns[key] = st
-        if dport in TLS_PORTS:
-            tls_new_state(st)
-        send_tcp6(PEER_G, src, src_mac, dport, sport,
-                  1000, seq + 1, 0x12)
-        log("TCP SYN from", ip6_str(src), sport,
-            "port", dport, "conn", st["id"])
+        if dport == 8143:
+            # NET-S3 dual-failure leg: refuse at once
+            log("TCP RST fam", fam, "port", dport)
+            if fam == 6:
+                send_tcp6_rst(src, dst, src_mac,
+                              payload)
+            else:
+                send_tcp4_rst(src, dst, src_mac,
+                              payload)
+            return
+        delay = {(8141, 6): 0.6, (8141, 4): SLOW_SECS,
+                 (8142, 4): 0.6,
+                 (8142, 6): SLOW_SECS}.get((dport, fam))
+        if delay:
+            # NET-S3 race leg: hold the SYNACK; a
+            # retransmitted SYN does not restart the
+            # clock
+            for pd in pending_syn:
+                if pd["key"] == key:
+                    return
+            pending_syn.append(
+                {"key": key, "fam": fam, "src": src,
+                 "mac": src_mac, "sport": sport,
+                 "dport": dport, "ack": seq + 1,
+                 "due": time.time() + delay})
+            log("TCP SYN slow fam", fam, "port", dport,
+                "held", delay)
+            return
+        _accept(fam, src, src_mac, sport, dport,
+                seq + 1)
         return
     st = conns.get(key)
     if st is None:
@@ -661,15 +766,19 @@ def handle_tcp6(src, dst, payload, src_mac):
             return
     if flags & 0x01:  # FIN
         if not st["fin_sent"]:
-            send_tcp6(PEER_G, st["src"], st["mac"],
-                      st["dport"], st["sport"], st["seq"],
-                      st["ack"], 0x11)
+            _tcp_seg(st, st["seq"], st["ack"], 0x11)
         conns.pop(key, None)
+
+
+def handle_tcp6(src, dst, payload, src_mac):
+    if dst != PEER_G:
+        return
+    handle_tcp(6, src, dst, payload, src_mac)
 
 
 def _tcp_data(st, data):
     dport = st["dport"]
-    if dport in (80, 8131):
+    if dport in (80, 8131) + RACE_PORTS:
         # one request, one response, close (S1 shape)
         st["rx"] += data
         if not st["answered"]:
@@ -819,14 +928,25 @@ def handle_ip4(src, dst, proto, payload, src_mac):
             handle_dhcp(data, src_mac)
         elif dport == 53 and dst == DNS4:
             name, qtype, resp = dns_reply(data)
-            log("DNS4 qtype=%d name=%s -> NODATA" %
-                (qtype, name))
+            log("DNS4 qtype=%d name=%s -> %s" %
+                (qtype, name,
+                 "A 10.0.2.99" if qtype == 1 and
+                 (name in DUAL_NAMES or
+                  (DUAL and name == "example.com"))
+                 else "NODATA"))
             send_udp4(DNS4, src, src_mac, 53, sport, resp)
     elif proto == 6:
-        # nothing on v4 TCP is served: refuse fast so
-        # the guest's connect fails at once instead of
+        # NET-S3: the v4 server at 10.0.2.99 mirrors
+        # the v6 services; everything else (the proxy
+        # address included) is refused fast so the
+        # guest's connect fails at once instead of
         # spinning through its retransmits
-        send_tcp4_rst(src, dst, src_mac, payload)
+        if dst == PEER4 and len(payload) >= 4 and \
+                struct.unpack(">H", payload[2:4])[0] in \
+                SERVED_PORTS + TLS_PORTS:
+            handle_tcp(4, src, dst, payload, src_mac)
+        else:
+            send_tcp4_rst(src, dst, src_mac, payload)
     elif proto == 1 and len(payload) >= 8:
         if payload[0] == 8:  # echo request
             icmp = b"\0\0\0\0" + payload[4:]
@@ -877,7 +997,7 @@ def handle_frame(frame):
                     "flags", hex(pl[13]))
             if dst == PEER_G and len(pl) >= 4 and \
                     struct.unpack(">H", pl[2:4])[0] in \
-                    (80, 8131, 8132, 8133) + TLS_PORTS:
+                    SERVED_PORTS + TLS_PORTS:
                 handle_tcp6(src, dst, pl, src_mac)
             else:
                 send_tcp6_rst(src, dst, src_mac, pl)
@@ -923,6 +1043,15 @@ while True:
     except Exception as e:  # never die on one bad frame
         log("peer error:", repr(e))
     now = time.time()
+    for pd in list(pending_syn):
+        if now >= pd["due"]:
+            pending_syn.remove(pd)
+            if pd["key"] not in conns:
+                log("TCP SYNACK delayed fam", pd["fam"],
+                    "port", pd["dport"])
+                _accept(pd["fam"], pd["src"], pd["mac"],
+                        pd["sport"], pd["dport"],
+                        pd["ack"])
     if now - last_ra > 3.0:
         last_ra = now
         try:

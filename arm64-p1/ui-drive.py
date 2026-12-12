@@ -30574,6 +30574,332 @@ def main_ipv6eng():
     return rc
 
 
+def main_net3():
+    """NET-S3 network polish pack, against the virtual
+    peer in dual mode (argv "dual": example.com also
+    answers A; he/cache names answer both families;
+    race ports 8141/8142/8143 encode fast/slow/RST
+    per family). Two boots over ONE disk.
+
+    Boot 1:
+    - L1 serial race, v6 fast / v4 SYNACK held 3 s
+      (8141): page loads, UI HE win fam=6.
+    - L2 serial race, v4 fast / v6 held (8142):
+      UI HE win fam=4.
+    - L3 dual RST (8143): UI HE fail and exactly one
+      UI DNS fallback marker for the host (the proxy
+      commit; the proxy itself is refused by the
+      peer, so the page fails - the marker count is
+      the leg).
+    - L4 plain engine race: 3 images on 8142 all
+      load (imgs n=3 ok=3) with HE win fam=4.
+    - L5 serial TLS race: https://example.com:8443
+      loads with an HE win and tls ok anchor=test.
+    - L6 WS cap: ws4.html opens 4 sockets on one
+      page, all echo, ws4 done.
+    - L7 cache prime: cache.example.com loads (both
+      families queried and persisted).
+    Boot 2 (same disk, same peer):
+    - L8 cache.example.com loads again with UI LOAD
+      dnscache, DNS/DNS6 cache hits, and ZERO new
+      DNS queries for the name in the peer log.
+    Global: no fallback marker for example.com or
+    cache.example.com; exactly one for
+    he.example.com (L3).
+    Evidence: logs/parallel-net3-serial.log,
+    logs/parallel-net3-boot2-serial.log,
+    logs/parallel-net3-peer.log."""
+    tag = "parallel-net3"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs",
+                        f"{tag}-boot2-serial.log")
+    peerlog = os.path.join(ROOT, "logs",
+                           f"{tag}-peer.log")
+    disk = os.path.join(ROOT, "state", "net3-disk.img")
+    if os.path.exists(peerlog):
+        os.unlink(peerlog)
+    os.makedirs(RESULTS, exist_ok=True)
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    with open(disk, "wb") as f:
+        f.truncate(16 * 1024 * 1024)
+    s2 = os.path.join(ROOT, "state", "ipv6-s2")
+    peer = subprocess.Popen(
+        [sys.executable, os.path.join(ROOT, "tools",
+                                      "ipv6-peer.py"),
+         peerlog, "10100",
+         os.path.join(s2, "peer6.crt"),
+         os.path.join(s2, "peer6.key"),
+         os.path.join(s2, "peer6bad.crt"),
+         os.path.join(s2, "peer6bad.key"),
+         "dual"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    steps = ["peer up (dual families + race ports)"]
+    rc = 1
+
+    def peer_log():
+        try:
+            with open(peerlog, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def boot(log):
+        if os.path.exists(log):
+            os.unlink(log)
+        if os.path.exists(SOCK):
+            os.unlink(SOCK)
+        argv = [
+            "qemu-system-aarch64",
+            "-machine", "virt,gic-version=3",
+            "-cpu", "cortex-a72",
+            "-m", "512M",
+            "-display", "none",
+            "-serial", f"file:{log}",
+            "-kernel", os.path.join(HERE, "Image"),
+            "-device", "virtio-gpu-device,xres=1080,"
+                       "yres=2400",
+            "-device", "virtio-tablet-device",
+            "-device", "virtio-keyboard-device",
+            "-netdev", "socket,id=n0,"
+                       "listen=127.0.0.1:10100",
+            "-device", "virtio-net-device,netdev=n0",
+            "-drive", f"file={disk},format=raw,if=none,"
+                      "id=hd0",
+            "-device", "virtio-blk-device,drive=hd0",
+            "-qmp", f"unix:{SOCK},server,nowait",
+        ]
+        qemu = subprocess.Popen(argv)
+        for _ in range(100):
+            if os.path.exists(SOCK):
+                break
+            if qemu.poll() is not None:
+                raise RuntimeError("qemu exited early "
+                                   f"rc={qemu.returncode}")
+            time.sleep(0.1)
+        qmp = QMP(SOCK)
+        if not wait_serial("UI READY state=home", 60, log):
+            stop_qemu(qemu, qmp)
+            raise RuntimeError("kernel never reached "
+                               "UI READY")
+        wait_serial("UI WX fetch=", 60, log)
+        open_home_app(qmp, log, "browser")
+        return qemu, qmp
+
+    def serial_of(log):
+        with open(log, "rb") as f:
+            return f.read().decode("utf-8", "replace")
+
+    def run_boot(log, legs):
+        qemu, qmp = boot(log)
+        try:
+            def navigate(text):
+                # the 20 s idle lock can land during a
+                # leg's wait (L3's error grace); unlock
+                # and reopen the browser first
+                locks = log_count("UI LOCK", log)
+                unlocks = log_count("UI UNLOCK", log)
+                if locks > unlocks:
+                    qmp.drag(540, 2360, 540, 1650)
+                    if not wait_serial_count(
+                            "UI UNLOCK", unlocks + 1,
+                            30, log):
+                        raise RuntimeError(
+                            "could not unlock")
+                    time.sleep(0.4)
+                    open_home_app(qmp, log, "browser")
+                    time.sleep(0.4)
+                qmp.tap(*WEB_ADDR_BAR)
+                time.sleep(0.4)
+                type_rich(qmp, "\b" * 48)
+                off = _log_size(log)
+                type_rich(qmp, text)
+                qmp.key("ret")
+                return off, _wait_web_load(log, off, 240)
+
+            def wait_text(needle, timeout=120):
+                deadline = time.time() + timeout
+                while time.time() < deadline:
+                    if needle in serial_of(log):
+                        return True
+                    time.sleep(0.5)
+                return False
+
+            legs(navigate, wait_text,
+                 lambda: serial_of(log))
+            time.sleep(0.6)
+            qmp.screendump(f"/tmp/{tag}-ext.ppm")
+            size = ppm_to_png(
+                f"/tmp/{tag}-ext.ppm",
+                os.path.join(RESULTS, f"{tag}-ext.png"))
+            steps.append(f"{tag}-ext.png "
+                         f"{size[0]}x{size[1]}")
+        finally:
+            stop_qemu(qemu, qmp)
+
+    cache_dns = [0]
+    try:
+        def boot1(navigate, wait_text, serial):
+            off, m = navigate(
+                "http://he.example.com:8141/he.html")
+            seg = serial()[off:]
+            if m.get("status") != 200 or \
+                    m.get("title") != "HE Fixture Page":
+                raise RuntimeError(f"L1: {m}")
+            if "UI HE win fam=6" not in seg:
+                raise RuntimeError("L1: no HE win fam=6")
+            if "TCP SYN slow fam 4 port 8141" \
+                    not in peer_log():
+                raise RuntimeError("L1: peer did not "
+                                   "hold the v4 SYNACK")
+            steps.append("L1 serial race v6-fast: "
+                         "HE win fam=6, v4 held 3 s")
+            off, m = navigate(
+                "http://he.example.com:8142/he.html")
+            seg = serial()[off:]
+            if m.get("status") != 200:
+                raise RuntimeError(f"L2: {m}")
+            if "UI HE win fam=4" not in seg:
+                raise RuntimeError("L2: no HE win fam=4")
+            steps.append("L2 serial race v4-fast: "
+                         "HE win fam=4, v6 held 3 s")
+            off = _log_size(log1)
+            try:
+                navigate(
+                    "http://he.example.com:8143/he.html")
+            except RuntimeError:
+                pass
+            if not wait_text("UI HE fail", 60):
+                raise RuntimeError("L3: no UI HE fail")
+            time.sleep(2.0)
+            seg = serial()[off:]
+            nfb = seg.count(
+                "UI DNS fallback host=he.example.com")
+            if nfb != 1:
+                raise RuntimeError(
+                    f"L3: fallback markers {nfb}, "
+                    "want exactly 1")
+            steps.append("L3 dual RST: HE fail, "
+                         "fallback marker exactly once")
+            off, m = navigate(
+                "http://he.example.com:8131/"
+                "hemulti.html")
+            if m.get("status") != 200:
+                raise RuntimeError(f"L4: {m}")
+            if not wait_text("UI WEB imgs n=3 ok=3"):
+                raise RuntimeError("L4: images missing")
+            seg = serial()[off:]
+            if "UI HE win fam=4" not in seg:
+                raise RuntimeError("L4: no engine "
+                                   "HE win fam=4")
+            steps.append("L4 plain engine race: "
+                         "3 images on 8142, fam=4 wins")
+            off, m = navigate(
+                "https://example.com:8443/tpage.html")
+            seg = serial()[off:]
+            if m.get("status") != 200:
+                raise RuntimeError(f"L5: {m}")
+            if "UI HE win fam=" not in seg:
+                raise RuntimeError("L5: no HE win")
+            if "UI WEB tls ok" not in seg or \
+                    "anchor=test" not in seg:
+                raise RuntimeError("L5: no tls ok "
+                                   "anchor=test")
+            steps.append("L5 serial TLS race: HE win, "
+                         "tls ok anchor=test")
+            off, m = navigate(
+                "http://example.com:8131/ws4.html")
+            if m.get("status") != 200:
+                raise RuntimeError(f"L6: {m}")
+            if not wait_text("ws4 done"):
+                raise RuntimeError("L6: ws4 never done")
+            seg = serial()[off:]
+            for n in range(4):
+                if f"ws4 echo ws4-{n}" not in seg:
+                    raise RuntimeError(
+                        f"L6: echo {n} missing")
+            steps.append("L6 WS cap: 4 sockets one "
+                         "page, all echoed")
+            off, m = navigate(
+                "http://cache.example.com:8131/"
+                "cache.html")
+            if m.get("status") != 200 or \
+                    m.get("title") != \
+                    "Cache Fixture Page":
+                raise RuntimeError(f"L7: {m}")
+            pl = peer_log()
+            cache_dns[0] = pl.count(
+                "name=cache.example.com")
+            if cache_dns[0] < 2:
+                raise RuntimeError(
+                    "L7: peer saw "
+                    f"{cache_dns[0]} cache DNS "
+                    "queries, want >= 2")
+            if "UI SAVE key=dnscache" not in serial():
+                raise RuntimeError("L7: dnscache never "
+                                   "persisted")
+            steps.append("L7 cache prime: both "
+                         "families queried, dnscache "
+                         "persisted")
+            s = serial()
+            if "UI DNS fallback host=example.com" in s:
+                raise RuntimeError("global: example.com "
+                                   "fallback appeared")
+            if "UI DNS fallback " \
+                    "host=cache.example.com" in s:
+                raise RuntimeError("global: cache "
+                                   "fallback appeared")
+            if s.count("UI DNS fallback "
+                       "host=he.example.com") != 1:
+                raise RuntimeError("global: he fallback "
+                                   "count != 1")
+            steps.append("global boot1: fallback "
+                         "markers exactly as stated")
+
+        run_boot(log1, boot1)
+
+        def boot2(navigate, wait_text, serial):
+            s = serial()
+            if "UI LOAD dnscache n=" not in s:
+                raise RuntimeError("L8: no dnscache "
+                                   "restore marker")
+            off, m = navigate(
+                "http://cache.example.com:8131/"
+                "cache.html")
+            seg = serial()[off:]
+            if m.get("status") != 200:
+                raise RuntimeError(f"L8: {m}")
+            if "UI DNS hit name=cache.example.com" \
+                    not in seg:
+                raise RuntimeError("L8: no A cache hit")
+            if "UI DNS6 hit name=cache.example.com" \
+                    not in seg:
+                raise RuntimeError("L8: no AAAA "
+                                   "cache hit")
+            pl = peer_log()
+            now = pl.count("name=cache.example.com")
+            if now != cache_dns[0]:
+                raise RuntimeError(
+                    f"L8: peer DNS queries for cache "
+                    f"went {cache_dns[0]} -> {now}, "
+                    "want zero new")
+            if "UI DNS fallback " \
+                    "host=cache.example.com" in serial():
+                raise RuntimeError("L8: fallback "
+                                   "appeared")
+            steps.append("L8 cache restore: dnscache "
+                         "loaded, both hits, zero new "
+                         "queries at the peer")
+
+        run_boot(log2, boot2)
+        rc = 0
+        print("UI DRIVE NET3 PASS")
+        for s2 in steps:
+            print(" -", s2)
+    finally:
+        peer.terminate()
+    return rc
+
+
 def main_ipv6():
     """IPV6-S1: IPv6 dual-stack basics. Local legs (this
     sandbox starves every host UDP sendto, so slirp can
@@ -31004,6 +31330,8 @@ def main_dns3():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "net3":
+        sys.exit(main_net3())
     if len(sys.argv) > 1 and sys.argv[1] == "ipv6eng":
         sys.exit(main_ipv6eng())
     if len(sys.argv) > 1 and sys.argv[1] == "ipv6peer":

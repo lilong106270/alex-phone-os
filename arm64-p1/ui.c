@@ -5803,6 +5803,10 @@ struct dns_ent {
 };
 static struct dns_ent g_dns_cache[DNS_CACHE_N];
 static int g_dns_rr;
+/* NET-S3: positive entries persist to the KV store
+   (defined with the store below; the caches live
+   here, the serializer there) */
+static void dns_cache_persist(void);
 static u16 g_dns_txid;
 
 static int dns_ci_eq(const char *a, const char *b)
@@ -5871,6 +5875,11 @@ fill:
     e->expiry = elapsed_sec() +
         (u64)(neg ? DNS_NEG_SECS :
               (ttl > DNS_TTL_MAX ? DNS_TTL_MAX : ttl));
+    if (!neg)
+        dns_cache_persist(); /* NET-S3: write-through
+                                on positive answers
+                                only; negative entries
+                                never reach the disk */
 }
 
 /* decode a possibly compressed domain name at p[off]
@@ -6300,6 +6309,8 @@ fill:
     e->expiry = elapsed_sec() +
         (u64)(neg ? DNS_NEG_SECS :
               (ttl > DNS_TTL_MAX ? DNS_TTL_MAX : ttl));
+    if (!neg)
+        dns_cache_persist(); /* NET-S3: as the A side */
 }
 
 /* one AAAA query/answer round against the picked
@@ -23362,17 +23373,28 @@ static void cpool_evict_any(void);
 static void cpool_clear_all(void);
 
 /* one HTTP round trip on one route (DNS-S2): via=0 is
-   the NET-S3 web-proxy route (absolute-form request to
-   NET_WEB_IP:NET_WEB_PORT), via=1 is a direct connection
-   to dip:port with an origin-form request. Returns the
-   HTTP status (Location, when any, in loc), or -1 on
-   transport failure. Body lands in g_http_body/
-   g_http_len, exactly as http_get_at leaves it.
-   *sent_out (when given) reports whether the request
-   bytes were successfully handed to the transport -
-   the caller's no-replay rule for POSTs keys on it. */
+   the web-proxy route (absolute-form request to
+   NET_WEB_IP:NET_WEB_PORT), via=1 a direct connection
+   to dip:port, via=2 (IPV6-S1's web_http_once6,
+   merged here by NET-S3) a direct connection to
+   dip6:port - both origin-form. pre_slot >= 0 hands
+   over an already-established connection on that
+   slot (NET-S3: a pool claim the caller matched
+   across families, or the winner of a Happy
+   Eyeballs race on the serial slot); pre_claimed
+   marks it a claim, so the stale-park heal applies
+   - a raced connection is fresh and never heals.
+   Returns the HTTP status (Location, when any, in
+   loc), or -1 on transport failure. Body lands in
+   g_http_body/g_http_len, exactly as http_get_at
+   leaves it. *sent_out (when given) reports whether
+   the request bytes were successfully handed to the
+   transport - the caller's no-replay rule for POSTs
+   keys on it. */
 static int web_http_once_route(const char *url, char *loc,
                                int loccap, int via, u32 dip,
+                               const u8 *dip6, int pre_slot,
+                               int pre_claimed,
                                int *sent_out)
 {
     static char req[2048];
@@ -23406,7 +23428,8 @@ static int web_http_once_route(const char *url, char *loc,
         int port, slot, reused = 0, save = g_tcp_cur;
         cpool_url_key(url, name, (int)sizeof(name),
                       &port);
-        slot = cpool_plain_find(name, port, via);
+        slot = pre_slot >= 0 ? pre_slot
+               : cpool_plain_find(name, port, via);
         for (;;) {
             int rc;
             if (slot >= 0) {
@@ -23414,8 +23437,9 @@ static int web_http_once_route(const char *url, char *loc,
                 TC[slot].rx = net_httpbuf;
                 TC[slot].rx_cap = NET_HTTP_CAP;
                 TC[slot].rx_len = 0;
-                reused = 1;
-                cpool_marker("hit http", name, port);
+                reused = pre_slot >= 0 ? pre_claimed : 1;
+                if (reused)
+                    cpool_marker("hit http", name, port);
             } else {
                 /* fresh: another origin's park on our
                    own slot is closed properly before
@@ -23424,9 +23448,12 @@ static int web_http_once_route(const char *url, char *loc,
                 TC[g_tcp_cur].rx = net_httpbuf;
                 TC[g_tcp_cur].rx_cap = NET_HTTP_CAP;
                 TC[g_tcp_cur].rx_len = 0;
-                if (tcp_connect(via ? dip : NET_WEB_IP,
-                                via ? (u16)port
-                                    : (u16)NET_WEB_PORT)
+                if ((via == 2
+                         ? tcp6_connect(dip6, (u16)port)
+                         : tcp_connect(
+                               via ? dip : NET_WEB_IP,
+                               via ? (u16)port
+                                   : (u16)NET_WEB_PORT))
                         != 0) {
                     g_tcp_cur = save;
                     return -1;
@@ -23545,46 +23572,191 @@ static void dns_fallback_marker(const char *name)
    one query's duration while siblings wait their
    turn; their per-attempt deadlines are sized for
    far worse. */
-static int dns_engine_route(const char *name, u32 *dip)
-{
-    if (web_host_is_ip4(name))
-        return 0;
-    return dns_resolve(name, dip) == 0;
-}
-
-/* IPV6-S2: the engines' route decision, one family
-   wider - the serial walk's A-first rule (IPV6-S1)
-   restated for the parallel engines, JSF and WS.
-   Returns 1 with *dip set when the A answer dials
-   direct over IPv4, 2 with *dip6 set when A gave
-   nothing and the AAAA answer dials direct over
-   IPv6, and 0 when the attempt takes the proxy
-   route (literal-IP hosts, which never resolve, and
-   double misses alike). The caller's marker
+/* NET-S3: the dual-family route decision, Happy
+   Eyeballs edition (supersedes IPV6-S2's
+   dns_engine_route6 A-first rule). For a named host
+   BOTH families are resolved - A first, then AAAA,
+   the serial walk's query order, so the markers
+   keep their shape - and the caller races the
+   connects when both answered (he_connect below).
+   The preferred family is IPv6 (RFC 8305): it
+   starts first and IPv4 joins 250 ms later or the
+   moment the v6 attempt is refused. Returns the
+   preferred family (6, 4, or 0 for the proxy route
+   - literal-IP hosts, which never resolve, and
+   double misses alike) and sets *have4 / *have6 so
+   the caller knows whether a race is possible and
+   which family a pool claim may match. The marker
    discipline is DNS-S3's, unchanged: the fallback
    marker prints at the moment the attempt commits
-   to the proxy route, exactly once per attempt.
+   to the proxy route, exactly once per attempt -
+   a race that fails on both families commits
+   there, a race with a winner never prints it.
    The merging argument is DNS-S3's too: engines
    launch from serialized scans and both resolvers
    are synchronous with caches, so a batch pays at
-   most one A and one AAAA query per host. No Happy
-   Eyeballs: families are tried in order, never
-   raced - the AAAA query is only paid when A gave
-   nothing, which in a dead environment is one
-   negative-cached miss per host per window. */
+   most one A and one AAAA query per host. The
+   price of asking both: in an environment whose
+   AAAA server never answers, the first attempt per
+   host per negative-cache window pays the AAAA
+   query's waits (the A answer alone used to
+   suffice); the negative cache bounds it to once
+   per host per 30 s, and the persisted positive
+   cache (dnscache) makes repeat visits free. */
 #define ROUTE_PROXY 0
 #define ROUTE_DIRECT4 1
 #define ROUTE_DIRECT6 2
-static int dns_engine_route6(const char *name, u32 *dip,
-                             u8 *dip6)
+static int dns_route_he(const char *name, u32 *dip,
+                        u8 *dip6, int *have4,
+                        int *have6)
 {
-    if (dns_engine_route(name, dip))
-        return ROUTE_DIRECT4;
+    *have4 = 0;
+    *have6 = 0;
     if (web_host_is_ip4(name))
-        return ROUTE_PROXY;
+        return 0;
+    if (dns_resolve(name, dip) == 0)
+        *have4 = 1;
     if (dns_resolve_aaaa(name, dip6) == 0)
-        return ROUTE_DIRECT6;
-    return ROUTE_PROXY;
+        *have6 = 1;
+    if (*have6)
+        return 6;
+    if (*have4)
+        return 4;
+    return 0;
+}
+
+/* NET-S3: is TC slot s claimed by a job record or
+   a park, whatever its transport state? (Defined
+   after the last engine's job table; the race
+   below is its only caller.) A reset connection
+   drops to state 0 while its job still owns the
+   slot record - stealing such a slot for a race's
+   alternate leg would hand the job a foreign
+   transport. */
+static int he_slot_claimed(int s);
+
+/* NET-S3: the Happy Eyeballs connect race. The
+   caller owns TC slot `slot` (free, claim scans
+   done) and both families resolved. IPv6 starts
+   at once on the caller's slot; IPv4 starts on a
+   borrowed alternate slot 250 ms later, or
+   immediately if the v6 attempt is refused. First
+   established wins: the winner is left in the
+   caller's slot (the structs swap when the
+   alternate wins), the loser is cancelled (FIN if
+   it had established, silent drop otherwise -
+   late packets find no live slot). Both refused,
+   or neither established inside the 5 s race
+   window, fails the race: the caller commits to
+   the proxy route with the one fallback marker.
+   Returns 0 with *winfam set, -1 on dual failure
+   (caller's slot closed), or 1 when no alternate
+   slot can be borrowed (every other slot busy,
+   parked or job-claimed): the caller then starts
+   the preferred family asynchronously exactly as
+   before NET-S3, and its connect-failure path
+   tries the other family before the proxy - the
+   race degrades to a sequence, never to a silent
+   single-family attempt. The race blocks the
+   launching engine, as the synchronous resolver
+   already does; the window is bounded (5 s worst
+   case, milliseconds when either family answers)
+   and sibling jobs' bytes keep landing in their
+   buffers meanwhile. Early data on the alternate
+   leg (none of our protocols speak first) is
+   copied into the caller's buffer, not dropped. */
+#define HE_DELAY_MS 250
+#define HE_WINDOW_MS 5000
+static u8 he_scratch[4096];
+static int he_connect(int slot, u32 dip, const u8 *dip6,
+                      int port, u8 *rx, int rxcap,
+                      int *winfam)
+{
+    int alt = -1, s, alt_started = 0;
+    int pri_dead = 0, alt_dead = 0;
+    u64 freq = rd_cntfrq(), t0, t_alt = 0, t_syn_p, t_syn_a = 0;
+    if (!freq)
+        freq = 62500000;
+    for (s = 0; s < TCP_NCONN; s++) {
+        if (s == slot || TC[s].state != 0)
+            continue;
+        if (g_cpool[s].used &&
+            g_cpool[s].gen == g_tcp_gen[s])
+            continue; /* a plain park's slot */
+        if (he_slot_claimed(s))
+            continue;
+        alt = s;
+        break;
+    }
+    if (alt < 0)
+        return 1;
+    tcp_xstart6(&TC[slot], dip6, (u16)port, rx, rxcap);
+    t0 = t_syn_p = rd_cntpct();
+    for (;;) {
+        u64 now = rd_cntpct();
+        net_pump();
+        now = rd_cntpct();
+        if (TC[slot].state == 2) {
+            if (alt_started)
+                tcp_xclose(&TC[alt]);
+            *winfam = 6;
+            u_puts("UI HE win fam=6 ms=");
+            u_dec((now - t0) * 1000 / freq);
+            u_putc('\n');
+            return 0;
+        }
+        if (alt_started && TC[alt].state == 2) {
+            struct tcp_conn tmp = TC[slot];
+            int early = TC[alt].rx_len;
+            TC[slot] = TC[alt];
+            TC[alt] = tmp;
+            tcp_xclose(&TC[alt]); /* the loser */
+            if (early > rxcap)
+                early = rxcap;
+            if (early > 0)
+                net_copy(rx, he_scratch, early);
+            TC[slot].rx = rx;
+            TC[slot].rx_cap = rxcap;
+            TC[slot].rx_len = early;
+            *winfam = 4;
+            u_puts("UI HE win fam=4 ms=");
+            u_dec((now - t0) * 1000 / freq);
+            u_putc('\n');
+            return 0;
+        }
+        if (TC[slot].rst)
+            pri_dead = 1;
+        if (alt_started && TC[alt].rst)
+            alt_dead = 1;
+        if (!alt_started &&
+            (pri_dead ||
+             now - t0 >= (u64)HE_DELAY_MS * freq / 1000)) {
+            tcp_xstart(&TC[alt], dip, (u16)port,
+                       he_scratch,
+                       (int)sizeof(he_scratch));
+            alt_started = 1;
+            t_alt = t_syn_a = now;
+        }
+        if (pri_dead && alt_dead)
+            break;
+        if (now - t0 >= (u64)HE_WINDOW_MS * freq / 1000)
+            break;
+        if (!pri_dead && now - t_syn_p >= 2 * freq) {
+            tcp_xsyn(&TC[slot]);
+            t_syn_p = now;
+        }
+        if (alt_started && !alt_dead &&
+            now - t_syn_a >= 2 * freq) {
+            tcp_xsyn(&TC[alt]);
+            t_syn_a = now;
+        }
+        (void)t_alt;
+    }
+    tcp_xclose(&TC[slot]);
+    if (alt_started)
+        tcp_xclose(&TC[alt]);
+    u_puts("UI HE fail\n");
+    return -1;
 }
 
 /* IPV6-S2: a pool-key name in bracket form
@@ -23646,122 +23818,22 @@ static int web_url_host6(const char *url, u8 *addr6,
     return 1;
 }
 
-/* IPV6-S1: one HTTP round trip over TCP6 - the
-   route function's direct leg with the other
-   family's connect. The request bytes are the
-   origin-form builders' (the Host header keeps the
-   bracketed authority, its legal form).
-   IPV6-S2: the trip joins the connection pool under
-   via 2 (the family-split key): a parked v6
-   connection for this exact origin is claimed
-   first, a dead claim heals into a fresh connect
-   once (GET only, the v4 walk's rule), and a
-   poolable response parks for the next trip. */
-static int web_http_once6(const char *url, char *loc,
-                          int loccap, const u8 *a6,
-                          int port, int *sent_out)
-{
-    static char req[2048];
-    int n, st;
-    loc[0] = 0;
-    web_scopy(g_ck_ctx_url, url, WEB_URL_MAX);
-    if (g_fetch_method == 1)
-        n = web_build_req2_o(url, g_fetch_body,
-                             g_fetch_body_len, req,
-                             (int)sizeof(req));
-    else
-        n = web_build_req_o(url, req, (int)sizeof(req));
-    if (n < 0)
-        return -1;
-    {
-        char name[256];
-        int kport, slot, reused = 0, save = g_tcp_cur;
-        cpool_url_key(url, name, (int)sizeof(name),
-                      &kport);
-        slot = cpool_plain_find(name, kport, 2);
-        for (;;) {
-            int rc;
-            if (slot >= 0) {
-                g_tcp_cur = slot;
-                TC[slot].rx = net_httpbuf;
-                TC[slot].rx_cap = NET_HTTP_CAP;
-                TC[slot].rx_len = 0;
-                reused = 1;
-                cpool_marker("hit http", name, kport);
-            } else {
-                /* fresh: another origin's park on
-                   our own slot is closed properly
-                   before the connect reuses it */
-                cpool_evict_slot(g_tcp_cur);
-                TC[g_tcp_cur].rx = net_httpbuf;
-                TC[g_tcp_cur].rx_cap = NET_HTTP_CAP;
-                TC[g_tcp_cur].rx_len = 0;
-                if (tcp6_connect(a6, (u16)port) != 0) {
-                    g_tcp_cur = save;
-                    return -1;
-                }
-            }
-            rc = tcp_send_data((const u8 *)req, n);
-            if (rc == 0 && sent_out)
-                *sent_out = 1;
-            if (rc == 0)
-                net_until(pred_web_resp, 30000);
-            if (reused && g_fetch_method == 0 &&
-                (rc != 0 ||
-                 (TC[g_tcp_cur].rx_len == 0 &&
-                  (TC[g_tcp_cur].fin ||
-                   TC[g_tcp_cur].rst)))) {
-                /* the parked connection was already
-                   gone: close it out, retry fresh
-                   once (the v4 walk's heal, verbatim) */
-                cpool_marker("heal http", name, kport);
-                tcp_close();
-                if (g_cpool[g_tcp_cur].used &&
-                    g_cpool[g_tcp_cur].gen ==
-                        g_tcp_gen[g_tcp_cur])
-                    g_cpool[g_tcp_cur].used = 0;
-                g_tcp_cur = save;
-                slot = -1;
-                reused = 0;
-                continue;
-            }
-            if (rc != 0) {
-                tcp_close();
-                g_tcp_cur = save;
-                return -1;
-            }
-            {
-                int s2 = g_tcp_cur;
-                if (reused)
-                    g_cpool[s2].used = 0; /* the park
-                        decision below re-sets it when
-                        the connection parks again */
-                if (cpool_on() && !TC[s2].fin &&
-                    !TC[s2].rst &&
-                    web_may_pool(net_httpbuf,
-                                 TC[s2].rx_len))
-                    cpool_plain_park(s2, name, kport,
-                                     2);
-                else
-                    tcp_close();
-                st = web_split_response(TC[s2].rx_len,
-                                        loc, loccap);
-                g_tcp_cur = save;
-                return st;
-            }
-        }
-    }
-}
-
-/* one HTTP round trip, route chosen by DNS-S2: a named
-   host is resolved by the guest's own resolver first
-   and fetched direct on success. Any failure - no
-   answer, or a direct transport failure - falls back
-   to the proxy route with a serial marker, never
-   silently; a POST whose bytes already left on the
+/* one HTTP round trip, route chosen by DNS-S2 and
+   raced by NET-S3: a named host is resolved in both
+   families (dns_route_he) and fetched direct - a
+   pooled connection of either family is claimed
+   first, else the families race (he_connect), else
+   (no alternate slot to borrow) they are tried in
+   preference order. Any failure - no answer, or
+   every direct transport failing - falls back to
+   the proxy route with the one serial marker, never
+   silently; a POST whose bytes already left on a
    direct route is never replayed through the proxy
    (the CONN-S1 no-replay discipline). Literal-IP
-   hosts skip resolution and keep the proxy route. */
+   hosts skip resolution: a bracketed IPv6 literal
+   dials direct (never proxied, never marked), a
+   dotted quad keeps the proxy route it has always
+   used. */
 static int web_http_once(const char *url, char *loc,
                          int loccap)
 {
@@ -23769,44 +23841,107 @@ static int web_http_once(const char *url, char *loc,
     int port, sent = 0, st;
     u32 dip = 0;
     u8 a6[16];
-    int p6;
-    /* IPV6-S1: a bracketed IPv6 literal is dialed
-       direct over TCP6 - never resolved, never
-       proxied (the proxy route is an IPv4 door, and
-       a literal needs no route decision at all).
-       Failure is a plain load failure. */
+    int p6, have4, have6, pref;
     if (web_url_host6(url, a6, &p6)) {
         net6_ensure();
-        return web_http_once6(url, loc, loccap, a6, p6,
-                              &sent);
+        return web_http_once_route(url, loc, loccap, 2,
+                                   0, a6, -1, 0, &sent);
     }
     cpool_url_key(url, name, (int)sizeof(name), &port);
-    if (!web_host_is_ip4(name)) {
-        if (dns_resolve(name, &dip) == 0) {
-            st = web_http_once_route(url, loc, loccap,
-                                     1, dip, &sent);
-            if (st >= 0)
-                return st;
-            if (g_fetch_method == 1 && sent)
-                return st;
-        } else if (dns_resolve_aaaa(name, a6) == 0) {
-            /* DNS-S2's rule, one family wider
-               (IPV6-S1): A first - AAAA is asked only
-               when A gave nothing, and a v6 answer
-               dials direct over TCP6. No Happy
-               Eyeballs: the families are tried in
-               order, never raced. */
-            st = web_http_once6(url, loc, loccap, a6,
-                                port, &sent);
-            if (st >= 0)
-                return st;
-            if (g_fetch_method == 1 && sent)
-                return st;
-        }
+    if (web_host_is_ip4(name))
+        return web_http_once_route(url, loc, loccap, 0,
+                                   0, a6, -1, 0, &sent);
+    pref = dns_route_he(name, &dip, a6, &have4, &have6);
+    if (!pref) {
         dns_fallback_marker(name);
+        return web_http_once_route(url, loc, loccap, 0,
+                                   0, a6, -1, 0, &sent);
     }
+    /* a pooled connection of either family outranks
+       a fresh race (it is already established) */
+    {
+        int via_pref = pref == 6 ? 2 : 1;
+        int via_alt = pref == 6 ? 1 : 2;
+        int slot = cpool_plain_find(name, port, via_pref);
+        if (slot < 0 && have4 && have6)
+            slot = cpool_plain_find(name, port, via_alt);
+        if (slot >= 0) {
+            /* which family did we claim? the record
+               was consumed by the find; the transport
+               itself knows */
+            int via = TC[slot].v6 ? 2 : 1;
+            st = web_http_once_route(url, loc, loccap,
+                                     via, dip, a6, slot,
+                                     1, &sent);
+            if (st >= 0 || (g_fetch_method == 1 && sent))
+                return st;
+            /* claim healed and still failed: the
+               other family, then the proxy */
+            if (have4 && have6) {
+                st = web_http_once_route(
+                    url, loc, loccap,
+                    via == 2 ? 1 : 2, dip, a6, -1, 0,
+                    &sent);
+                if (st >= 0 ||
+                    (g_fetch_method == 1 && sent))
+                    return st;
+            }
+            dns_fallback_marker(name);
+            return web_http_once_route(url, loc, loccap,
+                                       0, 0, a6, -1, 0,
+                                       &sent);
+        }
+    }
+    if (have4 && have6) {
+        int winfam = 0, r;
+        /* the race runs on the serial slot; another
+           origin's park there is closed properly
+           first (the fresh-connect rule) */
+        cpool_evict_slot(g_tcp_cur);
+        TC[g_tcp_cur].rx = net_httpbuf;
+        TC[g_tcp_cur].rx_cap = NET_HTTP_CAP;
+        TC[g_tcp_cur].rx_len = 0;
+        r = he_connect(g_tcp_cur, dip, a6, port,
+                       net_httpbuf, NET_HTTP_CAP,
+                       &winfam);
+        if (r == 0) {
+            st = web_http_once_route(
+                url, loc, loccap, winfam == 6 ? 2 : 1,
+                dip, a6, g_tcp_cur, 0, &sent);
+            if (st >= 0 || (g_fetch_method == 1 && sent))
+                return st;
+            dns_fallback_marker(name);
+            return web_http_once_route(url, loc, loccap,
+                                       0, 0, a6, -1, 0,
+                                       &sent);
+        }
+        if (r < 0) {
+            /* both families refused / silent inside
+               the race window: commit to the proxy,
+               marked once */
+            dns_fallback_marker(name);
+            return web_http_once_route(url, loc, loccap,
+                                       0, 0, a6, -1, 0,
+                                       &sent);
+        }
+        /* r == 1: no alternate slot - fall through to
+           the sequential tries below */
+    }
+    st = web_http_once_route(url, loc, loccap,
+                             pref == 6 ? 2 : 1, dip, a6,
+                             -1, 0, &sent);
+    if (st >= 0 || (g_fetch_method == 1 && sent))
+        return st;
+    if (have4 && have6) {
+        st = web_http_once_route(url, loc, loccap,
+                                 pref == 6 ? 1 : 2, dip,
+                                 a6, -1, 0, &sent);
+        if (st >= 0 || (g_fetch_method == 1 && sent))
+            return st;
+    }
+    dns_fallback_marker(name);
     return web_http_once_route(url, loc, loccap, 0, 0,
-                               &sent);
+                               a6, -1, 0, &sent);
 }
 
 /* FETCH-S1: the most recent split's raw header block
@@ -24641,6 +24776,10 @@ static int tls_https_get(const char *url, char *loc, int loccap)
     int lit6 = 0; /* bracketed IPv6 literal host */
     u32 dip = 0; /* DNS-S2: resolved origin address */
     u8 dip6[16];
+    int have4 = 0, have6 = 0; /* NET-S3: both families
+                                 resolved - race them */
+    int alt_tried = 0; /* NET-S3: the sequential
+                          other-family try is spent */
     u64 hs0 = 0; /* TLS-S6: handshake timing */
 
     web_scopy(g_ck_ctx_url, url, WEB_URL_MAX);
@@ -24703,35 +24842,33 @@ static int tls_https_get(const char *url, char *loc, int loccap)
     else
         web_scopy(path, "/", WEB_URL_MAX);
 
-    /* DNS-S2 route, IPV6-S2 dual-family: the route is
-       decided once, BEFORE the claim - the claim must
-       match the route's family (the pool is
-       family-split), and deciding first is what the
-       engines do too. A bracketed literal needs no
-       decision: it dials direct over TCP6 and never
-       falls back. A named host resolves A first,
-       AAAA only when A gave nothing (no Happy
-       Eyeballs - the serial walk's rule since
-       IPV6-S1). The fallback marker is not printed
-       here: it is owed (route_mark) and printed at
-       the commitment point in connect_path, so a
-       claim served from the pool stays marker-free,
-       exactly as when the decision followed the
-       claim. Heal re-entries keep the route they are
-       already on. Handshake failures never fall
-       back - they are definitive answers about the
-       origin, not about the route. */
+    /* DNS-S2 route, NET-S3 dual-family race: the
+       route is decided once, BEFORE the claim - the
+       claim must match a resolved family (the pool
+       is family-split), and deciding first is what
+       the engines do too. A bracketed literal needs
+       no decision: it dials direct over TCP6 and
+       never falls back. A named host resolves both
+       families (dns_route_he); rfam is the
+       preferred one, and connect_path races them
+       when both answered. The fallback marker is
+       not printed here: it is owed (route_mark) and
+       printed at the commitment point in
+       connect_path, so a claim served from the pool
+       stays marker-free. Heal re-entries keep the
+       route they are already on (and race again).
+       Handshake failures never fall back - they are
+       definitive answers about the origin, not
+       about the route. */
     if (!route_done) {
         route_done = 1;
         if (lit6) {
             if (ip6_parse(name, dip6) == 0)
                 rfam = 6;
         } else if (!web_host_is_ip4(name)) {
-            if (dns_resolve(name, &dip) == 0)
-                rfam = 4;
-            else if (dns_resolve_aaaa(name, dip6) == 0)
-                rfam = 6;
-            else
+            rfam = dns_route_he(name, &dip, dip6,
+                                &have4, &have6);
+            if (!rfam)
                 route_mark = 1;
         }
     }
@@ -24744,14 +24881,19 @@ static int tls_https_get(const char *url, char *loc, int loccap)
        is closed properly before its slot is reused; a
        stale record is only forgotten. IPV6-S2: the
        claim must also match the route class
-       (g_tser_fam) - no cross-family claims. */
+       (g_tser_fam) - NET-S3: either resolved family
+       matches, an established session of the
+       alternate family outranks a fresh race. */
     if (cpool_on() && g_tser_parked) {
         if (tser_park_valid() &&
             tls_serial.tcpi == g_tcp_cur &&
             g_tser_port == port &&
-            g_tser_fam == rfam &&
+            (g_tser_fam == rfam ||
+             (have4 && have6 &&
+              (g_tser_fam == 4 || g_tser_fam == 6))) &&
             s_eq(g_tser_host, name)) {
             claimed = 1;
+            rfam = g_tser_fam;
             g_tser_parked = 0; /* claimed: ours again */
             g_web_tls_ver = tls_serial.conn.ver;
             cpool_marker("hit https", name, port);
@@ -24778,26 +24920,64 @@ connect_path:
         route_mark = 0;
         dns_fallback_marker(name);
     }
-    if ((rfam == 6
-             ? tcp6_connect(dip6, (u16)port)
-             : tcp_connect(rfam == 4 ? dip
-                                     : NET_WEB_IP,
-                           rfam == 4 ? (u16)port
-                                     : (u16)NET_WEB_PORT))
-            != 0) {
-        if (rfam != 0) {
-            /* a direct connect failure falls back to
-               the proxy route once, also marked
-               (DNS-S2); tcp_connect re-opens the slot
-               from scratch, so the v6 attempt's state
-               needs no unwinding here */
-            rfam = 0;
-            dns_fallback_marker(name);
-            goto connect_path;
+    {
+        int crc;
+        if (rfam != 0 && have4 && have6 && !lit6) {
+            /* NET-S3: race the families on the serial
+               slot; the winner's family becomes the
+               route (its park records it), a dual
+               failure commits to the proxy below */
+            int winfam = 0;
+            int r = he_connect(g_tcp_cur, dip, dip6,
+                               port, tls_serial.stage,
+                               TLS_STAGE_CAP, &winfam);
+            if (r == 0) {
+                rfam = winfam;
+                crc = 0;
+            } else if (r < 0) {
+                crc = -1;
+                alt_tried = 1; /* both already tried */
+            } else {
+                /* no alternate slot: sequential */
+                crc = rfam == 6
+                          ? tcp6_connect(dip6,
+                                         (u16)port)
+                          : tcp_connect(dip, (u16)port);
+            }
+        } else {
+            crc = rfam == 6
+                      ? tcp6_connect(dip6, (u16)port)
+                      : tcp_connect(
+                            rfam == 4 ? dip : NET_WEB_IP,
+                            rfam == 4 ? (u16)port
+                                      : (u16)NET_WEB_PORT);
         }
-        g_tls_err = TLS_E_IO;
-        u_puts("UI WEB tls err=io\n");
-        return -2;
+        if (crc != 0) {
+            if (rfam != 0 && have4 && have6 && !lit6 &&
+                !alt_tried) {
+                /* NET-S3 sequential degradation: the
+                   preferred family failed alone - try
+                   the other before the proxy, unmarked
+                   (no commitment yet) */
+                alt_tried = 1;
+                rfam = rfam == 6 ? 4 : 6;
+                goto connect_path;
+            }
+            if (rfam != 0) {
+                /* a direct connect failure falls back
+                   to the proxy route once, also marked
+                   (DNS-S2); tcp_connect re-opens the
+                   slot from scratch, so the attempt's
+                   state needs no unwinding here */
+                rfam = 0;
+                have4 = have6 = 0;
+                dns_fallback_marker(name);
+                goto connect_path;
+            }
+            g_tls_err = TLS_E_IO;
+            u_puts("UI WEB tls err=io\n");
+            return -2;
+        }
     }
     if (rfam == 0) {
     /* CONNECT host:port - the proxy forwards raw bytes
@@ -25385,6 +25565,11 @@ struct tls_pjob {
     int lit6;
     int routed;
     int dnsfb;
+    /* NET-S3: both families resolved (race at
+       launch); alt_tried marks the sequential
+       other-family try as spent when no alternate
+       slot could be borrowed for the race */
+    int have4, have6, alt_tried;
     /* FETCH-S1: method token / serialized custom
        headers / explicit body Content-Type, borrowed
        from the consumer's storage like req_body (the
@@ -25876,19 +26061,20 @@ static int tls_sess_drain(struct tls_pslot *ps,
     return 0;
 }
 
-/* IPV6-S2: one TLS attempt's route decision -
-   DNS-S3's rule, dual-family (dns_engine_route6),
-   plus the bracketed literal. Decided once per
-   attempt (tls_pjob_parse clears routed; a redirect
+/* NET-S3: one TLS attempt's route decision - both
+   families resolved (dns_route_he), fam the
+   preferred one, have4/have6 saying whether the
+   launch can race. Decided once per attempt
+   (tls_pjob_parse clears routed; a redirect
    requeue re-decides for its target). The decision
    itself prints no fallback marker: the marker is
    the launch's, printed when the attempt actually
    commits to the proxy route - so a claim served
-   from the pool stays marker-free exactly as in
-   DNS-S3, even though the decision now precedes the
-   claim scan (the family match below needs it
-   first; the resolvers' caches make the decision
-   itself nearly free after the first attempt). */
+   from the pool stays marker-free, even though
+   the decision precedes the claim scan (the family
+   match below needs it first; the resolvers'
+   caches make the decision itself nearly free
+   after the first attempt). */
 static void tls_job_route(struct tls_pjob *j)
 {
     if (j->routed)
@@ -25897,6 +26083,7 @@ static void tls_job_route(struct tls_pjob *j)
     j->direct = 0;
     j->dip = 0;
     j->fam = 0;
+    j->have4 = j->have6 = j->alt_tried = 0;
     if (j->lit6) {
         if (ip6_parse(j->name, j->dip6) == 0) {
             j->fam = 6;
@@ -25904,17 +26091,9 @@ static void tls_job_route(struct tls_pjob *j)
         }
         return;
     }
-    {
-        int r = dns_engine_route6(j->name, &j->dip,
-                                  j->dip6);
-        if (r == ROUTE_DIRECT4) {
-            j->fam = 4;
-            j->direct = 1;
-        } else if (r == ROUTE_DIRECT6) {
-            j->fam = 6;
-            j->direct = 1;
-        }
-    }
+    j->fam = dns_route_he(j->name, &j->dip, j->dip6,
+                          &j->have4, &j->have6);
+    j->direct = j->fam != 0;
 }
 
 /* CONN-S1: claim a parked session for the job's exact
@@ -25928,9 +26107,11 @@ static void tls_job_route(struct tls_pjob *j)
    the GET is never sent twice on live channels.
    Stale parks met on the scan are forgotten.
    IPV6-S2: the claim must also match the attempt's
-   route class (ps->pfam == j->fam) - a v6-opened
-   session is never claimed by a v4 or proxy attempt,
-   nor the reverse; the pool is family-split. */
+   route class (ps->pfam == j->fam) - NET-S3: when
+   both families resolved, a parked session of
+   either direct family matches (established beats
+   racing); a proxy park never matches a direct
+   attempt nor the reverse. */
 static int tls_sess_try_claim(struct tls_pjob *j,
                               int jobidx)
 {
@@ -25947,9 +26128,15 @@ static int tls_sess_try_claim(struct tls_pjob *j,
             tls_park_forget(ps);
             continue;
         }
-        if (ps->port != j->port || ps->pfam != j->fam ||
+        if (ps->port != j->port ||
             !s_eq(ps->name, j->name))
             continue;
+        if (ps->pfam != j->fam &&
+            !(j->have4 && j->have6 &&
+              (ps->pfam == 4 || ps->pfam == 6)))
+            continue;
+        j->fam = ps->pfam;
+        j->direct = j->fam != 0;
         ps->parked = 0;
         ps->job = jobidx;
         ps->resp_len = 0;
@@ -26004,15 +26191,43 @@ static void tls_sess_launch(struct tls_pslot *ps,
     j->reused = 0; /* CONN-S1: a fresh attempt (retried
                       keeps whatever the claim path set) */
     j->dnsfb = 0;
-    /* IPV6-S2: the route decision (dual-family; the
-       claim scan may already have paid it - the parse
-       above reset it, so it is re-read from the
-       resolver caches). Committing to the proxy route
-       is marked here, exactly as DNS-S3 marked it. */
+    /* NET-S3: the route decision (both families;
+       the claim scan may already have paid it - the
+       parse above reset it, so it is re-read from
+       the resolver caches). Committing to the proxy
+       route is marked here, exactly as DNS-S3
+       marked it. When both families answered, the
+       connects race (he_connect): the winner is
+       already established in phase 1, a dual failure
+       commits to the proxy with the one marker, and
+       no alternate slot degrades to the sequential
+       preferred-family start (the step's failure
+       path then tries the other family). */
     tls_job_route(j);
     if (!j->direct && !web_host_is_ip4(j->name)) {
         j->dnsfb = 1;
         dns_fallback_marker(j->name);
+    }
+    if (j->have4 && j->have6 && !j->lit6) {
+        int winfam = 0;
+        int r = he_connect(slot, j->dip, j->dip6,
+                           j->port, ps->x.stage,
+                           TLS_STAGE_CAP, &winfam);
+        if (r == 0) {
+            j->fam = winfam;
+            ps->rfam = winfam;
+            j->phase = 1;
+            j->t_start = j->t_tx = rd_cntpct();
+            return;
+        }
+        if (r < 0) {
+            j->dnsfb = 1;
+            j->direct = 0;
+            j->fam = 0;
+            j->have4 = j->have6 = 0;
+            dns_fallback_marker(j->name);
+        }
+        /* r == 1: sequential start below */
     }
     ps->rfam = j->fam;
     if (j->fam == 6)
@@ -26071,6 +26286,27 @@ static int tls_sess_step(struct tls_pslot *ps,
     struct tcp_conn *c = &TC[j->slot];
     if (j->phase == 1) {
         if (c->rst) {
+            if (j->direct && !j->dnsfb && !j->lit6 &&
+                j->have4 && j->have6 && !j->alt_tried) {
+                /* NET-S3 sequential degradation: the
+                   preferred family was refused alone -
+                   try the other before the proxy */
+                j->alt_tried = 1;
+                j->fam = j->fam == 6 ? 4 : 6;
+                ps->rfam = j->fam;
+                tcp_xclose(c);
+                if (j->fam == 6)
+                    tcp_xstart6(c, j->dip6,
+                                (u16)j->port,
+                                ps->x.stage,
+                                TLS_STAGE_CAP);
+                else
+                    tcp_xstart(c, j->dip, (u16)j->port,
+                               ps->x.stage,
+                               TLS_STAGE_CAP);
+                j->t_start = j->t_tx = now;
+                return 0;
+            }
             if (j->direct && !j->dnsfb && !j->lit6) {
                 tls_sess_dns_fallback(ps, j, now);
                 return 0;
@@ -26108,6 +26344,26 @@ static int tls_sess_step(struct tls_pslot *ps,
         }
         if (now - j->t_tx >= 2 * freq) {
             if (now - j->t_start >= 20 * freq) {
+                if (j->direct && !j->dnsfb && !j->lit6 &&
+                    j->have4 && j->have6 &&
+                    !j->alt_tried) {
+                    j->alt_tried = 1;
+                    j->fam = j->fam == 6 ? 4 : 6;
+                    ps->rfam = j->fam;
+                    tcp_xclose(c);
+                    if (j->fam == 6)
+                        tcp_xstart6(c, j->dip6,
+                                    (u16)j->port,
+                                    ps->x.stage,
+                                    TLS_STAGE_CAP);
+                    else
+                        tcp_xstart(c, j->dip,
+                                   (u16)j->port,
+                                   ps->x.stage,
+                                   TLS_STAGE_CAP);
+                    j->t_start = j->t_tx = now;
+                    return 0;
+                }
                 if (j->direct && !j->dnsfb && !j->lit6) {
                     tls_sess_dns_fallback(ps, j, now);
                     return 0;
@@ -26480,6 +26736,7 @@ struct jsf_job {
     int lit6;
     int dnsfb;
     int routed;
+    int have4, have6, alt_tried; /* NET-S3 race state */
     struct tls_pjob tj; /* the https session's job
                            (unused for http jobs) */
     char cur[WEB_URL_MAX];
@@ -26946,19 +27203,19 @@ static void jsf_launch(struct jsf_job *j)
        bracketed-literal route, as in the plain
        image engine */
     if (!j->routed) {
+        int pref;
         j->routed = 1;
         j->via = 0;
         j->lit6 = 0;
+        j->have4 = j->have6 = j->alt_tried = 0;
         if (host6lit_parse(name, j->dip6)) {
             j->via = 2;
             j->lit6 = 1;
         } else {
-            int r = dns_engine_route6(name, &j->dip,
-                                      j->dip6);
-            if (r == ROUTE_DIRECT4)
-                j->via = 1;
-            else if (r == ROUTE_DIRECT6)
-                j->via = 2;
+            pref = dns_route_he(name, &j->dip, j->dip6,
+                                &j->have4, &j->have6);
+            if (pref)
+                j->via = pref == 6 ? 2 : 1;
             else if (!web_host_is_ip4(name)) {
                 j->dnsfb = 1;
                 dns_fallback_marker(name);
@@ -26967,8 +27224,14 @@ static void jsf_launch(struct jsf_job *j)
     }
     /* CONN-S1: claim this origin's parked connection
        first - it is already established, so the job
-       goes straight to the send phase */
+       goes straight to the send phase. NET-S3: either
+       resolved family's park matches. */
     s = cpool_plain_find(name, port, j->via);
+    if (s < 0 && j->have4 && j->have6)
+        s = cpool_plain_find(name, port,
+                             j->via == 2 ? 1 : 2);
+    if (s >= 0)
+        j->via = TC[s].v6 ? 2 : (j->via ? 1 : 0);
     if (s >= 0) {
         j->slot = s;
         TC[s].rx = jsf_rx[j - jsf_jobs];
@@ -26994,6 +27257,26 @@ static void jsf_launch(struct jsf_job *j)
         return;
     j->slot = s;
     j->reused = 0;
+    if (j->have4 && j->have6 && !j->lit6) {
+        /* NET-S3: race the families (he_connect) */
+        int winfam = 0;
+        int r = he_connect(s, j->dip, j->dip6, port,
+                           jsf_rx[j - jsf_jobs],
+                           NET_HTTP_CAP, &winfam);
+        if (r == 0) {
+            j->via = winfam == 6 ? 2 : 1;
+            j->phase = 1;
+            j->t_start = j->t_tx = rd_cntpct();
+            return;
+        }
+        if (r < 0) {
+            j->dnsfb = 1;
+            j->via = 0;
+            j->have4 = j->have6 = 0;
+            dns_fallback_marker(name);
+        }
+        /* r == 1: sequential start below */
+    }
     if (j->via == 2)
         tcp_xstart6(&TC[s], j->dip6, (u16)port,
                     jsf_rx[j - jsf_jobs], NET_HTTP_CAP);
@@ -27017,6 +27300,29 @@ static void jsf_progress(struct jsf_job *j)
     c = &TC[j->slot];
     now = rd_cntpct();
     if (c->rst) {
+        if (j->phase == 1 && j->via && !j->dnsfb &&
+            !j->lit6 && j->have4 && j->have6 &&
+            !j->alt_tried) {
+            /* NET-S3 sequential degradation: try the
+               other family before the proxy */
+            char name[256];
+            int port;
+            cpool_url_key(j->cur, name,
+                          (int)sizeof(name), &port);
+            j->alt_tried = 1;
+            j->via = j->via == 2 ? 1 : 2;
+            tcp_xclose(c);
+            if (j->via == 2)
+                tcp_xstart6(c, j->dip6, (u16)port,
+                            jsf_rx[j - jsf_jobs],
+                            NET_HTTP_CAP);
+            else
+                tcp_xstart(c, j->dip, (u16)port,
+                           jsf_rx[j - jsf_jobs],
+                           NET_HTTP_CAP);
+            j->t_start = j->t_tx = now;
+            return;
+        }
         if (j->phase == 1 && j->via && !j->dnsfb &&
             !j->lit6) {
             /* DNS-S3: the direct connect was refused -
@@ -27089,6 +27395,30 @@ static void jsf_progress(struct jsf_job *j)
             }
         } else if (now - j->t_tx >= 2 * freq) {
             if (now - j->t_start >= 20 * freq) {
+                if (j->via && !j->dnsfb && !j->lit6 &&
+                    j->have4 && j->have6 &&
+                    !j->alt_tried) {
+                    char name[256];
+                    int port;
+                    cpool_url_key(j->cur, name,
+                                  (int)sizeof(name),
+                                  &port);
+                    j->alt_tried = 1;
+                    j->via = j->via == 2 ? 1 : 2;
+                    tcp_xclose(c);
+                    if (j->via == 2)
+                        tcp_xstart6(c, j->dip6,
+                                    (u16)port,
+                                    jsf_rx[j - jsf_jobs],
+                                    NET_HTTP_CAP);
+                    else
+                        tcp_xstart(c, j->dip,
+                                   (u16)port,
+                                   jsf_rx[j - jsf_jobs],
+                                   NET_HTTP_CAP);
+                    j->t_start = j->t_tx = now;
+                    return;
+                }
                 if (j->via && !j->dnsfb && !j->lit6) {
                     /* DNS-S3: an unanswered direct
                        connect falls back like a
@@ -27651,7 +27981,22 @@ void js_host_net_cancel(int id)
    handshake (TCP + CONNECT + upgrade) inside 20 s,
    close handshake given 2 s. Binary frames reach JS
    as base64 strings (jsrun.c states the deviation). */
-#define WS_MAXCONN 2
+/* NET-S3: the per-page socket cap rises 2 -> 8
+   (the IPV6-S2 observation residual). Resource
+   accounting, stated: each ws_conn carries its
+   stream/tx/msg/TLS buffers inline (~310 KiB), so
+   the table is ~2.5 MiB of BSS; the JS side's
+   JS_WS_MAXCONN matches. The transport ceiling is
+   unchanged - TCP_NCONN=4 slots shared with every
+   other engine - so at most 4 sockets can be
+   established at once; records beyond the slot
+   count wait in phase 1 / fail why=noslot exactly
+   as a full table did before, and a start that
+   finds every slot parked evicts the LRU park
+   first (the engines' CONN-S1 rule), so a page
+   that just loaded over a parked connection can
+   still open its sockets. */
+#define WS_MAXCONN 8
 #define WS_MSG_MAX 65536
 #define WS_STREAM_CAP (80 * 1024)
 #define WS_TX_CAP (WS_MSG_MAX + 16)
@@ -27695,6 +28040,7 @@ struct ws_conn {
     int dfam;
     int host6lit;
     int dnsfb;
+    int have4, have6, alt_tried; /* NET-S3 race state */
     char path[WEB_URL_MAX];
     char key[28]; /* base64 of the 16-byte nonce */
     u64 t_start, t_close;
@@ -28500,6 +28846,33 @@ static void ws_progress(struct ws_conn *w)
         } else if (c->rst ||
                    now - w->t_start >= 20 * freq) {
             if (w->direct && !w->dnsfb &&
+                !w->host6lit && w->have4 && w->have6 &&
+                !w->alt_tried) {
+                /* NET-S3 sequential degradation: try
+                   the other family before the proxy */
+                w->alt_tried = 1;
+                w->dfam = w->dfam == 6 ? 4 : 6;
+                tcp_xclose(c);
+                if (w->dfam == 6)
+                    tcp_xstart6(c, w->dip6,
+                                (u16)w->port,
+                                w->secure ? w->tstage
+                                          : w->stream,
+                                w->secure
+                                    ? WS_STAGE_CAP
+                                    : WS_STREAM_CAP);
+                else
+                    tcp_xstart(c, w->dip, (u16)w->port,
+                               w->secure ? w->tstage
+                                         : w->stream,
+                               w->secure
+                                   ? WS_STAGE_CAP
+                                   : WS_STREAM_CAP);
+                w->t_start = now;
+                w->tx_t = now;
+                return;
+            }
+            if (w->direct && !w->dnsfb &&
                 !w->host6lit) {
                 /* connect-stage failure on the direct
                    route: reroute via the proxy, once,
@@ -28713,6 +29086,17 @@ static void ws_start(struct ws_conn *w,
         if (ws_slot_free(s))
             break;
     if (s < 0) {
+        /* NET-S3: every slot parked or busy - free
+           the LRU park and retry once, as the fetch
+           engines do (CONN-S1); without this a page
+           whose document connection parked could
+           never open a fourth socket */
+        cpool_evict_any();
+        for (s = TCP_NCONN - 1; s >= 0; s--)
+            if (ws_slot_free(s))
+                break;
+    }
+    if (s < 0) {
         ws_fail(w, "why=noslot");
         return;
     }
@@ -28720,28 +29104,34 @@ static void ws_start(struct ws_conn *w,
     tls_rng_bytes(0, raw, 16);
     b64_encode((const char *)raw, 16, w->key);
     /* DNS-S4: the resolver reaches the last engine.
-       A named host is resolved first (dns_engine_route,
-       the helper the DNS-S3 fetch engines share): on
-       an answer the attempt dials the address directly
-       - plain TCP for ws, TCP then a TLS handshake for
-       wss, with SNI and certificate naming still on
+       A named host is resolved first: on an answer
+       the attempt dials the address directly - plain
+       TCP for ws, TCP then a TLS handshake for wss,
+       with SNI and certificate naming still on
        w->host - and only a connect-stage failure may
        reroute it to the proxy (ws_dns_fallback). A
        resolve miss commits to the proxy here and is
        marked here, once. Literal-IP hosts never
        resolve and keep the proxy route unmarked, as
-       everywhere else. The resolver is synchronous, so
-       the launch pays at most one query: with two
-       sockets per page the second start reads the
-       cache (the DNS-S3 merging argument).
-       IPV6-S2: the decision is the shared dual-family
-       one (dns_engine_route6 - A first, AAAA when A
-       gave nothing), and a bracketed IPv6 literal
+       everywhere else. The resolver is synchronous,
+       so the launch pays at most one query per
+       family: with several sockets per page the
+       later starts read the cache (the DNS-S3
+       merging argument). NET-S3: both families
+       resolve (dns_route_he) and, when both
+       answered, the connects race (he_connect) -
+       the winner lands in phase 1 already
+       established, a dual failure commits to the
+       proxy with the one marker, and no alternate
+       slot degrades to the sequential start (the
+       progress failure path tries the other family
+       before the proxy). A bracketed IPv6 literal
        dials direct with no decision at all. */
     w->direct = 0;
     w->dip = 0;
     w->dfam = 0;
     w->dnsfb = 0;
+    w->have4 = w->have6 = w->alt_tried = 0;
     if (w->host6lit) {
         /* IPV6-S2: the literal is the whole decision -
            dial it direct, never resolve, never fall
@@ -28752,20 +29142,41 @@ static void ws_start(struct ws_conn *w,
             w->dfam = 6;
         }
     } else {
-        /* IPV6-S2: the shared dual-family decision -
-           A first, AAAA when A gave nothing */
-        int r = dns_engine_route6(w->host, &w->dip,
-                                  w->dip6);
-        if (r == ROUTE_DIRECT4) {
+        int pref = dns_route_he(w->host, &w->dip,
+                                w->dip6, &w->have4,
+                                &w->have6);
+        if (pref) {
             w->direct = 1;
-            w->dfam = 4;
-        } else if (r == ROUTE_DIRECT6) {
-            w->direct = 1;
-            w->dfam = 6;
+            w->dfam = pref;
         } else if (!web_host_is_ip4(w->host)) {
             w->dnsfb = 1;
             dns_fallback_marker(w->host);
         }
+    }
+    if (w->have4 && w->have6 && !w->host6lit) {
+        int winfam = 0;
+        int r = he_connect(s, w->dip, w->dip6, w->port,
+                           w->secure ? w->tstage
+                                     : w->stream,
+                           w->secure ? WS_STAGE_CAP
+                                     : WS_STREAM_CAP,
+                           &winfam);
+        if (r == 0) {
+            w->dfam = winfam;
+            w->t_start = rd_cntpct();
+            w->tx_t = w->t_start;
+            w->phase = 1;
+            ws_marker("start", w->id, d->url);
+            return;
+        }
+        if (r < 0) {
+            w->dnsfb = 1;
+            w->direct = 0;
+            w->dfam = 0;
+            w->have4 = w->have6 = 0;
+            dns_fallback_marker(w->host);
+        }
+        /* r == 1: sequential start below */
     }
     if (w->dfam == 6)
         tcp_xstart6(&TC[s], w->dip6, (u16)w->port,
@@ -39046,6 +39457,7 @@ struct web_pjob {
     int lit6;
     int dnsfb;
     int routed;
+    int have4, have6, alt_tried; /* NET-S3 race state */
     char cur[WEB_URL_MAX];
     char req[2048];
     int req_len;
@@ -39140,6 +39552,33 @@ static int web_slot_free(int s, int njobs)
     return 1;
 }
 
+/* NET-S3: the race's alternate-slot guard (forward
+   declared at he_connect): a slot is claimed when
+   any engine's job record names it, a TLS session
+   (busy or parked) owns it, or the serial TLS park
+   sits on it - whatever the transport state says.
+   Plain parks are checked at the call site (their
+   record lives beside the race). */
+static int he_slot_claimed(int s)
+{
+    int i;
+    if (tls_pool[s].busy || tls_pool[s].parked)
+        return 1;
+    if (g_tser_parked && tls_serial.tcpi == s)
+        return 1;
+    for (i = 0; i < JSF_MAX; i++)
+        if (jsf_jobs[i].used && jsf_jobs[i].slot == s)
+            return 1;
+    for (i = 0; i < WS_MAXCONN; i++)
+        if (ws_conns[i].used && ws_conns[i].slot == s)
+            return 1;
+    for (i = 0; i < WEB_MAXIMG; i++)
+        if (web_pjobs[i].phase != 3 &&
+            web_pjobs[i].slot == s)
+            return 1;
+    return 0;
+}
+
 /* run every queued http image job; returns the largest
    number of connections seen established at once */
 static int web_par_fetch(void)
@@ -39165,6 +39604,7 @@ static int web_par_fetch(void)
         j->lit6 = 0;    /* IPV6-S2 */
         j->dnsfb = 0;
         j->routed = 0;
+        j->have4 = j->have6 = j->alt_tried = 0;
         web_scopy(j->cur, web_imgs[i].url, WEB_URL_MAX);
     }
     while (done < njobs) {
@@ -39189,19 +39629,20 @@ static int web_par_fetch(void)
                literal keys its own via-2 route - no
                resolution, no fallback */
             if (!j->routed) {
+                int pref;
                 j->routed = 1;
                 j->via = 0;
                 j->lit6 = 0;
+                j->have4 = j->have6 = j->alt_tried = 0;
                 if (host6lit_parse(name, j->dip6)) {
                     j->via = 2;
                     j->lit6 = 1;
                 } else {
-                    int r = dns_engine_route6(
-                        name, &j->dip, j->dip6);
-                    if (r == ROUTE_DIRECT4)
-                        j->via = 1;
-                    else if (r == ROUTE_DIRECT6)
-                        j->via = 2;
+                    pref = dns_route_he(
+                        name, &j->dip, j->dip6,
+                        &j->have4, &j->have6);
+                    if (pref)
+                        j->via = pref == 6 ? 2 : 1;
                     else if (!web_host_is_ip4(name)) {
                         j->dnsfb = 1;
                         dns_fallback_marker(name);
@@ -39209,6 +39650,12 @@ static int web_par_fetch(void)
                 }
             }
             s2 = cpool_plain_find(name, port, j->via);
+            if (s2 < 0 && j->have4 && j->have6)
+                s2 = cpool_plain_find(
+                    name, port, j->via == 2 ? 1 : 2);
+            if (s2 >= 0)
+                j->via = TC[s2].v6 ? 2
+                         : (j->via ? 1 : 0);
             if (s2 >= 0) {
                 j->slot = s2;
                 TC[s2].rx = web_par_rx[s2];
@@ -39232,6 +39679,27 @@ static int web_par_fetch(void)
                 break;
             j->slot = s;
             j->reused = 0;
+            if (j->have4 && j->have6 && !j->lit6) {
+                /* NET-S3: race the families */
+                int winfam = 0;
+                int r = he_connect(s, j->dip, j->dip6,
+                                   port, web_par_rx[s],
+                                   NET_HTTP_CAP,
+                                   &winfam);
+                if (r == 0) {
+                    j->via = winfam == 6 ? 2 : 1;
+                    j->phase = 1;
+                    j->t_start = j->t_tx = rd_cntpct();
+                    continue;
+                }
+                if (r < 0) {
+                    j->dnsfb = 1;
+                    j->via = 0;
+                    j->have4 = j->have6 = 0;
+                    dns_fallback_marker(name);
+                }
+                /* r == 1: sequential start below */
+            }
             if (j->via == 2)
                 tcp_xstart6(&TC[s], j->dip6,
                             (u16)port, web_par_rx[s],
@@ -39264,6 +39732,33 @@ static int web_par_fetch(void)
             c = &TC[j->slot];
             now = rd_cntpct();
             if (c->rst) {
+                if (j->phase == 1 && j->via &&
+                    !j->dnsfb && !j->lit6 &&
+                    j->have4 && j->have6 &&
+                    !j->alt_tried) {
+                    /* NET-S3 sequential degradation:
+                       try the other family first */
+                    char name[256];
+                    int port;
+                    cpool_url_key(j->cur, name,
+                                  (int)sizeof(name),
+                                  &port);
+                    j->alt_tried = 1;
+                    j->via = j->via == 2 ? 1 : 2;
+                    tcp_xclose(c);
+                    if (j->via == 2)
+                        tcp_xstart6(c, j->dip6,
+                                    (u16)port,
+                                    web_par_rx[j->slot],
+                                    NET_HTTP_CAP);
+                    else
+                        tcp_xstart(c, j->dip,
+                                   (u16)port,
+                                   web_par_rx[j->slot],
+                                   NET_HTTP_CAP);
+                    j->t_start = j->t_tx = now;
+                    continue;
+                }
                 if (j->phase == 1 && j->via &&
                     !j->dnsfb && !j->lit6) {
                     /* DNS-S3: the direct connect was
@@ -39329,6 +39824,33 @@ static int web_par_fetch(void)
                     j->phase = 2;
                 } else if (now - j->t_tx >= 2 * freq) {
                     if (now - j->t_start >= 20 * freq) {
+                        if (j->via && !j->dnsfb &&
+                            !j->lit6 && j->have4 &&
+                            j->have6 && !j->alt_tried) {
+                            char name[256];
+                            int port;
+                            cpool_url_key(
+                                j->cur, name,
+                                (int)sizeof(name),
+                                &port);
+                            j->alt_tried = 1;
+                            j->via = j->via == 2 ? 1 : 2;
+                            tcp_xclose(c);
+                            if (j->via == 2)
+                                tcp_xstart6(
+                                    c, j->dip6,
+                                    (u16)port,
+                                    web_par_rx[j->slot],
+                                    NET_HTTP_CAP);
+                            else
+                                tcp_xstart(
+                                    c, j->dip,
+                                    (u16)port,
+                                    web_par_rx[j->slot],
+                                    NET_HTTP_CAP);
+                            j->t_start = j->t_tx = now;
+                            continue;
+                        }
                         if (j->via && !j->dnsfb &&
                             !j->lit6) {
                             /* DNS-S3: an unanswered
@@ -58234,8 +58756,9 @@ static void blk_setup(u64 base)
 #define KV_MAX_PAYLOAD 8192
 #define KV_REC_BYTES 8704 /* 17 sectors: hdr + key + payload */
 #define KV_MAXKEYS 24 /* 16 through TLS-S5; MAIL-S2's
-                         "mailacct" is key 16 - headroom
-                         for the next savers */
+                         "mailacct" is key 16, NET-S3's
+                         "dnscache" the 23rd - one slot
+                         of headroom remains */
 #define KV_ARENA 49152
 static u8 kv_rec[KV_REC_BYTES] __attribute__((aligned(16)));
 static u8 kv_ser[KV_MAX_PAYLOAD];
@@ -58488,6 +59011,161 @@ static int kv_del(const char *key)
     u_puts(key);
     u_putc('\n');
     return 0;
+}
+
+/* ---------- NET-S3: DNS cache persistence ----------
+   The A (8) and AAAA (4) positive caches persist
+   under the KV key "dnscache" (the 23rd key;
+   KV_MAXKEYS is 24): u8 version (1), u8 count, then
+   per entry u8 family (4/6), u8 name length, the
+   name, the address (4 or 16 bytes), u64 absolute
+   expiry (unix seconds, little-endian) and u64 the
+   wall clock at save time. Written through on every
+   positive cache put; negative entries are never
+   written (a reboot re-asks - the honest price of
+   not persisting failures). Without a disk the save
+   is a no-op and the caches stay session-only, as
+   before.
+   Clock accounting, stated: this guest has no RTC.
+   unix_now() is the built-in epoch plus elapsed
+   until TIME-S1 syncs it from the proxy, so a wall
+   clock read at load can be BEHIND the save-time
+   clock of a previous boot (both anchored at the
+   built-in epoch, the save later in its session).
+   The remaining TTL is therefore folded as: when
+   now >= saved_at, remaining = expiry - now (the
+   synced-clock case, exact); when now < saved_at
+   (the clock plainly reset), remaining = expiry -
+   saved_at (the remaining the entry had when it
+   was written - it does not gain life from the
+   reset, and the powered-off interval is simply
+   not counted, there being no clock to count it
+   with). Either way the restored remaining is
+   clamped to DNS_TTL_MAX and an entry at or past
+   expiry is dropped, never resurrected. */
+static void dns_cache_persist(void)
+{
+    static u8 buf[2048];
+    int i, n = 0, count = 0;
+    u64 now_e = elapsed_sec(), now_u = unix_now();
+    if (!g_store_ok)
+        return;
+    buf[n++] = 1;
+    buf[n++] = 0; /* count, patched below */
+    for (i = 0; i < DNS_CACHE_N; i++) {
+        struct dns_ent *e = &g_dns_cache[i];
+        int nl = 0;
+        if (!e->name[0] || e->neg || now_e >= e->expiry)
+            continue;
+        while (e->name[nl])
+            nl++;
+        buf[n++] = 4;
+        buf[n++] = (u8)nl;
+        net_copy(buf + n, (const u8 *)e->name, nl);
+        n += nl;
+        put32be(buf + n, e->ip);
+        n += 4;
+        kv_put64(buf + n,
+                 now_u + (e->expiry - now_e));
+        n += 8;
+        kv_put64(buf + n, now_u);
+        n += 8;
+        count++;
+    }
+    for (i = 0; i < DNS6_CACHE_N; i++) {
+        struct dns6_ent *e = &g_dns6_cache[i];
+        int nl = 0;
+        if (!e->name[0] || e->neg || now_e >= e->expiry)
+            continue;
+        while (e->name[nl])
+            nl++;
+        buf[n++] = 6;
+        buf[n++] = (u8)nl;
+        net_copy(buf + n, (const u8 *)e->name, nl);
+        n += nl;
+        net_copy(buf + n, e->ip6, 16);
+        n += 16;
+        kv_put64(buf + n,
+                 now_u + (e->expiry - now_e));
+        n += 8;
+        kv_put64(buf + n, now_u);
+        n += 8;
+        count++;
+    }
+    buf[1] = (u8)count;
+    kv_put("dnscache", buf, n);
+}
+
+/* restore persisted positive entries (store_load_all);
+   returns the restored count, or -1 on a malformed
+   blob (the caches then stay empty - a corrupt
+   record must not invent addresses). Entries are
+   inserted directly, not through the puts, so the
+   restore does not rewrite the record it read. */
+static int dns_cache_parse(const u8 *p, int len)
+{
+    int i, n, off = 2, kept = 0;
+    u64 now_u = unix_now(), now_e = elapsed_sec();
+    if (len < 2 || p[0] != 1)
+        return -1;
+    n = p[1];
+    if (n > DNS_CACHE_N + DNS6_CACHE_N)
+        return -1;
+    for (i = 0; i < n; i++) {
+        int fam, nl, alen;
+        char name[128];
+        u64 expiry, saved, remain;
+        if (off + 2 > len)
+            return -1;
+        fam = p[off];
+        nl = p[off + 1];
+        off += 2;
+        if ((fam != 4 && fam != 6) || nl < 1 ||
+            nl > 127)
+            return -1;
+        alen = fam == 4 ? 4 : 16;
+        if (off + nl + alen + 16 > len)
+            return -1;
+        net_copy((u8 *)name, p + off, nl);
+        name[nl] = 0;
+        off += nl;
+        expiry = kv_get64(p + off + alen);
+        saved = kv_get64(p + off + alen + 8);
+        if (now_u >= saved)
+            remain = expiry > now_u ?
+                     expiry - now_u : 0;
+        else
+            remain = expiry > saved ?
+                     expiry - saved : 0;
+        if (remain > DNS_TTL_MAX)
+            remain = DNS_TTL_MAX;
+        if (remain > 0) {
+            if (fam == 4) {
+                struct dns_ent *e =
+                    &g_dns_cache[g_dns_rr];
+                g_dns_rr =
+                    (g_dns_rr + 1) % DNS_CACHE_N;
+                net_copy((u8 *)e->name,
+                         (const u8 *)name, nl + 1);
+                e->ip = get32be(p + off);
+                e->neg = 0;
+                e->expiry = now_e + remain;
+            } else {
+                struct dns6_ent *e =
+                    &g_dns6_cache[g_dns6_rr];
+                g_dns6_rr =
+                    (g_dns6_rr + 1) % DNS6_CACHE_N;
+                net_copy((u8 *)e->name,
+                         (const u8 *)name, nl + 1);
+                net_copy(e->ip6, p + off, 16);
+                e->neg = 0;
+                e->expiry = now_e + remain;
+            }
+            kept++;
+        }
+        off += alen + 16;
+    }
+    return kept;
 }
 
 /* ---------- IME-S2: the pinyin learning table ----------
@@ -61677,6 +62355,18 @@ static void store_load_all(void)
     p = kv_get("webstore", &len);
     if (p)
         ws_load_local(p, len);
+    /* NET-S3: the persisted DNS positive caches
+       (expired entries dropped on the way in; the
+       clock folding is stated at dns_cache_parse) */
+    p = kv_get("dnscache", &len);
+    if (p) {
+        int dn = dns_cache_parse(p, len);
+        if (dn >= 0) {
+            u_puts("UI LOAD dnscache n=");
+            u_dec((u64)dn);
+            u_putc('\n');
+        }
+    }
     /* HIST-S1: the browser's persistent history and
        bookmarks */
     p = kv_get("webhist", &len);

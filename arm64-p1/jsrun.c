@@ -9041,7 +9041,11 @@ extern int js_host_ws_url(const char *ref, char *out,
                           int cap);
 extern void js_host_ws_reset(void);
 
-#define JS_WS_MAXCONN 2
+/* NET-S3: 2 -> 8 sockets per page, matching the
+   engine's WS_MAXCONN (ui.c states the resource
+   accounting; the 4-slot transport ceiling is
+   unchanged) */
+#define JS_WS_MAXCONN 8
 #define JS_WS_URL_MAX 512
 #define JS_WS_MAXSEND 4
 #define JS_WS_MAXLST 4
