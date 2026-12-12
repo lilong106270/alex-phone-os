@@ -20480,13 +20480,14 @@ static struct web_anim web_anims[WEB_MAXIMG];
    and drawing on it is a no-op. dw/dh are the display
    size the layout line uses (CSS size, else bitmap
    size, capped to the text column). */
-#define WEB_MAXCANVAS 8
+#define WEB_MAXCANVAS 64 /* SVG-S1: icons are many */
 #define WEB_CANVAS_POOL_PX (1024 * 1024)
 #define WEB_CANVAS_DIM_MAX 1024
 static u32 web_canvas_pool[WEB_CANVAS_POOL_PX];
 static int g_web_canvas_pool_used;
 struct web_canvas {
     int node;      /* dom_nodes index of the <canvas> */
+    int kind;      /* 0 canvas, 1 svg (SVG-S1) */
     int w, h;      /* bitmap size */
     int dw, dh;    /* display size */
     int off;       /* pool offset in pixels, -1 = none */
@@ -29917,6 +29918,30 @@ static int web_ci_contains(const char *hay, const char *needle)
    skipped as balanced blocks. */
 struct web_cssdecl {
     int has_color, color;
+    /* SVG-S1: paint-server values for inline SVG; the
+       HTML cascade (css_apply) ignores these, the SVG
+       renderer reads them from rules/style attributes */
+    int has_scolor;
+    u32 scolor;
+    int has_sfill, sfill_kind, sfill_fb_has;
+    u32 sfill_rgba, sfill_fb;
+    char sfill_url[40];
+    int has_sstroke, sstroke_kind, sstroke_fb_has;
+    u32 sstroke_rgba, sstroke_fb;
+    char sstroke_url[40];
+    int has_ssw, ssw; /* stroke-width, milli user units */
+    int has_sfop, sfop, has_ssop, ssop; /* percent */
+    int has_srule, srule; /* fill-rule: 1 evenodd */
+    int has_scap, scap, has_sjoin, sjoin;
+    int has_smiter, smiter; /* milli */
+    int has_sdash, sdash_n, sdash[8];
+    int has_sdashoff, sdashoff; /* milli */
+    int has_sstopc;
+    u32 sstopc;
+    int has_sstopo, sstopo; /* percent */
+    int has_sanchor, sanchor; /* 0 start 1 middle 2 end */
+    int has_sclip;
+    char sclip[40];
     int has_bg, bg;
     /* CSS-S5: font-size keeps its unit - kind 1 absolute
        (fs_val = px*1000), 2 em / 3 rem / 4 percent
@@ -32235,6 +32260,410 @@ static int css_grid_areas(const char *v,
     return nn;
 }
 
+/* ---------- SVG-S1 shared value parsing ----------
+   Colors as straight-alpha RGBA8888 (a<<24|r<<16|g<<8|b,
+   the canvas surface packing); numbers as milli fixed
+   point. Used by the CSS declaration parser below and by
+   the SVG renderer (presentation attributes). */
+static const struct {
+    const char *name;
+    unsigned rgb;
+} svg_color_names[] = {
+    {"black", 0x000000}, {"silver", 0xC0C0C0},
+    {"gray", 0x808080}, {"grey", 0x808080},
+    {"white", 0xFFFFFF}, {"maroon", 0x800000},
+    {"red", 0xFF0000}, {"purple", 0x800080},
+    {"fuchsia", 0xFF00FF}, {"green", 0x008000},
+    {"lime", 0x00FF00}, {"olive", 0x808000},
+    {"yellow", 0xFFFF00}, {"navy", 0x000080},
+    {"blue", 0x0000FF}, {"teal", 0x008080},
+    {"aqua", 0x00FFFF}, {"cyan", 0x00FFFF},
+    {"magenta", 0xFF00FF}, {"orange", 0xFFA500},
+    {"pink", 0xFFC0CB}, {"brown", 0xA52A2A},
+    {"gold", 0xFFD700}, {"violet", 0xEE82EE},
+    {"indigo", 0x4B0082}, {"coral", 0xFF7F50},
+    {"salmon", 0xFA8072}, {"khaki", 0xF0E68C},
+    {"beige", 0xF5F5DC}, {"ivory", 0xFFFFF0},
+    {"turquoise", 0x40E0D0}, {"tan", 0xD2B48C},
+    {"skyblue", 0x87CEEB}, {"steelblue", 0x4682B4},
+    {"seagreen", 0x2E8B57}, {"forestgreen", 0x228B22},
+    {"darkgreen", 0x006400}, {"darkblue", 0x00008B},
+    {"darkred", 0x8B0000}, {"darkgray", 0xA9A9A9},
+    {"darkgrey", 0xA9A9A9}, {"lightgray", 0xD3D3D3},
+    {"lightgrey", 0xD3D3D3}, {"lightblue", 0xADD8E6},
+    {"lightgreen", 0x90EE90}, {"crimson", 0xDC143C},
+    {"tomato", 0xFF6347}, {"royalblue", 0x4169E1},
+    {"midnightblue", 0x191970}, {"slategray", 0x708090},
+    {"dimgray", 0x696969}, {"whitesmoke", 0xF5F5F5},
+    {"snow", 0xFFFAFA}, {"azure", 0xF0FFFF},
+    {"lavender", 0xE6E6FA}, {"plum", 0xDDA0DD},
+    {"orchid", 0xDA70D6}, {"chocolate", 0xD2691E},
+    {"darkorange", 0xFF8C00}, {"darkviolet", 0x9400D3},
+    {"deepskyblue", 0x00BFFF}, {"dodgerblue", 0x1E90FF},
+    {"firebrick", 0xB22222}, {"goldenrod", 0xDAA520},
+    {"hotpink", 0xFF69B4}, {"lawngreen", 0x7CFC00},
+    {"lightcoral", 0xF08080}, {"lightpink", 0xFFB6C1},
+    {"lightsalmon", 0xFFA07A}, {"lightskyblue", 0x87CEFA},
+    {"lightyellow", 0xFFFFE0}, {"limegreen", 0x32CD32},
+    {"mediumblue", 0x0000CD}, {"mediumseagreen", 0x3CB371},
+    {"mediumslateblue", 0x7B68EE},
+    {"mediumturquoise", 0x48D1CC},
+    {"mediumvioletred", 0xC71585}, {"mistyrose", 0xFFE4E1},
+    {"moccasin", 0xFFE4B5}, {"oldlace", 0xFDF5E6},
+    {"olivedrab", 0x6B8E23}, {"orangered", 0xFF4500},
+    {"palegreen", 0x98FB98}, {"paleturquoise", 0xAFEEEE},
+    {"palevioletred", 0xDB7093}, {"papayawhip", 0xFFEFD5},
+    {"peachpuff", 0xFFDAB9}, {"peru", 0xCD853F},
+    {"powderblue", 0xB0E0E6}, {"rosybrown", 0xBC8F8F},
+    {"royalblue2", 0x4169E1}, {"saddlebrown", 0x8B4513},
+    {"sandybrown", 0xF4A460}, {"sienna", 0xA0522D},
+    {"skyblue2", 0x87CEEB}, {"slateblue", 0x6A5ACD},
+    {"slategrey", 0x708090}, {"springgreen", 0x00FF7F},
+    {"steelblue2", 0x4682B4}, {"thistle", 0xD8BFD8},
+    {"wheat", 0xF5DEB3}, {"yellowgreen", 0x9ACD32},
+    {"aliceblue", 0xF0F8FF}, {"antiquewhite", 0xFAEBD7},
+    {"aquamarine", 0x7FFFD4}, {"bisque", 0xFFE4C4},
+    {"blanchedalmond", 0xFFEBCD}, {"blueviolet", 0x8A2BE2},
+    {"burlywood", 0xDEB887}, {"cadetblue", 0x5F9EA0},
+    {"chartreuse", 0x7FFF00}, {"cornflowerblue", 0x6495ED},
+    {"cornsilk", 0xFFF8DC}, {"darkcyan", 0x008B8B},
+    {"darkgoldenrod", 0xB8860B}, {"darkkhaki", 0xBDB76B},
+    {"darkmagenta", 0x8B008B}, {"darkolivegreen", 0x556B2F},
+    {"darkorchid", 0x9932CC}, {"darksalmon", 0xE9967A},
+    {"darkseagreen", 0x8FBC8F}, {"darkslateblue", 0x483D8B},
+    {"darkslategray", 0x2F4F4F}, {"darkturquoise", 0x00CED1},
+    {"deeppink", 0xFF1493}, {"dimgrey", 0x696969},
+    {"floralwhite", 0xFFFAF0}, {"gainsboro", 0xDCDCDC},
+    {"ghostwhite", 0xF8F8FF}, {"greenyellow", 0xADFF2F},
+    {"honeydew", 0xF0FFF0}, {"indianred", 0xCD5C5C},
+    {"lavenderblush", 0xFFF0F5}, {"lemonchiffon", 0xFFFACD},
+    {"lightcyan", 0xE0FFFF}, {"lightgoldenrodyellow", 0xFAFAD2},
+    {"lightseagreen", 0x20B2AA}, {"lightsteelblue", 0xB0C4DE},
+    {"linen", 0xFAF0E6}, {"mediumaquamarine", 0x66CDAA},
+    {"mediumorchid", 0xBA55D3}, {"mediumpurple", 0x9370DB},
+    {"mediumspringgreen", 0x00FA9A}, {"mintcream", 0xF5FFFA},
+    {"navajowhite", 0xFFDEAD}, {"navy2", 0x000080},
+    {"rebeccapurple", 0x663399}, {"seashell", 0xFFF5EE},
+    {"darkslategrey", 0x2F4F4F}, {"lightslategray", 0x778899},
+    {"lightslategrey", 0x778899}, {"slategrey2", 0x708090},
+};
+
+static int svg_is_sep(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' ||
+           c == '\r' || c == ',';
+}
+
+static void svg_skip_sep(const char **pp)
+{
+    while (**pp && svg_is_sep(**pp))
+        (*pp)++;
+}
+
+/* one SVG/CSS number -> milli fixed point; separators
+   before it are skipped. Returns 1 on success. */
+static int svg_num(const char **pp, int *out)
+{
+    const char *p = *pp;
+    int neg = 0, any = 0;
+    long long ip = 0, frac = 0;
+    int fdig = 0;
+    svg_skip_sep(&p);
+    if (*p == '+' || *p == '-') {
+        neg = (*p == '-');
+        p++;
+    }
+    while (*p >= '0' && *p <= '9') {
+        ip = ip * 10 + (*p - '0');
+        if (ip > 100000000LL)
+            ip = 100000000LL;
+        p++;
+        any = 1;
+    }
+    if (*p == '.') {
+        p++;
+        while (*p >= '0' && *p <= '9') {
+            if (fdig < 6) {
+                frac = frac * 10 + (*p - '0');
+                fdig++;
+            }
+            p++;
+            any = 1;
+        }
+    }
+    if (!any)
+        return 0;
+    while (fdig < 3) {
+        frac *= 10;
+        fdig++;
+    }
+    while (fdig > 3) {
+        frac = (frac + 5) / 10;
+        fdig--;
+    }
+    ip = ip * 1000 + frac;
+    if (*p == 'e' || *p == 'E') {
+        const char *q = p + 1;
+        int eneg = 0, ev = 0, eany = 0;
+        if (*q == '+' || *q == '-') {
+            eneg = (*q == '-');
+            q++;
+        }
+        while (*q >= '0' && *q <= '9') {
+            ev = ev * 10 + (*q - '0');
+            if (ev > 9)
+                ev = 9;
+            q++;
+            eany = 1;
+        }
+        if (eany) {
+            p = q;
+            while (ev-- > 0)
+                ip = eneg ? ip / 10 : ip * 10;
+        }
+    }
+    if (ip > 2000000000LL)
+        ip = 2000000000LL;
+    *out = (int)(neg ? -ip : ip);
+    *pp = p;
+    return 1;
+}
+
+/* percent or 0..1 fraction -> percent 0..100 (clamped) */
+static int svg_opacity_pct(const char *s)
+{
+    const char *p = s;
+    int v;
+    if (!svg_num(&p, &v))
+        return -1;
+    svg_skip_sep(&p);
+    if (*p == '%')
+        v = v / 1000;
+    else
+        v = v / 10; /* 0.5 -> 500 milli -> 50 */
+    if (v < 0)
+        v = 0;
+    if (v > 100)
+        v = 100;
+    return v;
+}
+
+static int svg_hexval(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* parse a color at s (leading space ok); on success *rgba
+   is set and *endp (if given) points past the color.
+   Handles #rgb/#rgba/#rrggbb/#rrggbbaa, rgb()/rgba()
+   comma and space/slash forms with numbers or percents,
+   the named table, and transparent. currentColor and
+   none are the caller's business. */
+static int svg_color_parse(const char *s, u32 *rgba,
+                           const char **endp)
+{
+    const char *p = s;
+    int i;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p == '#') {
+        int digs[8], n = 0;
+        p++;
+        while (n < 8 && svg_hexval(p[n]) >= 0) {
+            digs[n] = svg_hexval(p[n]);
+            n++;
+        }
+        if (n == 3 || n == 4) {
+            int r = digs[0] * 17, g = digs[1] * 17,
+                b = digs[2] * 17;
+            int a = n == 4 ? digs[3] * 17 : 255;
+            *rgba = ((u32)a << 24) | ((u32)r << 16) |
+                    ((u32)g << 8) | (u32)b;
+        } else if (n == 6 || n == 8) {
+            int r = digs[0] * 16 + digs[1];
+            int g = digs[2] * 16 + digs[3];
+            int b = digs[4] * 16 + digs[5];
+            int a = n == 8 ? digs[6] * 16 + digs[7] : 255;
+            *rgba = ((u32)a << 24) | ((u32)r << 16) |
+                    ((u32)g << 8) | (u32)b;
+        } else {
+            return 0;
+        }
+        if (endp)
+            *endp = p + n;
+        return 1;
+    }
+    if ((p[0] == 'r' || p[0] == 'R') &&
+        (p[1] == 'g' || p[1] == 'G') &&
+        (p[2] == 'b' || p[2] == 'B')) {
+        const char *q = p + 3;
+        int ch[3], alpha = 255, k;
+        if (*q == 'a' || *q == 'A')
+            q++;
+        while (*q == ' ')
+            q++;
+        if (*q != '(')
+            return 0;
+        q++;
+        for (k = 0; k < 3; k++) {
+            int v;
+            if (!svg_num(&q, &v))
+                return 0;
+            svg_skip_sep(&q);
+            if (*q == '%') {
+                q++;
+                v = v * 255 / 100000;
+            } else {
+                v = v / 1000;
+            }
+            if (v < 0)
+                v = 0;
+            if (v > 255)
+                v = 255;
+            ch[k] = v;
+            svg_skip_sep(&q);
+        }
+        if (*q == '/') {
+            q++;
+            alpha = svg_opacity_pct(q) * 255 / 100;
+            while (*q && *q != ')')
+                q++;
+        } else if (*q != ')') {
+            int pc = svg_opacity_pct(q);
+            if (pc >= 0)
+                alpha = pc * 255 / 100;
+            while (*q && *q != ')')
+                q++;
+        }
+        if (*q == ')')
+            q++;
+        *rgba = ((u32)alpha << 24) | ((u32)ch[0] << 16) |
+                ((u32)ch[1] << 8) | (u32)ch[2];
+        if (endp)
+            *endp = q;
+        return 1;
+    }
+    {
+        char name[24];
+        int n = 0;
+        while (p[n] && ((p[n] >= 'a' && p[n] <= 'z') ||
+                        (p[n] >= 'A' && p[n] <= 'Z')) &&
+               n < 23) {
+            char c = p[n];
+            if (c >= 'A' && c <= 'Z')
+                c = (char)(c + 32);
+            name[n++] = c;
+        }
+        name[n] = 0;
+        if (n == 0)
+            return 0;
+        if (s_eq(name, "transparent")) {
+            *rgba = 0;
+            if (endp)
+                *endp = p + n;
+            return 1;
+        }
+        for (i = 0; i < (int)(sizeof svg_color_names /
+                              sizeof svg_color_names[0]);
+             i++) {
+            if (s_eq(name, svg_color_names[i].name)) {
+                *rgba = 0xFF000000u |
+                        svg_color_names[i].rgb;
+                if (endp)
+                    *endp = p + n;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* a fill/stroke paint value: none | currentColor | color |
+   url(#id) [fallback-color]. kind: 0 none, 1 color,
+   2 url reference, 3 currentColor. */
+static int svg_paint_parse(const char *s, int *kind,
+                           u32 *rgba, char *url, int urlcap,
+                           u32 *fb, int *fb_has)
+{
+    const char *p = s;
+    *fb_has = 0;
+    *fb = 0;
+    if (urlcap > 0)
+        url[0] = 0;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (s_eq(p, "none")) {
+        *kind = 0;
+        return 1;
+    }
+    if (s_eq(p, "currentcolor") ||
+        s_eq(p, "currentColor")) {
+        *kind = 3;
+        return 1;
+    }
+    if ((p[0] == 'u' || p[0] == 'U') &&
+        (p[1] == 'r' || p[1] == 'R') &&
+        (p[2] == 'l' || p[2] == 'L')) {
+        const char *q = p + 3;
+        int n = 0;
+        while (*q == ' ')
+            q++;
+        if (*q != '(')
+            return 0;
+        q++;
+        while (*q == ' ' || *q == '"' || *q == '\'')
+            q++;
+        if (*q != '#')
+            return 0; /* external refs unsupported */
+        q++;
+        while (*q && *q != ')' && *q != '"' &&
+               *q != '\'' && *q != ' ') {
+            if (n < urlcap - 1)
+                url[n++] = *q;
+            q++;
+        }
+        url[n] = 0;
+        while (*q && *q != ')')
+            q++;
+        if (*q == ')')
+            q++;
+        *kind = 2;
+        /* optional fallback color after the reference */
+        {
+            u32 c;
+            const char *e;
+            if (svg_color_parse(q, &c, &e)) {
+                *fb = c;
+                *fb_has = 1;
+            } else {
+                const char *r = q;
+                while (*r == ' ')
+                    r++;
+                if (s_eq(r, "none")) {
+                    *fb_has = 2; /* fallback none */
+                }
+            }
+        }
+        return 1;
+    }
+    {
+        u32 c;
+        const char *e;
+        if (svg_color_parse(p, &c, &e)) {
+            *kind = 1;
+            *rgba = c;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void css_apply_decl(struct web_cssdecl *d,
                            const char *prop, const char *val)
 {
@@ -32244,6 +32673,13 @@ static void css_apply_decl(struct web_cssdecl *d,
         if (c >= 0) {
             d->has_color = 1;
             d->color = c;
+        }
+        {
+            u32 rgba;
+            if (svg_color_parse(val, &rgba, 0)) {
+                d->has_scolor = 1;
+                d->scolor = rgba;
+            }
         }
     } else if (s_eq(prop, "background-color") ||
                s_eq(prop, "background")) {
@@ -33197,11 +33633,125 @@ static void css_apply_decl(struct web_cssdecl *d,
             d->gjself = -1;
         else
             d->has_gjself = 0;
+    } else if (s_eq(prop, "fill")) {
+        if (svg_paint_parse(val, &d->sfill_kind,
+                            &d->sfill_rgba, d->sfill_url,
+                            (int)sizeof d->sfill_url,
+                            &d->sfill_fb,
+                            &d->sfill_fb_has))
+            d->has_sfill = 1;
+    } else if (s_eq(prop, "stroke")) {
+        if (svg_paint_parse(val, &d->sstroke_kind,
+                            &d->sstroke_rgba,
+                            d->sstroke_url,
+                            (int)sizeof d->sstroke_url,
+                            &d->sstroke_fb,
+                            &d->sstroke_fb_has))
+            d->has_sstroke = 1;
+    } else if (s_eq(prop, "stroke-width")) {
+        const char *p = val;
+        int v;
+        if (svg_num(&p, &v) && v >= 0) {
+            d->has_ssw = 1;
+            d->ssw = v;
+        }
+    } else if (s_eq(prop, "fill-opacity")) {
+        int v = svg_opacity_pct(val);
+        if (v >= 0) {
+            d->has_sfop = 1;
+            d->sfop = v;
+        }
+    } else if (s_eq(prop, "stroke-opacity")) {
+        int v = svg_opacity_pct(val);
+        if (v >= 0) {
+            d->has_ssop = 1;
+            d->ssop = v;
+        }
+    } else if (s_eq(prop, "fill-rule")) {
+        if (s_eq(val, "evenodd")) {
+            d->has_srule = 1;
+            d->srule = 1;
+        } else if (s_eq(val, "nonzero")) {
+            d->has_srule = 1;
+            d->srule = 0;
+        }
+    } else if (s_eq(prop, "stroke-linecap")) {
+        if (s_eq(val, "butt") || s_eq(val, "round") ||
+            s_eq(val, "square")) {
+            d->has_scap = 1;
+            d->scap = s_eq(val, "round") ? 1 :
+                      s_eq(val, "square") ? 2 : 0;
+        }
+    } else if (s_eq(prop, "stroke-linejoin")) {
+        if (s_eq(val, "miter") || s_eq(val, "round") ||
+            s_eq(val, "bevel")) {
+            d->has_sjoin = 1;
+            d->sjoin = s_eq(val, "round") ? 1 :
+                       s_eq(val, "bevel") ? 2 : 0;
+        }
+    } else if (s_eq(prop, "stroke-miterlimit")) {
+        const char *p = val;
+        int v;
+        if (svg_num(&p, &v) && v >= 1000) {
+            d->has_smiter = 1;
+            d->smiter = v;
+        }
+    } else if (s_eq(prop, "stroke-dasharray")) {
+        if (s_eq(val, "none")) {
+            d->has_sdash = 1;
+            d->sdash_n = 0;
+        } else {
+            const char *p = val;
+            int n = 0, v;
+            while (n < 8 && svg_num(&p, &v)) {
+                if (v < 0)
+                    v = 0;
+                d->sdash[n++] = v;
+            }
+            if (n > 0) {
+                d->has_sdash = 1;
+                d->sdash_n = n;
+            }
+        }
+    } else if (s_eq(prop, "stroke-dashoffset")) {
+        const char *p = val;
+        int v;
+        if (svg_num(&p, &v)) {
+            d->has_sdashoff = 1;
+            d->sdashoff = v;
+        }
+    } else if (s_eq(prop, "stop-color")) {
+        u32 rgba;
+        if (svg_color_parse(val, &rgba, 0)) {
+            d->has_sstopc = 1;
+            d->sstopc = rgba;
+        }
+    } else if (s_eq(prop, "stop-opacity")) {
+        int v = svg_opacity_pct(val);
+        if (v >= 0) {
+            d->has_sstopo = 1;
+            d->sstopo = v;
+        }
+    } else if (s_eq(prop, "text-anchor")) {
+        if (s_eq(val, "start") || s_eq(val, "middle") ||
+            s_eq(val, "end")) {
+            d->has_sanchor = 1;
+            d->sanchor = s_eq(val, "middle") ? 1 :
+                         s_eq(val, "end") ? 2 : 0;
+        }
+    } else if (s_eq(prop, "clip-path")) {
+        int kind, fb_has;
+        u32 rgba, fb;
+        char url[40];
+        if (svg_paint_parse(val, &kind, &rgba, url,
+                            (int)sizeof url, &fb,
+                            &fb_has) &&
+            kind == 2) {
+            d->has_sclip = 1;
+            web_scopy(d->sclip, url,
+                      (int)sizeof d->sclip);
+        }
     }
-    /* grid-auto-flow: only the row flow exists in
-       this engine; the property is parsed over like
-       any other outside the subset. Any other
-       property: outside the CSS-S1 subset, ignored */
 }
 
 static void css_parse_decls(const u8 *s, int len,
@@ -35667,6 +36217,10 @@ static void dom_canvas_line(int node, int line);
 static void dom_audio_branch(const u8 *s, int p, int tend,
                              const u8 *inner, int ilen);
 static void dom_audio_line(int node, int line);
+/* SVG-S1 */
+static void dom_svg_branch(const u8 *s, int p, int tend,
+                           const u8 *inner, int ilen);
+static void dom_svg_line(int node, int line);
 
 static int web_canvas_find(int node)
 {
@@ -35808,6 +36362,7 @@ int dom_canvas_ensure(int node)
         slot = g_web_ncanvas++;
         C = &web_canvases[slot];
         C->node = node;
+        C->kind = 0;
         C->w = -1;
         C->h = -1;
         C->dw = 0;
@@ -35816,6 +36371,8 @@ int dom_canvas_ensure(int node)
         C->cap = 0;
     }
     C = &web_canvases[slot];
+    if (C->kind == 1)
+        return slot; /* SVG-S1: renderer owns the size */
     w = web_canvas_attr_dim(node, "width", 300);
     h = web_canvas_attr_dim(node, "height", 150);
     if (w > WEB_CANVAS_DIM_MAX)
@@ -41868,6 +42425,3174 @@ static void dom_audio_branch(const u8 *s, int p, int tend,
     g_dom_cur = node;
 }
 static void dom_audio_line(int node, int line)
+{
+    if (node > 0 && node < g_dom_nnodes)
+        dom_nodes[node].line1 = line;
+}
+/* ================= SVG-S1: inline SVG =================
+   Static rendering subset. The <svg> element is a
+   replaced-element line (the <canvas> pattern) carrying
+   a surface from the canvas registry (kind=1); the
+   subtree is kept in the DOM and re-rendered on every
+   parse/relayout, so script mutations and :hover styles
+   are picked up (stated cost: icons re-rasterize per
+   relayout). Rasterization reuses the CANVAS-S1/S2
+   integer rasterizer (4x4 supersampling, paint
+   descriptors for gradients, clip mask).
+   Stated subset boundaries: block-row layout (no inline
+   flow placement); presentation attributes + style
+   attribute + stylesheet rules through the shared
+   selector engine (rule values were lowercased by the
+   CSS parser, so url(#id) ids in stylesheets must be
+   lowercase; presentation attributes keep case);
+   linear/radial gradients (pad spread only), no pattern
+   fill (fallback color honoured), no SMIL, no script
+   interaction beyond DOM presence, same-document <use>
+   only, clipPath in userSpaceOnUse only, group opacity
+   as an alpha product (not offscreen compositing),
+   stroke width under non-uniform scale by mean axis,
+   text glyphs axis-aligned under rotation. Attribute
+   names arrive truncated to 15 chars by the DOM
+   (viewBox -> "viewbox", preserveAspectRatio ->
+   "preserveaspectr"); at most 8 attributes per element
+   survive capture, in source order. */
+static int dom_build_elem(const char *name, const u8 *s,
+                          int p, int tend);
+
+#define SVG_MAXPTS 16384
+#define SVG_MAXSUB 256
+static int svg_pts[SVG_MAXPTS * 2]; /* device milli */
+static int svg_starts[SVG_MAXSUB];
+static int svg_lens[SVG_MAXSUB];
+static int svg_closed[SVG_MAXSUB];
+static int svg_npts, svg_nsub;
+static int svg_opt[SVG_MAXPTS * 2]; /* stroke outline */
+static int svg_ostarts[SVG_MAXSUB];
+static int svg_olens[SVG_MAXSUB];
+static int svg_nopts, svg_nosub;
+static int g_svg_shapes;
+static int g_svg_clip_ver;
+
+struct svg_style {
+    int fill_kind; /* 0 none 1 color 2 url 3 currentColor */
+    u32 fill_rgba, fill_fb;
+    int fill_fb_has;
+    char fill_url[40];
+    int stroke_kind;
+    u32 stroke_rgba, stroke_fb;
+    int stroke_fb_has;
+    char stroke_url[40];
+    int sw;         /* stroke-width milli user units */
+    int fill_op;    /* percent */
+    int stroke_op;  /* percent */
+    int op;         /* own opacity percent */
+    int evenodd;
+    int linecap;    /* 0 butt 1 round 2 square */
+    int linejoin;   /* 0 miter 1 round 2 bevel */
+    int miter;      /* milli */
+    int dash_n;
+    int dash[8];    /* milli user units */
+    int dash_off;   /* milli */
+    u32 color;      /* currentColor basis */
+    int font;       /* font-size milli user units */
+    int anchor;     /* 0 start 1 middle 2 end */
+    int vis;        /* 1 hidden */
+    int disp_none;
+    int has_clip;
+    char clip_url[40];
+    u32 stop_color;
+    int stop_op;    /* percent */
+};
+
+static void svg_style_init(struct svg_style *st)
+{
+    int i;
+    for (i = 0; i < (int)sizeof *st; i++)
+        ((char *)st)[i] = 0;
+    st->fill_kind = 1;
+    st->fill_rgba = 0xFF000000u;
+    st->stroke_kind = 0;
+    st->sw = 1000;
+    st->fill_op = 100;
+    st->stroke_op = 100;
+    st->op = 100;
+    st->miter = 4000;
+    st->color = 0xFF000000u;
+    st->font = 16000;
+    st->stop_color = 0xFF000000u;
+    st->stop_op = 100;
+}
+
+/* sin table 0..90 degrees, x100000 */
+static const int svg_sin_tab[91] = {
+    0, 1745, 3490, 5234, 6976, 8716, 10453, 12187,
+    13917, 15643, 17365, 19081, 20791, 22495, 24192,
+    25882, 27564, 29237, 30902, 32557, 34202, 35837,
+    37461, 39073, 40674, 42262, 43837, 45399, 46947,
+    48481, 50000, 51504, 52992, 54464, 55919, 57358,
+    58779, 60182, 61566, 62932, 64279, 65606, 66913,
+    68199, 69466, 70711, 71934, 73135, 74314, 75471,
+    76604, 77715, 78801, 79864, 80902, 81915, 82904,
+    83867, 84805, 85717, 86603, 87462, 88295, 89101,
+    89879, 90631, 91355, 92050, 92718, 93358, 93969,
+    94552, 95106, 95630, 96126, 96593, 97030, 97437,
+    97815, 98163, 98481, 98769, 99027, 99255, 99452,
+    99619, 99756, 99863, 99939, 99985, 100000
+};
+/* sin of milli-degrees, x100000 */
+static int svg_sin(int millideg)
+{
+    int d = millideg % 360000, sign = 1, deg, frac;
+    if (d < 0)
+        d += 360000;
+    if (d >= 180000) {
+        sign = -1;
+        d -= 180000;
+    }
+    if (d > 90000)
+        d = 180000 - d;
+    deg = d / 1000;
+    frac = d % 1000;
+    if (deg >= 90)
+        return sign * 100000;
+    return sign * (svg_sin_tab[deg] +
+                   (svg_sin_tab[deg + 1] -
+                    svg_sin_tab[deg]) *
+                       frac / 1000);
+}
+static int svg_cos(int millideg)
+{
+    return svg_sin(millideg + 90000);
+}
+/* acos of milli cosine -> milli-degrees 0..180000 */
+static int svg_acos(int cosmilli)
+{
+    int lo = 0, hi = 180000;
+    if (cosmilli >= 1000)
+        return 0;
+    if (cosmilli <= -1000)
+        return 180000;
+    while (hi - lo > 10) {
+        int mid = (lo + hi) / 2;
+        if (svg_cos(mid) / 100 > cosmilli)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return (lo + hi) / 2;
+}
+
+/* matrix compose: R = P after L (L applied first).
+   a..d milli units, e/f milli-px. */
+static void svg_mat_mul(const int *P, const int *L, int *R)
+{
+    int r[6];
+    r[0] = (int)(((long long)P[0] * L[0] +
+                  (long long)P[2] * L[1]) /
+                 1000);
+    r[1] = (int)(((long long)P[1] * L[0] +
+                  (long long)P[3] * L[1]) /
+                 1000);
+    r[2] = (int)(((long long)P[0] * L[2] +
+                  (long long)P[2] * L[3]) /
+                 1000);
+    r[3] = (int)(((long long)P[1] * L[2] +
+                  (long long)P[3] * L[3]) /
+                 1000);
+    r[4] = (int)(((long long)P[0] * L[4] +
+                  (long long)P[2] * L[5]) /
+                 1000) +
+           P[4];
+    r[5] = (int)(((long long)P[1] * L[4] +
+                  (long long)P[3] * L[5]) /
+                 1000) +
+           P[5];
+    R[0] = r[0]; R[1] = r[1]; R[2] = r[2];
+    R[3] = r[3]; R[4] = r[4]; R[5] = r[5];
+}
+
+/* transform attribute list -> matrix (identity on junk) */
+static void svg_parse_transform(const char *s, int *m)
+{
+    const char *p = s;
+    m[0] = 1000; m[1] = 0; m[2] = 0;
+    m[3] = 1000; m[4] = 0; m[5] = 0;
+    while (*p) {
+        char name[12];
+        int n = 0, L[6], v[6], nv = 0;
+        while (*p && !((*p >= 'a' && *p <= 'z') ||
+                       (*p >= 'A' && *p <= 'Z')))
+            p++;
+        if (!*p)
+            break;
+        while (*p && ((*p >= 'a' && *p <= 'z') ||
+                      (*p >= 'A' && *p <= 'Z')) &&
+               n < 11) {
+            char c = *p++;
+            if (c >= 'A' && c <= 'Z')
+                c = (char)(c + 32);
+            name[n++] = c;
+        }
+        name[n] = 0;
+        while (*p && *p != '(')
+            p++;
+        if (*p != '(')
+            break;
+        p++;
+        while (nv < 6 && svg_num(&p, &v[nv]))
+            nv++;
+        while (*p && *p != ')')
+            p++;
+        if (*p == ')')
+            p++;
+        L[0] = 1000; L[1] = 0; L[2] = 0;
+        L[3] = 1000; L[4] = 0; L[5] = 0;
+        if (s_eq(name, "translate") && nv >= 1) {
+            L[4] = v[0];
+            L[5] = nv >= 2 ? v[1] : 0;
+        } else if (s_eq(name, "scale") && nv >= 1) {
+            L[0] = v[0];
+            L[3] = nv >= 2 ? v[1] : v[0];
+        } else if (s_eq(name, "rotate") && nv >= 1) {
+            int cs = svg_cos(v[0]) / 100;
+            int sn = svg_sin(v[0]) / 100;
+            L[0] = cs; L[1] = sn; L[2] = -sn; L[3] = cs;
+            if (nv >= 3) {
+                /* T(cx,cy) R T(-cx,-cy) */
+                int T1[6], T2[6], tmp[6];
+                T1[0] = 1000; T1[1] = 0; T1[2] = 0;
+                T1[3] = 1000; T1[4] = v[1]; T1[5] = v[2];
+                T2[0] = 1000; T2[1] = 0; T2[2] = 0;
+                T2[3] = 1000; T2[4] = -v[1]; T2[5] = -v[2];
+                svg_mat_mul(L, T2, tmp);
+                svg_mat_mul(T1, tmp, L);
+            }
+        } else if (s_eq(name, "matrix") && nv >= 6) {
+            L[0] = v[0]; L[1] = v[1]; L[2] = v[2];
+            L[3] = v[3]; L[4] = v[4]; L[5] = v[5];
+        } else if (s_eq(name, "skewx") && nv >= 1) {
+            int cs = svg_cos(v[0]);
+            L[2] = cs ? svg_sin(v[0]) * 1000 / cs : 0;
+        } else if (s_eq(name, "skewy") && nv >= 1) {
+            int cs = svg_cos(v[0]);
+            L[1] = cs ? svg_sin(v[0]) * 1000 / cs : 0;
+        } else {
+            continue;
+        }
+        svg_mat_mul(m, L, m);
+    }
+}
+
+/* attribute value into buf; returns length or -1 */
+static int svg_attr(int node, const char *name, char *buf,
+                    int cap)
+{
+    return dom_get_attr(node, name, buf, cap);
+}
+/* numeric attribute (milli user units); units px/pt/pc/
+   mm/cm/in converted, % of basis, em of font */
+static int svg_attr_num(int node, const char *name,
+                        int dflt, int basis, int font)
+{
+    char buf[64];
+    const char *p;
+    int v;
+    if (svg_attr(node, name, buf, (int)sizeof buf) < 0)
+        return dflt;
+    p = buf;
+    if (!svg_num(&p, &v))
+        return dflt;
+    while (*p == ' ')
+        p++;
+    if (*p == '%')
+        return (int)((long long)v * basis / 100000);
+    if (p[0] == 'p' && p[1] == 't')
+        return v * 4 / 3;
+    if (p[0] == 'p' && p[1] == 'c')
+        return v * 16;
+    if (p[0] == 'm' && p[1] == 'm')
+        return v * 96 / 25;
+    if (p[0] == 'c' && p[1] == 'm')
+        return v * 960 / 25;
+    if (p[0] == 'i' && p[1] == 'n')
+        return v * 96;
+    if (p[0] == 'e' && p[1] == 'm')
+        return (int)((long long)v * font / 1000);
+    if (p[0] == 'r' && p[1] == 'e')
+        return v * 16;
+    return v;
+}
+
+/* find descendant (incl. self's subtree) by id */
+static int svg_find_id(int node, const char *id)
+{
+    int c;
+    char buf[48];
+    if (node < 0 || dom_nodes[node].dead)
+        return -1;
+    if (svg_attr(node, "id", buf, (int)sizeof buf) >= 0 &&
+        s_eq(buf, id))
+        return node;
+    for (c = dom_nodes[node].child0; c >= 0;
+         c = dom_nodes[c].nsib) {
+        int r = svg_find_id(c, id);
+        if (r >= 0)
+            return r;
+    }
+    return -1;
+}
+
+/* ---- style resolution ---- */
+static void svg_apply_decl(struct svg_style *st,
+                           const struct web_cssdecl *d)
+{
+    if (d->has_scolor)
+        st->color = d->scolor;
+    if (d->has_sfill) {
+        st->fill_kind = d->sfill_kind;
+        st->fill_rgba = d->sfill_rgba;
+        st->fill_fb = d->sfill_fb;
+        st->fill_fb_has = d->sfill_fb_has;
+        web_scopy(st->fill_url, d->sfill_url,
+                  (int)sizeof st->fill_url);
+    }
+    if (d->has_sstroke) {
+        st->stroke_kind = d->sstroke_kind;
+        st->stroke_rgba = d->sstroke_rgba;
+        st->stroke_fb = d->sstroke_fb;
+        st->stroke_fb_has = d->sstroke_fb_has;
+        web_scopy(st->stroke_url, d->sstroke_url,
+                  (int)sizeof st->stroke_url);
+    }
+    if (d->has_ssw)
+        st->sw = d->ssw;
+    if (d->has_sfop)
+        st->fill_op = d->sfop;
+    if (d->has_ssop)
+        st->stroke_op = d->ssop;
+    if (d->has_op)
+        st->op = d->op;
+    if (d->has_srule)
+        st->evenodd = d->srule;
+    if (d->has_scap)
+        st->linecap = d->scap;
+    if (d->has_sjoin)
+        st->linejoin = d->sjoin;
+    if (d->has_smiter)
+        st->miter = d->smiter;
+    if (d->has_sdash) {
+        int i;
+        st->dash_n = d->sdash_n;
+        for (i = 0; i < d->sdash_n && i < 8; i++)
+            st->dash[i] = d->sdash[i];
+    }
+    if (d->has_sdashoff)
+        st->dash_off = d->sdashoff;
+    if (d->has_sstopc)
+        st->stop_color = d->sstopc;
+    if (d->has_sstopo)
+        st->stop_op = d->sstopo;
+    if (d->has_sanchor)
+        st->anchor = d->sanchor;
+    if (d->has_sclip) {
+        st->has_clip = 1;
+        web_scopy(st->clip_url, d->sclip,
+                  (int)sizeof st->clip_url);
+    }
+    if (d->has_vis)
+        st->vis = d->vis;
+    if (d->has_disp && d->hidden)
+        st->disp_none = 1;
+    if (d->has_fs) {
+        /* font-size in user units: absolute px = user
+           units here; em/% resolve against inherited */
+        if (d->fs_kind == 1)
+            st->font = d->fs_val;
+        else if (d->fs_kind == 2 || d->fs_kind == 3)
+            st->font = (int)((long long)st->font *
+                             d->fs_val / 1000);
+        else if (d->fs_kind == 4)
+            st->font = (int)((long long)st->font *
+                             d->fs_val / 100000);
+    }
+}
+
+/* presentation attributes (specificity below all rules) */
+static void svg_apply_attrs(struct svg_style *st, int node)
+{
+    char buf[160];
+    const char *p;
+    int v;
+    if (svg_attr(node, "fill", buf, (int)sizeof buf) >= 0)
+        svg_paint_parse(buf, &st->fill_kind,
+                        &st->fill_rgba, st->fill_url,
+                        (int)sizeof st->fill_url,
+                        &st->fill_fb, &st->fill_fb_has);
+    if (svg_attr(node, "stroke", buf,
+                 (int)sizeof buf) >= 0)
+        svg_paint_parse(buf, &st->stroke_kind,
+                        &st->stroke_rgba, st->stroke_url,
+                        (int)sizeof st->stroke_url,
+                        &st->stroke_fb, &st->stroke_fb_has);
+    if (svg_attr(node, "color", buf,
+                 (int)sizeof buf) >= 0) {
+        u32 c;
+        if (svg_color_parse(buf, &c, 0))
+            st->color = c;
+    }
+    if (svg_attr(node, "stroke-width", buf,
+                 (int)sizeof buf) >= 0) {
+        p = buf;
+        if (svg_num(&p, &v) && v >= 0)
+            st->sw = v;
+    }
+    if (svg_attr(node, "fill-opacity", buf,
+                 (int)sizeof buf) >= 0 &&
+        (v = svg_opacity_pct(buf)) >= 0)
+        st->fill_op = v;
+    if (svg_attr(node, "stroke-opacity", buf,
+                 (int)sizeof buf) >= 0 &&
+        (v = svg_opacity_pct(buf)) >= 0)
+        st->stroke_op = v;
+    if (svg_attr(node, "opacity", buf,
+                 (int)sizeof buf) >= 0 &&
+        (v = svg_opacity_pct(buf)) >= 0)
+        st->op = v;
+    if (svg_attr(node, "fill-rule", buf,
+                 (int)sizeof buf) >= 0) {
+        if (s_eq(buf, "evenodd"))
+            st->evenodd = 1;
+        else if (s_eq(buf, "nonzero"))
+            st->evenodd = 0;
+    }
+    if (svg_attr(node, "stroke-linecap", buf,
+                 (int)sizeof buf) >= 0) {
+        if (s_eq(buf, "round"))
+            st->linecap = 1;
+        else if (s_eq(buf, "square"))
+            st->linecap = 2;
+        else if (s_eq(buf, "butt"))
+            st->linecap = 0;
+    }
+    if (svg_attr(node, "stroke-linejoin", buf,
+                 (int)sizeof buf) >= 0) {
+        if (s_eq(buf, "round"))
+            st->linejoin = 1;
+        else if (s_eq(buf, "bevel"))
+            st->linejoin = 2;
+        else if (s_eq(buf, "miter"))
+            st->linejoin = 0;
+    }
+    if (svg_attr(node, "stroke-miterlim", buf,
+                 (int)sizeof buf) >= 0) {
+        p = buf;
+        if (svg_num(&p, &v) && v >= 1000)
+            st->miter = v;
+    }
+    if (svg_attr(node, "stroke-dasharra", buf,
+                 (int)sizeof buf) >= 0) {
+        if (s_eq(buf, "none")) {
+            st->dash_n = 0;
+        } else {
+            int n = 0;
+            p = buf;
+            while (n < 8 && svg_num(&p, &v)) {
+                st->dash[n++] = v < 0 ? 0 : v;
+            }
+            if (n > 0)
+                st->dash_n = n;
+        }
+    }
+    if (svg_attr(node, "stroke-dashoffs", buf,
+                 (int)sizeof buf) >= 0) {
+        p = buf;
+        if (svg_num(&p, &v))
+            st->dash_off = v;
+    }
+    if (svg_attr(node, "stop-color", buf,
+                 (int)sizeof buf) >= 0) {
+        u32 c;
+        if (svg_color_parse(buf, &c, 0))
+            st->stop_color = c;
+    }
+    if (svg_attr(node, "stop-opacity", buf,
+                 (int)sizeof buf) >= 0 &&
+        (v = svg_opacity_pct(buf)) >= 0)
+        st->stop_op = v;
+    if (svg_attr(node, "text-anchor", buf,
+                 (int)sizeof buf) >= 0) {
+        if (s_eq(buf, "middle"))
+            st->anchor = 1;
+        else if (s_eq(buf, "end"))
+            st->anchor = 2;
+        else if (s_eq(buf, "start"))
+            st->anchor = 0;
+    }
+    if (svg_attr(node, "font-size", buf,
+                 (int)sizeof buf) >= 0) {
+        p = buf;
+        if (svg_num(&p, &v) && v > 0) {
+            while (*p == ' ')
+                p++;
+            if (*p == '%')
+                st->font = (int)((long long)st->font *
+                                 v / 100000);
+            else if (p[0] == 'e' && p[1] == 'm')
+                st->font = (int)((long long)st->font *
+                                 v / 1000);
+            else
+                st->font = v;
+        }
+    }
+    if (svg_attr(node, "visibility", buf,
+                 (int)sizeof buf) >= 0) {
+        if (s_eq(buf, "hidden") || s_eq(buf, "collapse"))
+            st->vis = 1;
+        else if (s_eq(buf, "visible"))
+            st->vis = 0;
+    }
+    if (svg_attr(node, "display", buf,
+                 (int)sizeof buf) >= 0 &&
+        s_eq(buf, "none"))
+        st->disp_none = 1;
+    if (svg_attr(node, "clip-path", buf,
+                 (int)sizeof buf) >= 0) {
+        int kind, fb_has;
+        u32 rgba, fb;
+        char url[40];
+        if (svg_paint_parse(buf, &kind, &rgba, url,
+                            (int)sizeof url, &fb,
+                            &fb_has) &&
+            kind == 2) {
+            st->has_clip = 1;
+            web_scopy(st->clip_url, url,
+                      (int)sizeof st->clip_url);
+        }
+    }
+}
+
+/* full cascade for one element: inherited style is the
+   input, own opacity/display/clip reset (not inherited),
+   then presentation attributes, matching stylesheet
+   rules in specificity order, then the style attribute */
+static void svg_cascade(struct svg_style *st, int node)
+{
+    int i, j;
+    int order[WEB_MAXRULES > 256 ? 256 : WEB_MAXRULES];
+    int specs[256];
+    int n = 0;
+    st->op = 100;
+    st->disp_none = 0;
+    st->has_clip = 0;
+    st->clip_url[0] = 0;
+    svg_apply_attrs(st, node);
+    for (i = 0; i < g_web_nrules && n < 256; i++) {
+        struct web_rule *r = &web_rules[i];
+        if (r->sel.n > 0 &&
+            sel_match_from(&r->sel, r->sel.n - 1,
+                           sel_ops_dom(), node)) {
+            order[n] = i;
+            specs[n] = r->spec;
+            n++;
+        }
+    }
+    /* stable insertion sort by specificity ascending so
+       later source order wins ties */
+    for (i = 1; i < n; i++) {
+        int oi = order[i], sp = specs[i];
+        j = i - 1;
+        while (j >= 0 && specs[j] > sp) {
+            order[j + 1] = order[j];
+            specs[j + 1] = specs[j];
+            j--;
+        }
+        order[j + 1] = oi;
+        specs[j + 1] = sp;
+    }
+    for (i = 0; i < n; i++)
+        svg_apply_decl(st, &web_rules[order[i]].d);
+    {
+        char buf[512];
+        if (svg_attr(node, "style", buf,
+                     (int)sizeof buf) >= 0) {
+            struct web_cssdecl d;
+            int z;
+            for (z = 0; z < (int)sizeof d; z++)
+                ((char *)&d)[z] = 0;
+            css_parse_decls((const u8 *)buf,
+                            web_slen(buf), &d);
+            svg_apply_decl(st, &d);
+        }
+    }
+}
+
+/* ---- path construction (device milli points) ---- */
+static void svg_path_reset(void)
+{
+    svg_npts = 0;
+    svg_nsub = 0;
+}
+static void svg_sub_begin(void)
+{
+    if (svg_nsub >= SVG_MAXSUB)
+        return;
+    svg_starts[svg_nsub] = svg_npts;
+    svg_lens[svg_nsub] = 0;
+    svg_closed[svg_nsub] = 0;
+    svg_nsub++;
+}
+static void svg_pt(const int *m, int x, int y)
+{
+    int dx, dy;
+    if (svg_nsub == 0 || svg_npts >= SVG_MAXPTS)
+        return;
+    web_canvas_xform(m, x, y, &dx, &dy);
+    /* drop exact duplicates (degenerate segments break
+       stroke normals) */
+    if (svg_lens[svg_nsub - 1] > 0 &&
+        svg_pts[(svg_npts - 1) * 2] == dx &&
+        svg_pts[(svg_npts - 1) * 2 + 1] == dy)
+        return;
+    svg_pts[svg_npts * 2] = dx;
+    svg_pts[svg_npts * 2 + 1] = dy;
+    svg_npts++;
+    svg_lens[svg_nsub - 1]++;
+}
+static void svg_pt_dev(int dx, int dy)
+{
+    if (svg_nsub == 0 || svg_npts >= SVG_MAXPTS)
+        return;
+    if (svg_lens[svg_nsub - 1] > 0 &&
+        svg_pts[(svg_npts - 1) * 2] == dx &&
+        svg_pts[(svg_npts - 1) * 2 + 1] == dy)
+        return;
+    svg_pts[svg_npts * 2] = dx;
+    svg_pts[svg_npts * 2 + 1] = dy;
+    svg_npts++;
+    svg_lens[svg_nsub - 1]++;
+}
+
+/* cubic flattening, fixed subdivision by control size */
+static void svg_cubic(const int *m, int x0, int y0,
+                      int x1, int y1, int x2, int y2,
+                      int x3, int y3)
+{
+    int i, n = 24;
+    long long span = 0;
+    int xs[4], ys[4];
+    xs[0] = x0; xs[1] = x1; xs[2] = x2; xs[3] = x3;
+    ys[0] = y0; ys[1] = y1; ys[2] = y2; ys[3] = y3;
+    for (i = 0; i < 3; i++) {
+        int dx = xs[i + 1] - xs[i], dy = ys[i + 1] - ys[i];
+        span += (long long)(dx < 0 ? -dx : dx) +
+                (dy < 0 ? -dy : dy);
+    }
+    /* span in milli user units; ~1 segment per 4 units */
+    n = (int)(span / 4000) + 8;
+    if (n < 8)
+        n = 8;
+    if (n > 64)
+        n = 64;
+    for (i = 1; i <= n; i++) {
+        long long t = (long long)i * 1000 / n;
+        long long u = 1000 - t;
+        long long a = u * u * u / 1000000;
+        long long b = 3 * u * u * t / 1000000;
+        long long c = 3 * u * t * t / 1000000;
+        long long d = t * t * t / 1000000;
+        int x = (int)((a * x0 + b * x1 + c * x2 +
+                       d * x3) /
+                      1000);
+        int y = (int)((a * y0 + b * y1 + c * y2 +
+                       d * y3) /
+                      1000);
+        svg_pt(m, x, y);
+    }
+}
+static void svg_quad(const int *m, int x0, int y0,
+                     int x1, int y1, int x2, int y2)
+{
+    /* elevate to cubic */
+    int cx1 = x0 + (x1 - x0) * 2 / 3;
+    int cy1 = y0 + (y1 - y0) * 2 / 3;
+    int cx2 = x2 + (x1 - x2) * 2 / 3;
+    int cy2 = y2 + (y1 - y2) * 2 / 3;
+    svg_cubic(m, x0, y0, cx1, cy1, cx2, cy2, x2, y2);
+}
+
+/* elliptical arc, endpoint parameterization (SVG spec
+   F.6.5) in milli fixed point; rotation phi milli-deg */
+static void svg_arc(const int *m, int x0, int y0, int rx,
+                    int ry, int phi, int large, int sweep,
+                    int x1, int y1)
+{
+    int cs, sn, dx, dy, x1p, y1p;
+    long long rx2, ry2, lam;
+    int cxp, cyp, cx, cy, i, n;
+    int ux, uy, vx, vy, dtheta, step;
+    if (rx < 0)
+        rx = -rx;
+    if (ry < 0)
+        ry = -ry;
+    if (rx == 0 || ry == 0 || (x0 == x1 && y0 == y1)) {
+        svg_pt(m, x1, y1);
+        return;
+    }
+    cs = svg_cos(phi) / 100; /* milli */
+    sn = svg_sin(phi) / 100;
+    dx = (x0 - x1) / 2;
+    dy = (y0 - y1) / 2;
+    x1p = (int)(((long long)cs * dx + (long long)sn * dy) /
+                1000);
+    y1p = (int)(((long long)-sn * dx +
+                 (long long)cs * dy) /
+                1000);
+    rx2 = (long long)rx * rx;
+    ry2 = (long long)ry * ry;
+    lam = (long long)x1p * x1p * 1000 / rx2 +
+          (long long)y1p * y1p * 1000 / ry2;
+    if (lam > 1000) {
+        int f = (int)isqrt64((u64)lam * 1000);
+        rx = (int)((long long)rx * f / 1000);
+        ry = (int)((long long)ry * f / 1000);
+        rx2 = (long long)rx * rx;
+        ry2 = (long long)ry * ry;
+    }
+    {
+        long long num = rx2 * ry2 -
+                        rx2 * (long long)y1p * y1p -
+                        ry2 * (long long)x1p * x1p;
+        long long den = rx2 * (long long)y1p * y1p +
+                        ry2 * (long long)x1p * x1p;
+        long long ratio = den > 0 ? num * 1000000 / den : 0;
+        int co;
+        if (ratio < 0)
+            ratio = 0;
+        co = (int)isqrt64((u64)ratio); /* x1000 */
+        if (large == sweep)
+            co = -co;
+        cxp = (int)((long long)co * rx * y1p /
+                    (1000LL * ry));
+        cyp = (int)((long long)-co * ry * x1p /
+                    (1000LL * rx));
+    }
+    cx = (int)(((long long)cs * cxp -
+                (long long)sn * cyp) /
+               1000) +
+         (x0 + x1) / 2;
+    cy = (int)(((long long)sn * cxp +
+                (long long)cs * cyp) /
+               1000) +
+         (y0 + y1) / 2;
+    /* start/end unit vectors in ellipse space (milli) */
+    ux = (int)(((long long)cs * (x0 - cx) +
+                (long long)sn * (y0 - cy)) /
+               rx);
+    uy = (int)(((long long)-sn * (x0 - cx) +
+                (long long)cs * (y0 - cy)) /
+               ry);
+    vx = (int)(((long long)cs * (x1 - cx) +
+                (long long)sn * (y1 - cy)) /
+               rx);
+    vy = (int)(((long long)-sn * (x1 - cx) +
+                (long long)cs * (y1 - cy)) /
+               ry);
+    {
+        int dot = (int)(((long long)ux * vx +
+                         (long long)uy * vy) /
+                        1000);
+        int cross = (int)(((long long)ux * vy -
+                           (long long)uy * vx) /
+                          1000);
+        dtheta = svg_acos(dot);
+        if (cross < 0)
+            dtheta = -dtheta;
+        if (sweep && dtheta < 0)
+            dtheta += 360000;
+        if (!sweep && dtheta > 0)
+            dtheta -= 360000;
+    }
+    n = (dtheta < 0 ? -dtheta : dtheta) / 7500 + 2;
+    if (n < 2)
+        n = 2;
+    if (n > 72)
+        n = 72;
+    step = dtheta / n;
+    {
+        /* rotate (ux,uy) incrementally */
+        int cstep = svg_cos(step) / 100;
+        int sstep = svg_sin(step) / 100;
+        int px = ux, py = uy;
+        for (i = 1; i < n; i++) {
+            int qx = (int)(((long long)px * cstep -
+                            (long long)py * sstep) /
+                           1000);
+            int qy = (int)(((long long)px * sstep +
+                            (long long)py * cstep) /
+                           1000);
+            int ex = (int)((long long)qx * rx / 1000);
+            int ey = (int)((long long)qy * ry / 1000);
+            int X = (int)(((long long)cs * ex -
+                           (long long)sn * ey) /
+                          1000) +
+                    cx;
+            int Y = (int)(((long long)sn * ex +
+                           (long long)cs * ey) /
+                          1000) +
+                    cy;
+            svg_pt(m, X, Y);
+            px = qx;
+            py = qy;
+        }
+    }
+    svg_pt(m, x1, y1);
+}
+
+/* path data parser: full command set */
+static void svg_parse_path(const int *m, const char *d,
+                           int dlen)
+{
+    const char *p = d, *end = d + dlen;
+    int cx = 0, cy = 0, sx = 0, sy = 0;
+    int pcx = 0, pcy = 0, pqx = 0, pqy = 0;
+    int prev = 0; /* last command letter (upper) */
+    char cmd = 0;
+    svg_path_reset();
+    while (p < end) {
+        int rel, v[7], k, need;
+        while (p < end && svg_is_sep(*p))
+            p++;
+        if (p >= end)
+            break;
+        if ((*p >= 'a' && *p <= 'z') ||
+            (*p >= 'A' && *p <= 'Z')) {
+            cmd = *p++;
+            if (cmd == 'z' || cmd == 'Z') {
+                if (svg_nsub > 0) {
+                    svg_closed[svg_nsub - 1] = 1;
+                    /* close back to subpath start */
+                    svg_pt(m, sx, sy);
+                }
+                cx = sx;
+                cy = sy;
+                prev = 'Z';
+                cmd = 0;
+                continue;
+            }
+        }
+        if (!cmd)
+            break;
+        rel = (cmd >= 'a' && cmd <= 'z');
+        {
+            char C = rel ? (char)(cmd - 32) : cmd;
+            need = (C == 'H' || C == 'V') ? 1 :
+                   (C == 'A')            ? 7 :
+                   (C == 'C')            ? 6 :
+                   (C == 'S' || C == 'Q') ? 4 :
+                                            2;
+            for (k = 0; k < need; k++) {
+                const char *save = p;
+                if (p >= end || !svg_num(&p, &v[k])) {
+                    p = save;
+                    cmd = 0;
+                    break;
+                }
+                if (p > end)
+                    p = end;
+            }
+            if (!cmd)
+                break;
+            switch (C) {
+            case 'M': {
+                int x = rel ? cx + v[0] : v[0];
+                int y = rel ? cy + v[1] : v[1];
+                svg_sub_begin();
+                svg_pt(m, x, y);
+                cx = sx = x;
+                cy = sy = y;
+                /* subsequent pairs are implicit lineto */
+                cmd = rel ? 'l' : 'L';
+                break;
+            }
+            case 'L': {
+                int x = rel ? cx + v[0] : v[0];
+                int y = rel ? cy + v[1] : v[1];
+                if (svg_nsub == 0) {
+                    svg_sub_begin();
+                    svg_pt(m, cx, cy);
+                    sx = cx;
+                    sy = cy;
+                }
+                svg_pt(m, x, y);
+                cx = x;
+                cy = y;
+                break;
+            }
+            case 'H': {
+                int x = rel ? cx + v[0] : v[0];
+                if (svg_nsub == 0) {
+                    svg_sub_begin();
+                    svg_pt(m, cx, cy);
+                    sx = cx;
+                    sy = cy;
+                }
+                svg_pt(m, x, cy);
+                cx = x;
+                break;
+            }
+            case 'V': {
+                int y = rel ? cy + v[0] : v[0];
+                if (svg_nsub == 0) {
+                    svg_sub_begin();
+                    svg_pt(m, cx, cy);
+                    sx = cx;
+                    sy = cy;
+                }
+                svg_pt(m, cx, y);
+                cy = y;
+                break;
+            }
+            case 'C': {
+                int x1 = rel ? cx + v[0] : v[0];
+                int y1 = rel ? cy + v[1] : v[1];
+                int x2 = rel ? cx + v[2] : v[2];
+                int y2 = rel ? cy + v[3] : v[3];
+                int x = rel ? cx + v[4] : v[4];
+                int y = rel ? cy + v[5] : v[5];
+                if (svg_nsub == 0) {
+                    svg_sub_begin();
+                    svg_pt(m, cx, cy);
+                    sx = cx;
+                    sy = cy;
+                }
+                svg_cubic(m, cx, cy, x1, y1, x2, y2, x, y);
+                pcx = x2;
+                pcy = y2;
+                cx = x;
+                cy = y;
+                break;
+            }
+            case 'S': {
+                int x1 = (prev == 'C' || prev == 'S')
+                             ? 2 * cx - pcx
+                             : cx;
+                int y1 = (prev == 'C' || prev == 'S')
+                             ? 2 * cy - pcy
+                             : cy;
+                int x2 = rel ? cx + v[0] : v[0];
+                int y2 = rel ? cy + v[1] : v[1];
+                int x = rel ? cx + v[2] : v[2];
+                int y = rel ? cy + v[3] : v[3];
+                if (svg_nsub == 0) {
+                    svg_sub_begin();
+                    svg_pt(m, cx, cy);
+                    sx = cx;
+                    sy = cy;
+                }
+                svg_cubic(m, cx, cy, x1, y1, x2, y2, x, y);
+                pcx = x2;
+                pcy = y2;
+                cx = x;
+                cy = y;
+                break;
+            }
+            case 'Q': {
+                int x1 = rel ? cx + v[0] : v[0];
+                int y1 = rel ? cy + v[1] : v[1];
+                int x = rel ? cx + v[2] : v[2];
+                int y = rel ? cy + v[3] : v[3];
+                if (svg_nsub == 0) {
+                    svg_sub_begin();
+                    svg_pt(m, cx, cy);
+                    sx = cx;
+                    sy = cy;
+                }
+                svg_quad(m, cx, cy, x1, y1, x, y);
+                pqx = x1;
+                pqy = y1;
+                cx = x;
+                cy = y;
+                break;
+            }
+            case 'T': {
+                int x1 = (prev == 'Q' || prev == 'T')
+                             ? 2 * cx - pqx
+                             : cx;
+                int y1 = (prev == 'Q' || prev == 'T')
+                             ? 2 * cy - pqy
+                             : cy;
+                int x = rel ? cx + v[0] : v[0];
+                int y = rel ? cy + v[1] : v[1];
+                if (svg_nsub == 0) {
+                    svg_sub_begin();
+                    svg_pt(m, cx, cy);
+                    sx = cx;
+                    sy = cy;
+                }
+                svg_quad(m, cx, cy, x1, y1, x, y);
+                pqx = x1;
+                pqy = y1;
+                cx = x;
+                cy = y;
+                break;
+            }
+            case 'A': {
+                int x = rel ? cx + v[5] : v[5];
+                int y = rel ? cy + v[6] : v[6];
+                if (svg_nsub == 0) {
+                    svg_sub_begin();
+                    svg_pt(m, cx, cy);
+                    sx = cx;
+                    sy = cy;
+                }
+                svg_arc(m, cx, cy, v[0], v[1], v[2],
+                        v[3] != 0, v[4] != 0, x, y);
+                cx = x;
+                cy = y;
+                break;
+            }
+            default:
+                cmd = 0;
+                break;
+            }
+            prev = C;
+        }
+    }
+}
+
+/* points attribute (polyline/polygon) */
+static void svg_parse_points(const int *m, const char *d,
+                             int dlen, int close_it)
+{
+    const char *p = d, *end = d + dlen;
+    svg_path_reset();
+    svg_sub_begin();
+    while (p < end) {
+        int x, y;
+        const char *save = p;
+        if (!svg_num(&p, &x))
+            break;
+        if (p > end)
+            break;
+        if (!svg_num(&p, &y)) {
+            p = save;
+            break;
+        }
+        svg_pt(m, x, y);
+    }
+    if (close_it && svg_nsub > 0)
+        svg_closed[svg_nsub - 1] = 1;
+}
+
+/* ---- stroke outline ---- */
+static void svg_o_begin(void)
+{
+    if (svg_nosub >= SVG_MAXSUB)
+        return;
+    svg_ostarts[svg_nosub] = svg_nopts;
+    svg_olens[svg_nosub] = 0;
+    svg_nosub++;
+}
+static void svg_o_pt(int x, int y)
+{
+    if (svg_nosub == 0 || svg_nopts >= SVG_MAXPTS)
+        return;
+    if (svg_olens[svg_nosub - 1] > 0 &&
+        svg_opt[(svg_nopts - 1) * 2] == x &&
+        svg_opt[(svg_nopts - 1) * 2 + 1] == y)
+        return;
+    svg_opt[svg_nopts * 2] = x;
+    svg_opt[svg_nopts * 2 + 1] = y;
+    svg_nopts++;
+    svg_olens[svg_nosub - 1]++;
+}
+
+/* one open polyline piece -> outline polygon.
+   pts/len in device milli, half = half width milli. */
+static void svg_stroke_piece(const int *pts, int len,
+                             int half, int cap, int join,
+                             int miter)
+{
+    int i;
+    /* left side forward, then right side backward;
+       joins handled at vertices on each side */
+    if (len < 2) {
+        /* lone point: dot for round/square caps */
+        if (len == 1 && cap != 0) {
+            int x = pts[0], y = pts[1];
+            svg_o_begin();
+            if (cap == 1) {
+                for (i = 0; i < 12; i++) {
+                    int a = i * 30000;
+                    svg_o_pt(x + svg_cos(a) / 100 * half /
+                                     1000,
+                             y + svg_sin(a) / 100 * half /
+                                     1000);
+                }
+            } else {
+                svg_o_pt(x - half, y - half);
+                svg_o_pt(x + half, y - half);
+                svg_o_pt(x + half, y + half);
+                svg_o_pt(x - half, y + half);
+            }
+        }
+        return;
+    }
+    svg_o_begin();
+    for (i = 0; i < len; i++) {
+        int x = pts[i * 2], y = pts[i * 2 + 1];
+        int dx0, dy0, dx1, dy1, l0, l1;
+        int nx0, ny0, nx1, ny1;
+        /* segment dirs around vertex i */
+        if (i == 0) {
+            dx0 = pts[2] - x;
+            dy0 = pts[3] - y;
+        } else {
+            dx0 = x - pts[(i - 1) * 2];
+            dy0 = y - pts[(i - 1) * 2 + 1];
+        }
+        if (i == len - 1) {
+            dx1 = dx0;
+            dy1 = dy0;
+        } else {
+            dx1 = pts[(i + 1) * 2] - x;
+            dy1 = pts[(i + 1) * 2 + 1] - y;
+        }
+        l0 = (int)isqrt64((u64)((long long)dx0 * dx0 +
+                                (long long)dy0 * dy0));
+        l1 = (int)isqrt64((u64)((long long)dx1 * dx1 +
+                                (long long)dy1 * dy1));
+        if (l0 == 0)
+            l0 = 1;
+        if (l1 == 0)
+            l1 = 1;
+        nx0 = (int)((long long)-dy0 * 1000 / l0);
+        ny0 = (int)((long long)dx0 * 1000 / l0);
+        nx1 = (int)((long long)-dy1 * 1000 / l1);
+        ny1 = (int)((long long)dx1 * 1000 / l1);
+        if (i == 0 || i == len - 1) {
+            /* cap end handled outside the side walk:
+               emit the plain offset point here */
+            svg_o_pt(x + nx0 * half / 1000,
+                     y + ny0 * half / 1000);
+            continue;
+        }
+        /* interior vertex, left side */
+        {
+            int cross = (int)(((long long)dx0 * dy1 -
+                               (long long)dy0 * dx1) /
+                              1000);
+            int dot = (int)(((long long)nx0 * nx1 +
+                             (long long)ny0 * ny1) /
+                            1000);
+            if (cross <= 0) {
+                /* left is the inner side: one point at
+                   the offset-line intersection approx =
+                   averaged normal scaled */
+                int mx = nx0 + nx1, my = ny0 + ny1;
+                int ml = (int)isqrt64(
+                    (u64)((long long)mx * mx +
+                          (long long)my * my));
+                if (ml == 0) {
+                    svg_o_pt(x + nx0 * half / 1000,
+                             y + ny0 * half / 1000);
+                } else {
+                    int scale = dot > -999
+                                    ? 2000000 / (1000 + dot)
+                                    : 1000;
+                    if (scale > 4000)
+                        scale = 4000;
+                    svg_o_pt(x + (int)((long long)mx *
+                                       half * scale /
+                                       (1000LL * ml)),
+                             y + (int)((long long)my *
+                                       half * scale /
+                                       (1000LL * ml)));
+                }
+            } else if (join == 2) {
+                /* bevel */
+                svg_o_pt(x + nx0 * half / 1000,
+                         y + ny0 * half / 1000);
+                svg_o_pt(x + nx1 * half / 1000,
+                         y + ny1 * half / 1000);
+            } else if (join == 1) {
+                /* round: arc from n0 to n1 */
+                int ang = svg_acos(dot);
+                int nseg = ang / 15000 + 1, k;
+                int px = nx0, py = ny0;
+                int cstep, sstep;
+                if (nseg > 12)
+                    nseg = 12;
+                cstep = svg_cos(ang / nseg) / 100;
+                sstep = svg_sin(ang / nseg) / 100;
+                /* turn direction: cross>0 means left
+                   turn, normals rotate same way */
+                svg_o_pt(x + px * half / 1000,
+                         y + py * half / 1000);
+                for (k = 1; k < nseg; k++) {
+                    int qx = (int)(((long long)px * cstep -
+                                    (long long)py * sstep) /
+                                   1000);
+                    int qy = (int)(((long long)px * sstep +
+                                    (long long)py * cstep) /
+                                   1000);
+                    svg_o_pt(x + qx * half / 1000,
+                             y + qy * half / 1000);
+                    px = qx;
+                    py = qy;
+                }
+                svg_o_pt(x + nx1 * half / 1000,
+                         y + ny1 * half / 1000);
+            } else {
+                /* miter, clamped by miter limit */
+                int mx = nx0 + nx1, my = ny0 + ny1;
+                int ml = (int)isqrt64(
+                    (u64)((long long)mx * mx +
+                          (long long)my * my));
+                int scale = dot > -999
+                                ? 2000000 / (1000 + dot)
+                                : 100000;
+                if (ml == 0 || scale > miter) {
+                    svg_o_pt(x + nx0 * half / 1000,
+                             y + ny0 * half / 1000);
+                    svg_o_pt(x + nx1 * half / 1000,
+                             y + ny1 * half / 1000);
+                } else {
+                    svg_o_pt(x + (int)((long long)mx *
+                                       half * scale /
+                                       (1000LL * ml)),
+                             y + (int)((long long)my *
+                                       half * scale /
+                                       (1000LL * ml)));
+                }
+            }
+        }
+    }
+    /* end cap */
+    {
+        int x = pts[(len - 1) * 2], y = pts[(len - 1) * 2 + 1];
+        int dx = x - pts[(len - 2) * 2];
+        int dy = y - pts[(len - 2) * 2 + 1];
+        int l = (int)isqrt64((u64)((long long)dx * dx +
+                                   (long long)dy * dy));
+        int nx, ny, ux, uy;
+        if (l == 0)
+            l = 1;
+        nx = (int)((long long)-dy * 1000 / l);
+        ny = (int)((long long)dx * 1000 / l);
+        ux = (int)((long long)dx * 1000 / l);
+        uy = (int)((long long)dy * 1000 / l);
+        if (cap == 2) {
+            svg_o_pt(x + (nx + ux) * half / 1000,
+                     y + (ny + uy) * half / 1000);
+            svg_o_pt(x + (-nx + ux) * half / 1000,
+                     y + (-ny + uy) * half / 1000);
+        } else if (cap == 1) {
+            int k, px = nx, py = ny;
+            int cstep = svg_cos(15000) / 100;
+            int sstep = svg_sin(15000) / 100;
+            for (k = 1; k < 12; k++) {
+                int qx = (int)(((long long)px * cstep -
+                                (long long)py * sstep) /
+                               1000);
+                int qy = (int)(((long long)px * sstep +
+                                (long long)py * cstep) /
+                               1000);
+                svg_o_pt(x + qx * half / 1000,
+                         y + qy * half / 1000);
+                px = qx;
+                py = qy;
+            }
+        }
+    }
+    /* right side backward (mirror of left walk) */
+    for (i = len - 1; i >= 0; i--) {
+        int x = pts[i * 2], y = pts[i * 2 + 1];
+        int dx0, dy0, dx1, dy1, l0, l1;
+        int nx0, ny0, nx1, ny1;
+        if (i == 0) {
+            dx0 = pts[2] - x;
+            dy0 = pts[3] - y;
+        } else {
+            dx0 = x - pts[(i - 1) * 2];
+            dy0 = y - pts[(i - 1) * 2 + 1];
+        }
+        if (i == len - 1) {
+            dx1 = dx0;
+            dy1 = dy0;
+        } else {
+            dx1 = pts[(i + 1) * 2] - x;
+            dy1 = pts[(i + 1) * 2 + 1] - y;
+        }
+        l0 = (int)isqrt64((u64)((long long)dx0 * dx0 +
+                                (long long)dy0 * dy0));
+        l1 = (int)isqrt64((u64)((long long)dx1 * dx1 +
+                                (long long)dy1 * dy1));
+        if (l0 == 0)
+            l0 = 1;
+        if (l1 == 0)
+            l1 = 1;
+        nx0 = (int)((long long)dy0 * 1000 / l0);
+        ny0 = (int)((long long)-dx0 * 1000 / l0);
+        nx1 = (int)((long long)dy1 * 1000 / l1);
+        ny1 = (int)((long long)-dx1 * 1000 / l1);
+        if (i == 0 || i == len - 1) {
+            svg_o_pt(x + nx0 * half / 1000,
+                     y + ny0 * half / 1000);
+            continue;
+        }
+        {
+            int cross = (int)(((long long)dx0 * dy1 -
+                               (long long)dy0 * dx1) /
+                              1000);
+            int dot = (int)(((long long)nx0 * nx1 +
+                             (long long)ny0 * ny1) /
+                            1000);
+            if (cross >= 0) {
+                int mx = nx0 + nx1, my = ny0 + ny1;
+                int ml = (int)isqrt64(
+                    (u64)((long long)mx * mx +
+                          (long long)my * my));
+                if (ml == 0) {
+                    svg_o_pt(x + nx0 * half / 1000,
+                             y + ny0 * half / 1000);
+                } else {
+                    int scale = dot > -999
+                                    ? 2000000 / (1000 + dot)
+                                    : 1000;
+                    if (scale > 4000)
+                        scale = 4000;
+                    svg_o_pt(x + (int)((long long)mx *
+                                       half * scale /
+                                       (1000LL * ml)),
+                             y + (int)((long long)my *
+                                       half * scale /
+                                       (1000LL * ml)));
+                }
+            } else if (join == 2) {
+                svg_o_pt(x + nx1 * half / 1000,
+                         y + ny1 * half / 1000);
+                svg_o_pt(x + nx0 * half / 1000,
+                         y + ny0 * half / 1000);
+            } else if (join == 1) {
+                int ang = svg_acos(dot);
+                int nseg = ang / 15000 + 1, k;
+                int px = nx1, py = ny1;
+                int cstep, sstep;
+                if (nseg > 12)
+                    nseg = 12;
+                cstep = svg_cos(-ang / nseg) / 100;
+                sstep = svg_sin(-ang / nseg) / 100;
+                svg_o_pt(x + px * half / 1000,
+                         y + py * half / 1000);
+                for (k = 1; k < nseg; k++) {
+                    int qx = (int)(((long long)px * cstep -
+                                    (long long)py * sstep) /
+                                   1000);
+                    int qy = (int)(((long long)px * sstep +
+                                    (long long)py * cstep) /
+                                   1000);
+                    svg_o_pt(x + qx * half / 1000,
+                             y + qy * half / 1000);
+                    px = qx;
+                    py = qy;
+                }
+                svg_o_pt(x + nx0 * half / 1000,
+                         y + ny0 * half / 1000);
+            } else {
+                int mx = nx0 + nx1, my = ny0 + ny1;
+                int ml = (int)isqrt64(
+                    (u64)((long long)mx * mx +
+                          (long long)my * my));
+                int scale = dot > -999
+                                ? 2000000 / (1000 + dot)
+                                : 100000;
+                if (ml == 0 || scale > miter) {
+                    svg_o_pt(x + nx1 * half / 1000,
+                             y + ny1 * half / 1000);
+                    svg_o_pt(x + nx0 * half / 1000,
+                             y + ny0 * half / 1000);
+                } else {
+                    svg_o_pt(x + (int)((long long)mx *
+                                       half * scale /
+                                       (1000LL * ml)),
+                             y + (int)((long long)my *
+                                       half * scale /
+                                       (1000LL * ml)));
+                }
+            }
+        }
+    }
+    /* start cap */
+    {
+        int x = pts[0], y = pts[1];
+        int dx = pts[2] - x, dy = pts[3] - y;
+        int l = (int)isqrt64((u64)((long long)dx * dx +
+                                   (long long)dy * dy));
+        int nx, ny, ux, uy;
+        if (l == 0)
+            l = 1;
+        nx = (int)((long long)-dy * 1000 / l);
+        ny = (int)((long long)dx * 1000 / l);
+        ux = (int)((long long)dx * 1000 / l);
+        uy = (int)((long long)dy * 1000 / l);
+        if (cap == 2) {
+            svg_o_pt(x + (-nx - ux) * half / 1000,
+                     y + (-ny - uy) * half / 1000);
+            svg_o_pt(x + (nx - ux) * half / 1000,
+                     y + (ny - uy) * half / 1000);
+        } else if (cap == 1) {
+            int k, px = -nx, py = -ny;
+            int cstep = svg_cos(15000) / 100;
+            int sstep = svg_sin(15000) / 100;
+            for (k = 1; k < 12; k++) {
+                int qx = (int)(((long long)px * cstep -
+                                (long long)py * sstep) /
+                               1000);
+                int qy = (int)(((long long)px * sstep +
+                                (long long)py * cstep) /
+                               1000);
+                svg_o_pt(x + qx * half / 1000,
+                         y + qy * half / 1000);
+                px = qx;
+                py = qy;
+            }
+        }
+    }
+}
+
+/* closed polyline -> two rings (outer + inner reversed)
+   in one nonzero fill */
+static void svg_stroke_closed(const int *pts, int len,
+                              int half, int join,
+                              int miter)
+{
+    int i, side;
+    /* drop duplicated closing point */
+    if (len >= 2 && pts[0] == pts[(len - 1) * 2] &&
+        pts[1] == pts[(len - 1) * 2 + 1])
+        len--;
+    if (len < 2)
+        return;
+    for (side = 0; side < 2; side++) {
+        svg_o_begin();
+        for (i = 0; i < len; i++) {
+            int idx = side == 0 ? i : len - 1 - i;
+            int x = pts[idx * 2], y = pts[idx * 2 + 1];
+            int pi = (idx + len - 1) % len;
+            int ni = (idx + 1) % len;
+            int dx0 = x - pts[pi * 2];
+            int dy0 = y - pts[pi * 2 + 1];
+            int dx1 = pts[ni * 2] - x;
+            int dy1 = pts[ni * 2 + 1] - y;
+            int l0 = (int)isqrt64(
+                (u64)((long long)dx0 * dx0 +
+                      (long long)dy0 * dy0));
+            int l1 = (int)isqrt64(
+                (u64)((long long)dx1 * dx1 +
+                      (long long)dy1 * dy1));
+            int sgn = side == 0 ? 1 : -1;
+            int nx0, ny0, nx1, ny1, cross, dot;
+            if (l0 == 0)
+                l0 = 1;
+            if (l1 == 0)
+                l1 = 1;
+            nx0 = (int)((long long)-dy0 * 1000 * sgn / l0);
+            ny0 = (int)((long long)dx0 * 1000 * sgn / l0);
+            nx1 = (int)((long long)-dy1 * 1000 * sgn / l1);
+            ny1 = (int)((long long)dx1 * 1000 * sgn / l1);
+            cross = (int)(((long long)dx0 * dy1 -
+                           (long long)dy0 * dx1) /
+                          1000);
+            dot = (int)(((long long)nx0 * nx1 +
+                         (long long)ny0 * ny1) /
+                        1000);
+            /* outer side of the turn gets the join
+               treatment; inner side a single point */
+            if ((side == 0 && cross <= 0) ||
+                (side == 1 && cross >= 0)) {
+                int mx = nx0 + nx1, my = ny0 + ny1;
+                int ml = (int)isqrt64(
+                    (u64)((long long)mx * mx +
+                          (long long)my * my));
+                if (ml == 0) {
+                    svg_o_pt(x + nx0 * half / 1000,
+                             y + ny0 * half / 1000);
+                } else {
+                    int scale = dot > -999
+                                    ? 2000000 / (1000 + dot)
+                                    : 1000;
+                    if (scale > 4000)
+                        scale = 4000;
+                    svg_o_pt(x + (int)((long long)mx *
+                                       half * scale /
+                                       (1000LL * ml)),
+                             y + (int)((long long)my *
+                                       half * scale /
+                                       (1000LL * ml)));
+                }
+            } else if (join == 2) {
+                if (side == 0) {
+                    svg_o_pt(x + nx0 * half / 1000,
+                             y + ny0 * half / 1000);
+                    svg_o_pt(x + nx1 * half / 1000,
+                             y + ny1 * half / 1000);
+                } else {
+                    svg_o_pt(x + nx1 * half / 1000,
+                             y + ny1 * half / 1000);
+                    svg_o_pt(x + nx0 * half / 1000,
+                             y + ny0 * half / 1000);
+                }
+            } else if (join == 1) {
+                int ang = svg_acos(dot);
+                int nseg = ang / 15000 + 1, k;
+                int px = side == 0 ? nx0 : nx1;
+                int py = side == 0 ? ny0 : ny1;
+                int dir = (cross > 0) == (side == 0) ? 1 : -1;
+                int cstep, sstep;
+                if (nseg > 12)
+                    nseg = 12;
+                cstep = svg_cos(dir * ang / nseg) / 100;
+                sstep = svg_sin(dir * ang / nseg) / 100;
+                svg_o_pt(x + px * half / 1000,
+                         y + py * half / 1000);
+                for (k = 1; k < nseg; k++) {
+                    int qx = (int)(((long long)px * cstep -
+                                    (long long)py * sstep) /
+                                   1000);
+                    int qy = (int)(((long long)px * sstep +
+                                    (long long)py * cstep) /
+                                   1000);
+                    svg_o_pt(x + qx * half / 1000,
+                             y + qy * half / 1000);
+                    px = qx;
+                    py = qy;
+                }
+                svg_o_pt(x + (side == 0 ? nx1 : nx0) *
+                                 half / 1000,
+                         y + (side == 0 ? ny1 : ny0) *
+                                 half / 1000);
+            } else {
+                int mx = nx0 + nx1, my = ny0 + ny1;
+                int ml = (int)isqrt64(
+                    (u64)((long long)mx * mx +
+                          (long long)my * my));
+                int scale = dot > -999
+                                ? 2000000 / (1000 + dot)
+                                : 100000;
+                if (ml == 0 || scale > miter) {
+                    if (side == 0) {
+                        svg_o_pt(x + nx0 * half / 1000,
+                                 y + ny0 * half / 1000);
+                        svg_o_pt(x + nx1 * half / 1000,
+                                 y + ny1 * half / 1000);
+                    } else {
+                        svg_o_pt(x + nx1 * half / 1000,
+                                 y + ny1 * half / 1000);
+                        svg_o_pt(x + nx0 * half / 1000,
+                                 y + ny0 * half / 1000);
+                    }
+                } else {
+                    svg_o_pt(x + (int)((long long)mx *
+                                       half * scale /
+                                       (1000LL * ml)),
+                             y + (int)((long long)my *
+                                       half * scale /
+                                       (1000LL * ml)));
+                }
+            }
+        }
+    }
+}
+
+/* build stroke outline for current svg_pts path.
+   width_dev = full width in device milli. Dash pattern
+   in device milli (already scaled), dash_n 0 = solid. */
+static void svg_build_stroke(int width_dev, int cap,
+                             int join, int miter,
+                             const int *dash, int dash_n,
+                             int dash_off)
+{
+    int half = width_dev / 2;
+    int s;
+    svg_nopts = 0;
+    svg_nosub = 0;
+    if (half < 0)
+        half = 0;
+    for (s = 0; s < svg_nsub; s++) {
+        const int *pts = &svg_pts[svg_starts[s] * 2];
+        int len = svg_lens[s];
+        if (len == 0)
+            continue;
+        if (dash_n <= 0) {
+            if (svg_closed[s])
+                svg_stroke_closed(pts, len, half, join,
+                                  miter);
+            else
+                svg_stroke_piece(pts, len, half, cap,
+                                 join, miter);
+            continue;
+        }
+        /* dash walk: cut the polyline into on-pieces.
+           Closed subpaths dash around the loop (the
+           closing segment included). */
+        {
+            int total_dash = 0, i, di = 0, remain;
+            int on = 1;
+            static int piece[4096];
+            int plen = 0;
+            int nseg = svg_closed[s] ? len : len - 1;
+            int off = dash_off;
+            for (i = 0; i < dash_n; i++)
+                total_dash += dash[i];
+            if (total_dash <= 0) {
+                if (svg_closed[s])
+                    svg_stroke_closed(pts, len, half,
+                                      join, miter);
+                else
+                    svg_stroke_piece(pts, len, half, cap,
+                                     join, miter);
+                continue;
+            }
+            off %= total_dash;
+            if (off < 0)
+                off += total_dash;
+            while (off >= dash[di]) {
+                off -= dash[di];
+                di = (di + 1) % dash_n;
+                on = !on;
+            }
+            remain = dash[di] - off;
+            if (len > 0 && plen < 2048) {
+                piece[plen * 2] = pts[0];
+                piece[plen * 2 + 1] = pts[1];
+                plen++;
+            }
+            for (i = 0; i < nseg; i++) {
+                int x0 = pts[(i % len) * 2];
+                int y0 = pts[(i % len) * 2 + 1];
+                int x1 = pts[((i + 1) % len) * 2];
+                int y1 = pts[((i + 1) % len) * 2 + 1];
+                int seglen = (int)isqrt64(
+                    (u64)((long long)(x1 - x0) * (x1 - x0) +
+                          (long long)(y1 - y0) *
+                              (y1 - y0)));
+                int done = 0;
+                if (seglen == 0)
+                    continue;
+                while (done < seglen) {
+                    int step = remain;
+                    int nx, ny;
+                    if (step > seglen - done)
+                        step = seglen - done;
+                    done += step;
+                    remain -= step;
+                    nx = x0 + (int)((long long)(x1 - x0) *
+                                    done / seglen);
+                    ny = y0 + (int)((long long)(y1 - y0) *
+                                    done / seglen);
+                    if (on && plen < 2048) {
+                        piece[plen * 2] = nx;
+                        piece[plen * 2 + 1] = ny;
+                        plen++;
+                    }
+                    if (remain == 0) {
+                        if (on && plen >= 2)
+                            svg_stroke_piece(
+                                piece, plen, half, cap,
+                                join, miter);
+                        plen = 0;
+                        di = (di + 1) % dash_n;
+                        on = !on;
+                        remain = dash[di];
+                        if (on && plen < 2048) {
+                            piece[plen * 2] = nx;
+                            piece[plen * 2 + 1] = ny;
+                            plen++;
+                        }
+                    }
+                }
+            }
+            if (on && plen >= 2)
+                svg_stroke_piece(piece, plen, half, cap,
+                                 join, miter);
+        }
+    }
+}
+
+/* ---- paint resolution ---- */
+/* shape bbox in user milli (from device pts inverse is
+   messy; caller passes user-space bbox when known, else
+   device bbox converted by mean scale - only used for
+   objectBoundingBox gradients) */
+struct svg_ctx {
+    struct web_canvas *C;
+    int root;       /* svg root node (surface owner) */
+    int vb_w, vb_h; /* viewport user milli (for %) */
+};
+
+static u32 svg_apply_op(u32 rgba, int pct)
+{
+    int a = (int)((rgba >> 24) & 0xFF) * pct / 100;
+    return (rgba & 0x00FFFFFFu) | ((u32)a << 24);
+}
+
+/* collect gradient stops from a gradient element;
+   follows href chains for stops and attributes */
+static int svg_grad_stops(struct svg_ctx *ctx, int gnode,
+                          struct svg_style *gst,
+                          struct dom_canvas_paint *P,
+                          int depth)
+{
+    int c, n = 0;
+    char buf[64];
+    if (depth > 4)
+        return 0;
+    for (c = dom_nodes[gnode].child0; c >= 0;
+         c = dom_nodes[c].nsib) {
+        struct svg_style sst;
+        int off;
+        if (dom_nodes[c].dead ||
+            !s_eq(dom_nodes[c].tag, "stop"))
+            continue;
+        sst = *gst;
+        svg_cascade(&sst, c);
+        off = 0;
+        if (svg_attr(c, "offset", buf,
+                     (int)sizeof buf) >= 0) {
+            const char *p = buf;
+            int v;
+            if (svg_num(&p, &v)) {
+                while (*p == ' ')
+                    p++;
+                off = *p == '%' ? v / 100 : v;
+                /* paint stop_off is milli (0..1000) */
+                if (*p != '%')
+                    off = v;
+            }
+        }
+        if (off < 0)
+            off = 0;
+        if (off > 1000)
+            off = 1000;
+        if (n > 0 && off < P->stop_off[n - 1])
+            off = P->stop_off[n - 1];
+        if (n < WEB_CANVAS_MAXSTOPS) {
+            P->stop_off[n] = off;
+            P->stop_rgba[n] =
+                svg_apply_op(sst.stop_color, sst.stop_op);
+            n++;
+        }
+    }
+    if (n == 0) {
+        /* inherit stops through href */
+        char href[48];
+        int t = -1;
+        if (svg_attr(gnode, "href", href,
+                     (int)sizeof href) >= 0 &&
+            href[0] == '#')
+            t = svg_find_id(ctx->root, href + 1);
+        if (t < 0 &&
+            svg_attr(gnode, "xlink:href", href,
+                     (int)sizeof href) >= 0 &&
+            href[0] == '#')
+            t = svg_find_id(ctx->root, href + 1);
+        if (t >= 0 && t != gnode)
+            n = svg_grad_stops(ctx, t, gst, P, depth + 1);
+    }
+    return n;
+}
+
+/* resolve a fill/stroke paint into a paint descriptor.
+   Returns 1 when something should be drawn.
+   bbox: user-milli shape bbox (for objectBoundingBox),
+   mat: current transform. */
+static int svg_resolve_paint(struct svg_ctx *ctx,
+                             const struct svg_style *st,
+                             int is_stroke, const int *mat,
+                             const int *bbox,
+                             struct dom_canvas_paint *P)
+{
+    int kind = is_stroke ? st->stroke_kind : st->fill_kind;
+    u32 rgba = is_stroke ? st->stroke_rgba : st->fill_rgba;
+    const char *url = is_stroke ? st->stroke_url
+                                : st->fill_url;
+    u32 fb = is_stroke ? st->stroke_fb : st->fill_fb;
+    int fb_has = is_stroke ? st->stroke_fb_has
+                           : st->fill_fb_has;
+    int op = is_stroke ? st->stroke_op : st->fill_op;
+    int i;
+    for (i = 0; i < (int)sizeof *P; i++)
+        ((char *)P)[i] = 0;
+    if (kind == 0)
+        return 0;
+    if (kind == 3) {
+        P->kind = 0;
+        P->rgba = svg_apply_op(st->color, op);
+        return 1;
+    }
+    if (kind == 1) {
+        P->kind = 0;
+        P->rgba = svg_apply_op(rgba, op);
+        return 1;
+    }
+    /* url reference */
+    {
+        int g = svg_find_id(ctx->root, url);
+        char buf[96];
+        int radial, obb;
+        struct svg_style gst;
+        int gm[6], full[6];
+        if (g < 0 ||
+            !(s_eq(dom_nodes[g].tag, "lineargradient") ||
+              s_eq(dom_nodes[g].tag, "radialgradient"))) {
+            /* pattern or missing: fallback color */
+            if (fb_has == 1) {
+                P->kind = 0;
+                P->rgba = svg_apply_op(fb, op);
+                return 1;
+            }
+            return 0;
+        }
+        radial = s_eq(dom_nodes[g].tag, "radialgradient");
+        gst = *st;
+        svg_cascade(&gst, g);
+        P->nstops = svg_grad_stops(ctx, g, &gst, P, 0);
+        if (P->nstops == 0)
+            return 0;
+        if (P->nstops == 1) {
+            P->kind = 0;
+            P->rgba = svg_apply_op(P->stop_rgba[0], op);
+            return 1;
+        }
+        for (i = 0; i < P->nstops; i++)
+            P->stop_rgba[i] =
+                svg_apply_op(P->stop_rgba[i], op);
+        obb = 1;
+        if (svg_attr(g, "gradientunits", buf,
+                     (int)sizeof buf) >= 0 &&
+            s_eq(buf, "userSpaceOnUse"))
+            obb = 0;
+        /* geometry: defaults per spec; percent values are
+           fractions in obb, of viewport in user space */
+        {
+            int x1, y1, x2, y2, cx, cy, r;
+            if (!radial) {
+                x1 = svg_attr_num(g, "x1", 0,
+                                  obb ? 1000 : ctx->vb_w,
+                                  st->font);
+                y1 = svg_attr_num(g, "y1", 0,
+                                  obb ? 1000 : ctx->vb_h,
+                                  st->font);
+                x2 = svg_attr_num(g, "x2", obb ? 1000 : 1000,
+                                  obb ? 1000 : ctx->vb_w,
+                                  st->font);
+                y2 = svg_attr_num(g, "y2", 0,
+                                  obb ? 1000 : ctx->vb_h,
+                                  st->font);
+                if (obb && bbox) {
+                    int bw = bbox[2] - bbox[0];
+                    int bh = bbox[3] - bbox[1];
+                    /* attr_num with basis 1000 returned
+                       milli-fraction for %, raw milli
+                       for plain numbers; both are the
+                       fraction x1000 in obb land */
+                    P->x0 = bbox[0] + (int)((long long)x1 *
+                                            bw / 1000);
+                    P->y0 = bbox[1] + (int)((long long)y1 *
+                                            bh / 1000);
+                    P->x1 = bbox[0] + (int)((long long)x2 *
+                                            bw / 1000);
+                    P->y1 = bbox[1] + (int)((long long)y2 *
+                                            bh / 1000);
+                } else {
+                    P->x0 = x1;
+                    P->y0 = y1;
+                    P->x1 = x2;
+                    P->y1 = y2;
+                }
+                P->kind = 1;
+            } else {
+                cx = svg_attr_num(g, "cx", 500,
+                                  obb ? 1000 : ctx->vb_w,
+                                  st->font);
+                cy = svg_attr_num(g, "cy", 500,
+                                  obb ? 1000 : ctx->vb_h,
+                                  st->font);
+                r = svg_attr_num(g, "r", 500,
+                                 obb ? 1000 : ctx->vb_w,
+                                 st->font);
+                if (obb && bbox) {
+                    int bw = bbox[2] - bbox[0];
+                    int bh = bbox[3] - bbox[1];
+                    P->x0 = bbox[0] + (int)((long long)cx *
+                                            bw / 1000);
+                    P->y0 = bbox[1] + (int)((long long)cy *
+                                            bh / 1000);
+                    /* radius by mean bbox axis (stated) */
+                    P->r1 = (int)((long long)r *
+                                  (bw + bh) / 2000);
+                } else {
+                    P->x0 = cx;
+                    P->y0 = cy;
+                    P->r1 = r;
+                }
+                P->x1 = P->x0;
+                P->y1 = P->y0;
+                P->r0 = 0;
+                P->kind = 2;
+            }
+        }
+        gm[0] = 1000; gm[1] = 0; gm[2] = 0;
+        gm[3] = 1000; gm[4] = 0; gm[5] = 0;
+        if (svg_attr(g, "gradienttransfo", buf,
+                     (int)sizeof buf) >= 0)
+            svg_parse_transform(buf, gm);
+        /* paint geometry is in user space; the descriptor
+           matrix maps user -> device */
+        svg_mat_mul(mat, gm, full);
+        for (i = 0; i < 6; i++)
+            P->m[i] = full[i];
+        return 1;
+    }
+}
+
+/* ---- shape rendering ---- */
+/* draw current svg_pts path with fill+stroke */
+static void svg_draw_path(struct svg_ctx *ctx,
+                          const struct svg_style *st,
+                          const int *mat, int op_prod,
+                          const int *bbox)
+{
+    struct dom_canvas_paint P;
+    int alpha255 = op_prod * 255 / 100;
+    if (svg_npts == 0)
+        return;
+    if (svg_resolve_paint(ctx, st, 0, mat, bbox, &P))
+        web_canvas_fill_path(ctx->C, svg_pts, svg_starts,
+                             svg_lens, svg_nsub,
+                             st->evenodd, 0, &P, alpha255);
+    if (st->stroke_kind != 0 && st->sw > 0 &&
+        svg_resolve_paint(ctx, st, 1, mat, bbox, &P)) {
+        int sxm = (int)isqrt64(
+            (u64)((long long)mat[0] * mat[0] +
+                  (long long)mat[1] * mat[1]));
+        int sym = (int)isqrt64(
+            (u64)((long long)mat[2] * mat[2] +
+                  (long long)mat[3] * mat[3]));
+        int mean = (sxm + sym) / 2;
+        int width_dev =
+            (int)((long long)st->sw * mean / 1000);
+        int dash[8], i;
+        for (i = 0; i < st->dash_n && i < 8; i++)
+            dash[i] =
+                (int)((long long)st->dash[i] * mean / 1000);
+        svg_build_stroke(
+            width_dev, st->linecap, st->linejoin,
+            st->miter, dash, st->dash_n,
+            (int)((long long)st->dash_off * mean / 1000));
+        if (svg_nosub > 0)
+            web_canvas_fill_path(ctx->C, svg_opt,
+                                 svg_ostarts, svg_olens,
+                                 svg_nosub, 0, 0, &P,
+                                 alpha255);
+    }
+    g_svg_shapes++;
+}
+
+/* ellipse outline points (user space, via matrix) */
+static void svg_ellipse_pts(const int *m, int cx, int cy,
+                            int rx, int ry)
+{
+    int i, n = 48;
+    svg_path_reset();
+    svg_sub_begin();
+    for (i = 0; i < n; i++) {
+        int a = i * 360000 / n;
+        int x = cx + (int)((long long)svg_cos(a) * rx /
+                           100000);
+        int y = cy + (int)((long long)svg_sin(a) * ry /
+                           100000);
+        svg_pt(m, x, y);
+    }
+    svg_closed[0] = 1;
+}
+
+static void svg_render_node(struct svg_ctx *ctx, int node,
+                            struct svg_style *parent_st,
+                            const int *parent_mat,
+                            int op_prod, int depth);
+
+/* clip: build mask from clipPath children shapes.
+   Returns version to clear with, or 0 for no clip.
+   userSpaceOnUse only (stated); the clip shapes use
+   the element's current transform. */
+static int svg_apply_clip(struct svg_ctx *ctx,
+                          const struct svg_style *st,
+                          const int *mat)
+{
+    int cp, c;
+    int sub0[64], nsub_a[64], eo[64], npaths = 0;
+    int save_npts, save_nsub;
+    static int cpts[SVG_MAXPTS * 2];
+    static int cstarts[SVG_MAXSUB], clens[SVG_MAXSUB],
+        cclosed[SVG_MAXSUB];
+    int cnpts = 0, cnsub = 0;
+    if (!st->has_clip)
+        return 0;
+    cp = svg_find_id(ctx->root, st->clip_url);
+    if (cp < 0 || !s_eq(dom_nodes[cp].tag, "clippath"))
+        return 0;
+    /* collect each child shape as one clip path */
+    for (c = dom_nodes[cp].child0; c >= 0 && npaths < 64;
+         c = dom_nodes[c].nsib) {
+        const char *tag = dom_nodes[c].tag;
+        struct svg_style cst = *st;
+        int cm[6], tm[6];
+        char buf[512];
+        int i;
+        if (dom_nodes[c].dead)
+            continue;
+        svg_cascade(&cst, c);
+        for (i = 0; i < 6; i++)
+            cm[i] = mat[i];
+        if (svg_attr(c, "transform", buf,
+                     (int)sizeof buf) >= 0) {
+            svg_parse_transform(buf, tm);
+            svg_mat_mul(mat, tm, cm);
+        }
+        save_npts = svg_npts;
+        save_nsub = svg_nsub;
+        if (s_eq(tag, "rect")) {
+            int x = svg_attr_num(c, "x", 0, ctx->vb_w,
+                                 cst.font);
+            int y = svg_attr_num(c, "y", 0, ctx->vb_h,
+                                 cst.font);
+            int w = svg_attr_num(c, "width", 0, ctx->vb_w,
+                                 cst.font);
+            int h = svg_attr_num(c, "height", 0, ctx->vb_h,
+                                 cst.font);
+            svg_path_reset();
+            svg_sub_begin();
+            svg_pt(cm, x, y);
+            svg_pt(cm, x + w, y);
+            svg_pt(cm, x + w, y + h);
+            svg_pt(cm, x, y + h);
+            svg_closed[0] = 1;
+        } else if (s_eq(tag, "circle") ||
+                   s_eq(tag, "ellipse")) {
+            int cx = svg_attr_num(c, "cx", 0, ctx->vb_w,
+                                  cst.font);
+            int cy = svg_attr_num(c, "cy", 0, ctx->vb_h,
+                                  cst.font);
+            int rx = s_eq(tag, "circle")
+                         ? svg_attr_num(c, "r", 0,
+                                        ctx->vb_w, cst.font)
+                         : svg_attr_num(c, "rx", 0,
+                                        ctx->vb_w, cst.font);
+            int ry = s_eq(tag, "circle")
+                         ? rx
+                         : svg_attr_num(c, "ry", 0,
+                                        ctx->vb_h, cst.font);
+            svg_ellipse_pts(cm, cx, cy, rx, ry);
+        } else if (s_eq(tag, "path")) {
+            int ai = dom_attr_find(c, "d");
+            if (ai < 0)
+                continue;
+            svg_parse_path(cm, dom_vpool + dom_attrs[ai].voff,
+                           dom_attrs[ai].vlen);
+        } else if (s_eq(tag, "polygon") ||
+                   s_eq(tag, "polyline")) {
+            int ai = dom_attr_find(c, "points");
+            if (ai < 0)
+                continue;
+            svg_parse_points(cm,
+                             dom_vpool + dom_attrs[ai].voff,
+                             dom_attrs[ai].vlen, 1);
+        } else {
+            continue;
+        }
+        if (svg_nsub == 0 || svg_npts == 0) {
+            svg_npts = save_npts;
+            svg_nsub = save_nsub;
+            continue;
+        }
+        sub0[npaths] = cnsub;
+        nsub_a[npaths] = svg_nsub;
+        eo[npaths] = cst.evenodd;
+        npaths++;
+        for (i = 0; i < svg_nsub && cnsub < SVG_MAXSUB;
+             i++) {
+            int j;
+            cstarts[cnsub] = cnpts;
+            clens[cnsub] = svg_lens[i];
+            cclosed[cnsub] = svg_closed[i];
+            for (j = 0; j < svg_lens[i] &&
+                        cnpts < SVG_MAXPTS;
+                 j++) {
+                cpts[cnpts * 2] =
+                    svg_pts[(svg_starts[i] + j) * 2];
+                cpts[cnpts * 2 + 1] =
+                    svg_pts[(svg_starts[i] + j) * 2 + 1];
+                cnpts++;
+            }
+            cnsub++;
+        }
+        svg_npts = save_npts;
+        svg_nsub = save_nsub;
+    }
+    if (npaths == 0)
+        return 0;
+    g_svg_clip_ver++;
+    if (g_svg_clip_ver <= 0)
+        g_svg_clip_ver = 1;
+    dom_canvas_clip_sync(ctx->root, g_svg_clip_ver, cpts,
+                         cstarts, clens, cclosed, cnsub,
+                         sub0, nsub_a, eo, npaths);
+    return g_svg_clip_ver;
+}
+static void svg_clear_clip(struct svg_ctx *ctx, int ver)
+{
+    if (ver)
+        dom_canvas_clip_sync(ctx->root, 0, 0, 0, 0, 0, 0,
+                             0, 0, 0, 0);
+}
+
+/* text element: gather text + tspan runs */
+static void svg_render_text(struct svg_ctx *ctx, int node,
+                            struct svg_style *st,
+                            const int *mat, int op_prod)
+{
+    int x = svg_attr_num(node, "x", 0, ctx->vb_w, st->font);
+    int y = svg_attr_num(node, "y", 0, ctx->vb_h, st->font);
+    int dx = svg_attr_num(node, "dx", 0, ctx->vb_w,
+                          st->font);
+    int dy = svg_attr_num(node, "dy", 0, ctx->vb_h,
+                          st->font);
+    struct dom_canvas_paint P;
+    int alpha255 = op_prod * 255 / 100;
+    int bbox[4];
+    int c;
+    x += dx;
+    y += dy;
+    bbox[0] = x;
+    bbox[1] = y - st->font;
+    bbox[2] = x + st->font * 4;
+    bbox[3] = y;
+    /* fill pass then stroke pass (each walks children) */
+    {
+        int pass;
+        for (pass = 0; pass < 2; pass++) {
+            int cx = x, cy = y;
+            int have_paint;
+            if (pass == 0)
+                have_paint = svg_resolve_paint(
+                    ctx, st, 0, mat, bbox, &P);
+            else
+                have_paint = st->stroke_kind != 0 &&
+                             svg_resolve_paint(ctx, st, 1,
+                                               mat, bbox,
+                                               &P);
+            if (!have_paint)
+                continue;
+            for (c = dom_nodes[node].child0; c >= 0;
+                 c = dom_nodes[c].nsib) {
+                if (dom_nodes[c].dead)
+                    continue;
+                if (s_eq(dom_nodes[c].tag, "#text")) {
+                    char buf[256];
+                    int n = dom_nodes[c].tlen;
+                    int i, w0 = 0, w1 = n;
+                    if (n > 255)
+                        n = 255;
+                    for (i = 0; i < n; i++)
+                        buf[i] = dom_tpool[dom_nodes[c].toff +
+                                           i];
+                    buf[n] = 0;
+                    /* trim surrounding whitespace */
+                    while (w0 < n && (buf[w0] == ' ' ||
+                                      buf[w0] == '\n' ||
+                                      buf[w0] == '\t' ||
+                                      buf[w0] == '\r'))
+                        w0++;
+                    while (w1 > w0 &&
+                           (buf[w1 - 1] == ' ' ||
+                            buf[w1 - 1] == '\n' ||
+                            buf[w1 - 1] == '\t' ||
+                            buf[w1 - 1] == '\r'))
+                        w1--;
+                    if (w1 <= w0)
+                        continue;
+                    buf[w1] = 0;
+                    dom_canvas_text(
+                        ctx->root, buf + w0, cx, cy,
+                        st->font, st->anchor, 0,
+                        pass == 1, st->sw, mat, &P,
+                        alpha255);
+                    /* advance approx for following
+                       tspans: anchor only exact for the
+                       first run (stated) */
+                    cx += dom_canvas_text_width(buf + w0,
+                                                st->font);
+                } else if (s_eq(dom_nodes[c].tag,
+                                "tspan")) {
+                    struct svg_style tst = *st;
+                    int tc;
+                    svg_cascade(&tst, c);
+                    if (dom_has_attr(c, "x"))
+                        cx = svg_attr_num(c, "x", cx,
+                                          ctx->vb_w,
+                                          tst.font);
+                    if (dom_has_attr(c, "y"))
+                        cy = svg_attr_num(c, "y", cy,
+                                          ctx->vb_h,
+                                          tst.font);
+                    cx += svg_attr_num(c, "dx", 0,
+                                       ctx->vb_w, tst.font);
+                    cy += svg_attr_num(c, "dy", 0,
+                                       ctx->vb_h, tst.font);
+                    for (tc = dom_nodes[c].child0; tc >= 0;
+                         tc = dom_nodes[tc].nsib) {
+                        char buf[256];
+                        int n, i, w0 = 0, w1;
+                        if (dom_nodes[tc].dead ||
+                            !s_eq(dom_nodes[tc].tag,
+                                  "#text"))
+                            continue;
+                        n = dom_nodes[tc].tlen;
+                        if (n > 255)
+                            n = 255;
+                        for (i = 0; i < n; i++)
+                            buf[i] =
+                                dom_tpool[dom_nodes[tc].toff +
+                                          i];
+                        buf[n] = 0;
+                        w1 = n;
+                        while (w0 < n &&
+                               (buf[w0] == ' ' ||
+                                buf[w0] == '\n' ||
+                                buf[w0] == '\t' ||
+                                buf[w0] == '\r'))
+                            w0++;
+                        while (w1 > w0 &&
+                               (buf[w1 - 1] == ' ' ||
+                                buf[w1 - 1] == '\n' ||
+                                buf[w1 - 1] == '\t' ||
+                                buf[w1 - 1] == '\r'))
+                            w1--;
+                        if (w1 <= w0)
+                            continue;
+                        buf[w1] = 0;
+                        dom_canvas_text(
+                            ctx->root, buf + w0, cx, cy,
+                            tst.font, tst.anchor, 0,
+                            pass == 1, tst.sw, mat, &P,
+                            alpha255);
+                        cx += dom_canvas_text_width(
+                            buf + w0, tst.font);
+                    }
+                }
+            }
+        }
+    }
+    g_svg_shapes++;
+}
+
+/* viewBox + preserveAspectRatio -> matrix mapping user
+   units into a fw x fh device viewport at (ox,oy) px.
+   Returns 1 when a viewBox was present. */
+static int svg_viewbox_mat(int node, int fw, int fh,
+                          int ox, int oy, int *mat,
+                          int *vb_w, int *vb_h)
+{
+    char buf[128];
+    const char *p;
+    int v[4], k;
+    mat[0] = 1000; mat[1] = 0; mat[2] = 0;
+    mat[3] = 1000; mat[4] = ox * 1000; mat[5] = oy * 1000;
+    if (vb_w)
+        *vb_w = fw * 1000;
+    if (vb_h)
+        *vb_h = fh * 1000;
+    if (svg_attr(node, "viewbox", buf,
+                 (int)sizeof buf) < 0)
+        return 0;
+    p = buf;
+    for (k = 0; k < 4; k++)
+        if (!svg_num(&p, &v[k]))
+            return 0;
+    if (v[2] <= 0 || v[3] <= 0)
+        return 0;
+    if (vb_w)
+        *vb_w = v[2];
+    if (vb_h)
+        *vb_h = v[3];
+    {
+        int sx = (int)((long long)fw * 1000000 / v[2]);
+        int sy = (int)((long long)fh * 1000000 / v[3]);
+        int align_x = 1, align_y = 1; /* 0 min 1 mid 2 max */
+        int slice = 0, none = 0;
+        int s, tx, ty;
+        if (svg_attr(node, "preserveaspectr", buf,
+                     (int)sizeof buf) >= 0) {
+            /* tokens like xMidYMid meet / none */
+            const char *q = buf;
+            while (*q == ' ')
+                q++;
+            if (q[0] == 'n' && q[1] == 'o' && q[2] == 'n' &&
+                q[3] == 'e') {
+                none = 1;
+            } else {
+                if (q[0] == 'x') {
+                    if (q[1] == 'M' && q[2] == 'i')
+                        align_x = 1;
+                    else if (q[1] == 'M' && q[2] == 'a')
+                        align_x = 2;
+                    else
+                        align_x = 0;
+                    /* find Y part */
+                    {
+                        const char *y = q;
+                        while (*y && *y != 'Y')
+                            y++;
+                        if (*y == 'Y') {
+                            if (y[1] == 'M' && y[2] == 'i')
+                                align_y = 1;
+                            else if (y[1] == 'M' &&
+                                     y[2] == 'a')
+                                align_y = 2;
+                            else
+                                align_y = 0;
+                        }
+                    }
+                }
+                {
+                    const char *y = buf;
+                    while (*y) {
+                        if (y[0] == 's' && y[1] == 'l' &&
+                            y[2] == 'i' && y[3] == 'c' &&
+                            y[4] == 'e')
+                            slice = 1;
+                        y++;
+                    }
+                }
+            }
+        }
+        if (none) {
+            mat[0] = sx;
+            mat[3] = sy;
+            mat[4] = ox * 1000 -
+                     (int)((long long)sx * v[0] / 1000);
+            mat[5] = oy * 1000 -
+                     (int)((long long)sy * v[1] / 1000);
+            return 1;
+        }
+        s = slice ? (sx > sy ? sx : sy)
+                  : (sx < sy ? sx : sy);
+        tx = (fw * 1000 -
+              (int)((long long)s * v[2] / 1000)) *
+             align_x / 2;
+        ty = (fh * 1000 -
+              (int)((long long)s * v[3] / 1000)) *
+             align_y / 2;
+        mat[0] = s;
+        mat[3] = s;
+        mat[4] = ox * 1000 + tx -
+                 (int)((long long)s * v[0] / 1000);
+        mat[5] = oy * 1000 + ty -
+                 (int)((long long)s * v[1] / 1000);
+        return 1;
+    }
+}
+
+static void svg_render_children(struct svg_ctx *ctx,
+                                int node,
+                                struct svg_style *st,
+                                const int *mat, int op_prod,
+                                int depth)
+{
+    int c;
+    for (c = dom_nodes[node].child0; c >= 0;
+         c = dom_nodes[c].nsib)
+        if (!dom_nodes[c].dead)
+            svg_render_node(ctx, c, st, mat, op_prod,
+                            depth + 1);
+}
+
+static void svg_render_node(struct svg_ctx *ctx, int node,
+                            struct svg_style *parent_st,
+                            const int *parent_mat,
+                            int op_prod, int depth)
+{
+    const char *tag = dom_nodes[node].tag;
+    struct svg_style st = *parent_st;
+    int mat[6], tm[6], i;
+    char buf[512];
+    int clip_ver = 0;
+    if (depth > 64)
+        return;
+    if (s_eq(tag, "#text") || s_eq(tag, "defs") ||
+        s_eq(tag, "title") || s_eq(tag, "desc") ||
+        s_eq(tag, "metadata") || s_eq(tag, "style") ||
+        s_eq(tag, "script") || s_eq(tag, "symbol") ||
+        s_eq(tag, "clippath") ||
+        s_eq(tag, "lineargradient") ||
+        s_eq(tag, "radialgradient") ||
+        s_eq(tag, "pattern") || s_eq(tag, "marker") ||
+        s_eq(tag, "filter") || s_eq(tag, "mask"))
+        return;
+    svg_cascade(&st, node);
+    if (st.disp_none)
+        return;
+    op_prod = op_prod * st.op / 100;
+    for (i = 0; i < 6; i++)
+        mat[i] = parent_mat[i];
+    if (svg_attr(node, "transform", buf,
+                 (int)sizeof buf) >= 0) {
+        svg_parse_transform(buf, tm);
+        svg_mat_mul(parent_mat, tm, mat);
+    }
+    if (s_eq(tag, "g") || s_eq(tag, "a") ||
+        s_eq(tag, "switch")) {
+        clip_ver = svg_apply_clip(ctx, &st, mat);
+        svg_render_children(ctx, node, &st, mat, op_prod,
+                            depth);
+        svg_clear_clip(ctx, clip_ver);
+        return;
+    }
+    if (s_eq(tag, "svg")) {
+        /* nested svg: x/y/width/height viewport */
+        int x = svg_attr_num(node, "x", 0, ctx->vb_w,
+                             st.font);
+        int y = svg_attr_num(node, "y", 0, ctx->vb_h,
+                             st.font);
+        int w = svg_attr_num(node, "width", ctx->vb_w,
+                             ctx->vb_w, st.font);
+        int h = svg_attr_num(node, "height", ctx->vb_h,
+                             ctx->vb_h, st.font);
+        int vm[6], full[6], ox, oy, fw, fh;
+        /* viewport in device px via current mat scale
+           (axis-aligned approximation, stated) */
+        web_canvas_xform(mat, x, y, &ox, &oy);
+        fw = (int)((long long)w *
+                   (mat[0] < 0 ? -mat[0] : mat[0]) /
+                   1000000);
+        fh = (int)((long long)h *
+                   (mat[3] < 0 ? -mat[3] : mat[3]) /
+                   1000000);
+        if (fw < 0)
+            fw = 0;
+        if (fh < 0)
+            fh = 0;
+        svg_viewbox_mat(node, fw, fh, ox / 1000, oy / 1000,
+                        vm, 0, 0);
+        for (i = 0; i < 6; i++)
+            full[i] = vm[i];
+        clip_ver = svg_apply_clip(ctx, &st, mat);
+        svg_render_children(ctx, node, &st, full, op_prod,
+                            depth);
+        svg_clear_clip(ctx, clip_ver);
+        return;
+    }
+    if (s_eq(tag, "use")) {
+        char href[64];
+        int t = -1;
+        int x = svg_attr_num(node, "x", 0, ctx->vb_w,
+                             st.font);
+        int y = svg_attr_num(node, "y", 0, ctx->vb_h,
+                             st.font);
+        int um[6], full[6];
+        if (svg_attr(node, "href", href,
+                     (int)sizeof href) >= 0 &&
+            href[0] == '#')
+            t = svg_find_id(ctx->root, href + 1);
+        if (t < 0 &&
+            svg_attr(node, "xlink:href", href,
+                     (int)sizeof href) >= 0 &&
+            href[0] == '#')
+            t = svg_find_id(ctx->root, href + 1);
+        if (t < 0 || t == node || depth > 16)
+            return;
+        um[0] = 1000; um[1] = 0; um[2] = 0;
+        um[3] = 1000; um[4] = x; um[5] = y;
+        svg_mat_mul(mat, um, full);
+        clip_ver = svg_apply_clip(ctx, &st, mat);
+        if (s_eq(dom_nodes[t].tag, "symbol")) {
+            int w = svg_attr_num(node, "width", 0,
+                                 ctx->vb_w, st.font);
+            int h = svg_attr_num(node, "height", 0,
+                                 ctx->vb_h, st.font);
+            int vm[6], sm[6];
+            int fw = (int)((long long)w *
+                           (full[0] < 0 ? -full[0]
+                                        : full[0]) /
+                           1000000);
+            int fh = (int)((long long)h *
+                           (full[3] < 0 ? -full[3]
+                                        : full[3]) /
+                           1000000);
+            int ox, oy;
+            web_canvas_xform(full, 0, 0, &ox, &oy);
+            svg_viewbox_mat(t, fw, fh, ox / 1000,
+                            oy / 1000, vm, 0, 0);
+            for (i = 0; i < 6; i++)
+                sm[i] = vm[i];
+            svg_render_children(ctx, t, &st, sm, op_prod,
+                                depth + 1);
+        } else {
+            svg_render_node(ctx, t, &st, full, op_prod,
+                            depth + 1);
+        }
+        svg_clear_clip(ctx, clip_ver);
+        return;
+    }
+    if (st.vis)
+        return;
+    clip_ver = svg_apply_clip(ctx, &st, mat);
+    if (s_eq(tag, "rect")) {
+        int x = svg_attr_num(node, "x", 0, ctx->vb_w,
+                             st.font);
+        int y = svg_attr_num(node, "y", 0, ctx->vb_h,
+                             st.font);
+        int w = svg_attr_num(node, "width", 0, ctx->vb_w,
+                             st.font);
+        int h = svg_attr_num(node, "height", 0, ctx->vb_h,
+                             st.font);
+        int rx = svg_attr_num(node, "rx", -1, ctx->vb_w,
+                              st.font);
+        int ry = svg_attr_num(node, "ry", -1, ctx->vb_h,
+                              st.font);
+        int bbox[4];
+        if (w <= 0 || h <= 0) {
+            svg_clear_clip(ctx, clip_ver);
+            return;
+        }
+        if (rx < 0)
+            rx = ry < 0 ? 0 : ry;
+        if (ry < 0)
+            ry = rx;
+        if (rx > w / 2)
+            rx = w / 2;
+        if (ry > h / 2)
+            ry = h / 2;
+        svg_path_reset();
+        svg_sub_begin();
+        if (rx == 0 || ry == 0) {
+            svg_pt(mat, x, y);
+            svg_pt(mat, x + w, y);
+            svg_pt(mat, x + w, y + h);
+            svg_pt(mat, x, y + h);
+        } else {
+            int corners[4][2];
+            int ci, k;
+            corners[0][0] = x + w - rx;
+            corners[0][1] = y + ry;
+            corners[1][0] = x + w - rx;
+            corners[1][1] = y + h - ry;
+            corners[2][0] = x + rx;
+            corners[2][1] = y + h - ry;
+            corners[3][0] = x + rx;
+            corners[3][1] = y + ry;
+            svg_pt(mat, x + rx, y);
+            for (ci = 0; ci < 4; ci++) {
+                int a0 = -90000 + ci * 90000;
+                for (k = 0; k <= 6; k++) {
+                    int a = a0 + k * 15000;
+                    int px = corners[ci][0] +
+                             (int)((long long)svg_cos(a) *
+                                   rx / 100000);
+                    int py = corners[ci][1] +
+                             (int)((long long)svg_sin(a) *
+                                   ry / 100000);
+                    svg_pt(mat, px, py);
+                }
+            }
+        }
+        svg_closed[0] = 1;
+        bbox[0] = x;
+        bbox[1] = y;
+        bbox[2] = x + w;
+        bbox[3] = y + h;
+        svg_draw_path(ctx, &st, mat, op_prod, bbox);
+    } else if (s_eq(tag, "circle") ||
+               s_eq(tag, "ellipse")) {
+        int cx = svg_attr_num(node, "cx", 0, ctx->vb_w,
+                              st.font);
+        int cy = svg_attr_num(node, "cy", 0, ctx->vb_h,
+                              st.font);
+        int rx = s_eq(tag, "circle")
+                     ? svg_attr_num(node, "r", 0, ctx->vb_w,
+                                    st.font)
+                     : svg_attr_num(node, "rx", 0,
+                                    ctx->vb_w, st.font);
+        int ry = s_eq(tag, "circle")
+                     ? rx
+                     : svg_attr_num(node, "ry", 0,
+                                    ctx->vb_h, st.font);
+        int bbox[4];
+        if (rx <= 0 || ry <= 0) {
+            svg_clear_clip(ctx, clip_ver);
+            return;
+        }
+        svg_ellipse_pts(mat, cx, cy, rx, ry);
+        bbox[0] = cx - rx;
+        bbox[1] = cy - ry;
+        bbox[2] = cx + rx;
+        bbox[3] = cy + ry;
+        svg_draw_path(ctx, &st, mat, op_prod, bbox);
+    } else if (s_eq(tag, "line")) {
+        int x1 = svg_attr_num(node, "x1", 0, ctx->vb_w,
+                              st.font);
+        int y1 = svg_attr_num(node, "y1", 0, ctx->vb_h,
+                              st.font);
+        int x2 = svg_attr_num(node, "x2", 0, ctx->vb_w,
+                              st.font);
+        int y2 = svg_attr_num(node, "y2", 0, ctx->vb_h,
+                              st.font);
+        int bbox[4];
+        svg_path_reset();
+        svg_sub_begin();
+        svg_pt(mat, x1, y1);
+        svg_pt(mat, x2, y2);
+        bbox[0] = x1 < x2 ? x1 : x2;
+        bbox[1] = y1 < y2 ? y1 : y2;
+        bbox[2] = x1 > x2 ? x1 : x2;
+        bbox[3] = y1 > y2 ? y1 : y2;
+        /* line has no fill */
+        {
+            struct svg_style lst = st;
+            lst.fill_kind = 0;
+            svg_draw_path(ctx, &lst, mat, op_prod, bbox);
+        }
+    } else if (s_eq(tag, "polyline") ||
+               s_eq(tag, "polygon")) {
+        int ai = dom_attr_find(node, "points");
+        int bbox[4];
+        int i2;
+        if (ai < 0) {
+            svg_clear_clip(ctx, clip_ver);
+            return;
+        }
+        svg_parse_points(mat,
+                         dom_vpool + dom_attrs[ai].voff,
+                         dom_attrs[ai].vlen,
+                         s_eq(tag, "polygon"));
+        /* bbox from device pts back through mean scale
+           is approximate; gradients in obb on polylines
+           use device bbox / scale (stated) */
+        bbox[0] = bbox[1] = 0;
+        bbox[2] = ctx->vb_w;
+        bbox[3] = ctx->vb_h;
+        (void)i2;
+        svg_draw_path(ctx, &st, mat, op_prod, bbox);
+    } else if (s_eq(tag, "path")) {
+        int ai = dom_attr_find(node, "d");
+        int bbox[4];
+        if (ai < 0) {
+            svg_clear_clip(ctx, clip_ver);
+            return;
+        }
+        svg_parse_path(mat, dom_vpool + dom_attrs[ai].voff,
+                       dom_attrs[ai].vlen);
+        bbox[0] = 0;
+        bbox[1] = 0;
+        bbox[2] = ctx->vb_w;
+        bbox[3] = ctx->vb_h;
+        svg_draw_path(ctx, &st, mat, op_prod, bbox);
+    } else if (s_eq(tag, "text")) {
+        svg_render_text(ctx, node, &st, mat, op_prod);
+    }
+    /* image/foreignObject/animate etc: not rendered
+       (stated subset) */
+    svg_clear_clip(ctx, clip_ver);
+}
+
+/* render the whole svg subtree into its surface */
+static void svg_render(struct web_canvas *C, int node,
+                       int fw, int fh)
+{
+    struct svg_ctx ctx;
+    struct svg_style st;
+    int mat[6], vb_w, vb_h;
+    ctx.C = C;
+    ctx.root = node;
+    svg_style_init(&st);
+    svg_cascade(&st, node);
+    svg_viewbox_mat(node, fw, fh, 0, 0, mat, &vb_w, &vb_h);
+    ctx.vb_w = vb_w;
+    ctx.vb_h = vb_h;
+    g_svg_shapes = 0;
+    svg_render_children(&ctx, node, &st, mat,
+                        st.op, 0);
+    u_puts("UI SVG node=");
+    u_dec((u64)node);
+    u_puts(" w=");
+    u_dec((u64)fw);
+    u_puts(" h=");
+    u_dec((u64)fh);
+    u_puts(" shapes=");
+    u_dec((u64)g_svg_shapes);
+    u_puts(" slot=");
+    u_dec((u64)(C - web_canvases));
+    u_putc('\n');
+}
+
+/* find or create the svg surface slot for a node and
+   size it to the display box */
+static int svg_ensure_slot(int node, int fw, int fh)
+{
+    int slot = web_canvas_find(node);
+    struct web_canvas *C;
+    if (slot < 0) {
+        if (g_web_ncanvas >= WEB_MAXCANVAS)
+            return -1;
+        slot = g_web_ncanvas++;
+        C = &web_canvases[slot];
+        C->node = node;
+        C->kind = 1;
+        C->w = -1;
+        C->h = -1;
+        C->dw = 0;
+        C->dh = 0;
+        C->off = -1;
+        C->cap = 0;
+    }
+    C = &web_canvases[slot];
+    C->kind = 1;
+    if (C->w != fw || C->h != fh)
+        web_canvas_set_size(C, fw, fh);
+    else if (C->off >= 0) {
+        int i;
+        for (i = 0; i < fw * fh; i++)
+            web_canvas_pool[C->off + i] = 0;
+    }
+    C->dw = fw;
+    C->dh = fh;
+    return slot;
+}
+
+/* depth-counted close span for nested <svg> */
+static int svg_close_span(const u8 *s, int len, int from,
+                          int *cend)
+{
+    int depth = 1, i = from;
+    while (i < len) {
+        if (s[i] == '<') {
+            if (i + 4 < len && s[i + 1] == '/' &&
+                web_ci_word(s + i + 2, "svg", 3)) {
+                depth--;
+                if (depth == 0) {
+                    int j = i + 5;
+                    *cend = i;
+                    while (j < len && s[j] != '>')
+                        j++;
+                    return j < len ? j + 1 : len;
+                }
+                i += 5;
+                continue;
+            }
+            if (i + 3 < len &&
+                web_ci_word(s + i + 1, "svg", 3) &&
+                (s[i + 4] == ' ' || s[i + 4] == '>' ||
+                 s[i + 4] == '/' || s[i + 4] == '\t' ||
+                 s[i + 4] == '\n')) {
+                /* self-closing nested svg does not nest */
+                int j = i + 4, q = 0, selfclose = 0;
+                while (j < len) {
+                    if (q) {
+                        if (s[j] == q)
+                            q = 0;
+                    } else if (s[j] == '"' || s[j] == '\'') {
+                        q = s[j];
+                    } else if (s[j] == '>') {
+                        selfclose = j > i && s[j - 1] == '/';
+                        break;
+                    }
+                    j++;
+                }
+                if (!selfclose)
+                    depth++;
+                i = j < len ? j + 1 : len;
+                continue;
+            }
+        }
+        i++;
+    }
+    *cend = len;
+    return len;
+}
+
+/* one <svg>: replaced-element line + rendered surface.
+   Display size: CSS width/height, else width/height
+   attributes (% of column), else viewBox aspect with
+   one axis, else 300x150 (stated deviation from the
+   spec 100% default). */
+static int web_svg_block(const u8 *s, int len, int p,
+                         int tend,
+                         const struct web_cstyle *st,
+                         int selfclose)
+{
+    int cs = tend < len ? tend + 1 : len, ce = cs, next;
+    int slot, node, fw, fh;
+    struct web_line *L;
+    static const char txt[] = "[svg]";
+    if (selfclose) {
+        next = cs;
+        dom_svg_branch(s, p, tend, 0, 0);
+    } else {
+        next = svg_close_span(s, len, cs, &ce);
+        dom_svg_branch(s, p, tend, s + cs, ce - cs);
+    }
+    node = g_dom_cur;
+    web_flush_line();
+    web_text_break();
+    /* intrinsic size from attributes / viewBox */
+    {
+        int aw = -1, ah = -1, vbw = 0, vbh = 0;
+        char buf[128];
+        if (node >= 0) {
+            if (svg_attr(node, "width", buf,
+                         (int)sizeof buf) >= 0) {
+                const char *q = buf;
+                int v;
+                if (svg_num(&q, &v)) {
+                    while (*q == ' ')
+                        q++;
+                    aw = *q == '%'
+                             ? (int)((long long)v *
+                                     g_web_cb_w / 100000)
+                             : v / 1000;
+                }
+            }
+            if (svg_attr(node, "height", buf,
+                         (int)sizeof buf) >= 0) {
+                const char *q = buf;
+                int v;
+                if (svg_num(&q, &v)) {
+                    while (*q == ' ')
+                        q++;
+                    ah = *q == '%'
+                             ? (int)((long long)v *
+                                     g_web_cb_w / 100000)
+                             : v / 1000;
+                }
+            }
+            if (svg_attr(node, "viewbox", buf,
+                         (int)sizeof buf) >= 0) {
+                const char *q = buf;
+                int v[4], k, ok = 1;
+                for (k = 0; k < 4; k++)
+                    if (!svg_num(&q, &v[k]))
+                        ok = 0;
+                if (ok && v[2] > 0 && v[3] > 0) {
+                    vbw = v[2] / 1000;
+                    vbh = v[3] / 1000;
+                    if (vbw < 1)
+                        vbw = 1;
+                    if (vbh < 1)
+                        vbh = 1;
+                }
+            }
+        }
+        fw = aw >= 0 ? aw : 300;
+        fh = ah >= 0 ? ah : 150;
+        if (aw >= 0 && ah < 0 && vbw > 0)
+            fh = fw * vbh / vbw;
+        if (ah >= 0 && aw < 0 && vbw > 0)
+            fw = fh * vbw / vbh;
+        if (aw < 0 && ah < 0 && vbw > 0) {
+            fw = vbw;
+            fh = vbh;
+        }
+        /* CSS width/height override (img pattern) */
+        web_img_fixed(st, fw, fh, &fw, &fh);
+        if ((st->wpx >= 0 || st->wpct >= 0) &&
+            st->hpx < 0 && st->hpct < 0 && vbw > 0)
+            fh = fw * vbh / vbw;
+        if ((st->hpx >= 0 || st->hpct >= 0) &&
+            st->wpx < 0 && st->wpct < 0 && vbw > 0) {
+            fw = fh * vbw / vbh;
+            if (fw > g_web_cb_w) {
+                fh = fh * g_web_cb_w / fw;
+                fw = g_web_cb_w;
+            }
+        }
+        if (fw > g_web_cb_w && g_web_cb_w > 0) {
+            fh = fh * g_web_cb_w / fw;
+            fw = g_web_cb_w;
+        }
+        if (fw < 0)
+            fw = 0;
+        if (fh < 0)
+            fh = 0;
+        if (fw > WEB_CANVAS_DIM_MAX)
+            fw = WEB_CANVAS_DIM_MAX;
+        if (fh > WEB_CANVAS_DIM_MAX)
+            fh = WEB_CANVAS_DIM_MAX;
+    }
+    slot = node >= 0 ? svg_ensure_slot(node, fw, fh) : -1;
+    if (slot >= 0 && node >= 0)
+        svg_render(&web_canvases[slot], node, fw, fh);
+    if (g_web_nlines < WEB_MAXLINES &&
+        g_web_pool_len + 5 <= WEB_POOL_SZ) {
+        int i;
+        L = &web_lines[g_web_nlines++];
+        L->off = g_web_pool_len;
+        L->len = 5;
+        for (i = 0; i < 5; i++)
+            web_pool[g_web_pool_len + i] = txt[i];
+        g_web_pool_len += 5;
+        L->scale = 1;
+        L->gap = 8;
+        L->pdx = 0;
+        L->pdy = 0;
+        L->own = web_cur_owner();
+        L->fx = g_web_fixed_depth > 0;
+        L->img = 2;
+        L->field = -1;
+        L->pic = -1;
+        L->canv = slot;
+        L->media = -1;
+        L->align = st ? st->align : 0;
+        L->bg = st ? st->bg : -1;
+        L->bg_op = 100;
+        L->bg_vis = 0;
+        L->vis = st ? st->vis : 0;
+        L->pic_op = st ? st->op_eff : 100;
+        L->lh100 = 100;
+        L->lh_px = 0;
+        L->nseg = 0;
+        L->xoff = g_web_cb_x;
+        L->lw = g_web_cb_w;
+        L->yfix = -1;
+        L->hfix = fh;
+        L->nib = 0;
+        for (i = 0; i < WEB_MAXIB; i++) {
+            L->ib_x0[i] = L->ib_x1[i] = 0;
+            L->ib_bg[i] = -1;
+            L->ib_bw[i] = 0;
+            L->ib_bc[i] = -1;
+            L->ib_op[i] = 100;
+        }
+        web_line_commit(L);
+        if (node >= 0)
+            dom_svg_line(node, g_web_nlines - 1);
+    }
+    if (g_web_text_on) {
+        int i;
+        for (i = 0; i < 5 && g_web_textlen < WEB_TEXT_SZ - 1;
+             i++)
+            web_text[g_web_textlen++] = txt[i];
+        web_text_break();
+    }
+    g_web_prev_space = 1;
+    return next;
+}
+
+/* build the DOM subtree for an svg element's inner span
+   (fresh parse). Recursive descent over tags/text;
+   self-closing tags honoured. */
+static void svg_build_subtree(int parent, const u8 *s,
+                              int len, int depth)
+{
+    int i = 0;
+    if (depth > 64)
+        return;
+    while (i < len) {
+        if (s[i] == '<') {
+            int j, q = 0, closing = 0, selfclose;
+            char name[20];
+            int n = 0;
+            if (i + 3 < len && s[i + 1] == '!' &&
+                s[i + 2] == '-' && s[i + 3] == '-') {
+                /* comment */
+                i += 4;
+                while (i + 2 < len &&
+                       !(s[i] == '-' && s[i + 1] == '-' &&
+                         s[i + 2] == '>'))
+                    i++;
+                i = i + 3 < len ? i + 3 : len;
+                continue;
+            }
+            j = i + 1;
+            if (j < len && s[j] == '/') {
+                closing = 1;
+                j++;
+            }
+            while (j < len &&
+                   ((s[j] >= 'a' && s[j] <= 'z') ||
+                    (s[j] >= 'A' && s[j] <= 'Z') ||
+                    (s[j] >= '0' && s[j] <= '9') ||
+                    s[j] == '-' || s[j] == ':')) {
+                if (n < 19) {
+                    char c = (char)s[j];
+                    if (c >= 'A' && c <= 'Z')
+                        c = (char)(c + 32);
+                    name[n++] = c;
+                }
+                j++;
+            }
+            name[n] = 0;
+            /* find tag end */
+            {
+                int k = j;
+                q = 0;
+                while (k < len) {
+                    if (q) {
+                        if (s[k] == q)
+                            q = 0;
+                    } else if (s[k] == '"' || s[k] == '\'') {
+                        q = s[k];
+                    } else if (s[k] == '>') {
+                        break;
+                    }
+                    k++;
+                }
+                selfclose = k > j && s[k - 1] == '/';
+                if (closing || n == 0) {
+                    i = k < len ? k + 1 : len;
+                    continue;
+                }
+                {
+                    int node = dom_new_node(name);
+                    if (node < 0)
+                        return;
+                    dom_capture_attrs(node, s, i + 1 + n, k);
+                    dom_attach(parent, node);
+                    dom_nodes[node].line0 = g_web_nlines;
+                    dom_nodes[node].line1 = g_web_nlines;
+                    if (selfclose) {
+                        i = k < len ? k + 1 : len;
+                        continue;
+                    }
+                    /* find matching close (depth-counted
+                       on the same tag name) */
+                    {
+                        int d2 = 1, m = k + 1, cstart = -1,
+                            cend = len;
+                        while (m < len) {
+                            if (s[m] == '<') {
+                                int is_close =
+                                    m + 1 < len &&
+                                    s[m + 1] == '/';
+                                int off = is_close ? m + 2
+                                                   : m + 1;
+                                if (web_ci_word(s + off, name,
+                                                n) &&
+                                    (off + n >= len ||
+                                     s[off + n] == ' ' ||
+                                     s[off + n] == '>' ||
+                                     s[off + n] == '/' ||
+                                     s[off + n] == '\t' ||
+                                     s[off + n] == '\n')) {
+                                    if (is_close) {
+                                        d2--;
+                                        if (d2 == 0) {
+                                            cstart = m;
+                                            cend = m;
+                                            while (cend <
+                                                       len &&
+                                                   s[cend] !=
+                                                       '>')
+                                                cend++;
+                                            break;
+                                        }
+                                    } else {
+                                        /* check self-close */
+                                        int kk = off + n, qq = 0;
+                                        while (kk < len) {
+                                            if (qq) {
+                                                if (s[kk] == qq)
+                                                    qq = 0;
+                                            } else if (
+                                                s[kk] == '"' ||
+                                                s[kk] == '\'') {
+                                                qq = s[kk];
+                                            } else if (
+                                                s[kk] == '>') {
+                                                break;
+                                            }
+                                            kk++;
+                                        }
+                                        if (!(kk > off &&
+                                              s[kk - 1] == '/'))
+                                            d2++;
+                                        m = kk;
+                                    }
+                                }
+                            }
+                            m++;
+                        }
+                        if (cstart < 0) {
+                            /* unclosed: rest is inner */
+                            svg_build_subtree(
+                                node, s + k + 1,
+                                len - (k + 1), depth + 1);
+                            return;
+                        }
+                        svg_build_subtree(node, s + k + 1,
+                                          cstart - (k + 1),
+                                          depth + 1);
+                        i = cend < len ? cend + 1 : len;
+                        continue;
+                    }
+                }
+            }
+        } else {
+            int j = i;
+            while (j < len && s[j] != '<')
+                j++;
+            if (j > i)
+                dom_add_text(parent, s + i, j - i, 0);
+            i = j;
+        }
+    }
+}
+
+/* SVG-S1: bind an <svg> node (canvas/audio pattern) */
+static void dom_svg_branch(const u8 *s, int p, int tend,
+                           const u8 *inner, int ilen)
+{
+    int node, last, nx, a, inside;
+    if (g_dom_mode != 2) {
+        node = dom_build_elem("svg", s, p, tend);
+        if (node >= 0 && inner && ilen > 0)
+            svg_build_subtree(node, inner, ilen, 0);
+        g_dom_cur = node;
+        return;
+    }
+    if (!g_dom_track_ok) {
+        g_dom_cur = -1;
+        return;
+    }
+    node = dom_pre_next(g_dom_cursor);
+    if (node < 0 || !s_eq(dom_nodes[node].tag, "svg")) {
+        g_dom_track_ok = 0;
+        u_puts("UI DOM track lost at svg\n");
+        g_dom_cur = -1;
+        return;
+    }
+    last = node;
+    for (;;) {
+        nx = dom_pre_next(last);
+        if (nx < 0)
+            break;
+        inside = 0;
+        for (a = nx; a > 0; a = dom_nodes[a].parent)
+            if (a == node) {
+                inside = 1;
+                break;
+            }
+        if (!inside)
+            break;
+        last = nx;
+    }
+    dom_nodes[node].line0 = g_web_nlines;
+    dom_nodes[node].line1 = g_web_nlines;
+    g_dom_cursor = last;
+    g_dom_cur = node;
+}
+static void dom_svg_line(int node, int line)
 {
     if (node > 0 && node < g_dom_nnodes)
         dom_nodes[node].line1 = line;
@@ -48565,6 +52290,37 @@ static void web_parse(const u8 *s, int len)
                     } else {
                         i = web_audio_block(s, len, p, tend,
                                             &st, selfclose);
+                    }
+                    continue;
+                } else if (s_eq(name, "svg")) {
+                    /* SVG-S1: a replaced-element line
+                       carrying a rendered surface (the
+                       <canvas> pattern); the subtree is
+                       consumed by web_svg_block and kept
+                       in the DOM. A flex/grid child gets
+                       the synthetic frame; float is not
+                       honoured (stated) */
+                    struct web_cstyle st;
+                    web_compute_style(name, s, p, tend, 0, &st);
+                    if (st.hidden) {
+                        dom_skip_subtree(name);
+                        i = web_skip_content(
+                            s, len,
+                            tend < len ? tend + 1 : len, name);
+                        continue;
+                    }
+                    if (g_web_nframes > 0 &&
+                        (web_frames[g_web_nframes - 1]
+                                 .flexc >= 0 ||
+                         web_frames[g_web_nframes - 1]
+                                 .gridc >= 0)) {
+                        web_frame_push("svg", &st);
+                        i = web_svg_block(s, len, p, tend,
+                                          &st, selfclose);
+                        web_frames_pop_through("svg");
+                    } else {
+                        i = web_svg_block(s, len, p, tend,
+                                          &st, selfclose);
                     }
                     continue;
                 } else if (s_eq(name, "img")) {

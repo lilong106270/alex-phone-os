@@ -46,6 +46,7 @@ Routes:
   /canvas.html CANVAS-S1: Canvas 2D combination picture
   /canvas2.html CANVAS-S2: gradients/patterns/clip/
                ImageData/PNG export
+  /svg.html    SVG-S1: inline SVG combination picture
   /big.png     SAVEIMG-S1 oversize fixture: 280x200 RGB of
                deterministic hash noise (~168 KB served -
                above the 128 KiB save cap, below the 256 KiB
@@ -4494,6 +4495,122 @@ VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV
 VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVQ==""")
 TONE_OGG = b"OggS" + bytes(200)
 
+SVG = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>SVG Page</title>
+<style>
+.clsfill { fill: #123456; }
+.clsstroke { stroke: #654321; stroke-width: 5; fill: none; }
+#byid { fill: #abcdef; }
+svg .deep { fill: #0f0; }
+</style>
+</head>
+<body>
+<h1>Inline SVG S1</h1>
+<p id="out">svg fixture</p>
+<svg id="main" width="900" height="1100" viewBox="0 0 450 550">
+<defs>
+<linearGradient id="lg1" x1="0" y1="0" x2="1" y2="0">
+<stop offset="0" stop-color="#ff0000"/>
+<stop offset="1" stop-color="#0000ff"/>
+</linearGradient>
+<radialGradient id="rg1" cx="0.5" cy="0.5" r="0.5">
+<stop offset="0%" stop-color="#ffffff"/>
+<stop offset="100%" stop-color="#000000"/>
+</radialGradient>
+<linearGradient id="lguser" gradientUnits="userSpaceOnUse" x1="20" y1="0" x2="120" y2="0">
+<stop offset="0" stop-color="#00ff00"/>
+<stop offset="1" stop-color="#ff00ff"/>
+</linearGradient>
+<clipPath id="clipc"><circle cx="375" cy="475" r="30"/></clipPath>
+<symbol id="sym1" viewBox="0 0 10 10">
+<rect x="0" y="0" width="10" height="10" fill="#ff8000"/>
+<rect x="2.5" y="2.5" width="5" height="5" fill="#004080"/>
+</symbol>
+<g id="star"><path d="M0,-18 L5,-6 L18,-6 L8,3 L11,16 L0,8 L-11,16 L-8,3 L-18,-6 L-5,-6 Z" fill="#ffd700" stroke="#b8860b" stroke-width="2"/></g>
+</defs>
+<rect x="0" y="0" width="450" height="550" fill="#ffffff"/>
+<rect x="0" y="0" width="10" height="10" fill="#ff00ff"/>
+<rect x="440" y="0" width="10" height="10" fill="#ff00ff"/>
+<rect x="0" y="540" width="10" height="10" fill="#ff00ff"/>
+<!-- row A: basic shapes -->
+<rect x="20" y="15" width="50" height="50" fill="#ff0000"/>
+<circle cx="115" cy="40" r="25" fill="#0000ff"/>
+<ellipse cx="185" cy="40" rx="35" ry="20" fill="#008000"/>
+<rect x="235" y="15" width="60" height="50" rx="15" fill="#ffa500"/>
+<line x1="315" y1="60" x2="385" y2="15" stroke="#000000" stroke-width="6" stroke-linecap="round"/>
+<!-- row B: chart -->
+<rect x="20" y="120" width="30" height="40" fill="#4682b4"/>
+<rect x="60" y="100" width="30" height="60" fill="#4682b4"/>
+<rect x="100" y="135" width="30" height="25" fill="#4682b4"/>
+<polyline points="20,155 75,95 115,130 160,90" fill="none" stroke="#800080" stroke-width="4"/>
+<polygon points="200,160 240,95 280,160" fill="#008080"/>
+<polygon points="310,160 350,95 390,160 350,135" fill="#dc143c" fill-rule="evenodd"/>
+<!-- row C: paths -->
+<path d="M45,235 C20,205 20,180 45,180 C70,180 70,205 45,235 Z" fill="#c71585"/>
+<path d="M95,235 A30,30 0 1 1 155,235 A30,30 0 1 1 95,235 Z M110,235 A15,15 0 1 1 140,235 A15,15 0 1 1 110,235 Z" fill="#000080" fill-rule="evenodd"/>
+<path d="M200,180 q25,55 50,0 t50,0" fill="none" stroke="#ff4500" stroke-width="5"/>
+<path d="M330,180 h60 v40 h-60 Z M345,195 h30 v10 h-30 Z" fill="#2e8b57" fill-rule="evenodd"/>
+<!-- row D: transforms -->
+<g transform="translate(60,290) rotate(45)"><rect x="-25" y="-25" width="50" height="50" fill="#6a5acd"/></g>
+<g transform="translate(150,265) scale(2,1)"><rect x="0" y="0" width="25" height="50" fill="#20b2aa"/></g>
+<rect x="0" y="0" width="40" height="40" fill="#d2691e" transform="matrix(1,0,0.5,1,240,265)"/>
+<use href="#star" transform="translate(370,290)"/>
+<!-- row E: opacity -->
+<rect x="20" y="330" width="60" height="50" fill="#ff0000"/>
+<rect x="50" y="330" width="60" height="50" fill="#0000ff" fill-opacity="0.5"/>
+<g opacity="0.5"><rect x="140" y="330" width="60" height="50" fill="#000000"/></g>
+<rect x="230" y="330" width="60" height="50" fill="none" stroke="#ff0000" stroke-opacity="0.5" stroke-width="10"/>
+<rect x="320" y="330" width="60" height="50" fill="#00ff00" opacity="0.25"/>
+<!-- row F: gradients -->
+<rect x="20" y="395" width="100" height="50" fill="url(#lg1)"/>
+<rect x="140" y="395" width="80" height="50" fill="url(#rg1)"/>
+<rect x="20" y="455" width="100" height="40" fill="url(#lguser)"/>
+<rect x="140" y="455" width="80" height="40" fill="url(#missing) #123123"/>
+<!-- row G: css + inheritance + use + clip -->
+<rect class="clsfill" x="240" y="395" width="50" height="50"/>
+<rect id="byid" x="310" y="395" width="50" height="50" fill="#ff0000"/>
+<rect x="380" y="395" width="50" height="50" fill="#ff0000" style="fill:#00ced1"/>
+<g fill="#8b4513"><rect x="240" y="455" width="40" height="40"/><circle cx="310" cy="475" r="20"/></g>
+<use href="#sym1" x="140" y="505" width="50" height="40"/>
+<rect x="330" y="430" width="90" height="90" fill="#4169e1" clip-path="url(#clipc)"/>
+<g><rect class="deep" x="20" y="505" width="40" height="40"/></g>
+<polyline class="clsstroke" points="80,545 110,510 140,545"/>
+<!-- row H: text + dash + joins -->
+<text x="210" y="535" font-size="28" fill="#000000">SVG OK</text>
+<text x="390" y="535" font-size="20" text-anchor="middle" fill="#000080">MID</text>
+<line x1="210" y1="505" x2="430" y2="505" stroke="#000000" stroke-width="4" stroke-dasharray="12 8"/>
+</svg>
+<svg id="plain" width="200" height="80">
+<rect x="10" y="10" width="80" height="60" fill="#008b8b"/>
+<circle cx="150" cy="40" r="30" fill="#9932cc"/>
+</svg>
+<svg id="meet" width="300" height="100" viewBox="0 0 100 100">
+<rect x="0" y="0" width="100" height="100" fill="#b22222"/>
+</svg>
+<svg id="stretch" width="300" height="100" viewBox="0 0 100 100" preserveAspectRatio="none">
+<rect x="0" y="0" width="100" height="100" fill="#228b22"/>
+</svg>
+<p>svg end</p>
+<script>
+function ck(name, cond) {
+  console.log("SVG " + name + "=" + (cond ? "ok" : "FAIL"));
+}
+var m = document.getElementById("main");
+ck("dom", !!m && m.tagName.toLowerCase() === "svg");
+ck("children", document.querySelectorAll("#main rect").length > 10);
+ck("qs", !!document.querySelector("#main .clsfill"));
+ck("attr", m.getAttribute("viewBox") === "0 0 450 550" ||
+   m.getAttribute("viewbox") === "0 0 450 550");
+console.log("SVG DONE");
+</script>
+</body>
+</html>
+"""
+
+
 ROUTES = {
     "/": (200, INDEX),
     "/media.html": (200, MEDIA),
@@ -4587,6 +4704,7 @@ ROUTES = {
     "/anim2.html": (200, ANIM2),
     "/storage.html": (200, STORAGE),
     "/canvas.html": (200, CANVAS),
+    "/svg.html": (200, SVG),
     "/canvas2.html": (200, CANVAS2),
     "/css10.html": (200, CSS10),
     "/disp.html": (200, DISP_HTML),

@@ -5316,10 +5316,27 @@ class _Extractor:
                 {"scale": 1, "newpara": True, "text": text,
                  "link": None, "img": True,
                  "pic": self.img_dims.get(url), "alt": alt})
+        elif tag == "svg":
+            # SVG-S1: replaced-element line, dump text
+            # "[svg]"; the subtree is not laid out
+            self._break()
+            self.paras.append("[svg]")
+            self.blocks.append(
+                {"scale": 1, "newpara": True,
+                 "text": "[svg]", "link": None,
+                 "img": True, "pic": None, "alt": ""})
+            self._skip += 1
+            self._svg_skip = True
         elif tag == "a":
             self._link = self._nav_index(attrs.get("href"))
 
     def end(self, tag):
+        if tag == "svg" and getattr(self, "_svg_skip",
+                                    False):
+            self._svg_skip = False
+            if self._skip:
+                self._skip -= 1
+            return
         if tag in self.SKIP:
             if self._skip:
                 self._skip -= 1
@@ -5478,8 +5495,17 @@ def _example_expected(font_cps, ext_html=None):
     frag = mm.group(1).replace('\\"', '"')
     ins = _Extractor("http://example.com/").feed(frag)
     ip = ins.substituted_paras(font_cps)
+    # SVG-S1: the egress serves the guest a variant of
+    # example.com leading with an inline <svg> logo
+    # (the host fetch has none - verified 2026-12-12);
+    # the guest dump's first paragraph is "[svg]" and
+    # it stays first, so model it explicitly and shift
+    # insertion/prepend indices by one
+    if not paras or paras[0] != "[svg]":
+        paras = ["[svg]"] + paras
+    base = 1
     if paras and ip:
-        paras = paras[:1] + ip + paras[1:]
+        paras = paras[:base + 1] + ip + paras[base + 1:]
     # JS-S4: model the prepend. The fragment's block items
     # (the <p lang=..> paragraphs and the trailing <a>)
     # map 1:1 onto ip in document order; the script moves
@@ -5491,10 +5517,10 @@ def _example_expected(font_cps, ext_html=None):
         langs = [g for g in items]
         if len(langs) == len(ip) and "zh" in langs:
             j = langs.index("zh")
-            k = 1 + j  # index of that para in the model
+            k = base + 1 + j  # index in the model
             if k < len(paras):
-                paras = [paras[k]] + paras[:k] + \
-                    paras[k + 1:]
+                paras = paras[:base] + [paras[k]] + \
+                    paras[base:k] + paras[k + 1:]
     return ex.title, paras
 
 
@@ -25772,6 +25798,379 @@ def main_media():
         print(" -", s)
     return rc
 
+def main_svg():
+    """SVG-S1: inline SVG combination picture.
+
+    One boot, the /svg.html fixture: a 900x1100 svg with
+    viewBox 0 0 450 550 (scale 2) carrying basic shapes,
+    chart bars/polyline/polygon, path icons (cubic heart,
+    arc donut evenodd, quad/t curves, evenodd frame),
+    transforms (rotate/scale/matrix/use), opacity legs
+    (fill/group/stroke/element), linear+radial gradients
+    (objectBoundingBox + userSpaceOnUse + fallback),
+    CSS class/id/style-attribute cascade vs presentation
+    attributes, group inheritance, symbol+use, clipPath,
+    dasharray, text; then plain (no viewBox), meet
+    letterbox and preserveAspectRatio=none svgs checked
+    by colour census. Pixels sampled from the magenta
+    origin block; user coords x2 = device px. JS DOM
+    self-checks on the console.
+    Evidence: logs/parallel-svg-serial.log,
+    results/parallel-svg-page.png.
+    """
+    tag = "parallel-svg"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def load(ppm):
+        from PIL import Image
+        return Image.open(ppm).convert("RGB")
+
+    def find_origin(img):
+        w, h = img.size
+        px = img.load()
+        best = None
+        for y in range(368, h):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r > 240 and g < 16 and b > 240:
+                    if best is None or y < best[1]:
+                        best = (x, y)
+                    break
+            if best is not None and y > best[1] + 30:
+                break
+        if best is None:
+            raise RuntimeError("magenta origin block "
+                               "not found")
+        ox = best[0]
+        for y in range(best[1], best[1] + 24):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r > 240 and g < 16 and b > 240:
+                    ox = min(ox, x)
+                    break
+        return ox, best[1]
+
+    scale = [2.0, 2.0]
+
+    def sample(img, ox, oy, ux, uy, want, what, tol=4):
+        cx, cy = int(ux * scale[0]), int(uy * scale[1])
+        got = img.getpixel((ox + cx, oy + cy))
+        if any(abs(got[i] - want[i]) > tol for i in range(3)):
+            raise RuntimeError(
+                f"pixel {what} at user ({ux},{uy}) "
+                f"screen ({ox + cx},{oy + cy}): got {got} "
+                f"want {want} tol {tol}")
+        steps.append(f"pixel {what} = {got}")
+
+    def census(img, want, min_n, what, tol=6):
+        w, h = img.size
+        px = img.load()
+        n = 0
+        for y in range(368, h):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if (abs(r - want[0]) <= tol and
+                        abs(g - want[1]) <= tol and
+                        abs(b - want[2]) <= tol):
+                    n += 1
+        if n < min_n:
+            raise RuntimeError(
+                f"census {what}: {n} px want >= {min_n}")
+        steps.append(f"census {what} = {n}px")
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "127.0.0.1:8130/svg.html")
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        steps.append(f"nav status=200 title={m.get('title')}")
+        if not wait_marker(off, "SVG DONE", 60):
+            raise RuntimeError("fixture script never done")
+        seg = log_from(off)
+        for name in ("dom", "children", "qs", "attr"):
+            if f"SVG {name}=ok" not in seg:
+                raise RuntimeError(f"JS check {name} not ok")
+        steps.append("JS DOM checks ok")
+        nsvg = seg.count("UI SVG node=")
+        if nsvg < 4:
+            raise RuntimeError(f"only {nsvg} UI SVG markers")
+        steps.append(f"{nsvg} UI SVG markers")
+
+        ppm = shot("parallel-svg-page")
+        img = load(ppm)
+        ox, oy = find_origin(img)
+        # scale from the corner magenta markers:
+        # right marker left edge at user x=440, bottom
+        # marker top edge at user y=540
+        px_ = img.load()
+        w_, h_ = img.size
+        rx_ = None
+        for x in range(w_ - 1, ox, -1):
+            r, g, b = px_[x, oy + 5]
+            if r > 240 and g < 16 and b > 240:
+                rx_ = x
+                break
+        by_ = None
+        for y in range(h_ - 1, oy, -1):
+            r, g, b = px_[ox + 5, y]
+            if r > 240 and g < 16 and b > 240:
+                by_ = y
+                break
+        if rx_ is None or by_ is None:
+            raise RuntimeError("corner markers not found")
+        # marker width in device px ~ 10 user units
+        scale[0] = (rx_ - ox + 1) / 450.0
+        scale[1] = (by_ - oy + 1) / 550.0
+        steps.append(f"origin at ({ox},{oy}) "
+                     f"scale {scale[0]:.3f}x{scale[1]:.3f}")
+        W = (255, 255, 255)
+        # row A basic shapes
+        sample(img, ox, oy, 45, 40, (255, 0, 0), "rect")
+        sample(img, ox, oy, 115, 40, (0, 0, 255), "circle")
+        sample(img, ox, oy, 185, 40, (0, 128, 0), "ellipse")
+        sample(img, ox, oy, 185, 66, W, "ellipse-out")
+        sample(img, ox, oy, 265, 40, (255, 165, 0),
+               "rounded-rect")
+        sample(img, ox, oy, 238, 18, W, "rounded-corner-out")
+        sample(img, ox, oy, 350, 37, (0, 0, 0), "line")
+        # row B chart
+        sample(img, ox, oy, 75, 130, (70, 130, 180), "bar")
+        sample(img, ox, oy, 75, 95, (128, 0, 128),
+               "polyline-vertex")
+        sample(img, ox, oy, 240, 140, (0, 128, 128),
+               "polygon")
+        sample(img, ox, oy, 350, 120, (220, 20, 60),
+               "evenodd-poly-in")
+        sample(img, ox, oy, 350, 152, W, "evenodd-poly-notch")
+        # row C paths
+        sample(img, ox, oy, 45, 208, (199, 21, 133), "heart")
+        sample(img, ox, oy, 125, 212, (0, 0, 128),
+               "donut-ring")
+        sample(img, ox, oy, 125, 235, W, "donut-hole")
+        sample(img, ox, oy, 225, 207, (255, 69, 0),
+               "quad-curve", tol=6)
+        sample(img, ox, oy, 337, 187, (46, 139, 87),
+               "evenodd-frame")
+        sample(img, ox, oy, 360, 200, W, "evenodd-frame-hole")
+        # row D transforms
+        sample(img, ox, oy, 60, 290, (106, 90, 205),
+               "rotate-center")
+        sample(img, ox, oy, 60, 262, (106, 90, 205),
+               "rotate-tip")
+        sample(img, ox, oy, 35, 265, W, "rotate-out")
+        sample(img, ox, oy, 175, 290, (32, 178, 170),
+               "scale-rect")
+        sample(img, ox, oy, 270, 285, (210, 105, 30),
+               "matrix-skew")
+        sample(img, ox, oy, 242, 305, W, "matrix-out")
+        sample(img, ox, oy, 370, 290, (255, 215, 0),
+               "use-star")
+        sample(img, ox, oy, 370, 281, (255, 215, 0),
+               "use-star-tip")
+        # row E opacity
+        sample(img, ox, oy, 35, 355, (255, 0, 0),
+               "opacity-red-only")
+        sample(img, ox, oy, 65, 355, (127, 0, 127),
+               "fill-opacity-overlap", tol=6)
+        sample(img, ox, oy, 95, 355, (127, 127, 255),
+               "fill-opacity-white", tol=6)
+        sample(img, ox, oy, 170, 355, (127, 127, 127),
+               "group-opacity", tol=6)
+        sample(img, ox, oy, 232, 355, (255, 127, 127),
+               "stroke-opacity", tol=6)
+        sample(img, ox, oy, 260, 355, W, "stroke-hollow")
+        sample(img, ox, oy, 350, 355, (191, 255, 191),
+               "element-opacity", tol=6)
+        # row F gradients
+        sample(img, ox, oy, 70, 420, (127, 0, 127),
+               "linear-grad-mid", tol=8)
+        sample(img, ox, oy, 25, 420, (242, 0, 13),
+               "linear-grad-left", tol=10)
+        sample(img, ox, oy, 115, 420, (13, 0, 242),
+               "linear-grad-right", tol=10)
+        sample(img, ox, oy, 180, 420, W, "radial-center",
+               tol=8)
+        sample(img, ox, oy, 212, 420, (16, 16, 16),
+               "radial-edge", tol=16)
+        sample(img, ox, oy, 25, 475, (13, 242, 13),
+               "user-grad-left", tol=12)
+        sample(img, ox, oy, 70, 475, (127, 127, 127),
+               "user-grad-mid", tol=10)
+        sample(img, ox, oy, 180, 475, (18, 49, 35),
+               "paint-fallback")
+        # row G css/inheritance/use/clip
+        sample(img, ox, oy, 265, 420, (18, 52, 86),
+               "css-class-fill")
+        sample(img, ox, oy, 335, 420, (171, 205, 239),
+               "css-id-beats-attr")
+        sample(img, ox, oy, 405, 420, (0, 206, 209),
+               "style-attr")
+        sample(img, ox, oy, 260, 475, (139, 69, 19),
+               "inherit-rect")
+        sample(img, ox, oy, 310, 475, (139, 69, 19),
+               "inherit-circle")
+        sample(img, ox, oy, 152, 508, (255, 128, 0),
+               "symbol-outer")
+        sample(img, ox, oy, 165, 522, (0, 64, 128),
+               "symbol-inner")
+        sample(img, ox, oy, 375, 475, (65, 105, 225),
+               "clip-center")
+        sample(img, ox, oy, 415, 510, W, "clip-corner-out")
+        sample(img, ox, oy, 40, 525, (0, 255, 0),
+               "css-descendant")
+        sample(img, ox, oy, 110, 512, (101, 67, 33),
+               "css-class-stroke", tol=6)
+        # dash + text census
+        sample(img, ox, oy, 215, 505, (0, 0, 0), "dash-on")
+        sample(img, ox, oy, 226, 505, W, "dash-gap")
+        census(img, (0, 139, 139), 1000, "plain-svg-rect")
+        census(img, (153, 50, 204), 1000, "plain-svg-circle")
+        census(img, (178, 34, 34), 2000, "meet-letterbox")
+        census(img, (34, 139, 34), 5000, "par-none-stretch")
+        # text: dark pixels in the text band
+        px = img.load()
+        dark = 0
+        for yy in range(oy + int(500 * scale[1]),
+                        oy + int(545 * scale[1])):
+            for xx in range(ox + int(200 * scale[0]),
+                            ox + int(450 * scale[0])):
+                r, g, b = px[xx, yy]
+                if r < 60 and g < 60 and b < 60:
+                    dark += 1
+        if dark < 200:
+            raise RuntimeError(f"text band dark px {dark}")
+        steps.append(f"text band dark px = {dark}")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+        try:
+            shot("parallel-svg-fail")
+        except Exception:
+            pass
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    print("UI DRIVE SVG " + ("PASS" if rc == 0 else
+                             "FAIL"))
+    for s_ in steps:
+        print(" -", s_)
+    return rc
+
+
+
 def main_canvas2():
     """CANVAS-S2: gradients / patterns / clip / pixels.
 
@@ -30663,6 +31062,8 @@ if __name__ == "__main__":
         sys.exit(main_anim())
     if len(sys.argv) > 1 and sys.argv[1] == "canvas":
         sys.exit(main_canvas())
+    if len(sys.argv) > 1 and sys.argv[1] == "svg":
+        sys.exit(main_svg())
     if len(sys.argv) > 1 and sys.argv[1] == "canvas2":
         sys.exit(main_canvas2())
     if len(sys.argv) > 1 and sys.argv[1] == "css10":
