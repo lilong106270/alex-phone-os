@@ -1722,6 +1722,7 @@ extern void dom_media_set_loop(int node, int on);
 extern void dom_media_set_controls(int node, int on);
 extern void dom_media_load(int node,
                            const char *src_raw);
+extern int dom_video_size(int node, int *w, int *h);
 extern int dom_canvas_ensure(int node);
 extern int dom_canvas_size(int node, int *w, int *h);
 extern int dom_canvas_resize(int node, int w, int h);
@@ -4283,7 +4284,18 @@ static int js_el_is_audio(JSContext *ctx, JSValueConst t,
     if (*node < 0)
         return 0;
     dom_tag_name(*node, tag, (int)sizeof tag);
-    return strcmp(tag, "audio") == 0;
+    return strcmp(tag, "audio") == 0 ||
+           strcmp(tag, "video") == 0;
+}
+static int js_el_is_video(JSContext *ctx,
+                          JSValueConst t, int *node)
+{
+    char tag[24];
+    *node = js_el_node(ctx, t);
+    if (*node < 0)
+        return 0;
+    dom_tag_name(*node, tag, (int)sizeof tag);
+    return strcmp(tag, "video") == 0;
 }
 struct js_media_st {
     int dur_ms, pos_ms, paused, ended, ready;
@@ -4558,6 +4570,53 @@ static JSValue js_el_media_src_set(JSContext *ctx,
     return JS_DupValue(ctx, a);
 }
 
+/* VIDEO-S1: video-only properties */
+static JSValue js_el_video_w_get(JSContext *ctx,
+                                 JSValueConst t)
+{
+    int node, w = 0, h = 0;
+    if (!js_el_is_video(ctx, t, &node))
+        return JS_UNDEFINED;
+    dom_video_size(node, &w, &h);
+    return JS_NewInt32(ctx, w);
+}
+static JSValue js_el_video_h_get(JSContext *ctx,
+                                 JSValueConst t)
+{
+    int node, w = 0, h = 0;
+    if (!js_el_is_video(ctx, t, &node))
+        return JS_UNDEFINED;
+    dom_video_size(node, &w, &h);
+    return JS_NewInt32(ctx, h);
+}
+static JSValue js_el_video_poster_get(JSContext *ctx,
+                                      JSValueConst t)
+{
+    int node;
+    char buf[512];
+    if (!js_el_is_video(ctx, t, &node))
+        return JS_UNDEFINED;
+    if (dom_get_attr(node, "poster", buf,
+                     (int)sizeof buf) < 0)
+        buf[0] = 0;
+    return JS_NewString(ctx, buf);
+}
+static JSValue js_el_video_poster_set(JSContext *ctx,
+                                      JSValueConst t,
+                                      JSValueConst a)
+{
+    int node;
+    const char *v;
+    if (!js_el_is_video(ctx, t, &node))
+        return JS_DupValue(ctx, a);
+    v = JS_ToCString(ctx, a);
+    if (v) {
+        dom_set_attr(node, "poster", v);
+        JS_FreeCString(ctx, v);
+    }
+    return JS_DupValue(ctx, a);
+}
+
 static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("tagName", js_el_tagname, js_noop_set),
     JS_CGETSET_DEF("id", js_el_id_get, js_el_id_set),
@@ -4631,6 +4690,13 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
                    js_el_media_controls_set),
     JS_CGETSET_DEF("src", js_el_media_src_get,
                    js_el_media_src_set),
+    /* VIDEO-S1 (video elements only) */
+    JS_CGETSET_DEF("videoWidth", js_el_video_w_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("videoHeight", js_el_video_h_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("poster", js_el_video_poster_get,
+                   js_el_video_poster_set),
 };
 static const JSCFunctionListEntry js_cl_proto_funcs[] = {
     JS_CFUNC_DEF("add", 1, js_cl_add),
