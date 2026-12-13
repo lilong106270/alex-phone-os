@@ -14490,7 +14490,7 @@ def main_mail():
         if not m or int(m.group(1)) != len(tpl_body):
             raise RuntimeError(f"body template wrong: {m}")
         qmp.tap(*BODY_C)
-        waitn("UI SMTP field=2", 1, 30)
+        waitn("UI SMTP field=3", 1, 30)
         type_rich(qmp, typed_tail.decode("ascii"))
         want_body = tpl_body + typed_tail
         time.sleep(0.5)
@@ -14617,6 +14617,593 @@ def main_mail():
     finally:
         stop_smtp()
         stop_server()
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+    return rc
+
+
+def main_mail4():
+    """MAIL-S4: IMAP receive + multi-recipient send.
+
+    Fixtures: tools/imap-server.py (plaintext+STARTTLS
+    :8143, implicit TLS :8993; three seeded folders INBOX /
+    Archive / Sent, flags+UID state persisted host-side)
+    and tools/smtp-server.py (:8025, delivering into the
+    IMAP INBOX directory so sends reappear as new IMAP
+    mail). The account starts at factory POP3; the drive
+    switches it to IMAP in the settings view.
+
+    Two boots over one fresh disk:
+      A0 factory POP3 with no POP3 server: honest connect
+         error; settings chip -> 收信协议 IMAP, saved.
+      A1 IMAP plaintext: LOGIN/LIST/SELECT/SEARCH UNSEEN/
+         FETCH - folder list, UIDVALIDITY, per-message
+         UID+seen, ENVELOPE headers and bodies all match
+         the seeds byte for byte (BODY.PEEK leaves the
+         unseen flags alone until a message is opened).
+      A2 opening the unseen msg 2 writes \\Seen back
+         (STORE; host state file proves it).
+      A3 reply-all: To=sender, Cc=original To+Cc minus
+         self; sent with three RCPT TO, outbox headers
+         exact, delivered copy adopted into INBOX (n=4).
+      A4 compose to two To + one Cc: three RCPT, To/Cc
+         headers normalised; then a list containing
+         nobody@alex.local fails whole (550, no DATA,
+         draft kept, nothing delivered).
+      A5 folder chips: Archive and Sent list their own
+         message; back to INBOX.
+      A6 delete msg 3 (STORE \\Deleted + EXPUNGE; host
+         file gone), then open the next message: its
+         \\Seen STORE lands on the renumbered seq and the
+         right host file - seq renumbering proven.
+      A7 STARTTLS leg, A8 implicit-TLS leg (port 8993),
+         A9 wrong password -> err auth, repaired from the
+         error page.
+      B  reboot: UI LOAD mailacct carries proto=1
+         imap=8993/2; the inbox opens over implicit IMAP
+         with no settings visit.
+    Serial + server logs scanned: no password anywhere.
+    Evidence: logs/parallel-mail4-*.log,
+    results/parallel-mail4-*.png."""
+    tag = "parallel-mail4"
+    logA = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    logB = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    imaplog_path = os.path.join(ROOT, "logs", f"{tag}-imap.log")
+    smtplog_path = os.path.join(ROOT, "logs", f"{tag}-smtp.log")
+    sdir = os.path.join(ROOT, "state", "mail-s4")
+    root = os.path.join(sdir, "imaproot")
+    inbox = os.path.join(root, "INBOX")
+    outbox = os.path.join(sdir, "outbox")
+    disk = os.path.join(sdir, "disk.img")
+    os.makedirs(RESULTS, exist_ok=True)
+    os.makedirs(sdir, exist_ok=True)
+    import importlib.util
+    import json as jsonmod
+    import shutil
+    spec = importlib.util.spec_from_file_location(
+        "imap_server", os.path.join(ROOT, "tools",
+                                    "imap-server.py"))
+    imap = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(imap)
+    folders = imap.seed_folders()
+    seeds = folders["INBOX"]
+    steps = []
+    rc = 1
+    qemu = None
+    qmp = None
+    procs = []
+    logfiles = []
+
+    def start(cmd, logpath, ports):
+        lf = open(logpath, "wb")
+        logfiles.append(lf)
+        p = subprocess.Popen(cmd, stdout=lf,
+                             stderr=subprocess.STDOUT)
+        procs.append(p)
+        deadline = time.time() + 20
+        for port in ports:
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port), timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"server on {port} never came up")
+                    time.sleep(0.3)
+        return p
+
+    def stop_servers():
+        for p in procs:
+            p.terminate()
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        procs.clear()
+        for lf in logfiles:
+            lf.close()
+        logfiles.clear()
+
+    def state():
+        with open(os.path.join(root, "imap-state.json")) as f:
+            return jsonmod.load(f)
+
+    def flags_of(folder, name):
+        return state()[folder]["msgs"][name]["flags"]
+
+    # tap points (mirror ui.c mail layouts)
+    ACCT_C = (923, 140)
+    COMPOSE_C = (540, 2195)
+    SEND_C = (280, 2225)
+    CANCEL_C = (800, 2225)
+    BODY_C = (540, 1000)
+    DEL_C = (900, 2235)
+    LIST_C = (180, 2235)
+    REPLYALL_C = (928, 140)
+    # folder chips (right-aligned title row; widths from
+    # text_width(name,1)+40 at 18px/ASCII glyph)
+    CHIP_INBOX = (653, 214)
+    CHIP_ARCHIVE = (813, 214)
+    CHIP_SENT = (964, 214)
+
+    def row_center(k):
+        return (540, 260 + k * 176 + 78)
+
+    def field_c(i):
+        return (540, 300 + i * 210 + 96)
+
+    def chip_c(i):
+        return (710, 1180 + i * 150 + 55)
+
+    SAVE_C = (280, 2225)
+
+    try:
+        subprocess.run([sys.executable, os.path.join(
+            ROOT, "tools", "gen-mail-cert.py")], check=True,
+            capture_output=True)
+        shutil.rmtree(root, ignore_errors=True)
+        imap.seed_root(root)
+        shutil.rmtree(outbox, ignore_errors=True)
+        os.makedirs(outbox, exist_ok=True)
+        with open(disk, "wb") as fh:
+            fh.truncate(16 * 1024 * 1024)
+        start([sys.executable, os.path.join(
+            ROOT, "tools", "imap-server.py"),
+            "--root", root, "--port", "8143",
+            "--tls-port", "8993"],
+            imaplog_path, [8143, 8993])
+        start([sys.executable, os.path.join(
+            ROOT, "tools", "smtp-server.py"),
+            "--maildir", inbox, "--outbox", outbox,
+            "--port", "8025"], smtplog_path, [8025])
+        steps.append("fixtures up: IMAP :8143/:8993 (3 "
+                     "seeded folders) + SMTP :8025 into "
+                     "INBOX")
+
+        cnt = {}
+
+        def wn(marker, timeout=90, log=None):
+            cnt[marker] = cnt.get(marker, 0) + 1
+            if not wait_serial_count(marker, cnt[marker],
+                                     timeout, log or logA):
+                raise RuntimeError(
+                    f"marker missing x{cnt[marker]}: {marker}")
+
+        def open_settings(log=None):
+            qmp.tap(*ACCT_C)
+            wn("UI MAILACCT open", 30, log)
+
+        def set_field(i, text, log=None):
+            qmp.tap(*field_c(i))
+            wn(f"UI MAILACCT field={i}", 30, log)
+            type_rich(qmp, "\b" * 24)
+            type_rich(qmp, text)
+            time.sleep(0.3)
+
+        def cycle(row, times=1, log=None):
+            for _ in range(times):
+                qmp.tap(*chip_c(row))
+                time.sleep(0.4)
+
+        def save_settings(want, log=None):
+            qmp.tap(*SAVE_C)
+            wn(want, 30, log)
+
+        def reopen_mail(log=None):
+            qmp.tap(*BACK_C)
+            wn("UI BACK state=home", 30, log)
+            time.sleep(0.6)
+            open_home_app(qmp, log or logA, "mail")
+
+        def segs_after(marker, prefix, log=None):
+            with open(log or logA, "rb") as f:
+                data = f.read()
+            pos = data.rfind(marker)
+            if pos < 0:
+                raise RuntimeError(f"marker not found: "
+                                   f"{marker!r}")
+            got = b""
+            off = 0
+            for line in data[pos:].split(b"\n"):
+                if line.startswith(prefix):
+                    o = int(line.split(b"off=")[1]
+                            .split(b" ")[0])
+                    hx = line.split(b"hex=")[1].strip()
+                    if o == 0 and got:
+                        break
+                    if o != off:
+                        raise RuntimeError("segment gap")
+                    got += bytes.fromhex(hx.decode())
+                    off = len(got)
+            return got
+
+        # ---------- boot A ----------
+        qemu, qmp = start_qemu(logA, net=True, disk=disk,
+                               rng=True)
+        if not wait_serial("UI READY state=home", 90, logA):
+            raise RuntimeError("guest never reached UI READY")
+        if not wait_serial("UI NET dev mac=", 30, logA):
+            raise RuntimeError("virtio-net device not probed")
+        steps.append("boot A (fresh disk, rng) ok")
+        qmp.tap(*icon_center(7))
+        wn("UI OPEN app=store", 30)
+        time.sleep(0.6)
+        off = store_scroll_to_bottom(qmp, logA)
+        if off != 1980:
+            raise RuntimeError(f"store scroll offset {off}")
+        qmp.tap(*store_row_center_at(21, off))
+        wn("UI INSTALL app=mail", 30)
+        qmp.tap(*BACK_C)
+        wn("UI BACK state=home", 30)
+        time.sleep(0.6)
+        steps.append("mail installed from the store")
+
+        # A0: factory POP3, no POP3 server -> connect error;
+        # switch the account to IMAP in settings
+        open_home_app(qmp, logA, "mail")
+        wn("UI MAIL err connect", 90)
+        steps.append("A0 factory POP3 with no server: "
+                     "UI MAIL err connect")
+        open_settings()
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-settings.ppm")
+        cycle(3)               # 收信协议 POP3 -> IMAP
+        wn("UI MAILACCT cycle row=3 val=1", 30)
+        save_settings("UI MAILACCT saved user=alex "
+                      "pop=8110/0 smtp=8025/0 auth=0 "
+                      "proto=1 imap=8143/0")
+        steps.append("A0 account switched to IMAP "
+                     "(proto=1 imap=8143/0) and persisted")
+
+        # A1: IMAP plaintext session
+        reopen_mail()
+        wn("UI IMAP login user=alex ok", 90)
+        for name in ("Archive", "INBOX", "Sent"):
+            wn(f"UI IMAP folder name={name}", 30)
+        wn("UI IMAP select folder=INBOX exists=3 "
+           "uidvalidity=20261213", 30)
+        wn("UI IMAP search unseen=2 3", 30)
+        for i, s in enumerate(seeds):
+            wn(f"UI MAIL hdr i={i} from="
+               f"{s['from_decoded']}", 30)
+            wn(f"UI MAIL hdr i={i} subj="
+               f"{s['subject_decoded']}", 30)
+            wn(f"UI MAIL hdr i={i} date={s['date']}", 30)
+            wn(f"UI IMAP msg i={i} uid={i + 1} "
+               f"seen={1 if i == 0 else 0}", 30)
+        wn("UI IMAP list folder=INBOX n=3 unseen=2", 30)
+        wn("UI MAIL list n=3", 30)
+        steps.append("A1 IMAP LOGIN/LIST/SELECT/SEARCH/"
+                     "FETCH: 3 folders, UIDVALIDITY, "
+                     "unseen=2,3, UID+seen per message, "
+                     "ENVELOPE headers match the seeds")
+        for i in (1, 2):
+            got = segs_after(
+                f"UI MAIL body i={i} len=".encode(),
+                b"UI MAIL seg off=")
+            want = seeds[i]["body"].encode("utf-8")
+            if got != want:
+                raise RuntimeError(
+                    f"IMAP body i={i} mismatch: {len(got)} "
+                    f"vs {len(want)} bytes")
+        steps.append("A1 bodies byte for byte over the "
+                     "counted literal (incl. the 4 KB "
+                     "dot-trap message, no unstuffing)")
+        if flags_of("INBOX", "002.eml") != []:
+            raise RuntimeError("BODY.PEEK marked msg 2 seen "
+                               "before it was opened")
+        steps.append("A1 BODY.PEEK left unseen flags "
+                     "untouched server-side")
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-inbox.ppm")
+
+        # A2: open unseen msg 2 -> \Seen write-back
+        qmp.tap(*row_center(1))
+        wn("UI IMAP seen i=1 uid=2", 30)
+        wn("UI MAIL open i=1", 30)
+        if "\\Seen" not in flags_of("INBOX", "002.eml"):
+            raise RuntimeError("STORE \\Seen not persisted "
+                               "in the host state file")
+        steps.append("A2 opening msg 2 wrote \\Seen back "
+                     "(STORE; host state file proves it)")
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-read.ppm")
+
+        # A3: reply-all
+        qmp.tap(*REPLYALL_C)
+        wn("UI SMTP reply all=1 to=alice@alex.local "
+           "cc=carol@alex.local, dave@alex.local", 30)
+        steps.append("A3 reply-all prefilled To=sender, "
+                     "Cc=original To+Cc minus self")
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-replyall.ppm")
+        type_rich(qmp, "Reply all ok.\n")
+        qmp.tap(*SEND_C)
+        for addr in ("alice@alex.local", "carol@alex.local",
+                     "dave@alex.local"):
+            wn(f"UI SMTP rcpt addr={addr} code=250", 90)
+        wn("UI SMTP sent to=alice@alex.local", 90)
+        wn("rcpts=3", 30)
+        ob = sorted(os.listdir(outbox))
+        if ob != ["001.eml"]:
+            raise RuntimeError(f"outbox holds {ob}")
+        with open(os.path.join(outbox, "001.eml"),
+                  "rb") as f:
+            raw = f.read()
+        head, _, obody = raw.partition(b"\n\n")
+        for want in (b"To: alice@alex.local",
+                     b"Cc: carol@alex.local, "
+                     b"dave@alex.local",
+                     b"Subject: Re: Weekly sync notes"):
+            if want not in head:
+                raise RuntimeError(f"outbox head lacks "
+                                   f"{want!r}")
+        if b"Reply all ok." not in obody or \
+                b"--- " not in obody:
+            raise RuntimeError("reply body lacks the typed "
+                               "line or the quote header")
+        steps.append("A3 reply-all sent: 3 RCPT TO, "
+                     "outbox To/Cc/Re: headers exact")
+        wn("UI IMAP list folder=INBOX n=4 unseen=2", 90)
+        steps.append("A3 delivered copy adopted into "
+                     "INBOX on refresh (n=4, unseen=2)")
+
+        # A4: multi-recipient compose + whole-send failure
+        qmp.tap(*COMPOSE_C)
+        wn("UI SMTP compose", 30)
+        type_rich(qmp, "alice@alex.local, bob@alex.local")
+        qmp.key("ret")         # -> Cc field
+        wn("UI SMTP field=1", 30)
+        type_rich(qmp, "carol@alex.local")
+        qmp.key("ret")         # -> subject
+        wn("UI SMTP field=2", 30)
+        type_rich(qmp, "Multi rcpt")
+        qmp.key("ret")         # -> body
+        wn("UI SMTP field=3", 30)
+        type_rich(qmp, "Multi body.\n")
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-compose.ppm")
+        qmp.tap(*SEND_C)
+        for addr in ("alice@alex.local", "bob@alex.local",
+                     "carol@alex.local"):
+            wn(f"UI SMTP rcpt addr={addr} code=250", 90)
+        wn("UI SMTP sent to=alice@alex.local, "
+           "bob@alex.local", 90)
+        ob = sorted(os.listdir(outbox))
+        if ob != ["001.eml", "002.eml"]:
+            raise RuntimeError(f"outbox holds {ob}")
+        with open(os.path.join(outbox, "002.eml"),
+                  "rb") as f:
+            head = f.read().partition(b"\n\n")[0]
+        for want in (b"To: alice@alex.local, "
+                     b"bob@alex.local",
+                     b"Cc: carol@alex.local",
+                     b"Subject: Multi rcpt"):
+            if want not in head:
+                raise RuntimeError(f"multi outbox head "
+                                   f"lacks {want!r}")
+        wn("UI IMAP list folder=INBOX n=5 unseen=3", 90)
+        steps.append("A4 two To + one Cc: 3 RCPT, "
+                     "normalised headers, refresh n=5")
+        qmp.tap(*COMPOSE_C)
+        wn("UI SMTP compose", 30)
+        type_rich(qmp, "alice@alex.local, "
+                       "nobody@alex.local")
+        qmp.tap(*SEND_C)
+        wn("UI SMTP rcpt addr=nobody@alex.local code=550",
+           90)
+        wn("UI SMTP err rcpt code=550", 30)
+        if sorted(os.listdir(outbox)) != ["001.eml",
+                                           "002.eml"]:
+            raise RuntimeError("rejected multi-send was "
+                               "delivered anyway")
+        steps.append("A4 one bad recipient fails the "
+                     "whole send (550, no DATA, nothing "
+                     "delivered, draft kept)")
+        qmp.tap(*CANCEL_C)
+        wn("UI SMTP cancel", 30)
+
+        # A5: folder chips
+        qmp.tap(*CHIP_ARCHIVE)
+        wn("UI IMAP select folder=Archive exists=1", 60)
+        wn("UI IMAP list folder=Archive n=1 unseen=0", 30)
+        wn("UI MAIL hdr i=0 subj=Old report archived", 30)
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-archive.ppm")
+        qmp.tap(*CHIP_SENT)
+        wn("UI IMAP select folder=Sent exists=1", 60)
+        wn("UI MAIL hdr i=0 subj=Sent copy example", 30)
+        qmp.tap(*CHIP_INBOX)
+        wn("UI IMAP select folder=INBOX exists=5", 60)
+        wn("UI IMAP list folder=INBOX n=5 unseen=3", 30)
+        steps.append("A5 folder chips switch Archive / "
+                     "Sent / INBOX with their own lists")
+
+        # A6: delete msg 3 (EXPUNGE), seq renumbering
+        qmp.tap(*row_center(2))
+        wn("UI IMAP seen i=2 uid=3", 30)
+        wn("UI MAIL open i=2", 30)
+        qmp.tap(*DEL_C)
+        wn("UI IMAP dele i=2 uid=3 ok", 60)
+        wn("UI MAIL dele i=2 ok", 30)
+        if os.path.exists(os.path.join(inbox, "003.eml")):
+            raise RuntimeError("expunged 003.eml still on "
+                               "disk")
+        if "003.eml" in state()["INBOX"]["msgs"]:
+            raise RuntimeError("expunged message still in "
+                               "the state file")
+        steps.append("A6 STORE \\Deleted + EXPUNGE: "
+                     "003.eml gone host-side")
+        # the reply-all delivery slid from seq 4 to seq 3;
+        # opening it must STORE against the new seq and
+        # land on 004.eml
+        qmp.tap(*row_center(2))
+        wn("UI IMAP seen i=3 uid=4", 30)
+        wn("UI MAIL open i=3", 30)
+        if "\\Seen" not in flags_of("INBOX", "004.eml"):
+            raise RuntimeError("post-expunge STORE landed "
+                               "on the wrong message")
+        steps.append("A6 post-expunge open: \\Seen "
+                     "written to the renumbered message "
+                     "(uid=4) and no other")
+        qmp.tap(*LIST_C)
+        wn("UI MAIL tolist n=4", 30)
+
+        # A7: STARTTLS
+        open_settings()
+        cycle(0)               # IMAP security -> STARTTLS
+        save_settings("proto=1 imap=8143/1")
+        reopen_mail()
+        wn("UI IMAP tls ok mode=starttls", 90)
+        wn("UI IMAP login user=alex ok", 90)
+        wn("UI IMAP list folder=INBOX n=4 unseen=1", 90)
+        steps.append("A7 IMAP STARTTLS: upgrade, login, "
+                     "list n=4 unseen=1")
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-inbox-tls.ppm")
+
+        # A8: implicit TLS
+        open_settings()
+        set_field(2, "8993")   # IMAP port field
+        cycle(0)               # security -> implicit TLS
+        save_settings("proto=1 imap=8993/2")
+        reopen_mail()
+        wn("UI IMAP tls ok mode=tls", 90)
+        wn("UI IMAP list folder=INBOX n=4 unseen=1", 90)
+        steps.append("A8 IMAPS implicit TLS on :8993: "
+                     "login and list")
+
+        # A9: wrong password, repaired from the error page
+        open_settings()
+        set_field(1, "wrong-pass")
+        save_settings("proto=1 imap=8993/2")
+        reopen_mail()
+        wn("UI MAIL err auth", 90)
+        steps.append("A9 wrong IMAP password: "
+                     "UI MAIL err auth")
+        open_settings()
+        set_field(1, "phoneos-test")
+        save_settings("proto=1 imap=8993/2")
+        reopen_mail()
+        wn("UI IMAP list folder=INBOX n=4 unseen=1", 90)
+        steps.append("A9 repaired from the error page; "
+                     "final config proto=1 imap=8993/2")
+        qmp.tap(*BACK_C)
+        wn("UI IMAP logout deleted=0", 30)
+        wn("UI MAIL quit deleted=0", 30)
+        wn("UI BACK state=home", 30)
+        stop_qemu(qemu, qmp)
+        qemu = None
+        steps.append("boot A done (LOGOUT on leave)")
+
+        # ---------- boot B: persistence ----------
+        cnt.clear()
+        qemu, qmp = start_qemu(logB, net=True, disk=disk,
+                               rng=True)
+        if not wait_serial("UI READY state=home", 90, logB):
+            raise RuntimeError("boot B never reached READY")
+        if not wait_serial(
+                "UI LOAD mailacct user=alex pop=8110/0 "
+                "smtp=8025/0 auth=0 proto=1 imap=8993/2",
+                30, logB):
+            raise RuntimeError("saved IMAP account not "
+                               "restored at boot")
+        steps.append("B: UI LOAD mailacct carries proto=1 "
+                     "imap=8993/2")
+        open_home_app(qmp, logB, "mail")
+        wn("UI IMAP tls ok mode=tls", 90, logB)
+        wn("UI IMAP list folder=INBOX n=4 unseen=1", 90,
+           logB)
+        steps.append("B: inbox opens over implicit IMAP "
+                     "from the persisted account alone")
+        time.sleep(0.5)
+        qmp.screendump(f"/tmp/{tag}-boot2.ppm")
+        qmp.tap(*BACK_C)
+        wn("UI BACK state=home", 30, logB)
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- server-side cross-evidence ----------
+        stop_servers()
+        with open(imaplog_path, "rb") as f:
+            ilog = f.read().decode("utf-8", "replace")
+        for want in ("cmd LOGIN", "cmd LIST", "cmd SELECT",
+                     "cmd SEARCH", "cmd FETCH", "cmd STORE",
+                     "cmd EXPUNGE", "cmd STARTTLS",
+                     "starttls ok", "cmd LOGOUT",
+                     "store folder=INBOX seq=2 uid=2 "
+                     "mode=+FLAGS flags=\\Seen",
+                     "expunge folder=INBOX gone=[3]"):
+            if want not in ilog:
+                raise RuntimeError(f"imap log lacks {want}")
+        steps.append("imap server log: LOGIN/LIST/SELECT/"
+                     "SEARCH/FETCH/STORE/EXPUNGE/STARTTLS/"
+                     "LOGOUT, the \\Seen store and the "
+                     "expunge")
+        with open(smtplog_path, "rb") as f:
+            slog = f.read().decode("utf-8", "replace")
+        for addr in ("alice@alex.local", "carol@alex.local",
+                     "dave@alex.local", "bob@alex.local"):
+            if f"rcpt {addr} -> 250" not in slog:
+                raise RuntimeError(f"smtp log lacks rcpt "
+                                   f"{addr}")
+        if "rcpt nobody@alex.local -> 550" not in slog:
+            raise RuntimeError("smtp log lacks the 550")
+        steps.append("smtp server log: every RCPT of the "
+                     "multi-recipient sends, plus the 550")
+
+        # ---------- credential hygiene ----------
+        for path in (logA, logB, imaplog_path):
+            with open(path, "rb") as f:
+                data = f.read()
+            for bad in (b"phoneos-test", b"wrong-pass"):
+                if bad in data:
+                    raise RuntimeError(
+                        f"password leaked into {path}")
+        steps.append("no password in either serial log or "
+                     "the IMAP server log")
+
+        for name in ("settings", "inbox", "read",
+                     "replyall", "compose", "archive",
+                     "inbox-tls", "boot2"):
+            size = ppm_to_png(f"/tmp/{tag}-{name}.ppm",
+                              os.path.join(
+                                  RESULTS, f"{tag}-{name}.png"))
+            steps.append(f"{tag}-{name}.png "
+                         f"{size[0]}x{size[1]}")
+        rc = 0
+        print("UI DRIVE MAIL4 PASS")
+        for s in steps:
+            print(" -", s)
+    except Exception as e:
+        print(f"UI DRIVE MAIL4 FAIL: {e}")
+        for s in steps:
+            print(" -", s)
+    finally:
+        stop_servers()
         if qemu is not None:
             stop_qemu(qemu, qmp)
     return rc
@@ -14813,7 +15400,7 @@ def main_mail2():
             type_rich(qmp, "\b" * 24)
             type_rich(qmp, "alex@alex.local")
             qmp.tap(*BODY_C)
-            wn("UI SMTP field=2", 30, log)
+            wn("UI SMTP field=3", 30, log)
             type_rich(qmp, "\b" * 64)
             type_rich(qmp, body_text)
             qmp.tap(*SEND_C)
@@ -16305,8 +16892,11 @@ def main_ime():
         wait_after("UI SMTP field=0", n, 30)
         type_rich(qmp, "alex@alex.local")
         n = log_count("UI SMTP field=1", log)
-        qmp.key("ret")
+        qmp.key("ret")   # MAIL-S4: To -> Cc
         wait_after("UI SMTP field=1", n, 30)
+        n = log_count("UI SMTP field=2", log)
+        qmp.key("ret")   # Cc -> subject
+        wait_after("UI SMTP field=2", n, 30)
         set_mode(qmp, "py")
         type_text(qmp, "nihao")
         wait_comp("nihao")
@@ -16314,9 +16904,9 @@ def main_ime():
         cand, page, cands = wait_comp("hao")
         pick_space(qmp, "好")
         wait_comp("")
-        n = log_count("UI SMTP field=2", log)
-        qmp.key("ret")
-        wait_after("UI SMTP field=2", n, 30)
+        n = log_count("UI SMTP field=3", log)
+        qmp.key("ret")   # subject -> body
+        wait_after("UI SMTP field=3", n, 30)
         set_mode(qmp, "en")
         type_text(qmp, "ime ok")
         time.sleep(0.4)
@@ -32932,6 +33522,8 @@ if __name__ == "__main__":
         sys.exit(main_power())
     if len(sys.argv) > 1 and sys.argv[1] == "mail3":
         sys.exit(main_mail3())
+    if len(sys.argv) > 1 and sys.argv[1] == "mail4":
+        sys.exit(main_mail4())
     if len(sys.argv) > 1 and sys.argv[1] == "mail2":
         sys.exit(main_mail2())
     if len(sys.argv) > 1 and sys.argv[1] == "mail":

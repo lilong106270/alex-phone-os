@@ -11899,7 +11899,11 @@ static int blk_flush(void);
    credentials on this same protocol path. SMTP-S1 adds the
    sending half: a compose view (view 2) speaking real SMTP
    to the host test server (tools/smtp-server.py, :8025) -
-   see the SMTP block after mail_hit(). Still no IMAP.
+   see the SMTP block after mail_hit(). MAIL-S4 adds the
+   IMAP receive path (account-selectable POP3/IMAP) and
+   multi-recipient sending - see the IMAP block after
+   pop_open_hook() and the compose changes in the SMTP
+   block.
    MAIL-S2 adds the security half: SMTP AUTH (PLAIN/LOGIN),
    STARTTLS + implicit TLS on both protocols (POP3 STLS /
    POP3S, SMTP STARTTLS / SMTPS) over the guest's own TLS
@@ -11947,6 +11951,12 @@ static int g_acct_pop_mode;    /* factory: plaintext */
 static int g_acct_smtp_port = 8025;
 static int g_acct_smtp_mode;   /* factory: plaintext */
 static int g_acct_smtp_auth;   /* factory: no AUTH */
+/* MAIL-S4: receive protocol 0 = POP3, 1 = IMAP; the IMAP
+   endpoint has its own port + security mode (0 plaintext,
+   1 STARTTLS, 2 implicit TLS), saved alongside the rest */
+static int g_acct_proto;
+static int g_acct_imap_port = 8143;
+static int g_acct_imap_mode;   /* factory: plaintext */
 
 /* MAIL-S2 TLS transport for the mail session, implemented
    with the web TLS glue further down (the tls_xport type
@@ -11990,6 +12000,17 @@ struct mail_msg {
     char from[128];
     char subj[192];
     char date[64];
+    /* MAIL-S4: To/Cc header values (reply-all source) and
+       the IMAP identity of the message: uid is stable
+       across sessions under the folder's UIDVALIDITY,
+       seq is the session sequence number the STORE /
+       EXPUNGE commands address (renumbered locally after
+       an expunge, exactly as the server renumbers) */
+    char to[192];
+    char cc[192];
+    int uid;
+    int seq;
+    int seen;
     int body_len;
     int deleted;
     char body[MAIL_BODY_CAP];
@@ -12006,7 +12027,27 @@ static int g_mail_view;   /* 0 = list, 1 = reading,
 static int g_mail_err;    /* 0 ok, 1 nodev, 2 link,
                              3 connect, 4 auth, 5 proto,
                              6 tls (MAIL-S2) */
-static int g_mail_conn;   /* POP3 session open */
+static int g_mail_conn;   /* receive session open */
+static int g_mail_proto_live; /* 0 POP3, 1 IMAP (MAIL-S4):
+                                 which protocol the live
+                                 session speaks */
+/* MAIL-S4 IMAP session state (the IMAP block is below) */
+#define MAIL_MAXFOLDER 8
+static char g_imap_folders[MAIL_MAXFOLDER][32];
+static int g_imap_nfolder;
+static char g_imap_folder[32]; /* selected folder */
+static int g_imap_uidvalidity;
+static int g_imap_lit_left;    /* literal bytes still owed
+                                  by the FETCH in progress */
+static int g_folder_chip_x[MAIL_MAXFOLDER];
+static int g_folder_chip_w[MAIL_MAXFOLDER];
+static void imap_open_hook(void);
+static void imap_logout(void);
+static void imap_switch_folder(const char *name);
+static void imap_mark_seen(int i);
+static int imap_delete_cur(void);
+static void mail_reply(int all);
+static void draw_mail(void);
 static int g_mail_n;      /* messages in the session */
 static int g_mail_cur;    /* message open in read view */
 static int g_mail_page;   /* body page in read view */
@@ -12374,6 +12415,47 @@ static int pop_next_line(void)
             g_pop_line[i] = g_pop_line[i + 1];
     }
     return 1;
+}
+
+/* MAIL-S4: the same line source over an IMAP FETCH literal.
+   The literal is a counted byte string, not dot-terminated:
+   each wire line consumes len+2 bytes of it (content + CRLF)
+   and the line that reaches or crosses the count is the
+   last one - its content is truncated to the bytes the
+   literal actually held (a message not ending in CRLF has
+   the FETCH closing paren glued to its last line; the
+   truncation cuts exactly there). No dot-unstuffing: IMAP
+   literals are raw. Returns 1 with a content line, 0 when
+   the literal is exhausted, -1 on I/O failure - the exact
+   contract the MIME machinery already consumes. */
+static int imap_next_line(void)
+{
+    int len, consumed;
+    if (g_imap_lit_left <= 0)
+        return 0;
+    len = pop_readline();
+    if (len < 0)
+        return -1;
+    consumed = len + 2;
+    if (consumed >= g_imap_lit_left) {
+        int content = g_imap_lit_left;
+        if (content < len)
+            g_pop_line[content] = 0;
+        /* content == len+1: the line plus its CR - the
+           copied line already holds all len content bytes */
+        g_imap_lit_left = 0;
+    } else {
+        g_imap_lit_left -= consumed;
+    }
+    return 1;
+}
+
+/* body-phase line source, protocol-blind */
+static int mail_next_line(void)
+{
+    if (g_mail_proto_live == 1)
+        return imap_next_line();
+    return pop_next_line();
 }
 
 static void mail_copy_cap(char *dst, const char *src, int cap)
@@ -12796,7 +12878,7 @@ static int mime_multipart(struct mime_ctx *cx,
     pdisp[0] = 0;
     sk.kind = MIME_SINK_DROP;
     for (;;) {
-        int r = pop_next_line(), bk;
+        int r = mail_next_line(), bk;
         if (r < 0)
             return -1;
         if (r == 0) { /* the message ended mid-multipart */
@@ -12987,20 +13069,20 @@ static void mail_html_to_body(struct mail_msg *m)
     m->body[o] = 0;
 }
 
-/* RETR one message: headers into from/subj/date (RFC 2047
-   decoded); the body phase is MAIL-S3 MIME (see the MIME
-   block above) - a plain single-part text message takes
-   exactly the MAIL-S1 path through the BODY sink */
-static int pop_retr(int idx, struct mail_msg *m)
+/* Parse one message from the body-phase line source:
+   headers into from/subj/date/to/cc (RFC 2047 decoded);
+   the body phase is MAIL-S3 MIME (see the MIME block
+   above) - a plain single-part text message takes exactly
+   the MAIL-S1 path through the BODY sink. MAIL-S4: the
+   line source is protocol-blind (POP3 dot-terminated or
+   IMAP counted literal), so both receive paths share this
+   parser whole. uid/seq/seen are the caller's to set. */
+static int mail_parse_msg(int idx, struct mail_msg *m)
 {
-    char cmd[24];
     char ct_line[256], disp_line[256];
     int in_hdr = 1, cte = 0, parts = 0;
-    s_copy(cmd, "RETR ");
-    s_cat_int(cmd, idx + 1);
-    if (pop_cmd(cmd) != 1)
-        return -1;
     m->from[0] = m->subj[0] = m->date[0] = 0;
+    m->to[0] = m->cc[0] = 0;
     m->body_len = 0;
     m->deleted = 0;
     m->natt = 0;
@@ -13008,7 +13090,7 @@ static int pop_retr(int idx, struct mail_msg *m)
     ct_line[0] = 0;
     disp_line[0] = 0;
     for (;;) {
-        int r = pop_next_line();
+        int r = mail_next_line();
         if (r < 0)
             return -1;
         if (r == 0)
@@ -13039,6 +13121,16 @@ static int pop_retr(int idx, struct mail_msg *m)
                     k++;
                 }
                 m->date[k] = 0;
+            } else if (mail_hdr_is(line, "To:")) {
+                const char *v = line + 3;
+                while (*v == ' ')
+                    v++;
+                rfc2047_decode(v, m->to, sizeof(m->to));
+            } else if (mail_hdr_is(line, "Cc:")) {
+                const char *v = line + 3;
+                while (*v == ' ')
+                    v++;
+                rfc2047_decode(v, m->cc, sizeof(m->cc));
             } else if (mail_hdr_is(line, "Content-Type:")) {
                 const char *v = line + 13;
                 while (*v == ' ')
@@ -13080,7 +13172,7 @@ static int pop_retr(int idx, struct mail_msg *m)
             }
             /* drain any epilogue up to the terminator */
             for (;;) {
-                int r2 = pop_next_line();
+                int r2 = mail_next_line();
                 if (r2 <= 0)
                     break;
             }
@@ -13094,7 +13186,7 @@ static int pop_retr(int idx, struct mail_msg *m)
             cx.html_done = 0;
             mime_classify(&cx, &ct, disp_line, cte, &sk);
             for (;;) {
-                int r2 = pop_next_line();
+                int r2 = mail_next_line();
                 if (r2 < 0)
                     return -1;
                 if (r2 == 0)
@@ -13141,10 +13233,28 @@ static int pop_retr(int idx, struct mail_msg *m)
     return 0;
 }
 
+/* POP3 RETR wrapper around the shared parser */
+static int pop_retr(int idx, struct mail_msg *m)
+{
+    char cmd[24];
+    s_copy(cmd, "RETR ");
+    s_cat_int(cmd, idx + 1);
+    if (pop_cmd(cmd) != 1)
+        return -1;
+    m->uid = 0;
+    m->seq = idx + 1;
+    m->seen = 1; /* POP3 has no seen flag */
+    return mail_parse_msg(idx, m);
+}
+
 static void mail_close_session(void)
 {
     if (!g_mail_conn)
         return;
+    if (g_mail_proto_live == 1) {
+        imap_logout(); /* prints the quit markers itself */
+        return;
+    }
     pop_send("QUIT\r\n");
     pop_readline(); /* the +OK bye, best effort */
     u_puts("UI MAIL quit deleted=");
@@ -13154,7 +13264,7 @@ static void mail_close_session(void)
     g_mail_conn = 0;
 }
 
-static void mail_open_hook(void)
+static void pop_open_hook(void)
 {
     int i, n = 0, total = 0;
     g_mail_view = 0;
@@ -13287,6 +13397,859 @@ static void mail_open_hook(void)
     u_putc('\n');
 }
 
+/* MAIL-S4: the open hook dispatches on the account's
+   receive protocol; both paths fill the same message
+   table and list view */
+static void mail_open_hook(void)
+{
+    if (g_mail_conn)
+        mail_close_session(); /* stale session, old protocol */
+    g_mail_proto_live = g_acct_proto == 1 ? 1 : 0;
+    if (g_mail_proto_live == 1)
+        imap_open_hook();
+    else
+        pop_open_hook();
+}
+
+
+/* ---------- MAIL-S4 IMAP receive ----------
+   The second receive protocol, account-selectable against
+   POP3 (settings page, 收信协议). Subset spoken, RFC 3501:
+   greeting + CAPABILITY, STARTTLS upgrade or implicit TLS
+   (the MAIL-S2 channel, same certificate name), LOGIN with
+   quoted credentials, LIST, SELECT, SEARCH UNSEEN, FETCH
+   (UID FLAGS ENVELOPE BODY.PEEK[]), STORE \Seen / \Deleted,
+   EXPUNGE, LOGOUT. BODY.PEEK[] is deliberate: fetching the
+   list must not mark mail read - \Seen is written back
+   with STORE only when the user actually opens a message,
+   which is the whole point of IMAP over POP3 here.
+   UID口径: every fetched message records its UID and the
+   folder's UIDVALIDITY (both in the serial markers); the
+   commands of one session address messages by sequence
+   number (the RFC's other name), and after an EXPUNGE the
+   local seq numbers are renumbered exactly as the server
+   renumbers, so a later STORE never lands on the wrong
+   message. A UIDVALIDITY change between sessions would
+   invalidate recorded UIDs - the client holds no cross-
+   session message cache, so there is nothing to stale.
+   Honest scope: one folder at a time (chips switch), the
+   first MAIL_MAXMSG messages of a folder, no IDLE / APPEND
+   / folder create-delete / BODYSTRUCTURE, SEARCH UNSEEN
+   only. A server that does not offer STARTTLS when the
+   account asks for it, or that disables LOGIN on the
+   plaintext leg (LOGINDISABLED), fails explicitly - the
+   password is never sent in the clear behind the user's
+   back, and never written to the serial log in any form. */
+static void mail_dump_body(int i);
+
+static int g_imap_tag_seq;
+static char g_imap_tag[8]; /* tag of the command in flight */
+
+/* send one tagged command (cmd carries no tag, no CRLF) */
+static int imap_send(const char *cmd)
+{
+    char line[640];
+    int t = ++g_imap_tag_seq;
+    g_imap_tag[0] = 'a';
+    g_imap_tag[1] = (char)('0' + (t / 100) % 10);
+    g_imap_tag[2] = (char)('0' + (t / 10) % 10);
+    g_imap_tag[3] = (char)('0' + t % 10);
+    g_imap_tag[4] = 0;
+    s_copy(line, g_imap_tag);
+    s_cat(line, " ");
+    s_cat(line, cmd);
+    s_cat(line, "\r\n");
+    return pop_send(line);
+}
+
+/* 1 tagged OK, 0 tagged NO, -2 tagged BAD, -1 untagged */
+static int imap_tagged(const char *line)
+{
+    int tl = mail_len(g_imap_tag);
+    if (!mail_starts(line, g_imap_tag) || line[tl] != ' ')
+        return -1;
+    line += tl + 1;
+    if (mail_starts(line, "OK"))
+        return 1;
+    if (mail_starts(line, "NO"))
+        return 0;
+    return -2;
+}
+
+/* send a command and drain untagged replies to its tagged
+   result; returns the tagged result or -1 on I/O failure */
+static int imap_cmd_ok(const char *cmd)
+{
+    if (imap_send(cmd) != 0)
+        return -1;
+    for (;;) {
+        int t;
+        if (pop_readline() < 0)
+            return -1;
+        t = imap_tagged(g_pop_line);
+        if (t != -1)
+            return t;
+        if (mail_starts(g_pop_line, "* BYE"))
+            return -1;
+    }
+}
+
+/* does the capability string carry this exact word? */
+static int imap_has_cap(const char *caps, const char *word)
+{
+    int wl = mail_len(word), i;
+    for (i = 0; caps[i]; i++) {
+        if ((i == 0 || caps[i - 1] == ' ') &&
+            mail_starts(caps + i, word) &&
+            (caps[i + wl] == 0 || caps[i + wl] == ' '))
+            return 1;
+    }
+    return 0;
+}
+
+/* CAPABILITY; caps receives the word list. 0 ok, -1 fail */
+static int imap_capability(char *caps, int cap)
+{
+    caps[0] = 0;
+    if (imap_send("CAPABILITY") != 0)
+        return -1;
+    for (;;) {
+        int t;
+        if (pop_readline() < 0)
+            return -1;
+        t = imap_tagged(g_pop_line);
+        if (t != -1)
+            return t == 1 && caps[0] ? 0 : -1;
+        if (mail_starts(g_pop_line, "* CAPABILITY "))
+            mail_copy_cap(caps, g_pop_line + 13, cap);
+    }
+}
+
+/* --- ENVELOPE parsing (RFC 3501 s-expression subset) --- */
+static const char *g_env_p;
+
+static void env_ws(void)
+{
+    while (*g_env_p == ' ')
+        g_env_p++;
+}
+
+/* one value: quoted string (unescaped into out), atom, or a
+   parenthesised list (skipped whole, out empty).
+   Returns 1 string, 2 atom, 3 list, 0 malformed. */
+static int env_value(char *out, int cap)
+{
+    int n = 0;
+    env_ws();
+    if (*g_env_p == '"') {
+        g_env_p++;
+        while (*g_env_p && *g_env_p != '"') {
+            char c = *g_env_p++;
+            if (c == '\\' && *g_env_p)
+                c = *g_env_p++;
+            if (n < cap - 1)
+                out[n++] = c;
+        }
+        if (*g_env_p == '"')
+            g_env_p++;
+        out[n] = 0;
+        return 1;
+    }
+    if (*g_env_p == '(') {
+        int depth = 0;
+        while (*g_env_p) {
+            if (*g_env_p == '"') {
+                char junk[8];
+                env_value(junk, (int)sizeof junk);
+                continue;
+            }
+            if (*g_env_p == '(')
+                depth++;
+            else if (*g_env_p == ')') {
+                depth--;
+                g_env_p++;
+                if (depth == 0)
+                    break;
+                continue;
+            }
+            g_env_p++;
+        }
+        out[0] = 0;
+        return 3;
+    }
+    while (*g_env_p && *g_env_p != ' ' && *g_env_p != ')') {
+        if (n < cap - 1)
+            out[n++] = *g_env_p;
+        g_env_p++;
+    }
+    out[n] = 0;
+    return n ? 2 : 0;
+}
+
+/* parse the ENVELOPE in a FETCH line into date/subj/from
+   (RFC 2047 decoded, from as "Name <user@host>").
+   Returns 1 when an envelope was found and parsed. */
+static int imap_parse_envelope(const char *line, char *date,
+                               char *subj, char *from)
+{
+    char v[256], name[128], user[64], host[64];
+    const char *p = line;
+    int k;
+    while (*p && !mail_starts(p, "ENVELOPE ("))
+        p++;
+    if (!*p)
+        return 0;
+    g_env_p = p + 9; /* at the '(' */
+    date[0] = subj[0] = from[0] = 0;
+    name[0] = user[0] = host[0] = 0;
+    g_env_p++; /* consume '(' */
+    if (env_value(v, (int)sizeof v) == 1)
+        mail_copy_cap(date, v, 64);
+    if (env_value(v, (int)sizeof v) == 1)
+        rfc2047_decode(v, subj, 192);
+    /* from: list of address lists, first one wins */
+    env_ws();
+    if (*g_env_p == '(') {
+        g_env_p++;
+        env_ws();
+        if (*g_env_p == '(') {
+            g_env_p++;
+            if (env_value(v, (int)sizeof v) == 1)
+                mail_copy_cap(name, v, (int)sizeof name);
+            env_value(v, (int)sizeof v); /* route */
+            if (env_value(v, (int)sizeof v) == 1)
+                mail_copy_cap(user, v, (int)sizeof user);
+            if (env_value(v, (int)sizeof v) == 1)
+                mail_copy_cap(host, v, (int)sizeof host);
+        }
+    }
+    if (user[0]) {
+        char dec[128];
+        rfc2047_decode(name, dec, (int)sizeof dec);
+        from[0] = 0;
+        if (dec[0]) {
+            s_cat(from, dec);
+            s_cat(from, " <");
+        }
+        s_cat(from, user);
+        if (host[0]) {
+            s_cat(from, "@");
+            s_cat(from, host);
+        }
+        if (dec[0])
+            s_cat(from, ">");
+    }
+    (void)k;
+    return 1;
+}
+
+/* FETCH one message by seq into g_mail_msgs[idx]: UID and
+   FLAGS from the response head, the body through the shared
+   MIME parser over the counted literal, ENVELOPE headers
+   overriding the body's own. 0 ok, -1 fail. */
+static int imap_fetch_msg(int seq, int idx)
+{
+    char cmd[96];
+    struct mail_msg *m = &g_mail_msgs[idx];
+    char env_date[64], env_subj[192], env_from[128];
+    int got_lit = 0, got_env = 0;
+    m->uid = 0;
+    m->seq = seq;
+    m->seen = 0;
+    env_date[0] = env_subj[0] = env_from[0] = 0;
+    s_copy(cmd, "FETCH ");
+    s_cat_int(cmd, seq);
+    s_cat(cmd, " (UID FLAGS ENVELOPE BODY.PEEK[])");
+    if (imap_send(cmd) != 0)
+        return -1;
+    for (;;) {
+        int t, len;
+        len = pop_readline();
+        if (len < 0)
+            return -1;
+        t = imap_tagged(g_pop_line);
+        if (t != -1)
+            break;
+        if (mail_starts(g_pop_line, "* BYE"))
+            return -1;
+        /* response head: * <seq> FETCH (UID n FLAGS (...)
+           ENVELOPE (...) BODY[] {n} */
+        if (g_pop_line[0] == '*' && g_pop_line[1] == ' ') {
+            const char *p = g_pop_line;
+            int lit = -1;
+            while (*p) {
+                if (mail_starts(p, "UID ") &&
+                    p[4] >= '0' && p[4] <= '9') {
+                    int v = 0;
+                    p += 4;
+                    while (*p >= '0' && *p <= '9')
+                        v = v * 10 + (*p++ - '0');
+                    m->uid = v;
+                    continue;
+                }
+                if (mail_starts(p, "FLAGS (")) {
+                    const char *q = p + 7;
+                    while (*q && *q != ')') {
+                        if (mail_starts(q, "\\Seen"))
+                            m->seen = 1;
+                        q++;
+                    }
+                    p = q;
+                    continue;
+                }
+                if (mail_starts(p, "ENVELOPE (")) {
+                    got_env = imap_parse_envelope(
+                        p, env_date, env_subj, env_from);
+                    /* skip past the envelope list so its
+                       inner text is not rescanned for
+                       UID/FLAGS/literal lookalikes */
+                    {
+                        const char *q = p + 9;
+                        int depth = 0;
+                        while (*q) {
+                            if (*q == '"') {
+                                q++;
+                                while (*q && *q != '"') {
+                                    if (*q == '\\' && q[1])
+                                        q++;
+                                    q++;
+                                }
+                                if (*q)
+                                    q++;
+                                continue;
+                            }
+                            if (*q == '(')
+                                depth++;
+                            else if (*q == ')') {
+                                depth--;
+                                q++;
+                                if (depth == 0)
+                                    break;
+                                continue;
+                            }
+                            q++;
+                        }
+                        p = q;
+                    }
+                    continue;
+                }
+                if (*p == '{') {
+                    int v = 0, any = 0;
+                    const char *q = p + 1;
+                    while (*q >= '0' && *q <= '9') {
+                        v = v * 10 + (*q++ - '0');
+                        any = 1;
+                    }
+                    if (any && *q == '}' && q[1] == 0)
+                        lit = v;
+                }
+                p++;
+            }
+            if (lit >= 0) {
+                g_imap_lit_left = lit;
+                if (mail_parse_msg(idx, m) != 0)
+                    return -1;
+                got_lit = 1;
+            }
+        }
+    }
+    if (!got_lit)
+        return -1;
+    if (got_env) {
+        if (env_subj[0])
+            s_copy(m->subj, env_subj);
+        if (env_from[0])
+            s_copy(m->from, env_from);
+        if (env_date[0])
+            s_copy(m->date, env_date);
+    }
+    return 0;
+}
+
+/* SELECT a folder and fetch its list into the message
+   table. Returns 0 ok, -1 fail (session unusable). */
+static int imap_load_folder(const char *folder)
+{
+    char cmd[96], caps_unseen[128];
+    int exists = -1, i, n, unseen = 0;
+    s_copy(cmd, "SELECT \"");
+    s_cat(cmd, folder);
+    s_cat(cmd, "\"");
+    if (imap_send(cmd) != 0)
+        return -1;
+    g_imap_uidvalidity = 0;
+    for (;;) {
+        int t;
+        if (pop_readline() < 0)
+            return -1;
+        t = imap_tagged(g_pop_line);
+        if (t != -1) {
+            if (t != 1)
+                return -1;
+            break;
+        }
+        if (mail_starts(g_pop_line, "* ") &&
+            g_pop_line[2] >= '0' && g_pop_line[2] <= '9') {
+            const char *p = g_pop_line + 2;
+            int v = 0;
+            while (*p >= '0' && *p <= '9')
+                v = v * 10 + (*p++ - '0');
+            if (mail_starts(p, " EXISTS"))
+                exists = v;
+        }
+        if (mail_starts(g_pop_line, "* OK [UIDVALIDITY ")) {
+            const char *p = g_pop_line + 18;
+            int v = 0;
+            while (*p >= '0' && *p <= '9')
+                v = v * 10 + (*p++ - '0');
+            g_imap_uidvalidity = v;
+        }
+    }
+    if (exists < 0)
+        return -1;
+    s_copy(g_imap_folder, folder);
+    u_puts("UI IMAP select folder=");
+    u_puts(folder);
+    u_puts(" exists=");
+    u_dec((u64)exists);
+    u_puts(" uidvalidity=");
+    u_dec((u64)g_imap_uidvalidity);
+    u_putc('\n');
+    /* SEARCH UNSEEN: the server's own unseen list, cross-
+       checked against the FETCH flags below */
+    caps_unseen[0] = 0;
+    if (imap_send("SEARCH UNSEEN") != 0)
+        return -1;
+    for (;;) {
+        int t;
+        if (pop_readline() < 0)
+            return -1;
+        t = imap_tagged(g_pop_line);
+        if (t != -1) {
+            if (t != 1)
+                return -1;
+            break;
+        }
+        if (mail_starts(g_pop_line, "* SEARCH"))
+            mail_copy_cap(caps_unseen, g_pop_line + 8,
+                          (int)sizeof caps_unseen);
+    }
+    u_puts("UI IMAP search unseen=");
+    u_puts(caps_unseen[0] ? caps_unseen + 1 : "-");
+    u_putc('\n');
+    /* fetch the list (first MAIL_MAXMSG, oldest first -
+       the POP3 list's shape) */
+    n = exists > MAIL_MAXMSG ? MAIL_MAXMSG : exists;
+    g_mail_n = 0;
+    g_rxatt_pool_used = 0;
+    for (i = 0; i < n; i++) {
+        struct mail_msg *m = &g_mail_msgs[i];
+        if (imap_fetch_msg(i + 1, i) != 0)
+            return -1;
+        g_mail_n = i + 1;
+        u_puts("UI MAIL hdr i=");
+        u_dec((u64)i);
+        u_puts(" from=");
+        u_puts(m->from);
+        u_putc('\n');
+        u_puts("UI MAIL hdr i=");
+        u_dec((u64)i);
+        u_puts(" subj=");
+        u_puts(m->subj);
+        u_putc('\n');
+        u_puts("UI MAIL hdr i=");
+        u_dec((u64)i);
+        u_puts(" date=");
+        u_puts(m->date);
+        u_putc('\n');
+        u_puts("UI IMAP msg i=");
+        u_dec((u64)i);
+        u_puts(" uid=");
+        u_dec((u64)m->uid);
+        u_puts(" seen=");
+        u_dec((u64)m->seen);
+        u_putc('\n');
+        mail_dump_body(i);
+        if (!m->seen)
+            unseen++;
+    }
+    g_mail_cur = -1;
+    g_mail_page = 0;
+    g_mail_deleted = 0;
+    u_puts("UI IMAP list folder=");
+    u_puts(folder);
+    u_puts(" n=");
+    u_dec((u64)g_mail_n);
+    u_puts(" unseen=");
+    u_dec((u64)unseen);
+    u_putc('\n');
+    u_puts("UI MAIL list n=");
+    u_dec((u64)g_mail_n);
+    u_putc('\n');
+    return 0;
+}
+
+/* LIST the folders into g_imap_folders (INBOX first) */
+static int imap_list_folders(void)
+{
+    int i;
+    g_imap_nfolder = 0;
+    if (imap_send("LIST \"\" \"*\"") != 0)
+        return -1;
+    for (;;) {
+        int t;
+        if (pop_readline() < 0)
+            return -1;
+        t = imap_tagged(g_pop_line);
+        if (t != -1)
+            break;
+        if (mail_starts(g_pop_line, "* LIST ")) {
+            /* the folder name is the last quoted string */
+            const char *p = g_pop_line, *last = 0;
+            while (*p) {
+                if (*p == '"')
+                    last = p;
+                p++;
+            }
+            if (last && last > g_pop_line) {
+                const char *q = last - 1;
+                char name[32];
+                int nn = 0;
+                while (q > g_pop_line && *q != '"')
+                    q--;
+                if (*q == '"') {
+                    q++;
+                    while (q < last && nn < 31)
+                        name[nn++] = *q++;
+                    name[nn] = 0;
+                    if (nn > 0 &&
+                        g_imap_nfolder < MAIL_MAXFOLDER) {
+                        s_copy(g_imap_folders
+                                   [g_imap_nfolder],
+                               name);
+                        g_imap_nfolder++;
+                        u_puts("UI IMAP folder name=");
+                        u_puts(name);
+                        u_putc('\n');
+                    }
+                }
+            }
+        }
+    }
+    /* INBOX first, the rest as listed */
+    for (i = 1; i < g_imap_nfolder; i++) {
+        if (s_eq(g_imap_folders[i], "INBOX")) {
+            char tmp[32];
+            s_copy(tmp, g_imap_folders[0]);
+            s_copy(g_imap_folders[0], g_imap_folders[i]);
+            s_copy(g_imap_folders[i], tmp);
+            break;
+        }
+    }
+    return g_imap_nfolder > 0 ? 0 : -1;
+}
+
+static void imap_fail(int err)
+{
+    static const char *tok[7] = {"",     "nodev", "link",
+                                 "connect", "auth", "proto",
+                                 "tls"};
+    g_mail_err = err;
+    g_mail_conn = 0;
+    mail_net_close();
+    u_puts("UI MAIL err ");
+    u_puts(tok[err]);
+    u_putc('\n');
+}
+
+/* the IMAP open hook: same reset shape as pop_open_hook */
+static void imap_open_hook(void)
+{
+    char caps[256], cmd[192];
+    int i;
+    g_mail_view = 0;
+    g_mail_err = 0;
+    g_mail_n = 0;
+    g_mail_cur = -1;
+    g_mail_page = 0;
+    g_mail_deleted = 0;
+    g_mail_att_msg[0] = 0;
+    g_rxatt_pool_used = 0;
+    g_imap_nfolder = 0;
+    g_imap_folder[0] = 0;
+    g_imap_lit_left = 0;
+    TC[g_tcp_cur].rx = net_httpbuf;
+    TC[g_tcp_cur].rx_cap = NET_HTTP_CAP;
+    TC[g_tcp_cur].rx_len = 0;
+    g_pop_off = 0;
+    if (!g_net_ok) {
+        imap_fail(1);
+        return;
+    }
+    if (!g_net_bound &&
+        (dhcp_bind() != 0 || arp_resolve(g_gw_ip) != 0)) {
+        imap_fail(2);
+        return;
+    }
+    if (tcp_connect(MAIL_POP_IP,
+                    (u16)g_acct_imap_port) != 0) {
+        imap_fail(3);
+        return;
+    }
+    /* implicit TLS wraps before the greeting */
+    if (g_acct_imap_mode == 2 &&
+        mail_tls_begin("mail.alex.local", "IMAP",
+                       "tls") != 0) {
+        imap_fail(6);
+        return;
+    }
+    /* greeting */
+    if (pop_readline() < 0 ||
+        (!mail_starts(g_pop_line, "* OK") &&
+         !mail_starts(g_pop_line, "* PREAUTH"))) {
+        imap_fail(5);
+        return;
+    }
+    if (imap_capability(caps, (int)sizeof caps) != 0) {
+        imap_fail(5);
+        return;
+    }
+    if (g_acct_imap_mode == 1) {
+        /* STARTTLS required by the account: a server that
+           does not offer it is a TLS failure, never a
+           plaintext login */
+        if (!imap_has_cap(caps, "STARTTLS") ||
+            imap_cmd_ok("STARTTLS") != 1 ||
+            mail_tls_begin("mail.alex.local", "IMAP",
+                           "starttls") != 0) {
+            imap_fail(6);
+            return;
+        }
+        if (imap_capability(caps, (int)sizeof caps) != 0) {
+            imap_fail(5);
+            return;
+        }
+    }
+    if (g_acct_imap_mode == 0 &&
+        imap_has_cap(caps, "LOGINDISABLED")) {
+        imap_fail(6); /* never send the password in clear */
+        return;
+    }
+    /* LOGIN with quoted credentials (escaped); the command
+       itself is never logged */
+    {
+        const char *srcs[2];
+        int k;
+        srcs[0] = g_acct_user;
+        srcs[1] = g_acct_pass;
+        s_copy(cmd, "LOGIN");
+        for (k = 0; k < 2; k++) {
+            const char *p = srcs[k];
+            int n = mail_len(cmd);
+            cmd[n++] = ' ';
+            cmd[n++] = '"';
+            while (*p && n < (int)sizeof cmd - 4) {
+                if (*p == '"' || *p == '\\')
+                    cmd[n++] = '\\';
+                cmd[n++] = *p++;
+            }
+            cmd[n++] = '"';
+            cmd[n] = 0;
+        }
+    }
+    i = imap_cmd_ok(cmd);
+    if (i != 1) {
+        imap_fail(i == 0 ? 4 : 5);
+        return;
+    }
+    g_mail_conn = 1;
+    u_puts("UI IMAP login user=");
+    u_puts(g_acct_user);
+    u_puts(" ok\n");
+    if (imap_list_folders() != 0 ||
+        imap_load_folder("INBOX") != 0) {
+        imap_fail(5);
+        return;
+    }
+}
+
+static void imap_logout(void)
+{
+    imap_cmd_ok("LOGOUT"); /* drains * BYE + tagged OK */
+    g_mail_conn = 0;
+    mail_net_close();
+    u_puts("UI IMAP logout deleted=");
+    u_dec((u64)g_mail_deleted);
+    u_putc('\n');
+    u_puts("UI MAIL quit deleted=");
+    u_dec((u64)g_mail_deleted);
+    u_putc('\n');
+}
+
+/* folder chip tap: SELECT + refetch in the live session */
+static void imap_switch_folder(const char *name)
+{
+    char nm[32];
+    s_copy(nm, name);
+    if (!g_mail_conn || s_eq(nm, g_imap_folder))
+        return;
+    if (imap_load_folder(nm) != 0) {
+        imap_fail(5);
+        return;
+    }
+    g_mail_view = 0;
+    draw_mail();
+    present();
+}
+
+/* STORE \Seen for a just-opened message (write-back) */
+static void imap_mark_seen(int i)
+{
+    char cmd[64];
+    struct mail_msg *m = &g_mail_msgs[i];
+    s_copy(cmd, "STORE ");
+    s_cat_int(cmd, m->seq);
+    s_cat(cmd, " +FLAGS.SILENT (\\Seen)");
+    if (imap_cmd_ok(cmd) == 1) {
+        m->seen = 1;
+        u_puts("UI IMAP seen i=");
+        u_dec((u64)i);
+        u_puts(" uid=");
+        u_dec((u64)m->uid);
+        u_putc('\n');
+    } else {
+        u_puts("UI IMAP seen i=");
+        u_dec((u64)i);
+        u_puts(" err\n");
+    }
+}
+
+/* delete the open message: STORE \Deleted + EXPUNGE, then
+   renumber the survivors' seq as the server did.
+   Returns 1 on success. */
+static int imap_delete_cur(void)
+{
+    char cmd[64];
+    struct mail_msg *m = &g_mail_msgs[g_mail_cur];
+    int gone_seq = m->seq, i;
+    s_copy(cmd, "STORE ");
+    s_cat_int(cmd, gone_seq);
+    s_cat(cmd, " +FLAGS.SILENT (\\Deleted)");
+    if (imap_cmd_ok(cmd) != 1 ||
+        imap_cmd_ok("EXPUNGE") != 1) {
+        u_puts("UI IMAP dele i=");
+        u_dec((u64)g_mail_cur);
+        u_puts(" err\n");
+        return 0;
+    }
+    m->deleted = 1;
+    g_mail_deleted++;
+    for (i = 0; i < g_mail_n; i++)
+        if (!g_mail_msgs[i].deleted &&
+            g_mail_msgs[i].seq > gone_seq)
+            g_mail_msgs[i].seq--;
+    u_puts("UI IMAP dele i=");
+    u_dec((u64)g_mail_cur);
+    u_puts(" uid=");
+    u_dec((u64)m->uid);
+    u_puts(" ok\n");
+    u_puts("UI MAIL dele i=");
+    u_dec((u64)g_mail_cur);
+    u_puts(" ok\n");
+    return 1;
+}
+
+/* MAIL-S4: split an address list (comma/semicolon
+   separated, "Name <addr>" forms, quoted display names)
+   into bare addresses, deduplicated case-insensitively.
+   Returns the count, or -1 when any entry is not a bare
+   addr-spec (no '@', spaces inside) - the caller fails
+   the send as a recipient error rather than silently
+   dropping someone the user typed. */
+#define MAIL_MAXRCPT 8
+static int mail_parse_addrs(const char *in, char out[][64],
+                            int max)
+{
+    int n = 0;
+    const char *p = in;
+    while (*p && n < max) {
+        char seg[160];
+        int sn = 0, inq = 0;
+        const char *a, *b;
+        char addr[64];
+        int an = 0, i, dup = 0;
+        while (*p == ' ' || *p == ',' || *p == ';' ||
+               *p == '\t')
+            p++;
+        if (!*p)
+            break;
+        while (*p && (inq || (*p != ',' && *p != ';'))) {
+            if (*p == '"')
+                inq = !inq;
+            if (sn < (int)sizeof seg - 1)
+                seg[sn++] = *p;
+            p++;
+        }
+        seg[sn] = 0;
+        /* <addr> wins; else the whole trimmed segment */
+        a = seg;
+        while (*a && *a != '<')
+            a++;
+        if (*a == '<') {
+            a++;
+            b = a;
+            while (*b && *b != '>')
+                b++;
+        } else {
+            a = seg;
+            while (*a == ' ' || *a == '\t')
+                a++;
+            b = a + mail_len(a);
+            while (b > a && (b[-1] == ' ' || b[-1] == '\t'))
+                b--;
+        }
+        while (a < b && an < 63)
+            addr[an++] = *a++;
+        addr[an] = 0;
+        /* validate: one '@', no spaces, something both sides */
+        {
+            int at = -1, bad = an == 0;
+            for (i = 0; i < an; i++) {
+                if (addr[i] == ' ' || addr[i] == '\t')
+                    bad = 1;
+                if (addr[i] == '@')
+                    at = i;
+            }
+            if (bad || at <= 0 || at >= an - 1)
+                return -1; /* one bad entry fails the list:
+                              silently dropping a typed
+                              recipient would be a lie */
+        }
+        for (i = 0; i < n; i++) {
+            const char *x = out[i], *y = addr;
+            int same = 1;
+            while (*x && *y) {
+                char cx = *x++, cy = *y++;
+                if (cx >= 'A' && cx <= 'Z')
+                    cx = (char)(cx + 32);
+                if (cy >= 'A' && cy <= 'Z')
+                    cy = (char)(cy + 32);
+                if (cx != cy) {
+                    same = 0;
+                    break;
+                }
+            }
+            if (same && *x == 0 && *y == 0)
+                dup = 1;
+        }
+        if (!dup) {
+            s_copy(out[n], addr);
+            n++;
+        }
+    }
+    return n;
+}
+
 static int mail_alive(void)
 {
     int i, n = 0;
@@ -13320,6 +14283,11 @@ static void mail_dump_body(int i)
 
 static void mail_open_msg(int i)
 {
+    /* MAIL-S4: opening an unseen IMAP message writes \Seen
+       back to the server (STORE) before the read view */
+    if (g_mail_proto_live == 1 && g_mail_conn &&
+        !g_mail_msgs[i].seen)
+        imap_mark_seen(i);
     g_mail_cur = i;
     g_mail_view = 1;
     g_mail_page = 0;
@@ -13418,7 +14386,7 @@ static void draw_mail_acct_chip(void)
 static void draw_mail_list(void)
 {
     int i, k = 0;
-    char tb[48];
+    char tb[96];
     draw_app_header("邮箱");
     draw_mail_acct_chip();
     if (g_mail_err) {
@@ -13432,11 +14400,43 @@ static void draw_mail_list(void)
                     "测试邮箱 · 未接真实账号");
         return;
     }
-    tb[0] = 0;
-    s_cat(tb, "收件箱 · 共 ");
-    s_cat_int(tb, mail_alive());
-    s_cat(tb, " 封");
-    draw_text(60, 196, 1, PX(148, 163, 184), tb);
+    if (g_mail_proto_live == 1) {
+        /* MAIL-S4: folder chips right-aligned on the title
+           row; the title names the folder + unseen count */
+        int unseen = 0, total_w = 0, cx;
+        for (i = 0; i < g_mail_n; i++)
+            if (!g_mail_msgs[i].deleted &&
+                !g_mail_msgs[i].seen)
+                unseen++;
+        tb[0] = 0;
+        s_cat(tb, g_imap_folder);
+        s_cat(tb, " · 未读 ");
+        s_cat_int(tb, unseen);
+        draw_text(60, 196, 1, PX(148, 163, 184), tb);
+        for (i = 0; i < g_imap_nfolder; i++) {
+            g_folder_chip_w[i] =
+                text_width(g_imap_folders[i], 1) + 40;
+            total_w += g_folder_chip_w[i] + 12;
+        }
+        cx = UI_W - 60 - (total_w - 12);
+        for (i = 0; i < g_imap_nfolder; i++) {
+            int cur = s_eq(g_imap_folders[i], g_imap_folder);
+            g_folder_chip_x[i] = cx;
+            fill_round_rect(cx, 188, g_folder_chip_w[i], 52,
+                            16,
+                            cur ? PX(37, 99, 235)
+                                : PX(30, 38, 70));
+            draw_text_c(cx + g_folder_chip_w[i] / 2, 196, 1,
+                        COL_WHITE, g_imap_folders[i]);
+            cx += g_folder_chip_w[i] + 12;
+        }
+    } else {
+        tb[0] = 0;
+        s_cat(tb, "收件箱 · 共 ");
+        s_cat_int(tb, mail_alive());
+        s_cat(tb, " 封");
+        draw_text(60, 196, 1, PX(148, 163, 184), tb);
+    }
     if (mail_alive() == 0)
         draw_text(60, MAIL_ROW_Y0 + 20, 1, PX(148, 163, 184),
                   "暂无邮件");
@@ -13449,6 +14449,8 @@ static void draw_mail_list(void)
         k++;
         fill_round_rect(60, y, UI_W - 120, MAIL_ROW_H, 24,
                         PX(24, 30, 54));
+        if (g_mail_proto_live == 1 && !m->seen)
+            fill_rect(74, y + 62, 14, 14, PX(59, 130, 246));
         draw_text_trunc(100, y + 18, 1, PX(148, 163, 184),
                         m->from, UI_W - 200);
         draw_text_trunc(100, y + 56, 2, COL_WHITE, m->subj,
@@ -13462,7 +14464,9 @@ static void draw_mail_list(void)
     tb[0] = 0;
     s_cat(tb, "测试邮箱 ");
     s_cat(tb, g_acct_user);
-    s_cat(tb, "@alex.local · POP3 收信");
+    s_cat(tb, "@alex.local · ");
+    s_cat(tb, g_mail_proto_live == 1 ? "IMAP" : "POP3");
+    s_cat(tb, " 收信");
     draw_text_c(UI_W / 2, 2300, 1, PX(148, 163, 184), tb);
 }
 
@@ -13576,6 +14580,11 @@ static void draw_mail_read(void)
     int pages = mail_body_walk(0, 0);
     char pg[32];
     draw_app_header("邮箱");
+    /* MAIL-S4: reply / reply-all chips in the header */
+    fill_round_rect(620, 96, 170, 88, 20, PX(30, 38, 70));
+    draw_text_c(705, 122, 1, COL_WHITE, "回复");
+    fill_round_rect(806, 96, 244, 88, 20, PX(30, 38, 70));
+    draw_text_c(928, 122, 1, COL_WHITE, "回复全部");
     draw_text_trunc(64, 210, 2, COL_WHITE, m->subj, UI_W - 128);
     draw_text_trunc(64, 300, 1, PX(148, 163, 184), m->from,
                     UI_W - 128);
@@ -13631,6 +14640,15 @@ static void mail_hit(int tx, int ty)
         return;
     }
     if (g_mail_view == 0) {
+        if (g_mail_proto_live == 1 && ty >= 188 && ty < 240) {
+            for (i = 0; i < g_imap_nfolder; i++)
+                if (tx >= g_folder_chip_x[i] &&
+                    tx < g_folder_chip_x[i] +
+                             g_folder_chip_w[i]) {
+                    imap_switch_folder(g_imap_folders[i]);
+                    return;
+                }
+        }
         k = 0;
         for (i = 0; i < g_mail_n; i++) {
             int y;
@@ -13668,6 +14686,17 @@ static void mail_hit(int tx, int ty)
             }
         }
     }
+    /* MAIL-S4: reply chips in the read-view header */
+    if (g_mail_view == 1 && ty >= 96 && ty < 184) {
+        if (tx >= 620 && tx < 790) {
+            mail_reply(0);
+            return;
+        }
+        if (tx >= 806 && tx < 1050) {
+            mail_reply(1);
+            return;
+        }
+    }
     /* read view */
     if (ty >= 2160) {
         if (tx < 330) {
@@ -13678,21 +14707,26 @@ static void mail_hit(int tx, int ty)
             draw_mail();
             present();
         } else if (tx > 750) {
-            char cmd[24];
-            int r;
-            s_copy(cmd, "DELE ");
-            s_cat_int(cmd, g_mail_cur + 1);
-            r = pop_cmd(cmd);
-            if (r == 1) {
-                g_mail_msgs[g_mail_cur].deleted = 1;
-                g_mail_deleted++;
-                u_puts("UI MAIL dele i=");
-                u_dec((u64)g_mail_cur);
-                u_puts(" ok\n");
+            if (g_mail_proto_live == 1) {
+                /* MAIL-S4: STORE \Deleted + EXPUNGE */
+                imap_delete_cur();
             } else {
-                u_puts("UI MAIL dele i=");
-                u_dec((u64)g_mail_cur);
-                u_puts(" err\n");
+                char cmd[24];
+                int r;
+                s_copy(cmd, "DELE ");
+                s_cat_int(cmd, g_mail_cur + 1);
+                r = pop_cmd(cmd);
+                if (r == 1) {
+                    g_mail_msgs[g_mail_cur].deleted = 1;
+                    g_mail_deleted++;
+                    u_puts("UI MAIL dele i=");
+                    u_dec((u64)g_mail_cur);
+                    u_puts(" ok\n");
+                } else {
+                    u_puts("UI MAIL dele i=");
+                    u_dec((u64)g_mail_cur);
+                    u_puts(" err\n");
+                }
             }
             g_mail_view = 0;
             draw_mail();
@@ -13763,7 +14797,7 @@ static void mail_from_addr(char *out)
     s_copy(out, g_acct_user);
     s_cat(out, "@alex.local");
 }
-#define SMTP_TO_CAP 64
+#define SMTP_TO_CAP 256 /* MAIL-S4: a list, not one addr */
 #define SMTP_SUBJ_CAP 160
 #define SMTP_BODY_CAP 4096
 /* MAIL-S3: the wire buffer also carries a base64
@@ -13773,11 +14807,14 @@ static void mail_from_addr(char *out)
 
 static char g_smtp_to[SMTP_TO_CAP];
 static int g_smtp_to_len;
+static char g_smtp_cc[SMTP_TO_CAP]; /* MAIL-S4 */
+static int g_smtp_cc_len;
 static char g_smtp_subj[SMTP_SUBJ_CAP];
 static int g_smtp_subj_len;
 static char g_smtp_body[SMTP_BODY_CAP];
 static int g_smtp_body_len;
-static int g_smtp_field;      /* 0 to, 1 subject, 2 body */
+static int g_smtp_field;      /* 0 to, 1 cc, 2 subject,
+                                 3 body (MAIL-S4) */
 static int g_smtp_fail;       /* 0 none, else stage:
                                  1 connect, 2 greet, 3 ehlo,
                                  4 mail, 5 rcpt, 6 data,
@@ -14149,11 +15186,28 @@ static int wire_cat(int n, const char *s)
    0) the payload is multipart/mixed instead - part 1 is
    the same text body, part 2 the file base64-wrapped at
    76 columns; without one the bytes are exactly the
-   SMTP-S1 single-part form. */
+   SMTP-S1 single-part form. MAIL-S4: the To/Cc headers
+   carry the normalised address lists (bare addr-specs,
+   comma-joined) - exactly the set the RCPT TO commands
+   named; a single bare recipient with no Cc produces the
+   byte-identical wire SMTP-S1 produced. */
+static void smtp_join_addrs(char *out, char addrs[][64],
+                            int n)
+{
+    int i;
+    out[0] = 0;
+    for (i = 0; i < n; i++) {
+        if (i)
+            s_cat(out, ", ");
+        s_cat(out, addrs[i]);
+    }
+}
+
 static int smtp_build_wire(void)
 {
     char subj[256], date[48], from[48];
-    int n, i = 0, bol = 1;
+    char addrs[MAIL_MAXRCPT][64], joined[SMTP_TO_CAP + 64];
+    int n, i = 0, bol = 1, na;
     smtp_subj_hdr(subj);
     smtp_date(date);
     mail_from_addr(from);
@@ -14161,9 +15215,18 @@ static int smtp_build_wire(void)
     s_cat(g_smtp_wire, "From: ");
     s_cat(g_smtp_wire, from);
     s_cat(g_smtp_wire, "\r\n");
+    na = mail_parse_addrs(g_smtp_to, addrs, MAIL_MAXRCPT);
+    smtp_join_addrs(joined, addrs, na > 0 ? na : 0);
     s_cat(g_smtp_wire, "To: ");
-    s_cat(g_smtp_wire, g_smtp_to);
+    s_cat(g_smtp_wire, joined[0] ? joined : g_smtp_to);
     s_cat(g_smtp_wire, "\r\n");
+    na = mail_parse_addrs(g_smtp_cc, addrs, MAIL_MAXRCPT);
+    if (na > 0) {
+        smtp_join_addrs(joined, addrs, na);
+        s_cat(g_smtp_wire, "Cc: ");
+        s_cat(g_smtp_wire, joined);
+        s_cat(g_smtp_wire, "\r\n");
+    }
     s_cat(g_smtp_wire, "Subject: ");
     s_cat(g_smtp_wire, subj);
     s_cat(g_smtp_wire, "\r\n");
@@ -14298,11 +15361,35 @@ static void mail_smtp_send(void)
 {
     int code, ok = 0, stage = 1, failcode = 0, wlen = 0;
     char cmd[SMTP_TO_CAP + 16];
-    if (g_smtp_to_len == 0) {
+    /* MAIL-S4: the recipient lists, parsed once - every
+       address gets its own RCPT TO and any rejection fails
+       the whole send before DATA (no partial delivery) */
+    static char rcpts[2 * MAIL_MAXRCPT][64];
+    char addrs[MAIL_MAXRCPT][64];
+    int nto, ncc, nrcpt = 0, ri;
+    nto = mail_parse_addrs(g_smtp_to, addrs, MAIL_MAXRCPT);
+    if (nto <= 0) {
         smtp_fail(8, 0);
         draw_mail();
         present();
         return;
+    }
+    for (ri = 0; ri < nto; ri++)
+        s_copy(rcpts[nrcpt++], addrs[ri]);
+    ncc = mail_parse_addrs(g_smtp_cc, addrs, MAIL_MAXRCPT);
+    if (ncc < 0) {
+        smtp_fail(8, 0);
+        draw_mail();
+        present();
+        return;
+    }
+    for (ri = 0; ri < ncc; ri++) {
+        int j, dup = 0;
+        for (j = 0; j < nrcpt; j++)
+            if (s_eq(rcpts[j], addrs[ri]))
+                dup = 1;
+        if (!dup)
+            s_copy(rcpts[nrcpt++], addrs[ri]);
     }
     /* normalise: the canonical body ends with a newline */
     if (g_smtp_body_len > 0 &&
@@ -14315,6 +15402,8 @@ static void mail_smtp_send(void)
     u_puts(g_smtp_to);
     u_puts(" subj=");
     u_puts(g_smtp_subj);
+    u_puts(" cc=");
+    u_puts(g_smtp_cc);
     u_putc('\n');
     smtp_dump_body();
     /* MAIL-S3: stage the chosen attachment from the ATT
@@ -14361,8 +15450,8 @@ static void mail_smtp_send(void)
     }
     wlen = smtp_build_wire();
     /* the mail code drives one connection (slot 0): the
-       POP3 session must end first (its QUIT commits any
-       pending DELEs) */
+       receive session must end first (POP3 QUIT commits
+       any pending DELEs; IMAP LOGOUT likewise) */
     if (g_mail_conn)
         mail_close_session();
     TC[g_tcp_cur].rx = net_httpbuf;
@@ -14447,13 +15536,20 @@ static void mail_smtp_send(void)
         goto out;
     }
     stage = 5;
-    s_copy(cmd, "RCPT TO:<");
-    s_cat(cmd, g_smtp_to);
-    s_cat(cmd, ">");
-    code = smtp_cmd(cmd);
-    if (code != 250) {
-        failcode = code > 0 ? code : 0;
-        goto out;
+    for (ri = 0; ri < nrcpt; ri++) {
+        s_copy(cmd, "RCPT TO:<");
+        s_cat(cmd, rcpts[ri]);
+        s_cat(cmd, ">");
+        code = smtp_cmd(cmd);
+        u_puts("UI SMTP rcpt addr=");
+        u_puts(rcpts[ri]);
+        u_puts(" code=");
+        u_dec((u64)(code > 0 ? code : 0));
+        u_putc('\n');
+        if (code != 250) {
+            failcode = code > 0 ? code : 0;
+            goto out;
+        }
     }
     stage = 6;
     code = smtp_cmd("DATA");
@@ -14481,6 +15577,8 @@ done:
         u_puts(g_smtp_to);
         u_puts(" bytes=");
         u_dec((u64)wlen);
+        u_puts(" rcpts=");
+        u_dec((u64)nrcpt);
         if (g_smtp_att_bytes > 0) {
             u_puts(" att=");
             u_puts(g_smtp_att_name);
@@ -14492,6 +15590,8 @@ done:
         g_smtp_fail_code = 0;
         g_smtp_to_len = 0;
         g_smtp_to[0] = 0;
+        g_smtp_cc_len = 0;
+        g_smtp_cc[0] = 0;
         g_smtp_subj_len = 0;
         g_smtp_subj[0] = 0;
         g_smtp_body_len = 0;
@@ -14502,8 +15602,9 @@ done:
     } else {
         smtp_fail(stage, failcode);
     }
-    /* reopen POP3: refreshes the inbox - after a successful
-       send, the just-delivered message is already in it */
+    /* reopen the receive session: refreshes the inbox -
+       after a successful send, the just-delivered message
+       is already in it */
     mail_open_hook();
     if (!ok && !g_mail_err)
         g_mail_view = 2; /* compose again, banner showing */
@@ -14524,16 +15625,91 @@ static void mail_compose_open(void)
     present();
 }
 
+/* MAIL-S4: reply / reply-all from the read view. Reply
+   addresses the original sender; reply-all also Cc's the
+   original To+Cc minus ourselves and the sender. Subject
+   gains "Re: " once; the body is prefilled with the quoted
+   original (the editor appends, so the reply text lands
+   after the quote - honest append-editor shape). */
+static void mail_reply(int all)
+{
+    const struct mail_msg *m = &g_mail_msgs[g_mail_cur];
+    char addrs[MAIL_MAXRCPT][64];
+    char self[48];
+    int n, i;
+    mail_from_addr(self);
+    n = mail_parse_addrs(m->from, addrs, 1);
+    s_copy(g_smtp_to, n == 1 ? addrs[0] : m->from);
+    g_smtp_to_len = mail_len(g_smtp_to);
+    g_smtp_cc[0] = 0;
+    g_smtp_cc_len = 0;
+    if (all) {
+        char both[400];
+        char list[MAIL_MAXRCPT][64];
+        int nl, kept = 0;
+        both[0] = 0;
+        s_cat(both, m->to);
+        if (m->to[0] && m->cc[0])
+            s_cat(both, ", ");
+        s_cat(both, m->cc);
+        nl = mail_parse_addrs(both, list, MAIL_MAXRCPT);
+        for (i = 0; i < nl; i++) {
+            if (s_eq(list[i], self) ||
+                s_eq(list[i], g_smtp_to))
+                continue;
+            if (kept)
+                s_cat(g_smtp_cc, ", ");
+            s_cat(g_smtp_cc, list[i]);
+            kept++;
+        }
+        g_smtp_cc_len = mail_len(g_smtp_cc);
+    }
+    if (mail_starts(m->subj, "Re:") ||
+        mail_starts(m->subj, "RE:"))
+        s_copy(g_smtp_subj, m->subj);
+    else {
+        s_copy(g_smtp_subj, "Re: ");
+        s_cat(g_smtp_subj, m->subj);
+    }
+    g_smtp_subj_len = mail_len(g_smtp_subj);
+    s_copy(g_smtp_body, "\n\n--- 原邮件 ---\n");
+    {
+        int room = SMTP_BODY_CAP - 1 - mail_len(g_smtp_body);
+        int take = m->body_len < room ? m->body_len : room;
+        int base = mail_len(g_smtp_body);
+        for (i = 0; i < take; i++)
+            g_smtp_body[base + i] = m->body[i];
+        g_smtp_body[base + take] = 0;
+        g_smtp_body_len = base + take;
+    }
+    g_smtp_att = -1;
+    g_smtp_fail = 0;
+    g_smtp_fail_code = 0;
+    g_smtp_field = 3;
+    g_mail_view = 2;
+    u_puts("UI SMTP reply all=");
+    u_dec((u64)all);
+    u_puts(" to=");
+    u_puts(g_smtp_to);
+    u_puts(" cc=");
+    u_puts(g_smtp_cc);
+    u_putc('\n');
+    draw_mail();
+    present();
+}
+
 /* --- compose page --- */
 #define SMTP_BODY_X 100
-#define SMTP_BODY_Y 788
+#define SMTP_BODY_Y 948
 #define SMTP_BODY_PITCH 54
 #define SMTP_BODY_MAXW (UI_W - 200)
 
 static void draw_smtp_field(int i, const char *label,
                             const char *val)
 {
-    int y = 300 + i * 210;
+    /* MAIL-S4: three single-line fields (to/cc/subject)
+       at pitch 170 - the To box keeps its SMTP-S1 place */
+    int y = 300 + i * 170;
     char buf[200];
     int st = 0, n = 0;
     draw_text(80, y, 1, PX(148, 163, 184), label);
@@ -14602,7 +15778,7 @@ static void draw_smtp_body(void)
         lw += adv;
         p += nb;
     }
-    first = total > 11 ? total - 11 : 0;
+    first = total > 9 ? total - 9 : 0;
     for (row = first; row < total; row++) {
         int idx = (head - (total - row) + 64 * 2) % 64;
         char buf[256];
@@ -14616,7 +15792,7 @@ static void draw_smtp_body(void)
                   SMTP_BODY_Y + (row - first) * SMTP_BODY_PITCH,
                   1, PX(226, 232, 240), buf);
     }
-    if (g_smtp_field == 2 && (now_tenths() / 5) % 2 == 0) {
+    if (g_smtp_field == 3 && (now_tenths() / 5) % 2 == 0) {
         int crow = total - 1 - first;
         fill_rect(curx + 2,
                   SMTP_BODY_Y + crow * SMTP_BODY_PITCH + 4,
@@ -14641,10 +15817,11 @@ static void draw_mail_compose(void)
         draw_text(320, 214, 1, PX(248, 113, 113), banner);
     }
     draw_smtp_field(0, "收件人", g_smtp_to);
-    draw_smtp_field(1, "主题", g_smtp_subj);
-    draw_text(80, 720, 1, PX(148, 163, 184), "正文");
-    fill_round_rect(80, 764, UI_W - 160, 660, 20,
-                    g_smtp_field == 2 ? PX(37, 52, 92)
+    draw_smtp_field(1, "Cc", g_smtp_cc);
+    draw_smtp_field(2, "主题", g_smtp_subj);
+    draw_text(80, 830, 1, PX(148, 163, 184), "正文");
+    fill_round_rect(80, 874, UI_W - 160, 560, 20,
+                    g_smtp_field == 3 ? PX(37, 52, 92)
                                       : PX(24, 30, 54));
     draw_smtp_body();
     fill_round_rect(60, 1464, 440, 110, 24, PX(30, 38, 70));
@@ -14652,7 +15829,7 @@ static void draw_mail_compose(void)
     fill_round_rect(580, 1464, 440, 110, 24, PX(30, 38, 70));
     draw_text_c(800, 1499, 2, COL_WHITE, "中文正文");
     draw_text_c(UI_W / 2, 1620, 1, PX(148, 163, 184),
-                "点按字段切换 · 键盘输入文字");
+                "多个收件人用 , 分隔 · 点按字段切换");
     /* MAIL-S3: the attachment picker - tap cycles through
        the saved files in the ATT region (and 无附件) */
     draw_text(80, 1700, 1, PX(148, 163, 184), "附件");
@@ -14681,8 +15858,8 @@ static void draw_mail_compose(void)
 static void mail_compose_hit(int tx, int ty)
 {
     int i;
-    for (i = 0; i < 2; i++) {
-        int y = 300 + i * 210;
+    for (i = 0; i < 3; i++) {
+        int y = 300 + i * 170;
         if (tx >= 80 && tx < UI_W - 80 && ty >= y + 44 &&
             ty < y + 148) {
             g_smtp_field = i;
@@ -14694,10 +15871,10 @@ static void mail_compose_hit(int tx, int ty)
             return;
         }
     }
-    if (tx >= 80 && tx < UI_W - 80 && ty >= 764 &&
-        ty < 1424) {
-        g_smtp_field = 2;
-        u_puts("UI SMTP field=2\n");
+    if (tx >= 80 && tx < UI_W - 80 && ty >= 874 &&
+        ty < 1434) {
+        g_smtp_field = 3;
+        u_puts("UI SMTP field=3\n");
         draw_mail();
         present();
         return;
@@ -14709,7 +15886,7 @@ static void mail_compose_hit(int tx, int ty)
                 g_smtp_subj[i] = SMTP_TPL_SUBJ[i];
             g_smtp_subj[n] = 0;
             g_smtp_subj_len = n;
-            g_smtp_field = 1;
+            g_smtp_field = 2;
             u_puts("UI SMTP tpl subj len=");
             u_dec((u64)n);
             u_putc('\n');
@@ -14726,7 +15903,7 @@ static void mail_compose_hit(int tx, int ty)
                 g_smtp_body_len += n;
                 g_smtp_body[g_smtp_body_len] = 0;
             }
-            g_smtp_field = 2;
+            g_smtp_field = 3;
             u_puts("UI SMTP tpl body len=");
             u_dec((u64)g_smtp_body_len);
             u_putc('\n');
@@ -14783,6 +15960,12 @@ static char g_set_popport[8];
 static int g_set_popport_len;
 static char g_set_smtpport[8];
 static int g_set_smtpport_len;
+/* MAIL-S4: the IMAP endpoint edits through the same
+   收信端口 field and 收信安全 chip as POP3, selected by
+   the 收信协议 chip; both endpoints keep their values */
+static char g_set_imapport[8];
+static int g_set_imapport_len;
+static int g_set_proto, g_set_imap_mode;
 static int g_set_pop_mode, g_set_smtp_mode, g_set_auth;
 static int g_set_field;  /* 0 user, 1 pass, 2 pop port,
                             3 smtp port */
@@ -14808,6 +15991,11 @@ static void mail_acct_open(void)
     g_set_smtpport[0] = 0;
     s_cat_int(g_set_smtpport, g_acct_smtp_port);
     g_set_smtpport_len = mail_len(g_set_smtpport);
+    g_set_imapport[0] = 0;
+    s_cat_int(g_set_imapport, g_acct_imap_port);
+    g_set_imapport_len = mail_len(g_set_imapport);
+    g_set_proto = g_acct_proto;
+    g_set_imap_mode = g_acct_imap_mode;
     g_set_pop_mode = g_acct_pop_mode;
     g_set_smtp_mode = g_acct_smtp_mode;
     g_set_auth = g_acct_smtp_auth;
@@ -14876,14 +16064,23 @@ static void draw_mail_settings(void)
     draw_text(60, 196, 2, COL_WHITE, "账户设置");
     draw_acct_field(0, "用户名", g_set_user, 0);
     draw_acct_field(1, "密码", g_set_pass, 1);
-    draw_acct_field(2, "收信端口", g_set_popport, 0);
+    draw_acct_field(2,
+                    g_set_proto == 1 ? "IMAP 端口"
+                                     : "收信端口",
+                    g_set_proto == 1 ? g_set_imapport
+                                     : g_set_popport,
+                    0);
     draw_acct_field(3, "发信端口", g_set_smtpport, 0);
     draw_acct_chip(0, "收信安全",
-                   acct_pop_mode_name(g_set_pop_mode));
+                   g_set_proto == 1
+                       ? acct_smtp_mode_name(g_set_imap_mode)
+                       : acct_pop_mode_name(g_set_pop_mode));
     draw_acct_chip(1, "发信安全",
                    acct_smtp_mode_name(g_set_smtp_mode));
     draw_acct_chip(2, "发信认证", acct_auth_name(g_set_auth));
-    draw_text_c(UI_W / 2, 1700, 1, PX(148, 163, 184),
+    draw_acct_chip(3, "收信协议",
+                   g_set_proto == 1 ? "IMAP" : "POP3");
+    draw_text_c(UI_W / 2, 1850, 1, PX(148, 163, 184),
                 "保存后写入本机存储 · 下次打开邮箱生效");
     fill_round_rect(60, 2160, 440, 130, 24, PX(37, 99, 235));
     draw_text_c(280, 2195, 2, COL_WHITE, "保存");
@@ -14907,9 +16104,11 @@ static int acct_parse_port(const char *s, int len)
 static void mail_acct_save(void)
 {
     int pp = acct_parse_port(g_set_popport, g_set_popport_len);
+    int ip = acct_parse_port(g_set_imapport,
+                             g_set_imapport_len);
     int sp = acct_parse_port(g_set_smtpport,
                              g_set_smtpport_len);
-    if (g_set_user_len == 0 || pp < 0 || sp < 0) {
+    if (g_set_user_len == 0 || pp < 0 || ip < 0 || sp < 0) {
         u_puts("UI MAILACCT err invalid\n");
         return; /* stay in the settings view */
     }
@@ -14920,6 +16119,9 @@ static void mail_acct_save(void)
     g_acct_smtp_port = sp;
     g_acct_smtp_mode = g_set_smtp_mode;
     g_acct_smtp_auth = g_set_auth;
+    g_acct_proto = g_set_proto;
+    g_acct_imap_port = ip;
+    g_acct_imap_mode = g_set_imap_mode;
     store_save_mailacct();
     /* the marker names everything except the password */
     u_puts("UI MAILACCT saved user=");
@@ -14934,6 +16136,12 @@ static void mail_acct_save(void)
     u_dec((u64)g_acct_smtp_mode);
     u_puts(" auth=");
     u_dec((u64)g_acct_smtp_auth);
+    u_puts(" proto=");
+    u_dec((u64)g_acct_proto);
+    u_puts(" imap=");
+    u_dec((u64)g_acct_imap_port);
+    u_putc('/');
+    u_dec((u64)g_acct_imap_mode);
     u_putc('\n');
     g_mail_view = 0;
     draw_mail();
@@ -14956,20 +16164,29 @@ static void mail_acct_hit(int tx, int ty)
             return;
         }
     }
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < 4; i++) {
         int y = 1180 + i * 150;
         if (tx >= 380 && tx < 1040 && ty >= y &&
             ty < y + 110) {
             int v;
             if (i == 0) {
-                g_set_pop_mode = (g_set_pop_mode + 1) % 3;
-                v = g_set_pop_mode;
+                if (g_set_proto == 1) {
+                    g_set_imap_mode =
+                        (g_set_imap_mode + 1) % 3;
+                    v = g_set_imap_mode;
+                } else {
+                    g_set_pop_mode = (g_set_pop_mode + 1) % 3;
+                    v = g_set_pop_mode;
+                }
             } else if (i == 1) {
                 g_set_smtp_mode = (g_set_smtp_mode + 1) % 3;
                 v = g_set_smtp_mode;
-            } else {
+            } else if (i == 2) {
                 g_set_auth = (g_set_auth + 1) % 3;
                 v = g_set_auth;
+            } else {
+                g_set_proto = g_set_proto == 1 ? 0 : 1;
+                v = g_set_proto;
             }
             u_puts("UI MAILACCT cycle row=");
             u_dec((u64)i);
@@ -15006,8 +16223,10 @@ static void mail_acct_key(int ch)
         lenp = &g_set_pass_len;
         cap = (int)sizeof(g_set_pass);
     } else if (g_set_field == 2) {
-        buf = g_set_popport;
-        lenp = &g_set_popport_len;
+        buf = g_set_proto == 1 ? g_set_imapport
+                               : g_set_popport;
+        lenp = g_set_proto == 1 ? &g_set_imapport_len
+                                : &g_set_popport_len;
         cap = (int)sizeof(g_set_popport);
         digits = 1;
     } else {
@@ -15067,6 +16286,11 @@ static void mail_key(int ch)
         cap = SMTP_TO_CAP;
         single = 1;
     } else if (g_smtp_field == 1) {
+        buf = g_smtp_cc;
+        lenp = &g_smtp_cc_len;
+        cap = SMTP_TO_CAP;
+        single = 1;
+    } else if (g_smtp_field == 2) {
         buf = g_smtp_subj;
         lenp = &g_smtp_subj_len;
         cap = SMTP_SUBJ_CAP;
@@ -15088,7 +16312,7 @@ static void mail_key(int ch)
         }
     } else if (ch == 0x0A) {
         if (single) {
-            if (g_smtp_field < 2) {
+            if (g_smtp_field < 3) {
                 g_smtp_field++;
                 u_puts("UI SMTP field=");
                 u_dec((u64)g_smtp_field);
@@ -61854,6 +63078,12 @@ static void store_save_mailacct(void)
     ser_u16(&s, g_acct_smtp_port);
     ser_u8(&s, g_acct_smtp_mode);
     ser_u8(&s, g_acct_smtp_auth);
+    /* MAIL-S4 tail: receive protocol + IMAP endpoint.
+       Older records end after auth and load with the
+       factory POP3 defaults (see the loader). */
+    ser_u8(&s, g_acct_proto);
+    ser_u16(&s, g_acct_imap_port);
+    ser_u8(&s, g_acct_imap_mode);
     kv_put("mailacct", kv_ser, s.n);
 }
 /* --- TLS-S6: the session resumption cache (the tables
@@ -64418,6 +65648,12 @@ static void store_load_all(void)
         au = rd_u8(&r);
         if (!r.err && ubuf[0] && pp >= 1 && sp >= 1 &&
             pm <= 2 && sm <= 2 && au <= 2) {
+            /* MAIL-S4 tail (proto, imap port/mode): absent
+               in pre-MAIL-S4 records - a short or invalid
+               tail keeps the factory POP3 defaults and
+               never invalidates the base record */
+            int pr = rd_u8(&r), ip = rd_u16(&r),
+                im = rd_u8(&r);
             s_copy(g_acct_user, ubuf);
             s_copy(g_acct_pass, pbuf);
             g_acct_pop_port = pp;
@@ -64425,6 +65661,11 @@ static void store_load_all(void)
             g_acct_smtp_port = sp;
             g_acct_smtp_mode = sm;
             g_acct_smtp_auth = au;
+            if (!r.err && pr <= 1 && ip >= 1 && im <= 2) {
+                g_acct_proto = pr;
+                g_acct_imap_port = ip;
+                g_acct_imap_mode = im;
+            }
             u_puts("UI LOAD mailacct user=");
             u_puts(g_acct_user);
             u_puts(" pop=");
@@ -64437,6 +65678,12 @@ static void store_load_all(void)
             u_dec((u64)sm);
             u_puts(" auth=");
             u_dec((u64)au);
+            u_puts(" proto=");
+            u_dec((u64)g_acct_proto);
+            u_puts(" imap=");
+            u_dec((u64)g_acct_imap_port);
+            u_putc('/');
+            u_dec((u64)g_acct_imap_mode);
             u_putc('\n');
         }
     }
