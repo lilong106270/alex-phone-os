@@ -1078,10 +1078,13 @@ static int media_sniff(const unsigned char *d, int len)
         if (start + 7 <= len && d[start] == 1 &&
             !memcmp(d + start + 1, "vorbis", 6))
             return MEDIA_FMT_VORBIS;
+        if (start + 5 <= len && d[start] == 0x7F &&
+            !memcmp(d + start + 1, "FLAC", 4))
+            return MEDIA_FMT_FLAC;
         return MEDIA_EUNSUPPORTED; /* other Ogg codec */
     }
     if (len >= 4 && !memcmp(d, "fLaC", 4))
-        return MEDIA_EUNSUPPORTED;
+        return MEDIA_FMT_FLAC;
     /* AAC: ADTS sync (layer bits 00) or an MP4/M4A
        ftyp box - recognised, refused, stated */
     if (len >= 3 && d[0] == 0xFF && (d[1] & 0xF6) == 0xF0)
@@ -1114,6 +1117,9 @@ int media_probe(const unsigned char *data, int len,
     if (f == MEDIA_FMT_VORBIS)
         return media_decode_vorbis_ogg(data, len, 0, 0,
                                        8000, info);
+    if (f == MEDIA_FMT_FLAC)
+        return media_decode_flac(data, len, 0, 0,
+                                 8000, info);
     if (f < 0)
         return f;
     return MEDIA_EUNKNOWN;
@@ -1138,6 +1144,9 @@ int media_decode(const unsigned char *data, int len,
         return media_decode_vorbis_ogg(data, len, out,
                                        cap, out_rate,
                                        info);
+    if (f == MEDIA_FMT_FLAC)
+        return media_decode_flac(data, len, out, cap,
+                                 out_rate, info);
     if (f < 0)
         return f;
     return MEDIA_EUNKNOWN;

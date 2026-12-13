@@ -26,8 +26,14 @@
  *        floor 0/1, residue 0/1/2, coupling, IMDCT),
  *        up to 8 channels downmixed. VORBIS-S1;
  *        decoder in vorbisdec.c, same float TU group.
- *        AAC, FLAC and everything else: refused,
- *        never misdecoded.
+ *   FLAC native FLAC and Ogg-FLAC: full decode
+ *        (constant/verbatim/fixed/LPC subframes,
+ *        Rice residual incl. escape partitions,
+ *        wasted bits, channel decorrelation; frame
+ *        CRC-8/CRC-16 verified). FLAC-S1; decoder
+ *        in flacdec.c, same float TU group.
+ *        AAC and everything else: refused, never
+ *        misdecoded.
  *
  * This file is compiled WITHOUT -mgeneral-regs-only (the
  * QuickJS group's flags): ui.c itself is integer-only, so
@@ -41,6 +47,7 @@
 #define MEDIA_FMT_MP3 2
 #define MEDIA_FMT_OPUS 3
 #define MEDIA_FMT_VORBIS 4
+#define MEDIA_FMT_FLAC 5
 
 #define MEDIA_EUNKNOWN (-1)     /* not a recognised format */
 #define MEDIA_EUNSUPPORTED (-2) /* recognised, out of scope */
@@ -120,5 +127,12 @@ int media_decode_vorbis_packets(const unsigned char *src,
                                 short *out, int cap,
                                 int out_rate,
                                 struct media_info *info);
+
+/* FLAC-S1: native FLAC / Ogg-FLAC whole-file entry
+   (media_decode dispatch); out == NULL probes. */
+int media_decode_flac(const unsigned char *data,
+                      int len, short *out, int cap,
+                      int out_rate,
+                      struct media_info *info);
 
 #endif /* MEDIADEC_H */

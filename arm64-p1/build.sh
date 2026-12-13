@@ -308,9 +308,11 @@ if [ "$BUILD_UI" = "1" ]; then
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c opus_celt.c -o opus_celt.o
   # VORBIS-S1: Vorbis I decoder joins the same group
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c vorbisdec.c -o vorbisdec.o
+  # FLAC-S1: FLAC decoder joins the same group
+  $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c flacdec.c -o flacdec.o
   $CC $CFLAGS $EXTRA_CFLAGS -c js_tramp.S -o js_tramp.o
   LIBGCC=$(aarch64-linux-gnu-gcc -print-libgcc-file-name)
-  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o opusdec.o opus_silk.o opus_celt.o vorbisdec.o js_tramp.o $LIBGCC"
+  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o opusdec.o opus_silk.o opus_celt.o vorbisdec.o flacdec.o js_tramp.o $LIBGCC"
 fi
 $LD -T $LDSCRIPT $OBJS -o $OUTELF
 $OBJCOPY -O binary $OUTELF $OUTIMG
