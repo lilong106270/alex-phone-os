@@ -21863,9 +21863,10 @@ static void web_canvas_reset_page(void)
    s16 at the virtio-snd rate (8000 Hz), at most
    WEB_MEDIA_SAMPLES = 60 s retained per element -
    duration still reports the full source length, and
-   playback ends at the retained cap. WAV and MPEG-1
-   Layer III decode in mediadec.c; OGG/Opus/AAC/FLAC
-   and MPEG-2/2.5 are refused, never misdecoded. One
+   playback ends at the retained cap. WAV, MPEG-1
+   Layer III and Ogg-Opus (OPUS-S1) decode in
+   mediadec.c/opusdec.c; Vorbis/AAC/FLAC and
+   MPEG-2/2.5 are refused, never misdecoded. One
    element owns the TX engine at a time (mode 6);
    starting another pauses the first. Progress is
    TX-completed samples (snd_tx_played), never wall
@@ -21914,8 +21915,12 @@ struct web_media {
        (<= NET_HTTP_CAP, the audio fetch cap), the
        demuxed frame index and one VP8 decoder slot;
        frames decode on demand against the wall
-       clock (the audio track, if any, is NOT decoded
-       - silent playback, stated). At most two video
+       clock. OPUS-S1: an Opus audio track is decoded
+       whole into the element PCM buffer at load and
+       played through the TX engine from the same
+       start/seek instant (sync convention: common
+       start, wall-clock video position; Vorbis/other
+       audio stays silent, stated). At most two video
        elements hold slots; the media table cap of
        four is shared with audio. */
     int kind;
@@ -21933,6 +21938,10 @@ struct web_media {
                         because playback ran ahead */
     int pw, ph;      /* poster size, 0 = no poster */
     char poster_url[WEB_URL_MAX];
+    int vaudio;      /* OPUS-S1: opus track decoded
+                        into web_media_pcm[idx]
+                        (samples valid), TX plays it
+                        in step with the wall clock */
 };
 static struct web_media web_medias[WEB_MAXMEDIA];
 static int g_web_nmedia;
@@ -21953,6 +21962,8 @@ static int g_web_media_ev_head, g_web_media_ev_n;
 static u8 web_video_src[WEB_MAXVIDEO][NET_HTTP_CAP];
 static struct webm_frame
     web_video_frames[WEB_MAXVIDEO][WEBM_MAXFRAMES];
+static struct webm_frame /* OPUS-S1 audio index */
+    web_video_aframes[WEB_MAXVIDEO][WEBM_MAXAFRAMES];
 static struct vp8dec web_video_dec[WEB_MAXVIDEO];
 static u16 web_video_frame[WEB_MAXVIDEO]
                           [VP8DEC_MAXW * VP8DEC_MAXH];
@@ -39835,6 +39846,11 @@ static void web_media_stop_tx(int idx)
     if (M->kind == 1) {
         if (M->playing)
             M->vpos_ms = web_media_pos_ms(idx);
+        if (g_web_media_owner == idx) {
+            if (g_snd_tx_mode == 6)
+                snd_play_stop();
+            g_web_media_owner = -1;
+        }
         M->playing = 0;
         M->saw_tx = 0;
         return;
@@ -39890,14 +39906,20 @@ void dom_tag_name(int n, char *buf, int cap);
 /* ---------- VIDEO-S1: <video> engine ----------
    Whole-source fetch (256 KiB cap, the audio rule),
    WebM demux (webmdec.h), VP8 decode on demand
-   (vp8dec.h) against the wall clock. Silent: an
-   Opus/Vorbis audio track is reported in the load
-   marker and skipped, never decoded (stated).
+   (vp8dec.h) against the wall clock. OPUS-S1: an
+   Opus audio track decodes whole at load into the
+   element PCM buffer and plays via the TX engine
+   (mode 6) started at the same instant as the
+   wall-clock position; pause/seek/loop restart
+   both, a background tab / other app freezes both
+   (unlike <audio>, which keeps playing), alarm
+   preemption silences the track but the picture
+   keeps playing, no sound device = silent video
+   (play() still resolves). Vorbis/other audio is
+   reported in the load marker and skipped (stated).
    MP4/H.264 and VP9 are refused by the demuxer.
    Seek re-decodes from the nearest keyframe at or
-   before the target. A background tab / other app
-   freezes the position (unlike audio, which keeps
-   playing - there is nothing to hear). */
+   before the target. */
 static void web_video_perf_marker(int idx)
 {
     struct web_media *M = &web_medias[idx];
@@ -39986,6 +40008,35 @@ static int web_video_decode_to(int idx, int target_ms)
     }
     return 0;
 }
+static void web_media_scale(int idx);
+static void web_video_audio_start(int idx, int from_ms);
+/* OPUS-S1: (re)start the decoded opus track on the
+   TX engine at from_ms. Silent no-op when there is
+   no track, no device, or an alarm/beep owns TX. */
+static void web_video_audio_start(int idx, int from_ms)
+{
+    struct web_media *M = &web_medias[idx];
+    int from;
+    if (!M->vaudio || M->samples <= 0 || !g_snd_ok)
+        return;
+    if (g_snd_tx_mode == 3 || g_snd_tx_mode == 4)
+        return; /* alarm / beep outrank media */
+    if (g_web_media_owner == idx &&
+        g_snd_tx_mode == 6)
+        snd_play_stop();
+    else if (g_snd_tx_mode && g_web_media_owner != idx)
+        snd_play_stop(); /* tone / clip / melody yields */
+    from = from_ms * 8;
+    if (from < 0 || from >= M->samples)
+        return;
+    web_media_scale(idx);
+    if (snd_tx_begin((const u8 *)(web_media_play + from),
+                     (M->samples - from) * 2, 6) != 0)
+        return;
+    g_web_media_owner = idx;
+    M->tx_base = from;
+    M->saw_tx = 1;
+}
 static int web_video_start(int idx, int from_ms)
 {
     struct web_media *M = &web_medias[idx];
@@ -40013,6 +40064,7 @@ static int web_video_start(int idx, int from_ms)
     M->playing = 1;
     M->ended = 0;
     M->last_tu_ms = from_ms;
+    web_video_audio_start(idx, from_ms);
     g_web_media_dirty = 1;
     web_media_queue(idx, WEB_MEDIA_EV_PLAY);
     web_media_marker("play", idx);
@@ -40038,10 +40090,18 @@ static void web_video_seek_ms(int idx, int ms)
     M->vpos_ms = ms;
     M->vstart = rd_cntpct();
     M->ended = ms >= M->dur_ms && M->dur_ms > 0;
-    if (M->ended)
+    if (M->ended) {
         M->playing = 0;
-    else if (was)
+        if (g_web_media_owner == idx) {
+            if (g_snd_tx_mode == 6)
+                snd_play_stop();
+            g_web_media_owner = -1;
+            M->saw_tx = 0;
+        }
+    } else if (was) {
         M->playing = 1;
+        web_video_audio_start(idx, ms);
+    }
     M->last_tu_ms = ms;
     g_web_media_dirty = 1;
     web_media_marker("seek", idx);
@@ -40177,9 +40237,12 @@ static void web_video_fetch_one(int idx)
     for (i = 0; i < g_http_len; i++)
         web_video_src[M->vslot][i] =
             (u8)g_http_body[i];
-    rc = webm_parse(web_video_src[M->vslot], g_http_len,
-                    web_video_frames[M->vslot],
-                    WEBM_MAXFRAMES, &info);
+    rc = webm_parse_av(web_video_src[M->vslot],
+                       g_http_len,
+                       web_video_frames[M->vslot],
+                       WEBM_MAXFRAMES,
+                       web_video_aframes[M->vslot],
+                       WEBM_MAXAFRAMES, &info);
     if (rc == -4)
         rc = 0; /* frame table cap: play the head,
                    duration is the capped span */
@@ -40221,6 +40284,28 @@ static void web_video_fetch_one(int idx)
         g_web_media_dirty = 1;
         return;
     }
+    /* OPUS-S1: decode the opus track whole into the
+       element PCM buffer (60 s retained cap, the
+       <audio> rule); failure leaves silent video */
+    M->vaudio = 0;
+    M->samples = 0;
+    if (info.audio_codec == 2 && info.naudio > 0) {
+        struct media_info ainfo;
+        int n = media_decode_opus_packets(
+            web_video_src[M->vslot],
+            (const struct media_pkt *)
+                web_video_aframes[M->vslot],
+            info.naudio,
+            info.audio_channels > 0
+                ? info.audio_channels : 1,
+            info.audio_preskip, info.audio_gain_q8,
+            web_media_pcm[idx], WEB_MEDIA_SAMPLES,
+            8000, &ainfo);
+        if (n > 0) {
+            M->vaudio = 1;
+            M->samples = n;
+        }
+    }
     M->state = 2;
     M->fmt = 8; /* VP8 */
     u_puts("UI MEDIA load i=");
@@ -40241,6 +40326,10 @@ static void web_video_fetch_one(int idx)
     u_puts(info.audio_codec == 1 ? "vorbis"
            : info.audio_codec == 2 ? "opus"
            : info.has_audio ? "other" : "none");
+    if (M->vaudio) {
+        u_puts(" asamples=");
+        u_dec((u64)M->samples);
+    }
     u_puts(" result=ok\n");
     web_video_perf_marker(idx);
     g_web_media_dirty = 1;
@@ -40425,7 +40514,8 @@ static void web_media_fetch_one(int idx)
     u_puts(" status=200 bytes=");
     u_dec((u64)M->bytes);
     u_puts(info.fmt == MEDIA_FMT_MP3 ? " fmt=mp3"
-                                     : " fmt=wav");
+           : info.fmt == MEDIA_FMT_OPUS ? " fmt=opus"
+                                        : " fmt=wav");
     u_puts(" rate=");
     u_dec((u64)info.rate);
     u_puts(" ch=");
@@ -40498,6 +40588,7 @@ static int web_media_register(int node, const char *src_raw,
         M->vpos_ms = 0;
         M->vstart = 0;
         M->vdec_frames = M->vdec_ms = M->vdrop = 0;
+        M->vaudio = 0;
         M->pw = M->ph = 0;
         M->poster_url[0] = 0;
         if (kind == 1) {
@@ -40867,9 +40958,29 @@ static void web_media_poll(void)
             if (!browser || M->owner != g_live_id) {
                 M->vpos_ms = web_media_pos_ms(i);
                 M->vstart = rd_cntpct();
+                if (g_web_media_owner == i) {
+                    if (g_snd_tx_mode == 6)
+                        snd_play_stop();
+                    g_web_media_owner = -1;
+                    M->saw_tx = 0;
+                }
                 continue;
             }
             pos = web_media_pos_ms(i);
+            if (M->vaudio && M->saw_tx &&
+                !(g_snd_tx_mode == 6 &&
+                  g_web_media_owner == i)) {
+                /* track drained (shorter than video)
+                   or alarm-preempted: picture keeps
+                   playing; restart below if TX freed */
+                M->saw_tx = 0;
+                if (g_web_media_owner == i)
+                    g_web_media_owner = -1;
+                web_media_marker("preempt", i);
+            }
+            if (M->vaudio && !M->saw_tx &&
+                pos < M->dur_ms)
+                web_video_audio_start(i, pos);
             if (web_video_decode_to(i, pos) < 0) {
                 M->playing = 0;
                 M->state = 3;
@@ -40894,6 +41005,12 @@ static void web_media_poll(void)
                     M->playing = 0;
                     M->vpos_ms = M->dur_ms;
                     M->ended = 1;
+                    if (g_web_media_owner == i) {
+                        if (g_snd_tx_mode == 6)
+                            snd_play_stop();
+                        g_web_media_owner = -1;
+                        M->saw_tx = 0;
+                    }
                     web_media_queue(
                         i, WEB_MEDIA_EV_ENDED);
                     web_media_marker("ended", i);

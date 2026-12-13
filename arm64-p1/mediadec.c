@@ -1073,7 +1073,8 @@ static int media_sniff(const unsigned char *d, int len)
             return MEDIA_FMT_MP3;
     }
     if (len >= 4 && !memcmp(d, "OggS", 4))
-        return MEDIA_EUNSUPPORTED;
+        return MEDIA_FMT_OPUS; /* ogg_walk refuses
+                                  non-Opus codecs */
     if (len >= 4 && !memcmp(d, "fLaC", 4))
         return MEDIA_EUNSUPPORTED;
     return 0;
@@ -1089,6 +1090,9 @@ int media_probe(const unsigned char *data, int len,
     }
     if (f == MEDIA_FMT_MP3)
         return mp3_probe(data, len, info, 0);
+    if (f == MEDIA_FMT_OPUS)
+        return media_decode_opus_ogg(data, len, 0, 0,
+                                     8000, info);
     if (f < 0)
         return f;
     return MEDIA_EUNKNOWN;
@@ -1106,6 +1110,9 @@ int media_decode(const unsigned char *data, int len,
         return wav_decode(data, len, out, cap, out_rate, info);
     if (f == MEDIA_FMT_MP3)
         return mp3_decode(data, len, out, cap, out_rate, info);
+    if (f == MEDIA_FMT_OPUS)
+        return media_decode_opus_ogg(data, len, out, cap,
+                                     out_rate, info);
     if (f < 0)
         return f;
     return MEDIA_EUNKNOWN;

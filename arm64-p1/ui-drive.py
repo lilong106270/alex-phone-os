@@ -26613,11 +26613,12 @@ def main_css10():
 
 
 def main_video():
-    """VIDEO-S1: the <video> element.
+    """VIDEO-S1 + OPUS-S1: the <video> element.
 
-    One boot (net, no audio device needed - silent
-    playback), /video.html: demo.webm 320x240 VP8
-    15fps 4.0s + Opus track (skipped, stated) with
+    One boot (net + virtio-snd wav capture),
+    /video.html: demo.webm 320x240 VP8
+    15fps 4.0s + Opus track (440 Hz, decoded and
+    played since OPUS-S1) with
     poster.png, and an H.264 MP4 (refused). Legs:
     load markers (fmt=webm w/h/frames/audio=opus,
     poster, mp4 result=fail), JS init
@@ -26627,16 +26628,21 @@ def main_video():
     pixels after seek (red|blue halves, green strip,
     white moving box), poster pixels after seek to
     0, native controls tap play + picture tap pause,
-    UI VIDEO perf marker.
+    UI VIDEO perf marker. OPUS-S1: load marker
+    carries asamples=, and the QEMU wav capture
+    must hold the 440 Hz track tone (pipeline
+    proof, not a real-speaker claim).
     Evidence: logs/parallel-video-serial.log,
-    results/parallel-video-{frame,poster}.png.
+    results/parallel-video-{frame,poster}.png,
+    results/parallel-video-capture.wav.
     """
     import re as _re
     tag = "parallel-video"
     log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
     proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
     sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
-    for pth in (proxylog, sitelog):
+    wav = os.path.join(RESULTS, f"{tag}-capture.wav")
+    for pth in (proxylog, sitelog, wav):
         if os.path.exists(pth):
             os.unlink(pth)
     os.makedirs(RESULTS, exist_ok=True)
@@ -26703,7 +26709,9 @@ def main_video():
                         raise RuntimeError(
                             f"port {port} never came up")
                     time.sleep(0.3)
-        qemu, qmp = start_qemu(log, net=True)
+        qemu, qmp = start_qemu(
+            log, net=True,
+            audio=f"wav,id=aud0,path={wav}")
         if not wait_serial("UI READY state=home", 60, log):
             raise RuntimeError("never READY")
         open_home_app(qmp, log, "browser")
@@ -26720,12 +26728,13 @@ def main_video():
         if m.get("title") != "Video Page":
             raise RuntimeError(f"title {m.get('title')!r}")
         for want in ("fmt=webm w=320 h=240 frames=60",
-                     "audio=opus result=ok",
+                     "audio=opus asamples=",
                      "UI VIDEO poster",
                      "bad.mp4", "result=fail"):
             if not wait_count(want, 1, 60):
                 raise RuntimeError(f"missing load {want}")
-        steps.append("webm demuxed, poster decoded, "
+        steps.append("webm demuxed, opus track "
+                     "decoded, poster decoded, "
                      "mp4 refused")
         # geometry of the video box (i=0)
         ms = _re.findall(r"UI DOM media i=(\d+) node=\d+ "
@@ -26842,11 +26851,266 @@ def main_video():
                 p.terminate()
             except Exception:
                 pass
+    if rc == 0:
+        # OPUS-S1 capture proof: the 440 Hz opus
+        # track reached the snd backend.
+        try:
+            import math as _math
+            import struct as _struct
+            import wave as _wave
+            w = _wave.open(wav, "rb")
+            nch, rate = w.getnchannels(), w.getframerate()
+            raw = w.readframes(w.getnframes())
+            w.close()
+            vals = _struct.unpack(f"<{len(raw) // 2}h", raw)
+            mono = vals[::nch] if nch > 1 else vals
+            win = max(1, rate // 2)
+            k = 2 * _math.cos(2 * _math.pi * 440 / rate)
+            best = 0.0
+            for i in range(0, max(1, len(mono) - win),
+                           win // 2):
+                s1 = s2 = 0.0
+                for v in mono[i:i + win]:
+                    s0 = v + k * s1 - s2
+                    s2, s1 = s1, s0
+                amp = _math.sqrt(
+                    max(0.0, s1 * s1 + s2 * s2 -
+                        k * s1 * s2)) * 2 / win
+                best = max(best, amp)
+            steps.append(f"capture {len(mono) / rate:.1f}s "
+                         f"amp440={best:.0f}")
+            if best < 300:
+                raise RuntimeError(
+                    "opus track tone not in capture")
+        except Exception as e:
+            steps.append(f"FAIL capture {e}")
+            rc = 1
     print("UI DRIVE VIDEO " + ("PASS" if rc == 0 else "FAIL"))
     for s in steps:
         print(" -", s)
     return rc
 
+
+
+
+def main_opus():
+    """OPUS-S1: <audio> Ogg-Opus (CELT/SILK/hybrid).
+
+    One boot (net + virtio-snd wav capture),
+    /opus.html with four elements: celt.opus
+    (880 Hz CELT-only 3.0 s), silk.opus (440 Hz
+    SILK WB), hyb.opus (660 Hz hybrid), vorbis.ogg
+    (real Vorbis, refused). Legs: load markers
+    fmt=opus x3 + vorbis result=fail, JS init
+    durations/readyState, loadedmetadata+error,
+    CELT transport play/pause-freeze/seek/ended
+    with timeupdate, SILK and hybrid play+advance,
+    capture Goertzel 880/440/660 (pipeline proof,
+    not a real-speaker claim).
+    Evidence: logs/parallel-opus-serial.log,
+    results/parallel-opus-page.png,
+    results/parallel-opus-capture.wav.
+    """
+    import re as _re
+    tag = "parallel-opus"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    wav = os.path.join(RESULTS, f"{tag}-capture.wav")
+    for pth in (proxylog, sitelog, wav):
+        if os.path.exists(pth):
+            os.unlink(pth)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_all():
+        try:
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_count(needle, count, timeout=90):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if log_all().count(needle) >= count:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def jsval(pat):
+        ms = _re.findall(r"UI JS log OPUS " + pat, log_all())
+        if not ms:
+            raise RuntimeError(f"no OPUS log for {pat}")
+        return ms[-1]
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port), timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        qemu, qmp = start_qemu(
+            log, net=True,
+            audio=f"wav,id=aud0,path={wav}")
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "127.0.0.1:8130/opus.html")
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != "Opus Page":
+            raise RuntimeError(f"title {m.get('title')!r}")
+        for want in ("celt.opus", "silk.opus", "hyb.opus",
+                     "vorbis.ogg", "result=fail"):
+            if not wait_count(want, 1, 60):
+                raise RuntimeError(f"missing load {want}")
+        if not wait_count("fmt=opus", 3, 60):
+            raise RuntimeError("fmt=opus x3 missing")
+        steps.append("celt+silk+hyb decoded, "
+                     "vorbis refused")
+        if not wait_count("UI JS log OPUS DONE", 1, 180):
+            raise RuntimeError("OPUS DONE missing")
+        init = jsval(r"init celtDur=([\d.]+) "
+                     r"silkDur=([\d.]+) hybDur=([\d.]+) "
+                     r"ready=(\d+)/(\d+)/(\d+) "
+                     r"paused=(\w+) badReady=(\d+)")
+        for k in range(3):
+            if abs(float(init[k]) - 3.0) > 0.15:
+                raise RuntimeError(f"dur[{k}] {init[k]}")
+        if init[3:6] != ("4", "4", "4"):
+            raise RuntimeError(f"readyState {init[3:6]}")
+        if init[6] != "true" or init[7] != "0":
+            raise RuntimeError(f"paused/bad {init[6:]}")
+        steps.append(f"init dur {init[0]}/{init[1]}/"
+                     f"{init[2]} ready 4/4/4")
+        for want in ("OPUS lm celt dur=3",
+                     "OPUS lm silk dur=3",
+                     "OPUS lm hyb dur=3",
+                     "OPUS bad error ready=0",
+                     "OPUS ev play paused=false",
+                     "OPUS celt playing paused=false",
+                     "OPUS silk playing paused=false",
+                     "OPUS hyb playing paused=false"):
+            if f"UI JS log {want}" not in log_all():
+                raise RuntimeError(f"missing {want}")
+        ct1 = float(jsval(r"celt ct1=([\d.]+)"))
+        if not (0.6 < ct1 < 2.2):
+            raise RuntimeError(f"celt ct1 {ct1}")
+        fr = jsval(r"celt frozen ct=([\d.]+) d=([\d.]+)")
+        if abs(float(fr[1])) > 0.06:
+            raise RuntimeError(f"pause not frozen {fr[1]}")
+        seek = float(jsval(r"celt seek ct=([\d.]+)"))
+        if abs(seek - 2.6) > 0.06:
+            raise RuntimeError(f"seek ct {seek}")
+        end = jsval(r"ev ended ct=([\d.]+) paused=(\w+) "
+                    r"ended=(\w+) tu=(\d+)")
+        if end[1] != "true" or end[2] != "true":
+            raise RuntimeError(f"ended state {end}")
+        if int(end[3]) < 1:
+            raise RuntimeError("no timeupdate events")
+        sct = float(jsval(r"silk ct=([\d.]+)"))
+        hct = float(jsval(r"hyb ct=([\d.]+)"))
+        if not (0.4 < sct < 2.0):
+            raise RuntimeError(f"silk ct {sct}")
+        if not (0.4 < hct < 2.0):
+            raise RuntimeError(f"hyb ct {hct}")
+        steps.append(f"transport ct1={ct1} "
+                     f"frozen d={fr[1]} seek={seek} "
+                     f"ended tu={end[3]} silkct={sct} "
+                     f"hybct={hct}")
+        time.sleep(0.5)
+        ppm = f"/tmp/{tag}-page.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(
+            RESULTS, f"{tag}-page.png"))
+        steps.append("page shot ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    if rc == 0:
+        try:
+            import math as _math
+            import struct as _struct
+            import wave as _wave
+            w = _wave.open(wav, "rb")
+            nch, rate = w.getnchannels(), w.getframerate()
+            raw = w.readframes(w.getnframes())
+            w.close()
+            vals = _struct.unpack(f"<{len(raw) // 2}h", raw)
+            mono = vals[::nch] if nch > 1 else vals
+            win = max(1, rate // 2)
+
+            def tone_amp(freq):
+                k = 2 * _math.cos(
+                    2 * _math.pi * freq / rate)
+                best = 0.0
+                for i in range(0, max(1, len(mono) - win),
+                               win // 2):
+                    s1 = s2 = 0.0
+                    for v in mono[i:i + win]:
+                        s0 = v + k * s1 - s2
+                        s2, s1 = s1, s0
+                    amp = _math.sqrt(
+                        max(0.0, s1 * s1 + s2 * s2 -
+                            k * s1 * s2)) * 2 / win
+                    best = max(best, amp)
+                return best
+
+            a880 = tone_amp(880)
+            a440 = tone_amp(440)
+            a660 = tone_amp(660)
+            steps.append(
+                f"capture {len(mono) / rate:.1f}s "
+                f"amp880={a880:.0f} amp440={a440:.0f} "
+                f"amp660={a660:.0f}")
+            if a880 < 1000:
+                raise RuntimeError("celt 880 not captured")
+            if a440 < 500:
+                raise RuntimeError("silk 440 not captured")
+            if a660 < 500:
+                raise RuntimeError("hyb 660 not captured")
+        except Exception as e:
+            steps.append(f"FAIL capture {e}")
+            rc = 1
+    print("UI DRIVE OPUS " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
 
 
 def main_media():
@@ -33727,6 +33991,8 @@ if __name__ == "__main__":
         sys.exit(main_css10())
     if len(sys.argv) > 1 and sys.argv[1] == "media":
         sys.exit(main_media())
+    if len(sys.argv) > 1 and sys.argv[1] == "opus":
+        sys.exit(main_opus())
     if len(sys.argv) > 1 and sys.argv[1] == "video":
         sys.exit(main_video())
     if len(sys.argv) > 1 and sys.argv[1] == "storage":

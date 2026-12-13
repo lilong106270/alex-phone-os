@@ -17,7 +17,12 @@
  *        ignored (not verified). MPEG-2/2.5 (LSF) frames
  *        are refused with MEDIA_EUNSUPPORTED - stated, not
  *        silently misdecoded.
- *   OGG/Opus/AAC/FLAC and everything else: refused.
+ *   Opus Ogg-Opus (.opus): RFC 6716 SILK + CELT +
+ *        hybrid, all configs/frame durations, mono and
+ *        stereo (downmixed). Vorbis in Ogg, AAC, FLAC
+ *        and everything else: refused, never misdecoded.
+ *        OPUS-S1; decoder in opusdec.c + opus_silk.c +
+ *        opus_celt.c, same float TU group.
  *
  * This file is compiled WITHOUT -mgeneral-regs-only (the
  * QuickJS group's flags): ui.c itself is integer-only, so
@@ -29,6 +34,7 @@
 
 #define MEDIA_FMT_WAV 1
 #define MEDIA_FMT_MP3 2
+#define MEDIA_FMT_OPUS 3
 
 #define MEDIA_EUNKNOWN (-1)     /* not a recognised format */
 #define MEDIA_EUNSUPPORTED (-2) /* recognised, out of scope */
@@ -56,5 +62,35 @@ int media_probe(const unsigned char *data, int len,
 int media_decode(const unsigned char *data, int len,
                  short *out, int cap, int out_rate,
                  struct media_info *info);
+
+/* OPUS-S1: decode a bare Opus packet sequence (the
+   WebM audio track form). pkts index into src; the
+   layout matches webmdec.h's struct webm_frame so
+   ui.c can pass its audio frame table directly.
+   channels/preskip/gain_q8 come from the OpusHead in
+   CodecPrivate (gain in Q7.8 dB, 0 = unity); packets
+   are placed by time_ms (gaps padded with silence,
+   overlaps trimmed), preskip samples at 48 kHz are
+   discarded from the head. Same output contract as
+   media_decode. */
+struct media_pkt {
+    unsigned int off, len;
+    int time_ms;
+    int key;
+};
+int media_decode_opus_packets(const unsigned char *src,
+                              const struct media_pkt *pkts,
+                              int npkts, int channels,
+                              int preskip, int gain_q8,
+                              short *out, int cap,
+                              int out_rate,
+                              struct media_info *info);
+
+/* Ogg-Opus whole-file entry (media_decode dispatch);
+   out == NULL probes only. */
+int media_decode_opus_ogg(const unsigned char *data,
+                          int len, short *out, int cap,
+                          int out_rate,
+                          struct media_info *info);
 
 #endif /* MEDIADEC_H */

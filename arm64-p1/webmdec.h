@@ -13,9 +13,12 @@
  * Block lacing: none, Xiph, fixed-size and EBML lace
  * are all split. The video track must be V_VP8 -
  * V_VP9 / V_MPEG4/ISO/AVC and anything else is refused
- * (-2), never misdecoded. An audio track (A_VORBIS /
- * A_OPUS / other) is reported in the info but its
- * blocks are skipped: VIDEO-S1 plays silent (stated).
+ * (-2), never misdecoded. OPUS-S1: an A_OPUS audio
+ * track's packets are indexed into a second table
+ * (webm_parse_av) with the OpusHead from CodecPrivate
+ * parsed into the info, so <video> plays with sound;
+ * A_VORBIS / other audio is reported but not indexed
+ * (silent, stated).
  * Cues/SeekHead/Tags/Chapters/Attachments are skipped.
  * Unknown-size Segment/Cluster (the streaming muxer
  * form) is handled by scanning to the parent's end.
@@ -36,6 +39,7 @@ typedef unsigned long long webm_u64;
 #endif
 
 #define WEBM_MAXFRAMES 600
+#define WEBM_MAXAFRAMES 1500
 
 struct webm_frame {
     webm_u32 off;  /* byte offset into the source */
@@ -51,6 +55,13 @@ struct webm_info {
     int has_audio;   /* an audio track exists */
     int audio_codec; /* 0 none, 1 vorbis, 2 opus, 3 other */
     int video_codec; /* 8 = V_VP8 (only accepted value) */
+    /* OPUS-S1 audio index (webm_parse_av only) */
+    int naudio;        /* opus packets stored */
+    int audio_trunc;   /* packet table filled */
+    int audio_channels;/* OpusHead channels, 0 unknown */
+    int audio_preskip; /* OpusHead pre-skip, 48k samples */
+    int audio_gain_q8; /* OpusHead gain, Q7.8 dB */
+    int audio_rate;    /* SamplingFrequency, 0 unknown */
 };
 
 /* ---- EBML primitives ---- */
@@ -216,8 +227,11 @@ struct webm_ctx {
     int len;
     struct webm_frame *frames;
     int maxframes;
+    struct webm_frame *aframes; /* OPUS-S1 audio index */
+    int maxaframes;
     struct webm_info *info;
     int vtrack;      /* VP8 track number, -1 none yet */
+    int atrack;      /* A_OPUS track number, -1 none */
     int saw_vtrack;  /* any video track seen */
     webm_u64 scale;  /* TimestampScale, ns per tick */
     int dur_ticks_milli; /* Duration*1000 in ticks, -1 */
@@ -257,8 +271,8 @@ static void webm_block(struct webm_ctx *c, int off,
     key = (p[n + 2] & 0x80) != 0;
     lace = (p[n + 2] >> 1) & 3;
     hdr = n + 3;
-    if (track != c->vtrack)
-        return; /* audio / other track: skipped */
+    if (track != c->vtrack && track != c->atrack)
+        return; /* other track: skipped */
     nlace = 1;
     if (lace != 0) {
         if (hdr >= len)
@@ -326,17 +340,32 @@ static void webm_block(struct webm_ctx *c, int off,
                   (int)((long long)timecode *
                         (long long)c->scale / 1000000);
         for (i = 0; i < nlace; i++) {
-            if (c->info->nframes >= c->maxframes) {
-                c->overflow = 1;
-                return;
-            }
-            if (sizes[i] > 0) {
-                struct webm_frame *F =
-                    &c->frames[c->info->nframes++];
-                F->off = (webm_u32)foff;
-                F->len = (webm_u32)sizes[i];
-                F->time_ms = tms;
-                F->key = key && i == 0;
+            if (track == c->atrack) {
+                if (c->aframes &&
+                    c->info->naudio < c->maxaframes &&
+                    sizes[i] > 0) {
+                    struct webm_frame *F =
+                        &c->aframes[c->info->naudio++];
+                    F->off = (webm_u32)foff;
+                    F->len = (webm_u32)sizes[i];
+                    F->time_ms = tms;
+                    F->key = key && i == 0;
+                } else if (sizes[i] > 0) {
+                    c->info->audio_trunc = 1;
+                }
+            } else {
+                if (c->info->nframes >= c->maxframes) {
+                    c->overflow = 1;
+                    return;
+                }
+                if (sizes[i] > 0) {
+                    struct webm_frame *F =
+                        &c->frames[c->info->nframes++];
+                    F->off = (webm_u32)foff;
+                    F->len = (webm_u32)sizes[i];
+                    F->time_ms = tms;
+                    F->key = key && i == 0;
+                }
             }
             foff += sizes[i];
         }
@@ -373,6 +402,8 @@ static void webm_walk_track(struct webm_ctx *c, int off,
     int number = -1, type = -1, w = 0, h = 0;
     const webm_u8 *codec = 0;
     int codec_len = 0;
+    const webm_u8 *priv = 0;
+    int priv_len = 0, ach = 0, arate = 0;
     while (pos < end) {
         webm_u32 id;
         int body, unk, hdr =
@@ -389,6 +420,27 @@ static void webm_walk_track(struct webm_ctx *c, int off,
         else if (id == 0x86) { /* CodecID */
             codec = p;
             codec_len = body;
+        } else if (id == 0x63A2) { /* CodecPrivate */
+            priv = p;
+            priv_len = body;
+        } else if (id == 0xE1) { /* Audio */
+            int ap = pos + hdr, aend = ap + body;
+            while (ap < aend) {
+                webm_u32 aid;
+                int ab, au, ah = webm_elem(
+                    c->data + ap, aend - ap,
+                    &aid, &ab, &au);
+                if (ah < 0)
+                    break;
+                if (aid == 0xB5) /* SamplingFrequency */
+                    arate = webm_float_milli(
+                                c->data + ap + ah, ab) /
+                            1000;
+                else if (aid == 0x9F) /* Channels */
+                    ach = (int)webm_uint(
+                        c->data + ap + ah, ab);
+                ap += ah + ab;
+            }
         } else if (id == 0xE0) { /* Video */
             int vp = pos + hdr, vend = vp + body;
             while (vp < vend) {
@@ -425,9 +477,24 @@ static void webm_walk_track(struct webm_ctx *c, int off,
             webm_streq(codec, codec_len, "A_VORBIS"))
             c->info->audio_codec = 1;
         else if (codec &&
-                 webm_streq(codec, codec_len, "A_OPUS"))
+                 webm_streq(codec, codec_len, "A_OPUS")) {
             c->info->audio_codec = 2;
-        else
+            if (c->atrack < 0) {
+                c->atrack = number;
+                c->info->audio_channels = ach;
+                c->info->audio_rate = arate;
+                /* CodecPrivate is the OpusHead */
+                if (priv && priv_len >= 19 &&
+                    webm_streq(priv, 8, "OpusHead")) {
+                    c->info->audio_channels = priv[9];
+                    c->info->audio_preskip =
+                        priv[10] | (priv[11] << 8);
+                    c->info->audio_gain_q8 =
+                        (short)(priv[16] |
+                                (priv[17] << 8));
+                }
+            }
+        } else
             c->info->audio_codec = 3;
     }
 }
@@ -469,10 +536,12 @@ static void webm_walk_cluster(struct webm_ctx *c,
     }
 }
 
-static int webm_parse(const webm_u8 *data, int len,
-                      struct webm_frame *frames,
-                      int maxframes,
-                      struct webm_info *info)
+static int webm_parse_av(const webm_u8 *data, int len,
+                         struct webm_frame *frames,
+                         int maxframes,
+                         struct webm_frame *aframes,
+                         int maxaframes,
+                         struct webm_info *info)
 {
     struct webm_ctx c;
     webm_u32 id;
@@ -512,8 +581,11 @@ static int webm_parse(const webm_u8 *data, int len,
     c.len = len;
     c.frames = frames;
     c.maxframes = maxframes;
+    c.aframes = aframes;
+    c.maxaframes = maxaframes;
     c.info = info;
     c.vtrack = -1;
+    c.atrack = -1;
     c.saw_vtrack = 0;
     c.scale = 1000000; /* default 1ms ticks */
     c.dur_ticks_milli = -1;
@@ -602,6 +674,16 @@ static int webm_parse(const webm_u8 *data, int len,
     if (c.overflow)
         return -4;
     return 0;
+}
+
+/* VIDEO-S1 form: video index only. */
+static int webm_parse(const webm_u8 *data, int len,
+                      struct webm_frame *frames,
+                      int maxframes,
+                      struct webm_info *info)
+{
+    return webm_parse_av(data, len, frames, maxframes,
+                         0, 0, info);
 }
 
 #endif /* WEBMDEC_H */
