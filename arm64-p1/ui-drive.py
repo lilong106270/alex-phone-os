@@ -26899,9 +26899,10 @@ def main_opus():
     One boot (net + virtio-snd wav capture),
     /opus.html with four elements: celt.opus
     (880 Hz CELT-only 3.0 s), silk.opus (440 Hz
-    SILK WB), hyb.opus (660 Hz hybrid), vorbis.ogg
-    (real Vorbis, refused). Legs: load markers
-    fmt=opus x3 + vorbis result=fail, JS init
+    SILK WB), hyb.opus (660 Hz hybrid), bad.flac
+    (real FLAC, refused; VORBIS-S1 moved the
+    refusal leg off Vorbis). Legs: load markers
+    fmt=opus x3 + flac result=fail, JS init
     durations/readyState, loadedmetadata+error,
     CELT transport play/pause-freeze/seek/ended
     with timeupdate, SILK and hybrid play+advance,
@@ -26988,7 +26989,7 @@ def main_opus():
         if m.get("title") != "Opus Page":
             raise RuntimeError(f"title {m.get('title')!r}")
         for want in ("celt.opus", "silk.opus", "hyb.opus",
-                     "vorbis.ogg", "result=fail"):
+                     "bad.flac", "result=fail"):
             if not wait_count(want, 1, 60):
                 raise RuntimeError(f"missing load {want}")
         if not wait_count("fmt=opus", 3, 60):
@@ -27108,6 +27109,283 @@ def main_opus():
             steps.append(f"FAIL capture {e}")
             rc = 1
     print("UI DRIVE OPUS " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+
+def main_vorbis():
+    """VORBIS-S1: <audio> Ogg-Vorbis + WebM Vorbis
+    audio track.
+
+    One boot (net + virtio-snd wav capture), two
+    pages. /vorbis.html: v1.ogg (880 Hz 44.1 kHz
+    stereo 3.0 s), v2.ogg (440 Hz 22.05 kHz mono),
+    v3.ogg (660 Hz 48 kHz stereo), bad.flac (real
+    FLAC, refused). /vorbis-video.html: vvid.webm
+    (VP8 320x240 + Vorbis 550 Hz track 3.0 s),
+    bad.aac (real AAC ADTS, refused). Legs: load
+    markers fmt=vorbis x3 + flac result=fail, JS
+    durations/readyState, loadedmetadata+error,
+    transport play/pause-freeze/seek/ended with
+    timeupdate, v2/v3 play+advance, video
+    audio=vorbis asamples>0 + transport, capture
+    Goertzel 880/440/660/550 (pipeline proof, not
+    a real-speaker claim).
+    Evidence: logs/parallel-vorbis-serial.log,
+    results/parallel-vorbis-page.png,
+    results/parallel-vorbis-capture.wav.
+    """
+    import re as _re
+    tag = "parallel-vorbis"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    wav = os.path.join(RESULTS, f"{tag}-capture.wav")
+    for pth in (proxylog, sitelog, wav):
+        if os.path.exists(pth):
+            os.unlink(pth)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_all():
+        try:
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_count(needle, count, timeout=90):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if log_all().count(needle) >= count:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def jsval(pfx, pat):
+        ms = _re.findall(r"UI JS log " + pfx + " " + pat,
+                         log_all())
+        if not ms:
+            raise RuntimeError(f"no {pfx} log for {pat}")
+        return ms[-1]
+
+    def nav(qmp, url, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"title {m.get('title')!r}")
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port), timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        qemu, qmp = start_qemu(
+            log, net=True,
+            audio=f"wav,id=aud0,path={wav}")
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        nav(qmp, "127.0.0.1:8130/vorbis.html",
+            "Vorbis Page")
+        for want in ("v1.ogg", "v2.ogg", "v3.ogg",
+                     "bad.flac", "result=fail"):
+            if not wait_count(want, 1, 60):
+                raise RuntimeError(f"missing load {want}")
+        if not wait_count("fmt=vorbis", 3, 60):
+            raise RuntimeError("fmt=vorbis x3 missing")
+        steps.append("v1+v2+v3 decoded, flac refused")
+        if not wait_count("UI JS log VORBIS DONE", 1, 180):
+            raise RuntimeError("VORBIS DONE missing")
+        init = jsval("VORBIS",
+                     r"init vaDur=([\d.]+) "
+                     r"vbDur=([\d.]+) vcDur=([\d.]+) "
+                     r"ready=(\d+)/(\d+)/(\d+) "
+                     r"paused=(\w+) badReady=(\d+)")
+        for k in range(3):
+            if abs(float(init[k]) - 3.0) > 0.15:
+                raise RuntimeError(f"dur[{k}] {init[k]}")
+        if init[3:6] != ("4", "4", "4"):
+            raise RuntimeError(f"readyState {init[3:6]}")
+        if init[6] != "true" or init[7] != "0":
+            raise RuntimeError(f"paused/bad {init[6:]}")
+        steps.append(f"init dur {init[0]}/{init[1]}/"
+                     f"{init[2]} ready 4/4/4")
+        for want in ("VORBIS lm va dur=3",
+                     "VORBIS lm vb dur=3",
+                     "VORBIS lm vc dur=3",
+                     "VORBIS bad error ready=0",
+                     "VORBIS ev play paused=false",
+                     "VORBIS va playing paused=false",
+                     "VORBIS vb playing paused=false",
+                     "VORBIS vc playing paused=false"):
+            if f"UI JS log {want}" not in log_all():
+                raise RuntimeError(f"missing {want}")
+        ct1 = float(jsval("VORBIS", r"va ct1=([\d.]+)"))
+        if not (0.6 < ct1 < 2.2):
+            raise RuntimeError(f"ct1 {ct1}")
+        fr = jsval("VORBIS",
+                   r"va frozen ct=([\d.]+) d=([\d.]+)")
+        if abs(float(fr[1])) > 0.06:
+            raise RuntimeError(f"pause not frozen {fr[1]}")
+        seek = float(jsval("VORBIS", r"va seek ct=([\d.]+)"))
+        if abs(seek - 2.2) > 0.06:
+            raise RuntimeError(f"seek ct {seek}")
+        end = jsval("VORBIS",
+                    r"ev ended ct=([\d.]+) paused=(\w+) "
+                    r"ended=(\w+) tu=(\d+)")
+        if end[1] != "true" or end[2] != "true":
+            raise RuntimeError(f"ended state {end}")
+        if int(end[3]) < 1:
+            raise RuntimeError("no timeupdate events")
+        sct = float(jsval("VORBIS", r"vb ct=([\d.]+)"))
+        hct = float(jsval("VORBIS", r"vc ct=([\d.]+)"))
+        if not (0.4 < sct < 2.0):
+            raise RuntimeError(f"v2 ct {sct}")
+        if not (0.4 < hct < 2.0):
+            raise RuntimeError(f"v3 ct {hct}")
+        steps.append(f"transport ct1={ct1} "
+                     f"frozen d={fr[1]} seek={seek} "
+                     f"ended tu={end[3]} v2ct={sct} "
+                     f"v3ct={hct}")
+        # second page: WebM Vorbis audio track
+        nav(qmp, "127.0.0.1:8130/vorbis-video.html",
+            "Vorbis Video Page")
+        for want in ("vvid.webm", "audio=vorbis",
+                     "bad.aac", "result=fail"):
+            if not wait_count(want, 1, 60):
+                raise RuntimeError(f"missing load {want}")
+        ms = _re.findall(r"audio=vorbis asamples=(\d+)",
+                         log_all())
+        if not ms or int(ms[-1]) < 16000:
+            raise RuntimeError(f"asamples {ms}")
+        steps.append(f"video vorbis track "
+                     f"asamples={ms[-1]}, aac refused")
+        if not wait_count("UI JS log VVID DONE", 1, 180):
+            raise RuntimeError("VVID DONE missing")
+        vinit = jsval("VVID",
+                      r"init dur=([\d.]+) vw=(\d+) "
+                      r"vh=(\d+) ready=(\d+) "
+                      r"paused=(\w+) badReady=(\d+)")
+        if abs(float(vinit[0]) - 3.0) > 0.2:
+            raise RuntimeError(f"vdur {vinit[0]}")
+        if vinit[1:3] != ("320", "240"):
+            raise RuntimeError(f"vsize {vinit[1:3]}")
+        if vinit[3] != "4" or vinit[5] != "0":
+            raise RuntimeError(f"vready/bad {vinit}")
+        for want in ("VVID lm dur=3",
+                     "VVID bad error ready=0",
+                     "VVID ev play paused=false",
+                     "VVID playing paused=false"):
+            if f"UI JS log {want}" not in log_all():
+                raise RuntimeError(f"missing {want}")
+        vct1 = float(jsval("VVID", r"ct1=([\d.]+)"))
+        if not (0.6 < vct1 < 2.2):
+            raise RuntimeError(f"vct1 {vct1}")
+        vfr = jsval("VVID",
+                    r"frozen ct=([\d.]+) d=([\d.]+)")
+        if abs(float(vfr[1])) > 0.06:
+            raise RuntimeError(f"vpause not frozen {vfr[1]}")
+        vend = jsval("VVID",
+                     r"ev ended ct=([\d.]+) paused=(\w+) "
+                     r"ended=(\w+) tu=(\d+)")
+        if vend[1] != "true" or vend[2] != "true":
+            raise RuntimeError(f"vended state {vend}")
+        if int(vend[3]) < 1:
+            raise RuntimeError("no video timeupdate")
+        steps.append(f"video transport ct1={vct1} "
+                     f"frozen d={vfr[1]} "
+                     f"ended tu={vend[3]}")
+        time.sleep(0.5)
+        ppm = f"/tmp/{tag}-page.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(
+            RESULTS, f"{tag}-page.png"))
+        steps.append("page shot ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    if rc == 0:
+        try:
+            import math as _math
+            import struct as _struct
+            import wave as _wave
+            w = _wave.open(wav, "rb")
+            nch, rate = w.getnchannels(), w.getframerate()
+            raw = w.readframes(w.getnframes())
+            w.close()
+            vals = _struct.unpack(f"<{len(raw) // 2}h", raw)
+            mono = vals[::nch] if nch > 1 else vals
+            win = max(1, rate // 2)
+
+            def tone_amp(freq):
+                k = 2 * _math.cos(
+                    2 * _math.pi * freq / rate)
+                best = 0.0
+                for i in range(0, max(1, len(mono) - win),
+                               win // 2):
+                    s1 = s2 = 0.0
+                    for v in mono[i:i + win]:
+                        s0 = v + k * s1 - s2
+                        s2, s1 = s1, s0
+                    amp = _math.sqrt(
+                        max(0.0, s1 * s1 + s2 * s2 -
+                            k * s1 * s2)) * 2 / win
+                    best = max(best, amp)
+                return best
+
+            amps = {f: tone_amp(f)
+                    for f in (880, 440, 660, 550)}
+            steps.append(
+                f"capture {len(mono) / rate:.1f}s " +
+                " ".join(f"amp{f}={a:.0f}"
+                         for f, a in amps.items()))
+            for f, a in amps.items():
+                if a < 500:
+                    raise RuntimeError(
+                        f"{f} Hz not captured")
+        except Exception as e:
+            steps.append(f"FAIL capture {e}")
+            rc = 1
+    print("UI DRIVE VORBIS " + ("PASS" if rc == 0 else "FAIL"))
     for s in steps:
         print(" -", s)
     return rc
@@ -27235,7 +27513,7 @@ def main_media():
         # load legs (serial markers from the decoder)
         for want in ("fmt=wav rate=16000 ch=2 dur_ms=3000",
                      "fmt=mp3 rate=44100 ch=1",
-                     "tone.ogg", "result=fail"):
+                     "bad.flac", "result=fail"):
             if not wait_count(want, 1, 60):
                 raise RuntimeError(f"missing load {want}")
         steps.append("wav+mp3 decoded, ogg refused")
@@ -33993,6 +34271,8 @@ if __name__ == "__main__":
         sys.exit(main_media())
     if len(sys.argv) > 1 and sys.argv[1] == "opus":
         sys.exit(main_opus())
+    if len(sys.argv) > 1 and sys.argv[1] == "vorbis":
+        sys.exit(main_vorbis())
     if len(sys.argv) > 1 and sys.argv[1] == "video":
         sys.exit(main_video())
     if len(sys.argv) > 1 and sys.argv[1] == "storage":

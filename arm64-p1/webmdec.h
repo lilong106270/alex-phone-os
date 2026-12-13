@@ -16,9 +16,14 @@
  * (-2), never misdecoded. OPUS-S1: an A_OPUS audio
  * track's packets are indexed into a second table
  * (webm_parse_av) with the OpusHead from CodecPrivate
- * parsed into the info, so <video> plays with sound;
- * A_VORBIS / other audio is reported but not indexed
- * (silent, stated).
+ * parsed into the info, so <video> plays with sound.
+ * VORBIS-S1: an A_VORBIS track is indexed the same
+ * way, its CodecPrivate (Xiph-laced header packets)
+ * located via audio_priv_off/len. The first
+ * supported audio track (vorbis or opus) wins;
+ * later audio tracks are ignored. Other audio
+ * codecs are reported (audio_codec=3) but not
+ * indexed (silent, stated).
  * Cues/SeekHead/Tags/Chapters/Attachments are skipped.
  * Unknown-size Segment/Cluster (the streaming muxer
  * form) is handled by scanning to the parent's end.
@@ -62,6 +67,8 @@ struct webm_info {
     int audio_preskip; /* OpusHead pre-skip, 48k samples */
     int audio_gain_q8; /* OpusHead gain, Q7.8 dB */
     int audio_rate;    /* SamplingFrequency, 0 unknown */
+    int audio_priv_off;/* CodecPrivate offset (vorbis) */
+    int audio_priv_len;/* CodecPrivate length, 0 none */
 };
 
 /* ---- EBML primitives ---- */
@@ -231,7 +238,7 @@ struct webm_ctx {
     int maxaframes;
     struct webm_info *info;
     int vtrack;      /* VP8 track number, -1 none yet */
-    int atrack;      /* A_OPUS track number, -1 none */
+    int atrack;      /* claimed audio track, -1 none */
     int saw_vtrack;  /* any video track seen */
     webm_u64 scale;  /* TimestampScale, ns per tick */
     int dur_ticks_milli; /* Duration*1000 in ticks, -1 */
@@ -473,26 +480,39 @@ static void webm_walk_track(struct webm_ctx *c, int off,
         }
     } else if (type == 2) { /* audio */
         c->info->has_audio = 1;
-        if (codec &&
-            webm_streq(codec, codec_len, "A_VORBIS"))
+        if (c->atrack >= 0) {
+            /* first supported audio track already
+               claimed; later ones are ignored */
+        } else if (codec &&
+                   webm_streq(codec, codec_len,
+                              "A_VORBIS")) {
             c->info->audio_codec = 1;
-        else if (codec &&
-                 webm_streq(codec, codec_len, "A_OPUS")) {
+            c->atrack = number;
+            c->info->audio_channels = ach;
+            c->info->audio_rate = arate;
+            /* CodecPrivate holds the three Vorbis
+               header packets, Xiph-laced */
+            if (priv && priv_len > 0) {
+                c->info->audio_priv_off =
+                    (int)(priv - c->data);
+                c->info->audio_priv_len = priv_len;
+            }
+        } else if (codec &&
+                   webm_streq(codec, codec_len,
+                              "A_OPUS")) {
             c->info->audio_codec = 2;
-            if (c->atrack < 0) {
-                c->atrack = number;
-                c->info->audio_channels = ach;
-                c->info->audio_rate = arate;
-                /* CodecPrivate is the OpusHead */
-                if (priv && priv_len >= 19 &&
-                    webm_streq(priv, 8, "OpusHead")) {
-                    c->info->audio_channels = priv[9];
-                    c->info->audio_preskip =
-                        priv[10] | (priv[11] << 8);
-                    c->info->audio_gain_q8 =
-                        (short)(priv[16] |
-                                (priv[17] << 8));
-                }
+            c->atrack = number;
+            c->info->audio_channels = ach;
+            c->info->audio_rate = arate;
+            /* CodecPrivate is the OpusHead */
+            if (priv && priv_len >= 19 &&
+                webm_streq(priv, 8, "OpusHead")) {
+                c->info->audio_channels = priv[9];
+                c->info->audio_preskip =
+                    priv[10] | (priv[11] << 8);
+                c->info->audio_gain_q8 =
+                    (short)(priv[16] |
+                            (priv[17] << 8));
             }
         } else
             c->info->audio_codec = 3;

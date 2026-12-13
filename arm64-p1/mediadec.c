@@ -1065,6 +1065,29 @@ static int media_sniff(const unsigned char *d, int len)
     if (len >= 12 && !memcmp(d, "RIFF", 4) &&
         !memcmp(d + 8, "WAVE", 4))
         return MEDIA_FMT_WAV;
+    /* container magics before the MP3 frame scan:
+       a Vorbis setup header can contain a false MP3
+       sync (VORBIS-S1 5.1 fixture) */
+    if (len >= 27 && !memcmp(d, "OggS", 4)) {
+        /* first packet starts after the page header +
+           segment table; sniff its codec magic */
+        int start = 27 + d[26];
+        if (start + 8 <= len &&
+            !memcmp(d + start, "OpusHead", 8))
+            return MEDIA_FMT_OPUS;
+        if (start + 7 <= len && d[start] == 1 &&
+            !memcmp(d + start + 1, "vorbis", 6))
+            return MEDIA_FMT_VORBIS;
+        return MEDIA_EUNSUPPORTED; /* other Ogg codec */
+    }
+    if (len >= 4 && !memcmp(d, "fLaC", 4))
+        return MEDIA_EUNSUPPORTED;
+    /* AAC: ADTS sync (layer bits 00) or an MP4/M4A
+       ftyp box - recognised, refused, stated */
+    if (len >= 3 && d[0] == 0xFF && (d[1] & 0xF6) == 0xF0)
+        return MEDIA_EUNSUPPORTED;
+    if (len >= 12 && !memcmp(d + 4, "ftyp", 4))
+        return MEDIA_EUNSUPPORTED;
     if (len >= 3 && !memcmp(d, "ID3", 3))
         return MEDIA_FMT_MP3;
     {
@@ -1072,11 +1095,6 @@ static int media_sniff(const unsigned char *d, int len)
         if (mp3_find_frame(d, len, 0, &h) >= 0)
             return MEDIA_FMT_MP3;
     }
-    if (len >= 4 && !memcmp(d, "OggS", 4))
-        return MEDIA_FMT_OPUS; /* ogg_walk refuses
-                                  non-Opus codecs */
-    if (len >= 4 && !memcmp(d, "fLaC", 4))
-        return MEDIA_EUNSUPPORTED;
     return 0;
 }
 
@@ -1093,6 +1111,9 @@ int media_probe(const unsigned char *data, int len,
     if (f == MEDIA_FMT_OPUS)
         return media_decode_opus_ogg(data, len, 0, 0,
                                      8000, info);
+    if (f == MEDIA_FMT_VORBIS)
+        return media_decode_vorbis_ogg(data, len, 0, 0,
+                                       8000, info);
     if (f < 0)
         return f;
     return MEDIA_EUNKNOWN;
@@ -1113,6 +1134,10 @@ int media_decode(const unsigned char *data, int len,
     if (f == MEDIA_FMT_OPUS)
         return media_decode_opus_ogg(data, len, out, cap,
                                      out_rate, info);
+    if (f == MEDIA_FMT_VORBIS)
+        return media_decode_vorbis_ogg(data, len, out,
+                                       cap, out_rate,
+                                       info);
     if (f < 0)
         return f;
     return MEDIA_EUNKNOWN;

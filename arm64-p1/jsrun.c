@@ -65,6 +65,22 @@ static int g_js_interrupted; /* the current burst was cut */
 static unsigned char g_js_stack[1 << 20]
     __attribute__((aligned(16)));
 
+/* VORBIS-S1: every burst runs on g_js_stack, but the
+   runtime is created on the UI/boot stack, so
+   QuickJS captured that stack top at JS_NewRuntime
+   and its stack_limit (top - 512 KiB) sat wherever
+   the boot stack happened to be. That only worked
+   while the two stacks were within 512 KiB of each
+   other; growing BSS (the Vorbis pools) moved the
+   boot stack away and every eval died with a
+   phantom SyntaxError stack overflow. Re-anchor
+   the stack top on the JS stack at each burst. */
+static void js_reanchor_stack(void)
+{
+    if (g_rt)
+        JS_UpdateStackTop(g_rt);
+}
+
 static void js_scopy(char *dst, const char *src, int cap)
 {
     int i = 0;
@@ -5052,6 +5068,7 @@ struct js_click_job {
 };
 static void js_click_body(void *arg)
 {
+    js_reanchor_stack();
     struct js_click_job *j = (struct js_click_job *)arg;
     static const char *tnames[] = {
         "click", "change", "loadedmetadata", "play",
@@ -8412,6 +8429,7 @@ static void js_xhr_terminal(struct js_net_req *r, int st)
 
 static void js_net_settle(void *arg)
 {
+    js_reanchor_stack();
     struct js_net_job *j = (struct js_net_job *)arg;
     struct js_net_req *r = &g_net_reqs[j->idx];
     g_js_interrupted = 0;
@@ -9417,6 +9435,7 @@ struct js_ws_job {
 };
 static void js_ws_dispatch(void *arg)
 {
+    js_reanchor_stack();
     struct js_ws_job *j = (struct js_ws_job *)arg;
     struct js_ws_conn *w = &g_ws_conns[j->idx];
     JSValue self, ev, h;
@@ -14119,6 +14138,7 @@ struct js_eval_job {
 };
 static void js_eval_body(void *arg)
 {
+    js_reanchor_stack();
     struct js_eval_job *j = (struct js_eval_job *)arg;
     JSValue v;
     g_js_interrupted = 0;
@@ -14182,6 +14202,7 @@ struct js_call_job {
 };
 static void js_call_body(void *arg)
 {
+    js_reanchor_stack();
     struct js_call_job *j = (struct js_call_job *)arg;
     JSValue r;
     g_js_interrupted = 0;

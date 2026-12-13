@@ -40284,11 +40284,30 @@ static void web_video_fetch_one(int idx)
         g_web_media_dirty = 1;
         return;
     }
-    /* OPUS-S1: decode the opus track whole into the
-       element PCM buffer (60 s retained cap, the
-       <audio> rule); failure leaves silent video */
+    /* OPUS-S1/VORBIS-S1: decode the audio track
+       whole into the element PCM buffer (60 s
+       retained cap, the <audio> rule); failure
+       leaves silent video */
     M->vaudio = 0;
     M->samples = 0;
+    if (info.audio_codec == 1 && info.naudio > 0 &&
+        info.audio_priv_len > 0) {
+        struct media_info ainfo;
+        int n = media_decode_vorbis_packets(
+            web_video_src[M->vslot],
+            (const struct media_pkt *)
+                web_video_aframes[M->vslot],
+            info.naudio,
+            web_video_src[M->vslot] +
+                info.audio_priv_off,
+            info.audio_priv_len,
+            web_media_pcm[idx], WEB_MEDIA_SAMPLES,
+            8000, &ainfo);
+        if (n > 0) {
+            M->vaudio = 1;
+            M->samples = n;
+        }
+    }
     if (info.audio_codec == 2 && info.naudio > 0) {
         struct media_info ainfo;
         int n = media_decode_opus_packets(
@@ -40515,7 +40534,9 @@ static void web_media_fetch_one(int idx)
     u_dec((u64)M->bytes);
     u_puts(info.fmt == MEDIA_FMT_MP3 ? " fmt=mp3"
            : info.fmt == MEDIA_FMT_OPUS ? " fmt=opus"
-                                        : " fmt=wav");
+           : info.fmt == MEDIA_FMT_VORBIS
+               ? " fmt=vorbis"
+               : " fmt=wav");
     u_puts(" rate=");
     u_dec((u64)info.rate);
     u_puts(" ch=");

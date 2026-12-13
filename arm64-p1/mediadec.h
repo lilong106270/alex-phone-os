@@ -19,10 +19,15 @@
  *        silently misdecoded.
  *   Opus Ogg-Opus (.opus): RFC 6716 SILK + CELT +
  *        hybrid, all configs/frame durations, mono and
- *        stereo (downmixed). Vorbis in Ogg, AAC, FLAC
- *        and everything else: refused, never misdecoded.
- *        OPUS-S1; decoder in opusdec.c + opus_silk.c +
- *        opus_celt.c, same float TU group.
+ *        stereo (downmixed). OPUS-S1; decoder in
+ *        opusdec.c + opus_silk.c + opus_celt.c, same
+ *        float TU group.
+ *   Vorbis Ogg-Vorbis: Vorbis I full decode (codebooks,
+ *        floor 0/1, residue 0/1/2, coupling, IMDCT),
+ *        up to 8 channels downmixed. VORBIS-S1;
+ *        decoder in vorbisdec.c, same float TU group.
+ *        AAC, FLAC and everything else: refused,
+ *        never misdecoded.
  *
  * This file is compiled WITHOUT -mgeneral-regs-only (the
  * QuickJS group's flags): ui.c itself is integer-only, so
@@ -35,6 +40,7 @@
 #define MEDIA_FMT_WAV 1
 #define MEDIA_FMT_MP3 2
 #define MEDIA_FMT_OPUS 3
+#define MEDIA_FMT_VORBIS 4
 
 #define MEDIA_EUNKNOWN (-1)     /* not a recognised format */
 #define MEDIA_EUNSUPPORTED (-2) /* recognised, out of scope */
@@ -92,5 +98,27 @@ int media_decode_opus_ogg(const unsigned char *data,
                           int len, short *out, int cap,
                           int out_rate,
                           struct media_info *info);
+
+/* VORBIS-S1: Ogg-Vorbis whole-file entry
+   (media_decode dispatch); out == NULL probes. */
+int media_decode_vorbis_ogg(const unsigned char *data,
+                            int len, short *out, int cap,
+                            int out_rate,
+                            struct media_info *info);
+
+/* VORBIS-S1: bare Vorbis packet sequence (the WebM
+   A_VORBIS track form). pkts index into src (layout
+   matches webmdec.h struct webm_frame); priv is the
+   CodecPrivate Xiph-laced header block. Packets are
+   placed by time_ms like the Opus track. Same output
+   contract as media_decode. */
+int media_decode_vorbis_packets(const unsigned char *src,
+                                const struct media_pkt *pkts,
+                                int npkts,
+                                const unsigned char *priv,
+                                int priv_len,
+                                short *out, int cap,
+                                int out_rate,
+                                struct media_info *info);
 
 #endif /* MEDIADEC_H */
