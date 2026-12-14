@@ -1085,12 +1085,12 @@ static int media_sniff(const unsigned char *d, int len)
     }
     if (len >= 4 && !memcmp(d, "fLaC", 4))
         return MEDIA_FMT_FLAC;
-    /* AAC: ADTS sync (layer bits 00) or an MP4/M4A
-       ftyp box - recognised, refused, stated */
+    /* AAC-LC: ADTS sync (layer bits 00) or an
+       MP4/M4A ftyp box (AAC-S1) */
     if (len >= 3 && d[0] == 0xFF && (d[1] & 0xF6) == 0xF0)
-        return MEDIA_EUNSUPPORTED;
+        return MEDIA_FMT_AAC;
     if (len >= 12 && !memcmp(d + 4, "ftyp", 4))
-        return MEDIA_EUNSUPPORTED;
+        return MEDIA_FMT_AAC;
     if (len >= 3 && !memcmp(d, "ID3", 3))
         return MEDIA_FMT_MP3;
     {
@@ -1120,6 +1120,9 @@ int media_probe(const unsigned char *data, int len,
     if (f == MEDIA_FMT_FLAC)
         return media_decode_flac(data, len, 0, 0,
                                  8000, info);
+    if (f == MEDIA_FMT_AAC)
+        return media_decode_aac(data, len, 0, 0,
+                                8000, info);
     if (f < 0)
         return f;
     return MEDIA_EUNKNOWN;
@@ -1147,6 +1150,9 @@ int media_decode(const unsigned char *data, int len,
     if (f == MEDIA_FMT_FLAC)
         return media_decode_flac(data, len, out, cap,
                                  out_rate, info);
+    if (f == MEDIA_FMT_AAC)
+        return media_decode_aac(data, len, out, cap,
+                                out_rate, info);
     if (f < 0)
         return f;
     return MEDIA_EUNKNOWN;

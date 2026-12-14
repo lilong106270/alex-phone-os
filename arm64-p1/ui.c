@@ -40538,7 +40538,9 @@ static void web_media_fetch_one(int idx)
                ? " fmt=vorbis"
                : info.fmt == MEDIA_FMT_FLAC
                    ? " fmt=flac"
-                   : " fmt=wav");
+                   : info.fmt == MEDIA_FMT_AAC
+                       ? " fmt=aac"
+                       : " fmt=wav");
     u_puts(" rate=");
     u_dec((u64)info.rate);
     u_puts(" ch=");

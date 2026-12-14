@@ -32,8 +32,12 @@
  *        wasted bits, channel decorrelation; frame
  *        CRC-8/CRC-16 verified). FLAC-S1; decoder
  *        in flacdec.c, same float TU group.
- *        AAC and everything else: refused, never
- *        misdecoded.
+ *   AAC  MPEG-4/MPEG-2 AAC-LC: ADTS and MP4/M4A
+ *        containers, SCE/CPE/LFE/PCE, Huffman
+ *        codebooks 1..11, M/S + intensity stereo,
+ *        PNS, TNS, pulse, sine/KBD windows.
+ *        AAC-S1; decoder in aacdec.c, same float
+ *        TU group. Main/SSR/LTP/HE-AAC refused.
  *
  * This file is compiled WITHOUT -mgeneral-regs-only (the
  * QuickJS group's flags): ui.c itself is integer-only, so
@@ -48,6 +52,7 @@
 #define MEDIA_FMT_OPUS 3
 #define MEDIA_FMT_VORBIS 4
 #define MEDIA_FMT_FLAC 5
+#define MEDIA_FMT_AAC 6
 
 #define MEDIA_EUNKNOWN (-1)     /* not a recognised format */
 #define MEDIA_EUNSUPPORTED (-2) /* recognised, out of scope */
@@ -134,5 +139,12 @@ int media_decode_flac(const unsigned char *data,
                       int len, short *out, int cap,
                       int out_rate,
                       struct media_info *info);
+
+/* AAC-S1: AAC-LC (ADTS / MP4-M4A) whole-file entry
+   (media_decode dispatch); out == NULL probes. */
+int media_decode_aac(const unsigned char *data,
+                     int len, short *out, int cap,
+                     int out_rate,
+                     struct media_info *info);
 
 #endif /* MEDIADEC_H */
