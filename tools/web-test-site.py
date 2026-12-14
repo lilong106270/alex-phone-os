@@ -13657,6 +13657,319 @@ qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq""")
 
+WEBGL = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WebGL Page</title>
+</head>
+<body>
+<h1>WebGL S1</h1>
+<p id="out">webgl fixture</p>
+<canvas id="cv" width="480" height="480">FALLBACKXYZ</canvas>
+<p>webgl end</p>
+<script>
+function ck(name, cond) {
+  console.log("GL " + name + "=" + (cond ? "ok" : "FAIL"));
+}
+var cv = document.getElementById("cv");
+var gl = cv.getContext("webgl");
+ck("ctx", !!gl && gl instanceof WebGLRenderingContext);
+ck("canvas-backref", gl.canvas === cv);
+ck("drawing-buffer", gl.drawingBufferWidth === 480 &&
+   gl.drawingBufferHeight === 480);
+ck("version", /WebGL 1.0/.test(gl.getParameter(gl.VERSION)));
+ck("max-texture", gl.getParameter(gl.MAX_TEXTURE_SIZE) >= 1024);
+ck("ext-null", gl.getExtension("OES_texture_float") === null);
+ck("attrs", gl.getContextAttributes().antialias === false);
+
+function compile(type, src) {
+  var s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    console.log("GL shaderlog " + gl.getShaderInfoLog(s));
+  return s;
+}
+function program(vs, fs) {
+  var p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS))
+    console.log("GL proglog " + gl.getProgramInfoLog(p));
+  return p;
+}
+var VS_COLOR =
+  "attribute vec3 aPos; attribute vec3 aCol;" +
+  "uniform mat4 uMVP; varying vec3 vCol;" +
+  "void main(){ vCol = aCol;" +
+  " gl_Position = uMVP * vec4(aPos, 1.0); }";
+var FS_COLOR =
+  "precision mediump float; varying vec3 vCol;" +
+  "void main(){ gl_FragColor = vec4(vCol, 1.0); }";
+var VS_TEX =
+  "attribute vec2 aPos; attribute vec2 aUV;" +
+  "varying vec2 vUV;" +
+  "void main(){ vUV = aUV;" +
+  " gl_Position = vec4(aPos, 0.0, 1.0); }";
+var FS_TEX =
+  "precision mediump float; varying vec2 vUV;" +
+  "uniform sampler2D uTex;" +
+  "void main(){ gl_FragColor = texture2D(uTex, vUV); }";
+var VS_FLAT =
+  "attribute vec2 aPos; uniform vec4 uCol;" +
+  "varying vec4 vCol;" +
+  "void main(){ vCol = uCol;" +
+  " gl_Position = vec4(aPos, 0.0, 1.0); }";
+var FS_FLAT =
+  "precision mediump float; varying vec4 vCol;" +
+  "void main(){ gl_FragColor = vCol; }";
+
+/* compile-error leg: unsupported construct must fail
+   with a log, never silently draw */
+var bad = compile(gl.FRAGMENT_SHADER,
+  "precision mediump float;" +
+  "struct Light { vec3 p; };" +
+  "void main(){ gl_FragColor = vec4(1.0); }");
+ck("compile-error", !gl.getShaderParameter(bad,
+   gl.COMPILE_STATUS) &&
+   gl.getShaderInfoLog(bad).length > 0);
+var bad2 = compile(gl.VERTEX_SHADER,
+  "attribute vec3 aPos;" +
+  "void main(){ gl_Position = vec4(aMissing, 1.0); }");
+ck("undeclared-error", !gl.getShaderParameter(bad2,
+   gl.COMPILE_STATUS));
+
+var progColor = program(VS_COLOR, FS_COLOR);
+ck("link-color", gl.getProgramParameter(progColor,
+   gl.LINK_STATUS));
+ck("active-attribs", gl.getProgramParameter(progColor,
+   gl.ACTIVE_ATTRIBUTES) === 2);
+var aPos = gl.getAttribLocation(progColor, "aPos");
+var aCol = gl.getAttribLocation(progColor, "aCol");
+var uMVP = gl.getUniformLocation(progColor, "uMVP");
+ck("locations", aPos >= 0 && aCol >= 0 && aPos !== aCol &&
+   !!uMVP);
+ck("missing-attrib", gl.getAttribLocation(progColor,
+   "nope") === -1);
+ck("missing-uniform", gl.getUniformLocation(progColor,
+   "nope") === null);
+
+function buffer(data, target) {
+  var b = gl.createBuffer();
+  gl.bindBuffer(target || gl.ARRAY_BUFFER, b);
+  gl.bufferData(target || gl.ARRAY_BUFFER, data,
+                gl.STATIC_DRAW);
+  return b;
+}
+function matIdentity() {
+  return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0,
+                           0,0,0,1]);
+}
+function matMul(a, b) {
+  var o = new Float32Array(16);
+  for (var c = 0; c < 4; c++)
+    for (var r = 0; r < 4; r++) {
+      var s = 0;
+      for (var k = 0; k < 4; k++)
+        s += a[k*4+r] * b[c*4+k];
+      o[c*4+r] = s;
+    }
+  return o;
+}
+function matPerspective(fovy, aspect, near, far) {
+  var f = 1 / Math.tan(fovy / 2);
+  var o = new Float32Array(16);
+  o[0] = f / aspect; o[5] = f;
+  o[10] = (far + near) / (near - far);
+  o[11] = -1;
+  o[14] = 2 * far * near / (near - far);
+  return o;
+}
+function matTranslate(x, y, z) {
+  var o = matIdentity();
+  o[12] = x; o[13] = y; o[14] = z;
+  return o;
+}
+function matRotY(a) {
+  var o = matIdentity(), c = Math.cos(a), s = Math.sin(a);
+  o[0] = c; o[8] = s; o[2] = -s; o[10] = c;
+  return o;
+}
+function matRotX(a) {
+  var o = matIdentity(), c = Math.cos(a), s = Math.sin(a);
+  o[5] = c; o[9] = -s; o[6] = s; o[10] = c;
+  return o;
+}
+
+/* cube geometry: 24 verts, per-face colors */
+var FACES = [
+  /* +z red */    [0,0,1,  1,0,0],
+  /* -z cyan */   [0,0,-1, 0,1,1],
+  /* +x green */  [1,0,0,  0,1,0],
+  /* -x magenta-ish purple */ [-1,0,0, 0.5,0,0.5],
+  /* +y blue */   [0,1,0,  0,0,1],
+  /* -y yellow */ [0,-1,0, 1,1,0]
+];
+var cubePos = [], cubeCol = [], cubeIdx = [];
+for (var fi = 0; fi < 6; fi++) {
+  var n = FACES[fi], col = [n[3], n[4], n[5]];
+  var axis = n[0] !== 0 ? 0 : n[1] !== 0 ? 1 : 2;
+  var sign = n[axis];
+  var u = (axis + 1) % 3, v = (axis + 2) % 3;
+  var corners = [[-1,-1],[1,-1],[1,1],[-1,1]];
+  for (var ci = 0; ci < 4; ci++) {
+    var p = [0,0,0];
+    p[axis] = sign;
+    p[u] = corners[ci][0] * sign;
+    p[v] = corners[ci][1];
+    cubePos.push(p[0]*0.7, p[1]*0.7, p[2]*0.7);
+    cubeCol.push(col[0], col[1], col[2]);
+  }
+  var base = fi * 4;
+  cubeIdx.push(base, base+1, base+2, base, base+2, base+3);
+}
+var cubePosBuf = buffer(new Float32Array(cubePos));
+var cubeColBuf = buffer(new Float32Array(cubeCol));
+var cubeIdxBuf = buffer(new Uint16Array(cubeIdx),
+                        gl.ELEMENT_ARRAY_BUFFER);
+
+function drawCube(angle) {
+  gl.useProgram(progColor);
+  gl.bindBuffer(gl.ARRAY_BUFFER, cubePosBuf);
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, cubeColBuf);
+  gl.enableVertexAttribArray(aCol);
+  gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cubeIdxBuf);
+  var mvp = matMul(matPerspective(0.9, 1, 0.1, 10),
+            matMul(matTranslate(0, 0, -3.2),
+            matMul(matRotY(angle), matRotX(angle * 0.6))));
+  gl.uniformMatrix4fv(uMVP, false, mvp);
+  gl.drawElements(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0);
+}
+
+/* perf leg: 20 cube frames at 480x480, depth on */
+gl.viewport(0, 0, 480, 480);
+gl.enable(gl.DEPTH_TEST);
+var t0 = Date.now();
+for (var fr = 0; fr < 20; fr++) {
+  gl.clearColor(0, 0, 0.25, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  drawCube(fr * 0.15);
+}
+var perfMs = Date.now() - t0;
+console.log("GL PERF cube20 ms=" + perfMs);
+ck("perf-ran", perfMs >= 0);
+
+/* ---- final picture ---- */
+gl.disable(gl.BLEND);
+gl.viewport(0, 0, 480, 480);
+gl.clearColor(0, 0, 0.5, 1);
+gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+var progFlat = program(VS_FLAT, FS_FLAT);
+var fPos = gl.getAttribLocation(progFlat, "aPos");
+var fCol = gl.getUniformLocation(progFlat, "uCol");
+function flatQuad(x0, y0, x1, y1, r, g, b, a) {
+  gl.useProgram(progFlat);
+  buffer(new Float32Array([x0,y0, x1,y0, x1,y1,
+                           x0,y0, x1,y1, x0,y1]));
+  gl.enableVertexAttribArray(fPos);
+  gl.vertexAttribPointer(fPos, 2, gl.FLOAT, false, 0, 0);
+  gl.uniform4f(fCol, r, g, b, a);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+}
+/* magenta origin block, canvas top-left 24x24 */
+flatQuad(-1, 0.9, -0.9, 1, 1, 0, 1, 1);
+
+/* triangle, top-left quadrant (GL viewport y=240) */
+gl.viewport(0, 240, 240, 240);
+gl.useProgram(progColor);
+buffer(new Float32Array([-0.8,-0.8,0, 0.8,-0.8,0,
+                         0,0.8,0]));
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+buffer(new Float32Array([1,0,0, 0,1,0, 0,0,1]));
+gl.enableVertexAttribArray(aCol);
+gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, 0, 0);
+gl.uniformMatrix4fv(uMVP, false, matIdentity());
+gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+/* cube, top-right quadrant, fixed angle */
+gl.viewport(240, 240, 240, 240);
+gl.enable(gl.DEPTH_TEST);
+drawCube(0.6);
+
+/* texture quad, bottom-left quadrant */
+gl.viewport(0, 0, 240, 240);
+var progTex = program(VS_TEX, FS_TEX);
+ck("link-tex", gl.getProgramParameter(progTex,
+   gl.LINK_STATUS));
+var tPos = gl.getAttribLocation(progTex, "aPos");
+var tUV = gl.getAttribLocation(progTex, "aUV");
+var tex = gl.createTexture();
+gl.activeTexture(gl.TEXTURE0);
+gl.bindTexture(gl.TEXTURE_2D, tex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER,
+                 gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER,
+                 gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S,
+                 gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T,
+                 gl.CLAMP_TO_EDGE);
+/* row0 (bottom): red green; row1: blue white */
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA,
+              gl.UNSIGNED_BYTE,
+              new Uint8Array([255,0,0,255, 0,255,0,255,
+                              0,0,255,255, 255,255,255,255]));
+gl.useProgram(progTex);
+buffer(new Float32Array([-0.9,-0.9, 0.9,-0.9, 0.9,0.9,
+                         -0.9,-0.9, 0.9,0.9, -0.9,0.9]));
+gl.enableVertexAttribArray(tPos);
+gl.vertexAttribPointer(tPos, 2, gl.FLOAT, false, 0, 0);
+buffer(new Float32Array([0,0, 1,0, 1,1, 0,0, 1,1, 0,1]));
+gl.enableVertexAttribArray(tUV);
+gl.vertexAttribPointer(tUV, 2, gl.FLOAT, false, 0, 0);
+gl.uniform1i(gl.getUniformLocation(progTex, "uTex"), 0);
+gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+/* blend, bottom-right quadrant */
+gl.viewport(240, 0, 240, 240);
+gl.disable(gl.DEPTH_TEST);
+flatQuad(-0.9, -0.9, 0.9, 0.9, 1, 0, 0, 1);
+gl.enable(gl.BLEND);
+gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+flatQuad(-0.9, -0.9, 0.9, 0.9, 0, 1, 0, 0.5);
+gl.disable(gl.BLEND);
+
+/* readPixels legs (GL coords, origin bottom-left) */
+var px = new Uint8Array(4);
+function readAt(x, y) {
+  gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  return [px[0], px[1], px[2], px[3]];
+}
+var org = readAt(12, 467);
+ck("readpixels-origin", org[0] > 240 && org[1] < 16 &&
+   org[2] > 240);
+var texBR = readAt(60, 60);
+ck("readpixels-tex-red", texBR[0] > 240 && texBR[1] < 16);
+var blendC = readAt(360, 120);
+ck("readpixels-blend", Math.abs(blendC[0] - 128) <= 3 &&
+   Math.abs(blendC[1] - 128) <= 3 && blendC[2] < 16);
+ck("no-error", gl.getError() === gl.NO_ERROR);
+ck("is-buffer", gl.isBuffer(cubePosBuf));
+ck("is-texture", gl.isTexture(tex));
+console.log("GL DONE");
+</script>
+</body>
+</html>
+"""
+
+
 ROUTES = {
     "/": (200, INDEX),
     "/media.html": (200, MEDIA),
@@ -13766,6 +14079,7 @@ ROUTES = {
     "/svg.html": (200, SVG),
     "/canvas2.html": (200, CANVAS2),
     "/canvas3.html": (200, CANVAS3),
+    "/webgl.html": (200, WEBGL),
     "/css10.html": (200, CSS10),
     "/disp.html": (200, DISP_HTML),
     "/ext.js": (200, EXT_JS),

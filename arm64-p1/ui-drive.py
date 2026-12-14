@@ -29529,6 +29529,268 @@ def main_canvas3():
 
 
 
+def main_webgl():
+    """WEBGL-S1: WebGL 1.0 software subset.
+
+    One boot, the /webgl.html fixture: API self-checks
+    (context, compile-error legs with info logs, link,
+    locations, readPixels, error state), a 20-frame
+    rotating-cube perf leg (480x480, depth on, timed
+    in-page), then the combination picture pixel-
+    asserted from the magenta origin block: colour
+    triangle (top-left), depth-tested cube (top-right),
+    NEAREST texture quad (bottom-left), SRC_ALPHA blend
+    (bottom-right). Evidence:
+    logs/parallel-webgl-serial.log,
+    results/parallel-webgl-page.png.
+    """
+    tag = "parallel-webgl"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=180):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def load(ppm):
+        from PIL import Image
+        return Image.open(ppm).convert("RGB")
+
+    def find_origin(img):
+        w, h = img.size
+        px = img.load()
+        best = None
+        for y in range(368, h):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r > 240 and g < 16 and b > 240:
+                    if best is None or y < best[1]:
+                        best = (x, y)
+                    break
+            if best is not None and y > best[1] + 30:
+                break
+        if best is None:
+            raise RuntimeError("magenta origin block "
+                               "not found")
+        ox = best[0]
+        for y in range(best[1], best[1] + 24):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r > 240 and g < 16 and b > 240:
+                    ox = min(ox, x)
+                    break
+        return ox, best[1]
+
+    def sample(img, ox, oy, cx, cy, want, what, tol=6):
+        got = img.getpixel((ox + cx, oy + cy))
+        if any(abs(got[i] - want[i]) > tol for i in range(3)):
+            raise RuntimeError(
+                f"pixel {what} at canvas ({cx},{cy}) "
+                f"screen ({ox + cx},{oy + cy}): got {got} "
+                f"want {want} tol {tol}")
+        steps.append(f"pixel {what} = {got}")
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "127.0.0.1:8130/webgl.html")
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != "WebGL Page":
+            raise RuntimeError(f"title {m.get('title')!r}")
+        if not wait_marker(off, "UI JS log GL DONE"):
+            raise RuntimeError("GL DONE missing")
+        chunk = log_from(off)
+        if "UI WEBGL node=" not in chunk:
+            raise RuntimeError("UI WEBGL marker missing")
+        fails = [ln for ln in chunk.splitlines()
+                 if ln.startswith("UI JS log GL ")
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"fixture failures: {fails}")
+        oks = sum(1 for ln in chunk.splitlines()
+                  if ln.startswith("UI JS log GL ")
+                  and ln.endswith("=ok"))
+        if oks != 22:
+            raise RuntimeError(f"{oks} GL ok lines, want 22")
+        steps.append("22 fixture API checks ok")
+        perf = [ln for ln in chunk.splitlines()
+                if "GL PERF" in ln]
+        steps.append(f"perf leg: {perf}")
+
+        ppm = shot("parallel-webgl-page")
+        img = load(ppm)
+        ox, oy = find_origin(img)
+        steps.append(f"canvas origin at screen ({ox},{oy})")
+        sample(img, ox, oy, 12, 12, (255, 0, 255),
+               "origin magenta", tol=3)
+        # triangle centroid (top-left quadrant):
+        # verts clip (-0.8,-0.8) r, (0.8,-0.8) g,
+        # (0,0.8) b -> centroid canvas (120, 104)
+        sample(img, ox, oy, 120, 152, (85, 85, 85),
+               "triangle centroid", tol=10)
+        # triangle corners lean to vertex colours
+        r, g, b = img.getpixel((ox + 40, oy + 200))
+        if not (r > 150 and g < 90 and b < 90):
+            raise RuntimeError(
+                f"triangle red corner got {(r, g, b)}")
+        steps.append(f"pixel triangle red corner = {(r,g,b)}")
+        # cube centre (top-right quadrant): a face colour
+        face_cols = [(255, 0, 0), (0, 255, 255), (0, 255, 0),
+                     (128, 0, 128), (0, 0, 255),
+                     (255, 255, 0)]
+        got = img.getpixel((ox + 360, oy + 120))
+        if not any(all(abs(got[i] - fc[i]) <= 8
+                       for i in range(3))
+                   for fc in face_cols):
+            raise RuntimeError(
+                f"cube centre got {got}, not a face colour")
+        steps.append(f"pixel cube centre = {got}")
+        # cube quadrant background corner stays clear blue
+        sample(img, ox, oy, 252, 12, (0, 0, 128),
+               "cube bg", tol=8)
+        # texture quad (bottom-left): canvas y down,
+        # GL v up: bottom half red/green, top blue/white
+        sample(img, ox, oy, 60, 420, (255, 0, 0),
+               "tex bottom-left red", tol=6)
+        sample(img, ox, oy, 180, 420, (0, 255, 0),
+               "tex bottom-right green", tol=6)
+        sample(img, ox, oy, 60, 300, (0, 0, 255),
+               "tex top-left blue", tol=6)
+        sample(img, ox, oy, 180, 300, (255, 255, 255),
+               "tex top-right white", tol=6)
+        # blend quadrant centre: drawing buffer is
+        # (128,128,0,191) (readPixels leg); on screen the
+        # canvas alpha composites over the dark page
+        # background through the ordinary canvas paint
+        # path, landing near (98,99,9)
+        got = img.getpixel((ox + 360, oy + 360))
+        if not (88 <= got[0] <= 110 and
+                88 <= got[1] <= 110 and got[2] <= 24):
+            raise RuntimeError(
+                f"blend centre screen got {got}")
+        steps.append(f"pixel blend centre = {got}")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    print("UI DRIVE WEBGL " + ("PASS" if rc == 0 else
+                               "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+
 def main_anim():
     """ANIM-S1: APNG + animated WebP in browser+gallery.
 
@@ -35416,6 +35678,8 @@ if __name__ == "__main__":
         sys.exit(main_canvas2())
     if len(sys.argv) > 1 and sys.argv[1] == "canvas3":
         sys.exit(main_canvas3())
+    if len(sys.argv) > 1 and sys.argv[1] == "webgl":
+        sys.exit(main_webgl())
     if len(sys.argv) > 1 and sys.argv[1] == "css10":
         sys.exit(main_css10())
     if len(sys.argv) > 1 and sys.argv[1] == "media":

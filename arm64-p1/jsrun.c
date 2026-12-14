@@ -1808,6 +1808,14 @@ extern void dom_canvas_clip_sync(int node, int version,
 extern int dom_canvas_get_pixels(int node, int x, int y,
                                  int w, int h,
                                  unsigned char *out);
+/* WEBGL-S1: software WebGL 1.0 subset (webgl.c) */
+extern void webgl_install_classes(JSContext *ctx,
+                                  JSRuntime *rt);
+extern JSValue webgl_get_context(JSContext *ctx, int node,
+                                 JSValueConst canvas_el);
+extern void webgl_end_page(JSContext *ctx);
+extern int webgl_has_context(int node);
+extern void *webgl_live_table(int *size);
 extern void dom_canvas_put_pixels(int node, int x, int y,
                                   int w, int h,
                                   const unsigned char *in,
@@ -5312,6 +5320,16 @@ static JSValue js_el_get_context(JSContext *ctx,
     if (!js_el_is_canvas(ctx, t, &node) || argc < 1)
         return JS_NULL;
     type = JS_ToCString(ctx, argv[0]);
+    if (type && (strcmp(type, "webgl") == 0 ||
+                 strcmp(type, "experimental-webgl") == 0)) {
+        JS_FreeCString(ctx, type);
+        if (node >= JS_DOM_MAXNODES)
+            return JS_NULL;
+        /* a canvas already in 2d mode stays 2d */
+        if (g_cx_filled[node])
+            return JS_NULL;
+        return webgl_get_context(ctx, node, t);
+    }
     if (!type || strcmp(type, "2d") != 0) {
         if (type)
             JS_FreeCString(ctx, type);
@@ -5319,6 +5337,9 @@ static JSValue js_el_get_context(JSContext *ctx,
     }
     JS_FreeCString(ctx, type);
     if (node >= JS_DOM_MAXNODES)
+        return JS_NULL;
+    /* a canvas already in webgl mode stays webgl */
+    if (webgl_has_context(node))
         return JS_NULL;
     if (g_cx_filled[node])
         return JS_DupValue(ctx, g_cx_cache[node]);
@@ -6448,6 +6469,8 @@ static void js_dom_install_classes(JSContext *ctx)
         (int)(sizeof js_cx_proto_funcs /
               sizeof js_cx_proto_funcs[0]));
     JS_SetClassProto(ctx, g_cx_class_id, proto);
+    /* WEBGL-S1: WebGLRenderingContext + object classes */
+    webgl_install_classes(ctx, g_rt);
     /* CANVAS-S2: gradient / pattern / ImageData / Blob */
     {
         JSValue glob = JS_GetGlobalObject(ctx);
@@ -15481,6 +15504,7 @@ void js_end_page(void)
                 g_timers[i].active = 0;
             }
         }
+        webgl_end_page(g_ctx);
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -15550,6 +15574,7 @@ static struct js_live_ent js_live_ents[] = {
     JS_LIVE_ENT(g_cx_state),
     JS_LIVE_ENT(g_net_reqs),
     JS_LIVE_ENT(g_ws_conns),
+    { 0, 0 }, /* WEBGL-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -15564,6 +15589,10 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 static int js_live_total(void)
 {
     int i, off = 0;
+    if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
+        js_live_ents[JS_LIVE_NENT - 1].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 1].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
