@@ -27838,6 +27838,237 @@ def main_aac():
     return rc
 
 
+def main_aac2():
+    """AAC-S2: <audio> HE-AAC SBR/PS.
+
+    One boot (net + virtio-snd wav capture).
+    /aac2.html: h1.aac (880 Hz stereo HE-AAC v1
+    ADTS 32k, implicit SBR), h2.aac (440 L/660 R
+    HE-AAC v2 PS ADTS 24k), h3.m4a (550 Hz stereo
+    HE-AAC v1 MP4 explicit ASC, <source> child),
+    bad.aac (AAC Main, refused). Legs: load markers
+    fmt=aac x3 + bad result=fail, canPlayType
+    mp4a.40.2/.5/.29 probably + .1 refused, JS
+    durations/readyState, loadedmetadata+error,
+    transport play/pause-freeze/seek/ended with
+    timeupdate, h2/h3 play+advance, capture
+    Goertzel 880/440/660/550 (pipeline proof, not
+    a real-speaker claim).
+    Evidence: logs/parallel-aac2-serial.log,
+    results/parallel-aac2-page.png,
+    results/parallel-aac2-capture.wav.
+    """
+    import re as _re
+    tag = "parallel-aac2"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    wav = os.path.join(RESULTS, f"{tag}-capture.wav")
+    for pth in (proxylog, sitelog, wav):
+        if os.path.exists(pth):
+            os.unlink(pth)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_all():
+        try:
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_count(needle, count, timeout=90):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if log_all().count(needle) >= count:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def jsval(pfx, pat):
+        ms = _re.findall(r"UI JS log " + pfx + " " + pat,
+                         log_all())
+        if not ms:
+            raise RuntimeError(f"no {pfx} log for {pat}")
+        return ms[-1]
+
+    def nav(qmp, url, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"title {m.get('title')!r}")
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port), timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        qemu, qmp = start_qemu(
+            log, net=True,
+            audio=f"wav,id=aud0,path={wav}")
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        nav(qmp, "127.0.0.1:8130/aac2.html", "Aac2 Page")
+        for want in ("h1.aac", "h2.aac", "h3.m4a",
+                     "bad.aac", "result=fail"):
+            if not wait_count(want, 1, 60):
+                raise RuntimeError(f"missing load {want}")
+        if not wait_count("fmt=aac", 3, 60):
+            raise RuntimeError("fmt=aac x3 missing")
+        steps.append("HE v1 + PS v2 + MP4 explicit "
+                     "decoded, Main refused")
+        if not wait_count("UI JS log AAC2 DONE", 1, 180):
+            raise RuntimeError("AAC2 DONE missing")
+        cpt = jsval("AAC2", r"cpt (\S+)")
+        if cpt != "probably,probably,probably,-,maybe":
+            raise RuntimeError(f"cpt {cpt}")
+        steps.append("canPlayType 40.2/40.5/40.29 "
+                     "probably, 40.1 refused")
+        init = jsval("AAC2",
+                     r"init haDur=([\d.]+) "
+                     r"hbDur=([\d.]+) hcDur=([\d.]+) "
+                     r"ready=(\d+)/(\d+)/(\d+) "
+                     r"paused=(\w+) badReady=(\d+)")
+        for k in range(3):
+            if abs(float(init[k]) - 3.11) > 0.15:
+                raise RuntimeError(f"dur[{k}] {init[k]}")
+        if init[3:6] != ("4", "4", "4"):
+            raise RuntimeError(f"readyState {init[3:6]}")
+        if init[6] != "true" or init[7] != "0":
+            raise RuntimeError(f"paused/bad {init[6:]}")
+        steps.append(f"init dur {init[0]}/{init[1]}/"
+                     f"{init[2]} ready 4/4/4")
+        for want in ("AAC2 lm ha dur=3.11",
+                     "AAC2 lm hb dur=3.11",
+                     "AAC2 lm hc dur=3.11",
+                     "AAC2 bad error ready=0",
+                     "AAC2 ev play paused=false",
+                     "AAC2 ha playing paused=false",
+                     "AAC2 hb playing paused=false",
+                     "AAC2 hc playing paused=false"):
+            if f"UI JS log {want}" not in log_all():
+                raise RuntimeError(f"missing {want}")
+        ct1 = float(jsval("AAC2", r"ha ct1=([\d.]+)"))
+        if not (0.6 < ct1 < 2.4):
+            raise RuntimeError(f"ct1 {ct1}")
+        fr = jsval("AAC2",
+                   r"ha frozen ct=([\d.]+) d=([\d.]+)")
+        if abs(float(fr[1])) > 0.06:
+            raise RuntimeError(f"pause not frozen {fr[1]}")
+        seek = float(jsval("AAC2", r"ha seek ct=([\d.]+)"))
+        if abs(seek - 2.4) > 0.06:
+            raise RuntimeError(f"seek ct {seek}")
+        end = jsval("AAC2",
+                    r"ev ended ct=([\d.]+) paused=(\w+) "
+                    r"ended=(\w+) tu=(\d+)")
+        if end[1] != "true" or end[2] != "true":
+            raise RuntimeError(f"ended state {end}")
+        if int(end[3]) < 1:
+            raise RuntimeError("no timeupdate events")
+        sct = float(jsval("AAC2", r"hb ct=([\d.]+)"))
+        hct = float(jsval("AAC2", r"hc ct=([\d.]+)"))
+        if not (0.4 < sct < 2.0):
+            raise RuntimeError(f"h2 ct {sct}")
+        if not (0.4 < hct < 2.0):
+            raise RuntimeError(f"h3 ct {hct}")
+        steps.append(f"transport ct1={ct1} "
+                     f"frozen d={fr[1]} seek={seek} "
+                     f"ended tu={end[3]} h2ct={sct} "
+                     f"h3ct={hct}")
+        time.sleep(0.5)
+        ppm = f"/tmp/{tag}-page.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(
+            RESULTS, f"{tag}-page.png"))
+        steps.append("page shot ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    if rc == 0:
+        try:
+            import math as _math
+            import struct as _struct
+            import wave as _wave
+            w = _wave.open(wav, "rb")
+            nch, rate = w.getnchannels(), w.getframerate()
+            raw = w.readframes(w.getnframes())
+            w.close()
+            vals = _struct.unpack(f"<{len(raw) // 2}h", raw)
+            mono = vals[::nch] if nch > 1 else vals
+            win = max(1, rate // 2)
+
+            def tone_amp(freq):
+                k = 2 * _math.cos(
+                    2 * _math.pi * freq / rate)
+                best = 0.0
+                for i in range(0, max(1, len(mono) - win),
+                               win // 2):
+                    s1 = s2 = 0.0
+                    for v in mono[i:i + win]:
+                        s0 = v + k * s1 - s2
+                        s2, s1 = s1, s0
+                    amp = _math.sqrt(
+                        max(0.0, s1 * s1 + s2 * s2 -
+                            k * s1 * s2)) * 2 / win
+                    best = max(best, amp)
+                return best
+
+            amps = {f: tone_amp(f)
+                    for f in (880, 440, 660, 550)}
+            steps.append(
+                f"capture {len(mono) / rate:.1f}s " +
+                " ".join(f"amp{f}={a:.0f}"
+                         for f, a in amps.items()))
+            for f, a in amps.items():
+                if a < 500:
+                    raise RuntimeError(
+                        f"{f} Hz not captured")
+        except Exception as e:
+            steps.append(f"FAIL capture {e}")
+            rc = 1
+    print("UI DRIVE AAC2 " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 def main_media2():
     """MEDIA-S2: MPEG-2/2.5 MP3 + playbackRate +
     buffered/seekable + canPlayType.
@@ -27954,7 +28185,7 @@ def main_media2():
         cpt_a = jsval("M2", r"cptA (\S+)")
         want_a = ("maybe,probably,maybe,probably,maybe,"
                   "probably,probably,probably,-,probably,"
-                  "probably,maybe,probably,-,-,-,-,-,-,-")
+                  "probably,maybe,probably,probably,-,-,-,-,-,-")
         if cpt_a != want_a:
             raise RuntimeError(f"cptA {cpt_a}")
         cpt_v = jsval("M2", r"cptV (\S+)")
@@ -35694,6 +35925,8 @@ if __name__ == "__main__":
         sys.exit(main_flac())
     if len(sys.argv) > 1 and sys.argv[1] == "aac":
         sys.exit(main_aac())
+    if len(sys.argv) > 1 and sys.argv[1] == "aac2":
+        sys.exit(main_aac2())
     if len(sys.argv) > 1 and sys.argv[1] == "video":
         sys.exit(main_video())
     if len(sys.argv) > 1 and sys.argv[1] == "storage":

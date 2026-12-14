@@ -5992,7 +5992,8 @@ static JSValue js_el_media_canplay(JSContext *ctx,
     static const char *const opus_codecs[] = { "opus", 0 };
     static const char *const flac_codecs[] = { "flac", 0 };
     static const char *const aac_codecs[] = {
-        "mp4a.40.2", 0
+        "mp4a.40.2", "mp4a.40.5",
+        "mp4a.40.29", 0
     };
     static const char *const webm_codecs[] = {
         "vp8", "opus", "vorbis", 0

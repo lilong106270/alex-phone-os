@@ -1611,7 +1611,7 @@
 
 **门禁全过**：默认构建 MD5 `07ff86acf3959c10ec7373ac93488b9a`、s8 带参真跑 diff 零、字库 MD5 `ce9d3ff55674695d9c436a55e7111f0c` 零新字、无 aarch64 QEMU 残留、longos-419 未动。UI 构建 40,108,360 B／MD5 `28829a5d2c8bfadb65bd4fcf94824be2`（复建逐字节复现），存 `state/aac-s1/Image-aac-s1-final`，盘上 Image 即此构建。**无新包**（商店仍 23 包）。
 
-**残余**：HE-AAC SBR/PS 仍明标拒绝（后续项）；MPEG-2/2.5 MP3 仍拒绝（**MEDIA-S2 已销账，见下节**）；PNS 波形与 ffmpeg 参考不相关（能量正确）；MP4 edit list/priming 不修剪；ADTS CRC 不验；非流式三上限同前（源 ≤256 KiB、PCM ≤60 s、单播）；真机出声归真机线。**音频格式至此全通：WAV/MP3/Opus/Vorbis/FLAC/AAC-LC。**商店仍 23 包、无新包。
+**残余**：HE-AAC SBR/PS 仍明标拒绝（**AAC-S2 已销账，见下节**）；MPEG-2/2.5 MP3 仍拒绝（**MEDIA-S2 已销账，见下节**）；PNS 波形与 ffmpeg 参考不相关（能量正确）；MP4 edit list/priming 不修剪；ADTS CRC 不验；非流式三上限同前（源 ≤256 KiB、PCM ≤60 s、单播）；真机出声归真机线。**音频格式至此全通：WAV/MP3/Opus/Vorbis/FLAC/AAC-LC。**商店仍 23 包、无新包。
 
 ## MEDIA-S2 媒体抛光包（2026-12-14 收官，MEDIA-S1/VIDEO-S1 残余「MPEG-2/2.5 不解码、无 playbackRate/buffered/seekable/canPlayType」合批销账）
 
@@ -1670,3 +1670,19 @@
 **门禁全过**：默认构建 MD5 `07ff86acf3959c10ec7373ac93488b9a`、s8 带参真跑 diff 零、字库 MD5 `ce9d3ff55674695d9c436a55e7111f0c` 零新字、无 aarch64 QEMU 残留、longos-419 未动。UI 构建 40,234,352 B／MD5 `b7421a1d239ff231998aba25e12a72a7`（门禁复建逐字节复现、与回归构建一致），存 `state/webgl-s1/Image-webgl-s1-final`，盘上 Image 即此构建。**无新包**（商店仍 23 包）。
 
 **残余**：roundRect 未做；CanvasPattern setTransform 不生效（S3 残余不变）；WebGL 子集边界如上明标（无 AA/stencil/扩展/mipmap/cube 纹理/struct、int 骑 float、纹理元素源未接、bindAttribLocation 不生效、性能约 3 fps@480² TCG）。**浏览器图形至此：Canvas 2D 全通＋WebGL 1.0 软件子集。**
+
+## AAC-S2 HE-AAC SBR/PS（2026-12-15 收官，AAC-S1 残余「HE-AAC 明标拒绝」销账）
+
+只进 BUILD_UI 路径：`arm64-p1/aacdec.c`（SBR/PS 解码，单 TU）、`arm64-p1/sbrtab.h`（规范常量表，`state/aac-s2/gen-sbr-tables.py` 生成）、`arm64-p1/jsrun.c`（canPlayType 放开 mp4a.40.5/40.29）、`tools/web-test-site.py`（/aac2.html＋h1/h2/h3 夹具）、`arm64-p1/ui-drive.py`（aac2 模式、media2 期望同步）。默认构建与 s8 路径零接触。
+
+**SBR 解码**：QMF 分析/合成（64 带 dual-rate、32 带 downsampled）、HF 生成（patch 拷贝＋逆滤波 LPC α0/α1＋chirp bw 平滑）、包络调整（per-subband E/Q、limiter 增益封顶、gain_boost、5 抽头增益平滑、瞬态 env 只加正弦）、噪声/正弦添加（噪声伪随机单位相量能量正确波形不相关，同 PNS 口径明标；正弦相位奇偶交替近似）；grid 四类（FIXFIX/FIXVAR/VARFIX/VARVAR）、耦合/未耦合 CPE、balance、harmonic、extended data；频带表按规范公式（k0/k2/master/lo/noise/limiter/patch）。**PS 解码**：hybrid 分析（34 带 QMF0→12/1→8/2→4/3→4/4→4＋直通=91；20 带 QMF0→6/1→2/2→2＋直通=71，13 抽头对称复滤波、合成子带求和）、去相关器（3 link 全通＋分数延迟、transient gain peak-decay 平滑、固定延迟带）、IID/ICC HA/HB 混合矩阵逐 slot 线性插值、IPD/OPD pd 平滑旋转、参数带 remap（10/20/34 互转）。**信令**：ADTS/MP4 隐式（首帧 FIL SBR 载荷检测、输出率翻倍）＋显式 ASC AOT=5/29（downsampled、PS 输出双声道）；canPlayType 放开 mp4a.40.5 与 mp4a.40.29（任务点名 40.5，40.29 同步放开如实回答）。
+
+**规范常量 provenance**：清华源 deb-src FFmpeg 6.1.1 只抽 ISO 14496-3 规范常量/公式口径（Huffman 码本、QMF 窗、PS 原型滤波/IID 去量化/fractional delay、grid/频带/patch/元素顺序公式），不抄解码代码，实现自写；gen 脚本断言 Kraft/前缀自由/QMF 对称、重跑逐字节稳定（sbrtab.h MD5 b80b3405eaadc4e72bae88f21fc5c30a）。
+
+**宿主对拍**（`state/aac-s2/compare.py`，上游 fdk-aac 2.0.3 编码夹具——Ubuntu fdk-aac-free 专利裁剪拒 HE profile，故自编上游库＋`state/aac-s2/he_enc.c`；ffmpeg 参考，mono s16 best-lag corr/amp/relRMS）：**20/20 解码**。HE v1：stereo32 corr 0.9848 amp 1.002、stereo48 0.9912、48kHz64k 0.9958、mono24 0.9893、noise24/48 0.9741/0.9764、voice24 0.9963、clicks32 0.8774 amp 1.088、chirp32 0.8781、32kHz 0.9889；HE v2 PS：stereo24 0.9743 amp 0.895、noise24 0.7134 amp 0.957（PS 去相关噪声 mono 下混波形本就不相关，能量口径 amp 如实）、voice18 0.9251、48kHz32k 0.9608；MP4 explicit/implicit/PS explicit/downsampled/noise explicit 0.9847/0.9847/0.9742/0.9221/0.9740；LC 回归 0.9846。SBR v1 lag 恒 384 样本（QMF 链时延比 ffmpeg 多 6 slot，未做时延补偿，明标残余；PS 路 lag≈0）。负样本：Main/SSR/LTP 改 profile 位 probe-error -2 拒绝、garbage -1、截断 200 B 解完整帧干净停尾。
+
+**客机**：新 `aac2` 模式 PASS（`logs/parallel-aac2-serial.log`、`results/parallel-aac2-{page.png,capture.wav}`）：h1.aac（880 Hz stereo HE v1 ADTS 32k 隐式）＋h2.aac（440 L/660 R HE v2 PS ADTS 24k）＋h3.m4a（550 Hz HE v1 MP4 explicit）解码、bad.aac Main 拒绝；canPlayType 40.2/40.5/40.29 probably、40.1 拒绝、audio/aac maybe；init duration 3.11/3.11/3.11、readyState 4/4/4、badReady=0；transport ct1=1.0、pause 冻结 d=0、seek 2.4、ended tu=5、h2/h3 ct=0.5/0.5；捕获 4.0 s Goertzel amp880=15304/amp440=7934/amp660=6981/amp550=15852。aac/media2 交叉 PASS（media2 canPlayType 矩阵期望同步 40.5→probably）。
+
+**回归**：107 模式（106 驱动＋default）**93 PASS＋13 环境单列、零未解释 FAIL**（css3–9/flexprobe/table/https err=cert 族、ime/search Bing 族、sattiles 瓦片上游；ws 批内 FAIL 单跑第三次转 PASS，adj 日志在 state/aac-s2/adj*-ws.log；VM 三度换代工具链恢复＋孤儿夹具进程占端口两桩，凭 regress.json 检查点断点续跑同一构建 c60b34bf…，假失败记录清后重跑）。门禁全过（默认构建 MD5 07ff86acf3959c10ec7373ac93488b9a 不变、run-shell.sh 带 logfile 真跑 s8 diff 零、字库 font_data.h MD5 ce9d3ff55674695d9c436a55e7111f0c 未动零新字、无 aarch64 QEMU 残留、longos-419 未动）。UI 构建 40,279,440 B／MD5 c60b34bf4711c58a53560562afe345a0（门禁复建复现），存 state/aac-s2/Image-aac-s2-final。**无新包**（商店仍 23 包、邮箱 mail 1.4）。
+
+**残余**：SBR v1 输出时延比 ffmpeg 多 384 样本未补偿（PS 路≈0）；SBR 噪声/正弦波形不相关（能量正确）；PS 声道能量比未经独立验证（客机 mono 下混）；SBR 中途出现/消失不特殊处理；960 帧长/LATM/CCE/Main/SSR/LTP 仍明标拒绝；MP4 priming 不修剪；非流式三上限同前。**音频格式全通：WAV/MP3（含 MPEG-2/2.5）/Opus/Vorbis/FLAC/AAC-LC/HE-AAC v1+v2。**
