@@ -38181,7 +38181,19 @@ static void web_img_block(const char *src_raw,
    gradients with premultiplied stop interpolation,
    patterns), a clip mask intersected into every
    composite, and raw pixel read/write for
-   getImageData/putImageData. */
+   getImageData/putImageData.
+   CANVAS-S3 adds the full globalCompositeOperation
+   set (11 Porter-Duff + 15 blend modes, premultiplied
+   integer formulas) and shadows: the shape's alpha
+   mask (paint alpha x globalAlpha x coverage) is
+   blurred (3 separable box passes approximating a
+   Gaussian with sigma = shadowBlur/2 device px,
+   shadowBlur capped at 128), offset in device space
+   (the transform does not apply, per spec) and
+   composited source-over in shadowColor under the
+   shape, clipped by the clip mask. clearRect keeps
+   its destination-out behaviour regardless of the
+   composite op and casts no shadow. */
 static u16 web_canvas_cov[WEB_CANVAS_POOL_PX];
 static u32 web_canvas_snap[WEB_CANVAS_POOL_PX];
 
@@ -38208,6 +38220,15 @@ struct dom_canvas_paint {
     int src_node;
     int repeat;
     int m[6];
+    /* CANVAS-S3: comp 0 = source-over (the zeroed
+       descriptor SVG builds), 1..10 the other
+       Porter-Duff ops, 11..25 blend modes (table in
+       web_canvas_blend). shadow_* are device-space:
+       blur/offset in milli-pixels, rgba straight. */
+    int comp;
+    u32 shadow_rgba;
+    int shadow_blur;
+    int shadow_dx, shadow_dy;
 };
 
 /* CANVAS-S2: clip mask. One mask buffer, owned by one
@@ -38449,48 +38470,419 @@ static struct web_canvas *web_canvas_of(int node)
     return &web_canvases[slot];
 }
 
-/* source-over one pixel: straight-alpha src (packed
-   RGBA) scaled by alpha255 (globalAlpha) and cov255
-   (geometric coverage) over the surface pixel */
+static int web_canvas_floordiv1000(int v);
+
+/* CANVAS-S3 composite op codes (jsrun.c mirrors):
+   0 source-over, 1 source-in, 2 source-out,
+   3 source-atop, 4 destination-over, 5 destination-in,
+   6 destination-out, 7 destination-atop, 8 lighter,
+   9 copy, 10 xor, 11 multiply, 12 screen, 13 overlay,
+   14 darken, 15 lighten, 16 color-dodge,
+   17 color-burn, 18 hard-light, 19 soft-light,
+   20 difference, 21 exclusion, 22 hue, 23 saturation,
+   24 color, 25 luminosity. Ops 1/5/7/9 change pixels
+   the shape does not cover (they erase outside it);
+   the draw entries widen their loop to the whole
+   canvas for those. */
+static int web_canvas_comp_erases(int comp)
+{
+    return comp == 1 || comp == 5 || comp == 7 ||
+           comp == 9;
+}
+
+/* W3C blend helpers on straight channels 0..255 */
+static int web_blend_lum(int r, int g, int b)
+{
+    return (30 * r + 59 * g + 11 * b) / 100;
+}
+static void web_blend_clip_color(int *c)
+{
+    int l = web_blend_lum(c[0], c[1], c[2]);
+    int n = c[0], x = c[0], i;
+    for (i = 1; i < 3; i++) {
+        if (c[i] < n)
+            n = c[i];
+        if (c[i] > x)
+            x = c[i];
+    }
+    if (n < 0 && l > n)
+        for (i = 0; i < 3; i++)
+            c[i] = l + (c[i] - l) * l / (l - n);
+    x = c[0];
+    for (i = 1; i < 3; i++)
+        if (c[i] > x)
+            x = c[i];
+    if (x > 255 && x > l)
+        for (i = 0; i < 3; i++)
+            c[i] = l + (c[i] - l) * (255 - l) / (x - l);
+}
+static void web_blend_set_lum(int *c, int l)
+{
+    int d = l - web_blend_lum(c[0], c[1], c[2]), i;
+    for (i = 0; i < 3; i++)
+        c[i] += d;
+    web_blend_clip_color(c);
+}
+static int web_blend_sat(const int *c)
+{
+    int n = c[0], x = c[0], i;
+    for (i = 1; i < 3; i++) {
+        if (c[i] < n)
+            n = c[i];
+        if (c[i] > x)
+            x = c[i];
+    }
+    return x - n;
+}
+static void web_blend_set_sat(int *c, int s)
+{
+    /* order channels by value, rescale the middle */
+    int idx[3] = {0, 1, 2}, i, j;
+    for (i = 0; i < 3; i++)
+        for (j = i + 1; j < 3; j++)
+            if (c[idx[j]] < c[idx[i]]) {
+                int t = idx[i];
+                idx[i] = idx[j];
+                idx[j] = t;
+            }
+    if (c[idx[2]] > c[idx[0]])
+        c[idx[1]] = (c[idx[1]] - c[idx[0]]) * s /
+                    (c[idx[2]] - c[idx[0]]);
+    else
+        c[idx[1]] = 0;
+    c[idx[2]] = s;
+    c[idx[0]] = 0;
+}
+/* blend function B(cb, cs) per channel for the separable
+   modes; non-separable modes write all three via out */
+static int web_blend_chan(int comp, int cb, int cs)
+{
+    switch (comp) {
+    case 11: /* multiply */
+        return cb * cs / 255;
+    case 12: /* screen */
+        return 255 - (255 - cb) * (255 - cs) / 255;
+    case 13: /* overlay */
+        return cb <= 127 ? 2 * cb * cs / 255
+                         : 255 - 2 * (255 - cb) *
+                                     (255 - cs) / 255;
+    case 14: /* darken */
+        return cb < cs ? cb : cs;
+    case 15: /* lighten */
+        return cb > cs ? cb : cs;
+    case 16: /* color-dodge */
+        if (cb == 0)
+            return 0;
+        if (cs >= 255)
+            return 255;
+        cb = cb * 255 / (255 - cs);
+        return cb > 255 ? 255 : cb;
+    case 17: /* color-burn */
+        if (cb >= 255)
+            return 255;
+        if (cs == 0)
+            return 0;
+        cb = 255 - (255 - cb) * 255 / cs;
+        return cb < 0 ? 0 : cb;
+    case 18: /* hard-light */
+        return cs <= 127 ? 2 * cb * cs / 255
+                         : 255 - 2 * (255 - cb) *
+                                     (255 - cs) / 255;
+    case 19: { /* soft-light */
+        if (cs <= 127)
+            return cb - (255 - 2 * cs) * cb * (255 - cb) /
+                            255 / 255;
+        {
+            int xm = cb * 1000 / 255, dm;
+            if (xm <= 250)
+                dm = ((16 * xm - 12000) * xm / 1000 +
+                      4000) *
+                     xm / 1000;
+            else
+                dm = (int)isqrt64((u64)xm * 1000);
+            return cb + (2 * cs - 255) *
+                            (dm * 255 / 1000 - cb) / 255;
+        }
+    }
+    case 20: /* difference */
+        return cb > cs ? cb - cs : cs - cb;
+    default: /* 21 exclusion */
+        return cb + cs - 2 * cb * cs / 255;
+    }
+}
+
+/* composite one pixel: straight-alpha src (packed RGBA)
+   scaled by alpha255 (globalAlpha) and cov255
+   (geometric coverage x clip) against the surface
+   pixel under composite op comp. Premultiplied integer
+   formulas throughout. */
 static void web_canvas_blend(struct web_canvas *C, int x,
                              int y, u32 rgba, int alpha255,
-                             int cov255)
+                             int cov255, int comp)
 {
     u32 *dstp, d;
-    int sa, da, outa;
+    int sa, da, outa, fs, fb, i;
+    int cs[3], cb[3], co[3];
     if (C->off < 0 || x < 0 || y < 0 || x >= C->w ||
         y >= C->h)
         return;
     sa = (int)((rgba >> 24) & 0xFF) * alpha255 / 255;
     sa = sa * cov255 / 255;
-    if (sa <= 0)
+    if (sa <= 0 && !web_canvas_comp_erases(comp))
         return;
     dstp = &web_canvas_pool[C->off + y * C->w + x];
-    if (sa >= 255) {
+    d = *dstp;
+    da = (int)((d >> 24) & 0xFF);
+    if (comp == 0 && sa >= 255) {
         *dstp = rgba | 0xFF000000u;
         return;
     }
-    d = *dstp;
-    da = (int)((d >> 24) & 0xFF);
-    outa = sa + da * (255 - sa) / 255;
+    for (i = 0; i < 3; i++) {
+        cs[i] = (int)((rgba >> (16 - 8 * i)) & 0xFF) * sa /
+                255;
+        cb[i] = (int)((d >> (16 - 8 * i)) & 0xFF) * da /
+                255;
+    }
+    if (comp >= 11) {
+        /* blend: co = (1-ab)cs + as*ab*B + (1-as)cb */
+        int b[3];
+        if (comp <= 21) {
+            for (i = 0; i < 3; i++)
+                b[i] = web_blend_chan(
+                    comp,
+                    da ? cb[i] * 255 / da : 0,
+                    sa ? cs[i] * 255 / sa : 0);
+        } else {
+            int s[3], k[3];
+            for (i = 0; i < 3; i++) {
+                s[i] = sa ? cs[i] * 255 / sa : 0;
+                k[i] = da ? cb[i] * 255 / da : 0;
+                b[i] = s[i];
+            }
+            if (comp == 22) { /* hue */
+                web_blend_set_sat(b, web_blend_sat(k));
+                web_blend_set_lum(
+                    b, web_blend_lum(k[0], k[1], k[2]));
+            } else if (comp == 23) { /* saturation */
+                b[0] = k[0];
+                b[1] = k[1];
+                b[2] = k[2];
+                web_blend_set_sat(b, web_blend_sat(s));
+                web_blend_set_lum(
+                    b, web_blend_lum(k[0], k[1], k[2]));
+            } else if (comp == 24) { /* color */
+                web_blend_set_lum(
+                    b, web_blend_lum(k[0], k[1], k[2]));
+            } else { /* luminosity */
+                b[0] = k[0];
+                b[1] = k[1];
+                b[2] = k[2];
+                web_blend_set_lum(
+                    b, web_blend_lum(s[0], s[1], s[2]));
+            }
+            for (i = 0; i < 3; i++) {
+                if (b[i] < 0)
+                    b[i] = 0;
+                if (b[i] > 255)
+                    b[i] = 255;
+            }
+        }
+        outa = sa + da - sa * da / 255;
+        for (i = 0; i < 3; i++)
+            co[i] = ((255 - da) * cs[i] +
+                     sa * da / 255 * b[i] +
+                     (255 - sa) * cb[i]) /
+                    255;
+    } else {
+        switch (comp) {
+        case 1: fs = da; fb = 0; break;
+        case 2: fs = 255 - da; fb = 0; break;
+        case 3: fs = da; fb = 255 - sa; break;
+        case 4: fs = 255 - da; fb = 255; break;
+        case 5: fs = 0; fb = sa; break;
+        case 6: fs = 0; fb = 255 - sa; break;
+        case 7: fs = 255 - da; fb = sa; break;
+        case 8: fs = 255; fb = 255; break;
+        case 9: fs = 255; fb = 0; break;
+        case 10: fs = 255 - da; fb = 255 - sa; break;
+        default: fs = 255; fb = 255 - sa; break;
+        }
+        outa = (fs * sa + fb * da) / 255;
+        if (outa > 255)
+            outa = 255;
+        for (i = 0; i < 3; i++) {
+            co[i] = (fs * cs[i] + fb * cb[i]) / 255;
+            if (co[i] > 255)
+                co[i] = 255;
+        }
+    }
     if (outa <= 0) {
         *dstp = 0;
         return;
     }
-    {
-        int sr = (int)((rgba >> 16) & 0xFF);
-        int sg = (int)((rgba >> 8) & 0xFF);
-        int sb = (int)(rgba & 0xFF);
-        int dr = (int)((d >> 16) & 0xFF);
-        int dg = (int)((d >> 8) & 0xFF);
-        int db = (int)(d & 0xFF);
-        int keep = da * (255 - sa);
-        int r = (sr * sa * 255 + dr * keep) / (outa * 255);
-        int g = (sg * sa * 255 + dg * keep) / (outa * 255);
-        int b = (sb * sa * 255 + db * keep) / (outa * 255);
-        *dstp = ((u32)outa << 24) | ((u32)r << 16) |
-                ((u32)g << 8) | (u32)b;
+    for (i = 0; i < 3; i++) {
+        co[i] = co[i] * 255 / outa;
+        if (co[i] > 255)
+            co[i] = 255;
     }
+    *dstp = ((u32)outa << 24) | ((u32)co[0] << 16) |
+            ((u32)co[1] << 8) | (u32)co[2];
+}
+
+/* CANVAS-S3 shadow mask buffers, canvas-indexed */
+static u8 web_canvas_shmask[WEB_CANVAS_POOL_PX];
+static u8 web_canvas_shtmp[WEB_CANVAS_POOL_PX];
+
+static int web_canvas_shadow_active(
+    const struct dom_canvas_paint *P)
+{
+    return P && ((P->shadow_rgba >> 24) & 0xFF) > 0;
+}
+
+/* one separable box-blur pass pair (H then V) of radius
+   r over the bbox, mask <-> tmp */
+static void web_canvas_box_blur(struct web_canvas *C,
+                                int bx0, int by0, int bx1,
+                                int by1, int r)
+{
+    int x, y, k, sum, n = 2 * r + 1;
+    for (y = by0; y < by1; y++) {
+        sum = 0;
+        for (k = -r; k <= r; k++) {
+            int sx = bx0 + k;
+            if (sx < bx0)
+                sx = bx0;
+            if (sx >= bx1)
+                sx = bx1 - 1;
+            sum += web_canvas_shmask[y * C->w + sx];
+        }
+        for (x = bx0; x < bx1; x++) {
+            int xa = x - r, xb = x + r + 1;
+            web_canvas_shtmp[y * C->w + x] =
+                (u8)(sum / n);
+            if (xa < bx0)
+                xa = bx0;
+            if (xb >= bx1)
+                xb = bx1 - 1;
+            sum += web_canvas_shmask[y * C->w + xb] -
+                   web_canvas_shmask[y * C->w + xa];
+        }
+    }
+    for (x = bx0; x < bx1; x++) {
+        sum = 0;
+        for (k = -r; k <= r; k++) {
+            int sy = by0 + k;
+            if (sy < by0)
+                sy = by0;
+            if (sy >= by1)
+                sy = by1 - 1;
+            sum += web_canvas_shtmp[sy * C->w + x];
+        }
+        for (y = by0; y < by1; y++) {
+            int ya = y - r, yb = y + r + 1;
+            web_canvas_shmask[y * C->w + x] =
+                (u8)(sum / n);
+            if (ya < by0)
+                ya = by0;
+            if (yb >= by1)
+                yb = by1 - 1;
+            sum += web_canvas_shtmp[yb * C->w + x] -
+                   web_canvas_shtmp[ya * C->w + x];
+        }
+    }
+}
+
+/* draw the shadow for a mask the caller filled over
+   [bx0,bx1) x [by0,by1) (canvas coords, already
+   clipped): blur, offset (bilinear, fractional device
+   px), composite source-over in shadowColor under the
+   shape, subject to the clip mask. The mask outside
+   the shape bbox is treated as zero. */
+static void web_canvas_shadow_draw(
+    struct web_canvas *C, const struct dom_canvas_paint *P,
+    int bx0, int by0, int bx1, int by1)
+{
+    int blur = P->shadow_blur / 1000;
+    int r, ex0, ey0, ex1, ey1, x, y, pass;
+    int dxm = P->shadow_dx, dym = P->shadow_dy;
+    int ox0, oy0, ox1, oy1;
+    if (blur < 0)
+        blur = 0;
+    if (blur > 128)
+        blur = 128; /* stated performance cap */
+    r = blur / 2;
+    if (bx1 <= bx0 || by1 <= by0)
+        return;
+    /* expanded mask region (blur reach), clipped */
+    ex0 = bx0 - 3 * r - 1;
+    ey0 = by0 - 3 * r - 1;
+    ex1 = bx1 + 3 * r + 1;
+    ey1 = by1 + 3 * r + 1;
+    if (ex0 < 0)
+        ex0 = 0;
+    if (ey0 < 0)
+        ey0 = 0;
+    if (ex1 > C->w)
+        ex1 = C->w;
+    if (ey1 > C->h)
+        ey1 = C->h;
+    /* zero the margin ring the caller did not fill */
+    for (y = ey0; y < ey1; y++)
+        for (x = ex0; x < ex1; x++)
+            if (x < bx0 || x >= bx1 || y < by0 ||
+                y >= by1)
+                web_canvas_shmask[y * C->w + x] = 0;
+    if (r > 0)
+        for (pass = 0; pass < 3; pass++)
+            web_canvas_box_blur(C, ex0, ey0, ex1, ey1, r);
+    /* composite region: mask region shifted by offset */
+    ox0 = ex0 + dxm / 1000 - 1;
+    oy0 = ey0 + dym / 1000 - 1;
+    ox1 = ex1 + dxm / 1000 + 2;
+    oy1 = ey1 + dym / 1000 + 2;
+    if (ox0 < 0)
+        ox0 = 0;
+    if (oy0 < 0)
+        oy0 = 0;
+    if (ox1 > C->w)
+        ox1 = C->w;
+    if (oy1 > C->h)
+        oy1 = C->h;
+    for (y = oy0; y < oy1; y++)
+        for (x = ox0; x < ox1; x++) {
+            /* bilinear mask sample at (x-dx, y-dy) */
+            int sxm = x * 1000 - dxm, sym = y * 1000 - dym;
+            int sx = web_canvas_floordiv1000(sxm);
+            int sy = web_canvas_floordiv1000(sym);
+            int fx = sxm - sx * 1000, fy = sym - sy * 1000;
+            int v00 = 0, v10 = 0, v01 = 0, v11 = 0, m, cov;
+            if (sx >= ex0 && sx < ex1 && sy >= ey0 &&
+                sy < ey1)
+                v00 = web_canvas_shmask[sy * C->w + sx];
+            if (sx + 1 >= ex0 && sx + 1 < ex1 &&
+                sy >= ey0 && sy < ey1)
+                v10 = web_canvas_shmask[sy * C->w + sx + 1];
+            if (sx >= ex0 && sx < ex1 && sy + 1 >= ey0 &&
+                sy + 1 < ey1)
+                v01 =
+                    web_canvas_shmask[(sy + 1) * C->w + sx];
+            if (sx + 1 >= ex0 && sx + 1 < ex1 &&
+                sy + 1 >= ey0 && sy + 1 < ey1)
+                v11 = web_canvas_shmask[(sy + 1) * C->w +
+                                        sx + 1];
+            m = (v00 * (1000 - fx) * (1000 - fy) +
+                 v10 * fx * (1000 - fy) +
+                 v01 * (1000 - fx) * fy + v11 * fx * fy) /
+                1000000;
+            if (!m)
+                continue;
+            cov = m * web_canvas_clip_at(C, x, y) / 255;
+            if (!cov)
+                continue;
+            web_canvas_blend(C, x, y, P->shadow_rgba, 255,
+                             cov, 0);
+        }
+    g_web_canvas_dirty = 1;
 }
 
 /* destination-out (clearRect): coverage eats alpha */
@@ -38776,33 +39168,66 @@ static u32 web_canvas_paint_at(
 }
 
 /* composite the coverage bbox: mode 0 = paint,
-   mode 1 = erase. Coverage is scaled by the clip
-   mask (CANVAS-S2) before compositing. */
+   mode 1 = erase (clearRect: no shadow, no composite
+   op). Coverage is scaled by the clip mask (CANVAS-S2)
+   before compositing. CANVAS-S3: paint mode casts the
+   shadow first (mask from raw coverage x paint alpha
+   x globalAlpha; the clip applies at shadow composite
+   time) and composites under P->comp; the four
+   erase-outside ops widen the loop to the whole
+   canvas, still respecting the clip mask. */
 static void web_canvas_cov_apply(
     struct web_canvas *C, int x0, int y0, int x1, int y1,
     int mode, const struct dom_canvas_paint *P,
     int alpha255)
 {
-    int x, y;
-    if (mode == 0)
+    int x, y, lx0 = x0, ly0 = y0, lx1 = x1, ly1 = y1;
+    if (mode == 0) {
         web_canvas_paint_prepare(C, P);
-    for (y = y0; y < y1; y++)
-        for (x = x0; x < x1; x++) {
-            int n = web_canvas_cov_count(
-                web_canvas_cov[y * C->w + x]);
-            int cov;
-            if (!n)
-                continue;
-            cov = n * 255 / 16;
-            cov = cov * web_canvas_clip_at(C, x, y) / 255;
-            if (!cov)
-                continue;
-            if (mode == 1)
-                web_canvas_erase(C, x, y, cov);
-            else
+        if (web_canvas_shadow_active(P)) {
+            for (y = y0; y < y1; y++)
+                for (x = x0; x < x1; x++) {
+                    int n = web_canvas_cov_count(
+                        web_canvas_cov[y * C->w + x]);
+                    int a = n * 255 / 16;
+                    a = a * alpha255 / 255;
+                    a = a *
+                        (int)((web_canvas_paint_at(C, P, x,
+                                                   y) >>
+                               24) &
+                              0xFF) /
+                        255;
+                    web_canvas_shmask[y * C->w + x] =
+                        (u8)a;
+                }
+            web_canvas_shadow_draw(C, P, x0, y0, x1, y1);
+        }
+        if (web_canvas_comp_erases(P->comp)) {
+            lx0 = 0;
+            ly0 = 0;
+            lx1 = C->w;
+            ly1 = C->h;
+        }
+    }
+    for (y = ly0; y < ly1; y++)
+        for (x = lx0; x < lx1; x++) {
+            int cov = 0, clip;
+            if (x >= x0 && x < x1 && y >= y0 && y < y1)
+                cov = web_canvas_cov_count(
+                          web_canvas_cov[y * C->w + x]) *
+                      255 / 16;
+            clip = web_canvas_clip_at(C, x, y);
+            cov = cov * clip / 255;
+            if (mode == 1) {
+                if (cov)
+                    web_canvas_erase(C, x, y, cov);
+            } else if (cov ||
+                       (web_canvas_comp_erases(P->comp) &&
+                        clip > 0)) {
                 web_canvas_blend(
                     C, x, y, web_canvas_paint_at(C, P, x, y),
-                    alpha255, cov);
+                    alpha255, cov, P->comp);
+            }
         }
     g_web_canvas_dirty = 1;
 }
@@ -39295,6 +39720,8 @@ void dom_canvas_text(int node, const char *text, int x,
 {
     struct web_canvas *C = web_canvas_of(node);
     int tw, ox, oy, sxm, sym, cx;
+    int gw, gh, bx0, by0, bx1, by1, px, py;
+    int lx0, ly0, lx1, ly1;
     const char *p;
     if (!C || C->off < 0 || font_milli <= 0)
         return;
@@ -39319,113 +39746,21 @@ void dom_canvas_text(int node, const char *text, int x,
         sxm = 1000;
     if (sym <= 0)
         sym = 1000;
-    /* device-space origin in milli-pixels; glyph boxes
-       derive from it so fractional origins stay put */
+    /* CANVAS-S3: stamp glyph coverage (0..255) into the
+       coverage buffer over the string bbox, so shadow
+       and composite ops share the shape-mask path with
+       fill/stroke. strokeText's band is derived from
+       the stamped coverage below. */
+    gw = (int)(((long long)tw * sxm) / 1000000) + 2;
+    gh = (int)(((long long)font_milli * sym) / 1000000) + 2;
+    web_canvas_cov_clear(
+        C, web_canvas_floordiv1000(ox) - 16,
+        web_canvas_floordiv1000(oy) - 16,
+        web_canvas_floordiv1000(ox) + gw + 16,
+        web_canvas_floordiv1000(oy) + gh + 16, &bx0, &by0,
+        &bx1, &by1);
     cx = ox;
     p = text;
-    if (stroke) {
-        /* coverage pass over the whole string bbox */
-        int gw = (int)(((long long)tw * sxm) / 1000000) + 2;
-        int gh = (int)(((long long)font_milli * sym) /
-                       1000000) +
-                 2;
-        int bx0, by0, bx1, by1, px, py, r;
-        web_canvas_cov_clear(
-            C, web_canvas_floordiv1000(ox) - 16,
-            web_canvas_floordiv1000(oy) - 16,
-            web_canvas_floordiv1000(ox) + gw + 16,
-            web_canvas_floordiv1000(oy) + gh + 16, &bx0,
-            &by0, &bx1, &by1);
-        /* stamp glyph coverage (0..255) into the buffer */
-        {
-            int gx = cx;
-            const char *q = p;
-            while (*q) {
-                u32 cp;
-                int n = utf8_next(q, &cp), w, rb, dx, dy;
-                const u8 *bmp = glyph_bmp(cp, &w, &rb);
-                int dw = (int)(((long long)w * font_milli *
-                                sxm) /
-                               36000000);
-                int dh = (int)(((long long)FONT_H *
-                                font_milli * sym) /
-                               36000000);
-                int x0 = web_canvas_floordiv1000(gx);
-                int y0 = web_canvas_floordiv1000(oy);
-                if (dw < 1)
-                    dw = 1;
-                if (dh < 1)
-                    dh = 1;
-                for (dy = 0; dy < dh; dy++)
-                    for (dx = 0; dx < dw; dx++) {
-                        int sx2 = (dx * 2 + 1) * w * 128 / dw -
-                                  128;
-                        int sy2 = (dy * 2 + 1) * FONT_H * 128 /
-                                      dh -
-                                  128;
-                        int c0 = sx2 >> 8, fx = sx2 - (c0 << 8);
-                        int r0 = sy2 >> 8, fy = sy2 - (r0 << 8);
-                        int sum =
-                            glyph_alpha(bmp, rb, w, r0, c0) *
-                                (256 - fx) * (256 - fy) +
-                            glyph_alpha(bmp, rb, w, r0,
-                                        c0 + 1) *
-                                fx * (256 - fy) +
-                            glyph_alpha(bmp, rb, w, r0 + 1,
-                                        c0) *
-                                (256 - fx) * fy +
-                            glyph_alpha(bmp, rb, w, r0 + 1,
-                                        c0 + 1) *
-                                fx * fy;
-                        int cov = (sum + 1920) / 3840;
-                        int tx = x0 + dx, ty = y0 + dy;
-                        if (tx >= bx0 && tx < bx1 &&
-                            ty >= by0 && ty < by1 &&
-                            cov > web_canvas_cov[ty * C->w +
-                                                 tx])
-                            web_canvas_cov[ty * C->w + tx] =
-                                (u16)cov;
-                    }
-                gx += (int)(((long long)(w + 2) * font_milli *
-                             sxm) /
-                            36000000) *
-                      1000;
-                q += n;
-            }
-        }
-        r = lw_milli * (sxm + sym) / 2000000;
-        if (r < 1)
-            r = 1;
-        if (r > 8)
-            r = 8;
-        for (py = by0; py < by1; py++)
-            for (px = bx0; px < bx1; px++) {
-                int own = web_canvas_cov[py * C->w + px];
-                int best = 0, ddx, ddy;
-                if (own >= 128)
-                    continue;
-                for (ddy = -r; ddy <= r; ddy++)
-                    for (ddx = -r; ddx <= r; ddx++) {
-                        int tx = px + ddx, ty = py + ddy;
-                        int v;
-                        if (tx < bx0 || tx >= bx1 ||
-                            ty < by0 || ty >= by1)
-                            continue;
-                        v = web_canvas_cov[ty * C->w + tx];
-                        if (v > best)
-                            best = v;
-                    }
-                if (best > 0)
-                    web_canvas_blend(
-                        C, px, py,
-                        web_canvas_paint_at(C, P, px, py),
-                        alpha255,
-                        best * web_canvas_clip_at(C, px, py) /
-                            255);
-            }
-        g_web_canvas_dirty = 1;
-        return;
-    }
     while (*p) {
         u32 cp;
         int n = utf8_next(p, &cp), w, rb, dx, dy;
@@ -39444,35 +39779,102 @@ void dom_canvas_text(int node, const char *text, int x,
         for (dy = 0; dy < dh; dy++)
             for (dx = 0; dx < dw; dx++) {
                 int sx2 = (dx * 2 + 1) * w * 128 / dw - 128;
-                int sy2 =
-                    (dy * 2 + 1) * FONT_H * 128 / dh - 128;
+                int sy2 = (dy * 2 + 1) * FONT_H * 128 / dh -
+                          128;
                 int c0 = sx2 >> 8, fx = sx2 - (c0 << 8);
                 int r0 = sy2 >> 8, fy = sy2 - (r0 << 8);
-                int sum = glyph_alpha(bmp, rb, w, r0, c0) *
-                              (256 - fx) * (256 - fy) +
-                          glyph_alpha(bmp, rb, w, r0, c0 + 1) *
-                              fx * (256 - fy) +
-                          glyph_alpha(bmp, rb, w, r0 + 1, c0) *
-                              (256 - fx) * fy +
-                          glyph_alpha(bmp, rb, w, r0 + 1,
-                                      c0 + 1) *
-                              fx * fy;
+                int sum =
+                    glyph_alpha(bmp, rb, w, r0, c0) *
+                        (256 - fx) * (256 - fy) +
+                    glyph_alpha(bmp, rb, w, r0, c0 + 1) * fx *
+                        (256 - fy) +
+                    glyph_alpha(bmp, rb, w, r0 + 1, c0) *
+                        (256 - fx) * fy +
+                    glyph_alpha(bmp, rb, w, r0 + 1, c0 + 1) *
+                        fx * fy;
                 int cov = (sum + 1920) / 3840;
-                if (cov > 0)
-                    web_canvas_blend(
-                        C, x0 + dx, y0 + dy,
-                        web_canvas_paint_at(C, P, x0 + dx,
-                                            y0 + dy),
-                        alpha255,
-                        cov * web_canvas_clip_at(C, x0 + dx,
-                                                 y0 + dy) /
-                            255);
+                int tx = x0 + dx, ty = y0 + dy;
+                if (tx >= bx0 && tx < bx1 && ty >= by0 &&
+                    ty < by1 &&
+                    cov > web_canvas_cov[ty * C->w + tx])
+                    web_canvas_cov[ty * C->w + tx] =
+                        (u16)cov;
             }
         cx += (int)(((long long)(w + 2) * font_milli * sxm) /
                     36000000) *
               1000;
         p += n;
     }
+    if (stroke) {
+        /* dilated-minus-filled band into shtmp */
+        int r = lw_milli * (sxm + sym) / 2000000;
+        if (r < 1)
+            r = 1;
+        if (r > 8)
+            r = 8;
+        for (py = by0; py < by1; py++)
+            for (px = bx0; px < bx1; px++) {
+                int own = web_canvas_cov[py * C->w + px];
+                int best = 0, ddx, ddy;
+                if (own < 128)
+                    for (ddy = -r; ddy <= r; ddy++)
+                        for (ddx = -r; ddx <= r; ddx++) {
+                            int tx = px + ddx,
+                                ty = py + ddy, v;
+                            if (tx < bx0 || tx >= bx1 ||
+                                ty < by0 || ty >= by1)
+                                continue;
+                            v = web_canvas_cov[ty * C->w +
+                                               tx];
+                            if (v > best)
+                                best = v;
+                        }
+                web_canvas_shtmp[py * C->w + px] = (u8)best;
+            }
+    }
+    if (web_canvas_shadow_active(P)) {
+        for (py = by0; py < by1; py++)
+            for (px = bx0; px < bx1; px++) {
+                int a = stroke
+                            ? web_canvas_shtmp[py * C->w + px]
+                            : web_canvas_cov[py * C->w + px];
+                a = a * alpha255 / 255;
+                a = a *
+                    (int)((web_canvas_paint_at(C, P, px, py) >>
+                           24) &
+                          0xFF) /
+                    255;
+                web_canvas_shmask[py * C->w + px] = (u8)a;
+            }
+        web_canvas_shadow_draw(C, P, bx0, by0, bx1, by1);
+    }
+    lx0 = bx0;
+    ly0 = by0;
+    lx1 = bx1;
+    ly1 = by1;
+    if (web_canvas_comp_erases(P->comp)) {
+        lx0 = 0;
+        ly0 = 0;
+        lx1 = C->w;
+        ly1 = C->h;
+    }
+    for (py = ly0; py < ly1; py++)
+        for (px = lx0; px < lx1; px++) {
+            int cov = 0, clip;
+            if (px >= bx0 && px < bx1 && py >= by0 &&
+                py < by1)
+                cov = stroke
+                          ? web_canvas_shtmp[py * C->w + px]
+                          : web_canvas_cov[py * C->w + px];
+            clip = web_canvas_clip_at(C, px, py);
+            cov = cov * clip / 255;
+            if (cov ||
+                (web_canvas_comp_erases(P->comp) && clip > 0))
+                web_canvas_blend(
+                    C, px, py,
+                    web_canvas_paint_at(C, P, px, py),
+                    alpha255, cov, P->comp);
+        }
     g_web_canvas_dirty = 1;
 }
 
@@ -39486,7 +39888,8 @@ void dom_canvas_text(int node, const char *text, int x,
 void dom_canvas_draw_image(int dst_node, int src_node,
                            int sx, int sy, int sw, int sh,
                            int dx, int dy, int dw, int dh,
-                           const int *m, int alpha255)
+                           const int *m, int alpha255,
+                           const struct dom_canvas_paint *P)
 {
     struct web_canvas *C = web_canvas_of(dst_node);
     struct web_canvas *SC = 0;
@@ -39606,9 +40009,26 @@ void dom_canvas_draw_image(int dst_node, int src_node,
     if (det == 0)
         return;
     {
-        int px, py;
-        for (py = by0; py < by1; py++)
-            for (px = bx0; px < bx1; px++) {
+        int px, py, pass;
+        /* CANVAS-S3: pass 0 builds the shadow mask from
+           source alpha when a shadow is active, then the
+           shadow draws; pass 1 composites the image
+           under P->comp (widened to the whole canvas
+           for the erase-outside ops). */
+        for (pass = 0; pass < 2; pass++) {
+            int lx0 = bx0, ly0 = by0, lx1 = bx1, ly1 = by1;
+            if (pass == 0 &&
+                !web_canvas_shadow_active(P))
+                continue;
+            if (pass == 1 &&
+                web_canvas_comp_erases(P->comp)) {
+                lx0 = 0;
+                ly0 = 0;
+                lx1 = C->w;
+                ly1 = C->h;
+            }
+            for (py = ly0; py < ly1; py++)
+                for (px = lx0; px < lx1; px++) {
                 long long X = px * 1000 + 500 - m[4];
                 long long Y = py * 1000 + 500 - m[5];
                 long long ux =
@@ -39622,8 +40042,22 @@ void dom_canvas_draw_image(int dst_node, int src_node,
                 int spx, spy;
                 u32 rgba;
                 if (ux < dx || ux >= dx + dw || uy < dy ||
-                    uy >= dy + dh)
+                    uy >= dy + dh) {
+                    if (pass == 0 &&
+                        px >= bx0 && px < bx1 &&
+                        py >= by0 && py < by1)
+                        web_canvas_shmask[py * C->w + px] =
+                            0;
+                    else if (pass == 1 &&
+                             web_canvas_comp_erases(
+                                 P->comp) &&
+                             web_canvas_clip_at(C, px, py) >
+                                 0)
+                        web_canvas_blend(C, px, py, 0,
+                                         alpha255, 0,
+                                         P->comp);
                     continue;
+                }
                 spx = (int)(sx + (ux - dx) * sw / dw);
                 spy = (int)(sy + (uy - dy) * sh / dh);
                 spx /= 1000;
@@ -39656,10 +40090,22 @@ void dom_canvas_draw_image(int dst_node, int src_node,
                            (((g6 << 2) | (g6 >> 4)) << 8) |
                            ((b5 << 3) | (b5 >> 2));
                 }
-                web_canvas_blend(
-                    C, px, py, rgba, alpha255,
-                    web_canvas_clip_at(C, px, py));
-            }
+                if (pass == 0) {
+                    int a = (int)((rgba >> 24) & 0xFF) *
+                            alpha255 / 255;
+                    web_canvas_shmask[py * C->w + px] =
+                        (u8)a;
+                } else {
+                    web_canvas_blend(
+                        C, px, py, rgba, alpha255,
+                        web_canvas_clip_at(C, px, py),
+                        P->comp);
+                }
+                }
+            if (pass == 0)
+                web_canvas_shadow_draw(C, P, bx0, by0, bx1,
+                                       by1);
+        }
     }
     g_web_canvas_dirty = 1;
 }

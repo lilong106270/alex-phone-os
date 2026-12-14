@@ -3330,6 +3330,432 @@ console.log("CV2 DRAWN");
 </html>
 """
 
+CANVAS3 = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Canvas3 Page</title>
+</head>
+<body>
+<h1>Canvas 2D S3</h1>
+<p id="out">canvas3 fixture</p>
+<canvas id="cv" width="900" height="1000">FALLBACKXYZ</canvas>
+<p>canvas3 end</p>
+<script>
+function ck(name, cond) {
+  console.log("CV3 " + name + "=" + (cond ? "ok" : "FAIL"));
+}
+var cv = document.getElementById("cv");
+var ctx = cv.getContext("2d");
+function mk(w, h) {
+  var c = document.createElement("canvas");
+  c.width = w; c.height = h;
+  return [c, c.getContext("2d")];
+}
+function px(g, x, y) {
+  var d = g.getImageData(x, y, 1, 1).data;
+  return [d[0], d[1], d[2], d[3]];
+}
+function near(a, b, tol) {
+  return Math.abs(a[0]-b[0]) <= tol &&
+         Math.abs(a[1]-b[1]) <= tol &&
+         Math.abs(a[2]-b[2]) <= tol &&
+         Math.abs(a[3]-b[3]) <= tol;
+}
+
+/* --- API checks --- */
+ck("defaults", ctx.globalCompositeOperation ===
+     "source-over" &&
+   ctx.shadowColor === "rgba(0, 0, 0, 0)" &&
+   ctx.shadowBlur === 0 && ctx.shadowOffsetX === 0 &&
+   ctx.shadowOffsetY === 0);
+ctx.globalCompositeOperation = "multiply";
+var compOk = ctx.globalCompositeOperation === "multiply";
+ctx.globalCompositeOperation = "bogus-op";
+ck("comp-set", compOk &&
+   ctx.globalCompositeOperation === "multiply");
+ctx.globalCompositeOperation = "source-over";
+ctx.shadowColor = "rgba(10, 20, 30, 0.5)";
+ctx.shadowBlur = 12;
+ctx.shadowOffsetX = 3;
+ctx.shadowOffsetY = -4;
+var shOk = ctx.shadowColor === "rgba(10, 20, 30, 0.5)" &&
+  ctx.shadowBlur === 12 && ctx.shadowOffsetX === 3 &&
+  ctx.shadowOffsetY === -4;
+ctx.shadowBlur = -5;
+ctx.shadowColor = "notacolor";
+ck("shadow-props", shOk && ctx.shadowBlur === 12 &&
+   ctx.shadowColor === "rgba(10, 20, 30, 0.5)");
+ctx.save();
+ctx.shadowBlur = 30;
+ctx.shadowColor = "red";
+ctx.globalCompositeOperation = "screen";
+ctx.restore();
+ck("shadow-save-restore", ctx.shadowBlur === 12 &&
+   ctx.shadowColor === "rgba(10, 20, 30, 0.5)" &&
+   ctx.globalCompositeOperation === "source-over");
+ctx.shadowColor = "rgba(0, 0, 0, 0)";
+ctx.shadowBlur = 0;
+ctx.shadowOffsetX = 0;
+ctx.shadowOffsetY = 0;
+
+ck("path2d-type", typeof Path2D === "function" &&
+   new Path2D() instanceof Path2D &&
+   typeof Path2D.prototype.addPath === "function" &&
+   typeof Path2D.prototype.arc === "function" &&
+   typeof Path2D.prototype.rect === "function");
+
+/* copy constructor independence */
+var pc0 = new Path2D();
+pc0.rect(0, 0, 40, 40);
+var pc1 = new Path2D(pc0);
+pc0.rect(60, 0, 40, 40);
+var t1 = mk(120, 60), g1 = t1[1];
+g1.fillStyle = "#ff0000";
+g1.fill(pc1);
+ck("path2d-copy", near(px(g1, 20, 20), [255,0,0,255], 3) &&
+   px(g1, 80, 20)[3] === 0);
+
+/* SVG string constructor + errors */
+var ps = new Path2D("M5 45 L25 5 L45 45 Z");
+var t2 = mk(60, 60), g2 = t2[1];
+g2.fillStyle = "#0000ff";
+g2.fill(ps);
+var eSvg = "";
+try { new Path2D("M 10 10 X 5"); } catch (e) {
+  eSvg = e.name;
+}
+var eArg = "";
+try { new Path2D(42); } catch (e) { eArg = e.name; }
+ck("path2d-svg", near(px(g2, 25, 35), [0,0,255,255], 3) &&
+   px(g2, 5, 5)[3] === 0 && eSvg === "SyntaxError" &&
+   eArg === "TypeError");
+
+/* relative + H/V + curve commands */
+var pr = new Path2D(
+  "m5 5 h40 v40 h-40 z M55 45 q10 -40 20 0 z");
+var t3 = mk(90, 60), g3 = t3[1];
+g3.fillStyle = "#00c800";
+g3.fill(pr);
+ck("path2d-svg-rel",
+   near(px(g3, 25, 25), [0,200,0,255], 3) &&
+   near(px(g3, 65, 40), [0,200,0,255], 3) &&
+   px(g3, 65, 10)[3] === 0);
+
+/* addPath with transform + error */
+var pa = new Path2D();
+pa.rect(0, 0, 30, 30);
+var pb2 = new Path2D();
+pb2.rect(0, 0, 30, 30);
+pa.addPath(pb2, {a:1, b:0, c:0, d:1, e:50, f:10});
+var t4 = mk(100, 60), g4 = t4[1];
+g4.fillStyle = "#ff00ff";
+g4.fill(pa);
+var eAdd = "";
+try { pa.addPath({}); } catch (e) { eAdd = e.name; }
+ck("addpath", near(px(g4, 15, 15), [255,0,255,255], 3) &&
+   near(px(g4, 65, 25), [255,0,255,255], 3) &&
+   px(g4, 40, 15)[3] === 0 && eAdd === "TypeError");
+
+/* isPointInPath: current, Path2D, evenodd, transform */
+var t5 = mk(150, 150), g5 = t5[1];
+g5.beginPath();
+g5.rect(10, 10, 80, 80);
+var pd = new Path2D();
+pd.rect(0, 0, 100, 100);
+pd.rect(30, 30, 40, 40);
+var ipOk = g5.isPointInPath(50, 50) &&
+  !g5.isPointInPath(150, 50) &&
+  g5.isPointInPath(pd, 15, 15) &&
+  g5.isPointInPath(pd, 50, 50) &&
+  !g5.isPointInPath(pd, 50, 50, "evenodd") &&
+  g5.isPointInPath(pd, 15, 15, "evenodd");
+g5.save();
+g5.translate(100, 0);
+ipOk = ipOk && g5.isPointInPath(pd, 150, 50) &&
+  !g5.isPointInPath(pd, 50, 50);
+g5.restore();
+ck("ispoint", ipOk);
+
+/* isPointInStroke */
+g5.lineWidth = 10;
+var ring = new Path2D();
+ring.arc(75, 75, 40, 0, 6.283185307);
+ck("ispoint-stroke", g5.isPointInStroke(ring, 115, 75) &&
+   !g5.isPointInStroke(ring, 75, 75) &&
+   !g5.isPointInStroke(ring, 145, 75));
+
+/* erase-outside ops on offscreens */
+function eraseLeg(op) {
+  var t = mk(80, 80), g = t[1];
+  g.fillStyle = "rgb(200, 100, 50)";
+  g.fillRect(0, 0, 80, 80);
+  g.globalCompositeOperation = op;
+  g.fillStyle = "rgba(50, 150, 220, 0.6)";
+  g.fillRect(20, 20, 40, 40);
+  return g;
+}
+var gd = eraseLeg("destination-in");
+ck("destination-in",
+   near(px(gd, 40, 40), [200,100,50,153], 6) &&
+   px(gd, 5, 5)[3] === 0);
+var gc = eraseLeg("copy");
+ck("copy-op", near(px(gc, 40, 40), [50,150,220,153], 6) &&
+   px(gc, 5, 5)[3] === 0);
+var gs = eraseLeg("source-in");
+ck("source-in", near(px(gs, 40, 40), [50,150,220,153], 6) &&
+   px(gs, 5, 5)[3] === 0);
+var ga = eraseLeg("destination-atop");
+ck("destination-atop", px(ga, 5, 5)[3] === 0 &&
+   px(ga, 40, 40)[3] > 140 && px(ga, 40, 40)[3] < 170);
+
+/* clearRect ignores composite op and shadow */
+var t6 = mk(60, 60), g6 = t6[1];
+g6.fillStyle = "#ff0000";
+g6.fillRect(0, 0, 60, 60);
+g6.globalCompositeOperation = "multiply";
+g6.shadowColor = "black";
+g6.shadowOffsetX = 10;
+g6.clearRect(10, 10, 20, 20);
+ck("clearrect-comp", px(g6, 20, 20)[3] === 0 &&
+   near(px(g6, 45, 45), [255,0,0,255], 3) &&
+   px(g6, 55, 55)[3] === 255);
+
+/* formula spot checks, opaque src */
+var t7 = mk(40, 40), g7 = t7[1];
+g7.fillStyle = "rgb(200, 100, 50)";
+g7.fillRect(0, 0, 40, 40);
+g7.globalCompositeOperation = "multiply";
+g7.fillStyle = "rgb(50, 150, 220)";
+g7.fillRect(0, 0, 40, 40);
+ck("multiply-formula",
+   near(px(g7, 20, 20), [39,59,43,255], 3));
+var t8 = mk(40, 40), g8 = t8[1];
+g8.fillStyle = "rgb(200, 100, 50)";
+g8.fillRect(0, 0, 40, 40);
+g8.globalCompositeOperation = "lighter";
+g8.fillStyle = "rgb(100, 200, 100)";
+g8.fillRect(0, 0, 40, 40);
+ck("lighter-clamp",
+   near(px(g8, 20, 20), [255,255,150,255], 3));
+
+/* shadow mask alpha follows shape alpha */
+var t9 = mk(120, 80), g9 = t9[1];
+g9.fillStyle = "rgba(0, 0, 255, 0.5)";
+g9.shadowColor = "rgba(0, 0, 0, 1)";
+g9.shadowOffsetX = 30;
+g9.fillRect(10, 10, 50, 50);
+var shPx = px(g9, 80, 35);
+ck("shadow-alpha-mask", shPx[3] > 110 && shPx[3] < 145 &&
+   shPx[0] < 20 && shPx[2] < 20);
+
+/* fill(path, evenodd) hole + clip(path) + stroke(path) */
+var t10 = mk(110, 110), g10 = t10[1];
+g10.fillStyle = "#34495e";
+g10.fill(pd, "evenodd");
+ck("fill-path-evenodd", px(g10, 50, 50)[3] === 0 &&
+   near(px(g10, 15, 15), [52,73,94,255], 3));
+var t11 = mk(110, 110), g11 = t11[1];
+var pclip = new Path2D();
+pclip.arc(60, 60, 40, 0, 6.283185307);
+g11.save();
+g11.clip(pclip);
+g11.fillStyle = "#f39c12";
+g11.fillRect(0, 0, 110, 110);
+g11.restore();
+ck("clip-path", near(px(g11, 60, 60), [243,156,18,255], 3) &&
+   px(g11, 5, 5)[3] === 0);
+var t12 = mk(110, 110), g12 = t12[1];
+g12.strokeStyle = "#16a085";
+g12.lineWidth = 10;
+var pring = new Path2D();
+pring.arc(60, 60, 40, 0, 6.283185307);
+g12.stroke(pring);
+ck("stroke-path", near(px(g12, 100, 60), [22,160,133,255], 4) &&
+   px(g12, 60, 60)[3] === 0);
+
+var eArc = "";
+try { new Path2D().arc(0, 0, -1, 0, 1); }
+catch (e) { eArc = e.name; }
+ck("path2d-arc-neg", eArc === "RangeError");
+ctx.shadowBlur = 500;
+ck("shadow-blur-getter", ctx.shadowBlur === 500);
+ctx.shadowBlur = 0;
+
+/* --- combination picture --- */
+ctx.fillStyle = "#ffffff";
+ctx.fillRect(0, 0, 900, 1000);
+ctx.clearRect(855, 15, 35, 35);
+ctx.fillStyle = "#ff00ff";
+ctx.fillRect(0, 0, 24, 24);
+
+/* Row A: composite grid, 22 ops (erase-outside four are
+   covered by the offscreen legs above) */
+var ops = ["source-over","source-out","source-atop",
+  "destination-over","destination-out","lighter","xor",
+  "multiply","screen","overlay","darken","lighten",
+  "color-dodge","color-burn","hard-light","soft-light",
+  "difference","exclusion","hue","saturation","color",
+  "luminosity"];
+for (var i = 0; i < ops.length; i++) {
+  var col = i % 8, row = (i / 8) | 0;
+  var cx0 = 12 + col * 110, cy0 = 40 + row * 78;
+  ctx.globalCompositeOperation = "source-over";
+  ctx.fillStyle = "rgb(200, 100, 50)";
+  ctx.fillRect(cx0 + 6, cy0 + 6, 96, 64);
+  ctx.globalCompositeOperation = ops[i];
+  ctx.fillStyle = "rgba(50, 150, 220, 0.6)";
+  ctx.fillRect(cx0 + 6, cy0 + 6, 96, 64);
+}
+ctx.globalCompositeOperation = "source-over";
+
+/* Row B: shadows */
+ctx.fillStyle = "#3366cc";
+ctx.shadowColor = "rgba(0, 0, 0, 0.5)";
+ctx.shadowBlur = 0;
+ctx.shadowOffsetX = 24;
+ctx.shadowOffsetY = 18;
+ctx.fillRect(60, 320, 120, 80);
+ctx.fillStyle = "#cc3333";
+ctx.shadowColor = "rgba(0, 0, 0, 0.6)";
+ctx.shadowBlur = 20;
+ctx.shadowOffsetX = 40;
+ctx.shadowOffsetY = 0;
+ctx.fillRect(300, 320, 120, 80);
+ctx.fillStyle = "rgba(0, 180, 0, 0.5)";
+ctx.shadowColor = "rgba(0, 0, 0, 1)";
+ctx.shadowBlur = 0;
+ctx.shadowOffsetX = 16;
+ctx.shadowOffsetY = 12;
+ctx.fillRect(540, 320, 100, 80);
+ctx.fillStyle = "#8844aa";
+ctx.shadowColor = "rgba(0, 0, 0, 0)";
+ctx.shadowBlur = 10;
+ctx.shadowOffsetX = 20;
+ctx.shadowOffsetY = 20;
+ctx.fillRect(700, 320, 100, 80);
+/* text shadow */
+ctx.font = "48px sans-serif";
+ctx.fillStyle = "#222222";
+ctx.shadowColor = "rgba(255, 0, 0, 0.8)";
+ctx.shadowBlur = 0;
+ctx.shadowOffsetX = 6;
+ctx.shadowOffsetY = 6;
+ctx.fillText("Hi", 60, 480);
+/* drawImage shadow */
+var tile = document.createElement("canvas");
+tile.width = 60; tile.height = 60;
+var tctx = tile.getContext("2d");
+tctx.fillStyle = "#0000ff";
+tctx.fillRect(0, 0, 60, 60);
+ctx.shadowColor = "rgba(0, 0, 0, 0.5)";
+ctx.shadowOffsetX = 14;
+ctx.shadowOffsetY = 10;
+ctx.drawImage(tile, 300, 430);
+/* shadow under clip */
+ctx.save();
+ctx.beginPath();
+ctx.rect(520, 430, 80, 80);
+ctx.clip();
+ctx.fillStyle = "#00aa00";
+ctx.shadowColor = "rgba(0, 0, 0, 0.5)";
+ctx.shadowBlur = 0;
+ctx.shadowOffsetX = 30;
+ctx.shadowOffsetY = 0;
+ctx.fillRect(520, 430, 60, 60);
+ctx.restore();
+ctx.shadowColor = "rgba(0, 0, 0, 0)";
+ctx.shadowBlur = 0;
+ctx.shadowOffsetX = 0;
+ctx.shadowOffsetY = 0;
+
+/* Row C: Path2D picture */
+var prect = new Path2D();
+prect.moveTo(0, 0);
+prect.lineTo(70, 0);
+prect.lineTo(70, 50);
+prect.lineTo(0, 50);
+prect.closePath();
+ctx.save();
+ctx.translate(60, 560);
+ctx.fillStyle = "#e67e22";
+ctx.fill(prect);
+ctx.restore();
+ctx.save();
+ctx.translate(160, 560);
+ctx.fillStyle = "#2980b9";
+ctx.fill(prect);
+ctx.restore();
+var pcirc = new Path2D();
+pcirc.arc(0, 0, 35, 0, 6.283185307);
+ctx.save();
+ctx.translate(320, 600);
+ctx.strokeStyle = "#16a085";
+ctx.lineWidth = 10;
+ctx.stroke(pcirc);
+ctx.restore();
+var ptri = new Path2D("M0 50 L40 0 L80 50 Z");
+ctx.save();
+ctx.translate(420, 560);
+ctx.fillStyle = "#8e44ad";
+ctx.fill(ptri);
+ctx.restore();
+var parc = new Path2D(
+  "m0 25 a25 25 0 1 1 50 0 a25 25 0 1 1 -50 0 z");
+ctx.save();
+ctx.translate(560, 560);
+ctx.fillStyle = "#c0392b";
+ctx.fill(parc);
+ctx.restore();
+var padd = new Path2D();
+padd.rect(0, 0, 40, 40);
+var padd2 = new Path2D();
+padd2.rect(0, 0, 40, 40);
+padd.addPath(padd2, {a:1, b:0, c:0, d:1, e:60, f:0});
+ctx.save();
+ctx.translate(680, 560);
+ctx.fillStyle = "#27ae60";
+ctx.fill(padd);
+ctx.restore();
+ctx.save();
+ctx.translate(120, 700);
+var pclip2 = new Path2D();
+pclip2.arc(0, 0, 40, 0, 6.283185307);
+ctx.clip(pclip2);
+ctx.fillStyle = "#f39c12";
+ctx.fillRect(-60, -60, 120, 120);
+ctx.restore();
+ctx.save();
+ctx.translate(280, 660);
+ctx.fillStyle = "#34495e";
+ctx.fill(pd, "evenodd");
+ctx.restore();
+
+/* Row D: destination-over ring + globalAlpha shadow */
+ctx.clearRect(495, 635, 130, 130);
+ctx.fillStyle = "#ff0000";
+ctx.fillRect(520, 660, 80, 80);
+ctx.globalCompositeOperation = "destination-over";
+ctx.fillStyle = "#0000ff";
+ctx.fillRect(500, 640, 120, 120);
+ctx.globalCompositeOperation = "source-over";
+ctx.globalAlpha = 0.5;
+ctx.fillStyle = "#0055aa";
+ctx.shadowColor = "rgba(0, 0, 0, 1)";
+ctx.shadowOffsetX = 18;
+ctx.shadowOffsetY = 14;
+ctx.fillRect(700, 660, 90, 70);
+ctx.globalAlpha = 1;
+ctx.shadowColor = "rgba(0, 0, 0, 0)";
+ctx.shadowOffsetX = 0;
+ctx.shadowOffsetY = 0;
+
+console.log("CV3 DONE");
+</script>
+</body>
+</html>
+"""
+
 STORAGE = """<!DOCTYPE html>
 <html>
 <head>
@@ -13339,6 +13765,7 @@ ROUTES = {
     "/canvas.html": (200, CANVAS),
     "/svg.html": (200, SVG),
     "/canvas2.html": (200, CANVAS2),
+    "/canvas3.html": (200, CANVAS3),
     "/css10.html": (200, CSS10),
     "/disp.html": (200, DISP_HTML),
     "/ext.js": (200, EXT_JS),

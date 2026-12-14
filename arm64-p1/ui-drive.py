@@ -29081,6 +29081,454 @@ def main_canvas2():
     return rc
 
 
+def main_canvas3():
+    """CANVAS-S3: shadows / composite ops / Path2D.
+
+    One boot, the /canvas3.html fixture: 24 CV3 API
+    self-checks (defaults, invalid-assignment rules,
+    Path2D constructors/addPath/isPointInPath/
+    isPointInStroke, the four erase-outside composite
+    ops and formula spot checks on offscreen canvases
+    read back with getImageData), then the combination
+    picture is pixel-asserted from the magenta origin
+    block: a 22-op composite grid whose expected values
+    are computed host-side from the W3C formulas
+    (dst rgb(200,100,50) opaque, src rgba(50,150,220,
+    0.6), result composited over the white page),
+    hard/blurred/translucent/clipped/text/drawImage
+    shadows (blur profile against the Gaussian erf
+    model, sigma = shadowBlur/2), Path2D reuse under
+    two transforms, stroke/clip/evenodd/SVG-string/
+    arc/addPath shapes, a destination-over ring and a
+    globalAlpha shadow. Tolerance +-5 composite,
+    +-10 blur profile, +-4 elsewhere.
+    Evidence: logs/parallel-canvas3-serial.log,
+    results/parallel-canvas3-page.png.
+    """
+    tag = "parallel-canvas3"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    upload = os.path.join(ROOT, "logs", "canvas2-upload.b64")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def load(ppm):
+        from PIL import Image
+        return Image.open(ppm).convert("RGB")
+
+    def find_origin(img):
+        w, h = img.size
+        px = img.load()
+        best = None
+        for y in range(368, h):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r > 240 and g < 16 and b > 240:
+                    if best is None or y < best[1]:
+                        best = (x, y)
+                    break
+            if best is not None and y > best[1] + 30:
+                break
+        if best is None:
+            raise RuntimeError("magenta origin block "
+                               "not found")
+        ox = best[0]
+        for y in range(best[1], best[1] + 24):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r > 240 and g < 16 and b > 240:
+                    ox = min(ox, x)
+                    break
+        return ox, best[1]
+
+    def sample(img, ox, oy, cx, cy, want, what, tol=4):
+        got = img.getpixel((ox + cx, oy + cy))
+        if any(abs(got[i] - want[i]) > tol for i in range(3)):
+            raise RuntimeError(
+                f"pixel {what} at canvas ({cx},{cy}) "
+                f"screen ({ox + cx},{oy + cy}): got {got} "
+                f"want {want} tol {tol}")
+        steps.append(f"pixel {what} = {got}")
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "127.0.0.1:8130/canvas3.html")
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != "Canvas3 Page":
+            raise RuntimeError(f"title {m.get('title')!r}")
+        if not wait_marker(off, "UI JS log CV3 DONE"):
+            raise RuntimeError("CV3 DONE missing")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if ln.startswith("UI JS log CV3 ")
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"fixture failures: {fails}")
+        oks = sum(1 for ln in chunk.splitlines()
+                  if ln.startswith("UI JS log CV3 ")
+                  and ln.endswith("=ok"))
+        if oks != 24:
+            raise RuntimeError(f"{oks} CV3 ok lines, want 24")
+        steps.append("24 fixture API checks ok")
+
+        ppm = shot("parallel-canvas3-page")
+        img = load(ppm)
+        ox, oy = find_origin(img)
+        steps.append(f"canvas origin at screen ({ox},{oy})")
+        sample(img, ox, oy, 12, 12, (255, 0, 255),
+               "origin magenta", tol=3)
+        # Row A: 22-op composite grid vs W3C formulas
+        import math
+
+        def lum(c):
+            return 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+
+        def clip_color(c):
+            c = list(c)
+            l = lum(c)
+            n = min(c)
+            if n < 0 and l > n:
+                c = [l + (v - l) * l / (l - n) for v in c]
+            x = max(c)
+            if x > 255 and x > l:
+                c = [l + (v - l) * (255 - l) / (x - l)
+                     for v in c]
+            return c
+
+        def set_lum(c, l):
+            d = l - lum(c)
+            return clip_color([v + d for v in c])
+
+        def sat(c):
+            return max(c) - min(c)
+
+        def set_sat(c, s):
+            idx = sorted(range(3), key=lambda k: c[k])
+            out = [0.0, 0.0, 0.0]
+            if c[idx[2]] > c[idx[0]]:
+                out[idx[1]] = ((c[idx[1]] - c[idx[0]]) * s /
+                               (c[idx[2]] - c[idx[0]]))
+            out[idx[2]] = s
+            out[idx[0]] = 0.0
+            return out
+
+        def blend_chan(op, cb, cs):
+            if op == "multiply":
+                return cb * cs / 255
+            if op == "screen":
+                return 255 - (255 - cb) * (255 - cs) / 255
+            if op == "overlay":
+                return (2 * cb * cs / 255 if cb <= 127.5
+                        else 255 - 2 * (255 - cb) *
+                        (255 - cs) / 255)
+            if op == "darken":
+                return min(cb, cs)
+            if op == "lighten":
+                return max(cb, cs)
+            if op == "color-dodge":
+                return 0 if cb == 0 else min(
+                    255, cb * 255 / (255 - cs))
+            if op == "color-burn":
+                return 255 if cb >= 255 else max(
+                    0, 255 - (255 - cb) * 255 / cs)
+            if op == "hard-light":
+                return (2 * cb * cs / 255 if cs <= 127.5
+                        else 255 - 2 * (255 - cb) *
+                        (255 - cs) / 255)
+            if op == "soft-light":
+                if cs <= 127.5:
+                    return cb - (255 - 2 * cs) * cb * \
+                        (255 - cb) / 255 / 255
+                x = cb / 255
+                d = (((16 * x - 12) * x + 4) * x
+                     if x <= 0.25 else math.sqrt(x))
+                return cb + (2 * cs - 255) * (d * 255 - cb) \
+                    / 255
+            if op == "difference":
+                return abs(cb - cs)
+            return cb + cs - 2 * cb * cs / 255  # exclusion
+
+        def composite(op):
+            # dst opaque, src alpha 0.6; returns RGB over
+            # the white page background
+            dst = (200.0, 100.0, 50.0)
+            src = (50.0, 150.0, 220.0)
+            sa, da = 0.6, 1.0
+            cs = [v * sa for v in src]
+            cb = [v * da for v in dst]
+            pd = {
+                "source-over": (1, 1 - sa),
+                "source-out": (1 - da, 0),
+                "source-atop": (da, 1 - sa),
+                "destination-over": (1 - da, 1),
+                "destination-out": (0, 1 - sa),
+                "lighter": (1, 1),
+                "xor": (1 - da, 1 - sa),
+            }
+            if op in pd:
+                fs, fb = pd[op]
+                outa = min(1.0, fs * sa + fb * da)
+                co = [min(255.0, fs * cs[k] + fb * cb[k])
+                      for k in range(3)]
+            else:
+                if op == "hue":
+                    b = set_lum(set_sat(list(src), sat(dst)),
+                                lum(dst))
+                elif op == "saturation":
+                    b = set_lum(set_sat(list(dst), sat(src)),
+                                lum(dst))
+                elif op == "color":
+                    b = set_lum(list(src), lum(dst))
+                elif op == "luminosity":
+                    b = set_lum(list(dst), lum(src))
+                else:
+                    b = [blend_chan(op, dst[k], src[k])
+                         for k in range(3)]
+                outa = sa + da - sa * da
+                co = [(1 - da) * cs[k] + sa * da * b[k] +
+                      (1 - sa) * cb[k] for k in range(3)]
+            bg = img.getpixel((ox + 872, oy + 32))
+            if outa <= 0:
+                return bg
+            straight = [min(255.0, co[k] / outa)
+                        for k in range(3)]
+            return tuple(round(straight[k] * outa +
+                               bg[k] * (1 - outa))
+                         for k in range(3))
+
+        ops = ["source-over", "source-out", "source-atop",
+               "destination-over", "destination-out",
+               "lighter", "xor", "multiply", "screen",
+               "overlay", "darken", "lighten",
+               "color-dodge", "color-burn", "hard-light",
+               "soft-light", "difference", "exclusion",
+               "hue", "saturation", "color", "luminosity"]
+        for i, op in enumerate(ops):
+            col, row = i % 8, i // 8
+            cx0 = 12 + col * 110 + 54
+            cy0 = 40 + row * 78 + 38
+            sample(img, ox, oy, cx0, cy0, composite(op),
+                   f"composite {op}", tol=5)
+        # Row B: shadows
+        sample(img, ox, oy, 120, 360, (51, 102, 204),
+               "hard shadow shape", tol=4)
+        sample(img, ox, oy, 192, 360, (127, 127, 127),
+               "hard shadow right", tol=5)
+        sample(img, ox, oy, 120, 409, (127, 127, 127),
+               "hard shadow below", tol=5)
+        sample(img, ox, oy, 230, 360, (255, 255, 255),
+               "hard shadow outside", tol=3)
+        # blur profile: shadow rect x 340..460, alpha 0.6,
+        # sigma 10; visible strip right of the shape
+        def blur_gray(x):
+            sig = 10.0
+            a = 0.6 * 0.5 * (
+                math.erfc((x - 460) / (sig * math.sqrt(2))) -
+                math.erfc((x - 340) / (sig * math.sqrt(2))))
+            # vertical falloff at y=360 is ~1 (40px = 4sig)
+            g = round(255 * (1 - a))
+            return (g, g, g)
+        sample(img, ox, oy, 360, 360, (204, 51, 51),
+               "blur shadow shape", tol=4)
+        for bx in (435, 460, 475):
+            sample(img, ox, oy, bx, 360, blur_gray(bx),
+                   f"blur profile x={bx}", tol=10)
+        sample(img, ox, oy, 505, 360, (255, 255, 255),
+               "blur shadow far outside", tol=4)
+        sample(img, ox, oy, 590, 360, (63, 153, 63),
+               "translucent shape over shadow", tol=6)
+        sample(img, ox, oy, 750, 360, (136, 68, 170),
+               "transparent shadow shape", tol=4)
+        sample(img, ox, oy, 815, 415, (255, 255, 255),
+               "transparent shadow casts none", tol=3)
+        # text shadow: red-ish and dark pixels near "Hi"
+        px = img.load()
+        red = dark = 0
+        for yy in range(oy + 435, oy + 500):
+            for xx in range(ox + 50, ox + 190):
+                r, g, b = px[xx, yy]
+                if r > 150 and g < 90 and b < 90:
+                    red += 1
+                if r < 80 and g < 80 and b < 80:
+                    dark += 1
+        if red < 10 or dark < 20:
+            raise RuntimeError(
+                f"text shadow pixels red={red} dark={dark}")
+        steps.append(f"text shadow red px={red} "
+                     f"dark px={dark}")
+        sample(img, ox, oy, 330, 460, (0, 0, 255),
+               "drawImage shadow image", tol=4)
+        sample(img, ox, oy, 367, 460, (127, 127, 127),
+               "drawImage shadow right", tol=5)
+        sample(img, ox, oy, 550, 460, (0, 170, 0),
+               "clipped shadow shape", tol=4)
+        sample(img, ox, oy, 595, 460, (127, 127, 127),
+               "shadow inside clip", tol=5)
+        sample(img, ox, oy, 615, 460, (255, 255, 255),
+               "shadow cut by clip", tol=3)
+        # Row C: Path2D picture
+        sample(img, ox, oy, 95, 585, (230, 126, 34),
+               "path2d reuse first", tol=4)
+        sample(img, ox, oy, 195, 585, (41, 128, 185),
+               "path2d reuse translated", tol=4)
+        sample(img, ox, oy, 320, 565, (22, 160, 133),
+               "path2d stroke ring", tol=5)
+        sample(img, ox, oy, 320, 600, (255, 255, 255),
+               "path2d stroke centre empty", tol=3)
+        sample(img, ox, oy, 460, 595, (142, 68, 173),
+               "path2d svg triangle", tol=4)
+        sample(img, ox, oy, 425, 565, (255, 255, 255),
+               "path2d svg triangle corner", tol=3)
+        sample(img, ox, oy, 585, 585, (192, 57, 43),
+               "path2d svg arc circle", tol=4)
+        sample(img, ox, oy, 700, 580, (39, 174, 96),
+               "path2d addPath first", tol=4)
+        sample(img, ox, oy, 760, 590, (39, 174, 96),
+               "path2d addPath transformed", tol=4)
+        sample(img, ox, oy, 730, 580, (255, 255, 255),
+               "path2d addPath gap", tol=3)
+        sample(img, ox, oy, 120, 700, (243, 156, 18),
+               "path2d clip centre", tol=4)
+        sample(img, ox, oy, 75, 655, (255, 255, 255),
+               "path2d clip corner", tol=3)
+        sample(img, ox, oy, 295, 675, (52, 73, 94),
+               "path2d evenodd ring", tol=4)
+        sample(img, ox, oy, 330, 710, (255, 255, 255),
+               "path2d evenodd hole", tol=3)
+        # Row D
+        sample(img, ox, oy, 560, 700, (255, 0, 0),
+               "destination-over centre kept", tol=4)
+        sample(img, ox, oy, 510, 650, (0, 0, 255),
+               "destination-over ring", tol=4)
+        sample(img, ox, oy, 799, 695, (127, 127, 127),
+               "globalAlpha shadow", tol=6)
+        sample(img, ox, oy, 745, 695, (63, 106, 148),
+               "globalAlpha shape over shadow", tol=7)
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    print("UI DRIVE CANVAS3 " + ("PASS" if rc == 0 else
+                                 "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+
 def main_anim():
     """ANIM-S1: APNG + animated WebP in browser+gallery.
 
@@ -34966,6 +35414,8 @@ if __name__ == "__main__":
         sys.exit(main_svg())
     if len(sys.argv) > 1 and sys.argv[1] == "canvas2":
         sys.exit(main_canvas2())
+    if len(sys.argv) > 1 and sys.argv[1] == "canvas3":
+        sys.exit(main_canvas3())
     if len(sys.argv) > 1 and sys.argv[1] == "css10":
         sys.exit(main_css10())
     if len(sys.argv) > 1 and sys.argv[1] == "media":

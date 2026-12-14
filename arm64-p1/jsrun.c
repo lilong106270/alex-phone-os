@@ -1712,12 +1712,22 @@ static JSValue js_el_qsa(JSContext *ctx, JSValueConst t,
  * getImageData/putImageData/createImageData + the
  * ImageData constructor, and canvas.toDataURL/toBlob
  * (PNG, stored-block deflate) with a minimal Blob.
- * Absent, not faked: shadows, WebGL, Path2D,
- * composite operations other than source-over,
- * pattern transforms (setTransform on CanvasPattern). */
+ * CANVAS-S3 adds: shadows (shadowColor/shadowBlur/
+ * shadowOffsetX/Y; device-space offset, Gaussian
+ * approximated by 3 box passes with sigma =
+ * shadowBlur/2, blur capped at 128 device px),
+ * globalCompositeOperation (all 11 Porter-Duff ops +
+ * all 15 blend modes), and Path2D (empty / copy / SVG
+ * path string constructors, addPath with optional
+ * transform object, the path-building methods, and
+ * fill/stroke/clip/isPointInPath/isPointInStroke
+ * accepting a Path2D; user-space points, transformed
+ * at draw time, same 8192-point / 256-subpath caps).
+ * Absent, not faked: WebGL, pattern transforms
+ * (setTransform on CanvasPattern), roundRect. */
 extern double strtod(const char *, char **);
 extern double cos(double), sin(double), sqrt(double),
-    fabs(double);
+    fabs(double), atan2(double, double);
 extern void *calloc(size_t, size_t);
 extern void *realloc(void *, size_t);
 extern void free(void *);
@@ -1760,6 +1770,11 @@ struct dom_canvas_paint {
     int src_node;
     int repeat;
     int m[6];
+    /* CANVAS-S3, mirrored in ui.c */
+    int comp;
+    unsigned shadow_rgba;
+    int shadow_blur;
+    int shadow_dx, shadow_dy;
 };
 extern void dom_canvas_rect(int node, int op, int x, int y,
                             int w, int h, const int *m,
@@ -1800,11 +1815,10 @@ extern void dom_canvas_put_pixels(int node, int x, int y,
                                   int dh);
 extern int dom_canvas_text_width(const char *text,
                                  int font_milli);
-extern void dom_canvas_draw_image(int dst, int src, int sx,
-                                  int sy, int sw, int sh,
-                                  int dx, int dy, int dw,
-                                  int dh, const int *m,
-                                  int alpha255);
+extern void dom_canvas_draw_image(
+    int dst, int src, int sx, int sy, int sw, int sh,
+    int dx, int dy, int dw, int dh, const int *m,
+    int alpha255, const struct dom_canvas_paint *P);
 
 #define JS_CX_MAXSUB 256
 #define JS_CX_MAXPTS 8192
@@ -1846,6 +1860,12 @@ struct js_cx_state {
     int baseline; /* 0 alphabetic 1 top 2 middle 3 bottom */
     double m[6];  /* a b c d e f */
     char cap[12], join[12];
+    /* CANVAS-S3 */
+    int comp; /* composite op code, ui.c table */
+    char comp_str[24];
+    unsigned shadow; /* packed straight RGBA */
+    char shadow_str[64];
+    double shadow_blur, shadow_dx, shadow_dy;
 };
 struct js_canvas {
     int node;
@@ -1861,6 +1881,7 @@ struct js_canvas {
     double curx, cury; /* user space */
 };
 static JSClassID g_cx_class_id;
+static JSClassID g_p2_class_id;
 static JSClassID g_grad_class_id, g_pat_class_id;
 static JSClassID g_imgdata_class_id, g_blob_class_id;
 static int g_cx_clip_seq;
@@ -1927,6 +1948,8 @@ static void js_cx_reset_state(JSContext *ctx,
     C->st.m[3] = 1;
     strcpy(C->st.cap, "butt");
     strcpy(C->st.join, "miter");
+    strcpy(C->st.comp_str, "source-over");
+    strcpy(C->st.shadow_str, "rgba(0, 0, 0, 0)");
     C->nstack = 0;
     C->npts = 0;
     C->nsub = 0;
@@ -1974,6 +1997,999 @@ static int js_cx_alpha255(struct js_canvas *C)
 {
     int a = (int)(C->st.alpha * 255 + 0.5);
     return a < 0 ? 0 : a > 255 ? 255 : a;
+}
+
+/* ----- CANVAS-S3: path builder + Path2D -----
+   One builder drives both the context's current path
+   (device-space milli points, transformed as built -
+   the CANVAS-S1 model) and Path2D objects (user-space
+   doubles, transformed at draw time - the spec model).
+   The sink receives move/line/close; the builder tracks
+   the current point and flattens curves/arcs. */
+struct js_pb {
+    void *ud;
+    void (*move)(void *ud, double x, double y);
+    void (*line)(void *ud, double x, double y);
+    void (*close)(void *ud);
+    int has_cur;
+    double curx, cury;
+};
+static void js_pb_move_to(struct js_pb *b, double x,
+                          double y)
+{
+    b->move(b->ud, x, y);
+    b->curx = x;
+    b->cury = y;
+    b->has_cur = 1;
+}
+static void js_pb_line_to(struct js_pb *b, double x,
+                          double y)
+{
+    if (!b->has_cur)
+        js_pb_move_to(b, x, y);
+    else {
+        b->line(b->ud, x, y);
+        b->curx = x;
+        b->cury = y;
+    }
+}
+static void js_pb_close(struct js_pb *b)
+{
+    if (b->has_cur)
+        b->close(b->ud);
+}
+static void js_pb_rect(struct js_pb *b, double x, double y,
+                       double w, double h)
+{
+    js_pb_move_to(b, x, y);
+    js_pb_line_to(b, x + w, y);
+    js_pb_line_to(b, x + w, y + h);
+    js_pb_line_to(b, x, y + h);
+    js_pb_close(b);
+    b->curx = x;
+    b->cury = y;
+    b->has_cur = 1;
+}
+/* returns -1 on a negative radius (RangeError upstream) */
+static int js_pb_arc(struct js_pb *b, double x, double y,
+                     double rx, double ry, double rot,
+                     double a0, double a1, int ccw)
+{
+    double sweep;
+    int i, segs;
+    if (rx < 0 || ry < 0)
+        return -1;
+    sweep = a1 - a0;
+    if (!ccw) {
+        while (sweep < 0)
+            sweep += 6.283185307179586;
+        if (sweep > 6.283185307179586)
+            sweep = 6.283185307179586;
+    } else {
+        while (sweep > 0)
+            sweep -= 6.283185307179586;
+        if (sweep < -6.283185307179586)
+            sweep = -6.283185307179586;
+    }
+    segs = (int)(fabs(sweep) * (rx > ry ? rx : ry) / 3) + 8;
+    if (segs < 8)
+        segs = 8;
+    if (segs > 256)
+        segs = 256;
+    for (i = 0; i <= segs; i++) {
+        double a = a0 + sweep * i / segs;
+        double ex = rx * cos(a), ey = ry * sin(a);
+        double px = x + ex * cos(rot) - ey * sin(rot);
+        double py = y + ex * sin(rot) + ey * cos(rot);
+        if (i == 0 && !b->has_cur)
+            js_pb_move_to(b, px, py);
+        else
+            js_pb_line_to(b, px, py);
+    }
+    return 0;
+}
+static void js_pb_quad(struct js_pb *b, double cpx,
+                       double cpy, double x, double y)
+{
+    double x0, y0;
+    int i;
+    if (!b->has_cur)
+        js_pb_move_to(b, cpx, cpy);
+    x0 = b->curx;
+    y0 = b->cury;
+    for (i = 1; i <= 16; i++) {
+        double u = i / 16.0, v = 1 - u;
+        js_pb_line_to(b, v * v * x0 + 2 * v * u * cpx +
+                             u * u * x,
+                      v * v * y0 + 2 * v * u * cpy +
+                          u * u * y);
+    }
+}
+static void js_pb_bezier(struct js_pb *b, double c1x,
+                         double c1y, double c2x,
+                         double c2y, double x, double y)
+{
+    double x0, y0;
+    int i;
+    if (!b->has_cur)
+        js_pb_move_to(b, c1x, c1y);
+    x0 = b->curx;
+    y0 = b->cury;
+    for (i = 1; i <= 24; i++) {
+        double u = i / 24.0, v = 1 - u;
+        js_pb_line_to(
+            b,
+            v * v * v * x0 + 3 * v * v * u * c1x +
+                3 * v * u * u * c2x + u * u * u * x,
+            v * v * v * y0 + 3 * v * v * u * c1y +
+                3 * v * u * u * c2y + u * u * u * y);
+    }
+}
+
+/* a Path2D: user-space subpaths of flattened points */
+struct js_path2d {
+    double *pts; /* x/y pairs */
+    int npts, cappts;
+    int *starts, *lens, *closed;
+    int nsub, capsub;
+    int has_cur;
+    double curx, cury;
+};
+static void js_p2_free(struct js_path2d *p)
+{
+    if (!p)
+        return;
+    free(p->pts);
+    free(p->starts);
+    free(p->lens);
+    free(p->closed);
+    free(p);
+}
+static void js_p2_finalizer(JSRuntime *rt, JSValue val)
+{
+    js_p2_free((struct js_path2d *)JS_GetOpaque(
+        val, g_p2_class_id));
+    (void)rt;
+}
+static struct js_path2d *js_p2_of(JSContext *ctx,
+                                  JSValueConst t)
+{
+    (void)ctx;
+    return (struct js_path2d *)JS_GetOpaque(t,
+                                            g_p2_class_id);
+}
+static int js_p2_push(struct js_path2d *p, double x,
+                      double y)
+{
+    if (p->nsub == 0 || p->npts >= JS_CX_MAXPTS)
+        return 0;
+    if (p->npts >= p->cappts) {
+        int ncap = p->cappts ? p->cappts * 2 : 256;
+        double *np;
+        if (ncap > JS_CX_MAXPTS)
+            ncap = JS_CX_MAXPTS;
+        np = (double *)realloc(p->pts,
+                               (size_t)ncap * 2 *
+                                   sizeof(double));
+        if (!np)
+            return 0;
+        p->pts = np;
+        p->cappts = ncap;
+    }
+    p->pts[p->npts * 2] = x;
+    p->pts[p->npts * 2 + 1] = y;
+    p->npts++;
+    p->lens[p->nsub - 1]++;
+    return 1;
+}
+static void js_p2_sink_move(void *ud, double x, double y)
+{
+    struct js_path2d *p = (struct js_path2d *)ud;
+    if (p->nsub >= JS_CX_MAXSUB)
+        return;
+    if (p->nsub >= p->capsub) {
+        int ncap = p->capsub ? p->capsub * 2 : 16;
+        int *ns, *nl, *nc;
+        if (ncap > JS_CX_MAXSUB)
+            ncap = JS_CX_MAXSUB;
+        ns = (int *)realloc(p->starts,
+                            (size_t)ncap * sizeof(int));
+        nl = (int *)realloc(p->lens,
+                            (size_t)ncap * sizeof(int));
+        nc = (int *)realloc(p->closed,
+                            (size_t)ncap * sizeof(int));
+        if (!ns || !nl || !nc)
+            return;
+        p->starts = ns;
+        p->lens = nl;
+        p->closed = nc;
+        p->capsub = ncap;
+    }
+    p->starts[p->nsub] = p->npts;
+    p->lens[p->nsub] = 0;
+    p->closed[p->nsub] = 0;
+    p->nsub++;
+    js_p2_push(p, x, y);
+}
+static void js_p2_sink_line(void *ud, double x, double y)
+{
+    struct js_path2d *p = (struct js_path2d *)ud;
+    if (p->nsub == 0)
+        js_p2_sink_move(ud, x, y);
+    else
+        js_p2_push(p, x, y);
+}
+static void js_p2_sink_close(void *ud)
+{
+    struct js_path2d *p = (struct js_path2d *)ud;
+    if (p->nsub > 0 && p->lens[p->nsub - 1] > 0)
+        p->closed[p->nsub - 1] = 1;
+}
+static void js_p2_pb_init(struct js_pb *b,
+                          struct js_path2d *p)
+{
+    b->ud = p;
+    b->move = js_p2_sink_move;
+    b->line = js_p2_sink_line;
+    b->close = js_p2_sink_close;
+    b->has_cur = p->has_cur;
+    b->curx = p->curx;
+    b->cury = p->cury;
+}
+static void js_p2_pb_done(struct js_pb *b,
+                          struct js_path2d *p)
+{
+    p->has_cur = b->has_cur;
+    p->curx = b->curx;
+    p->cury = b->cury;
+    /* closePath moves the current point to the subpath
+       start; the builder does not track that, so a
+       closed last subpath re-anchors here */
+    if (p->nsub > 0 && p->closed[p->nsub - 1] &&
+        p->lens[p->nsub - 1] > 0) {
+        /* only when the builder's point is the close
+           target's predecessor - approximated by always
+           re-anchoring after an explicit close; rect()
+           and arc() set cur themselves after closing,
+           and their last point differs from the start,
+           so check closeness to the final point */
+        int s = p->starts[p->nsub - 1];
+        int e = s + p->lens[p->nsub - 1] - 1;
+        if (fabs(p->curx - p->pts[e * 2]) < 1e-9 &&
+            fabs(p->cury - p->pts[e * 2 + 1]) < 1e-9) {
+            p->curx = p->pts[s * 2];
+            p->cury = p->pts[s * 2 + 1];
+        }
+    }
+}
+
+/* SVG path string -> Path2D. Full command set
+   M/m L/l H/h V/v C/c S/s Q/q T/t A/a Z/z with implicit
+   repetition and implicit lineto after moveto.
+   Returns 0 ok, -1 on a syntax error. */
+struct js_svgp {
+    const char *s;
+    struct js_pb *b;
+    double sx, sy;   /* subpath start */
+    double pcx, pcy; /* previous cubic control */
+    double pqx, pqy; /* previous quad control */
+    int prev;        /* previous command class */
+};
+static void js_svgp_ws(struct js_svgp *g)
+{
+    while (*g->s == ' ' || *g->s == '\t' || *g->s == '\n' ||
+           *g->s == '\r' || *g->s == ',')
+        g->s++;
+}
+static int js_svgp_num(struct js_svgp *g, double *out)
+{
+    char *end;
+    js_svgp_ws(g);
+    if (!((*g->s >= '0' && *g->s <= '9') || *g->s == '.' ||
+          *g->s == '-' || *g->s == '+'))
+        return -1;
+    *out = strtod(g->s, &end);
+    if (end == g->s)
+        return -1;
+    g->s = end;
+    return 0;
+}
+static int js_svgp_flag(struct js_svgp *g, int *out)
+{
+    js_svgp_ws(g);
+    if (*g->s != '0' && *g->s != '1')
+        return -1;
+    *out = *g->s - '0';
+    g->s++;
+    return 0;
+}
+/* elliptical arc, endpoint to center parametrization */
+static void js_svgp_arc(struct js_svgp *g, double rx,
+                        double ry, double rot, int large,
+                        int sweep, double x, double y)
+{
+    double x0 = g->b->curx, y0 = g->b->cury;
+    double phi = rot * 3.141592653589793 / 180.0;
+    double cp = cos(phi), sp = sin(phi);
+    double dx = (x0 - x) / 2, dy = (y0 - y) / 2;
+    double x1p = cp * dx + sp * dy;
+    double y1p = -sp * dx + cp * dy;
+    double lam, num, den, co, cxp, cyp, cx, cy;
+    double th0, dth;
+    int i, segs;
+    if (rx == 0 || ry == 0) {
+        js_pb_line_to(g->b, x, y);
+        return;
+    }
+    if (rx < 0)
+        rx = -rx;
+    if (ry < 0)
+        ry = -ry;
+    lam = x1p * x1p / (rx * rx) + y1p * y1p / (ry * ry);
+    if (lam > 1) {
+        double k = sqrt(lam);
+        rx *= k;
+        ry *= k;
+    }
+    num = rx * rx * ry * ry - rx * rx * y1p * y1p -
+          ry * ry * x1p * x1p;
+    den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+    co = den > 0 && num > 0 ? sqrt(num / den) : 0;
+    if (large == sweep)
+        co = -co;
+    cxp = co * rx * y1p / ry;
+    cyp = -co * ry * x1p / rx;
+    cx = cp * cxp - sp * cyp + (x0 + x) / 2;
+    cy = sp * cxp + cp * cyp + (y0 + y) / 2;
+    th0 = atan2((y1p - cyp) / ry, (x1p - cxp) / rx);
+    dth = atan2((-y1p - cyp) / ry, (-x1p - cxp) / rx) -
+          th0;
+    while (dth < 0)
+        dth += 6.283185307179586;
+    if (!sweep && dth > 0)
+        dth -= 6.283185307179586;
+    segs = (int)(fabs(dth) * (rx > ry ? rx : ry) / 3) + 8;
+    if (segs < 8)
+        segs = 8;
+    if (segs > 256)
+        segs = 256;
+    for (i = 1; i <= segs; i++) {
+        double t = th0 + dth * i / segs;
+        double ex = rx * cos(t), ey = ry * sin(t);
+        js_pb_line_to(g->b, cx + ex * cp - ey * sp,
+                      cy + ex * sp + ey * cp);
+    }
+}
+static int js_p2_parse_svg(struct js_path2d *p,
+                           const char *s)
+{
+    struct js_pb b;
+    struct js_svgp g;
+    int cmd = 0;
+    js_p2_pb_init(&b, p);
+    g.s = s;
+    g.b = &b;
+    g.sx = g.sy = g.pcx = g.pcy = g.pqx = g.pqy = 0;
+    g.prev = 0;
+    for (;;) {
+        double v[7];
+        int rel, i, n;
+        js_svgp_ws(&g);
+        if (!*g.s)
+            break;
+        if ((*g.s >= 'A' && *g.s <= 'Z') ||
+            (*g.s >= 'a' && *g.s <= 'z')) {
+            cmd = *g.s++;
+            if (cmd == 'Z' || cmd == 'z') {
+                js_pb_close(&b);
+                b.curx = g.sx;
+                b.cury = g.sy;
+                g.prev = 'Z';
+                cmd = 0;
+                continue;
+            }
+        } else if (!cmd) {
+            return -1;
+        }
+        rel = cmd >= 'a' && cmd <= 'z';
+        switch (rel ? cmd - 'a' + 'A' : cmd) {
+        case 'M':
+        case 'L':
+        case 'T':
+            n = 2;
+            break;
+        case 'H':
+        case 'V':
+            n = 1;
+            break;
+        case 'C':
+            n = 6;
+            break;
+        case 'S':
+        case 'Q':
+            n = 4;
+            break;
+        case 'A':
+            n = 7;
+            break;
+        default:
+            return -1;
+        }
+        for (i = 0; i < n; i++) {
+            if (n == 7 && (i == 3 || i == 4)) {
+                int f;
+                if (js_svgp_flag(&g, &f) < 0)
+                    return -1;
+                v[i] = f;
+            } else if (js_svgp_num(&g, &v[i]) < 0) {
+                return -1;
+            }
+        }
+        {
+            double cx0 = b.has_cur ? b.curx : 0;
+            double cy0 = b.has_cur ? b.cury : 0;
+            double ox = rel ? cx0 : 0, oy = rel ? cy0 : 0;
+            int up = rel ? cmd - 'a' + 'A' : cmd;
+            if (up == 'M') {
+                js_pb_move_to(&b, v[0] + ox, v[1] + oy);
+                g.sx = b.curx;
+                g.sy = b.cury;
+                cmd = rel ? 'l' : 'L'; /* implicit lineto */
+            } else if (up == 'L') {
+                if (!b.has_cur)
+                    js_pb_move_to(&b, v[0] + ox, v[1] + oy);
+                else
+                    js_pb_line_to(&b, v[0] + ox, v[1] + oy);
+            } else if (up == 'H') {
+                js_pb_line_to(&b, v[0] + ox, cy0);
+            } else if (up == 'V') {
+                js_pb_line_to(&b, cx0, v[0] + oy);
+            } else if (up == 'C') {
+                js_pb_bezier(&b, v[0] + ox, v[1] + oy,
+                             v[2] + ox, v[3] + oy,
+                             v[4] + ox, v[5] + oy);
+                g.pcx = v[2] + ox;
+                g.pcy = v[3] + oy;
+            } else if (up == 'S') {
+                double c1x = g.prev == 'C' || g.prev == 'S'
+                                 ? 2 * cx0 - g.pcx
+                                 : cx0;
+                double c1y = g.prev == 'C' || g.prev == 'S'
+                                 ? 2 * cy0 - g.pcy
+                                 : cy0;
+                js_pb_bezier(&b, c1x, c1y, v[0] + ox,
+                             v[1] + oy, v[2] + ox,
+                             v[3] + oy);
+                g.pcx = v[0] + ox;
+                g.pcy = v[1] + oy;
+            } else if (up == 'Q') {
+                js_pb_quad(&b, v[0] + ox, v[1] + oy,
+                           v[2] + ox, v[3] + oy);
+                g.pqx = v[0] + ox;
+                g.pqy = v[1] + oy;
+            } else if (up == 'T') {
+                double qx = g.prev == 'Q' || g.prev == 'T'
+                                ? 2 * cx0 - g.pqx
+                                : cx0;
+                double qy = g.prev == 'Q' || g.prev == 'T'
+                                ? 2 * cy0 - g.pqy
+                                : cy0;
+                js_pb_quad(&b, qx, qy, v[0] + ox,
+                           v[1] + oy);
+                g.pqx = qx;
+                g.pqy = qy;
+            } else if (up == 'A') {
+                if (!b.has_cur)
+                    js_pb_move_to(&b, 0, 0);
+                js_svgp_arc(&g, v[0], v[1], v[2], (int)v[3],
+                            (int)v[4], v[5] + ox,
+                            v[6] + oy);
+            }
+            g.prev = up;
+        }
+    }
+    js_p2_pb_done(&b, p);
+    return 0;
+}
+
+static JSValue js_p2_wrap(JSContext *ctx,
+                          struct js_path2d *p)
+{
+    JSValue o = JS_NewObjectClass(ctx, g_p2_class_id);
+    if (JS_IsException(o)) {
+        js_p2_free(p);
+        return o;
+    }
+    JS_SetOpaque(o, p);
+    return o;
+}
+static JSValue js_p2_ctor(JSContext *ctx,
+                          JSValueConst this_val, int argc,
+                          JSValueConst *argv)
+{
+    struct js_path2d *p =
+        (struct js_path2d *)calloc(1, sizeof *p);
+    (void)this_val;
+    if (!p)
+        return JS_ThrowOutOfMemory(ctx);
+    if (argc >= 1 && !JS_IsUndefined(argv[0])) {
+        struct js_path2d *src = js_p2_of(ctx, argv[0]);
+        if (src) {
+            int i;
+            for (i = 0; i < src->nsub; i++) {
+                int j;
+                for (j = 0; j < src->lens[i]; j++) {
+                    double x =
+                        src->pts[(src->starts[i] + j) * 2];
+                    double y =
+                        src->pts[(src->starts[i] + j) * 2 +
+                                 1];
+                    if (j == 0)
+                        js_p2_sink_move(p, x, y);
+                    else
+                        js_p2_sink_line(p, x, y);
+                }
+                if (src->closed[i])
+                    js_p2_sink_close(p);
+            }
+            p->has_cur = src->has_cur;
+            p->curx = src->curx;
+            p->cury = src->cury;
+        } else if (JS_IsString(argv[0])) {
+            const char *s = JS_ToCString(ctx, argv[0]);
+            int rc = s ? js_p2_parse_svg(p, s) : -1;
+            if (s)
+                JS_FreeCString(ctx, s);
+            if (rc < 0) {
+                js_p2_free(p);
+                return JS_ThrowSyntaxError(
+                    ctx, "invalid SVG path");
+            }
+        } else {
+            js_p2_free(p);
+            return JS_ThrowTypeError(
+                ctx, "Path2D argument must be a Path2D or "
+                     "an SVG path string");
+        }
+    }
+    return js_p2_wrap(ctx, p);
+}
+static JSValue js_p2_move_to(JSContext *ctx, JSValueConst t,
+                             int argc, JSValueConst *argv)
+{
+    struct js_path2d *p = js_p2_of(ctx, t);
+    struct js_pb b;
+    if (!p)
+        return JS_UNDEFINED;
+    js_p2_pb_init(&b, p);
+    js_pb_move_to(&b, js_cx_num(ctx, argc, argv, 0, 0),
+                  js_cx_num(ctx, argc, argv, 1, 0));
+    js_p2_pb_done(&b, p);
+    return JS_UNDEFINED;
+}
+static JSValue js_p2_line_to(JSContext *ctx, JSValueConst t,
+                             int argc, JSValueConst *argv)
+{
+    struct js_path2d *p = js_p2_of(ctx, t);
+    struct js_pb b;
+    if (!p)
+        return JS_UNDEFINED;
+    js_p2_pb_init(&b, p);
+    js_pb_line_to(&b, js_cx_num(ctx, argc, argv, 0, 0),
+                  js_cx_num(ctx, argc, argv, 1, 0));
+    js_p2_pb_done(&b, p);
+    return JS_UNDEFINED;
+}
+static JSValue js_p2_close(JSContext *ctx, JSValueConst t,
+                           int argc, JSValueConst *argv)
+{
+    struct js_path2d *p = js_p2_of(ctx, t);
+    struct js_pb b;
+    (void)argc;
+    (void)argv;
+    if (!p)
+        return JS_UNDEFINED;
+    js_p2_pb_init(&b, p);
+    js_pb_close(&b);
+    if (p->nsub > 0 && p->lens[p->nsub - 1] > 0) {
+        int s = p->starts[p->nsub - 1];
+        b.curx = p->pts[s * 2];
+        b.cury = p->pts[s * 2 + 1];
+    }
+    js_p2_pb_done(&b, p);
+    return JS_UNDEFINED;
+}
+static JSValue js_p2_rect(JSContext *ctx, JSValueConst t,
+                          int argc, JSValueConst *argv)
+{
+    struct js_path2d *p = js_p2_of(ctx, t);
+    struct js_pb b;
+    if (!p)
+        return JS_UNDEFINED;
+    js_p2_pb_init(&b, p);
+    js_pb_rect(&b, js_cx_num(ctx, argc, argv, 0, 0),
+               js_cx_num(ctx, argc, argv, 1, 0),
+               js_cx_num(ctx, argc, argv, 2, 0),
+               js_cx_num(ctx, argc, argv, 3, 0));
+    js_p2_pb_done(&b, p);
+    return JS_UNDEFINED;
+}
+static JSValue js_p2_arc_common(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv,
+                                int ellipse)
+{
+    struct js_path2d *p = js_p2_of(ctx, t);
+    struct js_pb b;
+    double x, y, rx, ry, rot, a0, a1;
+    int ccw = 0;
+    if (!p)
+        return JS_UNDEFINED;
+    x = js_cx_num(ctx, argc, argv, 0, 0);
+    y = js_cx_num(ctx, argc, argv, 1, 0);
+    rx = js_cx_num(ctx, argc, argv, 2, 0);
+    if (ellipse) {
+        ry = js_cx_num(ctx, argc, argv, 3, 0);
+        rot = js_cx_num(ctx, argc, argv, 4, 0);
+        a0 = js_cx_num(ctx, argc, argv, 5, 0);
+        a1 = js_cx_num(ctx, argc, argv, 6, 0);
+        if (argc > 7)
+            ccw = JS_ToBool(ctx, argv[7]);
+    } else {
+        ry = rx;
+        rot = 0;
+        a0 = js_cx_num(ctx, argc, argv, 3, 0);
+        a1 = js_cx_num(ctx, argc, argv, 4, 0);
+        if (argc > 5)
+            ccw = JS_ToBool(ctx, argv[5]);
+    }
+    js_p2_pb_init(&b, p);
+    if (js_pb_arc(&b, x, y, rx, ry, rot, a0, a1, ccw) < 0)
+        return JS_ThrowRangeError(
+            ctx, "The radius provided is negative");
+    js_p2_pb_done(&b, p);
+    return JS_UNDEFINED;
+}
+static JSValue js_p2_arc(JSContext *ctx, JSValueConst t,
+                         int argc, JSValueConst *argv)
+{
+    return js_p2_arc_common(ctx, t, argc, argv, 0);
+}
+static JSValue js_p2_ellipse(JSContext *ctx, JSValueConst t,
+                             int argc, JSValueConst *argv)
+{
+    return js_p2_arc_common(ctx, t, argc, argv, 1);
+}
+static JSValue js_p2_quad(JSContext *ctx, JSValueConst t,
+                          int argc, JSValueConst *argv)
+{
+    struct js_path2d *p = js_p2_of(ctx, t);
+    struct js_pb b;
+    if (!p)
+        return JS_UNDEFINED;
+    js_p2_pb_init(&b, p);
+    js_pb_quad(&b, js_cx_num(ctx, argc, argv, 0, 0),
+               js_cx_num(ctx, argc, argv, 1, 0),
+               js_cx_num(ctx, argc, argv, 2, 0),
+               js_cx_num(ctx, argc, argv, 3, 0));
+    js_p2_pb_done(&b, p);
+    return JS_UNDEFINED;
+}
+static JSValue js_p2_bezier(JSContext *ctx, JSValueConst t,
+                            int argc, JSValueConst *argv)
+{
+    struct js_path2d *p = js_p2_of(ctx, t);
+    struct js_pb b;
+    if (!p)
+        return JS_UNDEFINED;
+    js_p2_pb_init(&b, p);
+    js_pb_bezier(&b, js_cx_num(ctx, argc, argv, 0, 0),
+                 js_cx_num(ctx, argc, argv, 1, 0),
+                 js_cx_num(ctx, argc, argv, 2, 0),
+                 js_cx_num(ctx, argc, argv, 3, 0),
+                 js_cx_num(ctx, argc, argv, 4, 0),
+                 js_cx_num(ctx, argc, argv, 5, 0));
+    js_p2_pb_done(&b, p);
+    return JS_UNDEFINED;
+}
+static double js_p2_xform_prop(JSContext *ctx,
+                               JSValueConst o,
+                               const char *name, double dflt)
+{
+    JSValue v = JS_GetPropertyStr(ctx, o, name);
+    double d = dflt;
+    if (!JS_IsUndefined(v) && JS_ToFloat64(ctx, &d, v) < 0)
+        d = dflt;
+    JS_FreeValue(ctx, v);
+    return d == d ? d : dflt;
+}
+static JSValue js_p2_add_path(JSContext *ctx,
+                              JSValueConst t, int argc,
+                              JSValueConst *argv)
+{
+    struct js_path2d *p = js_p2_of(ctx, t);
+    struct js_path2d *src;
+    double m[6] = {1, 0, 0, 1, 0, 0};
+    int i;
+    if (!p)
+        return JS_UNDEFINED;
+    src = argc >= 1 ? js_p2_of(ctx, argv[0]) : 0;
+    if (!src)
+        return JS_ThrowTypeError(
+            ctx, "addPath argument must be a Path2D");
+    if (argc >= 2 && JS_IsObject(argv[1])) {
+        m[0] = js_p2_xform_prop(ctx, argv[1], "a", 1);
+        m[1] = js_p2_xform_prop(ctx, argv[1], "b", 0);
+        m[2] = js_p2_xform_prop(ctx, argv[1], "c", 0);
+        m[3] = js_p2_xform_prop(ctx, argv[1], "d", 1);
+        m[4] = js_p2_xform_prop(ctx, argv[1], "e", 0);
+        m[5] = js_p2_xform_prop(ctx, argv[1], "f", 0);
+    }
+    /* snapshot the source first: addPath(self) must not
+       chase its own tail */
+    {
+        int nsub = src->nsub, npts = src->npts;
+        double *pts = 0;
+        int *starts = 0, *lens = 0, *closed = 0;
+        if (npts > 0) {
+            pts = (double *)malloc((size_t)npts * 2 *
+                                   sizeof(double));
+            starts = (int *)malloc((size_t)nsub *
+                                   sizeof(int));
+            lens = (int *)malloc((size_t)nsub *
+                                 sizeof(int));
+            closed = (int *)malloc((size_t)nsub *
+                                   sizeof(int));
+            if (!pts || !starts || !lens || !closed) {
+                free(pts);
+                free(starts);
+                free(lens);
+                free(closed);
+                return JS_ThrowOutOfMemory(ctx);
+            }
+            memcpy(pts, src->pts,
+                   (size_t)npts * 2 * sizeof(double));
+            memcpy(starts, src->starts,
+                   (size_t)nsub * sizeof(int));
+            memcpy(lens, src->lens,
+                   (size_t)nsub * sizeof(int));
+            memcpy(closed, src->closed,
+                   (size_t)nsub * sizeof(int));
+        }
+        for (i = 0; i < nsub; i++) {
+            int j;
+            for (j = 0; j < lens[i]; j++) {
+                double x = pts[(starts[i] + j) * 2];
+                double y = pts[(starts[i] + j) * 2 + 1];
+                double tx = m[0] * x + m[2] * y + m[4];
+                double ty = m[1] * x + m[3] * y + m[5];
+                if (j == 0)
+                    js_p2_sink_move(p, tx, ty);
+                else
+                    js_p2_sink_line(p, tx, ty);
+                p->curx = tx;
+                p->cury = ty;
+                p->has_cur = 1;
+            }
+            if (closed[i])
+                js_p2_sink_close(p);
+        }
+        free(pts);
+        free(starts);
+        free(lens);
+        free(closed);
+    }
+    return JS_UNDEFINED;
+}
+static const JSCFunctionListEntry js_p2_proto_funcs[] = {
+    JS_CFUNC_DEF("moveTo", 2, js_p2_move_to),
+    JS_CFUNC_DEF("lineTo", 2, js_p2_line_to),
+    JS_CFUNC_DEF("closePath", 0, js_p2_close),
+    JS_CFUNC_DEF("rect", 4, js_p2_rect),
+    JS_CFUNC_DEF("arc", 5, js_p2_arc),
+    JS_CFUNC_DEF("ellipse", 7, js_p2_ellipse),
+    JS_CFUNC_DEF("quadraticCurveTo", 4, js_p2_quad),
+    JS_CFUNC_DEF("bezierCurveTo", 6, js_p2_bezier),
+    JS_CFUNC_DEF("addPath", 1, js_p2_add_path),
+};
+
+/* Path2D -> device-space milli points under the current
+   transform. Caller frees all four arrays. Returns the
+   subpath count or -1 on OOM. */
+static int js_p2_to_device(struct js_canvas *C,
+                           struct js_path2d *p, int **pts,
+                           int **starts, int **lens,
+                           int **closed)
+{
+    int i;
+    *pts = (int *)malloc(
+        (size_t)(p->npts > 0 ? p->npts * 2 : 1) *
+        sizeof(int));
+    *starts = (int *)malloc(
+        (size_t)(p->nsub > 0 ? p->nsub : 1) * sizeof(int));
+    *lens = (int *)malloc(
+        (size_t)(p->nsub > 0 ? p->nsub : 1) * sizeof(int));
+    *closed = (int *)malloc(
+        (size_t)(p->nsub > 0 ? p->nsub : 1) * sizeof(int));
+    if (!*pts || !*starts || !*lens || !*closed) {
+        free(*pts);
+        free(*starts);
+        free(*lens);
+        free(*closed);
+        return -1;
+    }
+    for (i = 0; i < p->npts; i++) {
+        double x = p->pts[i * 2], y = p->pts[i * 2 + 1];
+        double dx = C->st.m[0] * x + C->st.m[2] * y +
+                    C->st.m[4];
+        double dy = C->st.m[1] * x + C->st.m[3] * y +
+                    C->st.m[5];
+        (*pts)[i * 2] = js_cx_milli(dx);
+        (*pts)[i * 2 + 1] = js_cx_milli(dy);
+    }
+    for (i = 0; i < p->nsub; i++) {
+        (*starts)[i] = p->starts[i];
+        (*lens)[i] = p->lens[i];
+        (*closed)[i] = p->closed[i];
+    }
+    return p->nsub;
+}
+
+/* point-in-path over device-space milli points; the
+   test point is in canvas coordinates (the transform
+   applies to a Path2D's points, not to the point) */
+static int js_cx_point_in(const int *pts, const int *starts,
+                          const int *lens, int nsub,
+                          double px, double py,
+                          int evenodd)
+{
+    double X = px * 1000, Y = py * 1000;
+    int wind = 0, cross = 0, s, i;
+    for (s = 0; s < nsub; s++) {
+        int n = lens[s];
+        for (i = 0; i < n; i++) {
+            int j = (i + 1) % n;
+            double x0 = pts[(starts[s] + i) * 2];
+            double y0 = pts[(starts[s] + i) * 2 + 1];
+            double x1 = pts[(starts[s] + j) * 2];
+            double y1 = pts[(starts[s] + j) * 2 + 1];
+            double xi;
+            if (y0 <= Y && y1 > Y) {
+                xi = x0 + (Y - y0) * (x1 - x0) / (y1 - y0);
+                if (xi > X) {
+                    wind++;
+                    cross++;
+                }
+            } else if (y1 <= Y && y0 > Y) {
+                xi = x0 + (Y - y0) * (x1 - x0) / (y1 - y0);
+                if (xi > X) {
+                    wind--;
+                    cross++;
+                }
+            }
+        }
+    }
+    return evenodd ? (cross & 1) : (wind != 0);
+}
+static int js_cx_point_in_stroke(const int *pts,
+                                 const int *starts,
+                                 const int *lens,
+                                 const int *closed,
+                                 int nsub, double px,
+                                 double py, double half_milli)
+{
+    double X = px * 1000, Y = py * 1000;
+    int s, i;
+    for (s = 0; s < nsub; s++) {
+        int n = lens[s];
+        int nseg = closed[s] ? n : n - 1;
+        if (n == 1)
+            nseg = 1;
+        for (i = 0; i < nseg; i++) {
+            int j = (i + 1) % n;
+            double x0 = pts[(starts[s] + i) * 2];
+            double y0 = pts[(starts[s] + i) * 2 + 1];
+            double x1 = pts[(starts[s] + j) * 2];
+            double y1 = pts[(starts[s] + j) * 2 + 1];
+            double dx = x1 - x0, dy = y1 - y0;
+            double len2 = dx * dx + dy * dy, t = 0;
+            double qx, qy, ddx, ddy;
+            if (len2 > 0) {
+                t = ((X - x0) * dx + (Y - y0) * dy) / len2;
+                if (t < 0)
+                    t = 0;
+                if (t > 1)
+                    t = 1;
+            }
+            qx = x0 + t * dx;
+            qy = y0 + t * dy;
+            ddx = X - qx;
+            ddy = Y - qy;
+            if (ddx * ddx + ddy * ddy <=
+                half_milli * half_milli)
+                return 1;
+        }
+    }
+    return 0;
+}
+static JSValue js_cx_is_point_in_path(JSContext *ctx,
+                                      JSValueConst t,
+                                      int argc,
+                                      JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    struct js_path2d *p = 0;
+    int ai = 0, evenodd = 0, inside = 0;
+    double x, y;
+    if (!C)
+        return JS_FALSE;
+    if (argc >= 1 && (p = js_p2_of(ctx, argv[0])) != 0)
+        ai = 1;
+    x = js_cx_num(ctx, argc, argv, ai, 0);
+    y = js_cx_num(ctx, argc, argv, ai + 1, 0);
+    if (argc > ai + 2) {
+        const char *s = JS_ToCString(ctx, argv[ai + 2]);
+        if (s && strcmp(s, "evenodd") == 0)
+            evenodd = 1;
+        if (s)
+            JS_FreeCString(ctx, s);
+    }
+    if (p) {
+        int *pts, *starts, *lens, *closed, nsub;
+        nsub = js_p2_to_device(C, p, &pts, &starts, &lens,
+                               &closed);
+        if (nsub >= 0) {
+            inside = js_cx_point_in(pts, starts, lens,
+                                    nsub, x, y, evenodd);
+            free(pts);
+            free(starts);
+            free(lens);
+            free(closed);
+        }
+    } else {
+        inside = js_cx_point_in(C->pts, C->starts, C->lens,
+                                C->nsub, x, y, evenodd);
+    }
+    return inside ? JS_TRUE : JS_FALSE;
+}
+static JSValue js_cx_is_point_in_stroke(JSContext *ctx,
+                                        JSValueConst t,
+                                        int argc,
+                                        JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    struct js_path2d *p = 0;
+    int ai = 0, inside = 0;
+    double x, y, sx, sy, half;
+    if (!C)
+        return JS_FALSE;
+    if (argc >= 1 && (p = js_p2_of(ctx, argv[0])) != 0)
+        ai = 1;
+    x = js_cx_num(ctx, argc, argv, ai, 0);
+    y = js_cx_num(ctx, argc, argv, ai + 1, 0);
+    sx = sqrt(C->st.m[0] * C->st.m[0] +
+              C->st.m[1] * C->st.m[1]);
+    sy = sqrt(C->st.m[2] * C->st.m[2] +
+              C->st.m[3] * C->st.m[3]);
+    half = C->st.lw * (sx + sy) / 4 * 1000;
+    if (p) {
+        int *pts, *starts, *lens, *closed, nsub;
+        nsub = js_p2_to_device(C, p, &pts, &starts, &lens,
+                               &closed);
+        if (nsub >= 0) {
+            inside = js_cx_point_in_stroke(
+                pts, starts, lens, closed, nsub, x, y, half);
+            free(pts);
+            free(starts);
+            free(lens);
+            free(closed);
+        }
+    } else {
+        inside = js_cx_point_in_stroke(
+            C->pts, C->starts, C->lens, C->closed, C->nsub,
+            x, y, half);
+    }
+    return inside ? JS_TRUE : JS_FALSE;
 }
 
 /* ----- colors ----- */
@@ -2392,6 +3408,11 @@ static void js_cx_paint(struct js_canvas *C, int stroke,
     P->kind = 0;
     P->rgba = stroke ? C->st.stroke : C->st.fill;
     js_cx_matrix(C, P->m);
+    P->comp = C->st.comp;
+    P->shadow_rgba = C->st.shadow;
+    P->shadow_blur = js_cx_milli(C->st.shadow_blur);
+    P->shadow_dx = js_cx_milli(C->st.shadow_dx);
+    P->shadow_dy = js_cx_milli(C->st.shadow_dy);
     if (kind == 1) {
         struct js_gradient *g =
             (struct js_gradient *)JS_GetOpaque(
@@ -2441,24 +3462,53 @@ static JSValue js_cx_clip(JSContext *ctx, JSValueConst t,
 {
     struct js_canvas *C = js_cx_of(ctx, t);
     struct js_cx_clip *old, *cl;
-    int evenodd = 0, i;
+    struct js_path2d *p = 0;
+    int evenodd = 0, i, ai = 0;
+    /* source path: current path, or a Path2D converted
+       under the current transform (CANVAS-S3) */
+    const int *spts, *sstarts, *slens, *sclosed;
+    int snpts, snsub;
+    int *dpts = 0, *dstarts = 0, *dlens = 0, *dclosed = 0;
+    JSValue ret = JS_UNDEFINED;
     if (!C)
         return JS_UNDEFINED;
-    if (argc > 0) {
-        const char *s = JS_ToCString(ctx, argv[0]);
+    if (argc > 0 && (p = js_p2_of(ctx, argv[0])) != 0)
+        ai = 1;
+    if (argc > ai) {
+        const char *s = JS_ToCString(ctx, argv[ai]);
         if (s && strcmp(s, "evenodd") == 0)
             evenodd = 1;
         if (s)
             JS_FreeCString(ctx, s);
     }
+    if (p) {
+        snsub = js_p2_to_device(C, p, &dpts, &dstarts,
+                                &dlens, &dclosed);
+        if (snsub < 0)
+            return JS_ThrowOutOfMemory(ctx);
+        snpts = p->npts;
+        spts = dpts;
+        sstarts = dstarts;
+        slens = dlens;
+        sclosed = dclosed;
+    } else {
+        snpts = C->npts;
+        snsub = C->nsub;
+        spts = C->pts;
+        sstarts = C->starts;
+        slens = C->lens;
+        sclosed = C->closed;
+    }
     old = C->st.clip;
     cl = (struct js_cx_clip *)calloc(1, sizeof *cl);
-    if (!cl)
-        return JS_ThrowOutOfMemory(ctx);
+    if (!cl) {
+        ret = JS_ThrowOutOfMemory(ctx);
+        goto done;
+    }
     cl->ref = 1;
     cl->id = ++g_cx_clip_seq;
-    cl->npts = (old ? old->npts : 0) + C->npts;
-    cl->nsub = (old ? old->nsub : 0) + C->nsub;
+    cl->npts = (old ? old->npts : 0) + snpts;
+    cl->nsub = (old ? old->nsub : 0) + snsub;
     cl->npaths = (old ? old->npaths : 0) + 1;
     cl->pts = (int *)calloc(cl->npts > 0 ? cl->npts * 2 : 1,
                             sizeof(int));
@@ -2477,7 +3527,8 @@ static JSValue js_cx_clip(JSContext *ctx, JSValueConst t,
         !cl->path_evenodd) {
         cl->ref = 1;
         js_cx_clip_unref(cl);
-        return JS_ThrowOutOfMemory(ctx);
+        ret = JS_ThrowOutOfMemory(ctx);
+        goto done;
     }
     if (old) {
         memcpy(cl->pts, old->pts,
@@ -2498,21 +3549,26 @@ static JSValue js_cx_clip(JSContext *ctx, JSValueConst t,
     {
         int poff = old ? old->npts : 0;
         int soff = old ? old->nsub : 0;
-        if (C->npts > 0)
-            memcpy(cl->pts + poff * 2, C->pts,
-                   (size_t)C->npts * 2 * sizeof(int));
-        for (i = 0; i < C->nsub; i++) {
-            cl->starts[soff + i] = C->starts[i] + poff;
-            cl->lens[soff + i] = C->lens[i];
-            cl->closed[soff + i] = C->closed[i];
+        if (snpts > 0)
+            memcpy(cl->pts + poff * 2, spts,
+                   (size_t)snpts * 2 * sizeof(int));
+        for (i = 0; i < snsub; i++) {
+            cl->starts[soff + i] = sstarts[i] + poff;
+            cl->lens[soff + i] = slens[i];
+            cl->closed[soff + i] = sclosed[i];
         }
         cl->path_sub0[cl->npaths - 1] = soff;
-        cl->path_nsub[cl->npaths - 1] = C->nsub;
+        cl->path_nsub[cl->npaths - 1] = snsub;
         cl->path_evenodd[cl->npaths - 1] = evenodd;
     }
     C->st.clip = cl;
     js_cx_clip_unref(old);
-    return JS_UNDEFINED;
+done:
+    free(dpts);
+    free(dstarts);
+    free(dlens);
+    free(dclosed);
+    return ret;
 }
 
 /* ----- ImageData ----- */
@@ -3442,6 +4498,122 @@ static JSValue js_cx_join_set(JSContext *ctx, JSValueConst t,
         JS_FreeCString(ctx, s);
     return JS_DupValue(ctx, a);
 }
+/* CANVAS-S3: composite op + shadow properties. Op
+   codes mirror ui.c's table. Invalid assignments are
+   ignored, per spec. */
+static const char *js_cx_comp_names[] = {
+    "source-over", "source-in", "source-out",
+    "source-atop", "destination-over", "destination-in",
+    "destination-out", "destination-atop", "lighter",
+    "copy", "xor", "multiply", "screen", "overlay",
+    "darken", "lighten", "color-dodge", "color-burn",
+    "hard-light", "soft-light", "difference", "exclusion",
+    "hue", "saturation", "color", "luminosity",
+};
+static JSValue js_cx_comp_get(JSContext *ctx,
+                              JSValueConst t)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    return JS_NewString(ctx,
+                        C ? C->st.comp_str : "source-over");
+}
+static JSValue js_cx_comp_set(JSContext *ctx,
+                              JSValueConst t,
+                              JSValueConst a)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    const char *s = JS_ToCString(ctx, a);
+    if (C && s) {
+        int i;
+        for (i = 0;
+             i < (int)(sizeof js_cx_comp_names /
+                       sizeof js_cx_comp_names[0]);
+             i++)
+            if (strcmp(s, js_cx_comp_names[i]) == 0) {
+                C->st.comp = i;
+                js_scopy(C->st.comp_str, s,
+                         (int)sizeof C->st.comp_str);
+                break;
+            }
+    }
+    if (s)
+        JS_FreeCString(ctx, s);
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_cx_shadow_color_get(JSContext *ctx,
+                                      JSValueConst t)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    return JS_NewString(
+        ctx, C ? C->st.shadow_str : "rgba(0, 0, 0, 0)");
+}
+static JSValue js_cx_shadow_color_set(JSContext *ctx,
+                                      JSValueConst t,
+                                      JSValueConst a)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    const char *s = JS_ToCString(ctx, a);
+    unsigned v;
+    if (C && s && js_cx_parse_color(s, &v)) {
+        C->st.shadow = v;
+        js_scopy(C->st.shadow_str, s,
+                 (int)sizeof C->st.shadow_str);
+    }
+    if (s)
+        JS_FreeCString(ctx, s);
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_cx_shadow_blur_get(JSContext *ctx,
+                                     JSValueConst t)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    return JS_NewFloat64(ctx, C ? C->st.shadow_blur : 0);
+}
+static JSValue js_cx_shadow_blur_set(JSContext *ctx,
+                                     JSValueConst t,
+                                     JSValueConst a)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    double v;
+    if (C && JS_ToFloat64(ctx, &v, a) >= 0 && v == v &&
+        v >= 0 && v < 1e6)
+        C->st.shadow_blur = v;
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_cx_shadow_dx_get(JSContext *ctx,
+                                   JSValueConst t)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    return JS_NewFloat64(ctx, C ? C->st.shadow_dx : 0);
+}
+static JSValue js_cx_shadow_dx_set(JSContext *ctx,
+                                   JSValueConst t,
+                                   JSValueConst a)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    double v;
+    if (C && JS_ToFloat64(ctx, &v, a) >= 0 && v == v &&
+        v > -1e6 && v < 1e6)
+        C->st.shadow_dx = v;
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_cx_shadow_dy_get(JSContext *ctx,
+                                   JSValueConst t)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    return JS_NewFloat64(ctx, C ? C->st.shadow_dy : 0);
+}
+static JSValue js_cx_shadow_dy_set(JSContext *ctx,
+                                   JSValueConst t,
+                                   JSValueConst a)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    double v;
+    if (C && JS_ToFloat64(ctx, &v, a) >= 0 && v == v &&
+        v > -1e6 && v < 1e6)
+        C->st.shadow_dy = v;
+    return JS_DupValue(ctx, a);
+}
 static JSValue js_cx_canvas_get(JSContext *ctx,
                                 JSValueConst t)
 {
@@ -3651,6 +4823,40 @@ static void js_cx_move(struct js_canvas *C, double x, double y)
     C->nsub++;
     js_cx_pt(C, x, y);
 }
+/* CANVAS-S3: context sink for the shared path builder;
+   points transform to device space as built (S1 model) */
+static void js_cx_sink_move(void *ud, double x, double y)
+{
+    js_cx_move((struct js_canvas *)ud, x, y);
+}
+static void js_cx_sink_line(void *ud, double x, double y)
+{
+    js_cx_pt((struct js_canvas *)ud, x, y);
+}
+static void js_cx_sink_close(void *ud)
+{
+    struct js_canvas *C = (struct js_canvas *)ud;
+    if (C->nsub > 0 && C->lens[C->nsub - 1] > 0)
+        C->closed[C->nsub - 1] = 1;
+}
+static void js_cx_pb_init(struct js_pb *b,
+                          struct js_canvas *C)
+{
+    b->ud = C;
+    b->move = js_cx_sink_move;
+    b->line = js_cx_sink_line;
+    b->close = js_cx_sink_close;
+    b->has_cur = C->has_cur;
+    b->curx = C->curx;
+    b->cury = C->cury;
+}
+static void js_cx_pb_done(struct js_pb *b,
+                          struct js_canvas *C)
+{
+    C->has_cur = b->has_cur;
+    C->curx = b->curx;
+    C->cury = b->cury;
+}
 static JSValue js_cx_begin(JSContext *ctx, JSValueConst t,
                            int argc, JSValueConst *argv)
 {
@@ -3668,59 +4874,58 @@ static JSValue js_cx_move_to(JSContext *ctx, JSValueConst t,
                              int argc, JSValueConst *argv)
 {
     struct js_canvas *C = js_cx_of(ctx, t);
-    if (C)
-        js_cx_move(C, js_cx_num(ctx, argc, argv, 0, 0),
-                   js_cx_num(ctx, argc, argv, 1, 0));
+    struct js_pb b;
+    if (!C)
+        return JS_UNDEFINED;
+    js_cx_pb_init(&b, C);
+    js_pb_move_to(&b, js_cx_num(ctx, argc, argv, 0, 0),
+                  js_cx_num(ctx, argc, argv, 1, 0));
+    js_cx_pb_done(&b, C);
     return JS_UNDEFINED;
 }
 static JSValue js_cx_line_to(JSContext *ctx, JSValueConst t,
                              int argc, JSValueConst *argv)
 {
     struct js_canvas *C = js_cx_of(ctx, t);
-    double x, y;
+    struct js_pb b;
     if (!C)
         return JS_UNDEFINED;
-    x = js_cx_num(ctx, argc, argv, 0, 0);
-    y = js_cx_num(ctx, argc, argv, 1, 0);
-    if (C->nsub == 0 || !C->has_cur)
-        js_cx_move(C, x, y);
-    else
-        js_cx_pt(C, x, y);
+    js_cx_pb_init(&b, C);
+    js_pb_line_to(&b, js_cx_num(ctx, argc, argv, 0, 0),
+                  js_cx_num(ctx, argc, argv, 1, 0));
+    js_cx_pb_done(&b, C);
     return JS_UNDEFINED;
 }
 static JSValue js_cx_close(JSContext *ctx, JSValueConst t,
                            int argc, JSValueConst *argv)
 {
     struct js_canvas *C = js_cx_of(ctx, t);
+    struct js_pb b;
     (void)argc;
     (void)argv;
-    if (C && C->nsub > 0 && C->lens[C->nsub - 1] > 0) {
-        C->closed[C->nsub - 1] = 1;
-        /* the current point becomes the subpath start;
-           recover it approximately from the device point
-           only for a following lineTo's continuity - the
-           stored start is device-space, so keep cur as
-           the last user point instead (stated) */
-    }
+    if (!C)
+        return JS_UNDEFINED;
+    js_cx_pb_init(&b, C);
+    js_pb_close(&b);
+    /* the current point becomes the subpath start; the
+       stored start is device-space, so keep cur as the
+       last user point instead (stated, CANVAS-S1) */
+    js_cx_pb_done(&b, C);
     return JS_UNDEFINED;
 }
 static JSValue js_cx_rect_path(JSContext *ctx, JSValueConst t,
                                int argc, JSValueConst *argv)
 {
     struct js_canvas *C = js_cx_of(ctx, t);
-    double x, y, w, h;
+    struct js_pb b;
     if (!C)
         return JS_UNDEFINED;
-    x = js_cx_num(ctx, argc, argv, 0, 0);
-    y = js_cx_num(ctx, argc, argv, 1, 0);
-    w = js_cx_num(ctx, argc, argv, 2, 0);
-    h = js_cx_num(ctx, argc, argv, 3, 0);
-    js_cx_move(C, x, y);
-    js_cx_pt(C, x + w, y);
-    js_cx_pt(C, x + w, y + h);
-    js_cx_pt(C, x, y + h);
-    if (C->nsub > 0)
-        C->closed[C->nsub - 1] = 1;
+    js_cx_pb_init(&b, C);
+    js_pb_rect(&b, js_cx_num(ctx, argc, argv, 0, 0),
+               js_cx_num(ctx, argc, argv, 1, 0),
+               js_cx_num(ctx, argc, argv, 2, 0),
+               js_cx_num(ctx, argc, argv, 3, 0));
+    js_cx_pb_done(&b, C);
     return JS_UNDEFINED;
 }
 static JSValue js_cx_arc_common(JSContext *ctx,
@@ -3729,8 +4934,9 @@ static JSValue js_cx_arc_common(JSContext *ctx,
                                 int ellipse)
 {
     struct js_canvas *C = js_cx_of(ctx, t);
-    double x, y, rx, ry, rot, a0, a1, sweep;
-    int ccw = 0, i, segs;
+    struct js_pb b;
+    double x, y, rx, ry, rot, a0, a1;
+    int ccw = 0;
     if (!C)
         return JS_UNDEFINED;
     x = js_cx_num(ctx, argc, argv, 0, 0);
@@ -3751,40 +4957,11 @@ static JSValue js_cx_arc_common(JSContext *ctx,
         if (argc > 5)
             ccw = JS_ToBool(ctx, argv[5]);
     }
-    if (rx < 0 || ry < 0)
+    js_cx_pb_init(&b, C);
+    if (js_pb_arc(&b, x, y, rx, ry, rot, a0, a1, ccw) < 0)
         return JS_ThrowRangeError(
             ctx, "The radius provided is negative");
-    sweep = a1 - a0;
-    if (!ccw) {
-        while (sweep < 0)
-            sweep += 6.283185307179586;
-        if (sweep > 6.283185307179586)
-            sweep = 6.283185307179586;
-    } else {
-        while (sweep > 0)
-            sweep -= 6.283185307179586;
-        if (sweep < -6.283185307179586)
-            sweep = -6.283185307179586;
-    }
-    segs = (int)(fabs(sweep) * (rx > ry ? rx : ry) / 3) + 8;
-    if (segs < 8)
-        segs = 8;
-    if (segs > 256)
-        segs = 256;
-    for (i = 0; i <= segs; i++) {
-        double a = a0 + sweep * i / segs;
-        double ex = rx * cos(a), ey = ry * sin(a);
-        double px = x + ex * cos(rot) - ey * sin(rot);
-        double py = y + ex * sin(rot) + ey * cos(rot);
-        if (i == 0) {
-            if (C->nsub == 0 || !C->has_cur)
-                js_cx_move(C, px, py);
-            else
-                js_cx_pt(C, px, py); /* the joining line */
-        } else {
-            js_cx_pt(C, px, py);
-        }
-    }
+    js_cx_pb_done(&b, C);
     return JS_UNDEFINED;
 }
 static JSValue js_cx_arc(JSContext *ctx, JSValueConst t,
@@ -3801,62 +4978,46 @@ static JSValue js_cx_quad(JSContext *ctx, JSValueConst t,
                           int argc, JSValueConst *argv)
 {
     struct js_canvas *C = js_cx_of(ctx, t);
-    double cpx, cpy, x, y, x0, y0;
-    int i;
+    struct js_pb b;
     if (!C)
         return JS_UNDEFINED;
-    cpx = js_cx_num(ctx, argc, argv, 0, 0);
-    cpy = js_cx_num(ctx, argc, argv, 1, 0);
-    x = js_cx_num(ctx, argc, argv, 2, 0);
-    y = js_cx_num(ctx, argc, argv, 3, 0);
-    if (C->nsub == 0 || !C->has_cur)
-        js_cx_move(C, cpx, cpy);
-    x0 = C->curx;
-    y0 = C->cury;
-    for (i = 1; i <= 16; i++) {
-        double u = i / 16.0, v = 1 - u;
-        js_cx_pt(C, v * v * x0 + 2 * v * u * cpx + u * u * x,
-                 v * v * y0 + 2 * v * u * cpy + u * u * y);
-    }
+    js_cx_pb_init(&b, C);
+    js_pb_quad(&b, js_cx_num(ctx, argc, argv, 0, 0),
+               js_cx_num(ctx, argc, argv, 1, 0),
+               js_cx_num(ctx, argc, argv, 2, 0),
+               js_cx_num(ctx, argc, argv, 3, 0));
+    js_cx_pb_done(&b, C);
     return JS_UNDEFINED;
 }
 static JSValue js_cx_bezier(JSContext *ctx, JSValueConst t,
                             int argc, JSValueConst *argv)
 {
     struct js_canvas *C = js_cx_of(ctx, t);
-    double c1x, c1y, c2x, c2y, x, y, x0, y0;
-    int i;
+    struct js_pb b;
     if (!C)
         return JS_UNDEFINED;
-    c1x = js_cx_num(ctx, argc, argv, 0, 0);
-    c1y = js_cx_num(ctx, argc, argv, 1, 0);
-    c2x = js_cx_num(ctx, argc, argv, 2, 0);
-    c2y = js_cx_num(ctx, argc, argv, 3, 0);
-    x = js_cx_num(ctx, argc, argv, 4, 0);
-    y = js_cx_num(ctx, argc, argv, 5, 0);
-    if (C->nsub == 0 || !C->has_cur)
-        js_cx_move(C, c1x, c1y);
-    x0 = C->curx;
-    y0 = C->cury;
-    for (i = 1; i <= 24; i++) {
-        double u = i / 24.0, v = 1 - u;
-        js_cx_pt(C,
-                 v * v * v * x0 + 3 * v * v * u * c1x +
-                     3 * v * u * u * c2x + u * u * u * x,
-                 v * v * v * y0 + 3 * v * v * u * c1y +
-                     3 * v * u * u * c2y + u * u * u * y);
-    }
+    js_cx_pb_init(&b, C);
+    js_pb_bezier(&b, js_cx_num(ctx, argc, argv, 0, 0),
+                 js_cx_num(ctx, argc, argv, 1, 0),
+                 js_cx_num(ctx, argc, argv, 2, 0),
+                 js_cx_num(ctx, argc, argv, 3, 0),
+                 js_cx_num(ctx, argc, argv, 4, 0),
+                 js_cx_num(ctx, argc, argv, 5, 0));
+    js_cx_pb_done(&b, C);
     return JS_UNDEFINED;
 }
 static JSValue js_cx_fill(JSContext *ctx, JSValueConst t,
                           int argc, JSValueConst *argv)
 {
     struct js_canvas *C = js_cx_of(ctx, t);
-    int evenodd = 0;
+    struct js_path2d *p = 0;
+    int evenodd = 0, ai = 0;
     if (!C)
         return JS_UNDEFINED;
-    if (argc > 0) {
-        const char *s = JS_ToCString(ctx, argv[0]);
+    if (argc > 0 && (p = js_p2_of(ctx, argv[0])) != 0)
+        ai = 1;
+    if (argc > ai) {
+        const char *s = JS_ToCString(ctx, argv[ai]);
         if (s && strcmp(s, "evenodd") == 0)
             evenodd = 1;
         if (s)
@@ -3866,9 +5027,26 @@ static JSValue js_cx_fill(JSContext *ctx, JSValueConst t,
         struct dom_canvas_paint P;
         js_cx_paint(C, 0, &P);
         js_cx_sync_clip(C);
-        dom_canvas_path(C->node, 0, C->pts, C->starts,
-                        C->lens, C->closed, C->nsub, evenodd,
-                        0, &P, js_cx_alpha255(C));
+        if (p) {
+            int *pts, *starts, *lens, *closed, nsub;
+            nsub = js_p2_to_device(C, p, &pts, &starts,
+                                   &lens, &closed);
+            if (nsub >= 0) {
+                dom_canvas_path(C->node, 0, pts, starts,
+                                lens, closed, nsub,
+                                evenodd, 0, &P,
+                                js_cx_alpha255(C));
+                free(pts);
+                free(starts);
+                free(lens);
+                free(closed);
+            }
+        } else {
+            dom_canvas_path(C->node, 0, C->pts, C->starts,
+                            C->lens, C->closed, C->nsub,
+                            evenodd, 0, &P,
+                            js_cx_alpha255(C));
+        }
     }
     return JS_UNDEFINED;
 }
@@ -3877,13 +5055,14 @@ static JSValue js_cx_stroke_path(JSContext *ctx,
                                  JSValueConst *argv)
 {
     struct js_canvas *C = js_cx_of(ctx, t);
+    struct js_path2d *p = 0;
     double sx, sy, lw;
-    (void)argc;
-    (void)argv;
     if (!C)
         return JS_UNDEFINED;
+    if (argc > 0)
+        p = js_p2_of(ctx, argv[0]);
     /* the pen width scales with the matrix's mean axis
-       (points are already device-space) */
+       (points are device-space either way) */
     sx = sqrt(C->st.m[0] * C->st.m[0] +
               C->st.m[1] * C->st.m[1]);
     sy = sqrt(C->st.m[2] * C->st.m[2] +
@@ -3893,10 +5072,26 @@ static JSValue js_cx_stroke_path(JSContext *ctx,
         struct dom_canvas_paint P;
         js_cx_paint(C, 1, &P);
         js_cx_sync_clip(C);
-        dom_canvas_path(C->node, 1, C->pts, C->starts,
-                        C->lens, C->closed, C->nsub, 0,
-                        js_cx_milli(lw), &P,
-                        js_cx_alpha255(C));
+        if (p) {
+            int *pts, *starts, *lens, *closed, nsub;
+            nsub = js_p2_to_device(C, p, &pts, &starts,
+                                   &lens, &closed);
+            if (nsub >= 0) {
+                dom_canvas_path(C->node, 1, pts, starts,
+                                lens, closed, nsub, 0,
+                                js_cx_milli(lw), &P,
+                                js_cx_alpha255(C));
+                free(pts);
+                free(starts);
+                free(lens);
+                free(closed);
+            }
+        } else {
+            dom_canvas_path(C->node, 1, C->pts, C->starts,
+                            C->lens, C->closed, C->nsub, 0,
+                            js_cx_milli(lw), &P,
+                            js_cx_alpha255(C));
+        }
     }
     return JS_UNDEFINED;
 }
@@ -4012,12 +5207,19 @@ static JSValue js_cx_draw_image(JSContext *ctx,
     }
     js_cx_matrix(C, m);
     js_cx_sync_clip(C);
-    dom_canvas_draw_image(C->node, src, js_cx_milli(sx),
-                          js_cx_milli(sy), js_cx_milli(sw),
-                          js_cx_milli(sh), js_cx_milli(dx),
-                          js_cx_milli(dy), js_cx_milli(dw),
-                          js_cx_milli(dh), m,
-                          js_cx_alpha255(C));
+    {
+        struct dom_canvas_paint P;
+        js_cx_paint(C, 0, &P); /* comp + shadow ride along */
+        dom_canvas_draw_image(C->node, src, js_cx_milli(sx),
+                              js_cx_milli(sy),
+                              js_cx_milli(sw),
+                              js_cx_milli(sh),
+                              js_cx_milli(dx),
+                              js_cx_milli(dy),
+                              js_cx_milli(dw),
+                              js_cx_milli(dh), m,
+                              js_cx_alpha255(C), &P);
+    }
     return JS_UNDEFINED;
 }
 
@@ -4073,6 +5275,20 @@ static const JSCFunctionListEntry js_cx_proto_funcs[] = {
     JS_CFUNC_DEF("putImageData", 3, js_cx_put_image_data),
     JS_CFUNC_DEF("createImageData", 2,
                  js_cx_create_image_data),
+    /* CANVAS-S3 */
+    JS_CGETSET_DEF("globalCompositeOperation",
+                   js_cx_comp_get, js_cx_comp_set),
+    JS_CGETSET_DEF("shadowColor", js_cx_shadow_color_get,
+                   js_cx_shadow_color_set),
+    JS_CGETSET_DEF("shadowBlur", js_cx_shadow_blur_get,
+                   js_cx_shadow_blur_set),
+    JS_CGETSET_DEF("shadowOffsetX", js_cx_shadow_dx_get,
+                   js_cx_shadow_dx_set),
+    JS_CGETSET_DEF("shadowOffsetY", js_cx_shadow_dy_get,
+                   js_cx_shadow_dy_set),
+    JS_CFUNC_DEF("isPointInPath", 2, js_cx_is_point_in_path),
+    JS_CFUNC_DEF("isPointInStroke", 2,
+                 js_cx_is_point_in_stroke),
 };
 
 /* ----- the element side: getContext + width/height ----- */
@@ -5303,6 +6519,23 @@ static void js_dom_install_classes(JSContext *ctx)
         JS_SetPropertyStr(ctx, ctor, "prototype",
                           JS_DupValue(ctx, proto));
         JS_SetPropertyStr(ctx, glob, "Blob", ctor);
+        /* CANVAS-S3: Path2D (constructible) */
+        JS_NewClassID(&g_p2_class_id);
+        memset(&def, 0, sizeof def);
+        def.class_name = "Path2D";
+        def.finalizer = js_p2_finalizer;
+        JS_NewClass(g_rt, g_p2_class_id, &def);
+        proto = JS_NewObject(ctx);
+        JS_SetPropertyFunctionList(
+            ctx, proto, js_p2_proto_funcs,
+            (int)(sizeof js_p2_proto_funcs /
+                  sizeof js_p2_proto_funcs[0]));
+        JS_SetClassProto(ctx, g_p2_class_id, proto);
+        ctor = JS_NewCFunction2(ctx, js_p2_ctor, "Path2D",
+                                1, JS_CFUNC_constructor, 0);
+        JS_SetPropertyStr(ctx, ctor, "prototype",
+                          JS_DupValue(ctx, proto));
+        JS_SetPropertyStr(ctx, glob, "Path2D", ctor);
         JS_FreeValue(ctx, glob);
     }
 }
