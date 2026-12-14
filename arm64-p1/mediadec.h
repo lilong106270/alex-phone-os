@@ -10,13 +10,15 @@
  *        32/64-bit, A-law/mu-law, WAVE_FORMAT_EXTENSIBLE
  *        wrapping any of those; any channel count (downmixed
  *        by averaging), any sample rate.
- *   MP3  MPEG-1 Layer III, full decode: Huffman, requantize,
- *        joint stereo (MS + intensity), alias reduction,
- *        IMDCT (long/short/mixed), polyphase synthesis.
- *        CBR and VBR, bit reservoir, ID3v2 skipped, CRC
- *        ignored (not verified). MPEG-2/2.5 (LSF) frames
- *        are refused with MEDIA_EUNSUPPORTED - stated, not
- *        silently misdecoded.
+ *   MP3  MPEG-1/2/2.5 Layer III, full decode: Huffman,
+ *        requantize, joint stereo (MS + intensity), alias
+ *        reduction, IMDCT (long/short/mixed), polyphase
+ *        synthesis. CBR and VBR, bit reservoir, ID3v2
+ *        skipped, CRC ignored (not verified). LSF
+ *        (MPEG-2/2.5, 8-24 kHz) added MEDIA-S2: 576
+ *        samples/frame, 9-bit scalefac_compress group
+ *        scalefactors, intensity positions 0..30
+ *        (31 = illegal). Layer I/II refused.
  *   Opus Ogg-Opus (.opus): RFC 6716 SILK + CELT +
  *        hybrid, all configs/frame durations, mono and
  *        stereo (downmixed). OPUS-S1; decoder in

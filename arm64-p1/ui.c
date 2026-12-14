@@ -21863,10 +21863,18 @@ static void web_canvas_reset_page(void)
    s16 at the virtio-snd rate (8000 Hz), at most
    WEB_MEDIA_SAMPLES = 60 s retained per element -
    duration still reports the full source length, and
-   playback ends at the retained cap. WAV, MPEG-1
-   Layer III and Ogg-Opus (OPUS-S1) decode in
-   mediadec.c/opusdec.c; Vorbis/AAC/FLAC and
-   MPEG-2/2.5 are refused, never misdecoded. One
+   playback ends at the retained cap. WAV, MP3
+   (MPEG-1/2/2.5 Layer III, MEDIA-S2), Ogg-Opus,
+   Ogg-Vorbis, FLAC and AAC-LC decode in the
+   mediadec.c group; anything else is refused, never
+   misdecoded. MEDIA-S2: playbackRate 0.25..4 by
+   linear-interpolation resampling of the retained
+   PCM at render time - pitch shifts with rate, no
+   time-stretch/WSOLA (stated); the play buffer is
+   4x the retained cap so the slowest rate still
+   renders the whole retained tail in one TX run.
+   buffered/seekable report the single retained
+   range. One
    element owns the TX engine at a time (mode 6);
    starting another pauses the first. Progress is
    TX-completed samples (snd_tx_played), never wall
@@ -21882,6 +21890,8 @@ static void web_canvas_reset_page(void)
 #define WEB_MEDIA_EV_ENDED 3
 #define WEB_MEDIA_EV_TIMEUPDATE 4
 #define WEB_MEDIA_EV_ERROR 5
+#define WEB_MEDIA_EV_RATECHANGE 6
+#define WEB_MEDIA_PLAY_SAMPLES (WEB_MEDIA_SAMPLES * 4)
 struct web_media {
     int owner;     /* TAB-S2: live-page id of the owning
                       tab's page, 0 = free slot. Elements
@@ -21904,6 +21914,12 @@ struct web_media {
     int ended;
     int controls, autoplay, loop, muted;
     int volume_milli; /* element volume x1000 */
+    int rate_milli;   /* MEDIA-S2 playbackRate x1000,
+                         clamped 250..4000 */
+    int def_rate_milli; /* defaultPlaybackRate x1000 */
+    int tx_rate_milli;  /* rate of the live TX render */
+    int play_from;    /* media sample the live render
+                         in web_media_play starts at */
     int err;       /* MEDIA_E* / HTTP status on failure */
     int status;    /* HTTP status of the fetch */
     int bytes;     /* fetched source bytes */
@@ -21947,7 +21963,7 @@ static struct web_media web_medias[WEB_MAXMEDIA];
 static int g_web_nmedia;
 static short web_media_pcm[WEB_MAXMEDIA]
                           [WEB_MEDIA_SAMPLES];
-static short web_media_play[WEB_MEDIA_SAMPLES];
+static short web_media_play[WEB_MEDIA_PLAY_SAMPLES];
 static int g_web_media_owner = -1; /* TX owner slot */
 static int g_web_media_dirty;      /* controls repaint */
 struct web_media_ev {
@@ -39797,7 +39813,8 @@ static int web_media_pos_samples(int idx)
     int p = M->pos;
     if (M->playing && g_web_media_owner == idx &&
         g_snd_tx_mode == 6)
-        p = M->tx_base + snd_tx_played() / 2;
+        p = M->tx_base + (int)((long)(snd_tx_played() / 2) *
+                               M->tx_rate_milli / 1000);
     if (p < 0)
         p = 0;
     if (p > M->samples)
@@ -39814,7 +39831,7 @@ static int web_media_pos_ms(int idx)
         if (M->playing) {
             u64 f = g_freq ? g_freq : 62500000;
             p += (int)((rd_cntpct() - M->vstart) *
-                       1000 / f);
+                       1000 / f) * M->rate_milli / 1000;
         }
         if (p < 0)
             p = 0;
@@ -40009,6 +40026,7 @@ static int web_video_decode_to(int idx, int target_ms)
     return 0;
 }
 static void web_media_scale(int idx);
+static int web_media_render(int idx, int from);
 static void web_video_audio_start(int idx, int from_ms);
 /* OPUS-S1: (re)start the decoded opus track on the
    TX engine at from_ms. Silent no-op when there is
@@ -40029,10 +40047,13 @@ static void web_video_audio_start(int idx, int from_ms)
     from = from_ms * 8;
     if (from < 0 || from >= M->samples)
         return;
-    web_media_scale(idx);
-    if (snd_tx_begin((const u8 *)(web_media_play + from),
-                     (M->samples - from) * 2, 6) != 0)
-        return;
+    {
+        int n = web_media_render(idx, from);
+        if (n <= 0 ||
+            snd_tx_begin((const u8 *)web_media_play,
+                         n * 2, 6) != 0)
+            return;
+    }
     g_web_media_owner = idx;
     M->tx_base = from;
     M->saw_tx = 1;
@@ -40356,17 +40377,46 @@ static void web_video_fetch_one(int idx)
     if (M->autoplay)
         web_video_start(idx, 0);
 }
-static void web_media_scale(int idx)
+/* MEDIA-S2: render the retained PCM from `from` into
+   web_media_play at the element's playbackRate
+   (linear interpolation; pitch shifts with rate -
+   no WSOLA, stated) with element volume x master
+   volume applied. Returns output samples rendered.
+   At rate 1.0 this is exactly the old scale copy. */
+static int web_media_render(int idx, int from)
 {
     struct web_media *M = &web_medias[idx];
-    int i, gain = M->muted ? 0 : M->volume_milli;
-    /* element volume x SETTINGS-S1 master volume */
-    for (i = 0; i < M->samples; i++) {
-        int v = web_media_pcm[idx][i];
+    int i, n, gain = M->muted ? 0 : M->volume_milli;
+    int rate = M->rate_milli ? M->rate_milli : 1000;
+    if (from < 0)
+        from = 0;
+    if (from > M->samples)
+        from = M->samples;
+    n = (int)((long)(M->samples - from) * 1000 / rate);
+    if (n > WEB_MEDIA_PLAY_SAMPLES)
+        n = WEB_MEDIA_PLAY_SAMPLES;
+    for (i = 0; i < n; i++) {
+        long pq = (long)from * 1000 + (long)i * rate;
+        int at = (int)(pq / 1000), frac = (int)(pq % 1000);
+        int v = web_media_pcm[idx][at];
+        if (frac && at + 1 < M->samples)
+            v = (v * (1000 - frac) +
+                 web_media_pcm[idx][at + 1] * frac) / 1000;
         v = v * vol_amp() / 12000;
         v = v * gain / 1000;
         web_media_play[i] = (short)v;
     }
+    M->play_from = from;
+    M->tx_rate_milli = rate;
+    return n;
+}
+static void web_media_scale(int idx)
+{
+    /* volume/muted change mid-play: re-render the
+       live segment (same mapping, new gain); periods
+       already queued keep the old gain until they
+       drain, exactly as the old in-place scale did */
+    web_media_render(idx, web_medias[idx].play_from);
 }
 static int web_media_start(int idx, int from)
 {
@@ -40399,11 +40449,14 @@ static int web_media_start(int idx, int from)
         web_media_stop_tx(idx);
     if (from < 0 || from >= M->samples)
         from = 0;
-    web_media_scale(idx);
-    if (snd_tx_begin((const u8 *)(web_media_play + from),
-                     (M->samples - from) * 2, 6) != 0) {
-        M->playing = 0;
-        return -1;
+    {
+        int n = web_media_render(idx, from);
+        if (n <= 0 ||
+            snd_tx_begin((const u8 *)web_media_play,
+                         n * 2, 6) != 0) {
+            M->playing = 0;
+            return -1;
+        }
     }
     g_web_media_owner = idx;
     M->tx_base = from;
@@ -40600,6 +40653,9 @@ static int web_media_register(int node, const char *src_raw,
         M->dur_ms = M->samples = M->pos = M->tx_base = 0;
         M->playing = M->ended = 0;
         M->volume_milli = 1000;
+        M->rate_milli = M->def_rate_milli = 1000;
+        M->tx_rate_milli = 1000;
+        M->play_from = 0;
         M->err = M->status = M->bytes = 0;
         M->last_tu_ms = 0;
         M->saw_tx = 0;
@@ -40966,7 +41022,7 @@ static void web_media_poll(void)
 {
     static const char *evnames[] = {
         "loadedmetadata", "play", "pause",
-        "ended", "timeupdate", "error"
+        "ended", "timeupdate", "error", "ratechange"
     };
     int i, browser = g_state == STATE_APP &&
                      app_at(g_app)->page == 25;
@@ -41101,7 +41157,7 @@ static void web_media_poll(void)
                 g_web_media_ev_n++;
                 continue;
             }
-            if (ev.type >= 0 && ev.type <= 5)
+            if (ev.type >= 0 && ev.type <= 6)
                 js_dom_media_event(ev.node,
                                    evnames[ev.type]);
             if (web_js_nav_pending())
@@ -41169,7 +41225,8 @@ int dom_media_state(int node, int *dur_ms, int *pos_ms,
                     int *paused, int *ended,
                     int *ready, int *vol_milli,
                     int *muted, int *loop,
-                    int *controls)
+                    int *controls, int *rate_milli,
+                    int *def_rate_milli, int *range_end_ms)
 {
     int idx = web_media_find(node);
     struct web_media *M;
@@ -41185,7 +41242,76 @@ int dom_media_state(int node, int *dur_ms, int *pos_ms,
     *muted = M->muted;
     *loop = M->loop;
     *controls = M->controls;
+    *rate_milli = M->rate_milli;
+    *def_rate_milli = M->def_rate_milli;
+    /* MEDIA-S2 buffered/seekable: whole source is
+       fetched + decoded before playback, so the one
+       honest range is [0, retained]; audio retained
+       can be shorter than duration (60 s cap) */
+    *range_end_ms = M->state != 2 ? -1
+                    : M->kind == 1 ? M->dur_ms
+                                   : M->samples / 8;
     return 0;
+}
+/* MEDIA-S2 playbackRate / defaultPlaybackRate.
+   Rate is clamped to 0.25..4 (the render buffer is
+   sized for the slowest rate); jsrun rejects
+   non-positive/non-finite before calling. Changing
+   rate mid-play re-renders from the frozen position
+   (audio) or re-anchors the wall clock + restarts
+   the track (video) - no play/pause events, one
+   ratechange. */
+void dom_media_set_rate(int node, int rate_milli,
+                        int is_default)
+{
+    int idx = web_media_find(node);
+    struct web_media *M;
+    if (idx < 0)
+        return;
+    if (rate_milli < 250)
+        rate_milli = 250;
+    if (rate_milli > 4000)
+        rate_milli = 4000;
+    M = &web_medias[idx];
+    if (is_default) {
+        M->def_rate_milli = rate_milli;
+        return;
+    }
+    if (M->rate_milli == rate_milli)
+        return;
+    if (M->playing && M->kind == 1) {
+        int pos = web_media_pos_ms(idx);
+        M->vpos_ms = pos;
+        M->vstart = rd_cntpct();
+        M->rate_milli = rate_milli;
+        if (g_web_media_owner == idx &&
+            g_snd_tx_mode == 6) {
+            snd_play_stop();
+            g_web_media_owner = -1;
+            M->saw_tx = 0;
+        }
+        web_video_audio_start(idx, pos);
+    } else if (M->playing) {
+        int pos = web_media_pos_samples(idx);
+        web_media_stop_tx(idx);
+        M->rate_milli = rate_milli;
+        M->pos = pos;
+        web_media_start(idx, pos);
+        /* start() queued a play event; a rate change
+           is not a play - drop it, ratechange below
+           is the only event */
+        if (g_web_media_ev_n > 0) {
+            int tail = (g_web_media_ev_head +
+                        g_web_media_ev_n - 1) % 64;
+            if (web_media_evs[tail].node == M->node &&
+                web_media_evs[tail].type ==
+                    WEB_MEDIA_EV_PLAY)
+                g_web_media_ev_n--;
+        }
+    } else
+        M->rate_milli = rate_milli;
+    web_media_queue(idx, WEB_MEDIA_EV_RATECHANGE);
+    web_media_marker("rate", idx);
 }
 /* VIDEO-S1: coded size for videoWidth/videoHeight */
 int dom_video_size(int node, int *w, int *h)
@@ -41296,6 +41422,7 @@ void dom_media_load(int node, const char *src_raw)
         return;
     if (M->playing)
         web_media_stop_tx(idx);
+    M->rate_milli = M->def_rate_milli;
     M->state = 1;
     M->samples = M->dur_ms = M->pos = 0;
     M->ended = 0;

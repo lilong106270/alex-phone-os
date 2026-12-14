@@ -247,7 +247,7 @@ static int wav_decode(const unsigned char *d, int len,
     return rs.n;
 }
 
-/* ---------- MP3 (MPEG-1 Layer III) ---------- */
+/* ---------- MP3 (MPEG-1/2/2.5 Layer III) ---------- */
 static const short mp3_bitrate[15] = {
     0, 32, 40, 48, 56, 64, 80, 96,
     112, 128, 160, 192, 224, 256, 320
@@ -500,17 +500,88 @@ static float gain_of(struct mp3_dec *s, int q)
 
 /* scalefactors for one granule/channel; returns bits used.
    sf layout: long sfb 0..20 in sf[0..20]; short sf[sfb*3+w];
-   mixed: long sfb 0..7 in sf[0..7], short sfb 3..11 in
-   sf[sfb*3+w] (same indexing as pure short). */
+   mixed: long sfb 0..7 (MPEG-1) / 0..5 (LSF) in sf[0..],
+   short sfb 3..11 in sf[sfb*3+w] (same indexing as pure
+   short). LSF (MEDIA-S2): 9-bit scalefac_compress selects
+   four group slens + preflag (ISO/IEC 13818-3 table,
+   constants read from the mpg123 1.32.5 source package
+   like mp3tab.h, layout ours): normal sfc<400 ->
+   slen=[sfc/80,(sfc%80)/16,(sfc%16)/4,sfc%4] type 0;
+   400<=sfc<500 -> [(sfc-400)/20,((sfc-400)%20)/4,
+   (sfc-400)%4,0] type 1; sfc>=500 -> [(sfc-500)/3,
+   (sfc-500)%3,0,0] type 2 with preflag=1. Intensity
+   right channel uses sfc>>1 (LSB = intensity_scale):
+   <180 -> [n/36,(n%36)/6,n%6,0] type 3; 180..243 ->
+   [(n-180)/16,((n-180)%16)/4,(n-180)%4,0] type 4;
+   >=244 -> [(n-244)/3,(n-244)%3,0,0] type 5. Group
+   counts stab[block][type] below (block 0 long, 1
+   short, 2 mixed); transmitted order maps onto the sf
+   layout above (mixed: 6 long then 27 short). */
 static int mp3_scalefactors(struct bitrd *b, struct gr_info *g,
                             int *sf, const int *scfsi,
-                            const int *sf_prev, int granule)
+                            const int *sf_prev, int granule,
+                            int lsf, int i_stereo)
 {
-    int slen1 = mp3_slen[g->scalefac_compress][0];
-    int slen2 = mp3_slen[g->scalefac_compress][1];
     long start = b->bitpos;
     int i, w;
     memset(sf, 0, 39 * sizeof(int));
+    if (lsf) {
+        static const unsigned char stab[3][6][4] = {
+            { {6,5,5,5}, {6,5,7,3}, {11,10,0,0},
+              {7,7,7,0}, {6,6,6,3}, {8,8,5,0} },
+            { {9,9,9,9}, {9,9,12,6}, {18,18,0,0},
+              {12,12,12,0}, {12,9,9,6}, {15,12,9,0} },
+            { {6,9,9,9}, {6,9,12,6}, {15,18,0,0},
+              {6,15,12,0}, {6,12,9,6}, {6,18,9,0} }
+        };
+        int sfc = g->scalefac_compress;
+        int slen[4], type, blk, dst = 0, grp;
+        g->preflag = 0;
+        if (i_stereo) {
+            int n = sfc >> 1;
+            if (n < 180) {
+                slen[0] = n / 36; slen[1] = (n % 36) / 6;
+                slen[2] = n % 6; slen[3] = 0; type = 3;
+            } else if (n < 244) {
+                n -= 180;
+                slen[0] = n / 16; slen[1] = (n % 16) / 4;
+                slen[2] = n % 4; slen[3] = 0; type = 4;
+            } else {
+                n -= 244;
+                slen[0] = n / 3; slen[1] = n % 3;
+                slen[2] = 0; slen[3] = 0; type = 5;
+            }
+        } else if (sfc < 400) {
+            slen[0] = sfc / 80; slen[1] = (sfc % 80) / 16;
+            slen[2] = (sfc % 16) / 4; slen[3] = sfc % 4;
+            type = 0;
+        } else if (sfc < 500) {
+            int n = sfc - 400;
+            slen[0] = n / 20; slen[1] = (n % 20) / 4;
+            slen[2] = n % 4; slen[3] = 0; type = 1;
+        } else {
+            int n = sfc - 500;
+            slen[0] = n / 3; slen[1] = n % 3;
+            slen[2] = 0; slen[3] = 0; type = 2;
+            g->preflag = 1;
+        }
+        blk = g->block_type == 2 ? (g->mixed ? 2 : 1) : 0;
+        for (grp = 0; grp < 4; grp++) {
+            int cnt = stab[blk][type][grp];
+            for (i = 0; i < cnt; i++, dst++) {
+                /* mixed: after the 6 long sfb, short sfb
+                   3..11 live at sf[9..35] */
+                int at = (blk == 2 && dst >= 6) ? dst + 3
+                                                : dst;
+                sf[at] = slen[grp] ? br_bits(b, slen[grp])
+                                   : 0;
+            }
+        }
+        return (int)(b->bitpos - start);
+    }
+    {
+    int slen1 = mp3_slen[g->scalefac_compress][0];
+    int slen2 = mp3_slen[g->scalefac_compress][1];
     if (g->block_type == 2) {
         if (g->mixed) {
             for (i = 0; i < 8; i++)
@@ -542,6 +613,7 @@ static int mp3_scalefactors(struct bitrd *b, struct gr_info *g,
                     sf[j] = br_bits(b, sl);
             }
         }
+    }
     }
     return (int)(b->bitpos - start);
 }
@@ -703,17 +775,25 @@ static void mp3_reorder(struct gr_info *g, int sr_idx, float *xr)
 }
 
 /* Joint stereo in the frequency domain (transmitted order,
-   before reorder). xr[0]=left/mid, xr[1]=right/side. */
+   before reorder). xr[0]=left/mid, xr[1]=right/side.
+   MPEG-1 intensity: position 0..6 (7 = illegal, keep
+   discrete), L/R = tan(pos*pi/12) split. LSF intensity
+   (MEDIA-S2): position 0..30 (31 = illegal), power law
+   with base 2^(-0.25*(intensity_scale+1)) where
+   intensity_scale is the LSB of the right channel's
+   scalefac_compress: odd pos scales left by
+   base^((pos+1)/2), even pos scales right by
+   base^(pos/2) (ISO/IEC 13818-3; constants as read from
+   mpg123 1.32.5, layout ours). MS adds sqrt(2) to both. */
 static void mp3_joint(struct gr_info *g0, struct gr_info *g1,
                       const int *sf1, int sr_idx, int ms, int is,
-                      float *xr0, float *xr1)
+                      float *xr0, float *xr1, int lsf)
 {
     const unsigned short *lidx = mp3_sfb_long[sr_idx];
     const unsigned short *sidx = mp3_sfb_short[sr_idx];
-    int pos;
-    (void)g1;
+    int pos, illegal = lsf ? 31 : 7;
     for (pos = 0; pos < 576; pos++) {
-        int intensity = 0, is_pos = 7;
+        int intensity = 0, is_pos = illegal;
         if (is) {
             if (g0->block_type == 2 &&
                 !(g0->mixed && pos < 36)) {
@@ -724,17 +804,31 @@ static void mp3_joint(struct gr_info *g0, struct gr_info *g1,
                     width = (sidx[sfb + 1] - sidx[sfb]) / 3;
                     win = width ? (pos - sidx[sfb]) / width : 0;
                     is_pos = sf1[sfb * 3 + win];
-                    intensity = is_pos != 7;
+                    intensity = is_pos != illegal;
                 }
             } else {
                 int sfb = 0;
                 while (sfb < 21 && pos >= lidx[sfb + 1])
                     sfb++;
                 is_pos = sf1[sfb];
-                intensity = is_pos != 7;
+                intensity = is_pos != illegal;
             }
         }
-        if (intensity) {
+        if (intensity && lsf) {
+            double base = exp2(-0.25 *
+                ((g1->scalefac_compress & 1) + 1));
+            double fl = 1.0, fr = 1.0, v = xr0[pos];
+            if (is_pos & 1)
+                fl = pow(base, (is_pos + 1) / 2);
+            else if (is_pos)
+                fr = pow(base, is_pos / 2);
+            if (ms) {
+                fl *= 1.41421356;
+                fr *= 1.41421356;
+            }
+            xr0[pos] = (float)(v * fl);
+            xr1[pos] = (float)(v * fr);
+        } else if (intensity) {
             double ratio = tan(is_pos * M_PI / 12.0);
             float v = xr0[pos];
             xr0[pos] = (float)(v / (1.0 + ratio));
@@ -870,7 +964,7 @@ static int mp3_probe(const unsigned char *d, int len,
     struct mp3_hdr h;
     int pos = mp3_skip_id3(d, len);
     int first = mp3_find_frame(d, len, pos, &h);
-    long frames = 0;
+    long frames = 0, samples = 0;
     int rate = 0, channels = 0, version = -1;
     if (first < 0)
         return MEDIA_EUNKNOWN;
@@ -888,9 +982,8 @@ static int mp3_probe(const unsigned char *d, int len,
             rate = h.rate;
             channels = h.channels;
         }
-        if (h.version != 3)
-            return MEDIA_EUNSUPPORTED;
         frames++;
+        samples += h.version == 3 ? 1152 : 576;
         pos += h.frame_len;
     }
     if (!frames)
@@ -899,8 +992,8 @@ static int mp3_probe(const unsigned char *d, int len,
         info->fmt = MEDIA_FMT_MP3;
         info->rate = rate;
         info->channels = channels;
-        info->frames = (int)(frames * 1152);
-        info->dur_ms = (int)(frames * 1152 * 1000 / rate);
+        info->frames = (int)samples;
+        info->dur_ms = (int)(samples * 1000 / rate);
     }
     if (first_off)
         *first_off = first;
@@ -928,6 +1021,7 @@ static int mp3_decode(const unsigned char *d, int len,
     while (pos + 4 <= len && rs.n < cap) {
         int side_len, main_off, main_len, gr, ch;
         int main_data_begin, scfsi[2][4];
+        int lsf, granules, sfb_idx;
         struct gr_info gi[2][2];
         struct bitrd sb;
         if (mp3_parse_hdr(d + pos, &h)) {
@@ -940,7 +1034,12 @@ static int mp3_decode(const unsigned char *d, int len,
         }
         if (pos + h.frame_len > len)
             break; /* truncated tail frame: stop cleanly */
-        side_len = h.channels == 1 ? 17 : 32;
+        lsf = h.version != 3;
+        granules = lsf ? 1 : 2;
+        sfb_idx = h.sr_idx + (h.version == 3 ? 0
+                              : h.version == 2 ? 3 : 6);
+        side_len = h.channels == 1 ? (lsf ? 9 : 17)
+                                   : (lsf ? 17 : 32);
         main_off = pos + 4 + (h.crc ? 2 : 0) + side_len;
         main_len = h.frame_len - 4 - (h.crc ? 2 : 0) - side_len;
         if (main_len < 0)
@@ -949,19 +1048,22 @@ static int mp3_decode(const unsigned char *d, int len,
         sb.d = d + pos + 4 + (h.crc ? 2 : 0);
         sb.len = side_len;
         sb.bitpos = 0;
-        main_data_begin = br_bits(&sb, 9);
-        br_bits(&sb, h.channels == 1 ? 5 : 3); /* private */
-        for (ch = 0; ch < h.channels; ch++)
-            for (gr = 0; gr < 4; gr++)
-                scfsi[ch][gr] = br_bits(&sb, 1);
-        for (gr = 0; gr < 2; gr++) {
+        main_data_begin = br_bits(&sb, lsf ? 8 : 9);
+        br_bits(&sb, h.channels == 1 ? (lsf ? 1 : 5)
+                                     : (lsf ? 2 : 3));
+        if (!lsf)
+            for (ch = 0; ch < h.channels; ch++)
+                for (gr = 0; gr < 4; gr++)
+                    scfsi[ch][gr] = br_bits(&sb, 1);
+        for (gr = 0; gr < granules; gr++) {
             for (ch = 0; ch < h.channels; ch++) {
                 struct gr_info *g = &gi[gr][ch];
                 int i;
                 g->part2_3_length = br_bits(&sb, 12);
                 g->big_values = br_bits(&sb, 9);
                 g->global_gain = br_bits(&sb, 8);
-                g->scalefac_compress = br_bits(&sb, 4);
+                g->scalefac_compress = br_bits(&sb,
+                                               lsf ? 9 : 4);
                 if (br_bits(&sb, 1)) {
                     g->block_type = br_bits(&sb, 2);
                     g->mixed = br_bits(&sb, 1);
@@ -970,7 +1072,19 @@ static int mp3_decode(const unsigned char *d, int len,
                     g->table_select[2] = 0;
                     for (i = 0; i < 3; i++)
                         g->subblock_gain[i] = br_bits(&sb, 3);
-                    g->region1start = 36 / 2;
+                    if (!lsf || g->block_type == 2) {
+                        if (h.version == 0) {
+                            /* MPEG-2.5: region0 count
+                               5 (pure short) or 7 */
+                            int r0c = g->mixed ? 7 : 5;
+                            g->region1start =
+                                mp3_sfb_long[sfb_idx]
+                                            [r0c + 1] / 2;
+                        } else
+                            g->region1start = 36 / 2;
+                    } else
+                        /* MPEG-2 start/end blocks */
+                        g->region1start = 54 / 2;
                     g->region2start = 576 / 2;
                 } else {
                     int r0c, r1c;
@@ -981,11 +1095,13 @@ static int mp3_decode(const unsigned char *d, int len,
                     r0c = br_bits(&sb, 4);
                     r1c = br_bits(&sb, 3);
                     g->region1start =
-                        mp3_sfb_long[h.sr_idx][r0c + 1] / 2;
+                        mp3_sfb_long[sfb_idx][r0c + 1] / 2;
                     g->region2start = r0c + r1c + 2 > 22 ? 288
-                        : mp3_sfb_long[h.sr_idx][r0c + r1c + 2] / 2;
+                        : mp3_sfb_long[sfb_idx][r0c + r1c + 2] / 2;
                 }
-                g->preflag = br_bits(&sb, 1);
+                /* LSF has no preflag bit: it comes from
+                   scalefac_compress in mp3_scalefactors */
+                g->preflag = lsf ? 0 : br_bits(&sb, 1);
                 g->scalefac_scale = br_bits(&sb, 1);
                 g->count1table = br_bits(&sb, 1);
             }
@@ -1012,27 +1128,29 @@ static int mp3_decode(const unsigned char *d, int len,
             mb.d = s->res;
             mb.len = s->res_len;
             mb.bitpos = (long)start_byte * 8;
-            for (gr = 0; gr < 2; gr++) {
+            for (gr = 0; gr < granules; gr++) {
                 static float xr[2][576];
                 static float sub[2][32][18];
                 int part2[2];
                 for (ch = 0; ch < h.channels; ch++) {
                     part2[ch] = mp3_scalefactors(
                         &mb, &gi[gr][ch], sf[gr][ch],
-                        scfsi[ch], sf[0][ch], gr);
+                        scfsi[ch], sf[0][ch], gr, lsf,
+                        ch == 1 && h.mode == 1 &&
+                            (h.mode_ext & 1));
                     mp3_huffman(s, &mb, &gi[gr][ch], sf[gr][ch],
-                                h.sr_idx, xr[ch], part2[ch]);
+                                sfb_idx, xr[ch], part2[ch]);
                 }
                 if (h.channels == 2 && h.mode == 1) {
                     int ms = (h.mode_ext & 2) != 0;
                     int is = (h.mode_ext & 1) != 0;
                     if (ms || is)
                         mp3_joint(&gi[gr][0], &gi[gr][1],
-                                  sf[gr][1], h.sr_idx, ms, is,
-                                  xr[0], xr[1]);
+                                  sf[gr][1], sfb_idx, ms, is,
+                                  xr[0], xr[1], lsf);
                 }
                 for (ch = 0; ch < h.channels; ch++) {
-                    mp3_reorder(&gi[gr][ch], h.sr_idx, xr[ch]);
+                    mp3_reorder(&gi[gr][ch], sfb_idx, xr[ch]);
                     mp3_antialias(&gi[gr][ch], xr[ch]);
                     mp3_imdct(s, &gi[gr][ch], xr[ch], ch,
                               sub[ch]);

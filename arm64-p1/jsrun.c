@@ -1608,10 +1608,10 @@ static JSValue js_el_addlistener(JSContext *ctx,
         static const char *names[] = {
             "click", "change", "loadedmetadata",
             "play", "pause", "ended", "timeupdate",
-            "error"
+            "error", "ratechange"
         };
         int t = -1, k;
-        for (k = 0; k < 8; k++)
+        for (k = 0; k < 9; k++)
             if (strcmp(ty, names[k]) == 0)
                 t = k;
         if (t < 0) {
@@ -1727,7 +1727,12 @@ extern int dom_media_state(int node, int *dur_ms,
                            int *pos_ms, int *paused,
                            int *ended, int *ready,
                            int *vol_milli, int *muted,
-                           int *loop, int *controls);
+                           int *loop, int *controls,
+                           int *rate_milli,
+                           int *def_rate_milli,
+                           int *range_end_ms);
+extern void dom_media_set_rate(int node, int rate_milli,
+                               int is_default);
 extern int dom_media_play(int node);
 extern void dom_media_pause(int node);
 extern void dom_media_seek_ms(int node, int ms);
@@ -4316,6 +4321,7 @@ static int js_el_is_video(JSContext *ctx,
 struct js_media_st {
     int dur_ms, pos_ms, paused, ended, ready;
     int vol_milli, muted, loop, controls;
+    int rate_milli, def_rate_milli, range_end_ms;
 };
 static int js_media_state_of(JSContext *ctx,
                              JSValueConst t, int *node,
@@ -4327,7 +4333,9 @@ static int js_media_state_of(JSContext *ctx,
                         &st->paused, &st->ended,
                         &st->ready, &st->vol_milli,
                         &st->muted, &st->loop,
-                        &st->controls) != 0) {
+                        &st->controls, &st->rate_milli,
+                        &st->def_rate_milli,
+                        &st->range_end_ms) != 0) {
         /* parsed but past the registry cap / never
            registered: the empty-media defaults */
         st->dur_ms = -1;
@@ -4337,6 +4345,8 @@ static int js_media_state_of(JSContext *ctx,
         st->ready = 0;
         st->vol_milli = 1000;
         st->muted = st->loop = st->controls = 0;
+        st->rate_milli = st->def_rate_milli = 1000;
+        st->range_end_ms = -1;
     }
     return 1;
 }
@@ -4586,6 +4596,316 @@ static JSValue js_el_media_src_set(JSContext *ctx,
     return JS_DupValue(ctx, a);
 }
 
+/* MEDIA-S2: playbackRate / defaultPlaybackRate /
+   buffered / seekable / canPlayType.
+   playbackRate is clamped to 0.25..4 by the engine
+   (resampling render, pitch shifts - no WSOLA);
+   non-positive or non-finite assignment throws
+   NotSupportedError. buffered and seekable are the
+   same single retained range [0, retained] (whole
+   source fetched + decoded before playback; audio
+   retained can be shorter than duration at the
+   60 s cap), empty before metadata. canPlayType
+   answers per element kind against the real
+   decoder surface: container alone "maybe" (codec
+   not pinned), explicit supported codecs
+   "probably", anything we would refuse "". */
+static JSValue js_el_media_rate_get(JSContext *ctx,
+                                    JSValueConst t,
+                                    int is_default)
+{
+    int node;
+    struct js_media_st st;
+    if (!js_media_state_of(ctx, t, &node, &st))
+        return JS_UNDEFINED;
+    return JS_NewFloat64(
+        ctx, (is_default ? st.def_rate_milli
+                         : st.rate_milli) / 1000.0);
+}
+static JSValue js_el_media_rate_get0(JSContext *ctx,
+                                     JSValueConst t)
+{
+    return js_el_media_rate_get(ctx, t, 0);
+}
+static JSValue js_el_media_drate_get(JSContext *ctx,
+                                     JSValueConst t)
+{
+    return js_el_media_rate_get(ctx, t, 1);
+}
+static JSValue js_el_media_rate_set(JSContext *ctx,
+                                    JSValueConst t,
+                                    JSValueConst a,
+                                    int is_default)
+{
+    int node;
+    double v;
+    if (!js_el_is_audio(ctx, t, &node))
+        return JS_DupValue(ctx, a);
+    if (JS_ToFloat64(ctx, &v, a) < 0)
+        return JS_EXCEPTION;
+    if (!(v > 0.0) || v != v || v > 1e9) {
+        JSValue e = JS_NewError(ctx);
+        JS_SetPropertyStr(
+            ctx, e, "name",
+            JS_NewString(ctx, "NotSupportedError"));
+        return JS_Throw(ctx, e);
+    }
+    dom_media_set_rate(node, (int)(v * 1000.0 + 0.5),
+                       is_default);
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_el_media_rate_set0(JSContext *ctx,
+                                     JSValueConst t,
+                                     JSValueConst a)
+{
+    return js_el_media_rate_set(ctx, t, a, 0);
+}
+static JSValue js_el_media_drate_set(JSContext *ctx,
+                                     JSValueConst t,
+                                     JSValueConst a)
+{
+    return js_el_media_rate_set(ctx, t, a, 1);
+}
+/* TimeRanges subset: data[0] = range end ms (-1 =
+   empty), data[1] = 0 for start(), 1 for end() */
+static JSValue js_tr_fn(JSContext *ctx,
+                        JSValueConst t, int argc,
+                        JSValueConst *argv, int magic,
+                        JSValue *data)
+{
+    int end_ms, idx = 0;
+    (void)t;
+    (void)magic;
+    JS_ToInt32(ctx, &end_ms, data[0]);
+    if (argc > 0)
+        JS_ToInt32(ctx, &idx, argv[0]);
+    if (end_ms < 0 || idx != 0) {
+        JSValue e = JS_NewError(ctx);
+        JS_SetPropertyStr(
+            ctx, e, "name",
+            JS_NewString(ctx, "IndexSizeError"));
+        return JS_Throw(ctx, e);
+    }
+    {
+        int which;
+        JS_ToInt32(ctx, &which, data[1]);
+        return JS_NewFloat64(ctx,
+                             which ? end_ms / 1000.0
+                                   : 0.0);
+    }
+}
+static JSValue js_el_media_ranges_get(JSContext *ctx,
+                                      JSValueConst t)
+{
+    int node, end_ms;
+    struct js_media_st st;
+    JSValue o, data[2];
+    if (!js_media_state_of(ctx, t, &node, &st))
+        return JS_UNDEFINED;
+    end_ms = st.range_end_ms;
+    o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "length",
+                      JS_NewInt32(ctx, end_ms >= 0));
+    data[0] = JS_NewInt32(ctx, end_ms);
+    data[1] = JS_NewInt32(ctx, 0);
+    JS_SetPropertyStr(
+        ctx, o, "start",
+        JS_NewCFunctionData(ctx, js_tr_fn, 1, 0, 2, data));
+    data[1] = JS_NewInt32(ctx, 1);
+    JS_SetPropertyStr(
+        ctx, o, "end",
+        JS_NewCFunctionData(ctx, js_tr_fn, 1, 0, 2, data));
+    JS_FreeValue(ctx, data[0]);
+    JS_FreeValue(ctx, data[1]);
+    return o;
+}
+/* canPlayType helpers: token compare, case-insens */
+static int js_mime_tok_eq(const char *a, int alen,
+                          const char *b)
+{
+    int i;
+    for (i = 0; i < alen; i++) {
+        char ca = a[i], cb = b[i];
+        if (!cb)
+            return 0;
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (char)(ca - 'A' + 'a');
+        if (ca != cb)
+            return 0;
+    }
+    return b[alen] == 0;
+}
+static JSValue js_el_media_canplay(JSContext *ctx,
+                                   JSValueConst t,
+                                   int argc,
+                                   JSValueConst *argv)
+{
+    int node, is_video, i;
+    const char *mime, *semi, *slash;
+    char type[64];
+    int tlen;
+    /* supported codec tokens per container family */
+    static const char *const wav_codecs[] = {
+        "1", "pcm", 0
+    };
+    static const char *const mp3_codecs[] = { "mp3", 0 };
+    static const char *const ogg_codecs[] = {
+        "opus", "vorbis", "flac", 0
+    };
+    static const char *const opus_codecs[] = { "opus", 0 };
+    static const char *const flac_codecs[] = { "flac", 0 };
+    static const char *const aac_codecs[] = {
+        "mp4a.40.2", 0
+    };
+    static const char *const webm_codecs[] = {
+        "vp8", "opus", "vorbis", 0
+    };
+    const char *const *allowed = 0;
+    const char *answer = "";
+    int implied = 0; /* mime names the codec itself */
+    if (!js_el_is_audio(ctx, t, &node))
+        return JS_UNDEFINED;
+    is_video = js_el_is_video(ctx, t, &node);
+    if (argc < 1)
+        return JS_NewString(ctx, "");
+    mime = JS_ToCString(ctx, argv[0]);
+    if (!mime)
+        return JS_EXCEPTION;
+    while (*mime == ' ' || *mime == '\t')
+        mime++;
+    semi = strchr(mime, ';');
+    tlen = semi ? (int)(semi - mime) : (int)strlen(mime);
+    while (tlen > 0 &&
+           (mime[tlen - 1] == ' ' || mime[tlen - 1] == '\t'))
+        tlen--;
+    if (tlen <= 0 || tlen >= (int)sizeof type)
+        goto done;
+    memcpy(type, mime, tlen);
+    type[tlen] = 0;
+    slash = strchr(type, '/');
+    if (!slash || slash == type || !slash[1])
+        goto done;
+    if (!is_video) {
+        if (js_mime_tok_eq(type, tlen, "audio/wav") ||
+            js_mime_tok_eq(type, tlen, "audio/x-wav") ||
+            js_mime_tok_eq(type, tlen, "audio/wave") ||
+            js_mime_tok_eq(type, tlen,
+                           "audio/vnd.wave"))
+            allowed = wav_codecs;
+        else if (js_mime_tok_eq(type, tlen, "audio/mpeg") ||
+                 js_mime_tok_eq(type, tlen, "audio/mp3") ||
+                 js_mime_tok_eq(type, tlen, "audio/x-mpeg"))
+            allowed = mp3_codecs;
+        else if (js_mime_tok_eq(type, tlen, "audio/ogg"))
+            allowed = ogg_codecs;
+        else if (js_mime_tok_eq(type, tlen, "audio/opus")) {
+            allowed = opus_codecs;
+            implied = 1;
+        } else if (js_mime_tok_eq(type, tlen, "audio/flac") ||
+                   js_mime_tok_eq(type, tlen,
+                                  "audio/x-flac")) {
+            allowed = flac_codecs;
+            implied = 1;
+        } else if (js_mime_tok_eq(type, tlen, "audio/aac") ||
+                   js_mime_tok_eq(type, tlen, "audio/mp4") ||
+                   js_mime_tok_eq(type, tlen, "audio/x-m4a") ||
+                   js_mime_tok_eq(type, tlen, "audio/m4a"))
+            allowed = aac_codecs;
+    } else {
+        if (js_mime_tok_eq(type, tlen, "video/webm"))
+            allowed = webm_codecs;
+    }
+    if (!allowed)
+        goto done;
+    /* scan parameters for codecs= */
+    {
+        const char *p = semi;
+        const char *codecs = 0;
+        int clen = 0;
+        while (p && *p == ';') {
+            const char *name, *eq, *vend;
+            p++;
+            while (*p == ' ' || *p == '\t')
+                p++;
+            name = p;
+            eq = strchr(p, '=');
+            if (!eq)
+                break;
+            vend = strchr(eq, ';');
+            if (!vend)
+                vend = eq + strlen(eq);
+            if (js_mime_tok_eq(name, (int)(eq - name),
+                               "codecs")) {
+                codecs = eq + 1;
+                clen = (int)(vend - codecs);
+            }
+            p = vend;
+        }
+        if (!codecs) {
+            answer = implied ? "probably" : "maybe";
+            goto done;
+        }
+        while (clen > 0 &&
+               (codecs[0] == ' ' || codecs[0] == '\t')) {
+            codecs++;
+            clen--;
+        }
+        if (clen >= 2 && codecs[0] == '"' &&
+            codecs[clen - 1] == '"') {
+            codecs++;
+            clen -= 2;
+        }
+        if (clen <= 0) {
+            answer = implied ? "probably" : "maybe";
+            goto done;
+        }
+        /* every listed codec must be supported; webm
+           additionally needs vp8 present (an audio-only
+           webm does not play in <video> here) */
+        {
+            int saw_vp8 = 0, ok = 1, pos = 0;
+            while (pos <= clen) {
+                int end = pos, a, b, found = 0;
+                while (end < clen && codecs[end] != ',')
+                    end++;
+                a = pos;
+                b = end;
+                while (a < b &&
+                       (codecs[a] == ' ' ||
+                        codecs[a] == '\t'))
+                    a++;
+                while (b > a &&
+                       (codecs[b - 1] == ' ' ||
+                        codecs[b - 1] == '\t'))
+                    b--;
+                if (b > a) {
+                    for (i = 0; allowed[i]; i++)
+                        if (js_mime_tok_eq(codecs + a,
+                                           b - a,
+                                           allowed[i]))
+                            found = 1;
+                    if (js_mime_tok_eq(codecs + a, b - a,
+                                       "vp8"))
+                        saw_vp8 = 1;
+                    if (!found)
+                        ok = 0;
+                }
+                if (end >= clen)
+                    break;
+                pos = end + 1;
+            }
+            if (ok && (!is_video || saw_vp8))
+                answer = "probably";
+        }
+    }
+done:
+    {
+        JSValue r = JS_NewString(ctx, answer);
+        JS_FreeCString(ctx, mime);
+        return r;
+    }
+}
+
 /* VIDEO-S1: video-only properties */
 static JSValue js_el_video_w_get(JSContext *ctx,
                                  JSValueConst t)
@@ -4706,6 +5026,18 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
                    js_el_media_controls_set),
     JS_CGETSET_DEF("src", js_el_media_src_get,
                    js_el_media_src_set),
+    /* MEDIA-S2 */
+    JS_CFUNC_DEF("canPlayType", 1, js_el_media_canplay),
+    JS_CGETSET_DEF("playbackRate",
+                   js_el_media_rate_get0,
+                   js_el_media_rate_set0),
+    JS_CGETSET_DEF("defaultPlaybackRate",
+                   js_el_media_drate_get,
+                   js_el_media_drate_set),
+    JS_CGETSET_DEF("buffered", js_el_media_ranges_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("seekable", js_el_media_ranges_get,
+                   js_noop_set),
     /* VIDEO-S1 (video elements only) */
     JS_CGETSET_DEF("videoWidth", js_el_video_w_get,
                    js_noop_set),
@@ -5072,10 +5404,11 @@ static void js_click_body(void *arg)
     struct js_click_job *j = (struct js_click_job *)arg;
     static const char *tnames[] = {
         "click", "change", "loadedmetadata", "play",
-        "pause", "ended", "timeupdate", "error"
+        "pause", "ended", "timeupdate", "error",
+        "ratechange"
     };
     const char *tname =
-        (j->type >= 0 && j->type < 8) ? tnames[j->type]
+        (j->type >= 0 && j->type < 9) ? tnames[j->type]
                                       : "click";
     int chain[64], nc = 0, n, i, k;
     /* the bubble chain is collected first: a handler may
@@ -5135,10 +5468,10 @@ static void js_dom_event(int node, int type)
         static const char *tnames[] = {
             "click", "change", "loadedmetadata",
             "play", "pause", "ended", "timeupdate",
-            "error"
+            "error", "ratechange"
         };
         snprintf(mbuf, sizeof mbuf, "dom%s node=%d tag=%s",
-                 (type >= 0 && type < 8) ? tnames[type]
+                 (type >= 0 && type < 9) ? tnames[type]
                                          : "click",
                  node, tag);
     }
@@ -5165,10 +5498,10 @@ void js_dom_media_event(int node, const char *type)
 {
     static const char *names[] = {
         "loadedmetadata", "play", "pause", "ended",
-        "timeupdate", "error"
+        "timeupdate", "error", "ratechange"
     };
     int k;
-    for (k = 0; k < 6; k++)
+    for (k = 0; k < 7; k++)
         if (strcmp(type, names[k]) == 0) {
             js_dom_event(node, k + 2);
             return;

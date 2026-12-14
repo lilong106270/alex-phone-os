@@ -27838,6 +27838,260 @@ def main_aac():
     return rc
 
 
+def main_media2():
+    """MEDIA-S2: MPEG-2/2.5 MP3 + playbackRate +
+    buffered/seekable + canPlayType.
+
+    One boot (net + virtio-snd wav capture).
+    /media2.html: a1 lsf2.mp3 (MPEG-2 22050 stereo
+    880/440), a2 lsf25.mp3 (MPEG-2.5 11025 mono
+    660), v demo.webm, bad bad.aac (refused). Legs:
+    load markers fmt=mp3 rate=22050/11025, canPlayType
+    matrix exact strings (audio + video), init
+    durations/ready/rate defaults, buffered/seekable
+    single retained range + empty on refused +
+    IndexSizeError, clamp 0.25..4 + NotSupportedError
+    on 0/negative, a1 play advance, a2 half-rate ct
+    (~0.8 after 1.6 s) then double-rate to ended
+    with ratechange count, video double-rate ct,
+    capture Goertzel 330 (half-rate pitch) + 1320
+    (double-rate pitch) + 880/440 (a1) - pitch
+    shifts with rate, the stated resampling scope.
+    Evidence: logs/parallel-media2-serial.log,
+    results/parallel-media2-{page,capture.wav}.
+    """
+    import re as _re
+    tag = "parallel-media2"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    wav = os.path.join(RESULTS, f"{tag}-capture.wav")
+    for pth in (proxylog, sitelog, wav):
+        if os.path.exists(pth):
+            os.unlink(pth)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_all():
+        try:
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_count(needle, count, timeout=90):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if log_all().count(needle) >= count:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def jsval(pfx, pat):
+        ms = _re.findall(r"UI JS log " + pfx + " " + pat,
+                         log_all())
+        if not ms:
+            raise RuntimeError(f"no {pfx} log for {pat}")
+        return ms[-1]
+
+    def nav(qmp, url, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"title {m.get('title')!r}")
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port), timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        qemu, qmp = start_qemu(
+            log, net=True,
+            audio=f"wav,id=aud0,path={wav}")
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        nav(qmp, "127.0.0.1:8130/media2.html", "Media2 Page")
+        for want in ("lsf2.mp3", "rate=22050",
+                     "lsf25.mp3", "rate=11025",
+                     "result=fail"):
+            if not wait_count(want, 1, 60):
+                raise RuntimeError(f"missing load {want}")
+        if not wait_count("fmt=mp3", 2, 60):
+            raise RuntimeError("fmt=mp3 x2 missing")
+        steps.append("MPEG-2 + MPEG-2.5 decoded, "
+                     "Main refused")
+        if not wait_count("UI JS log M2 DONE", 1, 180):
+            raise RuntimeError("M2 DONE missing")
+        cpt_a = jsval("M2", r"cptA (\S+)")
+        want_a = ("maybe,probably,maybe,probably,maybe,"
+                  "probably,probably,probably,-,probably,"
+                  "probably,maybe,probably,-,-,-,-,-,-,-")
+        if cpt_a != want_a:
+            raise RuntimeError(f"cptA {cpt_a}")
+        cpt_v = jsval("M2", r"cptV (\S+)")
+        want_v = ("maybe,probably,probably,probably,-,"
+                  "-,-,-,-,-")
+        if cpt_v != want_v:
+            raise RuntimeError(f"cptV {cpt_v}")
+        steps.append("canPlayType matrix exact "
+                     "(20 audio + 10 video)")
+        init = jsval("M2",
+                     r"init a1Dur=([\d.]+) a2Dur=([\d.]+) "
+                     r"vDur=([\d.]+) ready=(\d+)/(\d+)/(\d+) "
+                     r"badReady=(\d+) rate=([\d.]+) "
+                     r"drate=([\d.]+)")
+        if abs(float(init[0]) - 3.08) > 0.15:
+            raise RuntimeError(f"a1Dur {init[0]}")
+        if abs(float(init[1]) - 3.19) > 0.15:
+            raise RuntimeError(f"a2Dur {init[1]}")
+        if abs(float(init[2]) - 4.0) > 0.2:
+            raise RuntimeError(f"vDur {init[2]}")
+        if init[3:6] != ("4", "4", "4") or init[6] != "0":
+            raise RuntimeError(f"ready {init[3:7]}")
+        if init[7] != "1" or init[8] != "1":
+            raise RuntimeError(f"rate defaults {init[7:]}")
+        steps.append(f"init dur {init[0]}/{init[1]}/"
+                     f"{init[2]} ready 4/4/4 rate 1/1")
+        rng = jsval("M2",
+                    r"ranges a1buf=(\d+),([\d.]+),([\d.]+) "
+                    r"a1seek=(\d+),([\d.]+) "
+                    r"vbuf=(\d+),([\d.]+) "
+                    r"badbuf=(\d+) badseek=(\d+)")
+        if rng[0] != "1" or float(rng[1]) != 0.0:
+            raise RuntimeError(f"a1buf {rng[:3]}")
+        if abs(float(rng[2]) - float(init[0])) > 0.15:
+            raise RuntimeError(f"a1buf end {rng[2]}")
+        if rng[3] != "1" or rng[4] != rng[2]:
+            raise RuntimeError(f"a1seek {rng[3:5]}")
+        if rng[5] != "1" or abs(float(rng[6]) - 4.0) > 0.2:
+            raise RuntimeError(f"vbuf {rng[5:7]}")
+        if rng[7] != "0" or rng[8] != "0":
+            raise RuntimeError(f"bad ranges {rng[7:]}")
+        if "UI JS log M2 rangeErr IndexSizeError" \
+                not in log_all():
+            raise RuntimeError("rangeErr missing")
+        steps.append(f"ranges a1 [0,{rng[2]}] v [0,{rng[6]}] "
+                     "bad empty, IndexSizeError")
+        for want in ("M2 clampHi=4", "M2 clampLo=0.25",
+                     "M2 rate0 NotSupportedError",
+                     "M2 rateNeg NotSupportedError",
+                     "M2 drateSet=1.5 rateStill=0.25",
+                     "M2 a2 rate=0.5",
+                     "M2 v playing rate=2"):
+            if f"UI JS log {want}" not in log_all():
+                raise RuntimeError(f"missing {want}")
+        steps.append("clamp 0.25..4, reject 0/neg, "
+                     "defaultPlaybackRate")
+        ct1 = float(jsval("M2", r"a1 ct1=([\d.]+)"))
+        if not (0.5 < ct1 < 1.8):
+            raise RuntimeError(f"a1 ct1 {ct1}")
+        half = float(jsval("M2", r"a2 half ct=([\d.]+)"))
+        if not (0.45 < half < 1.25):
+            raise RuntimeError(f"a2 half ct {half}")
+        end = jsval("M2",
+                    r"a2 ended ct=([\d.]+) paused=(\w+) "
+                    r"rc=(\d+)")
+        if end[1] != "true" or int(end[2]) < 2:
+            raise RuntimeError(f"a2 ended {end}")
+        vct = float(jsval("M2", r"v ct=([\d.]+)"))
+        if not (1.1 < vct < 2.6):
+            raise RuntimeError(f"v ct {vct}")
+        steps.append(f"transport a1ct={ct1} half={half} "
+                     f"ended rc={end[2]} vct={vct}")
+        time.sleep(0.5)
+        ppm = f"/tmp/{tag}-page.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(
+            RESULTS, f"{tag}-page.png"))
+        steps.append("page shot ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    if rc == 0:
+        try:
+            import math as _math
+            import struct as _struct
+            import wave as _wave
+            w = _wave.open(wav, "rb")
+            nch, rate = w.getnchannels(), w.getframerate()
+            raw = w.readframes(w.getnframes())
+            w.close()
+            vals = _struct.unpack(f"<{len(raw) // 2}h", raw)
+            mono = vals[::nch] if nch > 1 else vals
+            win = max(1, rate // 2)
+
+            def tone_amp(freq):
+                k = 2 * _math.cos(
+                    2 * _math.pi * freq / rate)
+                best = 0.0
+                for i in range(0, max(1, len(mono) - win),
+                               win // 2):
+                    s1 = s2 = 0.0
+                    for v in mono[i:i + win]:
+                        s0 = v + k * s1 - s2
+                        s2, s1 = s1, s0
+                    amp = _math.sqrt(
+                        max(0.0, s1 * s1 + s2 * s2 -
+                            k * s1 * s2)) * 2 / win
+                    best = max(best, amp)
+                return best
+
+            amps = {f: tone_amp(f)
+                    for f in (880, 440, 330, 1320)}
+            steps.append(
+                f"capture {len(mono) / rate:.1f}s " +
+                " ".join(f"amp{f}={a:.0f}"
+                         for f, a in amps.items()))
+            for f, a in amps.items():
+                if a < 500:
+                    raise RuntimeError(
+                        f"{f} Hz not captured")
+        except Exception as e:
+            steps.append(f"FAIL capture {e}")
+            rc = 1
+    print("UI DRIVE MEDIA2 " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 def main_media():
     """MEDIA-S1: the <audio> element.
 
@@ -34716,6 +34970,8 @@ if __name__ == "__main__":
         sys.exit(main_css10())
     if len(sys.argv) > 1 and sys.argv[1] == "media":
         sys.exit(main_media())
+    if len(sys.argv) > 1 and sys.argv[1] == "media2":
+        sys.exit(main_media2())
     if len(sys.argv) > 1 and sys.argv[1] == "opus":
         sys.exit(main_opus())
     if len(sys.argv) > 1 and sys.argv[1] == "vorbis":
