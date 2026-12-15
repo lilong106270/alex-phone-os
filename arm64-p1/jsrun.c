@@ -6284,7 +6284,7 @@ static JSValue js_el_media_canplay(JSContext *ctx,
         "mp4a.40.29", 0
     };
     static const char *const webm_codecs[] = {
-        "vp8", "opus", "vorbis", 0
+        "vp8", "vp9", "opus", "vorbis", 0
     };
     /* VIDEO-S2: "avc1" is a prefix sentinel - any
        avc1.PPCCLL with a supported profile byte
@@ -6399,8 +6399,11 @@ static JSValue js_el_media_canplay(JSContext *ctx,
             goto done;
         }
         /* every listed codec must be supported; webm
-           additionally needs vp8 present (an audio-only
-           webm does not play in <video> here) */
+           additionally needs vp8 or vp9 present (an
+           audio-only webm does not play in <video>
+           here). VIDEO-S3: vp09.00.* (profile 0) in
+           webm counts as vp9; other vp09 profiles
+           and vp09 in mp4 refuse. */
         {
             int saw_vp8 = 0, saw_avc1 = 0, ok = 1,
                 pos = 0;
@@ -6425,8 +6428,17 @@ static JSValue js_el_media_canplay(JSContext *ctx,
                                            allowed[i]))
                             found = 1;
                     if (js_mime_tok_eq(codecs + a, b - a,
-                                       "vp8"))
+                                       "vp8") ||
+                        js_mime_tok_eq(codecs + a, b - a,
+                                       "vp9"))
                         saw_vp8 = 1;
+                    if (allowed == webm_codecs &&
+                        b - a >= 7 &&
+                        js_mime_tok_eq(codecs + a, 7,
+                                       "vp09.00")) {
+                        found = 1;
+                        saw_vp8 = 1;
+                    }
                     /* avc1.PPCCLL: profile byte PP is
                        hex; Baseline/Main/Extended/
                        High 8-bit 4:2:0 only - High10

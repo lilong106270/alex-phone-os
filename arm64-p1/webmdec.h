@@ -11,8 +11,9 @@
  * (TrackNumber/Type/CodecID, Video PixelWidth/Height),
  * Cluster (Timestamp, SimpleBlock, BlockGroup>Block).
  * Block lacing: none, Xiph, fixed-size and EBML lace
- * are all split. The video track must be V_VP8 -
- * V_VP9 / V_MPEG4/ISO/AVC and anything else is refused
+ * are all split. The video track must be V_VP8 or
+ * V_VP9 (VIDEO-S3) - V_MPEG4/ISO/AVC and anything
+ * else is refused
  * (-2), never misdecoded. OPUS-S1: an A_OPUS audio
  * track's packets are indexed into a second table
  * (webm_parse_av) with the OpusHead from CodecPrivate
@@ -28,7 +29,7 @@
  * Unknown-size Segment/Cluster (the streaming muxer
  * form) is handled by scanning to the parent's end.
  *
- * Errors: 0 ok; -1 not EBML/WebM; -2 no V_VP8 track;
+ * Errors: 0 ok; -1 not EBML/WebM; -2 no VP8/VP9 track;
  * -3 truncated / malformed; -4 frame table full
  * (frames beyond the cap are dropped, info.nframes
  * still reports the stored count; duration is then
@@ -59,7 +60,7 @@ struct webm_info {
     int nframes;     /* frames stored in the table */
     int has_audio;   /* an audio track exists */
     int audio_codec; /* 0 none, 1 vorbis, 2 opus, 3 other */
-    int video_codec; /* 8 = V_VP8 (only accepted value) */
+    int video_codec; /* 8 = V_VP8, 9 = V_VP9 */
     /* OPUS-S1 audio index (webm_parse_av only) */
     int naudio;        /* opus packets stored */
     int audio_trunc;   /* packet table filled */
@@ -470,13 +471,14 @@ static void webm_walk_track(struct webm_ctx *c, int off,
     }
     if (type == 1) { /* video */
         c->saw_vtrack = 1;
-        if (codec &&
-            webm_streq(codec, codec_len, "V_VP8") &&
-            c->vtrack < 0) {
+        if (codec && c->vtrack < 0 &&
+            (webm_streq(codec, codec_len, "V_VP8") ||
+             webm_streq(codec, codec_len, "V_VP9"))) {
             c->vtrack = number;
             c->info->w = w;
             c->info->h = h;
-            c->info->video_codec = 8;
+            c->info->video_codec =
+                codec[4] == '9' ? 9 : 8;
         }
     } else if (type == 2) { /* audio */
         c->info->has_audio = 1;
@@ -665,7 +667,7 @@ static int webm_parse_av(const webm_u8 *data, int len,
                 p += hdr + body;
             }
             if (pass == 0 && c.vtrack < 0)
-                return -2; /* no V_VP8 track */
+                return -2; /* no VP8/VP9 track */
         }
     }
     if (info->nframes == 0)

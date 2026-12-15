@@ -3857,6 +3857,7 @@ static void uninstall_app(int slot)
 #include "vp8dec.h"  /* VIDEO-S1 */
 #include "mp4dec.h"  /* VIDEO-S2 */
 #include "h264dec.h" /* VIDEO-S2 */
+#include "vp9dec.h"  /* VIDEO-S3 */
 #include "ime_data.h" /* IME-S1: generated pinyin dictionary */
 #include "gif_test_data.h"
 #include "gifanim_test_data.h"
@@ -21958,8 +21959,8 @@ struct web_media {
                         because playback ran ahead */
     int pw, ph;      /* poster size, 0 = no poster */
     char poster_url[WEB_URL_MAX];
-    int vcodec;     /* VIDEO-S2: 8 = VP8/WebM,
-                       9 = H.264/MP4 */
+    int vcodec;     /* 8 = VP8/WebM, 9 = H.264/MP4,
+                       10 = VP9/WebM (VIDEO-S3) */
     int vshown_ms;  /* H.264: pts of shown frame */
     int vpend_ms;   /* H.264: pts held in scratch,
                        -1 = none */
@@ -21994,6 +21995,7 @@ static struct webm_frame /* OPUS-S1 audio index */
     web_video_aframes[WEB_MAXVIDEO][WEBM_MAXAFRAMES];
 static struct vp8dec web_video_dec[WEB_MAXVIDEO];
 static struct h264dec web_video_h264[WEB_MAXVIDEO];
+static struct vp9dec web_video_vp9[WEB_MAXVIDEO];
 static u16 web_video_scratch[VP8DEC_MAXW *
                              VP8DEC_MAXH];
 static u16 web_video_frame[WEB_MAXVIDEO]
@@ -40555,8 +40557,11 @@ void dom_tag_name(int n, char *buf, int cap);
    keeps playing, no sound device = silent video
    (play() still resolves). Vorbis/other audio is
    reported in the load marker and skipped (stated).
-   VIDEO-S2: MP4/H.264+AAC plays the same way;
-   VP9/HEVC are refused by the demuxers.
+   VIDEO-S2: MP4/H.264+AAC plays the same way.
+   VIDEO-S3: WebM/VP9 profile 0 (vp9dec.h) plays
+   the same way; VP9 profile 1/2/3 and 10/12-bit
+   are refused by the decoder, HEVC and VP9-in-MP4
+   by the demuxers.
    Seek re-decodes from the nearest keyframe at or
    before the target. */
 static void web_video_perf_marker(int idx)
@@ -40712,7 +40717,10 @@ static int web_video_decode_to(int idx, int target_ms)
         for (i = 0; i < M->vframes; i++)
             if (fr[i].key && fr[i].time_ms <= target_ms)
                 k = i;
-        vp8dec_reset(&web_video_dec[M->vslot]);
+        if (M->vcodec == 10)
+            vp9dec_reset(&web_video_vp9[M->vslot]);
+        else
+            vp8dec_reset(&web_video_dec[M->vslot]);
         M->vnext = k;
         M->vshown = -1;
     }
@@ -40722,11 +40730,18 @@ static int web_video_decode_to(int idx, int target_ms)
         int w = 0, h = 0, key = 0, rc;
         u64 t0 = rd_cntpct();
         u64 f = g_freq ? g_freq : 62500000;
-        rc = vp8dec_decode(
-            &web_video_dec[M->vslot],
-            web_video_src[M->vslot] + F->off, F->len,
-            web_video_frame[M->vslot], VP8DEC_MAXW,
-            &w, &h, &key);
+        if (M->vcodec == 10)
+            rc = vp9dec_decode(
+                &web_video_vp9[M->vslot],
+                web_video_src[M->vslot] + F->off,
+                F->len, web_video_frame[M->vslot],
+                VP8DEC_MAXW, &w, &h, &key);
+        else
+            rc = vp8dec_decode(
+                &web_video_dec[M->vslot],
+                web_video_src[M->vslot] + F->off,
+                F->len, web_video_frame[M->vslot],
+                VP8DEC_MAXW, &w, &h, &key);
         M->vdec_ms +=
             (int)((rd_cntpct() - t0) * 1000 / f);
         M->vdec_frames++;
@@ -41121,8 +41136,9 @@ static void web_video_fetch_one(int idx)
         web_video_src[M->vslot][i] =
             (u8)g_http_body[i];
     /* VIDEO-S2: ftyp sniff routes MP4/H.264,
-       everything else takes the WebM/VP8 path;
-       each demuxer refuses the other's codecs */
+       everything else takes the WebM path
+       (VP8 or VP9, VIDEO-S3); each demuxer
+       refuses the other's codecs */
     is_mp4 = g_http_len >= 8 &&
              web_video_src[M->vslot][4] == 'f' &&
              web_video_src[M->vslot][5] == 't' &&
@@ -41193,16 +41209,26 @@ static void web_video_fetch_one(int idx)
     M->vshown_ms = -1;
     M->vpend_ms = -1;
     M->vfinished = 0;
-    M->vcodec = is_mp4 ? 9 : 8;
+    M->vcodec = is_mp4 ? 9
+                : info.video_codec == 9 ? 10 : 8;
     M->vvalid = 0;
     M->vpos_ms = 0;
     M->ended = 0;
     M->vdec_frames = M->vdec_ms = M->vdrop = 0;
-    if (!is_mp4)
+    if (!is_mp4 && M->vcodec == 10)
+        vp9dec_init(&web_video_vp9[M->vslot]);
+    else if (!is_mp4)
         vp8dec_init(&web_video_dec[M->vslot]);
     if (web_video_decode_to(idx, 0) < 0) {
         M->state = 3;
         M->err = -5;
+        u_puts("UI MEDIA load i=");
+        u_dec((u64)idx);
+        u_puts(" url=");
+        u_puts(M->url);
+        u_puts(" status=200 bytes=");
+        u_dec((u64)M->bytes);
+        u_puts(" result=fail rc=5\n");
         web_media_queue(idx, WEB_MEDIA_EV_ERROR);
         g_web_media_dirty = 1;
         return;
@@ -41268,7 +41294,7 @@ static void web_video_fetch_one(int idx)
         }
     }
     M->state = 2;
-    M->fmt = is_mp4 ? 9 : 8; /* H.264 / VP8 */
+    M->fmt = M->vcodec; /* 8 VP8 / 9 H.264 / 10 VP9 */
     u_puts("UI MEDIA load i=");
     u_dec((u64)idx);
     u_puts(" url=");
