@@ -28661,6 +28661,474 @@ def main_aac2():
     return rc
 
 
+def main_media3():
+    """MEDIA-S3: streaming + MSE + fullscreen/PiP.
+
+    One boot (net + virtio-snd wav capture), three
+    pages. /media3.html: slow.mp3 (~49 s, Range +
+    0.6 s/request) plays from the first 192 KiB
+    chunk (buffered < duration, stream first before
+    stream done, meta_ms recorded), seek to 40 s
+    triggers a Range jump (two buffered ranges,
+    seekjump marker, site log Range evidence);
+    slow.webm (~96 s) first frame from the first
+    chunk; JS requestFullscreen/exit +
+    requestPictureInPicture/exit with events; then
+    native FS button fullscreen pixels, Esc exit,
+    back-gesture exit, exit-button exit, PiP button
+    + home gesture (overlay survives home, pixels),
+    PiP close (ghost check). /media3mse.html: fMP4
+    MSE three appends (red/green/blue seek pixels,
+    buffered/duration/endOfStream, second buffer
+    refused, isTypeSupported matrix), WebM MSE via
+    srcObject with timestampOffset extension +
+    remove. /media3aud.html: audio/webm MSE Opus
+    appends + play. Capture must hold the 660 Hz
+    MP3 tone and 440 Hz tracks.
+    Evidence: logs/parallel-media3-serial.log,
+    results/parallel-media3-{fs,inline,pip-home,
+    mse-red,mse-green,mse-blue,mse-webm,capture}.
+    """
+    import re as _re
+    tag = "parallel-media3"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    wav = os.path.join(RESULTS, f"{tag}-capture.wav")
+    for pth in (proxylog, sitelog, wav):
+        if os.path.exists(pth):
+            os.unlink(pth)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_all():
+        try:
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_count(needle, count, timeout=90):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if log_all().count(needle) >= count:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def shot(name):
+        time.sleep(0.4)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def px(ppm, x, y, want, what, tol=45):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if any(abs(got[k] - want[k]) > tol for k in range(3)):
+            raise RuntimeError(
+                f"pixel {what} at ({x},{y}): got {got}, "
+                f"want {want}")
+        steps.append(f"pixel {what} = {got}")
+
+    def px_not(ppm, x, y, avoid, what, tol=45):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if all(abs(got[k] - avoid[k]) <= tol
+               for k in range(3)):
+            raise RuntimeError(
+                f"pixel {what} at ({x},{y}): still {got}")
+        steps.append(f"pixel {what} cleared = {got}")
+
+    def jsval(pfx, pat):
+        ms = _re.findall(r"UI JS log " + pfx + " " + pat,
+                         log_all())
+        if not ms:
+            raise RuntimeError(f"no {pfx} log for {pat}")
+        return ms[-1]
+
+    def nav(url, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"title {m.get('title')!r}")
+
+    def ranges(pfx, pat):
+        v = jsval(pfx, pat)
+        n = int(v[0])
+        body = v[1]
+        out = []
+        for part in body.split(","):
+            if not part:
+                continue
+            a, b = part.split("-")
+            out.append((float(a), float(b)))
+        if len(out) != n:
+            raise RuntimeError(f"ranges parse {v}")
+        return out
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port), timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        qemu, qmp = start_qemu(
+            log, net=True,
+            audio=f"wav,id=aud0,path={wav}")
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        nav("127.0.0.1:8130/media3.html", "Media3 Page")
+        if not wait_count("UI JS log M3 READY", 1, 240):
+            raise RuntimeError("M3 READY missing")
+        la = log_all()
+        # streaming audio evidence
+        if "fmt=mp3" not in la or "stream=1" not in la:
+            raise RuntimeError("slow mp3 stream load missing")
+        first = la.find("UI MEDIA stream first i=0")
+        done = la.find("UI MEDIA stream done i=0")
+        if first < 0:
+            raise RuntimeError("stream first i=0 missing")
+        if done >= 0 and done < first:
+            raise RuntimeError("stream done before first")
+        mm = _re.search(
+            r"UI MEDIA stream first i=0 bytes=(\d+) "
+            r"total=(\d+) buf_end_ms=(\d+) dur_ms=(\d+) "
+            r"pos_ms=\d+ meta_ms=(\d+)", la)
+        if not mm:
+            raise RuntimeError("stream first marker parse")
+        steps.append(
+            f"slow mp3 first chunk bytes={mm.group(1)}/"
+            f"{mm.group(2)} buf_end={mm.group(3)}ms "
+            f"dur={mm.group(4)}ms meta_ms={mm.group(5)}")
+        if int(mm.group(1)) >= int(mm.group(2)):
+            raise RuntimeError("first chunk was whole file")
+        if int(mm.group(3)) >= int(mm.group(4)):
+            raise RuntimeError("buffered covered duration "
+                               "at first chunk")
+        alm = jsval("M3", r"a lm dur=([\d.]+) ready=(\d+) "
+                          r"buf=(\d+):([\d.,-]*)")
+        if not (45 < float(alm[0]) < 52):
+            raise RuntimeError(f"a dur {alm[0]}")
+        abuf = ranges("M3", r"a lm dur=[\d.]+ ready=\d+ "
+                            r"buf=(\d+):([\d.,-]*)")
+        if not abuf or abuf[0][1] >= float(alm[0]) - 5:
+            raise RuntimeError(f"a lm buffered {abuf}")
+        seek = ranges("M3", r"a seek ct=[\d.]+ "
+                            r"buf=(\d+):([\d.,-]*)")
+        if len(seek) < 2 or seek[1][0] > 41 or \
+                seek[1][1] < 45:
+            raise RuntimeError(f"a seek ranges {seek}")
+        if "UI MEDIA stream seekjump i=0" not in la:
+            raise RuntimeError("seekjump marker missing")
+        after = jsval("M3", r"a after ct=([\d.]+) "
+                            r"buf=\d+:[\d.,-]* paused=(\w+)")
+        if not (40.3 < float(after[0]) < 44):
+            raise RuntimeError(f"a after ct {after[0]}")
+        steps.append(
+            f"slow mp3 dur={alm[0]} lm_buf={abuf} "
+            f"seek_ranges={seek} after_ct={after[0]}")
+        # streaming video evidence
+        vlm = jsval("M3", r"v lm dur=([\d.]+) ready=(\d+) "
+                          r"buf=(\d+):([\d.,-]*) vw=(\d+)")
+        if not (85 < float(vlm[0]) < 105):
+            raise RuntimeError(f"v dur {vlm[0]}")
+        vbuf = ranges("M3", r"v lm dur=[\d.]+ ready=\d+ "
+                            r"buf=(\d+):([\d.,-]*) vw=\d+")
+        if not vbuf or vbuf[0][1] >= float(vlm[0]) - 10:
+            raise RuntimeError(f"v lm buffered {vbuf}")
+        if "UI MEDIA stream first i=1" not in la:
+            raise RuntimeError("stream first i=1 missing")
+        steps.append(
+            f"slow webm dur={vlm[0]} lm_buf={vbuf}")
+        # JS fullscreen / PiP legs
+        for want in ("M3 fsjs ok elem=v",
+                     "M3 fsev elem=v",
+                     "M3 docfsev elem=v",
+                     "M3 fsjs exit elem=null",
+                     "M3 pipjs ok 480x270 elem=v",
+                     "M3 enterpip elem=v",
+                     "M3 pipjs exit elem=null",
+                     "M3 leavepip elem=null"):
+            if not wait_count(f"UI JS log {want}", 1, 30):
+                raise RuntimeError(f"missing {want}")
+        steps.append("JS fs/pip request+exit+events ok")
+        # geometry of the inline video box (i=1)
+        ms = _re.findall(r"UI DOM media i=(\d+) node=\d+ "
+                         r"y=(\d+) h=(\d+)", la)
+        geo = {int(a): (int(b), int(c)) for a, b, c in ms}
+        if 1 not in geo:
+            raise RuntimeError(f"media markers {ms}")
+        vy, vh = geo[1]
+        fx = 36 + (1008 - 756) // 2
+        def sx(x):
+            return fx + int(x * 756 / 320)
+        def sy(yy):
+            return vy + int(yy * vh / 240)
+        fs_btn = (36 + 1008 - 54, vy + 50)
+        pip_btn = (36 + 1008 - 150, vy + 50)
+        # native fullscreen + Esc exit
+        n = la.count("UI FS enter")
+        qmp.tap(*fs_btn)
+        if not wait_count("UI FS enter", n + 1, 30):
+            raise RuntimeError("native FS enter missing")
+        time.sleep(0.6)
+        ppm = shot(f"{tag}-fs")
+        px(ppm, 10, 10, (0, 0, 0), "fs corner black")
+        px(ppm, 270, 997, (255, 0, 0), "fs frame red")
+        px(ppm, 810, 997, (0, 0, 255), "fs frame blue")
+        px(ppm, 10, 2350, (15, 23, 42), "fs controls bar")
+        n = log_all().count("UI FS exit")
+        qmp.key("esc")
+        if not wait_count("UI FS exit", n + 1, 30):
+            raise RuntimeError("Esc FS exit missing")
+        time.sleep(0.6)
+        ppm = shot(f"{tag}-inline")
+        px(ppm, sx(80), sy(60), (255, 0, 0),
+           "inline frame red after Esc")
+        px_not(ppm, 10, 10, (0, 0, 0),
+               "header restored after Esc", tol=12)
+        steps.append("native FS pixels + Esc exit ok")
+        # back-gesture exit
+        n = log_all().count("UI FS enter")
+        qmp.tap(*fs_btn)
+        if not wait_count("UI FS enter", n + 1, 30):
+            raise RuntimeError("FS re-enter missing")
+        n = log_all().count("UI FS exit")
+        qmp.drag(24, 1200, 560, 1200)
+        if not wait_count("UI FS exit", n + 1, 30):
+            raise RuntimeError("gesture FS exit missing")
+        if "UI GESTURE fs-exit" not in log_all():
+            raise RuntimeError("fs-exit gesture marker")
+        steps.append("back-gesture FS exit ok")
+        # exit-button exit
+        n = log_all().count("UI FS enter")
+        qmp.tap(*fs_btn)
+        if not wait_count("UI FS enter", n + 1, 30):
+            raise RuntimeError("FS third enter missing")
+        n = log_all().count("UI FS exit")
+        qmp.tap(1080 - 54, 50)
+        if not wait_count("UI FS exit", n + 1, 30):
+            raise RuntimeError("button FS exit missing")
+        steps.append("exit-button FS exit ok")
+        # PiP + home + close ghost check
+        n = log_all().count("UI PIP enter")
+        qmp.tap(*pip_btn)
+        if not wait_count("UI PIP enter", n + 1, 30):
+            raise RuntimeError("native PiP enter missing")
+        time.sleep(0.5)
+        qmp.drag(540, 2360, 540, 1650)
+        if not wait_count("UI BACK state=home", 1, 30):
+            raise RuntimeError("home gesture missing")
+        time.sleep(0.8)
+        ppm = shot(f"{tag}-pip-home")
+        px(ppm, 562, 2109, (59, 130, 246), "pip border")
+        px(ppm, 714, 2027, (255, 0, 0), "pip frame red")
+        px(ppm, 850, 2027, (0, 0, 255), "pip frame blue")
+        n = log_all().count("UI PIP exit")
+        qmp.tap(564 + 480 - 42, 1974 + 40)
+        if not wait_count("UI PIP exit", n + 1, 30):
+            raise RuntimeError("PiP close missing")
+        time.sleep(0.8)
+        ppm = shot(f"{tag}-pip-closed")
+        px_not(ppm, 714, 2027, (255, 0, 0),
+               "pip ghost frame")
+        px_not(ppm, 562, 2109, (59, 130, 246),
+               "pip ghost border")
+        steps.append("PiP home overlay + close ok")
+        # MSE page
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        nav("127.0.0.1:8130/media3mse.html",
+            "Media3 MSE Page")
+        for name, want in (("red", (255, 0, 0)),
+                           ("green", (0, 130, 0)),
+                           ("blue", (0, 0, 255))):
+            if not wait_count(f"UI JS log M3MSE {name}",
+                              1, 120):
+                raise RuntimeError(f"MSE {name} missing")
+            time.sleep(0.5)
+            ppm = shot(f"{tag}-mse-{name}")
+            # first video box geometry (i=0 on this page)
+            ms = _re.findall(
+                r"UI DOM media i=(\d+) node=\d+ "
+                r"y=(\d+) h=(\d+)", log_all())
+            geo = {int(a): (int(b), int(c))
+                   for a, b, c in ms}
+            vy2, vh2 = geo[0]
+            px(ppm, 540, vy2 + vh2 // 2, want,
+               f"mse fmp4 {name}", tol=60)
+        if not wait_count("UI JS log M3MSE DONE", 1, 180):
+            raise RuntimeError("M3MSE DONE missing")
+        la = log_all()
+        types = jsval("M3MSE", r"types (\S+)")
+        if types != "true,true,true,false,false":
+            raise RuntimeError(f"isTypeSupported {types}")
+        if "M3MSE sb2 NotSupportedError" not in la:
+            raise RuntimeError("second buffer not refused")
+        if "M3MSE appending upd=true" not in la:
+            raise RuntimeError("updating not true on append")
+        ended = jsval("M3MSE",
+                      r"ended ended msdur=([\d.]+) "
+                      r"vdur=([\d.]+) ready=(\d+) "
+                      r"buf=(\d+):([\d.,-]*)")
+        if not (5.5 < float(ended[0]) < 6.5) or \
+                not (5.5 < float(ended[1]) < 6.5):
+            raise RuntimeError(f"mse durations {ended}")
+        ebuf = ranges("M3MSE",
+                      r"ended ended msdur=[\d.]+ "
+                      r"vdur=[\d.]+ ready=\d+ "
+                      r"buf=(\d+):([\d.,-]*)")
+        if not ebuf or ebuf[0][0] > 0.1 or \
+                ebuf[-1][1] < 5.5:
+            raise RuntimeError(f"mse buffered {ebuf}")
+        wdone = jsval("M3MSE",
+                      r"wdone dur=([\d.]+) "
+                      r"buf=(\d+):([\d.,-]*) ct=([\d.]+)")
+        if not (5.5 < float(wdone[0]) < 6.5):
+            raise RuntimeError(f"webm mse dur {wdone[0]}")
+        wbuf = ranges("M3MSE",
+                      r"wdone dur=[\d.]+ "
+                      r"buf=(\d+):([\d.,-]*) ct=[\d.]+")
+        if not wbuf or wbuf[-1][1] < 5.5:
+            raise RuntimeError(f"webm mse buffered {wbuf}")
+        if "M3MSE wsrcobj true" not in la:
+            raise RuntimeError("srcObject identity missing")
+        if "M3MSE wtsoff=4" not in la:
+            raise RuntimeError("timestampOffset missing")
+        wrem = ranges("M3MSE",
+                      r"wremove buf=(\d+):([\d.,-]*)")
+        steps.append(
+            f"MSE fmp4 dur={ended[1]} buf={ebuf} "
+            f"webm dur={wdone[0]} buf={wbuf} "
+            f"remove_buf={wrem}")
+        ppm = shot(f"{tag}-mse-webm")
+        ms = _re.findall(r"UI DOM media i=(\d+) node=\d+ "
+                         r"y=(\d+) h=(\d+)", log_all())
+        geo = {int(a): (int(b), int(c)) for a, b, c in ms}
+        wy, wh = geo[1]
+        px(ppm, fx + 180, wy + 60, (255, 0, 0),
+           "mse webm frame red")
+        # audio MSE page
+        nav("127.0.0.1:8130/media3aud.html",
+            "Media3 Audio MSE Page")
+        if not wait_count("UI JS log M3AUD DONE", 1, 180):
+            raise RuntimeError("M3AUD DONE missing")
+        aend = jsval("M3AUD",
+                     r"ended dur=([\d.]+) "
+                     r"buf=(\d+):([\d.,-]*) ready=(\d+)")
+        if not (3.5 < float(aend[0]) < 4.5):
+            raise RuntimeError(f"audio mse dur {aend[0]}")
+        act = float(jsval("M3AUD", r"ct=([\d.]+)"))
+        if not (0.5 < act < 2.5):
+            raise RuntimeError(f"audio mse ct {act}")
+        steps.append(
+            f"audio MSE dur={aend[0]} ct={act}")
+        # site Range evidence
+        try:
+            with open(sitelog) as f:
+                site = f.read()
+        except OSError:
+            site = ""
+        for needle in ("GET /slow.mp3 -> 206 range=bytes=0-",
+                       "GET /slow.webm -> 206 range=bytes=0-",
+                       "GET /mse.mp4 -> 200"):
+            if needle not in site:
+                raise RuntimeError(f"site log missing {needle}")
+        jump = [ln for ln in site.splitlines()
+                if "/slow.mp3" in ln and "range=bytes=" in ln
+                and "bytes=0-" not in ln
+                and "bytes=196608-" not in ln
+                and "bytes=262144-" not in ln]
+        if not jump:
+            raise RuntimeError("site log seek jump Range "
+                               "missing")
+        steps.append(f"site Range evidence jump={jump[0]}")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    if rc == 0:
+        try:
+            import math as _math
+            import struct as _struct
+            import wave as _wave
+            w = _wave.open(wav, "rb")
+            nch, rate = w.getnchannels(), w.getframerate()
+            raw = w.readframes(w.getnframes())
+            w.close()
+            vals = _struct.unpack(f"<{len(raw) // 2}h", raw)
+            mono = vals[::nch] if nch > 1 else vals
+            win = max(1, rate // 2)
+
+            def tone_amp(freq):
+                k = 2 * _math.cos(
+                    2 * _math.pi * freq / rate)
+                best = 0.0
+                for i in range(0, max(1, len(mono) - win),
+                               win // 2):
+                    s1 = s2 = 0.0
+                    for v in mono[i:i + win]:
+                        s0 = v + k * s1 - s2
+                        s2, s1 = s1, s0
+                    amp = _math.sqrt(
+                        max(0.0, s1 * s1 + s2 * s2 -
+                            k * s1 * s2)) * 2 / win
+                    best = max(best, amp)
+                return best
+
+            amps = {f: tone_amp(f) for f in (660, 440)}
+            steps.append(
+                f"capture {len(mono) / rate:.1f}s " +
+                " ".join(f"amp{f}={a:.0f}"
+                         for f, a in amps.items()))
+            for f, a in amps.items():
+                if a < 300:
+                    raise RuntimeError(
+                        f"{f} Hz not captured")
+        except Exception as e:
+            steps.append(f"FAIL capture {e}")
+            rc = 1
+    print("UI DRIVE MEDIA3 " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 def main_media2():
     """MEDIA-S2: MPEG-2/2.5 MP3 + playbackRate +
     buffered/seekable + canPlayType.
@@ -37077,6 +37545,8 @@ if __name__ == "__main__":
         sys.exit(main_video2())
     if len(sys.argv) > 1 and sys.argv[1] == "video3":
         sys.exit(main_video3())
+    if len(sys.argv) > 1 and sys.argv[1] == "media3":
+        sys.exit(main_media3())
     if len(sys.argv) > 1 and sys.argv[1] == "storage":
         sys.exit(main_storage())
     if len(sys.argv) > 1 and sys.argv[1] == "idb":

@@ -624,6 +624,7 @@ static int flac_metadata(const unsigned char *d, int len,
     return pos;
 }
 
+static int flac_partial_ok; /* MEDIA-S3 prefix mode */
 static int flac_decode_native(const unsigned char *d, int len,
                               short *out, int cap,
                               int out_rate,
@@ -686,7 +687,12 @@ static int flac_decode_native(const unsigned char *d, int len,
     }
     if (frames_ok == 0)
         return MEDIA_ECORRUPT;
-    if (truncated && si.total > 0 && decoded < si.total)
+    /* MEDIA-S3: a progressive-download prefix ends
+       mid-frame by construction; partial mode returns
+       the complete frames decoded so far (info still
+       reports the STREAMINFO total duration) */
+    if (truncated && si.total > 0 && decoded < si.total &&
+        !flac_partial_ok)
         return MEDIA_ECORRUPT;
     if (truncated && si.total == 0 && decoded == 0)
         return MEDIA_ECORRUPT;
@@ -780,4 +786,18 @@ int media_decode_flac(const unsigned char *data, int len,
         return flac_decode_ogg(data, len, out, cap,
                                out_rate, info);
     return MEDIA_EUNKNOWN;
+}
+
+/* MEDIA-S3 prefix entry */
+int media_decode_flac_partial(const unsigned char *data,
+                              int len, short *out,
+                              int cap, int out_rate,
+                              struct media_info *info)
+{
+    int rc;
+    flac_partial_ok = 1;
+    rc = media_decode_flac(data, len, out, cap, out_rate,
+                           info);
+    flac_partial_ok = 0;
+    return rc;
 }

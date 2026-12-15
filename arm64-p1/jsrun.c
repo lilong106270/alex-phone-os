@@ -1608,10 +1608,14 @@ static JSValue js_el_addlistener(JSContext *ctx,
         static const char *names[] = {
             "click", "change", "loadedmetadata",
             "play", "pause", "ended", "timeupdate",
-            "error", "ratechange"
+            "error", "ratechange", "waiting",
+            "canplay", "progress", "loadeddata",
+            "fullscreenchange",
+            "enterpictureinpicture",
+            "leavepictureinpicture"
         };
         int t = -1, k;
-        for (k = 0; k < 9; k++)
+        for (k = 0; k < 16; k++)
             if (strcmp(ty, names[k]) == 0)
                 t = k;
         if (t < 0) {
@@ -1764,6 +1768,38 @@ extern void dom_media_set_controls(int node, int on);
 extern void dom_media_load(int node,
                            const char *src_raw);
 extern int dom_video_size(int node, int *w, int *h);
+/* MEDIA-S3 host API (ui.c) */
+extern int dom_media_ranges(int node, int seekable,
+                            int *starts, int *ends,
+                            int cap);
+extern int dom_media_pip_disabled(int node);
+extern void dom_media_set_disable_pip(int node, int on);
+extern int dom_media_preload(int node);
+extern void dom_media_set_preload(int node, int v);
+extern void dom_media_detach_mse(int node);
+extern int dom_mse_create(void);
+extern int dom_mse_attach(int node, int id);
+extern int dom_mse_add_buffer(int id, int mime_kind);
+extern int dom_mse_append(int id,
+                          const unsigned char *data,
+                          int len);
+extern int dom_mse_ready(int id);
+extern int dom_mse_has_buffer(int id);
+extern int dom_mse_duration_ms(int id);
+extern int dom_mse_set_duration(int id, int ms);
+extern int dom_mse_tsoff(int id);
+extern int dom_mse_set_tsoff(int id, int ms);
+extern int dom_mse_end(int id);
+extern int dom_mse_buffered(int id, int *starts,
+                            int *ends, int cap);
+extern int dom_mse_remove(int id, int start_ms,
+                          int end_ms);
+extern int dom_fs_request(int node);
+extern int dom_fs_exit(void);
+extern int dom_fs_node(void);
+extern int dom_pip_request(int node);
+extern int dom_pip_exit(void);
+extern int dom_pip_node(void);
 extern int dom_canvas_ensure(int node);
 extern int dom_canvas_size(int node, int *w, int *h);
 extern int dom_canvas_resize(int node, int w, int h);
@@ -6093,6 +6129,8 @@ static JSValue js_el_media_controls_set(JSContext *ctx,
 {
     return js_el_media_bool_set(ctx, t, a, 2);
 }
+static void js_mse_note_attach(JSContext *ctx, int node,
+                               const char *src);
 static JSValue js_el_media_src_get(JSContext *ctx,
                                    JSValueConst t)
 {
@@ -6116,6 +6154,7 @@ static JSValue js_el_media_src_set(JSContext *ctx,
     if (v) {
         dom_set_attr(node, "src", v);
         dom_media_load(node, v);
+        js_mse_note_attach(ctx, node, v);
         JS_FreeCString(ctx, v);
     }
     return JS_DupValue(ctx, a);
@@ -6191,58 +6230,55 @@ static JSValue js_el_media_drate_set(JSContext *ctx,
 {
     return js_el_media_rate_set(ctx, t, a, 1);
 }
-/* TimeRanges subset: data[0] = range end ms (-1 =
-   empty), data[1] = 0 for start(), 1 for end() */
+/* TimeRanges (MEDIA-S3 multi-range): data[0] = n,
+   data[1] = 0 for start() / 1 for end(),
+   data[2+2i] / data[3+2i] = range i start/end ms.
+   buffered is the real covered ranges; seekable is
+   [0, duration] once metadata is known. */
 static JSValue js_tr_fn(JSContext *ctx,
                         JSValueConst t, int argc,
                         JSValueConst *argv, int magic,
                         JSValue *data)
 {
-    int end_ms, idx = 0;
+    int n, which, idx = 0, ms;
     (void)t;
     (void)magic;
-    JS_ToInt32(ctx, &end_ms, data[0]);
+    JS_ToInt32(ctx, &n, data[0]);
+    JS_ToInt32(ctx, &which, data[1]);
     if (argc > 0)
         JS_ToInt32(ctx, &idx, argv[0]);
-    if (end_ms < 0 || idx != 0) {
+    if (idx < 0 || idx >= n || idx >= 8) {
         JSValue e = JS_NewError(ctx);
         JS_SetPropertyStr(
             ctx, e, "name",
             JS_NewString(ctx, "IndexSizeError"));
         return JS_Throw(ctx, e);
     }
-    {
-        int which;
-        JS_ToInt32(ctx, &which, data[1]);
-        return JS_NewFloat64(ctx,
-                             which ? end_ms / 1000.0
-                                   : 0.0);
-    }
+    JS_ToInt32(ctx, &ms, data[2 + 2 * idx + which]);
+    return JS_NewFloat64(ctx, ms / 1000.0);
 }
-static JSValue js_el_media_ranges_get(JSContext *ctx,
-                                      JSValueConst t)
+static JSValue js_tr_make(JSContext *ctx,
+                          const int *starts,
+                          const int *ends, int n);
+static JSValue js_el_media_ranges_common(
+    JSContext *ctx, JSValueConst t, int seekable)
 {
-    int node, end_ms;
-    struct js_media_st st;
-    JSValue o, data[2];
-    if (!js_media_state_of(ctx, t, &node, &st))
+    int node, starts[8], ends[8], n;
+    if (!js_el_is_audio(ctx, t, &node))
         return JS_UNDEFINED;
-    end_ms = st.range_end_ms;
-    o = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, o, "length",
-                      JS_NewInt32(ctx, end_ms >= 0));
-    data[0] = JS_NewInt32(ctx, end_ms);
-    data[1] = JS_NewInt32(ctx, 0);
-    JS_SetPropertyStr(
-        ctx, o, "start",
-        JS_NewCFunctionData(ctx, js_tr_fn, 1, 0, 2, data));
-    data[1] = JS_NewInt32(ctx, 1);
-    JS_SetPropertyStr(
-        ctx, o, "end",
-        JS_NewCFunctionData(ctx, js_tr_fn, 1, 0, 2, data));
-    JS_FreeValue(ctx, data[0]);
-    JS_FreeValue(ctx, data[1]);
-    return o;
+    n = dom_media_ranges(node, seekable, starts, ends,
+                         8);
+    return js_tr_make(ctx, starts, ends, n);
+}
+static JSValue js_el_media_buffered_get(JSContext *ctx,
+                                        JSValueConst t)
+{
+    return js_el_media_ranges_common(ctx, t, 0);
+}
+static JSValue js_el_media_seekable_get(JSContext *ctx,
+                                        JSValueConst t)
+{
+    return js_el_media_ranges_common(ctx, t, 1);
 }
 /* canPlayType helpers: token compare, case-insens */
 static int js_mime_tok_eq(const char *a, int alen,
@@ -6541,6 +6577,1258 @@ static JSValue js_el_video_poster_set(JSContext *ctx,
     return JS_DupValue(ctx, a);
 }
 
+/* ---------- MEDIA-S3: MSE + fullscreen/PiP JS ---
+   Subset, stated: one merged SourceBuffer (audio
+   and video in the same append stream - the
+   dash.js-style split A/V buffers throw
+   NotSupportedError), fMP4 (init + moof/mdat) and
+   WebM (init + clusters) for <video>, audio/mp4
+   (AAC) and audio/webm (Opus/Vorbis) for <audio>.
+   appendBuffer parses synchronously; updatestart /
+   update / updateend / error and sourceopen /
+   sourceended are queued as timer tasks so handlers
+   never run inside the appending burst. updating is
+   true from appendBuffer until just before
+   updateend. timestampOffset shifts whole append
+   segments (recorded at segment boundaries in
+   ui.c). SourceBuffer.remove drops indexed frames
+   (source bytes retained). mode is "segments" only.
+   Fullscreen/PiP are <video>-only (other elements
+   reject NotSupportedError); fullscreenEnabled is
+   always true; no user-gesture requirement;
+   document fullscreenchange listeners are mapped
+   onto the <html> element (bubbling reaches them).
+   URL.createObjectURL supports MediaSource (real
+   attach) and Blob (returns a blob: URL that media
+   elements cannot play - stated). */
+static JSValue js_throw_named(JSContext *ctx,
+                              const char *name,
+                              const char *msg)
+{
+    JSValue e = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, e, "name",
+                      JS_NewString(ctx, name));
+    JS_SetPropertyStr(ctx, e, "message",
+                      JS_NewString(ctx, msg));
+    return JS_Throw(ctx, e);
+}
+static JSValue js_promise_done(JSContext *ctx, int ok,
+                               const char *name,
+                               const char *msg,
+                               JSValue val)
+{
+    JSValue fns[2], prom, r;
+    prom = JS_NewPromiseCapability(ctx, fns);
+    if (JS_IsException(prom)) {
+        JS_FreeValue(ctx, val);
+        return prom;
+    }
+    if (ok) {
+        r = JS_Call(ctx, fns[0], JS_UNDEFINED, 1, &val);
+    } else {
+        JSValue e = JS_NewError(ctx);
+        JS_SetPropertyStr(ctx, e, "name",
+                          JS_NewString(ctx, name));
+        JS_SetPropertyStr(ctx, e, "message",
+                          JS_NewString(ctx, msg));
+        r = JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
+        JS_FreeValue(ctx, e);
+    }
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, val);
+    JS_FreeValue(ctx, fns[0]);
+    JS_FreeValue(ctx, fns[1]);
+    return prom;
+}
+/* multi-range TimeRanges: data[0]=n, data[1]=which,
+   data[2+2i]=start_ms, data[3+2i]=end_ms */
+static JSValue js_tr_make(JSContext *ctx,
+                          const int *starts,
+                          const int *ends, int n)
+{
+    JSValue o, data[18];
+    int i;
+    if (n < 0)
+        n = 0;
+    if (n > 8)
+        n = 8;
+    o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "length",
+                      JS_NewInt32(ctx, n));
+    for (i = 0; i < 18; i++)
+        data[i] = JS_NewInt32(ctx, 0);
+    JS_FreeValue(ctx, data[0]);
+    data[0] = JS_NewInt32(ctx, n);
+    for (i = 0; i < n; i++) {
+        JS_FreeValue(ctx, data[2 + 2 * i]);
+        JS_FreeValue(ctx, data[3 + 2 * i]);
+        data[2 + 2 * i] = JS_NewInt32(ctx, starts[i]);
+        data[3 + 2 * i] = JS_NewInt32(ctx, ends[i]);
+    }
+    JS_FreeValue(ctx, data[1]);
+    data[1] = JS_NewInt32(ctx, 0);
+    JS_SetPropertyStr(
+        ctx, o, "start",
+        JS_NewCFunctionData(ctx, js_tr_fn, 1, 0, 18,
+                            data));
+    JS_FreeValue(ctx, data[1]);
+    data[1] = JS_NewInt32(ctx, 1);
+    JS_SetPropertyStr(
+        ctx, o, "end",
+        JS_NewCFunctionData(ctx, js_tr_fn, 1, 0, 18,
+                            data));
+    for (i = 0; i < 18; i++)
+        JS_FreeValue(ctx, data[i]);
+    return o;
+}
+struct js_mse_lis {
+    char type[24];
+    JSValue fn;
+};
+struct js_mse {
+    int id;
+    int open_queued;
+    int has_sb;
+    JSValue sb;
+    struct js_mse_lis lis[8];
+    int nlis;
+};
+struct js_sb {
+    int mse_id;
+    int updating;
+    double append_start;
+    double append_end;
+    struct js_mse_lis lis[8];
+    int nlis;
+};
+static JSClassID g_mse_class_id, g_sb_class_id;
+static JSValue g_mse_objs[4];
+static unsigned char g_mse_filled[4];
+static int g_mse_obj_ids[4];
+static JSValue g_sb_objs[4];
+static unsigned char g_sb_filled[4];
+static struct {
+    int node;
+    int mse_id;
+    JSValue obj;
+} g_srcobj[8];
+static unsigned char g_srcobj_filled[8];
+static void js_mse_finalizer(JSRuntime *rt, JSValue v)
+{
+    struct js_mse *m =
+        (struct js_mse *)JS_GetOpaque(v, g_mse_class_id);
+    (void)rt;
+    free(m);
+}
+static void js_sb_finalizer(JSRuntime *rt, JSValue v)
+{
+    struct js_sb *b =
+        (struct js_sb *)JS_GetOpaque(v, g_sb_class_id);
+    (void)rt;
+    free(b);
+}
+static struct js_mse *js_mse_of(JSValueConst v)
+{
+    return (struct js_mse *)JS_GetOpaque(v,
+                                         g_mse_class_id);
+}
+static struct js_sb *js_sb_of(JSValueConst v)
+{
+    return (struct js_sb *)JS_GetOpaque(v,
+                                        g_sb_class_id);
+}
+static JSValue js_mse_event_fn(JSContext *ctx,
+                               JSValueConst t, int argc,
+                               JSValueConst *argv,
+                               int magic, JSValue *data)
+{
+    const char *type;
+    struct js_mse_lis *lis = 0;
+    int nlis = 0, i;
+    JSValue ev;
+    (void)t;
+    (void)argc;
+    (void)argv;
+    (void)magic;
+    type = JS_ToCString(ctx, data[1]);
+    if (!type)
+        return JS_UNDEFINED;
+    {
+        struct js_mse *m = js_mse_of(data[0]);
+        struct js_sb *b = js_sb_of(data[0]);
+        if (m) {
+            lis = m->lis;
+            nlis = m->nlis;
+        } else if (b) {
+            if (strcmp(type, "updateend") == 0)
+                b->updating = 0;
+            lis = b->lis;
+            nlis = b->nlis;
+        }
+    }
+    ev = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, ev, "type",
+                      JS_NewString(ctx, type));
+    JS_SetPropertyStr(ctx, ev, "target",
+                      JS_DupValue(ctx, data[0]));
+    JS_SetPropertyStr(ctx, ev, "currentTarget",
+                      JS_DupValue(ctx, data[0]));
+    for (i = 0; i < nlis; i++) {
+        JSValue r;
+        if (strcmp(lis[i].type, type) != 0)
+            continue;
+        r = JS_Call(ctx, lis[i].fn, data[0], 1, &ev);
+        if (JS_IsException(r))
+            js_report_exception(ctx);
+        JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, ev);
+    JS_FreeCString(ctx, type);
+    return JS_UNDEFINED;
+}
+static void js_queue_obj_event(JSContext *ctx,
+                               JSValue obj,
+                               const char *type)
+{
+    int i;
+    JSValue data[2], fn;
+    for (i = 0; i < JS_MAX_TIMERS; i++)
+        if (!g_timers[i].active)
+            break;
+    if (i >= JS_MAX_TIMERS)
+        return;
+    data[0] = JS_DupValue(ctx, obj);
+    data[1] = JS_NewString(ctx, type);
+    fn = JS_NewCFunctionData(ctx, js_mse_event_fn, 0, 0,
+                             2, data);
+    JS_FreeValue(ctx, data[0]);
+    JS_FreeValue(ctx, data[1]);
+    g_timers[i].id = g_timer_seq++;
+    g_timers[i].active = 1;
+    g_timers[i].interval = 0;
+    g_timers[i].due = js_host_millis();
+    g_timers[i].fn = fn;
+}
+static void js_mse_track(JSContext *ctx, JSValue obj,
+                         int id)
+{
+    int i;
+    for (i = 0; i < 4; i++)
+        if (!g_mse_filled[i]) {
+            g_mse_objs[i] = JS_DupValue(ctx, obj);
+            g_mse_obj_ids[i] = id;
+            g_mse_filled[i] = 1;
+            return;
+        }
+}
+static JSValue js_mse_find_obj(int id)
+{
+    int i;
+    for (i = 0; i < 4; i++)
+        if (g_mse_filled[i] && g_mse_obj_ids[i] == id)
+            return g_mse_objs[i];
+    return JS_UNDEFINED;
+}
+static void js_srcobj_set(JSContext *ctx, int node,
+                          int mse_id, JSValue obj)
+{
+    int i, slot = -1;
+    for (i = 0; i < 8; i++) {
+        if (g_srcobj_filled[i] &&
+            g_srcobj[i].node == node) {
+            slot = i;
+            break;
+        }
+        if (!g_srcobj_filled[i] && slot < 0)
+            slot = i;
+    }
+    if (slot < 0)
+        return;
+    if (g_srcobj_filled[slot])
+        JS_FreeValue(ctx, g_srcobj[slot].obj);
+    g_srcobj[slot].node = node;
+    g_srcobj[slot].mse_id = mse_id;
+    g_srcobj[slot].obj = JS_DupValue(ctx, obj);
+    g_srcobj_filled[slot] = 1;
+}
+static void js_mse_clear_srcobj(JSContext *ctx, int node)
+{
+    int i;
+    for (i = 0; i < 8; i++)
+        if (g_srcobj_filled[i] &&
+            g_srcobj[i].node == node) {
+            JS_FreeValue(ctx, g_srcobj[i].obj);
+            g_srcobj_filled[i] = 0;
+        }
+}
+static void js_mse_maybe_sourceopen(JSContext *ctx,
+                                    JSValue obj)
+{
+    struct js_mse *m = js_mse_of(obj);
+    if (m && !m->open_queued &&
+        dom_mse_ready(m->id) == 1) {
+        m->open_queued = 1;
+        js_queue_obj_event(ctx, obj, "sourceopen");
+    }
+}
+static void js_mse_note_attach(JSContext *ctx, int node,
+                               const char *src)
+{
+    static const char pre[] = "blob:alexphone-ms-";
+    int id = 0, i;
+    JSValue obj;
+    if (strncmp(src, pre, sizeof pre - 1) != 0) {
+        js_mse_clear_srcobj(ctx, node);
+        return;
+    }
+    for (i = (int)sizeof pre - 1;
+         src[i] >= '0' && src[i] <= '9'; i++)
+        id = id * 10 + (src[i] - '0');
+    obj = js_mse_find_obj(id);
+    if (JS_IsUndefined(obj))
+        return;
+    js_srcobj_set(ctx, node, id, obj);
+    js_mse_maybe_sourceopen(ctx, obj);
+}
+static void js_mse_end_page(JSContext *ctx)
+{
+    int i, k;
+    for (i = 0; i < 4; i++)
+        if (g_sb_filled[i]) {
+            struct js_sb *b = js_sb_of(g_sb_objs[i]);
+            if (b) {
+                for (k = 0; k < b->nlis; k++)
+                    JS_FreeValue(ctx, b->lis[k].fn);
+                b->nlis = 0;
+            }
+        }
+    for (i = 0; i < 4; i++)
+        if (g_mse_filled[i]) {
+            struct js_mse *m = js_mse_of(g_mse_objs[i]);
+            if (m) {
+                for (k = 0; k < m->nlis; k++)
+                    JS_FreeValue(ctx, m->lis[k].fn);
+                m->nlis = 0;
+                if (m->has_sb) {
+                    JS_FreeValue(ctx, m->sb);
+                    m->has_sb = 0;
+                }
+            }
+        }
+    for (i = 0; i < 8; i++)
+        if (g_srcobj_filled[i]) {
+            JS_FreeValue(ctx, g_srcobj[i].obj);
+            g_srcobj_filled[i] = 0;
+        }
+    for (i = 0; i < 4; i++)
+        if (g_sb_filled[i]) {
+            JS_FreeValue(ctx, g_sb_objs[i]);
+            g_sb_filled[i] = 0;
+        }
+    for (i = 0; i < 4; i++)
+        if (g_mse_filled[i]) {
+            JS_FreeValue(ctx, g_mse_objs[i]);
+            g_mse_filled[i] = 0;
+            g_mse_obj_ids[i] = 0;
+        }
+}
+/* mime -> host kind 1 v/mp4 2 v/webm 3 a/mp4
+   4 a/webm, 0 unsupported. Codecs, when present,
+   must all be decodable and a video kind must name
+   its video codec. */
+static int js_mse_mime_kind(const char *mime)
+{
+    const char *semi, *p, *codecs = 0;
+    char type[64];
+    int tlen, kind = 0, clen = 0;
+    while (*mime == ' ' || *mime == '\t')
+        mime++;
+    semi = strchr(mime, ';');
+    tlen = semi ? (int)(semi - mime) : (int)strlen(mime);
+    while (tlen > 0 &&
+           (mime[tlen - 1] == ' ' ||
+            mime[tlen - 1] == '\t'))
+        tlen--;
+    if (tlen <= 0 || tlen >= (int)sizeof type)
+        return 0;
+    memcpy(type, mime, (size_t)tlen);
+    type[tlen] = 0;
+    if (js_mime_tok_eq(type, tlen, "video/mp4"))
+        kind = 1;
+    else if (js_mime_tok_eq(type, tlen, "video/webm"))
+        kind = 2;
+    else if (js_mime_tok_eq(type, tlen, "audio/mp4"))
+        kind = 3;
+    else if (js_mime_tok_eq(type, tlen, "audio/webm"))
+        kind = 4;
+    else
+        return 0;
+    p = semi;
+    while (p && *p == ';') {
+        const char *name, *eq, *vend;
+        p++;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        name = p;
+        eq = strchr(p, '=');
+        if (!eq)
+            break;
+        vend = strchr(eq, ';');
+        if (!vend)
+            vend = eq + strlen(eq);
+        if (js_mime_tok_eq(name, (int)(eq - name),
+                           "codecs")) {
+            codecs = eq + 1;
+            clen = (int)(vend - codecs);
+        }
+        p = vend;
+    }
+    if (!codecs)
+        return kind;
+    while (clen > 0 &&
+           (codecs[0] == ' ' || codecs[0] == '\t')) {
+        codecs++;
+        clen--;
+    }
+    if (clen >= 2 && codecs[0] == '"' &&
+        codecs[clen - 1] == '"') {
+        codecs++;
+        clen -= 2;
+    }
+    if (clen <= 0)
+        return kind;
+    {
+        int saw_video = 0, pos = 0;
+        while (pos <= clen) {
+            int end = pos, a, b, ok = 0;
+            while (end < clen && codecs[end] != ',')
+                end++;
+            a = pos;
+            b = end;
+            while (a < b &&
+                   (codecs[a] == ' ' ||
+                    codecs[a] == '\t'))
+                a++;
+            while (b > a &&
+                   (codecs[b - 1] == ' ' ||
+                    codecs[b - 1] == '\t'))
+                b--;
+            if (b > a) {
+                const char *t = codecs + a;
+                int tl = b - a;
+                int aac =
+                    js_mime_tok_eq(t, tl, "mp4a.40.2") ||
+                    js_mime_tok_eq(t, tl, "mp4a.40.5") ||
+                    js_mime_tok_eq(t, tl, "mp4a.40.29");
+                int opus = js_mime_tok_eq(t, tl, "opus");
+                int vorbis =
+                    js_mime_tok_eq(t, tl, "vorbis");
+                if (kind == 1) {
+                    if (aac)
+                        ok = 1;
+                    if (js_mime_tok_eq(t, tl, "avc1")) {
+                        ok = 1;
+                        saw_video = 1;
+                    }
+                    if (tl >= 11 &&
+                        js_mime_tok_eq(t, 5, "avc1.")) {
+                        int pp = 0, k, hexok = 1;
+                        for (k = 0; k < 2; k++) {
+                            char c = t[5 + k];
+                            pp <<= 4;
+                            if (c >= '0' && c <= '9')
+                                pp |= c - '0';
+                            else if (c >= 'a' &&
+                                     c <= 'f')
+                                pp |= c - 'a' + 10;
+                            else if (c >= 'A' &&
+                                     c <= 'F')
+                                pp |= c - 'A' + 10;
+                            else
+                                hexok = 0;
+                        }
+                        if (hexok &&
+                            (pp == 66 || pp == 77 ||
+                             pp == 88 || pp == 100)) {
+                            ok = 1;
+                            saw_video = 1;
+                        }
+                    }
+                } else if (kind == 2) {
+                    if (opus || vorbis)
+                        ok = 1;
+                    if (js_mime_tok_eq(t, tl, "vp8") ||
+                        js_mime_tok_eq(t, tl, "vp9") ||
+                        (tl >= 7 &&
+                         js_mime_tok_eq(t, 7,
+                                        "vp09.00"))) {
+                        ok = 1;
+                        saw_video = 1;
+                    }
+                } else if (kind == 3) {
+                    ok = aac;
+                } else {
+                    ok = opus || vorbis;
+                }
+                if (!ok)
+                    return 0;
+            }
+            if (end >= clen)
+                break;
+            pos = end + 1;
+        }
+        if ((kind == 1 || kind == 2) && !saw_video)
+            return 0;
+    }
+    return kind;
+}
+static JSValue js_mse_ctor(JSContext *ctx,
+                           JSValueConst t, int argc,
+                           JSValueConst *argv)
+{
+    struct js_mse *m;
+    JSValue o;
+    int id;
+    (void)t;
+    (void)argc;
+    (void)argv;
+    id = dom_mse_create();
+    if (id < 0)
+        return js_throw_named(
+            ctx, "QuotaExceededError",
+            "too many MediaSource objects");
+    m = (struct js_mse *)calloc(1, sizeof *m);
+    if (!m)
+        return JS_ThrowOutOfMemory(ctx);
+    m->id = id;
+    o = JS_NewObjectClass(ctx, g_mse_class_id);
+    if (JS_IsException(o)) {
+        free(m);
+        return o;
+    }
+    JS_SetOpaque(o, m);
+    js_mse_track(ctx, o, id);
+    return o;
+}
+static JSValue js_mse_is_type_supported(
+    JSContext *ctx, JSValueConst t, int argc,
+    JSValueConst *argv)
+{
+    const char *mime;
+    int kind = 0;
+    (void)t;
+    if (argc < 1)
+        return JS_NewBool(ctx, 0);
+    mime = JS_ToCString(ctx, argv[0]);
+    if (mime) {
+        kind = js_mse_mime_kind(mime);
+        JS_FreeCString(ctx, mime);
+    }
+    return JS_NewBool(ctx, kind != 0);
+}
+static JSValue js_mse_ready_get(JSContext *ctx,
+                                JSValueConst t)
+{
+    struct js_mse *m = js_mse_of(t);
+    int r = m ? dom_mse_ready(m->id) : 0;
+    return JS_NewString(ctx, r == 1   ? "open"
+                             : r == 2 ? "ended"
+                                      : "closed");
+}
+static JSValue js_mse_buffers_get(JSContext *ctx,
+                                  JSValueConst t)
+{
+    struct js_mse *m = js_mse_of(t);
+    JSValue o = JS_NewObject(ctx);
+    int n = (m && m->has_sb) ? 1 : 0;
+    JS_SetPropertyStr(ctx, o, "length",
+                      JS_NewInt32(ctx, n));
+    if (n)
+        JS_SetPropertyUint32(ctx, o, 0,
+                             JS_DupValue(ctx, m->sb));
+    return o;
+}
+static JSValue js_sb_ctor_illegal(JSContext *ctx,
+                                  JSValueConst t,
+                                  int argc,
+                                  JSValueConst *argv)
+{
+    (void)t;
+    (void)argc;
+    (void)argv;
+    return JS_ThrowTypeError(
+        ctx, "SourceBuffer is not constructible");
+}
+static JSValue js_mse_add_buffer(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv)
+{
+    struct js_mse *m = js_mse_of(t);
+    const char *mime;
+    int kind, rc, i;
+    struct js_sb *b;
+    JSValue o;
+    if (!m || argc < 1)
+        return JS_ThrowTypeError(ctx,
+                                 "mime type required");
+    if (dom_mse_ready(m->id) != 1)
+        return js_throw_named(ctx, "InvalidStateError",
+                              "MediaSource is not open");
+    mime = JS_ToCString(ctx, argv[0]);
+    if (!mime)
+        return JS_EXCEPTION;
+    kind = js_mse_mime_kind(mime);
+    JS_FreeCString(ctx, mime);
+    if (!kind)
+        return js_throw_named(ctx, "NotSupportedError",
+                              "unsupported mime type");
+    rc = dom_mse_add_buffer(m->id, kind);
+    if (rc == -2)
+        return js_throw_named(ctx, "InvalidStateError",
+                              "MediaSource is not open");
+    if (rc != 0)
+        return js_throw_named(
+            ctx, "NotSupportedError",
+            "single merged SourceBuffer subset");
+    b = (struct js_sb *)calloc(1, sizeof *b);
+    if (!b)
+        return JS_ThrowOutOfMemory(ctx);
+    b->mse_id = m->id;
+    b->append_end = 1e30;
+    o = JS_NewObjectClass(ctx, g_sb_class_id);
+    if (JS_IsException(o)) {
+        free(b);
+        return o;
+    }
+    JS_SetOpaque(o, b);
+    m->sb = JS_DupValue(ctx, o);
+    m->has_sb = 1;
+    for (i = 0; i < 4; i++)
+        if (!g_sb_filled[i]) {
+            g_sb_objs[i] = JS_DupValue(ctx, o);
+            g_sb_filled[i] = 1;
+            break;
+        }
+    return o;
+}
+static JSValue js_mse_remove_buffer(JSContext *ctx,
+                                    JSValueConst t,
+                                    int argc,
+                                    JSValueConst *argv)
+{
+    (void)t;
+    (void)argc;
+    (void)argv;
+    return js_throw_named(
+        ctx, "NotSupportedError",
+        "removeSourceBuffer is not in the subset");
+}
+static JSValue js_mse_end_of_stream(JSContext *ctx,
+                                    JSValueConst t,
+                                    int argc,
+                                    JSValueConst *argv)
+{
+    struct js_mse *m = js_mse_of(t);
+    (void)argc;
+    (void)argv;
+    if (!m || dom_mse_ready(m->id) != 1)
+        return js_throw_named(ctx, "InvalidStateError",
+                              "MediaSource is not open");
+    if (dom_mse_end(m->id) != 0)
+        return js_throw_named(ctx, "InvalidStateError",
+                              "endOfStream failed");
+    js_queue_obj_event(ctx, t, "sourceended");
+    return JS_UNDEFINED;
+}
+static JSValue js_mse_duration_get(JSContext *ctx,
+                                   JSValueConst t)
+{
+    struct js_mse *m = js_mse_of(t);
+    int ms = m ? dom_mse_duration_ms(m->id) : -1;
+    if (ms == -2)
+        return JS_NewFloat64(ctx, 1.0 / 0.0);
+    if (ms < 0)
+        return JS_NewFloat64(ctx, 0.0 / 0.0);
+    return JS_NewFloat64(ctx, ms / 1000.0);
+}
+static JSValue js_mse_duration_set(JSContext *ctx,
+                                   JSValueConst t,
+                                   JSValueConst a)
+{
+    struct js_mse *m = js_mse_of(t);
+    double v;
+    if (!m || dom_mse_ready(m->id) == 0)
+        return js_throw_named(ctx, "InvalidStateError",
+                              "MediaSource is closed");
+    if (JS_ToFloat64(ctx, &v, a) < 0)
+        return JS_EXCEPTION;
+    if (v != v)
+        return JS_ThrowTypeError(ctx,
+                                 "duration is NaN");
+    if (v < 0)
+        return js_throw_named(ctx, "TypeError",
+                              "duration is negative");
+    if (v < 1e15)
+        dom_mse_set_duration(m->id,
+                             (int)(v * 1000.0 + 0.5));
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_obj_add_listener(
+    JSContext *ctx, JSValueConst t, int argc,
+    JSValueConst *argv, struct js_mse_lis *lis,
+    int *nlis)
+{
+    const char *type;
+    (void)t;
+    if (argc < 2 || !JS_IsFunction(ctx, argv[1]) ||
+        *nlis >= 8)
+        return JS_UNDEFINED;
+    type = JS_ToCString(ctx, argv[0]);
+    if (type) {
+        js_scopy(lis[*nlis].type, type, 24);
+        lis[*nlis].fn = JS_DupValue(ctx, argv[1]);
+        (*nlis)++;
+        JS_FreeCString(ctx, type);
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_mse_add_listener(JSContext *ctx,
+                                   JSValueConst t,
+                                   int argc,
+                                   JSValueConst *argv)
+{
+    struct js_mse *m = js_mse_of(t);
+    if (!m)
+        return JS_UNDEFINED;
+    return js_obj_add_listener(ctx, t, argc, argv,
+                               m->lis, &m->nlis);
+}
+static JSValue js_sb_add_listener(JSContext *ctx,
+                                  JSValueConst t,
+                                  int argc,
+                                  JSValueConst *argv)
+{
+    struct js_sb *b = js_sb_of(t);
+    if (!b)
+        return JS_UNDEFINED;
+    return js_obj_add_listener(ctx, t, argc, argv,
+                               b->lis, &b->nlis);
+}
+static JSValue js_sb_append(JSContext *ctx,
+                            JSValueConst t, int argc,
+                            JSValueConst *argv)
+{
+    struct js_sb *b = js_sb_of(t);
+    const unsigned char *src = 0;
+    size_t len = 0;
+    int rc;
+    if (!b || argc < 1)
+        return JS_ThrowTypeError(ctx,
+                                 "data required");
+    if (b->updating)
+        return js_throw_named(ctx, "InvalidStateError",
+                              "append already running");
+    {
+        size_t off = 0, tl = 0, bpe = 1, blen = 0;
+        JSValue buf = JS_GetTypedArrayBuffer(
+            ctx, argv[0], &off, &tl, &bpe);
+        if (!JS_IsException(buf)) {
+            unsigned char *bp =
+                JS_GetArrayBuffer(ctx, &blen, buf);
+            if (bp) {
+                src = bp + off;
+                len = tl;
+            }
+            JS_FreeValue(ctx, buf);
+            if (!src)
+                return JS_ThrowTypeError(
+                    ctx, "bad BufferSource");
+            b->updating = 1;
+            js_queue_obj_event(ctx, t, "updatestart");
+            rc = dom_mse_append(b->mse_id, src,
+                                (int)len);
+            if (rc == -1) {
+                b->updating = 0;
+                return js_throw_named(
+                    ctx, "QuotaExceededError",
+                    "2 MiB retained source cap");
+            }
+            if (rc == -3)
+                js_queue_obj_event(ctx, t, "error");
+            else
+                js_queue_obj_event(ctx, t, "update");
+            js_queue_obj_event(ctx, t, "updateend");
+            return JS_UNDEFINED;
+        }
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    {
+        size_t bl = 0;
+        unsigned char *bp =
+            JS_GetArrayBuffer(ctx, &bl, argv[0]);
+        if (!bp)
+            return JS_ThrowTypeError(
+                ctx, "BufferSource required");
+        src = bp;
+        len = bl;
+    }
+    b->updating = 1;
+    js_queue_obj_event(ctx, t, "updatestart");
+    rc = dom_mse_append(b->mse_id, src, (int)len);
+    if (rc == -1) {
+        b->updating = 0;
+        return js_throw_named(ctx, "QuotaExceededError",
+                              "2 MiB retained source cap");
+    }
+    if (rc == -3)
+        js_queue_obj_event(ctx, t, "error");
+    else
+        js_queue_obj_event(ctx, t, "update");
+    js_queue_obj_event(ctx, t, "updateend");
+    return JS_UNDEFINED;
+}
+static JSValue js_sb_abort(JSContext *ctx,
+                           JSValueConst t, int argc,
+                           JSValueConst *argv)
+{
+    struct js_sb *b = js_sb_of(t);
+    (void)argc;
+    (void)argv;
+    /* appends parse synchronously: nothing in flight
+       to abort (stated); the append window resets */
+    if (b) {
+        b->append_start = 0;
+        b->append_end = 1e30;
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_sb_remove(JSContext *ctx,
+                            JSValueConst t, int argc,
+                            JSValueConst *argv)
+{
+    struct js_sb *b = js_sb_of(t);
+    double s = 0, e = 0;
+    if (!b || argc < 2)
+        return JS_ThrowTypeError(ctx,
+                                 "start/end required");
+    if (b->updating)
+        return js_throw_named(ctx, "InvalidStateError",
+                              "update already running");
+    JS_ToFloat64(ctx, &s, argv[0]);
+    JS_ToFloat64(ctx, &e, argv[1]);
+    if (!(s >= 0) || !(e > s))
+        return JS_ThrowTypeError(ctx, "bad range");
+    b->updating = 1;
+    js_queue_obj_event(ctx, t, "updatestart");
+    dom_mse_remove(b->mse_id, (int)(s * 1000.0 + 0.5),
+                   e > 1e12 ? 2000000000
+                            : (int)(e * 1000.0 + 0.5));
+    js_queue_obj_event(ctx, t, "update");
+    js_queue_obj_event(ctx, t, "updateend");
+    return JS_UNDEFINED;
+}
+static JSValue js_sb_buffered_get(JSContext *ctx,
+                                  JSValueConst t)
+{
+    struct js_sb *b = js_sb_of(t);
+    int starts[8], ends[8], n = 0;
+    if (b)
+        n = dom_mse_buffered(b->mse_id, starts, ends, 8);
+    return js_tr_make(ctx, starts, ends, n);
+}
+static JSValue js_sb_tsoff_get(JSContext *ctx,
+                               JSValueConst t)
+{
+    struct js_sb *b = js_sb_of(t);
+    return JS_NewFloat64(
+        ctx, b ? dom_mse_tsoff(b->mse_id) / 1000.0
+               : 0.0);
+}
+static JSValue js_sb_tsoff_set(JSContext *ctx,
+                               JSValueConst t,
+                               JSValueConst a)
+{
+    struct js_sb *b = js_sb_of(t);
+    double v;
+    if (!b)
+        return JS_DupValue(ctx, a);
+    if (b->updating)
+        return js_throw_named(ctx, "InvalidStateError",
+                              "update already running");
+    if (JS_ToFloat64(ctx, &v, a) < 0)
+        return JS_EXCEPTION;
+    if (v != v || v > 1e12 || v < -1e12)
+        return JS_ThrowTypeError(ctx,
+                                 "bad timestampOffset");
+    dom_mse_set_tsoff(b->mse_id,
+                      (int)(v * 1000.0 +
+                            (v >= 0 ? 0.5 : -0.5)));
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_sb_updating_get(JSContext *ctx,
+                                  JSValueConst t)
+{
+    struct js_sb *b = js_sb_of(t);
+    return JS_NewBool(ctx, b && b->updating);
+}
+static JSValue js_sb_mode_get(JSContext *ctx,
+                              JSValueConst t)
+{
+    (void)t;
+    return JS_NewString(ctx, "segments");
+}
+static JSValue js_sb_mode_set(JSContext *ctx,
+                              JSValueConst t,
+                              JSValueConst a)
+{
+    const char *v = JS_ToCString(ctx, a);
+    int ok = v && strcmp(v, "segments") == 0;
+    (void)t;
+    if (v)
+        JS_FreeCString(ctx, v);
+    if (!ok)
+        return js_throw_named(
+            ctx, "NotSupportedError",
+            "only segments mode in the subset");
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_sb_win_start_get(JSContext *ctx,
+                                   JSValueConst t)
+{
+    struct js_sb *b = js_sb_of(t);
+    return JS_NewFloat64(ctx,
+                         b ? b->append_start : 0.0);
+}
+static JSValue js_sb_win_start_set(JSContext *ctx,
+                                   JSValueConst t,
+                                   JSValueConst a)
+{
+    struct js_sb *b = js_sb_of(t);
+    if (b)
+        JS_ToFloat64(ctx, &b->append_start, a);
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_sb_win_end_get(JSContext *ctx,
+                                 JSValueConst t)
+{
+    struct js_sb *b = js_sb_of(t);
+    double v = b ? b->append_end : 1e30;
+    return JS_NewFloat64(ctx, v >= 1e29 ? 1.0 / 0.0 : v);
+}
+static JSValue js_sb_win_end_set(JSContext *ctx,
+                                 JSValueConst t,
+                                 JSValueConst a)
+{
+    struct js_sb *b = js_sb_of(t);
+    if (b)
+        JS_ToFloat64(ctx, &b->append_end, a);
+    return JS_DupValue(ctx, a);
+}
+static const JSCFunctionListEntry js_mse_proto_funcs[] = {
+    JS_CGETSET_DEF("readyState", js_mse_ready_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("sourceBuffers", js_mse_buffers_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("activeSourceBuffers",
+                   js_mse_buffers_get, js_noop_set),
+    JS_CGETSET_DEF("duration", js_mse_duration_get,
+                   js_mse_duration_set),
+    JS_CFUNC_DEF("addSourceBuffer", 1,
+                 js_mse_add_buffer),
+    JS_CFUNC_DEF("removeSourceBuffer", 1,
+                 js_mse_remove_buffer),
+    JS_CFUNC_DEF("endOfStream", 0,
+                 js_mse_end_of_stream),
+    JS_CFUNC_DEF("addEventListener", 2,
+                 js_mse_add_listener),
+};
+static const JSCFunctionListEntry js_sb_proto_funcs[] = {
+    JS_CFUNC_DEF("appendBuffer", 1, js_sb_append),
+    JS_CFUNC_DEF("abort", 0, js_sb_abort),
+    JS_CFUNC_DEF("remove", 2, js_sb_remove),
+    JS_CGETSET_DEF("buffered", js_sb_buffered_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("timestampOffset", js_sb_tsoff_get,
+                   js_sb_tsoff_set),
+    JS_CGETSET_DEF("updating", js_sb_updating_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("mode", js_sb_mode_get,
+                   js_sb_mode_set),
+    JS_CGETSET_DEF("appendWindowStart",
+                   js_sb_win_start_get,
+                   js_sb_win_start_set),
+    JS_CGETSET_DEF("appendWindowEnd", js_sb_win_end_get,
+                   js_sb_win_end_set),
+    JS_CFUNC_DEF("addEventListener", 2,
+                 js_sb_add_listener),
+};
+/* element fullscreen / PiP / srcObject / preload */
+static JSValue js_el_request_fullscreen(
+    JSContext *ctx, JSValueConst t, int argc,
+    JSValueConst *argv)
+{
+    int node;
+    (void)argc;
+    (void)argv;
+    if (!js_el_is_video(ctx, t, &node) ||
+        dom_fs_request(node) != 0)
+        return js_promise_done(
+            ctx, 0, "NotSupportedError",
+            "fullscreen is video-only in the subset",
+            JS_UNDEFINED);
+    return js_promise_done(ctx, 1, 0, 0, JS_UNDEFINED);
+}
+static JSValue js_el_request_pip(JSContext *ctx,
+                                 JSValueConst t,
+                                 int argc,
+                                 JSValueConst *argv)
+{
+    int node;
+    JSValue win;
+    (void)argc;
+    (void)argv;
+    if (!js_el_is_video(ctx, t, &node) ||
+        dom_pip_request(node) != 0)
+        return js_promise_done(
+            ctx, 0, "NotSupportedError",
+            "PiP is video-only / disabled",
+            JS_UNDEFINED);
+    win = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, win, "width",
+                      JS_NewInt32(ctx, 480));
+    JS_SetPropertyStr(ctx, win, "height",
+                      JS_NewInt32(ctx, 270));
+    return js_promise_done(ctx, 1, 0, 0, win);
+}
+static JSValue js_el_disable_pip_get(JSContext *ctx,
+                                     JSValueConst t)
+{
+    int node;
+    if (!js_el_is_video(ctx, t, &node))
+        return JS_UNDEFINED;
+    return JS_NewBool(ctx, dom_media_pip_disabled(node));
+}
+static JSValue js_el_disable_pip_set(JSContext *ctx,
+                                     JSValueConst t,
+                                     JSValueConst a)
+{
+    int node, on = JS_ToBool(ctx, a);
+    if (js_el_is_video(ctx, t, &node)) {
+        dom_media_set_disable_pip(node, on);
+        dom_set_attr(node, "disablepictureinpicture",
+                     on ? "" : 0);
+    }
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_el_preload_get(JSContext *ctx,
+                                 JSValueConst t)
+{
+    int node, v;
+    if (!js_el_is_audio(ctx, t, &node))
+        return JS_UNDEFINED;
+    v = dom_media_preload(node);
+    return JS_NewString(ctx, v == 2   ? "none"
+                             : v == 1 ? "metadata"
+                                      : "auto");
+}
+static JSValue js_el_preload_set(JSContext *ctx,
+                                 JSValueConst t,
+                                 JSValueConst a)
+{
+    int node;
+    const char *v;
+    if (!js_el_is_audio(ctx, t, &node))
+        return JS_DupValue(ctx, a);
+    v = JS_ToCString(ctx, a);
+    if (v) {
+        dom_set_attr(node, "preload", v);
+        dom_media_set_preload(
+            node, strcmp(v, "none") == 0       ? 2
+                  : strcmp(v, "metadata") == 0 ? 1
+                                               : 0);
+        JS_FreeCString(ctx, v);
+    }
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_el_srcobject_get(JSContext *ctx,
+                                   JSValueConst t)
+{
+    int node, i;
+    if (!js_el_is_audio(ctx, t, &node))
+        return JS_UNDEFINED;
+    for (i = 0; i < 8; i++)
+        if (g_srcobj_filled[i] &&
+            g_srcobj[i].node == node)
+            return JS_DupValue(ctx, g_srcobj[i].obj);
+    return JS_NULL;
+}
+static JSValue js_el_srcobject_set(JSContext *ctx,
+                                   JSValueConst t,
+                                   JSValueConst a)
+{
+    int node;
+    struct js_mse *m;
+    if (!js_el_is_audio(ctx, t, &node))
+        return JS_DupValue(ctx, a);
+    if (JS_IsNull(a) || JS_IsUndefined(a)) {
+        js_mse_clear_srcobj(ctx, node);
+        dom_media_detach_mse(node);
+        dom_set_attr(node, "src", 0);
+        return JS_DupValue(ctx, a);
+    }
+    m = js_mse_of(a);
+    if (!m)
+        return JS_ThrowTypeError(
+            ctx, "srcObject: MediaSource only");
+    if (dom_mse_attach(node, m->id) != 0)
+        return js_throw_named(ctx, "InvalidStateError",
+                              "attach failed");
+    js_srcobj_set(ctx, node, m->id, a);
+    js_mse_maybe_sourceopen(ctx, a);
+    return JS_DupValue(ctx, a);
+}
+/* document fullscreen / PiP */
+static JSValue js_doc_fs_element_get(JSContext *ctx,
+                                     JSValueConst t)
+{
+    int node = dom_fs_node();
+    (void)t;
+    return node >= 0 ? js_el_wrap(node) : JS_NULL;
+}
+static JSValue js_doc_fs_enabled_get(JSContext *ctx,
+                                     JSValueConst t)
+{
+    (void)t;
+    return JS_NewBool(ctx, 1);
+}
+static JSValue js_doc_pip_element_get(JSContext *ctx,
+                                      JSValueConst t)
+{
+    int node = dom_pip_node();
+    (void)t;
+    return node >= 0 ? js_el_wrap(node) : JS_NULL;
+}
+static JSValue js_doc_exit_fullscreen(JSContext *ctx,
+                                      JSValueConst t,
+                                      int argc,
+                                      JSValueConst *argv)
+{
+    (void)t;
+    (void)argc;
+    (void)argv;
+    dom_fs_exit();
+    return js_promise_done(ctx, 1, 0, 0, JS_UNDEFINED);
+}
+static JSValue js_doc_exit_pip(JSContext *ctx,
+                               JSValueConst t, int argc,
+                               JSValueConst *argv)
+{
+    (void)t;
+    (void)argc;
+    (void)argv;
+    dom_pip_exit();
+    return js_promise_done(ctx, 1, 0, 0, JS_UNDEFINED);
+}
+static JSValue js_doc_add_listener(JSContext *ctx,
+                                   JSValueConst t,
+                                   int argc,
+                                   JSValueConst *argv)
+{
+    /* document has no node of its own: listeners map
+       onto <html>, which fullscreenchange bubbling
+       reaches (stated subset) */
+    JSValue el;
+    (void)t;
+    if (argc < 2)
+        return JS_UNDEFINED;
+    el = js_qs_common(ctx, "html", 0);
+    if (!JS_IsException(el) && !JS_IsNull(el))
+        js_el_addlistener(ctx, el, argc, argv);
+    JS_FreeValue(ctx, el);
+    return JS_UNDEFINED;
+}
+/* URL subset: constructor stores href parts;
+   createObjectURL is the load-bearing piece */
+static int g_blob_url_seq;
+static JSValue js_url_ctor(JSContext *ctx,
+                           JSValueConst t, int argc,
+                           JSValueConst *argv)
+{
+    JSValue o;
+    const char *href = "";
+    char buf[512];
+    (void)t;
+    buf[0] = 0;
+    if (argc > 0) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s) {
+            js_scopy(buf, s, (int)sizeof buf);
+            JS_FreeCString(ctx, s);
+        }
+    }
+    href = buf;
+    o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "href",
+                      JS_NewString(ctx, href));
+    {
+        const char *colon = strchr(href, ':');
+        char proto[32];
+        int n = colon ? (int)(colon - href) + 1 : 0;
+        if (n >= (int)sizeof proto)
+            n = (int)sizeof proto - 1;
+        memcpy(proto, href, (size_t)n);
+        proto[n] = 0;
+        JS_SetPropertyStr(ctx, o, "protocol",
+                          JS_NewString(ctx, proto));
+    }
+    JS_SetPropertyStr(ctx, o, "host",
+                      JS_NewString(ctx, ""));
+    JS_SetPropertyStr(ctx, o, "pathname",
+                      JS_NewString(ctx, ""));
+    JS_SetPropertyStr(ctx, o, "search",
+                      JS_NewString(ctx, ""));
+    JS_SetPropertyStr(ctx, o, "hash",
+                      JS_NewString(ctx, ""));
+    return o;
+}
+static JSValue js_url_create_object_url(
+    JSContext *ctx, JSValueConst t, int argc,
+    JSValueConst *argv)
+{
+    struct js_mse *m;
+    char buf[64];
+    (void)t;
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx,
+                                 "object required");
+    m = js_mse_of(argv[0]);
+    if (m) {
+        snprintf(buf, sizeof buf,
+                 "blob:alexphone-ms-%d", m->id);
+        return JS_NewString(ctx, buf);
+    }
+    if (JS_GetOpaque(argv[0], g_blob_class_id)) {
+        snprintf(buf, sizeof buf,
+                 "blob:alexphone-blob-%d",
+                 ++g_blob_url_seq);
+        return JS_NewString(ctx, buf);
+    }
+    return JS_ThrowTypeError(
+        ctx, "createObjectURL: MediaSource/Blob only");
+}
+static JSValue js_url_revoke_object_url(
+    JSContext *ctx, JSValueConst t, int argc,
+    JSValueConst *argv)
+{
+    (void)ctx;
+    (void)t;
+    (void)argc;
+    (void)argv;
+    /* revoking does not detach an attached source
+       (the spec rule); blob URLs are not retained */
+    return JS_UNDEFINED;
+}
+
 static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("tagName", js_el_tagname, js_noop_set),
     JS_CGETSET_DEF("id", js_el_id_get, js_el_id_set),
@@ -6622,9 +7910,11 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("defaultPlaybackRate",
                    js_el_media_drate_get,
                    js_el_media_drate_set),
-    JS_CGETSET_DEF("buffered", js_el_media_ranges_get,
+    JS_CGETSET_DEF("buffered",
+                   js_el_media_buffered_get,
                    js_noop_set),
-    JS_CGETSET_DEF("seekable", js_el_media_ranges_get,
+    JS_CGETSET_DEF("seekable",
+                   js_el_media_seekable_get,
                    js_noop_set),
     /* VIDEO-S1 (video elements only) */
     JS_CGETSET_DEF("videoWidth", js_el_video_w_get,
@@ -6633,6 +7923,19 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
                    js_noop_set),
     JS_CGETSET_DEF("poster", js_el_video_poster_get,
                    js_el_video_poster_set),
+    /* MEDIA-S3 (video-only fs/PiP; media preload /
+       srcObject) */
+    JS_CFUNC_DEF("requestFullscreen", 0,
+                 js_el_request_fullscreen),
+    JS_CFUNC_DEF("requestPictureInPicture", 0,
+                 js_el_request_pip),
+    JS_CGETSET_DEF("disablePictureInPicture",
+                   js_el_disable_pip_get,
+                   js_el_disable_pip_set),
+    JS_CGETSET_DEF("preload", js_el_preload_get,
+                   js_el_preload_set),
+    JS_CGETSET_DEF("srcObject", js_el_srcobject_get,
+                   js_el_srcobject_set),
 };
 static const JSCFunctionListEntry js_cl_proto_funcs[] = {
     JS_CFUNC_DEF("add", 1, js_cl_add),
@@ -6910,6 +8213,65 @@ static void js_dom_install_classes(JSContext *ctx)
         JS_SetPropertyStr(ctx, ctor, "prototype",
                           JS_DupValue(ctx, proto));
         JS_SetPropertyStr(ctx, glob, "Path2D", ctor);
+        /* MEDIA-S3: MediaSource / SourceBuffer / URL */
+        JS_NewClassID(&g_mse_class_id);
+        memset(&def, 0, sizeof def);
+        def.class_name = "MediaSource";
+        def.finalizer = js_mse_finalizer;
+        JS_NewClass(g_rt, g_mse_class_id, &def);
+        proto = JS_NewObject(ctx);
+        JS_SetPropertyFunctionList(
+            ctx, proto, js_mse_proto_funcs,
+            (int)(sizeof js_mse_proto_funcs /
+                  sizeof js_mse_proto_funcs[0]));
+        JS_SetClassProto(ctx, g_mse_class_id, proto);
+        ctor = JS_NewCFunction2(ctx, js_mse_ctor,
+                                "MediaSource", 0,
+                                JS_CFUNC_constructor, 0);
+        JS_SetPropertyStr(ctx, ctor, "prototype",
+                          JS_DupValue(ctx, proto));
+        JS_SetPropertyStr(
+            ctx, ctor, "isTypeSupported",
+            JS_NewCFunction2(
+                ctx, js_mse_is_type_supported,
+                "isTypeSupported", 1,
+                JS_CFUNC_generic, 0));
+        JS_SetPropertyStr(ctx, glob, "MediaSource",
+                          ctor);
+        JS_NewClassID(&g_sb_class_id);
+        memset(&def, 0, sizeof def);
+        def.class_name = "SourceBuffer";
+        def.finalizer = js_sb_finalizer;
+        JS_NewClass(g_rt, g_sb_class_id, &def);
+        proto = JS_NewObject(ctx);
+        JS_SetPropertyFunctionList(
+            ctx, proto, js_sb_proto_funcs,
+            (int)(sizeof js_sb_proto_funcs /
+                  sizeof js_sb_proto_funcs[0]));
+        JS_SetClassProto(ctx, g_sb_class_id, proto);
+        ctor = JS_NewCFunction2(ctx, js_sb_ctor_illegal,
+                                "SourceBuffer", 0,
+                                JS_CFUNC_constructor, 0);
+        JS_SetPropertyStr(ctx, ctor, "prototype",
+                          JS_DupValue(ctx, proto));
+        JS_SetPropertyStr(ctx, glob, "SourceBuffer",
+                          ctor);
+        ctor = JS_NewCFunction2(ctx, js_url_ctor, "URL",
+                                1, JS_CFUNC_constructor,
+                                0);
+        JS_SetPropertyStr(
+            ctx, ctor, "createObjectURL",
+            JS_NewCFunction2(ctx,
+                             js_url_create_object_url,
+                             "createObjectURL", 1,
+                             JS_CFUNC_generic, 0));
+        JS_SetPropertyStr(
+            ctx, ctor, "revokeObjectURL",
+            JS_NewCFunction2(ctx,
+                             js_url_revoke_object_url,
+                             "revokeObjectURL", 1,
+                             JS_CFUNC_generic, 0));
+        JS_SetPropertyStr(ctx, glob, "URL", ctor);
         JS_FreeValue(ctx, glob);
     }
 }
@@ -7012,19 +8374,23 @@ static void js_click_body(void *arg)
     static const char *tnames[] = {
         "click", "change", "loadedmetadata", "play",
         "pause", "ended", "timeupdate", "error",
-        "ratechange"
+        "ratechange", "waiting", "canplay", "progress",
+        "loadeddata", "fullscreenchange",
+        "enterpictureinpicture",
+        "leavepictureinpicture"
     };
     const char *tname =
-        (j->type >= 0 && j->type < 9) ? tnames[j->type]
-                                      : "click";
+        (j->type >= 0 && j->type < 16) ? tnames[j->type]
+                                       : "click";
     int chain[64], nc = 0, n, i, k;
     /* the bubble chain is collected first: a handler may
        mutate the tree while it runs */
     n = j->node;
-    if (j->type >= 2) {
+    if (j->type >= 2 && j->type != 13) {
         /* MEDIA-S1: media events do not bubble (the
            HTML rule for loadedmetadata/play/pause/
-           ended/timeupdate) */
+           ended/timeupdate); MEDIA-S3:
+           fullscreenchange (13) does bubble */
         if (n > 0)
             chain[nc++] = n;
     } else {
@@ -7075,11 +8441,15 @@ static void js_dom_event(int node, int type)
         static const char *tnames[] = {
             "click", "change", "loadedmetadata",
             "play", "pause", "ended", "timeupdate",
-            "error", "ratechange"
+            "error", "ratechange", "waiting",
+            "canplay", "progress", "loadeddata",
+            "fullscreenchange",
+            "enterpictureinpicture",
+            "leavepictureinpicture"
         };
         snprintf(mbuf, sizeof mbuf, "dom%s node=%d tag=%s",
-                 (type >= 0 && type < 9) ? tnames[type]
-                                         : "click",
+                 (type >= 0 && type < 16) ? tnames[type]
+                                          : "click",
                  node, tag);
     }
     js_host_marker(mbuf);
@@ -7105,10 +8475,13 @@ void js_dom_media_event(int node, const char *type)
 {
     static const char *names[] = {
         "loadedmetadata", "play", "pause", "ended",
-        "timeupdate", "error", "ratechange"
+        "timeupdate", "error", "ratechange", "waiting",
+        "canplay", "progress", "loadeddata",
+        "fullscreenchange", "enterpictureinpicture",
+        "leavepictureinpicture"
     };
     int k;
-    for (k = 0; k < 7; k++)
+    for (k = 0; k < 14; k++)
         if (strcmp(type, names[k]) == 0) {
             js_dom_event(node, k + 2);
             return;
@@ -15647,6 +17020,52 @@ static void js_install_globals(JSContext *ctx)
                       JS_NewCFunction2(ctx, js_doc_create,
                                        "createElement", 1,
                                        JS_CFUNC_generic, 0));
+    /* MEDIA-S3: document fullscreen / PiP surface */
+    JS_SetPropertyStr(
+        ctx, doc, "addEventListener",
+        JS_NewCFunction2(ctx, js_doc_add_listener,
+                         "addEventListener", 2,
+                         JS_CFUNC_generic, 0));
+    JS_SetPropertyStr(
+        ctx, doc, "exitFullscreen",
+        JS_NewCFunction2(ctx, js_doc_exit_fullscreen,
+                         "exitFullscreen", 0,
+                         JS_CFUNC_generic, 0));
+    JS_SetPropertyStr(
+        ctx, doc, "exitPictureInPicture",
+        JS_NewCFunction2(ctx, js_doc_exit_pip,
+                         "exitPictureInPicture", 0,
+                         JS_CFUNC_generic, 0));
+    at = JS_NewAtom(ctx, "fullscreenElement");
+    JS_DefinePropertyGetSet(
+        ctx, doc, at,
+        JS_NewCFunction2(
+            ctx, (JSCFunction *)js_doc_fs_element_get,
+            "get fullscreenElement", 0,
+            JS_CFUNC_getter, 0),
+        JS_UNDEFINED,
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_FreeAtom(ctx, at);
+    at = JS_NewAtom(ctx, "fullscreenEnabled");
+    JS_DefinePropertyGetSet(
+        ctx, doc, at,
+        JS_NewCFunction2(
+            ctx, (JSCFunction *)js_doc_fs_enabled_get,
+            "get fullscreenEnabled", 0,
+            JS_CFUNC_getter, 0),
+        JS_UNDEFINED,
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_FreeAtom(ctx, at);
+    at = JS_NewAtom(ctx, "pictureInPictureElement");
+    JS_DefinePropertyGetSet(
+        ctx, doc, at,
+        JS_NewCFunction2(
+            ctx, (JSCFunction *)js_doc_pip_element_get,
+            "get pictureInPictureElement", 0,
+            JS_CFUNC_getter, 0),
+        JS_UNDEFINED,
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_FreeAtom(ctx, at);
     at = JS_NewAtom(ctx, "body");
     JS_DefinePropertyGetSet(ctx, doc, at,
                             JS_NewCFunction2(ctx,
@@ -15855,6 +17274,7 @@ void js_end_page(void)
                 g_timers[i].active = 0;
             }
         }
+        js_mse_end_page(g_ctx);
         webgl_end_page(g_ctx);
         JS_FreeContext(g_ctx);
         g_ctx = 0;
@@ -15894,7 +17314,7 @@ void js_end_page(void)
    its live-page id at the discarded page first), then
    puts the foreground page back. */
 #define JS_LIVE_SLOTS 2
-#define JS_LIVE_BLOB (384 * 1024)
+#define JS_LIVE_BLOB (448 * 1024)
 struct js_live_ent {
     void *ptr;
     int size;
@@ -15925,6 +17345,13 @@ static struct js_live_ent js_live_ents[] = {
     JS_LIVE_ENT(g_cx_state),
     JS_LIVE_ENT(g_net_reqs),
     JS_LIVE_ENT(g_ws_conns),
+    JS_LIVE_ENT(g_mse_objs),
+    JS_LIVE_ENT(g_mse_filled),
+    JS_LIVE_ENT(g_mse_obj_ids),
+    JS_LIVE_ENT(g_sb_objs),
+    JS_LIVE_ENT(g_sb_filled),
+    JS_LIVE_ENT(g_srcobj),
+    JS_LIVE_ENT(g_srcobj_filled),
     { 0, 0 }, /* WEBGL-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \

@@ -44,8 +44,11 @@ typedef unsigned long long webm_u64;
 #define WEBMDEC_U8
 #endif
 
-#define WEBM_MAXFRAMES 600
-#define WEBM_MAXAFRAMES 1500
+/* MEDIA-S3: caps raised for streamed sources
+   (600 -> 1800 frames = 120 s at 15 fps,
+   1500 -> 6000 audio packets) */
+#define WEBM_MAXFRAMES 1800
+#define WEBM_MAXAFRAMES 6000
 
 struct webm_frame {
     webm_u32 off;  /* byte offset into the source */
@@ -70,6 +73,8 @@ struct webm_info {
     int audio_rate;    /* SamplingFrequency, 0 unknown */
     int audio_priv_off;/* CodecPrivate offset (vorbis) */
     int audio_priv_len;/* CodecPrivate length, 0 none */
+    int init_len;    /* MEDIA-S3: offset of the first
+                        Cluster (init segment length) */
 };
 
 /* ---- EBML primitives ---- */
@@ -141,6 +146,33 @@ static int webm_elem(const webm_u8 *p, int avail,
     if (b < 0)
         return -1;
     if (*unknown || sz > (webm_u64)(avail - a - b))
+        *body = avail - a - b;
+    else
+        *body = (int)sz;
+    return a + b;
+}
+
+/* MEDIA-S3: like webm_elem, but *trunc reports a
+   declared size running past the available bytes -
+   the progressive-download prefix case. Walkers use
+   it to drop a half-downloaded tail block instead of
+   indexing it clamped (which decoded as garbage). */
+static int webm_elem_trunc(const webm_u8 *p, int avail,
+                           webm_u32 *id, int *body,
+                           int *unknown, int *trunc)
+{
+    webm_u64 sz;
+    int a = webm_id(p, avail, id);
+    int b;
+    *trunc = 0;
+    if (a < 0)
+        return -1;
+    b = webm_size(p + a, avail - a, &sz, unknown);
+    if (b < 0)
+        return -1;
+    if (!*unknown && sz > (webm_u64)(avail - a - b))
+        *trunc = 1;
+    if (*unknown || *trunc)
         *body = avail - a - b;
     else
         *body = (int)sz;
@@ -241,6 +273,8 @@ struct webm_ctx {
     int vtrack;      /* VP8 track number, -1 none yet */
     int atrack;      /* claimed audio track, -1 none */
     int saw_vtrack;  /* any video track seen */
+    int tracks_complete; /* MEDIA-S3: Tracks element
+                            fully present */
     webm_u64 scale;  /* TimestampScale, ns per tick */
     int dur_ticks_milli; /* Duration*1000 in ticks, -1 */
     int overflow;    /* frame table filled */
@@ -528,10 +562,14 @@ static void webm_walk_cluster(struct webm_ctx *c,
     int cluster_ms = 0;
     while (pos < end) {
         webm_u32 id;
-        int body, unk, hdr =
-            webm_elem(c->data + pos, end - pos,
-                      &id, &body, &unk);
+        int body, unk, trunc, hdr =
+            webm_elem_trunc(c->data + pos, end - pos,
+                            &id, &body, &unk, &trunc);
         if (hdr < 0)
+            return;
+        /* MEDIA-S3: a half-downloaded tail block is
+           not indexed; the next chunk completes it */
+        if (trunc)
             return;
         if (id == 0xE7) { /* Timestamp */
             webm_u64 t =
@@ -543,10 +581,10 @@ static void webm_walk_cluster(struct webm_ctx *c,
             int bp = pos + hdr, bend = bp + body;
             while (bp < bend) {
                 webm_u32 bid;
-                int bb, bu, bh = webm_elem(
+                int bb, bu, bt, bh = webm_elem_trunc(
                     c->data + bp, bend - bp,
-                    &bid, &bb, &bu);
-                if (bh < 0)
+                    &bid, &bb, &bu, &bt);
+                if (bh < 0 || bt)
                     break;
                 if (bid == 0xA1) /* Block */
                     webm_block(c, bp + bh, bb,
@@ -558,12 +596,13 @@ static void webm_walk_cluster(struct webm_ctx *c,
     }
 }
 
-static int webm_parse_av(const webm_u8 *data, int len,
-                         struct webm_frame *frames,
-                         int maxframes,
-                         struct webm_frame *aframes,
-                         int maxaframes,
-                         struct webm_info *info)
+static int webm_parse_av_ex(const webm_u8 *data, int len,
+                            struct webm_frame *frames,
+                            int maxframes,
+                            struct webm_frame *aframes,
+                            int maxaframes,
+                            struct webm_info *info,
+                            int allow_no_video)
 {
     struct webm_ctx c;
     webm_u32 id;
@@ -609,6 +648,7 @@ static int webm_parse_av(const webm_u8 *data, int len,
     c.vtrack = -1;
     c.atrack = -1;
     c.saw_vtrack = 0;
+    c.tracks_complete = 0;
     c.scale = 1000000; /* default 1ms ticks */
     c.dur_ticks_milli = -1;
     c.overflow = 0;
@@ -623,7 +663,13 @@ static int webm_parse_av(const webm_u8 *data, int len,
             return -3;
         if (id == 0x18538067) { /* Segment */
             pos += hdr;
-            end = pos + body < len ? pos + body : len;
+            /* MEDIA-S3: ignore the declared segment
+               size - MSE appends continue past the
+               init segment's declared end (real
+               muxers write unknown size; finite-size
+               inits must not hide appended clusters) */
+            end = len;
+            (void)body;
             break;
         }
         pos += hdr + body;
@@ -639,15 +685,26 @@ static int webm_parse_av(const webm_u8 *data, int len,
         for (pass = 0; pass < 2; pass++) {
             int p = pos;
             while (p < end) {
-                hdr = webm_elem(data + p, end - p,
-                                &id, &body, &unk);
+                int trunc;
+                hdr = webm_elem_trunc(data + p, end - p,
+                                      &id, &body, &unk,
+                                      &trunc);
                 if (hdr < 0)
+                    break;
+                /* MEDIA-S3 prefix: a truncated Info/
+                   Tracks element means metadata is not
+                   all here yet - stop this pass; a
+                   truncated Cluster still walks (its
+                   complete blocks index, the tail
+                   block drops in webm_walk_cluster) */
+                if (trunc && id != 0x1F43B675)
                     break;
                 if (pass == 0 && id == 0x1549A966)
                     webm_walk_info(&c, p + hdr, body);
                 else if (pass == 0 &&
                          id == 0x1654AE6B) {
                     /* Tracks */
+                    c.tracks_complete = 1;
                     int tp = p + hdr, te = tp + body;
                     while (tp < te) {
                         webm_u32 tid;
@@ -662,15 +719,23 @@ static int webm_parse_av(const webm_u8 *data, int len,
                         tp += th + tb;
                     }
                 } else if (pass == 1 &&
-                           id == 0x1F43B675) /* Cluster */
+                           id == 0x1F43B675) { /* Cluster */
+                    if (!info->init_len)
+                        info->init_len = p;
                     webm_walk_cluster(&c, p + hdr, body);
+                }
                 p += hdr + body;
             }
-            if (pass == 0 && c.vtrack < 0)
-                return -2; /* no VP8/VP9 track */
+            if (pass == 0 && c.vtrack < 0 &&
+                !(allow_no_video && c.atrack >= 0))
+                /* MEDIA-S3: Tracks not fully downloaded
+                   yet reads as truncated (-3: fetch
+                   more), not unsupported (-2) */
+                return c.tracks_complete ? -2 : -3;
         }
     }
-    if (info->nframes == 0)
+    if (info->nframes == 0 &&
+        !(allow_no_video && info->naudio > 0))
         return -3;
     /* duration: container Duration (ticks) wins; else
        last frame time + one frame interval estimate */
@@ -678,6 +743,12 @@ static int webm_parse_av(const webm_u8 *data, int len,
         long long ms = (long long)c.dur_ticks_milli *
                        (long long)c.scale / 1000000000LL;
         info->dur_ms = (int)ms;
+    }
+    if (info->dur_ms <= 0 && info->nframes == 0 &&
+        info->naudio > 0) {
+        /* MEDIA-S3 audio-only: last packet + 20 ms */
+        info->dur_ms =
+            aframes[info->naudio - 1].time_ms + 20;
     }
     if (info->dur_ms <= 0) {
         int last = frames[info->nframes - 1].time_ms;
@@ -696,6 +767,17 @@ static int webm_parse_av(const webm_u8 *data, int len,
     if (c.overflow)
         return -4;
     return 0;
+}
+
+static int webm_parse_av(const webm_u8 *data, int len,
+                         struct webm_frame *frames,
+                         int maxframes,
+                         struct webm_frame *aframes,
+                         int maxaframes,
+                         struct webm_info *info)
+{
+    return webm_parse_av_ex(data, len, frames, maxframes,
+                            aframes, maxaframes, info, 0);
 }
 
 /* VIDEO-S1 form: video index only. */

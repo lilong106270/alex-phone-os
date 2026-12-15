@@ -1275,3 +1275,25 @@ int media_decode(const unsigned char *data, int len,
         return f;
     return MEDIA_EUNKNOWN;
 }
+
+/* MEDIA-S3 prefix decode (see mediadec.h) */
+int media_decode_partial(const unsigned char *data,
+                         int len, short *out, int cap,
+                         int out_rate,
+                         struct media_info *info)
+{
+    int f = media_sniff(data, len);
+    struct media_info local;
+    if (!info)
+        info = &local;
+    if (f == MEDIA_FMT_FLAC)
+        return media_decode_flac_partial(data, len, out,
+                                         cap, out_rate,
+                                         info);
+    if (f == MEDIA_FMT_AAC)
+        return media_decode_aac_partial(data, len, out,
+                                        cap, out_rate,
+                                        info);
+    return media_decode(data, len, out, cap, out_rate,
+                        info);
+}

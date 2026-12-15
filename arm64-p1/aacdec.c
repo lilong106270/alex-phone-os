@@ -4313,6 +4313,7 @@ static int aac_decode_adts(const unsigned char *data, int len,
     return out ? rs.n : 0;
 }
 
+static int aac_partial_ok; /* MEDIA-S3 prefix mode */
 static int aac_decode_mp4(const unsigned char *data, int len,
                           short *out, int cap, int out_rate,
                           struct media_info *info)
@@ -4379,8 +4380,15 @@ static int aac_decode_mp4(const unsigned char *data, int len,
             sample_in_chunk = 0;
         }
         if (out || i == 0) {
-            if (offset < 0 || offset + ssize > len)
+            if (offset < 0 || offset + ssize > len) {
+                /* MEDIA-S3: prefix ends before this
+                   sample; partial mode stops here with
+                   the samples decoded so far (info
+                   still reports the full duration) */
+                if (aac_partial_ok && i > 0)
+                    break;
                 return MEDIA_ECORRUPT;
+            }
             rc = decode_raw_block(&g_dec, data + offset,
                                   ssize, &g_fo);
             if (rc)
@@ -4430,6 +4438,20 @@ int media_decode_aac(const unsigned char *data, int len,
         return aac_decode_adts(data, len, out, cap,
                                out_rate, info);
     return MEDIA_EUNKNOWN;
+}
+
+/* MEDIA-S3 prefix entry */
+int media_decode_aac_partial(const unsigned char *data,
+                             int len, short *out,
+                             int cap, int out_rate,
+                             struct media_info *info)
+{
+    int rc;
+    aac_partial_ok = 1;
+    rc = media_decode_aac(data, len, out, cap, out_rate,
+                          info);
+    aac_partial_ok = 0;
+    return rc;
 }
 
 /* VIDEO-S2: bare AAC packet sequence (MP4 audio

@@ -24,8 +24,12 @@
  * the earliest video sample is at 0 ms, which covers
  * the common ctts-shift mux; an edit-list start
  * offset or AAC priming trim is not applied (the
- * AAC-S1 precedent). Fragmented MP4 (moof) is
- * refused (-2: no avc1 sample table). The first
+ * AAC-S1 precedent). MEDIA-S3: fragmented MP4
+ * (moov/mvex/trex + moof/traf/tfhd/tfdt/trun) is
+ * parsed by mp4_parse_av_ex - the MSE form; only
+ * samples fully inside the available bytes are
+ * indexed, so a half-appended segment contributes
+ * nothing until its tail arrives. The first
  * vide track must be avc1 - hev1/hvc1/vp09/av01 and
  * anything else is refused (-2), never misdecoded.
  * The first soun track wins; mp4a is indexed,
@@ -71,6 +75,7 @@ struct mp4_info {
     int avcc_len;    /* avcC payload length */
     int asc_off;     /* AudioSpecificConfig offset */
     int asc_len;     /* ASC length, 0 none */
+    int fragmented;  /* MEDIA-S3: moof form */
 };
 
 static mp4_u32 mp4_rd32(const mp4_u8 *p)
@@ -134,6 +139,9 @@ struct mp4_track {
     int stsc_off, stsc_len;
     int stco_off, stco_len, stco64;
     int stss_off, stss_len;
+    /* MEDIA-S3 fragmented form */
+    int track_id;
+    mp4_u32 trex_dur, trex_size, trex_flags;
 };
 
 /* locate ASC inside an esds payload (absolute base
@@ -266,7 +274,10 @@ struct mp4_walk_state {
     int ntracks;
     int mv_timescale;
     mp4_u64 mv_duration;
-    int saw_ftyp, saw_moov;
+    int saw_ftyp, saw_moov, saw_moof;
+    struct { int id; mp4_u32 dur, size, flags; }
+        trex[4];
+    int ntrex;
 };
 static void mp4_walk(const mp4_u8 *d, int base, int len,
                      struct mp4_walk_state *st,
@@ -286,6 +297,30 @@ static void mp4_walk(const mp4_u8 *d, int base, int len,
         abspos = base + pos + hdr;
         if (mp4_type_eq(type, "ftyp") && depth == 0)
             st->saw_ftyp = 1;
+        else if (mp4_type_eq(type, "moof") &&
+                 depth == 0)
+            st->saw_moof = 1; /* MEDIA-S3: parsed in
+                                 the fragment pass */
+        else if (mp4_type_eq(type, "mvex") &&
+                 depth == 1)
+            mp4_walk(d, abspos, body, st, 0, 2);
+        else if (mp4_type_eq(type, "trex") &&
+                 body >= 24 && st->ntrex < 4) {
+            int ti = st->ntrex++;
+            st->trex[ti].id =
+                (int)mp4_rd32(d + abspos + 4);
+            st->trex[ti].dur =
+                mp4_rd32(d + abspos + 12);
+            st->trex[ti].size =
+                mp4_rd32(d + abspos + 16);
+            st->trex[ti].flags =
+                mp4_rd32(d + abspos + 20);
+        } else if (tr && mp4_type_eq(type, "tkhd") &&
+                   body >= 24) {
+            int ver = d[abspos];
+            tr->track_id = (int)mp4_rd32(
+                d + abspos + (ver == 1 ? 20 : 12));
+        }
         else if (mp4_type_eq(type, "moov") &&
                  depth == 0) {
             st->saw_moov = 1;
@@ -380,6 +415,7 @@ static void mp4_walk(const mp4_u8 *d, int base, int len,
    when the cap dropped samples. *span_ms receives
    the last presentation end (ms, normalised). */
 static int mp4_expand(const mp4_u8 *d, int len,
+                      int total_len,
                       const struct mp4_track *tr,
                       struct mp4_frame *frames, int cap,
                       int *trunc, int *span_ms)
@@ -486,8 +522,15 @@ static int mp4_expand(const mp4_u8 *d, int len,
             }
             in_chunk = 0;
         }
-        if (ssize <= 0 || offset > (mp4_u64)len ||
-            (mp4_u64)ssize > (mp4_u64)len - offset)
+        /* MEDIA-S3: samples may sit past the
+           downloaded prefix (moov-first streaming /
+           tail-fetched moov); they are indexed and
+           the caller coverage-checks before decode.
+           Past the declared total is corruption. */
+        if (ssize <= 0 ||
+            offset > (mp4_u64)total_len ||
+            (mp4_u64)ssize >
+                (mp4_u64)total_len - offset)
             return -3;
         if (tr->stss_off) {
             /* binary search the sync list (1-based) */
@@ -562,6 +605,478 @@ static int mp4_expand(const mp4_u8 *d, int len,
     return stored;
 }
 
+/* MEDIA-S3 fragmented pass: walk moof boxes in
+   d[0..len), index complete samples of the chosen
+   video/audio tracks. Returns 0, or -3 malformed.
+   vspan/aspan receive presentation ends (ms,
+   unnormalised); frames carry raw pts for the
+   caller's joint normalisation. */
+static int mp4_parse_fragments(
+    const mp4_u8 *d, int len,
+    const struct mp4_track *vt,
+    const struct mp4_track *at,
+    struct mp4_frame *frames, int maxframes,
+    struct mp4_frame *aframes, int maxaframes,
+    struct mp4_info *info, int *vspan, int *aspan)
+{
+    int pos = 0;
+    *vspan = 0;
+    *aspan = 0;
+    info->nframes = 0;
+    info->naudio = 0;
+    while (pos + 8 <= len) {
+        int body, hdr = mp4_box(d + pos, len - pos,
+                                &body);
+        const mp4_u8 *type;
+        int moof_start, tp, tend;
+        if (hdr < 0)
+            break; /* truncated tail box: stop */
+        type = d + pos + 4;
+        if (!mp4_type_eq(type, "moof")) {
+            pos += hdr + body;
+            continue;
+        }
+        moof_start = pos;
+        tp = pos + hdr;
+        tend = tp + body;
+        while (tp + 8 <= tend) {
+            int tbody, thdr = mp4_box(d + tp,
+                                      tend - tp,
+                                      &tbody);
+            const mp4_u8 *ttype;
+            int cp, cend;
+            const struct mp4_track *tr = 0;
+            int is_video = 0;
+            mp4_u32 tf_flags = 0, def_dur = 0,
+                    def_size = 0, def_sflags = 0;
+            mp4_u64 base_off = (mp4_u64)moof_start;
+            mp4_u64 decode_time = 0;
+            int have_tfdt = 0;
+            mp4_u64 next_off = 0;
+            int have_next = 0;
+            if (thdr < 0)
+                break;
+            ttype = d + tp + 4;
+            if (!mp4_type_eq(ttype, "traf")) {
+                tp += thdr + tbody;
+                continue;
+            }
+            cp = tp + thdr;
+            cend = cp + tbody;
+            /* first pass over traf children: tfhd and
+               tfdt must be known before trun samples
+               (muxers write them in that order, but
+               do not rely on it) */
+            {
+                int pass;
+                for (pass = 0; pass < 2; pass++) {
+                    int qp = cp;
+                    while (qp + 8 <= cend) {
+                        int qbody, qhdr = mp4_box(
+                            d + qp, cend - qp,
+                            &qbody);
+                        const mp4_u8 *qtype;
+                        const mp4_u8 *q;
+                        if (qhdr < 0)
+                            break;
+                        qtype = d + qp + 4;
+                        q = d + qp + qhdr;
+                        if (pass == 0 &&
+                            mp4_type_eq(qtype,
+                                        "tfhd") &&
+                            qbody >= 8) {
+                            int o = 4, tid;
+                            tf_flags =
+                                ((mp4_u32)q[1] << 16) |
+                                ((mp4_u32)q[2] << 8) |
+                                q[3];
+                            tid = (int)mp4_rd32(q + o);
+                            o += 4;
+                            if (vt &&
+                                tid == vt->track_id) {
+                                tr = vt;
+                                is_video = 1;
+                            } else if (at &&
+                                       tid ==
+                                           at->track_id)
+                                tr = at;
+                            if (tr) {
+                                def_dur = tr->trex_dur;
+                                def_size =
+                                    tr->trex_size;
+                                def_sflags =
+                                    tr->trex_flags;
+                            }
+                            if (tf_flags & 0x1) {
+                                if (o + 8 <= qbody)
+                                    base_off =
+                                        ((mp4_u64)
+                                         mp4_rd32(q + o)
+                                         << 32) |
+                                        mp4_rd32(q + o +
+                                                 4);
+                                o += 8;
+                            }
+                            if (tf_flags & 0x2)
+                                o += 4;
+                            if (tf_flags & 0x8) {
+                                if (o + 4 <= qbody)
+                                    def_dur =
+                                        mp4_rd32(q + o);
+                                o += 4;
+                            }
+                            if (tf_flags & 0x10) {
+                                if (o + 4 <= qbody)
+                                    def_size =
+                                        mp4_rd32(q + o);
+                                o += 4;
+                            }
+                            if (tf_flags & 0x20) {
+                                if (o + 4 <= qbody)
+                                    def_sflags =
+                                        mp4_rd32(q + o);
+                                o += 4;
+                            }
+                        } else if (pass == 0 &&
+                                   mp4_type_eq(qtype,
+                                               "tfdt") &&
+                                   qbody >= 8) {
+                            if (q[0] == 1 &&
+                                qbody >= 12)
+                                decode_time =
+                                    ((mp4_u64)
+                                     mp4_rd32(q + 4)
+                                     << 32) |
+                                    mp4_rd32(q + 8);
+                            else
+                                decode_time =
+                                    mp4_rd32(q + 4);
+                            have_tfdt = 1;
+                        } else if (pass == 1 &&
+                                   mp4_type_eq(qtype,
+                                               "trun") &&
+                                   tr && qbody >= 8) {
+                            mp4_u32 rflags =
+                                ((mp4_u32)q[1] << 16) |
+                                ((mp4_u32)q[2] << 8) |
+                                q[3];
+                            int ver = q[0];
+                            int count =
+                                (int)mp4_rd32(q + 4);
+                            int o = 8, i;
+                            mp4_u64 off;
+                            mp4_u32 first_flags = 0;
+                            int have_first = 0;
+                            if (count < 0 ||
+                                count > 100000)
+                                return -3;
+                            if (rflags & 0x1) {
+                                if (o + 4 > qbody)
+                                    return -3;
+                                off = base_off +
+                                      (mp4_u64)(long)
+                                      (int)mp4_rd32(
+                                          q + o);
+                                o += 4;
+                            } else if (have_next) {
+                                off = next_off;
+                            } else {
+                                off = base_off;
+                            }
+                            if (rflags & 0x4) {
+                                if (o + 4 > qbody)
+                                    return -3;
+                                first_flags =
+                                    mp4_rd32(q + o);
+                                have_first = 1;
+                                o += 4;
+                            }
+                            for (i = 0; i < count;
+                                 i++) {
+                                mp4_u32 dur = def_dur;
+                                mp4_u32 size =
+                                    def_size;
+                                mp4_u32 sflags =
+                                    def_sflags;
+                                long long cto = 0;
+                                if (rflags & 0x100) {
+                                    if (o + 4 > qbody)
+                                        return -3;
+                                    dur =
+                                        mp4_rd32(q + o);
+                                    o += 4;
+                                }
+                                if (rflags & 0x200) {
+                                    if (o + 4 > qbody)
+                                        return -3;
+                                    size =
+                                        mp4_rd32(q + o);
+                                    o += 4;
+                                }
+                                if (rflags & 0x400) {
+                                    if (o + 4 > qbody)
+                                        return -3;
+                                    sflags =
+                                        mp4_rd32(q + o);
+                                    o += 4;
+                                }
+                                if (rflags & 0x800) {
+                                    if (o + 4 > qbody)
+                                        return -3;
+                                    cto = ver == 1
+                                        ? (int)mp4_rd32(
+                                              q + o)
+                                        : (long long)
+                                          mp4_rd32(
+                                              q + o);
+                                    o += 4;
+                                }
+                                if (i == 0 && have_first)
+                                    sflags =
+                                        first_flags;
+                                if (dur == 0)
+                                    dur = tr->timescale
+                                              ? (mp4_u32)(
+                                                    tr->timescale /
+                                                    30)
+                                              : 1;
+                                if (size > 0 &&
+                                    off <= (mp4_u64)len &&
+                                    (mp4_u64)size <=
+                                        (mp4_u64)len -
+                                            off &&
+                                    tr->timescale > 0) {
+                                    long long pts =
+                                        (long long)
+                                            decode_time +
+                                        cto;
+                                    int pts_ms = (int)(
+                                        pts * 1000 /
+                                        tr->timescale);
+                                    int dur_ms = (int)(
+                                        (mp4_u64)dur *
+                                        1000 /
+                                        (mp4_u64)
+                                            tr->timescale);
+                                    if (dur_ms < 1)
+                                        dur_ms = 1;
+                                    if (is_video) {
+                                        if (info->nframes <
+                                            maxframes) {
+                                            struct mp4_frame
+                                                *F =
+                                                &frames[info->nframes++];
+                                            F->off =
+                                                (mp4_u32)
+                                                off;
+                                            F->len = size;
+                                            F->time_ms =
+                                                pts_ms;
+                                            F->key =
+                                                !(sflags &
+                                                  0x10000);
+                                        }
+                                        if (pts_ms +
+                                                dur_ms >
+                                            *vspan)
+                                            *vspan =
+                                                pts_ms +
+                                                dur_ms;
+                                    } else {
+                                        if (aframes &&
+                                            info->naudio <
+                                                maxaframes) {
+                                            struct mp4_frame
+                                                *F =
+                                                &aframes[info->naudio++];
+                                            F->off =
+                                                (mp4_u32)
+                                                off;
+                                            F->len = size;
+                                            F->time_ms =
+                                                pts_ms;
+                                            F->key = 1;
+                                        } else
+                                            info->audio_trunc = 1;
+                                        if (pts_ms +
+                                                dur_ms >
+                                            *aspan)
+                                            *aspan =
+                                                pts_ms +
+                                                dur_ms;
+                                    }
+                                }
+                                decode_time += dur;
+                                off += size;
+                            }
+                            next_off = off;
+                            have_next = 1;
+                        }
+                        qp += qhdr + qbody;
+                    }
+                }
+            }
+            (void)have_tfdt;
+            tp += thdr + tbody;
+        }
+        pos += hdr + body;
+    }
+    return 0;
+}
+
+/* MEDIA-S3 extended form. len = bytes actually
+   present in d; total_len = declared source size
+   (== len when unknown/complete). Sample-table
+   frames past len but inside total_len are indexed
+   for the caller's coverage check; fragment samples
+   index only when complete inside len.
+   allow_no_video: an AAC-only MP4 parses with
+   nframes = 0 (MSE <audio> form). */
+static int mp4_parse_av_ex(const mp4_u8 *d, int len,
+                           int total_len,
+                           struct mp4_frame *frames,
+                           int maxframes,
+                           struct mp4_frame *aframes,
+                           int maxaframes,
+                           struct mp4_info *info,
+                           int allow_no_video)
+{
+    struct mp4_walk_state st;
+    const struct mp4_track *vt = 0, *at = 0;
+    int i, rc, trunc = 0, span = 0;
+    int walk_len = total_len > len ? total_len : len;
+    for (i = 0; i < (int)sizeof(st); i++)
+        ((mp4_u8 *)&st)[i] = 0;
+    for (i = 0; i < (int)sizeof(*info); i++)
+        ((mp4_u8 *)info)[i] = 0;
+    if (len < 8)
+        return -1;
+    mp4_walk(d, 0, walk_len, &st, 0, 0);
+    if (!st.saw_ftyp || !st.saw_moov)
+        return -1;
+    /* apply trex defaults by track id */
+    for (i = 0; i < st.ntracks; i++) {
+        int j;
+        for (j = 0; j < st.ntrex; j++)
+            if (st.trex[j].id ==
+                st.tracks[i].track_id) {
+                st.tracks[i].trex_dur = st.trex[j].dur;
+                st.tracks[i].trex_size =
+                    st.trex[j].size;
+                st.tracks[i].trex_flags =
+                    st.trex[j].flags;
+            }
+    }
+    for (i = 0; i < st.ntracks; i++) {
+        if (st.tracks[i].kind == 1 && !vt)
+            vt = &st.tracks[i];
+        else if (st.tracks[i].kind == 2 && !at)
+            at = &st.tracks[i];
+    }
+    if (vt && vt->codec != 9)
+        return -2; /* hev1/vp09/... refused */
+    if (!vt || !vt->avcc_len) {
+        if (!(allow_no_video && at &&
+              at->codec == 4))
+            return -2;
+        vt = 0;
+    }
+    if (vt) {
+        info->w = vt->w;
+        info->h = vt->h;
+        info->video_codec = 9;
+        info->avcc_off = vt->avcc_off;
+        info->avcc_len = vt->avcc_len;
+    }
+    if (at) {
+        info->has_audio = 1;
+        info->audio_codec = at->codec == 4 ? 4 : 3;
+        if (at->codec == 4) {
+            info->asc_off = at->asc_off;
+            info->asc_len = at->asc_len;
+        }
+    }
+    info->fragmented = st.saw_moof;
+    if (st.saw_moof ||
+        (vt && !vt->stsz_off) ||
+        (!vt && at && !at->stsz_off)) {
+        int vspan = 0, aspan = 0, min_pts = 0,
+            have_min = 0;
+        info->fragmented = 1;
+        rc = mp4_parse_fragments(
+            d, len, vt,
+            at && at->codec == 4 ? at : 0,
+            frames, maxframes, aframes, maxaframes,
+            info, &vspan, &aspan);
+        if (rc < 0)
+            return rc;
+        if (vt && info->nframes == 0)
+            return -3; /* init only: no media yet */
+        if (!vt && info->naudio == 0)
+            return -3;
+        for (i = 0; i < info->nframes; i++)
+            if (!have_min ||
+                frames[i].time_ms < min_pts) {
+                min_pts = frames[i].time_ms;
+                have_min = 1;
+            }
+        if (!have_min && info->naudio > 0) {
+            min_pts = aframes[0].time_ms;
+            have_min = 1;
+        }
+        if (have_min && min_pts != 0) {
+            for (i = 0; i < info->nframes; i++)
+                frames[i].time_ms -= min_pts;
+            for (i = 0; i < info->naudio; i++)
+                aframes[i].time_ms -= min_pts;
+            vspan -= min_pts;
+            aspan -= min_pts;
+        }
+        info->dur_ms = vspan > aspan ? vspan : aspan;
+        if (st.mv_timescale > 0 &&
+            st.mv_duration > 0) {
+            int mv = (int)(st.mv_duration * 1000 /
+                           (mp4_u64)st.mv_timescale);
+            if (mv > info->dur_ms)
+                info->dur_ms = mv;
+        }
+        return 0;
+    }
+    if (vt) {
+        rc = mp4_expand(d, len, walk_len, vt, frames,
+                        maxframes, &trunc, &span);
+        if (rc < 0)
+            return rc;
+        info->nframes = rc;
+        info->dur_ms = span;
+    }
+    if (st.mv_timescale > 0 && st.mv_duration > 0) {
+        int mv = (int)(st.mv_duration * 1000 /
+                       (mp4_u64)st.mv_timescale);
+        if (!trunc && mv > 0)
+            info->dur_ms = mv;
+    }
+    if (at && at->codec == 4 && aframes &&
+        maxaframes > 0) {
+        int atrunc = 0, aspan = 0;
+        int arc = mp4_expand(d, len, walk_len, at,
+                             aframes, maxaframes,
+                             &atrunc, &aspan);
+        if (arc >= 0) {
+            info->naudio = arc;
+            info->audio_trunc = atrunc;
+            if (!vt && aspan > info->dur_ms)
+                info->dur_ms = aspan;
+        } else if (vt) {
+            info->audio_codec = 3;
+            info->asc_len = 0;
+        } else {
+            return arc;
+        }
+    }
+    return trunc ? -4 : 0;
+}
+
 static int mp4_parse_av(const mp4_u8 *d, int len,
                         struct mp4_frame *frames,
                         int maxframes,
@@ -569,63 +1084,9 @@ static int mp4_parse_av(const mp4_u8 *d, int len,
                         int maxaframes,
                         struct mp4_info *info)
 {
-    struct mp4_walk_state st;
-    const struct mp4_track *vt = 0, *at = 0;
-    int i, rc, trunc = 0, span = 0;
-    for (i = 0; i < (int)sizeof(st); i++)
-        ((mp4_u8 *)&st)[i] = 0;
-    for (i = 0; i < (int)sizeof(*info); i++)
-        ((mp4_u8 *)info)[i] = 0;
-    if (len < 8)
-        return -1;
-    mp4_walk(d, 0, len, &st, 0, 0);
-    if (!st.saw_ftyp || !st.saw_moov)
-        return -1;
-    for (i = 0; i < st.ntracks; i++) {
-        if (st.tracks[i].kind == 1 && !vt)
-            vt = &st.tracks[i];
-        else if (st.tracks[i].kind == 2 && !at)
-            at = &st.tracks[i];
-    }
-    if (!vt || vt->codec != 9 || !vt->avcc_len)
-        return -2;
-    info->w = vt->w;
-    info->h = vt->h;
-    info->video_codec = 9;
-    info->avcc_off = vt->avcc_off;
-    info->avcc_len = vt->avcc_len;
-    rc = mp4_expand(d, len, vt, frames, maxframes,
-                    &trunc, &span);
-    if (rc < 0)
-        return rc;
-    info->nframes = rc;
-    info->dur_ms = span;
-    if (st.mv_timescale > 0 && st.mv_duration > 0) {
-        int mv = (int)(st.mv_duration * 1000 /
-                       (mp4_u64)st.mv_timescale);
-        if (!trunc && mv > 0)
-            info->dur_ms = mv;
-    }
-    if (at) {
-        info->has_audio = 1;
-        info->audio_codec = at->codec == 4 ? 4 : 3;
-        if (at->codec == 4 && aframes &&
-            maxaframes > 0) {
-            int atrunc = 0, aspan = 0;
-            int arc = mp4_expand(d, len, at, aframes,
-                                 maxaframes, &atrunc,
-                                 &aspan);
-            if (arc >= 0) {
-                info->naudio = arc;
-                info->audio_trunc = atrunc;
-                info->asc_off = at->asc_off;
-                info->asc_len = at->asc_len;
-            } else {
-                info->audio_codec = 3;
-            }
-        }
-    }
-    return trunc ? -4 : 0;
+    return mp4_parse_av_ex(d, len, len, frames,
+                           maxframes, aframes,
+                           maxaframes, info, 0);
 }
 
 #endif /* MP4DEC_H */

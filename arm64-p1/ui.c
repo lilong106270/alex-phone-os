@@ -697,10 +697,12 @@ static int ramfb_setup(void)
    is on and a text-editing context is current, so every
    other frame of every other page is byte-identical */
 static void ime_bar_paint(void);
+static void web_pip_paint(void); /* MEDIA-S3 */
 
 static void present(void)
 {
     ime_bar_paint();
+    web_pip_paint();
     if (g_backend == 1)
         gpu_present();
     else
@@ -11070,6 +11072,7 @@ static int snd_tx_played(void); /* MUSIC-S1: bytes completed
 static void snd_poll(void);
 static int snd_tx_begin(const u8 *src, int total,
                         int mode); /* MEDIA-S1 */
+static int snd_tx_extend(int total); /* MEDIA-S3 */
 static void rec_finish(void); /* shared stop path (button and
                                  staging-full auto-stop) */
 
@@ -21887,7 +21890,17 @@ static void web_canvas_reset_page(void)
    main-loop poll, outside any JS burst, so a play()
    call from script cannot re-enter the engine. */
 #define WEB_MAXMEDIA 4
-#define WEB_MEDIA_SAMPLES (8000 * 60)
+/* MEDIA-S3: retained PCM cap 60 s -> 120 s and the
+   source cap NET_HTTP_CAP (256 KiB, whole-fetch)
+   -> WEB_SRC_CAP 2 MiB per element, filled by
+   Range chunks (progressive download) or MSE
+   appendBuffer. Caps stated: 4 media elements,
+   2 video slots, 2 MiB source + 120 s PCM each,
+   1800 video frames / 6000 audio packets. */
+#define WEB_MEDIA_SAMPLES (8000 * 120)
+#define WEB_SRC_CAP (2 * 1024 * 1024)
+#define WEB_STREAM_FIRST (192 * 1024)
+#define WEB_STREAM_CHUNK (64 * 1024)
 #define WEB_MEDIA_H 96
 #define WEB_MEDIA_EV_LOADEDMETADATA 0
 #define WEB_MEDIA_EV_PLAY 1
@@ -21896,6 +21909,13 @@ static void web_canvas_reset_page(void)
 #define WEB_MEDIA_EV_TIMEUPDATE 4
 #define WEB_MEDIA_EV_ERROR 5
 #define WEB_MEDIA_EV_RATECHANGE 6
+#define WEB_MEDIA_EV_WAITING 7
+#define WEB_MEDIA_EV_CANPLAY 8
+#define WEB_MEDIA_EV_PROGRESS 9
+#define WEB_MEDIA_EV_LOADEDDATA 10
+#define WEB_MEDIA_EV_FSCHANGE 11
+#define WEB_MEDIA_EV_ENTERPIP 12
+#define WEB_MEDIA_EV_LEAVEPIP 13
 #define WEB_MEDIA_PLAY_SAMPLES (WEB_MEDIA_SAMPLES * 4)
 struct web_media {
     int owner;     /* TAB-S2: live-page id of the owning
@@ -21971,6 +21991,41 @@ struct web_media {
                         into web_media_pcm[idx]
                         (samples valid), TX plays it
                         in step with the wall clock */
+    /* MEDIA-S3 streaming / MSE state */
+    int preload;     /* 0 auto, 1 metadata, 2 none */
+    int want_play;   /* play() before metadata */
+    int dl_total;    /* source bytes, -1 unknown */
+    int dl_done;     /* whole source present */
+    int dl_active;   /* progressive download armed */
+    int dl_capped;   /* stopped at WEB_SRC_CAP */
+    int dl_ranges[8][2]; /* downloaded byte ranges */
+    int dl_nranges;
+    int meta_done;   /* loadedmetadata queued */
+    int data_done;   /* loadeddata queued */
+    int dur_exact;   /* dur_ms is container-exact */
+    int buf_ranges[8][2]; /* buffered ms ranges */
+    int buf_nranges;
+    int stall;       /* playing but starved */
+    int tail_tried;  /* moov-at-end tail fetch done */
+    int audio_codec; /* 1 vorbis 2 opus 4 aac 3 other */
+    int audio_priv_off, audio_priv_len;
+    int audio_channels, audio_preskip, audio_gain_q8;
+    int naudio;      /* audio packets indexed */
+    int rendered;    /* TX render end, media samples */
+    int mse_id;      /* MediaSource id, 0 = none */
+    int mse_appended;/* bytes appended into src */
+    int mse_dur_ms;  /* JS-set duration, -1 = auto */
+    int mse_tsoff;   /* current timestampOffset, ms */
+    int mse_has_buffer;
+    int mse_mime_kind; /* 1 v/mp4 2 v/webm 3 a/mp4
+                          4 a/webm */
+    int seg_off[16]; /* MSE append boundaries */
+    int seg_tsoff[16]; /* timestampOffset per segment */
+    int nseg;
+    int disable_pip;
+    u64 load_t0;     /* first fetch start (latency) */
+    int meta_ms;     /* load start -> metadata, ms */
+    int init_len;    /* WebM init segment length */
 };
 static struct web_media web_medias[WEB_MAXMEDIA];
 static int g_web_nmedia;
@@ -21988,7 +22043,11 @@ static struct web_media_ev web_media_evs[64];
 static int g_web_media_ev_head, g_web_media_ev_n;
 /* VIDEO-S1 video slots (see struct web_media) */
 #define WEB_MAXVIDEO 2
-static u8 web_video_src[WEB_MAXVIDEO][NET_HTTP_CAP];
+/* MEDIA-S3: per-element source retention (was
+   per-video-slot NET_HTTP_CAP); audio elements
+   stream into theirs too, MSE appends land here */
+static u8 web_media_src[WEB_MAXMEDIA][WEB_SRC_CAP];
+static short web_media_seg_pcm[WEB_MEDIA_SAMPLES];
 static struct webm_frame
     web_video_frames[WEB_MAXVIDEO][WEBM_MAXFRAMES];
 static struct webm_frame /* OPUS-S1 audio index */
@@ -40479,6 +40538,405 @@ static void web_media_marker(const char *what, int idx)
     u_dec((u64)M->dur_ms);
     u_putc('\n');
 }
+/* ---------- MEDIA-S3: progressive download core ----------
+   The source lives in web_media_src[idx] (2 MiB cap)
+   at file offsets; dl_ranges records which byte
+   ranges are present (prefix growth plus seek /
+   tail jumps). Decoders re-run over the contiguous
+   prefix as chunks land - buffered ranges, not the
+   decoder state, are the incremental surface (the
+   stated subset: no per-format incremental decoder
+   state, prefix re-decode bounded to pos+20 s of
+   PCM). MSE appends fill the same buffer from 0. */
+static int web_media_start(int idx, int from);
+static int web_video_start(int idx, int from_ms);
+static void web_media_decode_prefix(int idx);
+static void web_video_demux_prefix(int idx);
+static void web_media_extend_tx(int idx);
+static void web_video_seek_jump(int idx, int ms);
+static void web_audio_seek_jump(int idx, int ms);
+static int g_fs_media = -1;  /* fullscreen element */
+static int g_pip_media = -1; /* PiP element */
+static u8 web_media_scratch[320 * 1024];
+/* MEDIA-S3 MediaSource table (host side). One
+   SourceBuffer per MediaSource, merging A/V - the
+   stated subset; a second addSourceBuffer is
+   refused in jsrun/host, never silently merged. */
+struct web_mse {
+    int id;
+    u32 owner;
+    int idx;       /* web_medias index, -1 detached */
+    int ready;     /* 0 closed 1 open 2 ended */
+    int has_buffer;
+    int mime_kind;
+    int dur_ms;    /* -1 auto */
+    int tsoff_ms;
+};
+static struct web_mse web_mses[4];
+static int g_web_mse_seq;
+static void draw_current(void);
+int dom_mse_attach(int node, int id);
+int dom_fs_request(int node);
+int dom_fs_exit(void);
+int dom_pip_request(int node);
+int dom_pip_exit(void);
+
+static int web_dl_prefix(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    int i;
+    for (i = 0; i < M->dl_nranges; i++)
+        if (M->dl_ranges[i][0] == 0)
+            return M->dl_ranges[i][1];
+    return 0;
+}
+static int web_dl_cover(int idx, int off, int len)
+{
+    struct web_media *M = &web_medias[idx];
+    int i;
+    if (M->mse_id)
+        return off >= 0 && off + len <= M->mse_appended;
+    for (i = 0; i < M->dl_nranges; i++)
+        if (off >= M->dl_ranges[i][0] &&
+            off + len <= M->dl_ranges[i][1])
+            return 1;
+    return 0;
+}
+static void web_dl_add_range(int idx, int start, int end)
+{
+    struct web_media *M = &web_medias[idx];
+    int i, j;
+    if (end <= start)
+        return;
+    for (i = 0; i < M->dl_nranges; i++) {
+        if (start <= M->dl_ranges[i][1] &&
+            end >= M->dl_ranges[i][0]) {
+            if (start < M->dl_ranges[i][0])
+                M->dl_ranges[i][0] = start;
+            if (end > M->dl_ranges[i][1])
+                M->dl_ranges[i][1] = end;
+            /* merge neighbours now touching */
+            for (j = 0; j < M->dl_nranges; j++) {
+                if (j == i)
+                    continue;
+                if (M->dl_ranges[j][0] <=
+                        M->dl_ranges[i][1] &&
+                    M->dl_ranges[j][1] >=
+                        M->dl_ranges[i][0]) {
+                    if (M->dl_ranges[j][0] <
+                        M->dl_ranges[i][0])
+                        M->dl_ranges[i][0] =
+                            M->dl_ranges[j][0];
+                    if (M->dl_ranges[j][1] >
+                        M->dl_ranges[i][1])
+                        M->dl_ranges[i][1] =
+                            M->dl_ranges[j][1];
+                    M->dl_nranges--;
+                    M->dl_ranges[j][0] =
+                        M->dl_ranges[M->dl_nranges][0];
+                    M->dl_ranges[j][1] =
+                        M->dl_ranges[M->dl_nranges][1];
+                    j = -1;
+                }
+            }
+            return;
+        }
+    }
+    if (M->dl_nranges < 8) {
+        M->dl_ranges[M->dl_nranges][0] = start;
+        M->dl_ranges[M->dl_nranges][1] = end;
+        M->dl_nranges++;
+    }
+}
+static int web_dl_bytes(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    int i, n = 0;
+    for (i = 0; i < M->dl_nranges; i++)
+        n += M->dl_ranges[i][1] - M->dl_ranges[i][0];
+    return n;
+}
+/* buffered ms ranges (audio PCM / MSE); video
+   ranges recompute from covered frames */
+static void web_buf_add(int idx, int start_ms, int end_ms)
+{
+    struct web_media *M = &web_medias[idx];
+    int i, j;
+    if (end_ms <= start_ms)
+        return;
+    if (start_ms < 0)
+        start_ms = 0;
+    for (i = 0; i < M->buf_nranges; i++) {
+        if (start_ms <= M->buf_ranges[i][1] + 250 &&
+            end_ms >= M->buf_ranges[i][0] - 250) {
+            if (start_ms < M->buf_ranges[i][0])
+                M->buf_ranges[i][0] = start_ms;
+            if (end_ms > M->buf_ranges[i][1])
+                M->buf_ranges[i][1] = end_ms;
+            for (j = 0; j < M->buf_nranges; j++) {
+                if (j == i)
+                    continue;
+                if (M->buf_ranges[j][0] <=
+                        M->buf_ranges[i][1] + 250 &&
+                    M->buf_ranges[j][1] >=
+                        M->buf_ranges[i][0] - 250) {
+                    if (M->buf_ranges[j][0] <
+                        M->buf_ranges[i][0])
+                        M->buf_ranges[i][0] =
+                            M->buf_ranges[j][0];
+                    if (M->buf_ranges[j][1] >
+                        M->buf_ranges[i][1])
+                        M->buf_ranges[i][1] =
+                            M->buf_ranges[j][1];
+                    M->buf_nranges--;
+                    M->buf_ranges[j][0] =
+                        M->buf_ranges[M->buf_nranges][0];
+                    M->buf_ranges[j][1] =
+                        M->buf_ranges[M->buf_nranges][1];
+                    j = -1;
+                }
+            }
+            return;
+        }
+    }
+    if (M->buf_nranges < 8) {
+        M->buf_ranges[M->buf_nranges][0] = start_ms;
+        M->buf_ranges[M->buf_nranges][1] = end_ms;
+        M->buf_nranges++;
+    }
+}
+static void web_buf_sort(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    int i, j;
+    for (i = 1; i < M->buf_nranges; i++)
+        for (j = i; j > 0 &&
+                    M->buf_ranges[j][0] <
+                        M->buf_ranges[j - 1][0];
+             j--) {
+            int a = M->buf_ranges[j][0];
+            int b = M->buf_ranges[j][1];
+            M->buf_ranges[j][0] = M->buf_ranges[j - 1][0];
+            M->buf_ranges[j][1] = M->buf_ranges[j - 1][1];
+            M->buf_ranges[j - 1][0] = a;
+            M->buf_ranges[j - 1][1] = b;
+        }
+}
+/* end of the buffered range containing pos_ms, or
+   -1 when pos is in a gap */
+static int web_buf_end_at(int idx, int pos_ms)
+{
+    struct web_media *M = &web_medias[idx];
+    int i;
+    for (i = 0; i < M->buf_nranges; i++)
+        if (pos_ms >= M->buf_ranges[i][0] - 250 &&
+            pos_ms <= M->buf_ranges[i][1])
+            return M->buf_ranges[i][1];
+    return -1;
+}
+static int web_buf_last_end(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    int i, e = -1;
+    for (i = 0; i < M->buf_nranges; i++)
+        if (M->buf_ranges[i][1] > e)
+            e = M->buf_ranges[i][1];
+    return e;
+}
+static void web_media_stream_marker(const char *what,
+                                    int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    u_puts("UI MEDIA stream ");
+    u_puts(what);
+    u_puts(" i=");
+    u_dec((u64)idx);
+    u_puts(" bytes=");
+    u_dec((u64)web_dl_bytes(idx));
+    u_puts(" total=");
+    if (M->dl_total < 0)
+        u_puts("-1");
+    else
+        u_dec((u64)M->dl_total);
+    u_puts(" buf_end_ms=");
+    {
+        int e = web_buf_last_end(idx);
+        if (e < 0)
+            u_puts("-1");
+        else
+            u_dec((u64)e);
+    }
+    u_puts(" dur_ms=");
+    u_dec((u64)M->dur_ms);
+    u_puts(" pos_ms=");
+    u_dec((u64)web_media_pos_ms(idx));
+    u_puts(" meta_ms=");
+    u_dec((u64)M->meta_ms);
+    u_putc('\n');
+}
+/* one Range chunk fetch into the source buffer.
+   Returns bytes landed, 0 = no progress, -1 fail.
+   Redirects rewrite M->url (the final URL). */
+static int web_stream_fetch_range(int idx, int from,
+                                  int to)
+{
+    static char cur[WEB_URL_MAX], nxt[WEB_URL_MAX],
+        loc[WEB_URL_MAX];
+    struct web_media *M = &web_medias[idx];
+    int st = -1, hops = 0, body;
+    if (from < 0)
+        from = 0;
+    if (to > WEB_SRC_CAP)
+        to = WEB_SRC_CAP;
+    if (M->dl_total > 0 && to > M->dl_total)
+        to = M->dl_total;
+    if (to <= from)
+        return 0;
+    web_scopy(cur, M->url, WEB_URL_MAX);
+    for (;;) {
+        g_req_range_from = from;
+        g_req_range_to = to - 1;
+        st = web_fetch_once(cur, loc, (int)sizeof(loc));
+        g_req_range_from = -1;
+        g_req_range_to = -1;
+        if (st >= 300 && st < 400 && loc[0] &&
+            hops < 3 &&
+            web_resolve(cur, loc, nxt) == 0) {
+            web_scopy(cur, nxt, WEB_URL_MAX);
+            hops++;
+            continue;
+        }
+        break;
+    }
+    M->status = st;
+    if (hops > 0)
+        web_scopy(M->url, cur, WEB_URL_MAX);
+    if (st == 206) {
+        if (g_resp_cr_start >= 0 &&
+            g_resp_cr_start != from)
+            return -1;
+        if (g_resp_cr_total > 0)
+            M->dl_total = g_resp_cr_total;
+        body = g_http_len;
+        if (body > to - from)
+            body = to - from;
+        if (body <= 0)
+            return 0;
+        {
+            int i;
+            for (i = 0; i < body; i++)
+                web_media_src[idx][from + i] =
+                    (u8)g_http_body[i];
+        }
+        web_dl_add_range(idx, from, from + body);
+        if (M->dl_total > 0 &&
+            web_dl_prefix(idx) >= M->dl_total)
+            M->dl_done = 1;
+        if (M->dl_total > WEB_SRC_CAP &&
+            web_dl_prefix(idx) >= WEB_SRC_CAP)
+            M->dl_capped = 1;
+        return body;
+    }
+    if (st == 200) {
+        /* server ignored Range: usable only as a
+           whole body from offset 0 inside the fetch
+           cap; a truncated body is a loud failure,
+           never a silent partial */
+        int complete = g_resp_chunked_ok ||
+            (g_resp_clen >= 0 &&
+             g_http_len >= g_resp_clen) ||
+            (g_resp_clen < 0 && !g_resp_chunked &&
+             g_resp_raw_total < NET_HTTP_CAP);
+        if (from == 0 && complete &&
+            g_http_len <= WEB_SRC_CAP) {
+            int i;
+            for (i = 0; i < g_http_len; i++)
+                web_media_src[idx][i] =
+                    (u8)g_http_body[i];
+            M->dl_total = g_http_len;
+            M->dl_done = 1;
+            web_dl_add_range(idx, 0, g_http_len);
+            return g_http_len;
+        }
+        u_puts("UI MEDIA stream norange i=");
+        u_dec((u64)idx);
+        u_puts(" from=");
+        u_dec((u64)from);
+        u_puts(" clen=");
+        if (g_resp_clen < 0)
+            u_puts("-1");
+        else
+            u_dec((u64)g_resp_clen);
+        u_putc('\n');
+        return -1;
+    }
+    if (st == 416 && M->dl_total > 0 &&
+        from >= M->dl_total) {
+        M->dl_done = 1;
+        return 0;
+    }
+    return -1;
+}
+static void web_media_fail(int idx, int err)
+{
+    struct web_media *M = &web_medias[idx];
+    if (M->state == 3)
+        return;
+    M->state = 3;
+    M->err = err;
+    M->dl_active = 0;
+    M->playing = 0;
+    M->want_play = 0;
+    u_puts("UI MEDIA load i=");
+    u_dec((u64)idx);
+    u_puts(" url=");
+    u_puts(M->url);
+    u_puts(" status=");
+    if (M->status < 0)
+        u_puts("-1");
+    else
+        u_dec((u64)M->status);
+    u_puts(" bytes=");
+    u_dec((u64)web_dl_bytes(idx));
+    u_puts(" result=fail rc=");
+    if (err < 0) {
+        u_putc('-');
+        u_dec((u64)(-err));
+    } else
+        u_dec((u64)err);
+    u_putc('\n');
+    web_media_queue(idx, WEB_MEDIA_EV_ERROR);
+    g_web_media_dirty = 1;
+}
+static void web_media_meta_ready(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    if (!M->meta_done) {
+        u64 f = g_freq ? g_freq : 62500000;
+        M->meta_done = 1;
+        M->state = 2;
+        M->meta_ms = M->load_t0
+            ? (int)((rd_cntpct() - M->load_t0) * 1000 / f)
+            : 0;
+        web_media_queue(idx,
+                        WEB_MEDIA_EV_LOADEDMETADATA);
+        if (!M->data_done) {
+            M->data_done = 1;
+            web_media_queue(idx,
+                            WEB_MEDIA_EV_LOADEDDATA);
+        }
+        web_media_queue(idx, WEB_MEDIA_EV_CANPLAY);
+    }
+    if ((M->autoplay || M->want_play) && !M->playing &&
+        !M->ended) {
+        M->want_play = 0;
+        if (M->kind == 1)
+            web_video_start(idx, M->vpos_ms);
+        else
+            web_media_start(idx, M->pos);
+    }
+}
+
 /* freeze + stop this element's TX stream, if it owns it */
 static void web_media_stop_tx(int idx)
 {
@@ -40504,6 +40962,96 @@ static void web_media_stop_tx(int idx)
     M->playing = 0;
     M->saw_tx = 0;
 }
+static int web_media_claim_vslot(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    int v, j;
+    if (M->vslot >= 0)
+        return 0;
+    for (v = 0; v < WEB_MAXVIDEO; v++) {
+        int used = 0;
+        for (j = 0; j < WEB_MAXMEDIA; j++)
+            if (j != idx && web_medias[j].owner &&
+                web_medias[j].vslot == v)
+                used = 1;
+        if (!used) {
+            M->vslot = v;
+            return 0;
+        }
+    }
+    return -1;
+}
+/* MEDIA-S3: reset every streaming/MSE field for a
+   new source. The source buffer is zeroed: a
+   moov-at-end gap must read as zeros, never as the
+   previous source's bytes. */
+static void web_media_clear_stream(int idx, int keep_mse)
+{
+    struct web_media *M = &web_medias[idx];
+    int i;
+    if (M->playing)
+        web_media_stop_tx(idx);
+    if (g_fs_media == idx)
+        g_fs_media = -1;
+    if (g_pip_media == idx)
+        g_pip_media = -1;
+    if (M->mse_id && !keep_mse) {
+        for (i = 0; i < 4; i++)
+            if (web_mses[i].id == M->mse_id &&
+                web_mses[i].idx == idx) {
+                web_mses[i].idx = -1;
+                web_mses[i].ready = 0;
+                web_mses[i].has_buffer = 0;
+            }
+        M->mse_id = 0;
+        M->mse_appended = 0;
+        M->nseg = 0;
+        M->mse_dur_ms = -1;
+        M->mse_tsoff = 0;
+        M->mse_has_buffer = 0;
+        M->mse_mime_kind = 0;
+    }
+    M->state = 0;
+    M->fmt = M->rate = M->channels = 0;
+    M->dur_ms = M->samples = M->pos = M->tx_base = 0;
+    M->playing = M->ended = 0;
+    M->want_play = 0;
+    M->err = M->status = M->bytes = 0;
+    M->last_tu_ms = 0;
+    M->saw_tx = 0;
+    M->vw = M->vh = M->vframes = 0;
+    M->vnext = 0;
+    M->vshown = -1;
+    M->vvalid = 0;
+    M->vpos_ms = 0;
+    M->vstart = 0;
+    M->vdec_frames = M->vdec_ms = M->vdrop = 0;
+    M->vaudio = 0;
+    M->vcodec = 0;
+    M->vshown_ms = -1;
+    M->vpend_ms = -1;
+    M->vfinished = 0;
+    M->vavcc_off = M->vavcc_len = 0;
+    M->vlen_size = 4;
+    M->dl_total = -1;
+    M->dl_done = M->dl_active = M->dl_capped = 0;
+    M->dl_nranges = 0;
+    M->meta_done = M->data_done = M->dur_exact = 0;
+    M->buf_nranges = 0;
+    M->stall = 0;
+    M->tail_tried = 0;
+    M->audio_codec = 0;
+    M->audio_priv_off = M->audio_priv_len = 0;
+    M->audio_channels = M->audio_preskip = 0;
+    M->audio_gain_q8 = 0;
+    M->naudio = 0;
+    M->rendered = 0;
+    M->load_t0 = 0;
+    M->meta_ms = 0;
+    M->init_len = 0;
+    for (i = 0; i < WEB_SRC_CAP; i++)
+        web_media_src[idx][i] = 0;
+}
 static void web_media_reset_page(void)
 {
     /* TAB-S2: free only the live (dying) page's
@@ -40515,13 +41063,12 @@ static void web_media_reset_page(void)
     for (i = 0; i < WEB_MAXMEDIA; i++)
         if (web_medias[i].owner == g_live_id &&
             g_live_id != 0) {
-            if (web_medias[i].playing)
-                web_media_stop_tx(i);
+            web_media_clear_stream(i, 0);
             web_medias[i].owner = 0;
-            web_medias[i].playing = 0;
-            web_medias[i].state = 0;
             web_medias[i].vslot = -1; /* VIDEO-S1 */
-            web_medias[i].vvalid = 0;
+            web_medias[i].url[0] = 0;
+            web_medias[i].poster_url[0] = 0;
+            web_medias[i].pw = web_medias[i].ph = 0;
         }
     g_web_nmedia = 0;
     for (i = 0; i < WEB_MAXMEDIA; i++)
@@ -40616,7 +41163,7 @@ static int web_video_decode_to_h264(int idx,
                 k = i;
         h264dec_init(dec);
         ls = h264dec_extradata(
-            dec, web_video_src[M->vslot] + M->vavcc_off,
+            dec, web_media_src[idx] + M->vavcc_off,
             M->vavcc_len);
         if (ls < 0)
             return ls;
@@ -40637,12 +41184,15 @@ static int web_video_decode_to_h264(int idx,
     }
     while (M->vpend_ms < 0) {
         int pts = 0, w = 0, h = 0, got;
-        if (M->vnext < M->vframes) {
+        if (M->vnext < M->vframes &&
+            web_dl_cover(idx,
+                         (int)fr[M->vnext].off,
+                         (int)fr[M->vnext].len)) {
             struct webm_frame *F = &fr[M->vnext];
             u64 t0 = rd_cntpct();
             u64 fq = g_freq ? g_freq : 62500000;
             int rc = h264dec_decode(
-                dec, web_video_src[M->vslot] + F->off,
+                dec, web_media_src[idx] + F->off,
                 (int)F->len, M->vlen_size, F->time_ms);
             M->vdec_ms +=
                 (int)((rd_cntpct() - t0) * 1000 / fq);
@@ -40663,6 +41213,9 @@ static int web_video_decode_to_h264(int idx,
                                  &h, 0);
             if (!got)
                 continue; /* reorder: feed more */
+        } else if (M->vnext < M->vframes) {
+            break; /* MEDIA-S3: next sample not
+                      downloaded yet - not EOF */
         } else {
             if (!M->vfinished) {
                 M->vfinished = 1;
@@ -40725,7 +41278,9 @@ static int web_video_decode_to(int idx, int target_ms)
         M->vshown = -1;
     }
     while (M->vnext < M->vframes &&
-           fr[M->vnext].time_ms <= target_ms) {
+           fr[M->vnext].time_ms <= target_ms &&
+           web_dl_cover(idx, (int)fr[M->vnext].off,
+                        (int)fr[M->vnext].len)) {
         struct webm_frame *F = &fr[M->vnext];
         int w = 0, h = 0, key = 0, rc;
         u64 t0 = rd_cntpct();
@@ -40733,13 +41288,13 @@ static int web_video_decode_to(int idx, int target_ms)
         if (M->vcodec == 10)
             rc = vp9dec_decode(
                 &web_video_vp9[M->vslot],
-                web_video_src[M->vslot] + F->off,
+                web_media_src[idx] + F->off,
                 F->len, web_video_frame[M->vslot],
                 VP8DEC_MAXW, &w, &h, &key);
         else
             rc = vp8dec_decode(
                 &web_video_dec[M->vslot],
-                web_video_src[M->vslot] + F->off,
+                web_media_src[idx] + F->off,
                 F->len, web_video_frame[M->vslot],
                 VP8DEC_MAXW, &w, &h, &key);
         M->vdec_ms +=
@@ -40823,8 +41378,29 @@ static int web_video_start(int idx, int from_ms)
             web_media_queue(i, WEB_MEDIA_EV_PAUSE);
             web_media_marker("pause", i);
         }
-    if (from_ms < 0 || from_ms >= M->dur_ms)
+    if (from_ms < 0 ||
+        (M->dur_ms > 0 && from_ms >= M->dur_ms &&
+         M->dl_done))
         from_ms = 0;
+    /* MEDIA-S3: play into an unbuffered position
+       stalls (waiting) until download/append
+       covers it - paused reads false, spec form */
+    if (web_buf_end_at(idx, from_ms) < 0 &&
+        !M->dl_done) {
+        M->vpos_ms = from_ms;
+        M->vstart = rd_cntpct();
+        M->playing = 1;
+        M->stall = 1;
+        M->ended = 0;
+        M->last_tu_ms = from_ms;
+        g_web_media_dirty = 1;
+        web_media_queue(idx, WEB_MEDIA_EV_PLAY);
+        web_media_queue(idx, WEB_MEDIA_EV_WAITING);
+        web_media_marker("play", idx);
+        web_media_stream_marker("waiting", idx);
+        return 0;
+    }
+    M->stall = 0;
     if (web_video_decode_to(idx, from_ms) < 0) {
         M->state = 3;
         web_media_queue(idx, WEB_MEDIA_EV_ERROR);
@@ -40846,12 +41422,47 @@ static void web_video_seek_ms(int idx, int ms)
 {
     struct web_media *M = &web_medias[idx];
     int was = M->playing;
-    if (M->state != 2)
+    if (M->state != 2) {
+        if (M->state == 1 && ms > 0)
+            M->vpos_ms = ms;
         return;
+    }
     if (ms < 0)
         ms = 0;
-    if (ms > M->dur_ms)
+    if (M->dur_ms > 0 && ms > M->dur_ms)
         ms = M->dur_ms;
+    /* MEDIA-S3: seek into an undownloaded region
+       triggers a Range jump (MP4 exact keyframe
+       range / WebM cluster scan); MSE seeks stall
+       until appendBuffer covers the target */
+    if (web_buf_end_at(idx, ms) < 0 && !M->mse_id &&
+        !M->dl_done)
+        web_video_seek_jump(idx, ms);
+    if (web_buf_end_at(idx, ms) < 0 &&
+        !(M->dl_done && ms >= M->dur_ms)) {
+        M->vpos_ms = ms;
+        M->vstart = rd_cntpct();
+        M->ended = 0;
+        M->stall = was ? 1 : 0;
+        M->playing = was;
+        if (g_web_media_owner == idx) {
+            if (g_snd_tx_mode == 6)
+                snd_play_stop();
+            g_web_media_owner = -1;
+            M->saw_tx = 0;
+        }
+        M->last_tu_ms = ms;
+        g_web_media_dirty = 1;
+        web_media_marker("seek", idx);
+        web_media_stream_marker("waiting", idx);
+        if (was)
+            web_media_queue(idx,
+                            WEB_MEDIA_EV_WAITING);
+        web_media_queue(idx,
+                        WEB_MEDIA_EV_TIMEUPDATE);
+        return;
+    }
+    M->stall = 0;
     if (web_video_decode_to(idx, ms) < 0) {
         M->playing = 0;
         M->state = 3;
@@ -40861,7 +41472,9 @@ static void web_video_seek_ms(int idx, int ms)
     }
     M->vpos_ms = ms;
     M->vstart = rd_cntpct();
-    M->ended = ms >= M->dur_ms && M->dur_ms > 0;
+    M->ended = ms >= M->dur_ms && M->dur_ms > 0 &&
+               (M->dl_done ||
+                web_buf_last_end(idx) >= M->dur_ms - 100);
     if (M->ended) {
         M->playing = 0;
         if (g_web_media_owner == idx) {
@@ -41089,71 +41702,155 @@ static void web_video_fetch_poster(int idx)
         u_puts(" result=ok\n");
     }
 }
-/* fetch + demux one pending <video> (whole source,
-   then decode on demand - the stated scope) */
-static void web_video_fetch_one(int idx)
+/* MEDIA-S3: decode the covered audio-packet run
+   around the playhead into PCM (video audio track
+   and MSE <audio>). Packet decoders place by
+   time_ms; the run is time-shifted into scratch
+   then copied at its absolute PCM offset, so a
+   seek segment's audio lands at the right place
+   even with a download gap before it. Bounded to
+   pos+8 s per pass. */
+static struct webm_frame web_media_pkt_tmp[WEBM_MAXAFRAMES];
+static void web_video_audio_decode(int idx)
 {
-    static char cur[WEB_URL_MAX], nxt[WEB_URL_MAX],
-        loc[WEB_URL_MAX];
+    struct web_media *M = &web_medias[idx];
+    struct webm_frame *af;
+    struct media_info ainfo;
+    int pos_ms, i, start = -1, count = 0, run_t0 = 0;
+    int n = 0;
+    if (M->vslot < 0 || M->naudio <= 0 ||
+        M->audio_codec == 3 || M->audio_codec == 0)
+        return;
+    af = web_video_aframes[M->vslot];
+    pos_ms = web_media_pos_ms(idx);
+    for (i = 0; i < M->naudio; i++) {
+        if (af[i].time_ms > pos_ms + 8000)
+            break;
+        if (!web_dl_cover(idx, (int)af[i].off,
+                          (int)af[i].len))
+            continue;
+        if (start < 0) {
+            if (af[i].time_ms < pos_ms - 1000)
+                continue;
+            start = i;
+            run_t0 = af[i].time_ms;
+        }
+        if (af[i].time_ms - run_t0 > 10000)
+            break;
+        web_media_pkt_tmp[count] = af[i];
+        web_media_pkt_tmp[count].time_ms -= run_t0;
+        count++;
+    }
+    if (start < 0 || count == 0)
+        return;
+    if (M->audio_codec == 1 && M->audio_priv_len > 0)
+        n = media_decode_vorbis_packets(
+            web_media_src[idx],
+            (const struct media_pkt *)web_media_pkt_tmp,
+            count,
+            web_media_src[idx] + M->audio_priv_off,
+            M->audio_priv_len, web_media_seg_pcm,
+            8000 * 26, 8000, &ainfo);
+    else if (M->audio_codec == 4 &&
+             M->audio_priv_len > 0)
+        n = media_decode_aac_packets(
+            web_media_src[idx],
+            (const struct media_pkt *)web_media_pkt_tmp,
+            count,
+            web_media_src[idx] + M->audio_priv_off,
+            M->audio_priv_len, web_media_seg_pcm,
+            8000 * 26, 8000, &ainfo);
+    else if (M->audio_codec == 2)
+        n = media_decode_opus_packets(
+            web_media_src[idx],
+            (const struct media_pkt *)web_media_pkt_tmp,
+            count,
+            M->audio_channels > 0 ? M->audio_channels : 1,
+            M->audio_preskip, M->audio_gain_q8,
+            web_media_seg_pcm, 8000 * 26, 8000, &ainfo);
+    if (n <= 0)
+        return;
+    {
+        int dst = run_t0 * 8, j;
+        if (dst < 0)
+            dst = 0;
+        if (dst + n > WEB_MEDIA_SAMPLES)
+            n = WEB_MEDIA_SAMPLES - dst;
+        if (n <= 0)
+            return;
+        for (j = 0; j < n; j++)
+            web_media_pcm[idx][dst + j] =
+                web_media_seg_pcm[j];
+        if (dst + n > M->samples)
+            M->samples = dst + n;
+        M->vaudio = 1;
+    }
+}
+/* sort a frame table by presentation time
+   (insertion sort: tables arrive nearly sorted,
+   MSE timestampOffset / seek merges are the
+   disorder source) */
+static void web_frames_sort(struct webm_frame *fr, int n)
+{
+    int i, j;
+    for (i = 1; i < n; i++) {
+        struct webm_frame t = fr[i];
+        for (j = i; j > 0 &&
+                    fr[j - 1].time_ms > t.time_ms;
+             j--)
+            fr[j] = fr[j - 1];
+        fr[j] = t;
+    }
+}
+static struct webm_frame web_media_tail_fr[WEBM_MAXFRAMES];
+static struct webm_frame web_media_tail_af[WEBM_MAXAFRAMES];
+/* MEDIA-S3: (re)demux the downloaded prefix / MSE
+   appends. Seek-segment frames past the prefix
+   survive the reparse (merged back, dedup by file
+   offset). Buffered ranges recompute from covered
+   frames (video) or packets (audio-only). */
+static void web_video_demux_prefix(int idx)
+{
     struct web_media *M = &web_medias[idx];
     struct webm_info info;
-    int st = -1, hops = 0, rc, i, is_mp4 = 0;
-    web_video_fetch_poster(idx);
-    if (M->state != 1 || !M->url[0])
+    int prefix = M->mse_id ? M->mse_appended
+                           : web_dl_prefix(idx);
+    int is_mp4, rc, i, ntail = 0, natail = 0;
+    int last_t = -1;
+    if (M->vslot < 0 || prefix < 16)
         return;
-    web_scopy(cur, M->url, WEB_URL_MAX);
-    for (;;) {
-        st = web_fetch_once(cur, loc, (int)sizeof(loc));
-        if (st >= 300 && st < 400 && loc[0] &&
-            hops < 3 &&
-            web_resolve(cur, loc, nxt) == 0) {
-            web_scopy(cur, nxt, WEB_URL_MAX);
-            hops++;
-            continue;
-        }
-        break;
+    /* save seek-segment frames beyond the prefix */
+    for (i = 0; i < M->vframes; i++) {
+        struct webm_frame *F =
+            &web_video_frames[M->vslot][i];
+        if ((int)F->off >= prefix &&
+            ntail < WEBM_MAXFRAMES)
+            web_media_tail_fr[ntail++] = *F;
     }
-    M->status = st;
-    M->bytes = st == 200 ? g_http_len : 0;
-    if (st != 200 || M->vslot < 0) {
-        M->state = 3;
-        M->err = st;
-        u_puts("UI MEDIA load i=");
-        u_dec((u64)idx);
-        u_puts(" url=");
-        u_puts(M->url);
-        u_puts(" status=");
-        if (st < 0)
-            u_puts("-1");
-        else
-            u_dec((u64)st);
-        u_puts(" result=fail\n");
-        web_media_queue(idx, WEB_MEDIA_EV_ERROR);
-        g_web_media_dirty = 1;
-        return;
+    for (i = 0; i < M->naudio; i++) {
+        struct webm_frame *F =
+            &web_video_aframes[M->vslot][i];
+        if ((int)F->off >= prefix &&
+            natail < WEBM_MAXAFRAMES)
+            web_media_tail_af[natail++] = *F;
     }
-    for (i = 0; i < g_http_len; i++)
-        web_video_src[M->vslot][i] =
-            (u8)g_http_body[i];
-    /* VIDEO-S2: ftyp sniff routes MP4/H.264,
-       everything else takes the WebM path
-       (VP8 or VP9, VIDEO-S3); each demuxer
-       refuses the other's codecs */
-    is_mp4 = g_http_len >= 8 &&
-             web_video_src[M->vslot][4] == 'f' &&
-             web_video_src[M->vslot][5] == 't' &&
-             web_video_src[M->vslot][6] == 'y' &&
-             web_video_src[M->vslot][7] == 'p';
+    is_mp4 = prefix >= 8 &&
+             web_media_src[idx][4] == 'f' &&
+             web_media_src[idx][5] == 't' &&
+             web_media_src[idx][6] == 'y' &&
+             web_media_src[idx][7] == 'p';
     if (is_mp4) {
         struct mp4_info minfo;
-        rc = mp4_parse_av(
-            web_video_src[M->vslot], g_http_len,
+        int total = M->dl_total > 0 ? M->dl_total
+                                    : prefix;
+        rc = mp4_parse_av_ex(
+            web_media_src[idx], prefix, total,
             (struct mp4_frame *)
                 web_video_frames[M->vslot],
             WEBM_MAXFRAMES,
             (struct mp4_frame *)
                 web_video_aframes[M->vslot],
-            WEBM_MAXAFRAMES, &minfo);
+            WEBM_MAXAFRAMES, &minfo, M->kind == 0);
         for (i = 0; i < (int)sizeof(info); i++)
             ((u8 *)&info)[i] = 0;
         info.w = minfo.w;
@@ -41170,161 +41867,609 @@ static void web_video_fetch_one(int idx)
         M->vavcc_off = minfo.avcc_off;
         M->vavcc_len = minfo.avcc_len;
     } else {
-        rc = webm_parse_av(web_video_src[M->vslot],
-                           g_http_len,
-                           web_video_frames[M->vslot],
-                           WEBM_MAXFRAMES,
-                           web_video_aframes[M->vslot],
-                           WEBM_MAXAFRAMES, &info);
+        rc = webm_parse_av_ex(
+            web_media_src[idx], prefix,
+            web_video_frames[M->vslot], WEBM_MAXFRAMES,
+            web_video_aframes[M->vslot],
+            WEBM_MAXAFRAMES, &info, M->kind == 0);
+        M->init_len = info.init_len;
     }
     if (rc == -4)
-        rc = 0; /* frame table cap: play the head,
-                   duration is the capped span */
-    if (rc == 0 &&
-        (info.w > VP8DEC_MAXW ||
-         info.h > VP8DEC_MAXH))
-        rc = -4;
+        rc = 0; /* frame table cap: play the head */
     if (rc != 0) {
-        M->state = 3;
-        M->err = rc;
-        u_puts("UI MEDIA load i=");
-        u_dec((u64)idx);
-        u_puts(" url=");
-        u_puts(M->url);
-        u_puts(" status=200 bytes=");
-        u_dec((u64)M->bytes);
-        u_puts(" result=fail rc=-");
-        u_dec((u64)(-rc));
-        u_putc('\n');
-        web_media_queue(idx, WEB_MEDIA_EV_ERROR);
-        g_web_media_dirty = 1;
+        if (rc == -2 || M->dl_done ||
+            (M->mse_id && M->dl_done))
+            web_media_fail(idx, rc);
+        return; /* need more bytes */
+    }
+    if ((info.w > VP8DEC_MAXW ||
+         info.h > VP8DEC_MAXH) && M->kind == 1) {
+        web_media_fail(idx, -4);
         return;
     }
+    /* merge seek tail back */
+    for (i = 0; i < ntail; i++) {
+        int j, dup = 0;
+        for (j = 0; j < info.nframes; j++)
+            if (web_video_frames[M->vslot][j].off ==
+                web_media_tail_fr[i].off)
+                dup = 1;
+        if (!dup && info.nframes < WEBM_MAXFRAMES)
+            web_video_frames[M->vslot]
+                            [info.nframes++] =
+                web_media_tail_fr[i];
+    }
+    for (i = 0; i < natail; i++) {
+        int j, dup = 0;
+        for (j = 0; j < info.naudio; j++)
+            if (web_video_aframes[M->vslot][j].off ==
+                web_media_tail_af[i].off)
+                dup = 1;
+        if (!dup && info.naudio < WEBM_MAXAFRAMES)
+            web_video_aframes[M->vslot]
+                             [info.naudio++] =
+                web_media_tail_af[i];
+    }
+    /* MSE timestampOffset per append segment */
+    if (M->mse_id && M->nseg > 0) {
+        int j;
+        for (i = 0; i < info.nframes; i++) {
+            struct webm_frame *F =
+                &web_video_frames[M->vslot][i];
+            for (j = M->nseg - 1; j >= 0; j--)
+                if ((int)F->off >= M->seg_off[j]) {
+                    F->time_ms += M->seg_tsoff[j];
+                    break;
+                }
+        }
+        for (i = 0; i < info.naudio; i++) {
+            struct webm_frame *F =
+                &web_video_aframes[M->vslot][i];
+            for (j = M->nseg - 1; j >= 0; j--)
+                if ((int)F->off >= M->seg_off[j]) {
+                    F->time_ms += M->seg_tsoff[j];
+                    break;
+                }
+        }
+    }
+    /* MP4 sample tables are decode order (B-frame
+       pts differ) - never sort those; WebM blocks
+       are presentation order and MSE
+       timestampOffset segments need the sort */
+    if (!is_mp4)
+        web_frames_sort(web_video_frames[M->vslot],
+                        info.nframes);
+    web_frames_sort(web_video_aframes[M->vslot],
+                    info.naudio);
+    if (M->vshown >= info.nframes)
+        M->vshown = -1;
     M->vw = info.w;
     M->vh = info.h;
     M->vframes = info.nframes;
-    M->dur_ms = info.dur_ms;
-    M->vnext = 0;
-    M->vshown = -1;
-    M->vshown_ms = -1;
-    M->vpend_ms = -1;
-    M->vfinished = 0;
+    M->naudio = info.naudio;
+    M->audio_codec = info.audio_codec;
+    M->audio_priv_off = info.audio_priv_off;
+    M->audio_priv_len = info.audio_priv_len;
+    M->audio_channels = info.audio_channels;
+    M->audio_preskip = info.audio_preskip;
+    M->audio_gain_q8 = info.audio_gain_q8;
     M->vcodec = is_mp4 ? 9
                 : info.video_codec == 9 ? 10 : 8;
-    M->vvalid = 0;
-    M->vpos_ms = 0;
-    M->ended = 0;
-    M->vdec_frames = M->vdec_ms = M->vdrop = 0;
-    if (!is_mp4 && M->vcodec == 10)
-        vp9dec_init(&web_video_vp9[M->vslot]);
-    else if (!is_mp4)
-        vp8dec_init(&web_video_dec[M->vslot]);
-    if (web_video_decode_to(idx, 0) < 0) {
-        M->state = 3;
-        M->err = -5;
+    if (info.nframes > 0)
+        last_t = web_video_frames[M->vslot]
+                                 [info.nframes - 1]
+                                     .time_ms;
+    /* duration: container value wins when it runs
+       past the indexed span; otherwise estimate by
+       byte ratio while downloading */
+    if (info.dur_ms > 0) {
+        M->dur_ms = info.dur_ms;
+        M->dur_exact = M->dl_done ||
+                       info.dur_ms > last_t + 500;
+        if (!M->dur_exact && !M->mse_id &&
+            M->dl_total > prefix && prefix > 0)
+            M->dur_ms = (int)((long)info.dur_ms *
+                              M->dl_total / prefix);
+    }
+    if (M->mse_id && M->dl_done) {
+        int e = web_buf_last_end(idx);
+        (void)e;
+    }
+    /* buffered ranges from covered frames/packets */
+    M->buf_nranges = 0;
+    if (M->kind == 1) {
+        for (i = 0; i < info.nframes; i++) {
+            struct webm_frame *F =
+                &web_video_frames[M->vslot][i];
+            int step = 67;
+            if (!web_dl_cover(idx, (int)F->off,
+                              (int)F->len))
+                continue;
+            if (i + 1 < info.nframes) {
+                step = web_video_frames[M->vslot]
+                                       [i + 1]
+                                           .time_ms -
+                       F->time_ms;
+                if (step < 1 || step > 1000)
+                    step = 67;
+            }
+            web_buf_add(idx, F->time_ms,
+                        F->time_ms + step);
+        }
+    } else {
+        for (i = 0; i < info.naudio; i++) {
+            struct webm_frame *F =
+                &web_video_aframes[M->vslot][i];
+            if (!web_dl_cover(idx, (int)F->off,
+                              (int)F->len))
+                continue;
+            web_buf_add(idx, F->time_ms,
+                        F->time_ms + 24);
+        }
+    }
+    web_buf_sort(idx);
+    if (M->mse_id && M->dl_done) {
+        int e = web_buf_last_end(idx);
+        if (e > 0)
+            M->dur_ms = e;
+        M->dur_exact = 1;
+    }
+    if (M->mse_id && M->mse_dur_ms >= 0) {
+        M->dur_ms = M->mse_dur_ms;
+        M->dur_exact = 1;
+    }
+    if (!M->meta_done) {
+        web_video_audio_decode(idx);
+        if (M->vcodec == 10)
+            vp9dec_init(&web_video_vp9[M->vslot]);
+        else if (M->vcodec == 8)
+            vp8dec_init(&web_video_dec[M->vslot]);
+        M->fmt = M->vcodec;
         u_puts("UI MEDIA load i=");
         u_dec((u64)idx);
         u_puts(" url=");
         u_puts(M->url);
         u_puts(" status=200 bytes=");
-        u_dec((u64)M->bytes);
-        u_puts(" result=fail rc=5\n");
-        web_media_queue(idx, WEB_MEDIA_EV_ERROR);
-        g_web_media_dirty = 1;
-        return;
-    }
-    /* OPUS-S1/VORBIS-S1: decode the audio track
-       whole into the element PCM buffer (60 s
-       retained cap, the <audio> rule); failure
-       leaves silent video */
-    M->vaudio = 0;
-    M->samples = 0;
-    if (info.audio_codec == 1 && info.naudio > 0 &&
-        info.audio_priv_len > 0) {
-        struct media_info ainfo;
-        int n = media_decode_vorbis_packets(
-            web_video_src[M->vslot],
-            (const struct media_pkt *)
-                web_video_aframes[M->vslot],
-            info.naudio,
-            web_video_src[M->vslot] +
-                info.audio_priv_off,
-            info.audio_priv_len,
-            web_media_pcm[idx], WEB_MEDIA_SAMPLES,
-            8000, &ainfo);
-        if (n > 0) {
-            M->vaudio = 1;
-            M->samples = n;
-        }
-    }
-    if (info.audio_codec == 4 && info.naudio > 0 &&
-        info.audio_priv_len > 0) {
-        /* VIDEO-S2: AAC track whole into PCM */
-        struct media_info ainfo;
-        int n = media_decode_aac_packets(
-            web_video_src[M->vslot],
-            (const struct media_pkt *)
-                web_video_aframes[M->vslot],
-            info.naudio,
-            web_video_src[M->vslot] +
-                info.audio_priv_off,
-            info.audio_priv_len,
-            web_media_pcm[idx], WEB_MEDIA_SAMPLES,
-            8000, &ainfo);
-        if (n > 0) {
-            M->vaudio = 1;
-            M->samples = n;
-        }
-    }
-    if (info.audio_codec == 2 && info.naudio > 0) {
-        struct media_info ainfo;
-        int n = media_decode_opus_packets(
-            web_video_src[M->vslot],
-            (const struct media_pkt *)
-                web_video_aframes[M->vslot],
-            info.naudio,
-            info.audio_channels > 0
-                ? info.audio_channels : 1,
-            info.audio_preskip, info.audio_gain_q8,
-            web_media_pcm[idx], WEB_MEDIA_SAMPLES,
-            8000, &ainfo);
-        if (n > 0) {
-            M->vaudio = 1;
-            M->samples = n;
-        }
-    }
-    M->state = 2;
-    M->fmt = M->vcodec; /* 8 VP8 / 9 H.264 / 10 VP9 */
-    u_puts("UI MEDIA load i=");
-    u_dec((u64)idx);
-    u_puts(" url=");
-    u_puts(M->url);
-    u_puts(" status=200 bytes=");
-    u_dec((u64)M->bytes);
-    u_puts(is_mp4 ? " fmt=mp4 w=" : " fmt=webm w=");
-    u_dec((u64)info.w);
-    u_puts(" h=");
-    u_dec((u64)info.h);
-    u_puts(" frames=");
-    u_dec((u64)info.nframes);
-    u_puts(" dur_ms=");
-    u_dec((u64)info.dur_ms);
-    u_puts(" audio=");
-    u_puts(info.audio_codec == 1 ? "vorbis"
-           : info.audio_codec == 2 ? "opus"
-           : info.audio_codec == 4 ? "aac"
-           : info.has_audio ? "other" : "none");
-    if (M->vaudio) {
+        u_dec((u64)prefix);
+        u_puts(is_mp4 ? " fmt=mp4 w=" : " fmt=webm w=");
+        u_dec((u64)info.w);
+        u_puts(" h=");
+        u_dec((u64)info.h);
+        u_puts(" frames=");
+        u_dec((u64)info.nframes);
+        u_puts(" dur_ms=");
+        u_dec((u64)M->dur_ms);
+        u_puts(" audio=");
+        u_puts(info.audio_codec == 1 ? "vorbis"
+               : info.audio_codec == 2 ? "opus"
+               : info.audio_codec == 4 ? "aac"
+               : info.has_audio ? "other" : "none");
         u_puts(" asamples=");
         u_dec((u64)M->samples);
+        if (!M->dl_done)
+            u_puts(" stream=1");
+        if (M->mse_id)
+            u_puts(" mse=1");
+        u_puts(" result=ok\n");
     }
-    u_puts(" result=ok\n");
-    web_video_perf_marker(idx);
+    /* first frame / current frame decode */
+    if (M->kind == 1 && !M->vvalid &&
+        M->vframes > 0 &&
+        web_buf_end_at(idx, web_media_pos_ms(idx)) >= 0) {
+        if (web_video_decode_to(
+                idx, web_media_pos_ms(idx)) < 0) {
+            web_media_fail(idx, -5);
+            return;
+        }
+    }
+    if (M->meta_done)
+        web_video_audio_decode(idx);
+    if (!M->meta_done)
+        web_video_perf_marker(idx);
     g_web_media_dirty = 1;
-    web_media_queue(idx, WEB_MEDIA_EV_LOADEDMETADATA);
-    if (M->autoplay)
-        web_video_start(idx, 0);
+    web_media_meta_ready(idx);
+    web_media_extend_tx(idx);
+    web_media_queue(idx, WEB_MEDIA_EV_PROGRESS);
 }
+/* MEDIA-S3 audio prefix decode */
+static void web_media_decode_prefix(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    struct media_info info;
+    int prefix = web_dl_prefix(idx);
+    int cap, n;
+    if (M->mse_id) {
+        web_video_demux_prefix(idx);
+        return;
+    }
+    if (prefix < 16)
+        return;
+    cap = (web_media_pos_ms(idx) + 6000) * 8;
+    if (M->dl_done || cap > WEB_MEDIA_SAMPLES)
+        cap = WEB_MEDIA_SAMPLES;
+    if (cap < 8000)
+        cap = 8000;
+    n = media_decode_partial(web_media_src[idx], prefix,
+                             web_media_pcm[idx], cap,
+                             8000, &info);
+    if (n < 0) {
+        if (n == MEDIA_EUNSUPPORTED || M->dl_done ||
+            prefix > 512 * 1024)
+            web_media_fail(idx, n);
+        return; /* header incomplete: fetch more */
+    }
+    if (n == 0 && !M->dl_done)
+        return;
+    M->fmt = info.fmt;
+    M->rate = info.rate;
+    M->channels = info.channels;
+    if (n > M->samples)
+        M->samples = n;
+    web_buf_add(idx, 0, n / 8);
+    web_buf_sort(idx);
+    if (M->dl_done) {
+        M->dur_ms = info.dur_ms > 0 ? info.dur_ms
+                                    : n / 8;
+        M->dur_exact = 1;
+    } else if (info.dur_ms > n / 8 + 500 &&
+               (info.fmt == MEDIA_FMT_WAV ||
+                info.fmt == MEDIA_FMT_FLAC ||
+                (info.fmt == MEDIA_FMT_AAC &&
+                 prefix > 8 &&
+                 web_media_src[idx][4] == 'f' &&
+                 web_media_src[idx][5] == 't' &&
+                 web_media_src[idx][6] == 'y' &&
+                 web_media_src[idx][7] == 'p'))) {
+        /* container-carried total (WAV/FLAC/M4A);
+           MP3/Ogg/ADTS info.dur is the prefix span
+           and estimates by byte ratio below */
+        M->dur_ms = info.dur_ms;
+        M->dur_exact = 1;
+    } else if (M->dl_total > prefix && prefix > 0 &&
+               info.dur_ms > 0) {
+        M->dur_ms = (int)((long)info.dur_ms *
+                          M->dl_total / prefix);
+        M->dur_exact = 0;
+    } else if (info.dur_ms > 0) {
+        M->dur_ms = info.dur_ms;
+    }
+    if (!M->meta_done) {
+        u_puts("UI MEDIA load i=");
+        u_dec((u64)idx);
+        u_puts(" url=");
+        u_puts(M->url);
+        u_puts(" status=200 bytes=");
+        u_dec((u64)prefix);
+        u_puts(info.fmt == MEDIA_FMT_MP3 ? " fmt=mp3"
+               : info.fmt == MEDIA_FMT_OPUS
+                   ? " fmt=opus"
+                   : info.fmt == MEDIA_FMT_VORBIS
+                       ? " fmt=vorbis"
+                       : info.fmt == MEDIA_FMT_FLAC
+                           ? " fmt=flac"
+                           : info.fmt == MEDIA_FMT_AAC
+                               ? " fmt=aac"
+                               : " fmt=wav");
+        u_puts(" rate=");
+        u_dec((u64)info.rate);
+        u_puts(" ch=");
+        u_dec((u64)info.channels);
+        u_puts(" dur_ms=");
+        u_dec((u64)M->dur_ms);
+        u_puts(" samples=");
+        u_dec((u64)n);
+        if (M->dur_ms > n / 8 + 250 && M->dl_done)
+            u_puts(" capped=1");
+        if (!M->dl_done)
+            u_puts(" stream=1");
+        u_puts(" result=ok\n");
+    }
+    g_web_media_dirty = 1;
+    web_media_meta_ready(idx);
+    web_media_extend_tx(idx);
+    web_media_queue(idx, WEB_MEDIA_EV_PROGRESS);
+}
+/* MEDIA-S3: extend the live TX render with newly
+   decoded PCM (gapless via snd_tx_extend) */
+static void web_media_extend_tx(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    int n;
+    if (!M->playing || g_web_media_owner != idx ||
+        g_snd_tx_mode != 6)
+        return;
+    n = web_media_render(idx, M->play_from);
+    if (n > 0)
+        snd_tx_extend(n * 2);
+}
+/* MEDIA-S3: one progressive-download step */
+static void web_stream_pump(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    int prefix, rc;
+    if (M->mse_id || !M->dl_active || M->dl_done ||
+        M->dl_capped || M->state == 3)
+        return;
+    prefix = web_dl_prefix(idx);
+    /* moov-at-end MP4: jump to the tail for moov
+       before grinding through mdat */
+    if (M->kind == 1 && !M->meta_done &&
+        !M->tail_tried && M->dl_total > prefix &&
+        prefix >= WEB_STREAM_FIRST &&
+        web_media_src[idx][4] == 'f' &&
+        web_media_src[idx][5] == 't' &&
+        web_media_src[idx][6] == 'y' &&
+        web_media_src[idx][7] == 'p') {
+        int from = M->dl_total - WEB_STREAM_FIRST;
+        M->tail_tried = 1;
+        if (from > prefix) {
+            rc = web_stream_fetch_range(
+                idx, from, M->dl_total);
+            web_media_stream_marker("tail", idx);
+            if (rc > 0) {
+                web_video_demux_prefix(idx);
+                return;
+            }
+        }
+    }
+    rc = web_stream_fetch_range(
+        idx, prefix, prefix + WEB_STREAM_CHUNK);
+    if (rc < 0) {
+        M->dl_active = 0;
+        web_media_stream_marker("err", idx);
+        if (!M->meta_done)
+            web_media_fail(idx, M->status);
+        return;
+    }
+    if (rc == 0 && !M->dl_done) {
+        M->dl_active = 0;
+        return;
+    }
+    M->bytes = web_dl_bytes(idx);
+    if (M->kind == 1)
+        web_video_demux_prefix(idx);
+    else
+        web_media_decode_prefix(idx);
+    web_media_stream_marker(
+        M->dl_done ? "done" : "chunk", idx);
+    if (M->dl_done) {
+        /* final decode/demux at full length already
+           ran above; settle duration + canplay */
+        web_media_queue(idx, WEB_MEDIA_EV_CANPLAY);
+    }
+}
+/* MEDIA-S3 seek Range jumps. MP4: the sample table
+   names the exact keyframe byte range. WebM: byte
+   estimate by duration ratio, then cluster scan;
+   the segment demuxes as init+segment in scratch
+   and merges by file offset. MP3/ADTS audio: byte
+   estimate, frame-sync scan, segment decode into
+   PCM at the target offset (start time is the
+   estimate - stated approximation for VBR). */
+static void web_video_seek_jump(int idx, int ms)
+{
+    struct web_media *M = &web_medias[idx];
+    int i, rc;
+    if (M->vcodec == 9 && M->vframes > 0) {
+        struct webm_frame *fr =
+            web_video_frames[M->vslot];
+        int k = 0, from, to;
+        for (i = 0; i < M->vframes; i++)
+            if (fr[i].key && fr[i].time_ms <= ms)
+                k = i;
+        from = (int)fr[k].off;
+        to = from + WEB_STREAM_FIRST;
+        for (i = k; i < M->vframes &&
+                    fr[i].time_ms <= ms + 2000;
+             i++)
+            if ((int)(fr[i].off + fr[i].len) > to)
+                to = (int)(fr[i].off + fr[i].len);
+        if (to - from > 3 * WEB_STREAM_FIRST)
+            to = from + 3 * WEB_STREAM_FIRST;
+        rc = web_stream_fetch_range(idx, from, to);
+        web_media_stream_marker("seekjump", idx);
+        if (rc > 0)
+            web_video_demux_prefix(idx);
+        return;
+    }
+    if (M->vcodec != 8 && M->vcodec != 10)
+        return;
+    if (M->dl_total <= 0 || M->dur_ms <= 0 ||
+        M->init_len <= 0 ||
+        M->init_len > 64 * 1024)
+        return;
+    {
+        int est = (int)((long)M->dl_total * ms /
+                        M->dur_ms);
+        int tries;
+        if (est < M->init_len)
+            est = M->init_len;
+        for (tries = 0; tries < 3; tries++) {
+            int from = est, to, scan, clus = -1;
+            to = from + WEB_STREAM_FIRST;
+            rc = web_stream_fetch_range(idx, from, to);
+            if (rc <= 0)
+                return;
+            for (scan = from; scan + 4 <= from + rc;
+                 scan++) {
+                if (web_media_src[idx][scan] == 0x1F &&
+                    web_media_src[idx][scan + 1] ==
+                        0x43 &&
+                    web_media_src[idx][scan + 2] ==
+                        0xB6 &&
+                    web_media_src[idx][scan + 3] ==
+                        0x75) {
+                    clus = scan;
+                    break;
+                }
+            }
+            web_media_stream_marker("seekjump", idx);
+            if (clus < 0) {
+                est = to;
+                continue;
+            }
+            /* demux init+segment in scratch */
+            {
+                struct webm_info info;
+                int seg_len = from + rc - clus;
+                int j, prc;
+                if (M->init_len + seg_len >
+                    (int)sizeof(web_media_scratch))
+                    seg_len = (int)sizeof(
+                                  web_media_scratch) -
+                              M->init_len;
+                for (j = 0; j < M->init_len; j++)
+                    web_media_scratch[j] =
+                        web_media_src[idx][j];
+                for (j = 0; j < seg_len; j++)
+                    web_media_scratch[M->init_len + j] =
+                        web_media_src[idx][clus + j];
+                prc = webm_parse_av_ex(
+                    web_media_scratch,
+                    M->init_len + seg_len,
+                    web_media_tail_fr, WEBM_MAXFRAMES,
+                    web_media_tail_af,
+                    WEBM_MAXAFRAMES, &info, 0);
+                if (prc != 0 && prc != -4)
+                    return;
+                /* merge with file-offset correction */
+                for (j = 0; j < info.nframes; j++) {
+                    struct webm_frame F =
+                        web_media_tail_fr[j];
+                    int q, dup = 0;
+                    F.off = (u32)((int)F.off -
+                                  M->init_len + clus);
+                    for (q = 0; q < M->vframes; q++)
+                        if (web_video_frames
+                                [M->vslot][q]
+                                    .off == F.off)
+                            dup = 1;
+                    if (!dup &&
+                        M->vframes < WEBM_MAXFRAMES)
+                        web_video_frames
+                            [M->vslot][M->vframes++] =
+                            F;
+                }
+                for (j = 0; j < info.naudio; j++) {
+                    struct webm_frame F =
+                        web_media_tail_af[j];
+                    int q, dup = 0;
+                    F.off = (u32)((int)F.off -
+                                  M->init_len + clus);
+                    for (q = 0; q < M->naudio; q++)
+                        if (web_video_aframes
+                                [M->vslot][q]
+                                    .off == F.off)
+                            dup = 1;
+                    if (!dup &&
+                        M->naudio < WEBM_MAXAFRAMES)
+                        web_video_aframes
+                            [M->vslot][M->naudio++] =
+                            F;
+                }
+                web_frames_sort(
+                    web_video_frames[M->vslot],
+                    M->vframes);
+                web_frames_sort(
+                    web_video_aframes[M->vslot],
+                    M->naudio);
+                /* buffered ranges refresh */
+                M->buf_nranges = 0;
+                for (j = 0; j < M->vframes; j++) {
+                    struct webm_frame *F =
+                        &web_video_frames[M->vslot][j];
+                    if (web_dl_cover(idx, (int)F->off,
+                                     (int)F->len))
+                        web_buf_add(idx, F->time_ms,
+                                    F->time_ms + 67);
+                }
+                web_buf_sort(idx);
+                web_video_audio_decode(idx);
+            }
+            return;
+        }
+    }
+}
+static void web_audio_seek_jump(int idx, int ms)
+{
+    struct web_media *M = &web_medias[idx];
+    int est, rc, scan, sync = -1;
+    struct media_info info;
+    int n, dst, j;
+    if (M->dl_total <= 0 || M->dur_ms <= 0)
+        return;
+    if (M->fmt != MEDIA_FMT_MP3 &&
+        M->fmt != MEDIA_FMT_AAC)
+        return; /* Ogg/FLAC/WAV/M4A stall-seek */
+    est = (int)((long)M->dl_total * ms / M->dur_ms);
+    if (est < 0)
+        est = 0;
+    rc = web_stream_fetch_range(
+        idx, est, est + WEB_STREAM_FIRST);
+    web_media_stream_marker("seekjump", idx);
+    if (rc <= 0)
+        return;
+    for (scan = est; scan + 2 < est + rc; scan++) {
+        if (web_media_src[idx][scan] == 0xFF &&
+            (web_media_src[idx][scan + 1] & 0xE0) ==
+                0xE0) {
+            sync = scan;
+            break;
+        }
+    }
+    if (sync < 0)
+        return;
+    n = media_decode_partial(web_media_src[idx] + sync,
+                             est + rc - sync,
+                             web_media_seg_pcm,
+                             WEB_MEDIA_SAMPLES, 8000,
+                             &info);
+    if (n <= 0)
+        return;
+    dst = ms * 8;
+    if (dst + n > WEB_MEDIA_SAMPLES)
+        n = WEB_MEDIA_SAMPLES - dst;
+    if (n <= 0)
+        return;
+    for (j = 0; j < n; j++)
+        web_media_pcm[idx][dst + j] =
+            web_media_seg_pcm[j];
+    if (dst + n > M->samples)
+        M->samples = dst + n;
+    web_buf_add(idx, ms, ms + n / 8);
+    web_buf_sort(idx);
+}
+
+/* fetch the first chunk + decode/demux the prefix
+   (MEDIA-S3 progressive form of the old whole
+   fetch; existing small sources complete in the
+   first chunk exactly as before) */
+static void web_video_fetch_one(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    int rc;
+    web_video_fetch_poster(idx);
+    if (M->state != 1 || !M->url[0] || M->mse_id)
+        return;
+    if (M->preload == 2 && !M->want_play &&
+        !M->autoplay)
+        return;
+    M->load_t0 = rd_cntpct();
+    M->dl_active = 1;
+    rc = web_stream_fetch_range(idx, 0,
+                                WEB_STREAM_FIRST);
+    if (rc < 0) {
+        web_media_fail(idx, M->status);
+        return;
+    }
+    M->bytes = web_dl_bytes(idx);
+    web_video_demux_prefix(idx);
+    web_media_stream_marker(
+        M->dl_done ? "done" : "first", idx);
+    if (M->state == 1 && M->dl_done)
+        web_media_fail(idx, -3);
+}
+
 /* MEDIA-S2: render the retained PCM from `from` into
    web_media_play at the element's playbackRate
    (linear interpolation; pitch shifts with rate -
@@ -41340,7 +42485,25 @@ static int web_media_render(int idx, int from)
         from = 0;
     if (from > M->samples)
         from = M->samples;
-    n = (int)((long)(M->samples - from) * 1000 / rate);
+    /* MEDIA-S3: render only to the end of the
+       buffered range holding `from` - a seek
+       segment past a download gap must stall at
+       the gap, not play silence through it */
+    {
+        int end_samp = M->samples;
+        int be = web_buf_end_at(idx, from / 8);
+        if (M->buf_nranges > 0) {
+            if (be < 0)
+                return 0;
+            if (be * 8 < end_samp)
+                end_samp = be * 8;
+        }
+        if (end_samp < from)
+            end_samp = from;
+        M->rendered = end_samp;
+        n = (int)((long)(end_samp - from) * 1000 /
+                  rate);
+    }
     if (n > WEB_MEDIA_PLAY_SAMPLES)
         n = WEB_MEDIA_PLAY_SAMPLES;
     for (i = 0; i < n; i++) {
@@ -41373,7 +42536,11 @@ static int web_media_start(int idx, int from)
     if (M->kind == 1) /* VIDEO-S1: from is samples
                          for audio, ms here */
         return web_video_start(idx, from);
-    if (M->state != 2 || M->samples <= 0)
+    if (M->state != 2)
+        return -1;
+    if (M->mse_id)
+        web_video_audio_decode(idx);
+    if (M->samples <= 0 && M->dl_done)
         return -1;
     if (!g_snd_ok) {
         u_puts("UI MEDIA nosnd i=");
@@ -41395,8 +42562,28 @@ static int web_media_start(int idx, int from)
         snd_play_stop(); /* tone / clip / melody yields */
     if (M->playing)
         web_media_stop_tx(idx);
-    if (from < 0 || from >= M->samples)
+    if (from < 0)
         from = 0;
+    if (from >= M->samples && M->dl_done &&
+        web_buf_end_at(idx, from / 8) < 0)
+        from = 0;
+    /* MEDIA-S3: unbuffered start stalls */
+    if (web_buf_end_at(idx, from / 8) < 0 &&
+        !M->dl_done) {
+        M->pos = from;
+        M->playing = 1;
+        M->stall = 1;
+        M->ended = 0;
+        M->saw_tx = 0;
+        M->last_tu_ms = from / 8;
+        g_web_media_dirty = 1;
+        web_media_queue(idx, WEB_MEDIA_EV_PLAY);
+        web_media_queue(idx, WEB_MEDIA_EV_WAITING);
+        web_media_marker("play", idx);
+        web_media_stream_marker("waiting", idx);
+        return 0;
+    }
+    M->stall = 0;
     {
         int n = web_media_render(idx, from);
         if (n <= 0 ||
@@ -41421,8 +42608,10 @@ static int web_media_start(int idx, int from)
 static void web_media_pause(int idx)
 {
     struct web_media *M = &web_medias[idx];
+    M->want_play = 0;
     if (!M->playing)
         return;
+    M->stall = 0;
     web_media_stop_tx(idx);
     g_web_media_dirty = 1;
     web_media_queue(idx, WEB_MEDIA_EV_PAUSE);
@@ -41432,132 +42621,73 @@ static void web_media_seek_ms(int idx, int ms)
 {
     struct web_media *M = &web_medias[idx];
     int was = M->playing, pos;
-    if (M->state != 2)
+    if (M->state != 2) {
+        if (M->state == 1 && ms > 0 && M->kind == 0)
+            M->pos = ms * 8;
         return;
+    }
     if (M->kind == 1) {
         web_video_seek_ms(idx, ms);
         return;
     }
     if (ms < 0)
         ms = 0;
+    if (M->dur_ms > 0 && ms > M->dur_ms)
+        ms = M->dur_ms;
+    /* MEDIA-S3: Range jump for frame-sync formats
+       (MP3/ADTS); other containers stall until the
+       prefix download reaches the target */
+    if (web_buf_end_at(idx, ms) < 0 && !M->mse_id &&
+        !M->dl_done)
+        web_audio_seek_jump(idx, ms);
     pos = ms * 8;
-    if (pos > M->samples)
-        pos = M->samples;
     if (was)
         web_media_stop_tx(idx);
     M->pos = pos;
-    M->ended = pos >= M->samples && M->samples > 0;
+    M->ended = M->dl_done && M->dur_ms > 0 &&
+               ms >= M->dur_ms;
+    M->stall = was &&
+               web_buf_end_at(idx, ms) < 0 && !M->ended;
     M->last_tu_ms = pos / 8;
     g_web_media_dirty = 1;
     web_media_marker("seek", idx);
+    if (M->stall) {
+        web_media_stream_marker("waiting", idx);
+        web_media_queue(idx, WEB_MEDIA_EV_WAITING);
+    }
     web_media_queue(idx, WEB_MEDIA_EV_TIMEUPDATE);
     if (was && !M->ended)
         web_media_start(idx, pos);
 }
-/* fetch + decode one pending element (whole source,
-   then decode - the stated non-streaming scope) */
+/* fetch the first chunk + decode the prefix
+   (MEDIA-S3 progressive form) */
 static void web_media_fetch_one(int idx)
 {
-    static char cur[WEB_URL_MAX], nxt[WEB_URL_MAX],
-        loc[WEB_URL_MAX];
     struct web_media *M = &web_medias[idx];
-    struct media_info info;
-    int st = -1, hops = 0, n;
+    int rc;
     if (M->kind == 1) {
         web_video_fetch_one(idx);
         return;
     }
-    if (M->state != 1 || !M->url[0])
+    if (M->state != 1 || !M->url[0] || M->mse_id)
         return;
-    web_scopy(cur, M->url, WEB_URL_MAX);
-    for (;;) {
-        st = web_fetch_once(cur, loc, (int)sizeof(loc));
-        if (st >= 300 && st < 400 && loc[0] && hops < 3 &&
-            web_resolve(cur, loc, nxt) == 0) {
-            web_scopy(cur, nxt, WEB_URL_MAX);
-            hops++;
-            continue;
-        }
-        break;
-    }
-    M->status = st;
-    M->bytes = st == 200 ? g_http_len : 0;
-    if (st != 200) {
-        M->state = 3;
-        M->err = st;
-        u_puts("UI MEDIA load i=");
-        u_dec((u64)idx);
-        u_puts(" url=");
-        u_puts(M->url);
-        u_puts(" status=");
-        if (st < 0)
-            u_puts("-1");
-        else
-            u_dec((u64)st);
-        u_puts(" result=fail\n");
-        web_media_queue(idx, WEB_MEDIA_EV_ERROR);
-        g_web_media_dirty = 1;
+    if (M->preload == 2 && !M->want_play &&
+        !M->autoplay)
+        return;
+    M->load_t0 = rd_cntpct();
+    M->dl_active = 1;
+    rc = web_stream_fetch_range(idx, 0,
+                                WEB_STREAM_FIRST);
+    if (rc < 0) {
+        web_media_fail(idx, M->status);
         return;
     }
-    n = media_decode(g_http_body, g_http_len,
-                     web_media_pcm[idx],
-                     WEB_MEDIA_SAMPLES, 8000, &info);
-    if (n < 0) {
-        M->state = 3;
-        M->err = n;
-        u_puts("UI MEDIA load i=");
-        u_dec((u64)idx);
-        u_puts(" url=");
-        u_puts(M->url);
-        u_puts(" status=200 bytes=");
-        u_dec((u64)M->bytes);
-        u_puts(" result=fail rc=");
-        u_putc('-');
-        u_dec((u64)(-n));
-        u_putc('\n');
-        web_media_queue(idx, WEB_MEDIA_EV_ERROR);
-        g_web_media_dirty = 1;
-        return;
-    }
-    M->state = 2;
-    M->fmt = info.fmt;
-    M->rate = info.rate;
-    M->channels = info.channels;
-    M->dur_ms = info.dur_ms > 0 ? info.dur_ms : n / 8;
-    M->samples = n;
-    M->pos = 0;
-    M->ended = 0;
-    u_puts("UI MEDIA load i=");
-    u_dec((u64)idx);
-    u_puts(" url=");
-    u_puts(M->url);
-    u_puts(" status=200 bytes=");
-    u_dec((u64)M->bytes);
-    u_puts(info.fmt == MEDIA_FMT_MP3 ? " fmt=mp3"
-           : info.fmt == MEDIA_FMT_OPUS ? " fmt=opus"
-           : info.fmt == MEDIA_FMT_VORBIS
-               ? " fmt=vorbis"
-               : info.fmt == MEDIA_FMT_FLAC
-                   ? " fmt=flac"
-                   : info.fmt == MEDIA_FMT_AAC
-                       ? " fmt=aac"
-                       : " fmt=wav");
-    u_puts(" rate=");
-    u_dec((u64)info.rate);
-    u_puts(" ch=");
-    u_dec((u64)info.channels);
-    u_puts(" dur_ms=");
-    u_dec((u64)M->dur_ms);
-    u_puts(" samples=");
-    u_dec((u64)n);
-    if (M->dur_ms > n / 8 + 250)
-        u_puts(" capped=1");
-    u_puts(" result=ok\n");
-    g_web_media_dirty = 1;
-    web_media_queue(idx,
-                    WEB_MEDIA_EV_LOADEDMETADATA);
-    if (M->autoplay)
-        web_media_start(idx, 0);
+    M->bytes = web_dl_bytes(idx);
+    web_media_decode_prefix(idx);
+    web_media_stream_marker(
+        M->dl_done ? "done" : "first", idx);
+    if (M->state == 1 && M->dl_done)
+        web_media_fail(idx, -3);
 }
 static void web_fetch_media(void)
 {
@@ -41626,25 +42756,21 @@ static int web_media_register(int node, const char *src_raw,
         M->vlen_size = 4;
         M->pw = M->ph = 0;
         M->poster_url[0] = 0;
-        if (kind == 1) {
-            /* claim a free video slot (two max) */
-            int v, j;
-            for (v = 0; v < WEB_MAXVIDEO; v++) {
-                int used = 0;
-                for (j = 0; j < WEB_MAXMEDIA; j++)
-                    if (j != idx && web_medias[j].owner &&
-                        web_medias[j].vslot == v)
-                        used = 1;
-                if (!used) {
-                    M->vslot = v;
-                    break;
-                }
-            }
-            if (M->vslot < 0) {
-                M->owner = 0;
-                g_web_nmedia--;
-                return -1;
-            }
+        M->preload = 0;
+        M->disable_pip = 0;
+        M->mse_id = 0;
+        M->mse_appended = 0;
+        M->nseg = 0;
+        M->mse_dur_ms = -1;
+        M->mse_tsoff = 0;
+        M->mse_has_buffer = 0;
+        M->mse_mime_kind = 0;
+        web_media_clear_stream(idx, 0);
+        if (kind == 1 &&
+            web_media_claim_vslot(idx) != 0) {
+            M->owner = 0;
+            g_web_nmedia--;
+            return -1;
         }
     }
     if (poster_raw && poster_raw[0] &&
@@ -41660,23 +42786,40 @@ static int web_media_register(int node, const char *src_raw,
     M->loop = loop;
     M->muted = muted;
     if (src_raw && src_raw[0] &&
+        !(src_raw[0] == 'b' && src_raw[1] == 'l' &&
+          src_raw[2] == 'o' && src_raw[3] == 'b' &&
+          src_raw[4] == ':') &&
         web_resolve(g_web_url, src_raw, resolved) == 0) {
-        if (!s_eq(M->url, resolved)) {
-            if (M->playing)
-                web_media_stop_tx(idx);
+        if (!s_eq(M->url, resolved) || M->mse_id) {
+            web_media_clear_stream(idx, 0);
             web_scopy(M->url, resolved, WEB_URL_MAX);
             M->state = 1;
-            M->samples = M->dur_ms = M->pos = 0;
-            M->ended = 0;
-            M->vframes = M->vnext = 0;
-            M->vshown = -1;
-            M->vvalid = 0;
-            M->vpos_ms = 0;
         }
-    } else if (M->state == 1 && !M->url[0]) {
+    } else if (M->state == 1 && !M->url[0] &&
+               !M->mse_id) {
         M->state = 0;
     }
     return idx;
+}
+/* MEDIA-S3: preload + disablepictureinpicture
+   attributes, read at (re)bind time */
+static void web_media_attrs(int idx, const u8 *s,
+                            int p, int tend)
+{
+    char buf[32];
+    struct web_media *M = &web_medias[idx];
+    M->preload = 0;
+    if (web_attr(s, p, tend, "preload", buf,
+                 (int)sizeof(buf))) {
+        if (s_eq(buf, "none"))
+            M->preload = 2;
+        else if (s_eq(buf, "metadata"))
+            M->preload = 1;
+        else
+            M->preload = 0; /* auto / empty / invalid */
+    }
+    M->disable_pip = web_attr_present(
+        s, p, tend, "disablepictureinpicture");
 }
 /* one <audio>: fallback content consumed (never laid
    out); with controls, one replaced-element line
@@ -41741,8 +42884,10 @@ static int web_audio_block(const u8 *s, int len, int p,
         web_attr_present(s, p, tend, "autoplay"),
         web_attr_present(s, p, tend, "loop"),
         web_attr_present(s, p, tend, "muted"), 0, 0);
-    if (slot >= 0)
+    if (slot >= 0) {
+        web_media_attrs(slot, s, p, tend);
         web_medias[slot].line = -1;
+    }
     if (!controls)
         return next;
     web_flush_line();
@@ -41893,8 +43038,10 @@ static int web_video_block(const u8 *s, int len, int p,
         web_attr_present(s, p, tend, "loop"),
         web_attr_present(s, p, tend, "muted"), 1,
         poster);
-    if (slot >= 0)
+    if (slot >= 0) {
+        web_media_attrs(slot, s, p, tend);
         web_medias[slot].line = -1;
+    }
     aw = web_attr_int(s, p, tend, "width");
     ah = web_attr_int(s, p, tend, "height");
     dw = aw > 0 ? aw : g_web_cb_w;
@@ -41967,30 +43114,52 @@ static int web_video_block(const u8 *s, int len, int p,
     g_web_prev_space = 1;
     return next;
 }
-/* main-loop poll: settle completion / preemption,
-   throttle timeupdate to TX progress, dispatch the
-   queued events (browser open only - background
-   pages keep their queue, like their timers), and
-   repaint controls whose position moved */
+/* main-loop poll: progressive-download pump,
+   settle completion / preemption / stalls,
+   throttle timeupdate, dispatch queued events
+   (browser open only - background pages keep
+   their queue, like their timers; PiP element
+   exempt), repaint controls whose position moved.
+   MEDIA-S3: one Range chunk per pass per element
+   while metadata is pending, playing, or
+   preload=auto; the fetch blocks the loop for the
+   chunk round trip (TX hardware keeps playing) -
+   stated serial-fetch scope. */
 static void web_media_poll(void)
 {
     static const char *evnames[] = {
         "loadedmetadata", "play", "pause",
-        "ended", "timeupdate", "error", "ratechange"
+        "ended", "timeupdate", "error", "ratechange",
+        "waiting", "canplay", "progress",
+        "loadeddata", "fullscreenchange",
+        "enterpictureinpicture",
+        "leavepictureinpicture"
     };
     int i, browser = g_state == STATE_APP &&
                      app_at(g_app)->page == 25;
+    /* download pump */
+    for (i = 0; i < WEB_MAXMEDIA; i++) {
+        struct web_media *M = &web_medias[i];
+        if (!M->owner || M->mse_id || !M->dl_active ||
+            M->dl_done || M->dl_capped ||
+            M->state == 3)
+            continue;
+        if (M->state == 1 || M->playing ||
+            M->want_play || M->preload == 0) {
+            /* progressive download/decode is busy,
+               not idle: do not auto-lock mid-stream */
+            g_last_activity = rd_cntpct();
+            web_stream_pump(i);
+        }
+    }
     for (i = 0; i < WEB_MAXMEDIA; i++) {
         struct web_media *M = &web_medias[i];
         if (!M->owner || !M->playing)
             continue;
         if (M->kind == 1) {
-            /* VIDEO-S1: wall-clock advance; a
-               background tab / other app freezes
-               the position (silent - nothing to
-               hear, unlike audio) */
-            int pos;
-            if (!browser || M->owner != g_live_id) {
+            int pos, be;
+            if ((!browser || M->owner != g_live_id) &&
+                i != g_pip_media) {
                 M->vpos_ms = web_media_pos_ms(i);
                 M->vstart = rd_cntpct();
                 if (g_web_media_owner == i) {
@@ -42001,13 +43170,61 @@ static void web_media_poll(void)
                 }
                 continue;
             }
+            /* fullscreen/PiP playing keeps the display
+               awake (auto-lock would kill the show) */
+            if (i == g_fs_media || i == g_pip_media ||
+                browser)
+                g_last_activity = rd_cntpct();
             pos = web_media_pos_ms(i);
+            be = web_buf_end_at(i, pos);
+            if (be >= 0 && pos > be && pos < M->dur_ms)
+                pos = be;
+            if ((be < 0 && !M->dl_done) ||
+                (pos >= be && !M->dl_done &&
+                 !(M->dur_ms > 0 &&
+                   be >= M->dur_ms - 100))) {
+                /* starved: freeze the wall clock at
+                   the buffered edge until data lands */
+                if (!M->stall) {
+                    M->stall = 1;
+                    web_media_queue(
+                        i, WEB_MEDIA_EV_WAITING);
+                    web_media_stream_marker(
+                        "waiting", i);
+                }
+                M->vpos_ms = be >= 0 ? be : pos;
+                if (be < 0)
+                    M->vpos_ms = M->vpos_ms;
+                M->vstart = rd_cntpct();
+                if (g_web_media_owner == i &&
+                    g_snd_tx_mode == 6 &&
+                    be >= 0 && pos >= be) {
+                    /* let TX drain to the edge; the
+                       audio restart below re-arms */
+                }
+                if (web_video_decode_to(i,
+                                        M->vpos_ms) < 0) {
+                    M->playing = 0;
+                    M->state = 3;
+                    web_media_queue(
+                        i, WEB_MEDIA_EV_ERROR);
+                    g_web_media_dirty = 1;
+                }
+                continue;
+            }
+            if (M->stall) {
+                M->stall = 0;
+                M->vpos_ms = pos;
+                M->vstart = rd_cntpct();
+                web_media_queue(i,
+                                WEB_MEDIA_EV_CANPLAY);
+                web_media_stream_marker("resume", i);
+                web_video_audio_decode(i);
+                web_video_audio_start(i, pos);
+            }
             if (M->vaudio && M->saw_tx &&
                 !(g_snd_tx_mode == 6 &&
                   g_web_media_owner == i)) {
-                /* track drained (shorter than video)
-                   or alarm-preempted: picture keeps
-                   playing; restart below if TX freed */
                 M->saw_tx = 0;
                 if (g_web_media_owner == i)
                     g_web_media_owner = -1;
@@ -42029,7 +43246,10 @@ static void web_media_poll(void)
                 web_media_queue(
                     i, WEB_MEDIA_EV_TIMEUPDATE);
             }
-            if (pos >= M->dur_ms && M->dur_ms > 0) {
+            if (pos >= M->dur_ms && M->dur_ms > 0 &&
+                (M->dl_done ||
+                 web_buf_last_end(i) >=
+                     M->dur_ms - 100)) {
                 web_media_queue(
                     i, WEB_MEDIA_EV_TIMEUPDATE);
                 web_video_perf_marker(i);
@@ -42053,6 +43273,30 @@ static void web_media_poll(void)
             }
             continue;
         }
+        /* audio element */
+        if (M->stall) {
+            int pos_ms = M->pos / 8;
+            if (web_buf_end_at(i, pos_ms) >= 0) {
+                M->stall = 0;
+                web_media_queue(i,
+                                WEB_MEDIA_EV_CANPLAY);
+                web_media_stream_marker("resume", i);
+                web_media_start(i, M->pos);
+                /* start queued a second play event;
+                   a resume is not a play */
+                if (g_web_media_ev_n > 0) {
+                    int tail = (g_web_media_ev_head +
+                                g_web_media_ev_n - 1) %
+                               64;
+                    if (web_media_evs[tail].node ==
+                            M->node &&
+                        web_media_evs[tail].type ==
+                            WEB_MEDIA_EV_PLAY)
+                        g_web_media_ev_n--;
+                }
+            }
+            continue;
+        }
         if (g_snd_tx_mode == 6 &&
             g_web_media_owner == i) {
             int ms = web_media_pos_ms(i);
@@ -42064,27 +43308,55 @@ static void web_media_poll(void)
                 g_web_media_dirty = 1;
             }
         } else if (M->saw_tx) {
-            /* drained (mode 0) or preempted (alarm) */
             int drained = g_snd_tx_mode == 0;
-            M->playing = 0;
             M->saw_tx = 0;
             if (g_web_media_owner == i)
                 g_web_media_owner = -1;
             g_web_media_dirty = 1;
             if (drained) {
-                M->pos = M->samples;
-                web_media_queue(i,
-                                WEB_MEDIA_EV_TIMEUPDATE);
-                if (M->loop) {
+                int pos_ms;
+                M->pos = M->rendered;
+                pos_ms = M->pos / 8;
+                web_media_queue(
+                    i, WEB_MEDIA_EV_TIMEUPDATE);
+                if (web_buf_end_at(i, pos_ms) >= 0 &&
+                    pos_ms <
+                        web_buf_end_at(i, pos_ms)) {
+                    /* more PCM already decoded past
+                       the render edge (extension
+                       missed the drain): restart */
+                    web_media_start(i, M->pos);
+                    if (g_web_media_ev_n > 0) {
+                        int tail =
+                            (g_web_media_ev_head +
+                             g_web_media_ev_n - 1) % 64;
+                        if (web_media_evs[tail].node ==
+                                M->node &&
+                            web_media_evs[tail].type ==
+                                WEB_MEDIA_EV_PLAY)
+                            g_web_media_ev_n--;
+                    }
+                } else if (!M->dl_done &&
+                           !(M->dur_ms > 0 &&
+                             pos_ms >= M->dur_ms - 100)) {
+                    /* starved, more coming */
+                    M->stall = 1;
+                    web_media_queue(
+                        i, WEB_MEDIA_EV_WAITING);
+                    web_media_stream_marker(
+                        "waiting", i);
+                } else if (M->loop) {
                     web_media_marker("loop", i);
                     web_media_start(i, 0);
                 } else {
+                    M->playing = 0;
                     M->ended = 1;
-                    web_media_queue(i,
-                                    WEB_MEDIA_EV_ENDED);
+                    web_media_queue(
+                        i, WEB_MEDIA_EV_ENDED);
                     web_media_marker("ended", i);
                 }
             } else {
+                M->playing = 0;
                 M->pos = web_media_pos_samples(i);
                 web_media_queue(i,
                                 WEB_MEDIA_EV_PAUSE);
@@ -42092,10 +43364,7 @@ static void web_media_poll(void)
             }
         }
     }
-    if (browser) {
-        /* TAB-S2: dispatch only the live page's
-           events; a background page's play/pause/
-           ended stay queued until its tab returns */
+    if (browser || g_pip_media >= 0) {
         int scanned = 0, total = g_web_media_ev_n;
         while (scanned < total && g_web_media_ev_n > 0) {
             struct web_media_ev ev =
@@ -42104,26 +43373,35 @@ static void web_media_poll(void)
                 (g_web_media_ev_head + 1) % 64;
             g_web_media_ev_n--;
             scanned++;
-            if (ev.owner != g_live_id) {
+            if (ev.owner != g_live_id &&
+                !(g_pip_media >= 0 &&
+                  web_medias[g_pip_media].owner ==
+                      ev.owner)) {
                 int tail = (g_web_media_ev_head +
                             g_web_media_ev_n) % 64;
                 web_media_evs[tail] = ev;
                 g_web_media_ev_n++;
                 continue;
             }
-            if (ev.type >= 0 && ev.type <= 6)
+            if (ev.type >= 0 && ev.type <= 13)
                 js_dom_media_event(ev.node,
                                    evnames[ev.type]);
             if (web_js_nav_pending())
                 return;
         }
-        if (g_web_media_dirty && g_web_state == 1) {
+        if (g_web_media_dirty && g_web_state == 1 &&
+            browser) {
             g_web_media_dirty = 0;
             draw_browser();
             present();
+        } else if (g_web_media_dirty &&
+                   g_pip_media >= 0) {
+            g_web_media_dirty = 0;
+            present(); /* PiP overlay repaints */
         }
     }
 }
+
 /* a tap on the native controls: play/pause button
    (left 88px) toggles; the progress track seeks */
 static void web_media_tap(int idx, int tx, int ty,
@@ -42131,6 +43409,20 @@ static void web_media_tap(int idx, int tx, int ty,
 {
     struct web_media *M = &web_medias[idx];
     int rel = tx - x0;
+    if (M->kind == 1 && h >= 220 && ty < y0 + 100 &&
+        tx >= x0 + w - 100) {
+        dom_fs_request(M->node);
+        if (M->node > 0)
+            js_dom_click(M->node);
+        return;
+    }
+    if (M->kind == 1 && h >= 220 && ty < y0 + 100 &&
+        tx >= x0 + w - 196 && !M->disable_pip) {
+        dom_pip_request(M->node);
+        if (M->node > 0)
+            js_dom_click(M->node);
+        return;
+    }
     if (M->state != 2) {
         u_puts("UI MEDIA tapnotready i=");
         u_dec((u64)idx);
@@ -42187,24 +43479,40 @@ int dom_media_state(int node, int *dur_ms, int *pos_ms,
     if (idx < 0)
         return -1;
     M = &web_medias[idx];
-    *dur_ms = M->state == 2 ? M->dur_ms : -1;
+    *dur_ms = M->meta_done ? M->dur_ms : -1;
     *pos_ms = web_media_pos_ms(idx);
     *paused = !M->playing;
     *ended = M->ended;
-    *ready = M->state == 2 ? 4 : M->state == 1 ? 0 : 0;
+    /* MEDIA-S3 readyState intermediate states, from
+       the real buffered ranges: 0 no metadata, 1
+       metadata but current position unbuffered, 2
+       current data but <2 s ahead (or stalled), 3
+       >=2 s ahead while still downloading, 4 whole
+       source present or >=8 s ahead */
+    if (!M->meta_done || M->state == 3)
+        *ready = 0;
+    else {
+        int be = web_buf_end_at(idx, *pos_ms);
+        if (be < 0)
+            *ready = 1;
+        else if (M->dl_done)
+            *ready = 4;
+        else if (M->stall || be - *pos_ms < 2000)
+            *ready = 2;
+        else if (be - *pos_ms >= 8000)
+            *ready = 4;
+        else
+            *ready = 3;
+    }
     *vol_milli = M->volume_milli;
     *muted = M->muted;
     *loop = M->loop;
     *controls = M->controls;
     *rate_milli = M->rate_milli;
     *def_rate_milli = M->def_rate_milli;
-    /* MEDIA-S2 buffered/seekable: whole source is
-       fetched + decoded before playback, so the one
-       honest range is [0, retained]; audio retained
-       can be shorter than duration (60 s cap) */
-    *range_end_ms = M->state != 2 ? -1
-                    : M->kind == 1 ? M->dur_ms
-                                   : M->samples / 8;
+    /* MEDIA-S3: last buffered range end (full
+       multi-range surface via dom_media_ranges) */
+    *range_end_ms = web_buf_last_end(idx);
     return 0;
 }
 /* MEDIA-S2 playbackRate / defaultPlaybackRate.
@@ -42280,10 +43588,29 @@ int dom_video_size(int node, int *w, int *h)
 int dom_media_play(int node)
 {
     int idx = web_media_find(node);
+    struct web_media *M;
     if (idx < 0)
         return -1;
-    if (web_medias[idx].playing)
+    M = &web_medias[idx];
+    if (M->playing)
         return 0;
+    if (M->state == 3)
+        return -1;
+    if (M->state != 2) {
+        /* MEDIA-S3: play() before metadata queues
+           the intent (promise resolves now - stated
+           approximation) and arms the download,
+           preload=none included */
+        M->want_play = 1;
+        if (M->mse_id)
+            return 0;
+        if (!M->url[0])
+            return -1;
+        if (M->state == 0)
+            M->state = 1;
+        web_media_fetch_one(idx);
+        return M->state == 3 ? -1 : 0;
+    }
     if (web_medias[idx].kind == 1)
         return web_video_start(
             idx, web_medias[idx].ended
@@ -42345,46 +43672,581 @@ void dom_media_set_controls(int node, int on)
     if (idx >= 0)
         web_medias[idx].controls = on ? 1 : 0;
 }
-/* src setter / load(): (re)fetch through the poll -
-   the fetch itself is synchronous in this engine, so
-   it runs here, in main-loop-adjacent JS burst
-   context exactly like a script-driven navigation */
+/* src setter / load() (MEDIA-S3): a blob:
+   alexphone-ms-<id> source attaches a MediaSource;
+   any other source resets all streaming state and
+   fetches the first Range chunk synchronously in
+   this JS-burst-adjacent context, exactly like a
+   script-driven navigation; later chunks arrive
+   through the poll pump. load() with no new source
+   refetches the current URL; with a MediaSource
+   attached it is a no-op (appends are kept - the
+   stated subset). */
 void dom_media_load(int node, const char *src_raw)
 {
     static char resolved[WEB_URL_MAX];
+    static char keep[WEB_URL_MAX];
     int idx = web_media_find(node);
     struct web_media *M;
     if (idx < 0) {
         char tagbuf[24];
         dom_tag_name(node, tagbuf, (int)sizeof tagbuf);
         int kind = s_eq(tagbuf, "video") ? 1 : 0;
-        idx = web_media_register(node, src_raw, 0, 0, 0,
-                                 0, kind, 0);
+        idx = web_media_register(node, 0, 0, 0, 0, 0,
+                                 kind, 0);
         if (idx < 0)
             return;
     }
     M = &web_medias[idx];
+    if (src_raw && src_raw[0] == 'b' &&
+        src_raw[1] == 'l' && src_raw[2] == 'o' &&
+        src_raw[3] == 'b' && src_raw[4] == ':' &&
+        src_raw[5] == 'a') {
+        int id = 0, i;
+        const char *q = src_raw;
+        while (*q && !(*q >= '0' && *q <= '9'))
+            q++;
+        for (i = 0; q[i] >= '0' && q[i] <= '9'; i++)
+            id = id * 10 + (q[i] - '0');
+        if (id > 0)
+            dom_mse_attach(node, id);
+        return;
+    }
     if (src_raw && src_raw[0]) {
         if (web_resolve(g_web_url, src_raw,
                         resolved) != 0)
             return;
-        if (M->playing)
-            web_media_stop_tx(idx);
-        web_scopy(M->url, resolved, WEB_URL_MAX);
-    }
-    if (!M->url[0])
+        web_scopy(keep, resolved, WEB_URL_MAX);
+    } else if (M->mse_id) {
         return;
-    if (M->playing)
-        web_media_stop_tx(idx);
+    } else if (M->url[0]) {
+        web_scopy(keep, M->url, WEB_URL_MAX);
+    } else {
+        return;
+    }
+    web_media_clear_stream(idx, 0);
+    web_scopy(M->url, keep, WEB_URL_MAX);
     M->rate_milli = M->def_rate_milli;
     M->state = 1;
-    M->samples = M->dur_ms = M->pos = 0;
-    M->ended = 0;
-    M->vframes = M->vnext = 0;
-    M->vshown = -1;
-    M->vvalid = 0;
-    M->vpos_ms = 0;
     web_media_fetch_one(idx);
+}
+/* MEDIA-S3 multi-range buffered/seekable.
+   seekable is the single [0, duration] range once
+   metadata is known (seeking outside buffered
+   triggers a Range jump / stall - see seek);
+   buffered is the real covered ranges. */
+int dom_media_ranges(int node, int seekable,
+                     int *starts, int *ends, int cap)
+{
+    int idx = web_media_find(node);
+    struct web_media *M;
+    int i, n;
+    if (idx < 0)
+        return 0;
+    M = &web_medias[idx];
+    if (seekable) {
+        if (!M->meta_done || M->dur_ms <= 0 ||
+            cap < 1)
+            return 0;
+        starts[0] = 0;
+        ends[0] = M->dur_ms;
+        return 1;
+    }
+    n = M->buf_nranges < cap ? M->buf_nranges : cap;
+    for (i = 0; i < n; i++) {
+        starts[i] = M->buf_ranges[i][0];
+        ends[i] = M->buf_ranges[i][1];
+    }
+    return n;
+}
+int dom_media_pip_disabled(int node)
+{
+    int idx = web_media_find(node);
+    return idx >= 0 && web_medias[idx].disable_pip;
+}
+void dom_media_set_disable_pip(int node, int on)
+{
+    int idx = web_media_find(node);
+    if (idx >= 0)
+        web_medias[idx].disable_pip = on ? 1 : 0;
+}
+/* MEDIA-S3: JS preload reflection + srcObject
+   detach. preload values 0 auto / 1 metadata /
+   2 none; setting it after metadata only affects
+   later loads (the pump reads it every pass, so
+   auto also resumes a metadata-only download). */
+int dom_media_preload(int node)
+{
+    int idx = web_media_find(node);
+    return idx >= 0 ? web_medias[idx].preload : 0;
+}
+void dom_media_set_preload(int node, int v)
+{
+    int idx = web_media_find(node);
+    if (idx >= 0)
+        web_medias[idx].preload =
+            v == 1 ? 1 : v == 2 ? 2 : 0;
+}
+void dom_media_detach_mse(int node)
+{
+    int idx = web_media_find(node);
+    if (idx < 0)
+        return;
+    web_media_clear_stream(idx, 0);
+    web_medias[idx].state = 0;
+    web_medias[idx].url[0] = 0;
+    g_web_media_dirty = 1;
+}
+/* ---------- MEDIA-S3: MSE host API ---------- */
+static struct web_mse *web_mse_find(int id)
+{
+    int i;
+    for (i = 0; i < 4; i++)
+        if (web_mses[i].id == id && id > 0)
+            return &web_mses[i];
+    return 0;
+}
+int dom_mse_create(void)
+{
+    int i;
+    for (i = 0; i < 4; i++)
+        if (!web_mses[i].id || web_mses[i].ready == 0) {
+            web_mses[i].id = ++g_web_mse_seq;
+            web_mses[i].owner = g_live_id;
+            web_mses[i].idx = -1;
+            web_mses[i].ready = 0;
+            web_mses[i].has_buffer = 0;
+            web_mses[i].mime_kind = 0;
+            web_mses[i].dur_ms = -1;
+            web_mses[i].tsoff_ms = 0;
+            return web_mses[i].id;
+        }
+    return -1;
+}
+int dom_mse_attach(int node, int id)
+{
+    struct web_mse *S = web_mse_find(id);
+    int idx = web_media_find(node);
+    struct web_media *M;
+    if (!S)
+        return -1;
+    if (idx < 0) {
+        char tagbuf[24];
+        dom_tag_name(node, tagbuf, (int)sizeof tagbuf);
+        idx = web_media_register(
+            node, 0, 0, 0, 0, 0,
+            s_eq(tagbuf, "video") ? 1 : 0, 0);
+        if (idx < 0)
+            return -1;
+    }
+    M = &web_medias[idx];
+    if (S->idx >= 0 && S->idx != idx)
+        return -1;
+    if (web_media_claim_vslot(idx) != 0)
+        return -1; /* audio MSE borrows a frame slot */
+    web_media_clear_stream(idx, 0);
+    M->mse_id = id;
+    M->mse_appended = 0;
+    M->nseg = 0;
+    M->mse_dur_ms = S->dur_ms;
+    M->mse_tsoff = S->tsoff_ms;
+    M->mse_has_buffer = S->has_buffer;
+    M->mse_mime_kind = S->mime_kind;
+    M->state = 1;
+    M->load_t0 = rd_cntpct();
+    M->url[0] = 0;
+    S->idx = idx;
+    S->owner = g_live_id;
+    S->ready = 1;
+    u_puts("UI MSE attach id=");
+    u_dec((u64)id);
+    u_puts(" i=");
+    u_dec((u64)idx);
+    u_puts(" node=");
+    u_dec((u64)node);
+    u_putc('\n');
+    g_web_media_dirty = 1;
+    return 0;
+}
+int dom_mse_add_buffer(int id, int mime_kind)
+{
+    struct web_mse *S = web_mse_find(id);
+    struct web_media *M;
+    if (!S || S->ready != 1 || S->idx < 0)
+        return -2;
+    if (S->has_buffer)
+        return -1; /* single merged buffer subset */
+    M = &web_medias[S->idx];
+    if (M->kind == 1 && mime_kind != 1 &&
+        mime_kind != 2)
+        return -1;
+    if (M->kind == 0 && mime_kind != 3 &&
+        mime_kind != 4)
+        return -1;
+    S->has_buffer = 1;
+    S->mime_kind = mime_kind;
+    M->mse_has_buffer = 1;
+    M->mse_mime_kind = mime_kind;
+    u_puts("UI MSE addbuffer id=");
+    u_dec((u64)id);
+    u_puts(" mime=");
+    u_dec((u64)mime_kind);
+    u_putc('\n');
+    return 0;
+}
+int dom_mse_append(int id, const unsigned char *data,
+                   int len)
+{
+    struct web_mse *S = web_mse_find(id);
+    struct web_media *M;
+    int i;
+    if (!S || S->ready != 1 || S->idx < 0 ||
+        !S->has_buffer)
+        return -2;
+    M = &web_medias[S->idx];
+    if (len < 0 || M->mse_appended + len > WEB_SRC_CAP)
+        return -1; /* quota: 2 MiB retained source */
+    if (M->nseg == 0 ||
+        M->seg_off[M->nseg - 1] != M->mse_appended ||
+        M->seg_tsoff[M->nseg - 1] != M->mse_tsoff) {
+        if (M->nseg >= 16)
+            return -1;
+        M->seg_off[M->nseg] = M->mse_appended;
+        M->seg_tsoff[M->nseg] = M->mse_tsoff;
+        M->nseg++;
+    }
+    for (i = 0; i < len; i++)
+        web_media_src[S->idx][M->mse_appended + i] =
+            data[i];
+    M->mse_appended += len;
+    M->bytes = M->mse_appended;
+    web_video_demux_prefix(S->idx);
+    u_puts("UI MSE append id=");
+    u_dec((u64)id);
+    u_puts(" bytes=");
+    u_dec((u64)M->mse_appended);
+    u_puts(" buf_end_ms=");
+    {
+        int e = web_buf_last_end(S->idx);
+        if (e < 0)
+            u_puts("-1");
+        else
+            u_dec((u64)e);
+    }
+    u_puts(" dur_ms=");
+    u_dec((u64)M->dur_ms);
+    u_putc('\n');
+    if (M->state == 3)
+        return -3;
+    return 0;
+}
+int dom_mse_ready(int id)
+{
+    struct web_mse *S = web_mse_find(id);
+    return S ? S->ready : 0;
+}
+int dom_mse_has_buffer(int id)
+{
+    struct web_mse *S = web_mse_find(id);
+    return S ? S->has_buffer : 0;
+}
+int dom_mse_duration_ms(int id)
+{
+    struct web_mse *S = web_mse_find(id);
+    if (!S)
+        return -1;
+    if (S->dur_ms >= 0)
+        return S->dur_ms;
+    if (S->ready == 0)
+        return -1; /* NaN while closed */
+    if (S->ready == 2 && S->idx >= 0) {
+        int e = web_buf_last_end(S->idx);
+        return e >= 0 ? e : 0;
+    }
+    return -2; /* Infinity while open */
+}
+int dom_mse_set_duration(int id, int ms)
+{
+    struct web_mse *S = web_mse_find(id);
+    if (!S || ms < 0)
+        return -1;
+    S->dur_ms = ms;
+    if (S->idx >= 0) {
+        struct web_media *M = &web_medias[S->idx];
+        M->mse_dur_ms = ms;
+        M->dur_ms = ms;
+        M->dur_exact = 1;
+        g_web_media_dirty = 1;
+    }
+    return 0;
+}
+int dom_mse_tsoff(int id)
+{
+    struct web_mse *S = web_mse_find(id);
+    return S ? S->tsoff_ms : 0;
+}
+int dom_mse_set_tsoff(int id, int ms)
+{
+    struct web_mse *S = web_mse_find(id);
+    if (!S)
+        return -1;
+    S->tsoff_ms = ms;
+    if (S->idx >= 0)
+        web_medias[S->idx].mse_tsoff = ms;
+    return 0;
+}
+int dom_mse_end(int id)
+{
+    struct web_mse *S = web_mse_find(id);
+    struct web_media *M;
+    if (!S || S->ready != 1 || S->idx < 0)
+        return -1;
+    S->ready = 2;
+    M = &web_medias[S->idx];
+    M->dl_done = 1;
+    web_video_demux_prefix(S->idx);
+    if (M->mse_dur_ms < 0) {
+        int e = web_buf_last_end(S->idx);
+        if (e > 0)
+            M->dur_ms = e;
+        M->dur_exact = 1;
+    }
+    web_media_queue(S->idx, WEB_MEDIA_EV_CANPLAY);
+    u_puts("UI MSE end id=");
+    u_dec((u64)id);
+    u_puts(" dur_ms=");
+    u_dec((u64)M->dur_ms);
+    u_putc('\n');
+    g_web_media_dirty = 1;
+    return 0;
+}
+int dom_mse_buffered(int id, int *starts, int *ends,
+                     int cap)
+{
+    struct web_mse *S = web_mse_find(id);
+    int i, n;
+    if (!S || S->idx < 0)
+        return 0;
+    n = web_medias[S->idx].buf_nranges;
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        starts[i] = web_medias[S->idx].buf_ranges[i][0];
+        ends[i] = web_medias[S->idx].buf_ranges[i][1];
+    }
+    return n;
+}
+/* SourceBuffer.remove: drop indexed frames/packets
+   in [start,end), recompute buffered; source bytes
+   are retained (a later append reparse can restore
+   the index - stated), PCM in the range is zeroed */
+int dom_mse_remove(int id, int start_ms, int end_ms)
+{
+    struct web_mse *S = web_mse_find(id);
+    struct web_media *M;
+    int i, w;
+    if (!S || S->idx < 0)
+        return -1;
+    M = &web_medias[S->idx];
+    if (M->vslot >= 0) {
+        w = 0;
+        for (i = 0; i < M->vframes; i++) {
+            struct webm_frame F =
+                web_video_frames[M->vslot][i];
+            if (F.time_ms >= start_ms &&
+                F.time_ms < end_ms)
+                continue;
+            web_video_frames[M->vslot][w++] = F;
+        }
+        M->vframes = w;
+        w = 0;
+        for (i = 0; i < M->naudio; i++) {
+            struct webm_frame F =
+                web_video_aframes[M->vslot][i];
+            if (F.time_ms >= start_ms &&
+                F.time_ms < end_ms)
+                continue;
+            web_video_aframes[M->vslot][w++] = F;
+        }
+        M->naudio = w;
+    }
+    M->vnext = 0;
+    M->vshown = -1;
+    M->vpend_ms = -1;
+    M->vfinished = 0;
+    {
+        int a = start_ms * 8, b = end_ms * 8, j;
+        if (a < 0)
+            a = 0;
+        if (b > WEB_MEDIA_SAMPLES)
+            b = WEB_MEDIA_SAMPLES;
+        for (j = a; j < b; j++)
+            web_media_pcm[S->idx][j] = 0;
+    }
+    M->buf_nranges = 0;
+    if (M->kind == 1 && M->vslot >= 0) {
+        for (i = 0; i < M->vframes; i++) {
+            struct webm_frame *F =
+                &web_video_frames[M->vslot][i];
+            int step = 67;
+            if (!web_dl_cover(S->idx, (int)F->off,
+                              (int)F->len))
+                continue;
+            if (i + 1 < M->vframes) {
+                step = web_video_frames[M->vslot]
+                                       [i + 1]
+                                           .time_ms -
+                       F->time_ms;
+                if (step < 1 || step > 1000)
+                    step = 67;
+            }
+            web_buf_add(S->idx, F->time_ms,
+                        F->time_ms + step);
+        }
+    } else if (M->vslot >= 0) {
+        for (i = 0; i < M->naudio; i++) {
+            struct webm_frame *F =
+                &web_video_aframes[M->vslot][i];
+            if (web_dl_cover(S->idx, (int)F->off,
+                             (int)F->len))
+                web_buf_add(S->idx, F->time_ms,
+                            F->time_ms + 24);
+        }
+    }
+    web_buf_sort(S->idx);
+    u_puts("UI MSE remove id=");
+    u_dec((u64)id);
+    u_puts(" start_ms=");
+    u_dec((u64)start_ms);
+    u_puts(" end_ms=");
+    u_dec((u64)end_ms);
+    u_putc('\n');
+    g_web_media_dirty = 1;
+    return 0;
+}
+/* ---------- MEDIA-S3: fullscreen / PiP host --- */
+static int web_fs_valid(int idx)
+{
+    return idx >= 0 && idx < WEB_MAXMEDIA &&
+           web_medias[idx].owner == g_live_id &&
+           g_live_id != 0 &&
+           web_medias[idx].kind == 1 &&
+           web_medias[idx].vslot >= 0;
+}
+int dom_fs_request(int node)
+{
+    int idx = web_media_find(node);
+    if (!web_fs_valid(idx))
+        return -1;
+    if (g_pip_media >= 0 && g_pip_media != idx)
+        dom_pip_exit();
+    if (g_pip_media == idx) {
+        g_pip_media = -1;
+        web_media_queue(idx, WEB_MEDIA_EV_LEAVEPIP);
+        u_puts("UI PIP exit i=");
+        u_dec((u64)idx);
+        u_puts(" node=");
+        u_dec((u64)node);
+        u_putc('\n');
+    }
+    if (g_fs_media != idx) {
+        g_fs_media = idx;
+        web_media_queue(idx, WEB_MEDIA_EV_FSCHANGE);
+        u_puts("UI FS enter i=");
+        u_dec((u64)idx);
+        u_puts(" node=");
+        u_dec((u64)node);
+        u_putc('\n');
+    }
+    draw_browser();
+    present();
+    return 0;
+}
+int dom_fs_exit(void)
+{
+    int idx = g_fs_media;
+    if (idx < 0)
+        return 0;
+    g_fs_media = -1;
+    if (idx < WEB_MAXMEDIA && web_medias[idx].owner) {
+        web_media_queue(idx, WEB_MEDIA_EV_FSCHANGE);
+        u_puts("UI FS exit i=");
+        u_dec((u64)idx);
+        u_puts(" node=");
+        u_dec((u64)web_medias[idx].node);
+        u_putc('\n');
+    }
+    if (g_state == STATE_APP &&
+        app_at(g_app)->page == 25)
+        draw_browser();
+    else
+        draw_current();
+    present();
+    return 0;
+}
+int dom_fs_node(void)
+{
+    if (!web_fs_valid(g_fs_media)) {
+        g_fs_media = -1;
+        return -1;
+    }
+    return web_medias[g_fs_media].node;
+}
+int dom_pip_request(int node)
+{
+    int idx = web_media_find(node);
+    if (!web_fs_valid(idx) ||
+        web_medias[idx].disable_pip)
+        return -1;
+    if (g_fs_media >= 0)
+        dom_fs_exit();
+    if (g_pip_media != idx) {
+        if (g_pip_media >= 0)
+            dom_pip_exit();
+        g_pip_media = idx;
+        web_media_queue(idx, WEB_MEDIA_EV_ENTERPIP);
+        u_puts("UI PIP enter i=");
+        u_dec((u64)idx);
+        u_puts(" node=");
+        u_dec((u64)node);
+        u_putc('\n');
+    }
+    if (g_state == STATE_APP &&
+        app_at(g_app)->page == 25)
+        draw_browser();
+    present();
+    return 0;
+}
+int dom_pip_exit(void)
+{
+    int idx = g_pip_media;
+    if (idx < 0)
+        return 0;
+    g_pip_media = -1;
+    if (idx < WEB_MAXMEDIA && web_medias[idx].owner) {
+        web_media_queue(idx, WEB_MEDIA_EV_LEAVEPIP);
+        u_puts("UI PIP exit i=");
+        u_dec((u64)idx);
+        u_puts(" node=");
+        u_dec((u64)web_medias[idx].node);
+        u_putc('\n');
+    }
+    /* overlay painted into fb: repaint underneath */
+    if (g_state == STATE_APP &&
+        app_at(g_app)->page == 25)
+        draw_browser();
+    else if (g_state != STATE_LOCK)
+        draw_current();
+    present();
+    return 0;
+}
+int dom_pip_node(void)
+{
+    if (!web_fs_valid(g_pip_media)) {
+        g_pip_media = -1;
+        return -1;
+    }
+    return web_medias[g_pip_media].node;
 }
 
 /* FORMS-S1: register one control; returns its index or
@@ -62399,6 +64261,260 @@ static const char *web_tab_label(int i)
     return "起始页";
 }
 
+
+/* MEDIA-S3: one video paint path for inline,
+   fullscreen and PiP. mode 0 inline (controls iff
+   the attribute is present, FS/PiP buttons top
+   right), 1 fullscreen (controls always, exit/PiP
+   buttons), 2 PiP (picture only; chrome painted by
+   web_pip_paint). Letterbox = object-fit contain. */
+static void web_video_paint(int idx, int x0, int y0,
+                            int bw, int lh,
+                            int clip_top, int clip_bot,
+                            int mode)
+{
+    struct web_media *M = &web_medias[idx];
+    int sw = 0, sh = 0, fw, fh, fx, fy;
+    int r, c, pos_ms, dur_ms;
+    int show_poster = M->pw > 0 && !M->playing &&
+                      web_media_pos_ms(idx) == 0 &&
+                      M->state != 3;
+    fill_rect(x0, y0, bw, lh, PX(0, 0, 0));
+    if (show_poster) {
+        sw = M->pw;
+        sh = M->ph;
+    } else if (M->vvalid) {
+        sw = M->vw;
+        sh = M->vh;
+    }
+    if (sw > 0 && sh > 0 && M->vslot >= 0) {
+        fw = bw;
+        fh = bw * sh / sw;
+        if (fh > lh) {
+            fh = lh;
+            fw = lh * sw / sh;
+        }
+        if (fw < 1)
+            fw = 1;
+        if (fh < 1)
+            fh = 1;
+        fx = x0 + (bw - fw) / 2;
+        fy = y0 + (lh - fh) / 2;
+        for (r = 0; r < fh && fy + r < clip_bot; r++) {
+            const u16 *srow =
+                (show_poster ? web_video_poster
+                             : web_video_frame)[M->vslot] +
+                (r * sh / fh) * VP8DEC_MAXW;
+            u32 *drow;
+            if (fy + r < clip_top)
+                continue;
+            drow = &fb[(fy + r) * UI_W + fx];
+            for (c = 0; c < fw; c++) {
+                u32 v = srow[c * sw / fw];
+                u32 r5 = (v >> 11) & 31;
+                u32 g6 = (v >> 5) & 63;
+                u32 b5 = v & 31;
+                drow[c] = PX((r5 << 3) | (r5 >> 2),
+                             (g6 << 2) | (g6 >> 4),
+                             (b5 << 3) | (b5 >> 2));
+            }
+        }
+    } else if (M->state == 3) {
+        draw_text_n(x0 + 20, y0 + 20, 1,
+                    PX(248, 113, 113), "无法播放", 12, 0);
+    }
+    pos_ms = web_media_pos_ms(idx);
+    dur_ms = M->dur_ms;
+    if (mode != 2 && (M->controls || mode == 1)) {
+        int cy = y0 + lh - 96;
+        int track_x = x0 + 104;
+        int track_w = bw - 104 - 350;
+        char tb[32];
+        int tn = 0, ps, ds;
+        if (track_w < 40)
+            track_w = 40;
+        fill_rect(x0, cy, bw, 96, PX(15, 23, 42));
+        fill_round_rect(x0 + 14, cy + 18, 60, 60, 30,
+                        M->state == 2
+                            ? PX(37, 99, 235)
+                            : PX(51, 65, 85));
+        if (M->playing) {
+            fill_rect(x0 + 34, cy + 34, 8, 28,
+                      COL_WHITE);
+            fill_rect(x0 + 48, cy + 34, 8, 28,
+                      COL_WHITE);
+        } else {
+            for (r = 0; r < 28; r++) {
+                int half = r < 14 ? r : 27 - r;
+                fill_rect(x0 + 36, cy + 34 + r,
+                          4 + half, 1, COL_WHITE);
+            }
+        }
+        fill_round_rect(track_x, cy + 42, track_w, 12,
+                        6, PX(51, 65, 85));
+        /* buffered ranges under the playhead fill */
+        if (dur_ms > 0) {
+            int bi;
+            for (bi = 0; bi < M->buf_nranges; bi++) {
+                int bx = track_x +
+                         track_w *
+                             M->buf_ranges[bi][0] /
+                             dur_ms;
+                int bw2 = track_w *
+                          (M->buf_ranges[bi][1] -
+                           M->buf_ranges[bi][0]) /
+                          dur_ms;
+                if (bw2 > 0)
+                    fill_rect(bx, cy + 42, bw2, 12,
+                              PX(100, 116, 139));
+            }
+        }
+        if (dur_ms > 0 && pos_ms > 0) {
+            int fw2 = track_w * pos_ms / dur_ms;
+            if (fw2 > track_w)
+                fw2 = track_w;
+            if (fw2 > 0)
+                fill_round_rect(track_x, cy + 42, fw2,
+                                12, 6, PX(59, 130, 246));
+            fill_round_rect(track_x + fw2 - 9, cy + 39,
+                            18, 18, 9, COL_WHITE);
+        }
+        ps = pos_ms / 1000;
+        ds = dur_ms / 1000;
+        tb[tn++] = (char)('0' + ps / 600);
+        tb[tn++] = (char)('0' + (ps / 60) % 10);
+        tb[tn++] = ':';
+        tb[tn++] = (char)('0' + (ps % 60) / 10);
+        tb[tn++] = (char)('0' + ps % 10);
+        tb[tn++] = ' ';
+        tb[tn++] = '/';
+        tb[tn++] = ' ';
+        tb[tn++] = (char)('0' + ds / 600);
+        tb[tn++] = (char)('0' + (ds / 60) % 10);
+        tb[tn++] = ':';
+        tb[tn++] = (char)('0' + (ds % 60) / 10);
+        tb[tn++] = (char)('0' + ds % 10);
+        tb[tn] = 0;
+        draw_text_n(x0 + bw - 330, cy + 30, 1,
+                    PX(226, 232, 240), tb, tn, 0);
+    } else if (mode == 0 && !M->playing &&
+               M->state == 2) {
+        int cx = x0 + bw / 2;
+        int cy2 = y0 + lh / 2;
+        fill_round_rect(cx - 44, cy2 - 44, 88, 88, 44,
+                        PX(37, 99, 235));
+        for (r = 0; r < 44; r++) {
+            int half = r < 22 ? r : 43 - r;
+            fill_rect(cx - 14, cy2 - 22 + r, 6 + half,
+                      1, COL_WHITE);
+        }
+    }
+    if (mode == 0 && lh >= 220) {
+        fill_round_rect(x0 + bw - 96, y0 + 12, 84, 76,
+                        16, PX(15, 23, 42));
+        draw_text_c(x0 + bw - 54, y0 + 34, 1,
+                    COL_WHITE, "FS");
+        if (!M->disable_pip) {
+            fill_round_rect(x0 + bw - 192, y0 + 12, 84,
+                            76, 16, PX(15, 23, 42));
+            draw_text_c(x0 + bw - 150, y0 + 34, 1,
+                        COL_WHITE, "PiP");
+        }
+    }
+    if (mode == 1) {
+        fill_round_rect(x0 + bw - 96, y0 + 12, 84, 76,
+                        16, PX(15, 23, 42));
+        draw_text_c(x0 + bw - 54, y0 + 34, 1,
+                    COL_WHITE, "X");
+        if (!M->disable_pip) {
+            fill_round_rect(x0 + bw - 192, y0 + 12, 84,
+                            76, 16, PX(15, 23, 42));
+            draw_text_c(x0 + bw - 150, y0 + 34, 1,
+                        COL_WHITE, "PiP");
+        }
+    }
+}
+#define WEB_PIP_X 564
+#define WEB_PIP_Y 1974
+#define WEB_PIP_W 480
+#define WEB_PIP_H 270
+static void web_pip_paint(void)
+{
+    int idx = g_pip_media;
+    if (idx < 0 || g_state == STATE_LOCK ||
+        g_state == STATE_SHADE ||
+        g_state == STATE_RECENTS || g_alarm_ring >= 0)
+        return;
+    if (!web_fs_valid(idx)) {
+        g_pip_media = -1;
+        return;
+    }
+    fill_rect(WEB_PIP_X - 4, WEB_PIP_Y - 4,
+              WEB_PIP_W + 8, WEB_PIP_H + 8,
+              PX(59, 130, 246));
+    web_video_paint(idx, WEB_PIP_X, WEB_PIP_Y,
+                    WEB_PIP_W, WEB_PIP_H, 0, UI_H, 2);
+    fill_round_rect(WEB_PIP_X + WEB_PIP_W - 76,
+                    WEB_PIP_Y + 8, 68, 64, 14,
+                    PX(15, 23, 42));
+    draw_text_c(WEB_PIP_X + WEB_PIP_W - 42,
+                WEB_PIP_Y + 28, 1, COL_WHITE, "X");
+    fill_round_rect(WEB_PIP_X + WEB_PIP_W - 152,
+                    WEB_PIP_Y + 8, 68, 64, 14,
+                    PX(15, 23, 42));
+    draw_text_c(WEB_PIP_X + WEB_PIP_W - 118,
+                WEB_PIP_Y + 28, 1, COL_WHITE, "FS");
+}
+/* PiP tap: 1 consumed. Close/expand buttons top
+   right; elsewhere toggles playback. */
+static int web_pip_tap(int tx, int ty)
+{
+    int idx = g_pip_media;
+    struct web_media *M;
+    if (idx < 0 || tx < WEB_PIP_X ||
+        tx >= WEB_PIP_X + WEB_PIP_W || ty < WEB_PIP_Y ||
+        ty >= WEB_PIP_Y + WEB_PIP_H)
+        return 0;
+    M = &web_medias[idx];
+    if (ty < WEB_PIP_Y + 80 &&
+        tx >= WEB_PIP_X + WEB_PIP_W - 80) {
+        dom_pip_exit();
+    } else if (ty < WEB_PIP_Y + 80 &&
+               tx >= WEB_PIP_X + WEB_PIP_W - 160) {
+        dom_fs_request(M->node);
+    } else if (M->playing) {
+        web_media_pause(idx);
+        present();
+    } else {
+        web_video_start(idx,
+                        M->ended ? 0 : M->vpos_ms);
+        present();
+    }
+    if (M->node > 0)
+        js_dom_click(M->node);
+    return 1;
+}
+static int web_fs_tap(int tx, int ty)
+{
+    int idx = g_fs_media;
+    struct web_media *M;
+    if (idx < 0)
+        return 0;
+    M = &web_medias[idx];
+    if (ty < 100 && tx >= UI_W - 100) {
+        dom_fs_exit();
+    } else if (ty < 100 && tx >= UI_W - 196 &&
+               !M->disable_pip) {
+        dom_pip_request(M->node);
+    } else {
+        web_media_tap(idx, tx, ty, 0, 0, UI_W, UI_H);
+        return 1;
+    }
+    if (M->node > 0)
+        js_dom_click(M->node);
+    return 1;
+}
+
 static void draw_browser_header(void)
 {
     int i, cw = web_tab_chip_w();
@@ -62433,6 +64549,17 @@ static void draw_browser_header(void)
 static void draw_browser(void)
 {
     int can_back = g_web_hist_i > 0;
+    /* MEDIA-S3: fullscreen video owns the panel -
+       no header, toolbar or status bar */
+    if (g_fs_media >= 0) {
+        if (web_fs_valid(g_fs_media)) {
+            g_web_nhits = 0;
+            web_video_paint(g_fs_media, 0, 0, UI_W,
+                            UI_H, 0, UI_H, 1);
+            return;
+        }
+        g_fs_media = -1;
+    }
     int can_fwd = g_web_hist_i + 1 < g_web_hist_n;
     /* FORMS-S2: the dropdown anchor is this frame's
        business - the select's draw below re-records it */
@@ -62989,21 +65116,8 @@ static void draw_browser(void)
                         }
                     }
                 } else if (L->img == 4 && L->media >= 0) {
-                    /* VIDEO-S1: the video box - poster
-                       or current frame letterboxed
-                       (object-fit: contain), native
-                       controls overlaying the bottom
-                       96px strip when present. Tap
-                       geometry mirrors web_media_tap. */
-                    struct web_media *M =
-                        &web_medias[L->media];
+                    /* VIDEO-S1/MEDIA-S3: shared paint */
                     int bw = L->lw;
-                    int sw = 0, sh = 0, fw, fh, fx, fy;
-                    int r, c, pos_ms, dur_ms;
-                    int show_poster =
-                        M->pw > 0 && !M->playing &&
-                        web_media_pos_ms(L->media) == 0 &&
-                        M->state != 3;
                     if (g_web_nhits < WEB_MAXHITS) {
                         struct web_hitrect *h =
                             &web_hits[g_web_nhits++];
@@ -63017,154 +65131,9 @@ static void draw_browser(void)
                         h->node = -1;
                         h->media = L->media;
                     }
-                    fill_rect(lx0, y, bw, lh, PX(0, 0, 0));
-                    if (show_poster) {
-                        sw = M->pw;
-                        sh = M->ph;
-                    } else if (M->vvalid) {
-                        sw = M->vw;
-                        sh = M->vh;
-                    }
-                    if (sw > 0 && sh > 0 &&
-                        M->vslot >= 0) {
-                        fw = bw;
-                        fh = bw * sh / sw;
-                        if (fh > lh) {
-                            fh = lh;
-                            fw = lh * sw / sh;
-                        }
-                        if (fw < 1)
-                            fw = 1;
-                        if (fh < 1)
-                            fh = 1;
-                        fx = lx0 + (bw - fw) / 2;
-                        fy = y + (lh - fh) / 2;
-                        for (r = 0; r < fh &&
-                                    fy + r < WEB_BOT;
-                             r++) {
-                            const u16 *srow =
-                                (show_poster
-                                     ? web_video_poster
-                                     : web_video_frame)
-                                    [M->vslot] +
-                                (r * sh / fh) *
-                                    VP8DEC_MAXW;
-                            u32 *drow;
-                            if (fy + r < WEB_TOP)
-                                continue;
-                            drow = &fb[(fy + r) * UI_W +
-                                       fx];
-                            for (c = 0; c < fw; c++) {
-                                u32 v =
-                                    srow[c * sw / fw];
-                                u32 r5 = (v >> 11) & 31;
-                                u32 g6 = (v >> 5) & 63;
-                                u32 b5 = v & 31;
-                                drow[c] = PX(
-                                    (r5 << 3) | (r5 >> 2),
-                                    (g6 << 2) | (g6 >> 4),
-                                    (b5 << 3) | (b5 >> 2));
-                            }
-                        }
-                    } else if (M->state == 3) {
-                        draw_text_n(lx0 + 20, y + 20, 1,
-                                    PX(248, 113, 113),
-                                    "无法播放", 12, 0);
-                    }
-                    pos_ms = web_media_pos_ms(L->media);
-                    dur_ms = M->dur_ms;
-                    if (M->controls) {
-                        int cy = y + lh - 96;
-                        int track_x = lx0 + 104;
-                        int track_w = bw - 104 - 350;
-                        char tb[32];
-                        int tn = 0, ps, ds;
-                        if (track_w < 40)
-                            track_w = 40;
-                        fill_rect(lx0, cy, bw, 96,
-                                  PX(15, 23, 42));
-                        fill_round_rect(
-                            lx0 + 14, cy + 18, 60, 60, 30,
-                            M->state == 2
-                                ? PX(37, 99, 235)
-                                : PX(51, 65, 85));
-                        if (M->playing) {
-                            fill_rect(lx0 + 34, cy + 34,
-                                      8, 28, COL_WHITE);
-                            fill_rect(lx0 + 48, cy + 34,
-                                      8, 28, COL_WHITE);
-                        } else {
-                            for (r = 0; r < 28; r++) {
-                                int half = r < 14
-                                               ? r
-                                               : 27 - r;
-                                fill_rect(lx0 + 36,
-                                          cy + 34 + r,
-                                          4 + half, 1,
-                                          COL_WHITE);
-                            }
-                        }
-                        fill_round_rect(track_x, cy + 42,
-                                        track_w, 12, 6,
-                                        PX(51, 65, 85));
-                        if (dur_ms > 0 && pos_ms > 0) {
-                            int fw2 = track_w * pos_ms /
-                                      dur_ms;
-                            if (fw2 > track_w)
-                                fw2 = track_w;
-                            if (fw2 > 0)
-                                fill_round_rect(
-                                    track_x, cy + 42,
-                                    fw2, 12, 6,
-                                    PX(59, 130, 246));
-                            fill_round_rect(
-                                track_x + fw2 - 9,
-                                cy + 39, 18, 18, 9,
-                                COL_WHITE);
-                        }
-                        ps = pos_ms / 1000;
-                        ds = dur_ms / 1000;
-                        tb[tn++] =
-                            (char)('0' + ps / 600);
-                        tb[tn++] =
-                            (char)('0' + (ps / 60) % 10);
-                        tb[tn++] = ':';
-                        tb[tn++] =
-                            (char)('0' + (ps % 60) / 10);
-                        tb[tn++] =
-                            (char)('0' + ps % 10);
-                        tb[tn++] = ' ';
-                        tb[tn++] = '/';
-                        tb[tn++] = ' ';
-                        tb[tn++] =
-                            (char)('0' + ds / 600);
-                        tb[tn++] =
-                            (char)('0' + (ds / 60) % 10);
-                        tb[tn++] = ':';
-                        tb[tn++] =
-                            (char)('0' + (ds % 60) / 10);
-                        tb[tn++] =
-                            (char)('0' + ds % 10);
-                        tb[tn] = 0;
-                        draw_text_n(lx0 + bw - 330,
-                                    cy + 30, 1,
-                                    PX(226, 232, 240),
-                                    tb, tn, 0);
-                    } else if (!M->playing &&
-                               M->state == 2) {
-                        /* center play affordance */
-                        int cx = lx0 + bw / 2;
-                        int cy2 = y + lh / 2;
-                        fill_round_rect(cx - 44, cy2 - 44,
-                                        88, 88, 44,
-                                        PX(37, 99, 235));
-                        for (r = 0; r < 44; r++) {
-                            int half = r < 22 ? r : 43 - r;
-                            fill_rect(cx - 14, cy2 - 22 + r,
-                                      6 + half, 1,
-                                      COL_WHITE);
-                        }
-                    }
+                    web_video_paint(L->media, lx0, y, bw,
+                                    lh, WEB_TOP, WEB_BOT,
+                                    0);
                 } else if (L->img == 3 && L->media >= 0) {
                     /* MEDIA-S1: native controls - play /
                        pause button, progress track with
@@ -65573,6 +67542,8 @@ static void draw_current(void)
             draw_games();
         else if (app_at(g_app)->page == 24)
             draw_health();
+        else if (app_at(g_app)->page == 25)
+            draw_browser();
         else if (app_at(g_app)->page == 26)
             draw_music();
         else if (app_at(g_app)->page == 27)
@@ -66884,6 +68855,25 @@ static int snd_tx_begin(const u8 *src, int total, int mode)
     g_snd_tx_bytes = total;
     g_snd_tx_off = (int)(src - snd_stage);
     g_snd_tx_mode = mode;
+    return 0;
+}
+
+/* MEDIA-S3: grow a live media TX stream in place.
+   The refill path posts periods from the source
+   buffer as slots free, so raising the byte total
+   (after rendering the new tail into the buffer)
+   extends playback gaplessly - the progressive-
+   download / MSE append path. Returns 0 when the
+   stream was live and extended. */
+static int snd_tx_extend(int total)
+{
+    if (g_snd_tx_mode != 6)
+        return -1;
+    if (total <= g_snd_tx_bytes)
+        return 0;
+    if (g_snd_tx_done >= g_snd_tx_posted)
+        return -1; /* already drained */
+    g_snd_tx_bytes = total;
     return 0;
 }
 
@@ -71353,7 +73343,15 @@ void ui_main(const void *dtb_ptr)
            panel are the panel's, not the map's. A finished
            drag on the map page leaves a marker in the log. */
         if (ev_drag_dx || ev_drag_dy) {
-            if (g_state == STATE_APP &&
+            if (g_fs_media >= 0 ||
+                (g_pip_media >= 0 &&
+                 g_ges_x0 >= WEB_PIP_X &&
+                 g_ges_x0 < WEB_PIP_X + WEB_PIP_W &&
+                 g_ges_y0 >= WEB_PIP_Y &&
+                 g_ges_y0 < WEB_PIP_Y + WEB_PIP_H)) {
+                /* MEDIA-S3: drags do not scroll under
+                   fullscreen / a PiP-origin drag */
+            } else if (g_state == STATE_APP &&
                 app_at(g_app)->page == 11) {
                 if (g_map_sheet == 1 || g_map_sheet == 2)
                     map_list_scroll(ev_drag_dy);
@@ -71553,6 +73551,14 @@ void ui_main(const void *dtb_ptr)
             if (g_alarm_ring >= 0) {
                 /* a ringing alarm eats any tap: dismissed */
                 alarm_dismiss();
+            } else if (g_fs_media >= 0 &&
+                       g_state != STATE_LOCK) {
+                web_fs_tap(tx, ty);
+            } else if (g_pip_media >= 0 &&
+                       g_state != STATE_LOCK &&
+                       g_state != STATE_SHADE &&
+                       web_pip_tap(tx, ty)) {
+                /* MEDIA-S3 PiP consumed the tap */
             } else if (ime_bar_tap(tx, ty)) {
                 /* IME-S1: the candidate bar eats its taps */
             } else if (g_state == STATE_HOME) {
@@ -71734,6 +73740,12 @@ void ui_main(const void *dtb_ptr)
             } else if (g_state == STATE_SHADE) {
                 if (g == 1 || g == 2)
                     close_shade();
+            } else if (g_fs_media >= 0) {
+                if (g == 1 || g == 2) {
+                    u_puts("UI GESTURE fs-exit\n");
+                    dom_fs_exit();
+                }
+                /* shade gesture suppressed in fs */
             } else if (g == 3) {
                 u_puts("UI GESTURE shade\n");
                 open_shade();
@@ -71792,6 +73804,8 @@ void ui_main(const void *dtb_ptr)
             ev_esc = 0;
             if (g_alarm_ring >= 0)
                 alarm_dismiss();
+            else if (g_fs_media >= 0)
+                dom_fs_exit();
             else if (g_state == STATE_APP || g_state == STATE_RECENTS)
                 go_home();
             else if (g_state == STATE_SHADE)

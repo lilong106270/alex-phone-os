@@ -84,6 +84,29 @@ int media_decode(const unsigned char *data, int len,
                  short *out, int cap, int out_rate,
                  struct media_info *info);
 
+/* MEDIA-S3: prefix form for progressive download.
+   The input may be a truncated prefix of the full
+   source: complete frames decode, a truncated tail
+   frame is dropped instead of failing the whole
+   decode (FLAC/M4A needed this; MP3/ADTS/Ogg/WAV
+   already behaved so - host-measured 2026-12-15).
+   info.dur_ms still reports the container duration
+   when headers carry it, else the prefix span.
+   Whole-file corruption semantics of media_decode
+   are unchanged. */
+int media_decode_partial(const unsigned char *data,
+                         int len, short *out, int cap,
+                         int out_rate,
+                         struct media_info *info);
+int media_decode_flac_partial(const unsigned char *data,
+                              int len, short *out,
+                              int cap, int out_rate,
+                              struct media_info *info);
+int media_decode_aac_partial(const unsigned char *data,
+                             int len, short *out,
+                             int cap, int out_rate,
+                             struct media_info *info);
+
 /* OPUS-S1: decode a bare Opus packet sequence (the
    WebM audio track form). pkts index into src; the
    layout matches webmdec.h's struct webm_frame so
