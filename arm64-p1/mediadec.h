@@ -39,7 +39,8 @@
  *        codebooks 1..11, M/S + intensity stereo,
  *        PNS, TNS, pulse, sine/KBD windows.
  *        AAC-S1; decoder in aacdec.c, same float
- *        TU group. Main/SSR/LTP/HE-AAC refused.
+ *        TU group. HE-AAC v1/v2 (SBR/PS) added AAC-S2;
+ *        Main/SSR/LTP refused.
  *
  * This file is compiled WITHOUT -mgeneral-regs-only (the
  * QuickJS group's flags): ui.c itself is integer-only, so
@@ -148,5 +149,22 @@ int media_decode_aac(const unsigned char *data,
                      int len, short *out, int cap,
                      int out_rate,
                      struct media_info *info);
+
+/* VIDEO-S2: bare AAC packet sequence (the MP4
+   audio track form). pkts index into src (layout
+   matches mp4dec.h struct mp4_frame); asc is the
+   AudioSpecificConfig from the esds
+   DecoderSpecificInfo. Packets decode in order
+   (AAC has no reorder); priming samples are not
+   trimmed (AAC-S1 precedent). Same output
+   contract as media_decode. */
+int media_decode_aac_packets(const unsigned char *src,
+                             const struct media_pkt *pkts,
+                             int npkts,
+                             const unsigned char *asc,
+                             int asc_len,
+                             short *out, int cap,
+                             int out_rate,
+                             struct media_info *info);
 
 #endif /* MEDIADEC_H */

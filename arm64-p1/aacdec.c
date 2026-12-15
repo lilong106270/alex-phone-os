@@ -4431,3 +4431,71 @@ int media_decode_aac(const unsigned char *data, int len,
                                out_rate, info);
     return MEDIA_EUNKNOWN;
 }
+
+/* VIDEO-S2: bare AAC packet sequence (MP4 audio
+   track). asc = AudioSpecificConfig. */
+int media_decode_aac_packets(const unsigned char *src,
+                             const struct media_pkt *pkts,
+                             int npkts,
+                             const unsigned char *asc,
+                             int asc_len,
+                             short *out, int cap,
+                             int out_rate,
+                             struct media_info *info)
+{
+    struct mp4_info mi;
+    struct media_info local;
+    struct aresamp rs;
+    int rc, i;
+    if (!info)
+        info = &local;
+    memset(&mi, 0, sizeof(mi));
+    rc = parse_asc(asc, asc_len, &mi);
+    if (rc)
+        return rc;
+    if (!mi.channels)
+        mi.channels = 2;
+    aac_tables_init();
+    dec_reset(&g_dec, mi.rate_idx, mi.channels);
+    g_dec.rate = mi.rate;
+    g_dec.aot = mi.aot;
+    if (mi.sbr_active) {
+        g_dec.sbr_active = 1;
+        g_sbr.active = 1;
+        g_dec.ps_active = mi.ps_active;
+        g_dec.downsampled = mi.downsampled;
+        g_dec.out_rate = mi.ext_rate;
+        g_dec.out_channels = mi.ps_active
+            ? 2 : mi.channels;
+    } else {
+        g_dec.out_rate = mi.rate;
+        g_dec.out_channels = mi.channels;
+    }
+    for (i = 0; i < npkts; i++) {
+        if (out || i == 0) {
+            rc = decode_raw_block(
+                &g_dec, src + pkts[i].off,
+                (int)pkts[i].len, &g_fo);
+            if (rc)
+                return i ? MEDIA_ECORRUPT : rc;
+            if (out) {
+                if (i == 0)
+                    ars_init(&rs, g_dec.out_rate,
+                             out_rate, out, cap);
+                feed_frame(&rs, &g_fo);
+            }
+        }
+    }
+    if (!npkts)
+        return MEDIA_ECORRUPT;
+    info->fmt = MEDIA_FMT_AAC;
+    info->rate = g_dec.out_rate;
+    info->channels = g_dec.out_channels;
+    info->frames = npkts *
+        (g_dec.sbr_active
+             ? (g_dec.downsampled ? 1024 : 2048)
+             : 1024);
+    info->dur_ms = (int)((long)info->frames * 1000 /
+                         g_dec.out_rate);
+    return out ? rs.n : 0;
+}

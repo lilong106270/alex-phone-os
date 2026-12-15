@@ -5998,6 +5998,14 @@ static JSValue js_el_media_canplay(JSContext *ctx,
     static const char *const webm_codecs[] = {
         "vp8", "opus", "vorbis", 0
     };
+    /* VIDEO-S2: "avc1" is a prefix sentinel - any
+       avc1.PPCCLL with a supported profile byte
+       (66 Baseline, 77 Main, 88 Extended, 100 High)
+       counts; mp4a AAC companions as audio side */
+    static const char *const mp4_codecs[] = {
+        "avc1", "mp4a.40.2", "mp4a.40.5",
+        "mp4a.40.29", 0
+    };
     const char *const *allowed = 0;
     const char *answer = "";
     int implied = 0; /* mime names the codec itself */
@@ -6052,6 +6060,11 @@ static JSValue js_el_media_canplay(JSContext *ctx,
     } else {
         if (js_mime_tok_eq(type, tlen, "video/webm"))
             allowed = webm_codecs;
+        else if (js_mime_tok_eq(type, tlen,
+                                "video/mp4") ||
+                 js_mime_tok_eq(type, tlen,
+                                "video/x-m4v"))
+            allowed = mp4_codecs;
     }
     if (!allowed)
         goto done;
@@ -6101,7 +6114,8 @@ static JSValue js_el_media_canplay(JSContext *ctx,
            additionally needs vp8 present (an audio-only
            webm does not play in <video> here) */
         {
-            int saw_vp8 = 0, ok = 1, pos = 0;
+            int saw_vp8 = 0, saw_avc1 = 0, ok = 1,
+                pos = 0;
             while (pos <= clen) {
                 int end = pos, a, b, found = 0;
                 while (end < clen && codecs[end] != ',')
@@ -6125,6 +6139,41 @@ static JSValue js_el_media_canplay(JSContext *ctx,
                     if (js_mime_tok_eq(codecs + a, b - a,
                                        "vp8"))
                         saw_vp8 = 1;
+                    /* avc1.PPCCLL: profile byte PP is
+                       hex; Baseline/Main/Extended/
+                       High 8-bit 4:2:0 only - High10
+                       (110), High422 (122), High444
+                       (244) and friends refuse */
+                    if (allowed == mp4_codecs &&
+                        b - a >= 11 &&
+                        js_mime_tok_eq(codecs + a, 5,
+                                       "avc1.")) {
+                        int pp = 0, k, hexok = 1;
+                        for (k = 0; k < 2; k++) {
+                            char c = codecs[a + 5 + k];
+                            pp <<= 4;
+                            if (c >= '0' && c <= '9')
+                                pp |= c - '0';
+                            else if (c >= 'a' &&
+                                     c <= 'f')
+                                pp |= c - 'a' + 10;
+                            else if (c >= 'A' &&
+                                     c <= 'F')
+                                pp |= c - 'A' + 10;
+                            else
+                                hexok = 0;
+                        }
+                        if (hexok &&
+                            (pp == 66 || pp == 77 ||
+                             pp == 88 || pp == 100)) {
+                            found = 1;
+                            saw_avc1 = 1;
+                        }
+                    }
+                    if (allowed == mp4_codecs &&
+                        js_mime_tok_eq(codecs + a, b - a,
+                                       "avc1"))
+                        saw_avc1 = 1;
                     if (!found)
                         ok = 0;
                 }
@@ -6132,7 +6181,8 @@ static JSValue js_el_media_canplay(JSContext *ctx,
                     break;
                 pos = end + 1;
             }
-            if (ok && (!is_video || saw_vp8))
+            if (ok && (!is_video || saw_vp8 ||
+                       saw_avc1))
                 answer = "probably";
         }
     }

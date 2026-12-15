@@ -3855,6 +3855,8 @@ static void uninstall_app(int slot)
 #include "webpdec.h"
 #include "webmdec.h" /* VIDEO-S1 */
 #include "vp8dec.h"  /* VIDEO-S1 */
+#include "mp4dec.h"  /* VIDEO-S2 */
+#include "h264dec.h" /* VIDEO-S2 */
 #include "ime_data.h" /* IME-S1: generated pinyin dictionary */
 #include "gif_test_data.h"
 #include "gifanim_test_data.h"
@@ -21954,6 +21956,14 @@ struct web_media {
                         because playback ran ahead */
     int pw, ph;      /* poster size, 0 = no poster */
     char poster_url[WEB_URL_MAX];
+    int vcodec;     /* VIDEO-S2: 8 = VP8/WebM,
+                       9 = H.264/MP4 */
+    int vshown_ms;  /* H.264: pts of shown frame */
+    int vpend_ms;   /* H.264: pts held in scratch,
+                       -1 = none */
+    int vfinished;  /* H.264: stream flushed */
+    int vavcc_off, vavcc_len; /* avcC in source */
+    int vlen_size;  /* NAL length size 1/2/4 */
     int vaudio;      /* OPUS-S1: opus track decoded
                         into web_media_pcm[idx]
                         (samples valid), TX plays it
@@ -21981,6 +21991,9 @@ static struct webm_frame
 static struct webm_frame /* OPUS-S1 audio index */
     web_video_aframes[WEB_MAXVIDEO][WEBM_MAXAFRAMES];
 static struct vp8dec web_video_dec[WEB_MAXVIDEO];
+static struct h264dec web_video_h264[WEB_MAXVIDEO];
+static u16 web_video_scratch[VP8DEC_MAXW *
+                             VP8DEC_MAXH];
 static u16 web_video_frame[WEB_MAXVIDEO]
                           [VP8DEC_MAXW * VP8DEC_MAXH];
 static u16 web_video_poster[WEB_MAXVIDEO]
@@ -40380,7 +40393,8 @@ void dom_tag_name(int n, char *buf, int cap);
    keeps playing, no sound device = silent video
    (play() still resolves). Vorbis/other audio is
    reported in the load marker and skipped (stated).
-   MP4/H.264 and VP9 are refused by the demuxer.
+   VIDEO-S2: MP4/H.264+AAC plays the same way;
+   VP9/HEVC are refused by the demuxers.
    Seek re-decodes from the nearest keyframe at or
    before the target. */
 static void web_video_perf_marker(int idx)
@@ -40400,6 +40414,117 @@ static void web_video_perf_marker(int idx)
     u_dec((u64)M->vdrop);
     u_putc('\n');
 }
+/* VIDEO-S2 H.264: samples are in decode order with
+   presentation pts; feed until the reorder queue
+   yields a frame past target_ms, holding that one
+   frame in scratch until its time comes (outputs
+   always land in scratch first so a future frame
+   never overwrites the shown one). Seek back
+   (target before the shown frame) re-syncs at the
+   nearest sync sample at/before target and resets
+   the decoder (avcC re-applied). */
+static void web_video_scratch_show(int idx)
+{
+    struct web_media *M = &web_medias[idx];
+    int r, c;
+    for (r = 0; r < M->vh; r++)
+        for (c = 0; c < M->vw; c++)
+            web_video_frame[M->vslot]
+                           [r * VP8DEC_MAXW + c] =
+                web_video_scratch[r * VP8DEC_MAXW + c];
+}
+static int web_video_decode_to_h264(int idx,
+                                    int target_ms)
+{
+    struct web_media *M = &web_medias[idx];
+    struct webm_frame *fr = web_video_frames[M->vslot];
+    struct h264dec *dec = &web_video_h264[M->vslot];
+    int shown_here = 0;
+    if (target_ms < M->vshown_ms ||
+        (M->vnext == 0 && !M->vvalid &&
+         M->vpend_ms < 0)) {
+        int k = 0, i, ls;
+        for (i = 0; i < M->vframes; i++)
+            if (fr[i].key && fr[i].time_ms <= target_ms)
+                k = i;
+        h264dec_init(dec);
+        ls = h264dec_extradata(
+            dec, web_video_src[M->vslot] + M->vavcc_off,
+            M->vavcc_len);
+        if (ls < 0)
+            return ls;
+        M->vlen_size = ls;
+        M->vnext = k;
+        M->vshown = -1;
+        M->vshown_ms = -1;
+        M->vpend_ms = -1;
+        M->vvalid = 0;
+        M->vfinished = 0;
+    }
+    if (M->vpend_ms >= 0 && target_ms >= M->vpend_ms) {
+        web_video_scratch_show(idx);
+        M->vshown_ms = M->vpend_ms;
+        M->vpend_ms = -1;
+        M->vvalid = 1;
+        shown_here = 1;
+    }
+    while (M->vpend_ms < 0) {
+        int pts = 0, w = 0, h = 0, got;
+        if (M->vnext < M->vframes) {
+            struct webm_frame *F = &fr[M->vnext];
+            u64 t0 = rd_cntpct();
+            u64 fq = g_freq ? g_freq : 62500000;
+            int rc = h264dec_decode(
+                dec, web_video_src[M->vslot] + F->off,
+                (int)F->len, M->vlen_size, F->time_ms);
+            M->vdec_ms +=
+                (int)((rd_cntpct() - t0) * 1000 / fq);
+            M->vdec_frames++;
+            M->vnext++;
+            if (rc < 0) {
+                u_puts("UI VIDEO decerr i=");
+                u_dec((u64)idx);
+                u_puts(" frame=");
+                u_dec((u64)(M->vnext - 1));
+                u_puts(" rc=-");
+                u_dec((u64)(-rc));
+                u_putc('\n');
+                return rc;
+            }
+            got = h264dec_output(dec, web_video_scratch,
+                                 VP8DEC_MAXW, &pts, &w,
+                                 &h, 0);
+            if (!got)
+                continue; /* reorder: feed more */
+        } else {
+            if (!M->vfinished) {
+                M->vfinished = 1;
+                h264dec_decode(dec, 0, 0,
+                               M->vlen_size, 0);
+            }
+            got = h264dec_output(dec, web_video_scratch,
+                                 VP8DEC_MAXW, &pts, &w,
+                                 &h, 1);
+            if (!got)
+                break;
+        }
+        if (w > 0)
+            M->vw = w;
+        if (h > 0)
+            M->vh = h;
+        if (pts > target_ms) {
+            M->vpend_ms = pts; /* held in scratch */
+            break;
+        }
+        web_video_scratch_show(idx);
+        if (shown_here)
+            M->vdrop++;
+        shown_here = 1;
+        M->vshown_ms = pts;
+        M->vvalid = 1;
+    }
+    return 0;
+}
 /* decode frames up to target_ms (inclusive); the last
    visible one lands in the frame buffer. Returns 0,
    or the decoder's negative error. Frames decoded
@@ -40412,6 +40537,9 @@ static int web_video_decode_to(int idx, int target_ms)
     int shown_here = 0;
     if (M->vslot < 0 || M->vframes <= 0)
         return -1;
+    if (M->vcodec == 9)
+        return web_video_decode_to_h264(idx,
+                                        target_ms);
     fr = web_video_frames[M->vslot];
     if (M->vnext >= M->vframes ||
         (M->vshown >= 0 &&
@@ -40666,7 +40794,7 @@ static void web_video_fetch_one(int idx)
         loc[WEB_URL_MAX];
     struct web_media *M = &web_medias[idx];
     struct webm_info info;
-    int st = -1, hops = 0, rc, i;
+    int st = -1, hops = 0, rc, i, is_mp4 = 0;
     web_video_fetch_poster(idx);
     if (M->state != 1 || !M->url[0])
         return;
@@ -40704,12 +40832,47 @@ static void web_video_fetch_one(int idx)
     for (i = 0; i < g_http_len; i++)
         web_video_src[M->vslot][i] =
             (u8)g_http_body[i];
-    rc = webm_parse_av(web_video_src[M->vslot],
-                       g_http_len,
-                       web_video_frames[M->vslot],
-                       WEBM_MAXFRAMES,
-                       web_video_aframes[M->vslot],
-                       WEBM_MAXAFRAMES, &info);
+    /* VIDEO-S2: ftyp sniff routes MP4/H.264,
+       everything else takes the WebM/VP8 path;
+       each demuxer refuses the other's codecs */
+    is_mp4 = g_http_len >= 8 &&
+             web_video_src[M->vslot][4] == 'f' &&
+             web_video_src[M->vslot][5] == 't' &&
+             web_video_src[M->vslot][6] == 'y' &&
+             web_video_src[M->vslot][7] == 'p';
+    if (is_mp4) {
+        struct mp4_info minfo;
+        rc = mp4_parse_av(
+            web_video_src[M->vslot], g_http_len,
+            (struct mp4_frame *)
+                web_video_frames[M->vslot],
+            WEBM_MAXFRAMES,
+            (struct mp4_frame *)
+                web_video_aframes[M->vslot],
+            WEBM_MAXAFRAMES, &minfo);
+        for (i = 0; i < (int)sizeof(info); i++)
+            ((u8 *)&info)[i] = 0;
+        info.w = minfo.w;
+        info.h = minfo.h;
+        info.dur_ms = minfo.dur_ms;
+        info.nframes = minfo.nframes;
+        info.has_audio = minfo.has_audio;
+        info.audio_codec = minfo.audio_codec;
+        info.video_codec = minfo.video_codec;
+        info.naudio = minfo.naudio;
+        info.audio_trunc = minfo.audio_trunc;
+        info.audio_priv_off = minfo.asc_off;
+        info.audio_priv_len = minfo.asc_len;
+        M->vavcc_off = minfo.avcc_off;
+        M->vavcc_len = minfo.avcc_len;
+    } else {
+        rc = webm_parse_av(web_video_src[M->vslot],
+                           g_http_len,
+                           web_video_frames[M->vslot],
+                           WEBM_MAXFRAMES,
+                           web_video_aframes[M->vslot],
+                           WEBM_MAXAFRAMES, &info);
+    }
     if (rc == -4)
         rc = 0; /* frame table cap: play the head,
                    duration is the capped span */
@@ -40739,11 +40902,16 @@ static void web_video_fetch_one(int idx)
     M->dur_ms = info.dur_ms;
     M->vnext = 0;
     M->vshown = -1;
+    M->vshown_ms = -1;
+    M->vpend_ms = -1;
+    M->vfinished = 0;
+    M->vcodec = is_mp4 ? 9 : 8;
     M->vvalid = 0;
     M->vpos_ms = 0;
     M->ended = 0;
     M->vdec_frames = M->vdec_ms = M->vdrop = 0;
-    vp8dec_init(&web_video_dec[M->vslot]);
+    if (!is_mp4)
+        vp8dec_init(&web_video_dec[M->vslot]);
     if (web_video_decode_to(idx, 0) < 0) {
         M->state = 3;
         M->err = -5;
@@ -40761,6 +40929,25 @@ static void web_video_fetch_one(int idx)
         info.audio_priv_len > 0) {
         struct media_info ainfo;
         int n = media_decode_vorbis_packets(
+            web_video_src[M->vslot],
+            (const struct media_pkt *)
+                web_video_aframes[M->vslot],
+            info.naudio,
+            web_video_src[M->vslot] +
+                info.audio_priv_off,
+            info.audio_priv_len,
+            web_media_pcm[idx], WEB_MEDIA_SAMPLES,
+            8000, &ainfo);
+        if (n > 0) {
+            M->vaudio = 1;
+            M->samples = n;
+        }
+    }
+    if (info.audio_codec == 4 && info.naudio > 0 &&
+        info.audio_priv_len > 0) {
+        /* VIDEO-S2: AAC track whole into PCM */
+        struct media_info ainfo;
+        int n = media_decode_aac_packets(
             web_video_src[M->vslot],
             (const struct media_pkt *)
                 web_video_aframes[M->vslot],
@@ -40793,14 +40980,14 @@ static void web_video_fetch_one(int idx)
         }
     }
     M->state = 2;
-    M->fmt = 8; /* VP8 */
+    M->fmt = is_mp4 ? 9 : 8; /* H.264 / VP8 */
     u_puts("UI MEDIA load i=");
     u_dec((u64)idx);
     u_puts(" url=");
     u_puts(M->url);
     u_puts(" status=200 bytes=");
     u_dec((u64)M->bytes);
-    u_puts(" fmt=webm w=");
+    u_puts(is_mp4 ? " fmt=mp4 w=" : " fmt=webm w=");
     u_dec((u64)info.w);
     u_puts(" h=");
     u_dec((u64)info.h);
@@ -40811,6 +40998,7 @@ static void web_video_fetch_one(int idx)
     u_puts(" audio=");
     u_puts(info.audio_codec == 1 ? "vorbis"
            : info.audio_codec == 2 ? "opus"
+           : info.audio_codec == 4 ? "aac"
            : info.has_audio ? "other" : "none");
     if (M->vaudio) {
         u_puts(" asamples=");
@@ -41116,6 +41304,12 @@ static int web_media_register(int node, const char *src_raw,
         M->vstart = 0;
         M->vdec_frames = M->vdec_ms = M->vdrop = 0;
         M->vaudio = 0;
+        M->vcodec = 0;
+        M->vshown_ms = -1;
+        M->vpend_ms = -1;
+        M->vfinished = 0;
+        M->vavcc_off = M->vavcc_len = 0;
+        M->vlen_size = 4;
         M->pw = M->ph = 0;
         M->poster_url[0] = 0;
         if (kind == 1) {

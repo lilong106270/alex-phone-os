@@ -26619,7 +26619,7 @@ def main_video():
     /video.html: demo.webm 320x240 VP8
     15fps 4.0s + Opus track (440 Hz, decoded and
     played since OPUS-S1) with
-    poster.png, and an H.264 MP4 (refused). Legs:
+    poster.png, and a VP9 MP4 (refused; VIDEO-S2). Legs:
     load markers (fmt=webm w/h/frames/audio=opus,
     poster, mp4 result=fail), JS init
     duration/videoWidth/Height/readyState/poster,
@@ -26735,7 +26735,7 @@ def main_video():
                 raise RuntimeError(f"missing load {want}")
         steps.append("webm demuxed, opus track "
                      "decoded, poster decoded, "
-                     "mp4 refused")
+                     "vp9-mp4 refused")
         # geometry of the video box (i=0)
         ms = _re.findall(r"UI DOM media i=(\d+) node=\d+ "
                          r"y=(\d+) h=(\d+)", log_all())
@@ -26886,6 +26886,299 @@ def main_video():
             steps.append(f"FAIL capture {e}")
             rc = 1
     print("UI DRIVE VIDEO " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+
+
+def main_video2():
+    """VIDEO-S2: <video> MP4/H.264 + AAC.
+
+    One boot (net + virtio-snd wav capture),
+    /video2.html: demo2.mp4 320x240 High-profile
+    H.264 (CABAC, B-frames) 15fps 4.0s + AAC track
+    (440 Hz) with poster.png, and a VP9 MP4
+    (refused). Legs: load markers (fmt=mp4
+    w/h/frames/audio=aac, poster, vp9 result=fail),
+    canPlayType matrix, JS init
+    duration/videoWidth/Height/readyState/poster,
+    loadedmetadata+error events, play/pause freeze/
+    seek 3.0/play to ended with timeupdate, frame
+    pixels after seek (testsrc2 colour variance),
+    poster pixels after seek to
+    0, native controls tap play + picture tap pause,
+    UI VIDEO perf marker. Load marker carries
+    asamples=, and the QEMU wav capture must hold
+    the 440 Hz AAC track tone (pipeline
+    proof, not a real-speaker claim).
+    Evidence: logs/parallel-video2-serial.log,
+    results/parallel-video2-{frame,poster}.png,
+    results/parallel-video2-capture.wav.
+    """
+    import re as _re
+    tag = "parallel-video2"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    wav = os.path.join(RESULTS, f"{tag}-capture.wav")
+    for pth in (proxylog, sitelog, wav):
+        if os.path.exists(pth):
+            os.unlink(pth)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_all():
+        try:
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_count(needle, count, timeout=90):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if log_all().count(needle) >= count:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def shot(name):
+        time.sleep(0.4)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def px(ppm, x, y, want, what, tol=40):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if any(abs(got[k] - want[k]) > tol for k in range(3)):
+            raise RuntimeError(
+                f"pixel {what} at ({x},{y}): got {got}, "
+                f"want {want}")
+        steps.append(f"pixel {what} = {got}")
+
+    def jsval(pat):
+        ms = _re.findall(r"UI JS log VIDEO2 " + pat, log_all())
+        if not ms:
+            raise RuntimeError(f"no VIDEO log for {pat}")
+        return ms[-1]
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port), timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        qemu, qmp = start_qemu(
+            log, net=True,
+            audio=f"wav,id=aud0,path={wav}")
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "127.0.0.1:8130/video2.html")
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != "Video2 Page":
+            raise RuntimeError(f"title {m.get('title')!r}")
+        for want in ("fmt=mp4 w=320 h=240 frames=60",
+                     "audio=aac asamples=",
+                     "UI VIDEO poster",
+                     "bad.mp4", "result=fail"):
+            if not wait_count(want, 1, 60):
+                raise RuntimeError(f"missing load {want}")
+        steps.append("mp4 demuxed, aac track "
+                     "decoded, poster decoded, "
+                     "vp9-mp4 refused")
+        # geometry of the video box (i=0)
+        ms = _re.findall(r"UI DOM media i=(\d+) node=\d+ "
+                         r"y=(\d+) h=(\d+)", log_all())
+        geo = {int(a): (int(b), int(c)) for a, b, c in ms}
+        if 0 not in geo:
+            raise RuntimeError(f"media markers {ms}")
+        vy, vh = geo[0]
+        # letterbox: box 1008 wide at x=36, frame
+        # 320x240 -> fw=756 fh=567 (vh) fx=162
+        fx = 36 + (1008 - 756) // 2
+        def sx(x):
+            return fx + int(x * 756 / 320)
+        def sy(yy):
+            return vy + int(yy * vh / 240)
+        # wait for seek, then shoot the t>=3 frame
+        if not wait_count("UI JS log VIDEO2 seek", 1, 120):
+            raise RuntimeError("VIDEO2 seek missing")
+        ppm = shot("parallel-video2-frame")
+        # testsrc2 frame: many distinct colours in
+        # the picture area (not black, not poster)
+        cols = set()
+        for yy in range(sy(10), sy(230), 6):
+            for xx in range(sx(10), sx(310), 6):
+                cols.add(ppm_pixel(ppm, xx, yy)[:3])
+        if len(cols) < 40:
+            raise RuntimeError(
+                f"frame colour variance {len(cols)}")
+        steps.append(f"frame pixels ok colours={len(cols)}")
+        if not wait_count("UI JS log VIDEO2 DONE", 1, 120):
+            raise RuntimeError("VIDEO2 DONE missing")
+        init = jsval(r"init dur=([\d.]+) vw=(\d+) "
+                     r"vh=(\d+) ready=(\d+) "
+                     r"paused=(\w+) poster=(\S+) "
+                     r"badReady=(\d+)")
+        if abs(float(init[0]) - 4.0) > 0.15:
+            raise RuntimeError(f"duration {init[0]}")
+        if init[1] != "320" or init[2] != "240":
+            raise RuntimeError(f"video size {init[1:3]}")
+        if init[3] != "4" or init[4] != "true":
+            raise RuntimeError(f"ready/paused {init[3:5]}")
+        if init[5] != "poster.png" or init[6] != "0":
+            raise RuntimeError(f"poster/bad {init[5:]}")
+        steps.append(f"init dur={init[0]} 320x240 "
+                     "ready=4 poster ok")
+        cpt = jsval(r"cpt (\S+)")
+        want_cpt = ("maybe,probably,probably,-,-,-,-,"
+                    "maybe")
+        if cpt != want_cpt:
+            raise RuntimeError(f"cpt {cpt}")
+        steps.append("canPlayType mp4 matrix exact")
+        for want in ("VIDEO2 lm dur=4",
+                     "VIDEO2 bad error ready=0",
+                     "VIDEO2 ev play paused=false",
+                     "VIDEO2 playing paused=false"):
+            if f"UI JS log {want}" not in log_all():
+                raise RuntimeError(f"missing {want}")
+        ct1 = float(jsval(r"ct1=([\d.]+)"))
+        if not (0.5 < ct1 < 2.4):
+            raise RuntimeError(f"ct1 {ct1}")
+        fr = jsval(r"frozen ct=([\d.]+) d=([\d.]+)")
+        if abs(float(fr[1])) > 0.08:
+            raise RuntimeError(f"pause not frozen d={fr[1]}")
+        seek = float(jsval(r"seek ct=([\d.]+)"))
+        if abs(seek - 3.0) > 0.08:
+            raise RuntimeError(f"seek ct {seek}")
+        end = jsval(r"ev ended ct=([\d.]+) paused=(\w+) "
+                    r"ended=(\w+) tu=(\d+)")
+        if end[1] != "true" or end[2] != "true":
+            raise RuntimeError(f"ended state {end}")
+        if int(end[3]) < 1:
+            raise RuntimeError("no timeupdate events")
+        steps.append(f"transport ct1={ct1} frozen "
+                     f"d={fr[1]} seek={seek} "
+                     f"ended tu={end[3]}")
+        perf = _re.findall(
+            r"UI VIDEO perf i=0 frames=(\d+) "
+            r"dec_ms=(\d+) avg_ms=(\d+) drop=(\d+)",
+            log_all())
+        if not perf:
+            raise RuntimeError("perf marker missing")
+        steps.append(f"perf last={perf[-1]}")
+        # native controls: tap track start -> seek 0,
+        # poster shows (paused at 0)
+        # H.264 decode is slower under TCG: the
+        # 20 s idle lock can land before the tap
+        # legs - swipe up to unlock if it did
+        if log_all().count("UI LOCK") > \
+                log_all().count("UI UNLOCK"):
+            qmp.drag(540, 2360, 540, 1650)
+            if not wait_count("UI UNLOCK", 1, 30):
+                raise RuntimeError("unlock failed")
+            steps.append("idle lock unlocked for taps")
+            open_home_app(qmp, log, "browser")
+            time.sleep(0.8)
+        n = log_all().count("UI MEDIA seek i=0")
+        qmp.tap(36 + 96, vy + vh - 48)
+        if not wait_count("UI MEDIA seek i=0", n + 1, 30):
+            raise RuntimeError("tap seek marker missing")
+        time.sleep(0.6)
+        ppm = shot("parallel-video2-poster")
+        px(ppm, sx(80), sy(60), (255, 0, 255),
+           "poster magenta")
+        px(ppm, sx(240), sy(60), (255, 255, 0),
+           "poster yellow")
+        steps.append("poster pixels ok")
+        # tap play button -> restart; tap picture -> pause
+        n = log_all().count("UI MEDIA play i=0")
+        qmp.tap(80, vy + vh - 48)
+        if not wait_count("UI MEDIA play i=0", n + 1, 30):
+            raise RuntimeError("tap play marker missing")
+        time.sleep(0.8)
+        n = log_all().count("UI MEDIA pause i=0")
+        qmp.tap(540, vy + 200)
+        if not wait_count("UI MEDIA pause i=0", n + 1, 30):
+            raise RuntimeError("picture tap pause missing")
+        steps.append("native tap play + picture pause ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    if rc == 0:
+        # VIDEO-S2 capture proof: the 440 Hz AAC
+        # track reached the snd backend.
+        try:
+            import math as _math
+            import struct as _struct
+            import wave as _wave
+            w = _wave.open(wav, "rb")
+            nch, rate = w.getnchannels(), w.getframerate()
+            raw = w.readframes(w.getnframes())
+            w.close()
+            vals = _struct.unpack(f"<{len(raw) // 2}h", raw)
+            mono = vals[::nch] if nch > 1 else vals
+            win = max(1, rate // 2)
+            k = 2 * _math.cos(2 * _math.pi * 440 / rate)
+            best = 0.0
+            for i in range(0, max(1, len(mono) - win),
+                           win // 2):
+                s1 = s2 = 0.0
+                for v in mono[i:i + win]:
+                    s0 = v + k * s1 - s2
+                    s2, s1 = s1, s0
+                amp = _math.sqrt(
+                    max(0.0, s1 * s1 + s2 * s2 -
+                        k * s1 * s2)) * 2 / win
+                best = max(best, amp)
+            steps.append(f"capture {len(mono) / rate:.1f}s "
+                         f"amp440={best:.0f}")
+            if best < 300:
+                raise RuntimeError(
+                    "aac track tone not in capture")
+        except Exception as e:
+            steps.append(f"FAIL capture {e}")
+            rc = 1
+    print("UI DRIVE VIDEO2 " + ("PASS" if rc == 0 else "FAIL"))
     for s in steps:
         print(" -", s)
     return rc
@@ -28190,7 +28483,7 @@ def main_media2():
             raise RuntimeError(f"cptA {cpt_a}")
         cpt_v = jsval("M2", r"cptV (\S+)")
         want_v = ("maybe,probably,probably,probably,-,"
-                  "-,-,-,-,-")
+                  "-,maybe,probably,-,-")
         if cpt_v != want_v:
             raise RuntimeError(f"cptV {cpt_v}")
         steps.append("canPlayType matrix exact "
@@ -35929,6 +36222,8 @@ if __name__ == "__main__":
         sys.exit(main_aac2())
     if len(sys.argv) > 1 and sys.argv[1] == "video":
         sys.exit(main_video())
+    if len(sys.argv) > 1 and sys.argv[1] == "video2":
+        sys.exit(main_video2())
     if len(sys.argv) > 1 and sys.argv[1] == "storage":
         sys.exit(main_storage())
     if len(sys.argv) > 1 and sys.argv[1] == "idb":
