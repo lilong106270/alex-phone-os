@@ -1723,8 +1723,18 @@ static JSValue js_el_qsa(JSContext *ctx, JSValueConst t,
  * fill/stroke/clip/isPointInPath/isPointInStroke
  * accepting a Path2D; user-space points, transformed
  * at draw time, same 8192-point / 256-subpath caps).
- * Absent, not faked: WebGL, pattern transforms
- * (setTransform on CanvasPattern), roundRect. */
+ * POLISH-S1 adds: roundRect (context + Path2D;
+ * number / DOMPointInit / 1-4 element array radii,
+ * negative or non-finite radius RangeError, empty or
+ * over-long radii array RangeError, non-finite
+ * x/y/w/h silently ignored, radii scaled down
+ * proportionally when they overflow a side, negative
+ * w/h flip the rect and permute the corners) and
+ * CanvasPattern.setTransform (DOMMatrixInit a-f, or
+ * m11..m42 aliases; no argument resets to identity;
+ * the tile is sampled through the inverse pattern
+ * matrix, a singular matrix paints nothing).
+ * Absent, not faked: WebGL (WEBGL-S1 has it). */
 extern double strtod(const char *, char **);
 extern double cos(double), sin(double), sqrt(double),
     fabs(double), atan2(double, double);
@@ -1775,6 +1785,11 @@ struct dom_canvas_paint {
     unsigned shadow_rgba;
     int shadow_blur;
     int shadow_dx, shadow_dy;
+    /* POLISH-S1: pattern transform (milli units /
+       milli-pixels like m); pm_on 0 = identity */
+    int pm[6];
+    int pm_on;
+    int paint_op; /* POLISH-S1: 0 = 100 */
 };
 extern void dom_canvas_rect(int node, int op, int x, int y,
                             int w, int h, const int *m,
@@ -1842,6 +1857,8 @@ struct js_gradient {
 struct js_pattern {
     int node;
     int repeat; /* 0 both 1 x 2 y 3 none */
+    double pm[6]; /* POLISH-S1 setTransform matrix */
+    int pm_on;
 };
 /* an immutable, refcounted clip: a list of device-space
    paths (each a group of subpaths) to intersect */
@@ -2058,6 +2075,192 @@ static void js_pb_rect(struct js_pb *b, double x, double y,
     b->cury = y;
     b->has_cur = 1;
 }
+static int js_pb_arc(struct js_pb *b, double x, double y,
+                     double rx, double ry, double rot,
+                     double a0, double a1, int ccw);
+/* POLISH-S1: roundRect path construction. radii are
+   the four corners tl/tr/br/bl as (rx, ry) pairs,
+   already validated non-negative. Negative w/h flip
+   the rect and permute the corners; radii scale down
+   proportionally when adjacent sums overflow a side
+   (the spec normalization). */
+static void js_pb_round_rect(struct js_pb *b, double x,
+                             double y, double w, double h,
+                             double radii[4][2])
+{
+    double r[4][2];
+    double f = 1, t;
+    int i;
+    for (i = 0; i < 4; i++) {
+        r[i][0] = radii[i][0];
+        r[i][1] = radii[i][1];
+    }
+    if (w < 0) {
+        x += w;
+        w = -w;
+        /* swap left/right corners: tl<->tr, bl<->br */
+        t = r[0][0]; r[0][0] = r[1][0]; r[1][0] = t;
+        t = r[0][1]; r[0][1] = r[1][1]; r[1][1] = t;
+        t = r[3][0]; r[3][0] = r[2][0]; r[2][0] = t;
+        t = r[3][1]; r[3][1] = r[2][1]; r[2][1] = t;
+    }
+    if (h < 0) {
+        y += h;
+        h = -h;
+        /* swap top/bottom corners: tl<->bl, tr<->br */
+        t = r[0][0]; r[0][0] = r[3][0]; r[3][0] = t;
+        t = r[0][1]; r[0][1] = r[3][1]; r[3][1] = t;
+        t = r[1][0]; r[1][0] = r[2][0]; r[2][0] = t;
+        t = r[1][1]; r[1][1] = r[2][1]; r[2][1] = t;
+    }
+    if (r[0][0] + r[1][0] > w && r[0][0] + r[1][0] > 0) {
+        t = w / (r[0][0] + r[1][0]);
+        if (t < f) f = t;
+    }
+    if (r[3][0] + r[2][0] > w && r[3][0] + r[2][0] > 0) {
+        t = w / (r[3][0] + r[2][0]);
+        if (t < f) f = t;
+    }
+    if (r[0][1] + r[3][1] > h && r[0][1] + r[3][1] > 0) {
+        t = h / (r[0][1] + r[3][1]);
+        if (t < f) f = t;
+    }
+    if (r[1][1] + r[2][1] > h && r[1][1] + r[2][1] > 0) {
+        t = h / (r[1][1] + r[2][1]);
+        if (t < f) f = t;
+    }
+    if (f < 1)
+        for (i = 0; i < 4; i++) {
+            r[i][0] *= f;
+            r[i][1] *= f;
+        }
+    js_pb_move_to(b, x + r[0][0], y);
+    js_pb_line_to(b, x + w - r[1][0], y);
+    js_pb_arc(b, x + w - r[1][0], y + r[1][1], r[1][0],
+              r[1][1], 0, -1.5707963267948966, 0, 0);
+    js_pb_line_to(b, x + w, y + h - r[2][1]);
+    js_pb_arc(b, x + w - r[2][0], y + h - r[2][1],
+              r[2][0], r[2][1], 0, 0, 1.5707963267948966,
+              0);
+    js_pb_line_to(b, x + r[3][0], y + h);
+    js_pb_arc(b, x + r[3][0], y + h - r[3][1], r[3][0],
+              r[3][1], 0, 1.5707963267948966,
+              3.141592653589793, 0);
+    js_pb_line_to(b, x, y + r[0][1]);
+    js_pb_arc(b, x + r[0][0], y + r[0][1], r[0][0],
+              r[0][1], 0, 3.141592653589793,
+              4.71238898038469, 0);
+    js_pb_close(b);
+    b->curx = x + r[0][0];
+    b->cury = y;
+    b->has_cur = 1;
+}
+/* one radius value: a number (rx = ry) or a
+   DOMPointInit {x, y}. Returns 0 ok, -1 RangeError
+   (negative / non-finite). */
+static int js_cx_one_radius(JSContext *ctx, JSValueConst v,
+                            double *rx, double *ry)
+{
+    double d;
+    if (JS_IsObject(v)) {
+        JSValue xv = JS_GetPropertyStr(ctx, v, "x");
+        JSValue yv = JS_GetPropertyStr(ctx, v, "y");
+        *rx = 0;
+        *ry = 0;
+        if (!JS_IsUndefined(xv) &&
+            JS_ToFloat64(ctx, rx, xv) < 0)
+            *rx = -1;
+        if (!JS_IsUndefined(yv) &&
+            JS_ToFloat64(ctx, ry, yv) < 0)
+            *ry = -1;
+        JS_FreeValue(ctx, xv);
+        JS_FreeValue(ctx, yv);
+    } else {
+        if (JS_ToFloat64(ctx, &d, v) < 0)
+            return -1;
+        *rx = d;
+        *ry = d;
+    }
+    if (!(*rx == *rx) || !(*ry == *ry) || *rx < 0 ||
+        *ry < 0 || *rx > 1e9 || *ry > 1e9)
+        return -1;
+    return 0;
+}
+/* parse roundRect's radii argument into tl/tr/br/bl.
+   Returns 0 ok, -1 RangeError. Absent/undefined radii
+   are all zero; an Array of 1-4 radii expands per
+   spec ([a] all, [a,b] tl/br + tr/bl, [a,b,c] tl,
+   tr/bl, br); a bare number or {x,y} is one radius. */
+static int js_cx_radii(JSContext *ctx, int argc,
+                       JSValueConst *argv, int i,
+                       double radii[4][2])
+{
+    double one[4][2];
+    int n = 1, k;
+    for (k = 0; k < 4; k++)
+        radii[k][0] = radii[k][1] = 0;
+    if (i >= argc || JS_IsUndefined(argv[i]))
+        return 0;
+    if (JS_IsArray(ctx, argv[i])) {
+        JSValue lv = JS_GetPropertyStr(ctx, argv[i],
+                                       "length");
+        int len = -1;
+        if (JS_ToInt32(ctx, &len, lv) < 0)
+            len = -1;
+        JS_FreeValue(ctx, lv);
+        if (len < 1 || len > 4)
+            return -1;
+        n = len;
+        for (k = 0; k < n; k++) {
+            JSValue ev = JS_GetPropertyUint32(
+                ctx, argv[i], (uint32_t)k);
+            int rc = js_cx_one_radius(ctx, ev, &one[k][0],
+                                      &one[k][1]);
+            JS_FreeValue(ctx, ev);
+            if (rc < 0)
+                return -1;
+        }
+    } else {
+        if (js_cx_one_radius(ctx, argv[i], &one[0][0],
+                             &one[0][1]) < 0)
+            return -1;
+        n = 1;
+    }
+    /* expand to tl, tr, br, bl */
+    radii[0][0] = one[0][0];
+    radii[0][1] = one[0][1];
+    radii[1][0] = one[n > 1 ? 1 : 0][0];
+    radii[1][1] = one[n > 1 ? 1 : 0][1];
+    radii[2][0] = one[n > 2 ? 2 : 0][0];
+    radii[2][1] = one[n > 2 ? 2 : 0][1];
+    radii[3][0] = one[n > 3 ? 3 : (n > 1 ? 1 : 0)][0];
+    radii[3][1] = one[n > 3 ? 3 : (n > 1 ? 1 : 0)][1];
+    return 0;
+}
+/* shared roundRect argument handling: returns 1 when
+   the path was added, 0 for the silent non-finite
+   return, -1 for RangeError */
+static int js_cx_round_rect_args(JSContext *ctx, int argc,
+                                 JSValueConst *argv,
+                                 struct js_pb *b)
+{
+    double x, y, w, h, radii[4][2];
+    int i;
+    double *dst[4];
+    dst[0] = &x; dst[1] = &y; dst[2] = &w; dst[3] = &h;
+    for (i = 0; i < 4; i++) {
+        if (i >= argc ||
+            JS_ToFloat64(ctx, dst[i], argv[i]) < 0 ||
+            !(*dst[i] == *dst[i]) || *dst[i] > 1e9 ||
+            *dst[i] < -1e9)
+            return 0;
+    }
+    if (js_cx_radii(ctx, argc, argv, 4, radii) < 0)
+        return -1;
+    js_pb_round_rect(b, x, y, w, h, radii);
+    return 1;
+}
+
 /* returns -1 on a negative radius (RangeError upstream) */
 static int js_pb_arc(struct js_pb *b, double x, double y,
                      double rx, double ry, double rot,
@@ -2622,6 +2825,24 @@ static JSValue js_p2_rect(JSContext *ctx, JSValueConst t,
     js_p2_pb_done(&b, p);
     return JS_UNDEFINED;
 }
+static JSValue js_p2_round_rect(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv)
+{
+    struct js_path2d *p = js_p2_of(ctx, t);
+    struct js_pb b;
+    int rc;
+    if (!p)
+        return JS_UNDEFINED;
+    js_p2_pb_init(&b, p);
+    rc = js_cx_round_rect_args(ctx, argc, argv, &b);
+    if (rc < 0)
+        return JS_ThrowRangeError(
+            ctx, "roundRect radius is negative or the "
+                 "radii list is empty or too long");
+    js_p2_pb_done(&b, p);
+    return JS_UNDEFINED;
+}
 static JSValue js_p2_arc_common(JSContext *ctx,
                                 JSValueConst t, int argc,
                                 JSValueConst *argv,
@@ -2794,6 +3015,7 @@ static const JSCFunctionListEntry js_p2_proto_funcs[] = {
     JS_CFUNC_DEF("lineTo", 2, js_p2_line_to),
     JS_CFUNC_DEF("closePath", 0, js_p2_close),
     JS_CFUNC_DEF("rect", 4, js_p2_rect),
+    JS_CFUNC_DEF("roundRect", 4, js_p2_round_rect),
     JS_CFUNC_DEF("arc", 5, js_p2_arc),
     JS_CFUNC_DEF("ellipse", 7, js_p2_ellipse),
     JS_CFUNC_DEF("quadraticCurveTo", 4, js_p2_quad),
@@ -3389,16 +3611,59 @@ static JSValue js_cx_create_pattern(JSContext *ctx,
     JS_SetOpaque(o, p);
     return o;
 }
-/* pattern transforms are accepted but not honoured
-   (stated subset) */
+/* POLISH-S1: pattern transform, honoured. The
+   argument is a DOMMatrixInit (a-f, with m11..m42
+   aliases); no argument (or null/undefined) resets
+   to identity. Non-finite components throw TypeError
+   (the WebIDL double rule). The tile is sampled
+   through the inverse matrix in ui.c; a singular
+   matrix paints nothing. */
 static JSValue js_pat_set_transform(JSContext *ctx,
                                     JSValueConst t, int argc,
                                     JSValueConst *argv)
 {
-    (void)ctx;
-    (void)t;
-    (void)argc;
-    (void)argv;
+    struct js_pattern *p =
+        (struct js_pattern *)JS_GetOpaque(t,
+                                          g_pat_class_id);
+    static const char *names[6] = {"a", "b", "c",
+                                   "d", "e", "f"};
+    static const char *alias[6] = {"m11", "m12", "m21",
+                                   "m22", "m41", "m42"};
+    double m[6] = {1, 0, 0, 1, 0, 0};
+    int i;
+    if (!p)
+        return JS_UNDEFINED;
+    if (argc < 1 || JS_IsUndefined(argv[0]) ||
+        JS_IsNull(argv[0])) {
+        p->pm_on = 0;
+        return JS_UNDEFINED;
+    }
+    if (!JS_IsObject(argv[0]))
+        return JS_ThrowTypeError(
+            ctx, "setTransform argument must be an object");
+    for (i = 0; i < 6; i++) {
+        JSValue v = JS_GetPropertyStr(ctx, argv[0],
+                                      names[i]);
+        if (JS_IsUndefined(v)) {
+            JS_FreeValue(ctx, v);
+            v = JS_GetPropertyStr(ctx, argv[0], alias[i]);
+        }
+        if (!JS_IsUndefined(v)) {
+            double d;
+            if (JS_ToFloat64(ctx, &d, v) < 0 ||
+                !(d == d) || d > 1e9 || d < -1e9) {
+                JS_FreeValue(ctx, v);
+                return JS_ThrowTypeError(
+                    ctx, "setTransform components must "
+                         "be finite");
+            }
+            m[i] = d;
+        }
+        JS_FreeValue(ctx, v);
+    }
+    for (i = 0; i < 6; i++)
+        p->pm[i] = m[i];
+    p->pm_on = 1;
     return JS_UNDEFINED;
 }
 static const JSCFunctionListEntry js_pat_proto_funcs[] = {
@@ -3448,6 +3713,10 @@ static void js_cx_paint(struct js_canvas *C, int stroke,
         P->kind = 3;
         P->src_node = p->node;
         P->repeat = p->repeat;
+        P->pm_on = p->pm_on;
+        if (p->pm_on)
+            for (i = 0; i < 6; i++)
+                P->pm[i] = js_cx_milli(p->pm[i]);
     }
 }
 /* push the current clip (or its absence) to ui.c */
@@ -4936,6 +5205,24 @@ static JSValue js_cx_rect_path(JSContext *ctx, JSValueConst t,
     js_cx_pb_done(&b, C);
     return JS_UNDEFINED;
 }
+static JSValue js_cx_round_rect(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv)
+{
+    struct js_canvas *C = js_cx_of(ctx, t);
+    struct js_pb b;
+    int rc;
+    if (!C)
+        return JS_UNDEFINED;
+    js_cx_pb_init(&b, C);
+    rc = js_cx_round_rect_args(ctx, argc, argv, &b);
+    if (rc < 0)
+        return JS_ThrowRangeError(
+            ctx, "roundRect radius is negative or the "
+                 "radii list is empty or too long");
+    js_cx_pb_done(&b, C);
+    return JS_UNDEFINED;
+}
 static JSValue js_cx_arc_common(JSContext *ctx,
                                 JSValueConst t, int argc,
                                 JSValueConst *argv,
@@ -5262,6 +5549,7 @@ static const JSCFunctionListEntry js_cx_proto_funcs[] = {
     JS_CFUNC_DEF("lineTo", 2, js_cx_line_to),
     JS_CFUNC_DEF("closePath", 0, js_cx_close),
     JS_CFUNC_DEF("rect", 4, js_cx_rect_path),
+    JS_CFUNC_DEF("roundRect", 4, js_cx_round_rect),
     JS_CFUNC_DEF("arc", 5, js_cx_arc),
     JS_CFUNC_DEF("ellipse", 7, js_cx_ellipse),
     JS_CFUNC_DEF("quadraticCurveTo", 4, js_cx_quad),

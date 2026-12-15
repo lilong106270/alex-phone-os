@@ -21,8 +21,9 @@
  * every other SOF process (lossless, hierarchical,
  * differential), 12-bit precision, 4-component images,
  * sampling factors above 2. EXIF orientation is not
- * applied (the rotation tag is ignored, as in pngdec's
- * tRNS stance). Chroma upsampling is the separable
+ * applied here: the decoder returns stored pixels and
+ * the caller orients them (POLISH-S1, ui.c
+ * jpeg_exif_orientation + img_apply_orientation). Chroma upsampling is the separable
  * (3,1)/4 triangle filter - bilinear at the JFIF chroma
  * siting, the same reconstruction libjpeg's "fancy"
  * upsampling performs. Colour conversion uses libjpeg's

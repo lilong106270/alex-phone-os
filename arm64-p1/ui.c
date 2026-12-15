@@ -21785,6 +21785,8 @@ struct web_img {
                          height attributes (0 = auto);
                          the decode fit honors them
                          instead of the natural size */
+    int noexif; /* POLISH-S1: image-orientation: none -
+                   the EXIF tag is not applied */
     int cur;   /* GIFANIM-S1: the frame currently shown
                   (web_anims drives it; 0 for static
                   images); the draw paths read the pool
@@ -22411,6 +22413,13 @@ struct web_cstyle {
     struct web_garea gareas[WEB_GRID_MAXAREAS];
     struct web_gref gcol_ra, gcol_rb, grow_ra, grow_rb;
     int gcol_def, grow_def;
+    /* POLISH-S1: image-orientation, the element's own
+       only (never inherited): 0 = from-image (the
+       browser default - EXIF orientation applied),
+       1 = none. The <angle> [flip] forms are not in
+       the subset: such a declaration is dropped, so
+       from-image stands (stated). Appended last. */
+    int iorient;
 };
 #define WEB_STYLE_DEPTH 32
 struct web_elen {
@@ -31973,6 +31982,18 @@ struct web_cssdecl {
     int has_sanchor, sanchor; /* 0 start 1 middle 2 end */
     int has_sclip;
     char sclip[40];
+    int has_iorient, iorient; /* POLISH-S1 */
+    /* POLISH-S1: SVG marker/filter/flood */
+    int has_smarker_start, has_smarker_mid;
+    int has_smarker_end;
+    char smarker_start[40], smarker_mid[40];
+    char smarker_end[40];
+    int has_sfilter, sfilter_kind; /* 0 none 1 url 2 blur */
+    char sfilter_url[40];
+    int sfilter_blur; /* milli user units */
+    int has_sfloodc;
+    u32 sfloodc;
+    int has_sfloodo, sfloodo; /* percent */
     int has_bg, bg;
     /* CSS-S5: font-size keeps its unit - kind 1 absolute
        (fs_val = px*1000), 2 em / 3 rem / 4 percent
@@ -35782,6 +35803,102 @@ static void css_apply_decl(struct web_cssdecl *d,
             web_scopy(d->sclip, url,
                       (int)sizeof d->sclip);
         }
+    } else if (s_eq(prop, "marker") ||
+               s_eq(prop, "marker-start") ||
+               s_eq(prop, "marker-mid") ||
+               s_eq(prop, "marker-end")) {
+        int kind, fb_has;
+        u32 rgba, fb;
+        char url[40];
+        if (s_eq(val, "none")) {
+            if (s_eq(prop, "marker") ||
+                s_eq(prop, "marker-start")) {
+                d->has_smarker_start = 1;
+                d->smarker_start[0] = 0;
+            }
+            if (s_eq(prop, "marker") ||
+                s_eq(prop, "marker-mid")) {
+                d->has_smarker_mid = 1;
+                d->smarker_mid[0] = 0;
+            }
+            if (s_eq(prop, "marker") ||
+                s_eq(prop, "marker-end")) {
+                d->has_smarker_end = 1;
+                d->smarker_end[0] = 0;
+            }
+        } else if (svg_paint_parse(val, &kind, &rgba, url,
+                                   (int)sizeof url, &fb,
+                                   &fb_has) &&
+                   kind == 2) {
+            if (s_eq(prop, "marker") ||
+                s_eq(prop, "marker-start")) {
+                d->has_smarker_start = 1;
+                web_scopy(d->smarker_start, url,
+                          (int)sizeof d->smarker_start);
+            }
+            if (s_eq(prop, "marker") ||
+                s_eq(prop, "marker-mid")) {
+                d->has_smarker_mid = 1;
+                web_scopy(d->smarker_mid, url,
+                          (int)sizeof d->smarker_mid);
+            }
+            if (s_eq(prop, "marker") ||
+                s_eq(prop, "marker-end")) {
+                d->has_smarker_end = 1;
+                web_scopy(d->smarker_end, url,
+                          (int)sizeof d->smarker_end);
+            }
+        }
+    } else if (s_eq(prop, "filter")) {
+        int kind, fb_has;
+        u32 rgba, fb;
+        char url[40];
+        if (s_eq(val, "none")) {
+            d->has_sfilter = 1;
+            d->sfilter_kind = 0;
+        } else if (val[0] == 'b' && val[1] == 'l' &&
+                   val[2] == 'u' && val[3] == 'r' &&
+                   val[4] == '(') {
+            const char *p = val + 5;
+            int v;
+            if (svg_num(&p, &v) && v >= 0) {
+                d->has_sfilter = 1;
+                d->sfilter_kind = 2;
+                d->sfilter_blur = v;
+            }
+        } else if (svg_paint_parse(val, &kind, &rgba, url,
+                                   (int)sizeof url, &fb,
+                                   &fb_has) &&
+                   kind == 2) {
+            d->has_sfilter = 1;
+            d->sfilter_kind = 1;
+            web_scopy(d->sfilter_url, url,
+                      (int)sizeof d->sfilter_url);
+        }
+        /* other CSS filter functions are dropped,
+           stated */
+    } else if (s_eq(prop, "flood-color")) {
+        u32 rgba;
+        if (svg_color_parse(val, &rgba, 0)) {
+            d->has_sfloodc = 1;
+            d->sfloodc = rgba;
+        }
+    } else if (s_eq(prop, "flood-opacity")) {
+        int v = svg_opacity_pct(val);
+        if (v >= 0) {
+            d->has_sfloodo = 1;
+            d->sfloodo = v;
+        }
+    } else if (s_eq(prop, "image-orientation")) {
+        /* POLISH-S1: none / from-image honoured; the
+           <angle> [flip] forms drop the declaration */
+        if (s_eq(val, "none")) {
+            d->has_iorient = 1;
+            d->iorient = 1;
+        } else if (s_eq(val, "from-image")) {
+            d->has_iorient = 1;
+            d->iorient = 0;
+        }
     }
 }
 
@@ -36516,6 +36633,7 @@ enum {
     CSP_GTC, CSP_GTR, CSP_GCOL, CSP_GROWP,
     CSP_GJITEMS, CSP_GJSELF, /* CSS-S9 */
     CSP_GTAREAS, /* GRID-S2 */
+    CSP_IORIENT, /* POLISH-S1 */
     CSP_N
 };
 /* CSS-S5: the font-size resolution bases for the
@@ -36807,6 +36925,10 @@ static void css_apply(struct web_cstyle *st,
         st->gjself = d->gjself;
         specs[CSP_GJSELF] = spec;
     }
+    if (d->has_iorient && spec >= specs[CSP_IORIENT]) {
+        st->iorient = d->iorient;
+        specs[CSP_IORIENT] = spec;
+    }
 }
 
 /* the computed style for one element: inheritance from the
@@ -36852,6 +36974,7 @@ static void web_cascade(const struct sel_ops *ops, int h,
     out->mt = 0;
     out->mb = 0;
     out->hidden = 0;
+    out->iorient = 0; /* POLISH-S1: own only */
     /* CSS-S2: box properties are the element's own
        only, never inherited */
     out->ml = 0;
@@ -37946,6 +38069,7 @@ static int web_img_register(const char *src_raw)
     web_imgs[slot].node = g_dom_cur;
     web_imgs[slot].fixdw = 0;
     web_imgs[slot].fixdh = 0;
+    web_imgs[slot].noexif = 0;
     web_imgs[slot].cur = 0;
     web_anims[slot].nframes = 0;
     web_anims[slot].loop = -1;
@@ -38006,6 +38130,7 @@ static void web_img_float(const char *src_raw,
     if (slot >= 0) {
         web_imgs[slot].fixdw = fw;
         web_imgs[slot].fixdh = fh;
+        web_imgs[slot].noexif = st->iorient == 1;
     }
     if (g_web_nfloats < WEB_FLOAT_MAX) {
         struct web_float *F =
@@ -38091,6 +38216,7 @@ static void web_img_block(const char *src_raw,
         web_img_fixed(st, wattr, hattr, &fw, &fh);
         web_imgs[slot].fixdw = fw;
         web_imgs[slot].fixdh = fh;
+        web_imgs[slot].noexif = st->iorient == 1;
     }
     {
         const char *pre = "[图]";
@@ -38242,6 +38368,16 @@ struct dom_canvas_paint {
     u32 shadow_rgba;
     int shadow_blur;
     int shadow_dx, shadow_dy;
+    /* POLISH-S1: pattern transform (CanvasPattern
+       setTransform, and the SVG pattern tile mapping);
+       pm_on 0 = identity. The tile point is
+       inverse(pm) applied to the user-space point. */
+    int pm[6];
+    int pm_on;
+    /* POLISH-S1: pattern alpha percent (SVG
+       fill/stroke-opacity on a pattern paint);
+       0 = 100, the zeroed-descriptor convention */
+    int paint_op;
 };
 
 /* CANVAS-S2: clip mask. One mask buffer, owned by one
@@ -39142,6 +39278,23 @@ static u32 web_canvas_paint_at(
     /* pattern */
     if (g_paint_srcw <= 0 || g_paint_srch <= 0)
         return 0;
+    if (P->pm_on) {
+        /* POLISH-S1: tile space = inverse(pm) * user;
+           a singular pattern matrix paints nothing */
+        long long det = (long long)P->pm[0] * P->pm[3] -
+                        (long long)P->pm[2] * P->pm[1];
+        long long px, py;
+        if (det == 0)
+            return 0;
+        px = ux - P->pm[4];
+        py = uy - P->pm[5];
+        ux = ((long long)P->pm[3] * px -
+              (long long)P->pm[2] * py) *
+             1000 / det;
+        uy = (-(long long)P->pm[1] * px +
+              (long long)P->pm[0] * py) *
+             1000 / det;
+    }
     {
         int tx = web_canvas_floordiv1000((int)ux);
         int ty = web_canvas_floordiv1000((int)uy);
@@ -39157,13 +39310,22 @@ static u32 web_canvas_paint_at(
                 ty += g_paint_srch;
         } else if (ty < 0 || ty >= g_paint_srch)
             return 0;
-        if (g_paint_sc)
-            return g_paint_snap
-                       ? web_canvas_snap[ty * g_paint_srcw +
-                                         tx]
-                       : web_canvas_pool[g_paint_sc->off +
-                                         ty * g_paint_srcw +
-                                         tx];
+        if (g_paint_sc) {
+            u32 v = g_paint_snap
+                        ? web_canvas_snap[ty *
+                                              g_paint_srcw +
+                                          tx]
+                        : web_canvas_pool[g_paint_sc->off +
+                                          ty *
+                                              g_paint_srcw +
+                                          tx];
+            if (P->paint_op && P->paint_op != 100) {
+                int a = (int)(v >> 24) * P->paint_op /
+                        100;
+                v = (v & 0x00FFFFFFu) | ((u32)a << 24);
+            }
+            return v;
+        }
         {
             u32 v = web_png_pool[g_paint_im->off +
                                  g_paint_im->cur *
@@ -40702,6 +40864,118 @@ static void web_video_seek_ms(int idx, int ms)
     web_media_marker("seek", idx);
     web_media_queue(idx, WEB_MEDIA_EV_TIMEUPDATE);
 }
+/* POLISH-S1: JPEG EXIF orientation. The first APP1
+   segment carrying an "Exif\0\0" TIFF header wins;
+   tag 0x0112 (Orientation, SHORT) in IFD0 gives
+   1..8. Everything else in the EXIF block - and the
+   XMP APP1 packet - is skipped, stated. Every read
+   is bounds-checked; a malformed block reads as no
+   orientation, never a crash. */
+static int jpeg_exif_orientation(const u8 *d, int len)
+{
+    int p = 2;
+    if (len < 4 || d[0] != 0xFF || d[1] != 0xD8)
+        return 0;
+    while (p + 4 <= len) {
+        int marker, seglen;
+        if (d[p] != 0xFF)
+            return 0;
+        marker = d[p + 1];
+        if (marker == 0xDA || marker == 0xD9)
+            return 0; /* SOS / EOI: metadata is over */
+        seglen = (d[p + 2] << 8) | d[p + 3];
+        if (seglen < 2 || p + 2 + seglen > len)
+            return 0;
+        if (marker == 0xE1 && seglen >= 8 &&
+            d[p + 4] == 'E' && d[p + 5] == 'x' &&
+            d[p + 6] == 'i' && d[p + 7] == 'f' &&
+            d[p + 8] == 0 && d[p + 9] == 0) {
+            const u8 *t = d + p + 10;
+            int tlen = seglen - 8, le, i, n;
+            long ifd;
+            if (tlen < 8)
+                return 0;
+            if (t[0] == 'I' && t[1] == 'I')
+                le = 1;
+            else if (t[0] == 'M' && t[1] == 'M')
+                le = 0;
+            else
+                return 0;
+#define EX16(o) (le ? (t[o] | (t[o + 1] << 8)) \
+                    : ((t[o] << 8) | t[o + 1]))
+#define EX32(o) (le ? ((long)t[o] | ((long)t[o + 1] << 8) | \
+                       ((long)t[o + 2] << 16) | \
+                       ((long)t[o + 3] << 24)) \
+                    : (((long)t[o] << 24) | \
+                       ((long)t[o + 1] << 16) | \
+                       ((long)t[o + 2] << 8) | t[o + 3]))
+            if (EX16(2) != 42)
+                return 0;
+            ifd = EX32(4);
+            if (ifd < 8 || ifd + 2 > tlen)
+                return 0;
+            n = EX16((int)ifd);
+            for (i = 0; i < n; i++) {
+                long e = ifd + 2 + (long)i * 12;
+                if (e + 12 > tlen)
+                    break;
+                if (EX16((int)e) == 0x0112 &&
+                    EX16((int)e + 2) == 3 &&
+                    EX32((int)e + 4) >= 1) {
+                    int v = EX16((int)e + 8);
+                    return v >= 1 && v <= 8 ? v : 0;
+                }
+            }
+#undef EX16
+#undef EX32
+            return 0;
+        }
+        p += 2 + seglen;
+    }
+    return 0;
+}
+
+/* apply an EXIF orientation to packed RGB565 pixels
+   in place (the image-orientation: from-image rule,
+   the browser default); *ow/*oh get the oriented
+   size. The transpose family (5-8) swaps the axes.
+   Scratch is web_canvas_snap: image decode never
+   runs inside a canvas draw, and every decoder caps
+   at 1024x1024 = the snapshot's pixel count. */
+static void img_apply_orientation(u16 *px, int w, int h,
+                                  int orient, int *ow,
+                                  int *oh)
+{
+    u16 *tmp = (u16 *)web_canvas_snap;
+    int x, y, dw = w, dh = h;
+    *ow = w;
+    *oh = h;
+    if (orient < 2 || orient > 8 || w <= 0 || h <= 0)
+        return;
+    if (orient >= 5) {
+        dw = h;
+        dh = w;
+    }
+    for (y = 0; y < dh; y++)
+        for (x = 0; x < dw; x++) {
+            int sx, sy;
+            switch (orient) {
+            case 2: sx = w - 1 - x; sy = y; break;
+            case 3: sx = w - 1 - x; sy = h - 1 - y; break;
+            case 4: sx = x; sy = h - 1 - y; break;
+            case 5: sx = y; sy = x; break;
+            case 6: sx = y; sy = h - 1 - x; break;
+            case 7: sx = w - 1 - y; sy = h - 1 - x; break;
+            default: sx = w - 1 - y; sy = x; break; /* 8 */
+            }
+            tmp[y * dw + x] = px[sy * w + sx];
+        }
+    for (y = 0; y < dw * dh; y++)
+        px[y] = tmp[y];
+    *ow = dw;
+    *oh = dh;
+}
+
 /* poster: fetch + decode (PNG/JPEG/WebP/GIF still)
    into the frame buffer; failure just means no
    poster. Oversize posters (>640x480) are refused
@@ -40737,6 +41011,20 @@ static void web_video_fetch_poster(int idx)
             web_video_poster[M->vslot],
             VP8DEC_MAXW * VP8DEC_MAXH, &ji);
         w = ji.w; h = ji.h;
+        if (rc == 0) {
+            /* POLISH-S1: poster EXIF orientation; a
+               rotated poster that no longer fits the
+               frame buffer is refused, stated */
+            int orient = jpeg_exif_orientation(
+                (const u8 *)g_http_body, g_http_len);
+            if (orient > 1) {
+                img_apply_orientation(
+                    web_video_poster[M->vslot], w, h,
+                    orient, &w, &h);
+                if (w > VP8DEC_MAXW || h > VP8DEC_MAXH)
+                    rc = -1;
+            }
+        }
     } else if (g_http_len >= 12 &&
                g_http_body[0] == 'R' &&
                g_http_body[8] == 'W') {
@@ -42421,6 +42709,27 @@ static void web_img_decode(struct web_img *im,
             WEB_PNG_POOL_PX - g_web_png_pool_used, &jinfo);
         dw = jinfo.w;
         dh = jinfo.h;
+        if (rc == 0 && !im->noexif) {
+            /* POLISH-S1: EXIF orientation, from-image
+               unless the element said none; the
+               oriented size is the natural size the
+               layout, drawImage and pattern paths
+               all read */
+            int orient = jpeg_exif_orientation(
+                (const u8 *)g_http_body, g_http_len);
+            if (orient > 1) {
+                img_apply_orientation(
+                    web_png_pool + g_web_png_pool_used,
+                    dw, dh, orient, &dw, &dh);
+                u_puts("UI IMG exif orient=");
+                u_dec((u64)orient);
+                u_putc(' ');
+                u_dec((u64)dw);
+                u_putc('x');
+                u_dec((u64)dh);
+                u_putc('\n');
+            }
+        }
     } else if (isgif) {
         gifdec_info ginfo;
         /* GIFANIM-S1: try the multi-frame decode first.
@@ -46214,8 +46523,9 @@ static void dom_audio_line(int node, int line)
    selector engine (rule values were lowercased by the
    CSS parser, so url(#id) ids in stylesheets must be
    lowercase; presentation attributes keep case);
-   linear/radial gradients (pad spread only), no pattern
-   fill (fallback color honoured), no SMIL, no script
+   linear/radial gradients (pad spread only), pattern/
+   marker/filter (POLISH-S1, subset stated at the
+   implementation), no SMIL, no script
    interaction beyond DOM presence, same-document <use>
    only, clipPath in userSpaceOnUse only, group opacity
    as an alpha product (not offscreen compositing),
@@ -46241,6 +46551,24 @@ static int svg_olens[SVG_MAXSUB];
 static int svg_nopts, svg_nosub;
 static int g_svg_shapes;
 static int g_svg_clip_ver;
+/* POLISH-S1: marker vertices captured while parsing
+   (device milli; in/out direction vectors) */
+#define SVG_MAXVTX 4096
+static int svg_vx[SVG_MAXVTX], svg_vy[SVG_MAXVTX];
+static int svg_vinx[SVG_MAXVTX], svg_viny[SVG_MAXVTX];
+static int svg_voutx[SVG_MAXVTX], svg_vouty[SVG_MAXVTX];
+static int svg_vsub[SVG_MAXVTX];
+static int svg_nvtx;
+/* POLISH-S1: retained clip state, so pattern tiles,
+   markers and filtered content can save/restore the
+   outer clip mask */
+static int svg_cpts[SVG_MAXPTS * 2];
+static int svg_cstarts[SVG_MAXSUB], svg_clens[SVG_MAXSUB];
+static int svg_cclosed[SVG_MAXSUB];
+static int svg_csub0[64], svg_cnsub_a[64], svg_ceo[64];
+static int svg_cnpts, svg_cnsub, svg_cnpaths;
+static int svg_clip_node_ret, svg_clip_ver_ret;
+static int svg_clip_valid;
 
 struct svg_style {
     int fill_kind; /* 0 none 1 color 2 url 3 currentColor */
@@ -46271,6 +46599,14 @@ struct svg_style {
     char clip_url[40];
     u32 stop_color;
     int stop_op;    /* percent */
+    /* POLISH-S1 */
+    int has_marker_start, has_marker_mid, has_marker_end;
+    char marker_start[40], marker_mid[40], marker_end[40];
+    int filter_kind; /* 0 none 1 url 2 blur */
+    char filter_url[40];
+    int filter_blur; /* milli user units */
+    u32 flood_color;
+    int flood_op;    /* percent */
 };
 
 static void svg_style_init(struct svg_style *st)
@@ -46290,6 +46626,8 @@ static void svg_style_init(struct svg_style *st)
     st->font = 16000;
     st->stop_color = 0xFF000000u;
     st->stop_op = 100;
+    st->flood_color = 0xFF000000u;
+    st->flood_op = 100;
 }
 
 /* sin table 0..90 degrees, x100000 */
@@ -46568,6 +46906,31 @@ static void svg_apply_decl(struct svg_style *st,
         web_scopy(st->clip_url, d->sclip,
                   (int)sizeof st->clip_url);
     }
+    if (d->has_smarker_start) {
+        st->has_marker_start = d->smarker_start[0] != 0;
+        web_scopy(st->marker_start, d->smarker_start,
+                  (int)sizeof st->marker_start);
+    }
+    if (d->has_smarker_mid) {
+        st->has_marker_mid = d->smarker_mid[0] != 0;
+        web_scopy(st->marker_mid, d->smarker_mid,
+                  (int)sizeof st->marker_mid);
+    }
+    if (d->has_smarker_end) {
+        st->has_marker_end = d->smarker_end[0] != 0;
+        web_scopy(st->marker_end, d->smarker_end,
+                  (int)sizeof st->marker_end);
+    }
+    if (d->has_sfilter) {
+        st->filter_kind = d->sfilter_kind;
+        st->filter_blur = d->sfilter_blur;
+        web_scopy(st->filter_url, d->sfilter_url,
+                  (int)sizeof st->filter_url);
+    }
+    if (d->has_sfloodc)
+        st->flood_color = d->sfloodc;
+    if (d->has_sfloodo)
+        st->flood_op = d->sfloodo;
     if (d->has_vis)
         st->vis = d->vis;
     if (d->has_disp && d->hidden)
@@ -46738,6 +47101,76 @@ static void svg_apply_attrs(struct svg_style *st, int node)
                       (int)sizeof st->clip_url);
         }
     }
+    {
+        /* POLISH-S1: marker / filter / flood
+           presentation attributes */
+        static const char *mn[4] = {
+            "marker", "marker-start", "marker-mid",
+            "marker-end"
+        };
+        int mi;
+        for (mi = 0; mi < 4; mi++) {
+            int kind, fb_has;
+            u32 rgba, fb;
+            char url[40];
+            if (svg_attr(node, mn[mi], buf,
+                         (int)sizeof buf) < 0)
+                continue;
+            if (s_eq(buf, "none")) {
+                if (mi == 0 || mi == 1)
+                    st->has_marker_start = 0;
+                if (mi == 0 || mi == 2)
+                    st->has_marker_mid = 0;
+                if (mi == 0 || mi == 3)
+                    st->has_marker_end = 0;
+            } else if (svg_paint_parse(
+                           buf, &kind, &rgba, url,
+                           (int)sizeof url, &fb, &fb_has) &&
+                       kind == 2) {
+                if (mi == 0 || mi == 1) {
+                    st->has_marker_start = 1;
+                    web_scopy(st->marker_start, url,
+                              (int)sizeof st->marker_start);
+                }
+                if (mi == 0 || mi == 2) {
+                    st->has_marker_mid = 1;
+                    web_scopy(st->marker_mid, url,
+                              (int)sizeof st->marker_mid);
+                }
+                if (mi == 0 || mi == 3) {
+                    st->has_marker_end = 1;
+                    web_scopy(st->marker_end, url,
+                              (int)sizeof st->marker_end);
+                }
+            }
+        }
+        if (svg_attr(node, "filter", buf,
+                     (int)sizeof buf) >= 0) {
+            int kind, fb_has;
+            u32 rgba, fb;
+            char url[40];
+            if (s_eq(buf, "none")) {
+                st->filter_kind = 0;
+            } else if (svg_paint_parse(
+                           buf, &kind, &rgba, url,
+                           (int)sizeof url, &fb, &fb_has) &&
+                       kind == 2) {
+                st->filter_kind = 1;
+                web_scopy(st->filter_url, url,
+                          (int)sizeof st->filter_url);
+            }
+        }
+        if (svg_attr(node, "flood-color", buf,
+                     (int)sizeof buf) >= 0) {
+            u32 c;
+            if (svg_color_parse(buf, &c, 0))
+                st->flood_color = c;
+        }
+        if (svg_attr(node, "flood-opacity", buf,
+                     (int)sizeof buf) >= 0 &&
+            (v = svg_opacity_pct(buf)) >= 0)
+            st->flood_op = v;
+    }
 }
 
 /* full cascade for one element: inherited style is the
@@ -46754,6 +47187,10 @@ static void svg_cascade(struct svg_style *st, int node)
     st->disp_none = 0;
     st->has_clip = 0;
     st->clip_url[0] = 0;
+    st->filter_kind = 0;
+    st->filter_url[0] = 0;
+    st->flood_color = 0xFF000000u;
+    st->flood_op = 100;
     svg_apply_attrs(st, node);
     for (i = 0; i < g_web_nrules && n < 256; i++) {
         struct web_rule *r = &web_rules[i];
@@ -46800,6 +47237,46 @@ static void svg_path_reset(void)
 {
     svg_npts = 0;
     svg_nsub = 0;
+    svg_nvtx = 0;
+}
+
+/* POLISH-S1: record a marker vertex. (x,y) user milli;
+   (idx,idy) the incoming direction and (odx,ody) the
+   previous vertex's outgoing direction, user milli
+   deltas. Directions are stored device-space. */
+static void svg_vtx_add(const int *m, int x, int y,
+                        int idx, int idy, int odx, int ody)
+{
+    int dx, dy;
+    if (svg_nvtx > 0 && svg_nsub > 0 &&
+        svg_vsub[svg_nvtx - 1] == svg_nsub - 1 &&
+        (odx || ody)) {
+        svg_voutx[svg_nvtx - 1] =
+            (int)(((long long)m[0] * odx +
+                   (long long)m[2] * ody) /
+                  1000);
+        svg_vouty[svg_nvtx - 1] =
+            (int)(((long long)m[1] * odx +
+                   (long long)m[3] * ody) /
+                  1000);
+    }
+    if (svg_nvtx >= SVG_MAXVTX)
+        return;
+    web_canvas_xform(m, x, y, &dx, &dy);
+    svg_vx[svg_nvtx] = dx;
+    svg_vy[svg_nvtx] = dy;
+    svg_vinx[svg_nvtx] =
+        (int)(((long long)m[0] * idx +
+               (long long)m[2] * idy) /
+              1000);
+    svg_viny[svg_nvtx] =
+        (int)(((long long)m[1] * idx +
+               (long long)m[3] * idy) /
+              1000);
+    svg_voutx[svg_nvtx] = 0;
+    svg_vouty[svg_nvtx] = 0;
+    svg_vsub[svg_nvtx] = svg_nsub > 0 ? svg_nsub - 1 : 0;
+    svg_nvtx++;
 }
 static void svg_sub_begin(void)
 {
@@ -47041,6 +47518,9 @@ static void svg_parse_path(const int *m, const char *d,
                     svg_closed[svg_nsub - 1] = 1;
                     /* close back to subpath start */
                     svg_pt(m, sx, sy);
+                    svg_vtx_add(m, sx, sy, sx - cx,
+                                sy - cy, sx - cx,
+                                sy - cy);
                 }
                 cx = sx;
                 cy = sy;
@@ -47077,6 +47557,7 @@ static void svg_parse_path(const int *m, const char *d,
                 int y = rel ? cy + v[1] : v[1];
                 svg_sub_begin();
                 svg_pt(m, x, y);
+                svg_vtx_add(m, x, y, 0, 0, 0, 0);
                 cx = sx = x;
                 cy = sy = y;
                 /* subsequent pairs are implicit lineto */
@@ -47093,6 +47574,8 @@ static void svg_parse_path(const int *m, const char *d,
                     sy = cy;
                 }
                 svg_pt(m, x, y);
+                svg_vtx_add(m, x, y, x - cx, y - cy,
+                            x - cx, y - cy);
                 cx = x;
                 cy = y;
                 break;
@@ -47106,6 +47589,8 @@ static void svg_parse_path(const int *m, const char *d,
                     sy = cy;
                 }
                 svg_pt(m, x, cy);
+                svg_vtx_add(m, x, cy, x - cx, 0,
+                            x - cx, 0);
                 cx = x;
                 break;
             }
@@ -47118,6 +47603,8 @@ static void svg_parse_path(const int *m, const char *d,
                     sy = cy;
                 }
                 svg_pt(m, cx, y);
+                svg_vtx_add(m, cx, y, 0, y - cy, 0,
+                            y - cy);
                 cy = y;
                 break;
             }
@@ -47135,6 +47622,8 @@ static void svg_parse_path(const int *m, const char *d,
                     sy = cy;
                 }
                 svg_cubic(m, cx, cy, x1, y1, x2, y2, x, y);
+                svg_vtx_add(m, x, y, x - x2, y - y2,
+                            x1 - cx, y1 - cy);
                 pcx = x2;
                 pcy = y2;
                 cx = x;
@@ -47159,6 +47648,8 @@ static void svg_parse_path(const int *m, const char *d,
                     sy = cy;
                 }
                 svg_cubic(m, cx, cy, x1, y1, x2, y2, x, y);
+                svg_vtx_add(m, x, y, x - x2, y - y2,
+                            x1 - cx, y1 - cy);
                 pcx = x2;
                 pcy = y2;
                 cx = x;
@@ -47177,6 +47668,8 @@ static void svg_parse_path(const int *m, const char *d,
                     sy = cy;
                 }
                 svg_quad(m, cx, cy, x1, y1, x, y);
+                svg_vtx_add(m, x, y, x - x1, y - y1,
+                            x1 - cx, y1 - cy);
                 pqx = x1;
                 pqy = y1;
                 cx = x;
@@ -47199,6 +47692,8 @@ static void svg_parse_path(const int *m, const char *d,
                     sy = cy;
                 }
                 svg_quad(m, cx, cy, x1, y1, x, y);
+                svg_vtx_add(m, x, y, x - x1, y - y1,
+                            x1 - cx, y1 - cy);
                 pqx = x1;
                 pqy = y1;
                 cx = x;
@@ -47216,6 +47711,9 @@ static void svg_parse_path(const int *m, const char *d,
                 }
                 svg_arc(m, cx, cy, v[0], v[1], v[2],
                         v[3] != 0, v[4] != 0, x, y);
+                /* arc tangent by chord (stated) */
+                svg_vtx_add(m, x, y, x - cx, y - cy,
+                            x - cx, y - cy);
                 cx = x;
                 cy = y;
                 break;
@@ -47234,6 +47732,7 @@ static void svg_parse_points(const int *m, const char *d,
                              int dlen, int close_it)
 {
     const char *p = d, *end = d + dlen;
+    int px = 0, py = 0, have_prev = 0;
     svg_path_reset();
     svg_sub_begin();
     while (p < end) {
@@ -47248,6 +47747,14 @@ static void svg_parse_points(const int *m, const char *d,
             break;
         }
         svg_pt(m, x, y);
+        if (have_prev)
+            svg_vtx_add(m, x, y, x - px, y - py,
+                        x - px, y - py);
+        else
+            svg_vtx_add(m, x, y, 0, 0, 0, 0);
+        px = x;
+        py = y;
+        have_prev = 1;
     }
     if (close_it && svg_nsub > 0)
         svg_closed[svg_nsub - 1] = 1;
@@ -47898,6 +48405,8 @@ struct svg_ctx {
     struct web_canvas *C;
     int root;       /* svg root node (surface owner) */
     int vb_w, vb_h; /* viewport user milli (for %) */
+    int clip_node;  /* POLISH-S1: clip mask owner (the
+                       surface being drawn into) */
 };
 
 static u32 svg_apply_op(u32 rgba, int pct)
@@ -47972,6 +48481,21 @@ static int svg_grad_stops(struct svg_ctx *ctx, int gnode,
     return n;
 }
 
+static int svg_pattern_paint(struct svg_ctx *ctx,
+                             const struct svg_style *st,
+                             const int *mat,
+                             const int *bbox, int pnode,
+                             int op,
+                             struct dom_canvas_paint *P);
+static void svg_draw_markers(struct svg_ctx *ctx,
+                             const struct svg_style *st,
+                             const int *mat, int op_prod);
+static int svg_render_filtered(
+    struct svg_ctx *ctx, int node,
+    struct svg_style *parent_st,
+    const struct svg_style *st, const int *parent_mat,
+    const int *mat, int op_in, int depth);
+
 /* resolve a fill/stroke paint into a paint descriptor.
    Returns 1 when something should be drawn.
    bbox: user-milli shape bbox (for objectBoundingBox),
@@ -48012,10 +48536,17 @@ static int svg_resolve_paint(struct svg_ctx *ctx,
         int radial, obb;
         struct svg_style gst;
         int gm[6], full[6];
+        if (g >= 0 &&
+            s_eq(dom_nodes[g].tag, "pattern") &&
+            svg_pattern_paint(ctx, st, mat, bbox, g, op,
+                              P))
+            return 1;
         if (g < 0 ||
             !(s_eq(dom_nodes[g].tag, "lineargradient") ||
               s_eq(dom_nodes[g].tag, "radialgradient"))) {
-            /* pattern or missing: fallback color */
+            /* missing, or a pattern that cannot paint
+               (zero size, nested, pool full): the
+               fallback color */
             if (fb_has == 1) {
                 P->kind = 0;
                 P->rgba = svg_apply_op(fb, op);
@@ -48201,11 +48732,12 @@ static int svg_apply_clip(struct svg_ctx *ctx,
                           const int *mat)
 {
     int cp, c;
-    int sub0[64], nsub_a[64], eo[64], npaths = 0;
+    int *sub0 = svg_csub0, *nsub_a = svg_cnsub_a;
+    int *eo = svg_ceo, npaths = 0;
     int save_npts, save_nsub;
-    static int cpts[SVG_MAXPTS * 2];
-    static int cstarts[SVG_MAXSUB], clens[SVG_MAXSUB],
-        cclosed[SVG_MAXSUB];
+    int *cpts = svg_cpts;
+    int *cstarts = svg_cstarts, *clens = svg_clens,
+        *cclosed = svg_cclosed;
     int cnpts = 0, cnsub = 0;
     if (!st->has_clip)
         return 0;
@@ -48315,17 +48847,2160 @@ static int svg_apply_clip(struct svg_ctx *ctx,
     g_svg_clip_ver++;
     if (g_svg_clip_ver <= 0)
         g_svg_clip_ver = 1;
-    dom_canvas_clip_sync(ctx->root, g_svg_clip_ver, cpts,
-                         cstarts, clens, cclosed, cnsub,
-                         sub0, nsub_a, eo, npaths);
+    svg_cnpts = cnpts;
+    svg_cnsub = cnsub;
+    svg_cnpaths = npaths;
+    svg_clip_node_ret = ctx->clip_node;
+    svg_clip_ver_ret = g_svg_clip_ver;
+    svg_clip_valid = 1;
+    dom_canvas_clip_sync(ctx->clip_node, g_svg_clip_ver,
+                         cpts, cstarts, clens, cclosed,
+                         cnsub, sub0, nsub_a, eo, npaths);
     return g_svg_clip_ver;
 }
 static void svg_clear_clip(struct svg_ctx *ctx, int ver)
 {
-    if (ver)
+    if (ver) {
+        dom_canvas_clip_sync(ctx->clip_node, 0, 0, 0, 0,
+                             0, 0, 0, 0, 0, 0);
+        if (svg_clip_valid &&
+            svg_clip_ver_ret == ver &&
+            svg_clip_node_ret == ctx->clip_node)
+            svg_clip_valid = 0;
+    }
+}
+
+/* POLISH-S1: save/restore the retained clip around
+   scratch rendering (pattern tile, marker, filter) */
+struct svg_clip_save {
+    int valid, node, ver, cnpts, cnsub, npaths;
+    int pts[SVG_MAXPTS * 2];
+    int starts[SVG_MAXSUB], lens[SVG_MAXSUB];
+    int closed[SVG_MAXSUB];
+    int sub0[64], nsub_a[64], eo[64];
+};
+static struct svg_clip_save svg_csave;
+static void svg_clip_save(void)
+{
+    int i;
+    svg_csave.valid = svg_clip_valid;
+    svg_csave.node = svg_clip_node_ret;
+    svg_csave.ver = svg_clip_ver_ret;
+    svg_csave.cnpts = svg_cnpts;
+    svg_csave.cnsub = svg_cnsub;
+    svg_csave.npaths = svg_cnpaths;
+    for (i = 0; i < svg_cnpts * 2; i++)
+        svg_csave.pts[i] = svg_cpts[i];
+    for (i = 0; i < svg_cnsub; i++) {
+        svg_csave.starts[i] = svg_cstarts[i];
+        svg_csave.lens[i] = svg_clens[i];
+        svg_csave.closed[i] = svg_cclosed[i];
+    }
+    for (i = 0; i < svg_cnpaths; i++) {
+        svg_csave.sub0[i] = svg_csub0[i];
+        svg_csave.nsub_a[i] = svg_cnsub_a[i];
+        svg_csave.eo[i] = svg_ceo[i];
+    }
+}
+static void svg_clip_restore(struct svg_ctx *ctx)
+{
+    int i;
+    svg_clip_valid = svg_csave.valid;
+    svg_clip_node_ret = svg_csave.node;
+    svg_clip_ver_ret = svg_csave.ver;
+    svg_cnpts = svg_csave.cnpts;
+    svg_cnsub = svg_csave.cnsub;
+    svg_cnpaths = svg_csave.npaths;
+    for (i = 0; i < svg_cnpts * 2; i++)
+        svg_cpts[i] = svg_csave.pts[i];
+    for (i = 0; i < svg_cnsub; i++) {
+        svg_cstarts[i] = svg_csave.starts[i];
+        svg_clens[i] = svg_csave.lens[i];
+        svg_cclosed[i] = svg_csave.closed[i];
+    }
+    for (i = 0; i < svg_cnpaths; i++) {
+        svg_csub0[i] = svg_csave.sub0[i];
+        svg_cnsub_a[i] = svg_csave.nsub_a[i];
+        svg_ceo[i] = svg_csave.eo[i];
+    }
+    if (svg_clip_valid) {
+        /* force re-sync: the mask may hold a scratch
+           clip under a different node/version */
+        g_svg_clip_ver++;
+        if (g_svg_clip_ver <= 0)
+            g_svg_clip_ver = 1;
+        svg_clip_ver_ret = g_svg_clip_ver;
+        dom_canvas_clip_sync(svg_clip_node_ret,
+                             g_svg_clip_ver, svg_cpts,
+                             svg_cstarts, svg_clens,
+                             svg_cclosed, svg_cnsub,
+                             svg_csub0, svg_cnsub_a,
+                             svg_ceo, svg_cnpaths);
+    } else {
+        dom_canvas_clip_sync(ctx->clip_node, 0, 0, 0, 0,
+                             0, 0, 0, 0, 0, 0);
         dom_canvas_clip_sync(ctx->root, 0, 0, 0, 0, 0, 0,
                              0, 0, 0, 0);
+    }
 }
+
+/* POLISH-S1: clip to a device-milli quad intersected
+   with the retained outer clip (marker viewport).
+   The retained state is not overwritten; call
+   svg_clip_restore after. Returns a version or 0. */
+static int svg_clip_quad(struct svg_ctx *ctx,
+                         const int *qx, const int *qy)
+{
+    static int pts[SVG_MAXPTS * 2];
+    static int starts[SVG_MAXSUB], lens[SVG_MAXSUB];
+    static int closed[SVG_MAXSUB];
+    static int sub0[65], nsub_a[65], eo[65];
+    int npts = 0, nsub = 0, npaths = 0, i, k;
+    if (svg_clip_valid &&
+        svg_clip_node_ret == ctx->clip_node) {
+        for (i = 0; i < svg_cnpts * 2; i++)
+            pts[i] = svg_cpts[i];
+        npts = svg_cnpts;
+        for (i = 0; i < svg_cnsub; i++) {
+            starts[i] = svg_cstarts[i];
+            lens[i] = svg_clens[i];
+            closed[i] = svg_cclosed[i];
+        }
+        nsub = svg_cnsub;
+        for (i = 0; i < svg_cnpaths; i++) {
+            sub0[i] = svg_csub0[i];
+            nsub_a[i] = svg_cnsub_a[i];
+            eo[i] = svg_ceo[i];
+        }
+        npaths = svg_cnpaths;
+    }
+    if (npaths >= 65 || nsub >= SVG_MAXSUB ||
+        npts + 4 > SVG_MAXPTS)
+        return 0;
+    sub0[npaths] = nsub;
+    nsub_a[npaths] = 1;
+    eo[npaths] = 0;
+    npaths++;
+    starts[nsub] = npts;
+    lens[nsub] = 4;
+    closed[nsub] = 1;
+    nsub++;
+    for (k = 0; k < 4; k++) {
+        pts[npts * 2] = qx[k];
+        pts[npts * 2 + 1] = qy[k];
+        npts++;
+    }
+    g_svg_clip_ver++;
+    if (g_svg_clip_ver <= 0)
+        g_svg_clip_ver = 1;
+    dom_canvas_clip_sync(ctx->clip_node, g_svg_clip_ver,
+                         pts, starts, lens, closed, nsub,
+                         sub0, nsub_a, eo, npaths);
+    return g_svg_clip_ver;
+}
+/* ================= POLISH-S1: SVG pattern/marker/filter
+   Pattern: the tile renders into a scratch registry
+   slot (node -7) and fills through the kind=3 paint
+   path, the tile mapping riding the descriptor's pm
+   matrix (patternUnits objectBoundingBox/userSpaceOnUse,
+   patternContentUnits both, viewBox +
+   preserveAspectRatio, patternTransform, x/y, href
+   attribute/child inheritance). Tile resolution caps
+   at 512px per axis (geometry stays exact, resolution
+   drops). A pattern inside a pattern tile falls back
+   to the fallback colour. Zero width/height paints
+   the fallback. fill/stroke-opacity scale the tile
+   alpha (paint_op).
+   Marker: vertices captured during path/points/line
+   parsing (curve tangents from control points, arc
+   direction by chord - stated); marker/marker-start/
+   mid/end as presentation attributes and CSS, inherited;
+   markerWidth/Height, refX/refY, markerUnits
+   strokeWidth/userSpaceOnUse, orient auto/
+   auto-start-reverse/angle, viewBox +
+   preserveAspectRatio, overflow hidden clips to the
+   marker viewport (intersected with the element clip),
+   visible does not. Marker contents cascade from the
+   marker element alone (context-fill/context-stroke
+   not supported - stated); markers do not nest.
+   Filter: filter presentation attribute and CSS
+   filter: url(#id) / blur(). Primitives feGaussianBlur,
+   feColorMatrix (matrix/saturate/hueRotate/
+   luminanceToAlpha), feOffset, feFlood, feComposite
+   (over/in/out/atop/xor/arithmetic), feBlend
+   (normal/multiply/screen/darken/lighten), feMerge,
+   feComponentTransfer (identity/table/discrete/
+   linear/gamma), feMorphology, feConvolveMatrix,
+   feDropShadow. in/in2/result naming over 4 buffers;
+   SourceGraphic/SourceAlpha. Not supported, stated:
+   feTurbulence, feDisplacementMap, feImage, feTile,
+   feDiffuseLighting, feSpecularLighting (an
+   unsupported primitive passes its input through),
+   BackgroundImage/BackgroundAlpha and fill/stroke
+   paint inputs (read as SourceGraphic), filterRes.
+   The filter region (objectBoundingBox default
+   -10%/-10%/120%/120%, or userSpaceOnUse) renders
+   into a scratch slot (node -8) capped at 512x512
+   device px (content past the cap is clipped);
+   element opacity composites after the filter.
+   Group/use/text bounding boxes for objectBoundingBox
+   are the viewport / a text approximation (stated);
+   path/polyline boxes come from the flattened points.
+   A missing or non-filter reference renders
+   unfiltered. Filters do not nest (a filter inside
+   filtered content is ignored). */
+
+#define SVG_PATTERN_NODE (-7)
+#define SVG_FILTER_NODE (-8)
+#define SVG_SCRATCH_MAX 512
+
+static int svg_viewbox_mat(int node, int fw, int fh,
+                           int ox, int oy, int *mat,
+                           int *vb_w, int *vb_h);
+static void svg_render_children(struct svg_ctx *ctx,
+                                int node,
+                                struct svg_style *st,
+                                const int *mat, int op_prod,
+                                int depth);
+
+static int g_svg_in_pattern;
+static int g_svg_in_marker;
+static int g_svg_in_filter;
+
+/* mean axis scale of a matrix, milli device px per
+   user unit x1000 (the stroke-width convention) */
+static int svg_mat_mean(const int *mat)
+{
+    int sxm = (int)isqrt64(
+        (u64)((long long)mat[0] * mat[0] +
+              (long long)mat[1] * mat[1]));
+    int sym = (int)isqrt64(
+        (u64)((long long)mat[2] * mat[2] +
+              (long long)mat[3] * mat[3]));
+    int mean = (sxm + sym) / 2;
+    return mean > 0 ? mean : 1000;
+}
+
+/* find or create a scratch registry slot and size it;
+   returns the canvas or 0 (registry/pool full) */
+static struct web_canvas *svg_scratch(int node, int w,
+                                      int h)
+{
+    int slot = web_canvas_find(node), i;
+    struct web_canvas *C;
+    if (w < 1)
+        w = 1;
+    if (h < 1)
+        h = 1;
+    if (slot < 0) {
+        if (g_web_ncanvas >= WEB_MAXCANVAS)
+            return 0;
+        slot = g_web_ncanvas++;
+        C = &web_canvases[slot];
+        C->node = node;
+        C->kind = 2;
+        C->w = -1;
+        C->h = -1;
+        C->dw = 0;
+        C->dh = 0;
+        C->off = -1;
+        C->cap = 0;
+    }
+    C = &web_canvases[slot];
+    C->kind = 2;
+    if (C->w != w || C->h != h) {
+        if (!web_canvas_set_size(C, w, h))
+            return 0;
+    } else if (C->off >= 0) {
+        for (i = 0; i < w * h; i++)
+            web_canvas_pool[C->off + i] = 0;
+    }
+    if (C->off < 0)
+        return 0;
+    C->dw = w;
+    C->dh = h;
+    return C;
+}
+
+/* href target of an element (href or xlink:href) */
+static int svg_href_target(struct svg_ctx *ctx, int node)
+{
+    char href[64];
+    int t = -1;
+    if (svg_attr(node, "href", href, (int)sizeof href) >= 0 &&
+        href[0] == '#')
+        t = svg_find_id(ctx->root, href + 1);
+    if (t < 0 &&
+        svg_attr(node, "xlink:href", href,
+                 (int)sizeof href) >= 0 &&
+        href[0] == '#')
+        t = svg_find_id(ctx->root, href + 1);
+    return t == node ? -1 : t;
+}
+
+/* attribute lookup walking an href chain (pattern and
+   marker attribute inheritance); returns the node the
+   attribute was found on, or -1 */
+static int svg_chain_attr(struct svg_ctx *ctx, int node,
+                          const char *name, char *buf,
+                          int cap)
+{
+    int n = node, depth;
+    for (depth = 0; depth < 5 && n >= 0; depth++) {
+        if (svg_attr(n, name, buf, cap) >= 0)
+            return n;
+        n = svg_href_target(ctx, n);
+    }
+    return -1;
+}
+static int svg_chain_attr_num(struct svg_ctx *ctx, int node,
+                              const char *name, int dflt,
+                              int basis, int font)
+{
+    char buf[64];
+    int n = svg_chain_attr(ctx, node, name, buf,
+                           (int)sizeof buf);
+    if (n < 0)
+        return dflt;
+    return svg_attr_num(n, name, dflt, basis, font);
+}
+/* first node in the href chain with element children */
+static int svg_chain_children(struct svg_ctx *ctx, int node)
+{
+    int n = node, depth, c;
+    for (depth = 0; depth < 5 && n >= 0; depth++) {
+        for (c = dom_nodes[n].child0; c >= 0;
+             c = dom_nodes[c].nsib)
+            if (!dom_nodes[c].dead &&
+                !s_eq(dom_nodes[c].tag, "#text"))
+                return n;
+        n = svg_href_target(ctx, n);
+    }
+    return -1;
+}
+
+/* save/restore the path-construction globals (pattern
+   tiles, markers and filtered content render while an
+   outer shape's path is live) */
+struct svg_path_save {
+    int npts, nsub, nvtx;
+    int pts[SVG_MAXPTS * 2];
+    int starts[SVG_MAXSUB], lens[SVG_MAXSUB];
+    int closed[SVG_MAXSUB];
+    int vx[SVG_MAXVTX], vy[SVG_MAXVTX];
+    int vinx[SVG_MAXVTX], viny[SVG_MAXVTX];
+    int voutx[SVG_MAXVTX], vouty[SVG_MAXVTX];
+    int vsub[SVG_MAXVTX];
+};
+static struct svg_path_save svg_psave;
+static void svg_path_save(void)
+{
+    int i;
+    svg_psave.npts = svg_npts;
+    svg_psave.nsub = svg_nsub;
+    svg_psave.nvtx = svg_nvtx;
+    for (i = 0; i < svg_npts * 2; i++)
+        svg_psave.pts[i] = svg_pts[i];
+    for (i = 0; i < svg_nsub; i++) {
+        svg_psave.starts[i] = svg_starts[i];
+        svg_psave.lens[i] = svg_lens[i];
+        svg_psave.closed[i] = svg_closed[i];
+    }
+    for (i = 0; i < svg_nvtx; i++) {
+        svg_psave.vx[i] = svg_vx[i];
+        svg_psave.vy[i] = svg_vy[i];
+        svg_psave.vinx[i] = svg_vinx[i];
+        svg_psave.viny[i] = svg_viny[i];
+        svg_psave.voutx[i] = svg_voutx[i];
+        svg_psave.vouty[i] = svg_vouty[i];
+        svg_psave.vsub[i] = svg_vsub[i];
+    }
+}
+static void svg_path_restore(void)
+{
+    int i;
+    svg_npts = svg_psave.npts;
+    svg_nsub = svg_psave.nsub;
+    svg_nvtx = svg_psave.nvtx;
+    for (i = 0; i < svg_npts * 2; i++)
+        svg_pts[i] = svg_psave.pts[i];
+    for (i = 0; i < svg_nsub; i++) {
+        svg_starts[i] = svg_psave.starts[i];
+        svg_lens[i] = svg_psave.lens[i];
+        svg_closed[i] = svg_psave.closed[i];
+    }
+    for (i = 0; i < svg_nvtx; i++) {
+        svg_vx[i] = svg_psave.vx[i];
+        svg_vy[i] = svg_psave.vy[i];
+        svg_vinx[i] = svg_psave.vinx[i];
+        svg_viny[i] = svg_psave.viny[i];
+        svg_voutx[i] = svg_psave.voutx[i];
+        svg_vouty[i] = svg_psave.vouty[i];
+        svg_vsub[i] = svg_psave.vsub[i];
+    }
+}
+
+/* ---- pattern ---- */
+static int svg_pattern_paint(struct svg_ctx *ctx,
+                             const struct svg_style *st,
+                             const int *mat,
+                             const int *bbox, int pnode,
+                             int op,
+                             struct dom_canvas_paint *P)
+{
+    char buf[160];
+    int obb = 1, content_obb = 0;
+    int ox, oy, tw, th; /* tile origin/size, user milli */
+    int tile_w, tile_h, mean, i;
+    int content, vb_node;
+    struct web_canvas *TC;
+    struct svg_ctx tctx;
+    struct svg_style tst;
+    int tm[6], pat_t[6], ts[6];
+    if (g_svg_in_pattern)
+        return 0;
+    if (svg_chain_attr(ctx, pnode, "patternunits", buf,
+                       (int)sizeof buf) >= 0 &&
+        s_eq(buf, "userSpaceOnUse"))
+        obb = 0;
+    if (svg_chain_attr(ctx, pnode, "patterncontentu",
+                       buf, (int)sizeof buf) >= 0 &&
+        s_eq(buf, "objectBoundingBox"))
+        content_obb = 1;
+    if (obb) {
+        int bw = bbox ? bbox[2] - bbox[0] : ctx->vb_w;
+        int bh = bbox ? bbox[3] - bbox[1] : ctx->vb_h;
+        int bx = bbox ? bbox[0] : 0;
+        int by = bbox ? bbox[1] : 0;
+        int fx = svg_chain_attr_num(ctx, pnode, "x", 0,
+                                    1000, st->font);
+        int fy = svg_chain_attr_num(ctx, pnode, "y", 0,
+                                    1000, st->font);
+        int fw = svg_chain_attr_num(ctx, pnode, "width",
+                                    0, 1000, st->font);
+        int fh = svg_chain_attr_num(ctx, pnode, "height",
+                                    0, 1000, st->font);
+        ox = bx + (int)((long long)fx * bw / 1000);
+        oy = by + (int)((long long)fy * bh / 1000);
+        tw = (int)((long long)fw * bw / 1000);
+        th = (int)((long long)fh * bh / 1000);
+    } else {
+        ox = svg_chain_attr_num(ctx, pnode, "x", 0,
+                                ctx->vb_w, st->font);
+        oy = svg_chain_attr_num(ctx, pnode, "y", 0,
+                                ctx->vb_h, st->font);
+        tw = svg_chain_attr_num(ctx, pnode, "width", 0,
+                                ctx->vb_w, st->font);
+        th = svg_chain_attr_num(ctx, pnode, "height", 0,
+                                ctx->vb_h, st->font);
+    }
+    if (tw <= 0 || th <= 0)
+        return 0;
+    mean = svg_mat_mean(mat);
+    tile_w = (int)((long long)tw * mean / 1000000);
+    tile_h = (int)((long long)th * mean / 1000000);
+    if (tile_w < 1)
+        tile_w = 1;
+    if (tile_h < 1)
+        tile_h = 1;
+    if (tile_w > SVG_SCRATCH_MAX)
+        tile_w = SVG_SCRATCH_MAX;
+    if (tile_h > SVG_SCRATCH_MAX)
+        tile_h = SVG_SCRATCH_MAX;
+    TC = svg_scratch(SVG_PATTERN_NODE, tile_w, tile_h);
+    if (!TC)
+        return 0;
+    content = svg_chain_children(ctx, pnode);
+    /* content -> tile device milli matrix */
+    vb_node = svg_chain_attr(ctx, pnode, "viewbox", buf,
+                             (int)sizeof buf);
+    if (vb_node >= 0) {
+        svg_viewbox_mat(vb_node, tile_w, tile_h, 0, 0, tm,
+                        0, 0);
+    } else {
+        int tile_map[6];
+        tile_map[0] = (int)((long long)tile_w * 1000000 /
+                            tw);
+        tile_map[1] = 0;
+        tile_map[2] = 0;
+        tile_map[3] = (int)((long long)tile_h * 1000000 /
+                            th);
+        tile_map[4] = (int)(-(long long)tile_map[0] * ox /
+                            1000);
+        tile_map[5] = (int)(-(long long)tile_map[3] * oy /
+                            1000);
+        if (content_obb && bbox) {
+            int bm[6];
+            bm[0] = bbox[2] - bbox[0];
+            bm[1] = 0;
+            bm[2] = 0;
+            bm[3] = bbox[3] - bbox[1];
+            bm[4] = bbox[0];
+            bm[5] = bbox[1];
+            svg_mat_mul(tile_map, bm, tm);
+        } else {
+            for (i = 0; i < 6; i++)
+                tm[i] = tile_map[i];
+        }
+    }
+    /* render the tile, saving the outer path + clip */
+    svg_path_save();
+    svg_clip_save();
+    tctx = *ctx;
+    tctx.C = TC;
+    tctx.clip_node = SVG_PATTERN_NODE;
+    tst = *st;
+    svg_cascade(&tst, pnode);
+    g_svg_in_pattern = 1;
+    if (content >= 0)
+        svg_render_children(&tctx, content, &tst, tm, 100,
+                            0);
+    g_svg_in_pattern = 0;
+    svg_path_restore();
+    svg_clip_restore(ctx);
+    /* paint descriptor: tile px -> user via pm */
+    pat_t[0] = 1000; pat_t[1] = 0; pat_t[2] = 0;
+    pat_t[3] = 1000; pat_t[4] = 0; pat_t[5] = 0;
+    if (svg_chain_attr(ctx, pnode, "patterntransfor",
+                       buf, (int)sizeof buf) >= 0)
+        svg_parse_transform(buf, pat_t);
+    ts[0] = tw / tile_w;
+    ts[1] = 0;
+    ts[2] = 0;
+    ts[3] = th / tile_h;
+    ts[4] = ox;
+    ts[5] = oy;
+    svg_mat_mul(pat_t, ts, P->pm);
+    P->pm_on = 1;
+    P->kind = 3;
+    P->src_node = SVG_PATTERN_NODE;
+    P->repeat = 0;
+    P->paint_op = op;
+    for (i = 0; i < 6; i++)
+        P->m[i] = mat[i];
+    return 1;
+}
+
+/* ---- marker ---- */
+/* angle of a device-space direction, milli-degrees */
+static int svg_dir_angle(int dx, int dy)
+{
+    long long len;
+    int cs, lo, hi, mid, ang;
+    if (dx == 0 && dy == 0)
+        return 0;
+    len = (long long)isqrt64((u64)((long long)dx * dx +
+                                   (long long)dy * dy));
+    if (len == 0)
+        return 0;
+    cs = (int)((long long)dx * 100000 / len);
+    /* acos by bisection over 0..180 degrees */
+    lo = 0;
+    hi = 180000;
+    while (hi - lo > 10) {
+        mid = (lo + hi) / 2;
+        if (svg_cos(mid) > cs)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    ang = (lo + hi) / 2;
+    return dy < 0 ? 360000 - ang : ang;
+}
+
+static void svg_draw_one_marker(struct svg_ctx *ctx,
+                                const struct svg_style *st,
+                                const int *mat, int op_prod,
+                                int mnode, int vx, int vy,
+                                int angle)
+{
+    char buf[96];
+    int mw, mh, refx, refy, units_sw = 1;
+    int mean, vp_w, vp_h; /* viewport device milli */
+    int vb_node, i;
+    int R[6], S[6], T[6], tmp[6], full[6];
+    struct svg_style mst;
+    int content;
+    if (svg_chain_attr(ctx, mnode, "markerunits", buf,
+                       (int)sizeof buf) >= 0 &&
+        s_eq(buf, "userSpaceOnUse"))
+        units_sw = 0;
+    mw = svg_chain_attr_num(ctx, mnode, "markerwidth",
+                            3000, 1000, st->font);
+    mh = svg_chain_attr_num(ctx, mnode, "markerheight",
+                            3000, 1000, st->font);
+    if (mw <= 0 || mh <= 0)
+        return;
+    mean = svg_mat_mean(mat);
+    if (units_sw) {
+        vp_w = (int)((long long)mw * st->sw / 1000 *
+                     mean / 1000);
+        vp_h = (int)((long long)mh * st->sw / 1000 *
+                     mean / 1000);
+    } else {
+        vp_w = (int)((long long)mw * mean / 1000);
+        vp_h = (int)((long long)mh * mean / 1000);
+    }
+    if (vp_w <= 0 || vp_h <= 0)
+        return;
+    vb_node = svg_chain_attr(ctx, mnode, "viewbox", buf,
+                             (int)sizeof buf);
+    refx = svg_chain_attr_num(ctx, mnode, "refx", 0, 1000,
+                              st->font);
+    (void)0;
+    refy = svg_chain_attr_num(ctx, mnode, "refy", 0, 1000,
+                              st->font);
+    /* content matrix: T(vertex) R(angle) S T(-ref);
+       S maps marker content units to device milli */
+    {
+        int vp_ox = 0, vp_oy = 0;
+    if (vb_node >= 0) {
+        int vm[6];
+        /* viewBox -> viewport px, then shift so the
+           ref point sits at the origin: the viewbox
+           matrix already maps ref to some px offset;
+           subtract it */
+        int rx, ry;
+        svg_viewbox_mat(vb_node, vp_w / 1000, vp_h / 1000,
+                        0, 0, vm, 0, 0);
+        web_canvas_xform(vm, refx, refy, &rx, &ry);
+        S[0] = vm[0]; S[1] = 0; S[2] = 0; S[3] = vm[3];
+        S[4] = vm[4] - rx;
+        S[5] = vm[5] - ry;
+        vp_ox = -rx;
+        vp_oy = -ry;
+    } else {
+        int f = units_sw ? st->sw : 1000;
+        S[0] = (int)((long long)mean * f / 1000);
+        S[1] = 0;
+        S[2] = 0;
+        S[3] = S[0];
+        S[4] = (int)(-(long long)S[0] * refx / 1000);
+        S[5] = (int)(-(long long)S[3] * refy / 1000);
+        vp_ox = S[4];
+        vp_oy = S[5];
+    }
+    R[0] = svg_cos(angle) / 100;
+    R[1] = svg_sin(angle) / 100;
+    R[2] = -R[1];
+    R[3] = R[0];
+    R[4] = 0;
+    R[5] = 0;
+    T[0] = 1000; T[1] = 0; T[2] = 0; T[3] = 1000;
+    T[4] = vx;
+    T[5] = vy;
+    svg_mat_mul(R, S, tmp);
+    svg_mat_mul(T, tmp, full);
+    content = svg_chain_children(ctx, mnode);
+    if (content < 0)
+        return;
+    svg_style_init(&mst);
+    mst.color = st->color;
+    mst.font = st->font;
+    svg_cascade(&mst, mnode);
+    /* overflow hidden (the marker default) clips to
+       the viewport rect in marker space */
+    {
+        int vis = 0, ver = 0;
+        if (svg_chain_attr(ctx, mnode, "overflow", buf,
+                           (int)sizeof buf) >= 0 &&
+            s_eq(buf, "visible"))
+            vis = 1;
+        if (!vis) {
+            /* viewport corners in content units: with
+               a viewBox the viewport is the viewBox
+               rect mapped through S; without, it is
+               (0,0)-(mw,mh) in content units. Build
+               the quad in device milli directly:
+               origin corner = full * (ref) offset by
+               the S translation... simpler: corners
+               of the viewport in the rotated frame */
+            int qx[4], qy[4], k;
+            int ox0 = vp_ox, oy0 = vp_oy;
+            /* corners relative to the vertex, rotated */
+            {
+                int cxr[4], cyr[4];
+                cxr[0] = ox0;
+                cyr[0] = oy0;
+                cxr[1] = ox0 + vp_w;
+                cyr[1] = oy0;
+                cxr[2] = ox0 + vp_w;
+                cyr[2] = oy0 + vp_h;
+                cxr[3] = ox0;
+                cyr[3] = oy0 + vp_h;
+                for (k = 0; k < 4; k++) {
+                    int rx2, ry2;
+                    web_canvas_xform(R, cxr[k], cyr[k],
+                                     &rx2, &ry2);
+                    qx[k] = vx + rx2;
+                    qy[k] = vy + ry2;
+                }
+            }
+            ver = svg_clip_quad(ctx, qx, qy);
+            (void)i;
+        }
+        g_svg_in_marker = 1;
+        svg_render_children(ctx, content, &mst, full,
+                            op_prod, 0);
+        g_svg_in_marker = 0;
+        if (ver)
+            svg_clip_restore(ctx);
+    }
+    }
+}
+
+static void svg_draw_markers(struct svg_ctx *ctx,
+                             const struct svg_style *st,
+                             const int *mat, int op_prod)
+{
+    int i, n;
+    static int vx[SVG_MAXVTX], vy[SVG_MAXVTX];
+    static int vinx[SVG_MAXVTX], viny[SVG_MAXVTX];
+    static int voutx[SVG_MAXVTX], vouty[SVG_MAXVTX];
+    static int vsub[SVG_MAXVTX];
+    if (g_svg_in_marker || svg_nvtx == 0)
+        return;
+    if (!st->has_marker_start && !st->has_marker_mid &&
+        !st->has_marker_end)
+        return;
+    n = svg_nvtx;
+    for (i = 0; i < n; i++) {
+        vx[i] = svg_vx[i];
+        vy[i] = svg_vy[i];
+        vinx[i] = svg_vinx[i];
+        viny[i] = svg_viny[i];
+        voutx[i] = svg_voutx[i];
+        vouty[i] = svg_vouty[i];
+        vsub[i] = svg_vsub[i];
+    }
+    for (i = 0; i < n; i++) {
+        int is_start = (i == 0 || vsub[i] != vsub[i - 1]);
+        int is_end = (i == n - 1 ||
+                      vsub[i] != vsub[i + 1]);
+        const char *url;
+        int has, mnode, angle, dx, dy;
+        char buf[64];
+        if (is_start && !is_end) {
+            url = st->marker_start;
+            has = st->has_marker_start;
+            dx = voutx[i];
+            dy = vouty[i];
+        } else if (is_end && !is_start) {
+            url = st->marker_end;
+            has = st->has_marker_end;
+            dx = vinx[i];
+            dy = viny[i];
+        } else if (is_start && is_end) {
+            /* lone vertex: start marker (stated) */
+            url = st->marker_start;
+            has = st->has_marker_start;
+            dx = voutx[i];
+            dy = vouty[i];
+        } else {
+            long long li, lo;
+            url = st->marker_mid;
+            has = st->has_marker_mid;
+            li = (long long)isqrt64(
+                (u64)((long long)vinx[i] * vinx[i] +
+                      (long long)viny[i] * viny[i]));
+            lo = (long long)isqrt64(
+                (u64)((long long)voutx[i] * voutx[i] +
+                      (long long)vouty[i] * vouty[i]));
+            if (li > 0 && lo > 0) {
+                dx = (int)(vinx[i] * 1000 / li +
+                           voutx[i] * 1000 / lo);
+                dy = (int)(viny[i] * 1000 / li +
+                           vouty[i] * 1000 / lo);
+                if (dx == 0 && dy == 0) {
+                    dx = voutx[i];
+                    dy = vouty[i];
+                }
+            } else {
+                dx = voutx[i] ? voutx[i] : vinx[i];
+                dy = vouty[i] ? vouty[i] : viny[i];
+            }
+        }
+        if (!has)
+            continue;
+        mnode = svg_find_id(ctx->root, url);
+        if (mnode < 0 ||
+            !s_eq(dom_nodes[mnode].tag, "marker"))
+            continue;
+        /* orient */
+        angle = svg_dir_angle(dx, dy);
+        if (svg_chain_attr(ctx, mnode, "orient", buf,
+                           (int)sizeof buf) >= 0) {
+            if (s_eq(buf, "auto-start-reverse")) {
+                if (is_start && !is_end)
+                    angle += 180000;
+            } else if (!s_eq(buf, "auto")) {
+                const char *p = buf;
+                int v;
+                if (svg_num(&p, &v)) {
+                    /* fixed angle in user space,
+                       mapped through the matrix */
+                    int ux = svg_cos(v) / 100;
+                    int uy = svg_sin(v) / 100;
+                    int ddx = (int)(((long long)mat[0] *
+                                         ux +
+                                     (long long)mat[2] *
+                                         uy) /
+                                    1000);
+                    int ddy = (int)(((long long)mat[1] *
+                                         ux +
+                                     (long long)mat[3] *
+                                         uy) /
+                                    1000);
+                    angle = svg_dir_angle(ddx, ddy);
+                }
+            }
+        }
+        svg_draw_one_marker(ctx, st, mat, op_prod, mnode,
+                            vx[i], vy[i], angle);
+    }
+}
+
+/* ---- filter ---- */
+#define SVG_FILT_BUFS 4
+#define SVG_FILT_MAXPX (SVG_SCRATCH_MAX * SVG_SCRATCH_MAX)
+
+static u32 *svg_fbuf(int slot)
+{
+    return web_canvas_snap + slot * SVG_FILT_MAXPX;
+}
+static int svg_clamp255(int v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+static u32 svg_px(int r, int g, int b, int a)
+{
+    return ((u32)svg_clamp255(a) << 24) |
+           ((u32)svg_clamp255(r) << 16) |
+           ((u32)svg_clamp255(g) << 8) |
+           (u32)svg_clamp255(b);
+}
+/* premultiply / unpremultiply one pixel */
+static u32 svg_premul(u32 v)
+{
+    int a = (int)(v >> 24);
+    if (a >= 255)
+        return v;
+    return ((u32)a << 24) |
+           ((u32)(((v >> 16) & 0xFF) * a / 255) << 16) |
+           ((u32)(((v >> 8) & 0xFF) * a / 255) << 8) |
+           (u32)((v & 0xFF) * a / 255);
+}
+static u32 svg_unpremul(u32 v)
+{
+    int a = (int)(v >> 24);
+    if (a == 0)
+        return 0;
+    if (a >= 255)
+        return v;
+    return ((u32)a << 24) |
+           ((u32)svg_clamp255((int)((v >> 16) & 0xFF) *
+                              255 / a)
+            << 16) |
+           ((u32)svg_clamp255((int)((v >> 8) & 0xFF) *
+                              255 / a)
+            << 8) |
+           (u32)svg_clamp255((int)(v & 0xFF) * 255 / a);
+}
+
+/* number list attribute into milli values */
+static int svg_num_list(const char *s, int *out, int max)
+{
+    const char *p = s;
+    int n = 0;
+    while (n < max && svg_num(&p, &out[n]))
+        n++;
+    return n;
+}
+
+/* box blur (premultiplied channels), 3 passes of
+   separable box approximating the Gaussian; edgeMode
+   0 duplicate, 1 wrap, 2 none (transparent outside) */
+static void svg_box_blur(u32 *buf, u32 *tmp, int w, int h,
+                         int rx, int ry, int edge)
+{
+    int pass, x, y, i, k;
+    if (rx < 0)
+        rx = 0;
+    if (ry < 0)
+        ry = 0;
+    if (rx > 128)
+        rx = 128;
+    if (ry > 128)
+        ry = 128;
+    for (i = 0; i < w * h; i++)
+        buf[i] = svg_premul(buf[i]);
+    for (pass = 0; pass < 3; pass++) {
+        if (rx > 0) {
+            for (y = 0; y < h; y++) {
+                long long sr = 0, sg = 0, sb = 0, sa = 0;
+                int cnt = 0;
+                for (k = -rx; k <= rx; k++) {
+                    int xx = k;
+                    u32 v;
+                    if (edge == 1) {
+                        xx %= w;
+                        if (xx < 0)
+                            xx += w;
+                    } else if (edge == 0) {
+                        xx = xx < 0 ? 0 : xx >= w ? w - 1
+                                                  : xx;
+                    } else if (xx < 0 || xx >= w) {
+                        cnt++;
+                        continue;
+                    }
+                    v = buf[y * w + xx];
+                    sa += v >> 24;
+                    sr += (v >> 16) & 0xFF;
+                    sg += (v >> 8) & 0xFF;
+                    sb += v & 0xFF;
+                    cnt++;
+                }
+                for (x = 0; x < w; x++) {
+                    int xo = x - rx - 1, xn = x + rx;
+                    u32 vo, vn;
+                    tmp[y * w + x] =
+                        svg_px((int)(sr / cnt),
+                               (int)(sg / cnt),
+                               (int)(sb / cnt),
+                               (int)(sa / cnt));
+                    if (edge == 1) {
+                        xo %= w;
+                        if (xo < 0)
+                            xo += w;
+                        xn %= w;
+                        if (xn < 0)
+                            xn += w;
+                        vo = buf[y * w + xo];
+                        vn = buf[y * w + xn];
+                    } else if (edge == 0) {
+                        vo = buf[y * w +
+                                 (xo < 0 ? 0 : xo)];
+                        vn = buf[y * w +
+                                 (xn >= w ? w - 1 : xn)];
+                    } else {
+                        vo = (xo < 0 || xo >= w)
+                                 ? 0
+                                 : buf[y * w + xo];
+                        vn = (xn < 0 || xn >= w)
+                                 ? 0
+                                 : buf[y * w + xn];
+                    }
+                    sa += (vn >> 24) - (vo >> 24);
+                    sr += ((vn >> 16) & 0xFF) -
+                          ((vo >> 16) & 0xFF);
+                    sg += ((vn >> 8) & 0xFF) -
+                          ((vo >> 8) & 0xFF);
+                    sb += (vn & 0xFF) - (vo & 0xFF);
+                }
+            }
+            for (i = 0; i < w * h; i++)
+                buf[i] = tmp[i];
+        }
+        if (ry > 0) {
+            for (x = 0; x < w; x++) {
+                long long sr = 0, sg = 0, sb = 0, sa = 0;
+                int cnt = 0;
+                for (k = -ry; k <= ry; k++) {
+                    int yy = k;
+                    u32 v;
+                    if (edge == 1) {
+                        yy %= h;
+                        if (yy < 0)
+                            yy += h;
+                    } else if (edge == 0) {
+                        yy = yy < 0 ? 0 : yy >= h ? h - 1
+                                                  : yy;
+                    } else if (yy < 0 || yy >= h) {
+                        cnt++;
+                        continue;
+                    }
+                    v = buf[yy * w + x];
+                    sa += v >> 24;
+                    sr += (v >> 16) & 0xFF;
+                    sg += (v >> 8) & 0xFF;
+                    sb += v & 0xFF;
+                    cnt++;
+                }
+                for (y = 0; y < h; y++) {
+                    int yo = y - ry - 1, yn = y + ry;
+                    u32 vo, vn;
+                    tmp[y * w + x] =
+                        svg_px((int)(sr / cnt),
+                               (int)(sg / cnt),
+                               (int)(sb / cnt),
+                               (int)(sa / cnt));
+                    if (edge == 1) {
+                        yo %= h;
+                        if (yo < 0)
+                            yo += h;
+                        yn %= h;
+                        if (yn < 0)
+                            yn += h;
+                        vo = buf[yo * w + x];
+                        vn = buf[yn * w + x];
+                    } else if (edge == 0) {
+                        vo = buf[(yo < 0 ? 0 : yo) * w + x];
+                        vn = buf[(yn >= h ? h - 1 : yn) *
+                                     w +
+                                 x];
+                    } else {
+                        vo = (yo < 0 || yo >= h)
+                                 ? 0
+                                 : buf[yo * w + x];
+                        vn = (yn < 0 || yn >= h)
+                                 ? 0
+                                 : buf[yn * w + x];
+                    }
+                    sa += (vn >> 24) - (vo >> 24);
+                    sr += ((vn >> 16) & 0xFF) -
+                          ((vo >> 16) & 0xFF);
+                    sg += ((vn >> 8) & 0xFF) -
+                          ((vo >> 8) & 0xFF);
+                    sb += (vn & 0xFF) - (vo & 0xFF);
+                }
+            }
+            for (i = 0; i < w * h; i++)
+                buf[i] = tmp[i];
+        }
+    }
+    for (i = 0; i < w * h; i++)
+        buf[i] = svg_unpremul(buf[i]);
+}
+
+/* source-over of src onto dst in place (straight
+   alpha buffers) */
+static void svg_buf_over(u32 *dst, const u32 *src, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        u32 s = svg_premul(src[i]);
+        u32 d = svg_premul(dst[i]);
+        int sa = (int)(s >> 24);
+        int ia = 255 - sa;
+        u32 o = ((u32)(sa + (int)(d >> 24) * ia / 255)
+                 << 24) |
+                ((u32)(((s >> 16) & 0xFF) +
+                       ((d >> 16) & 0xFF) * ia / 255)
+                 << 16) |
+                ((u32)(((s >> 8) & 0xFF) +
+                       ((d >> 8) & 0xFF) * ia / 255)
+                 << 8) |
+                (u32)((s & 0xFF) + (d & 0xFF) * ia / 255);
+        dst[i] = svg_unpremul(o);
+    }
+}
+
+struct svg_filt {
+    int w, h;
+    int mean;      /* device milli per user unit x1000 */
+    int src;       /* SourceGraphic slot */
+    int alpha;     /* SourceAlpha slot or -1 */
+    int prev;
+    char names[16][32];
+    int name_slot[16];
+    int n_names;
+    int tmp; /* spare slot for blur/dropshadow */
+};
+
+static int svg_filt_alloc(struct svg_filt *F, int ex1,
+                          int ex2)
+{
+    int s, i, used;
+    for (s = 0; s < SVG_FILT_BUFS; s++) {
+        if (s == ex1 || s == ex2 || s == F->src ||
+            s == F->alpha)
+            continue;
+        used = 0;
+        for (i = 0; i < F->n_names; i++)
+            if (F->name_slot[i] == s)
+                used = 1;
+        if (!used)
+            return s;
+    }
+    /* evict the oldest named buffer not excluded */
+    for (i = 0; i < F->n_names; i++) {
+        s = F->name_slot[i];
+        if (s == ex1 || s == ex2 || s == F->src ||
+            s == F->alpha)
+            continue;
+        for (; i + 1 < F->n_names; i++) {
+            web_scopy(F->names[i], F->names[i + 1], 32);
+            F->name_slot[i] = F->name_slot[i + 1];
+        }
+        F->n_names--;
+        return s;
+    }
+    return ex1 >= 0 ? ex1 : F->src;
+}
+
+static int svg_filt_input(struct svg_filt *F, int node,
+                          const char *attr)
+{
+    char buf[48];
+    int i;
+    if (svg_attr(node, attr, buf, (int)sizeof buf) < 0)
+        return F->prev;
+    if (s_eq(buf, "SourceGraphic") ||
+        s_eq(buf, "BackgroundImage") ||
+        s_eq(buf, "FillPaint") || s_eq(buf, "StrokePaint"))
+        return F->src;
+    if (s_eq(buf, "SourceAlpha") ||
+        s_eq(buf, "BackgroundAlpha")) {
+        if (F->alpha < 0) {
+            u32 *a, *s;
+            F->alpha = svg_filt_alloc(F, F->prev, -1);
+            a = svg_fbuf(F->alpha);
+            s = svg_fbuf(F->src);
+            for (i = 0; i < F->w * F->h; i++)
+                a[i] = s[i] & 0xFF000000u;
+        }
+        return F->alpha;
+    }
+    for (i = 0; i < F->n_names; i++)
+        if (s_eq(F->names[i], buf))
+            return F->name_slot[i];
+    return F->src; /* unknown name: stated fallback */
+}
+
+static void svg_filt_name(struct svg_filt *F, int node,
+                          int slot)
+{
+    char buf[48];
+    int i;
+    if (svg_attr(node, "result", buf, (int)sizeof buf) < 0)
+        return;
+    for (i = 0; i < F->n_names; i++)
+        if (s_eq(F->names[i], buf)) {
+            F->name_slot[i] = slot;
+            return;
+        }
+    if (F->n_names < 16) {
+        web_scopy(F->names[F->n_names], buf, 32);
+        F->name_slot[F->n_names] = slot;
+        F->n_names++;
+    }
+}
+
+/* run one filter primitive; returns the output slot */
+static int svg_filt_prim(struct svg_ctx *ctx,
+                         struct svg_filt *F, int node,
+                         const struct svg_style *st,
+                         const int *mat, int region_x,
+                         int region_y)
+{
+    const char *tag = dom_nodes[node].tag;
+    int w = F->w, h = F->h, n = w * h, i, x, y;
+    int in, in2 = -1, out;
+    u32 *ib, *ob, *i2b = 0;
+    char buf[512];
+    struct svg_style pst = *st;
+    svg_cascade(&pst, node);
+    in = svg_filt_input(F, node, "in");
+    if (s_eq(tag, "fecomposite") || s_eq(tag, "feblend"))
+        in2 = svg_filt_input(F, node, "in2");
+    out = svg_filt_alloc(F, in, in2);
+    ib = svg_fbuf(in);
+    ob = svg_fbuf(out);
+    if (in2 >= 0)
+        i2b = svg_fbuf(in2);
+    if (s_eq(tag, "fegaussianblur")) {
+        int v[2], nv = 0, rx = 0, ry = 0, edge = 0, tmp;
+        if (svg_attr(node, "stddeviation", buf,
+                     (int)sizeof buf) >= 0)
+            nv = svg_num_list(buf, v, 2);
+        if (nv >= 1) {
+            /* sigma px -> box radius ~1.5 sigma over
+               3 passes (the shadow convention) */
+            rx = (int)((long long)v[0] * F->mean /
+                       1000000 * 3 / 2);
+            ry = nv >= 2 ? (int)((long long)v[1] *
+                                 F->mean / 1000000 * 3 /
+                                 2)
+                         : rx;
+        }
+        if (svg_attr(node, "edgemode", buf,
+                     (int)sizeof buf) >= 0) {
+            if (s_eq(buf, "wrap"))
+                edge = 1;
+            else if (s_eq(buf, "none"))
+                edge = 2;
+        }
+        for (i = 0; i < n; i++)
+            ob[i] = ib[i];
+        tmp = svg_filt_alloc(F, in, out);
+        svg_box_blur(ob, svg_fbuf(tmp), w, h, rx, ry,
+                     edge);
+    } else if (s_eq(tag, "feoffset")) {
+        int dx = svg_attr_num(node, "dx", 0, ctx->vb_w,
+                              st->font);
+        int dy = svg_attr_num(node, "dy", 0, ctx->vb_h,
+                              st->font);
+        int px = (int)((long long)dx * F->mean / 1000000);
+        int py = (int)((long long)dy * F->mean / 1000000);
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++) {
+                int sx = x - px, sy = y - py;
+                ob[y * w + x] =
+                    (sx >= 0 && sx < w && sy >= 0 &&
+                     sy < h)
+                        ? ib[sy * w + sx]
+                        : 0;
+            }
+    } else if (s_eq(tag, "feflood")) {
+        u32 c = svg_apply_op(pst.flood_color,
+                             pst.flood_op);
+        for (i = 0; i < n; i++)
+            ob[i] = c;
+    } else if (s_eq(tag, "fecolormatrix")) {
+        int m[20], nv = 0, k;
+        char type[32];
+        type[0] = 0;
+        svg_attr(node, "type", type, (int)sizeof type);
+        for (k = 0; k < 20; k++)
+            m[k] = (k % 6 == 0) ? 1000 : 0;
+        if (s_eq(type, "saturate")) {
+            int s = 1000;
+            if (svg_attr(node, "values", buf,
+                         (int)sizeof buf) >= 0) {
+                const char *p = buf;
+                svg_num(&p, &s);
+            }
+            m[0] = 213 + 787 * s / 1000;
+            m[1] = 715 - 715 * s / 1000;
+            m[2] = 72 - 72 * s / 1000;
+            m[5] = 213 - 213 * s / 1000;
+            m[6] = 715 + 285 * s / 1000;
+            m[7] = 72 - 72 * s / 1000;
+            m[10] = 213 - 213 * s / 1000;
+            m[11] = 715 - 715 * s / 1000;
+            m[12] = 72 + 928 * s / 1000;
+        } else if (s_eq(type, "hueRotate")) {
+            int a = 0, cs, sn;
+            if (svg_attr(node, "values", buf,
+                         (int)sizeof buf) >= 0) {
+                const char *p = buf;
+                svg_num(&p, &a);
+            }
+            cs = svg_cos(a) / 100;
+            sn = svg_sin(a) / 100;
+            m[0] = 213 + 787 * cs / 1000 - 213 * sn / 1000;
+            m[1] = 715 - 715 * cs / 1000 - 715 * sn / 1000;
+            m[2] = 72 - 72 * cs / 1000 + 928 * sn / 1000;
+            m[5] = 213 - 213 * cs / 1000 + 143 * sn / 1000;
+            m[6] = 715 + 285 * cs / 1000 + 140 * sn / 1000;
+            m[7] = 72 - 72 * cs / 1000 - 283 * sn / 1000;
+            m[10] = 213 - 213 * cs / 1000 - 787 * sn / 1000;
+            m[11] = 715 - 715 * cs / 1000 + 715 * sn / 1000;
+            m[12] = 72 + 928 * cs / 1000 + 72 * sn / 1000;
+        } else if (s_eq(type, "luminanceToAlpha")) {
+            for (k = 0; k < 20; k++)
+                m[k] = 0;
+            m[15] = 213;
+            m[16] = 715;
+            m[17] = 72;
+        } else if (svg_attr(node, "values", buf,
+                            (int)sizeof buf) >= 0) {
+            nv = svg_num_list(buf, m, 20);
+            (void)nv;
+        }
+        for (i = 0; i < n; i++) {
+            int c[4], o[4], r;
+            c[0] = (int)((ib[i] >> 16) & 0xFF);
+            c[1] = (int)((ib[i] >> 8) & 0xFF);
+            c[2] = (int)(ib[i] & 0xFF);
+            c[3] = (int)(ib[i] >> 24);
+            for (r = 0; r < 4; r++)
+                o[r] = (m[r * 5] * c[0] +
+                        m[r * 5 + 1] * c[1] +
+                        m[r * 5 + 2] * c[2] +
+                        m[r * 5 + 3] * c[3]) /
+                           1000 +
+                       m[r * 5 + 4] * 255 / 1000;
+            ob[i] = svg_px(o[0], o[1], o[2], o[3]);
+        }
+    } else if (s_eq(tag, "fecomposite")) {
+        char op[24];
+        int k1 = 0, k2 = 0, k3 = 0, k4 = 0;
+        op[0] = 0;
+        svg_attr(node, "operator", op, (int)sizeof op);
+        if (s_eq(op, "arithmetic")) {
+            const char *p;
+            if (svg_attr(node, "k1", buf,
+                         (int)sizeof buf) >= 0) {
+                p = buf;
+                svg_num(&p, &k1);
+            }
+            if (svg_attr(node, "k2", buf,
+                         (int)sizeof buf) >= 0) {
+                p = buf;
+                svg_num(&p, &k2);
+            }
+            if (svg_attr(node, "k3", buf,
+                         (int)sizeof buf) >= 0) {
+                p = buf;
+                svg_num(&p, &k3);
+            }
+            if (svg_attr(node, "k4", buf,
+                         (int)sizeof buf) >= 0) {
+                p = buf;
+                svg_num(&p, &k4);
+            }
+        }
+        for (i = 0; i < n; i++) {
+            u32 s = svg_premul(ib[i]);
+            u32 d = svg_premul(i2b[i]);
+            int sa = (int)(s >> 24), da = (int)(d >> 24);
+            int fs, fb, o[4], ch;
+            int sc[4], dc[4];
+            sc[0] = (int)((s >> 16) & 0xFF);
+            sc[1] = (int)((s >> 8) & 0xFF);
+            sc[2] = (int)(s & 0xFF);
+            sc[3] = sa;
+            dc[0] = (int)((d >> 16) & 0xFF);
+            dc[1] = (int)((d >> 8) & 0xFF);
+            dc[2] = (int)(d & 0xFF);
+            dc[3] = da;
+            if (s_eq(op, "in")) {
+                fs = da; fb = 0;
+            } else if (s_eq(op, "out")) {
+                fs = 255 - da; fb = 0;
+            } else if (s_eq(op, "atop")) {
+                fs = da; fb = 255 - sa;
+            } else if (s_eq(op, "xor")) {
+                fs = 255 - da; fb = 255 - sa;
+            } else if (s_eq(op, "arithmetic")) {
+                for (ch = 0; ch < 4; ch++)
+                    o[ch] = (k1 * sc[ch] * dc[ch] / 255 +
+                             k2 * sc[ch] + k3 * dc[ch]) /
+                                1000 +
+                            k4 * 255 / 1000;
+                ob[i] = svg_unpremul(
+                    svg_px(o[0], o[1], o[2], o[3]));
+                continue;
+            } else { /* over */
+                fs = 255; fb = 255 - sa;
+            }
+            for (ch = 0; ch < 4; ch++)
+                o[ch] = (fs * sc[ch] + fb * dc[ch]) / 255;
+            ob[i] = svg_unpremul(
+                svg_px(o[0], o[1], o[2], o[3]));
+        }
+    } else if (s_eq(tag, "feblend")) {
+        char mode[24];
+        int comp = 0;
+        mode[0] = 0;
+        svg_attr(node, "mode", mode, (int)sizeof mode);
+        if (s_eq(mode, "multiply"))
+            comp = 11;
+        else if (s_eq(mode, "screen"))
+            comp = 12;
+        else if (s_eq(mode, "darken"))
+            comp = 14;
+        else if (s_eq(mode, "lighten"))
+            comp = 15;
+        if (comp == 0) {
+            for (i = 0; i < n; i++)
+                ob[i] = i2b[i];
+            svg_buf_over(ob, ib, n);
+        } else {
+            /* W3C blend on premultiplied values, the
+               canvas blend formula */
+            for (i = 0; i < n; i++) {
+                u32 s = svg_premul(ib[i]);
+                u32 d = svg_premul(i2b[i]);
+                int sa = (int)(s >> 24);
+                int da = (int)(d >> 24);
+                int o[3], ch;
+                for (ch = 0; ch < 3; ch++) {
+                    int cs = (int)((s >> (16 - 8 * ch)) &
+                                   0xFF);
+                    int cb = (int)((d >> (16 - 8 * ch)) &
+                                   0xFF);
+                    int b = web_blend_chan(
+                        comp, da ? cb * 255 / da : 0,
+                        sa ? cs * 255 / sa : 0);
+                    o[ch] = ((255 - da) * cs +
+                             sa * da / 255 * b +
+                             (255 - sa) * cb) /
+                            255;
+                }
+                ob[i] = svg_unpremul(svg_px(
+                    o[0], o[1], o[2],
+                    sa + da - sa * da / 255));
+            }
+        }
+    } else if (s_eq(tag, "femerge")) {
+        int c, first = 1;
+        for (i = 0; i < n; i++)
+            ob[i] = 0;
+        for (c = dom_nodes[node].child0; c >= 0;
+             c = dom_nodes[c].nsib) {
+            int s;
+            if (dom_nodes[c].dead ||
+                !s_eq(dom_nodes[c].tag, "femergenode"))
+                continue;
+            s = svg_filt_input(F, c, "in");
+            if (s == out && !first)
+                continue; /* buffer cap eviction */
+            svg_buf_over(ob, svg_fbuf(s), n);
+            first = 0;
+        }
+    } else if (s_eq(tag, "fecomponenttransfer")) {
+        int c;
+        /* per-channel LUTs, identity by default */
+        static u8 lut[4][256];
+        for (i = 0; i < 4; i++)
+            for (x = 0; x < 256; x++)
+                lut[i][x] = (u8)x;
+        for (c = dom_nodes[node].child0; c >= 0;
+             c = dom_nodes[c].nsib) {
+            const char *ft = dom_nodes[c].tag;
+            int ch = -1;
+            char type[24];
+            if (dom_nodes[c].dead)
+                continue;
+            if (s_eq(ft, "fefuncr"))
+                ch = 0;
+            else if (s_eq(ft, "fefuncg"))
+                ch = 1;
+            else if (s_eq(ft, "fefuncb"))
+                ch = 2;
+            else if (s_eq(ft, "fefunca"))
+                ch = 3;
+            if (ch < 0)
+                continue;
+            type[0] = 0;
+            svg_attr(c, "type", type, (int)sizeof type);
+            if (s_eq(type, "table") ||
+                s_eq(type, "discrete")) {
+                int vals[64], nv = 0;
+                if (svg_attr(c, "tablevalues", buf,
+                             (int)sizeof buf) >= 0)
+                    nv = svg_num_list(buf, vals, 64);
+                if (nv >= 2)
+                    for (x = 0; x < 256; x++) {
+                        int idx, frac, v;
+                        if (s_eq(type, "discrete")) {
+                            idx = x * nv / 256;
+                            if (idx >= nv)
+                                idx = nv - 1;
+                            v = vals[idx];
+                        } else {
+                            idx = x * (nv - 1) / 255;
+                            if (idx >= nv - 1) {
+                                v = vals[nv - 1];
+                            } else {
+                                frac = x * (nv - 1) -
+                                       idx * 255;
+                                v = vals[idx] +
+                                    (vals[idx + 1] -
+                                     vals[idx]) *
+                                        frac / 255;
+                            }
+                        }
+                        lut[ch][x] =
+                            (u8)svg_clamp255(v * 255 /
+                                             1000);
+                    }
+            } else if (s_eq(type, "linear")) {
+                int slope = svg_attr_num(c, "slope", 1000,
+                                         1000, st->font);
+                int icept = svg_attr_num(
+                    c, "intercept", 0, 1000, st->font);
+                for (x = 0; x < 256; x++)
+                    lut[ch][x] = (u8)svg_clamp255(
+                        slope * x / 1000 +
+                        icept * 255 / 1000);
+            } else if (s_eq(type, "gamma")) {
+                int amp = svg_attr_num(c, "amplitude",
+                                       1000, 1000,
+                                       st->font);
+                int expo = svg_attr_num(c, "exponent",
+                                        1000, 1000,
+                                        st->font);
+                int off = svg_attr_num(c, "offset", 0,
+                                       1000, st->font);
+                /* integer power via repeated log-free
+                   approximation: exponent in milli,
+                   value^e by binary exponentiation on
+                   the integer part + linear interp
+                   for the fraction (stated approx) */
+                for (x = 0; x < 256; x++) {
+                    long long base = x * 1000 / 255;
+                    long long acc = 1000;
+                    int e = expo / 1000, k;
+                    int frac = expo % 1000;
+                    long long p1, p2, v;
+                    for (k = 0; k < e && k < 8; k++)
+                        acc = acc * base / 1000;
+                    p1 = acc;
+                    p2 = acc * base / 1000;
+                    v = p1 + (p2 - p1) * frac / 1000;
+                    lut[ch][x] = (u8)svg_clamp255(
+                        (int)(amp * v / 1000) * 255 /
+                            1000 +
+                        off * 255 / 1000);
+                }
+            }
+        }
+        for (i = 0; i < n; i++)
+            ob[i] = svg_px(lut[0][(ib[i] >> 16) & 0xFF],
+                           lut[1][(ib[i] >> 8) & 0xFF],
+                           lut[2][ib[i] & 0xFF],
+                           lut[3][ib[i] >> 24]);
+    } else if (s_eq(tag, "femorphology")) {
+        char op[16];
+        int v[2], nv = 0, rx = 0, ry = 0, dilate;
+        op[0] = 0;
+        svg_attr(node, "operator", op, (int)sizeof op);
+        dilate = s_eq(op, "dilate");
+        if (svg_attr(node, "radius", buf,
+                     (int)sizeof buf) >= 0)
+            nv = svg_num_list(buf, v, 2);
+        if (nv >= 1) {
+            rx = (int)((long long)v[0] * F->mean /
+                       1000000);
+            ry = nv >= 2 ? (int)((long long)v[1] *
+                                 F->mean / 1000000)
+                         : rx;
+        }
+        if (rx > 64)
+            rx = 64;
+        if (ry > 64)
+            ry = 64;
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++) {
+                int best[4], dx, dy, ch;
+                for (ch = 0; ch < 4; ch++)
+                    best[ch] = dilate ? 0 : 255;
+                for (dy = -ry; dy <= ry; dy++)
+                    for (dx = -rx; dx <= rx; dx++) {
+                        int sx = x + dx, sy = y + dy;
+                        u32 p;
+                        int pc[4];
+                        if (sx < 0 || sx >= w || sy < 0 ||
+                            sy >= h)
+                            p = 0;
+                        else
+                            p = ib[sy * w + sx];
+                        pc[0] = (int)((p >> 16) & 0xFF);
+                        pc[1] = (int)((p >> 8) & 0xFF);
+                        pc[2] = (int)(p & 0xFF);
+                        pc[3] = (int)(p >> 24);
+                        for (ch = 0; ch < 4; ch++) {
+                            if (dilate
+                                    ? pc[ch] > best[ch]
+                                    : pc[ch] < best[ch])
+                                best[ch] = pc[ch];
+                        }
+                    }
+                ob[y * w + x] =
+                    svg_px(best[0], best[1], best[2],
+                           best[3]);
+            }
+    } else if (s_eq(tag, "feconvolvematrix")) {
+        int ord[2], no = 0, kern[225], nk = 0;
+        int ox2, oy2, tx, ty, edge = 0, preserve = 0;
+        int divisor = 0, bias = 0;
+        if (svg_attr(node, "order", buf,
+                     (int)sizeof buf) >= 0)
+            no = svg_num_list(buf, ord, 2);
+        ox2 = no >= 1 ? ord[0] / 1000 : 3;
+        oy2 = no >= 2 ? ord[1] / 1000 : ox2;
+        if (ox2 < 1)
+            ox2 = 1;
+        if (oy2 < 1)
+            oy2 = 1;
+        if (ox2 > 15)
+            ox2 = 15;
+        if (oy2 > 15)
+            oy2 = 15;
+        if (svg_attr(node, "kernelmatrix", buf,
+                     (int)sizeof buf) >= 0)
+            nk = svg_num_list(buf, kern, ox2 * oy2);
+        if (svg_attr(node, "divisor", buf,
+                     (int)sizeof buf) >= 0) {
+            const char *p = buf;
+            svg_num(&p, &divisor);
+        }
+        if (divisor == 0) {
+            int ssum = 0;
+            for (i = 0; i < nk; i++)
+                ssum += kern[i];
+            divisor = ssum != 0 ? ssum : 1000;
+        }
+        if (svg_attr(node, "bias", buf,
+                     (int)sizeof buf) >= 0) {
+            const char *p = buf;
+            svg_num(&p, &bias);
+        }
+        tx = svg_attr_num(node, "targetx", ox2 / 2 * 1000,
+                          1000, st->font) /
+             1000;
+        ty = svg_attr_num(node, "targety", oy2 / 2 * 1000,
+                          1000, st->font) /
+             1000;
+        if (svg_attr(node, "edgemode", buf,
+                     (int)sizeof buf) >= 0) {
+            if (s_eq(buf, "wrap"))
+                edge = 1;
+            else if (s_eq(buf, "none"))
+                edge = 2;
+        }
+        if (svg_attr(node, "preservealpha", buf,
+                     (int)sizeof buf) >= 0 &&
+            s_eq(buf, "true"))
+            preserve = 1;
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++) {
+                long long acc[4];
+                int kx, ky, ch;
+                acc[0] = acc[1] = acc[2] = acc[3] = 0;
+                for (ky = 0; ky < oy2; ky++)
+                    for (kx = 0; kx < ox2; kx++) {
+                        /* kernel is flipped (spec) */
+                        int kv = (ky * ox2 + kx < nk)
+                                     ? kern[ky * ox2 + kx]
+                                     : 0;
+                        int sx = x + (tx - kx);
+                        int sy = y + (ty - ky);
+                        u32 p;
+                        int pc[4];
+                        if (edge == 1) {
+                            sx %= w;
+                            if (sx < 0)
+                                sx += w;
+                            sy %= h;
+                            if (sy < 0)
+                                sy += h;
+                            p = ib[sy * w + sx];
+                        } else if (edge == 0) {
+                            sx = sx < 0 ? 0
+                                        : sx >= w ? w - 1
+                                                  : sx;
+                            sy = sy < 0 ? 0
+                                        : sy >= h ? h - 1
+                                                  : sy;
+                            p = ib[sy * w + sx];
+                        } else {
+                            p = (sx < 0 || sx >= w ||
+                                 sy < 0 || sy >= h)
+                                    ? 0
+                                    : ib[sy * w + sx];
+                        }
+                        if (!preserve)
+                            p = svg_premul(p);
+                        pc[0] = (int)((p >> 16) & 0xFF);
+                        pc[1] = (int)((p >> 8) & 0xFF);
+                        pc[2] = (int)(p & 0xFF);
+                        pc[3] = (int)(p >> 24);
+                        for (ch = 0; ch < 4; ch++)
+                            acc[ch] +=
+                                (long long)kv * pc[ch];
+                    }
+                {
+                    int o[4];
+                    for (ch = 0; ch < 4; ch++)
+                        o[ch] = (int)(acc[ch] / divisor) +
+                                bias * 255 / 1000;
+                    if (preserve)
+                        o[3] = (int)(ib[y * w + x] >> 24);
+                    ob[y * w + x] =
+                        preserve
+                            ? svg_px(o[0], o[1], o[2],
+                                     o[3])
+                            : svg_unpremul(svg_px(
+                                  o[0], o[1], o[2],
+                                  o[3]));
+                }
+            }
+    } else if (s_eq(tag, "fedropshadow")) {
+        int dx = svg_attr_num(node, "dx", 0, ctx->vb_w,
+                              st->font);
+        int dy = svg_attr_num(node, "dy", 0, ctx->vb_h,
+                              st->font);
+        int px = (int)((long long)dx * F->mean / 1000000);
+        int py = (int)((long long)dy * F->mean / 1000000);
+        int sd = 0, r = 0, tmp;
+        u32 fc;
+        if (svg_attr(node, "stddeviation", buf,
+                     (int)sizeof buf) >= 0) {
+            const char *p = buf;
+            svg_num(&p, &sd);
+        }
+        r = (int)((long long)sd * F->mean / 1000000 * 3 /
+                  2);
+        fc = svg_apply_op(pst.flood_color, pst.flood_op);
+        tmp = svg_filt_alloc(F, in, out);
+        {
+            u32 *tb = svg_fbuf(tmp);
+            int tmp2;
+            for (y = 0; y < h; y++)
+                for (x = 0; x < w; x++) {
+                    int sx = x - px, sy = y - py;
+                    int a = (sx >= 0 && sx < w &&
+                             sy >= 0 && sy < h)
+                                ? (int)(ib[sy * w + sx] >>
+                                        24)
+                                : 0;
+                    tb[y * w + x] =
+                        (fc & 0x00FFFFFFu) |
+                        ((u32)(a *
+                               (int)(fc >> 24) / 255)
+                         << 24);
+                }
+            tmp2 = svg_filt_alloc(F, tmp, out);
+            if (tmp2 == in) {
+                /* in would be clobbered; copy source
+                   into out first */
+                for (i = 0; i < n; i++)
+                    ob[i] = ib[i];
+                svg_box_blur(tb, svg_fbuf(tmp2), w, h, r,
+                             r, 0);
+                svg_buf_over(tb, ob, n);
+                for (i = 0; i < n; i++)
+                    ob[i] = tb[i];
+            } else {
+                svg_box_blur(tb, svg_fbuf(tmp2), w, h, r,
+                             r, 0);
+                svg_buf_over(tb, ib, n);
+                for (i = 0; i < n; i++)
+                    ob[i] = tb[i];
+            }
+        }
+    } else {
+        /* unsupported primitive (feTurbulence,
+           feDisplacementMap, feImage, feTile,
+           feDiffuseLighting, feSpecularLighting):
+           pass the input through, stated */
+        for (i = 0; i < n; i++)
+            ob[i] = ib[i];
+    }
+    /* primitive subregion: % of the filter region,
+       plain numbers user units (stated) */
+    {
+        int sx0 = 0, sy0 = 0, sx1 = w, sy1 = h, has = 0;
+        const char *names[4];
+        int vals[4], is_pct[4], k;
+        names[0] = "x";
+        names[1] = "y";
+        names[2] = "width";
+        names[3] = "height";
+        for (k = 0; k < 4; k++) {
+            vals[k] = 0;
+            is_pct[k] = 0;
+            if (svg_attr(node, names[k], buf,
+                         (int)sizeof buf) >= 0) {
+                const char *p = buf;
+                int v;
+                if (svg_num(&p, &v)) {
+                    has = 1;
+                    vals[k] = v;
+                    while (*p == ' ')
+                        p++;
+                    is_pct[k] = *p == '%';
+                }
+            }
+        }
+        if (has) {
+            int rx0, ry0, rw, rh;
+            /* resolve to device px in region space */
+            if (is_pct[0])
+                rx0 = vals[0] * w / 100000;
+            else {
+                int dx2, dy2;
+                web_canvas_xform(mat, vals[0], 0, &dx2,
+                                 &dy2);
+                rx0 = dx2 / 1000 - region_x;
+                (void)dy2;
+            }
+            if (is_pct[1])
+                ry0 = vals[1] * h / 100000;
+            else {
+                int dx2, dy2;
+                web_canvas_xform(mat, 0, vals[1], &dx2,
+                                 &dy2);
+                ry0 = dy2 / 1000 - region_y;
+                (void)dx2;
+            }
+            if (is_pct[2])
+                rw = vals[2] * w / 100000;
+            else
+                rw = (int)((long long)vals[2] * F->mean /
+                           1000000);
+            if (is_pct[3])
+                rh = vals[3] * h / 100000;
+            else
+                rh = (int)((long long)vals[3] * F->mean /
+                           1000000);
+            sx0 = rx0;
+            sy0 = ry0;
+            sx1 = rx0 + rw;
+            sy1 = ry0 + rh;
+            for (y = 0; y < h; y++)
+                for (x = 0; x < w; x++)
+                    if (x < sx0 || x >= sx1 || y < sy0 ||
+                        y >= sy1)
+                        ob[y * w + x] = 0;
+        }
+    }
+    svg_filt_name(F, node, out);
+    F->prev = out;
+    return out;
+}
+
+/* object bounding box in user milli (filter region
+   basis); path/polyline from flattened points, text
+   approximated, groups/use/nested svg the viewport -
+   stated */
+static void svg_node_bbox(struct svg_ctx *ctx, int node,
+                          const struct svg_style *st,
+                          const int *mat, int *bbox)
+{
+    const char *tag = dom_nodes[node].tag;
+    bbox[0] = 0;
+    bbox[1] = 0;
+    bbox[2] = ctx->vb_w;
+    bbox[3] = ctx->vb_h;
+    if (s_eq(tag, "rect")) {
+        int x = svg_attr_num(node, "x", 0, ctx->vb_w,
+                             st->font);
+        int y = svg_attr_num(node, "y", 0, ctx->vb_h,
+                             st->font);
+        int w = svg_attr_num(node, "width", 0, ctx->vb_w,
+                             st->font);
+        int h = svg_attr_num(node, "height", 0, ctx->vb_h,
+                             st->font);
+        bbox[0] = x;
+        bbox[1] = y;
+        bbox[2] = x + w;
+        bbox[3] = y + h;
+    } else if (s_eq(tag, "circle") ||
+               s_eq(tag, "ellipse")) {
+        int cx = svg_attr_num(node, "cx", 0, ctx->vb_w,
+                              st->font);
+        int cy = svg_attr_num(node, "cy", 0, ctx->vb_h,
+                              st->font);
+        int rx = s_eq(tag, "circle")
+                     ? svg_attr_num(node, "r", 0, ctx->vb_w,
+                                    st->font)
+                     : svg_attr_num(node, "rx", 0,
+                                    ctx->vb_w, st->font);
+        int ry = s_eq(tag, "circle")
+                     ? rx
+                     : svg_attr_num(node, "ry", 0,
+                                    ctx->vb_h, st->font);
+        bbox[0] = cx - rx;
+        bbox[1] = cy - ry;
+        bbox[2] = cx + rx;
+        bbox[3] = cy + ry;
+    } else if (s_eq(tag, "line")) {
+        int x1 = svg_attr_num(node, "x1", 0, ctx->vb_w,
+                              st->font);
+        int y1 = svg_attr_num(node, "y1", 0, ctx->vb_h,
+                              st->font);
+        int x2 = svg_attr_num(node, "x2", 0, ctx->vb_w,
+                              st->font);
+        int y2 = svg_attr_num(node, "y2", 0, ctx->vb_h,
+                              st->font);
+        bbox[0] = x1 < x2 ? x1 : x2;
+        bbox[1] = y1 < y2 ? y1 : y2;
+        bbox[2] = x1 > x2 ? x1 : x2;
+        bbox[3] = y1 > y2 ? y1 : y2;
+    } else if (s_eq(tag, "path") ||
+               s_eq(tag, "polyline") ||
+               s_eq(tag, "polygon")) {
+        int ai = dom_attr_find(
+            node, s_eq(tag, "path") ? "d" : "points");
+        if (ai >= 0) {
+            int i, dx0, dy0, dx1, dy1;
+            long long det;
+            if (s_eq(tag, "path"))
+                svg_parse_path(mat,
+                               dom_vpool +
+                                   dom_attrs[ai].voff,
+                               dom_attrs[ai].vlen);
+            else
+                svg_parse_points(mat,
+                                 dom_vpool +
+                                     dom_attrs[ai].voff,
+                                 dom_attrs[ai].vlen, 0);
+            if (svg_npts == 0)
+                return;
+            dx0 = dx1 = svg_pts[0];
+            dy0 = dy1 = svg_pts[1];
+            for (i = 1; i < svg_npts; i++) {
+                if (svg_pts[i * 2] < dx0)
+                    dx0 = svg_pts[i * 2];
+                if (svg_pts[i * 2] > dx1)
+                    dx1 = svg_pts[i * 2];
+                if (svg_pts[i * 2 + 1] < dy0)
+                    dy0 = svg_pts[i * 2 + 1];
+                if (svg_pts[i * 2 + 1] > dy1)
+                    dy1 = svg_pts[i * 2 + 1];
+            }
+            /* inverse-map the device bbox corners */
+            det = (long long)mat[0] * mat[3] -
+                  (long long)mat[2] * mat[1];
+            if (det == 0)
+                return;
+            {
+                int cx[4], cy[4], k;
+                int ux0 = 0, uy0 = 0, ux1 = 0, uy1 = 0;
+                cx[0] = dx0; cy[0] = dy0;
+                cx[1] = dx1; cy[1] = dy0;
+                cx[2] = dx0; cy[2] = dy1;
+                cx[3] = dx1; cy[3] = dy1;
+                for (k = 0; k < 4; k++) {
+                    long long px = cx[k] - mat[4];
+                    long long py = cy[k] - mat[5];
+                    int ux = (int)(((long long)mat[3] *
+                                        px -
+                                    (long long)mat[2] *
+                                        py) *
+                                   1000 / det);
+                    int uy = (int)((-(long long)mat[1] *
+                                        px +
+                                    (long long)mat[0] *
+                                        py) *
+                                   1000 / det);
+                    if (k == 0 || ux < ux0)
+                        ux0 = ux;
+                    if (k == 0 || ux > ux1)
+                        ux1 = ux;
+                    if (k == 0 || uy < uy0)
+                        uy0 = uy;
+                    if (k == 0 || uy > uy1)
+                        uy1 = uy;
+                }
+                bbox[0] = ux0;
+                bbox[1] = uy0;
+                bbox[2] = ux1;
+                bbox[3] = uy1;
+            }
+        }
+    } else if (s_eq(tag, "text")) {
+        int x = svg_attr_num(node, "x", 0, ctx->vb_w,
+                             st->font);
+        int y = svg_attr_num(node, "y", 0, ctx->vb_h,
+                             st->font);
+        bbox[0] = x;
+        bbox[1] = y - st->font;
+        bbox[2] = x + st->font * 4;
+        bbox[3] = y;
+    }
+    if (bbox[2] <= bbox[0])
+        bbox[2] = bbox[0] + 1000;
+    if (bbox[3] <= bbox[1])
+        bbox[3] = bbox[1] + 1000;
+}
+
+/* render one element through its filter; returns 1
+   when handled (including rendered-nothing), 0 to
+   fall through to unfiltered rendering. op_in is the
+   opacity product above this element; the element's
+   own opacity applies inside the scratch and the
+   composite uses op_in. */
+static int svg_render_filtered(struct svg_ctx *ctx,
+                               int node,
+                               struct svg_style *parent_st,
+                               const struct svg_style *st,
+                               const int *parent_mat,
+                               const int *mat, int op_in,
+                               int depth)
+{
+    int fnode = -1, bbox[4];
+    int rx, ry, rw, rh; /* filter region, user milli */
+    int dx0, dy0, dx1, dy1, x, y, i, k;
+    struct web_canvas *FC;
+    struct svg_ctx fctx;
+    int shifted[6];
+    struct svg_filt F;
+    int final_slot;
+    char buf[96];
+    if (g_svg_in_filter)
+        return 0;
+    if (st->filter_kind == 1) {
+        fnode = svg_find_id(ctx->root, st->filter_url);
+        if (fnode < 0 ||
+            !s_eq(dom_nodes[fnode].tag, "filter"))
+            return 0; /* missing: unfiltered, stated */
+    }
+    svg_node_bbox(ctx, node, st, mat, bbox);
+    if (st->filter_kind == 2) {
+        /* CSS blur(): region = bbox grown by 3 sigma */
+        int grow = st->filter_blur * 3;
+        rx = bbox[0] - grow;
+        ry = bbox[1] - grow;
+        rw = bbox[2] - bbox[0] + 2 * grow;
+        rh = bbox[3] - bbox[1] + 2 * grow;
+    } else {
+        int obb = 1;
+        if (svg_attr(fnode, "filterunits", buf,
+                     (int)sizeof buf) >= 0 &&
+            s_eq(buf, "userSpaceOnUse"))
+            obb = 0;
+        if (obb) {
+            int bw = bbox[2] - bbox[0];
+            int bh = bbox[3] - bbox[1];
+            int fx = svg_attr_num(fnode, "x", -100, 1000,
+                                  st->font);
+            int fy = svg_attr_num(fnode, "y", -100, 1000,
+                                  st->font);
+            int fw = svg_attr_num(fnode, "width", 1200,
+                                  1000, st->font);
+            int fh = svg_attr_num(fnode, "height", 1200,
+                                  1000, st->font);
+            /* plain numbers in obb are fractions;
+               attr_num % with basis 1000 gives
+               milli-fraction, plain gives milli too */
+            rx = bbox[0] + (int)((long long)fx * bw /
+                                 1000);
+            ry = bbox[1] + (int)((long long)fy * bh /
+                                 1000);
+            rw = (int)((long long)fw * bw / 1000);
+            rh = (int)((long long)fh * bh / 1000);
+        } else {
+            rx = svg_attr_num(fnode, "x", 0, ctx->vb_w,
+                              st->font);
+            ry = svg_attr_num(fnode, "y", 0, ctx->vb_h,
+                              st->font);
+            rw = svg_attr_num(fnode, "width", ctx->vb_w,
+                              ctx->vb_w, st->font);
+            rh = svg_attr_num(fnode, "height", ctx->vb_h,
+                              ctx->vb_h, st->font);
+        }
+    }
+    if (rw <= 0 || rh <= 0)
+        return 1; /* empty region renders nothing */
+    /* device px bounds of the region */
+    {
+        int cx[4], cy[4];
+        cx[0] = rx; cy[0] = ry;
+        cx[1] = rx + rw; cy[1] = ry;
+        cx[2] = rx; cy[2] = ry + rh;
+        cx[3] = rx + rw; cy[3] = ry + rh;
+        dx0 = dy0 = 1 << 28;
+        dx1 = dy1 = -(1 << 28);
+        for (k = 0; k < 4; k++) {
+            int px, py;
+            web_canvas_xform(mat, cx[k], cy[k], &px, &py);
+            if (px < dx0)
+                dx0 = px;
+            if (px > dx1)
+                dx1 = px;
+            if (py < dy0)
+                dy0 = py;
+            if (py > dy1)
+                dy1 = py;
+        }
+        dx0 = dx0 / 1000 - 1;
+        dy0 = dy0 / 1000 - 1;
+        dx1 = dx1 / 1000 + 2;
+        dy1 = dy1 / 1000 + 2;
+    }
+    if (dx0 < 0)
+        dx0 = 0;
+    if (dy0 < 0)
+        dy0 = 0;
+    if (dx1 > ctx->C->w)
+        dx1 = ctx->C->w;
+    if (dy1 > ctx->C->h)
+        dy1 = ctx->C->h;
+    if (dx1 - dx0 > SVG_SCRATCH_MAX)
+        dx1 = dx0 + SVG_SCRATCH_MAX;
+    if (dy1 - dy0 > SVG_SCRATCH_MAX)
+        dy1 = dy0 + SVG_SCRATCH_MAX;
+    if (dx1 <= dx0 || dy1 <= dy0)
+        return 1;
+    FC = svg_scratch(SVG_FILTER_NODE, dx1 - dx0,
+                     dy1 - dy0);
+    if (!FC)
+        return 0; /* pool full: unfiltered, stated */
+    /* render the element into the scratch, shifted */
+    svg_path_save();
+    svg_clip_save();
+    for (i = 0; i < 6; i++)
+        shifted[i] = parent_mat[i];
+    shifted[4] -= dx0 * 1000;
+    shifted[5] -= dy0 * 1000;
+    fctx = *ctx;
+    fctx.C = FC;
+    fctx.clip_node = SVG_FILTER_NODE;
+    g_svg_in_filter = 1;
+    svg_render_node(&fctx, node, parent_st, shifted, 100,
+                    depth);
+    g_svg_in_filter = 0;
+    svg_path_restore();
+    svg_clip_restore(ctx);
+    /* primitive chain over snap buffers */
+    for (i = 0; i < (int)sizeof F; i++)
+        ((char *)&F)[i] = 0;
+    F.w = dx1 - dx0;
+    F.h = dy1 - dy0;
+    F.mean = svg_mat_mean(mat);
+    F.src = 0;
+    F.alpha = -1;
+    F.prev = 0;
+    {
+        u32 *sb = svg_fbuf(0);
+        for (y = 0; y < F.h; y++)
+            for (x = 0; x < F.w; x++)
+                sb[y * F.w + x] =
+                    web_canvas_pool[FC->off + y * F.w +
+                                    x];
+    }
+    final_slot = 0;
+    if (st->filter_kind == 2) {
+        int out = svg_filt_alloc(&F, 0, -1);
+        int tmp = svg_filt_alloc(&F, 0, out);
+        int r = (int)((long long)st->filter_blur *
+                      F.mean / 1000000 * 3 / 2);
+        u32 *ob = svg_fbuf(out);
+        u32 *ib = svg_fbuf(0);
+        for (i = 0; i < F.w * F.h; i++)
+            ob[i] = ib[i];
+        svg_box_blur(ob, svg_fbuf(tmp), F.w, F.h, r, r,
+                     0);
+        final_slot = out;
+    } else {
+        int c;
+        for (c = dom_nodes[fnode].child0; c >= 0;
+             c = dom_nodes[c].nsib) {
+            if (dom_nodes[c].dead ||
+                s_eq(dom_nodes[c].tag, "#text"))
+                continue;
+            final_slot = svg_filt_prim(ctx, &F, c, st,
+                                       mat, dx0, dy0);
+        }
+    }
+    /* composite back, respecting the element clip */
+    {
+        u32 *fb = svg_fbuf(final_slot);
+        int alpha255 = op_in * 255 / 100;
+        for (y = 0; y < F.h; y++)
+            for (x = 0; x < F.w; x++) {
+                u32 v = fb[y * F.w + x];
+                int clip;
+                if ((v >> 24) == 0)
+                    continue;
+                clip = web_canvas_clip_at(ctx->C, dx0 + x,
+                                          dy0 + y);
+                if (clip == 0)
+                    continue;
+                web_canvas_blend(ctx->C, dx0 + x, dy0 + y,
+                                 v, alpha255, clip, 0);
+            }
+    }
+    g_svg_shapes++;
+    return 1;
+}
+
 
 /* text element: gather text + tspan runs */
 static void svg_render_text(struct svg_ctx *ctx, int node,
@@ -48613,13 +51288,23 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
     svg_cascade(&st, node);
     if (st.disp_none)
         return;
-    op_prod = op_prod * st.op / 100;
-    for (i = 0; i < 6; i++)
-        mat[i] = parent_mat[i];
-    if (svg_attr(node, "transform", buf,
-                 (int)sizeof buf) >= 0) {
-        svg_parse_transform(buf, tm);
-        svg_mat_mul(parent_mat, tm, mat);
+    {
+        int op_in = op_prod;
+        op_prod = op_prod * st.op / 100;
+        for (i = 0; i < 6; i++)
+            mat[i] = parent_mat[i];
+        if (svg_attr(node, "transform", buf,
+                     (int)sizeof buf) >= 0) {
+            svg_parse_transform(buf, tm);
+            svg_mat_mul(parent_mat, tm, mat);
+        }
+        /* POLISH-S1: filter (not on the root's own
+           children dispatch - any element) */
+        if (st.filter_kind != 0 && !st.vis &&
+            svg_render_filtered(ctx, node, parent_st,
+                                &st, parent_mat, mat,
+                                op_in, depth))
+            return;
     }
     if (s_eq(tag, "g") || s_eq(tag, "a") ||
         s_eq(tag, "switch")) {
@@ -48823,6 +51508,9 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
         svg_sub_begin();
         svg_pt(mat, x1, y1);
         svg_pt(mat, x2, y2);
+        svg_vtx_add(mat, x1, y1, 0, 0, 0, 0);
+        svg_vtx_add(mat, x2, y2, x2 - x1, y2 - y1,
+                    x2 - x1, y2 - y1);
         bbox[0] = x1 < x2 ? x1 : x2;
         bbox[1] = y1 < y2 ? y1 : y2;
         bbox[2] = x1 > x2 ? x1 : x2;
@@ -48833,6 +51521,7 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
             lst.fill_kind = 0;
             svg_draw_path(ctx, &lst, mat, op_prod, bbox);
         }
+        svg_draw_markers(ctx, &st, mat, op_prod);
     } else if (s_eq(tag, "polyline") ||
                s_eq(tag, "polygon")) {
         int ai = dom_attr_find(node, "points");
@@ -48854,6 +51543,7 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
         bbox[3] = ctx->vb_h;
         (void)i2;
         svg_draw_path(ctx, &st, mat, op_prod, bbox);
+        svg_draw_markers(ctx, &st, mat, op_prod);
     } else if (s_eq(tag, "path")) {
         int ai = dom_attr_find(node, "d");
         int bbox[4];
@@ -48868,6 +51558,7 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
         bbox[2] = ctx->vb_w;
         bbox[3] = ctx->vb_h;
         svg_draw_path(ctx, &st, mat, op_prod, bbox);
+        svg_draw_markers(ctx, &st, mat, op_prod);
     } else if (s_eq(tag, "text")) {
         svg_render_text(ctx, node, &st, mat, op_prod);
     }
@@ -48885,6 +51576,7 @@ static void svg_render(struct web_canvas *C, int node,
     int mat[6], vb_w, vb_h;
     ctx.C = C;
     ctx.root = node;
+    ctx.clip_node = node;
     svg_style_init(&st);
     svg_cascade(&st, node);
     svg_viewbox_mat(node, fw, fh, 0, 0, mat, &vb_w, &vb_h);
@@ -67108,6 +69800,22 @@ static int img_decode_saved(int s)
                             gal_px, 1024 * 1024, &ji);
         g_gal_dec_w = ji.w;
         g_gal_dec_h = ji.h;
+        if (rc == 0) {
+            /* POLISH-S1: gallery EXIF orientation (the
+               saved bytes keep their tag; every decode
+               applies it) */
+            int orient = jpeg_exif_orientation(
+                img_load_buf, (int)e->bytes);
+            if (orient > 1) {
+                img_apply_orientation(gal_px, g_gal_dec_w,
+                                      g_gal_dec_h, orient,
+                                      &g_gal_dec_w,
+                                      &g_gal_dec_h);
+                u_puts("UI GAL exif orient=");
+                u_dec((u64)orient);
+                u_putc('\n');
+            }
+        }
     } else if (e->fmt == 3) {
         /* GIF-S2: try the multi-frame decode first
            (GIFANIM-S1's gifdec_decode_frames, same

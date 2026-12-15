@@ -30053,6 +30053,555 @@ def main_canvas3():
 
 
 
+def main_polish():
+    """POLISH-S1: roundRect / pattern setTransform /
+    EXIF orientation / SVG pattern+marker+filter.
+
+    One boot (net + fresh disk):
+    - /polish.html: 35 PL fixture checks (roundRect
+      radii forms/errors, CanvasPattern.setTransform
+      translate/scale/rotate/m11/singular/reset/errors,
+      EXIF orientation 1-8 + image-orientation:none +
+      MM byte order + XMP-first + out-of-range +
+      malformed, read back via drawImage quadrants),
+      picture pixel samples.
+    - /polish2.html: SVG picture pixel-asserted from
+      the magenta origin: pattern userSpace/obb+
+      contentUnits/patternTransform/viewBox/href/
+      fallback, markers start/mid/end/orient fixed/
+      auto-start-reverse/userSpaceUnits/CSS/overflow,
+      filters blur/saturate/matrix/luminanceToAlpha/
+      offset/flood+composite-in/merge/blend/component-
+      transfer/morphology dilate+erode/convolve/
+      dropShadow/CSS blur/missing/arithmetic/subregion.
+    - /exifgal.html: save the orientation-6 picture,
+      open the gallery, the saved view must decode
+      32x48 with UI GAL exif orient=6 and quadrant
+      colours in the rotated arrangement.
+    Evidence: logs/parallel-polish-serial.log,
+    results/parallel-polish-{page,svg,gallery}.png.
+    """
+    tag = "parallel-polish"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "polish-disk.img")
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def load(ppm):
+        from PIL import Image
+        return Image.open(ppm).convert("RGB")
+
+    def find_origin(img):
+        w, h = img.size
+        px = img.load()
+        best = None
+        for y in range(368, h):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r > 240 and g < 16 and b > 240:
+                    if best is None or y < best[1]:
+                        best = (x, y)
+                    break
+            if best is not None and y > best[1] + 30:
+                break
+        if best is None:
+            raise RuntimeError("magenta origin block "
+                               "not found")
+        ox = best[0]
+        for y in range(best[1], best[1] + 24):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r > 240 and g < 16 and b > 240:
+                    ox = min(ox, x)
+                    break
+        return ox, best[1]
+
+    def sample(img, ox, oy, cx, cy, want, what, tol=6):
+        got = img.getpixel((ox + cx, oy + cy))
+        if any(abs(got[i] - want[i]) > tol for i in range(3)):
+            raise RuntimeError(
+                f"pixel {what} at ({cx},{cy}) screen "
+                f"({ox + cx},{oy + cy}): got {got} "
+                f"want {want} tol {tol}")
+        steps.append(f"pixel {what} = {got}")
+
+    def nav(url, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.8)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.5)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {url} status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {url} title "
+                               f"{m.get('title')!r}")
+        return off
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+
+        # ---- polish.html: canvas + EXIF checks ----
+        off = nav("127.0.0.1:8130/polish.html",
+                  "Polish Page")
+        if not wait_marker(off, "UI JS log PL DONE"):
+            raise RuntimeError("PL DONE missing")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if ln.startswith("UI JS log PL ")
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"fixture failures: {fails}")
+        oks = sum(1 for ln in chunk.splitlines()
+                  if ln.startswith("UI JS log PL ")
+                  and ln.endswith("=ok"))
+        if oks != 30:
+            raise RuntimeError(f"{oks} PL ok lines, want 30")
+        steps.append("30 fixture checks ok (roundRect / "
+                     "pattern transform / EXIF 1-8)")
+        for o in (2, 3, 4, 5, 6, 7, 8):
+            if f"UI IMG exif orient={o} " not in chunk:
+                raise RuntimeError(f"exif orient={o} "
+                                   "marker missing")
+        steps.append("UI IMG exif orient markers 2-8 seen")
+        ppm = shot("parallel-polish-page")
+        img = load(ppm)
+        ox, oy = find_origin(img)
+        steps.append(f"canvas origin at screen ({ox},{oy})")
+        sample(img, ox, oy, 12, 12, (255, 0, 255),
+               "origin magenta", tol=3)
+        sample(img, ox, oy, 140, 100, (255, 0, 0),
+               "roundRect red centre")
+        bg = img.getpixel((ox + 880, oy + 10))
+        sample(img, ox, oy, 44, 44, bg,
+               "roundRect corner cut", tol=10)
+        sample(img, ox, oy, 380, 100, (0, 0, 255),
+               "roundRect array blue centre")
+        sample(img, ox, oy, 640, 100, (0, 200, 0),
+               "roundRect elliptical green centre")
+        sample(img, ox, oy, 50, 210, (255, 0, 0),
+               "pattern plain TL")
+        sample(img, ox, oy, 70, 210, (0, 200, 0),
+               "pattern plain TR")
+        sample(img, ox, oy, 260, 250, (255, 0, 0),
+               "pattern scale2 TL")
+        sample(img, ox, oy, 300, 250, (0, 200, 0),
+               "pattern scale2 TR")
+        sample(img, ox, oy, 740, 280, (52, 73, 94),
+               "roundRect slate centre")
+
+        # ---- polish3.html: EXIF legs page ----
+        off = nav("127.0.0.1:8130/polish3.html",
+                  "Polish EXIF Page")
+        if not wait_marker(off, "UI JS log PL DONE"):
+            raise RuntimeError("PL3 DONE missing")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if ln.startswith("UI JS log PL ")
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"fixture failures: {fails}")
+        oks = sum(1 for ln in chunk.splitlines()
+                  if ln.startswith("UI JS log PL ")
+                  and ln.endswith("=ok"))
+        if oks != 5:
+            raise RuntimeError(f"{oks} PL3 ok lines, want 5")
+        steps.append("5 EXIF leg checks ok (none/MM/XMP/"
+                     "out-of-range/malformed)")
+
+        # ---- polish2.html: SVG picture ----
+        off = nav("127.0.0.1:8130/polish2.html",
+                  "Polish SVG Page")
+        time.sleep(1.0)
+        chunk = log_from(off)
+        if "UI SVG node=" not in chunk:
+            raise RuntimeError("UI SVG marker missing")
+        ppm = shot("parallel-polish-svg")
+        img = load(ppm)
+        ox, oy = find_origin(img)
+        # svg display scale from the two magenta corner
+        # markers (0,0) and (876,1096) size 24
+        wpx, hpx = img.size
+        ipx = img.load()
+        mx = my = 0
+        for yy in range(oy, hpx):
+            for xx in range(wpx):
+                r, g, b = ipx[xx, yy]
+                if r > 240 and g < 16 and b > 240:
+                    if xx > mx:
+                        mx = xx
+                    if yy > my:
+                        my = yy
+        scx = (mx - ox + 1) / 900.0
+        scy = (my - oy + 1) / 1120.0
+        steps.append(f"svg origin at screen ({ox},{oy}) "
+                     f"scale {scx:.3f}x{scy:.3f}")
+        _sample0 = sample
+
+        def sample(img, ox, oy, cx, cy, want, what,
+                   tol=6):
+            _sample0(img, ox, oy, int(cx * scx),
+                     int(cy * scy), want, what, tol=tol)
+
+        def spix(cx, cy):
+            return img.getpixel((ox + int(cx * scx),
+                                 oy + int(cy * scy)))
+        R = (255, 0, 0)
+        G = (0, 200, 0)
+        B = (0, 0, 255)
+        Y = (255, 215, 0)
+        W = img.getpixel((ox + 880, oy + 10))
+        # pattern row
+        sample(img, ox, oy, 10, 50, R, "patA TL")
+        sample(img, ox, oy, 30, 50, G, "patA TR")
+        sample(img, ox, oy, 10, 70, B, "patA BL")
+        sample(img, ox, oy, 30, 70, Y, "patA BR")
+        sample(img, ox, oy, 50, 50, R, "patA repeat x")
+        sample(img, ox, oy, 190, 60, R, "patB obb TL")
+        sample(img, ox, oy, 210, 60, G, "patB obb TR")
+        sample(img, ox, oy, 190, 100, B, "patB obb BL")
+        sample(img, ox, oy, 210, 100, Y, "patB obb BR")
+        sample(img, ox, oy, 230, 60, R, "patB repeat x")
+        sample(img, ox, oy, 190, 140, R, "patB repeat y")
+        sample(img, ox, oy, 370, 50, G, "patC transform G")
+        sample(img, ox, oy, 390, 50, R, "patC transform R")
+        sample(img, ox, oy, 580, 60, R, "patD viewBox centre")
+        sample(img, ox, oy, 565, 45, B, "patD viewBox corner")
+        sample(img, ox, oy, 620, 60, R, "patD repeat")
+        sample(img, ox, oy, 730, 50, R, "patE href TL")
+        sample(img, ox, oy, 750, 50, G, "patE href TR")
+        sample(img, ox, oy, 770, 50, W, "patE href gap",
+               tol=10)
+        sample(img, ox, oy, 730, 70, B, "patE href BL")
+        sample(img, ox, oy, 730, 90, R, "patE repeat y")
+        sample(img, ox, oy, 80, 217, (18, 52, 86),
+               "pattern missing fallback")
+        sample(img, ox, oy, 260, 217, G,
+               "pattern zero-size fallback")
+        # markers
+        sample(img, ox, oy, 25, 360, R, "marker start")
+        sample(img, ox, oy, 212, 348, R, "marker mid bisector")
+        got = spix(212, 372)
+        if got[0] > 200 and got[1] < 80:
+            raise RuntimeError(f"marker mid off-axis red "
+                               f"{got}")
+        steps.append(f"pixel marker mid off-axis = {got}")
+        sample(img, ox, oy, 200, 265, R, "marker end up")
+        sample(img, ox, oy, 315, 300, R, "marker orient0")
+        sample(img, ox, oy, 300, 285, W, "marker orient0 up",
+               tol=10)
+        sample(img, ox, oy, 370, 360, R,
+               "marker auto-start-reverse tip")
+        sample(img, ox, oy, 590, 360, R, "marker refX0 end tip")
+        got = spix(435, 360)
+        if got[0] > 200 and got[1] < 80:
+            raise RuntimeError(f"start-reverse leaked right "
+                               f"{got}")
+        steps.append(f"pixel start-reverse right = {got}")
+        sample(img, ox, oy, 795, 360, R,
+               "marker userSpaceUnits tip")
+        sample(img, ox, oy, 810, 360, W,
+               "marker userSpaceUnits past tip", tol=10)
+        sample(img, ox, oy, 795, 420, R, "marker CSS end")
+        sample(img, ox, oy, 190, 450, W,
+               "marker overflow hidden clipped", tol=10)
+        sample(img, ox, oy, 550, 450, R,
+               "marker overflow visible")
+        # filter cells: cell (col,row) rect at
+        # (20+176c+28, 500+150r+28) size 100x80
+        def cell(c, r):
+            return 20 + 176 * c + 28, 500 + 150 * r + 28
+
+        def csample(c, r, dx, dy, want, what, tol=8):
+            rx, ry = cell(c, r)
+            sample(img, ox, oy, rx + dx, ry + dy, want,
+                   what, tol=tol)
+
+        csample(0, 0, 50, 40, R, "filter blur centre")
+        got = spix(cell(0, 0)[0] - 3, cell(0, 0)[1] + 40)
+        if not (got[0] > 35 and got[0] > got[1] + 20):
+            raise RuntimeError(f"blur halo got {got}")
+        steps.append(f"pixel filter blur halo = {got}")
+        csample(0, 0, -24, 40, W, "filter blur far", tol=10)
+        got = spix(cell(1, 0)[0] + 50, cell(1, 0)[1] + 40)
+        if not (110 <= got[0] <= 125 and
+                abs(got[0] - got[1]) <= 4 and
+                abs(got[0] - got[2]) <= 4):
+            raise RuntimeError(f"saturate0 got {got}")
+        steps.append(f"pixel filter saturate0 = {got}")
+        csample(2, 0, 50, 40, (50, 100, 200),
+                "filter matrix swap")
+        csample(3, 0, 50, 40, (0, 0, 0),
+                "filter luminanceToAlpha")
+        csample(4, 0, 70, 50, B, "filter offset shifted")
+        csample(4, 0, 5, 5, W, "filter offset vacated",
+                tol=10)
+        csample(0, 1, 50, 40, G, "filter flood in")
+        csample(0, 1, -12, 40, W, "filter flood outside",
+                tol=10)
+        csample(1, 1, 50, 40, R, "filter merge centre")
+        got = spix(cell(1, 1)[0] - 8, cell(1, 1)[1] + 40)
+        if not (got[0] > 40 and got[0] > got[1] + 25):
+            raise RuntimeError(f"merge halo got {got}")
+        steps.append(f"pixel filter merge halo = {got}")
+        csample(2, 1, 50, 40, (128, 0, 0),
+                "filter blend multiply")
+        csample(3, 1, 50, 40, (0, 200, 0),
+                "filter component transfer")
+        csample(4, 1, -4, 40, R, "filter dilate reach")
+        csample(4, 1, -12, 40, W, "filter dilate limit",
+                tol=10)
+        csample(0, 2, 3, 40, W, "filter erode edge",
+                tol=10)
+        csample(0, 2, 50, 40, R, "filter erode centre")
+        csample(1, 2, 50, 40, R, "filter convolve centre")
+        got = spix(cell(1, 2)[0] - 1, cell(1, 2)[1] + 40)
+        if not (got[0] > 40 and got[0] > got[1] + 25):
+            raise RuntimeError(f"convolve edge got {got}")
+        steps.append(f"pixel filter convolve edge = {got}")
+        csample(2, 2, 50, 40, B, "filter dropshadow rect")
+        got = spix(cell(2, 2)[0] + 105, cell(2, 2)[1] + 85)
+        if not (got[0] < 10 and got[2] < 28 and
+                got[2] > got[0]):
+            raise RuntimeError(f"dropshadow shadow got {got}")
+        steps.append(f"pixel filter dropshadow = {got}")
+        csample(3, 2, 50, 40, R, "filter CSS blur centre")
+        got = spix(cell(3, 2)[0] - 3, cell(3, 2)[1] + 40)
+        if not (got[0] > 20 and got[0] > got[1] + 5):
+            raise RuntimeError(f"CSS blur halo got {got}")
+        steps.append(f"pixel filter CSS blur halo = {got}")
+        csample(4, 2, 50, 40, G, "filter missing unfiltered")
+        csample(0, 3, 50, 40, (250, 50, 50),
+                "filter arithmetic add")
+        csample(1, 3, 35, 40, B, "filter subregion shifted")
+        csample(1, 3, 90, 40, W, "filter subregion clipped",
+                tol=10)
+        csample(1, 3, 5, 40, W, "filter subregion vacated",
+                tol=10)
+
+        # ---- exifgal: save + gallery orientation ----
+        off = nav("127.0.0.1:8130/exifgal.html",
+                  "Exif Gallery Page")
+        time.sleep(1.0)
+        ppm = shot("parallel-polish-exifgal")
+        img = load(ppm)
+        # find the picture: saturated quadrant pixels
+        w, h = img.size
+        px = img.load()
+        xs = []
+        ys = []
+        for yy in range(368, h):
+            for xx in range(w):
+                r, g, b = px[xx, yy]
+                if max(r, g, b) - min(r, g, b) > 120:
+                    xs.append(xx)
+                    ys.append(yy)
+        if not xs:
+            raise RuntimeError("exifgal picture not found")
+        pcx = (min(xs) + max(xs)) // 2
+        pcy = (min(ys) + max(ys)) // 2
+        steps.append(f"exifgal picture bbox x "
+                     f"{min(xs)}..{max(xs)} y "
+                     f"{min(ys)}..{max(ys)}")
+        qmp.tap(pcx, pcy)
+        if not wait_marker(off, "UI WEB picsel", 30):
+            raise RuntimeError("picsel missing")
+        time.sleep(0.5)
+        qmp.tap(928, 2309)
+        if not wait_marker(off, "UI IMG save name=exif6.jpg",
+                           30):
+            raise RuntimeError("exif6 save marker missing")
+        steps.append("exif6.jpg saved from browser")
+        # home, then gallery
+        qmp.key("esc")
+        time.sleep(0.5)
+        if not wait_serial("UI READY state=home", 30, log):
+            # try the home gesture path used elsewhere
+            qmp.tap(540, 2360)
+            time.sleep(0.5)
+        open_home_app(qmp, log, "gallery")
+        time.sleep(0.8)
+        found = False
+        for _ in range(14):
+            if "UI GAL saved name=exif6.jpg" in log_from(0):
+                found = True
+                break
+            qmp.tap(900, 1000)
+            time.sleep(0.7)
+        if not found and \
+                "UI GAL saved name=exif6.jpg" not in log_from(0):
+            raise RuntimeError("gallery saved exif6 not "
+                               "reached")
+        if not wait_serial("UI GAL exif orient=6", 30, log):
+            raise RuntimeError("UI GAL exif orient=6 "
+                               "missing")
+        if not wait_serial("UI GAL decode name=exif6.jpg "
+                           "32x48", 30, log):
+            raise RuntimeError("gallery decode 32x48 "
+                               "marker missing")
+        steps.append("gallery decode 32x48 orient=6")
+        time.sleep(0.6)
+        ppm = shot("parallel-polish-gallery")
+        img = load(ppm)
+        w, h = img.size
+        px = img.load()
+        pts = {"R": [], "G": [], "B": [], "Y": []}
+        cols = {"R": (240, 30, 30), "G": (30, 200, 60),
+                "B": (40, 60, 230), "Y": (240, 210, 30)}
+        for yy in range(300, h - 200):
+            for xx in range(w):
+                r, g, b = px[xx, yy]
+                if max(r, g, b) - min(r, g, b) < 100:
+                    continue
+                best = min(cols, key=lambda k:
+                           abs(r - cols[k][0]) +
+                           abs(g - cols[k][1]) +
+                           abs(b - cols[k][2]))
+                if abs(r - cols[best][0]) + \
+                        abs(g - cols[best][1]) + \
+                        abs(b - cols[best][2]) < 160:
+                    pts[best].append((xx, yy))
+        for k in pts:
+            if len(pts[k]) < 200:
+                raise RuntimeError(
+                    f"gallery quadrant {k} only "
+                    f"{len(pts[k])} px")
+        cen = {k: (sum(p[0] for p in v) // len(v),
+                   sum(p[1] for p in v) // len(v))
+               for k, v in pts.items()}
+        steps.append(f"gallery quadrant centroids {cen}")
+        # orientation 6: TL=B TR=R BL=Y BR=G
+        if not (cen["B"][0] < cen["R"][0] and
+                cen["B"][1] < cen["Y"][1] and
+                cen["R"][1] < cen["G"][1] and
+                cen["Y"][0] < cen["G"][0]):
+            raise RuntimeError("gallery quadrants not in "
+                               "orientation-6 arrangement")
+        steps.append("gallery quadrants in orient-6 "
+                     "arrangement (TL=B TR=R BL=Y BR=G)")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    print("UI DRIVE POLISH " + ("PASS" if rc == 0 else
+                                "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 def main_webgl():
     """WEBGL-S1: WebGL 1.0 software subset.
 
@@ -36202,6 +36751,8 @@ if __name__ == "__main__":
         sys.exit(main_canvas2())
     if len(sys.argv) > 1 and sys.argv[1] == "canvas3":
         sys.exit(main_canvas3())
+    if len(sys.argv) > 1 and sys.argv[1] == "polish":
+        sys.exit(main_polish())
     if len(sys.argv) > 1 and sys.argv[1] == "webgl":
         sys.exit(main_webgl())
     if len(sys.argv) > 1 and sys.argv[1] == "css10":
