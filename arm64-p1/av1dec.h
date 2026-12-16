@@ -1,5 +1,5 @@
-/* av1dec.h - AV1 profile 0 (8-bit 4:2:0) intra-frame
- * decoder for VIDEO-S4.  Integer-only, freestanding
+/* av1dec.h - AV1 profile 0 (8-bit 4:2:0) decoder for
+ * VIDEO-S4 (intra) + VIDEO-S5 (inter).  Integer-only, freestanding
  * (no malloc): all state is static inside struct av1dec,
  * coded size capped at 640x480 (the <video> rule).
  *
@@ -10,16 +10,22 @@
  * (DV candidate search + copy prediction + vartx) / chroma
  * modes / segmentation / delta-q / delta-lf / multi-tile
  * / loop filter / CDEF), show_existing from the 8 ref
- * slots, refresh_frame_flags stored for a later inter
- * step.  Inter / S frames, profile 1/2, 10/12-bit,
- * 4:2:2 / 4:4:4 / monochrome / sRGB identity, scaled
- * superres and large-scale tiles are
- * refused with -2, never misdecoded.  Film-grain and
- * loop-restoration parameters are parsed (bit-exact
- * consumption) but not applied; qmatrix levels are
- * parsed but iqmatrix weighting is not applied.  Those
- * three are pixel-difference sources, measured by the
- * host harness against dav1d, not hidden.
+ * slots.  VIDEO-S5 adds inter / S frames: reference
+ * management (8 slots with order hints, frame ids,
+ * saved CDF/seg/LF/GM state, MV fields), MV candidate
+ * stack + temporal projection, compound / masked /
+ * interintra / OBMC / local+global warped prediction,
+ * scaled references, skip mode, CDF context
+ * inheritance (primary_ref / disable_cdf_update /
+ * frame-end refresh), and qmatrix iq weighting.
+ * Profile 1/2, 10/12-bit, 4:2:2 / 4:4:4 / monochrome /
+ * sRGB identity, scaled superres and large-scale
+ * tiles are refused with -2, never misdecoded.
+ * Film-grain and loop-restoration parameters are
+ * parsed (bit-exact consumption, incl. inter-frame
+ * update/inherit forms) but not applied; those two
+ * are pixel-difference sources, measured by the host
+ * harness against dav1d, not hidden.
  *
  * Inverse transform is a fixed-point matrix form of the
  * spec transforms (not the spec integer butterflies), so
@@ -521,6 +527,42 @@ struct av1_cdfctx {
     av1_u16 ndvc_bits[2][10][3];
     av1_u16 inter_ext_tx[4][4][17];
     av1_u16 txfm_part[21][3];
+    /* inter mode/mv/ref CDFs (VIDEO-S5) */
+    av1_u16 if_y[4][14];
+    av1_u16 intra_inter[4][3];
+    av1_u16 skip_mode[3][3];
+    av1_u16 comp_inter[5][3];
+    av1_u16 comp_ref_type[5][3];
+    av1_u16 uni_comp_ref[3][3][3];
+    av1_u16 single_ref[3][6][3];
+    av1_u16 comp_ref[3][3][3];
+    av1_u16 comp_bwdref[3][2][3];
+    av1_u16 newmv[6][3];
+    av1_u16 zeromv[2][3];
+    av1_u16 refmv[6][3];
+    av1_u16 drl[3][3];
+    av1_u16 inter_comp_mode[8][9];
+    av1_u16 interintra[4][3];
+    av1_u16 interintra_mode[4][5];
+    av1_u16 wedge_interintra[22][3];
+    av1_u16 compound_type[22][3];
+    av1_u16 wedge_idx[22][17];
+    av1_u16 motion_mode[22][4];
+    av1_u16 obmc[22][3];
+    av1_u16 comp_group_idx[6][3];
+    av1_u16 compound_idx[6][3];
+    av1_u16 switchable_interp[16][4];
+    av1_u16 pred_seg[3][3];
+    /* nmvc: same defaults as ndvc, independent adapt */
+    av1_u16 nmvc_joints[5];
+    av1_u16 nmvc_classes[2][12];
+    av1_u16 nmvc_class0_fp[2][2][5];
+    av1_u16 nmvc_fp[2][5];
+    av1_u16 nmvc_sign[2][3];
+    av1_u16 nmvc_class0_hp[2][3];
+    av1_u16 nmvc_hp[2][3];
+    av1_u16 nmvc_class0[2][3];
+    av1_u16 nmvc_bits[2][10][3];
 };
 static int av1_q_ctx(int q)
 {
@@ -632,11 +674,259 @@ static void av1_cdfctx_default(struct av1_cdfctx *c, int qctx)
                sizeof(c->inter_ext_tx));
     av1_memcpy(c->txfm_part, av1ibc_txfm_part,
                sizeof(c->txfm_part));
+    av1_memcpy(c->if_y, av1tab_if_y_mode_cdf,
+               sizeof(c->if_y));
+    av1_memcpy(c->intra_inter, av1tab_intra_inter_cdf,
+               sizeof(c->intra_inter));
+    av1_memcpy(c->skip_mode, av1tab_skip_mode_cdfs,
+               sizeof(c->skip_mode));
+    av1_memcpy(c->comp_inter, av1tab_comp_inter_cdf,
+               sizeof(c->comp_inter));
+    av1_memcpy(c->comp_ref_type,
+               av1tab_comp_ref_type_cdf,
+               sizeof(c->comp_ref_type));
+    av1_memcpy(c->uni_comp_ref, av1tab_uni_comp_ref_cdf,
+               sizeof(c->uni_comp_ref));
+    av1_memcpy(c->single_ref, av1tab_single_ref_cdf,
+               sizeof(c->single_ref));
+    av1_memcpy(c->comp_ref, av1tab_comp_ref_cdf,
+               sizeof(c->comp_ref));
+    av1_memcpy(c->comp_bwdref, av1tab_comp_bwdref_cdf,
+               sizeof(c->comp_bwdref));
+    av1_memcpy(c->newmv, av1tab_newmv_cdf,
+               sizeof(c->newmv));
+    av1_memcpy(c->zeromv, av1tab_zeromv_cdf,
+               sizeof(c->zeromv));
+    av1_memcpy(c->refmv, av1tab_refmv_cdf,
+               sizeof(c->refmv));
+    av1_memcpy(c->drl, av1tab_drl_cdf, sizeof(c->drl));
+    av1_memcpy(c->inter_comp_mode,
+               av1tab_inter_compound_mode_cdf,
+               sizeof(c->inter_comp_mode));
+    av1_memcpy(c->interintra, av1tab_interintra_cdf,
+               sizeof(c->interintra));
+    av1_memcpy(c->interintra_mode,
+               av1tab_interintra_mode_cdf,
+               sizeof(c->interintra_mode));
+    av1_memcpy(c->wedge_interintra,
+               av1tab_wedge_interintra_cdf,
+               sizeof(c->wedge_interintra));
+    av1_memcpy(c->compound_type,
+               av1tab_compound_type_cdf,
+               sizeof(c->compound_type));
+    av1_memcpy(c->wedge_idx, av1tab_wedge_idx_cdf,
+               sizeof(c->wedge_idx));
+    av1_memcpy(c->motion_mode, av1tab_motion_mode_cdf,
+               sizeof(c->motion_mode));
+    av1_memcpy(c->obmc, av1tab_obmc_cdf,
+               sizeof(c->obmc));
+    av1_memcpy(c->comp_group_idx,
+               av1tab_comp_group_idx_cdfs,
+               sizeof(c->comp_group_idx));
+    av1_memcpy(c->compound_idx,
+               av1tab_compound_idx_cdfs,
+               sizeof(c->compound_idx));
+    av1_memcpy(c->switchable_interp,
+               av1tab_switchable_interp_cdf,
+               sizeof(c->switchable_interp));
+    av1_memcpy(c->pred_seg, av1tab_segment_pred_cdf,
+               sizeof(c->pred_seg));
+    av1_memcpy(c->nmvc_joints, av1ibc_ndvc_joints,
+               sizeof(c->nmvc_joints));
+    av1_memcpy(c->nmvc_classes, av1ibc_ndvc_classes,
+               sizeof(c->nmvc_classes));
+    av1_memcpy(c->nmvc_class0_fp, av1ibc_ndvc_class0_fp,
+               sizeof(c->nmvc_class0_fp));
+    av1_memcpy(c->nmvc_fp, av1ibc_ndvc_fp,
+               sizeof(c->nmvc_fp));
+    av1_memcpy(c->nmvc_sign, av1ibc_ndvc_sign,
+               sizeof(c->nmvc_sign));
+    av1_memcpy(c->nmvc_class0_hp, av1ibc_ndvc_class0_hp,
+               sizeof(c->nmvc_class0_hp));
+    av1_memcpy(c->nmvc_hp, av1ibc_ndvc_hp,
+               sizeof(c->nmvc_hp));
+    av1_memcpy(c->nmvc_class0, av1ibc_ndvc_class0,
+               sizeof(c->nmvc_class0));
+    av1_memcpy(c->nmvc_bits, av1ibc_ndvc_bits,
+               sizeof(c->nmvc_bits));
 }
 
+/* Zero every CDF adaptation counter (the last entry of
+ * each CDF row), keeping probabilities.  Done when a
+ * tile CDF is promoted to the frame context at frame
+ * end (refresh_frame_context BACKWARD).  Counter
+ * offsets are derived from the struct layout: each
+ * field is an array of CDF rows; row length = nsyms+1.
+ * We walk field by field with explicit row geometry
+ * (av1/common/entropy.c av1_reset_cdf_symbol_counters
+ * is the same list). */
+#define AV1_RST_CNT(field, rows, rowlen)                    \
+    do {                                                    \
+        int r_;                                             \
+        av1_u16 *p_ = (av1_u16 *)(c->field);                \
+        for (r_ = 0; r_ < (rows); r_++)                     \
+            p_[r_ * (rowlen) + (rowlen) - 1] = 0;           \
+    } while (0)
+static void av1_cdfctx_reset_counters(struct av1_cdfctx *c)
+{
+    AV1_RST_CNT(kf_y, 25, 14);
+    AV1_RST_CNT(angle_delta, 8, 8);
+    /* Variable-nsym CDFs: the adaptation counter lives at
+     * cdf[nsyms], not necessarily the last row element.
+     * Resetting only rowlen-1 leaves stale counters and
+     * changes the adaptation rate on inherited frames. */
+    {
+        int r_;
+        for (r_ = 0; r_ < 13; r_++) {
+            c->uv_mode[0][r_][13] = 0;
+            c->uv_mode[1][r_][14] = 0;
+        }
+        for (r_ = 0; r_ < 20; r_++)
+            c->partition[r_][r_ < 4 ? 4 : r_ < 16 ? 10 : 8] = 0;
+        for (r_ = 0; r_ < 52; r_++) {
+            ((av1_u16 *)c->intra_ext_tx[1])[r_ * 17 + 7] = 0;
+            ((av1_u16 *)c->intra_ext_tx[2])[r_ * 17 + 5] = 0;
+        }
+        for (r_ = 0; r_ < 7; r_++) {
+            int k_;
+            for (k_ = 0; k_ < 5; k_++) {
+                c->pal_y_idx[r_][k_][r_ + 2] = 0;
+                c->pal_uv_idx[r_][k_][r_ + 2] = 0;
+            }
+        }
+        for (r_ = 0; r_ < 3; r_++) {
+            c->tx_size[0][r_][2] = 0;
+            c->tx_size[1][r_][3] = 0;
+            c->tx_size[2][r_][3] = 0;
+            c->tx_size[3][r_][3] = 0;
+        }
+        for (r_ = 0; r_ < 4; r_++) {
+            c->inter_ext_tx[1][r_][16] = 0;
+            c->inter_ext_tx[2][r_][12] = 0;
+            c->inter_ext_tx[3][r_][2] = 0;
+        }
+    }
+    AV1_RST_CNT(cfl_sign, 1, 9);
+    AV1_RST_CNT(cfl_alpha, 6, 17);
+    AV1_RST_CNT(pal_y_size, 7, 8);
+    AV1_RST_CNT(pal_uv_size, 7, 8);
+    AV1_RST_CNT(pal_y_mode, 21, 3);
+    AV1_RST_CNT(pal_uv_mode, 2, 3);
+    AV1_RST_CNT(skip_txfm, 3, 3);
+    AV1_RST_CNT(intrabc, 1, 3);
+    AV1_RST_CNT(filt_intra_mode, 1, 6);
+    AV1_RST_CNT(filt_intra, 22, 3);
+    AV1_RST_CNT(delta_q, 1, 5);
+    AV1_RST_CNT(delta_lf_multi, 4, 5);
+    AV1_RST_CNT(delta_lf, 1, 5);
+    AV1_RST_CNT(spatial_seg, 3, 9);
+    AV1_RST_CNT(rst_switch, 1, 4);
+    AV1_RST_CNT(rst_wiener, 1, 3);
+    AV1_RST_CNT(rst_sgr, 1, 3);
+    AV1_RST_CNT(txb_skip, 65, 3);
+    AV1_RST_CNT(eob_extra, 90, 3);
+    AV1_RST_CNT(dc_sign, 6, 3);
+    AV1_RST_CNT(coeff_br, 210, 5);
+    AV1_RST_CNT(coeff_base, 420, 5);
+    AV1_RST_CNT(coeff_base_eob, 40, 4);
+    AV1_RST_CNT(eob16, 4, 6);
+    AV1_RST_CNT(eob32, 4, 7);
+    AV1_RST_CNT(eob64, 4, 8);
+    AV1_RST_CNT(eob128, 4, 9);
+    AV1_RST_CNT(eob256, 4, 10);
+    AV1_RST_CNT(eob512, 4, 11);
+    AV1_RST_CNT(eob1024, 4, 12);
+    AV1_RST_CNT(ndvc_joints, 1, 5);
+    AV1_RST_CNT(ndvc_classes, 2, 12);
+    AV1_RST_CNT(ndvc_class0_fp, 4, 5);
+    AV1_RST_CNT(ndvc_fp, 2, 5);
+    AV1_RST_CNT(ndvc_sign, 2, 3);
+    AV1_RST_CNT(ndvc_class0_hp, 2, 3);
+    AV1_RST_CNT(ndvc_hp, 2, 3);
+    AV1_RST_CNT(ndvc_class0, 2, 3);
+    AV1_RST_CNT(ndvc_bits, 20, 3);
+    AV1_RST_CNT(txfm_part, 21, 3);
+    AV1_RST_CNT(if_y, 4, 14);
+    AV1_RST_CNT(intra_inter, 4, 3);
+    AV1_RST_CNT(skip_mode, 3, 3);
+    AV1_RST_CNT(comp_inter, 5, 3);
+    AV1_RST_CNT(comp_ref_type, 5, 3);
+    AV1_RST_CNT(uni_comp_ref, 9, 3);
+    AV1_RST_CNT(single_ref, 18, 3);
+    AV1_RST_CNT(comp_ref, 9, 3);
+    AV1_RST_CNT(comp_bwdref, 6, 3);
+    AV1_RST_CNT(newmv, 6, 3);
+    AV1_RST_CNT(zeromv, 2, 3);
+    AV1_RST_CNT(refmv, 6, 3);
+    AV1_RST_CNT(drl, 3, 3);
+    AV1_RST_CNT(inter_comp_mode, 8, 9);
+    AV1_RST_CNT(interintra, 4, 3);
+    AV1_RST_CNT(interintra_mode, 4, 5);
+    AV1_RST_CNT(wedge_interintra, 22, 3);
+    AV1_RST_CNT(compound_type, 22, 3);
+    AV1_RST_CNT(wedge_idx, 22, 17);
+    AV1_RST_CNT(motion_mode, 22, 4);
+    AV1_RST_CNT(obmc, 22, 3);
+    AV1_RST_CNT(comp_group_idx, 6, 3);
+    AV1_RST_CNT(compound_idx, 6, 3);
+    AV1_RST_CNT(switchable_interp, 16, 4);
+    AV1_RST_CNT(pred_seg, 3, 3);
+    AV1_RST_CNT(nmvc_joints, 1, 5);
+    AV1_RST_CNT(nmvc_classes, 2, 12);
+    AV1_RST_CNT(nmvc_class0_fp, 4, 5);
+    AV1_RST_CNT(nmvc_fp, 2, 5);
+    AV1_RST_CNT(nmvc_sign, 2, 3);
+    AV1_RST_CNT(nmvc_class0_hp, 2, 3);
+    AV1_RST_CNT(nmvc_hp, 2, 3);
+    AV1_RST_CNT(nmvc_class0, 2, 3);
+    AV1_RST_CNT(nmvc_bits, 20, 3);
+}
+#undef AV1_RST_CNT
+
 /* ---------- frames / decoder state ---------- */
+/* global-motion parameters for one reference label */
+struct av1_gm {
+    int mat[6];            /* Q16 affine [t0 t1 a b c d] */
+    short alpha, beta, gamma, delta; /* shear, x64 */
+    av1_u8 type;           /* 0 id 1 trans 2 rotzoom 3 aff */
+    av1_u8 invalid;
+};
+/* film grain parameters (parsed/stored, not applied) */
+struct av1_fg {
+    av1_u8 apply, present;
+    unsigned short seed;
+    av1_u8 num_y, num_cb, num_cr, chroma_from_luma;
+    av1_u8 scaling_shift, lag, ar_shift, grain_shift;
+    av1_u8 overlap, clip;
+    av1_u8 y_pts[14][2], cb_pts[10][2], cr_pts[10][2];
+    signed char ar_y[24], ar_cb[25], ar_cr[25];
+    av1_u8 cb_mult, cb_luma_mult, cr_mult, cr_luma_mult;
+    short cb_offset, cr_offset;
+};
+/* one saved MV-field cell (8x8 units) */
+struct av1_mvcell {
+    short row, col;        /* 1/8 pel */
+    signed char ref;       /* label 1..7, 0/-1 = none */
+};
+#define AV1_MV_COLS (AV1_MI_COLS / 2)
+#define AV1_MV_ROWS (AV1_MI_ROWS / 2)
 struct av1_frame {
     int valid, w, h, key, showable;
+    /* inter metadata (VIDEO-S5) */
+    int order_hint, frame_id, valid_ref;
+    int render_w, render_h, up_w, up_h;
+    int mi_cols, mi_rows, frame_type;
+    int ref_order_hints[7];
+    int cdf_valid;
+    struct av1_cdfctx saved_cdf;
+    av1_u8 seg_on[8][8];
+    short seg_feat[8][8];
+    int seg_preskip, seg_last_active, seg_enabled;
+    av1_u8 seg_map[AV1_MI_ROWS][AV1_MI_COLS];
+    short lf_ref_delta[8], lf_mode_delta[2];
+    struct av1_gm gm[7];
+    struct av1_fg fg;
+    struct av1_mvcell mvs[AV1_MV_ROWS][AV1_MV_COLS];
     av1_u8 y[AV1_YSTRIDE * AV1DEC_MAXH];
     av1_u8 u[AV1_UVSTRIDE * (AV1DEC_MAXH / 2)];
     av1_u8 v[AV1_UVSTRIDE * (AV1DEC_MAXH / 2)];
@@ -658,6 +948,19 @@ struct av1_mi {
                                             uv entries: see
                                             pal_uv_colors */
     av1_u16 pal_uv_colors[8];            /* u<<8|v */
+    /* inter state (VIDEO-S5); ref labels: -1 none,
+     * 0 intra, 1..7 LAST..ALTREF.  mode: intra 0..12,
+     * single inter 13..16, compound 17..24. */
+    signed char ref_frame[2];
+    short mv_row[2], mv_col[2];          /* 1/8 pel */
+    av1_u8 interp_filt[2];  /* [0]=y dir [1]=x dir */
+    av1_u8 motion_mode;     /* 0 simple 1 obmc 2 warp */
+    av1_u8 comp_type;       /* 0 avg 1 dist 2 wedge 3 diff */
+    av1_u8 comp_group, compound_idx;
+    av1_u8 wedge_idx, wedge_sign, mask_type;
+    av1_u8 ii_mode;         /* interintra mode+1, 0 none */
+    av1_u8 ii_wedge, ii_wedge_idx;
+    av1_u8 skip_mode, seg_pred;
 };
 
 struct av1dec {
@@ -671,6 +974,9 @@ struct av1dec {
     int frame_id_present, delta_frame_id_len, frame_id_len;
     int sb128;                 /* 1: 128 sb, 0: 64 sb */
     int enable_filter_intra, enable_edge_filter;
+    int enable_interintra, enable_masked, enable_warped;
+    int enable_dual_filter, enable_jnt_comp;
+    int enable_ref_frame_mvs;
     int enable_order_hint, order_hint_bits;
     int force_sct, force_int_mv;
     int enable_superres, enable_cdef, enable_restoration;
@@ -715,6 +1021,31 @@ struct av1dec {
     int rst_type[3], rst_unit[3];
     int tx_mode;               /* 0 only4x4 1 largest 2 select */
     int reduced_tx_set;
+    /* inter frame header (VIDEO-S5) */
+    int force_integer_mv, primary_ref;   /* label idx/7 */
+    int ref_frame_idx[7];      /* label idx -> slot */
+    int ref_label_hint[7];     /* label idx -> order hint */
+    int sign_bias[8];          /* by label 1..7 */
+    int ref_side[8];           /* -1 same 0 past 1 future */
+    int allow_hp_mv, interp_filter_frame;
+    int motion_mode_switchable, use_ref_frame_mvs;
+    int reference_select, skip_mode_flag;
+    int skip_ref_idx[2];       /* label idx pair */
+    int allow_warped;
+    struct av1_gm gm[7];
+    int disable_frame_end_cdf;
+    int current_frame_id, prev_frame_id, have_prev_fid;
+    int temporal_id, spatial_id;
+    int up_w, up_h, superres_denom;
+    int seg_update_data;
+    const av1_u8 *seg_pred_map;  /* primary slot map */
+    int seg_pred_valid;
+    struct av1_fg fg;
+    /* temporal MV projection field (8x8 units) */
+    struct av1_mvcell tpl[AV1_MV_ROWS][AV1_MV_COLS];
+    av1_u8 tpl_off[AV1_MV_ROWS][AV1_MV_COLS];
+    struct av1_cdfctx default_cdf, cdf_snapshot;
+    int cdf_snapshot_valid;
 
     /* CDFs: frame context + tile working copy */
     struct av1_cdfctx frame_cdf, tile_cdf;
@@ -758,7 +1089,13 @@ static void av1dec_reset(struct av1dec *d)
     d->have_frame = 0;
     d->shown_valid = 0;
     d->prev_lf_valid = 0;
-    for (i = 0; i < 8; i++) d->refs[i].valid = 0;
+    d->have_prev_fid = 0;
+    d->cdf_snapshot_valid = 0;
+    for (i = 0; i < 8; i++) {
+        d->refs[i].valid = 0;
+        d->refs[i].valid_ref = 0;
+        d->refs[i].cdf_valid = 0;
+    }
     d->cur.valid = 0;
     d->err = 0;
 }
@@ -852,15 +1189,20 @@ static int av1_parse_seq(struct av1dec *d, const av1_u8 *p,
     int en_filt_intra = av1_br_bit(&b);
     int en_edge = av1_br_bit(&b);
     int en_order = 0, order_bits = 0, force_sct, force_imv;
+    int en_ii = 0, en_masked = 0, en_warped = 0;
+    int en_dual = 0, en_jnt = 0, en_rfmvs = 0;
     if (reduced) {
         force_sct = 2; force_imv = 2;
     } else {
-        av1_br_bit(&b); /* interintra */
-        av1_br_bit(&b); /* masked */
-        av1_br_bit(&b); /* warped */
-        av1_br_bit(&b); /* dual filter */
+        en_ii = av1_br_bit(&b);
+        en_masked = av1_br_bit(&b);
+        en_warped = av1_br_bit(&b);
+        en_dual = av1_br_bit(&b);
         en_order = av1_br_bit(&b);
-        if (en_order) { av1_br_bit(&b); av1_br_bit(&b); }
+        if (en_order) {
+            en_jnt = av1_br_bit(&b);
+            en_rfmvs = av1_br_bit(&b);
+        }
         if (av1_br_bit(&b)) force_sct = 2;
         else force_sct = av1_br_bit(&b);
         if (force_sct > 0) {
@@ -938,6 +1280,12 @@ static int av1_parse_seq(struct av1dec *d, const av1_u8 *p,
     d->sb128 = sb128;
     d->enable_filter_intra = en_filt_intra;
     d->enable_edge_filter = en_edge;
+    d->enable_interintra = en_ii;
+    d->enable_masked = en_masked;
+    d->enable_warped = en_warped;
+    d->enable_dual_filter = en_dual;
+    d->enable_jnt_comp = en_jnt;
+    d->enable_ref_frame_mvs = en_rfmvs;
     d->enable_order_hint = en_order;
     d->order_hint_bits = order_bits;
     d->force_sct = force_sct; d->force_int_mv = force_imv;
@@ -1013,61 +1361,316 @@ static int av1_rb_uniform(struct av1_br *b, int n)
     if (v < m) return v;
     return (v << 1) - m + av1_br_bit(b);
 }
-static void av1_skip_film_grain(struct av1dec *d,
-                                struct av1_br *b)
+/* order-hint relative distance (wrap-aware) */
+static int av1_rel_dist(struct av1dec *d, int a, int b)
 {
-    if (!d->film_grain_present) return;
-    if (!(d->show_frame || d->showable)) return;
-    if (!av1_br_bit(b)) return; /* apply_grain */
-    av1_br_bits(b, 16);         /* random_seed */
-    /* intra frames always update_parameters=1 */
-    int num_y = (int)av1_br_bits(b, 4);
+    int bits, m, diff;
+    if (!d->enable_order_hint) return 0;
+    bits = d->order_hint_bits;
+    m = 1 << (bits - 1);
+    diff = a - b;
+    return (diff & (m - 1)) - (diff & m);
+}
+
+/* rb subexpfin family (global motion syntax) */
+static int av1_rb_subexpfin(struct av1_br *b, int n, int k)
+{
+    int i = 0, mk = 0;
+    for (;;) {
+        int bb = i ? k + i - 1 : k;
+        int a = 1 << bb;
+        if (n <= mk + 3 * a)
+            return av1_rb_uniform(b, n - mk) + mk;
+        if (!av1_br_bit(b))
+            return (int)av1_br_bits(b, bb) + mk;
+        i++;
+        mk += a;
+    }
+}
+static int av1_inv_recenter_finite(int n, int r, int v)
+{
+    if (2 * r <= n) return av1_inv_recenter_nonneg(r, v);
+    return n - 1 - av1_inv_recenter_nonneg(n - 1 - r, v);
+}
+static int av1_rb_signed_refsubexpfin(struct av1_br *b,
+                                      int n, int k, int ref)
+{
+    int v = av1_rb_subexpfin(b, 2 * n - 1, k);
+    return av1_inv_recenter_finite(2 * n - 1, ref + n - 1,
+                                   v) - n + 1;
+}
+
+/* shear decomposition + validity (warped_motion.c
+ * av1_get_shear_params / resolve_divisor_32) */
+static int av1_resolve_divisor_32(int d, int *shift)
+{
+    int e, f;
+    *shift = av1_ilog_nz((av1_u32)d) - 1;
+    e = d - (1 << *shift);
+    if (*shift > 8) f = av1_rnd2(e, *shift - 8);
+    else f = e << (8 - *shift);
+    *shift += 14;
+    return av1tab_div_lut[f];
+}
+static int av1_rnd2s64(long long v, int n)
+{
+    if (n <= 0) return (int)(v << (-n));
+    if (v >= 0) return (int)((v + (1LL << (n - 1))) >> n);
+    return -(int)(((-v) + (1LL << (n - 1))) >> n);
+}
+static void av1_gm_shear(struct av1_gm *g)
+{
+    int alpha, beta, gamma, delta, y, shift;
+    g->invalid = 0;
+    if (g->mat[2] <= 0) { g->invalid = 1; return; }
+    alpha = av1_clamp(g->mat[2] - 65536, -32768, 32767);
+    beta = av1_clamp(g->mat[3], -32768, 32767);
+    y = av1_resolve_divisor_32(av1_abs(g->mat[2]), &shift);
+    if (g->mat[2] < 0) y = -y;
+    gamma = av1_clamp(av1_rnd2s64(
+        (long long)g->mat[4] * 65536 * y, shift),
+        -32768, 32767);
+    delta = av1_clamp(g->mat[5] - av1_rnd2s64(
+        (long long)g->mat[3] * g->mat[4] * y, shift) -
+        65536, -32768, 32767);
+    alpha = av1_rnd2s(alpha, 6) * 64;
+    beta = av1_rnd2s(beta, 6) * 64;
+    gamma = av1_rnd2s(gamma, 6) * 64;
+    delta = av1_rnd2s(delta, 6) * 64;
+    g->alpha = (short)alpha;
+    g->beta = (short)beta;
+    g->gamma = (short)gamma;
+    g->delta = (short)delta;
+    if (4 * av1_abs(alpha) + 7 * av1_abs(beta) >= 65536 ||
+        4 * av1_abs(gamma) + 4 * av1_abs(delta) >= 65536)
+        g->invalid = 1;
+}
+static void av1_gm_identity(struct av1_gm *g)
+{
+    av1_memset(g, 0, sizeof(*g));
+    g->mat[2] = 65536;
+    g->mat[5] = 65536;
+    g->type = 0;
+}
+
+/* set_frame_refs (mvref_common.c av1_set_frame_refs):
+ * derive label->slot map from last/gold slots. */
+static int av1_set_frame_refs(struct av1dec *d, int lst,
+                              int gld)
+{
+    int bits = d->order_hint_bits;
+    int cur_sort = 1 << (bits - 1);
+    int sort_idx[8], map_idx[8], i, j;
+    int fwd_start, fwd_end, bwd_start, bwd_end;
+    int assigned[7];
+    static const signed char fill_order[5] = {
+        1, 2, 4, 5, 6   /* LAST2 LAST3 BWDREF ALT2 ALT */
+    };
+    for (i = 0; i < 8; i++) {
+        map_idx[i] = i;
+        if (!d->refs[i].valid) sort_idx[i] = -1;
+        else sort_idx[i] = cur_sort + av1_rel_dist(
+            d, d->refs[i].order_hint, d->order_hint);
+    }
+    if (sort_idx[lst] < 0 || sort_idx[lst] >= cur_sort)
+        return -1;
+    if (sort_idx[gld] < 0 || sort_idx[gld] >= cur_sort)
+        return -1;
+    for (i = 1; i < 8; i++) {
+        int si = sort_idx[i], mi = map_idx[i];
+        for (j = i - 1; j >= 0 &&
+             (sort_idx[j] > si ||
+              (sort_idx[j] == si && map_idx[j] > mi)); j--) {
+            sort_idx[j + 1] = sort_idx[j];
+            map_idx[j + 1] = map_idx[j];
+        }
+        sort_idx[j + 1] = si;
+        map_idx[j + 1] = mi;
+    }
+    fwd_start = 0;
+    while (fwd_start < 8 && sort_idx[fwd_start] < 0)
+        fwd_start++;
+    fwd_end = fwd_start;
+    while (fwd_end + 1 < 8 &&
+           sort_idx[fwd_end + 1] < cur_sort)
+        fwd_end++;
+    bwd_start = fwd_end + 1;
+    bwd_end = 7;
+    for (i = 0; i < 7; i++) assigned[i] = 0;
+    if (bwd_start <= bwd_end) {
+        d->ref_frame_idx[6] = map_idx[bwd_end--];
+        assigned[6] = 1;
+    }
+    if (bwd_start <= bwd_end) {
+        d->ref_frame_idx[4] = map_idx[bwd_start++];
+        assigned[4] = 1;
+    }
+    if (bwd_start <= bwd_end) {
+        d->ref_frame_idx[5] = map_idx[bwd_start];
+        assigned[5] = 1;
+    }
+    d->ref_frame_idx[0] = lst;
+    d->ref_frame_idx[3] = gld;
+    assigned[0] = assigned[3] = 1;
+    for (i = 0; i < 5; i++) {
+        int lab = fill_order[i];
+        if (assigned[lab]) continue;
+        while (fwd_start <= fwd_end &&
+               (map_idx[fwd_end] == lst ||
+                map_idx[fwd_end] == gld))
+            fwd_end--;
+        if (fwd_start > fwd_end) break;
+        d->ref_frame_idx[lab] = map_idx[fwd_end--];
+        assigned[lab] = 1;
+    }
+    for (i = 0; i < 5; i++) {
+        int lab = fill_order[i];
+        if (!assigned[lab])
+            d->ref_frame_idx[lab] = map_idx[fwd_start];
+    }
+    return 0;
+}
+
+/* skip-mode reference pair derivation
+ * (mvref_common.c av1_setup_skip_mode_allowed) */
+static int av1_setup_skip_refs(struct av1dec *d)
+{
+    int fwd = -1, bwd = -1, fwd2 = -1, i;
+    if (!d->enable_order_hint) return 0;
+    if (d->frame_type == 0 || d->frame_type == 2)
+        return 0;
+    if (!d->reference_select) return 0;
+    for (i = 0; i < 7; i++) {
+        int dist = av1_rel_dist(d, d->ref_label_hint[i],
+                                d->order_hint);
+        if (dist < 0) {
+            if (fwd < 0 || av1_rel_dist(
+                    d, d->ref_label_hint[i],
+                    d->ref_label_hint[fwd]) > 0)
+                fwd = i;
+        } else if (dist > 0) {
+            if (bwd < 0 || av1_rel_dist(
+                    d, d->ref_label_hint[i],
+                    d->ref_label_hint[bwd]) < 0)
+                bwd = i;
+        }
+    }
+    if (fwd >= 0 && bwd >= 0) {
+        d->skip_ref_idx[0] = av1_min(fwd, bwd);
+        d->skip_ref_idx[1] = av1_max(fwd, bwd);
+        return 1;
+    }
+    if (fwd >= 0) {
+        for (i = 0; i < 7; i++) {
+            if (av1_rel_dist(d, d->ref_label_hint[i],
+                             d->ref_label_hint[fwd]) < 0 &&
+                (fwd2 < 0 || av1_rel_dist(
+                     d, d->ref_label_hint[i],
+                     d->ref_label_hint[fwd2]) > 0))
+                fwd2 = i;
+        }
+        if (fwd2 >= 0) {
+            d->skip_ref_idx[0] = av1_min(fwd, fwd2);
+            d->skip_ref_idx[1] = av1_max(fwd, fwd2);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* film grain parameters: parse + store (not applied).
+ * Inter frames may inherit from a reference slot. */
+static int av1_read_film_grain(struct av1dec *d,
+                               struct av1_br *b)
+{
+    struct av1_fg *fg = &d->fg;
     int i;
-    for (i = 0; i < num_y; i++) {
-        av1_br_bits(b, 8); av1_br_bits(b, 8);
+    av1_memset(fg, 0, sizeof(*fg));
+    fg->present = (av1_u8)d->film_grain_present;
+    if (!d->film_grain_present) return 0;
+    if (!(d->show_frame || d->showable)) return 0;
+    if (!av1_br_bit(b)) return 0; /* apply_grain */
+    fg->apply = 1;
+    fg->seed = (unsigned short)av1_br_bits(b, 16);
+    if (d->frame_type == 1 && !av1_br_bit(b)) {
+        /* update_parameters = 0: inherit */
+        int idx = (int)av1_br_bits(b, 3);
+        int found = 0, seed = fg->seed;
+        for (i = 0; i < 7; i++)
+            if (d->ref_frame_idx[i] == idx) found = 1;
+        if (!found || !d->refs[idx].valid ||
+            !d->refs[idx].fg.present)
+            return -1;
+        *fg = d->refs[idx].fg;
+        fg->apply = 1;
+        fg->seed = (unsigned short)seed;
+        fg->present = 1;
+        return 0;
     }
-    int chroma_from_luma = av1_br_bit(b);
-    int num_cb = 0, num_cr = 0;
-    if (!chroma_from_luma && num_y > 0) {
-        num_cb = (int)av1_br_bits(b, 4);
-        for (i = 0; i < num_cb; i++) {
-            av1_br_bits(b, 8); av1_br_bits(b, 8);
+    fg->num_y = (av1_u8)av1_br_bits(b, 4);
+    if (fg->num_y > 14) return -1;
+    for (i = 0; i < fg->num_y; i++) {
+        fg->y_pts[i][0] = (av1_u8)av1_br_bits(b, 8);
+        fg->y_pts[i][1] = (av1_u8)av1_br_bits(b, 8);
+    }
+    fg->chroma_from_luma = (av1_u8)av1_br_bit(b);
+    if (!fg->chroma_from_luma && fg->num_y > 0) {
+        fg->num_cb = (av1_u8)av1_br_bits(b, 4);
+        if (fg->num_cb > 10) return -1;
+        for (i = 0; i < fg->num_cb; i++) {
+            fg->cb_pts[i][0] = (av1_u8)av1_br_bits(b, 8);
+            fg->cb_pts[i][1] = (av1_u8)av1_br_bits(b, 8);
         }
-        num_cr = (int)av1_br_bits(b, 4);
-        for (i = 0; i < num_cr; i++) {
-            av1_br_bits(b, 8); av1_br_bits(b, 8);
+        fg->num_cr = (av1_u8)av1_br_bits(b, 4);
+        if (fg->num_cr > 10) return -1;
+        for (i = 0; i < fg->num_cr; i++) {
+            fg->cr_pts[i][0] = (av1_u8)av1_br_bits(b, 8);
+            fg->cr_pts[i][1] = (av1_u8)av1_br_bits(b, 8);
         }
     }
-    av1_br_bits(b, 2); /* scaling_shift */
-    int lag = (int)av1_br_bits(b, 2);
-    int num_pos_luma = 2 * lag * (lag + 1);
-    int num_pos_chroma = num_pos_luma + (num_y > 0 ? 1 : 0);
-    if (num_y > 0)
-        for (i = 0; i < num_pos_luma; i++) av1_br_bits(b, 8);
-    if (num_cb > 0 || chroma_from_luma)
-        for (i = 0; i < num_pos_chroma; i++) av1_br_bits(b, 8);
-    if (num_cr > 0 || chroma_from_luma)
-        for (i = 0; i < num_pos_chroma; i++) av1_br_bits(b, 8);
-    av1_br_bits(b, 2); /* ar_coeff_shift */
-    av1_br_bits(b, 2); /* grain_scale_shift */
-    if (num_cb > 0) {
-        av1_br_bits(b, 8); av1_br_bits(b, 8);
-        av1_br_bits(b, 9);
+    fg->scaling_shift = (av1_u8)av1_br_bits(b, 2);
+    fg->lag = (av1_u8)av1_br_bits(b, 2);
+    {
+        int npl = 2 * fg->lag * (fg->lag + 1);
+        int npc = npl + (fg->num_y > 0 ? 1 : 0);
+        if (fg->num_y > 0)
+            for (i = 0; i < npl; i++)
+                fg->ar_y[i] = (signed char)
+                    ((int)av1_br_bits(b, 8) - 128);
+        if (fg->num_cb > 0 || fg->chroma_from_luma)
+            for (i = 0; i < npc; i++)
+                fg->ar_cb[i] = (signed char)
+                    ((int)av1_br_bits(b, 8) - 128);
+        if (fg->num_cr > 0 || fg->chroma_from_luma)
+            for (i = 0; i < npc; i++)
+                fg->ar_cr[i] = (signed char)
+                    ((int)av1_br_bits(b, 8) - 128);
     }
-    if (num_cr > 0) {
-        av1_br_bits(b, 8); av1_br_bits(b, 8);
-        av1_br_bits(b, 9);
+    fg->ar_shift = (av1_u8)av1_br_bits(b, 2);
+    fg->grain_shift = (av1_u8)av1_br_bits(b, 2);
+    if (fg->num_cb > 0) {
+        fg->cb_mult = (av1_u8)av1_br_bits(b, 8);
+        fg->cb_luma_mult = (av1_u8)av1_br_bits(b, 8);
+        fg->cb_offset = (short)av1_br_bits(b, 9);
     }
-    av1_br_bit(b); /* overlap */
-    av1_br_bit(b); /* clip */
+    if (fg->num_cr > 0) {
+        fg->cr_mult = (av1_u8)av1_br_bits(b, 8);
+        fg->cr_luma_mult = (av1_u8)av1_br_bits(b, 8);
+        fg->cr_offset = (short)av1_br_bits(b, 9);
+    }
+    fg->overlap = (av1_u8)av1_br_bit(b);
+    fg->clip = (av1_u8)av1_br_bit(b);
+    return 0;
 }
 
 /* Parse uncompressed header.  Sets d->frame_* etc.
  * Returns: 0 = frame header parsed (tiles follow),
  * 1 = show_existing (d->shown filled by caller via
- * *show_idx), -2 unsupported (inter/S/superres),
- * -1 corrupt, -4 oversize.  *hdr_bytes = bytes consumed
- * including trailing bits when trailing_present. */
+ * *show_idx), -2 unsupported (superres), -1 corrupt,
+ * -4 oversize, -6 missing reference.  *hdr_bytes =
+ * bytes consumed including trailing bits when
+ * trailing_present.  Field order follows libaom
+ * read_uncompressed_header (decodeframe.c:4455). */
 static int av1_parse_frame_header(struct av1dec *d,
                                   const av1_u8 *p, int len,
                                   int trailing_present,
@@ -1076,10 +1679,19 @@ static int av1_parse_frame_header(struct av1dec *d,
 {
     struct av1_br b;
     int i, j;
+    int intra_only, inter;
     b.buf = p; b.len = len; b.bitpos = 0; b.err = 0;
     *show_idx = -1;
     if (!d->seq_valid) return -1;
     d->allow_intrabc = 0;
+    d->primary_ref = 7;
+    d->use_ref_frame_mvs = 0;
+    d->allow_warped = 0;
+    d->reference_select = 0;
+    d->skip_mode_flag = 0;
+    d->seg_pred_valid = 0;
+    d->seg_pred_map = 0;
+    for (i = 0; i < 7; i++) av1_gm_identity(&d->gm[i]);
     if (d->reduced_still) {
         d->frame_type = 0;
         d->show_frame = 1;
@@ -1087,7 +1699,10 @@ static int av1_parse_frame_header(struct av1dec *d,
         d->error_resilient = 1;
         if (d->seq_changed) {
             d->seq_changed = 0;
-            for (i = 0; i < 8; i++) d->refs[i].valid = 0;
+            for (i = 0; i < 8; i++) {
+                d->refs[i].valid = 0;
+                d->refs[i].valid_ref = 0;
+            }
         }
     } else {
         int show_existing = av1_br_bit(&b);
@@ -1098,8 +1713,13 @@ static int av1_parse_frame_header(struct av1dec *d,
             if (!d->refs[idx].showable) return -1;
             if (d->dec_model_present && !d->equal_interval)
                 av1_br_bits(&b, d->pres_time_len);
-            if (d->frame_id_present)
-                av1_br_bits(&b, d->frame_id_len);
+            if (d->frame_id_present) {
+                int fid = (int)av1_br_bits(
+                    &b, d->frame_id_len);
+                if (!d->refs[idx].valid_ref ||
+                    fid != d->refs[idx].frame_id)
+                    return -1;
+            }
             if (b.err) return -1;
             if (trailing_present &&
                 av1_br_trailing(&b) < 0) return -1;
@@ -1107,6 +1727,7 @@ static int av1_parse_frame_header(struct av1dec *d,
             *show_idx = idx;
             d->frame_type = d->refs[idx].key ? 0 : 2;
             d->show_frame = 1;
+            d->order_hint = d->refs[idx].order_hint;
             d->refresh_flags =
                 d->refs[idx].key ? 0xff : 0;
             return 1;
@@ -1115,7 +1736,10 @@ static int av1_parse_frame_header(struct av1dec *d,
         if (d->seq_changed) {
             if (d->frame_type == 0) {
                 d->seq_changed = 0;
-                for (i = 0; i < 8; i++) d->refs[i].valid = 0;
+                for (i = 0; i < 8; i++) {
+                    d->refs[i].valid = 0;
+                    d->refs[i].valid_ref = 0;
+                }
             } else return -1;
         }
         d->show_frame = av1_br_bit(&b);
@@ -1131,83 +1755,307 @@ static int av1_parse_frame_header(struct av1dec *d,
             d->error_resilient = 1;
         else
             d->error_resilient = av1_br_bit(&b);
+        if (d->frame_type == 0 && d->show_frame)
+            for (i = 0; i < 8; i++)
+                d->refs[i].valid_ref = 0;
     }
-    if (d->frame_type == 1 || d->frame_type == 3)
-        return -2; /* inter / S: next step */
+    intra_only = d->frame_type == 0 || d->frame_type == 2;
+    inter = !intra_only;
     d->disable_cdf_update = av1_br_bit(&b);
     if (d->force_sct == 2) d->allow_sct = av1_br_bit(&b);
     else d->allow_sct = d->force_sct;
-    if (d->allow_sct && d->force_int_mv == 2)
-        av1_br_bit(&b); /* force_integer_mv */
+    d->force_integer_mv = 0;
+    if (d->allow_sct) {
+        if (d->force_int_mv == 2)
+            d->force_integer_mv = av1_br_bit(&b);
+        else
+            d->force_integer_mv = d->force_int_mv;
+    }
     int size_override = 0;
+    d->current_frame_id = 0;
     if (!d->reduced_still) {
-        if (d->frame_id_present)
-            av1_br_bits(&b, d->frame_id_len);
-        size_override = av1_br_bit(&b);
+        if (d->frame_id_present) {
+            int fid = (int)av1_br_bits(&b,
+                                       d->frame_id_len);
+            d->current_frame_id = fid;
+            if (d->have_prev_fid &&
+                !(d->frame_type == 0 && d->show_frame)) {
+                int diff = (fid - d->prev_frame_id) &
+                    ((1 << d->frame_id_len) - 1);
+                if (diff == 0 ||
+                    diff >= (1 << (d->frame_id_len - 1)))
+                    return -1;
+            }
+            /* invalidate slots outside the delta window */
+            for (i = 0; i < 8; i++) {
+                int back = (fid - d->refs[i].frame_id) &
+                    ((1 << d->frame_id_len) - 1);
+                if (back >= (1 << d->delta_frame_id_len))
+                    d->refs[i].valid_ref = 0;
+            }
+        }
+        size_override = d->frame_type == 3
+            ? 1 : av1_br_bit(&b);
         d->order_hint = d->enable_order_hint
             ? (int)av1_br_bits(&b, d->order_hint_bits) : 0;
-        /* primary_ref_frame: not read for intra-only /
-         * error-resilient; key frames are intra-only in
-         * the frame_is_intra_only sense used by libaom
-         * (KEY or INTRA_ONLY). */
+        if (!d->error_resilient && inter)
+            d->primary_ref = (int)av1_br_bits(&b, 3);
+    } else {
+        d->order_hint = 0;
     }
     if (d->dec_model_present) {
         if (av1_br_bit(&b)) {
-            for (i = 0; i < d->op_cnt; i++)
+            for (i = 0; i < d->op_cnt; i++) {
+                int idc = d->op_idc[i];
                 if (d->op_dec_param[i] &&
-                    (d->op_idc[i] == 0))
+                    (idc == 0 ||
+                     (((idc >> d->temporal_id) & 1) &&
+                      ((idc >> (d->spatial_id + 8)) & 1))))
                     av1_br_bits(&b, d->buf_removal_len);
+            }
         }
     }
     if (d->frame_type == 0) {
         d->refresh_flags = d->show_frame
             ? 0xff : (int)av1_br_bits(&b, 8);
+    } else if (d->frame_type == 3) {
+        d->refresh_flags = 0xff;
     } else {
         d->refresh_flags = (int)av1_br_bits(&b, 8);
-        if (d->refresh_flags == 0xff) return -1;
+        if (d->frame_type == 2 &&
+            d->refresh_flags == 0xff) return -1;
     }
-    if (d->error_resilient && d->enable_order_hint &&
-        d->refresh_flags != 0xff) {
-        for (i = 0; i < 8; i++)
-            av1_br_bits(&b, d->order_hint_bits);
-    }
-    /* frame size */
-    int w, h;
-    if (size_override) {
-        w = (int)av1_br_bits(&b, d->num_bits_w) + 1;
-        h = (int)av1_br_bits(&b, d->num_bits_h) + 1;
-        if (w > d->max_w || h > d->max_h) return -1;
-    } else {
-        w = d->max_w; h = d->max_h;
-    }
-    d->superres_scaled = 0;
-    int up_w = w, up_h = h;
-    if (d->enable_superres) {
-        if (av1_br_bit(&b)) {
-            int denom = (int)av1_br_bits(&b, 3) + 9;
-            /* coded = ceil(upscaled * 8 / denom) approx:
-             * spec av1_calculate_scaled_superres_size */
-            w = (up_w * 8 + denom / 2) / denom;
-            if (w < 1) w = 1;
-            d->superres_scaled = (w != up_w);
+    if ((!intra_only || d->refresh_flags != 0xff) &&
+        d->error_resilient && d->enable_order_hint) {
+        for (i = 0; i < 8; i++) {
+            int oh = (int)av1_br_bits(
+                &b, d->order_hint_bits);
+            if (!d->refs[i].valid ||
+                d->refs[i].order_hint != oh) {
+                /* missing reference: neutral gray fill
+                 * (libaom error-resilient behaviour) */
+                struct av1_frame *r = &d->refs[i];
+                int gw = r->valid ? r->up_w : d->max_w;
+                int gh = r->valid ? r->up_h : d->max_h;
+                if (gw > AV1DEC_MAXW) gw = AV1DEC_MAXW;
+                if (gh > AV1DEC_MAXH) gh = AV1DEC_MAXH;
+                av1_memset(r->y, 128, sizeof(r->y));
+                av1_memset(r->u, 128, sizeof(r->u));
+                av1_memset(r->v, 128, sizeof(r->v));
+                r->valid = 1;
+                r->valid_ref = 1;
+                r->key = 0;
+                r->showable = 0;
+                r->frame_type = 1;
+                r->w = r->up_w = r->render_w = gw;
+                r->h = r->up_h = r->render_h = gh;
+                r->mi_cols = ((gw + 7) & ~7) >> 2;
+                r->mi_rows = ((gh + 7) & ~7) >> 2;
+                r->order_hint = oh;
+                r->cdf_valid = 0;
+                r->seg_enabled = 0;
+                av1_memset(r->seg_map, 0,
+                           sizeof(r->seg_map));
+                av1_memset(r->mvs, 0, sizeof(r->mvs));
+                for (j = 0; j < 7; j++) {
+                    av1_gm_identity(&r->gm[j]);
+                    r->ref_order_hints[j] = oh;
+                }
+                {
+                    static const signed char dr[8] = {
+                        1, 0, 0, 0, -1, 0, -1, -1
+                    };
+                    for (j = 0; j < 8; j++)
+                        r->lf_ref_delta[j] = dr[j];
+                    r->lf_mode_delta[0] = 0;
+                    r->lf_mode_delta[1] = 0;
+                }
+                av1_memset(&r->fg, 0, sizeof(r->fg));
+            }
         }
     }
-    d->render_w = up_w; d->render_h = up_h;
-    if (av1_br_bit(&b)) {
-        d->render_w = (int)av1_br_bits(&b, 16) + 1;
-        d->render_h = (int)av1_br_bits(&b, 16) + 1;
+    /* ---- reference mapping + frame size ---- */
+    int w, h;
+    d->superres_scaled = 0;
+    d->superres_denom = 8;
+    if (inter) {
+        int short_sig = 0;
+        if (d->enable_order_hint)
+            short_sig = av1_br_bit(&b);
+        if (short_sig) {
+            int lst = (int)av1_br_bits(&b, 3);
+            int gld = (int)av1_br_bits(&b, 3);
+            if (!d->refs[lst].valid ||
+                !d->refs[gld].valid)
+                return -6;
+            if (av1_set_frame_refs(d, lst, gld) < 0)
+                return -1;
+        }
+        for (i = 0; i < 7; i++) {
+            if (!short_sig)
+                d->ref_frame_idx[i] =
+                    (int)av1_br_bits(&b, 3);
+            {
+                int slot = d->ref_frame_idx[i];
+                if (!d->refs[slot].valid ||
+                    !d->refs[slot].valid_ref)
+                    return -6;
+            }
+            if (d->frame_id_present) {
+                int delta = (int)av1_br_bits(
+                    &b, d->delta_frame_id_len) + 1;
+                int expect = (d->current_frame_id - delta)
+                    & ((1 << d->frame_id_len) - 1);
+                if (expect !=
+                    d->refs[d->ref_frame_idx[i]].frame_id)
+                    return -1;
+            }
+        }
+        for (i = 0; i < 7; i++)
+            d->ref_label_hint[i] =
+                d->refs[d->ref_frame_idx[i]].order_hint;
+        /* size: with_refs or plain */
+        int found = -1;
+        if (!d->error_resilient && size_override) {
+            for (i = 0; i < 7; i++) {
+                if (av1_br_bit(&b)) { found = i; break; }
+            }
+        }
+        if (found >= 0) {
+            struct av1_frame *r =
+                &d->refs[d->ref_frame_idx[found]];
+            d->up_w = r->up_w;
+            d->up_h = r->up_h;
+            d->render_w = r->render_w;
+            d->render_h = r->render_h;
+            w = d->up_w; h = d->up_h;
+            if (d->enable_superres && av1_br_bit(&b)) {
+                int denom = (int)av1_br_bits(&b, 3) + 9;
+                int min_dim = av1_min(16, w);
+                d->superres_denom = denom;
+                w = (w * 8 + denom / 2) / denom;
+                if (w < min_dim) w = min_dim;
+                d->superres_scaled = (w != d->up_w);
+            }
+            /* no render_size syntax on this path */
+        } else {
+            if (size_override) {
+                w = (int)av1_br_bits(&b,
+                                     d->num_bits_w) + 1;
+                h = (int)av1_br_bits(&b,
+                                     d->num_bits_h) + 1;
+                if (!d->error_resilient &&
+                    (w > d->max_w || h > d->max_h))
+                    return -1;
+            } else {
+                w = d->max_w; h = d->max_h;
+            }
+            d->up_w = w; d->up_h = h;
+            if (d->enable_superres && av1_br_bit(&b)) {
+                int denom = (int)av1_br_bits(&b, 3) + 9;
+                int min_dim = av1_min(16, w);
+                d->superres_denom = denom;
+                w = (w * 8 + denom / 2) / denom;
+                if (w < min_dim) w = min_dim;
+                d->superres_scaled = (w != d->up_w);
+            }
+            d->render_w = d->up_w;
+            d->render_h = d->up_h;
+            if (av1_br_bit(&b)) {
+                d->render_w =
+                    (int)av1_br_bits(&b, 16) + 1;
+                d->render_h =
+                    (int)av1_br_bits(&b, 16) + 1;
+            }
+        }
+        if (d->superres_scaled) return -2;
+        if (w > AV1DEC_MAXW || h > AV1DEC_MAXH)
+            return -4;
+        if (w < 4 || h < 4) return -1;
+        /* every label must be a legal scaled reference */
+        for (i = 0; i < 7; i++) {
+            struct av1_frame *r =
+                &d->refs[d->ref_frame_idx[i]];
+            if (2 * w < r->up_w || 2 * h < r->up_h ||
+                w > 16 * r->up_w || h > 16 * r->up_h)
+                return -1;
+        }
+        d->allow_hp_mv = d->force_integer_mv
+            ? 0 : av1_br_bit(&b);
+        if (av1_br_bit(&b))
+            d->interp_filter_frame = 4; /* switchable */
+        else
+            d->interp_filter_frame =
+                (int)av1_br_bits(&b, 2);
+        d->motion_mode_switchable = av1_br_bit(&b);
+        if (!d->error_resilient &&
+            d->enable_ref_frame_mvs &&
+            d->enable_order_hint)
+            d->use_ref_frame_mvs = av1_br_bit(&b);
+    } else {
+        if (size_override) {
+            w = (int)av1_br_bits(&b, d->num_bits_w) + 1;
+            h = (int)av1_br_bits(&b, d->num_bits_h) + 1;
+            if (w > d->max_w || h > d->max_h) return -1;
+        } else {
+            w = d->max_w; h = d->max_h;
+        }
+        d->up_w = w; d->up_h = h;
+        if (d->enable_superres && av1_br_bit(&b)) {
+            int denom = (int)av1_br_bits(&b, 3) + 9;
+            int min_dim = av1_min(16, w);
+            d->superres_denom = denom;
+            w = (w * 8 + denom / 2) / denom;
+            if (w < min_dim) w = min_dim;
+            d->superres_scaled = (w != d->up_w);
+        }
+        d->render_w = d->up_w;
+        d->render_h = d->up_h;
+        if (av1_br_bit(&b)) {
+            d->render_w = (int)av1_br_bits(&b, 16) + 1;
+            d->render_h = (int)av1_br_bits(&b, 16) + 1;
+        }
+        if (d->allow_sct && !d->superres_scaled)
+            d->allow_intrabc = av1_br_bit(&b);
+        if (d->superres_scaled) return -2;
+        if (w > AV1DEC_MAXW || h > AV1DEC_MAXH)
+            return -4;
+        if (w < 4 || h < 4) return -1;
+        d->allow_hp_mv = 0;
+        d->interp_filter_frame = 0;
+        d->motion_mode_switchable = 0;
     }
-    if (d->allow_sct && !d->superres_scaled)
-        d->allow_intrabc = av1_br_bit(&b);
-    if (d->superres_scaled) return -2;
-    if (w > AV1DEC_MAXW || h > AV1DEC_MAXH) return -4;
-    if (w < 4 || h < 4) return -1;
     d->w = w; d->h = h;
     d->mi_cols = ((w + 7) & ~7) >> 2;
     d->mi_rows = ((h + 7) & ~7) >> 2;
+    /* sign bias / side per label */
+    d->sign_bias[0] = 0;
+    d->ref_side[0] = 0;
+    for (i = 0; i < 7; i++) {
+        int dist = inter ? av1_rel_dist(
+            d, d->ref_label_hint[i], d->order_hint) : 0;
+        d->sign_bias[i + 1] = dist > 0 ? 1 : 0;
+        d->ref_side[i + 1] =
+            dist > 0 ? 1 : (dist == 0 &&
+                            d->enable_order_hint ? -1 : 0);
+        if (!d->enable_order_hint) d->ref_side[i + 1] = 0;
+    }
+    /* refresh slots take the current frame id now
+     * (update_ref_frame_id, before tile decode) */
+    if (d->frame_id_present) {
+        for (i = 0; i < 8; i++)
+            if (d->refresh_flags & (1 << i)) {
+                d->refs[i].frame_id =
+                    d->current_frame_id;
+                d->refs[i].valid_ref = 1;
+            }
+        d->prev_frame_id = d->current_frame_id;
+        d->have_prev_fid = 1;
+    }
     /* refresh_frame_context */
+    d->disable_frame_end_cdf = 1;
     if (!d->reduced_still && !d->disable_cdf_update)
-        av1_br_bit(&b);
+        d->disable_frame_end_cdf = av1_br_bit(&b);
     if (d->allow_intrabc) {
         d->lf_level[0] = d->lf_level[1] = 0;
         d->lf_level[2] = d->lf_level[3] = 0;
@@ -1352,10 +2200,13 @@ static int av1_parse_frame_header(struct av1dec *d,
         else
             d->qm_v = d->qm_u;
     }
-    /* segmentation (primary_ref == NONE for intra) */
+    /* segmentation (update flags when primary ref) */
     d->seg_enabled = av1_br_bit(&b);
     d->seg_preskip = 0;
     d->seg_last_active = 0;
+    d->seg_update_map = 1;
+    d->seg_temporal = 0;
+    d->seg_update_data = 1;
     for (i = 0; i < 8; i++)
         for (j = 0; j < 8; j++) {
             d->seg_feature_on[i][j] = 0;
@@ -1368,24 +2219,56 @@ static int av1_parse_frame_header(struct av1dec *d,
         static const short seg_max[8] = {
             255, 63, 63, 63, 63, 7, 0, 0
         };
-        d->seg_update_map = 1;
-        d->seg_temporal = 0;
-        for (i = 0; i < 8; i++) {
-            for (j = 0; j < 8; j++) {
-                if (av1_br_bit(&b)) {
-                    int mx = seg_max[j];
-                    int ubits = av1_unsigned_bits(mx);
-                    int data;
-                    d->seg_feature_on[i][j] = 1;
-                    if (seg_signed[j])
-                        data = av1_br_inv_signed(&b, ubits);
-                    else
-                        data = (int)av1_br_bits(&b, ubits);
-                    d->seg_feature[i][j] =
-                        av1_clamp(data, -mx, mx);
-                    if (j >= 5) d->seg_preskip = 1;
-                    d->seg_last_active = i;
+        if (d->primary_ref != 7) {
+            d->seg_update_map = av1_br_bit(&b);
+            if (d->seg_update_map)
+                d->seg_temporal = av1_br_bit(&b);
+            d->seg_update_data = av1_br_bit(&b);
+        }
+        if (d->seg_update_data) {
+            for (i = 0; i < 8; i++) {
+                for (j = 0; j < 8; j++) {
+                    if (av1_br_bit(&b)) {
+                        int mx = seg_max[j];
+                        int ubits = av1_unsigned_bits(mx);
+                        int data;
+                        d->seg_feature_on[i][j] = 1;
+                        if (seg_signed[j])
+                            data = av1_br_inv_signed(
+                                &b, ubits);
+                        else
+                            data = (int)av1_br_bits(
+                                &b, ubits);
+                        d->seg_feature[i][j] =
+                            av1_clamp(data, -mx, mx);
+                        if (j >= 5) d->seg_preskip = 1;
+                        d->seg_last_active = i;
+                    }
                 }
+            }
+        } else {
+            struct av1_frame *pr = &d->refs[
+                d->ref_frame_idx[d->primary_ref]];
+            for (i = 0; i < 8; i++)
+                for (j = 0; j < 8; j++) {
+                    d->seg_feature_on[i][j] =
+                        pr->seg_on[i][j];
+                    d->seg_feature[i][j] =
+                        pr->seg_feat[i][j];
+                    if (pr->seg_on[i][j]) {
+                        if (j >= 5) d->seg_preskip = 1;
+                        d->seg_last_active = i;
+                    }
+                }
+        }
+        /* predicted seg map from primary slot */
+        if (d->primary_ref != 7) {
+            struct av1_frame *pr = &d->refs[
+                d->ref_frame_idx[d->primary_ref]];
+            if (pr->mi_cols == d->mi_cols &&
+                pr->mi_rows == d->mi_rows) {
+                d->seg_pred_map = &pr->seg_map[0][0];
+                d->seg_pred_valid = 1;
             }
         }
     }
@@ -1454,10 +2337,14 @@ static int av1_parse_frame_header(struct av1dec *d,
         static const signed char def_ref[8] = {
             1, 0, 0, 0, -1, 0, -1, -1
         };
-        /* Intra frames have primary_ref == NONE, so the
-         * loop-filter deltas always start from the
-         * defaults (setup_loopfilter), never inherited. */
-        {
+        if (d->primary_ref != 7) {
+            struct av1_frame *pr = &d->refs[
+                d->ref_frame_idx[d->primary_ref]];
+            for (i = 0; i < 8; i++)
+                d->lf_ref_delta[i] = pr->lf_ref_delta[i];
+            d->lf_mode_delta[0] = pr->lf_mode_delta[0];
+            d->lf_mode_delta[1] = pr->lf_mode_delta[1];
+        } else {
             for (i = 0; i < 8; i++)
                 d->lf_ref_delta[i] = def_ref[i];
             d->lf_mode_delta[0] = d->lf_mode_delta[1] = 0;
@@ -1490,9 +2377,6 @@ static int av1_parse_frame_header(struct av1dec *d,
         d->lf_mode_delta[0] = d->lf_mode_delta[1] = 0;
         d->lf_sharpness = 0;
         d->lf_delta_enabled = 0;
-        if (d->allow_intrabc || d->coded_lossless) {
-            /* setup_loopfilter returns without reading */
-        }
     }
     /* CDEF params */
     if (!d->coded_lossless && d->enable_cdef &&
@@ -1543,16 +2427,82 @@ static int av1_parse_frame_header(struct av1dec *d,
     /* tx mode: 0 only4x4, 1 largest, 2 select */
     if (d->coded_lossless) d->tx_mode = 0;
     else d->tx_mode = av1_br_bit(&b) ? 2 : 1;
-    /* reference mode / skip mode / warped: intra-only
-     * frames read none of these */
+    if (inter) {
+        d->reference_select = av1_br_bit(&b);
+        if (av1_setup_skip_refs(d))
+            d->skip_mode_flag = av1_br_bit(&b);
+        if (!d->error_resilient && d->enable_warped)
+            d->allow_warped = av1_br_bit(&b);
+    }
     d->reduced_tx_set = av1_br_bit(&b);
-    av1_skip_film_grain(d, &b);
+    if (inter) {
+        /* global motion params per label */
+        for (i = 0; i < 7; i++) {
+            struct av1_gm *g = &d->gm[i];
+            struct av1_gm prev;
+            int type;
+            if (d->primary_ref != 7)
+                prev = d->refs[d->ref_frame_idx[
+                    d->primary_ref]].gm[i];
+            else
+                av1_gm_identity(&prev);
+            av1_gm_identity(g);
+            if (!av1_br_bit(&b)) {
+                type = 0;
+            } else if (av1_br_bit(&b)) {
+                type = 2;
+            } else if (av1_br_bit(&b)) {
+                type = 1;
+            } else {
+                type = 3;
+            }
+            g->type = (av1_u8)type;
+            if (type >= 2) {
+                g->mat[2] = av1_rb_signed_refsubexpfin(
+                    &b, 4097, 3,
+                    (prev.mat[2] >> 1) - 32768) * 2 + 65536;
+                g->mat[3] = av1_rb_signed_refsubexpfin(
+                    &b, 4097, 3, prev.mat[3] >> 1) * 2;
+            }
+            if (type >= 3) {
+                g->mat[4] = av1_rb_signed_refsubexpfin(
+                    &b, 4097, 3, prev.mat[4] >> 1) * 2;
+                g->mat[5] = av1_rb_signed_refsubexpfin(
+                    &b, 4097, 3,
+                    (prev.mat[5] >> 1) - 32768) * 2 + 65536;
+            } else if (type == 2) {
+                g->mat[4] = -g->mat[3];
+                g->mat[5] = g->mat[2];
+            }
+            if (type >= 1) {
+                int trans_bits, factor, prec_diff;
+                if (type == 1) {
+                    trans_bits = 9 - !d->allow_hp_mv;
+                    factor = 8192 << !d->allow_hp_mv;
+                    prec_diff = 13 + !d->allow_hp_mv;
+                } else {
+                    trans_bits = 12;
+                    factor = 1024;
+                    prec_diff = 10;
+                }
+                g->mat[0] = av1_rb_signed_refsubexpfin(
+                    &b, (1 << trans_bits) + 1, 3,
+                    prev.mat[0] >> prec_diff) * factor;
+                g->mat[1] = av1_rb_signed_refsubexpfin(
+                    &b, (1 << trans_bits) + 1, 3,
+                    prev.mat[1] >> prec_diff) * factor;
+            }
+            av1_gm_shear(g);
+        }
+    }
+    if (av1_read_film_grain(d, &b) < 0) return -1;
     if (b.err) return -1;
     if (trailing_present && av1_br_trailing(&b) < 0)
         return -1;
     *hdr_bytes = (b.bitpos + 7) >> 3;
     return 0;
 }
+
 
 /* ---------- block helpers ---------- */
 static int av1_bw_mi(int bsize) { return av1tab_mi_size_wide[bsize]; }
@@ -1690,10 +2640,18 @@ static int av1_ibc_read_info(struct av1dec *d, int mi_row,
 static int av1_ibc_decode_block(struct av1dec *d, int mi_row,
                                 int mi_col, int bsize,
                                 int chroma_ref);
-static int av1_ibc_coeff_tx_type(struct av1dec *d, int mi_row,
-                                 int mi_col, int plane,
-                                 int blk_row, int blk_col,
-                                 int tx_size);
+static int av1_ibc_coeff_tx_type(struct av1dec *d,
+                                 int mi_row, int mi_col,
+                                 int plane, int blk_row,
+                                 int blk_col, int tx_size);
+static int av1_inter_read_mode_info(struct av1dec *d,
+                                    int mi_row, int mi_col,
+                                    int partition,
+                                    int bsize);
+static int av1_inter_decode_block(struct av1dec *d,
+                                  int mi_row, int mi_col,
+                                  int bsize, int chroma_ref);
+static void av1_setup_tpl(struct av1dec *d);
 
 /* read mode info for one block; fills d->mi at top-left
  * and replicates to covered mi units.  Returns 0 or
@@ -1704,10 +2662,15 @@ static int av1_read_mode_info(struct av1dec *d, int mi_row,
 {
     struct av1_mi *m = &d->mi[mi_row][mi_col];
     int i, j;
+    if (d->frame_type == 1 || d->frame_type == 3)
+        return av1_inter_read_mode_info(d, mi_row, mi_col,
+                                        partition, bsize);
     av1_memset(m, 0, sizeof(*m));
     m->bsize = (av1_u8)bsize;
     m->partition = (av1_u8)partition;
     m->cfl_alpha = -1;
+    m->ref_frame[0] = 0;
+    m->ref_frame[1] = -1;
     int bw = av1_bw_mi(bsize), bh = av1_bh_mi(bsize);
     int chroma_ref = av1_is_chroma_ref(mi_row, mi_col, bsize);
 
@@ -2577,7 +3540,7 @@ static int av1_coeff_tx_type(struct av1dec *d, int mi_row,
                              int tx_size)
 {
     const struct av1_mi *m = &d->mi[mi_row][mi_col];
-    if (m->use_intrabc)
+    if (m->use_intrabc || m->ref_frame[0] > 0)
         return av1_ibc_coeff_tx_type(d, mi_row, mi_col,
                                      plane, blk_row,
                                      blk_col, tx_size);
@@ -2946,6 +3909,33 @@ static int av1_read_coeffs_tx(struct av1dec *d, int mi_row,
         ac_dequant = av1tab_ac_qlookup
             [av1_clamp(qindex + ac_delta, 0, 255)];
     }
+    /* qmatrix inverse weighting (2D transforms only;
+     * level 15 / lossless segment = flat).  Segment
+     * offsets follow av1_qm_init: adjusted tx sizes
+     * only, concatenated in TX_SIZE order. */
+    const av1_u8 *iqm = 0;
+    if (d->using_qmatrix && d->qindex_seg[seg] != 0) {
+        /* offset of the adjusted matrix per tx size;
+         * segment sizes sum to QM_TOTAL_SIZE=3344 */
+        static const short qm_off[19] = {
+            0, 16, 80, 336, 336, 1360, 1392, 1424, 1552,
+            1680, 2192, 336, 336, 2704, 2768, 2832,
+            3088, 2192, 1680
+        };
+        int lvl = plane == 0 ? d->qm_y
+                  : plane == 1 ? d->qm_u : d->qm_v;
+        int tt = tx_type;
+        int is_2d = !(tt == AV1_TT_IDTX ||
+                      tt == AV1_TT_V_DCT ||
+                      tt == AV1_TT_H_DCT ||
+                      tt == AV1_TT_V_ADST ||
+                      tt == AV1_TT_H_ADST ||
+                      tt == AV1_TT_V_FLIPADST ||
+                      tt == AV1_TT_H_FLIPADST);
+        if (lvl < 15 && is_2d)
+            iqm = &av1tab_iwt_matrix_ref[lvl]
+                      [plane ? 1 : 0][qm_off[tx_size]];
+    }
     shift = (av1tab_tx_size_2d[tx_size] > 256) +
             (av1tab_tx_size_2d[tx_size] > 1024);
 
@@ -2972,10 +3962,13 @@ static int av1_read_coeffs_tx(struct av1dec *d, int mi_row,
         if (c == 0) dc_val = sign ? -level : level;
         level &= 0xfffff;
         cul_level += level;
-        dq = (int)(((unsigned int)((long long)level *
-                     (pos == 0 ? dc_dequant
-                               : ac_dequant))) &
-                   0xffffffu) >> shift;
+        {
+            int dqv = pos == 0 ? dc_dequant : ac_dequant;
+            if (iqm)
+                dqv = (iqm[pos] * dqv + 16) >> 5;
+            dq = (int)(((unsigned int)((long long)level *
+                         dqv)) & 0xffffffu) >> shift;
+        }
         if (sign) dq = -dq;
         av1_tcoeffs[pos] =
             (short)av1_clamp(dq, -32768, 32767);
@@ -4900,7 +5893,7 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
                 int x = dx;
                 for (r = 0; r < txh; r++, x += dx) {
                     int b = x >> frac_bits;
-                    int shift = ((x << up_above) & 0x3f) >>
+                    int shift = (((unsigned int)x << up_above) & 0x3f) >>
                                 1;
                     if (b >= max_base) {
                         int rr;
@@ -4939,7 +5932,7 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
                         x = (c << 6) - y * dx;
                         b = x >> frac_x;
                         if (b >= min_base_x) {
-                            shift = ((x << up_above) &
+                            shift = (((unsigned int)x << up_above) &
                                      0x3f) >>
                                     1;
                             v = av1_rnd2(
@@ -4952,7 +5945,7 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
                             b = y >> frac_y;
                             if (b < min_base_y)
                                 b = min_base_y;
-                            shift = ((y << up_left) &
+                            shift = (((unsigned int)y << up_left) &
                                      0x3f) >>
                                     1;
                             v = av1_rnd2(
@@ -4972,7 +5965,7 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
                 int y = dy;
                 for (c = 0; c < txw; c++, y += dy) {
                     int b = y >> frac_bits;
-                    int shift = ((y << up_left) & 0x3f) >>
+                    int shift = (((unsigned int)y << up_left) & 0x3f) >>
                                 1;
                     for (r = 0; r < txh;
                          r++, b += base_inc) {
@@ -5563,6 +6556,9 @@ static int av1_decode_block(struct av1dec *d, int mi_row,
     if (m->use_intrabc)
         return av1_ibc_decode_block(d, mi_row, mi_col,
                                     bsize, chroma_ref);
+    if (m->ref_frame[0] > 0)
+        return av1_inter_decode_block(d, mi_row, mi_col,
+                                      bsize, chroma_ref);
     /* tx size selection (read_tx_size) */
     if (d->lossless_seg[m->seg]) {
         tx = AV1_TX4X4;
@@ -5584,13 +6580,15 @@ static int av1_decode_block(struct av1dec *d, int mi_row,
                        av1tab_tx_size_high[max_tx];
             int ctx, depth;
             if (av1_up_avail(d, mi_row) &&
-                d->mi[mi_row - 1][mi_col].use_intrabc)
+                (d->mi[mi_row - 1][mi_col].use_intrabc ||
+                 d->mi[mi_row - 1][mi_col].ref_frame[0] > 0))
                 above = av1tab_block_size_wide
                             [d->mi[mi_row - 1][mi_col]
                                  .bsize] >=
                         av1tab_tx_size_wide[max_tx];
             if (av1_left_avail(d, mi_col) &&
-                d->mi[mi_row][mi_col - 1].use_intrabc)
+                (d->mi[mi_row][mi_col - 1].use_intrabc ||
+                 d->mi[mi_row][mi_col - 1].ref_frame[0] > 0))
                 left = av1tab_block_size_high
                            [d->mi[mi_row][mi_col - 1]
                                 .bsize] >=
@@ -5741,8 +6739,13 @@ static int av1_bf_lf_level(struct av1dec *d, int plane,
                         0, 63);
     if (d->lf_delta_enabled) {
         int scale = 1 << (lvl >> 5);
-        lvl = av1_clamp(lvl + d->lf_ref_delta[0] * scale,
-                        0, 63);
+        int ref = m->use_intrabc ? 0 : m->ref_frame[0];
+        if (ref < 0) ref = 0;
+        lvl += d->lf_ref_delta[ref] * scale;
+        if (ref > 0)
+            lvl += d->lf_mode_delta[
+                av1tab_mode_lf_lut[m->mode]] * scale;
+        lvl = av1_clamp(lvl, 0, 63);
     }
     return lvl;
 }
@@ -6419,6 +7422,10 @@ static int av1_decode_tile(struct av1dec *d, int tile_idx,
             if (rc < 0) return rc;
         }
     }
+    if (tile_idx == d->context_update_tile) {
+        d->cdf_snapshot = d->tile_cdf;
+        d->cdf_snapshot_valid = 1;
+    }
     return d->err;
 }
 
@@ -6444,12 +7451,54 @@ static void av1_bf_save_prev_lf(struct av1dec *d)
  * filter, CDEF, show, refresh.  Returns 1 if visible. */
 static int av1_bf_finish_frame(struct av1dec *d)
 {
-    int i, visible = 0;
+    int i, j, visible = 0;
     d->cur.valid = 1;
     d->cur.w = d->w;
     d->cur.h = d->h;
     d->cur.key = (d->frame_type == 0);
     d->cur.showable = d->showable;
+    d->cur.frame_type = d->frame_type;
+    d->cur.order_hint = d->order_hint;
+    d->cur.frame_id = d->current_frame_id;
+    d->cur.valid_ref = 1;
+    d->cur.render_w = d->render_w;
+    d->cur.render_h = d->render_h;
+    d->cur.up_w = d->up_w;
+    d->cur.up_h = d->up_h;
+    d->cur.mi_cols = d->mi_cols;
+    d->cur.mi_rows = d->mi_rows;
+    for (i = 0; i < 7; i++) {
+        d->cur.ref_order_hints[i] =
+            (d->frame_type == 1 || d->frame_type == 3)
+                ? d->ref_label_hint[i] : d->order_hint;
+        d->cur.gm[i] = d->gm[i];
+    }
+    d->cur.seg_enabled = d->seg_enabled;
+    d->cur.seg_preskip = d->seg_preskip;
+    d->cur.seg_last_active = d->seg_last_active;
+    for (i = 0; i < 8; i++)
+        for (j = 0; j < 8; j++) {
+            d->cur.seg_on[i][j] =
+                (av1_u8)d->seg_feature_on[i][j];
+            d->cur.seg_feat[i][j] =
+                (short)d->seg_feature[i][j];
+        }
+    av1_memcpy(d->cur.seg_map, d->seg_map,
+               sizeof(d->seg_map));
+    for (i = 0; i < 8; i++)
+        d->cur.lf_ref_delta[i] = (short)d->lf_ref_delta[i];
+    d->cur.lf_mode_delta[0] = (short)d->lf_mode_delta[0];
+    d->cur.lf_mode_delta[1] = (short)d->lf_mode_delta[1];
+    d->cur.fg = d->fg;
+    /* frame-end CDF: promote context-update tile CDF
+     * (counters reset) or keep the initial context */
+    if (!d->disable_frame_end_cdf &&
+        d->cdf_snapshot_valid) {
+        d->frame_cdf = d->cdf_snapshot;
+        av1_cdfctx_reset_counters(&d->frame_cdf);
+    }
+    d->cur.saved_cdf = d->frame_cdf;
+    d->cur.cdf_valid = 1;
     av1_loop_filter_frame(d);
     av1_cdef_frame(d);
     if (d->show_frame) {
@@ -6474,13 +7523,23 @@ static int av1_bf_finish_show_existing(struct av1dec *d,
 {
     int i;
     av1_bf_copy_frame(&d->shown, &d->refs[show_idx]);
-    if (d->shown.key) d->shown.showable = 0;
+    if (d->shown.key) {
+        d->shown.showable = 0;
+        /* decoder state reset: CDF back to the last
+         * default context, frame id to the shown key */
+        d->frame_cdf = d->default_cdf;
+        d->current_frame_id = d->shown.frame_id;
+        d->prev_frame_id = d->shown.frame_id;
+        if (d->frame_id_present) d->have_prev_fid = 1;
+    }
     d->shown_w = d->shown.w;
     d->shown_h = d->shown.h;
     d->shown_valid = 1;
     for (i = 0; i < 8; i++)
-        if (d->refresh_flags & (1 << i))
+        if (d->refresh_flags & (1 << i)) {
             av1_bf_copy_frame(&d->refs[i], &d->shown);
+            d->refs[i].valid_ref = 1;
+        }
     d->have_frame = 1;
     return 1;
 }
@@ -6491,12 +7550,31 @@ static int av1_bf_finish_show_existing(struct av1dec *d,
 static void av1_bf_frame_state_init(struct av1dec *d)
 {
     int i, j;
-    d->frame_cdf_qctx = av1_q_ctx(d->base_qindex);
-    av1_cdfctx_default(&d->frame_cdf, d->frame_cdf_qctx);
+    if (d->primary_ref != 7) {
+        struct av1_frame *pr = &d->refs[
+            d->ref_frame_idx[d->primary_ref]];
+        d->frame_cdf = pr->saved_cdf;
+    } else {
+        d->frame_cdf_qctx = av1_q_ctx(d->base_qindex);
+        av1_cdfctx_default(&d->frame_cdf,
+                           d->frame_cdf_qctx);
+        d->default_cdf = d->frame_cdf;
+    }
+    d->cdf_snapshot_valid = 0;
     for (i = 0; i < 8; i++)
         for (j = 0; j < 10; j++)
             d->cdef_unit[i][j] = -1;
-    av1_memset(d->seg_map, 0, sizeof(d->seg_map));
+    if (d->seg_enabled && !d->seg_update_map &&
+        d->seg_pred_valid) {
+        av1_memcpy(d->seg_map, d->seg_pred_map,
+                   sizeof(d->seg_map));
+    } else if (d->primary_ref == 7 || !d->seg_enabled) {
+        av1_memset(d->seg_map, 0, sizeof(d->seg_map));
+    }
+    /* fresh mi grid + current MV field */
+    av1_memset(d->mi, 0, sizeof(d->mi));
+    av1_memset(d->cur.mvs, 0, sizeof(d->cur.mvs));
+    if (d->use_ref_frame_mvs) av1_setup_tpl(d);
     d->cur_base_qindex = d->base_qindex;
     for (i = 0; i < 4; i++) d->delta_lf_cur[i] = 0;
     d->err = 0;
@@ -6622,6 +7700,13 @@ static int av1dec_decode(struct av1dec *d, const av1_u8 *data,
         if (p[0] & 1) return -1;         /* reserved bit */
         hdr = 1 + (ext ? 1 : 0);
         if (hdr > rem) return -5;
+        if (ext) {
+            d->temporal_id = (p[1] >> 5) & 7;
+            d->spatial_id = (p[1] >> 3) & 3;
+        } else {
+            d->temporal_id = 0;
+            d->spatial_id = 0;
+        }
         if (has_size) {
             av1_u32 sz;
             int n = av1_leb128(p + hdr, rem - hdr, &sz);
@@ -7606,7 +8691,8 @@ static void av1_ibc_read_vartx(struct av1dec *d, int mi_row,
     if (depth == 2) {
         av1_ibc_set_tx_cells(d, mi_row, mi_col, blk_row,
                              blk_col, tx_size, tx_size);
-        m->tx_size = (av1_u8)tx_size;
+        if (!blk_row && !blk_col)
+            m->tx_size = (av1_u8)tx_size;
         av1_ibc_txfm_ctx_update(d, mi_row, mi_col, blk_row,
                                 blk_col, tx_size, tx_size);
         return;
@@ -7623,7 +8709,8 @@ static void av1_ibc_read_vartx(struct av1dec *d, int mi_row,
         if (sub == AV1_TX4X4) {
             av1_ibc_set_tx_cells(d, mi_row, mi_col, blk_row,
                                  blk_col, tx_size, sub);
-            m->tx_size = (av1_u8)sub;
+            if (!blk_row && !blk_col)
+                m->tx_size = (av1_u8)sub;
             av1_ibc_txfm_ctx_update(d, mi_row, mi_col,
                                     blk_row, blk_col, sub,
                                     tx_size);
@@ -7641,7 +8728,8 @@ static void av1_ibc_read_vartx(struct av1dec *d, int mi_row,
     } else {
         av1_ibc_set_tx_cells(d, mi_row, mi_col, blk_row,
                              blk_col, tx_size, tx_size);
-        m->tx_size = (av1_u8)tx_size;
+        if (!blk_row && !blk_col)
+            m->tx_size = (av1_u8)tx_size;
         av1_ibc_txfm_ctx_update(d, mi_row, mi_col, blk_row,
                                 blk_col, tx_size, tx_size);
     }
@@ -7833,6 +8921,3416 @@ static int av1_ibc_decode_block(struct av1dec *d, int mi_row,
                         av1_min(mu_w + col, max_bw), ss);
                     /* max_block_wide/high(plane_bsize,
                      * plane) in plane mi units */
+                    plane_max_bw = av1_rnd2(max_bw, ss);
+                    plane_max_bh = av1_rnd2(max_bh, ss);
+                    for (blk_row = row >> ss;
+                         blk_row < unit_h;
+                         blk_row += stepr)
+                        for (blk_col = col >> ss;
+                             blk_col < unit_w;
+                             blk_col += stepc) {
+                            rc = av1_ibc_recon_tx(
+                                d, mi_row, mi_col, bsize,
+                                plane, blk_row, blk_col,
+                                max_tx, plane_max_bw,
+                                plane_max_bh);
+                            if (rc < 0) return rc;
+                        }
+                }
+            }
+        }
+    }
+    if (!chroma_ref)
+        av1_ibc_cfl_store(d, mi_row, mi_col, bsize);
+    return 0;
+}
+
+
+/* ============================================================
+ * VIDEO-S5: inter / switch-frame decoding.
+ *
+ * Mode syntax, MV candidate construction, temporal MV
+ * projection, compound / masked / interintra / OBMC /
+ * warped prediction.  Formulas and constants follow the
+ * AV1 specification as extracted in state/video-s5/notes;
+ * no libaom code is copied.  Film grain and loop
+ * restoration parameters are parsed/stored by the frame
+ * header but intentionally not applied in this step.
+ * ============================================================ */
+
+struct av1_mv {
+    int row, col;                  /* 1/8 luma pel */
+};
+struct av1_mv_cand {
+    struct av1_mv mv[2];
+    int weight;
+};
+struct av1_mv_stack {
+    struct av1_mv_cand cand[8];
+    int count;
+    int mode_ctx;
+    struct av1_mv gm_mv[2];
+    struct av1_mv nearest[2], near_mv[2];
+};
+
+static struct av1_gm av1_local_wm;
+static int av1_local_wm_valid;
+
+static int av1_mv_eq(struct av1_mv a, struct av1_mv b)
+{
+    return a.row == b.row && a.col == b.col;
+}
+static struct av1_mv av1_mv_make(int row, int col)
+{
+    struct av1_mv m;
+    m.row = row;
+    m.col = col;
+    return m;
+}
+static int av1_is_inter_mi(const struct av1_mi *m)
+{
+    return m->use_intrabc || m->ref_frame[0] > 0;
+}
+static int av1_has_second_ref(const struct av1_mi *m)
+{
+    return m->ref_frame[1] > 0;
+}
+static int av1_have_newmv_mode(int mode)
+{
+    return mode == 16 || mode == 19 || mode == 20 ||
+           mode == 21 || mode == 22 || mode == 24;
+}
+static int av1_have_nearmv_mode(int mode)
+{
+    return mode == 14 || mode == 18 || mode == 21 ||
+           mode == 22;
+}
+static int av1_wedge_used_bsize(int bsize)
+{
+    return bsize == AV1_B8X8 || bsize == AV1_B8X16 ||
+           bsize == AV1_B16X8 || bsize == AV1_B16X16 ||
+           bsize == AV1_B16X32 || bsize == AV1_B32X16 ||
+           bsize == AV1_B32X32 || bsize == AV1_B8X32 ||
+           bsize == AV1_B32X8;
+}
+static int av1_comp_ref_allowed(int bsize)
+{
+    return av1_min(av1tab_block_size_wide[bsize],
+                   av1tab_block_size_high[bsize]) >= 8;
+}
+static int av1_ref_slot(struct av1dec *d, int label)
+{
+    if (label < 1 || label > 7) return -1;
+    return d->ref_frame_idx[label - 1];
+}
+static struct av1_frame *av1_ref_frame(struct av1dec *d,
+                                       int label)
+{
+    int slot = av1_ref_slot(d, label);
+    if (slot < 0 || slot > 7) return 0;
+    return &d->refs[slot];
+}
+static int av1_ref_scaled(struct av1dec *d, int label)
+{
+    struct av1_frame *r = av1_ref_frame(d, label);
+    int xs, ys;
+    if (!r || r->w <= 0 || r->h <= 0) return 0;
+    xs = ((r->w << 14) + d->w / 2) / d->w;
+    ys = ((r->h << 14) + d->h / 2) / d->h;
+    return xs != (1 << 14) || ys != (1 << 14);
+}
+static int av1_round_int_pel_comp(int v)
+{
+    int mod = v % 8;
+    if (mod > 4) return v + (8 - mod);
+    if (mod < -4) return v - (8 + mod);
+    return v - mod;
+}
+static struct av1_mv av1_lower_mv_precision(
+    struct av1dec *d, struct av1_mv mv)
+{
+    if (d->force_integer_mv) {
+        mv.row = av1_round_int_pel_comp(mv.row);
+        mv.col = av1_round_int_pel_comp(mv.col);
+    } else if (!d->allow_hp_mv) {
+        if (mv.row & 1) mv.row += mv.row > 0 ? -1 : 1;
+        if (mv.col & 1) mv.col += mv.col > 0 ? -1 : 1;
+    }
+    return mv;
+}
+static int av1_global_mv_block(const struct av1_mi *m,
+                               int gm_type)
+{
+    return (m->mode == 15 || m->mode == 23) &&
+           gm_type > 1 &&
+           av1_min(av1tab_block_size_wide[m->bsize],
+                   av1tab_block_size_high[m->bsize]) >= 8;
+}
+static struct av1_mv av1_gm_motion_vector(
+    struct av1dec *d, const struct av1_gm *g,
+    int mi_row, int mi_col, int bsize)
+{
+    struct av1_mv mv;
+    int bw = av1tab_block_size_wide[bsize];
+    int bh = av1tab_block_size_high[bsize];
+    mv.row = 0;
+    mv.col = 0;
+    if (g->type == 0) return mv;
+    if (g->type == 1) {
+        /* Specification quirk: mat[0] is row, mat[1] col. */
+        mv.row = g->mat[0] >> 13;
+        mv.col = g->mat[1] >> 13;
+    } else {
+        int x = mi_col * 4 + bw / 2 - 1;
+        int y = mi_row * 4 + bh / 2 - 1;
+        long long xc = (long long)(g->mat[2] - 65536) * x +
+                       (long long)g->mat[3] * y + g->mat[0];
+        long long yc = (long long)g->mat[4] * x +
+                       (long long)(g->mat[5] - 65536) * y +
+                       g->mat[1];
+        if (d->allow_hp_mv) {
+            mv.col = av1_rnd2s64(xc, 13);
+            mv.row = av1_rnd2s64(yc, 13);
+        } else {
+            mv.col = av1_rnd2s64(xc, 14) * 2;
+            mv.row = av1_rnd2s64(yc, 14) * 2;
+        }
+    }
+    if (d->force_integer_mv) {
+        mv.row = av1_round_int_pel_comp(mv.row);
+        mv.col = av1_round_int_pel_comp(mv.col);
+    }
+    return mv;
+}
+static struct av1_mv av1_project_mv(struct av1_mv mv,
+                                    int num, int den)
+{
+    static const short div_mult[32] = {
+        0, 16384, 8192, 5461, 4096, 3276, 2730, 2340,
+        2048, 1820, 1638, 1489, 1365, 1260, 1170, 1092,
+        1024, 963, 910, 862, 819, 780, 744, 712,
+        682, 655, 630, 606, 585, 564, 546, 528
+    };
+    struct av1_mv out;
+    if (den > 31) den = 31;
+    if (den < 1) den = 1;
+    num = av1_clamp(num, -31, 31);
+    out.row = av1_clamp(av1_rnd2s64(
+        (long long)mv.row * num * div_mult[den], 14),
+        -16383, 16383);
+    out.col = av1_clamp(av1_rnd2s64(
+        (long long)mv.col * num * div_mult[den], 14),
+        -16383, 16383);
+    return out;
+}
+
+/* ---------- temporal MV field ---------- */
+
+static int av1_tpl_project_frame(struct av1dec *d, int label,
+                                 int dir)
+{
+    struct av1_frame *src = av1_ref_frame(d, label);
+    int ref_offset[8];
+    int start_to_cur, br, bc, i;
+    if (!src || !src->valid_ref) return 0;
+    if (src->frame_type == 0 || src->frame_type == 2)
+        return 0;
+    if (src->mi_cols != d->mi_cols ||
+        src->mi_rows != d->mi_rows)
+        return 0;
+    for (i = 1; i <= 7; i++)
+        ref_offset[i] = av1_rel_dist(
+            d, src->order_hint, src->ref_order_hints[i - 1]);
+    start_to_cur = av1_rel_dist(d, src->order_hint,
+                                d->order_hint);
+    if (dir == 2) start_to_cur = -start_to_cur;
+    for (br = 0; br < (d->mi_rows + 1) / 2; br++) {
+        for (bc = 0; bc < (d->mi_cols + 1) / 2; bc++) {
+            struct av1_mvcell cell = src->mvs[br][bc];
+            struct av1_mv mv, proj;
+            int den, row_off, col_off, row, col;
+            int base_row, base_col, sign_bias;
+            if (cell.ref <= 0) continue;
+            den = ref_offset[cell.ref];
+            if (!(av1_abs(den) <= 31 && den > 0 &&
+                  av1_abs(start_to_cur) <= 31))
+                continue;
+            mv = av1_mv_make(cell.row, cell.col);
+            proj = av1_project_mv(mv, start_to_cur, den);
+            base_row = (br >> 3) << 3;
+            base_col = (bc >> 3) << 3;
+            row_off = proj.row >= 0 ? proj.row >> 6
+                                    : -((-proj.row) >> 6);
+            col_off = proj.col >= 0 ? proj.col >> 6
+                                    : -((-proj.col) >> 6);
+            sign_bias = dir >> 1;
+            row = sign_bias ? br - row_off : br + row_off;
+            col = sign_bias ? bc - col_off : bc + col_off;
+            if (row < 0 || row >= d->mi_rows / 2 ||
+                col < 0 || col >= d->mi_cols / 2)
+                continue;
+            if (row < base_row || row >= base_row + 8)
+                continue;
+            if (col < base_col - 8 || col >= base_col + 16)
+                continue;
+            d->tpl[row][col].row = cell.row;
+            d->tpl[row][col].col = cell.col;
+            d->tpl[row][col].ref = 1;
+            d->tpl_off[row][col] = (av1_u8)den;
+        }
+    }
+    return 1;
+}
+static void av1_setup_tpl(struct av1dec *d)
+{
+    int stamp = 2;
+    av1_memset(d->tpl, 0, sizeof(d->tpl));
+    av1_memset(d->tpl_off, 0, sizeof(d->tpl_off));
+    /* LAST always consumes one unit of budget. */
+    {
+        struct av1_frame *last = av1_ref_frame(d, 1);
+        int overlay = 0;
+        if (last && last->valid_ref)
+            overlay = last->ref_order_hints[6] ==
+                      d->ref_label_hint[3];
+        if (last && !overlay)
+            av1_tpl_project_frame(d, 1, 2);
+        stamp--;
+    }
+    if (av1_rel_dist(d, d->ref_label_hint[4],
+                     d->order_hint) > 0 &&
+        av1_tpl_project_frame(d, 5, 0))
+        stamp--;
+    if (av1_rel_dist(d, d->ref_label_hint[5],
+                     d->order_hint) > 0 &&
+        av1_tpl_project_frame(d, 6, 0))
+        stamp--;
+    if (av1_rel_dist(d, d->ref_label_hint[6],
+                     d->order_hint) > 0 &&
+        stamp >= 0 && av1_tpl_project_frame(d, 7, 0))
+        stamp--;
+    if (stamp >= 0)
+        av1_tpl_project_frame(d, 2, 2);
+}
+static void av1_store_mv_field(struct av1dec *d, int mi_row,
+                               int mi_col, int bsize)
+{
+    const struct av1_mi *m = &d->mi[mi_row][mi_col];
+    int bw = av1_bw_mi(bsize), bh = av1_bh_mi(bsize);
+    int xm = av1_min(bw, d->mi_cols - mi_col);
+    int ym = av1_min(bh, d->mi_rows - mi_row);
+    int r, c, idx;
+    if (!d->enable_ref_frame_mvs) return;
+    if (xm <= 0 || ym <= 0) return;
+    for (r = 0; r < (ym + 1) / 2; r++) {
+        for (c = 0; c < (xm + 1) / 2; c++) {
+            int br = (mi_row >> 1) + r;
+            int bc = (mi_col >> 1) + c;
+            struct av1_mvcell cell;
+            cell.row = 0;
+            cell.col = 0;
+            cell.ref = -1;
+            if (br >= AV1_MV_ROWS || bc >= AV1_MV_COLS)
+                continue;
+            for (idx = 0; idx < 2; idx++) {
+                int rf = m->ref_frame[idx];
+                if (rf > 0 && d->ref_side[rf] == 0 &&
+                    av1_abs(m->mv_row[idx]) <= 4095 &&
+                    av1_abs(m->mv_col[idx]) <= 4095) {
+                    cell.row = m->mv_row[idx];
+                    cell.col = m->mv_col[idx];
+                    cell.ref = (signed char)rf;
+                }
+            }
+            d->cur.mvs[br][bc] = cell;
+        }
+    }
+}
+
+/* ---------- MV candidate stack ---------- */
+
+struct av1_mv_scan {
+    struct av1dec *d;
+    int mi_row, mi_col, bw, bh;
+    int rf[2];
+    struct av1_mv gm_mv[2];
+    struct av1_mv_stack *stack;
+    int row_match, col_match, newmv_count;
+    int processed_rows, processed_cols;
+};
+static void av1_mv_stack_add(struct av1_mv_stack *s,
+                             struct av1_mv mv0,
+                             struct av1_mv mv1, int weight)
+{
+    int i;
+    for (i = 0; i < s->count; i++) {
+        if (av1_mv_eq(s->cand[i].mv[0], mv0) &&
+            av1_mv_eq(s->cand[i].mv[1], mv1)) {
+            s->cand[i].weight += weight;
+            return;
+        }
+    }
+    if (s->count < 8) {
+        s->cand[s->count].mv[0] = mv0;
+        s->cand[s->count].mv[1] = mv1;
+        s->cand[s->count].weight = weight;
+        s->count++;
+    }
+}
+/* libaom compound extension writes stack slots directly:
+ * duplicates are kept so ref_mv_count reaches 2 (DRL syntax
+ * depends on the count). */
+static void av1_mv_stack_append_raw(struct av1_mv_stack *s,
+                                    struct av1_mv mv0,
+                                    struct av1_mv mv1, int weight)
+{
+    if (s->count < 8) {
+        s->cand[s->count].mv[0] = mv0;
+        s->cand[s->count].mv[1] = mv1;
+        s->cand[s->count].weight = weight;
+        s->count++;
+    }
+}
+/* libaom single-ref extension dedupes without adding weight. */
+static void av1_mv_stack_add_noweight(struct av1_mv_stack *s,
+                                      struct av1_mv mv0,
+                                      struct av1_mv mv1, int weight)
+{
+    int i;
+    for (i = 0; i < s->count; i++) {
+        if (av1_mv_eq(s->cand[i].mv[0], mv0) &&
+            av1_mv_eq(s->cand[i].mv[1], mv1))
+            return;
+    }
+    av1_mv_stack_append_raw(s, mv0, mv1, weight);
+}
+static void av1_mv_add_candidate(struct av1_mv_scan *sc,
+                                 const struct av1_mi *cand,
+                                 int weight, int *match,
+                                 int *newmv)
+{
+    struct av1dec *d = sc->d;
+    if (!av1_is_inter_mi(cand)) return;
+    if (sc->rf[1] <= 0) {
+        int ref;
+        for (ref = 0; ref < 2; ref++) {
+            if (cand->ref_frame[ref] == sc->rf[0]) {
+                struct av1_mv mv;
+                int gm_type =
+                    d->gm[sc->rf[0] - 1].type;
+                if (av1_global_mv_block(cand, gm_type))
+                    mv = sc->gm_mv[0];
+                else
+                    mv = av1_mv_make(cand->mv_row[ref],
+                                     cand->mv_col[ref]);
+                av1_mv_stack_add(sc->stack, mv,
+                                 av1_mv_make(0, 0), weight);
+                if (av1_have_newmv_mode(cand->mode))
+                    (*newmv)++;
+                (*match)++;
+            }
+        }
+    } else if (cand->ref_frame[0] == sc->rf[0] &&
+               cand->ref_frame[1] == sc->rf[1]) {
+        struct av1_mv mv[2];
+        int ref;
+        for (ref = 0; ref < 2; ref++) {
+            int gm_type = d->gm[sc->rf[ref] - 1].type;
+            if (av1_global_mv_block(cand, gm_type))
+                mv[ref] = sc->gm_mv[ref];
+            else
+                mv[ref] = av1_mv_make(cand->mv_row[ref],
+                                      cand->mv_col[ref]);
+        }
+        av1_mv_stack_add(sc->stack, mv[0], mv[1], weight);
+        if (av1_have_newmv_mode(cand->mode)) (*newmv)++;
+        (*match)++;
+    }
+}
+static void av1_mv_scan_row(struct av1_mv_scan *sc,
+                            int row_offset, int max_row_offset,
+                            int *match, int *newmv)
+{
+    struct av1dec *d = sc->d;
+    int end_mi = av1_min(sc->bw, d->mi_cols - sc->mi_col);
+    int col_offset = 0, i = 0;
+    end_mi = av1_min(end_mi, 16);
+    if (av1_abs(row_offset) > 1) {
+        col_offset = 1;
+        if ((sc->mi_col & 1) && sc->bw < 2) col_offset = 0;
+    }
+    while (i < end_mi) {
+        int r = sc->mi_row + row_offset;
+        int c = sc->mi_col + col_offset + i;
+        const struct av1_mi *cand;
+        int n4_w, len, weight = 2;
+        if (r < 0 || c < 0 || r >= AV1_MI_ROWS ||
+            c >= AV1_MI_COLS)
+            break;
+        cand = &d->mi[r][c];
+        n4_w = av1_bw_mi(cand->bsize);
+        len = av1_min(sc->bw, n4_w);
+        if (sc->bw >= 16) len = av1_max(4, len);
+        else if (av1_abs(row_offset) > 1)
+            len = av1_max(len, 2);
+        if (sc->bw >= 2 && sc->bw <= n4_w) {
+            int inc = av1_min(-max_row_offset + row_offset + 1,
+                              av1_bh_mi(cand->bsize));
+            weight = av1_max(weight, inc);
+            sc->processed_rows = inc - row_offset - 1;
+        }
+        av1_mv_add_candidate(sc, cand, len * weight,
+                             match, newmv);
+        i += len;
+    }
+}
+static void av1_mv_scan_col(struct av1_mv_scan *sc,
+                            int col_offset, int max_col_offset,
+                            int *match, int *newmv)
+{
+    struct av1dec *d = sc->d;
+    int end_mi = av1_min(sc->bh, d->mi_rows - sc->mi_row);
+    int row_offset = 0, i = 0;
+    end_mi = av1_min(end_mi, 16);
+    if (av1_abs(col_offset) > 1) {
+        row_offset = 1;
+        if ((sc->mi_row & 1) && sc->bh < 2) row_offset = 0;
+    }
+    while (i < end_mi) {
+        int r = sc->mi_row + row_offset + i;
+        int c = sc->mi_col + col_offset;
+        const struct av1_mi *cand;
+        int n4_h, len, weight = 2;
+        if (r < 0 || c < 0 || r >= AV1_MI_ROWS ||
+            c >= AV1_MI_COLS)
+            break;
+        cand = &d->mi[r][c];
+        n4_h = av1_bh_mi(cand->bsize);
+        len = av1_min(sc->bh, n4_h);
+        if (sc->bh >= 16) len = av1_max(4, len);
+        else if (av1_abs(col_offset) > 1)
+            len = av1_max(len, 2);
+        if (sc->bh >= 2 && sc->bh <= n4_h) {
+            int inc = av1_min(-max_col_offset + col_offset + 1,
+                              av1_bw_mi(cand->bsize));
+            weight = av1_max(weight, inc);
+            sc->processed_cols = inc - col_offset - 1;
+        }
+        av1_mv_add_candidate(sc, cand, len * weight,
+                             match, newmv);
+        i += len;
+    }
+}
+static void av1_mv_scan_blk(struct av1_mv_scan *sc,
+                            int row_offset, int col_offset,
+                            int *match, int *newmv)
+{
+    struct av1dec *d = sc->d;
+    int r = sc->mi_row + row_offset;
+    int c = sc->mi_col + col_offset;
+    if (r < d->tile_mi_row0 || r >= d->tile_mi_row1 ||
+        c < d->tile_mi_col0 || c >= d->tile_mi_col1)
+        return;
+    if (r < 0 || c < 0 || r >= AV1_MI_ROWS ||
+        c >= AV1_MI_COLS)
+        return;
+    av1_mv_add_candidate(sc, &d->mi[r][c], 4, match, newmv);
+}
+static int av1_mv_add_tpl(struct av1_mv_scan *sc,
+                          int blk_row, int blk_col)
+{
+    struct av1dec *d = sc->d;
+    int pr = (sc->mi_row & 1) ? blk_row : blk_row + 1;
+    int pc = (sc->mi_col & 1) ? blk_col : blk_col + 1;
+    int r = sc->mi_row + pr, c = sc->mi_col + pc;
+    struct av1_mvcell cell;
+    struct av1_mv this_mv, comp_mv;
+    int num0;
+    if (r < d->tile_mi_row0 || r >= d->tile_mi_row1 ||
+        c < d->tile_mi_col0 || c >= d->tile_mi_col1)
+        return 0;
+    if ((r >> 1) >= AV1_MV_ROWS || (c >> 1) >= AV1_MV_COLS)
+        return 0;
+    cell = d->tpl[r >> 1][c >> 1];
+    if (cell.ref <= 0) return 0;
+    num0 = av1_rel_dist(d, d->order_hint,
+                        d->ref_label_hint[sc->rf[0] - 1]);
+    this_mv = av1_lower_mv_precision(d, av1_project_mv(
+        av1_mv_make(cell.row, cell.col), num0,
+        d->tpl_off[r >> 1][c >> 1]));
+    if (sc->rf[1] <= 0) {
+        if (blk_row == 0 && blk_col == 0 &&
+            (av1_abs(this_mv.row - sc->gm_mv[0].row) >= 16 ||
+             av1_abs(this_mv.col - sc->gm_mv[0].col) >= 16))
+            sc->stack->mode_ctx |= 1 << 3;
+        av1_mv_stack_add(sc->stack, this_mv,
+                         av1_mv_make(0, 0), 2);
+    } else {
+        int num1 = av1_rel_dist(
+            d, d->order_hint,
+            d->ref_label_hint[sc->rf[1] - 1]);
+        comp_mv = av1_lower_mv_precision(d, av1_project_mv(
+            av1_mv_make(cell.row, cell.col), num1,
+            d->tpl_off[r >> 1][c >> 1]));
+        if (blk_row == 0 && blk_col == 0 &&
+            (av1_abs(this_mv.row - sc->gm_mv[0].row) >= 16 ||
+             av1_abs(this_mv.col - sc->gm_mv[0].col) >= 16 ||
+             av1_abs(comp_mv.row - sc->gm_mv[1].row) >= 16 ||
+             av1_abs(comp_mv.col - sc->gm_mv[1].col) >= 16))
+            sc->stack->mode_ctx |= 1 << 3;
+        av1_mv_stack_add(sc->stack, this_mv, comp_mv, 2);
+    }
+    return 1;
+}
+static int av1_check_sb_border(int mi_row, int mi_col,
+                               int blk_row, int blk_col)
+{
+    int r = (mi_row & 15) + blk_row;
+    int c = (mi_col & 15) + blk_col;
+    return r >= 0 && r < 16 && c >= 0 && c < 16;
+}
+static void av1_mv_sort_segment(struct av1_mv_stack *s,
+                                int lo, int hi)
+{
+    int len = hi;
+    while (len > lo) {
+        int nr_len = lo, i;
+        for (i = lo + 1; i < len; i++) {
+            if (s->cand[i - 1].weight < s->cand[i].weight) {
+                struct av1_mv_cand tmp = s->cand[i - 1];
+                s->cand[i - 1] = s->cand[i];
+                s->cand[i] = tmp;
+                nr_len = i;
+            }
+        }
+        len = nr_len;
+    }
+}
+static void av1_mv_extend_single(struct av1_mv_scan *sc)
+{
+    struct av1dec *d = sc->d;
+    int mi_size = av1_min(
+        av1_min(16, sc->bw), d->mi_cols - sc->mi_col);
+    int mi_size_y = av1_min(
+        av1_min(16, sc->bh), d->mi_rows - sc->mi_row);
+    int i;
+    mi_size = av1_min(mi_size, mi_size_y);
+    if (sc->stack->count >= 2) return;
+    for (i = 0; i < mi_size && sc->stack->count < 2;) {
+        int r = sc->mi_row - 1, c = sc->mi_col + i;
+        const struct av1_mi *cand;
+        int ref;
+        if (r < d->tile_mi_row0) break;
+        cand = &d->mi[r][c];
+        if (av1_is_inter_mi(cand)) {
+            for (ref = 0; ref < 2; ref++) {
+                int rf = cand->ref_frame[ref];
+                if (rf > 0) {
+                    struct av1_mv mv = av1_mv_make(
+                        cand->mv_row[ref],
+                        cand->mv_col[ref]);
+                    if (d->sign_bias[rf] !=
+                        d->sign_bias[sc->rf[0]]) {
+                        mv.row = -mv.row;
+                        mv.col = -mv.col;
+                    }
+                    /* libaom process_single_ref_mv_candidate
+                     * adds both refs of one candidate without
+                     * a count check inside; the <2 cap is only
+                     * on entering the next candidate, so count
+                     * can reach 3 here and DRL syntax depends
+                     * on it. */
+                    av1_mv_stack_add_noweight(sc->stack, mv,
+                                     av1_mv_make(0, 0), 2);
+                }
+            }
+        }
+        i += av1_bw_mi(cand->bsize);
+    }
+    for (i = 0; i < mi_size && sc->stack->count < 2;) {
+        int r = sc->mi_row + i, c = sc->mi_col - 1;
+        const struct av1_mi *cand;
+        int ref;
+        if (c < d->tile_mi_col0) break;
+        cand = &d->mi[r][c];
+        if (av1_is_inter_mi(cand)) {
+            for (ref = 0; ref < 2; ref++) {
+                int rf = cand->ref_frame[ref];
+                if (rf > 0) {
+                    struct av1_mv mv = av1_mv_make(
+                        cand->mv_row[ref],
+                        cand->mv_col[ref]);
+                    if (d->sign_bias[rf] !=
+                        d->sign_bias[sc->rf[0]]) {
+                        mv.row = -mv.row;
+                        mv.col = -mv.col;
+                    }
+                    /* libaom process_single_ref_mv_candidate
+                     * adds both refs of one candidate without
+                     * a count check inside; the <2 cap is only
+                     * on entering the next candidate, so count
+                     * can reach 3 here and DRL syntax depends
+                     * on it. */
+                    av1_mv_stack_add_noweight(sc->stack, mv,
+                                     av1_mv_make(0, 0), 2);
+                }
+            }
+        }
+        i += av1_bh_mi(cand->bsize);
+    }
+}
+static void av1_mv_extend_compound(struct av1_mv_scan *sc)
+{
+    struct av1dec *d = sc->d;
+    struct av1_mv ref_id[2][2], ref_diff[2][2];
+    int n_id[2] = { 0, 0 }, n_diff[2] = { 0, 0 };
+    struct av1_mv comp_list[2][2];
+    int mi_size, i, side;
+    if (sc->stack->count >= 2) return;
+    mi_size = av1_min(av1_min(16, sc->bw),
+                      d->mi_cols - sc->mi_col);
+    mi_size = av1_min(mi_size,
+                      av1_min(av1_min(16, sc->bh),
+                              d->mi_rows - sc->mi_row));
+    {
+        int pass;
+        for (pass = 0; pass < 2; pass++) {
+            int j = 0;
+            while (j < mi_size) {
+                int r = pass ? sc->mi_row + j
+                             : sc->mi_row - 1;
+                int c = pass ? sc->mi_col - 1
+                             : sc->mi_col + j;
+                const struct av1_mi *cand;
+                int ref;
+                if (!pass && r < d->tile_mi_row0) break;
+                if (pass && c < d->tile_mi_col0) break;
+                cand = &d->mi[r][c];
+                if (av1_is_inter_mi(cand)) {
+                    for (ref = 0; ref < 2; ref++) {
+                        int rf = cand->ref_frame[ref];
+                        struct av1_mv mv;
+                        if (rf <= 0) continue;
+                        mv = av1_mv_make(
+                            cand->mv_row[ref],
+                            cand->mv_col[ref]);
+                        for (side = 0; side < 2; side++) {
+                            if (rf == sc->rf[side]) {
+                                if (n_id[side] < 2)
+                                    ref_id[side]
+                                          [n_id[side]++] =
+                                        mv;
+                            } else {
+                                struct av1_mv smv = mv;
+                                if (d->sign_bias[rf] !=
+                                    d->sign_bias
+                                        [sc->rf[side]]) {
+                                    smv.row = -smv.row;
+                                    smv.col = -smv.col;
+                                }
+                                if (n_diff[side] < 2)
+                                    ref_diff[side]
+                                            [n_diff[side]++] =
+                                        smv;
+                            }
+                        }
+                    }
+                }
+                j += pass ? av1_bh_mi(cand->bsize)
+                          : av1_bw_mi(cand->bsize);
+            }
+        }
+    }
+    (void)i;
+    for (side = 0; side < 2; side++) {
+        int n = 0, k;
+        for (k = 0; k < n_id[side] && n < 2; k++)
+            comp_list[n++][side] = ref_id[side][k];
+        for (k = 0; k < n_diff[side] && n < 2; k++)
+            comp_list[n++][side] = ref_diff[side][k];
+        while (n < 2)
+            comp_list[n++][side] = sc->gm_mv[side];
+    }
+    if (sc->stack->count == 1) {
+        int pick = 0;
+        if (av1_mv_eq(comp_list[0][0],
+                      sc->stack->cand[0].mv[0]) &&
+            av1_mv_eq(comp_list[0][1],
+                      sc->stack->cand[0].mv[1]))
+            pick = 1;
+        av1_mv_stack_append_raw(sc->stack, comp_list[pick][0],
+                         comp_list[pick][1], 2);
+    } else {
+        av1_mv_stack_append_raw(sc->stack, comp_list[0][0],
+                         comp_list[0][1], 2);
+        av1_mv_stack_append_raw(sc->stack, comp_list[1][0],
+                         comp_list[1][1], 2);
+    }
+}
+static void av1_find_mv_refs(struct av1dec *d, int mi_row,
+                             int mi_col, int partition,
+                             int bsize, int rf0, int rf1,
+                             struct av1_mv_stack *stack)
+{
+    struct av1_mv_scan sc;
+    int bw = av1_bw_mi(bsize), bh = av1_bh_mi(bsize);
+    int row_adj = (bh < 2) && (mi_row & 1);
+    int col_adj = (bw < 2) && (mi_col & 1);
+    int max_row_offset = 0, max_col_offset = 0;
+    int nearest_match, nearest_count, ref_match;
+    int newmv_ctx, refmv_ctx, i, dummy = 0;
+    av1_memset(stack, 0, sizeof(*stack));
+    av1_memset(&sc, 0, sizeof(sc));
+    sc.d = d;
+    sc.mi_row = mi_row;
+    sc.mi_col = mi_col;
+    sc.bw = bw;
+    sc.bh = bh;
+    sc.rf[0] = rf0;
+    sc.rf[1] = rf1;
+    sc.stack = stack;
+    stack->gm_mv[0] = av1_gm_motion_vector(
+        d, &d->gm[rf0 - 1], mi_row, mi_col, bsize);
+    sc.gm_mv[0] = stack->gm_mv[0];
+    if (rf1 > 0) {
+        stack->gm_mv[1] = av1_gm_motion_vector(
+            d, &d->gm[rf1 - 1], mi_row, mi_col, bsize);
+        sc.gm_mv[1] = stack->gm_mv[1];
+    }
+    if (mi_row > d->tile_mi_row0) {
+        max_row_offset = -6 + row_adj;
+        if (bh < 2) max_row_offset = -4 + row_adj;
+        max_row_offset = av1_clamp(
+            max_row_offset, d->tile_mi_row0 - mi_row,
+            d->tile_mi_row1 - mi_row - 1);
+    }
+    if (mi_col > d->tile_mi_col0) {
+        max_col_offset = -6 + col_adj;
+        if (bw < 2) max_col_offset = -4 + col_adj;
+        max_col_offset = av1_clamp(
+            max_col_offset, d->tile_mi_col0 - mi_col,
+            d->tile_mi_col1 - mi_col - 1);
+    }
+    if (av1_abs(max_row_offset) >= 1)
+        av1_mv_scan_row(&sc, -1, max_row_offset,
+                        &sc.row_match, &sc.newmv_count);
+    if (av1_abs(max_col_offset) >= 1)
+        av1_mv_scan_col(&sc, -1, max_col_offset,
+                        &sc.col_match, &sc.newmv_count);
+    if (av1_ibc_has_top_right(d, mi_row, mi_col, bw, bh,
+                              partition))
+        av1_mv_scan_blk(&sc, -1, bw, &sc.row_match,
+                        &sc.newmv_count);
+    nearest_match = (sc.row_match > 0) + (sc.col_match > 0);
+    nearest_count = stack->count;
+    for (i = 0; i < nearest_count; i++)
+        stack->cand[i].weight += 640;
+    if (d->use_ref_frame_mvs) {
+        int voffset = av1_max(2, bh);
+        int hoffset = av1_max(2, bw);
+        int blk_row_end = av1_min(bh, 16);
+        int blk_col_end = av1_min(bw, 16);
+        int step_h = bh >= 16 ? 4 : 2;
+        int step_w = bw >= 16 ? 4 : 2;
+        int avail = 0, br, bc;
+        for (br = 0; br < blk_row_end; br += step_h) {
+            for (bc = 0; bc < blk_col_end; bc += step_w) {
+                int ret = av1_mv_add_tpl(&sc, br, bc);
+                if (br == 0 && bc == 0) avail = ret;
+            }
+        }
+        if (!avail) stack->mode_ctx |= 1 << 3;
+        if (bh >= 2 && bh < 16 && bw >= 2 && bw < 16) {
+            static const signed char pts[3][2] = {
+                { 0, -2 }, { 0, 0 }, { -2, 0 }
+            };
+            int k;
+            for (k = 0; k < 3; k++) {
+                int pr = voffset + pts[k][0];
+                int pc = (k == 0) ? -2 : hoffset;
+                if (k == 2) pr = voffset - 2;
+                if (av1_check_sb_border(mi_row, mi_col,
+                                        pr, pc))
+                    av1_mv_add_tpl(&sc, pr, pc);
+            }
+        }
+    }
+    av1_mv_scan_blk(&sc, -1, -1, &sc.row_match, &dummy);
+    for (i = 2; i <= 3; i++) {
+        int row_offset = -(i << 1) + 1 + row_adj;
+        int col_offset = -(i << 1) + 1 + col_adj;
+        if (av1_abs(row_offset) <= av1_abs(max_row_offset) &&
+            av1_abs(row_offset) > sc.processed_rows)
+            av1_mv_scan_row(&sc, row_offset, max_row_offset,
+                            &sc.row_match, &dummy);
+        if (av1_abs(col_offset) <= av1_abs(max_col_offset) &&
+            av1_abs(col_offset) > sc.processed_cols)
+            av1_mv_scan_col(&sc, col_offset, max_col_offset,
+                            &sc.col_match, &dummy);
+    }
+    ref_match = (sc.row_match > 0) + (sc.col_match > 0);
+    if (nearest_match == 0) {
+        newmv_ctx = ref_match >= 1 ? 1 : 0;
+        refmv_ctx = ref_match == 1 ? 1 :
+                    ref_match >= 2 ? 2 : 0;
+    } else if (nearest_match == 1) {
+        newmv_ctx = sc.newmv_count > 0 ? 2 : 3;
+        refmv_ctx = ref_match == 1 ? 3 :
+                    ref_match >= 2 ? 4 : 0;
+    } else {
+        newmv_ctx = sc.newmv_count >= 1 ? 4 : 5;
+        refmv_ctx = 5;
+    }
+    stack->mode_ctx |= newmv_ctx | (refmv_ctx << 4);
+    av1_mv_sort_segment(stack, 0, nearest_count);
+    av1_mv_sort_segment(stack, nearest_count, stack->count);
+    if (rf1 <= 0) av1_mv_extend_single(&sc);
+    else av1_mv_extend_compound(&sc);
+    /* clamp_mv_ref */
+    {
+        int bw_px = av1tab_block_size_wide[bsize];
+        int bh_px = av1tab_block_size_high[bsize];
+        int left = -32 * mi_col - 8 * bw_px - 128;
+        int right = 32 * (d->mi_cols - bw - mi_col) +
+                    8 * bw_px + 128;
+        int top = -32 * mi_row - 8 * bh_px - 128;
+        int bottom = 32 * (d->mi_rows - bh - mi_row) +
+                     8 * bh_px + 128;
+        for (i = 0; i < stack->count; i++) {
+            int ref;
+            for (ref = 0; ref < 2; ref++) {
+                stack->cand[i].mv[ref].col = av1_clamp(
+                    stack->cand[i].mv[ref].col, left, right);
+                stack->cand[i].mv[ref].row = av1_clamp(
+                    stack->cand[i].mv[ref].row, top, bottom);
+            }
+        }
+    }
+    for (i = 0; i < 2; i++) {
+        if (stack->count > i) {
+            stack->nearest[i] = av1_lower_mv_precision(
+                d, stack->cand[0].mv[i]);
+            if (stack->count > 1)
+                stack->near_mv[i] = av1_lower_mv_precision(
+                    d, stack->cand[1].mv[i]);
+            else
+                stack->near_mv[i] = av1_lower_mv_precision(
+                    d, stack->gm_mv[i]);
+        } else {
+            stack->nearest[i] = av1_lower_mv_precision(
+                d, stack->gm_mv[i]);
+            stack->near_mv[i] = stack->nearest[i];
+        }
+    }
+    if (rf1 <= 0 && stack->count == 1)
+        stack->near_mv[0] = av1_lower_mv_precision(
+            d, stack->gm_mv[0]);
+    if (rf1 <= 0 && stack->count == 0) {
+        stack->nearest[0] = av1_lower_mv_precision(
+            d, stack->gm_mv[0]);
+        stack->near_mv[0] = stack->nearest[0];
+    }
+}
+static int av1_drl_ctx(const struct av1_mv_stack *s, int idx)
+{
+    int w0 = idx < s->count ? s->cand[idx].weight : 0;
+    int w1 = idx + 1 < s->count ? s->cand[idx + 1].weight : 0;
+    if (w0 >= 640 && w1 >= 640) return 0;
+    if (w0 >= 640 && w1 < 640) return 1;
+    if (w0 < 640 && w1 < 640) return 2;
+    return 0;
+}
+static int av1_read_drl_idx(struct av1dec *d,
+                            const struct av1_mv_stack *s,
+                            int mode)
+{
+    int idx, ref_mv_idx = 0;
+    if (mode == 16 || mode == 24) {
+        for (idx = 0; idx <= 1; idx++) {
+            int bit;
+            if (s->count <= idx + 1) break;
+            bit = av1_ec_cdf(&d->ec,
+                             d->tile_cdf.drl[
+                                 av1_drl_ctx(s, idx)], 2);
+            ref_mv_idx = idx + bit;
+            if (!bit) break;
+        }
+    } else if (av1_have_nearmv_mode(mode)) {
+        for (idx = 1; idx <= 2; idx++) {
+            int bit;
+            if (s->count <= idx + 1) break;
+            bit = av1_ec_cdf(&d->ec,
+                             d->tile_cdf.drl[
+                                 av1_drl_ctx(s, idx)], 2);
+            ref_mv_idx = idx + bit - 1;
+            if (!bit) break;
+        }
+    }
+    return ref_mv_idx;
+}
+
+/* ---------- local warped-motion samples / LS ---------- */
+
+static void av1_record_sample(const struct av1_mi *cand,
+                              int *pts, int *pts_inref,
+                              int row_offset, int sign_r,
+                              int col_offset, int sign_c)
+{
+    int bw = av1tab_block_size_wide[cand->bsize];
+    int bh = av1tab_block_size_high[cand->bsize];
+    int x = col_offset * 4 + sign_c * bw / 2 - 1;
+    int y = row_offset * 4 + sign_r * bh / 2 - 1;
+    pts[0] = x * 8;
+    pts[1] = y * 8;
+    pts_inref[0] = pts[0] + cand->mv_col[0];
+    pts_inref[1] = pts[1] + cand->mv_row[0];
+}
+static int av1_find_samples(struct av1dec *d, int mi_row,
+                            int mi_col, int partition,
+                            int bsize, int *pts,
+                            int *pts_inref)
+{
+    const struct av1_mi *cur = &d->mi[mi_row][mi_col];
+    int ref_frame = cur->ref_frame[0];
+    int bw = av1_bw_mi(bsize), bh = av1_bh_mi(bsize);
+    int np = 0, do_tl = 1, do_tr = 1;
+    if (mi_row > d->tile_mi_row0) {
+        const struct av1_mi *cand =
+            &d->mi[mi_row - 1][mi_col];
+        int sbw = av1_bw_mi(cand->bsize);
+        if (bw <= sbw) {
+            int col_offset = -mi_col % sbw;
+            if (col_offset < 0) do_tl = 0;
+            if (col_offset + sbw > bw) do_tr = 0;
+            if (cand->ref_frame[0] == ref_frame &&
+                cand->ref_frame[1] == -1) {
+                av1_record_sample(cand, pts + 2 * np,
+                                  pts_inref + 2 * np,
+                                  0, -1, col_offset, 1);
+                if (++np >= 8) return 8;
+            }
+        } else {
+            int i;
+            for (i = 0; i < av1_min(bw, d->mi_cols - mi_col);
+                 i += sbw) {
+                cand = &d->mi[mi_row - 1][mi_col + i];
+                sbw = av1_bw_mi(cand->bsize);
+                if (cand->ref_frame[0] == ref_frame &&
+                    cand->ref_frame[1] == -1) {
+                    av1_record_sample(cand, pts + 2 * np,
+                                      pts_inref + 2 * np,
+                                      0, -1, i, 1);
+                    if (++np >= 8) return 8;
+                }
+            }
+        }
+    }
+    if (mi_col > d->tile_mi_col0) {
+        const struct av1_mi *cand =
+            &d->mi[mi_row][mi_col - 1];
+        int sbh = av1_bh_mi(cand->bsize);
+        if (bh <= sbh) {
+            int row_offset = -mi_row % sbh;
+            if (row_offset < 0) do_tl = 0;
+            if (cand->ref_frame[0] == ref_frame &&
+                cand->ref_frame[1] == -1) {
+                av1_record_sample(cand, pts + 2 * np,
+                                  pts_inref + 2 * np,
+                                  row_offset, 1, 0, -1);
+                if (++np >= 8) return 8;
+            }
+        } else {
+            int i;
+            for (i = 0; i < av1_min(bh, d->mi_rows - mi_row);
+                 i += sbh) {
+                cand = &d->mi[mi_row + i][mi_col - 1];
+                sbh = av1_bh_mi(cand->bsize);
+                if (cand->ref_frame[0] == ref_frame &&
+                    cand->ref_frame[1] == -1) {
+                    av1_record_sample(cand, pts + 2 * np,
+                                      pts_inref + 2 * np,
+                                      i, 1, 0, -1);
+                    if (++np >= 8) return 8;
+                }
+            }
+        }
+    }
+    if (do_tl && mi_col > d->tile_mi_col0 &&
+        mi_row > d->tile_mi_row0) {
+        const struct av1_mi *cand =
+            &d->mi[mi_row - 1][mi_col - 1];
+        if (cand->ref_frame[0] == ref_frame &&
+            cand->ref_frame[1] == -1) {
+            av1_record_sample(cand, pts + 2 * np,
+                              pts_inref + 2 * np,
+                              0, -1, 0, -1);
+            if (++np >= 8) return 8;
+        }
+    }
+    if (do_tr && av1_ibc_has_top_right(d, mi_row, mi_col,
+                                       bw, bh, partition)) {
+        int r = mi_row - 1, c = mi_col + bw;
+        if (r >= d->tile_mi_row0 && r < d->tile_mi_row1 &&
+            c >= d->tile_mi_col0 && c < d->tile_mi_col1) {
+            const struct av1_mi *cand = &d->mi[r][c];
+            if (cand->ref_frame[0] == ref_frame &&
+                cand->ref_frame[1] == -1) {
+                av1_record_sample(cand, pts + 2 * np,
+                                  pts_inref + 2 * np,
+                                  0, -1, bw, 1);
+                if (++np >= 8) return 8;
+            }
+        }
+    }
+    return np;
+}
+static int av1_select_samples(struct av1_mv mv, int *pts,
+                              int *pts_inref, int len,
+                              int bsize)
+{
+    int thresh = av1_clamp(
+        av1_max(av1tab_block_size_wide[bsize],
+                av1tab_block_size_high[bsize]), 16, 112);
+    int ret = 0, i;
+    for (i = 0; i < len; i++) {
+        int diff = av1_abs(pts_inref[2 * i] - pts[2 * i] -
+                           mv.col) +
+                   av1_abs(pts_inref[2 * i + 1] -
+                           pts[2 * i + 1] - mv.row);
+        if (diff > thresh) continue;
+        if (ret != i) {
+            pts[2 * ret] = pts[2 * i];
+            pts[2 * ret + 1] = pts[2 * i + 1];
+            pts_inref[2 * ret] = pts_inref[2 * i];
+            pts_inref[2 * ret + 1] = pts_inref[2 * i + 1];
+        }
+        ret++;
+    }
+    return av1_max(ret, 1);
+}
+static int av1_resolve_divisor_64(unsigned long long dd,
+                                  int *shift)
+{
+    unsigned long long e;
+    long long f;
+    int s = 0;
+    while ((dd >> (s + 1)) != 0) s++;
+    *shift = s;
+    e = dd - (1ULL << s);
+    if (s > 8) {
+        f = (long long)((e + (1ULL << (s - 9))) >> (s - 8));
+    } else {
+        f = (long long)(e << (8 - s));
+    }
+    *shift += 14;
+    if (f < 0) f = 0;
+    if (f > 256) f = 256;
+    return av1tab_div_lut[f];
+}
+#define AV1_LS_SQUARE(a) \
+    (((a) * (a) * 4 + (a) * 4 * 8 + 8 * 8 * 2) >> 4)
+#define AV1_LS_PRODUCT1(a, b) \
+    (((a) * (b) * 4 + ((a) + (b)) * 2 * 8 + 8 * 8) >> 4)
+#define AV1_LS_PRODUCT2(a, b) \
+    (((a) * (b) * 4 + ((a) + (b)) * 2 * 8 + \
+      8 * 8 * 2) >> 4)
+static int av1_find_projection(int np, const int *pts,
+                               const int *pts_inref,
+                               int bsize, struct av1_mv mv,
+                               int mi_row, int mi_col,
+                               struct av1_gm *wm)
+{
+    int bw = av1tab_block_size_wide[bsize];
+    int bh = av1tab_block_size_high[bsize];
+    int rsux = bw / 2 - 1, rsuy = bh / 2 - 1;
+    int sux = rsux * 8, suy = rsuy * 8;
+    int dux = sux + mv.col, duy = suy + mv.row;
+    int a00 = 0, a01 = 0, a11 = 0;
+    int bx0 = 0, bx1 = 0, by0 = 0, by1 = 0;
+    long long det, px0, px1, py0, py1;
+    int shift, idet, i, isux, isuy, vx, vy;
+    av1_gm_identity(wm);
+    wm->type = 3;
+    for (i = 0; i < np; i++) {
+        int dx = pts_inref[2 * i] - dux;
+        int dy = pts_inref[2 * i + 1] - duy;
+        int sx = pts[2 * i] - sux;
+        int sy = pts[2 * i + 1] - suy;
+        if (av1_abs(sx - dx) < 256 &&
+            av1_abs(sy - dy) < 256) {
+            a00 += AV1_LS_SQUARE(sx);
+            a01 += AV1_LS_PRODUCT1(sx, sy);
+            a11 += AV1_LS_SQUARE(sy);
+            bx0 += AV1_LS_PRODUCT2(sx, dx);
+            bx1 += AV1_LS_PRODUCT1(sy, dx);
+            by0 += AV1_LS_PRODUCT1(sx, dy);
+            by1 += AV1_LS_PRODUCT2(sy, dy);
+        }
+    }
+    det = (long long)a00 * a11 - (long long)a01 * a01;
+    if (det == 0) return 1;
+    idet = av1_resolve_divisor_64(
+        det < 0 ? (unsigned long long)(-det)
+                : (unsigned long long)det, &shift);
+    if (det < 0) idet = -idet;
+    shift -= 16;
+    if (shift < 0) {
+        idet <<= -shift;
+        shift = 0;
+    }
+    px0 = (long long)a11 * bx0 - (long long)a01 * bx1;
+    px1 = -(long long)a01 * bx0 + (long long)a00 * bx1;
+    py0 = (long long)a11 * by0 - (long long)a01 * by1;
+    py1 = -(long long)a01 * by0 + (long long)a00 * by1;
+    wm->mat[2] = av1_clamp(av1_rnd2s64(px0 * idet, shift),
+                           65536 - 8191, 65536 + 8191);
+    wm->mat[3] = av1_clamp(av1_rnd2s64(px1 * idet, shift),
+                           -8191, 8191);
+    wm->mat[4] = av1_clamp(av1_rnd2s64(py0 * idet, shift),
+                           -8191, 8191);
+    wm->mat[5] = av1_clamp(av1_rnd2s64(py1 * idet, shift),
+                           65536 - 8191, 65536 + 8191);
+    isux = mi_col * 4 + rsux;
+    isuy = mi_row * 4 + rsuy;
+    vx = mv.col * 8192 -
+         (isux * (wm->mat[2] - 65536) + isuy * wm->mat[3]);
+    vy = mv.row * 8192 -
+         (isux * wm->mat[4] +
+          isuy * (wm->mat[5] - 65536));
+    wm->mat[0] = av1_clamp(vx, -(128 << 16),
+                           (128 << 16) - 1);
+    wm->mat[1] = av1_clamp(vy, -(128 << 16),
+                           (128 << 16) - 1);
+    av1_gm_shear(wm);
+    return wm->invalid ? 1 : 0;
+}
+
+/* ---------- inter mode_info syntax ---------- */
+
+static const struct av1_mi *av1_above_mi(struct av1dec *d,
+                                         int mi_row,
+                                         int mi_col)
+{
+    return av1_up_avail(d, mi_row)
+               ? &d->mi[mi_row - 1][mi_col] : 0;
+}
+static const struct av1_mi *av1_left_mi(struct av1dec *d,
+                                        int mi_row,
+                                        int mi_col)
+{
+    return av1_left_avail(d, mi_col)
+               ? &d->mi[mi_row][mi_col - 1] : 0;
+}
+static int av1_seg_spatial_pred(struct av1dec *d, int mi_row,
+                                int mi_col, int *cdf_idx)
+{
+    int up = av1_up_avail(d, mi_row);
+    int lf = av1_left_avail(d, mi_col);
+    int prev_ul = -1, prev_u = -1, prev_l = -1;
+    if (up && lf) prev_ul = d->seg_map[mi_row - 1][mi_col - 1];
+    if (up) prev_u = d->seg_map[mi_row - 1][mi_col];
+    if (lf) prev_l = d->seg_map[mi_row][mi_col - 1];
+    if (prev_ul < 0) *cdf_idx = 0;
+    else if (prev_ul == prev_u && prev_ul == prev_l)
+        *cdf_idx = 2;
+    else if (prev_ul == prev_u || prev_ul == prev_l ||
+             prev_u == prev_l)
+        *cdf_idx = 1;
+    else
+        *cdf_idx = 0;
+    if (prev_u < 0) return prev_l < 0 ? 0 : prev_l;
+    if (prev_l < 0) return prev_u;
+    return prev_ul == prev_u ? prev_u : prev_l;
+}
+static void av1_seg_write_map(struct av1dec *d, int mi_row,
+                              int mi_col, int bsize, int seg)
+{
+    int bw = av1_bw_mi(bsize), bh = av1_bh_mi(bsize);
+    int xm = av1_min(d->mi_cols - mi_col, bw);
+    int ym = av1_min(d->mi_rows - mi_row, bh);
+    int i, j;
+    for (j = 0; j < ym; j++)
+        for (i = 0; i < xm; i++)
+            d->seg_map[mi_row + j][mi_col + i] = (av1_u8)seg;
+}
+static int av1_read_inter_segment_id(struct av1dec *d,
+                                     int mi_row, int mi_col,
+                                     int bsize, int preskip,
+                                     int skip, int *seg_pred)
+{
+    int seg, cdf_idx, pred;
+    *seg_pred = 0;
+    if (!d->seg_enabled) return 0;
+    if (!d->seg_update_map) {
+        seg = d->seg_map[mi_row][mi_col];
+        av1_seg_write_map(d, mi_row, mi_col, bsize, seg);
+        return seg;
+    }
+    if (preskip && !d->seg_preskip) return 0;
+    pred = av1_seg_spatial_pred(d, mi_row, mi_col, &cdf_idx);
+    if (!preskip && skip) {
+        seg = pred;
+        *seg_pred = 0;
+    } else if (d->seg_temporal && !preskip) {
+        int ctx = 0;
+        const struct av1_mi *above =
+            av1_above_mi(d, mi_row, mi_col);
+        const struct av1_mi *left =
+            av1_left_mi(d, mi_row, mi_col);
+        if (above) ctx += above->seg_pred;
+        if (left) ctx += left->seg_pred;
+        if (av1_ec_cdf(&d->ec, d->tile_cdf.pred_seg[ctx], 2)) {
+            int bw = av1_bw_mi(bsize), bh = av1_bh_mi(bsize);
+            int xm = av1_min(d->mi_cols - mi_col, bw);
+            int ym = av1_min(d->mi_rows - mi_row, bh);
+            int i, j, best = 7;
+            *seg_pred = 1;
+            if (d->seg_pred_valid && d->seg_pred_map) {
+                for (j = 0; j < ym; j++)
+                    for (i = 0; i < xm; i++) {
+                        int v = d->seg_pred_map[
+                            (mi_row + j) * AV1_MI_COLS +
+                            mi_col + i];
+                        if (v < best) best = v;
+                    }
+                seg = best;
+            } else {
+                seg = pred;
+            }
+        } else {
+            int coded = av1_ec_cdf(
+                &d->ec, d->tile_cdf.spatial_seg[cdf_idx], 8);
+            seg = av1_neg_deinterleave(
+                coded, pred, d->seg_last_active + 1);
+        }
+    } else {
+        int coded = av1_ec_cdf(
+            &d->ec, d->tile_cdf.spatial_seg[cdf_idx], 8);
+        seg = av1_neg_deinterleave(
+            coded, pred, d->seg_last_active + 1);
+    }
+    if (seg < 0 || seg > d->seg_last_active) return -1;
+    av1_seg_write_map(d, mi_row, mi_col, bsize, seg);
+    return seg;
+}
+static int av1_read_mv_component(struct av1dec *d, int comp,
+                                 int precision)
+{
+    int sign, cls, dval, mag_base, fr, hp, mag;
+    sign = av1_ec_cdf(&d->ec,
+                      comp ? d->tile_cdf.nmvc_sign[1]
+                           : d->tile_cdf.nmvc_sign[0], 2);
+    cls = av1_ec_cdf(&d->ec,
+                     comp ? d->tile_cdf.nmvc_classes[1]
+                          : d->tile_cdf.nmvc_classes[0], 11);
+    if (cls == 0) {
+        dval = av1_ec_cdf(
+            &d->ec,
+            comp ? d->tile_cdf.nmvc_class0[1]
+                 : d->tile_cdf.nmvc_class0[0], 2);
+        mag_base = 0;
+    } else {
+        int i;
+        dval = 0;
+        for (i = 0; i < cls; i++) {
+            int bit = av1_ec_cdf(
+                &d->ec,
+                comp ? d->tile_cdf.nmvc_bits[1][i]
+                     : d->tile_cdf.nmvc_bits[0][i], 2);
+            dval |= bit << i;
+        }
+        mag_base = 2 << (cls + 2);
+    }
+    if (precision < 0) {
+        fr = 3;
+        hp = 1;
+    } else {
+        if (cls == 0)
+            fr = av1_ec_cdf(
+                &d->ec,
+                comp ? d->tile_cdf.nmvc_class0_fp[1][dval]
+                     : d->tile_cdf.nmvc_class0_fp[0][dval], 4);
+        else
+            fr = av1_ec_cdf(
+                &d->ec,
+                comp ? d->tile_cdf.nmvc_fp[1]
+                     : d->tile_cdf.nmvc_fp[0], 4);
+        if (precision == 1) {
+            if (cls == 0)
+                hp = av1_ec_cdf(
+                    &d->ec,
+                    comp ? d->tile_cdf.nmvc_class0_hp[1]
+                         : d->tile_cdf.nmvc_class0_hp[0], 2);
+            else
+                hp = av1_ec_cdf(
+                    &d->ec,
+                    comp ? d->tile_cdf.nmvc_hp[1]
+                         : d->tile_cdf.nmvc_hp[0], 2);
+        } else {
+            hp = 1;
+        }
+    }
+    mag = mag_base + ((dval << 3) | (fr << 1) | hp) + 1;
+    return sign ? -mag : mag;
+}
+static struct av1_mv av1_read_mv_diff(struct av1dec *d,
+                                      struct av1_mv pred)
+{
+    int joint = av1_ec_cdf(&d->ec,
+                           d->tile_cdf.nmvc_joints, 4);
+    int precision = d->force_integer_mv ? -1 :
+                    d->allow_hp_mv ? 1 : 0;
+    struct av1_mv mv = pred;
+    if (joint == 2 || joint == 3)
+        mv.row += av1_read_mv_component(d, 0, precision);
+    if (joint == 1 || joint == 3)
+        mv.col += av1_read_mv_component(d, 1, precision);
+    return mv;
+}
+static int av1_vote_ctx(int a, int b)
+{
+    return a == b ? 1 : a < b ? 0 : 2;
+}
+static int av1_comp_inter_ctx(struct av1dec *d, int mi_row,
+                              int mi_col)
+{
+    const struct av1_mi *above =
+        av1_above_mi(d, mi_row, mi_col);
+    const struct av1_mi *left =
+        av1_left_mi(d, mi_row, mi_col);
+    int a_bwd, l_bwd, a_second, l_second;
+    if (above && left) {
+        a_bwd = above->ref_frame[0] >= 5;
+        l_bwd = left->ref_frame[0] >= 5;
+        a_second = av1_has_second_ref(above);
+        l_second = av1_has_second_ref(left);
+        if (!a_second && !l_second) return a_bwd ^ l_bwd;
+        if (!a_second)
+            return 2 + (a_bwd || !av1_is_inter_mi(above));
+        if (!l_second)
+            return 2 + (l_bwd || !av1_is_inter_mi(left));
+        return 4;
+    }
+    if (above || left) {
+        const struct av1_mi *e = above ? above : left;
+        if (!av1_has_second_ref(e))
+            return e->ref_frame[0] >= 5;
+        return 3;
+    }
+    return 1;
+}
+static int av1_uni_comp_refs(const struct av1_mi *m)
+{
+    if (!av1_has_second_ref(m)) return 0;
+    return (m->ref_frame[0] < 5) == (m->ref_frame[1] < 5);
+}
+static int av1_comp_ref_type_ctx(struct av1dec *d, int mi_row,
+                                 int mi_col)
+{
+    const struct av1_mi *above =
+        av1_above_mi(d, mi_row, mi_col);
+    const struct av1_mi *left =
+        av1_left_mi(d, mi_row, mi_col);
+    if (above && left) {
+        int a_intra = !av1_is_inter_mi(above);
+        int l_intra = !av1_is_inter_mi(left);
+        if (a_intra && l_intra) return 2;
+        if (a_intra || l_intra) {
+            const struct av1_mi *e = a_intra ? left : above;
+            if (!av1_has_second_ref(e)) return 2;
+            return 1 + 2 * av1_uni_comp_refs(e);
+        }
+        {
+            int a_sg = !av1_has_second_ref(above);
+            int l_sg = !av1_has_second_ref(left);
+            int a_bwd = above->ref_frame[0] >= 5;
+            int l_bwd = left->ref_frame[0] >= 5;
+            if (a_sg && l_sg)
+                return 1 + 2 * !(a_bwd ^ l_bwd);
+            if (a_sg || l_sg) {
+                int uni = a_sg ? av1_uni_comp_refs(left)
+                               : av1_uni_comp_refs(above);
+                if (!uni) return 1;
+                return 3 + !(a_bwd ^ l_bwd);
+            }
+            if (!av1_uni_comp_refs(above) &&
+                !av1_uni_comp_refs(left))
+                return 0;
+            if (!av1_uni_comp_refs(above) ||
+                !av1_uni_comp_refs(left))
+                return 2;
+            return 3 + !((above->ref_frame[0] == 5) ^
+                         (left->ref_frame[0] == 5));
+        }
+    }
+    if (above || left) {
+        const struct av1_mi *e = above ? above : left;
+        if (!av1_is_inter_mi(e) || !av1_has_second_ref(e))
+            return 2;
+        return 4 * av1_uni_comp_refs(e);
+    }
+    return 2;
+}
+static void av1_neighbor_ref_counts(struct av1dec *d,
+                                    int mi_row, int mi_col,
+                                    int rc[8])
+{
+    const struct av1_mi *above =
+        av1_above_mi(d, mi_row, mi_col);
+    const struct av1_mi *left =
+        av1_left_mi(d, mi_row, mi_col);
+    int i;
+    for (i = 0; i < 8; i++) rc[i] = 0;
+    if (above && av1_is_inter_mi(above)) {
+        if (above->ref_frame[0] > 0)
+            rc[above->ref_frame[0]]++;
+        if (above->ref_frame[1] > 0)
+            rc[above->ref_frame[1]]++;
+    }
+    if (left && av1_is_inter_mi(left)) {
+        if (left->ref_frame[0] > 0)
+            rc[left->ref_frame[0]]++;
+        if (left->ref_frame[1] > 0)
+            rc[left->ref_frame[1]]++;
+    }
+}
+static void av1_read_ref_frames(struct av1dec *d, int mi_row,
+                                int mi_col, int bsize,
+                                int seg, int skip_mode,
+                                int *rf0, int *rf1)
+{
+    int rc[8];
+    *rf0 = 1;
+    *rf1 = -1;
+    if (skip_mode) {
+        *rf0 = 1 + d->skip_ref_idx[0];
+        *rf1 = 1 + d->skip_ref_idx[1];
+        return;
+    }
+    if (d->seg_enabled && d->seg_feature_on[seg][5]) {
+        *rf0 = d->seg_feature[seg][5];
+        return;
+    }
+    if (d->seg_enabled &&
+        (d->seg_feature_on[seg][6] ||
+         d->seg_feature_on[seg][7])) {
+        *rf0 = 1;
+        return;
+    }
+    av1_neighbor_ref_counts(d, mi_row, mi_col, rc);
+    if (av1_comp_ref_allowed(bsize) && d->reference_select &&
+        av1_ec_cdf(&d->ec,
+                   d->tile_cdf.comp_inter[
+                       av1_comp_inter_ctx(d, mi_row, mi_col)],
+                   2)) {
+        int type = av1_ec_cdf(
+            &d->ec,
+            d->tile_cdf.comp_ref_type[
+                av1_comp_ref_type_ctx(d, mi_row, mi_col)], 2);
+        if (type == 0) {
+            int ctx = av1_vote_ctx(
+                rc[1] + rc[2] + rc[3] + rc[4],
+                rc[5] + rc[6] + rc[7]);
+            if (av1_ec_cdf(&d->ec,
+                           d->tile_cdf.uni_comp_ref[ctx][0],
+                           2)) {
+                *rf0 = 5;
+                *rf1 = 7;
+            } else {
+                ctx = av1_vote_ctx(rc[2], rc[3] + rc[4]);
+                if (!av1_ec_cdf(
+                        &d->ec,
+                        d->tile_cdf.uni_comp_ref[ctx][1], 2)) {
+                    *rf0 = 1;
+                    *rf1 = 2;
+                } else {
+                    ctx = av1_vote_ctx(rc[3], rc[4]);
+                    *rf0 = 1;
+                    *rf1 = av1_ec_cdf(
+                        &d->ec,
+                        d->tile_cdf.uni_comp_ref[ctx][2], 2)
+                        ? 4 : 3;
+                }
+            }
+        } else {
+            int ctx = av1_vote_ctx(rc[1] + rc[2],
+                                   rc[3] + rc[4]);
+            if (!av1_ec_cdf(&d->ec,
+                            d->tile_cdf.comp_ref[ctx][0], 2)) {
+                ctx = av1_vote_ctx(rc[1], rc[2]);
+                *rf0 = av1_ec_cdf(
+                    &d->ec, d->tile_cdf.comp_ref[ctx][1], 2)
+                    ? 2 : 1;
+            } else {
+                ctx = av1_vote_ctx(rc[3], rc[4]);
+                *rf0 = av1_ec_cdf(
+                    &d->ec, d->tile_cdf.comp_ref[ctx][2], 2)
+                    ? 4 : 3;
+            }
+            ctx = av1_vote_ctx(rc[5] + rc[6], rc[7]);
+            if (!av1_ec_cdf(
+                    &d->ec,
+                    d->tile_cdf.comp_bwdref[ctx][0], 2)) {
+                ctx = av1_vote_ctx(rc[5], rc[6]);
+                *rf1 = av1_ec_cdf(
+                    &d->ec,
+                    d->tile_cdf.comp_bwdref[ctx][1], 2)
+                    ? 6 : 5;
+            } else {
+                *rf1 = 7;
+            }
+        }
+        return;
+    }
+    {
+        int ctx = av1_vote_ctx(rc[1] + rc[2] + rc[3] + rc[4],
+                               rc[5] + rc[6] + rc[7]);
+        if (av1_ec_cdf(&d->ec,
+                       d->tile_cdf.single_ref[ctx][0], 2)) {
+            ctx = av1_vote_ctx(rc[5] + rc[6], rc[7]);
+            if (av1_ec_cdf(&d->ec,
+                           d->tile_cdf.single_ref[ctx][1], 2)) {
+                *rf0 = 7;
+            } else {
+                ctx = av1_vote_ctx(rc[5], rc[6]);
+                *rf0 = av1_ec_cdf(
+                    &d->ec,
+                    d->tile_cdf.single_ref[ctx][5], 2) ? 6 : 5;
+            }
+        } else {
+            ctx = av1_vote_ctx(rc[1] + rc[2], rc[3] + rc[4]);
+            if (av1_ec_cdf(&d->ec,
+                           d->tile_cdf.single_ref[ctx][2], 2)) {
+                ctx = av1_vote_ctx(rc[3], rc[4]);
+                *rf0 = av1_ec_cdf(
+                    &d->ec,
+                    d->tile_cdf.single_ref[ctx][4], 2) ? 4 : 3;
+            } else {
+                ctx = av1_vote_ctx(rc[1], rc[2]);
+                *rf0 = av1_ec_cdf(
+                    &d->ec,
+                    d->tile_cdf.single_ref[ctx][3], 2) ? 2 : 1;
+            }
+        }
+    }
+}
+static int av1_overlappable_neighbors(struct av1dec *d,
+                                      int mi_row, int mi_col,
+                                      int bsize)
+{
+    int bw = av1_bw_mi(bsize), bh = av1_bh_mi(bsize);
+    int i, step;
+    if (av1_min(av1tab_block_size_wide[bsize],
+                av1tab_block_size_high[bsize]) < 8)
+        return 0;
+    if (mi_row > d->tile_mi_row0) {
+        int end = av1_min(mi_col + bw, d->mi_cols);
+        for (i = mi_col; i < end; i += step) {
+            const struct av1_mi *cand =
+                &d->mi[mi_row - 1][i];
+            step = av1_min(av1_bw_mi(cand->bsize), 16);
+            if (step == 1) {
+                i &= ~1;
+                cand = &d->mi[mi_row - 1][i + 1];
+                step = 2;
+            }
+            if (av1_is_inter_mi(cand)) return 1;
+        }
+    }
+    if (mi_col > d->tile_mi_col0) {
+        int end = av1_min(mi_row + bh, d->mi_rows);
+        for (i = mi_row; i < end; i += step) {
+            const struct av1_mi *cand =
+                &d->mi[i][mi_col - 1];
+            step = av1_min(av1_bh_mi(cand->bsize), 16);
+            if (step == 1) {
+                i &= ~1;
+                cand = &d->mi[i + 1][mi_col - 1];
+                step = 2;
+            }
+            if (av1_is_inter_mi(cand)) return 1;
+        }
+    }
+    return 0;
+}
+static int av1_interp_ctx(struct av1dec *d, int mi_row,
+                          int mi_col, int rf0, int rf1,
+                          int dir)
+{
+    const struct av1_mi *above =
+        av1_above_mi(d, mi_row, mi_col);
+    const struct av1_mi *left =
+        av1_left_mi(d, mi_row, mi_col);
+    int ctx = (rf1 > 0 ? 4 : 0) + dir * 8;
+    int lt = 3, at = 3;
+    if (left && (left->ref_frame[0] == rf0 ||
+                 left->ref_frame[1] == rf0))
+        lt = left->interp_filt[dir];
+    if (above && (above->ref_frame[0] == rf0 ||
+                  above->ref_frame[1] == rf0))
+        at = above->interp_filt[dir];
+    if (lt == at) ctx += lt;
+    else if (lt == 3) ctx += at;
+    else if (at == 3) ctx += lt;
+    else ctx += 3;
+    return ctx;
+}
+static int av1_inter_read_intra_block(struct av1dec *d,
+                                      int mi_row, int mi_col,
+                                      int bsize, int seg)
+{
+    struct av1_mi *m = &d->mi[mi_row][mi_col];
+    int chroma_ref = av1_is_chroma_ref(mi_row, mi_col, bsize);
+    int i;
+    int mode = av1_ec_cdf(
+        &d->ec,
+        d->tile_cdf.if_y[av1tab_size_group_lookup[bsize]], 13);
+    int use_angle = bsize >= AV1_B8X8;
+    m->mode = (av1_u8)mode;
+    m->ref_frame[0] = 0;
+    m->ref_frame[1] = -1;
+    if (use_angle && mode >= AV1_V && mode <= AV1_D67)
+        m->angle_y = (signed char)(av1_ec_cdf(
+            &d->ec, d->tile_cdf.angle_delta[mode - AV1_V],
+            7) - 3);
+    m->uv_mode = AV1_DC;
+    if (chroma_ref) {
+        int cfl_allowed;
+        if (d->lossless_seg[seg]) {
+            cfl_allowed =
+                av1_plane_bsize(bsize, 1) == AV1_B4X4;
+        } else {
+            cfl_allowed =
+                av1tab_block_size_wide[bsize] <= 32 &&
+                av1tab_block_size_high[bsize] <= 32;
+        }
+        int uv = av1_ec_cdf(
+            &d->ec, d->tile_cdf.uv_mode[cfl_allowed][mode],
+            cfl_allowed ? 14 : 13);
+        m->uv_mode = (av1_u8)uv;
+        if (uv == AV1_UV_CFL) {
+            int js = av1_ec_cdf(&d->ec,
+                                d->tile_cdf.cfl_sign, 8);
+            int sign_u = (js + 1) / 3;
+            int sign_v = (js + 1) - 3 * sign_u;
+            int idx = 0;
+            if (sign_u != 0) {
+                int ctx = js + 1 - 3;
+                idx = av1_ec_cdf(&d->ec,
+                                 d->tile_cdf.cfl_alpha[ctx],
+                                 16) << 4;
+            }
+            if (sign_v != 0) {
+                int ctx = sign_v * 3 + sign_u - 3;
+                idx += av1_ec_cdf(&d->ec,
+                                  d->tile_cdf.cfl_alpha[ctx],
+                                  16);
+            }
+            m->cfl_alpha = (short)((js << 8) | idx);
+        }
+        int uv_mode = uv == AV1_UV_CFL ? AV1_DC : uv;
+        if (use_angle && uv_mode >= AV1_V &&
+            uv_mode <= AV1_D67)
+            m->angle_uv = (signed char)(av1_ec_cdf(
+                &d->ec,
+                d->tile_cdf.angle_delta[uv_mode - AV1_V],
+                7) - 3);
+    }
+    /* palette */
+    if (d->allow_sct &&
+        av1tab_block_size_wide[bsize] <= 64 &&
+        av1tab_block_size_high[bsize] <= 64 &&
+        bsize >= AV1_B8X8) {
+        int bctx = av1tab_num_pels_log2_lookup[bsize] -
+                   av1tab_num_pels_log2_lookup[AV1_B8X8];
+        if (mode == AV1_DC) {
+            int mctx = 0;
+            if (av1_up_avail(d, mi_row) &&
+                d->mi[mi_row - 1][mi_col].pal_y > 0) mctx++;
+            if (av1_left_avail(d, mi_col) &&
+                d->mi[mi_row][mi_col - 1].pal_y > 0) mctx++;
+            if (av1_ec_cdf(&d->ec,
+                           d->tile_cdf.pal_y_mode[bctx][mctx],
+                           2)) {
+                int n = av1_ec_cdf(
+                    &d->ec, d->tile_cdf.pal_y_size[bctx], 7) + 2;
+                m->pal_y = (av1_u8)n;
+                av1_u16 cache[16], cached[8];
+                int n_cache = av1_palette_cache(
+                    d, mi_row, mi_col, 0, cache);
+                int idx = 0;
+                for (i = 0; i < n_cache && idx < n; i++)
+                    if (av1_ec_bit(&d->ec))
+                        cached[idx++] = cache[i];
+                if (idx < n) {
+                    int n_cached = idx;
+                    m->pal_colors[idx++] =
+                        (av1_u16)av1_ec_literal(&d->ec, 8);
+                    if (idx < n) {
+                        int bits = 5 +
+                            av1_ec_literal(&d->ec, 2);
+                        int range = 256 -
+                            m->pal_colors[idx - 1] - 1;
+                        for (; idx < n; idx++) {
+                            int delta =
+                                av1_ec_literal(&d->ec, bits) + 1;
+                            int v = m->pal_colors[idx - 1] +
+                                    delta;
+                            if (v > 255) v = 255;
+                            m->pal_colors[idx] = (av1_u16)v;
+                            range -= v -
+                                m->pal_colors[idx - 1];
+                            int cb = av1_ceil_log2(
+                                range > 0 ? range : 1);
+                            if (cb < bits) bits = cb;
+                        }
+                    }
+                    /* merge: cached into pal_colors */
+                    av1_u16 merged[8];
+                    int ci = 0, ti = n_cached;
+                    for (i = 0; i < n; i++) {
+                        if (ci < n_cached &&
+                            (ti >= n ||
+                             cached[ci] <= m->pal_colors[ti]))
+                            merged[i] = cached[ci++];
+                        else
+                            merged[i] = m->pal_colors[ti++];
+                    }
+                    for (i = 0; i < n; i++)
+                        m->pal_colors[i] = merged[i];
+                } else {
+                    for (i = 0; i < n; i++)
+                        m->pal_colors[i] = cached[i];
+                }
+            }
+        }
+        if (m->uv_mode == AV1_DC && chroma_ref) {
+            int uctx = m->pal_y > 0 ? 1 : 0;
+            if (av1_ec_cdf(&d->ec,
+                           d->tile_cdf.pal_uv_mode[uctx], 2)) {
+                int n = av1_ec_cdf(
+                    &d->ec, d->tile_cdf.pal_uv_size[bctx],
+                    7) + 2;
+                m->pal_uv = (av1_u8)n;
+                av1_u16 cache[16], cached[8];
+                int n_cache = av1_palette_cache(
+                    d, mi_row, mi_col, 1, cache);
+                int idx = 0;
+                for (i = 0; i < n_cache && idx < n; i++)
+                    if (av1_ec_bit(&d->ec))
+                        cached[idx++] = cache[i];
+                av1_u16 ucolors[8];
+                if (idx < n) {
+                    int n_cached = idx;
+                    ucolors[idx++] =
+                        (av1_u16)av1_ec_literal(&d->ec, 8);
+                    if (idx < n) {
+                        int bits = 5 +
+                            av1_ec_literal(&d->ec, 2);
+                        int range = 256 - ucolors[idx - 1];
+                        for (; idx < n; idx++) {
+                            int delta =
+                                av1_ec_literal(&d->ec, bits);
+                            int v = ucolors[idx - 1] + delta;
+                            if (v > 255) v = 255;
+                            ucolors[idx] = (av1_u16)v;
+                            range -= v - ucolors[idx - 1];
+                            int cb = av1_ceil_log2(
+                                range > 0 ? range : 1);
+                            if (cb < bits) bits = cb;
+                        }
+                    }
+                    av1_u16 merged[8];
+                    int ci = 0, ti = n_cached;
+                    for (i = 0; i < n; i++) {
+                        if (ci < n_cached &&
+                            (ti >= n ||
+                             cached[ci] <= ucolors[ti]))
+                            merged[i] = cached[ci++];
+                        else
+                            merged[i] = ucolors[ti++];
+                    }
+                    for (i = 0; i < n; i++)
+                        ucolors[i] = merged[i];
+                } else {
+                    for (i = 0; i < n; i++)
+                        ucolors[i] = cached[i];
+                }
+                /* V channel */
+                av1_u16 vcolors[8];
+                if (av1_ec_bit(&d->ec)) {
+                    int bits = 4 + av1_ec_literal(&d->ec, 2);
+                    vcolors[0] =
+                        (av1_u16)av1_ec_literal(&d->ec, 8);
+                    for (i = 1; i < n; i++) {
+                        int delta =
+                            av1_ec_literal(&d->ec, bits);
+                        if (delta && av1_ec_bit(&d->ec))
+                            delta = -delta;
+                        int v = vcolors[i - 1] + delta;
+                        v &= 255;
+                        vcolors[i] = (av1_u16)v;
+                    }
+                } else {
+                    for (i = 0; i < n; i++)
+                        vcolors[i] =
+                            (av1_u16)av1_ec_literal(&d->ec, 8);
+                }
+                for (i = 0; i < n; i++) {
+                    m->pal_colors[8 + i] = ucolors[i];
+                    m->pal_uv_colors[i] =
+                        (av1_u16)((ucolors[i] << 8) |
+                                  vcolors[i]);
+                }
+            }
+        }
+    }
+    /* filter intra */
+    if (d->enable_filter_intra && mode == AV1_DC &&
+        m->pal_y == 0 &&
+        av1tab_block_size_wide[bsize] <= 32 &&
+        av1tab_block_size_high[bsize] <= 32) {
+        if (av1_ec_cdf(&d->ec, d->tile_cdf.filt_intra[bsize],
+                       2)) {
+            m->filt_intra = (av1_u8)(av1_ec_cdf(
+                &d->ec, d->tile_cdf.filt_intra_mode, 5) + 1);
+        }
+    }
+    (void)i;
+    return 0;
+}
+static int av1_inter_read_mode_info(struct av1dec *d,
+                                    int mi_row, int mi_col,
+                                    int partition, int bsize)
+{
+    struct av1_mi *m = &d->mi[mi_row][mi_col];
+    int bw = av1_bw_mi(bsize), bh = av1_bh_mi(bsize);
+    int seg = 0, seg_pred = 0, skip_mode = 0, skip = 0;
+    int is_inter, i, j;
+    av1_memset(m, 0, sizeof(*m));
+    m->bsize = (av1_u8)bsize;
+    m->partition = (av1_u8)partition;
+    m->cfl_alpha = -1;
+    m->ref_frame[0] = 0;
+    m->ref_frame[1] = -1;
+    m->uv_mode = AV1_DC;
+    m->compound_idx = 1;
+    av1_local_wm_valid = 0;
+
+    seg = av1_read_inter_segment_id(d, mi_row, mi_col, bsize,
+                                    1, 0, &seg_pred);
+    if (seg < 0) return seg;
+    if (d->skip_mode_flag &&
+        !(d->seg_enabled && d->seg_feature_on[seg][6]) &&
+        av1_comp_ref_allowed(bsize) &&
+        !(d->seg_enabled &&
+          (d->seg_feature_on[seg][5] ||
+           d->seg_feature_on[seg][7]))) {
+        int ctx = 0;
+        const struct av1_mi *above =
+            av1_above_mi(d, mi_row, mi_col);
+        const struct av1_mi *left =
+            av1_left_mi(d, mi_row, mi_col);
+        if (above) ctx += above->skip_mode;
+        if (left) ctx += left->skip_mode;
+        skip_mode = av1_ec_cdf(
+            &d->ec, d->tile_cdf.skip_mode[ctx], 2);
+    }
+    if (skip_mode) {
+        skip = 1;
+    } else if (d->seg_enabled &&
+               d->seg_feature_on[seg][6]) {
+        skip = 1;
+    } else {
+        int ctx = 0;
+        const struct av1_mi *above =
+            av1_above_mi(d, mi_row, mi_col);
+        const struct av1_mi *left =
+            av1_left_mi(d, mi_row, mi_col);
+        if (above) ctx += above->skip;
+        if (left) ctx += left->skip;
+        skip = av1_ec_cdf(&d->ec,
+                          d->tile_cdf.skip_txfm[ctx], 2);
+    }
+    if (!d->seg_preskip) {
+        seg = av1_read_inter_segment_id(
+            d, mi_row, mi_col, bsize, 0, skip, &seg_pred);
+        if (seg < 0) return seg;
+    }
+    m->seg = (av1_u8)seg;
+    m->seg_pred = (av1_u8)seg_pred;
+    m->skip = (av1_u8)skip;
+    m->skip_mode = (av1_u8)skip_mode;
+
+    if (!d->coded_lossless && d->enable_cdef) {
+        int unit_row = mi_row >> 4, unit_col = mi_col >> 4;
+        if (!skip && d->cdef_unit[unit_row][unit_col] < 0) {
+            int idx = d->cdef_bits
+                ? av1_ec_literal(&d->ec, d->cdef_bits) : 0;
+            d->cdef_unit[unit_row][unit_col] =
+                (signed char)idx;
+        }
+        m->cdef_idx =
+            (av1_u8)(d->cdef_unit[unit_row][unit_col] + 1);
+    }
+    if (d->delta_q_present) {
+        int sb_mi = d->sb128 ? 32 : 16;
+        int at_sb = (mi_col & (sb_mi - 1)) == 0 &&
+                    (mi_row & (sb_mi - 1)) == 0;
+        int sb_bsize = d->sb128 ? AV1_B128X128 : AV1_B64X64;
+        if (at_sb && (bsize != sb_bsize || !skip)) {
+            int absq = av1_ec_cdf(&d->ec,
+                                  d->tile_cdf.delta_q, 4);
+            if (absq >= 3) {
+                int rem = av1_ec_literal(&d->ec, 3) + 1;
+                absq = av1_ec_literal(&d->ec, rem) +
+                       (1 << rem) + 1;
+            }
+            int sign = absq ? av1_ec_bit(&d->ec) : 1;
+            int red = sign ? -absq : absq;
+            d->cur_base_qindex = av1_clamp(
+                d->cur_base_qindex + red * d->delta_q_res,
+                1, 255);
+            if (d->delta_lf_present) {
+                if (d->delta_lf_multi) {
+                    for (i = 0; i < 4; i++) {
+                        int a = av1_ec_cdf(
+                            &d->ec,
+                            d->tile_cdf.delta_lf_multi[i], 4);
+                        if (a >= 3) {
+                            int rem =
+                                av1_ec_literal(&d->ec, 3) + 1;
+                            a = av1_ec_literal(&d->ec, rem) +
+                                (1 << rem) + 1;
+                        }
+                        int s = a ? av1_ec_bit(&d->ec) : 1;
+                        int r = s ? -a : a;
+                        d->delta_lf_cur[i] = av1_clamp(
+                            d->delta_lf_cur[i] +
+                                r * d->delta_lf_res,
+                            -63, 63);
+                    }
+                } else {
+                    int a = av1_ec_cdf(&d->ec,
+                                       d->tile_cdf.delta_lf, 4);
+                    if (a >= 3) {
+                        int rem = av1_ec_literal(&d->ec, 3) + 1;
+                        a = av1_ec_literal(&d->ec, rem) +
+                            (1 << rem) + 1;
+                    }
+                    int s = a ? av1_ec_bit(&d->ec) : 1;
+                    int r = s ? -a : a;
+                    int v = av1_clamp(
+                        d->delta_lf_cur[0] +
+                            r * d->delta_lf_res, -63, 63);
+                    for (i = 0; i < 4; i++)
+                        d->delta_lf_cur[i] = v;
+                }
+            }
+        }
+    }
+    for (i = 0; i < 4; i++)
+        m->delta_lf[i] = (short)d->delta_lf_cur[i];
+
+    if (skip_mode) {
+        is_inter = 1;
+    } else if (d->seg_enabled &&
+               d->seg_feature_on[seg][5]) {
+        is_inter = d->seg_feature[seg][5] >= 1;
+    } else if (d->seg_enabled &&
+               d->seg_feature_on[seg][7]) {
+        is_inter = 1;
+    } else {
+        const struct av1_mi *above =
+            av1_above_mi(d, mi_row, mi_col);
+        const struct av1_mi *left =
+            av1_left_mi(d, mi_row, mi_col);
+        int ctx;
+        if (above && left) {
+            int ai = !av1_is_inter_mi(above);
+            int li = !av1_is_inter_mi(left);
+            ctx = ai && li ? 3 : ai || li ? 1 : 0;
+        } else if (above || left) {
+            const struct av1_mi *e = above ? above : left;
+            ctx = 2 * (!av1_is_inter_mi(e));
+        } else {
+            ctx = 0;
+        }
+        is_inter = av1_ec_cdf(&d->ec,
+                              d->tile_cdf.intra_inter[ctx], 2);
+    }
+    if (!is_inter) {
+        int rc = av1_inter_read_intra_block(
+            d, mi_row, mi_col, bsize, seg);
+        if (rc < 0) return rc;
+    } else {
+        int rf0, rf1, mode, ref_mv_idx = 0;
+        struct av1_mv_stack stack;
+        struct av1_mv mv[2];
+        int pts[16], pts_inref[16], num_proj_ref = 0;
+        av1_read_ref_frames(d, mi_row, mi_col, bsize, seg,
+                            skip_mode, &rf0, &rf1);
+        m->ref_frame[0] = (signed char)rf0;
+        m->ref_frame[1] = (signed char)rf1;
+        av1_find_mv_refs(d, mi_row, mi_col, partition, bsize,
+                         rf0, rf1, &stack);
+        if (skip_mode) {
+            mode = 17;
+        } else if (d->seg_enabled &&
+                   (d->seg_feature_on[seg][6] ||
+                    d->seg_feature_on[seg][7])) {
+            mode = 15;
+        } else if (rf1 > 0) {
+            static const unsigned char comp_ctx_map[3][5] = {
+                { 0, 1, 1, 1, 1 },
+                { 1, 2, 3, 4, 4 },
+                { 4, 4, 5, 6, 7 }
+            };
+            int newmv_ctx = stack.mode_ctx & 7;
+            int refmv_ctx = (stack.mode_ctx >> 4) & 15;
+            int ctx = comp_ctx_map[refmv_ctx >> 1]
+                                  [av1_min(newmv_ctx, 4)];
+            mode = 17 + av1_ec_cdf(
+                &d->ec, d->tile_cdf.inter_comp_mode[ctx], 8);
+        } else {
+            if (!av1_ec_cdf(&d->ec,
+                            d->tile_cdf.newmv[
+                                stack.mode_ctx & 7], 2)) {
+                mode = 16;
+            } else if (!av1_ec_cdf(
+                           &d->ec,
+                           d->tile_cdf.zeromv[
+                               (stack.mode_ctx >> 3) & 1], 2)) {
+                mode = 15;
+            } else {
+                mode = av1_ec_cdf(
+                    &d->ec,
+                    d->tile_cdf.refmv[
+                        (stack.mode_ctx >> 4) & 15], 2)
+                    ? 14 : 13;
+            }
+        }
+        m->mode = (av1_u8)mode;
+        if (!skip_mode &&
+            !(d->seg_enabled &&
+              (d->seg_feature_on[seg][6] ||
+               d->seg_feature_on[seg][7])))
+            ref_mv_idx = av1_read_drl_idx(d, &stack, mode);
+
+        mv[0] = av1_mv_make(0, 0);
+        mv[1] = av1_mv_make(0, 0);
+        if (rf1 <= 0) {
+            if (mode == 13) {
+                mv[0] = stack.nearest[0];
+            } else if (mode == 14) {
+                if (ref_mv_idx > 0 &&
+                    1 + ref_mv_idx < stack.count)
+                    mv[0] = stack.cand[1 + ref_mv_idx].mv[0];
+                else
+                    mv[0] = stack.near_mv[0];
+            } else if (mode == 15) {
+                mv[0] = stack.gm_mv[0];
+            } else if (mode == 16) {
+                struct av1_mv pred;
+                if (stack.count > 1 &&
+                    ref_mv_idx < stack.count)
+                    pred = stack.cand[ref_mv_idx].mv[0];
+                else
+                    pred = stack.nearest[0];
+                mv[0] = av1_read_mv_diff(d, pred);
+            }
+        } else {
+            struct av1_mv nearest[2], near_mv[2];
+            int ref;
+            for (ref = 0; ref < 2; ref++) {
+                nearest[ref] = av1_lower_mv_precision(
+                    d, stack.cand[0].mv[ref]);
+                if (1 + ref_mv_idx < stack.count)
+                    near_mv[ref] = av1_lower_mv_precision(
+                        d, stack.cand[1 + ref_mv_idx].mv[ref]);
+                else
+                    near_mv[ref] = stack.near_mv[ref];
+            }
+            if (mode == 17) {
+                mv[0] = nearest[0];
+                mv[1] = nearest[1];
+            } else if (mode == 18) {
+                mv[0] = near_mv[0];
+                mv[1] = near_mv[1];
+            } else if (mode == 23) {
+                mv[0] = stack.gm_mv[0];
+                mv[1] = stack.gm_mv[1];
+            } else {
+                int base = (mode == 21 || mode == 22)
+                               ? 1 + ref_mv_idx
+                               : ref_mv_idx;
+                struct av1_mv pred[2];
+                for (ref = 0; ref < 2; ref++) {
+                    if (base < stack.count)
+                        pred[ref] = stack.cand[base].mv[ref];
+                    else
+                        pred[ref] = nearest[ref];
+                }
+                if (mode == 19) {
+                    mv[0] = nearest[0];
+                    mv[1] = av1_read_mv_diff(d, pred[1]);
+                } else if (mode == 20) {
+                    mv[0] = av1_read_mv_diff(d, pred[0]);
+                    mv[1] = nearest[1];
+                } else if (mode == 21) {
+                    mv[0] = near_mv[0];
+                    mv[1] = av1_read_mv_diff(d, pred[1]);
+                } else if (mode == 22) {
+                    mv[0] = av1_read_mv_diff(d, pred[0]);
+                    mv[1] = near_mv[1];
+                } else if (mode == 24) {
+                    mv[0] = av1_read_mv_diff(d, pred[0]);
+                    mv[1] = av1_read_mv_diff(d, pred[1]);
+                }
+            }
+        }
+        if (mv[0].row <= -16384 || mv[0].row >= 16384 ||
+            mv[0].col <= -16384 || mv[0].col >= 16384 ||
+            (rf1 > 0 &&
+             (mv[1].row <= -16384 || mv[1].row >= 16384 ||
+              mv[1].col <= -16384 || mv[1].col >= 16384)))
+            return -1;
+        m->mv_row[0] = (short)mv[0].row;
+        m->mv_col[0] = (short)mv[0].col;
+        m->mv_row[1] = (short)mv[1].row;
+        m->mv_col[1] = (short)mv[1].col;
+
+        /* interintra */
+        if (d->enable_interintra && !skip_mode &&
+            bsize >= AV1_B8X8 && bsize <= AV1_B32X32 &&
+            mode >= 13 && mode <= 16 && rf0 > 0 && rf1 <= 0) {
+            int sg = av1tab_size_group_lookup[bsize];
+            if (av1_ec_cdf(&d->ec,
+                           d->tile_cdf.interintra[sg], 2)) {
+                m->ii_mode = (av1_u8)(av1_ec_cdf(
+                    &d->ec,
+                    d->tile_cdf.interintra_mode[sg], 4) + 1);
+                m->ref_frame[1] = 0;
+                rf1 = 0;
+                if (av1_wedge_used_bsize(bsize)) {
+                    m->ii_wedge = (av1_u8)av1_ec_cdf(
+                        &d->ec,
+                        d->tile_cdf.wedge_interintra[bsize], 2);
+                    if (m->ii_wedge)
+                        m->ii_wedge_idx = (av1_u8)av1_ec_cdf(
+                            &d->ec,
+                            d->tile_cdf.wedge_idx[bsize], 16);
+                }
+            }
+        }
+
+        /* motion mode */
+        m->motion_mode = 0;
+        if (m->ref_frame[1] != 0) {
+            int last_allowed = 0;
+            if (av1_min(av1tab_block_size_wide[bsize],
+                        av1tab_block_size_high[bsize]) >= 8 &&
+                !skip_mode && rf1 <= 0)
+                num_proj_ref = av1_find_samples(
+                    d, mi_row, mi_col, partition, bsize,
+                    pts, pts_inref);
+            if (d->motion_mode_switchable && !skip_mode &&
+                av1_overlappable_neighbors(
+                    d, mi_row, mi_col, bsize)) {
+                int global_block =
+                    !d->force_integer_mv &&
+                    av1_global_mv_block(
+                        m, d->gm[rf0 - 1].type);
+                if (!global_block &&
+                    av1_min(av1tab_block_size_wide[bsize],
+                            av1tab_block_size_high[bsize]) >= 8 &&
+                    mode >= 13 && rf1 <= 0) {
+                    if (num_proj_ref >= 1 && d->allow_warped &&
+                        !d->force_integer_mv &&
+                        !av1_ref_scaled(d, rf0))
+                        last_allowed = 2;
+                    else
+                        last_allowed = 1;
+                }
+            }
+            if (last_allowed == 1) {
+                m->motion_mode = (av1_u8)av1_ec_cdf(
+                    &d->ec, d->tile_cdf.obmc[bsize], 2);
+            } else if (last_allowed == 2) {
+                m->motion_mode = (av1_u8)av1_ec_cdf(
+                    &d->ec, d->tile_cdf.motion_mode[bsize], 3);
+            }
+        }
+
+        /* compound type */
+        m->comp_type = 0;
+        m->comp_group = 0;
+        m->compound_idx = 1;
+        if (rf1 > 0 && !skip_mode) {
+            if (d->enable_masked &&
+                av1_comp_ref_allowed(bsize)) {
+                const struct av1_mi *above =
+                    av1_above_mi(d, mi_row, mi_col);
+                const struct av1_mi *left =
+                    av1_left_mi(d, mi_row, mi_col);
+                int sa = !above ? 0 :
+                    av1_has_second_ref(above)
+                        ? above->comp_group
+                        : above->ref_frame[0] == 7 ? 3 : 0;
+                int sl = !left ? 0 :
+                    av1_has_second_ref(left)
+                        ? left->comp_group
+                        : left->ref_frame[0] == 7 ? 3 : 0;
+                int ctx = av1_min(5, sa + sl);
+                m->comp_group = (av1_u8)av1_ec_cdf(
+                    &d->ec,
+                    d->tile_cdf.comp_group_idx[ctx], 2);
+            }
+            if (m->comp_group == 0) {
+                if (d->enable_jnt_comp) {
+                    const struct av1_mi *above =
+                        av1_above_mi(d, mi_row, mi_col);
+                    const struct av1_mi *left =
+                        av1_left_mi(d, mi_row, mi_col);
+                    int fwd = av1_abs(av1_rel_dist(
+                        d, d->ref_label_hint[rf1 - 1],
+                        d->order_hint));
+                    int bck = av1_abs(av1_rel_dist(
+                        d, d->order_hint,
+                        d->ref_label_hint[rf0 - 1]));
+                    int offset = fwd == bck ? 1 : 0;
+                    int sa = !above ? 0 :
+                        av1_has_second_ref(above)
+                            ? above->compound_idx
+                            : above->ref_frame[0] == 7 ? 1 : 0;
+                    int sl = !left ? 0 :
+                        av1_has_second_ref(left)
+                            ? left->compound_idx
+                            : left->ref_frame[0] == 7 ? 1 : 0;
+                    int ctx = sa + sl + 3 * offset;
+                    m->compound_idx = (av1_u8)av1_ec_cdf(
+                        &d->ec,
+                        d->tile_cdf.compound_idx[ctx], 2);
+                    m->comp_type = m->compound_idx ? 0 : 1;
+                }
+            } else {
+                if (av1_wedge_used_bsize(bsize)) {
+                    m->comp_type = (av1_u8)(2 + av1_ec_cdf(
+                        &d->ec,
+                        d->tile_cdf.compound_type[bsize], 2));
+                } else {
+                    m->comp_type = 3;
+                }
+                if (m->comp_type == 2) {
+                    m->wedge_idx = (av1_u8)av1_ec_cdf(
+                        &d->ec,
+                        d->tile_cdf.wedge_idx[bsize], 16);
+                    m->wedge_sign =
+                        (av1_u8)av1_ec_literal(&d->ec, 1);
+                } else {
+                    m->mask_type =
+                        (av1_u8)av1_ec_literal(&d->ec, 1);
+                }
+            }
+        }
+
+        /* interpolation filter */
+        {
+            int unswitchable =
+                d->interp_filter_frame == 4
+                    ? 0 : d->interp_filter_frame;
+            int nontrans_global = 0;
+            if ((mode == 15 || mode == 23) &&
+                av1_min(bw, bh) >= 2) {
+                nontrans_global =
+                    d->gm[rf0 - 1].type != 1 &&
+                    (rf1 <= 0 || d->gm[rf1 - 1].type != 1);
+            }
+            if (skip_mode || m->motion_mode == 2 ||
+                nontrans_global ||
+                d->interp_filter_frame != 4) {
+                m->interp_filt[0] = (av1_u8)unswitchable;
+                m->interp_filt[1] = (av1_u8)unswitchable;
+            } else {
+                int fy = av1_ec_cdf(
+                    &d->ec,
+                    d->tile_cdf.switchable_interp[
+                        av1_interp_ctx(d, mi_row, mi_col,
+                                       rf0, rf1, 0)], 3);
+                int fx = fy;
+                if (d->enable_dual_filter)
+                    fx = av1_ec_cdf(
+                        &d->ec,
+                        d->tile_cdf.switchable_interp[
+                            av1_interp_ctx(d, mi_row, mi_col,
+                                           rf0, rf1, 1)], 3);
+                m->interp_filt[0] = (av1_u8)fy;
+                m->interp_filt[1] = (av1_u8)fx;
+            }
+        }
+
+        if (m->motion_mode == 2) {
+            int np = num_proj_ref;
+            if (np > 1)
+                np = av1_select_samples(mv[0], pts,
+                                        pts_inref, np,
+                                        bsize);
+            av1_local_wm_valid =
+                av1_find_projection(np, pts, pts_inref,
+                                    bsize, mv[0], mi_row,
+                                    mi_col,
+                                    &av1_local_wm) == 0;
+        }
+    }
+
+    for (j = 0; j < bh; j++) {
+        for (i = 0; i < bw; i++) {
+            int r, c;
+            if (i == 0 && j == 0) continue;
+            r = mi_row + j;
+            c = mi_col + i;
+            if (r < AV1_MI_ROWS && c < AV1_MI_COLS)
+                d->mi[r][c] = *m;
+        }
+    }
+    av1_store_mv_field(d, mi_row, mi_col, bsize);
+    return 0;
+}
+
+/* ---------- inter prediction ---------- */
+
+static short av1_conv_buf[2][128 * 128];
+static short av1_im_buf[280 * 128];
+static av1_u8 av1_pred_tmp[128 * 128];
+static av1_u8 av1_mask_buf[128 * 128];
+static av1_u8 av1_obmc_tmp[2][3][128 * 128];
+static av1_u8 av1_wedge_masters[2][6][64 * 64];
+static int av1_wedge_ready;
+static int av1_dist_fwd, av1_dist_bck, av1_dist_use;
+
+enum {
+    AV1_OUT_PIXEL = 0,
+    AV1_OUT_CONV0 = 1,
+    AV1_OUT_CONV1 = 2,
+    AV1_OUT_COMBINE = 3
+};
+static void av1_store_pred(int out_mode, av1_u8 *dst,
+                           int dst_stride, int x, int y,
+                           int v)
+{
+    if (out_mode == AV1_OUT_PIXEL) {
+        dst[y * dst_stride + x] = (av1_u8)av1_clip8(v);
+    } else if (out_mode == AV1_OUT_CONV0) {
+        av1_conv_buf[0][y * 128 + x] = (short)v;
+    } else if (out_mode == AV1_OUT_CONV1) {
+        av1_conv_buf[1][y * 128 + x] = (short)v;
+    } else {
+        int tmp;
+        if (av1_dist_use)
+            tmp = (av1_conv_buf[0][y * 128 + x] *
+                       av1_dist_fwd +
+                   v * av1_dist_bck) >> 4;
+        else
+            tmp = (av1_conv_buf[0][y * 128 + x] + v) >> 1;
+        dst[y * dst_stride + x] =
+            (av1_u8)av1_clip8(av1_rnd2(tmp - 6144, 4));
+    }
+}
+static const short (*av1_kernel(int filt, int dim))[8]
+{
+    if (dim <= 4) {
+        if (filt == 1) return av1tab_sub_pel_filters_4smooth;
+        if (filt == 3) return av1tab_bilinear_filters;
+        return av1tab_sub_pel_filters_4;
+    }
+    if (filt == 0) return av1tab_sub_pel_filters_8;
+    if (filt == 1) return av1tab_sub_pel_filters_8smooth;
+    if (filt == 2) return av1tab_sub_pel_filters_8sharp;
+    return av1tab_bilinear_filters;
+}
+static int av1_ref_sample(const av1_u8 *base, int stride,
+                          int pw, int ph, int x, int y)
+{
+    x = av1_clamp(x, 0, pw - 1);
+    y = av1_clamp(y, 0, ph - 1);
+    return base[y * stride + x];
+}
+struct av1_pred_params {
+    struct av1dec *d;
+    const struct av1_mi *mi;
+    int mi_row, mi_col, bsize;
+    int plane, frame_x, frame_y, w, h;
+    av1_u8 *dst;
+    int dst_stride, dst_x, dst_y;
+    int ref_label;
+    struct av1_mv mv;
+    int interp[2];
+    int out_mode;
+    int build_obmc;
+    int edge_row, edge_col, edge_bw_mi, edge_bh_mi;
+};
+static void av1_convolve_translation(
+    const struct av1_pred_params *p, struct av1_frame *ref)
+{
+    struct av1dec *d = p->d;
+    int ss = p->plane ? 1 : 0;
+    const av1_u8 *base = p->plane == 0 ? ref->y :
+                         p->plane == 1 ? ref->u : ref->v;
+    int stride = av1_plane_stride(p->plane);
+    int ref_w = p->plane == 0 ? ref->w : (ref->w + 1) >> 1;
+    int ref_h = p->plane == 0 ? ref->h : (ref->h + 1) >> 1;
+    int x_scale = ((ref->w << 14) + d->w / 2) / d->w;
+    int y_scale = ((ref->h << 14) + d->h / 2) / d->h;
+    int scaled = x_scale != (1 << 14) ||
+                 y_scale != (1 << 14);
+    const short (*fx_tab)[8] = av1_kernel(p->interp[1], p->w);
+    const short (*fy_tab)[8] = av1_kernel(p->interp[0], p->h);
+    int compound = p->out_mode != AV1_OUT_PIXEL;
+    int x, y, k;
+    if (scaled) {
+        int orig_x = p->frame_x * 16 +
+                     p->mv.col * (ss ? 1 : 2);
+        int orig_y = p->frame_y * 16 +
+                     p->mv.row * (ss ? 1 : 2);
+        int pos_x = av1_rnd2s64(
+            (long long)orig_x * x_scale +
+            (x_scale - (1 << 14)) * 8, 8) + 32;
+        int pos_y = av1_rnd2s64(
+            (long long)orig_y * y_scale +
+            (y_scale - (1 << 14)) * 8, 8) + 32;
+        int xs = av1_rnd2(x_scale, 4);
+        int ys = av1_rnd2(y_scale, 4);
+        int src_x0, src_y0, sub_x, sub_y, im_h;
+        pos_x = av1_clamp(pos_x,
+                          -(((288 >> ss) - 4) << 10),
+                          (ref_w + 4) << 10);
+        pos_y = av1_clamp(pos_y,
+                          -(((288 >> ss) - 4) << 10),
+                          (ref_h + 4) << 10);
+        src_x0 = pos_x >> 10;
+        src_y0 = pos_y >> 10;
+        sub_x = pos_x & 1023;
+        sub_y = pos_y & 1023;
+        im_h = (((p->h - 1) * ys + sub_y) >> 10) + 8;
+        if (im_h > 280) im_h = 280;
+        for (y = 0; y < im_h; y++) {
+            int x_qn = sub_x;
+            for (x = 0; x < p->w; x++) {
+                int sx = src_x0 + (x_qn >> 10);
+                const short *fx =
+                    fx_tab[(x_qn & 1023) >> 6];
+                int sum = 1 << 14;
+                for (k = 0; k < 8; k++)
+                    sum += fx[k] * av1_ref_sample(
+                        base, stride, ref_w, ref_h,
+                        sx - 3 + k, src_y0 + y - 3);
+                av1_im_buf[y * 128 + x] =
+                    (short)av1_rnd2(sum, 3);
+                x_qn += xs;
+            }
+        }
+        {
+            int y_qn = sub_y;
+            for (y = 0; y < p->h; y++) {
+                int im_row = y_qn >> 10;
+                const short *fy =
+                    fy_tab[(y_qn & 1023) >> 6];
+                for (x = 0; x < p->w; x++) {
+                    int sum = 1 << 19, v;
+                    for (k = 0; k < 8; k++)
+                        sum += fy[k] *
+                               av1_im_buf[(im_row + k) *
+                                              128 + x];
+                    if (compound)
+                        v = av1_rnd2(sum, 7);
+                    else
+                        v = av1_rnd2(sum, 11) - 384;
+                    av1_store_pred(p->out_mode, p->dst,
+                                   p->dst_stride,
+                                   p->dst_x + x,
+                                   p->dst_y + y, v);
+                }
+                y_qn += ys;
+            }
+        }
+        return;
+    }
+    {
+        int mv_q4_col = p->mv.col * (ss ? 1 : 2);
+        int mv_q4_row = p->mv.row * (ss ? 1 : 2);
+        int mb_left = -32 * p->edge_col;
+        int mb_right = 32 * (d->mi_cols - p->edge_bw_mi -
+                             p->edge_col);
+        int mb_top = -32 * p->edge_row;
+        int mb_bottom = 32 * (d->mi_rows - p->edge_bh_mi -
+                              p->edge_row);
+        int spel_left = (4 + p->w) << 4;
+        int spel_top = (4 + p->h) << 4;
+        int pos_x, pos_y, src_x, src_y, sub_x, sub_y;
+        mv_q4_col = av1_clamp(
+            mv_q4_col,
+            mb_left * (ss ? 1 : 2) - spel_left,
+            mb_right * (ss ? 1 : 2) + spel_left - 16);
+        mv_q4_row = av1_clamp(
+            mv_q4_row,
+            mb_top * (ss ? 1 : 2) - spel_top,
+            mb_bottom * (ss ? 1 : 2) + spel_top - 16);
+        pos_x = p->frame_x * 16 + mv_q4_col;
+        pos_y = p->frame_y * 16 + mv_q4_row;
+        src_x = pos_x >> 4;
+        src_y = pos_y >> 4;
+        sub_x = pos_x & 15;
+        sub_y = pos_y & 15;
+        if (sub_x == 0 && sub_y == 0) {
+            for (y = 0; y < p->h; y++)
+                for (x = 0; x < p->w; x++) {
+                    int v = av1_ref_sample(
+                        base, stride, ref_w, ref_h,
+                        src_x + x, src_y + y);
+                    if (compound) v = (v << 4) + 6144;
+                    av1_store_pred(p->out_mode, p->dst,
+                                   p->dst_stride,
+                                   p->dst_x + x,
+                                   p->dst_y + y, v);
+                }
+        } else if (sub_y == 0) {
+            const short *fx = fx_tab[sub_x];
+            for (y = 0; y < p->h; y++)
+                for (x = 0; x < p->w; x++) {
+                    int sum = 0, v;
+                    for (k = 0; k < 8; k++)
+                        sum += fx[k] * av1_ref_sample(
+                            base, stride, ref_w, ref_h,
+                            src_x + x - 3 + k, src_y + y);
+                    if (compound)
+                        v = av1_rnd2(sum, 3) + 6144;
+                    else
+                        v = av1_rnd2(av1_rnd2(sum, 3), 4);
+                    av1_store_pred(p->out_mode, p->dst,
+                                   p->dst_stride,
+                                   p->dst_x + x,
+                                   p->dst_y + y, v);
+                }
+        } else if (sub_x == 0) {
+            const short *fy = fy_tab[sub_y];
+            for (y = 0; y < p->h; y++)
+                for (x = 0; x < p->w; x++) {
+                    int sum = 0, v;
+                    for (k = 0; k < 8; k++)
+                        sum += fy[k] * av1_ref_sample(
+                            base, stride, ref_w, ref_h,
+                            src_x + x, src_y + y - 3 + k);
+                    if (compound)
+                        v = av1_rnd2(sum * 16, 7) + 6144;
+                    else
+                        v = av1_rnd2(sum, 7);
+                    av1_store_pred(p->out_mode, p->dst,
+                                   p->dst_stride,
+                                   p->dst_x + x,
+                                   p->dst_y + y, v);
+                }
+        } else {
+            const short *fx = fx_tab[sub_x];
+            const short *fy = fy_tab[sub_y];
+            int im_h = p->h + 7;
+            for (y = 0; y < im_h; y++)
+                for (x = 0; x < p->w; x++) {
+                    int sum = 1 << 14;
+                    for (k = 0; k < 8; k++)
+                        sum += fx[k] * av1_ref_sample(
+                            base, stride, ref_w, ref_h,
+                            src_x + x - 3 + k,
+                            src_y + y - 3);
+                    av1_im_buf[y * 128 + x] =
+                        (short)av1_rnd2(sum, 3);
+                }
+            for (y = 0; y < p->h; y++)
+                for (x = 0; x < p->w; x++) {
+                    int sum = 1 << 19, v;
+                    for (k = 0; k < 8; k++)
+                        sum += fy[k] *
+                               av1_im_buf[(y + k) * 128 + x];
+                    if (compound)
+                        v = av1_rnd2(sum, 7);
+                    else
+                        v = av1_rnd2(sum, 11) - 384;
+                    av1_store_pred(p->out_mode, p->dst,
+                                   p->dst_stride,
+                                   p->dst_x + x,
+                                   p->dst_y + y, v);
+                }
+        }
+    }
+}
+static void av1_convolve_warp(const struct av1_pred_params *p,
+                              struct av1_frame *ref,
+                              const struct av1_gm *g)
+{
+    int ss = p->plane ? 1 : 0;
+    const av1_u8 *base = p->plane == 0 ? ref->y :
+                         p->plane == 1 ? ref->u : ref->v;
+    int stride = av1_plane_stride(p->plane);
+    int ref_w = p->plane == 0 ? ref->w : (ref->w + 1) >> 1;
+    int ref_h = p->plane == 0 ? ref->h : (ref->h + 1) >> 1;
+    int compound = p->out_mode != AV1_OUT_PIXEL;
+    int i, j, k, l, m;
+    for (i = 0; i < p->h; i += 8) {
+        for (j = 0; j < p->w; j += 8) {
+            int src_x = (p->frame_x + j + 4) << ss;
+            int src_y = (p->frame_y + i + 4) << ss;
+            long long dst_x = (long long)g->mat[2] * src_x +
+                              (long long)g->mat[3] * src_y +
+                              g->mat[0];
+            long long dst_y = (long long)g->mat[4] * src_x +
+                              (long long)g->mat[5] * src_y +
+                              g->mat[1];
+            long long x4 = dst_x >> ss;
+            long long y4 = dst_y >> ss;
+            int ix4 = (int)(x4 >> 16);
+            int iy4 = (int)(y4 >> 16);
+            int sx4 = (int)(x4 & 65535);
+            int sy4 = (int)(y4 & 65535);
+            short tmp[15][8];
+            sx4 += -4 * g->alpha - 4 * g->beta;
+            sy4 += -4 * g->gamma - 4 * g->delta;
+            sx4 &= ~63;
+            sy4 &= ~63;
+            for (k = -7; k < 8; k++) {
+                int sx = sx4 + g->beta * (k + 4);
+                for (l = -4; l < 4; l++) {
+                    int offs = av1_rnd2(sx, 10) + 64;
+                    const short *coeff;
+                    int sum = 1 << 14;
+                    offs = av1_clamp(offs, 0, 192);
+                    coeff = av1tab_warped_filter[offs];
+                    for (m = 0; m < 8; m++)
+                        sum += coeff[m] * av1_ref_sample(
+                            base, stride, ref_w, ref_h,
+                            ix4 + l - 3 + m, iy4 + k);
+                    tmp[k + 7][l + 4] =
+                        (short)av1_rnd2(sum, 3);
+                    sx += g->alpha;
+                }
+            }
+            for (k = 0; k < av1_min(8, p->h - i); k++) {
+                int sy = sy4 + g->delta * k;
+                for (l = 0; l < av1_min(8, p->w - j); l++) {
+                    int offs = av1_rnd2(sy, 10) + 64;
+                    const short *coeff;
+                    int sum = 1 << 19, v;
+                    offs = av1_clamp(offs, 0, 192);
+                    coeff = av1tab_warped_filter[offs];
+                    for (m = 0; m < 8; m++)
+                        sum += coeff[m] * tmp[k + m][l];
+                    if (compound)
+                        v = av1_rnd2(sum, 7);
+                    else
+                        v = av1_rnd2(sum, 11) - 384;
+                    av1_store_pred(p->out_mode, p->dst,
+                                   p->dst_stride,
+                                   p->dst_x + j + l,
+                                   p->dst_y + i + k, v);
+                    sy += g->gamma;
+                }
+            }
+        }
+    }
+}
+static void av1_predict_one_ref(const struct av1_pred_params *p)
+{
+    struct av1dec *d = p->d;
+    struct av1_frame *ref = av1_ref_frame(d, p->ref_label);
+    const struct av1_gm *warp = 0;
+    if (!ref) {
+        int x, y;
+        for (y = 0; y < p->h; y++)
+            for (x = 0; x < p->w; x++)
+                av1_store_pred(p->out_mode, p->dst,
+                               p->dst_stride, p->dst_x + x,
+                               p->dst_y + y,
+                               p->out_mode == AV1_OUT_PIXEL
+                                   ? 128 : 128 * 16 + 6144);
+        return;
+    }
+    if (!p->build_obmc && p->w >= 8 && p->h >= 8 &&
+        !d->force_integer_mv &&
+        !av1_ref_scaled(d, p->ref_label)) {
+        if (p->mi->motion_mode == 2 && av1_local_wm_valid) {
+            warp = &av1_local_wm;
+        } else if (av1_global_mv_block(
+                       p->mi, d->gm[p->ref_label - 1].type) &&
+                   !d->gm[p->ref_label - 1].invalid) {
+            warp = &d->gm[p->ref_label - 1];
+        }
+    }
+    if (warp) av1_convolve_warp(p, ref, warp);
+    else av1_convolve_translation(p, ref);
+}
+static void av1_init_wedge_masters(void)
+{
+    int i, j, shift;
+    if (av1_wedge_ready) return;
+    shift = 16;
+    for (i = 0; i < 64; i += 2) {
+        const av1_u8 *src;
+        av1_u8 *dst;
+        src = av1tab_wedge_master_oblique_even;
+        dst = av1_wedge_masters[0][3] + i * 64;
+        if (shift >= 0) {
+            av1_memcpy(dst + shift, src, 64 - shift);
+            av1_memset(dst, src[0], shift);
+        } else {
+            av1_memcpy(dst, src - shift, 64 + shift);
+            av1_memset(dst + 64 + shift, src[63], -shift);
+        }
+        shift--;
+        src = av1tab_wedge_master_oblique_odd;
+        dst = av1_wedge_masters[0][3] + (i + 1) * 64;
+        if (shift >= 0) {
+            av1_memcpy(dst + shift, src, 64 - shift);
+            av1_memset(dst, src[0], shift);
+        } else {
+            av1_memcpy(dst, src - shift, 64 + shift);
+            av1_memset(dst + 64 + shift, src[63], -shift);
+        }
+        av1_memcpy(av1_wedge_masters[0][1] + i * 64,
+                   av1tab_wedge_master_vertical, 64);
+        av1_memcpy(av1_wedge_masters[0][1] + (i + 1) * 64,
+                   av1tab_wedge_master_vertical, 64);
+    }
+    for (i = 0; i < 64; i++) {
+        for (j = 0; j < 64; j++) {
+            int msk = av1_wedge_masters[0][3][i * 64 + j];
+            int mskx = av1_wedge_masters[0][1][i * 64 + j];
+            av1_wedge_masters[0][2][j * 64 + i] = (av1_u8)msk;
+            av1_wedge_masters[0][4][i * 64 + 63 - j] =
+                (av1_u8)(64 - msk);
+            av1_wedge_masters[0][5][(63 - j) * 64 + i] =
+                (av1_u8)(64 - msk);
+            av1_wedge_masters[1][3][i * 64 + j] =
+                (av1_u8)(64 - msk);
+            av1_wedge_masters[1][2][j * 64 + i] =
+                (av1_u8)(64 - msk);
+            av1_wedge_masters[1][4][i * 64 + 63 - j] =
+                (av1_u8)msk;
+            av1_wedge_masters[1][5][(63 - j) * 64 + i] =
+                (av1_u8)msk;
+            av1_wedge_masters[0][0][j * 64 + i] =
+                (av1_u8)mskx;
+            av1_wedge_masters[1][1][i * 64 + j] =
+                (av1_u8)(64 - mskx);
+            av1_wedge_masters[1][0][j * 64 + i] =
+                (av1_u8)(64 - mskx);
+        }
+    }
+    av1_wedge_ready = 1;
+}
+static void av1_build_wedge_mask(int bsize, int wedge_idx,
+                                 int wedge_sign)
+{
+    int bw = av1tab_block_size_wide[bsize];
+    int bh = av1tab_block_size_high[bsize];
+    const unsigned char (*book)[3];
+    int dir, woff, hoff, sign, x, y;
+    const av1_u8 *src;
+    av1_init_wedge_masters();
+    if (bh > bw) book = av1tab_wedge_codebook_16_hgtw;
+    else if (bh < bw) book = av1tab_wedge_codebook_16_hltw;
+    else book = av1tab_wedge_codebook_16_heqw;
+    dir = book[wedge_idx][0];
+    woff = (book[wedge_idx][1] * bw) >> 3;
+    hoff = (book[wedge_idx][2] * bh) >> 3;
+    sign = wedge_sign ^
+           av1tab_wedge_signflip_lookup[bsize][wedge_idx];
+    src = av1_wedge_masters[sign][dir] +
+          64 * (32 - hoff) + (32 - woff);
+    for (y = 0; y < bh; y++)
+        for (x = 0; x < bw; x++)
+            av1_mask_buf[y * bw + x] = src[y * 64 + x];
+}
+static void av1_dist_weights(struct av1dec *d,
+                             const struct av1_mi *m)
+{
+    int d0, d1, order, idx, i;
+    av1_dist_fwd = 8;
+    av1_dist_bck = 8;
+    av1_dist_use = 0;
+    if (m->comp_type != 1) return;
+    d0 = av1_clamp(av1_abs(av1_rel_dist(
+        d, d->ref_label_hint[m->ref_frame[1] - 1],
+        d->order_hint)), 0, 31);
+    d1 = av1_clamp(av1_abs(av1_rel_dist(
+        d, d->order_hint,
+        d->ref_label_hint[m->ref_frame[0] - 1])), 0, 31);
+    order = d0 <= d1;
+    if (d0 == 0 || d1 == 0) {
+        idx = 3;
+    } else {
+        idx = 3;
+        for (i = 0; i < 3; i++) {
+            int c0 = av1tab_quant_dist_weight[i][order];
+            int c1 = av1tab_quant_dist_weight[i][1 - order];
+            if ((d0 > d1 && d0 * c0 < d1 * c1) ||
+                (d0 <= d1 && d0 * c0 > d1 * c1)) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    av1_dist_fwd = av1tab_quant_dist_lookup_table[idx][order];
+    av1_dist_bck =
+        av1tab_quant_dist_lookup_table[idx][1 - order];
+    av1_dist_use = 1;
+}
+static const av1_u8 *av1_obmc_mask(int len)
+{
+    if (len <= 1) return av1tab_obmc_mask_1;
+    if (len == 2) return av1tab_obmc_mask_2;
+    if (len == 4) return av1tab_obmc_mask_4;
+    if (len == 8) return av1tab_obmc_mask_8;
+    if (len == 16) return av1tab_obmc_mask_16;
+    if (len == 32) return av1tab_obmc_mask_32;
+    return av1tab_obmc_mask_64;
+}
+static void av1_obmc_predict(struct av1dec *d, int mi_row,
+                             int mi_col, int bsize,
+                             int chroma_ref)
+{
+    static const unsigned char max_neighbor[6] = {
+        0, 1, 2, 3, 4, 4
+    };
+    int bw_mi = av1_bw_mi(bsize), bh_mi = av1_bh_mi(bsize);
+    int bw_px = av1tab_block_size_wide[bsize];
+    int bh_px = av1tab_block_size_high[bsize];
+    int dir;
+    for (dir = 0; dir < 2; dir++) {
+        int max_nb = dir == 0
+            ? max_neighbor[av1tab_mi_size_wide_log2[bsize]]
+            : max_neighbor[av1tab_mi_size_high_log2[bsize]];
+        int count = 0, pos, step = 1;
+        if (dir == 0 && mi_row <= d->tile_mi_row0) continue;
+        if (dir == 1 && mi_col <= d->tile_mi_col0) continue;
+        av1_memset(av1_obmc_tmp[dir], 0,
+                   sizeof(av1_obmc_tmp[dir]));
+        pos = dir == 0 ? mi_col : mi_row;
+        while (count < max_nb) {
+            const struct av1_mi *cand;
+            int rel, op, plane;
+            if (dir == 0) {
+                if (pos >= av1_min(mi_col + bw_mi,
+                                   d->mi_cols))
+                    break;
+                cand = &d->mi[mi_row - 1][pos];
+                step = av1_min(av1_bw_mi(cand->bsize), 16);
+                if (step == 1) {
+                    pos &= ~1;
+                    cand = &d->mi[mi_row - 1][pos + 1];
+                    step = 2;
+                }
+                rel = pos - mi_col;
+                op = av1_min(bw_mi, step);
+            } else {
+                if (pos >= av1_min(mi_row + bh_mi,
+                                   d->mi_rows))
+                    break;
+                cand = &d->mi[pos][mi_col - 1];
+                step = av1_min(av1_bh_mi(cand->bsize), 16);
+                if (step == 1) {
+                    pos &= ~1;
+                    cand = &d->mi[pos + 1][mi_col - 1];
+                    step = 2;
+                }
+                rel = pos - mi_row;
+                op = av1_min(bh_mi, step);
+            }
+            if (av1_is_inter_mi(cand) &&
+                cand->ref_frame[0] > 0) {
+                count++;
+                for (plane = 0; plane < 3; plane++) {
+                    int ss = plane ? 1 : 0;
+                    int w, h, frame_x, frame_y;
+                    struct av1_pred_params p;
+                    if (plane && !chroma_ref) break;
+                    if (dir == 0) {
+                        int pbsize = av1_plane_bsize(bsize, plane);
+                        if (plane &&
+                            (pbsize == AV1_B4X4 ||
+                             pbsize == AV1_B8X4 ||
+                             pbsize == AV1_B4X8))
+                            continue;
+                        w = (op * 4) >> ss;
+                        h = (av1_min(bh_px, 64) >> 1) >> ss;
+                        frame_x = (mi_col * 4 + rel * 4) >> ss;
+                        frame_y = (mi_row * 4) >> ss;
+                    } else {
+                        w = (av1_min(bw_px, 64) >> 1) >> ss;
+                        h = (op * 4) >> ss;
+                        frame_x = (mi_col * 4) >> ss;
+                        frame_y = (mi_row * 4 + rel * 4) >> ss;
+                    }
+                    av1_memset(&p, 0, sizeof(p));
+                    p.d = d;
+                    p.mi = cand;
+                    p.mi_row = mi_row;
+                    p.mi_col = mi_col;
+                    p.bsize = bsize;
+                    p.plane = plane;
+                    p.frame_x = frame_x;
+                    p.frame_y = frame_y;
+                    p.w = w;
+                    p.h = h;
+                    p.dst = av1_obmc_tmp[dir][plane];
+                    p.dst_stride = 128;
+                    p.dst_x = dir == 0 ? (rel * 4) >> ss : 0;
+                    p.dst_y = dir == 1 ? (rel * 4) >> ss : 0;
+                    p.ref_label = cand->ref_frame[0];
+                    p.mv = av1_mv_make(cand->mv_row[0],
+                                       cand->mv_col[0]);
+                    p.interp[0] = cand->interp_filt[0];
+                    p.interp[1] = cand->interp_filt[1];
+                    p.out_mode = AV1_OUT_PIXEL;
+                    p.build_obmc = 1;
+                    p.edge_row = dir == 1 ? mi_row + rel
+                                          : mi_row;
+                    p.edge_col = dir == 0 ? mi_col + rel
+                                          : mi_col;
+                    p.edge_bw_mi = dir == 0 ? op : bw_mi;
+                    p.edge_bh_mi = dir == 1 ? op : bh_mi;
+                    av1_predict_one_ref(&p);
+                    /* blend this strip */
+                    {
+                        av1_u8 *dst = av1_plane_ptr(d, plane);
+                        int stride = av1_plane_stride(plane);
+                        int pw = av1_plane_w(d, plane);
+                        int ph = av1_plane_h(d, plane);
+                        int x, y;
+                        if (dir == 0) {
+                            const av1_u8 *mask =
+                                av1_obmc_mask(h);
+                            for (y = 0; y < h; y++) {
+                                int yy = frame_y + y;
+                                if (yy < 0 || yy >= ph) continue;
+                                for (x = 0; x < w; x++) {
+                                    int xx = frame_x + x;
+                                    int msk = mask[y];
+                                    if (xx < 0 || xx >= pw)
+                                        continue;
+                                    dst[yy * stride + xx] =
+                                        (av1_u8)av1_rnd2(
+                                            msk * dst[yy * stride + xx] +
+                                            (64 - msk) *
+                                                av1_obmc_tmp[dir][plane]
+                                                    [y * 128 + p.dst_x + x],
+                                            6);
+                                }
+                            }
+                        } else {
+                            const av1_u8 *mask =
+                                av1_obmc_mask(w);
+                            for (y = 0; y < h; y++) {
+                                int yy = frame_y + y;
+                                if (yy < 0 || yy >= ph) continue;
+                                for (x = 0; x < w; x++) {
+                                    int xx = frame_x + x;
+                                    int msk = mask[x];
+                                    if (xx < 0 || xx >= pw)
+                                        continue;
+                                    dst[yy * stride + xx] =
+                                        (av1_u8)av1_rnd2(
+                                            msk * dst[yy * stride + xx] +
+                                            (64 - msk) *
+                                                av1_obmc_tmp[dir][plane]
+                                                    [(p.dst_y + y) * 128 + x],
+                                            6);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            pos += step;
+        }
+    }
+}
+static int av1_tx_size_for_dims(int w, int h)
+{
+    int t;
+    for (t = 0; t <= AV1_TX64X16; t++)
+        if (av1tab_tx_size_wide[t] == w &&
+            av1tab_tx_size_high[t] == h)
+            return t;
+    return AV1_TX4X4;
+}
+static void av1_inter_predict_block(struct av1dec *d,
+                                    int mi_row, int mi_col,
+                                    int bsize,
+                                    int chroma_ref)
+{
+    struct av1_mi *m = &d->mi[mi_row][mi_col];
+    int bw_px = av1tab_block_size_wide[bsize];
+    int bh_px = av1tab_block_size_high[bsize];
+    int plane;
+    if (m->comp_type == 2)
+        av1_build_wedge_mask(bsize, m->wedge_idx,
+                             m->wedge_sign);
+    if (m->ii_mode && m->ii_wedge)
+        av1_build_wedge_mask(bsize, m->ii_wedge_idx, 0);
+    av1_dist_weights(d, m);
+    for (plane = 0; plane < 3; plane++) {
+        int ss = plane ? 1 : 0;
+        int pbsize = av1_plane_bsize(bsize, plane);
+        int w = av1tab_block_size_wide[pbsize];
+        int h = av1tab_block_size_high[pbsize];
+        int frame_x, frame_y;
+        av1_u8 *dst;
+        int dst_stride;
+        if (plane && !chroma_ref) break;
+        if (plane == 0) {
+            frame_x = mi_col * 4;
+            frame_y = mi_row * 4;
+        } else {
+            frame_x = (mi_col * 4 + (bw_px == 4 ? -4 : 0)) >> 1;
+            frame_y = (mi_row * 4 + (bh_px == 4 ? -4 : 0)) >> 1;
+        }
+        dst = av1_plane_ptr(d, plane);
+        dst_stride = av1_plane_stride(plane);
+        /* sub-8x8 chroma: per-luma-block MVs */
+        if (plane && (bw_px == 4 || bh_px == 4)) {
+            int row_start = bh_px == 4 ? -1 : 0;
+            int col_start = bw_px == 4 ? -1 : 0;
+            int sub_ok = 1, r, c;
+            for (r = row_start; r <= 0 && sub_ok; r++)
+                for (c = col_start; c <= 0; c++) {
+                    const struct av1_mi *nb =
+                        &d->mi[mi_row + r][mi_col + c];
+                    if (!av1_is_inter_mi(nb) ||
+                        nb->use_intrabc)
+                        sub_ok = 0;
+                }
+            if (sub_ok) {
+                int b4_w = bw_px >> 1, b4_h = bh_px >> 1;
+                int x, y, row = row_start;
+                for (y = 0; y < h; y += b4_h, row++) {
+                    int col = col_start;
+                    for (x = 0; x < w; x += b4_w, col++) {
+                        const struct av1_mi *nb =
+                            &d->mi[mi_row + row][mi_col + col];
+                        struct av1_pred_params p;
+                        av1_memset(&p, 0, sizeof(p));
+                        p.d = d;
+                        p.mi = nb;
+                        p.mi_row = mi_row + row;
+                        p.mi_col = mi_col + col;
+                        p.bsize = nb->bsize;
+                        p.plane = plane;
+                        p.frame_x = frame_x + x;
+                        p.frame_y = frame_y + y;
+                        p.w = b4_w;
+                        p.h = b4_h;
+                        p.dst = dst;
+                        p.dst_stride = dst_stride;
+                        p.dst_x = frame_x + x;
+                        p.dst_y = frame_y + y;
+                        p.ref_label = nb->ref_frame[0];
+                        p.mv = av1_mv_make(nb->mv_row[0],
+                                           nb->mv_col[0]);
+                        p.interp[0] = nb->interp_filt[0];
+                        p.interp[1] = nb->interp_filt[1];
+                        p.out_mode = AV1_OUT_PIXEL;
+                        p.edge_row = mi_row + row;
+                        p.edge_col = mi_col + col;
+                        p.edge_bw_mi = av1_bw_mi(nb->bsize);
+                        p.edge_bh_mi = av1_bh_mi(nb->bsize);
+                        av1_predict_one_ref(&p);
+                    }
+                }
+                continue;
+            }
+        }
+        if (m->ref_frame[1] > 0 &&
+            (m->comp_type == 2 || m->comp_type == 3)) {
+            int ref;
+            for (ref = 0; ref < 2; ref++) {
+                struct av1_pred_params p;
+                av1_memset(&p, 0, sizeof(p));
+                p.d = d;
+                p.mi = m;
+                p.mi_row = mi_row;
+                p.mi_col = mi_col;
+                p.bsize = bsize;
+                p.plane = plane;
+                p.frame_x = frame_x;
+                p.frame_y = frame_y;
+                p.w = w;
+                p.h = h;
+                p.dst = dst;
+                p.dst_stride = dst_stride;
+                p.dst_x = 0;
+                p.dst_y = 0;
+                p.ref_label = m->ref_frame[ref];
+                p.mv = av1_mv_make(m->mv_row[ref],
+                                   m->mv_col[ref]);
+                p.interp[0] = m->interp_filt[0];
+                p.interp[1] = m->interp_filt[1];
+                p.out_mode = ref == 0 ? AV1_OUT_CONV0
+                                      : AV1_OUT_CONV1;
+                p.edge_row = mi_row;
+                p.edge_col = mi_col;
+                p.edge_bw_mi = av1_bw_mi(bsize);
+                p.edge_bh_mi = av1_bh_mi(bsize);
+                av1_predict_one_ref(&p);
+            }
+            if (m->comp_type == 3 && plane == 0) {
+                int x, y;
+                for (y = 0; y < h; y++)
+                    for (x = 0; x < w; x++) {
+                        int diff = av1_rnd2(av1_abs(
+                            av1_conv_buf[0][y * 128 + x] -
+                            av1_conv_buf[1][y * 128 + x]), 4);
+                        int msk = av1_clamp(38 + diff / 16,
+                                            0, 64);
+                        if (m->mask_type) msk = 64 - msk;
+                        av1_mask_buf[y * bw_px + x] =
+                            (av1_u8)msk;
+                    }
+            }
+            {
+                int x, y, pw = av1_plane_w(d, plane);
+                int ph = av1_plane_h(d, plane);
+                for (y = 0; y < h; y++) {
+                    int yy = frame_y + y;
+                    if (yy < 0 || yy >= ph) continue;
+                    for (x = 0; x < w; x++) {
+                        int xx = frame_x + x;
+                        int msk, res;
+                        if (xx < 0 || xx >= pw) continue;
+                        if (plane == 0) {
+                            msk = av1_mask_buf[y * bw_px + x];
+                        } else {
+                            msk = av1_rnd2(
+                                av1_mask_buf[(2 * y) * bw_px + 2 * x] +
+                                av1_mask_buf[(2 * y + 1) * bw_px + 2 * x] +
+                                av1_mask_buf[(2 * y) * bw_px + 2 * x + 1] +
+                                av1_mask_buf[(2 * y + 1) * bw_px + 2 * x + 1],
+                                2);
+                        }
+                        res = (msk * av1_conv_buf[0][y * 128 + x] +
+                               (64 - msk) *
+                                   av1_conv_buf[1][y * 128 + x]) >> 6;
+                        dst[yy * dst_stride + xx] =
+                            (av1_u8)av1_clip8(
+                                av1_rnd2(res - 6144, 4));
+                    }
+                }
+            }
+        } else if (m->ref_frame[1] > 0) {
+            int ref;
+            for (ref = 0; ref < 2; ref++) {
+                struct av1_pred_params p;
+                av1_memset(&p, 0, sizeof(p));
+                p.d = d;
+                p.mi = m;
+                p.mi_row = mi_row;
+                p.mi_col = mi_col;
+                p.bsize = bsize;
+                p.plane = plane;
+                p.frame_x = frame_x;
+                p.frame_y = frame_y;
+                p.w = w;
+                p.h = h;
+                p.dst = ref == 0 ? dst
+                    : dst + frame_y * dst_stride + frame_x;
+                p.dst_stride = dst_stride;
+                p.dst_x = 0;
+                p.dst_y = 0;
+                p.ref_label = m->ref_frame[ref];
+                p.mv = av1_mv_make(m->mv_row[ref],
+                                   m->mv_col[ref]);
+                p.interp[0] = m->interp_filt[0];
+                p.interp[1] = m->interp_filt[1];
+                p.out_mode = ref == 0 ? AV1_OUT_CONV0
+                                      : AV1_OUT_COMBINE;
+                p.edge_row = mi_row;
+                p.edge_col = mi_col;
+                p.edge_bw_mi = av1_bw_mi(bsize);
+                p.edge_bh_mi = av1_bh_mi(bsize);
+                av1_predict_one_ref(&p);
+            }
+        } else {
+            struct av1_pred_params p;
+            av1_memset(&p, 0, sizeof(p));
+            p.d = d;
+            p.mi = m;
+            p.mi_row = mi_row;
+            p.mi_col = mi_col;
+            p.bsize = bsize;
+            p.plane = plane;
+            p.frame_x = frame_x;
+            p.frame_y = frame_y;
+            p.w = w;
+            p.h = h;
+            p.dst = dst;
+            p.dst_stride = dst_stride;
+            p.dst_x = frame_x;
+            p.dst_y = frame_y;
+            p.ref_label = m->ref_frame[0];
+            p.mv = av1_mv_make(m->mv_row[0], m->mv_col[0]);
+            p.interp[0] = m->interp_filt[0];
+            p.interp[1] = m->interp_filt[1];
+            p.out_mode = AV1_OUT_PIXEL;
+            p.edge_row = mi_row;
+            p.edge_col = mi_col;
+            p.edge_bw_mi = av1_bw_mi(bsize);
+            p.edge_bh_mi = av1_bh_mi(bsize);
+            av1_predict_one_ref(&p);
+        }
+        if (m->ii_mode) {
+            int x, y, pw = av1_plane_w(d, plane);
+            int ph = av1_plane_h(d, plane);
+            struct av1_mi saved = *m;
+            int intra_mode = m->ii_mode - 1;
+            int tx;
+            for (y = 0; y < h; y++)
+                for (x = 0; x < w; x++) {
+                    int xx = frame_x + x, yy = frame_y + y;
+                    av1_pred_tmp[y * 128 + x] =
+                        (xx >= 0 && xx < pw && yy >= 0 && yy < ph)
+                            ? dst[yy * dst_stride + xx] : 128;
+                }
+            m->mode = (av1_u8)(intra_mode == 3 ? AV1_SMOOTH
+                               : intra_mode);
+            m->uv_mode = m->mode;
+            m->angle_y = 0;
+            m->angle_uv = 0;
+            m->filt_intra = 0;
+            m->pal_y = 0;
+            m->pal_uv = 0;
+            m->cfl_alpha = -1;
+            tx = av1_tx_size_for_dims(w, h);
+            av1_predict_tx(d, mi_row, mi_col, bsize, plane,
+                           0, 0, tx);
+            *m = saved;
+            for (y = 0; y < h; y++) {
+                int yy = frame_y + y;
+                if (yy < 0 || yy >= ph) continue;
+                for (x = 0; x < w; x++) {
+                    int xx = frame_x + x;
+                    int msk;
+                    if (xx < 0 || xx >= pw) continue;
+                    if (m->ii_wedge) {
+                        if (plane == 0) {
+                            msk = av1_mask_buf[y * bw_px + x];
+                        } else {
+                            msk = av1_rnd2(
+                                av1_mask_buf[(2 * y) * bw_px + 2 * x] +
+                                av1_mask_buf[(2 * y + 1) * bw_px + 2 * x] +
+                                av1_mask_buf[(2 * y) * bw_px + 2 * x + 1] +
+                                av1_mask_buf[(2 * y + 1) * bw_px + 2 * x + 1],
+                                2);
+                        }
+                    } else if (intra_mode == 0) {
+                        msk = 32;
+                    } else {
+                        int scale =
+                            av1tab_ii_size_scales[pbsize];
+                        int idx;
+                        if (intra_mode == 1) idx = y * scale;
+                        else if (intra_mode == 2)
+                            idx = x * scale;
+                        else
+                            idx = av1_min(x, y) * scale;
+                        if (idx > 127) idx = 127;
+                        msk = av1tab_ii_weights1d[idx];
+                    }
+                    dst[yy * dst_stride + xx] =
+                        (av1_u8)av1_rnd2(
+                            msk * dst[yy * dst_stride + xx] +
+                            (64 - msk) *
+                                av1_pred_tmp[y * 128 + x], 6);
+                }
+            }
+        }
+        (void)ss;
+    }
+    if (m->motion_mode == 1)
+        av1_obmc_predict(d, mi_row, mi_col, bsize,
+                         chroma_ref);
+}
+static int av1_inter_decode_block(struct av1dec *d,
+                                  int mi_row, int mi_col,
+                                  int bsize, int chroma_ref)
+{
+    struct av1_mi *m = &d->mi[mi_row][mi_col];
+    int bw = av1_bw_mi(bsize), bh = av1_bh_mi(bsize);
+    int lossless = d->lossless_seg[m->seg];
+    int max_bw = av1_min(bw, d->mi_cols - mi_col);
+    int max_bh = av1_min(bh, d->mi_rows - mi_row);
+    int mu_w, mu_h, row, col, plane, rc;
+    if (max_bw <= 0 || max_bh <= 0) return 0;
+    if (lossless) {
+        int i, j;
+        for (j = 0; j < bh; j++)
+            for (i = 0; i < bw; i++) {
+                int r = mi_row + j, c = mi_col + i;
+                if (r < AV1_MI_ROWS && c < AV1_MI_COLS)
+                    d->mi[r][c].tx_size = AV1_TX4X4;
+            }
+        m->tx_size = AV1_TX4X4;
+        av1_ibc_set_txfm_ctxs(d, mi_row, mi_col, bsize,
+                              AV1_TX4X4, m->skip);
+    } else if (d->tx_mode == 2 && bsize > AV1_B4X4 &&
+               !m->skip) {
+        int max_tx = av1tab_max_txsize_rect_lookup[bsize];
+        int step_r = av1tab_tx_size_high_unit[max_tx];
+        int step_c = av1tab_tx_size_wide_unit[max_tx];
+        int idy, idx;
+        for (idy = 0; idy < bh; idy += step_r)
+            for (idx = 0; idx < bw; idx += step_c)
+                av1_ibc_read_vartx(d, mi_row, mi_col, bsize,
+                                   max_tx, 0, idy, idx,
+                                   max_bw, max_bh);
+    } else {
+        int tx = av1_bf_tx_from_mode(bsize, d->tx_mode);
+        int i, j;
+        for (j = 0; j < bh; j++)
+            for (i = 0; i < bw; i++) {
+                int r = mi_row + j, c = mi_col + i;
+                if (r < AV1_MI_ROWS && c < AV1_MI_COLS)
+                    d->mi[r][c].tx_size = (av1_u8)tx;
+            }
+        m->tx_size = (av1_u8)tx;
+        av1_ibc_set_txfm_ctxs(d, mi_row, mi_col, bsize, tx,
+                              m->skip);
+    }
+    if (m->skip)
+        av1_bf_reset_entropy(d, mi_row, mi_col, bsize,
+                             chroma_ref);
+    av1_inter_predict_block(d, mi_row, mi_col, bsize,
+                            chroma_ref);
+    if (!m->skip) {
+        mu_w = av1_min(max_bw, 16);
+        mu_h = av1_min(max_bh, 16);
+        for (row = 0; row < max_bh; row += mu_h) {
+            for (col = 0; col < max_bw; col += mu_w) {
+                for (plane = 0; plane < 3; plane++) {
+                    int ss, max_tx, stepr, stepc;
+                    int unit_w, unit_h, blk_row, blk_col;
+                    int plane_max_bw, plane_max_bh;
+                    if (plane && !chroma_ref) break;
+                    ss = plane ? 1 : 0;
+                    if (lossless)
+                        max_tx = AV1_TX4X4;
+                    else if (plane == 0)
+                        max_tx =
+                            av1tab_max_txsize_rect_lookup[bsize];
+                    else
+                        max_tx = av1_bf_max_uv_txsize(bsize);
+                    stepr = av1tab_tx_size_high_unit[max_tx];
+                    stepc = av1tab_tx_size_wide_unit[max_tx];
+                    unit_h = av1_rnd2(
+                        av1_min(mu_h + row, max_bh), ss);
+                    unit_w = av1_rnd2(
+                        av1_min(mu_w + col, max_bw), ss);
                     plane_max_bw = av1_rnd2(max_bw, ss);
                     plane_max_bh = av1_rnd2(max_bh, ss);
                     for (blk_row = row >> ss;
