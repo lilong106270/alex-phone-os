@@ -314,9 +314,10 @@ if [ "$BUILD_UI" = "1" ]; then
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c aacdec.c -o aacdec.o
   # WEBGL-S1: software WebGL joins the same float group
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c webgl.c -o webgl.o
+  $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c wasm.c -o wasm.o
   $CC $CFLAGS $EXTRA_CFLAGS -c js_tramp.S -o js_tramp.o
   LIBGCC=$(aarch64-linux-gnu-gcc -print-libgcc-file-name)
-  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o opusdec.o opus_silk.o opus_celt.o vorbisdec.o flacdec.o aacdec.o webgl.o js_tramp.o $LIBGCC"
+  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o opusdec.o opus_silk.o opus_celt.o vorbisdec.o flacdec.o aacdec.o webgl.o wasm.o js_tramp.o $LIBGCC"
 fi
 $LD -T $LDSCRIPT $OBJS -o $OUTELF
 $OBJCOPY -O binary $OUTELF $OUTIMG

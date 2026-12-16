@@ -1862,6 +1862,19 @@ extern int dom_canvas_get_pixels(int node, int x, int y,
 /* WEBGL-S1: software WebGL 1.0 subset (webgl.c) */
 extern void webgl_install_classes(JSContext *ctx,
                                   JSRuntime *rt);
+/* WASM-S1: WebAssembly JS API (wasm.c) */
+extern void wasm_install_classes(JSContext *ctx,
+                                 JSRuntime *rt);
+extern void wasm_end_page(JSContext *ctx);
+extern void *wasm_live_table(int *size);
+int js_deadline_exceeded(void)
+{
+    if (g_js_deadline && js_host_millis() > g_js_deadline) {
+        g_js_interrupted = 1;
+        return 1;
+    }
+    return 0;
+}
 extern JSValue webgl_get_context(JSContext *ctx, int node,
                                  JSValueConst canvas_el);
 extern void webgl_end_page(JSContext *ctx);
@@ -8195,6 +8208,8 @@ static void js_dom_install_classes(JSContext *ctx)
     JS_SetClassProto(ctx, g_cx_class_id, proto);
     /* WEBGL-S1: WebGLRenderingContext + object classes */
     webgl_install_classes(ctx, g_rt);
+    /* WASM-S1: WebAssembly namespace */
+    wasm_install_classes(ctx, g_rt);
     /* CANVAS-S2: gradient / pattern / ImageData / Blob */
     {
         JSValue glob = JS_GetGlobalObject(ctx);
@@ -17346,6 +17361,7 @@ void js_end_page(void)
         }
         js_mse_end_page(g_ctx);
         webgl_end_page(g_ctx);
+        wasm_end_page(g_ctx);
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -17423,6 +17439,7 @@ static struct js_live_ent js_live_ents[] = {
     JS_LIVE_ENT(g_srcobj),
     JS_LIVE_ENT(g_srcobj_filled),
     { 0, 0 }, /* WEBGL-S1 table, filled at first save */
+    { 0, 0 }, /* WASM-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -17437,9 +17454,13 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 static int js_live_total(void)
 {
     int i, off = 0;
+    if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
+        js_live_ents[JS_LIVE_NENT - 2].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;

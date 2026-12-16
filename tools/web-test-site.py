@@ -6145,6 +6145,132 @@ setTimeout(function() {
 # (red|blue, green strip from t=2, moving white box)
 # + AAC 440 Hz; bad6.mp4 = Main10, refused.  JS swaps
 # src after the hev1 leg: demo6h.mp4 (hvc1 + AAC).
+# WASM-S1 fixture: base64 of state/wasm-s1/fixture.wasm
+# (fixture.wat: fib/sieve/memtest/callback/bump/big/
+# fcalc/pair/trapdiv/sumloop, memory+table+global,
+# import env.log + env.g, data segment "WASM!")
+WASM_B64 = "AGFzbQEAAAABGgVgAX8Bf2AAAX9gAX4BfmABfAF8YAF/An9/AhQCA2VudgNsb2cAAANlbnYBZwN/AAMLCgAAAQABAgMEAAAEBAFwAAQFBAEBAQQGBwF/AUHkAAsHYAwDbWVtAgADdGFiAQADZmliAAEFc2lldmUAAgdtZW10ZXN0AAMIY2FsbGJhY2sABARidW1wAAUDYmlnAAYFZmNhbGMABwRwYWlyAAgHdHJhcGRpdgAJB3N1bWxvb3AACgkHAQBBAAsBAQqUAgocACAAQQJIBH8gAAUgAEEBaxABIABBAmsQAWoLC10BA39BAEEAIAD8CwBBAiEBAkADQCABIABODQEgAS0AAEUEQCADQQFqIQMgASABbCECAkADQCACIABODQEgAkEBOgAAIAIgAWohAgwACwsLIAFBAWohAQwACwsgAwssAEHoB0H4rNGRATYCAEHwB0KIjpiowOCAgQE3AwBB6AcoAgBB8AcpAwCnagsJACAAEAAjAGoLCwAjAUEBaiQBIwELCwAgAEKHlOvcA34LEgAgACAAokQAAAAAAAAwQKCfCwkAIAAgACAAbAsHAEEKIABtCyMBAn8CQANAIAEgAEoNASACIAFqIQIgAUEBaiEBDAALCyACCwsMAQBB0A8LBVdBU00h"
+WASM_PAGE = """<!DOCTYPE html>
+<html><head><title>Wasm Page</title></head>
+<body style="background:#102030;color:#ffffff">
+<h1>WebAssembly</h1>
+<div id="out" style="font-size:40px">running</div>
+<script>
+function b64bytes(s) {
+  var T = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" +
+          "abcdefghijklmnopqrstuvwxyz0123456789+/";
+  var out = [], i, v = 0, bits = 0;
+  for (i = 0; i < s.length; i++) {
+    var c = T.indexOf(s[i]);
+    if (c < 0) continue;
+    v = (v << 6) | c; bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((v >> bits) & 255);
+    }
+  }
+  return new Uint8Array(out);
+}
+function ck(name, cond) {
+  console.log("WASM " + name + "=" + (cond ? "ok" : "FAIL"));
+  return cond;
+}
+var bytes = b64bytes("AGFzbQEAAAABGgVgAX8Bf2AAAX9gAX4BfmABfAF8YAF/An9/AhQCA2VudgNsb2cAAANlbnYBZwN/AAMLCgAAAQABAgMEAAAEBAFwAAQFBAEBAQQGBwF/AUHkAAsHYAwDbWVtAgADdGFiAQADZmliAAEFc2lldmUAAgdtZW10ZXN0AAMIY2FsbGJhY2sABARidW1wAAUDYmlnAAYFZmNhbGMABwRwYWlyAAgHdHJhcGRpdgAJB3N1bWxvb3AACgkHAQBBAAsBAQqUAgocACAAQQJIBH8gAAUgAEEBaxABIABBAmsQAWoLC10BA39BAEEAIAD8CwBBAiEBAkADQCABIABODQEgAS0AAEUEQCADQQFqIQMgASABbCECAkADQCACIABODQEgAkEBOgAAIAIgAWohAgwACwsLIAFBAWohAQwACwsgAwssAEHoB0H4rNGRATYCAEHwB0KIjpiowOCAgQE3AwBB6AcoAgBB8AcpAwCnagsJACAAEAAjAGoLCwAjAUEBaiQBIwELCwAgAEKHlOvcA34LEgAgACAAokQAAAAAAAAwQKCfCwkAIAAgACAAbAsHAEEKIABtCyMBAn8CQANAIAEgAEoNASACIAFqIQIgAUEBaiEBDAALCyACCwsMAQBB0A8LBVdBU00h");
+var okc = 0;
+try {
+  ck("validate", WebAssembly.validate(bytes) === true);
+  ck("validate-bad", WebAssembly.validate(
+    new Uint8Array([0,1,2,3])) === false);
+  var mod = new WebAssembly.Module(bytes);
+  ck("module", mod instanceof WebAssembly.Module);
+  var ex = WebAssembly.Module.exports(mod);
+  var im = WebAssembly.Module.imports(mod);
+  ck("exports", ex.length === 12 && ex[0].name === "mem");
+  ck("imports", im.length === 2 && im[0].module === "env" &&
+     im[0].name === "log" && im[0].kind === "function");
+  var inst = new WebAssembly.Instance(mod, {env: {
+    log: function (x) { return x * 2; }, g: 7}});
+  var e = inst.exports;
+  ck("fib", e.fib(20) === 6765);
+  ck("sieve", e.sieve(1000) === 168);
+  ck("memtest", (e.memtest() >>> 0) === 0x173a5d80);
+  var u8 = new Uint8Array(e.mem.buffer);
+  ck("data-seg", u8[2000] === 87 && u8[2004] === 33);
+  u8[3000] = 0x5a;
+  ck("mem-js-write", new Uint8Array(e.mem.buffer)[3000] === 0x5a);
+  ck("callback", e.callback(10) === 27);
+  ck("bump", e.bump() === 101 && e.bump() === 102);
+  ck("big", e.big(123456789n) === 123456789864197523n);
+  ck("fcalc", e.fcalc(3) === 5);
+  var pr = e.pair(9);
+  ck("pair", pr[0] === 9 && pr[1] === 81);
+  var trapped = false;
+  try { e.trapdiv(0); } catch (err) {
+    trapped = err instanceof WebAssembly.RuntimeError;
+  }
+  ck("trap", trapped);
+  var oldbuf = e.mem.buffer;
+  var oldpages = e.mem.grow(1);
+  ck("grow", oldpages === 1 &&
+     e.mem.buffer.byteLength === 131072 &&
+     oldbuf.byteLength === 0);
+  ck("table", e.tab.length === 4 &&
+     e.tab.get(0)(10) === 55 && e.tab.get(1) === null);
+  e.tab.set(1, e.fib);
+  ck("table-set", e.tab.get(1) === e.fib);
+  ck("table-grow", e.tab.grow(2) === 4 && e.tab.length === 6);
+  var g = new WebAssembly.Global({value: "i32", mutable: true}, 41);
+  g.value = g.value + 1;
+  ck("global-obj", g.value === 42);
+  var mem = new WebAssembly.Memory({initial: 1, maximum: 2});
+  ck("memory-obj", mem.buffer.byteLength === 65536 &&
+     mem.grow(1) === 1 && mem.buffer.byteLength === 131072);
+  var tab = new WebAssembly.Table({element: "externref",
+                                   initial: 2});
+  var marker = {x: 1};
+  tab.set(0, marker);
+  ck("externref", tab.get(0) === marker && tab.get(1) === null);
+  var compileErr = false;
+  try { new WebAssembly.Module(new Uint8Array([0,1,2])); }
+  catch (err) {
+    compileErr = err instanceof WebAssembly.CompileError;
+  }
+  ck("compile-error", compileErr);
+  var linkErr = false;
+  try { new WebAssembly.Instance(mod, {env: {}}); }
+  catch (err) {
+    linkErr = err instanceof WebAssembly.LinkError;
+  }
+  ck("link-error", linkErr);
+  var t0 = Date.now();
+  var sum = e.sumloop(500000);
+  var dt = Date.now() - t0;
+  console.log("WASM PERF sumloop500000=" + sum + " ms=" + dt);
+  ck("sumloop", sum === ((500000 * 500001 / 2) | 0));
+  document.getElementById("out").textContent =
+    "fib(20)=" + e.fib(20) + " primes=" + e.sieve(1000);
+} catch (err) {
+  console.log("WASM EXC " + err);
+}
+WebAssembly.compile(bytes).then(function (m) {
+  ck("compile-async", m instanceof WebAssembly.Module);
+  return WebAssembly.instantiate(bytes, {env: {
+    log: function (x) { return x + 1; }, g: 1}});
+}).then(function (r) {
+  ck("instantiate-async",
+     r.instance.exports.callback(10) === 12);
+  return WebAssembly.instantiateStreaming(
+    fetch("fixture.wasm"), {env: {
+      log: function (x) { return x + 2; }, g: 2}});
+}).then(function (r) {
+  ck("streaming", r.instance.exports.fib(15) === 610);
+  console.log("WASM DONE");
+}).catch(function (err) {
+  console.log("WASM ASYNC-EXC " + err);
+  console.log("WASM DONE");
+});
+</script>
+</body></html>"""
 VIDEO6 = """<!DOCTYPE html>
 <html><head><title>Video6 Page</title></head>
 <body>
@@ -30195,6 +30321,7 @@ ROUTES = {
                     "/video4.html": (200, VIDEO4),
                     "/video5.html": (200, VIDEO5),
                     "/video6.html": (200, VIDEO6),
+                    "/wasm.html": (200, WASM_PAGE),
     "/index.html": (200, INDEX),
     "/page2.html": (200, PAGE2),
     "/style.html": (200, STYLE),
@@ -30642,7 +30769,7 @@ class Handler(BaseHTTPRequestHandler):
                     "/inter4.webm", "/demo5.webm",
                     "/demo5.mp4", "/bad5.webm",
                     "/demo6.mp4", "/demo6h.mp4",
-                    "/bad6.mp4"):
+                    "/bad6.mp4", "/fixture.wasm"):
             body, ctype = {
                 "/demo.webm": (DEMO_WEBM, "video/webm"),
                 "/poster.png": (POSTER_PNG, "image/png"),
@@ -30663,6 +30790,9 @@ class Handler(BaseHTTPRequestHandler):
                 "/demo6.mp4": (DEMO6_MP4, "video/mp4"),
                 "/demo6h.mp4": (DEMO6H_MP4, "video/mp4"),
                 "/bad6.mp4": (BAD6_MP4, "video/mp4"),
+                "/fixture.wasm": (
+                    __import__("base64").b64decode(WASM_B64),
+                    "application/wasm"),
             }[path]
             self._log(200)
             self.send_response(200)
