@@ -11,9 +11,11 @@
  * (TrackNumber/Type/CodecID, Video PixelWidth/Height),
  * Cluster (Timestamp, SimpleBlock, BlockGroup>Block).
  * Block lacing: none, Xiph, fixed-size and EBML lace
- * are all split. The video track must be V_VP8 or
- * V_VP9 (VIDEO-S3) - V_MPEG4/ISO/AVC and anything
- * else is refused
+ * are all split. The video track must be V_VP8,
+ * V_VP9 (VIDEO-S3) or V_AV1 (VIDEO-S4, its
+ * CodecPrivate - the AV1CodecConfigurationRecord -
+ * located via video_priv_off/len) -
+ * V_MPEG4/ISO/AVC and anything else is refused
  * (-2), never misdecoded. OPUS-S1: an A_OPUS audio
  * track's packets are indexed into a second table
  * (webm_parse_av) with the OpusHead from CodecPrivate
@@ -29,7 +31,8 @@
  * Unknown-size Segment/Cluster (the streaming muxer
  * form) is handled by scanning to the parent's end.
  *
- * Errors: 0 ok; -1 not EBML/WebM; -2 no VP8/VP9 track;
+ * Errors: 0 ok; -1 not EBML/WebM; -2 no VP8/VP9/AV1
+ * track;
  * -3 truncated / malformed; -4 frame table full
  * (frames beyond the cap are dropped, info.nframes
  * still reports the stored count; duration is then
@@ -63,7 +66,11 @@ struct webm_info {
     int nframes;     /* frames stored in the table */
     int has_audio;   /* an audio track exists */
     int audio_codec; /* 0 none, 1 vorbis, 2 opus, 3 other */
-    int video_codec; /* 8 = V_VP8, 9 = V_VP9 */
+    int video_codec; /* 8 = V_VP8, 9 = V_VP9,
+                        11 = V_AV1 (VIDEO-S4) */
+    int video_priv_off;/* VIDEO-S4: CodecPrivate
+                          offset (AV1 config record) */
+    int video_priv_len;/* CodecPrivate length, 0 none */
     /* OPUS-S1 audio index (webm_parse_av only) */
     int naudio;        /* opus packets stored */
     int audio_trunc;   /* packet table filled */
@@ -270,7 +277,7 @@ struct webm_ctx {
     struct webm_frame *aframes; /* OPUS-S1 audio index */
     int maxaframes;
     struct webm_info *info;
-    int vtrack;      /* VP8 track number, -1 none yet */
+    int vtrack;      /* video track number, -1 none */
     int atrack;      /* claimed audio track, -1 none */
     int saw_vtrack;  /* any video track seen */
     int tracks_complete; /* MEDIA-S3: Tracks element
@@ -507,12 +514,22 @@ static void webm_walk_track(struct webm_ctx *c, int off,
         c->saw_vtrack = 1;
         if (codec && c->vtrack < 0 &&
             (webm_streq(codec, codec_len, "V_VP8") ||
-             webm_streq(codec, codec_len, "V_VP9"))) {
+             webm_streq(codec, codec_len, "V_VP9") ||
+             webm_streq(codec, codec_len, "V_AV1"))) {
             c->vtrack = number;
             c->info->w = w;
             c->info->h = h;
             c->info->video_codec =
-                codec[4] == '9' ? 9 : 8;
+                codec[2] == 'A' ? 11
+                : codec[4] == '9' ? 9 : 8;
+            /* VIDEO-S4: AV1 CodecPrivate is the
+               AV1CodecConfigurationRecord */
+            if (c->info->video_codec == 11 &&
+                priv && priv_len > 0) {
+                c->info->video_priv_off =
+                    (int)(priv - c->data);
+                c->info->video_priv_len = priv_len;
+            }
         }
     } else if (type == 2) { /* audio */
         c->info->has_audio = 1;

@@ -6296,6 +6296,29 @@ static int js_mime_tok_eq(const char *a, int alen,
     }
     return b[alen] == 0;
 }
+/* VIDEO-S4: AV1 codec token, the supported subset
+   only - bare "av01", or av01.0.<level+tier>.08
+   (profile 0, 8-bit; further fields tolerated).
+   Profile 1/2 (av01.1./av01.2.) and 10/12-bit
+   refuse, matching av1dec.h. */
+static int js_av1_codec_ok(const char *t, int tl)
+{
+    int i;
+    if (js_mime_tok_eq(t, tl, "av01"))
+        return 1;
+    if (tl < 12 || !js_mime_tok_eq(t, 7, "av01.0."))
+        return 0;
+    /* level+tier field up to the next dot */
+    i = 7;
+    while (i < tl && t[i] != '.')
+        i++;
+    if (i == 7 || i + 3 > tl)
+        return 0;
+    /* bit depth field must be exactly 08 */
+    if (t[i + 1] != '0' || t[i + 2] != '8')
+        return 0;
+    return i + 3 == tl || t[i + 3] == '.';
+}
 static JSValue js_el_media_canplay(JSContext *ctx,
                                    JSValueConst t,
                                    int argc,
@@ -6434,15 +6457,17 @@ static JSValue js_el_media_canplay(JSContext *ctx,
             answer = implied ? "probably" : "maybe";
             goto done;
         }
-        /* every listed codec must be supported; webm
-           additionally needs vp8 or vp9 present (an
-           audio-only webm does not play in <video>
-           here). VIDEO-S3: vp09.00.* (profile 0) in
-           webm counts as vp9; other vp09 profiles
-           and vp09 in mp4 refuse. */
+        /* every listed codec must be supported; a
+           video element additionally needs a video
+           codec present (an audio-only stream does
+           not play in <video> here). VIDEO-S3:
+           vp09.00.* (profile 0) in webm counts as
+           vp9; other vp09 profiles and vp09 in mp4
+           refuse. VIDEO-S4: av01 profile 0 8-bit
+           counts in webm and mp4 alike. */
         {
-            int saw_vp8 = 0, saw_avc1 = 0, ok = 1,
-                pos = 0;
+            int saw_vp8 = 0, saw_avc1 = 0, saw_av1 = 0,
+                ok = 1, pos = 0;
             while (pos <= clen) {
                 int end = pos, a, b, found = 0;
                 while (end < clen && codecs[end] != ',')
@@ -6510,6 +6535,13 @@ static JSValue js_el_media_canplay(JSContext *ctx,
                         js_mime_tok_eq(codecs + a, b - a,
                                        "avc1"))
                         saw_avc1 = 1;
+                    if ((allowed == webm_codecs ||
+                         allowed == mp4_codecs) &&
+                        js_av1_codec_ok(codecs + a,
+                                        b - a)) {
+                        found = 1;
+                        saw_av1 = 1;
+                    }
                     if (!found)
                         ok = 0;
                 }
@@ -6518,7 +6550,7 @@ static JSValue js_el_media_canplay(JSContext *ctx,
                 pos = end + 1;
             }
             if (ok && (!is_video || saw_vp8 ||
-                       saw_avc1))
+                       saw_avc1 || saw_av1))
                 answer = "probably";
         }
     }
@@ -7026,6 +7058,11 @@ static int js_mse_mime_kind(const char *mime)
                 if (kind == 1) {
                     if (aac)
                         ok = 1;
+                    /* VIDEO-S4: av01 profile 0 8-bit */
+                    if (js_av1_codec_ok(t, tl)) {
+                        ok = 1;
+                        saw_video = 1;
+                    }
                     if (js_mime_tok_eq(t, tl, "avc1")) {
                         ok = 1;
                         saw_video = 1;
@@ -7057,6 +7094,10 @@ static int js_mse_mime_kind(const char *mime)
                 } else if (kind == 2) {
                     if (opus || vorbis)
                         ok = 1;
+                    if (js_av1_codec_ok(t, tl)) {
+                        ok = 1;
+                        saw_video = 1;
+                    }
                     if (js_mime_tok_eq(t, tl, "vp8") ||
                         js_mime_tok_eq(t, tl, "vp9") ||
                         (tl >= 7 &&

@@ -3860,6 +3860,7 @@ static void uninstall_app(int slot)
 #include "mp4dec.h"  /* VIDEO-S2 */
 #include "h264dec.h" /* VIDEO-S2 */
 #include "vp9dec.h"  /* VIDEO-S3 */
+#include "av1dec.h"  /* VIDEO-S4 */
 #include "ime_data.h" /* IME-S1: generated pinyin dictionary */
 #include "gif_test_data.h"
 #include "gifanim_test_data.h"
@@ -21980,12 +21981,16 @@ struct web_media {
     int pw, ph;      /* poster size, 0 = no poster */
     char poster_url[WEB_URL_MAX];
     int vcodec;     /* 8 = VP8/WebM, 9 = H.264/MP4,
-                       10 = VP9/WebM (VIDEO-S3) */
+                       10 = VP9/WebM (VIDEO-S3),
+                       11 = AV1/WebM+MP4 (VIDEO-S4) */
     int vshown_ms;  /* H.264: pts of shown frame */
     int vpend_ms;   /* H.264: pts held in scratch,
                        -1 = none */
     int vfinished;  /* H.264: stream flushed */
-    int vavcc_off, vavcc_len; /* avcC in source */
+    int vavcc_off, vavcc_len; /* avcC (H.264) or AV1
+                                 config record (WebM
+                                 CodecPrivate / MP4
+                                 av1C) in source */
     int vlen_size;  /* NAL length size 1/2/4 */
     int vaudio;      /* OPUS-S1: opus track decoded
                         into web_media_pcm[idx]
@@ -22055,6 +22060,7 @@ static struct webm_frame /* OPUS-S1 audio index */
 static struct vp8dec web_video_dec[WEB_MAXVIDEO];
 static struct h264dec web_video_h264[WEB_MAXVIDEO];
 static struct vp9dec web_video_vp9[WEB_MAXVIDEO];
+static struct av1dec web_video_av1[WEB_MAXVIDEO];
 static u16 web_video_scratch[VP8DEC_MAXW *
                              VP8DEC_MAXH];
 static u16 web_video_frame[WEB_MAXVIDEO]
@@ -41109,6 +41115,12 @@ void dom_tag_name(int n, char *buf, int cap);
    the same way; VP9 profile 1/2/3 and 10/12-bit
    are refused by the decoder, HEVC and VP9-in-MP4
    by the demuxers.
+   VIDEO-S4: AV1 profile 0 8-bit 4:2:0 intra
+   (av1dec.h) plays the same way from WebM (V_AV1)
+   and MP4 (av01); profile 1/2, 10/12-bit and
+   inter frames are refused by the decoder
+   (rc=-2 -> decerr/error, stated boundary: an
+   inter GOP shows its key frame, then errors).
    Seek re-decodes from the nearest keyframe at or
    before the target. */
 static void web_video_perf_marker(int idx)
@@ -41272,7 +41284,16 @@ static int web_video_decode_to(int idx, int target_ms)
                 k = i;
         if (M->vcodec == 10)
             vp9dec_reset(&web_video_vp9[M->vslot]);
-        else
+        else if (M->vcodec == 11) {
+            av1dec_reset(&web_video_av1[M->vslot]);
+            /* extradata re-applied after reset, the
+               avcC rule (streaming re-demux / seek) */
+            if (M->vavcc_len > 0)
+                av1dec_extradata(
+                    &web_video_av1[M->vslot],
+                    web_media_src[idx] + M->vavcc_off,
+                    M->vavcc_len);
+        } else
             vp8dec_reset(&web_video_dec[M->vslot]);
         M->vnext = k;
         M->vshown = -1;
@@ -41290,6 +41311,12 @@ static int web_video_decode_to(int idx, int target_ms)
                 &web_video_vp9[M->vslot],
                 web_media_src[idx] + F->off,
                 F->len, web_video_frame[M->vslot],
+                VP8DEC_MAXW, &w, &h, &key);
+        else if (M->vcodec == 11)
+            rc = av1dec_decode(
+                &web_video_av1[M->vslot],
+                web_media_src[idx] + F->off,
+                (int)F->len, web_video_frame[M->vslot],
                 VP8DEC_MAXW, &w, &h, &key);
         else
             rc = vp8dec_decode(
@@ -41321,7 +41348,8 @@ static int web_video_decode_to(int idx, int target_ms)
             u_putc('\n');
             return rc;
         }
-        /* rc == 1: invisible (altref) frame */
+        /* rc == 1: invisible (altref/show_existing-
+           less) frame */
     }
     if (!M->vvalid && M->vnext < M->vframes &&
         M->vnext == 0) {
@@ -41953,8 +41981,20 @@ static void web_video_demux_prefix(int idx)
     M->audio_channels = info.audio_channels;
     M->audio_preskip = info.audio_preskip;
     M->audio_gain_q8 = info.audio_gain_q8;
-    M->vcodec = is_mp4 ? 9
-                : info.video_codec == 9 ? 10 : 8;
+    /* VIDEO-S4: MP4 avc1 -> 9, av01 -> 11; WebM
+       V_VP8 -> 8, V_VP9 -> 10, V_AV1 -> 11 (the
+       demuxer codes 8/9/11, ui renumbers VP9) */
+    M->vcodec = is_mp4
+                    ? (info.video_codec == 11 ? 11 : 9)
+                    : info.video_codec == 11 ? 11
+                    : info.video_codec == 9 ? 10 : 8;
+    if (!is_mp4 && info.video_codec == 11) {
+        /* AV1 config record rides the avcC slot;
+           MP4 av01 already landed there via
+           minfo.avcc_off/len above */
+        M->vavcc_off = info.video_priv_off;
+        M->vavcc_len = info.video_priv_len;
+    }
     if (info.nframes > 0)
         last_t = web_video_frames[M->vslot]
                                  [info.nframes - 1]
@@ -42022,7 +42062,14 @@ static void web_video_demux_prefix(int idx)
         web_video_audio_decode(idx);
         if (M->vcodec == 10)
             vp9dec_init(&web_video_vp9[M->vslot]);
-        else if (M->vcodec == 8)
+        else if (M->vcodec == 11) {
+            av1dec_init(&web_video_av1[M->vslot]);
+            if (M->vavcc_len > 0)
+                av1dec_extradata(
+                    &web_video_av1[M->vslot],
+                    web_media_src[idx] + M->vavcc_off,
+                    M->vavcc_len);
+        } else if (M->vcodec == 8)
             vp8dec_init(&web_video_dec[M->vslot]);
         M->fmt = M->vcodec;
         u_puts("UI MEDIA load i=");
@@ -42250,7 +42297,16 @@ static void web_video_seek_jump(int idx, int ms)
 {
     struct web_media *M = &web_medias[idx];
     int i, rc;
-    if (M->vcodec == 9 && M->vframes > 0) {
+    /* MP4 (H.264, or AV1 by ftyp sniff - vcodec 11
+       is shared with WebM): exact keyframe range
+       from the sample table */
+    if ((M->vcodec == 9 ||
+         (M->vcodec == 11 &&
+          web_media_src[idx][4] == 'f' &&
+          web_media_src[idx][5] == 't' &&
+          web_media_src[idx][6] == 'y' &&
+          web_media_src[idx][7] == 'p')) &&
+        M->vframes > 0) {
         struct webm_frame *fr =
             web_video_frames[M->vslot];
         int k = 0, from, to;
@@ -42272,7 +42328,9 @@ static void web_video_seek_jump(int idx, int ms)
             web_video_demux_prefix(idx);
         return;
     }
-    if (M->vcodec != 8 && M->vcodec != 10)
+    /* WebM (VP8/VP9/AV1): byte-estimate jump */
+    if (M->vcodec != 8 && M->vcodec != 10 &&
+        M->vcodec != 11)
         return;
     if (M->dl_total <= 0 || M->dur_ms <= 0 ||
         M->init_len <= 0 ||
