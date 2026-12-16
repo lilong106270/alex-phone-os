@@ -30302,6 +30302,158 @@ kaig+Uf38tIArYDRZ7uHIyAAAAAZAgHhgidSV9xjhGmoj7CAkJUkNmED7gBeQAAAABkAAeFG9VX0
 iwgI01COYYCRrzOeYQQUAGpAAAAAGQAB4WbVdfSLCEjTUI5hgJGvM55hBBQAakAAAAAZAAHhoi3X
 9xhARpqAjmGAka8znmEEFABqQA==""")
 
+
+# SW-S1 fixture: service worker + cache storage.
+# /sw.js serves v1 or v2 (driver flips via /swctl?ver=);
+# v1 skipWaiting in install, v2 waits for a message.
+# /swpage.html phases via ?p= (1 register, 2 controlled,
+# 3 update+waiting+skip, 4 v2 active, 5 boot2+unregister,
+# no p = offline cache-served page).
+SW_VER = [1]
+SW_JS_V1 = """var V="v1",C="swcache-v1";
+self.addEventListener("install",function(e){
+ e.waitUntil(caches.open(C).then(function(c){
+  return c.addAll(["/swpage.html","/swdata.txt"]);
+ }).then(function(){return self.skipWaiting();}));
+});
+self.addEventListener("activate",function(e){
+ e.waitUntil(caches.keys().then(function(ks){
+  return Promise.all(ks.filter(function(k){
+   return k!==C;
+  }).map(function(k){return caches.delete(k);}));
+ }).then(function(){return self.clients.claim();}));
+});
+self.addEventListener("fetch",function(e){
+ var u=e.request.url;
+ if(u.indexOf("/swrewrite")>=0){
+  e.respondWith(new Response("REWRITTEN-"+V,{
+   headers:{"Content-Type":"text/plain","X-SW":V}}));
+  return;
+ }
+ if(e.request.mode==="navigate"||
+    u.indexOf("/swdata.txt")>=0){
+  e.respondWith(caches.match(e.request).then(
+   function(r){return r||fetch(e.request);}));
+ }
+});
+self.addEventListener("message",function(e){
+ if(e.data&&e.data.cmd==="skip")self.skipWaiting();
+});
+"""
+SW_JS_V2 = SW_JS_V1.replace('V="v1"', 'V="v2"').replace(
+    'C="swcache-v1"', 'C="swcache-v2"').replace(
+    '}).then(function(){return self.skipWaiting();}));',
+    '}));')
+SW_DATA = "SW-DATA-0123456789"
+SW_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>SW Page</title></head><body>
+<h1>Service Worker</h1><div id="out"></div>
+<script>
+var P=(location.search.match(/p=(\\d)/)||[])[1]||"off";
+function ok(n,c){console.log("SW p"+P+" "+n+"="+(c?"ok":"FAIL"));}
+function done(){console.log("SW DONE p="+P);}
+function waitFor(fn,ms){return new Promise(function(res){
+ var t0=Date.now();(function poll(){
+  var v;try{v=fn();}catch(e){v=null;}
+  if(v)return res(v);
+  if(Date.now()-t0>ms)return res(null);
+  setTimeout(poll,100);})();});}
+function rewrite(){return fetch("/swrewrite").then(
+ function(r){return r.text().then(function(t){
+  return {t:t,h:r.headers.get("x-sw")};});});}
+async function main(){
+ ok("api",!!(navigator.serviceWorker&&window.caches));
+ if(P==="1"){
+  ok("nocontroller",!navigator.serviceWorker.controller);
+  var reg=await navigator.serviceWorker.register("/sw.js");
+  ok("scope",/\\/$/.test(reg.scope));
+  ok("active",!!(reg.active&&
+     reg.active.state==="activated"));
+  var ctl=await waitFor(function(){
+   return navigator.serviceWorker.controller;},4000);
+  ok("claimed",!!ctl);
+  var ks=await caches.keys();
+  ok("cachenames",ks.join(",")==="swcache-v1");
+  var c=await caches.open("swcache-v1");
+  var m=await c.match("/swdata.txt");
+  ok("cachematch",!!m&&(await m.text())===
+     "SW-DATA-0123456789");
+  var cks=await c.keys();
+  ok("cachekeys",cks.length===2);
+  var rw=await rewrite();
+  ok("rewrite",rw.t==="REWRITTEN-v1"&&rw.h==="v1");
+  var d=await (await fetch("/swdata.txt")).text();
+  ok("fetchcache",d==="SW-DATA-0123456789");
+  await c.put("/swcustom.txt",
+   new Response("CUSTOM-1"));
+  var cm=await caches.match("/swcustom.txt");
+  ok("pageput",!!cm&&(await cm.text())==="CUSTOM-1");
+  ok("pagedel",await c.delete("/swcustom.txt"));
+  ok("pagedelgone",!(await caches.match("/swcustom.txt")));
+ }else if(P==="2"){
+  ok("controller",!!navigator.serviceWorker.controller);
+  var reg2=await navigator.serviceWorker
+   .getRegistration();
+  ok("getreg",!!(reg2&&reg2.active));
+  var ready=await navigator.serviceWorker.ready;
+  ok("ready",!!(ready&&ready.active));
+  var rw2=await rewrite();
+  ok("rewrite",rw2.t==="REWRITTEN-v1");
+ }else if(P==="3"){
+  var reg3=await navigator.serviceWorker
+   .getRegistration();
+  ok("waiting",!!(reg3&&reg3.waiting));
+  var rw3=await rewrite();
+  ok("stillv1",rw3.t==="REWRITTEN-v1");
+  var cc=0;
+  navigator.serviceWorker.addEventListener(
+   "controllerchange",function(){cc++;});
+  reg3.waiting.postMessage({cmd:"skip"});
+  var act=await waitFor(function(){
+   return reg3.active&&!reg3.waiting&&cc>0
+    ?reg3.active:null;},5000);
+  ok("skipped",!!act);
+  var rw3b=await rewrite();
+  ok("nowv2",rw3b.t==="REWRITTEN-v2"&&rw3b.h==="v2");
+  var ks3=await caches.keys();
+  ok("cachev2only",ks3.join(",")==="swcache-v2");
+ }else if(P==="4"){
+  ok("controller",!!navigator.serviceWorker.controller);
+  var rw4=await rewrite();
+  ok("rewrite",rw4.t==="REWRITTEN-v2");
+  var ks4=await caches.keys();
+  ok("cachenames",ks4.join(",")==="swcache-v2");
+ }else if(P==="5"){
+  ok("controller",!!navigator.serviceWorker.controller);
+  var rw5=await rewrite();
+  ok("rewrite",rw5.t==="REWRITTEN-v2");
+  var reg5=await navigator.serviceWorker
+   .getRegistration();
+  ok("unregister",await reg5.unregister());
+  var gone=await navigator.serviceWorker
+   .getRegistration();
+  ok("reggone",!gone);
+  var ks5=await caches.keys();
+  ok("cachekept",ks5.indexOf("swcache-v2")>=0);
+ }else{
+  ok("controller",!!navigator.serviceWorker.controller);
+  var rwo=await rewrite();
+  ok("rewrite",rwo.t==="REWRITTEN-v2");
+  var dto=await (await fetch("/swdata.txt")).text();
+  ok("fetchcache",dto==="SW-DATA-0123456789");
+  var mo=await caches.match("/swpage.html");
+  ok("pagematch",!!mo);
+ }
+ done();
+}
+main().catch(function(e){
+ console.log("SW p"+P+" EXC "+(e&&e.message||e));
+ done();
+});
+</script></body></html>
+"""
+
 ROUTES = {
     "/": (200, INDEX),
     "/media.html": (200, MEDIA),
@@ -30322,6 +30474,7 @@ ROUTES = {
                     "/video5.html": (200, VIDEO5),
                     "/video6.html": (200, VIDEO6),
                     "/wasm.html": (200, WASM_PAGE),
+                    "/swpage.html": (200, SW_PAGE),
     "/index.html": (200, INDEX),
     "/page2.html": (200, PAGE2),
     "/style.html": (200, STYLE),
@@ -30725,6 +30878,38 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path == "/swctl":
+            q = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            SW_VER[0] = int(q.get("ver", ["1"])[0])
+            self._log(200)
+            raw = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path == "/sw.js":
+            self._log(200)
+            raw = (SW_JS_V2 if SW_VER[0] == 2
+                   else SW_JS_V1).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "application/javascript")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path == "/swdata.txt":
+            self._log(200)
+            raw = SW_DATA.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path.startswith("/cimg/") and \
                 path.endswith(".png"):
             try:

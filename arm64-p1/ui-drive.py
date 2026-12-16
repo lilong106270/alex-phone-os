@@ -38712,6 +38712,272 @@ def main_dl2():
     return rc
 
 
+
+def main_sw():
+    """SW-S1: Service Worker + Cache Storage.
+
+    Two boots on one fresh 64 MiB disk, proxy :8126 +
+    site :8130:
+    - boot 1 p=1: register /sw.js v1 (install caches
+      page+data, skipWaiting, activate claims), scope/
+      active/controller, cache names/keys/match, fetch
+      rewrite (REWRITTEN-v1 + X-SW header), cache-first
+      data fetch, page-side put/match/delete.
+    - p=2: reload controlled from the start,
+      getRegistration, ready, rewrite v1.
+    - driver flips the site to v2; p=3: navigation
+      update check installs v2 to waiting (v1 still
+      rewrites), waiting.postMessage skip -> activate
+      (controllerchange, old cache deleted), rewrite
+      v2, only swcache-v2 remains.
+    - p=4: v2 controlled reload.
+    - site stopped: plain /swpage.html navigation is
+      served from cache offline; rewrite + data fetch
+      + page match all hit the worker/cache.
+    - boot 2 (same disk, site back at v2): persisted
+      registration controls the page, rewrite v2,
+      unregister works, caches survive unregister.
+    Evidence: logs/parallel-sw{,-boot2}-serial.log,
+    results/parallel-sw-{page,offline}.png.
+    """
+    tag = "parallel-sw"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "sw-disk.img")
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+    cur_log = [log1]
+
+    def log_from(off):
+        try:
+            with open(cur_log[0], "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=180):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def start_site():
+        p = subprocess.Popen(
+            [sys.executable,
+             os.path.join(ROOT, "tools", "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        procs.append(p)
+        deadline = time.time() + 15
+        while True:
+            try:
+                socket.create_connection(
+                    ("127.0.0.1", 8130), timeout=2).close()
+                break
+            except OSError:
+                if time.time() > deadline:
+                    raise RuntimeError("site never came up")
+                time.sleep(0.3)
+        return p
+
+    def set_ver(v):
+        with socket.create_connection(("127.0.0.1", 8130),
+                                      timeout=5) as s:
+            s.sendall(f"GET /swctl?ver={v} HTTP/1.0\r\n"
+                      "Host: x\r\n\r\n".encode())
+            s.recv(4096)
+
+    def nav(typed):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(cur_log[0])
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(cur_log[0], off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != "SW Page":
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def phase(typed, ph, want_ok):
+        off = nav(typed)
+        if not wait_marker(off, f"UI JS log SW DONE p={ph}"):
+            raise RuntimeError(f"phase {ph}: DONE missing")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if ln.startswith(f"UI JS log SW p{ph} ")
+                 and ("=FAIL" in ln or "EXC" in ln)]
+        if fails:
+            raise RuntimeError(f"phase {ph} failures: "
+                               f"{fails}")
+        oks = sum(1 for ln in chunk.splitlines()
+                  if ln.startswith(f"UI JS log SW p{ph} ")
+                  and ln.endswith("=ok"))
+        if oks != want_ok:
+            raise RuntimeError(f"phase {ph}: {oks} ok "
+                               f"lines, want {want_ok}")
+        steps.append(f"phase {ph}: {oks} checks ok")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+
+    try:
+        procs.append(subprocess.Popen(
+            [sys.executable,
+             os.path.join(ROOT, "tools", "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL))
+        deadline = time.time() + 15
+        while True:
+            try:
+                socket.create_connection(
+                    ("127.0.0.1", 8126), timeout=2).close()
+                break
+            except OSError:
+                if time.time() > deadline:
+                    raise RuntimeError("proxy never came up")
+                time.sleep(0.3)
+        site = start_site()
+        set_ver(1)
+        steps.append("proxy :8126 + site :8130 (v1) up")
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY (boot1)")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+        phase("127.0.0.1:8130/swpage.html?p=1", "1", 13)
+        chunk = log_from(0)
+        for needle in ("UI SW register scope=",
+                       "UI SW event install",
+                       "UI SW event activate",
+                       "UI SW worker activated",
+                       "UI SAVE key=swreg",
+                       "UI SAVE key=swc0"):
+            if needle not in chunk:
+                raise RuntimeError(f"missing marker {needle}")
+        steps.append("register/install/activate/persist "
+                     "markers ok")
+        phase("127.0.0.1:8130/swpage.html?p=2", "2", 5)
+        set_ver(2)
+        steps.append("site flipped to v2")
+        phase("127.0.0.1:8130/swpage.html?p=3", "3", 6)
+        chunk = log_from(0)
+        for needle in ("UI SW worker waiting",
+                       "UI SW event message",
+                       "UI SW skipWaiting"):
+            if needle not in chunk:
+                raise RuntimeError(f"missing marker {needle}")
+        steps.append("waiting/message/skip markers ok")
+        phase("127.0.0.1:8130/swpage.html?p=4", "4", 4)
+        shot("parallel-sw-page")
+        steps.append("screenshot saved")
+        # offline: stop the site, plain navigation must
+        # come from the cache through the worker
+        site.kill()
+        site.wait(timeout=10)
+        procs.remove(site)
+        steps.append("site stopped (offline leg)")
+        off = phase("127.0.0.1:8130/swpage.html", "off", 5)
+        chunk = log_from(off)
+        if "UI SW nav intercepted status=200" not in chunk:
+            raise RuntimeError("offline nav not intercepted")
+        steps.append("offline nav intercepted from cache")
+        shot("parallel-sw-offline")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        # boot 2 on the same disk
+        site = start_site()
+        set_ver(2)
+        cur_log[0] = log2
+        qemu, qmp = start_qemu(log2, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("never READY (boot2)")
+        chunk = log_from(0)
+        if "UI SW load regs=1" not in chunk:
+            raise RuntimeError("boot2 SW load marker missing")
+        steps.append("boot2 persisted registration loaded")
+        open_home_app(qmp, log2, "browser")
+        time.sleep(0.6)
+        phase("127.0.0.1:8130/swpage.html?p=5", "5", 6)
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                except Exception:
+                    continue
+                if comm.startswith("qemu-system-aarch") \
+                        and state != "Z":
+                    left.append(pid)
+            if not left:
+                break
+            time.sleep(0.4)
+        steps.append(f"qemu leftover: {left}")
+        if left:
+            rc = 1
+    for st in steps:
+        print("SWSTEP", st)
+    print(f"RESULT sw rc={rc}")
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -38817,6 +39083,8 @@ if __name__ == "__main__":
         sys.exit(main_video6())
     if len(sys.argv) > 1 and sys.argv[1] == "wasm":
         sys.exit(main_wasm())
+    if len(sys.argv) > 1 and sys.argv[1] == "sw":
+        sys.exit(main_sw())
     if len(sys.argv) > 1 and sys.argv[1] == "media3":
         sys.exit(main_media3())
     if len(sys.argv) > 1 and sys.argv[1] == "storage":

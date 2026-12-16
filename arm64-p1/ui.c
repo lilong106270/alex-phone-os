@@ -22234,6 +22234,11 @@ extern void js_eval_script(const char *src, int len,
                            const char *name);
 extern void js_end_page(void);
 extern void js_tick(void);
+/* SW-S1: service worker engine (sw.c) + the page-side
+   fetch/XHR intercept drain (jsrun.c) */
+extern int sw_nav_intercept(const char *url);
+extern void sw_load_all(void);
+extern void js_sw_drain(void);
 extern int js_take_nav(char *out, int cap);
 /* JS-S2: dispatch a tap as a DOM click event (bubbling)
    on a retained-tree node */
@@ -23881,6 +23886,24 @@ static void cookies_clear(void)
 static int g_fetch_method; /* 0 GET, 1 POST */
 static char g_fetch_body[WEB_FBODY_MAX];
 static int g_fetch_body_len;
+/* SW-S1: armed only around a synchronous script fetch
+   (sw_host_net_fetch): extra request header lines
+   (CRLF-terminated, already serialized) and an explicit
+   POST Content-Type overriding the form default. Empty
+   at every other time, so page loads and subresources
+   never carry them. */
+static char g_req_extra_hdrs[1024];
+static char g_fetch_ctype[160];
+static int web_extra_hdr(char *req, int n, int cap)
+{
+    const char *s;
+    for (s = g_req_extra_hdrs; *s; s++) {
+        if (n >= cap - 1)
+            break;
+        req[n++] = *s;
+    }
+    return n;
+}
 
 /* DL-S2: the pending Range request. The download
    engine arms these around one serial chunk fetch
@@ -23967,6 +23990,7 @@ static int web_build_req(const char *url, char *req, int cap)
        page pool for the next same-host request (the
        HTTP11-S1 framing layer still ends the wait
        early when a peer holds the line) */
+    n = web_extra_hdr(req, n, cap); /* SW-S1 */
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s; s++)
         req[n++] = *s;
@@ -24009,8 +24033,13 @@ static int web_build_req2(const char *url, const char *body,
             req[n++] = '\n';
         }
     }
-    for (s = "Content-Type: application/x-www-form-"
-             "urlencoded\r\nContent-Length: "; *s; s++)
+    for (s = "Content-Type: "; *s; s++)
+        req[n++] = *s;
+    for (s = g_fetch_ctype[0] ? g_fetch_ctype
+             : "application/x-www-form-urlencoded";
+         *s; s++)
+        req[n++] = *s;
+    for (s = "\r\nContent-Length: "; *s; s++)
         req[n++] = *s;
     {
         char tmp[8];
@@ -24024,7 +24053,10 @@ static int web_build_req2(const char *url, const char *body,
         while (tl > 0)
             req[n++] = tmp[--tl];
     }
-    for (s = "\r\nUser-Agent: AlexPhoneOS/0.1\r\n"
+    for (s = "\r\n"; *s; s++)
+        req[n++] = *s;
+    n = web_extra_hdr(req, n, cap); /* SW-S1 */
+    for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s;
          s++)
         req[n++] = *s;
@@ -24087,6 +24119,7 @@ static int web_build_req_o(const char *url, char *req,
             req[n++] = '\n';
         }
     }
+    n = web_extra_hdr(req, n, cap); /* SW-S1 */
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s; s++)
         req[n++] = *s;
@@ -24125,8 +24158,13 @@ static int web_build_req2_o(const char *url,
             req[n++] = '\n';
         }
     }
-    for (s = "Content-Type: application/x-www-form-"
-             "urlencoded\r\nContent-Length: "; *s; s++)
+    for (s = "Content-Type: "; *s; s++)
+        req[n++] = *s;
+    for (s = g_fetch_ctype[0] ? g_fetch_ctype
+             : "application/x-www-form-urlencoded";
+         *s; s++)
+        req[n++] = *s;
+    for (s = "\r\nContent-Length: "; *s; s++)
         req[n++] = *s;
     {
         char tmp[8];
@@ -24140,7 +24178,10 @@ static int web_build_req2_o(const char *url,
         while (tl > 0)
             req[n++] = tmp[--tl];
     }
-    for (s = "\r\nUser-Agent: AlexPhoneOS/0.1\r\n"
+    for (s = "\r\n"; *s; s++)
+        req[n++] = *s;
+    n = web_extra_hdr(req, n, cap); /* SW-S1 */
+    for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s;
          s++)
         req[n++] = *s;
@@ -26849,8 +26890,13 @@ have_tunnel:
         }
     }
     if (g_fetch_method == 1) {
-        for (s = "Content-Type: application/x-www-form-"
-                 "urlencoded\r\nContent-Length: "; *s; s++)
+        for (s = "Content-Type: "; *s; s++)
+            req[n++] = *s;
+        for (s = g_fetch_ctype[0] ? g_fetch_ctype
+                 : "application/x-www-form-urlencoded";
+             *s; s++)
+            req[n++] = *s;
+        for (s = "\r\nContent-Length: "; *s; s++)
             req[n++] = *s;
         {
             char tmp[8];
@@ -26867,6 +26913,7 @@ have_tunnel:
         req[n++] = '\r';
         req[n++] = '\n';
     }
+    n = web_extra_hdr(req, n, (int)sizeof(req)); /* SW-S1 */
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s; s++)
         req[n++] = *s;
@@ -26989,6 +27036,245 @@ static int web_fetch_once(const char *url, char *loc, int loccap)
     if (web_starts_ci(url, "https://"))
         return tls_https_get(url, loc, loccap);
     return web_http_once(url, loc, loccap);
+}
+
+/* ================= SW-S1 host bridges =================
+   sw.c (the service worker engine, float group) reaches
+   the network, the KV store and the serial log only
+   through these. The synchronous fetch is the serial
+   path page loads use (web_fetch_once + the redirect
+   walk), armed with the caller's method/body/headers
+   for the duration and disarmed after: navigation is
+   already blocking in this browser, and the SW subset
+   states the same for worker fetches. The body copy is
+   malloc'd for the caller (js_shim's allocator, the
+   same one jsrun.c uses); headers are the split's raw
+   block. Redirects are followed (301/302/303 downgrade
+   POST to GET, the web_load_m rule); the final URL is
+   reported. A transport failure returns -1 - the SW
+   layer turns it into a rejected promise / network
+   error, never a fabricated response. */
+static int kv_put(const char *key, const u8 *data, int len);
+static int kv_del(const char *key);
+static const u8 *kv_get(const char *key, int *len);
+extern void *malloc(unsigned long);
+extern void free(void *);
+
+void sw_host_marker(const char *text)
+{
+    u_puts("UI SW ");
+    u_puts(text);
+    u_putc('\n');
+}
+int sw_host_kv_put(const char *key, const unsigned char *data,
+                   int len)
+{
+    return kv_put(key, data, len);
+}
+int sw_host_kv_del(const char *key)
+{
+    return kv_del(key);
+}
+int sw_host_kv_get(const char *key, unsigned char *buf, int cap)
+{
+    int len = 0, i;
+    const u8 *p = kv_get(key, &len);
+    if (!p)
+        return -1;
+    if (len > cap)
+        len = cap;
+    for (i = 0; i < len; i++)
+        buf[i] = p[i];
+    return len;
+}
+int sw_host_resolve(const char *base, const char *ref,
+                    char *out, int cap)
+{
+    static char tmp[WEB_URL_MAX];
+    int i;
+    if (web_resolve(base, ref, tmp) != 0)
+        return -1;
+    for (i = 0; tmp[i] && i < cap - 1; i++)
+        out[i] = tmp[i];
+    out[i] = 0;
+    return 0;
+}
+int sw_host_net_fetch(const char *url, const char *method,
+                      const char *hdrtext, const char *body,
+                      int blen, const char *ctype,
+                      int *status, char *hdrs, int hdrcap,
+                      int *hlen, char **out_body,
+                      int *out_len, char *final_url,
+                      int final_cap)
+{
+    static char cur[WEB_URL_MAX], nxt[WEB_URL_MAX],
+        loc[WEB_URL_MAX];
+    int hops = 0, st, i, post = 0;
+    *status = -1;
+    *hlen = 0;
+    *out_body = 0;
+    *out_len = 0;
+    if (hdrcap > 0)
+        hdrs[0] = 0;
+    if (!g_net_ok)
+        return -1;
+    if (!g_net_bound) {
+        if (dhcp_bind() != 0 || arp_resolve(g_gw_ip) != 0)
+            return -1;
+    }
+    post = method && method[0] == 'P' && method[1] == 'O';
+    g_fetch_method = post ? 1 : 0;
+    g_fetch_body_len = 0;
+    if (post && body && blen > 0) {
+        int k;
+        for (k = 0; k < blen && k < WEB_FBODY_MAX - 1; k++)
+            g_fetch_body[k] = body[k];
+        g_fetch_body[k] = 0;
+        g_fetch_body_len = k;
+    }
+    g_req_extra_hdrs[0] = 0;
+    if (hdrtext) {
+        for (i = 0; hdrtext[i] &&
+                    i < (int)sizeof(g_req_extra_hdrs) - 1; i++)
+            g_req_extra_hdrs[i] = hdrtext[i];
+        g_req_extra_hdrs[i] = 0;
+    }
+    g_fetch_ctype[0] = 0;
+    if (ctype) {
+        for (i = 0; ctype[i] &&
+                    i < (int)sizeof(g_fetch_ctype) - 1; i++)
+            g_fetch_ctype[i] = ctype[i];
+        g_fetch_ctype[i] = 0;
+    }
+    web_scopy(cur, url, WEB_URL_MAX);
+    for (;;) {
+        st = web_fetch_once(cur, loc, (int)sizeof(loc));
+        if (st >= 300 && st < 400 && loc[0] && hops < 5) {
+            if (web_resolve(cur, loc, nxt) != 0)
+                break;
+            web_scopy(cur, nxt, WEB_URL_MAX);
+            if (st == 301 || st == 302 || st == 303) {
+                g_fetch_method = 0;
+                g_fetch_body_len = 0;
+            }
+            hops++;
+            continue;
+        }
+        break;
+    }
+    g_fetch_method = 0;
+    g_fetch_body_len = 0;
+    g_req_extra_hdrs[0] = 0;
+    g_fetch_ctype[0] = 0;
+    if (st < 0)
+        return -1;
+    *status = st;
+    if (final_url && final_cap > 0)
+        web_scopy(final_url, cur, final_cap);
+    if (hdrs && hdrcap > 1 && g_resp_hdrs_len > 0) {
+        int n = g_resp_hdrs_len;
+        if (n > hdrcap - 1)
+            n = hdrcap - 1;
+        for (i = 0; i < n; i++)
+            hdrs[i] = g_resp_hdrs[i];
+        hdrs[n] = 0;
+        *hlen = n;
+    }
+    if (g_http_len > 0) {
+        char *b = (char *)malloc((unsigned long)g_http_len + 1);
+        if (!b)
+            return -1;
+        for (i = 0; i < g_http_len; i++)
+            b[i] = (char)g_http_body[i];
+        b[g_http_len] = 0;
+        *out_body = b;
+        *out_len = g_http_len;
+    }
+    return 0;
+}
+/* SW-S1: hand a worker-synthesized navigation response
+   to the page loader exactly as if the network had
+   sent it: assemble a minimal HTTP response in
+   net_httpbuf and run the shared split (ctype /
+   disposition / download detection all downstream of
+   it). Content-Length / Transfer-Encoding lines in
+   the worker's header block are dropped and the true
+   length is re-emitted - a rewritten body must not be
+   clamped by the cached response's stale length.
+   Returns the status, or -1 when it cannot fit. */
+int sw_host_synth_response(int status, const char *hdrs,
+                           int hlen,
+                           const unsigned char *body,
+                           int blen)
+{
+    static char loc[8];
+    int n = 0, i;
+    const char *s;
+    char num[16];
+    int nl = 0, v = status;
+    if (blen < 0 || blen > NET_HTTP_CAP - 8192)
+        return -1;
+    for (s = "HTTP/1.1 "; *s; s++)
+        net_httpbuf[n++] = (u8)*s;
+    if (v == 0)
+        num[nl++] = '0';
+    while (v > 0) {
+        num[nl++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    while (nl > 0)
+        net_httpbuf[n++] = (u8)num[--nl];
+    for (s = " SW\r\n"; *s; s++)
+        net_httpbuf[n++] = (u8)*s;
+    /* copy header lines except CL / TE */
+    i = 0;
+    while (hdrs && i < hlen) {
+        int ls = i, le = i, drop = 0, k;
+        while (le < hlen && hdrs[le] != '\n')
+            le++;
+        if (le < hlen)
+            le++; /* include the LF */
+        {
+            static const char *bad[2] = {
+                "content-length:", "transfer-encoding:"};
+            int b;
+            for (b = 0; b < 2 && !drop; b++) {
+                int m = 0;
+                while (bad[b][m] && ls + m < le) {
+                    char c = hdrs[ls + m];
+                    if (c >= 'A' && c <= 'Z')
+                        c = (char)(c + 32);
+                    if (c != bad[b][m])
+                        break;
+                    m++;
+                }
+                if (!bad[b][m])
+                    drop = 1;
+            }
+        }
+        if (!drop) {
+            for (k = ls; k < le && n < NET_HTTP_CAP - 64; k++)
+                net_httpbuf[n++] = (u8)hdrs[k];
+        }
+        i = le;
+    }
+    for (s = "Content-Length: "; *s; s++)
+        net_httpbuf[n++] = (u8)*s;
+    nl = 0;
+    v = blen;
+    if (v == 0)
+        num[nl++] = '0';
+    while (v > 0) {
+        num[nl++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    while (nl > 0)
+        net_httpbuf[n++] = (u8)num[--nl];
+    for (s = "\r\n\r\n"; *s; s++)
+        net_httpbuf[n++] = (u8)*s;
+    for (i = 0; i < blen; i++)
+        net_httpbuf[n++] = body[i];
+    return web_split_response(n, loc, (int)sizeof(loc));
 }
 
 /* ================= MAIL-S2: TLS transport for mail ======
@@ -29494,6 +29780,11 @@ static void jsf_pump(void)
     if (busy)
         return;
     busy = 1;
+    /* SW-S1: queued page fetch/XHR records pass the
+       controlling worker before the engine takes them;
+       a responded record settles here and never reaches
+       the network, a passed one stays queued below */
+    js_sw_drain();
     /* the engine drives the stack itself: outside the
        blocking helpers nothing else pumps the network
        in the idle main loop (the TCP-S2 engine does the
@@ -62412,6 +62703,20 @@ static void web_load_m(const char *url, int method,
     u_puts(url);
     u_putc('\n');
     web_scopy(g_web_addr, url, WEB_URL_MAX);
+    web_scopy(cur, url, WEB_URL_MAX);
+    /* SW-S1: a GET navigation inside an active worker's
+       scope is offered to the worker first - before the
+       network checks, so a cached page opens with the
+       network down (the offline leg). respondWith fills
+       net_httpbuf through the shared split and the load
+       continues below exactly like a network response;
+       no respondWith (or a worker error) falls through
+       to the network. The update check for the scope
+       also runs here (synchronous subset, sw.c). */
+    st = -1;
+    if (method == 0)
+        st = sw_nav_intercept(cur);
+    if (st < 0) {
     if (!g_net_ok) {
         web_set_err("无网络设备");
         u_puts("UI WEB status=-1\n");
@@ -62426,7 +62731,6 @@ static void web_load_m(const char *url, int method,
             return;
         }
     }
-    web_scopy(cur, url, WEB_URL_MAX);
     if (method == 0) {
         /* DL-S2: navigating to a partial download's URL
            resumes it by Range instead of re-fetching
@@ -62468,6 +62772,7 @@ static void web_load_m(const char *url, int method,
         }
         break;
     }
+    } /* SW-S1: end of network path (st < 0) */
     if (st == -2)
         u_puts("UI WEB status=-2\n");
     else {
@@ -73333,6 +73638,8 @@ void ui_main(const void *dtb_ptr)
     contacts_init();
     store_load_all(); /* PERSIST-S1: stored data overrides the
                          demo presets (no-op without a disk) */
+    sw_load_all(); /* SW-S1: registrations + caches
+                      (no-op without the keys) */
     imgtab_load(); /* SAVEIMG-S1: the saved-image index
                       (no-op without the key) */
     atttab_load(); /* MAIL-S3: the saved-attachment index

@@ -46,6 +46,11 @@ extern void js_host_marker(const char *text);
 extern void js_host_console(int kind, const char *text);
 extern u64 js_host_millis(void);
 extern void js_invoke(void *fn, void *arg, void *stack_top);
+/* SW-S1 page-side surface (defined below) */
+static void js_sw_install_classes(JSContext *ctx);
+static void js_sw_install_globals(JSContext *ctx,
+                                  JSValue glob, JSValue nav);
+static void js_sw_end_page(void);
 
 /* per-burst wall-clock budgets (monotonic ms) */
 #define JS_EVAL_BUDGET_MS 10000
@@ -17002,6 +17007,97 @@ static JSValue js_loc_set(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
+/* SW-S1: location parts (protocol/host/hostname/port/
+   pathname/search/origin) parsed live from the page URL */
+static JSValue js_loc_part_get(JSContext *ctx,
+                               JSValueConst this_val,
+                               int magic)
+{
+    const char *u = g_js_url, *p, *auth, *path;
+    char buf[JS_URL_MAX];
+    int n;
+    (void)this_val;
+    p = strstr(u, "://");
+    if (!p)
+        return JS_NewString(ctx, "");
+    auth = p + 3;
+    path = auth;
+    while (*path && *path != '/' && *path != '?' &&
+           *path != '#')
+        path++;
+    if (magic == 0) { /* protocol */
+        n = (int)(p - u);
+        if (n > 30)
+            n = 30;
+        memcpy(buf, u, (size_t)n);
+        buf[n] = ':';
+        buf[n + 1] = 0;
+        return JS_NewString(ctx, buf);
+    }
+    if (magic == 1 || magic == 2 || magic == 6) {
+        const char *colon = 0, *q;
+        int bracket = auth[0] == '[';
+        for (q = auth; q < path; q++) {
+            if (bracket) {
+                if (*q == ']')
+                    bracket = 0;
+            } else if (*q == ':') {
+                colon = q;
+                break;
+            }
+        }
+        if (magic == 6)
+            return JS_NewString(ctx,
+                                colon ? colon + 1 : "");
+        {
+            const char *end = magic == 1
+                                  ? path
+                                  : (colon ? colon : path);
+            n = (int)(end - auth);
+            if (n >= JS_URL_MAX)
+                n = JS_URL_MAX - 1;
+            memcpy(buf, auth, (size_t)n);
+            buf[n] = 0;
+            return JS_NewString(ctx, buf);
+        }
+    }
+    if (magic == 3) { /* pathname */
+        const char *e = path;
+        if (*path != '/')
+            return JS_NewString(ctx, "/");
+        while (*e && *e != '?' && *e != '#')
+            e++;
+        n = (int)(e - path);
+        if (n >= JS_URL_MAX)
+            n = JS_URL_MAX - 1;
+        memcpy(buf, path, (size_t)n);
+        buf[n] = 0;
+        return JS_NewString(ctx, buf);
+    }
+    if (magic == 4) { /* search */
+        const char *q = strchr(u, '?');
+        const char *e;
+        if (!q)
+            return JS_NewString(ctx, "");
+        e = q;
+        while (*e && *e != '#')
+            e++;
+        n = (int)(e - q);
+        if (n >= JS_URL_MAX)
+            n = JS_URL_MAX - 1;
+        memcpy(buf, q, (size_t)n);
+        buf[n] = 0;
+        return JS_NewString(ctx, buf);
+    }
+    /* origin */
+    n = (int)(path - u);
+    if (n >= JS_URL_MAX)
+        n = JS_URL_MAX - 1;
+    memcpy(buf, u, (size_t)n);
+    buf[n] = 0;
+    return JS_NewString(ctx, buf);
+}
+
 static JSValue js_doc_title_get(JSContext *ctx, JSValueConst this_val)
 {
     (void)this_val;
@@ -17078,6 +17174,23 @@ static void js_install_globals(JSContext *ctx)
                                              JS_CFUNC_setter, 0),
                             JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
     JS_FreeAtom(ctx, at);
+    {
+        static const char *parts[7] = {
+            "protocol", "host", "hostname", "pathname",
+            "search", "origin", "port"};
+        int pi;
+        for (pi = 0; pi < 7; pi++) {
+            at = JS_NewAtom(ctx, parts[pi]);
+            JS_DefinePropertyGetSet(
+                ctx, loc, at,
+                JS_NewCFunctionMagic(
+                    ctx, (JSCFunction *)js_loc_part_get,
+                    "get", 0, JS_CFUNC_getter_magic, pi),
+                JS_UNDEFINED,
+                JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+            JS_FreeAtom(ctx, at);
+        }
+    }
     JS_SetPropertyStr(ctx, glob, "location", loc);
 
     at = JS_NewAtom(ctx, "title");
@@ -17204,7 +17317,11 @@ static void js_install_globals(JSContext *ctx)
             JS_UNDEFINED,
             JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
         JS_FreeAtom(ctx, at);
-        JS_SetPropertyStr(ctx, glob, "navigator", nav);
+        JS_SetPropertyStr(ctx, glob, "navigator",
+                          JS_DupValue(ctx, nav));
+        /* SW-S1: navigator.serviceWorker + caches */
+        js_sw_install_globals(ctx, glob, nav);
+        JS_FreeValue(ctx, nav);
     }
     at = JS_NewAtom(ctx, "innerWidth");
     JS_DefinePropertyGetSet(
@@ -17304,6 +17421,1238 @@ static void js_install_globals(JSContext *ctx)
     JS_FreeValue(ctx, glob);
 }
 
+
+/* ---------- SW-S1: service worker + caches (page side) --
+   navigator.serviceWorker and window.caches over the
+   sw.c engine. Registration/update/message calls are
+   synchronous into the worker realm (stated subset in
+   sw.c); the promises returned are already settled.
+   Worker/registration objects keep identity per page
+   (cached wrappers); statechange/updatefound/
+   controllerchange events queue in sw.c transitions and
+   are delivered here on the page stack (after the call
+   that caused them, and on every jsf pump pass).
+   postMessage data crosses as JSON (structured-clone
+   subset, stated). Push/sync are absent. */
+extern int sw_register_c(const char *page_url,
+                         const char *script_in,
+                         const char *scope_in, int *out_reg,
+                         char *err, int errcap);
+extern int sw_update_c(int ri, char *err, int errcap);
+extern int sw_unregister_c(int ri);
+extern int sw_post_message_c(int wi, const char *json);
+extern int sw_reg_nth_c(int nth);
+extern int sw_reg_info_c(int ri, char *scope, int scap,
+                         int *active, int *waiting,
+                         int *installing);
+extern int sw_worker_info_c(int wi, char *script_url, int cap,
+                            char *state, int scap);
+extern int sw_find_reg_for_url_c(const char *url);
+extern int sw_controller_c(const char *page_url,
+                           char *script_url, int cap);
+extern int sw_page_controlled_c(const char *page_url);
+extern int sw_page_fetch_c(const char *page_url,
+                           const char *url,
+                           const char *method,
+                           const char *hdrtext,
+                           const char *body, int blen,
+                           const char *ctype, int *status,
+                           char **hdrs, int *hlen,
+                           char **body_out, int *blen_out);
+extern void sw_origin_c(const char *url, char *out, int cap);
+extern int sw_cache_open_c(const char *origin,
+                           const char *name);
+extern int sw_cache_has_c(const char *origin,
+                          const char *name);
+extern int sw_cache_delete_c(const char *origin,
+                             const char *name);
+extern int sw_cache_names_c(const char *origin,
+                            char names[][128], int max);
+extern int sw_cache_match_c(int ci, const char *origin,
+                            const char *url,
+                            int ignore_search, int *status,
+                            char **hdrs, int *hlen,
+                            char **body, int *blen,
+                            char *matched_url, int mcap);
+extern int sw_cache_put_c(int ci, const char *url, int status,
+                          const char *hdrs, int hlen,
+                          const char *body, int blen);
+extern int sw_cache_add_c(int ci, const char *url);
+extern int sw_cache_delete_entry_c(int ci, const char *url,
+                                   int ignore_search);
+extern int sw_cache_keys_c(int ci, char urls[][512], int max);
+
+static JSClassID g_swreg_class_id, g_swworker_class_id,
+    g_swcache_class_id, g_swcaches_class_id;
+static JSValue g_sw_reg_obj[4];
+static int g_sw_reg_filled[4];
+static JSValue g_sw_worker_obj[8];
+static int g_sw_worker_filled[8];
+static JSValue g_sw_container_obj;
+static int g_sw_container_filled;
+static JSValue g_sw_ready_promise, g_sw_ready_resolve;
+static int g_sw_ready_pending;
+struct js_sw_ev {
+    int kind, reg, worker;
+};
+static struct js_sw_ev g_sw_evq[32];
+static int g_sw_evq_n;
+
+void js_sw_event(int kind, int reg, int worker)
+{
+    if (g_sw_evq_n < 32) {
+        g_sw_evq[g_sw_evq_n].kind = kind;
+        g_sw_evq[g_sw_evq_n].reg = reg;
+        g_sw_evq[g_sw_evq_n].worker = worker;
+        g_sw_evq_n++;
+    }
+}
+static JSValue js_sw_promise_resolved(JSContext *ctx,
+                                      JSValue val)
+{
+    JSValue fns[2], prom, r;
+    prom = JS_NewPromiseCapability(ctx, fns);
+    r = JS_Call(ctx, fns[0], JS_UNDEFINED, 1, &val);
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, val);
+    JS_FreeValue(ctx, fns[0]);
+    JS_FreeValue(ctx, fns[1]);
+    return prom;
+}
+static JSValue js_sw_promise_rejected(JSContext *ctx,
+                                      JSValue val)
+{
+    JSValue fns[2], prom, r;
+    prom = JS_NewPromiseCapability(ctx, fns);
+    r = JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &val);
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, val);
+    JS_FreeValue(ctx, fns[0]);
+    JS_FreeValue(ctx, fns[1]);
+    return prom;
+}
+static JSValue js_sw_error(JSContext *ctx, const char *name,
+                           const char *msg)
+{
+    JSValue e = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, e, "name", JS_NewString(ctx, name));
+    JS_SetPropertyStr(ctx, e, "message",
+                      JS_NewString(ctx, msg));
+    return e;
+}
+static JSValue js_sw_reg_wrap(int ri)
+{
+    JSValue o;
+    if (ri < 0 || ri >= 4)
+        return JS_NULL;
+    if (g_sw_reg_filled[ri])
+        return JS_DupValue(g_ctx, g_sw_reg_obj[ri]);
+    o = JS_NewObjectClass(g_ctx, g_swreg_class_id);
+    if (JS_IsException(o))
+        return o;
+    JS_SetOpaque(o, (void *)(uintptr_t)(ri + 1));
+    g_sw_reg_obj[ri] = JS_DupValue(g_ctx, o);
+    g_sw_reg_filled[ri] = 1;
+    return o;
+}
+static JSValue js_sw_worker_wrap(int wi)
+{
+    JSValue o;
+    if (wi < 0 || wi >= 8)
+        return JS_NULL;
+    if (g_sw_worker_filled[wi])
+        return JS_DupValue(g_ctx, g_sw_worker_obj[wi]);
+    o = JS_NewObjectClass(g_ctx, g_swworker_class_id);
+    if (JS_IsException(o))
+        return o;
+    JS_SetOpaque(o, (void *)(uintptr_t)(wi + 1));
+    g_sw_worker_obj[wi] = JS_DupValue(g_ctx, o);
+    g_sw_worker_filled[wi] = 1;
+    return o;
+}
+static int js_sw_reg_self(JSValueConst v)
+{
+    void *op = JS_GetOpaque(v, g_swreg_class_id);
+    return op ? (int)(uintptr_t)op - 1 : -1;
+}
+static int js_sw_worker_self(JSValueConst v)
+{
+    void *op = JS_GetOpaque(v, g_swworker_class_id);
+    return op ? (int)(uintptr_t)op - 1 : -1;
+}
+/* listeners live in a hidden __swl {type:[fns]} prop */
+static JSValue js_sw_add_listener(JSContext *ctx,
+                                  JSValueConst t, int argc,
+                                  JSValueConst *argv)
+{
+    JSValue bag, arr;
+    const char *type;
+    int len = 0;
+    JSValue lv;
+    if (argc < 2 || !JS_IsFunction(ctx, argv[1]))
+        return JS_UNDEFINED;
+    type = JS_ToCString(ctx, argv[0]);
+    if (!type)
+        return JS_EXCEPTION;
+    bag = JS_GetPropertyStr(ctx, t, "__swl");
+    if (!JS_IsObject(bag)) {
+        JS_FreeValue(ctx, bag);
+        bag = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, t, "__swl",
+                          JS_DupValue(ctx, bag));
+    }
+    arr = JS_GetPropertyStr(ctx, bag, type);
+    if (!JS_IsArray(ctx, arr)) {
+        JS_FreeValue(ctx, arr);
+        arr = JS_NewArray(ctx);
+        JS_SetPropertyStr(ctx, bag, type,
+                          JS_DupValue(ctx, arr));
+    }
+    lv = JS_GetPropertyStr(ctx, arr, "length");
+    JS_ToInt32(ctx, &len, lv);
+    JS_FreeValue(ctx, lv);
+    JS_SetPropertyUint32(ctx, arr, (uint32_t)len,
+                         JS_DupValue(ctx, argv[1]));
+    JS_FreeValue(ctx, arr);
+    JS_FreeValue(ctx, bag);
+    JS_FreeCString(ctx, type);
+    return JS_UNDEFINED;
+}
+static void js_sw_fire_on(JSValue target, const char *type)
+{
+    JSValue bag, arr, ev, on;
+    char onname[40];
+    int len = 0, i;
+    JSValue lv;
+    if (!g_ctx || JS_IsNull(target) || JS_IsUndefined(target))
+        return;
+    ev = JS_NewObject(g_ctx);
+    JS_SetPropertyStr(g_ctx, ev, "type",
+                      JS_NewString(g_ctx, type));
+    JS_SetPropertyStr(g_ctx, ev, "target",
+                      JS_DupValue(g_ctx, target));
+    bag = JS_GetPropertyStr(g_ctx, target, "__swl");
+    if (JS_IsObject(bag)) {
+        arr = JS_GetPropertyStr(g_ctx, bag, type);
+        if (JS_IsArray(g_ctx, arr)) {
+            lv = JS_GetPropertyStr(g_ctx, arr, "length");
+            JS_ToInt32(g_ctx, &len, lv);
+            JS_FreeValue(g_ctx, lv);
+            for (i = 0; i < len; i++) {
+                JSValue fn =
+                    JS_GetPropertyUint32(g_ctx, arr,
+                                         (uint32_t)i);
+                if (JS_IsFunction(g_ctx, fn)) {
+                    JSValue r = JS_Call(g_ctx, fn, target, 1,
+                                        &ev);
+                    if (JS_IsException(r))
+                        js_report_exception(g_ctx);
+                    JS_FreeValue(g_ctx, r);
+                }
+                JS_FreeValue(g_ctx, fn);
+            }
+        }
+        JS_FreeValue(g_ctx, arr);
+    }
+    JS_FreeValue(g_ctx, bag);
+    snprintf(onname, sizeof onname, "on%s", type);
+    on = JS_GetPropertyStr(g_ctx, target, onname);
+    if (JS_IsFunction(g_ctx, on)) {
+        JSValue r = JS_Call(g_ctx, on, target, 1, &ev);
+        if (JS_IsException(r))
+            js_report_exception(g_ctx);
+        JS_FreeValue(g_ctx, r);
+    }
+    JS_FreeValue(g_ctx, on);
+    JS_FreeValue(g_ctx, ev);
+}
+static void js_sw_deliver_events(void)
+{
+    int i, n;
+    struct js_sw_ev evs[32];
+    if (!g_ctx)
+        return;
+    n = g_sw_evq_n;
+    for (i = 0; i < n; i++)
+        evs[i] = g_sw_evq[i];
+    g_sw_evq_n = 0;
+    for (i = 0; i < n; i++) {
+        if (evs[i].kind == 0) {
+            if (g_sw_container_filled)
+                js_sw_fire_on(g_sw_container_obj,
+                              "controllerchange");
+        } else if (evs[i].kind == 1) {
+            if (evs[i].reg >= 0 && evs[i].reg < 4 &&
+                g_sw_reg_filled[evs[i].reg])
+                js_sw_fire_on(g_sw_reg_obj[evs[i].reg],
+                              "updatefound");
+        } else if (evs[i].kind == 2) {
+            if (evs[i].worker >= 0 && evs[i].worker < 8 &&
+                g_sw_worker_filled[evs[i].worker])
+                js_sw_fire_on(g_sw_worker_obj[evs[i].worker],
+                              "statechange");
+        }
+    }
+    /* ready promise: resolve once an active registration
+       covers this page */
+    if (g_sw_ready_pending) {
+        int ri = sw_find_reg_for_url_c(g_js_url);
+        char scope[512];
+        int active, waiting, installing;
+        if (ri >= 0 &&
+            sw_reg_info_c(ri, scope, (int)sizeof scope,
+                          &active, &waiting,
+                          &installing) == 0 &&
+            active >= 0) {
+            JSValue reg = js_sw_reg_wrap(ri);
+            JSValue r = JS_Call(g_ctx, g_sw_ready_resolve,
+                                JS_UNDEFINED, 1, &reg);
+            JS_FreeValue(g_ctx, r);
+            JS_FreeValue(g_ctx, reg);
+            JS_FreeValue(g_ctx, g_sw_ready_resolve);
+            g_sw_ready_pending = 0;
+        }
+    }
+}
+/* registration object surface */
+static JSValue js_swreg_scope_get(JSContext *ctx,
+                                  JSValueConst t)
+{
+    int ri = js_sw_reg_self(t);
+    char scope[512];
+    int a, w, ins;
+    if (ri < 0 ||
+        sw_reg_info_c(ri, scope, (int)sizeof scope, &a, &w,
+                      &ins) != 0)
+        return JS_NewString(ctx, "");
+    return JS_NewString(ctx, scope);
+}
+static JSValue js_swreg_worker_get(JSContext *ctx,
+                                   JSValueConst t, int magic)
+{
+    int ri = js_sw_reg_self(t);
+    char scope[512];
+    int a, w, ins, wi;
+    if (ri < 0 ||
+        sw_reg_info_c(ri, scope, (int)sizeof scope, &a, &w,
+                      &ins) != 0)
+        return JS_NULL;
+    wi = magic == 0 ? a : magic == 1 ? w : ins;
+    if (wi < 0)
+        return JS_NULL;
+    return js_sw_worker_wrap(wi);
+}
+static JSValue js_swreg_update(JSContext *ctx,
+                               JSValueConst t, int argc,
+                               JSValueConst *argv)
+{
+    int ri = js_sw_reg_self(t);
+    char err[256];
+    (void)argc;
+    (void)argv;
+    if (ri < 0)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "TypeError", "no reg"));
+    if (sw_update_c(ri, err, (int)sizeof err) != 0) {
+        js_sw_deliver_events();
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "TypeError", err));
+    }
+    js_sw_deliver_events();
+    return js_sw_promise_resolved(ctx, JS_UNDEFINED);
+}
+static JSValue js_swreg_unregister(JSContext *ctx,
+                                   JSValueConst t, int argc,
+                                   JSValueConst *argv)
+{
+    int ri = js_sw_reg_self(t);
+    int r = 0;
+    (void)argc;
+    (void)argv;
+    if (ri >= 0)
+        r = sw_unregister_c(ri);
+    js_sw_deliver_events();
+    return js_sw_promise_resolved(ctx, JS_NewBool(ctx, r));
+}
+static const JSCFunctionListEntry js_swreg_proto[] = {
+    JS_CGETSET_DEF("scope", js_swreg_scope_get, 0),
+    JS_CGETSET_MAGIC_DEF("active", js_swreg_worker_get, 0, 0),
+    JS_CGETSET_MAGIC_DEF("waiting", js_swreg_worker_get, 0, 1),
+    JS_CGETSET_MAGIC_DEF("installing", js_swreg_worker_get,
+                         0, 2),
+    JS_CFUNC_DEF("update", 0, js_swreg_update),
+    JS_CFUNC_DEF("unregister", 0, js_swreg_unregister),
+    JS_CFUNC_DEF("addEventListener", 2, js_sw_add_listener),
+};
+/* worker object surface */
+static JSValue js_swworker_url_get(JSContext *ctx,
+                                   JSValueConst t)
+{
+    int wi = js_sw_worker_self(t);
+    char url[512], state[32];
+    if (wi < 0 ||
+        sw_worker_info_c(wi, url, (int)sizeof url, state,
+                         (int)sizeof state) != 0)
+        return JS_NewString(ctx, "");
+    return JS_NewString(ctx, url);
+}
+static JSValue js_swworker_state_get(JSContext *ctx,
+                                     JSValueConst t)
+{
+    int wi = js_sw_worker_self(t);
+    char url[512], state[32];
+    if (wi < 0 ||
+        sw_worker_info_c(wi, url, (int)sizeof url, state,
+                         (int)sizeof state) != 0)
+        return JS_NewString(ctx, "redundant");
+    return JS_NewString(ctx, state);
+}
+static JSValue js_swworker_postmessage(JSContext *ctx,
+                                       JSValueConst t,
+                                       int argc,
+                                       JSValueConst *argv)
+{
+    int wi = js_sw_worker_self(t);
+    JSValue json;
+    const char *s;
+    if (wi < 0 || argc < 1)
+        return JS_UNDEFINED;
+    json = JS_JSONStringify(ctx, argv[0], JS_UNDEFINED,
+                            JS_UNDEFINED);
+    s = JS_ToCString(ctx, json);
+    if (s) {
+        sw_post_message_c(wi, s);
+        JS_FreeCString(ctx, s);
+    }
+    JS_FreeValue(ctx, json);
+    js_sw_deliver_events();
+    return JS_UNDEFINED;
+}
+static const JSCFunctionListEntry js_swworker_proto[] = {
+    JS_CGETSET_DEF("scriptURL", js_swworker_url_get, 0),
+    JS_CGETSET_DEF("state", js_swworker_state_get, 0),
+    JS_CFUNC_DEF("postMessage", 1, js_swworker_postmessage),
+    JS_CFUNC_DEF("addEventListener", 2, js_sw_add_listener),
+};
+/* container (navigator.serviceWorker) surface */
+static JSValue js_swcont_register(JSContext *ctx,
+                                  JSValueConst t, int argc,
+                                  JSValueConst *argv)
+{
+    const char *script, *scope = 0;
+    char scope_buf[512];
+    char err[256];
+    int ri = -1;
+    (void)t;
+    if (argc < 1)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "TypeError",
+                             "register needs script URL"));
+    script = JS_ToCString(ctx, argv[0]);
+    if (!script)
+        return JS_EXCEPTION;
+    scope_buf[0] = 0;
+    if (argc >= 2 && JS_IsObject(argv[1])) {
+        JSValue sv = JS_GetPropertyStr(ctx, argv[1], "scope");
+        if (JS_IsString(sv)) {
+            const char *ss = JS_ToCString(ctx, sv);
+            if (ss) {
+                js_scopy(scope_buf, ss, (int)sizeof scope_buf);
+                scope = scope_buf;
+                JS_FreeCString(ctx, ss);
+            }
+        }
+        JS_FreeValue(ctx, sv);
+    }
+    err[0] = 0;
+    if (sw_register_c(g_js_url, script, scope, &ri, err,
+                      (int)sizeof err) != 0) {
+        const char *name = "TypeError";
+        if (strstr(err, "secure") ||
+            strstr(err, "same-origin") ||
+            strstr(err, "scope"))
+            name = "SecurityError";
+        JS_FreeCString(ctx, script);
+        js_sw_deliver_events();
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, name, err));
+    }
+    JS_FreeCString(ctx, script);
+    js_sw_deliver_events();
+    return js_sw_promise_resolved(ctx, js_sw_reg_wrap(ri));
+}
+static JSValue js_swcont_getreg(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv)
+{
+    char url[512];
+    int ri;
+    (void)t;
+    js_scopy(url, g_js_url, (int)sizeof url);
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *u = JS_ToCString(ctx, argv[0]);
+        if (u) {
+            char resolved[512];
+            if (js_host_resolve(u, resolved,
+                                (int)sizeof resolved) == 0)
+                js_scopy(url, resolved, (int)sizeof url);
+            JS_FreeCString(ctx, u);
+        }
+    }
+    ri = sw_find_reg_for_url_c(url);
+    if (ri < 0)
+        return js_sw_promise_resolved(ctx, JS_UNDEFINED);
+    return js_sw_promise_resolved(ctx, js_sw_reg_wrap(ri));
+}
+static JSValue js_swcont_getregs(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv)
+{
+    JSValue arr = JS_NewArray(ctx);
+    char page_origin[320];
+    int nth, out = 0;
+    (void)t;
+    (void)argc;
+    (void)argv;
+    sw_origin_c(g_js_url, page_origin, 320);
+    for (nth = 0;; nth++) {
+        int ri = sw_reg_nth_c(nth);
+        char scope[512], origin[320];
+        int a, w, ins;
+        if (ri < 0)
+            break;
+        if (sw_reg_info_c(ri, scope, (int)sizeof scope, &a,
+                          &w, &ins) != 0)
+            continue;
+        sw_origin_c(scope, origin, 320);
+        if (strcmp(origin, page_origin) != 0)
+            continue;
+        JS_SetPropertyUint32(ctx, arr, (uint32_t)out++,
+                             js_sw_reg_wrap(ri));
+    }
+    return js_sw_promise_resolved(ctx, arr);
+}
+static JSValue js_swcont_controller_get(JSContext *ctx,
+                                        JSValueConst t)
+{
+    int wi;
+    (void)t;
+    wi = sw_controller_c(g_js_url, 0, 0);
+    if (wi < 0)
+        return JS_NULL;
+    return js_sw_worker_wrap(wi);
+}
+static JSValue js_swcont_ready_get(JSContext *ctx,
+                                   JSValueConst t)
+{
+    int ri;
+    char scope[512];
+    int a, w, ins;
+    (void)t;
+    ri = sw_find_reg_for_url_c(g_js_url);
+    if (ri >= 0 &&
+        sw_reg_info_c(ri, scope, (int)sizeof scope, &a, &w,
+                      &ins) == 0 &&
+        a >= 0)
+        return js_sw_promise_resolved(ctx,
+                                      js_sw_reg_wrap(ri));
+    if (!g_sw_ready_pending) {
+        JSValue fns[2];
+        g_sw_ready_promise = JS_NewPromiseCapability(ctx, fns);
+        g_sw_ready_resolve = fns[0];
+        JS_FreeValue(ctx, fns[1]);
+        g_sw_ready_pending = 1;
+    }
+    return JS_DupValue(ctx, g_sw_ready_promise);
+}
+static const JSCFunctionListEntry js_swcont_proto[] = {
+    JS_CFUNC_DEF("register", 1, js_swcont_register),
+    JS_CFUNC_DEF("getRegistration", 0, js_swcont_getreg),
+    JS_CFUNC_DEF("getRegistrations", 0, js_swcont_getregs),
+    JS_CGETSET_DEF("controller", js_swcont_controller_get, 0),
+    JS_CGETSET_DEF("ready", js_swcont_ready_get, 0),
+    JS_CFUNC_DEF("addEventListener", 2, js_sw_add_listener),
+};
+/* page caches surface */
+struct js_swcache_obj {
+    int ci;
+    char origin[320];
+};
+static struct js_swcache_obj *js_swcache_self(JSValueConst v)
+{
+    return (struct js_swcache_obj *)JS_GetOpaque(
+        v, g_swcache_class_id);
+}
+static char *js_swcaches_origin(JSValueConst v)
+{
+    return (char *)JS_GetOpaque(v, g_swcaches_class_id);
+}
+static void js_swcache_finalizer(JSRuntime *rt, JSValue val)
+{
+    void *p = JS_GetOpaque(val, g_swcache_class_id);
+    (void)rt;
+    if (p)
+        free(p);
+}
+static void js_swcaches_finalizer(JSRuntime *rt, JSValue val)
+{
+    void *p = JS_GetOpaque(val, g_swcaches_class_id);
+    (void)rt;
+    if (p)
+        free(p);
+}
+static JSValue js_swcache_wrap(JSContext *ctx, int ci,
+                               const char *origin)
+{
+    struct js_swcache_obj *o =
+        (struct js_swcache_obj *)calloc(1, sizeof *o);
+    JSValue v;
+    if (!o)
+        return JS_ThrowOutOfMemory(ctx);
+    o->ci = ci;
+    js_scopy(o->origin, origin, 320);
+    v = JS_NewObjectClass(ctx, g_swcache_class_id);
+    if (JS_IsException(v)) {
+        free(o);
+        return v;
+    }
+    JS_SetOpaque(v, o);
+    return v;
+}
+/* request arg -> resolved url + method (page realm) */
+static int js_sw_arg_url(JSContext *ctx, JSValueConst arg,
+                         char *url, int cap, char *method,
+                         int mcap)
+{
+    struct js_request *q = js_req_self(arg);
+    if (q) {
+        js_scopy(url, q->url, cap);
+        if (method)
+            js_scopy(method, q->method, mcap);
+        return 0;
+    }
+    {
+        const char *u = JS_ToCString(ctx, arg);
+        int rc;
+        if (!u)
+            return -1;
+        rc = js_host_resolve(u, url, cap);
+        JS_FreeCString(ctx, u);
+        if (method)
+            js_scopy(method, "GET", mcap);
+        return rc;
+    }
+}
+static int js_sw_arg_ignore(JSContext *ctx, int argc,
+                            JSValueConst *argv, int idx)
+{
+    JSValue v;
+    int r;
+    if (idx >= argc || !JS_IsObject(argv[idx]))
+        return 0;
+    v = JS_GetPropertyStr(ctx, argv[idx], "ignoreSearch");
+    r = JS_ToBool(ctx, v) == 1;
+    JS_FreeValue(ctx, v);
+    return r;
+}
+/* build a page Response from cache parts via a net
+   record slot (the FETCH-S2 record model) */
+static JSValue js_sw_resp_from_parts(int status,
+                                     const char *hdrs,
+                                     int hlen,
+                                     const char *body,
+                                     int blen,
+                                     const char *url)
+{
+    int i = js_net_alloc();
+    struct js_net_req *r;
+    if (i < 0)
+        return JS_UNDEFINED;
+    r = &g_net_reqs[i];
+    memset(r, 0, sizeof *r);
+    r->used = 1;
+    r->id = g_net_seq++;
+    r->kind = 0;
+    r->state = 3;
+    r->status = status;
+    js_scopy(r->url, url, JS_NET_URL_MAX);
+    js_scopy(r->method, "GET", (int)sizeof r->method);
+    if (hlen > 0) {
+        r->hdrs = (char *)malloc((size_t)hlen + 1);
+        if (r->hdrs) {
+            memcpy(r->hdrs, hdrs, (size_t)hlen);
+            r->hdrs[hlen] = 0;
+            r->hdlen = hlen;
+        }
+    }
+    r->resp = (char *)malloc((size_t)blen + 1);
+    if (r->resp) {
+        memcpy(r->resp, body ? body : "", (size_t)blen);
+        r->resp[blen] = 0;
+        r->rlen = blen;
+        r->rcap = blen + 1;
+    }
+    r->head_done = 1;
+    r->ended = 1;
+    r->total = blen;
+    return js_resp_wrap(i);
+}
+static JSValue js_swcache_match(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv)
+{
+    struct js_swcache_obj *o = js_swcache_self(t);
+    char url[512], murl[512];
+    int status, hlen, blen;
+    char *hdrs = 0, *body = 0;
+    if (!o || argc < 1 ||
+        js_sw_arg_url(ctx, argv[0], url, (int)sizeof url, 0,
+                      0) != 0)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "TypeError", "bad request"));
+    if (!sw_cache_match_c(o->ci, o->origin, url,
+                          js_sw_arg_ignore(ctx, argc, argv,
+                                           1),
+                          &status, &hdrs, &hlen, &body,
+                          &blen, murl, (int)sizeof murl))
+        return js_sw_promise_resolved(ctx, JS_UNDEFINED);
+    {
+        JSValue r = js_sw_resp_from_parts(status, hdrs, hlen,
+                                          body, blen, murl);
+        free(hdrs);
+        free(body);
+        return js_sw_promise_resolved(ctx, r);
+    }
+}
+static JSValue js_swcache_matchall(JSContext *ctx,
+                                   JSValueConst t, int argc,
+                                   JSValueConst *argv)
+{
+    struct js_swcache_obj *o = js_swcache_self(t);
+    JSValue arr = JS_NewArray(ctx);
+    static char urls[64][512];
+    int n, i, out = 0;
+    char want[512];
+    int have_want = 0, ignore = 0;
+    if (!o)
+        return js_sw_promise_resolved(ctx, arr);
+    if (argc >= 1 && !JS_IsUndefined(argv[0])) {
+        if (js_sw_arg_url(ctx, argv[0], want,
+                          (int)sizeof want, 0, 0) == 0)
+            have_want = 1;
+        ignore = js_sw_arg_ignore(ctx, argc, argv, 1);
+    }
+    n = sw_cache_keys_c(o->ci, urls, 64);
+    for (i = 0; i < n; i++) {
+        int status, hlen, blen;
+        char *hdrs = 0, *body = 0;
+        char murl[512];
+        if (have_want) {
+            /* prefix compare up to '?' when ignoring */
+            int k = 0, eq = 1;
+            if (ignore) {
+                while (urls[i][k] && want[k] &&
+                       urls[i][k] != '?' && want[k] != '?') {
+                    if (urls[i][k] != want[k]) {
+                        eq = 0;
+                        break;
+                    }
+                    k++;
+                }
+                if (eq &&
+                    !((urls[i][k] == 0 || urls[i][k] == '?') &&
+                      (want[k] == 0 || want[k] == '?')))
+                    eq = 0;
+            } else {
+                eq = strcmp(urls[i], want) == 0;
+            }
+            if (!eq)
+                continue;
+        }
+        if (!sw_cache_match_c(o->ci, o->origin, urls[i], 0,
+                              &status, &hdrs, &hlen, &body,
+                              &blen, murl,
+                              (int)sizeof murl))
+            continue;
+        JS_SetPropertyUint32(
+            ctx, arr, (uint32_t)out++,
+            js_sw_resp_from_parts(status, hdrs, hlen, body,
+                                  blen, murl));
+        free(hdrs);
+        free(body);
+    }
+    return js_sw_promise_resolved(ctx, arr);
+}
+static JSValue js_swcache_put(JSContext *ctx, JSValueConst t,
+                              int argc, JSValueConst *argv)
+{
+    struct js_swcache_obj *o = js_swcache_self(t);
+    char url[512], method[16];
+    int ri, rc;
+    struct js_net_req *r;
+    if (!o || argc < 2 ||
+        js_sw_arg_url(ctx, argv[0], url, (int)sizeof url,
+                      method, (int)sizeof method) != 0)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "TypeError", "bad request"));
+    if (strcmp(method, "GET") != 0)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "TypeError",
+                             "Cache.put: method not GET"));
+    ri = js_resp_idx(ctx, argv[1]);
+    if (ri < 0)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "TypeError",
+                             "not a Response"));
+    r = &g_net_reqs[ri];
+    if (r->status == 206)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "TypeError",
+                             "206 not cacheable"));
+    if (r->disturbed)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "TypeError",
+                             "body already used"));
+    r->disturbed = 1;
+    rc = sw_cache_put_c(o->ci, url, r->status,
+                        r->hdrs ? r->hdrs : "", r->hdlen,
+                        r->resp ? r->resp : "", r->rlen);
+    if (rc == -1)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "QuotaExceededError",
+                             "cache storage quota exceeded"));
+    if (rc != 0)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "TypeError", "cache full"));
+    return js_sw_promise_resolved(ctx, JS_UNDEFINED);
+}
+static JSValue js_swcache_add(JSContext *ctx, JSValueConst t,
+                              int argc, JSValueConst *argv,
+                              int magic)
+{
+    struct js_swcache_obj *o = js_swcache_self(t);
+    if (!o || argc < 1)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "TypeError", "bad request"));
+    if (!magic) {
+        char url[512];
+        int rc;
+        if (js_sw_arg_url(ctx, argv[0], url, (int)sizeof url,
+                          0, 0) != 0)
+            return js_sw_promise_rejected(
+                ctx, js_sw_error(ctx, "TypeError",
+                                 "bad request"));
+        rc = sw_cache_add_c(o->ci, url);
+        if (rc == -1)
+            return js_sw_promise_rejected(
+                ctx, js_sw_error(ctx, "QuotaExceededError",
+                                 "quota exceeded"));
+        if (rc != 0)
+            return js_sw_promise_rejected(
+                ctx, js_sw_error(ctx, "TypeError",
+                                 "add fetch failed"));
+        return js_sw_promise_resolved(ctx, JS_UNDEFINED);
+    }
+    {
+        JSValue lv;
+        int len = 0, i;
+        if (!JS_IsArray(ctx, argv[0]))
+            return js_sw_promise_rejected(
+                ctx, js_sw_error(ctx, "TypeError",
+                                 "addAll needs array"));
+        lv = JS_GetPropertyStr(ctx, argv[0], "length");
+        JS_ToInt32(ctx, &len, lv);
+        JS_FreeValue(ctx, lv);
+        for (i = 0; i < len; i++) {
+            JSValue item =
+                JS_GetPropertyUint32(ctx, argv[0],
+                                     (uint32_t)i);
+            char url[512];
+            int rc;
+            if (js_sw_arg_url(ctx, item, url,
+                              (int)sizeof url, 0, 0) != 0) {
+                JS_FreeValue(ctx, item);
+                return js_sw_promise_rejected(
+                    ctx, js_sw_error(ctx, "TypeError",
+                                     "bad request"));
+            }
+            JS_FreeValue(ctx, item);
+            rc = sw_cache_add_c(o->ci, url);
+            if (rc == -1)
+                return js_sw_promise_rejected(
+                    ctx, js_sw_error(ctx, "QuotaExceededError",
+                                     "quota exceeded"));
+            if (rc != 0)
+                return js_sw_promise_rejected(
+                    ctx, js_sw_error(ctx, "TypeError",
+                                     "addAll fetch failed"));
+        }
+        return js_sw_promise_resolved(ctx, JS_UNDEFINED);
+    }
+}
+static JSValue js_swcache_delete(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv)
+{
+    struct js_swcache_obj *o = js_swcache_self(t);
+    char url[512];
+    if (!o || argc < 1 ||
+        js_sw_arg_url(ctx, argv[0], url, (int)sizeof url, 0,
+                      0) != 0)
+        return js_sw_promise_resolved(ctx, JS_NewBool(ctx, 0));
+    return js_sw_promise_resolved(
+        ctx, JS_NewBool(ctx, sw_cache_delete_entry_c(
+                                 o->ci, url,
+                                 js_sw_arg_ignore(ctx, argc,
+                                                  argv, 1))));
+}
+static JSValue js_swcache_keys(JSContext *ctx,
+                               JSValueConst t, int argc,
+                               JSValueConst *argv)
+{
+    struct js_swcache_obj *o = js_swcache_self(t);
+    JSValue arr = JS_NewArray(ctx);
+    static char urls[64][512];
+    int n, i;
+    (void)argc;
+    (void)argv;
+    if (!o)
+        return js_sw_promise_resolved(ctx, arr);
+    n = sw_cache_keys_c(o->ci, urls, 64);
+    for (i = 0; i < n; i++) {
+        struct js_request *q =
+            (struct js_request *)calloc(1, sizeof *q);
+        JSValue obj;
+        if (!q)
+            break;
+        js_scopy(q->url, urls[i], JS_NET_URL_MAX);
+        js_scopy(q->method, "GET", (int)sizeof q->method);
+        q->hdrs = js_hdr_new();
+        obj = JS_NewObjectClass(ctx, g_req_class_id);
+        if (JS_IsException(obj)) {
+            js_req_free(q);
+            break;
+        }
+        JS_SetOpaque(obj, q);
+        JS_SetPropertyUint32(ctx, arr, (uint32_t)i, obj);
+    }
+    return js_sw_promise_resolved(ctx, arr);
+}
+static const JSCFunctionListEntry js_swcache_proto[] = {
+    JS_CFUNC_DEF("match", 1, js_swcache_match),
+    JS_CFUNC_DEF("matchAll", 0, js_swcache_matchall),
+    JS_CFUNC_DEF("put", 2, js_swcache_put),
+    JS_CFUNC_MAGIC_DEF("add", 1, js_swcache_add, 0),
+    JS_CFUNC_MAGIC_DEF("addAll", 1, js_swcache_add, 1),
+    JS_CFUNC_DEF("delete", 1, js_swcache_delete),
+    JS_CFUNC_DEF("keys", 0, js_swcache_keys),
+};
+static JSValue js_swcaches_open(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv)
+{
+    char *origin = js_swcaches_origin(t);
+    const char *name;
+    int ci;
+    if (!origin || argc < 1)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "TypeError", "bad name"));
+    name = JS_ToCString(ctx, argv[0]);
+    if (!name)
+        return JS_EXCEPTION;
+    ci = sw_cache_open_c(origin, name);
+    JS_FreeCString(ctx, name);
+    if (ci < 0)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "QuotaExceededError",
+                             "quota exceeded"));
+    return js_sw_promise_resolved(
+        ctx, js_swcache_wrap(ctx, ci, origin));
+}
+static JSValue js_swcaches_has(JSContext *ctx,
+                               JSValueConst t, int argc,
+                               JSValueConst *argv)
+{
+    char *origin = js_swcaches_origin(t);
+    const char *name;
+    int r = 0;
+    if (origin && argc >= 1) {
+        name = JS_ToCString(ctx, argv[0]);
+        if (name) {
+            r = sw_cache_has_c(origin, name);
+            JS_FreeCString(ctx, name);
+        }
+    }
+    return js_sw_promise_resolved(ctx, JS_NewBool(ctx, r));
+}
+static JSValue js_swcaches_delete(JSContext *ctx,
+                                  JSValueConst t, int argc,
+                                  JSValueConst *argv)
+{
+    char *origin = js_swcaches_origin(t);
+    const char *name;
+    int r = 0;
+    if (origin && argc >= 1) {
+        name = JS_ToCString(ctx, argv[0]);
+        if (name) {
+            r = sw_cache_delete_c(origin, name);
+            JS_FreeCString(ctx, name);
+        }
+    }
+    return js_sw_promise_resolved(ctx, JS_NewBool(ctx, r));
+}
+static JSValue js_swcaches_keys(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv)
+{
+    char *origin = js_swcaches_origin(t);
+    JSValue arr = JS_NewArray(ctx);
+    static char names[8][128];
+    int n, i;
+    (void)argc;
+    (void)argv;
+    if (!origin)
+        return js_sw_promise_resolved(ctx, arr);
+    n = sw_cache_names_c(origin, names, 8);
+    for (i = 0; i < n; i++)
+        JS_SetPropertyUint32(ctx, arr, (uint32_t)i,
+                             JS_NewString(ctx, names[i]));
+    return js_sw_promise_resolved(ctx, arr);
+}
+static JSValue js_swcaches_match(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv)
+{
+    char *origin = js_swcaches_origin(t);
+    char url[512], murl[512];
+    int status, hlen, blen;
+    char *hdrs = 0, *body = 0;
+    if (!origin || argc < 1 ||
+        js_sw_arg_url(ctx, argv[0], url, (int)sizeof url, 0,
+                      0) != 0)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "TypeError", "bad request"));
+    if (!sw_cache_match_c(-1, origin, url,
+                          js_sw_arg_ignore(ctx, argc, argv,
+                                           1),
+                          &status, &hdrs, &hlen, &body,
+                          &blen, murl, (int)sizeof murl))
+        return js_sw_promise_resolved(ctx, JS_UNDEFINED);
+    {
+        JSValue r = js_sw_resp_from_parts(status, hdrs, hlen,
+                                          body, blen, murl);
+        free(hdrs);
+        free(body);
+        return js_sw_promise_resolved(ctx, r);
+    }
+}
+static const JSCFunctionListEntry js_swcaches_proto[] = {
+    JS_CFUNC_DEF("open", 1, js_swcaches_open),
+    JS_CFUNC_DEF("has", 1, js_swcaches_has),
+    JS_CFUNC_DEF("delete", 1, js_swcaches_delete),
+    JS_CFUNC_DEF("keys", 0, js_swcaches_keys),
+    JS_CFUNC_DEF("match", 1, js_swcaches_match),
+};
+static JSClassID g_swcont_class_id;
+static void js_sw_install_classes(JSContext *ctx)
+{
+    static int ids_done;
+    struct {
+        JSClassID *id;
+        const char *name;
+        JSClassFinalizer *fin;
+        const JSCFunctionListEntry *proto;
+        int nproto;
+    } defs[5] = {
+        {&g_swreg_class_id, "ServiceWorkerRegistration", 0,
+         js_swreg_proto, 7},
+        {&g_swworker_class_id, "ServiceWorker", 0,
+         js_swworker_proto, 4},
+        {&g_swcache_class_id, "Cache", js_swcache_finalizer,
+         js_swcache_proto, 7},
+        {&g_swcaches_class_id, "CacheStorage",
+         js_swcaches_finalizer, js_swcaches_proto, 5},
+        {&g_swcont_class_id, "ServiceWorkerContainer", 0,
+         js_swcont_proto, 6},
+    };
+    int i;
+    if (!ids_done) {
+        for (i = 0; i < 5; i++)
+            JS_NewClassID(defs[i].id);
+        ids_done = 1;
+    }
+    for (i = 0; i < 5; i++) {
+        JSClassDef def;
+        JSValue proto;
+        memset(&def, 0, sizeof def);
+        def.class_name = defs[i].name;
+        def.finalizer = defs[i].fin;
+        JS_NewClass(g_rt, *defs[i].id, &def);
+        proto = JS_NewObject(ctx);
+        JS_SetPropertyFunctionList(ctx, proto, defs[i].proto,
+                                   defs[i].nproto);
+        JS_SetClassProto(ctx, *defs[i].id, proto);
+    }
+}
+
+/* SW-S1: page Response constructor (FETCH surface the
+   cache put path needs; record-backed like fetch
+   responses). Body subset: string/null; init status/
+   statusText/headers. */
+static JSValue js_resp_ctor(JSContext *ctx, JSValueConst t,
+                            int argc, JSValueConst *argv)
+{
+    char body[4096];
+    int blen = 0, status = 200;
+    static char hdrs[2048];
+    int hlen = 0;
+    (void)t;
+    body[0] = 0;
+    hdrs[0] = 0;
+    if (argc >= 1 && !JS_IsNull(argv[0]) &&
+        !JS_IsUndefined(argv[0])) {
+        const char *bs = JS_ToCString(ctx, argv[0]);
+        if (bs) {
+            js_scopy(body, bs, (int)sizeof body);
+            blen = (int)strlen(body);
+            JS_FreeCString(ctx, bs);
+        }
+        js_scopy(hdrs, "content-type: text/plain;charset="
+                       "UTF-8\r\n", (int)sizeof hdrs);
+        hlen = (int)strlen(hdrs);
+    }
+    if (argc >= 2 && JS_IsObject(argv[1])) {
+        JSValue v = JS_GetPropertyStr(ctx, argv[1], "status");
+        if (!JS_IsUndefined(v))
+            JS_ToInt32(ctx, &status, v);
+        JS_FreeValue(ctx, v);
+        v = JS_GetPropertyStr(ctx, argv[1], "headers");
+        if (!JS_IsUndefined(v) && !JS_IsNull(v)) {
+            struct js_headers *h = js_hdr_new();
+            if (h && js_hdr_fill(ctx, h, v) == 0) {
+                int had_ct = 0, i;
+                for (i = 0; i < h->n; i++)
+                    if (strcmp(h->name[i], "content-type") ==
+                        0)
+                        had_ct = 1;
+                if (js_hdr_serialize(h, hdrs,
+                                     (int)sizeof hdrs) >= 0) {
+                    hlen = (int)strlen(hdrs);
+                    if (!had_ct && blen > 0 &&
+                        hlen + 48 < (int)sizeof hdrs) {
+                        strcat(hdrs, "content-type: text/"
+                                     "plain;charset=UTF-8"
+                                     "\r\n");
+                        hlen = (int)strlen(hdrs);
+                    }
+                }
+            }
+            if (h)
+                js_hdr_free(h);
+        }
+        JS_FreeValue(ctx, v);
+    }
+    return js_sw_resp_from_parts(status, hdrs, hlen, body,
+                                 blen, "");
+}
+
+/* called from js_install_globals: navigator.serviceWorker
+   + window.caches */
+static void js_sw_install_globals(JSContext *ctx,
+                                  JSValue glob, JSValue nav)
+{
+    JSValue cont = JS_NewObjectClass(ctx, g_swcont_class_id);
+    char origin[320];
+    char *o;
+    JSValue caches;
+    if (!JS_IsException(cont)) {
+        g_sw_container_obj = JS_DupValue(ctx, cont);
+        g_sw_container_filled = 1;
+        JS_SetPropertyStr(ctx, nav, "serviceWorker", cont);
+    }
+    JS_SetPropertyStr(
+        ctx, glob, "Response",
+        JS_NewCFunction2(ctx, js_resp_ctor, "Response", 2,
+                         JS_CFUNC_constructor, 0));
+    sw_origin_c(g_js_url, origin, 320);
+    o = (char *)malloc(320);
+    if (o) {
+        js_scopy(o, origin, 320);
+        caches = JS_NewObjectClass(ctx, g_swcaches_class_id);
+        if (!JS_IsException(caches)) {
+            JS_SetOpaque(caches, o);
+            JS_SetPropertyStr(ctx, glob, "caches", caches);
+        } else {
+            free(o);
+        }
+    }
+}
+static void js_sw_end_page(void)
+{
+    int i;
+    if (!g_ctx)
+        return;
+    for (i = 0; i < 4; i++)
+        if (g_sw_reg_filled[i]) {
+            JS_FreeValue(g_ctx, g_sw_reg_obj[i]);
+            g_sw_reg_filled[i] = 0;
+        }
+    for (i = 0; i < 8; i++)
+        if (g_sw_worker_filled[i]) {
+            JS_FreeValue(g_ctx, g_sw_worker_obj[i]);
+            g_sw_worker_filled[i] = 0;
+        }
+    if (g_sw_container_filled) {
+        JS_FreeValue(g_ctx, g_sw_container_obj);
+        g_sw_container_filled = 0;
+    }
+    if (g_sw_ready_pending) {
+        JS_FreeValue(g_ctx, g_sw_ready_promise);
+        JS_FreeValue(g_ctx, g_sw_ready_resolve);
+        g_sw_ready_pending = 0;
+    }
+    g_sw_evq_n = 0;
+}
+/* ui.c jsf_pump head: deliver SW events, then offer
+   queued fetch/XHR records to the controlling worker */
+void js_sw_drain(void)
+{
+    int i;
+    if (!g_ctx)
+        return;
+    js_sw_deliver_events();
+    if (!sw_page_controlled_c(g_js_url))
+        return;
+    for (i = 0; i < JS_NET_MAXREQ; i++) {
+        struct js_net_req *r = &g_net_reqs[i];
+        int status = 0, hlen = 0, blen = 0, rc;
+        char *hdrs = 0, *body = 0;
+        char mbuf[160];
+        if (!r->used || r->state != 1 || r->abort_pending)
+            continue;
+        r->state = 2;
+        rc = sw_page_fetch_c(g_js_url, r->url, r->method,
+                             r->hdrtext, r->body, r->blen,
+                             r->ctype, &status, &hdrs,
+                             &hlen, &body, &blen);
+        if (rc == 0) {
+            r->state = 1; /* pass to the network engine */
+            continue;
+        }
+        snprintf(mbuf, sizeof mbuf, "sw intercept %s status=%d",
+                 r->kind ? "xhr" : "fetch",
+                 rc > 0 ? status : -1);
+        js_host_marker(mbuf);
+        js_net_deliver(r->id, rc > 0 ? status : -1,
+                       body, blen, hdrs, hlen);
+        if (hdrs)
+            free(hdrs);
+        if (body)
+            free(body);
+        js_sw_deliver_events();
+    }
+}
+
 /* ---------- page lifecycle ---------- */
 void js_end_page(void)
 {
@@ -17362,6 +18711,7 @@ void js_end_page(void)
         js_mse_end_page(g_ctx);
         webgl_end_page(g_ctx);
         wasm_end_page(g_ctx);
+        js_sw_end_page(); /* SW-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -17585,6 +18935,7 @@ void js_begin_page(const char *url, const char *title)
        prototypes for instanceof */
     js_dom_install_classes(g_ctx);
     js_net_install_classes(g_ctx);
+    js_sw_install_classes(g_ctx); /* SW-S1 */
     js_install_globals(g_ctx);
     js_ws_install_class(g_ctx);
     js_storage_install_class(g_ctx);
