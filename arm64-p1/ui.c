@@ -3861,6 +3861,8 @@ static void uninstall_app(int slot)
 #include "h264dec.h" /* VIDEO-S2 */
 #include "vp9dec.h"  /* VIDEO-S3 */
 #include "av1dec.h"  /* VIDEO-S4 */
+#include "hevctab.h" /* VIDEO-S6 */
+#include "hevcdec.h" /* VIDEO-S6 */
 #include "ime_data.h" /* IME-S1: generated pinyin dictionary */
 #include "gif_test_data.h"
 #include "gifanim_test_data.h"
@@ -21982,7 +21984,8 @@ struct web_media {
     char poster_url[WEB_URL_MAX];
     int vcodec;     /* 8 = VP8/WebM, 9 = H.264/MP4,
                        10 = VP9/WebM (VIDEO-S3),
-                       11 = AV1/WebM+MP4 (VIDEO-S4) */
+                       11 = AV1/WebM+MP4 (VIDEO-S4),
+                       12 = HEVC/MP4 (VIDEO-S6) */
     int vshown_ms;  /* H.264: pts of shown frame */
     int vpend_ms;   /* H.264: pts held in scratch,
                        -1 = none */
@@ -22061,6 +22064,7 @@ static struct vp8dec web_video_dec[WEB_MAXVIDEO];
 static struct h264dec web_video_h264[WEB_MAXVIDEO];
 static struct vp9dec web_video_vp9[WEB_MAXVIDEO];
 static struct av1dec web_video_av1[WEB_MAXVIDEO];
+static struct hevcdec web_video_hevc[WEB_MAXVIDEO];
 static u16 web_video_scratch[VP8DEC_MAXW *
                              VP8DEC_MAXH];
 static u16 web_video_frame[WEB_MAXVIDEO]
@@ -41165,6 +41169,8 @@ static int web_video_decode_to_h264(int idx,
     struct web_media *M = &web_medias[idx];
     struct webm_frame *fr = web_video_frames[M->vslot];
     struct h264dec *dec = &web_video_h264[M->vslot];
+    struct hevcdec *hdec = &web_video_hevc[M->vslot];
+    int hevc = M->vcodec == 12;
     int shown_here = 0;
     if (target_ms < M->vshown_ms ||
         (M->vnext == 0 && !M->vvalid &&
@@ -41173,10 +41179,17 @@ static int web_video_decode_to_h264(int idx,
         for (i = 0; i < M->vframes; i++)
             if (fr[i].key && fr[i].time_ms <= target_ms)
                 k = i;
-        h264dec_init(dec);
-        ls = h264dec_extradata(
-            dec, web_media_src[idx] + M->vavcc_off,
-            M->vavcc_len);
+        if (hevc) {
+            hevcdec_init(hdec);
+            ls = hevcdec_extradata(
+                hdec, web_media_src[idx] + M->vavcc_off,
+                M->vavcc_len);
+        } else {
+            h264dec_init(dec);
+            ls = h264dec_extradata(
+                dec, web_media_src[idx] + M->vavcc_off,
+                M->vavcc_len);
+        }
         if (ls < 0)
             return ls;
         M->vlen_size = ls;
@@ -41203,9 +41216,15 @@ static int web_video_decode_to_h264(int idx,
             struct webm_frame *F = &fr[M->vnext];
             u64 t0 = rd_cntpct();
             u64 fq = g_freq ? g_freq : 62500000;
-            int rc = h264dec_decode(
-                dec, web_media_src[idx] + F->off,
-                (int)F->len, M->vlen_size, F->time_ms);
+            int rc = hevc
+                ? hevcdec_decode(
+                      hdec, web_media_src[idx] + F->off,
+                      (int)F->len, M->vlen_size,
+                      F->time_ms)
+                : h264dec_decode(
+                      dec, web_media_src[idx] + F->off,
+                      (int)F->len, M->vlen_size,
+                      F->time_ms);
             M->vdec_ms +=
                 (int)((rd_cntpct() - t0) * 1000 / fq);
             M->vdec_frames++;
@@ -41220,7 +41239,11 @@ static int web_video_decode_to_h264(int idx,
                 u_putc('\n');
                 return rc;
             }
-            got = h264dec_output(dec, web_video_scratch,
+            got = hevc
+                ? hevcdec_output(hdec, web_video_scratch,
+                                 VP8DEC_MAXW, &pts, &w,
+                                 &h, 0)
+                : h264dec_output(dec, web_video_scratch,
                                  VP8DEC_MAXW, &pts, &w,
                                  &h, 0);
             if (!got)
@@ -41231,10 +41254,18 @@ static int web_video_decode_to_h264(int idx,
         } else {
             if (!M->vfinished) {
                 M->vfinished = 1;
-                h264dec_decode(dec, 0, 0,
-                               M->vlen_size, 0);
+                if (hevc)
+                    hevcdec_decode(hdec, 0, 0,
+                                   M->vlen_size, 0);
+                else
+                    h264dec_decode(dec, 0, 0,
+                                   M->vlen_size, 0);
             }
-            got = h264dec_output(dec, web_video_scratch,
+            got = hevc
+                ? hevcdec_output(hdec, web_video_scratch,
+                                 VP8DEC_MAXW, &pts, &w,
+                                 &h, 1)
+                : h264dec_output(dec, web_video_scratch,
                                  VP8DEC_MAXW, &pts, &w,
                                  &h, 1);
             if (!got)
@@ -41269,7 +41300,7 @@ static int web_video_decode_to(int idx, int target_ms)
     int shown_here = 0;
     if (M->vslot < 0 || M->vframes <= 0)
         return -1;
-    if (M->vcodec == 9)
+    if (M->vcodec == 9 || M->vcodec == 12)
         return web_video_decode_to_h264(idx,
                                         target_ms);
     fr = web_video_frames[M->vslot];
@@ -41981,11 +42012,12 @@ static void web_video_demux_prefix(int idx)
     M->audio_channels = info.audio_channels;
     M->audio_preskip = info.audio_preskip;
     M->audio_gain_q8 = info.audio_gain_q8;
-    /* VIDEO-S4: MP4 avc1 -> 9, av01 -> 11; WebM
-       V_VP8 -> 8, V_VP9 -> 10, V_AV1 -> 11 (the
-       demuxer codes 8/9/11, ui renumbers VP9) */
+    /* VIDEO-S4/S6: MP4 avc1 -> 9, av01 -> 11,
+       hev1/hvc1 -> 12; WebM V_VP8 -> 8, V_VP9 -> 10,
+       V_AV1 -> 11 (demuxer codes, ui renumbers VP9) */
     M->vcodec = is_mp4
-                    ? (info.video_codec == 11 ? 11 : 9)
+                    ? (info.video_codec == 11 ? 11
+                       : info.video_codec == 12 ? 12 : 9)
                     : info.video_codec == 11 ? 11
                     : info.video_codec == 9 ? 10 : 8;
     if (!is_mp4 && info.video_codec == 11) {
@@ -42300,7 +42332,7 @@ static void web_video_seek_jump(int idx, int ms)
     /* MP4 (H.264, or AV1 by ftyp sniff - vcodec 11
        is shared with WebM): exact keyframe range
        from the sample table */
-    if ((M->vcodec == 9 ||
+    if ((M->vcodec == 9 || M->vcodec == 12 ||
          (M->vcodec == 11 &&
           web_media_src[idx][4] == 'f' &&
           web_media_src[idx][5] == 't' &&

@@ -6319,6 +6319,23 @@ static int js_av1_codec_ok(const char *t, int tl)
         return 0;
     return i + 3 == tl || t[i + 3] == '.';
 }
+/* VIDEO-S6: HEVC codec token, supported subset
+   only - bare "hev1"/"hvc1", or hev1.1./hvc1.1.
+   (Main profile, 8-bit 4:2:0; further fields
+   tolerated). Main10 (hev1.2.) and other profiles
+   refuse, matching hevcdec.h. */
+static int js_hevc_codec_ok(const char *t, int tl)
+{
+    if (js_mime_tok_eq(t, tl, "hev1") ||
+        js_mime_tok_eq(t, tl, "hvc1"))
+        return 1;
+    if (tl < 8)
+        return 0;
+    if (!js_mime_tok_eq(t, 7, "hev1.1.") &&
+        !js_mime_tok_eq(t, 7, "hvc1.1."))
+        return 0;
+    return 1;
+}
 static JSValue js_el_media_canplay(JSContext *ctx,
                                    JSValueConst t,
                                    int argc,
@@ -6467,7 +6484,7 @@ static JSValue js_el_media_canplay(JSContext *ctx,
            counts in webm and mp4 alike. */
         {
             int saw_vp8 = 0, saw_avc1 = 0, saw_av1 = 0,
-                ok = 1, pos = 0;
+                saw_hevc = 0, ok = 1, pos = 0;
             while (pos <= clen) {
                 int end = pos, a, b, found = 0;
                 while (end < clen && codecs[end] != ',')
@@ -6542,6 +6559,12 @@ static JSValue js_el_media_canplay(JSContext *ctx,
                         found = 1;
                         saw_av1 = 1;
                     }
+                    if (allowed == mp4_codecs &&
+                        js_hevc_codec_ok(codecs + a,
+                                         b - a)) {
+                        found = 1;
+                        saw_hevc = 1;
+                    }
                     if (!found)
                         ok = 0;
                 }
@@ -6550,7 +6573,8 @@ static JSValue js_el_media_canplay(JSContext *ctx,
                 pos = end + 1;
             }
             if (ok && (!is_video || saw_vp8 ||
-                       saw_avc1 || saw_av1))
+                       saw_avc1 || saw_av1 ||
+                       saw_hevc))
                 answer = "probably";
         }
     }
@@ -7064,6 +7088,11 @@ static int js_mse_mime_kind(const char *mime)
                         saw_video = 1;
                     }
                     if (js_mime_tok_eq(t, tl, "avc1")) {
+                        ok = 1;
+                        saw_video = 1;
+                    }
+                    /* VIDEO-S6: hev1/hvc1 Main */
+                    if (js_hevc_codec_ok(t, tl)) {
                         ok = 1;
                         saw_video = 1;
                     }

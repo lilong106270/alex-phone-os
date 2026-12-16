@@ -14,7 +14,9 @@
  * box is the sniff), moov/mvhd, trak/mdia (mdhd
  * timescale, hdlr vide/soun), minf/stbl: stsd
  * (avc1 + avcC child, av01 + av1C child
- * (VIDEO-S4; av1C located into avcc_off/len);
+ * (VIDEO-S4; av1C located into avcc_off/len),
+ * hev1/hvc1 + hvcC child (VIDEO-S6; hvcC into
+ * avcc_off/len);
  * mp4a + esds child, the
  * DecoderSpecificInfo AudioSpecificConfig located),
  * stts, ctts (v0 unsigned / v1 signed composition
@@ -32,8 +34,8 @@
  * samples fully inside the available bytes are
  * indexed, so a half-appended segment contributes
  * nothing until its tail arrives. The first
- * vide track must be avc1 or av01 - hev1/hvc1/vp09
- * and anything else is refused (-2), never
+ * vide track must be avc1, av01 or hev1/hvc1 -
+ * vp09 and anything else is refused (-2), never
  * misdecoded.
  * The first soun track wins; mp4a is indexed,
  * other audio codecs are reported
@@ -41,7 +43,8 @@
  * Later tracks are ignored.
  *
  * Errors: 0 ok; -1 not MP4 (no ftyp/moov);
- * -2 no avc1/av01 video track; -3 truncated /
+ * -2 no avc1/av01/hev1/hvc1 video track;
+ * -3 truncated /
  * malformed;
  * -4 frame table full (frames beyond the cap are
  * dropped, info.nframes still reports the stored
@@ -72,12 +75,12 @@ struct mp4_info {
     int nframes;     /* video samples stored */
     int has_audio;   /* an audio track exists */
     int audio_codec; /* 0 none, 3 other, 4 AAC */
-    int video_codec; /* 9 = avc1, 11 = av01 (S4) */
+    int video_codec; /* 9 avc1, 11 av01, 12 hevc */
     int naudio;      /* AAC samples stored */
     int audio_trunc; /* audio table filled */
-    int avcc_off;    /* avcC (avc1) or av1C (av01)
-                        payload offset, by codec */
-    int avcc_len;    /* avcC/av1C payload length */
+    int avcc_off;    /* avcC/av1C/hvcC payload
+                        offset, by codec */
+    int avcc_len;    /* config payload length */
     int asc_off;     /* AudioSpecificConfig offset */
     int asc_len;     /* ASC length, 0 none */
     int fragmented;  /* MEDIA-S3: moof form */
@@ -131,7 +134,7 @@ static int mp4_box(const mp4_u8 *p, int avail,
 struct mp4_track {
     int kind;        /* 1 vide, 2 soun, 0 other */
     int codec;       /* vide: 9 avc1, 11 av01,
-                        -1 other;
+                        12 hev1/hvc1, -1 other;
                         soun: 4 mp4a, 3 other */
     int w, h;
     int timescale;
@@ -213,7 +216,9 @@ static void mp4_stsd(const mp4_u8 *d, int base, int len,
         type = d + pos + 4;
         if (tr->kind == 1 && tr->codec == 0) {
             if (mp4_type_eq(type, "avc1") ||
-                mp4_type_eq(type, "av01")) {
+                mp4_type_eq(type, "av01") ||
+                mp4_type_eq(type, "hev1") ||
+                mp4_type_eq(type, "hvc1")) {
                 /* VisualSampleEntry: 8 hdr + 6 res +
                    2 dref + 16 predef/res + 2 w + 2 h
                    + 4 hres + 4 vres + 4 res + 2 frames
@@ -221,7 +226,9 @@ static void mp4_stsd(const mp4_u8 *d, int base, int len,
                    then child boxes at +86 */
                 int cpos, cend;
                 tr->codec =
-                    mp4_type_eq(type, "av01") ? 11 : 9;
+                    mp4_type_eq(type, "av01") ? 11
+                    : mp4_type_eq(type, "avc1") ? 9
+                                                : 12;
                 if (body + hdr >= 36) {
                     tr->w = (d[pos + 32] << 8) |
                             d[pos + 33];
@@ -235,10 +242,12 @@ static void mp4_stsd(const mp4_u8 *d, int base, int len,
                         d + cpos, cend - cpos, &cbody);
                     if (chdr < 0)
                         break;
-                    if (mp4_type_eq(d + cpos + 4,
-                                    tr->codec == 11
-                                        ? "av1C"
-                                        : "avcC")) {
+                    if (mp4_type_eq(
+                            d + cpos + 4,
+                            tr->codec == 11 ? "av1C"
+                            : tr->codec == 12
+                                ? "hvcC"
+                                : "avcC")) {
                         tr->avcc_off =
                             base + cpos + chdr;
                         tr->avcc_len = cbody;
@@ -246,7 +255,7 @@ static void mp4_stsd(const mp4_u8 *d, int base, int len,
                     cpos += chdr + cbody;
                 }
             } else {
-                tr->codec = -1; /* hev1/vp09/... */
+                tr->codec = -1; /* vp09/... */
             }
         } else if (tr->kind == 2 && tr->codec == 0) {
             if (mp4_type_eq(type, "mp4a")) {
@@ -983,8 +992,9 @@ static int mp4_parse_av_ex(const mp4_u8 *d, int len,
         else if (st.tracks[i].kind == 2 && !at)
             at = &st.tracks[i];
     }
-    if (vt && vt->codec != 9 && vt->codec != 11)
-        return -2; /* hev1/vp09/... refused */
+    if (vt && vt->codec != 9 && vt->codec != 11 &&
+        vt->codec != 12)
+        return -2; /* vp09/... refused */
     if (!vt || !vt->avcc_len) {
         if (!(allow_no_video && at &&
               at->codec == 4))
