@@ -895,6 +895,105 @@ static int pngdec_frame_rgba(int fw, int fh, int ct, int bd,
     return PNGDEC_OK;
 }
 
+/* Static PNG to ARGB8888 (SVG-S2 <image>): the frames
+   core returns plain PNGs undecoded by contract, so
+   this is the static twin - chunk walk gathering
+   IHDR/PLTE/tRNS/IDAT, then pngdec_frame_rgba. tRNS
+   honoured (unlike the 565 static path). */
+static int pngdec_decode_rgba(const u8 *png, int len,
+                              u32 *out, int cap_px,
+                              pngdec_info *info)
+{
+    static const u8 sig[8] = {137, 80, 78, 71,
+                              13, 10, 26, 10};
+    int pos, w = 0, h = 0, bd = 0, ct = -1;
+    int interlace = 0, zlen = 0, plte_n = 0, i;
+    if (info) {
+        info->w = info->h = info->ct = info->bd = 0;
+        info->crc_bad = 0;
+        info->blocks = 0;
+        info->frames = 1;
+        info->animated = 0;
+        info->loop = -1;
+    }
+    if (len < 8)
+        return PNGDEC_E_TRUNC;
+    for (i = 0; i < 8; i++)
+        if (png[i] != sig[i])
+            return PNGDEC_E_SIGNATURE;
+    pngdec_trns_n = 0;
+    pngdec_trns_have = 0;
+    pos = 8;
+    while (pos + 12 <= len) {
+        u32 clen = pngdec_be32(png + pos);
+        const u8 *type = png + pos + 4;
+        const u8 *data = png + pos + 8;
+        if ((int)clen > len - pos - 12)
+            return PNGDEC_E_TRUNC;
+        if (type[0] == 'I' && type[1] == 'H' &&
+            type[2] == 'D' && type[3] == 'R') {
+            if (clen < 13)
+                return PNGDEC_E_FORMAT;
+            w = (int)pngdec_be32(data);
+            h = (int)pngdec_be32(data + 4);
+            bd = data[8];
+            ct = data[9];
+            interlace = data[12];
+        } else if (type[0] == 'P' && type[1] == 'L' &&
+                   type[2] == 'T' && type[3] == 'E') {
+            plte_n = (int)clen / 3;
+            if (plte_n > 256)
+                plte_n = 256;
+            for (i = 0; i < plte_n * 3; i++)
+                pngdec_plte[i] = data[i];
+        } else if (type[0] == 't' && type[1] == 'R' &&
+                   type[2] == 'N' && type[3] == 'S') {
+            if (ct == 3) {
+                int n = (int)clen;
+                if (n > 256)
+                    n = 256;
+                for (i = 0; i < n; i++)
+                    pngdec_trns[i] = data[i];
+                pngdec_trns_n = n;
+            } else if (ct == 0 && clen >= 2) {
+                pngdec_trns_have = 1;
+                pngdec_trns_val[0] =
+                    (data[0] << 8) | data[1];
+            } else if (ct == 2 && clen >= 6) {
+                pngdec_trns_have = 1;
+                for (i = 0; i < 3; i++)
+                    pngdec_trns_val[i] =
+                        (data[2 * i] << 8) | data[2 * i + 1];
+            }
+        } else if (type[0] == 'I' && type[1] == 'D' &&
+                   type[2] == 'A' && type[3] == 'T') {
+            if (zlen + (int)clen > PNGDEC_Z_MAX)
+                return PNGDEC_E_TOOBIG;
+            for (i = 0; i < (int)clen; i++)
+                pngdec_z[zlen++] = data[i];
+        } else if (type[0] == 'I' && type[1] == 'E' &&
+                   type[2] == 'N' && type[3] == 'D') {
+            break;
+        }
+        pos += 12 + (int)clen;
+    }
+    if (info) {
+        info->w = w;
+        info->h = h;
+        info->ct = ct;
+        info->bd = bd;
+    }
+    if (w < 1 || h < 1 || w > PNGDEC_MAX_W ||
+        h > PNGDEC_MAX_H)
+        return PNGDEC_E_TOOBIG;
+    if (w * h > cap_px)
+        return PNGDEC_E_CAP;
+    if (zlen == 0)
+        return PNGDEC_E_NOIDAT;
+    return pngdec_frame_rgba(w, h, ct, bd, interlace,
+                             plte_n, pngdec_z, zlen, out);
+}
+
 /* Porter-Duff source-over, exact rational arithmetic
    rounded to nearest (see the section header) */
 static u32 pngdec_blend_over(u32 src, u32 dst)

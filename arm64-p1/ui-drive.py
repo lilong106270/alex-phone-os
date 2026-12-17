@@ -31542,6 +31542,408 @@ def main_svg():
 
 
 
+def main_svg2():
+    """SVG-S2: mask / SMIL / foreignObject / image /
+    inline flow / clipPath objectBoundingBox.
+
+    One boot, the /svg2.html fixture: a 900x1240 svg
+    (viewBox = pixel size, column-fit scale ~0.913)
+    with mask luminance gradient + alpha + black +
+    obb-content legs, clipPath obb/usu-transform/use
+    legs, <image> external meet + slice + data: URI,
+    foreignObject HTML text, SMIL freeze legs (cx,
+    rotate, opacity+fill, motion+mpath, values/
+    keyTimes, set visibility, begin offset, additive
+    translate) sampled after they freeze, a moving
+    indefinite rect sampled twice (centroid must
+    move), then inline small svg in a text line and
+    display:inline-block svg. Pixels sampled from the
+    magenta origin block. JS DOM self-checks.
+    Evidence: logs/parallel-svg2-serial.log,
+    results/parallel-svg2-page.png (+ -move.png).
+    """
+    tag = "parallel-svg2"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def load(ppm):
+        from PIL import Image
+        return Image.open(ppm).convert("RGB")
+
+    def find_origin(img):
+        w, h = img.size
+        px = img.load()
+        best = None
+        for y in range(368, h):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r > 240 and g < 16 and b > 240:
+                    if best is None or y < best[1]:
+                        best = (x, y)
+                    break
+            if best is not None and y > best[1] + 30:
+                break
+        if best is None:
+            raise RuntimeError("magenta origin block "
+                               "not found")
+        ox = best[0]
+        for y in range(best[1], best[1] + 24):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if r > 240 and g < 16 and b > 240:
+                    ox = min(ox, x)
+                    break
+        return ox, best[1]
+
+    scale = [1.0, 1.0]
+
+    def sample(img, ox, oy, ux, uy, want, what, tol=6):
+        cx, cy = int(ux * scale[0]), int(uy * scale[1])
+        got = img.getpixel((ox + cx, oy + cy))
+        if any(abs(got[i] - want[i]) > tol for i in range(3)):
+            raise RuntimeError(
+                f"pixel {what} at user ({ux},{uy}) "
+                f"screen ({ox + cx},{oy + cy}): got {got} "
+                f"want {want} tol {tol}")
+        steps.append(f"pixel {what} = {got}")
+
+    def band_census(img, ox, oy, ux0, uy0, ux1, uy1,
+                    pred, min_n, what):
+        px = img.load()
+        n = 0
+        for yy in range(oy + int(uy0 * scale[1]),
+                        oy + int(uy1 * scale[1])):
+            for xx in range(ox + int(ux0 * scale[0]),
+                            ox + int(ux1 * scale[0])):
+                if pred(px[xx, yy]):
+                    n += 1
+        if n < min_n:
+            raise RuntimeError(
+                f"census {what}: {n} px want >= {min_n}")
+        steps.append(f"census {what} = {n}px")
+        return n
+
+    def red_centroid_x(img, ox, oy):
+        # moving rect row: user y 780..840, pure red
+        px = img.load()
+        sx = n = 0
+        for yy in range(oy + int(785 * scale[1]),
+                        oy + int(835 * scale[1])):
+            for xx in range(ox, ox + int(900 * scale[0])):
+                r, g, b = px[xx, yy]
+                if r > 240 and g < 16 and b < 16:
+                    sx += xx
+                    n += 1
+        if n < 500:
+            raise RuntimeError(f"moving rect px {n}")
+        return sx / n
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "127.0.0.1:8130/svg2.html")
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        steps.append(f"nav status=200 title={m.get('title')}")
+        if not wait_marker(off, "SVG2 DONE", 60):
+            raise RuntimeError("fixture script never done")
+        seg = log_from(off)
+        for name in ("dom", "mask", "image", "foreign",
+                     "animate"):
+            if f"SVG2 {name}=ok" not in seg:
+                raise RuntimeError(f"JS check {name} not ok")
+        steps.append("JS DOM checks ok")
+        nsvg = seg.count("UI SVG node=")
+        if nsvg < 3:
+            raise RuntimeError(f"only {nsvg} UI SVG markers")
+        steps.append(f"{nsvg} UI SVG markers")
+        # SMIL freeze legs: dur 0.8s (+0.4 begin) from
+        # first render; wait well past, then sample
+        time.sleep(2.2)
+
+        ppm = shot("parallel-svg2-page")
+        img = load(ppm)
+        ox, oy = find_origin(img)
+        px_ = img.load()
+        w_, h_ = img.size
+        rx_ = None
+        for x in range(w_ - 1, ox, -1):
+            r, g, b = px_[x, oy + 5]
+            if r > 240 and g < 16 and b > 240:
+                rx_ = x
+                break
+        by_ = None
+        for y in range(h_ - 1, oy, -1):
+            r, g, b = px_[ox + 5, y]
+            if r > 240 and g < 16 and b > 240:
+                by_ = y
+                break
+        if rx_ is None or by_ is None:
+            raise RuntimeError("corner markers not found")
+        scale[0] = (rx_ - ox + 1) / 900.0
+        scale[1] = (by_ - oy + 1) / 1000.0
+        steps.append(f"origin at ({ox},{oy}) "
+                     f"scale {scale[0]:.3f}x{scale[1]:.3f}")
+        W = (255, 255, 255)
+        # mask row
+        sample(img, ox, oy, 20, 100, (255, 26, 26),
+               "mask-lum-left", tol=28)
+        sample(img, ox, oy, 100, 100, (255, 128, 128),
+               "mask-lum-mid", tol=24)
+        sample(img, ox, oy, 180, 100, (255, 230, 230),
+               "mask-lum-right", tol=24)
+        sample(img, ox, oy, 270, 100, (128, 128, 255),
+               "mask-alpha-half", tol=10)
+        sample(img, ox, oy, 370, 100, W, "mask-alpha-out")
+        sample(img, ox, oy, 540, 100, W, "mask-lum-black")
+        sample(img, ox, oy, 760, 100, (0, 200, 0),
+               "mask-obb-center")
+        sample(img, ox, oy, 675, 55, W, "mask-obb-corner")
+        # clip row
+        sample(img, ox, oy, 100, 250, (255, 128, 0),
+               "clip-obb-center")
+        sample(img, ox, oy, 10, 200, W, "clip-obb-corner")
+        sample(img, ox, oy, 290, 250, (128, 0, 200),
+               "clip-usu-transform")
+        sample(img, ox, oy, 230, 250, W, "clip-usu-left-out")
+        sample(img, ox, oy, 390, 250, W, "clip-usu-right-out")
+        sample(img, ox, oy, 490, 250, (0, 200, 200),
+               "clip-use-in")
+        sample(img, ox, oy, 590, 250, W, "clip-use-out")
+        # image meet (external demo.png quadrants)
+        sample(img, ox, oy, 715, 220, (255, 0, 0),
+               "image-meet-tl")
+        sample(img, ox, oy, 805, 220, (0, 200, 0),
+               "image-meet-tr")
+        sample(img, ox, oy, 715, 262, (0, 0, 255),
+               "image-meet-bl")
+        sample(img, ox, oy, 805, 262, (255, 215, 0),
+               "image-meet-br")
+        sample(img, ox, oy, 664, 250, W, "image-meet-letterbox")
+        # image slice + data URI
+        sample(img, ox, oy, 50, 375, (255, 0, 0),
+               "image-slice-tl")
+        sample(img, ox, oy, 150, 375, (0, 200, 0),
+               "image-slice-tr")
+        sample(img, ox, oy, 50, 428, (0, 0, 255),
+               "image-slice-bl")
+        sample(img, ox, oy, 150, 428, (255, 215, 0),
+               "image-slice-br")
+        sample(img, ox, oy, 285, 410, (255, 0, 0),
+               "image-data-red")
+        sample(img, ox, oy, 355, 410, (128, 128, 255),
+               "image-data-alpha", tol=10)
+        sample(img, ox, oy, 232, 410, W, "image-data-letterbox")
+        # foreignObject
+        sample(img, ox, oy, 452, 352, (0x12, 0x34, 0x56),
+               "foreign-bg", tol=8)
+        band_census(img, ox, oy, 440, 340, 860, 480,
+                    lambda c: c[0] > 200 and c[1] > 200
+                    and c[2] > 200,
+                    200, "foreign-text-white")
+        # SMIL freeze legs
+        sample(img, ox, oy, 160, 580, (255, 0, 0),
+               "smil-cx-end")
+        sample(img, ox, oy, 60, 580, W, "smil-cx-start-gone")
+        sample(img, ox, oy, 300, 545, (0, 0, 255),
+               "smil-rotate-end")
+        sample(img, ox, oy, 262, 580, W, "smil-rotate-side-gone")
+        sample(img, ox, oy, 480, 580, (128, 128, 255),
+               "smil-opacity-fill", tol=12)
+        sample(img, ox, oy, 860, 620, (0, 200, 0),
+               "smil-motion-end")
+        sample(img, ox, oy, 760, 580, W, "smil-motion-start-gone")
+        sample(img, ox, oy, 30, 690, (255, 128, 0),
+               "smil-values-end-in")
+        sample(img, ox, oy, 90, 690, W, "smil-values-end-out")
+        sample(img, ox, oy, 270, 690, (200, 0, 200),
+               "smil-set-visible")
+        sample(img, ox, oy, 590, 690, (0, 128, 200),
+               "smil-begin-offset-end")
+        sample(img, ox, oy, 490, 690, W,
+               "smil-begin-offset-start-gone")
+        sample(img, ox, oy, 790, 690, (200, 200, 0),
+               "smil-additive-translate")
+        sample(img, ox, oy, 690, 690, W,
+               "smil-additive-start-gone")
+        # moving rect: two frames, centroid must move
+        c1 = red_centroid_x(img, ox, oy)
+        time.sleep(0.8)
+        ppm2 = shot("parallel-svg2-move")
+        img2 = load(ppm2)
+        c2 = red_centroid_x(img2, ox, oy)
+        if abs(c2 - c1) < 25:
+            raise RuntimeError(
+                f"moving rect centroid {c1:.0f} -> "
+                f"{c2:.0f} (no motion)")
+        steps.append(f"moving rect centroid "
+                     f"{c1:.0f} -> {c2:.0f}")
+        # inline legs: red circle below the big svg,
+        # text on the same line to its right; blue
+        # inline-block rect with tail text
+        px2 = img2.load()
+        reds = []
+        for yy in range(oy + int(1000 * scale[1]), h_):
+            for xx in range(w_):
+                r, g, b = px2[xx, yy]
+                if r > 240 and g < 16 and b < 16:
+                    reds.append((xx, yy))
+        if len(reds) < 800:
+            raise RuntimeError(
+                f"inline circle red px {len(reds)}")
+        xs = [p[0] for p in reds]
+        ys = [p[1] for p in reds]
+        steps.append(f"inline circle {len(reds)}px "
+                     f"x {min(xs)}..{max(xs)} "
+                     f"y {min(ys)}..{max(ys)}")
+        dark = 0
+        for yy in range(min(ys), max(ys) + 1):
+            for xx in range(max(xs) + 4, w_):
+                r, g, b = px2[xx, yy]
+                if r > 180 and g > 180 and b > 180:
+                    dark += 1
+        if dark < 150:
+            raise RuntimeError(
+                f"inline same-line text light px {dark}")
+        steps.append(f"inline same-line text light px "
+                     f"= {dark}")
+        blues = 0
+        for yy in range(max(ys) + 1, h_):
+            for xx in range(w_):
+                r, g, b = px2[xx, yy]
+                if r < 16 and g < 16 and b > 240:
+                    blues += 1
+        if blues < 6000:
+            raise RuntimeError(
+                f"inline-block blue px {blues}")
+        steps.append(f"inline-block blue px = {blues}")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+        try:
+            shot("parallel-svg2-fail")
+        except Exception:
+            pass
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            steps.append(f"FAIL qemu left {left}")
+            rc = 1
+    print("UI DRIVE SVG2 " + ("PASS" if rc == 0 else
+                              "FAIL"))
+    for s_ in steps:
+        print(" -", s_)
+    return rc
+
+
 def main_canvas2():
     """CANVAS-S2: gradients / patterns / clip / pixels.
 
@@ -39851,6 +40253,8 @@ if __name__ == "__main__":
         sys.exit(main_canvas())
     if len(sys.argv) > 1 and sys.argv[1] == "svg":
         sys.exit(main_svg())
+    if len(sys.argv) > 1 and sys.argv[1] == "svg2":
+        sys.exit(main_svg2())
     if len(sys.argv) > 1 and sys.argv[1] == "canvas2":
         sys.exit(main_canvas2())
     if len(sys.argv) > 1 and sys.argv[1] == "canvas3":

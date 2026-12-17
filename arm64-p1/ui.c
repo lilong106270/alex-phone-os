@@ -21623,6 +21623,10 @@ struct web_line {
         ib_bc[WEB_MAXIB];
     int ib_op[WEB_MAXIB]; /* CSS-S5: opacity percent */
     int ib_vis[WEB_MAXIB]; /* CSS-S5: visibility */
+    /* SVG-S2: inline svg surface on this line
+       (web_canvases index or -1) and its box size */
+    int ib_canv[WEB_MAXIB];
+    int ib_w[WEB_MAXIB], ib_h[WEB_MAXIB];
     /* CSS-S6: paint-time offset of a positioned
        subtree (a relative element's shift; absolutely
        positioned subtrees bake their delta into the
@@ -21864,6 +21868,7 @@ struct web_canvas {
     int dw, dh;    /* display size */
     int off;       /* pool offset in pixels, -1 = none */
     int cap;       /* pool pixels reserved at off */
+    int smil;      /* SVG-S2: live SMIL on this surface */
 };
 static struct web_canvas web_canvases[WEB_MAXCANVAS];
 /* CANVAS-S2: clip mask owner (mask buffer itself is
@@ -32151,6 +32156,8 @@ static int g_web_lib_bg[WEB_MAXIB], g_web_lib_bw[WEB_MAXIB],
     g_web_lib_bc[WEB_MAXIB];
 static int g_web_lib_op[WEB_MAXIB]; /* CSS-S5 */
 static int g_web_lib_vis[WEB_MAXIB]; /* CSS-S5 */
+static int g_web_lib_canv[WEB_MAXIB]; /* SVG-S2 */
+static int g_web_lib_w[WEB_MAXIB], g_web_lib_hh[WEB_MAXIB];
 static int g_web_lib_h; /* height demand on this line */
 
 /* CSS-S2: an inline-block that wraps mid-box leaves a
@@ -32169,6 +32176,9 @@ static void web_ib_fragment(void)
     g_web_lib_bc[g_web_lib_n] = g_web_ib_st.bc;
     g_web_lib_op[g_web_lib_n] = g_web_ib_st.op_eff;
     g_web_lib_vis[g_web_lib_n] = g_web_ib_st.vis;
+    g_web_lib_canv[g_web_lib_n] = -1;
+    g_web_lib_w[g_web_lib_n] = 0;
+    g_web_lib_hh[g_web_lib_n] = 0;
     g_web_lib_n++;
 }
 
@@ -32225,6 +32235,10 @@ static void web_flush_line(void)
         L->ib_bc[i] = i < g_web_lib_n ? g_web_lib_bc[i] : -1;
         L->ib_op[i] = i < g_web_lib_n ? g_web_lib_op[i] : 100;
         L->ib_vis[i] = i < g_web_lib_n ? g_web_lib_vis[i] : 0;
+        L->ib_canv[i] =
+            i < g_web_lib_n ? g_web_lib_canv[i] : -1;
+        L->ib_w[i] = i < g_web_lib_n ? g_web_lib_w[i] : 0;
+        L->ib_h[i] = i < g_web_lib_n ? g_web_lib_hh[i] : 0;
     }
     g_web_lib_n = 0;
     /* copy the segments, skipping empty ones: a segment is
@@ -32360,6 +32374,9 @@ static void web_ib_close(void)
         g_web_lib_bc[g_web_lib_n] = g_web_ib_st.bc;
         g_web_lib_op[g_web_lib_n] = g_web_ib_st.op_eff;
         g_web_lib_vis[g_web_lib_n] = g_web_ib_st.vis;
+        g_web_lib_canv[g_web_lib_n] = -1;
+        g_web_lib_w[g_web_lib_n] = 0;
+        g_web_lib_hh[g_web_lib_n] = 0;
         g_web_lib_n++;
     }
 }
@@ -32934,6 +32951,10 @@ struct web_cssdecl {
     int has_sfloodc;
     u32 sfloodc;
     int has_sfloodo, sfloodo; /* percent */
+    /* SVG-S2: mask reference + mask-type */
+    int has_smask;
+    char smask[40];
+    int has_smasktype, smasktype; /* 0 luminance 1 alpha */
     int has_bg, bg;
     /* CSS-S5: font-size keeps its unit - kind 1 absolute
        (fs_val = px*1000), 2 em / 3 rem / 4 percent
@@ -36828,6 +36849,30 @@ static void css_apply_decl(struct web_cssdecl *d,
         if (v >= 0) {
             d->has_sfloodo = 1;
             d->sfloodo = v;
+        }
+    } else if (s_eq(prop, "mask")) {
+        int kind, fb_has;
+        u32 rgba, fb;
+        char url[40];
+        if (s_eq(val, "none")) {
+            d->has_smask = 1;
+            d->smask[0] = 0;
+        } else if (svg_paint_parse(val, &kind, &rgba, url,
+                                   (int)sizeof url, &fb,
+                                   &fb_has) &&
+                   kind == 2) {
+            d->has_smask = 1;
+            web_scopy(d->smask, url, (int)sizeof d->smask);
+        }
+        /* CSS mask shorthand layers/images dropped,
+           stated: only url(#id) / none honoured */
+    } else if (s_eq(prop, "mask-type")) {
+        if (s_eq(val, "alpha")) {
+            d->has_smasktype = 1;
+            d->smasktype = 1;
+        } else if (s_eq(val, "luminance")) {
+            d->has_smasktype = 1;
+            d->smasktype = 0;
         }
     } else if (s_eq(prop, "image-orientation")) {
         /* POLISH-S1: none / from-image honoured; the
@@ -49454,6 +49499,10 @@ struct svg_style {
     int filter_blur; /* milli user units */
     u32 flood_color;
     int flood_op;    /* percent */
+    /* SVG-S2 */
+    int has_mask;
+    char mask_url[40];
+    int mask_type;   /* 0 luminance 1 alpha */
 };
 
 static void svg_style_init(struct svg_style *st)
@@ -49778,6 +49827,13 @@ static void svg_apply_decl(struct svg_style *st,
         st->flood_color = d->sfloodc;
     if (d->has_sfloodo)
         st->flood_op = d->sfloodo;
+    if (d->has_smask) {
+        st->has_mask = d->smask[0] != 0;
+        web_scopy(st->mask_url, d->smask,
+                  (int)sizeof st->mask_url);
+    }
+    if (d->has_smasktype)
+        st->mask_type = d->smasktype;
     if (d->has_vis)
         st->vis = d->vis;
     if (d->has_disp && d->hidden)
@@ -50017,6 +50073,31 @@ static void svg_apply_attrs(struct svg_style *st, int node)
                      (int)sizeof buf) >= 0 &&
             (v = svg_opacity_pct(buf)) >= 0)
             st->flood_op = v;
+        /* SVG-S2: mask / mask-type presentation attrs */
+        if (svg_attr(node, "mask", buf,
+                     (int)sizeof buf) >= 0) {
+            int kind, fb_has;
+            u32 rgba, fb;
+            char url[40];
+            if (s_eq(buf, "none")) {
+                st->has_mask = 0;
+                st->mask_url[0] = 0;
+            } else if (svg_paint_parse(
+                           buf, &kind, &rgba, url,
+                           (int)sizeof url, &fb, &fb_has) &&
+                       kind == 2) {
+                st->has_mask = 1;
+                web_scopy(st->mask_url, url,
+                          (int)sizeof st->mask_url);
+            }
+        }
+        if (svg_attr(node, "mask-type", buf,
+                     (int)sizeof buf) >= 0) {
+            if (s_eq(buf, "alpha"))
+                st->mask_type = 1;
+            else if (s_eq(buf, "luminance"))
+                st->mask_type = 0;
+        }
     }
 }
 
@@ -50038,6 +50119,9 @@ static void svg_cascade(struct svg_style *st, int node)
     st->filter_url[0] = 0;
     st->flood_color = 0xFF000000u;
     st->flood_op = 100;
+    st->has_mask = 0;
+    st->mask_url[0] = 0;
+    st->mask_type = 0;
     svg_apply_attrs(st, node);
     for (i = 0; i < g_web_nrules && n < 256; i++) {
         struct web_rule *r = &web_rules[i];
@@ -50345,7 +50429,21 @@ static void svg_arc(const int *m, int x0, int y0, int rx,
 static void svg_parse_path(const int *m, const char *d,
                            int dlen)
 {
-    const char *p = d, *end = d + dlen;
+    /* SVG-S2: bound the input - svg_num is not
+       end-aware, and a d value ending in a digit would
+       otherwise glue onto the next vpool value
+       ("...L100 40" + "0" + "900" -> y=4000900...) */
+    static char dbuf[16384];
+    const char *p, *end;
+    if (dlen >= 0 && dlen < (int)sizeof dbuf) {
+        int i;
+        for (i = 0; i < dlen; i++)
+            dbuf[i] = d[i];
+        dbuf[dlen] = 0;
+        d = dbuf;
+    }
+    p = d;
+    end = d + dlen;
     int cx = 0, cy = 0, sx = 0, sy = 0;
     int pcx = 0, pcy = 0, pqx = 0, pqy = 0;
     int prev = 0; /* last command letter (upper) */
@@ -51572,11 +51670,19 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
 
 /* clip: build mask from clipPath children shapes.
    Returns version to clear with, or 0 for no clip.
-   userSpaceOnUse only (stated); the clip shapes use
-   the element's current transform. */
+   clipPathUnits userSpaceOnUse (default) uses the
+   element's current transform; objectBoundingBox
+   (SVG-S2) maps child coordinates as fractions of
+   the element bbox (user milli, caller-supplied;
+   group/use boxes are approximations, stated). A
+   transform on the clipPath element itself composes
+   in both modes. Clip children: rect/circle/ellipse/
+   path/polygon/polyline, use (one level, target
+   shape), text (its bbox rect - stated). */
 static int svg_apply_clip(struct svg_ctx *ctx,
                           const struct svg_style *st,
-                          const int *mat)
+                          const int *mat,
+                          const int *bbox)
 {
     int cp, c;
     int *sub0 = svg_csub0, *nsub_a = svg_cnsub_a;
@@ -51586,11 +51692,36 @@ static int svg_apply_clip(struct svg_ctx *ctx,
     int *cstarts = svg_cstarts, *clens = svg_clens,
         *cclosed = svg_cclosed;
     int cnpts = 0, cnsub = 0;
+    int base[6], i;
+    char ubuf[32];
     if (!st->has_clip)
         return 0;
     cp = svg_find_id(ctx->root, st->clip_url);
     if (cp < 0 || !s_eq(dom_nodes[cp].tag, "clippath"))
         return 0;
+    for (i = 0; i < 6; i++)
+        base[i] = mat[i];
+    if (bbox && svg_attr(cp, "clippathunits", ubuf,
+                         (int)sizeof ubuf) >= 0 &&
+        s_eq(ubuf, "objectBoundingBox")) {
+        int L[6];
+        L[0] = bbox[2] - bbox[0];
+        L[1] = 0;
+        L[2] = 0;
+        L[3] = bbox[3] - bbox[1];
+        L[4] = bbox[0];
+        L[5] = bbox[1];
+        svg_mat_mul(mat, L, base);
+    }
+    {
+        char tbuf[512];
+        int tm[6];
+        if (svg_attr(cp, "transform", tbuf,
+                     (int)sizeof tbuf) >= 0) {
+            svg_parse_transform(tbuf, tm);
+            svg_mat_mul(base, tm, base);
+        }
+    }
     /* collect each child shape as one clip path */
     for (c = dom_nodes[cp].child0; c >= 0 && npaths < 64;
          c = dom_nodes[c].nsib) {
@@ -51598,27 +51729,54 @@ static int svg_apply_clip(struct svg_ctx *ctx,
         struct svg_style cst = *st;
         int cm[6], tm[6];
         char buf[512];
-        int i;
+        int i, cnode = c;
         if (dom_nodes[c].dead)
             continue;
         svg_cascade(&cst, c);
         for (i = 0; i < 6; i++)
-            cm[i] = mat[i];
+            cm[i] = base[i];
         if (svg_attr(c, "transform", buf,
                      (int)sizeof buf) >= 0) {
             svg_parse_transform(buf, tm);
-            svg_mat_mul(mat, tm, cm);
+            svg_mat_mul(base, tm, cm);
+        }
+        if (s_eq(tag, "use")) {
+            /* SVG-S2: one level - the referenced shape
+               at the use x/y */
+            char href[64];
+            int t = -1, um[6];
+            int ux = svg_attr_num(cnode, "x", 0, ctx->vb_w,
+                                  cst.font);
+            int uy = svg_attr_num(cnode, "y", 0, ctx->vb_h,
+                                  cst.font);
+            if (svg_attr(c, "href", href,
+                         (int)sizeof href) >= 0 &&
+                href[0] == '#')
+                t = svg_find_id(ctx->root, href + 1);
+            if (t < 0 &&
+                svg_attr(c, "xlink:href", href,
+                         (int)sizeof href) >= 0 &&
+                href[0] == '#')
+                t = svg_find_id(ctx->root, href + 1);
+            if (t < 0 || t == c)
+                continue;
+            um[0] = 1000; um[1] = 0; um[2] = 0;
+            um[3] = 1000; um[4] = ux; um[5] = uy;
+            svg_mat_mul(cm, um, cm);
+            cnode = t;
+            tag = dom_nodes[t].tag;
+            svg_cascade(&cst, t);
         }
         save_npts = svg_npts;
         save_nsub = svg_nsub;
         if (s_eq(tag, "rect")) {
-            int x = svg_attr_num(c, "x", 0, ctx->vb_w,
+            int x = svg_attr_num(cnode, "x", 0, ctx->vb_w,
                                  cst.font);
-            int y = svg_attr_num(c, "y", 0, ctx->vb_h,
+            int y = svg_attr_num(cnode, "y", 0, ctx->vb_h,
                                  cst.font);
-            int w = svg_attr_num(c, "width", 0, ctx->vb_w,
+            int w = svg_attr_num(cnode, "width", 0, ctx->vb_w,
                                  cst.font);
-            int h = svg_attr_num(c, "height", 0, ctx->vb_h,
+            int h = svg_attr_num(cnode, "height", 0, ctx->vb_h,
                                  cst.font);
             svg_path_reset();
             svg_sub_begin();
@@ -51629,34 +51787,48 @@ static int svg_apply_clip(struct svg_ctx *ctx,
             svg_closed[0] = 1;
         } else if (s_eq(tag, "circle") ||
                    s_eq(tag, "ellipse")) {
-            int cx = svg_attr_num(c, "cx", 0, ctx->vb_w,
+            int cx = svg_attr_num(cnode, "cx", 0, ctx->vb_w,
                                   cst.font);
-            int cy = svg_attr_num(c, "cy", 0, ctx->vb_h,
+            int cy = svg_attr_num(cnode, "cy", 0, ctx->vb_h,
                                   cst.font);
             int rx = s_eq(tag, "circle")
-                         ? svg_attr_num(c, "r", 0,
+                         ? svg_attr_num(cnode, "r", 0,
                                         ctx->vb_w, cst.font)
-                         : svg_attr_num(c, "rx", 0,
+                         : svg_attr_num(cnode, "rx", 0,
                                         ctx->vb_w, cst.font);
             int ry = s_eq(tag, "circle")
                          ? rx
-                         : svg_attr_num(c, "ry", 0,
+                         : svg_attr_num(cnode, "ry", 0,
                                         ctx->vb_h, cst.font);
             svg_ellipse_pts(cm, cx, cy, rx, ry);
         } else if (s_eq(tag, "path")) {
-            int ai = dom_attr_find(c, "d");
+            int ai = dom_attr_find(cnode, "d");
             if (ai < 0)
                 continue;
             svg_parse_path(cm, dom_vpool + dom_attrs[ai].voff,
                            dom_attrs[ai].vlen);
         } else if (s_eq(tag, "polygon") ||
                    s_eq(tag, "polyline")) {
-            int ai = dom_attr_find(c, "points");
+            int ai = dom_attr_find(cnode, "points");
             if (ai < 0)
                 continue;
             svg_parse_points(cm,
                              dom_vpool + dom_attrs[ai].voff,
                              dom_attrs[ai].vlen, 1);
+        } else if (s_eq(tag, "text")) {
+            /* SVG-S2: text clips by its bbox rect
+               (stated approximation) */
+            int x = svg_attr_num(cnode, "x", 0, ctx->vb_w,
+                                 cst.font);
+            int y = svg_attr_num(cnode, "y", 0, ctx->vb_h,
+                                 cst.font);
+            svg_path_reset();
+            svg_sub_begin();
+            svg_pt(cm, x, y - cst.font);
+            svg_pt(cm, x + cst.font * 4, y - cst.font);
+            svg_pt(cm, x + cst.font * 4, y);
+            svg_pt(cm, x, y);
+            svg_closed[0] = 1;
         } else {
             continue;
         }
@@ -53640,6 +53812,20 @@ static void svg_node_bbox(struct svg_ctx *ctx, int node,
         bbox[1] = y - st->font;
         bbox[2] = x + st->font * 4;
         bbox[3] = y;
+    } else if (s_eq(tag, "image") ||
+               s_eq(tag, "foreignobject")) {
+        int x = svg_attr_num(node, "x", 0, ctx->vb_w,
+                             st->font);
+        int y = svg_attr_num(node, "y", 0, ctx->vb_h,
+                             st->font);
+        int w = svg_attr_num(node, "width", 0, ctx->vb_w,
+                             st->font);
+        int h = svg_attr_num(node, "height", 0, ctx->vb_h,
+                             st->font);
+        bbox[0] = x;
+        bbox[1] = y;
+        bbox[2] = x + w;
+        bbox[3] = y + h;
     }
     if (bbox[2] <= bbox[0])
         bbox[2] = bbox[0] + 1000;
@@ -53849,17 +54035,23 @@ static int svg_render_filtered(struct svg_ctx *ctx,
 }
 
 
+/* SVG-S2: SMIL-aware attribute read (defined below) */
+static int svg_attr_num_ov(int node, const char *name,
+                           int dflt, int basis, int font);
+
 /* text element: gather text + tspan runs */
 static void svg_render_text(struct svg_ctx *ctx, int node,
                             struct svg_style *st,
                             const int *mat, int op_prod)
 {
-    int x = svg_attr_num(node, "x", 0, ctx->vb_w, st->font);
-    int y = svg_attr_num(node, "y", 0, ctx->vb_h, st->font);
-    int dx = svg_attr_num(node, "dx", 0, ctx->vb_w,
-                          st->font);
-    int dy = svg_attr_num(node, "dy", 0, ctx->vb_h,
-                          st->font);
+    int x = svg_attr_num_ov(node, "x", 0, ctx->vb_w,
+                            st->font);
+    int y = svg_attr_num_ov(node, "y", 0, ctx->vb_h,
+                            st->font);
+    int dx = svg_attr_num_ov(node, "dx", 0, ctx->vb_w,
+                             st->font);
+    int dy = svg_attr_num_ov(node, "dy", 0, ctx->vb_h,
+                             st->font);
     struct dom_canvas_paint P;
     int alpha255 = op_prod * 255 / 100;
     int bbox[4];
@@ -54096,6 +54288,1872 @@ static int svg_viewbox_mat(int node, int fw, int fh,
     }
 }
 
+static void svg_render(struct web_canvas *C,
+                       int node, int fw, int fh);
+
+/* ================= SVG-S2: mask / SMIL / foreignObject /
+   image / inline flow / clipPath objectBoundingBox
+   (clip obb lives in svg_apply_clip above).
+   Mask: mask presentation attribute + CSS mask: url(#id)
+   / none, mask-type luminance (default) / alpha (style
+   or mask element). maskUnits objectBoundingBox
+   (default x/y/width/height -10%/-10%/120%/120%) or
+   userSpaceOnUse; maskContentUnits userSpaceOnUse
+   (default) or objectBoundingBox. The element renders
+   into a scratch slot (node -9), the mask content into
+   another (node -10), both capped at 512x512 device px
+   (content past the cap is clipped); the composite
+   multiplies element alpha by the mask value
+   (luminance x alpha, or alpha) and respects the
+   element clip. A missing/non-mask reference renders
+   unmasked (the SVG rule); masks do not nest (a mask
+   inside masked content is ignored); group/use bbox
+   for obb is the viewport / target approximation.
+   SMIL: animate / animateTransform / animateMotion /
+   set as children of the target element (href-targeted
+   animation is not supported, stated). Timing: begin
+   (first offset value only; event/indefinite begins
+   never start), dur (s/ms/min/h, indefinite holds the
+   first value), repeatCount (number/indefinite),
+   repeatDur, fill freeze/remove, end ignored.
+   Values: from/to/by/values + keyTimes, calcMode
+   linear/discrete/paced (numeric distance pacing);
+   spline approximates as linear (stated). additive
+   sum, accumulate sum. Targets: geometry attributes
+   (x/y/cx/cy/r/rx/ry/width/height/x1..y2/dx/dy),
+   opacity/fill-opacity/stroke-opacity, fill/stroke
+   colours, stroke-width, font-size, visibility and
+   display via set. animateTransform types translate/
+   scale/rotate/skewX/skewY (additive composes after
+   the base transform, replace substitutes it).
+   animateMotion: path / values / from / to / by
+   points, mpath reference, rotate auto/auto-reverse/
+   angle; keyPoints/keyTimes pacing is by arc length
+   (stated). The document timeline starts at the
+   first svg render of the page; a main-loop tick
+   re-renders live SMIL surfaces at ~30fps while the
+   browser is the open app (pauses with the app, like
+   GIF animation; off-screen surfaces still advance -
+   stated). Later animations on one attribute win
+   (sandwich subset, stated).
+   foreignObject: HTML children flattened to text with
+   block line breaks (div/p/li/br/headings), word
+   wrapped into the box and clipped to it; font-size
+   and fill/color come from the foreignObject cascade,
+   background-color from its (or first child's) style
+   attribute. No nested layout/borders/images inside
+   (stated).
+   image: href/xlink:href external (registered with
+   the page image pipeline, fetched with the page,
+   surfaces re-rendered after the fetch) or data:
+   base64 raster. Decoded to RGBA (PNG/APNG first
+   frame, WebP, JPEG, GIF first frame with alpha lost
+   - stated) into an 8-entry cache; preserveAspectRatio
+   meet/slice/none; width/height auto = natural size.
+   data:image/svg+xml is not supported (stated).
+   Inline flow: an svg with display:inline-block, or
+   a small explicit-size svg (width+height attrs,
+   both <= 96px) inside a text run, sits on the text
+   line (bottom-aligned, line grows to fit, wraps
+   like a word); other svgs keep the replaced-element
+   block line (stated deviation, like the 300x150
+   default). The text dump carries [svg] inline. */
+
+#define SVG_MASK_NODE (-9)
+#define SVG_MASKC_NODE (-10)
+
+/* ---- SMIL overrides ---- */
+struct svg_ov {
+    int n;
+    char name[8][16];
+    int val[8];        /* milli user units */
+    int has_fill;
+    u32 fill;
+    int has_stroke;
+    u32 stroke;
+    int has_op;
+    int op;            /* percent */
+    int has_tmat;
+    int tmat_replace;
+    int tmat[6];
+    int vis;           /* -1 unset, 0 visible, 1 hidden */
+};
+static struct svg_ov g_svg_ov;
+static int g_svg_smil_live;
+static int g_svg_quiet;
+static u64 g_svg_t0;
+
+static int svg_smil_now_ms(void)
+{
+    u64 now = rd_cntpct(), freq = rd_cntfrq();
+    if (!freq)
+        freq = 62500000;
+    if (!g_svg_t0)
+        g_svg_t0 = now;
+    return (int)((now - g_svg_t0) * 1000 / freq);
+}
+
+/* clock value -> ms; -2 indefinite, -3 unparseable
+   (event-based begins land here and never start) */
+static int svg_smil_clock(const char *s)
+{
+    const char *p = s;
+    int v;
+    svg_skip_sep(&p);
+    if (p[0] == 'i' && p[1] == 'n' && p[2] == 'd')
+        return -2;
+    if (!svg_num(&p, &v))
+        return -3;
+    while (*p == ' ')
+        p++;
+    if (p[0] == 'm' && p[1] == 's')
+        return v / 1000;
+    if (p[0] == 'm' && p[1] == 'i' && p[2] == 'n')
+        return v * 60;
+    if (p[0] == 'h')
+        return v * 3600;
+    return v; /* seconds (milli) -> ms, or bare = s */
+}
+
+/* timing state: 0 before begin, 1 active, 2 frozen at
+   end, 3 ended-removed. frac = milli within the
+   iteration, iter = iteration index. Sets
+   g_svg_smil_live when the animation can still move. */
+static int svg_smil_timing(int node, int *frac, int *iter)
+{
+    char buf[96];
+    int begin = 0, dur = -2, fill_freeze = 0;
+    int repeat_milli = 1000; /* repeatCount x1000 */
+    int repeat_dur = -1;
+    int t = svg_smil_now_ms();
+    long long local, total;
+    *frac = 0;
+    *iter = 0;
+    if (svg_attr(node, "begin", buf, (int)sizeof buf) >= 0) {
+        /* first value of the list only */
+        char *semi = buf;
+        while (*semi && *semi != ';')
+            semi++;
+        *semi = 0;
+        begin = svg_smil_clock(buf);
+        if (begin < 0)
+            return 3; /* indefinite/event: never */
+    }
+    if (svg_attr(node, "dur", buf, (int)sizeof buf) >= 0)
+        dur = svg_smil_clock(buf);
+    if (svg_attr(node, "fill", buf, (int)sizeof buf) >= 0 &&
+        s_eq(buf, "freeze"))
+        fill_freeze = 1;
+    if (svg_attr(node, "repeatcount", buf,
+                 (int)sizeof buf) >= 0) {
+        const char *p = buf;
+        int v;
+        svg_skip_sep(&p);
+        if (p[0] == 'i' && p[1] == 'n' && p[2] == 'd')
+            repeat_milli = -1;
+        else if (svg_num(&p, &v) && v > 0)
+            repeat_milli = v;
+    }
+    if (svg_attr(node, "repeatdur", buf,
+                 (int)sizeof buf) >= 0) {
+        int v = svg_smil_clock(buf);
+        if (v == -2)
+            repeat_milli = -1;
+        else if (v > 0)
+            repeat_dur = v;
+    }
+    if (t < begin) {
+        g_svg_smil_live = 1;
+        return 0;
+    }
+    local = t - begin;
+    if (dur == -2 || dur == -3) {
+        /* indefinite duration: holds the first value,
+           never progresses (stated) */
+        return 1;
+    }
+    if (dur <= 0)
+        return fill_freeze ? 2 : 3;
+    total = -1;
+    if (repeat_milli >= 0)
+        total = (long long)dur * repeat_milli / 1000;
+    if (repeat_dur >= 0 &&
+        (total < 0 || repeat_dur < total))
+        total = repeat_dur;
+    if (total >= 0 && local >= total) {
+        if (!fill_freeze)
+            return 3;
+        /* frozen at the end of the last iteration */
+        *iter = (int)((total - 1) / dur);
+        *frac = (int)(((total - 1) % dur) * 1000 / dur);
+        if (total % dur == 0) {
+            *iter = (int)(total / dur) - 1;
+            *frac = 1000;
+        }
+        return 2;
+    }
+    g_svg_smil_live = 1;
+    *iter = (int)(local / dur);
+    *frac = (int)((local % dur) * 1000 / dur);
+    return 1;
+}
+
+/* split a values list on ';' into up to max items;
+   returns count, items NUL-terminated in buf */
+static int svg_smil_values(char *buf, char **items, int max)
+{
+    int n = 0;
+    char *p = buf;
+    while (*p && n < max) {
+        items[n++] = p;
+        while (*p && *p != ';')
+            p++;
+        if (*p == ';')
+            *p++ = 0;
+    }
+    return n;
+}
+
+/* interpolate a milli value list at frac (milli).
+   keytimes: milli fractions or 0 for even spacing.
+   discrete: step. paced: distance-weighted (numeric). */
+static int svg_smil_interp(const int *vals, int n,
+                           const int *keytimes,
+                           int frac, int discrete,
+                           int paced)
+{
+    int i;
+    if (n <= 0)
+        return 0;
+    if (n == 1 || frac <= 0)
+        return vals[0];
+    if (frac >= 1000)
+        return vals[n - 1];
+    if (paced && !keytimes) {
+        long long tot = 0, want, acc = 0;
+        for (i = 1; i < n; i++) {
+            int d = vals[i] - vals[i - 1];
+            tot += d < 0 ? -d : d;
+        }
+        if (tot == 0)
+            return vals[0];
+        want = tot * frac / 1000;
+        for (i = 1; i < n; i++) {
+            int d = vals[i] - vals[i - 1];
+            int ad = d < 0 ? -d : d;
+            if (acc + ad >= want) {
+                if (ad == 0)
+                    return vals[i];
+                return vals[i - 1] +
+                       (int)((long long)d *
+                             (want - acc) / ad);
+            }
+            acc += ad;
+        }
+        return vals[n - 1];
+    }
+    for (i = 1; i < n; i++) {
+        int t0 = keytimes ? keytimes[i - 1]
+                          : (i - 1) * 1000 / (n - 1);
+        int t1 = keytimes ? keytimes[i]
+                          : i * 1000 / (n - 1);
+        if (frac < t1 || i == n - 1) {
+            if (discrete)
+                return vals[frac >= t1 ? i : i - 1];
+            if (t1 <= t0)
+                return vals[i];
+            return vals[i - 1] +
+                   (int)((long long)(vals[i] -
+                                     vals[i - 1]) *
+                         (frac - t0) / (t1 - t0));
+        }
+    }
+    return vals[n - 1];
+}
+
+static int svg_smil_keytimes(int node, int *kt, int max)
+{
+    char buf[256];
+    const char *p;
+    int n = 0, v;
+    if (svg_attr(node, "keytimes", buf,
+                 (int)sizeof buf) < 0)
+        return 0;
+    p = buf;
+    while (n < max && svg_num(&p, &v)) {
+        kt[n++] = v; /* 0..1 -> milli */
+        svg_skip_sep(&p);
+        if (*p == ';')
+            p++;
+    }
+    return n;
+}
+
+static int svg_ov_find(const char *name)
+{
+    int i;
+    for (i = 0; i < g_svg_ov.n; i++)
+        if (s_eq(g_svg_ov.name[i], name))
+            return i;
+    return -1;
+}
+
+static void svg_ov_set(const char *name, int val,
+                       int additive, int base)
+{
+    int i = svg_ov_find(name);
+    if (i >= 0) {
+        g_svg_ov.val[i] = additive
+                              ? g_svg_ov.val[i] + (val - base)
+                              : val;
+        return;
+    }
+    if (g_svg_ov.n >= 8)
+        return;
+    i = g_svg_ov.n++;
+    web_scopy(g_svg_ov.name[i], name, 16);
+    g_svg_ov.val[i] = val;
+}
+
+/* animated numeric attribute read (geometry branches) */
+static int svg_attr_num_ov(int node, const char *name,
+                           int dflt, int basis, int font)
+{
+    int i = svg_ov_find(name);
+    if (i >= 0)
+        return g_svg_ov.val[i];
+    return svg_attr_num(node, name, dflt, basis, font);
+}
+
+/* one animate/set child: compute and record override */
+static void svg_smil_animate(struct svg_ctx *ctx,
+                             int target, int node,
+                             struct svg_style *st)
+{
+    char name[32], buf[512];
+    int frac, iter, state, additive = 0, accum = 0;
+    int discrete = 0, paced = 0;
+    int is_set = s_eq(dom_nodes[node].tag, "set");
+    if (svg_attr(node, "attributename", name,
+                 (int)sizeof name) < 0)
+        return;
+    state = svg_smil_timing(node, &frac, &iter);
+    if (state == 0 || state == 3)
+        return;
+    if (svg_attr(node, "additive", buf,
+                 (int)sizeof buf) >= 0 &&
+        s_eq(buf, "sum"))
+        additive = 1;
+    if (svg_attr(node, "accumulate", buf,
+                 (int)sizeof buf) >= 0 &&
+        s_eq(buf, "sum"))
+        accum = 1;
+    if (svg_attr(node, "calcmode", buf,
+                 (int)sizeof buf) >= 0) {
+        if (s_eq(buf, "discrete"))
+            discrete = 1;
+        else if (s_eq(buf, "paced"))
+            paced = 1;
+        /* spline -> linear, stated */
+    }
+    /* colour targets */
+    if (s_eq(name, "fill") || s_eq(name, "stroke")) {
+        char *items[16];
+        u32 cols[16];
+        int kt[16], nkt, n = 0, i;
+        u32 base = s_eq(name, "fill")
+                       ? (st->fill_kind == 1
+                              ? st->fill_rgba
+                              : 0xFF000000u)
+                       : (st->stroke_kind == 1
+                              ? st->stroke_rgba
+                              : 0xFF000000u);
+        if (svg_attr(node, "values", buf,
+                     (int)sizeof buf) >= 0) {
+            int ni = svg_smil_values(buf, items, 16);
+            for (i = 0; i < ni; i++)
+                if (svg_color_parse(items[i], &cols[n], 0))
+                    n++;
+        } else {
+            char fb[64], tb[64];
+            int have_f = svg_attr(node, "from", fb,
+                                  (int)sizeof fb) >= 0;
+            int have_t = svg_attr(node, "to", tb,
+                                  (int)sizeof tb) >= 0;
+            u32 c;
+            if (is_set && have_t) {
+                if (svg_color_parse(tb, &c, 0)) {
+                    cols[0] = c;
+                    n = 1;
+                }
+            } else {
+                cols[0] = base;
+                if (have_f &&
+                    svg_color_parse(fb, &c, 0))
+                    cols[0] = c;
+                cols[1] = base;
+                if (have_t &&
+                    svg_color_parse(tb, &c, 0))
+                    cols[1] = c;
+                n = 2;
+            }
+        }
+        if (n == 0)
+            return;
+        nkt = svg_smil_keytimes(node, kt, 16);
+        {
+            int ch[4][16], out[4], k;
+            for (k = 0; k < 4; k++) {
+                for (i = 0; i < n; i++)
+                    ch[k][i] =
+                        (int)((cols[i] >> (24 - k * 8)) &
+                              0xFF) * 1000;
+                out[k] = svg_smil_interp(
+                             ch[k], n,
+                             nkt == n ? kt : 0, frac,
+                             discrete, 0) /
+                         1000;
+                if (out[k] < 0)
+                    out[k] = 0;
+                if (out[k] > 255)
+                    out[k] = 255;
+            }
+            if (s_eq(name, "fill")) {
+                g_svg_ov.has_fill = 1;
+                g_svg_ov.fill = ((u32)out[0] << 24) |
+                                ((u32)out[1] << 16) |
+                                ((u32)out[2] << 8) |
+                                (u32)out[3];
+            } else {
+                g_svg_ov.has_stroke = 1;
+                g_svg_ov.stroke = ((u32)out[0] << 24) |
+                                  ((u32)out[1] << 16) |
+                                  ((u32)out[2] << 8) |
+                                  (u32)out[3];
+            }
+        }
+        return;
+    }
+    /* visibility / display via set */
+    if (s_eq(name, "visibility") || s_eq(name, "display")) {
+        if (svg_attr(node, "to", buf, (int)sizeof buf) >= 0)
+            g_svg_ov.vis =
+                (s_eq(buf, "hidden") ||
+                 s_eq(buf, "collapse") ||
+                 s_eq(buf, "none"))
+                    ? 1
+                    : 0;
+        return;
+    }
+    /* numeric targets */
+    {
+        int is_op = s_eq(name, "opacity");
+        int is_fop = s_eq(name, "fill-opacity");
+        int is_sop = s_eq(name, "stroke-opacity");
+        int basis = (name[0] == 'y' || s_eq(name, "cy") ||
+                     s_eq(name, "ry") ||
+                     s_eq(name, "height") ||
+                     s_eq(name, "y1") || s_eq(name, "y2") ||
+                     s_eq(name, "dy"))
+                        ? ctx->vb_h
+                        : ctx->vb_w;
+        int base, vals[16], kt[16], nkt, n = 0, i, v;
+        if (is_op)
+            base = st->op * 10; /* percent -> milli frac */
+        else if (is_fop)
+            base = st->fill_op * 10;
+        else if (is_sop)
+            base = st->stroke_op * 10;
+        else if (s_eq(name, "stroke-width"))
+            base = st->sw;
+        else if (s_eq(name, "font-size"))
+            base = st->font;
+        else
+            base = svg_attr_num(target, name, 0, basis,
+                                st->font);
+        if (svg_attr(node, "values", buf,
+                     (int)sizeof buf) >= 0) {
+            char *items[16];
+            int ni = svg_smil_values(buf, items, 16);
+            for (i = 0; i < ni; i++) {
+                const char *p = items[i];
+                if (svg_num(&p, &v))
+                    vals[n++] = v;
+            }
+        } else {
+            char fb[64], tb[64], bb[64];
+            int have_f = svg_attr(node, "from", fb,
+                                  (int)sizeof fb) >= 0;
+            int have_t = svg_attr(node, "to", tb,
+                                  (int)sizeof tb) >= 0;
+            int have_b = svg_attr(node, "by", bb,
+                                  (int)sizeof bb) >= 0;
+            const char *p;
+            int fv = base, tv = base, bv = 0;
+            if (have_f) {
+                p = fb;
+                if (svg_num(&p, &v))
+                    fv = v;
+            }
+            if (have_t) {
+                p = tb;
+                if (svg_num(&p, &v))
+                    tv = v;
+            }
+            if (have_b) {
+                p = bb;
+                if (svg_num(&p, &v))
+                    bv = v;
+            }
+            if (is_set) {
+                vals[0] = tv;
+                n = 1;
+            } else if (have_f && have_b && !have_t) {
+                vals[0] = fv;
+                vals[1] = fv + bv;
+                n = 2;
+            } else if (have_b && !have_f && !have_t) {
+                vals[0] = base;
+                vals[1] = base + bv;
+                n = 2;
+            } else {
+                vals[0] = fv;
+                vals[1] = tv;
+                n = 2;
+            }
+        }
+        if (n == 0)
+            return;
+        nkt = svg_smil_keytimes(node, kt, 16);
+        v = svg_smil_interp(vals, n, nkt == n ? kt : 0,
+                            frac, discrete, paced);
+        if (accum && iter > 0 && n >= 2)
+            v += iter * (vals[n - 1] - vals[0]);
+        if (is_op) {
+            int pct = v / 10;
+            if (pct < 0)
+                pct = 0;
+            if (pct > 100)
+                pct = 100;
+            g_svg_ov.has_op = 1;
+            g_svg_ov.op = additive && g_svg_ov.has_op
+                              ? g_svg_ov.op + pct -
+                                    st->op
+                              : pct;
+        } else if (is_fop || is_sop) {
+            int pct = v / 10;
+            if (pct < 0)
+                pct = 0;
+            if (pct > 100)
+                pct = 100;
+            svg_ov_set(name, pct * 1000, additive,
+                       (is_fop ? st->fill_op
+                               : st->stroke_op) *
+                           1000);
+        } else {
+            svg_ov_set(name, v, additive, base);
+        }
+    }
+}
+
+/* animateTransform child */
+static void svg_smil_transform(int node)
+{
+    char type[24], buf[512];
+    int frac, iter, state, additive = 0, accum = 0;
+    int discrete = 0;
+    int comps[16][3], ncomp = 1, n = 0, i, k;
+    int kt[16], nkt;
+    int m[6];
+    type[0] = 0;
+    svg_attr(node, "type", type, (int)sizeof type);
+    if (!type[0])
+        web_scopy(type, "translate", (int)sizeof type);
+    state = svg_smil_timing(node, &frac, &iter);
+    if (state == 0 || state == 3)
+        return;
+    if (svg_attr(node, "additive", buf,
+                 (int)sizeof buf) >= 0 &&
+        s_eq(buf, "sum"))
+        additive = 1;
+    if (svg_attr(node, "accumulate", buf,
+                 (int)sizeof buf) >= 0 &&
+        s_eq(buf, "sum"))
+        accum = 1;
+    if (svg_attr(node, "calcmode", buf,
+                 (int)sizeof buf) >= 0 &&
+        s_eq(buf, "discrete"))
+        discrete = 1;
+    if (s_eq(type, "translate") || s_eq(type, "scale"))
+        ncomp = 2;
+    else if (s_eq(type, "rotate"))
+        ncomp = 3;
+    else
+        ncomp = 1; /* skewX / skewY */
+    if (svg_attr(node, "values", buf, (int)sizeof buf) >= 0) {
+        char *items[16];
+        int ni = svg_smil_values(buf, items, 16);
+        for (i = 0; i < ni && n < 16; i++) {
+            const char *p = items[i];
+            int v, got = 0;
+            comps[n][0] = comps[n][1] = comps[n][2] = 0;
+            while (got < 3 && svg_num(&p, &v))
+                comps[n][got++] = v;
+            if (got > 0) {
+                if (s_eq(type, "scale") && got == 1)
+                    comps[n][1] = comps[n][0];
+                n++;
+            }
+        }
+    } else {
+        char fb[96], tb[96], bb[96];
+        int have_f = svg_attr(node, "from", fb,
+                              (int)sizeof fb) >= 0;
+        int have_t = svg_attr(node, "to", tb,
+                              (int)sizeof tb) >= 0;
+        int have_b = svg_attr(node, "by", bb,
+                              (int)sizeof bb) >= 0;
+        const char *srcs[2];
+        int ident[3] = {0, 0, 0};
+        if (s_eq(type, "scale")) {
+            ident[0] = 1000;
+            ident[1] = 1000;
+        }
+        srcs[0] = have_f ? fb : 0;
+        srcs[1] = have_t ? tb : (have_b ? bb : 0);
+        for (i = 0; i < 2; i++) {
+            comps[n][0] = ident[0];
+            comps[n][1] = ident[1];
+            comps[n][2] = ident[2];
+            if (srcs[i]) {
+                const char *p = srcs[i];
+                int v, got = 0;
+                while (got < 3 && svg_num(&p, &v))
+                    comps[n][got++] = v;
+                if (s_eq(type, "scale") && got == 1)
+                    comps[n][1] = comps[n][0];
+            }
+            n++;
+        }
+        if (have_b && !have_t)
+            for (k = 0; k < 3; k++)
+                comps[1][k] += comps[0][k] -
+                               (s_eq(type, "scale") && k < 2
+                                    ? 1000
+                                    : 0);
+    }
+    if (n == 0)
+        return;
+    nkt = svg_smil_keytimes(node, kt, 16);
+    {
+        int cur[3];
+        for (k = 0; k < 3; k++) {
+            int vals[16];
+            for (i = 0; i < n; i++)
+                vals[i] = comps[i][k];
+            cur[k] = svg_smil_interp(
+                vals, n, nkt == n ? kt : 0, frac,
+                discrete, 0);
+            if (accum && iter > 0 && n >= 2)
+                cur[k] += iter * (vals[n - 1] - vals[0]);
+        }
+        if (s_eq(type, "translate")) {
+            m[0] = 1000; m[1] = 0; m[2] = 0; m[3] = 1000;
+            m[4] = cur[0];
+            m[5] = cur[1];
+        } else if (s_eq(type, "scale")) {
+            m[0] = cur[0]; m[1] = 0; m[2] = 0;
+            m[3] = cur[1]; m[4] = 0; m[5] = 0;
+        } else if (s_eq(type, "rotate")) {
+            int a = cur[0]; /* milli-degrees */
+            int cs = svg_cos(a) / 100;
+            int sn = svg_sin(a) / 100;
+            m[0] = cs; m[1] = sn; m[2] = -sn; m[3] = cs;
+            m[4] = cur[1] -
+                   (int)(((long long)cs * cur[1] -
+                          (long long)sn * cur[2]) /
+                         1000);
+            m[5] = cur[2] -
+                   (int)(((long long)sn * cur[1] +
+                          (long long)cs * cur[2]) /
+                         1000);
+        } else if ((s_eq(type, "skewX") || s_eq(type, "skewx"))) {
+            int a = cur[0];
+            int cs = svg_cos(a);
+            int tn = cs != 0 ? svg_sin(a) * 1000 / cs : 0;
+            m[0] = 1000; m[1] = 0; m[2] = tn; m[3] = 1000;
+            m[4] = 0; m[5] = 0;
+        } else if ((s_eq(type, "skewY") || s_eq(type, "skewy"))) {
+            int a = cur[0];
+            int cs = svg_cos(a);
+            int tn = cs != 0 ? svg_sin(a) * 1000 / cs : 0;
+            m[0] = 1000; m[1] = tn; m[2] = 0; m[3] = 1000;
+            m[4] = 0; m[5] = 0;
+        } else {
+            return;
+        }
+    }
+    if (!g_svg_ov.has_tmat) {
+        for (i = 0; i < 6; i++)
+            g_svg_ov.tmat[i] = m[i];
+        g_svg_ov.has_tmat = 1;
+        g_svg_ov.tmat_replace = !additive;
+    } else {
+        int r[6];
+        svg_mat_mul(g_svg_ov.tmat, m, r);
+        for (i = 0; i < 6; i++)
+            g_svg_ov.tmat[i] = r[i];
+        if (!additive)
+            g_svg_ov.tmat_replace = 1;
+    }
+}
+
+/* animateMotion child */
+static void svg_smil_motion(struct svg_ctx *ctx, int node)
+{
+    char buf[1024];
+    int frac, iter, state, additive = 0;
+    int pts[512][2], n = 0, i;
+    int px = 0, py = 0, ang = 0, have_ang = 0;
+    state = svg_smil_timing(node, &frac, &iter);
+    if (state == 0 || state == 3)
+        return;
+    if (svg_attr(node, "additive", buf,
+                 (int)sizeof buf) >= 0 &&
+        s_eq(buf, "sum"))
+        additive = 1;
+    /* path source: mpath child, path attr, values,
+       from/to/by points */
+    {
+        int c, got = 0;
+        for (c = dom_nodes[node].child0; c >= 0 && !got;
+             c = dom_nodes[c].nsib) {
+            char href[64];
+            int t = -1, ai;
+            if (dom_nodes[c].dead ||
+                !s_eq(dom_nodes[c].tag, "mpath"))
+                continue;
+            if (svg_attr(c, "href", href,
+                         (int)sizeof href) >= 0 &&
+                href[0] == '#')
+                t = svg_find_id(ctx->root, href + 1);
+            if (t < 0)
+                continue;
+            ai = dom_attr_find(t, "d");
+            if (ai < 0)
+                continue;
+            {
+                int ident[6] = {1000, 0, 0, 1000, 0, 0};
+                svg_parse_path(ident,
+                               dom_vpool +
+                                   dom_attrs[ai].voff,
+                               dom_attrs[ai].vlen);
+            }
+            got = 1;
+        }
+        if (!got &&
+            svg_attr(node, "path", buf,
+                     (int)sizeof buf) >= 0) {
+            int ident[6] = {1000, 0, 0, 1000, 0, 0};
+            svg_parse_path(ident, buf, web_slen(buf));
+            got = 1;
+        }
+        if (got) {
+            for (i = 0; i < svg_npts && n < 512; i++) {
+                pts[n][0] = svg_pts[i * 2];
+                pts[n][1] = svg_pts[i * 2 + 1];
+                n++;
+            }
+        }
+    }
+    if (n == 0) {
+        char *items[16];
+        int ni = 0;
+        if (svg_attr(node, "values", buf,
+                     (int)sizeof buf) >= 0)
+            ni = svg_smil_values(buf, items, 16);
+        else {
+            char fb[64], tb[64];
+            static char both[160];
+            int have_f = svg_attr(node, "from", fb,
+                                  (int)sizeof fb) >= 0;
+            int have_t = svg_attr(node, "to", tb,
+                                  (int)sizeof tb) >= 0;
+            if (have_f || have_t) {
+                int k = 0;
+                const char *s = have_f ? fb : "0,0";
+                while (*s && k < 70)
+                    both[k++] = *s++;
+                both[k++] = ';';
+                s = have_t ? tb : "0,0";
+                while (*s && k < 150)
+                    both[k++] = *s++;
+                both[k] = 0;
+                ni = svg_smil_values(both, items, 16);
+            }
+        }
+        for (i = 0; i < ni && n < 512; i++) {
+            const char *p = items[i];
+            int x, y;
+            if (svg_num(&p, &x) && svg_num(&p, &y)) {
+                pts[n][0] = x;
+                pts[n][1] = y;
+                n++;
+            }
+        }
+    }
+    if (n == 0)
+        return;
+    if (n == 1) {
+        px = pts[0][0];
+        py = pts[0][1];
+    } else {
+        long long tot = 0, want, acc = 0;
+        for (i = 1; i < n; i++) {
+            long long dx = pts[i][0] - pts[i - 1][0];
+            long long dy = pts[i][1] - pts[i - 1][1];
+            tot += (long long)isqrt64(
+                (u64)(dx * dx + dy * dy));
+        }
+        want = tot * frac / 1000;
+        px = pts[n - 1][0];
+        py = pts[n - 1][1];
+        for (i = 1; i < n; i++) {
+            long long dx = pts[i][0] - pts[i - 1][0];
+            long long dy = pts[i][1] - pts[i - 1][1];
+            long long seg = (long long)isqrt64(
+                (u64)(dx * dx + dy * dy));
+            if (acc + seg >= want) {
+                if (seg > 0) {
+                    px = pts[i - 1][0] +
+                         (int)(dx * (want - acc) / seg);
+                    py = pts[i - 1][1] +
+                         (int)(dy * (want - acc) / seg);
+                } else {
+                    px = pts[i][0];
+                    py = pts[i][1];
+                }
+                ang = svg_dir_angle((int)dx, (int)dy);
+                have_ang = 1;
+                break;
+            }
+            acc += seg;
+        }
+        if (!have_ang) {
+            ang = svg_dir_angle(pts[n - 1][0] -
+                                    pts[n - 2][0],
+                                pts[n - 1][1] -
+                                    pts[n - 2][1]);
+            have_ang = 1;
+        }
+    }
+    {
+        int m[6], rot[6], r[6];
+        char rb[32];
+        int use_ang = 0, a = 0;
+        if (svg_attr(node, "rotate", rb,
+                     (int)sizeof rb) >= 0) {
+            if (s_eq(rb, "auto")) {
+                use_ang = have_ang;
+                a = ang;
+            } else if (s_eq(rb, "auto-reverse")) {
+                use_ang = have_ang;
+                a = ang + 180000;
+            } else {
+                const char *p = rb;
+                int v;
+                if (svg_num(&p, &v)) {
+                    use_ang = 1;
+                    a = v; /* milli-degrees */
+                }
+            }
+        }
+        m[0] = 1000; m[1] = 0; m[2] = 0; m[3] = 1000;
+        m[4] = px;
+        m[5] = py;
+        if (use_ang) {
+            int cs = svg_cos(a) / 100;
+            int sn = svg_sin(a) / 100;
+            rot[0] = cs; rot[1] = sn; rot[2] = -sn;
+            rot[3] = cs; rot[4] = 0; rot[5] = 0;
+            svg_mat_mul(m, rot, r);
+            for (i = 0; i < 6; i++)
+                m[i] = r[i];
+        }
+        if (!g_svg_ov.has_tmat) {
+            for (i = 0; i < 6; i++)
+                g_svg_ov.tmat[i] = m[i];
+            g_svg_ov.has_tmat = 1;
+            g_svg_ov.tmat_replace = !additive;
+        } else {
+            svg_mat_mul(g_svg_ov.tmat, m, r);
+            for (i = 0; i < 6; i++)
+                g_svg_ov.tmat[i] = r[i];
+            if (!additive)
+                g_svg_ov.tmat_replace = 1;
+        }
+    }
+}
+
+/* collect SMIL overrides from animate* children */
+static void svg_smil_collect(struct svg_ctx *ctx, int node,
+                             struct svg_style *st)
+{
+    int c, i;
+    for (i = 0; i < (int)sizeof g_svg_ov; i++)
+        ((char *)&g_svg_ov)[i] = 0;
+    g_svg_ov.vis = -1;
+    for (c = dom_nodes[node].child0; c >= 0;
+         c = dom_nodes[c].nsib) {
+        const char *tag;
+        if (dom_nodes[c].dead)
+            continue;
+        tag = dom_nodes[c].tag;
+        if (s_eq(tag, "animate") || s_eq(tag, "set"))
+            svg_smil_animate(ctx, node, c, st);
+        else if (s_eq(tag, "animatetransform"))
+            svg_smil_transform(c);
+        else if (s_eq(tag, "animatemotion"))
+            svg_smil_motion(ctx, c);
+    }
+}
+
+/* ---- mask ---- */
+static int g_svg_in_mask;
+
+/* render one element through its mask; returns 1 when
+   handled, 0 to fall through unmasked. op_in is the
+   opacity product above the element. */
+static int svg_render_masked(struct svg_ctx *ctx, int node,
+                             struct svg_style *parent_st,
+                             const struct svg_style *st,
+                             const int *parent_mat,
+                             const int *mat, int op_in,
+                             int depth)
+{
+    int mnode, bbox[4];
+    int rx, ry, rw, rh;
+    int dx0, dy0, dx1, dy1, x, y, i, k;
+    struct web_canvas *EC, *MC;
+    struct svg_ctx ectx, mctx;
+    int shifted[6], mshifted[6];
+    struct svg_style mst;
+    char buf[64];
+    int obb_units = 1, obb_content = 0, mtype;
+    if (g_svg_in_mask)
+        return 0;
+    mnode = svg_find_id(ctx->root, st->mask_url);
+    if (mnode < 0 || !s_eq(dom_nodes[mnode].tag, "mask"))
+        return 0; /* invalid ref: unmasked, the SVG rule */
+    svg_node_bbox(ctx, node, st, mat, bbox);
+    if (svg_attr(mnode, "maskunits", buf,
+                 (int)sizeof buf) >= 0 &&
+        s_eq(buf, "userSpaceOnUse"))
+        obb_units = 0;
+    if (svg_attr(mnode, "maskcontentunit", buf,
+                 (int)sizeof buf) >= 0 &&
+        s_eq(buf, "objectBoundingBox"))
+        obb_content = 1;
+    mtype = st->mask_type;
+    if (svg_attr(mnode, "mask-type", buf,
+                 (int)sizeof buf) >= 0) {
+        if (s_eq(buf, "alpha"))
+            mtype = 1;
+        else if (s_eq(buf, "luminance"))
+            mtype = 0;
+    }
+    if (obb_units) {
+        int bw = bbox[2] - bbox[0];
+        int bh = bbox[3] - bbox[1];
+        int fx = svg_attr_num(mnode, "x", -100, 1000,
+                              st->font);
+        int fy = svg_attr_num(mnode, "y", -100, 1000,
+                              st->font);
+        int fw = svg_attr_num(mnode, "width", 1200, 1000,
+                              st->font);
+        int fh = svg_attr_num(mnode, "height", 1200,
+                              1000, st->font);
+        rx = bbox[0] + (int)((long long)fx * bw / 1000);
+        ry = bbox[1] + (int)((long long)fy * bh / 1000);
+        rw = (int)((long long)fw * bw / 1000);
+        rh = (int)((long long)fh * bh / 1000);
+    } else {
+        rx = svg_attr_num(mnode, "x", -ctx->vb_w / 10,
+                          ctx->vb_w, st->font);
+        ry = svg_attr_num(mnode, "y", -ctx->vb_h / 10,
+                          ctx->vb_h, st->font);
+        rw = svg_attr_num(mnode, "width",
+                          ctx->vb_w * 6 / 5, ctx->vb_w,
+                          st->font);
+        rh = svg_attr_num(mnode, "height",
+                          ctx->vb_h * 6 / 5, ctx->vb_h,
+                          st->font);
+    }
+    if (rw <= 0 || rh <= 0)
+        return 1; /* empty mask region: nothing shows */
+    {
+        int cx[4], cy[4];
+        cx[0] = rx; cy[0] = ry;
+        cx[1] = rx + rw; cy[1] = ry;
+        cx[2] = rx; cy[2] = ry + rh;
+        cx[3] = rx + rw; cy[3] = ry + rh;
+        dx0 = dy0 = 1 << 28;
+        dx1 = dy1 = -(1 << 28);
+        for (k = 0; k < 4; k++) {
+            int px, py;
+            web_canvas_xform(mat, cx[k], cy[k], &px, &py);
+            if (px < dx0)
+                dx0 = px;
+            if (px > dx1)
+                dx1 = px;
+            if (py < dy0)
+                dy0 = py;
+            if (py > dy1)
+                dy1 = py;
+        }
+        dx0 = dx0 / 1000 - 1;
+        dy0 = dy0 / 1000 - 1;
+        dx1 = dx1 / 1000 + 2;
+        dy1 = dy1 / 1000 + 2;
+    }
+    if (dx0 < 0)
+        dx0 = 0;
+    if (dy0 < 0)
+        dy0 = 0;
+    if (dx1 > ctx->C->w)
+        dx1 = ctx->C->w;
+    if (dy1 > ctx->C->h)
+        dy1 = ctx->C->h;
+    if (dx1 - dx0 > SVG_SCRATCH_MAX)
+        dx1 = dx0 + SVG_SCRATCH_MAX;
+    if (dy1 - dy0 > SVG_SCRATCH_MAX)
+        dy1 = dy0 + SVG_SCRATCH_MAX;
+    if (dx1 <= dx0 || dy1 <= dy0)
+        return 1;
+    EC = svg_scratch(SVG_MASK_NODE, dx1 - dx0,
+                     dy1 - dy0);
+    MC = svg_scratch(SVG_MASKC_NODE, dx1 - dx0,
+                     dy1 - dy0);
+    if (!EC || !MC)
+        return 0; /* pool full: unmasked, stated */
+    svg_path_save();
+    svg_clip_save();
+    /* element into EC (its filter/clip still apply;
+       the mask itself is guarded off) */
+    for (i = 0; i < 6; i++)
+        shifted[i] = parent_mat[i];
+    shifted[4] -= dx0 * 1000;
+    shifted[5] -= dy0 * 1000;
+    ectx = *ctx;
+    ectx.C = EC;
+    ectx.clip_node = SVG_MASK_NODE;
+    g_svg_in_mask = 1;
+    svg_render_node(&ectx, node, parent_st, shifted, 100,
+                    depth);
+    /* mask content into MC */
+    if (obb_content) {
+        int L[6], full[6];
+        L[0] = bbox[2] - bbox[0];
+        L[1] = 0;
+        L[2] = 0;
+        L[3] = bbox[3] - bbox[1];
+        L[4] = bbox[0];
+        L[5] = bbox[1];
+        svg_mat_mul(mat, L, full);
+        for (i = 0; i < 6; i++)
+            mshifted[i] = full[i];
+    } else {
+        for (i = 0; i < 6; i++)
+            mshifted[i] = mat[i];
+    }
+    mshifted[4] -= dx0 * 1000;
+    mshifted[5] -= dy0 * 1000;
+    mctx = *ctx;
+    mctx.C = MC;
+    mctx.clip_node = SVG_MASKC_NODE;
+    mst = *parent_st;
+    svg_cascade(&mst, mnode);
+    svg_render_children(&mctx, mnode, &mst, mshifted,
+                        100, depth);
+    g_svg_in_mask = 0;
+    svg_path_restore();
+    svg_clip_restore(ctx);
+    /* composite: element alpha x mask value */
+    {
+        int alpha255 = op_in * 255 / 100;
+        int W = dx1 - dx0, H = dy1 - dy0;
+        for (y = 0; y < H; y++)
+            for (x = 0; x < W; x++) {
+                u32 ev = web_canvas_pool[EC->off + y * W +
+                                         x];
+                u32 mv = web_canvas_pool[MC->off + y * W +
+                                         x];
+                int ea = (int)(ev >> 24);
+                int ma = (int)(mv >> 24);
+                int val, clip;
+                if (!ea || !ma)
+                    continue;
+                if (mtype == 1) {
+                    val = ma;
+                } else {
+                    int lum = (2126 *
+                                   (int)((mv >> 16) &
+                                         0xFF) +
+                               7152 *
+                                   (int)((mv >> 8) &
+                                         0xFF) +
+                               722 * (int)(mv & 0xFF)) /
+                              10000;
+                    val = lum * ma / 255;
+                }
+                if (!val)
+                    continue;
+                clip = web_canvas_clip_at(ctx->C, dx0 + x,
+                                          dy0 + y);
+                if (!clip)
+                    continue;
+                web_canvas_blend(ctx->C, dx0 + x,
+                                 dy0 + y, ev,
+                                 alpha255 * val / 255,
+                                 clip, 0);
+            }
+    }
+    g_svg_shapes++;
+    return 1;
+}
+
+/* ---- image ---- */
+#define SVG_IMG_CACHE_N 8
+#define SVG_IMG_POOL_PX (512 * 1024)
+static u32 svg_img_pool[SVG_IMG_POOL_PX];
+static int svg_img_pool_used;
+static struct {
+    int node, w, h, off;
+} svg_img_cache[SVG_IMG_CACHE_N];
+static u8 svg_data_buf[256 * 1024];
+
+static void svg_img_cache_flush(void)
+{
+    int i;
+    svg_img_pool_used = 0;
+    for (i = 0; i < SVG_IMG_CACHE_N; i++)
+        svg_img_cache[i].node = -1;
+}
+
+/* decode raster bytes to ARGB8888 in the cache pool;
+   returns cache index or -1 */
+static int svg_img_decode(int node, const u8 *data,
+                          int len)
+{
+    int i, slot = -1, cap, w = 0, h = 0, rc = -1;
+    u32 *out;
+    for (i = 0; i < SVG_IMG_CACHE_N; i++) {
+        if (svg_img_cache[i].node == node)
+            return i;
+        if (svg_img_cache[i].node < 0 && slot < 0)
+            slot = i;
+    }
+    if (slot < 0) {
+        svg_img_cache_flush();
+        slot = 0;
+    }
+    cap = SVG_IMG_POOL_PX - svg_img_pool_used;
+    if (cap < 4096) {
+        svg_img_cache_flush();
+        cap = SVG_IMG_POOL_PX;
+        slot = 0;
+    }
+    out = svg_img_pool + svg_img_pool_used;
+    if (len >= 8 && data[0] == 0x89 && data[1] == 'P' &&
+        data[2] == 'N' && data[3] == 'G') {
+        pngdec_frame meta[1];
+        pngdec_info info;
+        int nf = 0, loop = 0;
+        rc = pngdec_decode_frames_rgba(data, len, out, cap,
+                                       meta, 1, &info,
+                                       &nf, &loop);
+        if (rc == 0 && !info.animated)
+            /* plain PNG: frames core leaves it
+               undecoded by contract */
+            rc = pngdec_decode_rgba(data, len, out, cap,
+                                    &info);
+        w = info.w;
+        h = info.h;
+    } else if (len >= 12 && data[0] == 'R' &&
+               data[1] == 'I' && data[2] == 'F' &&
+               data[3] == 'F' && data[8] == 'W' &&
+               data[9] == 'E' && data[10] == 'B' &&
+               data[11] == 'P') {
+        webpdec_info info;
+        rc = webpdec_decode_rgba8888(data, len, (u8 *)out,
+                                     cap, &info);
+        w = info.w;
+        h = info.h;
+        if (rc == 0) {
+            /* R,G,B,A bytes -> ARGB8888 words */
+            u8 *b = (u8 *)out;
+            for (i = w * h - 1; i >= 0; i--)
+                out[i] = ((u32)b[i * 4 + 3] << 24) |
+                         ((u32)b[i * 4 + 0] << 16) |
+                         ((u32)b[i * 4 + 1] << 8) |
+                         (u32)b[i * 4 + 2];
+        }
+    } else if (len >= 2 && data[0] == 0xFF &&
+               data[1] == 0xD8) {
+        jpegdec_info info;
+        rc = jpegdec_decode_rgb888(data, len, (u8 *)out,
+                                   cap, &info);
+        w = info.w;
+        h = info.h;
+        if (rc == 0) {
+            u8 *b = (u8 *)out;
+            for (i = w * h - 1; i >= 0; i--)
+                out[i] = 0xFF000000u |
+                         ((u32)b[i * 3 + 0] << 16) |
+                         ((u32)b[i * 3 + 1] << 8) |
+                         (u32)b[i * 3 + 2];
+        }
+    } else if (len >= 6 && data[0] == 'G' &&
+               data[1] == 'I' && data[2] == 'F') {
+        gifdec_info info;
+        /* 565 into the pool head, then expand in place
+           from the back (alpha lost, stated) */
+        rc = gifdec_decode(data, len, (u16 *)out, cap,
+                           &info);
+        w = info.w;
+        h = info.h;
+        if (rc == 0) {
+            u16 *s = (u16 *)out;
+            for (i = w * h - 1; i >= 0; i--) {
+                u32 v = s[i];
+                u32 r5 = (v >> 11) & 31;
+                u32 g6 = (v >> 5) & 63;
+                u32 b5 = v & 31;
+                out[i] = 0xFF000000u |
+                         (((r5 << 3) | (r5 >> 2)) << 16) |
+                         (((g6 << 2) | (g6 >> 4)) << 8) |
+                         ((b5 << 3) | (b5 >> 2));
+            }
+        }
+    }
+    if (rc != 0 || w <= 0 || h <= 0 || w * h > cap)
+        return -1;
+    svg_img_cache[slot].node = node;
+    svg_img_cache[slot].w = w;
+    svg_img_cache[slot].h = h;
+    svg_img_cache[slot].off = svg_img_pool_used;
+    svg_img_pool_used += w * h;
+    return slot;
+}
+
+/* register external svg <image> hrefs with the page
+   image pipeline (document order, like <img>) */
+static void svg_scan_images(int node, int depth)
+{
+    int c;
+    if (node < 0 || depth > 64)
+        return;
+    if (s_eq(dom_nodes[node].tag, "image")) {
+        char href[WEB_URL_MAX];
+        int i, dup = 0;
+        href[0] = 0;
+        if (svg_attr(node, "href", href,
+                     (int)sizeof href) < 0)
+            svg_attr(node, "xlink:href", href,
+                     (int)sizeof href);
+        if (href[0] && href[0] != '#' &&
+            !(href[0] == 'd' && href[1] == 'a' &&
+              href[2] == 't' && href[3] == 'a' &&
+              href[4] == ':')) {
+            for (i = 0; i < g_web_nimg; i++)
+                if (web_imgs[i].node == node)
+                    dup = 1;
+            if (!dup) {
+                int slot = web_img_register(href);
+                if (slot >= 0)
+                    web_imgs[slot].node = node;
+            }
+        }
+    }
+    for (c = dom_nodes[node].child0; c >= 0;
+         c = dom_nodes[c].nsib)
+        if (!dom_nodes[c].dead)
+            svg_scan_images(c, depth + 1);
+}
+
+static int svg_has_image(int node, int depth)
+{
+    int c;
+    if (node < 0 || depth > 64)
+        return 0;
+    if (s_eq(dom_nodes[node].tag, "image"))
+        return 1;
+    for (c = dom_nodes[node].child0; c >= 0;
+         c = dom_nodes[c].nsib)
+        if (!dom_nodes[c].dead &&
+            svg_has_image(c, depth + 1))
+            return 1;
+    return 0;
+}
+
+/* after the page image fetch: re-render svg surfaces
+   that contain <image> so fetched pixels land */
+static void svg_rerender_images(void)
+{
+    int i, j;
+    for (i = 0; i < g_web_ncanvas; i++) {
+        struct web_canvas *C = &web_canvases[i];
+        if (C->kind != 1 || C->node < 0 || C->off < 0)
+            continue;
+        if (!svg_has_image(C->node, 0))
+            continue;
+        for (j = 0; j < C->w * C->h; j++)
+            web_canvas_pool[C->off + j] = 0;
+        svg_render(C, C->node, C->dw, C->dh);
+    }
+}
+
+static void svg_render_image(struct svg_ctx *ctx, int node,
+                             struct svg_style *st,
+                             const int *mat, int op_prod)
+{
+    int x = svg_attr_num_ov(node, "x", 0, ctx->vb_w,
+                            st->font);
+    int y = svg_attr_num_ov(node, "y", 0, ctx->vb_h,
+                            st->font);
+    int w = svg_attr_num_ov(node, "width", -1, ctx->vb_w,
+                            st->font);
+    int h = svg_attr_num_ov(node, "height", -1, ctx->vb_h,
+                            st->font);
+    int ai, ci = -1, i;
+    const char *href;
+    int hlen;
+    ai = dom_attr_find(node, "href");
+    if (ai < 0)
+        ai = dom_attr_find(node, "xlink:href");
+    if (ai < 0)
+        return;
+    href = dom_vpool + dom_attrs[ai].voff;
+    hlen = dom_attrs[ai].vlen;
+    if (hlen > 5 && href[0] == 'd' && href[1] == 'a' &&
+        href[2] == 't' && href[3] == 'a' &&
+        href[4] == ':') {
+        /* data: URI, base64 raster only (stated) */
+        int k, n = 0, acc = 0, nb = 0;
+        for (i = 0; i < SVG_IMG_CACHE_N; i++)
+            if (svg_img_cache[i].node == node)
+                ci = i;
+        if (ci < 0) {
+            const char *comma = 0;
+            int is_b64 = 0;
+            for (k = 5; k < hlen && k < 128; k++) {
+                if (href[k] == ',') {
+                    comma = href + k + 1;
+                    break;
+                }
+                if (href[k] == ';' && k + 7 < hlen &&
+                    href[k + 1] == 'b' &&
+                    href[k + 2] == 'a' &&
+                    href[k + 3] == 's' &&
+                    href[k + 4] == 'e' &&
+                    href[k + 5] == '6' &&
+                    href[k + 6] == '4')
+                    is_b64 = 1;
+            }
+            if (!comma || !is_b64)
+                return;
+            for (k = (int)(comma - href); k < hlen; k++) {
+                int v = b64_val(href[k]);
+                if (v < 0)
+                    continue;
+                acc = (acc << 6) | v;
+                nb++;
+                if (nb == 4) {
+                    if (n + 3 > (int)sizeof svg_data_buf)
+                        break;
+                    svg_data_buf[n++] =
+                        (u8)(acc >> 16);
+                    svg_data_buf[n++] =
+                        (u8)(acc >> 8);
+                    svg_data_buf[n++] = (u8)acc;
+                    acc = 0;
+                    nb = 0;
+                }
+            }
+            if (nb == 3 && n + 2 <= (int)sizeof svg_data_buf) {
+                svg_data_buf[n++] = (u8)(acc >> 10);
+                svg_data_buf[n++] = (u8)(acc >> 2);
+            } else if (nb == 2 &&
+                       n + 1 <= (int)sizeof svg_data_buf) {
+                svg_data_buf[n++] = (u8)(acc >> 4);
+            }
+            ci = svg_img_decode(node, svg_data_buf, n);
+        }
+    } else {
+        /* external: the page pipeline's slot for this
+           node; decode from retained bytes for alpha */
+        int slot = -1;
+        for (i = 0; i < g_web_nimg; i++)
+            if (web_imgs[i].node == node)
+                slot = i;
+        if (slot < 0 || web_imgs[slot].state != 1)
+            return; /* not fetched yet / failed: blank */
+        for (i = 0; i < SVG_IMG_CACHE_N; i++)
+            if (svg_img_cache[i].node == node)
+                ci = i;
+        if (ci < 0 && web_imgs[slot].roff >= 0)
+            ci = svg_img_decode(
+                node, web_raw_pool + web_imgs[slot].roff,
+                web_imgs[slot].rlen);
+        if (ci < 0) {
+            /* fall back to the 565 pool (alpha lost) */
+            struct web_img *im = &web_imgs[slot];
+            int cap = SVG_IMG_POOL_PX - svg_img_pool_used;
+            if (im->w > 0 && im->h > 0 &&
+                im->w * im->h <= cap) {
+                u32 *out = svg_img_pool +
+                           svg_img_pool_used;
+                const u16 *srow = web_png_pool + im->off +
+                                  im->cur * im->w * im->h;
+                for (i = 0; i < im->w * im->h; i++) {
+                    u32 v = srow[i];
+                    u32 r5 = (v >> 11) & 31;
+                    u32 g6 = (v >> 5) & 63;
+                    u32 b5 = v & 31;
+                    out[i] = 0xFF000000u |
+                             (((r5 << 3) | (r5 >> 2))
+                              << 16) |
+                             (((g6 << 2) | (g6 >> 4))
+                              << 8) |
+                             ((b5 << 3) | (b5 >> 2));
+                }
+                for (i = 0; i < SVG_IMG_CACHE_N; i++)
+                    if (svg_img_cache[i].node < 0)
+                        break;
+                if (i >= SVG_IMG_CACHE_N) {
+                    svg_img_cache_flush();
+                    i = 0;
+                    out = svg_img_pool;
+                    for (i = 0; i < im->w * im->h; i++) {
+                        u32 v = srow[i];
+                        u32 r5 = (v >> 11) & 31;
+                        u32 g6 = (v >> 5) & 63;
+                        u32 b5 = v & 31;
+                        out[i] =
+                            0xFF000000u |
+                            (((r5 << 3) | (r5 >> 2))
+                             << 16) |
+                            (((g6 << 2) | (g6 >> 4))
+                             << 8) |
+                            ((b5 << 3) | (b5 >> 2));
+                    }
+                    i = 0;
+                }
+                ci = i;
+                svg_img_cache[ci].node = node;
+                svg_img_cache[ci].w = im->w;
+                svg_img_cache[ci].h = im->h;
+                svg_img_cache[ci].off = svg_img_pool_used;
+                svg_img_pool_used += im->w * im->h;
+            }
+        }
+    }
+    if (ci < 0)
+        return;
+    {
+        int nw = svg_img_cache[ci].w;
+        int nh = svg_img_cache[ci].h;
+        const u32 *px = svg_img_pool +
+                        svg_img_cache[ci].off;
+        int dx0u, dy0u, dwu, dhu; /* dest rect, user milli */
+        char par[48];
+        int slice = 0, none = 0, ax = 1, ay = 1;
+        long long det;
+        int cx[4], cy[4], k, bx0, by0, bx1, by1;
+        int alpha255 = op_prod * 255 / 100;
+        if (w < 0)
+            w = nw * 1000;
+        if (h < 0)
+            h = nh * 1000;
+        if (w <= 0 || h <= 0)
+            return;
+        par[0] = 0;
+        svg_attr(node, "preserveaspectr", par,
+                 (int)sizeof par);
+        if (par[0]) {
+            /* align token + meet/slice */
+            const char *p = par;
+            char tok[16];
+            int tn = 0;
+            svg_skip_sep(&p);
+            while (*p && *p != ' ' && tn < 15)
+                tok[tn++] = *p++;
+            tok[tn] = 0;
+            if (s_eq(tok, "none"))
+                none = 1;
+            else {
+                if (tok[0] == 'x') {
+                    if (tok[1] == 'M' && tok[2] == 'i' &&
+                        tok[3] == 'n')
+                        ax = 0;
+                    else if (tok[1] == 'M' &&
+                             tok[2] == 'a' &&
+                             tok[3] == 'x')
+                        ax = 2;
+                    /* Y part after xMin/xMid/xMax */
+                    {
+                        const char *q = tok + 4;
+                        if (q[0] == 'Y' && q[1] == 'M' &&
+                            q[2] == 'i' && q[3] == 'n')
+                            ay = 0;
+                        else if (q[0] == 'Y' &&
+                                 q[1] == 'M' &&
+                                 q[2] == 'a' &&
+                                 q[3] == 'x')
+                            ay = 2;
+                    }
+                }
+            }
+            while (*p) {
+                if (p[0] == 's' && p[1] == 'l' &&
+                    p[2] == 'i' && p[3] == 'c' &&
+                    p[4] == 'e')
+                    slice = 1;
+                p++;
+            }
+        }
+        if (none) {
+            dx0u = x; dy0u = y; dwu = w; dhu = h;
+        } else {
+            /* fit nw:nh into w:h */
+            long long sw = (long long)w * 1000 / nw;
+            long long sh = (long long)h * 1000 / nh;
+            long long s = slice ? (sw > sh ? sw : sh)
+                                 : (sw < sh ? sw : sh);
+            dwu = (int)(nw * s / 1000);
+            dhu = (int)(nh * s / 1000);
+            dx0u = x + (ax == 0 ? 0
+                                : ax == 2 ? w - dwu
+                                          : (w - dwu) / 2);
+            dy0u = y + (ay == 0 ? 0
+                                : ay == 2 ? h - dhu
+                                          : (h - dhu) / 2);
+        }
+        /* device bbox of the viewport rect (clip) */
+        cx[0] = x; cy[0] = y;
+        cx[1] = x + w; cy[1] = y;
+        cx[2] = x; cy[2] = y + h;
+        cx[3] = x + w; cy[3] = y + h;
+        bx0 = by0 = 1 << 28;
+        bx1 = by1 = -(1 << 28);
+        for (k = 0; k < 4; k++) {
+            int qx, qy;
+            web_canvas_xform(mat, cx[k], cy[k], &qx, &qy);
+            if (qx < bx0)
+                bx0 = qx;
+            if (qx > bx1)
+                bx1 = qx;
+            if (qy < by0)
+                by0 = qy;
+            if (qy > by1)
+                by1 = qy;
+        }
+        bx0 = bx0 / 1000 - 1;
+        by0 = by0 / 1000 - 1;
+        bx1 = bx1 / 1000 + 2;
+        by1 = by1 / 1000 + 2;
+        if (bx0 < 0)
+            bx0 = 0;
+        if (by0 < 0)
+            by0 = 0;
+        if (bx1 > ctx->C->w)
+            bx1 = ctx->C->w;
+        if (by1 > ctx->C->h)
+            by1 = ctx->C->h;
+        if (bx1 - bx0 > 1024)
+            bx1 = bx0 + 1024;
+        if (by1 - by0 > 1024)
+            by1 = by0 + 1024;
+        det = (long long)mat[0] * mat[3] -
+              (long long)mat[2] * mat[1];
+        if (det == 0 || dwu <= 0 || dhu <= 0)
+            return;
+        {
+            int ddx, ddy;
+            for (ddy = by0; ddy < by1; ddy++)
+                for (ddx = bx0; ddx < bx1; ddx++) {
+                    long long ex = (long long)ddx * 1000 +
+                                   500 - mat[4];
+                    long long ey = (long long)ddy * 1000 +
+                                   500 - mat[5];
+                    int ux = (int)(((long long)mat[3] *
+                                        ex -
+                                    (long long)mat[2] *
+                                        ey) *
+                                   1000 / det);
+                    int uy = (int)((-(long long)mat[1] *
+                                        ex +
+                                    (long long)mat[0] *
+                                        ey) *
+                                   1000 / det);
+                    int sx, sy, clip;
+                    u32 v;
+                    if (ux < x || ux >= x + w ||
+                        uy < y || uy >= y + h)
+                        continue;
+                    if (ux < dx0u || ux >= dx0u + dwu ||
+                        uy < dy0u || uy >= dy0u + dhu)
+                        continue;
+                    sx = (int)((long long)(ux - dx0u) *
+                               nw / dwu);
+                    sy = (int)((long long)(uy - dy0u) *
+                               nh / dhu);
+                    if (sx < 0)
+                        sx = 0;
+                    if (sx >= nw)
+                        sx = nw - 1;
+                    if (sy < 0)
+                        sy = 0;
+                    if (sy >= nh)
+                        sy = nh - 1;
+                    v = px[sy * nw + sx];
+                    if (!(v >> 24))
+                        continue;
+                    clip = web_canvas_clip_at(ctx->C, ddx,
+                                              ddy);
+                    if (!clip)
+                        continue;
+                    web_canvas_blend(ctx->C, ddx, ddy, v,
+                                     alpha255, clip, 0);
+                }
+        }
+        g_svg_shapes++;
+    }
+}
+
+/* ---- foreignObject ---- */
+static char svg_fo_buf[4096];
+static int svg_fo_len;
+
+static void svg_fo_walk(int node, int depth)
+{
+    int c;
+    const char *tag = dom_nodes[node].tag;
+    int block = s_eq(tag, "div") || s_eq(tag, "p") ||
+                s_eq(tag, "li") || s_eq(tag, "tr") ||
+                s_eq(tag, "h1") || s_eq(tag, "h2") ||
+                s_eq(tag, "h3") || s_eq(tag, "h4") ||
+                s_eq(tag, "blockquote") ||
+                s_eq(tag, "section") ||
+                s_eq(tag, "article");
+    if (depth > 32)
+        return;
+    if (s_eq(tag, "br")) {
+        if (svg_fo_len < (int)sizeof svg_fo_buf - 1)
+            svg_fo_buf[svg_fo_len++] = '\n';
+        return;
+    }
+    if (block && svg_fo_len > 0 &&
+        svg_fo_buf[svg_fo_len - 1] != '\n' &&
+        svg_fo_len < (int)sizeof svg_fo_buf - 1)
+        svg_fo_buf[svg_fo_len++] = '\n';
+    for (c = dom_nodes[node].child0; c >= 0;
+         c = dom_nodes[c].nsib) {
+        if (dom_nodes[c].dead)
+            continue;
+        if (s_eq(dom_nodes[c].tag, "#text")) {
+            int i, n = dom_nodes[c].tlen;
+            for (i = 0; i < n; i++) {
+                char ch = dom_tpool[dom_nodes[c].toff + i];
+                if (ch == '\n' || ch == '\t' ||
+                    ch == '\r')
+                    ch = ' ';
+                if (svg_fo_len <
+                    (int)sizeof svg_fo_buf - 1)
+                    svg_fo_buf[svg_fo_len++] = ch;
+            }
+        } else if (!s_eq(dom_nodes[c].tag, "script") &&
+                   !s_eq(dom_nodes[c].tag, "style")) {
+            svg_fo_walk(c, depth + 1);
+        }
+    }
+    if (block && svg_fo_len > 0 &&
+        svg_fo_buf[svg_fo_len - 1] != '\n' &&
+        svg_fo_len < (int)sizeof svg_fo_buf - 1)
+        svg_fo_buf[svg_fo_len++] = '\n';
+}
+
+static void svg_render_foreign(struct svg_ctx *ctx,
+                               int node,
+                               struct svg_style *st,
+                               const int *mat, int op_prod)
+{
+    int x = svg_attr_num_ov(node, "x", 0, ctx->vb_w,
+                            st->font);
+    int y = svg_attr_num_ov(node, "y", 0, ctx->vb_h,
+                            st->font);
+    int w = svg_attr_num_ov(node, "width", 0, ctx->vb_w,
+                            st->font);
+    int h = svg_attr_num_ov(node, "height", 0, ctx->vb_h,
+                            st->font);
+    struct dom_canvas_paint P;
+    int alpha255 = op_prod * 255 / 100;
+    int bbox[4];
+    int qx[4], qy[4], k;
+    int lh, cy, i;
+    int fo_color = -1, fo_font = 0;
+    if (w <= 0 || h <= 0)
+        return;
+    /* background-color / color / font-size from style
+       (self or first element child) */
+    {
+        int bg = -1, c;
+        char sbuf[256];
+        for (c = node; c >= 0;) {
+            if (svg_attr(c, "style", sbuf,
+                         (int)sizeof sbuf) >= 0) {
+                struct web_cssdecl d;
+                int z;
+                for (z = 0; z < (int)sizeof d; z++)
+                    ((char *)&d)[z] = 0;
+                css_parse_decls((const u8 *)sbuf,
+                                web_slen(sbuf), &d);
+                if (d.has_bg)
+                    bg = d.bg;
+                if (d.has_color)
+                    fo_color = d.color;
+                if (d.has_fs && d.fs_kind == 1)
+                    fo_font = d.fs_val;
+            }
+            if (c != node)
+                break;
+            c = dom_nodes[node].child0;
+            while (c >= 0 &&
+                   (dom_nodes[c].dead ||
+                    s_eq(dom_nodes[c].tag, "#text")))
+                c = dom_nodes[c].nsib;
+        }
+        if (bg >= 0) {
+            /* PX() value -> RGBA */
+            u32 rgba = 0xFF000000u |
+                       ((u32)((bg >> 16) & 0xFF) << 16) |
+                       ((u32)((bg >> 8) & 0xFF) << 8) |
+                       (u32)(bg & 0xFF);
+            svg_path_reset();
+            svg_sub_begin();
+            svg_pt(mat, x, y);
+            svg_pt(mat, x + w, y);
+            svg_pt(mat, x + w, y + h);
+            svg_pt(mat, x, y + h);
+            svg_closed[0] = 1;
+            for (i = 0; i < (int)sizeof P; i++)
+                ((char *)&P)[i] = 0;
+            P.kind = 0; /* solid */
+            P.rgba = rgba;
+            web_canvas_fill_path(ctx->C, svg_pts,
+                                 svg_starts, svg_lens,
+                                 svg_nsub, 0, 0, &P,
+                                 alpha255);
+        }
+    }
+    /* clip to the box */
+    svg_clip_save();
+    {
+        int cxu[4], cyu[4];
+        cxu[0] = x; cyu[0] = y;
+        cxu[1] = x + w; cyu[1] = y;
+        cxu[2] = x + w; cyu[2] = y + h;
+        cxu[3] = x; cyu[3] = y + h;
+        for (k = 0; k < 4; k++)
+            web_canvas_xform(mat, cxu[k], cyu[k], &qx[k],
+                             &qy[k]);
+    }
+    svg_clip_quad(ctx, qx, qy);
+    /* flatten + wrap + draw */
+    svg_fo_len = 0;
+    svg_fo_walk(node, 0);
+    svg_fo_buf[svg_fo_len] = 0;
+    bbox[0] = x;
+    bbox[1] = y;
+    bbox[2] = x + w;
+    bbox[3] = y + h;
+    if (fo_font > 0)
+        st->font = fo_font;
+    if (fo_color >= 0) {
+        st->color = 0xFF000000u |
+                    ((u32)((fo_color >> 16) & 0xFF)
+                     << 16) |
+                    ((u32)((fo_color >> 8) & 0xFF)
+                     << 8) |
+                    (u32)(fo_color & 0xFF);
+        st->fill_kind = 1;
+        st->fill_rgba = st->color;
+    }
+    if (!svg_resolve_paint(ctx, st, 0, mat, bbox, &P)) {
+        for (i = 0; i < (int)sizeof P; i++)
+            ((char *)&P)[i] = 0;
+        P.kind = 0; /* solid */
+        P.rgba = st->color;
+    }
+    lh = st->font * 6 / 5;
+    if (lh <= 0)
+        lh = 1000;
+    cy = y;
+    i = 0;
+    while (i < svg_fo_len && cy + lh <= y + h + lh / 2) {
+        /* one wrapped line: greedy words */
+        char line[256];
+        int ln = 0, start = i;
+        int linew = 0;
+        while (i < svg_fo_len) {
+            int ws, wl, ww;
+            while (i < svg_fo_len &&
+                   svg_fo_buf[i] == ' ')
+                i++;
+            if (i >= svg_fo_len || svg_fo_buf[i] == '\n')
+                break;
+            ws = i;
+            while (i < svg_fo_len &&
+                   svg_fo_buf[i] != ' ' &&
+                   svg_fo_buf[i] != '\n')
+                i++;
+            wl = i - ws;
+            if (wl > 120)
+                wl = 120;
+            {
+                char wbuf[128];
+                int j;
+                for (j = 0; j < wl; j++)
+                    wbuf[j] = svg_fo_buf[ws + j];
+                wbuf[wl] = 0;
+                ww = dom_canvas_text_width(wbuf, st->font);
+                if (ln > 0 &&
+                    linew + st->font / 3 + ww > w) {
+                    i = ws;
+                    break;
+                }
+                if (ln > 0 && ln < 250)
+                    line[ln++] = ' ';
+                for (j = 0; j < wl && ln < 250; j++)
+                    line[ln++] = wbuf[j];
+                linew += (ln > wl ? st->font / 3 : 0) + ww;
+            }
+        }
+        if (i < svg_fo_len && svg_fo_buf[i] == '\n')
+            i++;
+        if (ln == 0 && i == start)
+            i++; /* progress guard */
+        line[ln] = 0;
+        if (ln > 0)
+            dom_canvas_text(ctx->root, line, x,
+                            cy + st->font, st->font, 0, 0,
+                            0, st->sw, mat, &P, alpha255);
+        cy += lh;
+    }
+    svg_clip_restore(ctx);
+    g_svg_shapes++;
+}
+
 static void svg_render_children(struct svg_ctx *ctx,
                                 int node,
                                 struct svg_style *st,
@@ -54110,7 +56168,8 @@ static void svg_render_children(struct svg_ctx *ctx,
                             depth + 1);
 }
 
-static void svg_render_node(struct svg_ctx *ctx, int node,
+static void svg_render_node_inner(struct svg_ctx *ctx,
+                                  int node,
                             struct svg_style *parent_st,
                             const int *parent_mat,
                             int op_prod, int depth)
@@ -54130,9 +56189,41 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
         s_eq(tag, "lineargradient") ||
         s_eq(tag, "radialgradient") ||
         s_eq(tag, "pattern") || s_eq(tag, "marker") ||
-        s_eq(tag, "filter") || s_eq(tag, "mask"))
+        s_eq(tag, "filter") || s_eq(tag, "mask") ||
+        s_eq(tag, "animate") || s_eq(tag, "set") ||
+        s_eq(tag, "animatetransform") ||
+        s_eq(tag, "animatemotion") ||
+        s_eq(tag, "mpath"))
         return;
     svg_cascade(&st, node);
+    /* SVG-S2: SMIL overrides from animate* children */
+    svg_smil_collect(ctx, node, &st);
+    if (g_svg_ov.has_op)
+        st.op = g_svg_ov.op;
+    if (g_svg_ov.has_fill) {
+        st.fill_kind = 1;
+        st.fill_rgba = g_svg_ov.fill;
+    }
+    if (g_svg_ov.has_stroke) {
+        st.stroke_kind = 1;
+        st.stroke_rgba = g_svg_ov.stroke;
+    }
+    {
+        int oi = svg_ov_find("fill-opacity");
+        if (oi >= 0)
+            st.fill_op = g_svg_ov.val[oi] / 1000;
+        oi = svg_ov_find("stroke-opacity");
+        if (oi >= 0)
+            st.stroke_op = g_svg_ov.val[oi] / 1000;
+        oi = svg_ov_find("stroke-width");
+        if (oi >= 0)
+            st.sw = g_svg_ov.val[oi];
+        oi = svg_ov_find("font-size");
+        if (oi >= 0 && g_svg_ov.val[oi] > 0)
+            st.font = g_svg_ov.val[oi];
+    }
+    if (g_svg_ov.vis >= 0)
+        st.vis = g_svg_ov.vis;
     if (st.disp_none)
         return;
     {
@@ -54140,11 +56231,22 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
         op_prod = op_prod * st.op / 100;
         for (i = 0; i < 6; i++)
             mat[i] = parent_mat[i];
-        if (svg_attr(node, "transform", buf,
+        if (!(g_svg_ov.has_tmat &&
+              g_svg_ov.tmat_replace) &&
+            svg_attr(node, "transform", buf,
                      (int)sizeof buf) >= 0) {
             svg_parse_transform(buf, tm);
             svg_mat_mul(parent_mat, tm, mat);
         }
+        if (g_svg_ov.has_tmat)
+            svg_mat_mul(mat, g_svg_ov.tmat, mat);
+        /* SVG-S2: mask outermost (filter applies
+           inside the masked rendering) */
+        if (st.has_mask && !st.vis &&
+            svg_render_masked(ctx, node, parent_st, &st,
+                              parent_mat, mat, op_in,
+                              depth))
+            return;
         /* POLISH-S1: filter (not on the root's own
            children dispatch - any element) */
         if (st.filter_kind != 0 && !st.vis &&
@@ -54155,7 +56257,12 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
     }
     if (s_eq(tag, "g") || s_eq(tag, "a") ||
         s_eq(tag, "switch")) {
-        clip_ver = svg_apply_clip(ctx, &st, mat);
+        int vb[4];
+        vb[0] = 0;
+        vb[1] = 0;
+        vb[2] = ctx->vb_w;
+        vb[3] = ctx->vb_h;
+        clip_ver = svg_apply_clip(ctx, &st, mat, vb);
         svg_render_children(ctx, node, &st, mat, op_prod,
                             depth);
         svg_clear_clip(ctx, clip_ver);
@@ -54163,14 +56270,14 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
     }
     if (s_eq(tag, "svg")) {
         /* nested svg: x/y/width/height viewport */
-        int x = svg_attr_num(node, "x", 0, ctx->vb_w,
-                             st.font);
-        int y = svg_attr_num(node, "y", 0, ctx->vb_h,
-                             st.font);
-        int w = svg_attr_num(node, "width", ctx->vb_w,
-                             ctx->vb_w, st.font);
-        int h = svg_attr_num(node, "height", ctx->vb_h,
-                             ctx->vb_h, st.font);
+        int x = svg_attr_num_ov(node, "x", 0, ctx->vb_w,
+                                st.font);
+        int y = svg_attr_num_ov(node, "y", 0, ctx->vb_h,
+                                st.font);
+        int w = svg_attr_num_ov(node, "width", ctx->vb_w,
+                                ctx->vb_w, st.font);
+        int h = svg_attr_num_ov(node, "height", ctx->vb_h,
+                                ctx->vb_h, st.font);
         int vm[6], full[6], ox, oy, fw, fh;
         /* viewport in device px via current mat scale
            (axis-aligned approximation, stated) */
@@ -54189,7 +56296,14 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
                         vm, 0, 0);
         for (i = 0; i < 6; i++)
             full[i] = vm[i];
-        clip_ver = svg_apply_clip(ctx, &st, mat);
+        {
+            int bb[4];
+            bb[0] = x;
+            bb[1] = y;
+            bb[2] = x + w;
+            bb[3] = y + h;
+            clip_ver = svg_apply_clip(ctx, &st, mat, bb);
+        }
         svg_render_children(ctx, node, &st, full, op_prod,
                             depth);
         svg_clear_clip(ctx, clip_ver);
@@ -54198,10 +56312,10 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
     if (s_eq(tag, "use")) {
         char href[64];
         int t = -1;
-        int x = svg_attr_num(node, "x", 0, ctx->vb_w,
-                             st.font);
-        int y = svg_attr_num(node, "y", 0, ctx->vb_h,
-                             st.font);
+        int x = svg_attr_num_ov(node, "x", 0, ctx->vb_w,
+                                st.font);
+        int y = svg_attr_num_ov(node, "y", 0, ctx->vb_h,
+                                st.font);
         int um[6], full[6];
         if (svg_attr(node, "href", href,
                      (int)sizeof href) >= 0 &&
@@ -54217,11 +56331,19 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
         um[0] = 1000; um[1] = 0; um[2] = 0;
         um[3] = 1000; um[4] = x; um[5] = y;
         svg_mat_mul(mat, um, full);
-        clip_ver = svg_apply_clip(ctx, &st, mat);
+        {
+            int bb[4];
+            svg_node_bbox(ctx, t, &st, full, bb);
+            bb[0] += x;
+            bb[1] += y;
+            bb[2] += x;
+            bb[3] += y;
+            clip_ver = svg_apply_clip(ctx, &st, mat, bb);
+        }
         if (s_eq(dom_nodes[t].tag, "symbol")) {
-            int w = svg_attr_num(node, "width", 0,
+            int w = svg_attr_num_ov(node, "width", 0,
                                  ctx->vb_w, st.font);
-            int h = svg_attr_num(node, "height", 0,
+            int h = svg_attr_num_ov(node, "height", 0,
                                  ctx->vb_h, st.font);
             int vm[6], sm[6];
             int fw = (int)((long long)w *
@@ -54249,19 +56371,23 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
     }
     if (st.vis)
         return;
-    clip_ver = svg_apply_clip(ctx, &st, mat);
+    {
+        int bb[4];
+        svg_node_bbox(ctx, node, &st, mat, bb);
+        clip_ver = svg_apply_clip(ctx, &st, mat, bb);
+    }
     if (s_eq(tag, "rect")) {
-        int x = svg_attr_num(node, "x", 0, ctx->vb_w,
+        int x = svg_attr_num_ov(node, "x", 0, ctx->vb_w,
                              st.font);
-        int y = svg_attr_num(node, "y", 0, ctx->vb_h,
+        int y = svg_attr_num_ov(node, "y", 0, ctx->vb_h,
                              st.font);
-        int w = svg_attr_num(node, "width", 0, ctx->vb_w,
+        int w = svg_attr_num_ov(node, "width", 0, ctx->vb_w,
                              st.font);
-        int h = svg_attr_num(node, "height", 0, ctx->vb_h,
+        int h = svg_attr_num_ov(node, "height", 0, ctx->vb_h,
                              st.font);
-        int rx = svg_attr_num(node, "rx", -1, ctx->vb_w,
+        int rx = svg_attr_num_ov(node, "rx", -1, ctx->vb_w,
                               st.font);
-        int ry = svg_attr_num(node, "ry", -1, ctx->vb_h,
+        int ry = svg_attr_num_ov(node, "ry", -1, ctx->vb_h,
                               st.font);
         int bbox[4];
         if (w <= 0 || h <= 0) {
@@ -54317,18 +56443,18 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
         svg_draw_path(ctx, &st, mat, op_prod, bbox);
     } else if (s_eq(tag, "circle") ||
                s_eq(tag, "ellipse")) {
-        int cx = svg_attr_num(node, "cx", 0, ctx->vb_w,
+        int cx = svg_attr_num_ov(node, "cx", 0, ctx->vb_w,
                               st.font);
-        int cy = svg_attr_num(node, "cy", 0, ctx->vb_h,
+        int cy = svg_attr_num_ov(node, "cy", 0, ctx->vb_h,
                               st.font);
         int rx = s_eq(tag, "circle")
-                     ? svg_attr_num(node, "r", 0, ctx->vb_w,
+                     ? svg_attr_num_ov(node, "r", 0, ctx->vb_w,
                                     st.font)
-                     : svg_attr_num(node, "rx", 0,
+                     : svg_attr_num_ov(node, "rx", 0,
                                     ctx->vb_w, st.font);
         int ry = s_eq(tag, "circle")
                      ? rx
-                     : svg_attr_num(node, "ry", 0,
+                     : svg_attr_num_ov(node, "ry", 0,
                                     ctx->vb_h, st.font);
         int bbox[4];
         if (rx <= 0 || ry <= 0) {
@@ -54342,13 +56468,13 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
         bbox[3] = cy + ry;
         svg_draw_path(ctx, &st, mat, op_prod, bbox);
     } else if (s_eq(tag, "line")) {
-        int x1 = svg_attr_num(node, "x1", 0, ctx->vb_w,
+        int x1 = svg_attr_num_ov(node, "x1", 0, ctx->vb_w,
                               st.font);
-        int y1 = svg_attr_num(node, "y1", 0, ctx->vb_h,
+        int y1 = svg_attr_num_ov(node, "y1", 0, ctx->vb_h,
                               st.font);
-        int x2 = svg_attr_num(node, "x2", 0, ctx->vb_w,
+        int x2 = svg_attr_num_ov(node, "x2", 0, ctx->vb_w,
                               st.font);
-        int y2 = svg_attr_num(node, "y2", 0, ctx->vb_h,
+        int y2 = svg_attr_num_ov(node, "y2", 0, ctx->vb_h,
                               st.font);
         int bbox[4];
         svg_path_reset();
@@ -54408,11 +56534,29 @@ static void svg_render_node(struct svg_ctx *ctx, int node,
         svg_draw_markers(ctx, &st, mat, op_prod);
     } else if (s_eq(tag, "text")) {
         svg_render_text(ctx, node, &st, mat, op_prod);
+    } else if (s_eq(tag, "image")) {
+        svg_render_image(ctx, node, &st, mat, op_prod);
+    } else if (s_eq(tag, "foreignobject")) {
+        svg_render_foreign(ctx, node, &st, mat, op_prod);
     }
-    /* image/foreignObject/animate etc: not rendered
-       (stated subset) */
     svg_clear_clip(ctx, clip_ver);
 }
+
+/* wrapper: SMIL overrides are per-node; save/restore
+   around the inner render so children collect their
+   own (filter/mask re-entry re-collects the same
+   node's animations) */
+static void svg_render_node(struct svg_ctx *ctx, int node,
+                            struct svg_style *parent_st,
+                            const int *parent_mat,
+                            int op_prod, int depth)
+{
+    struct svg_ov save = g_svg_ov;
+    svg_render_node_inner(ctx, node, parent_st,
+                          parent_mat, op_prod, depth);
+    g_svg_ov = save;
+}
+
 
 /* render the whole svg subtree into its surface */
 static void svg_render(struct web_canvas *C, int node,
@@ -54430,8 +56574,12 @@ static void svg_render(struct web_canvas *C, int node,
     ctx.vb_w = vb_w;
     ctx.vb_h = vb_h;
     g_svg_shapes = 0;
+    g_svg_smil_live = 0;
     svg_render_children(&ctx, node, &st, mat,
                         st.op, 0);
+    C->smil = g_svg_smil_live;
+    if (g_svg_quiet)
+        return;
     u_puts("UI SVG node=");
     u_dec((u64)node);
     u_puts(" w=");
@@ -54477,6 +56625,39 @@ static int svg_ensure_slot(int node, int fw, int fh)
     C->dw = fw;
     C->dh = fh;
     return slot;
+}
+
+/* SVG-S2: advance live SMIL surfaces (~30fps) while
+   the browser is the open app - the web_anim_tick
+   discipline. Re-renders only surfaces whose last
+   render reported a live animation. */
+static void svg_smil_tick(void)
+{
+    static u64 last;
+    u64 now = rd_cntpct(), freq = rd_cntfrq();
+    int i, changed = 0;
+    if (!freq)
+        freq = 62500000;
+    if (now - last < freq / 30)
+        return;
+    for (i = 0; i < g_web_ncanvas; i++) {
+        struct web_canvas *C = &web_canvases[i];
+        int j;
+        if (C->kind != 1 || !C->smil || C->node < 0 ||
+            C->off < 0)
+            continue;
+        for (j = 0; j < C->w * C->h; j++)
+            web_canvas_pool[C->off + j] = 0;
+        g_svg_quiet = 1;
+        svg_render(C, C->node, C->dw, C->dh);
+        g_svg_quiet = 0;
+        changed = 1;
+    }
+    if (changed) {
+        last = now;
+        draw_browser();
+        present();
+    }
 }
 
 /* depth-counted close span for nested <svg> */
@@ -54542,6 +56723,8 @@ static int web_svg_block(const u8 *s, int len, int p,
 {
     int cs = tend < len ? tend + 1 : len, ce = cs, next;
     int slot, node, fw, fh;
+    int aw = -1, ah = -1;
+    int llen0 = g_web_llen;
     struct web_line *L;
     static const char txt[] = "[svg]";
     if (selfclose) {
@@ -54552,11 +56735,11 @@ static int web_svg_block(const u8 *s, int len, int p,
         dom_svg_branch(s, p, tend, s + cs, ce - cs);
     }
     node = g_dom_cur;
-    web_flush_line();
-    web_text_break();
+    if (node >= 0)
+        svg_scan_images(node, 0); /* SVG-S2 <image> */
     /* intrinsic size from attributes / viewBox */
     {
-        int aw = -1, ah = -1, vbw = 0, vbh = 0;
+        int vbw = 0, vbh = 0;
         char buf[128];
         if (node >= 0) {
             if (svg_attr(node, "width", buf,
@@ -54641,6 +56824,84 @@ static int web_svg_block(const u8 *s, int len, int p,
     slot = node >= 0 ? svg_ensure_slot(node, fw, fh) : -1;
     if (slot >= 0 && node >= 0)
         svg_render(&web_canvases[slot], node, fw, fh);
+    /* SVG-S2 inline flow: display:inline-block, or a
+       small explicit-size svg inside a text run, sits
+       on the current line (bottom-aligned; the line
+       grows to fit; wraps like a word). Flex/grid
+       items and floats keep the block line. */
+    {
+        int par_flex = 0;
+        if (g_web_nframes > 0) {
+            int fi = g_web_nframes - 1;
+            if (s_eq(web_frames[fi].name, "svg") &&
+                fi > 0)
+                fi--;
+            par_flex = web_frames[fi].flexc >= 0 ||
+                       web_frames[fi].gridc >= 0;
+        }
+        if (slot >= 0 && st && !st->fl && !par_flex &&
+            fw > 0 && fh > 0 &&
+            (st->disp == 2 ||
+             (aw >= 0 && ah >= 0 && aw <= 96 &&
+              ah <= 96 && llen0 > 0))) {
+            int i;
+            if (g_web_llen > 0 &&
+                g_web_lx + fw > g_web_lavail)
+                web_flush_line();
+            if (g_web_llen == 0) {
+                /* line capture, as web_put_cp's first
+                   char; a space byte keeps the line
+                   alive through flush */
+                const struct web_cstyle *es = web_eff();
+                g_web_lscale = g_web_cur_scale;
+                g_web_lalign = es->align;
+                g_web_lbg = es->bg;
+                g_web_lbg_op = es->op_eff;
+                g_web_lbg_vis = es->vis;
+                g_web_llh100 = es->lh100;
+                g_web_llhpx = es->lh_px;
+                web_line_frame();
+                if (g_web_llen + 1 <
+                    (int)sizeof(web_lbuf))
+                    web_lbuf[g_web_llen++] = ' ';
+                if (g_web_lseg == 0)
+                    web_seg_open();
+            }
+            if (g_web_lseg > 0)
+                web_lseg_x1[g_web_lseg - 1] = g_web_lx;
+            if (g_web_lib_n < WEB_MAXIB) {
+                g_web_lib_x0[g_web_lib_n] = g_web_lx;
+                g_web_lib_x1[g_web_lib_n] =
+                    g_web_lx + fw;
+                g_web_lib_bg[g_web_lib_n] = -1;
+                g_web_lib_bw[g_web_lib_n] = 0;
+                g_web_lib_bc[g_web_lib_n] = -1;
+                g_web_lib_op[g_web_lib_n] = st->op_eff;
+                g_web_lib_vis[g_web_lib_n] = st->vis;
+                g_web_lib_canv[g_web_lib_n] = slot;
+                g_web_lib_w[g_web_lib_n] = fw;
+                g_web_lib_hh[g_web_lib_n] = fh;
+                g_web_lib_n++;
+            }
+            if (fh > g_web_lib_h)
+                g_web_lib_h = fh;
+            g_web_lx += fw;
+            web_seg_open(); /* following text segment */
+            if (g_web_text_on) {
+                for (i = 0; i < 5 &&
+                            g_web_textlen <
+                                WEB_TEXT_SZ - 1;
+                     i++)
+                    web_text[g_web_textlen++] = txt[i];
+            }
+            if (node >= 0)
+                dom_svg_line(node, g_web_nlines);
+            g_web_prev_space = 0;
+            return next;
+        }
+    }
+    web_flush_line();
+    web_text_break();
     if (g_web_nlines < WEB_MAXLINES &&
         g_web_pool_len + 5 <= WEB_POOL_SZ) {
         int i;
@@ -60870,6 +63131,8 @@ static void web_parse(const u8 *s, int len)
     if (!g_dom_reparse) {
         web_canvas_reset_page(); /* CANVAS-S1 */
         web_media_reset_page();  /* MEDIA-S1 */
+        g_svg_t0 = 0;            /* SVG-S2 timeline */
+        svg_img_cache_flush();   /* SVG-S2 image cache */
     }
     g_web_raw_used = 0;
     g_web_selpic = -1;
@@ -63427,6 +65690,7 @@ static void web_load_m(const char *url, int method,
                 web_dom_relayout();
         }
         web_fetch_images();
+        svg_rerender_images(); /* SVG-S2 <image> pixels */
         /* MEDIA-S1: fetch + decode <audio> sources
            before scripts run, so duration/readyState
            are true at first script; loadedmetadata
@@ -66446,6 +68710,65 @@ static void draw_browser(void)
                                 fill_rect_op(rx, y, rw, lh,
                                              (u32)L->ib_bg[k],
                                              L->ib_op[k]);
+                            if (L->ib_canv[k] >= 0) {
+                                /* SVG-S2: inline svg
+                                   surface, bottom-
+                                   aligned in the line */
+                                const struct web_canvas
+                                    *cv = &web_canvases
+                                        [L->ib_canv[k]];
+                                int r, c, iy = y + lh -
+                                               L->ib_h[k];
+                                if (cv->off >= 0 &&
+                                    cv->w > 0 && cv->h > 0)
+                                    for (r = 0;
+                                         r < L->ib_h[k] &&
+                                         iy + r < WEB_BOT;
+                                         r++) {
+                                        int sy2 = r *
+                                                  cv->h /
+                                                  L->ib_h[k];
+                                        const u32 *srow =
+                                            web_canvas_pool +
+                                            cv->off +
+                                            sy2 * cv->w;
+                                        if (iy + r < 0)
+                                            continue;
+                                        for (c = 0;
+                                             c < L->ib_w[k] &&
+                                             rx + c < UI_W;
+                                             c++) {
+                                            u32 v = srow
+                                                [c * cv->w /
+                                                 L->ib_w[k]];
+                                            int a =
+                                                (int)(v >>
+                                                      24);
+                                            u32 pc;
+                                            if (!a)
+                                                continue;
+                                            pc = PX((v >> 16) &
+                                                        0xFF,
+                                                    (v >> 8) &
+                                                        0xFF,
+                                                    v & 0xFF);
+                                            a = a *
+                                                L->ib_op[k] /
+                                                100;
+                                            if (a >= 255)
+                                                fb[(iy + r) *
+                                                       UI_W +
+                                                   rx + c] =
+                                                    pc;
+                                            else if (a > 0)
+                                                blend_px(
+                                                    rx + c,
+                                                    iy + r, pc,
+                                                    a * 256 /
+                                                        255);
+                                        }
+                                    }
+                            }
                             if (L->ib_bw[k] > 0 &&
                                 L->ib_bc[k] >= 0) {
                                 u32 bc = (u32)L->ib_bc[k];
@@ -74871,6 +77194,7 @@ void ui_main(const void *dtb_ptr)
                on the same main-loop pump (pauses with
                the browser, like the script timers) */
             web_anim_tick();
+            svg_smil_tick(); /* SVG-S2 */
             if (js_take_nav(jsnav, (int)sizeof(jsnav))) {
                 js_end_page();
                 if (web_resolve(g_web_url, jsnav, jstgt) == 0)
