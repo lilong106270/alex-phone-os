@@ -4379,6 +4379,7 @@ static int g_ping_done;
 static u8 net_udp_buf[2048];
 static int net_udp_len;
 static u16 net_udp_sport, net_udp_dport;
+static u32 net_udp_src; /* RTC-S1: v4 source of last UDP */
 static int g_udp6;         /* IPV6-S1: the last UDP
                               delivery arrived over IPv6
                               (its source is in
@@ -4843,6 +4844,7 @@ static void ip_input(const u8 *p, int len)
             ul = plen - 8;
         net_udp_sport = get16be(pl + 0);
         net_udp_dport = get16be(pl + 2);
+        net_udp_src = src;
         net_copy(net_udp_buf, pl + 8, ul);
         g_udp6 = 0; /* IPV6-S1: this delivery is v4 */
         net_udp_len = ul;
@@ -61461,6 +61463,44 @@ u64 js_host_millis(void)
 {
     u64 f = g_freq ? g_freq : 62500000;
     return rd_cntpct() * 1000 / f;
+}
+
+/* RTC-S1: UDP bridge for rtc.c (WebRTC).  Local ports
+   49152..49159 belong to peer connections; the poll only
+   claims datagrams addressed there, so DNS (its own
+   port) is never stolen. */
+unsigned js_host_rtc_local_ip(void)
+{
+    return g_my_ip;
+}
+int js_host_rtc_udp_send(int sport, unsigned dst, int dport,
+                         const unsigned char *data, int len)
+{
+    if (len < 0 || len > 1500)
+        return -1;
+    udp_send2(g_my_ip, (u16)sport, dst, (u16)dport, data, len);
+    return len;
+}
+int js_host_rtc_udp_poll(int lport, unsigned *src, int *sport,
+                         unsigned char *buf, int cap)
+{
+    int n;
+    net_pump();
+    if (net_udp_len <= 0 || g_udp6 ||
+        net_udp_dport != (u16)lport)
+        return 0;
+    n = net_udp_len;
+    if (n > cap)
+        n = cap;
+    net_copy(buf, net_udp_buf, n);
+    *src = net_udp_src;
+    *sport = net_udp_sport;
+    net_udp_len = 0;
+    return n;
+}
+void js_host_rtc_rng(unsigned char *buf, int len)
+{
+    tls_rng_bytes(0, buf, len);
 }
 /* JS-S4 host services: navigator.onLine is the NET-S1
    state - device present AND DHCP-bound (net_state == 1);

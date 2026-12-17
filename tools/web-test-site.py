@@ -30454,6 +30454,145 @@ main().catch(function(e){
 </script></body></html>
 """
 
+RTC_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>RTC Page</title></head>
+<body style="background:#102030;color:#ffffff">
+<h1>WebRTC DataChannel</h1>
+<div id="out" style="font-size:40px">running</div>
+<script>
+function ok(n,c){console.log("RTC "+n+"="+(c?"ok":"FAIL"));}
+function waitFor(fn,ms){return new Promise(function(res){
+ var t0=Date.now();(function poll(){
+  var v;try{v=fn();}catch(e){v=null;}
+  if(v)return res(v);
+  if(Date.now()-t0>ms)return res(null);
+  setTimeout(poll,50);})();});}
+async function main(){
+ ok("api",typeof RTCPeerConnection==="function"&&
+   typeof RTCSessionDescription==="function"&&
+   typeof RTCIceCandidate==="function");
+ var pcA=new RTCPeerConnection();
+ var pcB=new RTCPeerConnection();
+ ok("nomedia",typeof pcA.addTrack==="undefined"&&
+   typeof pcA.addTransceiver==="undefined");
+ var candA=[],candB=[],endA=false;
+ pcA.onicecandidate=function(e){
+   if(e.candidate)candA.push(e.candidate);else endA=true;};
+ pcB.onicecandidate=function(e){
+   if(e.candidate)candB.push(e.candidate);};
+ var dcB=null,dcBopen=false;
+ pcB.ondatachannel=function(e){
+   dcB=e.channel;
+   dcB.onopen=function(){dcBopen=true;};
+ };
+ var dcA=pcA.createDataChannel("chat",{ordered:true});
+ var dcAopen=false;
+ dcA.onopen=function(){dcAopen=true;};
+ var offer=await pcA.createOffer();
+ ok("offer-sdp",offer.type==="offer"&&
+   offer.sdp.indexOf("m=application")>=0&&
+   offer.sdp.indexOf("a=ice-ufrag:")>=0&&
+   offer.sdp.indexOf("a=fingerprint:sha-256 ")>=0&&
+   offer.sdp.indexOf("a=setup:actpass")>=0&&
+   offer.sdp.indexOf("typ host")>=0);
+ await pcA.setLocalDescription(offer);
+ ok("sig-local-offer",pcA.signalingState==="have-local-offer");
+ await pcB.setRemoteDescription(offer);
+ ok("sig-remote-offer",pcB.signalingState==="have-remote-offer");
+ var answer=await pcB.createAnswer();
+ ok("answer-sdp",answer.type==="answer"&&
+   answer.sdp.indexOf("a=setup:active")>=0);
+ await pcB.setLocalDescription(answer);
+ await pcA.setRemoteDescription(answer);
+ ok("sig-stable",pcA.signalingState==="stable"&&
+   pcB.signalingState==="stable");
+ ok("descriptions",!!pcA.localDescription&&
+   !!pcA.remoteDescription&&
+   pcA.remoteDescription.type==="answer");
+ var opened=await waitFor(function(){
+   return dcAopen&&dcBopen&&dcB;},15000);
+ ok("channel-open",!!opened);
+ ok("datachannel-event",!!dcB&&dcB.label==="chat"&&
+   dcB.readyState==="open"&&dcA.readyState==="open");
+ ok("ice-state",/connected|completed/.test(
+   pcA.iceConnectionState)&&
+   /connected|completed/.test(pcB.iceConnectionState));
+ ok("conn-state",pcA.connectionState==="connected"&&
+   pcB.connectionState==="connected");
+ ok("candidates",candA.length>=1&&candB.length>=1&&endA&&
+   candA[0].type==="host"&&candA[0].protocol==="udp");
+ await pcA.addIceCandidate(candB[0]);
+ ok("add-ice",true);
+ var gotB=[],gotA=[];
+ dcB.onmessage=function(e){gotB.push(e.data);};
+ dcA.onmessage=function(e){gotA.push(e.data);};
+ dcA.send("hello from A");
+ var m1=await waitFor(function(){
+   return gotB.length>=1&&gotB[0];},5000);
+ ok("text-a2b",m1==="hello from A");
+ dcB.send("reply from B");
+ var m2=await waitFor(function(){
+   return gotA.length>=1&&gotA[0];},5000);
+ ok("text-b2a",m2==="reply from B");
+ dcB.binaryType="arraybuffer";
+ var bin=new Uint8Array([1,2,3,250,251,252]);
+ dcA.send(bin.buffer);
+ var m3=await waitFor(function(){
+   return gotB.length>=2&&gotB[1];},5000);
+ var b3=m3?new Uint8Array(m3):null;
+ ok("binary-arraybuffer",!!b3&&b3.length===6&&
+   b3[0]===1&&b3[3]===250&&b3[5]===252);
+ dcB.binaryType="blob";
+ dcA.send(new Uint8Array([9,8,7]));
+ var m4=await waitFor(function(){
+   return gotB.length>=3&&gotB[2];},5000);
+ ok("binary-blob",!!m4&&typeof Blob!=="undefined"&&
+   m4 instanceof Blob&&m4.size===3);
+ gotB.length=0;
+ for(var i=0;i<50;i++)dcA.send("seq"+i);
+ var m5=await waitFor(function(){
+   return gotB.length>=50&&gotB;},8000);
+ var seqok=!!m5;
+ if(seqok)for(var j=0;j<50;j++)
+   if(gotB[j]!=="seq"+j)seqok=false;
+ ok("ordered-50",seqok);
+ var big="";for(var k=0;k<600;k++)big+="0123456789";
+ gotB.length=0;
+ dcA.send(big);
+ var m6=await waitFor(function(){
+   return gotB.length>=1&&gotB[0];},8000);
+ ok("large-6000",m6===big);
+ var drained=await waitFor(function(){
+   return dcA.bufferedAmount===0;},5000);
+ ok("buffered-drains",!!drained);
+ pcB.addEventListener("datachannel",function(e){
+   pcB.__dc2=e.channel;});
+ var dcA2=pcA.createDataChannel("second");
+ var open2=await waitFor(function(){
+   return dcA2.readyState==="open"&&pcB.__dc2;},8000);
+ ok("second-channel",!!open2&&pcB.__dc2.label==="second");
+ var closedB=false;
+ if(pcB.__dc2)pcB.__dc2.onclose=function(){closedB=true;};
+ dcA2.close();
+ var m7=await waitFor(function(){return closedB;},8000);
+ ok("channel-close-peer",!!m7);
+ var rejected=false;
+ try{pcA.createDataChannel("x",{maxRetransmits:3});}
+ catch(e){rejected=true;}
+ ok("maxretransmits-rejected",rejected);
+ pcA.close();pcB.close();
+ ok("pc-close",pcA.signalingState==="closed");
+ document.getElementById("out").textContent="RTC done";
+ console.log("RTC DONE");
+}
+main().catch(function(e){
+ console.log("RTC EXC "+(e&&e.message?e.message:e));
+ console.log("RTC DONE");
+});
+</script></body></html>
+"""
+
 ROUTES = {
     "/": (200, INDEX),
     "/media.html": (200, MEDIA),
@@ -30475,6 +30614,7 @@ ROUTES = {
                     "/video6.html": (200, VIDEO6),
                     "/wasm.html": (200, WASM_PAGE),
                     "/swpage.html": (200, SW_PAGE),
+                    "/rtc.html": (200, RTC_PAGE),
     "/index.html": (200, INDEX),
     "/page2.html": (200, PAGE2),
     "/style.html": (200, STYLE),

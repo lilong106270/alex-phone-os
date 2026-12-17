@@ -1872,6 +1872,12 @@ extern void wasm_install_classes(JSContext *ctx,
                                  JSRuntime *rt);
 extern void wasm_end_page(JSContext *ctx);
 extern void *wasm_live_table(int *size);
+/* RTC-S1: WebRTC DataChannel subset (rtc.c) */
+extern void rtc_install(JSContext *ctx, JSValue glob);
+extern void rtc_end_page(void);
+extern void rtc_tick(void);
+extern void *rtc_live_table(int *size);
+extern void *rtc_evq_table(int *size);
 int js_deadline_exceeded(void)
 {
     if (g_js_deadline && js_host_millis() > g_js_deadline) {
@@ -17321,6 +17327,8 @@ static void js_install_globals(JSContext *ctx)
                           JS_DupValue(ctx, nav));
         /* SW-S1: navigator.serviceWorker + caches */
         js_sw_install_globals(ctx, glob, nav);
+        /* RTC-S1: RTCPeerConnection + data channels */
+        rtc_install(ctx, glob);
         JS_FreeValue(ctx, nav);
     }
     at = JS_NewAtom(ctx, "innerWidth");
@@ -18712,6 +18720,7 @@ void js_end_page(void)
         webgl_end_page(g_ctx);
         wasm_end_page(g_ctx);
         js_sw_end_page(); /* SW-S1 */
+        rtc_end_page(); /* RTC-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -18750,7 +18759,7 @@ void js_end_page(void)
    its live-page id at the discarded page first), then
    puts the foreground page back. */
 #define JS_LIVE_SLOTS 2
-#define JS_LIVE_BLOB (448 * 1024)
+#define JS_LIVE_BLOB (640 * 1024) /* RTC-S1: rtc table */
 struct js_live_ent {
     void *ptr;
     int size;
@@ -18790,6 +18799,8 @@ static struct js_live_ent js_live_ents[] = {
     JS_LIVE_ENT(g_srcobj_filled),
     { 0, 0 }, /* WEBGL-S1 table, filled at first save */
     { 0, 0 }, /* WASM-S1 table, filled at first save */
+    { 0, 0 }, /* RTC-S1 table, filled at first save */
+    { 0, 0 }, /* RTC-S1 event queue, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -18804,13 +18815,21 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 static int js_live_total(void)
 {
     int i, off = 0;
+    if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
+        js_live_ents[JS_LIVE_NENT - 4].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 4].size);
+    if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
+        js_live_ents[JS_LIVE_NENT - 3].ptr =
+            wasm_live_table(
+                &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            webgl_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            wasm_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
@@ -19031,10 +19050,43 @@ static void js_call_body(void *arg)
     js_host_after_burst();
 }
 
+/* RTC-S1: run a host callback on the JS stack with the
+   same burst discipline as a timer callback */
+struct js_burst_job {
+    void (*fn)(void *);
+    void *arg;
+};
+static void js_burst_body(void *arg)
+{
+    js_reanchor_stack();
+    struct js_burst_job *j = (struct js_burst_job *)arg;
+    g_js_interrupted = 0;
+    g_js_deadline = js_host_millis() + JS_TIMER_BUDGET_MS;
+    j->fn(j->arg);
+    g_js_deadline = 0;
+    js_drain_jobs();
+    js_host_after_burst();
+}
+void js_burst_call(void (*fn)(void *), void *arg)
+{
+    struct js_burst_job job;
+    if (!g_ctx)
+        return;
+    job.fn = fn;
+    job.arg = arg;
+    js_invoke((void *)js_burst_body, &job,
+              (void *)(g_js_stack + (1 << 20)));
+}
+
 void js_tick(void)
 {
     int fired = 0, i;
     if (!g_ctx)
+        return;
+    /* RTC-S1: advance peer connections (ICE/DTLS/SCTP),
+       settle their promises, fire queued events */
+    rtc_tick();
+    if (g_js_nav_set)
         return;
     /* FETCH-S1: settle requests abort() marked during
        earlier bursts (host context - see the abort
