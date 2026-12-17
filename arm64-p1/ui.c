@@ -3868,6 +3868,7 @@ static void uninstall_app(int slot)
 #include "gifanim_test_data.h"
 #include "anim_test_data.h"
 #include "tls.h"
+#include "http2.h" /* HTTP2-S1 */
 #include "tls_root_ca.h"
 #include "tls_roots_pub.h"
 
@@ -6615,7 +6616,20 @@ static void tcp_send_seg(u32 seq, int flags, const u8 *data, int len)
     put32be(seg + 8, (flags & 0x02) ? 0 : TC[g_tcp_cur].rcv_nxt);
     seg[12] = 0x50;
     seg[13] = (u8)flags;
-    put16be(seg + 14, 65535);
+    {
+        /* HTTP2-S1: advertise only the free receive
+           stage. The fixed 65535 window overran the
+           48 KiB TLS stage on bursty h2 sends and
+           the overflow was ACKed-and-dropped,
+           corrupting the record stream */
+        int win = TC[g_tcp_cur].rx_cap -
+                  TC[g_tcp_cur].rx_len;
+        if (TC[g_tcp_cur].rx_cap == 0 || win > 65535)
+            win = 65535;
+        if (win < 0)
+            win = 0;
+        put16be(seg + 14, (u16)win);
+    }
     put16be(seg + 16, 0);
     put16be(seg + 18, 0);
     if (len > 0)
@@ -6724,7 +6738,10 @@ static void tcp_input_conn(u32 src, const u8 *p, int len)
                 net_copy(TC[g_tcp_cur].rx + TC[g_tcp_cur].rx_len, data, take);
                 TC[g_tcp_cur].rx_len += take;
             }
-            TC[g_tcp_cur].rcv_nxt += (u32)dlen;
+            /* HTTP2-S1: only the bytes actually staged
+               are ACKed; the rest is retransmitted
+               once the window reopens */
+            TC[g_tcp_cur].rcv_nxt += (u32)take;
         }
         /* in-order or not, always ACK the current edge */
         tcp_send_seg(TC[g_tcp_cur].snd_nxt, 0x10, 0, 0);
@@ -26096,6 +26113,17 @@ struct tls_xport {
     u8 raw[18432] __attribute__((aligned(16)));
     u8 app[16640] __attribute__((aligned(16)));
     tls_conn conn;
+    /* HTTP2-S1: the HTTP/2 session riding this TLS
+       channel when ALPN selected "h2" (h2_on). It
+       parks and claims with the channel (CONN-S1):
+       HPACK tables, stream-id counter and flow
+       windows are connection state, so they must
+       survive exactly as long as the channel does.
+       h2_on is cleared wherever the channel closes
+       or is forgotten (tls_par_release,
+       tser_close_parked, reap, fresh handshake). */
+    struct h2_sess h2;
+    int h2_on;
 };
 static struct tls_xport tls_serial;
 /* CONN-S1: the serial session's park record. A parked
@@ -26141,6 +26169,7 @@ static void tser_close_parked(void)
         g_tcp_cur = save;
     }
     g_tser_parked = 0;
+    tls_serial.h2_on = 0; /* HTTP2-S1 */
 }
 
 static int g_tls_err;    /* TLS_E_* of the last serial
@@ -26184,6 +26213,31 @@ static int tls_io_read(void *io, u8 *buf, int cap)
     if (x->rx_off >= c->rx_len) {
         x->rx_off = 0;
         c->rx_len = 0;
+        if (c->state == 2) {
+            /* HTTP2-S1: window-update ACK - the stage
+               just drained, tell the peer at once
+               instead of waiting out its persist
+               timer */
+            save = g_tcp_cur;
+            g_tcp_cur = x->tcpi;
+            tcp_send_seg(c->snd_nxt, 0x10, 0, 0);
+            g_tcp_cur = save;
+        }
+    } else if (x->rx_off >= 8192) {
+        /* HTTP2-S1: compact the stage so the
+           advertised window (free stage space)
+           reopens before a full drain */
+        int left = c->rx_len - x->rx_off;
+        for (i = 0; i < left; i++)
+            x->stage[i] = x->stage[x->rx_off + i];
+        c->rx_len = left;
+        x->rx_off = 0;
+        if (c->state == 2) {
+            save = g_tcp_cur;
+            g_tcp_cur = x->tcpi;
+            tcp_send_seg(c->snd_nxt, 0x10, 0, 0);
+            g_tcp_cur = save;
+        }
     }
     return n;
 }
@@ -26224,6 +26278,103 @@ static const char *tls_err_name(int e)
     default:
         return "io";
     }
+}
+
+/* ================= HTTP2-S1: HTTP/2 client ==========
+   ALPN "h2" (tls.h) + the http2.h core. The three
+   fetch paths (serial walk, TLS-S4 engine, JSF
+   fetch/XHR via the engine) all build the same
+   HTTP/1.1 request text they always built; when the
+   handshake negotiated h2, that text is translated
+   to HEADERS/DATA by h2_open_stream and the response
+   is synthesized back into HTTP/1.1 shape in the
+   path's own response buffer, so split/framing/
+   cookie/redirect/download logic is untouched.
+   Engine jobs for one origin multiplex as streams
+   on one session (tls_par_run mux attach); JSF jobs
+   ride the engine one stream per claimed/launched
+   session, exactly their pre-h2 session shape.
+   Safety valve: an h2 exchange that fails before
+   any response byte on a GET is retried once on a
+   fresh connection without the ALPN offer (the
+   CONN-S1 heal shape, one layer up); a POST is
+   never resent. h2c is not spoken: no prior-
+   knowledge signal exists for plain http, and the
+   Upgrade dance would put the plain pool's framing
+   at risk for a protocol no origin requires. */
+static int g_h2_offer = 1; /* ALPN offer switch */
+
+static int h2_tls_write(void *io, const u8 *buf, int len)
+{
+    struct tls_xport *x = (struct tls_xport *)io;
+    return tls_write_app(&x->conn, buf, len) == TLS_OK
+               ? 0
+               : -1;
+}
+
+static int h2_tls_read(void *io, u8 *buf, int cap)
+{
+    struct tls_xport *x = (struct tls_xport *)io;
+    int rd = tls_read_app(&x->conn, buf, cap);
+    if (rd > 0)
+        return rd;
+    if (rd == TLS_E_TIMEOUT)
+        return 0; /* would-block / silence window */
+    return -1;    /* EOF or record error */
+}
+
+/* start (or confirm) the h2 session on a channel
+   whose handshake selected ALPN h2 */
+static int h2_xport_start(struct tls_xport *x)
+{
+    if (x->h2_on)
+        return x->h2.dead ? -1 : 0;
+    h2_init(&x->h2, x, h2_tls_write, h2_tls_read);
+    if (h2_client_start(&x->h2) != 0)
+        return -1;
+    x->h2_on = 1;
+    return 0;
+}
+
+static void h2_alpn_marker(const tls_conn *conn,
+                           const char *name, int port)
+{
+    u_puts("UI WEB alpn=");
+    u_puts(conn->alpn == 1 ? "h2"
+           : conn->alpn == 2 ? "http/1.1"
+                             : "none");
+    u_puts(" host=");
+    u_puts(name);
+    u_putc(':');
+    u_dec((u64)port);
+    u_putc('\n');
+}
+
+/* response buffers for multiplexed engine streams:
+   the slot owner uses ps->resp (its pre-h2 buffer),
+   mux-attached jobs draw from this pool. 8 x
+   NET_HTTP_CAP BSS; allocation is a flag scan, the
+   engine is single-threaded. */
+#define H2_RESP_POOL_N 8
+static u8 h2_resp_pool[H2_RESP_POOL_N][NET_HTTP_CAP]
+    __attribute__((aligned(16)));
+static int h2_resp_used[H2_RESP_POOL_N];
+
+static int h2_resp_alloc(void)
+{
+    int i;
+    for (i = 0; i < H2_RESP_POOL_N; i++)
+        if (!h2_resp_used[i]) {
+            h2_resp_used[i] = 1;
+            return i;
+        }
+    return -1;
+}
+
+static void h2_resp_free(int i)
+{
+    if (i >= 0 && i < H2_RESP_POOL_N)
+        h2_resp_used[i] = 0;
 }
 
 /* one https round trip: CONNECT through the web proxy,
@@ -26293,6 +26444,8 @@ static void store_save_tickets(void); /* saver section */
    stack/static garbage out of the offer path */
 static void tls_cfg_no_offer(tls_config *cfg)
 {
+    cfg->alpn_offer = 0; /* HTTP2-S1: browser paths
+                            opt in after tix_offer */
     cfg->psk = 0;
     cfg->psk_len = 0;
     cfg->psk_ticket = 0;
@@ -26487,6 +26640,8 @@ static int tls_https_get(const char *url, char *loc, int loccap)
     static tls_config cfg;
     static char srvname[256];
     int claimed = 0, retried = 0; /* CONN-S1 */
+    int h2_retried = 0; /* HTTP2-S1: the no-ALPN
+                           safety-valve retry is spent */
     int route_done = 0; /* DNS-S2 route */
     int rfam = 0; /* IPV6-S2: this fetch's route class
                      - 0 proxy, 4 direct IPv4, 6 direct
@@ -26622,6 +26777,7 @@ static int tls_https_get(const char *url, char *loc, int loccap)
             tser_close_parked();
         } else {
             g_tser_parked = 0;
+            tls_serial.h2_on = 0; /* HTTP2-S1 */
         }
     }
     if (claimed)
@@ -26824,6 +26980,10 @@ connect_path:
         static struct tix12_ent e12;
         tix_offer(&cfg, name, port, &e13, &e12);
     }
+    /* HTTP2-S1: offer ALPN h2 (suppressed on the
+       safety-valve retry after an h2 failure) */
+    cfg.alpn_offer = g_h2_offer && !h2_retried;
+    tls_serial.h2_on = 0;
     tls_init_conn(&tls_serial.conn, &cfg);
     tls_set_buffers(&tls_serial.conn, tls_serial.raw,
                     (int)sizeof(tls_serial.raw),
@@ -26855,6 +27015,7 @@ connect_path:
     g_web_tls_ver = tls_serial.conn.ver;
     u_puts(tls_serial.conn.ver == 13 ? " ver=1.3" : " ver=1.2");
     u_putc('\n');
+    h2_alpn_marker(&tls_serial.conn, name, port);
     tix_hs_markers(&tls_serial.conn, hs0); /* TLS-S6 */
 
 have_tunnel:
@@ -26933,6 +27094,129 @@ have_tunnel:
             req[n++] = g_fetch_body[k];
     }
     req[n] = 0;
+    if (tls_serial.conn.alpn == 1) {
+        /* HTTP2-S1: the request text above is
+           translated to a HEADERS/DATA stream; the
+           response is synthesized into net_httpbuf
+           in HTTP/1.1 shape for web_split_response */
+        int si;
+        struct h2_stream *hst;
+        u64 dl;
+        if (h2_xport_start(&tls_serial) != 0)
+            si = -1;
+        else
+            si = h2_open_stream(&tls_serial.h2,
+                                (const u8 *)req, n,
+                                net_httpbuf,
+                                NET_HTTP_CAP);
+        if (si < 0) {
+            /* HEADERS never (fully) left, or the
+               session was already dead */
+            if (claimed && !retried &&
+                g_fetch_method == 0) {
+                cpool_marker("heal https", name, port);
+                tls_close(&tls_serial.conn);
+                tcp_close();
+                tls_serial.h2_on = 0;
+                claimed = 0;
+                retried = 1;
+                goto connect_path;
+            }
+            if (!claimed && !h2_retried &&
+                g_fetch_method == 0) {
+                u_puts("UI WEB h2 fallback host=");
+                u_puts(name);
+                u_putc('\n');
+                tls_close(&tls_serial.conn);
+                tcp_close();
+                tls_serial.h2_on = 0;
+                h2_retried = 1;
+                goto connect_path;
+            }
+            g_tls_err = TLS_E_PROTO;
+            u_puts("UI WEB tls err=proto (h2 open)\n");
+            tls_close(&tls_serial.conn);
+            tcp_close();
+            tls_serial.h2_on = 0;
+            return -2;
+        }
+        hst = &tls_serial.h2.streams[si];
+        dl = net_deadline(30000);
+        while (!hst->done && rd_cntpct() < dl) {
+            if (h2_pump(&tls_serial.h2) < 0)
+                break;
+            if (!hst->done)
+                net_pump();
+        }
+        total = hst->resp_len;
+        u_puts("UI WEB h2 stream id=");
+        u_dec((u64)hst->id);
+        u_puts(" status=");
+        u_dec((u64)hst->status);
+        u_puts(" bytes=");
+        u_dec((u64)total);
+        u_puts(" host=");
+        u_puts(name);
+        u_putc('\n');
+        if (!hst->done || (hst->err && total == 0)) {
+            /* failed before a usable response */
+            if (claimed && !retried &&
+                g_fetch_method == 0 && total == 0) {
+                cpool_marker("heal https", name, port);
+                tls_close(&tls_serial.conn);
+                tcp_close();
+                tls_serial.h2_on = 0;
+                claimed = 0;
+                retried = 1;
+                goto connect_path;
+            }
+            if (!h2_retried && g_fetch_method == 0 &&
+                total == 0) {
+                /* safety valve: fresh connection, no
+                   ALPN offer, plain HTTP/1.1 */
+                u_puts("UI WEB h2 fallback host=");
+                u_puts(name);
+                u_putc('\n');
+                tls_close(&tls_serial.conn);
+                tcp_close();
+                tls_serial.h2_on = 0;
+                claimed = 0;
+                h2_retried = 1;
+                goto connect_path;
+            }
+            if (total == 0) {
+                g_tls_err = TLS_E_PROTO;
+                u_puts("UI WEB tls err=proto (h2)\n");
+                tls_close(&tls_serial.conn);
+                tcp_close();
+                tls_serial.h2_on = 0;
+                return -2;
+            }
+            /* partial response then failure: deliver
+               what landed, like the 1.1 silence path */
+        }
+        tix_harvest(name, port, &tls_serial.conn);
+        if (cpool_on() && !tls_serial.conn.closed &&
+            tls_serial.conn.app_off >=
+                tls_serial.conn.app_len &&
+            !TC[g_tcp_cur].fin && !TC[g_tcp_cur].rst &&
+            h2_parkable(&tls_serial.h2) &&
+            web_may_pool(net_httpbuf, total)) {
+            g_tser_parked = 1;
+            web_scopy(g_tser_host, name,
+                      (int)sizeof(g_tser_host));
+            g_tser_port = port;
+            g_tser_fam = rfam;
+            g_tser_gen = g_tcp_gen[g_tcp_cur];
+            g_tser_at = rd_cntpct();
+            cpool_marker("park https", name, port);
+        } else {
+            tls_close(&tls_serial.conn);
+            tcp_close();
+            tls_serial.h2_on = 0;
+        }
+        return web_split_response(total, loc, loccap);
+    }
     if (tls_write_app(&tls_serial.conn, (const u8 *)req, n) != TLS_OK) {
         if (claimed && !retried && g_fetch_method == 0) {
             /* CONN-S1 heal: the parked channel was
@@ -27486,6 +27770,10 @@ struct tls_pslot {
     int rfam;
     int pfam;
     u64 park_at;
+    int h2_jobs; /* HTTP2-S1: jobs currently sharing
+                    this session as h2 streams (the
+                    slot owner plus mux-attached);
+                    park/release only at zero */
     u8 resp[NET_HTTP_CAP] __attribute__((aligned(16)));
 };
 
@@ -27546,6 +27834,22 @@ struct tls_pjob {
     const char *method;
     const char *hdrs;
     const char *ctype;
+    /* HTTP2-S1: h2 stream state for this attempt.
+       h2_stream indexes ps->x.h2.streams (-1 = the
+       attempt rides HTTP/1.1); resp/resp_len mirror
+       the stream's synthesized response (resp is
+       ps->resp for the slot owner, a pool buffer
+       for a mux-attached job, resp_pool its index
+       or -1); no_h2 suppresses the ALPN offer on
+       the safety-valve retry; h2_err/h2_refused
+       carry the stream failure for heal policy */
+    int h2_stream;
+    int no_h2;
+    int h2_err;
+    int h2_refused;
+    u8 *resp;
+    int resp_len;
+    int resp_pool;
     /* per-attempt state */
     char host[320];
     char name[256];
@@ -27800,6 +28104,8 @@ static void tls_par_release(struct tls_pslot *ps)
     ps->busy = 0;
     ps->job = -1;
     ps->parked = 0;
+    ps->x.h2_on = 0; /* HTTP2-S1 */
+    ps->h2_jobs = 0;
 }
 
 /* CONN-S1: the park invariant for an engine session -
@@ -27822,6 +28128,8 @@ static void tls_park_forget(struct tls_pslot *ps)
     ps->parked = 0;
     ps->busy = 0;
     ps->job = -1;
+    ps->x.h2_on = 0; /* HTTP2-S1 */
+    ps->h2_jobs = 0;
 }
 
 /* CONN-S1: park a just-completed session for its
@@ -27830,13 +28138,16 @@ static void tls_park_forget(struct tls_pslot *ps)
    layer holds no undecrypted residue; otherwise
    release it exactly as before. The job detaches
    either way (the caller sets j->slot = -1). */
-static void tls_sess_park_or_release(struct tls_pslot *ps)
+static void tls_sess_park_or_release(struct tls_pslot *ps,
+                                     const u8 *resp,
+                                     int resp_len)
 {
     struct tcp_conn *c = &TC[ps->x.tcpi];
     if (cpool_on() && ps->live && !ps->x.conn.closed &&
         ps->x.conn.app_off >= ps->x.conn.app_len &&
         !c->fin && !c->rst &&
-        web_may_pool(ps->resp, ps->resp_len)) {
+        (!ps->x.h2_on || h2_parkable(&ps->x.h2)) &&
+        web_may_pool(resp, resp_len)) {
         tix_harvest(ps->name, ps->port, &ps->x.conn);
         ps->parked = 1;
         ps->pfam = ps->rfam; /* IPV6-S2: the park
@@ -27850,6 +28161,34 @@ static void tls_sess_park_or_release(struct tls_pslot *ps)
     tls_par_release(ps);
 }
 
+/* HTTP2-S1: detach one job from its session. A
+   session shared by mux streams parks/releases
+   only when its last job leaves; the job's pool
+   response buffer (mux jobs) returns to the pool.
+   park=1 parks a clean session for reuse
+   (CONN-S1), park=0 releases it. */
+static void tls_job_detach(struct tls_pslot *ps,
+                           struct tls_pjob *j, int park)
+{
+    const u8 *resp = j->h2_stream >= 0 ? j->resp
+                                       : ps->resp;
+    int resp_len = j->h2_stream >= 0 ? j->resp_len
+                                     : ps->resp_len;
+    h2_resp_free(j->resp_pool);
+    j->resp_pool = -1;
+    j->resp = 0;
+    j->h2_stream = -1;
+    if (ps->h2_jobs > 1) {
+        ps->h2_jobs--;
+        return; /* siblings still streaming */
+    }
+    ps->h2_jobs = 0;
+    if (park)
+        tls_sess_park_or_release(ps, resp, resp_len);
+    else
+        tls_par_release(ps);
+}
+
 /* finish a job as failed: status -2 with a TLS_E_* class
    (the serial walk's failure shape for https fetches) */
 static void tls_par_fail(struct tls_pslot *ps,
@@ -27859,7 +28198,7 @@ static void tls_par_fail(struct tls_pslot *ps,
     j->err = err;
     j->blen = 0;
     if (ps)
-        tls_par_release(ps);
+        tls_job_detach(ps, j, 0);
     j->slot = -1;
     j->phase = 4;
     g_tls_par_done(j);
@@ -27874,15 +28213,21 @@ static int tls_par_complete(struct tls_pslot *ps,
 {
     static char loc[WEB_URL_MAX], nxt[WEB_URL_MAX];
     int st;
-    net_copy(net_httpbuf, ps->resp, ps->resp_len);
+    /* HTTP2-S1: a mux stream's response lives in the
+       job's own buffer, the owner's in ps->resp */
+    const u8 *resp = j->h2_stream >= 0 ? j->resp
+                                       : ps->resp;
+    int resp_len = j->h2_stream >= 0 ? j->resp_len
+                                     : ps->resp_len;
+    net_copy(net_httpbuf, resp, resp_len);
     web_scopy(g_ck_ctx_url, j->cur, WEB_URL_MAX);
-    st = web_split_response(ps->resp_len, loc,
+    st = web_split_response(resp_len, loc,
                             (int)sizeof(loc));
     if (st >= 300 && st < 400 && loc[0] && j->hops < 3 &&
         web_resolve(j->cur, loc, nxt) == 0) {
         web_scopy(j->cur, nxt, WEB_URL_MAX);
         j->hops++;
-        tls_sess_park_or_release(ps); /* CONN-S1: the
+        tls_job_detach(ps, j, 1); /* CONN-S1: the
             redirect's own response may park under the
             OLD (name, port) - ps->name still holds it */
         j->slot = -1;
@@ -27891,7 +28236,7 @@ static int tls_par_complete(struct tls_pslot *ps,
     }
     j->status = st;
     j->blen = (st == 200) ? g_http_len : 0;
-    tls_sess_park_or_release(ps); /* CONN-S1 */
+    tls_job_detach(ps, j, 1); /* CONN-S1 */
     j->slot = -1;
     j->phase = 4;
     g_tls_par_done(j);
@@ -27936,6 +28281,16 @@ static int tls_sess_handshake(struct tls_pslot *ps,
     ps->port = j->port;
     tix_offer(&ps->cfg, ps->name, ps->port, &ps->tix13,
               &ps->tix12);
+    /* HTTP2-S1: offer ALPN unless this attempt is the
+       no-ALPN safety-valve retry */
+    ps->cfg.alpn_offer = g_h2_offer && !j->no_h2;
+    ps->x.h2_on = 0;
+    j->h2_stream = -1;
+    j->resp = 0;
+    j->resp_len = 0;
+    j->resp_pool = -1;
+    j->h2_err = 0;
+    j->h2_refused = 0;
     ps->x.block = 1;
     tls_init_conn(&ps->x.conn, &ps->cfg);
     tls_set_buffers(&ps->x.conn, ps->x.raw,
@@ -27963,6 +28318,7 @@ static int tls_sess_handshake(struct tls_pslot *ps,
     j->anchor = ps->x.conn.anchor;
     u_puts(ps->x.conn.ver == 13 ? " ver=1.3" : " ver=1.2");
     u_putc('\n');
+    h2_alpn_marker(&ps->x.conn, ps->name, ps->port);
     tix_hs_markers(&ps->x.conn, hs0); /* TLS-S6 */
     j->req_len = tls_par_build_get(j, j->req,
                                    (int)sizeof(j->req));
@@ -27976,12 +28332,36 @@ static int tls_sess_handshake(struct tls_pslot *ps,
     ps->cfg.max_empty = 1; /* poll-only from here: an empty
                               poll pair means would-block */
     ps->x.block = 0;
+    ps->resp_len = 0;
+    if (ps->x.conn.alpn == 1) {
+        /* HTTP2-S1: open the request as a stream; the
+           slot owner synthesizes into ps->resp */
+        int si;
+        if (h2_xport_start(&ps->x) != 0) {
+            u_puts("UI WEB tls err=proto (h2 start)\n");
+            j->h2_err = H2_E_INTERNAL;
+            return TLS_E_PROTO;
+        }
+        si = h2_open_stream(&ps->x.h2,
+                            (const u8 *)j->req,
+                            j->req_len, ps->resp,
+                            NET_HTTP_CAP);
+        if (si < 0) {
+            u_puts("UI WEB tls err=proto (h2 open)\n");
+            j->h2_err = H2_E_INTERNAL;
+            return TLS_E_PROTO;
+        }
+        j->h2_stream = si;
+        j->resp = ps->resp;
+        j->resp_len = 0;
+        ps->h2_jobs = 1;
+        return TLS_OK;
+    }
     if (tls_write_app(&ps->x.conn, (const u8 *)j->req,
                       j->req_len) != TLS_OK) {
         u_puts("UI WEB tls err=io\n");
         return TLS_E_IO;
     }
-    ps->resp_len = 0;
     return TLS_OK;
 }
 
@@ -27995,6 +28375,49 @@ static int tls_sess_drain(struct tls_pslot *ps,
                           u64 freq)
 {
     int k;
+    if (j->h2_stream >= 0) {
+        /* HTTP2-S1: pump the session (frames for
+           sibling mux streams distribute inside);
+           completion is the stream's own */
+        struct h2_stream *hst;
+        if (!ps->x.h2_on) {
+            j->err = TLS_E_PROTO;
+            return -1;
+        }
+        hst = &ps->x.h2.streams[j->h2_stream];
+        h2_pump(&ps->x.h2);
+        j->resp_len = hst->resp_len;
+        if (j->resp == ps->resp)
+            ps->resp_len = hst->resp_len;
+        if (hst->done) {
+            u_puts("UI WEB h2 done id=");
+            u_dec(hst->id);
+            u_puts(" err=");
+            u_dec((u64)hst->err);
+            u_puts(" len=");
+            u_dec((u64)hst->resp_len);
+            u_puts(" dead=");
+            u_dec((u64)ps->x.h2.dead_err);
+            u_putc('\n');
+            j->h2_err = hst->err;
+            j->h2_refused = hst->refused;
+            if (hst->err && hst->resp_len == 0) {
+                u_puts("UI WEB tls err=proto (h2 "
+                       "stream)\n");
+                j->err = TLS_E_PROTO;
+                return -1;
+            }
+            return 1;
+        }
+        if (now - j->t_start >= 30 * freq) {
+            if (j->resp_len > 0)
+                return 1;
+            u_puts("UI WEB tls err=timeout\n");
+            j->err = TLS_E_TIMEOUT;
+            return -1;
+        }
+        return 0;
+    }
     for (k = 0; k < 32; k++) {
         int rd;
         if (ps->resp_len >= NET_HTTP_CAP)
@@ -28116,6 +28539,30 @@ static int tls_sess_try_claim(struct tls_pjob *j,
         cpool_marker("hit https", j->name, j->port);
         j->req_len = tls_par_build_get(j, j->req,
                                        (int)sizeof(j->req));
+        j->h2_stream = -1;
+        j->resp = 0;
+        j->resp_len = 0;
+        j->resp_pool = -1;
+        j->h2_err = 0;
+        j->h2_refused = 0;
+        if (j->req_len >= 0 && ps->x.h2_on) {
+            /* HTTP2-S1: claimed h2 session - the
+               request is a new stream on it */
+            int si = h2_open_stream(&ps->x.h2,
+                                    (const u8 *)j->req,
+                                    j->req_len, ps->resp,
+                                    NET_HTTP_CAP);
+            if (si >= 0) {
+                j->h2_stream = si;
+                j->resp = ps->resp;
+                ps->h2_jobs = 1;
+                j->phase = 3;
+                j->t_start = j->t_tx = rd_cntpct();
+                return 1;
+            }
+            /* fall through to the heal below */
+            j->req_len = -1;
+        }
         if (j->req_len < 0 ||
             tls_write_app(&ps->x.conn,
                           (const u8 *)j->req,
@@ -28156,6 +28603,14 @@ static void tls_sess_launch(struct tls_pslot *ps,
     ps->x.rx_off = 0;
     ps->x.block = 0;
     j->slot = slot;
+    j->h2_stream = -1; /* HTTP2-S1 */
+    j->resp = 0;
+    j->resp_len = 0;
+    j->resp_pool = -1;
+    j->h2_err = 0;
+    j->h2_refused = 0;
+    ps->h2_jobs = 0;
+    ps->x.h2_on = 0;
     j->reused = 0; /* CONN-S1: a fresh attempt (retried
                       keeps whatever the claim path set) */
     j->dnsfb = 0;
@@ -28386,6 +28841,82 @@ static int tls_sess_step(struct tls_pslot *ps,
     return tls_sess_drain(ps, j, now, freq);
 }
 
+/* HTTP2-S1: attach a queued job as a new stream on
+   a busy same-origin h2 session (multiplexing: one
+   connection, many concurrent streams - the h2
+   answer to TLS-S4's four parallel handshakes).
+   The job draws a pool response buffer; the slot
+   owner keeps ps->resp. Returns 1 when attached.
+   Route class must match the session's, exactly
+   the claim rule. */
+static int tls_h2_mux_attach(struct tls_pjob *j, int jobidx)
+{
+    int s;
+    tls_pjob_parse(j);
+    tls_job_route(j);
+    for (s = 0; s < TLS_PAR_N; s++) {
+        struct tls_pslot *ps = &tls_pool[s];
+        int pool, si;
+        if (!ps->busy || ps->parked || !ps->live ||
+            !ps->x.h2_on || ps->x.h2.dead ||
+            ps->x.h2.goaway_recv)
+            continue;
+        if (ps->port != j->port ||
+            !s_eq(ps->name, j->name))
+            continue;
+        if (ps->rfam != j->fam &&
+            !(j->have4 && j->have6 &&
+              (ps->rfam == 4 || ps->rfam == 6)))
+            continue;
+        if (h2_active_streams(&ps->x.h2) >=
+                ps->x.h2.peer_max_conc ||
+            h2_active_streams(&ps->x.h2) >=
+                H2_MAX_STREAMS)
+            continue;
+        pool = h2_resp_alloc();
+        if (pool < 0)
+            return 0;
+        j->req_len = tls_par_build_get(j, j->req,
+                                       (int)sizeof(j->req));
+        if (j->req_len < 0) {
+            h2_resp_free(pool);
+            return 0;
+        }
+        si = h2_open_stream(&ps->x.h2,
+                            (const u8 *)j->req,
+                            j->req_len, h2_resp_pool[pool],
+                            NET_HTTP_CAP);
+        if (si < 0) {
+            h2_resp_free(pool);
+            continue;
+        }
+        j->fam = ps->rfam;
+        j->direct = j->fam != 0;
+        j->slot = s;
+        j->reused = 2; /* mux-attached */
+        j->ver = ps->x.conn.ver;
+        j->suite = ps->x.conn.suite;
+        j->anchor = ps->x.conn.anchor;
+        j->h2_stream = si;
+        j->resp = h2_resp_pool[pool];
+        j->resp_len = 0;
+        j->resp_pool = pool;
+        j->h2_err = 0;
+        j->h2_refused = 0;
+        ps->h2_jobs++;
+        j->phase = 3;
+        j->t_start = j->t_tx = rd_cntpct();
+        u_puts("UI WEB h2 mux host=");
+        u_puts(j->name);
+        u_puts(" streams=");
+        u_dec((u64)h2_active_streams(&ps->x.h2));
+        u_putc('\n');
+        (void)jobidx;
+        return 1;
+    }
+    return 0;
+}
+
 /* run a batch of https GET jobs, at most TLS_PAR_N
    sessions in flight; done(j) fires per job with the
    split response in g_http_body / g_http_len (or with
@@ -28408,6 +28939,11 @@ static int tls_par_run(struct tls_pjob *jobs, int njobs,
         jobs[i].blen = 0;
         jobs[i].reused = 0;  /* CONN-S1 */
         jobs[i].retried = 0; /* CONN-S1 */
+        jobs[i].no_h2 = 0;   /* HTTP2-S1 */
+        jobs[i].h2_stream = -1;
+        jobs[i].resp = 0;
+        jobs[i].resp_len = 0;
+        jobs[i].resp_pool = -1;
     }
     while (finished < njobs) {
         /* launch queued jobs into free sessions -
@@ -28420,6 +28956,8 @@ static int tls_par_run(struct tls_pjob *jobs, int njobs,
             if (j->phase != 0)
                 continue;
             if (tls_sess_try_claim(j, i))
+                continue;
+            if (tls_h2_mux_attach(j, i))
                 continue;
             for (s = 0; s < TLS_PAR_N; s++) {
                 if (tls_pool[s].parked &&
@@ -28462,15 +29000,40 @@ static int tls_par_run(struct tls_pjob *jobs, int njobs,
             ps = &tls_pool[j->slot];
             r = tls_sess_step(ps, j, rd_cntpct(), freq);
             if (j->reused && !j->retried && !j->post &&
-                ps->resp_len == 0 && r != 0) {
+                (j->h2_stream >= 0 ? j->resp_len
+                                   : ps->resp_len) == 0 &&
+                r != 0) {
                 /* CONN-S1 heal: the claimed channel was
                    already gone (EOF or error before the
                    first response byte) - release it and
                    requeue the job fresh, once. A POST
-                   never reaches this branch. */
+                   never reaches this branch. HTTP2-S1:
+                   a mux-attached job detaches without
+                   killing its siblings' session. */
                 cpool_marker("heal https", j->name,
                              j->port);
-                tls_par_release(ps);
+                tls_job_detach(ps, j, 0);
+                j->slot = -1;
+                j->reused = 0;
+                j->retried = 1;
+                j->phase = 0;
+                continue;
+            }
+            if (r < 0 && j->h2_stream >= 0 &&
+                !j->retried && !j->post &&
+                j->resp_len == 0) {
+                /* HTTP2-S1 safety valve: a fresh h2
+                   stream failed before any response
+                   byte on a GET. REFUSED_STREAM /
+                   GOAWAY-refused means never processed
+                   - retry as-is; anything else retries
+                   once without the ALPN offer. */
+                u_puts("UI WEB h2 fallback host=");
+                u_puts(j->name);
+                u_putc('\n');
+                if (!j->h2_refused)
+                    j->no_h2 = 1;
+                tls_job_detach(ps, j, 0);
                 j->slot = -1;
                 j->reused = 0;
                 j->retried = 1;
@@ -28530,6 +29093,7 @@ static void cpool_reap_slot(int s)
         if (TC[s].state != 0)
             tcp_xclose(&TC[s]);
         g_tser_parked = 0;
+        tls_serial.h2_on = 0; /* HTTP2-S1 */
     }
 }
 
@@ -29531,6 +30095,8 @@ static void jsf_tls_arm(struct jsf_job *j)
     tj->method = j->method;
     tj->hdrs = j->hdrs;
     tj->ctype = j->ctype;
+    tj->h2_stream = -1; /* HTTP2-S1 (memset left 0) */
+    tj->resp_pool = -1;
 }
 
 /* claim a free pool session for a queued https job
@@ -29601,7 +30167,7 @@ static void jsf_https_complete(struct jsf_job *j)
         }
         web_scopy(j->cur, nxt, WEB_URL_MAX);
         j->hops++;
-        tls_sess_park_or_release(ps); /* CONN-S1: parks
+        tls_job_detach(ps, &j->tj, 1); /* CONN-S1: parks
             under the OLD (name, port), as tls_par_run */
         j->slot = -1;
         j->phase = 0;
@@ -29610,18 +30176,24 @@ static void jsf_https_complete(struct jsf_job *j)
         return;
     }
     if (st < 0) {
-        if (j->tj.reused && !j->tj.retried && !j->post &&
-            s_eq(j->method, "GET") && ps->resp_len == 0) {
-            /* CONN-S1 heal: the claimed channel was
-               already gone (EOF before any byte) -
-               requeue fresh, once */
+        if (!j->tj.retried && !j->post &&
+            s_eq(j->method, "GET") && ps->resp_len == 0 &&
+            (j->tj.reused || j->tj.h2_stream >= 0)) {
+            /* CONN-S1 heal / HTTP2-S1 safety valve:
+               claimed channel gone, or fresh h2 stream
+               failed before any byte - requeue fresh
+               once (without ALPN unless REFUSED) */
+            int no_h2 = j->tj.h2_stream >= 0 &&
+                        !j->tj.reused &&
+                        !j->tj.h2_refused;
             cpool_marker("heal https", j->tj.name,
                          j->tj.port);
-            tls_par_release(ps);
+            tls_job_detach(ps, &j->tj, 0);
             j->slot = -1;
             j->phase = 0;
             jsf_tls_arm(j);
             j->tj.retried = 1;
+            j->tj.no_h2 = no_h2;
             jsf_stream_reset(j); /* FETCH-S2 */
             return;
         }
@@ -29665,7 +30237,7 @@ static void jsf_https_complete(struct jsf_job *j)
         tail[n] = 0;
         /* CONN-S1: park the channel for the page's next
            same-origin request when it is clean */
-        tls_sess_park_or_release(ps);
+        tls_job_detach(ps, &j->tj, 1);
         j->slot = -1; /* jsf_free must not release a
                          parked session */
         {
@@ -29714,18 +30286,22 @@ static void jsf_tls_progress(struct jsf_job *j)
         jsf_https_complete(j);
     else if (r < 0) {
         struct tls_pslot *ps = &tls_pool[j->slot];
-        if (j->tj.reused && !j->tj.retried && !j->post &&
-            s_eq(j->method, "GET") && ps->resp_len == 0) {
-            /* CONN-S1 heal: the claimed channel died
-               before the first response byte - requeue
-               fresh, once (a POST never heals) */
+        if (!j->tj.retried && !j->post &&
+            s_eq(j->method, "GET") && ps->resp_len == 0 &&
+            (j->tj.reused || j->tj.h2_stream >= 0)) {
+            /* CONN-S1 heal / HTTP2-S1 safety valve
+               (a POST never heals) */
+            int no_h2 = j->tj.h2_stream >= 0 &&
+                        !j->tj.reused &&
+                        !j->tj.h2_refused;
             cpool_marker("heal https", j->tj.name,
                          j->tj.port);
-            tls_par_release(ps);
+            tls_job_detach(ps, &j->tj, 0);
             j->slot = -1;
             j->phase = 0;
             jsf_tls_arm(j);
             j->tj.retried = 1;
+            j->tj.no_h2 = no_h2;
             jsf_stream_reset(j); /* FETCH-S2 */
             return;
         }

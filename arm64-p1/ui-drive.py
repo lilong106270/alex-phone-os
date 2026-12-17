@@ -29763,6 +29763,402 @@ def main_aac2():
     return rc
 
 
+def main_http2():
+    """HTTP2-S1: HTTP/2 client (ALPN h2, HPACK,
+    multiplexed streams, flow control, SETTINGS /
+    PING / GOAWAY, push refusal) across the serial /
+    engine / fetch paths.
+
+    Fixtures: web proxy :8126 (CONNECT), Node/nghttp2
+    h2 :8480 + h1-only :8481 (tools/http2-fixture.js,
+    test PKI), raw frame-level server :8482
+    (tools/http2-raw-fixture.py). Legs: serial h2
+    document + 8 subresource images (mux attach),
+    fetch/XHR over h2 (JSON, POST echo, 6 parallel),
+    cookie over h2, redirect, chunked synthesis,
+    60 KB body (receive flow control), perf page
+    h2 vs h1.1 (server-side image span), ALPN
+    http/1.1 fallback leg, raw HPACK field对拍,
+    server PING -> ACK, SETTINGS table-shrink sync,
+    PUSH_PROMISE -> GOAWAY PROTOCOL_ERROR + no-ALPN
+    safety-valve retry, GOAWAY-refused retry, send
+    flow control (1000-byte window, 3000-byte POST).
+    A true-site leg (example.com) is recorded, not
+    gated: the egress presentation chain decides
+    what ALPN it offers (environment分列).
+    Evidence: logs/parallel-http2-serial.log,
+    results/parallel-http2-page.png."""
+    tag = "parallel-http2"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    h2log = os.path.join(ROOT, "logs", f"{tag}-h2.log")
+    h1log = os.path.join(ROOT, "logs", f"{tag}-h1.log")
+    rawlog = os.path.join(ROOT, "logs", f"{tag}-raw.log")
+    for p in (proxylog, h2log, h1log, rawlog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off, path=None):
+        try:
+            with open(path or log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(url, timeout=180):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, url)
+        qmp.key("ret")
+        m = _wait_web_load(log, off, timeout)
+        return off, m
+
+    def fixture_text(path):
+        try:
+            with open(path) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def img_span(path):
+        reqs, resps = [], []
+        for line in fixture_text(path).splitlines():
+            parts = line.split(" ", 2)
+            if len(parts) < 3 or "d=400" not in line:
+                continue
+            if " REQ " in line:
+                reqs.append(float(parts[0]))
+            elif " RESP " in line:
+                resps.append(float(parts[0]))
+        if not reqs or not resps:
+            return None
+        return max(resps) - min(reqs), len(reqs)
+
+    try:
+        procs.append(subprocess.Popen(
+            [sys.executable,
+             os.path.join(ROOT, "tools", "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL))
+        for port, mode, lg in ((8480, "h2", h2log),
+                               (8481, "h1", h1log)):
+            procs.append(subprocess.Popen(
+                ["node",
+                 os.path.join(ROOT, "tools",
+                              "http2-fixture.js"),
+                 lg, str(port), mode],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        procs.append(subprocess.Popen(
+            [sys.executable,
+             os.path.join(ROOT, "tools",
+                          "http2-raw-fixture.py"),
+             rawlog, "8482"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL))
+        for port in (8126, 8480, 8481, 8482):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + h2 :8480 + h1 :8481 "
+                     "+ raw :8482 up")
+        qemu, qmp = start_qemu(log, net=True, rng=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+
+        # leg 1: serial h2 document + mux images + fetch
+        off, m = nav("https://127.0.0.1:8480/h2.html")
+        if m.get("status") != 200 or \
+                m.get("title") != "H2 Page":
+            raise RuntimeError(
+                f"h2 page status={m.get('status')} "
+                f"title={m.get('title')!r}")
+        chunk = log_from(off)
+        if "UI WEB alpn=h2 host=127.0.0.1:8480" not in chunk:
+            raise RuntimeError("alpn=h2 marker missing")
+        if "UI WEB h2 stream id=" not in chunk:
+            raise RuntimeError("h2 stream marker missing")
+        if "UI WEB h2 mux host=127.0.0.1" not in chunk:
+            raise RuntimeError("h2 mux attach missing")
+        for needle in ("H2 fetch=h2-api", "H2 echo=echo:"
+                       "ping-h2-body", "H2 par=6"):
+            if not wait_marker(off, needle, 60):
+                raise RuntimeError(f"JS marker {needle} "
+                                   "missing")
+        steps.append("serial h2 + mux images + fetch/"
+                     "POST/parallel ok")
+        h2fix = fixture_text(h2log)
+        img_reqs = [ln for ln in h2fix.splitlines()
+                    if " REQ " in ln and "/img?" in ln]
+        img_conns = set()
+        for ln in img_reqs:
+            for tok in ln.split():
+                if tok.startswith("conn="):
+                    img_conns.add(tok)
+        if len(img_reqs) < 8:
+            raise RuntimeError(
+                f"only {len(img_reqs)} image requests")
+        steps.append(
+            f"8 images over {len(img_conns)} h2 "
+            "connections (mux)")
+        if "cookie=h2sess=abc123" not in h2fix:
+            raise RuntimeError("cookie over h2 missing "
+                               "in fixture log")
+        steps.append("cookie over h2 ok")
+        time.sleep(0.5)
+        ppm = "/tmp/parallel-http2-page.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(
+            RESULTS, "parallel-http2-page.png"))
+        steps.append("screenshot saved")
+
+        # leg 2: redirect + chunked synthesis + big body
+        off, m = nav("https://127.0.0.1:8480/redir")
+        if m.get("title") != "H2 Page":
+            raise RuntimeError("h2 redirect failed")
+        steps.append("h2 redirect ok")
+        off, m = nav("https://127.0.0.1:8480/chunked.html")
+        if m.get("title") != "Chunked Page":
+            raise RuntimeError("chunked synthesis failed")
+        steps.append("chunked synthesis ok")
+        # big.txt: assert on the stream marker, not
+        # the text dump (60KB single-line render)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.4)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "https://127.0.0.1:8480/big.txt")
+        qmp.key("ret")
+        if not wait_marker(off, "UI WEB h2 stream", 120):
+            raise RuntimeError("big stream marker "
+                               "missing")
+        time.sleep(2)
+        chunk = log_from(off)
+        big = [ln for ln in chunk.splitlines()
+               if "UI WEB h2 stream" in ln]
+        if not big or "bytes=60" not in big[-1]:
+            raise RuntimeError(
+                f"big body stream marker {big}")
+        steps.append("60KB body over h2 ok")
+
+        # leg 3: perf h2 vs h1.1 (same page, 12 images
+        # delayed 400ms; server-side span)
+        off, m = nav("https://127.0.0.1:8480/perf.html")
+        if m.get("title") != "Perf Page":
+            raise RuntimeError("h2 perf page failed")
+        off, m = nav("https://127.0.0.1:8481/perf.html")
+        if m.get("title") != "Perf Page":
+            raise RuntimeError("h1 perf page failed")
+        chunk = log_from(off)
+        if "UI WEB alpn=http/1.1 host=127.0.0.1:8481" \
+                not in chunk:
+            raise RuntimeError("alpn=http/1.1 marker "
+                               "missing on h1 leg")
+        steps.append("ALPN http/1.1 fallback ok")
+        time.sleep(1)
+        s_h2 = img_span(h2log)
+        s_h1 = img_span(h1log)
+        if not s_h2 or not s_h1:
+            raise RuntimeError(
+                f"perf spans missing h2={s_h2} h1={s_h1}")
+        steps.append(
+            f"perf img span h2={s_h2[0]:.2f}s "
+            f"({s_h2[1]} req) h1.1={s_h1[0]:.2f}s "
+            f"({s_h1[1]} req)")
+        if s_h2[0] >= s_h1[0]:
+            raise RuntimeError(
+                "h2 perf span not below h1.1 span")
+
+        # leg 4: raw protocol legs
+        for _try in range(3):
+            off, m = nav("https://127.0.0.1:8482/raw.html")
+            if m.get("title") == "Raw Page":
+                break
+            time.sleep(2)
+        if m.get("title") != "Raw Page":
+            raise RuntimeError("raw page failed")
+        raw = fixture_text(rawlog)
+        for needle in ("PREFACE", "SETTING", "id=2 val=0",
+                       ":authority=127.0.0.1:8482",
+                       "user-agent=AlexPhoneOS/0.1",
+                       ":path=/raw.html"):
+            if needle not in raw:
+                raise RuntimeError(
+                    f"raw log missing {needle}")
+        steps.append("raw HPACK fields + settings ok")
+        for _try in range(3):
+            off, m = nav("https://127.0.0.1:8482/ping.html")
+            if m.get("title") == "Raw Ping":
+                break
+            time.sleep(2)
+        if m.get("title") != "Raw Ping":
+            raise RuntimeError("raw ping page failed")
+        if "PING-ACK" not in fixture_text(rawlog):
+            raise RuntimeError("guest PING ACK missing")
+        steps.append("server PING acked ok")
+        # settings.html shrinks the encoder table then
+        # 302-redirects on the same connection; the
+        # follow-up HEADERS must carry the size update
+        for _try in range(3):
+            off, m = nav(
+                "https://127.0.0.1:8482/settings.html")
+            if m.get("title") == "Raw Page":
+                break
+            time.sleep(2)
+        if m.get("title") != "Raw Page":
+            raise RuntimeError(
+                "settings redirect title=%r"
+                % m.get("title"))
+        raw = fixture_text(rawlog)
+        if "HPACK size-update cap=0" not in raw:
+            raise RuntimeError("dynamic table size "
+                               "update missing")
+        if "HPACK-FAIL" in raw:
+            raise RuntimeError("HPACK desync at fixture")
+        steps.append("SETTINGS table-shrink sync ok")
+        for _try in range(3):
+            off, m = nav(
+                "https://127.0.0.1:8482/push.html")
+            if m.get("title") == "Raw Fallback":
+                break
+            time.sleep(2)
+        if m.get("title") != "Raw Fallback":
+            raise RuntimeError(
+                f"push fallback title={m.get('title')!r}")
+        raw = fixture_text(rawlog)
+        if "GOAWAY-IN" not in raw or "code=1" not in raw:
+            raise RuntimeError("push GOAWAY missing")
+        if "UI WEB h2 fallback" not in log_from(off):
+            raise RuntimeError("h2 fallback marker "
+                               "missing")
+        steps.append("push refused + no-ALPN retry ok")
+        for _try in range(3):
+            off, m = nav(
+                "https://127.0.0.1:8482/goaway.html")
+            if m.get("title") == "Raw Fallback":
+                break
+            time.sleep(2)
+        if m.get("title") != "Raw Fallback":
+            raise RuntimeError("goaway retry failed")
+        steps.append("GOAWAY-refused retry ok")
+
+        # leg 5: send flow control (1500B POST, 1000B
+        # initial window at the raw fixture)
+        for _try in range(3):
+            off, m = nav(
+                "https://127.0.0.1:8480/flow.html")
+            if m.get("title") == "Flow Page":
+                break
+            time.sleep(2)
+        if not wait_marker(off, "H2 flow=flow-echo:1500",
+                           90):
+            raise RuntimeError("flow-echo marker missing")
+        raw = fixture_text(rawlog)
+        if "WNDUPD-OUT" not in raw:
+            raise RuntimeError("fixture window update "
+                               "missing")
+        steps.append("send flow control ok")
+
+        # leg 6: true site (recorded, environment分列)
+        try:
+            off, m = nav("https://example.com/", 120)
+            chunk = log_from(off)
+            alpn = "none"
+            for ln in chunk.splitlines():
+                if "UI WEB alpn=" in ln:
+                    alpn = ln.split("alpn=")[1].split()[0]
+            steps.append(
+                f"true-site example.com status="
+                f"{m.get('status')} alpn={alpn} "
+                "(egress分列)")
+        except Exception as e:
+            steps.append(
+                f"true-site example.com env-fail {e} "
+                "(egress分列)")
+
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    print("UI DRIVE HTTP2 " + ("PASS" if rc == 0 else "FAIL"))
+    for s_ in steps:
+        print(" -", s_)
+    return rc
+
+
 def main_media3():
     """MEDIA-S3: streaming + MSE + fullscreen/PiP.
 
@@ -39249,6 +39645,8 @@ if __name__ == "__main__":
         sys.exit(main_sw())
     if len(sys.argv) > 1 and sys.argv[1] == "rtc":
         sys.exit(main_rtc())
+    if len(sys.argv) > 1 and sys.argv[1] == "http2":
+        sys.exit(main_http2())
     if len(sys.argv) > 1 and sys.argv[1] == "media3":
         sys.exit(main_media3())
     if len(sys.argv) > 1 and sys.argv[1] == "storage":

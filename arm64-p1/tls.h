@@ -13,8 +13,12 @@
  *   - TLS 1.2 and TLS 1.3 (one ClientHello offers both; the
  *     server picks). No renegotiation, no client
  *     certificates (an empty Certificate is sent if asked),
- *     no session resumption (1.3 tickets are received and
- *     dropped), no 0-RTT, no ALPN. SNI is sent for DNS host
+ *     no 0-RTT. Session resumption since TLS-S6 (1.3
+ *     tickets + 1.2 session ids, caller-cached). ALPN
+ *     since HTTP2-S1: cfg.alpn_offer offers "h2" then
+ *     "http/1.1"; the selection lands in conn.alpn
+ *     (1 = h2, 2 = http/1.1, 0 = none selected). SNI is
+ *     sent for DNS host
  *     names (an IP literal gets none, per RFC 6066). The
  *     1.2 -> 1.3 downgrade sentinel in ServerHello.random
  *     is checked and aborts the handshake (RFC 8446 4.1.3).
@@ -3504,6 +3508,16 @@ typedef struct {
     int roots_count;
     const char *server_name;     /* SAN target + SNI */
     int max_empty;               /* empty polls -> timeout */
+    int alpn_offer;              /* HTTP2-S1: 1 = offer
+                                    ALPN "h2", "http/1.1"
+                                    (in that order);
+                                    0 = no ALPN extension,
+                                    the pre-HTTP2-S1 hello
+                                    byte for byte. Mail /
+                                    WebSocket callers keep
+                                    0: their protocols are
+                                    not ALPN-negotiated
+                                    here. */
     int force_group;             /* TLS-S3 test knob: 0 =
                                     offer both key shares
                                     (X25519 + secp256r1), else
@@ -3629,6 +3643,13 @@ typedef struct {
     int sid12_valid;
     u8 sid12[32];
     int sid12_len;
+    /* HTTP2-S1: ALPN selection - 0 = none (not offered
+       or server declined), 1 = "h2", 2 = "http/1.1".
+       TLS 1.2 carries it in the ServerHello, TLS 1.3
+       in EncryptedExtensions; a selection we did not
+       offer, or an unknown protocol id, fails the
+       handshake (RFC 7301 3.2). */
+    int alpn;
 } tls_conn;
 
 static void tls_init_conn(tls_conn *c, const tls_config *cfg)
@@ -3663,6 +3684,7 @@ static void tls_init_conn(tls_conn *c, const tls_config *cfg)
     c->nst_ticket_len = 0;
     c->sid12_valid = 0;
     c->sid12_len = 0;
+    c->alpn = 0;
     tls_sha256_init(&c->hs_hash);
     tls_sha512_init(&c->hs_hash13, 1);
 }
@@ -4537,6 +4559,19 @@ static int tls_build_ch(tls_conn *c, int group_filter,
             for (i = 0; i < cookie_len; i++)
                 ch[n++] = cookie[i];
         }
+        if (cfg->alpn_offer) {
+            /* application_layer_protocol_negotiation
+               (RFC 7301): "h2" first, "http/1.1" as
+               the fallback every origin speaks */
+            static const u8 alpn_ext[] = {
+                0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c,
+                0x02, 'h', '2',
+                0x08, 'h', 't', 't', 'p', '/', '1', '.',
+                '1',
+            };
+            for (i = 0; i < (int)sizeof(alpn_ext); i++)
+                ch[n++] = alpn_ext[i];
+        }
         /* renegotiation_info: empty */
         ch[n++] = 0xFF;
         ch[n++] = 0x01;
@@ -4590,6 +4625,35 @@ static int tls_build_ch(tls_conn *c, int group_filter,
     return n;
 }
 
+/* parse an ALPN extension body (ProtocolNameList):
+   1 = "h2", 2 = "http/1.1", -1 = malformed or a
+   protocol we did not offer */
+static int tls_alpn_parse(const u8 *e, int el)
+{
+    int list_len, p;
+    if (el < 3)
+        return -1;
+    list_len = (e[0] << 8) | e[1];
+    if (list_len != el - 2)
+        return -1;
+    p = 2;
+    if (p >= el)
+        return -1;
+    {
+        int nl = e[p++];
+        if (nl == 0 || p + nl != el)
+            return -1; /* exactly one selection */
+        if (nl == 2 && e[p] == 'h' && e[p + 1] == '2')
+            return 1;
+        if (nl == 8 && e[p] == 'h' && e[p + 1] == 't' &&
+            e[p + 2] == 't' && e[p + 3] == 'p' &&
+            e[p + 4] == '/' && e[p + 5] == '1' &&
+            e[p + 6] == '.' && e[p + 7] == '1')
+            return 2;
+    }
+    return -1;
+}
+
 typedef struct {
     int is_hrr;
     int selver; /* from supported_versions: 0x0304 / 0x0303,
@@ -4601,6 +4665,9 @@ typedef struct {
     int ks_len;
     const u8 *cookie;
     int cookie_len;
+    int alpn;    /* HTTP2-S1: ALPN selection from the
+                    ServerHello (TLS 1.2 shape): 0 absent,
+                    1 h2, 2 http/1.1, -1 invalid */
     int psk_sel; /* TLS-S6: the pre_shared_key extension's
                     selected identity index, -1 when the
                     extension is absent (the server declined
@@ -4634,6 +4701,7 @@ static int tls_scan_sh(const u8 *body, int blen,
     si->ks_len = 0;
     si->cookie = 0;
     si->cookie_len = 0;
+    si->alpn = 0;
     si->psk_sel = -1;
     if (blen < 35)
         return -1;
@@ -4677,6 +4745,8 @@ static int tls_scan_sh(const u8 *body, int blen,
                 si->cookie = e + 2;
                 if (si->cookie_len > el - 2)
                     return -1;
+            } else if (et == 16) { /* ALPN (HTTP2-S1) */
+                si->alpn = tls_alpn_parse(e, el);
             } else if (et == 41 && el >= 2) {
                 /* pre_shared_key in a ServerHello carries
                    only the selected identity index
@@ -5382,8 +5452,30 @@ static int tls13_rest(tls_conn *c, tls_sh_info *si, int ccs_sent,
         if (r != TLS_OK)
             return r;
         if (mtype == 8) {
-            /* EncryptedExtensions: nothing we negotiate
-               (no ALPN) lives there */
+            /* EncryptedExtensions: ALPN lives here in
+               TLS 1.3 (HTTP2-S1); anything else we do
+               not negotiate is skipped */
+            int p = 0, extlen;
+            if (blen < 2)
+                return TLS_E_PROTO;
+            extlen = (body[0] << 8) | body[1];
+            if (extlen > blen - 2)
+                return TLS_E_PROTO;
+            p = 2;
+            while (p + 4 <= 2 + extlen) {
+                int et = (body[p] << 8) | body[p + 1];
+                int el = (body[p + 2] << 8) | body[p + 3];
+                if (p + 4 + el > 2 + extlen)
+                    return TLS_E_PROTO;
+                if (et == 16) {
+                    int a = tls_alpn_parse(body + p + 4,
+                                           el);
+                    if (a < 0 || !c->cfg->alpn_offer)
+                        return TLS_E_HANDSHAKE;
+                    c->alpn = a;
+                }
+                p += 4 + el;
+            }
             tls13_consume(c, mtype, blen);
         } else if (mtype == 11) {
             /* Certificate, TLS 1.3 form: request context,
@@ -5791,6 +5883,15 @@ static int tls_handshake(tls_conn *c)
         if (r != TLS_OK)
             return r;
     }
+    if (si.alpn < 0 ||
+        (si.alpn > 0 && !cfg->alpn_offer))
+        return TLS_E_HANDSHAKE;
+    if (si.alpn > 0)
+        c->alpn = si.alpn; /* TLS 1.2 shape; a 1.3
+                              server repeats it in
+                              EncryptedExtensions,
+                              which overwrites with
+                              the same value */
     if (si.selver == 0x0304)
         return tls13_rest(c, &si, ccs_sent, xpriv, ppriv);
     if (si.selver != 0 && si.selver != 0x0303)
