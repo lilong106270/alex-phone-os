@@ -1888,6 +1888,17 @@ int js_deadline_exceeded(void)
 }
 extern JSValue webgl_get_context(JSContext *ctx, int node,
                                  JSValueConst canvas_el);
+/* WEBGPU-S1: WebGPU software subset (webgpu.c) */
+extern void webgpu_install_classes(JSContext *ctx,
+                                   JSRuntime *rt);
+extern JSValue webgpu_make_gpu(JSContext *ctx);
+extern void webgpu_install_constants(JSContext *ctx,
+                                     JSValue glob);
+extern JSValue webgpu_get_context(JSContext *ctx, int node,
+                                  JSValueConst canvas_el);
+extern int webgpu_has_context(int node);
+extern void webgpu_end_page(JSContext *ctx);
+extern void *webgpu_live_table(int *size);
 extern void webgl_end_page(JSContext *ctx);
 extern int webgl_has_context(int node);
 extern void *webgl_live_table(int *size);
@@ -5674,9 +5685,18 @@ static JSValue js_el_get_context(JSContext *ctx,
         if (node >= JS_DOM_MAXNODES)
             return JS_NULL;
         /* a canvas already in 2d mode stays 2d */
-        if (g_cx_filled[node])
+        if (g_cx_filled[node] || webgpu_has_context(node))
             return JS_NULL;
         return webgl_get_context(ctx, node, t);
+    }
+    if (type && strcmp(type, "webgpu") == 0) {
+        JS_FreeCString(ctx, type);
+        if (node >= JS_DOM_MAXNODES)
+            return JS_NULL;
+        /* canvas mode is exclusive: 2d/webgl wins */
+        if (g_cx_filled[node] || webgl_has_context(node))
+            return JS_NULL;
+        return webgpu_get_context(ctx, node, t);
     }
     if (!type || strcmp(type, "2d") != 0) {
         if (type)
@@ -5686,8 +5706,8 @@ static JSValue js_el_get_context(JSContext *ctx,
     JS_FreeCString(ctx, type);
     if (node >= JS_DOM_MAXNODES)
         return JS_NULL;
-    /* a canvas already in webgl mode stays webgl */
-    if (webgl_has_context(node))
+    /* a canvas already in webgl/webgpu mode stays */
+    if (webgl_has_context(node) || webgpu_has_context(node))
         return JS_NULL;
     if (g_cx_filled[node])
         return JS_DupValue(ctx, g_cx_cache[node]);
@@ -8219,6 +8239,8 @@ static void js_dom_install_classes(JSContext *ctx)
     JS_SetClassProto(ctx, g_cx_class_id, proto);
     /* WEBGL-S1: WebGLRenderingContext + object classes */
     webgl_install_classes(ctx, g_rt);
+    /* WEBGPU-S1: GPU* object classes */
+    webgpu_install_classes(ctx, g_rt);
     /* WASM-S1: WebAssembly namespace */
     wasm_install_classes(ctx, g_rt);
     /* CANVAS-S2: gradient / pattern / ImageData / Blob */
@@ -17329,6 +17351,10 @@ static void js_install_globals(JSContext *ctx)
         js_sw_install_globals(ctx, glob, nav);
         /* RTC-S1: RTCPeerConnection + data channels */
         rtc_install(ctx, glob);
+        /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
+        JS_SetPropertyStr(ctx, nav, "gpu",
+                          webgpu_make_gpu(ctx));
+        webgpu_install_constants(ctx, glob);
         JS_FreeValue(ctx, nav);
     }
     at = JS_NewAtom(ctx, "innerWidth");
@@ -18721,6 +18747,7 @@ void js_end_page(void)
         wasm_end_page(g_ctx);
         js_sw_end_page(); /* SW-S1 */
         rtc_end_page(); /* RTC-S1 */
+        webgpu_end_page(g_ctx); /* WEBGPU-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -18801,6 +18828,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* WASM-S1 table, filled at first save */
     { 0, 0 }, /* RTC-S1 table, filled at first save */
     { 0, 0 }, /* RTC-S1 event queue, filled at first save */
+    { 0, 0 }, /* WEBGPU-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -18815,22 +18843,26 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 static int js_live_total(void)
 {
     int i, off = 0;
+    if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
+        js_live_ents[JS_LIVE_NENT - 1].ptr =
+            webgpu_live_table(
+                &js_live_ents[JS_LIVE_NENT - 1].size);
+    if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
+        js_live_ents[JS_LIVE_NENT - 5].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            rtc_live_table(
-                &js_live_ents[JS_LIVE_NENT - 2].size);
-    if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
-        js_live_ents[JS_LIVE_NENT - 1].ptr =
             rtc_evq_table(
-                &js_live_ents[JS_LIVE_NENT - 1].size);
+                &js_live_ents[JS_LIVE_NENT - 2].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;

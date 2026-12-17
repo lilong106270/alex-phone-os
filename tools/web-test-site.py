@@ -27288,6 +27288,356 @@ console.log("GL DONE");
 
 
 
+WEBGPU = r"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WebGPU Page</title>
+</head>
+<body>
+<h1>WebGPU S1</h1>
+<p id="out">webgpu fixture</p>
+<canvas id="cv" width="480" height="480">FALLBACKXYZ</canvas>
+<p>webgpu end</p>
+<script>
+function ck(name, cond) {
+  console.log("WG " + name + "=" + (cond ? "ok" : "FAIL"));
+}
+(async function () {
+try {
+  var cv = document.getElementById("cv");
+  ck("gpu-present", !!navigator.gpu &&
+     typeof navigator.gpu.requestAdapter === "function");
+  var adapter = await navigator.gpu.requestAdapter();
+  ck("adapter", !!adapter);
+  ck("adapter-info", adapter.info.vendor === "AlexPhoneOS" &&
+     adapter.info.architecture === "software");
+  ck("preferred-format",
+     navigator.gpu.getPreferredCanvasFormat() === "rgba8unorm");
+  ck("limits", adapter.limits.maxTextureDimension2D >= 1024 &&
+     adapter.limits.maxBindGroups >= 4);
+  var device = await adapter.requestDevice();
+  ck("device", !!device && !!device.queue);
+  var ctx = cv.getContext("webgpu");
+  ck("ctx", !!ctx && ctx.canvas === cv);
+  ck("ctx-again", cv.getContext("webgpu") === ctx);
+  ck("ctx-2d-null", cv.getContext("2d") === null);
+  ck("ctx-webgl-null", cv.getContext("webgl") === null);
+  var format = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device: device, format: format,
+                  alphaMode: "opaque" });
+
+  /* --- triangle + uniform shader --- */
+  var triShader = device.createShaderModule({ code:
+    "struct U { color: vec4f, scale: f32 };\n" +
+    "@group(0) @binding(0) var<uniform> u: U;\n" +
+    "struct O { @builtin(position) p: vec4f,\n" +
+    "           @location(0) c: vec3f };\n" +
+    "@vertex fn vs(@location(0) pos: vec2f,\n" +
+    "              @location(1) col: vec3f) -> O {\n" +
+    "  var o: O;\n" +
+    "  o.p = vec4f(pos * u.scale, 0.0, 1.0);\n" +
+    "  o.c = col;\n" +
+    "  return o;\n" +
+    "}\n" +
+    "@fragment fn fs(in: O) -> @location(0) vec4f {\n" +
+    "  return vec4f(in.c * u.color.rgb, u.color.a);\n" +
+    "}\n" });
+  var tinfo = await triShader.getCompilationInfo();
+  ck("tri-compile", tinfo.messages.length === 0);
+  var triPipe = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: triShader, entryPoint: "vs",
+      buffers: [{ arrayStride: 20, attributes: [
+        { shaderLocation: 0, offset: 0, format: "float32x2" },
+        { shaderLocation: 1, offset: 8, format: "float32x3" }
+      ] }] },
+    fragment: { module: triShader, entryPoint: "fs",
+      targets: [{ format: format }] },
+    primitive: { topology: "triangle-list" } });
+  var verts = new Float32Array([
+     0.0,  0.8, 1, 0, 0,
+    -0.8, -0.8, 0, 1, 0,
+     0.8, -0.8, 0, 0, 1 ]);
+  var vbuf = device.createBuffer({ size: verts.byteLength,
+    usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(vbuf, 0, verts);
+  var ubuf = device.createBuffer({ size: 32,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(ubuf, 0,
+    new Float32Array([1, 1, 1, 1, 1, 0, 0, 0]));
+  var triBg = device.createBindGroup({
+    layout: triPipe.getBindGroupLayout(0),
+    entries: [{ binding: 0, resource: { buffer: ubuf } }] });
+
+  /* --- texture quad shader --- */
+  var texShader = device.createShaderModule({ code:
+    "@group(0) @binding(0) var tex: texture_2d<f32>;\n" +
+    "@group(0) @binding(1) var samp: sampler;\n" +
+    "struct O { @builtin(position) p: vec4f,\n" +
+    "           @location(0) uv: vec2f };\n" +
+    "@vertex fn vs(@builtin(vertex_index) vi: u32) -> O {\n" +
+    "  var pos = array<vec2f, 3>(vec2f(-1.0, -1.0),\n" +
+    "    vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n" +
+    "  var o: O;\n" +
+    "  o.p = vec4f(pos[vi], 0.0, 1.0);\n" +
+    "  o.uv = pos[vi] * 0.5 + vec2f(0.5);\n" +
+    "  return o;\n" +
+    "}\n" +
+    "@fragment fn fs(in: O) -> @location(0) vec4f {\n" +
+    "  return textureSample(tex, samp, in.uv);\n" +
+    "}\n" });
+  var texPipe = device.createRenderPipeline({ layout: "auto",
+    vertex: { module: texShader, entryPoint: "vs" },
+    fragment: { module: texShader, entryPoint: "fs",
+      targets: [{ format: format }] } });
+  var srcTex = device.createTexture({ size: [2, 2],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.TEXTURE_BINDING |
+           GPUTextureUsage.COPY_DST });
+  device.queue.writeTexture({ texture: srcTex },
+    new Uint8Array([255,0,0,255, 0,255,0,255,
+                    0,0,255,255, 255,255,255,255]),
+    { bytesPerRow: 8 }, { width: 2, height: 2 });
+  var texBg = device.createBindGroup({
+    layout: texPipe.getBindGroupLayout(0),
+    entries: [{ binding: 0, resource: srcTex.createView() },
+              { binding: 1, resource: device.createSampler({
+                  magFilter: "nearest" }) }] });
+
+  /* --- flat colour shader (depth/blend/origin) --- */
+  var flatShader = device.createShaderModule({ code:
+    "struct U { color: vec4f, rect: vec4f, misc: vec4f };\n" +
+    "@group(0) @binding(0) var<uniform> u: U;\n" +
+    "struct O { @builtin(position) p: vec4f };\n" +
+    "@vertex fn vs(@builtin(vertex_index) vi: u32) -> O {\n" +
+    "  var corners = array<vec2f, 6>(\n" +
+    "    vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),\n" +
+    "    vec2f(1.0, 0.0), vec2f(1.0, 1.0), vec2f(0.0, 1.0));\n" +
+    "  var o: O;\n" +
+    "  let xy = u.rect.xy + corners[vi] * u.rect.zw;\n" +
+    "  o.p = vec4f(xy, u.misc.y, 1.0);\n" +
+    "  return o;\n" +
+    "}\n" +
+    "@fragment fn fs() -> @location(0) vec4f {\n" +
+    "  return vec4f(u.color.rgb, u.misc.x);\n" +
+    "}\n" });
+  function flatPipe(blend, depth) {
+    var desc = { layout: "auto",
+      vertex: { module: flatShader, entryPoint: "vs" },
+      fragment: { module: flatShader, entryPoint: "fs",
+        targets: [{ format: format }] } };
+    if (blend)
+      desc.fragment.targets[0].blend = {
+        color: { srcFactor: "src-alpha",
+                 dstFactor: "one-minus-src-alpha" },
+        alpha: { srcFactor: "one",
+                 dstFactor: "one-minus-src-alpha" } };
+    if (depth)
+      desc.depthStencil = { format: "depth24plus",
+        depthWriteEnabled: true, depthCompare: "less" };
+    return device.createRenderPipeline(desc);
+  }
+  function flatBg(pipe, r, g, b, depthZ, x0, y0, x1, y1,
+                  alpha) {
+    var buf = device.createBuffer({ size: 48,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(buf, 0, new Float32Array(
+      [r, g, b, 1, x0, y0, x1 - x0, y1 - y0,
+       alpha === undefined ? 1 : alpha, depthZ, 0, 0]));
+    return device.createBindGroup({
+      layout: pipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: buf } }] });
+  }
+
+  /* --- compute add --- */
+  var compShader = device.createShaderModule({ code:
+    "@group(0) @binding(0) var<storage, read> inp: array<f32>;\n" +
+    "@group(0) @binding(1) var<storage, read_write> outp: array<f32>;\n" +
+    "@compute @workgroup_size(64)\n" +
+    "fn main(@builtin(global_invocation_id) gid: vec3u) {\n" +
+    "  let i = gid.x;\n" +
+    "  if (i < arrayLength(&inp)) {\n" +
+    "    outp[i] = inp[i] + f32(i);\n" +
+    "  }\n" +
+    "}\n" });
+  var compPipe = device.createComputePipeline({ layout: "auto",
+    compute: { module: compShader, entryPoint: "main" } });
+  var N = 100;
+  var inData = new Float32Array(N);
+  for (var i = 0; i < N; i++) inData[i] = i * 0.5;
+  var inBuf = device.createBuffer({ size: N * 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(inBuf, 0, inData);
+  var outBuf = device.createBuffer({ size: N * 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+  var compBg = device.createBindGroup({
+    layout: compPipe.getBindGroupLayout(0),
+    entries: [{ binding: 0, resource: { buffer: inBuf } },
+              { binding: 1, resource: { buffer: outBuf } }] });
+
+  /* --- offscreen readback legs (triangle + compute) --- */
+  var offTex = device.createTexture({ size: [64, 64],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT |
+           GPUTextureUsage.COPY_SRC });
+  var enc = device.createCommandEncoder();
+  var pass = enc.beginRenderPass({ colorAttachments: [{
+    view: offTex.createView(), loadOp: "clear",
+    clearValue: [0, 0, 0, 1], storeOp: "store" }] });
+  pass.setPipeline(triPipe);
+  pass.setBindGroup(0, triBg);
+  pass.setVertexBuffer(0, vbuf);
+  pass.draw(3);
+  pass.end();
+  var cpass = enc.beginComputePass();
+  cpass.setPipeline(compPipe);
+  cpass.setBindGroup(0, compBg);
+  cpass.dispatchWorkgroups(2);
+  cpass.end();
+  var staging = device.createBuffer({ size: 256 * 64,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  enc.copyTextureToBuffer({ texture: offTex },
+    { buffer: staging, bytesPerRow: 256 },
+    { width: 64, height: 64 });
+  var staging2 = device.createBuffer({ size: N * 4,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  enc.copyBufferToBuffer(outBuf, 0, staging2, 0, N * 4);
+  device.queue.submit([enc.finish()]);
+  await device.queue.onSubmittedWorkDone();
+  await staging.mapAsync(GPUMapMode.READ);
+  var px = new Uint8Array(staging.getMappedRange());
+  function pix(x, y) {
+    var o = y * 256 + x * 4;
+    return [px[o], px[o + 1], px[o + 2]];
+  }
+  var corner = pix(2, 2), top = pix(32, 10), center = pix(32, 40);
+  ck("readback-corner", corner[0] === 0 && corner[1] === 0 &&
+     corner[2] === 0);
+  ck("readback-top-red", top[0] > top[1] && top[0] > top[2]);
+  ck("readback-center", center[0] + center[1] + center[2] > 200);
+  staging.unmap();
+  await staging2.mapAsync(GPUMapMode.READ);
+  var out = new Float32Array(staging2.getMappedRange());
+  ck("compute-add", out[0] === 0 &&
+     Math.abs(out[10] - 15) < 0.001 &&
+     Math.abs(out[99] - 148.5) < 0.001);
+  staging2.unmap();
+
+  /* --- error legs --- */
+  var bad = device.createShaderModule({ code:
+    "@group(0) @binding(0) var<storage, read_write> a: atomic<u32>;\n" +
+    "@compute @workgroup_size(1) fn main() {\n" +
+    "  atomicAdd(&a, 1u);\n" +
+    "}\n" });
+  var binfo = await bad.getCompilationInfo();
+  ck("atomic-rejected", binfo.messages.length > 0 &&
+     binfo.messages[0].type === "error");
+  device.pushErrorScope("validation");
+  device.createRenderPipeline({ layout: "auto",
+    vertex: { module: bad, entryPoint: "main" },
+    fragment: { module: triShader, entryPoint: "fs",
+      targets: [{ format: format }] } });
+  var scopeErr = await device.popErrorScope();
+  ck("error-scope", !!scopeErr && !!scopeErr.message);
+
+  /* --- perf leg: 10 frames of 240x240 triangle --- */
+  var perfTex = device.createTexture({ size: [240, 240],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  var t0 = Date.now();
+  for (var f = 0; f < 10; f++) {
+    var penc = device.createCommandEncoder();
+    var ppass = penc.beginRenderPass({ colorAttachments: [{
+      view: perfTex.createView(), loadOp: "clear",
+      clearValue: [0, 0, 0, 1], storeOp: "store" }] });
+    ppass.setPipeline(triPipe);
+    ppass.setBindGroup(0, triBg);
+    ppass.setVertexBuffer(0, vbuf);
+    ppass.draw(3);
+    ppass.end();
+    device.queue.submit([penc.finish()]);
+  }
+  console.log("WG PERF frames=10 size=240 ms=" +
+              (Date.now() - t0));
+
+  /* --- combination picture on canvas 480x480 ---
+     TL triangle, TR texture quad, BL depth, BR blend,
+     magenta origin block top-left drawn last. */
+  var depthTex = device.createTexture({ size: [480, 480],
+    format: "depth24plus",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  var plainPipe = flatPipe(false, false);
+  var depthPipe = flatPipe(false, true);
+  var blendPipe = flatPipe(true, false);
+  var enc2 = device.createCommandEncoder();
+  var pass2 = enc2.beginRenderPass({
+    colorAttachments: [{
+      view: ctx.getCurrentTexture().createView(),
+      loadOp: "clear", clearValue: [0, 0, 0, 1],
+      storeOp: "store" }],
+    depthStencilAttachment: {
+      view: depthTex.createView(), depthClearValue: 1,
+      depthLoadOp: "clear", depthStoreOp: "store" } });
+  /* TL: triangle viewport 0,0,240,240 */
+  pass2.setViewport(0, 0, 240, 240, 0, 1);
+  pass2.setPipeline(triPipe);
+  pass2.setBindGroup(0, triBg);
+  pass2.setVertexBuffer(0, vbuf);
+  pass2.draw(3);
+  /* TR: texture quad viewport 240,0,240,240 */
+  pass2.setViewport(240, 0, 240, 240, 0, 1);
+  pass2.setPipeline(texPipe);
+  pass2.setBindGroup(0, texBg);
+  pass2.draw(3);
+  /* BL: depth: green rect z=0.2 full quadrant, then
+     red rect z=0.8 inset (must lose), blue rect
+     z=0.1 small centre (must win) */
+  pass2.setViewport(0, 240, 240, 240, 0, 1);
+  pass2.setPipeline(depthPipe);
+  pass2.setBindGroup(0, flatBg(depthPipe,
+    0, 0.8, 0, 0.2, -1, -1, 1, 1));
+  pass2.draw(6);
+  pass2.setBindGroup(0, flatBg(depthPipe,
+    1, 0, 0, 0.8, -0.5, -0.5, 0.5, 0.5));
+  pass2.draw(6);
+  pass2.setBindGroup(0, flatBg(depthPipe,
+    0, 0, 1, 0.1, -0.25, -0.25, 0.25, 0.25));
+  pass2.draw(6);
+  /* BR: blend: blue base, red alpha 0.5 inset rect
+     -> (128,0,128) centre */
+  pass2.setViewport(240, 240, 240, 240, 0, 1);
+  pass2.setPipeline(plainPipe);
+  pass2.setBindGroup(0, flatBg(plainPipe,
+    0, 0, 1, 0, -1, -1, 1, 1));
+  pass2.draw(6);
+  pass2.setPipeline(blendPipe);
+  pass2.setBindGroup(0, flatBg(blendPipe,
+    1, 0, 0, 0, -0.5, -0.5, 0.5, 0.5, 0.5));
+  pass2.draw(6);
+  /* origin magenta block 24x24 at canvas (0,0):
+     NDC x -1..-0.9, y 0.9..1 in TL viewport coords;
+     use full-canvas viewport */
+  pass2.setViewport(0, 0, 480, 480, 0, 1);
+  pass2.setPipeline(plainPipe);
+  pass2.setBindGroup(0, flatBg(plainPipe,
+    1, 0, 1, 0, -1, 0.9, -0.9, 1));
+  pass2.draw(6);
+  pass2.end();
+  device.queue.submit([enc2.finish()]);
+  ck("present-submitted", true);
+  console.log("WG DONE");
+} catch (e) {
+  console.log("WG ERROR " + (e && e.message ? e.message : e));
+  console.log("WG DONE");
+}
+})();
+</script>
+</body>
+</html>
+"""
+
+
 # POLISH-S1 fixtures
 POLISH = '<!DOCTYPE html>\n<html>\n<head>\n<meta charset="utf-8">\n<title>Polish Page</title>\n</head>\n<body>\n<h1>Polish S1</h1>\n<p id="out">polish fixture</p>\n<canvas id="cv" width="900" height="420">FALLBACKXYZ</canvas>\n<p>\n<img id="exif1" src="/exif1.jpg">\n<img id="exif2" src="/exif2.jpg">\n<img id="exif3" src="/exif3.jpg">\n<img id="exif4" src="/exif4.jpg">\n<img id="exif5" src="/exif5.jpg">\n<img id="exif6" src="/exif6.jpg">\n<img id="exif7" src="/exif7.jpg">\n<img id="exif8" src="/exif8.jpg">\n</p>\n<p>polish end</p>\n<script>\nfunction ck(name, cond) {\n  console.log("PL " + name + "=" + (cond ? "ok" : "FAIL"));\n}\nvar cv = document.getElementById("cv");\nvar ctx = cv.getContext("2d");\nfunction mk(w, h) {\n  var c = document.createElement("canvas");\n  c.width = w; c.height = h;\n  return [c, c.getContext("2d")];\n}\nfunction px(g, x, y) {\n  var d = g.getImageData(x, y, 1, 1).data;\n  return [d[0], d[1], d[2], d[3]];\n}\nfunction near(a, b, tol) {\n  return Math.abs(a[0]-b[0]) <= tol &&\n         Math.abs(a[1]-b[1]) <= tol &&\n         Math.abs(a[2]-b[2]) <= tol &&\n         Math.abs(a[3]-b[3]) <= tol;\n}\nfunction rrFill(radii, w, h) {\n  var t = mk(w, h), g = t[1];\n  g.fillStyle = "#ff0000";\n  g.beginPath();\n  g.roundRect(0, 0, w, h, radii);\n  g.fill();\n  return g;\n}\n\n/* --- roundRect --- */\nck("rr-type", typeof ctx.roundRect === "function" &&\n   typeof Path2D.prototype.roundRect === "function");\nvar g = rrFill(25, 100, 80);\nck("rr-basic", px(g, 3, 3)[3] === 0 &&\n   near(px(g, 50, 40), [255,0,0,255], 3) &&\n   near(px(g, 3, 40), [255,0,0,255], 3) &&\n   near(px(g, 35, 12), [255,0,0,255], 3));\ng = rrFill([0, 40], 100, 100);\nck("rr-array2", near(px(g, 3, 3), [255,0,0,255], 3) &&\n   px(g, 97, 3)[3] === 0 &&\n   near(px(g, 97, 97), [255,0,0,255], 3) &&\n   px(g, 3, 97)[3] === 0);\ng = rrFill([40, 0, 40], 100, 100);\nck("rr-array3", px(g, 3, 3)[3] === 0 &&\n   near(px(g, 97, 3), [255,0,0,255], 3) &&\n   near(px(g, 3, 97), [255,0,0,255], 3) &&\n   px(g, 97, 97)[3] === 0);\ng = rrFill([0, 20, 40, 60], 120, 120);\nck("rr-array4", near(px(g, 3, 3), [255,0,0,255], 3) &&\n   px(g, 117, 3)[3] === 0 && px(g, 117, 117)[3] === 0 &&\n   px(g, 3, 117)[3] === 0 &&\n   near(px(g, 50, 110), [255,0,0,255], 3));\ng = rrFill([{x: 45, y: 10}], 100, 60);\nck("rr-elliptical", px(g, 3, 3)[3] === 0 &&\n   near(px(g, 45, 3), [255,0,0,255], 3) &&\n   near(px(g, 2, 30), [255,0,0,255], 3));\nvar t = mk(120, 110);\ng = t[1];\ng.fillStyle = "#ff0000";\ng.beginPath();\ng.roundRect(100, 90, -80, -60, 15);\ng.fill();\nck("rr-neg-wh", near(px(g, 60, 60), [255,0,0,255], 3) &&\n   px(g, 10, 60)[3] === 0 && px(g, 97, 32)[3] === 0 &&\n   px(g, 23, 33)[3] === 0);\ng = rrFill(50, 100, 60);\nck("rr-overflow", px(g, 3, 3)[3] === 0 &&\n   near(px(g, 50, 2), [255,0,0,255], 3) &&\n   near(px(g, 28, 2), [255,0,0,255], 3));\nfunction throwsRange(fn) {\n  try { fn(); } catch (e) { return e.name === "RangeError"; }\n  return false;\n}\nck("rr-neg-radius", throwsRange(function() {\n     ctx.beginPath(); ctx.roundRect(0, 0, 50, 50, -1);\n   }) && throwsRange(function() {\n     var p = new Path2D(); p.roundRect(0, 0, 50, 50, [10, -2]);\n   }) && throwsRange(function() {\n     ctx.beginPath();\n     ctx.roundRect(0, 0, 50, 50, {x: -1, y: 5});\n   }));\nck("rr-array-errors", throwsRange(function() {\n     ctx.beginPath(); ctx.roundRect(0, 0, 50, 50, []);\n   }) && throwsRange(function() {\n     ctx.beginPath();\n     ctx.roundRect(0, 0, 50, 50, [1, 2, 3, 4, 5]);\n   }) && throwsRange(function() {\n     ctx.beginPath(); ctx.roundRect(0, 0, 50, 50, NaN);\n   }));\nt = mk(60, 60); g = t[1];\ng.fillStyle = "#ff0000";\ng.beginPath();\ng.roundRect(NaN, 0, 50, 50, 10);\ng.fill();\nck("rr-nan-xy", px(g, 30, 30)[3] === 0);\nvar prr = new Path2D();\nprr.roundRect(0, 0, 60, 60, 20);\nt = mk(60, 60); g = t[1];\ng.fillStyle = "#0000ff";\ng.fill(prr);\nck("rr-path2d", near(px(g, 30, 30), [0,0,255,255], 3) &&\n   px(g, 3, 3)[3] === 0);\nt = mk(100, 80); g = t[1];\ng.strokeStyle = "#ff0000";\ng.lineWidth = 6;\ng.beginPath();\ng.roundRect(10, 10, 80, 60, 20);\ng.stroke();\nck("rr-stroke", near(px(g, 50, 10), [255,0,0,255], 3) &&\n   px(g, 50, 40)[3] === 0);\n\n/* --- CanvasPattern.setTransform --- */\nvar tile = mk(40, 40), tg = tile[1];\ntg.fillStyle = "#ff0000"; tg.fillRect(0, 0, 20, 20);\ntg.fillStyle = "#00c800"; tg.fillRect(20, 0, 20, 20);\ntg.fillStyle = "#0000ff"; tg.fillRect(0, 20, 20, 20);\ntg.fillStyle = "#ffd700"; tg.fillRect(20, 20, 20, 20);\nfunction patFill(pat) {\n  var tt = mk(80, 80), gg = tt[1];\n  gg.fillStyle = pat;\n  gg.fillRect(0, 0, 80, 80);\n  return gg;\n}\nvar pat = ctx.createPattern(tile[0], "repeat");\nck("pat-type", pat !== null &&\n   typeof pat.setTransform === "function");\ng = patFill(pat);\nck("pat-plain", near(px(g, 10, 10), [255,0,0,255], 3) &&\n   near(px(g, 30, 10), [0,200,0,255], 3) &&\n   near(px(g, 10, 30), [0,0,255,255], 3) &&\n   near(px(g, 30, 30), [255,215,0,255], 3) &&\n   near(px(g, 50, 10), [255,0,0,255], 3));\npat.setTransform({a: 1, b: 0, c: 0, d: 1, e: 20, f: 0});\ng = patFill(pat);\nck("pat-translate", near(px(g, 10, 10), [0,200,0,255], 3) &&\n   near(px(g, 30, 10), [255,0,0,255], 3) &&\n   near(px(g, 10, 30), [255,215,0,255], 3));\npat.setTransform({a: 2, d: 2});\ng = patFill(pat);\nck("pat-scale", near(px(g, 30, 10), [255,0,0,255], 3) &&\n   near(px(g, 50, 10), [0,200,0,255], 3) &&\n   near(px(g, 10, 50), [0,0,255,255], 3));\npat.setTransform({a: 0, b: 1, c: -1, d: 0});\ng = patFill(pat);\nck("pat-rotate", near(px(g, 10, 30), [255,215,0,255], 3) &&\n   near(px(g, 30, 10), [255,0,0,255], 3));\npat.setTransform({m11: 2, m22: 2, m41: 0, m42: 0});\ng = patFill(pat);\nck("pat-m11", near(px(g, 50, 10), [0,200,0,255], 3));\npat.setTransform({a: 0, b: 0, c: 0, d: 0});\ng = patFill(pat);\nck("pat-singular", px(g, 10, 10)[3] === 0 &&\n   px(g, 40, 40)[3] === 0);\npat.setTransform();\ng = patFill(pat);\nvar resetOk = near(px(g, 10, 10), [255,0,0,255], 3);\npat.setTransform({e: 20});\npat.setTransform(null);\ng = patFill(pat);\nck("pat-reset", resetOk &&\n   near(px(g, 10, 10), [255,0,0,255], 3));\nfunction throwsType(fn) {\n  try { fn(); } catch (e) { return e.name === "TypeError"; }\n  return false;\n}\nck("pat-errors", throwsType(function() {\n     pat.setTransform(42);\n   }) && throwsType(function() {\n     pat.setTransform({a: NaN});\n   }));\n\n/* --- picture --- */\nctx.fillStyle = "#ff00ff";\nctx.fillRect(0, 0, 24, 24);\nctx.fillStyle = "#ff0000";\nctx.beginPath();\nctx.roundRect(40, 40, 200, 120, 30);\nctx.fill();\nctx.fillStyle = "#0000ff";\nctx.beginPath();\nctx.roundRect(280, 40, 200, 120, [10, 60, 10, 60]);\nctx.fill();\nctx.fillStyle = "#00c800";\nctx.beginPath();\nctx.roundRect(520, 40, 240, 120, [{x: 80, y: 20}]);\nctx.fill();\nvar pp = ctx.createPattern(tile[0], "repeat");\nctx.fillStyle = pp;\nctx.fillRect(40, 200, 160, 160);\npp.setTransform({a: 2, d: 2});\nctx.fillRect(240, 200, 160, 160);\npp.setTransform({a: 0.7071, b: 0.7071, c: -0.7071,\n                 d: 0.7071, e: 520, f: 200});\nctx.fillRect(440, 200, 160, 160);\nctx.fillStyle = "#34495e";\nctx.beginPath();\nctx.roundRect(640, 200, 200, 160, [0, 80, 0, 80]);\nctx.fill();\n\n/* --- EXIF legs (async decode, poll then check) --- */\nvar EXIF = [\n  ["exif1", 48, 32, "RGBY"],\n  ["exif2", 48, 32, "GRYB"],\n  ["exif3", 48, 32, "YBGR"],\n  ["exif4", 48, 32, "BYRG"],\n  ["exif5", 32, 48, "RBGY"],\n  ["exif6", 32, 48, "BRYG"],\n  ["exif7", 32, 48, "YGBR"],\n  ["exif8", 32, 48, "GYRB"]\n];\nvar COLS = {R: [240,30,30], G: [30,200,60],\n            B: [40,60,230], Y: [240,210,30]};\nfunction classify(c) {\n  var best = "?", bd = 1e9, k;\n  for (k in COLS) {\n    var d = Math.abs(c[0]-COLS[k][0]) +\n            Math.abs(c[1]-COLS[k][1]) +\n            Math.abs(c[2]-COLS[k][2]);\n    if (d < bd) { bd = d; best = k; }\n  }\n  return best;\n}\nfunction exifChecks() {\n  var i;\n  for (i = 0; i < EXIF.length; i++) {\n    var id = EXIF[i][0], w = EXIF[i][1], h = EXIF[i][2];\n    var want = EXIF[i][3];\n    var im = document.getElementById(id);\n    var tt = mk(64, 64), gg = tt[1];\n    gg.drawImage(im, 0, 0);\n    var q = classify(px(gg, w / 4, h / 4)) +\n            classify(px(gg, 3 * w / 4, h / 4)) +\n            classify(px(gg, w / 4, 3 * h / 4)) +\n            classify(px(gg, 3 * w / 4, 3 * h / 4));\n    var bounds = px(gg, w + 4, 4)[3] === 0 &&\n                 px(gg, 4, h + 4)[3] === 0 &&\n                 px(gg, w - 3, h - 3)[3] > 200;\n    ck(id, q === want && bounds);\n  }\n  console.log("PL DONE");\n}\nvar polls = 0;\nvar iv = setInterval(function() {\n  polls++;\n  if (polls >= 10) {\n    clearInterval(iv);\n    exifChecks();\n  }\n}, 250);\n</script>\n</body>\n</html>\n'
 POLISH2 = '<!DOCTYPE html>\n<html>\n<head>\n<meta charset="utf-8">\n<title>Polish SVG Page</title>\n</head>\n<body>\n<h1>Polish SVG</h1>\n<p>svg fixture</p>\n<svg width="900" height="1120" viewBox="0 0 900 1120">\n<defs>\n<pattern id="pata" patternUnits="userSpaceOnUse" width="40" height="40">\n<rect x="0" y="0" width="20" height="20" fill="#ff0000"/>\n<rect x="20" y="0" width="20" height="20" fill="#00c800"/>\n<rect x="0" y="20" width="20" height="20" fill="#0000ff"/>\n<rect x="20" y="20" width="20" height="20" fill="#ffd700"/>\n</pattern>\n<pattern id="patb" width="0.25" height="0.5" patternContentUnits="objectBoundingBox">\n<rect x="0" y="0" width="0.125" height="0.25" fill="#ff0000"/>\n<rect x="0.125" y="0" width="0.125" height="0.25" fill="#00c800"/>\n<rect x="0" y="0.25" width="0.125" height="0.25" fill="#0000ff"/>\n<rect x="0.125" y="0.25" width="0.125" height="0.25" fill="#ffd700"/>\n</pattern>\n<pattern id="patc" patternUnits="userSpaceOnUse" width="40" height="40" patternTransform="translate(20 0)">\n<rect x="0" y="0" width="20" height="20" fill="#ff0000"/>\n<rect x="20" y="0" width="20" height="20" fill="#00c800"/>\n<rect x="0" y="20" width="20" height="20" fill="#0000ff"/>\n<rect x="20" y="20" width="20" height="20" fill="#ffd700"/>\n</pattern>\n<pattern id="patd" patternUnits="userSpaceOnUse" width="40" height="40" viewBox="0 0 40 40">\n<rect x="0" y="0" width="40" height="40" fill="#0000ff"/>\n<circle cx="20" cy="20" r="18" fill="#ff0000"/>\n</pattern>\n<pattern id="pate" href="#pata" width="80"/>\n<pattern id="patz" patternUnits="userSpaceOnUse" width="0" height="40">\n<rect x="0" y="0" width="20" height="20" fill="#ff0000"/>\n</pattern>\n<marker id="arr" viewBox="0 0 10 10" markerWidth="10" markerHeight="10" refX="5" refY="5" orient="auto">\n<path d="M0 0 L10 5 L0 10 z" fill="#ff0000"/>\n</marker>\n<marker id="arr0" viewBox="0 0 10 10" markerWidth="10" markerHeight="10" refX="5" refY="5" orient="0">\n<path d="M0 0 L10 5 L0 10 z" fill="#ff0000"/>\n</marker>\n<marker id="arrr" viewBox="0 0 10 10" markerWidth="10" markerHeight="10" refX="0" refY="5" orient="auto-start-reverse">\n<path d="M0 0 L10 5 L0 10 z" fill="#ff0000"/>\n</marker>\n<marker id="arre" viewBox="0 0 10 10" markerWidth="10" markerHeight="10" refX="0" refY="5" orient="auto">\n<path d="M0 0 L10 5 L0 10 z" fill="#ff0000"/>\n</marker>\n<marker id="arru" viewBox="0 0 10 10" markerWidth="20" markerHeight="20" refX="0" refY="5" orient="auto" markerUnits="userSpaceOnUse">\n<path d="M0 0 L10 5 L0 10 z" fill="#ff0000"/>\n</marker>\n<marker id="ovh" viewBox="0 0 10 10" markerWidth="10" markerHeight="10" refX="5" refY="5" orient="auto" overflow="hidden">\n<rect x="0" y="0" width="20" height="10" fill="#ff0000"/>\n</marker>\n<marker id="ovv" viewBox="0 0 10 10" markerWidth="10" markerHeight="10" refX="5" refY="5" orient="auto" overflow="visible">\n<rect x="0" y="0" width="20" height="10" fill="#ff0000"/>\n</marker>\n<filter id="fblur" x="-50%" y="-50%" width="200%" height="200%">\n<feGaussianBlur stdDeviation="4"/>\n</filter>\n<filter id="fsat">\n<feColorMatrix type="saturate" values="0"/>\n</filter>\n<filter id="fswap">\n<feColorMatrix type="matrix" values="0 0 1 0 0 0 1 0 0 0 1 0 0 0 0 0 0 0 1 0"/>\n</filter>\n<filter id="flum">\n<feColorMatrix type="luminanceToAlpha"/>\n</filter>\n<filter id="foff" x="-50%" y="-50%" width="200%" height="200%">\n<feOffset dx="20" dy="10"/>\n</filter>\n<filter id="fflood">\n<feFlood flood-color="#00c800" result="f"/>\n<feComposite in="f" in2="SourceGraphic" operator="in"/>\n</filter>\n<filter id="fmerge" x="-50%" y="-50%" width="200%" height="200%">\n<feGaussianBlur stdDeviation="8" result="b"/>\n<feMerge>\n<feMergeNode in="b"/>\n<feMergeNode in="SourceGraphic"/>\n</feMerge>\n</filter>\n<filter id="fblend">\n<feFlood flood-color="rgb(128,128,128)" result="f"/>\n<feBlend in="SourceGraphic" in2="f" mode="multiply"/>\n</filter>\n<filter id="fcomp">\n<feComponentTransfer>\n<feFuncR type="discrete" tableValues="0 1"/>\n<feFuncG type="linear" slope="2" intercept="0"/>\n</feComponentTransfer>\n</filter>\n<filter id="fdil" x="-50%" y="-50%" width="200%" height="200%">\n<feMorphology operator="dilate" radius="6"/>\n</filter>\n<filter id="fero">\n<feMorphology operator="erode" radius="6"/>\n</filter>\n<filter id="fconv" x="-50%" y="-50%" width="200%" height="200%">\n<feConvolveMatrix order="3" kernelMatrix="1 1 1 1 1 1 1 1 1" divisor="9"/>\n</filter>\n<filter id="fdrop" x="-50%" y="-50%" width="200%" height="200%">\n<feDropShadow dx="15" dy="15" stdDeviation="3" flood-color="#000000" flood-opacity="0.5"/>\n</filter>\n<filter id="farith">\n<feFlood flood-color="rgb(50,50,50)" result="f"/>\n<feComposite in="SourceGraphic" in2="f" operator="arithmetic" k1="0" k2="1" k3="1" k4="0"/>\n</filter>\n<filter id="fsub">\n<feOffset dx="30" x="0%" y="0%" width="50%" height="100%"/>\n</filter>\n</defs>\n<rect x="0" y="0" width="24" height="24" fill="#ff00ff"/>\n<rect x="876" y="1096" width="24" height="24" fill="#ff00ff"/>\n<rect x="0" y="40" width="160" height="160" fill="url(#pata)"/>\n<rect x="180" y="40" width="160" height="160" fill="url(#patb)"/>\n<rect x="360" y="40" width="160" height="160" fill="url(#patc)"/>\n<rect x="540" y="40" width="160" height="160" fill="url(#patd)"/>\n<rect x="720" y="40" width="160" height="160" fill="url(#pate)"/>\n<rect x="0" y="205" width="160" height="24" fill="url(#nope) #123456"/>\n<rect x="180" y="205" width="160" height="24" fill="url(#patz) #00c800"/>\n<polyline points="40,360 200,360 200,280" fill="none" stroke="#000000" stroke-width="4" marker-start="url(#arr)" marker-mid="url(#arr)" marker-end="url(#arr)"/>\n<line x1="300" y1="420" x2="300" y2="300" stroke="#000000" stroke-width="4" marker-end="url(#arr0)"/>\n<line x1="400" y1="360" x2="560" y2="360" stroke="#000000" stroke-width="4" marker-start="url(#arrr)" marker-end="url(#arre)"/>\n<line x1="640" y1="360" x2="780" y2="360" stroke="#000000" stroke-width="2" marker-end="url(#arru)"/>\n<line x1="640" y1="420" x2="780" y2="420" stroke="#000000" stroke-width="4" style="marker-end:url(#arr)"/>\n<line x1="40" y1="450" x2="160" y2="450" stroke="#000000" stroke-width="4" marker-end="url(#ovh)"/>\n<line x1="400" y1="450" x2="520" y2="450" stroke="#000000" stroke-width="4" marker-end="url(#ovv)"/>\n<text x="48" y="518" font-size="14" fill="#000000">blur</text>\n<rect x="48" y="528" width="100" height="80" fill="#ff0000" filter="url(#fblur)"/>\n<text x="224" y="518" font-size="14" fill="#000000">saturate</text>\n<rect x="224" y="528" width="100" height="80" fill="rgb(200,100,50)" filter="url(#fsat)"/>\n<text x="400" y="518" font-size="14" fill="#000000">matrix</text>\n<rect x="400" y="528" width="100" height="80" fill="rgb(200,100,50)" filter="url(#fswap)"/>\n<text x="576" y="518" font-size="14" fill="#000000">lumalpha</text>\n<rect x="576" y="528" width="100" height="80" fill="#ffffff" filter="url(#flum)"/>\n<text x="752" y="518" font-size="14" fill="#000000">offset</text>\n<rect x="752" y="528" width="100" height="80" fill="#0000ff" filter="url(#foff)"/>\n<text x="48" y="668" font-size="14" fill="#000000">flood-in</text>\n<rect x="48" y="678" width="100" height="80" fill="#ff0000" filter="url(#fflood)"/>\n<text x="224" y="668" font-size="14" fill="#000000">merge</text>\n<rect x="224" y="678" width="100" height="80" fill="#ff0000" filter="url(#fmerge)"/>\n<text x="400" y="668" font-size="14" fill="#000000">blend</text>\n<rect x="400" y="678" width="100" height="80" fill="#ff0000" filter="url(#fblend)"/>\n<text x="576" y="668" font-size="14" fill="#000000">transfer</text>\n<rect x="576" y="678" width="100" height="80" fill="rgb(100,100,0)" filter="url(#fcomp)"/>\n<text x="752" y="668" font-size="14" fill="#000000">dilate</text>\n<rect x="752" y="678" width="100" height="80" fill="#ff0000" filter="url(#fdil)"/>\n<text x="48" y="818" font-size="14" fill="#000000">erode</text>\n<rect x="48" y="828" width="100" height="80" fill="#ff0000" filter="url(#fero)"/>\n<text x="224" y="818" font-size="14" fill="#000000">convolve</text>\n<rect x="224" y="828" width="100" height="80" fill="#ff0000" filter="url(#fconv)"/>\n<text x="400" y="818" font-size="14" fill="#000000">dropshadow</text>\n<rect x="400" y="828" width="100" height="80" fill="#0000ff" filter="url(#fdrop)"/>\n<text x="576" y="818" font-size="14" fill="#000000">css-blur</text>\n<rect x="576" y="828" width="100" height="80" fill="#ff0000" style="filter:blur(3px)"/>\n<text x="752" y="818" font-size="14" fill="#000000">missing</text>\n<rect x="752" y="828" width="100" height="80" fill="#00c800" filter="url(#nope2)"/>\n<text x="48" y="968" font-size="14" fill="#000000">arithmetic</text>\n<rect x="48" y="978" width="100" height="80" fill="rgb(200,0,0)" filter="url(#farith)"/>\n<text x="224" y="968" font-size="14" fill="#000000">subregion</text>\n<rect x="224" y="978" width="100" height="80" fill="#0000ff" filter="url(#fsub)"/>\n</svg>\n<p>svg end</p>\n</body>\n</html>\n'
@@ -30719,6 +31069,7 @@ ROUTES = {
     "/polish3.html": (200, POLISH3),
     "/exifgal.html": (200, EXIFGAL),
     "/webgl.html": (200, WEBGL),
+    "/webgpu.html": (200, WEBGPU),
     "/css10.html": (200, CSS10),
     "/disp.html": (200, DISP_HTML),
     "/ext.js": (200, EXT_JS),
