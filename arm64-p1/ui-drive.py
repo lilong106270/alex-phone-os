@@ -33942,6 +33942,174 @@ def main_wasm():
     return rc
 
 
+def main_wasm2():
+    """WASM-S2: SIMD + threads/atomics + tail calls +
+    exceptions.
+
+    One boot, /wasm2.html: 28 fixture checks (SIMD
+    add/shuffle/dot/f32/bitmask/relaxed, v128 boundary
+    TypeErrors, atomic count/wait/notify on shared
+    memory, SharedArrayBuffer + Atomics JS surface,
+    shared grow, deep tail calls direct+indirect,
+    try_table catch/catch_all/rethrow, wasm<->JS
+    Exception/Tag, exnref boundary).  (validate,
+    Module/exports/imports, fib, sieve primes, memory
+    read/write + data segment, import callback, mutable
+    global, i64 BigInt, f64, multi-value, trap ->
+    RuntimeError, memory grow + buffer detach, table
+    get/set/grow, Global/Memory/Table JS objects,
+    externref identity, CompileError/LinkError,
+    compile/instantiate async, instantiateStreaming
+    over fetch) plus a sumloop(500000) perf leg.
+    Evidence: logs/parallel-wasm-serial.log,
+    results/parallel-wasm-page.png.
+    """
+    tag = "parallel-wasm2"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=180):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "127.0.0.1:8130/wasm2.html")
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != "Wasm2 Page":
+            raise RuntimeError(f"title {m.get('title')!r}")
+        if not wait_marker(off, "UI JS log WASM2 DONE"):
+            raise RuntimeError("WASM2 DONE missing")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "UI JS log WASM2 " in ln
+                 and ("=FAIL" in ln or "EXC" in ln)]
+        if fails:
+            raise RuntimeError(f"fixture failures: {fails}")
+        oks = sum(1 for ln in chunk.splitlines()
+                  if "UI JS log WASM2 " in ln
+                  and ln.rstrip().endswith("=ok"))
+        if oks != 28:
+            raise RuntimeError(f"{oks} WASM2 ok lines, want 28")
+        steps.append("28 fixture checks ok")
+        perf = [ln.strip() for ln in chunk.splitlines()
+                if "WASM2 PERF" in ln]
+        steps.append(f"perf leg: {perf}")
+        time.sleep(0.5)
+        ppm = "/tmp/parallel-wasm2-page.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(
+            RESULTS, "parallel-wasm2-page.png"))
+        steps.append("screenshot saved")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    print("UI DRIVE WASM " + ("PASS" if rc == 0 else "FAIL"))
+    for s_ in steps:
+        print(" -", s_)
+    return rc
+
+
 def main_rtc():
     """RTC-S1: WebRTC DataChannel subset.
 
@@ -40295,6 +40463,8 @@ if __name__ == "__main__":
         sys.exit(main_video6())
     if len(sys.argv) > 1 and sys.argv[1] == "wasm":
         sys.exit(main_wasm())
+    if len(sys.argv) > 1 and sys.argv[1] == "wasm2":
+        sys.exit(main_wasm2())
     if len(sys.argv) > 1 and sys.argv[1] == "sw":
         sys.exit(main_sw())
     if len(sys.argv) > 1 and sys.argv[1] == "rtc":

@@ -1831,7 +1831,7 @@
 
 **门禁**：**全过**：默认构建 MD5 `07ff86acf3959c10ec7373ac93488b9a` 不变、run-shell.sh 带 logfile 真跑 s8 diff 零、字库 font_data.h MD5 `ce9d3ff55674695d9c436a55e7111f0c` 未动零新字、无 aarch64 QEMU 残留、longos-419 未动。UI 构建 41,015,328 B／MD5 `ba68c1ddf77edeb3a45a6176ec7ed7fc`（门禁复建逐字节复现、与回归构建一致），存 `state/wasm-s1/Image-wasm-s1-final`，盘上 Image 即此构建。
 
-**残余**：SIMD/threads/GC/tail-call/exceptions/memory64/multi-memory/typed-ref 子类型区分明示不支持（compile error）；无 JIT 纯解释器；streaming MIME 不校验、非真流式编译（arrayBuffer 全量后编译）；plain callable 作 funcref 时建空签名 host func（call_indirect 类型检查可能不匹配）；无 finalizer 中途丢引用导航回收；客机内存 cap 256 页、调用深度 512、externref 1024 等上限如上；WebAssembly.compile 异步为同步编译后 resolve（不阻塞口径明标）。**无新包**（商店仍 23 包、邮箱 mail 1.4）。**浏览器面：WebAssembly MVP＋常用 post-MVP 解释器与 JS API 子集落地，SIMD/threads/GC 明示不支持。**
+**残余**：SIMD/threads/tail-call/exceptions 已由 WASM-S2 销账（见文末节）；GC/memory64/multi-memory/typed-ref 子类型区分明示不支持（compile error）；无 JIT 纯解释器；streaming MIME 不校验、非真流式编译（arrayBuffer 全量后编译）；plain callable 作 funcref 时建空签名 host func（call_indirect 类型检查可能不匹配）；无 finalizer 中途丢引用导航回收；客机内存 cap 256 页、调用深度 512、externref 1024 等上限如上；WebAssembly.compile 异步为同步编译后 resolve（不阻塞口径明标）。**无新包**（商店仍 23 包、邮箱 mail 1.4）。**浏览器面：WebAssembly MVP＋常用 post-MVP 解释器与 JS API 子集落地，SIMD/threads/GC 明示不支持。**
 
 ## SW-S1 Service Worker＋Cache API（2026-12-17 收官）
 
@@ -1917,3 +1917,17 @@
 **门禁**：默认构建 MD5 `07ff86acf3959c10ec7373ac93488b9a` 不变；run-shell.sh 带 logfile 真跑、与 s8 基线 diff 零；字库 font_data.h MD5 `ce9d3ff55674695d9c436a55e7111f0c` 未动零新字；无 aarch64 QEMU 残留；longos-419 未动。UI 构建 41,329,560 B／MD5 `9d95e3794bed9854e8345118a206dd06`，存 state/svg-s2/Image-svg-s2-final（state/svg-s2/gates.txt）。
 
 **残余**：组 opacity 仍 alpha 乘积非离屏合成；SMIL href 目标/event begin/spline 真曲线/keyPoints 不做；foreignObject 无嵌套布局；data:image/svg+xml 不做；GIF image alpha 丢；mask/filter/clip 区域不随动画；inline 默认仍 block 行（小尺寸/inline-block 才入流）；渐变 spreadMethod 只 pad、focal 忽略；描边非均匀平均轴；text 无 textLength/rotate/逐字定位（SVG-S1 残余其余不变）。**无新包**（商店仍 23 包、邮箱 mail 1.4）。**浏览器面：SVG mask/SMIL/foreignObject/image/inline/clip-obb 落地，SVG-S1/POLISH-S1 残余销账。**
+
+## WASM-S2 SIMD＋threads 子集（2026-12-18 收官，WASM-S1 残余销账）
+
+`wasmcore.h` 扩至 6430 行（值栈槽改 128 位 WSlot，v128 占一槽、分支高度/arity 仍按值计）＋`wasm.c` 2020 行 JS 绑定，全部只进 BUILD_UI。**范围**：fixed-width SIMD v128 全指令集（标量 lane 解释器）＋relaxed SIMD（确定性选择口径）；threads/atomics（shared memory、atomic load/store/RMW/cmpxchg 全宽度、wait32/64、notify、atomic.fence）；tail calls（return_call/_indirect，蹦床实现）；exception handling（tag import/export/defined、try_table catch/catch_all/rethrow、throw/throw_ref、exnref）。JS 面：Memory shared:true＋buffer 为 SharedArrayBuffer、Atomics 子集、WebAssembly.Tag/Exception、v128 与 exnref 不跨 JS 边界（TypeError，node 口径）。**单线程 agent 口径如实标**：值匹配的 wait 有限超时立即报 timed-out、无限 wait trap（Atomics.wait 同样 throw）、notify 无等待者回 0——无真多线程。仍明示 compile error：GC、memory64/table64、multi-memory、annotations、custom page sizes、stringref、typed-ref 子类型不区分（同 WASM-S1）。
+
+**官方 testsuite**（spec main core＋simd/＋exceptions/，wast2json enable gc/function-references/threads/custom-page-sizes，宿主 runner 与客机同源核）：**43572/43663 = 99.79%**（state/wasm-s2/ts-final.log）；simd/ 全部文件 100%（simd_memory-multi SKIPPED multi-memory、simd_linking 0/0）；exceptions tag 2/2、throw 12/12、throw_ref 20/20、try_table 55/55；return_call 49/50、return_call_indirect 68/69。残余 91 条分布 elem 17、linking 23、table 16、unreached-valid 11、ref 10、global 6、binary 3、其余个位数——typed-ref 子类型/GC 语法明标口径，非 SIMD/threads 回归。threads 官方 atomic wast 不在 vendored spec 树内，自备宿主自测 20/20（count1000、cmpxchg、wait not-equal/timeout/inf-trap、notify、fence、unaligned/oob trap、shared grow、shared import 精确匹配/不匹配拒绝，state/wasm-s2/run-threads-test.py 复跑核验）。
+
+**客机**：新 `wasm2` 模式 PASS（logs/parallel-wasm2-serial.log、results/parallel-wasm2-page.png），28 项全 ok：exports-tag、simd add/shuffle/dot/f32/bitmask/relaxed、v128 param/result/global 边界 TypeError、atomic count/wait-ne/wait-to/notify、SharedArrayBuffer、Atomics JS、shared ctor/grow、tail-deep/tail-indirect、exn catch/catch-all/rethrow/throw-js、Tag JS、exn-catch-js、exnref-param。wasm 模式批内复验 PASS。
+
+**回归**：121 模式（120 驱动含新 wasm2＋default 门禁）**110 驱动 PASS＋10 环境单列、零未解释 FAIL**（含 default 111 PASS＋10 ENV）。批跑 96/120 PASS＋24 FAIL；10 环境单列带签名 css3–css9/flexprobe/table 真页族、search Bing 族；余 14 单跑裁定全转 PASS（apps4/dl2/hist/js/live/lock/mail/mail4/media/music/persist/vorbis 一轮、mail2/mail3 二轮，state/wasm-s2/rerun*.log）。过程如实记：首代理运行时故障于回归 60/120 处、续代理凭 regress.json 断点续跑；mail3 驱动崩溃留 qemu 残留污染 media（精确 PID 清除）；中途 VM 换代抹工具链，清华源整行换源恢复（核验 QEMU 8.2.2/gcc 13.3.0/dtc 1.7.0、源已还原）后断点续跑；全程同一 UI 构建、模式间清 /tmp PPM。
+
+**门禁**：**全过**（state/wasm-s2/gates.txt）：默认构建 MD5 `07ff86acf3959c10ec7373ac93488b9a` 不变、run-shell.sh 带 logfile 真跑 s8 diff 零、字库 font_data.h MD5 `ce9d3ff55674695d9c436a55e7111f0c` 未动零新字、无 aarch64 QEMU 残留、longos-419 未动。UI 构建 41,361,944 B／MD5 `5d85929eb12ab8b46df9e2d9b3f360d8`（门禁复建逐字节复现、与回归构建一致），存 state/wasm-s2/Image-wasm-s2-final，盘上 Image 即此构建。
+
+**残余**：单线程 agent（wait/notify 口径如上、无真并行）；GC/memory64/multi-memory/typed-ref 子类型区分明示不支持；relaxed SIMD 确定性选择；无 JIT 纯解释器；客机内存 cap 256 页、调用深度 512（同 WASM-S1）。**无新包**（商店仍 23 包、邮箱 mail 1.4）。**浏览器面：WASM SIMD/threads/tail-call/exceptions 落地，WASM-S1 残余销账。**

@@ -1,11 +1,21 @@
-/* WASM-S1: WebAssembly JS API binding (BUILD_UI only).
+/* WASM-S1/S2: WebAssembly JS API binding (BUILD_UI only).
  *
  * Subset, honestly scoped: Module / Instance / Memory /
- * Table / Global, compile / instantiate / validate, and
- * compileStreaming / instantiateStreaming (via
- * arrayBuffer()).  SIMD, threads (shared memory), GC and
- * tail calls are compile errors in the core, never silent
- * mis-execution.  Guest caps: memory <= 256 pages (the JS
+ * Table / Global / Tag / Exception, compile /
+ * instantiate / validate, and compileStreaming /
+ * instantiateStreaming (via arrayBuffer()).  The core
+ * implements fixed-width SIMD (+relaxed, deterministic
+ * choices), threads/atomics, tail calls and exceptions;
+ * GC / memory64 / multi-memory remain compile errors,
+ * never silent mis-execution.  The guest is a
+ * single-threaded agent: a matching atomic wait with a
+ * finite timeout reports timed-out immediately and an
+ * infinite wait traps (Atomics.wait likewise throws);
+ * notify finds no waiters.  v128 never crosses the JS
+ * boundary (TypeError), and neither does exnref (node
+ * parity: it only surfaces as a thrown
+ * WebAssembly.Exception).  Guest caps: memory
+ * <= 256 pages (the JS
  * arena is 16 MiB shared), wrapper tables bounded below;
  * objects are reclaimed at page end (no finalizers, the
  * webgl.c precedent), so dropping a reference mid-page
@@ -28,6 +38,8 @@ extern int js_deadline_exceeded(void);
 #define MAX_FUNCWRAP 256
 #define MAX_HOSTFN 256
 #define MAX_EXTERNREF 1024
+#define MAX_TAGS 128
+#define MAX_EXNS 256
 
 struct wasm_module_wrap {
     WasmModule *mod;
@@ -54,6 +66,14 @@ struct wasm_global_wrap {
 };
 struct wasm_func_wrap {
     WasmFuncInst *f;
+    JSValue val;
+};
+struct wasm_tag_wrap {
+    WasmTag *tag;
+    JSValue val;
+};
+struct wasm_exn_wrap {
+    WasmExn *exn;
     JSValue val;
 };
 struct wasm_host_ctx {
@@ -83,11 +103,15 @@ static struct {
     int nhostfns;
     JSValue externrefs[MAX_EXTERNREF];
     int nexternrefs;
+    struct wasm_tag_wrap tags[MAX_TAGS];
+    int ntags;
+    struct wasm_exn_wrap exns[MAX_EXNS];
+    int nexns;
 } W;
 
 static JSClassID wasm_module_class, wasm_instance_class,
     wasm_memory_class, wasm_table_class, wasm_global_class,
-    wasm_func_class;
+    wasm_func_class, wasm_tag_class, wasm_exn_class;
 
 void *wasm_live_table(int *size)
 {
@@ -152,6 +176,54 @@ static JSValue wasm_externref_to_js(JSContext *ctx, uint64_t h)
 }
 
 static JSValue wasm_wrap_func(JSContext *ctx, WasmFuncInst *f);
+static struct wasm_tag_wrap *wasm_wrap_tag(JSContext *ctx,
+                                           WasmTag *tag)
+{
+    int i;
+    struct wasm_tag_wrap *w;
+    JSValue o;
+    for (i = 0; i < W.ntags; i++)
+        if (W.tags[i].tag == tag)
+            return &W.tags[i];
+    if (W.ntags >= MAX_TAGS)
+        return 0;
+    w = &W.tags[W.ntags];
+    w->tag = tag;
+    wasm_tag_ref(tag);
+    o = JS_NewObjectClass(ctx, wasm_tag_class);
+    if (JS_IsException(o)) {
+        wasm_tag_unref(tag);
+        return 0;
+    }
+    JS_SetOpaque(o, w);
+    w->val = o;
+    W.ntags++;
+    return w;
+}
+static struct wasm_exn_wrap *wasm_wrap_exn(JSContext *ctx,
+                                           WasmExn *exn)
+{
+    int i;
+    struct wasm_exn_wrap *w;
+    JSValue o;
+    for (i = 0; i < W.nexns; i++)
+        if (W.exns[i].exn == exn)
+            return &W.exns[i];
+    if (W.nexns >= MAX_EXNS)
+        return 0;
+    w = &W.exns[W.nexns];
+    w->exn = exn;
+    wasm_exn_ref(exn);
+    o = JS_NewObjectClass(ctx, wasm_exn_class);
+    if (JS_IsException(o)) {
+        wasm_exn_unref(exn);
+        return 0;
+    }
+    JS_SetOpaque(o, w);
+    w->val = o;
+    W.nexns++;
+    return w;
+}
 static int wasm_host_call(void *vctx, int id,
                           const WasmVal *args, int nargs,
                           WasmVal *rets, int nrets,
@@ -173,6 +245,12 @@ static JSValue wasm_val_to_js(JSContext *ctx, WasmVal *v)
             return JS_NULL;
         return wasm_wrap_func(
             ctx, (WasmFuncInst *)(uintptr_t)v->v);
+    case WT_V128:
+        return JS_ThrowTypeError(
+            ctx, "v128 value cannot cross the JS boundary");
+    case WT_EXNREF:
+        return JS_ThrowTypeError(
+            ctx, "exnref value cannot cross the JS boundary");
     default:
         return wasm_externref_to_js(ctx, v->v);
     }
@@ -259,6 +337,14 @@ static int wasm_val_from_js(JSContext *ctx, uint8_t type,
         JS_ThrowTypeError(ctx, "funcref value must be a function");
         return -1;
     }
+    case WT_V128:
+        JS_ThrowTypeError(
+            ctx, "v128 value cannot cross the JS boundary");
+        return -1;
+    case WT_EXNREF:
+        JS_ThrowTypeError(
+            ctx, "exnref value cannot cross the JS boundary");
+        return -1;
     default:
         *out = wasm_externref_from_js(ctx, v);
         return 0;
@@ -283,11 +369,32 @@ static int wasm_host_call(void *vctx, int id,
     for (i = 0; i < nargs; i++) {
         WasmVal a = args[i];
         argv[i] = wasm_val_to_js(ctx, &a);
+        if (JS_IsException(argv[i])) {
+            int j;
+            for (j = 0; j < i; j++)
+                JS_FreeValue(ctx, argv[j]);
+            wasm_err_set(err, WASM_ERR_HOST, "host exception");
+            return WASM_ERR_HOST;
+        }
     }
     r = JS_Call(ctx, hc->fn, JS_UNDEFINED, nargs, argv);
     for (i = 0; i < nargs; i++)
         JS_FreeValue(ctx, argv[i]);
     if (JS_IsException(r)) {
+        JSValue e = JS_GetException(ctx);
+        struct wasm_exn_wrap *ew =
+            (struct wasm_exn_wrap *)JS_GetOpaque(
+                e, wasm_exn_class);
+        if (ew) {
+            wasm_exn_ref(ew->exn);
+            if (wasm_pending_exn)
+                wasm_exn_unref(wasm_pending_exn);
+            wasm_pending_exn = ew->exn;
+            JS_FreeValue(ctx, e);
+            wasm_err_set(err, WASM_ERR_EXN, "exception");
+            return WASM_ERR_EXN;
+        }
+        JS_Throw(ctx, e);
         wasm_err_set(err, WASM_ERR_HOST, "host exception");
         return WASM_ERR_HOST;
     }
@@ -361,16 +468,31 @@ static JSValue wasm_func_call(JSContext *ctx, JSValueConst func,
         f->inst->interrupt_ctx = ctx;
     }
     {
-        uint64_t as[32], rs[32];
-        for (i = 0; i < f->sig->nparams; i++)
-            as[i] = args[i].v;
+        WSlot as[32], rs[32];
+        for (i = 0; i < f->sig->nparams; i++) {
+            as[i].lo = args[i].v;
+            as[i].hi = 0;
+        }
         rc = wasm_exec_func(f->is_host ? 0 : f->inst, f, as,
                             rs, &err);
         if (rc == WASM_OK)
             for (i = 0; i < f->sig->nresults; i++) {
                 rets[i].type = f->sig->results[i];
-                rets[i].v = rs[i];
+                rets[i].v = rs[i].lo;
+                rets[i].vhi = rs[i].hi;
             }
+    }
+    if (rc == WASM_ERR_EXN) {
+        WasmExn *exn = wasm_take_pending_exn();
+        struct wasm_exn_wrap *ew =
+            exn ? wasm_wrap_exn(ctx, exn) : 0;
+        JSValue v = ew ? JS_DupValue(ctx, ew->val)
+                       : JS_ThrowOutOfMemory(ctx);
+        if (exn)
+            wasm_exn_unref(exn);
+        if (JS_IsException(v))
+            return v;
+        return JS_Throw(ctx, v);
     }
     if (rc == WASM_ERR_HOST &&
         err.msg[0] == 'i' && err.msg[1] == 'n')
@@ -497,6 +619,8 @@ static const char *wasm_type_name(uint8_t t)
     case WT_F32: return "f32";
     case WT_F64: return "f64";
     case WT_FUNCREF: return "funcref";
+    case WT_V128: return "v128";
+    case WT_EXNREF: return "exnref";
     default: return "externref";
     }
 }
@@ -504,7 +628,8 @@ static const char *wasm_kind_name(int kind)
 {
     return kind == 0 ? "function" :
            kind == 1 ? "table" :
-           kind == 2 ? "memory" : "global";
+           kind == 2 ? "memory" :
+           kind == 4 ? "tag" : "global";
 }
 
 static JSValue wasm_module_exports(JSContext *ctx,
@@ -596,7 +721,11 @@ static void wasm_memory_on_grow(WasmMemory *mem)
     struct wasm_memory_wrap *w =
         (struct wasm_memory_wrap *)mem->host_data;
     if (w && !JS_IsUndefined(w->buffer)) {
-        JS_DetachArrayBuffer(w->ctx, w->buffer);
+        /* shared buffers are never detached; the old
+         * SharedArrayBuffer keeps its fixed length and
+         * the next .buffer access hands out a longer one */
+        if (!mem->shared)
+            JS_DetachArrayBuffer(w->ctx, w->buffer);
         JS_FreeValue(w->ctx, w->buffer);
         w->buffer = JS_UNDEFINED;
     }
@@ -649,7 +778,7 @@ static JSValue wasm_memory_buffer_get(JSContext *ctx,
         w->buffer = JS_NewArrayBuffer(
             ctx, w->mem->data,
             (size_t)w->mem->pages * 65536u, wasm_buffer_free,
-            w->mem, 0);
+            w->mem, w->mem->shared);
         if (JS_IsException(w->buffer)) {
             wasm_memory_unref(w->mem);
             w->buffer = JS_UNDEFINED;
@@ -718,25 +847,29 @@ static JSValue wasm_memory_ctor(JSContext *ctx,
                           &has_max))
         return JS_EXCEPTION;
     shared = JS_GetPropertyStr(ctx, argv[0], "shared");
-    if (JS_ToBool(ctx, shared)) {
+    {
+        int is_shared = JS_ToBool(ctx, shared);
         JS_FreeValue(ctx, shared);
-        return JS_ThrowTypeError(
-            ctx, "shared memory not supported");
+        if (is_shared && !has_max)
+            return JS_ThrowTypeError(
+                ctx, "shared memory must have a maximum");
+        if (initial > WASM_GUEST_MAX_PAGES ||
+            (has_max && maximum > WASM_GUEST_MAX_PAGES &&
+             is_shared))
+            return JS_ThrowRangeError(
+                ctx, "memory size exceeds limit");
+        err.kind = 0;
+        err.msg[0] = 0;
+        mem = wasm_memory_new(initial, maximum, has_max,
+                              is_shared, &err);
+        if (!mem)
+            return wasm_throw_err(ctx, &err);
+        w = wasm_wrap_memory(ctx, mem);
+        wasm_memory_unref(mem);
+        if (!w)
+            return JS_ThrowOutOfMemory(ctx);
+        return JS_DupValue(ctx, w->val);
     }
-    JS_FreeValue(ctx, shared);
-    if (initial > WASM_GUEST_MAX_PAGES)
-        return JS_ThrowRangeError(
-            ctx, "memory size exceeds limit");
-    err.kind = 0;
-    err.msg[0] = 0;
-    mem = wasm_memory_new(initial, maximum, has_max, &err);
-    if (!mem)
-        return wasm_throw_err(ctx, &err);
-    w = wasm_wrap_memory(ctx, mem);
-    wasm_memory_unref(mem);
-    if (!w)
-        return JS_ThrowOutOfMemory(ctx);
-    return JS_DupValue(ctx, w->val);
 }
 
 /* ---------- Table ---------- */
@@ -820,6 +953,13 @@ static JSValue wasm_table_set_js(JSContext *ctx,
         if (val)
             wasm_funcinst_ref(
                 (WasmFuncInst *)(uintptr_t)val);
+    }
+    if (w->tab->elem_type == WT_EXNREF) {
+        if (w->tab->elems[idx])
+            wasm_exn_unref(
+                (WasmExn *)(uintptr_t)w->tab->elems[idx]);
+        if (val)
+            wasm_exn_ref((WasmExn *)(uintptr_t)val);
     }
     w->tab->elems[idx] = val;
     return JS_UNDEFINED;
@@ -949,8 +1089,14 @@ static JSValue wasm_global_value_get(JSContext *ctx,
     WasmVal v;
     if (!w)
         return JS_ThrowTypeError(ctx, "not a Global");
+    if (w->glob->type == WT_V128 ||
+        w->glob->type == WT_EXNREF)
+        return JS_ThrowTypeError(
+            ctx, "global value type cannot cross the "
+                 "JS boundary");
     v.type = w->glob->type;
     v.v = w->glob->v;
+    v.vhi = w->glob->vhi;
     return wasm_val_to_js(ctx, &v);
 }
 static JSValue wasm_global_value_set(JSContext *ctx,
@@ -963,6 +1109,11 @@ static JSValue wasm_global_value_set(JSContext *ctx,
     uint64_t v;
     if (!w)
         return JS_ThrowTypeError(ctx, "not a Global");
+    if (w->glob->type == WT_V128 ||
+        w->glob->type == WT_EXNREF)
+        return JS_ThrowTypeError(
+            ctx, "global value type cannot cross the "
+                 "JS boundary");
     if (!w->glob->mut)
         return JS_ThrowTypeError(ctx, "global is immutable");
     if (wasm_val_from_js(ctx, w->glob->type, val, &v))
@@ -973,6 +1124,12 @@ static JSValue wasm_global_value_set(JSContext *ctx,
                 (WasmFuncInst *)(uintptr_t)w->glob->v);
         if (v)
             wasm_funcinst_ref((WasmFuncInst *)(uintptr_t)v);
+    }
+    if (w->glob->type == WT_EXNREF) {
+        if (w->glob->v)
+            wasm_exn_unref((WasmExn *)(uintptr_t)w->glob->v);
+        if (v)
+            wasm_exn_ref((WasmExn *)(uintptr_t)v);
     }
     w->glob->v = v;
     return JS_UNDEFINED;
@@ -1003,6 +1160,13 @@ static JSValue wasm_global_ctor(JSContext *ctx,
     else if (!strcmp(ts, "f64")) type = WT_F64;
     else if (!strcmp(ts, "funcref")) type = WT_FUNCREF;
     else if (!strcmp(ts, "externref")) type = WT_EXTERNREF;
+    else if (!strcmp(ts, "exnref")) type = WT_EXNREF;
+    else if (!strcmp(ts, "v128")) {
+        JS_FreeCString(ctx, ts);
+        return JS_ThrowTypeError(
+            ctx, "a global of type 'v128' cannot be "
+                 "created in JavaScript");
+    }
     else {
         JS_FreeCString(ctx, ts);
         return JS_ThrowTypeError(ctx, "invalid global type");
@@ -1029,6 +1193,167 @@ static JSValue wasm_global_ctor(JSContext *ctx,
     return JS_DupValue(ctx, w->val);
 }
 
+
+/* ---------- Tag / Exception ---------- */
+static int wasm_type_from_name(const char *ts, uint8_t *out)
+{
+    if (!strcmp(ts, "i32")) *out = WT_I32;
+    else if (!strcmp(ts, "i64")) *out = WT_I64;
+    else if (!strcmp(ts, "f32")) *out = WT_F32;
+    else if (!strcmp(ts, "f64")) *out = WT_F64;
+    else if (!strcmp(ts, "v128")) *out = WT_V128;
+    else if (!strcmp(ts, "funcref")) *out = WT_FUNCREF;
+    else if (!strcmp(ts, "externref")) *out = WT_EXTERNREF;
+    else if (!strcmp(ts, "exnref")) *out = WT_EXNREF;
+    else return -1;
+    return 0;
+}
+static JSValue wasm_tag_ctor(JSContext *ctx,
+                             JSValueConst this_val, int argc,
+                             JSValueConst *argv)
+{
+    JSValue params, len_v;
+    uint32_t n, i;
+    uint8_t types[32];
+    WasmFuncType sig;
+    WasmTag *tag;
+    struct wasm_tag_wrap *w;
+    (void)this_val;
+    if (argc < 1 || !JS_IsObject(argv[0]))
+        return JS_ThrowTypeError(
+            ctx, "Tag descriptor required");
+    params = JS_GetPropertyStr(ctx, argv[0], "parameters");
+    if (!JS_IsArray(ctx, params)) {
+        JS_FreeValue(ctx, params);
+        return JS_ThrowTypeError(
+            ctx, "Tag descriptor must have 'parameters'");
+    }
+    len_v = JS_GetPropertyStr(ctx, params, "length");
+    if (JS_ToUint32(ctx, &n, len_v) || n > 32) {
+        JS_FreeValue(ctx, len_v);
+        JS_FreeValue(ctx, params);
+        return JS_ThrowTypeError(ctx, "invalid parameters");
+    }
+    JS_FreeValue(ctx, len_v);
+    for (i = 0; i < n; i++) {
+        JSValue el = JS_GetPropertyUint32(ctx, params, i);
+        const char *ts = JS_ToCString(ctx, el);
+        int bad = !ts || wasm_type_from_name(ts, &types[i]);
+        if (ts)
+            JS_FreeCString(ctx, ts);
+        JS_FreeValue(ctx, el);
+        if (bad) {
+            JS_FreeValue(ctx, params);
+            return JS_ThrowTypeError(
+                ctx, "invalid parameter type");
+        }
+    }
+    JS_FreeValue(ctx, params);
+    (void)sig;
+    tag = wasm_tag_new(types, (int)n);
+    if (!tag)
+        return JS_ThrowOutOfMemory(ctx);
+    w = wasm_wrap_tag(ctx, tag);
+    wasm_tag_unref(tag);
+    if (!w)
+        return JS_ThrowOutOfMemory(ctx);
+    return JS_DupValue(ctx, w->val);
+}
+static JSValue wasm_exn_ctor(JSContext *ctx,
+                             JSValueConst this_val, int argc,
+                             JSValueConst *argv)
+{
+    struct wasm_tag_wrap *tw;
+    struct wasm_exn_wrap *w;
+    WasmExn *exn;
+    WSlot args[32];
+    int i, n;
+    (void)this_val;
+    if (argc < 1 ||
+        !(tw = (struct wasm_tag_wrap *)JS_GetOpaque(
+              argv[0], wasm_tag_class)))
+        return JS_ThrowTypeError(ctx, "expected a Tag");
+    n = tw->tag->sig.nparams;
+    if (argc < 2 || !JS_IsArray(ctx, argv[1])) {
+        if (n)
+            return JS_ThrowTypeError(
+                ctx, "Exception payload array required");
+    } else {
+        JSValue len_v =
+            JS_GetPropertyStr(ctx, argv[1], "length");
+        uint32_t len = 0;
+        int bad = JS_ToUint32(ctx, &len, len_v);
+        JS_FreeValue(ctx, len_v);
+        if (bad || (int)len != n)
+            return JS_ThrowTypeError(
+                ctx, "Exception payload length mismatch");
+        for (i = 0; i < n; i++) {
+            JSValue el = JS_GetPropertyUint32(ctx, argv[1], i);
+            uint64_t v = 0;
+            int rc = wasm_val_from_js(
+                ctx, tw->tag->sig.params[i], el, &v);
+            JS_FreeValue(ctx, el);
+            if (rc)
+                return JS_EXCEPTION;
+            args[i].lo = v;
+            args[i].hi = 0;
+        }
+    }
+    exn = wasm_exn_new(tw->tag, args);
+    if (!exn)
+        return JS_ThrowOutOfMemory(ctx);
+    w = wasm_wrap_exn(ctx, exn);
+    wasm_exn_unref(exn);
+    if (!w)
+        return JS_ThrowOutOfMemory(ctx);
+    return JS_DupValue(ctx, w->val);
+}
+static JSValue wasm_exn_is_js(JSContext *ctx,
+                              JSValueConst this_val, int argc,
+                              JSValueConst *argv)
+{
+    struct wasm_exn_wrap *w =
+        (struct wasm_exn_wrap *)JS_GetOpaque(this_val,
+                                             wasm_exn_class);
+    struct wasm_tag_wrap *tw;
+    if (!w)
+        return JS_ThrowTypeError(ctx, "not an Exception");
+    if (argc < 1 ||
+        !(tw = (struct wasm_tag_wrap *)JS_GetOpaque(
+              argv[0], wasm_tag_class)))
+        return JS_ThrowTypeError(ctx, "expected a Tag");
+    return w->exn->tag == tw->tag ? JS_TRUE : JS_FALSE;
+}
+static JSValue wasm_exn_get_arg_js(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   int argc, JSValueConst *argv)
+{
+    struct wasm_exn_wrap *w =
+        (struct wasm_exn_wrap *)JS_GetOpaque(this_val,
+                                             wasm_exn_class);
+    struct wasm_tag_wrap *tw;
+    uint32_t idx;
+    WasmVal v;
+    if (!w)
+        return JS_ThrowTypeError(ctx, "not an Exception");
+    if (argc < 1 ||
+        !(tw = (struct wasm_tag_wrap *)JS_GetOpaque(
+              argv[0], wasm_tag_class)))
+        return JS_ThrowTypeError(ctx, "expected a Tag");
+    if (w->exn->tag != tw->tag)
+        return JS_ThrowTypeError(
+            ctx, "exception tag does not match");
+    if (argc < 2 || JS_ToUint32(ctx, &idx, argv[1]))
+        return JS_EXCEPTION;
+    if ((int)idx >= w->exn->nargs)
+        return JS_ThrowRangeError(
+            ctx, "exception argument index out of bounds");
+    v.type = tw->tag->sig.params[idx];
+    v.v = w->exn->args[idx].lo;
+    v.vhi = w->exn->args[idx].hi;
+    return wasm_val_to_js(ctx, &v);
+}
+
 /* ---------- Instance ---------- */
 static JSValue wasm_build_exports(JSContext *ctx,
                                   WasmInstance *inst)
@@ -1048,6 +1373,11 @@ static JSValue wasm_build_exports(JSContext *ctx,
         } else if (ex->kind == 2) {
             struct wasm_memory_wrap *w =
                 wasm_wrap_memory(ctx, inst->mems[ex->index]);
+            v = w ? JS_DupValue(ctx, w->val)
+                  : JS_ThrowOutOfMemory(ctx);
+        } else if (ex->kind == 4) {
+            struct wasm_tag_wrap *w =
+                wasm_wrap_tag(ctx, inst->tags[ex->index]);
             v = w ? JS_DupValue(ctx, w->val)
                   : JS_ThrowOutOfMemory(ctx);
         } else {
@@ -1184,6 +1514,18 @@ static JSValue wasm_instantiate_js(JSContext *ctx,
                                   "import is not a Memory");
             }
             vals[i].memory = mw->mem;
+        } else if (im->kind == 4) {
+            struct wasm_tag_wrap *tw =
+                (struct wasm_tag_wrap *)JS_GetOpaque(
+                    v, wasm_tag_class);
+            if (!tw) {
+                JS_FreeValue(ctx, v);
+                free(vals);
+                return wasm_throw(ctx, W.link_error_proto,
+                                  "LinkError",
+                                  "import is not a Tag");
+            }
+            vals[i].tag = tw->tag;
         } else {
             struct wasm_global_wrap *gw =
                 (struct wasm_global_wrap *)JS_GetOpaque(
@@ -1192,7 +1534,9 @@ static JSValue wasm_instantiate_js(JSContext *ctx,
                 vals[i].global = gw->glob;
             } else if (!im->gmut &&
                        im->gtype != WT_FUNCREF &&
-                       im->gtype != WT_EXTERNREF) {
+                       im->gtype != WT_EXTERNREF &&
+                       im->gtype != WT_V128 &&
+                       im->gtype != WT_EXNREF) {
                 /* plain value for immutable numeric global */
                 uint64_t init;
                 WasmGlobal *g;
@@ -1428,6 +1772,10 @@ void wasm_install_classes(JSContext *ctx, JSRuntime *rt)
     static const JSCFunctionListEntry instance_funcs[] = {
         JS_CGETSET_DEF("exports", wasm_instance_exports_get, 0),
     };
+    static const JSCFunctionListEntry exn_funcs[] = {
+        JS_CFUNC_DEF("is", 1, wasm_exn_is_js),
+        JS_CFUNC_DEF("getArg", 2, wasm_exn_get_arg_js),
+    };
     memset(&W, 0, sizeof W);
     W.ctx = ctx;
     if (!wasm_module_class) {
@@ -1437,6 +1785,8 @@ void wasm_install_classes(JSContext *ctx, JSRuntime *rt)
         JS_NewClassID(&wasm_table_class);
         JS_NewClassID(&wasm_global_class);
         JS_NewClassID(&wasm_func_class);
+        JS_NewClassID(&wasm_tag_class);
+        JS_NewClassID(&wasm_exn_class);
     }
 #define REG_CLASS(id, name, funcs, nfuncs, callfn)             \
     do {                                                       \
@@ -1458,6 +1808,8 @@ void wasm_install_classes(JSContext *ctx, JSRuntime *rt)
     REG_CLASS(wasm_global_class, "Global", global_funcs, 1, 0);
     REG_CLASS(wasm_func_class, "Function", 0, 0,
               wasm_func_call);
+    REG_CLASS(wasm_tag_class, "Tag", 0, 0, 0);
+    REG_CLASS(wasm_exn_class, "Exception", exn_funcs, 2, 0);
 #undef REG_CLASS
     glob = JS_GetGlobalObject(ctx);
     wa = JS_NewObject(ctx);
@@ -1507,6 +1859,16 @@ void wasm_install_classes(JSContext *ctx, JSRuntime *rt)
         ctx, ctor, "prototype",
         JS_GetClassProto(ctx, wasm_global_class));
     JS_SetPropertyStr(ctx, wa, "Global", ctor);
+    ctor = JS_NewCFunction2(ctx, wasm_tag_ctor, "Tag", 1,
+                            JS_CFUNC_constructor, 0);
+    JS_SetPropertyStr(ctx, ctor, "prototype",
+                      JS_GetClassProto(ctx, wasm_tag_class));
+    JS_SetPropertyStr(ctx, wa, "Tag", ctor);
+    ctor = JS_NewCFunction2(ctx, wasm_exn_ctor, "Exception",
+                            2, JS_CFUNC_constructor, 0);
+    JS_SetPropertyStr(ctx, ctor, "prototype",
+                      JS_GetClassProto(ctx, wasm_exn_class));
+    JS_SetPropertyStr(ctx, wa, "Exception", ctor);
     /* errors */
     JS_SetPropertyStr(ctx, wa, "CompileError",
                       wasm_make_error_ctor(
@@ -1556,6 +1918,61 @@ void wasm_install_classes(JSContext *ctx, JSRuntime *rt)
             "C.prototype=proto;"
             "Object.setPrototypeOf(C,Error);"
             "WA[n]=C;});"
+            /* single-threaded agent: wait never blocks */
+            "var waitFn=function(ta,i,v,t){"
+            "if(!(ta instanceof Int32Array)&&"
+            "!(typeof BigInt64Array!=='undefined'&&"
+            "ta instanceof BigInt64Array))"
+            "throw new TypeError('Atomics.wait requires "
+            "an Int32Array or BigInt64Array');"
+            "if(i<0||i>=ta.length)"
+            "throw new RangeError('index out of bounds');"
+            "var cur=ta[i];"
+            "var same=(typeof cur==='bigint')"
+            "?cur===BigInt(v):cur===(v|0);"
+            "if(!same)return 'not-equal';"
+            "if(t===undefined||t===Infinity)"
+            "throw new TypeError('Atomics.wait would block "
+            "the single-threaded agent');"
+            "return 'timed-out';};"
+            "if(typeof Atomics!=='undefined'){"
+            "Atomics.wait=waitFn;"
+            "Atomics.notify=function(){return 0;};"
+            "}else{"
+            "var chk=function(ta,i){"
+            "if(!ArrayBuffer.isView(ta)||ta instanceof "
+            "DataView||ta instanceof Float32Array||"
+            "ta instanceof Float64Array)"
+            "throw new TypeError('Atomics requires an "
+            "integer typed array');"
+            "if(i<0||i>=ta.length)"
+            "throw new RangeError('index out of bounds');};"
+            "var bin=function(f){return function(ta,i,v){"
+            "chk(ta,i);var o=ta[i];ta[i]=f(o,v);return o;};};"
+            "globalThis.Atomics={"
+            "load:function(ta,i){chk(ta,i);return ta[i];},"
+            "store:function(ta,i,v){chk(ta,i);ta[i]=v;"
+            "return ta[i];},"
+            "add:bin(function(o,v){return o+v;}),"
+            "sub:bin(function(o,v){return o-v;}),"
+            "and:bin(function(o,v){return o&v;}),"
+            "or:bin(function(o,v){return o|v;}),"
+            "xor:bin(function(o,v){return o^v;}),"
+            "exchange:bin(function(o,v){return v;}),"
+            "compareExchange:function(ta,i,e,r){chk(ta,i);"
+            "var o=ta[i];"
+            "var same=(typeof o==='bigint')"
+            "?o===BigInt(e):o===(e|0);"
+            "if(same)ta[i]=r;return o;},"
+            "isLockFree:function(n){"
+            "return n===1||n===2||n===4||n===8;},"
+            "wait:waitFn,"
+            "notify:function(){return 0;}};"
+            "}"
+            "if(typeof SharedArrayBuffer==='undefined'){"
+            "globalThis.SharedArrayBuffer=function(n){"
+            "return new ArrayBuffer(n);};"
+            "}"
             "})()";
         JSValue r = JS_Eval(ctx, shim, sizeof(shim) - 1,
                             "<wasm>", JS_EVAL_TYPE_GLOBAL);
@@ -1585,6 +2002,10 @@ void wasm_end_page(JSContext *ctx)
         wasm_global_unref(W.globals[i].glob);
     for (i = 0; i < W.nmodules; i++)
         wasm_module_unref(W.modules[i].mod);
+    for (i = 0; i < W.nexns; i++)
+        wasm_exn_unref(W.exns[i].exn);
+    for (i = 0; i < W.ntags; i++)
+        wasm_tag_unref(W.tags[i].tag);
     for (i = 0; i < W.nhostfns; i++) {
         JS_FreeValue(ctx, W.hostfns[i]->fn);
         free(W.hostfns[i]);

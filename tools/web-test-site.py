@@ -6271,6 +6271,122 @@ WebAssembly.compile(bytes).then(function (m) {
 });
 </script>
 </body></html>"""
+
+# WASM-S2 fixture: base64 of state/wasm-s2/fixture2.wasm
+# (SIMD ops, shared-memory atomics, tail calls,
+# exceptions) + fixture2b.wasm (JS-thrown Exception
+# caught in wasm).  Expected values node-verified.
+WASM2_PAGE = """<!DOCTYPE html>
+<html><head><title>Wasm2 Page</title></head>
+<body style="background:#201030;color:#ffffff">
+<h1>WebAssembly SIMD Threads</h1>
+<div id="out" style="font-size:40px">running</div>
+<script>
+function b64bytes(s) {
+  var T = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" +
+          "abcdefghijklmnopqrstuvwxyz0123456789+/";
+  var out = [], i, v = 0, bits = 0;
+  for (i = 0; i < s.length; i++) {
+    var c = T.indexOf(s[i]);
+    if (c < 0) continue;
+    v = (v << 6) | c; bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((v >> bits) & 255);
+    }
+  }
+  return new Uint8Array(out);
+}
+function ck(name, cond) {
+  console.log("WASM2 " + name + "=" + (cond ? "ok" : "FAIL"));
+}
+function throwsType(f) {
+  try { f(); } catch (e) { return e instanceof TypeError; }
+  return false;
+}
+try {
+  var bytes = b64bytes("AGFzbQEAAAABLgpgAX8Bf2ACf3wAYAF/AGAAAX9gAAF9YAF7AX9gAAF7YAJ/fwF/YAAAYAFpAWkDFxYDAwMEAwMFBgADAwMHAAAACAMDAwgJBAQBcAACBQQBAwEEDQUCAAEAAgYWAXsA/QwBAAAAAgAAAAMAAAAEAAAACwegAhYDbWVtAgADdGFnBAACdmcDAAhzaW1kLWFkZAAADHNpbWQtc2h1ZmZsZQABCHNpbWQtZG90AAIIc2ltZC1mMzIAAwxzaW1kLWJpdG1hc2sABAxzaW1kLXJlbGF4ZWQABQpzaW1kLXBhcmFtAAYLc2ltZC1yZXN1bHQABwxhdG9taWMtY291bnQACA5hdG9taWMtd2FpdC1uZQAJDmF0b21pYy13YWl0LXRvAAoNYXRvbWljLW5vdGlmeQALCXRhaWwtZGVlcAANDXRhaWwtaW5kaXJlY3QADwlleG4tY2F0Y2gAEQ1leG4tY2F0Y2gtYWxsABILZXhuLXJldGhyb3cAEwxleG4tdGhyb3ctanMAFAxleG4taWRlbnRpdHkAFQkHAQBBAAsBDgr4BBZEAQF7/QwBAAAAAgAAAAMAAAAEAAAA/QwKAAAAFAAAAB4AAAAoAAAA/a4BIQAgAP0bACAA/RsBaiAA/RsCIAD9GwNqags7AP0MAAECAwQFBgcICQoLDA0OD/0MAAAAAAAAAAAAAAAAAAAAAP0NDw4NDAsKCQgHBgUEAwIBAP0bAAssAP0MAQACAAMABAAFAAYABwAIAP0MBQAGAAcACAABAAIAAwAEAP26Af0bAAs2AP0MAACAPwAAAEAAAEBAAACAQP0MAAAgQQAAoEEAAPBBAAAgQv3mAUMAAAA//RP95AH9HwILKwD9DAUAAAABAAAABQAAAAEAAAD9DAMAAAADAAAAAwAAAAMAAAD9O/2kAQtXAP0MCgsMDQ4PEBESExQVFhcYGf0MA8gAAAAAAAAAAAAAAAAAAP2AAv0WAP0MCgsMDQ4PEBESExQVFhcYGf0MA8gAAAAAAAAAAAAAAAAAAP2AAv0WAWoLBwAgAP0bAAsUAP0MCQAAAAkAAAAJAAAACQAAAAspAQF/AkADQCABIABPDQFBAEEB/h4CABogAUEBaiEBDAALC0EA/hACAAsOAEEAQb+EPUJ//gECAAsRAEEAQQD+EAIAQuQA/gECAAsKAEEAQQX+AAIACxcAIABFBH8gAQUgAEEBayABIABqEgwLCwgAIABBABIMCxUAIABFBH9BKgUgAEEBa0EAEwAACwsGACAAEA4LBwBBzQAIAQsQAAJ/H0ABAAEAEBALQX8LCxIAAkAfQAECABAQC0F/DwtBBQsbAAJ/H0ABAAEAAmkfQAEDABAQCwALCgtBfwsLDwBBKkQAAAAAAAD4PwgACwQAIAAL");
+  var mod = new WebAssembly.Module(bytes);
+  var kinds = WebAssembly.Module.exports(mod).map(
+    function (x) { return x.kind; }).join(",");
+  ck("exports-tag", kinds.indexOf("tag") >= 0);
+  var inst = new WebAssembly.Instance(mod, {});
+  var e = inst.exports;
+  ck("simd-add", e["simd-add"]() === 110);
+  ck("simd-shuffle", e["simd-shuffle"]() === 0x0c0d0e0f);
+  ck("simd-dot", e["simd-dot"]() === 17);
+  ck("simd-f32", e["simd-f32"]() === 90.5);
+  ck("simd-bitmask", e["simd-bitmask"]() === 5);
+  ck("simd-relaxed", e["simd-relaxed"]() === 13);
+  ck("v128-param", throwsType(function () {
+    e["simd-param"](0); }));
+  ck("v128-result", throwsType(function () {
+    e["simd-result"](); }));
+  ck("v128-global", throwsType(function () {
+    return e.vg.value; }));
+  ck("atomic-count", e["atomic-count"](1000) === 1000);
+  ck("atomic-wait-ne", e["atomic-wait-ne"]() === 1);
+  ck("atomic-wait-to", e["atomic-wait-to"]() === 2);
+  ck("atomic-notify", e["atomic-notify"]() === 0);
+  ck("shared-buffer",
+     e.mem.buffer instanceof SharedArrayBuffer &&
+     e.mem.buffer.byteLength === 65536);
+  var ia = new Int32Array(e.mem.buffer);
+  ck("atomics-js", Atomics.load(ia, 0) === 1000 &&
+     Atomics.add(ia, 0, 5) === 1000 &&
+     Atomics.load(ia, 0) === 1005 &&
+     e["atomic-count"](0) === 1005 &&
+     Atomics.compareExchange(ia, 0, 1005, 7) === 1005 &&
+     Atomics.isLockFree(4) === true);
+  ck("atomics-wait",
+     Atomics.wait(ia, 0, 999, 0) === "not-equal" &&
+     Atomics.wait(ia, 0, 7, 0) === "timed-out" &&
+     Atomics.notify(ia, 0, 1) === 0 &&
+     throwsType(function () { Atomics.wait(ia, 0, 7); }));
+  ck("shared-ctor", throwsType(function () {
+    return new WebAssembly.Memory(
+      {initial: 1, shared: true}); }) &&
+    new WebAssembly.Memory(
+      {initial: 1, maximum: 2, shared: true})
+      .buffer instanceof SharedArrayBuffer);
+  var oldbuf = e.mem.buffer;
+  ck("shared-grow", e.mem.grow(1) === 1 &&
+     oldbuf.byteLength === 65536 &&
+     e.mem.buffer.byteLength === 131072 &&
+     new Int32Array(oldbuf)[0] === 7);
+  ck("tail-deep", e["tail-deep"](100000) === 705082704);
+  ck("tail-indirect", e["tail-indirect"](50000) === 42);
+  ck("exn-catch", e["exn-catch"]() === 77);
+  ck("exn-catch-all", e["exn-catch-all"]() === 5);
+  ck("exn-rethrow", e["exn-rethrow"]() === 77);
+  var throwOk = false;
+  try { e["exn-throw-js"](); } catch (ex) {
+    throwOk = ex instanceof WebAssembly.Exception &&
+      ex.is(e.tag) && ex.getArg(e.tag, 0) === 42 &&
+      ex.getArg(e.tag, 1) === 1.5;
+  }
+  ck("exn-throw-js", throwOk);
+  var tag = new WebAssembly.Tag({parameters: ["i32"]});
+  var ex2 = new WebAssembly.Exception(tag, [123]);
+  ck("tag-js", ex2.is(tag) && ex2.getArg(tag, 0) === 123 &&
+     throwsType(function () {
+       ex2.getArg(new WebAssembly.Tag(
+         {parameters: ["i32"]}), 0); }));
+  var bytes2 = b64bytes("AGFzbQEAAAABDANgAX8AYAAAYAABfwIXAgNlbnYDdGFnBAAAA2VudgRib29tAAEDAgECBwwBCGNhdGNoLWpzAAEKEgEQAAJ/H0ABAAAAEAALQX8LCw==");
+  var inst2 = new WebAssembly.Instance(
+    new WebAssembly.Module(bytes2),
+    {env: {tag: tag, boom: function () { throw ex2; }}});
+  ck("exn-catch-js", inst2.exports["catch-js"]() === 123);
+  ck("exnref-param", throwsType(function () {
+    e["exn-identity"](ex2); }));
+  document.getElementById("out").textContent =
+    "simd=" + e["simd-add"]() + " atomic=" + ia[0];
+} catch (err) {
+  console.log("WASM2 EXC " + err);
+}
+console.log("WASM2 DONE");
+</script>
+</body></html>"""
 VIDEO6 = """<!DOCTYPE html>
 <html><head><title>Video6 Page</title></head>
 <body>
@@ -30965,6 +31081,7 @@ ROUTES = {
                     "/video5.html": (200, VIDEO5),
                     "/video6.html": (200, VIDEO6),
                     "/wasm.html": (200, WASM_PAGE),
+                    "/wasm2.html": (200, WASM2_PAGE),
                     "/swpage.html": (200, SW_PAGE),
                     "/rtc.html": (200, RTC_PAGE),
     "/index.html": (200, INDEX),
