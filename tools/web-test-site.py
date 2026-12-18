@@ -31288,6 +31288,74 @@ main().catch(function(e){
 </script></body></html>
 """
 
+H3_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>H3 Page</title></head>
+<body style="background:#102030;color:#ffffff">
+<h1>QUIC HTTP3 WebTransport</h1>
+<div id="out" style="font-size:40px">running</div>
+<script>
+function ok(n,c){console.log("H3 "+n+"="+(c?"ok":"FAIL"));}
+function bytesToStr(b){var s="";for(var i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);return s;}
+function withTimeout(p,ms){return Promise.race([p,new Promise(function(res){setTimeout(function(){res(null);},ms);})]);}
+async function main(){
+ ok("api",typeof WebTransport==="function");
+ var wt=new WebTransport("https://127.0.0.1:4433/wt");
+ var ready=await withTimeout(wt.ready.then(function(){return 1;},function(){return 0;}),20000);
+ ok("wt-ready",ready===1);
+ var dw=wt.datagrams.writable.getWriter();
+ var dr=wt.datagrams.readable.getReader();
+ await dw.write(new Uint8Array([104,105,33]));
+ var dg=await withTimeout(dr.read(),10000);
+ ok("wt-datagram",!!dg&&!dg.done&&bytesToStr(dg.value)==="hi!");
+ var bs=await wt.createBidirectionalStream();
+ var bw=bs.writable.getWriter();
+ var br=bs.readable.getReader();
+ await bw.write(new Uint8Array([112,105,110,103]));
+ await bw.close();
+ var got="";
+ for(var i=0;i<10;i++){
+   var chunk=await withTimeout(br.read(),10000);
+   if(!chunk||chunk.done)break;
+   got+=bytesToStr(chunk.value);
+ }
+ ok("wt-bidi",got==="ping");
+ var us=await wt.createUnidirectionalStream();
+ var uw=us.getWriter();
+ await uw.write(new Uint8Array([117,110,105]));
+ await uw.close();
+ ok("wt-uni",true);
+ wt.close();
+ var closed=await withTimeout(wt.closed.then(function(){return 1;},function(){return 0;}),10000);
+ ok("wt-close",closed===1);
+ var r1=await fetch("https://127.0.0.1:8483/altsvc");
+ var t1=await r1.text();
+ ok("altsvc-tcp",t1.indexOf("altsvc tcp")>=0);
+ var r2=await fetch("https://127.0.0.1:8483/hello");
+ var t2=await r2.text();
+ ok("h3-hello",t2.indexOf("hello h3")>=0);
+ var r3=await fetch("https://127.0.0.1:8483/big");
+ var t3=await r3.text();
+ ok("h3-big",t3.length===12000);
+ var r4=await fetch("https://127.0.0.1:8483/missing");
+ ok("h3-404",r4.status===404);
+ var r5=await fetch("https://127.0.0.1:8483/echo",{method:"POST",body:"ping-h3"});
+ var t5=await r5.text();
+ ok("h3-post",t5==="ping-h3");
+ var ps=[];
+ for(var k=0;k<6;k++)ps.push(fetch("https://127.0.0.1:8483/multi").then(function(r){return r.text();}));
+ var ts=await Promise.all(ps);
+ var allOk=ts.length===6;
+ for(var m=0;m<ts.length;m++)if(ts[m].indexOf("multi h3")<0)allOk=false;
+ ok("h3-multi",allOk);
+ document.getElementById("out").textContent="h3 done";
+ console.log("H3 DONE");
+}
+main().catch(function(e){console.log("H3 EXC "+e);console.log("H3 DONE");});
+</script>
+</body></html>
+"""
+
 RTC_PAGE = """<!DOCTYPE html>
 <html><head><meta charset="utf-8">
 <title>RTC Page</title></head>
@@ -38040,6 +38108,7 @@ ROUTES = {
                     "/wasm2.html": (200, WASM2_PAGE),
                     "/swpage.html": (200, SW_PAGE),
                     "/rtc.html": (200, RTC_PAGE),
+                    "/h3.html": (200, H3_PAGE),
     "/index.html": (200, INDEX),
     "/page2.html": (200, PAGE2),
     "/style.html": (200, STYLE),

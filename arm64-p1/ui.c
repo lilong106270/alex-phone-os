@@ -3869,6 +3869,7 @@ static void uninstall_app(int slot)
 #include "anim_test_data.h"
 #include "tls.h"
 #include "http2.h" /* HTTP2-S1 */
+#include "quic.h" /* H3-S1 */
 #include "tls_root_ca.h"
 #include "tls_roots_pub.h"
 
@@ -4381,6 +4382,39 @@ static u8 net_udp_buf[2048];
 static int net_udp_len;
 static u16 net_udp_sport, net_udp_dport;
 static u32 net_udp_src; /* RTC-S1: v4 source of last UDP */
+/* H3-S1: datagram queue for high local ports (RTC
+   49152+, QUIC 49200+, origin 4433): the single slot
+   above drops bursts, QUIC flights are bursts.  DNS
+   keeps the single slot. */
+#define UDPQ_N 32
+#define UDPQ_CAP 1500
+static struct {
+    u32 src;
+    u16 sport, dport;
+    int len;
+    u8 data[UDPQ_CAP];
+} g_udpq[UDPQ_N];
+static int g_udpq_head, g_udpq_count;
+static void net_copy(u8 *dst, const u8 *src, int n);
+static void udpq_push(u32 src, u16 sport, u16 dport,
+                      const u8 *data, int len)
+{
+    int idx;
+    if (len > UDPQ_CAP)
+        len = UDPQ_CAP;
+    if (g_udpq_count >= UDPQ_N) {
+        /* drop oldest */
+        g_udpq_head = (g_udpq_head + 1) % UDPQ_N;
+        g_udpq_count--;
+    }
+    idx = (g_udpq_head + g_udpq_count) % UDPQ_N;
+    g_udpq[idx].src = src;
+    g_udpq[idx].sport = sport;
+    g_udpq[idx].dport = dport;
+    g_udpq[idx].len = len;
+    net_copy(g_udpq[idx].data, data, len);
+    g_udpq_count++;
+}
 static int g_udp6;         /* IPV6-S1: the last UDP
                               delivery arrived over IPv6
                               (its source is in
@@ -4590,6 +4624,7 @@ static void net_rx_frame(const u8 *f, int len)
         ip6_input(f + 14, len - 14, f + 6);
 }
 
+extern void h3_origin_tick(void); /* H3-S1 */
 static void net_pump(void)
 {
     struct vq *q = &g_netdev.q[0];
@@ -4609,6 +4644,11 @@ static void net_pump(void)
         if (id >= 0 && id < NET_RXN)
             net_rx_post(id);
     }
+    /* H3-S1: the loopback QUIC origin answers whenever
+       the network is pumped (blocking fetch waits
+       included); guarded against re-entry in h3.c */
+    if (g_net_ok)
+        h3_origin_tick();
 }
 
 static u64 net_deadline(int ms)
@@ -4676,6 +4716,37 @@ static int arp_resolve(u32 ip)
 static void ip_send2(u32 src, u32 dst, int proto, const u8 *pl, int len)
 {
     static u8 pkt[1540];
+    /* H3-S1: loopback delivery -- 127.0.0.1 and our own
+       address are delivered locally instead of ARPed
+       onto the wire (the guest-internal QUIC origin
+       and WebTransport loopback ride this).  A
+       dedicated buffer keeps a nested send (ICMP echo
+       reply) from overwriting the packet being
+       delivered; depth is capped. */
+    if (dst == 0x7f000001u ||
+        (g_my_ip && dst == g_my_ip)) {
+        static u8 lpkt[1540];
+        static int ldepth;
+        u8 *h = lpkt;
+        if (ldepth > 2 || len > 1500)
+            return;
+        h[0] = 0x45;
+        h[1] = 0;
+        put16be(h + 2, (u16)(20 + len));
+        put16be(h + 4, g_ip_id++);
+        put16be(h + 6, 0);
+        h[8] = 64;
+        h[9] = (u8)proto;
+        put16be(h + 10, 0);
+        put32be(h + 12, src);
+        put32be(h + 16, dst);
+        put16be(h + 10, cksum_done(cksum_acc(0, h, 20)));
+        net_copy(h + 20, pl, len);
+        ldepth++;
+        ip_input(lpkt, 20 + len);
+        ldepth--;
+        return;
+    }
     static const u8 bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     const u8 *dm;
     u8 *h = pkt;
@@ -4828,23 +4899,32 @@ static void ip_input(const u8 *p, int len)
         net_dhcp_len = ul;
         return;
     }
-    if (dst != g_my_ip && dst != 0xFFFFFFFFu)
+    if (dst != g_my_ip && dst != 0xFFFFFFFFu &&
+        dst != 0x7f000001u)
         return;
     if (proto == 1)
         icmp_input(src, pl, plen);
     else if (proto == 17) {
         int ul;
+        u16 dport;
         if (plen < 8)
             return;
         ul = get16be(pl + 4) - 8;
         if (ul < 0)
             ul = 0;
-        if (ul > (int)sizeof(net_udp_buf))
-            ul = sizeof(net_udp_buf);
         if (ul > plen - 8)
             ul = plen - 8;
+        dport = get16be(pl + 2);
+        if (dport >= 49152 || dport == 4433) {
+            /* H3-S1/RTC-S1 high ports: queued */
+            udpq_push(src, get16be(pl + 0), dport,
+                      pl + 8, ul);
+            return;
+        }
+        if (ul > (int)sizeof(net_udp_buf))
+            ul = sizeof(net_udp_buf);
         net_udp_sport = get16be(pl + 0);
-        net_udp_dport = get16be(pl + 2);
+        net_udp_dport = dport;
         net_udp_src = src;
         net_copy(net_udp_buf, pl + 8, ul);
         g_udp6 = 0; /* IPV6-S1: this delivery is v4 */
@@ -25590,6 +25670,8 @@ static int g_resp_cr_total;
    (plain http through the proxy) and tls_https_get
    (TLS-S1: the decrypted response is assembled into the
    same buffer, so both paths parse identically). */
+static void altsvc_learn(const char *url, const u8 *val,
+                         int vlen); /* H3-S1 */
 static int web_split_response(int total, char *loc, int loccap)
 {
     int i, hoff = -1, status = 0, blen;
@@ -25775,6 +25857,36 @@ body_framed:
                     v++;
                 cookie_set_one(g_ck_ctx_url,
                                net_httpbuf + v, p - v);
+            }
+            p += 2;
+        }
+    }
+    /* H3-S1: Alt-Svc discovery -- only https
+       responses teach the cache (altsvc_learn checks
+       the scheme of g_ck_ctx_url) */
+    if (g_ck_ctx_url[0]) {
+        int p = 0;
+        while (p + 1 < hoff &&
+               !(net_httpbuf[p] == '\r' &&
+                 net_httpbuf[p + 1] == '\n'))
+            p++;
+        p += 2;
+        while (p < hoff) {
+            int ls = p;
+            while (p + 1 < hoff &&
+                   !(net_httpbuf[p] == '\r' &&
+                     net_httpbuf[p + 1] == '\n'))
+                p++;
+            if (p == ls)
+                break;
+            if (p - ls > 8 &&
+                web_ci_word(net_httpbuf + ls,
+                            "alt-svc:", 8)) {
+                int v = ls + 8;
+                while (v < p && net_httpbuf[v] == ' ')
+                    v++;
+                altsvc_learn(g_ck_ctx_url,
+                             net_httpbuf + v, p - v);
             }
             p += 2;
         }
@@ -26629,6 +26741,336 @@ static void tix_hs_markers(const tls_conn *conn, u64 hs0)
     u_putc('\n');
 }
 
+
+u64 js_host_millis(void);
+int js_host_rtc_udp_send(int sport, unsigned dst, int dport,
+                         const unsigned char *data, int len);
+int js_host_rtc_udp_poll(int lport, unsigned *src, int *sport,
+                         unsigned char *buf, int cap);
+/* ================= H3-S1: HTTP/3 upgrade ============
+   Alt-Svc discovery (RFC 7838 subset): an Alt-Svc
+   header on an https response advertising h3 is
+   cached per origin (host, port) with its ma=
+   lifetime; the next fetch to that origin first
+   tries QUIC/HTTP3 (quic.h core, client role) to
+   the advertised port on the same host, with a
+   short deadline.  Failure before any response
+   byte falls back to the TCP path (h2/h1.1); a
+   POST is only sent after the QUIC handshake is
+   confirmed and is never resent after response
+   bytes.  Only https responses teach Alt-Svc (a
+   plain-http advertisement is never trusted for
+   upgrade).  The request text is the same HTTP/1.1
+   shape the TCP path builds; the response is
+   synthesized into net_httpbuf in HTTP/1.1 shape
+   for web_split_response, the HTTP2-S1 discipline.
+   In this sandbox the host refuses UDP, so a
+   public h3 origin cannot be reached from the
+   guest; the loopback origin (h3.c, 127.0.0.1:4433)
+   is the verified leg, public h3 is
+   environment-listed. */
+#define ALTSVC_N 8
+static struct {
+    char host[128];
+    int port;
+    int alt_port;
+    u64 expiry;
+} g_altsvc[ALTSVC_N];
+static int g_altsvc_next;
+
+static void altsvc_learn(const char *url, const u8 *val,
+                         int vlen)
+{
+    char host[320], name[128];
+    int port = 443, i, alt_port = 0, ma = 86400;
+    if (!web_starts_ci(url, "https://"))
+        return;
+    web_url_host(url, host, sizeof(host));
+    i = 0;
+    while (host[i] && host[i] != ':' && i < 127) {
+        name[i] = (char)web_lower((u8)host[i]);
+        i++;
+    }
+    name[i] = 0;
+    if (host[i] == ':') {
+        int p = 0;
+        i++;
+        while (host[i] >= '0' && host[i] <= '9')
+            p = p * 10 + (host[i++] - '0');
+        if (p > 0)
+            port = p;
+    }
+    /* find h3="..." (same-host form h3=":port" or
+       h3="host:port"; only the port is taken, the
+       connection stays on the origin host) */
+    for (i = 0; i + 4 < vlen; i++) {
+        if ((val[i] == 'h' || val[i] == 'H') &&
+            val[i + 1] == '3' && val[i + 2] == '=' &&
+            val[i + 3] == '"') {
+            int j = i + 4, last_colon = -1;
+            while (j < vlen && val[j] != '"') {
+                if (val[j] == ':')
+                    last_colon = j;
+                j++;
+            }
+            if (last_colon >= 0) {
+                int p = 0, k;
+                for (k = last_colon + 1; k < j; k++)
+                    if (val[k] >= '0' && val[k] <= '9')
+                        p = p * 10 + (val[k] - '0');
+                alt_port = p;
+            }
+            break;
+        }
+    }
+    if (!alt_port)
+        return;
+    for (i = 0; i + 3 < vlen; i++) {
+        if (val[i] == 'm' && val[i + 1] == 'a' &&
+            val[i + 2] == '=') {
+            int v = 0, j = i + 3;
+            while (j < vlen && val[j] >= '0' &&
+                   val[j] <= '9')
+                v = v * 10 + (val[j++] - '0');
+            ma = v;
+            break;
+        }
+    }
+    {
+        int slot = -1;
+        for (i = 0; i < ALTSVC_N; i++)
+            if (g_altsvc[i].port == port &&
+                s_eq(g_altsvc[i].host, name))
+                slot = i;
+        if (slot < 0) {
+            slot = g_altsvc_next;
+            g_altsvc_next = (g_altsvc_next + 1) % ALTSVC_N;
+        }
+        web_scopy(g_altsvc[slot].host, name, 128);
+        g_altsvc[slot].port = port;
+        g_altsvc[slot].alt_port = alt_port;
+        g_altsvc[slot].expiry = unix_now() + (u64)ma;
+        u_puts("UI WEB altsvc h3 host=");
+        u_puts(name);
+        u_puts(" port=");
+        u_dec((u64)port);
+        u_puts(" alt=");
+        u_dec((u64)alt_port);
+        u_putc('\n');
+    }
+}
+
+static int altsvc_lookup(const char *name, int port)
+{
+    char lower[128];
+    int i;
+    for (i = 0; name[i] && i < 127; i++)
+        lower[i] = (char)web_lower((u8)name[i]);
+    lower[i] = 0;
+    for (i = 0; i < ALTSVC_N; i++)
+        if (g_altsvc[i].port == port &&
+            s_eq(g_altsvc[i].host, lower) &&
+            unix_now() < g_altsvc[i].expiry)
+            return g_altsvc[i].alt_port;
+    return 0;
+}
+
+/* QUIC client for the fetch upgrade; static so the
+   config pointer stays live (CONN-S1 discipline) */
+static struct q_conn g_h3_conn;
+static struct q_cfg g_h3_cfg;
+static char g_h3_srvname[256];
+static u32 g_h3_dst;
+static int g_h3_dport;
+#define H3_CLIENT_PORT 49210
+
+static int h3_send_dgram(void *io, const u8 *buf, int len)
+{
+    (void)io;
+    return js_host_rtc_udp_send(H3_CLIENT_PORT, g_h3_dst,
+                                g_h3_dport, buf, len) < 0
+               ? -1 : 0;
+}
+static long long h3_now_epoch(void *io)
+{
+    (void)io;
+    return (long long)unix_now();
+}
+
+/* try one https fetch over HTTP/3.  Returns the
+   web_split_response result on success, -3 when the
+   attempt failed before any response byte (caller
+   falls back to TCP), -2 on hard failure after
+   bytes (POST never resent). */
+static int h3_fetch(const char *url, const char *name,
+                    const char *host, const char *path,
+                    u32 dst, int alt_port,
+                    char *loc, int loccap)
+{
+    static char req[2048];
+    const char *s;
+    int n = 0, i;
+    long sid;
+    u64 dl;
+    int resp_len = 0, status = 0, rc;
+    /* request text, same shape as the TCP path */
+    for (s = g_fetch_method == 1 ? "POST " : "GET "; *s;
+         s++)
+        req[n++] = *s;
+    for (s = path; *s && n < 1100; s++)
+        req[n++] = *s;
+    for (s = " HTTP/1.1\r\nHost: "; *s; s++)
+        req[n++] = *s;
+    for (s = host; *s; s++)
+        req[n++] = *s;
+    for (s = "\r\n"; *s; s++)
+        req[n++] = *s;
+    if (g_fetch_method == 0)
+        n = web_range_hdr(req, n, (int)sizeof(req));
+    {
+        static char ckh[1024];
+        int cl = cookie_header(url, ckh, (int)sizeof(ckh));
+        if (cl > 0 && n + cl + 12 < (int)sizeof(req) - 40) {
+            int k;
+            for (s = "Cookie: "; *s; s++)
+                req[n++] = *s;
+            for (k = 0; k < cl; k++)
+                req[n++] = ckh[k];
+            req[n++] = '\r';
+            req[n++] = '\n';
+        }
+    }
+    if (g_fetch_method == 1) {
+        char tmp[8];
+        int tl = 0, v = g_fetch_body_len;
+        for (s = "Content-Type: "; *s; s++)
+            req[n++] = *s;
+        for (s = g_fetch_ctype[0] ? g_fetch_ctype
+                 : "application/x-www-form-urlencoded";
+             *s; s++)
+            req[n++] = *s;
+        for (s = "\r\nContent-Length: "; *s; s++)
+            req[n++] = *s;
+        if (v == 0)
+            tmp[tl++] = '0';
+        while (v) {
+            tmp[tl++] = (char)('0' + v % 10);
+            v /= 10;
+        }
+        while (tl > 0)
+            req[n++] = tmp[--tl];
+        req[n++] = '\r';
+        req[n++] = '\n';
+    }
+    n = web_extra_hdr(req, n, (int)sizeof(req));
+    for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
+             "Connection: keep-alive\r\n\r\n"; *s; s++)
+        req[n++] = *s;
+    if (g_fetch_method == 1) {
+        int k;
+        if (n + g_fetch_body_len > (int)sizeof(req) - 1)
+            return -3;
+        for (k = 0; k < g_fetch_body_len; k++)
+            req[n++] = g_fetch_body[k];
+    }
+    req[n] = 0;
+
+    g_h3_dst = dst;
+    g_h3_dport = alt_port;
+    {
+        int z;
+        u8 *zp = (u8 *)&g_h3_cfg;
+        for (z = 0; z < (int)sizeof g_h3_cfg; z++)
+            zp[z] = 0;
+    }
+    g_h3_cfg.is_server = 0;
+    g_h3_cfg.io = 0;
+    g_h3_cfg.send_dgram = h3_send_dgram;
+    g_h3_cfg.rand_bytes = tls_rng_bytes;
+    g_h3_cfg.now_epoch = h3_now_epoch;
+    web_scopy(g_h3_srvname, name, (int)sizeof(g_h3_srvname));
+    g_h3_cfg.server_name = g_h3_srvname;
+    g_h3_cfg.root_der = TLS_ROOT_CA_DER;
+    g_h3_cfg.root_der_len = TLS_ROOT_CA_LEN;
+    g_h3_cfg.roots_blob = TLS_PUB_ROOTS_BLOB;
+    g_h3_cfg.roots_off = TLS_PUB_ROOTS_OFF;
+    g_h3_cfg.roots_len = TLS_PUB_ROOTS_LEN;
+    g_h3_cfg.roots_count = TLS_PUB_ROOTS_COUNT;
+    q_conn_init(&g_h3_conn, &g_h3_cfg);
+    g_h3_conn.now_ms = js_host_millis();
+    /* handshake, short deadline: Alt-Svc is a hint,
+       not a commitment */
+    dl = net_deadline(4000);
+    while (g_h3_conn.state == 1 && rd_cntpct() < dl) {
+        u8 buf[1600];
+        unsigned src;
+        int sport, m;
+        net_pump();
+        while ((m = js_host_rtc_udp_poll(H3_CLIENT_PORT,
+                    &src, &sport, buf,
+                    sizeof buf)) > 0)
+            q_feed_datagram(&g_h3_conn, buf, m,
+                            js_host_millis());
+        q_tick(&g_h3_conn, js_host_millis());
+    }
+    if (g_h3_conn.state != 2) {
+        u_puts("UI WEB h3 fallback host=");
+        u_puts(name);
+        u_puts(" stage=handshake\n");
+        return -3;
+    }
+    sid = q_h3_request(&g_h3_conn, (const u8 *)req, n,
+                       net_httpbuf, NET_HTTP_CAP);
+    if (sid < 0) {
+        u_puts("UI WEB h3 fallback host=");
+        u_puts(name);
+        u_puts(" stage=request\n");
+        q_close(&g_h3_conn, 0, "h3 request failed");
+        return -3;
+    }
+    dl = net_deadline(15000);
+    rc = 0;
+    while (rd_cntpct() < dl) {
+        u8 buf[1600];
+        unsigned src;
+        int sport, m;
+        net_pump();
+        while ((m = js_host_rtc_udp_poll(H3_CLIENT_PORT,
+                    &src, &sport, buf,
+                    sizeof buf)) > 0)
+            q_feed_datagram(&g_h3_conn, buf, m,
+                            js_host_millis());
+        q_tick(&g_h3_conn, js_host_millis());
+        rc = q_h3_poll(&g_h3_conn, (u64)sid, &resp_len,
+                       &status);
+        if (rc != 0)
+            break;
+    }
+    u_puts("UI WEB h3 stream id=");
+    u_dec((u64)sid);
+    u_puts(" status=");
+    u_dec((u64)status);
+    u_puts(" bytes=");
+    u_dec((u64)resp_len);
+    u_puts(" host=");
+    u_puts(name);
+    u_putc('\n');
+    if (rc != 1 || resp_len == 0) {
+        q_close(&g_h3_conn, 0, "h3 exchange failed");
+        if (resp_len == 0 && g_fetch_method == 0)
+            return -3;
+        if (resp_len == 0)
+            return -3; /* POST sent only post-handshake;
+                          no response byte: origin did
+                          not answer, TCP retry is the
+                          documented safety valve */
+        return -2;
+    }
+    (void)i;
+    q_close(&g_h3_conn, 0, "h3 done");
+    return web_split_response(resp_len, loc, loccap);
+}
+
 static int tls_https_get(const char *url, char *loc, int loccap)
 {
     char host[320], name[256];
@@ -26751,6 +27193,51 @@ static int tls_https_get(const char *url, char *loc, int loccap)
                                 &have4, &have6);
             if (!rfam)
                 route_mark = 1;
+        }
+    }
+
+    /* H3-S1: Alt-Svc upgrade attempt -- a cached h3
+       advertisement for this origin gets a QUIC try
+       before the TCP claim/connect path when we have
+       a direct IPv4 route or an IP-literal host (the
+       loopback origin leg).  Failure before response
+       bytes falls through to TCP untouched. */
+    if (!lit6) {
+        int alt_port = altsvc_lookup(name, port);
+        u32 h3dst = 0;
+        if (alt_port && rfam == 4)
+            h3dst = dip;
+        else if (alt_port && web_host_is_ip4(name)) {
+            unsigned a, b, c, d;
+            const char *q = name;
+            int part, ok = 1;
+            u32 v = 0;
+            for (part = 0; part < 4 && ok; part++) {
+                int num = 0, digits = 0;
+                while (*q >= '0' && *q <= '9') {
+                    num = num * 10 + (*q++ - '0');
+                    digits++;
+                }
+                if (!digits || num > 255)
+                    ok = 0;
+                v = (v << 8) | (u32)num;
+                if (part < 3) {
+                    if (*q != '.')
+                        ok = 0;
+                    q++;
+                }
+            }
+            (void)a; (void)b; (void)c; (void)d;
+            if (ok)
+                h3dst = v;
+        }
+        if (alt_port && h3dst) {
+            int hr = h3_fetch(url, name, host, path,
+                              h3dst, alt_port, loc,
+                              loccap);
+            if (hr != -3)
+                return hr;
+            /* fall through to TCP */
         }
     }
 
@@ -30104,12 +30591,134 @@ static void jsf_tls_arm(struct jsf_job *j)
     tj->resp_pool = -1;
 }
 
+
+/* H3-S1: Alt-Svc upgrade on the JS fetch engine path.
+   When the origin has a cached h3 advertisement and
+   is an IP literal (the engine decides direct routes
+   inside the session layer; the serial path covers
+   named direct-v4 origins), run the QUIC exchange
+   synchronously -- the same blocking shape the
+   serial walk uses -- and deliver.  Failure before
+   response bytes returns 0 and the TCP session
+   launches untouched.  GET/POST only. */
+static int jsf_h3_try(struct jsf_job *j)
+{
+    char host[320], name[256];
+    static char path[WEB_URL_MAX];
+    static char loc[WEB_URL_MAX], nxt[WEB_URL_MAX];
+    int port = 443, alt_port, st, i;
+    u32 dst = 0;
+    const char *s;
+    if (!web_starts_ci(j->cur, "https://"))
+        return 0;
+    if (!s_eq(j->method, "GET") && !s_eq(j->method, "POST"))
+        return 0;
+    web_url_host(j->cur, host, sizeof(host));
+    i = 0;
+    while (host[i] && host[i] != ':' && i < 255) {
+        name[i] = host[i];
+        i++;
+    }
+    name[i] = 0;
+    if (host[i] == ':') {
+        int p = 0;
+        i++;
+        while (host[i] >= '0' && host[i] <= '9')
+            p = p * 10 + (host[i++] - '0');
+        if (p > 0)
+            port = p;
+    }
+    if (!web_host_is_ip4(name))
+        return 0;
+    alt_port = altsvc_lookup(name, port);
+    if (!alt_port)
+        return 0;
+    {
+        const char *q = name;
+        int part;
+        u32 v = 0;
+        for (part = 0; part < 4; part++) {
+            int num = 0;
+            while (*q >= '0' && *q <= '9')
+                num = num * 10 + (*q++ - '0');
+            v = (v << 8) | (u32)num;
+            if (part < 3)
+                q++;
+        }
+        dst = v;
+    }
+    s = j->cur + 8;
+    while (*s && *s != '/')
+        s++;
+    web_scopy(path, *s ? s : "/", WEB_URL_MAX);
+    /* arm the serial fetch globals h3_fetch builds from */
+    g_fetch_method = j->post ? 1 : 0;
+    g_fetch_body_len = 0;
+    if (j->post && j->blen > 0) {
+        int k;
+        for (k = 0; k < j->blen && k < WEB_FBODY_MAX - 1; k++)
+            g_fetch_body[k] = j->body[k];
+        g_fetch_body[k] = 0;
+        g_fetch_body_len = k;
+    }
+    web_scopy(g_fetch_ctype, j->ctype,
+              (int)sizeof(g_fetch_ctype));
+    web_scopy(g_req_extra_hdrs, j->hdrs,
+              (int)sizeof(g_req_extra_hdrs));
+    web_scopy(g_ck_ctx_url, j->cur, WEB_URL_MAX);
+    st = h3_fetch(j->cur, name, host, path, dst, alt_port,
+                  loc, (int)sizeof(loc));
+    g_fetch_method = 0;
+    g_fetch_body_len = 0;
+    g_fetch_ctype[0] = 0;
+    g_req_extra_hdrs[0] = 0;
+    if (st == -3)
+        return 0; /* TCP fallback, untouched */
+    if (st >= 300 && st < 400 && loc[0] &&
+        j->hops < JSF_MAXHOPS &&
+        web_resolve(j->cur, loc, nxt) == 0) {
+        if (st == 301 || st == 302 || st == 303) {
+            j->post = 0;
+            web_scopy(j->method, "GET",
+                      (int)sizeof(j->method));
+            j->blen = 0;
+            j->ctype[0] = 0;
+        }
+        web_scopy(j->cur, nxt, WEB_URL_MAX);
+        j->hops++;
+        j->slot = -1;
+        j->phase = 0;
+        jsf_tls_arm(j);
+        jsf_stream_reset(j);
+        return 1;
+    }
+    {
+        int id = j->id;
+        int streamed = j->st_head;
+        int broken = j->st_broken;
+        if (st < 0) {
+            jsf_fail(j, "why=h3");
+            return 1;
+        }
+        jsf_free(j);
+        jsf_marker("done", id, "via=h3");
+        if (streamed)
+            js_net_end(id, broken ? -1 : st);
+        else
+            js_net_deliver(id, st, g_http_body, g_http_len,
+                           g_resp_hdrs, g_resp_hdrs_len);
+    }
+    return 1;
+}
+
 /* claim a free pool session for a queued https job
    (pool slot and TC slot are the same index; a slot
    counts as free exactly as in tls_par_run) */
 static int jsf_tls_launch(struct jsf_job *j)
 {
     int s;
+    if (jsf_h3_try(j))
+        return 1;
     /* CONN-S1: claim a parked session for this origin
        before opening anything new */
     if (tls_sess_try_claim(&j->tj, -1)) {
@@ -64323,8 +64932,28 @@ int js_host_rtc_udp_send(int sport, unsigned dst, int dport,
 int js_host_rtc_udp_poll(int lport, unsigned *src, int *sport,
                          unsigned char *buf, int cap)
 {
-    int n;
+    int n, i;
     net_pump();
+    /* H3-S1: queued high-port datagrams first */
+    for (i = 0; i < g_udpq_count; i++) {
+        int idx = (g_udpq_head + i) % UDPQ_N;
+        if (g_udpq[idx].dport != (u16)lport)
+            continue;
+        n = g_udpq[idx].len;
+        if (n > cap)
+            n = cap;
+        net_copy(buf, g_udpq[idx].data, n);
+        *src = g_udpq[idx].src;
+        *sport = g_udpq[idx].sport;
+        /* remove idx, preserving order */
+        for (; i + 1 < g_udpq_count; i++) {
+            int a = (g_udpq_head + i) % UDPQ_N;
+            int b = (g_udpq_head + i + 1) % UDPQ_N;
+            g_udpq[a] = g_udpq[b];
+        }
+        g_udpq_count--;
+        return n;
+    }
     if (net_udp_len <= 0 || g_udp6 ||
         net_udp_dport != (u16)lport)
         return 0;

@@ -1876,6 +1876,10 @@ extern void *wasm_live_table(int *size);
 extern void rtc_install(JSContext *ctx, JSValue glob);
 extern void rtc_end_page(void);
 extern void rtc_tick(void);
+/* H3-S1: WebTransport + loopback H3 origin (h3.c) */
+extern void h3_install(JSContext *ctx, JSValue glob);
+extern void h3_end_page(void);
+extern void h3_tick(void);
 extern void *rtc_live_table(int *size);
 extern void *rtc_evq_table(int *size);
 int js_deadline_exceeded(void)
@@ -17364,6 +17368,8 @@ static void js_install_globals(JSContext *ctx)
         js_sw_install_globals(ctx, glob, nav);
         /* RTC-S1: RTCPeerConnection + data channels */
         rtc_install(ctx, glob);
+        /* H3-S1: WebTransport */
+        h3_install(ctx, glob);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -18760,6 +18766,7 @@ void js_end_page(void)
         wasm_end_page(g_ctx);
         js_sw_end_page(); /* SW-S1 */
         rtc_end_page(); /* RTC-S1 */
+        h3_end_page(); /* H3-S1 */
         webgpu_end_page(g_ctx); /* WEBGPU-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
@@ -19131,6 +19138,8 @@ void js_tick(void)
     /* RTC-S1: advance peer connections (ICE/DTLS/SCTP),
        settle their promises, fire queued events */
     rtc_tick();
+    /* H3-S1: advance WebTransport + loopback origin */
+    h3_tick();
     if (g_js_nav_set)
         return;
     /* FETCH-S1: settle requests abort() marked during

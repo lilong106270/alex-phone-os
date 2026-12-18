@@ -34944,6 +34944,184 @@ def main_rtc():
     return rc
 
 
+def main_h3():
+    """H3-S1: QUIC + HTTP/3 + WebTransport subset.
+
+    One boot, /h3.html: WebTransport to the guest-
+    internal loopback origin (127.0.0.1:4433, QUIC v1
+    + TLS 1.3 + HTTP/3 extended CONNECT, datagram and
+    bidi/uni stream echo), then Alt-Svc discovery:
+    fetch https://127.0.0.1:8483/altsvc over TCP TLS
+    (Node fixture advertising h3=":4433"), subsequent
+    fetches upgrade to HTTP/3 against the loopback
+    origin (hello/big/404/POST echo/6 parallel).
+    Public QUIC is environment-listed (sandbox host
+    refuses UDP), never claimed.  12 fixture checks.
+    Evidence: logs/parallel-h3-serial.log,
+    results/parallel-h3-page.png.
+    """
+    tag = "parallel-h3"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    fixlog = os.path.join(ROOT, "logs", f"{tag}-altsvc.log")
+    for p in (proxylog, sitelog, fixlog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=240):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    try:
+        procs.append(subprocess.Popen(
+            [sys.executable,
+             os.path.join(ROOT, "tools", "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL))
+        procs.append(subprocess.Popen(
+            [sys.executable,
+             os.path.join(ROOT, "tools", "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL))
+        procs.append(subprocess.Popen(
+            ["node",
+             os.path.join(ROOT, "tools",
+                          "h3-altsvc-fixture.js"),
+             fixlog, "8483"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL))
+        for port in (8126, 8130, 8483):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 + "
+                     "altsvc :8483 up")
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "127.0.0.1:8130/h3.html")
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != "H3 Page":
+            raise RuntimeError(f"title {m.get('title')!r}")
+        if not wait_marker(off, "UI JS log H3 DONE"):
+            raise RuntimeError("H3 DONE missing")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "UI JS log H3 " in ln
+                 and ("=FAIL" in ln or "EXC" in ln)]
+        if fails:
+            raise RuntimeError(f"fixture failures: {fails}")
+        oks = sum(1 for ln in chunk.splitlines()
+                  if "UI JS log H3 " in ln
+                  and ln.rstrip().endswith("=ok"))
+        if oks != 12:
+            raise RuntimeError(f"{oks} H3 ok lines, want 12")
+        steps.append("12 fixture checks ok")
+        for needle in ("UI H3 wt ready",
+                       "UI WEB altsvc h3",
+                       "UI WEB h3 stream"):
+            if needle not in chunk:
+                raise RuntimeError(f"marker {needle} missing")
+        steps.append("wt/altsvc/h3 markers present")
+        time.sleep(0.5)
+        ppm = "/tmp/parallel-h3-page.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(
+            RESULTS, "parallel-h3-page.png"))
+        steps.append("screenshot saved")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    print("UI DRIVE H3 " + ("PASS" if rc == 0 else "FAIL"))
+    for s_ in steps:
+        print(" -", s_)
+    return rc
+
+
 def main_anim():
     """ANIM-S1: APNG + animated WebP in browser+gallery.
 
@@ -41145,6 +41323,8 @@ if __name__ == "__main__":
         sys.exit(main_sw())
     if len(sys.argv) > 1 and sys.argv[1] == "rtc":
         sys.exit(main_rtc())
+    if len(sys.argv) > 1 and sys.argv[1] == "h3":
+        sys.exit(main_h3())
     if len(sys.argv) > 1 and sys.argv[1] == "http2":
         sys.exit(main_http2())
     if len(sys.argv) > 1 and sys.argv[1] == "media3":
