@@ -1891,7 +1891,9 @@ int js_deadline_exceeded(void)
     return 0;
 }
 extern JSValue webgl_get_context(JSContext *ctx, int node,
-                                 JSValueConst canvas_el);
+                                 JSValueConst canvas_el,
+                                 JSValueConst attrs, int is2);
+extern int webgl_context_kind(int node);
 /* WEBGPU-S1: WebGPU software subset (webgpu.c) */
 extern void webgpu_install_classes(JSContext *ctx,
                                    JSRuntime *rt);
@@ -5684,14 +5686,23 @@ static JSValue js_el_get_context(JSContext *ctx,
         return JS_NULL;
     type = JS_ToCString(ctx, argv[0]);
     if (type && (strcmp(type, "webgl") == 0 ||
-                 strcmp(type, "experimental-webgl") == 0)) {
+                 strcmp(type, "experimental-webgl") == 0 ||
+                 strcmp(type, "webgl2") == 0)) {
+        int is2 = strcmp(type, "webgl2") == 0;
+        int kind;
         JS_FreeCString(ctx, type);
         if (node >= JS_DOM_MAXNODES)
             return JS_NULL;
-        /* a canvas already in 2d mode stays 2d */
+        /* canvas mode is exclusive: 2d/webgpu/other
+           webgl version wins */
         if (g_cx_filled[node] || webgpu_has_context(node))
             return JS_NULL;
-        return webgl_get_context(ctx, node, t);
+        kind = webgl_context_kind(node);
+        if (kind && kind != (is2 ? 2 : 1))
+            return JS_NULL;
+        return webgl_get_context(
+            ctx, node, t,
+            argc > 1 ? argv[1] : JS_UNDEFINED, is2);
     }
     if (type && strcmp(type, "webgpu") == 0) {
         JS_FreeCString(ctx, type);

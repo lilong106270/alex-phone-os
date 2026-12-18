@@ -1,4 +1,4 @@
-# Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-19）
+# Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-18）
 
 **残余**：SIMD/threads/tail-call/exceptions 已由 WASM-S2 销账（见文末节）；GC/memory64/multi-memory/typed-ref 子类型区分明示不支持（compile error）；无 JIT 纯解释器；streaming MIME 不校验、非真流式编译（arrayBuffer 全量后编译）；plain callable 作 funcref 时建空签名 host func（call_indirect 类型检查可能不匹配）；无 finalizer 中途丢引用导航回收；客机内存 cap 256 页、调用深度 512、externref 1024 等上限如上；WebAssembly.compile 异步为同步编译后 resolve（不阻塞口径明标）。**无新包**（商店仍 23 包、邮箱 mail 1.4）。**浏览器面：WebAssembly MVP＋常用 post-MVP 解释器与 JS API 子集落地，SIMD/threads/GC 明示不支持。**
 

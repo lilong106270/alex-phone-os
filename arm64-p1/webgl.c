@@ -1,4 +1,5 @@
-/* webgl.c — WEBGL-S1: WebGL 1.0 software subset for the
+/* webgl.c — WEBGL-S1 + WEBGL2-S1: WebGL 1.0 / 2.0
+ * software subsets for the
  * phone browser. Compiled in the float group with
  * jsrun.c (no -mgeneral-regs-only); ui.c stays integer
  * and only receives finished RGBA rows through
@@ -34,13 +35,36 @@
  *    units, textures <= 1024x1024, buffers <= 4 MiB
  *    each; exceeding a cap is a GL error / compile
  *    error, stated at the call site.
- *  - no antialiasing (single sample), no stencil
- *    (stencil buffer requests are accepted, stencil
- *    ops are no-ops returning pass - stated), no
- *    extensions (getExtension returns null),
- *    preserveDrawingBuffer is honoured by simply
+ *  - preserveDrawingBuffer is honoured by simply
  *    never auto-clearing (the buffer persists until
  *    the page ends or the canvas resizes).
+ *
+ * WEBGL2-S1 adds, in the same file: getContext('webgl2')
+ * with a GLSL ES 3.00 subset (in/out, layout(location),
+ * flat interpolation, texture/textureLod/texelFetch/
+ * textureSize/textureProj, uint + bitwise ops,
+ * gl_VertexID/gl_InstanceID, uniform blocks with std140
+ * layout feeding UBOs, integer + 3D + depth samplers),
+ * VAOs, instancing, transform feedback, MRT (4 colour
+ * attachments), 3D textures, integer textures, MSAA
+ * renderbuffers (2x supersample storage, box resolve on
+ * blit), sampler/query/sync objects, and the WEBGL-S1
+ * residuals: stencil buffer + ops, mipmaps (generate +
+ * trilinear, per-triangle LOD approximation stated),
+ * antialias via 2x supersampling when requested
+ * (default off in this software renderer - stated
+ * deviation), bindAttribLocation honoured, and a real
+ * extension subset (OES_vertex_array_object,
+ * ANGLE_instanced_arrays, WEBGL_draw_buffers,
+ * WEBGL_depth_texture, OES_element_index_uint,
+ * WEBGL_debug_renderer_info,
+ * EXT_texture_filter_anisotropic with max 1).
+ * Stated non-goals: derivatives (dFdx/dFdy/fwidth are a
+ * compile error), samplerCube/2DArray, structs,
+ * non-square matrices, float/half-float texture storage
+ * precision (uploaded converted to RGBA8; integer and
+ * depth textures keep exact storage), anisotropic
+ * filtering beyond 1, MSAA beyond 4 samples (2x2 grid).
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -94,6 +118,8 @@ extern void dom_canvas_put_pixels(int node, int x, int y,
 
 /* type encoding: base in low bits, shape above.
    base: 0 void 1 bool 2 int 3 float 4 sampler2D
+         5 uint 6 sampler3D 7 isampler2D 8 usampler2D
+         9 isampler3D 10 usampler3D
    shape: 0 scalar 1 vec2 2 vec3 3 vec4 4 mat2 5 mat3
           6 mat4 ; arrays carry a length separately */
 #define GT_VOID 0
@@ -101,6 +127,25 @@ extern void dom_canvas_put_pixels(int node, int x, int y,
 #define GT_INT 2
 #define GT_FLOAT 3
 #define GT_SAMP 4
+#define GT_UINT 5
+#define GT_SAMP3 6
+#define GT_ISAMP 7
+#define GT_USAMP 8
+#define GT_ISAMP3 9
+#define GT_USAMP3 10
+static int gt_is_sampler(int t) { return (t & 15) >= 4 && (t & 15) != 5; }
+static int gt_sampler_result_base(int t)
+{
+    int b = t & 15;
+    if (b == GT_ISAMP || b == GT_ISAMP3) return GT_INT;
+    if (b == GT_USAMP || b == GT_USAMP3) return GT_UINT;
+    return GT_FLOAT;
+}
+static int gt_sampler_is_3d(int t)
+{
+    int b = t & 15;
+    return b == GT_SAMP3 || b == GT_ISAMP3 || b == GT_USAMP3;
+}
 #define GT(base, shape) ((base) | ((shape) << 4))
 #define GT_BASE(t) ((t) & 15)
 #define GT_SHAPE(t) ((t) >> 4)
@@ -172,18 +217,27 @@ static int gt_is_vec(int t)
 }
 static const char *gt_name(int t)
 {
-    static const char *names[] = {
+    static const char *scal[] = {
         "void", "bool", "int", "float", "sampler2D",
-        "?", "bvec2", "ivec2", "vec2", "?",
-        "?", "bvec3", "ivec3", "vec3", "?",
-        "?", "bvec4", "ivec4", "vec4", "?",
-        "?", "?", "?", "mat2", "?",
-        "?", "?", "?", "mat3", "?",
-        "?", "?", "?", "mat4", "?"
+        "uint", "sampler3D", "isampler2D", "usampler2D",
+        "isampler3D", "usampler3D"
     };
-    if (t < 0 || t > 34)
-        return "?";
-    return names[t];
+    static const char *vecs[4][4] = {
+        { "?", "bvec2", "bvec3", "bvec4" },
+        { "?", "ivec2", "ivec3", "ivec4" },
+        { "?", "vec2", "vec3", "vec4" },
+        { "?", "uvec2", "uvec3", "uvec4" }
+    };
+    int b = GT_BASE(t), sh = GT_SHAPE(t);
+    if (sh == 0)
+        return b <= 10 ? scal[b] : "?";
+    if (sh >= 4)
+        return sh == 4 ? "mat2" : sh == 5 ? "mat3" : "mat4";
+    if (b == GT_BOOL) return vecs[0][sh];
+    if (b == GT_INT) return vecs[1][sh];
+    if (b == GT_FLOAT) return vecs[2][sh];
+    if (b == GT_UINT) return vecs[3][sh];
+    return "?";
 }
 
 /* ---- lexer ---- */
@@ -195,13 +249,16 @@ enum {
     TK_ASSIGN, TK_PLUSEQ, TK_MINUSEQ, TK_STAREQ,
     TK_SLASHEQ, TK_PERCENTEQ, TK_EQ, TK_NE, TK_LT,
     TK_GT, TK_LE, TK_GE, TK_ANDAND, TK_OROR, TK_BANG,
-    TK_QUESTION, TK_COLON, TK_INC, TK_DEC
+    TK_QUESTION, TK_COLON, TK_INC, TK_DEC,
+    TK_AMP, TK_PIPE, TK_CARET, TK_TILDE, TK_SHL, TK_SHR,
+    TK_ANDEQ, TK_OREQ, TK_XOREQ, TK_SHLEQ, TK_SHREQ
 };
 struct gl_tok {
     int kind;
     char text[64];
     double fval;
     long ival;
+    int is_uint;     /* integer literal had u suffix */
 };
 struct gl_lex {
     const char *src;
@@ -229,9 +286,10 @@ static int gl_is_alpha(int c)
 static int gl_is_digit(int c) { return c >= '0' && c <= '9'; }
 
 /* preprocessor: expand object-like #define, strip other
-   #-lines. Returns malloc'd source or NULL on error. */
+   #-lines. Returns malloc'd source or NULL on error.
+   *is300 set from #version (300 es -> 1, 100/absent -> 0). */
 static char *gl_preprocess(const char *src, char *err,
-                           int errcap)
+                           int errcap, int *is300)
 {
     struct gl_lex L;
     size_t cap = strlen(src) * 2 + 1024, len = 0;
@@ -241,6 +299,7 @@ static char *gl_preprocess(const char *src, char *err,
     if (!out)
         return 0;
     memset(&L, 0, sizeof L);
+    *is300 = 0;
     while (*p) {
         if (*p == '#' && (p == src || p[-1] == '\n')) {
             const char *e = p;
@@ -250,10 +309,15 @@ static char *gl_preprocess(const char *src, char *err,
                 buf[n++] = *e++;
             buf[n] = 0;
             if (strncmp(buf, "#version", 8) == 0) {
-                if (!strstr(buf, "100")) {
+                if (strstr(buf, "300"))
+                    *is300 = 1;
+                else if (strstr(buf, "100"))
+                    *is300 = 0;
+                else {
                     gl_err_set(err, errcap,
                                "only GLSL ES 1.00 "
-                               "(#version 100) supported",
+                               "(#version 100) and ES 3.00 "
+                               "(#version 300 es) supported",
                                line);
                     free(out);
                     return 0;
@@ -407,6 +471,9 @@ static void gl_lex_next(struct gl_lex *L)
             t->kind = TK_INTLIT;
             t->ival = v;
             t->fval = (double)v;
+            t->is_uint = (*p == 'u' || *p == 'U');
+            if (t->is_uint)
+                p++;
             L->pos = (int)(p - L->src);
             return;
         }
@@ -421,6 +488,11 @@ static void gl_lex_next(struct gl_lex *L)
             p++;
         }
         buf[n] = 0;
+        t->is_uint = 0;
+        if ((*p == 'u' || *p == 'U') && !isfloat) {
+            t->is_uint = 1;
+            p++;
+        }
         if (*p == 'f' || *p == 'F') {
             isfloat = 1;
             p++;
@@ -444,6 +516,10 @@ static void gl_lex_next(struct gl_lex *L)
             { "!=", TK_NE }, { "<=", TK_LE },
             { ">=", TK_GE }, { "&&", TK_ANDAND },
             { "||", TK_OROR },
+            { "<<=", TK_SHLEQ }, { ">>=", TK_SHREQ },
+            { "<<", TK_SHL }, { ">>", TK_SHR },
+            { "&=", TK_ANDEQ }, { "|=", TK_OREQ },
+            { "^=", TK_XOREQ },
             { "(", TK_LPAREN }, { ")", TK_RPAREN },
             { "{", TK_LBRACE }, { "}", TK_RBRACE },
             { "[", TK_LBRACK }, { "]", TK_RBRACK },
@@ -453,6 +529,8 @@ static void gl_lex_next(struct gl_lex *L)
             { "/", TK_SLASH }, { "%", TK_PERCENT },
             { "=", TK_ASSIGN }, { "<", TK_LT },
             { ">", TK_GT }, { "!", TK_BANG },
+            { "&", TK_AMP }, { "|", TK_PIPE },
+            { "^", TK_CARET }, { "~", TK_TILDE },
             { "?", TK_QUESTION }, { ":", TK_COLON },
             { 0, 0 }
         };
@@ -483,7 +561,8 @@ enum {
     ND_CALL, ND_INDEX, ND_SWIZZLE, ND_ASSIGN,
     ND_DECL, ND_BLOCK, ND_IF, ND_FOR, ND_WHILE,
     ND_DOWHILE, ND_RETURN, ND_BREAK, ND_CONTINUE,
-    ND_DISCARD, ND_EXPRSTMT, ND_EMPTY, ND_POSTINC
+    ND_DISCARD, ND_EXPRSTMT, ND_EMPTY, ND_POSTINC,
+    ND_MEMBER        /* block-instance . member */
 };
 struct gl_node {
     int kind;
@@ -526,7 +605,7 @@ static struct gl_node *gl_node_new(struct gl_ast *A, int kind,
 
 /* ---- symbols / functions / shader ---- */
 enum { SYM_LOCAL, SYM_GLOBAL, SYM_ATTR, SYM_VARYING,
-       SYM_UNIFORM, SYM_CONST };
+       SYM_UNIFORM, SYM_CONST, SYM_FRAGOUT, SYM_BLOCKINST };
 struct gl_sym {
     char name[64];
     int type;
@@ -536,6 +615,23 @@ struct gl_sym {
     int scope;       /* scope depth, -1 = global */
     int is_param;
     int param_dir;   /* 0 in 1 out 2 inout */
+    int layout_loc;  /* layout(location=N), -1 = none */
+    int flat;        /* flat interpolation qualifier */
+    int block;       /* uniform block index or -1 */
+    int block_off;   /* std140 byte offset in block */
+};
+#define GL_MAXBLOCKS 8
+#define GL_MAXMEMBERS 16
+struct gl_block {
+    char name[64];
+    char instance[64];   /* may be empty */
+    int binding;         /* layout(binding=N) or 0 */
+    int size;            /* std140 byte size */
+    int nmembers;
+    struct {
+        char name[64];
+        int type, arrlen, offset, slot; /* slot in globals */
+    } members[GL_MAXMEMBERS];
 };
 #define GL_MAXSYMS 512
 #define GL_MAXFUNCS 64
@@ -555,6 +651,7 @@ struct gl_func {
 };
 struct gl_shader {
     int is_vertex;
+    int is300;       /* #version 300 es */
     int compiled;
     char *source;
     char log[512];
@@ -565,6 +662,12 @@ struct gl_shader {
     int nfuncs;
     /* interface, filled at compile */
     int nattr, nvarying, nuniform;
+    struct gl_block blocks[GL_MAXBLOCKS];
+    int nblocks;
+    /* fragment outputs (ES 3.00), by declaration */
+    struct { char name[64]; int slot, location, type; }
+        fragouts[4];
+    int nfragouts;
     /* code */
     struct gl_insn *code;
     int ncode, capcode;
@@ -597,7 +700,9 @@ enum {
     OP_LOADIDX,      /* dst = *(base + int(a.x)) slots */
     OP_STOREIDX,     /* *(base + int(a.x)) = b */
     OP_DISCARD,
-    OP_CVT,          /* imm: 0 to float 1 to int 2 to bool */
+    OP_CVT,          /* imm: 0 float 1 int 2 bool 3 uint */
+    OP_BITAND, OP_BITOR, OP_BITXOR, OP_BITNOT,
+    OP_SHL, OP_SHR, OP_IDIV, OP_IMOD,
     OP_EXTRACT,      /* dst.x = a[int(b.x)] */
     OP_INSERT        /* dst = a, comp int(b.x) = c.x */
 };
@@ -618,7 +723,10 @@ enum {
     BI_MATRIXCOMP, BI_LESSTHAN, BI_LESSTHANEQ,
     BI_GREATERTHAN, BI_GREATERTHANEQ, BI_EQUAL,
     BI_NOTEQUAL, BI_ANY, BI_ALL, BI_NOTB,
-    BI_LENGTH, BI_DOT, BI_CROSS, BI_NORMALIZE
+    BI_LENGTH, BI_DOT, BI_CROSS, BI_NORMALIZE,
+    BI_TRUNC, BI_ROUND, BI_ISNAN, BI_ISINF,
+    BI_F2I, BI_F2U, BI_I2F, BI_U2F,
+    BI_BITCOUNT, BI_FINDLSB, BI_FINDMSB
 };
 
 /* ---- parser ---- */
@@ -681,6 +789,15 @@ static int gl_type_of_name(const char *s, int *type)
         { "mat3", GT(GT_FLOAT, 5) },
         { "mat4", GT(GT_FLOAT, 6) },
         { "sampler2D", GT(GT_SAMP, 0) },
+        { "uint", GT(GT_UINT, 0) },
+        { "uvec2", GT(GT_UINT, 1) },
+        { "uvec3", GT(GT_UINT, 2) },
+        { "uvec4", GT(GT_UINT, 3) },
+        { "sampler3D", GT(GT_SAMP3, 0) },
+        { "isampler2D", GT(GT_ISAMP, 0) },
+        { "usampler2D", GT(GT_USAMP, 0) },
+        { "isampler3D", GT(GT_ISAMP3, 0) },
+        { "usampler3D", GT(GT_USAMP3, 0) },
         { 0, 0 }
     };
     int i;
@@ -696,7 +813,8 @@ static int gl_is_qualifier(const char *s)
     static const char *q[] = {
         "const", "attribute", "varying", "uniform",
         "in", "out", "inout", "precision", "highp",
-        "mediump", "lowp", "invariant", 0
+        "mediump", "lowp", "invariant", "flat", "smooth",
+        "centroid", "layout", 0
     };
     int i;
     for (i = 0; q[i]; i++)
@@ -717,7 +835,9 @@ static struct gl_node *gl_parse_primary(struct gl_parse *P)
         nd = gl_node_new(P->ast, ND_NUM, line);
         nd->fval = P->lex.tok.fval;
         nd->type = P->lex.tok.kind == TK_INTLIT
-                       ? GT(GT_INT, 0) : GT(GT_FLOAT, 0);
+                       ? GT(P->lex.tok.is_uint ? GT_UINT
+                                               : GT_INT, 0)
+                       : GT(GT_FLOAT, 0);
         gl_lex_next(&P->lex);
         return nd;
     }
@@ -801,6 +921,30 @@ static struct gl_node *gl_parse_postfix(struct gl_parse *P)
                 return nd;
             }
             s = P->lex.tok.text;
+            /* not a swizzle -> uniform-block member */
+            {
+                int ok = strlen(s) >= 1 && strlen(s) <= 4;
+                int i2, set2 = -1;
+                for (i2 = 0; ok && s[i2]; i2++) {
+                    const char *sets2 = "xyzwrgbastpq";
+                    const char *hit2 = strchr(sets2, s[i2]);
+                    if (!hit2)
+                        ok = 0;
+                    else {
+                        int st = (int)(hit2 - sets2) / 4;
+                        if (set2 < 0) set2 = st;
+                        else if (set2 != st) ok = 0;
+                    }
+                }
+                if (!ok) {
+                    n2 = gl_node_new(P->ast, ND_MEMBER, line);
+                    n2->a = nd;
+                    strncpy(n2->name, s, 63);
+                    gl_lex_next(&P->lex);
+                    nd = n2;
+                    continue;
+                }
+            }
             n2 = gl_node_new(P->ast, ND_SWIZZLE, line);
             n2->a = nd;
             n2->nswz = (int)strlen(s);
@@ -851,6 +995,7 @@ static struct gl_node *gl_parse_unary(struct gl_parse *P)
     if (P->lex.tok.kind == TK_MINUS ||
         P->lex.tok.kind == TK_PLUS ||
         P->lex.tok.kind == TK_BANG ||
+        P->lex.tok.kind == TK_TILDE ||
         P->lex.tok.kind == TK_INC ||
         P->lex.tok.kind == TK_DEC) {
         struct gl_node *nd =
@@ -869,13 +1014,17 @@ static struct gl_node *gl_parse_binlevel(struct gl_parse *P,
     static const int levels[][8] = {
         { TK_OROR, 0 },
         { TK_ANDAND, 0 },
+        { TK_PIPE, 0 },
+        { TK_CARET, 0 },
+        { TK_AMP, 0 },
         { TK_EQ, TK_NE, 0 },
         { TK_LT, TK_GT, TK_LE, TK_GE, 0 },
+        { TK_SHL, TK_SHR, 0 },
         { TK_PLUS, TK_MINUS, 0 },
         { TK_STAR, TK_SLASH, TK_PERCENT, 0 }
     };
     struct gl_node *lhs;
-    if (level >= 6)
+    if (level >= 10)
         return gl_parse_unary(P);
     lhs = gl_parse_binlevel(P, level + 1);
     for (;;) {
@@ -916,7 +1065,12 @@ static struct gl_node *gl_parse_expr(struct gl_parse *P)
         P->lex.tok.kind == TK_MINUSEQ ||
         P->lex.tok.kind == TK_STAREQ ||
         P->lex.tok.kind == TK_SLASHEQ ||
-        P->lex.tok.kind == TK_PERCENTEQ) {
+        P->lex.tok.kind == TK_PERCENTEQ ||
+        P->lex.tok.kind == TK_ANDEQ ||
+        P->lex.tok.kind == TK_OREQ ||
+        P->lex.tok.kind == TK_XOREQ ||
+        P->lex.tok.kind == TK_SHLEQ ||
+        P->lex.tok.kind == TK_SHREQ) {
         struct gl_node *nd =
             gl_node_new(P->ast, ND_ASSIGN, line);
         nd->op = P->lex.tok.kind;
@@ -1137,6 +1291,8 @@ static struct gl_sym *gl_add_sym(struct gl_shader *sh,
     s->kind = kind;
     s->scope = scope;
     s->slot = -1;
+    s->layout_loc = -1;
+    s->block = -1;
     return s;
 }
 static struct gl_func *gl_find_func(struct gl_shader *sh,
@@ -1157,13 +1313,89 @@ struct gl_ginit { int sym; struct gl_node *expr; };
 static struct gl_ginit gl_ginits[64];
 static int gl_nginits;
 
+/* layout(...) qualifier: fills loc/binding (-1 = unset).
+   std140/shared/packed accepted (std140 layout used). */
+static int gl_parse_layout(struct gl_parse *P, int *loc,
+                           int *binding)
+{
+    *loc = -1;
+    *binding = -1;
+    gl_lex_next(&P->lex); /* layout */
+    if (!gl_expect(P, TK_LPAREN, "'(' after layout"))
+        return 0;
+    for (;;) {
+        if (P->lex.tok.kind == TK_IDENT) {
+            char key[64];
+            strcpy(key, P->lex.tok.text);
+            gl_lex_next(&P->lex);
+            if (gl_accept(P, TK_ASSIGN)) {
+                int v = 0;
+                if (P->lex.tok.kind == TK_INTLIT)
+                    v = (int)P->lex.tok.ival;
+                gl_lex_next(&P->lex);
+                if (strcmp(key, "location") == 0)
+                    *loc = v;
+                else if (strcmp(key, "binding") == 0)
+                    *binding = v;
+                /* other key=value layout items ignored */
+            }
+            /* bare items: std140/std430/shared/packed/
+               row_major/column_major accepted, std140
+               layout is what we compute (stated) */
+        } else if (P->lex.tok.kind != TK_RPAREN) {
+            gl_perr(P, "bad layout qualifier");
+            return 0;
+        }
+        if (!gl_accept(P, TK_COMMA))
+            break;
+    }
+    return gl_expect(P, TK_RPAREN, "')' after layout");
+}
+
+/* std140 member layout: returns byte offset, advances
+   *cursor. Scalars/vectors/matrices/arrays of numerics. */
+static int gl_std140_place(int type, int arrlen, int *cursor)
+{
+    int ncomp = gt_ncomp(type);
+    int align, size, off;
+    if (gt_is_mat(type)) {
+        int dim = GT_SHAPE(type) == 4 ? 2
+                  : GT_SHAPE(type) == 5 ? 3 : 4;
+        align = 16;
+        size = dim * 16;
+    } else if (ncomp == 1) {
+        align = 4;
+        size = 4;
+    } else if (ncomp == 2) {
+        align = 8;
+        size = 8;
+    } else {
+        align = 16;
+        size = ncomp * 4;
+    }
+    if (arrlen > 0) {
+        /* array elements stride 16 (matrices: own size) */
+        int stride = gt_is_mat(type) ? size : 16;
+        align = 16;
+        off = (*cursor + align - 1) / align * align;
+        *cursor = off + stride * arrlen;
+        return off;
+    }
+    off = (*cursor + align - 1) / align * align;
+    *cursor = off + size;
+    return off;
+}
+
 static int gl_parse_toplevel(struct gl_parse *P)
 {
     struct gl_shader *sh = P->sh;
     gl_nginits = 0;
+    sh->nblocks = 0;
     while (P->lex.tok.kind != TK_EOF && !P->ast->err[0]) {
         int kind = SYM_GLOBAL, is_const = 0;
         int type, line = P->lex.line;
+        int layout_loc = -1, layout_binding = -1, flat = 0;
+        int saw_inout = 0; /* 1 = in, 2 = out */
         /* precision statement */
         if (gl_tok_is(P, "precision")) {
             while (P->lex.tok.kind != TK_SEMI &&
@@ -1179,23 +1411,186 @@ static int gl_parse_toplevel(struct gl_parse *P)
         }
         /* qualifiers */
         for (;;) {
+            if (gl_tok_is(P, "layout")) {
+                int l, b;
+                if (!sh->is300) {
+                    gl_perr(P, "layout requires GLSL ES "
+                               "3.00 (#version 300 es)");
+                    return 0;
+                }
+                if (!gl_parse_layout(P, &l, &b))
+                    return 0;
+                if (l >= 0) layout_loc = l;
+                if (b >= 0) layout_binding = b;
+                continue;
+            }
             if (gl_tok_is(P, "const")) {
                 is_const = 1;
                 kind = SYM_CONST;
-            } else if (gl_tok_is(P, "attribute"))
+            } else if (gl_tok_is(P, "attribute")) {
+                if (sh->is300) {
+                    gl_perr(P, "'attribute' not available "
+                               "in GLSL ES 3.00; use 'in'");
+                    return 0;
+                }
                 kind = SYM_ATTR;
-            else if (gl_tok_is(P, "varying"))
+            } else if (gl_tok_is(P, "varying")) {
+                if (sh->is300) {
+                    gl_perr(P, "'varying' not available "
+                               "in GLSL ES 3.00; use "
+                               "'in'/'out'");
+                    return 0;
+                }
                 kind = SYM_VARYING;
-            else if (gl_tok_is(P, "uniform"))
+            } else if (gl_tok_is(P, "uniform"))
                 kind = SYM_UNIFORM;
-            else if (gl_tok_is(P, "highp") ||
-                     gl_tok_is(P, "mediump") ||
-                     gl_tok_is(P, "lowp") ||
-                     gl_tok_is(P, "invariant")) {
+            else if (gl_tok_is(P, "in") ||
+                     gl_tok_is(P, "out")) {
+                if (!sh->is300) {
+                    gl_perr(P, "'in'/'out' globals require "
+                               "GLSL ES 3.00 "
+                               "(#version 300 es)");
+                    return 0;
+                }
+                saw_inout = gl_tok_is(P, "in") ? 1 : 2;
+            } else if (gl_tok_is(P, "flat")) {
+                if (!sh->is300) {
+                    gl_perr(P, "'flat' requires GLSL ES "
+                               "3.00");
+                    return 0;
+                }
+                flat = 1;
+            } else if (gl_tok_is(P, "smooth") ||
+                       gl_tok_is(P, "centroid") ||
+                       gl_tok_is(P, "highp") ||
+                       gl_tok_is(P, "mediump") ||
+                       gl_tok_is(P, "lowp") ||
+                       gl_tok_is(P, "invariant")) {
                 /* accepted, ignored */
             } else
                 break;
             gl_lex_next(&P->lex);
+        }
+        if (saw_inout) {
+            if (sh->is_vertex)
+                kind = saw_inout == 1 ? SYM_ATTR
+                                      : SYM_VARYING;
+            else
+                kind = saw_inout == 1 ? SYM_VARYING
+                                      : SYM_FRAGOUT;
+        }
+        /* uniform block: uniform Name { members } [inst]; */
+        if (kind == SYM_UNIFORM &&
+            P->lex.tok.kind == TK_IDENT) {
+            int t2;
+            if (!gl_type_of_name(P->lex.tok.text, &t2)) {
+                struct gl_block *blk;
+                int cursor = 0;
+                if (!sh->is300) {
+                    gl_perr(P, "uniform blocks require "
+                               "GLSL ES 3.00");
+                    return 0;
+                }
+                if (sh->nblocks >= GL_MAXBLOCKS) {
+                    gl_perr(P, "too many uniform blocks "
+                               "(cap 8)");
+                    return 0;
+                }
+                blk = &sh->blocks[sh->nblocks];
+                memset(blk, 0, sizeof *blk);
+                strncpy(blk->name, P->lex.tok.text, 63);
+                blk->binding = layout_binding >= 0
+                                   ? layout_binding : 0;
+                gl_lex_next(&P->lex);
+                if (!gl_expect(P, TK_LBRACE,
+                               "'{' in uniform block"))
+                    return 0;
+                while (P->lex.tok.kind != TK_RBRACE &&
+                       P->lex.tok.kind != TK_EOF) {
+                    int mt, marr = 0, ml, mb;
+                    char mname[64];
+                    struct gl_sym *ms;
+                    if (gl_tok_is(P, "layout")) {
+                        if (!gl_parse_layout(P, &ml, &mb))
+                            return 0;
+                    }
+                    while (gl_tok_is(P, "highp") ||
+                           gl_tok_is(P, "mediump") ||
+                           gl_tok_is(P, "lowp"))
+                        gl_lex_next(&P->lex);
+                    if (P->lex.tok.kind != TK_IDENT ||
+                        !gl_type_of_name(P->lex.tok.text,
+                                         &mt)) {
+                        gl_perr(P, "expected member type "
+                                   "in uniform block");
+                        return 0;
+                    }
+                    if (gt_is_sampler(mt)) {
+                        gl_perr(P, "samplers not allowed "
+                                   "in uniform blocks");
+                        return 0;
+                    }
+                    gl_lex_next(&P->lex);
+                    if (P->lex.tok.kind != TK_IDENT) {
+                        gl_perr(P, "expected member name "
+                                   "in uniform block");
+                        return 0;
+                    }
+                    strcpy(mname, P->lex.tok.text);
+                    gl_lex_next(&P->lex);
+                    if (gl_accept(P, TK_LBRACK)) {
+                        if (P->lex.tok.kind == TK_INTLIT) {
+                            marr = (int)P->lex.tok.ival;
+                            gl_lex_next(&P->lex);
+                        }
+                        gl_expect(P, TK_RBRACK, "']'");
+                    }
+                    gl_expect(P, TK_SEMI, "';'");
+                    if (blk->nmembers >= GL_MAXMEMBERS) {
+                        gl_perr(P, "too many block "
+                                   "members (cap 16)");
+                        return 0;
+                    }
+                    {
+                        int mi = blk->nmembers++;
+                        strcpy(blk->members[mi].name, mname);
+                        blk->members[mi].type = mt;
+                        blk->members[mi].arrlen = marr;
+                        blk->members[mi].offset =
+                            gl_std140_place(mt, marr,
+                                            &cursor);
+                        blk->members[mi].slot = -1;
+                    }
+                    ms = gl_add_sym(sh, mname, mt, marr,
+                                    SYM_UNIFORM, -1);
+                    if (!ms) {
+                        gl_perr(P, "too many symbols");
+                        return 0;
+                    }
+                    ms->block = sh->nblocks;
+                    ms->block_off =
+                        blk->members[blk->nmembers - 1]
+                            .offset;
+                }
+                gl_expect(P, TK_RBRACE, "'}'");
+                blk->size = (cursor + 15) / 16 * 16;
+                if (P->lex.tok.kind == TK_IDENT) {
+                    struct gl_sym *is;
+                    strncpy(blk->instance,
+                            P->lex.tok.text, 63);
+                    is = gl_add_sym(sh, blk->instance,
+                                    GT(GT_VOID, 0), 0,
+                                    SYM_BLOCKINST, -1);
+                    if (is) {
+                        is->block = sh->nblocks;
+                        is->slot = -2; /* no slot */
+                    }
+                    gl_lex_next(&P->lex);
+                }
+                gl_expect(P, TK_SEMI, "';'");
+                sh->nblocks++;
+                continue;
+            }
         }
         if (P->lex.tok.kind != TK_IDENT ||
             !gl_type_of_name(P->lex.tok.text, &type)) {
@@ -1318,8 +1713,15 @@ static int gl_parse_toplevel(struct gl_parse *P)
                                "shader");
                     return 0;
                 }
-                if (type == GT(GT_SAMP, 0) && kind != SYM_UNIFORM) {
+                if (gt_is_sampler(type) &&
+                    kind != SYM_UNIFORM) {
                     gl_perr(P, "sampler must be uniform");
+                    return 0;
+                }
+                if (kind == SYM_FRAGOUT &&
+                    GT_BASE(type) == GT_VOID) {
+                    gl_perr(P, "fragment output must have "
+                               "a numeric type");
                     return 0;
                 }
                 s = gl_add_sym(sh, name, type, arrlen, kind, -1);
@@ -1327,6 +1729,9 @@ static int gl_parse_toplevel(struct gl_parse *P)
                     gl_perr(P, "too many symbols");
                     return 0;
                 }
+                s->layout_loc = layout_loc;
+                s->flat = flat;
+                s->block = -1;
                 if (init && gl_nginits < 64) {
                     gl_ginits[gl_nginits].sym =
                         (int)(s - sh->syms);
@@ -1458,14 +1863,15 @@ static int gl_gen_convert(struct gl_cg *G, int slot, int from,
     int t, in;
     if (fb == tb || gt_is_mat(from) || gt_is_mat(to))
         return slot;
-    if (fb == GT_SAMP || tb == GT_SAMP) {
+    if (gt_is_sampler(from) || gt_is_sampler(to)) {
         gl_cg_err(G, nd, "cannot convert sampler");
         return slot;
     }
     t = gl_temp(G, 1);
     in = gl_emit(G, OP_CVT, t, slot, 0, 0);
     G->sh->code[in].imm[0] = tb == GT_FLOAT ? 0
-                             : tb == GT_INT ? 1 : 2;
+                             : tb == GT_INT ? 1
+                             : tb == GT_UINT ? 3 : 2;
     return t;
 }
 /* broadcast scalar slot to vec4 (all components) */
@@ -1722,6 +2128,40 @@ static int gl_gen_lvalue(struct gl_cg *G, struct gl_node *nd,
         (void)mark;
         return 0;
     }
+    if (nd->kind == ND_MEMBER) {
+        struct gl_sym *inst = 0, *mem = 0;
+        int i;
+        if (nd->a->kind == ND_IDENT)
+            inst = gl_lookup(G, nd->a->name);
+        if (!inst || inst->kind != SYM_BLOCKINST) {
+            gl_cg_err(G, nd, "member access on non-block "
+                      "value (structs not supported)");
+            lv->base = gl_temp(G, 1);
+            lv->type = GT(GT_FLOAT, 0);
+            return 0;
+        }
+        for (i = 0; i < G->sh->nsyms; i++) {
+            struct gl_sym *m = &G->sh->syms[i];
+            if (m->scope < 0 && m->block == inst->block &&
+                m->kind == SYM_UNIFORM &&
+                strcmp(m->name, nd->name) == 0)
+                mem = m;
+        }
+        if (!mem) {
+            char m[128];
+            snprintf(m, sizeof m, "no member '%s' in "
+                     "uniform block", nd->name);
+            gl_cg_err(G, nd, m);
+            lv->base = gl_temp(G, 1);
+            lv->type = GT(GT_FLOAT, 0);
+            return 0;
+        }
+        lv->sym = (int)(mem - G->sh->syms);
+        lv->base = gl_sym_operand(mem);
+        lv->type = mem->type;
+        lv->arrlen = mem->arrlen;
+        return 1;
+    }
     gl_cg_err(G, nd, "not an l-value");
     lv->base = gl_temp(G, 1);
     lv->type = GT(GT_FLOAT, 0);
@@ -1735,6 +2175,7 @@ static int gl_unify(struct gl_cg *G, int *sa, int ta,
 {
     int ba = GT_BASE(ta), bb = GT_BASE(tb);
     int rb = ba == GT_FLOAT || bb == GT_FLOAT ? GT_FLOAT
+             : ba == GT_UINT || bb == GT_UINT ? GT_UINT
              : ba == GT_INT || bb == GT_INT ? GT_INT
              : GT_BOOL;
     int shape;
@@ -1853,6 +2294,30 @@ static int gl_gen_binop(struct gl_cg *G, struct gl_node *nd,
         *out_type = GT(GT_FLOAT, 0);
         return gl_temp(G, 1);
     }
+    /* bitwise + shifts (int/uint only) */
+    if (nd->op == TK_AMP || nd->op == TK_PIPE ||
+        nd->op == TK_CARET || nd->op == TK_SHL ||
+        nd->op == TK_SHR) {
+        int rt, bop;
+        if (GT_BASE(ta) == GT_FLOAT ||
+            GT_BASE(tb) == GT_FLOAT)
+            gl_cg_err(G, nd, "bitwise operation on float");
+        if (nd->op == TK_SHL || nd->op == TK_SHR) {
+            /* result type = left type; shift count scalar */
+            rt = ta;
+            if (GT_SHAPE(tb) == 0 && GT_SHAPE(ta) > 0)
+                sb = gl_broadcast(G, sb);
+        } else
+            rt = gl_unify(G, &sa, ta, &sb, tb, nd);
+        bop = nd->op == TK_AMP ? OP_BITAND
+              : nd->op == TK_PIPE ? OP_BITOR
+              : nd->op == TK_CARET ? OP_BITXOR
+              : nd->op == TK_SHL ? OP_SHL : OP_SHR;
+        t = gl_temp(G, 1);
+        gl_emit(G, bop, t, sa, sb, 0);
+        *out_type = rt;
+        return t;
+    }
     /* logical */
     if (nd->op == TK_ANDAND || nd->op == TK_OROR) {
         t = gl_temp(G, 1);
@@ -1867,8 +2332,12 @@ static int gl_gen_binop(struct gl_cg *G, struct gl_node *nd,
         case TK_PLUS: op = OP_ADD; break;
         case TK_MINUS: op = OP_SUB; break;
         case TK_STAR: op = OP_MUL; break;
-        case TK_SLASH: op = OP_DIV; break;
-        case TK_PERCENT: op = OP_MOD; break;
+        case TK_SLASH:
+            op = GT_BASE(rt) == GT_FLOAT ? OP_DIV : OP_IDIV;
+            break;
+        case TK_PERCENT:
+            op = GT_BASE(rt) == GT_FLOAT ? OP_MOD : OP_IMOD;
+            break;
         case TK_LT: op = OP_CMPLT; break;
         case TK_LE: op = OP_CMPLE; break;
         case TK_GT: op = OP_CMPGT; break;
@@ -2071,6 +2540,19 @@ static const struct gl_builtin gl_builtins[] = {
     { "notEqual", BI_NOTEQUAL, 2, 2 },
     { "any", BI_ANY, 1, 3 }, { "all", BI_ALL, 1, 3 },
     { "not", BI_NOTB, 1, 3 },
+    /* ES 3.00 additions; kind 6 = keep arg base type */
+    { "trunc", BI_TRUNC, 1, 0 },
+    { "round", BI_ROUND, 1, 0 },
+    { "roundEven", BI_ROUND, 1, 0 },
+    { "isnan", BI_ISNAN, 1, 7 },
+    { "isinf", BI_ISINF, 1, 7 },
+    { "floatBitsToInt", BI_F2I, 1, 8 },
+    { "floatBitsToUint", BI_F2U, 1, 9 },
+    { "intBitsToFloat", BI_I2F, 1, 10 },
+    { "uintBitsToFloat", BI_U2F, 1, 10 },
+    { "bitCount", BI_BITCOUNT, 1, 11 },
+    { "findLSB", BI_FINDLSB, 1, 11 },
+    { "findMSB", BI_FINDMSB, 1, 11 },
     { 0, 0, 0, 0 }
 };
 
@@ -2081,31 +2563,82 @@ static int gl_gen_call(struct gl_cg *G, struct gl_node *nd,
     *out_arr = 0;
     if (gl_type_of_name(nd->name, &type))
         return gl_gen_ctor(G, nd, type, out_type);
+    if (strcmp(nd->name, "dFdx") == 0 ||
+        strcmp(nd->name, "dFdy") == 0 ||
+        strcmp(nd->name, "fwidth") == 0 ||
+        strcmp(nd->name, "dFdxCoarse") == 0 ||
+        strcmp(nd->name, "dFdyCoarse") == 0 ||
+        strcmp(nd->name, "fwidthCoarse") == 0 ||
+        strcmp(nd->name, "dFdxFine") == 0 ||
+        strcmp(nd->name, "dFdyFine") == 0 ||
+        strcmp(nd->name, "fwidthFine") == 0) {
+        gl_cg_err(G, nd, "derivatives (dFdx/dFdy/fwidth) "
+                  "not supported in this GLSL subset");
+        *out_type = GT(GT_FLOAT, 0);
+        return gl_temp(G, 1);
+    }
     if (strcmp(nd->name, "texture2D") == 0 ||
-        strcmp(nd->name, "texture2DProj") == 0) {
+        strcmp(nd->name, "texture2DProj") == 0 ||
+        strcmp(nd->name, "texture") == 0 ||
+        strcmp(nd->name, "textureProj") == 0 ||
+        strcmp(nd->name, "textureLod") == 0 ||
+        strcmp(nd->name, "texelFetch") == 0 ||
+        strcmp(nd->name, "textureSize") == 0) {
         struct gl_node *a0 = nd->a;
         struct gl_node *a1 = a0 ? a0->next : 0;
-        int t0, t1, aa, s0, s1, t;
+        struct gl_node *a2 = a1 ? a1->next : 0;
+        int t0, t1, aa, s0, s1, s2 = 0, t, mode;
+        int is300name = strcmp(nd->name, "texture2D") != 0 &&
+                        strcmp(nd->name,
+                               "texture2DProj") != 0;
         if (!a0 || !a1) {
-            gl_cg_err(G, nd, "texture2D needs 2 arguments");
+            gl_cg_err(G, nd, "texture function needs at "
+                      "least 2 arguments");
             *out_type = GT(GT_FLOAT, 3);
             return gl_temp(G, 1);
         }
+        if (is300name && !G->sh->is300)
+            gl_cg_err(G, nd, "texture()/texelFetch()/"
+                      "textureSize() require GLSL ES 3.00");
+        if (!is300name && G->sh->is300)
+            gl_cg_err(G, nd, "texture2D not available in "
+                      "GLSL ES 3.00; use texture()");
         s0 = gl_gen_expr(G, a0, &t0, &aa);
         s1 = gl_gen_expr(G, a1, &t1, &aa);
-        if (t0 != GT(GT_SAMP, 0))
-            gl_cg_err(G, nd, "texture2D first argument "
-                      "must be sampler2D");
+        if (!gt_is_sampler(t0))
+            gl_cg_err(G, nd, "first argument must be a "
+                      "sampler");
+        mode = 0;
+        if (strcmp(nd->name, "texture2DProj") == 0 ||
+            strcmp(nd->name, "textureProj") == 0)
+            mode = 1;
+        else if (strcmp(nd->name, "textureLod") == 0)
+            mode = 2;
+        else if (strcmp(nd->name, "texelFetch") == 0)
+            mode = 3;
+        else if (strcmp(nd->name, "textureSize") == 0)
+            mode = 4;
+        if (a2) {
+            int t2;
+            s2 = gl_gen_expr(G, a2, &t2, &aa);
+            if (mode == 0)
+                mode = 5; /* texture() with bias */
+        }
         t = gl_temp(G, 1);
         {
-            int in = gl_emit(G, OP_TEX, t, s1, 0, 0);
-            /* sampler slot recorded; resolved at draw
-               time from the uniform value in that slot */
+            int in = gl_emit(G, OP_TEX, t, s1, s2, 0);
+            /* sampler slot recorded; unit resolved at
+               draw time from the uniform value there.
+               imm[1] = mode, imm[2] = sampler base. */
             G->sh->code[in].imm[0] = s0;
-            G->sh->code[in].imm[1] =
-                strcmp(nd->name, "texture2DProj") == 0;
+            G->sh->code[in].imm[1] = mode;
+            G->sh->code[in].imm[2] = GT_BASE(t0);
         }
-        *out_type = GT(GT_FLOAT, 3);
+        if (mode == 4)
+            *out_type = GT(GT_INT,
+                           gt_sampler_is_3d(t0) ? 2 : 1);
+        else
+            *out_type = GT(gt_sampler_result_base(t0), 3);
         return t;
     }
     for (i = 0; gl_builtins[i].name; i++) {
@@ -2139,7 +2672,8 @@ static int gl_gen_call(struct gl_cg *G, struct gl_node *nd,
                     shape = GT_SHAPE(atypes[j]);
             for (j = 0; j < na; j++) {
                 if (GT_BASE(atypes[j]) != GT_FLOAT &&
-                    B->kind != 2 && B->kind != 3)
+                    B->kind != 2 && B->kind != 3 &&
+                    B->kind < 6)
                     args[j] = gl_gen_convert(
                         G, args[j], atypes[j],
                         GT(GT_FLOAT, GT_SHAPE(atypes[j])), nd);
@@ -2156,6 +2690,16 @@ static int gl_gen_call(struct gl_cg *G, struct gl_node *nd,
                                                : B->id;
             if (B->kind == 2)
                 *out_type = GT(GT_BOOL, shape);
+            else if (B->kind == 7)
+                *out_type = GT(GT_BOOL, shape);
+            else if (B->kind == 8)
+                *out_type = GT(GT_INT, shape);
+            else if (B->kind == 9)
+                *out_type = GT(GT_UINT, shape);
+            else if (B->kind == 10)
+                *out_type = GT(GT_FLOAT, shape);
+            else if (B->kind == 11)
+                *out_type = GT(GT_INT, shape);
             else if (B->kind == 3)
                 *out_type = strcmp(B->name, "not") == 0
                                 ? atypes[0]
@@ -2265,6 +2809,7 @@ static int gl_gen_expr(struct gl_cg *G, struct gl_node *nd,
     }
     case ND_IDENT:
     case ND_SWIZZLE:
+    case ND_MEMBER:
     case ND_INDEX: {
         struct gl_lv lv;
         gl_gen_lvalue(G, nd, &lv);
@@ -2314,6 +2859,8 @@ static int gl_gen_expr(struct gl_cg *G, struct gl_node *nd,
         slot = gl_temp(G, gt_nslots(at));
         if (nd->op == TK_BANG)
             gl_emit(G, OP_NOT, slot, s, 0, 0);
+        else if (nd->op == TK_TILDE)
+            gl_emit(G, OP_BITNOT, slot, s, 0, 0);
         else {
             int i, n = gt_nslots(at);
             for (i = 0; i < n; i++)
@@ -2322,6 +2869,9 @@ static int gl_gen_expr(struct gl_cg *G, struct gl_node *nd,
         *out_type = nd->op == TK_BANG ? GT(GT_BOOL,
                                            GT_SHAPE(at))
                                       : at;
+        if (nd->op == TK_TILDE &&
+            GT_BASE(at) == GT_FLOAT)
+            gl_cg_err(G, nd, "'~' on float");
         return slot;
     }
     case ND_POSTINC: {
@@ -2380,6 +2930,9 @@ static int gl_gen_expr(struct gl_cg *G, struct gl_node *nd,
             if (s->kind == SYM_VARYING && !G->sh->is_vertex)
                 gl_cg_err(G, nd, "assignment to varying in "
                           "fragment shader");
+            if (s->kind == SYM_BLOCKINST)
+                gl_cg_err(G, nd, "assignment to uniform "
+                          "block instance");
         }
         if (nd->op == TK_ASSIGN) {
             vs = gl_gen_expr(G, nd->b, &vt, &va);
@@ -2395,11 +2948,19 @@ static int gl_gen_expr(struct gl_cg *G, struct gl_node *nd,
                 rt = gl_unify(G, &a2, lv.type, &b2, bt, nd);
             vs = gl_temp(G, gt_nslots(rt));
             {
+                int isint = GT_BASE(rt) != GT_FLOAT;
                 int op = nd->op == TK_PLUSEQ ? OP_ADD
                          : nd->op == TK_MINUSEQ ? OP_SUB
                          : nd->op == TK_STAREQ ? OP_MUL
-                         : nd->op == TK_SLASHEQ ? OP_DIV
-                                                : OP_MOD;
+                         : nd->op == TK_SLASHEQ
+                               ? (isint ? OP_IDIV : OP_DIV)
+                         : nd->op == TK_PERCENTEQ
+                               ? (isint ? OP_IMOD : OP_MOD)
+                         : nd->op == TK_ANDEQ ? OP_BITAND
+                         : nd->op == TK_OREQ ? OP_BITOR
+                         : nd->op == TK_XOREQ ? OP_BITXOR
+                         : nd->op == TK_SHLEQ ? OP_SHL
+                                              : OP_SHR;
                 if (gt_is_mat(lv.type) && nd->op == TK_STAREQ &&
                     gt_is_mat(bt)) {
                     int dim = GT_SHAPE(rt) == 4 ? 2
@@ -2738,11 +3299,14 @@ static void gl_gen_func(struct gl_cg *G, struct gl_func *fn)
 enum {
     GL_GPOS = 0,      /* gl_Position vec4 (VS) */
     GL_GPSIZE = 1,    /* gl_PointSize float (VS) */
-    GL_GFCOLOR = 2,   /* gl_FragColor vec4 (FS) */
-    GL_GFCOORD = 3,   /* gl_FragCoord vec4 (FS) */
-    GL_GFRONT = 4,    /* gl_FrontFacing bool (FS) */
-    GL_GPCOORD = 5,   /* gl_PointCoord vec2 (FS) */
-    GL_GUSER = 6
+    GL_GFCOLOR = 2,   /* gl_FragColor / frag out loc 0 */
+    /* 3,4,5 = fragment outputs locations 1..3 (MRT) */
+    GL_GFCOORD = 6,   /* gl_FragCoord vec4 (FS) */
+    GL_GFRONT = 7,    /* gl_FrontFacing bool (FS) */
+    GL_GPCOORD = 8,   /* gl_PointCoord vec2 (FS) */
+    GL_GVID = 9,      /* gl_VertexID int (VS, ES 3.00) */
+    GL_GIID = 10,     /* gl_InstanceID int (VS, ES 3.00) */
+    GL_GUSER = 11
 };
 
 static int gl_compile_shader(struct gl_shader *sh)
@@ -2750,7 +3314,7 @@ static int gl_compile_shader(struct gl_shader *sh)
     struct gl_parse P;
     struct gl_cg G;
     char *src;
-    int i, slot;
+    int i, slot, rc = 0;
     sh->compiled = 0;
     sh->log[0] = 0;
     if (!sh->source) {
@@ -2759,13 +3323,15 @@ static int gl_compile_shader(struct gl_shader *sh)
         return 0;
     }
     src = gl_preprocess(sh->source, sh->log,
-                        (int)sizeof sh->log);
+                        (int)sizeof sh->log, &sh->is300);
     if (!src)
         return 0;
+    sh->nfragouts = 0;
+    free(sh->ast);
     sh->ast = (struct gl_ast *)calloc(1, sizeof(struct gl_ast));
     if (!sh->ast) {
         free(src);
-        return 0;
+        rc = 0; goto done;
     }
     memset(&P, 0, sizeof P);
     P.lex.src = src;
@@ -2779,18 +3345,25 @@ static int gl_compile_shader(struct gl_shader *sh)
     {
         static const struct {
             const char *n; int t; int slot; int vs;
+            int only300;    /* 1 = ES3 only, -1 = ES1 only */
         } bv[] = {
-            { "gl_Position", GT(GT_FLOAT, 3), GL_GPOS, 1 },
-            { "gl_PointSize", GT(GT_FLOAT, 0), GL_GPSIZE, 1 },
-            { "gl_FragColor", GT(GT_FLOAT, 3), GL_GFCOLOR, 0 },
-            { "gl_FragCoord", GT(GT_FLOAT, 3), GL_GFCOORD, 0 },
-            { "gl_FrontFacing", GT(GT_BOOL, 0), GL_GFRONT, 0 },
-            { "gl_PointCoord", GT(GT_FLOAT, 1), GL_GPCOORD, 0 },
-            { 0, 0, 0, 0 }
+            { "gl_Position", GT(GT_FLOAT, 3), GL_GPOS, 1, 0 },
+            { "gl_PointSize", GT(GT_FLOAT, 0), GL_GPSIZE, 1, 0 },
+            { "gl_FragColor", GT(GT_FLOAT, 3), GL_GFCOLOR, 0, -1 },
+            { "gl_FragCoord", GT(GT_FLOAT, 3), GL_GFCOORD, 0, 0 },
+            { "gl_FrontFacing", GT(GT_BOOL, 0), GL_GFRONT, 0, 0 },
+            { "gl_PointCoord", GT(GT_FLOAT, 1), GL_GPCOORD, 0, 0 },
+            { "gl_VertexID", GT(GT_INT, 0), GL_GVID, 1, 1 },
+            { "gl_InstanceID", GT(GT_INT, 0), GL_GIID, 1, 1 },
+            { 0, 0, 0, 0, 0 }
         };
         for (i = 0; bv[i].n; i++) {
             struct gl_sym *s;
             if (bv[i].vs != sh->is_vertex)
+                continue;
+            if (bv[i].only300 == 1 && !sh->is300)
+                continue;
+            if (bv[i].only300 == -1 && sh->is300)
                 continue;
             s = gl_add_sym(sh, bv[i].n, bv[i].t, 0,
                            SYM_GLOBAL, -1);
@@ -2802,7 +3375,7 @@ static int gl_compile_shader(struct gl_shader *sh)
     if (!gl_parse_toplevel(&P)) {
         snprintf(sh->log, sizeof sh->log, "%s", sh->ast->err);
         free(src);
-        return 0;
+        rc = 0; goto done;
     }
     free(src);
     /* layout user globals */
@@ -2812,6 +3385,27 @@ static int gl_compile_shader(struct gl_shader *sh)
         struct gl_sym *s = &sh->syms[i];
         if (s->scope >= 0 || s->slot >= 0)
             continue;
+        if (s->kind == SYM_BLOCKINST)
+            continue; /* slot stays -2 */
+        if (s->kind == SYM_FRAGOUT) {
+            int loc = s->layout_loc >= 0 ? s->layout_loc
+                                         : sh->nfragouts;
+            if (loc < 0 || loc > 3 ||
+                sh->nfragouts >= 4) {
+                snprintf(sh->log, sizeof sh->log,
+                         "ERROR: fragment output location "
+                         "out of range (cap 4 MRT)");
+                rc = 0; goto done;
+            }
+            s->slot = GL_GFCOLOR + loc;
+            strcpy(sh->fragouts[sh->nfragouts].name,
+                   s->name);
+            sh->fragouts[sh->nfragouts].slot = s->slot;
+            sh->fragouts[sh->nfragouts].location = loc;
+            sh->fragouts[sh->nfragouts].type = s->type;
+            sh->nfragouts++;
+            continue;
+        }
         s->slot = slot;
         slot += gl_type_slots(s);
         if (s->kind == SYM_ATTR)
@@ -2821,16 +3415,29 @@ static int gl_compile_shader(struct gl_shader *sh)
         else if (s->kind == SYM_UNIFORM)
             sh->nuniform++;
     }
+    /* record block member global slots */
+    for (i = 0; i < sh->nsyms; i++) {
+        struct gl_sym *s = &sh->syms[i];
+        int j;
+        if (s->scope >= 0 || s->block < 0 ||
+            s->kind != SYM_UNIFORM)
+            continue;
+        for (j = 0; j < sh->blocks[s->block].nmembers; j++)
+            if (strcmp(sh->blocks[s->block].members[j].name,
+                       s->name) == 0)
+                sh->blocks[s->block].members[j].slot =
+                    s->slot;
+    }
     sh->nglobal_slots = slot;
     if (sh->nattr > 8) {
         snprintf(sh->log, sizeof sh->log,
                  "ERROR: too many attributes (cap 8)");
-        return 0;
+        rc = 0; goto done;
     }
     if (sh->nvarying > 8) {
         snprintf(sh->log, sizeof sh->log,
                  "ERROR: too many varyings (cap 8)");
-        return 0;
+        rc = 0; goto done;
     }
     /* codegen all functions; main required */
     memset(&G, 0, sizeof G);
@@ -2841,13 +3448,13 @@ static int gl_compile_shader(struct gl_shader *sh)
         if (!main_fn || !main_fn->defined) {
             snprintf(sh->log, sizeof sh->log,
                      "ERROR: missing main()");
-            return 0;
+            rc = 0; goto done;
         }
         if (main_fn->nparams != 0 ||
             main_fn->rettype != GT(GT_VOID, 0)) {
             snprintf(sh->log, sizeof sh->log,
                      "ERROR: main must be void main()");
-            return 0;
+            rc = 0; goto done;
         }
     }
     for (i = 0; i < sh->nfuncs; i++)
@@ -2883,11 +3490,15 @@ static int gl_compile_shader(struct gl_shader *sh)
     }
     if (G.err[0]) {
         snprintf(sh->log, sizeof sh->log, "%s", G.err);
-        return 0;
+        rc = 0; goto done;
     }
     sh->main_frame = gl_find_func(sh, "main")->frame_slots;
     sh->compiled = 1;
-    return 1;
+    rc = 1; goto done;
+done:
+    free(sh->ast);
+    sh->ast = 0;
+    return rc;
 }
 
 /* ---- VM ---- */
@@ -2895,9 +3506,15 @@ struct gl_vmctx {
     struct gl_shader *sh;
     float *globals;         /* nglobal_slots*4 */
     void *tex_user;
-    /* sample texture unit at uv -> rgba */
-    void (*sample)(void *user, int unit, float u, float v,
-                   float out[4]);
+    /* sample: mode 0 texture 1 proj 2 lod 3 fetch 4 size
+       5 bias; coord = xyzw, lod = explicit lod/bias.
+       lod_hint: per-fragment LOD approximation from
+       varying derivatives (texels per pixel, log2 taken
+       at sample time). */
+    void (*sample)(void *user, int unit, int mode,
+                   int sampbase, const float coord[4],
+                   float lod, float lod_hint, float out[4]);
+    float lod_hint;
     int discarded;
 };
 #define GL_VM_MAXDEPTH 16
@@ -3089,6 +3706,67 @@ static void gl_builtin_exec(int id, float *d, float *a,
     case BI_NOTB:
         for (i = 0; i < 4; i++) tmp[i] = a[i] == 0 ? 1 : 0;
         break;
+    case BI_TRUNC:
+        for (i = 0; i < 4; i++)
+            tmp[i] = (float)(int64_t)a[i];
+        break;
+    case BI_ROUND:
+        for (i = 0; i < 4; i++)
+            tmp[i] = floorf(a[i] + 0.5f);
+        break;
+    case BI_ISNAN:
+        for (i = 0; i < 4; i++)
+            tmp[i] = a[i] != a[i] ? 1 : 0;
+        break;
+    case BI_ISINF:
+        for (i = 0; i < 4; i++)
+            tmp[i] = (a[i] > 3.4028235e38f ||
+                      a[i] < -3.4028235e38f) ? 1 : 0;
+        break;
+    case BI_F2I:
+    case BI_F2U:
+        for (i = 0; i < 4; i++) {
+            uint32_t u;
+            memcpy(&u, &a[i], 4);
+            tmp[i] = id == BI_F2I ? (float)(int32_t)u
+                                  : (float)u;
+        }
+        break;
+    case BI_I2F:
+    case BI_U2F:
+        for (i = 0; i < 4; i++) {
+            uint32_t u = (uint32_t)(int64_t)a[i];
+            float f;
+            memcpy(&f, &u, 4);
+            tmp[i] = f;
+        }
+        break;
+    case BI_BITCOUNT:
+        for (i = 0; i < 4; i++) {
+            uint32_t u = (uint32_t)(int64_t)a[i];
+            int n = 0;
+            while (u) { n += u & 1; u >>= 1; }
+            tmp[i] = (float)n;
+        }
+        break;
+    case BI_FINDLSB:
+        for (i = 0; i < 4; i++) {
+            uint32_t u = (uint32_t)(int64_t)a[i];
+            int n = -1, k;
+            for (k = 0; k < 32; k++)
+                if (u & (1u << k)) { n = k; break; }
+            tmp[i] = (float)n;
+        }
+        break;
+    case BI_FINDMSB:
+        for (i = 0; i < 4; i++) {
+            uint32_t u = (uint32_t)(int64_t)a[i];
+            int n = -1, k;
+            for (k = 31; k >= 0; k--)
+                if (u & (1u << k)) { n = k; break; }
+            tmp[i] = (float)n;
+        }
+        break;
     default:
         for (i = 0; i < 4; i++) tmp[i] = 0;
         break;
@@ -3250,17 +3928,60 @@ static void gl_vm_run(struct gl_vmctx *vm, int entry,
         case OP_TEX: {
             float *samp = gl_op_ptr(vm, regs, in->imm[0]);
             int unit = (int)samp[0];
-            float u = a[0], v = a[1];
-            if (in->imm[1] && a[3] != 0) {
-                u /= a[3];
-                v /= a[3];
-            }
+            float coord[4];
+            for (i = 0; i < 4; i++)
+                coord[i] = a[i];
             if (vm->sample)
-                vm->sample(vm->tex_user, unit, u, v, d);
+                vm->sample(vm->tex_user, unit, in->imm[1],
+                           in->imm[2], coord, b[0],
+                           vm->lod_hint, d);
             else
                 for (i = 0; i < 4; i++) d[i] = 0;
             break;
         }
+        case OP_BITAND:
+            for (i = 0; i < 4; i++)
+                d[i] = (float)((int32_t)(int64_t)a[i] &
+                               (int32_t)(int64_t)b[i]);
+            break;
+        case OP_BITOR:
+            for (i = 0; i < 4; i++)
+                d[i] = (float)((int32_t)(int64_t)a[i] |
+                               (int32_t)(int64_t)b[i]);
+            break;
+        case OP_BITXOR:
+            for (i = 0; i < 4; i++)
+                d[i] = (float)((int32_t)(int64_t)a[i] ^
+                               (int32_t)(int64_t)b[i]);
+            break;
+        case OP_BITNOT:
+            for (i = 0; i < 4; i++)
+                d[i] = (float)(~(int32_t)(int64_t)a[i]);
+            break;
+        case OP_SHL:
+            for (i = 0; i < 4; i++)
+                d[i] = (float)((uint32_t)(int64_t)a[i] <<
+                               ((int)b[i] & 31));
+            break;
+        case OP_SHR:
+            for (i = 0; i < 4; i++)
+                d[i] = (float)((int32_t)(int64_t)a[i] >>
+                               ((int)b[i] & 31));
+            break;
+        case OP_IDIV:
+            for (i = 0; i < 4; i++) {
+                int32_t x = (int32_t)(int64_t)a[i];
+                int32_t y = (int32_t)(int64_t)b[i];
+                d[i] = y != 0 ? (float)(x / y) : 0;
+            }
+            break;
+        case OP_IMOD:
+            for (i = 0; i < 4; i++) {
+                int32_t x = (int32_t)(int64_t)a[i];
+                int32_t y = (int32_t)(int64_t)b[i];
+                d[i] = y != 0 ? (float)(x % y) : 0;
+            }
+            break;
         case OP_JMP:
             pc = in->imm[0];
             break;
@@ -3313,10 +4034,15 @@ static void gl_vm_run(struct gl_vmctx *vm, int entry,
         case OP_CVT:
             for (i = 0; i < 4; i++) {
                 if (in->imm[0] == 1)
-                    d[i] = (float)(int)a[i];
+                    d[i] = (float)(int32_t)(int64_t)a[i];
                 else if (in->imm[0] == 2)
                     d[i] = a[i] != 0 ? 1 : 0;
-                else
+                else if (in->imm[0] == 3) {
+                    double v = a[i];
+                    if (v < 0)
+                        v += 4294967296.0;
+                    d[i] = (float)v;
+                } else
                     d[i] = a[i];
             }
             break;
@@ -3348,26 +4074,45 @@ struct gl_buffer {
     int used;
     unsigned char *data;
     int size;
+    int usage;
 };
+/* texture storage kinds */
+enum { GLTK_RGBA8, GLTK_INT, GLTK_DEPTH };
 struct gl_texture {
     int used;
-    int w, h;
-    unsigned char *rgba;    /* row 0 = bottom (GL order) */
+    int w, h, d;            /* level 0 dims (d=1 for 2D) */
+    int target;             /* 0x0DE1 2D / 0x806F 3D */
+    int internalformat;
+    int kind;               /* GLTK_* */
+    unsigned char *rgba;    /* GLTK_RGBA8, row0=bottom,
+                               slices concatenated */
+    int32_t *idata;         /* GLTK_INT: RGBA int32/texel */
+    float *fdata;           /* GLTK_DEPTH: float/texel */
+    unsigned char *mips[11];/* levels 1..11 (RGBA8) */
+    int32_t *imips[11];
+    int mipw[11], miph[11], mipd[11];
+    int nmips;              /* generated levels beyond 0 */
     int min_filter, mag_filter;
-    int wrap_s, wrap_t;
+    int wrap_s, wrap_t, wrap_r;
+    int base_level, max_level;
+    float min_lod, max_lod;
     int complete;
+    int immutable;          /* texStorage */
 };
 struct gl_program {
     int used;
     int vs, fs;             /* shader object indices */
     int linked;
     char log[512];
-    /* attrib locations: index into vs syms order */
     struct {
         char name[64];
         int vs_slot, type, arrlen;
+        int loc;            /* attrib location 0..7 */
     } attribs[8];
     int nattribs;
+    /* bindAttribLocation requests, applied at link */
+    struct { char name[64]; int loc; } pending_loc[8];
+    int npending_loc;
     struct {
         char name[64];
         int vs_slot, fs_slot, type, arrlen;
@@ -3378,18 +4123,54 @@ struct gl_program {
     struct {
         char name[64];
         int vs_slot, fs_slot, type;
+        int flat;
     } varyings[8];
     int nvaryings;
+    /* uniform blocks (merged across stages) */
+    struct {
+        char name[64];
+        int binding;
+        int size;
+        int nmembers;
+        struct {
+            char name[64];
+            int type, arrlen, offset;
+            int vs_slot, fs_slot;
+        } members[GL_MAXMEMBERS];
+    } blocks[GL_MAXBLOCKS];
+    int nblocks;
+    /* transform feedback */
+    char tf_names[8][64];
+    int tf_nnames;
+    int tf_mode;            /* 0x8C8C interleaved /
+                               0x8C8D separate */
+    struct { int vs_slot, type; } tf_resolved[8];
+    int tf_nresolved;
+    int fragout_mask;       /* locations written by FS */
+};
+struct gl_attach {
+    int kind;               /* 0 none 1 texture 2 rb */
+    int idx;
+    int level;
+    int layer;              /* 3D layer */
 };
 struct gl_fbo {
     int used;
-    int color_tex;          /* texture index or -1 */
-    int depth_rb;           /* renderbuffer index or -1 */
+    struct gl_attach color[4];
+    struct gl_attach depth;
+    struct gl_attach stencil;
+    int draw_buffers[4];    /* attachment idx or -1 NONE */
+    int read_buffer;        /* attachment idx or -1 */
 };
 struct gl_rb {
     int used;
-    int w, h;
+    int w, h;               /* logical dims */
+    int internalformat;
+    int samples;            /* 0/1 = single, >1 MSAA */
+    unsigned char *color;   /* RGBA8 storage (scaled) */
+    int32_t *idata;         /* integer storage */
     float *depth;
+    unsigned char *stencil;
 };
 struct gl_attrib_state {
     int enabled;
@@ -3399,46 +4180,121 @@ struct gl_attrib_state {
     int normalized;
     int stride;
     int offset;
+    int divisor;            /* instancing */
+    int integer;            /* vertexAttribIPointer */
     float current[4];
+    int32_t currenti[4];
+};
+struct gl_vao {
+    int used;
+    struct gl_attrib_state attribs[8];
+    int element_buffer;
+};
+struct gl_tfobj {
+    int used;
+    struct { int buffer, offset, size; } bindings[4];
+};
+struct gl_query {
+    int used;
+    int target;
+    unsigned long long result;
+    int active;
+};
+struct gl_sampler {
+    int used;
+    int min_filter, mag_filter;
+    int wrap_s, wrap_t, wrap_r;
+    float min_lod, max_lod;
+};
+struct gl_sync {
+    int used;
 };
 struct gl_ctx {
     int node;               /* canvas node */
-    int w, h;               /* drawing buffer */
-    unsigned char *color;   /* RGBA, row0=bottom */
+    int is2;                /* WebGL2 context */
+    int w, h;               /* drawing buffer (logical) */
+    /* context attributes (actual) */
+    int attr_alpha, attr_depth, attr_stencil;
+    int attr_antialias, attr_premult, attr_preserve;
+    int ss;                 /* supersample factor 1 or 2 */
+    unsigned char *color;   /* RGBA, row0=bottom, w*ss */
     float *depth;
+    unsigned char *stencil;
     int viewport[4];
     int scissor[4];
     int scissor_test;
     float clear_color[4];
     float clear_depth;
+    int clear_stencil;
     int depth_test, depth_func, depth_mask;
-    int blend, blend_src, blend_dst;
-    int blend_src_a, blend_dst_a;
-    int blend_eq, blend_eq_a;
+    int blend;
+    /* per-draw-buffer blend/mask state */
+    int blend_src[4], blend_dst[4];
+    int blend_src_a[4], blend_dst_a[4];
+    int blend_eq[4], blend_eq_a[4];
+    float blend_color[4];
+    int color_mask[4][4];
     int cull, cull_mode, front_face;
     float line_width;
     float polygon_offset_factor, polygon_offset_units;
     int polygon_offset_fill;
-    int color_mask[4];
     int stencil_test;
+    int stencil_func[2], stencil_ref[2];
+    int stencil_value_mask[2], stencil_write_mask[2];
+    int stencil_fail[2], stencil_zfail[2], stencil_zpass[2];
+    int rasterizer_discard;
+    int sample_alpha_to_coverage, sample_coverage;
+    float sample_coverage_value;
+    int sample_coverage_invert;
+    int dither;
     struct gl_buffer buffers[GL_MAXOBJ];
     struct gl_texture textures[GL_MAXOBJ];
     struct gl_shader *shaders[GL_MAXOBJ];
-    struct gl_program programs[GL_MAXOBJ];
+    struct gl_program *programs[GL_MAXOBJ];
     struct gl_fbo fbos[GL_MAXOBJ];
     struct gl_rb rbs[GL_MAXOBJ];
+    struct gl_vao vaos[GL_MAXOBJ];
+    struct gl_tfobj tfobjs[GL_MAXOBJ];
+    struct gl_query queries[GL_MAXOBJ];
+    struct gl_sampler samplers[GL_MAXOBJ];
+    struct gl_sync syncs[GL_MAXOBJ];
     int bound_array_buffer;
-    int bound_element_buffer;
+    int bound_element_buffer;   /* current VAO state */
+    int default_element_buffer;
+    int bound_uniform_buffer;
+    int bound_tf_buffer;
+    int bound_copy_read, bound_copy_write;
+    int bound_pixel_pack, bound_pixel_unpack;
+    struct { int buffer, offset, size; }
+        uniform_bindings[8];
+    struct { int buffer, offset, size; }
+        tf_bindings[4];         /* default TF object */
+    int bound_vao;              /* -1 = default */
+    struct gl_attrib_state attribs[8]; /* default VAO */
+    struct gl_attrib_state *cur_attribs;
+    int bound_tf;               /* -1 = default */
+    int tf_active, tf_paused, tf_prim_mode;
+    int tf_cursor[4];           /* bytes written/binding */
+    unsigned long long tf_prims_written;
+    int active_query[4];        /* by target slot */
+    unsigned long long query_samples;
     int active_unit;
-    int bound_tex[8];
-    int bound_fbo, bound_rb;
+    int bound_tex[8];           /* TEXTURE_2D per unit */
+    int bound_tex3d[8];         /* TEXTURE_3D per unit */
+    int bound_sampler[8];
+    int bound_draw_fbo, bound_read_fbo;
+    int default_draw_none;      /* drawBuffers([NONE]) */
+    int bound_rb;
     int cur_program;
-    struct gl_attrib_state attribs[8];
     int error;
     int unpack_flip_y;
     int unpack_premultiply;
     int pack_alignment;
     int unpack_alignment;
+    int unpack_row_length, unpack_skip_rows;
+    int unpack_skip_pixels, unpack_image_height;
+    int unpack_skip_images;
+    int pack_row_length;
     float *vs_globals, *fs_globals;
     int vs_globals_cap, fs_globals_cap;
     float *regs;            /* VM scratch */
@@ -3448,6 +4304,38 @@ struct gl_ctx {
 #define GL_MAXCTX 8
 static struct gl_ctx *gl_ctxs[GL_MAXCTX];
 
+static void gl_attrib_state_init(struct gl_attrib_state *a)
+{
+    int i;
+    for (i = 0; i < 8; i++) {
+        memset(&a[i], 0, sizeof a[i]);
+        a[i].buffer = -1;
+        a[i].size = 4;
+        a[i].type = 0x1406;
+        a[i].current[3] = 1;
+        a[i].currenti[3] = 1;
+    }
+}
+static void gl_ctx_alloc_default(struct gl_ctx *c)
+{
+    int sw = c->w * c->ss, sh = c->h * c->ss, i;
+    free(c->color);
+    free(c->depth);
+    free(c->stencil);
+    c->color = (unsigned char *)calloc((size_t)sw * sh, 4);
+    c->depth = 0;
+    c->stencil = 0;
+    if (c->attr_depth) {
+        c->depth = (float *)malloc((size_t)sw * sh *
+                                   sizeof(float));
+        if (c->depth)
+            for (i = 0; i < sw * sh; i++)
+                c->depth[i] = 1.0f;
+    }
+    if (c->attr_stencil)
+        c->stencil = (unsigned char *)calloc(
+            (size_t)sw * sh, 1);
+}
 static struct gl_ctx *gl_ctx_new(int node, int w, int h)
 {
     int i;
@@ -3468,11 +4356,12 @@ static struct gl_ctx *gl_ctx_new(int node, int w, int h)
     if (h > 1024) h = 1024;
     c->w = w;
     c->h = h;
-    c->color = (unsigned char *)calloc((size_t)w * h, 4);
-    c->depth = (float *)malloc((size_t)w * h * sizeof(float));
-    if (c->depth)
-        for (i = 0; i < w * h; i++)
-            c->depth[i] = 1.0f;
+    c->attr_alpha = 1;
+    c->attr_depth = 1;
+    c->attr_premult = 1;
+    c->attr_preserve = 1;
+    c->ss = 1;
+    gl_ctx_alloc_default(c);
     c->viewport[2] = w;
     c->viewport[3] = h;
     c->scissor[2] = w;
@@ -3480,27 +4369,52 @@ static struct gl_ctx *gl_ctx_new(int node, int w, int h)
     c->clear_depth = 1.0f;
     c->depth_func = 0x0201; /* LESS */
     c->depth_mask = 1;
-    c->blend_src = 1;       /* ONE */
-    c->blend_dst = 0;       /* ZERO */
-    c->blend_src_a = 1;
-    c->blend_dst_a = 0;
-    c->blend_eq = 0x8006;   /* FUNC_ADD */
-    c->blend_eq_a = 0x8006;
+    for (i = 0; i < 4; i++) {
+        c->blend_src[i] = 1;       /* ONE */
+        c->blend_dst[i] = 0;       /* ZERO */
+        c->blend_src_a[i] = 1;
+        c->blend_dst_a[i] = 0;
+        c->blend_eq[i] = 0x8006;   /* FUNC_ADD */
+        c->blend_eq_a[i] = 0x8006;
+        c->color_mask[i][0] = c->color_mask[i][1] =
+            c->color_mask[i][2] = c->color_mask[i][3] = 1;
+        c->uniform_bindings[i].buffer = -1;
+        c->uniform_bindings[i + 4].buffer = -1;
+        c->tf_bindings[i].buffer = -1;
+        c->active_query[i] = -1;
+    }
     c->cull_mode = 0x0405;  /* BACK */
     c->front_face = 0x0901; /* CCW */
     c->line_width = 1;
-    c->color_mask[0] = c->color_mask[1] =
-        c->color_mask[2] = c->color_mask[3] = 1;
+    c->dither = 1;
+    for (i = 0; i < 2; i++) {
+        c->stencil_func[i] = 0x0207; /* ALWAYS */
+        c->stencil_value_mask[i] = 0xff;
+        c->stencil_write_mask[i] = 0xff;
+        c->stencil_fail[i] = 0x1E00;  /* KEEP */
+        c->stencil_zfail[i] = 0x1E00;
+        c->stencil_zpass[i] = 0x1E00;
+    }
     c->bound_array_buffer = -1;
     c->bound_element_buffer = -1;
+    c->default_element_buffer = -1;
+    c->bound_uniform_buffer = -1;
+    c->bound_tf_buffer = -1;
+    c->bound_copy_read = -1;
+    c->bound_copy_write = -1;
+    c->bound_pixel_pack = -1;
+    c->bound_pixel_unpack = -1;
+    c->bound_vao = -1;
+    c->bound_tf = -1;
+    gl_attrib_state_init(c->attribs);
+    c->cur_attribs = c->attribs;
     for (i = 0; i < 8; i++) {
         c->bound_tex[i] = -1;
-        c->attribs[i].buffer = -1;
-        c->attribs[i].size = 4;
-        c->attribs[i].type = 0x1406;
-        c->attribs[i].current[3] = 1;
+        c->bound_tex3d[i] = -1;
+        c->bound_sampler[i] = -1;
     }
-    c->bound_fbo = -1;
+    c->bound_draw_fbo = -1;
+    c->bound_read_fbo = -1;
     c->bound_rb = -1;
     c->cur_program = -1;
     c->pack_alignment = 4;
@@ -3518,21 +4432,30 @@ static void gl_ctx_resize(struct gl_ctx *c, int w, int h)
     if (h > 1024) h = 1024;
     if (w == c->w && h == c->h)
         return;
-    free(c->color);
-    free(c->depth);
     c->w = w;
     c->h = h;
-    c->color = (unsigned char *)calloc((size_t)w * h, 4);
-    c->depth = (float *)malloc((size_t)w * h * sizeof(float));
-    if (c->depth) {
-        int i;
-        for (i = 0; i < w * h; i++)
-            c->depth[i] = 1.0f;
-    }
+    gl_ctx_alloc_default(c);
     c->viewport[0] = 0;
     c->viewport[1] = 0;
     c->viewport[2] = w;
     c->viewport[3] = h;
+}
+static void gl_texture_free_data(struct gl_texture *tx)
+{
+    int i;
+    free(tx->rgba);
+    free(tx->idata);
+    free(tx->fdata);
+    tx->rgba = 0;
+    tx->idata = 0;
+    tx->fdata = 0;
+    for (i = 0; i < 11; i++) {
+        free(tx->mips[i]);
+        free(tx->imips[i]);
+        tx->mips[i] = 0;
+        tx->imips[i] = 0;
+    }
+    tx->nmips = 0;
 }
 static void gl_ctx_free(struct gl_ctx *c)
 {
@@ -3544,17 +4467,22 @@ static void gl_ctx_free(struct gl_ctx *c)
             gl_ctxs[i] = 0;
     for (i = 0; i < GL_MAXOBJ; i++) {
         free(c->buffers[i].data);
-        free(c->textures[i].rgba);
+        gl_texture_free_data(&c->textures[i]);
+        free(c->rbs[i].color);
+        free(c->rbs[i].idata);
         free(c->rbs[i].depth);
+        free(c->rbs[i].stencil);
         if (c->shaders[i]) {
             free(c->shaders[i]->source);
             free(c->shaders[i]->code);
             free(c->shaders[i]->ast);
             free(c->shaders[i]);
         }
+        free(c->programs[i]);
     }
     free(c->color);
     free(c->depth);
+    free(c->stencil);
     free(c->vs_globals);
     free(c->fs_globals);
     free(c->regs);
@@ -3572,40 +4500,216 @@ static int gl_alloc_obj(int *used_arr, int stride)
     return -1;
 }
 
-/* current draw target */
+/* current draw target. Storage dims = w*scale; scale 2
+   for MSAA renderbuffers and antialiased default
+   framebuffer (2x supersampling, box resolve). */
 struct gl_target {
-    unsigned char *color;
-    float *depth;
-    int w, h;
     int is_fbo;
+    int w, h;               /* logical dims */
+    int scale;
+    int msaa;
+    struct {
+        unsigned char *color;   /* RGBA8 or NULL */
+        int32_t *idata;         /* integer or NULL */
+    } att[4];
+    float *depth;
+    unsigned char *stencil;
+    int draw_buffers[4];    /* attachment idx or -1 */
+    int read_buffer;
 };
+/* internalformat classification:
+   0 colour RGBA8, 1 integer, 2 depth, 3 stencil,
+   4 depth+stencil */
+static int gl_format_kind(int fmt)
+{
+    switch (fmt) {
+    case 0x8D48: /* STENCIL_INDEX8 */
+        return 3;
+    case 0x81A5: case 0x81A6: case 0x8CAC: /* DEPTH16/24/32F */
+    case 0x1902: /* DEPTH_COMPONENT */
+        return 2;
+    case 0x88F0: case 0x8CAD: case 0x84F9:
+        return 4; /* DEPTH24_STENCIL8 / 32F_STENCIL8 */
+    /* integer formats: R/RG family + RGB(A) I/UI family */
+    case 0x8231: case 0x8232: case 0x8233: case 0x8234:
+    case 0x8235: case 0x8236: case 0x8237: case 0x8238:
+    case 0x8239: case 0x823A: case 0x823B: case 0x823C:
+    case 0x8D70: case 0x8D71: case 0x8D72: case 0x8D73:
+    case 0x8D74: case 0x8D75: case 0x8D76: case 0x8D77:
+    case 0x8D78: case 0x8D79: case 0x8D7A: case 0x8D7B:
+    case 0x8D7C: case 0x8D7D: case 0x8D7E: case 0x8D7F:
+    case 0x8D80: case 0x8D81: case 0x8D82: case 0x8D83:
+    case 0x8D84: case 0x8D85: case 0x8D86: case 0x8D87:
+    case 0x8D88: case 0x8D89: case 0x8D8A: case 0x8D8B:
+    case 0x8D8C: case 0x8D8D: case 0x8D8E: case 0x8D8F:
+    case 0x906F: /* RGB10_A2UI */
+        return 1;
+    default:
+        return 0;
+    }
+}
+/* resolve one attachment to storage pointers + dims */
+static int gl_attach_resolve(struct gl_ctx *c,
+                             struct gl_attach *at,
+                             unsigned char **color,
+                             int32_t **idata,
+                             float **depth,
+                             unsigned char **stencil,
+                             int *w, int *h, int *scale)
+{
+    *color = 0;
+    *idata = 0;
+    *depth = 0;
+    *stencil = 0;
+    *scale = 1;
+    if (at->kind == 1) { /* texture */
+        struct gl_texture *tx;
+        if (at->idx < 0 || at->idx >= GL_MAXOBJ)
+            return 0;
+        tx = &c->textures[at->idx];
+        if (!tx->used || tx->w <= 0)
+            return 0;
+        if (at->level == 0) {
+            *w = tx->w;
+            *h = tx->h;
+            if (tx->kind == GLTK_INT) {
+                if (!tx->idata) return 0;
+                *idata = tx->idata +
+                         (size_t)at->layer * tx->w * tx->h * 4;
+            } else if (tx->kind == GLTK_DEPTH) {
+                if (!tx->fdata) return 0;
+                *depth = tx->fdata +
+                         (size_t)at->layer * tx->w * tx->h;
+            } else {
+                if (!tx->rgba) return 0;
+                *color = tx->rgba +
+                         (size_t)at->layer * tx->w * tx->h * 4;
+            }
+        } else {
+            int li = at->level - 1;
+            if (li < 0 || li >= 11 || li >= tx->nmips)
+                return 0;
+            *w = tx->mipw[li];
+            *h = tx->miph[li];
+            if (tx->kind == GLTK_INT) {
+                if (!tx->imips[li]) return 0;
+                *idata = tx->imips[li] +
+                         (size_t)at->layer * *w * *h * 4;
+            } else {
+                if (!tx->mips[li]) return 0;
+                *color = tx->mips[li] +
+                         (size_t)at->layer * *w * *h * 4;
+            }
+        }
+        return 1;
+    }
+    if (at->kind == 2) { /* renderbuffer */
+        struct gl_rb *rb;
+        if (at->idx < 0 || at->idx >= GL_MAXOBJ)
+            return 0;
+        rb = &c->rbs[at->idx];
+        if (!rb->used || rb->w <= 0)
+            return 0;
+        *w = rb->w;
+        *h = rb->h;
+        *scale = rb->samples > 1 ? 2 : 1;
+        *color = rb->color;
+        *idata = rb->idata;
+        *depth = rb->depth;
+        *stencil = rb->stencil;
+        return 1;
+    }
+    return 0;
+}
+static int gl_get_target_fbo(struct gl_ctx *c, int fbo_idx,
+                             struct gl_target *t)
+{
+    int i, have = 0;
+    memset(t, 0, sizeof *t);
+    t->scale = 1;
+    if (fbo_idx >= 0) {
+        struct gl_fbo *f = &c->fbos[fbo_idx];
+        t->is_fbo = 1;
+        for (i = 0; i < 4; i++) {
+            t->draw_buffers[i] = f->draw_buffers[i];
+            if (f->color[i].kind) {
+                int w, h, sc;
+                unsigned char *col;
+                int32_t *id;
+                float *dep;
+                unsigned char *st;
+                if (!gl_attach_resolve(c, &f->color[i],
+                                       &col, &id, &dep,
+                                       &st, &w, &h, &sc))
+                    return 0;
+                t->att[i].color = col;
+                t->att[i].idata = id;
+                if (!have) {
+                    t->w = w;
+                    t->h = h;
+                    t->scale = sc;
+                    have = 1;
+                }
+            }
+        }
+        t->read_buffer = f->read_buffer;
+        if (f->depth.kind) {
+            int w, h, sc;
+            unsigned char *col;
+            int32_t *id;
+            unsigned char *st;
+            if (gl_attach_resolve(c, &f->depth, &col, &id,
+                                  &t->depth, &st, &w, &h,
+                                  &sc)) {
+                if (!have) {
+                    t->w = w;
+                    t->h = h;
+                    t->scale = sc;
+                    have = 1;
+                }
+                if (st && !t->stencil)
+                    t->stencil = st;
+            }
+        }
+        if (f->stencil.kind) {
+            int w, h, sc;
+            unsigned char *col;
+            int32_t *id;
+            float *dep;
+            if (gl_attach_resolve(c, &f->stencil, &col,
+                                  &id, &dep, &t->stencil,
+                                  &w, &h, &sc) && !have) {
+                t->w = w;
+                t->h = h;
+                t->scale = sc;
+                have = 1;
+            }
+        }
+        t->msaa = t->scale > 1;
+        return have;
+    }
+    t->is_fbo = 0;
+    t->w = c->w;
+    t->h = c->h;
+    t->scale = c->ss;
+    t->att[0].color = c->color;
+    t->depth = c->depth;
+    t->stencil = c->stencil;
+    t->draw_buffers[0] = c->default_draw_none ? -1 : 0;
+    t->draw_buffers[1] = t->draw_buffers[2] =
+        t->draw_buffers[3] = -1;
+    t->read_buffer = c->default_draw_none ? -1 : 0;
+    return t->att[0].color != 0;
+}
 static int gl_get_target(struct gl_ctx *c,
                          struct gl_target *t)
 {
-    if (c->bound_fbo >= 0) {
-        struct gl_fbo *f = &c->fbos[c->bound_fbo];
-        if (f->color_tex < 0)
-            return 0;
-        {
-            struct gl_texture *tx = &c->textures[f->color_tex];
-            if (!tx->rgba)
-                return 0;
-            t->color = tx->rgba;
-            t->w = tx->w;
-            t->h = tx->h;
-            t->is_fbo = 1;
-            t->depth = 0;
-            if (f->depth_rb >= 0)
-                t->depth = c->rbs[f->depth_rb].depth;
-            return 1;
-        }
-    }
-    t->color = c->color;
-    t->depth = c->depth;
-    t->w = c->w;
-    t->h = c->h;
-    t->is_fbo = 0;
-    return t->color != 0;
+    return gl_get_target_fbo(c, c->bound_draw_fbo, t);
+}
+static int gl_get_read_target(struct gl_ctx *c,
+                              struct gl_target *t)
+{
+    return gl_get_target_fbo(c, c->bound_read_fbo, t);
 }
 
 /* texture sampling */
@@ -3624,76 +4728,303 @@ static float gl_wrap_coord(float u, int wrap)
     }
     return u;
 }
-static void gl_sample_tex(struct gl_texture *tx, float u,
-                          float v, float out[4])
+static int gl_wrap_index(int x, int n, int wrap)
 {
-    float x, y;
-    int i;
-    if (!tx || !tx->rgba || tx->w <= 0) {
-        out[0] = out[1] = out[2] = 0;
-        out[3] = 1;
-        return;
+    if (wrap == 0x2901) { /* REPEAT */
+        x %= n;
+        if (x < 0) x += n;
+        return x;
     }
-    u = gl_wrap_coord(u, tx->wrap_s);
-    v = gl_wrap_coord(v, tx->wrap_t);
-    if (tx->mag_filter == 0x2601 ||
-        tx->min_filter == 0x2601) { /* LINEAR */
-        float fx = u * tx->w - 0.5f;
-        float fy = v * tx->h - 0.5f;
-        int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
-        float ax = fx - x0, ay = fy - y0;
-        float acc[4] = { 0, 0, 0, 0 };
-        int dx, dy;
-        for (dy = 0; dy < 2; dy++)
-            for (dx = 0; dx < 2; dx++) {
-                int xx = x0 + dx, yy = y0 + dy;
-                float wgt = (dx ? ax : 1 - ax) *
-                            (dy ? ay : 1 - ay);
-                const unsigned char *p;
-                if (tx->wrap_s == 0x2901)
-                    xx = ((xx % tx->w) + tx->w) % tx->w;
-                else {
-                    if (xx < 0) xx = 0;
-                    if (xx >= tx->w) xx = tx->w - 1;
-                }
-                if (tx->wrap_t == 0x2901)
-                    yy = ((yy % tx->h) + tx->h) % tx->h;
-                else {
-                    if (yy < 0) yy = 0;
-                    if (yy >= tx->h) yy = tx->h - 1;
-                }
-                p = tx->rgba + ((size_t)yy * tx->w + xx) * 4;
-                for (i = 0; i < 4; i++)
-                    acc[i] += p[i] / 255.0f * wgt;
-            }
-        for (i = 0; i < 4; i++)
-            out[i] = acc[i];
-        return;
+    if (wrap == 0x8370) { /* MIRRORED_REPEAT */
+        int period = 2 * n;
+        x %= period;
+        if (x < 0) x += period;
+        if (x >= n) x = period - 1 - x;
+        return x;
     }
-    x = u * tx->w;
-    y = v * tx->h;
-    {
-        int xi = (int)x, yi = (int)y;
-        const unsigned char *p;
-        if (xi >= tx->w) xi = tx->w - 1;
-        if (yi >= tx->h) yi = tx->h - 1;
-        if (xi < 0) xi = 0;
-        if (yi < 0) yi = 0;
-        p = tx->rgba + ((size_t)yi * tx->w + xi) * 4;
-        for (i = 0; i < 4; i++)
-            out[i] = p[i] / 255.0f;
+    if (x < 0) return 0;
+    if (x >= n) return n - 1;
+    return x;
+}
+/* level dims; level 0 = base */
+static void gl_level_dims(struct gl_texture *tx, int level,
+                          int *w, int *h, int *d)
+{
+    if (level <= 0) {
+        *w = tx->w; *h = tx->h; *d = tx->d;
+    } else if (level - 1 < tx->nmips) {
+        *w = tx->mipw[level - 1];
+        *h = tx->miph[level - 1];
+        *d = tx->mipd[level - 1];
+    } else {
+        *w = tx->w >> level; if (*w < 1) *w = 1;
+        *h = tx->h >> level; if (*h < 1) *h = 1;
+        *d = tx->d >> level; if (*d < 1) *d = 1;
     }
 }
-static void gl_vm_sample(void *user, int unit, float u,
-                         float v, float out[4])
+/* raw texel fetch at integer coords (already wrapped) */
+static void gl_texel(struct gl_texture *tx, int level,
+                     int x, int y, int z, float out[4])
 {
-    struct gl_ctx *c = (struct gl_ctx *)user;
-    if (unit < 0 || unit >= 8 || c->bound_tex[unit] < 0) {
-        out[0] = out[1] = out[2] = 0;
+    int w, h, d, i;
+    size_t idx;
+    gl_level_dims(tx, level, &w, &h, &d);
+    if (z < 0) z = 0;
+    if (z >= d) z = d - 1;
+    idx = ((size_t)z * h + y) * w + x;
+    if (tx->kind == GLTK_INT) {
+        const int32_t *p;
+        if (level == 0) {
+            if (!tx->idata) goto black;
+            p = tx->idata + idx * 4;
+        } else {
+            if (level - 1 >= tx->nmips ||
+                !tx->imips[level - 1])
+                goto black;
+            p = tx->imips[level - 1] + idx * 4;
+        }
+        for (i = 0; i < 4; i++)
+            out[i] = (float)p[i];
+        return;
+    }
+    if (tx->kind == GLTK_DEPTH) {
+        float v;
+        if (level != 0 || !tx->fdata)
+            goto black;
+        v = tx->fdata[idx];
+        out[0] = out[1] = out[2] = v;
         out[3] = 1;
         return;
     }
-    gl_sample_tex(&c->textures[c->bound_tex[unit]], u, v, out);
+    {
+        const unsigned char *p;
+        if (level == 0) {
+            if (!tx->rgba) goto black;
+            p = tx->rgba + idx * 4;
+        } else {
+            if (level - 1 >= tx->nmips ||
+                !tx->mips[level - 1])
+                goto black;
+            p = tx->mips[level - 1] + idx * 4;
+        }
+        for (i = 0; i < 4; i++)
+            out[i] = p[i] / 255.0f;
+        return;
+    }
+black:
+    out[0] = out[1] = out[2] = 0;
+    out[3] = 1;
+}
+struct gl_samp_params {
+    int min_filter, mag_filter;
+    int wrap_s, wrap_t, wrap_r;
+    float min_lod, max_lod;
+};
+/* sample one level with nearest/linear */
+static void gl_sample_level(struct gl_texture *tx,
+                            struct gl_samp_params *sp,
+                            int level, int linear,
+                            float u, float v, float wcoord,
+                            float out[4])
+{
+    int w, h, d, i;
+    gl_level_dims(tx, level, &w, &h, &d);
+    u = gl_wrap_coord(u, sp->wrap_s);
+    v = gl_wrap_coord(v, sp->wrap_t);
+    if (tx->target == 0x806F)
+        wcoord = gl_wrap_coord(wcoord, sp->wrap_r);
+    if (!linear || tx->kind == GLTK_INT) {
+        int xi = gl_wrap_index((int)(u * w), w, sp->wrap_s);
+        int yi = gl_wrap_index((int)(v * h), h, sp->wrap_t);
+        int zi = tx->target == 0x806F
+                     ? gl_wrap_index((int)(wcoord * d), d,
+                                     sp->wrap_r)
+                     : 0;
+        gl_texel(tx, level, xi, yi, zi, out);
+        return;
+    }
+    {
+        float fx = u * w - 0.5f;
+        float fy = v * h - 0.5f;
+        float fz = tx->target == 0x806F
+                       ? wcoord * d - 0.5f : 0;
+        int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+        int z0 = (int)floorf(fz);
+        float ax = fx - x0, ay = fy - y0, az = fz - z0;
+        float acc[4] = { 0, 0, 0, 0 };
+        int dx, dy, dz, nz = tx->target == 0x806F ? 2 : 1;
+        if (nz == 1)
+            az = 0;
+        for (dz = 0; dz < nz; dz++)
+            for (dy = 0; dy < 2; dy++)
+                for (dx = 0; dx < 2; dx++) {
+                    float wgt = (dx ? ax : 1 - ax) *
+                                (dy ? ay : 1 - ay) *
+                                (nz == 2
+                                     ? (dz ? az : 1 - az)
+                                     : 1.0f);
+                    float t4[4];
+                    gl_texel(tx, level,
+                             gl_wrap_index(x0 + dx, w,
+                                           sp->wrap_s),
+                             gl_wrap_index(y0 + dy, h,
+                                           sp->wrap_t),
+                             gl_wrap_index(z0 + dz, d,
+                                           sp->wrap_r),
+                             t4);
+                    for (i = 0; i < 4; i++)
+                        acc[i] += t4[i] * wgt;
+                }
+        for (i = 0; i < 4; i++)
+            out[i] = acc[i];
+    }
+}
+static int gl_is_pot(int n) { return n > 0 && (n & (n - 1)) == 0; }
+static void gl_vm_sample(void *user, int unit, int mode,
+                         int sampbase, const float coord[4],
+                         float lod, float lod_hint,
+                         float out[4])
+{
+    struct gl_ctx *c = (struct gl_ctx *)user;
+    struct gl_texture *tx;
+    struct gl_samp_params sp;
+    int is3d = sampbase == GT_SAMP3 ||
+               sampbase == GT_ISAMP3 ||
+               sampbase == GT_USAMP3;
+    int idx, i;
+    float u = coord[0], v = coord[1], w = coord[2];
+    out[0] = out[1] = out[2] = 0;
+    out[3] = 1;
+    if (unit < 0 || unit >= 8)
+        return;
+    idx = is3d ? c->bound_tex3d[unit] : c->bound_tex[unit];
+    if (idx < 0)
+        return;
+    tx = &c->textures[idx];
+    if (!tx->used || tx->w <= 0 || !tx->complete)
+        return;
+    sp.min_filter = tx->min_filter;
+    sp.mag_filter = tx->mag_filter;
+    sp.wrap_s = tx->wrap_s;
+    sp.wrap_t = tx->wrap_t;
+    sp.wrap_r = tx->wrap_r;
+    sp.min_lod = tx->min_lod;
+    sp.max_lod = tx->max_lod;
+    if (c->bound_sampler[unit] >= 0) {
+        struct gl_sampler *sm =
+            &c->samplers[c->bound_sampler[unit]];
+        if (sm->used) {
+            sp.min_filter = sm->min_filter;
+            sp.mag_filter = sm->mag_filter;
+            sp.wrap_s = sm->wrap_s;
+            sp.wrap_t = sm->wrap_t;
+            sp.wrap_r = sm->wrap_r;
+            sp.min_lod = sm->min_lod;
+            sp.max_lod = sm->max_lod;
+        }
+    }
+    if (mode == 4) { /* textureSize: lod in coord[0] */
+        int lw, lh, ld, level = (int)coord[0];
+        if (level < 0) level = 0;
+        gl_level_dims(tx, level, &lw, &lh, &ld);
+        out[0] = (float)lw;
+        out[1] = (float)lh;
+        out[2] = (float)ld;
+        out[3] = 1;
+        return;
+    }
+    if (mode == 3) { /* texelFetch: integer coords */
+        int level = (int)lod;
+        int lw, lh, ld;
+        if (level < 0) level = 0;
+        gl_level_dims(tx, level, &lw, &lh, &ld);
+        gl_texel(tx, level,
+                 gl_wrap_index((int)coord[0], lw, 0x812F),
+                 gl_wrap_index((int)coord[1], lh, 0x812F),
+                 gl_wrap_index((int)coord[2], ld, 0x812F),
+                 out);
+        return;
+    }
+    if (mode == 1 && coord[3] != 0) { /* proj */
+        u /= coord[3];
+        v /= coord[3];
+        w /= coord[3];
+    }
+    /* WebGL1 NPOT completeness */
+    if (!c->is2 &&
+        (!gl_is_pot(tx->w) || !gl_is_pot(tx->h))) {
+        int mip = sp.min_filter >= 0x2700 &&
+                  sp.min_filter <= 0x2703;
+        if (mip || sp.wrap_s != 0x812F ||
+            sp.wrap_t != 0x812F)
+            return; /* incomplete: (0,0,0,1) */
+    }
+    {
+        int mip_filter = sp.min_filter >= 0x2700 &&
+                         sp.min_filter <= 0x2703;
+        float eff_lod;
+        int maxlevel = tx->nmips;
+        if (tx->max_level < maxlevel)
+            maxlevel = tx->max_level;
+        if (mode == 2)
+            eff_lod = lod;
+        else {
+            float texels = lod_hint *
+                           (tx->w > tx->h ? tx->w : tx->h);
+            eff_lod = texels > 1 ? log2f(texels) : 0;
+            if (mode == 5)
+                eff_lod += lod; /* bias */
+        }
+        if (eff_lod < sp.min_lod) eff_lod = sp.min_lod;
+        if (eff_lod > sp.max_lod) eff_lod = sp.max_lod;
+        if (!mip_filter || eff_lod <= 0) {
+            int linear = eff_lod <= 0
+                             ? sp.mag_filter == 0x2601
+                             : sp.min_filter == 0x2601;
+            gl_sample_level(tx, &sp, tx->base_level,
+                            linear, u, v, w, out);
+            return;
+        }
+        /* minification with mipmaps */
+        {
+            float fl = eff_lod;
+            int l0, l1;
+            float frac;
+            int trilinear =
+                sp.min_filter == 0x2703 ||
+                sp.min_filter == 0x2702;
+            int linear_in_level =
+                sp.min_filter == 0x2701 ||
+                sp.min_filter == 0x2703;
+            if (fl > maxlevel) fl = (float)maxlevel;
+            if (trilinear) {
+                l0 = (int)floorf(fl);
+                frac = fl - l0;
+                l1 = l0 + 1;
+                if (l1 > maxlevel) {
+                    l1 = maxlevel;
+                    frac = 0;
+                }
+            } else {
+                l0 = (int)(fl + 0.5f);
+                if (l0 > maxlevel) l0 = maxlevel;
+                l1 = l0;
+                frac = 0;
+            }
+            gl_sample_level(tx, &sp, tx->base_level + l0,
+                            linear_in_level, u, v, w, out);
+            if (frac > 0 && l1 != l0) {
+                float o2[4];
+                gl_sample_level(tx, &sp,
+                                tx->base_level + l1,
+                                linear_in_level, u, v, w,
+                                o2);
+                for (i = 0; i < 4; i++)
+                    out[i] = out[i] * (1 - frac) +
+                             o2[i] * frac;
+            }
+        }
+    }
 }
 
 /* ---- rasterizer ---- */
@@ -3702,6 +5033,7 @@ struct gl_vertex {
     float psize;
     float vary[8][4];
 };
+static float gl_half_to_float(unsigned short h);
 static float gl_read_attrib_comp(const unsigned char *p,
                                  int type, int normalized)
 {
@@ -3733,6 +5065,21 @@ static float gl_read_attrib_comp(const unsigned char *p,
             return f < -1 ? -1 : f;
         }
         return (float)(signed char)*p;
+    case 0x1404: { /* INT */
+        int32_t v;
+        memcpy(&v, p, 4);
+        return normalized ? v / 2147483647.0f : (float)v;
+    }
+    case 0x1405: { /* UNSIGNED_INT */
+        uint32_t v;
+        memcpy(&v, p, 4);
+        return normalized ? v / 4294967295.0f : (float)v;
+    }
+    case 0x140B: { /* HALF_FLOAT */
+        unsigned short v;
+        memcpy(&v, p, 2);
+        return gl_half_to_float(v);
+    }
     default:
         return 0;
     }
@@ -3740,13 +5087,14 @@ static float gl_read_attrib_comp(const unsigned char *p,
 static int gl_type_size(int type)
 {
     switch (type) {
-    case 0x1406: return 4;
-    case 0x1403: case 0x1402: return 2;
+    case 0x1406: case 0x1404: case 0x1405: return 4;
+    case 0x1403: case 0x1402: case 0x140B: return 2;
     default: return 1;
     }
 }
 
-/* prepare globals for a draw: zero, init block, uniforms */
+/* prepare globals for a draw: zero, init block, uniforms,
+   uniform-block members from bound UBOs (std140) */
 static void gl_prepare_globals(struct gl_ctx *c,
                                struct gl_program *prog,
                                struct gl_shader *sh,
@@ -3784,43 +5132,145 @@ static void gl_prepare_globals(struct gl_ctx *c,
                    prog->uvalues[prog->uniforms[i].loc + j],
                    16);
     }
+    /* uniform blocks */
+    for (i = 0; i < prog->nblocks; i++) {
+        int binding = prog->blocks[i].binding;
+        int bufidx, boff, j;
+        const unsigned char *data;
+        int dsize;
+        if (binding < 0 || binding >= 8)
+            continue;
+        bufidx = c->uniform_bindings[binding].buffer;
+        boff = c->uniform_bindings[binding].offset;
+        if (bufidx < 0 || bufidx >= GL_MAXOBJ ||
+            !c->buffers[bufidx].data)
+            continue; /* unbound: members stay zero */
+        data = c->buffers[bufidx].data;
+        dsize = c->buffers[bufidx].size;
+        for (j = 0; j < prog->blocks[i].nmembers; j++) {
+            int slot = is_vs
+                ? prog->blocks[i].members[j].vs_slot
+                : prog->blocks[i].members[j].fs_slot;
+            int type = prog->blocks[i].members[j].type;
+            int arr = prog->blocks[i].members[j].arrlen;
+            int off = boff +
+                      prog->blocks[i].members[j].offset;
+            int elems = arr > 0 ? arr : 1;
+            int e, col, row;
+            int dim = gt_is_mat(type)
+                          ? (GT_SHAPE(type) == 4 ? 2
+                             : GT_SHAPE(type) == 5 ? 3 : 4)
+                          : 0;
+            int ncomp = gt_ncomp(type);
+            if (slot < 0)
+                continue;
+            for (e = 0; e < elems; e++) {
+                int estr = gt_is_mat(type) ? dim * 16 : 16;
+                int eoff = off + (arr > 0 ? e * estr : 0);
+                int eslot = slot + e * gt_nslots(type);
+                if (gt_is_mat(type)) {
+                    for (col = 0; col < dim; col++)
+                        for (row = 0; row < dim; row++) {
+                            int o = eoff + col * 16 +
+                                    row * 4;
+                            float v = 0;
+                            if (o + 4 <= dsize)
+                                memcpy(&v, data + o, 4);
+                            (*store)[(eslot + col) * 4 +
+                                     row] = v;
+                        }
+                } else {
+                    int k;
+                    for (k = 0; k < ncomp && k < 4; k++) {
+                        int o = eoff + k * 4;
+                        float v = 0;
+                        if (o + 4 <= dsize) {
+                            if (GT_BASE(type) == GT_FLOAT)
+                                memcpy(&v, data + o, 4);
+                            else {
+                                int32_t iv;
+                                memcpy(&iv, data + o, 4);
+                                v = GT_BASE(type) ==
+                                            GT_BOOL
+                                        ? (iv != 0 ? 1 : 0)
+                                        : (float)iv;
+                            }
+                        }
+                        (*store)[eslot * 4 + k] = v;
+                    }
+                    if (ncomp < 4)
+                        (*store)[eslot * 4 + 3] =
+                            ncomp == 3 ? 1 : 0;
+                }
+            }
+        }
+    }
 }
 
+static float gl_half_to_float(unsigned short h)
+{
+    int sign = (h >> 15) & 1;
+    int exp = (h >> 10) & 31;
+    int frac = h & 1023;
+    float v;
+    if (exp == 0)
+        v = frac / 1024.0f * 0.00006103515625f;
+    else if (exp == 31)
+        v = frac ? 0 : 3.4028235e38f;
+    else {
+        int e = exp - 15;
+        float m = 1.0f + frac / 1024.0f;
+        v = m;
+        while (e > 0) { v *= 2; e--; }
+        while (e < 0) { v /= 2; e++; }
+    }
+    return sign ? -v : v;
+}
 static void gl_run_vertex(struct gl_ctx *c,
                           struct gl_program *prog,
                           struct gl_shader *vs, int index,
+                          int instance,
                           struct gl_vertex *out)
 {
     struct gl_vmctx vm;
     int i, j;
-    /* attribs */
+    /* attribs (by location, divisor-aware) */
     for (i = 0; i < prog->nattribs; i++) {
         float *dst = c->vs_globals +
                      prog->attribs[i].vs_slot * 4;
-        struct gl_attrib_state *as = &c->attribs[i];
+        struct gl_attrib_state *as =
+            &c->cur_attribs[prog->attribs[i].loc];
+        int fetch = as->divisor > 0
+                        ? instance / as->divisor
+                        : index;
         dst[0] = dst[1] = dst[2] = 0;
         dst[3] = 1;
         if (as->enabled && as->buffer >= 0) {
             struct gl_buffer *buf = &c->buffers[as->buffer];
             int stride = as->stride ? as->stride
                          : as->size * gl_type_size(as->type);
-            int off = as->offset + index * stride;
+            int off = as->offset + fetch * stride;
             for (j = 0; j < as->size && j < 4; j++) {
                 int o = off + j * gl_type_size(as->type);
-                if (buf->data && o + gl_type_size(as->type) <=
-                                     buf->size)
+                if (buf->data && o >= 0 &&
+                    o + gl_type_size(as->type) <= buf->size)
                     dst[j] = gl_read_attrib_comp(
                         buf->data + o, as->type,
-                        as->normalized);
+                        as->integer ? 0 : as->normalized);
             }
+        } else if (as->integer) {
+            for (j = 0; j < 4; j++)
+                dst[j] = (float)as->currenti[j];
         } else {
             for (j = 0; j < 4; j++)
                 dst[j] = as->current[j];
         }
     }
-    /* defaults */
+    /* defaults + built-in ids */
     c->vs_globals[GL_GPOS * 4 + 3] = 1;
     c->vs_globals[GL_GPSIZE * 4] = 1;
+    c->vs_globals[GL_GVID * 4] = (float)index;
+    c->vs_globals[GL_GIID * 4] = (float)instance;
     memset(&vm, 0, sizeof vm);
     vm.sh = vs;
     vm.globals = c->vs_globals;
@@ -3837,46 +5287,152 @@ static void gl_run_vertex(struct gl_ctx *c,
                 c->vs_globals[prog->varyings[i].vs_slot * 4 + j];
 }
 
-/* fragment: returns 1 if written */
+/* transform feedback capture of one vertex (pre-clip) */
+static void gl_tf_capture(struct gl_ctx *c,
+                          struct gl_program *prog)
+{
+    int i, j;
+    if (!c->tf_active || c->tf_paused)
+        return;
+    for (i = 0; i < prog->tf_nresolved; i++) {
+        int bind = prog->tf_mode == 0x8C8D ? i : 0;
+        int bufidx, boff, bsize;
+        struct gl_buffer *buf;
+        int ncomp = gt_ncomp(prog->tf_resolved[i].type);
+        int nslots = gt_nslots(prog->tf_resolved[i].type);
+        if (bind >= 4)
+            continue;
+        if (c->bound_tf >= 0) {
+            bufidx = c->tfobjs[c->bound_tf]
+                         .bindings[bind].buffer;
+            boff = c->tfobjs[c->bound_tf]
+                       .bindings[bind].offset;
+            bsize = c->tfobjs[c->bound_tf]
+                        .bindings[bind].size;
+        } else {
+            bufidx = c->tf_bindings[bind].buffer;
+            boff = c->tf_bindings[bind].offset;
+            bsize = c->tf_bindings[bind].size;
+        }
+        if (bufidx < 0 || bufidx >= GL_MAXOBJ)
+            continue;
+        buf = &c->buffers[bufidx];
+        if (!buf->data)
+            continue;
+        if (bsize <= 0)
+            bsize = buf->size - boff;
+        for (j = 0; j < nslots; j++) {
+            int k, n = ncomp - j * 4;
+            if (n > 4) n = 4;
+            if (n < 0) n = 0;
+            for (k = 0; k < n; k++) {
+                float v = c->vs_globals[
+                    (prog->tf_resolved[i].vs_slot + j) * 4 +
+                    k];
+                int o = boff + c->tf_cursor[bind];
+                if (o + 4 <= buf->size &&
+                    c->tf_cursor[bind] + 4 <= bsize) {
+                    if (GT_BASE(prog->tf_resolved[i]
+                                    .type) == GT_FLOAT)
+                        memcpy(buf->data + o, &v, 4);
+                    else {
+                        int32_t iv = (int32_t)(int64_t)v;
+                        memcpy(buf->data + o, &iv, 4);
+                    }
+                }
+                c->tf_cursor[bind] += 4;
+            }
+        }
+    }
+}
+
+static int gl_cmp_pass(int func, float a, float b)
+{
+    switch (func) {
+    case 0x0200: return 0;              /* NEVER */
+    case 0x0201: return a < b;          /* LESS */
+    case 0x0202: return a == b;         /* EQUAL */
+    case 0x0203: return a <= b;         /* LEQUAL */
+    case 0x0204: return a > b;          /* GREATER */
+    case 0x0205: return a != b;         /* NOTEQUAL */
+    case 0x0206: return a >= b;         /* GEQUAL */
+    default: return 1;                  /* ALWAYS */
+    }
+}
+static unsigned char gl_stencil_op_apply(int op,
+                                         unsigned char cur,
+                                         int ref)
+{
+    switch (op) {
+    case 0x1E00: return cur;                    /* KEEP */
+    case 0: return 0;                          /* ZERO */
+    case 0x1E01: return (unsigned char)ref;     /* REPLACE */
+    case 0x1E02: return cur == 255 ? 255 : cur + 1;
+    case 0x1E03: return cur == 0 ? 0 : cur - 1;
+    case 0x150A: return (unsigned char)~cur;    /* INVERT */
+    case 0x8507: return (unsigned char)(cur + 1);
+    case 0x8508: return (unsigned char)(cur - 1);
+    default: return cur;
+    }
+}
+
+/* fragment: returns 1 if written. px/py are storage
+   coords (logical * target scale). */
 static int gl_run_fragment(struct gl_ctx *c,
                            struct gl_program *prog,
                            struct gl_shader *fs,
                            struct gl_target *tgt,
                            int px, int py, float depth,
                            float vary[8][4], int front,
-                           float pcoord[2])
+                           float pcoord[2], float lod_hint)
 {
     struct gl_vmctx vm;
     float *fc;
     int i, j;
-    unsigned char *dst;
-    float src[4], dstf[4];
-    /* scissor */
+    int sw = tgt->w * tgt->scale;
+    int sh = tgt->h * tgt->scale;
+    int side = front ? 0 : 1;
+    int stencil_pass = 1, depth_pass = 1;
+    size_t pidx;
     if (c->scissor_test) {
-        if (px < c->scissor[0] ||
-            px >= c->scissor[0] + c->scissor[2] ||
-            py < c->scissor[1] ||
-            py >= c->scissor[1] + c->scissor[3])
+        int sx = c->scissor[0] * tgt->scale;
+        int sy = c->scissor[1] * tgt->scale;
+        int swd = c->scissor[2] * tgt->scale;
+        int sht = c->scissor[3] * tgt->scale;
+        if (px < sx || px >= sx + swd ||
+            py < sy || py >= sy + sht)
             return 0;
     }
-    if (px < 0 || py < 0 || px >= tgt->w || py >= tgt->h)
+    if (px < 0 || py < 0 || px >= sw || py >= sh)
         return 0;
-    /* depth test */
+    pidx = (size_t)py * sw + px;
+    if (tgt->stencil && c->stencil_test) {
+        int cur = tgt->stencil[pidx] &
+                  c->stencil_value_mask[side];
+        int ref = c->stencil_ref[side] &
+                  c->stencil_value_mask[side];
+        stencil_pass = gl_cmp_pass(c->stencil_func[side],
+                                   (float)ref, (float)cur);
+    }
     if (tgt->depth && c->depth_test) {
-        float cur = tgt->depth[(size_t)py * tgt->w + px];
-        int pass;
-        switch (c->depth_func) {
-        case 0x0200: pass = 0; break;          /* NEVER */
-        case 0x0201: pass = depth < cur; break;/* LESS */
-        case 0x0202: pass = depth == cur; break;
-        case 0x0203: pass = depth <= cur; break;
-        case 0x0204: pass = depth > cur; break;
-        case 0x0205: pass = depth != cur; break;
-        case 0x0206: pass = depth >= cur; break;
-        default: pass = 1; break;              /* ALWAYS */
+        float cur = tgt->depth[pidx];
+        depth_pass = gl_cmp_pass(c->depth_func, depth, cur);
+    }
+    if (!stencil_pass || !depth_pass) {
+        /* stencil op for fail paths still applies */
+        if (tgt->stencil && c->stencil_test) {
+            int op = !stencil_pass
+                         ? c->stencil_fail[side]
+                         : c->stencil_zfail[side];
+            unsigned char nv = gl_stencil_op_apply(
+                op, tgt->stencil[pidx],
+                c->stencil_ref[side]);
+            int wm = c->stencil_write_mask[side];
+            tgt->stencil[pidx] =
+                (unsigned char)((nv & wm) |
+                                (tgt->stencil[pidx] & ~wm));
         }
-        if (!pass)
-            return 0;
+        return 0;
     }
     for (i = 0; i < prog->nvaryings; i++) {
         float *dstv = c->fs_globals +
@@ -3885,128 +5441,126 @@ static int gl_run_fragment(struct gl_ctx *c,
             dstv[j] = vary[i][j];
     }
     fc = c->fs_globals + GL_GFCOORD * 4;
-    fc[0] = px + 0.5f;
-    fc[1] = py + 0.5f;
+    fc[0] = (px + 0.5f) / tgt->scale;
+    fc[1] = (py + 0.5f) / tgt->scale;
     fc[2] = depth;
     fc[3] = 1;
     c->fs_globals[GL_GFRONT * 4] = front ? 1 : 0;
     c->fs_globals[GL_GPCOORD * 4] = pcoord ? pcoord[0] : 0;
     c->fs_globals[GL_GPCOORD * 4 + 1] = pcoord ? pcoord[1] : 0;
-    for (i = 0; i < 4; i++)
+    for (i = 0; i < 16; i++)
         c->fs_globals[GL_GFCOLOR * 4 + i] = 0;
     memset(&vm, 0, sizeof vm);
     vm.sh = fs;
     vm.globals = c->fs_globals;
     vm.tex_user = c;
     vm.sample = gl_vm_sample;
+    vm.lod_hint = lod_hint;
     gl_vm_run(&vm, gl_find_func(fs, "main")->code_off,
               c->regs);
     if (vm.discarded)
         return 0;
     c->stat_frags++;
-    for (i = 0; i < 4; i++) {
-        src[i] = c->fs_globals[GL_GFCOLOR * 4 + i];
-        if (src[i] < 0) src[i] = 0;
-        if (src[i] > 1) src[i] = 1;
-    }
-    dst = tgt->color + ((size_t)py * tgt->w + px) * 4;
-    for (i = 0; i < 4; i++)
-        dstf[i] = dst[i] / 255.0f;
-    if (c->blend) {
-        float sf[4], df[4];
-        int eqs[2] = { c->blend_eq, c->blend_eq_a };
-        int sels[4] = { c->blend_src, c->blend_dst,
-                        c->blend_src_a, c->blend_dst_a };
-        float *outs[4] = { sf, df, sf, df };
-        /* compute rgb factors then alpha factors */
-        for (i = 0; i < 4; i++) {
-            int sel = sels[i];
-            float *o = outs[i];
-            int ch;
-            for (ch = 0; ch < 4; ch++) {
-                switch (sel) {
-                case 0: o[ch] = 0; break;
-                case 1: o[ch] = 1; break;
-                case 0x0300: o[ch] = src[ch]; break;
-                case 0x0301: o[ch] = 1 - src[ch]; break;
-                case 0x0302: o[ch] = src[3]; break;
-                case 0x0303: o[ch] = 1 - src[3]; break;
-                case 0x0304: o[ch] = dstf[3]; break;
-                case 0x0305: o[ch] = 1 - dstf[3]; break;
-                case 0x0306: o[ch] = dstf[ch]; break;
-                case 0x0307: o[ch] = 1 - dstf[ch]; break;
-                case 0x0308: {
-                    float f = src[3] < 1 - dstf[3]
-                                  ? src[3] : 1 - dstf[3];
-                    o[ch] = f;
-                    break;
-                }
-                default: o[ch] = 1; break;
-                }
-            }
-            if (i == 1) {
-                /* rgb done; save, then alpha pass below */
-                float rsf[3], rdf[3];
-                int ch;
-                for (ch = 0; ch < 3; ch++) {
-                    rsf[ch] = sf[ch];
-                    rdf[ch] = df[ch];
-                }
-                /* will recompute after alpha factors */
-                (void)rsf; (void)rdf;
-            }
-        }
-        /* simpler: recompute per channel group */
-        {
-            float outv[4];
-            int ch;
-            for (ch = 0; ch < 4; ch++) {
-                int ssel = ch < 3 ? c->blend_src
-                                  : c->blend_src_a;
-                int dsel = ch < 3 ? c->blend_dst
-                                  : c->blend_dst_a;
-                int eq = ch < 3 ? eqs[0] : eqs[1];
-                float s, dd, v;
-                /* factor lambda inlined */
-                #define GL_BF(sel) \
-                    ((sel) == 0 ? 0.0f : (sel) == 1 ? 1.0f : \
-                     (sel) == 0x0300 ? src[ch] : \
-                     (sel) == 0x0301 ? 1 - src[ch] : \
-                     (sel) == 0x0302 ? src[3] : \
-                     (sel) == 0x0303 ? 1 - src[3] : \
-                     (sel) == 0x0304 ? dstf[3] : \
-                     (sel) == 0x0305 ? 1 - dstf[3] : \
-                     (sel) == 0x0306 ? dstf[ch] : \
-                     (sel) == 0x0307 ? 1 - dstf[ch] : \
-                     (sel) == 0x0308 ? (src[3] < 1 - dstf[3] \
-                                        ? src[3] \
-                                        : 1 - dstf[3]) \
-                                     : 1.0f)
-                s = GL_BF(ssel);
-                dd = GL_BF(dsel);
-                #undef GL_BF
-                if (eq == 0x8007)      /* FUNC_SUBTRACT */
-                    v = src[ch] * s - dstf[ch] * dd;
-                else if (eq == 0x800B) /* FUNC_REVERSE_SUB */
-                    v = dstf[ch] * dd - src[ch] * s;
-                else
-                    v = src[ch] * s + dstf[ch] * dd;
-                outv[ch] = v;
-            }
-            for (i = 0; i < 4; i++)
-                src[i] = outv[i];
-        }
-    }
-    for (i = 0; i < 4; i++) {
-        if (!c->color_mask[i])
-            continue;
-        float v = src[i];
-        if (v < 0) v = 0;
-        if (v > 1) v = 1;
-        dst[i] = (unsigned char)(v * 255.0f + 0.5f);
+    c->query_samples++;
+    /* stencil zpass + depth write */
+    if (tgt->stencil && c->stencil_test) {
+        unsigned char nv = gl_stencil_op_apply(
+            c->stencil_zpass[side], tgt->stencil[pidx],
+            c->stencil_ref[side]);
+        int wm = c->stencil_write_mask[side];
+        tgt->stencil[pidx] =
+            (unsigned char)((nv & wm) |
+                            (tgt->stencil[pidx] & ~wm));
     }
     if (tgt->depth && c->depth_mask)
-        tgt->depth[(size_t)py * tgt->w + px] = depth;
+        tgt->depth[pidx] = depth;
+    /* colour writes per draw buffer */
+    for (i = 0; i < 4; i++) {
+        int att = tgt->draw_buffers[i];
+        float src[4];
+        if (att < 0 || att > 3)
+            continue;
+        if (!tgt->att[att].color && !tgt->att[att].idata)
+            continue;
+        for (j = 0; j < 4; j++)
+            src[j] = c->fs_globals[(GL_GFCOLOR + att) * 4 +
+                                   j];
+        if (tgt->att[att].idata) {
+            int32_t *dp = tgt->att[att].idata + pidx * 4;
+            for (j = 0; j < 4; j++)
+                if (c->color_mask[i][j])
+                    dp[j] = (int32_t)(int64_t)src[j];
+            continue;
+        }
+        {
+            unsigned char *dst =
+                tgt->att[att].color + pidx * 4;
+            float dstf[4];
+            for (j = 0; j < 4; j++) {
+                if (src[j] < 0) src[j] = 0;
+                if (src[j] > 1) src[j] = 1;
+                dstf[j] = dst[j] / 255.0f;
+            }
+            if (c->blend) {
+                float outv[4];
+                int ch;
+                for (ch = 0; ch < 4; ch++) {
+                    int ssel = ch < 3 ? c->blend_src[i]
+                                      : c->blend_src_a[i];
+                    int dsel = ch < 3 ? c->blend_dst[i]
+                                      : c->blend_dst_a[i];
+                    int eq = ch < 3 ? c->blend_eq[i]
+                                    : c->blend_eq_a[i];
+                    float s, dd, v;
+#define GL_BF(sel) \
+    ((sel) == 0 ? 0.0f : (sel) == 1 ? 1.0f : \
+     (sel) == 0x0300 ? src[ch] : \
+     (sel) == 0x0301 ? 1 - src[ch] : \
+     (sel) == 0x0302 ? src[3] : \
+     (sel) == 0x0303 ? 1 - src[3] : \
+     (sel) == 0x0304 ? dstf[3] : \
+     (sel) == 0x0305 ? 1 - dstf[3] : \
+     (sel) == 0x0306 ? dstf[ch] : \
+     (sel) == 0x0307 ? 1 - dstf[ch] : \
+     (sel) == 0x0308 ? (src[3] < 1 - dstf[3] \
+                        ? src[3] : 1 - dstf[3]) : \
+     (sel) == 0x8001 ? c->blend_color[ch] : \
+     (sel) == 0x8002 ? 1 - c->blend_color[ch] : \
+     (sel) == 0x8003 ? c->blend_color[3] : \
+     (sel) == 0x8004 ? 1 - c->blend_color[3] : 1.0f)
+                    s = GL_BF(ssel);
+                    dd = GL_BF(dsel);
+#undef GL_BF
+                    if (eq == 0x8007)
+                        v = src[ch] * s - dstf[ch] * dd;
+                    else if (eq == 0x800B)
+                        v = dstf[ch] * dd - src[ch] * s;
+                    else if (eq == 0x8008) /* MIN */
+                        v = src[ch] < dstf[ch] ? src[ch]
+                                               : dstf[ch];
+                    else if (eq == 0x800A) /* MAX */
+                        v = src[ch] > dstf[ch] ? src[ch]
+                                               : dstf[ch];
+                    else
+                        v = src[ch] * s + dstf[ch] * dd;
+                    outv[ch] = v;
+                }
+                for (j = 0; j < 4; j++)
+                    src[j] = outv[j];
+            }
+            for (j = 0; j < 4; j++) {
+                float v;
+                if (!c->color_mask[i][j])
+                    continue;
+                v = src[j];
+                if (v < 0) v = 0;
+                if (v > 1) v = 1;
+                dst[j] = (unsigned char)(v * 255.0f + 0.5f);
+            }
+            if (!tgt->is_fbo && !c->attr_alpha)
+                dst[3] = 255;
+        }
+    }
     return 1;
 }
 
@@ -4077,7 +5631,7 @@ static void gl_raster_tri(struct gl_ctx *c,
         struct gl_vertex *b = &poly[i];
         struct gl_vertex *d = &poly[i + 1];
         float sx[3], sy[3], sz[3], iw[3];
-        float area;
+        float area, deriv;
         int front, k;
         int minx, maxx, miny, maxy, px, py;
         struct gl_vertex *vs[3] = { a, b, d };
@@ -4123,8 +5677,36 @@ static void gl_raster_tri(struct gl_ctx *c,
                               : (sy[1] > sy[2] ? sy[1] : sy[2]));
         if (minx < 0) minx = 0;
         if (miny < 0) miny = 0;
-        if (maxx > tgt->w) maxx = tgt->w;
-        if (maxy > tgt->h) maxy = tgt->h;
+        if (maxx > tgt->w * tgt->scale)
+            maxx = tgt->w * tgt->scale;
+        if (maxy > tgt->h * tgt->scale)
+            maxy = tgt->h * tgt->scale;
+        {
+            /* LOD approximation: max screen-space
+               derivative of any varying component
+               (uv units per logical pixel) */
+            int vi, ci;
+            deriv = 0;
+            for (vi = 0; vi < prog->nvaryings; vi++) {
+                if (prog->varyings[vi].flat)
+                    continue;
+                for (ci = 0; ci < 4; ci++) {
+                    float d1 = vs[1]->vary[vi][ci] -
+                               vs[0]->vary[vi][ci];
+                    float d2 = vs[2]->vary[vi][ci] -
+                               vs[0]->vary[vi][ci];
+                    float gx = (d1 * (sy[2] - sy[0]) -
+                                d2 * (sy[1] - sy[0])) / area;
+                    float gy = (d2 * (sx[1] - sx[0]) -
+                                d1 * (sx[2] - sx[0])) / area;
+                    if (gx < 0) gx = -gx;
+                    if (gy < 0) gy = -gy;
+                    if (gx > deriv) deriv = gx;
+                    if (gy > deriv) deriv = gy;
+                }
+            }
+            deriv *= tgt->scale;
+        }
         for (py = miny; py < maxy; py++) {
             for (px = minx; px < maxx; px++) {
                 float fx = px + 0.5f, fy = py + 0.5f;
@@ -4161,7 +5743,13 @@ static void gl_raster_tri(struct gl_ctx *c,
                 denom = w0 * iw[0] + w1 * iw[1] + w2 * iw[2];
                 for (vi = 0; vi < prog->nvaryings; vi++)
                     for (ci = 0; ci < 4; ci++) {
-                        float num =
+                        float num;
+                        if (prog->varyings[vi].flat) {
+                            vary[vi][ci] =
+                                vs[0]->vary[vi][ci];
+                            continue;
+                        }
+                        num =
                             w0 * iw[0] * vs[0]->vary[vi][ci] +
                             w1 * iw[1] * vs[1]->vary[vi][ci] +
                             w2 * iw[2] * vs[2]->vary[vi][ci];
@@ -4169,7 +5757,8 @@ static void gl_raster_tri(struct gl_ctx *c,
                             denom != 0 ? num / denom : 0;
                     }
                 gl_run_fragment(c, prog, fs, tgt, px, py,
-                                depth, vary, front, 0);
+                                depth, vary, front, 0,
+                                deriv);
             }
         }
         c->stat_tris++;
@@ -4197,9 +5786,9 @@ static void gl_raster_point(struct gl_ctx *c,
                               c->viewport[2];
     cy = c->viewport[1] + (ny * 0.5f + 0.5f) *
                               c->viewport[3];
-    size = v->psize;
+    size = v->psize * tgt->scale;
     if (size < 1) size = 1;
-    if (size > 256) size = 256;
+    if (size > 256 * tgt->scale) size = 256 * tgt->scale;
     x0 = (int)floorf(cx - size / 2);
     x1 = (int)ceilf(cx + size / 2);
     y0 = (int)floorf(cy - size / 2);
@@ -4210,7 +5799,8 @@ static void gl_raster_point(struct gl_ctx *c,
             pc[0] = (px + 0.5f - (cx - size / 2)) / size;
             pc[1] = 1 - (py + 0.5f - (cy - size / 2)) / size;
             gl_run_fragment(c, prog, fs, tgt, px, py,
-                            nz * 0.5f + 0.5f, v->vary, 1, pc);
+                            nz * 0.5f + 0.5f, v->vary, 1, pc,
+                            0);
         }
 }
 
@@ -4299,30 +5889,39 @@ static void gl_raster_line(struct gl_ctx *c,
             int vi, ci;
             for (vi = 0; vi < prog->nvaryings; vi++)
                 for (ci = 0; ci < 4; ci++) {
-                    float num = (1 - t) * iw[0] *
-                                    va.vary[vi][ci] +
-                                t * iw[1] * vb.vary[vi][ci];
+                    float num;
+                    if (prog->varyings[vi].flat) {
+                        vary[vi][ci] = va.vary[vi][ci];
+                        continue;
+                    }
+                    num = (1 - t) * iw[0] *
+                              va.vary[vi][ci] +
+                          t * iw[1] * vb.vary[vi][ci];
                     vary[vi][ci] = denom != 0 ? num / denom : 0;
                 }
             gl_run_fragment(c, prog, fs, tgt,
                             (int)floorf(fx), (int)floorf(fy),
                             (1 - t) * sz[0] + t * sz[1],
-                            vary, 1, 0);
+                            vary, 1, 0, 0);
         }
     }
 }
 
-static void gl_draw(struct gl_ctx *c, int mode, int first,
-                    int count, const int *indices)
+static void gl_draw_instanced(struct gl_ctx *c, int mode,
+                              int first, int count,
+                              const int *indices,
+                              int instances)
 {
     struct gl_program *prog;
     struct gl_shader *vs, *fs;
     struct gl_target tgt;
     struct gl_vertex *verts;
-    int i;
-    if (c->cur_program < 0 || count <= 0)
+    int i, inst;
+    int saved_vp[4];
+    unsigned long long prims = 0;
+    if (c->cur_program < 0 || count <= 0 || instances <= 0)
         return;
-    prog = &c->programs[c->cur_program];
+    prog = c->programs[c->cur_program];
     if (!prog->linked)
         return;
     vs = c->shaders[prog->vs];
@@ -4331,6 +5930,8 @@ static void gl_draw(struct gl_ctx *c, int mode, int first,
         return;
     if (count > 100000)
         count = 100000;
+    if (instances > 100000)
+        instances = 100000;
     verts = (struct gl_vertex *)malloc(
         sizeof(struct gl_vertex) * count);
     if (!verts)
@@ -4339,72 +5940,130 @@ static void gl_draw(struct gl_ctx *c, int mode, int first,
                        &c->vs_globals_cap, 1);
     gl_prepare_globals(c, prog, fs, &c->fs_globals,
                        &c->fs_globals_cap, 0);
-    for (i = 0; i < count; i++) {
-        int idx = indices ? indices[i] : first + i;
-        gl_run_vertex(c, prog, vs, idx, &verts[i]);
-    }
+    /* scale viewport into storage coords */
+    memcpy(saved_vp, c->viewport, sizeof saved_vp);
+    for (i = 0; i < 4; i++)
+        c->viewport[i] *= tgt.scale;
     c->stat_draws++;
-    switch (mode) {
-    case 0x0004: /* TRIANGLES */
-        for (i = 0; i + 2 < count; i += 3)
-            gl_raster_tri(c, prog, fs, &tgt, &verts[i],
-                          &verts[i + 1], &verts[i + 2]);
-        break;
-    case 0x0005: /* TRIANGLE_STRIP */
-        for (i = 0; i + 2 < count; i++) {
-            if (i & 1)
-                gl_raster_tri(c, prog, fs, &tgt, &verts[i + 1],
-                              &verts[i], &verts[i + 2]);
-            else
+    for (inst = 0; inst < instances; inst++) {
+        for (i = 0; i < count; i++) {
+            int idx = indices ? indices[i] : first + i;
+            gl_run_vertex(c, prog, vs, idx, inst,
+                          &verts[i]);
+            gl_tf_capture(c, prog);
+        }
+        if (c->tf_active && !c->tf_paused) {
+            switch (mode) {
+            case 0x0004: prims += count / 3; break;
+            case 0x0005: case 0x0006:
+                prims += count >= 3 ? count - 2 : 0;
+                break;
+            case 0x0000: prims += count; break;
+            case 0x0001: prims += count / 2; break;
+            case 0x0002: prims += count; break;
+            case 0x0003:
+                prims += count >= 2 ? count - 1 : 0;
+                break;
+            default: break;
+            }
+        }
+        if (c->rasterizer_discard)
+            continue;
+        switch (mode) {
+        case 0x0004: /* TRIANGLES */
+            for (i = 0; i + 2 < count; i += 3)
                 gl_raster_tri(c, prog, fs, &tgt, &verts[i],
                               &verts[i + 1], &verts[i + 2]);
+            break;
+        case 0x0005: /* TRIANGLE_STRIP */
+            for (i = 0; i + 2 < count; i++) {
+                if (i & 1)
+                    gl_raster_tri(c, prog, fs, &tgt,
+                                  &verts[i + 1], &verts[i],
+                                  &verts[i + 2]);
+                else
+                    gl_raster_tri(c, prog, fs, &tgt,
+                                  &verts[i], &verts[i + 1],
+                                  &verts[i + 2]);
+            }
+            break;
+        case 0x0006: /* TRIANGLE_FAN */
+            for (i = 1; i + 1 < count; i++)
+                gl_raster_tri(c, prog, fs, &tgt, &verts[0],
+                              &verts[i], &verts[i + 1]);
+            break;
+        case 0x0000: /* POINTS */
+            for (i = 0; i < count; i++)
+                gl_raster_point(c, prog, fs, &tgt,
+                                &verts[i]);
+            break;
+        case 0x0001: /* LINES */
+            for (i = 0; i + 1 < count; i += 2)
+                gl_raster_line(c, prog, fs, &tgt,
+                               &verts[i], &verts[i + 1]);
+            break;
+        case 0x0002: /* LINE_LOOP */
+            for (i = 0; i < count; i++)
+                gl_raster_line(c, prog, fs, &tgt, &verts[i],
+                               &verts[(i + 1) % count]);
+            break;
+        case 0x0003: /* LINE_STRIP */
+            for (i = 0; i + 1 < count; i++)
+                gl_raster_line(c, prog, fs, &tgt, &verts[i],
+                               &verts[i + 1]);
+            break;
+        default:
+            c->error = 0x0500; /* INVALID_ENUM */
+            break;
         }
-        break;
-    case 0x0006: /* TRIANGLE_FAN */
-        for (i = 1; i + 1 < count; i++)
-            gl_raster_tri(c, prog, fs, &tgt, &verts[0],
-                          &verts[i], &verts[i + 1]);
-        break;
-    case 0x0000: /* POINTS */
-        for (i = 0; i < count; i++)
-            gl_raster_point(c, prog, fs, &tgt, &verts[i]);
-        break;
-    case 0x0001: /* LINES */
-        for (i = 0; i + 1 < count; i += 2)
-            gl_raster_line(c, prog, fs, &tgt, &verts[i],
-                           &verts[i + 1]);
-        break;
-    case 0x0002: /* LINE_LOOP */
-        for (i = 0; i < count; i++)
-            gl_raster_line(c, prog, fs, &tgt, &verts[i],
-                           &verts[(i + 1) % count]);
-        break;
-    case 0x0003: /* LINE_STRIP */
-        for (i = 0; i + 1 < count; i++)
-            gl_raster_line(c, prog, fs, &tgt, &verts[i],
-                           &verts[i + 1]);
-        break;
-    default:
-        c->error = 0x0500; /* INVALID_ENUM */
-        break;
     }
+    c->tf_prims_written += prims;
+    memcpy(c->viewport, saved_vp, sizeof saved_vp);
     free(verts);
 }
+static void gl_draw(struct gl_ctx *c, int mode, int first,
+                    int count, const int *indices)
+{
+    gl_draw_instanced(c, mode, first, count, indices, 1);
+}
 
-/* present: flip rows, hand to canvas surface */
+/* present: flip rows (downsampling when supersampled),
+   hand to canvas surface */
 static void gl_present(struct gl_ctx *c)
 {
     unsigned char *flip;
-    int y;
+    int x, y, ch;
     if (!c->color)
         return;
     flip = (unsigned char *)malloc((size_t)c->w * c->h * 4);
     if (!flip)
         return;
     for (y = 0; y < c->h; y++)
-        memcpy(flip + (size_t)y * c->w * 4,
-               c->color + (size_t)(c->h - 1 - y) * c->w * 4,
-               (size_t)c->w * 4);
+        for (x = 0; x < c->w; x++) {
+            unsigned char *dp =
+                flip + ((size_t)y * c->w + x) * 4;
+            int sy = c->h - 1 - y;
+            if (c->ss == 1) {
+                memcpy(dp,
+                       c->color +
+                           ((size_t)sy * c->w + x) * 4,
+                       4);
+            } else {
+                int dx, dy;
+                for (ch = 0; ch < 4; ch++) {
+                    int sum = 0;
+                    for (dy = 0; dy < 2; dy++)
+                        for (dx = 0; dx < 2; dx++)
+                            sum += c->color[
+                                ((size_t)(sy * 2 + dy) *
+                                     (c->w * 2) +
+                                 x * 2 + dx) * 4 + ch];
+                    dp[ch] = (unsigned char)((sum + 2) / 4);
+                }
+            }
+            if (!c->attr_alpha)
+                dp[3] = 255;
+        }
     dom_canvas_put_pixels(c->node, 0, 0, c->w, c->h, flip,
                           0, 0, c->w, c->h);
     free(flip);
@@ -4419,11 +6078,13 @@ extern int dom_canvas_get_pixels(int node, int x, int y,
                                  unsigned char *out);
 
 static JSClassID gl_js_ctx_class;
-static JSClassID gl_js_obj_class[8]; /* buf/shader/prog/tex/
-                                        fbo/rb/uniloc */
+static JSClassID gl_js_ctx2_class;
+static JSClassID gl_js_ext_class;
+static JSClassID gl_js_obj_class[12];
 enum {
     GLO_BUFFER, GLO_SHADER, GLO_PROGRAM, GLO_TEXTURE,
-    GLO_FBO, GLO_RB, GLO_UNILOC
+    GLO_FBO, GLO_RB, GLO_UNILOC, GLO_VAO, GLO_TF,
+    GLO_QUERY, GLO_SAMPLER, GLO_SYNC
 };
 static struct {
     int node;
@@ -4454,7 +6115,16 @@ static int gl_js_unwrap(JSContext *ctx, JSValueConst v,
 static struct gl_ctx *gl_js_self(JSContext *ctx,
                                  JSValueConst t)
 {
-    return (struct gl_ctx *)JS_GetOpaque(t, gl_js_ctx_class);
+    struct gl_ctx *c =
+        (struct gl_ctx *)JS_GetOpaque(t, gl_js_ctx_class);
+    if (!c)
+        c = (struct gl_ctx *)JS_GetOpaque(t,
+                                          gl_js_ctx2_class);
+    if (!c)
+        c = (struct gl_ctx *)JS_GetOpaque(t,
+                                          gl_js_ext_class);
+    (void)ctx;
+    return c;
 }
 static int gl_arg_int(JSContext *ctx, int argc,
                       JSValueConst *argv, int i, int dflt)
@@ -4593,53 +6263,94 @@ static int gl_link_program(struct gl_ctx *c,
     struct gl_shader *vs = c->shaders[prog->vs];
     struct gl_shader *fs = c->shaders[prog->fs];
     int i, j, loc;
+    int used_loc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     prog->linked = 0;
     prog->log[0] = 0;
     prog->nattribs = 0;
     prog->nuniforms = 0;
     prog->nvaryings = 0;
+    prog->nblocks = 0;
+    prog->tf_nresolved = 0;
+    prog->fragout_mask = 0;
     memset(prog->uvalues, 0, sizeof prog->uvalues);
     if (!vs || !fs || !vs->compiled || !fs->compiled) {
         snprintf(prog->log, sizeof prog->log,
                  "ERROR: shader not compiled");
         return 0;
     }
+    if (vs->is300 != fs->is300) {
+        snprintf(prog->log, sizeof prog->log,
+                 "ERROR: vertex/fragment shader GLSL "
+                 "versions differ");
+        return 0;
+    }
+    /* attribs + locations (layout > bindAttribLocation >
+       first free) */
     for (i = 0; i < vs->nsyms; i++) {
-        struct gl_sym *s = &vs->syms[i];
-        if (s->scope >= 0 || s->kind != SYM_ATTR)
+        struct gl_sym *sy = &vs->syms[i];
+        int want = -1, k;
+        if (sy->scope >= 0 || sy->kind != SYM_ATTR)
             continue;
         if (prog->nattribs >= 8) {
             snprintf(prog->log, sizeof prog->log,
                      "ERROR: too many attributes");
             return 0;
         }
-        strcpy(prog->attribs[prog->nattribs].name, s->name);
-        prog->attribs[prog->nattribs].vs_slot = s->slot;
-        prog->attribs[prog->nattribs].type = s->type;
-        prog->attribs[prog->nattribs].arrlen = s->arrlen;
+        if (sy->layout_loc >= 0)
+            want = sy->layout_loc;
+        else
+            for (k = 0; k < prog->npending_loc; k++)
+                if (strcmp(prog->pending_loc[k].name,
+                           sy->name) == 0)
+                    want = prog->pending_loc[k].loc;
+        if (want >= 8) {
+            snprintf(prog->log, sizeof prog->log,
+                     "ERROR: attribute location out of "
+                     "range (cap 8)");
+            return 0;
+        }
+        if (want >= 0 && used_loc[want]) {
+            snprintf(prog->log, sizeof prog->log,
+                     "ERROR: attribute location %d "
+                     "already used", want);
+            return 0;
+        }
+        if (want < 0) {
+            for (k = 0; k < 8; k++)
+                if (!used_loc[k]) {
+                    want = k;
+                    break;
+                }
+        }
+        used_loc[want] = 1;
+        strcpy(prog->attribs[prog->nattribs].name, sy->name);
+        prog->attribs[prog->nattribs].vs_slot = sy->slot;
+        prog->attribs[prog->nattribs].type = sy->type;
+        prog->attribs[prog->nattribs].arrlen = sy->arrlen;
+        prog->attribs[prog->nattribs].loc = want;
         prog->nattribs++;
     }
     /* varyings: every FS varying must exist in VS */
     for (i = 0; i < fs->nsyms; i++) {
-        struct gl_sym *s = &fs->syms[i];
+        struct gl_sym *sy = &fs->syms[i];
         struct gl_sym *m = 0;
-        if (s->scope >= 0 || s->kind != SYM_VARYING)
+        if (sy->scope >= 0 || sy->kind != SYM_VARYING)
             continue;
         for (j = 0; j < vs->nsyms; j++)
             if (vs->syms[j].scope < 0 &&
                 vs->syms[j].kind == SYM_VARYING &&
-                strcmp(vs->syms[j].name, s->name) == 0)
+                strcmp(vs->syms[j].name, sy->name) == 0)
                 m = &vs->syms[j];
         if (!m) {
             snprintf(prog->log, sizeof prog->log,
                      "ERROR: varying '%s' not declared in "
-                     "vertex shader", s->name);
+                     "vertex shader", sy->name);
             return 0;
         }
-        if (m->type != s->type) {
+        if (m->type != sy->type) {
             snprintf(prog->log, sizeof prog->log,
                      "ERROR: varying '%s' type mismatch",
-                     s->name);
+                     sy->name);
             return 0;
         }
         if (prog->nvaryings >= 8) {
@@ -4647,36 +6358,51 @@ static int gl_link_program(struct gl_ctx *c,
                      "ERROR: too many varyings");
             return 0;
         }
-        strcpy(prog->varyings[prog->nvaryings].name, s->name);
+        strcpy(prog->varyings[prog->nvaryings].name,
+               sy->name);
         prog->varyings[prog->nvaryings].vs_slot = m->slot;
-        prog->varyings[prog->nvaryings].fs_slot = s->slot;
-        prog->varyings[prog->nvaryings].type = s->type;
+        prog->varyings[prog->nvaryings].fs_slot = sy->slot;
+        prog->varyings[prog->nvaryings].type = sy->type;
+        prog->varyings[prog->nvaryings].flat =
+            sy->flat || m->flat;
+        if ((GT_BASE(sy->type) == GT_INT ||
+             GT_BASE(sy->type) == GT_UINT ||
+             GT_BASE(sy->type) == GT_BOOL) &&
+            !prog->varyings[prog->nvaryings].flat &&
+            vs->is300) {
+            snprintf(prog->log, sizeof prog->log,
+                     "ERROR: integer varying '%s' must "
+                     "be flat", sy->name);
+            return 0;
+        }
         prog->nvaryings++;
     }
-    /* uniforms from both stages */
+    /* uniforms from both stages (block members excluded;
+       they are reached through the block) */
     loc = 0;
     for (i = 0; i < 2; i++) {
         struct gl_shader *sh = i == 0 ? vs : fs;
         for (j = 0; j < sh->nsyms; j++) {
-            struct gl_sym *s = &sh->syms[j];
+            struct gl_sym *sy = &sh->syms[j];
             int k, found = -1;
-            if (s->scope >= 0 || s->kind != SYM_UNIFORM)
+            if (sy->scope >= 0 || sy->kind != SYM_UNIFORM ||
+                sy->block >= 0)
                 continue;
             for (k = 0; k < prog->nuniforms; k++)
                 if (strcmp(prog->uniforms[k].name,
-                           s->name) == 0)
+                           sy->name) == 0)
                     found = k;
             if (found >= 0) {
-                if (prog->uniforms[found].type != s->type) {
+                if (prog->uniforms[found].type != sy->type) {
                     snprintf(prog->log, sizeof prog->log,
                              "ERROR: uniform '%s' type "
-                             "mismatch", s->name);
+                             "mismatch", sy->name);
                     return 0;
                 }
                 if (i == 0)
-                    prog->uniforms[found].vs_slot = s->slot;
+                    prog->uniforms[found].vs_slot = sy->slot;
                 else
-                    prog->uniforms[found].fs_slot = s->slot;
+                    prog->uniforms[found].fs_slot = sy->slot;
                 continue;
             }
             if (prog->nuniforms >= 32) {
@@ -4685,14 +6411,14 @@ static int gl_link_program(struct gl_ctx *c,
                 return 0;
             }
             k = prog->nuniforms++;
-            strcpy(prog->uniforms[k].name, s->name);
-            prog->uniforms[k].vs_slot = i == 0 ? s->slot : -1;
-            prog->uniforms[k].fs_slot = i == 1 ? s->slot : -1;
-            prog->uniforms[k].type = s->type;
-            prog->uniforms[k].arrlen = s->arrlen;
+            strcpy(prog->uniforms[k].name, sy->name);
+            prog->uniforms[k].vs_slot = i == 0 ? sy->slot : -1;
+            prog->uniforms[k].fs_slot = i == 1 ? sy->slot : -1;
+            prog->uniforms[k].type = sy->type;
+            prog->uniforms[k].arrlen = sy->arrlen;
             prog->uniforms[k].loc = loc;
-            loc += gt_nslots(s->type) *
-                   (s->arrlen > 0 ? s->arrlen : 1);
+            loc += gt_nslots(sy->type) *
+                   (sy->arrlen > 0 ? sy->arrlen : 1);
             if (loc > 64) {
                 snprintf(prog->log, sizeof prog->log,
                          "ERROR: uniform slots exceed cap 64");
@@ -4700,6 +6426,89 @@ static int gl_link_program(struct gl_ctx *c,
             }
         }
     }
+    /* uniform blocks merged across stages */
+    for (i = 0; i < 2; i++) {
+        struct gl_shader *sh = i == 0 ? vs : fs;
+        int bi;
+        for (bi = 0; bi < sh->nblocks; bi++) {
+            struct gl_block *sb = &sh->blocks[bi];
+            int k, found = -1, mi;
+            for (k = 0; k < prog->nblocks; k++)
+                if (strcmp(prog->blocks[k].name,
+                           sb->name) == 0)
+                    found = k;
+            if (found < 0) {
+                if (prog->nblocks >= GL_MAXBLOCKS) {
+                    snprintf(prog->log, sizeof prog->log,
+                             "ERROR: too many uniform "
+                             "blocks");
+                    return 0;
+                }
+                found = prog->nblocks++;
+                memset(&prog->blocks[found], 0,
+                       sizeof prog->blocks[found]);
+                strcpy(prog->blocks[found].name, sb->name);
+                prog->blocks[found].binding = sb->binding;
+                prog->blocks[found].size = sb->size;
+                prog->blocks[found].nmembers = sb->nmembers;
+                for (mi = 0; mi < sb->nmembers; mi++) {
+                    strcpy(prog->blocks[found]
+                               .members[mi].name,
+                           sb->members[mi].name);
+                    prog->blocks[found].members[mi].type =
+                        sb->members[mi].type;
+                    prog->blocks[found].members[mi].arrlen =
+                        sb->members[mi].arrlen;
+                    prog->blocks[found].members[mi].offset =
+                        sb->members[mi].offset;
+                    prog->blocks[found].members[mi].vs_slot =
+                        -1;
+                    prog->blocks[found].members[mi].fs_slot =
+                        -1;
+                }
+            } else if (prog->blocks[found].size != sb->size ||
+                       prog->blocks[found].nmembers !=
+                           sb->nmembers) {
+                snprintf(prog->log, sizeof prog->log,
+                         "ERROR: uniform block '%s' layout "
+                         "differs between stages",
+                         sb->name);
+                return 0;
+            }
+            for (mi = 0; mi < sb->nmembers; mi++) {
+                if (i == 0)
+                    prog->blocks[found].members[mi].vs_slot =
+                        sb->members[mi].slot;
+                else
+                    prog->blocks[found].members[mi].fs_slot =
+                        sb->members[mi].slot;
+            }
+        }
+    }
+    /* transform feedback varyings resolve against VS outs */
+    for (i = 0; i < prog->tf_nnames; i++) {
+        struct gl_sym *m = 0;
+        for (j = 0; j < vs->nsyms; j++)
+            if (vs->syms[j].scope < 0 &&
+                vs->syms[j].kind == SYM_VARYING &&
+                strcmp(vs->syms[j].name,
+                       prog->tf_names[i]) == 0)
+                m = &vs->syms[j];
+        if (!m) {
+            snprintf(prog->log, sizeof prog->log,
+                     "ERROR: transform feedback varying "
+                     "'%s' not a vertex output",
+                     prog->tf_names[i]);
+            return 0;
+        }
+        prog->tf_resolved[prog->tf_nresolved].vs_slot =
+            m->slot;
+        prog->tf_resolved[prog->tf_nresolved].type =
+            m->type;
+        prog->tf_nresolved++;
+    }
+    for (i = 0; i < fs->nfragouts; i++)
+        prog->fragout_mask |= 1 << fs->fragouts[i].location;
     prog->linked = 1;
     return 1;
 }
@@ -4723,6 +6532,15 @@ static int gl_gltype_of(int type)
     case GT(GT_FLOAT, 5): return 0x8B5B;
     case GT(GT_FLOAT, 6): return 0x8B5C;
     case GT(GT_SAMP, 0): return 0x8B5E;
+    case GT(GT_UINT, 0): return 0x1405;
+    case GT(GT_UINT, 1): return 0x8DC6;
+    case GT(GT_UINT, 2): return 0x8DC7;
+    case GT(GT_UINT, 3): return 0x8DC8;
+    case GT(GT_SAMP3, 0): return 0x8B5F;
+    case GT(GT_ISAMP, 0): return 0x8DCA;
+    case GT(GT_USAMP, 0): return 0x8DD2;
+    case GT(GT_ISAMP3, 0): return 0x8DCB;
+    case GT(GT_USAMP3, 0): return 0x8DD3;
     default: return 0x1406;
     }
 }
@@ -4778,7 +6596,68 @@ enum {
     GLM_getActiveAttrib, GLM_getActiveUniform,
     GLM_getAttachedShaders, GLM_stencilFunc, GLM_stencilOp,
     GLM_stencilMask, GLM_clearStencil, GLM_sampleCoverage,
-    GLM_hint, GLM_finish, GLM_flush
+    GLM_hint, GLM_finish, GLM_flush,
+    /* WEBGL2-S1 additions */
+    GLM_stencilFuncSeparate, GLM_stencilOpSeparate,
+    GLM_stencilMaskSeparate, GLM_blendColor,
+    GLM_getBufferParameter, GLM_getTexParameter,
+    GLM_copyTexImage2D, GLM_copyTexSubImage2D,
+    GLM_compressedTexImage2D, GLM_compressedTexSubImage2D,
+    GLM_createVertexArray, GLM_bindVertexArray,
+    GLM_deleteVertexArray, GLM_isVertexArray,
+    GLM_drawArraysInstanced, GLM_drawElementsInstanced,
+    GLM_drawRangeElements, GLM_vertexAttribDivisor,
+    GLM_vertexAttribIPointer,
+    GLM_vertexAttribI4i, GLM_vertexAttribI4ui,
+    GLM_vertexAttribI4iv, GLM_vertexAttribI4uiv,
+    GLM_uniform1ui, GLM_uniform2ui, GLM_uniform3ui,
+    GLM_uniform4ui, GLM_uniform1uiv, GLM_uniform2uiv,
+    GLM_uniform3uiv, GLM_uniform4uiv,
+    GLM_uniformMatrix2x3fv, GLM_uniformMatrix3x2fv,
+    GLM_uniformMatrix2x4fv, GLM_uniformMatrix4x2fv,
+    GLM_uniformMatrix3x4fv, GLM_uniformMatrix4x3fv,
+    GLM_bindBufferBase, GLM_bindBufferRange,
+    GLM_getBufferSubData, GLM_copyBufferSubData,
+    GLM_getUniformBlockIndex, GLM_uniformBlockBinding,
+    GLM_getActiveUniformBlockParameter,
+    GLM_getActiveUniformBlockName, GLM_getUniformIndices,
+    GLM_getActiveUniforms,
+    GLM_transformFeedbackVaryings,
+    GLM_getTransformFeedbackVarying,
+    GLM_beginTransformFeedback, GLM_endTransformFeedback,
+    GLM_pauseTransformFeedback,
+    GLM_resumeTransformFeedback,
+    GLM_createTransformFeedback,
+    GLM_bindTransformFeedback,
+    GLM_deleteTransformFeedback,
+    GLM_isTransformFeedback,
+    GLM_drawBuffers, GLM_readBuffer,
+    GLM_clearBufferfv, GLM_clearBufferiv,
+    GLM_clearBufferuiv, GLM_clearBufferfi,
+    GLM_blitFramebuffer, GLM_invalidateFramebuffer,
+    GLM_invalidateSubFramebuffer,
+    GLM_renderbufferStorageMultisample,
+    GLM_getRenderbufferParameter,
+    GLM_getInternalformatParameter,
+    GLM_texImage3D, GLM_texSubImage3D,
+    GLM_texStorage2D, GLM_texStorage3D,
+    GLM_copyTexSubImage3D, GLM_framebufferTextureLayer,
+    GLM_getFramebufferAttachmentParameter,
+    GLM_createSampler, GLM_bindSampler,
+    GLM_deleteSampler, GLM_isSampler,
+    GLM_samplerParameteri, GLM_samplerParameterf,
+    GLM_getSamplerParameter,
+    GLM_createQuery, GLM_beginQuery, GLM_endQuery,
+    GLM_deleteQuery, GLM_isQuery, GLM_getQuery,
+    GLM_getQueryParameter,
+    GLM_fenceSync, GLM_isSync, GLM_deleteSync,
+    GLM_clientWaitSync, GLM_waitSync,
+    GLM_getSyncParameter,
+    GLM_getIndexedParameter, GLM_getFragDataLocation,
+    GLM_blendFunci, GLM_blendEquationi,
+    GLM_blendFuncSeparatei, GLM_blendEquationSeparatei,
+    GLM_colorMaski, GLM_enablei, GLM_disablei,
+    GLM_isEnabledi, GLM_depthRange, GLM_clearDepthf
 };
 
 static JSValue gl_js_method3(JSContext *ctx,
@@ -4793,6 +6672,275 @@ static void gl_sync_size(struct gl_ctx *c)
     dom_canvas_size(c->node, &w, &h);
     if (w > 0 && h > 0 && (w != c->w || h != c->h))
         gl_ctx_resize(c, w, h);
+}
+static JSValue gl_js_method(JSContext *ctx, JSValueConst t,
+                            int argc, JSValueConst *argv,
+                            int magic);
+static JSValue gl_js_method4(JSContext *ctx,
+                             struct gl_ctx *c, int argc,
+                             JSValueConst *argv, int magic);
+static JSValue gl_get_parameter(JSContext *ctx,
+                                struct gl_ctx *c,
+                                int pname);
+static int gl_name_eq_ci(const char *a, const char *b)
+{
+    while (*a && *b) {
+        int ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb)
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+/* real extension subset; anything else returns null */
+static JSValue gl_get_extension(JSContext *ctx,
+                                struct gl_ctx *c,
+                                const char *name)
+{
+    JSValue o;
+    int i;
+    static const struct {
+        const char *ext;
+        const char *fname;
+        int magic, len;
+    } ext_funcs[] = {
+        { "OES_vertex_array_object",
+          "createVertexArrayOES", GLM_createVertexArray, 0 },
+        { "OES_vertex_array_object",
+          "bindVertexArrayOES", GLM_bindVertexArray, 1 },
+        { "OES_vertex_array_object",
+          "deleteVertexArrayOES", GLM_deleteVertexArray, 1 },
+        { "OES_vertex_array_object",
+          "isVertexArrayOES", GLM_isVertexArray, 1 },
+        { "ANGLE_instanced_arrays",
+          "drawArraysInstancedANGLE",
+          GLM_drawArraysInstanced, 4 },
+        { "ANGLE_instanced_arrays",
+          "drawElementsInstancedANGLE",
+          GLM_drawElementsInstanced, 5 },
+        { "ANGLE_instanced_arrays",
+          "vertexAttribDivisorANGLE",
+          GLM_vertexAttribDivisor, 2 },
+        { "WEBGL_draw_buffers",
+          "drawBuffersWEBGL", GLM_drawBuffers, 1 },
+        { 0, 0, 0, 0 }
+    };
+    static const char *exts1[] = {
+        "OES_vertex_array_object",
+        "ANGLE_instanced_arrays",
+        "WEBGL_draw_buffers",
+        "WEBGL_depth_texture",
+        "OES_element_index_uint",
+        "WEBGL_debug_renderer_info",
+        "EXT_texture_filter_anisotropic",
+        0
+    };
+    static const char *exts2[] = {
+        "WEBGL_debug_renderer_info",
+        "EXT_texture_filter_anisotropic",
+        0
+    };
+    const char **list = c->is2 ? exts2 : exts1;
+    const char *matched = 0;
+    for (i = 0; list[i]; i++)
+        if (gl_name_eq_ci(name, list[i]))
+            matched = list[i];
+    if (!matched)
+        return JS_NULL;
+    o = JS_NewObjectClass(ctx, gl_js_ext_class);
+    if (JS_IsException(o))
+        return o;
+    JS_SetOpaque(o, c);
+    for (i = 0; ext_funcs[i].ext; i++) {
+        if (strcmp(ext_funcs[i].ext, matched) != 0)
+            continue;
+        JS_SetPropertyStr(
+            ctx, o, ext_funcs[i].fname,
+            JS_NewCFunctionMagic(ctx, gl_js_method,
+                                 ext_funcs[i].fname,
+                                 ext_funcs[i].len,
+                                 JS_CFUNC_generic_magic,
+                                 ext_funcs[i].magic));
+    }
+    if (strcmp(matched, "WEBGL_draw_buffers") == 0) {
+        JS_SetPropertyStr(ctx, o,
+                          "COLOR_ATTACHMENT0_WEBGL",
+                          JS_NewInt32(ctx, 0x8CE0));
+        JS_SetPropertyStr(ctx, o,
+                          "COLOR_ATTACHMENT1_WEBGL",
+                          JS_NewInt32(ctx, 0x8CE1));
+        JS_SetPropertyStr(ctx, o,
+                          "COLOR_ATTACHMENT2_WEBGL",
+                          JS_NewInt32(ctx, 0x8CE2));
+        JS_SetPropertyStr(ctx, o,
+                          "COLOR_ATTACHMENT3_WEBGL",
+                          JS_NewInt32(ctx, 0x8CE3));
+        JS_SetPropertyStr(ctx, o, "MAX_DRAW_BUFFERS_WEBGL",
+                          JS_NewInt32(ctx, 0x8824));
+        JS_SetPropertyStr(ctx, o,
+                          "MAX_COLOR_ATTACHMENTS_WEBGL",
+                          JS_NewInt32(ctx, 0x8CDF));
+    }
+    if (strcmp(matched, "WEBGL_debug_renderer_info") == 0) {
+        JS_SetPropertyStr(ctx, o, "UNMASKED_VENDOR_WEBGL",
+                          JS_NewInt32(ctx, 0x9245));
+        JS_SetPropertyStr(ctx, o, "UNMASKED_RENDERER_WEBGL",
+                          JS_NewInt32(ctx, 0x9246));
+    }
+    if (strcmp(matched,
+               "EXT_texture_filter_anisotropic") == 0) {
+        JS_SetPropertyStr(ctx, o,
+                          "TEXTURE_MAX_ANISOTROPY_EXT",
+                          JS_NewInt32(ctx, 0x84FE));
+        JS_SetPropertyStr(ctx, o,
+                          "MAX_TEXTURE_MAX_ANISOTROPY_EXT",
+                          JS_NewInt32(ctx, 0x84FF));
+    }
+    if (strcmp(matched, "ANGLE_instanced_arrays") == 0)
+        JS_SetPropertyStr(
+            ctx, o, "VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE",
+            JS_NewInt32(ctx, 0x88FE));
+    if (strcmp(matched, "OES_vertex_array_object") == 0)
+        JS_SetPropertyStr(ctx, o,
+                          "VERTEX_ARRAY_BINDING_OES",
+                          JS_NewInt32(ctx, 0x85B5));
+    return o;
+}
+static JSValue gl_supported_extensions(JSContext *ctx,
+                                       struct gl_ctx *c)
+{
+    static const char *exts1[] = {
+        "OES_vertex_array_object",
+        "ANGLE_instanced_arrays",
+        "WEBGL_draw_buffers",
+        "WEBGL_depth_texture",
+        "OES_element_index_uint",
+        "WEBGL_debug_renderer_info",
+        "EXT_texture_filter_anisotropic",
+        0
+    };
+    static const char *exts2[] = {
+        "WEBGL_debug_renderer_info",
+        "EXT_texture_filter_anisotropic",
+        0
+    };
+    const char **list = c->is2 ? exts2 : exts1;
+    JSValue arr = JS_NewArray(ctx);
+    int i;
+    for (i = 0; list[i]; i++)
+        JS_SetPropertyUint32(ctx, arr, i,
+                             JS_NewString(ctx, list[i]));
+    return arr;
+}
+
+/* buffer target -> bound index, -2 = invalid target */
+static int gl_bound_buffer(struct gl_ctx *c, int target)
+{
+    switch (target) {
+    case 0x8892: return c->bound_array_buffer;
+    case 0x8893: return c->bound_element_buffer;
+    case 0x8A11: return c->bound_uniform_buffer;
+    case 0x8C8E: return c->bound_tf_buffer;
+    case 0x8F36: return c->bound_copy_read;
+    case 0x8F37: return c->bound_copy_write;
+    case 0x88EB: return c->bound_pixel_pack;
+    case 0x88EC: return c->bound_pixel_unpack;
+    default: return -2;
+    }
+}
+static void gl_set_bound_buffer(struct gl_ctx *c, int target,
+                                int idx)
+{
+    switch (target) {
+    case 0x8892: c->bound_array_buffer = idx; break;
+    case 0x8893:
+        c->bound_element_buffer = idx;
+        if (c->bound_vao >= 0)
+            c->vaos[c->bound_vao].element_buffer = idx;
+        else
+            c->default_element_buffer = idx;
+        break;
+    case 0x8A11: c->bound_uniform_buffer = idx; break;
+    case 0x8C8E: c->bound_tf_buffer = idx; break;
+    case 0x8F36: c->bound_copy_read = idx; break;
+    case 0x8F37: c->bound_copy_write = idx; break;
+    case 0x88EB: c->bound_pixel_pack = idx; break;
+    case 0x88EC: c->bound_pixel_unpack = idx; break;
+    default: break;
+    }
+}
+/* clear implementation shared by clear/clearBuffer* */
+static void gl_clear_impl(struct gl_ctx *c,
+                          struct gl_target *tgt, int mask)
+{
+    int sw = tgt->w * tgt->scale;
+    int sh = tgt->h * tgt->scale;
+    int x, y, i;
+    int sx0 = 0, sy0 = 0, sx1 = sw, sy1 = sh;
+    if (c->scissor_test) {
+        sx0 = c->scissor[0] * tgt->scale;
+        sy0 = c->scissor[1] * tgt->scale;
+        sx1 = sx0 + c->scissor[2] * tgt->scale;
+        sy1 = sy0 + c->scissor[3] * tgt->scale;
+        if (sx0 < 0) sx0 = 0;
+        if (sy0 < 0) sy0 = 0;
+        if (sx1 > sw) sx1 = sw;
+        if (sy1 > sh) sy1 = sh;
+    }
+    if (mask & 0x4000) {
+        unsigned char rgba[4];
+        for (i = 0; i < 4; i++) {
+            float v = c->clear_color[i];
+            if (v < 0) v = 0;
+            if (v > 1) v = 1;
+            rgba[i] = (unsigned char)(v * 255 + 0.5f);
+        }
+        for (i = 0; i < 4; i++) {
+            int att = tgt->draw_buffers[i];
+            if (att < 0 || att > 3)
+                continue;
+            for (y = sy0; y < sy1; y++)
+                for (x = sx0; x < sx1; x++) {
+                    size_t pidx = (size_t)y * sw + x;
+                    int ch;
+                    if (tgt->att[att].idata) {
+                        int32_t *dp =
+                            tgt->att[att].idata + pidx * 4;
+                        for (ch = 0; ch < 4; ch++)
+                            if (c->color_mask[i][ch])
+                                dp[ch] = (int32_t)
+                                    c->clear_color[ch];
+                    } else if (tgt->att[att].color) {
+                        unsigned char *p =
+                            tgt->att[att].color + pidx * 4;
+                        for (ch = 0; ch < 4; ch++)
+                            if (c->color_mask[i][ch])
+                                p[ch] = rgba[ch];
+                        if (!tgt->is_fbo && !c->attr_alpha)
+                            p[3] = 255;
+                    }
+                }
+        }
+    }
+    if ((mask & 0x0100) && tgt->depth && c->depth_mask) {
+        for (y = sy0; y < sy1; y++)
+            for (x = sx0; x < sx1; x++)
+                tgt->depth[(size_t)y * sw + x] =
+                    c->clear_depth;
+    }
+    if ((mask & 0x0400) && tgt->stencil) {
+        int wm = c->stencil_write_mask[0];
+        for (y = sy0; y < sy1; y++)
+            for (x = sx0; x < sx1; x++) {
+                size_t pidx = (size_t)y * sw + x;
+                tgt->stencil[pidx] = (unsigned char)(
+                    (c->clear_stencil & wm) |
+                    (tgt->stencil[pidx] & ~wm));
+            }
+    }
 }
 static JSValue gl_js_method(JSContext *ctx, JSValueConst t,
                             int argc, JSValueConst *argv,
@@ -4826,54 +6974,18 @@ static JSValue gl_js_method(JSContext *ctx, JSValueConst t,
         gl_sync_size(c);
         if (!gl_get_target(c, &tgt))
             return JS_UNDEFINED;
-        if (mask & 0x4000) {
-            unsigned char rgba[4];
-            int x, y;
-            for (i = 0; i < 4; i++) {
-                float v = c->clear_color[i];
-                if (v < 0) v = 0;
-                if (v > 1) v = 1;
-                rgba[i] = (unsigned char)(v * 255 + 0.5f);
-            }
-            for (y = 0; y < tgt.h; y++) {
-                if (c->scissor_test &&
-                    (y < c->scissor[1] ||
-                     y >= c->scissor[1] + c->scissor[3]))
-                    continue;
-                for (x = 0; x < tgt.w; x++) {
-                    unsigned char *p;
-                    if (c->scissor_test &&
-                        (x < c->scissor[0] ||
-                         x >= c->scissor[0] + c->scissor[2]))
-                        continue;
-                    p = tgt.color + ((size_t)y * tgt.w + x) * 4;
-                    for (i = 0; i < 4; i++)
-                        if (c->color_mask[i])
-                            p[i] = rgba[i];
-                }
-            }
-        }
-        if ((mask & 0x0100) && tgt.depth && c->depth_mask) {
-            int x, y;
-            for (y = 0; y < tgt.h; y++) {
-                if (c->scissor_test &&
-                    (y < c->scissor[1] ||
-                     y >= c->scissor[1] + c->scissor[3]))
-                    continue;
-                for (x = 0; x < tgt.w; x++) {
-                    if (c->scissor_test &&
-                        (x < c->scissor[0] ||
-                         x >= c->scissor[0] + c->scissor[2]))
-                        continue;
-                    tgt.depth[(size_t)y * tgt.w + x] =
-                        c->clear_depth;
-                }
-            }
-        }
+        gl_clear_impl(c, &tgt, mask);
         if (!tgt.is_fbo)
             gl_present(c);
         return JS_UNDEFINED;
     }
+    case GLM_clearDepthf:
+        c->clear_depth =
+            (float)gl_arg_num(ctx, argc, argv, 0, 1);
+        return JS_UNDEFINED;
+    case GLM_depthRange:
+        return JS_UNDEFINED; /* depth range fixed [0,1],
+                                stated */
     case GLM_enable:
     case GLM_disable: {
         int cap = gl_arg_int(ctx, argc, argv, 0, 0);
@@ -4885,7 +6997,11 @@ static JSValue gl_js_method(JSContext *ctx, JSValueConst t,
         case 0x0B44: c->cull = on; break;
         case 0x0B90: c->stencil_test = on; break;
         case 0x8037: c->polygon_offset_fill = on; break;
-        default: break; /* dither etc: accepted no-op */
+        case 0x8C89: c->rasterizer_discard = on; break;
+        case 0x809E: c->sample_alpha_to_coverage = on; break;
+        case 0x80A0: c->sample_coverage = on; break;
+        case 0x0BD0: c->dither = on; break;
+        default: break; /* accepted no-op */
         }
         return JS_UNDEFINED;
     }
@@ -4899,6 +7015,10 @@ static JSValue gl_js_method(JSContext *ctx, JSValueConst t,
         case 0x0B44: on = c->cull; break;
         case 0x0B90: on = c->stencil_test; break;
         case 0x8037: on = c->polygon_offset_fill; break;
+        case 0x8C89: on = c->rasterizer_discard; break;
+        case 0x809E: on = c->sample_alpha_to_coverage; break;
+        case 0x80A0: on = c->sample_coverage; break;
+        case 0x0BD0: on = c->dither; break;
         default: on = 0; break;
         }
         return JS_NewBool(ctx, on);
@@ -4909,29 +7029,51 @@ static JSValue gl_js_method(JSContext *ctx, JSValueConst t,
     case GLM_depthMask:
         c->depth_mask = gl_arg_bool(ctx, argc, argv, 0);
         return JS_UNDEFINED;
-    case GLM_colorMask:
-        for (i = 0; i < 4; i++)
-            c->color_mask[i] = gl_arg_bool(ctx, argc, argv, i);
+    case GLM_colorMask: {
+        int j;
+        for (j = 0; j < 4; j++)
+            for (i = 0; i < 4; i++)
+                c->color_mask[j][i] =
+                    gl_arg_bool(ctx, argc, argv, i);
         return JS_UNDEFINED;
+    }
     case GLM_blendFunc:
-        c->blend_src = c->blend_src_a =
-            gl_arg_int(ctx, argc, argv, 0, 1);
-        c->blend_dst = c->blend_dst_a =
-            gl_arg_int(ctx, argc, argv, 1, 0);
+        for (i = 0; i < 4; i++) {
+            c->blend_src[i] = c->blend_src_a[i] =
+                gl_arg_int(ctx, argc, argv, 0, 1);
+            c->blend_dst[i] = c->blend_dst_a[i] =
+                gl_arg_int(ctx, argc, argv, 1, 0);
+        }
         return JS_UNDEFINED;
     case GLM_blendFuncSeparate:
-        c->blend_src = gl_arg_int(ctx, argc, argv, 0, 1);
-        c->blend_dst = gl_arg_int(ctx, argc, argv, 1, 0);
-        c->blend_src_a = gl_arg_int(ctx, argc, argv, 2, 1);
-        c->blend_dst_a = gl_arg_int(ctx, argc, argv, 3, 0);
+        for (i = 0; i < 4; i++) {
+            c->blend_src[i] =
+                gl_arg_int(ctx, argc, argv, 0, 1);
+            c->blend_dst[i] =
+                gl_arg_int(ctx, argc, argv, 1, 0);
+            c->blend_src_a[i] =
+                gl_arg_int(ctx, argc, argv, 2, 1);
+            c->blend_dst_a[i] =
+                gl_arg_int(ctx, argc, argv, 3, 0);
+        }
         return JS_UNDEFINED;
     case GLM_blendEquation:
-        c->blend_eq = c->blend_eq_a =
-            gl_arg_int(ctx, argc, argv, 0, 0x8006);
+        for (i = 0; i < 4; i++)
+            c->blend_eq[i] = c->blend_eq_a[i] =
+                gl_arg_int(ctx, argc, argv, 0, 0x8006);
         return JS_UNDEFINED;
     case GLM_blendEquationSeparate:
-        c->blend_eq = gl_arg_int(ctx, argc, argv, 0, 0x8006);
-        c->blend_eq_a = gl_arg_int(ctx, argc, argv, 1, 0x8006);
+        for (i = 0; i < 4; i++) {
+            c->blend_eq[i] =
+                gl_arg_int(ctx, argc, argv, 0, 0x8006);
+            c->blend_eq_a[i] =
+                gl_arg_int(ctx, argc, argv, 1, 0x8006);
+        }
+        return JS_UNDEFINED;
+    case GLM_blendColor:
+        for (i = 0; i < 4; i++)
+            c->blend_color[i] =
+                (float)gl_arg_num(ctx, argc, argv, i, 0);
         return JS_UNDEFINED;
     case GLM_cullFace:
         c->cull_mode = gl_arg_int(ctx, argc, argv, 0, 0x0405);
@@ -4959,46 +7101,142 @@ static JSValue gl_js_method(JSContext *ctx, JSValueConst t,
             c->pack_alignment = v;
         else if (pname == 0x0CF5)
             c->unpack_alignment = v;
+        else if (pname == 0x0CF2)
+            c->unpack_row_length = v;
+        else if (pname == 0x0CF3)
+            c->unpack_skip_rows = v;
+        else if (pname == 0x0CF4)
+            c->unpack_skip_pixels = v;
+        else if (pname == 0x806E)
+            c->unpack_image_height = v;
+        else if (pname == 0x806D)
+            c->unpack_skip_images = v;
+        else if (pname == 0x0D02)
+            c->pack_row_length = v;
         return JS_UNDEFINED;
     }
     case GLM_stencilFunc:
+        for (i = 0; i < 2; i++) {
+            c->stencil_func[i] =
+                gl_arg_int(ctx, argc, argv, 0, 0x0207);
+            c->stencil_ref[i] =
+                gl_arg_int(ctx, argc, argv, 1, 0);
+            c->stencil_value_mask[i] =
+                gl_arg_int(ctx, argc, argv, 2, 0xff);
+        }
+        return JS_UNDEFINED;
+    case GLM_stencilFuncSeparate: {
+        int face = gl_arg_int(ctx, argc, argv, 0, 0x0408);
+        for (i = 0; i < 2; i++) {
+            if (face == 0x0408 ||
+                (face == 0x0404 && i == 0) ||
+                (face == 0x0405 && i == 1)) {
+                c->stencil_func[i] =
+                    gl_arg_int(ctx, argc, argv, 1, 0x0207);
+                c->stencil_ref[i] =
+                    gl_arg_int(ctx, argc, argv, 2, 0);
+                c->stencil_value_mask[i] =
+                    gl_arg_int(ctx, argc, argv, 3, 0xff);
+            }
+        }
+        return JS_UNDEFINED;
+    }
     case GLM_stencilOp:
+        for (i = 0; i < 2; i++) {
+            c->stencil_fail[i] =
+                gl_arg_int(ctx, argc, argv, 0, 0x1E00);
+            c->stencil_zfail[i] =
+                gl_arg_int(ctx, argc, argv, 1, 0x1E00);
+            c->stencil_zpass[i] =
+                gl_arg_int(ctx, argc, argv, 2, 0x1E00);
+        }
+        return JS_UNDEFINED;
+    case GLM_stencilOpSeparate: {
+        int face = gl_arg_int(ctx, argc, argv, 0, 0x0408);
+        for (i = 0; i < 2; i++) {
+            if (face == 0x0408 ||
+                (face == 0x0404 && i == 0) ||
+                (face == 0x0405 && i == 1)) {
+                c->stencil_fail[i] =
+                    gl_arg_int(ctx, argc, argv, 1, 0x1E00);
+                c->stencil_zfail[i] =
+                    gl_arg_int(ctx, argc, argv, 2, 0x1E00);
+                c->stencil_zpass[i] =
+                    gl_arg_int(ctx, argc, argv, 3, 0x1E00);
+            }
+        }
+        return JS_UNDEFINED;
+    }
     case GLM_stencilMask:
+        c->stencil_write_mask[0] =
+            c->stencil_write_mask[1] =
+                gl_arg_int(ctx, argc, argv, 0, 0xff);
+        return JS_UNDEFINED;
+    case GLM_stencilMaskSeparate: {
+        int face = gl_arg_int(ctx, argc, argv, 0, 0x0408);
+        int m = gl_arg_int(ctx, argc, argv, 1, 0xff);
+        if (face == 0x0408 || face == 0x0404)
+            c->stencil_write_mask[0] = m;
+        if (face == 0x0408 || face == 0x0405)
+            c->stencil_write_mask[1] = m;
+        return JS_UNDEFINED;
+    }
     case GLM_clearStencil:
+        c->clear_stencil = gl_arg_int(ctx, argc, argv, 0, 0);
+        return JS_UNDEFINED;
     case GLM_sampleCoverage:
+        c->sample_coverage_value =
+            (float)gl_arg_num(ctx, argc, argv, 0, 1);
+        c->sample_coverage_invert =
+            gl_arg_bool(ctx, argc, argv, 1);
+        return JS_UNDEFINED; /* coverage masking stated
+                                no-op in software raster */
     case GLM_hint:
     case GLM_finish:
     case GLM_flush:
-        return JS_UNDEFINED; /* stated no-ops */
+        return JS_UNDEFINED;
     case GLM_getError: {
         int e = c->error;
         c->error = 0;
         return JS_NewInt32(ctx, e);
     }
-    case GLM_getExtension:
-        return JS_NULL;
+    case GLM_getExtension: {
+        const char *name = argc > 0
+                               ? JS_ToCString(ctx, argv[0])
+                               : 0;
+        JSValue r = name ? gl_get_extension(ctx, c, name)
+                         : JS_NULL;
+        if (name)
+            JS_FreeCString(ctx, name);
+        return r;
+    }
     case GLM_getSupportedExtensions:
-        return JS_NewArray(ctx);
+        return gl_supported_extensions(ctx, c);
     case GLM_isContextLost:
         return JS_NewBool(ctx, 0);
     case GLM_getContextAttributes: {
         JSValue o = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, o, "alpha",
-                          JS_NewBool(ctx, 1));
+                          JS_NewBool(ctx, c->attr_alpha));
         JS_SetPropertyStr(ctx, o, "depth",
-                          JS_NewBool(ctx, 1));
+                          JS_NewBool(ctx, c->attr_depth));
         JS_SetPropertyStr(ctx, o, "stencil",
-                          JS_NewBool(ctx, 0));
+                          JS_NewBool(ctx, c->attr_stencil));
         JS_SetPropertyStr(ctx, o, "antialias",
-                          JS_NewBool(ctx, 0));
+                          JS_NewBool(ctx,
+                                     c->attr_antialias));
         JS_SetPropertyStr(ctx, o, "premultipliedAlpha",
-                          JS_NewBool(ctx, 1));
+                          JS_NewBool(ctx, c->attr_premult));
         JS_SetPropertyStr(ctx, o, "preserveDrawingBuffer",
-                          JS_NewBool(ctx, 1));
+                          JS_NewBool(ctx, c->attr_preserve));
         JS_SetPropertyStr(ctx, o, "powerPreference",
                           JS_NewString(ctx, "default"));
         JS_SetPropertyStr(ctx, o,
                           "failIfMajorPerformanceCaveat",
+                          JS_NewBool(ctx, 0));
+        JS_SetPropertyStr(ctx, o, "desynchronized",
+                          JS_NewBool(ctx, 0));
+        JS_SetPropertyStr(ctx, o, "xrCompatible",
                           JS_NewBool(ctx, 0));
         return o;
     }
@@ -5029,20 +7267,16 @@ static JSValue gl_js_method2(JSContext *ctx,
         int target = gl_arg_int(ctx, argc, argv, 0, 0);
         idx = argc > 1 ? gl_js_unwrap(ctx, argv[1],
                                       GLO_BUFFER) : -1;
-        if (target == 0x8892)
-            c->bound_array_buffer = idx;
-        else if (target == 0x8893)
-            c->bound_element_buffer = idx;
-        else
+        if (gl_bound_buffer(c, target) == -2)
             c->error = 0x0500;
+        else
+            gl_set_bound_buffer(c, target, idx);
         return JS_UNDEFINED;
     }
     case GLM_bufferData:
     case GLM_bufferSubData: {
         int target = gl_arg_int(ctx, argc, argv, 0, 0);
-        int bound = target == 0x8893
-                        ? c->bound_element_buffer
-                        : c->bound_array_buffer;
+        int bound = gl_bound_buffer(c, target);
         struct gl_buffer *buf;
         const unsigned char *bytes;
         JSValue freeme;
@@ -5063,6 +7297,8 @@ static JSValue gl_js_method2(JSContext *ctx,
                 buf->data = (unsigned char *)calloc(
                     size ? size : 1, 1);
                 buf->size = size;
+                buf->usage =
+                    gl_arg_int(ctx, argc, argv, 2, 0x88E4);
                 return JS_UNDEFINED;
             }
             len = argc > 1 ? gl_arg_bytes(ctx, argv[1],
@@ -5071,6 +7307,33 @@ static JSValue gl_js_method2(JSContext *ctx,
             if (len < 0) {
                 c->error = 0x0501;
                 return JS_UNDEFINED;
+            }
+            if (argc > 3) {
+                /* WebGL2 srcOffset/length form: offsets
+                   are in elements; bytes approximation
+                   via BYTES_PER_ELEMENT */
+                JSValue bpev = JS_GetPropertyStr(
+                    ctx, argv[1], "BYTES_PER_ELEMENT");
+                int bpe = 1;
+                int soff, slen;
+                if (!JS_IsException(bpev))
+                    JS_ToInt32(ctx, &bpe, bpev);
+                JS_FreeValue(ctx, bpev);
+                soff = gl_arg_int(ctx, argc, argv, 3, 0) * bpe;
+                slen = argc > 4
+                           ? gl_arg_int(ctx, argc, argv, 4,
+                                        0) * bpe
+                           : 0;
+                if (soff < 0 || soff > len) {
+                    c->error = 0x0501;
+                    if (!JS_IsUndefined(freeme))
+                        JS_FreeValue(ctx, freeme);
+                    return JS_UNDEFINED;
+                }
+                bytes += soff;
+                len = slen > 0 && soff + slen <= len + soff
+                          ? slen
+                          : len - soff;
             }
             if (len > 4 * 1024 * 1024) {
                 c->error = 0x0505;
@@ -5082,6 +7345,8 @@ static JSValue gl_js_method2(JSContext *ctx,
             buf->data = (unsigned char *)malloc(len ? len : 1);
             memcpy(buf->data, bytes, len);
             buf->size = len;
+            buf->usage = gl_arg_int(ctx, argc, argv, 2,
+                                    0x88E4);
             if (!JS_IsUndefined(freeme))
                 JS_FreeValue(ctx, freeme);
             return JS_UNDEFINED;
@@ -5092,6 +7357,27 @@ static JSValue gl_js_method2(JSContext *ctx,
             len = argc > 2 ? gl_arg_bytes(ctx, argv[2],
                                           &bytes, &freeme)
                            : -1;
+            if (len >= 0 && argc > 3) {
+                JSValue bpev = JS_GetPropertyStr(
+                    ctx, argv[2], "BYTES_PER_ELEMENT");
+                int bpe = 1, soff, slen;
+                if (!JS_IsException(bpev))
+                    JS_ToInt32(ctx, &bpe, bpev);
+                JS_FreeValue(ctx, bpev);
+                soff = gl_arg_int(ctx, argc, argv, 3, 0) * bpe;
+                slen = argc > 4
+                           ? gl_arg_int(ctx, argc, argv, 4,
+                                        0) * bpe
+                           : 0;
+                if (soff < 0 || soff > len) {
+                    c->error = 0x0501;
+                    if (!JS_IsUndefined(freeme))
+                        JS_FreeValue(ctx, freeme);
+                    return JS_UNDEFINED;
+                }
+                bytes += soff;
+                len = slen > 0 ? slen : len - soff;
+            }
             if (len < 0 || off < 0 || off + len > buf->size) {
                 c->error = 0x0501;
                 if (len >= 0 && !JS_IsUndefined(freeme))
@@ -5114,7 +7400,25 @@ static JSValue gl_js_method2(JSContext *ctx,
             if (c->bound_array_buffer == idx)
                 c->bound_array_buffer = -1;
             if (c->bound_element_buffer == idx)
-                c->bound_element_buffer = -1;
+                gl_set_bound_buffer(c, 0x8893, -1);
+            if (c->bound_uniform_buffer == idx)
+                c->bound_uniform_buffer = -1;
+            if (c->bound_tf_buffer == idx)
+                c->bound_tf_buffer = -1;
+            if (c->bound_copy_read == idx)
+                c->bound_copy_read = -1;
+            if (c->bound_copy_write == idx)
+                c->bound_copy_write = -1;
+            if (c->bound_pixel_pack == idx)
+                c->bound_pixel_pack = -1;
+            if (c->bound_pixel_unpack == idx)
+                c->bound_pixel_unpack = -1;
+            for (i = 0; i < 8; i++)
+                if (c->uniform_bindings[i].buffer == idx)
+                    c->uniform_bindings[i].buffer = -1;
+            for (i = 0; i < 4; i++)
+                if (c->tf_bindings[i].buffer == idx)
+                    c->tf_bindings[i].buffer = -1;
         }
         return JS_UNDEFINED;
     case GLM_isBuffer:
@@ -5194,9 +7498,9 @@ static JSValue gl_js_method2(JSContext *ctx,
                only when no program references it) */
             int used = 0;
             for (i = 0; i < GL_MAXOBJ; i++)
-                if (c->programs[i].used &&
-                    (c->programs[i].vs == idx ||
-                     c->programs[i].fs == idx))
+                if (c->programs[i]->used &&
+                    (c->programs[i]->vs == idx ||
+                     c->programs[i]->fs == idx))
                     used = 1;
             if (!used) {
                 free(c->shaders[idx]->source);
@@ -5213,19 +7517,32 @@ static JSValue gl_js_method2(JSContext *ctx,
         return JS_NewBool(ctx, idx >= 0 && idx < GL_MAXOBJ &&
                                    c->shaders[idx] != 0);
     /* ---- programs ---- */
-    case GLM_createProgram:
-        idx = gl_alloc_obj((int *)c->programs,
-                           (int)sizeof(struct gl_program));
+    case GLM_createProgram: {
+        int pi;
+        idx = -1;
+        for (pi = 0; pi < GL_MAXOBJ; pi++)
+            if (!c->programs[pi] || !c->programs[pi]->used) {
+                idx = pi;
+                break;
+            }
         if (idx < 0) {
             c->error = 0x0505;
             return JS_NULL;
         }
-        memset(&c->programs[idx], 0,
+        if (!c->programs[idx])
+            c->programs[idx] = (struct gl_program *)calloc(
+                1, sizeof(struct gl_program));
+        if (!c->programs[idx]) {
+            c->error = 0x0505;
+            return JS_NULL;
+        }
+        memset(c->programs[idx], 0,
                sizeof(struct gl_program));
-        c->programs[idx].used = 1;
-        c->programs[idx].vs = -1;
-        c->programs[idx].fs = -1;
+        c->programs[idx]->used = 1;
+        c->programs[idx]->vs = -1;
+        c->programs[idx]->fs = -1;
         return gl_js_wrap(ctx, GLO_PROGRAM, idx);
+    }
     case GLM_attachShader: {
         int p = argc > 0 ? gl_js_unwrap(ctx, argv[0],
                                         GLO_PROGRAM) : -1;
@@ -5233,9 +7550,9 @@ static JSValue gl_js_method2(JSContext *ctx,
                                         GLO_SHADER) : -1;
         if (p >= 0 && s >= 0 && c->shaders[s]) {
             if (c->shaders[s]->is_vertex)
-                c->programs[p].vs = s;
+                c->programs[p]->vs = s;
             else
-                c->programs[p].fs = s;
+                c->programs[p]->fs = s;
         }
         return JS_UNDEFINED;
     }
@@ -5245,10 +7562,10 @@ static JSValue gl_js_method2(JSContext *ctx,
         int s = argc > 1 ? gl_js_unwrap(ctx, argv[1],
                                         GLO_SHADER) : -1;
         if (p >= 0) {
-            if (c->programs[p].vs == s)
-                c->programs[p].vs = -1;
-            if (c->programs[p].fs == s)
-                c->programs[p].fs = -1;
+            if (c->programs[p]->vs == s)
+                c->programs[p]->vs = -1;
+            if (c->programs[p]->fs == s)
+                c->programs[p]->fs = -1;
         }
         return JS_UNDEFINED;
     }
@@ -5256,7 +7573,7 @@ static JSValue gl_js_method2(JSContext *ctx,
         idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
                                       GLO_PROGRAM) : -1;
         if (idx >= 0)
-            gl_link_program(c, &c->programs[idx]);
+            gl_link_program(c, c->programs[idx]);
         return JS_UNDEFINED;
     case GLM_useProgram:
         idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
@@ -5270,13 +7587,28 @@ static JSValue gl_js_method2(JSContext *ctx,
                                       GLO_PROGRAM) : -1;
         if (idx < 0)
             return JS_NewBool(ctx, 0);
-        p = &c->programs[idx];
+        p = c->programs[idx];
         switch (pname) {
         case 0x8B82: return JS_NewBool(ctx, p->linked);
         case 0x8B89: return JS_NewInt32(ctx, p->nattribs);
-        case 0x8B86: return JS_NewInt32(ctx, p->nuniforms);
-        case 0x8B84: return JS_NewInt32(ctx, 2);
+        case 0x8B86: { /* ACTIVE_UNIFORMS incl. members */
+            int total = p->nuniforms, bi;
+            for (bi = 0; bi < p->nblocks; bi++)
+                total += p->blocks[bi].nmembers;
+            return JS_NewInt32(ctx, total);
+        }
+        case 0x8B85: /* ATTACHED_SHADERS */
+            return JS_NewInt32(ctx,
+                               (p->vs >= 0) + (p->fs >= 0));
         case 0x8B80: return JS_NewBool(ctx, 0);
+        case 0x8B83: return JS_NewBool(ctx, p->linked);
+        case 0x8A36: /* ACTIVE_UNIFORM_BLOCKS */
+            return JS_NewInt32(ctx, p->nblocks);
+        case 0x8C7F: /* TRANSFORM_FEEDBACK_VARYINGS */
+            return JS_NewInt32(ctx, p->tf_nnames);
+        case 0x8C7E: /* TRANSFORM_FEEDBACK_BUFFER_MODE */
+            return JS_NewInt32(ctx, p->tf_mode ? p->tf_mode
+                                               : 0x8C8C);
         default: return JS_NewBool(ctx, 0);
         }
     }
@@ -5285,12 +7617,12 @@ static JSValue gl_js_method2(JSContext *ctx,
                                       GLO_PROGRAM) : -1;
         if (idx < 0)
             return JS_NewString(ctx, "");
-        return JS_NewString(ctx, c->programs[idx].log);
+        return JS_NewString(ctx, c->programs[idx]->log);
     case GLM_deleteProgram:
         idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
                                       GLO_PROGRAM) : -1;
-        if (idx >= 0) {
-            memset(&c->programs[idx], 0,
+        if (idx >= 0 && c->programs[idx]) {
+            memset(c->programs[idx], 0,
                    sizeof(struct gl_program));
             if (c->cur_program == idx)
                 c->cur_program = -1;
@@ -5300,23 +7632,24 @@ static JSValue gl_js_method2(JSContext *ctx,
         idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
                                       GLO_PROGRAM) : -1;
         return JS_NewBool(ctx, idx >= 0 && idx < GL_MAXOBJ &&
-                                   c->programs[idx].used);
+                                   c->programs[idx] &&
+                                   c->programs[idx]->used);
     case GLM_getAttachedShaders: {
         JSValue arr = JS_NewArray(ctx);
         int n = 0;
         idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
                                       GLO_PROGRAM) : -1;
         if (idx >= 0) {
-            if (c->programs[idx].vs >= 0)
+            if (c->programs[idx]->vs >= 0)
                 JS_SetPropertyUint32(
                     ctx, arr, n++,
                     gl_js_wrap(ctx, GLO_SHADER,
-                               c->programs[idx].vs));
-            if (c->programs[idx].fs >= 0)
+                               c->programs[idx]->vs));
+            if (c->programs[idx]->fs >= 0)
                 JS_SetPropertyUint32(
                     ctx, arr, n++,
                     gl_js_wrap(ctx, GLO_SHADER,
-                               c->programs[idx].fs));
+                               c->programs[idx]->fs));
         }
         return arr;
     }
@@ -5327,21 +7660,49 @@ static JSValue gl_js_method2(JSContext *ctx,
                                       GLO_PROGRAM) : -1;
         if (idx < 0 || argc < 2)
             return JS_NewInt32(ctx, -1);
-        p = &c->programs[idx];
+        p = c->programs[idx];
         name = JS_ToCString(ctx, argv[1]);
         if (!name)
             return JS_NewInt32(ctx, -1);
         for (i = 0; i < p->nattribs; i++)
             if (strcmp(p->attribs[i].name, name) == 0) {
+                int loc = p->attribs[i].loc;
                 JS_FreeCString(ctx, name);
-                return JS_NewInt32(ctx, i);
+                return JS_NewInt32(ctx, loc);
             }
         JS_FreeCString(ctx, name);
         return JS_NewInt32(ctx, -1);
     }
-    case GLM_bindAttribLocation:
-        return JS_UNDEFINED; /* locations are by
-                                declaration order; stated */
+    case GLM_bindAttribLocation: {
+        struct gl_program *p;
+        const char *name;
+        int loc = gl_arg_int(ctx, argc, argv, 1, -1);
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_PROGRAM) : -1;
+        if (idx < 0 || argc < 3 || loc < 0 || loc >= 8) {
+            if (loc < 0 || loc >= 8)
+                c->error = 0x0501;
+            return JS_UNDEFINED;
+        }
+        p = c->programs[idx];
+        name = JS_ToCString(ctx, argv[2]);
+        if (!name)
+            return JS_UNDEFINED;
+        for (i = 0; i < p->npending_loc; i++)
+            if (strcmp(p->pending_loc[i].name, name) == 0) {
+                p->pending_loc[i].loc = loc;
+                JS_FreeCString(ctx, name);
+                return JS_UNDEFINED;
+            }
+        if (p->npending_loc < 8) {
+            strncpy(p->pending_loc[p->npending_loc].name,
+                    name, 63);
+            p->pending_loc[p->npending_loc].loc = loc;
+            p->npending_loc++;
+        }
+        JS_FreeCString(ctx, name);
+        return JS_UNDEFINED;
+    }
     case GLM_getUniformLocation: {
         const char *name;
         struct gl_program *p;
@@ -5350,7 +7711,7 @@ static JSValue gl_js_method2(JSContext *ctx,
                                       GLO_PROGRAM) : -1;
         if (idx < 0 || argc < 2)
             return JS_NULL;
-        p = &c->programs[idx];
+        p = c->programs[idx];
         name = JS_ToCString(ctx, argv[1]);
         if (!name)
             return JS_NULL;
@@ -5380,7 +7741,7 @@ static JSValue gl_js_method2(JSContext *ctx,
                                       GLO_PROGRAM) : -1;
         if (idx < 0)
             return JS_NULL;
-        p = &c->programs[idx];
+        p = c->programs[idx];
         o = JS_NewObject(ctx);
         if (magic == GLM_getActiveAttrib) {
             if (which < 0 || which >= p->nattribs) {
@@ -5395,19 +7756,47 @@ static JSValue gl_js_method2(JSContext *ctx,
                 JS_NewInt32(ctx,
                     gl_gltype_of(p->attribs[which].type)));
         } else {
-            if (which < 0 || which >= p->nuniforms) {
+            int total = p->nuniforms, bi;
+            for (bi = 0; bi < p->nblocks; bi++)
+                total += p->blocks[bi].nmembers;
+            if (which < 0 || which >= total) {
                 JS_FreeValue(ctx, o);
                 return JS_NULL;
             }
-            JS_SetPropertyStr(ctx, o, "name",
-                JS_NewString(ctx, p->uniforms[which].name));
-            JS_SetPropertyStr(ctx, o, "size",
-                JS_NewInt32(ctx,
-                    p->uniforms[which].arrlen > 0
-                        ? p->uniforms[which].arrlen : 1));
-            JS_SetPropertyStr(ctx, o, "type",
-                JS_NewInt32(ctx,
-                    gl_gltype_of(p->uniforms[which].type)));
+            if (which < p->nuniforms) {
+                JS_SetPropertyStr(ctx, o, "name",
+                    JS_NewString(ctx,
+                                 p->uniforms[which].name));
+                JS_SetPropertyStr(ctx, o, "size",
+                    JS_NewInt32(ctx,
+                        p->uniforms[which].arrlen > 0
+                            ? p->uniforms[which].arrlen
+                            : 1));
+                JS_SetPropertyStr(ctx, o, "type",
+                    JS_NewInt32(ctx, gl_gltype_of(
+                        p->uniforms[which].type)));
+            } else {
+                int rest = which - p->nuniforms;
+                for (bi = 0; bi < p->nblocks; bi++) {
+                    if (rest < p->blocks[bi].nmembers) {
+                        JS_SetPropertyStr(ctx, o, "name",
+                            JS_NewString(ctx, p->blocks[bi]
+                                .members[rest].name));
+                        JS_SetPropertyStr(ctx, o, "size",
+                            JS_NewInt32(ctx, p->blocks[bi]
+                                .members[rest].arrlen > 0
+                                ? p->blocks[bi]
+                                      .members[rest].arrlen
+                                : 1));
+                        JS_SetPropertyStr(ctx, o, "type",
+                            JS_NewInt32(ctx, gl_gltype_of(
+                                p->blocks[bi]
+                                    .members[rest].type)));
+                        break;
+                    }
+                    rest -= p->blocks[bi].nmembers;
+                }
+            }
         }
         return o;
     }
@@ -5428,36 +7817,457 @@ static int gl_uniloc_decode(JSContext *ctx, JSValueConst v,
     return *loc >= 0;
 }
 
+/* ---- texture upload helpers ---- */
+static int gl_tex_bound_idx(struct gl_ctx *c, int target)
+{
+    if (target == 0x0DE1)
+        return c->bound_tex[c->active_unit];
+    if (target == 0x806F)
+        return c->bound_tex3d[c->active_unit];
+    return -2;
+}
+static int gl_format_ncomp(int format)
+{
+    switch (format) {
+    case 0x1908: case 0x8D99: return 4;      /* RGBA(_INT) */
+    case 0x1907: case 0x8D98: return 3;      /* RGB(_INT) */
+    case 0x8227: case 0x8228: return 2;      /* RG(_INT) */
+    case 0x190A: return 2;                   /* LUMINANCE_ALPHA */
+    default: return 1;
+    }
+}
+static int gl_tex_type_size(int type)
+{
+    switch (type) {
+    case 0x1406: case 0x1404: case 0x1405: return 4;
+    case 0x1403: case 0x1402: case 0x140B: return 2;
+    case 0x8033: case 0x8034: case 0x8363: return 2;
+    case 0x84FA: return 4; /* UNSIGNED_INT_24_8 */
+    case 0x8368: return 4; /* 2_10_10_10_REV */
+    default: return 1;
+    }
+}
+/* read one source component as float (normalized path)
+   or int32 (integer path) */
+static float gl_src_comp_f(const unsigned char *p, int type)
+{
+    switch (type) {
+    case 0x1401: return *p / 255.0f;
+    case 0x1400: {
+        float v = (signed char)*p / 127.0f;
+        return v < -1 ? -1 : v;
+    }
+    case 0x1403: {
+        unsigned short v;
+        memcpy(&v, p, 2);
+        return v / 65535.0f;
+    }
+    case 0x1402: {
+        short v;
+        memcpy(&v, p, 2);
+        float f = v / 32767.0f;
+        return f < -1 ? -1 : f;
+    }
+    case 0x1405: {
+        uint32_t v;
+        memcpy(&v, p, 4);
+        return v / 4294967295.0f;
+    }
+    case 0x1404: {
+        int32_t v;
+        memcpy(&v, p, 4);
+        float f = v / 2147483647.0f;
+        return f < -1 ? -1 : f;
+    }
+    case 0x1406: {
+        float v;
+        memcpy(&v, p, 4);
+        return v;
+    }
+    case 0x140B: {
+        unsigned short v;
+        memcpy(&v, p, 2);
+        return gl_half_to_float(v);
+    }
+    default: return 0;
+    }
+}
+static int32_t gl_src_comp_i(const unsigned char *p, int type)
+{
+    switch (type) {
+    case 0x1401: return *p;
+    case 0x1400: return (signed char)*p;
+    case 0x1403: {
+        unsigned short v;
+        memcpy(&v, p, 2);
+        return v;
+    }
+    case 0x1402: {
+        short v;
+        memcpy(&v, p, 2);
+        return v;
+    }
+    case 0x1405: case 0x1404: {
+        int32_t v;
+        memcpy(&v, p, 4);
+        return v;
+    }
+    case 0x1406: {
+        float v;
+        memcpy(&v, p, 4);
+        return (int32_t)v;
+    }
+    default: return 0;
+    }
+}
+/* allocate level storage; returns 0 on bad dims */
+static int gl_tex_alloc_level(struct gl_ctx *c,
+                              struct gl_texture *tx,
+                              int level, int w, int h, int d,
+                              int internalformat)
+{
+    int kind = gl_format_kind(internalformat);
+    size_t n = (size_t)w * h * d;
+    (void)c;
+    if (w < 0 || h < 0 || d < 0 || w > 1024 || h > 1024 ||
+        d > 256 || n > 1024 * 1024)
+        return 0;
+    if (level == 0) {
+        gl_texture_free_data(tx);
+        tx->w = w;
+        tx->h = h;
+        tx->d = d;
+        tx->internalformat = internalformat;
+        tx->kind = kind == 1 ? GLTK_INT
+                   : kind == 2 || kind == 4 ? GLTK_DEPTH
+                                            : GLTK_RGBA8;
+        tx->complete = w > 0 && h > 0;
+        if (n == 0)
+            return 1;
+        if (tx->kind == GLTK_INT)
+            tx->idata = (int32_t *)calloc(n * 4, 4);
+        else if (tx->kind == GLTK_DEPTH)
+            tx->fdata = (float *)calloc(n, 4);
+        else
+            tx->rgba = (unsigned char *)calloc(n, 4);
+        return tx->idata || tx->fdata || tx->rgba;
+    }
+    if (level > 11)
+        return 0;
+    {
+        int li = level - 1;
+        free(tx->mips[li]);
+        free(tx->imips[li]);
+        tx->mips[li] = 0;
+        tx->imips[li] = 0;
+        tx->mipw[li] = w;
+        tx->miph[li] = h;
+        tx->mipd[li] = d;
+        if (li >= tx->nmips)
+            tx->nmips = li + 1;
+        if (n == 0)
+            return 1;
+        if (tx->kind == GLTK_INT) {
+            tx->imips[li] = (int32_t *)calloc(n * 4, 4);
+            return tx->imips[li] != 0;
+        }
+        tx->mips[li] = (unsigned char *)calloc(n, 4);
+        return tx->mips[li] != 0;
+    }
+}
+/* upload pixels into a level region. bytes may be NULL
+   (zero fill already done by alloc for texImage). */
+static void gl_tex_upload(struct gl_ctx *c,
+                          struct gl_texture *tx, int level,
+                          int xoff, int yoff, int zoff,
+                          int w, int h, int d,
+                          int format, int type,
+                          const unsigned char *bytes,
+                          int len)
+{
+    int ncomp = gl_format_ncomp(format);
+    int tsize = gl_tex_type_size(type);
+    int rowlen = c->unpack_row_length > 0
+                     ? c->unpack_row_length : w;
+    int imgh = c->unpack_image_height > 0
+                   ? c->unpack_image_height : h;
+    int x, y, z, ch;
+    if (!bytes)
+        return;
+    for (z = 0; z < d; z++)
+        for (y = 0; y < h; y++) {
+            int sy = c->unpack_flip_y && d == 1
+                         ? h - 1 - y : y;
+            for (x = 0; x < w; x++) {
+                size_t sidx = ((size_t)(c->unpack_skip_images +
+                                        z) * imgh +
+                               c->unpack_skip_rows + sy) *
+                                  rowlen +
+                              c->unpack_skip_pixels + x;
+                const unsigned char *sp =
+                    bytes + sidx * ncomp * tsize;
+                int dx = xoff + x, dy = yoff + y,
+                    dz = zoff + z;
+                int lw, lh, ld;
+                size_t didx;
+                if (sidx * ncomp * tsize +
+                        (size_t)ncomp * tsize >
+                    (size_t)len)
+                    continue;
+                gl_level_dims(tx, level, &lw, &lh, &ld);
+                if (dx < 0 || dy < 0 || dz < 0 ||
+                    dx >= lw || dy >= lh || dz >= ld)
+                    continue;
+                didx = ((size_t)dz * lh + dy) * lw + dx;
+                if (tx->kind == GLTK_INT) {
+                    int32_t *dp;
+                    if (level == 0) {
+                        if (!tx->idata) continue;
+                        dp = tx->idata + didx * 4;
+                    } else {
+                        if (level - 1 >= tx->nmips ||
+                            !tx->imips[level - 1])
+                            continue;
+                        dp = tx->imips[level - 1] + didx * 4;
+                    }
+                    dp[0] = dp[1] = dp[2] = 0;
+                    dp[3] = 1;
+                    for (ch = 0; ch < ncomp && ch < 4; ch++)
+                        dp[ch] = gl_src_comp_i(
+                            sp + ch * tsize, type);
+                } else if (tx->kind == GLTK_DEPTH) {
+                    float v;
+                    if (level != 0 || !tx->fdata)
+                        continue;
+                    if (type == 0x1406)
+                        memcpy(&v, sp, 4);
+                    else if (type == 0x84FA) {
+                        uint32_t u;
+                        memcpy(&u, sp, 4);
+                        v = (u >> 8) / 16777215.0f;
+                    } else if (type == 0x1405) {
+                        uint32_t u;
+                        memcpy(&u, sp, 4);
+                        v = u / 4294967295.0f;
+                    } else
+                        v = gl_src_comp_f(sp, type);
+                    tx->fdata[didx] = v;
+                } else {
+                    unsigned char *dp;
+                    float fv[4] = { 0, 0, 0, 1 };
+                    if (level == 0) {
+                        if (!tx->rgba) continue;
+                        dp = tx->rgba + didx * 4;
+                    } else {
+                        if (level - 1 >= tx->nmips ||
+                            !tx->mips[level - 1])
+                            continue;
+                        dp = tx->mips[level - 1] + didx * 4;
+                    }
+                    if (type == 0x8363) { /* 5_6_5 */
+                        unsigned short u;
+                        memcpy(&u, sp, 2);
+                        fv[0] = ((u >> 11) & 31) / 31.0f;
+                        fv[1] = ((u >> 5) & 63) / 63.0f;
+                        fv[2] = (u & 31) / 31.0f;
+                    } else if (type == 0x8033) { /* 4_4_4_4 */
+                        unsigned short u;
+                        memcpy(&u, sp, 2);
+                        fv[0] = ((u >> 12) & 15) / 15.0f;
+                        fv[1] = ((u >> 8) & 15) / 15.0f;
+                        fv[2] = ((u >> 4) & 15) / 15.0f;
+                        fv[3] = (u & 15) / 15.0f;
+                    } else if (type == 0x8034) { /* 5_5_5_1 */
+                        unsigned short u;
+                        memcpy(&u, sp, 2);
+                        fv[0] = ((u >> 11) & 31) / 31.0f;
+                        fv[1] = ((u >> 6) & 31) / 31.0f;
+                        fv[2] = ((u >> 1) & 31) / 31.0f;
+                        fv[3] = u & 1 ? 1 : 0;
+                    } else if (format == 0x1909) {
+                        fv[0] = fv[1] = fv[2] =
+                            gl_src_comp_f(sp, type);
+                    } else if (format == 0x190A) {
+                        fv[0] = fv[1] = fv[2] =
+                            gl_src_comp_f(sp, type);
+                        fv[3] = gl_src_comp_f(sp + tsize,
+                                              type);
+                    } else if (format == 0x1906) {
+                        fv[0] = fv[1] = fv[2] = 0;
+                        fv[3] = gl_src_comp_f(sp, type);
+                    } else {
+                        for (ch = 0; ch < ncomp && ch < 4;
+                             ch++)
+                            fv[ch] = gl_src_comp_f(
+                                sp + ch * tsize, type);
+                    }
+                    for (ch = 0; ch < 4; ch++) {
+                        float v = fv[ch];
+                        if (v < 0) v = 0;
+                        if (v > 1) v = 1;
+                        dp[ch] =
+                            (unsigned char)(v * 255 + 0.5f);
+                    }
+                }
+            }
+        }
+}
+static void gl_generate_mipmap(struct gl_ctx *c,
+                               struct gl_texture *tx)
+{
+    int level, w = tx->w, h = tx->h, d = tx->d;
+    if (tx->w <= 0)
+        return;
+    if (!c->is2 && (!gl_is_pot(tx->w) || !gl_is_pot(tx->h))) {
+        c->error = 0x0502; /* NPOT in WebGL1 */
+        return;
+    }
+    for (level = 1; level <= 11; level++) {
+        int nw = w / 2, nh = h / 2, nd = d / 2;
+        int x, y, z, ch;
+        if (nw < 1) nw = 1;
+        if (nh < 1) nh = 1;
+        if (nd < 1) nd = 1;
+        if (!gl_tex_alloc_level(c, tx, level, nw, nh, nd,
+                                tx->internalformat))
+            return;
+        for (z = 0; z < nd; z++)
+            for (y = 0; y < nh; y++)
+                for (x = 0; x < nw; x++) {
+                    int dx, dy, dz;
+                    float acc[4] = { 0, 0, 0, 0 };
+                    int cnt = 0;
+                    for (dz = 0; dz < 2; dz++)
+                        for (dy = 0; dy < 2; dy++)
+                            for (dx = 0; dx < 2; dx++) {
+                                int sx = x * 2 + dx;
+                                int sy = y * 2 + dy;
+                                int sz = z * 2 + dz;
+                                float t4[4];
+                                if (sx >= w) sx = w - 1;
+                                if (sy >= h) sy = h - 1;
+                                if (sz >= d) sz = d - 1;
+                                gl_texel(tx, level - 1, sx,
+                                         sy, sz, t4);
+                                for (ch = 0; ch < 4; ch++)
+                                    acc[ch] += t4[ch];
+                                cnt++;
+                            }
+                    if (tx->kind == GLTK_INT) {
+                        int32_t *dp = tx->imips[level - 1] +
+                            (((size_t)z * nh + y) * nw + x) *
+                                4;
+                        for (ch = 0; ch < 4; ch++)
+                            dp[ch] = (int32_t)(acc[ch] / cnt);
+                    } else if (tx->kind == GLTK_RGBA8) {
+                        unsigned char *dp =
+                            tx->mips[level - 1] +
+                            (((size_t)z * nh + y) * nw + x) *
+                                4;
+                        for (ch = 0; ch < 4; ch++) {
+                            float v = acc[ch] / cnt;
+                            if (v < 0) v = 0;
+                            if (v > 1) v = 1;
+                            dp[ch] = (unsigned char)(
+                                v * 255 + 0.5f);
+                        }
+                    }
+                }
+        w = nw;
+        h = nh;
+        d = nd;
+        if (w == 1 && h == 1 && d == 1)
+            break;
+    }
+}
+/* renderbuffer storage alloc */
+static void gl_rb_storage(struct gl_ctx *c, struct gl_rb *rb,
+                          int samples, int fmt, int w,
+                          int h)
+{
+    int kind = gl_format_kind(fmt);
+    int scale = samples > 1 ? 2 : 1;
+    size_t n;
+    (void)c;
+    free(rb->color);
+    free(rb->idata);
+    free(rb->depth);
+    free(rb->stencil);
+    rb->color = 0;
+    rb->idata = 0;
+    rb->depth = 0;
+    rb->stencil = 0;
+    rb->w = w;
+    rb->h = h;
+    rb->internalformat = fmt;
+    rb->samples = samples;
+    n = (size_t)w * scale * h * scale;
+    if (kind == 1)
+        rb->idata = (int32_t *)calloc(n * 4, 4);
+    else if (kind == 2 || kind == 4) {
+        size_t i;
+        rb->depth = (float *)malloc(n * sizeof(float));
+        if (rb->depth)
+            for (i = 0; i < n; i++)
+                rb->depth[i] = 1.0f;
+        if (kind == 4)
+            rb->stencil =
+                (unsigned char *)calloc(n, 1);
+    } else if (kind == 3)
+        rb->stencil = (unsigned char *)calloc(n, 1);
+    else
+        rb->color = (unsigned char *)calloc(n, 4);
+}
+
 static JSValue gl_js_method3(JSContext *ctx,
                              struct gl_ctx *c, int argc,
                              JSValueConst *argv, int magic)
 {
     int i, idx;
-    /* attrib state */
+    /* attrib state (current VAO) */
     if (magic == GLM_enableVertexAttribArray ||
         magic == GLM_disableVertexAttribArray) {
         idx = gl_arg_int(ctx, argc, argv, 0, -1);
         if (idx >= 0 && idx < 8)
-            c->attribs[idx].enabled =
+            c->cur_attribs[idx].enabled =
                 magic == GLM_enableVertexAttribArray;
         return JS_UNDEFINED;
     }
-    if (magic == GLM_vertexAttribPointer) {
+    if (magic == GLM_vertexAttribPointer ||
+        magic == GLM_vertexAttribIPointer) {
         idx = gl_arg_int(ctx, argc, argv, 0, -1);
         if (idx < 0 || idx >= 8) {
             c->error = 0x0501;
             return JS_UNDEFINED;
         }
-        c->attribs[idx].buffer = c->bound_array_buffer;
-        c->attribs[idx].size = gl_arg_int(ctx, argc, argv, 1, 4);
-        c->attribs[idx].type =
+        c->cur_attribs[idx].buffer = c->bound_array_buffer;
+        c->cur_attribs[idx].size =
+            gl_arg_int(ctx, argc, argv, 1, 4);
+        c->cur_attribs[idx].type =
             gl_arg_int(ctx, argc, argv, 2, 0x1406);
-        c->attribs[idx].normalized =
-            gl_arg_bool(ctx, argc, argv, 3);
-        c->attribs[idx].stride =
-            gl_arg_int(ctx, argc, argv, 4, 0);
-        c->attribs[idx].offset =
-            gl_arg_int(ctx, argc, argv, 5, 0);
+        if (magic == GLM_vertexAttribIPointer) {
+            c->cur_attribs[idx].integer = 1;
+            c->cur_attribs[idx].normalized = 0;
+            c->cur_attribs[idx].stride =
+                gl_arg_int(ctx, argc, argv, 3, 0);
+            c->cur_attribs[idx].offset =
+                gl_arg_int(ctx, argc, argv, 4, 0);
+        } else {
+            c->cur_attribs[idx].integer = 0;
+            c->cur_attribs[idx].normalized =
+                gl_arg_bool(ctx, argc, argv, 3);
+            c->cur_attribs[idx].stride =
+                gl_arg_int(ctx, argc, argv, 4, 0);
+            c->cur_attribs[idx].offset =
+                gl_arg_int(ctx, argc, argv, 5, 0);
+        }
+        return JS_UNDEFINED;
+    }
+    if (magic == GLM_vertexAttribDivisor) {
+        idx = gl_arg_int(ctx, argc, argv, 0, -1);
+        if (idx >= 0 && idx < 8)
+            c->cur_attribs[idx].divisor =
+                gl_arg_int(ctx, argc, argv, 1, 0);
         return JS_UNDEFINED;
     }
     if (magic >= GLM_vertexAttrib1f &&
@@ -5476,7 +8286,31 @@ static JSValue gl_js_method3(JSContext *ctx,
                         ctx, argc, argv, 1 + i, 0);
             }
             for (i = 0; i < 4; i++)
-                c->attribs[idx].current[i] = vals[i];
+                c->cur_attribs[idx].current[i] = vals[i];
+        }
+        return JS_UNDEFINED;
+    }
+    if (magic >= GLM_vertexAttribI4i &&
+        magic <= GLM_vertexAttribI4uiv) {
+        int isv = magic >= GLM_vertexAttribI4iv;
+        idx = gl_arg_int(ctx, argc, argv, 0, -1);
+        if (idx >= 0 && idx < 8) {
+            if (isv) {
+                float vals[4] = { 0, 0, 0, 1 };
+                if (argc > 1)
+                    gl_arg_floats(ctx, argv[1], vals, 4);
+                for (i = 0; i < 4; i++)
+                    c->cur_attribs[idx].currenti[i] =
+                        (int32_t)vals[i];
+            } else {
+                for (i = 0; i < 4; i++)
+                    c->cur_attribs[idx].currenti[i] =
+                        gl_arg_int(ctx, argc, argv, 1 + i,
+                                   i == 3 ? 1 : 0);
+            }
+            for (i = 0; i < 4; i++)
+                c->cur_attribs[idx].current[i] =
+                    (float)c->cur_attribs[idx].currenti[i];
         }
         return JS_UNDEFINED;
     }
@@ -5486,29 +8320,37 @@ static JSValue gl_js_method3(JSContext *ctx,
         if (idx < 0 || idx >= 8)
             return JS_NULL;
         switch (pname) {
-        case 0x8622: /* ENABLED */
-            return JS_NewBool(ctx, c->attribs[idx].enabled);
-        case 0x8623: /* SIZE */
-            return JS_NewInt32(ctx, c->attribs[idx].size);
-        case 0x8625: /* TYPE */
-            return JS_NewInt32(ctx, c->attribs[idx].type);
-        case 0x886A: /* NORMALIZED */
+        case 0x8622:
             return JS_NewBool(ctx,
-                              c->attribs[idx].normalized);
-        case 0x8624: /* STRIDE */
-            return JS_NewInt32(ctx, c->attribs[idx].stride);
-        case 0x889F: /* BUFFER_BINDING */
-            if (c->attribs[idx].buffer < 0)
+                              c->cur_attribs[idx].enabled);
+        case 0x8623:
+            return JS_NewInt32(ctx, c->cur_attribs[idx].size);
+        case 0x8625:
+            return JS_NewInt32(ctx, c->cur_attribs[idx].type);
+        case 0x886A:
+            return JS_NewBool(
+                ctx, c->cur_attribs[idx].normalized);
+        case 0x8624:
+            return JS_NewInt32(ctx,
+                               c->cur_attribs[idx].stride);
+        case 0x889F:
+            if (c->cur_attribs[idx].buffer < 0)
                 return JS_NULL;
             return gl_js_wrap(ctx, GLO_BUFFER,
-                              c->attribs[idx].buffer);
-        case 0x8626: { /* CURRENT */
+                              c->cur_attribs[idx].buffer);
+        case 0x88FE: /* DIVISOR */
+            return JS_NewInt32(ctx,
+                               c->cur_attribs[idx].divisor);
+        case 0x88FD: /* INTEGER */
+            return JS_NewBool(ctx,
+                              c->cur_attribs[idx].integer);
+        case 0x8626: {
             JSValue arr = JS_NewArray(ctx);
             for (i = 0; i < 4; i++)
                 JS_SetPropertyUint32(
                     ctx, arr, i,
-                    JS_NewFloat64(ctx,
-                                  c->attribs[idx].current[i]));
+                    JS_NewFloat64(
+                        ctx, c->cur_attribs[idx].current[i]));
             return arr;
         }
         default:
@@ -5519,16 +8361,24 @@ static JSValue gl_js_method3(JSContext *ctx,
         idx = gl_arg_int(ctx, argc, argv, 0, -1);
         if (idx < 0 || idx >= 8)
             return JS_NewInt32(ctx, 0);
-        return JS_NewInt32(ctx, c->attribs[idx].offset);
+        return JS_NewInt32(ctx, c->cur_attribs[idx].offset);
     }
-    /* uniforms */
-    if (magic >= GLM_uniform1f && magic <= GLM_uniform4iv) {
-        int prog, loc;
-        int group = magic - GLM_uniform1f;
-        int ncomp = group % 4 + 1;
-        int isvec = group >= 8;
+    /* uniforms (f/i/ui scalar+vector share storage) */
+    if ((magic >= GLM_uniform1f && magic <= GLM_uniform4iv) ||
+        (magic >= GLM_uniform1ui &&
+         magic <= GLM_uniform4uiv)) {
+        int prog, loc, group, ncomp, isvec;
         float vals[256];
         int n = 0, slots, j;
+        if (magic >= GLM_uniform1ui) {
+            group = magic - GLM_uniform1ui;
+            ncomp = group % 4 + 1;
+            isvec = group >= 4;
+        } else {
+            group = magic - GLM_uniform1f;
+            ncomp = group % 4 + 1;
+            isvec = group >= 8;
+        }
         if (argc < 1 ||
             !gl_uniloc_decode(ctx, argv[0], &prog, &loc))
             return JS_UNDEFINED;
@@ -5536,12 +8386,25 @@ static JSValue gl_js_method3(JSContext *ctx,
             prog >= GL_MAXOBJ)
             return JS_UNDEFINED;
         if (isvec) {
+            int src_off = 0;
+            if (argc > 2)
+                src_off = gl_arg_int(ctx, argc, argv, 2, 0);
             if (argc > 1)
                 n = gl_arg_floats(ctx, argv[1], vals, 256);
+            if (src_off > 0 && src_off < n) {
+                memmove(vals, vals + src_off,
+                        (n - src_off) * sizeof(float));
+                n -= src_off;
+            }
+            if (argc > 3) {
+                int want = gl_arg_int(ctx, argc, argv, 3, 0);
+                if (want > 0 && want < n)
+                    n = want;
+            }
         } else {
             for (i = 0; i < ncomp; i++)
-                vals[i] = (float)gl_arg_num(ctx, argc, argv,
-                                            1 + i, 0);
+                vals[i] = (float)gl_arg_num(
+                    ctx, argc, argv, 1 + i, 0);
             n = ncomp;
         }
         slots = n / ncomp;
@@ -5549,17 +8412,27 @@ static JSValue gl_js_method3(JSContext *ctx,
             slots = 1;
         for (j = 0; j < slots && loc + j < 64; j++) {
             for (i = 0; i < 4; i++)
-                c->programs[prog].uvalues[loc + j][i] =
+                c->programs[prog]->uvalues[loc + j][i] =
                     i < ncomp && j * ncomp + i < n
                         ? vals[j * ncomp + i]
                         : (i == 3 ? 1 : 0);
         }
         return JS_UNDEFINED;
     }
-    if (magic >= GLM_uniformMatrix2fv &&
-        magic <= GLM_uniformMatrix4fv) {
+    if ((magic >= GLM_uniformMatrix2fv &&
+         magic <= GLM_uniformMatrix4fv) ||
+        (magic >= GLM_uniformMatrix2x3fv &&
+         magic <= GLM_uniformMatrix4x3fv)) {
+        static const int dims[10][2] = {
+            { 2, 2 }, { 3, 3 }, { 4, 4 },   /* square */
+            { 2, 3 }, { 3, 2 }, { 2, 4 },
+            { 4, 2 }, { 3, 4 }, { 4, 3 }, { 0, 0 }
+        };
         int prog, loc;
-        int dim = magic - GLM_uniformMatrix2fv + 2;
+        int which = magic <= GLM_uniformMatrix4fv
+                        ? magic - GLM_uniformMatrix2fv
+                        : 3 + (magic - GLM_uniformMatrix2x3fv);
+        int cols = dims[which][0], rows = dims[which][1];
         float vals[256];
         int n = 0, mats, j, col, row;
         if (argc < 1 ||
@@ -5570,19 +8443,32 @@ static JSValue gl_js_method3(JSContext *ctx,
             return JS_UNDEFINED;
         if (argc > 2)
             n = gl_arg_floats(ctx, argv[2], vals, 256);
-        mats = n / (dim * dim);
+        if (argc > 3) {
+            int src_off = gl_arg_int(ctx, argc, argv, 3, 0);
+            if (src_off > 0 && src_off < n) {
+                memmove(vals, vals + src_off,
+                        (n - src_off) * sizeof(float));
+                n -= src_off;
+            }
+            if (argc > 4) {
+                int want = gl_arg_int(ctx, argc, argv, 4, 0);
+                if (want > 0 && want < n)
+                    n = want;
+            }
+        }
+        mats = cols * rows > 0 ? n / (cols * rows) : 0;
         if (mats < 1)
             mats = 1;
         for (j = 0; j < mats; j++)
-            for (col = 0; col < dim; col++) {
-                if (loc + j * dim + col >= 64)
+            for (col = 0; col < cols; col++) {
+                if (loc + j * cols + col >= 64)
                     continue;
                 for (row = 0; row < 4; row++)
                     c->programs[prog]
-                        .uvalues[loc + j * dim + col][row] =
-                        row < dim
-                            ? vals[j * dim * dim +
-                                   col * dim + row]
+                        ->uvalues[loc + j * cols + col][row] =
+                        row < rows
+                            ? vals[j * cols * rows +
+                                   col * rows + row]
                             : 0;
             }
         return JS_UNDEFINED;
@@ -5601,7 +8487,7 @@ static JSValue gl_js_method3(JSContext *ctx,
             JS_SetPropertyUint32(
                 ctx, arr, i,
                 JS_NewFloat64(
-                    ctx, c->programs[prog].uvalues[loc][i]));
+                    ctx, c->programs[prog]->uvalues[loc][i]));
         return arr;
     }
     switch (magic) {
@@ -5616,16 +8502,35 @@ static JSValue gl_js_method3(JSContext *ctx,
         memset(&c->textures[idx], 0,
                sizeof(struct gl_texture));
         c->textures[idx].used = 1;
+        c->textures[idx].d = 1;
+        c->textures[idx].target = 0x0DE1;
         c->textures[idx].min_filter = 0x2702;
         c->textures[idx].mag_filter = 0x2601;
         c->textures[idx].wrap_s = 0x2901;
         c->textures[idx].wrap_t = 0x2901;
+        c->textures[idx].wrap_r = 0x2901;
+        c->textures[idx].max_level = 1000;
+        c->textures[idx].max_lod = 1000;
+        c->textures[idx].min_lod = -1000;
         return gl_js_wrap(ctx, GLO_TEXTURE, idx);
-    case GLM_bindTexture:
+    case GLM_bindTexture: {
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
         idx = argc > 1 ? gl_js_unwrap(ctx, argv[1],
                                       GLO_TEXTURE) : -1;
-        c->bound_tex[c->active_unit] = idx;
+        if (target == 0x0DE1)
+            c->bound_tex[c->active_unit] = idx;
+        else if (target == 0x806F)
+            c->bound_tex3d[c->active_unit] = idx;
+        else {
+            c->error = 0x0500; /* cube/array unsupported */
+            return JS_UNDEFINED;
+        }
+        if (idx >= 0 && idx < GL_MAXOBJ &&
+            c->textures[idx].used &&
+            c->textures[idx].w == 0)
+            c->textures[idx].target = target;
         return JS_UNDEFINED;
+    }
     case GLM_activeTexture: {
         int u = gl_arg_int(ctx, argc, argv, 0, 0x84C0) -
                 0x84C0;
@@ -5637,10 +8542,12 @@ static JSValue gl_js_method3(JSContext *ctx,
     }
     case GLM_texParameteri:
     case GLM_texParameterf: {
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
         int pname = gl_arg_int(ctx, argc, argv, 1, 0);
         int v = gl_arg_int(ctx, argc, argv, 2, 0);
+        double fv = gl_arg_num(ctx, argc, argv, 2, 0);
         struct gl_texture *tx;
-        idx = c->bound_tex[c->active_unit];
+        idx = gl_tex_bound_idx(c, target);
         if (idx < 0)
             return JS_UNDEFINED;
         tx = &c->textures[idx];
@@ -5649,194 +8556,280 @@ static JSValue gl_js_method3(JSContext *ctx,
         case 0x2800: tx->mag_filter = v; break;
         case 0x2802: tx->wrap_s = v; break;
         case 0x2803: tx->wrap_t = v; break;
+        case 0x8072: tx->wrap_r = v; break;
+        case 0x813C: tx->base_level = v; break;
+        case 0x813D: tx->max_level = v; break;
+        case 0x813A: tx->min_lod = (float)fv; break;
+        case 0x813B: tx->max_lod = (float)fv; break;
+        case 0x884C: /* COMPARE_MODE: accepted, compare
+                        sampling not implemented (stated) */
+        case 0x884D:
+        case 0x84FE: /* anisotropy: max 1 (stated) */
+            break;
         default: break;
         }
         return JS_UNDEFINED;
     }
-    case GLM_texImage2D:
-    case GLM_texSubImage2D: {
+    case GLM_getTexParameter: {
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
+        int pname = gl_arg_int(ctx, argc, argv, 1, 0);
         struct gl_texture *tx;
-        int level, w, h, format, type;
-        idx = c->bound_tex[c->active_unit];
+        idx = gl_tex_bound_idx(c, target);
+        if (idx < 0)
+            return JS_NULL;
+        tx = &c->textures[idx];
+        switch (pname) {
+        case 0x2801: return JS_NewInt32(ctx, tx->min_filter);
+        case 0x2800: return JS_NewInt32(ctx, tx->mag_filter);
+        case 0x2802: return JS_NewInt32(ctx, tx->wrap_s);
+        case 0x2803: return JS_NewInt32(ctx, tx->wrap_t);
+        case 0x8072: return JS_NewInt32(ctx, tx->wrap_r);
+        case 0x813C: return JS_NewInt32(ctx, tx->base_level);
+        case 0x813D: return JS_NewInt32(ctx, tx->max_level);
+        case 0x813A:
+            return JS_NewFloat64(ctx, tx->min_lod);
+        case 0x813B:
+            return JS_NewFloat64(ctx, tx->max_lod);
+        case 0x84FE: return JS_NewFloat64(ctx, 1);
+        default: return JS_NULL;
+        }
+    }
+    case GLM_texImage2D:
+    case GLM_texSubImage2D:
+    case GLM_texImage3D:
+    case GLM_texSubImage3D: {
+        struct gl_texture *tx;
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
+        int level = gl_arg_int(ctx, argc, argv, 1, 0);
+        int is3d = magic == GLM_texImage3D ||
+                   magic == GLM_texSubImage3D;
+        int issub = magic == GLM_texSubImage2D ||
+                    magic == GLM_texSubImage3D;
+        int internal = 0x1908, w = 0, h = 0, d = 1;
+        int xoff = 0, yoff = 0, zoff = 0;
+        int format = 0x1908, type = 0x1401;
+        const unsigned char *bytes = 0;
+        JSValue freeme = JS_UNDEFINED;
+        int len = -1;
+        idx = gl_tex_bound_idx(c, target);
         if (idx < 0) {
             c->error = 0x0502;
             return JS_UNDEFINED;
         }
         tx = &c->textures[idx];
-        if (magic == GLM_texImage2D && argc == 6) {
-            /* (target, level, internalformat, format,
-               type, source) - canvas/img/ImageData */
-            level = gl_arg_int(ctx, argc, argv, 1, 0);
+        tx->target = target;
+        if (!issub && !is3d && argc == 6) {
+            /* source form: ImageData */
+            JSValue wv = JS_GetPropertyStr(ctx, argv[5],
+                                           "width");
+            JSValue hv = JS_GetPropertyStr(ctx, argv[5],
+                                           "height");
+            int32_t sw = 0, sh2 = 0;
+            internal = gl_arg_int(ctx, argc, argv, 2, 0x1908);
             format = gl_arg_int(ctx, argc, argv, 3, 0x1908);
             type = gl_arg_int(ctx, argc, argv, 4, 0x1401);
-            if (level != 0) {
-                /* mips accepted, not stored (stated:
-                   sampling uses level 0) */
+            if (!JS_IsException(wv))
+                JS_ToInt32(ctx, &sw, wv);
+            if (!JS_IsException(hv))
+                JS_ToInt32(ctx, &sh2, hv);
+            JS_FreeValue(ctx, wv);
+            JS_FreeValue(ctx, hv);
+            w = sw;
+            h = sh2;
+            if (!gl_tex_alloc_level(c, tx, level, w, h, 1,
+                                    internal)) {
+                c->error = 0x0501;
                 return JS_UNDEFINED;
             }
-            /* source: element with width/height, or
-               ImageData; read pixels via canvas surface
-               when it is a canvas node */
             {
-                JSValue wv = JS_GetPropertyStr(ctx, argv[5],
-                                               "width");
-                JSValue hv = JS_GetPropertyStr(ctx, argv[5],
-                                               "height");
-                int32_t sw = 0, sh2 = 0;
-                if (!JS_IsException(wv))
-                    JS_ToInt32(ctx, &sw, wv);
-                if (!JS_IsException(hv))
-                    JS_ToInt32(ctx, &sh2, hv);
-                JS_FreeValue(ctx, wv);
-                JS_FreeValue(ctx, hv);
-                w = sw;
-                h = sh2;
-                if (w <= 0 || h <= 0 || w > 1024 ||
-                    h > 1024) {
-                    c->error = 0x0501;
-                    return JS_UNDEFINED;
-                }
-                free(tx->rgba);
-                tx->rgba = (unsigned char *)calloc(
-                    (size_t)w * h, 4);
-                tx->w = w;
-                tx->h = h;
-                tx->complete = 1;
-                /* ImageData path: .data typed array */
-                {
-                    JSValue dv = JS_GetPropertyStr(
-                        ctx, argv[5], "data");
-                    const unsigned char *bytes;
-                    JSValue freeme;
-                    int len = -1;
-                    if (!JS_IsException(dv) &&
-                        !JS_IsUndefined(dv))
-                        len = gl_arg_bytes(ctx, dv, &bytes,
-                                           &freeme);
-                    if (len >= w * h * 4) {
-                        int y;
-                        for (y = 0; y < h; y++) {
-                            int sy = c->unpack_flip_y
-                                         ? h - 1 - y : y;
-                            memcpy(tx->rgba +
-                                       (size_t)y * w * 4,
-                                   bytes +
-                                       (size_t)sy * w * 4,
-                                   (size_t)w * 4);
-                        }
-                        if (!JS_IsUndefined(freeme))
-                            JS_FreeValue(ctx, freeme);
-                    } else {
-                        /* canvas element: node id is in
-                           the wrapper opaque - not
-                           reachable here; stated: use
-                           ImageData or typed array */
-                        c->error = 0x0501;
-                    }
-                    JS_FreeValue(ctx, dv);
-                }
-                (void)format;
-                (void)type;
-                return JS_UNDEFINED;
+                JSValue dv = JS_GetPropertyStr(ctx, argv[5],
+                                               "data");
+                if (!JS_IsException(dv) &&
+                    !JS_IsUndefined(dv))
+                    len = gl_arg_bytes(ctx, dv, &bytes,
+                                       &freeme);
+                if (len >= 0)
+                    gl_tex_upload(c, tx, level, 0, 0, 0,
+                                  w, h, 1, format, type,
+                                  bytes, len);
+                else
+                    c->error = 0x0501; /* canvas/img source
+                                          stated: ImageData
+                                          or typed array */
+                if (!JS_IsUndefined(freeme))
+                    JS_FreeValue(ctx, freeme);
+                JS_FreeValue(ctx, dv);
             }
-        }
-        /* 9-arg form */
-        level = gl_arg_int(ctx, argc, argv, 1, 0);
-        if (level != 0)
             return JS_UNDEFINED;
-        if (magic == GLM_texImage2D) {
+        }
+        if (issub && !is3d && argc == 7) {
+            /* texSubImage2D source form */
+            JSValue wv = JS_GetPropertyStr(ctx, argv[6],
+                                           "width");
+            JSValue hv = JS_GetPropertyStr(ctx, argv[6],
+                                           "height");
+            int32_t sw = 0, sh2 = 0;
+            xoff = gl_arg_int(ctx, argc, argv, 2, 0);
+            yoff = gl_arg_int(ctx, argc, argv, 3, 0);
+            format = gl_arg_int(ctx, argc, argv, 4, 0x1908);
+            type = gl_arg_int(ctx, argc, argv, 5, 0x1401);
+            if (!JS_IsException(wv))
+                JS_ToInt32(ctx, &sw, wv);
+            if (!JS_IsException(hv))
+                JS_ToInt32(ctx, &sh2, hv);
+            JS_FreeValue(ctx, wv);
+            JS_FreeValue(ctx, hv);
+            w = sw;
+            h = sh2;
+            {
+                JSValue dv = JS_GetPropertyStr(ctx, argv[6],
+                                               "data");
+                if (!JS_IsException(dv) &&
+                    !JS_IsUndefined(dv))
+                    len = gl_arg_bytes(ctx, dv, &bytes,
+                                       &freeme);
+                if (len >= 0)
+                    gl_tex_upload(c, tx, level, xoff, yoff,
+                                  0, w, h, 1, format, type,
+                                  bytes, len);
+                else
+                    c->error = 0x0501;
+                if (!JS_IsUndefined(freeme))
+                    JS_FreeValue(ctx, freeme);
+                JS_FreeValue(ctx, dv);
+            }
+            return JS_UNDEFINED;
+        }
+        /* sized forms */
+        if (!issub && !is3d) {
+            internal = gl_arg_int(ctx, argc, argv, 2, 0x1908);
             w = gl_arg_int(ctx, argc, argv, 3, 0);
             h = gl_arg_int(ctx, argc, argv, 4, 0);
             format = gl_arg_int(ctx, argc, argv, 6, 0x1908);
             type = gl_arg_int(ctx, argc, argv, 7, 0x1401);
-        } else {
+        } else if (issub && !is3d) {
+            xoff = gl_arg_int(ctx, argc, argv, 2, 0);
+            yoff = gl_arg_int(ctx, argc, argv, 3, 0);
             w = gl_arg_int(ctx, argc, argv, 4, 0);
             h = gl_arg_int(ctx, argc, argv, 5, 0);
             format = gl_arg_int(ctx, argc, argv, 6, 0x1908);
             type = gl_arg_int(ctx, argc, argv, 7, 0x1401);
+        } else if (!issub && is3d) {
+            internal = gl_arg_int(ctx, argc, argv, 2, 0x1908);
+            w = gl_arg_int(ctx, argc, argv, 3, 0);
+            h = gl_arg_int(ctx, argc, argv, 4, 0);
+            d = gl_arg_int(ctx, argc, argv, 5, 0);
+            format = gl_arg_int(ctx, argc, argv, 7, 0x1908);
+            type = gl_arg_int(ctx, argc, argv, 8, 0x1401);
+        } else {
+            xoff = gl_arg_int(ctx, argc, argv, 2, 0);
+            yoff = gl_arg_int(ctx, argc, argv, 3, 0);
+            zoff = gl_arg_int(ctx, argc, argv, 4, 0);
+            w = gl_arg_int(ctx, argc, argv, 5, 0);
+            h = gl_arg_int(ctx, argc, argv, 6, 0);
+            d = gl_arg_int(ctx, argc, argv, 7, 0);
+            format = gl_arg_int(ctx, argc, argv, 8, 0x1908);
+            type = gl_arg_int(ctx, argc, argv, 9, 0x1401);
         }
-        if (type != 0x1401) {
-            c->error = 0x0500;
-            return JS_UNDEFINED;
-        }
-        if (magic == GLM_texImage2D) {
-            if (w < 0 || h < 0 || w > 1024 || h > 1024) {
+        if (!issub) {
+            if (tx->immutable && level == 0) {
+                c->error = 0x0502;
+                return JS_UNDEFINED;
+            }
+            if (!gl_tex_alloc_level(c, tx, level, w, h, d,
+                                    internal)) {
                 c->error = 0x0501;
                 return JS_UNDEFINED;
             }
-            free(tx->rgba);
-            tx->rgba = (unsigned char *)calloc(
-                (size_t)(w ? w : 1) * (h ? h : 1), 4);
-            tx->w = w;
-            tx->h = h;
-            tx->complete = w > 0 && h > 0;
         }
-        if (argc > 8 && !JS_IsNull(argv[8]) &&
-            !JS_IsUndefined(argv[8])) {
-            const unsigned char *bytes;
-            JSValue freeme;
-            int len = gl_arg_bytes(ctx, argv[8], &bytes,
-                                   &freeme);
-            int bpp = format == 0x1908 ? 4
-                      : format == 0x1907 ? 3
-                      : format == 0x190A ? 2 : 1;
-            int xoff = magic == GLM_texSubImage2D
-                           ? gl_arg_int(ctx, argc, argv, 2, 0)
-                           : 0;
-            int yoff = magic == GLM_texSubImage2D
-                           ? gl_arg_int(ctx, argc, argv, 3, 0)
-                           : 0;
-            int x, y;
-            if (len >= 0) {
-                for (y = 0; y < h; y++) {
-                    int sy = c->unpack_flip_y ? h - 1 - y : y;
-                    for (x = 0; x < w; x++) {
-                        const unsigned char *sp =
-                            bytes + ((size_t)sy * w + x) * bpp;
-                        unsigned char *dp;
-                        if (xoff + x >= tx->w ||
-                            yoff + y >= tx->h)
-                            continue;
-                        if ((size_t)(sy * w + x) * bpp + bpp >
-                            (size_t)len)
-                            continue;
-                        dp = tx->rgba +
-                             ((size_t)(yoff + y) * tx->w +
-                              xoff + x) * 4;
-                        if (bpp == 4) {
-                            dp[0] = sp[0]; dp[1] = sp[1];
-                            dp[2] = sp[2]; dp[3] = sp[3];
-                        } else if (bpp == 3) {
-                            dp[0] = sp[0]; dp[1] = sp[1];
-                            dp[2] = sp[2]; dp[3] = 255;
-                        } else if (bpp == 2) {
-                            dp[0] = dp[1] = dp[2] = sp[0];
-                            dp[3] = sp[1];
-                        } else if (format == 0x1906) {
-                            dp[0] = dp[1] = dp[2] = 0;
-                            dp[3] = sp[0];
-                        } else {
-                            dp[0] = dp[1] = dp[2] = sp[0];
-                            dp[3] = 255;
+        {
+            int pixarg = is3d ? (issub ? 10 : 9) : 8;
+            if (argc > pixarg &&
+                !JS_IsNull(argv[pixarg]) &&
+                !JS_IsUndefined(argv[pixarg])) {
+                if (JS_IsNumber(argv[pixarg])) {
+                    /* PIXEL_UNPACK_BUFFER offset */
+                    int off = gl_arg_int(ctx, argc, argv,
+                                         pixarg, 0);
+                    int bidx = c->bound_pixel_unpack;
+                    if (bidx >= 0 &&
+                        c->buffers[bidx].data &&
+                        off >= 0 &&
+                        off < c->buffers[bidx].size) {
+                        bytes = c->buffers[bidx].data + off;
+                        len = c->buffers[bidx].size - off;
+                    } else {
+                        c->error = 0x0502;
+                        return JS_UNDEFINED;
+                    }
+                } else {
+                    len = gl_arg_bytes(ctx, argv[pixarg],
+                                       &bytes, &freeme);
+                    if (len >= 0 && argc > pixarg + 1) {
+                        int soff = gl_arg_int(
+                            ctx, argc, argv, pixarg + 1, 0);
+                        if (soff > 0 && soff < len) {
+                            bytes += soff;
+                            len -= soff;
                         }
                     }
                 }
+                if (len >= 0)
+                    gl_tex_upload(c, tx, level, xoff, yoff,
+                                  zoff, w, h, d, format,
+                                  type, bytes, len);
                 if (!JS_IsUndefined(freeme))
                     JS_FreeValue(ctx, freeme);
             }
         }
         return JS_UNDEFINED;
     }
+    case GLM_texStorage2D:
+    case GLM_texStorage3D: {
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
+        int levels = gl_arg_int(ctx, argc, argv, 1, 1);
+        int internal = gl_arg_int(ctx, argc, argv, 2, 0x8058);
+        int w = gl_arg_int(ctx, argc, argv, 3, 0);
+        int h = gl_arg_int(ctx, argc, argv, 4, 0);
+        int d = magic == GLM_texStorage3D
+                    ? gl_arg_int(ctx, argc, argv, 5, 0) : 1;
+        struct gl_texture *tx;
+        int lv, lw = w, lh = h, ld = d;
+        idx = gl_tex_bound_idx(c, target);
+        if (idx < 0) {
+            c->error = 0x0502;
+            return JS_UNDEFINED;
+        }
+        tx = &c->textures[idx];
+        tx->target = target;
+        if (!gl_tex_alloc_level(c, tx, 0, w, h, d,
+                                internal)) {
+            c->error = 0x0501;
+            return JS_UNDEFINED;
+        }
+        for (lv = 1; lv < levels && lv <= 11; lv++) {
+            lw = lw / 2; if (lw < 1) lw = 1;
+            lh = lh / 2; if (lh < 1) lh = 1;
+            ld = ld / 2; if (ld < 1) ld = 1;
+            gl_tex_alloc_level(c, tx, lv, lw, lh, ld,
+                               internal);
+        }
+        tx->immutable = 1;
+        return JS_UNDEFINED;
+    }
     case GLM_deleteTexture:
         idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
                                       GLO_TEXTURE) : -1;
         if (idx >= 0 && idx < GL_MAXOBJ) {
-            free(c->textures[idx].rgba);
+            gl_texture_free_data(&c->textures[idx]);
             memset(&c->textures[idx], 0,
                    sizeof(struct gl_texture));
-            for (i = 0; i < 8; i++)
+            for (i = 0; i < 8; i++) {
                 if (c->bound_tex[i] == idx)
                     c->bound_tex[i] = -1;
+                if (c->bound_tex3d[i] == idx)
+                    c->bound_tex3d[i] = -1;
+            }
         }
         return JS_UNDEFINED;
     case GLM_isTexture:
@@ -5844,8 +8837,97 @@ static JSValue gl_js_method3(JSContext *ctx,
                                       GLO_TEXTURE) : -1;
         return JS_NewBool(ctx, idx >= 0 && idx < GL_MAXOBJ &&
                                    c->textures[idx].used);
-    case GLM_generateMipmap:
-        return JS_UNDEFINED; /* stated: level 0 sampling */
+    case GLM_generateMipmap: {
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
+        idx = gl_tex_bound_idx(c, target);
+        if (idx >= 0)
+            gl_generate_mipmap(c, &c->textures[idx]);
+        return JS_UNDEFINED;
+    }
+    case GLM_compressedTexImage2D:
+    case GLM_compressedTexSubImage2D:
+        c->error = 0x0500; /* no compressed formats (stated) */
+        return JS_UNDEFINED;
+    case GLM_copyTexImage2D:
+    case GLM_copyTexSubImage2D:
+    case GLM_copyTexSubImage3D: {
+        /* copy from read framebuffer into bound texture */
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
+        int level = gl_arg_int(ctx, argc, argv, 1, 0);
+        struct gl_target rt;
+        struct gl_texture *tx;
+        int x, y, w, h, xoff = 0, yoff = 0, zoff = 0;
+        int internal = 0x1908;
+        idx = gl_tex_bound_idx(c, target);
+        if (idx < 0 || !gl_get_read_target(c, &rt))
+            return JS_UNDEFINED;
+        tx = &c->textures[idx];
+        if (magic == GLM_copyTexImage2D) {
+            internal = gl_arg_int(ctx, argc, argv, 2, 0x1908);
+            x = gl_arg_int(ctx, argc, argv, 3, 0);
+            y = gl_arg_int(ctx, argc, argv, 4, 0);
+            w = gl_arg_int(ctx, argc, argv, 5, 0);
+            h = gl_arg_int(ctx, argc, argv, 6, 0);
+            if (!gl_tex_alloc_level(c, tx, level, w, h, 1,
+                                    internal))
+                return JS_UNDEFINED;
+        } else if (magic == GLM_copyTexSubImage2D) {
+            xoff = gl_arg_int(ctx, argc, argv, 2, 0);
+            yoff = gl_arg_int(ctx, argc, argv, 3, 0);
+            x = gl_arg_int(ctx, argc, argv, 4, 0);
+            y = gl_arg_int(ctx, argc, argv, 5, 0);
+            w = gl_arg_int(ctx, argc, argv, 6, 0);
+            h = gl_arg_int(ctx, argc, argv, 7, 0);
+        } else {
+            xoff = gl_arg_int(ctx, argc, argv, 2, 0);
+            yoff = gl_arg_int(ctx, argc, argv, 3, 0);
+            zoff = gl_arg_int(ctx, argc, argv, 4, 0);
+            x = gl_arg_int(ctx, argc, argv, 5, 0);
+            y = gl_arg_int(ctx, argc, argv, 6, 0);
+            w = gl_arg_int(ctx, argc, argv, 7, 0);
+            h = gl_arg_int(ctx, argc, argv, 8, 0);
+        }
+        {
+            int att = rt.read_buffer;
+            int px, py;
+            if (att < 0 || att > 3 ||
+                !rt.att[att].color)
+                return JS_UNDEFINED;
+            for (py = 0; py < h; py++)
+                for (px = 0; px < w; px++) {
+                    int sx = (x + px) * rt.scale;
+                    int sy = (y + py) * rt.scale;
+                    int lw, lh, ld;
+                    unsigned char *dp;
+                    if (sx < 0 || sy < 0 ||
+                        sx >= rt.w * rt.scale ||
+                        sy >= rt.h * rt.scale)
+                        continue;
+                    gl_level_dims(tx, level, &lw, &lh, &ld);
+                    if (xoff + px >= lw || yoff + py >= lh)
+                        continue;
+                    if (level == 0) {
+                        if (!tx->rgba) continue;
+                        dp = tx->rgba +
+                            (((size_t)zoff * lh + yoff + py) *
+                                 lw + xoff + px) * 4;
+                    } else {
+                        if (level - 1 >= tx->nmips ||
+                            !tx->mips[level - 1])
+                            continue;
+                        dp = tx->mips[level - 1] +
+                            (((size_t)zoff * lh + yoff + py) *
+                                 lw + xoff + px) * 4;
+                    }
+                    memcpy(dp,
+                           rt.att[att].color +
+                               ((size_t)sy * rt.w * rt.scale +
+                                sx) * 4,
+                           4);
+                }
+        }
+        return JS_UNDEFINED;
+    }
     /* ---- framebuffers / renderbuffers ---- */
     case GLM_createFramebuffer:
         idx = gl_alloc_obj((int *)c->fbos,
@@ -5854,45 +8936,124 @@ static JSValue gl_js_method3(JSContext *ctx,
             return JS_NULL;
         memset(&c->fbos[idx], 0, sizeof(struct gl_fbo));
         c->fbos[idx].used = 1;
-        c->fbos[idx].color_tex = -1;
-        c->fbos[idx].depth_rb = -1;
+        c->fbos[idx].draw_buffers[0] = 0;
+        c->fbos[idx].draw_buffers[1] =
+            c->fbos[idx].draw_buffers[2] =
+                c->fbos[idx].draw_buffers[3] = -1;
+        c->fbos[idx].read_buffer = 0;
         return gl_js_wrap(ctx, GLO_FBO, idx);
-    case GLM_bindFramebuffer:
+    case GLM_bindFramebuffer: {
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
         idx = argc > 1 ? gl_js_unwrap(ctx, argv[1],
                                       GLO_FBO) : -1;
-        c->bound_fbo = idx;
+        if (target == 0x8D40) { /* FRAMEBUFFER */
+            c->bound_draw_fbo = idx;
+            c->bound_read_fbo = idx;
+        } else if (target == 0x8CA9) /* DRAW_FRAMEBUFFER */
+            c->bound_draw_fbo = idx;
+        else if (target == 0x8CA8) /* READ_FRAMEBUFFER */
+            c->bound_read_fbo = idx;
+        else
+            c->error = 0x0500;
         return JS_UNDEFINED;
-    case GLM_framebufferTexture2D: {
+    }
+    case GLM_framebufferTexture2D:
+    case GLM_framebufferTextureLayer: {
         int attach = gl_arg_int(ctx, argc, argv, 1, 0);
-        int tex = argc > 3 ? gl_js_unwrap(ctx, argv[3],
+        int tex, level, layer = 0;
+        struct gl_fbo *f;
+        if (magic == GLM_framebufferTexture2D) {
+            tex = argc > 3 ? gl_js_unwrap(ctx, argv[3],
                                           GLO_TEXTURE) : -1;
-        if (c->bound_fbo >= 0 && attach == 0x8CE0)
-            c->fbos[c->bound_fbo].color_tex = tex;
+            level = gl_arg_int(ctx, argc, argv, 4, 0);
+        } else {
+            tex = argc > 2 ? gl_js_unwrap(ctx, argv[2],
+                                          GLO_TEXTURE) : -1;
+            level = gl_arg_int(ctx, argc, argv, 3, 0);
+            layer = gl_arg_int(ctx, argc, argv, 4, 0);
+        }
+        if (c->bound_draw_fbo < 0)
+            return JS_UNDEFINED;
+        f = &c->fbos[c->bound_draw_fbo];
+        if (attach >= 0x8CE0 && attach <= 0x8CE3) {
+            f->color[attach - 0x8CE0].kind = tex >= 0 ? 1 : 0;
+            f->color[attach - 0x8CE0].idx = tex;
+            f->color[attach - 0x8CE0].level = level;
+            f->color[attach - 0x8CE0].layer = layer;
+        } else if (attach == 0x8D00) {
+            f->depth.kind = tex >= 0 ? 1 : 0;
+            f->depth.idx = tex;
+            f->depth.level = level;
+            f->depth.layer = layer;
+        } else if (attach == 0x8D20) {
+            f->stencil.kind = tex >= 0 ? 1 : 0;
+            f->stencil.idx = tex;
+            f->stencil.level = level;
+            f->stencil.layer = layer;
+        } else if (attach == 0x821A) {
+            f->depth.kind = f->stencil.kind =
+                tex >= 0 ? 1 : 0;
+            f->depth.idx = f->stencil.idx = tex;
+            f->depth.level = f->stencil.level = level;
+            f->depth.layer = f->stencil.layer = layer;
+        }
         return JS_UNDEFINED;
     }
     case GLM_framebufferRenderbuffer: {
         int attach = gl_arg_int(ctx, argc, argv, 1, 0);
         int rb = argc > 3 ? gl_js_unwrap(ctx, argv[3],
                                          GLO_RB) : -1;
-        if (c->bound_fbo >= 0 &&
-            (attach == 0x8D00 || attach == 0x8D20))
-            c->fbos[c->bound_fbo].depth_rb = rb;
+        struct gl_fbo *f;
+        if (c->bound_draw_fbo < 0)
+            return JS_UNDEFINED;
+        f = &c->fbos[c->bound_draw_fbo];
+        if (attach >= 0x8CE0 && attach <= 0x8CE3) {
+            f->color[attach - 0x8CE0].kind = rb >= 0 ? 2 : 0;
+            f->color[attach - 0x8CE0].idx = rb;
+            f->color[attach - 0x8CE0].level = 0;
+            f->color[attach - 0x8CE0].layer = 0;
+        } else if (attach == 0x8D00) {
+            f->depth.kind = rb >= 0 ? 2 : 0;
+            f->depth.idx = rb;
+        } else if (attach == 0x8D20) {
+            f->stencil.kind = rb >= 0 ? 2 : 0;
+            f->stencil.idx = rb;
+        } else if (attach == 0x821A) {
+            f->depth.kind = f->stencil.kind = rb >= 0 ? 2 : 0;
+            f->depth.idx = f->stencil.idx = rb;
+        }
         return JS_UNDEFINED;
     }
     case GLM_checkFramebufferStatus: {
+        int target = gl_arg_int(ctx, argc, argv, 0, 0x8D40);
+        int fidx = target == 0x8CA8 ? c->bound_read_fbo
+                                    : c->bound_draw_fbo;
         struct gl_target tgt;
-        if (c->bound_fbo < 0)
+        struct gl_fbo *f;
+        int any = 0, i2;
+        if (fidx < 0)
             return JS_NewInt32(ctx, 0x8CD5);
-        return JS_NewInt32(ctx, gl_get_target(c, &tgt)
-                                    ? 0x8CD5 : 0x8CD6);
+        f = &c->fbos[fidx];
+        for (i2 = 0; i2 < 4; i2++)
+            if (f->color[i2].kind)
+                any = 1;
+        if (f->depth.kind || f->stencil.kind)
+            any = 1;
+        if (!any)
+            return JS_NewInt32(ctx, 0x8CD7);
+        if (!gl_get_target_fbo(c, fidx, &tgt))
+            return JS_NewInt32(ctx, 0x8CD6);
+        return JS_NewInt32(ctx, 0x8CD5);
     }
     case GLM_deleteFramebuffer:
         idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
                                       GLO_FBO) : -1;
         if (idx >= 0 && idx < GL_MAXOBJ) {
             memset(&c->fbos[idx], 0, sizeof(struct gl_fbo));
-            if (c->bound_fbo == idx)
-                c->bound_fbo = -1;
+            if (c->bound_draw_fbo == idx)
+                c->bound_draw_fbo = -1;
+            if (c->bound_read_fbo == idx)
+                c->bound_read_fbo = -1;
         }
         return JS_UNDEFINED;
     case GLM_isFramebuffer:
@@ -5900,6 +9061,45 @@ static JSValue gl_js_method3(JSContext *ctx,
                                       GLO_FBO) : -1;
         return JS_NewBool(ctx, idx >= 0 && idx < GL_MAXOBJ &&
                                    c->fbos[idx].used);
+    case GLM_getFramebufferAttachmentParameter: {
+        int attach = gl_arg_int(ctx, argc, argv, 1, 0);
+        int pname = gl_arg_int(ctx, argc, argv, 2, 0);
+        struct gl_fbo *f;
+        struct gl_attach *at = 0;
+        if (c->bound_draw_fbo < 0)
+            return JS_NULL;
+        f = &c->fbos[c->bound_draw_fbo];
+        if (attach >= 0x8CE0 && attach <= 0x8CE3)
+            at = &f->color[attach - 0x8CE0];
+        else if (attach == 0x8D00)
+            at = &f->depth;
+        else if (attach == 0x8D20)
+            at = &f->stencil;
+        if (!at)
+            return JS_NULL;
+        switch (pname) {
+        case 0x8CD0: /* OBJECT_TYPE */
+            return JS_NewInt32(ctx, at->kind == 1 ? 0x1702
+                                    : at->kind == 2 ? 0x8D41
+                                                    : 0);
+        case 0x8CD1: /* OBJECT_NAME */
+            if (at->kind == 1)
+                return gl_js_wrap(ctx, GLO_TEXTURE, at->idx);
+            if (at->kind == 2)
+                return gl_js_wrap(ctx, GLO_RB, at->idx);
+            return JS_NULL;
+        case 0x8CD2: /* TEXTURE_LEVEL */
+            return JS_NewInt32(ctx, at->level);
+        case 0x8CD4: /* TEXTURE_LAYER */
+            return JS_NewInt32(ctx, at->layer);
+        case 0x8211: /* COLOR_ENCODING */
+            return JS_NewInt32(ctx, 0x2601);
+        case 0x8212: /* COMPONENT_TYPE */
+            return JS_NewInt32(ctx, 0x1401);
+        default:
+            return JS_NULL;
+        }
+    }
     case GLM_createRenderbuffer:
         idx = gl_alloc_obj((int *)c->rbs,
                            (int)sizeof(struct gl_rb));
@@ -5913,28 +9113,63 @@ static JSValue gl_js_method3(JSContext *ctx,
                                       GLO_RB) : -1;
         c->bound_rb = idx;
         return JS_UNDEFINED;
-    case GLM_renderbufferStorage: {
-        int w = gl_arg_int(ctx, argc, argv, 2, 0);
-        int h = gl_arg_int(ctx, argc, argv, 3, 0);
-        if (c->bound_rb >= 0 && w > 0 && h > 0 &&
-            w <= 1024 && h <= 1024) {
-            struct gl_rb *rb = &c->rbs[c->bound_rb];
-            free(rb->depth);
-            rb->w = w;
-            rb->h = h;
-            rb->depth = (float *)malloc(
-                (size_t)w * h * sizeof(float));
-            if (rb->depth)
-                for (i = 0; i < w * h; i++)
-                    rb->depth[i] = 1.0f;
+    case GLM_renderbufferStorage:
+    case GLM_renderbufferStorageMultisample: {
+        int samples = 0, fmt, w, h;
+        if (magic == GLM_renderbufferStorageMultisample) {
+            samples = gl_arg_int(ctx, argc, argv, 1, 0);
+            fmt = gl_arg_int(ctx, argc, argv, 2, 0x8058);
+            w = gl_arg_int(ctx, argc, argv, 3, 0);
+            h = gl_arg_int(ctx, argc, argv, 4, 0);
+            if (samples > 4)
+                samples = 4;
+            if (samples < 0)
+                samples = 0;
+        } else {
+            fmt = gl_arg_int(ctx, argc, argv, 1, 0x8058);
+            w = gl_arg_int(ctx, argc, argv, 2, 0);
+            h = gl_arg_int(ctx, argc, argv, 3, 0);
         }
+        if (c->bound_rb >= 0 && w > 0 && h > 0 &&
+            w <= 1024 && h <= 1024)
+            gl_rb_storage(c, &c->rbs[c->bound_rb], samples,
+                          fmt, w, h);
+        else
+            c->error = 0x0501;
         return JS_UNDEFINED;
+    }
+    case GLM_getRenderbufferParameter: {
+        int pname = gl_arg_int(ctx, argc, argv, 1, 0);
+        struct gl_rb *rb;
+        if (c->bound_rb < 0)
+            return JS_NULL;
+        rb = &c->rbs[c->bound_rb];
+        switch (pname) {
+        case 0x8D42: return JS_NewInt32(ctx, rb->w);
+        case 0x8D43: return JS_NewInt32(ctx, rb->h);
+        case 0x8D44:
+            return JS_NewInt32(ctx, rb->internalformat);
+        case 0x8CAB: return JS_NewInt32(ctx, rb->samples);
+        case 0x8D50: case 0x8D51: case 0x8D52:
+            return JS_NewInt32(ctx, 8);
+        case 0x8D53:
+            return JS_NewInt32(ctx,
+                               rb->color || rb->idata ? 8 : 0);
+        case 0x8D54:
+            return JS_NewInt32(ctx, rb->depth ? 24 : 0);
+        case 0x8D55:
+            return JS_NewInt32(ctx, rb->stencil ? 8 : 0);
+        default: return JS_NULL;
+        }
     }
     case GLM_deleteRenderbuffer:
         idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
                                       GLO_RB) : -1;
         if (idx >= 0 && idx < GL_MAXOBJ) {
+            free(c->rbs[idx].color);
+            free(c->rbs[idx].idata);
             free(c->rbs[idx].depth);
+            free(c->rbs[idx].stencil);
             memset(&c->rbs[idx], 0, sizeof(struct gl_rb));
             if (c->bound_rb == idx)
                 c->bound_rb = -1;
@@ -5946,29 +9181,46 @@ static JSValue gl_js_method3(JSContext *ctx,
         return JS_NewBool(ctx, idx >= 0 && idx < GL_MAXOBJ &&
                                    c->rbs[idx].used);
     /* ---- draw ---- */
-    case GLM_drawArrays: {
+    case GLM_drawArrays:
+    case GLM_drawArraysInstanced: {
         int mode = gl_arg_int(ctx, argc, argv, 0, 0);
         int first = gl_arg_int(ctx, argc, argv, 1, 0);
         int count = gl_arg_int(ctx, argc, argv, 2, 0);
+        int inst = magic == GLM_drawArraysInstanced
+                       ? gl_arg_int(ctx, argc, argv, 3, 1)
+                       : 1;
         struct gl_target tgt;
         gl_sync_size(c);
-        gl_draw(c, mode, first, count, 0);
+        gl_draw_instanced(c, mode, first, count, 0, inst);
         if (gl_get_target(c, &tgt) && !tgt.is_fbo)
             gl_present(c);
         return JS_UNDEFINED;
     }
-    case GLM_drawElements: {
+    case GLM_drawElements:
+    case GLM_drawElementsInstanced:
+    case GLM_drawRangeElements: {
         int mode = gl_arg_int(ctx, argc, argv, 0, 0);
-        int count = gl_arg_int(ctx, argc, argv, 1, 0);
-        int type = gl_arg_int(ctx, argc, argv, 2, 0x1403);
-        int off = gl_arg_int(ctx, argc, argv, 3, 0);
+        int count, type, off, inst = 1;
         int *indices;
         struct gl_buffer *buf;
         struct gl_target tgt;
+        if (magic == GLM_drawRangeElements) {
+            count = gl_arg_int(ctx, argc, argv, 3, 0);
+            type = gl_arg_int(ctx, argc, argv, 4, 0x1403);
+            off = gl_arg_int(ctx, argc, argv, 5, 0);
+        } else {
+            count = gl_arg_int(ctx, argc, argv, 1, 0);
+            type = gl_arg_int(ctx, argc, argv, 2, 0x1403);
+            off = gl_arg_int(ctx, argc, argv, 3, 0);
+            if (magic == GLM_drawElementsInstanced)
+                inst = gl_arg_int(ctx, argc, argv, 4, 1);
+        }
         if (c->bound_element_buffer < 0 || count <= 0) {
             c->error = 0x0502;
             return JS_UNDEFINED;
         }
+        if (count > 100000)
+            count = 100000;
         buf = &c->buffers[c->bound_element_buffer];
         indices = (int *)malloc(sizeof(int) * count);
         if (!indices)
@@ -5977,7 +9229,7 @@ static JSValue gl_js_method3(JSContext *ctx,
             int o = off + i * (type == 0x1405 ? 4
                                : type == 0x1403 ? 2 : 1);
             int v = 0;
-            if (buf->data && o + 1 <= buf->size) {
+            if (buf->data && o >= 0 && o < buf->size) {
                 if (type == 0x1405 && o + 4 <= buf->size)
                     memcpy(&v, buf->data + o, 4);
                 else if (type == 0x1403 && o + 2 <= buf->size) {
@@ -5989,7 +9241,7 @@ static JSValue gl_js_method3(JSContext *ctx,
             }
             indices[i] = v;
         }
-        gl_draw(c, mode, 0, count, indices);
+        gl_draw_instanced(c, mode, 0, count, indices, inst);
         free(indices);
         if (gl_get_target(c, &tgt) && !tgt.is_fbo)
             gl_present(c);
@@ -6000,153 +9252,1657 @@ static JSValue gl_js_method3(JSContext *ctx,
         int y = gl_arg_int(ctx, argc, argv, 1, 0);
         int w = gl_arg_int(ctx, argc, argv, 2, 0);
         int h = gl_arg_int(ctx, argc, argv, 3, 0);
+        int format = gl_arg_int(ctx, argc, argv, 4, 0x1908);
+        int type = gl_arg_int(ctx, argc, argv, 5, 0x1401);
         struct gl_target tgt;
+        unsigned char *dst = 0;
         const unsigned char *bytes;
-        JSValue freeme;
-        int len, row, col;
-        if (argc < 7 || !gl_get_target(c, &tgt))
+        JSValue freeme = JS_UNDEFINED;
+        int len = -1, row, col, att;
+        int bpp = format == 0x1908 || format == 0x8D99
+                      ? 4 * gl_tex_type_size(type)
+                      : gl_tex_type_size(type);
+        if (argc < 7 || !gl_get_read_target(c, &tgt))
             return JS_UNDEFINED;
-        len = gl_arg_bytes(ctx, argv[6], &bytes, &freeme);
-        if (len < w * h * 4) {
-            c->error = 0x0501;
-            if (len >= 0 && !JS_IsUndefined(freeme))
-                JS_FreeValue(ctx, freeme);
+        if (tgt.is_fbo && tgt.msaa) {
+            c->error = 0x0502; /* must blit-resolve first */
             return JS_UNDEFINED;
+        }
+        att = tgt.read_buffer;
+        if (JS_IsNumber(argv[6])) {
+            int off = gl_arg_int(ctx, argc, argv, 6, 0);
+            int bidx = c->bound_pixel_pack;
+            if (bidx < 0 || !c->buffers[bidx].data ||
+                off < 0 ||
+                off + w * h * bpp > c->buffers[bidx].size) {
+                c->error = 0x0502;
+                return JS_UNDEFINED;
+            }
+            dst = c->buffers[bidx].data + off;
+            len = w * h * bpp;
+        } else {
+            int dstoff = argc > 7
+                             ? gl_arg_int(ctx, argc, argv, 7, 0)
+                             : 0;
+            len = gl_arg_bytes(ctx, argv[6], &bytes, &freeme);
+            if (len < 0)
+                return JS_UNDEFINED;
+            /* element offset -> byte offset via bpe */
+            if (dstoff > 0) {
+                JSValue bpev = JS_GetPropertyStr(
+                    ctx, argv[6], "BYTES_PER_ELEMENT");
+                int bpe = 1;
+                if (!JS_IsException(bpev))
+                    JS_ToInt32(ctx, &bpe, bpev);
+                JS_FreeValue(ctx, bpev);
+                dstoff *= bpe;
+            }
+            if (dstoff + w * h * bpp > len) {
+                c->error = 0x0501;
+                if (!JS_IsUndefined(freeme))
+                    JS_FreeValue(ctx, freeme);
+                return JS_UNDEFINED;
+            }
+            dst = (unsigned char *)bytes + dstoff;
         }
         for (row = 0; row < h; row++)
             for (col = 0; col < w; col++) {
                 int sx = x + col, sy = y + row;
-                unsigned char *dp = (unsigned char *)bytes +
-                                    ((size_t)row * w + col) * 4;
-                if (sx < 0 || sy < 0 || sx >= tgt.w ||
-                    sy >= tgt.h) {
-                    dp[0] = dp[1] = dp[2] = dp[3] = 0;
-                } else {
-                    memcpy(dp,
-                           tgt.color +
-                               ((size_t)sy * tgt.w + sx) * 4,
-                           4);
+                unsigned char *dp =
+                    dst + ((size_t)row * w + col) * bpp;
+                int ch;
+                if (format == 0x1902) { /* DEPTH_COMPONENT */
+                    float v = 0;
+                    if (tgt.depth && sx >= 0 && sy >= 0 &&
+                        sx < tgt.w && sy < tgt.h)
+                        v = tgt.depth[(size_t)sy * tgt.scale *
+                                          tgt.w * tgt.scale +
+                                      sx * tgt.scale];
+                    if (type == 0x1406)
+                        memcpy(dp, &v, 4);
+                    else if (type == 0x1403) {
+                        unsigned short u =
+                            (unsigned short)(v * 65535);
+                        memcpy(dp, &u, 2);
+                    } else
+                        dp[0] = (unsigned char)(v * 255);
+                    continue;
+                }
+                if (att < 0 || att > 3 || sx < 0 || sy < 0 ||
+                    sx >= tgt.w || sy >= tgt.h) {
+                    memset(dp, 0, bpp);
+                    continue;
+                }
+                if (format == 0x8D99) { /* RGBA_INTEGER */
+                    int32_t vals[4] = { 0, 0, 0, 1 };
+                    if (tgt.att[att].idata) {
+                        const int32_t *sp =
+                            tgt.att[att].idata +
+                            ((size_t)sy * tgt.scale *
+                                 tgt.w * tgt.scale +
+                             sx * tgt.scale) * 4;
+                        for (ch = 0; ch < 4; ch++)
+                            vals[ch] = sp[ch];
+                    } else if (tgt.att[att].color) {
+                        const unsigned char *sp =
+                            tgt.att[att].color +
+                            ((size_t)sy * tgt.scale *
+                                 tgt.w * tgt.scale +
+                             sx * tgt.scale) * 4;
+                        for (ch = 0; ch < 4; ch++)
+                            vals[ch] = sp[ch];
+                    }
+                    for (ch = 0; ch < 4; ch++) {
+                        if (type == 0x1401)
+                            dp[ch] = (unsigned char)vals[ch];
+                        else
+                            memcpy(dp + ch * 4, &vals[ch], 4);
+                    }
+                    continue;
+                }
+                /* RGBA / UNSIGNED_BYTE (+FLOAT) */
+                {
+                    float fv[4] = { 0, 0, 0, 1 };
+                    if (tgt.att[att].idata) {
+                        const int32_t *sp =
+                            tgt.att[att].idata +
+                            ((size_t)sy * tgt.scale *
+                                 tgt.w * tgt.scale +
+                             sx * tgt.scale) * 4;
+                        for (ch = 0; ch < 4; ch++)
+                            fv[ch] = sp[ch] / 255.0f;
+                    } else if (tgt.att[att].color) {
+                        int dx, dy, n = tgt.scale;
+                        for (dy = 0; dy < n; dy++)
+                            for (dx = 0; dx < n; dx++) {
+                                const unsigned char *sp =
+                                    tgt.att[att].color +
+                                    ((size_t)(sy * n + dy) *
+                                         tgt.w * n +
+                                     sx * n + dx) * 4;
+                                for (ch = 0; ch < 4; ch++)
+                                    fv[ch] +=
+                                        sp[ch] / 255.0f /
+                                        (n * n);
+                            }
+                    }
+                    if (!tgt.is_fbo && !c->attr_alpha)
+                        fv[3] = 1;
+                    for (ch = 0; ch < 4; ch++) {
+                        if (type == 0x1406)
+                            memcpy(dp + ch * 4, &fv[ch], 4);
+                        else {
+                            float v = fv[ch];
+                            if (v < 0) v = 0;
+                            if (v > 1) v = 1;
+                            dp[ch] = (unsigned char)(
+                                v * 255 + 0.5f);
+                        }
+                    }
                 }
             }
         if (!JS_IsUndefined(freeme))
             JS_FreeValue(ctx, freeme);
         return JS_UNDEFINED;
     }
-    case GLM_getParameter: {
-        int pname = gl_arg_int(ctx, argc, argv, 0, 0);
-        switch (pname) {
-        case 0x1F00: return JS_NewString(ctx, c->vendor);
-        case 0x1F01:
-            return JS_NewString(ctx, "AlexPhoneOS SoftwareGL");
-        case 0x1F02:
-            return JS_NewString(ctx, "WebGL 1.0 (OpenGL ES "
-                                     "2.0 AlexPhoneOS)");
-        case 0x8B8C:
-            return JS_NewString(ctx, "WebGL GLSL ES 1.00 "
-                                     "(OpenGL ES GLSL ES "
-                                     "1.00 AlexPhoneOS)");
-        case 0x0D33: return JS_NewInt32(ctx, 1024);
-        case 0x851C: return JS_NewInt32(ctx, 1024);
-        case 0x84E8: return JS_NewInt32(ctx, 8);
-        case 0x8869: return JS_NewInt32(ctx, 8);
-        case 0x8DFB: return JS_NewInt32(ctx, 8);
-        case 0x8DFC: return JS_NewInt32(ctx, 64);
-        case 0x8DFD: return JS_NewInt32(ctx, 64);
-        case 0x8DF9: return JS_NewInt32(ctx, 0);
-        case 0x8D57: return JS_NewInt32(ctx, 1);
-        case 0x0B71: return JS_NewBool(ctx, c->depth_test);
-        case 0x0BE2: return JS_NewBool(ctx, c->blend);
-        case 0x0C11: return JS_NewBool(ctx, c->scissor_test);
-        case 0x0B44: return JS_NewBool(ctx, c->cull);
-        case 0x0B72: return JS_NewInt32(ctx, c->depth_func);
-        case 0x0B73: return JS_NewBool(ctx, c->depth_mask);
-        case 0x0BE0: return JS_NewInt32(ctx, c->blend_src);
-        case 0x0BE1: return JS_NewInt32(ctx, c->blend_dst);
-        case 0x0B45: return JS_NewInt32(ctx, c->cull_mode);
-        case 0x0B46: return JS_NewInt32(ctx, c->front_face);
-        case 0x8894:
-            if (c->bound_array_buffer < 0)
-                return JS_NULL;
-            return gl_js_wrap(ctx, GLO_BUFFER,
-                              c->bound_array_buffer);
-        case 0x8895:
-            if (c->bound_element_buffer < 0)
-                return JS_NULL;
-            return gl_js_wrap(ctx, GLO_BUFFER,
-                              c->bound_element_buffer);
-        case 0x8B8D:
-            if (c->cur_program < 0)
-                return JS_NULL;
-            return gl_js_wrap(ctx, GLO_PROGRAM,
-                              c->cur_program);
-        case 0x8CA6:
-            if (c->bound_fbo < 0)
-                return JS_NULL;
-            return gl_js_wrap(ctx, GLO_FBO, c->bound_fbo);
-        case 0x8CA7:
-            if (c->bound_rb < 0)
-                return JS_NULL;
-            return gl_js_wrap(ctx, GLO_RB, c->bound_rb);
-        case 0x84E0:
-            return JS_NewInt32(ctx, 0x84C0 + c->active_unit);
-        case 0x8069: {
-            int b = c->bound_tex[c->active_unit];
-            if (b < 0)
-                return JS_NULL;
-            return gl_js_wrap(ctx, GLO_TEXTURE, b);
-        }
-        case 0x0BA2: { /* VIEWPORT */
-            JSValue arr = JS_NewArray(ctx);
-            for (i = 0; i < 4; i++)
-                JS_SetPropertyUint32(
-                    ctx, arr, i,
-                    JS_NewInt32(ctx, c->viewport[i]));
-            return arr;
-        }
-        case 0x0C10: { /* SCISSOR_BOX */
-            JSValue arr = JS_NewArray(ctx);
-            for (i = 0; i < 4; i++)
-                JS_SetPropertyUint32(
-                    ctx, arr, i,
-                    JS_NewInt32(ctx, c->scissor[i]));
-            return arr;
-        }
-        case 0x0C22: { /* COLOR_CLEAR_VALUE */
-            JSValue arr = JS_NewArray(ctx);
-            for (i = 0; i < 4; i++)
-                JS_SetPropertyUint32(
-                    ctx, arr, i,
-                    JS_NewFloat64(ctx, c->clear_color[i]));
-            return arr;
-        }
-        case 0x0B70:
-            return JS_NewFloat64(ctx, c->clear_depth);
-        case 0x0B11:
-            return JS_NewFloat64(ctx, c->line_width);
-        case 0x0D05:
-            return JS_NewInt32(ctx, c->pack_alignment);
-        case 0x0CF5:
-            return JS_NewInt32(ctx, c->unpack_alignment);
-        case 0x9240:
-            return JS_NewBool(ctx, c->unpack_flip_y);
-        case 0x9241:
-            return JS_NewBool(ctx, c->unpack_premultiply);
-        case 0x0C23: { /* COLOR_WRITEMASK */
-            JSValue arr = JS_NewArray(ctx);
-            for (i = 0; i < 4; i++)
-                JS_SetPropertyUint32(
-                    ctx, arr, i,
-                    JS_NewBool(ctx, c->color_mask[i]));
-            return arr;
-        }
-        default:
-            return JS_NULL;
-        }
-    }
+    case GLM_getParameter:
+        return gl_get_parameter(ctx, c,
+                                gl_arg_int(ctx, argc, argv,
+                                           0, 0));
     default:
         break;
     }
-    return JS_UNDEFINED;
+    return gl_js_method4(ctx, c, argc, argv, magic);
+}
+
+/* ---- getParameter + WebGL2-specific methods ---- */
+static JSValue gl_typed(JSContext *ctx, const char *ctor_name,
+                        const void *data, int bytes)
+{
+    JSValue buf, ctor, arr, glob;
+    buf = JS_NewArrayBufferCopy(ctx, (const uint8_t *)data,
+                                (size_t)bytes);
+    if (JS_IsException(buf))
+        return buf;
+    glob = JS_GetGlobalObject(ctx);
+    ctor = JS_GetPropertyStr(ctx, glob, ctor_name);
+    arr = JS_CallConstructor(ctx, ctor, 1, &buf);
+    JS_FreeValue(ctx, ctor);
+    JS_FreeValue(ctx, glob);
+    JS_FreeValue(ctx, buf);
+    return arr;
+}
+static JSValue gl_i32arr(JSContext *ctx, const int *v, int n)
+{
+    return gl_typed(ctx, "Int32Array", v, n * 4);
+}
+static JSValue gl_f32arr(JSContext *ctx, const float *v, int n)
+{
+    return gl_typed(ctx, "Float32Array", v, n * 4);
+}
+static JSValue gl_wrap_or_null(JSContext *ctx, int kind,
+                               int idx)
+{
+    if (idx < 0)
+        return JS_NULL;
+    return gl_js_wrap(ctx, kind, idx);
+}
+static JSValue gl_get_parameter(JSContext *ctx,
+                                struct gl_ctx *c, int pname)
+{
+    struct gl_target tgt;
+    int i;
+    switch (pname) {
+    case 0x1F02: /* VERSION */
+        return JS_NewString(
+            ctx, c->is2 ? "WebGL 2.0 (OpenGL ES 3.0 "
+                          "AlexPhoneOS SoftwareGL)"
+                        : "WebGL 1.0 (OpenGL ES 2.0 "
+                          "AlexPhoneOS SoftwareGL)");
+    case 0x8B8C: /* SHADING_LANGUAGE_VERSION */
+        return JS_NewString(
+            ctx, c->is2 ? "WebGL GLSL ES 3.00 (OpenGL ES "
+                          "GLSL ES 3.0 AlexPhoneOS)"
+                        : "WebGL GLSL ES 1.00 (OpenGL ES "
+                          "GLSL ES 1.0 AlexPhoneOS)");
+    case 0x1F00: case 0x9245: /* VENDOR / UNMASKED */
+        return JS_NewString(ctx, c->vendor);
+    case 0x1F01: case 0x9246: /* RENDERER / UNMASKED */
+        return JS_NewString(ctx,
+                            "AlexPhoneOS SoftwareGL");
+    case 0x0D33: return JS_NewInt32(ctx, 1024);
+    case 0x851C: return JS_NewInt32(ctx, 1024);
+    case 0x8073: return JS_NewInt32(ctx, 256);
+    case 0x84E8: return JS_NewInt32(ctx, 1024);
+    case 0x8869: return JS_NewInt32(ctx, 8);
+    case 0x8DFB: case 0x8DFD: return JS_NewInt32(ctx, 64);
+    case 0x8DFC: return JS_NewInt32(ctx, 8);
+    case 0x8B4C: case 0x8872: case 0x8B4D:
+        return JS_NewInt32(ctx, 8);
+    case 0x8824: case 0x8CDF: return JS_NewInt32(ctx, 4);
+    case 0x8D57: return JS_NewInt32(ctx, 4);
+    case 0x8A2F: return JS_NewInt32(ctx, 8);
+    case 0x8A30: return JS_NewInt32(ctx, 65536);
+    case 0x8A34: return JS_NewInt32(ctx, 16);
+    case 0x8A2B: case 0x8A2D: case 0x8A2E:
+        return JS_NewInt32(ctx, 8);
+    case 0x8C8B: return JS_NewInt32(ctx, 4);
+    case 0x8C8A: return JS_NewInt32(ctx, 64);
+    case 0x8D6B:
+        return JS_NewFloat64(ctx, 4294967295.0);
+    case 0x80E8: case 0x80E9: return JS_NewInt32(ctx, 100000);
+    case 0x84FD: return JS_NewFloat64(ctx, 15);
+    case 0x9122: case 0x9125: return JS_NewInt32(ctx, 32);
+    case 0x8B49: case 0x8B4A: return JS_NewInt32(ctx, 256);
+    case 0x8904: return JS_NewInt32(ctx, -8);
+    case 0x8905: return JS_NewInt32(ctx, 7);
+    case 0x88FF: return JS_NewInt32(ctx, 0);
+    case 0x0D3A: {
+        int v[2] = { 1024, 1024 };
+        return gl_i32arr(ctx, v, 2);
+    }
+    case 0x846D: {
+        float v[2] = { 1, 256 };
+        return gl_f32arr(ctx, v, 2);
+    }
+    case 0x846E: {
+        float v[2] = { 1, 1 };
+        return gl_f32arr(ctx, v, 2);
+    }
+    case 0x0BA2: return gl_i32arr(ctx, c->viewport, 4);
+    case 0x0C10: return gl_i32arr(ctx, c->scissor, 4);
+    case 0x0C22: return gl_f32arr(ctx, c->clear_color, 4);
+    case 0x8005: return gl_f32arr(ctx, c->blend_color, 4);
+    case 0x0B73:
+        return JS_NewFloat64(ctx, c->clear_depth);
+    case 0x0B91: return JS_NewInt32(ctx, c->clear_stencil);
+    case 0x0B70: {
+        float v[2] = { 0, 1 };
+        return gl_f32arr(ctx, v, 2);
+    }
+    case 0x0C23: {
+        JSValue arr = JS_NewArray(ctx);
+        for (i = 0; i < 4; i++)
+            JS_SetPropertyUint32(
+                ctx, arr, i,
+                JS_NewBool(ctx, c->color_mask[0][i]));
+        return arr;
+    }
+    case 0x0B72: return JS_NewBool(ctx, c->depth_mask);
+    case 0x0B74: return JS_NewInt32(ctx, c->depth_func);
+    case 0x0B71: return JS_NewBool(ctx, c->depth_test);
+    case 0x0BE2: return JS_NewBool(ctx, c->blend);
+    case 0x0B44: return JS_NewBool(ctx, c->cull);
+    case 0x0C11: return JS_NewBool(ctx, c->scissor_test);
+    case 0x0B90: return JS_NewBool(ctx, c->stencil_test);
+    case 0x0BD0: return JS_NewBool(ctx, c->dither);
+    case 0x8037:
+        return JS_NewBool(ctx, c->polygon_offset_fill);
+    case 0x809E:
+        return JS_NewBool(ctx,
+                          c->sample_alpha_to_coverage);
+    case 0x80A0: return JS_NewBool(ctx, c->sample_coverage);
+    case 0x8C89:
+        return JS_NewBool(ctx, c->rasterizer_discard);
+    case 0x80C9: return JS_NewInt32(ctx, c->blend_src[0]);
+    case 0x80C8: return JS_NewInt32(ctx, c->blend_dst[0]);
+    case 0x80CB: return JS_NewInt32(ctx, c->blend_src_a[0]);
+    case 0x80CA: return JS_NewInt32(ctx, c->blend_dst_a[0]);
+    case 0x8009: return JS_NewInt32(ctx, c->blend_eq[0]);
+    case 0x883D: return JS_NewInt32(ctx, c->blend_eq_a[0]);
+    case 0x0B45: return JS_NewInt32(ctx, c->cull_mode);
+    case 0x0B46: return JS_NewInt32(ctx, c->front_face);
+    case 0x0B21: return JS_NewFloat64(ctx, c->line_width);
+    case 0x8038:
+        return JS_NewFloat64(ctx,
+                             c->polygon_offset_factor);
+    case 0x2A00:
+        return JS_NewFloat64(ctx,
+                             c->polygon_offset_units);
+    case 0x0B92:
+        return JS_NewInt32(ctx, c->stencil_func[0]);
+    case 0x0B97: return JS_NewInt32(ctx, c->stencil_ref[0]);
+    case 0x0B93:
+        return JS_NewInt32(ctx, c->stencil_value_mask[0]);
+    case 0x0B98:
+        return JS_NewInt32(ctx, c->stencil_write_mask[0]);
+    case 0x0B94:
+        return JS_NewInt32(ctx, c->stencil_fail[0]);
+    case 0x0B95:
+        return JS_NewInt32(ctx, c->stencil_zfail[0]);
+    case 0x0B96:
+        return JS_NewInt32(ctx, c->stencil_zpass[0]);
+    case 0x8800:
+        return JS_NewInt32(ctx, c->stencil_func[1]);
+    case 0x8801:
+        return JS_NewInt32(ctx, c->stencil_fail[1]);
+    case 0x8802:
+        return JS_NewInt32(ctx, c->stencil_zfail[1]);
+    case 0x8803:
+        return JS_NewInt32(ctx, c->stencil_zpass[1]);
+    case 0x8CA3: return JS_NewInt32(ctx, c->stencil_ref[1]);
+    case 0x8CA4:
+        return JS_NewInt32(ctx, c->stencil_value_mask[1]);
+    case 0x8CA5:
+        return JS_NewInt32(ctx, c->stencil_write_mask[1]);
+    case 0x84E0:
+        return JS_NewInt32(ctx, 0x84C0 + c->active_unit);
+    case 0x8069:
+        return gl_wrap_or_null(
+            ctx, GLO_TEXTURE, c->bound_tex[c->active_unit]);
+    case 0x806A:
+        return gl_wrap_or_null(
+            ctx, GLO_TEXTURE,
+            c->bound_tex3d[c->active_unit]);
+    case 0x8919:
+        return gl_wrap_or_null(
+            ctx, GLO_SAMPLER,
+            c->bound_sampler[c->active_unit]);
+    case 0x8894:
+        return gl_wrap_or_null(ctx, GLO_BUFFER,
+                               c->bound_array_buffer);
+    case 0x8895:
+        return gl_wrap_or_null(ctx, GLO_BUFFER,
+                               c->bound_element_buffer);
+    case 0x8A28:
+        return gl_wrap_or_null(ctx, GLO_BUFFER,
+                               c->bound_uniform_buffer);
+    case 0x8C8F:
+        return gl_wrap_or_null(ctx, GLO_BUFFER,
+                               c->bound_tf_buffer);
+    case 0x8F36:
+        return gl_wrap_or_null(ctx, GLO_BUFFER,
+                               c->bound_copy_read);
+    case 0x8F37:
+        return gl_wrap_or_null(ctx, GLO_BUFFER,
+                               c->bound_copy_write);
+    case 0x88ED:
+        return gl_wrap_or_null(ctx, GLO_BUFFER,
+                               c->bound_pixel_pack);
+    case 0x88EF:
+        return gl_wrap_or_null(ctx, GLO_BUFFER,
+                               c->bound_pixel_unpack);
+    case 0x8CA6:
+        return gl_wrap_or_null(ctx, GLO_FBO,
+                               c->bound_draw_fbo);
+    case 0x8CAA:
+        return gl_wrap_or_null(ctx, GLO_FBO,
+                               c->bound_read_fbo);
+    case 0x8CA7:
+        return gl_wrap_or_null(ctx, GLO_RB, c->bound_rb);
+    case 0x8B8D:
+        return gl_wrap_or_null(ctx, GLO_PROGRAM,
+                               c->cur_program);
+    case 0x85B5:
+        return gl_wrap_or_null(ctx, GLO_VAO, c->bound_vao);
+    case 0x8E25:
+        return gl_wrap_or_null(ctx, GLO_TF, c->bound_tf);
+    case 0x8E24: return JS_NewBool(ctx, c->tf_active);
+    case 0x8E23: return JS_NewBool(ctx, c->tf_paused);
+    case 0x9240: return JS_NewBool(ctx, c->unpack_flip_y);
+    case 0x9241:
+        return JS_NewBool(ctx, c->unpack_premultiply);
+    case 0x9243: return JS_NewInt32(ctx, 0x9244);
+    case 0x0D05: return JS_NewInt32(ctx, c->pack_alignment);
+    case 0x0CF5:
+        return JS_NewInt32(ctx, c->unpack_alignment);
+    case 0x0CF2:
+        return JS_NewInt32(ctx, c->unpack_row_length);
+    case 0x0CF3:
+        return JS_NewInt32(ctx, c->unpack_skip_rows);
+    case 0x0CF4:
+        return JS_NewInt32(ctx, c->unpack_skip_pixels);
+    case 0x806E:
+        return JS_NewInt32(ctx, c->unpack_image_height);
+    case 0x806D:
+        return JS_NewInt32(ctx, c->unpack_skip_images);
+    case 0x0D02:
+        return JS_NewInt32(ctx, c->pack_row_length);
+    case 0x0D03: case 0x0D04: return JS_NewInt32(ctx, 0);
+    case 0x0D52: case 0x0D53: case 0x0D54:
+        return JS_NewInt32(ctx, 8);
+    case 0x0D55:
+        return JS_NewInt32(ctx, c->attr_alpha ? 8 : 0);
+    case 0x0D56:
+        return JS_NewInt32(ctx, c->attr_depth ? 24 : 0);
+    case 0x0D57:
+        return JS_NewInt32(ctx, c->attr_stencil ? 8 : 0);
+    case 0x0D50: return JS_NewInt32(ctx, 4);
+    case 0x86A3: {
+        uint32_t none = 0;
+        return gl_typed(ctx, "Uint32Array", &none, 0);
+    }
+    case 0x8192: case 0x8B8B:
+        return JS_NewInt32(ctx, 0x1100);
+    case 0x80A8: /* SAMPLE_BUFFERS */
+        if (gl_get_target(c, &tgt) && tgt.msaa)
+            return JS_NewInt32(ctx, 1);
+        return JS_NewInt32(ctx, 0);
+    case 0x80A9: /* SAMPLES */
+        if (gl_get_target(c, &tgt) && tgt.msaa)
+            return JS_NewInt32(ctx, 4);
+        return JS_NewInt32(ctx, 0);
+    case 0x8B9B: /* IMPLEMENTATION_COLOR_READ_FORMAT */
+        if (gl_get_read_target(c, &tgt) &&
+            tgt.read_buffer >= 0 && tgt.read_buffer <= 3 &&
+            tgt.att[tgt.read_buffer].idata)
+            return JS_NewInt32(ctx, 0x8D99);
+        return JS_NewInt32(ctx, 0x1908);
+    case 0x8B9A: /* IMPLEMENTATION_COLOR_READ_TYPE */
+        if (gl_get_read_target(c, &tgt) &&
+            tgt.read_buffer >= 0 && tgt.read_buffer <= 3 &&
+            tgt.att[tgt.read_buffer].idata)
+            return JS_NewInt32(ctx, 0x1404);
+        return JS_NewInt32(ctx, 0x1401);
+    case 0x8825: case 0x8826: case 0x8827: case 0x8828: {
+        int slot = pname - 0x8825;
+        if (gl_get_target(c, &tgt) &&
+            tgt.draw_buffers[slot] >= 0)
+            return JS_NewInt32(
+                ctx, 0x8CE0 + tgt.draw_buffers[slot]);
+        return JS_NewInt32(ctx, 0);
+    }
+    case 0x0C02: /* READ_BUFFER */
+        if (gl_get_read_target(c, &tgt) &&
+            tgt.read_buffer >= 0)
+            return JS_NewInt32(ctx,
+                               0x8CE0 + tgt.read_buffer);
+        return JS_NewInt32(ctx, 0);
+    default:
+        c->error = 0x0500;
+        return JS_NULL;
+    }
+}
+
+static JSValue gl_js_method4(JSContext *ctx,
+                             struct gl_ctx *c, int argc,
+                             JSValueConst *argv, int magic)
+{
+    int i, idx;
+    switch (magic) {
+    /* ---- VAO ---- */
+    case GLM_createVertexArray:
+        idx = gl_alloc_obj((int *)c->vaos,
+                           (int)sizeof(struct gl_vao));
+        if (idx < 0)
+            return JS_NULL;
+        memset(&c->vaos[idx], 0, sizeof(struct gl_vao));
+        c->vaos[idx].used = 1;
+        gl_attrib_state_init(c->vaos[idx].attribs);
+        c->vaos[idx].element_buffer = -1;
+        return gl_js_wrap(ctx, GLO_VAO, idx);
+    case GLM_bindVertexArray:
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_VAO) : -1;
+        c->bound_vao = idx;
+        if (idx >= 0 && idx < GL_MAXOBJ &&
+            c->vaos[idx].used) {
+            c->cur_attribs = c->vaos[idx].attribs;
+            c->bound_element_buffer =
+                c->vaos[idx].element_buffer;
+        } else {
+            c->bound_vao = -1;
+            c->cur_attribs = c->attribs;
+            c->bound_element_buffer =
+                c->default_element_buffer;
+        }
+        return JS_UNDEFINED;
+    case GLM_deleteVertexArray:
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_VAO) : -1;
+        if (idx >= 0 && idx < GL_MAXOBJ) {
+            memset(&c->vaos[idx], 0, sizeof(struct gl_vao));
+            if (c->bound_vao == idx) {
+                c->bound_vao = -1;
+                c->cur_attribs = c->attribs;
+                c->bound_element_buffer =
+                    c->default_element_buffer;
+            }
+        }
+        return JS_UNDEFINED;
+    case GLM_isVertexArray:
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_VAO) : -1;
+        return JS_NewBool(ctx, idx >= 0 && idx < GL_MAXOBJ &&
+                                   c->vaos[idx].used);
+    /* ---- indexed buffer bindings ---- */
+    case GLM_bindBufferBase:
+    case GLM_bindBufferRange: {
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
+        int index = gl_arg_int(ctx, argc, argv, 1, 0);
+        int buf = argc > 2 ? gl_js_unwrap(ctx, argv[2],
+                                          GLO_BUFFER) : -1;
+        int off = magic == GLM_bindBufferRange
+                      ? gl_arg_int(ctx, argc, argv, 3, 0) : 0;
+        int size = magic == GLM_bindBufferRange
+                       ? gl_arg_int(ctx, argc, argv, 4, 0)
+                       : 0;
+        if (target == 0x8A11) { /* UNIFORM_BUFFER */
+            if (index < 0 || index >= 8) {
+                c->error = 0x0501;
+                return JS_UNDEFINED;
+            }
+            c->uniform_bindings[index].buffer = buf;
+            c->uniform_bindings[index].offset = off;
+            c->uniform_bindings[index].size = size;
+            c->bound_uniform_buffer = buf;
+        } else if (target == 0x8C8E) { /* TF buffer */
+            if (index < 0 || index >= 4) {
+                c->error = 0x0501;
+                return JS_UNDEFINED;
+            }
+            if (c->bound_tf >= 0) {
+                c->tfobjs[c->bound_tf]
+                    .bindings[index].buffer = buf;
+                c->tfobjs[c->bound_tf]
+                    .bindings[index].offset = off;
+                c->tfobjs[c->bound_tf]
+                    .bindings[index].size = size;
+            } else {
+                c->tf_bindings[index].buffer = buf;
+                c->tf_bindings[index].offset = off;
+                c->tf_bindings[index].size = size;
+            }
+            c->bound_tf_buffer = buf;
+        } else
+            c->error = 0x0500;
+        return JS_UNDEFINED;
+    }
+    case GLM_getBufferSubData: {
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
+        int off = gl_arg_int(ctx, argc, argv, 1, 0);
+        const unsigned char *bytes;
+        JSValue freeme = JS_UNDEFINED;
+        int len, bidx = gl_bound_buffer(c, target);
+        int dstoff = 0, length = 0;
+        if (argc < 3 || bidx < 0)
+            return JS_UNDEFINED;
+        len = gl_arg_bytes(ctx, argv[2], &bytes, &freeme);
+        if (len < 0)
+            return JS_UNDEFINED;
+        if (argc > 3) {
+            JSValue bpev = JS_GetPropertyStr(
+                ctx, argv[2], "BYTES_PER_ELEMENT");
+            int bpe = 1;
+            if (!JS_IsException(bpev))
+                JS_ToInt32(ctx, &bpe, bpev);
+            JS_FreeValue(ctx, bpev);
+            dstoff = gl_arg_int(ctx, argc, argv, 3, 0) * bpe;
+            if (argc > 4)
+                length = gl_arg_int(ctx, argc, argv, 4, 0) *
+                         bpe;
+        }
+        if (length <= 0)
+            length = len - dstoff;
+        if (c->buffers[bidx].data && off >= 0 &&
+            dstoff >= 0 && dstoff + length <= len &&
+            off + length <= c->buffers[bidx].size)
+            memcpy((unsigned char *)bytes + dstoff,
+                   c->buffers[bidx].data + off, length);
+        else
+            c->error = 0x0501;
+        if (!JS_IsUndefined(freeme))
+            JS_FreeValue(ctx, freeme);
+        return JS_UNDEFINED;
+    }
+    case GLM_copyBufferSubData: {
+        int rt = gl_arg_int(ctx, argc, argv, 0, 0);
+        int wt = gl_arg_int(ctx, argc, argv, 1, 0);
+        int roff = gl_arg_int(ctx, argc, argv, 2, 0);
+        int woff = gl_arg_int(ctx, argc, argv, 3, 0);
+        int size = gl_arg_int(ctx, argc, argv, 4, 0);
+        int rb = gl_bound_buffer(c, rt);
+        int wb = gl_bound_buffer(c, wt);
+        if (rb < 0 || wb < 0 || !c->buffers[rb].data ||
+            !c->buffers[wb].data || roff < 0 || woff < 0 ||
+            size < 0 || roff + size > c->buffers[rb].size ||
+            woff + size > c->buffers[wb].size) {
+            c->error = 0x0501;
+            return JS_UNDEFINED;
+        }
+        memmove(c->buffers[wb].data + woff,
+                c->buffers[rb].data + roff, size);
+        return JS_UNDEFINED;
+    }
+    case GLM_getBufferParameter: {
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
+        int pname = gl_arg_int(ctx, argc, argv, 1, 0);
+        int bidx = gl_bound_buffer(c, target);
+        if (bidx < 0)
+            return JS_NULL;
+        if (pname == 0x8764) /* BUFFER_SIZE */
+            return JS_NewInt32(ctx, c->buffers[bidx].size);
+        if (pname == 0x8765) /* BUFFER_USAGE */
+            return JS_NewInt32(ctx, c->buffers[bidx].usage
+                                        ? c->buffers[bidx]
+                                              .usage
+                                        : 0x88E4);
+        c->error = 0x0500;
+        return JS_NULL;
+    }
+    /* ---- uniform blocks ---- */
+    case GLM_getUniformBlockIndex: {
+        int prog = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                           GLO_PROGRAM)
+                            : -1;
+        const char *name = argc > 1
+                               ? JS_ToCString(ctx, argv[1])
+                               : 0;
+        int found = -1;
+        if (prog >= 0 && prog < GL_MAXOBJ && name)
+            for (i = 0; i < c->programs[prog]->nblocks; i++)
+                if (strcmp(c->programs[prog]->blocks[i].name,
+                           name) == 0)
+                    found = i;
+        if (name)
+            JS_FreeCString(ctx, name);
+        return JS_NewFloat64(ctx,
+                             found < 0 ? 4294967295.0
+                                       : found);
+    }
+    case GLM_uniformBlockBinding: {
+        int prog = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                           GLO_PROGRAM)
+                            : -1;
+        int block = gl_arg_int(ctx, argc, argv, 1, -1);
+        int binding = gl_arg_int(ctx, argc, argv, 2, 0);
+        if (prog >= 0 && prog < GL_MAXOBJ && block >= 0 &&
+            block < c->programs[prog]->nblocks &&
+            binding >= 0 && binding < 8)
+            c->programs[prog]->blocks[block].binding =
+                binding;
+        else
+            c->error = 0x0501;
+        return JS_UNDEFINED;
+    }
+    case GLM_getActiveUniformBlockName: {
+        int prog = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                           GLO_PROGRAM)
+                            : -1;
+        int block = gl_arg_int(ctx, argc, argv, 1, -1);
+        if (prog < 0 || prog >= GL_MAXOBJ || block < 0 ||
+            block >= c->programs[prog]->nblocks)
+            return JS_NULL;
+        return JS_NewString(
+            ctx, c->programs[prog]->blocks[block].name);
+    }
+    case GLM_getActiveUniformBlockParameter: {
+        int prog = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                           GLO_PROGRAM)
+                            : -1;
+        int block = gl_arg_int(ctx, argc, argv, 1, -1);
+        int pname = gl_arg_int(ctx, argc, argv, 2, 0);
+        struct gl_program *p;
+        if (prog < 0 || prog >= GL_MAXOBJ || block < 0 ||
+            block >= c->programs[prog]->nblocks)
+            return JS_NULL;
+        p = c->programs[prog];
+        switch (pname) {
+        case 0x8A3F: /* BINDING */
+            return JS_NewInt32(ctx,
+                               p->blocks[block].binding);
+        case 0x8A40: /* DATA_SIZE */
+            return JS_NewInt32(ctx, p->blocks[block].size);
+        case 0x8A41: /* NAME_LENGTH */
+            return JS_NewInt32(
+                ctx,
+                (int)strlen(p->blocks[block].name) + 1);
+        case 0x8A42: /* ACTIVE_UNIFORMS */
+            return JS_NewInt32(
+                ctx, p->blocks[block].nmembers);
+        case 0x8A43: { /* ACTIVE_UNIFORM_INDICES */
+            int vals[GL_MAXMEMBERS];
+            int base = p->nuniforms, j, k;
+            for (j = 0; j < block; j++)
+                base += p->blocks[j].nmembers;
+            for (k = 0; k < p->blocks[block].nmembers; k++)
+                vals[k] = base + k;
+            return gl_i32arr(ctx, vals,
+                             p->blocks[block].nmembers);
+        }
+        case 0x8A44: /* REFERENCED_BY_VERTEX */
+            return JS_NewBool(ctx, 1);
+        case 0x8A45: /* REFERENCED_BY_FRAGMENT */
+            return JS_NewBool(ctx, 1);
+        default:
+            c->error = 0x0500;
+            return JS_NULL;
+        }
+    }
+    case GLM_getUniformIndices: {
+        int prog = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                           GLO_PROGRAM)
+                            : -1;
+        JSValue arr, lv;
+        int32_t n = 0, j;
+        uint32_t *vals;
+        if (prog < 0 || prog >= GL_MAXOBJ || argc < 2)
+            return JS_NULL;
+        lv = JS_GetPropertyStr(ctx, argv[1], "length");
+        if (!JS_IsException(lv))
+            JS_ToInt32(ctx, &n, lv);
+        JS_FreeValue(ctx, lv);
+        if (n < 0)
+            n = 0;
+        if (n > 256)
+            n = 256;
+        vals = (uint32_t *)malloc(sizeof(uint32_t) *
+                                  (n ? n : 1));
+        for (j = 0; j < n; j++) {
+            JSValue e = JS_GetPropertyUint32(ctx, argv[1], j);
+            const char *name = JS_ToCString(ctx, e);
+            int found = -1, k, base;
+            struct gl_program *p = c->programs[prog];
+            if (name) {
+                for (k = 0; k < p->nuniforms; k++)
+                    if (strcmp(p->uniforms[k].name, name) ==
+                        0)
+                        found = k;
+                base = p->nuniforms;
+                for (i = 0; i < p->nblocks && found < 0;
+                     i++) {
+                    for (k = 0;
+                         k < p->blocks[i].nmembers; k++)
+                        if (strcmp(p->blocks[i]
+                                       .members[k].name,
+                                   name) == 0)
+                            found = base + k;
+                    base += p->blocks[i].nmembers;
+                }
+            }
+            vals[j] = found < 0 ? 4294967295u
+                                : (uint32_t)found;
+            if (name)
+                JS_FreeCString(ctx, name);
+            JS_FreeValue(ctx, e);
+        }
+        arr = gl_typed(ctx, "Uint32Array", vals, n * 4);
+        free(vals);
+        return arr;
+    }
+    case GLM_getActiveUniforms: {
+        int prog = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                           GLO_PROGRAM)
+                            : -1;
+        int pname = gl_arg_int(ctx, argc, argv, 2, 0);
+        float idxf[256];
+        int n = 0, j;
+        int *vals;
+        JSValue arr;
+        struct gl_program *p;
+        if (prog < 0 || prog >= GL_MAXOBJ || argc < 2)
+            return JS_NULL;
+        p = c->programs[prog];
+        n = gl_arg_floats(ctx, argv[1], idxf, 256);
+        if (n < 0)
+            n = 0;
+        vals = (int *)malloc(sizeof(int) * (n ? n : 1));
+        for (j = 0; j < n; j++) {
+            int uidx = (int)idxf[j];
+            int type = 0, arrlen = 1, blockidx = -1;
+            int offset = -1, arrstride = -1, matstride = -1;
+            if (uidx >= 0 && uidx < p->nuniforms) {
+                type = p->uniforms[uidx].type;
+                arrlen = p->uniforms[uidx].arrlen;
+            } else {
+                int base = p->nuniforms;
+                for (i = 0; i < p->nblocks; i++) {
+                    if (uidx >= base &&
+                        uidx < base +
+                                   p->blocks[i].nmembers) {
+                        int k = uidx - base;
+                        type = p->blocks[i].members[k].type;
+                        arrlen =
+                            p->blocks[i].members[k].arrlen;
+                        blockidx = i;
+                        offset =
+                            p->blocks[i].members[k].offset;
+                        arrstride = arrlen > 1 ? 16 : -1;
+                        matstride =
+                            GT_SHAPE(type) >= 4 ? 16 : -1;
+                    }
+                    base += p->blocks[i].nmembers;
+                }
+            }
+            switch (pname) {
+            case 0x8A37: vals[j] = gl_gltype_of(type); break;
+            case 0x8A38: vals[j] = arrlen; break;
+            case 0x8A3A: vals[j] = blockidx; break;
+            case 0x8A3B: vals[j] = offset; break;
+            case 0x8A3C: vals[j] = arrstride; break;
+            case 0x8A3D: vals[j] = matstride; break;
+            case 0x8A3E: vals[j] = 0; break;
+            default: vals[j] = 0; break;
+            }
+        }
+        arr = gl_i32arr(ctx, vals, n);
+        free(vals);
+        return arr;
+    }
+    /* ---- transform feedback ---- */
+    case GLM_transformFeedbackVaryings: {
+        int prog = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                           GLO_PROGRAM)
+                            : -1;
+        int mode = gl_arg_int(ctx, argc, argv, 2, 0x8C8C);
+        JSValue lv;
+        int32_t n = 0, j;
+        struct gl_program *p;
+        if (prog < 0 || prog >= GL_MAXOBJ || argc < 2)
+            return JS_UNDEFINED;
+        p = c->programs[prog];
+        lv = JS_GetPropertyStr(ctx, argv[1], "length");
+        if (!JS_IsException(lv))
+            JS_ToInt32(ctx, &n, lv);
+        JS_FreeValue(ctx, lv);
+        if (n > 8)
+            n = 8;
+        p->tf_nnames = 0;
+        for (j = 0; j < n; j++) {
+            JSValue e = JS_GetPropertyUint32(ctx, argv[1], j);
+            const char *name = JS_ToCString(ctx, e);
+            if (name) {
+                snprintf(p->tf_names[p->tf_nnames],
+                         sizeof p->tf_names[0], "%s", name);
+                p->tf_nnames++;
+                JS_FreeCString(ctx, name);
+            }
+            JS_FreeValue(ctx, e);
+        }
+        p->tf_mode = mode;
+        return JS_UNDEFINED;
+    }
+    case GLM_getTransformFeedbackVarying: {
+        int prog = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                           GLO_PROGRAM)
+                            : -1;
+        int index = gl_arg_int(ctx, argc, argv, 1, -1);
+        JSValue o;
+        struct gl_program *p;
+        if (prog < 0 || prog >= GL_MAXOBJ || index < 0 ||
+            index >= c->programs[prog]->tf_nresolved)
+            return JS_NULL;
+        p = c->programs[prog];
+        o = JS_NewObject(ctx);
+        JS_SetPropertyStr(
+            ctx, o, "name",
+            JS_NewString(ctx, p->tf_names[index]));
+        JS_SetPropertyStr(
+            ctx, o, "type",
+            JS_NewInt32(
+                ctx, gl_gltype_of(p->tf_resolved[index]
+                                      .type)));
+        JS_SetPropertyStr(ctx, o, "size",
+                          JS_NewInt32(ctx, 1));
+        return o;
+    }
+    case GLM_createTransformFeedback:
+        idx = gl_alloc_obj((int *)c->tfobjs,
+                           (int)sizeof(struct gl_tfobj));
+        if (idx < 0)
+            return JS_NULL;
+        memset(&c->tfobjs[idx], 0, sizeof(struct gl_tfobj));
+        c->tfobjs[idx].used = 1;
+        for (i = 0; i < 4; i++)
+            c->tfobjs[idx].bindings[i].buffer = -1;
+        return gl_js_wrap(ctx, GLO_TF, idx);
+    case GLM_bindTransformFeedback:
+        idx = argc > 1 ? gl_js_unwrap(ctx, argv[1],
+                                      GLO_TF) : -1;
+        c->bound_tf = idx >= 0 && idx < GL_MAXOBJ &&
+                              c->tfobjs[idx].used
+                          ? idx : -1;
+        return JS_UNDEFINED;
+    case GLM_deleteTransformFeedback:
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_TF) : -1;
+        if (idx >= 0 && idx < GL_MAXOBJ) {
+            memset(&c->tfobjs[idx], 0,
+                   sizeof(struct gl_tfobj));
+            if (c->bound_tf == idx)
+                c->bound_tf = -1;
+        }
+        return JS_UNDEFINED;
+    case GLM_isTransformFeedback:
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_TF) : -1;
+        return JS_NewBool(ctx, idx >= 0 && idx < GL_MAXOBJ &&
+                                   c->tfobjs[idx].used);
+    case GLM_beginTransformFeedback:
+        c->tf_active = 1;
+        c->tf_paused = 0;
+        c->tf_prim_mode = gl_arg_int(ctx, argc, argv, 0, 0);
+        for (i = 0; i < 4; i++)
+            c->tf_cursor[i] = 0;
+        c->tf_prims_written = 0;
+        return JS_UNDEFINED;
+    case GLM_endTransformFeedback:
+        c->tf_active = 0;
+        c->tf_paused = 0;
+        return JS_UNDEFINED;
+    case GLM_pauseTransformFeedback:
+        if (c->tf_active)
+            c->tf_paused = 1;
+        return JS_UNDEFINED;
+    case GLM_resumeTransformFeedback:
+        if (c->tf_active)
+            c->tf_paused = 0;
+        return JS_UNDEFINED;
+    /* ---- draw/read buffer selection + clearBuffer ---- */
+    case GLM_drawBuffers: {
+        float vals[8];
+        int n = argc > 0 ? gl_arg_floats(ctx, argv[0], vals,
+                                         8)
+                         : 0;
+        int mapped[4];
+        for (i = 0; i < 4; i++)
+            mapped[i] = -1;
+        for (i = 0; i < n && i < 4; i++) {
+            int v = (int)vals[i];
+            if (v >= 0x8CE0 && v <= 0x8CE3)
+                mapped[i] = v - 0x8CE0;
+            else if (v == 0x0405) /* BACK */
+                mapped[i] = 0;
+            else
+                mapped[i] = -1; /* NONE */
+        }
+        if (c->bound_draw_fbo >= 0) {
+            for (i = 0; i < 4; i++)
+                c->fbos[c->bound_draw_fbo].draw_buffers[i] =
+                    mapped[i];
+        } else {
+            c->default_draw_none = mapped[0] < 0;
+        }
+        return JS_UNDEFINED;
+    }
+    case GLM_readBuffer: {
+        int v = gl_arg_int(ctx, argc, argv, 0, 0);
+        int att = v >= 0x8CE0 && v <= 0x8CE3 ? v - 0x8CE0
+                  : v == 0x0405              ? 0
+                                             : -1;
+        if (c->bound_read_fbo >= 0)
+            c->fbos[c->bound_read_fbo].read_buffer = att;
+        return JS_UNDEFINED;
+    }
+    case GLM_clearBufferfv:
+    case GLM_clearBufferiv:
+    case GLM_clearBufferuiv:
+    case GLM_clearBufferfi: {
+        int buffer = gl_arg_int(ctx, argc, argv, 0, 0);
+        int drawbuffer = gl_arg_int(ctx, argc, argv, 1, 0);
+        float vals[4] = { 0, 0, 0, 0 };
+        struct gl_target tgt;
+        int x, y, att;
+        if (magic == GLM_clearBufferfi) {
+            float depth = (float)gl_arg_num(ctx, argc, argv,
+                                            2, 1);
+            int stencil = gl_arg_int(ctx, argc, argv, 3, 0);
+            float saved_d = c->clear_depth;
+            int saved_s = c->clear_stencil;
+            c->clear_depth = depth;
+            c->clear_stencil = stencil;
+            if (gl_get_target(c, &tgt))
+                gl_clear_impl(c, &tgt, 0x0100 | 0x0400);
+            c->clear_depth = saved_d;
+            c->clear_stencil = saved_s;
+            return JS_UNDEFINED;
+        }
+        if (argc > 2) {
+            if (magic == GLM_clearBufferiv ||
+                magic == GLM_clearBufferuiv) {
+                const unsigned char *bytes;
+                JSValue freeme = JS_UNDEFINED;
+                int len = gl_arg_bytes(ctx, argv[2], &bytes,
+                                       &freeme);
+                int ch;
+                if (len >= 4)
+                    for (ch = 0; ch < 4 && ch * 4 < len;
+                         ch++) {
+                        int32_t v;
+                        memcpy(&v, bytes + ch * 4, 4);
+                        vals[ch] = (float)v;
+                    }
+                if (!JS_IsUndefined(freeme))
+                    JS_FreeValue(ctx, freeme);
+            } else
+                gl_arg_floats(ctx, argv[2], vals, 4);
+        }
+        if (!gl_get_target(c, &tgt))
+            return JS_UNDEFINED;
+        if (buffer == 0x1801) { /* DEPTH */
+            float saved = c->clear_depth;
+            c->clear_depth = vals[0];
+            gl_clear_impl(c, &tgt, 0x0100);
+            c->clear_depth = saved;
+            return JS_UNDEFINED;
+        }
+        if (buffer == 0x1802) { /* STENCIL */
+            int saved = c->clear_stencil;
+            c->clear_stencil = (int)vals[0];
+            gl_clear_impl(c, &tgt, 0x0400);
+            c->clear_stencil = saved;
+            return JS_UNDEFINED;
+        }
+        /* COLOR */
+        if (drawbuffer < 0 || drawbuffer > 3)
+            return JS_UNDEFINED;
+        att = tgt.draw_buffers[drawbuffer];
+        if (att < 0 || att > 3)
+            return JS_UNDEFINED;
+        {
+            int sw = tgt.w * tgt.scale;
+            int sh = tgt.h * tgt.scale;
+            int sx0 = 0, sy0 = 0, sx1 = sw, sy1 = sh;
+            if (c->scissor_test) {
+                sx0 = c->scissor[0] * tgt.scale;
+                sy0 = c->scissor[1] * tgt.scale;
+                sx1 = sx0 + c->scissor[2] * tgt.scale;
+                sy1 = sy0 + c->scissor[3] * tgt.scale;
+                if (sx0 < 0) sx0 = 0;
+                if (sy0 < 0) sy0 = 0;
+                if (sx1 > sw) sx1 = sw;
+                if (sy1 > sh) sy1 = sh;
+            }
+            for (y = sy0; y < sy1; y++)
+                for (x = sx0; x < sx1; x++) {
+                    size_t p = (size_t)y * sw + x;
+                    if (tgt.att[att].idata) {
+                        int ch;
+                        for (ch = 0; ch < 4; ch++)
+                            if (c->color_mask[drawbuffer]
+                                             [ch])
+                                tgt.att[att].idata[p * 4 +
+                                                   ch] =
+                                    (int32_t)vals[ch];
+                    } else if (tgt.att[att].color) {
+                        int ch;
+                        for (ch = 0; ch < 4; ch++) {
+                            float v = vals[ch];
+                            if (!c->color_mask[drawbuffer]
+                                              [ch])
+                                continue;
+                            if (v < 0) v = 0;
+                            if (v > 1) v = 1;
+                            tgt.att[att].color[p * 4 + ch] =
+                                (unsigned char)(v * 255 +
+                                                0.5f);
+                        }
+                    }
+                }
+        }
+        if (!tgt.is_fbo)
+            gl_present(c);
+        return JS_UNDEFINED;
+    }
+    case GLM_blitFramebuffer: {
+        int sx0 = gl_arg_int(ctx, argc, argv, 0, 0);
+        int sy0 = gl_arg_int(ctx, argc, argv, 1, 0);
+        int sx1 = gl_arg_int(ctx, argc, argv, 2, 0);
+        int sy1 = gl_arg_int(ctx, argc, argv, 3, 0);
+        int dx0 = gl_arg_int(ctx, argc, argv, 4, 0);
+        int dy0 = gl_arg_int(ctx, argc, argv, 5, 0);
+        int dx1 = gl_arg_int(ctx, argc, argv, 6, 0);
+        int dy1 = gl_arg_int(ctx, argc, argv, 7, 0);
+        int mask = gl_arg_int(ctx, argc, argv, 8, 0x4000);
+        int filter = gl_arg_int(ctx, argc, argv, 9, 0x2600);
+        struct gl_target rt, dt;
+        int x, y, dw = dx1 - dx0, dh = dy1 - dy0;
+        if (!gl_get_read_target(c, &rt) ||
+            !gl_get_target(c, &dt) || dw == 0 || dh == 0)
+            return JS_UNDEFINED;
+        for (y = 0; y < (dh < 0 ? -dh : dh); y++)
+            for (x = 0; x < (dw < 0 ? -dw : dw); x++) {
+                int ddx = dx0 + (dw < 0 ? -x : x);
+                int ddy = dy0 + (dh < 0 ? -y : y);
+                float fu = dw != 0
+                               ? (float)x / (dw < 0 ? -dw
+                                                    : dw)
+                               : 0;
+                float fv = dh != 0
+                               ? (float)y / (dh < 0 ? -dh
+                                                    : dh)
+                               : 0;
+                float fsx = sx0 + fu * (sx1 - sx0);
+                float fsy = sy0 + fv * (sy1 - sy0);
+                int ch;
+                if (ddx < 0 || ddy < 0 || ddx >= dt.w ||
+                    ddy >= dt.h)
+                    continue;
+                if (mask & 0x4000) {
+                    int ratt = rt.read_buffer;
+                    int datt = dt.draw_buffers[0];
+                    if (ratt >= 0 && ratt <= 3 &&
+                        datt >= 0 && datt <= 3) {
+                        float fv4[4] = { 0, 0, 0, 1 };
+                        int32_t iv4[4] = { 0, 0, 0, 1 };
+                        int have_i = 0;
+                        if (rt.att[ratt].idata) {
+                            int isx = (int)fsx, isy = (int)fsy;
+                            if (isx < 0) isx = 0;
+                            if (isy < 0) isy = 0;
+                            if (isx >= rt.w) isx = rt.w - 1;
+                            if (isy >= rt.h) isy = rt.h - 1;
+                            for (ch = 0; ch < 4; ch++)
+                                iv4[ch] =
+                                    rt.att[ratt].idata[
+                                        ((size_t)isy *
+                                             rt.scale *
+                                             rt.w * rt.scale +
+                                         isx * rt.scale) *
+                                            4 + ch];
+                            have_i = 1;
+                        } else if (rt.att[ratt].color) {
+                            if (filter == 0x2601 &&
+                                !rt.msaa) {
+                                /* bilinear on stored px */
+                                float gx = fsx * rt.scale -
+                                           0.5f;
+                                float gy = fsy * rt.scale -
+                                           0.5f;
+                                int ix = (int)floorf(gx);
+                                int iy = (int)floorf(gy);
+                                float tx = gx - ix, ty = gy - iy;
+                                int ox, oy;
+                                for (oy = 0; oy < 2; oy++)
+                                    for (ox = 0; ox < 2;
+                                         ox++) {
+                                        int px = ix + ox;
+                                        int py = iy + oy;
+                                        float wgt =
+                                            (ox ? tx : 1 - tx) *
+                                            (oy ? ty : 1 - ty);
+                                        const unsigned char
+                                            *sp;
+                                        if (px < 0) px = 0;
+                                        if (py < 0) py = 0;
+                                        if (px >=
+                                            rt.w * rt.scale)
+                                            px = rt.w *
+                                                     rt.scale -
+                                                 1;
+                                        if (py >=
+                                            rt.h * rt.scale)
+                                            py = rt.h *
+                                                     rt.scale -
+                                                 1;
+                                        sp = rt.att[ratt]
+                                                 .color +
+                                             ((size_t)py *
+                                                  rt.w *
+                                                  rt.scale +
+                                              px) * 4;
+                                        for (ch = 0; ch < 4;
+                                             ch++)
+                                            fv4[ch] +=
+                                                sp[ch] / 255.0f *
+                                                wgt;
+                                    }
+                                fv4[3] = 0;
+                                /* alpha recomputed below */
+                                {
+                                    float a = 0;
+                                    int ix2 = (int)fsx *
+                                              rt.scale;
+                                    int iy2 = (int)fsy *
+                                              rt.scale;
+                                    if (ix2 < 0) ix2 = 0;
+                                    if (iy2 < 0) iy2 = 0;
+                                    if (ix2 >= rt.w * rt.scale)
+                                        ix2 = rt.w * rt.scale -
+                                              1;
+                                    if (iy2 >= rt.h * rt.scale)
+                                        iy2 = rt.h * rt.scale -
+                                              1;
+                                    a = rt.att[ratt].color[
+                                            ((size_t)iy2 *
+                                                 rt.w *
+                                                 rt.scale +
+                                             ix2) * 4 + 3] /
+                                        255.0f;
+                                    fv4[3] = a;
+                                }
+                            } else {
+                                /* nearest / MSAA resolve:
+                                   box average stored px */
+                                int cx = (int)(fsx *
+                                               rt.scale);
+                                int cy = (int)(fsy *
+                                               rt.scale);
+                                int n = rt.msaa ? rt.scale : 1;
+                                int ox, oy, cnt = 0;
+                                fv4[0] = fv4[1] = fv4[2] =
+                                    fv4[3] = 0;
+                                for (oy = 0; oy < n; oy++)
+                                    for (ox = 0; ox < n;
+                                         ox++) {
+                                        int px = cx + ox;
+                                        int py = cy + oy;
+                                        const unsigned char
+                                            *sp;
+                                        if (px < 0 || py < 0 ||
+                                            px >= rt.w *
+                                                      rt.scale ||
+                                            py >= rt.h *
+                                                      rt.scale)
+                                            continue;
+                                        sp = rt.att[ratt]
+                                                 .color +
+                                             ((size_t)py *
+                                                  rt.w *
+                                                  rt.scale +
+                                              px) * 4;
+                                        for (ch = 0; ch < 4;
+                                             ch++)
+                                            fv4[ch] +=
+                                                sp[ch] / 255.0f;
+                                        cnt++;
+                                    }
+                                if (cnt)
+                                    for (ch = 0; ch < 4; ch++)
+                                        fv4[ch] /= cnt;
+                            }
+                        }
+                        if (dt.att[datt].idata) {
+                            int32_t *dp =
+                                dt.att[datt].idata +
+                                ((size_t)ddy * dt.scale *
+                                     dt.w * dt.scale +
+                                 ddx * dt.scale) * 4;
+                            for (ch = 0; ch < 4; ch++)
+                                dp[ch] = have_i
+                                             ? iv4[ch]
+                                             : (int32_t)(
+                                                   fv4[ch] *
+                                                   255);
+                        } else if (dt.att[datt].color) {
+                            int ox, oy;
+                            for (oy = 0; oy < dt.scale; oy++)
+                                for (ox = 0; ox < dt.scale;
+                                     ox++) {
+                                    unsigned char *dp =
+                                        dt.att[datt].color +
+                                        ((size_t)(ddy *
+                                                      dt.scale +
+                                                  oy) *
+                                             dt.w * dt.scale +
+                                         ddx * dt.scale + ox) *
+                                            4;
+                                    for (ch = 0; ch < 4; ch++) {
+                                        float v = have_i
+                                                      ? iv4[ch] /
+                                                            255.0f
+                                                      : fv4[ch];
+                                        if (v < 0) v = 0;
+                                        if (v > 1) v = 1;
+                                        dp[ch] =
+                                            (unsigned char)(
+                                                v * 255 + 0.5f);
+                                    }
+                                }
+                        }
+                    }
+                }
+                if ((mask & 0x0100) && rt.depth && dt.depth) {
+                    int isx = (int)fsx, isy = (int)fsy;
+                    if (isx < 0) isx = 0;
+                    if (isy < 0) isy = 0;
+                    if (isx >= rt.w) isx = rt.w - 1;
+                    if (isy >= rt.h) isy = rt.h - 1;
+                    dt.depth[(size_t)ddy * dt.scale * dt.w *
+                                 dt.scale +
+                             ddx * dt.scale] =
+                        rt.depth[(size_t)isy * rt.scale *
+                                     rt.w * rt.scale +
+                                 isx * rt.scale];
+                }
+                if ((mask & 0x0400) && rt.stencil &&
+                    dt.stencil) {
+                    int isx = (int)fsx, isy = (int)fsy;
+                    if (isx < 0) isx = 0;
+                    if (isy < 0) isy = 0;
+                    if (isx >= rt.w) isx = rt.w - 1;
+                    if (isy >= rt.h) isy = rt.h - 1;
+                    dt.stencil[(size_t)ddy * dt.scale *
+                                   dt.w * dt.scale +
+                               ddx * dt.scale] =
+                        rt.stencil[(size_t)isy * rt.scale *
+                                       rt.w * rt.scale +
+                                   isx * rt.scale];
+                }
+            }
+        if (!dt.is_fbo)
+            gl_present(c);
+        return JS_UNDEFINED;
+    }
+    case GLM_invalidateFramebuffer:
+    case GLM_invalidateSubFramebuffer:
+        return JS_UNDEFINED; /* no-op (stated) */
+    case GLM_getInternalformatParameter: {
+        int pname = gl_arg_int(ctx, argc, argv, 2, 0);
+        if (pname == 0x80A9) { /* SAMPLES */
+            int v[2] = { 4, 2 };
+            return gl_i32arr(ctx, v, 2);
+        }
+        c->error = 0x0500;
+        return JS_NULL;
+    }
+    /* ---- samplers ---- */
+    case GLM_createSampler:
+        idx = gl_alloc_obj((int *)c->samplers,
+                           (int)sizeof(struct gl_sampler));
+        if (idx < 0)
+            return JS_NULL;
+        memset(&c->samplers[idx], 0,
+               sizeof(struct gl_sampler));
+        c->samplers[idx].used = 1;
+        c->samplers[idx].min_filter = 0x2702;
+        c->samplers[idx].mag_filter = 0x2601;
+        c->samplers[idx].wrap_s = 0x2901;
+        c->samplers[idx].wrap_t = 0x2901;
+        c->samplers[idx].wrap_r = 0x2901;
+        c->samplers[idx].min_lod = -1000;
+        c->samplers[idx].max_lod = 1000;
+        return gl_js_wrap(ctx, GLO_SAMPLER, idx);
+    case GLM_bindSampler: {
+        int unit = gl_arg_int(ctx, argc, argv, 0, -1);
+        idx = argc > 1 ? gl_js_unwrap(ctx, argv[1],
+                                      GLO_SAMPLER) : -1;
+        if (unit >= 0 && unit < 8)
+            c->bound_sampler[unit] = idx;
+        else
+            c->error = 0x0501;
+        return JS_UNDEFINED;
+    }
+    case GLM_deleteSampler:
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_SAMPLER) : -1;
+        if (idx >= 0 && idx < GL_MAXOBJ) {
+            memset(&c->samplers[idx], 0,
+                   sizeof(struct gl_sampler));
+            for (i = 0; i < 8; i++)
+                if (c->bound_sampler[i] == idx)
+                    c->bound_sampler[i] = -1;
+        }
+        return JS_UNDEFINED;
+    case GLM_isSampler:
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_SAMPLER) : -1;
+        return JS_NewBool(ctx, idx >= 0 && idx < GL_MAXOBJ &&
+                                   c->samplers[idx].used);
+    case GLM_samplerParameteri:
+    case GLM_samplerParameterf: {
+        int pname = gl_arg_int(ctx, argc, argv, 1, 0);
+        int v = gl_arg_int(ctx, argc, argv, 2, 0);
+        double fv = gl_arg_num(ctx, argc, argv, 2, 0);
+        struct gl_sampler *sm;
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_SAMPLER) : -1;
+        if (idx < 0 || idx >= GL_MAXOBJ)
+            return JS_UNDEFINED;
+        sm = &c->samplers[idx];
+        switch (pname) {
+        case 0x2801: sm->min_filter = v; break;
+        case 0x2800: sm->mag_filter = v; break;
+        case 0x2802: sm->wrap_s = v; break;
+        case 0x2803: sm->wrap_t = v; break;
+        case 0x8072: sm->wrap_r = v; break;
+        case 0x813A: sm->min_lod = (float)fv; break;
+        case 0x813B: sm->max_lod = (float)fv; break;
+        default: break;
+        }
+        return JS_UNDEFINED;
+    }
+    case GLM_getSamplerParameter: {
+        int pname = gl_arg_int(ctx, argc, argv, 1, 0);
+        struct gl_sampler *sm;
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_SAMPLER) : -1;
+        if (idx < 0 || idx >= GL_MAXOBJ)
+            return JS_NULL;
+        sm = &c->samplers[idx];
+        switch (pname) {
+        case 0x2801: return JS_NewInt32(ctx, sm->min_filter);
+        case 0x2800: return JS_NewInt32(ctx, sm->mag_filter);
+        case 0x2802: return JS_NewInt32(ctx, sm->wrap_s);
+        case 0x2803: return JS_NewInt32(ctx, sm->wrap_t);
+        case 0x8072: return JS_NewInt32(ctx, sm->wrap_r);
+        case 0x813A:
+            return JS_NewFloat64(ctx, sm->min_lod);
+        case 0x813B:
+            return JS_NewFloat64(ctx, sm->max_lod);
+        default: return JS_NULL;
+        }
+    }
+    /* ---- queries ---- */
+    case GLM_createQuery:
+        idx = gl_alloc_obj((int *)c->queries,
+                           (int)sizeof(struct gl_query));
+        if (idx < 0)
+            return JS_NULL;
+        memset(&c->queries[idx], 0,
+               sizeof(struct gl_query));
+        c->queries[idx].used = 1;
+        return gl_js_wrap(ctx, GLO_QUERY, idx);
+    case GLM_beginQuery: {
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
+        int slot = target == 0x8C88 ? 2 : 0;
+        idx = argc > 1 ? gl_js_unwrap(ctx, argv[1],
+                                      GLO_QUERY) : -1;
+        if (idx < 0 || idx >= GL_MAXOBJ)
+            return JS_UNDEFINED;
+        c->queries[idx].target = target;
+        c->queries[idx].active = 1;
+        c->queries[idx].result = 0;
+        c->active_query[slot] = idx;
+        if (slot == 0 || slot == 1)
+            c->query_samples = 0;
+        return JS_UNDEFINED;
+    }
+    case GLM_endQuery: {
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
+        int slot = target == 0x8C88 ? 2 : 0;
+        idx = c->active_query[slot];
+        if (idx >= 0 && idx < GL_MAXOBJ) {
+            c->queries[idx].active = 0;
+            c->queries[idx].result =
+                slot == 2 ? c->tf_prims_written
+                          : c->query_samples;
+            c->active_query[slot] = -1;
+        }
+        return JS_UNDEFINED;
+    }
+    case GLM_deleteQuery:
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_QUERY) : -1;
+        if (idx >= 0 && idx < GL_MAXOBJ)
+            memset(&c->queries[idx], 0,
+                   sizeof(struct gl_query));
+        return JS_UNDEFINED;
+    case GLM_isQuery:
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_QUERY) : -1;
+        return JS_NewBool(ctx, idx >= 0 && idx < GL_MAXOBJ &&
+                                   c->queries[idx].used);
+    case GLM_getQuery: {
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
+        int pname = gl_arg_int(ctx, argc, argv, 1, 0);
+        int slot = target == 0x8C88 ? 2 : 0;
+        if (pname == 0x8865) /* CURRENT_QUERY */
+            return gl_wrap_or_null(ctx, GLO_QUERY,
+                                   c->active_query[slot]);
+        return JS_NULL;
+    }
+    case GLM_getQueryParameter: {
+        int pname = gl_arg_int(ctx, argc, argv, 1, 0);
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_QUERY) : -1;
+        if (idx < 0 || idx >= GL_MAXOBJ)
+            return JS_NULL;
+        if (pname == 0x8867) /* QUERY_RESULT_AVAILABLE */
+            return JS_NewBool(ctx, 1);
+        if (pname == 0x8866) /* QUERY_RESULT */
+            return JS_NewFloat64(
+                ctx, (double)c->queries[idx].result);
+        return JS_NULL;
+    }
+    /* ---- sync ---- */
+    case GLM_fenceSync:
+        idx = gl_alloc_obj((int *)c->syncs,
+                           (int)sizeof(struct gl_sync));
+        if (idx < 0)
+            return JS_NULL;
+        c->syncs[idx].used = 1;
+        return gl_js_wrap(ctx, GLO_SYNC, idx);
+    case GLM_isSync:
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_SYNC) : -1;
+        return JS_NewBool(ctx, idx >= 0 && idx < GL_MAXOBJ &&
+                                   c->syncs[idx].used);
+    case GLM_deleteSync:
+        idx = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                      GLO_SYNC) : -1;
+        if (idx >= 0 && idx < GL_MAXOBJ)
+            c->syncs[idx].used = 0;
+        return JS_UNDEFINED;
+    case GLM_clientWaitSync:
+        /* software pipeline is synchronous: always
+           already signaled (stated) */
+        return JS_NewInt32(ctx, 0x911A);
+    case GLM_waitSync:
+        return JS_UNDEFINED;
+    case GLM_getSyncParameter: {
+        int pname = gl_arg_int(ctx, argc, argv, 1, 0);
+        switch (pname) {
+        case 0x9112: return JS_NewInt32(ctx, 0x9113);
+        case 0x9114: return JS_NewInt32(ctx, 0x9115);
+        case 0x9113: return JS_NewInt32(ctx, 0x911A);
+        case 0x9115: return JS_NewInt32(ctx, 0);
+        default: return JS_NULL;
+        }
+    }
+    /* ---- indexed queries / frag data / per-buffer ---- */
+    case GLM_getIndexedParameter: {
+        int target = gl_arg_int(ctx, argc, argv, 0, 0);
+        int index = gl_arg_int(ctx, argc, argv, 1, 0);
+        if (target == 0x8A28 && index >= 0 && index < 8)
+            return gl_wrap_or_null(
+                ctx, GLO_BUFFER,
+                c->uniform_bindings[index].buffer);
+        if (target == 0x8A29 && index >= 0 && index < 8)
+            return JS_NewInt32(
+                ctx, c->uniform_bindings[index].offset);
+        if (target == 0x8A2A && index >= 0 && index < 8)
+            return JS_NewInt32(
+                ctx, c->uniform_bindings[index].size);
+        if (target == 0x8C8F && index >= 0 && index < 4) {
+            int b = c->bound_tf >= 0
+                        ? c->tfobjs[c->bound_tf]
+                              .bindings[index].buffer
+                        : c->tf_bindings[index].buffer;
+            return gl_wrap_or_null(ctx, GLO_BUFFER, b);
+        }
+        if (target == 0x8C90 && index >= 0 && index < 4) {
+            int v = c->bound_tf >= 0
+                        ? c->tfobjs[c->bound_tf]
+                              .bindings[index].offset
+                        : c->tf_bindings[index].offset;
+            return JS_NewInt32(ctx, v);
+        }
+        if (target == 0x8C91 && index >= 0 && index < 4) {
+            int v = c->bound_tf >= 0
+                        ? c->tfobjs[c->bound_tf]
+                              .bindings[index].size
+                        : c->tf_bindings[index].size;
+            return JS_NewInt32(ctx, v);
+        }
+        c->error = 0x0500;
+        return JS_NULL;
+    }
+    case GLM_getFragDataLocation: {
+        int prog = argc > 0 ? gl_js_unwrap(ctx, argv[0],
+                                           GLO_PROGRAM)
+                            : -1;
+        const char *name = argc > 1
+                               ? JS_ToCString(ctx, argv[1])
+                               : 0;
+        int found = -1;
+        if (prog >= 0 && prog < GL_MAXOBJ && name) {
+            struct gl_shader *fs =
+                c->programs[prog]->fs >= 0
+                    ? c->shaders[c->programs[prog]->fs]
+                    : 0;
+            if (fs)
+                for (i = 0; i < fs->nfragouts; i++)
+                    if (strcmp(fs->fragouts[i].name,
+                               name) == 0)
+                        found = fs->fragouts[i].location;
+        }
+        if (name)
+            JS_FreeCString(ctx, name);
+        return JS_NewInt32(ctx, found);
+    }
+    case GLM_blendFunci:
+    case GLM_blendEquationi:
+    case GLM_blendFuncSeparatei:
+    case GLM_blendEquationSeparatei:
+    case GLM_colorMaski:
+    case GLM_enablei:
+    case GLM_disablei:
+    case GLM_isEnabledi: {
+        int buf = gl_arg_int(ctx, argc, argv, 0, -1);
+        if (magic == GLM_enablei || magic == GLM_disablei ||
+            magic == GLM_isEnabledi) {
+            int cap = gl_arg_int(ctx, argc, argv, 1, 0);
+            if (cap == 0x0BE2) {
+                if (magic == GLM_isEnabledi)
+                    return JS_NewBool(ctx, c->blend);
+                c->blend = magic == GLM_enablei;
+                return JS_UNDEFINED;
+            }
+            if (magic == GLM_isEnabledi)
+                return JS_NewBool(ctx, 0);
+            return JS_UNDEFINED;
+        }
+        if (buf < 0 || buf > 3) {
+            c->error = 0x0501;
+            return JS_UNDEFINED;
+        }
+        if (magic == GLM_blendFunci) {
+            c->blend_src[buf] =
+                gl_arg_int(ctx, argc, argv, 1, 1);
+            c->blend_dst[buf] =
+                gl_arg_int(ctx, argc, argv, 2, 0);
+            c->blend_src_a[buf] = c->blend_src[buf];
+            c->blend_dst_a[buf] = c->blend_dst[buf];
+        } else if (magic == GLM_blendFuncSeparatei) {
+            c->blend_src[buf] =
+                gl_arg_int(ctx, argc, argv, 1, 1);
+            c->blend_dst[buf] =
+                gl_arg_int(ctx, argc, argv, 2, 0);
+            c->blend_src_a[buf] =
+                gl_arg_int(ctx, argc, argv, 3, 1);
+            c->blend_dst_a[buf] =
+                gl_arg_int(ctx, argc, argv, 4, 0);
+        } else if (magic == GLM_blendEquationi) {
+            c->blend_eq[buf] =
+                gl_arg_int(ctx, argc, argv, 1, 0x8006);
+            c->blend_eq_a[buf] = c->blend_eq[buf];
+        } else if (magic == GLM_blendEquationSeparatei) {
+            c->blend_eq[buf] =
+                gl_arg_int(ctx, argc, argv, 1, 0x8006);
+            c->blend_eq_a[buf] =
+                gl_arg_int(ctx, argc, argv, 2, 0x8006);
+        } else if (magic == GLM_colorMaski) {
+            for (i = 0; i < 4; i++)
+                c->color_mask[buf][i] =
+                    gl_arg_bool(ctx, argc, argv, 1 + i);
+        }
+        return JS_UNDEFINED;
+    }
+    default:
+        c->error = 0x0500;
+        return JS_UNDEFINED;
+    }
 }
 
 static const struct { const char *name; int value; }
@@ -6382,6 +11138,239 @@ gl_constants[] = {
     { 0, 0 }
 };
 
+/* WebGL2-only constants (installed on the webgl2
+   prototype only) */
+static const struct { const char *name; int value; }
+gl_constants2[] = {
+    { "READ_BUFFER", 0x0C02 },
+    { "UNPACK_ROW_LENGTH", 0x0CF2 },
+    { "UNPACK_SKIP_ROWS", 0x0CF3 },
+    { "UNPACK_SKIP_PIXELS", 0x0CF4 },
+    { "PACK_ROW_LENGTH", 0x0D02 },
+    { "PACK_SKIP_ROWS", 0x0D03 },
+    { "PACK_SKIP_PIXELS", 0x0D04 },
+    { "COLOR", 0x1800 }, { "DEPTH", 0x1801 },
+    { "STENCIL", 0x1802 },
+    { "RED", 0x1903 }, { "RGB8", 0x8051 },
+    { "RGBA8", 0x8058 }, { "RGB10_A2", 0x8059 },
+    { "TEXTURE_BINDING_3D", 0x806A },
+    { "UNPACK_SKIP_IMAGES", 0x806D },
+    { "UNPACK_IMAGE_HEIGHT", 0x806E },
+    { "TEXTURE_3D", 0x806F },
+    { "TEXTURE_WRAP_R", 0x8072 },
+    { "MAX_3D_TEXTURE_SIZE", 0x8073 },
+    { "UNSIGNED_INT_2_10_10_10_REV", 0x8368 },
+    { "MAX_ELEMENTS_VERTICES", 0x80E8 },
+    { "MAX_ELEMENTS_INDICES", 0x80E9 },
+    { "TEXTURE_MIN_LOD", 0x813A },
+    { "TEXTURE_MAX_LOD", 0x813B },
+    { "TEXTURE_BASE_LEVEL", 0x813C },
+    { "TEXTURE_MAX_LEVEL", 0x813D },
+    { "MIN", 0x8007 }, { "MAX", 0x8008 },
+    { "DEPTH_COMPONENT24", 0x81A6 },
+    { "MAX_TEXTURE_LOD_BIAS", 0x84FD },
+    { "TEXTURE_COMPARE_MODE", 0x884C },
+    { "TEXTURE_COMPARE_FUNC", 0x884D },
+    { "CURRENT_QUERY", 0x8865 },
+    { "QUERY_RESULT", 0x8866 },
+    { "QUERY_RESULT_AVAILABLE", 0x8867 },
+    { "STREAM_READ", 0x88E1 }, { "STREAM_COPY", 0x88E2 },
+    { "STATIC_READ", 0x88E5 }, { "STATIC_COPY", 0x88E6 },
+    { "DYNAMIC_READ", 0x88E9 }, { "DYNAMIC_COPY", 0x88EA },
+    { "MAX_DRAW_BUFFERS", 0x8824 },
+    { "DRAW_BUFFER0", 0x8825 }, { "DRAW_BUFFER1", 0x8826 },
+    { "DRAW_BUFFER2", 0x8827 }, { "DRAW_BUFFER3", 0x8828 },
+    { "DRAW_BUFFER4", 0x8829 }, { "DRAW_BUFFER5", 0x882A },
+    { "DRAW_BUFFER6", 0x882B }, { "DRAW_BUFFER7", 0x882C },
+    { "DRAW_BUFFER8", 0x882D }, { "DRAW_BUFFER9", 0x882E },
+    { "DRAW_BUFFER10", 0x882F }, { "DRAW_BUFFER11", 0x8830 },
+    { "DRAW_BUFFER12", 0x8831 }, { "DRAW_BUFFER13", 0x8832 },
+    { "DRAW_BUFFER14", 0x8833 }, { "DRAW_BUFFER15", 0x8834 },
+    { "MAX_FRAGMENT_UNIFORM_COMPONENTS", 0x8B49 },
+    { "MAX_VERTEX_UNIFORM_COMPONENTS", 0x8B4A },
+    { "SAMPLER_3D", 0x8B5F },
+    { "SAMPLER_2D_SHADOW", 0x8B62 },
+    { "FRAGMENT_SHADER_DERIVATIVE_HINT", 0x8B8B },
+    { "PIXEL_PACK_BUFFER", 0x88EB },
+    { "PIXEL_UNPACK_BUFFER", 0x88EC },
+    { "PIXEL_PACK_BUFFER_BINDING", 0x88ED },
+    { "PIXEL_UNPACK_BUFFER_BINDING", 0x88EF },
+    { "FLOAT_MAT2x3", 0x8B65 }, { "FLOAT_MAT2x4", 0x8B66 },
+    { "FLOAT_MAT3x2", 0x8B67 }, { "FLOAT_MAT3x4", 0x8B68 },
+    { "FLOAT_MAT4x2", 0x8B69 }, { "FLOAT_MAT4x3", 0x8B6A },
+    { "SRGB", 0x8C40 }, { "SRGB8", 0x8C41 },
+    { "SRGB8_ALPHA8", 0x8C43 },
+    { "COMPARE_REF_TO_TEXTURE", 0x884E },
+    { "RGBA32F", 0x8814 }, { "RGB32F", 0x8815 },
+    { "RGBA16F", 0x881A }, { "RGB16F", 0x881B },
+    { "VERTEX_ATTRIB_ARRAY_INTEGER", 0x88FD },
+    { "MAX_ARRAY_TEXTURE_LAYERS", 0x88FF },
+    { "MIN_PROGRAM_TEXEL_OFFSET", 0x8904 },
+    { "MAX_PROGRAM_TEXEL_OFFSET", 0x8905 },
+    { "MAX_VARYING_COMPONENTS", 0x8B4B },
+    { "TEXTURE_2D_ARRAY", 0x8C1A },
+    { "TEXTURE_BINDING_2D_ARRAY", 0x8C1D },
+    { "R11F_G11F_B10F", 0x8C3A },
+    { "UNSIGNED_INT_10F_11F_11F_REV", 0x8C3B },
+    { "RGB9_E5", 0x8C3D },
+    { "UNSIGNED_INT_5_9_9_9_REV", 0x8C3E },
+    { "TRANSFORM_FEEDBACK_BUFFER_MODE", 0x8C7F },
+    { "MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS",
+      0x8C80 },
+    { "TRANSFORM_FEEDBACK_VARYINGS", 0x8C83 },
+    { "TRANSFORM_FEEDBACK_BUFFER_START", 0x8C84 },
+    { "TRANSFORM_FEEDBACK_BUFFER_SIZE", 0x8C85 },
+    { "TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN", 0x8C88 },
+    { "RASTERIZER_DISCARD", 0x8C89 },
+    { "MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS",
+      0x8C8A },
+    { "MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS", 0x8C8B },
+    { "INTERLEAVED_ATTRIBS", 0x8C8C },
+    { "SEPARATE_ATTRIBS", 0x8C8D },
+    { "TRANSFORM_FEEDBACK_BUFFER", 0x8C8E },
+    { "TRANSFORM_FEEDBACK_BUFFER_BINDING", 0x8C8F },
+    { "RGBA32UI", 0x8D70 }, { "RGB32UI", 0x8D71 },
+    { "RGBA16UI", 0x8D76 }, { "RGB16UI", 0x8D77 },
+    { "RGBA8UI", 0x8D7C }, { "RGB8UI", 0x8D7D },
+    { "RGBA32I", 0x8D82 }, { "RGB32I", 0x8D83 },
+    { "RGBA16I", 0x8D88 }, { "RGB16I", 0x8D89 },
+    { "RGBA8I", 0x8D8E }, { "RGB8I", 0x8D8F },
+    { "RED_INTEGER", 0x8D94 }, { "RGB_INTEGER", 0x8D98 },
+    { "RGBA_INTEGER", 0x8D99 },
+    { "SAMPLER_2D_ARRAY", 0x8DC1 },
+    { "SAMPLER_2D_ARRAY_SHADOW", 0x8DC4 },
+    { "SAMPLER_CUBE_SHADOW", 0x8DC5 },
+    { "UNSIGNED_INT_VEC2", 0x8DC6 },
+    { "UNSIGNED_INT_VEC3", 0x8DC7 },
+    { "UNSIGNED_INT_VEC4", 0x8DC8 },
+    { "INT_SAMPLER_2D", 0x8DCA },
+    { "INT_SAMPLER_3D", 0x8DCB },
+    { "INT_SAMPLER_CUBE", 0x8DCC },
+    { "INT_SAMPLER_2D_ARRAY", 0x8DCF },
+    { "UNSIGNED_INT_SAMPLER_2D", 0x8DD2 },
+    { "UNSIGNED_INT_SAMPLER_3D", 0x8DD3 },
+    { "UNSIGNED_INT_SAMPLER_CUBE", 0x8DD4 },
+    { "UNSIGNED_INT_SAMPLER_2D_ARRAY", 0x8DD7 },
+    { "DEPTH_COMPONENT32F", 0x8CAC },
+    { "DEPTH32F_STENCIL8", 0x8CAD },
+    { "FLOAT_32_UNSIGNED_INT_24_8_REV", 0x8DAD },
+    { "FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING", 0x8210 },
+    { "FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE", 0x8211 },
+    { "FRAMEBUFFER_ATTACHMENT_RED_SIZE", 0x8212 },
+    { "FRAMEBUFFER_ATTACHMENT_GREEN_SIZE", 0x8213 },
+    { "FRAMEBUFFER_ATTACHMENT_BLUE_SIZE", 0x8214 },
+    { "FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE", 0x8215 },
+    { "FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE", 0x8216 },
+    { "FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE", 0x8217 },
+    { "FRAMEBUFFER_DEFAULT", 0x8218 },
+    { "DEPTH24_STENCIL8", 0x88F0 },
+    { "UNSIGNED_INT_24_8", 0x84FA },
+    { "DRAW_FRAMEBUFFER_BINDING", 0x8CA6 },
+    { "READ_FRAMEBUFFER", 0x8CA8 },
+    { "DRAW_FRAMEBUFFER", 0x8CA9 },
+    { "READ_FRAMEBUFFER_BINDING", 0x8CAA },
+    { "RENDERBUFFER_SAMPLES", 0x8CAB },
+    { "FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER", 0x8CD4 },
+    { "MAX_COLOR_ATTACHMENTS", 0x8CDF },
+    { "COLOR_ATTACHMENT1", 0x8CE1 },
+    { "COLOR_ATTACHMENT2", 0x8CE2 },
+    { "COLOR_ATTACHMENT3", 0x8CE3 },
+    { "COLOR_ATTACHMENT4", 0x8CE4 },
+    { "COLOR_ATTACHMENT5", 0x8CE5 },
+    { "COLOR_ATTACHMENT6", 0x8CE6 },
+    { "COLOR_ATTACHMENT7", 0x8CE7 },
+    { "COLOR_ATTACHMENT8", 0x8CE8 },
+    { "COLOR_ATTACHMENT9", 0x8CE9 },
+    { "COLOR_ATTACHMENT10", 0x8CEA },
+    { "COLOR_ATTACHMENT11", 0x8CEB },
+    { "COLOR_ATTACHMENT12", 0x8CEC },
+    { "COLOR_ATTACHMENT13", 0x8CED },
+    { "COLOR_ATTACHMENT14", 0x8CEE },
+    { "COLOR_ATTACHMENT15", 0x8CEF },
+    { "FRAMEBUFFER_INCOMPLETE_MULTISAMPLE", 0x8D56 },
+    { "MAX_SAMPLES", 0x8D57 },
+    { "HALF_FLOAT", 0x140B },
+    { "RG", 0x8227 }, { "RG_INTEGER", 0x8228 },
+    { "R8", 0x8229 }, { "RG8", 0x822B },
+    { "R16F", 0x822D }, { "R32F", 0x822E },
+    { "RG16F", 0x822F }, { "RG32F", 0x8230 },
+    { "R8I", 0x8231 }, { "R8UI", 0x8232 },
+    { "R16I", 0x8233 }, { "R16UI", 0x8234 },
+    { "R32I", 0x8235 }, { "R32UI", 0x8236 },
+    { "RG8I", 0x8237 }, { "RG8UI", 0x8238 },
+    { "RG16I", 0x8239 }, { "RG16UI", 0x823A },
+    { "RG32I", 0x823B }, { "RG32UI", 0x823C },
+    { "VERTEX_ARRAY_BINDING", 0x85B5 },
+    { "R8_SNORM", 0x8F94 }, { "RG8_SNORM", 0x8F95 },
+    { "RGB8_SNORM", 0x8F96 }, { "RGBA8_SNORM", 0x8F97 },
+    { "RGB10_A2UI", 0x906F },
+    { "TEXTURE_IMMUTABLE_FORMAT", 0x912F },
+    { "MAX_ELEMENT_INDEX", 0x8D6B },
+    { "TEXTURE_IMMUTABLE_LEVELS", 0x82DF },
+    { "TIMEOUT_IGNORED", -1 },
+    { "MAX_CLIENT_WAIT_TIMEOUT_WEBGL", 0x9247 },
+    { "COPY_READ_BUFFER", 0x8F36 },
+    { "COPY_WRITE_BUFFER", 0x8F37 },
+    { "COPY_READ_BUFFER_BINDING", 0x8F36 },
+    { "COPY_WRITE_BUFFER_BINDING", 0x8F37 },
+    { "UNIFORM_BUFFER", 0x8A11 },
+    { "UNIFORM_BUFFER_BINDING", 0x8A28 },
+    { "UNIFORM_BUFFER_START", 0x8A29 },
+    { "UNIFORM_BUFFER_SIZE", 0x8A2A },
+    { "MAX_VERTEX_UNIFORM_BLOCKS", 0x8A2B },
+    { "MAX_FRAGMENT_UNIFORM_BLOCKS", 0x8A2D },
+    { "MAX_COMBINED_UNIFORM_BLOCKS", 0x8A2E },
+    { "MAX_UNIFORM_BUFFER_BINDINGS", 0x8A2F },
+    { "MAX_UNIFORM_BLOCK_SIZE", 0x8A30 },
+    { "MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS", 0x8A31 },
+    { "MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS",
+      0x8A33 },
+    { "UNIFORM_BUFFER_OFFSET_ALIGNMENT", 0x8A34 },
+    { "ACTIVE_UNIFORM_BLOCKS", 0x8A36 },
+    { "UNIFORM_TYPE", 0x8A37 }, { "UNIFORM_SIZE", 0x8A38 },
+    { "UNIFORM_NAME_LENGTH", 0x8A39 },
+    { "UNIFORM_BLOCK_INDEX", 0x8A3A },
+    { "UNIFORM_OFFSET", 0x8A3B },
+    { "UNIFORM_ARRAY_STRIDE", 0x8A3C },
+    { "UNIFORM_MATRIX_STRIDE", 0x8A3D },
+    { "UNIFORM_IS_ROW_MAJOR", 0x8A3E },
+    { "UNIFORM_BLOCK_BINDING", 0x8A3F },
+    { "UNIFORM_BLOCK_DATA_SIZE", 0x8A40 },
+    { "UNIFORM_BLOCK_NAME_LENGTH", 0x8A41 },
+    { "UNIFORM_BLOCK_ACTIVE_UNIFORMS", 0x8A42 },
+    { "UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES", 0x8A43 },
+    { "UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER",
+      0x8A44 },
+    { "UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER",
+      0x8A45 },
+    { "INVALID_INDEX", -1 },
+    { "MAX_VERTEX_OUTPUT_COMPONENTS", 0x9122 },
+    { "MAX_FRAGMENT_INPUT_COMPONENTS", 0x9125 },
+    { "MAX_SERVER_WAIT_TIMEOUT", 0x9111 },
+    { "OBJECT_TYPE", 0x9112 },
+    { "SYNC_CONDITION", 0x9113 },
+    { "SYNC_STATUS", 0x9114 },
+    { "SYNC_FLAGS", 0x9115 },
+    { "SYNC_FENCE", 0x9116 },
+    { "SYNC_GPU_COMMANDS_COMPLETE", 0x9117 },
+    { "UNSIGNALED", 0x9118 }, { "SIGNALED", 0x9119 },
+    { "ALREADY_SIGNALED", 0x911A },
+    { "TIMEOUT_EXPIRED", 0x911B },
+    { "CONDITION_SATISFIED", 0x911C },
+    { "WAIT_FAILED", 0x911D },
+    { "SYNC_FLUSH_COMMANDS_BIT", 0x00000001 },
+    { "VERTEX_ATTRIB_ARRAY_DIVISOR", 0x88FE },
+    { "ANY_SAMPLES_PASSED", 0x8C2F },
+    { "ANY_SAMPLES_PASSED_CONSERVATIVE", 0x8D6A },
+    { "SAMPLER_BINDING", 0x8919 },
+    { "INT_2_10_10_10_REV", 0x8D9F },
+    { "TRANSFORM_FEEDBACK", 0x8E22 },
+    { "TRANSFORM_FEEDBACK_PAUSED", 0x8E23 },
+    { "TRANSFORM_FEEDBACK_ACTIVE", 0x8E24 },
+    { "TRANSFORM_FEEDBACK_BINDING", 0x8E25 },
+    { 0, 0 }
+};
+
 #define GL_M(name, len) \
     JS_CFUNC_MAGIC_DEF(#name, len, gl_js_method, GLM_##name)
 static const JSCFunctionListEntry gl_js_proto_funcs[] = {
@@ -6448,6 +11437,84 @@ static const JSCFunctionListEntry gl_js_proto_funcs[] = {
     GL_M(stencilOp, 3), GL_M(stencilMask, 1),
     GL_M(clearStencil, 1), GL_M(sampleCoverage, 2),
     GL_M(hint, 2), GL_M(finish, 0), GL_M(flush, 0),
+    GL_M(stencilFuncSeparate, 4),
+    GL_M(stencilOpSeparate, 4),
+    GL_M(stencilMaskSeparate, 2), GL_M(blendColor, 4),
+    GL_M(getBufferParameter, 2), GL_M(getTexParameter, 2),
+    GL_M(copyTexImage2D, 8), GL_M(copyTexSubImage2D, 8),
+    GL_M(compressedTexImage2D, 7),
+    GL_M(compressedTexSubImage2D, 9),
+    GL_M(getFramebufferAttachmentParameter, 3),
+    GL_M(getRenderbufferParameter, 2),
+};
+static const JSCFunctionListEntry gl_js_proto_funcs2[] = {
+    GL_M(createVertexArray, 0), GL_M(bindVertexArray, 1),
+    GL_M(deleteVertexArray, 1), GL_M(isVertexArray, 1),
+    GL_M(drawArraysInstanced, 4),
+    GL_M(drawElementsInstanced, 5),
+    GL_M(drawRangeElements, 6),
+    GL_M(vertexAttribDivisor, 2),
+    GL_M(vertexAttribIPointer, 5),
+    GL_M(vertexAttribI4i, 5), GL_M(vertexAttribI4ui, 5),
+    GL_M(vertexAttribI4iv, 2), GL_M(vertexAttribI4uiv, 2),
+    GL_M(uniform1ui, 2), GL_M(uniform2ui, 3),
+    GL_M(uniform3ui, 4), GL_M(uniform4ui, 5),
+    GL_M(uniform1uiv, 2), GL_M(uniform2uiv, 2),
+    GL_M(uniform3uiv, 2), GL_M(uniform4uiv, 2),
+    GL_M(uniformMatrix2x3fv, 3),
+    GL_M(uniformMatrix3x2fv, 3),
+    GL_M(uniformMatrix2x4fv, 3),
+    GL_M(uniformMatrix4x2fv, 3),
+    GL_M(uniformMatrix3x4fv, 3),
+    GL_M(uniformMatrix4x3fv, 3),
+    GL_M(bindBufferBase, 3), GL_M(bindBufferRange, 5),
+    GL_M(getBufferSubData, 3), GL_M(copyBufferSubData, 5),
+    GL_M(getUniformBlockIndex, 2),
+    GL_M(uniformBlockBinding, 3),
+    GL_M(getActiveUniformBlockParameter, 3),
+    GL_M(getActiveUniformBlockName, 2),
+    GL_M(getUniformIndices, 2), GL_M(getActiveUniforms, 3),
+    GL_M(transformFeedbackVaryings, 3),
+    GL_M(getTransformFeedbackVarying, 2),
+    GL_M(beginTransformFeedback, 1),
+    GL_M(endTransformFeedback, 0),
+    GL_M(pauseTransformFeedback, 0),
+    GL_M(resumeTransformFeedback, 0),
+    GL_M(createTransformFeedback, 0),
+    GL_M(bindTransformFeedback, 2),
+    GL_M(deleteTransformFeedback, 1),
+    GL_M(isTransformFeedback, 1),
+    GL_M(drawBuffers, 1), GL_M(readBuffer, 1),
+    GL_M(clearBufferfv, 3), GL_M(clearBufferiv, 3),
+    GL_M(clearBufferuiv, 3), GL_M(clearBufferfi, 4),
+    GL_M(blitFramebuffer, 10),
+    GL_M(invalidateFramebuffer, 2),
+    GL_M(invalidateSubFramebuffer, 6),
+    GL_M(renderbufferStorageMultisample, 5),
+    GL_M(getInternalformatParameter, 3),
+    GL_M(texImage3D, 10), GL_M(texSubImage3D, 11),
+    GL_M(texStorage2D, 5), GL_M(texStorage3D, 6),
+    GL_M(copyTexSubImage3D, 9),
+    GL_M(framebufferTextureLayer, 5),
+    GL_M(createSampler, 0), GL_M(bindSampler, 2),
+    GL_M(deleteSampler, 1), GL_M(isSampler, 1),
+    GL_M(samplerParameteri, 3), GL_M(samplerParameterf, 3),
+    GL_M(getSamplerParameter, 2),
+    GL_M(createQuery, 0), GL_M(beginQuery, 2),
+    GL_M(endQuery, 1), GL_M(deleteQuery, 1),
+    GL_M(isQuery, 1), GL_M(getQuery, 2),
+    GL_M(getQueryParameter, 2),
+    GL_M(fenceSync, 2), GL_M(isSync, 1),
+    GL_M(deleteSync, 1), GL_M(clientWaitSync, 4),
+    GL_M(waitSync, 3), GL_M(getSyncParameter, 2),
+    GL_M(getIndexedParameter, 2),
+    GL_M(getFragDataLocation, 2),
+    GL_M(blendFunci, 3), GL_M(blendEquationi, 2),
+    GL_M(blendFuncSeparatei, 5),
+    GL_M(blendEquationSeparatei, 3),
+    GL_M(colorMaski, 5), GL_M(enablei, 2),
+    GL_M(disablei, 2), GL_M(isEnabledi, 2),
+    GL_M(depthRange, 2), GL_M(clearDepthf, 1),
 };
 #undef GL_M
 
@@ -6487,18 +11554,51 @@ static JSValue gl_js_illegal_ctor(JSContext *ctx,
     return JS_ThrowTypeError(ctx, "Illegal constructor");
 }
 /* called from jsrun.c class installation */
+static void gl_install_proto(JSContext *ctx, JSValue proto,
+                             int is2)
+{
+    int i;
+    static const JSCFunctionListEntry getters[] = {
+        JS_CGETSET_DEF("drawingBufferWidth",
+                       gl_js_dbw_get, 0),
+        JS_CGETSET_DEF("drawingBufferHeight",
+                       gl_js_dbh_get, 0),
+    };
+    JS_SetPropertyFunctionList(
+        ctx, proto, gl_js_proto_funcs,
+        (int)(sizeof gl_js_proto_funcs /
+              sizeof gl_js_proto_funcs[0]));
+    if (is2)
+        JS_SetPropertyFunctionList(
+            ctx, proto, gl_js_proto_funcs2,
+            (int)(sizeof gl_js_proto_funcs2 /
+                  sizeof gl_js_proto_funcs2[0]));
+    for (i = 0; gl_constants[i].name; i++)
+        JS_SetPropertyStr(
+            ctx, proto, gl_constants[i].name,
+            JS_NewInt32(ctx, gl_constants[i].value));
+    if (is2)
+        for (i = 0; gl_constants2[i].name; i++)
+            JS_SetPropertyStr(
+                ctx, proto, gl_constants2[i].name,
+                JS_NewInt32(ctx, gl_constants2[i].value));
+    JS_SetPropertyFunctionList(ctx, proto, getters, 2);
+}
 void webgl_install_classes(JSContext *ctx, JSRuntime *rt)
 {
     JSClassDef def;
-    JSValue proto, glob, ctor;
+    JSValue proto, proto2, glob, ctor, ctor2;
     int i;
-    static const char *obj_names[7] = {
+    static const char *obj_names[12] = {
         "WebGLBuffer", "WebGLShader", "WebGLProgram",
         "WebGLTexture", "WebGLFramebuffer",
-        "WebGLRenderbuffer", "WebGLUniformLocation"
+        "WebGLRenderbuffer", "WebGLUniformLocation",
+        "WebGLVertexArrayObject",
+        "WebGLTransformFeedback", "WebGLQuery",
+        "WebGLSampler", "WebGLSync"
     };
     glob = JS_GetGlobalObject(ctx);
-    for (i = 0; i < 7; i++) {
+    for (i = 0; i < 12; i++) {
         JS_NewClassID(&gl_js_obj_class[i]);
         memset(&def, 0, sizeof def);
         def.class_name = obj_names[i];
@@ -6510,24 +11610,18 @@ void webgl_install_classes(JSContext *ctx, JSRuntime *rt)
     memset(&def, 0, sizeof def);
     def.class_name = "WebGLRenderingContext";
     JS_NewClass(rt, gl_js_ctx_class, &def);
+    JS_NewClassID(&gl_js_ctx2_class);
+    memset(&def, 0, sizeof def);
+    def.class_name = "WebGL2RenderingContext";
+    JS_NewClass(rt, gl_js_ctx2_class, &def);
+    JS_NewClassID(&gl_js_ext_class);
+    memset(&def, 0, sizeof def);
+    def.class_name = "WebGLExtension";
+    JS_NewClass(rt, gl_js_ext_class, &def);
+    JS_SetClassProto(ctx, gl_js_ext_class,
+                     JS_NewObject(ctx));
     proto = JS_NewObject(ctx);
-    JS_SetPropertyFunctionList(
-        ctx, proto, gl_js_proto_funcs,
-        (int)(sizeof gl_js_proto_funcs /
-              sizeof gl_js_proto_funcs[0]));
-    for (i = 0; gl_constants[i].name; i++)
-        JS_SetPropertyStr(
-            ctx, proto, gl_constants[i].name,
-            JS_NewInt32(ctx, gl_constants[i].value));
-    {
-        static const JSCFunctionListEntry getters[] = {
-            JS_CGETSET_DEF("drawingBufferWidth",
-                           gl_js_dbw_get, 0),
-            JS_CGETSET_DEF("drawingBufferHeight",
-                           gl_js_dbh_get, 0),
-        };
-        JS_SetPropertyFunctionList(ctx, proto, getters, 2);
-    }
+    gl_install_proto(ctx, proto, 0);
     JS_SetClassProto(ctx, gl_js_ctx_class, proto);
     ctor = JS_NewCFunction2(ctx, gl_js_illegal_ctor,
                             "WebGLRenderingContext", 0,
@@ -6536,13 +11630,44 @@ void webgl_install_classes(JSContext *ctx, JSRuntime *rt)
                       JS_DupValue(ctx, proto));
     JS_SetPropertyStr(ctx, glob, "WebGLRenderingContext",
                       ctor);
+    proto2 = JS_NewObject(ctx);
+    gl_install_proto(ctx, proto2, 1);
+    JS_SetClassProto(ctx, gl_js_ctx2_class, proto2);
+    ctor2 = JS_NewCFunction2(ctx, gl_js_illegal_ctor,
+                             "WebGL2RenderingContext", 0,
+                             JS_CFUNC_constructor, 0);
+    JS_SetPropertyStr(ctx, ctor2, "prototype",
+                      JS_DupValue(ctx, proto2));
+    JS_SetPropertyStr(ctx, glob, "WebGL2RenderingContext",
+                      ctor2);
     JS_FreeValue(ctx, glob);
 }
 
-/* getContext('webgl'): canvas element value passed so
-   ctx.canvas can point back */
+static int gl_attr_bool(JSContext *ctx, JSValueConst attrs,
+                        const char *name, int dflt)
+{
+    JSValue v;
+    int r;
+    if (JS_IsUndefined(attrs) || JS_IsNull(attrs))
+        return dflt;
+    v = JS_GetPropertyStr(ctx, attrs, name);
+    if (JS_IsException(v) || JS_IsUndefined(v)) {
+        JS_FreeValue(ctx, v);
+        return dflt;
+    }
+    r = JS_ToBool(ctx, v) > 0;
+    JS_FreeValue(ctx, v);
+    return r;
+}
+/* getContext('webgl'|'webgl2'): canvas element value
+   passed so ctx.canvas can point back. attrs may be
+   undefined. antialias defaults OFF (stated deviation:
+   2x supersampling is opt-in, software raster cost);
+   preserveDrawingBuffer is always true (never auto-
+   cleared, stated). */
 JSValue webgl_get_context(JSContext *ctx, int node,
-                          JSValueConst canvas_el)
+                          JSValueConst canvas_el,
+                          JSValueConst attrs, int is2)
 {
     int i, w = 0, h = 0;
     struct gl_ctx *c;
@@ -6556,7 +11681,20 @@ JSValue webgl_get_context(JSContext *ctx, int node,
     c = gl_ctx_new(node, w, h);
     if (!c)
         return JS_NULL;
-    o = JS_NewObjectClass(ctx, gl_js_ctx_class);
+    c->is2 = is2;
+    c->attr_alpha = gl_attr_bool(ctx, attrs, "alpha", 1);
+    c->attr_depth = gl_attr_bool(ctx, attrs, "depth", 1);
+    c->attr_stencil =
+        gl_attr_bool(ctx, attrs, "stencil", 0);
+    c->attr_antialias =
+        gl_attr_bool(ctx, attrs, "antialias", 0);
+    c->attr_premult = gl_attr_bool(
+        ctx, attrs, "premultipliedAlpha", 1);
+    c->attr_preserve = 1;
+    c->ss = c->attr_antialias ? 2 : 1;
+    gl_ctx_alloc_default(c);
+    o = JS_NewObjectClass(
+        ctx, is2 ? gl_js_ctx2_class : gl_js_ctx_class);
     if (JS_IsException(o)) {
         gl_ctx_free(c);
         return o;
@@ -6571,10 +11709,21 @@ JSValue webgl_get_context(JSContext *ctx, int node,
             gl_js_table[i].ctx = c;
             break;
         }
-    snprintf(msg, sizeof msg, "UI WEBGL node=%d w=%d h=%d",
-             node, c->w, c->h);
+    snprintf(msg, sizeof msg,
+             "UI WEBGL%s node=%d w=%d h=%d aa=%d st=%d",
+             is2 ? "2" : "", node, c->w, c->h,
+             c->attr_antialias, c->attr_stencil);
     js_host_marker(msg);
     return o;
+}
+/* 0 = no GL context on node, 1 = webgl, 2 = webgl2 */
+int webgl_context_kind(int node)
+{
+    int i;
+    for (i = 0; i < GL_MAXCTX; i++)
+        if (gl_js_table[i].ctx && gl_js_table[i].node == node)
+            return gl_js_table[i].ctx->is2 ? 2 : 1;
+    return 0;
 }
 
 int webgl_has_context(int node)
