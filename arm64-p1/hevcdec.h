@@ -1,20 +1,29 @@
-/* hevcdec.h - HEVC/H.265 video decoder, VIDEO-S6.
+/* hevcdec.h - HEVC/H.265 video decoder, VIDEO-S6/S7.
  *
  * Written from ISO/IEC 23008-2.  Scope, stated:
- * Main profile, 8-bit 4:2:0, frame pictures only,
+ * Main / Main 10 / Main Still / RExt profiles,
+ * 8/10/12-bit 4:2:0 / 4:2:2 / 4:4:4 (no separate
+ * colour plane, no monochrome), frame pictures only,
  * I/P/B slices, CTU 16..64, quadtree CU/TU, intra
  * 35 modes + chroma DM, inter partitions incl. AMP,
  * merge / AMVP / temporal MVP, weighted prediction,
  * scaling lists, transform skip, tiles, WPP
  * (entropy coding sync), multiple slice segments,
- * deblocking filter and SAO.  Refused explicitly
- * (never misdecoded): Main 10 / Main 12 / 4:2:2 /
- * 4:4:4 / monochrome, bit depth over 8, PCM mode,
- * range extensions (cross-component prediction,
- * RDPCM, persistent Rice, chroma QP offset list is
- * parsed in PPS extension only when present in the
- * RExt form - refused), dependent slice segments
- * are supported by state inheritance.
+ * deblocking filter and SAO.  HDR10 metadata
+ * (VUI BT.2020/PQ + mastering-display / content-
+ * light-level / alternative-transfer SEI) is
+ * parsed and PQ frames are tone-mapped to SDR
+ * RGB565 on output (stated approximation, see
+ * hevcdec_output).  Refused explicitly (never
+ * misdecoded): monochrome, separate colour plane,
+ * bit depth over 12, PCM mode, range-extension
+ * tools when enabled (cross-component prediction,
+ * RDPCM, persistent Rice, transform-skip rotation/
+ * context, extended precision, high-precision
+ * offsets, CABAC bypass alignment, chroma QP
+ * offset list); disabled RExt flags are accepted.
+ * Dependent slice segments are supported by
+ * state inheritance.
  *
  * Normative constant tables (CABAC context init,
  * diagonal scans, integer transform, deblock
@@ -317,6 +326,12 @@ struct hevc_sps {
     int max_sub_layers;
     int profile_idc, level_idc;
     int chroma_format;
+    int separate_colour;
+    int bit_depth_luma, bit_depth_chroma;
+    int intra_smoothing_disabled;
+    /* VUI colour description (defaults: unspecified) */
+    int vui_full_range;
+    int colour_primaries, transfer_char, matrix_coeffs;
     int width, height;
     int conf_left, conf_right, conf_top, conf_bottom;
     int log2_max_poc_lsb;
@@ -370,15 +385,24 @@ struct hevc_pps {
     int scaling_list_data_present;
     struct hevc_scaling scaling;
     int lists_modification_present;
+    int log2_max_tskip;      /* PPS range ext, def 2 */
+    int sao_scale_luma, sao_scale_chroma;
     int log2_parallel_merge_level;
     int slice_header_extension_present;
 };
 
 /* one DPB picture */
 struct hevc_frame {
-    hevc_u8 y[HEVCDEC_MAXW * HEVCDEC_MAXH];
-    hevc_u8 u[(HEVCDEC_MAXW / 2) * (HEVCDEC_MAXH / 2)];
-    hevc_u8 v[(HEVCDEC_MAXW / 2) * (HEVCDEC_MAXH / 2)];
+    /* sample planes, stride HEVCDEC_MAXW for all
+       components (chroma coded size is
+       pic_w/SubWidthC x pic_h/SubHeightC) */
+    hevc_u16 y[HEVCDEC_MAXW * HEVCDEC_MAXH];
+    hevc_u16 u[HEVCDEC_MAXW * HEVCDEC_MAXH];
+    hevc_u16 v[HEVCDEC_MAXW * HEVCDEC_MAXH];
+    int bit_depth, chroma_format;
+    int full_range, primaries, transfer, matrix;
+    int mastering_max;  /* 0.0001 cd/m2, 0 = absent */
+    int max_cll, max_fall, alt_transfer;
     int poc;
     int pts_ms;
     int w, h;          /* display size */
@@ -486,7 +510,7 @@ struct hevcdec {
     int ctb_ts_to_rs[HEVC_MAXCTU_W * HEVC_MAXCTU_H];
     /* SAO params per CTU */
     hevc_i8 sao_type[2][HEVC_MAXCTU_W * HEVC_MAXCTU_H];
-    hevc_i8 sao_offset[3][HEVC_MAXCTU_W * HEVC_MAXCTU_H][4];
+    hevc_i16 sao_offset[3][HEVC_MAXCTU_W * HEVC_MAXCTU_H][4];
     hevc_i8 sao_eo[2][HEVC_MAXCTU_W * HEVC_MAXCTU_H];
     hevc_i8 sao_band[3][HEVC_MAXCTU_W * HEVC_MAXCTU_H];
     /* per-4x4 block info for current picture */
@@ -504,6 +528,7 @@ struct hevcdec {
     unsigned char blk_flags[HEVC_GW * HEVC_GH];
     unsigned char blk_decoded[HEVC_GW * HEVC_GH];
     hevc_i8 blk_intra_mode[HEVC_GW * HEVC_GH];
+    hevc_i8 blk_chroma_mode[HEVC_GW * HEVC_GH];
     hevc_i16 blk_x[HEVC_GW * HEVC_GH]; /* CU rect */
     hevc_i16 blk_y[HEVC_GW * HEVC_GH];
     unsigned char blk_w[HEVC_GW * HEVC_GH];
@@ -549,14 +574,37 @@ struct hevcdec {
     int cur_intra;
     int last_gt1_flag;
     int cu_intra_mode_c;
+    int cu_chroma_mode_raw;
     int qp_prev_reset;
     int qp_prev_qg;
     int qp_qg_x, qp_qg_y;
     int qp_qg_valid;
     hevc_i16 residual[1024];
     hevc_i16 pred_tmp[64 * 64];
+    hevc_u16 sao_snap[HEVCDEC_MAXW * HEVCDEC_MAXH];
+    /* HDR SEI pending for next picture */
+    int sei_mastering_max, sei_mastering_min;
+    int sei_max_cll, sei_max_fall, sei_alt_transfer;
 };
 
+/* ---------- format helpers ---------- */
+static int hevc_sub_w(const struct hevcdec *d)
+{
+    return d->sps_cur->chroma_format == 3 ? 1 : 2;
+}
+static int hevc_sub_h(const struct hevcdec *d)
+{
+    return d->sps_cur->chroma_format == 1 ? 2 : 1;
+}
+static int hevc_bd(const struct hevcdec *d, int cidx)
+{
+    return cidx ? d->sps_cur->bit_depth_chroma
+                : d->sps_cur->bit_depth_luma;
+}
+static int hevc_maxval(const struct hevcdec *d, int cidx)
+{
+    return (1 << hevc_bd(d, cidx)) - 1;
+}
 static void hevcdec_init(struct hevcdec *d)
 {
     int i;
@@ -578,6 +626,11 @@ static void hevcdec_init(struct hevcdec *d)
     d->pic_started = 0;
     d->err = 0;
     d->vps_profile = 0;
+    d->sei_mastering_max = 0;
+    d->sei_mastering_min = 0;
+    d->sei_max_cll = 0;
+    d->sei_max_fall = 0;
+    d->sei_alt_transfer = -1;
 }
 static void hevcdec_reset(struct hevcdec *d)
 {
@@ -900,8 +953,14 @@ static int hevc_parse_sps(struct hevcdec *d,
     if (tmp.id >= HEVC_MAX_SPS)
         return -2;
     tmp.chroma_format = hevc_br_ue(&b);
+    tmp.separate_colour = 0;
     if (tmp.chroma_format == 3)
-        (void)hevc_br_bit(&b); /* separate colour */
+        tmp.separate_colour = hevc_br_bit(&b);
+    tmp.intra_smoothing_disabled = 0;
+    tmp.vui_full_range = 0;
+    tmp.colour_primaries = 2;
+    tmp.transfer_char = 2;
+    tmp.matrix_coeffs = 2;
     tmp.width = hevc_br_ue(&b);
     tmp.height = hevc_br_ue(&b);
     tmp.conf_left = tmp.conf_right = 0;
@@ -915,12 +974,20 @@ static int hevc_parse_sps(struct hevcdec *d,
     {
         int bd_luma = hevc_br_ue(&b);
         int bd_chroma = hevc_br_ue(&b);
-        if (profile != 1 && profile != 3)
-            return -2; /* Main / Main Still only */
-        if (tmp.chroma_format != 1)
-            return -2; /* 4:2:0 only */
-        if (bd_luma != 0 || bd_chroma != 0)
-            return -2; /* 8-bit only */
+        tmp.bit_depth_luma = bd_luma + 8;
+        tmp.bit_depth_chroma = bd_chroma + 8;
+        /* Main(1) / Main10(2) / Main Still(3) /
+           RExt(4); format limits below are the
+           real gate, profile is not trusted alone */
+        if (profile < 1 || profile > 4)
+            return -2;
+        if (tmp.chroma_format < 1 ||
+            tmp.chroma_format > 3)
+            return -2; /* no monochrome */
+        if (tmp.separate_colour)
+            return -2;
+        if (bd_luma > 4 || bd_chroma > 4)
+            return -2; /* over 12-bit */
     }
     if (tmp.width <= 0 || tmp.height <= 0)
         return -1;
@@ -1001,12 +1068,15 @@ static int hevc_parse_sps(struct hevcdec *d,
         if (hevc_br_bit(&b)) /* overscan */
             (void)hevc_br_bit(&b);
         if (hevc_br_bit(&b)) { /* video signal type */
-            (void)hevc_br_bits(&b, 3);
-            (void)hevc_br_bit(&b);
-            if (hevc_br_bit(&b)) {
-                (void)hevc_br_bits(&b, 8);
-                (void)hevc_br_bits(&b, 8);
-                (void)hevc_br_bits(&b, 8);
+            (void)hevc_br_bits(&b, 3); /* video_format */
+            tmp.vui_full_range = hevc_br_bit(&b);
+            if (hevc_br_bit(&b)) { /* colour descr. */
+                tmp.colour_primaries =
+                    (int)hevc_br_bits(&b, 8);
+                tmp.transfer_char =
+                    (int)hevc_br_bits(&b, 8);
+                tmp.matrix_coeffs =
+                    (int)hevc_br_bits(&b, 8);
             }
         }
         if (hevc_br_bit(&b)) { /* chroma loc */
@@ -1093,15 +1163,38 @@ static int hevc_parse_sps(struct hevcdec *d,
         }
     }
     if (hevc_br_bit(&b)) {
-        /* sps_extension_present: range/multilayer/3d/
-           scc extensions are refused */
+        /* sps_extension_present */
         int range_ext = hevc_br_bit(&b);
         int multilayer = hevc_br_bit(&b);
         int ext_3d = hevc_br_bit(&b);
         int scc = hevc_br_bit(&b);
         (void)hevc_br_bits(&b, 4);
-        if (range_ext || multilayer || ext_3d || scc)
+        if (multilayer || ext_3d || scc)
             return -2;
+        if (range_ext) {
+            int tskip_rot = hevc_br_bit(&b);
+            int tskip_ctx = hevc_br_bit(&b);
+            int imp_rdpcm = hevc_br_bit(&b);
+            int exp_rdpcm = hevc_br_bit(&b);
+            int ext_prec = hevc_br_bit(&b);
+            tmp.intra_smoothing_disabled =
+                hevc_br_bit(&b);
+            int hi_prec_off = hevc_br_bit(&b);
+            int persist_rice = hevc_br_bit(&b);
+            int bypass_align = hevc_br_bit(&b);
+#ifdef HEVC_DEBUG
+            fprintf(stderr, "SPS range ext %d%d%d%d%d%d%d%d%d\n",
+                    tskip_rot, tskip_ctx, imp_rdpcm,
+                    exp_rdpcm, ext_prec,
+                    tmp.intra_smoothing_disabled,
+                    hi_prec_off, persist_rice,
+                    bypass_align);
+#endif
+            if (tskip_rot || tskip_ctx || imp_rdpcm ||
+                exp_rdpcm || ext_prec || hi_prec_off ||
+                persist_rice || bypass_align)
+                return -2; /* enabled RExt tool */
+        }
     }
     if (b.over)
         return -1;
@@ -1191,14 +1284,50 @@ static int hevc_parse_pps(struct hevcdec *d,
     tmp.log2_parallel_merge_level = hevc_br_ue(&b) + 2;
     tmp.slice_header_extension_present =
         hevc_br_bit(&b);
+    tmp.log2_max_tskip = 2;
+    tmp.sao_scale_luma = 0;
+    tmp.sao_scale_chroma = 0;
     if (hevc_br_bit(&b)) {
         int range_ext = hevc_br_bit(&b);
         int multilayer = hevc_br_bit(&b);
         int ext_3d = hevc_br_bit(&b);
         int scc = hevc_br_bit(&b);
         (void)hevc_br_bits(&b, 4);
-        if (range_ext || multilayer || ext_3d || scc)
+        if (multilayer || ext_3d || scc)
             return -2;
+        if (range_ext) {
+            int cross_comp, qp_off_list;
+            tmp.log2_max_tskip = hevc_br_ue(&b) + 2;
+            if (tmp.log2_max_tskip > 5)
+                return -1;
+            cross_comp = hevc_br_bit(&b);
+            qp_off_list = hevc_br_bit(&b);
+            if (qp_off_list) {
+                int depth = hevc_br_ue(&b);
+                int len = hevc_br_ue(&b) + 1;
+                int k;
+                (void)depth;
+                if (len > 6)
+                    return -1;
+                for (k = 0; k < len; k++) {
+                    (void)hevc_br_se(&b);
+                    (void)hevc_br_se(&b);
+                }
+            }
+            tmp.sao_scale_luma = hevc_br_ue(&b);
+            tmp.sao_scale_chroma = hevc_br_ue(&b);
+#ifdef HEVC_DEBUG
+            fprintf(stderr, "PPS range ext tskip %d cross %d qpoff %d sao_scale %d/%d\n",
+                    tmp.log2_max_tskip, cross_comp,
+                    qp_off_list, tmp.sao_scale_luma,
+                    tmp.sao_scale_chroma);
+#endif
+            if (cross_comp || qp_off_list)
+                return -2; /* enabled RExt tool */
+            if (tmp.sao_scale_luma > 4 ||
+                tmp.sao_scale_chroma > 4)
+                return -1;
+        }
     }
     if (b.over)
         return -1;
@@ -1221,9 +1350,11 @@ static int hevc_setup_picture(struct hevcdec *d,
     d->pic_w = sps->width;
     d->pic_h = sps->height;
     d->out_w = sps->width -
-               (sps->conf_left + sps->conf_right) * 2;
+               (sps->conf_left + sps->conf_right) *
+                   (sps->chroma_format == 3 ? 1 : 2);
     d->out_h = sps->height -
-               (sps->conf_top + sps->conf_bottom) * 2;
+               (sps->conf_top + sps->conf_bottom) *
+                   (sps->chroma_format == 1 ? 2 : 1);
     if (d->out_w <= 0 || d->out_h <= 0)
         return -1;
     d->ctb_size = 1 << sps->log2_ctb;
@@ -1465,8 +1596,8 @@ static int hevc_parse_slice_header(
                 HEVC_FAIL1;
     if (pps->output_flag_present)
         (void)hevc_br_bit(&b); /* pic_output_flag */
-    if (sps->chroma_format == 3)
-        (void)hevc_br_bits(&b, 2);
+    if (sps->separate_colour)
+        (void)hevc_br_bits(&b, 2); /* colour_plane_id */
     sh->num_lt = 0;
     sh->rps.num_negative = 0;
     sh->rps.num_positive = 0;
@@ -1657,16 +1788,22 @@ static int hevc_parse_slice_header(
                             sh->chroma_weight[list]
                                              [ref][c] +=
                                 hevc_br_se(&b);
-                            sh->chroma_offset[list]
-                                             [ref][c] =
-                                hevc_br_se(&b) *
-                                    (128 >>
-                                     sh->chroma_log2_weight_denom) -
-                                ((128 *
-                                  sh->chroma_weight[list]
-                                                   [ref][c]) >>
-                                 sh->chroma_log2_weight_denom) +
-                                128;
+                            {
+                                int ctr = 1 <<
+                                    (d->sps_cur
+                                         ->bit_depth_chroma -
+                                     1);
+                                sh->chroma_offset[list]
+                                                 [ref][c] =
+                                    hevc_br_se(&b) *
+                                        (ctr >>
+                                         sh->chroma_log2_weight_denom) -
+                                    ((ctr *
+                                      sh->chroma_weight[list]
+                                                       [ref][c]) >>
+                                     sh->chroma_log2_weight_denom) +
+                                    ctr;
+                            }
                         }
                     }
                 }
@@ -1947,10 +2084,18 @@ static const unsigned char hevc_qp_c[58] = {
 static const unsigned char hevc_level_scale[6] = {
     40, 45, 51, 57, 64, 72
 };
-static int hevc_chroma_qp(int qp_y, int offset)
+/* QpC from QpY: ChromaArrayType==1 uses the
+   QpC table; 4:2:2/4:4:4 use Min(qPi, 51).
+   qPi clipped to [-QpBdOffsetC, 57].  Caller adds
+   QpBdOffsetC for dequant (Qp'C). */
+static int hevc_chroma_qp(struct hevcdec *d, int qp_y,
+                          int offset)
 {
-    int qpi = hevc_clip3(0, 57, qp_y + offset);
-    return hevc_qp_c[qpi];
+    int bd_off = 6 * (d->sps_cur->bit_depth_chroma - 8);
+    int qpi = hevc_clip3(-bd_off, 57, qp_y + offset);
+    if (d->sps_cur->chroma_format == 1)
+        return qpi < 0 ? qpi : hevc_qp_c[qpi];
+    return qpi < 51 ? qpi : 51;
 }
 /* per-4x4 block info setters */
 static void hevc_set_blk(struct hevcdec *d, int x, int y,
@@ -1977,7 +2122,7 @@ static int hevc_blk_idx(int x, int y)
    shift = log2size-3.  dc used at (0,0) for
    16/32 when scaling lists present. */
 static void hevc_add_residual(struct hevcdec *d,
-                              hevc_u8 *plane, int stride,
+                              hevc_u16 *plane, int stride,
                               int x, int y, int log2size,
                               int qp, int c_idx,
                               int transform_skip,
@@ -1993,6 +2138,8 @@ static void hevc_add_residual(struct hevcdec *d,
                         : (d->cur_intra ? c_idx
                                         : 3 + c_idx);
     int shift, offset;
+    int bd = hevc_bd(d, c_idx);
+    int maxv = (1 << bd) - 1;
     int *tmp = d->residual_tmp; /* 32x32 */
     int *out = d->coeff_tmp;
     if (transquant_bypass) {
@@ -2001,12 +2148,12 @@ static void hevc_add_residual(struct hevcdec *d,
                 int v = plane[(y + j) * stride + x + i] +
                         coeff[j * size + i];
                 plane[(y + j) * stride + x + i] =
-                    (hevc_u8)hevc_clip3(0, 255, v);
+                    (hevc_u16)hevc_clip3(0, maxv, v);
             }
         return;
     }
-    /* dequant */
-    shift = log2size + 3; /* BitDepth + log2 - 5 */
+    /* dequant; qp here is Qp' = Qp + QpBdOffset */
+    shift = bd + log2size - 5;
     offset = 1 << (shift - 1);
     for (j = 0; j < size; j++)
         for (i = 0; i < size; i++) {
@@ -2031,21 +2178,22 @@ static void hevc_add_residual(struct hevcdec *d,
                 hevc_clip3(-32768, 32767, (int)v);
         }
     if (transform_skip) {
+        int fshift = 20 - bd;
         for (j = 0; j < size; j++)
             for (i = 0; i < size; i++) {
                 int r = ((tmp[j * 32 + i] <<
                           (5 + log2size)) +
-                         2048) >>
-                        12;
+                         (1 << (fshift - 1))) >>
+                        fshift;
                 int v = plane[(y + j) * stride + x + i] +
                         r;
                 plane[(y + j) * stride + x + i] =
-                    (hevc_u8)hevc_clip3(0, 255, v);
+                    (hevc_u16)hevc_clip3(0, maxv, v);
             }
         return;
     }
     /* inverse transform: vertical pass, >>7,
-       horizontal pass, final >>12 (8-bit) */
+       horizontal pass, final >>(20-BitDepth) */
     {
         static const signed char dst4[16] = {
             29, 55, 74, 84, 74, 74, 0, -74,
@@ -2077,13 +2225,14 @@ static void hevc_add_residual(struct hevcdec *d,
                                       [(k * step) * 32 + i];
                     sum += out[j * 32 + k] * t;
                 }
-                sum = (sum + 2048) >> 12;
+                sum = (sum + (1 << (19 - bd))) >>
+                      (20 - bd);
                 {
                     int v =
                         plane[(y + j) * stride + x + i] +
                         sum;
                     plane[(y + j) * stride + x + i] =
-                        (hevc_u8)hevc_clip3(0, 255, v);
+                        (hevc_u16)hevc_clip3(0, maxv, v);
                 }
             }
     }
@@ -2121,165 +2270,173 @@ static int hevc_log2_int(int v)
     return r;
 }
 /* Predict one intra block into plane.
-   x,y,size in plane coordinates; mode 0..34;
-   c_idx 0 luma, 1/2 chroma (plane coords are
-   half luma; availability checked in luma grid). */
+   x,y,w,h in plane coordinates; mode 0..34;
+   c_idx 0 luma, 1/2 chroma.  Chroma blocks are
+   w = size/SubWidthC, h = size/SubHeightC, so
+   4:2:2 chroma is rectangular (w = h/2); the
+   4:2:2 mode conversion (hevc_chroma_mode_derive)
+   keeps angular projection inside the reference
+   arrays (top 2w, left 2h). */
 static void hevc_intra_predict(struct hevcdec *d,
-                               hevc_u8 *plane, int stride,
-                               int x, int y, int size,
-                               int mode, int c_idx,
-                               int cur_rs)
+                               hevc_u16 *plane,
+                               int stride, int x, int y,
+                               int w, int h, int mode,
+                               int c_idx, int cur_rs)
 {
-    /* ref array: index 0..4*size, center at 2*size
-       layout: p[-1][-1] corner at ref[2*size],
-       top row ref[2*size+1 .. 4*size],
-       left col ref[2*size-1 .. 0] (going down) */
-    int ref[4 * 32 + 1];
-    int avail[4 * 32 + 1];
+    /* ref layout: left column bottom-up
+       ref[0..2h-1], corner ref[2h], top row
+       ref[2h+1..2h+2w] */
+    int ref[2 * 32 + 2 * 32 + 1];
+    int avail[2 * 32 + 2 * 32 + 1];
+    int nref = 2 * w + 2 * h + 1;
     int i, j;
-    int scale = c_idx ? 2 : 1;
-    int lx = x * scale, ly = y * scale;
-    int lsize = size * scale;
-    /* gather with availability */
-    for (i = 0; i <= 4 * size; i++) {
+    int sub_w = c_idx ? hevc_sub_w(d) : 1;
+    int sub_h = c_idx ? hevc_sub_h(d) : 1;
+    int bd = hevc_bd(d, c_idx);
+    int maxv = (1 << bd) - 1;
+    /* residual CABAC contexts are chroma contexts
+       for 4:4:4 chroma too (flat-frame verified) */
+    int like_luma = c_idx == 0;
+    for (i = 0; i < nref; i++) {
         int sx, sy;
-        if (i < 2 * size) { /* left column bottom-up */
+        if (i < 2 * h) {
             sx = x - 1;
-            sy = y + (2 * size - 1 - i);
-        } else if (i == 2 * size) {
+            sy = y + (2 * h - 1 - i);
+        } else if (i == 2 * h) {
             sx = x - 1;
             sy = y - 1;
-        } else { /* top row */
-            sx = x + (i - 2 * size - 1);
+        } else {
+            sx = x + (i - 2 * h - 1);
             sy = y - 1;
         }
         avail[i] = hevc_intra_sample_avail(
-            d, sx * scale + (c_idx ? 0 : 0),
-            sy * scale, cur_rs);
-        /* for chroma, sample (sx,sy) maps to luma
-           block containing (2*sx,2*sy); availability
-           of the covering luma TU is what matters */
+            d, sx * sub_w, sy * sub_h, cur_rs);
         ref[i] = 0;
         if (sx >= 0 && sy >= 0 &&
-            sx < (d->pic_w / scale) &&
-            sy < (d->pic_h / scale))
+            sx < (d->pic_w / sub_w) &&
+            sy < (d->pic_h / sub_h))
             ref[i] = plane[sy * stride + sx];
     }
-    (void)lx; (void)ly; (void)lsize;
     /* substitution */
     {
         int any = 0, first = -1;
-        for (i = 0; i <= 4 * size; i++)
+        for (i = 0; i < nref; i++)
             if (avail[i]) {
                 any = 1;
                 first = i;
                 break;
             }
         if (!any) {
-            for (i = 0; i <= 4 * size; i++)
-                ref[i] = 128;
+            for (i = 0; i < nref; i++)
+                ref[i] = 1 << (bd - 1);
         } else {
             for (i = 0; i < first; i++)
                 ref[i] = ref[first];
-            for (i = first + 1; i <= 4 * size; i++)
+            for (i = first + 1; i < nref; i++)
                 if (!avail[i])
                     ref[i] = ref[i - 1];
         }
     }
-    /* reference filtering (8.4.4.2.3): luma only
-       for 4:2:0; no filtering for DC or 4x4 */
+    /* reference filtering: luma and 4:4:4 chroma;
+       no filtering for DC or 4x4 */
     {
         int filter = 0;
-        if (c_idx == 0 && mode != 1 && size != 4) {
-            int dist10 = mode > 10 ? mode - 10 : 10 - mode;
-            int dist26 = mode > 26 ? mode - 26 : 26 - mode;
-            int mind = dist10 < dist26 ? dist10 : dist26;
-            int thres = size == 8 ? 7 : size == 16 ? 1 : 0;
+        int size = w > h ? w : h;
+        if (like_luma && mode != 1 && w != 4) {
+            int dist10 = mode > 10 ? mode - 10
+                                   : 10 - mode;
+            int dist26 = mode > 26 ? mode - 26
+                                   : 26 - mode;
+            int mind = dist10 < dist26 ? dist10
+                                       : dist26;
+            int thres = size == 8 ? 7
+                        : size == 16 ? 1 : 0;
             filter = mind > thres;
         }
-        if (filter && d->sps_cur->strong_intra_smoothing &&
-            size == 32 && c_idx == 0) {
-            int tl = ref[2 * size];
-            int tr = ref[4 * size];
+        if (filter &&
+            d->sps_cur->strong_intra_smoothing &&
+            !d->sps_cur->intra_smoothing_disabled &&
+            w == 32 && h == 32) {
+            int tl = ref[2 * h];
+            int tr = ref[nref - 1];
             int bl = ref[0];
-            int d1 = tl + tr - 2 * ref[3 * size];
-            int d2 = tl + bl - 2 * ref[size];
+            int d1 = tl + tr - 2 * ref[2 * h + 1 + 31];
+            int d2 = tl + bl - 2 * ref[31];
             if (d1 < 0) d1 = -d1;
             if (d2 < 0) d2 = -d2;
-            if (d1 < (1 << (8 - 5)) &&
-                d2 < (1 << (8 - 5))) {
-                int f[4 * 32 + 1];
-                f[2 * size] = tl;
+            if (d1 < (1 << (bd - 5)) &&
+                d2 < (1 << (bd - 5))) {
+                int f[2 * 32 + 2 * 32 + 1];
+                f[2 * h] = tl;
                 f[0] = bl;
-                f[4 * size] = tr;
+                f[nref - 1] = tr;
                 for (j = 0; j <= 62; j++)
-                    f[2 * size - 1 - j] =
+                    f[2 * h - 1 - j] =
                         ((63 - j) * tl + (j + 1) * bl +
                          32) >> 6;
                 for (i = 0; i <= 62; i++)
-                    f[2 * size + 1 + i] =
+                    f[2 * h + 1 + i] =
                         ((63 - i) * tl + (i + 1) * tr +
                          32) >> 6;
-                for (i = 0; i <= 4 * size; i++)
+                for (i = 0; i < nref; i++)
                     ref[i] = f[i];
                 filter = 0;
             }
         }
         if (filter) {
-            int f[4 * 32 + 1];
+            int f[2 * 32 + 2 * 32 + 1];
             f[0] = ref[0];
-            f[4 * size] = ref[4 * size];
-            for (i = 1; i < 4 * size; i++)
+            f[nref - 1] = ref[nref - 1];
+            for (i = 1; i < nref - 1; i++)
                 f[i] = (ref[i - 1] + 2 * ref[i] +
                         ref[i + 1] + 2) >> 2;
-            for (i = 0; i <= 4 * size; i++)
+            for (i = 0; i < nref; i++)
                 ref[i] = f[i];
         }
     }
     if (mode == 0) { /* planar */
-        for (j = 0; j < size; j++)
-            for (i = 0; i < size; i++) {
-                int top = ref[2 * size + 1 + i];
-                int left = ref[2 * size - 1 - j];
-                int tr = ref[3 * size + 1];
-                int bl = ref[size - 1];
-                int v = ((size - 1 - i) * left +
-                         (i + 1) * tr +
-                         (size - 1 - j) * top +
-                         (j + 1) * bl + size) >>
-                        (hevc_log2_int(size) + 1);
+        int log2w = hevc_log2_int(w);
+        int log2h = hevc_log2_int(h);
+        int tr = ref[2 * h + 1 + w];
+        int bl = ref[h - 1];
+        for (j = 0; j < h; j++)
+            for (i = 0; i < w; i++) {
+                int top = ref[2 * h + 1 + i];
+                int left = ref[2 * h - 1 - j];
+                int v = (((w - 1 - i) * left +
+                          (i + 1) * tr) << log2h) +
+                        (((h - 1 - j) * top +
+                          (j + 1) * bl) << log2w);
+                v = (v + w * h) >>
+                    (log2w + log2h + 1);
                 plane[(y + j) * stride + x + i] =
-                    (hevc_u8)hevc_clip3(0, 255, v);
+                    (hevc_u16)hevc_clip3(0, maxv, v);
             }
         return;
     }
     if (mode == 1) { /* DC */
         int sum = 0, dc;
-        for (i = 0; i < size; i++)
-            sum += ref[2 * size + 1 + i] +
-                   ref[2 * size - 1 - i];
-        dc = (sum + size) / (2 * size);
-        for (j = 0; j < size; j++)
-            for (i = 0; i < size; i++) {
+        for (i = 0; i < w; i++)
+            sum += ref[2 * h + 1 + i];
+        for (j = 0; j < h; j++)
+            sum += ref[2 * h - 1 - j];
+        dc = (sum + ((w + h) >> 1)) / (w + h);
+        for (j = 0; j < h; j++)
+            for (i = 0; i < w; i++) {
                 int v = dc;
-                if (size < 32 && c_idx == 0) {
-                    /* DC edge filtering luma only */
+                if (w < 32 && like_luma) {
                     if (i == 0 && j == 0)
-                        v = (ref[2 * size - 1] +
-                             2 * dc +
-                             ref[2 * size + 1] + 2) >>
-                            2;
+                        v = (ref[2 * h - 1] + 2 * dc +
+                             ref[2 * h + 1] + 2) >> 2;
                     else if (i == 0)
-                        v = (ref[2 * size - 1 - j] +
-                             3 * dc + 2) >>
-                            2;
+                        v = (ref[2 * h - 1 - j] +
+                             3 * dc + 2) >> 2;
                     else if (j == 0)
-                        v = (ref[2 * size + 1 + i] +
-                             3 * dc + 2) >>
-                            2;
+                        v = (ref[2 * h + 1 + i] +
+                             3 * dc + 2) >> 2;
                 }
                 plane[(y + j) * stride + x + i] =
-                    (hevc_u8)hevc_clip3(0, 255, v);
+                    (hevc_u16)hevc_clip3(0, maxv, v);
             }
         return;
     }
@@ -2288,9 +2445,6 @@ static void hevc_intra_predict(struct hevcdec *d,
         int angle = hevc_intra_angle[mode - 2];
         int inv = 0;
         if (angle < 0) {
-            /* find inv angle index: modes with
-               negative angle use inv_angle table
-               indexed by mode */
             static const signed char inv_idx[35] = {
                 -1, -1, -1, -1, -1, -1, -1, -1,
                 -1, -1, -1, 0, 1, 2, 3, 4, 5, 6,
@@ -2301,57 +2455,53 @@ static void hevc_intra_predict(struct hevcdec *d,
         }
         if (mode >= 18) {
             /* vertical-ish: project onto top row.
-               main ref array p[x] for x=-size..2size
-               mapped from ref[] top segment; left
-               extension via inv angle if angle<0 */
+               p[-1]=corner, p[0..2w-1]=top */
             int main_ref[3 * 32 + 2];
-            int *p = main_ref + 33; /* p[-32..64] */
-            for (i = 0; i <= 2 * size; i++)
-                p[i - 1] = ref[2 * size + i];
-            /* p[-1]=corner, p[0..]=top */
+            int *pp = main_ref + 33;
+            for (i = 0; i <= 2 * w; i++)
+                pp[i - 1] = ref[2 * h + i];
             if (angle < 0) {
-                for (i = -1; i >= -size; i--) {
+                for (i = -1; i >= -h; i--) {
                     int idx = (i * inv + 128) >> 8;
-                    if (idx > 2 * size - 1)
-                        idx = 2 * size - 1;
-                    p[i - 1] = ref[2 * size - idx];
+                    if (idx > 2 * h - 1)
+                        idx = 2 * h - 1;
+                    pp[i - 1] = ref[2 * h - idx];
                 }
             }
-            for (j = 0; j < size; j++) {
+            for (j = 0; j < h; j++) {
                 int delta = ((j + 1) * angle) >> 5;
                 int frac = ((j + 1) * angle) & 31;
-                for (i = 0; i < size; i++) {
+                for (i = 0; i < w; i++) {
                     int v;
                     if (frac == 0)
-                        v = p[i + delta];
+                        v = pp[i + delta];
                     else
                         v = ((32 - frac) *
-                                 p[i + delta] +
-                             frac * p[i + delta + 1] +
-                             16) >>
-                            5;
+                                 pp[i + delta] +
+                             frac * pp[i + delta + 1] +
+                             16) >> 5;
                     plane[(y + j) * stride + x + i] =
-                        (hevc_u8)hevc_clip3(0, 255, v);
+                        (hevc_u16)hevc_clip3(0, maxv,
+                                             v);
                 }
             }
         } else {
             /* horizontal-ish: project onto left col.
-               q[y] for y=-1..2size from ref[] left
-               segment; top extension via inv. */
+               q[-1]=corner, q[0..2h-1]=left */
             int main_ref[3 * 32 + 2];
             int *q = main_ref + 33;
-            for (i = 0; i <= 2 * size; i++)
-                q[i - 1] = ref[2 * size - i];
+            for (i = 0; i <= 2 * h; i++)
+                q[i - 1] = ref[2 * h - i];
             if (angle < 0) {
-                for (i = -1; i >= -size; i--) {
+                for (i = -1; i >= -w; i--) {
                     int idx = (i * inv + 128) >> 8;
-                    if (idx > 2 * size - 1)
-                        idx = 2 * size - 1;
-                    q[i - 1] = ref[2 * size + idx];
+                    if (idx > 2 * w - 1)
+                        idx = 2 * w - 1;
+                    q[i - 1] = ref[2 * h + idx];
                 }
             }
-            for (j = 0; j < size; j++)
-                for (i = 0; i < size; i++) {
+            for (j = 0; j < h; j++)
+                for (i = 0; i < w; i++) {
                     int delta = ((i + 1) * angle) >> 5;
                     int frac = ((i + 1) * angle) & 31;
                     int v;
@@ -2361,28 +2511,28 @@ static void hevc_intra_predict(struct hevcdec *d,
                         v = ((32 - frac) *
                                  q[j + delta] +
                              frac * q[j + delta + 1] +
-                             16) >>
-                            5;
+                             16) >> 5;
                     plane[(y + j) * stride + x + i] =
-                        (hevc_u8)hevc_clip3(0, 255, v);
+                        (hevc_u16)hevc_clip3(0, maxv,
+                                             v);
                 }
         }
-        if (c_idx == 0 && size < 32 && mode == 26) {
-            for (j = 0; j < size; j++) {
-                int v = ref[2 * size + 1] +
-                        ((ref[2 * size - 1 - j] -
-                          ref[2 * size]) >> 1);
+        if (like_luma && w < 32 && mode == 26) {
+            for (j = 0; j < h; j++) {
+                int v = ref[2 * h + 1] +
+                        ((ref[2 * h - 1 - j] -
+                          ref[2 * h]) >> 1);
                 plane[(y + j) * stride + x] =
-                    (hevc_u8)hevc_clip3(0, 255, v);
+                    (hevc_u16)hevc_clip3(0, maxv, v);
             }
-        } else if (c_idx == 0 && size < 32 &&
+        } else if (like_luma && w < 32 &&
                    mode == 10) {
-            for (i = 0; i < size; i++) {
-                int v = ref[2 * size - 1] +
-                        ((ref[2 * size + 1 + i] -
-                          ref[2 * size]) >> 1);
+            for (i = 0; i < w; i++) {
+                int v = ref[2 * h - 1] +
+                        ((ref[2 * h + 1 + i] -
+                          ref[2 * h]) >> 1);
                 plane[y * stride + x + i] =
-                    (hevc_u8)hevc_clip3(0, 255, v);
+                    (hevc_u16)hevc_clip3(0, maxv, v);
             }
         }
     }
@@ -2490,8 +2640,10 @@ static int hevc_scan_idx(struct hevcdec *d, int log2size,
 {
     if (!d->cur_intra || log2size > 3)
         return 0;
-    if (log2size == 3 && c_idx != 0)
-        return 0; /* 4:2:0 chroma 8x8: diagonal */
+    if (log2size == 3 && c_idx != 0 &&
+        d->sps_cur->chroma_format != 3)
+        return 0; /* 420/422 chroma 8x8: diagonal;
+                     444 chroma scan is mode-dependent */
     if (intra_mode >= 6 && intra_mode <= 14)
         return 2; /* vertical scan */
     if (intra_mode >= 22 && intra_mode <= 30)
@@ -2518,22 +2670,26 @@ static int hevc_residual_coding(struct hevcdec *d,
     int last_greater1_ctx = 1, have_last_g1 = 0;
     int rice = 0, last_abs_level = 0;
     int first_sub = 1;
+    /* residual CABAC contexts are chroma contexts
+       for 4:4:4 chroma too (flat-frame verified) */
+    int like_luma = c_idx == 0;
     for (i = 0; i < size * size; i++)
         d->coeff[i] = 0;
     for (i = 0; i < 64; i++)
         csbf[i] = 0;
     if (d->pps_cur->transform_skip &&
-        !d->cu_transquant_bypass && log2size <= 2) {
+        !d->cu_transquant_bypass &&
+        log2size <= d->pps_cur->log2_max_tskip) {
         tskip = hevc_cabac_bin(
             &d->cabac,
-            HEVC_CTX_TF_SKIP + (c_idx ? 1 : 0));
+            HEVC_CTX_TF_SKIP + (like_luma ? 0 : 1));
     }
     /* last significant position */
     {
         int ctx_offset, ctx_shift, bin;
         int cmax = (log2size << 1) - 1;
         int ctxs[16];
-        if (c_idx == 0) {
+        if (like_luma) {
             ctx_offset = 3 * (log2size - 2) +
                          ((log2size - 1) >> 2);
             ctx_shift = (log2size + 1) >> 2;
@@ -2616,7 +2772,7 @@ static int hevc_residual_coding(struct hevcdec *d,
                     (unsigned char)hevc_cabac_bin(
                         &d->cabac,
                         HEVC_CTX_SIG_GROUP +
-                            (c_idx ? 2 : 0) +
+                            (like_luma ? 0 : 2) +
                             (csbf_ctx > 1 ? 1 : csbf_ctx));
                 infer_dc = 1;
             } else {
@@ -2645,9 +2801,9 @@ static int hevc_residual_coding(struct hevcdec *d,
                                 6, 6, 8, 8, 7, 7, 8, 8
                             };
                         ctx_inc = map4[yc2 * 4 + xc2] +
-                                  (c_idx ? 27 : 0);
+                                  (like_luma ? 0 : 27);
                     } else if (xc2 + yc2 == 0) {
-                        ctx_inc = c_idx ? 27 : 0;
+                        ctx_inc = like_luma ? 0 : 27;
                     } else {
                         int prev_csbf = 0;
                         int xp = xc2 & 3, yp = yc2 & 3;
@@ -2674,7 +2830,7 @@ static int hevc_residual_coding(struct hevcdec *d,
                                           : (xp == 1) ? 1 : 0;
                         else
                             sig_ctx = 2;
-                        if (c_idx == 0) {
+                        if (like_luma) {
                             if (xs + ys > 0)
                                 sig_ctx += 3;
                             sig_ctx += (log2size == 3)
@@ -2710,7 +2866,7 @@ static int hevc_residual_coding(struct hevcdec *d,
                             int ctx_inc;
                             if (first_in_sub) {
                                 /* ctxSet derivation */
-                                if (i == 0 || c_idx > 0)
+                                if (i == 0 || !like_luma)
                                     ctx_set = 0;
                                 else
                                     ctx_set = 2;
@@ -2746,7 +2902,7 @@ static int hevc_residual_coding(struct hevcdec *d,
                                       (greater1_ctx > 3
                                            ? 3
                                            : greater1_ctx);
-                            if (c_idx > 0)
+                            if (!like_luma)
                                 ctx_inc += 16;
                             gt1[n] = hevc_cabac_bin(
                                 &d->cabac,
@@ -2771,7 +2927,7 @@ static int hevc_residual_coding(struct hevcdec *d,
             /* greater2 */
             if (last_gt1_pos != -1) {
                 int ctx_inc = ctx_set +
-                              (c_idx > 0 ? 4 : 0);
+                              (like_luma ? 0 : 4);
                 gt2[last_gt1_pos] = hevc_cabac_bin(
                     &d->cabac, HEVC_CTX_GT2 + ctx_inc);
             }
@@ -2915,12 +3071,11 @@ static int hevc_qp_pred(struct hevcdec *d, int x, int y)
         qb = d->blk_qp[hevc_blk_idx(xqg, yqg - 1)];
     return (qa + qb + 1) >> 1;
 }
-static int hevc_wrap_qp(int qp)
+static int hevc_wrap_qp(struct hevcdec *d, int qp)
 {
-    qp %= 52;
-    if (qp < 0)
-        qp += 52;
-    return qp;
+    int off = 6 * (d->sps_cur->bit_depth_luma - 8);
+    qp = (qp + 52 + 2 * off) % (52 + off);
+    return qp - off;
 }
 static void hevc_delta_qp(struct hevcdec *d, int x, int y)
 {
@@ -2950,7 +3105,7 @@ static void hevc_delta_qp(struct hevcdec *d, int x, int y)
         } else {
             d->cu_qp_delta = 0;
         }
-        d->qp_y = hevc_wrap_qp(hevc_qp_pred(d, x, y) +
+        d->qp_y = hevc_wrap_qp(d, hevc_qp_pred(d, x, y) +
                                d->cu_qp_delta);
         d->qp_prev_reset = 0;
     }
@@ -2963,7 +3118,7 @@ static void hevc_qp_no_delta(struct hevcdec *d, int x,
 {
     if (d->pps_cur->cu_qp_delta &&
         !d->is_cu_qp_delta_coded) {
-        d->qp_y = hevc_wrap_qp(hevc_qp_pred(d, x, y));
+        d->qp_y = hevc_wrap_qp(d, hevc_qp_pred(d, x, y));
         d->qp_prev_reset = 0;
     }
 }
@@ -3020,7 +3175,8 @@ static int hevc_intra_mode_derive(struct hevcdec *d,
         return mode;
     }
 }
-static int hevc_chroma_mode_derive(int chroma_mode,
+static int hevc_chroma_mode_derive(struct hevcdec *d,
+                                   int chroma_mode,
                                    int luma_mode)
 {
     static const unsigned char table[4][5] = {
@@ -3029,64 +3185,103 @@ static int hevc_chroma_mode_derive(int chroma_mode,
         { 10, 10, 34, 10, 10 },
         { 1, 1, 1, 34, 1 }
     };
-    int col;
-    if (chroma_mode == 4)
-        return luma_mode;
-    col = luma_mode == 0 ? 0
-          : luma_mode == 26 ? 1
-          : luma_mode == 10 ? 2
-          : luma_mode == 1 ? 3
-                           : 4;
-    return table[chroma_mode][col];
+    int col, mode_idx;
+    if (chroma_mode == 4) {
+        mode_idx = luma_mode;
+    } else {
+        col = luma_mode == 0 ? 0
+              : luma_mode == 26 ? 1
+              : luma_mode == 10 ? 2
+              : luma_mode == 1 ? 3
+                               : 4;
+        mode_idx = table[chroma_mode][col];
+    }
+    if (d->sps_cur->chroma_format == 2) {
+        /* 4:2:2 conversion: chroma block is tall,
+           directions remap toward vertical */
+        static const unsigned char conv[35] = {
+            0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12,
+            13, 15, 17, 18, 19, 20, 21, 22, 23, 23,
+            24, 24, 25, 25, 26, 27, 27, 28, 28, 29,
+            29, 30, 31
+        };
+        mode_idx = conv[mode_idx];
+    }
+    return mode_idx;
 }
-/* current CU state for TU recursion */
+/* current CU state for TU recursion.
+   Chroma geometry: prediction block is
+   size/SubWidthC x size/SubHeightC; residual is
+   square log2_c = log2size (4:4:4) or log2size-1
+   (4:2:0/4:2:2), with two stacked residual halves
+   for 4:2:2.  At log2size==2 with subsampled
+   chroma the chroma TU aggregates the 8x8 luma
+   area and is coded at blk_idx==3. */
 static void hevc_transform_unit(struct hevcdec *d,
                                 int x, int y, int xbase,
                                 int ybase, int log2size,
                                 int depth, int blk_idx,
-                                int cbf_luma, int cbf_cb,
-                                int cbf_cr, int rs)
+                                int cbf_luma,
+                                const int *cbf_cb,
+                                const int *cbf_cr, int rs)
 {
     struct hevc_frame *f = &d->frames[d->cur];
     int size = 1 << log2size;
-    int log2_c = log2size - 1;
-    if (log2_c < 2)
+    int cf = d->sps_cur->chroma_format;
+    int sub_w = hevc_sub_w(d), sub_h = hevc_sub_h(d);
+    int do_chroma = log2size > 2 || cf == 3 ||
+                    blk_idx == 3;
+    int cx, cy, cw, ch, log2_c, halves, t;
+    int qp_y_p = d->qp_y +
+                 6 * (d->sps_cur->bit_depth_luma - 8);
+    if (log2size > 2 || cf == 3) {
+        cx = x / sub_w;
+        cy = y / sub_h;
+        cw = size / sub_w;
+        ch = size / sub_h;
+        log2_c = cf == 3 ? log2size : log2size - 1;
+    } else {
+        cx = xbase / sub_w;
+        cy = ybase / sub_h;
+        cw = 8 / sub_w;
+        ch = 8 / sub_h;
         log2_c = 2;
-    if (!cbf_luma && !cbf_cb && !cbf_cr) {
-        /* still need intra prediction */
+    }
+    halves = cf == 2 ? 2 : 1;
+    /* 4:4:4 chroma PU matches luma PU: DM uses
+       this TU's luma mode */
+    int mode_c = d->cu_intra_mode_c;
+    if (cf == 3 && d->cur_intra)
+        mode_c = hevc_chroma_mode_derive(
+            d,
+            d->blk_chroma_mode[hevc_blk_idx(x, y)],
+            d->blk_intra_mode[hevc_blk_idx(x, y)]);
+    if (!cbf_luma && !cbf_cb[0] && !cbf_cb[1] &&
+        !cbf_cr[0] && !cbf_cr[1]) {
         if (d->cur_intra) {
             int mode = d->blk_intra_mode[
                 hevc_blk_idx(x, y)];
             hevc_intra_predict(d, f->y, HEVCDEC_MAXW,
-                               x, y, size, mode, 0, rs);
-            if (log2size > 2) {
+                               x, y, size, size, mode,
+                               0, rs);
+            if (do_chroma) {
                 hevc_intra_predict(
-                    d, f->u, HEVCDEC_MAXW / 2, x >> 1,
-                    y >> 1, size >> 1,
-                    d->cu_intra_mode_c, 1, rs);
+                    d, f->u, HEVCDEC_MAXW, cx, cy,
+                    cw, ch, mode_c, 1, rs);
                 hevc_intra_predict(
-                    d, f->v, HEVCDEC_MAXW / 2, x >> 1,
-                    y >> 1, size >> 1,
-                    d->cu_intra_mode_c, 2, rs);
-            } else if (blk_idx == 3) {
-                hevc_intra_predict(
-                    d, f->u, HEVCDEC_MAXW / 2,
-                    xbase >> 1, ybase >> 1, 4,
-                    d->cu_intra_mode_c, 1, rs);
-                hevc_intra_predict(
-                    d, f->v, HEVCDEC_MAXW / 2,
-                    xbase >> 1, ybase >> 1, 4,
-                    d->cu_intra_mode_c, 2, rs);
+                    d, f->v, HEVCDEC_MAXW, cx, cy,
+                    cw, ch, mode_c, 2, rs);
             }
         }
         return;
     }
     hevc_delta_qp(d, x, y);
-    /* luma */
+    qp_y_p = d->qp_y +
+             6 * (d->sps_cur->bit_depth_luma - 8);
     if (d->cur_intra) {
         int mode = d->blk_intra_mode[hevc_blk_idx(x, y)];
         hevc_intra_predict(d, f->y, HEVCDEC_MAXW, x, y,
-                           size, mode, 0, rs);
+                           size, size, mode, 0, rs);
     }
     if (cbf_luma) {
         int mode = d->cur_intra
@@ -3099,80 +3294,86 @@ static void hevc_transform_unit(struct hevcdec *d,
         { int di, nz = 0;
           for (di = 0; di < size * size; di++)
               if (d->coeff[di]) nz++;
-          fprintf(stderr, "  luma coeff nz %d dc %d "
-                  "c1 %d c2 %d tskip %d qp %d\n",
-                  nz, d->coeff[0], d->coeff[1],
-                  d->coeff[size], tskip, d->qp_y);
-          }
+          fprintf(stderr, "  luma coeff nz %d dc %d tskip %d qp %d\n",
+                  nz, d->coeff[0], tskip, d->qp_y); }
 #endif
         hevc_add_residual(d, f->y, HEVCDEC_MAXW, x, y,
-                          log2size, d->qp_y, 0, tskip,
+                          log2size, qp_y_p, 0, tskip,
                           d->cu_transquant_bypass,
                           d->coeff);
     }
-    /* chroma */
-    if (log2size > 2) {
-        int csize = size >> 1;
+    if (do_chroma) {
+        int bd_off_c =
+            6 * (d->sps_cur->bit_depth_chroma - 8);
         int qp_cb = hevc_chroma_qp(
-            d->qp_y, d->slice.cb_qp_offset);
+                        d, d->qp_y,
+                        d->slice.cb_qp_offset) +
+                    bd_off_c;
         int qp_cr = hevc_chroma_qp(
-            d->qp_y, d->slice.cr_qp_offset);
+                        d, d->qp_y,
+                        d->slice.cr_qp_offset) +
+                    bd_off_c;
+        /* 4:2:2: chroma TU is two stacked square
+           halves; intra prediction is per half, the
+           second half predicting from the first
+           half's reconstruction.  Residual syntax
+           order is cb halves then cr halves, so
+           prediction interleaves with residual
+           decoding in that order. */
+        int hh = cf == 2 ? ch / 2 : ch;
         if (d->cur_intra) {
-            hevc_intra_predict(d, f->u, HEVCDEC_MAXW / 2,
-                               x >> 1, y >> 1, csize,
-                               d->cu_intra_mode_c, 1, rs);
-            hevc_intra_predict(d, f->v, HEVCDEC_MAXW / 2,
-                               x >> 1, y >> 1, csize,
-                               d->cu_intra_mode_c, 2, rs);
+            hevc_intra_predict(d, f->u, HEVCDEC_MAXW,
+                               cx, cy, cw, hh,
+                               mode_c, 1,
+                               rs);
+            hevc_intra_predict(d, f->v, HEVCDEC_MAXW,
+                               cx, cy, cw, hh,
+                               mode_c, 2,
+                               rs);
         }
-        if (cbf_cb) {
-            int tskip = hevc_residual_coding(
-                d, log2_c, 1, d->cu_intra_mode_c);
-            hevc_add_residual(d, f->u, HEVCDEC_MAXW / 2,
-                              x >> 1, y >> 1, log2_c,
-                              qp_cb, 1, tskip,
-                              d->cu_transquant_bypass,
-                              d->coeff);
+        for (t = 0; t < halves; t++) {
+            if (t > 0 && d->cur_intra) {
+                /* first half reconstruction is the
+                   reference for the second half */
+                int bx, by;
+                for (by = y >> 2;
+                     by < (y + size / 2) >> 2; by++)
+                    for (bx = x >> 2;
+                         bx < (x + size) >> 2; bx++)
+                        d->blk_decoded[by * HEVC_GW +
+                                       bx] = 1;
+                hevc_intra_predict(
+                    d, f->u, HEVCDEC_MAXW, cx,
+                    cy + t * hh, cw, hh,
+                    mode_c, 1, rs);
+            }
+            if (cbf_cb[t]) {
+                int tskip = hevc_residual_coding(
+                    d, log2_c, 1, mode_c);
+                hevc_add_residual(
+                    d, f->u, HEVCDEC_MAXW, cx,
+                    cy + t * (1 << log2_c), log2_c,
+                    qp_cb, 1, tskip,
+                    d->cu_transquant_bypass,
+                    d->coeff);
+            }
         }
-        if (cbf_cr) {
-            int tskip = hevc_residual_coding(
-                d, log2_c, 2, d->cu_intra_mode_c);
-            hevc_add_residual(d, f->v, HEVCDEC_MAXW / 2,
-                              x >> 1, y >> 1, log2_c,
-                              qp_cr, 2, tskip,
-                              d->cu_transquant_bypass,
-                              d->coeff);
-        }
-    } else if (blk_idx == 3) {
-        int qp_cb = hevc_chroma_qp(
-            d->qp_y, d->slice.cb_qp_offset);
-        int qp_cr = hevc_chroma_qp(
-            d->qp_y, d->slice.cr_qp_offset);
-        if (d->cur_intra) {
-            hevc_intra_predict(d, f->u, HEVCDEC_MAXW / 2,
-                               xbase >> 1, ybase >> 1, 4,
-                               d->cu_intra_mode_c, 1, rs);
-            hevc_intra_predict(d, f->v, HEVCDEC_MAXW / 2,
-                               xbase >> 1, ybase >> 1, 4,
-                               d->cu_intra_mode_c, 2, rs);
-        }
-        if (cbf_cb) {
-            int tskip = hevc_residual_coding(
-                d, 2, 1, d->cu_intra_mode_c);
-            hevc_add_residual(d, f->u, HEVCDEC_MAXW / 2,
-                              xbase >> 1, ybase >> 1, 2,
-                              qp_cb, 1, tskip,
-                              d->cu_transquant_bypass,
-                              d->coeff);
-        }
-        if (cbf_cr) {
-            int tskip = hevc_residual_coding(
-                d, 2, 2, d->cu_intra_mode_c);
-            hevc_add_residual(d, f->v, HEVCDEC_MAXW / 2,
-                              xbase >> 1, ybase >> 1, 2,
-                              qp_cr, 2, tskip,
-                              d->cu_transquant_bypass,
-                              d->coeff);
+        for (t = 0; t < halves; t++) {
+            if (t > 0 && d->cur_intra)
+                hevc_intra_predict(
+                    d, f->v, HEVCDEC_MAXW, cx,
+                    cy + t * hh, cw, hh,
+                    mode_c, 2, rs);
+            if (cbf_cr[t]) {
+                int tskip = hevc_residual_coding(
+                    d, log2_c, 2, mode_c);
+                hevc_add_residual(
+                    d, f->v, HEVCDEC_MAXW, cx,
+                    cy + t * (1 << log2_c), log2_c,
+                    qp_cr, 2, tskip,
+                    d->cu_transquant_bypass,
+                    d->coeff);
+            }
         }
     }
     (void)depth;
@@ -3181,14 +3382,14 @@ static void hevc_transform_tree(struct hevcdec *d, int x,
                                 int y, int xbase,
                                 int ybase, int log2size,
                                 int depth, int blk_idx,
-                                int parent_cbf_cb,
-                                int parent_cbf_cr,
+                                const int *parent_cbf_cb,
+                                const int *parent_cbf_cr,
                                 int max_depth,
                                 int intra_split, int rs)
 {
     const struct hevc_sps *sps = d->sps_cur;
     int split;
-    int cbf_cb = 0, cbf_cr = 0;
+    int cbf_cb[2] = { 0, 0 }, cbf_cr[2] = { 0, 0 };
     if (log2size <= sps->log2_max_tb &&
         log2size > sps->log2_min_tb &&
         depth < max_depth &&
@@ -3202,46 +3403,73 @@ static void hevc_transform_tree(struct hevcdec *d, int x,
     } else {
         split = 0;
     }
-    if (log2size > 2) {
-        if (depth == 0 || parent_cbf_cb)
-            cbf_cb = hevc_cabac_bin(
+    if (log2size > 2 || sps->chroma_format == 3) {
+        /* 4:2:2: cbf is per stacked half when the
+           TU does not split (or at log2==3, where
+           the second half covers the bottom child
+           TUs) */
+        int second = sps->chroma_format == 2 &&
+                     (!split || log2size == 3);
+        if (depth == 0 || parent_cbf_cb[0])
+            cbf_cb[0] = hevc_cabac_bin(
                 &d->cabac, HEVC_CTX_CBF_CHROMA + depth);
-        if (depth == 0 || parent_cbf_cr)
-            cbf_cr = hevc_cabac_bin(
+        if (second && (depth == 0 || parent_cbf_cb[1]))
+            cbf_cb[1] = hevc_cabac_bin(
+                &d->cabac, HEVC_CTX_CBF_CHROMA + depth);
+        if (depth == 0 || parent_cbf_cr[0])
+            cbf_cr[0] = hevc_cabac_bin(
+                &d->cabac, HEVC_CTX_CBF_CHROMA + depth);
+        if (second && (depth == 0 || parent_cbf_cr[1]))
+            cbf_cr[1] = hevc_cabac_bin(
                 &d->cabac, HEVC_CTX_CBF_CHROMA + depth);
     } else {
-        cbf_cb = parent_cbf_cb;
-        cbf_cr = parent_cbf_cr;
+        /* aggregate chroma TU at blkIdx 3: per-half
+           cbf were read at the parent (log2==3)
+           level and arrive as the parent pair */
+        cbf_cb[0] = parent_cbf_cb[0];
+        cbf_cb[1] = parent_cbf_cb[1];
+        cbf_cr[0] = parent_cbf_cr[0];
+        cbf_cr[1] = parent_cbf_cr[1];
     }
     if (split) {
         int half = 1 << (log2size - 1);
+        int pcb[2], pcr[2];
+        if (log2size == 3 &&
+            sps->chroma_format == 2) {
+            pcb[0] = cbf_cb[0];
+            pcb[1] = cbf_cb[1];
+            pcr[0] = cbf_cr[0];
+            pcr[1] = cbf_cr[1];
+        } else {
+            pcb[0] = pcb[1] = cbf_cb[0];
+            pcr[0] = pcr[1] = cbf_cr[0];
+        }
         hevc_transform_tree(d, x, y, x, y, log2size - 1,
-                            depth + 1, 0, cbf_cb, cbf_cr,
+                            depth + 1, 0, pcb, pcr,
                             max_depth, intra_split, rs);
         hevc_transform_tree(d, x + half, y, x, y,
                             log2size - 1, depth + 1, 1,
-                            cbf_cb, cbf_cr, max_depth,
+                            pcb, pcr, max_depth,
                             intra_split, rs);
         hevc_transform_tree(d, x, y + half, x, y,
                             log2size - 1, depth + 1, 2,
-                            cbf_cb, cbf_cr, max_depth,
+                            pcb, pcr, max_depth,
                             intra_split, rs);
         hevc_transform_tree(d, x + half, y + half, x, y,
                             log2size - 1, depth + 1, 3,
-                            cbf_cb, cbf_cr, max_depth,
+                            pcb, pcr, max_depth,
                             intra_split, rs);
     } else {
         int cbf_luma;
         int size = 1 << log2size;
         int bx, by;
-        if (d->cur_intra || depth != 0 || cbf_cb ||
-            cbf_cr)
+        if (d->cur_intra || depth != 0 || cbf_cb[0] ||
+            cbf_cb[1] || cbf_cr[0] || cbf_cr[1])
             cbf_luma = hevc_cabac_bin(
                 &d->cabac,
                 HEVC_CTX_CBF_LUMA + (depth == 0 ? 1 : 0));
         else
             cbf_luma = 1;
-        /* TU boundary + cbf flags for deblock */
         for (by = y >> 2; by < (y + size) >> 2; by++)
             for (bx = x >> 2; bx < (x + size) >> 2;
                  bx++) {
@@ -3258,12 +3486,14 @@ static void hevc_transform_tree(struct hevcdec *d, int x,
             }
 #ifdef HEVC_DEBUG
         fprintf(stderr, " TU %d,%d log2 %d depth %d "
-                "cbf %d/%d/%d\n", x, y, log2size,
-                depth, cbf_luma, cbf_cb, cbf_cr);
+                "cbf %d/%d%d/%d%d\n", x, y, log2size,
+                depth, cbf_luma, cbf_cb[0], cbf_cb[1],
+                cbf_cr[0], cbf_cr[1]);
 #endif
         hevc_transform_unit(d, x, y, xbase, ybase,
                             log2size, depth, blk_idx,
-                            cbf_luma, cbf_cb, cbf_cr, rs);
+                            cbf_luma, cbf_cb, cbf_cr,
+                            rs);
         for (by = y >> 2; by < (y + size) >> 2; by++)
             for (bx = x >> 2; bx < (x + size) >> 2;
                  bx++)
@@ -3841,7 +4071,7 @@ static const signed char hevc_chroma_filt[8][4] = {
    chroma=1 eighth-pel.  mv in luma quarter units
    for luma; chroma mv already eighth units. */
 static void hevc_mc_plane(struct hevcdec *d,
-                          const hevc_u8 *ref,
+                          const hevc_u16 *ref,
                           int ref_stride, int pic_w,
                           int pic_h, int x, int y,
                           int w, int h, int mvx,
@@ -3929,7 +4159,7 @@ static void hevc_mc_plane(struct hevcdec *d,
             return;
         }
         {
-            int tmp[32 * 36];
+            int tmp[64 * 68]; /* 4:4:4 PU up to 64x64 */
             int rows = h + 3;
             for (j = 0; j < rows; j++) {
                 int sy = hevc_clip3(0, pic_h - 1,
@@ -3984,20 +4214,22 @@ static void hevc_mc_pu(struct hevcdec *d,
     int pred[2][64 * 64];
     int cidx;
     for (cidx = 0; cidx < 3; cidx++) {
-        int w = cidx ? pu->w / 2 : pu->w;
-        int h = cidx ? pu->h / 2 : pu->h;
-        int x = cidx ? pu->x / 2 : pu->x;
-        int y = cidx ? pu->y / 2 : pu->y;
-        hevc_u8 *plane = cidx == 0 ? f->y
-                         : cidx == 1 ? f->u : f->v;
-        int stride = cidx ? HEVCDEC_MAXW / 2
-                          : HEVCDEC_MAXW;
-        int pw = cidx ? d->pic_w / 2 : d->pic_w;
-        int ph = cidx ? d->pic_h / 2 : d->pic_h;
+        int sub_w = cidx ? hevc_sub_w(d) : 1;
+        int sub_h = cidx ? hevc_sub_h(d) : 1;
+        int w = pu->w / sub_w;
+        int h = pu->h / sub_h;
+        int x = pu->x / sub_w;
+        int y = pu->y / sub_h;
+        hevc_u16 *plane = cidx == 0 ? f->y
+                          : cidx == 1 ? f->u : f->v;
+        int stride = HEVCDEC_MAXW;
+        int pw = d->pic_w / sub_w;
+        int ph = d->pic_h / sub_h;
+        int maxv = hevc_maxval(d, cidx);
         int l, i;
         for (l = 0; l < 2; l++) {
             struct hevc_frame *rf;
-            const hevc_u8 *rp;
+            const hevc_u16 *rp;
             int mvx, mvy;
             if (!pu->pred[l])
                 continue;
@@ -4008,10 +4240,12 @@ static void hevc_mc_pu(struct hevcdec *d,
             mvx = pu->mv[l][0];
             mvy = pu->mv[l][1];
             if (cidx) {
-                /* luma quarter -> chroma eighth:
-                   mvC = mv * 2 / SubWidthC = mv */
+                /* luma quarter-pel -> chroma
+                   eighth-pel: mvC = mv*2/Sub */
                 hevc_mc_plane(d, rp, stride, pw, ph,
-                              x, y, w, h, mvx, mvy,
+                              x, y, w, h,
+                              mvx * 2 / sub_w,
+                              mvy * 2 / sub_h,
                               1, pred[l]);
             } else {
                 hevc_mc_plane(d, rp, stride, pw, ph,
@@ -4081,7 +4315,7 @@ static void hevc_mc_pu(struct hevcdec *d,
                          log2wd) + o1;
             }
             plane[(y + i / w) * stride + x + i % w] =
-                (hevc_u8)hevc_clip3(0, 255, v);
+                (hevc_u16)hevc_clip3(0, maxv, v);
         }
     }
 }
@@ -4415,13 +4649,36 @@ static void hevc_coding_unit(struct hevcdec *d, int x,
             }
         }
         {
-            int b0 = hevc_cabac_bin(
-                &d->cabac, HEVC_CTX_INTRA_CHROMA);
-            if (!b0)
-                chroma_mode = 4;
-            else
-                chroma_mode = hevc_cabac_bypass_bits(
-                    &d->cabac, 2);
+            /* 4:4:4: intra_chroma_pred_mode is
+               signalled per PB; otherwise once */
+            int ncm = d->sps_cur->chroma_format == 3
+                          ? npu
+                          : 1;
+            int cm_i;
+            chroma_mode = 4;
+            for (cm_i = 0; cm_i < ncm; cm_i++) {
+                int b0 = hevc_cabac_bin(
+                    &d->cabac, HEVC_CTX_INTRA_CHROMA);
+                int cm = !b0
+                             ? 4
+                             : hevc_cabac_bypass_bits(
+                                   &d->cabac, 2);
+                if (cm_i == 0)
+                    chroma_mode = cm;
+                if (ncm > 1) {
+                    int px = x + (cm_i & 1) * pus;
+                    int py = y + (cm_i >> 1) * pus;
+                    int bx, by;
+                    for (by = py >> 2;
+                         by < (py + pus) >> 2; by++)
+                        for (bx = px >> 2;
+                             bx < (px + pus) >> 2;
+                             bx++)
+                            d->blk_chroma_mode
+                                [by * HEVC_GW + bx] =
+                                (hevc_i8)cm;
+                }
+            }
         }
         for (i = 0; i < npu; i++) {
             int px = x + (i & 1) * pus;
@@ -4435,6 +4692,9 @@ static void hevc_coding_unit(struct hevcdec *d, int x,
                     int bi = by * HEVC_GW + bx;
                     d->blk_intra_mode[bi] =
                         (signed char)mode;
+                    if (npu == 1)
+                        d->blk_chroma_mode[bi] =
+                            (hevc_i8)chroma_mode;
                     d->blk_pu_x[bi] = (short)px;
                     d->blk_pu_y[bi] = (short)py;
                     d->blk_pu_w[bi] =
@@ -4450,10 +4710,12 @@ static void hevc_coding_unit(struct hevcdec *d, int x,
                     px, py, pus, mode, prev[i],
                     idx[i], chroma_mode);
 #endif
-            if (i == 0)
+            if (i == 0) {
+                d->cu_chroma_mode_raw = chroma_mode;
                 d->cu_intra_mode_c =
-                    hevc_chroma_mode_derive(chroma_mode,
+                    hevc_chroma_mode_derive(d, chroma_mode,
                                             mode);
+            }
         }
     } else {
         /* inter partitions */
@@ -4564,11 +4826,15 @@ static void hevc_coding_unit(struct hevcdec *d, int x,
                 ? sps->max_tu_depth_intra +
                       (part_mode == 3 ? 1 : 0)
                 : sps->max_tu_depth_inter;
-            hevc_transform_tree(d, x, y, x, y,
-                                log2size, 0, 0, 0, 0,
+            {
+            static const int zero_cbf[2] = { 0, 0 };
+            hevc_transform_tree(d, x, y, x, y, log2size,
+                                0, 0, zero_cbf,
+                                zero_cbf,
                                 max_depth,
                                 part_mode == 3 && intra,
                                 rs);
+            }
         } else {
             for (by = y >> 2; by < (y + size) >> 2;
                  by++)
@@ -4701,9 +4967,19 @@ static void hevc_sao_parse(struct hevcdec *d, int rs)
             d->sao_offset[cidx][rs][i] = 0;
         if (type != 0) {
             int abs_off[4];
+            int bd = hevc_bd(d, cidx);
+            int cmax = (1 << ((bd < 10 ? bd : 10) -
+                              5)) - 1;
+            int oshift = bd - (bd < 10 ? bd : 10) +
+                         (cidx
+                              ? d->pps_cur
+                                    ->sao_scale_chroma
+                              : d->pps_cur
+                                    ->sao_scale_luma);
             for (i = 0; i < 4; i++)
                 abs_off[i] =
-                    hevc_cabac_tu(d, 7, 0, 0);
+                    hevc_cabac_tu(d, cmax, 0, 0) <<
+                    oshift;
             if (type == 1) { /* band */
                 for (i = 0; i < 4; i++) {
                     int sign = 0;
@@ -4711,9 +4987,8 @@ static void hevc_sao_parse(struct hevcdec *d, int rs)
                         sign = hevc_cabac_bypass(
                             &d->cabac);
                     d->sao_offset[cidx][rs][i] =
-                        (signed char)(sign
-                                          ? -abs_off[i]
-                                          : abs_off[i]);
+                        (hevc_i16)(sign ? -abs_off[i]
+                                        : abs_off[i]);
                 }
                 d->sao_band[cidx][rs] =
                     (signed char)hevc_cabac_bypass_bits(
@@ -4724,8 +4999,8 @@ static void hevc_sao_parse(struct hevcdec *d, int rs)
                 };
                 for (i = 0; i < 4; i++)
                     d->sao_offset[cidx][rs][i] =
-                        (signed char)(eo_sign[i] *
-                                      abs_off[i]);
+                        (hevc_i16)(eo_sign[i] *
+                                   abs_off[i]);
                 if (cidx < 2)
                     d->sao_eo[cidx][rs] =
                         (signed char)
@@ -4871,14 +5146,15 @@ static int hevc_dsam(int p0, int p3, int q0, int q3,
    Samples accessed via callback-free pointer math:
    base points at q0,0; step_across/step_along. */
 static void hevc_deblock_luma_seg(
-    struct hevcdec *d, hevc_u8 *base, int step_across,
+    struct hevcdec *d, hevc_u16 *base, int step_across,
     int step_along, int bs, int qp_p, int qp_q,
     int beta_off, int tc_off, int tq_p, int tq_q)
 {
     int p[4][4], q[4][4], i, k;
     int qpl, beta, tc, dp0, dp3, dq0, dq3;
     int dpq0, dpq3, dp, dq, dd, dE, dEp, dEq;
-    (void)d;
+    int bd = d->sps_cur->bit_depth_luma;
+    int maxv = (1 << bd) - 1;
     for (k = 0; k < 4; k++)
         for (i = 0; i < 4; i++) {
             q[i][k] = base[i * step_across +
@@ -4888,9 +5164,12 @@ static void hevc_deblock_luma_seg(
         }
     qpl = (qp_q + qp_p + 1) >> 1;
     beta = hevc_beta_table[hevc_clip3(
-        0, 51, qpl + (beta_off << 1))];
+               0, 51, qpl + (beta_off << 1))] <<
+           (bd - 8);
     tc = hevc_tc_table[hevc_clip3(
-        0, 53, qpl + 2 * (bs - 1) + (tc_off << 1))];
+             0, 53, qpl + 2 * (bs - 1) +
+                        (tc_off << 1))] <<
+         (bd - 8);
     dp0 = hevc_abs(p[2][0] - 2 * p[1][0] + p[0][0]);
     dp3 = hevc_abs(p[2][3] - 2 * p[1][3] + p[0][3]);
     dq0 = hevc_abs(q[2][0] - 2 * q[1][0] + q[0][0]);
@@ -4952,9 +5231,9 @@ static void hevc_deblock_luma_seg(
                         4;
             if (hevc_abs(delta) < tc * 10) {
                 int dclip = hevc_clip3(-tc, tc, delta);
-                po[0] = hevc_clip3(0, 255,
+                po[0] = hevc_clip3(0, maxv,
                                    p[0][k] + dclip);
-                qo[0] = hevc_clip3(0, 255,
+                qo[0] = hevc_clip3(0, maxv,
                                    q[0][k] - dclip);
                 ndp = ndq = 1;
                 if (dEp) {
@@ -4964,7 +5243,7 @@ static void hevc_deblock_luma_seg(
                            1) -
                           p[1][k] + dclip) >>
                          1));
-                    po[1] = hevc_clip3(0, 255,
+                    po[1] = hevc_clip3(0, maxv,
                                        p[1][k] + dpv);
                     ndp = 2;
                 }
@@ -4975,7 +5254,7 @@ static void hevc_deblock_luma_seg(
                            1) -
                           q[1][k] - dclip) >>
                          1));
-                    qo[1] = hevc_clip3(0, 255,
+                    qo[1] = hevc_clip3(0, maxv,
                                        q[1][k] + dqv);
                     ndq = 2;
                 }
@@ -4987,23 +5266,25 @@ static void hevc_deblock_luma_seg(
             ndq = 0;
         for (i = 0; i < ndp; i++)
             base[-(i + 1) * step_across +
-                 k * step_along] = (hevc_u8)po[i];
+                 k * step_along] = (hevc_u16)po[i];
         for (i = 0; i < ndq; i++)
             base[i * step_across + k * step_along] =
-                (hevc_u8)qo[i];
+                (hevc_u16)qo[i];
     }
 }
 static void hevc_deblock_chroma_seg(
-    struct hevcdec *d, hevc_u8 *base, int step_across,
+    struct hevcdec *d, hevc_u16 *base, int step_across,
     int step_along, int qp_p, int qp_q, int cqp_off,
     int tc_off, int tq_p, int tq_q)
 {
-    int qpi, qpc, tc, k;
-    (void)d;
-    qpi = ((qp_q + qp_p + 1) >> 1) + cqp_off;
-    qpc = hevc_qp_c[hevc_clip3(0, 57, qpi)];
+    int qpc, tc, k;
+    int bd = d->sps_cur->bit_depth_chroma;
+    int maxv = (1 << bd) - 1;
+    qpc = hevc_chroma_qp(d, (qp_q + qp_p + 1) >> 1,
+                         cqp_off);
     tc = hevc_tc_table[hevc_clip3(
-        0, 53, qpc + 2 + (tc_off << 1))];
+             0, 53, qpc + 2 + (tc_off << 1))] <<
+         (bd - 8);
     for (k = 0; k < 4; k++) {
         int p0 = base[-step_across + k * step_along];
         int p1 = base[-2 * step_across +
@@ -5015,12 +5296,12 @@ static void hevc_deblock_chroma_seg(
             ((((q0 - p0) << 2) + p1 - q1 + 4) >> 3));
         if (!tq_p)
             base[-step_across + k * step_along] =
-                (hevc_u8)hevc_clip3(0, 255,
-                                    p0 + delta);
+                (hevc_u16)hevc_clip3(0, maxv,
+                                     p0 + delta);
         if (!tq_q)
             base[k * step_along] =
-                (hevc_u8)hevc_clip3(0, 255,
-                                    q0 - delta);
+                (hevc_u16)hevc_clip3(0, maxv,
+                                     q0 - delta);
     }
 }
 static void hevc_deblock(struct hevcdec *d)
@@ -5048,39 +5329,48 @@ static void hevc_deblock(struct hevcdec *d)
                 (d->blk_flags[qb] &
                  HEVC_BF_TRANSQUANT) != 0);
         }
-    /* vertical chroma: bS==2 at luma x%16==0,
-       segments of 4 chroma rows */
-    for (x = 16; x < d->pic_w; x += 16)
-        for (y = 0; y + 8 <= d->pic_h; y += 8) {
-            int bs = hevc_edge_bs(d, x, y, 1);
-            int qb, pb, rs, cx, cy;
-            if (bs != 2)
-                continue;
-            qb = hevc_blk_idx(x, y);
-            pb = hevc_blk_idx(x - 1, y);
-            rs = (y / d->ctb_size) * d->ctb_w +
-                 (x / d->ctb_size);
-            cx = x / 2;
-            cy = y / 2;
-            hevc_deblock_chroma_seg(
-                d, f->u + cy * (HEVCDEC_MAXW / 2) + cx,
-                1, HEVCDEC_MAXW / 2, d->blk_qp[pb],
-                d->blk_qp[qb], d->pps_cur->cb_qp_offset,
-                d->ctb_tc_off[rs],
-                (d->blk_flags[pb] &
-                 HEVC_BF_TRANSQUANT) != 0,
-                (d->blk_flags[qb] &
-                 HEVC_BF_TRANSQUANT) != 0);
-            hevc_deblock_chroma_seg(
-                d, f->v + cy * (HEVCDEC_MAXW / 2) + cx,
-                1, HEVCDEC_MAXW / 2, d->blk_qp[pb],
-                d->blk_qp[qb], d->pps_cur->cr_qp_offset,
-                d->ctb_tc_off[rs],
-                (d->blk_flags[pb] &
-                 HEVC_BF_TRANSQUANT) != 0,
-                (d->blk_flags[qb] &
-                 HEVC_BF_TRANSQUANT) != 0);
-        }
+    /* vertical chroma: bS==2 on the chroma 8-sample
+       grid (luma x step 8*SubWidthC), segments of
+       4 chroma rows (luma y step 4*SubHeightC) */
+    {
+        int sub_w = hevc_sub_w(d);
+        int sub_h = hevc_sub_h(d);
+        for (x = 8 * sub_w; x < d->pic_w;
+             x += 8 * sub_w)
+            for (y = 0; y + 4 * sub_h <= d->pic_h;
+                 y += 4 * sub_h) {
+                int bs = hevc_edge_bs(d, x, y, 1);
+                int qb, pb, rs, cx, cy;
+                if (bs != 2)
+                    continue;
+                qb = hevc_blk_idx(x, y);
+                pb = hevc_blk_idx(x - 1, y);
+                rs = (y / d->ctb_size) * d->ctb_w +
+                     (x / d->ctb_size);
+                cx = x / sub_w;
+                cy = y / sub_h;
+                hevc_deblock_chroma_seg(
+                    d, f->u + cy * HEVCDEC_MAXW + cx, 1,
+                    HEVCDEC_MAXW, d->blk_qp[pb],
+                    d->blk_qp[qb],
+                    d->pps_cur->cb_qp_offset,
+                    d->ctb_tc_off[rs],
+                    (d->blk_flags[pb] &
+                     HEVC_BF_TRANSQUANT) != 0,
+                    (d->blk_flags[qb] &
+                     HEVC_BF_TRANSQUANT) != 0);
+                hevc_deblock_chroma_seg(
+                    d, f->v + cy * HEVCDEC_MAXW + cx, 1,
+                    HEVCDEC_MAXW, d->blk_qp[pb],
+                    d->blk_qp[qb],
+                    d->pps_cur->cr_qp_offset,
+                    d->ctb_tc_off[rs],
+                    (d->blk_flags[pb] &
+                     HEVC_BF_TRANSQUANT) != 0,
+                    (d->blk_flags[qb] &
+                     HEVC_BF_TRANSQUANT) != 0);
+            }
+    }
     /* horizontal edges */
     for (y = 8; y < d->pic_h; y += 8)
         for (x = 0; x + 4 <= d->pic_w; x += 4) {
@@ -5102,37 +5392,45 @@ static void hevc_deblock(struct hevcdec *d)
                 (d->blk_flags[qb] &
                  HEVC_BF_TRANSQUANT) != 0);
         }
-    for (y = 16; y < d->pic_h; y += 16)
-        for (x = 0; x + 8 <= d->pic_w; x += 8) {
-            int bs = hevc_edge_bs(d, x, y, 0);
-            int qb, pb, rs, cx, cy;
-            if (bs != 2)
-                continue;
-            qb = hevc_blk_idx(x, y);
-            pb = hevc_blk_idx(x, y - 1);
-            rs = (y / d->ctb_size) * d->ctb_w +
-                 (x / d->ctb_size);
-            cx = x / 2;
-            cy = y / 2;
-            hevc_deblock_chroma_seg(
-                d, f->u + cy * (HEVCDEC_MAXW / 2) + cx,
-                HEVCDEC_MAXW / 2, 1, d->blk_qp[pb],
-                d->blk_qp[qb], d->pps_cur->cb_qp_offset,
-                d->ctb_tc_off[rs],
-                (d->blk_flags[pb] &
-                 HEVC_BF_TRANSQUANT) != 0,
-                (d->blk_flags[qb] &
-                 HEVC_BF_TRANSQUANT) != 0);
-            hevc_deblock_chroma_seg(
-                d, f->v + cy * (HEVCDEC_MAXW / 2) + cx,
-                HEVCDEC_MAXW / 2, 1, d->blk_qp[pb],
-                d->blk_qp[qb], d->pps_cur->cr_qp_offset,
-                d->ctb_tc_off[rs],
-                (d->blk_flags[pb] &
-                 HEVC_BF_TRANSQUANT) != 0,
-                (d->blk_flags[qb] &
-                 HEVC_BF_TRANSQUANT) != 0);
-        }
+    {
+        int sub_w = hevc_sub_w(d);
+        int sub_h = hevc_sub_h(d);
+        for (y = 8 * sub_h; y < d->pic_h;
+             y += 8 * sub_h)
+            for (x = 0; x + 4 * sub_w <= d->pic_w;
+                 x += 4 * sub_w) {
+                int bs = hevc_edge_bs(d, x, y, 0);
+                int qb, pb, rs, cx, cy;
+                if (bs != 2)
+                    continue;
+                qb = hevc_blk_idx(x, y);
+                pb = hevc_blk_idx(x, y - 1);
+                rs = (y / d->ctb_size) * d->ctb_w +
+                     (x / d->ctb_size);
+                cx = x / sub_w;
+                cy = y / sub_h;
+                hevc_deblock_chroma_seg(
+                    d, f->u + cy * HEVCDEC_MAXW + cx,
+                    HEVCDEC_MAXW, 1, d->blk_qp[pb],
+                    d->blk_qp[qb],
+                    d->pps_cur->cb_qp_offset,
+                    d->ctb_tc_off[rs],
+                    (d->blk_flags[pb] &
+                     HEVC_BF_TRANSQUANT) != 0,
+                    (d->blk_flags[qb] &
+                     HEVC_BF_TRANSQUANT) != 0);
+                hevc_deblock_chroma_seg(
+                    d, f->v + cy * HEVCDEC_MAXW + cx,
+                    HEVCDEC_MAXW, 1, d->blk_qp[pb],
+                    d->blk_qp[qb],
+                    d->pps_cur->cr_qp_offset,
+                    d->ctb_tc_off[rs],
+                    (d->blk_flags[pb] &
+                     HEVC_BF_TRANSQUANT) != 0,
+                    (d->blk_flags[qb] &
+                     HEVC_BF_TRANSQUANT) != 0);
+            }
+    }
 }
 /* ---------- SAO apply ---------- */
 static void hevc_sao_apply(struct hevcdec *d)
@@ -5146,20 +5444,22 @@ static void hevc_sao_apply(struct hevcdec *d)
     struct hevc_frame *f = &d->frames[d->cur];
     int cidx;
     for (cidx = 0; cidx < 3; cidx++) {
-        hevc_u8 *plane = cidx == 0 ? f->y
-                         : cidx == 1 ? f->u : f->v;
-        int stride = cidx ? HEVCDEC_MAXW / 2
-                          : HEVCDEC_MAXW;
-        int pw = cidx ? d->pic_w / 2 : d->pic_w;
-        int ph = cidx ? d->pic_h / 2 : d->pic_h;
-        int ctb = cidx ? d->ctb_size / 2
-                       : d->ctb_size;
+        hevc_u16 *plane = cidx == 0 ? f->y
+                          : cidx == 1 ? f->u : f->v;
+        int stride = HEVCDEC_MAXW;
+        int sub_w = cidx ? hevc_sub_w(d) : 1;
+        int sub_h = cidx ? hevc_sub_h(d) : 1;
+        int pw = d->pic_w / sub_w;
+        int ph = d->pic_h / sub_h;
+        int ctb_w = d->ctb_size / sub_w;
+        int ctb_h = d->ctb_size / sub_h;
+        int bd = hevc_bd(d, cidx);
+        int maxv = (1 << bd) - 1;
         int rx, ry, i;
-        /* snapshot into rbsp scratch */
         for (i = 0; i < ph; i++) {
             int j;
             for (j = 0; j < pw; j++)
-                d->rbsp[i * pw + j] =
+                d->sao_snap[i * pw + j] =
                     plane[i * stride + j];
         }
         for (ry = 0; ry < d->ctb_h; ry++)
@@ -5175,16 +5475,17 @@ static void hevc_sao_apply(struct hevcdec *d)
                 type = d->sao_type[cidx ? 1 : 0][rs];
                 if (!type)
                     continue;
-                for (y = ry * ctb;
-                     y < (ry + 1) * ctb && y < ph;
+                for (y = ry * ctb_h;
+                     y < (ry + 1) * ctb_h && y < ph;
                      y++)
-                    for (x = rx * ctb;
-                         x < (rx + 1) * ctb && x < pw;
+                    for (x = rx * ctb_w;
+                         x < (rx + 1) * ctb_w &&
+                         x < pw;
                          x++) {
-                        int lx = cidx ? x * 2 : x;
-                        int ly = cidx ? y * 2 : y;
+                        int lx = x * sub_w;
+                        int ly = y * sub_h;
                         int bi = hevc_blk_idx(lx, ly);
-                        int v = d->rbsp[y * pw + x];
+                        int v = d->sao_snap[y * pw + x];
                         int off = 0;
                         if (d->blk_flags[bi] &
                             HEVC_BF_TRANSQUANT)
@@ -5193,7 +5494,8 @@ static void hevc_sao_apply(struct hevcdec *d)
                             int band =
                                 d->sao_band[cidx][rs];
                             int idx =
-                                ((v >> 3) - band) & 31;
+                                ((v >> (bd - 5)) -
+                                 band) & 31;
                             if (idx < 4)
                                 off = d->sao_offset
                                           [cidx][rs]
@@ -5218,16 +5520,16 @@ static void hevc_sao_apply(struct hevcdec *d)
                                coordinates */
                             {
                                 int rs0 =
-                                    ((cidx ? y0 * 2 : y0) /
+                                    ((y0 * sub_h) /
                                      d->ctb_size) *
                                         d->ctb_w +
-                                    ((cidx ? x0 * 2 : x0) /
+                                    ((x0 * sub_w) /
                                      d->ctb_size);
                                 int rs1 =
-                                    ((cidx ? y1 * 2 : y1) /
+                                    ((y1 * sub_h) /
                                      d->ctb_size) *
                                         d->ctb_w +
-                                    ((cidx ? x1 * 2 : x1) /
+                                    ((x1 * sub_w) /
                                      d->ctb_size);
                                 if ((d->ctb_tile[rs0] !=
                                          d->ctb_tile[rs] ||
@@ -5243,8 +5545,8 @@ static void hevc_sao_apply(struct hevcdec *d)
                                     !d->ctb_lf_slices[rs])
                                     continue;
                             }
-                            s0 = v - d->rbsp[y0 * pw + x0];
-                            s1 = v - d->rbsp[y1 * pw + x1];
+                            s0 = v - d->sao_snap[y0 * pw + x0];
+                            s1 = v - d->sao_snap[y1 * pw + x1];
                             s0 = (s0 > 0) - (s0 < 0);
                             s1 = (s1 > 0) - (s1 < 0);
                             edge = 2 + s0 + s1;
@@ -5258,8 +5560,8 @@ static void hevc_sao_apply(struct hevcdec *d)
                                           [edge - 1];
                         }
                         plane[y * stride + x] =
-                            (hevc_u8)hevc_clip3(
-                                0, 255, v + off);
+                            (hevc_u16)hevc_clip3(
+                                0, maxv, v + off);
                     }
             }
     }
@@ -5469,6 +5771,16 @@ static void hevc_pic_begin(struct hevcdec *d, int poc,
         f->h = d->out_h;
         f->output_needed = 1;
         f->output_done = 0;
+        f->bit_depth = d->sps_cur->bit_depth_luma;
+        f->chroma_format = d->sps_cur->chroma_format;
+        f->full_range = d->sps_cur->vui_full_range;
+        f->primaries = d->sps_cur->colour_primaries;
+        f->transfer = d->sps_cur->transfer_char;
+        f->matrix = d->sps_cur->matrix_coeffs;
+        f->mastering_max = d->sei_mastering_max;
+        f->max_cll = d->sei_max_cll;
+        f->max_fall = d->sei_max_fall;
+        f->alt_transfer = d->sei_alt_transfer;
     }
 #ifdef HEVC_DEBUG
     fprintf(stderr, " PIC poc %d slot %d dpb", poc,
@@ -5518,6 +5830,59 @@ static void hevc_pic_finish(struct hevcdec *d)
     }
     d->pic_started = 0;
 }
+/* ---------- SEI (HDR10 metadata) ---------- */
+/* Parse prefix/suffix SEI messages; only the HDR10
+   trio is retained: mastering display colour
+   volume (137), content light level (144) and
+   alternative transfer characteristics (147).
+   Everything else is skipped by payload size. */
+static int hevc_parse_sei(struct hevcdec *d,
+                          const hevc_u8 *rbsp, int len)
+{
+    int i = 0;
+    while (i < len) {
+        int type = 0, size = 0;
+        const hevc_u8 *pl;
+        while (i < len && rbsp[i] == 0xFF) {
+            type += 255;
+            i++;
+        }
+        if (i >= len)
+            break;
+        type += rbsp[i++];
+        while (i < len && rbsp[i] == 0xFF) {
+            size += 255;
+            i++;
+        }
+        if (i >= len)
+            break;
+        size += rbsp[i++];
+        if (i + size > len)
+            break;
+        pl = rbsp + i;
+        if (type == 137 && size >= 24) {
+            /* primaries/white point u16 x8, then
+               max/min luminance u32 (0.0001 cd/m2) */
+            d->sei_mastering_max =
+                (pl[16] << 24) | (pl[17] << 16) |
+                (pl[18] << 8) | pl[19];
+            d->sei_mastering_min =
+                (pl[20] << 24) | (pl[21] << 16) |
+                (pl[22] << 8) | pl[23];
+        } else if (type == 144 && size >= 4) {
+            d->sei_max_cll = (pl[0] << 8) | pl[1];
+            d->sei_max_fall = (pl[2] << 8) | pl[3];
+        } else if (type == 147 && size >= 1) {
+            d->sei_alt_transfer = pl[0];
+        }
+        i += size;
+        /* trailing rbsp_trailing_bits byte */
+        if (i < len && rbsp[i] == 0x80 &&
+            i == len - 1)
+            break;
+    }
+    return 0;
+}
 /* ---------- NAL dispatch / API ---------- */
 static int hevc_decode_nal(struct hevcdec *d,
                            const hevc_u8 *nal, int len,
@@ -5551,12 +5916,13 @@ static int hevc_decode_nal(struct hevcdec *d,
         return hevc_parse_sps(d, d->rbsp, rlen);
     case HEVC_NAL_PPS:
         return hevc_parse_pps(d, d->rbsp, rlen);
+    case HEVC_NAL_SEI_PREFIX:
+    case HEVC_NAL_SEI_SUFFIX:
+        return hevc_parse_sei(d, d->rbsp, rlen);
     case HEVC_NAL_AUD:
     case HEVC_NAL_EOS:
     case HEVC_NAL_EOB:
     case HEVC_NAL_FD:
-    case HEVC_NAL_SEI_PREFIX:
-    case HEVC_NAL_SEI_SUFFIX:
         return 0;
     default:
         break;
@@ -5723,7 +6089,228 @@ static int hevcdec_decode(struct hevcdec *d,
     }
     return 0;
 }
+/* HDR10 presentation: PQ EOTF table (E' 0..1 ->
+   luminance in 1/16 nit) and linear->sRGB table,
+   generated from SMPTE ST 2084 / IEC 61966-2-1
+   constants.  Tone mapping is extended Reinhard
+   to a 100-nit SDR peak with source peak from
+   MaxCLL / mastering-display max (default
+   1000 nits), hue preserved by scaling on the
+   max channel; BT.2020 linear is gamut-converted
+   to BT.709.  This is an SDR mapping for the
+   RGB565 panel, stated - not HDR passthrough. */
+static const int hevc_pq_lut[1024] = {
+    0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,1,
+    1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,2,
+    2,2,2,2,2,2,2,2,
+    2,2,2,2,2,3,3,3,
+    3,3,3,3,3,3,3,3,
+    4,4,4,4,4,4,4,4,
+    4,5,5,5,5,5,5,5,
+    5,6,6,6,6,6,6,6,
+    7,7,7,7,7,7,8,8,
+    8,8,8,9,9,9,9,9,
+    10,10,10,10,10,11,11,11,
+    11,12,12,12,12,13,13,13,
+    13,14,14,14,14,15,15,15,
+    16,16,16,16,17,17,17,18,
+    18,18,19,19,20,20,20,21,
+    21,21,22,22,23,23,23,24,
+    24,25,25,25,26,26,27,27,
+    28,28,29,29,30,30,31,31,
+    32,32,33,33,34,34,35,36,
+    36,37,37,38,39,39,40,40,
+    41,42,42,43,44,44,45,46,
+    46,47,48,49,49,50,51,52,
+    52,53,54,55,56,56,57,58,
+    59,60,61,62,62,63,64,65,
+    66,67,68,69,70,71,72,73,
+    74,75,76,77,78,79,81,82,
+    83,84,85,86,87,89,90,91,
+    92,94,95,96,97,99,100,101,
+    103,104,105,107,108,110,111,113,
+    114,116,117,119,120,122,123,125,
+    127,128,130,132,133,135,137,138,
+    140,142,144,146,147,149,151,153,
+    155,157,159,161,163,165,167,169,
+    171,173,175,177,180,182,184,186,
+    189,191,193,196,198,200,203,205,
+    208,210,213,215,218,220,223,226,
+    228,231,234,237,239,242,245,248,
+    251,254,257,260,263,266,269,272,
+    275,278,282,285,288,291,295,298,
+    302,305,309,312,316,319,323,326,
+    330,334,338,342,345,349,353,357,
+    361,365,369,373,378,382,386,390,
+    395,399,404,408,412,417,422,426,
+    431,436,440,445,450,455,460,465,
+    470,475,480,486,491,496,502,507,
+    513,518,524,529,535,541,547,552,
+    558,564,570,576,582,589,595,601,
+    608,614,621,627,634,640,647,654,
+    661,668,675,682,689,696,704,711,
+    718,726,733,741,749,757,764,772,
+    780,788,797,805,813,822,830,839,
+    847,856,865,874,883,892,901,910,
+    919,929,938,948,957,967,977,987,
+    997,1007,1017,1027,1038,1048,1059,1070,
+    1080,1091,1102,1113,1124,1136,1147,1159,
+    1170,1182,1194,1206,1218,1230,1242,1255,
+    1267,1280,1292,1305,1318,1331,1344,1358,
+    1371,1385,1398,1412,1426,1440,1454,1469,
+    1483,1498,1512,1527,1542,1557,1573,1588,
+    1604,1619,1635,1651,1667,1684,1700,1717,
+    1733,1750,1767,1784,1802,1819,1837,1855,
+    1873,1891,1909,1927,1946,1965,1984,2003,
+    2022,2042,2061,2081,2101,2122,2142,2163,
+    2183,2204,2225,2247,2268,2290,2312,2334,
+    2356,2379,2401,2424,2447,2471,2494,2518,
+    2542,2566,2591,2615,2640,2665,2690,2716,
+    2742,2768,2794,2820,2847,2874,2901,2928,
+    2956,2984,3012,3041,3069,3098,3127,3157,
+    3186,3216,3247,3277,3308,3339,3370,3402,
+    3434,3466,3498,3531,3564,3598,3631,3665,
+    3699,3734,3769,3804,3839,3875,3911,3948,
+    3985,4022,4059,4097,4135,4173,4212,4251,
+    4291,4331,4371,4411,4452,4493,4535,4577,
+    4619,4662,4705,4749,4793,4837,4882,4927,
+    4972,5018,5064,5111,5158,5206,5254,5302,
+    5351,5400,5450,5500,5551,5602,5653,5705,
+    5758,5810,5864,5918,5972,6027,6082,6138,
+    6194,6251,6308,6366,6424,6483,6542,6602,
+    6662,6723,6785,6847,6909,6973,7036,7100,
+    7165,7231,7297,7363,7430,7498,7566,7635,
+    7705,7775,7846,7917,7989,8062,8135,8209,
+    8284,8359,8435,8512,8590,8668,8746,8826,
+    8906,8987,9068,9151,9234,9317,9402,9487,
+    9573,9660,9748,9836,9925,10015,10106,10197,
+    10290,10383,10477,10572,10667,10764,10861,10959,
+    11059,11159,11260,11361,11464,11568,11672,11778,
+    11884,11991,12100,12209,12319,12431,12543,12656,
+    12770,12886,13002,13119,13238,13357,13478,13599,
+    13722,13846,13970,14096,14223,14352,14481,14612,
+    14743,14876,15010,15146,15282,15420,15559,15699,
+    15840,15983,16127,16272,16419,16567,16716,16866,
+    17018,17171,17326,17482,17639,17798,17958,18120,
+    18283,18448,18614,18781,18950,19121,19293,19467,
+    19642,19819,19997,20177,20358,20542,20727,20913,
+    21101,21291,21483,21676,21871,22068,22266,22467,
+    22669,22873,23079,23287,23496,23708,23921,24136,
+    24353,24573,24794,25017,25242,25469,25699,25930,
+    26163,26399,26637,26876,27118,27363,27609,27858,
+    28109,28362,28617,28875,29135,29398,29662,29930,
+    30199,30471,30746,31023,31303,31585,31869,32157,
+    32447,32739,33034,33332,33633,33936,34242,34551,
+    34863,35178,35495,35815,36139,36465,36794,37126,
+    37461,37800,38141,38485,38833,39184,39538,39895,
+    40256,40620,40987,41357,41731,42109,42489,42874,
+    43262,43653,44048,44447,44849,45255,45665,46078,
+    46496,46917,47342,47771,48204,48641,49082,49527,
+    49976,50429,50886,51348,51814,52284,52759,53238,
+    53721,54209,54702,55198,55700,56206,56717,57233,
+    57753,58279,58809,59344,59884,60429,60979,61534,
+    62095,62661,63231,63808,64389,64976,65569,66167,
+    66771,67380,67995,68616,69242,69875,70513,71157,
+    71808,72464,73127,73795,74470,75152,75840,76534,
+    77235,77942,78656,79377,80104,80839,81580,82328,
+    83084,83846,84616,85393,86177,86969,87768,88574,
+    89389,90211,91041,91878,92724,93578,94439,95309,
+    96188,97074,97969,98873,99785,100705,101635,102573,
+    103521,104477,105442,106417,107401,108394,109397,110410,
+    111432,112464,113506,114557,115619,116691,117774,118866,
+    119970,121083,122208,123343,124489,125647,126815,127995,
+    129186,130388,131603,132828,134066,135316,136577,137851,
+    139138,140436,141748,143072,144409,145758,147121,148498,
+    149887,151290,152707,154137,155582,157040,158513,160000,
+};
+static const unsigned char hevc_srgb_lut[1024] = {
+    0,3,6,10,13,15,18,20,22,23,25,27,28,30,31,32,
+    34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,
+    49,50,51,52,53,53,54,55,56,56,57,58,58,59,60,61,
+    61,62,62,63,64,64,65,66,66,67,67,68,68,69,70,70,
+    71,71,72,72,73,73,74,74,75,76,76,77,77,78,78,79,
+    79,79,80,80,81,81,82,82,83,83,84,84,85,85,85,86,
+    86,87,87,88,88,88,89,89,90,90,91,91,91,92,92,93,
+    93,93,94,94,95,95,95,96,96,97,97,97,98,98,98,99,
+    99,99,100,100,101,101,101,102,102,102,103,103,103,104,104,104,
+    105,105,106,106,106,107,107,107,108,108,108,109,109,109,110,110,
+    110,110,111,111,111,112,112,112,113,113,113,114,114,114,115,115,
+    115,115,116,116,116,117,117,117,118,118,118,118,119,119,119,120,
+    120,120,121,121,121,121,122,122,122,123,123,123,123,124,124,124,
+    125,125,125,125,126,126,126,126,127,127,127,128,128,128,128,129,
+    129,129,129,130,130,130,130,131,131,131,131,132,132,132,133,133,
+    133,133,134,134,134,134,135,135,135,135,136,136,136,136,137,137,
+    137,137,138,138,138,138,138,139,139,139,139,140,140,140,140,141,
+    141,141,141,142,142,142,142,143,143,143,143,143,144,144,144,144,
+    145,145,145,145,146,146,146,146,146,147,147,147,147,148,148,148,
+    148,148,149,149,149,149,150,150,150,150,150,151,151,151,151,152,
+    152,152,152,152,153,153,153,153,153,154,154,154,154,155,155,155,
+    155,155,156,156,156,156,156,157,157,157,157,157,158,158,158,158,
+    158,159,159,159,159,159,160,160,160,160,160,161,161,161,161,161,
+    162,162,162,162,162,163,163,163,163,163,164,164,164,164,164,165,
+    165,165,165,165,166,166,166,166,166,167,167,167,167,167,168,168,
+    168,168,168,168,169,169,169,169,169,170,170,170,170,170,171,171,
+    171,171,171,171,172,172,172,172,172,173,173,173,173,173,173,174,
+    174,174,174,174,175,175,175,175,175,175,176,176,176,176,176,177,
+    177,177,177,177,177,178,178,178,178,178,178,179,179,179,179,179,
+    179,180,180,180,180,180,181,181,181,181,181,181,182,182,182,182,
+    182,182,183,183,183,183,183,183,184,184,184,184,184,184,185,185,
+    185,185,185,185,186,186,186,186,186,186,187,187,187,187,187,187,
+    188,188,188,188,188,188,189,189,189,189,189,189,190,190,190,190,
+    190,190,191,191,191,191,191,191,191,192,192,192,192,192,192,193,
+    193,193,193,193,193,194,194,194,194,194,194,194,195,195,195,195,
+    195,195,196,196,196,196,196,196,197,197,197,197,197,197,197,198,
+    198,198,198,198,198,199,199,199,199,199,199,199,200,200,200,200,
+    200,200,200,201,201,201,201,201,201,202,202,202,202,202,202,202,
+    203,203,203,203,203,203,203,204,204,204,204,204,204,204,205,205,
+    205,205,205,205,206,206,206,206,206,206,206,207,207,207,207,207,
+    207,207,208,208,208,208,208,208,208,209,209,209,209,209,209,209,
+    210,210,210,210,210,210,210,211,211,211,211,211,211,211,212,212,
+    212,212,212,212,212,212,213,213,213,213,213,213,213,214,214,214,
+    214,214,214,214,215,215,215,215,215,215,215,216,216,216,216,216,
+    216,216,216,217,217,217,217,217,217,217,218,218,218,218,218,218,
+    218,219,219,219,219,219,219,219,219,220,220,220,220,220,220,220,
+    221,221,221,221,221,221,221,221,222,222,222,222,222,222,222,222,
+    223,223,223,223,223,223,223,224,224,224,224,224,224,224,224,225,
+    225,225,225,225,225,225,225,226,226,226,226,226,226,226,227,227,
+    227,227,227,227,227,227,228,228,228,228,228,228,228,228,229,229,
+    229,229,229,229,229,229,230,230,230,230,230,230,230,230,231,231,
+    231,231,231,231,231,231,232,232,232,232,232,232,232,232,233,233,
+    233,233,233,233,233,233,234,234,234,234,234,234,234,234,235,235,
+    235,235,235,235,235,235,236,236,236,236,236,236,236,236,236,237,
+    237,237,237,237,237,237,237,238,238,238,238,238,238,238,238,239,
+    239,239,239,239,239,239,239,239,240,240,240,240,240,240,240,240,
+    241,241,241,241,241,241,241,241,241,242,242,242,242,242,242,242,
+    242,243,243,243,243,243,243,243,243,243,244,244,244,244,244,244,
+    244,244,245,245,245,245,245,245,245,245,245,246,246,246,246,246,
+    246,246,246,246,247,247,247,247,247,247,247,247,248,248,248,248,
+    248,248,248,248,248,249,249,249,249,249,249,249,249,249,250,250,
+    250,250,250,250,250,250,250,251,251,251,251,251,251,251,251,251,
+    252,252,252,252,252,252,252,252,252,253,253,253,253,253,253,253,
+    253,253,254,254,254,254,254,254,254,254,254,255,255,255,255,255,
+};
+
+static int hevc_pq_channel(int e_q12)
+{
+    int idx = hevc_clip3(0, 4096, e_q12) * 1023 >> 12;
+    /* luminance nits*16 -> linear Q12, 100 nit = 1 */
+    return hevc_pq_lut[idx] * 256 / 100;
+}
 /* output one frame in presentation order as RGB565.
+   SDR: legacy BT.601 limited-range conversion for
+   unspecified/601 matrix (unchanged from VIDEO-S6
+   at 8-bit; higher bit depths shift down), proper
+   range expansion + coefficients for full-range
+   or BT.709/BT.2020 matrix.  PQ (transfer 16 or
+   alternative-transfer 16): HDR10 tone map above.
+   HLG (18) is presented with the SDR matrix only,
+   stated approximation.
    Returns 1 if a frame was produced. */
 static int hevcdec_output(struct hevcdec *d,
                           hevc_u16 *rgb, int stride,
@@ -5754,29 +6341,147 @@ static int hevcdec_output(struct hevcdec *d,
     {
         struct hevc_frame *f = &d->frames[best];
         int x, y;
+        int sub_w = f->chroma_format == 3 ? 1 : 2;
+        int sub_h = f->chroma_format == 1 ? 2 : 1;
         int ox = d->sps_cur
-                     ? d->sps_cur->conf_left * 2
+                     ? d->sps_cur->conf_left * sub_w
                      : 0;
         int oy = d->sps_cur
-                     ? d->sps_cur->conf_top * 2
+                     ? d->sps_cur->conf_top * sub_h
                      : 0;
+        int bd = f->bit_depth ? f->bit_depth : 8;
+        int pq = f->transfer == 16 ||
+                 f->alt_transfer == 16;
+        int peak = f->max_cll > 0 ? f->max_cll
+                   : f->mastering_max > 0
+                       ? f->mastering_max / 10000
+                       : 1000;
+        if (peak < 100)
+            peak = 100;
+        if (peak > 10000)
+            peak = 10000;
         for (y = 0; y < f->h; y++)
             for (x = 0; x < f->w; x++) {
                 int yy = f->y[(y + oy) *
                                   HEVCDEC_MAXW +
                               x + ox];
-                int uu = f->u[((y + oy) / 2) *
-                                  (HEVCDEC_MAXW / 2) +
-                              (x + ox) / 2] - 128;
-                int vv = f->v[((y + oy) / 2) *
-                                  (HEVCDEC_MAXW / 2) +
-                              (x + ox) / 2] - 128;
-                int r = yy + ((359 * vv) >> 8);
-                int g = yy - ((88 * uu + 183 * vv) >> 8);
-                int b = yy + ((454 * uu) >> 8);
-                r = hevc_clip3(0, 255, r);
-                g = hevc_clip3(0, 255, g);
-                b = hevc_clip3(0, 255, b);
+                int uu = f->u[((y + oy) / sub_h) *
+                                  HEVCDEC_MAXW +
+                              (x + ox) / sub_w];
+                int vv = f->v[((y + oy) / sub_h) *
+                                  HEVCDEC_MAXW +
+                              (x + ox) / sub_w];
+                int r, g, b;
+                if (pq) {
+                    /* BT.2020 NCL, limited/full to
+                       R'G'B' Q12, PQ EOTF, gamut
+                       2020->709 linear, tone map */
+                    int yq, cb, cr, rq, gq, bq;
+                    int lr, lg, lb, m, md, white;
+                    long long term;
+                    if (f->full_range) {
+                        int maxv = (1 << bd) - 1;
+                        yq = yy * 4096 / maxv;
+                        cb = (uu - (1 << (bd - 1))) *
+                             4096 / maxv;
+                        cr = (vv - (1 << (bd - 1))) *
+                             4096 / maxv;
+                    } else {
+                        yq = (yy - (16 << (bd - 8))) *
+                             4096 / (219 << (bd - 8));
+                        cb = (uu - (128 << (bd - 8))) *
+                             4096 / (224 << (bd - 8));
+                        cr = (vv - (128 << (bd - 8))) *
+                             4096 / (224 << (bd - 8));
+                    }
+                    rq = yq + (6040 * cr >> 12);
+                    gq = yq - (674 * cb >> 12) -
+                         (2340 * cr >> 12);
+                    bq = yq + (7707 * cb >> 12);
+                    lr = hevc_pq_channel(rq);
+                    lg = hevc_pq_channel(gq);
+                    lb = hevc_pq_channel(bq);
+                    r = (6801 * lr - 2407 * lg -
+                         298 * lb) >> 12;
+                    g = (-510 * lr + 4640 * lg -
+                         34 * lb) >> 12;
+                    b = (-75 * lr - 412 * lg +
+                         4582 * lb) >> 12;
+                    if (r < 0) r = 0;
+                    if (g < 0) g = 0;
+                    if (b < 0) b = 0;
+                    m = r > g ? r : g;
+                    if (b > m) m = b;
+                    if (m > 0) {
+                        white = peak * 4096 / 100;
+                        term = 4096 +
+                            (long long)m * m * 4096 /
+                                ((long long)white *
+                                 white);
+                        md = (int)((long long)m *
+                                   term / (4096 + m));
+                        r = (int)((long long)r * md /
+                                  m);
+                        g = (int)((long long)g * md /
+                                  m);
+                        b = (int)((long long)b * md /
+                                  m);
+                    }
+                    r = hevc_srgb_lut[hevc_clip3(
+                        0, 4096, r) * 1023 >> 12];
+                    g = hevc_srgb_lut[hevc_clip3(
+                        0, 4096, g) * 1023 >> 12];
+                    b = hevc_srgb_lut[hevc_clip3(
+                        0, 4096, b) * 1023 >> 12];
+                } else if (!f->full_range &&
+                           f->matrix != 1 &&
+                           f->matrix != 9) {
+                    /* legacy VIDEO-S6 path */
+                    int y8 = yy >> (bd - 8);
+                    int u8 = (uu >> (bd - 8)) - 128;
+                    int v8 = (vv >> (bd - 8)) - 128;
+                    r = y8 + ((359 * v8) >> 8);
+                    g = y8 - ((88 * u8 + 183 * v8) >>
+                              8);
+                    b = y8 + ((454 * u8) >> 8);
+                    r = hevc_clip3(0, 255, r);
+                    g = hevc_clip3(0, 255, g);
+                    b = hevc_clip3(0, 255, b);
+                } else {
+                    int y8, u8, v8, kr, kg1, kg2, kb;
+                    if (f->full_range) {
+                        y8 = yy * 255 /
+                             ((1 << bd) - 1);
+                        u8 = (uu - (1 << (bd - 1))) *
+                             255 / ((1 << bd) - 1);
+                        v8 = (vv - (1 << (bd - 1))) *
+                             255 / ((1 << bd) - 1);
+                    } else {
+                        y8 = (yy - (16 << (bd - 8))) *
+                             255 / (219 << (bd - 8));
+                        u8 = (uu - (128 << (bd - 8))) *
+                             255 / (224 << (bd - 8));
+                        v8 = (vv - (128 << (bd - 8))) *
+                             255 / (224 << (bd - 8));
+                    }
+                    if (f->matrix == 9) {
+                        kr = 378; kg1 = 42;
+                        kg2 = 146; kb = 481;
+                    } else if (f->matrix == 1) {
+                        kr = 403; kg1 = 48;
+                        kg2 = 120; kb = 475;
+                    } else {
+                        kr = 359; kg1 = 88;
+                        kg2 = 183; kb = 454;
+                    }
+                    r = y8 + ((kr * v8) >> 8);
+                    g = y8 - ((kg1 * u8 + kg2 * v8) >>
+                              8);
+                    b = y8 + ((kb * u8) >> 8);
+                    r = hevc_clip3(0, 255, r);
+                    g = hevc_clip3(0, 255, g);
+                    b = hevc_clip3(0, 255, b);
+                }
                 rgb[y * stride + x] =
                     (hevc_u16)(((r >> 3) << 11) |
                                ((g >> 2) << 5) |

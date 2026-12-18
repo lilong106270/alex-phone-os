@@ -6363,11 +6363,14 @@ static int js_av1_codec_ok(const char *t, int tl)
         return 0;
     return i + 3 == tl || t[i + 3] == '.';
 }
-/* VIDEO-S6: HEVC codec token, supported subset
-   only - bare "hev1"/"hvc1", or hev1.1./hvc1.1.
-   (Main profile, 8-bit 4:2:0; further fields
-   tolerated). Main10 (hev1.2.) and other profiles
-   refuse, matching hevcdec.h. */
+/* VIDEO-S7: HEVC codec token, supported subset
+   only - bare "hev1"/"hvc1", or profile 1 Main,
+   2 Main10, 3 Main Still, 4 RExt (4:2:2/4:4:4,
+   8/10-bit; further fields tolerated).  The codec
+   string does not encode chroma/bit depth beyond
+   profile, so this answers the profile family;
+   mono/PCM/range-ext streams still refuse at
+   decode.  Other profiles refuse. */
 static int js_hevc_codec_ok(const char *t, int tl)
 {
     if (js_mime_tok_eq(t, tl, "hev1") ||
@@ -6375,8 +6378,10 @@ static int js_hevc_codec_ok(const char *t, int tl)
         return 1;
     if (tl < 8)
         return 0;
-    if (!js_mime_tok_eq(t, 7, "hev1.1.") &&
-        !js_mime_tok_eq(t, 7, "hvc1.1."))
+    if (!js_mime_tok_eq(t, 5, "hev1.") &&
+        !js_mime_tok_eq(t, 5, "hvc1."))
+        return 0;
+    if (t[5] < '1' || t[5] > '4' || t[6] != '.')
         return 0;
     return 1;
 }
@@ -7135,7 +7140,7 @@ static int js_mse_mime_kind(const char *mime)
                         ok = 1;
                         saw_video = 1;
                     }
-                    /* VIDEO-S6: hev1/hvc1 Main */
+                    /* VIDEO-S7: hev1/hvc1 Main/Main10/RExt */
                     if (js_hevc_codec_ok(t, tl)) {
                         ok = 1;
                         saw_video = 1;

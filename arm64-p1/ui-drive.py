@@ -28233,14 +28233,15 @@ def main_video6():
     /video6.html: demo6.mp4 hev1 320x240 15fps 4.0s
     GOP/B-frames synthetic (red|blue, green strip
     from t=2, moving white box) + AAC 440 Hz with
-    poster.png, and bad6.mp4 (Main10, refused).
+    poster.png, and bad6.mp4 (mono, refused; VIDEO-S7
+    moved the refusal leg off Main10).
     Two video slots only, so the page JS swaps the
     main element's src after the hev1 leg:
     demo6h.mp4 (hvc1 + AAC, same picture).
     Legs: load markers (fmt=mp4
     w/h/frames/audio=aac, poster, bad6
     result=fail), canPlayType hev1/hvc1 matrix
-    (Main ok, Main10 + audio-only + webm refused),
+    (Main + Main10 ok, audio-only + webm refused),
     MSE isTypeSupported hev1 matrix, JS init
     duration/videoWidth/Height/readyState/poster,
     loadedmetadata x2 + bad error event,
@@ -28360,7 +28361,7 @@ def main_video6():
             raise RuntimeError("bad6 result=fail line missing")
         steps.append("hev1 demuxed, aac track "
                      "decoded, poster decoded, "
-                     "main10 refused")
+                     "mono refused")
         # geometry of the video box (i=0)
         ms = _re.findall(r"UI DOM media i=(\d+) node=\d+ "
                          r"y=(\d+) h=(\d+)", log_all())
@@ -28459,8 +28460,10 @@ def main_video6():
         if any(i == "0" for i, _f, _r in decerr):
             raise RuntimeError(
                 f"main element decerr {decerr}")
-        # Main10 refused at hvcC extradata/first-frame
+        # mono refused at hvcC extradata/first-frame
         # decode: load fail rc=-5, no decerr line
+        # (VIDEO-S7: Main10 plays; refusal leg is
+        # monochrome now)
         if "bad6.mp4" not in log_all() or \
                 "result=fail rc=-5" not in log_all():
             raise RuntimeError(
@@ -28482,12 +28485,12 @@ def main_video6():
                      "ready=4 poster ok")
         cpt = jsval(r"cpt (\S+)")
         want_cpt = ("maybe,probably,probably,probably,"
-                    "-,-,-,-")
+                    "probably,probably,-,-")
         if cpt != want_cpt:
             raise RuntimeError(f"cpt {cpt}")
         steps.append("canPlayType hev1 matrix exact")
         mse = jsval(r"mse (\S+)")
-        if mse != "true,true,false,false":
+        if mse != "true,true,true,false":
             raise RuntimeError(f"mse {mse}")
         steps.append("MSE isTypeSupported hev1 exact")
         for want in ("VIDEO6 lm phase=0 dur=4",
@@ -28585,6 +28588,283 @@ def main_video6():
         print(" -", s)
     return rc
 
+
+
+
+def main_video7():
+    """VIDEO-S7: <video> HEVC Main10/422/444/HDR10.
+
+    One boot (net + virtio-snd wav capture),
+    /video7.html: demo7.mp4 Main10, then JS swaps
+    demo7-422.mp4 (RExt 4:2:2), demo7-444.mp4
+    (RExt 4:4:4), demo7-hdr.mp4 (Main10 BT.2020 PQ
+    + mastering/CLL SEI, SDR tone-mapped output),
+    each 320x240 15fps 4.0s synthetic + AAC 440 Hz;
+    bad7.mp4 mono refused; then MSE appendBuffer of
+    demo7m.mp4 (fragmented Main10) on the same
+    element.  Legs: load markers x5 + bad fail,
+    canPlayType/MSE matrix (Main/Main10/RExt ok,
+    profile 5 + webm refused), init, lm/seek/play/
+    ended per phase, frame pixels at t=3 for
+    Main10 and HDR (SDR-mapped, loose tol), MSE
+    buffered/seek/play/ended, perf marker, AAC
+    capture tone.
+    Evidence: logs/parallel-video7-serial.log,
+    results/parallel-video7-{frame,hdr,mse}.png,
+    results/parallel-video7-capture.wav.
+    """
+    import re as _re
+    tag = "parallel-video7"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    wav = os.path.join(RESULTS, f"{tag}-capture.wav")
+    for pth in (proxylog, sitelog, wav):
+        if os.path.exists(pth):
+            os.unlink(pth)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_all():
+        try:
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_count(needle, count, timeout=90):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if log_all().count(needle) >= count:
+                return True
+            time.sleep(0.2)
+        return False
+
+    def shot(name):
+        time.sleep(0.4)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def px(ppm, x, y, want, what, tol=40):
+        got = ppm_pixel(ppm, x, y)[:3]
+        if any(abs(got[k] - want[k]) > tol for k in range(3)):
+            raise RuntimeError(
+                f"pixel {what} at ({x},{y}): got {got}, "
+                f"want {want}")
+        steps.append(f"pixel {what} = {got}")
+
+    def jsval(pat):
+        ms = _re.findall(r"UI JS log VIDEO7 " + pat, log_all())
+        if not ms:
+            raise RuntimeError(f"no VIDEO7 log for {pat}")
+        return ms[-1]
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port), timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        qemu, qmp = start_qemu(
+            log, net=True,
+            audio=f"wav,id=aud0,path={wav}")
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "127.0.0.1:8130/video7.html")
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != "Video7 Page":
+            raise RuntimeError(f"title {m.get('title')!r}")
+        for want in ("demo7.mp4",
+                     "fmt=mp4 w=320 h=240 frames=60",
+                     "audio=aac asamples=",
+                     "bad7.mp4", "result=fail"):
+            if not wait_count(want, 1, 60):
+                raise RuntimeError(f"missing load {want}")
+        if not _re.search(r"bad7\.mp4.*result=fail",
+                          log_all()):
+            raise RuntimeError("bad7 result=fail line missing")
+        steps.append("main10 demuxed, aac decoded, "
+                     "mono refused")
+        ms = _re.findall(r"UI DOM media i=(\d+) node=\d+ "
+                         r"y=(\d+) h=(\d+)", log_all())
+        geo = {int(a): (int(b), int(c)) for a, b, c in ms}
+        if 0 not in geo:
+            raise RuntimeError(f"media markers {ms}")
+        vy, vh = geo[0]
+        fx = 36 + (1008 - 756) // 2
+        def sx(x):
+            return fx + int(x * 756 / 320)
+        def sy(yy):
+            return vy + int(yy * vh / 240)
+        def frame_pixels(ppm, what, tol=40, wth=200):
+            px(ppm, sx(80), sy(60), (255, 0, 0),
+               f"{what} red", tol)
+            px(ppm, sx(280), sy(60), (0, 0, 255),
+               f"{what} blue", tol)
+            px(ppm, sx(160), sy(175), (0, 160, 0),
+               f"{what} green strip", tol)
+            white = 0
+            for yy in range(sy(100), sy(140), 3):
+                for xx in range(sx(230), sx(290), 3):
+                    r, g, bb = ppm_pixel(ppm, xx, yy)[:3]
+                    if r > wth and g > wth and bb > wth:
+                        white += 1
+            if white < 20:
+                raise RuntimeError(
+                    f"{what} white box scan {white}")
+            steps.append(f"{what} pixels ok white={white}")
+        # phase 0 Main10: seek holds paused 2.5 s
+        if not wait_count("UI JS log VIDEO7 seek phase=0",
+                          1, 120):
+            raise RuntimeError("VIDEO7 seek0 missing")
+        ppm = shot("parallel-video7-frame")
+        frame_pixels(ppm, "main10 frame")
+        # phases 1/2 (422/444) run through; phase 3 HDR
+        if not wait_count("UI JS log VIDEO7 seek phase=3",
+                          1, 300):
+            raise RuntimeError("VIDEO7 seek3 missing")
+        for want in ("demo7-422.mp4", "demo7-444.mp4",
+                     "demo7-hdr.mp4"):
+            if want not in log_all():
+                raise RuntimeError(f"missing load {want}")
+        steps.append("422/444/hdr demuxed")
+        ppm = shot("parallel-video7-hdr")
+        frame_pixels(ppm, "hdr sdr-mapped frame", tol=110, wth=170)
+        # MSE leg
+        if not wait_count("UI JS log VIDEO7 mse seek",
+                          1, 300):
+            raise RuntimeError("VIDEO7 mse seek missing")
+        ppm = shot("parallel-video7-mse")
+        frame_pixels(ppm, "mse main10 frame")
+        if not wait_count("UI JS log VIDEO7 ended phase=4",
+                          1, 180):
+            raise RuntimeError("VIDEO7 mse ended missing")
+        decerr = _re.findall(
+            r"UI VIDEO decerr i=(\d+) frame=(\d+) rc=-(\d+)",
+            log_all())
+        if any(i == "0" for i, _f, _r in decerr):
+            raise RuntimeError(
+                f"main element decerr {decerr}")
+        steps.append(f"decerr legs ok {decerr}")
+        init = jsval(r"init dur=([\d.]+) vw=(\d+) "
+                     r"vh=(\d+) ready=(\d+) "
+                     r"paused=(\w+) badReady=(\d+)")
+        if abs(float(init[0]) - 4.0) > 0.15:
+            raise RuntimeError(f"duration {init[0]}")
+        if init[1] != "320" or init[2] != "240":
+            raise RuntimeError(f"video size {init[1:3]}")
+        if init[3] != "4" or init[4] != "true":
+            raise RuntimeError(f"ready/paused {init[3:5]}")
+        if init[5] != "0":
+            raise RuntimeError(f"bad {init[5]}")
+        steps.append(f"init dur={init[0]} 320x240 ready=4")
+        cpt = jsval(r"cpt (\S+)")
+        if cpt != ("probably,probably,probably,probably,"
+                   "-,-"):
+            raise RuntimeError(f"cpt {cpt}")
+        steps.append("canPlayType hevc matrix exact")
+        mse = jsval(r"msetypes (\S+)")
+        if mse != "true,true,false,false":
+            raise RuntimeError(f"mse {mse}")
+        steps.append("MSE isTypeSupported hevc exact")
+        for ph in range(4):
+            for want in (f"VIDEO7 lm phase={ph} dur=4",
+                         f"VIDEO7 playing phase={ph} "
+                         "paused=false",
+                         f"VIDEO7 ended phase={ph}"):
+                if f"UI JS log {want}" not in log_all():
+                    raise RuntimeError(f"missing {want}")
+        if "UI JS log VIDEO7 bad error ready=0" \
+                not in log_all():
+            raise RuntimeError("missing bad error")
+        if "UI JS log VIDEO7 mse playing paused=false" \
+                not in log_all():
+            raise RuntimeError("missing mse playing")
+        steps.append("transport phases 0-3 + mse ok")
+        perf = _re.findall(
+            r"UI VIDEO perf i=0 frames=(\d+) "
+            r"dec_ms=(\d+) avg_ms=(\d+) drop=(\d+)",
+            log_all())
+        if not perf:
+            raise RuntimeError("perf marker missing")
+        steps.append(f"perf last={perf[-1]}")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    if rc == 0:
+        try:
+            import math as _math
+            import struct as _struct
+            import wave as _wave
+            w = _wave.open(wav, "rb")
+            nch, rate = w.getnchannels(), w.getframerate()
+            raw = w.readframes(w.getnframes())
+            w.close()
+            vals = _struct.unpack(f"<{len(raw) // 2}h", raw)
+            mono = vals[::nch] if nch > 1 else vals
+            win = max(1, rate // 2)
+            k = 2 * _math.cos(2 * _math.pi * 440 / rate)
+            best = 0.0
+            for i in range(0, max(1, len(mono) - win),
+                           win // 2):
+                s1 = s2 = 0.0
+                for v in mono[i:i + win]:
+                    s0 = v + k * s1 - s2
+                    s2, s1 = s1, s0
+                amp = _math.sqrt(
+                    max(0.0, s1 * s1 + s2 * s2 -
+                        k * s1 * s2)) * 2 / win
+                best = max(best, amp)
+            steps.append(f"capture {len(mono) / rate:.1f}s "
+                         f"amp440={best:.0f}")
+            if best < 300:
+                raise RuntimeError(
+                    "hevc track tone not in capture")
+        except Exception as e:
+            steps.append(f"FAIL capture {e}")
+            rc = 1
+    print("UI DRIVE VIDEO7 " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
 
 
 def main_opus():
@@ -40461,6 +40741,8 @@ if __name__ == "__main__":
         sys.exit(main_video5())
     if len(sys.argv) > 1 and sys.argv[1] == "video6":
         sys.exit(main_video6())
+    if len(sys.argv) > 1 and sys.argv[1] == "video7":
+        sys.exit(main_video7())
     if len(sys.argv) > 1 and sys.argv[1] == "wasm":
         sys.exit(main_wasm())
     if len(sys.argv) > 1 and sys.argv[1] == "wasm2":
