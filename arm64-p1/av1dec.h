@@ -1,5 +1,6 @@
-/* av1dec.h - AV1 profile 0 (8-bit 4:2:0) decoder for
- * VIDEO-S4 (intra) + VIDEO-S5 (inter).  Integer-only, freestanding
+/* av1dec.h - AV1 decoder for VIDEO-S4 (intra) +
+ * VIDEO-S5 (inter) + VIDEO-S8 (profile 1/2, 10/12-bit,
+ * 4:2:2/4:4:4, film grain + loop restoration applied).  Integer-only, freestanding
  * (no malloc): all state is static inside struct av1dec,
  * coded size capped at 640x480 (the <video> rule).
  *
@@ -18,14 +19,12 @@
  * scaled references, skip mode, CDF context
  * inheritance (primary_ref / disable_cdf_update /
  * frame-end refresh), and qmatrix iq weighting.
- * Profile 1/2, 10/12-bit, 4:2:2 / 4:4:4 / monochrome /
- * sRGB identity, scaled superres and large-scale
+ * Monochrome, scaled superres and large-scale
  * tiles are refused with -2, never misdecoded.
- * Film-grain and loop-restoration parameters are
- * parsed (bit-exact consumption, incl. inter-frame
- * update/inherit forms) but not applied; those two
- * are pixel-difference sources, measured by the host
- * harness against dav1d, not hidden.
+ * Planes are u16 at native bit depth (8/10/12) and
+ * native chroma resolution (4:2:0/4:2:2/4:4:4, all
+ * planes stride AV1DEC_MAXW).  Film grain and loop
+ * restoration are applied (VIDEO-S8).
  *
  * Inverse transform is a fixed-point matrix form of the
  * spec transforms (not the spec integer butterflies), so
@@ -192,7 +191,7 @@ typedef int av1_i32;
 #define AV1DEC_MAXW 640
 #define AV1DEC_MAXH 480
 #define AV1_YSTRIDE AV1DEC_MAXW
-#define AV1_UVSTRIDE (AV1DEC_MAXW / 2)
+#define AV1_UVSTRIDE AV1DEC_MAXW
 #define AV1_MI_COLS (AV1DEC_MAXW / 4)
 #define AV1_MI_ROWS (AV1DEC_MAXH / 4)
 
@@ -242,6 +241,12 @@ static int av1_clamp(int v, int lo, int hi)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 static int av1_clip8(int v) { return av1_clamp(v, 0, 255); }
+struct av1dec;
+static int av1_bd_max(const struct av1dec *d);
+static int av1_clip_bd(const struct av1dec *d, int v)
+{
+    return av1_clamp(v, 0, av1_bd_max(d));
+}
 static int av1_abs(int v) { return v < 0 ? -v : v; }
 static int av1_min(int a, int b) { return a < b ? a : b; }
 static int av1_max(int a, int b) { return a > b ? a : b; }
@@ -891,7 +896,8 @@ struct av1_gm {
     av1_u8 type;           /* 0 id 1 trans 2 rotzoom 3 aff */
     av1_u8 invalid;
 };
-/* film grain parameters (parsed/stored, not applied) */
+/* film grain parameters (parsed/stored; applied to
+ * the shown frame only, VIDEO-S8) */
 struct av1_fg {
     av1_u8 apply, present;
     unsigned short seed;
@@ -927,10 +933,1231 @@ struct av1_frame {
     struct av1_gm gm[7];
     struct av1_fg fg;
     struct av1_mvcell mvs[AV1_MV_ROWS][AV1_MV_COLS];
-    av1_u8 y[AV1_YSTRIDE * AV1DEC_MAXH];
-    av1_u8 u[AV1_UVSTRIDE * (AV1DEC_MAXH / 2)];
-    av1_u8 v[AV1_UVSTRIDE * (AV1DEC_MAXH / 2)];
+    int ss_x, ss_y, bd, identity, color_range;
+    av1_u16 y[AV1_YSTRIDE * AV1DEC_MAXH];
+    av1_u16 u[AV1_UVSTRIDE * AV1DEC_MAXH];
+    av1_u16 v[AV1_UVSTRIDE * AV1DEC_MAXH];
 };
+
+/* fglr.inc - VIDEO-S8: AV1 film grain synthesis and
+ * loop restoration application modules.
+ *
+ * Merged into av1dec.h (VIDEO-S8 stage9) from
+ * state/video-s8/fglr.inc.  Freestanding integer C: no
+ * malloc, no libc, no libm.  Only unsigned char/short/int
+ * (and signed char/short/int) are used.
+ *
+ * Algorithm provenance (normative AV1 specification,
+ * Alliance for Open Media AV1 Bitstream & Decoding
+ * Process Specification):
+ *   - Film grain synthesis: section 7.18.3
+ *     (scaling LUT construction, LFSR grain template
+ *     generation, AR filtering, overlap blending,
+ *     chroma-from-luma, restricted-range clipping).
+ *     The 2048-entry Gaussian sequence below is the
+ *     normative table of that section (values in
+ *     [-2048, 2047]); constants cross-checked against
+ *     libaom 3.8.2 av1/decoder/grain_synthesis.c.
+ *   - Loop restoration: section 7.17 (Wiener 7-tap
+ *     separable filter, self-guided projection filter
+ *     with the two radii / epsilon table, restoration
+ *     unit geometry with the 8-row luma offset, and
+ *     64-row processing stripes with duplicated
+ *     2-row context).  Constants (SGR r/s table, wiener
+ *     rounding, SGR blend weights) cross-checked
+ *     against libaom 3.8.2 av1/common/restoration.c
+ *     and av1/common/convolve.c.
+ *
+ * Parameter conventions (IMPORTANT, matches the fields
+ * as stored by av1dec.h's struct av1_fg parser, which
+ * stores the raw syntax values):
+ *   - fg->scaling_shift is the raw 2-bit syntax value;
+ *     the effective shift is scaling_shift + 8.
+ *   - fg->ar_shift is the raw 2-bit syntax value; the
+ *     effective AR shift is ar_shift + 6.
+ *   - fg->grain_shift is used as-is (0..3).
+ *   - fg->cb_mult / cb_luma_mult / cr_mult /
+ *     cr_luma_mult are raw 8-bit syntax values; the
+ *     process subtracts 128.  cb_offset / cr_offset are
+ *     raw 9-bit syntax values (0..511).
+ *   - fg->ar_y/ar_cb/ar_cr already have 128 subtracted
+ *     by the parser (signed char, -128..127).
+ *   - fg->y_pts[i] = { point_value, scaling_value }.
+ *   - wiener[0] = vertical taps, wiener[1] =
+ *     horizontal taps, each [tap0, tap1, tap2] as read
+ *     by av1_bf_read_wiener (chroma tap0 already 0).
+ *   - sgr_xqd[0..1] as read by av1_bf_read_sgr.
+ *
+ * Deviations / approximations, explicitly marked:
+ *   1. struct av1_lr_unit carries one extra field,
+ *      sgr_ep, beyond the originally specified fields.
+ *      This is unavoidable: the SGR radii and epsilon
+ *      are selected by the 4-bit ep index, which cannot
+ *      be recovered from sgr_xqd alone.  The current
+ *      av1dec.h parser (av1_bf_read_sgr) reads ep into a
+ *      local and discards it; the parent must store it
+ *      per unit (see merge checklist in the report).
+ *      If sgr_ep is outside 0..15 the unit is treated
+ *      as type 0 (copy) rather than guessing.
+ *   2. av1_lr_apply_plane() as specified has no ss_y
+ *      argument, so it assumes luma geometry (64-row
+ *      stripes, 8-row unit offset).  For subsampled
+ *      chroma planes the parent should call
+ *      av1_lr_apply_plane_ss(..., ss_y) instead, which
+ *      uses 64>>ss_y stripes and an 8>>ss_y offset.
+ *      unit_size is always in plane samples.
+ *   3. Stripe-boundary context: the spec takes the
+ *      2 context rows above/below each processing
+ *      stripe from the deblocked (pre-CDEF) frame and
+ *      duplicates the outer row to make 3.  This module
+ *      only receives src_copy (the post-CDEF plane), so
+ *      it applies the exact duplication mapping to
+ *      src_copy rows instead of deblocked rows.  This
+ *      is the one deliberate approximation; it affects
+ *      only the 3 context rows at stripe boundaries
+ *      and only where CDEF changed those rows.  To make
+ *      it exact the parent would have to pass the
+ *      deblocked boundary rows (2 per stripe) as well.
+ *   4. color_range in av1_fg_apply() is accepted but
+ *      unused: restricted-range clipping is governed
+ *      by fg->clip (clip_to_restricted_range) per spec
+ *      7.18.3, with luma 16..235 and chroma 16..240
+ *      (scaled by bit depth).  Identity-matrix (GBR)
+ *      chroma clipping to the luma range is not
+ *      signalled through this interface.
+ *   5. Odd frame sizes: grain is generated/applied on
+ *      the even-rounded geometry exactly as the spec
+ *      process does, but writes are clipped to the
+ *      actual w/h (chroma: ceil(w>>ss_x) by
+ *      ceil(h>>ss_y)); the replicated edge sample is
+ *      used for chroma luma averaging at an odd right
+ *      edge.  No writes outside w/h (within stride).
+ *
+ * Scratch (all static, no stack arrays of note):
+ *   film grain: 3 grain templates 73x82 short
+ *     (35.9 KB), 3 line buffers 2x644 short (7.7 KB),
+ *     3 column buffers 36x2 short, 3 scaling LUTs
+ *     256 short, Gaussian table 2048 short (4 KB,
+ *     const).  Total BSS about 46 KB.
+ *   loop restoration: SGR A/B row cache
+ *     2 radii x 3 rows x 644 int x 2 (30.9 KB).
+ *   Limits: w <= 640, h <= 480 (luma).  Calls outside
+ *   the limits, or with a NULL luma/src, are no-ops
+ *   (film grain) / copy-or-no-op (restoration); the
+ *   parent must not rely on processing larger frames.
+ *   Not reentrant / not thread-safe (static scratch),
+ *   matching the rest of av1dec.h.
+ */
+
+
+/* ---------- shared helpers ---------- */
+
+static int fglr_clamp(int v, int lo, int hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+static int fglr_min(int a, int b) { return a < b ? a : b; }
+static int fglr_max(int a, int b) { return a > b ? a : b; }
+
+/* floor(v / 2^n), n >= 0 (arithmetic-shift semantics,
+ * written portably). */
+static int fglr_shr(int v, int n)
+{
+    if (n <= 0) return v;
+    if (v >= 0) return v >> n;
+    return -(((-v) + (1 << n) - 1) >> n);
+}
+/* ROUND_POWER_OF_TWO(v, n) = floor((v + 2^(n-1)) / 2^n),
+ * the rounding form libaom/spec use for wiener/SGR. */
+static int fglr_rnd2(int v, int n)
+{
+    if (n <= 0) return v;
+    return fglr_shr(v + (1 << (n - 1)), n);
+}
+
+/* ============================================================
+ * Film grain synthesis (spec 7.18.3)
+ * ============================================================ */
+
+/* struct av1_fg is defined above; the
+ * module was written against an identical
+ * field-for-field copy. */
+
+/* Normative Gaussian sequence, spec 7.18.3. */
+static const short fglr_gaussian[2048] = {
+    56, 568, -180, 172, 124, -84, 172, -64, -900, 24, 820, 224,
+    1248, 996, 272, -8, -916, -388, -732, -104, -188, 800, 112, -652,
+    -320, -376, 140, -252, 492, -168, 44, -788, 588, -584, 500, -228,
+    12, 680, 272, -476, 972, -100, 652, 368, 432, -196, -720, -192,
+    1000, -332, 652, -136, -552, -604, -4, 192, -220, -136, 1000, -52,
+    372, -96, -624, 124, -24, 396, 540, -12, -104, 640, 464, 244,
+    -208, -84, 368, -528, -740, 248, -968, -848, 608, 376, -60, -292,
+    -40, -156, 252, -292, 248, 224, -280, 400, -244, 244, -60, 76,
+    -80, 212, 532, 340, 128, -36, 824, -352, -60, -264, -96, -612,
+    416, -704, 220, -204, 640, -160, 1220, -408, 900, 336, 20, -336,
+    -96, -792, 304, 48, -28, -1232, -1172, -448, 104, -292, -520, 244,
+    60, -948, 0, -708, 268, 108, 356, -548, 488, -344, -136, 488,
+    -196, -224, 656, -236, -1128, 60, 4, 140, 276, -676, -376, 168,
+    -108, 464, 8, 564, 64, 240, 308, -300, -400, -456, -136, 56,
+    120, -408, -116, 436, 504, -232, 328, 844, -164, -84, 784, -168,
+    232, -224, 348, -376, 128, 568, 96, -1244, -288, 276, 848, 832,
+    -360, 656, 464, -384, -332, -356, 728, -388, 160, -192, 468, 296,
+    224, 140, -776, -100, 280, 4, 196, 44, -36, -648, 932, 16,
+    1428, 28, 528, 808, 772, 20, 268, 88, -332, -284, 124, -384,
+    -448, 208, -228, -1044, -328, 660, 380, -148, -300, 588, 240, 540,
+    28, 136, -88, -436, 256, 296, -1000, 1400, 0, -48, 1056, -136,
+    264, -528, -1108, 632, -484, -592, -344, 796, 124, -668, -768, 388,
+    1296, -232, -188, -200, -288, -4, 308, 100, -168, 256, -500, 204,
+    -508, 648, -136, 372, -272, -120, -1004, -552, -548, -384, 548, -296,
+    428, -108, -8, -912, -324, -224, -88, -112, -220, -100, 996, -796,
+    548, 360, -216, 180, 428, -200, -212, 148, 96, 148, 284, 216,
+    -412, -320, 120, -300, -384, -604, -572, -332, -8, -180, -176, 696,
+    116, -88, 628, 76, 44, -516, 240, -208, -40, 100, -592, 344,
+    -308, -452, -228, 20, 916, -1752, -136, -340, -804, 140, 40, 512,
+    340, 248, 184, -492, 896, -156, 932, -628, 328, -688, -448, -616,
+    -752, -100, 560, -1020, 180, -800, -64, 76, 576, 1068, 396, 660,
+    552, -108, -28, 320, -628, 312, -92, -92, -472, 268, 16, 560,
+    516, -672, -52, 492, -100, 260, 384, 284, 292, 304, -148, 88,
+    -152, 1012, 1064, -228, 164, -376, -684, 592, -392, 156, 196, -524,
+    -64, -884, 160, -176, 636, 648, 404, -396, -436, 864, 424, -728,
+    988, -604, 904, -592, 296, -224, 536, -176, -920, 436, -48, 1176,
+    -884, 416, -776, -824, -884, 524, -548, -564, -68, -164, -96, 692,
+    364, -692, -1012, -68, 260, -480, 876, -1116, 452, -332, -352, 892,
+    -1088, 1220, -676, 12, -292, 244, 496, 372, -32, 280, 200, 112,
+    -440, -96, 24, -644, -184, 56, -432, 224, -980, 272, -260, 144,
+    -436, 420, 356, 364, -528, 76, 172, -744, -368, 404, -752, -416,
+    684, -688, 72, 540, 416, 92, 444, 480, -72, -1416, 164, -1172,
+    -68, 24, 424, 264, 1040, 128, -912, -524, -356, 64, 876, -12,
+    4, -88, 532, 272, -524, 320, 276, -508, 940, 24, -400, -120,
+    756, 60, 236, -412, 100, 376, -484, 400, -100, -740, -108, -260,
+    328, -268, 224, -200, -416, 184, -604, -564, -20, 296, 60, 892,
+    -888, 60, 164, 68, -760, 216, -296, 904, -336, -28, 404, -356,
+    -568, -208, -1480, -512, 296, 328, -360, -164, -1560, -776, 1156, -428,
+    164, -504, -112, 120, -216, -148, -264, 308, 32, 64, -72, 72,
+    116, 176, -64, -272, 460, -536, -784, -280, 348, 108, -752, -132,
+    524, -540, -776, 116, -296, -1196, -288, -560, 1040, -472, 116, -848,
+    -1116, 116, 636, 696, 284, -176, 1016, 204, -864, -648, -248, 356,
+    972, -584, -204, 264, 880, 528, -24, -184, 116, 448, -144, 828,
+    524, 212, -212, 52, 12, 200, 268, -488, -404, -880, 824, -672,
+    -40, 908, -248, 500, 716, -576, 492, -576, 16, 720, -108, 384,
+    124, 344, 280, 576, -500, 252, 104, -308, 196, -188, -8, 1268,
+    296, 1032, -1196, 436, 316, 372, -432, -200, -660, 704, -224, 596,
+    -132, 268, 32, -452, 884, 104, -1008, 424, -1348, -280, 4, -1168,
+    368, 476, 696, 300, -8, 24, 180, -592, -196, 388, 304, 500,
+    724, -160, 244, -84, 272, -256, -420, 320, 208, -144, -156, 156,
+    364, 452, 28, 540, 316, 220, -644, -248, 464, 72, 360, 32,
+    -388, 496, -680, -48, 208, -116, -408, 60, -604, -392, 548, -840,
+    784, -460, 656, -544, -388, -264, 908, -800, -628, -612, -568, 572,
+    -220, 164, 288, -16, -308, 308, -112, -636, -760, 280, -668, 432,
+    364, 240, -196, 604, 340, 384, 196, 592, -44, -500, 432, -580,
+    -132, 636, -76, 392, 4, -412, 540, 508, 328, -356, -36, 16,
+    -220, -64, -248, -60, 24, -192, 368, 1040, 92, -24, -1044, -32,
+    40, 104, 148, 192, -136, -520, 56, -816, -224, 732, 392, 356,
+    212, -80, -424, -1008, -324, 588, -1496, 576, 460, -816, -848, 56,
+    -580, -92, -1372, -112, -496, 200, 364, 52, -140, 48, -48, -60,
+    84, 72, 40, 132, -356, -268, -104, -284, -404, 732, -520, 164,
+    -304, -540, 120, 328, -76, -460, 756, 388, 588, 236, -436, -72,
+    -176, -404, -316, -148, 716, -604, 404, -72, -88, -888, -68, 944,
+    88, -220, -344, 960, 472, 460, -232, 704, 120, 832, -228, 692,
+    -508, 132, -476, 844, -748, -364, -44, 1116, -1104, -1056, 76, 428,
+    552, -692, 60, 356, 96, -384, -188, -612, -576, 736, 508, 892,
+    352, -1132, 504, -24, -352, 324, 332, -600, -312, 292, 508, -144,
+    -8, 484, 48, 284, -260, -240, 256, -100, -292, -204, -44, 472,
+    -204, 908, -188, -1000, -256, 92, 1164, -392, 564, 356, 652, -28,
+    -884, 256, 484, -192, 760, -176, 376, -524, -452, -436, 860, -736,
+    212, 124, 504, -476, 468, 76, -472, 552, -692, -944, -620, 740,
+    -240, 400, 132, 20, 192, -196, 264, -668, -1012, -60, 296, -316,
+    -828, 76, -156, 284, -768, -448, -832, 148, 248, 652, 616, 1236,
+    288, -328, -400, -124, 588, 220, 520, -696, 1032, 768, -740, -92,
+    -272, 296, 448, -464, 412, -200, 392, 440, -200, 264, -152, -260,
+    320, 1032, 216, 320, -8, -64, 156, -1016, 1084, 1172, 536, 484,
+    -432, 132, 372, -52, -256, 84, 116, -352, 48, 116, 304, -384,
+    412, 924, -300, 528, 628, 180, 648, 44, -980, -220, 1320, 48,
+    332, 748, 524, -268, -720, 540, -276, 564, -344, -208, -196, 436,
+    896, 88, -392, 132, 80, -964, -288, 568, 56, -48, -456, 888,
+    8, 552, -156, -292, 948, 288, 128, -716, -292, 1192, -152, 876,
+    352, -600, -260, -812, -468, -28, -120, -32, -44, 1284, 496, 192,
+    464, 312, -76, -516, -380, -456, -1012, -48, 308, -156, 36, 492,
+    -156, -808, 188, 1652, 68, -120, -116, 316, 160, -140, 352, 808,
+    -416, 592, 316, -480, 56, 528, -204, -568, 372, -232, 752, -344,
+    744, -4, 324, -416, -600, 768, 268, -248, -88, -132, -420, -432,
+    80, -288, 404, -316, -1216, -588, 520, -108, 92, -320, 368, -480,
+    -216, -92, 1688, -300, 180, 1020, -176, 820, -68, -228, -260, 436,
+    -904, 20, 40, -508, 440, -736, 312, 332, 204, 760, -372, 728,
+    96, -20, -632, -520, -560, 336, 1076, -64, -532, 776, 584, 192,
+    396, -728, -520, 276, -188, 80, -52, -612, -252, -48, 648, 212,
+    -688, 228, -52, -260, 428, -412, -272, -404, 180, 816, -796, 48,
+    152, 484, -88, -216, 988, 696, 188, -528, 648, -116, -180, 316,
+    476, 12, -564, 96, 476, -252, -364, -376, -392, 556, -256, -576,
+    260, -352, 120, -16, -136, -260, -492, 72, 556, 660, 580, 616,
+    772, 436, 424, -32, -324, -1268, 416, -324, -80, 920, 160, 228,
+    724, 32, -516, 64, 384, 68, -128, 136, 240, 248, -204, -68,
+    252, -932, -120, -480, -628, -84, 192, 852, -404, -288, -132, 204,
+    100, 168, -68, -196, -868, 460, 1080, 380, -80, 244, 0, 484,
+    -888, 64, 184, 352, 600, 460, 164, 604, -196, 320, -64, 588,
+    -184, 228, 12, 372, 48, -848, -344, 224, 208, -200, 484, 128,
+    -20, 272, -468, -840, 384, 256, -720, -520, -464, -580, 112, -120,
+    644, -356, -208, -608, -528, 704, 560, -424, 392, 828, 40, 84,
+    200, -152, 0, -144, 584, 280, -120, 80, -556, -972, -196, -472,
+    724, 80, 168, -32, 88, 160, -688, 0, 160, 356, 372, -776,
+    740, -128, 676, -248, -480, 4, -364, 96, 544, 232, -1032, 956,
+    236, 356, 20, -40, 300, 24, -676, -596, 132, 1120, -104, 532,
+    -1096, 568, 648, 444, 508, 380, 188, -376, -604, 1488, 424, 24,
+    756, -220, -192, 716, 120, 920, 688, 168, 44, -460, 568, 284,
+    1144, 1160, 600, 424, 888, 656, -356, -320, 220, 316, -176, -724,
+    -188, -816, -628, -348, -228, -380, 1012, -452, -660, 736, 928, 404,
+    -696, -72, -268, -892, 128, 184, -344, -780, 360, 336, 400, 344,
+    428, 548, -112, 136, -228, -216, -820, -516, 340, 92, -136, 116,
+    -300, 376, -244, 100, -316, -520, -284, -12, 824, 164, -548, -180,
+    -128, 116, -924, -828, 268, -368, -580, 620, 192, 160, 0, -1676,
+    1068, 424, -56, -360, 468, -156, 720, 288, -528, 556, -364, 548,
+    -148, 504, 316, 152, -648, -620, -684, -24, -376, -384, -108, -920,
+    -1032, 768, 180, -264, -508, -1268, -260, -60, 300, -240, 988, 724,
+    -376, -576, -212, -736, 556, 192, 1092, -620, -880, 376, -56, -4,
+    -216, -32, 836, 268, 396, 1332, 864, -600, 100, 56, -412, -92,
+    356, 180, 884, -468, -436, 292, -388, -804, -704, -840, 368, -348,
+    140, -724, 1536, 940, 372, 112, -372, 436, -480, 1136, 296, -32,
+    -228, 132, -48, -220, 868, -1016, -60, -1044, -464, 328, 916, 244,
+    12, -736, -296, 360, 468, -376, -108, -92, 788, 368, -56, 544,
+    400, -672, -420, 728, 16, 320, 44, -284, -380, -796, 488, 132,
+    204, -596, -372, 88, -152, -908, -636, -572, -624, -116, -692, -200,
+    -56, 276, -88, 484, -324, 948, 864, 1000, -456, -184, -276, 292,
+    -296, 156, 676, 320, 160, 908, -84, -1236, -288, -116, 260, -372,
+    -644, 732, -756, -96, 84, 344, -520, 348, -688, 240, -84, 216,
+    -1044, -136, -676, -396, -1500, 960, -40, 176, 168, 1516, 420, -504,
+    -344, -364, -360, 1216, -940, -380, -212, 252, -660, -708, 484, -444,
+    -152, 928, -120, 1112, 476, -260, 560, -148, -344, 108, -196, 228,
+    -288, 504, 560, -328, -88, 288, -1008, 460, -228, 468, -836, -196,
+    76, 388, 232, 412, -1168, -716, -644, 756, -172, -356, -504, 116,
+    432, 528, 48, 476, -168, -608, 448, 160, -532, -272, 28, -676,
+    -12, 828, 980, 456, 520, 104, -104, 256, -344, -4, -28, -368,
+    -52, -524, -572, -556, -200, 768, 1124, -208, -512, 176, 232, 248,
+    -148, -888, 604, -600, -304, 804, -156, -212, 488, -192, -804, -256,
+    368, -360, -916, -328, 228, -240, -448, -472, 856, -556, -364, 572,
+    -12, -156, -368, -340, 432, 252, -752, -152, 288, 268, -580, -848,
+    -592, 108, -76, 244, 312, -716, 592, -80, 436, 360, 4, -248,
+    160, 516, 584, 732, 44, -468, -280, -292, -156, -588, 28, 308,
+    912, 24, 124, 156, 180, -252, 944, -924, -772, -520, -428, -624,
+    300, -212, -1144, 32, -724, 800, -1128, -212, -1288, -848, 180, -416,
+    440, 192, -576, -792, -76, -1080, 80, -532, -352, -132, 380, -820,
+    148, 1112, 128, 164, 456, 700, -924, 144, -668, -384, 648, -832,
+    508, 552, -52, -100, -656, 208, -568, 748, -88, 680, 232, 300,
+    192, -408, -1012, -152, -252, -268, 272, -876, -664, -648, -332, -136,
+    16, 12, 1152, -28, 332, -536, 320, -672, -460, -316, 532, -260,
+    228, -40, 1052, -816, 180, 88, -496, -556, -672, -368, 428, 92,
+    356, 404, -408, 252, 196, -176, -556, 792, 268, 32, 372, 40,
+    96, -332, 328, 120, 372, -900, -40, 472, -264, -592, 952, 128,
+    656, 112, 664, -232, 420, 4, -344, -464, 556, 244, -416, -32,
+    252, 0, -412, 188, -696, 508, -476, 324, -1096, 656, -312, 560,
+    264, -136, 304, 160, -64, -580, 248, 336, -720, 560, -348, -288,
+    -276, -196, -500, 852, -544, -236, -1128, -992, -776, 116, 56, 52,
+    860, 884, 212, -12, 168, 1020, 512, -552, 924, -148, 716, 188,
+    164, -340, -520, -184, 880, -152, -680, -208, -1156, -300, -528, -472,
+    364, 100, -744, -1056, -32, 540, 280, 144, -676, -32, -232, -280,
+    -224, 96, 568, -76, 172, 148, 148, 104, 32, -296, -32, 788,
+    -80, 32, -16, 280, 288, 944, 428, -484,
+};
+
+#define FGLR_GRAIN_H 73   /* 3 + 6 + 64 */
+#define FGLR_GRAIN_W 82   /* 3 + 6 + 64 + 6 + 3 */
+static short fglr_grain[3][FGLR_GRAIN_H * FGLR_GRAIN_W];
+static short fglr_line[3][2 * 644];
+static short fglr_col[3][36 * 2];
+static short fglr_lut[3][256];
+#define FGLR_LINE_STRIDE 644
+
+struct fglr_fg_ctx {
+    const struct av1_fg *fg;
+    unsigned short *plane[3];
+    int w, h, stride, ss_x, ss_y, bit_depth;
+    int cw, ch;                 /* chroma dims */
+    int apply_plane[3];
+    int scaling_shift;          /* effective, +8 */
+    int grain_min, grain_max;
+    int min_v[3], max_v[3];     /* clip bounds */
+    int mult[2], luma_mult[2], offset[2]; /* cb, cr */
+};
+
+/* LFSR: taps at bits 0, 1, 3, 12 (spec 7.18.3). */
+static int fglr_rand(unsigned short *reg, int bits)
+{
+    unsigned short r = *reg;
+    int bit = ((r >> 0) ^ (r >> 1) ^ (r >> 3) ^ (r >> 12)) & 1;
+    r = (unsigned short)((r >> 1) | (bit << 15));
+    *reg = r;
+    return (r >> (16 - bits)) & ((1 << bits) - 1);
+}
+static void fglr_rand_init(unsigned short *reg, int luma_line,
+                           unsigned short seed)
+{
+    int luma_num = luma_line >> 5;
+    *reg = seed;
+    *reg = (unsigned short)(*reg ^ (((luma_num * 37 + 178) & 255) << 8));
+    *reg = (unsigned short)(*reg ^ ((luma_num * 173 + 105) & 255));
+}
+
+/* Generate one grain template.  plane 0 = luma (AR from
+ * ar_y), 1/2 = cb/cr (AR from ar_cb/ar_cr, plus the
+ * co-located luma-grain term when num_y > 0).  bw/bh are
+ * the template dims for this plane; the luma template
+ * (fglr_grain[0], stride FGLR_GRAIN_W) must already be
+ * generated for chroma.  reg carries the LFSR state in
+ * and out (luma starts from the raw seed). */
+static void fglr_gen_template(const struct fglr_fg_ctx *c, int plane,
+                              int bw, int bh, unsigned short *reg)
+{
+    const struct av1_fg *fg = c->fg;
+    short *g = fglr_grain[plane];
+    const signed char *ar = plane == 0 ? fg->ar_y
+                            : plane == 1 ? fg->ar_cb : fg->ar_cr;
+    int lag = fg->lag;
+    int npos = 2 * lag * (lag + 1);
+    int gauss_shift = 12 - c->bit_depth + fg->grain_shift;
+    int ar_shift = fg->ar_shift + 6;
+    int rounding = 1 << (ar_shift - 1);
+    int i, j, dr, dc, idx;
+
+    if (!c->apply_plane[plane]) {
+        for (i = 0; i < bh * FGLR_GRAIN_W; i++) g[i] = 0;
+        return;
+    }
+    for (i = 0; i < bh; i++)
+        for (j = 0; j < bw; j++) {
+            int v = fglr_gaussian[fglr_rand(reg, 11)];
+            v = fglr_shr(v + ((1 << gauss_shift) >> 1), gauss_shift);
+            g[i * FGLR_GRAIN_W + j] = (short)v;
+        }
+    /* AR filtering; pads are left=top=right=3, bottom=0. */
+    for (i = 3; i < bh; i++)
+        for (j = 3; j < bw - 3; j++) {
+            int wsum = 0;
+            idx = 0;
+            for (dr = -lag; dr < 0; dr++)
+                for (dc = -lag; dc < lag + 1; dc++, idx++)
+                    wsum += ar[idx] *
+                        g[(i + dr) * FGLR_GRAIN_W + j + dc];
+            for (dc = -lag; dc < 0; dc++, idx++)
+                wsum += ar[idx] * g[i * FGLR_GRAIN_W + j + dc];
+            if (plane > 0 && fg->num_y > 0) {
+                /* average of the co-located luma grain
+                 * over the subsampling footprint */
+                int ly = ((i - 3) << c->ss_y) + 3;
+                int lx = ((j - 3) << c->ss_x) + 3;
+                int av = 0, k, l;
+                for (k = ly; k < ly + c->ss_y + 1; k++)
+                    for (l = lx; l < lx + c->ss_x + 1; l++)
+                        av += fglr_grain[0][k * FGLR_GRAIN_W + l];
+                av = fglr_shr(av + ((1 << (c->ss_y + c->ss_x)) >> 1),
+                              c->ss_y + c->ss_x);
+                wsum += ar[idx] * av;
+            }
+            g[i * FGLR_GRAIN_W + j] = (short)fglr_clamp(
+                g[i * FGLR_GRAIN_W + j] +
+                    fglr_shr(wsum + rounding, ar_shift),
+                c->grain_min, c->grain_max);
+        }
+    (void)npos;
+}
+
+static void fglr_init_lut(const unsigned char pts[][2], int num,
+                          short *lut)
+{
+    int i, p;
+    for (i = 0; i < 256; i++) lut[i] = 0;
+    if (num <= 0) return;
+    if (num > 14) num = 14;
+    for (i = 0; i < pts[0][0]; i++) lut[i] = pts[0][1];
+    for (p = 0; p < num - 1; p++) {
+        int dy = pts[p + 1][1] - pts[p][1];
+        int dx = pts[p + 1][0] - pts[p][0];
+        int delta, x;
+        if (dx <= 0) continue;
+        /* delta = dy * ((65536 + dx/2) / dx), then
+         * lut = y0 + ((x*delta + 32768) >> 16) */
+        delta = dy * ((65536 + (dx >> 1)) / dx);
+        for (x = 0; x < dx; x++)
+            lut[pts[p][0] + x] = (short)(pts[p][1] +
+                fglr_shr(x * delta + 32768, 16));
+    }
+    for (i = pts[num - 1][0]; i < 256; i++) lut[i] = pts[num - 1][1];
+}
+
+static int fglr_scale_lut(const short *lut, int index, int bit_depth)
+{
+    int sh = bit_depth - 8;
+    int x = index >> sh;
+    if (sh == 0 || x >= 255) return lut[fglr_min(x, 255)];
+    return lut[x] + fglr_shr(
+        (lut[x + 1] - lut[x]) * (index & ((1 << sh) - 1)) +
+            (1 << (sh - 1)), sh);
+}
+
+/* Add grain to one block.  (ly, lx) and lrows/lcols are
+ * in luma samples (always even); grain pointers/strides
+ * per plane.  Chroma is processed before luma because
+ * its scaling index uses the pre-grain luma. */
+static void fglr_add_block(const struct fglr_fg_ctx *c,
+                           int ly, int lx, int lrows, int lcols,
+                           const short *gy, int gy_stride,
+                           const short *gcb, int gcb_stride,
+                           const short *gcr, int gcr_stride)
+{
+    const short *grain[2];
+    int gstride[2];
+    int rounding = 1 << (c->scaling_shift - 1);
+    int p, i, j;
+    grain[0] = gcb; gstride[0] = gcb_stride;
+    grain[1] = gcr; gstride[1] = gcr_stride;
+
+    for (p = 0; p < 2; p++) {
+        unsigned short *pl = c->plane[p + 1];
+        int cy0, cx0, crows, ccols;
+        if (!pl || !c->apply_plane[p + 1]) continue;
+        cy0 = ly >> c->ss_y;
+        cx0 = lx >> c->ss_x;
+        crows = lrows >> c->ss_y;
+        ccols = lcols >> c->ss_x;
+        for (i = 0; i < crows; i++) {
+            int cy = cy0 + i;
+            int lrow;
+            if (cy >= c->ch) break;
+            lrow = fglr_min(cy << c->ss_y, c->h - 1);
+            for (j = 0; j < ccols; j++) {
+                int cx = cx0 + j;
+                int avg_luma, idx, cur, delta;
+                if (cx >= c->cw) break;
+                if (c->ss_x) {
+                    int x0 = fglr_min(cx << 1, c->w - 1);
+                    int x1 = fglr_min(x0 + 1, c->w - 1);
+                    avg_luma = (c->plane[0][lrow * c->stride + x0] +
+                                c->plane[0][lrow * c->stride + x1] +
+                                1) >> 1;
+                } else {
+                    avg_luma = c->plane[0][lrow * c->stride +
+                        fglr_min(cx, c->w - 1)];
+                }
+                cur = pl[cy * c->stride + cx];
+                idx = fglr_shr(avg_luma * c->luma_mult[p] +
+                               c->mult[p] * cur, 6) + c->offset[p];
+                idx = fglr_clamp(idx, 0,
+                                 (256 << (c->bit_depth - 8)) - 1);
+                delta = fglr_shr(
+                    fglr_scale_lut(fglr_lut[p + 1], idx,
+                                   c->bit_depth) *
+                        grain[p][i * gstride[p] + j] + rounding,
+                    c->scaling_shift);
+                pl[cy * c->stride + cx] = (unsigned short)
+                    fglr_clamp(cur + delta, c->min_v[p + 1],
+                               c->max_v[p + 1]);
+            }
+        }
+    }
+    if (c->apply_plane[0]) {
+        for (i = 0; i < lrows; i++) {
+            int yy = ly + i;
+            if (yy >= c->h) break;
+            for (j = 0; j < lcols; j++) {
+                int xx = lx + j;
+                int cur, delta;
+                if (xx >= c->w) break;
+                cur = c->plane[0][yy * c->stride + xx];
+                delta = fglr_shr(
+                    fglr_scale_lut(fglr_lut[0], cur, c->bit_depth) *
+                        gy[i * gy_stride + j] + rounding,
+                    c->scaling_shift);
+                c->plane[0][yy * c->stride + xx] =
+                    (unsigned short)fglr_clamp(
+                        cur + delta, c->min_v[0], c->max_v[0]);
+            }
+        }
+    }
+}
+
+/* Overlap blending of a 1- or 2-wide vertical boundary
+ * strip (left = previous block's grain, right = this
+ * block's grain, dst may alias left). */
+static void fglr_ver_overlap(const struct fglr_fg_ctx *c,
+                             const short *left, int lstride,
+                             const short *right, int rstride,
+                             short *dst, int dstride,
+                             int width, int height)
+{
+    int i;
+    if (width == 1) {
+        for (i = 0; i < height; i++)
+            dst[i * dstride] = (short)fglr_clamp(
+                fglr_shr(left[i * lstride] * 23 +
+                         right[i * rstride] * 22 + 16, 5),
+                c->grain_min, c->grain_max);
+    } else if (width == 2) {
+        for (i = 0; i < height; i++) {
+            dst[i * dstride] = (short)fglr_clamp(
+                fglr_shr(27 * left[i * lstride] +
+                         17 * right[i * rstride] + 16, 5),
+                c->grain_min, c->grain_max);
+            dst[i * dstride + 1] = (short)fglr_clamp(
+                fglr_shr(17 * left[i * lstride + 1] +
+                         27 * right[i * rstride + 1] + 16, 5),
+                c->grain_min, c->grain_max);
+        }
+    }
+}
+static void fglr_hor_overlap(const struct fglr_fg_ctx *c,
+                             const short *top, int tstride,
+                             const short *bottom, int bstride,
+                             short *dst, int dstride,
+                             int width, int height)
+{
+    int j;
+    if (height == 1) {
+        for (j = 0; j < width; j++)
+            dst[j] = (short)fglr_clamp(
+                fglr_shr(top[j] * 23 + bottom[j] * 22 + 16, 5),
+                c->grain_min, c->grain_max);
+    } else if (height == 2) {
+        for (j = 0; j < width; j++) {
+            dst[j] = (short)fglr_clamp(
+                fglr_shr(27 * top[j] + 17 * bottom[j] + 16, 5),
+                c->grain_min, c->grain_max);
+            dst[dstride + j] = (short)fglr_clamp(
+                fglr_shr(17 * top[tstride + j] +
+                         27 * bottom[bstride + j] + 16, 5),
+                c->grain_min, c->grain_max);
+        }
+    }
+}
+static void fglr_copy_area(const short *src, int sstride,
+                           short *dst, int dstride,
+                           int width, int height)
+{
+    int i, j;
+    if (width <= 0 || height <= 0) return;
+    for (i = 0; i < height; i++)
+        for (j = 0; j < width; j++)
+            dst[i * dstride + j] = src[i * sstride + j];
+}
+
+/* Apply film grain in place.  w/h are luma dims; stride
+ * is the row stride in samples, common to all planes.
+ * u/v may be NULL (mono).  color_range is unused (see
+ * header note 4). */
+static void av1_fg_apply(const struct av1_fg *fg,
+                         unsigned short *y, unsigned short *u,
+                         unsigned short *v, int w, int h,
+                         int stride, int ss_x, int ss_y,
+                         int bit_depth, int color_range)
+{
+    struct fglr_fg_ctx c;
+    unsigned short reg;
+    int width, height;          /* even-rounded */
+    int luma_bw, luma_bh, chroma_bw, chroma_bh;
+    int chroma_sub_y, chroma_sub_x;
+    int bx, by, p;
+    (void)color_range;
+    if (!fg || !fg->apply || !y) return;
+    if (w <= 0 || h <= 0 || w > 640 || h > 480) return;
+    if (stride < w) return;
+    if (bit_depth != 8 && bit_depth != 10 && bit_depth != 12) return;
+    if (fg->lag > 3 || fg->num_y > 14 || fg->num_cb > 10 ||
+        fg->num_cr > 10) return;
+    ss_x = ss_x ? 1 : 0;
+    ss_y = ss_y ? 1 : 0;
+
+    c.fg = fg;
+    c.plane[0] = y; c.plane[1] = u; c.plane[2] = v;
+    c.w = w; c.h = h; c.stride = stride;
+    c.ss_x = ss_x; c.ss_y = ss_y; c.bit_depth = bit_depth;
+    c.cw = (w + (1 << ss_x) - 1) >> ss_x;
+    c.ch = (h + (1 << ss_y) - 1) >> ss_y;
+    c.apply_plane[0] = fg->num_y > 0;
+    c.apply_plane[1] = u && (fg->num_cb > 0 || fg->chroma_from_luma);
+    c.apply_plane[2] = v && (fg->num_cr > 0 || fg->chroma_from_luma);
+    if (!c.apply_plane[0] && !c.apply_plane[1] && !c.apply_plane[2])
+        return;
+    c.scaling_shift = fg->scaling_shift + 8;
+    c.grain_min = -(128 << (bit_depth - 8));
+    c.grain_max = (128 << (bit_depth - 8)) - 1;
+    if (fg->clip) {
+        c.min_v[0] = 16 << (bit_depth - 8);
+        c.max_v[0] = 235 << (bit_depth - 8);
+        c.min_v[1] = c.min_v[2] = 16 << (bit_depth - 8);
+        c.max_v[1] = c.max_v[2] = 240 << (bit_depth - 8);
+    } else {
+        c.min_v[0] = c.min_v[1] = c.min_v[2] = 0;
+        c.max_v[0] = c.max_v[1] = c.max_v[2] =
+            (256 << (bit_depth - 8)) - 1;
+    }
+    if (fg->chroma_from_luma) {
+        c.mult[0] = c.mult[1] = 0;
+        c.luma_mult[0] = c.luma_mult[1] = 64;
+        c.offset[0] = c.offset[1] = 0;
+    } else {
+        c.mult[0] = fg->cb_mult - 128;
+        c.luma_mult[0] = fg->cb_luma_mult - 128;
+        c.offset[0] = (fg->cb_offset << (bit_depth - 8)) -
+                      (1 << bit_depth);
+        c.mult[1] = fg->cr_mult - 128;
+        c.luma_mult[1] = fg->cr_luma_mult - 128;
+        c.offset[1] = (fg->cr_offset << (bit_depth - 8)) -
+                      (1 << bit_depth);
+    }
+
+    width = (w + 1) & ~1;
+    height = (h + 1) & ~1;
+    chroma_sub_y = 32 >> ss_y;
+    chroma_sub_x = 32 >> ss_x;
+    luma_bh = 3 + 6 + 64;
+    luma_bw = 3 + 6 + 64 + 6 + 3;
+    chroma_bh = 3 + (2 >> ss_y) * 3 + chroma_sub_y * 2;
+    chroma_bw = 3 + (2 >> ss_x) * 3 + chroma_sub_x * 2 +
+                (2 >> ss_x) * 3 + 3;
+
+    /* Templates: luma LFSR starts at the raw seed;
+     * cb/cr use the per-plane row seeds 7 / 11. */
+    reg = fg->seed;
+    fglr_gen_template(&c, 0, luma_bw, luma_bh, &reg);
+    fglr_rand_init(&reg, 7 << 5, fg->seed);
+    fglr_gen_template(&c, 1, chroma_bw, chroma_bh, &reg);
+    fglr_rand_init(&reg, 11 << 5, fg->seed);
+    fglr_gen_template(&c, 2, chroma_bw, chroma_bh, &reg);
+
+    fglr_init_lut(fg->y_pts, fg->num_y, fglr_lut[0]);
+    if (fg->chroma_from_luma) {
+        int i;
+        for (i = 0; i < 256; i++)
+            fglr_lut[1][i] = fglr_lut[2][i] = fglr_lut[0][i];
+    } else {
+        fglr_init_lut(fg->cb_pts, fg->num_cb, fglr_lut[1]);
+        fglr_init_lut(fg->cr_pts, fg->num_cr, fglr_lut[2]);
+    }
+
+    /* 32x32 luma subblocks; by/bx in half-luma units. */
+    for (by = 0; by < height / 2; by += 16) {
+        fglr_rand_init(&reg, by * 2, fg->seed);
+        for (bx = 0; bx < width / 2; bx += 16) {
+            int off = fglr_rand(&reg, 8);
+            int off_y = off & 15;
+            int off_x = (off >> 4) & 15;
+            int lo_y = 3 + 6 + (off_y << 1);
+            int lo_x = 3 + 6 + (off_x << 1);
+            int co_y = 3 + (2 >> ss_y) * 3 + off_y * (2 >> ss_y);
+            int co_x = 3 + (2 >> ss_x) * 3 + off_x * (2 >> ss_x);
+            int rows_half = fglr_min(16, height / 2 - by);
+            int cols_half = fglr_min(16, width / 2 - bx);
+            int i, j;
+
+            if (fg->overlap && bx) {
+                fglr_ver_overlap(&c, fglr_col[0], 2,
+                    &fglr_grain[0][lo_y * FGLR_GRAIN_W + lo_x],
+                    FGLR_GRAIN_W, fglr_col[0], 2, 2,
+                    fglr_min(34, height - (by << 1)));
+                for (p = 1; p < 3; p++)
+                    fglr_ver_overlap(&c, fglr_col[p], 2 >> ss_x,
+                        &fglr_grain[p][co_y * FGLR_GRAIN_W + co_x],
+                        FGLR_GRAIN_W, fglr_col[p], 2 >> ss_x,
+                        2 >> ss_x,
+                        fglr_min(chroma_sub_y + (2 >> ss_y),
+                                 (height - (by << 1)) >> ss_y));
+                i = by ? 1 : 0;
+                fglr_add_block(&c, (by + i) << 1, bx << 1,
+                    (rows_half - i) << 1, 2,
+                    fglr_col[0] + i * 4, 2,
+                    fglr_col[1] + i * (2 >> ss_y) * (2 >> ss_x),
+                    2 >> ss_x,
+                    fglr_col[2] + i * (2 >> ss_y) * (2 >> ss_x),
+                    2 >> ss_x);
+            }
+            if (fg->overlap && by) {
+                if (bx) {
+                    fglr_hor_overlap(&c,
+                        fglr_line[0] + (bx << 1), FGLR_LINE_STRIDE,
+                        fglr_col[0], 2,
+                        fglr_line[0] + (bx << 1), FGLR_LINE_STRIDE,
+                        2, 2);
+                    for (p = 1; p < 3; p++)
+                        fglr_hor_overlap(&c,
+                            fglr_line[p] + bx * (2 >> ss_x),
+                            FGLR_LINE_STRIDE,
+                            fglr_col[p], 2 >> ss_x,
+                            fglr_line[p] + bx * (2 >> ss_x),
+                            FGLR_LINE_STRIDE,
+                            2 >> ss_x, 2 >> ss_y);
+                }
+                fglr_hor_overlap(&c,
+                    fglr_line[0] + ((bx ? bx + 1 : 0) << 1),
+                    FGLR_LINE_STRIDE,
+                    &fglr_grain[0][lo_y * FGLR_GRAIN_W + lo_x +
+                                   (bx ? 2 : 0)],
+                    FGLR_GRAIN_W,
+                    fglr_line[0] + ((bx ? bx + 1 : 0) << 1),
+                    FGLR_LINE_STRIDE,
+                    fglr_min(32 - ((bx ? 1 : 0) << 1),
+                             width - ((bx ? bx + 1 : 0) << 1)), 2);
+                for (p = 1; p < 3; p++)
+                    fglr_hor_overlap(&c,
+                        fglr_line[p] +
+                            ((bx ? bx + 1 : 0) << (1 - ss_x)),
+                        FGLR_LINE_STRIDE,
+                        &fglr_grain[p][co_y * FGLR_GRAIN_W + co_x +
+                            ((bx ? 1 : 0) << (1 - ss_x))],
+                        FGLR_GRAIN_W,
+                        fglr_line[p] +
+                            ((bx ? bx + 1 : 0) << (1 - ss_x)),
+                        FGLR_LINE_STRIDE,
+                        fglr_min(chroma_sub_x -
+                                     ((bx ? 1 : 0) << (1 - ss_x)),
+                                 (width - ((bx ? bx + 1 : 0) << 1))
+                                     >> ss_x),
+                        2 >> ss_y);
+                fglr_add_block(&c, by << 1, bx << 1, 2,
+                    cols_half << 1,
+                    fglr_line[0] + (bx << 1), FGLR_LINE_STRIDE,
+                    fglr_line[1] + (bx << (1 - ss_x)),
+                    FGLR_LINE_STRIDE,
+                    fglr_line[2] + (bx << (1 - ss_x)),
+                    FGLR_LINE_STRIDE);
+            }
+            i = (fg->overlap && by) ? 1 : 0;
+            j = (fg->overlap && bx) ? 1 : 0;
+            fglr_add_block(&c, (by + i) << 1, (bx + j) << 1,
+                (rows_half - i) << 1, (cols_half - j) << 1,
+                &fglr_grain[0][(lo_y + (i << 1)) * FGLR_GRAIN_W +
+                               lo_x + (j << 1)],
+                FGLR_GRAIN_W,
+                &fglr_grain[1][(co_y + (i << (1 - ss_y))) *
+                                   FGLR_GRAIN_W +
+                               co_x + (j << (1 - ss_x))],
+                FGLR_GRAIN_W,
+                &fglr_grain[2][(co_y + (i << (1 - ss_y))) *
+                                   FGLR_GRAIN_W +
+                               co_x + (j << (1 - ss_x))],
+                FGLR_GRAIN_W);
+
+            if (fg->overlap) {
+                if (bx) {
+                    fglr_copy_area(fglr_col[0] + 64, 2,
+                        fglr_line[0] + (bx << 1), FGLR_LINE_STRIDE,
+                        2, 2);
+                    for (p = 1; p < 3; p++)
+                        fglr_copy_area(
+                            fglr_col[p] +
+                                (chroma_sub_y << (1 - ss_x)),
+                            2 >> ss_x,
+                            fglr_line[p] + (bx << (1 - ss_x)),
+                            FGLR_LINE_STRIDE,
+                            2 >> ss_x, 2 >> ss_y);
+                }
+                fglr_copy_area(
+                    &fglr_grain[0][(lo_y + 32) * FGLR_GRAIN_W +
+                                   lo_x + (bx ? 2 : 0)],
+                    FGLR_GRAIN_W,
+                    fglr_line[0] + ((bx ? bx + 1 : 0) << 1),
+                    FGLR_LINE_STRIDE,
+                    fglr_min(32, width - (bx << 1)) - (bx ? 2 : 0),
+                    2);
+                for (p = 1; p < 3; p++)
+                    fglr_copy_area(
+                        &fglr_grain[p][(co_y + chroma_sub_y) *
+                                           FGLR_GRAIN_W +
+                                       co_x + (bx ? 2 >> ss_x : 0)],
+                        FGLR_GRAIN_W,
+                        fglr_line[p] +
+                            ((bx ? bx + 1 : 0) << (1 - ss_x)),
+                        FGLR_LINE_STRIDE,
+                        fglr_min(chroma_sub_x,
+                                 (width - (bx << 1)) >> ss_x) -
+                            (bx ? 2 >> ss_x : 0),
+                        2 >> ss_y);
+                fglr_copy_area(
+                    &fglr_grain[0][lo_y * FGLR_GRAIN_W + lo_x + 32],
+                    FGLR_GRAIN_W, fglr_col[0], 2, 2,
+                    fglr_min(34, height - (by << 1)));
+                for (p = 1; p < 3; p++)
+                    fglr_copy_area(
+                        &fglr_grain[p][co_y * FGLR_GRAIN_W + co_x +
+                                       chroma_sub_x],
+                        FGLR_GRAIN_W, fglr_col[p], 2 >> ss_x,
+                        2 >> ss_x,
+                        fglr_min(chroma_sub_y + (2 >> ss_y),
+                                 (height - (by << 1)) >> ss_y));
+            }
+        }
+    }
+}
+
+/* ============================================================
+ * Loop restoration (spec 7.17)
+ * ============================================================ */
+
+struct av1_lr_unit {
+    int type;               /* 0 none, 1 wiener, 2 sgrproj */
+    int wiener[2][3];       /* [v/h][tap0..2] */
+    int sgr_xqd[2];
+    int sgr_ep;             /* extra, see header note 1:
+                               0..15, required for type 2 */
+};
+
+/* SGR parameter table (spec 7.17): radii and the
+ * derived s = round(2^20 / (n^2 * eps)) values, where
+ * n = (2r+1)^2.  s = -1 marks a disabled radius. */
+static const signed char fglr_sgr_r[16][2] = {
+    {2,1},{2,1},{2,1},{2,1},{2,1},{2,1},{2,1},{2,1},
+    {2,1},{2,1},{0,1},{0,1},{0,1},{0,1},{2,0},{2,0}
+};
+static const short fglr_sgr_s[16][2] = {
+    {140,3236},{112,2158},{93,1618},{80,1438},
+    {70,1295},{58,1177},{47,1079},{37,996},
+    {30,925},{25,863},{-1,2589},{-1,1618},
+    {-1,1177},{-1,925},{56,-1},{22,-1}
+};
+
+struct fglr_lr_ctx {
+    const unsigned short *src;
+    int w, h, stride, bit_depth, max_val;
+    int proc;               /* stripe height, plane rows */
+    int offset;             /* unit offset, plane rows */
+    int cs, ce;             /* current chunk rows [cs,ce) */
+    int copy_below;
+};
+
+/* Map a context row through the stripe-boundary rules:
+ * above the chunk, rows cs-3/cs-2 read cs-2 and cs-1
+ * reads cs-1 (2 deblocked rows duplicated to 3; here
+ * src_copy rows, header note 3); below the chunk, ce
+ * reads ce and ce+1/ce+2 read ce+1, unless this is the
+ * last stripe, where rows pass through.  Frame edges
+ * replicate the outermost row. */
+static int fglr_lr_map_y(const struct fglr_lr_ctx *c, int yy)
+{
+    if (yy < c->cs) {
+        if (c->cs == 0) return 0;
+        return yy <= c->cs - 2 ? c->cs - 2 : c->cs - 1;
+    }
+    if (yy >= c->ce) {
+        if (c->ce >= c->h) return c->h - 1;
+        if (!c->copy_below) return fglr_min(yy, c->h - 1);
+        if (yy == c->ce) return c->ce;
+        return fglr_min(c->ce + 1, c->h - 1);
+    }
+    return yy;
+}
+static int fglr_lr_src(const struct fglr_lr_ctx *c, int x, int y)
+{
+    int v;
+    x = fglr_clamp(x, 0, c->w - 1);
+    y = fglr_lr_map_y(c, y);
+    v = c->src[y * c->stride + x];
+    return v > c->max_val ? c->max_val : v;
+}
+
+/* --- Wiener --- */
+
+static int fglr_wiener_pixel(const struct fglr_lr_ctx *c,
+                             const struct av1_lr_unit *un,
+                             int x, int y)
+{
+    int filt[2][7];
+    int dir, k, r, round0, round1, clamp_lim;
+    int temp[7];
+    int sum;
+    for (dir = 0; dir < 2; dir++) {
+        int t0 = un->wiener[dir][0];
+        int t1 = un->wiener[dir][1];
+        int t2 = un->wiener[dir][2];
+        filt[dir][0] = filt[dir][6] = t0;
+        filt[dir][1] = filt[dir][5] = t1;
+        filt[dir][2] = filt[dir][4] = t2;
+        /* centre tap; the implicit +128 comes from the
+         * (centre << 7) term in each pass below */
+        filt[dir][3] = -2 * (t0 + t1 + t2);
+    }
+    round0 = 3;
+    if (c->bit_depth + 7 - round0 + 2 > 16)
+        round0 += c->bit_depth + 7 - round0 + 2 - 16;
+    round1 = 14 - round0;
+    clamp_lim = (1 << (c->bit_depth + 8 - round0)) - 1;
+
+    /* horizontal pass for rows y-3..y+3 (dir 1) */
+    for (r = 0; r < 7; r++) {
+        int yy = y - 3 + r;
+        sum = (fglr_lr_src(c, x, yy) << 7) +
+              (1 << (c->bit_depth + 6));
+        for (k = 0; k < 7; k++)
+            sum += filt[1][k] * fglr_lr_src(c, x - 3 + k, yy);
+        temp[r] = fglr_clamp(fglr_rnd2(sum, round0), 0, clamp_lim);
+    }
+    /* vertical pass (dir 0) */
+    sum = (temp[3] << 7) - (1 << (c->bit_depth + round1 - 1));
+    for (k = 0; k < 7; k++)
+        sum += filt[0][k] * temp[k];
+    return fglr_clamp(fglr_rnd2(sum, round1), 0, c->max_val);
+}
+
+/* --- SGR projection --- */
+
+/* A/B row cache: [radius slot][row slot][x + 1]. */
+static int fglr_sgr_a[2][3][644];
+static int fglr_sgr_b[2][3][644];
+static int fglr_sgr_tag[2][3][4]; /* ep, y, cs, ce */
+
+static void fglr_sgr_cache_reset(void)
+{
+    int i, j, k;
+    for (i = 0; i < 2; i++)
+        for (j = 0; j < 3; j++)
+            for (k = 0; k < 4; k++)
+                fglr_sgr_tag[i][j][k] = -1000000;
+}
+
+/* round((p * s) / 2^20) for p < 2^27, s < 4096,
+ * without 64-bit arithmetic. */
+static int fglr_mul_rnd20(int p, int s)
+{
+    int hi = p >> 12;
+    int lo = p & 4095;
+    int hs = hi * s;
+    return (hs >> 8) +
+           ((((hs & 255) << 12) + lo * s + (1 << 19)) >> 20);
+}
+
+/* Compute (or fetch) the A/B row for radius slot `slot`
+ * of ep at row yy, x in [-1, w].  Returns the row slot. */
+static int fglr_sgr_row(const struct fglr_lr_ctx *c, int ep,
+                        int slot, int yy)
+{
+    int r = fglr_sgr_r[ep][slot];
+    int s = fglr_sgr_s[ep][slot];
+    int n = (2 * r + 1) * (2 * r + 1);
+    int one_by_n = (8192 + n) / (2 * n); /* round(4096/n) */
+    int row = ((yy % 3) + 3) % 3;
+    int xx, dx, dy;
+    if (fglr_sgr_tag[slot][row][0] == ep &&
+        fglr_sgr_tag[slot][row][1] == yy &&
+        fglr_sgr_tag[slot][row][2] == c->cs &&
+        fglr_sgr_tag[slot][row][3] == c->ce)
+        return row;
+    for (xx = -1; xx <= c->w; xx++) {
+        int sum = 0;
+        int sq = 0;
+        int a, b, p, z, aval;
+        unsigned int bval;
+        for (dy = -r; dy <= r; dy++)
+            for (dx = -r; dx <= r; dx++) {
+                int v = fglr_lr_src(c, xx + dx, yy + dy);
+                sum += v;
+                sq += v * v;
+            }
+        a = fglr_rnd2(sq, 2 * (c->bit_depth - 8));
+        b = fglr_rnd2(sum, c->bit_depth - 8);
+        p = a * n - b * b;
+        if (p < 0) p = 0;
+        z = fglr_mul_rnd20(p, s);
+        if (z > 255) z = 255;
+        /* x_by_xplus1[z] = round(256*z/(z+1)), z=0 -> 1 */
+        aval = z == 0 ? 1 : (512 * z + (z + 1)) / (2 * (z + 1));
+        bval = (unsigned int)(256 - aval) *
+               (unsigned int)sum * (unsigned int)one_by_n;
+        fglr_sgr_a[slot][row][xx + 1] = aval;
+        fglr_sgr_b[slot][row][xx + 1] =
+            (int)((bval + (1u << 11)) >> 12);
+    }
+    fglr_sgr_tag[slot][row][0] = ep;
+    fglr_sgr_tag[slot][row][1] = yy;
+    fglr_sgr_tag[slot][row][2] = c->cs;
+    fglr_sgr_tag[slot][row][3] = c->ce;
+    return row;
+}
+
+/* One self-guided filtered value, scaled by 2^4
+ * (SGRPROJ_RST_BITS), for radius slot `slot`. */
+static int fglr_sgr_flt(const struct fglr_lr_ctx *c, int ep,
+                        int slot, int x, int y, int src_v)
+{
+    int r = fglr_sgr_r[ep][slot];
+    int a, b;
+    if (r == 2) {
+        /* Fast form: A/B exist only on rows of odd
+         * parity relative to the chunk start. */
+        if (((y - c->cs) & 1) == 0) {
+            int rm = fglr_sgr_row(c, ep, slot, y - 1);
+            int rp = fglr_sgr_row(c, ep, slot, y + 1);
+            a = (fglr_sgr_a[slot][rm][x + 1] +
+                 fglr_sgr_a[slot][rp][x + 1]) * 6 +
+                (fglr_sgr_a[slot][rm][x] +
+                 fglr_sgr_a[slot][rp][x] +
+                 fglr_sgr_a[slot][rm][x + 2] +
+                 fglr_sgr_a[slot][rp][x + 2]) * 5;
+            b = (fglr_sgr_b[slot][rm][x + 1] +
+                 fglr_sgr_b[slot][rp][x + 1]) * 6 +
+                (fglr_sgr_b[slot][rm][x] +
+                 fglr_sgr_b[slot][rp][x] +
+                 fglr_sgr_b[slot][rm][x + 2] +
+                 fglr_sgr_b[slot][rp][x + 2]) * 5;
+            return fglr_rnd2(a * src_v + b, 8 + 5 - 4);
+        } else {
+            int r0 = fglr_sgr_row(c, ep, slot, y);
+            a = fglr_sgr_a[slot][r0][x + 1] * 6 +
+                (fglr_sgr_a[slot][r0][x] +
+                 fglr_sgr_a[slot][r0][x + 2]) * 5;
+            b = fglr_sgr_b[slot][r0][x + 1] * 6 +
+                (fglr_sgr_b[slot][r0][x] +
+                 fglr_sgr_b[slot][r0][x + 2]) * 5;
+            return fglr_rnd2(a * src_v + b, 8 + 4 - 4);
+        }
+    } else {
+        /* r == 1: full 3x3 A/B blend, weights 4/3. */
+        int rm = fglr_sgr_row(c, ep, slot, y - 1);
+        int r0 = fglr_sgr_row(c, ep, slot, y);
+        int rp = fglr_sgr_row(c, ep, slot, y + 1);
+        a = (fglr_sgr_a[slot][r0][x + 1] +
+             fglr_sgr_a[slot][r0][x] +
+             fglr_sgr_a[slot][r0][x + 2] +
+             fglr_sgr_a[slot][rm][x + 1] +
+             fglr_sgr_a[slot][rp][x + 1]) * 4 +
+            (fglr_sgr_a[slot][rm][x] +
+             fglr_sgr_a[slot][rm][x + 2] +
+             fglr_sgr_a[slot][rp][x] +
+             fglr_sgr_a[slot][rp][x + 2]) * 3;
+        b = (fglr_sgr_b[slot][r0][x + 1] +
+             fglr_sgr_b[slot][r0][x] +
+             fglr_sgr_b[slot][r0][x + 2] +
+             fglr_sgr_b[slot][rm][x + 1] +
+             fglr_sgr_b[slot][rp][x + 1]) * 4 +
+            (fglr_sgr_b[slot][rm][x] +
+             fglr_sgr_b[slot][rm][x + 2] +
+             fglr_sgr_b[slot][rp][x] +
+             fglr_sgr_b[slot][rp][x + 2]) * 3;
+        return fglr_rnd2(a * src_v + b, 8 + 5 - 4);
+    }
+}
+
+static int fglr_sgr_pixel(const struct fglr_lr_ctx *c,
+                          const struct av1_lr_unit *un,
+                          int x, int y)
+{
+    int ep = un->sgr_ep;
+    int src_v = fglr_lr_src(c, x, y);
+    int u = src_v << 4;                 /* RST_BITS */
+    int v = u << 7;                     /* PRJ_BITS */
+    int xq0, xq1;
+    if (fglr_sgr_r[ep][0] == 0) {
+        xq0 = 0;
+        xq1 = (1 << 7) - un->sgr_xqd[1];
+    } else if (fglr_sgr_r[ep][1] == 0) {
+        xq0 = un->sgr_xqd[0];
+        xq1 = 0;
+    } else {
+        xq0 = un->sgr_xqd[0];
+        xq1 = (1 << 7) - xq0 - un->sgr_xqd[1];
+    }
+    if (fglr_sgr_r[ep][0] > 0)
+        v += xq0 * (fglr_sgr_flt(c, ep, 0, x, y, src_v) - u);
+    if (fglr_sgr_r[ep][1] > 0)
+        v += xq1 * (fglr_sgr_flt(c, ep, 1, x, y, src_v) - u);
+    return fglr_clamp(fglr_rnd2(v, 7 + 4), 0, c->max_val);
+}
+
+/* Apply loop restoration to one plane.  units is a
+ * row-major array with units_x columns, where
+ * units_x = max((w + unit_size/2) / unit_size, 1)
+ * (likewise for the unit rows the caller allocated);
+ * a trailing unit may extend to 150% of unit_size.  src_copy is the
+ * pre-restoration plane with the same stride; output
+ * is written to plane, which must NOT alias src_copy
+ * (neighbourhood reads would see filtered values).
+ * ss_y selects the stripe geometry (see note 2). */
+static void av1_lr_apply_plane_ss(unsigned short *plane, int w, int h,
+                                  int stride, int unit_size,
+                                  const struct av1_lr_unit *units,
+                                  int units_x, int bit_depth,
+                                  const unsigned short *src_copy,
+                                  int ss_y)
+{
+    struct fglr_lr_ctx c;
+    int uy, y0;
+    if (!plane || !src_copy || w <= 0 || h <= 0) return;
+    if (w > 640 || h > 480 || stride < w) return;
+    if (bit_depth != 8 && bit_depth != 10 && bit_depth != 12) return;
+    if (unit_size <= 0 || units_x <= 0 || !units) {
+        int x, y;
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++)
+                plane[y * stride + x] = src_copy[y * stride + x];
+        return;
+    }
+    ss_y = ss_y ? 1 : 0;
+    c.src = src_copy;
+    c.w = w; c.h = h; c.stride = stride;
+    c.bit_depth = bit_depth;
+    c.max_val = (1 << bit_depth) - 1;
+    c.proc = 64 >> ss_y;
+    c.offset = 8 >> ss_y;
+    fglr_sgr_cache_reset();
+
+    uy = 0;
+    y0 = 0;
+    while (y0 < h) {
+        int rem_h = h - y0;
+        int uh = rem_h < unit_size * 3 / 2 ? rem_h : unit_size;
+        int us = fglr_max(0, y0 - c.offset);
+        int ue = (y0 + uh < h) ? y0 + uh - c.offset : h;
+        int ux, x0, y;
+        ux = 0;
+        x0 = 0;
+        while (x0 < w && ux < units_x) {
+            int rem_w = w - x0;
+            int uw = rem_w < unit_size * 3 / 2 ? rem_w : unit_size;
+            const struct av1_lr_unit *un =
+                &units[uy * units_x + ux];
+            int type = un->type;
+            if (type == 2 && (un->sgr_ep < 0 || un->sgr_ep > 15))
+                type = 0;
+            for (y = us; y < ue; y++) {
+                int ss, se, x;
+                /* frame stripe containing y */
+                if (y < c.proc - c.offset) {
+                    ss = 0;
+                    se = c.proc - c.offset;
+                } else {
+                    int k = (y - (c.proc - c.offset)) / c.proc;
+                    ss = c.proc - c.offset + k * c.proc;
+                    se = ss + c.proc;
+                }
+                c.cs = fglr_max(us, ss);
+                c.ce = fglr_min(ue, se);
+                c.copy_below =
+                    !(c.cs + (c.proc - (c.cs == 0 ? c.offset : 0))
+                      >= h);
+                for (x = x0; x < x0 + uw; x++) {
+                    int out;
+                    if (type == 1)
+                        out = fglr_wiener_pixel(&c, un, x, y);
+                    else if (type == 2)
+                        out = fglr_sgr_pixel(&c, un, x, y);
+                    else
+                        out = src_copy[y * stride + x];
+                    plane[y * stride + x] = (unsigned short)out;
+                }
+            }
+            x0 += uw;
+            ux++;
+        }
+        y0 += uh;
+        uy++;
+    }
+}
+
+/* Specified interface: luma stripe geometry.  For
+ * subsampled chroma use av1_lr_apply_plane_ss. */
+static void av1_lr_apply_plane(unsigned short *plane, int w, int h,
+                               int stride, int unit_size,
+                               const struct av1_lr_unit *units,
+                               int units_x, int bit_depth,
+                               const unsigned short *src_copy)
+{
+    av1_lr_apply_plane_ss(plane, w, h, stride, unit_size, units,
+                          units_x, bit_depth, src_copy, 0);
+}
 
 /* per-mi block info (4x4 units) */
 struct av1_mi {
@@ -943,11 +2170,8 @@ struct av1_mi {
     signed char angle_y, angle_uv;
     short cfl_alpha;                     /* idx, -1 none */
     short delta_lf[4];
-    av1_u16 pal_colors[16];              /* y 0..7, uv 8..15
-                                            packed u<<8|v in
-                                            uv entries: see
-                                            pal_uv_colors */
-    av1_u16 pal_uv_colors[8];            /* u<<8|v */
+    av1_u16 pal_colors[16];              /* y 0..7, u 8..15 */
+    av1_u16 pal_uv_colors[8];            /* v colors */
     /* inter state (VIDEO-S5); ref labels: -1 none,
      * 0 intra, 1..7 LAST..ALTREF.  mode: intra 0..12,
      * single inter 13..16, compound 17..24. */
@@ -981,6 +2205,7 @@ struct av1dec {
     int force_sct, force_int_mv;
     int enable_superres, enable_cdef, enable_restoration;
     int bit_depth, monochrome, color_range, separate_uv_dq;
+    int ss_x, ss_y, color_primaries, transfer, matrix;
     int film_grain_present;
     int seq_changed;           /* new seq since last frame */
 
@@ -1072,15 +2297,31 @@ struct av1dec {
     /* restoration reference coefficients (per plane) */
     int rst_wiener_ref[3][2][3];   /* [plane][v/h][tap0..2] */
     int rst_sgr_ref[3][2];
+    /* per-unit restoration params (VIDEO-S8): unit
+     * >= 32 plane samples, frame <= 640x480, so at
+     * most 20x15 units per plane */
+    struct av1_lr_unit rst_units[3][15][20];
     /* CFL luma store (q3) */
     short cfl_buf[32][32];
     int cfl_buf_w, cfl_buf_h;
     /* palette color maps for current block */
     av1_u8 pal_map_y[64 * 64];
-    av1_u8 pal_map_uv[32 * 32];
+    av1_u8 pal_map_uv[64 * 64];
     int err;
 };
 
+static int av1_bd_max(const struct av1dec *d)
+{
+    return (1 << d->bit_depth) - 1;
+}
+static int av1_ssx(const struct av1dec *d, int plane)
+{
+    return plane ? d->ss_x : 0;
+}
+static int av1_ssy(const struct av1dec *d, int plane)
+{
+    return plane ? d->ss_y : 0;
+}
 static void av1dec_reset(struct av1dec *d)
 {
     int i;
@@ -1251,12 +2492,13 @@ static int av1_parse_seq(struct av1dec *d, const av1_u8 *p,
     int film_grain = av1_br_bit(&b);
     if (b.err) return -1;
     if (av1_br_trailing(&b) < 0) return -1;
-    if (profile != 0 || bit_depth != 8 || mono ||
-        ss_x != 1 || ss_y != 1)
+    if (profile > 2 || mono)
         return -2;
     if (d->seq_valid &&
         (d->max_w != max_w || d->max_h != max_h ||
-         d->profile != profile || d->sb128 != sb128))
+         d->profile != profile || d->sb128 != sb128 ||
+         d->bit_depth != bit_depth || d->ss_x != ss_x ||
+         d->ss_y != ss_y))
         d->seq_changed = 1;
     d->seq_valid = 1;
     d->profile = profile; d->still = still;
@@ -1293,6 +2535,9 @@ static int av1_parse_seq(struct av1dec *d, const av1_u8 *p,
     d->enable_cdef = en_cdef;
     d->enable_restoration = en_rst;
     d->bit_depth = bit_depth; d->monochrome = mono;
+    d->ss_x = ss_x; d->ss_y = ss_y;
+    d->color_primaries = cp; d->transfer = tc;
+    d->matrix = mc;
     d->color_range = color_range;
     d->separate_uv_dq = sep_uv;
     d->film_grain_present = film_grain;
@@ -1316,9 +2561,9 @@ static int av1dec_extradata(struct av1dec *d,
     int mono = (p[2] >> 4) & 1;
     int ss_x = (p[2] >> 3) & 1;
     int ss_y = (p[2] >> 2) & 1;
-    if (profile != 0 || high_bd || twelve || mono ||
-        ss_x != 1 || ss_y != 1)
+    if (profile > 2 || mono)
         return -2;
+    (void)high_bd; (void)twelve; (void)ss_x; (void)ss_y;
     /* config OBUs follow the 4-byte header directly
      * (no length prefix in the records ffmpeg writes
      * for WebM CodecPrivate / MP4 av1C) */
@@ -2507,16 +3752,18 @@ static int av1_parse_frame_header(struct av1dec *d,
 /* ---------- block helpers ---------- */
 static int av1_bw_mi(int bsize) { return av1tab_mi_size_wide[bsize]; }
 static int av1_bh_mi(int bsize) { return av1tab_mi_size_high[bsize]; }
-static int av1_plane_bsize(int bsize, int plane)
+static int av1_plane_bsize(struct av1dec *d, int bsize,
+                           int plane)
 {
     if (plane == 0) return bsize;
-    return av1tab_ss_size_lookup[bsize][1][1];
+    return av1tab_ss_size_lookup[bsize][d->ss_x][d->ss_y];
 }
-static int av1_is_chroma_ref(int mi_row, int mi_col, int bsize)
+static int av1_is_chroma_ref(struct av1dec *d, int mi_row,
+                             int mi_col, int bsize)
 {
     int bw = av1_bw_mi(bsize), bh = av1_bh_mi(bsize);
-    return ((mi_row & 1) || !(bh & 1)) &&
-           ((mi_col & 1) || !(bw & 1));
+    return ((mi_row & d->ss_y) || !(bh & d->ss_y)) &&
+           ((mi_col & d->ss_x) || !(bw & d->ss_x));
 }
 static int av1_up_avail(struct av1dec *d, int mi_row)
 {
@@ -2529,14 +3776,14 @@ static int av1_left_avail(struct av1dec *d, int mi_col)
 static int av1_chroma_up_avail(struct av1dec *d, int mi_row,
                                int bsize)
 {
-    if (av1_bh_mi(bsize) < 2)
+    if (d->ss_y && av1_bh_mi(bsize) < 2)
         return (mi_row - 1) > d->tile_mi_row0;
     return av1_up_avail(d, mi_row);
 }
 static int av1_chroma_left_avail(struct av1dec *d, int mi_col,
                                  int bsize)
 {
-    if (av1_bw_mi(bsize) < 2)
+    if (d->ss_x && av1_bw_mi(bsize) < 2)
         return (mi_col - 1) > d->tile_mi_col0;
     return av1_left_avail(d, mi_col);
 }
@@ -2585,7 +3832,6 @@ static int av1_palette_cache(struct av1dec *d, int mi_row,
     while (above_n > 0 && left_n > 0) {
         av1_u16 va = above->pal_colors[ai];
         av1_u16 vl = left->pal_colors[li];
-        if (plane) { va &= 0xff; vl &= 0xff; }
         if (vl < va) {
             if (n == 0 || vl != cache[n - 1]) cache[n++] = vl;
             li++; left_n--;
@@ -2597,12 +3843,10 @@ static int av1_palette_cache(struct av1dec *d, int mi_row,
     }
     while (above_n-- > 0) {
         av1_u16 v = above->pal_colors[ai++];
-        if (plane) v &= 0xff;
         if (n == 0 || v != cache[n - 1]) cache[n++] = v;
     }
     while (left_n-- > 0) {
         av1_u16 v = left->pal_colors[li++];
-        if (plane) v &= 0xff;
         if (n == 0 || v != cache[n - 1]) cache[n++] = v;
     }
     return n;
@@ -2672,7 +3916,7 @@ static int av1_read_mode_info(struct av1dec *d, int mi_row,
     m->ref_frame[0] = 0;
     m->ref_frame[1] = -1;
     int bw = av1_bw_mi(bsize), bh = av1_bh_mi(bsize);
-    int chroma_ref = av1_is_chroma_ref(mi_row, mi_col, bsize);
+    int chroma_ref = av1_is_chroma_ref(d, mi_row, mi_col, bsize);
 
     /* segment id / skip */
     int seg = 0, skip = 0;
@@ -2860,7 +4104,7 @@ static int av1_read_mode_info(struct av1dec *d, int mi_row,
         int cfl_allowed;
         if (d->lossless_seg[seg]) {
             cfl_allowed =
-                av1_plane_bsize(bsize, 1) == AV1_B4X4;
+                av1_plane_bsize(d, bsize, 1) == AV1_B4X4;
         } else {
             cfl_allowed =
                 av1tab_block_size_wide[bsize] <= 32 &&
@@ -2926,19 +4170,21 @@ static int av1_read_mode_info(struct av1dec *d, int mi_row,
                         cached[idx++] = cache[i];
                 if (idx < n) {
                     int n_cached = idx;
-                    m->pal_colors[idx++] =
-                        (av1_u16)av1_ec_literal(&d->ec, 8);
+                    m->pal_colors[idx++] = (av1_u16)
+                        av1_ec_literal(&d->ec,
+                                       d->bit_depth);
                     if (idx < n) {
-                        int bits = 5 +
+                        int bits = d->bit_depth - 3 +
                             av1_ec_literal(&d->ec, 2);
-                        int range = 256 -
+                        int range = (1 << d->bit_depth) -
                             m->pal_colors[idx - 1] - 1;
                         for (; idx < n; idx++) {
                             int delta =
                                 av1_ec_literal(&d->ec, bits) + 1;
                             int v = m->pal_colors[idx - 1] +
                                     delta;
-                            if (v > 255) v = 255;
+                            if (v > av1_bd_max(d))
+                                v = av1_bd_max(d);
                             m->pal_colors[idx] = (av1_u16)v;
                             range -= v -
                                 m->pal_colors[idx - 1];
@@ -2984,17 +4230,20 @@ static int av1_read_mode_info(struct av1dec *d, int mi_row,
                 av1_u16 ucolors[8];
                 if (idx < n) {
                     int n_cached = idx;
-                    ucolors[idx++] =
-                        (av1_u16)av1_ec_literal(&d->ec, 8);
+                    ucolors[idx++] = (av1_u16)
+                        av1_ec_literal(&d->ec,
+                                       d->bit_depth);
                     if (idx < n) {
-                        int bits = 5 +
+                        int bits = d->bit_depth - 3 +
                             av1_ec_literal(&d->ec, 2);
-                        int range = 256 - ucolors[idx - 1];
+                        int range = (1 << d->bit_depth) -
+                            ucolors[idx - 1];
                         for (; idx < n; idx++) {
                             int delta =
                                 av1_ec_literal(&d->ec, bits);
                             int v = ucolors[idx - 1] + delta;
-                            if (v > 255) v = 255;
+                            if (v > av1_bd_max(d))
+                                v = av1_bd_max(d);
                             ucolors[idx] = (av1_u16)v;
                             range -= v - ucolors[idx - 1];
                             int cb = av1_ceil_log2(
@@ -3021,28 +4270,29 @@ static int av1_read_mode_info(struct av1dec *d, int mi_row,
                 /* V channel */
                 av1_u16 vcolors[8];
                 if (av1_ec_bit(&d->ec)) {
-                    int bits = 4 + av1_ec_literal(&d->ec, 2);
-                    vcolors[0] =
-                        (av1_u16)av1_ec_literal(&d->ec, 8);
+                    int bits = d->bit_depth - 4 +
+                        av1_ec_literal(&d->ec, 2);
+                    vcolors[0] = (av1_u16)
+                        av1_ec_literal(&d->ec,
+                                       d->bit_depth);
                     for (i = 1; i < n; i++) {
                         int delta =
                             av1_ec_literal(&d->ec, bits);
                         if (delta && av1_ec_bit(&d->ec))
                             delta = -delta;
                         int v = vcolors[i - 1] + delta;
-                        v &= 255;
+                        v &= av1_bd_max(d);
                         vcolors[i] = (av1_u16)v;
                     }
                 } else {
                     for (i = 0; i < n; i++)
-                        vcolors[i] =
-                            (av1_u16)av1_ec_literal(&d->ec, 8);
+                        vcolors[i] = (av1_u16)
+                            av1_ec_literal(&d->ec,
+                                           d->bit_depth);
                 }
                 for (i = 0; i < n; i++) {
                     m->pal_colors[8 + i] = ucolors[i];
-                    m->pal_uv_colors[i] =
-                        (av1_u16)((ucolors[i] << 8) |
-                                  vcolors[i]);
+                    m->pal_uv_colors[i] = vcolors[i];
                 }
             }
         }
@@ -3080,9 +4330,8 @@ static void av1_palette_tokens(struct av1dec *d, int mi_row,
     if (n == 0) return;
     int bw_px = av1tab_block_size_wide[bsize];
     int bh_px = av1tab_block_size_high[bsize];
-    int ss = plane ? 1 : 0;
-    int pw = bw_px >> ss;
-    int ph = bh_px >> ss;
+    int pw = bw_px >> av1_ssx(d, plane);
+    int ph = bh_px >> av1_ssy(d, plane);
     int sub8x = plane && pw < 4;
     int sub8y = plane && ph < 4;
     pw += 2 * sub8x;
@@ -3093,8 +4342,10 @@ static void av1_palette_tokens(struct av1dec *d, int mi_row,
                              (d->mi_cols - mi_col) * 4);
     int block_rows = av1_min(bh_px,
                              (d->mi_rows - mi_row) * 4);
-    int cols = (block_cols >> ss) + 2 * sub8x;
-    int rows = (block_rows >> ss) + 2 * sub8y;
+    int cols = (block_cols >> av1_ssx(d, plane)) +
+               2 * sub8x;
+    int rows = (block_rows >> av1_ssy(d, plane)) +
+               2 * sub8y;
     if (cols < 1) cols = 1;
     if (rows < 1) rows = 1;
     if (cols > pw) cols = pw;
@@ -3168,26 +4419,29 @@ static void av1_palette_tokens(struct av1dec *d, int mi_row,
  * range is cleared at each tile start, which is
  * equivalent to per-tile-row storage.  Left contexts are
  * indexed by mi_row & 31 (chroma >> 1). */
-static av1_u8 *av1_plane_ptr(struct av1dec *d, int plane)
+static av1_u16 *av1_plane_ptr(struct av1dec *d, int plane)
 {
     return plane == 0 ? d->cur.y
            : plane == 1 ? d->cur.u : d->cur.v;
 }
 static int av1_plane_stride(int plane)
 {
-    return plane == 0 ? AV1_YSTRIDE : AV1_UVSTRIDE;
+    (void)plane;
+    return AV1DEC_MAXW;
 }
 static int av1_plane_w(struct av1dec *d, int plane)
 {
-    return plane == 0 ? d->w : (d->w + 1) >> 1;
+    int ss = av1_ssx(d, plane);
+    return (d->w + (1 << ss) - 1) >> ss;
 }
 static int av1_plane_h(struct av1dec *d, int plane)
 {
-    return plane == 0 ? d->h : (d->h + 1) >> 1;
+    int ss = av1_ssy(d, plane);
+    return (d->h + (1 << ss) - 1) >> ss;
 }
 /* dequantized coefficients, column-major over the
  * adjusted tx dims (pos = col * adj_h + row) */
-static short av1_tcoeffs[1024];
+static int av1_tcoeffs[1024];
 
 static int av1_read_coeffs_tx(struct av1dec *d, int mi_row,
                               int mi_col, int bsize,
@@ -3224,7 +4478,7 @@ static void av1_cfl_store_tx(struct av1dec *d, int mi_row,
  *   static int av1_plane_stride(int plane);  (640/320)
  *   static int av1_plane_w(struct av1dec *d, int plane);
  *   static int av1_plane_h(struct av1dec *d, int plane);
- *   static short av1_tcoeffs[1024];
+ *   static int av1_tcoeffs[1024];
  * av1_tcoeffs is column-major over the *adjusted* tx
  * dims: pos = col * adj_h + row, where 64x64/64x32/
  * 32x64 adjust to 32x32, 64x16 to 32x16, 16x64 to
@@ -3500,7 +4754,8 @@ static void av1_set_coeff_ctx(struct av1dec *d, int plane,
     if (cul_level &&
         mi_col * 4 + av1tab_block_size_wide[bsize] > d->mi_cols * 4) {
         int blocks_wide =
-            ((d->mi_cols * 4 - mi_col * 4) >> (plane ? 1 : 0)) >> 2;
+            ((d->mi_cols * 4 - mi_col * 4) >>
+             av1_ssx(d, plane)) >> 2;
         n = blocks_wide - blk_col;
         if (n < 0) n = 0;
         if (n > txw_unit) n = txw_unit;
@@ -3517,7 +4772,8 @@ static void av1_set_coeff_ctx(struct av1dec *d, int plane,
     if (cul_level &&
         mi_row * 4 + av1tab_block_size_high[bsize] > d->mi_rows * 4) {
         int blocks_high =
-            ((d->mi_rows * 4 - mi_row * 4) >> (plane ? 1 : 0)) >> 2;
+            ((d->mi_rows * 4 - mi_row * 4) >>
+             av1_ssy(d, plane)) >> 2;
         n = blocks_high - blk_row;
         if (n < 0) n = 0;
         if (n > txh_unit) n = txh_unit;
@@ -3627,7 +4883,7 @@ static int av1_read_coeffs_tx(struct av1dec *d, int mi_row,
         return -1;
     m = &d->mi[mi_row][mi_col];
     seg = m->seg & 7;
-    plane_bsize = av1_plane_bsize(bsize, plane);
+    plane_bsize = av1_plane_bsize(d, bsize, plane);
     plane_type = plane ? 1 : 0;
     txs_ctx = (av1tab_txsize_sqr_map[tx_size] +
                av1tab_txsize_sqr_up_map[tx_size] + 1) >> 1;
@@ -3639,13 +4895,9 @@ static int av1_read_coeffs_tx(struct av1dec *d, int mi_row,
         bhl = 5;
     stride = adj_h + 4;
 
-    if (plane == 0) {
-        above_idx = mi_col + blk_col;
-        left_idx = (mi_row & 31) + blk_row;
-    } else {
-        above_idx = (mi_col >> 1) + blk_col;
-        left_idx = ((mi_row & 31) >> 1) + blk_row;
-    }
+    above_idx = (mi_col >> av1_ssx(d, plane)) + blk_col;
+    left_idx = ((mi_row & 31) >> av1_ssy(d, plane)) +
+               blk_row;
     if (above_idx < 0 || above_idx >= AV1_MI_COLS ||
         left_idx < 0 || left_idx >= 32)
         return -1;
@@ -3904,10 +5156,22 @@ static int av1_read_coeffs_tx(struct av1dec *d, int mi_row,
             dc_delta = d->v_dc_dq;
             ac_delta = d->v_ac_dq;
         }
-        dc_dequant = av1tab_dc_qlookup
-            [av1_clamp(qindex + dc_delta, 0, 255)];
-        ac_dequant = av1tab_ac_qlookup
-            [av1_clamp(qindex + ac_delta, 0, 255)];
+        {
+            const short *dct = d->bit_depth == 12
+                ? av1tab_dc_qlookup_12
+                : d->bit_depth == 10
+                      ? av1tab_dc_qlookup_10
+                      : av1tab_dc_qlookup;
+            const short *act = d->bit_depth == 12
+                ? av1tab_ac_qlookup_12
+                : d->bit_depth == 10
+                      ? av1tab_ac_qlookup_10
+                      : av1tab_ac_qlookup;
+            dc_dequant = dct[av1_clamp(qindex + dc_delta,
+                                       0, 255)];
+            ac_dequant = act[av1_clamp(qindex + ac_delta,
+                                       0, 255)];
+        }
     }
     /* qmatrix inverse weighting (2D transforms only;
      * level 15 / lossless segment = flat).  Segment
@@ -3970,8 +5234,10 @@ static int av1_read_coeffs_tx(struct av1dec *d, int mi_row,
                          dqv)) & 0xffffffu) >> shift;
         }
         if (sign) dq = -dq;
-        av1_tcoeffs[pos] =
-            (short)av1_clamp(dq, -32768, 32767);
+        {
+            int lim = 1 << (7 + d->bit_depth);
+            av1_tcoeffs[pos] = av1_clamp(dq, -lim, lim - 1);
+        }
     }
 
     if (cul_level > 7) cul_level = 7;
@@ -4706,7 +5972,7 @@ static int av1_tx_rowbuf[64 * 64];
 static void av1_iwht4x4_add(struct av1dec *d, int plane,
                             int x, int y, int eob)
 {
-    av1_u8 *base = av1_plane_ptr(d, plane);
+    av1_u16 *base = av1_plane_ptr(d, plane);
     int stride = av1_plane_stride(plane);
     int pw = av1_plane_w(d, plane);
     int ph = av1_plane_h(d, plane);
@@ -4727,10 +5993,10 @@ static void av1_iwht4x4_add(struct av1dec *d, int plane,
             vals[1] = vals[2] = vals[3] = ee;
             if (x + c >= pw) continue;
             for (r = 0; r < 4; r++) {
-                av1_u8 *p;
+                av1_u16 *p;
                 if (y + r >= ph) continue;
                 p = base + (y + r) * stride + x + c;
-                *p = (av1_u8)av1_clip8(*p + vals[r]);
+                *p = (av1_u16)av1_clip_bd(d, *p + vals[r]);
             }
         }
         return;
@@ -4774,10 +6040,10 @@ static void av1_iwht4x4_add(struct av1dec *d, int plane,
         vals[3] = d1;
         if (x + c >= pw) continue;
         for (r = 0; r < 4; r++) {
-            av1_u8 *p;
+            av1_u16 *p;
             if (y + r >= ph) continue;
             p = base + (y + r) * stride + x + c;
-            *p = (av1_u8)av1_clip8(*p + vals[r]);
+            *p = (av1_u16)av1_clip_bd(d, *p + vals[r]);
         }
     }
     (void)d;
@@ -4796,7 +6062,7 @@ static void av1_inv_txfm_add(struct av1dec *d, int plane,
     int w, h, adj_w, adj_h, r, c;
     int rect_ratio1, row_shift;
     int in[64], out[64];
-    av1_u8 *base;
+    av1_u16 *base;
     int stride, pw, ph;
 
     if (eob <= 0) return;
@@ -4821,7 +6087,8 @@ static void av1_inv_txfm_add(struct av1dec *d, int plane,
             if (rect_ratio1)
                 v = av1_rnd_shift_ll((long long)v * 2896,
                                      12);
-            in[c] = av1_clamp(v, -32768, 32767);
+            in[c] = av1_clamp(v, -(1 << (7 + d->bit_depth)),
+                              (1 << (7 + d->bit_depth)) - 1);
         }
         av1_inv_txfm_1d(in, out, w,
                         av1tab_htx_tab[tx_type]);
@@ -4843,16 +6110,17 @@ static void av1_inv_txfm_add(struct av1dec *d, int plane,
         if (x + c >= pw) continue;
         for (r = 0; r < h; r++)
             in[r] = av1_clamp(av1_tx_rowbuf[r * w + c],
-                              -32768, 32767);
+                              -(1 << (7 + d->bit_depth)),
+                              (1 << (7 + d->bit_depth)) - 1);
         av1_inv_txfm_1d(in, out, h,
                         av1tab_vtx_tab[tx_type]);
         for (r = 0; r < h; r++) {
-            av1_u8 *p;
+            av1_u16 *p;
             int v;
             if (y + r >= ph) continue;
             v = av1_rnd_shift_ll(out[r], 4);
             p = base + (y + r) * stride + x + c;
-            *p = (av1_u8)av1_clip8(*p + v);
+            *p = (av1_u16)av1_clip_bd(d, *p + v);
         }
     }
 }
@@ -4973,7 +6241,7 @@ static void av1_inv_txfm_add(struct av1dec *d, int plane,
 
 /* ---- small local helpers ---- */
 
-static int av1_pr_read(const av1_u8 *base, int stride,
+static int av1_pr_read(const av1_u16 *base, int stride,
                        int pw, int ph, int x, int y)
 {
     if (pw <= 0 || ph <= 0) return 128;
@@ -4982,27 +6250,34 @@ static int av1_pr_read(const av1_u8 *base, int stride,
     return base[y * stride + x];
 }
 
-static void av1_pr_put(av1_u8 *base, int stride, int pw,
+static void av1_pr_put(av1_u16 *base, int stride, int pw,
                        int ph, int x, int y, int v)
 {
     if (x >= 0 && x < pw && y >= 0 && y < ph)
-        base[y * stride + x] = (av1_u8)v;
+        base[y * stride + x] = (av1_u16)v;
 }
 
 /* libaom scale_chroma_bsize() for 4:2:0 (reconintra.c):
  * only sub-8 sizes change.  This is NOT the plane
  * bsize; see assumption 9 above. */
-static int av1_pr_scale_chroma_bsize(int bsize)
+static int av1_pr_scale_chroma_bsize(struct av1dec *d,
+                                     int bsize)
 {
+    int ssx = d->ss_x, ssy = d->ss_y;
     switch (bsize) {
     case AV1_B4X4:
+        if (ssx && ssy) return AV1_B8X8;
+        if (ssx) return AV1_B8X4;
+        if (ssy) return AV1_B4X8;
+        return bsize;
     case AV1_B4X8:
+        return ssx ? AV1_B8X8 : bsize;
     case AV1_B8X4:
-        return AV1_B8X8;
+        return ssy ? AV1_B8X8 : bsize;
     case AV1_B4X16:
-        return AV1_B8X16;
+        return ssx ? AV1_B8X16 : bsize;
     case AV1_B16X4:
-        return AV1_B16X8;
+        return ssy ? AV1_B16X8 : bsize;
     default:
         return bsize;
     }
@@ -5235,10 +6510,10 @@ static int av1_pr_use_upsample(int bs0, int bs1,
 
 /* libaom av1_filter_intra_edge_c(): p[0] is kept,
  * p[1..sz-1] filtered with clamped taps. */
-static void av1_pr_filter_edge(av1_u8 *p, int sz,
+static void av1_pr_filter_edge(av1_u16 *p, int sz,
                                int strength)
 {
-    av1_u8 edge[129];
+    av1_u16 edge[129];
     int i, j;
     if (!strength || sz <= 1) return;
     if (sz > 129) sz = 129;
@@ -5253,27 +6528,28 @@ static void av1_pr_filter_edge(av1_u8 *p, int sz,
                  av1tab_intra_edge_filter_kernel
                      [strength - 1][j];
         }
-        p[i] = (av1_u8)((s + 8) >> 4);
+        p[i] = (av1_u16)((s + 8) >> 4);
     }
 }
 
 /* libaom filter_intra_edge_corner(). */
-static void av1_pr_filter_corner(av1_u8 *above,
-                                 av1_u8 *left)
+static void av1_pr_filter_corner(av1_u16 *above,
+                                 av1_u16 *left)
 {
     int s = left[0] * av1tab_intra_edge_corner_kernel[0] +
             above[-1] * av1tab_intra_edge_corner_kernel[1] +
             above[0] * av1tab_intra_edge_corner_kernel[2];
     s = (s + 8) >> 4;
-    above[-1] = (av1_u8)s;
-    left[-1] = (av1_u8)s;
+    above[-1] = (av1_u16)s;
+    left[-1] = (av1_u16)s;
 }
 
 /* libaom av1_upsample_intra_edge_c(): writes
  * p[-2], p[-1], p[0], p[1], ... p[2*sz-2]; sz <= 16. */
-static void av1_pr_upsample_edge(av1_u8 *p, int sz)
+static void av1_pr_upsample_edge(av1_u16 *p, int sz,
+                                 int maxval)
 {
-    av1_u8 in[19];
+    av1_u16 in[19];
     int i;
     if (sz > 16) sz = 16;
     if (sz <= 0) return;
@@ -5285,7 +6561,8 @@ static void av1_pr_upsample_edge(av1_u8 *p, int sz)
     for (i = 0; i < sz; i++) {
         int s = -in[i] + 9 * in[i + 1] + 9 * in[i + 2] -
                 in[i + 3];
-        p[2 * i - 1] = (av1_u8)av1_clip8((s + 8) >> 4);
+        p[2 * i - 1] = (av1_u16)av1_clamp((s + 8) >> 4,
+                                          0, maxval);
         p[2 * i] = in[i + 2];
     }
 }
@@ -5335,7 +6612,7 @@ static int av1_pr_cfl_alpha_q3(int packed, int plane)
  * dst = clip(dst + Round2Signed(alpha_q3 * ac, 6)). */
 static void av1_pr_cfl_apply(struct av1dec *d, int plane,
                              int packed_alpha, int tx_size,
-                             av1_u8 *base, int stride,
+                             av1_u16 *base, int stride,
                              int pw, int ph, int x0,
                              int y0)
 {
@@ -5372,7 +6649,8 @@ static void av1_pr_cfl_apply(struct av1dec *d, int plane,
             ac = d->cfl_buf[sr][sc] - avg;
             v = base[y * stride + x] +
                 av1_rnd2s(alpha_q3 * ac, 6);
-            base[y * stride + x] = (av1_u8)av1_clip8(v);
+            base[y * stride + x] =
+                (av1_u16)av1_clip_bd(d, v);
         }
     }
 }
@@ -5397,7 +6675,7 @@ static void av1_cfl_store_tx(struct av1dec *d, int mi_row,
 {
     int txw, txh, row, col, store_row, store_col;
     int store_w, store_h, x0, y0, pw, ph, stride, i, j;
-    av1_u8 *base;
+    av1_u16 *base;
     if (tx_size < 0 || tx_size > AV1_TX64X16) return;
     if (blk_row < 0 || blk_col < 0) return;
     txw = av1tab_tx_size_wide[tx_size];
@@ -5410,14 +6688,14 @@ static void av1_cfl_store_tx(struct av1dec *d, int mi_row,
         if (bsize <= AV1_B64X16 &&
             (av1tab_block_size_high[bsize] == 4 ||
              av1tab_block_size_wide[bsize] == 4)) {
-            if (mi_row & 1) row++;
-            if (mi_col & 1) col++;
+            if (d->ss_y && (mi_row & 1)) row++;
+            if (d->ss_x && (mi_col & 1)) col++;
         }
     }
-    store_row = row << 1;
-    store_col = col << 1;
-    store_w = txw >> 1;
-    store_h = txh >> 1;
+    store_row = row << (2 - d->ss_y);
+    store_col = col << (2 - d->ss_x);
+    store_w = txw >> d->ss_x;
+    store_h = txh >> d->ss_y;
     if (col == 0 && row == 0) {
         d->cfl_buf_w = store_w;
         d->cfl_buf_h = store_h;
@@ -5435,11 +6713,11 @@ static void av1_cfl_store_tx(struct av1dec *d, int mi_row,
     ph = av1_plane_h(d, 0);
     x0 = mi_col * 4 + blk_col * 4;
     y0 = mi_row * 4 + blk_row * 4;
-    for (j = 0; j < txh; j += 2) {
-        int orow = store_row + (j >> 1);
+    for (j = 0; j < txh; j += 1 << d->ss_y) {
+        int orow = store_row + (j >> d->ss_y);
         if (orow >= 32) continue;
-        for (i = 0; i < txw; i += 2) {
-            int ocol = store_col + (i >> 1);
+        for (i = 0; i < txw; i += 1 << d->ss_x) {
+            int ocol = store_col + (i >> d->ss_x);
             int a, b, cc, dd;
             if (ocol >= 32) continue;
             a = av1_pr_read(base, stride, pw, ph,
@@ -5450,8 +6728,14 @@ static void av1_cfl_store_tx(struct av1dec *d, int mi_row,
                              x0 + i, y0 + j + 1);
             dd = av1_pr_read(base, stride, pw, ph,
                              x0 + i + 1, y0 + j + 1);
-            d->cfl_buf[orow][ocol] =
-                (short)((a + b + cc + dd) << 1);
+            {
+                int sum_c = a;
+                if (d->ss_x) sum_c += b;
+                if (d->ss_y) sum_c += cc;
+                if (d->ss_x && d->ss_y) sum_c += dd;
+                d->cfl_buf[orow][ocol] = (short)(
+                    sum_c << (3 - d->ss_x - d->ss_y));
+            }
         }
     }
 }
@@ -5464,8 +6748,8 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
                           int blk_col, int tx_size)
 {
     struct av1_mi *m;
-    av1_u8 *base;
-    int stride, pw, ph, x0, y0, txw, txh, ss;
+    av1_u16 *base;
+    int stride, pw, ph, x0, y0, txw, txh, ssx, ssy;
     int mode, angle_delta, p_angle, is_dr, is_cfl;
     int use_palette, pal_n, filt_mode;
     int r, c;
@@ -5483,14 +6767,10 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
     ph = av1_plane_h(d, plane);
     txw = av1tab_tx_size_wide[tx_size];
     txh = av1tab_tx_size_high[tx_size];
-    ss = plane ? 1 : 0;
-    if (plane == 0) {
-        x0 = mi_col * 4 + blk_col * 4;
-        y0 = mi_row * 4 + blk_row * 4;
-    } else {
-        x0 = (mi_col >> 1) * 4 + blk_col * 4;
-        y0 = (mi_row >> 1) * 4 + blk_row * 4;
-    }
+    ssx = av1_ssx(d, plane);
+    ssy = av1_ssy(d, plane);
+    x0 = (mi_col >> av1_ssx(d, plane)) * 4 + blk_col * 4;
+    y0 = (mi_row >> av1_ssy(d, plane)) * 4 + blk_row * 4;
 
     /* mode / angle (facade: chroma CFL predicts as DC,
      * then the CFL alpha is applied on top) */
@@ -5524,11 +6804,11 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
             map = d->pal_map_y;
             map_size = 64 * 64;
         } else {
-            int pbsize = av1_plane_bsize(bsize, 1);
+            int pbsize = av1_plane_bsize(d, bsize, 1);
             pw_map = av1tab_block_size_wide[pbsize];
             if (pw_map < 4) pw_map = 4;
             map = d->pal_map_uv;
-            map_size = 32 * 32;
+            map_size = 64 * 64;
         }
         if (pal_n > 8) pal_n = 8;
         for (r = 0; r < txh; r++) {
@@ -5541,11 +6821,11 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
                 int v;
                 if (idx >= pal_n) idx = pal_n - 1;
                 if (plane == 0)
-                    v = m->pal_colors[idx] & 255;
+                    v = m->pal_colors[idx];
                 else if (plane == 1)
-                    v = (m->pal_uv_colors[idx] >> 8) & 255;
+                    v = m->pal_colors[8 + idx];
                 else
-                    v = m->pal_uv_colors[idx] & 255;
+                    v = m->pal_uv_colors[idx];
                 av1_pr_put(base, stride, pw, ph, x0 + c,
                            y0 + r, v);
             }
@@ -5557,8 +6837,8 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
         /* reference availability */
         int bw_mi = av1_bw_mi(bsize);
         int bh_mi = av1_bh_mi(bsize);
-        int wpx = av1_max((bw_mi * 4) >> ss, 4);
-        int hpx = av1_max((bh_mi * 4) >> ss, 4);
+        int wpx = av1_max((bw_mi * 4) >> ssx, 4);
+        int hpx = av1_max((bh_mi * 4) >> ssy, 4);
         int have_top = blk_row ||
                        (plane ? av1_chroma_up_avail(
                                     d, mi_row, bsize)
@@ -5576,34 +6856,34 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
          *      (… * 4) term is a multiple of 4, so the
          *      subsampling shift is an exact division. */
         int xr = ((d->mi_cols - bw_mi - mi_col) * 4) /
-                     (ss ? 2 : 1) +
+                     (ssx ? 2 : 1) +
                  wpx - blk_col * 4 - txw;
         int yd = ((d->mi_rows - bh_mi - mi_row) * 4) /
-                     (ss ? 2 : 1) +
+                     (ssy ? 2 : 1) +
                  hpx - blk_row * 4 - txh;
         int right_avail =
             mi_col +
                 ((blk_col +
                   av1tab_tx_size_wide_unit[tx_size])
-                 << ss) <
+                 << ssx) <
             d->tile_mi_col1;
         int bottom_avail =
             yd > 0 &&
             mi_row +
                     ((blk_row +
                       av1tab_tx_size_high_unit[tx_size])
-                     << ss) <
+                     << ssy) <
                 d->tile_mi_row1;
         int sbsize = plane
-                         ? av1_pr_scale_chroma_bsize(bsize)
+                         ? av1_pr_scale_chroma_bsize(d, bsize)
                          : bsize;
         int sb_mi = d->sb128 ? 32 : 16;
         int need_tr, need_bl, have_tr, have_bl;
         int n_top, n_tr, n_left, n_bl;
         int need_left, need_above, need_above_left;
-        av1_u8 above_data[160], left_data[160];
-        av1_u8 *above = above_data + 16;
-        av1_u8 *left = left_data + 16;
+        av1_u16 above_data[160], left_data[160];
+        av1_u16 *above = above_data + 16;
+        av1_u16 *left = left_data + 16;
         int i;
 
         if (filt_mode >= 0) {
@@ -5621,14 +6901,14 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
                             sb_mi, sbsize, mi_row, mi_col,
                             have_top, right_avail,
                             m->partition, tx_size,
-                            blk_row, blk_col, ss)
+                            blk_row, blk_col, ssx)
                       : -1;
         have_bl = need_bl
                       ? av1_pr_has_bottom_left(
                             sb_mi, sbsize, mi_row, mi_col,
                             bottom_avail, have_left,
                             m->partition, tx_size,
-                            blk_row, blk_col, ss)
+                            blk_row, blk_col, ssy)
                       : -1;
         /* pixel counts, libaom build_intra_predictors
          * arguments; note the TR cap is txw and the BL
@@ -5668,9 +6948,15 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
         if (filt_mode >= 0)
             need_left = need_above = need_above_left = 1;
 
-        /* defaults: above 127, left 129, corner 128 */
-        av1_memset(above_data, 127, sizeof(above_data));
-        av1_memset(left_data, 129, sizeof(left_data));
+        /* defaults: above base-1, left base+1 */
+        {
+            int base_v = 128 << (d->bit_depth - 8);
+            int ii;
+            for (ii = 0; ii < 160; ii++) {
+                above_data[ii] = (av1_u16)(base_v - 1);
+                left_data[ii] = (av1_u16)(base_v + 1);
+            }
+        }
 
         /* no usable reference on the needed side:
          * constant fill (libaom early return) */
@@ -5681,12 +6967,12 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
                 val = n_top > 0
                           ? av1_pr_read(base, stride, pw,
                                         ph, x0, y0 - 1)
-                          : 129;
+                          : (129 << (d->bit_depth - 8));
             else
                 val = n_left > 0
                           ? av1_pr_read(base, stride, pw,
                                         ph, x0 - 1, y0)
-                          : 127;
+                          : (127 << (d->bit_depth - 8));
             for (r = 0; r < txh; r++)
                 for (c = 0; c < txw; c++)
                     av1_pr_put(base, stride, pw, ph,
@@ -5700,13 +6986,13 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
             i = 0;
             if (n_left > 0) {
                 for (; i < n_left; i++)
-                    left[i] = (av1_u8)av1_pr_read(
+                    left[i] = (av1_u16)av1_pr_read(
                         base, stride, pw, ph, x0 - 1,
                         y0 + i);
                 if (n_bl > 0) {
                     /* i == txh here in valid streams */
                     for (; i < txh + n_bl; i++)
-                        left[i] = (av1_u8)av1_pr_read(
+                        left[i] = (av1_u16)av1_pr_read(
                             base, stride, pw, ph, x0 - 1,
                             y0 + i);
                 }
@@ -5716,7 +7002,7 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
                 int v = av1_pr_read(base, stride, pw, ph,
                                     x0, y0 - 1);
                 for (i = 0; i < num_needed; i++)
-                    left[i] = (av1_u8)v;
+                    left[i] = (av1_u16)v;
             }
         }
         /* above reference + top-right extension */
@@ -5725,13 +7011,13 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
             i = 0;
             if (n_top > 0) {
                 for (; i < n_top; i++)
-                    above[i] = (av1_u8)av1_pr_read(
+                    above[i] = (av1_u16)av1_pr_read(
                         base, stride, pw, ph, x0 + i,
                         y0 - 1);
                 if (n_tr > 0) {
                     /* i == txw here in valid streams */
                     for (; i < txw + n_tr; i++)
-                        above[i] = (av1_u8)av1_pr_read(
+                        above[i] = (av1_u16)av1_pr_read(
                             base, stride, pw, ph, x0 + i,
                             y0 - 1);
                 }
@@ -5741,7 +7027,7 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
                 int v = av1_pr_read(base, stride, pw, ph,
                                     x0 - 1, y0);
                 for (i = 0; i < num_needed; i++)
-                    above[i] = (av1_u8)v;
+                    above[i] = (av1_u16)v;
             }
         }
         if (need_above_left) {
@@ -5756,14 +7042,14 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
                 v = av1_pr_read(base, stride, pw, ph,
                                 x0 - 1, y0);
             else
-                v = 128;
-            above[-1] = (av1_u8)v;
-            left[-1] = (av1_u8)v;
+                v = 128 << (d->bit_depth - 8);
+            above[-1] = (av1_u16)v;
+            left[-1] = (av1_u16)v;
         }
 
         /* filter-intra */
         if (filt_mode >= 0) {
-            av1_u8 buf[33][33];
+            av1_u16 buf[33][33];
             av1_memset(buf, 0, sizeof(buf));
             for (r = 0; r < txh; r++)
                 buf[r + 1][0] = left[r];
@@ -5788,7 +7074,7 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
                                  tap[4] * p4 + tap[5] * p5 +
                                  tap[6] * p6;
                         buf[r + (k >> 2)][c + (k & 3)] =
-                            (av1_u8)av1_clip8(
+                            (av1_u16)av1_clip_bd(d, 
                                 av1_rnd2(pr, 4));
                     }
                 }
@@ -5845,14 +7131,14 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
                 if (need_above && up_above) {
                     int n_px = txw +
                                (p_angle < 90 ? txh : 0);
-                    av1_pr_upsample_edge(above, n_px);
+                    av1_pr_upsample_edge(above, n_px, av1_bd_max(d));
                 }
                 up_left = av1_pr_use_upsample(
                     txh, txw, p_angle - 180, type);
                 if (need_left && up_left) {
                     int n_px = txh +
                                (p_angle > 180 ? txw : 0);
-                    av1_pr_upsample_edge(left, n_px);
+                    av1_pr_upsample_edge(left, n_px, av1_bd_max(d));
                 }
             }
             /* av1_get_dx / av1_get_dy */
@@ -6000,7 +7286,7 @@ static int av1_predict_tx(struct av1dec *d, int mi_row,
                 for (r = 0; r < txh; r++) sum += left[r];
                 dc = (sum + (txh >> 1)) / txh;
             } else {
-                dc = 128;
+                dc = 128 << (d->bit_depth - 8);
             }
             for (r = 0; r < txh; r++)
                 for (c = 0; c < txw; c++)
@@ -6089,7 +7375,7 @@ apply_cfl:
  *   int av1_plane_stride(int plane);
  *   int av1_plane_w(struct av1dec *d, int plane);
  *   int av1_plane_h(struct av1dec *d, int plane);
- *   static short av1_tcoeffs[1024];   (unused here)
+ *   static int av1_tcoeffs[1024];   (unused here)
  *   int av1_read_coeffs_tx(d, mi_row, mi_col, bsize,
  *       plane, blk_row, blk_col, tx_size, &eob, &tx_type);
  *   void av1_inv_txfm_add(d, plane, x, y, tx_size,
@@ -6127,9 +7413,9 @@ apply_cfl:
 
 /* av1_get_max_uv_txsize() for 4:2:0, incl. the
  * 64-family -> 32 adjustment (av1_get_adjusted_tx_size). */
-static int av1_bf_max_uv_txsize(int bsize)
+static int av1_bf_max_uv_txsize(struct av1dec *d, int bsize)
 {
-    int pb = av1_plane_bsize(bsize, 1);
+    int pb = av1_plane_bsize(d, bsize, 1);
     int tx;
     if (pb < 0 || pb > 21) return AV1_TX4X4;
     tx = av1tab_max_txsize_rect_lookup[pb];
@@ -6183,7 +7469,7 @@ static void av1_bf_read_wiener(struct av1dec *d, int plane)
     }
 }
 
-static void av1_bf_read_sgr(struct av1dec *d, int plane)
+static int av1_bf_read_sgr(struct av1dec *d, int plane)
 {
     /* av1_sgr_params r[2] by ep: 0-9 {2,1}, 10-13 {0,1},
      * 14-15 {2,0} */
@@ -6205,6 +7491,7 @@ static void av1_bf_read_sgr(struct av1dec *d, int plane)
         ref[1] = av1_ec_refsubexpfin(&d->ec, 128, 4,
                                      ref[1] - (-32)) - 32;
     }
+    return ep;
 }
 
 /* Read restoration coefficients for the units whose
@@ -6220,23 +7507,25 @@ static void av1_rst_read_sb(struct av1dec *d, int mi_row,
     if (bsize != sb_bsize) return;
     for (plane = 0; plane < 3; plane++) {
         int type = d->rst_type[plane];
-        int ss = plane ? 1 : 0;
-        int unit, mi_px, pw, ph, hunits, vunits;
+        int ssx = av1_ssx(d, plane);
+        int ssy = av1_ssy(d, plane);
+        int unit, pw, ph, hunits, vunits;
         int rcol0, rcol1, rrow0, rrow1, rr, rc;
         if (type == 0) continue;
         unit = d->rst_unit[plane];
         if (unit <= 0) { d->err = -1; return; }
-        mi_px = 4 >> ss;
-        pw = av1_rnd2(d->w, ss);
-        ph = av1_rnd2(d->h, ss);
+        pw = av1_rnd2(d->w, ssx);
+        ph = av1_rnd2(d->h, ssy);
         hunits = av1_max((pw + (unit >> 1)) / unit, 1);
         vunits = av1_max((ph + (unit >> 1)) / unit, 1);
-        rcol0 = (mi_col * mi_px + unit - 1) / unit;
-        rrow0 = (mi_row * mi_px + unit - 1) / unit;
-        rcol1 = av1_min(((mi_col + av1_bw_mi(bsize)) * mi_px
-                         + unit - 1) / unit, hunits);
-        rrow1 = av1_min(((mi_row + av1_bh_mi(bsize)) * mi_px
-                         + unit - 1) / unit, vunits);
+        rcol0 = (mi_col * (4 >> ssx) + unit - 1) / unit;
+        rrow0 = (mi_row * (4 >> ssy) + unit - 1) / unit;
+        rcol1 = av1_min(((mi_col + av1_bw_mi(bsize)) *
+                             (4 >> ssx) +
+                         unit - 1) / unit, hunits);
+        rrow1 = av1_min(((mi_row + av1_bh_mi(bsize)) *
+                             (4 >> ssy) +
+                         unit - 1) / unit, vunits);
         for (rr = rrow0; rr < rrow1; rr++) {
             for (rc = rcol0; rc < rcol1; rc++) {
                 int use; /* 0 none, 1 wiener, 3 sgr */
@@ -6253,10 +7542,32 @@ static void av1_rst_read_sb(struct av1dec *d, int mi_row,
                                      d->tile_cdf.rst_sgr,
                                      2) ? 3 : 0;
                 }
-                if (use == 1)
+                if (rr < 15 && rc < 20) {
+                    struct av1_lr_unit *un =
+                        &d->rst_units[plane][rr][rc];
+                    un->type = (use == 3) ? 2 : use;
+                    un->sgr_ep = -1;
+                    if (use == 1) {
+                        int dir, tap;
+                        av1_bf_read_wiener(d, plane);
+                        for (dir = 0; dir < 2; dir++)
+                            for (tap = 0; tap < 3; tap++)
+                                un->wiener[dir][tap] =
+                                    d->rst_wiener_ref[plane]
+                                                     [dir][tap];
+                    } else if (use == 3) {
+                        un->sgr_ep =
+                            av1_bf_read_sgr(d, plane);
+                        un->sgr_xqd[0] =
+                            d->rst_sgr_ref[plane][0];
+                        un->sgr_xqd[1] =
+                            d->rst_sgr_ref[plane][1];
+                    }
+                } else if (use == 1) {
                     av1_bf_read_wiener(d, plane);
-                else if (use == 3)
+                } else if (use == 3) {
                     av1_bf_read_sgr(d, plane);
+                }
             }
         }
     }
@@ -6435,7 +7746,7 @@ static int av1_decode_partition(struct av1dec *d, int mi_row,
     subsize = av1tab_subsize_lookup[partition]
                                    [av1_bf_sqr_idx(bsize)];
     if (subsize > 21) return -1;
-    if (av1_plane_bsize(subsize, 1) > 21) return -1;
+    if (av1_plane_bsize(d, subsize, 1) > 21) return -1;
 
 #define AV1_BF_BLOCK(r, c, bs)                                     \
     do {                                                           \
@@ -6522,19 +7833,20 @@ static void av1_bf_reset_entropy(struct av1dec *d, int mi_row,
     int plane, i;
     int nplanes = chroma_ref ? 3 : 1;
     for (plane = 0; plane < nplanes; plane++) {
-        int ss = plane ? 1 : 0;
-        int pb = av1_plane_bsize(bsize, plane);
+        int ssx = av1_ssx(d, plane);
+        int ssy = av1_ssy(d, plane);
+        int pb = av1_plane_bsize(d, bsize, plane);
         int tw, th;
         if (pb > 21) continue;
         tw = av1_bw_mi(pb);
         th = av1_bh_mi(pb);
         for (i = 0; i < tw; i++) {
-            int c = (mi_col >> ss) + i;
+            int c = (mi_col >> ssx) + i;
             if (c < AV1_MI_COLS)
                 d->above_ctx[plane][0][c] = 0;
         }
         for (i = 0; i < th; i++)
-            d->left_ctx[plane][((mi_row & 31) >> ss) + i] = 0;
+            d->left_ctx[plane][((mi_row & 31) >> ssy) + i] = 0;
     }
 }
 
@@ -6543,7 +7855,7 @@ static int av1_decode_block(struct av1dec *d, int mi_row,
                             int bsize)
 {
     struct av1_mi *m = &d->mi[mi_row][mi_col];
-    int chroma_ref = av1_is_chroma_ref(mi_row, mi_col, bsize);
+    int chroma_ref = av1_is_chroma_ref(d, mi_row, mi_col, bsize);
     int bw = av1_bw_mi(bsize), bh = av1_bh_mi(bsize);
     int tx, i, j, rc;
     rc = av1_read_mode_info(d, mi_row, mi_col, partition,
@@ -6644,7 +7956,7 @@ static int av1_read_coeffs_recon(struct av1dec *d,
                                  int bsize)
 {
     struct av1_mi *m = &d->mi[mi_row][mi_col];
-    int chroma_ref = av1_is_chroma_ref(mi_row, mi_col, bsize);
+    int chroma_ref = av1_is_chroma_ref(d, mi_row, mi_col, bsize);
     int lossless = d->lossless_seg[m->seg];
     int max_bw = av1_min(av1_bw_mi(bsize),
                          d->mi_cols - mi_col);
@@ -6657,25 +7969,26 @@ static int av1_read_coeffs_recon(struct av1dec *d,
     for (row = 0; row < max_bh; row += mu_h) {
         for (col = 0; col < max_bw; col += mu_w) {
             for (plane = 0; plane < 3; plane++) {
-                int ss, tx, stepr, stepc, unit_w, unit_h;
+                int ssx, ssy, tx, stepr, stepc, unit_w, unit_h;
                 int blk_row, blk_col;
                 if (plane && !chroma_ref) break;
-                ss = plane ? 1 : 0;
+                ssx = av1_ssx(d, plane);
+                ssy = av1_ssy(d, plane);
                 if (lossless)
                     tx = AV1_TX4X4;
                 else if (plane == 0)
                     tx = m->tx_size;
                 else
-                    tx = av1_bf_max_uv_txsize(bsize);
+                    tx = av1_bf_max_uv_txsize(d, bsize);
                 stepr = av1tab_tx_size_high_unit[tx];
                 stepc = av1tab_tx_size_wide_unit[tx];
                 unit_h = av1_rnd2(av1_min(mu_h + row, max_bh),
-                                  ss);
+                                  ssy);
                 unit_w = av1_rnd2(av1_min(mu_w + col, max_bw),
-                                  ss);
-                for (blk_row = row >> ss; blk_row < unit_h;
+                                  ssx);
+                for (blk_row = row >> ssy; blk_row < unit_h;
                      blk_row += stepr) {
-                    for (blk_col = col >> ss;
+                    for (blk_col = col >> ssx;
                          blk_col < unit_w;
                          blk_col += stepc) {
                         int eob = 0, tx_type = 0, rc;
@@ -6694,8 +8007,8 @@ static int av1_read_coeffs_recon(struct av1dec *d,
                         if (eob > 0)
                             av1_inv_txfm_add(
                                 d, plane,
-                                ((mi_col >> ss) + blk_col) * 4,
-                                ((mi_row >> ss) + blk_row) * 4,
+                                ((mi_col >> ssx) + blk_col) * 4,
+                                ((mi_row >> ssy) + blk_row) * 4,
                                 tx, tx_type, eob, lossless);
                         if (plane == 0 &&
                             (!chroma_ref ||
@@ -6755,12 +8068,13 @@ static int av1_bf_lf_tx_size(struct av1dec *d, int plane,
 {
     if (d->lossless_seg[m->seg]) return AV1_TX4X4;
     if (plane == 0) return m->tx_size;
-    return av1_bf_max_uv_txsize(m->bsize);
+    return av1_bf_max_uv_txsize(d, m->bsize);
 }
 
-static int av1_bf_sclamp(int v)
+static int av1_bf_sclamp(int v, int bd)
 {
-    return av1_clamp(v, -128, 127);
+    int c = 128 << (bd - 8);
+    return av1_clamp(v, -c, c - 1);
 }
 
 /* One filter line across an edge.  v[7] is q0, v[6] p0;
@@ -6770,7 +8084,7 @@ static int av1_bf_sclamp(int v)
  * len 4/6 -> offsets -2..1, len 8 -> -3..2,
  * len 14 -> -6..5. */
 static void av1_bf_lf_kernel(int *v, int len, int lim,
-                             int mblim, int hev_thr)
+                             int mblim, int hev_thr, int bd)
 {
     int p6 = v[0], p5 = v[1], p4 = v[2], p3 = v[3];
     int p2 = v[4], p1 = v[5], p0 = v[6];
@@ -6800,18 +8114,18 @@ static void av1_bf_lf_kernel(int *v, int len, int lim,
                      av1_abs(p1 - q1) / 2 > mblim);
     }
     if (len == 14) {
-        flat = !(av1_abs(p1 - p0) > 1 ||
-                 av1_abs(q1 - q0) > 1 ||
-                 av1_abs(p2 - p0) > 1 ||
-                 av1_abs(q2 - q0) > 1 ||
-                 av1_abs(p3 - p0) > 1 ||
-                 av1_abs(q3 - q0) > 1);
-        flat2 = !(av1_abs(p4 - p0) > 1 ||
-                  av1_abs(q4 - q0) > 1 ||
-                  av1_abs(p5 - p0) > 1 ||
-                  av1_abs(q5 - q0) > 1 ||
-                  av1_abs(p6 - p0) > 1 ||
-                  av1_abs(q6 - q0) > 1);
+        flat = !(av1_abs(p1 - p0) > (1 << (bd - 8)) ||
+                 av1_abs(q1 - q0) > (1 << (bd - 8)) ||
+                 av1_abs(p2 - p0) > (1 << (bd - 8)) ||
+                 av1_abs(q2 - q0) > (1 << (bd - 8)) ||
+                 av1_abs(p3 - p0) > (1 << (bd - 8)) ||
+                 av1_abs(q3 - q0) > (1 << (bd - 8)));
+        flat2 = !(av1_abs(p4 - p0) > (1 << (bd - 8)) ||
+                  av1_abs(q4 - q0) > (1 << (bd - 8)) ||
+                  av1_abs(p5 - p0) > (1 << (bd - 8)) ||
+                  av1_abs(q5 - q0) > (1 << (bd - 8)) ||
+                  av1_abs(p6 - p0) > (1 << (bd - 8)) ||
+                  av1_abs(q6 - q0) > (1 << (bd - 8)));
         if (flat && flat2 && mask) {
             v[1] = av1_rnd2(p6 * 7 + p5 * 2 + p4 * 2 + p3 +
                             p2 + p1 + p0 + q0, 4);
@@ -6850,12 +8164,12 @@ static void av1_bf_lf_kernel(int *v, int len, int lim,
         len = 8;                /* fall back to filter8 */
     }
     if (len == 8) {
-        flat = !(av1_abs(p1 - p0) > 1 ||
-                 av1_abs(q1 - q0) > 1 ||
-                 av1_abs(p2 - p0) > 1 ||
-                 av1_abs(q2 - q0) > 1 ||
-                 av1_abs(p3 - p0) > 1 ||
-                 av1_abs(q3 - q0) > 1);
+        flat = !(av1_abs(p1 - p0) > (1 << (bd - 8)) ||
+                 av1_abs(q1 - q0) > (1 << (bd - 8)) ||
+                 av1_abs(p2 - p0) > (1 << (bd - 8)) ||
+                 av1_abs(q2 - q0) > (1 << (bd - 8)) ||
+                 av1_abs(p3 - p0) > (1 << (bd - 8)) ||
+                 av1_abs(q3 - q0) > (1 << (bd - 8)));
         if (flat && mask) {
             v[4] = av1_rnd2(p3 * 3 + p2 * 2 + p1 + p0 + q0,
                             3);
@@ -6874,10 +8188,10 @@ static void av1_bf_lf_kernel(int *v, int len, int lim,
         len = 4;                /* fall back to filter4 */
     }
     if (len == 6) {
-        flat = !(av1_abs(p1 - p0) > 1 ||
-                 av1_abs(q1 - q0) > 1 ||
-                 av1_abs(p2 - p0) > 1 ||
-                 av1_abs(q2 - q0) > 1);
+        flat = !(av1_abs(p1 - p0) > (1 << (bd - 8)) ||
+                 av1_abs(q1 - q0) > (1 << (bd - 8)) ||
+                 av1_abs(p2 - p0) > (1 << (bd - 8)) ||
+                 av1_abs(q2 - q0) > (1 << (bd - 8)));
         if (flat && mask) {
             v[5] = av1_rnd2(p2 * 3 + p1 * 2 + p0 * 2 + q0,
                             3);
@@ -6893,22 +8207,23 @@ static void av1_bf_lf_kernel(int *v, int len, int lim,
     }
     /* filter4 */
     {
-        int ps1 = p1 - 128, ps0 = p0 - 128;
-        int qs0 = q0 - 128, qs1 = q1 - 128;
+        int ctr = 128 << (bd - 8);
+        int ps1 = p1 - ctr, ps0 = p0 - ctr;
+        int qs0 = q0 - ctr, qs1 = q1 - ctr;
         int hev = (av1_abs(p1 - p0) > hev_thr ||
                    av1_abs(q1 - q0) > hev_thr);
-        int filter = hev ? av1_bf_sclamp(ps1 - qs1) : 0;
+        int filter = hev ? av1_bf_sclamp(ps1 - qs1, bd) : 0;
         int filter1, filter2, outer;
         filter = mask ? av1_bf_sclamp(filter +
-                                      3 * (qs0 - ps0))
+                                      3 * (qs0 - ps0), bd)
                       : 0;
-        filter1 = av1_bf_sclamp(filter + 4) >> 3;
-        filter2 = av1_bf_sclamp(filter + 3) >> 3;
-        v[7] = av1_bf_sclamp(qs0 - filter1) + 128;
-        v[6] = av1_bf_sclamp(ps0 + filter2) + 128;
+        filter1 = av1_bf_sclamp(filter + 4, bd) >> 3;
+        filter2 = av1_bf_sclamp(filter + 3, bd) >> 3;
+        v[7] = av1_bf_sclamp(qs0 - filter1, bd) + ctr;
+        v[6] = av1_bf_sclamp(ps0 + filter2, bd) + ctr;
         outer = hev ? 0 : av1_rnd2(filter1, 1);
-        v[8] = av1_bf_sclamp(qs1 - outer) + 128;
-        v[5] = av1_bf_sclamp(ps1 + outer) + 128;
+        v[8] = av1_bf_sclamp(qs1 - outer, bd) + ctr;
+        v[5] = av1_bf_sclamp(ps1 + outer, bd) + ctr;
     }
 }
 
@@ -6920,7 +8235,7 @@ static void av1_bf_lf_segment(struct av1dec *d, int plane,
                               int dir, int coord, int seg0,
                               int len, int lvl)
 {
-    av1_u8 *base = av1_plane_ptr(d, plane);
+    av1_u16 *base = av1_plane_ptr(d, plane);
     int stride = av1_plane_stride(plane);
     int pw = av1_plane_w(d, plane);
     int ph = av1_plane_h(d, plane);
@@ -6932,6 +8247,9 @@ static void av1_bf_lf_segment(struct av1dec *d, int plane,
     if (lim < 1) lim = 1;
     mblim = 2 * (lvl + 2) + lim;
     hev_thr = lvl >> 4;
+    lim <<= d->bit_depth - 8;
+    mblim <<= d->bit_depth - 8;
+    hev_thr <<= d->bit_depth - 8;
     lo = (len == 14) ? -6 : (len == 8) ? -3 : -2;
     hi = (len == 14) ? 5 : (len == 8) ? 2 : 1;
     for (line = 0; line < 4; line++) {
@@ -6944,14 +8262,15 @@ static void av1_bf_lf_segment(struct av1dec *d, int plane,
                 ? base[along * stride + c]
                 : base[c * stride + along];
         }
-        av1_bf_lf_kernel(v, len, lim, mblim, hev_thr);
+        av1_bf_lf_kernel(v, len, lim, mblim, hev_thr,
+                         d->bit_depth);
         for (off = lo; off <= hi; off++) {
             int c = coord + off;
             if (c < 0 || c >= dim) continue;
             if (dir == 0)
-                base[along * stride + c] = (av1_u8)v[off + 7];
+                base[along * stride + c] = (av1_u16)v[off + 7];
             else
-                base[c * stride + along] = (av1_u8)v[off + 7];
+                base[c * stride + along] = (av1_u16)v[off + 7];
         }
     }
 }
@@ -6964,28 +8283,24 @@ static void av1_bf_lf_segment(struct av1dec *d, int plane,
 static int av1_bf_lf_params(struct av1dec *d, int plane,
                             int dir, int x, int y, int *lvl)
 {
-    int ss = plane ? 1 : 0;
+    int ssx = av1_ssx(d, plane);
+    int ssy = av1_ssy(d, plane);
     int mi_row, mi_col, ts, pv_ts, dim, level;
     const struct av1_mi *m, *mp;
-    if (ss) {
-        mi_row = 1 | (y >> 1);
-        mi_col = 1 | (x >> 1);
-    } else {
-        mi_row = y >> 2;
-        mi_col = x >> 2;
-    }
+    mi_row = ssy ? (1 | (y >> 1)) : (y >> 2);
+    mi_col = ssx ? (1 | (x >> 1)) : (x >> 2);
     mi_row = av1_min(mi_row, d->mi_rows - 1);
     mi_col = av1_min(mi_col, d->mi_cols - 1);
     m = &d->mi[mi_row][mi_col];
     ts = av1_bf_lf_tx_size(d, plane, m);
     if (dir == 0) {
         if (x & (av1tab_tx_size_wide[ts] - 1)) return 0;
-        if (mi_col - (1 << ss) < 0) return 0;
-        mp = &d->mi[mi_row][mi_col - (1 << ss)];
+        if (mi_col - (1 << ssx) < 0) return 0;
+        mp = &d->mi[mi_row][mi_col - (1 << ssx)];
     } else {
         if (y & (av1tab_tx_size_high[ts] - 1)) return 0;
-        if (mi_row - (1 << ss) < 0) return 0;
-        mp = &d->mi[mi_row - (1 << ss)][mi_col];
+        if (mi_row - (1 << ssy) < 0) return 0;
+        mp = &d->mi[mi_row - (1 << ssy)][mi_col];
     }
     pv_ts = av1_bf_lf_tx_size(d, plane, mp);
     level = av1_bf_lf_level(d, plane, dir, m);
@@ -7016,11 +8331,11 @@ static void av1_loop_filter_frame(struct av1dec *d)
     if (!d->lf_level[0] && !d->lf_level[1]) return;
     for (band = 0; band < d->mi_rows; band += 32) {
         for (plane = 0; plane < 3; plane++) {
-            int ss = plane ? 1 : 0;
+            int ssy = av1_ssy(d, plane);
             int pw = av1_plane_w(d, plane);
             int ph = av1_plane_h(d, plane);
-            int y0 = (band << 2) >> ss;
-            int y1 = av1_min(ph, ((band + 32) << 2) >> ss);
+            int y0 = (band << 2) >> ssy;
+            int y1 = av1_min(ph, ((band + 32) << 2) >> ssy);
             if (plane == 1 && !d->lf_level[2]) continue;
             if (plane == 2 && !d->lf_level[3]) continue;
             for (dir = 0; dir < 2; dir++) {
@@ -7059,24 +8374,23 @@ static void av1_loop_filter_frame(struct av1dec *d)
  * matches libaom's line/column buffers: neighbours are
  * always the unfiltered pixels, and pixels outside the
  * mi-aligned frame read as CDEF_VERY_LARGE. */
-static av1_u8 av1_bf_cdef_snap_y[AV1DEC_MAXW * AV1DEC_MAXH];
-static av1_u8 av1_bf_cdef_snap_uv[2][(AV1DEC_MAXW / 2) *
-                                     (AV1DEC_MAXH / 2)];
+static av1_u16 av1_bf_cdef_snap_y[AV1DEC_MAXW * AV1DEC_MAXH];
+static av1_u16 av1_bf_cdef_snap_uv[2][AV1DEC_MAXW *
+                                      AV1DEC_MAXH];
 
 #define AV1_BF_CDEF_VERY_LARGE 0x4000
 
 static int av1_bf_cdef_fetch(struct av1dec *d, int plane,
                              int x, int y)
 {
-    int ss = plane ? 1 : 0;
-    int pw = (d->mi_cols << 2) >> ss;
-    int ph = (d->mi_rows << 2) >> ss;
+    int pw = (d->mi_cols << 2) >> av1_ssx(d, plane);
+    int ph = (d->mi_rows << 2) >> av1_ssy(d, plane);
     if (x < 0 || y < 0 || x >= pw || y >= ph)
         return AV1_BF_CDEF_VERY_LARGE;
     if (plane == 0)
         return av1_bf_cdef_snap_y[y * AV1DEC_MAXW + x];
     return av1_bf_cdef_snap_uv[plane - 1]
-                              [y * (AV1DEC_MAXW / 2) + x];
+                              [y * AV1DEC_MAXW + x];
 }
 
 /* cdef_find_dir_c() on the 8x8 luma block at (x0, y0).
@@ -7093,8 +8407,10 @@ static int av1_bf_cdef_find_dir(struct av1dec *d, int x0,
     for (i = 0; i < 8; i++) {
         for (j = 0; j < 8; j++) {
             int p = av1_bf_cdef_fetch(d, 0, x0 + j, y0 + i);
-            int x = (p == AV1_BF_CDEF_VERY_LARGE ? 128 : p)
-                    - 128;
+            int x = (p == AV1_BF_CDEF_VERY_LARGE
+                         ? 128
+                         : (p >> (d->bit_depth - 8))) -
+                    128;
             partial[0][i + j] += x;
             partial[1][i + j / 2] += x;
             partial[2][i] += x;
@@ -7181,14 +8497,14 @@ static void av1_bf_cdef_block(struct av1dec *d, int plane,
         { { 1, 1 }, { 2, 2 } },   { { 1, 0 }, { 2, 1 } },
         { { 1, 0 }, { 2, 0 } },   { { 1, 0 }, { 2, -1 } }
     };
-    int ss = plane ? 1 : 0;
-    int bw = 8 >> ss, bh = 8 >> ss;
-    int pw = (d->mi_cols << 2) >> ss;
-    int ph = (d->mi_rows << 2) >> ss;
+    int bw = 8 >> av1_ssx(d, plane);
+    int bh = 8 >> av1_ssy(d, plane);
+    int pw = (d->mi_cols << 2) >> av1_ssx(d, plane);
+    int ph = (d->mi_rows << 2) >> av1_ssy(d, plane);
     int use_dir = pri_level ? dir : 0;
     int en_pri = t != 0, en_sec = sec != 0;
     int clip = en_pri && en_sec;
-    av1_u8 *base = av1_plane_ptr(d, plane);
+    av1_u16 *base = av1_plane_ptr(d, plane);
     int stride = av1_plane_stride(plane);
     int i, j, k, s;
     if (!en_pri && !en_sec) return;
@@ -7209,10 +8525,10 @@ static void av1_bf_cdef_block(struct av1dec *d, int plane,
                     int p1 = av1_bf_cdef_fetch(d, plane,
                                                x - dx,
                                                y - dy);
-                    sum += av1tab_cdef_pri_taps[t & 1][k] *
+                    sum += av1tab_cdef_pri_taps[(t >> (d->bit_depth - 8)) & 1][k] *
                            av1_bf_cdef_constrain(p0 - px, t,
                                                  damping);
-                    sum += av1tab_cdef_pri_taps[t & 1][k] *
+                    sum += av1tab_cdef_pri_taps[(t >> (d->bit_depth - 8)) & 1][k] *
                            av1_bf_cdef_constrain(p1 - px, t,
                                                  damping);
                     if (clip) {
@@ -7252,7 +8568,7 @@ static void av1_bf_cdef_block(struct av1dec *d, int plane,
             }
             out = px + ((8 + sum - (sum < 0)) >> 4);
             if (clip) out = av1_clamp(out, mn, mx);
-            base[y * stride + x] = (av1_u8)out;
+            base[y * stride + x] = (av1_u16)out;
         }
     }
 }
@@ -7266,18 +8582,17 @@ static void av1_cdef_frame(struct av1dec *d)
         return;
     /* snapshot mi-aligned extent of every plane */
     for (plane = 0; plane < 3; plane++) {
-        int ss = plane ? 1 : 0;
-        int pw = (d->mi_cols << 2) >> ss;
-        int ph = (d->mi_rows << 2) >> ss;
-        av1_u8 *src = av1_plane_ptr(d, plane);
+        int pw = (d->mi_cols << 2) >> av1_ssx(d, plane);
+        int ph = (d->mi_rows << 2) >> av1_ssy(d, plane);
+        av1_u16 *src = av1_plane_ptr(d, plane);
         int sstride = av1_plane_stride(plane);
-        av1_u8 *dst = plane ? av1_bf_cdef_snap_uv[plane - 1]
-                            : av1_bf_cdef_snap_y;
-        int dstride = plane ? AV1DEC_MAXW / 2 : AV1DEC_MAXW;
+        av1_u16 *dst = plane ? av1_bf_cdef_snap_uv[plane - 1]
+                             : av1_bf_cdef_snap_y;
+        int dstride = AV1DEC_MAXW;
         int y;
         for (y = 0; y < ph; y++)
             av1_memcpy(dst + y * dstride, src + y * sstride,
-                       (unsigned)pw);
+                       (unsigned)pw * 2);
     }
     units_x = (d->mi_cols + 15) >> 4;
     units_y = (d->mi_rows + 15) >> 4;
@@ -7328,10 +8643,15 @@ static void av1_cdef_frame(struct av1dec *d)
             }
             if (!count) continue;
             for (plane = 0; plane < 3; plane++) {
-                int pri = plane ? uv_pri : y_pri;
-                int sec = plane ? uv_sec : y_sec;
-                int damping = d->cdef_damping - (plane != 0);
-                int ss = plane ? 1 : 0;
+                int coeff_shift = d->bit_depth - 8;
+                int pri = (plane ? uv_pri : y_pri)
+                          << coeff_shift;
+                int sec = (plane ? uv_sec : y_sec)
+                          << coeff_shift;
+                int damping = d->cdef_damping - (plane != 0) +
+                              coeff_shift;
+                int ssx = av1_ssx(d, plane);
+                int ssy = av1_ssy(d, plane);
                 if (plane && !pri && !sec) continue;
                 for (by = 0; by < 8; by++)
                     for (bx = 0; bx < 8; bx++) {
@@ -7342,8 +8662,8 @@ static void av1_cdef_frame(struct av1dec *d)
                                         pri, var[by][bx]);
                         av1_bf_cdef_block(
                             d, plane,
-                            (ux * 64 + bx * 8) >> ss,
-                            (uy * 64 + by * 8) >> ss,
+                            (ux * 64 + bx * 8) >> ssx,
+                            (uy * 64 + by * 8) >> ssy,
                             dir[by][bx], pri, t, sec,
                             damping);
                     }
@@ -7381,9 +8701,9 @@ static int av1_decode_tile(struct av1dec *d, int tile_idx,
     d->tile_cdf = d->frame_cdf;
     /* clear above contexts over the tile column range */
     for (plane = 0; plane < 3; plane++) {
-        int ss = plane ? 1 : 0;
-        int c0 = d->tile_mi_col0 >> ss;
-        int c1 = (d->tile_mi_col1 + ss) >> ss;
+        int ssx = av1_ssx(d, plane);
+        int c0 = d->tile_mi_col0 >> ssx;
+        int c1 = (d->tile_mi_col1 + ssx) >> ssx;
         for (i = c0; i < c1 && i < AV1_MI_COLS; i++)
             d->above_ctx[plane][0][i] = 0;
     }
@@ -7447,8 +8767,53 @@ static void av1_bf_save_prev_lf(struct av1dec *d)
     d->prev_lf_valid = 1;
 }
 
+/* Loop restoration (VIDEO-S8): after CDEF, on cur
+ * (reference frames store the restored picture, as in
+ * the spec process).  src_copy is a full-plane scratch. */
+static void av1_bf_apply_restoration(struct av1dec *d)
+{
+    static av1_u16 src[AV1DEC_MAXW * AV1DEC_MAXH];
+    int plane;
+    for (plane = 0; plane < 3; plane++) {
+        int ssx = av1_ssx(d, plane);
+        int ssy = av1_ssy(d, plane);
+        int pw, ph, unit, hunits;
+        av1_u16 *pl;
+        if (d->rst_type[plane] == 0) continue;
+        unit = d->rst_unit[plane];
+        if (unit <= 0) continue;
+        pw = av1_rnd2(d->w, ssx);
+        ph = av1_rnd2(d->h, ssy);
+        hunits = av1_max((pw + (unit >> 1)) / unit, 1);
+        if (hunits > 20) hunits = 20;
+        pl = plane == 0 ? d->cur.y
+             : plane == 1 ? d->cur.u : d->cur.v;
+        av1_memcpy(src, pl,
+                   AV1DEC_MAXW * AV1DEC_MAXH *
+                   (int)sizeof(av1_u16));
+        av1_lr_apply_plane_ss(pl, pw, ph, AV1DEC_MAXW,
+                              unit,
+                              &d->rst_units[plane][0][0],
+                              hunits, d->bit_depth, src,
+                              ssy);
+    }
+}
+
+/* Film grain (VIDEO-S8): shown output only; reference
+ * frames keep the clean picture. */
+static void av1_bf_apply_grain(struct av1dec *d)
+{
+    if (!d->shown.fg.apply) return;
+    av1_fg_apply(&d->shown.fg, d->shown.y, d->shown.u,
+                 d->shown.v, d->shown.w, d->shown.h,
+                 AV1DEC_MAXW, d->shown.ss_x,
+                 d->shown.ss_y, d->shown.bd,
+                 d->shown.color_range);
+}
+
 /* All tiles of the current frame are decoded: loop
- * filter, CDEF, show, refresh.  Returns 1 if visible. */
+ * filter, CDEF, restoration, show (+ film grain),
+ * refresh.  Returns 1 if visible. */
 static int av1_bf_finish_frame(struct av1dec *d)
 {
     int i, j, visible = 0;
@@ -7461,6 +8826,11 @@ static int av1_bf_finish_frame(struct av1dec *d)
     d->cur.order_hint = d->order_hint;
     d->cur.frame_id = d->current_frame_id;
     d->cur.valid_ref = 1;
+    d->cur.ss_x = d->ss_x;
+    d->cur.ss_y = d->ss_y;
+    d->cur.bd = d->bit_depth;
+    d->cur.identity = (d->matrix == 0);
+    d->cur.color_range = d->color_range;
     d->cur.render_w = d->render_w;
     d->cur.render_h = d->render_h;
     d->cur.up_w = d->up_w;
@@ -7501,8 +8871,10 @@ static int av1_bf_finish_frame(struct av1dec *d)
     d->cur.cdf_valid = 1;
     av1_loop_filter_frame(d);
     av1_cdef_frame(d);
+    av1_bf_apply_restoration(d);
     if (d->show_frame) {
         av1_bf_copy_frame(&d->shown, &d->cur);
+        av1_bf_apply_grain(d);
         d->shown_w = d->w;
         d->shown_h = d->h;
         d->shown_valid = 1;
@@ -7540,6 +8912,7 @@ static int av1_bf_finish_show_existing(struct av1dec *d,
             av1_bf_copy_frame(&d->refs[i], &d->shown);
             d->refs[i].valid_ref = 1;
         }
+    av1_bf_apply_grain(d);
     d->have_frame = 1;
     return 1;
 }
@@ -7561,6 +8934,7 @@ static void av1_bf_frame_state_init(struct av1dec *d)
         d->default_cdf = d->frame_cdf;
     }
     d->cdf_snapshot_valid = 0;
+    av1_memset(d->rst_units, 0, sizeof(d->rst_units));
     for (i = 0; i < 8; i++)
         for (j = 0; j < 10; j++)
             d->cdef_unit[i][j] = -1;
@@ -7651,18 +9025,35 @@ static void av1_bf_write_rgb565(struct av1dec *d,
                                av1_u16 *rgb, int stride)
 {
     int x, y;
+    int shift = d->shown.bd > 8 ? d->shown.bd - 8 : 0;
+    int ssx = d->shown.ss_x, ssy = d->shown.ss_y;
     for (y = 0; y < d->shown.h; y++) {
         for (x = 0; x < d->shown.w; x++) {
-            int yy = d->shown.y[y * AV1_YSTRIDE + x];
-            int uu = d->shown.u[(y >> 1) * AV1_UVSTRIDE +
-                                (x >> 1)] - 128;
-            int vv = d->shown.v[(y >> 1) * AV1_UVSTRIDE +
-                                (x >> 1)] - 128;
-            int c = yy - 16;
-            int r = (298 * c + 409 * vv + 128) >> 8;
-            int g = (298 * c - 100 * uu - 208 * vv + 128)
+            int yy = d->shown.y[y * AV1_YSTRIDE + x] >>
+                     shift;
+            int uu = (d->shown.u[(y >> ssy) * AV1_UVSTRIDE +
+                                 (x >> ssx)] >> shift) -
+                     128;
+            int vv = (d->shown.v[(y >> ssy) * AV1_UVSTRIDE +
+                                 (x >> ssx)] >> shift) -
+                     128;
+            int r, g, bb;
+            if (d->shown.identity) {
+                /* GBR plane order */
+                g = yy;
+                bb = uu + 128;
+                r = vv + 128;
+            } else if (d->shown.color_range) {
+                r = yy + ((359 * vv + 128) >> 8);
+                g = yy + ((-88 * uu - 183 * vv + 128) >> 8);
+                bb = yy + ((454 * uu + 128) >> 8);
+            } else {
+                int c = yy - 16;
+                r = (298 * c + 409 * vv + 128) >> 8;
+                g = (298 * c - 100 * uu - 208 * vv + 128)
                     >> 8;
-            int bb = (298 * c + 516 * uu + 128) >> 8;
+                bb = (298 * c + 516 * uu + 128) >> 8;
+            }
             r = av1_clamp(r, 0, 255);
             g = av1_clamp(g, 0, 255);
             bb = av1_clamp(bb, 0, 255);
@@ -8380,7 +9771,7 @@ static int av1_ibc_dv_valid(struct av1dec *d, int mi_row,
     src_right = (mi_col * 4 + bw) * 8 + dv_col;
     if (src_bottom > d->tile_mi_row1 * 32) return 0;
     if (src_right > d->tile_mi_col1 * 32) return 0;
-    if (av1_is_chroma_ref(mi_row, mi_col, bsize)) {
+    if (av1_is_chroma_ref(d, mi_row, mi_col, bsize)) {
         if (bw < 8 && src_left < d->tile_mi_col0 * 32 + 32)
             return 0;
         if (bh < 8 && src_top < d->tile_mi_row0 * 32 + 32)
@@ -8442,9 +9833,9 @@ static int av1_ibc_read_info(struct av1dec *d, int mi_row,
 
 /* ---------- prediction (copy) ---------- */
 
-static av1_u8 av1_ibc_tmp[128 * 128];
+static av1_u16 av1_ibc_tmp[128 * 128];
 
-static int av1_ibc_sample(const av1_u8 *base, int stride,
+static int av1_ibc_sample(const av1_u16 *base, int stride,
                           int pw, int ph, int x, int y)
 {
     x = av1_clamp(x, 0, pw - 1);
@@ -8463,21 +9854,24 @@ static void av1_ibc_predict_block(struct av1dec *d, int mi_row,
     const struct av1_mi *m = &d->mi[mi_row][mi_col];
     int plane;
     for (plane = 0; plane < 3; plane++) {
-        int ss = plane ? 1 : 0;
+        int ssx = av1_ssx(d, plane);
+        int ssy = av1_ssy(d, plane);
         int bw_px, bh_px, dst_x, dst_y, pos_x, pos_y;
         int src_x, src_y, frac_x, frac_y, r, c;
-        av1_u8 *base;
+        av1_u16 *base;
         int stride, pw, ph;
         if (plane && !chroma_ref) break;
-        bw_px = av1_max(av1tab_block_size_wide[bsize] >> ss, 4);
-        bh_px = av1_max(av1tab_block_size_high[bsize] >> ss, 4);
-        dst_x = ss ? (mi_col >> 1) * 4 : mi_col * 4;
-        dst_y = ss ? (mi_row >> 1) * 4 : mi_row * 4;
+        bw_px = av1_max(av1tab_block_size_wide[bsize] >> ssx, 4);
+        bh_px = av1_max(av1tab_block_size_high[bsize] >> ssy, 4);
+        dst_x = (mi_col >> ssx) * 4;
+        dst_y = (mi_row >> ssy) * 4;
         /* position in 1/16 plane pel: luma dv is 1/8 pel
          * (x2), chroma dv in 1/8 luma pel is 1/16 chroma
          * pel (x1); frac is 0 or 8 (half pel) */
-        pos_x = dst_x * 16 + (ss ? m->dv_col : m->dv_col * 2);
-        pos_y = dst_y * 16 + (ss ? m->dv_row : m->dv_row * 2);
+        pos_x = dst_x * 16 +
+                (ssx ? m->dv_col : m->dv_col * 2);
+        pos_y = dst_y * 16 +
+                (ssy ? m->dv_row : m->dv_row * 2);
         src_x = pos_x >= 0 ? pos_x >> 4
                            : -(((-pos_x) + 15) >> 4);
         src_y = pos_y >= 0 ? pos_y >> 4
@@ -8514,7 +9908,7 @@ static void av1_ibc_predict_block(struct av1dec *d, int mi_row,
                     v = av1_ibc_sample(base, stride, pw, ph,
                                        x, y);
                 }
-                av1_ibc_tmp[r * bw_px + c] = (av1_u8)v;
+                av1_ibc_tmp[r * bw_px + c] = (av1_u16)v;
             }
         }
         for (r = 0; r < bh_px; r++) {
@@ -8761,25 +10155,26 @@ static int av1_ibc_recon_tx(struct av1dec *d, int mi_row,
                             int blk_row, int blk_col,
                             int tx_size, int max_bw, int max_bh)
 {
-    int plane_tx, eob = 0, tx_type = 0, rc, ss;
+    int plane_tx, eob = 0, tx_type = 0, rc;
     if (blk_row >= max_bh || blk_col >= max_bw) return 0;
     if (plane) {
-        plane_tx = av1_bf_max_uv_txsize(bsize);
+        plane_tx = av1_bf_max_uv_txsize(d, bsize);
     } else {
         int r = mi_row + blk_row, c = mi_col + blk_col;
         plane_tx = (r < AV1_MI_ROWS && c < AV1_MI_COLS)
                        ? d->mi[r][c].tx_size : tx_size;
     }
     if (tx_size == plane_tx || plane) {
-        ss = plane ? 1 : 0;
         rc = av1_read_coeffs_tx(d, mi_row, mi_col, bsize,
                                 plane, blk_row, blk_col,
                                 tx_size, &eob, &tx_type);
         if (rc < 0) return rc;
         if (eob > 0)
             av1_inv_txfm_add(d, plane,
-                             ((mi_col >> ss) + blk_col) * 4,
-                             ((mi_row >> ss) + blk_row) * 4,
+                             ((mi_col >> av1_ssx(d, plane)) +
+                              blk_col) * 4,
+                             ((mi_row >> av1_ssy(d, plane)) +
+                              blk_row) * 4,
                              tx_size, tx_type, eob,
                              d->lossless_seg[
                                  d->mi[mi_row][mi_col].seg]);
@@ -8901,32 +10296,33 @@ static int av1_ibc_decode_block(struct av1dec *d, int mi_row,
         for (row = 0; row < max_bh; row += mu_h) {
             for (col = 0; col < max_bw; col += mu_w) {
                 for (plane = 0; plane < 3; plane++) {
-                    int ss, max_tx, stepr, stepc;
+                    int ssx, ssy, max_tx, stepr, stepc;
                     int unit_w, unit_h, blk_row, blk_col;
                     int plane_max_bw, plane_max_bh;
                     if (plane && !chroma_ref) break;
-                    ss = plane ? 1 : 0;
+                    ssx = av1_ssx(d, plane);
+                    ssy = av1_ssy(d, plane);
                     if (lossless)
                         max_tx = AV1_TX4X4;
                     else if (plane == 0)
                         max_tx =
                             av1tab_max_txsize_rect_lookup[bsize];
                     else
-                        max_tx = av1_bf_max_uv_txsize(bsize);
+                        max_tx = av1_bf_max_uv_txsize(d, bsize);
                     stepr = av1tab_tx_size_high_unit[max_tx];
                     stepc = av1tab_tx_size_wide_unit[max_tx];
                     unit_h = av1_rnd2(
-                        av1_min(mu_h + row, max_bh), ss);
+                        av1_min(mu_h + row, max_bh), ssy);
                     unit_w = av1_rnd2(
-                        av1_min(mu_w + col, max_bw), ss);
+                        av1_min(mu_w + col, max_bw), ssx);
                     /* max_block_wide/high(plane_bsize,
                      * plane) in plane mi units */
-                    plane_max_bw = av1_rnd2(max_bw, ss);
-                    plane_max_bh = av1_rnd2(max_bh, ss);
-                    for (blk_row = row >> ss;
+                    plane_max_bw = av1_rnd2(max_bw, ssx);
+                    plane_max_bh = av1_rnd2(max_bh, ssy);
+                    for (blk_row = row >> ssy;
                          blk_row < unit_h;
                          blk_row += stepr)
-                        for (blk_col = col >> ss;
+                        for (blk_col = col >> ssx;
                              blk_col < unit_w;
                              blk_col += stepc) {
                             rc = av1_ibc_recon_tx(
@@ -10580,7 +11976,7 @@ static int av1_inter_read_intra_block(struct av1dec *d,
                                       int bsize, int seg)
 {
     struct av1_mi *m = &d->mi[mi_row][mi_col];
-    int chroma_ref = av1_is_chroma_ref(mi_row, mi_col, bsize);
+    int chroma_ref = av1_is_chroma_ref(d, mi_row, mi_col, bsize);
     int i;
     int mode = av1_ec_cdf(
         &d->ec,
@@ -10598,7 +11994,7 @@ static int av1_inter_read_intra_block(struct av1dec *d,
         int cfl_allowed;
         if (d->lossless_seg[seg]) {
             cfl_allowed =
-                av1_plane_bsize(bsize, 1) == AV1_B4X4;
+                av1_plane_bsize(d, bsize, 1) == AV1_B4X4;
         } else {
             cfl_allowed =
                 av1tab_block_size_wide[bsize] <= 32 &&
@@ -10664,19 +12060,21 @@ static int av1_inter_read_intra_block(struct av1dec *d,
                         cached[idx++] = cache[i];
                 if (idx < n) {
                     int n_cached = idx;
-                    m->pal_colors[idx++] =
-                        (av1_u16)av1_ec_literal(&d->ec, 8);
+                    m->pal_colors[idx++] = (av1_u16)
+                        av1_ec_literal(&d->ec,
+                                       d->bit_depth);
                     if (idx < n) {
-                        int bits = 5 +
+                        int bits = d->bit_depth - 3 +
                             av1_ec_literal(&d->ec, 2);
-                        int range = 256 -
+                        int range = (1 << d->bit_depth) -
                             m->pal_colors[idx - 1] - 1;
                         for (; idx < n; idx++) {
                             int delta =
                                 av1_ec_literal(&d->ec, bits) + 1;
                             int v = m->pal_colors[idx - 1] +
                                     delta;
-                            if (v > 255) v = 255;
+                            if (v > av1_bd_max(d))
+                                v = av1_bd_max(d);
                             m->pal_colors[idx] = (av1_u16)v;
                             range -= v -
                                 m->pal_colors[idx - 1];
@@ -10722,17 +12120,20 @@ static int av1_inter_read_intra_block(struct av1dec *d,
                 av1_u16 ucolors[8];
                 if (idx < n) {
                     int n_cached = idx;
-                    ucolors[idx++] =
-                        (av1_u16)av1_ec_literal(&d->ec, 8);
+                    ucolors[idx++] = (av1_u16)
+                        av1_ec_literal(&d->ec,
+                                       d->bit_depth);
                     if (idx < n) {
-                        int bits = 5 +
+                        int bits = d->bit_depth - 3 +
                             av1_ec_literal(&d->ec, 2);
-                        int range = 256 - ucolors[idx - 1];
+                        int range = (1 << d->bit_depth) -
+                            ucolors[idx - 1];
                         for (; idx < n; idx++) {
                             int delta =
                                 av1_ec_literal(&d->ec, bits);
                             int v = ucolors[idx - 1] + delta;
-                            if (v > 255) v = 255;
+                            if (v > av1_bd_max(d))
+                                v = av1_bd_max(d);
                             ucolors[idx] = (av1_u16)v;
                             range -= v - ucolors[idx - 1];
                             int cb = av1_ceil_log2(
@@ -10759,28 +12160,29 @@ static int av1_inter_read_intra_block(struct av1dec *d,
                 /* V channel */
                 av1_u16 vcolors[8];
                 if (av1_ec_bit(&d->ec)) {
-                    int bits = 4 + av1_ec_literal(&d->ec, 2);
-                    vcolors[0] =
-                        (av1_u16)av1_ec_literal(&d->ec, 8);
+                    int bits = d->bit_depth - 4 +
+                        av1_ec_literal(&d->ec, 2);
+                    vcolors[0] = (av1_u16)
+                        av1_ec_literal(&d->ec,
+                                       d->bit_depth);
                     for (i = 1; i < n; i++) {
                         int delta =
                             av1_ec_literal(&d->ec, bits);
                         if (delta && av1_ec_bit(&d->ec))
                             delta = -delta;
                         int v = vcolors[i - 1] + delta;
-                        v &= 255;
+                        v &= av1_bd_max(d);
                         vcolors[i] = (av1_u16)v;
                     }
                 } else {
                     for (i = 0; i < n; i++)
-                        vcolors[i] =
-                            (av1_u16)av1_ec_literal(&d->ec, 8);
+                        vcolors[i] = (av1_u16)
+                            av1_ec_literal(&d->ec,
+                                           d->bit_depth);
                 }
                 for (i = 0; i < n; i++) {
                     m->pal_colors[8 + i] = ucolors[i];
-                    m->pal_uv_colors[i] =
-                        (av1_u16)((ucolors[i] << 8) |
-                                  vcolors[i]);
+                    m->pal_uv_colors[i] = vcolors[i];
                 }
             }
         }
@@ -11299,11 +12701,11 @@ static int av1_inter_read_mode_info(struct av1dec *d,
 
 /* ---------- inter prediction ---------- */
 
-static short av1_conv_buf[2][128 * 128];
-static short av1_im_buf[280 * 128];
-static av1_u8 av1_pred_tmp[128 * 128];
+static int av1_conv_buf[2][128 * 128];
+static int av1_im_buf[280 * 128];
+static av1_u16 av1_pred_tmp[128 * 128];
 static av1_u8 av1_mask_buf[128 * 128];
-static av1_u8 av1_obmc_tmp[2][3][128 * 128];
+static av1_u16 av1_obmc_tmp[2][3][128 * 128];
 static av1_u8 av1_wedge_masters[2][6][64 * 64];
 static int av1_wedge_ready;
 static int av1_dist_fwd, av1_dist_bck, av1_dist_use;
@@ -11314,16 +12716,17 @@ enum {
     AV1_OUT_CONV1 = 2,
     AV1_OUT_COMBINE = 3
 };
-static void av1_store_pred(int out_mode, av1_u8 *dst,
-                           int dst_stride, int x, int y,
-                           int v)
+static void av1_store_pred(struct av1dec *d, int out_mode,
+                           av1_u16 *dst, int dst_stride,
+                           int x, int y, int v)
 {
     if (out_mode == AV1_OUT_PIXEL) {
-        dst[y * dst_stride + x] = (av1_u8)av1_clip8(v);
+        dst[y * dst_stride + x] =
+            (av1_u16)av1_clip_bd(d, v);
     } else if (out_mode == AV1_OUT_CONV0) {
-        av1_conv_buf[0][y * 128 + x] = (short)v;
+        av1_conv_buf[0][y * 128 + x] = v;
     } else if (out_mode == AV1_OUT_CONV1) {
-        av1_conv_buf[1][y * 128 + x] = (short)v;
+        av1_conv_buf[1][y * 128 + x] = v;
     } else {
         int tmp;
         if (av1_dist_use)
@@ -11332,8 +12735,9 @@ static void av1_store_pred(int out_mode, av1_u8 *dst,
                    v * av1_dist_bck) >> 4;
         else
             tmp = (av1_conv_buf[0][y * 128 + x] + v) >> 1;
-        dst[y * dst_stride + x] =
-            (av1_u8)av1_clip8(av1_rnd2(tmp - 6144, 4));
+        dst[y * dst_stride + x] = (av1_u16)av1_clip_bd(
+            d, av1_rnd2(tmp - (6144 << (d->bit_depth - 8)),
+                        4));
     }
 }
 static const short (*av1_kernel(int filt, int dim))[8]
@@ -11348,7 +12752,7 @@ static const short (*av1_kernel(int filt, int dim))[8]
     if (filt == 2) return av1tab_sub_pel_filters_8sharp;
     return av1tab_bilinear_filters;
 }
-static int av1_ref_sample(const av1_u8 *base, int stride,
+static int av1_ref_sample(const av1_u16 *base, int stride,
                           int pw, int ph, int x, int y)
 {
     x = av1_clamp(x, 0, pw - 1);
@@ -11360,7 +12764,7 @@ struct av1_pred_params {
     const struct av1_mi *mi;
     int mi_row, mi_col, bsize;
     int plane, frame_x, frame_y, w, h;
-    av1_u8 *dst;
+    av1_u16 *dst;
     int dst_stride, dst_x, dst_y;
     int ref_label;
     struct av1_mv mv;
@@ -11373,12 +12777,14 @@ static void av1_convolve_translation(
     const struct av1_pred_params *p, struct av1_frame *ref)
 {
     struct av1dec *d = p->d;
-    int ss = p->plane ? 1 : 0;
-    const av1_u8 *base = p->plane == 0 ? ref->y :
+    int ssx = av1_ssx(d, p->plane);
+    int ssy = av1_ssy(d, p->plane);
+    int bdsh = d->bit_depth - 8;
+    const av1_u16 *base = p->plane == 0 ? ref->y :
                          p->plane == 1 ? ref->u : ref->v;
     int stride = av1_plane_stride(p->plane);
-    int ref_w = p->plane == 0 ? ref->w : (ref->w + 1) >> 1;
-    int ref_h = p->plane == 0 ? ref->h : (ref->h + 1) >> 1;
+    int ref_w = (ref->w + (1 << ssx) - 1) >> ssx;
+    int ref_h = (ref->h + (1 << ssy) - 1) >> ssy;
     int x_scale = ((ref->w << 14) + d->w / 2) / d->w;
     int y_scale = ((ref->h << 14) + d->h / 2) / d->h;
     int scaled = x_scale != (1 << 14) ||
@@ -11389,9 +12795,9 @@ static void av1_convolve_translation(
     int x, y, k;
     if (scaled) {
         int orig_x = p->frame_x * 16 +
-                     p->mv.col * (ss ? 1 : 2);
+                     p->mv.col * (ssx ? 1 : 2);
         int orig_y = p->frame_y * 16 +
-                     p->mv.row * (ss ? 1 : 2);
+                     p->mv.row * (ssy ? 1 : 2);
         int pos_x = av1_rnd2s64(
             (long long)orig_x * x_scale +
             (x_scale - (1 << 14)) * 8, 8) + 32;
@@ -11402,10 +12808,10 @@ static void av1_convolve_translation(
         int ys = av1_rnd2(y_scale, 4);
         int src_x0, src_y0, sub_x, sub_y, im_h;
         pos_x = av1_clamp(pos_x,
-                          -(((288 >> ss) - 4) << 10),
+                          -(((288 >> ssx) - 4) << 10),
                           (ref_w + 4) << 10);
         pos_y = av1_clamp(pos_y,
-                          -(((288 >> ss) - 4) << 10),
+                          -(((288 >> ssy) - 4) << 10),
                           (ref_h + 4) << 10);
         src_x0 = pos_x >> 10;
         src_y0 = pos_y >> 10;
@@ -11419,13 +12825,13 @@ static void av1_convolve_translation(
                 int sx = src_x0 + (x_qn >> 10);
                 const short *fx =
                     fx_tab[(x_qn & 1023) >> 6];
-                int sum = 1 << 14;
+                int sum = 1 << (p->d->bit_depth + 6);
                 for (k = 0; k < 8; k++)
                     sum += fx[k] * av1_ref_sample(
                         base, stride, ref_w, ref_h,
                         sx - 3 + k, src_y0 + y - 3);
                 av1_im_buf[y * 128 + x] =
-                    (short)av1_rnd2(sum, 3);
+                    av1_rnd2(sum, 3);
                 x_qn += xs;
             }
         }
@@ -11436,7 +12842,7 @@ static void av1_convolve_translation(
                 const short *fy =
                     fy_tab[(y_qn & 1023) >> 6];
                 for (x = 0; x < p->w; x++) {
-                    int sum = 1 << 19, v;
+                    int sum = 1 << (p->d->bit_depth + 11), v;
                     for (k = 0; k < 8; k++)
                         sum += fy[k] *
                                av1_im_buf[(im_row + k) *
@@ -11444,8 +12850,9 @@ static void av1_convolve_translation(
                     if (compound)
                         v = av1_rnd2(sum, 7);
                     else
-                        v = av1_rnd2(sum, 11) - 384;
-                    av1_store_pred(p->out_mode, p->dst,
+                        v = av1_rnd2(sum, 11) -
+                            (384 << bdsh);
+                    av1_store_pred(p->d, p->out_mode, p->dst,
                                    p->dst_stride,
                                    p->dst_x + x,
                                    p->dst_y + y, v);
@@ -11456,8 +12863,8 @@ static void av1_convolve_translation(
         return;
     }
     {
-        int mv_q4_col = p->mv.col * (ss ? 1 : 2);
-        int mv_q4_row = p->mv.row * (ss ? 1 : 2);
+        int mv_q4_col = p->mv.col * (ssx ? 1 : 2);
+        int mv_q4_row = p->mv.row * (ssy ? 1 : 2);
         int mb_left = -32 * p->edge_col;
         int mb_right = 32 * (d->mi_cols - p->edge_bw_mi -
                              p->edge_col);
@@ -11469,12 +12876,12 @@ static void av1_convolve_translation(
         int pos_x, pos_y, src_x, src_y, sub_x, sub_y;
         mv_q4_col = av1_clamp(
             mv_q4_col,
-            mb_left * (ss ? 1 : 2) - spel_left,
-            mb_right * (ss ? 1 : 2) + spel_left - 16);
+            mb_left * (ssx ? 1 : 2) - spel_left,
+            mb_right * (ssx ? 1 : 2) + spel_left - 16);
         mv_q4_row = av1_clamp(
             mv_q4_row,
-            mb_top * (ss ? 1 : 2) - spel_top,
-            mb_bottom * (ss ? 1 : 2) + spel_top - 16);
+            mb_top * (ssy ? 1 : 2) - spel_top,
+            mb_bottom * (ssy ? 1 : 2) + spel_top - 16);
         pos_x = p->frame_x * 16 + mv_q4_col;
         pos_y = p->frame_y * 16 + mv_q4_row;
         src_x = pos_x >> 4;
@@ -11487,8 +12894,9 @@ static void av1_convolve_translation(
                     int v = av1_ref_sample(
                         base, stride, ref_w, ref_h,
                         src_x + x, src_y + y);
-                    if (compound) v = (v << 4) + 6144;
-                    av1_store_pred(p->out_mode, p->dst,
+                    if (compound)
+                        v = (v << 4) + (6144 << bdsh);
+                    av1_store_pred(p->d, p->out_mode, p->dst,
                                    p->dst_stride,
                                    p->dst_x + x,
                                    p->dst_y + y, v);
@@ -11503,10 +12911,11 @@ static void av1_convolve_translation(
                             base, stride, ref_w, ref_h,
                             src_x + x - 3 + k, src_y + y);
                     if (compound)
-                        v = av1_rnd2(sum, 3) + 6144;
+                        v = av1_rnd2(sum, 3) +
+                            (6144 << bdsh);
                     else
                         v = av1_rnd2(av1_rnd2(sum, 3), 4);
-                    av1_store_pred(p->out_mode, p->dst,
+                    av1_store_pred(p->d, p->out_mode, p->dst,
                                    p->dst_stride,
                                    p->dst_x + x,
                                    p->dst_y + y, v);
@@ -11521,10 +12930,11 @@ static void av1_convolve_translation(
                             base, stride, ref_w, ref_h,
                             src_x + x, src_y + y - 3 + k);
                     if (compound)
-                        v = av1_rnd2(sum * 16, 7) + 6144;
+                        v = av1_rnd2(sum * 16, 7) +
+                            (6144 << bdsh);
                     else
                         v = av1_rnd2(sum, 7);
-                    av1_store_pred(p->out_mode, p->dst,
+                    av1_store_pred(p->d, p->out_mode, p->dst,
                                    p->dst_stride,
                                    p->dst_x + x,
                                    p->dst_y + y, v);
@@ -11535,26 +12945,27 @@ static void av1_convolve_translation(
             int im_h = p->h + 7;
             for (y = 0; y < im_h; y++)
                 for (x = 0; x < p->w; x++) {
-                    int sum = 1 << 14;
+                    int sum = 1 << (p->d->bit_depth + 6);
                     for (k = 0; k < 8; k++)
                         sum += fx[k] * av1_ref_sample(
                             base, stride, ref_w, ref_h,
                             src_x + x - 3 + k,
                             src_y + y - 3);
                     av1_im_buf[y * 128 + x] =
-                        (short)av1_rnd2(sum, 3);
+                        av1_rnd2(sum, 3);
                 }
             for (y = 0; y < p->h; y++)
                 for (x = 0; x < p->w; x++) {
-                    int sum = 1 << 19, v;
+                    int sum = 1 << (p->d->bit_depth + 11), v;
                     for (k = 0; k < 8; k++)
                         sum += fy[k] *
                                av1_im_buf[(y + k) * 128 + x];
                     if (compound)
                         v = av1_rnd2(sum, 7);
                     else
-                        v = av1_rnd2(sum, 11) - 384;
-                    av1_store_pred(p->out_mode, p->dst,
+                        v = av1_rnd2(sum, 11) -
+                            (384 << bdsh);
+                    av1_store_pred(p->d, p->out_mode, p->dst,
                                    p->dst_stride,
                                    p->dst_x + x,
                                    p->dst_y + y, v);
@@ -11566,31 +12977,33 @@ static void av1_convolve_warp(const struct av1_pred_params *p,
                               struct av1_frame *ref,
                               const struct av1_gm *g)
 {
-    int ss = p->plane ? 1 : 0;
-    const av1_u8 *base = p->plane == 0 ? ref->y :
+    int ssx = av1_ssx(p->d, p->plane);
+    int ssy = av1_ssy(p->d, p->plane);
+    int bdsh = p->d->bit_depth - 8;
+    const av1_u16 *base = p->plane == 0 ? ref->y :
                          p->plane == 1 ? ref->u : ref->v;
     int stride = av1_plane_stride(p->plane);
-    int ref_w = p->plane == 0 ? ref->w : (ref->w + 1) >> 1;
-    int ref_h = p->plane == 0 ? ref->h : (ref->h + 1) >> 1;
+    int ref_w = (ref->w + (1 << ssx) - 1) >> ssx;
+    int ref_h = (ref->h + (1 << ssy) - 1) >> ssy;
     int compound = p->out_mode != AV1_OUT_PIXEL;
     int i, j, k, l, m;
     for (i = 0; i < p->h; i += 8) {
         for (j = 0; j < p->w; j += 8) {
-            int src_x = (p->frame_x + j + 4) << ss;
-            int src_y = (p->frame_y + i + 4) << ss;
+            int src_x = (p->frame_x + j + 4) << ssx;
+            int src_y = (p->frame_y + i + 4) << ssy;
             long long dst_x = (long long)g->mat[2] * src_x +
                               (long long)g->mat[3] * src_y +
                               g->mat[0];
             long long dst_y = (long long)g->mat[4] * src_x +
                               (long long)g->mat[5] * src_y +
                               g->mat[1];
-            long long x4 = dst_x >> ss;
-            long long y4 = dst_y >> ss;
+            long long x4 = dst_x >> ssx;
+            long long y4 = dst_y >> ssy;
             int ix4 = (int)(x4 >> 16);
             int iy4 = (int)(y4 >> 16);
             int sx4 = (int)(x4 & 65535);
             int sy4 = (int)(y4 & 65535);
-            short tmp[15][8];
+            int tmp[15][8];
             sx4 += -4 * g->alpha - 4 * g->beta;
             sy4 += -4 * g->gamma - 4 * g->delta;
             sx4 &= ~63;
@@ -11600,7 +13013,7 @@ static void av1_convolve_warp(const struct av1_pred_params *p,
                 for (l = -4; l < 4; l++) {
                     int offs = av1_rnd2(sx, 10) + 64;
                     const short *coeff;
-                    int sum = 1 << 14;
+                    int sum = 1 << (p->d->bit_depth + 6);
                     offs = av1_clamp(offs, 0, 192);
                     coeff = av1tab_warped_filter[offs];
                     for (m = 0; m < 8; m++)
@@ -11608,7 +13021,7 @@ static void av1_convolve_warp(const struct av1_pred_params *p,
                             base, stride, ref_w, ref_h,
                             ix4 + l - 3 + m, iy4 + k);
                     tmp[k + 7][l + 4] =
-                        (short)av1_rnd2(sum, 3);
+                        av1_rnd2(sum, 3);
                     sx += g->alpha;
                 }
             }
@@ -11617,7 +13030,7 @@ static void av1_convolve_warp(const struct av1_pred_params *p,
                 for (l = 0; l < av1_min(8, p->w - j); l++) {
                     int offs = av1_rnd2(sy, 10) + 64;
                     const short *coeff;
-                    int sum = 1 << 19, v;
+                    int sum = 1 << (p->d->bit_depth + 11), v;
                     offs = av1_clamp(offs, 0, 192);
                     coeff = av1tab_warped_filter[offs];
                     for (m = 0; m < 8; m++)
@@ -11625,8 +13038,9 @@ static void av1_convolve_warp(const struct av1_pred_params *p,
                     if (compound)
                         v = av1_rnd2(sum, 7);
                     else
-                        v = av1_rnd2(sum, 11) - 384;
-                    av1_store_pred(p->out_mode, p->dst,
+                        v = av1_rnd2(sum, 11) -
+                            (384 << bdsh);
+                    av1_store_pred(p->d, p->out_mode, p->dst,
                                    p->dst_stride,
                                    p->dst_x + j + l,
                                    p->dst_y + i + k, v);
@@ -11645,11 +13059,13 @@ static void av1_predict_one_ref(const struct av1_pred_params *p)
         int x, y;
         for (y = 0; y < p->h; y++)
             for (x = 0; x < p->w; x++)
-                av1_store_pred(p->out_mode, p->dst,
+                av1_store_pred(p->d, p->out_mode, p->dst,
                                p->dst_stride, p->dst_x + x,
                                p->dst_y + y,
                                p->out_mode == AV1_OUT_PIXEL
-                                   ? 128 : 128 * 16 + 6144);
+                                   ? (128 << (d->bit_depth - 8))
+                                   : ((128 << (d->bit_depth - 8)) * 16 +
+                                      (6144 << (d->bit_depth - 8))));
         return;
     }
     if (!p->build_obmc && p->w >= 8 && p->h >= 8 &&
@@ -11847,26 +13263,27 @@ static void av1_obmc_predict(struct av1dec *d, int mi_row,
                 cand->ref_frame[0] > 0) {
                 count++;
                 for (plane = 0; plane < 3; plane++) {
-                    int ss = plane ? 1 : 0;
+                    int ssx = av1_ssx(d, plane);
+                    int ssy = av1_ssy(d, plane);
                     int w, h, frame_x, frame_y;
                     struct av1_pred_params p;
                     if (plane && !chroma_ref) break;
                     if (dir == 0) {
-                        int pbsize = av1_plane_bsize(bsize, plane);
+                        int pbsize = av1_plane_bsize(d, bsize, plane);
                         if (plane &&
                             (pbsize == AV1_B4X4 ||
                              pbsize == AV1_B8X4 ||
                              pbsize == AV1_B4X8))
                             continue;
-                        w = (op * 4) >> ss;
-                        h = (av1_min(bh_px, 64) >> 1) >> ss;
-                        frame_x = (mi_col * 4 + rel * 4) >> ss;
-                        frame_y = (mi_row * 4) >> ss;
+                        w = (op * 4) >> ssx;
+                        h = (av1_min(bh_px, 64) >> 1) >> ssy;
+                        frame_x = (mi_col * 4 + rel * 4) >> ssx;
+                        frame_y = (mi_row * 4) >> ssy;
                     } else {
-                        w = (av1_min(bw_px, 64) >> 1) >> ss;
-                        h = (op * 4) >> ss;
-                        frame_x = (mi_col * 4) >> ss;
-                        frame_y = (mi_row * 4 + rel * 4) >> ss;
+                        w = (av1_min(bw_px, 64) >> 1) >> ssx;
+                        h = (op * 4) >> ssy;
+                        frame_x = (mi_col * 4) >> ssx;
+                        frame_y = (mi_row * 4 + rel * 4) >> ssy;
                     }
                     av1_memset(&p, 0, sizeof(p));
                     p.d = d;
@@ -11881,8 +13298,8 @@ static void av1_obmc_predict(struct av1dec *d, int mi_row,
                     p.h = h;
                     p.dst = av1_obmc_tmp[dir][plane];
                     p.dst_stride = 128;
-                    p.dst_x = dir == 0 ? (rel * 4) >> ss : 0;
-                    p.dst_y = dir == 1 ? (rel * 4) >> ss : 0;
+                    p.dst_x = dir == 0 ? (rel * 4) >> ssx : 0;
+                    p.dst_y = dir == 1 ? (rel * 4) >> ssy : 0;
                     p.ref_label = cand->ref_frame[0];
                     p.mv = av1_mv_make(cand->mv_row[0],
                                        cand->mv_col[0]);
@@ -11899,7 +13316,7 @@ static void av1_obmc_predict(struct av1dec *d, int mi_row,
                     av1_predict_one_ref(&p);
                     /* blend this strip */
                     {
-                        av1_u8 *dst = av1_plane_ptr(d, plane);
+                        av1_u16 *dst = av1_plane_ptr(d, plane);
                         int stride = av1_plane_stride(plane);
                         int pw = av1_plane_w(d, plane);
                         int ph = av1_plane_h(d, plane);
@@ -11916,7 +13333,7 @@ static void av1_obmc_predict(struct av1dec *d, int mi_row,
                                     if (xx < 0 || xx >= pw)
                                         continue;
                                     dst[yy * stride + xx] =
-                                        (av1_u8)av1_rnd2(
+                                        (av1_u16)av1_rnd2(
                                             msk * dst[yy * stride + xx] +
                                             (64 - msk) *
                                                 av1_obmc_tmp[dir][plane]
@@ -11936,7 +13353,7 @@ static void av1_obmc_predict(struct av1dec *d, int mi_row,
                                     if (xx < 0 || xx >= pw)
                                         continue;
                                     dst[yy * stride + xx] =
-                                        (av1_u8)av1_rnd2(
+                                        (av1_u16)av1_rnd2(
                                             msk * dst[yy * stride + xx] +
                                             (64 - msk) *
                                                 av1_obmc_tmp[dir][plane]
@@ -11977,27 +13394,26 @@ static void av1_inter_predict_block(struct av1dec *d,
         av1_build_wedge_mask(bsize, m->ii_wedge_idx, 0);
     av1_dist_weights(d, m);
     for (plane = 0; plane < 3; plane++) {
-        int ss = plane ? 1 : 0;
-        int pbsize = av1_plane_bsize(bsize, plane);
+        int ssx = av1_ssx(d, plane);
+        int ssy = av1_ssy(d, plane);
+        int pbsize = av1_plane_bsize(d, bsize, plane);
         int w = av1tab_block_size_wide[pbsize];
         int h = av1tab_block_size_high[pbsize];
         int frame_x, frame_y;
-        av1_u8 *dst;
+        av1_u16 *dst;
         int dst_stride;
         if (plane && !chroma_ref) break;
-        if (plane == 0) {
-            frame_x = mi_col * 4;
-            frame_y = mi_row * 4;
-        } else {
-            frame_x = (mi_col * 4 + (bw_px == 4 ? -4 : 0)) >> 1;
-            frame_y = (mi_row * 4 + (bh_px == 4 ? -4 : 0)) >> 1;
-        }
+        frame_x = (mi_col * 4 +
+                   ((bw_px == 4 && ssx) ? -4 : 0)) >> ssx;
+        frame_y = (mi_row * 4 +
+                   ((bh_px == 4 && ssy) ? -4 : 0)) >> ssy;
         dst = av1_plane_ptr(d, plane);
         dst_stride = av1_plane_stride(plane);
         /* sub-8x8 chroma: per-luma-block MVs */
-        if (plane && (bw_px == 4 || bh_px == 4)) {
-            int row_start = bh_px == 4 ? -1 : 0;
-            int col_start = bw_px == 4 ? -1 : 0;
+        if (plane && ((bw_px == 4 && ssx) ||
+                      (bh_px == 4 && ssy))) {
+            int row_start = (bh_px == 4 && ssy) ? -1 : 0;
+            int col_start = (bw_px == 4 && ssx) ? -1 : 0;
             int sub_ok = 1, r, c;
             for (r = row_start; r <= 0 && sub_ok; r++)
                 for (c = col_start; c <= 0; c++) {
@@ -12008,7 +13424,7 @@ static void av1_inter_predict_block(struct av1dec *d,
                         sub_ok = 0;
                 }
             if (sub_ok) {
-                int b4_w = bw_px >> 1, b4_h = bh_px >> 1;
+                int b4_w = bw_px >> ssx, b4_h = bh_px >> ssy;
                 int x, y, row = row_start;
                 for (y = 0; y < h; y += b4_h, row++) {
                     int col = col_start;
@@ -12086,7 +13502,8 @@ static void av1_inter_predict_block(struct av1dec *d,
                     for (x = 0; x < w; x++) {
                         int diff = av1_rnd2(av1_abs(
                             av1_conv_buf[0][y * 128 + x] -
-                            av1_conv_buf[1][y * 128 + x]), 4);
+                            av1_conv_buf[1][y * 128 + x]),
+                            4 + d->bit_depth - 8);
                         int msk = av1_clamp(38 + diff / 16,
                                             0, 64);
                         if (m->mask_type) msk = 64 - msk;
@@ -12107,19 +13524,24 @@ static void av1_inter_predict_block(struct av1dec *d,
                         if (plane == 0) {
                             msk = av1_mask_buf[y * bw_px + x];
                         } else {
-                            msk = av1_rnd2(
-                                av1_mask_buf[(2 * y) * bw_px + 2 * x] +
-                                av1_mask_buf[(2 * y + 1) * bw_px + 2 * x] +
-                                av1_mask_buf[(2 * y) * bw_px + 2 * x + 1] +
-                                av1_mask_buf[(2 * y + 1) * bw_px + 2 * x + 1],
-                                2);
+                            {
+                                int mx = x << ssx, my = y << ssy;
+                                int sum_m = 0, ax, ay;
+                                for (ay = 0; ay < (1 << ssy); ay++)
+                                    for (ax = 0; ax < (1 << ssx); ax++)
+                                        sum_m += av1_mask_buf[
+                                            (my + ay) * bw_px +
+                                            mx + ax];
+                                msk = av1_rnd2(sum_m, ssx + ssy);
+                            }
                         }
                         res = (msk * av1_conv_buf[0][y * 128 + x] +
                                (64 - msk) *
                                    av1_conv_buf[1][y * 128 + x]) >> 6;
                         dst[yy * dst_stride + xx] =
-                            (av1_u8)av1_clip8(
-                                av1_rnd2(res - 6144, 4));
+                            (av1_u16)av1_clip_bd(
+                                d, av1_rnd2(res - (6144 <<
+                                    (d->bit_depth - 8)), 4));
                     }
                 }
             }
@@ -12195,7 +13617,8 @@ static void av1_inter_predict_block(struct av1dec *d,
                     int xx = frame_x + x, yy = frame_y + y;
                     av1_pred_tmp[y * 128 + x] =
                         (xx >= 0 && xx < pw && yy >= 0 && yy < ph)
-                            ? dst[yy * dst_stride + xx] : 128;
+                            ? dst[yy * dst_stride + xx]
+                            : (128 << (d->bit_depth - 8));
                 }
             m->mode = (av1_u8)(intra_mode == 3 ? AV1_SMOOTH
                                : intra_mode);
@@ -12221,12 +13644,16 @@ static void av1_inter_predict_block(struct av1dec *d,
                         if (plane == 0) {
                             msk = av1_mask_buf[y * bw_px + x];
                         } else {
-                            msk = av1_rnd2(
-                                av1_mask_buf[(2 * y) * bw_px + 2 * x] +
-                                av1_mask_buf[(2 * y + 1) * bw_px + 2 * x] +
-                                av1_mask_buf[(2 * y) * bw_px + 2 * x + 1] +
-                                av1_mask_buf[(2 * y + 1) * bw_px + 2 * x + 1],
-                                2);
+                            {
+                                int mx = x << ssx, my = y << ssy;
+                                int sum_m = 0, ax, ay;
+                                for (ay = 0; ay < (1 << ssy); ay++)
+                                    for (ax = 0; ax < (1 << ssx); ax++)
+                                        sum_m += av1_mask_buf[
+                                            (my + ay) * bw_px +
+                                            mx + ax];
+                                msk = av1_rnd2(sum_m, ssx + ssy);
+                            }
                         }
                     } else if (intra_mode == 0) {
                         msk = 32;
@@ -12243,14 +13670,13 @@ static void av1_inter_predict_block(struct av1dec *d,
                         msk = av1tab_ii_weights1d[idx];
                     }
                     dst[yy * dst_stride + xx] =
-                        (av1_u8)av1_rnd2(
+                        (av1_u16)av1_rnd2(
                             msk * dst[yy * dst_stride + xx] +
                             (64 - msk) *
                                 av1_pred_tmp[y * 128 + x], 6);
                 }
             }
         }
-        (void)ss;
     }
     if (m->motion_mode == 1)
         av1_obmc_predict(d, mi_row, mi_col, bsize,
@@ -12313,30 +13739,31 @@ static int av1_inter_decode_block(struct av1dec *d,
         for (row = 0; row < max_bh; row += mu_h) {
             for (col = 0; col < max_bw; col += mu_w) {
                 for (plane = 0; plane < 3; plane++) {
-                    int ss, max_tx, stepr, stepc;
+                    int ssx, ssy, max_tx, stepr, stepc;
                     int unit_w, unit_h, blk_row, blk_col;
                     int plane_max_bw, plane_max_bh;
                     if (plane && !chroma_ref) break;
-                    ss = plane ? 1 : 0;
+                    ssx = av1_ssx(d, plane);
+                    ssy = av1_ssy(d, plane);
                     if (lossless)
                         max_tx = AV1_TX4X4;
                     else if (plane == 0)
                         max_tx =
                             av1tab_max_txsize_rect_lookup[bsize];
                     else
-                        max_tx = av1_bf_max_uv_txsize(bsize);
+                        max_tx = av1_bf_max_uv_txsize(d, bsize);
                     stepr = av1tab_tx_size_high_unit[max_tx];
                     stepc = av1tab_tx_size_wide_unit[max_tx];
                     unit_h = av1_rnd2(
-                        av1_min(mu_h + row, max_bh), ss);
+                        av1_min(mu_h + row, max_bh), ssy);
                     unit_w = av1_rnd2(
-                        av1_min(mu_w + col, max_bw), ss);
-                    plane_max_bw = av1_rnd2(max_bw, ss);
-                    plane_max_bh = av1_rnd2(max_bh, ss);
-                    for (blk_row = row >> ss;
+                        av1_min(mu_w + col, max_bw), ssx);
+                    plane_max_bw = av1_rnd2(max_bw, ssx);
+                    plane_max_bh = av1_rnd2(max_bh, ssy);
+                    for (blk_row = row >> ssy;
                          blk_row < unit_h;
                          blk_row += stepr)
-                        for (blk_col = col >> ss;
+                        for (blk_col = col >> ssx;
                              blk_col < unit_w;
                              blk_col += stepc) {
                             rc = av1_ibc_recon_tx(

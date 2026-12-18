@@ -6340,26 +6340,34 @@ static int js_mime_tok_eq(const char *a, int alen,
     }
     return b[alen] == 0;
 }
-/* VIDEO-S4: AV1 codec token, the supported subset
-   only - bare "av01", or av01.0.<level+tier>.08
-   (profile 0, 8-bit; further fields tolerated).
-   Profile 1/2 (av01.1./av01.2.) and 10/12-bit
-   refuse, matching av1dec.h. */
+/* VIDEO-S8: AV1 codec token - bare "av01", or
+   av01.P.<level+tier>.DD with P in 0..2 and DD a
+   bit depth that profile allows (0/1: 08/10,
+   2: 10/12); further fields tolerated. Chroma is
+   not in the string head (profile+depth imply it
+   except profile2-12); mono/superres still refuse
+   at decode, matching av1dec.h. */
 static int js_av1_codec_ok(const char *t, int tl)
 {
-    int i;
+    int i, prof, depth;
     if (js_mime_tok_eq(t, tl, "av01"))
         return 1;
-    if (tl < 12 || !js_mime_tok_eq(t, 7, "av01.0."))
+    if (tl < 12 || !js_mime_tok_eq(t, 5, "av01."))
         return 0;
-    /* level+tier field up to the next dot */
+    if (t[5] < '0' || t[5] > '2' || t[6] != '.')
+        return 0;
+    prof = t[5] - '0';
     i = 7;
     while (i < tl && t[i] != '.')
         i++;
     if (i == 7 || i + 3 > tl)
         return 0;
-    /* bit depth field must be exactly 08 */
-    if (t[i + 1] != '0' || t[i + 2] != '8')
+    if (t[i + 1] < '0' || t[i + 1] > '9' ||
+        t[i + 2] < '0' || t[i + 2] > '9')
+        return 0;
+    depth = (t[i + 1] - '0') * 10 + (t[i + 2] - '0');
+    if (prof == 2 ? (depth != 10 && depth != 12)
+                  : (depth != 8 && depth != 10))
         return 0;
     return i + 3 == tl || t[i + 3] == '.';
 }
@@ -6529,7 +6537,7 @@ static JSValue js_el_media_canplay(JSContext *ctx,
            not play in <video> here). VIDEO-S3:
            vp09.00.* (profile 0) in webm counts as
            vp9; other vp09 profiles and vp09 in mp4
-           refuse. VIDEO-S4: av01 profile 0 8-bit
+           refuse. VIDEO-S8: av01 profile 0/1/2
            counts in webm and mp4 alike. */
         {
             int saw_vp8 = 0, saw_avc1 = 0, saw_av1 = 0,
@@ -7131,7 +7139,7 @@ static int js_mse_mime_kind(const char *mime)
                 if (kind == 1) {
                     if (aac)
                         ok = 1;
-                    /* VIDEO-S4: av01 profile 0 8-bit */
+                    /* VIDEO-S8: av01 profile 0/1/2 */
                     if (js_av1_codec_ok(t, tl)) {
                         ok = 1;
                         saw_video = 1;
