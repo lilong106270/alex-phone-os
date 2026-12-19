@@ -1,4 +1,4 @@
-# Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-19）
+# Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-20）
 
 `ui.c` 内新增约 2600 行（SMIL/mask/image/foreignObject/inline/clip-obb，全部 BUILD_UI）＋`pngdec.h` 静态 RGBA 解码 `pngdec_decode_rgba`（frames 核对 plain PNG 按契约不解码，SVG image 需 alpha 故补静态孪生，tRNS  honoured；宿主小架对拍 demo.png out0=ffff0000）。夹具全英文、零新字。过程定罪三条：①`maskContentUnits` 16 字符截断名是 `maskcontentunit`（15 字符含 t），首版查找少 t 致 obb 内容永不生效；②plain PNG 经 `pngdec_decode_frames_rgba` 回 rc=0 但像素全零（契约如此），image 腿全白，补静态解码分流；③`svg_num` 不受 end 约束，path `d="M0 0 L100 40"` 末尾数字与 vpool 下一值粘连（40+0+0+900…→y=2e9），animateMotion 终点飞出表面——`svg_parse_path` 入口有界拷贝（16KiB）根治，同类潜伏于一切 d 末尾数字的 path。
 

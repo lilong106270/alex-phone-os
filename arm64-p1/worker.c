@@ -3792,14 +3792,31 @@ static void wk_install_common(JSContext *ctx, JSRuntime *rt,
     ctor = JS_NewCFunction2(ctx, wk_sab_ctor,
                             "SharedArrayBuffer", 1,
                             JS_CFUNC_constructor, 0);
-    proto = JS_NewObject(ctx);
+    /* WASM-S2 already installed a SharedArrayBuffer on
+       the page: adopt its prototype object so WASM
+       shared-memory buffers stay instanceof
+       SharedArrayBuffer under our ctor (and vice versa) */
     {
-        JSValue ab = JS_GetPropertyStr(ctx, glob,
-                                       "ArrayBuffer");
-        ab_proto = JS_GetPropertyStr(ctx, ab, "prototype");
-        JS_SetPrototype(ctx, proto, ab_proto);
-        JS_FreeValue(ctx, ab_proto);
-        JS_FreeValue(ctx, ab);
+        JSValue old = JS_GetPropertyStr(
+            ctx, glob, "SharedArrayBuffer");
+        proto = JS_IsObject(old)
+                    ? JS_GetPropertyStr(ctx, old,
+                                        "prototype")
+                    : JS_UNDEFINED;
+        JS_FreeValue(ctx, old);
+        if (!JS_IsObject(proto)) {
+            JS_FreeValue(ctx, proto);
+            proto = JS_NewObject(ctx);
+            {
+                JSValue ab = JS_GetPropertyStr(
+                    ctx, glob, "ArrayBuffer");
+                ab_proto = JS_GetPropertyStr(
+                    ctx, ab, "prototype");
+                JS_SetPrototype(ctx, proto, ab_proto);
+                JS_FreeValue(ctx, ab_proto);
+                JS_FreeValue(ctx, ab);
+            }
+        }
     }
     JS_SetPropertyStr(ctx, ctor, "prototype",
                       JS_DupValue(ctx, proto));
