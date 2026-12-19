@@ -398,6 +398,54 @@ static JSValue js_el_wrap(int node)
     g_el_filled[node] = 1;
     return JS_DupValue(g_ctx, o);
 }
+/* ANIMAPI-S1: anim.c bridges */
+extern JSValue anim_el_animate(JSContext *ctx, int node,
+                               int argc,
+                               JSValueConst *argv);
+extern JSValue anim_get_animations(JSContext *ctx, int node,
+                                   int subtree);
+JSValue js_el_wrap_anim(int node)
+{
+    return js_el_wrap(node);
+}
+int js_el_node_anim(JSValueConst v)
+{
+    return js_el_node(g_ctx, v);
+}
+static JSValue js_el_animate(JSContext *ctx,
+                             JSValueConst this_val, int argc,
+                             JSValueConst *argv)
+{
+    int node = js_el_node(ctx, this_val);
+    if (node < 0)
+        return JS_UNDEFINED;
+    return anim_el_animate(ctx, node, argc, argv);
+}
+static JSValue js_el_get_animations(JSContext *ctx,
+                                    JSValueConst this_val,
+                                    int argc,
+                                    JSValueConst *argv)
+{
+    int node = js_el_node(ctx, this_val);
+    int subtree = 0;
+    if (node < 0)
+        return JS_NewArray(ctx);
+    if (argc >= 1 && JS_IsObject(argv[0])) {
+        JSValue v = JS_GetPropertyStr(ctx, argv[0],
+                                      "subtree");
+        subtree = JS_ToBool(ctx, v);
+        JS_FreeValue(ctx, v);
+    }
+    return anim_get_animations(ctx, node, subtree);
+}
+static JSValue js_doc_get_animations(JSContext *ctx,
+                                     JSValueConst this_val,
+                                     int argc,
+                                     JSValueConst *argv)
+{
+    (void)this_val; (void)argc; (void)argv;
+    return anim_get_animations(ctx, -1, 1);
+}
 static JSValue js_st_wrap(int node)
 {
     JSValue o;
@@ -1319,7 +1367,7 @@ static JSValue js_cs_fixed(JSContext *ctx,
                            JSValueConst t, const char *prop)
 {
     int node = js_cs_node(ctx, t);
-    char buf[64];
+    char buf[288]; /* ANIMAPI-S1: transform/spec text */
     if (node < 0 ||
         dom_computed(node, prop, buf, (int)sizeof buf) != 0)
         return JS_NewString(ctx, "");
@@ -1346,7 +1394,7 @@ static JSValue js_cs_getprop(JSContext *ctx,
 {
     int node = js_cs_node(ctx, t);
     const char *nm;
-    char name[32], buf[64];
+    char name[32], buf[288];
     if (node < 0 || argc < 1)
         return JS_NewString(ctx, "");
     nm = JS_ToCString(ctx, argv[0]);
@@ -1397,6 +1445,10 @@ JS_CS_GETTER(top, "top")
 JS_CS_GETTER(right, "right")
 JS_CS_GETTER(bottom, "bottom")
 JS_CS_GETTER(left, "left")
+JS_CS_GETTER(transform, "transform")
+JS_CS_GETTER(transform_origin, "transform-origin")
+JS_CS_GETTER(animation, "animation")
+JS_CS_GETTER(transition, "transition")
 
 static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("color", js_cs_color_get, js_noop_set),
@@ -1454,6 +1506,16 @@ static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("right", js_cs_right_get, js_noop_set),
     JS_CGETSET_DEF("bottom", js_cs_bottom_get, js_noop_set),
     JS_CGETSET_DEF("left", js_cs_left_get, js_noop_set),
+    /* ANIMAPI-S1 */
+    JS_CGETSET_DEF("transform", js_cs_transform_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("transformOrigin",
+                   js_cs_transform_origin_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("animation", js_cs_animation_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("transition", js_cs_transition_get,
+                   js_noop_set),
     JS_CFUNC_DEF("getPropertyValue", 1, js_cs_getprop),
 };
 static JSValue js_gcs_fn(JSContext *ctx, JSValueConst t,
@@ -1617,10 +1679,15 @@ static JSValue js_el_addlistener(JSContext *ctx,
             "canplay", "progress", "loadeddata",
             "fullscreenchange",
             "enterpictureinpicture",
-            "leavepictureinpicture"
+            "leavepictureinpicture",
+            /* ANIMAPI-S1: 16..22 */
+            "animationstart", "animationiteration",
+            "animationend", "transitionrun",
+            "transitionstart", "transitionend",
+            "transitioncancel"
         };
         int t = -1, k;
-        for (k = 0; k < 16; k++)
+        for (k = 0; k < 23; k++)
             if (strcmp(ty, names[k]) == 0)
                 t = k;
         if (t < 0) {
@@ -1882,6 +1949,19 @@ extern void h3_end_page(void);
 extern void h3_tick(void);
 /* WAUDIO-S1: Web Audio subset (waudio.c) */
 extern void waudio_install(JSContext *ctx, JSValue glob);
+/* ANIMAPI-S1: Web Animations + CSS animations (anim.c) */
+extern void anim_install(JSContext *ctx, JSValue glob);
+extern void anim_end_page(void);
+extern int anim_tick(void);
+extern JSValue anim_el_animate(JSContext *ctx, int node,
+                               int argc,
+                               JSValueConst *argv);
+extern JSValue anim_get_animations(JSContext *ctx, int node,
+                                   int subtree);
+extern void *anim_live_table(int *size);
+extern void anim_live_pack(void);
+extern void anim_live_unpack(void);
+extern void anim_live_shift(unsigned long long elapsed);
 extern void waudio_end_page(void);
 extern void waudio_tick(void);
 extern void *waudio_live_table(int *size);
@@ -8004,6 +8084,10 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
                    js_noop_set),
     JS_CGETSET_DEF("children", js_el_children_get,
                    js_noop_set),
+    /* ANIMAPI-S1 */
+    JS_CFUNC_DEF("animate", 2, js_el_animate),
+    JS_CFUNC_DEF("getAnimations", 1,
+                 js_el_get_animations),
     JS_CFUNC_DEF("getAttribute", 1, js_el_getattr),
     JS_CFUNC_DEF("setAttribute", 2, js_el_setattr),
     JS_CFUNC_DEF("removeAttribute", 1, js_el_delattr),
@@ -8141,6 +8225,10 @@ JS_ST_PAIR(top, "top")
 JS_ST_PAIR(right, "right")
 JS_ST_PAIR(bottom, "bottom")
 JS_ST_PAIR(left, "left")
+JS_ST_PAIR(transform, "transform")
+JS_ST_PAIR(transform_origin, "transform-origin")
+JS_ST_PAIR(animation, "animation")
+JS_ST_PAIR(transition, "transition")
 
 static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("display", js_st_display_get,
@@ -8206,6 +8294,16 @@ static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("bottom", js_st_bottom_get,
                    js_st_bottom_set),
     JS_CGETSET_DEF("left", js_st_left_get, js_st_left_set),
+    /* ANIMAPI-S1 */
+    JS_CGETSET_DEF("transform", js_st_transform_get,
+                   js_st_transform_set),
+    JS_CGETSET_DEF("transformOrigin",
+                   js_st_transform_origin_get,
+                   js_st_transform_origin_set),
+    JS_CGETSET_DEF("animation", js_st_animation_get,
+                   js_st_animation_set),
+    JS_CGETSET_DEF("transition", js_st_transition_get,
+                   js_st_transition_set),
 };
 
 static void js_dom_install_classes(JSContext *ctx)
@@ -8519,6 +8617,10 @@ static JSValue js_doc_root_get(JSContext *ctx,
 struct js_click_job {
     int node;
     int type; /* 0 = click, 1 = change, 2..7 media */
+    /* ANIMAPI-S1: animation/transition event fields */
+    char anim_name[48];
+    char trans_prop[40];
+    double elapsed_s;
 };
 static void js_click_body(void *arg)
 {
@@ -8530,16 +8632,20 @@ static void js_click_body(void *arg)
         "ratechange", "waiting", "canplay", "progress",
         "loadeddata", "fullscreenchange",
         "enterpictureinpicture",
-        "leavepictureinpicture"
+        "leavepictureinpicture",
+        "animationstart", "animationiteration",
+        "animationend", "transitionrun",
+        "transitionstart", "transitionend",
+        "transitioncancel"
     };
     const char *tname =
-        (j->type >= 0 && j->type < 16) ? tnames[j->type]
+        (j->type >= 0 && j->type < 23) ? tnames[j->type]
                                        : "click";
     int chain[64], nc = 0, n, i, k;
     /* the bubble chain is collected first: a handler may
        mutate the tree while it runs */
     n = j->node;
-    if (j->type >= 2 && j->type != 13) {
+    if (j->type >= 2 && j->type < 16 && j->type != 13) {
         /* MEDIA-S1: media events do not bubble (the
            HTML rule for loadedmetadata/play/pause/
            ended/timeupdate); MEDIA-S3:
@@ -8560,6 +8666,19 @@ static void js_click_body(void *arg)
                           js_el_wrap(j->node));
         JS_SetPropertyStr(g_ctx, ev, "currentTarget",
                           js_el_wrap(chain[i]));
+        if (j->type >= 16) {
+            JS_SetPropertyStr(g_ctx, ev, "animationName",
+                              JS_NewString(g_ctx,
+                                           j->anim_name));
+            JS_SetPropertyStr(g_ctx, ev, "propertyName",
+                              JS_NewString(g_ctx,
+                                           j->trans_prop));
+            JS_SetPropertyStr(g_ctx, ev, "elapsedTime",
+                              JS_NewFloat64(g_ctx,
+                                            j->elapsed_s));
+            JS_SetPropertyStr(g_ctx, ev, "pseudoElement",
+                              JS_NULL);
+        }
         for (k = 0; k < g_nlisteners; k++) {
             JSValue r, th;
             if (g_listeners[k].node != chain[i] ||
@@ -8598,10 +8717,15 @@ static void js_dom_event(int node, int type)
             "canplay", "progress", "loadeddata",
             "fullscreenchange",
             "enterpictureinpicture",
-            "leavepictureinpicture"
+            "leavepictureinpicture",
+            /* ANIMAPI-S1: 16..22 */
+            "animationstart", "animationiteration",
+            "animationend", "transitionrun",
+            "transitionstart", "transitionend",
+            "transitioncancel"
         };
         snprintf(mbuf, sizeof mbuf, "dom%s node=%d tag=%s",
-                 (type >= 0 && type < 16) ? tnames[type]
+                 (type >= 0 && type < 23) ? tnames[type]
                                           : "click",
                  node, tag);
     }
@@ -8639,6 +8763,43 @@ void js_dom_media_event(int node, const char *type)
             js_dom_event(node, k + 2);
             return;
         }
+}
+
+/* ANIMAPI-S1: CSS animation/transition events from
+   anim.c (bubbling, like click) */
+void js_dom_anim_event(int node, const char *type,
+                       const char *name, double elapsed_s,
+                       const char *prop)
+{
+    static const char *names[] = {
+        "animationstart", "animationiteration",
+        "animationend", "transitionrun",
+        "transitionstart", "transitionend",
+        "transitioncancel"
+    };
+    int k;
+    if (!g_ctx || node <= 0)
+        return;
+    for (k = 0; k < 7; k++) {
+        if (strcmp(type, names[k]) == 0) {
+            struct js_click_job job;
+            char mbuf[96];
+            memset(&job, 0, sizeof job);
+            job.node = node;
+            job.type = 16 + k;
+            js_scopy(job.anim_name, name ? name : "",
+                     (int)sizeof job.anim_name);
+            js_scopy(job.trans_prop, prop ? prop : "",
+                     (int)sizeof job.trans_prop);
+            job.elapsed_s = elapsed_s;
+            snprintf(mbuf, sizeof mbuf,
+                     "domevent %s node=%d", type, node);
+            js_host_marker(mbuf);
+            js_invoke((void *)js_click_body, &job,
+                      (void *)(g_js_stack + (1 << 20)));
+            return;
+        }
+    }
 }
 
 /* ---------- FETCH-S1: Headers / FormData / signal --
@@ -17277,6 +17438,12 @@ static void js_install_globals(JSContext *ctx)
                       JS_NewCFunction2(ctx, js_doc_qsa,
                                        "querySelectorAll", 1,
                                        JS_CFUNC_generic, 0));
+    /* ANIMAPI-S1 */
+    JS_SetPropertyStr(ctx, doc, "getAnimations",
+                      JS_NewCFunction2(
+                          ctx, js_doc_get_animations,
+                          "getAnimations", 0,
+                          JS_CFUNC_generic, 0));
     JS_SetPropertyStr(ctx, doc, "createElement",
                       JS_NewCFunction2(ctx, js_doc_create,
                                        "createElement", 1,
@@ -17390,6 +17557,9 @@ static void js_install_globals(JSContext *ctx)
         h3_install(ctx, glob);
         /* WAUDIO-S1: Web Audio API subset */
         waudio_install(ctx, glob);
+        /* ANIMAPI-S1: Animation/KeyframeEffect +
+           document.timeline */
+        anim_install(ctx, glob);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -18788,6 +18958,7 @@ void js_end_page(void)
         rtc_end_page(); /* RTC-S1 */
         h3_end_page(); /* H3-S1 */
         waudio_end_page(); /* WAUDIO-S1 */
+        anim_end_page(); /* ANIMAPI-S1 */
         webgpu_end_page(g_ctx); /* WEBGPU-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
@@ -18827,7 +18998,8 @@ void js_end_page(void)
    its live-page id at the discarded page first), then
    puts the foreground page back. */
 #define JS_LIVE_SLOTS 2
-#define JS_LIVE_BLOB (640 * 1024) /* RTC-S1: rtc table */
+#define JS_LIVE_BLOB (1280 * 1024) /* ANIMAPI-S1: anim
+                                      tables join */
 struct js_live_ent {
     void *ptr;
     int size;
@@ -18871,6 +19043,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* RTC-S1 event queue, filled at first save */
     { 0, 0 }, /* WEBGPU-S1 table, filled at first save */
     { 0, 0 }, /* WAUDIO-S1 table, filled at first save */
+    { 0, 0 }, /* ANIMAPI-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -18887,28 +19060,32 @@ static int js_live_total(void)
     int i, off = 0;
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
+    if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
+        js_live_ents[JS_LIVE_NENT - 3].ptr =
+            webgpu_live_table(
+                &js_live_ents[JS_LIVE_NENT - 3].size);
+    if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
+        js_live_ents[JS_LIVE_NENT - 7].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            rtc_live_table(
-                &js_live_ents[JS_LIVE_NENT - 4].size);
-    if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
-        js_live_ents[JS_LIVE_NENT - 3].ptr =
             rtc_evq_table(
-                &js_live_ents[JS_LIVE_NENT - 3].size);
+                &js_live_ents[JS_LIVE_NENT - 4].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -18951,6 +19128,7 @@ void js_live_save(int slot)
         return;
     }
     waudio_live_save(); /* WAUDIO-S1: stop TX ring */
+    anim_live_pack(); /* ANIMAPI-S1 */
     js_live_copy(S->blob, 1);
     S->used = 1;
     S->saved_ms = js_host_millis();
@@ -18969,9 +19147,13 @@ void js_live_restore(int slot)
     if (!S->used)
         return;
     js_live_copy(S->blob, 0);
+    anim_live_unpack(); /* ANIMAPI-S1 */
     waudio_live_restore(); /* WAUDIO-S1: realign ring */
     S->used = 0;
     elapsed = js_host_millis() - S->saved_ms;
+    if (elapsed)
+        anim_live_shift(elapsed); /* ANIMAPI-S1: paused
+                                     clock */
     if (elapsed) {
         for (i = 0; i < JS_MAX_TIMERS; i++)
             if (g_timers[i].active)
@@ -19000,11 +19182,14 @@ void js_live_discard(int slot)
     S = &js_live_slots[slot];
     if (!S->used)
         return;
+    anim_live_pack(); /* ANIMAPI-S1 */
     js_live_copy(js_live_tmp, 1); /* foreground aside */
     js_live_copy(S->blob, 0);     /* victim live */
+    anim_live_unpack();
     S->used = 0;
     js_end_page();                /* frees victim */
     js_live_copy(js_live_tmp, 0); /* foreground back */
+    anim_live_unpack();
     g_js_deadline = 0;
     g_js_interrupted = 0;
 }
@@ -19158,6 +19343,8 @@ void js_burst_call(void (*fn)(void *), void *arg)
               (void *)(g_js_stack + (1 << 20)));
 }
 
+static void js_noop_burst(void *arg) { (void)arg; }
+
 void js_tick(void)
 {
     int fired = 0, i;
@@ -19171,6 +19358,16 @@ void js_tick(void)
     /* WAUDIO-S1: render realtime contexts ahead of the
        virtio-snd ring */
     waudio_tick();
+    /* ANIMAPI-S1: advance animations, fire finish /
+       CSS events, repaint at ~30fps while running */
+    if (anim_tick()) {
+        /* a finished promise may have settled outside a
+           JS burst; pump the microtask queue on the JS
+           stack so .then callbacks run promptly */
+        extern void js_burst_call(void (*fn)(void *),
+                                  void *arg);
+        js_burst_call(js_noop_burst, 0);
+    }
     if (g_js_nav_set)
         return;
     /* FETCH-S1: settle requests abort() marked during

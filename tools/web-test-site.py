@@ -4846,7 +4846,7 @@ wav.addEventListener("ended", function() {
       console.log("MEDIA mp3 frozen ct=" +
         f2(mp3.currentTime) + " paused=" + mp3.paused);
       console.log("MEDIA DONE lm=" + lm);
-    }, 600);
+    }, 300);
   }, 1100);
 });
 setTimeout(function() {
@@ -38938,6 +38938,311 @@ Xq242svYeLGkWaVyDXbkrjWU8M+zw6OkotKklfGPkgmZ+YPWHYF6qd0cg6Jnxfah4HkjU9IVEGsC
 KfFnEuKqdOUKxw82+lIGCger59JBLPk1jj9Dn+lz8PaDamE7XvS3eCU/bwVwGbFygvJz6OIAhOgq
 LC97PWv6UlzlHEmXiqR0psxMaV/cHVCXNOXn8UUn9+empTKcJBYJC0VRN9hf42elQLaKPawfpK7d
 tIIUAa3Z7ZRYaKxbIG/KJ7/NL8sbywGSPoIdxX0GEBxTu2uRu4+zgQC3iveBAfGCA57wgQM=""")
+
+ANIMAPI = r"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Web Animations Page</title>
+<style>
+#box { width:100px; height:60px; background-color:rgb(0,0,255); }
+#pxbox { width:120px; height:120px; background-color:rgb(255,0,0);
+  animation: slide 400ms linear forwards; }
+@keyframes slide {
+  from { transform: translateX(0px); }
+  to { transform: translateX(300px); }
+}
+#cssbox { width:80px; height:40px; background-color:rgb(0,128,0);
+  animation: fade 4000ms linear; }
+@keyframes fade {
+  0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+#trbox { width:50px; height:40px; background-color:rgb(255,165,0);
+  opacity: 0; transition: opacity 400ms linear; }
+#trbox.on { opacity: 1; }
+</style>
+</head>
+<body>
+<h1>AnimAPI S1</h1>
+<div id="box"></div>
+<div id="cssbox"></div>
+<div id="trbox"></div>
+<div id="pxbox"></div>
+<p id="out">animapi fixture</p>
+<script>
+var pass = 0, fail = 0;
+function ck(name, cond) {
+  if (cond) pass++; else fail++;
+  console.log("AN " + name + "=" + (cond ? "ok" : "FAIL"));
+}
+function near(a, b, tol) { return Math.abs(a - b) <= tol; }
+function cs(el, prop) {
+  return getComputedStyle(el).getPropertyValue(prop);
+}
+var box = document.getElementById("box");
+ck("globals", typeof Animation === "function" &&
+   typeof KeyframeEffect === "function" &&
+   typeof box.animate === "function" &&
+   typeof document.getAnimations === "function" &&
+   typeof document.timeline.currentTime === "number");
+/* 1: linear opacity interpolation, seeked while paused */
+var a1 = box.animate([{opacity:0},{opacity:1}],
+                     {duration:1000, easing:"linear"});
+a1.pause(); a1.currentTime = 500;
+ck("interp-opacity", near(parseFloat(cs(box,"opacity")),
+                          0.5, 0.02));
+ck("playstate-paused", a1.playState === "paused");
+/* 2: ease-in midpoint ~0.315 */
+var a2 = box.animate([{opacity:0},{opacity:1}],
+                     {duration:1000, easing:"ease-in"});
+a2.pause(); a2.currentTime = 500;
+ck("easing-ease-in", near(parseFloat(cs(box,"opacity")),
+                          0.32, 0.03));
+a2.cancel();
+ck("cancel-restores", near(parseFloat(cs(box,"opacity")),
+                           0.5, 0.02));
+/* 3: cubic-bezier overshoot on width */
+var a3 = box.animate([{width:"0px"},{width:"100px"}],
+  {duration:1000, easing:"cubic-bezier(0.34,1.56,0.64,1)"});
+a3.pause(); a3.currentTime = 500;
+console.log("AN bezier-val " + cs(box,"width") + " prog=" + a3.effect.getComputedTiming().progress + " easing=" + a3.effect.getTiming().easing);
+ck("bezier-overshoot",
+   near(parseFloat(cs(box,"width")), 109, 3));
+a3.cancel();
+/* 4: steps */
+var a4 = box.animate([{opacity:0},{opacity:1}],
+                     {duration:1000, easing:"steps(4)"});
+a4.pause(); a4.currentTime = 300;
+ck("steps", near(parseFloat(cs(box,"opacity")), 0.25, 0.02));
+a4.currentTime = 999;
+ck("steps-end", near(parseFloat(cs(box,"opacity")),
+                      0.75, 0.02));
+a4.cancel();
+/* 5: linear() stops */
+var a5 = box.animate([{width:"0px"},{width:"100px"}],
+  {duration:1000, easing:"linear(0, 0.5, 0.6, 1)"});
+a5.pause(); a5.currentTime = 500;
+ck("linear-stops", near(parseFloat(cs(box,"width")), 55, 2));
+a5.cancel();
+/* 6: direction reverse + alternate */
+var a6 = box.animate([{opacity:0},{opacity:1}],
+  {duration:1000, easing:"linear", direction:"reverse"});
+a6.pause(); a6.currentTime = 250;
+ck("direction-reverse",
+   near(parseFloat(cs(box,"opacity")), 0.75, 0.02));
+a6.cancel();
+var a7 = box.animate([{opacity:0},{opacity:1}],
+  {duration:1000, easing:"linear", direction:"alternate",
+   iterations:2});
+a7.pause(); a7.currentTime = 1250;
+ck("direction-alternate",
+   near(parseFloat(cs(box,"opacity")), 0.75, 0.02));
+a7.cancel();
+/* 7: fill backwards during delay, forwards after end */
+var a8 = box.animate([{opacity:0.2},{opacity:0.8}],
+  {duration:1000, delay:500, easing:"linear",
+   fill:"both"});
+a8.pause(); a8.currentTime = 0;
+ck("fill-backwards",
+   near(parseFloat(cs(box,"opacity")), 0.2, 0.02));
+a8.currentTime = 2000;
+ck("fill-forwards",
+   near(parseFloat(cs(box,"opacity")), 0.8, 0.02));
+a8.cancel();
+/* 8: fractional iterations end state */
+var a9 = box.animate([{opacity:0},{opacity:1}],
+  {duration:1000, easing:"linear", iterations:2.5,
+   fill:"forwards"});
+a9.pause(); a9.currentTime = 9999;
+ck("iterations-fractional",
+   near(parseFloat(cs(box,"opacity")), 0.5, 0.02));
+a9.cancel();
+/* 9: composite add over underlying opacity 1... use
+      width: base 100 + animated 50 = 150 */
+var a10 = box.animate([{width:"0px"},{width:"100px"}],
+  {duration:1000, easing:"linear", composite:"add"});
+a10.pause(); a10.currentTime = 500;
+ck("composite-add", near(parseFloat(cs(box,"width")),
+                         150, 2));
+a10.cancel();
+/* 10: iterationComposite accumulate */
+var a11 = box.animate([{width:"0px"},{width:"100px"}],
+  {duration:1000, easing:"linear", iterations:3,
+   iterationComposite:"accumulate"});
+a11.pause(); a11.currentTime = 2500;
+ck("iteration-accumulate",
+   near(parseFloat(cs(box,"width")), 250, 3));
+a11.cancel();
+/* 11: keyframe offsets + per-keyframe easing */
+var a12 = box.animate(
+  [{opacity:0, offset:0, easing:"steps(1, jump-end)"},
+   {opacity:1, offset:0.5},
+   {opacity:0, offset:1}],
+  {duration:1000, easing:"linear"});
+a12.pause(); a12.currentTime = 250;
+ck("kf-offset-easing",
+   near(parseFloat(cs(box,"opacity")), 0, 0.02));
+a12.currentTime = 750;
+ck("kf-offset-mid",
+   near(parseFloat(cs(box,"opacity")), 0.5, 0.02));
+a12.cancel();
+/* 12: property-indexed keyframes */
+var a13 = box.animate({opacity:[0,1],
+                       width:["0px","200px"]},
+                      {duration:1000, easing:"linear"});
+a13.pause(); a13.currentTime = 500;
+ck("kf-property-indexed",
+   near(parseFloat(cs(box,"width")), 100, 2));
+a13.cancel();
+/* 13: color interpolation */
+var a14 = box.animate(
+  [{backgroundColor:"rgb(255, 0, 0)"},
+   {backgroundColor:"rgb(0, 0, 255)"}],
+  {duration:1000, easing:"linear"});
+a14.pause(); a14.currentTime = 500;
+ck("interp-color",
+   cs(box,"background-color") === "rgb(128, 0, 128)");
+a14.cancel();
+/* 14: transform computed matrix (translate+scale) */
+var a15 = box.animate(
+  [{transform:"translateX(0px) scale(1)"},
+   {transform:"translateX(100px) scale(2)"}],
+  {duration:1000, easing:"linear"});
+a15.pause(); a15.currentTime = 500;
+var m = cs(box,"transform");
+ck("transform-matrix", m.indexOf("matrix(1.5") === 0 &&
+   m.indexOf(", 50") > 0);
+a15.cancel();
+/* 15: KeyframeEffect + Animation constructors */
+var fx = new KeyframeEffect(box,
+  [{opacity:0},{opacity:1}],
+  {duration:800, easing:"linear", fill:"forwards"});
+ck("fx-getkeyframes", fx.getKeyframes().length === 2 &&
+   fx.getKeyframes()[1].offset === 1);
+ck("fx-gettiming", fx.getTiming().duration === 800);
+var a16 = new Animation(fx, document.timeline);
+a16.play(); a16.pause(); a16.currentTime = 400;
+ck("anim-ctor", near(parseFloat(cs(box,"opacity")),
+                     0.5, 0.02));
+ck("fx-computed-timing",
+   near(fx.getComputedTiming().progress, 0.5, 0.02) &&
+   fx.getComputedTiming().phase === "active");
+a16.finish();
+ck("anim-finish", a16.playState === "finished" &&
+   near(parseFloat(cs(box,"opacity")), 1, 0.02));
+/* 16: playbackRate + reverse */
+var a17 = box.animate([{opacity:0},{opacity:1}],
+                      {duration:1000, easing:"linear"});
+a17.pause(); a17.currentTime = 500;
+a17.playbackRate = 2;
+ck("playback-rate", a17.playbackRate === 2 &&
+   near(a17.currentTime, 500, 1));
+a17.reverse();
+ck("reverse", a17.playbackRate === -2 &&
+   a17.playState === "running");
+a17.cancel();
+ck("cancel-idle", a17.playState === "idle" &&
+   a17.currentTime === null);
+/* 17: negative delay + iterationStart */
+var a18 = box.animate([{opacity:0},{opacity:1}],
+  {duration:1000, delay:-500, easing:"linear"});
+a18.pause();
+ck("negative-delay",
+   near(parseFloat(cs(box,"opacity")), 0.5, 0.05));
+a18.cancel();
+var a19 = box.animate([{opacity:0},{opacity:1}],
+  {duration:1000, easing:"linear", iterationStart:0.5});
+a19.pause(); a19.currentTime = 0;
+ck("iteration-start",
+   near(parseFloat(cs(box,"opacity")), 0.5, 0.02));
+a19.cancel();
+/* 18: commitStyles writes inline style */
+var a20 = box.animate([{opacity:0.3},{opacity:0.3}],
+                      {duration:100, fill:"forwards"});
+a20.finish();
+a20.commitStyles();
+ck("commit-styles",
+   box.getAttribute("style") !== null &&
+   box.getAttribute("style").indexOf("opacity") >= 0);
+a20.cancel();
+box.setAttribute("style", "");
+a1.cancel();
+/* 19: CSS @keyframes animation is live + seekable */
+var cssbox = document.getElementById("cssbox");
+var cssAnims = cssbox.getAnimations();
+ck("css-anim-present", cssAnims.length >= 1 &&
+   cssAnims[0].animationName === "fade");
+if (cssAnims.length >= 1) {
+  cssAnims[0].pause();
+  cssAnims[0].currentTime = 1000;
+  ck("css-anim-seek",
+     near(parseFloat(cs(cssbox,"opacity")), 0.25, 0.03));
+  cssAnims[0].cancel();
+}
+/* 20: getAnimations document + subtree */
+ck("doc-getanimations",
+   document.getAnimations().length >= 1);
+ck("el-getanimations-subtree",
+   document.body.getAnimations({subtree:true}).length >=
+   document.getAnimations().length);
+/* async legs: realtime finish, CSS events, transition */
+var evts = [];
+var pxbox = document.getElementById("pxbox");
+pxbox.addEventListener("animationstart", function(e) {
+  evts.push("start:" + e.animationName);
+});
+pxbox.addEventListener("animationend", function(e) {
+  evts.push("end:" + e.animationName);
+});
+var trbox = document.getElementById("trbox");
+var trEvts = [];
+trbox.addEventListener("transitionrun", function(e) {
+  trEvts.push("run:" + e.propertyName);
+});
+trbox.addEventListener("transitionend", function(e) {
+  trEvts.push("end:" + e.propertyName);
+});
+var rt = box.animate([{opacity:0},{opacity:1}],
+                     {duration:300, easing:"linear",
+                      fill:"forwards"});
+var rtDone = false;
+rt.onfinish = function() { rtDone = true; };
+rt.finished.then(function() {
+  ck("realtime-finished", rtDone &&
+     rt.playState === "finished");
+  /* transition leg */
+  trbox.className = "on";
+  setTimeout(function() {
+    var ta = trbox.getAnimations();
+    if (ta.length >= 1) {
+      ta[0].pause();
+      ta[0].currentTime = 200;
+    }
+    var mid = parseFloat(cs(trbox, "opacity"));
+    console.log("AN trans-mid-val " + mid +
+                " n=" + ta.length);
+    ck("transition-mid", mid > 0.05 && mid < 0.95);
+    if (ta.length >= 1)
+      ta[0].finish();
+    setTimeout(function() {
+      ck("transition-end-value",
+         near(parseFloat(cs(trbox,"opacity")), 1, 0.02));
+      ck("transition-events",
+         trEvts.indexOf("run:opacity") >= 0 &&
+         trEvts.indexOf("end:opacity") >= 0);
+      ck("css-animation-events",
+         evts.indexOf("start:slide") >= 0 &&
+         evts.indexOf("end:slide") >= 0);
+      console.log("AN DONE pass=" + pass + " fail=" + fail);
+    }, 600);
+  }, 150);
+});
+</script>
+</body>
+</html>
+"""
+
 WAUDIO = r"""<!DOCTYPE html>
 <html>
 <head>
@@ -39461,6 +39766,7 @@ ROUTES = {
     "/webgl.html": (200, WEBGL),
     "/webgl2.html": (200, WEBGL2),
     "/waudio.html": (200, WAUDIO),
+    "/animapi.html": (200, ANIMAPI),
     "/webgpu.html": (200, WEBGPU),
     "/css10.html": (200, CSS10),
     "/disp.html": (200, DISP_HTML),

@@ -19,6 +19,7 @@ typedef unsigned long u64;
 
 #include "font_data.h"
 #include "mediadec.h"
+#include "anim.h" /* ANIMAPI-S1 */
 
 #define UI_W 1080
 #define UI_H 2400
@@ -22601,6 +22602,15 @@ struct web_cstyle {
        the subset: such a declaration is dropped, so
        from-image stands (stated). Appended last. */
     int iorient;
+    /* ANIMAPI-S1: transform (own only) + the raw
+       animation/transition declaration text the
+       cascade selected (anim.c parses it).  thas 0 =
+       none; translate px + pct of own box, scale
+       x1000, rotate millidegrees, origin pct. */
+    int thas, tdx, tdy, tdxpct, tdypct, tsx, tsy, trot;
+    int torigx, torigy;
+    char anim_spec[224];
+    char trans_spec[224];
 };
 #define WEB_STYLE_DEPTH 32
 struct web_elen {
@@ -22947,6 +22957,10 @@ struct web_frame {
        flex item. */
     int gridc;
     int gridp, gridi;
+    /* ANIMAPI-S1: the element's transform, applied to
+       the subtree paint records at finalize */
+    int thas, tdx, tdy, tdxpct, tdypct, tsx, tsy, trot;
+    int torigx, torigy;
 };
 static struct web_frame web_frames[WEB_STYLE_DEPTH];
 static int g_web_nframes;
@@ -33639,6 +33653,14 @@ struct web_cssdecl {
     struct web_garea gareas[WEB_GRID_MAXAREAS];
     struct web_gref gcol_ra, gcol_rb, grow_ra, grow_rb;
     int gcol_def, grow_def;
+    /* ANIMAPI-S1 */
+    int has_tf, thas, tdx, tdy, tdxpct, tdypct;
+    int tsx, tsy, trot;
+    int has_torig, torigx, torigy;
+    int has_anim;
+    char anim_spec[224];
+    int has_trans;
+    char trans_spec[224];
 };
 #define WEB_MAXRULES 128 /* CSS-S1: 48; CSS-S3: external
                             sheets join the same table */
@@ -33800,6 +33822,12 @@ static struct sel_desc g_sel_last; /* the element styled
                                       most recently */
 static char g_sel_last_name[20];
 static int g_sel_last_fresh;
+static int g_anim_declare; /* ANIMAPI-S1: inside a
+                              page parse */
+static int g_web_anim_css; /* ANIMAPI-S1: page uses
+                              animation/transition/
+                              @keyframes - one declare
+                              relayout after load */
 static int g_web_need_lastfix; /* a :last-child rule was
                                   added during a build-mode
                                   parse */
@@ -36287,6 +36315,155 @@ static int svg_paint_parse(const char *s, int *kind,
     return 0;
 }
 
+/* ANIMAPI-S1: integer transform parser (translate /
+   scale / rotate / matrix decomposed, skew dropped -
+   the anim.c float parser mirrors this).  Values are
+   milli-units via svg_num. */
+static int css_transform_parse(const char *val,
+                               struct web_cssdecl *d)
+{
+    const char *p = val;
+    d->thas = 0;
+    d->tdx = d->tdy = d->tdxpct = d->tdypct = 0;
+    d->tsx = d->tsy = 1000;
+    d->trot = 0;
+    if (s_eq(val, "none") || !val[0])
+        return 1;
+    while (*p) {
+        char fn[20];
+        int fi = 0, args[6], argpct[6], na = 0;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (!*p)
+            break;
+        while (*p && *p != '(' && *p != ' ' &&
+               fi < (int)sizeof fn - 1)
+            fn[fi++] = *p++;
+        fn[fi] = 0;
+        while (*p == ' ')
+            p++;
+        if (*p != '(')
+            return 0;
+        p++;
+        while (*p && *p != ')' && na < 6) {
+            int v;
+            while (*p == ' ' || *p == ',')
+                p++;
+            if (*p == ')')
+                break;
+            if (!svg_num(&p, &v))
+                return 0;
+            args[na] = v;
+            argpct[na] = 0;
+            if (*p == '%') {
+                argpct[na] = 1;
+                p++;
+            } else if (p[0] == 'p' && p[1] == 'x')
+                p += 2;
+            else if (p[0] == 'd' && p[1] == 'e' &&
+                     p[2] == 'g')
+                p += 3;
+            else if (p[0] == 'r' && p[1] == 'a' &&
+                     p[2] == 'd') {
+                args[na] = v * 57296 / 1000;
+                p += 3;
+            } else if (p[0] == 't' && p[1] == 'u' &&
+                       p[2] == 'r' && p[3] == 'n') {
+                args[na] = v * 360;
+                p += 4;
+            }
+            na++;
+        }
+        if (*p != ')')
+            return 0;
+        p++;
+        d->thas = 1;
+        if ((s_eq(fn, "translate") ||
+             s_eq(fn, "translate3d")) && na >= 1) {
+            if (argpct[0])
+                d->tdxpct += args[0] / 1000;
+            else
+                d->tdx += args[0] / 1000 * d->tsx / 1000;
+            if (na >= 2) {
+                if (argpct[1])
+                    d->tdypct += args[1] / 1000;
+                else
+                    d->tdy += args[1] / 1000 * d->tsy / 1000;
+            }
+        } else if (s_eq(fn, "translatex") && na >= 1) {
+            if (argpct[0])
+                d->tdxpct += args[0] / 1000;
+            else
+                d->tdx += args[0] / 1000 * d->tsx / 1000;
+        } else if (s_eq(fn, "translatey") && na >= 1) {
+            if (argpct[0])
+                d->tdypct += args[0] / 1000;
+            else
+                d->tdy += args[0] / 1000 * d->tsy / 1000;
+        } else if (s_eq(fn, "scale") && na >= 1) {
+            d->tsx = d->tsx * (args[0] / 1000) / 1000 +
+                     d->tsx * (args[0] % 1000) / 1000000;
+            d->tsy = d->tsy *
+                     ((na >= 2 ? args[1] : args[0]) / 1000) /
+                         1000 +
+                     d->tsy *
+                     ((na >= 2 ? args[1] : args[0]) % 1000) /
+                         1000000;
+        } else if (s_eq(fn, "scalex") && na >= 1) {
+            d->tsx = d->tsx * args[0] / 1000000;
+        } else if (s_eq(fn, "scaley") && na >= 1) {
+            d->tsy = d->tsy * args[0] / 1000000;
+        } else if ((s_eq(fn, "rotate") ||
+                    s_eq(fn, "rotatez")) && na >= 1) {
+            d->trot += args[0];
+        } else if (s_eq(fn, "matrix") && na >= 6) {
+            /* decompose: scale from column lengths
+               (integer sqrt), rotate from atan2 table
+               approximation via the a/b ratio sign -
+               exact values live in anim.c; the cascade
+               copy is the paint approximation (stated) */
+            int a = args[0], b = args[1], c = args[2],
+                dd = args[3];
+            int sx = a < 0 ? -a : a, sy = dd < 0 ? -dd : dd;
+            (void)c;
+            d->tsx = d->tsx * sx / 1000000;
+            d->tsy = d->tsy * sy / 1000000;
+            if (b > 0 && a == 0)
+                d->trot += 90000;
+            else if (b < 0 && a == 0)
+                d->trot -= 90000;
+            else if (a < 0)
+                d->trot += 180000;
+            d->tdx += args[4] / 1000;
+            d->tdy += args[5] / 1000;
+        } else if (s_eq(fn, "skewx") || s_eq(fn, "skewy") ||
+                   s_eq(fn, "skew")) {
+            /* dropped, stated */
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+/* append "prop:val;" to a spec buffer */
+static void css_spec_append(char *spec, int cap,
+                            const char *prop,
+                            const char *val)
+{
+    int n = web_slen(spec), i;
+    const char *parts[3];
+    parts[0] = prop;
+    parts[1] = ":";
+    parts[2] = val;
+    for (i = 0; i < 3; i++) {
+        const char *q = parts[i];
+        while (*q && n < cap - 2)
+            spec[n++] = *q++;
+    }
+    if (n < cap - 1)
+        spec[n++] = ';';
+    spec[n] = 0;
+}
 static void css_apply_decl(struct web_cssdecl *d,
                            const char *prop, const char *val)
 {
@@ -37494,6 +37671,99 @@ static void css_apply_decl(struct web_cssdecl *d,
             d->has_iorient = 1;
             d->iorient = 0;
         }
+    } else if (s_eq(prop, "transform")) {
+        /* ANIMAPI-S1 */
+        struct web_cssdecl tmp;
+        int z;
+        for (z = 0; z < (int)sizeof tmp; z++)
+            ((char *)&tmp)[z] = 0;
+        if (css_transform_parse(val, &tmp)) {
+            d->has_tf = 1;
+            d->thas = tmp.thas;
+            d->tdx = tmp.tdx;
+            d->tdy = tmp.tdy;
+            d->tdxpct = tmp.tdxpct;
+            d->tdypct = tmp.tdypct;
+            d->tsx = tmp.tsx;
+            d->tsy = tmp.tsy;
+            d->trot = tmp.trot;
+        }
+    } else if (s_eq(prop, "transform-origin")) {
+        /* keywords / pct / px (px stored as pct of a
+           nominal 100px box - stated approximation;
+           pct and keywords are exact) */
+        const char *p = val;
+        int axis = 0;
+        d->has_torig = 1;
+        d->torigx = 50;
+        d->torigy = 50;
+        while (*p && axis < 2) {
+            char tok[24];
+            int ti = 0, v;
+            while (*p == ' ')
+                p++;
+            if (!*p)
+                break;
+            while (*p && *p != ' ' &&
+                   ti < (int)sizeof tok - 1)
+                tok[ti++] = *p++;
+            tok[ti] = 0;
+            if (s_eq(tok, "left"))
+                d->torigx = 0;
+            else if (s_eq(tok, "right"))
+                d->torigx = 100;
+            else if (s_eq(tok, "top"))
+                d->torigy = 0;
+            else if (s_eq(tok, "bottom"))
+                d->torigy = 100;
+            else if (s_eq(tok, "center")) {
+                if (axis == 0)
+                    d->torigx = 50;
+                else
+                    d->torigy = 50;
+                axis++;
+            } else {
+                const char *q = tok;
+                if (svg_num(&q, &v)) {
+                    int pct = v / 1000;
+                    if (*q != '%')
+                        pct = v / 1000; /* px ~ pct of 100 */
+                    if (axis == 0)
+                        d->torigx = pct;
+                    else
+                        d->torigy = pct;
+                    axis++;
+                }
+            }
+        }
+    } else if (s_eq(prop, "animation") ||
+               s_eq(prop, "animation-name") ||
+               s_eq(prop, "animation-duration") ||
+               s_eq(prop, "animation-delay") ||
+               s_eq(prop, "animation-iteration-count") ||
+               s_eq(prop, "animation-direction") ||
+               s_eq(prop, "animation-fill-mode") ||
+               s_eq(prop, "animation-timing-function") ||
+               s_eq(prop, "animation-play-state")) {
+        /* ANIMAPI-S1: raw spec text for anim.c; the
+           shorthand resets the accumulated spec */
+        g_web_anim_css = 1;
+        if (s_eq(prop, "animation"))
+            d->anim_spec[0] = 0;
+        d->has_anim = 1;
+        css_spec_append(d->anim_spec,
+                        (int)sizeof d->anim_spec, prop, val);
+    } else if (s_eq(prop, "transition") ||
+               s_eq(prop, "transition-property") ||
+               s_eq(prop, "transition-duration") ||
+               s_eq(prop, "transition-delay") ||
+               s_eq(prop, "transition-timing-function")) {
+        g_web_anim_css = 1;
+        if (s_eq(prop, "transition"))
+            d->trans_spec[0] = 0;
+        d->has_trans = 1;
+        css_spec_append(d->trans_spec,
+                        (int)sizeof d->trans_spec, prop, val);
     }
 }
 
@@ -37503,7 +37773,7 @@ static void css_parse_decls(const u8 *s, int len,
     int i = 0;
     while (i < len) {
         int ps, pe, vs, ve;
-        char prop[32], val[96];
+        char prop[32], val[256]; /* ANIMAPI-S1: 96->256 */
         while (i < len && (s[i] == ' ' || s[i] == '\t' ||
                            s[i] == '\r' || s[i] == '\n' ||
                            s[i] == ';'))
@@ -38099,6 +38369,164 @@ static void css_scan_imports(const u8 *s, int len,
 }
 
 /* parse one <style> element's text into the rule table */
+/* ANIMAPI-S1: @keyframes registry.  Names are stored
+   lowercased (the declaration value path lowercases
+   too - stated).  Frames keep their raw declaration
+   text; anim.c parses values.  Caps: 16 rules, 16
+   frames each, decl text 192B per frame. */
+#define WEB_KF_MAX 16
+#define WEB_KF_FRAMES 16
+struct web_kframe {
+    int offset_milli;
+    char decls[192];
+};
+struct web_keyframes {
+    char name[48];
+    int n;
+    struct web_kframe fr[WEB_KF_FRAMES];
+};
+static struct web_keyframes web_kfs[WEB_KF_MAX];
+static int g_web_nkfs;
+static void css_keyframes_parse(const u8 *pre, int prelen,
+                                const u8 *body, int blen)
+{
+    char name[48];
+    int i = 0, slot = -1;
+    /* pre = "@keyframes name" (vendor prefixes folded
+       by the caller check) */
+    while (i < prelen && pre[i] != ' ' && pre[i] != '\t')
+        i++;
+    while (i < prelen && (pre[i] == ' ' || pre[i] == '\t'))
+        i++;
+    css_copy(name, (int)sizeof name, pre + i, prelen - i, 1);
+    if (!name[0])
+        return;
+    g_web_anim_css = 1;
+    for (i = 0; i < g_web_nkfs; i++)
+        if (s_eq(web_kfs[i].name, name))
+            slot = i;
+    if (slot < 0) {
+        if (g_web_nkfs >= WEB_KF_MAX)
+            return;
+        slot = g_web_nkfs++;
+    }
+    web_scopy(web_kfs[slot].name, name,
+              (int)sizeof web_kfs[slot].name);
+    web_kfs[slot].n = 0;
+    i = 0;
+    while (i < blen) {
+        int ps, pe, ds, de;
+        char sel[128];
+        i = css_skip_ws(body, blen, i);
+        if (i >= blen)
+            break;
+        ps = i;
+        while (i < blen && body[i] != '{' && body[i] != '}')
+            i++;
+        if (i >= blen || body[i] == '}')
+            break;
+        pe = i;
+        i++;
+        ds = i;
+        while (i < blen && body[i] != '}')
+            i++;
+        de = i;
+        if (i < blen)
+            i++;
+        css_copy(sel, (int)sizeof sel, body + ps, pe - ps, 1);
+        /* selector list: from/to/percent, comma parts */
+        {
+            int q = 0;
+            while (sel[q]) {
+                char part[32];
+                int pi = 0, off = -1;
+                while (sel[q] == ' ' || sel[q] == ',')
+                    q++;
+                if (!sel[q])
+                    break;
+                while (sel[q] && sel[q] != ',' &&
+                       pi < (int)sizeof part - 1)
+                    part[pi++] = sel[q++];
+                while (pi > 0 && part[pi - 1] == ' ')
+                    pi--;
+                part[pi] = 0;
+                if (s_eq(part, "from"))
+                    off = 0;
+                else if (s_eq(part, "to"))
+                    off = 1000;
+                else {
+                    const char *pp = part;
+                    int v;
+                    if (svg_num(&pp, &v) && *pp == '%')
+                        off = v / 100;
+                }
+                if (off >= 0 &&
+                    web_kfs[slot].n < WEB_KF_FRAMES) {
+                    struct web_kframe *F =
+                        &web_kfs[slot]
+                             .fr[web_kfs[slot].n++];
+                    int z;
+                    F->offset_milli = off;
+                    /* decls raw, ';' -> 0x01 so anim.c
+                       can split frames on ';' */
+                    css_copy(F->decls, (int)sizeof F->decls,
+                             body + ds, de - ds, 1);
+                    for (z = 0; F->decls[z]; z++)
+                        if (F->decls[z] == ';')
+                            F->decls[z] = 1;
+                }
+            }
+        }
+    }
+}
+/* anim.c host service: serialize one @keyframes rule
+   as "offset_milli|decls;..." (decls use 0x01 between
+   declarations).  Returns length or -1. */
+int dom_keyframes(const char *name, char *buf, int cap)
+{
+    int i, n = 0;
+    char lname[48];
+    css_copy(lname, (int)sizeof lname, (const u8 *)name,
+             web_slen(name), 1);
+    for (i = 0; i < g_web_nkfs; i++) {
+        int j;
+        if (!s_eq(web_kfs[i].name, lname))
+            continue;
+        for (j = 0; j < web_kfs[i].n; j++) {
+            char num[16];
+            int nl = 0, v = web_kfs[i].fr[j].offset_milli;
+            const char *d = web_kfs[i].fr[j].decls;
+            if (j && n < cap - 1)
+                buf[n++] = ';';
+            if (v == 0)
+                num[nl++] = '0';
+            else {
+                char rev[16];
+                int rl = 0;
+                while (v > 0) {
+                    rev[rl++] = (char)('0' + v % 10);
+                    v /= 10;
+                }
+                while (rl > 0)
+                    num[nl++] = rev[--rl];
+            }
+            num[nl] = 0;
+            {
+                const char *q = num;
+                while (*q && n < cap - 1)
+                    buf[n++] = *q++;
+            }
+            if (n < cap - 1)
+                buf[n++] = '|';
+            while (*d && n < cap - 1)
+                buf[n++] = *d++;
+        }
+        if (cap > 0)
+            buf[n] = 0;
+        return n;
+    }
+    return -1;
+}
 static void css_parse_sheet(const u8 *s, int len)
 {
     int i = 0;
@@ -38158,7 +38586,14 @@ static void css_parse_sheet(const u8 *s, int len)
                its query list applies under CSS-S8 evaluation;
                every other @-block (@font-face, @keyframes
                ...) is skipped whole, as before */
-            if (css_at_name(s + ps, pe - ps, "@media")) {
+            if (css_at_name(s + ps, pe - ps,
+                            "@keyframes") ||
+                css_at_name(s + ps, pe - ps,
+                            "@-webkit-keyframes")) {
+                css_keyframes_parse(s + ps, pe - ps,
+                                    s + bs, be - bs);
+            } else if (css_at_name(s + ps, pe - ps,
+                                   "@media")) {
                 if (css_media_applies(s + ps + 6, pe - ps - 6)) {
                     g_web_mq_hit++;
                     g_css_in_media++;
@@ -38229,6 +38664,7 @@ enum {
     CSP_GJITEMS, CSP_GJSELF, /* CSS-S9 */
     CSP_GTAREAS, /* GRID-S2 */
     CSP_IORIENT, /* POLISH-S1 */
+    CSP_TF, CSP_TORIG, CSP_ANIM, CSP_TRANS, /* ANIMAPI-S1 */
     CSP_N
 };
 /* CSS-S5: the font-size resolution bases for the
@@ -38524,6 +38960,33 @@ static void css_apply(struct web_cstyle *st,
         st->iorient = d->iorient;
         specs[CSP_IORIENT] = spec;
     }
+    /* ANIMAPI-S1 */
+    if (d->has_tf && spec >= specs[CSP_TF]) {
+        st->thas = d->thas;
+        st->tdx = d->tdx;
+        st->tdy = d->tdy;
+        st->tdxpct = d->tdxpct;
+        st->tdypct = d->tdypct;
+        st->tsx = d->tsx;
+        st->tsy = d->tsy;
+        st->trot = d->trot;
+        specs[CSP_TF] = spec;
+    }
+    if (d->has_torig && spec >= specs[CSP_TORIG]) {
+        st->torigx = d->torigx;
+        st->torigy = d->torigy;
+        specs[CSP_TORIG] = spec;
+    }
+    if (d->has_anim && spec >= specs[CSP_ANIM]) {
+        web_scopy(st->anim_spec, d->anim_spec,
+                  (int)sizeof st->anim_spec);
+        specs[CSP_ANIM] = spec;
+    }
+    if (d->has_trans && spec >= specs[CSP_TRANS]) {
+        web_scopy(st->trans_spec, d->trans_spec,
+                  (int)sizeof st->trans_spec);
+        specs[CSP_TRANS] = spec;
+    }
 }
 
 /* the computed style for one element: inheritance from the
@@ -38651,6 +39114,15 @@ static void web_cascade(const struct sel_ops *ops, int h,
     out->grow_span = 1;
     out->gjself = -1;
     out->bcollapse = par->bcollapse; /* TABLE-S1: inherited */
+    /* ANIMAPI-S1: transform/specs are the element's own */
+    out->thas = 0;
+    out->tdx = out->tdy = out->tdxpct = out->tdypct = 0;
+    out->tsx = out->tsy = 1000;
+    out->trot = 0;
+    out->torigx = 50;
+    out->torigy = 50;
+    out->anim_spec[0] = 0;
+    out->trans_spec[0] = 0;
     for (i = 0; i < CSP_N; i++)
         specs[i] = 0;
     if (s_eq(name, "h1"))
@@ -38682,6 +39154,121 @@ static void web_cascade(const struct sel_ops *ops, int h,
             ((char *)&d)[z] = 0;
         css_parse_decls((const u8 *)inl, web_slen(inl), &d);
         css_apply(out, &d, 1000000, specs);
+    }
+    /* ANIMAPI-S1: animated values overlay the cascade
+       (above author + inline declarations, below
+       !important which this engine does not implement -
+       stated).  Only when the DOM node is known (track
+       reparse / dom_computed); the stream first parse
+       declares nothing and the post-load declare
+       relayout starts CSS animations.  Declare (CSS
+       animation reconciliation + transition trigger
+       detection) runs only inside a page parse. */
+    if (h > 0) {
+        struct anim_vals under, ov;
+        under.has = 0;
+        under.op = out->op;
+        under.color = out->color;
+        under.bg = out->bg_own;
+        under.wpx = out->wpx;
+        under.wpct = out->wpct;
+        under.hpx = out->hpx;
+        under.hpct = out->hpct;
+        under.ohas = out->ohas;
+        under.otpx = out->otpx;
+        under.otpct = out->otpct;
+        under.obpx = out->obpx;
+        under.obpct = out->obpct;
+        under.olpx = out->olpx;
+        under.olpct = out->olpct;
+        under.orpx = out->orpx;
+        under.orpct = out->orpct;
+        under.fs1000 = out->fs1000;
+        under.mt = out->mt;
+        under.mr = out->mr;
+        under.mb = out->mb;
+        under.ml = out->ml;
+        under.pt = out->pt;
+        under.pr = out->pr;
+        under.pb = out->pb;
+        under.pl = out->pl;
+        under.ls100 = out->ls100;
+        under.vis = out->vis;
+        under.bc = out->bc;
+        under.bw = out->bw;
+        under.z = out->z;
+        under.zhas = out->zhas;
+        under.thas = out->thas;
+        under.tdx = out->tdx;
+        under.tdy = out->tdy;
+        under.tdxpct = out->tdxpct;
+        under.tdypct = out->tdypct;
+        under.tsx = out->tsx;
+        under.tsy = out->tsy;
+        under.trot = out->trot;
+        if (g_anim_declare && !g_web_in_scan)
+            anim_css_declare(h, out->anim_spec,
+                             out->trans_spec, &under);
+        anim_overlay(h, &under, &ov);
+        if (ov.has & ANV_OP)
+            out->op = ov.op;
+        if (ov.has & ANV_COLOR)
+            out->color = ov.color;
+        if (ov.has & ANV_BG) {
+            out->bg = ov.bg;
+            out->bg_own = ov.bg;
+        }
+        if (ov.has & ANV_W) {
+            out->wpx = ov.wpx;
+            out->wpct = ov.wpct;
+        }
+        if (ov.has & ANV_H) {
+            out->hpx = ov.hpx;
+            out->hpct = ov.hpct;
+        }
+        if (ov.has & (ANV_OT | ANV_OB | ANV_OL | ANV_OR)) {
+            out->ohas = ov.ohas;
+            out->otpx = ov.otpx;
+            out->otpct = ov.otpct;
+            out->obpx = ov.obpx;
+            out->obpct = ov.obpct;
+            out->olpx = ov.olpx;
+            out->olpct = ov.olpct;
+            out->orpx = ov.orpx;
+            out->orpct = ov.orpct;
+        }
+        if (ov.has & ANV_FS)
+            out->fs1000 = ov.fs1000;
+        if (ov.has & ANV_MT) out->mt = ov.mt;
+        if (ov.has & ANV_MR) out->mr = ov.mr;
+        if (ov.has & ANV_MB) out->mb = ov.mb;
+        if (ov.has & ANV_ML) out->ml = ov.ml;
+        if (ov.has & ANV_PT) out->pt = ov.pt;
+        if (ov.has & ANV_PR) out->pr = ov.pr;
+        if (ov.has & ANV_PB) out->pb = ov.pb;
+        if (ov.has & ANV_PL) out->pl = ov.pl;
+        if (ov.has & ANV_LS) out->ls100 = ov.ls100;
+        if (ov.has & ANV_VIS) out->vis = ov.vis;
+        if (ov.has & ANV_BC) out->bc = ov.bc;
+        if (ov.has & ANV_BW) {
+            out->bw = ov.bw;
+            if (ov.bw > 0)
+                out->bsolid = 1;
+        }
+        if (ov.has & ANV_Z) {
+            out->z = ov.z;
+            out->zhas = ov.zhas;
+        }
+        if (ov.has & ANV_TF) {
+            out->thas = ov.thas;
+            out->tdx = ov.tdx;
+            out->tdy = ov.tdy;
+            out->tdxpct = ov.tdxpct;
+            out->tdypct = ov.tdypct;
+            out->tsx = ov.tsx;
+            out->tsy = ov.tsy;
+            out->trot = ov.trot;
+        }
     }
     /* CSS-S5: the drawing gear follows the computed
        size by the stated mapping, the effective opacity
@@ -39210,6 +39797,167 @@ static int web_frame_finalize(struct web_frame *fr,
         P->l1 = g_web_nlines - 1;
         P->done = 1;
     }
+    /* ANIMAPI-S1: transform paint.  Translate shifts
+       the subtree records (the relative idiom); scale
+       scales box/float/table/grid geometry and line
+       offsets around transform-origin (glyphs do not
+       rescale - stated); rotate expands those records
+       to the rotated axis-aligned bounding box
+       (stated approximation).  Inline elements open no
+       frame, so their transform is computed-only. */
+    if (fr->thas) {
+        int ew = fr->box >= 0 ? web_boxes[fr->box].w
+                              : fr->cb_w;
+        int ex = fr->box >= 0 ? web_boxes[fr->box].x
+                              : fr->cb_x;
+        int eh = fr->y_last > fr->y_first &&
+                         fr->y_first >= 0
+                     ? fr->y_last - fr->y_first
+                     : fr->hspec > 0 ? fr->hspec : 0;
+        int ey = fr->y_first >= 0 ? fr->y_first : 0;
+        int ox = ex + ew * fr->torigx / 100;
+        int oy = ey + eh * fr->torigy / 100;
+        int dx = fr->tdx + ew * fr->tdxpct / 100;
+        int dy = fr->tdy + eh * fr->tdypct / 100;
+        int i3;
+        if (fr->tsx != 1000 || fr->tsy != 1000) {
+            for (i3 = fr->lfirst; i3 < g_web_nlines; i3++) {
+                struct web_line *L = &web_lines[i3];
+                int sg;
+                L->xoff = ox + (L->xoff - ox) * fr->tsx /
+                                    1000;
+                L->lw = L->lw * fr->tsx / 1000;
+                for (sg = 0; sg < L->nseg; sg++) {
+                    L->seg_x0[sg] = L->seg_x0[sg] *
+                                    fr->tsx / 1000;
+                    L->seg_x1[sg] = L->seg_x1[sg] *
+                                    fr->tsx / 1000;
+                }
+                L->gap = L->gap * fr->tsy / 1000;
+                if (L->hfix > 0)
+                    L->hfix = L->hfix * fr->tsy / 1000;
+                if (L->yfix >= 0)
+                    L->yfix = oy + (L->yfix - oy) *
+                                        fr->tsy / 1000;
+            }
+            for (i3 = fr->bfirst; i3 < g_web_nboxes; i3++) {
+                struct web_box *B = &web_boxes[i3];
+                B->x = ox + (B->x - ox) * fr->tsx / 1000;
+                B->w = B->w * fr->tsx / 1000;
+                B->etop = B->etop * fr->tsy / 1000;
+                B->ebot = B->ebot * fr->tsy / 1000;
+            }
+            for (i3 = fr->ffirst; i3 < g_web_nfloats;
+                 i3++) {
+                struct web_float *F = &web_floats[i3];
+                F->x = ox + (F->x - ox) * fr->tsx / 1000;
+                F->y = oy + (F->y - oy) * fr->tsy / 1000;
+                F->w = F->w * fr->tsx / 1000;
+                F->h = F->h * fr->tsy / 1000;
+            }
+            for (i3 = fr->tfirst; i3 < g_web_ntblboxes;
+                 i3++) {
+                struct web_tblbox *T = &web_tblboxes[i3];
+                T->x = ox + (T->x - ox) * fr->tsx / 1000;
+                T->y = oy + (T->y - oy) * fr->tsy / 1000;
+                T->w = T->w * fr->tsx / 1000;
+                T->h = T->h * fr->tsy / 1000;
+            }
+            for (i3 = fr->glfirst; i3 < g_web_ngridlines;
+                 i3++) {
+                struct web_gridline *G =
+                    &web_gridlines[i3];
+                G->x = ox + (G->x - ox) * fr->tsx / 1000;
+                G->y = oy + (G->y - oy) * fr->tsy / 1000;
+                G->w = G->w * fr->tsx / 1000;
+                G->h = G->h * fr->tsy / 1000;
+            }
+        }
+        if (fr->trot) {
+            /* |cos|/|sin| by quadrant table (millideg) */
+            static const int trig[91] = {
+                1000,1000,999,999,998,996,995,993,990,988,
+                985,982,978,974,970,966,961,956,951,946,
+                940,934,927,921,914,906,899,891,883,875,
+                866,857,848,839,829,819,809,799,788,777,
+                766,755,743,731,719,707,695,682,669,656,
+                643,629,616,602,588,574,559,545,530,515,
+                500,485,469,454,438,423,407,391,375,358,
+                342,326,309,292,276,259,242,225,208,191,
+                174,156,139,122,105,87,70,52,35,17,
+                0
+            };
+            int deg = fr->trot / 1000;
+            int c, sn;
+            while (deg < 0)
+                deg += 360;
+            deg %= 360;
+            if (deg <= 90) {
+                c = trig[deg];
+                sn = trig[90 - deg];
+            } else if (deg <= 180) {
+                c = trig[180 - deg];
+                sn = trig[deg - 90];
+            } else if (deg <= 270) {
+                c = trig[deg - 180];
+                sn = trig[270 - deg];
+            } else {
+                c = trig[360 - deg];
+                sn = trig[deg - 270];
+            }
+            for (i3 = fr->bfirst; i3 < g_web_nboxes; i3++) {
+                struct web_box *B = &web_boxes[i3];
+                int nw = (B->w * c + eh * sn) / 1000;
+                B->x -= (nw - B->w) / 2;
+                B->w = nw;
+            }
+            for (i3 = fr->ffirst; i3 < g_web_nfloats;
+                 i3++) {
+                struct web_float *F = &web_floats[i3];
+                int nw = (F->w * c + F->h * sn) / 1000;
+                int nh = (F->w * sn + F->h * c) / 1000;
+                F->x -= (nw - F->w) / 2;
+                F->y -= (nh - F->h) / 2;
+                F->w = nw;
+                F->h = nh;
+            }
+            for (i3 = fr->tfirst; i3 < g_web_ntblboxes;
+                 i3++) {
+                struct web_tblbox *T = &web_tblboxes[i3];
+                int nw = (T->w * c + T->h * sn) / 1000;
+                int nh = (T->w * sn + T->h * c) / 1000;
+                T->x -= (nw - T->w) / 2;
+                T->y -= (nh - T->h) / 2;
+                T->w = nw;
+                T->h = nh;
+            }
+        }
+        if (dx || dy) {
+            for (i3 = fr->lfirst; i3 < g_web_nlines; i3++) {
+                web_lines[i3].pdx += dx;
+                web_lines[i3].pdy += dy;
+            }
+            for (i3 = fr->bfirst; i3 < g_web_nboxes; i3++) {
+                web_boxes[i3].pdx += dx;
+                web_boxes[i3].pdy += dy;
+            }
+            for (i3 = fr->ffirst; i3 < g_web_nfloats;
+                 i3++) {
+                web_floats[i3].pdx += dx;
+                web_floats[i3].pdy += dy;
+            }
+            for (i3 = fr->tfirst; i3 < g_web_ntblboxes;
+                 i3++) {
+                web_tblboxes[i3].pdx += dx;
+                web_tblboxes[i3].pdy += dy;
+            }
+            for (i3 = fr->glfirst; i3 < g_web_ngridlines;
+                 i3++) {
+                web_gridlines[i3].pdx += dx;
+                web_gridlines[i3].pdy += dy;
+            }
+        }
+    }
     /* MARGIN-S1: this frame's effective bottom margin
        and its propagation to the parent frame (whose
        bottom collapse-through may consume it at its own
@@ -39369,6 +40117,17 @@ static void web_frame_push(const char *name,
     fr->gridc = -1; /* CSS-S9 */
     fr->gridp = -1;
     fr->gridi = -1;
+    /* ANIMAPI-S1 */
+    fr->thas = st->thas;
+    fr->tdx = st->tdx;
+    fr->tdy = st->tdy;
+    fr->tdxpct = st->tdxpct;
+    fr->tdypct = st->tdypct;
+    fr->tsx = st->tsx;
+    fr->tsy = st->tsy;
+    fr->trot = st->trot;
+    fr->torigx = st->torigx;
+    fr->torigy = st->torigy;
     fr->lfirst = g_web_nlines;
     fr->bfirst = g_web_nboxes;
     fr->ffirst = g_web_nfloats;
@@ -47925,6 +48684,8 @@ static int g_dom_mode;    /* 1 build (fresh page), 2 track
 static int g_dom_reparse; /* web_parse is a relayout */
 static int g_dom_dirty;   /* a mutation awaits a relayout */
 static int g_dom_relaying; /* inside web_dom_relayout */
+static int g_dom_quiet; /* ANIMAPI-S1: animation tick
+                           relayout - no markers */
 static int g_dom_track_ok;
 static int g_dom_cursor;  /* track mode: last bound node */
 static int g_dom_tree_full;
@@ -49530,6 +50291,106 @@ int dom_computed(int n, const char *prop, char *buf,
             return cs_str(buf, cap, "auto");
         return cs_px(buf, cap,
                      web_resolve_len(px, pct, tgt_cb));
+    } else if (s_eq(prop, "transform")) {
+        /* ANIMAPI-S1: matrix() computed form (the
+           browser serialization); translate pct folds
+           against the content width basis */
+        char tmp[32];
+        char *p = buf, *end = buf + cap - 1;
+        int a, b, c, d, e, f;
+        if (!st.thas)
+            return cs_str(buf, cap, "none");
+        /* cos/sin millideg table by degree */
+        {
+            static const int trig[91] = {
+                1000,1000,999,999,998,996,995,993,990,988,
+                985,982,978,974,970,966,961,956,951,946,
+                940,934,927,921,914,906,899,891,883,875,
+                866,857,848,839,829,819,809,799,788,777,
+                766,755,743,731,719,707,695,682,669,656,
+                643,629,616,602,588,574,559,545,530,515,
+                500,485,469,454,438,423,407,391,375,358,
+                342,326,309,292,276,259,242,225,208,191,
+                174,156,139,122,105,87,70,52,35,17,
+                0
+            };
+            int deg = st.trot / 1000, cs, sn, sgn_c = 1,
+                sgn_s = 1;
+            while (deg < 0)
+                deg += 360;
+            deg %= 360;
+            if (deg <= 90) {
+                cs = trig[deg];
+                sn = trig[90 - deg];
+            } else if (deg <= 180) {
+                cs = trig[180 - deg];
+                sn = trig[deg - 90];
+                sgn_c = -1;
+            } else if (deg <= 270) {
+                cs = trig[deg - 180];
+                sn = trig[270 - deg];
+                sgn_c = -1;
+                sgn_s = -1;
+            } else {
+                cs = trig[360 - deg];
+                sn = trig[deg - 270];
+                sgn_s = -1;
+            }
+            cs *= sgn_c;
+            sn *= sgn_s;
+            a = st.tsx * cs / 1000;
+            b = st.tsx * sn / 1000;
+            c = -st.tsy * sn / 1000;
+            d = st.tsy * cs / 1000;
+        }
+        e = st.tdx + tgt_cb * st.tdxpct / 100;
+        f = st.tdy + tgt_cb * st.tdypct / 100;
+        p = cs_cat(p, end, "matrix(");
+        {
+            int vals[6];
+            int vi;
+            vals[0] = a;
+            vals[1] = b;
+            vals[2] = c;
+            vals[3] = d;
+            vals[4] = e * 1000;
+            vals[5] = f * 1000;
+            for (vi = 0; vi < 6; vi++) {
+                if (vi)
+                    p = cs_cat(p, end, ", ");
+                if (cs_hund(tmp, (int)sizeof tmp,
+                            vals[vi] / 10) == 0)
+                    p = cs_cat(p, end, tmp);
+            }
+        }
+        p = cs_cat(p, end, ")");
+        *p = 0;
+        return 0;
+    } else if (s_eq(prop, "transform-origin")) {
+        char tmp[32];
+        char *p = buf, *end = buf + cap - 1;
+        if (cs_hund(tmp, (int)sizeof tmp,
+                    tgt_cb * st.torigx) == 0)
+            p = cs_cat(p, end, tmp);
+        p = cs_cat(p, end, "px ");
+        if (cs_hund(tmp, (int)sizeof tmp,
+                    tgt_cb * st.torigy) == 0)
+            p = cs_cat(p, end, tmp);
+        p = cs_cat(p, end, "px");
+        *p = 0;
+        return 0;
+    } else if (s_eq(prop, "animation") ||
+               s_eq(prop, "animation-name") ||
+               s_eq(prop, "transition") ||
+               s_eq(prop, "transition-property")) {
+        /* ANIMAPI-S1: the selected spec text (shorthand
+           form as authored; longhand serialization is
+           the raw spec - stated) */
+        const char *spec =
+            (prop[0] == 'a') ? st.anim_spec : st.trans_spec;
+        if (!spec[0])
+            return cs_str(buf, cap, "none");
+        return cs_str(buf, cap, spec);
     } else {
         return -1;
     }
@@ -58301,14 +59162,17 @@ static void web_dom_relayout(void)
         g_web_selopen = sv_selopen;
     for (i = 0; i < g_dom_ncons; i++)
         web_console_line(dom_cons_kind[i], dom_cons_text[i]);
-    u_puts("UI DOM relayout lines=");
-    u_dec((u64)g_web_nlines);
-    u_puts(" nodes=");
-    u_dec((u64)g_dom_nnodes);
-    u_putc('\n');
+    if (!g_dom_quiet) {
+        u_puts("UI DOM relayout lines=");
+        u_dec((u64)g_web_nlines);
+        u_puts(" nodes=");
+        u_dec((u64)g_dom_nnodes);
+        u_putc('\n');
+    }
     web_dom_mark_elems();
     if (g_web_state == 1) {
-        web_dump_text();
+        if (!g_dom_quiet)
+            web_dump_text();
         if (g_state == STATE_APP &&
             app_at(g_app)->page == 25) {
             draw_browser();
@@ -58336,6 +59200,17 @@ void js_host_after_burst(void)
             present();
         }
     }
+}
+
+/* ANIMAPI-S1: animation tick relayout (quiet: no
+   markers/dump, just geometry + present) */
+void anim_host_relayout(void)
+{
+    if (g_dom_relaying || g_dom_nnodes <= 1)
+        return;
+    g_dom_quiet = 1;
+    web_dom_relayout();
+    g_dom_quiet = 0;
 }
 
 /* CSS-S2: the layout geometry report (initial loads
@@ -58492,6 +59367,8 @@ static void web_pos_fixup(void)
 static void web_layout_markers(void)
 {
     static int tops[WEB_MAXLINES];
+    if (g_dom_quiet)
+        return; /* ANIMAPI-S1 tick relayout */
     int i, ry = 0;
     for (i = 0; i < g_web_nlines; i++) {
         struct web_line *L = &web_lines[i];
@@ -63769,6 +64646,11 @@ static void web_parse(const u8 *s, int len)
     g_web_mgn_thru = 0;
     g_web_extcss = 0;
     g_web_nrules = 0;
+    g_web_nkfs = 0; /* ANIMAPI-S1: sheets re-register */
+    if (!g_dom_reparse)
+        g_web_anim_css = 0;
+    g_anim_declare = 1;
+    anim_css_begin();
     g_web_dyn_rules = 0; /* CSS-S10: recounted per parse */
     if (!g_dom_reparse) {
         /* a fresh page starts with no touch/focus state
@@ -64878,6 +65760,8 @@ static void web_parse(const u8 *s, int len)
     }
     g_sel_active = 0; /* CSS-S4: the stream bookkeeping is
                          a parse-time mechanism only */
+    g_anim_declare = 0; /* ANIMAPI-S1 */
+    anim_css_end();
 }
 
 static void web_dump_text(void)
@@ -66319,6 +67203,13 @@ static void web_load_m(const char *url, int method,
             if (lastfix && g_dom_nnodes > 1)
                 web_dom_relayout();
         }
+        /* ANIMAPI-S1: the stream first parse cannot
+           declare CSS animations/transitions (no node
+           identity); one track relayout declares them
+           and baselines transition values.  Only pages
+           using animation CSS pay for it. */
+        if (g_web_anim_css && g_dom_nnodes > 1)
+            web_dom_relayout();
         web_fetch_images();
         svg_rerender_images(); /* SVG-S2 <image> pixels */
         /* MEDIA-S1: fetch + decode <audio> sources
