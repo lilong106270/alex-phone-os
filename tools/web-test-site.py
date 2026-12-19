@@ -38939,6 +38939,442 @@ KfFnEuKqdOUKxw82+lIGCger59JBLPk1jj9Dn+lz8PaDamE7XvS3eCU/bwVwGbFygvJz6OIAhOgq
 LC97PWv6UlzlHEmXiqR0psxMaV/cHVCXNOXn8UUn9+empTKcJBYJC0VRN9hf42elQLaKPawfpK7d
 tIIUAa3Z7ZRYaKxbIG/KJ7/NL8sbywGSPoIdxX0GEBxTu2uRu4+zgQC3iveBAfGCA57wgQM=""")
 
+WORKER_MAIN_JS = r"""
+importScripts('/worker-lib.js');
+self.onmessage = async function (e) {
+  var d = e.data;
+  if (d.cmd === 'primes') {
+    var n = d.n, cnt = 0, i, j, prime;
+    for (i = 2; i <= n; i++) {
+      prime = true;
+      for (j = 2; j * j <= i; j++)
+        if (i % j === 0) { prime = false; break; }
+      if (prime) cnt++;
+    }
+    postMessage({cmd: 'primes', count: cnt});
+  } else if (d.cmd === 'echo') {
+    postMessage({cmd: 'echo', v: d.v});
+  } else if (d.cmd === 'blobtext') {
+    var t = await d.blob.text();
+    postMessage({cmd: 'blobtext', text: t,
+                 name: d.blob.name || '',
+                 type: d.blob.type, size: d.blob.size});
+  } else if (d.cmd === 'sumbuf') {
+    var u = new Uint8Array(d.buf), s = 0;
+    for (var k = 0; k < u.length; k++) s += u[k];
+    postMessage({cmd: 'sumbuf', sum: s});
+  } else if (d.cmd === 'lib') {
+    postMessage({cmd: 'lib', v: libDouble(libAnswer)});
+  } else if (d.cmd === 'meta') {
+    postMessage({cmd: 'meta', name: self.name,
+                 href: location.href,
+                 ua: navigator.userAgent,
+                 hasFetch: typeof fetch,
+                 hasWasm: typeof WebAssembly,
+                 isSelf: self === globalThis});
+  } else if (d.cmd === 'timer') {
+    setTimeout(function () {
+      postMessage({cmd: 'timer', v: 'fired'});
+    }, 30);
+  } else if (d.cmd === 'fetch') {
+    var r = await fetch('/worker-lib.js');
+    var t2 = await r.text();
+    postMessage({cmd: 'fetch', status: r.status,
+                 has: t2.indexOf('libAnswer') >= 0});
+  } else if (d.cmd === 'port') {
+    var p = (e.ports && e.ports[0]) || d.port;
+    p.onmessage = function (ev) {
+      p.postMessage('pong:' + ev.data);
+    };
+    postMessage({cmd: 'port-ready'});
+  } else if (d.cmd === 'sab') {
+    var i32 = new Int32Array(d.sab);
+    var old = Atomics.add(i32, 0, 35);
+    Atomics.store(i32, 1, 99);
+    postMessage({cmd: 'sab', old: old,
+                 now: Atomics.load(i32, 0)});
+  } else if (d.cmd === 'nested') {
+    var nw = new Worker('/worker-nested.js');
+    nw.onmessage = function (ev) {
+      postMessage({cmd: 'nested', v: ev.data});
+      nw.terminate();
+    };
+    nw.postMessage(d.v);
+  } else if (d.cmd === 'throw') {
+    throw new Error('boom-handler');
+  } else if (d.cmd === 'close') {
+    postMessage({cmd: 'closing'});
+    close();
+  } else if (d.cmd === 'ping') {
+    postMessage({cmd: 'pong', v: d.v});
+  }
+};
+"""
+
+WORKER_LIB_JS = r"""
+var libAnswer = 42;
+function libDouble(x) { return x * 2; }
+"""
+
+WORKER_NESTED_JS = r"""
+self.onmessage = function (e) {
+  postMessage('nested:' + (e.data * 3));
+};
+"""
+
+WORKER_SHARED_JS = r"""
+var count = 0;
+self.onconnect = function (e) {
+  var p = e.ports[0];
+  p.onmessage = function (ev) {
+    if (ev.data.cmd === 'inc') {
+      count++;
+      p.postMessage({cmd: 'count', count: count});
+    } else if (ev.data.cmd === 'who') {
+      p.postMessage({cmd: 'who', name: self.name,
+                     count: count});
+    }
+  };
+};
+"""
+
+WORKER_THROW_JS = r"""
+throw new Error('boom-init');
+"""
+
+WORKER = r"""<!DOCTYPE html>
+<html><head><title>Worker Page</title></head>
+<body><h1>WORKER S1</h1><p id="out">worker fixture</p>
+<script>
+function log(s) { console.log("WK " + s); }
+function ck(name, cond) { log(name + "=" + (cond ? "ok" : "FAIL")); }
+function done() {
+  document.getElementById("out").textContent = "worker done";
+  log("DONE");
+}
+function nextMsg(obj) {
+  return new Promise(function (res) {
+    var prev = obj.onmessage;
+    obj.onmessage = function (e) {
+      obj.onmessage = prev;
+      res(e.data);
+    };
+  });
+}
+function nextErr(obj) {
+  return new Promise(function (res) {
+    var prev = obj.onerror;
+    obj.onerror = function (e) {
+      obj.onerror = prev;
+      res(e);
+    };
+  });
+}
+function sleep(ms) {
+  return new Promise(function (r) { setTimeout(r, ms); });
+}
+async function main() {
+  ck("globals", typeof Worker === "function" &&
+     typeof SharedWorker === "function" &&
+     typeof MessageChannel === "function" &&
+     typeof MessagePort === "function" &&
+     typeof structuredClone === "function" &&
+     typeof SharedArrayBuffer === "function" &&
+     typeof Atomics === "object");
+  var w = new Worker("/worker-main.js", {name: "fx-main"});
+  w.postMessage({cmd: "primes", n: 100000});
+  var r = await nextMsg(w);
+  ck("compute", r.cmd === "primes" && r.count === 9592);
+  var shared = {x: 5};
+  var cyc = {a: 1};
+  cyc.self = cyc;
+  var v = {
+    n: 3.5, s: "hi", b: true, u: undefined, nil: null,
+    nan: NaN, inf: Infinity, neg: -0, big: 9007199254740993n,
+    date: new Date(1700000000000), re: /ab+c/gi,
+    map: new Map([["k", 7]]), set: new Set([1, 2, 2]),
+    arr: [1, "two", [3]], u8: new Uint8Array([9, 8, 7]),
+    f64: new Float64Array([1.25]), dv: null,
+    p: shared, q: shared, cyc: cyc
+  };
+  var ab = new ArrayBuffer(4);
+  new Uint8Array(ab).set([1, 2, 3, 4]);
+  v.dv = new DataView(ab, 1, 2);
+  v.ab = ab;
+  w.postMessage({cmd: "echo", v: v});
+  r = await nextMsg(w);
+  var e = r.v;
+  ck("clone-scalars", e.n === 3.5 && e.s === "hi" &&
+     e.b === true && "u" in e && e.u === undefined &&
+     e.nil === null && isNaN(e.nan) && e.inf === Infinity &&
+     1 / e.neg === -Infinity &&
+     e.big === 9007199254740993n);
+  ck("clone-types", e.date instanceof Date &&
+     e.date.getTime() === 1700000000000 &&
+     e.re instanceof RegExp && e.re.source === "ab+c" &&
+     e.re.flags === "gi" && e.map instanceof Map &&
+     e.map.get("k") === 7 && e.set instanceof Set &&
+     e.set.size === 2 && e.arr[2][0] === 3 &&
+     e.u8 instanceof Uint8Array && e.u8[0] === 9 &&
+     e.f64[0] === 1.25 && e.dv instanceof DataView &&
+     e.dv.getUint8(0) === 2 && e.ab.byteLength === 4 &&
+     e.dv.buffer === e.ab);
+  ck("clone-refs", e.p === e.q && e.p.x === 5 &&
+     e.cyc.self === e.cyc && e.cyc.a === 1);
+  w.postMessage({cmd: "blobtext",
+                 blob: new File(["file-body"], "note.txt",
+                                {type: "text/plain"})});
+  r = await nextMsg(w);
+  ck("clone-file", r.text === "file-body" &&
+     r.name === "note.txt" && r.type === "text/plain" &&
+     r.size === 9);
+  var buf = new ArrayBuffer(8);
+  new Uint8Array(buf).set([1, 2, 3, 4, 5, 6, 7, 8]);
+  w.postMessage({cmd: "sumbuf", buf: buf}, [buf]);
+  ck("transfer-detach", buf.byteLength === 0);
+  r = await nextMsg(w);
+  ck("transfer-value", r.sum === 36);
+  w.postMessage({cmd: "lib"});
+  r = await nextMsg(w);
+  ck("importscripts", r.v === 84);
+  w.postMessage({cmd: "meta"});
+  r = await nextMsg(w);
+  ck("meta", r.name === "fx-main" &&
+     r.href.indexOf("/worker-main.js") > 0 &&
+     r.ua.length > 0 && r.hasFetch === "function" &&
+     r.hasWasm === "undefined" && r.isSelf === true);
+  w.postMessage({cmd: "timer"});
+  r = await nextMsg(w);
+  ck("worker-timer", r.v === "fired");
+  w.postMessage({cmd: "fetch"});
+  r = await nextMsg(w);
+  ck("worker-fetch", r.status === 200 && r.has === true);
+  var ch0 = new MessageChannel();
+  var p0 = nextMsg(ch0.port1);
+  ch0.port2.postMessage("hello-channel");
+  ck("channel", (await p0) === "hello-channel");
+  var ch = new MessageChannel();
+  w.postMessage({cmd: "port", port: ch.port2}, [ch.port2]);
+  r = await nextMsg(w);
+  var pp = nextMsg(ch.port1);
+  ch.port1.postMessage("ping");
+  ck("port-transfer", r.cmd === "port-ready" &&
+     (await pp) === "pong:ping");
+  var code = "self.onmessage=function(e){" +
+    "postMessage('blob:'+e.data);};";
+  var burl = URL.createObjectURL(
+    new Blob([code], {type: "text/javascript"}));
+  var bw = new Worker(burl);
+  URL.revokeObjectURL(burl);
+  bw.postMessage(21);
+  ck("blob-worker", (await nextMsg(bw)) === "blob:21");
+  bw.terminate();
+  var dw = new Worker("data:text/javascript," +
+    encodeURIComponent(code.replace("blob:", "data:")));
+  dw.postMessage(22);
+  ck("data-worker", (await nextMsg(dw)) === "data:22");
+  dw.terminate();
+  var s1 = new SharedWorker("/worker-shared.js", "fx");
+  var sp1 = nextMsg(s1.port);
+  s1.port.postMessage({cmd: "inc"});
+  r = await sp1;
+  var s2 = new SharedWorker("/worker-shared.js",
+                            {name: "fx"});
+  var sp2 = nextMsg(s2.port);
+  s2.port.postMessage({cmd: "inc"});
+  var r2 = await sp2;
+  ck("shared", r.count === 1 && r2.count === 2);
+  var sp3 = nextMsg(s1.port);
+  s1.port.postMessage({cmd: "who"});
+  r = await sp3;
+  ck("shared-meta", r.name === "fx" && r.count === 2);
+  var sab = new SharedArrayBuffer(16);
+  var i32 = new Int32Array(sab);
+  Atomics.store(i32, 0, 7);
+  w.postMessage({cmd: "sab", sab: sab});
+  r = await nextMsg(w);
+  ck("sab-shared", r.old === 7 && r.now === 42 &&
+     Atomics.load(i32, 0) === 42 &&
+     Atomics.load(i32, 1) === 99);
+  ck("atomics-wait",
+     Atomics.wait(i32, 0, 42, 10) === "timed-out" &&
+     Atomics.wait(i32, 0, 1, 10) === "not-equal" &&
+     Atomics.notify(i32, 0) === 0);
+  var waitThrew = false;
+  try { Atomics.wait(i32, 0, 42); }
+  catch (ex) { waitThrew = true; }
+  ck("atomics-wait-inf", waitThrew);
+  w.postMessage({cmd: "nested", v: 14});
+  r = await nextMsg(w);
+  ck("nested", r.v === "nested:42");
+  var sc = structuredClone({d: new Date(5),
+                            m: new Map([[1, 2]])});
+  ck("structuredclone", sc.d.getTime() === 5 &&
+     sc.m.get(1) === 2);
+  var dcErr = "";
+  try { w.postMessage(function () {}); }
+  catch (ex) { dcErr = ex.name; }
+  var dc2 = "";
+  try {
+    var chx = new MessageChannel();
+    w.postMessage({p: chx.port1});
+  } catch (ex) { dc2 = ex.name; }
+  ck("dataclone", dcErr === "DataCloneError" &&
+     dc2 === "DataCloneError");
+  var xo = "";
+  try { new Worker("http://127.0.0.1:8131/worker-main.js"); }
+  catch (ex) { xo = ex.name; }
+  ck("cross-origin", xo === "SecurityError");
+  var mod = "";
+  try { new Worker("/worker-main.js", {type: "module"}); }
+  catch (ex) { mod = ex.name; }
+  ck("module", mod === "TypeError");
+  var w404 = new Worker("/worker-nope.js");
+  var e404 = await nextErr(w404);
+  ck("err-404", e404.type === "error" &&
+     e404.message.indexOf("failed") >= 0);
+  var wth = new Worker("/worker-throw.js");
+  var eth = await nextErr(wth);
+  ck("err-init", eth.message.indexOf("boom-init") >= 0);
+  var eh = nextErr(w);
+  w.postMessage({cmd: "throw"});
+  var ehh = await eh;
+  ck("err-handler", ehh.message.indexOf("boom-handler") >= 0);
+  w.postMessage({cmd: "ping", v: "alive"});
+  r = await nextMsg(w);
+  ck("alive-after-error", r.v === "alive");
+  var cw = new Worker("/worker-main.js");
+  cw.postMessage({cmd: "close"});
+  r = await nextMsg(cw);
+  var closedReply = false;
+  cw.onmessage = function () { closedReply = true; };
+  cw.postMessage({cmd: "ping", v: "x"});
+  await sleep(400);
+  ck("close", r.cmd === "closing" && !closedReply);
+  var tw = new Worker("/worker-main.js");
+  tw.postMessage({cmd: "ping", v: "first"});
+  r = await nextMsg(tw);
+  tw.terminate();
+  var termReply = false;
+  tw.onmessage = function () { termReply = true; };
+  tw.postMessage({cmd: "ping", v: "second"});
+  await sleep(400);
+  ck("terminate", r.v === "first" && !termReply);
+  w.terminate();
+  document.getElementById("out").textContent =
+    "worker fixture done";
+  done();
+}
+main().catch(function (e) {
+  log("chain=FAIL " + (e && e.name) + " " + (e && e.message));
+  done();
+});
+</script></body></html>
+"""
+
+WORKER_DEMO_JS = r"""
+var count = 0, i = 2, N = 200000;
+function chunk() {
+  var end = Math.min(i + 20000, N + 1);
+  for (; i < end; i++) {
+    var prime = true;
+    for (var j = 2; j * j <= i; j++)
+      if (i % j === 0) { prime = false; break; }
+    if (prime) count++;
+  }
+  postMessage({type: 'progress', pct: Math.round(i * 100 / N),
+               count: count});
+  if (i <= N) setTimeout(chunk, 120);
+  else postMessage({type: 'done', count: count});
+}
+self.onmessage = function (e) {
+  if (e.data === 'go') chunk();
+  else if (e.data && e.data.cmd === 'sab') {
+    var i32 = new Int32Array(e.data.sab);
+    Atomics.add(i32, 0, 35);
+    postMessage({type: 'sab', v: Atomics.load(i32, 0)});
+  }
+};
+"""
+
+WORKER_DEMO = r"""<!DOCTYPE html>
+<html><head><title>Worker Demo</title>
+<style>
+body { font-family: sans-serif; background: #10141f;
+       color: #e8ecf4; margin: 0; padding: 28px; }
+h1 { font-size: 40px; margin: 8px 0 4px 0; }
+.sub { color: #8fa3c8; font-size: 20px; margin-bottom: 24px; }
+.card { background: #1a2133; border-radius: 18px;
+        padding: 20px 22px; margin-bottom: 18px; }
+.lab { color: #8fa3c8; font-size: 17px; }
+.val { font-size: 30px; margin-top: 6px; }
+.bar { height: 18px; background: #0a0e18; border-radius: 9px;
+       margin-top: 14px; }
+.fill { height: 18px; width: 0%; background: #4da3ff;
+        border-radius: 9px; }
+</style></head>
+<body>
+<h1>Web Workers</h1>
+<div class="sub">Alex Phone OS - WORKER-S1</div>
+<div class="card"><div class="lab">Dedicated Worker: primes to 200000</div>
+<div class="val" id="primes">starting...</div>
+<div class="bar"><div class="fill" id="fill"></div></div></div>
+<div class="card"><div class="lab">SharedWorker counter (two clients)</div>
+<div class="val" id="shared">-</div></div>
+<div class="card"><div class="lab">SharedArrayBuffer + Atomics</div>
+<div class="val" id="sab">-</div></div>
+<div class="card"><div class="lab">MessageChannel port transfer</div>
+<div class="val" id="chan">-</div></div>
+<script>
+function set(id, t) {
+  document.getElementById(id).textContent = t;
+}
+var w = new Worker("/worker-demo.js");
+var sab = new SharedArrayBuffer(8);
+var i32 = new Int32Array(sab);
+Atomics.store(i32, 0, 7);
+w.onmessage = function (e) {
+  var d = e.data;
+  if (d.type === "progress") {
+    set("primes", d.pct + "%  (" + d.count + " primes)");
+    document.getElementById("fill").style.width = d.pct + "%";
+  } else if (d.type === "done") {
+    set("primes", "done: " + d.count + " primes");
+    document.getElementById("fill").style.width = "100%";
+    w.postMessage({cmd: "sab", sab: sab});
+  } else if (d.type === "sab") {
+    set("sab", "7 + 35 = " + Atomics.load(i32, 0) +
+        " (shared memory)");
+    console.log("WKDEMO done");
+  }
+};
+w.postMessage("go");
+var s1 = new SharedWorker("/worker-shared.js", "demo");
+var s2 = new SharedWorker("/worker-shared.js", "demo");
+var got = [];
+function onShared(e) {
+  got.push(e.data.count);
+  set("shared", "client counts: " + got.join(", "));
+}
+s1.port.onmessage = onShared;
+s2.port.onmessage = onShared;
+s1.port.postMessage({cmd: "inc"});
+setTimeout(function () {
+  s2.port.postMessage({cmd: "inc"});
+}, 900);
+var ch = new MessageChannel();
+ch.port1.onmessage = function (e) {
+  set("chan", "ping -> " + e.data);
+};
+var cw = new Worker("/worker-main.js");
+cw.onmessage = function () {
+  ch.port1.postMessage("ping");
+};
+cw.postMessage({cmd: "port", port: ch.port2}, [ch.port2]);
+console.log("WKDEMO start");
+</script></body></html>
+"""
+
 OPFS = r"""<!DOCTYPE html>
 <html><head><title>OPFS Page</title></head>
 <body><h1>OPFS S1</h1><p id="out">opfs fixture</p>
@@ -40230,6 +40666,14 @@ ROUTES = {
     "/animapi.html": (200, ANIMAPI),
     "/opfs.html": (200, OPFS),
     "/opfs-demo.html": (200, OPFS_DEMO),
+    "/worker.html": (200, WORKER),
+    "/worker-demo.html": (200, WORKER_DEMO),
+    "/worker-main.js": (200, WORKER_MAIN_JS),
+    "/worker-lib.js": (200, WORKER_LIB_JS),
+    "/worker-nested.js": (200, WORKER_NESTED_JS),
+    "/worker-shared.js": (200, WORKER_SHARED_JS),
+    "/worker-throw.js": (200, WORKER_THROW_JS),
+    "/worker-demo.js": (200, WORKER_DEMO_JS),
     "/webgpu.html": (200, WEBGPU),
     "/css10.html": (200, CSS10),
     "/disp.html": (200, DISP_HTML),

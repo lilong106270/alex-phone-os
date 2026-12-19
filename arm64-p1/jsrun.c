@@ -1943,6 +1943,15 @@ extern void *wasm_live_table(int *size);
 extern void rtc_install(JSContext *ctx, JSValue glob);
 extern void rtc_end_page(void);
 extern void rtc_tick(void);
+/* WORKER-S1: Web Workers subset (worker.c) */
+extern void worker_install(JSContext *ctx, JSRuntime *rt,
+                           JSValue glob, const char *page_url);
+extern void worker_end_page(void);
+extern void worker_tick(void);
+extern void *worker_live_table(int *size);
+extern int wk_blob_url_register(const unsigned char *data,
+                                int len, const char *type);
+extern void wk_blob_url_revoke(int id);
 /* H3-S1: WebTransport + loopback H3 origin (h3.c) */
 extern void h3_install(JSContext *ctx, JSValue glob);
 extern void h3_end_page(void);
@@ -4659,6 +4668,35 @@ static void js_file_install(JSContext *ctx, JSValue glob)
                       JS_DupValue(ctx, proto));
     JS_SetPropertyStr(ctx, glob, "File", ctor);
     /* JS_SetClassProto takes ownership: do not free */
+}
+/* WORKER-S1: page Blob/File bridge for structured clone */
+int js_blob_info_c(JSValueConst v, const unsigned char **data,
+                   size_t *len, char *type, int tcap,
+                   char *name, int ncap, int *is_file)
+{
+    struct js_blob *b = js_blob_of(v);
+    if (!b)
+        return 0;
+    *data = b->data;
+    *len = b->len;
+    js_scopy(type, b->type, tcap);
+    js_scopy(name, b->name, ncap);
+    *is_file = b->is_file;
+    return 1;
+}
+JSValue js_blob_make_c(JSContext *ctx,
+                       const unsigned char *data, size_t len,
+                       const char *type, const char *name,
+                       int is_file)
+{
+    unsigned char *copy =
+        (unsigned char *)malloc(len ? len : 1);
+    if (!copy)
+        return JS_ThrowOutOfMemory(ctx);
+    memcpy(copy, data, len);
+    if (is_file && g_file_class_id)
+        return js_file_wrap(ctx, copy, len, type, name);
+    return js_blob_wrap(ctx, copy, len, type);
 }
 
 /* minimal PNG encoder: RGBA8, filter-none rows, zlib
@@ -8152,11 +8190,20 @@ static JSValue js_url_create_object_url(
                  "blob:alexphone-ms-%d", m->id);
         return JS_NewString(ctx, buf);
     }
-    if (JS_GetOpaque(argv[0], g_blob_class_id)) {
-        snprintf(buf, sizeof buf,
-                 "blob:alexphone-blob-%d",
-                 ++g_blob_url_seq);
-        return JS_NewString(ctx, buf);
+    {
+        struct js_blob *b = js_blob_of(argv[0]);
+        if (b) {
+            /* WORKER-S1: retain the bytes so a Worker can
+               load from the blob: URL */
+            int id = wk_blob_url_register(
+                b->data, (int)b->len, b->type);
+            if (id < 0)
+                return JS_ThrowRangeError(
+                    ctx, "too many blob URLs");
+            snprintf(buf, sizeof buf,
+                     "blob:alexphone-blob-%d", id);
+            return JS_NewString(ctx, buf);
+        }
     }
     return JS_ThrowTypeError(
         ctx, "createObjectURL: MediaSource/Blob only");
@@ -8165,12 +8212,26 @@ static JSValue js_url_revoke_object_url(
     JSContext *ctx, JSValueConst t, int argc,
     JSValueConst *argv)
 {
-    (void)ctx;
     (void)t;
-    (void)argc;
-    (void)argv;
     /* revoking does not detach an attached source
-       (the spec rule); blob URLs are not retained */
+       (the spec rule); WORKER-S1 blob bytes are dropped */
+    if (argc > 0) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s) {
+            static const char pre[] =
+                "blob:alexphone-blob-";
+            int i = 0, id = 0;
+            while (pre[i] && s[i] == pre[i])
+                i++;
+            if (!pre[i]) {
+                while (s[i] >= '0' && s[i] <= '9')
+                    id = id * 10 + (s[i++] - '0');
+                if (id > 0)
+                    wk_blob_url_revoke(id);
+            }
+            JS_FreeCString(ctx, s);
+        }
+    }
     return JS_UNDEFINED;
 }
 
@@ -19709,6 +19770,8 @@ static void js_install_globals(JSContext *ctx)
         anim_install(ctx, glob);
         /* OPFS-S1: navigator.storage + File */
         opfs_install(ctx, glob, nav);
+        /* WORKER-S1: Worker/SharedWorker/MessageChannel */
+        worker_install(ctx, g_rt, glob, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -21109,6 +21172,7 @@ void js_end_page(void)
         waudio_end_page(); /* WAUDIO-S1 */
         anim_end_page(); /* ANIMAPI-S1 */
         webgpu_end_page(g_ctx); /* WEBGPU-S1 */
+        worker_end_page(); /* WORKER-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -21193,6 +21257,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* WEBGPU-S1 table, filled at first save */
     { 0, 0 }, /* WAUDIO-S1 table, filled at first save */
     { 0, 0 }, /* ANIMAPI-S1 table, filled at first save */
+    { 0, 0 }, /* WORKER-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -21209,32 +21274,36 @@ static int js_live_total(void)
     int i, off = 0;
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
+    if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
+        js_live_ents[JS_LIVE_NENT - 4].ptr =
+            webgpu_live_table(
+                &js_live_ents[JS_LIVE_NENT - 4].size);
+    if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
+        js_live_ents[JS_LIVE_NENT - 8].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            rtc_live_table(
-                &js_live_ents[JS_LIVE_NENT - 5].size);
-    if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
-        js_live_ents[JS_LIVE_NENT - 4].ptr =
             rtc_evq_table(
-                &js_live_ents[JS_LIVE_NENT - 4].size);
+                &js_live_ents[JS_LIVE_NENT - 5].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -21527,6 +21596,11 @@ void js_tick(void)
     js_net_cancel_drain();
     /* XHR-S1: settle XHRs whose timeout has elapsed */
     js_net_timeout_drain();
+    /* WORKER-S1: cooperative worker tasks (init, message
+       delivery, worker timers) */
+    worker_tick();
+    if (g_js_nav_set)
+        return;
     for (i = 0; i < JS_MAX_TIMERS && fired < 16; i++) {
         struct js_timer *t = &g_timers[i];
         struct js_call_job job;
