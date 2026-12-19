@@ -1880,6 +1880,13 @@ extern void rtc_tick(void);
 extern void h3_install(JSContext *ctx, JSValue glob);
 extern void h3_end_page(void);
 extern void h3_tick(void);
+/* WAUDIO-S1: Web Audio subset (waudio.c) */
+extern void waudio_install(JSContext *ctx, JSValue glob);
+extern void waudio_end_page(void);
+extern void waudio_tick(void);
+extern void *waudio_live_table(int *size);
+extern void waudio_live_save(void);
+extern void waudio_live_restore(void);
 extern void *rtc_live_table(int *size);
 extern void *rtc_evq_table(int *size);
 int js_deadline_exceeded(void)
@@ -17381,6 +17388,8 @@ static void js_install_globals(JSContext *ctx)
         rtc_install(ctx, glob);
         /* H3-S1: WebTransport */
         h3_install(ctx, glob);
+        /* WAUDIO-S1: Web Audio API subset */
+        waudio_install(ctx, glob);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -18778,6 +18787,7 @@ void js_end_page(void)
         js_sw_end_page(); /* SW-S1 */
         rtc_end_page(); /* RTC-S1 */
         h3_end_page(); /* H3-S1 */
+        waudio_end_page(); /* WAUDIO-S1 */
         webgpu_end_page(g_ctx); /* WEBGPU-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
@@ -18860,6 +18870,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* RTC-S1 table, filled at first save */
     { 0, 0 }, /* RTC-S1 event queue, filled at first save */
     { 0, 0 }, /* WEBGPU-S1 table, filled at first save */
+    { 0, 0 }, /* WAUDIO-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -18876,24 +18887,28 @@ static int js_live_total(void)
     int i, off = 0;
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
+    if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
+        js_live_ents[JS_LIVE_NENT - 2].ptr =
+            webgpu_live_table(
+                &js_live_ents[JS_LIVE_NENT - 2].size);
+    if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
+        js_live_ents[JS_LIVE_NENT - 6].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            rtc_live_table(
-                &js_live_ents[JS_LIVE_NENT - 3].size);
-    if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
-        js_live_ents[JS_LIVE_NENT - 2].ptr =
             rtc_evq_table(
-                &js_live_ents[JS_LIVE_NENT - 2].size);
+                &js_live_ents[JS_LIVE_NENT - 3].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -18935,6 +18950,7 @@ void js_live_save(int slot)
         js_host_marker("live blob too small");
         return;
     }
+    waudio_live_save(); /* WAUDIO-S1: stop TX ring */
     js_live_copy(S->blob, 1);
     S->used = 1;
     S->saved_ms = js_host_millis();
@@ -18953,6 +18969,7 @@ void js_live_restore(int slot)
     if (!S->used)
         return;
     js_live_copy(S->blob, 0);
+    waudio_live_restore(); /* WAUDIO-S1: realign ring */
     S->used = 0;
     elapsed = js_host_millis() - S->saved_ms;
     if (elapsed) {
@@ -19151,6 +19168,9 @@ void js_tick(void)
     rtc_tick();
     /* H3-S1: advance WebTransport + loopback origin */
     h3_tick();
+    /* WAUDIO-S1: render realtime contexts ahead of the
+       virtio-snd ring */
+    waudio_tick();
     if (g_js_nav_set)
         return;
     /* FETCH-S1: settle requests abort() marked during

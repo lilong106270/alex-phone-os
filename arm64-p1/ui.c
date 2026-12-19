@@ -11156,7 +11156,8 @@ static int g_snd_tx_mode;  /* TX engine state owned by the
                               1 tone, 2 clip playback,
                               3 alarm ring, 4 countdown beep
                               (AUDIO-S2), 5 melody (MUSIC-S1),
-                              6 web media element (MEDIA-S1) */
+                              6 web media element (MEDIA-S1),
+                              7 Web Audio ring (WAUDIO-S1) */
 static int snd_tone_start(void);
 static int snd_alarm_start(void); /* AUDIO-S2 */
 static void snd_alarm_stop(void); /* AUDIO-S2 */
@@ -72530,6 +72531,8 @@ static int g_snd_tx_bytes;  /* payload bytes queued */
 static int g_snd_tx_off;    /* staging offset of period 0 */
 static int g_snd_tx_next;   /* next period index to post (streaming) */
 static int g_snd_tx_slot_frame[SND_NBUF]; /* period in each TX slot */
+static const u8 *g_wa_ring; /* WAUDIO-S1 ring base */
+static int g_wa_ring_n;     /* WAUDIO-S1 ring periods */
 /* RX engine state */
 static int g_snd_rx_active, g_snd_rx_paused, g_snd_rx_posted;
 static int g_snd_rx_len;    /* captured bytes in staging */
@@ -72805,6 +72808,9 @@ static int snd_tx_begin(const u8 *src, int total, int mode)
     /* stream: at most SND_NBUF periods in flight; snd_poll
        refills each slot as its period completes */
     first = nbuf < SND_NBUF ? nbuf : SND_NBUF;
+    if (mode == 7 && first > 2)
+        first = 2; /* WAUDIO-S1: 2 in flight, render
+                      ahead covers the refill */
     for (i = 0; i < first; i++) {
         int len = total - i * SND_PERIOD;
         if (len > SND_PERIOD)
@@ -73250,7 +73256,19 @@ static void snd_poll(void)
                         n / 2);
             }
             /* refill the freed slot with the next period */
-            if (g_snd_tx_next * SND_PERIOD < g_snd_tx_bytes) {
+            if (g_snd_tx_mode == 7) {
+                /* WAUDIO-S1: circular ring, never drains;
+                   waudio_host_stop ends the stream */
+                int f = g_snd_tx_next++;
+                snd_tx_post(slot,
+                            g_wa_ring +
+                                (f % g_wa_ring_n) *
+                                    SND_PERIOD,
+                            SND_PERIOD);
+                g_snd_tx_slot_frame[slot] = f;
+                g_snd_tx_posted++;
+            } else if (g_snd_tx_next * SND_PERIOD <
+                       g_snd_tx_bytes) {
                 int f = g_snd_tx_next++;
                 int n = g_snd_tx_bytes - f * SND_PERIOD;
                 if (n > SND_PERIOD)
@@ -73317,6 +73335,55 @@ static void snd_poll(void)
 static int snd_present(void)
 {
     return g_snd_ok;
+}
+
+/* ---------- WAUDIO-S1 bridge (waudio.c) ----------
+   Realtime AudioContext destination on the TX pipe:
+   mode 7 plays a circular ring of SND_PERIOD periods
+   rendered ahead by waudio.c; snd_poll refills each
+   freed slot with the next ring period, so the stream
+   never drains on its own.  One TX owner at a time,
+   same as every other mode: begin fails while the pipe
+   is busy and waudio.c retries from its tick. */
+int waudio_host_present(void)
+{
+    return g_snd_ok && g_snd_out >= 0;
+}
+int waudio_host_begin(const short *buf, int nperiods)
+{
+    if (g_snd_tx_mode)
+        return -1;
+    g_wa_ring = (const u8 *)buf;
+    g_wa_ring_n = nperiods;
+    if (snd_tx_begin((const u8 *)buf,
+                     nperiods * SND_PERIOD, 7) != 0)
+        return -1;
+    g_snd_tx_bytes = 0x7f000000; /* never drains */
+    u_puts("UI SND waudio start periods=");
+    u_dec((u64)nperiods);
+    u_putc('\n');
+    return 0;
+}
+int waudio_host_played(void)
+{
+    if (g_snd_tx_mode != 7)
+        return -1;
+    return g_snd_tx_done;
+}
+void waudio_host_stop(void)
+{
+    if (g_snd_tx_mode != 7)
+        return;
+    g_snd_tx_mode = 0;
+    snd_stream_op(SND_R_PCM_STOP, (u32)g_snd_out);
+    snd_stream_op(SND_R_PCM_RELEASE, (u32)g_snd_out);
+    u_puts("UI SND waudio stop frames=");
+    u_dec((u64)g_snd_tx_done);
+    u_putc('\n');
+}
+int waudio_host_vol_amp(void)
+{
+    return vol_amp();
 }
 
 /* ---------- device bring-up ---------- */

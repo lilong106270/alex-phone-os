@@ -38938,6 +38938,396 @@ Xq242svYeLGkWaVyDXbkrjWU8M+zw6OkotKklfGPkgmZ+YPWHYF6qd0cg6Jnxfah4HkjU9IVEGsC
 KfFnEuKqdOUKxw82+lIGCger59JBLPk1jj9Dn+lz8PaDamE7XvS3eCU/bwVwGbFygvJz6OIAhOgq
 LC97PWv6UlzlHEmXiqR0psxMaV/cHVCXNOXn8UUn9+empTKcJBYJC0VRN9hf42elQLaKPawfpK7d
 tIIUAa3Z7ZRYaKxbIG/KJ7/NL8sbywGSPoIdxX0GEBxTu2uRu4+zgQC3iveBAfGCA57wgQM=""")
+WAUDIO = r"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Web Audio Page</title>
+</head>
+<body>
+<h1>Web Audio S1</h1>
+<p id="out">waudio fixture</p>
+<p>waudio end</p>
+<script>
+var pass = 0, fail = 0;
+function ck(name, cond) {
+  if (cond) pass++; else fail++;
+  console.log("WA " + name + "=" + (cond ? "ok" : "FAIL"));
+}
+function rms(d, a, b) {
+  var s = 0, i;
+  for (i = a; i < b; i++) s += d[i] * d[i];
+  return Math.sqrt(s / (b - a));
+}
+function peak(d, a, b) {
+  var m = 0, i;
+  for (i = a; i < b; i++)
+    if (Math.abs(d[i]) > m) m = Math.abs(d[i]);
+  return m;
+}
+function throwsName(fn, name) {
+  try { fn(); } catch (e) { return e.name === name; }
+  return false;
+}
+ck("globals", typeof AudioContext === "function" &&
+   typeof OfflineAudioContext === "function" &&
+   typeof GainNode === "function" &&
+   typeof OscillatorNode === "function");
+ck("absent-worklet", throwsName(function() {
+     new AudioWorkletNode();
+   }, "NotSupportedError"));
+
+/* offline legs run sequentially via promise chain */
+var chain = Promise.resolve();
+function leg(fn) {
+  chain = chain.then(fn).catch(function(e) {
+    console.log("WA leg-error " + (e && e.message));
+    ck("leg-error", false);
+  });
+}
+
+/* 1: sine + linear gain ramp envelope */
+leg(function() {
+  var oc = new OfflineAudioContext(1, 8000, 8000);
+  var osc = oc.createOscillator();
+  osc.frequency.value = 440;
+  var g = oc.createGain();
+  g.gain.setValueAtTime(0, 0);
+  g.gain.linearRampToValueAtTime(1, 1);
+  osc.connect(g); g.connect(oc.destination);
+  osc.start(0);
+  return oc.startRendering().then(function(buf) {
+    var d = buf.getChannelData(0);
+    ck("ramp-shape", buf.length === 8000 &&
+       buf.sampleRate === 8000 &&
+       buf.numberOfChannels === 1);
+    ck("ramp-early-quiet", rms(d, 0, 800) < 0.08);
+    ck("ramp-late-loud", rms(d, 7200, 8000) > 0.55 &&
+       rms(d, 7200, 8000) < 0.78);
+    ck("ramp-peak", peak(d, 7200, 8000) > 0.85);
+  });
+});
+
+/* 2: biquad lowpass passes 100 Hz, stops 3000 Hz */
+leg(function() {
+  function render(freq) {
+    var oc = new OfflineAudioContext(1, 8000, 8000);
+    var osc = oc.createOscillator();
+    osc.frequency.value = freq;
+    var f = oc.createBiquadFilter();
+    f.type = "lowpass";
+    f.frequency.value = 500;
+    osc.connect(f); f.connect(oc.destination);
+    osc.start(0);
+    return oc.startRendering();
+  }
+  return render(100).then(function(b1) {
+    ck("lp-pass", rms(b1.getChannelData(0), 4000, 8000)
+       > 0.55);
+    return render(3000);
+  }).then(function(b2) {
+    ck("lp-stop", rms(b2.getChannelData(0), 4000, 8000)
+       < 0.06);
+  });
+});
+
+/* 3: delay feedback echoes 1 / 0.5 / 0.25 */
+leg(function() {
+  var oc = new OfflineAudioContext(1, 8000, 8000);
+  var buf = oc.createBuffer(1, 8000, 8000);
+  buf.getChannelData(0)[0] = 1;
+  var src = oc.createBufferSource();
+  src.buffer = buf;
+  var dl = oc.createDelay(1);
+  dl.delayTime.value = 0.1;
+  var fb = oc.createGain();
+  fb.gain.value = 0.5;
+  src.connect(oc.destination);
+  src.connect(dl);
+  dl.connect(fb); fb.connect(dl);
+  dl.connect(oc.destination);
+  src.start(0);
+  return oc.startRendering().then(function(b) {
+    var d = b.getChannelData(0);
+    ck("delay-echo", Math.abs(d[0] - 1) < 0.05 &&
+       Math.abs(d[800] - 1) < 0.08 &&
+       Math.abs(d[1600] - 0.5) < 0.08 &&
+       Math.abs(d[2400] - 0.25) < 0.08);
+  });
+});
+
+/* 4: analyser FFT peak at 1000 Hz */
+leg(function() {
+  var oc = new OfflineAudioContext(1, 8000, 8000);
+  var osc = oc.createOscillator();
+  osc.frequency.value = 1000;
+  var an = oc.createAnalyser();
+  an.fftSize = 2048;
+  osc.connect(an); an.connect(oc.destination);
+  osc.start(0);
+  return oc.startRendering().then(function() {
+    var mags = new Float32Array(an.frequencyBinCount);
+    var i, best = 0;
+    an.getFloatFrequencyData(mags);
+    for (i = 1; i < mags.length; i++)
+      if (mags[i] > mags[best]) best = i;
+    ck("analyser-peak", Math.abs(best - 256) <= 2);
+    ck("analyser-bins", an.frequencyBinCount === 1024);
+  });
+});
+
+/* 5: compressor tames a hot sine */
+leg(function() {
+  var oc = new OfflineAudioContext(1, 8000, 8000);
+  var osc = oc.createOscillator();
+  var g = oc.createGain();
+  g.gain.value = 2;
+  var comp = oc.createDynamicsCompressor();
+  osc.connect(g); g.connect(comp);
+  comp.connect(oc.destination);
+  osc.start(0);
+  return oc.startRendering().then(function(b) {
+    var d = b.getChannelData(0);
+    ck("comp-rms", rms(d, 6000, 8000) < 0.45);
+    ck("comp-reduction", comp.reduction < -8);
+  });
+});
+
+/* 6: stereo panner full left */
+leg(function() {
+  var oc = new OfflineAudioContext(2, 4000, 8000);
+  var osc = oc.createOscillator();
+  var p = oc.createStereoPanner();
+  p.pan.value = -1;
+  osc.connect(p); p.connect(oc.destination);
+  osc.start(0);
+  return oc.startRendering().then(function(b) {
+    ck("pan-left",
+       rms(b.getChannelData(0), 0, 4000) > 0.55 &&
+       rms(b.getChannelData(1), 0, 4000) < 0.02);
+  });
+});
+
+/* 7: buffer source loop + playbackRate 2 */
+leg(function() {
+  var oc = new OfflineAudioContext(1, 4000, 8000);
+  var buf = oc.createBuffer(1, 800, 8000);
+  var d = buf.getChannelData(0), i;
+  for (i = 0; i < 800; i++)
+    d[i] = Math.sin(2 * Math.PI * 200 * i / 8000);
+  var src = oc.createBufferSource();
+  src.buffer = buf;
+  src.loop = true;
+  src.playbackRate.value = 2;
+  src.connect(oc.destination);
+  src.start(0);
+  return oc.startRendering().then(function(b) {
+    var o = b.getChannelData(0), cross = 0;
+    for (i = 1; i < 4000; i++)
+      if ((o[i - 1] < 0) !== (o[i] < 0)) cross++;
+    ck("bufsrc-loop-rate", cross > 360 && cross < 440);
+  });
+});
+
+/* 8: LFO into gain.gain (param connect) */
+leg(function() {
+  var oc = new OfflineAudioContext(1, 8000, 8000);
+  var carrier = oc.createOscillator();
+  carrier.frequency.value = 440;
+  var lfo = oc.createOscillator();
+  lfo.frequency.value = 5;
+  var g = oc.createGain();
+  g.gain.value = 0;
+  lfo.connect(g.gain);
+  carrier.connect(g); g.connect(oc.destination);
+  carrier.start(0); lfo.start(0);
+  return oc.startRendering().then(function(b) {
+    var r = rms(b.getChannelData(0), 0, 8000);
+    ck("lfo-param", r > 0.35 && r < 0.65);
+  });
+});
+
+/* 9: convolver moving average + waveshaper */
+leg(function() {
+  var oc = new OfflineAudioContext(1, 800, 8000);
+  var buf = oc.createBuffer(1, 800, 8000);
+  buf.getChannelData(0)[0] = 1;
+  var src = oc.createBufferSource();
+  src.buffer = buf;
+  var conv = oc.createConvolver();
+  var ir = oc.createBuffer(1, 4, 8000);
+  var id = ir.getChannelData(0);
+  id[0] = id[1] = id[2] = id[3] = 0.25;
+  conv.buffer = ir;
+  conv.normalize = false;
+  src.connect(conv); conv.connect(oc.destination);
+  src.start(0);
+  return oc.startRendering().then(function(b) {
+    var d = b.getChannelData(0);
+    ck("convolver", Math.abs(d[0] - 0.25) < 0.03 &&
+       Math.abs(d[3] - 0.25) < 0.03 &&
+       Math.abs(d[10]) < 0.03);
+    var oc2 = new OfflineAudioContext(1, 800, 8000);
+    var cs = oc2.createConstantSource();
+    cs.offset.value = 1;
+    var sh = oc2.createWaveShaper();
+    sh.curve = new Float32Array([-0.9, -0.3, 0.3, 0.9]);
+    cs.connect(sh); sh.connect(oc2.destination);
+    cs.start(0);
+    return oc2.startRendering();
+  }).then(function(b2) {
+    ck("waveshaper",
+       Math.abs(b2.getChannelData(0)[400] - 0.9) < 0.03);
+  });
+});
+
+/* 10: panner inverse distance */
+leg(function() {
+  var oc = new OfflineAudioContext(2, 4000, 8000);
+  var osc = oc.createOscillator();
+  var p = oc.createPanner();
+  p.positionX.value = 10;
+  osc.connect(p); p.connect(oc.destination);
+  osc.start(0);
+  return oc.startRendering().then(function(b) {
+    var l = rms(b.getChannelData(0), 0, 4000);
+    var r = rms(b.getChannelData(1), 0, 4000);
+    var m = Math.max(l, r);
+    ck("panner-dist", m > 0.04 && m < 0.11);
+  });
+});
+
+/* 11: exponential ramp + error legs */
+leg(function() {
+  var oc = new OfflineAudioContext(1, 8000, 8000);
+  var cs = oc.createConstantSource();
+  var g = oc.createGain();
+  g.gain.setValueAtTime(1, 0);
+  g.gain.exponentialRampToValueAtTime(0.01, 1);
+  cs.connect(g); g.connect(oc.destination);
+  cs.start(0);
+  ck("err-exp-zero", throwsName(function() {
+       g.gain.exponentialRampToValueAtTime(0, 2);
+     }, "RangeError"));
+  ck("err-start-twice", throwsName(function() {
+       cs.start(0);
+     }, "InvalidStateError"));
+  var an = oc.createAnalyser();
+  ck("err-fft-size", throwsName(function() {
+       an.fftSize = 1000;
+     }, "IndexSizeError"));
+  return oc.startRendering().then(function(b) {
+    var d = b.getChannelData(0);
+    ck("exp-ramp", d[100] > 0.85 && d[7900] < 0.05);
+  });
+});
+
+/* 12: offline suspend/resume */
+leg(function() {
+  var oc = new OfflineAudioContext(1, 8000, 8000);
+  var osc = oc.createOscillator();
+  osc.connect(oc.destination);
+  osc.start(0);
+  var sawSuspend = false;
+  oc.suspend(0.5).then(function() {
+    sawSuspend = Math.abs(oc.currentTime - 0.5) < 0.05;
+    oc.resume();
+  });
+  return oc.startRendering().then(function(b) {
+    ck("offline-suspend", sawSuspend &&
+       rms(b.getChannelData(0), 0, 8000) > 0.55);
+  });
+});
+
+/* 13: decodeAudioData on a JS-built WAV */
+leg(function() {
+  var oc = new OfflineAudioContext(1, 800, 8000);
+  var n = 2000, bytes = 44 + n * 2;
+  var ab = new ArrayBuffer(bytes);
+  var v = new DataView(ab);
+  var i;
+  function wstr(off, s) {
+    for (var j = 0; j < s.length; j++)
+      v.setUint8(off + j, s.charCodeAt(j));
+  }
+  wstr(0, "RIFF"); v.setUint32(4, bytes - 8, true);
+  wstr(8, "WAVE"); wstr(12, "fmt ");
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true);
+  v.setUint32(24, 8000, true);
+  v.setUint32(28, 16000, true);
+  v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  wstr(36, "data"); v.setUint32(40, n * 2, true);
+  for (i = 0; i < n; i++)
+    v.setInt16(44 + i * 2,
+               Math.round(20000 *
+                 Math.sin(2 * Math.PI * 440 * i / 8000)),
+               true);
+  return oc.decodeAudioData(ab).then(function(buf) {
+    ck("decode-wav", buf.length === 2000 &&
+       buf.sampleRate === 8000 &&
+       rms(buf.getChannelData(0), 0, 2000) > 0.35);
+  });
+});
+
+/* 14: realtime context on the virtio-snd pipe */
+leg(function() {
+  return new Promise(function(resolve) {
+    var ctx = new AudioContext();
+    ck("rt-rate", ctx.sampleRate === 8000);
+    ck("rt-state", ctx.state === "running");
+    var osc = ctx.createOscillator();
+    osc.frequency.value = 660;
+    var g = ctx.createGain();
+    g.gain.value = 0.5;
+    osc.connect(g); g.connect(ctx.destination);
+    var ended = false, stateChanges = 0;
+    osc.onended = function() { ended = true; };
+    ctx.onstatechange = function() { stateChanges++; };
+    osc.start();
+    setTimeout(function() {
+      var t1 = ctx.currentTime;
+      ck("rt-clock", t1 > 0.4);
+      ctx.suspend().then(function() {
+        ck("rt-suspended", ctx.state === "suspended");
+        var t2 = ctx.currentTime;
+        setTimeout(function() {
+          ck("rt-frozen",
+             Math.abs(ctx.currentTime - t2) < 0.01);
+          ctx.resume().then(function() {
+            setTimeout(function() {
+              ck("rt-resumed",
+                 ctx.currentTime > t2 + 0.2);
+              osc.stop();
+              setTimeout(function() {
+                ck("rt-ended", ended);
+                ctx.close().then(function() {
+                  ck("rt-closed",
+                     ctx.state === "closed" &&
+                     stateChanges >= 2);
+                  resolve();
+                });
+              }, 1200);
+            }, 1400);
+          });
+        }, 800);
+      });
+    }, 2000);
+  });
+});
+
+chain.then(function() {
+  document.getElementById("out").textContent =
+    "WAUDIO pass=" + pass + " fail=" + fail;
+  console.log("WA DONE pass=" + pass + " fail=" + fail);
+});
+</script>
+</body>
+</html>
+"""
+
 ROUTES = {
     "/": (200, INDEX),
     "/media.html": (200, MEDIA),
@@ -39070,6 +39460,7 @@ ROUTES = {
     "/exifgal.html": (200, EXIFGAL),
     "/webgl.html": (200, WEBGL),
     "/webgl2.html": (200, WEBGL2),
+    "/waudio.html": (200, WAUDIO),
     "/webgpu.html": (200, WEBGPU),
     "/css10.html": (200, CSS10),
     "/disp.html": (200, DISP_HTML),
