@@ -25981,6 +25981,252 @@ def main_idb():
     return rc
 
 
+
+def main_opfs():
+    """OPFS-S1: Origin Private File System + IDB cursors
+    + blocked/versionchange (IDB-S1 residuals).
+
+    Two boots on one fresh 64 MiB disk; sites on :8130
+    and :8131 are two origins serving /opfs.html:
+    - boot 1 p=1 (8130): 31 checks - storage globals,
+      root/dir/file handles + instanceof, createWritable
+      write/seek/truncate, getFile File/Blob surface,
+      keepExistingData + write-object forms, keys/
+      values/entries async iteration, resolve/isSameEntry/
+      queryPermission, NotFound/TypeMismatch/bad-name,
+      removeEntry nonempty + recursive, sync access
+      handle read/write/getSize/truncate/flush/close,
+      estimate (quota 8176)/persist/persisted, buffer
+      cap + serialized-state quota rejection; IDB
+      cursors next/prev(range)/index/nextunique/
+      prevunique/openKeyCursor/continue(key)/advance/
+      update/delete/readonly-update; blocked +
+      versionchange on upgrade open and deleteDatabase
+      (order vc,blocked,up / vc,blocked with null
+      newVersion). Serial: opfs KV write-through and
+      exactly one quota marker (path=big2.txt).
+    - p=x (8131): empty root under second origin,
+      writes own.txt. p=3 (8130): own file intact,
+      own.txt invisible.
+    - boot 2 same disk: UI LOAD opfs ents=4 files=3 and
+      UI LOAD idb dbs=1 recs=5; p=2 files + cursor-db
+      records persisted; p=y (8131) own.txt persisted.
+    Evidence: logs/parallel-opfs{,-boot2}-serial.log,
+    results/parallel-opfs-{page,boot2}.png.
+    """
+    tag = "parallel-opfs"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    sitelog2 = os.path.join(ROOT, "logs", f"{tag}-site2.log")
+    for p in (proxylog, sitelog, sitelog2):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "opfs-disk.img")
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+    cur_log = [log1]
+
+    def log_from(off, path):
+        try:
+            with open(path, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off, cur_log[0]):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(cur_log[0])
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(cur_log[0], off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != "OPFS Page":
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def phase(typed, ph, want_ok):
+        off = nav(typed)
+        if not wait_marker(off, f"UI JS log OP{ph} DONE"):
+            raise RuntimeError(f"phase {ph}: DONE missing")
+        chunk = log_from(off, cur_log[0])
+        fails = [ln for ln in chunk.splitlines()
+                 if ln.startswith(f"UI JS log OP{ph} ")
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"phase {ph} failures: "
+                               f"{fails}")
+        oks = sum(1 for ln in chunk.splitlines()
+                  if ln.startswith(f"UI JS log OP{ph} ")
+                  and ln.endswith("=ok"))
+        if oks != want_ok:
+            raise RuntimeError(f"phase {ph}: {oks} ok "
+                               f"lines, want {want_ok}")
+        steps.append(f"phase {ph}: {oks} checks ok")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    try:
+        proxy = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-proxy.py"),
+             proxylog, "8126"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog, "8130"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        site2 = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tools",
+                                          "web-test-site.py"),
+             sitelog2, "8131"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs = [proxy, site, site2]
+        for port, name in ((8126, "web proxy"),
+                           (8130, "test site"),
+                           (8131, "test site 2")):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1",
+                                              port),
+                                             timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(f"{name} did not "
+                                           "come up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + sites :8130/:8131 up")
+
+        # ---------- boot 1 ----------
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI STORE fmt", 60, log1):
+            raise RuntimeError("boot1: store did not format")
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("boot1: never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+        phase("127.0.0.1:8130/opfs.html?p=1", "1", 31)
+        if log_count("UI SAVE key=opfs", log1) < 1:
+            raise RuntimeError("no opfs write-through")
+        steps.append("opfs KV write-through on serial")
+        if log_count("UI OPFS quota origin="
+                     "http://127.0.0.1:8130 path=big2.txt",
+                     log1) != 1:
+            raise RuntimeError("quota markers != 1")
+        steps.append("one quota marker with origin+db")
+        shot("parallel-opfs-page")
+
+        phase("127.0.0.1:8131/opfs.html?p=x", "x", 1)
+        phase("127.0.0.1:8130/opfs.html?p=3", "3", 1)
+        stop_qemu(qemu, qmp)
+        qemu = None
+
+        # ---------- boot 2: persistence ----------
+        cur_log[0] = log2
+        qemu, qmp = start_qemu(log2, net=True, disk=disk)
+        if not wait_serial("UI LOAD opfs ents=4 files=3",
+                           60, log2):
+            raise RuntimeError("boot2: opfs reload "
+                               "marker missing/wrong")
+        steps.append("boot2: UI LOAD opfs ents=4 files=3")
+        if not wait_serial("UI LOAD idb dbs=1 recs=5",
+                           60, log2):
+            raise RuntimeError("boot2: idb reload "
+                               "marker missing/wrong")
+        steps.append("boot2: UI LOAD idb dbs=1 recs=5")
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("boot2: never READY")
+        open_home_app(qmp, log2, "browser")
+        time.sleep(0.6)
+        phase("127.0.0.1:8130/opfs.html?p=2", "2", 2)
+        phase("127.0.0.1:8131/opfs.html?p=y", "y", 1)
+        shot("parallel-opfs-boot2")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    print("UI DRIVE OPFS " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 def main_canvas():
     """CANVAS-S1: Canvas 2D basics.
 
@@ -41927,6 +42173,8 @@ if __name__ == "__main__":
         sys.exit(main_waudio())
     if len(sys.argv) > 1 and sys.argv[1] == "animapi":
         sys.exit(main_animapi())
+    if len(sys.argv) > 1 and sys.argv[1] == "opfs":
+        sys.exit(main_opfs())
     if len(sys.argv) > 1 and sys.argv[1] == "webgpu":
         sys.exit(main_webgpu())
     if len(sys.argv) > 1 and sys.argv[1] == "css10":

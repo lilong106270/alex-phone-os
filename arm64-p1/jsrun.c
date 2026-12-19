@@ -2072,7 +2072,8 @@ struct js_canvas {
 static JSClassID g_cx_class_id;
 static JSClassID g_p2_class_id;
 static JSClassID g_grad_class_id, g_pat_class_id;
-static JSClassID g_imgdata_class_id, g_blob_class_id;
+static JSClassID g_imgdata_class_id, g_blob_class_id,
+    g_file_class_id; /* OPFS-S1 */
 static int g_cx_clip_seq;
 static JSValue g_cx_cache[JS_DOM_MAXNODES];
 static unsigned char g_cx_filled[JS_DOM_MAXNODES];
@@ -4302,11 +4303,21 @@ struct js_blob {
     unsigned char *data;
     size_t len;
     char type[64];
+    char name[64]; /* OPFS-S1: File name, "" for Blob */
+    int is_file;
 };
-static void js_blob_finalizer(JSRuntime *rt, JSValue val)
+static struct js_blob *js_blob_of(JSValueConst v)
 {
     struct js_blob *b =
-        (struct js_blob *)JS_GetOpaque(val, g_blob_class_id);
+        (struct js_blob *)JS_GetOpaque(v, g_blob_class_id);
+    if (!b && g_file_class_id)
+        b = (struct js_blob *)JS_GetOpaque(v,
+                                           g_file_class_id);
+    return b;
+}
+static void js_blob_finalizer(JSRuntime *rt, JSValue val)
+{
+    struct js_blob *b = js_blob_of(val);
     (void)rt;
     if (!b)
         return;
@@ -4339,15 +4350,13 @@ static JSValue js_blob_wrap(JSContext *ctx,
 static JSValue js_blob_size_get(JSContext *ctx,
                                 JSValueConst t)
 {
-    struct js_blob *b =
-        (struct js_blob *)JS_GetOpaque(t, g_blob_class_id);
+    struct js_blob *b = js_blob_of(t);
     return JS_NewInt64(ctx, b ? (int64_t)b->len : 0);
 }
 static JSValue js_blob_type_get(JSContext *ctx,
                                 JSValueConst t)
 {
-    struct js_blob *b =
-        (struct js_blob *)JS_GetOpaque(t, g_blob_class_id);
+    struct js_blob *b = js_blob_of(t);
     return JS_NewString(ctx, b ? b->type : "");
 }
 static JSValue js_blob_resolved(JSContext *ctx, JSValue v)
@@ -4371,8 +4380,7 @@ static JSValue js_blob_array_buffer(JSContext *ctx,
                                     JSValueConst t, int argc,
                                     JSValueConst *argv)
 {
-    struct js_blob *b =
-        (struct js_blob *)JS_GetOpaque(t, g_blob_class_id);
+    struct js_blob *b = js_blob_of(t);
     (void)argc;
     (void)argv;
     if (!b)
@@ -4383,8 +4391,7 @@ static JSValue js_blob_array_buffer(JSContext *ctx,
 static JSValue js_blob_text(JSContext *ctx, JSValueConst t,
                             int argc, JSValueConst *argv)
 {
-    struct js_blob *b =
-        (struct js_blob *)JS_GetOpaque(t, g_blob_class_id);
+    struct js_blob *b = js_blob_of(t);
     (void)argc;
     (void)argv;
     if (!b)
@@ -4396,8 +4403,7 @@ static JSValue js_blob_text(JSContext *ctx, JSValueConst t,
 static JSValue js_blob_slice(JSContext *ctx, JSValueConst t,
                              int argc, JSValueConst *argv)
 {
-    struct js_blob *b =
-        (struct js_blob *)JS_GetOpaque(t, g_blob_class_id);
+    struct js_blob *b = js_blob_of(t);
     double ds = 0, de;
     long long start, end;
     unsigned char *out;
@@ -4477,8 +4483,7 @@ static JSValue js_blob_ctor(JSContext *ctx,
             size_t plen = 0;
             char *str = 0;
             struct js_blob *pb;
-            if ((pb = (struct js_blob *)JS_GetOpaque(
-                     part, g_blob_class_id)) != 0) {
+            if ((pb = js_blob_of(part)) != 0) {
                 src = pb->data;
                 plen = pb->len;
             } else if (JS_IsObject(part)) {
@@ -4543,6 +4548,117 @@ static JSValue js_blob_ctor(JSContext *ctx,
     if (!data)
         data = (unsigned char *)malloc(1);
     return js_blob_wrap(ctx, data, len, type);
+}
+
+/* OPFS-S1: File = Blob surface + name/lastModified
+   (lastModified 0: no mtime stored, stated). The File
+   prototype inherits the Blob prototype. */
+static JSValue js_file_wrap(JSContext *ctx,
+                            unsigned char *data, size_t len,
+                            const char *type,
+                            const char *name)
+{
+    struct js_blob *b =
+        (struct js_blob *)calloc(1, sizeof *b);
+    JSValue o;
+    if (!b) {
+        free(data);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    b->data = data;
+    b->len = len;
+    b->is_file = 1;
+    js_scopy(b->type, type ? type : "", (int)sizeof b->type);
+    js_scopy(b->name, name ? name : "", (int)sizeof b->name);
+    o = JS_NewObjectClass(ctx, g_file_class_id);
+    if (JS_IsException(o)) {
+        free(data);
+        free(b);
+        return o;
+    }
+    JS_SetOpaque(o, b);
+    return o;
+}
+static JSValue js_file_name_get(JSContext *ctx,
+                                JSValueConst t)
+{
+    struct js_blob *b = js_blob_of(t);
+    return JS_NewString(ctx, b ? b->name : "");
+}
+static JSValue js_file_mtime_get(JSContext *ctx,
+                                 JSValueConst t)
+{
+    (void)t;
+    return JS_NewInt32(ctx, 0);
+}
+static const JSCFunctionListEntry js_file_proto_funcs[] = {
+    JS_CGETSET_DEF("name", js_file_name_get, js_noop_set),
+    JS_CGETSET_DEF("lastModified", js_file_mtime_get,
+                   js_noop_set),
+};
+static JSValue js_file_ctor(JSContext *ctx,
+                            JSValueConst this_val, int argc,
+                            JSValueConst *argv)
+{
+    JSValue blob, parts[2];
+    struct js_blob *b;
+    const char *name = "";
+    char namebuf[64], typebuf[64];
+    (void)this_val;
+    namebuf[0] = 0;
+    typebuf[0] = 0;
+    if (argc >= 2) {
+        const char *s = JS_ToCString(ctx, argv[1]);
+        if (s) {
+            js_scopy(namebuf, s, (int)sizeof namebuf);
+            JS_FreeCString(ctx, s);
+            name = namebuf;
+        }
+    }
+    parts[0] = argc >= 1 ? argv[0] : JS_UNDEFINED;
+    parts[1] = argc >= 3 ? argv[2] : JS_UNDEFINED;
+    blob = js_blob_ctor(ctx, JS_UNDEFINED, 2, parts);
+    if (JS_IsException(blob))
+        return blob;
+    b = js_blob_of(blob);
+    if (!b) {
+        JS_FreeValue(ctx, blob);
+        return JS_ThrowTypeError(ctx, "File build failed");
+    }
+    js_scopy(typebuf, b->type, (int)sizeof typebuf);
+    {
+        unsigned char *data = b->data;
+        size_t len = b->len;
+        b->data = 0;
+        b->len = 0;
+        JS_FreeValue(ctx, blob);
+        return js_file_wrap(ctx, data, len, typebuf, name);
+    }
+}
+static void js_file_install(JSContext *ctx, JSValue glob)
+{
+    JSClassDef def;
+    JSValue proto, blob_proto, ctor;
+    JS_NewClassID(&g_file_class_id);
+    memset(&def, 0, sizeof def);
+    def.class_name = "File";
+    def.finalizer = js_blob_finalizer;
+    JS_NewClass(g_rt, g_file_class_id, &def);
+    proto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(
+        ctx, proto, js_file_proto_funcs,
+        (int)(sizeof js_file_proto_funcs /
+              sizeof js_file_proto_funcs[0]));
+    blob_proto = JS_GetClassProto(ctx, g_blob_class_id);
+    JS_SetPrototype(ctx, proto, blob_proto);
+    JS_FreeValue(ctx, blob_proto);
+    JS_SetClassProto(ctx, g_file_class_id, proto);
+    ctor = JS_NewCFunction2(ctx, js_file_ctor, "File", 2,
+                            JS_CFUNC_constructor, 0);
+    JS_SetPropertyStr(ctx, ctor, "prototype",
+                      JS_DupValue(ctx, proto));
+    JS_SetPropertyStr(ctx, glob, "File", ctor);
+    /* JS_SetClassProto takes ownership: do not free */
 }
 
 /* minimal PNG encoder: RGBA8, filter-none rows, zlib
@@ -13598,12 +13714,23 @@ static void js_storage_install_class(JSContext *ctx)
  *    type/target/currentTarget/preventDefault/
  *    stopPropagation (oldVersion/newVersion on
  *    upgradeneeded).
- *  - single-connection model: no blocked/versionchange
- *    events, deleteDatabase never waits (stated).
- *    Cursors (openCursor) are not implemented (stated;
- *    getAll covers the fixture surface). Navigating
- *    away mid-transaction drops queued requests;
- *    executed writes stay (stated). */
+ *  - OPFS-S1 completed the IDB-S1 residuals: cursors
+ *    (openCursor/openKeyCursor on store and index,
+ *    continue/continuePrimaryKey is not modelled,
+ *    advance, update/delete, all four directions) and
+ *    blocked/versionchange. Cursor model (stated): the
+ *    key order is snapshotted at the first step, each
+ *    step live-reads the record by primary key and
+ *    skips records deleted since; records inserted
+ *    after the snapshot are not visited. Connections
+ *    are registered per page; an upgrade open or
+ *    deleteDatabase first fires versionchange at every
+ *    other open connection to the same database, then
+ *    blocked on the request if any stay open, and the
+ *    request is parked until a close() wakes it (no
+ *    busy retry). Navigating away mid-transaction
+ *    drops queued requests; executed writes stay
+ *    (stated). */
 extern int js_host_idb_info(const char *name, uint32_t *ver);
 extern int js_host_idb_create(const char *name, uint32_t ver);
 extern int js_host_idb_set_version(const char *name,
@@ -13663,7 +13790,7 @@ extern void js_host_idb_keygen_observe(const char *db,
 #define IDB_LIS_MAX 8
 enum {
     IDB_K_FACTORY, IDB_K_DB, IDB_K_TX, IDB_K_STORE,
-    IDB_K_INDEX, IDB_K_REQ, IDB_K_RANGE
+    IDB_K_INDEX, IDB_K_REQ, IDB_K_RANGE, IDB_K_CURSOR
 };
 struct idb_lis {
     char type[20];
@@ -13677,7 +13804,8 @@ struct idb_hdr {
 static JSClassID g_idb_factory_class_id, g_idb_db_class_id,
     g_idb_tx_class_id, g_idb_store_class_id,
     g_idb_index_class_id, g_idb_req_class_id,
-    g_idb_openreq_class_id, g_idb_range_class_id;
+    g_idb_openreq_class_id, g_idb_range_class_id,
+    g_idb_cursor_class_id, g_idb_cursorval_class_id;
 
 static JSValue idb_err(JSContext *ctx, const char *name,
                        const char *msg)
@@ -13719,6 +13847,7 @@ static struct idb_hdr *idb_hdr_of(JSContext *ctx,
         &g_idb_tx_class_id, &g_idb_store_class_id,
         &g_idb_index_class_id, &g_idb_req_class_id,
         &g_idb_openreq_class_id, &g_idb_range_class_id,
+        &g_idb_cursor_class_id, &g_idb_cursorval_class_id,
     };
     size_t i;
     (void)ctx;
@@ -13819,8 +13948,11 @@ static int idb_dispatch(JSContext *ctx, JSValueConst *chain,
     if (has_versions) {
         JS_SetPropertyStr(ctx, ev, "oldVersion",
                           JS_NewInt64(ctx, old_ver));
-        JS_SetPropertyStr(ctx, ev, "newVersion",
-                          JS_NewInt64(ctx, new_ver));
+        JS_SetPropertyStr(
+            ctx, ev, "newVersion",
+            has_versions == 2
+                ? JS_NULL
+                : JS_NewInt64(ctx, new_ver));
     }
     JS_SetPropertyStr(
         ctx, ev, "preventDefault",
@@ -14735,7 +14867,11 @@ struct idb_indexobj {
 enum {
     IDB_OP_OPEN, IDB_OP_DELETE_DB, IDB_OP_PUT, IDB_OP_GET,
     IDB_OP_GETALL, IDB_OP_COUNT, IDB_OP_DELETE,
-    IDB_OP_CLEAR
+    IDB_OP_CLEAR, IDB_OP_CURSOR
+};
+enum {
+    IDB_DIR_NEXT, IDB_DIR_PREV, IDB_DIR_NEXTUNIQUE,
+    IDB_DIR_PREVUNIQUE
 };
 struct idb_reqobj {
     struct idb_hdr h;
@@ -14757,6 +14893,32 @@ struct idb_reqobj {
     int64_t count; /* getAll limit, 0 = all */
     uint32_t open_version; /* 0 = unspecified */
     int open_done;         /* success/error delivered */
+    /* OPFS-S1 cursor state */
+    int cur_dir;
+    struct idb_cursorobj *cur;
+    int cur_step; /* 0 first, 1 continue, 2 advance */
+    int64_t cur_adv;
+    unsigned char *cur_key; /* continue(key), encoded */
+    int cur_keylen;         /* -1: plain continue */
+    /* OPFS-S1 blocked state */
+    int vc_sent, blocked_sent;
+};
+struct idb_cur_ent {
+    unsigned char *pk;
+    int pklen;
+    JSValue key;  /* cursor key (index key or pk) */
+    JSValue pkey; /* primary key */
+};
+struct idb_cursorobj {
+    struct idb_hdr h;
+    JSValue request, source;
+    char dbname[IDB_NAME_MAX + 1];
+    char store[64];
+    char index[64];
+    int dir, key_only, started, done, busy;
+    struct idb_cur_ent *ents; /* ascending key snapshot */
+    int nent, pos;            /* pos: next index to try */
+    JSValue cur_key, cur_pkey, cur_value;
 };
 struct idb_rangeobj {
     struct idb_hdr h;
@@ -14844,9 +15006,36 @@ static void idb_req_finalizer(JSRuntime *rt, JSValue val)
     JS_FreeValueRT(rt, r->error);
     free(r->key);
     free(r->val);
+    free(r->cur_key);
     free(r->lo);
     free(r->hi);
     free(r);
+}
+static void idb_cursor_finalizer(JSRuntime *rt,
+                                 JSValue val)
+{
+    struct idb_cursorobj *c =
+        (struct idb_cursorobj *)JS_GetOpaque(
+            val, g_idb_cursor_class_id);
+    int i;
+    if (!c)
+        c = (struct idb_cursorobj *)JS_GetOpaque(
+            val, g_idb_cursorval_class_id);
+    if (!c)
+        return;
+    idb_hdr_free(rt, &c->h);
+    JS_FreeValueRT(rt, c->request);
+    JS_FreeValueRT(rt, c->source);
+    JS_FreeValueRT(rt, c->cur_key);
+    JS_FreeValueRT(rt, c->cur_pkey);
+    JS_FreeValueRT(rt, c->cur_value);
+    for (i = 0; i < c->nent; i++) {
+        free(c->ents[i].pk);
+        JS_FreeValueRT(rt, c->ents[i].key);
+        JS_FreeValueRT(rt, c->ents[i].pkey);
+    }
+    free(c->ents);
+    free(c);
 }
 static void idb_range_finalizer(JSRuntime *rt, JSValue val)
 {
@@ -14908,10 +15097,44 @@ static struct idb_reqobj *idb_req_of(JSValueConst v)
             v, g_idb_openreq_class_id);
     return r;
 }
+static struct idb_cursorobj *idb_cursor_of(JSValueConst v)
+{
+    struct idb_cursorobj *c =
+        (struct idb_cursorobj *)JS_GetOpaque(
+            v, g_idb_cursor_class_id);
+    if (!c)
+        c = (struct idb_cursorobj *)JS_GetOpaque(
+            v, g_idb_cursorval_class_id);
+    return c;
+}
 static struct idb_rangeobj *idb_range_of(JSValueConst v)
 {
     return (struct idb_rangeobj *)JS_GetOpaque(
         v, g_idb_range_class_id);
+}
+/* OPFS-S1: per-page connection registry for
+   blocked/versionchange. Entries hold a dup of the db
+   object; closed or collected connections are skipped
+   (the dup keeps the object alive for the page, at most
+   16, dropped wholesale at the next page install). */
+#define IDB_CONN_MAX 16
+static JSValue g_idb_conns[IDB_CONN_MAX];
+static int g_idb_nconns;
+static JSValue g_idb_parked[8];
+static int g_idb_nparked;
+static JSValue idb_req_job(JSContext *ctx, int argc,
+                           JSValueConst *argv);
+static void idb_wake_parked(JSContext *ctx)
+{
+    while (g_idb_nparked > 0) {
+        JSValue arg = g_idb_parked[0];
+        int i;
+        for (i = 1; i < g_idb_nparked; i++)
+            g_idb_parked[i - 1] = g_idb_parked[i];
+        g_idb_nparked--;
+        if (JS_EnqueueJob(ctx, idb_req_job, 1, &arg) < 0)
+            JS_FreeValue(ctx, arg);
+    }
 }
 static JSValue idb_new_db(JSContext *ctx, const char *name,
                           uint32_t version)
@@ -14924,7 +15147,14 @@ static JSValue idb_new_db(JSContext *ctx, const char *name,
     js_scopy(d->name, name, (int)sizeof d->name);
     d->version = version;
     d->vc_tx = JS_UNDEFINED;
-    return idb_wrap(ctx, g_idb_db_class_id, d);
+    {
+        JSValue o = idb_wrap(ctx, g_idb_db_class_id, d);
+        if (!JS_IsException(o) &&
+            g_idb_nconns < IDB_CONN_MAX)
+            g_idb_conns[g_idb_nconns++] =
+                JS_DupValue(ctx, o);
+        return o;
+    }
 }
 static JSValue idb_new_store(JSContext *ctx, JSValueConst db,
                              JSValueConst tx,
@@ -15373,7 +15603,12 @@ static void idb_tx_do_abort(JSContext *ctx,
     idb_dispatch(ctx, chain, 1, "abort", 0, 0, 0);
     idb_clear_vc_tx(ctx, t, tx_val);
     if (JS_VALUE_GET_TAG(t->open_req) == JS_TAG_OBJECT) {
-        JSValue arg = JS_DupValue(ctx, t->open_req);
+        struct idb_dbobj *dd = idb_db_of(t->db);
+        JSValue arg;
+        if (dd)
+            dd->closed = 1; /* OPFS-S1: aborted upgrade
+                               closes the connection */
+        arg = JS_DupValue(ctx, t->open_req);
         if (JS_EnqueueJob(ctx, idb_open_error_job, 1,
                           &arg) < 0)
             JS_FreeValue(ctx, arg);
@@ -15613,6 +15848,142 @@ static const char *idb_exec(JSContext *ctx,
         }
         return 0;
     }
+    if (rq->op == IDB_OP_CURSOR) {
+        /* OPFS-S1 cursor step. First step snapshots the
+           ascending key order (range-filtered); later
+           steps walk it in the cursor direction, live-
+           reading each record and skipping deleted
+           ones (stated model). */
+        struct idb_cursorobj *c = rq->cur;
+        int rev, uniq, steps, i;
+        if (!c)
+            return "InvalidStateError";
+        rev = c->dir == IDB_DIR_PREV ||
+              c->dir == IDB_DIR_PREVUNIQUE;
+        uniq = c->dir == IDB_DIR_NEXTUNIQUE ||
+               c->dir == IDB_DIR_PREVUNIQUE;
+        if (!c->started) {
+            struct idb_row *rows = 0;
+            struct idb_entry *ents = 0;
+            int n = idb_fetch_rows(ctx, rq->dbname,
+                                   rq->store, &rows);
+            int ne = 0;
+            if (n < 0)
+                return "InvalidStateError";
+            if (rq->index[0]) {
+                char kp[128];
+                int unique, multi;
+                if (!idb_index_def(rq->dbname, rq->store,
+                                   rq->index, kp,
+                                   (int)sizeof kp, &unique,
+                                   &multi)) {
+                    idb_rows_free(ctx, rows, n);
+                    return "InvalidStateError";
+                }
+                ne = idb_index_entries(ctx, rows, n, kp,
+                                       multi, &ents);
+            }
+            c->ents = (struct idb_cur_ent *)calloc(
+                (size_t)((rq->index[0] ? ne : n) > 0
+                             ? (rq->index[0] ? ne : n)
+                             : 1),
+                sizeof *c->ents);
+            if (!c->ents) {
+                idb_entries_free(ctx, ents, ne);
+                idb_rows_free(ctx, rows, n);
+                return "InvalidStateError";
+            }
+            for (i = 0; i < (rq->index[0] ? ne : n); i++) {
+                int row = rq->index[0] ? ents[i].row : i;
+                JSValue qkey = rq->index[0]
+                                   ? ents[i].ikey
+                                   : rows[row].kjs;
+                struct idb_cur_ent *e;
+                if (!idb_range_match(ctx, rq, qkey))
+                    continue;
+                e = &c->ents[c->nent++];
+                e->pk = idb_dup_bytes(rows[row].k,
+                                      rows[row].klen);
+                e->pklen = rows[row].klen;
+                e->key = JS_DupValue(ctx, qkey);
+                e->pkey = JS_DupValue(ctx, rows[row].kjs);
+            }
+            idb_entries_free(ctx, ents, ne);
+            idb_rows_free(ctx, rows, n);
+            c->started = 1;
+            c->pos = rev ? c->nent - 1 : 0;
+        }
+        steps = rq->cur_step == 2
+                    ? (rq->cur_adv > 0
+                           ? (int)rq->cur_adv
+                           : 1)
+                    : 1;
+        while (steps > 0) {
+            struct idb_cur_ent *e = 0;
+            unsigned char vb[IDB_VAL_MAX];
+            int vlen = -1;
+            while (c->pos >= 0 && c->pos < c->nent) {
+                e = &c->ents[c->pos];
+                c->pos += rev ? -1 : 1;
+                if (rq->cur_keylen >= 0) {
+                    /* continue(key): skip until the key
+                       is reached in direction order */
+                    struct idb_r kr = {rq->cur_key,
+                                       rq->cur_keylen,
+                                       0, 0};
+                    JSValue want = idb_key_decode(ctx, &kr);
+                    int cmp = idb_key_cmp_js(ctx, e->key,
+                                             want);
+                    JS_FreeValue(ctx, want);
+                    if (rev ? cmp > 0 : cmp < 0)
+                        continue;
+                }
+                if (uniq &&
+                    JS_VALUE_GET_TAG(c->cur_key) !=
+                        JS_TAG_UNDEFINED &&
+                    idb_key_cmp_js(ctx, e->key,
+                                   c->cur_key) == 0)
+                    continue;
+                vlen = js_host_idb_get(
+                    rq->dbname, rq->store, e->pk, e->pklen,
+                    vb, (int)sizeof vb);
+                if (vlen < 0)
+                    continue; /* deleted since snapshot */
+                break;
+            }
+            if (vlen < 0 || !e) {
+                c->done = 1;
+                c->busy = 0;
+                JS_FreeValue(ctx, c->cur_key);
+                JS_FreeValue(ctx, c->cur_pkey);
+                JS_FreeValue(ctx, c->cur_value);
+                c->cur_key = JS_UNDEFINED;
+                c->cur_pkey = JS_UNDEFINED;
+                c->cur_value = JS_UNDEFINED;
+                *result = JS_NULL;
+                return 0;
+            }
+            JS_FreeValue(ctx, c->cur_key);
+            JS_FreeValue(ctx, c->cur_pkey);
+            JS_FreeValue(ctx, c->cur_value);
+            c->cur_key = JS_DupValue(ctx, e->key);
+            c->cur_pkey = JS_DupValue(ctx, e->pkey);
+            if (c->key_only) {
+                c->cur_value = JS_UNDEFINED;
+            } else {
+                struct idb_r vr = {vb, vlen, 0, 0};
+                c->cur_value = idb_deser_value(ctx, &vr, 0);
+            }
+            steps--;
+        }
+        c->busy = 0;
+        /* result is the cursor object itself; the dup
+           is taken from the request's previous result
+           slot chain: rq->result held it from creation
+           or the last step */
+        *result = JS_DupValue(ctx, rq->result);
+        return 0;
+    }
     /* query operations over rows or index entries */
     {
         struct idb_row *rows = 0;
@@ -15745,6 +16116,72 @@ static void idb_finish_request(JSContext *ctx,
         idb_tx_maybe_complete(ctx, rq->tx);
     }
 }
+/* OPFS-S1 blocked/versionchange gate for upgrade opens
+   and deleteDatabase. Returns 1 if the request must
+   park: versionchange has been fired at every other
+   open connection (once), blocked at the request
+   (once), and the request is queued for the next
+   close() wake. old/new version args follow the
+   dispatch convention (has_versions 1 or 2). */
+static int idb_blocked_gate(JSContext *ctx,
+                            JSValueConst req_val,
+                            struct idb_reqobj *rq,
+                            uint32_t old_ver,
+                            uint32_t new_ver,
+                            int has_versions)
+{
+    int i, blockers = 0;
+    for (i = 0; i < g_idb_nconns; i++) {
+        struct idb_dbobj *d = idb_db_of(g_idb_conns[i]);
+        if (d && !d->closed &&
+            strcmp(d->name, rq->dbname) == 0)
+            blockers++;
+    }
+    if (!blockers)
+        return 0;
+    if (!rq->vc_sent) {
+        rq->vc_sent = 1;
+        for (i = 0; i < g_idb_nconns; i++) {
+            struct idb_dbobj *d =
+                idb_db_of(g_idb_conns[i]);
+            JSValueConst chain[1];
+            if (!d || d->closed ||
+                strcmp(d->name, rq->dbname) != 0)
+                continue;
+            chain[0] = g_idb_conns[i];
+            idb_dispatch(ctx, chain, 1, "versionchange",
+                         old_ver, new_ver, has_versions);
+        }
+        /* handlers may have closed synchronously */
+        blockers = 0;
+        for (i = 0; i < g_idb_nconns; i++) {
+            struct idb_dbobj *d =
+                idb_db_of(g_idb_conns[i]);
+            if (d && !d->closed &&
+                strcmp(d->name, rq->dbname) == 0)
+                blockers++;
+        }
+        if (!blockers)
+            return 0;
+    }
+    /* park BEFORE dispatching blocked: the handler
+       typically close()s the blocker synchronously,
+       and close wakes parked requests - parking after
+       the dispatch would miss that wake and hang */
+    if (g_idb_nparked <
+        (int)(sizeof g_idb_parked /
+              sizeof g_idb_parked[0]))
+        g_idb_parked[g_idb_nparked++] =
+            JS_DupValue(ctx, req_val);
+    if (!rq->blocked_sent) {
+        JSValueConst chain[1];
+        rq->blocked_sent = 1;
+        chain[0] = req_val;
+        idb_dispatch(ctx, chain, 1, "blocked", old_ver,
+                     new_ver, has_versions);
+    }
+    return 1;
+}
 static JSValue idb_req_job(JSContext *ctx, int argc,
                            JSValueConst *argv)
 {
@@ -15758,6 +16195,10 @@ static JSValue idb_req_job(JSContext *ctx, int argc,
     if (!rq)
         return JS_UNDEFINED;
     if (rq->op == IDB_OP_DELETE_DB) {
+        uint32_t cur = 0;
+        js_host_idb_info(rq->dbname, &cur);
+        if (idb_blocked_gate(ctx, argv[0], rq, cur, 0, 2))
+            return JS_UNDEFINED; /* parked until close */
         js_host_idb_delete_db(rq->dbname);
         rq->ready = 1;
         {
@@ -15788,6 +16229,10 @@ static JSValue idb_req_job(JSContext *ctx, int argc,
         }
         if (info == 1 || (want && want > cur)) {
             uint32_t newver = want ? want : 1;
+            if (info == 0 &&
+                idb_blocked_gate(ctx, argv[0], rq, cur,
+                                 newver, 1))
+                return JS_UNDEFINED; /* parked */
             uint32_t oldver = info ? 0 : cur;
             JSValue db = idb_new_db(ctx, rq->dbname, newver);
             JSValue tx;
@@ -16195,6 +16640,402 @@ static JSValue idb_index_query(JSContext *ctx,
                              key_only, argc, argv,
                              allow_none);
 }
+/* OPFS-S1: openCursor / openKeyCursor (store + index) */
+static JSValue idb_open_cursor(JSContext *ctx,
+                               JSValueConst tx,
+                               JSValueConst source,
+                               const char *dbname,
+                               const char *store,
+                               const char *index,
+                               int key_only, int argc,
+                               JSValueConst *argv)
+{
+    int dir = IDB_DIR_NEXT;
+    JSValue req, cur;
+    struct idb_reqobj *rq;
+    struct idb_cursorobj *c;
+    if (argc >= 2 &&
+        JS_VALUE_GET_TAG(argv[1]) != JS_TAG_UNDEFINED) {
+        const char *ds = JS_ToCString(ctx, argv[1]);
+        if (!ds)
+            return JS_EXCEPTION;
+        if (strcmp(ds, "next") == 0)
+            dir = IDB_DIR_NEXT;
+        else if (strcmp(ds, "prev") == 0)
+            dir = IDB_DIR_PREV;
+        else if (strcmp(ds, "nextunique") == 0)
+            dir = IDB_DIR_NEXTUNIQUE;
+        else if (strcmp(ds, "prevunique") == 0)
+            dir = IDB_DIR_PREVUNIQUE;
+        else {
+            JS_FreeCString(ctx, ds);
+            return JS_ThrowTypeError(
+                ctx, "invalid cursor direction");
+        }
+        JS_FreeCString(ctx, ds);
+    }
+    req = idb_query_request(ctx, tx, source, dbname, store,
+                            index, IDB_OP_CURSOR, key_only,
+                            argc >= 1 ? 1 : 0, argv, 1);
+    if (JS_IsException(req))
+        return req;
+    rq = idb_req_of(req);
+    c = (struct idb_cursorobj *)calloc(1, sizeof *c);
+    if (!c) {
+        JS_FreeValue(ctx, req);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    c->h.kind = IDB_K_CURSOR;
+    c->request = JS_DupValue(ctx, req);
+    c->source = JS_DupValue(ctx, source);
+    js_scopy(c->dbname, dbname, (int)sizeof c->dbname);
+    js_scopy(c->store, store, (int)sizeof c->store);
+    js_scopy(c->index, index ? index : "",
+             (int)sizeof c->index);
+    c->dir = dir;
+    c->key_only = key_only;
+    c->cur_key = JS_UNDEFINED;
+    c->cur_pkey = JS_UNDEFINED;
+    c->cur_value = JS_UNDEFINED;
+    c->busy = 1;
+    cur = idb_wrap(ctx, key_only ? g_idb_cursor_class_id
+                                 : g_idb_cursorval_class_id,
+                   c);
+    if (JS_IsException(cur)) {
+        JS_FreeValue(ctx, req);
+        return cur;
+    }
+    rq->cur = c;
+    rq->cur_dir = dir;
+    rq->cur_step = 0;
+    rq->cur_keylen = -1;
+    /* the request result slot holds the cursor from
+       creation; each step dups it back out (exec), and
+       the final step replaces it with null */
+    JS_FreeValue(ctx, rq->result);
+    rq->result = cur;
+    return req;
+}
+static JSValue idb_store_cursor(JSContext *ctx,
+                                JSValueConst this_val,
+                                int argc,
+                                JSValueConst *argv,
+                                int magic)
+{
+    struct idb_storeobj *s = idb_store_of(this_val);
+    if (!s)
+        return JS_ThrowTypeError(ctx, "not an object store");
+    if (idb_tx_check(ctx, s->tx, 0) < 0)
+        return JS_EXCEPTION;
+    if (js_host_idb_count(s->dbname, s->name) < 0)
+        return idb_throw(ctx, "InvalidStateError",
+                         "object store deleted");
+    return idb_open_cursor(ctx, s->tx, this_val, s->dbname,
+                           s->name, 0, magic, argc, argv);
+}
+static JSValue idb_index_cursor(JSContext *ctx,
+                                JSValueConst this_val,
+                                int argc,
+                                JSValueConst *argv,
+                                int magic)
+{
+    struct idb_indexobj *s = idb_index_of(this_val);
+    char kp[128];
+    int unique, multi;
+    if (!s)
+        return JS_ThrowTypeError(ctx, "not an index");
+    if (idb_tx_check(ctx, s->tx, 0) < 0)
+        return JS_EXCEPTION;
+    if (!idb_index_def(s->dbname, s->store, s->name, kp,
+                       (int)sizeof kp, &unique, &multi))
+        return idb_throw(ctx, "InvalidStateError",
+                         "index deleted");
+    return idb_open_cursor(ctx, s->tx, this_val, s->dbname,
+                           s->store, s->name, magic, argc,
+                           argv);
+}
+static int idb_cursor_requeue(JSContext *ctx,
+                              struct idb_cursorobj *c,
+                              int step, int64_t adv,
+                              JSValueConst key, int has_key)
+{
+    struct idb_reqobj *rq = idb_req_of(c->request);
+    struct idb_txobj *t;
+    JSValue arg;
+    if (!rq)
+        return -1;
+    t = idb_tx_of(rq->tx);
+    if (!t || t->state != IDB_TX_ACTIVE || t->committing) {
+        idb_throw(ctx, "TransactionInactiveError",
+                  "transaction is not active");
+        return -1;
+    }
+    free(rq->cur_key);
+    rq->cur_key = 0;
+    rq->cur_keylen = -1;
+    if (has_key) {
+        struct idb_w w = {0, 0, 0, 0};
+        idb_key_encode(ctx, key, &w);
+        rq->cur_key = w.buf;
+        rq->cur_keylen = w.len;
+    }
+    rq->cur_step = step;
+    rq->cur_adv = adv;
+    rq->ready = 0;
+    c->busy = 1;
+    t->pending++;
+    arg = JS_DupValue(ctx, c->request);
+    if (JS_EnqueueJob(ctx, idb_req_job, 1, &arg) < 0) {
+        JS_FreeValue(ctx, arg);
+        t->pending--;
+        return -1;
+    }
+    return 0;
+}
+static JSValue idb_cursor_continue(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   int argc,
+                                   JSValueConst *argv)
+{
+    struct idb_cursorobj *c = idb_cursor_of(this_val);
+    int has_key = argc >= 1 &&
+                  JS_VALUE_GET_TAG(argv[0]) !=
+                      JS_TAG_UNDEFINED;
+    if (!c)
+        return JS_ThrowTypeError(ctx, "not a cursor");
+    if (c->done || c->busy ||
+        JS_VALUE_GET_TAG(c->cur_key) == JS_TAG_UNDEFINED)
+        return idb_throw(ctx, "InvalidStateError",
+                         "cursor is not positioned");
+    if (has_key) {
+        int rev = c->dir == IDB_DIR_PREV ||
+                  c->dir == IDB_DIR_PREVUNIQUE;
+        int cmp;
+        if (!idb_key_valid(ctx, argv[0], 0))
+            return idb_throw(ctx, "DataError",
+                             "invalid key");
+        cmp = idb_key_cmp_js(ctx, argv[0], c->cur_key);
+        if (rev ? cmp >= 0 : cmp <= 0)
+            return idb_throw(
+                ctx, "DataError",
+                "continue key not ahead of cursor");
+    }
+    if (idb_cursor_requeue(ctx, c, 1, 1,
+                           has_key ? argv[0] : JS_UNDEFINED,
+                           has_key) < 0)
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
+}
+static JSValue idb_cursor_advance(JSContext *ctx,
+                                  JSValueConst this_val,
+                                  int argc,
+                                  JSValueConst *argv)
+{
+    struct idb_cursorobj *c = idb_cursor_of(this_val);
+    double d = 0;
+    if (!c)
+        return JS_ThrowTypeError(ctx, "not a cursor");
+    if (argc < 1 || JS_ToFloat64(ctx, &d, argv[0]) < 0)
+        return JS_EXCEPTION;
+    if (!(d >= 1))
+        return JS_ThrowTypeError(ctx,
+                                 "advance count < 1");
+    if (c->done || c->busy ||
+        JS_VALUE_GET_TAG(c->cur_key) == JS_TAG_UNDEFINED)
+        return idb_throw(ctx, "InvalidStateError",
+                         "cursor is not positioned");
+    if (idb_cursor_requeue(ctx, c, 2, (int64_t)d,
+                           JS_UNDEFINED, 0) < 0)
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
+}
+static JSValue idb_cursor_update(JSContext *ctx,
+                                 JSValueConst this_val,
+                                 int argc,
+                                 JSValueConst *argv)
+{
+    struct idb_cursorobj *c = idb_cursor_of(this_val);
+    struct idb_reqobj *rq;
+    JSValue req;
+    struct idb_reqobj *nrq;
+    struct idb_w kw = {0, 0, 0, 0}, vw = {0, 0, 0, 0};
+    void *seen[64];
+    char kp[128];
+    int kp_len = -1, autoinc = 0, rc;
+    if (!c)
+        return JS_ThrowTypeError(ctx, "not a cursor");
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx,
+                                 "update requires a value");
+    if (c->done ||
+        JS_VALUE_GET_TAG(c->cur_pkey) == JS_TAG_UNDEFINED)
+        return idb_throw(ctx, "InvalidStateError",
+                         "cursor is not positioned");
+    rq = idb_req_of(c->request);
+    if (!rq || idb_tx_check(ctx, rq->tx, 1) < 0)
+        return JS_EXCEPTION;
+    if (js_host_idb_store_info(c->dbname, c->store, kp,
+                               (int)sizeof kp, &kp_len,
+                               &autoinc) != 0)
+        return idb_throw(ctx, "InvalidStateError",
+                         "object store deleted");
+    rc = idb_ser_value(ctx, argv[0], &vw, 0, seen, 0);
+    if (rc == -2) {
+        free(vw.buf);
+        return JS_EXCEPTION;
+    }
+    if (rc != 0) {
+        free(vw.buf);
+        return idb_throw(ctx, "DataCloneError",
+                         "value is not cloneable");
+    }
+    if (vw.len > IDB_VAL_MAX) {
+        free(vw.buf);
+        return idb_throw(ctx, "QuotaExceededError",
+                         "value too large");
+    }
+    if (kp_len >= 0) {
+        struct idb_r r = {vw.buf, vw.len, 0, 0};
+        JSValue clone = idb_deser_value(ctx, &r, 0);
+        JSValue k;
+        int found = 0, same;
+        k = idb_kp_extract(ctx, clone, kp, &found);
+        JS_FreeValue(ctx, clone);
+        same = found &&
+               idb_key_cmp_js(ctx, k, c->cur_pkey) == 0;
+        JS_FreeValue(ctx, k);
+        if (!same) {
+            free(vw.buf);
+            return idb_throw(
+                ctx, "DataError",
+                "update value key does not match cursor");
+        }
+    }
+    idb_key_encode(ctx, c->cur_pkey, &kw);
+    req = idb_new_request(ctx, rq->tx, this_val,
+                          IDB_OP_PUT, c->dbname, c->store,
+                          0, 0);
+    if (JS_IsException(req)) {
+        free(kw.buf);
+        free(vw.buf);
+        return req;
+    }
+    nrq = idb_req_of(req);
+    nrq->key = kw.buf;
+    nrq->keylen = kw.len;
+    nrq->val = vw.buf;
+    nrq->vallen = vw.len;
+    return req;
+}
+static JSValue idb_cursor_delete(JSContext *ctx,
+                                 JSValueConst this_val,
+                                 int argc,
+                                 JSValueConst *argv)
+{
+    struct idb_cursorobj *c = idb_cursor_of(this_val);
+    struct idb_reqobj *rq;
+    JSValue req;
+    struct idb_reqobj *nrq;
+    struct idb_w kw = {0, 0, 0, 0};
+    (void)argc;
+    (void)argv;
+    if (!c)
+        return JS_ThrowTypeError(ctx, "not a cursor");
+    if (c->done ||
+        JS_VALUE_GET_TAG(c->cur_pkey) == JS_TAG_UNDEFINED)
+        return idb_throw(ctx, "InvalidStateError",
+                         "cursor is not positioned");
+    rq = idb_req_of(c->request);
+    if (!rq || idb_tx_check(ctx, rq->tx, 1) < 0)
+        return JS_EXCEPTION;
+    idb_key_encode(ctx, c->cur_pkey, &kw);
+    req = idb_new_request(ctx, rq->tx, this_val,
+                          IDB_OP_DELETE, c->dbname,
+                          c->store, 0, 0);
+    if (JS_IsException(req)) {
+        free(kw.buf);
+        return req;
+    }
+    nrq = idb_req_of(req);
+    nrq->has_lo = nrq->has_hi = 1;
+    nrq->lo = idb_dup_bytes(kw.buf, kw.len);
+    nrq->lolen = kw.len;
+    nrq->hi = kw.buf;
+    nrq->hilen = kw.len;
+    return req;
+}
+static JSValue idb_cursor_key_get(JSContext *ctx,
+                                  JSValueConst this_val)
+{
+    struct idb_cursorobj *c = idb_cursor_of(this_val);
+    return c ? JS_DupValue(ctx, c->cur_key) : JS_UNDEFINED;
+}
+static JSValue idb_cursor_pkey_get(JSContext *ctx,
+                                   JSValueConst this_val)
+{
+    struct idb_cursorobj *c = idb_cursor_of(this_val);
+    return c ? JS_DupValue(ctx, c->cur_pkey)
+             : JS_UNDEFINED;
+}
+static JSValue idb_cursor_value_get(JSContext *ctx,
+                                    JSValueConst this_val)
+{
+    struct idb_cursorobj *c = idb_cursor_of(this_val);
+    return c ? JS_DupValue(ctx, c->cur_value)
+             : JS_UNDEFINED;
+}
+static JSValue idb_cursor_dir_get(JSContext *ctx,
+                                  JSValueConst this_val)
+{
+    static const char *const names[4] = {
+        "next", "prev", "nextunique", "prevunique"};
+    struct idb_cursorobj *c = idb_cursor_of(this_val);
+    return JS_NewString(ctx, c ? names[c->dir & 3]
+                               : "next");
+}
+static JSValue idb_cursor_source_get(JSContext *ctx,
+                                     JSValueConst this_val)
+{
+    struct idb_cursorobj *c = idb_cursor_of(this_val);
+    return c ? JS_DupValue(ctx, c->source) : JS_NULL;
+}
+static JSValue idb_cursor_req_get(JSContext *ctx,
+                                  JSValueConst this_val)
+{
+    struct idb_cursorobj *c = idb_cursor_of(this_val);
+    return c ? JS_DupValue(ctx, c->request) : JS_NULL;
+}
+static const JSCFunctionListEntry idb_cursor_proto_funcs[] = {
+    JS_CFUNC_DEF("continue", 0, idb_cursor_continue),
+    JS_CFUNC_DEF("advance", 1, idb_cursor_advance),
+    JS_CFUNC_DEF("update", 1, idb_cursor_update),
+    JS_CFUNC_DEF("delete", 0, idb_cursor_delete),
+    JS_CFUNC_DEF("addEventListener", 2, idb_add_listener),
+    JS_CFUNC_DEF("removeEventListener", 2,
+                 idb_remove_listener),
+    JS_CGETSET_DEF("key", idb_cursor_key_get, 0),
+    JS_CGETSET_DEF("primaryKey", idb_cursor_pkey_get, 0),
+    JS_CGETSET_DEF("direction", idb_cursor_dir_get, 0),
+    JS_CGETSET_DEF("source", idb_cursor_source_get, 0),
+    JS_CGETSET_DEF("request", idb_cursor_req_get, 0),
+};
+static const JSCFunctionListEntry
+    idb_cursorval_proto_funcs[] = {
+        JS_CFUNC_DEF("continue", 0, idb_cursor_continue),
+        JS_CFUNC_DEF("advance", 1, idb_cursor_advance),
+        JS_CFUNC_DEF("update", 1, idb_cursor_update),
+        JS_CFUNC_DEF("delete", 0, idb_cursor_delete),
+        JS_CFUNC_DEF("addEventListener", 2,
+                     idb_add_listener),
+        JS_CFUNC_DEF("removeEventListener", 2,
+                     idb_remove_listener),
+        JS_CGETSET_DEF("key", idb_cursor_key_get, 0),
+        JS_CGETSET_DEF("primaryKey", idb_cursor_pkey_get, 0),
+        JS_CGETSET_DEF("value", idb_cursor_value_get, 0),
+        JS_CGETSET_DEF("direction", idb_cursor_dir_get, 0),
+        JS_CGETSET_DEF("source", idb_cursor_source_get, 0),
+        JS_CGETSET_DEF("request", idb_cursor_req_get, 0),
+    };
 static JSValue idb_store_create_index(JSContext *ctx,
                                       JSValueConst this_val,
                                       int argc,
@@ -16436,6 +17277,10 @@ static const JSCFunctionListEntry idb_store_proto_funcs[] = {
     JS_CFUNC_DEF("createIndex", 2, idb_store_create_index),
     JS_CFUNC_DEF("deleteIndex", 1, idb_store_delete_index),
     JS_CFUNC_DEF("index", 1, idb_store_index),
+    JS_CFUNC_MAGIC_DEF("openCursor", 0, idb_store_cursor,
+                       0),
+    JS_CFUNC_MAGIC_DEF("openKeyCursor", 0,
+                       idb_store_cursor, 1),
     JS_CFUNC_DEF("addEventListener", 2, idb_add_listener),
     JS_CFUNC_DEF("removeEventListener", 2,
                  idb_remove_listener),
@@ -16452,6 +17297,10 @@ static const JSCFunctionListEntry idb_index_proto_funcs[] = {
     JS_CFUNC_MAGIC_DEF("getAll", 0, idb_index_query, 2),
     JS_CFUNC_MAGIC_DEF("getAllKeys", 0, idb_index_query, 3),
     JS_CFUNC_MAGIC_DEF("count", 0, idb_index_query, 4),
+    JS_CFUNC_MAGIC_DEF("openCursor", 0, idb_index_cursor,
+                       0),
+    JS_CFUNC_MAGIC_DEF("openKeyCursor", 0,
+                       idb_index_cursor, 1),
     JS_CFUNC_DEF("addEventListener", 2, idb_add_listener),
     JS_CFUNC_DEF("removeEventListener", 2,
                  idb_remove_listener),
@@ -16808,8 +17657,10 @@ static JSValue idb_db_close(JSContext *ctx,
     struct idb_dbobj *d = idb_db_of(this_val);
     (void)argc;
     (void)argv;
-    if (d)
+    if (d && !d->closed) {
         d->closed = 1;
+        idb_wake_parked(ctx); /* OPFS-S1 blocked wake */
+    }
     return JS_UNDEFINED;
 }
 static const JSCFunctionListEntry idb_db_proto_funcs[] = {
@@ -17133,6 +17984,10 @@ static void js_idb_install_class(JSContext *ctx)
 {
     JSValue glob, factory;
     struct idb_hdr *fh;
+    /* OPFS-S1: fresh page, fresh connection registry
+       (old entries belonged to the dead runtime) */
+    g_idb_nconns = 0;
+    g_idb_nparked = 0;
     idb_install_one_class(ctx, &g_idb_factory_class_id,
                           "IDBFactory",
                           idb_factory_finalizer,
@@ -17179,6 +18034,31 @@ static void js_idb_install_class(JSContext *ctx)
                           idb_range_proto_funcs,
                           IDB_NFUNCS(idb_range_proto_funcs),
                           "IDBKeyRange");
+    idb_install_one_class(ctx, &g_idb_cursor_class_id,
+                          "IDBCursor",
+                          idb_cursor_finalizer,
+                          idb_cursor_proto_funcs,
+                          IDB_NFUNCS(
+                              idb_cursor_proto_funcs),
+                          "IDBCursor");
+    idb_install_one_class(ctx, &g_idb_cursorval_class_id,
+                          "IDBCursorWithValue",
+                          idb_cursor_finalizer,
+                          idb_cursorval_proto_funcs,
+                          IDB_NFUNCS(
+                              idb_cursorval_proto_funcs),
+                          "IDBCursorWithValue");
+    /* IDBCursorWithValue inherits IDBCursor (stated:
+       prototype chain only, methods duplicated) */
+    {
+        JSValue vp = JS_GetClassProto(
+            ctx, g_idb_cursorval_class_id);
+        JSValue bp =
+            JS_GetClassProto(ctx, g_idb_cursor_class_id);
+        JS_SetPrototype(ctx, vp, bp);
+        JS_FreeValue(ctx, vp);
+        JS_FreeValue(ctx, bp);
+    }
     /* IDBKeyRange statics live on the constructor */
     glob = JS_GetGlobalObject(ctx);
     {
@@ -17206,6 +18086,1273 @@ static void js_idb_install_class(JSContext *ctx)
     factory = idb_wrap(ctx, g_idb_factory_class_id, fh);
     JS_SetPropertyStr(ctx, glob, "indexedDB", factory);
     JS_FreeValue(ctx, glob);
+}
+
+/* ---------- OPFS-S1: Origin Private File System ----
+   navigator.storage.getDirectory() + FileSystemHandle/
+   FileSystemDirectoryHandle/FileSystemFileHandle over
+   the ui.c host engine (origin computed host-side from
+   the page URL, never passed in; state written through
+   to the KV "opfs" key on every mutation, so files
+   survive reboot). Subset, stated:
+   - quota is kv-bound like IDB-S1: serialized
+     all-origins state <= 8176 bytes, <= 96 entries,
+     path <= 255 bytes, single file <= 4096 bytes.
+     estimate() reports that real cap; persist() /
+     persisted() resolve true because every mutation
+     is already written through to disk (no separate
+     persistence grant exists in this subset).
+   - getFile() returns a File (Blob subclass surface:
+     size/type/arrayBuffer/text/slice + name;
+     lastModified is 0 - no mtime is stored, stated).
+   - createWritable({keepExistingData}): write(string|
+     Blob|ArrayBuffer|TypedArray|DataView|{type:"write",
+     position,data}|{type:"seek",position}|{type:
+     "truncate",size}), seek, truncate, close (flushes
+     whole buffer; quota failure rejects and the stream
+     stays open), abort. Buffer cap 4096 bytes; a write
+     past it rejects QuotaExceededError, buffer intact.
+   - createSyncAccessHandle() is available on the main
+     thread here (browsers restrict it to workers;
+     this guest has no worker model, stated):
+     read/write/getSize/truncate/flush/close, buffered
+     until flush/close (other handles see the data
+     after flush, stated).
+   - directory iteration keys()/values()/entries()
+     (async iterators over a snapshot taken at iterator
+     creation), resolve(), isSameEntry(),
+     queryPermission()/requestPermission() resolve
+     "granted" (OPFS needs no permission prompt).
+   - errors are plain Error objects with the DOM name
+     (NotFoundError/TypeMismatchError/
+     InvalidModificationError/QuotaExceededError/
+     InvalidStateError), the STORAGE-S1 rule.
+   - move()/rename are not implemented (stated). */
+extern int js_host_opfs_stat(const char *path, int *isdir,
+                             int *size);
+extern int js_host_opfs_create(const char *path, int isdir);
+extern int js_host_opfs_write(const char *path,
+                              const unsigned char *data,
+                              int len);
+extern int js_host_opfs_read(const char *path,
+                             unsigned char *out, int cap);
+extern int js_host_opfs_remove(const char *path);
+extern int js_host_opfs_child(const char *dir, int idx,
+                              char *out, int cap,
+                              int *isdir);
+extern int js_host_opfs_usage(int *quota);
+#define OPFS_PATH_MAX 255
+#define OPFS_BUF_MAX 4096
+static JSClassID g_opfs_handle_class_id,
+    g_opfs_dir_class_id, g_opfs_file_class_id,
+    g_opfs_writable_class_id, g_opfs_sync_class_id,
+    g_opfs_iter_class_id;
+struct opfs_handle {
+    char path[OPFS_PATH_MAX + 1];
+    int isdir;
+};
+struct opfs_stream {
+    char path[OPFS_PATH_MAX + 1];
+    unsigned char *buf;
+    int len, cap, pos, closed;
+};
+struct opfs_iter {
+    int mode; /* 0 keys, 1 values, 2 entries */
+    int n, idx;
+    char (*names)[64];
+    int *isdirs;
+    char dir[OPFS_PATH_MAX + 1];
+};
+static JSValue opfs_err(JSContext *ctx, const char *name,
+                        const char *msg)
+{
+    JSValue e = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, e, "name",
+                      JS_NewString(ctx, name));
+    JS_SetPropertyStr(ctx, e, "message",
+                      JS_NewString(ctx, msg));
+    return e;
+}
+static JSValue opfs_throw(JSContext *ctx, const char *name,
+                          const char *msg)
+{
+    return JS_Throw(ctx, opfs_err(ctx, name, msg));
+}
+static JSValue opfs_rejected(JSContext *ctx,
+                             const char *name,
+                             const char *msg)
+{
+    JSValue fns[2], prom;
+    prom = JS_NewPromiseCapability(ctx, fns);
+    if (JS_IsException(prom))
+        return prom;
+    {
+        JSValue e = opfs_err(ctx, name, msg);
+        JSValue r = JS_Call(ctx, fns[1], JS_UNDEFINED, 1,
+                            &e);
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, e);
+    }
+    JS_FreeValue(ctx, fns[0]);
+    JS_FreeValue(ctx, fns[1]);
+    return prom;
+}
+static JSValue opfs_resolved(JSContext *ctx, JSValue v)
+{
+    return js_blob_resolved(ctx, v);
+}
+static void opfs_handle_finalizer(JSRuntime *rt,
+                                  JSValue val)
+{
+    struct opfs_handle *h =
+        (struct opfs_handle *)JS_GetOpaque(
+            val, g_opfs_dir_class_id);
+    (void)rt;
+    if (!h)
+        h = (struct opfs_handle *)JS_GetOpaque(
+            val, g_opfs_file_class_id);
+    if (!h)
+        h = (struct opfs_handle *)JS_GetOpaque(
+            val, g_opfs_handle_class_id);
+    free(h);
+}
+static void opfs_stream_finalizer(JSRuntime *rt,
+                                  JSValue val)
+{
+    struct opfs_stream *st =
+        (struct opfs_stream *)JS_GetOpaque(
+            val, g_opfs_writable_class_id);
+    (void)rt;
+    if (!st)
+        st = (struct opfs_stream *)JS_GetOpaque(
+            val, g_opfs_sync_class_id);
+    if (!st)
+        return;
+    free(st->buf);
+    free(st);
+}
+static void opfs_iter_finalizer(JSRuntime *rt, JSValue val)
+{
+    struct opfs_iter *it =
+        (struct opfs_iter *)JS_GetOpaque(
+            val, g_opfs_iter_class_id);
+    (void)rt;
+    if (!it)
+        return;
+    free(it->names);
+    free(it->isdirs);
+    free(it);
+}
+static struct opfs_handle *opfs_handle_of(JSValueConst v)
+{
+    struct opfs_handle *h =
+        (struct opfs_handle *)JS_GetOpaque(
+            v, g_opfs_dir_class_id);
+    if (!h)
+        h = (struct opfs_handle *)JS_GetOpaque(
+            v, g_opfs_file_class_id);
+    if (!h)
+        h = (struct opfs_handle *)JS_GetOpaque(
+            v, g_opfs_handle_class_id);
+    return h;
+}
+static JSValue opfs_new_handle(JSContext *ctx,
+                               const char *path, int isdir)
+{
+    struct opfs_handle *h =
+        (struct opfs_handle *)calloc(1, sizeof *h);
+    JSValue o;
+    if (!h)
+        return JS_ThrowOutOfMemory(ctx);
+    js_scopy(h->path, path, (int)sizeof h->path);
+    h->isdir = isdir;
+    o = JS_NewObjectClass(
+        ctx, isdir ? g_opfs_dir_class_id
+                   : g_opfs_file_class_id);
+    if (JS_IsException(o)) {
+        free(h);
+        return o;
+    }
+    JS_SetOpaque(o, h);
+    return o;
+}
+static const char *opfs_basename(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+static int opfs_name_valid(const char *name)
+{
+    int n = (int)strlen(name);
+    if (n == 0 || n > 63)
+        return 0;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return 0;
+    return strchr(name, '/') == 0;
+}
+static int opfs_join(char *out, int cap, const char *dir,
+                     const char *name)
+{
+    int dl = (int)strlen(dir), nl = (int)strlen(name);
+    if (dl + (dl ? 1 : 0) + nl >= cap)
+        return -1;
+    memcpy(out, dir, (size_t)dl);
+    if (dl)
+        out[dl++] = '/';
+    memcpy(out + dl, name, (size_t)nl + 1);
+    return 0;
+}
+/* ----- handle common ----- */
+static JSValue opfs_kind_get(JSContext *ctx,
+                             JSValueConst this_val)
+{
+    struct opfs_handle *h = opfs_handle_of(this_val);
+    return JS_NewString(
+        ctx, h && h->isdir ? "directory" : "file");
+}
+static JSValue opfs_name_get(JSContext *ctx,
+                             JSValueConst this_val)
+{
+    struct opfs_handle *h = opfs_handle_of(this_val);
+    return JS_NewString(
+        ctx, h ? opfs_basename(h->path) : "");
+}
+static JSValue opfs_is_same(JSContext *ctx,
+                            JSValueConst this_val, int argc,
+                            JSValueConst *argv)
+{
+    struct opfs_handle *h = opfs_handle_of(this_val);
+    struct opfs_handle *o =
+        argc >= 1 ? opfs_handle_of(argv[0]) : 0;
+    int same = h && o && h->isdir == o->isdir &&
+               strcmp(h->path, o->path) == 0;
+    return opfs_resolved(ctx, JS_NewBool(ctx, same));
+}
+static JSValue opfs_perm(JSContext *ctx,
+                         JSValueConst this_val, int argc,
+                         JSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return opfs_resolved(ctx, JS_NewString(ctx, "granted"));
+}
+/* ----- directory ----- */
+static JSValue opfs_get_child(JSContext *ctx,
+                              JSValueConst this_val,
+                              int argc,
+                              JSValueConst *argv, int magic)
+{
+    struct opfs_handle *h = opfs_handle_of(this_val);
+    char name[128], path[OPFS_PATH_MAX + 1];
+    const char *s;
+    int create = 0, isdir, size, rc;
+    if (!h || !h->isdir)
+        return JS_ThrowTypeError(ctx,
+                                 "not a directory handle");
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx, "name required");
+    s = JS_ToCString(ctx, argv[0]);
+    if (!s)
+        return JS_EXCEPTION;
+    js_scopy(name, s, (int)sizeof name);
+    JS_FreeCString(ctx, s);
+    if (!opfs_name_valid(name))
+        return opfs_rejected(ctx, "TypeError",
+                             "invalid entry name");
+    if (argc >= 2 && JS_IsObject(argv[1])) {
+        JSValue cv = JS_GetPropertyStr(ctx, argv[1],
+                                       "create");
+        create = JS_ToBool(ctx, cv) == 1;
+        JS_FreeValue(ctx, cv);
+    }
+    if (js_host_opfs_stat(h->path, &isdir, &size) != 0 ||
+        !isdir)
+        return opfs_rejected(ctx, "NotFoundError",
+                             "directory no longer exists");
+    if (opfs_join(path, (int)sizeof path, h->path, name) < 0)
+        return opfs_rejected(ctx, "QuotaExceededError",
+                             "path too long");
+    rc = js_host_opfs_stat(path, &isdir, &size);
+    if (rc == 0) {
+        if (isdir != magic)
+            return opfs_rejected(
+                ctx, "TypeMismatchError",
+                magic ? "entry is a file"
+                      : "entry is a directory");
+        return opfs_resolved(
+            ctx, opfs_new_handle(ctx, path, magic));
+    }
+    if (!create)
+        return opfs_rejected(ctx, "NotFoundError",
+                             "entry not found");
+    rc = js_host_opfs_create(path, magic);
+    if (rc == 2)
+        return opfs_rejected(ctx, "QuotaExceededError",
+                             "storage quota exceeded");
+    if (rc != 0)
+        return opfs_rejected(ctx, "InvalidStateError",
+                             "create failed");
+    return opfs_resolved(ctx,
+                         opfs_new_handle(ctx, path, magic));
+}
+static int opfs_remove_tree(const char *path, int isdir)
+{
+    if (isdir) {
+        char name[64];
+        int cisdir;
+        while (js_host_opfs_child(path, 0, name,
+                                  (int)sizeof name,
+                                  &cisdir) >= 0) {
+            char child[OPFS_PATH_MAX + 1];
+            if (opfs_join(child, (int)sizeof child, path,
+                          name) < 0)
+                return -1;
+            if (opfs_remove_tree(child, cisdir) < 0)
+                return -1;
+        }
+    }
+    return js_host_opfs_remove(path) == 0 ? 0 : -1;
+}
+static JSValue opfs_remove_entry(JSContext *ctx,
+                                 JSValueConst this_val,
+                                 int argc,
+                                 JSValueConst *argv)
+{
+    struct opfs_handle *h = opfs_handle_of(this_val);
+    char name[128], path[OPFS_PATH_MAX + 1];
+    const char *s;
+    int recursive = 0, isdir, size;
+    if (!h || !h->isdir)
+        return JS_ThrowTypeError(ctx,
+                                 "not a directory handle");
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx, "name required");
+    s = JS_ToCString(ctx, argv[0]);
+    if (!s)
+        return JS_EXCEPTION;
+    js_scopy(name, s, (int)sizeof name);
+    JS_FreeCString(ctx, s);
+    if (!opfs_name_valid(name))
+        return opfs_rejected(ctx, "TypeError",
+                             "invalid entry name");
+    if (argc >= 2 && JS_IsObject(argv[1])) {
+        JSValue rv = JS_GetPropertyStr(ctx, argv[1],
+                                       "recursive");
+        recursive = JS_ToBool(ctx, rv) == 1;
+        JS_FreeValue(ctx, rv);
+    }
+    if (opfs_join(path, (int)sizeof path, h->path, name) < 0)
+        return opfs_rejected(ctx, "NotFoundError",
+                             "entry not found");
+    if (js_host_opfs_stat(path, &isdir, &size) != 0)
+        return opfs_rejected(ctx, "NotFoundError",
+                             "entry not found");
+    if (isdir && !recursive) {
+        char cn[64];
+        int ci;
+        if (js_host_opfs_child(path, 0, cn, (int)sizeof cn,
+                               &ci) >= 0)
+            return opfs_rejected(
+                ctx, "InvalidModificationError",
+                "directory not empty");
+    }
+    if (opfs_remove_tree(path, isdir) < 0)
+        return opfs_rejected(ctx, "InvalidStateError",
+                             "remove failed");
+    return opfs_resolved(ctx, JS_UNDEFINED);
+}
+static JSValue opfs_resolve(JSContext *ctx,
+                            JSValueConst this_val, int argc,
+                            JSValueConst *argv)
+{
+    struct opfs_handle *h = opfs_handle_of(this_val);
+    struct opfs_handle *o =
+        argc >= 1 ? opfs_handle_of(argv[0]) : 0;
+    JSValue arr;
+    const char *rest;
+    int idx = 0;
+    if (!h || !h->isdir || !o)
+        return opfs_resolved(ctx, JS_NULL);
+    if (strcmp(h->path, o->path) == 0)
+        return opfs_resolved(ctx, JS_NewArray(ctx));
+    if (h->path[0] == 0) {
+        rest = o->path;
+    } else {
+        int dl = (int)strlen(h->path);
+        if (strncmp(o->path, h->path, (size_t)dl) != 0 ||
+            o->path[dl] != '/')
+            return opfs_resolved(ctx, JS_NULL);
+        rest = o->path + dl + 1;
+    }
+    arr = JS_NewArray(ctx);
+    while (*rest) {
+        const char *slash = strchr(rest, '/');
+        int n = slash ? (int)(slash - rest)
+                      : (int)strlen(rest);
+        JS_SetPropertyUint32(
+            ctx, arr, (uint32_t)idx++,
+            JS_NewStringLen(ctx, rest, (size_t)n));
+        rest += n + (slash ? 1 : 0);
+    }
+    return opfs_resolved(ctx, arr);
+}
+static JSValue opfs_iter_next(JSContext *ctx,
+                              JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+{
+    struct opfs_iter *it =
+        (struct opfs_iter *)JS_GetOpaque(
+            this_val, g_opfs_iter_class_id);
+    JSValue res = JS_NewObject(ctx);
+    (void)argc;
+    (void)argv;
+    if (!it || it->idx >= it->n) {
+        JS_SetPropertyStr(ctx, res, "value",
+                          JS_UNDEFINED);
+        JS_SetPropertyStr(ctx, res, "done",
+                          JS_NewBool(ctx, 1));
+        return opfs_resolved(ctx, res);
+    }
+    {
+        char path[OPFS_PATH_MAX + 1];
+        JSValue val;
+        opfs_join(path, (int)sizeof path, it->dir,
+                  it->names[it->idx]);
+        if (it->mode == 0) {
+            val = JS_NewString(ctx, it->names[it->idx]);
+        } else if (it->mode == 1) {
+            val = opfs_new_handle(ctx, path,
+                                  it->isdirs[it->idx]);
+        } else {
+            val = JS_NewArray(ctx);
+            JS_SetPropertyUint32(
+                ctx, val, 0,
+                JS_NewString(ctx, it->names[it->idx]));
+            JS_SetPropertyUint32(
+                ctx, val, 1,
+                opfs_new_handle(ctx, path,
+                                it->isdirs[it->idx]));
+        }
+        it->idx++;
+        JS_SetPropertyStr(ctx, res, "value", val);
+        JS_SetPropertyStr(ctx, res, "done",
+                          JS_NewBool(ctx, 0));
+    }
+    return opfs_resolved(ctx, res);
+}
+static JSValue opfs_iter_self(JSContext *ctx,
+                              JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return JS_DupValue(ctx, this_val);
+}
+static JSValue opfs_iterate(JSContext *ctx,
+                            JSValueConst this_val,
+                            int argc, JSValueConst *argv,
+                            int magic)
+{
+    struct opfs_handle *h = opfs_handle_of(this_val);
+    struct opfs_iter *it;
+    JSValue o;
+    int i;
+    (void)argc;
+    (void)argv;
+    if (!h || !h->isdir)
+        return JS_ThrowTypeError(ctx,
+                                 "not a directory handle");
+    it = (struct opfs_iter *)calloc(1, sizeof *it);
+    if (!it)
+        return JS_ThrowOutOfMemory(ctx);
+    it->mode = magic;
+    js_scopy(it->dir, h->path, (int)sizeof it->dir);
+    it->names = (char (*)[64])calloc(96, 64);
+    it->isdirs = (int *)calloc(96, sizeof(int));
+    if (!it->names || !it->isdirs) {
+        free(it->names);
+        free(it->isdirs);
+        free(it);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    for (i = 0; i < 96; i++) {
+        if (js_host_opfs_child(h->path, i, it->names[i],
+                               64, &it->isdirs[i]) < 0)
+            break;
+        it->n++;
+    }
+    o = JS_NewObjectClass(ctx, g_opfs_iter_class_id);
+    if (JS_IsException(o)) {
+        free(it->names);
+        free(it->isdirs);
+        free(it);
+        return o;
+    }
+    JS_SetOpaque(o, it);
+    return o;
+}
+/* ----- file ----- */
+static JSValue opfs_get_file(JSContext *ctx,
+                             JSValueConst this_val,
+                             int argc, JSValueConst *argv)
+{
+    struct opfs_handle *h = opfs_handle_of(this_val);
+    unsigned char *buf;
+    int n;
+    (void)argc;
+    (void)argv;
+    if (!h || h->isdir)
+        return JS_ThrowTypeError(ctx, "not a file handle");
+    buf = (unsigned char *)malloc(OPFS_BUF_MAX);
+    if (!buf)
+        return JS_ThrowOutOfMemory(ctx);
+    n = js_host_opfs_read(h->path, buf, OPFS_BUF_MAX);
+    if (n < 0) {
+        free(buf);
+        return opfs_rejected(ctx, "NotFoundError",
+                             "file no longer exists");
+    }
+    return opfs_resolved(
+        ctx, js_file_wrap(ctx, buf, (size_t)n, "",
+                          opfs_basename(h->path)));
+}
+static int opfs_stream_reserve(struct opfs_stream *st,
+                               int need)
+{
+    unsigned char *nb;
+    int ncap;
+    if (need <= st->cap)
+        return 0;
+    if (need > OPFS_BUF_MAX)
+        return -1;
+    ncap = st->cap ? st->cap : 256;
+    while (ncap < need)
+        ncap *= 2;
+    if (ncap > OPFS_BUF_MAX)
+        ncap = OPFS_BUF_MAX;
+    nb = (unsigned char *)realloc(st->buf, (size_t)ncap);
+    if (!nb)
+        return -1;
+    st->buf = nb;
+    st->cap = ncap;
+    return 0;
+}
+static int opfs_stream_write_at(struct opfs_stream *st,
+                                int pos,
+                                const unsigned char *data,
+                                int len)
+{
+    int end = pos + len, i;
+    if (pos < 0 || end > OPFS_BUF_MAX)
+        return -1;
+    if (opfs_stream_reserve(st, end) < 0)
+        return -1;
+    for (i = st->len; i < pos; i++)
+        st->buf[i] = 0;
+    memcpy(st->buf + pos, data, (size_t)len);
+    if (end > st->len)
+        st->len = end;
+    return 0;
+}
+static int opfs_stream_truncate(struct opfs_stream *st,
+                                int size)
+{
+    int i;
+    if (size < 0 || size > OPFS_BUF_MAX)
+        return -1;
+    if (opfs_stream_reserve(st, size) < 0)
+        return -1;
+    for (i = st->len; i < size; i++)
+        st->buf[i] = 0;
+    st->len = size;
+    if (st->pos > size)
+        st->pos = size;
+    return 0;
+}
+static struct opfs_stream *opfs_new_stream(JSContext *ctx,
+                                           const char *path,
+                                           int keep)
+{
+    struct opfs_stream *st =
+        (struct opfs_stream *)calloc(1, sizeof *st);
+    (void)ctx;
+    if (!st)
+        return 0;
+    js_scopy(st->path, path, (int)sizeof st->path);
+    if (keep) {
+        unsigned char tmp[OPFS_BUF_MAX];
+        int n = js_host_opfs_read(path, tmp,
+                                  (int)sizeof tmp);
+        if (n > 0)
+            opfs_stream_write_at(st, 0, tmp, n);
+    }
+    st->pos = 0;
+    return st;
+}
+static JSValue opfs_create_writable(JSContext *ctx,
+                                    JSValueConst this_val,
+                                    int argc,
+                                    JSValueConst *argv)
+{
+    struct opfs_handle *h = opfs_handle_of(this_val);
+    struct opfs_stream *st;
+    JSValue o;
+    int keep = 0, isdir, size;
+    if (!h || h->isdir)
+        return JS_ThrowTypeError(ctx, "not a file handle");
+    if (argc >= 1 && JS_IsObject(argv[0])) {
+        JSValue kv = JS_GetPropertyStr(
+            ctx, argv[0], "keepExistingData");
+        keep = JS_ToBool(ctx, kv) == 1;
+        JS_FreeValue(ctx, kv);
+    }
+    if (js_host_opfs_stat(h->path, &isdir, &size) != 0 ||
+        isdir)
+        return opfs_rejected(ctx, "NotFoundError",
+                             "file no longer exists");
+    st = opfs_new_stream(ctx, h->path, keep);
+    if (!st)
+        return JS_ThrowOutOfMemory(ctx);
+    o = JS_NewObjectClass(ctx, g_opfs_writable_class_id);
+    if (JS_IsException(o)) {
+        free(st->buf);
+        free(st);
+        return o;
+    }
+    JS_SetOpaque(o, st);
+    return opfs_resolved(ctx, o);
+}
+static JSValue opfs_create_sync(JSContext *ctx,
+                                JSValueConst this_val,
+                                int argc,
+                                JSValueConst *argv)
+{
+    struct opfs_handle *h = opfs_handle_of(this_val);
+    struct opfs_stream *st;
+    JSValue o;
+    int isdir, size;
+    (void)argc;
+    (void)argv;
+    if (!h || h->isdir)
+        return JS_ThrowTypeError(ctx, "not a file handle");
+    if (js_host_opfs_stat(h->path, &isdir, &size) != 0 ||
+        isdir)
+        return opfs_rejected(ctx, "NotFoundError",
+                             "file no longer exists");
+    st = opfs_new_stream(ctx, h->path, 1);
+    if (!st)
+        return JS_ThrowOutOfMemory(ctx);
+    o = JS_NewObjectClass(ctx, g_opfs_sync_class_id);
+    if (JS_IsException(o)) {
+        free(st->buf);
+        free(st);
+        return o;
+    }
+    JS_SetOpaque(o, st);
+    return opfs_resolved(ctx, o);
+}
+/* extract bytes from string/Blob/ArrayBuffer/view;
+   returns malloc'd copy or NULL with *err set */
+static unsigned char *opfs_data_bytes(JSContext *ctx,
+                                      JSValueConst v,
+                                      int *len, int *err)
+{
+    struct js_blob *b = js_blob_of(v);
+    unsigned char *out;
+    *err = 0;
+    if (b) {
+        out = (unsigned char *)malloc(b->len ? b->len : 1);
+        if (out) {
+            memcpy(out, b->data, b->len);
+            *len = (int)b->len;
+        }
+        return out;
+    }
+    if (JS_IsObject(v)) {
+        size_t off = 0, tl = 0, bpe = 1, blen = 0;
+        JSValue buf = JS_GetTypedArrayBuffer(ctx, v, &off,
+                                             &tl, &bpe);
+        if (!JS_IsException(buf)) {
+            unsigned char *bp =
+                JS_GetArrayBuffer(ctx, &blen, buf);
+            out = 0;
+            if (bp) {
+                out = (unsigned char *)malloc(tl ? tl : 1);
+                if (out) {
+                    memcpy(out, bp + off, tl);
+                    *len = (int)tl;
+                }
+            }
+            JS_FreeValue(ctx, buf);
+            return out;
+        }
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        {
+            size_t bl = 0;
+            unsigned char *bp =
+                JS_GetArrayBuffer(ctx, &bl, v);
+            if (bp) {
+                out = (unsigned char *)malloc(bl ? bl : 1);
+                if (out) {
+                    memcpy(out, bp, bl);
+                    *len = (int)bl;
+                }
+                return out;
+            }
+        }
+    }
+    {
+        size_t sl = 0;
+        const char *cs = JS_ToCStringLen(ctx, &sl, v);
+        if (!cs) {
+            *err = 1;
+            return 0;
+        }
+        out = (unsigned char *)malloc(sl ? sl : 1);
+        if (out) {
+            memcpy(out, cs, sl);
+            *len = (int)sl;
+        }
+        JS_FreeCString(ctx, cs);
+        return out;
+    }
+}
+static struct opfs_stream *opfs_writable_of(
+    JSValueConst v)
+{
+    return (struct opfs_stream *)JS_GetOpaque(
+        v, g_opfs_writable_class_id);
+}
+static JSValue opfs_w_write(JSContext *ctx,
+                            JSValueConst this_val, int argc,
+                            JSValueConst *argv)
+{
+    struct opfs_stream *st = opfs_writable_of(this_val);
+    JSValue data;
+    int pos, err = 0, len = 0;
+    unsigned char *bytes;
+    if (!st)
+        return JS_ThrowTypeError(ctx, "not a writable");
+    if (st->closed)
+        return opfs_rejected(ctx, "InvalidStateError",
+                             "stream is closed");
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx, "data required");
+    data = argv[0];
+    pos = st->pos;
+    if (JS_IsObject(argv[0]) && !js_blob_of(argv[0])) {
+        JSValue tv = JS_GetPropertyStr(ctx, argv[0],
+                                       "type");
+        const char *ts = JS_ToCString(ctx, tv);
+        int is_cmd = ts && (strcmp(ts, "write") == 0 ||
+                            strcmp(ts, "seek") == 0 ||
+                            strcmp(ts, "truncate") == 0);
+        if (is_cmd) {
+            JSValue pv = JS_GetPropertyStr(
+                ctx, argv[0],
+                strcmp(ts, "truncate") == 0 ? "size"
+                                            : "position");
+            double d = 0;
+            JS_ToFloat64(ctx, &d, pv);
+            JS_FreeValue(ctx, pv);
+            if (strcmp(ts, "seek") == 0) {
+                JS_FreeCString(ctx, ts);
+                JS_FreeValue(ctx, tv);
+                if (d < 0 || d > OPFS_BUF_MAX)
+                    return opfs_rejected(
+                        ctx, "TypeError",
+                        "seek position out of range");
+                st->pos = (int)d;
+                return opfs_resolved(ctx, JS_UNDEFINED);
+            }
+            if (strcmp(ts, "truncate") == 0) {
+                JS_FreeCString(ctx, ts);
+                JS_FreeValue(ctx, tv);
+                if (opfs_stream_truncate(st, (int)d) < 0)
+                    return opfs_rejected(
+                        ctx, "QuotaExceededError",
+                        "truncate past quota");
+                return opfs_resolved(ctx, JS_UNDEFINED);
+            }
+            /* type:"write" */
+            pos = (int)d;
+            data = JS_GetPropertyStr(ctx, argv[0], "data");
+            JS_FreeCString(ctx, ts);
+            JS_FreeValue(ctx, tv);
+            bytes = opfs_data_bytes(ctx, data, &len, &err);
+            JS_FreeValue(ctx, data);
+            if (!bytes)
+                return err ? JS_EXCEPTION
+                           : JS_ThrowOutOfMemory(ctx);
+            if (opfs_stream_write_at(st, pos, bytes,
+                                     len) < 0) {
+                free(bytes);
+                return opfs_rejected(
+                    ctx, "QuotaExceededError",
+                    "write past quota");
+            }
+            st->pos = pos + len;
+            free(bytes);
+            return opfs_resolved(ctx, JS_UNDEFINED);
+        }
+        if (ts)
+            JS_FreeCString(ctx, ts);
+        JS_FreeValue(ctx, tv);
+    }
+    bytes = opfs_data_bytes(ctx, data, &len, &err);
+    if (!bytes)
+        return err ? JS_EXCEPTION
+                   : JS_ThrowOutOfMemory(ctx);
+    if (opfs_stream_write_at(st, pos, bytes, len) < 0) {
+        free(bytes);
+        return opfs_rejected(ctx, "QuotaExceededError",
+                             "write past quota");
+    }
+    st->pos = pos + len;
+    free(bytes);
+    return opfs_resolved(ctx, JS_UNDEFINED);
+}
+static JSValue opfs_w_seek(JSContext *ctx,
+                           JSValueConst this_val, int argc,
+                           JSValueConst *argv)
+{
+    struct opfs_stream *st = opfs_writable_of(this_val);
+    double d = 0;
+    if (!st)
+        return JS_ThrowTypeError(ctx, "not a writable");
+    if (st->closed)
+        return opfs_rejected(ctx, "InvalidStateError",
+                             "stream is closed");
+    if (argc < 1 || JS_ToFloat64(ctx, &d, argv[0]) < 0)
+        return JS_EXCEPTION;
+    if (d < 0 || d > OPFS_BUF_MAX)
+        return opfs_rejected(ctx, "TypeError",
+                             "seek position out of range");
+    st->pos = (int)d;
+    return opfs_resolved(ctx, JS_UNDEFINED);
+}
+static JSValue opfs_w_truncate(JSContext *ctx,
+                               JSValueConst this_val,
+                               int argc,
+                               JSValueConst *argv)
+{
+    struct opfs_stream *st = opfs_writable_of(this_val);
+    double d = 0;
+    if (!st)
+        return JS_ThrowTypeError(ctx, "not a writable");
+    if (st->closed)
+        return opfs_rejected(ctx, "InvalidStateError",
+                             "stream is closed");
+    if (argc < 1 || JS_ToFloat64(ctx, &d, argv[0]) < 0)
+        return JS_EXCEPTION;
+    if (opfs_stream_truncate(st, (int)d) < 0)
+        return opfs_rejected(ctx, "QuotaExceededError",
+                             "truncate past quota");
+    return opfs_resolved(ctx, JS_UNDEFINED);
+}
+static JSValue opfs_w_close(JSContext *ctx,
+                            JSValueConst this_val, int argc,
+                            JSValueConst *argv, int magic)
+{
+    struct opfs_stream *st = opfs_writable_of(this_val);
+    int rc;
+    (void)argc;
+    (void)argv;
+    if (!st)
+        return JS_ThrowTypeError(ctx, "not a writable");
+    if (st->closed)
+        return opfs_resolved(ctx, JS_UNDEFINED);
+    if (magic) { /* abort: discard */
+        st->closed = 1;
+        return opfs_resolved(ctx, JS_UNDEFINED);
+    }
+    rc = js_host_opfs_write(st->path, st->buf, st->len);
+    if (rc == 2)
+        return opfs_rejected(ctx, "QuotaExceededError",
+                             "storage quota exceeded");
+    if (rc != 0)
+        return opfs_rejected(ctx, "NotFoundError",
+                             "file no longer exists");
+    st->closed = 1;
+    return opfs_resolved(ctx, JS_UNDEFINED);
+}
+/* ----- sync access handle ----- */
+static struct opfs_stream *opfs_sync_of(JSValueConst v)
+{
+    return (struct opfs_stream *)JS_GetOpaque(
+        v, g_opfs_sync_class_id);
+}
+static int opfs_sync_at(JSContext *ctx, int argc,
+                        JSValueConst *argv, int idx)
+{
+    int at = 0;
+    if (argc > idx && JS_IsObject(argv[idx])) {
+        JSValue av = JS_GetPropertyStr(ctx, argv[idx],
+                                       "at");
+        double d = 0;
+        if (JS_VALUE_GET_TAG(av) != JS_TAG_UNDEFINED) {
+            JS_ToFloat64(ctx, &d, av);
+            at = (int)d;
+        }
+        JS_FreeValue(ctx, av);
+    }
+    return at;
+}
+static JSValue opfs_sync_read(JSContext *ctx,
+                              JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+{
+    struct opfs_stream *st = opfs_sync_of(this_val);
+    size_t off = 0, tl = 0, bpe = 1, blen = 0;
+    JSValue buf;
+    unsigned char *bp;
+    int at, n;
+    if (!st)
+        return JS_ThrowTypeError(ctx,
+                                 "not a sync access handle");
+    if (st->closed)
+        return opfs_throw(ctx, "InvalidStateError",
+                          "handle is closed");
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx, "buffer required");
+    buf = JS_GetTypedArrayBuffer(ctx, argv[0], &off, &tl,
+                                 &bpe);
+    if (JS_IsException(buf)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        bp = JS_GetArrayBuffer(ctx, &blen, argv[0]);
+        if (!bp)
+            return JS_ThrowTypeError(
+                ctx, "buffer must be a view or ArrayBuffer");
+        off = 0;
+        tl = blen;
+    } else {
+        bp = JS_GetArrayBuffer(ctx, &blen, buf);
+        JS_FreeValue(ctx, buf);
+        if (!bp)
+            return JS_ThrowTypeError(ctx, "bad buffer");
+    }
+    at = opfs_sync_at(ctx, argc, argv, 1);
+    if (at < 0)
+        return JS_ThrowTypeError(ctx, "at < 0");
+    n = 0;
+    if (at < st->len) {
+        n = st->len - at;
+        if (n > (int)tl)
+            n = (int)tl;
+        memcpy(bp + off, st->buf + at, (size_t)n);
+    }
+    return JS_NewInt32(ctx, n);
+}
+static JSValue opfs_sync_write(JSContext *ctx,
+                               JSValueConst this_val,
+                               int argc, JSValueConst *argv)
+{
+    struct opfs_stream *st = opfs_sync_of(this_val);
+    int err = 0, len = 0, at;
+    unsigned char *bytes;
+    if (!st)
+        return JS_ThrowTypeError(ctx,
+                                 "not a sync access handle");
+    if (st->closed)
+        return opfs_throw(ctx, "InvalidStateError",
+                          "handle is closed");
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx, "buffer required");
+    bytes = opfs_data_bytes(ctx, argv[0], &len, &err);
+    if (!bytes)
+        return err ? JS_EXCEPTION
+                   : JS_ThrowOutOfMemory(ctx);
+    at = opfs_sync_at(ctx, argc, argv, 1);
+    if (opfs_stream_write_at(st, at, bytes, len) < 0) {
+        free(bytes);
+        return opfs_throw(ctx, "QuotaExceededError",
+                          "write past quota");
+    }
+    free(bytes);
+    return JS_NewInt32(ctx, len);
+}
+static JSValue opfs_sync_size(JSContext *ctx,
+                              JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+{
+    struct opfs_stream *st = opfs_sync_of(this_val);
+    (void)argc;
+    (void)argv;
+    if (!st)
+        return JS_ThrowTypeError(ctx,
+                                 "not a sync access handle");
+    if (st->closed)
+        return opfs_throw(ctx, "InvalidStateError",
+                          "handle is closed");
+    return JS_NewInt32(ctx, st->len);
+}
+static JSValue opfs_sync_truncate(JSContext *ctx,
+                                  JSValueConst this_val,
+                                  int argc,
+                                  JSValueConst *argv)
+{
+    struct opfs_stream *st = opfs_sync_of(this_val);
+    double d = 0;
+    if (!st)
+        return JS_ThrowTypeError(ctx,
+                                 "not a sync access handle");
+    if (st->closed)
+        return opfs_throw(ctx, "InvalidStateError",
+                          "handle is closed");
+    if (argc < 1 || JS_ToFloat64(ctx, &d, argv[0]) < 0)
+        return JS_EXCEPTION;
+    if (opfs_stream_truncate(st, (int)d) < 0)
+        return opfs_throw(ctx, "QuotaExceededError",
+                          "truncate past quota");
+    return JS_UNDEFINED;
+}
+static JSValue opfs_sync_flush(JSContext *ctx,
+                               JSValueConst this_val,
+                               int argc, JSValueConst *argv,
+                               int magic)
+{
+    struct opfs_stream *st = opfs_sync_of(this_val);
+    int rc;
+    (void)argc;
+    (void)argv;
+    if (!st)
+        return JS_ThrowTypeError(ctx,
+                                 "not a sync access handle");
+    if (st->closed)
+        return JS_UNDEFINED;
+    rc = js_host_opfs_write(st->path, st->buf, st->len);
+    if (rc == 2)
+        return opfs_throw(ctx, "QuotaExceededError",
+                          "storage quota exceeded");
+    if (rc != 0)
+        return opfs_throw(ctx, "NotFoundError",
+                          "file no longer exists");
+    if (magic)
+        st->closed = 1;
+    return JS_UNDEFINED;
+}
+/* ----- navigator.storage ----- */
+static JSValue opfs_storage_get_dir(JSContext *ctx,
+                                    JSValueConst this_val,
+                                    int argc,
+                                    JSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return opfs_resolved(ctx, opfs_new_handle(ctx, "", 1));
+}
+static JSValue opfs_storage_estimate(JSContext *ctx,
+                                     JSValueConst this_val,
+                                     int argc,
+                                     JSValueConst *argv)
+{
+    JSValue o = JS_NewObject(ctx);
+    JSValue det = JS_NewObject(ctx);
+    int quota = 0, used;
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    used = js_host_opfs_usage(&quota);
+    JS_SetPropertyStr(ctx, o, "usage",
+                      JS_NewInt32(ctx, used));
+    JS_SetPropertyStr(ctx, o, "quota",
+                      JS_NewInt32(ctx, quota));
+    JS_SetPropertyStr(ctx, det, "indexedDB",
+                      JS_NewInt32(ctx, 0));
+    JS_SetPropertyStr(ctx, o, "usageDetails", det);
+    return opfs_resolved(ctx, o);
+}
+static JSValue opfs_storage_persist(JSContext *ctx,
+                                    JSValueConst this_val,
+                                    int argc,
+                                    JSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    /* stated: write-through persistence, always true */
+    return opfs_resolved(ctx, JS_NewBool(ctx, 1));
+}
+static const JSCFunctionListEntry opfs_handle_funcs[] = {
+    JS_CFUNC_DEF("isSameEntry", 1, opfs_is_same),
+    JS_CFUNC_DEF("queryPermission", 0, opfs_perm),
+    JS_CFUNC_DEF("requestPermission", 0, opfs_perm),
+    JS_CGETSET_DEF("kind", opfs_kind_get, 0),
+    JS_CGETSET_DEF("name", opfs_name_get, 0),
+};
+static const JSCFunctionListEntry opfs_dir_funcs[] = {
+    JS_CFUNC_MAGIC_DEF("getDirectoryHandle", 1,
+                       opfs_get_child, 1),
+    JS_CFUNC_MAGIC_DEF("getFileHandle", 1, opfs_get_child,
+                       0),
+    JS_CFUNC_DEF("removeEntry", 1, opfs_remove_entry),
+    JS_CFUNC_DEF("resolve", 1, opfs_resolve),
+    JS_CFUNC_MAGIC_DEF("keys", 0, opfs_iterate, 0),
+    JS_CFUNC_MAGIC_DEF("values", 0, opfs_iterate, 1),
+    JS_CFUNC_MAGIC_DEF("entries", 0, opfs_iterate, 2),
+    JS_CFUNC_DEF("isSameEntry", 1, opfs_is_same),
+    JS_CFUNC_DEF("queryPermission", 0, opfs_perm),
+    JS_CFUNC_DEF("requestPermission", 0, opfs_perm),
+    JS_CGETSET_DEF("kind", opfs_kind_get, 0),
+    JS_CGETSET_DEF("name", opfs_name_get, 0),
+};
+static const JSCFunctionListEntry opfs_file_funcs[] = {
+    JS_CFUNC_DEF("getFile", 0, opfs_get_file),
+    JS_CFUNC_DEF("createWritable", 0,
+                 opfs_create_writable),
+    JS_CFUNC_DEF("createSyncAccessHandle", 0,
+                 opfs_create_sync),
+    JS_CFUNC_DEF("isSameEntry", 1, opfs_is_same),
+    JS_CFUNC_DEF("queryPermission", 0, opfs_perm),
+    JS_CFUNC_DEF("requestPermission", 0, opfs_perm),
+    JS_CGETSET_DEF("kind", opfs_kind_get, 0),
+    JS_CGETSET_DEF("name", opfs_name_get, 0),
+};
+static const JSCFunctionListEntry opfs_writable_funcs[] = {
+    JS_CFUNC_DEF("write", 1, opfs_w_write),
+    JS_CFUNC_MAGIC_DEF("close", 0, opfs_w_close, 0),
+    JS_CFUNC_MAGIC_DEF("abort", 0, opfs_w_close, 1),
+    JS_CFUNC_DEF("seek", 1, opfs_w_seek),
+    JS_CFUNC_DEF("truncate", 1, opfs_w_truncate),
+};
+static const JSCFunctionListEntry opfs_sync_funcs[] = {
+    JS_CFUNC_DEF("read", 1, opfs_sync_read),
+    JS_CFUNC_DEF("write", 1, opfs_sync_write),
+    JS_CFUNC_DEF("getSize", 0, opfs_sync_size),
+    JS_CFUNC_DEF("truncate", 1, opfs_sync_truncate),
+    JS_CFUNC_MAGIC_DEF("flush", 0, opfs_sync_flush, 0),
+    JS_CFUNC_MAGIC_DEF("close", 0, opfs_sync_flush, 1),
+};
+static const JSCFunctionListEntry opfs_iter_funcs[] = {
+    JS_CFUNC_DEF("next", 0, opfs_iter_next),
+};
+#define OPFS_NFUNCS(a) ((int)(sizeof(a) / sizeof((a)[0])))
+static void opfs_install_one(JSContext *ctx, JSClassID *id,
+                             const char *name,
+                             JSClassFinalizer *fin,
+                             const JSCFunctionListEntry *f,
+                             int nf, const char *global)
+{
+    JSClassDef def;
+    JSValue proto, glob;
+    JS_NewClassID(id);
+    memset(&def, 0, sizeof def);
+    def.class_name = name;
+    def.finalizer = fin;
+    JS_NewClass(g_rt, *id, &def);
+    proto = JS_NewObject(ctx);
+    if (f)
+        JS_SetPropertyFunctionList(ctx, proto, f, nf);
+    JS_SetClassProto(ctx, *id, proto);
+    if (global) {
+        JSValue ctor = JS_NewCFunction2(
+            ctx, idb_illegal_ctor, name, 0,
+            JS_CFUNC_constructor, 0);
+        JS_SetPropertyStr(ctx, ctor, "prototype",
+                          JS_DupValue(ctx, proto));
+        glob = JS_GetGlobalObject(ctx);
+        JS_SetPropertyStr(ctx, glob, global, ctor);
+        JS_FreeValue(ctx, glob);
+    }
+    /* JS_SetClassProto takes ownership: do not free */
+}
+static void opfs_install(JSContext *ctx, JSValue glob,
+                         JSValue nav)
+{
+    JSValue storage, proto, base, sym, async_iter;
+    opfs_install_one(ctx, &g_opfs_handle_class_id,
+                     "FileSystemHandle",
+                     opfs_handle_finalizer,
+                     opfs_handle_funcs,
+                     OPFS_NFUNCS(opfs_handle_funcs),
+                     "FileSystemHandle");
+    opfs_install_one(ctx, &g_opfs_dir_class_id,
+                     "FileSystemDirectoryHandle",
+                     opfs_handle_finalizer, opfs_dir_funcs,
+                     OPFS_NFUNCS(opfs_dir_funcs),
+                     "FileSystemDirectoryHandle");
+    opfs_install_one(ctx, &g_opfs_file_class_id,
+                     "FileSystemFileHandle",
+                     opfs_handle_finalizer, opfs_file_funcs,
+                     OPFS_NFUNCS(opfs_file_funcs),
+                     "FileSystemFileHandle");
+    opfs_install_one(ctx, &g_opfs_writable_class_id,
+                     "FileSystemWritableFileStream",
+                     opfs_stream_finalizer,
+                     opfs_writable_funcs,
+                     OPFS_NFUNCS(opfs_writable_funcs),
+                     "FileSystemWritableFileStream");
+    opfs_install_one(ctx, &g_opfs_sync_class_id,
+                     "FileSystemSyncAccessHandle",
+                     opfs_stream_finalizer, opfs_sync_funcs,
+                     OPFS_NFUNCS(opfs_sync_funcs),
+                     "FileSystemSyncAccessHandle");
+    opfs_install_one(ctx, &g_opfs_iter_class_id,
+                     "FileSystemDirectoryIterator",
+                     opfs_iter_finalizer, opfs_iter_funcs,
+                     OPFS_NFUNCS(opfs_iter_funcs), 0);
+    /* prototype chains: dir/file handles inherit
+       FileSystemHandle */
+    base = JS_GetClassProto(ctx, g_opfs_handle_class_id);
+    proto = JS_GetClassProto(ctx, g_opfs_dir_class_id);
+    JS_SetPrototype(ctx, proto, base);
+    JS_FreeValue(ctx, proto);
+    proto = JS_GetClassProto(ctx, g_opfs_file_class_id);
+    JS_SetPrototype(ctx, proto, base);
+    JS_FreeValue(ctx, proto);
+    JS_FreeValue(ctx, base);
+    /* Symbol.asyncIterator: directory handle iterates
+       entries; the iterator iterates itself */
+    sym = JS_GetPropertyStr(ctx, glob, "Symbol");
+    if (JS_IsObject(sym)) {
+        async_iter =
+            JS_GetPropertyStr(ctx, sym, "asyncIterator");
+        if (JS_VALUE_GET_TAG(async_iter) == JS_TAG_SYMBOL) {
+            JSAtom at = JS_ValueToAtom(ctx, async_iter);
+            proto = JS_GetClassProto(ctx,
+                                     g_opfs_dir_class_id);
+            JS_SetProperty(
+                ctx, proto, at,
+                JS_NewCFunctionMagic(
+                    ctx, (JSCFunctionMagic *)opfs_iterate,
+                    "entries", 0, JS_CFUNC_generic_magic,
+                    2));
+            JS_FreeValue(ctx, proto);
+            proto = JS_GetClassProto(ctx,
+                                     g_opfs_iter_class_id);
+            JS_SetProperty(
+                ctx, proto, at,
+                JS_NewCFunction(ctx, opfs_iter_self,
+                                "[Symbol.asyncIterator]",
+                                0));
+            JS_FreeValue(ctx, proto);
+            JS_FreeAtom(ctx, at);
+        }
+        JS_FreeValue(ctx, async_iter);
+    }
+    JS_FreeValue(ctx, sym);
+    storage = JS_NewObject(ctx);
+    JS_SetPropertyStr(
+        ctx, storage, "getDirectory",
+        JS_NewCFunction(ctx, opfs_storage_get_dir,
+                        "getDirectory", 0));
+    JS_SetPropertyStr(
+        ctx, storage, "estimate",
+        JS_NewCFunction(ctx, opfs_storage_estimate,
+                        "estimate", 0));
+    JS_SetPropertyStr(
+        ctx, storage, "persist",
+        JS_NewCFunction(ctx, opfs_storage_persist,
+                        "persist", 0));
+    JS_SetPropertyStr(
+        ctx, storage, "persisted",
+        JS_NewCFunction(ctx, opfs_storage_persist,
+                        "persisted", 0));
+    JS_SetPropertyStr(ctx, nav, "storage", storage);
+    /* File constructor + class */
+    js_file_install(ctx, glob);
 }
 
 /* ---------- location / document ---------- */
@@ -17560,6 +19707,8 @@ static void js_install_globals(JSContext *ctx)
         /* ANIMAPI-S1: Animation/KeyframeEffect +
            document.timeline */
         anim_install(ctx, glob);
+        /* OPFS-S1: navigator.storage + File */
+        opfs_install(ctx, glob, nav);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));

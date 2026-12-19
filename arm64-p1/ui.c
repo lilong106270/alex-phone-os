@@ -75917,6 +75917,379 @@ void js_host_idb_keygen_observe(const char *db,
         idb_save();
     }
 }
+/* --- OPFS-S1: Origin Private File System host engine.
+   All origins' OPFS trees live in host RAM as flat
+   entries (origin, path, isdir, data blob in a double
+   pool with GC, the STORAGE/IDB pattern); the origin is
+   computed here from the page URL (ws_origin), never
+   passed in, so a page only reaches its own tree.
+   Paths are '/'-joined names, root is "". Persistence:
+   the whole state serializes into the one KV key "opfs"
+   and is written through on every mutation; a malformed
+   payload at boot drops the whole table. Quota (stated,
+   kv-bound like IDB-S1): serialized all-origins state
+   <= KV_MAX_PAYLOAD-16 bytes, <= 96 entries total,
+   path <= 255 bytes, single file <= 4096 bytes; a
+   rejected write changes nothing and prints a marker.
+   Payload v1: u8 ver=1, u16 nent; per entry: str
+   origin, str path, u8 isdir, u16 dlen + data.
+   (str = u16 length + bytes.) --- */
+#define OPFS_MAX_ENT 96
+#define OPFS_POOL_CAP 49152
+#define OPFS_SER_MAX (KV_MAX_PAYLOAD - 16)
+#define OPFS_FILE_MAX 4096
+struct opfs_ent {
+    int ooff, olen, poff, plen, doff, dlen;
+    u8 isdir;
+};
+static struct opfs_ent g_opfs[OPFS_MAX_ENT];
+static int g_opfs_nent;
+static u8 g_opfs_pool[2][OPFS_POOL_CAP];
+static int g_opfs_pool_cur, g_opfs_pool_used;
+
+static int opfs_pool_gc(void)
+{
+    u8 *dst = g_opfs_pool[g_opfs_pool_cur ^ 1];
+    int n = 0, i, j;
+    for (i = 0; i < g_opfs_nent; i++) {
+        struct opfs_ent *e = &g_opfs[i];
+        struct { int *off, len; } spans[3];
+        spans[0].off = &e->ooff; spans[0].len = e->olen;
+        spans[1].off = &e->poff; spans[1].len = e->plen;
+        spans[2].off = &e->doff; spans[2].len = e->dlen;
+        for (j = 0; j < 3; j++) {
+            int off = *spans[j].off, len = spans[j].len, t;
+            if (len <= 0) {
+                *spans[j].off = n;
+                continue;
+            }
+            if (n + len > OPFS_POOL_CAP)
+                return -1;
+            for (t = 0; t < len; t++)
+                dst[n + t] =
+                    g_opfs_pool[g_opfs_pool_cur][off + t];
+            *spans[j].off = n;
+            n += len;
+        }
+    }
+    g_opfs_pool_cur ^= 1;
+    g_opfs_pool_used = n;
+    return 0;
+}
+static int opfs_pool_put(const u8 *p, int len)
+{
+    int off, i;
+    if (len < 0 || len > OPFS_POOL_CAP)
+        return -1;
+    if (g_opfs_pool_used + len > OPFS_POOL_CAP) {
+        if (opfs_pool_gc() != 0)
+            return -1;
+        if (g_opfs_pool_used + len > OPFS_POOL_CAP)
+            return -1;
+    }
+    off = g_opfs_pool_used;
+    for (i = 0; i < len; i++)
+        g_opfs_pool[g_opfs_pool_cur][off + i] = p[i];
+    g_opfs_pool_used += len;
+    return off;
+}
+static int opfs_ser_size(void)
+{
+    int n = 3, i;
+    for (i = 0; i < g_opfs_nent; i++)
+        n += 2 + g_opfs[i].olen + 2 + g_opfs[i].plen + 1 +
+             2 + g_opfs[i].dlen;
+    return n;
+}
+static void opfs_save(void)
+{
+    struct ser s = {kv_ser, 0};
+    int i;
+    if (!g_store_ok)
+        return;
+    ser_u8(&s, 1);
+    ser_u16(&s, g_opfs_nent);
+    for (i = 0; i < g_opfs_nent; i++) {
+        struct opfs_ent *e = &g_opfs[i];
+        ser_u16(&s, e->olen);
+        ser_bytes(&s, &g_opfs_pool[g_opfs_pool_cur][e->ooff],
+                  e->olen);
+        ser_u16(&s, e->plen);
+        ser_bytes(&s, &g_opfs_pool[g_opfs_pool_cur][e->poff],
+                  e->plen);
+        ser_u8(&s, e->isdir);
+        ser_u16(&s, e->dlen);
+        ser_bytes(&s, &g_opfs_pool[g_opfs_pool_cur][e->doff],
+                  e->dlen);
+    }
+    kv_put("opfs", kv_ser, s.n);
+}
+static int opfs_rd_blob(struct rdr *r, int *off, int *len,
+                        int maxlen)
+{
+    int n = rd_u16(r);
+    if (r->err || n > maxlen || r->i + n > r->n) {
+        r->err = 1;
+        return -1;
+    }
+    *off = opfs_pool_put(r->b + r->i, n);
+    if (*off < 0) {
+        r->err = 1;
+        return -1;
+    }
+    *len = n;
+    r->i += n;
+    return 0;
+}
+static void opfs_load(const u8 *p, int len)
+{
+    struct rdr r = {p, len, 0, 0};
+    int ver, nent, i, files = 0;
+    g_opfs_nent = 0;
+    g_opfs_pool_used = 0;
+    ver = rd_u8(&r);
+    nent = rd_u16(&r);
+    if (r.err || ver != 1 || nent > OPFS_MAX_ENT)
+        goto bad;
+    for (i = 0; i < nent; i++) {
+        struct opfs_ent *e = &g_opfs[i];
+        if (opfs_rd_blob(&r, &e->ooff, &e->olen, 255) ||
+            opfs_rd_blob(&r, &e->poff, &e->plen, 255))
+            goto bad;
+        e->isdir = (u8)rd_u8(&r);
+        if (opfs_rd_blob(&r, &e->doff, &e->dlen,
+                         OPFS_FILE_MAX))
+            goto bad;
+        if (r.err)
+            goto bad;
+        g_opfs_nent++;
+        if (!e->isdir)
+            files++;
+    }
+    if (r.err || r.i != r.n)
+        goto bad;
+    u_puts("UI LOAD opfs ents=");
+    u_dec((u64)g_opfs_nent);
+    u_puts(" files=");
+    u_dec((u64)files);
+    u_putc('\n');
+    return;
+bad:
+    g_opfs_nent = 0;
+    g_opfs_pool_used = 0;
+    u_puts("UI LOAD opfs bad\n");
+}
+static int opfs_blob_eq(int off, int len, const u8 *p,
+                        int plen)
+{
+    int i;
+    if (len != plen)
+        return 0;
+    for (i = 0; i < len; i++)
+        if (g_opfs_pool[g_opfs_pool_cur][off + i] != p[i])
+            return 0;
+    return 1;
+}
+static int opfs_find(const char *origin, int olen,
+                     const char *path, int plen)
+{
+    int i;
+    for (i = 0; i < g_opfs_nent; i++)
+        if (opfs_blob_eq(g_opfs[i].ooff, g_opfs[i].olen,
+                         (const u8 *)origin, olen) &&
+            opfs_blob_eq(g_opfs[i].poff, g_opfs[i].plen,
+                         (const u8 *)path, plen))
+            return i;
+    return -1;
+}
+static void opfs_quota_marker(const char *path)
+{
+    char origin[WS_ORIGIN_CAP];
+    ws_origin(origin, (int)sizeof origin);
+    u_puts("UI OPFS quota origin=");
+    u_puts(origin);
+    u_puts(" path=");
+    u_puts(path);
+    u_putc('\n');
+}
+/* host API for jsrun.c. Return codes: 0 ok, 1 absent,
+   2 quota, 3 exists/type mismatch. The origin is
+   implicit. Paths are '/'-joined, root "". */
+/* stat: 0 ok (*isdir,*size set), 1 absent (root always
+   exists as a directory) */
+int js_host_opfs_stat(const char *path, int *isdir,
+                      int *size)
+{
+    char origin[WS_ORIGIN_CAP];
+    int i;
+    if (!path[0]) {
+        *isdir = 1;
+        *size = 0;
+        return 0;
+    }
+    ws_origin(origin, (int)sizeof origin);
+    i = opfs_find(origin, web_slen(origin), path,
+                  web_slen(path));
+    if (i < 0)
+        return 1;
+    *isdir = g_opfs[i].isdir;
+    *size = g_opfs[i].dlen;
+    return 0;
+}
+/* create entry; parent must exist as a directory
+   (checked by jsrun via stat). 3 = exists. */
+int js_host_opfs_create(const char *path, int isdir)
+{
+    char origin[WS_ORIGIN_CAP];
+    struct opfs_ent *e;
+    int olen, plen = web_slen(path);
+    ws_origin(origin, (int)sizeof origin);
+    olen = web_slen(origin);
+    if (opfs_find(origin, olen, path, plen) >= 0)
+        return 3;
+    if (g_opfs_nent >= OPFS_MAX_ENT ||
+        opfs_ser_size() + 2 + olen + 2 + plen + 1 + 2 >
+            OPFS_SER_MAX) {
+        opfs_quota_marker(path);
+        return 2;
+    }
+    e = &g_opfs[g_opfs_nent];
+    e->ooff = opfs_pool_put((const u8 *)origin, olen);
+    e->olen = olen;
+    e->poff = opfs_pool_put((const u8 *)path, plen);
+    e->plen = plen;
+    e->doff = opfs_pool_put((const u8 *)"", 0);
+    e->dlen = 0;
+    e->isdir = (u8)(isdir ? 1 : 0);
+    if (e->ooff < 0 || e->poff < 0)
+        return 2;
+    g_opfs_nent++;
+    opfs_save();
+    return 0;
+}
+/* replace a file's whole content (writable close /
+   sync access flush share this). 1 absent, 3 is dir. */
+int js_host_opfs_write(const char *path, const u8 *data,
+                       int len)
+{
+    char origin[WS_ORIGIN_CAP];
+    int i, delta;
+    if (len < 0 || len > OPFS_FILE_MAX) {
+        opfs_quota_marker(path);
+        return 2;
+    }
+    ws_origin(origin, (int)sizeof origin);
+    i = opfs_find(origin, web_slen(origin), path,
+                  web_slen(path));
+    if (i < 0)
+        return 1;
+    if (g_opfs[i].isdir)
+        return 3;
+    delta = len - g_opfs[i].dlen;
+    if (opfs_ser_size() + delta > OPFS_SER_MAX) {
+        opfs_quota_marker(path);
+        return 2;
+    }
+    g_opfs[i].doff = opfs_pool_put(data, len);
+    if (g_opfs[i].doff < 0)
+        return 2;
+    g_opfs[i].dlen = len;
+    opfs_save();
+    return 0;
+}
+int js_host_opfs_read(const char *path, u8 *out, int cap)
+{
+    char origin[WS_ORIGIN_CAP];
+    int i, j;
+    ws_origin(origin, (int)sizeof origin);
+    i = opfs_find(origin, web_slen(origin), path,
+                  web_slen(path));
+    if (i < 0 || g_opfs[i].isdir)
+        return -1;
+    if (g_opfs[i].dlen > cap)
+        return -2;
+    for (j = 0; j < g_opfs[i].dlen; j++)
+        out[j] = g_opfs_pool[g_opfs_pool_cur]
+                            [g_opfs[i].doff + j];
+    return g_opfs[i].dlen;
+}
+/* remove one entry (jsrun walks children first for
+   recursive directory removal) */
+int js_host_opfs_remove(const char *path)
+{
+    char origin[WS_ORIGIN_CAP];
+    int i;
+    ws_origin(origin, (int)sizeof origin);
+    i = opfs_find(origin, web_slen(origin), path,
+                  web_slen(path));
+    if (i < 0)
+        return 1;
+    for (; i + 1 < g_opfs_nent; i++)
+        g_opfs[i] = g_opfs[i + 1];
+    g_opfs_nent--;
+    opfs_save();
+    return 0;
+}
+/* enumerate direct children of dir ("" = root) in
+   insertion order: idx-th child name + isdir, or -1 */
+int js_host_opfs_child(const char *dir, int idx, char *out,
+                       int cap, int *isdir)
+{
+    char origin[WS_ORIGIN_CAP];
+    int olen, dlen = web_slen(dir), i, seen = 0;
+    ws_origin(origin, (int)sizeof origin);
+    olen = web_slen(origin);
+    for (i = 0; i < g_opfs_nent; i++) {
+        struct opfs_ent *e = &g_opfs[i];
+        const u8 *p;
+        int j, rest;
+        if (!opfs_blob_eq(e->ooff, e->olen,
+                          (const u8 *)origin, olen))
+            continue;
+        p = &g_opfs_pool[g_opfs_pool_cur][e->poff];
+        if (dlen == 0) {
+            rest = 0;
+        } else {
+            if (e->plen <= dlen + 1)
+                continue;
+            for (j = 0; j < dlen; j++)
+                if (p[j] != (u8)dir[j])
+                    break;
+            if (j < dlen || p[dlen] != '/')
+                continue;
+            rest = dlen + 1;
+        }
+        for (j = rest; j < e->plen; j++)
+            if (p[j] == '/')
+                break;
+        if (j < e->plen)
+            continue; /* deeper than a direct child */
+        if (seen++ != idx)
+            continue;
+        if (e->plen - rest >= cap)
+            return -1;
+        for (j = rest; j < e->plen; j++)
+            out[j - rest] = (char)p[j];
+        out[e->plen - rest] = 0;
+        *isdir = e->isdir;
+        return e->plen - rest;
+    }
+    return -1;
+}
+/* usage bytes of this origin + serialized quota cap */
+int js_host_opfs_usage(int *quota)
+{
+    char origin[WS_ORIGIN_CAP];
+    int olen, i, used = 0;
+    ws_origin(origin, (int)sizeof origin);
+    olen = web_slen(origin);
+    for (i = 0; i < g_opfs_nent; i++)
+        if (opfs_blob_eq(g_opfs[i].ooff, g_opfs[i].olen,
+                         (const u8 *)origin, olen))
+            used += g_opfs[i].dlen + g_opfs[i].plen;
+    *quota = OPFS_SER_MAX;
+    return used;
+}
 /* --- POWER-S1: the battery model's level + charging flag.
    The payload is the model's state verbatim (u64 micro-
    percent + u8 flag); restoring it needs no conversion. --- */
@@ -77266,6 +77639,11 @@ static void store_load_all(void)
     p = kv_get("idb", &len);
     if (p)
         idb_load(p, len);
+    /* OPFS-S1: the origin-private file system state
+       (all origins in the one "opfs" key) */
+    p = kv_get("opfs", &len);
+    if (p)
+        opfs_load(p, len);
     p = kv_get("dnscache", &len);
     if (p) {
         int dn = dns_cache_parse(p, len);

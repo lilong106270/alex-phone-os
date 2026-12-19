@@ -38939,6 +38939,467 @@ KfFnEuKqdOUKxw82+lIGCger59JBLPk1jj9Dn+lz8PaDamE7XvS3eCU/bwVwGbFygvJz6OIAhOgq
 LC97PWv6UlzlHEmXiqR0psxMaV/cHVCXNOXn8UUn9+empTKcJBYJC0VRN9hf42elQLaKPawfpK7d
 tIIUAa3Z7ZRYaKxbIG/KJ7/NL8sbywGSPoIdxX0GEBxTu2uRu4+zgQC3iveBAfGCA57wgQM=""")
 
+OPFS = r"""<!DOCTYPE html>
+<html><head><title>OPFS Page</title></head>
+<body><h1>OPFS S1</h1><p id="out">opfs fixture</p>
+<script>
+var phase = (location.search.match(/p=([0-9a-z])/) || [])[1] || "1";
+function log(s) { console.log("OP" + phase + " " + s); }
+function ck(name, cond) { log(name + "=" + (cond ? "ok" : "FAIL")); }
+function reqP(r) {
+  return new Promise(function (res, rej) {
+    r.onsuccess = function () { res(r.result); };
+    r.onerror = function () { rej(r.error); };
+  });
+}
+function errName(p) {
+  return p.then(function () { return "no-error"; },
+                function (e) { return e && e.name; });
+}
+function done() {
+  document.getElementById("out").textContent =
+    "opfs phase " + phase + " done";
+  log("DONE");
+}
+function fail(e) {
+  log("chain=FAIL " + (e && e.name) + " " + (e && e.message));
+  done();
+}
+async function collectKeys(dir) {
+  var out = [];
+  for await (var k of dir.keys()) out.push(k);
+  return out;
+}
+async function phase1() {
+  ck("globals", typeof navigator.storage === "object" &&
+     typeof navigator.storage.getDirectory === "function" &&
+     typeof FileSystemDirectoryHandle === "function" &&
+     typeof FileSystemFileHandle === "function" &&
+     typeof FileSystemWritableFileStream === "function" &&
+     typeof FileSystemSyncAccessHandle === "function" &&
+     typeof File === "function" &&
+     typeof IDBCursor === "function" &&
+     typeof IDBCursorWithValue === "function");
+  var root = await navigator.storage.getDirectory();
+  ck("root", root.kind === "directory" && root.name === "" &&
+     root instanceof FileSystemDirectoryHandle &&
+     root instanceof FileSystemHandle);
+  var docs = await root.getDirectoryHandle("docs",
+                                           {create: true});
+  var fh = await docs.getFileHandle("a.txt", {create: true});
+  ck("handles", docs.kind === "directory" &&
+     docs.name === "docs" && fh.kind === "file" &&
+     fh.name === "a.txt" &&
+     fh instanceof FileSystemFileHandle);
+  var w = await fh.createWritable();
+  await w.write("hello world");
+  await w.seek(6);
+  await w.write("OPFS");
+  await w.truncate(10);
+  await w.close();
+  var f = await fh.getFile();
+  ck("writefile", f instanceof File && f instanceof Blob &&
+     f.name === "a.txt" && f.size === 10 &&
+     (await f.text()) === "hello OPFS");
+  w = await fh.createWritable({keepExistingData: true});
+  await w.write({type: "seek", position: 10});
+  await w.write({type: "write", position: 10, data: "!"});
+  await w.write({type: "write", position: 0, data: "H"});
+  await w.close();
+  f = await fh.getFile();
+  ck("keepdata", (await f.text()) === "Hello OPFS!");
+  var keys = await collectKeys(root);
+  var dkeys = [];
+  for await (var e of docs.entries())
+    dkeys.push(e[0] + ":" + e[1].kind);
+  var vals = [];
+  for await (var v of docs.values()) vals.push(v.name);
+  ck("iterate", keys.join(",") === "docs" &&
+     dkeys.join(",") === "a.txt:file" &&
+     vals.join(",") === "a.txt");
+  var res = await root.resolve(fh);
+  var fh2 = await docs.getFileHandle("a.txt");
+  ck("resolve", res.join("/") === "docs/a.txt" &&
+     (await fh.isSameEntry(fh2)) === true &&
+     (await fh.isSameEntry(docs)) === false &&
+     (await root.queryPermission()) === "granted");
+  ck("notfound", (await errName(
+       root.getFileHandle("nope.txt"))) === "NotFoundError");
+  ck("typemismatch", (await errName(
+       root.getFileHandle("docs"))) === "TypeMismatchError" &&
+     (await errName(docs.getDirectoryHandle("a.txt"))) ===
+       "TypeMismatchError");
+  ck("badname", (await errName(
+       root.getFileHandle("a/b", {create: true}))) ===
+       "TypeError");
+  ck("remove-nonempty", (await errName(
+       root.removeEntry("docs"))) ===
+       "InvalidModificationError");
+  var tmp = await root.getDirectoryHandle("tmp",
+                                          {create: true});
+  var tf = await tmp.getFileHandle("t.txt", {create: true});
+  var tw = await tf.createWritable();
+  await tw.write("x");
+  await tw.close();
+  await root.removeEntry("tmp", {recursive: true});
+  ck("remove-recursive", (await errName(
+       root.getDirectoryHandle("tmp"))) === "NotFoundError");
+  /* sync access handle */
+  var bh = await docs.getFileHandle("b.bin", {create: true});
+  var sa = await bh.createSyncAccessHandle();
+  var nw = sa.write(new Uint8Array([1, 2, 3, 4]));
+  sa.write(new Uint8Array([9]), {at: 2});
+  var buf = new Uint8Array(4);
+  var nr = sa.read(buf);
+  ck("sync-rw", nw === 4 && nr === 4 && sa.getSize() === 4 &&
+     buf.join(",") === "1,2,9,4");
+  sa.truncate(3);
+  sa.flush();
+  sa.close();
+  var bf = await bh.getFile();
+  var bb = new Uint8Array(await bf.arrayBuffer());
+  var closedErr = "";
+  try { sa.getSize(); } catch (e) { closedErr = e.name; }
+  ck("sync-flush", bb.join(",") === "1,2,9" &&
+     closedErr === "InvalidStateError");
+  var est = await navigator.storage.estimate();
+  ck("estimate", est.quota === 8176 && est.usage > 0 &&
+     est.usage < est.quota);
+  ck("persist", (await navigator.storage.persist()) ===
+       true &&
+     (await navigator.storage.persisted()) === true);
+  /* quota: buffer cap, then serialized-state cap */
+  var big = "";
+  for (var i = 0; i < 4000; i++) big += "x";
+  var b1 = await root.getFileHandle("big1.txt",
+                                    {create: true});
+  var bw = await b1.createWritable();
+  ck("bufcap", (await errName(bw.write(big + big))) ===
+       "QuotaExceededError");
+  await bw.write(big);
+  await bw.close();
+  var b2 = await root.getFileHandle("big2.txt",
+                                    {create: true});
+  var bw2 = await b2.createWritable();
+  await bw2.write(big);
+  ck("quota", (await errName(bw2.close())) ===
+       "QuotaExceededError");
+  await bw2.abort();
+  await root.removeEntry("big1.txt");
+  await root.removeEntry("big2.txt");
+  /* ---- IDB cursors ---- */
+  await reqP(indexedDB.deleteDatabase("cur"));
+  var r = indexedDB.open("cur", 1);
+  r.onupgradeneeded = function () {
+    var st = r.result.createObjectStore("items",
+                                        {keyPath: "id"});
+    st.createIndex("byGrp", "grp");
+  };
+  var db = await reqP(r);
+  var grps = ["a", "a", "b", "b", "c", "c"];
+  var tx = db.transaction("items", "readwrite");
+  var st = tx.objectStore("items");
+  for (var i2 = 1; i2 <= 6; i2++)
+    st.put({id: i2, grp: grps[i2 - 1], v: "v" + i2});
+  await new Promise(function (res) {
+    tx.oncomplete = res;
+  });
+  function cursorWalk(req, step) {
+    return new Promise(function (res, rej) {
+      var out = [];
+      req.onsuccess = function () {
+        var c = req.result;
+        if (!c) { res(out); return; }
+        /* same cursor object is reused each step:
+           snapshot the fields */
+        out.push({key: c.key, primaryKey: c.primaryKey,
+                  value: c.value, direction: c.direction,
+                  source: c.source, raw: c});
+        if (step) step(c, out.length);
+        else c.continue();
+      };
+      req.onerror = function () { rej(req.error); };
+    });
+  }
+  var seen = await cursorWalk(
+    db.transaction("items").objectStore("items")
+      .openCursor());
+  ck("cursor-next",
+     seen.map(function (c) { return c.key; }).join(",") ===
+       "1,2,3,4,5,6" &&
+     seen[0].raw instanceof IDBCursorWithValue &&
+     seen[0].raw instanceof IDBCursor &&
+     seen[0].direction === "next" &&
+     seen[0].value.v === "v1" &&
+     seen[0].primaryKey === 1 &&
+     seen[0].source.name === "items");
+  seen = await cursorWalk(
+    db.transaction("items").objectStore("items")
+      .openCursor(IDBKeyRange.bound(2, 5), "prev"));
+  ck("cursor-prev",
+     seen.map(function (c) { return c.key; }).join(",") ===
+       "5,4,3,2");
+  var idx = db.transaction("items").objectStore("items")
+              .index("byGrp");
+  seen = await cursorWalk(idx.openCursor());
+  ck("cursor-index",
+     seen.map(function (c) {
+       return c.key + "/" + c.primaryKey;
+     }).join(",") === "a/1,a/2,b/3,b/4,c/5,c/6");
+  idx = db.transaction("items").objectStore("items")
+          .index("byGrp");
+  seen = await cursorWalk(idx.openCursor(null,
+                                         "nextunique"));
+  ck("cursor-nextunique",
+     seen.map(function (c) {
+       return c.key + "/" + c.primaryKey;
+     }).join(",") === "a/1,b/3,c/5");
+  idx = db.transaction("items").objectStore("items")
+          .index("byGrp");
+  seen = await cursorWalk(idx.openCursor(null,
+                                         "prevunique"));
+  ck("cursor-prevunique",
+     seen.map(function (c) {
+       return c.key + "/" + c.primaryKey;
+     }).join(",") === "c/6,b/4,a/2");
+  seen = await cursorWalk(
+    db.transaction("items").objectStore("items")
+      .openKeyCursor());
+  ck("cursor-keyonly",
+     seen.length === 6 && seen[0].value === undefined &&
+     seen[0].raw instanceof IDBCursor &&
+     !(seen[0].raw instanceof IDBCursorWithValue));
+  seen = await cursorWalk(
+    db.transaction("items").objectStore("items")
+      .openCursor(),
+    function (c, n) {
+      if (n === 1) c.continue(4);
+      else if (n === 2) c.advance(2);
+      else c.continue();
+    });
+  ck("cursor-continue-advance",
+     seen.map(function (c) { return c.key; }).join(",") ===
+       "1,4,6");
+  /* update + delete through cursors */
+  var rwtx = db.transaction("items", "readwrite");
+  var rwst = rwtx.objectStore("items");
+  await new Promise(function (res, rej) {
+    var rq = rwst.openCursor(IDBKeyRange.only(2));
+    rq.onsuccess = function () {
+      var c = rq.result;
+      if (!c) { res(); return; }
+      var ur = c.update({id: 2, grp: "a", v: "TWO"});
+      ur.onsuccess = function () {
+        ck("cursor-update", ur.result === 2);
+        c.continue();
+      };
+      ur.onerror = function () { rej(ur.error); };
+    };
+    rq.onerror = function () { rej(rq.error); };
+  });
+  var v2 = await reqP(db.transaction("items")
+                        .objectStore("items").get(2));
+  ck("cursor-update-read", v2.v === "TWO");
+  rwtx = db.transaction("items", "readwrite");
+  rwst = rwtx.objectStore("items");
+  await new Promise(function (res, rej) {
+    var rq = rwst.openCursor(IDBKeyRange.only(3));
+    rq.onsuccess = function () {
+      var c = rq.result;
+      if (!c) { res(); return; }
+      var dr = c.delete();
+      dr.onsuccess = function () { c.continue(); };
+      dr.onerror = function () { rej(dr.error); };
+    };
+    rq.onerror = function () { rej(rq.error); };
+  });
+  var cnt = await reqP(db.transaction("items")
+                         .objectStore("items").count());
+  ck("cursor-delete", cnt === 5);
+  var roErr = "";
+  await new Promise(function (res) {
+    var rq = db.transaction("items").objectStore("items")
+               .openCursor();
+    rq.onsuccess = function () {
+      try { rq.result.update({id: 1, grp: "a", v: "x"}); }
+      catch (e) { roErr = e.name; }
+      res();
+    };
+  });
+  ck("cursor-readonly", roErr === "ReadOnlyError");
+  db.close();
+  /* ---- blocked / versionchange ---- */
+  await reqP(indexedDB.deleteDatabase("blk"));
+  var ra = indexedDB.open("blk", 1);
+  ra.onupgradeneeded = function () {
+    ra.result.createObjectStore("s");
+  };
+  var dbA = await reqP(ra);
+  var order = [];
+  dbA.onversionchange = function (e) {
+    order.push("vc" + e.oldVersion + ">" + e.newVersion);
+  };
+  var dbB = await new Promise(function (res, rej) {
+    var rq = indexedDB.open("blk", 2);
+    rq.onblocked = function (e) {
+      order.push("blocked" + e.oldVersion + ">" +
+                 e.newVersion);
+      dbA.close();
+    };
+    rq.onupgradeneeded = function () { order.push("up"); };
+    rq.onsuccess = function () { res(rq.result); };
+    rq.onerror = function () { rej(rq.error); };
+  });
+  ck("blocked-open",
+     order.join(",") === "vc1>2,blocked1>2,up" &&
+     dbB.version === 2);
+  order = [];
+  dbB.onversionchange = function (e) {
+    order.push("vc" + e.oldVersion + ">" + e.newVersion);
+  };
+  await new Promise(function (res, rej) {
+    var rq = indexedDB.deleteDatabase("blk");
+    rq.onblocked = function (e) {
+      order.push("blocked" + e.oldVersion + ">" +
+                 e.newVersion);
+      dbB.close();
+    };
+    rq.onsuccess = function () { res(); };
+    rq.onerror = function () { rej(rq.error); };
+  });
+  ck("blocked-delete",
+     order.join(",") === "vc2>null,blocked2>null");
+}
+async function phaseX() {
+  var root = await navigator.storage.getDirectory();
+  var keys = await collectKeys(root);
+  var fh = await root.getFileHandle("own.txt",
+                                    {create: true});
+  var w = await fh.createWritable();
+  await w.write("X-ORIGIN");
+  await w.close();
+  ck("isolated", keys.length === 0);
+}
+async function phase3() {
+  var root = await navigator.storage.getDirectory();
+  var docs = await root.getDirectoryHandle("docs");
+  var fh = await docs.getFileHandle("a.txt");
+  var f = await fh.getFile();
+  ck("back", (await f.text()) === "Hello OPFS!" &&
+     (await errName(root.getFileHandle("own.txt"))) ===
+       "NotFoundError");
+}
+async function phase2() {
+  var root = await navigator.storage.getDirectory();
+  var docs = await root.getDirectoryHandle("docs");
+  var fh = await docs.getFileHandle("a.txt");
+  var f = await fh.getFile();
+  var bh = await docs.getFileHandle("b.bin");
+  var bf = await bh.getFile();
+  var bb = new Uint8Array(await bf.arrayBuffer());
+  ck("persist", (await f.text()) === "Hello OPFS!" &&
+     bb.join(",") === "1,2,9");
+  var db = await reqP(indexedDB.open("cur"));
+  var cnt = await reqP(db.transaction("items")
+                         .objectStore("items").count());
+  var v2 = await reqP(db.transaction("items")
+                        .objectStore("items").get(2));
+  ck("persist-idb", cnt === 5 && v2.v === "TWO");
+  db.close();
+}
+async function phaseY() {
+  var root = await navigator.storage.getDirectory();
+  var fh = await root.getFileHandle("own.txt");
+  var f = await fh.getFile();
+  ck("persist", (await f.text()) === "X-ORIGIN");
+}
+var run = phase === "1" ? phase1 :
+          phase === "x" ? phaseX :
+          phase === "3" ? phase3 :
+          phase === "2" ? phase2 : phaseY;
+run().then(done, fail);
+</script></body></html>
+"""
+
+OPFS_DEMO = r"""<!DOCTYPE html>
+<html><head><title>OPFS Demo</title>
+<style>body{font-family:sans-serif;background:#10203a;color:#fff}
+h1{font-size:64px} p{font-size:44px;line-height:1.5}</style>
+</head><body><h1>OPFS + IDB Cursor</h1><div id="out"></div>
+<script>
+var out = document.getElementById("out");
+function line(s) {
+  var p = document.createElement("p");
+  p.textContent = s;
+  out.appendChild(p);
+  console.log("DEMO " + s);
+}
+function wait(ms) {
+  return new Promise(function (r) { setTimeout(r, ms); });
+}
+function reqP(r) {
+  return new Promise(function (res, rej) {
+    r.onsuccess = function () { res(r.result); };
+    r.onerror = function () { rej(r.error); };
+  });
+}
+async function run() {
+  line("navigator.storage.getDirectory()");
+  var root = await navigator.storage.getDirectory();
+  var docs = await root.getDirectoryHandle("docs",
+                                           {create: true});
+  line("created directory: docs/");
+  await wait(2500);
+  var fh = await docs.getFileHandle("note.txt",
+                                    {create: true});
+  var w = await fh.createWritable();
+  await w.write("Hello from OPFS!");
+  await w.close();
+  line("wrote docs/note.txt");
+  await wait(2500);
+  var f = await fh.getFile();
+  line("getFile().text() = " + (await f.text()));
+  line("File size=" + f.size + " name=" + f.name);
+  await wait(2500);
+  var names = [];
+  for await (var e of docs.entries())
+    names.push(e[0] + " (" + e[1].kind + ")");
+  line("entries: " + names.join(", "));
+  var est = await navigator.storage.estimate();
+  line("estimate usage=" + est.usage +
+       " quota=" + est.quota);
+  await wait(2500);
+  line("IndexedDB cursor walk:");
+  await reqP(indexedDB.deleteDatabase("demo"));
+  var r = indexedDB.open("demo", 1);
+  r.onupgradeneeded = function () {
+    r.result.createObjectStore("items", {keyPath: "id"});
+  };
+  var db = await reqP(r);
+  var tx = db.transaction("items", "readwrite");
+  var st = tx.objectStore("items");
+  st.put({id: 1, v: "alpha"});
+  st.put({id: 2, v: "beta"});
+  st.put({id: 3, v: "gamma"});
+  await new Promise(function (res) { tx.oncomplete = res; });
+  await new Promise(function (res) {
+    var rq = db.transaction("items").objectStore("items")
+               .openCursor();
+    rq.onsuccess = function () {
+      var c = rq.result;
+      if (!c) { res(); return; }
+      line("cursor key=" + c.key + " value=" + c.value.v);
+      c.continue();
+    };
+  });
+  await wait(1500);
+  line("OPFS-S1 demo done");
+  console.log("DEMO DONE");
+}
+run();
+</script></body></html>
+"""
+
 ANIMAPI = r"""<!DOCTYPE html>
 <html>
 <head>
@@ -39767,6 +40228,8 @@ ROUTES = {
     "/webgl2.html": (200, WEBGL2),
     "/waudio.html": (200, WAUDIO),
     "/animapi.html": (200, ANIMAPI),
+    "/opfs.html": (200, OPFS),
+    "/opfs-demo.html": (200, OPFS_DEMO),
     "/webgpu.html": (200, WEBGPU),
     "/css10.html": (200, CSS10),
     "/disp.html": (200, DISP_HTML),
