@@ -20,6 +20,7 @@ typedef unsigned long u64;
 #include "font_data.h"
 #include "mediadec.h"
 #include "anim.h" /* ANIMAPI-S1 */
+#include "houdini.h" /* HOUDINI-S1 */
 
 #define UI_W 1080
 #define UI_H 2400
@@ -22611,6 +22612,12 @@ struct web_cstyle {
     int torigx, torigy;
     char anim_spec[224];
     char trans_spec[224];
+    /* HOUDINI-S1: custom property map (inherited per
+       registration) + paint() background (own only) */
+    struct houd_custom cust[HOUD_MAX_CUSTOM];
+    int ncust;
+    char paint_name[40];
+    char paint_args[96];
 };
 #define WEB_STYLE_DEPTH 32
 struct web_elen {
@@ -22819,6 +22826,12 @@ struct web_box {
     int pdone;    /* CSS-S6: painted early this draw
                      (a negative-z child's parent
                      background demotion) */
+    /* HOUDINI-S1: paint() background + the custom
+       property snapshot the painter reads */
+    char paint_name[40];
+    char paint_args[96];
+    struct houd_custom cust[8];
+    int ncust;
 };
 static struct web_box web_boxes[WEB_BOX_MAX];
 static int g_web_nboxes;
@@ -33661,6 +33674,12 @@ struct web_cssdecl {
     char anim_spec[224];
     int has_trans;
     char trans_spec[224];
+    /* HOUDINI-S1: --* declarations + paint() */
+    struct houd_custom cust[8];
+    int ncust;
+    int has_paint;
+    char paint_name[40];
+    char paint_args[96];
 };
 #define WEB_MAXRULES 128 /* CSS-S1: 48; CSS-S3: external
                             sheets join the same table */
@@ -33788,6 +33807,10 @@ struct web_rule {
     struct sel_chain sel;
     int spec;
     struct web_cssdecl d;
+    /* HOUDINI-S1: raw declaration text, kept only when
+       it contains var( - substitution is per element */
+    char raw[384];
+    int has_var;
 };
 
 /* Stream-side matching state, maintained alongside the
@@ -36468,7 +36491,25 @@ static void css_apply_decl(struct web_cssdecl *d,
                            const char *prop, const char *val)
 {
     int c, px;
-    if (s_eq(prop, "color")) {
+    if (prop[0] == '-' && prop[1] == '-' && prop[2]) {
+        /* HOUDINI-S1: custom property declaration.
+           Names/values arrive lowercased by css_copy
+           (stated: custom names are lowercase-only in
+           this engine).  Later declaration wins. */
+        int i;
+        for (i = 0; i < d->ncust; i++)
+            if (s_eq(d->cust[i].name, prop))
+                break;
+        if (i == d->ncust && d->ncust < 8)
+            d->ncust++;
+        if (i < 8) {
+            web_scopy(d->cust[i].name, prop,
+                      (int)sizeof d->cust[i].name);
+            web_scopy(d->cust[i].val, val,
+                      (int)sizeof d->cust[i].val);
+            d->cust[i].spec = 0;
+        }
+    } else if (s_eq(prop, "color")) {
         c = css_color(val);
         if (c >= 0) {
             d->has_color = 1;
@@ -36482,11 +36523,57 @@ static void css_apply_decl(struct web_cssdecl *d,
             }
         }
     } else if (s_eq(prop, "background-color") ||
-               s_eq(prop, "background")) {
-        c = css_color(val);
-        if (c >= 0) {
-            d->has_bg = 1;
-            d->bg = c;
+               s_eq(prop, "background") ||
+               s_eq(prop, "background-image")) {
+        /* HOUDINI-S1: paint(name, args...) background */
+        if ((s_eq(prop, "background") ||
+             s_eq(prop, "background-image")) &&
+            val[0] == 'p' && val[1] == 'a' &&
+            val[2] == 'i' && val[3] == 'n' &&
+            val[4] == 't' && val[5] == '(') {
+            const char *q = val + 6;
+            int n = 0;
+            while (*q == ' ')
+                q++;
+            while (*q && *q != ',' && *q != ')' &&
+                   *q != ' ' &&
+                   n < (int)sizeof d->paint_name - 1)
+                d->paint_name[n++] = *q++;
+            d->paint_name[n] = 0;
+            while (*q == ' ')
+                q++;
+            d->paint_args[0] = 0;
+            if (*q == ',') {
+                int m = 0, depth = 0;
+                q++;
+                while (*q == ' ')
+                    q++;
+                while (*q &&
+                       m < (int)sizeof d->paint_args - 1) {
+                    if (*q == '(')
+                        depth++;
+                    else if (*q == ')') {
+                        if (depth == 0)
+                            break;
+                        depth--;
+                    }
+                    d->paint_args[m++] = *q++;
+                }
+                while (m > 0 &&
+                       d->paint_args[m - 1] == ' ')
+                    m--;
+                d->paint_args[m] = 0;
+            }
+            if (d->paint_name[0])
+                d->has_paint = 1;
+        } else {
+            c = css_color(val);
+            if (c >= 0) {
+                d->has_bg = 1;
+                d->bg = c;
+                if (s_eq(prop, "background"))
+                    d->has_paint = 0;
+            }
         }
     } else if (s_eq(prop, "font-size")) {
         int kind, fval;
@@ -38527,6 +38614,7 @@ int dom_keyframes(const char *name, char *buf, int cap)
     }
     return -1;
 }
+static int houd_has_var(const char *s); /* HOUDINI-S1 */
 static void css_parse_sheet(const u8 *s, int len)
 {
     int i = 0;
@@ -38593,6 +38681,80 @@ static void css_parse_sheet(const u8 *s, int len)
                 css_keyframes_parse(s + ps, pe - ps,
                                     s + bs, be - bs);
             } else if (css_at_name(s + ps, pe - ps,
+                                   "@property")) {
+                /* HOUDINI-S1: @property --name { syntax:
+                   "<length>"; inherits: false;
+                   initial-value: 0px; } */
+                char nm[40], syn[64], ini[96];
+                int inh = 0, k;
+                css_copy(nm, (int)sizeof nm, s + ps + 9,
+                         pe - ps - 9, 1);
+                syn[0] = 0;
+                ini[0] = 0;
+                {
+                    struct web_cssdecl pd;
+                    int z;
+                    /* descriptors ride the decl parser's
+                       custom capture via a rename trick:
+                       parse manually below instead */
+                    (void)pd; (void)z;
+                }
+                {
+                    /* scan "syntax:" / "inherits:" /
+                       "initial-value:" in the block */
+                    int bi;
+                    for (bi = bs; bi < be; bi++) {
+                        const char *keys[3] = {
+                            "syntax", "inherits",
+                            "initial-value" };
+                        for (k = 0; k < 3; k++) {
+                            int kl = web_slen(keys[k]);
+                            if (bi + kl < be &&
+                                css_at_name(s + bi, kl,
+                                            keys[k])) {
+                                int j = bi + kl;
+                                while (j < be &&
+                                       (s[j] == ' ' ||
+                                        s[j] == ':'))
+                                    j++;
+                                if (k == 1) {
+                                    inh = (j + 4 <= be &&
+                                           s[j] == 't');
+                                } else {
+                                    char *dst = k == 0
+                                        ? syn : ini;
+                                    int cap = k == 0
+                                        ? (int)sizeof syn
+                                        : (int)sizeof ini;
+                                    int e = j;
+                                    while (e < be &&
+                                           s[e] != ';' &&
+                                           s[e] != '}')
+                                        e++;
+                                    css_copy(dst, cap,
+                                             s + j, e - j,
+                                             1);
+                                    /* strip quotes */
+                                    if (dst[0] == '"' ||
+                                        dst[0] == '\'') {
+                                        int m = 0;
+                                        while (dst[m + 1] &&
+                                               dst[m + 1] !=
+                                                   dst[0]) {
+                                            dst[m] =
+                                                dst[m + 1];
+                                            m++;
+                                        }
+                                        dst[m] = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (nm[0] == '-' && nm[1] == '-')
+                    houd_register_css(nm, syn, inh, ini);
+            } else if (css_at_name(s + ps, pe - ps,
                                    "@media")) {
                 if (css_media_applies(s + ps + 6, pe - ps - 6)) {
                     g_web_mq_hit++;
@@ -38638,6 +38800,20 @@ static void css_parse_sheet(const u8 *s, int len)
                     r->sel = ch;
                     r->spec = ch.spec;
                     r->d = d;
+                    /* HOUDINI-S1: keep raw text for
+                       var() rules */
+                    r->raw[0] = 0;
+                    r->has_var = 0;
+                    {
+                        int rl = de - ds;
+                        if (rl > (int)sizeof r->raw - 1)
+                            rl = (int)sizeof r->raw - 1;
+                        memcpy(r->raw, s + ds, rl);
+                        r->raw[rl] = 0;
+                        r->has_var = houd_has_var(r->raw);
+                        if (!r->has_var)
+                            r->raw[0] = 0;
+                    }
                     if (ch.has_last && !g_dom_reparse)
                         g_web_need_lastfix = 1;
                     if (ch.has_dyn) /* CSS-S10 */
@@ -38665,6 +38841,7 @@ enum {
     CSP_GTAREAS, /* GRID-S2 */
     CSP_IORIENT, /* POLISH-S1 */
     CSP_TF, CSP_TORIG, CSP_ANIM, CSP_TRANS, /* ANIMAPI-S1 */
+    CSP_PAINT, /* HOUDINI-S1 */
     CSP_N
 };
 /* CSS-S5: the font-size resolution bases for the
@@ -38987,6 +39164,167 @@ static void css_apply(struct web_cstyle *st,
                   (int)sizeof st->trans_spec);
         specs[CSP_TRANS] = spec;
     }
+    /* HOUDINI-S1: custom properties (per-name
+       specificity) + paint() background */
+    {
+        int ci;
+        for (ci = 0; ci < d->ncust; ci++) {
+            int j;
+            for (j = 0; j < st->ncust; j++)
+                if (s_eq(st->cust[j].name,
+                         d->cust[ci].name))
+                    break;
+            if (j < st->ncust) {
+                if (spec >= st->cust[j].spec) {
+                    web_scopy(st->cust[j].val,
+                              d->cust[ci].val,
+                              (int)sizeof st->cust[j].val);
+                    st->cust[j].spec = spec;
+                }
+            } else if (st->ncust < HOUD_MAX_CUSTOM) {
+                st->cust[st->ncust] = d->cust[ci];
+                st->cust[st->ncust].spec = spec;
+                st->ncust++;
+            }
+        }
+    }
+    if (d->has_paint && spec >= specs[CSP_PAINT]) {
+        web_scopy(st->paint_name, d->paint_name,
+                  (int)sizeof st->paint_name);
+        web_scopy(st->paint_args, d->paint_args,
+                  (int)sizeof st->paint_args);
+        specs[CSP_PAINT] = spec;
+    } else if (d->has_bg && !d->has_paint &&
+               spec > specs[CSP_PAINT]) {
+        /* a later plain background shorthand clears
+           an earlier paint() layer (stated subset) */
+        st->paint_name[0] = 0;
+        st->paint_args[0] = 0;
+    }
+}
+
+/* HOUDINI-S1: var() substitution over declaration text.
+   The map is the element's custom properties as known
+   so far (inherited + own declarations already applied
+   + the block's own --* declarations, which the caller
+   merges in).  var(--x) / var(--x, fallback); unknown
+   with no fallback substitutes empty (the declaration
+   then fails its own parse, as in CSS).  Up to 4 passes
+   so custom values may themselves contain var(). */
+static const char *houd_map_get(
+    const struct houd_custom *map, int n, const char *name)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (s_eq(map[i].name, name))
+            return map[i].val;
+    return 0;
+}
+static int houd_has_var(const char *s)
+{
+    int i;
+    for (i = 0; s[i]; i++)
+        if ((s[i] == 'v' || s[i] == 'V') &&
+            (s[i + 1] == 'a' || s[i + 1] == 'A') &&
+            (s[i + 2] == 'r' || s[i + 2] == 'R') &&
+            s[i + 3] == '(')
+            return 1;
+    return 0;
+}
+static void houd_subst_var(const char *in,
+                           const struct houd_custom *map,
+                           int nmap, char *out, int cap)
+{
+    static char tmp[1024];
+    int pass;
+    web_scopy(tmp, in, (int)sizeof tmp);
+    for (pass = 0; pass < 4 && houd_has_var(tmp); pass++) {
+        int i = 0, o = 0;
+        while (tmp[i] && o < cap - 1) {
+            if ((tmp[i] == 'v' || tmp[i] == 'V') &&
+                (tmp[i + 1] == 'a' || tmp[i + 1] == 'A') &&
+                (tmp[i + 2] == 'r' || tmp[i + 2] == 'R') &&
+                tmp[i + 3] == '(') {
+                int j = i + 4, depth = 1, ns, ne;
+                char nm[HOUD_NAME_MAX];
+                const char *rep = 0;
+                char fb[HOUD_VAL_MAX];
+                fb[0] = 0;
+                while (tmp[j] == ' ')
+                    j++;
+                ns = j;
+                while (tmp[j] && tmp[j] != ',' &&
+                       tmp[j] != ')' && tmp[j] != ' ')
+                    j++;
+                ne = j;
+                {
+                    int m = ne - ns;
+                    if (m > HOUD_NAME_MAX - 1)
+                        m = HOUD_NAME_MAX - 1;
+                    memcpy(nm, tmp + ns, m);
+                    nm[m] = 0;
+                }
+                while (tmp[j] == ' ')
+                    j++;
+                if (tmp[j] == ',') {
+                    int fs, fe, m;
+                    j++;
+                    while (tmp[j] == ' ')
+                        j++;
+                    fs = j;
+                    depth = 1;
+                    while (tmp[j]) {
+                        if (tmp[j] == '(')
+                            depth++;
+                        else if (tmp[j] == ')') {
+                            depth--;
+                            if (depth == 0)
+                                break;
+                        }
+                        j++;
+                    }
+                    fe = j;
+                    m = fe - fs;
+                    if (m > HOUD_VAL_MAX - 1)
+                        m = HOUD_VAL_MAX - 1;
+                    memcpy(fb, tmp + fs, m);
+                    fb[m] = 0;
+                }
+                depth = 1;
+                while (tmp[j] && depth) {
+                    if (tmp[j] == '(')
+                        depth++;
+                    else if (tmp[j] == ')')
+                        depth--;
+                    j++;
+                }
+                rep = houd_map_get(map, nmap, nm);
+                if (!rep)
+                    rep = fb;
+                while (*rep && o < cap - 1)
+                    out[o++] = *rep++;
+                i = j;
+            } else {
+                out[o++] = tmp[i++];
+            }
+        }
+        out[o] = 0;
+        web_scopy(tmp, out, (int)sizeof tmp);
+    }
+    web_scopy(out, tmp, cap);
+}
+/* HOUDINI-S1: snapshot paint() + custom map into a box */
+static void houd_box_init(struct web_box *B,
+                          const struct web_cstyle *st)
+{
+    int i;
+    web_scopy(B->paint_name, st->paint_name,
+              (int)sizeof B->paint_name);
+    web_scopy(B->paint_args, st->paint_args,
+              (int)sizeof B->paint_args);
+    B->ncust = 0;
+    for (i = 0; i < st->ncust && B->ncust < 8; i++)
+        B->cust[B->ncust++] = st->cust[i];
 }
 
 /* the computed style for one element: inheritance from the
@@ -39123,6 +39461,27 @@ static void web_cascade(const struct sel_ops *ops, int h,
     out->torigy = 50;
     out->anim_spec[0] = 0;
     out->trans_spec[0] = 0;
+    /* HOUDINI-S1: custom properties inherit unless
+       registered inherits:false; paint() is own only.
+       Inherited entries carry spec -1 so any cascaded
+       declaration wins. */
+    out->ncust = 0;
+    out->paint_name[0] = 0;
+    out->paint_args[0] = 0;
+    {
+        int ci;
+        for (ci = 0; ci < par->ncust; ci++) {
+            int inh = 1;
+            if (houd_registered(par->cust[ci].name, &inh,
+                                0, 0) && !inh)
+                continue;
+            if (out->ncust < HOUD_MAX_CUSTOM) {
+                out->cust[out->ncust] = par->cust[ci];
+                out->cust[out->ncust].spec = -1;
+                out->ncust++;
+            }
+        }
+    }
     for (i = 0; i < CSP_N; i++)
         specs[i] = 0;
     if (s_eq(name, "h1"))
@@ -39144,16 +39503,109 @@ static void web_cascade(const struct sel_ops *ops, int h,
     for (i = 0; i < g_web_nrules; i++) {
         struct web_rule *r = &web_rules[i];
         if (r->sel.n > 0 &&
-            sel_match_from(&r->sel, r->sel.n - 1, ops, h))
-            css_apply(out, &r->d, r->spec, specs);
+            sel_match_from(&r->sel, r->sel.n - 1, ops, h)) {
+            if (r->has_var) {
+                /* HOUDINI-S1: substitute var() against
+                   the map so far + this rule's own
+                   custom declarations, then reparse */
+                struct houd_custom map[HOUD_MAX_CUSTOM + 8];
+                int nm = 0, ci;
+                char sub[1024];
+                struct web_cssdecl d;
+                int z;
+                for (ci = 0; ci < out->ncust; ci++)
+                    map[nm++] = out->cust[ci];
+                for (ci = 0; ci < r->d.ncust; ci++) {
+                    int j;
+                    for (j = 0; j < nm; j++)
+                        if (s_eq(map[j].name,
+                                 r->d.cust[ci].name))
+                            break;
+                    if (j < nm)
+                        map[j] = r->d.cust[ci];
+                    else if (nm < HOUD_MAX_CUSTOM + 8)
+                        map[nm++] = r->d.cust[ci];
+                }
+                houd_subst_var(r->raw, map, nm, sub,
+                               (int)sizeof sub);
+                for (z = 0; z < (int)sizeof d; z++)
+                    ((char *)&d)[z] = 0;
+                css_parse_decls((const u8 *)sub,
+                                web_slen(sub), &d);
+                css_apply(out, &d, r->spec, specs);
+            } else {
+                css_apply(out, &r->d, r->spec, specs);
+            }
+        }
     }
     if (has_inl) {
         struct web_cssdecl d;
         int z;
         for (z = 0; z < (int)sizeof d; z++)
             ((char *)&d)[z] = 0;
-        css_parse_decls((const u8 *)inl, web_slen(inl), &d);
+        if (houd_has_var(inl)) {
+            struct houd_custom map[HOUD_MAX_CUSTOM + 8];
+            int nm = 0, ci;
+            char sub[1024];
+            struct web_cssdecl pre;
+            for (z = 0; z < (int)sizeof pre; z++)
+                ((char *)&pre)[z] = 0;
+            css_parse_decls((const u8 *)inl, web_slen(inl),
+                            &pre);
+            for (ci = 0; ci < out->ncust; ci++)
+                map[nm++] = out->cust[ci];
+            for (ci = 0; ci < pre.ncust; ci++) {
+                int j;
+                for (j = 0; j < nm; j++)
+                    if (s_eq(map[j].name,
+                             pre.cust[ci].name))
+                        break;
+                if (j < nm)
+                    map[j] = pre.cust[ci];
+                else if (nm < HOUD_MAX_CUSTOM + 8)
+                    map[nm++] = pre.cust[ci];
+            }
+            houd_subst_var(inl, map, nm, sub,
+                           (int)sizeof sub);
+            css_parse_decls((const u8 *)sub, web_slen(sub),
+                            &d);
+        } else {
+            css_parse_decls((const u8 *)inl, web_slen(inl),
+                            &d);
+        }
         css_apply(out, &d, 1000000, specs);
+    }
+    /* HOUDINI-S1: registered-property computed values -
+       a cascaded value that fails the registered syntax
+       is invalid at computed-value time (unset: inherit
+       when inherits:true and the parent has a value,
+       else the initial value); registered properties
+       with no cascaded/inherited value take their
+       initial value. */
+    {
+        int ci;
+        for (ci = 0; ci < out->ncust; ci++) {
+            int inh = 1;
+            char initial[HOUD_VAL_MAX];
+            if (!houd_registered(out->cust[ci].name, &inh,
+                                 initial,
+                                 (int)sizeof initial))
+                continue;
+            if (houd_value_valid(out->cust[ci].name,
+                                 out->cust[ci].val))
+                continue;
+            {
+                const char *pv = inh ? houd_map_get(
+                    par->cust, par->ncust,
+                    out->cust[ci].name) : 0;
+                web_scopy(out->cust[ci].val,
+                          pv ? pv : initial,
+                          (int)sizeof out->cust[ci].val);
+            }
+        }
+        out->ncust = houd_fill_initials(out->cust,
+                                        out->ncust,
+                                        HOUD_MAX_CUSTOM);
     }
     /* ANIMAPI-S1: animated values overlay the cascade
        (above author + inline declarations, below
@@ -39206,6 +39658,19 @@ static void web_cascade(const struct sel_ops *ops, int h,
         under.tsx = out->tsx;
         under.tsy = out->tsy;
         under.trot = out->trot;
+        /* HOUDINI-S1: underlying custom values */
+        under.ncust = 0;
+        {
+            int ci;
+            for (ci = 0; ci < out->ncust &&
+                         under.ncust < 4; ci++) {
+                web_scopy(under.cust[under.ncust].name,
+                          out->cust[ci].name, 32);
+                web_scopy(under.cust[under.ncust].val,
+                          out->cust[ci].val, 96);
+                under.ncust++;
+            }
+        }
         if (g_anim_declare && !g_web_in_scan)
             anim_css_declare(h, out->anim_spec,
                              out->trans_spec, &under);
@@ -39268,6 +39733,30 @@ static void web_cascade(const struct sel_ops *ops, int h,
             out->tsx = ov.tsx;
             out->tsy = ov.tsy;
             out->trot = ov.trot;
+        }
+        if (ov.has & ANV_CUST) {
+            int ci;
+            for (ci = 0; ci < ov.ncust; ci++) {
+                int j;
+                for (j = 0; j < out->ncust; j++)
+                    if (s_eq(out->cust[j].name,
+                             ov.cust[ci].name))
+                        break;
+                if (j < out->ncust) {
+                    web_scopy(out->cust[j].val,
+                              ov.cust[ci].val,
+                              (int)sizeof out->cust[j].val);
+                } else if (out->ncust < HOUD_MAX_CUSTOM) {
+                    web_scopy(out->cust[out->ncust].name,
+                              ov.cust[ci].name,
+                              HOUD_NAME_MAX);
+                    web_scopy(out->cust[out->ncust].val,
+                              ov.cust[ci].val,
+                              HOUD_VAL_MAX);
+                    out->cust[out->ncust].spec = 2000000;
+                    out->ncust++;
+                }
+            }
         }
     }
     /* CSS-S5: the drawing gear follows the computed
@@ -40230,6 +40719,7 @@ static void web_frame_push(const char *name,
             B->etop = st->pt + bw;
             B->ebot = st->pb + bw;
             B->bg = st->bg;
+            houd_box_init(B, st); /* HOUDINI-S1 */
             B->bw = bw;
             B->bc = st->bc;
             B->op = st->op_eff;
@@ -40355,6 +40845,7 @@ static void web_frame_push(const char *name,
             cw = 24;
         if ((st->bg >= 0 || bw > 0 || st->pl || st->pr ||
              st->pt || st->pb || fr->hspec >= 0 ||
+             st->paint_name[0] ||
              fr->posidx >= 0) &&
             g_web_nboxes < WEB_BOX_MAX) {
             /* CSS-S6: a positioned element always gets
@@ -40373,6 +40864,7 @@ static void web_frame_push(const char *name,
             B->etop = st->pt + bw;
             B->ebot = st->pb + bw;
             B->bg = st->bg;
+            houd_box_init(B, st); /* HOUDINI-S1 */
             B->bw = bw;
             B->bc = st->bc;
             B->op = st->op_eff;
@@ -50000,6 +50492,45 @@ static int cs_hund(char *buf, int cap, int h)
    border color is set. Anything the cascade does not
    compute returns -1 (the binding then reports "",
    stated). */
+/* HOUDINI-S1: custom property names in the element's
+   computed map (for StylePropertyMap enumeration) */
+int dom_custom_names(int n, char names[][32], int cap)
+{
+    int chain[DOM_STACK], nc = 0, i, saved_sp, saved_scale;
+    struct web_cstyle st;
+    if (n <= 0 || n >= g_dom_nnodes ||
+        dom_nodes[n].tag[0] == '#')
+        return 0;
+    for (i = n; i > 0 && nc < DOM_STACK;
+         i = dom_nodes[i].parent) {
+        if (dom_nodes[i].tag[0] != '#')
+            chain[nc++] = i;
+        if (dom_nodes[i].parent <= 0)
+            break;
+    }
+    saved_sp = g_web_sp;
+    saved_scale = g_web_cur_scale;
+    for (i = nc - 1; i >= 0; i--) {
+        int node = chain[i];
+        char inl[512];
+        int has_inl;
+        inl[0] = 0;
+        has_inl = dom_get_attr(node, "style", inl,
+                               (int)sizeof inl) >= 0;
+        web_cascade(sel_ops_dom(), node, dom_nodes[node].tag,
+                    inl, has_inl,
+                    s_eq(dom_nodes[node].tag, "a"), &st);
+        if (i > 0)
+            web_push(dom_nodes[node].tag, &st);
+    }
+    g_web_sp = saved_sp;
+    g_web_cur_scale = saved_scale;
+    if (st.ncust > cap)
+        st.ncust = cap;
+    for (i = 0; i < st.ncust; i++)
+        web_scopy(names[i], st.cust[i].name, 32);
+    return st.ncust;
+}
 int dom_computed(int n, const char *prop, char *buf,
                  int cap)
 {
@@ -50065,7 +50596,33 @@ int dom_computed(int n, const char *prop, char *buf,
     }
     g_web_sp = saved_sp;
     g_web_cur_scale = saved_scale;
-    if (s_eq(prop, "color") ||
+    if (prop[0] == '-' && prop[1] == '-') {
+        /* HOUDINI-S1: custom property computed value */
+        const char *v = houd_map_get(st.cust, st.ncust,
+                                     prop);
+        if (!v)
+            return -1;
+        web_scopy(buf, v, cap);
+        return 0;
+    } else if (s_eq(prop, "background-image")) {
+        if (!st.paint_name[0])
+            return cs_str(buf, cap, "none");
+        {
+            int o = 0;
+            const char *pfx = "paint(";
+            while (*pfx && o < cap - 1)
+                buf[o++] = *pfx++;
+            {
+                const char *q = st.paint_name;
+                while (*q && o < cap - 1)
+                    buf[o++] = *q++;
+            }
+            if (o < cap - 1)
+                buf[o++] = ')';
+            buf[o] = 0;
+            return 0;
+        }
+    } else if (s_eq(prop, "color") ||
         s_eq(prop, "background-color")) {
         int c = s_eq(prop, "color")
                     ? (st.color >= 0
@@ -62505,6 +63062,7 @@ static void web_flex_begin(const char *name,
         B->etop = st->pt + bw;
         B->ebot = st->pb + bw;
         B->bg = st->bg;
+            houd_box_init(B, st); /* HOUDINI-S1 */
         B->bw = bw;
         B->bc = st->bc;
         B->op = st->op_eff;
@@ -62652,6 +63210,7 @@ static int web_flex_item_begin(struct web_frame *fr,
             B->etop = st->pt + bw;
             B->ebot = st->pb + bw;
             B->bg = st->bg;
+            houd_box_init(B, st); /* HOUDINI-S1 */
             B->bw = bw;
             B->bc = st->bc;
             B->op = st->op_eff;
@@ -64148,6 +64707,7 @@ static void web_grid_begin(const char *name,
         B->etop = st->pt + bw;
         B->ebot = st->pb + bw;
         B->bg = st->bg;
+            houd_box_init(B, st); /* HOUDINI-S1 */
         B->bw = bw;
         B->bc = st->bc;
         B->op = st->op_eff;
@@ -64278,6 +64838,7 @@ static int web_grid_item_begin(struct web_frame *fr,
             B->etop = st->pt + bw;
             B->ebot = st->pb + bw;
             B->bg = st->bg;
+            houd_box_init(B, st); /* HOUDINI-S1 */
             B->bw = bw;
             B->bc = st->bc;
             B->op = st->op_eff;
@@ -68465,6 +69026,15 @@ static void fill_rect_op(int x, int y, int w, int h, u32 c,
             blend_px(x + i, y + j, c, cov);
 }
 
+/* HOUDINI-S1: paint worklet drawing services */
+void houd_host_fill(int x, int y, int w, int h,
+                    unsigned int color, int op)
+{
+    fill_rect_op(x, y, w, h, (u32)color, op);
+}
+int houd_host_clip_top(void) { return WEB_TOP; }
+int houd_host_clip_bot(void) { return WEB_BOT; }
+
 /* CSS-S5: one glyph at a true font size (px*1000),
    alpha-blended at an opacity percent. The sampling
    grid is draw_glyph's with the gear replaced by the
@@ -68670,6 +69240,9 @@ static void web_paint_box_rec(struct web_box *B)
         return; /* CSS-S5: hidden box */
     if (B->bg >= 0)
         fill_rect_op(bx, by, B->w, bh, (u32)B->bg, B->op);
+    if (B->paint_name[0])
+        houd_paint(B->paint_name, B->paint_args, bx, by,
+                   B->w, bh, B->op, B->cust, B->ncust);
     if (B->bw > 0 && B->bc >= 0) {
         u32 bc = (u32)B->bc;
         fill_rect_op(bx, by, B->w, B->bw, bc, B->op);

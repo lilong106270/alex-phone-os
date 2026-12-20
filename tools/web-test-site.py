@@ -39375,6 +39375,268 @@ console.log("WKDEMO start");
 </script></body></html>
 """
 
+HOUDINI_PAINT_JS = r"""
+class SplitPainter {
+  static get inputProperties() { return ['--split', '--tint']; }
+  paint(ctx, size, props, args) {
+    var split = props.get('--split');
+    var tint = props.get('--tint');
+    var frac = split ? split.value / 100 : 0.5;
+    ctx.fillStyle = tint ? String(tint) : 'red';
+    ctx.fillRect(0, 0, size.width * frac, size.height);
+    ctx.fillStyle = 'blue';
+    ctx.fillRect(size.width * frac, 0,
+                 size.width * (1 - frac), size.height);
+  }
+}
+registerPaint('split', SplitPainter);
+class StripesPainter {
+  static get inputArguments() { return ['<integer>']; }
+  paint(ctx, size, props, args) {
+    var n = args.length ? args[0].value : 2;
+    var w = size.width / n;
+    for (var i = 0; i < n; i++) {
+      ctx.fillStyle = i % 2 ? 'yellow' : 'green';
+      ctx.fillRect(i * w, 0, w, size.height);
+    }
+    ctx.fillStyle = 'magenta';
+    ctx.beginPath();
+    ctx.arc(size.width / 2, size.height / 2,
+            size.height / 4, 0, 6.2832);
+    ctx.fill();
+  }
+}
+registerPaint('stripes', StripesPainter);
+"""
+
+HOUDINI = r"""<!DOCTYPE html>
+<html><head><title>Houdini Page</title>
+<style>
+@property --at-prop { syntax: "<length>"; inherits: false; initial-value: 12px; }
+#parent { --inh: 30px; --noinh: 40px; }
+#varbox { width: var(--inh); height: 20px; background-color: #123456; }
+#varfb { width: var(--missing, 66px); height: 20px; }
+#paint1 { width: 240px; height: 160px; --split: 25%; --tint: red;
+          background: paint(split); }
+#paint2 { width: 240px; height: 160px;
+          background-image: paint(stripes, 4); }
+@keyframes grow { from { --len: 0px; } to { --len: 200px; } }
+#cssanim { width: var(--len); height: 10px; background-color: #00aa00;
+           animation: grow 1000ms linear both; }
+</style></head>
+<body><h1>HOUDINI S1</h1><p id="out">houdini fixture</p>
+<div id="parent"><div id="child">child</div></div>
+<div id="varbox"></div><div id="varfb"></div>
+<div id="paint1"></div><div id="paint2"></div>
+<div id="cssanim"></div>
+<div id="box" style="width:120px;height:40px"></div>
+<script>
+function log(s) { console.log("HD " + s); }
+function ck(name, cond) { log(name + "=" + (cond ? "ok" : "FAIL")); }
+function throws(fn) { try { fn(); return false; }
+  catch (e) { return true; } }
+function cs(el, p) {
+  return getComputedStyle(el).getPropertyValue(p);
+}
+async function main() {
+  ck("globals", typeof CSS === "object" &&
+     typeof CSS.registerProperty === "function" &&
+     typeof CSS.paintWorklet === "object" &&
+     typeof CSSUnitValue === "function" &&
+     typeof CSSMathSum === "function" &&
+     typeof CSSKeywordValue === "function" &&
+     typeof CSSStyleValue === "function");
+  CSS.registerProperty({name: "--len", syntax: "<length>",
+    inherits: false, initialValue: "0px"});
+  CSS.registerProperty({name: "--inh", syntax: "<length>",
+    inherits: true, initialValue: "1px"});
+  CSS.registerProperty({name: "--noinh", syntax: "<length>",
+    inherits: false, initialValue: "2px"});
+  CSS.registerProperty({name: "--split",
+    syntax: "<percentage>", inherits: false,
+    initialValue: "50%"});
+  CSS.registerProperty({name: "--tint", syntax: "<color>",
+    inherits: false, initialValue: "red"});
+  CSS.registerProperty({name: "--any", syntax: "*",
+    inherits: true});
+  ck("register", true);
+  ck("dup-throws", throws(function () {
+    CSS.registerProperty({name: "--len",
+      syntax: "<length>", inherits: false,
+      initialValue: "0px"}); }));
+  ck("badname-throws", throws(function () {
+    CSS.registerProperty({name: "len",
+      syntax: "<length>", inherits: false,
+      initialValue: "0px"}); }));
+  ck("badsyntax-throws", throws(function () {
+    CSS.registerProperty({name: "--x1",
+      syntax: "<bogus>", inherits: false,
+      initialValue: "0px"}); }));
+  ck("noinitial-throws", throws(function () {
+    CSS.registerProperty({name: "--x2",
+      syntax: "<length>", inherits: false}); }));
+  ck("badinitial-throws", throws(function () {
+    CSS.registerProperty({name: "--x3",
+      syntax: "<length>", inherits: false,
+      initialValue: "red"}); }));
+  var box = document.getElementById("box");
+  var child = document.getElementById("child");
+  ck("initial", cs(box, "--len") === "0px" &&
+     cs(box, "--at-prop") === "12px");
+  ck("inherits", cs(child, "--inh") === "30px" &&
+     cs(child, "--noinh") === "2px");
+  box.style.setProperty("--len", "bogus");
+  ck("invalid-fallback", cs(box, "--len") === "0px");
+  box.style.setProperty("--len", "33px");
+  ck("setproperty", cs(box, "--len") === "33px" &&
+     box.style.getPropertyValue("--len") === "33px");
+  ck("var-width",
+     cs(document.getElementById("varbox"), "width")
+       === "30px");
+  ck("var-fallback",
+     cs(document.getElementById("varfb"), "width")
+       === "66px");
+  /* Typed OM */
+  var u = new CSSUnitValue(10, "px");
+  ck("unit", u.value === 10 && u.unit === "px" &&
+     String(u) === "10px" &&
+     u instanceof CSSNumericValue &&
+     u instanceof CSSStyleValue);
+  var sum = CSS.px(10).add(CSS.px(5), CSS.number(1));
+  ck("math-add", sum instanceof CSSMathSum &&
+     sum.to("px").value === 16);
+  ck("math-convert", CSS.deg(180).to("turn").value === 0.5 &&
+     CSS.s(2).to("ms").value === 2000 &&
+     CSS.percent(50).unit === "percent");
+  ck("math-ops", CSS.px(20).sub(CSS.px(8)).to("px").value
+       === 12 &&
+     CSS.px(6).mul(3).to("px").value === 18 &&
+     CSS.px(20).div(4).to("px").value === 5 &&
+     CSS.px(3).min(CSS.px(9)).to("px").value === 3 &&
+     CSS.px(3).max(CSS.px(9)).to("px").value === 9 &&
+     CSS.px(5).negate().to("px").value === -5 &&
+     CSS.px(5).equals(CSS.px(5)));
+  var parsed = CSSStyleValue.parse("--len", "42px");
+  ck("parse", parsed instanceof CSSUnitValue &&
+     parsed.value === 42 && parsed.unit === "px" &&
+     CSSStyleValue.parse("display", "block").value
+       === "block");
+  ck("parse-invalid", throws(function () {
+    CSSStyleValue.parse("--len", "red"); }));
+  var csm = box.computedStyleMap();
+  var w = csm.get("width");
+  ck("computed-map", w instanceof CSSUnitValue &&
+     w.value === 120 && w.unit === "px" &&
+     csm.get("--len").value === 33 &&
+     csm.has("width") && csm.get("--nope") === null &&
+     csm.size > 10);
+  var asm = box.attributeStyleMap;
+  asm.set("--len", CSS.px(44));
+  ck("attribute-map", asm.get("--len").value === 44 &&
+     cs(box, "--len") === "44px");
+  asm.set("height", "55px");
+  ck("attribute-set-str", asm.get("height").value === 55);
+  asm.delete("--len");
+  ck("attribute-delete", asm.get("--len") === null &&
+     cs(box, "--len") === "0px");
+  ck("supports-escape",
+     CSS.supports("background", "paint(split)") &&
+     CSS.escape("--a b") === "--a\\ b");
+  /* WAAPI animation of registered property */
+  var anim = box.animate(
+    {"--len": ["0px", "100px"]},
+    {duration: 1000, fill: "both"});
+  anim.pause();
+  anim.currentTime = 250;
+  ck("waapi-custom", cs(box, "--len") === "25px");
+  anim.currentTime = 1000;
+  ck("waapi-custom-end", cs(box, "--len") === "100px");
+  anim.cancel();
+  /* CSS @keyframes animation of registered property */
+  var ca = document.getElementById("cssanim");
+  var anims = ca.getAnimations();
+  if (anims.length) {
+    anims[0].pause();
+    anims[0].currentTime = 500;
+  }
+  ck("cssanim-custom", anims.length === 1 &&
+     cs(ca, "--len") === "100px" &&
+     cs(ca, "width") === "100px");
+  /* transition of registered property */
+  box.style.setProperty("transition", "--len 1000ms linear");
+  box.style.setProperty("--len", "0px");
+  await new Promise(function (r) { setTimeout(r, 60); });
+  box.style.setProperty("--len", "100px");
+  await new Promise(function (r) { setTimeout(r, 60); });
+  var tv = parseFloat(cs(box, "--len"));
+  ck("transition-custom", tv > 0 && tv < 100);
+  /* paint worklet */
+  await CSS.paintWorklet.addModule("/houdini-paint.js");
+  ck("paint-module", true);
+  ck("paint-computed",
+     cs(document.getElementById("paint1"),
+        "background-image") === "paint(split)");
+  var layoutErr = null, animErr = null;
+  try { await CSS.layoutWorklet.addModule("/x.js"); }
+  catch (e) { layoutErr = e; }
+  try { await CSS.animationWorklet.addModule("/x.js"); }
+  catch (e) { animErr = e; }
+  ck("worklet-stubs", layoutErr &&
+     layoutErr.name === "NotSupportedError" && animErr &&
+     animErr.name === "NotSupportedError");
+  var crossErr = null;
+  try {
+    await CSS.paintWorklet.addModule(
+      "http://example.com/p.js");
+  } catch (e) { crossErr = e; }
+  ck("paint-cross-origin", crossErr &&
+     crossErr.name === "SecurityError");
+  document.getElementById("out").textContent =
+    "houdini done";
+  log("DONE");
+}
+main().catch(function (e) {
+  log("error=" + (e && e.message ? e.message : e));
+  log("DONE");
+});
+</script></body></html>
+"""
+
+HOUDINI_DEMO = r"""<!DOCTYPE html>
+<html><head><title>Houdini Demo</title>
+<style>
+#demo1 { width: 480px; height: 320px; --split: 50%;
+         --tint: red; background: paint(split);
+         transition: --split 1200ms linear; }
+#demo2 { width: 480px; height: 320px;
+         background-image: paint(stripes, 6); }
+</style></head>
+<body><h1>CSS Houdini</h1>
+<p id="out">registerProperty + Typed OM + Paint</p>
+<div id="demo1"></div><div id="demo2"></div>
+<script>
+CSS.registerProperty({name: "--split",
+  syntax: "<percentage>", inherits: false,
+  initialValue: "50%"});
+CSS.registerProperty({name: "--tint", syntax: "<color>",
+  inherits: false, initialValue: "red"});
+CSS.paintWorklet.addModule("/houdini-paint.js").then(
+  function () {
+    var d = document.getElementById("demo1");
+    var w = d.computedStyleMap().get("width");
+    document.getElementById("out").textContent =
+      "paint live, width=" + w.value + w.unit;
+    setTimeout(function () {
+      d.style.setProperty("--split", "80%");
+    }, 800);
+    setTimeout(function () {
+      d.style.setProperty("--tint", "orange");
+      d.style.setProperty("--split", "30%");
+    }, 2600);
+  });
+</script></body></html>
+"""
+
 OPFS = r"""<!DOCTYPE html>
 <html><head><title>OPFS Page</title></head>
 <body><h1>OPFS S1</h1><p id="out">opfs fixture</p>
@@ -40667,6 +40929,9 @@ ROUTES = {
     "/opfs.html": (200, OPFS),
     "/opfs-demo.html": (200, OPFS_DEMO),
     "/worker.html": (200, WORKER),
+    "/houdini.html": (200, HOUDINI),
+    "/houdini-demo.html": (200, HOUDINI_DEMO),
+    "/houdini-paint.js": (200, HOUDINI_PAINT_JS),
     "/worker-demo.html": (200, WORKER_DEMO),
     "/worker-main.js": (200, WORKER_MAIN_JS),
     "/worker-lib.js": (200, WORKER_LIB_JS),

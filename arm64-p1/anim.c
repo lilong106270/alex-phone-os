@@ -68,6 +68,7 @@
 #include "quickjs.h"
 #include "animcore.h"
 #include "anim.h"
+#include "houdini.h" /* HOUDINI-S1 */
 
 typedef unsigned long long u64;
 extern u64 js_host_millis(void);
@@ -148,6 +149,7 @@ enum {
     ANP_MT, ANP_MR, ANP_MB, ANP_ML,
     ANP_PT, ANP_PR, ANP_PB, ANP_PL, ANP_LS, ANP_VIS,
     ANP_BCOLOR, ANP_BWIDTH, ANP_ZINDEX, ANP_TRANSFORM,
+    ANP_CUSTOM, /* HOUDINI-S1: registered --* property */
     ANP_N
 };
 static const char *an_prop_names[ANP_N] = {
@@ -157,13 +159,16 @@ static const char *an_prop_names[ANP_N] = {
     "margin-bottom", "margin-left", "padding-top",
     "padding-right", "padding-bottom", "padding-left",
     "letter-spacing", "visibility", "border-color",
-    "border-width", "z-index", "transform"
+    "border-width", "z-index", "transform",
+    "--custom" /* HOUDINI-S1 placeholder; real name in
+                  an_kfprop.cname */
 };
 static const int an_prop_bit[ANP_N] = {
     ANV_OP, ANV_COLOR, ANV_BG, ANV_W, ANV_H, ANV_OT,
     ANV_OR, ANV_OB, ANV_OL, ANV_FS, ANV_MT, ANV_MR,
     ANV_MB, ANV_ML, ANV_PT, ANV_PR, ANV_PB, ANV_PL,
-    ANV_LS, ANV_VIS, ANV_BC, ANV_BW, ANV_Z, ANV_TF
+    ANV_LS, ANV_VIS, ANV_BC, ANV_BW, ANV_Z, ANV_TF,
+    ANV_CUST /* HOUDINI-S1 */
 };
 /* camelCase (WAAPI) -> prop id, -1 unknown */
 static int an_prop_id(const char *name)
@@ -175,7 +180,7 @@ static int an_prop_id(const char *name)
         "marginBottom", "marginLeft", "paddingTop",
         "paddingRight", "paddingBottom", "paddingLeft",
         "letterSpacing", "visibility", "borderColor",
-        "borderWidth", "zIndex", "transform"
+        "borderWidth", "zIndex", "transform", "--custom"
     };
     int i;
     for (i = 0; i < ANP_N; i++)
@@ -184,6 +189,8 @@ static int an_prop_id(const char *name)
             return i;
     if (!strcmp(name, "background"))
         return ANP_BG;
+    if (name[0] == '-' && name[1] == '-' && name[2])
+        return ANP_CUSTOM; /* HOUDINI-S1 */
     return -1;
 }
 
@@ -195,6 +202,10 @@ struct an_val {
     int kind;
     int pct;              /* NUM: value is percent */
     double v[7];
+    /* HOUDINI-S1: custom-property serialization -
+       unit suffix for NUM, raw text for discrete */
+    char unit[8];
+    char raw[48];
 };
 
 static const char *an_ws(const char *s)
@@ -649,6 +660,95 @@ static int an_parse_value(int prop, const char *s,
     }
 }
 
+/* HOUDINI-S1: parse a registered custom property value
+   by its syntax kind.  Unregistered/universal values
+   are discrete (raw text, 50% switch). */
+static const char *g_an_cname; /* current --* in flight */
+static int an_parse_custom_value(const char *name,
+                                 const char *s,
+                                 double fs_px,
+                                 struct an_val *out)
+{
+    int kind = houd_syntax_kind(name);
+    int i;
+    for (i = 0; i < 7; i++)
+        out->v[i] = 0;
+    out->pct = 0;
+    out->unit[0] = 0;
+    strncpy(out->raw, s, sizeof out->raw - 1);
+    out->raw[sizeof out->raw - 1] = 0;
+    switch (kind) {
+    case 1: /* <length> */
+    case 7: /* <length-percentage> */
+        if (!an_parse_len(s, fs_px, out))
+            return 0;
+        if (!out->pct)
+            strncpy(out->unit, "px", sizeof out->unit - 1);
+        return 1;
+    case 2: { /* <number> */
+        double v;
+        const char *t = an_ws(s);
+        if (!an_parse_num(t, &v))
+            return 0;
+        out->kind = ANV_KIND_NUM;
+        out->v[0] = v;
+        return 1;
+    }
+    case 3: { /* <percentage> */
+        double v;
+        const char *t = an_ws(s);
+        int n = an_parse_num(t, &v);
+        if (!n || t[n] != '%')
+            return 0;
+        out->kind = ANV_KIND_NUM;
+        out->pct = 1;
+        out->v[0] = v;
+        return 1;
+    }
+    case 4: { /* <angle>: stored in deg */
+        double v;
+        const char *t = an_ws(s);
+        int n = an_parse_num(t, &v);
+        if (!n)
+            return 0;
+        t += n;
+        if (an_ci_eq(t, "rad"))
+            v = v * 180.0 / 3.141592653589793;
+        else if (an_ci_eq(t, "turn"))
+            v = v * 360.0;
+        else if (an_ci_eq(t, "grad"))
+            v = v * 0.9;
+        else if (!an_ci_eq(t, "deg") && *t)
+            return 0;
+        out->kind = ANV_KIND_NUM;
+        out->v[0] = v;
+        strncpy(out->unit, "deg", sizeof out->unit - 1);
+        return 1;
+    }
+    case 5: /* <color> */
+        return an_parse_color(s, out);
+    case 6: { /* <time>: stored in ms */
+        double v;
+        const char *t = an_ws(s);
+        int n = an_parse_num(t, &v);
+        if (!n)
+            return 0;
+        t += n;
+        if (an_ci_eq(t, "s"))
+            v *= 1000.0;
+        else if (!an_ci_eq(t, "ms") && *t)
+            return 0;
+        out->kind = ANV_KIND_NUM;
+        out->v[0] = v;
+        strncpy(out->unit, "ms", sizeof out->unit - 1);
+        return 1;
+    }
+    default:
+        out->kind = ANV_KIND_KW;
+        out->v[0] = 0;
+        return 1;
+    }
+}
 /* ---------- records ---------- */
 #define AN_MAX_ANIM 48
 #define AN_MAX_FX 48
@@ -662,6 +762,7 @@ struct an_kfprop {
     int prop;
     struct an_val val;
     char raw[48]; /* original text for getKeyframes */
+    char cname[32]; /* HOUDINI-S1: --* name */
 };
 struct an_keyframe {
     double offset;
@@ -706,6 +807,16 @@ struct an_anim {
     int nlisteners;
     int self_filled;
 };
+static int an_kf_match(const struct an_kfprop *kp, int prop)
+{
+    if (kp->prop != prop)
+        return 0;
+    if (prop == ANP_CUSTOM)
+        return g_an_cname &&
+               !strcmp(kp->cname, g_an_cname);
+    return 1;
+}
+
 static struct an_effect g_fx[AN_MAX_FX];
 static struct an_anim g_an[AN_MAX_ANIM];
 static int g_an_seq;
@@ -1059,6 +1170,28 @@ static void an_under_val(int prop, const struct anim_vals *u,
         out->v[5] = u->tsy / 1000.0;
         out->v[6] = u->trot / 1000.0;
         break;
+    case ANP_CUSTOM: { /* HOUDINI-S1 */
+        int i;
+        const char *txt = 0;
+        char initial[96];
+        out->kind = ANV_KIND_KW;
+        out->raw[0] = 0;
+        out->unit[0] = 0;
+        if (g_an_cname) {
+            for (i = 0; i < u->ncust; i++)
+                if (!strcmp(u->cust[i].name, g_an_cname))
+                    txt = u->cust[i].val;
+            if (!txt &&
+                houd_registered(g_an_cname, 0, initial,
+                                (int)sizeof initial))
+                txt = initial;
+            if (txt)
+                an_parse_custom_value(g_an_cname, txt,
+                                      u->fs1000 / 1000.0,
+                                      out);
+        }
+        break;
+    }
     default:
         out->kind = ANV_KIND_NUM;
         break;
@@ -1203,6 +1336,36 @@ static void an_val_store(int prop, const struct an_val *val,
         o->trot = (int)(val->v[6] * 1000 +
                         (val->v[6] >= 0 ? 0.5 : -0.5));
         break;
+    case ANP_CUSTOM: { /* HOUDINI-S1 */
+        int i;
+        if (!g_an_cname)
+            break;
+        for (i = 0; i < o->ncust; i++)
+            if (!strcmp(o->cust[i].name, g_an_cname))
+                break;
+        if (i == o->ncust) {
+            if (o->ncust >= 4)
+                break;
+            strncpy(o->cust[i].name, g_an_cname, 31);
+            o->cust[i].name[31] = 0;
+            o->ncust++;
+        }
+        if (val->kind == ANV_KIND_COLOR) {
+            snprintf(o->cust[i].val, 96,
+                     "rgb(%d, %d, %d)",
+                     an_clamp255(val->v[0]),
+                     an_clamp255(val->v[1]),
+                     an_clamp255(val->v[2]));
+        } else if (val->kind == ANV_KIND_NUM) {
+            snprintf(o->cust[i].val, 96, "%g%s",
+                     val->v[0],
+                     val->pct ? "%" : val->unit);
+        } else {
+            strncpy(o->cust[i].val, val->raw, 95);
+            o->cust[i].val[95] = 0;
+        }
+        break;
+    }
     default:
         break;
     }
@@ -1286,6 +1449,34 @@ static int an_anim_apply(struct an_anim *a,
     /* effect easing transforms directed progress */
     prog = an_ease_eval(&fx->easing, prog);
     for (prop = 0; prop < ANP_N; prop++) {
+      /* HOUDINI-S1: ANP_CUSTOM expands per --* name */
+      char cnames[4][32];
+      int ncn = 1, cni;
+      cnames[0][0] = 0;
+      if (prop == ANP_CUSTOM) {
+          int i2, k2;
+          ncn = 0;
+          for (i2 = 0; i2 < fx->nkf; i2++)
+              for (k2 = 0; k2 < fx->kf[i2].nprop; k2++) {
+                  int j2;
+                  if (fx->kf[i2].p[k2].prop != ANP_CUSTOM)
+                      continue;
+                  for (j2 = 0; j2 < ncn; j2++)
+                      if (!strcmp(cnames[j2],
+                                  fx->kf[i2].p[k2].cname))
+                          break;
+                  if (j2 == ncn && ncn < 4) {
+                      strncpy(cnames[ncn],
+                              fx->kf[i2].p[k2].cname, 31);
+                      cnames[ncn][31] = 0;
+                      ncn++;
+                  }
+              }
+          if (!ncn)
+              continue;
+      }
+      for (cni = 0; cni < ncn; cni++) {
+        g_an_cname = prop == ANP_CUSTOM ? cnames[cni] : 0;
         /* collect frames specifying prop */
         int idx[AN_MAX_KF], ni = 0, i, seg;
         const struct an_val *va, *vb;
@@ -1295,7 +1486,7 @@ static int an_anim_apply(struct an_anim *a,
         for (i = 0; i < fx->nkf; i++) {
             int k;
             for (k = 0; k < fx->kf[i].nprop; k++)
-                if (fx->kf[i].p[k].prop == prop) {
+                if (an_kf_match(&fx->kf[i].p[k], prop)) {
                     idx[ni++] = i;
                     break;
                 }
@@ -1322,7 +1513,7 @@ static int an_anim_apply(struct an_anim *a,
             int k;
             vb = 0;
             for (k = 0; k < fx->kf[idx[0]].nprop; k++)
-                if (fx->kf[idx[0]].p[k].prop == prop)
+                if (an_kf_match(&fx->kf[idx[0]].p[k], prop))
                     vb = &fx->kf[idx[0]].p[k].val;
             oa = 0;
             ob = fx->kf[idx[0]].offset;
@@ -1340,7 +1531,7 @@ static int an_anim_apply(struct an_anim *a,
             int k;
             va = 0;
             for (k = 0; k < fx->kf[idx[seg]].nprop; k++)
-                if (fx->kf[idx[seg]].p[k].prop == prop)
+                if (an_kf_match(&fx->kf[idx[seg]].p[k], prop))
                     va = &fx->kf[idx[seg]].p[k].val;
             oa = fx->kf[idx[seg]].offset;
             comp = fx->kf[idx[seg]].composite >= 0
@@ -1363,10 +1554,10 @@ static int an_anim_apply(struct an_anim *a,
             int k;
             va = vb = 0;
             for (k = 0; k < fx->kf[idx[seg]].nprop; k++)
-                if (fx->kf[idx[seg]].p[k].prop == prop)
+                if (an_kf_match(&fx->kf[idx[seg]].p[k], prop))
                     va = &fx->kf[idx[seg]].p[k].val;
             for (k = 0; k < fx->kf[idx[seg + 1]].nprop; k++)
-                if (fx->kf[idx[seg + 1]].p[k].prop == prop)
+                if (an_kf_match(&fx->kf[idx[seg + 1]].p[k], prop))
                     vb = &fx->kf[idx[seg + 1]].p[k].val;
             oa = fx->kf[idx[seg]].offset;
             ob = fx->kf[idx[seg + 1]].offset;
@@ -1390,10 +1581,10 @@ static int an_anim_apply(struct an_anim *a,
             first = under_v;
             last = under_v;
             for (k = 0; k < fx->kf[idx[0]].nprop; k++)
-                if (fx->kf[idx[0]].p[k].prop == prop)
+                if (an_kf_match(&fx->kf[idx[0]].p[k], prop))
                     first = fx->kf[idx[0]].p[k].val;
             for (k = 0; k < fx->kf[idx[ni - 1]].nprop; k++)
-                if (fx->kf[idx[ni - 1]].p[k].prop == prop)
+                if (an_kf_match(&fx->kf[idx[ni - 1]].p[k], prop))
                     last = fx->kf[idx[ni - 1]].p[k].val;
             if (fx->kf[idx[0]].offset > 0)
                 first = under_v;
@@ -1453,7 +1644,9 @@ static int an_anim_apply(struct an_anim *a,
             result = r2;
         }
         an_val_store(prop, &result, acc);
+      } /* cni */
     }
+    g_an_cname = 0;
     return 1;
 }
 
@@ -1815,12 +2008,18 @@ static int an_load_keyframes(struct an_effect *fx,
                             kf->nprop < AN_MAX_KFPROP) {
                             struct an_kfprop *kp =
                                 &kf->p[kf->nprop];
-                            if (an_parse_value(pid, val,
-                                               fs_px,
-                                               &kp->val)) {
+                            if (pid == ANP_CUSTOM
+                                    ? an_parse_custom_value(
+                                          prop, val, fs_px,
+                                          &kp->val)
+                                    : an_parse_value(pid, val,
+                                                     fs_px,
+                                                     &kp->val)) {
                                 kp->prop = pid;
                                 strncpy(kp->raw, val,
                                         sizeof kp->raw - 1);
+                                strncpy(kp->cname, prop,
+                                        sizeof kp->cname - 1);
                                 kf->nprop++;
                             }
                         }
@@ -2151,11 +2350,49 @@ void anim_css_declare(int node, const char *anim_spec,
             /* compare underlying values per property */
             int prop;
             for (prop = 0; prop < ANP_N; prop++) {
+              /* HOUDINI-S1: custom names from tspecs/under */
+              char cnames[4][32];
+              int ncn = 1, cni;
+              cnames[0][0] = 0;
+              if (prop == ANP_CUSTOM) {
+                  int ti2, ci2;
+                  ncn = 0;
+                  for (ti2 = 0; ti2 < nts; ti2++) {
+                      if (tspecs[ti2].prop[0] == '-' &&
+                          tspecs[ti2].prop[1] == '-' &&
+                          ncn < 4) {
+                          strncpy(cnames[ncn],
+                                  tspecs[ti2].prop, 31);
+                          cnames[ncn][31] = 0;
+                          ncn++;
+                      } else if (!strcmp(tspecs[ti2].prop,
+                                         "all")) {
+                          for (ci2 = 0;
+                               ci2 < under->ncust &&
+                               ncn < 4; ci2++) {
+                              strncpy(cnames[ncn],
+                                      under->cust[ci2].name,
+                                      31);
+                              cnames[ncn][31] = 0;
+                              ncn++;
+                          }
+                      }
+                  }
+                  if (!ncn)
+                      continue;
+              }
+              for (cni = 0; cni < ncn; cni++) {
                 struct an_val oldv, newv;
                 int ti, match = -1;
+                g_an_cname = prop == ANP_CUSTOM
+                                 ? cnames[cni] : 0;
                 for (ti = 0; ti < nts; ti++) {
                     if (!strcmp(tspecs[ti].prop, "all") ||
-                        an_prop_id(tspecs[ti].prop) == prop)
+                        (prop == ANP_CUSTOM
+                             ? !strcmp(tspecs[ti].prop,
+                                       cnames[cni])
+                             : an_prop_id(tspecs[ti].prop)
+                                   == prop))
                         match = ti; /* last wins */
                 }
                 if (match < 0)
@@ -2192,12 +2429,18 @@ void anim_css_declare(int node, const char *anim_spec,
                             g_an[ai].kind == 2 &&
                             g_an[ai].fx >= 0 &&
                             g_fx[g_an[ai].fx].node == node &&
-                            an_prop_id(g_an[ai].trans_prop)
-                                == prop) {
+                            (prop == ANP_CUSTOM
+                                 ? !strcmp(
+                                       g_an[ai].trans_prop,
+                                       cnames[cni])
+                                 : an_prop_id(
+                                       g_an[ai].trans_prop)
+                                       == prop)) {
                             int fx = g_an[ai].fx;
                             an_queue_event(
                                 node, "transitioncancel", "",
-                                0, an_prop_names[prop]);
+                                0, g_an_cname ? g_an_cname
+                                              : an_prop_names[prop]);
                             an_anim_free(ai);
                             if (fx >= 0)
                                 an_fx_free(fx);
@@ -2228,12 +2471,18 @@ void anim_css_declare(int node, const char *anim_spec,
                     k0->nprop = 1;
                     k0->p[0].prop = prop;
                     k0->p[0].val = oldv;
+                    if (g_an_cname)
+                        strncpy(k0->p[0].cname, g_an_cname,
+                                sizeof k0->p[0].cname - 1);
                     k1->offset = 1;
                     k1->has_offset = 1;
                     k1->composite = -1;
                     k1->nprop = 1;
                     k1->p[0].prop = prop;
                     k1->p[0].val = newv;
+                    if (g_an_cname)
+                        strncpy(k1->p[0].cname, g_an_cname,
+                                sizeof k1->p[0].cname - 1);
                     an = an_anim_alloc();
                     if (an < 0) {
                         an_fx_free(fx);
@@ -2242,23 +2491,28 @@ void anim_css_declare(int node, const char *anim_spec,
                     g_an[an].kind = 2;
                     g_an[an].fx = fx;
                     strncpy(g_an[an].trans_prop,
-                            an_prop_names[prop],
+                            g_an_cname ? g_an_cname
+                                       : an_prop_names[prop],
                             sizeof g_an[an].trans_prop - 1);
                     an_start_anim(&g_an[an], 0);
                     an_new_finished_promise(&g_an[an]);
                     an_queue_event(node, "transitionrun",
                                       "", 0,
-                                      an_prop_names[prop]);
+                                      g_an_cname ? g_an_cname
+                                                 : an_prop_names[prop]);
                     {
                         char m[96];
                         snprintf(m, sizeof m,
                                  "anim trans start node=%d "
                                  "prop=%s",
-                                 node, an_prop_names[prop]);
+                                 node, g_an_cname ? g_an_cname
+                                                  : an_prop_names[prop]);
                         js_host_marker(m);
                     }
                 }
+              } /* cni */
             }
+            g_an_cname = 0;
         }
     }
     g_an_prev[node] = *under;
@@ -2735,17 +2989,27 @@ static void an_parse_kf_dict(JSContext *ctx, JSValueConst obj,
                 if (JS_IsNumber(v)) {
                     double d = an_js_num(ctx, v, 0);
                     snprintf(buf, sizeof buf, "%g", d);
-                    ok = an_parse_value(pid, buf, fs_px,
-                                        &kp->val);
+                    ok = pid == ANP_CUSTOM
+                        ? an_parse_custom_value(name, buf,
+                                                fs_px,
+                                                &kp->val)
+                        : an_parse_value(pid, buf, fs_px,
+                                         &kp->val);
                 } else if (an_js_str(ctx, v, buf,
                                      sizeof buf)) {
-                    ok = an_parse_value(pid, buf, fs_px,
-                                        &kp->val);
+                    ok = pid == ANP_CUSTOM
+                        ? an_parse_custom_value(name, buf,
+                                                fs_px,
+                                                &kp->val)
+                        : an_parse_value(pid, buf, fs_px,
+                                         &kp->val);
                 }
                 if (ok) {
                     kp->prop = pid;
                     strncpy(kp->raw, buf,
                             sizeof kp->raw - 1);
+                    strncpy(kp->cname, name,
+                            sizeof kp->cname - 1);
                     kf->nprop++;
                 }
             }
@@ -2884,19 +3148,29 @@ static void an_parse_keyframes(JSContext *ctx,
                         if (JS_IsNumber(item)) {
                             snprintf(buf, sizeof buf, "%g",
                                      an_js_num(ctx, item, 0));
-                            ok = an_parse_value(pid, buf,
-                                                fs_px,
-                                                &kp->val);
+                            ok = pid == ANP_CUSTOM
+                                ? an_parse_custom_value(
+                                      name, buf, fs_px,
+                                      &kp->val)
+                                : an_parse_value(pid, buf,
+                                                 fs_px,
+                                                 &kp->val);
                         } else if (an_js_str(ctx, item, buf,
                                              sizeof buf)) {
-                            ok = an_parse_value(pid, buf,
-                                                fs_px,
-                                                &kp->val);
+                            ok = pid == ANP_CUSTOM
+                                ? an_parse_custom_value(
+                                      name, buf, fs_px,
+                                      &kp->val)
+                                : an_parse_value(pid, buf,
+                                                 fs_px,
+                                                 &kp->val);
                         }
                         if (ok) {
                             kp->prop = pid;
                             strncpy(kp->raw, buf,
                                     sizeof kp->raw - 1);
+                            strncpy(kp->cname, name,
+                                    sizeof kp->cname - 1);
                             fx->kf[k].nprop++;
                         }
                     }
@@ -3496,6 +3770,25 @@ static JSValue an_a_commit(JSContext *ctx, JSValueConst t,
             snprintf(decl, sizeof decl, "z-index:%d;",
                      (int)v.v[0]);
             break;
+        case ANP_CUSTOM: { /* HOUDINI-S1 */
+            int ci;
+            decl[0] = 0;
+            for (ci = 0; ci < acc.ncust; ci++) {
+                char one[160];
+                snprintf(one, sizeof one, "%s:%s;",
+                         acc.cust[ci].name,
+                         acc.cust[ci].val);
+                {
+                    size_t dl = strlen(decl);
+                    size_t ol = strlen(one);
+                    if (dl + ol >= sizeof decl)
+                        ol = sizeof decl - dl - 1;
+                    memcpy(decl + dl, one, ol);
+                    decl[dl + ol] = 0;
+                }
+            }
+            break;
+        }
         default:
             if (v.kind == ANV_KIND_KW)
                 continue;

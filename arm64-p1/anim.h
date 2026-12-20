@@ -40,6 +40,7 @@
 #define ANV_BW     (1 << 21)
 #define ANV_Z      (1 << 22)
 #define ANV_TF     (1 << 23)
+#define ANV_CUST   (1 << 24) /* HOUDINI-S1 */
 
 struct anim_vals {
     int has;
@@ -62,6 +63,13 @@ struct anim_vals {
     int tdxpct, tdypct; /* translate pct of own box */
     int tsx, tsy;       /* scale x1000 */
     int trot;           /* rotate millidegrees */
+    /* HOUDINI-S1: registered custom properties being
+       animated (name/value text, up to 4) */
+    int ncust;
+    struct {
+        char name[32];
+        char val[96];
+    } cust[4];
 };
 
 /* anim.c entry points used by ui.c / jsrun.c */

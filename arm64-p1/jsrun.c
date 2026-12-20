@@ -322,6 +322,11 @@ extern int dom_create_text(const char *text);
 extern int dom_attach_at(int parent, int child, int ref);
 extern int dom_child0(int n);
 extern int dom_attr_names(int n, char names[][16], int cap);
+/* HOUDINI-S1 forward (defined in houdini.c) */
+extern JSValue houdini_computed_map(JSContext *ctx,
+                                    int node);
+extern JSValue houdini_attribute_map(JSContext *ctx,
+                                     int node);
 extern int dom_computed(int n, const char *prop, char *buf,
                         int cap);
 extern int js_host_online(void);
@@ -768,7 +773,10 @@ static JSValue js_el_getattr(JSContext *ctx,
     nm = JS_ToCString(ctx, argv[0]);
     if (!nm)
         return JS_NULL;
-    js_lower_name(name, nm, (int)sizeof name);
+    if (nm[0] == '-' && nm[1] == '-')
+        js_scopy(name, nm, (int)sizeof name);
+    else
+        js_lower_name(name, nm, (int)sizeof name);
     JS_FreeCString(ctx, nm);
     if (dom_get_attr(node, name, buf, (int)sizeof buf) < 0)
         return JS_NULL;
@@ -950,6 +958,102 @@ static JSValue js_el_style_get(JSContext *ctx,
     if (node < 0)
         return JS_NULL;
     return js_st_wrap(node);
+}
+/* HOUDINI-S1: Typed OM style maps on elements */
+static JSValue js_el_computed_map(JSContext *ctx,
+                                  JSValueConst this_val,
+                                  int argc,
+                                  JSValueConst *argv)
+{
+    int node = js_el_node(ctx, this_val);
+    (void)argc; (void)argv;
+    if (node < 0)
+        return JS_NULL;
+    return houdini_computed_map(ctx, node);
+}
+static JSValue js_el_attribute_map_get(JSContext *ctx,
+                                       JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val);
+    if (node < 0)
+        return JS_NULL;
+    return houdini_attribute_map(ctx, node);
+}
+/* HOUDINI-S1: CSSStyleDeclaration property methods */
+static JSValue js_st_set_property(JSContext *ctx,
+                                  JSValueConst t, int argc,
+                                  JSValueConst *argv)
+{
+    int node = js_st_node(ctx, t);
+    const char *p, *v;
+    if (node < 0 || argc < 2)
+        return JS_UNDEFINED;
+    p = JS_ToCString(ctx, argv[0]);
+    v = JS_ToCString(ctx, argv[1]);
+    if (p && v)
+        js_style_set_prop(node, p, v);
+    if (p) JS_FreeCString(ctx, p);
+    if (v) JS_FreeCString(ctx, v);
+    return JS_UNDEFINED;
+}
+static JSValue js_st_get_property(JSContext *ctx,
+                                  JSValueConst t, int argc,
+                                  JSValueConst *argv)
+{
+    int node = js_st_node(ctx, t);
+    const char *p;
+    char buf[256];
+    if (node < 0 || argc < 1)
+        return JS_NewString(ctx, "");
+    p = JS_ToCString(ctx, argv[0]);
+    if (!p)
+        return JS_NewString(ctx, "");
+    js_style_get_prop(node, p, buf, (int)sizeof buf);
+    JS_FreeCString(ctx, p);
+    return JS_NewString(ctx, buf);
+}
+static JSValue js_st_remove_property(JSContext *ctx,
+                                     JSValueConst t, int argc,
+                                     JSValueConst *argv)
+{
+    int node = js_st_node(ctx, t);
+    const char *p;
+    char buf[256];
+    if (node < 0 || argc < 1)
+        return JS_NewString(ctx, "");
+    p = JS_ToCString(ctx, argv[0]);
+    if (!p)
+        return JS_NewString(ctx, "");
+    js_style_get_prop(node, p, buf, (int)sizeof buf);
+    js_style_set_prop(node, p, "");
+    JS_FreeCString(ctx, p);
+    return JS_NewString(ctx, buf);
+}
+static JSValue js_st_css_text_get(JSContext *ctx,
+                                  JSValueConst t)
+{
+    int node = js_st_node(ctx, t);
+    char buf[1024];
+    buf[0] = 0;
+    if (node >= 0)
+        dom_get_attr(node, "style", buf, (int)sizeof buf);
+    return JS_NewString(ctx, buf);
+}
+static JSValue js_st_css_text_set(JSContext *ctx,
+                                  JSValueConst t,
+                                  JSValueConst v)
+{
+    int node = js_st_node(ctx, t);
+    const char *s = JS_ToCString(ctx, v);
+    if (node >= 0 && s) {
+        if (s[0])
+            dom_set_attr(node, "style", s);
+        else
+            dom_del_attr(node, "style");
+    }
+    if (s)
+        JS_FreeCString(ctx, s);
+    return JS_UNDEFINED;
 }
 
 /* ----- classList (DOM-S3: a view over the class
@@ -1971,6 +2075,11 @@ extern void *anim_live_table(int *size);
 extern void anim_live_pack(void);
 extern void anim_live_unpack(void);
 extern void anim_live_shift(unsigned long long elapsed);
+/* HOUDINI-S1: CSS Houdini subset (houdini.c) */
+extern void houdini_install(JSContext *ctx, JSValue glob,
+                            const char *url);
+extern void houdini_end_page(void);
+extern void *houdini_live_table(int *size);
 extern void waudio_end_page(void);
 extern void waudio_tick(void);
 extern void *waudio_live_table(int *size);
@@ -8263,6 +8372,11 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
                    js_noop_set),
     /* ANIMAPI-S1 */
     JS_CFUNC_DEF("animate", 2, js_el_animate),
+    /* HOUDINI-S1 */
+    JS_CFUNC_DEF("computedStyleMap", 0,
+                 js_el_computed_map),
+    JS_CGETSET_DEF("attributeStyleMap",
+                   js_el_attribute_map_get, js_noop_set),
     JS_CFUNC_DEF("getAnimations", 1,
                  js_el_get_animations),
     JS_CFUNC_DEF("getAttribute", 1, js_el_getattr),
@@ -8481,6 +8595,14 @@ static const JSCFunctionListEntry js_st_proto_funcs[] = {
                    js_st_animation_set),
     JS_CGETSET_DEF("transition", js_st_transition_get,
                    js_st_transition_set),
+    /* HOUDINI-S1 */
+    JS_CFUNC_DEF("setProperty", 2, js_st_set_property),
+    JS_CFUNC_DEF("getPropertyValue", 1,
+                 js_st_get_property),
+    JS_CFUNC_DEF("removeProperty", 1,
+                 js_st_remove_property),
+    JS_CGETSET_DEF("cssText", js_st_css_text_get,
+                   js_st_css_text_set),
 };
 
 static void js_dom_install_classes(JSContext *ctx)
@@ -19772,6 +19894,8 @@ static void js_install_globals(JSContext *ctx)
         opfs_install(ctx, glob, nav);
         /* WORKER-S1: Worker/SharedWorker/MessageChannel */
         worker_install(ctx, g_rt, glob, g_js_url);
+        /* HOUDINI-S1: CSS namespace + Typed OM */
+        houdini_install(ctx, glob, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -21173,6 +21297,7 @@ void js_end_page(void)
         anim_end_page(); /* ANIMAPI-S1 */
         webgpu_end_page(g_ctx); /* WEBGPU-S1 */
         worker_end_page(); /* WORKER-S1 */
+        houdini_end_page(); /* HOUDINI-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -21258,6 +21383,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* WAUDIO-S1 table, filled at first save */
     { 0, 0 }, /* ANIMAPI-S1 table, filled at first save */
     { 0, 0 }, /* WORKER-S1 table, filled at first save */
+    { 0, 0 }, /* HOUDINI-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -21274,36 +21400,40 @@ static int js_live_total(void)
     int i, off = 0;
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
+    if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
+        js_live_ents[JS_LIVE_NENT - 5].ptr =
+            webgpu_live_table(
+                &js_live_ents[JS_LIVE_NENT - 5].size);
+    if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
+        js_live_ents[JS_LIVE_NENT - 9].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            rtc_live_table(
-                &js_live_ents[JS_LIVE_NENT - 6].size);
-    if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
-        js_live_ents[JS_LIVE_NENT - 5].ptr =
             rtc_evq_table(
-                &js_live_ents[JS_LIVE_NENT - 5].size);
+                &js_live_ents[JS_LIVE_NENT - 6].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;

@@ -35019,6 +35019,211 @@ def main_worker():
     return rc
 
 
+def main_houdini():
+    """HOUDINI-S1: CSS Houdini subset.
+
+    One boot, the /houdini.html fixture: 32 checks -
+    CSS.registerProperty validation (duplicate/bad name/
+    bad syntax/missing+invalid initial), @property,
+    inherits true/false, invalid cascaded fallback,
+    var() width + fallback, Typed OM (CSSUnitValue,
+    CSSMathSum arithmetic/conversion, CSSStyleValue
+    parse), computedStyleMap/attributeStyleMap,
+    WAAPI + CSS @keyframes + transition animation of a
+    registered <length> property, Paint Worklet
+    addModule/registerPaint/inputProperties/arguments,
+    layout/animation worklet NotSupportedError stubs,
+    cross-origin module SecurityError.  Pixel leg:
+    paint(split) red/blue halves and paint(stripes,4)
+    green/yellow stripes + magenta circle must appear
+    in the screenshot.  Evidence:
+    logs/parallel-houdini-serial.log,
+    results/parallel-houdini-page.png.
+    """
+    tag = "parallel-houdini"
+    log = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for pth in (proxylog, sitelog):
+        if os.path.exists(pth):
+            os.unlink(pth)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=240):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log, net=True)
+        if not wait_serial("UI READY state=home", 60, log):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log, "browser")
+        time.sleep(0.6)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log)
+        type_rich(qmp, "127.0.0.1:8130/houdini.html")
+        qmp.key("ret")
+        m = _wait_web_load(log, off, 120)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav status {m.get('status')}")
+        if m.get("title") != "Houdini Page":
+            raise RuntimeError(f"title {m.get('title')!r}")
+        if not wait_marker(off, "UI JS log HD DONE"):
+            raise RuntimeError("HD DONE missing")
+        chunk = log_from(off)
+        for want in ("houdini install",
+                     "houdini registerProperty --len",
+                     "houdini @property --at-prop",
+                     "houdini registerPaint split",
+                     "houdini registerPaint stripes"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        fails = [ln for ln in chunk.splitlines()
+                 if ln.startswith("UI JS log HD ")
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"fixture failures: {fails}")
+        oks = sum(1 for ln in chunk.splitlines()
+                  if ln.startswith("UI JS log HD ")
+                  and ln.endswith("=ok"))
+        if oks != 32:
+            raise RuntimeError(f"{oks} HD ok lines, want 32")
+        steps.append("32 fixture checks ok")
+        # pixel leg: paint(split) red/blue, stripes
+        # green/yellow, magenta circle
+        time.sleep(0.5)
+        ppm0 = "/tmp/parallel-houdini-page.ppm"
+        qmp.screendump(ppm0)
+        from PIL import Image as _Img
+        _im = _Img.open(ppm0).convert("RGB")
+        _px = _im.load()
+        _counts = {"red": 0, "blue": 0, "green": 0,
+                   "yellow": 0, "magenta": 0}
+        for _y in range(0, _im.height, 2):
+            for _x in range(0, _im.width, 2):
+                _r, _g, _b = _px[_x, _y]
+                if _r > 200 and _g < 80 and _b < 80:
+                    _counts["red"] += 1
+                elif _b > 200 and _r < 80 and _g < 80:
+                    _counts["blue"] += 1
+                elif _g > 100 and _r < 80 and _b < 80:
+                    _counts["green"] += 1
+                elif _r > 200 and _g > 200 and _b < 80:
+                    _counts["yellow"] += 1
+                elif _r > 200 and _b > 200 and _g < 80:
+                    _counts["magenta"] += 1
+        steps.append(f"paint pixels {_counts}")
+        for _k in ("red", "blue", "green", "yellow",
+                   "magenta"):
+            if _counts[_k] < 200:
+                raise RuntimeError(
+                    f"paint pixel leg {_k}={_counts[_k]}")
+        time.sleep(0.5)
+        ppm = "/tmp/parallel-houdini-page.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(
+            RESULTS, "parallel-houdini-page.png"))
+        steps.append("screenshot parallel-houdini-page.png")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    if rc == 0:
+        print("UI DRIVE HOUDINI PASS")
+    else:
+        print("UI DRIVE HOUDINI FAIL")
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+
 def main_webgl2():
     """WEBGL2-S1: WebGL 2.0 software subset.
 
@@ -42353,6 +42558,8 @@ if __name__ == "__main__":
         sys.exit(main_opfs())
     if len(sys.argv) > 1 and sys.argv[1] == "worker":
         sys.exit(main_worker())
+    if len(sys.argv) > 1 and sys.argv[1] == "houdini":
+        sys.exit(main_houdini())
     if len(sys.argv) > 1 and sys.argv[1] == "webgpu":
         sys.exit(main_webgpu())
     if len(sys.argv) > 1 and sys.argv[1] == "css10":
