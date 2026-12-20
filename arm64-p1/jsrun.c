@@ -2083,6 +2083,12 @@ extern void anim_live_shift(unsigned long long elapsed);
 /* CODECS-S1: WebCodecs subset (codecs.c) */
 extern void codecs_install(JSContext *ctx, JSValue glob);
 extern void codecs_end_page(void);
+/* XR-S1: WebXR inline subset (xr.c) */
+extern void xr_install(JSContext *ctx, JSRuntime *rt,
+                       JSValue glob, JSValue nav);
+extern void xr_tick(void);
+extern void xr_end_page(void);
+extern void *xr_live_table(int *size);
 extern int codecs_frame_pixels(JSContext *ctx,
                                JSValueConst v, int *w,
                                int *h,
@@ -19972,6 +19978,8 @@ static void js_install_globals(JSContext *ctx)
         houdini_install(ctx, glob, g_js_url);
         /* CODECS-S1: WebCodecs decoders/frames */
         codecs_install(ctx, glob);
+        /* XR-S1: navigator.xr (inline only) */
+        xr_install(ctx, g_rt, glob, nav);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -21375,6 +21383,7 @@ void js_end_page(void)
         worker_end_page(); /* WORKER-S1 */
         houdini_end_page(); /* HOUDINI-S1 */
         codecs_end_page(); /* CODECS-S1 */
+        xr_end_page(); /* XR-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -21461,6 +21470,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* ANIMAPI-S1 table, filled at first save */
     { 0, 0 }, /* WORKER-S1 table, filled at first save */
     { 0, 0 }, /* HOUDINI-S1 table, filled at first save */
+    { 0, 0 }, /* XR-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -21477,40 +21487,44 @@ static int js_live_total(void)
     int i, off = 0;
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
+    if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
+        js_live_ents[JS_LIVE_NENT - 6].ptr =
+            webgpu_live_table(
+                &js_live_ents[JS_LIVE_NENT - 6].size);
+    if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
+        js_live_ents[JS_LIVE_NENT - 10].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 10].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            rtc_live_table(
-                &js_live_ents[JS_LIVE_NENT - 7].size);
-    if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
-        js_live_ents[JS_LIVE_NENT - 6].ptr =
             rtc_evq_table(
-                &js_live_ents[JS_LIVE_NENT - 6].size);
+                &js_live_ents[JS_LIVE_NENT - 7].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -21819,6 +21833,8 @@ void js_tick(void)
     /* WORKER-S1: cooperative worker tasks (init, message
        delivery, worker timers) */
     worker_tick();
+    /* XR-S1: inline session animation frames (~60 Hz) */
+    xr_tick();
     if (g_js_nav_set)
         return;
     for (i = 0; i < JS_MAX_TIMERS && fired < 16; i++) {

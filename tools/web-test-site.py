@@ -40857,6 +40857,361 @@ chain.then(function() {
 </html>
 """
 
+XR = r"""<!DOCTYPE html>
+<html><head><title>XR Page</title></head>
+<body><h1>XR S1</h1><p id="out">xr fixture</p>
+<canvas id="cv" width="240" height="180"></canvas>
+<script>
+function log(s) { console.log("XR " + s); }
+function ck(name, cond) { log(name + "=" + (cond ? "ok" : "FAIL")); }
+function near(a, b, tol) { return Math.abs(a - b) < (tol || 0.01); }
+function matMul(a, b) {
+  var o = new Float32Array(16);
+  for (var c = 0; c < 4; c++)
+    for (var r = 0; r < 4; r++) {
+      var s = 0;
+      for (var k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+      o[c * 4 + r] = s;
+    }
+  return o;
+}
+function matInvRigid(m) {
+  var o = new Float32Array(16);
+  o[0] = m[0]; o[1] = m[4]; o[2] = m[8];
+  o[4] = m[1]; o[5] = m[5]; o[6] = m[9];
+  o[8] = m[2]; o[9] = m[6]; o[10] = m[10];
+  o[12] = -(o[0] * m[12] + o[4] * m[13] + o[8] * m[14]);
+  o[13] = -(o[1] * m[12] + o[5] * m[13] + o[9] * m[14]);
+  o[14] = -(o[2] * m[12] + o[6] * m[13] + o[10] * m[14]);
+  o[15] = 1;
+  return o;
+}
+async function rejects(p, name) {
+  try { await p; return false; }
+  catch (e) { return e && e.name === name; }
+}
+(async function () {
+  ck("globals", !!navigator.xr &&
+     typeof XRSession === "function" &&
+     typeof XRWebGLLayer === "function" &&
+     typeof XRRigidTransform === "function" &&
+     typeof XRFrame === "function");
+  ck("supported-inline",
+     await navigator.xr.isSessionSupported("inline") === true);
+  ck("supported-vr-false",
+     await navigator.xr.isSessionSupported("immersive-vr") === false);
+  ck("supported-ar-false",
+     await navigator.xr.isSessionSupported("immersive-ar") === false);
+  ck("supported-bogus",
+     await rejects(navigator.xr.isSessionSupported("bogus"),
+                   "TypeError"));
+  ck("request-vr-reject",
+     await rejects(navigator.xr.requestSession("immersive-vr"),
+                   "NotSupportedError"));
+  ck("request-bogus-reject",
+     await rejects(navigator.xr.requestSession("bogus"),
+                   "TypeError"));
+  var session = await navigator.xr.requestSession("inline");
+  ck("session", session instanceof XRSession &&
+     session.visibilityState === "visible" &&
+     session.inputSources.length === 0 &&
+     session.environmentBlendMode === "opaque" &&
+     session.interactionMode === "screen-space");
+  ck("second-session-reject",
+     await rejects(navigator.xr.requestSession("inline"),
+                   "InvalidStateError"));
+  var viewerSpace = await session.requestReferenceSpace("viewer");
+  var localSpace = await session.requestReferenceSpace("local");
+  ck("refspaces", viewerSpace instanceof XRReferenceSpace &&
+     localSpace instanceof XRReferenceSpace);
+  ck("local-floor-reject",
+     await rejects(session.requestReferenceSpace("local-floor"),
+                   "NotSupportedError"));
+  ck("refspace-bogus-reject",
+     await rejects(session.requestReferenceSpace("bogus"),
+                   "TypeError"));
+  var cv = document.getElementById("cv");
+  var gl = cv.getContext("webgl");
+  ck("gl", !!gl && typeof gl.makeXRCompatible === "function");
+  await gl.makeXRCompatible();
+  var layer = new XRWebGLLayer(session, gl);
+  ck("layer", layer instanceof XRWebGLLayer &&
+     !!layer.framebuffer &&
+     layer.framebufferWidth === 240 &&
+     layer.framebufferHeight === 180 &&
+     layer.antialias === false &&
+     XRWebGLLayer.getNativeFramebufferScaleFactor(session) === 1);
+  var vp = layer.getViewport(null);
+  ck("viewport", vp.x === 0 && vp.y === 0 &&
+     vp.width === 240 && vp.height === 180);
+  session.updateRenderState({ baseLayer: layer });
+  ck("render-state", session.renderState.baseLayer === layer &&
+     near(session.renderState.depthNear, 0.1) &&
+     near(session.renderState.depthFar, 1000));
+  /* shader program: MVP triangle */
+  function sh(type, src) {
+    var s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    return s;
+  }
+  var prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER,
+    "attribute vec3 p; uniform mat4 mvp; varying vec3 c;" +
+    "void main(){ c = p; gl_Position = mvp * vec4(p,1.0); }"));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER,
+    "precision mediump float; varying vec3 c;" +
+    "void main(){ gl_FragColor = vec4(0.1, 0.9, 0.2, 1.0); }"));
+  gl.linkProgram(prog);
+  var buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+    -1, -1, 0,  1, -1, 0,  0, 1.2, 0]), gl.STATIC_DRAW);
+  var locP = gl.getAttribLocation(prog, "p");
+  var locM = gl.getUniformLocation(prog, "mvp");
+
+  var frames = 0, lastT = -1, timesOk = true, poseOk = true,
+      projOk = true, pixelOk = false, savedFrame = null,
+      offsetOk = false, getPoseOk = false;
+  var offsetSpace = viewerSpace.getOffsetReferenceSpace(
+    new XRRigidTransform({ x: 1, y: 0, z: 0 }));
+  var cancelled = 0;
+  var cancelId = session.requestAnimationFrame(function () {
+    cancelled++;
+  });
+  session.cancelAnimationFrame(cancelId);
+  await new Promise(function (resolve) {
+    function onFrame(t, frame) {
+     try {
+      savedFrame = frame;
+      if (t <= lastT && frames > 0) timesOk = false;
+      lastT = t;
+      var pose = frame.getViewerPose(localSpace);
+      if (!pose || pose.views.length !== 1 ||
+          pose.views[0].eye !== "none" ||
+          pose.emulatedPosition !== true ||
+          !near(pose.transform.position.y, 1.6, 0.001) ||
+          !near(pose.transform.matrix[13], 1.6, 0.001))
+        poseOk = false;
+      var proj = pose.views[0].projectionMatrix;
+      if (!(proj instanceof Float32Array) ||
+          !near(proj[5], 1, 0.01) ||
+          !near(proj[0], 180 / 240, 0.01) ||
+          !near(proj[11], -1, 0.001))
+        projOk = false;
+      if (frames === 5) {
+        var op = frame.getViewerPose(offsetSpace);
+        offsetOk = near(op.transform.position.x, -1, 0.25);
+        var gp = frame.getPose(localSpace, viewerSpace);
+        getPoseOk = !!gp &&
+          near(Math.abs(gp.transform.position.y), 1.6, 0.05);
+      }
+      /* render into the layer framebuffer */
+      gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+      gl.viewport(0, 0, layer.framebufferWidth,
+                  layer.framebufferHeight);
+      gl.clearColor(0, 0, 1, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      var ang = frames * 0.1;
+      var model = new Float32Array(16);
+      model[0] = Math.cos(ang); model[2] = -Math.sin(ang);
+      model[5] = 1;
+      model[8] = Math.sin(ang); model[10] = Math.cos(ang);
+      model[12] = 0; model[13] = 1.6; model[14] = -3;
+      model[15] = 1;
+      var view = matInvRigid(pose.transform.matrix);
+      var mvp = matMul(proj, matMul(view, model));
+      gl.useProgram(prog);
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.enableVertexAttribArray(locP);
+      gl.vertexAttribPointer(locP, 3, gl.FLOAT, false, 0, 0);
+      gl.uniformMatrix4fv(locM, false, mvp);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      if (frames === 10) {
+        var px = new Uint8Array(4);
+        gl.readPixels(120, 90, 1, 1, gl.RGBA,
+                      gl.UNSIGNED_BYTE, px);
+        pixelOk = px[1] > 150 && px[0] < 100;
+        log("DBG center px=" + px[0] + "," + px[1] + "," +
+            px[2]);
+      }
+      frames++;
+      if (frames < 30)
+        session.requestAnimationFrame(onFrame);
+      else
+        resolve();
+     } catch (e) {
+       log("DBG frame exc " + e.name + " " + e.message +
+           " | " + (e.stack || ""));
+       resolve();
+     }
+    }
+    session.requestAnimationFrame(onFrame);
+  });
+  ck("frames-30", frames === 30);
+  ck("frame-times", timesOk);
+  ck("pose", poseOk);
+  ck("projection", projOk);
+  ck("offset-space", offsetOk);
+  ck("get-pose", getPoseOk);
+  ck("layer-pixels", pixelOk);
+  ck("cancel-raf", cancelled === 0);
+  var outsideThrew = false;
+  try { savedFrame.getViewerPose(localSpace); }
+  catch (e) { outsideThrew = e.name === "InvalidStateError"; }
+  ck("frame-outside-throws", outsideThrew);
+  var endEvents = 0;
+  session.onend = function () { endEvents++; };
+  session.addEventListener("end", function () { endEvents++; });
+  await session.end();
+  ck("end-events", endEvents === 2 &&
+     session.visibilityState === "hidden");
+  ck("end-again-reject",
+     await rejects(session.end(), "InvalidStateError"));
+  var afterEnd = 0;
+  var rafId = session.requestAnimationFrame(function () {
+    afterEnd++;
+  });
+  ck("raf-after-end", rafId === 0 && afterEnd === 0);
+  var s2 = await navigator.xr.requestSession("inline");
+  ck("session-again", s2 instanceof XRSession &&
+     s2.visibilityState === "visible");
+  await s2.end();
+  document.getElementById("out").textContent = "XR DONE";
+  log("DONE");
+})().catch(function (e) {
+  log("FAIL exception " + (e && e.name) + " " +
+      (e && e.message));
+  log("DONE");
+});
+</script>
+</body></html>
+"""
+
+XR_DEMO = r"""<!DOCTYPE html>
+<html><head><title>XR Demo</title>
+<style>body{background:#101828;color:#fff;font-size:30px}
+canvas{width:720px;height:540px;background:#000}</style></head>
+<body><h1>WebXR Inline Demo</h1>
+<p id="status">starting session...</p>
+<canvas id="cv" width="480" height="360"></canvas>
+<script>
+function matMul(a, b) {
+  var o = new Float32Array(16);
+  for (var c = 0; c < 4; c++)
+    for (var r = 0; r < 4; r++) {
+      var s = 0;
+      for (var k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+      o[c * 4 + r] = s;
+    }
+  return o;
+}
+function matInvRigid(m) {
+  var o = new Float32Array(16);
+  o[0] = m[0]; o[1] = m[4]; o[2] = m[8];
+  o[4] = m[1]; o[5] = m[5]; o[6] = m[9];
+  o[8] = m[2]; o[9] = m[6]; o[10] = m[10];
+  o[12] = -(o[0] * m[12] + o[4] * m[13] + o[8] * m[14]);
+  o[13] = -(o[1] * m[12] + o[5] * m[13] + o[9] * m[14]);
+  o[14] = -(o[2] * m[12] + o[6] * m[13] + o[10] * m[14]);
+  o[15] = 1;
+  return o;
+}
+(async function () {
+  var st = document.getElementById("status");
+  var ok = await navigator.xr.isSessionSupported("inline");
+  var vr = await navigator.xr.isSessionSupported("immersive-vr");
+  st.textContent = "inline=" + ok + " immersive-vr=" + vr;
+  var session = await navigator.xr.requestSession("inline");
+  var space = await session.requestReferenceSpace("local");
+  var gl = document.getElementById("cv").getContext("webgl");
+  await gl.makeXRCompatible();
+  var layer = new XRWebGLLayer(session, gl);
+  session.updateRenderState({ baseLayer: layer });
+  function sh(type, src) {
+    var s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    return s;
+  }
+  var prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER,
+    "attribute vec3 p; attribute vec3 col; uniform mat4 mvp;" +
+    "varying vec3 c;" +
+    "void main(){ c = col; gl_Position = mvp * vec4(p,1.0); }"));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER,
+    "precision mediump float; varying vec3 c;" +
+    "void main(){ gl_FragColor = vec4(c, 1.0); }"));
+  gl.linkProgram(prog);
+  /* cube: 6 faces, per-face colour */
+  var F = [
+    [[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1],[0.9,0.2,0.2]],
+    [[1,-1,-1],[-1,-1,-1],[-1,1,-1],[1,1,-1],[0.2,0.9,0.3]],
+    [[-1,1,1],[1,1,1],[1,1,-1],[-1,1,-1],[0.2,0.4,0.95]],
+    [[-1,-1,-1],[1,-1,-1],[1,-1,1],[-1,-1,1],[0.95,0.8,0.2]],
+    [[1,-1,1],[1,-1,-1],[1,1,-1],[1,1,1],[0.9,0.3,0.9]],
+    [[-1,-1,-1],[-1,-1,1],[-1,1,1],[-1,1,-1],[0.2,0.9,0.9]]
+  ];
+  var verts = [], cols = [];
+  F.forEach(function (f) {
+    [0,1,2,0,2,3].forEach(function (i) {
+      verts.push(f[i][0]*0.8, f[i][1]*0.8, f[i][2]*0.8);
+      cols.push(f[4][0], f[4][1], f[4][2]);
+    });
+  });
+  function mkBuf(data) {
+    var b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data),
+                  gl.STATIC_DRAW);
+    return b;
+  }
+  var bufP = mkBuf(verts), bufC = mkBuf(cols);
+  var locP = gl.getAttribLocation(prog, "p");
+  var locC = gl.getAttribLocation(prog, "col");
+  var locM = gl.getUniformLocation(prog, "mvp");
+  var frames = 0;
+  function onFrame(t, frame) {
+    var pose = frame.getViewerPose(space);
+    var view = pose.views[0];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+    gl.viewport(0, 0, layer.framebufferWidth,
+                layer.framebufferHeight);
+    gl.clearColor(0.05, 0.05, 0.25, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    var a = t / 900, b = t / 1400;
+    var ry = new Float32Array(16), rx = new Float32Array(16);
+    ry[0] = Math.cos(a); ry[2] = -Math.sin(a); ry[5] = 1;
+    ry[8] = Math.sin(a); ry[10] = Math.cos(a); ry[15] = 1;
+    rx[0] = 1; rx[5] = Math.cos(b); rx[6] = Math.sin(b);
+    rx[9] = -Math.sin(b); rx[10] = Math.cos(b); rx[15] = 1;
+    var model = matMul(ry, rx);
+    model[13] = 1.6; model[14] = -3.2;
+    var mvp = matMul(view.projectionMatrix,
+              matMul(matInvRigid(pose.transform.matrix),
+                     model));
+    gl.useProgram(prog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufP);
+    gl.enableVertexAttribArray(locP);
+    gl.vertexAttribPointer(locP, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufC);
+    gl.enableVertexAttribArray(locC);
+    gl.vertexAttribPointer(locC, 3, gl.FLOAT, false, 0, 0);
+    gl.uniformMatrix4fv(locM, false, mvp);
+    gl.drawArrays(gl.TRIANGLES, 0, 36);
+    frames++;
+    if (frames % 30 === 0)
+      st.textContent = "XR inline frame " + frames +
+        " eye=" + view.eye + " y=" +
+        pose.transform.position.y.toFixed(2);
+    session.requestAnimationFrame(onFrame);
+  }
+  session.requestAnimationFrame(onFrame);
+  console.log("XR DEMO started");
+})();
+</script>
+</body></html>
+"""
+
 CODECS = r"""<!DOCTYPE html>
 <html><head><title>Codecs Page</title></head>
 <body><h1>CODECS S1</h1><p id="out">codecs fixture</p>
@@ -41468,6 +41823,8 @@ ROUTES = {
     "/worker.html": (200, WORKER),
     "/houdini.html": (200, HOUDINI),
     "/codecs.html": (200, CODECS),
+    "/xr.html": (200, XR),
+    "/xr-demo.html": (200, XR_DEMO),
     "/codecs-demo.html": (200, CODECS_DEMO),
     "/codecs-data.js": (200, CODECS_DATA_JS),
     "/houdini-demo.html": (200, HOUDINI_DEMO),

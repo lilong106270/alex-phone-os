@@ -11748,6 +11748,90 @@ void webgl_end_page(JSContext *ctx)
         }
     }
 }
+/* XR-S1: XRWebGLLayer backing store.  Allocate a real
+   framebuffer with RGBA8 colour + DEPTH24 renderbuffers
+   at w x h; the page binds it through the ordinary
+   WebGL API (layer.framebuffer).  Returns the
+   WebGLFramebuffer JS object, or JS_NULL. */
+JSValue webgl_xr_create_layer_fbo(JSContext *ctx,
+                                  JSValueConst gl,
+                                  int w, int h)
+{
+    struct gl_ctx *c = gl_js_self(ctx, gl);
+    int fbo, crb, drb;
+    if (!c || w < 1 || h < 1 || w > 1024 || h > 1024)
+        return JS_NULL;
+    fbo = gl_alloc_obj((int *)c->fbos,
+                       (int)sizeof(struct gl_fbo));
+    crb = gl_alloc_obj((int *)c->rbs,
+                       (int)sizeof(struct gl_rb));
+    if (fbo < 0 || crb < 0)
+        return JS_NULL;
+    c->rbs[crb].used = 1;
+    gl_rb_storage(c, &c->rbs[crb], 0, 0x8058, w, h);
+    if (!c->rbs[crb].color) {
+        c->rbs[crb].used = 0;
+        return JS_NULL;
+    }
+    drb = gl_alloc_obj((int *)c->rbs,
+                       (int)sizeof(struct gl_rb));
+    if (drb >= 0) {
+        c->rbs[drb].used = 1;
+        gl_rb_storage(c, &c->rbs[drb], 0, 0x81A6, w, h);
+        if (!c->rbs[drb].depth) {
+            c->rbs[drb].used = 0;
+            drb = -1;
+        }
+    }
+    memset(&c->fbos[fbo], 0, sizeof(struct gl_fbo));
+    c->fbos[fbo].used = 1;
+    c->fbos[fbo].draw_buffers[0] = 0;
+    c->fbos[fbo].draw_buffers[1] =
+        c->fbos[fbo].draw_buffers[2] =
+            c->fbos[fbo].draw_buffers[3] = -1;
+    c->fbos[fbo].read_buffer = 0;
+    c->fbos[fbo].color[0].kind = 2;
+    c->fbos[fbo].color[0].idx = crb;
+    if (drb >= 0) {
+        c->fbos[fbo].depth.kind = 2;
+        c->fbos[fbo].depth.idx = drb;
+    }
+    return gl_js_wrap(ctx, GLO_FBO, fbo);
+}
+/* XR-S1: composite the layer framebuffer onto the
+   canvas default framebuffer (nearest-neighbour when
+   sizes differ) and present.  Row 0 is bottom in both
+   stores, so no flip is needed here; gl_present flips
+   into the canvas surface as usual. */
+int webgl_xr_composite(JSContext *ctx, JSValueConst gl,
+                       JSValueConst fbo_val)
+{
+    struct gl_ctx *c = gl_js_self(ctx, gl);
+    int fbo = gl_js_unwrap(ctx, fbo_val, GLO_FBO);
+    struct gl_rb *rb;
+    int dw, dh, x, y;
+    if (!c || fbo < 0 || fbo >= GL_MAXOBJ ||
+        !c->fbos[fbo].used || !c->color)
+        return 0;
+    if (c->fbos[fbo].color[0].kind != 2)
+        return 0;
+    rb = &c->rbs[c->fbos[fbo].color[0].idx];
+    if (!rb->used || !rb->color || rb->w < 1 || rb->h < 1)
+        return 0;
+    dw = c->w * c->ss;
+    dh = c->h * c->ss;
+    for (y = 0; y < dh; y++) {
+        int sy = y * rb->h / dh;
+        for (x = 0; x < dw; x++) {
+            int sx = x * rb->w / dw;
+            memcpy(c->color + ((size_t)y * dw + x) * 4,
+                   rb->color + ((size_t)sy * rb->w + sx) * 4,
+                   4);
+        }
+    }
+    gl_present(c);
+    return 1;
+}
 /* TAB-S2 live blob: the small table above (8 entries) */
 void *webgl_live_table(int *size)
 {
