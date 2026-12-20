@@ -368,6 +368,11 @@ static int js_el_node(JSContext *ctx, JSValueConst this_val)
         return -1;
     return (int)(uintptr_t)op - 1;
 }
+/* CODECS-S1: element node for VideoFrame(canvas) */
+int js_element_node(JSContext *ctx, JSValueConst v)
+{
+    return js_el_node(ctx, v);
+}
 static int js_cl_node(JSContext *ctx, JSValueConst this_val)
 {
     void *op;
@@ -2075,6 +2080,13 @@ extern void *anim_live_table(int *size);
 extern void anim_live_pack(void);
 extern void anim_live_unpack(void);
 extern void anim_live_shift(unsigned long long elapsed);
+/* CODECS-S1: WebCodecs subset (codecs.c) */
+extern void codecs_install(JSContext *ctx, JSValue glob);
+extern void codecs_end_page(void);
+extern int codecs_frame_pixels(JSContext *ctx,
+                               JSValueConst v, int *w,
+                               int *h,
+                               const unsigned char **rgba);
 /* HOUDINI-S1: CSS Houdini subset (houdini.c) */
 extern void houdini_install(JSContext *ctx, JSValue glob,
                             const char *url);
@@ -5890,6 +5902,68 @@ static JSValue js_cx_draw_image(JSContext *ctx,
     char tag[24];
     if (!C || argc < 3)
         return JS_UNDEFINED;
+    /* CODECS-S1: drawImage(VideoFrame) - nearest
+       neighbour resample; transform/clip/globalAlpha/
+       composite are not applied (stated). */
+    {
+        int fw = 0, fh = 0;
+        const unsigned char *frgba = 0;
+        if (codecs_frame_pixels(ctx, argv[0], &fw, &fh,
+                                &frgba) == 0) {
+            double fsx = 0, fsy = 0, fsw = fw, fsh = fh;
+            int idx, idy, idw, idh, x, y;
+            unsigned char *scaled;
+            if (argc >= 9) {
+                fsx = js_cx_num(ctx, argc, argv, 1, 0);
+                fsy = js_cx_num(ctx, argc, argv, 2, 0);
+                fsw = js_cx_num(ctx, argc, argv, 3, 0);
+                fsh = js_cx_num(ctx, argc, argv, 4, 0);
+                dx = js_cx_num(ctx, argc, argv, 5, 0);
+                dy = js_cx_num(ctx, argc, argv, 6, 0);
+                dw = js_cx_num(ctx, argc, argv, 7, 0);
+                dh = js_cx_num(ctx, argc, argv, 8, 0);
+            } else {
+                dx = js_cx_num(ctx, argc, argv, 1, 0);
+                dy = js_cx_num(ctx, argc, argv, 2, 0);
+                dw = argc >= 5
+                         ? js_cx_num(ctx, argc, argv, 3, 0)
+                         : fw;
+                dh = argc >= 5
+                         ? js_cx_num(ctx, argc, argv, 4, 0)
+                         : fh;
+            }
+            idx = (int)dx;
+            idy = (int)dy;
+            idw = (int)dw;
+            idh = (int)dh;
+            if (idw <= 0 || idh <= 0 || fsw <= 0 ||
+                fsh <= 0)
+                return JS_UNDEFINED;
+            if (idw > 2048)
+                idw = 2048;
+            if (idh > 2048)
+                idh = 2048;
+            scaled = malloc((size_t)idw * idh * 4);
+            if (!scaled)
+                return JS_UNDEFINED;
+            for (y = 0; y < idh; y++)
+                for (x = 0; x < idw; x++) {
+                    int px = (int)(fsx + fsw * x / idw);
+                    int py = (int)(fsy + fsh * y / idh);
+                    if (px < 0) px = 0;
+                    if (py < 0) py = 0;
+                    if (px >= fw) px = fw - 1;
+                    if (py >= fh) py = fh - 1;
+                    memcpy(scaled + (y * idw + x) * 4,
+                           frgba + (py * fw + px) * 4, 4);
+                }
+            dom_canvas_put_pixels(C->node, idx, idy, idw,
+                                  idh, scaled, 0, 0, idw,
+                                  idh);
+            free(scaled);
+            return JS_UNDEFINED;
+        }
+    }
     src = js_el_node(ctx, argv[0]);
     if (src < 0)
         return JS_UNDEFINED;
@@ -19896,6 +19970,8 @@ static void js_install_globals(JSContext *ctx)
         worker_install(ctx, g_rt, glob, g_js_url);
         /* HOUDINI-S1: CSS namespace + Typed OM */
         houdini_install(ctx, glob, g_js_url);
+        /* CODECS-S1: WebCodecs decoders/frames */
+        codecs_install(ctx, glob);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -21298,6 +21374,7 @@ void js_end_page(void)
         webgpu_end_page(g_ctx); /* WEBGPU-S1 */
         worker_end_page(); /* WORKER-S1 */
         houdini_end_page(); /* HOUDINI-S1 */
+        codecs_end_page(); /* CODECS-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }

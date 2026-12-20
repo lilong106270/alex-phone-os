@@ -21,6 +21,7 @@ typedef unsigned long u64;
 #include "mediadec.h"
 #include "anim.h" /* ANIMAPI-S1 */
 #include "houdini.h" /* HOUDINI-S1 */
+#include "codecs.h" /* CODECS-S1 */
 
 #define UI_W 1080
 #define UI_H 2400
@@ -43791,6 +43792,10 @@ static void web_media_stop_tx(int idx)
     M->playing = 0;
     M->saw_tx = 0;
 }
+/* CODECS-S1: video slots borrowed by VideoDecoder
+   instances (see codecs.h); <video> must not claim a
+   borrowed slot. */
+static int g_cd_claimed[WEB_MAXVIDEO];
 static int web_media_claim_vslot(int idx)
 {
     struct web_media *M = &web_medias[idx];
@@ -43798,7 +43803,7 @@ static int web_media_claim_vslot(int idx)
     if (M->vslot >= 0)
         return 0;
     for (v = 0; v < WEB_MAXVIDEO; v++) {
-        int used = 0;
+        int used = g_cd_claimed[v] != 0;
         for (j = 0; j < WEB_MAXMEDIA; j++)
             if (j != idx && web_medias[j].owner &&
                 web_medias[j].vslot == v)
@@ -43810,6 +43815,309 @@ static int web_media_claim_vslot(int idx)
     }
     return -1;
 }
+/* ===== CODECS-S1 WebCodecs host bridge (codecs.h) =====
+   VideoDecoder borrows a <video> slot's decoder
+   instance; frames leave as RGB565 via callback. */
+static void cd_reset_kind(int kind, int slot)
+{
+    switch (kind) {
+    case CD_VP8: vp8dec_reset(&web_video_dec[slot]); break;
+    case CD_VP9: vp9dec_reset(&web_video_vp9[slot]); break;
+    case CD_AV1: av1dec_reset(&web_video_av1[slot]); break;
+    case CD_H264: h264dec_reset(&web_video_h264[slot]); break;
+    case CD_HEVC: hevcdec_reset(&web_video_hevc[slot]); break;
+    }
+}
+int cd_vdec_claim(int kind)
+{
+    int v, j;
+    if (kind < CD_VP8 || kind > CD_HEVC)
+        return -1;
+    for (v = 0; v < WEB_MAXVIDEO; v++) {
+        int used = g_cd_claimed[v] != 0;
+        for (j = 0; j < WEB_MAXMEDIA; j++)
+            if (web_medias[j].owner &&
+                web_medias[j].vslot == v)
+                used = 1;
+        if (!used) {
+            g_cd_claimed[v] = kind;
+            cd_reset_kind(kind, v);
+            u_puts("UI CODECS claim kind=");
+            u_dec((u64)kind);
+            u_puts(" slot=");
+            u_dec((u64)v);
+            u_putc('\n');
+            return v;
+        }
+    }
+    return -1;
+}
+void cd_vdec_release(int kind, int slot)
+{
+    if (slot >= 0 && slot < WEB_MAXVIDEO &&
+        g_cd_claimed[slot] == kind)
+        g_cd_claimed[slot] = 0;
+}
+int cd_vdec_configure(int kind, int slot,
+                      const unsigned char *extra, int len,
+                      int length_size_hint)
+{
+    if (slot < 0 || slot >= WEB_MAXVIDEO ||
+        g_cd_claimed[slot] != kind)
+        return -1;
+    cd_reset_kind(kind, slot);
+    if (!extra || len <= 0)
+        return length_size_hint;
+    switch (kind) {
+    case CD_H264:
+        return h264dec_extradata(&web_video_h264[slot],
+                                 extra, len);
+    case CD_HEVC:
+        return hevcdec_extradata(&web_video_hevc[slot],
+                                 extra, len);
+    case CD_AV1: {
+        int rc = av1dec_extradata(&web_video_av1[slot],
+                                  extra, len);
+        return rc < 0 ? rc : 0;
+    }
+    default:
+        return 0; /* VP8/VP9: no description */
+    }
+}
+static int cd_drain(int kind, int slot, int flush,
+                    cd_frame_cb cb, void *arg)
+{
+    int guard;
+    for (guard = 0; guard < 64; guard++) {
+        int pts = 0, w = 0, h = 0, got;
+        if (kind == CD_H264)
+            got = h264dec_output(&web_video_h264[slot],
+                                 web_video_scratch,
+                                 VP8DEC_MAXW, &pts, &w, &h,
+                                 flush);
+        else
+            got = hevcdec_output(&web_video_hevc[slot],
+                                 web_video_scratch,
+                                 VP8DEC_MAXW, &pts, &w, &h,
+                                 flush);
+        if (!got)
+            return 0;
+        if (cb && w > 0 && h > 0)
+            cb(arg, web_video_scratch, VP8DEC_MAXW, w, h,
+               pts);
+    }
+    return 0;
+}
+int cd_vdec_decode(int kind, int slot,
+                   const unsigned char *data, int len,
+                   int length_size, int pts_ms,
+                   cd_frame_cb cb, void *arg)
+{
+    int rc, w = 0, h = 0, key = 0;
+    if (slot < 0 || slot >= WEB_MAXVIDEO ||
+        g_cd_claimed[slot] != kind || !data || len <= 0)
+        return -1;
+    switch (kind) {
+    case CD_VP8:
+        rc = vp8dec_decode(&web_video_dec[slot], data,
+                           (unsigned int)len,
+                           web_video_scratch, VP8DEC_MAXW,
+                           &w, &h, &key);
+        if (rc == 0 && cb)
+            cb(arg, web_video_scratch, VP8DEC_MAXW, w, h,
+               pts_ms);
+        return rc == 1 ? 0 : rc;
+    case CD_VP9:
+        rc = vp9dec_decode(&web_video_vp9[slot], data, len,
+                           web_video_scratch, VP8DEC_MAXW,
+                           &w, &h, &key);
+        if (rc == 0 && cb)
+            cb(arg, web_video_scratch, VP8DEC_MAXW, w, h,
+               pts_ms);
+        return rc == 1 ? 0 : rc;
+    case CD_AV1:
+        rc = av1dec_decode(&web_video_av1[slot], data, len,
+                           web_video_scratch, VP8DEC_MAXW,
+                           &w, &h, &key);
+        if (rc == 0 && cb)
+            cb(arg, web_video_scratch, VP8DEC_MAXW, w, h,
+               pts_ms);
+        return rc == 1 ? 0 : rc;
+    case CD_H264:
+        rc = h264dec_decode(&web_video_h264[slot], data,
+                            len, length_size, pts_ms);
+        if (rc < 0)
+            return rc;
+        return cd_drain(kind, slot, 0, cb, arg);
+    case CD_HEVC:
+        rc = hevcdec_decode(&web_video_hevc[slot], data,
+                            len, length_size, pts_ms);
+        if (rc < 0)
+            return rc;
+        return cd_drain(kind, slot, 0, cb, arg);
+    }
+    return -1;
+}
+int cd_vdec_flush(int kind, int slot,
+                  cd_frame_cb cb, void *arg)
+{
+    int rc;
+    if (slot < 0 || slot >= WEB_MAXVIDEO ||
+        g_cd_claimed[slot] != kind)
+        return -1;
+    if (kind == CD_H264) {
+        rc = h264dec_decode(&web_video_h264[slot], 0, 0,
+                            0, 0);
+        if (rc < 0)
+            return rc;
+        return cd_drain(kind, slot, 1, cb, arg);
+    }
+    if (kind == CD_HEVC) {
+        rc = hevcdec_decode(&web_video_hevc[slot], 0, 0,
+                            0, 0);
+        if (rc < 0)
+            return rc;
+        return cd_drain(kind, slot, 1, cb, arg);
+    }
+    return 0; /* VP8/VP9/AV1 emit synchronously */
+}
+void cd_vdec_reset(int kind, int slot)
+{
+    if (slot >= 0 && slot < WEB_MAXVIDEO &&
+        g_cd_claimed[slot] == kind)
+        cd_reset_kind(kind, slot);
+}
+/* Expand RGB565 frames (packed w*h each) held in the
+   low half of rgba[] into ARGB8888, back to front. */
+static void cd_expand565(unsigned int *rgba, int total_px)
+{
+    unsigned short *src = (unsigned short *)rgba;
+    int i;
+    for (i = total_px - 1; i >= 0; i--) {
+        unsigned int v = src[i];
+        unsigned int r = (v >> 11) & 31, g = (v >> 5) & 63,
+                     b = v & 31;
+        r = (r << 3) | (r >> 2);
+        g = (g << 2) | (g >> 4);
+        b = (b << 3) | (b >> 2);
+        rgba[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+    }
+}
+int cd_img_decode(const unsigned char *data, int len,
+                  unsigned int *rgba, int cap_px,
+                  int max_frames, int *delays_ms,
+                  int *w, int *h, int *nframes, int *loop)
+{
+    int i;
+    *w = *h = *nframes = 0;
+    *loop = -1;
+    if (!data || len < 8 || !rgba || cap_px <= 0 ||
+        max_frames <= 0)
+        return -1;
+    if (max_frames > 32)
+        max_frames = 32;
+    if (data[0] == 137 && data[1] == 'P' &&
+        data[2] == 'N' && data[3] == 'G') {
+        pngdec_info info;
+        pngdec_frame meta[PNGDEC_MAX_FRAMES];
+        int nf = 0, lp = -1, rc;
+        rc = pngdec_decode_frames_rgba(
+            data, len, rgba, cap_px, meta,
+            max_frames, &info, &nf, &lp);
+        if (rc == PNGDEC_E_TOOMANY)
+            return -4;
+        if (rc != 0)
+            return -3;
+        if (!info.animated) {
+            rc = pngdec_decode_rgba(data, len, rgba,
+                                    cap_px, &info);
+            if (rc != 0)
+                return -3;
+            nf = 1;
+            delays_ms[0] = 0;
+        } else {
+            for (i = 0; i < nf; i++)
+                delays_ms[i] = meta[i].delay_ms;
+        }
+        *w = info.w; *h = info.h; *nframes = nf;
+        *loop = lp;
+        return 0;
+    }
+    if (len >= 12 && data[0] == 'R' && data[1] == 'I' &&
+        data[2] == 'F' && data[3] == 'F' &&
+        data[8] == 'W' && data[9] == 'E' &&
+        data[10] == 'B' && data[11] == 'P') {
+        webpdec_info info;
+        webpdec_frame meta[WEBPDEC_MAX_FRAMES];
+        int nf = 0, lp = -1, rc;
+        rc = webpdec_decode_frames_rgba(
+            data, len, rgba, cap_px, meta,
+            max_frames, &info, &nf, &lp);
+        if (rc == WEBPDEC_E_TOOMANY)
+            return -4;
+        if (rc != 0)
+            return -3;
+        if (!info.animated) {
+            /* still WebP: static decoder writes
+               RGBA bytes; repack to ARGB u32 */
+            unsigned char *b = (unsigned char *)rgba;
+            rc = webpdec_decode_rgba8888(
+                data, len, b, cap_px, &info);
+            if (rc != 0)
+                return -3;
+            for (i = info.w * info.h - 1; i >= 0; i--)
+                rgba[i] =
+                    ((unsigned int)b[i * 4 + 3] << 24) |
+                    ((unsigned int)b[i * 4] << 16) |
+                    ((unsigned int)b[i * 4 + 1] << 8) |
+                    b[i * 4 + 2];
+            nf = 1;
+            delays_ms[0] = 0;
+        } else {
+            for (i = 0; i < nf; i++)
+                delays_ms[i] = meta[i].delay_ms;
+        }
+        *w = info.w; *h = info.h; *nframes = nf;
+        *loop = lp;
+        return 0;
+    }
+    if (data[0] == 'G' && data[1] == 'I' &&
+        data[2] == 'F' && data[3] == '8') {
+        gifdec_info info;
+        gifdec_frame meta[GIFDEC_MAX_FRAMES];
+        int nf = 0, lp = -1, rc;
+        rc = gifdec_decode_frames(
+            data, len, (unsigned short *)rgba,
+            cap_px, meta, max_frames,
+            &info, &nf, &lp);
+        if (rc == GIFDEC_E_TOOMANY)
+            return -4;
+        if (rc != 0)
+            return -3;
+        *w = info.w; *h = info.h; *nframes = nf;
+        *loop = lp;
+        for (i = 0; i < nf; i++)
+            delays_ms[i] = meta[i].delay_ms;
+        cd_expand565(rgba, nf * info.w * info.h);
+        return 0;
+    }
+    if (data[0] == 0xFF && data[1] == 0xD8) {
+        jpegdec_info info;
+        int rc = jpegdec_decode(
+            data, len, (unsigned short *)rgba, cap_px,
+            &info);
+        if (rc != 0)
+            return -3;
+        if (info.w * info.h > cap_px)
+            return -4;
+        *w = info.w; *h = info.h; *nframes = 1;
+        delays_ms[0] = 0;
+        cd_expand565(rgba, info.w * info.h);
+        return 0;
+    }
+    return -1;
+}
+
 /* MEDIA-S3: reset every streaming/MSE field for a
    new source. The source buffer is zeroed: a
    moov-at-end gap must read as zeros, never as the
