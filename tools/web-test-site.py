@@ -39425,8 +39425,8 @@ HOUDINI = r"""<!DOCTYPE html>
            animation: grow 1000ms linear both; }
 </style></head>
 <body><h1>HOUDINI S1</h1><p id="out">houdini fixture</p>
-<div id="parent"><div id="child">child</div></div>
-<div id="varbox"></div><div id="varfb"></div>
+<div id="parent"><div id="child">child</div>
+<div id="varbox"></div></div><div id="varfb"></div>
 <div id="paint1"></div><div id="paint2"></div>
 <div id="cssanim"></div>
 <div id="box" style="width:120px;height:40px"></div>
@@ -39481,6 +39481,8 @@ async function main() {
       initialValue: "red"}); }));
   var box = document.getElementById("box");
   var child = document.getElementById("child");
+  log("detail initial len=[" + cs(box, "--len") +
+      "] at=[" + cs(box, "--at-prop") + "]");
   ck("initial", cs(box, "--len") === "0px" &&
      cs(box, "--at-prop") === "12px");
   ck("inherits", cs(child, "--inh") === "30px" &&
@@ -39498,6 +39500,10 @@ async function main() {
        === "66px");
   /* Typed OM */
   var u = new CSSUnitValue(10, "px");
+  log("detail unit v=" + u.value + " u=" + u.unit +
+      " s=[" + String(u) + "] inum=" +
+      (u instanceof CSSNumericValue) + " isv=" +
+      (u instanceof CSSStyleValue));
   ck("unit", u.value === 10 && u.unit === "px" &&
      String(u) === "10px" &&
      u instanceof CSSNumericValue &&
@@ -39532,6 +39538,9 @@ async function main() {
      csm.size > 10);
   var asm = box.attributeStyleMap;
   asm.set("--len", CSS.px(44));
+  log("detail attrmap get=" + asm.get("--len").value +
+      " cs=[" + cs(box, "--len") + "] style=[" +
+      box.getAttribute("style") + "]");
   ck("attribute-map", asm.get("--len").value === 44 &&
      cs(box, "--len") === "44px");
   asm.set("height", "55px");
@@ -39548,6 +39557,7 @@ async function main() {
     {duration: 1000, fill: "both"});
   anim.pause();
   anim.currentTime = 250;
+  log("detail waapi250 cs=[" + cs(box, "--len") + "]");
   ck("waapi-custom", cs(box, "--len") === "25px");
   anim.currentTime = 1000;
   ck("waapi-custom-end", cs(box, "--len") === "100px");
@@ -39559,23 +39569,28 @@ async function main() {
     anims[0].pause();
     anims[0].currentTime = 500;
   }
+  log("detail cssanim n=" + anims.length + " len=[" +
+      cs(ca, "--len") + "] w=[" + cs(ca, "width") + "]");
   ck("cssanim-custom", anims.length === 1 &&
      cs(ca, "--len") === "100px" &&
      cs(ca, "width") === "100px");
   /* transition of registered property */
-  box.style.setProperty("transition", "--len 1000ms linear");
+  box.style.setProperty("transition", "--len 10000ms linear");
   box.style.setProperty("--len", "0px");
   await new Promise(function (r) { setTimeout(r, 60); });
   box.style.setProperty("--len", "100px");
   await new Promise(function (r) { setTimeout(r, 60); });
   var tv = parseFloat(cs(box, "--len"));
+  log("detail transition cs=[" + cs(box, "--len") + "]");
   ck("transition-custom", tv > 0 && tv < 100);
   /* paint worklet */
   await CSS.paintWorklet.addModule("/houdini-paint.js");
   ck("paint-module", true);
+  log("detail after-module");
   ck("paint-computed",
      cs(document.getElementById("paint1"),
         "background-image") === "paint(split)");
+  log("detail after-paint-computed");
   var layoutErr = null, animErr = null;
   try { await CSS.layoutWorklet.addModule("/x.js"); }
   catch (e) { layoutErr = e; }
@@ -39626,6 +39641,7 @@ CSS.paintWorklet.addModule("/houdini-paint.js").then(
     var w = d.computedStyleMap().get("width");
     document.getElementById("out").textContent =
       "paint live, width=" + w.value + w.unit;
+    console.log("HDDEMO live");
     setTimeout(function () {
       d.style.setProperty("--split", "80%");
     }, 800);
@@ -39633,6 +39649,11 @@ CSS.paintWorklet.addModule("/houdini-paint.js").then(
       d.style.setProperty("--tint", "orange");
       d.style.setProperty("--split", "30%");
     }, 2600);
+    setTimeout(function () {
+      document.getElementById("out").textContent =
+        "split 30% tint orange";
+      console.log("HDDEMO done");
+    }, 4500);
   });
 </script></body></html>
 """

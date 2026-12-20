@@ -21680,6 +21680,19 @@ static void js_burst_body(void *arg)
     js_drain_jobs();
     js_host_after_burst();
 }
+/* HOUDINI-S1: paint() runs from render, which can be
+   reached from inside a JS burst (console append ->
+   draw) as well as from the host main loop.  A nested
+   js_burst_call would restart the dedicated JS stack
+   under the live burst frames, so callers that may
+   already be on it check here and call directly. */
+int js_on_js_stack(void)
+{
+    unsigned long sp;
+    __asm__ volatile("mov %0, sp" : "=r"(sp));
+    return sp >= (unsigned long)g_js_stack &&
+           sp <= (unsigned long)g_js_stack + (1 << 20);
+}
 void js_burst_call(void (*fn)(void *), void *arg)
 {
     struct js_burst_job job;

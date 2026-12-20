@@ -664,6 +664,24 @@ static int an_parse_value(int prop, const char *s,
    by its syntax kind.  Unregistered/universal values
    are discrete (raw text, 50% switch). */
 static const char *g_an_cname; /* current --* in flight */
+/* trimmed number for custom-property serialization
+   (%g here keeps trailing zeros: 25.000000px) */
+static void an_fmt_num(char *buf, int cap, double v)
+{
+    int n;
+    snprintf(buf, (size_t)cap, "%f", v);
+    n = (int)strlen(buf);
+    if (strchr(buf, '.')) {
+        while (n > 0 && buf[n - 1] == '0')
+            buf[--n] = 0;
+        if (n > 0 && buf[n - 1] == '.')
+            buf[--n] = 0;
+    }
+    if (!strcmp(buf, "-0")) {
+        buf[0] = '0';
+        buf[1] = 0;
+    }
+}
 static int an_parse_custom_value(const char *name,
                                  const char *s,
                                  double fs_px,
@@ -675,7 +693,7 @@ static int an_parse_custom_value(const char *name,
         out->v[i] = 0;
     out->pct = 0;
     out->unit[0] = 0;
-    strncpy(out->raw, s, sizeof out->raw - 1);
+    strncpy(out->raw, an_ws(s), sizeof out->raw - 1);
     out->raw[sizeof out->raw - 1] = 0;
     switch (kind) {
     case 1: /* <length> */
@@ -1357,8 +1375,9 @@ static void an_val_store(int prop, const struct an_val *val,
                      an_clamp255(val->v[1]),
                      an_clamp255(val->v[2]));
         } else if (val->kind == ANV_KIND_NUM) {
-            snprintf(o->cust[i].val, 96, "%g%s",
-                     val->v[0],
+            char nb[48];
+            an_fmt_num(nb, (int)sizeof nb, val->v[0]);
+            snprintf(o->cust[i].val, 96, "%s%s", nb,
                      val->pct ? "%" : val->unit);
         } else {
             strncpy(o->cust[i].val, val->raw, 95);
@@ -1448,6 +1467,24 @@ static int an_anim_apply(struct an_anim *a,
         return 0;
     /* effect easing transforms directed progress */
     prog = an_ease_eval(&fx->easing, prog);
+    {
+        int i2, k2;
+        for (i2 = 0; i2 < fx->nkf; i2++)
+            for (k2 = 0; k2 < fx->kf[i2].nprop; k2++) {
+                struct an_kfprop *kp =
+                    &fx->kf[i2].p[k2];
+                if (kp->prop == ANP_CUSTOM &&
+                    kp->val.kind == ANV_KIND_KW &&
+                    houd_syntax_kind(kp->cname) >= 1 &&
+                    houd_syntax_kind(kp->cname) <= 7) {
+                    struct an_val nv;
+                    if (an_parse_custom_value(
+                            kp->cname, kp->val.raw,
+                            36.0, &nv))
+                        kp->val = nv;
+                }
+            }
+    }
     for (prop = 0; prop < ANP_N; prop++) {
       /* HOUDINI-S1: ANP_CUSTOM expands per --* name */
       char cnames[4][32];

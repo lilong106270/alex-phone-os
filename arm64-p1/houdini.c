@@ -70,6 +70,7 @@ typedef uint64_t u64;
 extern void js_host_marker(const char *text);
 extern void js_host_console(int kind, const char *text);
 extern void js_burst_call(void (*fn)(void *), void *arg);
+extern int js_on_js_stack(void);
 extern int sw_host_resolve(const char *base, const char *ref,
                            char *out, int cap);
 extern int sw_host_net_fetch(const char *url,
@@ -586,10 +587,15 @@ void houd_register_css(const char *name, const char *syntax,
                        int inherits, const char *initial)
 {
     /* @property: invalid definitions are dropped */
-    if (hd_register(name, syntax, inherits, initial,
-                    initial && initial[0]) == 0) {
-        char m[80];
-        snprintf(m, sizeof m, "houdini @property %s", name);
+    {
+        int rc = hd_register(name, syntax, inherits,
+                             initial,
+                             initial && initial[0]);
+        char m[160];
+        snprintf(m, sizeof m,
+                 "houdini @property %s rc=%d syn=%s ini=%s",
+                 name, rc, syntax ? syntax : "",
+                 initial ? initial : "");
         js_host_marker(m);
     }
 }
@@ -849,19 +855,38 @@ static JSValue hd_parse_typed(JSContext *ctx,
     }
     return hd_make_unparsed(ctx, buf);
 }
+/* %g in this libc keeps trailing zeros (10.000000);
+   CSS serialization wants the trimmed form */
+static void hd_fmt_num(char *buf, int cap, double v)
+{
+    int n;
+    snprintf(buf, (size_t)cap, "%f", v);
+    n = (int)strlen(buf);
+    if (strchr(buf, '.')) {
+        while (n > 0 && buf[n - 1] == '0')
+            buf[--n] = 0;
+        if (n > 0 && buf[n - 1] == '.')
+            buf[--n] = 0;
+    }
+    if (!strcmp(buf, "-0"))
+        hd_scopy(buf, "0", cap);
+}
 static void hd_val_to_string(struct hd_val *hv, char *buf,
                              int cap)
 {
     switch (hv->kind) {
-    case HDV_UNIT:
+    case HDV_UNIT: {
+        char nb[48];
+        hd_fmt_num(nb, (int)sizeof nb, hv->num);
         if (hd_eq(hv->unit, "number"))
-            snprintf(buf, (size_t)cap, "%g", hv->num);
+            hd_scopy(buf, nb, cap);
         else if (hd_eq(hv->unit, "percent"))
-            snprintf(buf, (size_t)cap, "%g%%", hv->num);
+            snprintf(buf, (size_t)cap, "%s%%", nb);
         else
-            snprintf(buf, (size_t)cap, "%g%s", hv->num,
+            snprintf(buf, (size_t)cap, "%s%s", nb,
                      hv->unit);
         break;
+    }
     case HDV_MATH: {
         /* serialize as calc() over the operands */
         if (hv->op == 0 || hv->op == 1) {
@@ -2417,17 +2442,21 @@ static JSValue hd_wk_console(JSContext *ctx, JSValueConst t,
 }
 /* worklet realm bootstrap: Typed OM value classes the
    painter sees in properties/arguments */
+/* globalThis assignment, not class declarations:
+   lexical class bindings are not global-object
+   properties, and hd_wk_typed looks the ctors up on
+   the global object */
 static const char hd_wk_bootstrap[] =
-    "class CSSUnitValue{constructor(v,u){this.value=v;"
-    "this.unit=u;}toString(){return this.value+"
-    "(this.unit=='percent'?'%':this.unit=='number'?'':"
-    "this.unit);}}"
-    "class CSSKeywordValue{constructor(v){this.value=v;}"
-    "toString(){return this.value;}}"
-    "class CSSUnparsedValue{constructor(v){this._v=v;}"
-    "toString(){return this._v;}}"
-    "class CSSNumericValue{}"
-    "class CSSStyleValue{}";
+    "globalThis.CSSUnitValue=class{constructor(v,u){"
+    "this.value=v;this.unit=u;}toString(){return "
+    "this.value+(this.unit=='percent'?'%':"
+    "this.unit=='number'?'':this.unit);}};"
+    "globalThis.CSSKeywordValue=class{constructor(v){"
+    "this.value=v;}toString(){return this.value;}};"
+    "globalThis.CSSUnparsedValue=class{constructor(v){"
+    "this._v=v;}toString(){return this._v;}};"
+    "globalThis.CSSNumericValue=class{};"
+    "globalThis.CSSStyleValue=class{};";
 static int hd_wk_ensure(void)
 {
     JSValue glob, r;
@@ -2475,7 +2504,8 @@ static int hd_wk_ensure(void)
     r = JS_Eval(g_hd.wk_ctx, hd_wk_bootstrap,
                 strlen(hd_wk_bootstrap), "<houdini-wk>",
                 JS_EVAL_TYPE_GLOBAL);
-    JS_FreeValue(g_hd.wk_ctx, r);
+    if (!JS_IsException(r))
+        JS_FreeValue(g_hd.wk_ctx, r);
     JS_FreeValue(g_hd.wk_ctx, glob);
     return 1;
 }
@@ -2604,7 +2634,8 @@ static void hd_module_eval(void *arg)
             JS_FreeCString(g_hd.wk_ctx, s);
         JS_FreeValue(g_hd.wk_ctx, e);
     }
-    JS_FreeValue(g_hd.wk_ctx, r);
+    if (!JS_IsException(r))
+        JS_FreeValue(g_hd.wk_ctx, r);
 }
 
 /* build a realm Typed OM value from CSS text */
@@ -2787,7 +2818,8 @@ static void hd_paint_run(void *arg)
     } else {
         job->ok = 1;
     }
-    JS_FreeValue(ctx, r);
+    if (!JS_IsException(r))
+        JS_FreeValue(ctx, r);
     JS_FreeValue(ctx, fn);
     JS_FreeValue(ctx, ctxobj);
     JS_FreeValue(ctx, size);
@@ -2829,7 +2861,10 @@ int houd_paint(const char *name, const char *args,
     job.w = w;
     job.h = h;
     job.ok = 0;
-    js_burst_call(hd_paint_run, &job);
+    if (js_on_js_stack())
+        hd_paint_run(&job);
+    else
+        js_burst_call(hd_paint_run, &job);
     g_hd.paint_depth--;
     g_hd_ps = 0;
     return job.ok;
@@ -2983,7 +3018,10 @@ static JSValue hd_worklet_add(JSContext *ctx,
         job.len = slen;
         hd_scopy(job.url, ref, (int)sizeof job.url);
         job.ok = 0;
-        js_burst_call(hd_module_eval, &job);
+        /* already on the JS stack (C fn called from JS):
+           a nested js_burst_call would reset the stack
+           top and clobber this frame's job */
+        hd_module_eval(&job);
         free(script);
         if (!job.ok)
             return hd_promise_rejected(

@@ -38738,9 +38738,9 @@ static void css_parse_sheet(const u8 *s, int len)
                                     if (dst[0] == '"' ||
                                         dst[0] == '\'') {
                                         int m = 0;
+                                        char q = dst[0];
                                         while (dst[m + 1] &&
-                                               dst[m + 1] !=
-                                                   dst[0]) {
+                                               dst[m + 1] != q) {
                                             dst[m] =
                                                 dst[m + 1];
                                             m++;
@@ -39746,6 +39746,7 @@ static void web_cascade(const struct sel_ops *ops, int h,
                     web_scopy(out->cust[j].val,
                               ov.cust[ci].val,
                               (int)sizeof out->cust[j].val);
+                    out->cust[j].spec = 2000000;
                 } else if (out->ncust < HOUD_MAX_CUSTOM) {
                     web_scopy(out->cust[out->ncust].name,
                               ov.cust[ci].name,
@@ -39755,6 +39756,49 @@ static void web_cascade(const struct sel_ops *ops, int h,
                               HOUD_VAL_MAX);
                     out->cust[out->ncust].spec = 2000000;
                     out->ncust++;
+                }
+            }
+            /* HOUDINI-S1: animated custom values feed
+               var() consumers: re-apply var()-bearing
+               rules + inline against the final map.
+               css_apply's >= spec rule keeps higher-
+               specificity non-var declarations winning;
+               overlay entries carry spec 2000000 so the
+               re-apply cannot clobber animated values. */
+            {
+                int ri;
+                for (ri = 0; ri < g_web_nrules; ri++) {
+                    struct web_rule *r = &web_rules[ri];
+                    char sub[1024];
+                    struct web_cssdecl d;
+                    int z, ci2;
+                    if (!r->has_var || r->sel.n <= 0 ||
+                        !sel_match_from(&r->sel,
+                                        r->sel.n - 1,
+                                        ops, h))
+                        continue;
+                    houd_subst_var(r->raw, out->cust,
+                                   out->ncust, sub,
+                                   (int)sizeof sub);
+                    for (z = 0; z < (int)sizeof d; z++)
+                        ((char *)&d)[z] = 0;
+                    css_parse_decls((const u8 *)sub,
+                                    web_slen(sub), &d);
+                    (void)ci2;
+                    css_apply(out, &d, r->spec, specs);
+                }
+                if (has_inl && houd_has_var(inl)) {
+                    char sub[1024];
+                    struct web_cssdecl d;
+                    int z;
+                    houd_subst_var(inl, out->cust,
+                                   out->ncust, sub,
+                                   (int)sizeof sub);
+                    for (z = 0; z < (int)sizeof d; z++)
+                        ((char *)&d)[z] = 0;
+                    css_parse_decls((const u8 *)sub,
+                                    web_slen(sub), &d);
+                    css_apply(out, &d, 1000000, specs);
                 }
             }
         }
