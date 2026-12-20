@@ -2096,3 +2096,17 @@
 **门禁**：**全过**（state/codecs-s1/gates.txt）：默认构建 MD5 `07ff86acf3959c10ec7373ac93488b9a` 不变、run-shell.sh 带 logfile 真跑 s8 diff 零、字库 font_data.h MD5 `ce9d3ff55674695d9c436a55e7111f0c` 未动零新字、无 aarch64 QEMU 残留、longos-419 未动。最终 UI 构建 42,112,144 B／MD5 `b7adc726d90d9eb816ec9443fb019b8f`，存 state/codecs-s1/Image-codecs-s1-final，盘上 Image 即此构建。**演示视频** results/demo-codecs-s1.mp4（46 秒、540×1200 H.264、封存构建脚本化键鼠真屏实录：浏览器→codecs-demo 页依次 VP8/H.264(avcC)/AV1/GIF 帧绘 canvas，关键帧 results/demo-codecs-s1-key.png，录制脚本 state/codecs-s1/record-demo.py）。
 
 **残余（如实标）**：编码器不支持；同步解码；VideoDecoder 并发上限 2（借槽）；AudioDecoder mono 下混、mp3/flac 包解码不支持、Vorbis 累积上限 64 包/256 KiB；ImageDecoder 急切解码总预算 1M px/32 帧；drawImage(VideoFrame) 不应用 transform/clip/alpha/composite；HEVC inter 全屏色变色度残余（核既存）；rtc inbox full 既存故障挂账。**浏览器面：WebCodecs 解码子集（Video/Audio/ImageDecoder＋Frame/Data/Chunk）落地，编码器明标未做。**
+
+## RTC-S2 既存故障猎修（2026-12-20 收官，HOUDINI/CODECS 挂账销账）
+
+**根因定罪（非时序、非环境）**：`rtc.c` 的 SCTP 初始 TSN `my_tsn` 是随机 u32（RFC 4960），但出队列 `struct rtc_msg.sent_tsn` 是 `int` 且以 -1 作「未发送」哨兵。TSN 高位置位（每 PC 约 50% 概率）时 `(int)my_tsn` 为负，`sctp_flush_outq` 把已发消息误判未发、每 tick/每次 send 以新 TSN 重发整队，SACK 释放与 RTO 未确认判定同样以 `sent_tsn >= 0` 为门、永不释放/永不重传。后果链：同一消息重复交付（复现日志 "hello from A" 交付 20 次、binary 交付 3 次，gotB 下标错位致 binary/ordered 腿 FAIL）、inbox 12 槽被重发洪泛打满（复现两轮 inbox full 405 行与 6475 行，与 CODECS 轮 405 行同签名；首轮恰抽到低位 TSN 则 PASS——这就是它自 RTC-S1 起时过时不过、且在 WORKER/HOUDINI/CODECS 三封存构建同现的原因：与各步改动无关，纯抽签）。
+
+**修复**：`rtc_msg` 增独立 `sent` 标志、`sent_tsn` 改 u32，flush/SACK/RTO/重传四处判定全改走标志（state/rtc-s2/rtc.c.before 存档）。同族审计：rtc.c 其余随机量（vtag/cookie/tiebreaker/session_id）均为 u32/u64/字节数组，无 int 哨兵同型。夹具与断言零改动。
+
+**验收**：修复构建 rtc 模式连跑 3 次全 PASS（25 检查全 ok、inbox full 0 行、deliver 恰 55 次＝hello+reply+binary×2+ordered-50+large-6000，无重复交付；state/rtc-s2/fixed{1,2,3}.log＋serial-fixed{1,2,3}.log），批内 rtc 亦 PASS（39s）。
+
+**回归（131 模式＝130 驱动＋default 门禁，state/rtc-s2/run-regress.py 断点续跑、模式间清 /tmp PPM）**：批跑 115/130 PASS＋12 环境单列＋3 FAIL，单跑裁定 jsdom/video6/nettiles 全 PASS（example.com 出口 status=-1、pause 时序、瓦片上游 re-render，均 adj-*.log 在案），裁定后 **118 驱动 PASS＋12 环境单列、零未解释 FAIL**（含 default 119 PASS＋12 ENV）。12 环境带签名：css3/css4/css6/css7/css9/flexprobe openbsd/wikipedia 真页族、css5 example 首段、css8/table wikipedia、https RemoteDisconnected、ime search marker、search proxy 未起。过程如实记：VM 三度换代抹工具链（13/130、60/130、108/130），三度恢复（精确 PID 杀 replay apt、apt 装 qemu-system-arm/gcc-aarch64-linux-gnu/device-tree-compiler/ipxe-qemu/python3-pil/ffmpeg，核验 QEMU 8.2.2/gcc 13.3.0/dtc 1.7.0）凭 regress.json 断点续跑，全程同一 UI 构建 87e2fa51…。
+
+**门禁**：**全过**（state/rtc-s2/gates.txt）：默认构建 MD5 `07ff86acf3959c10ec7373ac93488b9a` 不变、run-shell.sh 带 logfile 真跑 s8 diff 零、字库 font_data.h MD5 `ce9d3ff55674695d9c436a55e7111f0c` 未动零新字、无 aarch64 QEMU 残留、longos-419 未动。UI 构建 42,112,144 B／MD5 `87e2fa51692c975f16ebb1aba47bcf0f`（与回归构建逐字节一致），存 state/rtc-s2/Image-rtc-s2-final，盘上 Image 即此构建。**演示视频** results/demo-rtc-s2.mp4（48.5 秒、540×1200 H.264、封存构建脚本化键鼠真屏实录：浏览器→rtc-demo 页双 PC 建连、文本双向、二进制、ordered seq0..19，关键帧 results/demo-rtc-s2-key.png，录制脚本 state/rtc-s2/record-demo.py；演示页为宿主侧夹具 /rtc-demo.html，未改封存构建）。
+
+**残余**：RTC-S1 残余不变（真公网 ICE/备用机对端环境单列未验、媒体轨/TURN/renegotiation/getStats 不做等）；inbox 12 槽/pacing 8 未动（定罪后证明容量非病因）。**无新包**（商店仍 23 包、邮箱 mail 1.4）。**浏览器面：WebRTC DataChannel 抽签式重复交付故障根除，rtc 模式恢复稳定 PASS。**

@@ -390,7 +390,10 @@ struct rtc_cand {
     int priority;
 };
 struct rtc_msg { /* queued outbound SCTP user message */
-    int used, stream, ppid, len, sent_tsn; /* sent_tsn -1 unsent */
+    int used, stream, ppid, len, sent; /* sent: sent_tsn valid
+       (TSN is a random u32; an int -1 sentinel breaks when
+       the high bit is set -- RTC-S2) */
+    u32 sent_tsn;
     u8 *data;
 };
 struct rtc_chan {
@@ -1930,7 +1933,7 @@ void rtc_queue_user_msg(struct rtc_pc *pc, int stream, int ppid,
             pc->outq[i].stream = stream;
             pc->outq[i].ppid = ppid;
             pc->outq[i].len = len;
-            pc->outq[i].sent_tsn = -1;
+            pc->outq[i].sent = 0;
             return;
         }
     }
@@ -1948,7 +1951,7 @@ static void sctp_send_msg(struct rtc_pc *pc, struct rtc_msg *m,
         if (off == 0) flags |= 0x02;
         if (off + take >= m->len) flags |= 0x01;
         if (retransmit)
-            put32(body, (u32)(m->sent_tsn + frag));
+            put32(body, m->sent_tsn + (u32)frag);
         else
             put32(body, pc->my_tsn++);
         put16(body + 4, (u16)m->stream);
@@ -1968,12 +1971,13 @@ static void sctp_flush_outq(struct rtc_pc *pc)
     int i, inflight = 0;
     if (pc->sctp_state != 3) return;
     for (i = 0; i < 64; i++)
-        if (pc->outq[i].used && pc->outq[i].sent_tsn >= 0)
+        if (pc->outq[i].used && pc->outq[i].sent)
             inflight++;
     for (i = 0; i < 64 && inflight < 8; i++) {
         struct rtc_msg *m = &pc->outq[i];
-        if (!m->used || m->sent_tsn >= 0) continue;
-        m->sent_tsn = (int)pc->my_tsn;
+        if (!m->used || m->sent) continue;
+        m->sent = 1;
+        m->sent_tsn = pc->my_tsn;
         sctp_send_msg(pc, m, 0);
         inflight++;
         pc->rto_deadline = js_host_millis() + 2000;
@@ -2160,14 +2164,14 @@ static void rtc_sctp_input(struct rtc_pc *pc, const u8 *data,
             cum = get32(chunk + 4);
             for (i = 0; i < 64; i++) {
                 struct rtc_msg *m = &pc->outq[i];
-                if (m->used && m->sent_tsn >= 0) {
+                if (m->used && m->sent) {
                     /* message fully acked when cum >= last
                        TSN of message: approximate with
                        sent_tsn + fragments - 1 */
                     int frags = (m->len + 999) / 1000;
                     if (frags < 1) frags = 1;
-                    if ((int)(cum - (u32)(m->sent_tsn +
-                                          frags - 1)) >= 0) {
+                    if ((int)(cum - (m->sent_tsn +
+                                      (u32)frags - 1)) >= 0) {
                         free(m->data);
                         memset(m, 0, sizeof *m);
                     }
@@ -3509,14 +3513,14 @@ void rtc_tick(void)
             int j, unacked = 0;
             for (j = 0; j < 64; j++)
                 if (pc->outq[j].used &&
-                    pc->outq[j].sent_tsn >= 0)
+                    pc->outq[j].sent)
                     unacked = 1;
             if (unacked &&
                 (int)(now - pc->rto_deadline) >= 0) {
                 /* retransmit unacked with original TSNs */
                 for (j = 0; j < 64; j++)
                     if (pc->outq[j].used &&
-                        pc->outq[j].sent_tsn >= 0)
+                        pc->outq[j].sent)
                         sctp_send_msg(pc, &pc->outq[j], 1);
                 pc->rto_deadline = now + 2000;
             }

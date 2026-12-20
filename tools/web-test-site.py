@@ -39297,6 +39297,50 @@ self.onmessage = function (e) {
 };
 """
 
+RTC_DEMO = r"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>RTC Demo</title></head>
+<body style="background:#0b1c2c;color:#ffffff;font-family:sans-serif">
+<h1 style="font-size:52px">WebRTC DataChannel</h1>
+<div id="log" style="font-size:36px;line-height:1.5"></div>
+<script>
+var log=document.getElementById("log");
+function say(t){var d=document.createElement("div");d.textContent=t;log.appendChild(d);}
+function sleep(ms){return new Promise(function(r){setTimeout(r,ms);});}
+async function main(){
+ var pcA=new RTCPeerConnection(), pcB=new RTCPeerConnection();
+ var dcB=null;
+ pcB.ondatachannel=function(e){dcB=e.channel;
+   dcB.onmessage=function(ev){
+     if(typeof ev.data==="string")say("B got: "+ev.data);
+     else say("B got binary "+new Uint8Array(ev.data).length+" bytes");};};
+ var dcA=pcA.createDataChannel("chat",{ordered:true});
+ dcA.onmessage=function(ev){say("A got: "+ev.data);};
+ say("creating offer...");
+ var offer=await pcA.createOffer();
+ await pcA.setLocalDescription(offer);
+ await pcB.setRemoteDescription(offer);
+ var answer=await pcB.createAnswer();
+ await pcB.setLocalDescription(answer);
+ await pcA.setRemoteDescription(answer);
+ say("ICE + DTLS + SCTP connecting...");
+ await sleep(3000);
+ say("channel open: "+dcA.readyState);
+ dcA.send("hello from A"); await sleep(2500);
+ dcB.send("reply from B"); await sleep(2500);
+ dcB.binaryType="arraybuffer";
+ dcA.send(new Uint8Array([1,2,3,4,5,6,7,8]).buffer);
+ await sleep(2500);
+ say("sending seq0..seq19 ordered...");
+ for(var i=0;i<20;i++)dcA.send("seq"+i);
+ await sleep(4000);
+ say("bufferedAmount="+dcA.bufferedAmount);
+ say("RTC DEMO DONE");
+ console.log("RTC DEMO DONE");
+}
+main().catch(function(e){say("EXC "+e.message);console.log("RTC DEMO DONE");});
+</script></body></html>
+"""
+
 WORKER_DEMO = r"""<!DOCTYPE html>
 <html><head><title>Worker Demo</title>
 <style>
@@ -41429,6 +41473,7 @@ ROUTES = {
     "/houdini-demo.html": (200, HOUDINI_DEMO),
     "/houdini-paint.js": (200, HOUDINI_PAINT_JS),
     "/worker-demo.html": (200, WORKER_DEMO),
+    "/rtc-demo.html": (200, RTC_DEMO),
     "/worker-main.js": (200, WORKER_MAIN_JS),
     "/worker-lib.js": (200, WORKER_LIB_JS),
     "/worker-nested.js": (200, WORKER_NESTED_JS),
