@@ -41526,9 +41526,11 @@ function paint() {
   ck("perm-camera",
      (await navigator.permissions.query(
        { name: "camera" })).state === "denied");
+  /* NOTIF-S1: localhost is a secure context and the
+     permission has not been asked yet -> prompt */
   ck("perm-notifications",
      (await navigator.permissions.query(
-       { name: "notifications" })).state === "denied");
+       { name: "notifications" })).state === "prompt");
   ck("perm-storage",
      (await navigator.permissions.query(
        { name: "persistent-storage" })).state ===
