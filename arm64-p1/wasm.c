@@ -251,7 +251,27 @@ static JSValue wasm_val_to_js(JSContext *ctx, WasmVal *v)
     case WT_EXNREF:
         return JS_ThrowTypeError(
             ctx, "exnref value cannot cross the JS boundary");
-    default:
+    case WT_ANYREF: case WT_EQREF: case WT_I31REF:
+    case WT_ARRAYREF: case WT_STRUCTREF:
+    case WT_NULLREF: case WT_NULLEXTERNREF:
+    case WT_NULLFUNCREF: case WT_NULLEXNREF:
+        /* GC references do not cross to JS (stated,
+         * same line as v128/exnref); null is null.
+         * An internalized extern unwraps back. */
+        if (!v->v)
+            return JS_NULL;
+        if (v->type == WT_ANYREF &&
+            !wasm_gc_is_i31(v->v) &&
+            ((WasmGcObj *)(uintptr_t)v->v)->kind == 3)
+            return wasm_externref_to_js(
+                ctx, ((WasmGcObj *)(uintptr_t)v->v)
+                         ->fields[0].lo);
+        return JS_ThrowTypeError(
+            ctx, "GC reference cannot cross the JS boundary");
+    default: /* externref */
+        if (wasm_gc_is_externalized(v->v))
+            return JS_ThrowTypeError(ctx,
+                "GC reference cannot cross the JS boundary");
         return wasm_externref_to_js(ctx, v->v);
     }
 }
@@ -344,6 +364,27 @@ static int wasm_val_from_js(JSContext *ctx, uint8_t type,
     case WT_EXNREF:
         JS_ThrowTypeError(
             ctx, "exnref value cannot cross the JS boundary");
+        return -1;
+    case WT_ANYREF:
+        /* JS value internalizes as extern (spec);
+         * null/undefined is the null anyref */
+        if (JS_IsNull(v) || JS_IsUndefined(v)) {
+            *out = 0;
+            return 0;
+        }
+        *out = (uint64_t)(uintptr_t)wasm_gc_wrap_extern(
+            wasm_externref_from_js(ctx, v));
+        return 0;
+    case WT_EQREF: case WT_I31REF: case WT_ARRAYREF:
+    case WT_STRUCTREF: case WT_NULLREF:
+    case WT_NULLEXTERNREF: case WT_NULLFUNCREF:
+    case WT_NULLEXNREF:
+        if (JS_IsNull(v) || JS_IsUndefined(v)) {
+            *out = 0;
+            return 0;
+        }
+        JS_ThrowTypeError(
+            ctx, "GC reference cannot cross the JS boundary");
         return -1;
     default:
         *out = wasm_externref_from_js(ctx, v);
@@ -621,6 +662,11 @@ static const char *wasm_type_name(uint8_t t)
     case WT_FUNCREF: return "funcref";
     case WT_V128: return "v128";
     case WT_EXNREF: return "exnref";
+    case WT_ANYREF: return "anyref";
+    case WT_EQREF: return "eqref";
+    case WT_I31REF: return "i31ref";
+    case WT_ARRAYREF: return "arrayref";
+    case WT_STRUCTREF: return "structref";
     default: return "externref";
     }
 }
@@ -1018,6 +1064,16 @@ static JSValue wasm_table_ctor(JSContext *ctx,
         etype = WT_FUNCREF;
     else if (!strcmp(els, "externref"))
         etype = WT_EXTERNREF;
+    else if (!strcmp(els, "anyref"))
+        etype = WT_ANYREF;
+    else if (!strcmp(els, "eqref"))
+        etype = WT_EQREF;
+    else if (!strcmp(els, "i31ref"))
+        etype = WT_I31REF;
+    else if (!strcmp(els, "arrayref"))
+        etype = WT_ARRAYREF;
+    else if (!strcmp(els, "structref"))
+        etype = WT_STRUCTREF;
     else {
         JS_FreeCString(ctx, els);
         return JS_ThrowTypeError(ctx, "invalid element type");
@@ -1161,6 +1217,11 @@ static JSValue wasm_global_ctor(JSContext *ctx,
     else if (!strcmp(ts, "funcref")) type = WT_FUNCREF;
     else if (!strcmp(ts, "externref")) type = WT_EXTERNREF;
     else if (!strcmp(ts, "exnref")) type = WT_EXNREF;
+    else if (!strcmp(ts, "anyref")) type = WT_ANYREF;
+    else if (!strcmp(ts, "eqref")) type = WT_EQREF;
+    else if (!strcmp(ts, "i31ref")) type = WT_I31REF;
+    else if (!strcmp(ts, "arrayref")) type = WT_ARRAYREF;
+    else if (!strcmp(ts, "structref")) type = WT_STRUCTREF;
     else if (!strcmp(ts, "v128")) {
         JS_FreeCString(ctx, ts);
         return JS_ThrowTypeError(
@@ -1205,6 +1266,11 @@ static int wasm_type_from_name(const char *ts, uint8_t *out)
     else if (!strcmp(ts, "funcref")) *out = WT_FUNCREF;
     else if (!strcmp(ts, "externref")) *out = WT_EXTERNREF;
     else if (!strcmp(ts, "exnref")) *out = WT_EXNREF;
+    else if (!strcmp(ts, "anyref")) *out = WT_ANYREF;
+    else if (!strcmp(ts, "eqref")) *out = WT_EQREF;
+    else if (!strcmp(ts, "i31ref")) *out = WT_I31REF;
+    else if (!strcmp(ts, "arrayref")) *out = WT_ARRAYREF;
+    else if (!strcmp(ts, "structref")) *out = WT_STRUCTREF;
     else return -1;
     return 0;
 }

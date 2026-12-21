@@ -27,7 +27,20 @@
  *    (return_call/_indirect, trampolined) and
  *    exception handling (tags, try_table, throw,
  *    throw_ref, exnref);
- *  - NOT supported (compile error): GC, memory64/
+ *  - WASM-GC-S1 adds: GC subset (struct/array types,
+ *    struct/array ops, i31, ref.test/cast, br_on_cast,
+ *    br_on_null/non_null, ref.as_non_null, extern
+ *    internalize/externalize) and typed function
+ *    references (call_ref/return_call_ref).  Concrete
+ *    ref types fold to structref/arrayref/funcref by
+ *    target kind (subtype identity of distinct type
+ *    indices is not distinguished in validation, the
+ *    same stated folding as typed function references
+ *    before; runtime casts do check the concrete type
+ *    and its declared supertype chain).  GC objects
+ *    live in a never-freed arena (no collector, stated;
+ *    allocation cap traps).
+ *  - NOT supported (compile error): memory64/
  *    table64, relaxed SIMD, annotations, custom page
  *    sizes, stringref, multi-memory, etc.
  *
@@ -66,6 +79,12 @@ enum {
     WT_F64 = 0x7c, WT_V128 = 0x7b,
     WT_FUNCREF = 0x70, WT_EXTERNREF = 0x6f,
     WT_EXNREF = 0x69,
+    WT_ANYREF = 0x6e, WT_EQREF = 0x6d,
+    WT_I31REF = 0x6c, WT_STRUCTREF = 0x6b,
+    WT_ARRAYREF = 0x6a,
+    WT_NULLREF = 0x71, WT_NULLEXTERNREF = 0x72,
+    WT_NULLFUNCREF = 0x73, WT_NULLEXNREF = 0x74,
+    WT_I8 = 0x78, WT_I16 = 0x77, /* packed storage only */
     WT_UNKNOWN = 0x00
 };
 
@@ -117,9 +136,13 @@ typedef struct {
 } WSlot;
 
 typedef struct {
-    uint8_t *params;
-    uint8_t *results;
+    uint8_t *params;   /* func: params; struct: fields;
+                          array: params[0] = elem type */
+    uint8_t *results;  /* func only */
     int nparams, nresults;
+    int kind;          /* 0 func, 1 struct, 2 array */
+    int super_idx;     /* declared supertype or -1 */
+    uint8_t *field_mut;/* struct/array field mutability */
 } WasmFuncType;
 
 typedef struct WasmModule WasmModule;
@@ -214,6 +237,7 @@ enum {
     WOP_END = 0x0b,
     WOP_ELSE_BR = 0x100,          /* else: branch to end */
     WOP_BR_TABLE = 0x101,
+    WOP_FB = 0x105,               /* 0xFB GC prefix, aux = sub */
     WOP_FC = 0x102,               /* 0xFC prefix, aux = sub */
     WOP_FD = 0x103,               /* 0xFD SIMD, aux = sub */
     WOP_FE = 0x104,               /* 0xFE atomics, aux = sub */
@@ -226,7 +250,8 @@ typedef struct {
     int32_t offset_expr;          /* index into const exprs, -1 */
     uint32_t *funcs;              /* elem func indices */
     uint64_t *expr_vals;          /* elem expr values (pre-init) */
-    int *expr_kinds;              /* 0 null 1 funcidx 2 extern hdl */
+    int *expr_kinds;              /* const expr kind */
+    int *expr_ce;                 /* const expr index/item */
     int count;
     uint8_t elem_type;
     const uint8_t *data;          /* data segment bytes */
@@ -315,7 +340,7 @@ struct WasmModule {
         int index;
         int nops;
         struct { uint8_t op; uint64_t v; uint64_t vhi;
-                 int index; } ops[16];
+                 int index; } ops[64];
     } *const_exprs;
     int nconst_exprs;
     uint8_t *declared_funcs;      /* nfuncs flags */
@@ -333,6 +358,7 @@ struct WasmInstance {
     WasmGlobal **globals;
     WasmTag **tags;
     uint8_t *elem_dropped;
+    uint64_t **elem_vals;         /* evaluated once */
     uint8_t *data_dropped;
     WSlot *vstack;
     int vstack_cap;
@@ -382,7 +408,40 @@ static int wasm_is_num(uint8_t t)
 static int wasm_is_ref(uint8_t t)
 {
     return t == WT_FUNCREF || t == WT_EXTERNREF ||
-           t == WT_EXNREF;
+           t == WT_EXNREF || t == WT_ANYREF ||
+           t == WT_EQREF || t == WT_I31REF ||
+           t == WT_ARRAYREF || t == WT_STRUCTREF ||
+           t == WT_NULLREF || t == WT_NULLEXTERNREF ||
+           t == WT_NULLFUNCREF || t == WT_NULLEXNREF;
+}
+/* subtyping over folded ref types (concrete type
+ * identity already folded away; see header note) */
+static int wasm_subtype(uint8_t a, uint8_t e)
+{
+    if (a == e)
+        return 1;
+    switch (a) {
+    case WT_NULLREF:
+        return e == WT_ANYREF || e == WT_EQREF ||
+               e == WT_I31REF || e == WT_ARRAYREF ||
+               e == WT_STRUCTREF;
+    case WT_NULLEXTERNREF: return e == WT_EXTERNREF;
+    case WT_NULLFUNCREF: return e == WT_FUNCREF;
+    case WT_NULLEXNREF: return e == WT_EXNREF;
+    case WT_I31REF: case WT_ARRAYREF: case WT_STRUCTREF:
+        return e == WT_EQREF || e == WT_ANYREF;
+    case WT_EQREF:
+        return e == WT_ANYREF;
+    default:
+        return 0;
+    }
+}
+static int wasm_fold_heaptype(WasmModule *m, int64_t ht,
+                              uint8_t *out);
+/* storage type -> value type (packed reads as i32) */
+static uint8_t wasm_storage_val(uint8_t t)
+{
+    return (t == WT_I8 || t == WT_I16) ? WT_I32 : t;
 }
 static int wasm_is_valtype(uint8_t t)
 {
@@ -672,6 +731,104 @@ static void wasm_exn_unref(WasmExn *e)
     }
 }
 
+/* ---------- GC objects (arena, never freed) ---------- */
+typedef struct WasmGcObj {
+    int kind;              /* 1 struct, 2 array, 3 extern */
+    int type_idx;          /* defining module type index */
+    WasmModule *mod;
+    uint32_t len;          /* fields / elements */
+    struct WasmGcObj *next;
+    WSlot fields[1];
+} WasmGcObj;
+static WasmGcObj *wasm_gc_arena;
+static uint32_t wasm_gc_count;
+#define WASM_GC_MAX_OBJS (1u << 20)
+static WasmGcObj *wasm_gc_new(int kind, WasmModule *mod,
+                              int type_idx, uint32_t len)
+{
+    WasmGcObj *o;
+    if (wasm_gc_count >= WASM_GC_MAX_OBJS)
+        return 0;
+    o = (WasmGcObj *)wasm_calloc(
+        1, sizeof(WasmGcObj) +
+               (len > 1 ? (size_t)(len - 1) * sizeof(WSlot)
+                        : 0));
+    if (!o)
+        return 0;
+    o->kind = kind;
+    o->mod = mod;
+    o->type_idx = type_idx;
+    o->len = len;
+    o->next = wasm_gc_arena;
+    wasm_gc_arena = o;
+    wasm_gc_count++;
+    return o;
+}
+/* externref handle -> anyref wrapper, identity-cached */
+static WasmGcObj *wasm_gc_wrap_extern(uint64_t handle)
+{
+    WasmGcObj *o;
+    if (!handle)
+        return 0;
+    for (o = wasm_gc_arena; o; o = o->next)
+        if (o->kind == 3 && o->fields[0].lo == handle)
+            return o;
+    o = wasm_gc_new(3, 0, -1, 1);
+    if (o)
+        o->fields[0].lo = handle;
+    return o;
+}
+static int wasm_gc_is_i31(uint64_t v)
+{
+    return (v & 1) != 0;
+}
+/* anyref -> externref: internalized extern unwraps to its
+ * handle; any other GC value gets an identity-cached
+ * kind=4 externalized box so any.convert_extern returns
+ * the identical value (spec identity).  The box pointer
+ * is the externref value; it never crosses to JS. */
+static uint64_t wasm_gc_externalize(uint64_t v)
+{
+    WasmGcObj *o;
+    if (!v)
+        return 0;
+    if (!wasm_gc_is_i31(v)) {
+        o = (WasmGcObj *)(uintptr_t)v;
+        if (o->kind == 3)
+            return o->fields[0].lo;
+    }
+    for (o = wasm_gc_arena; o; o = o->next)
+        if (o->kind == 4 && o->fields[0].lo == v)
+            return (uint64_t)(uintptr_t)o;
+    o = wasm_gc_new(4, 0, -1, 1);
+    if (!o)
+        return 0;
+    o->fields[0].lo = v;
+    return (uint64_t)(uintptr_t)o;
+}
+/* externref -> anyref value: externalized box unwraps,
+ * plain host handle wraps (identity-cached). */
+static uint64_t wasm_gc_internalize(uint64_t handle)
+{
+    WasmGcObj *o;
+    if (!handle)
+        return 0;
+    for (o = wasm_gc_arena; o; o = o->next)
+        if ((uint64_t)(uintptr_t)o == handle && o->kind == 4)
+            return o->fields[0].lo;
+    return (uint64_t)(uintptr_t)wasm_gc_wrap_extern(handle);
+}
+static int wasm_gc_is_externalized(uint64_t handle)
+{
+    WasmGcObj *o;
+    if (!handle)
+        return 0;
+    for (o = wasm_gc_arena; o; o = o->next)
+        if ((uint64_t)(uintptr_t)o == handle)
+            return o->kind == 4;
+    return 0;
+}
+
 static void wasm_funcinst_unref(WasmFuncInst *f);
 
 /* ---------- binary reader ---------- */
@@ -786,6 +943,20 @@ static int64_t wr_sleb(WReader *r, int bits)
     r->fail = 1;
     return 0;
 }
+/* heap type: abstract (negative) / type index, with
+ * exact-type prefix 0x62 (-30) + type index */
+static int64_t wr_heaptype(WReader *r, int *exact)
+{
+    int64_t ht = wr_sleb(r, 33);
+    if (exact)
+        *exact = 0;
+    if (ht == -30) {
+        if (exact)
+            *exact = 1;
+        ht = wr_sleb(r, 33);
+    }
+    return ht;
+}
 static int wr_utf8_valid(const uint8_t *s, uint32_t n)
 {
     uint32_t i = 0;
@@ -858,6 +1029,7 @@ static void wasm_module_free(WasmModule *m)
     for (i = 0; i < m->ntypes; i++) {
         free(m->types[i].params);
         free(m->types[i].results);
+        free(m->types[i].field_mut);
     }
     free(m->types);
     for (i = 0; i < m->nimports; i++) {
@@ -883,6 +1055,7 @@ static void wasm_module_free(WasmModule *m)
         free(m->elems[i].funcs);
         free(m->elems[i].expr_vals);
         free(m->elems[i].expr_kinds);
+        free(m->elems[i].expr_ce);
     }
     free(m->elems);
     free(m->datas);
@@ -1018,7 +1191,7 @@ static uint8_t wv_pop_expect(WVal *v, uint8_t expect)
         return expect;
     if (expect == WT_UNKNOWN)
         return actual;
-    if (actual != expect) {
+    if (!wasm_subtype(actual, expect)) {
         wv_fail(v, "type mismatch");
         return expect;
     }
@@ -1486,16 +1659,11 @@ static int wasm_validate_func(WasmModule *m, WasmFunc *fn,
             if (bt == -64) {
                 /* empty */
             } else if (bt == -29 || bt == -28) {
-                int64_t ht = wr_sleb(r, 33);
+                int64_t ht = wr_heaptype(r, 0);
                 if (r->fail)
                     break;
-                if (ht == -16 || ht >= 0)
-                    single_result = WT_FUNCREF;
-                else if (ht == -17)
-                    single_result = WT_EXTERNREF;
-                else if (ht == -23)
-                    single_result = WT_EXNREF;
-                else {
+                if (wasm_fold_heaptype(m, ht,
+                                       &single_result)) {
                     wv_fail(v, "unsupported heap type");
                     break;
                 }
@@ -1509,7 +1677,8 @@ static int wasm_validate_func(WasmModule *m, WasmFunc *fn,
                 single_result = t;
                 nresults = 1;
             } else {
-                if (bt >= m->ntypes) {
+                if (bt >= m->ntypes ||
+                    m->types[bt].kind != 0) {
                     wv_fail(v, "unknown type");
                     break;
                 }
@@ -1948,7 +2117,8 @@ static int wasm_validate_func(WasmModule *m, WasmFunc *fn,
             const WasmFuncType *ct;
             if (r->fail)
                 break;
-            if (t >= (uint32_t)m->ntypes) {
+            if (t >= (uint32_t)m->ntypes ||
+                m->types[t].kind != 0) {
                 wv_fail(v, "unknown type");
                 break;
             }
@@ -2010,14 +2180,9 @@ static int wasm_validate_func(WasmModule *m, WasmFunc *fn,
             }
             t = (uint8_t)wr_u8(r);
             if (t == 0x63 || t == 0x64) {
-                int64_t ht = wr_sleb(r, 33);
-                if (ht == -16 || ht >= 0)
-                    t = WT_FUNCREF;
-                else if (ht == -17)
-                    t = WT_EXTERNREF;
-                else if (ht == -23)
-                    t = WT_EXNREF;
-                else {
+                int64_t ht = wr_heaptype(r, 0);
+                if (r->fail ||
+                    wasm_fold_heaptype(m, ht, &t)) {
                     wv_fail(v, "unsupported heap type");
                     break;
                 }
@@ -2165,17 +2330,11 @@ static int wasm_validate_func(WasmModule *m, WasmFunc *fn,
             break;
         }
         case 0xd0: { /* ref.null */
-            int64_t ht = wr_sleb(r, 33);
+            int64_t ht = wr_heaptype(r, 0);
             uint8_t t;
             if (r->fail)
                 break;
-            if (ht == -16 || ht >= 0)
-                t = WT_FUNCREF;
-            else if (ht == -17)
-                t = WT_EXTERNREF;
-            else if (ht == -23)
-                t = WT_EXNREF;
-            else {
+            if (wasm_fold_heaptype(m, ht, &t)) {
                 wv_fail(v, "unsupported heap type");
                 break;
             }
@@ -2205,6 +2364,383 @@ static int wasm_validate_func(WasmModule *m, WasmFunc *fn,
             }
             wv_push(v, WT_FUNCREF);
             wv_emit(v, op, 0, (int32_t)f, 0, 0);
+            break;
+        }
+
+        case 0x14: case 0x15: { /* call_ref/return_call_ref */
+            uint32_t t = wr_u32leb(r);
+            const WasmFuncType *ct;
+            if (r->fail)
+                break;
+            if (t >= (uint32_t)m->ntypes ||
+                m->types[t].kind != 0) {
+                wv_fail(v, "unknown type");
+                break;
+            }
+            ct = &m->types[t];
+            if (op == 0x15) {
+                int j, same =
+                    ct->nresults == ft->nresults;
+                for (j = 0; same && j < ct->nresults; j++)
+                    if (!wasm_subtype(ct->results[j],
+                                      ft->results[j]))
+                        same = 0;
+                if (!same) {
+                    wv_fail(v,
+                        "return_call_ref result mismatch");
+                    break;
+                }
+            }
+            wv_pop_expect(v, WT_FUNCREF);
+            wv_pop_many(v, ct->params, ct->nparams);
+            if (op == 0x14) {
+                wv_push_many(v, ct->results, ct->nresults);
+                wv_emit(v, op, (uint16_t)ct->nparams,
+                        (int32_t)t, 0, 0);
+            } else {
+                wv_emit(v, op, (uint16_t)ct->nparams,
+                        (int32_t)t, 0, 0);
+                wv_unreachable(v);
+            }
+            break;
+        }
+        case 0xd3: /* ref.eq */
+            wv_pop_expect(v, WT_EQREF);
+            wv_pop_expect(v, WT_EQREF);
+            wv_push(v, WT_I32);
+            wv_emit(v, op, 0, 0, 0, 0);
+            break;
+        case 0xd4: { /* ref.as_non_null */
+            uint8_t t = wv_pop(v);
+            if (t != WT_UNKNOWN && !wasm_is_ref(t))
+                wv_fail(v, "ref.as_non_null on non-reference");
+            wv_push(v, t);
+            wv_emit(v, op, 0, 0, 0, 0);
+            break;
+        }
+        case 0xd5: case 0xd6: { /* br_on_null / br_on_non_null */
+            uint32_t depth = wr_u32leb(r);
+            uint8_t rt;
+            WCtrl *c;
+            int arity;
+            if (r->fail)
+                break;
+            rt = wv_pop(v);
+            if (rt != WT_UNKNOWN && !wasm_is_ref(rt))
+                wv_fail(v, "br_on_null on non-reference");
+            c = wv_ctrl_at(v, (int)depth);
+            if (!c)
+                break;
+            arity = wv_label_arity(c);
+            if (op == 0xd6) {
+                /* label carries [..., ref] */
+                if (arity < 1) {
+                    wv_fail(v, "br_on_non_null arity");
+                    break;
+                }
+                if (rt != WT_UNKNOWN &&
+                    !wasm_subtype(rt,
+                        wv_label_types(c)[arity - 1]))
+                    wv_fail(v, "br_on_non_null type mismatch");
+                wv_pop_many(v, wv_label_types(c), arity - 1);
+                wv_push_many(v, wv_label_types(c), arity - 1);
+            } else {
+                wv_pop_many(v, wv_label_types(c), arity);
+                wv_push_many(v, wv_label_types(c), arity);
+            }
+            if (c->op == 0x03) {
+                wv_emit(v, (uint16_t)op, (uint16_t)arity,
+                        c->instr_pc + 1,
+                        c->height + arity, 0);
+            } else if (c->instr_pc < 0) {
+                wv_emit(v, (uint16_t)op, (uint16_t)arity,
+                        -2, arity, 0);
+            } else {
+                pc = wv_emit(v, (uint16_t)op,
+                             (uint16_t)arity, -1,
+                             c->height + arity, 0);
+                wp_add(v, &patches, pc, c->instr_pc);
+            }
+            if (op == 0xd5)
+                wv_push(v, rt); /* non-null fallthrough */
+            break;
+        }
+        case 0xfb: { /* GC prefix */
+            uint32_t sub = wr_u32leb(r);
+            if (r->fail)
+                break;
+            if (sub == 20 || sub == 21 ||   /* ref.test */
+                sub == 22 || sub == 23) {   /* ref.cast */
+                int exact = 0;
+                int64_t ht = wr_heaptype(r, &exact);
+                uint8_t dst, actual;
+                int cat;
+                if (r->fail ||
+                    wasm_fold_heaptype(m, ht, &dst)) {
+                    wv_fail(v, "unsupported heap type");
+                    break;
+                }
+                actual = wv_pop(v);
+                if (actual != WT_UNKNOWN &&
+                    !wasm_is_ref(actual))
+                    wv_fail(v, "ref.test/cast on "
+                               "non-reference");
+                cat = (actual == WT_FUNCREF ||
+                       actual == WT_NULLFUNCREF) ? 1 :
+                      (actual == WT_EXTERNREF ||
+                       actual == WT_NULLEXTERNREF) ? 2 :
+                      (actual == WT_EXNREF ||
+                       actual == WT_NULLEXNREF) ? 3 : 0;
+                wv_push(v, sub < 22 ? WT_I32 : dst);
+                pc = wv_emit(v, WOP_FB, (uint16_t)sub,
+                             0, 0, (uint64_t)ht);
+                v->code[pc].immhi =
+                    (uint64_t)cat | ((uint64_t)exact << 8);
+            } else if (sub == 24 || sub == 25) {
+                /* br_on_cast / br_on_cast_fail */
+                uint32_t flags = wr_u8(r);
+                uint32_t depth = wr_u32leb(r);
+                int src_exact = 0, dst_exact = 0;
+                int64_t src_ht =
+                    wr_heaptype(r, &src_exact);
+                int64_t dst_ht =
+                    wr_heaptype(r, &dst_exact);
+                uint8_t src_t, dst_t, actual;
+                WCtrl *c;
+                int arity, cat;
+                if (r->fail || flags > 3 ||
+                    wasm_fold_heaptype(m, src_ht, &src_t) ||
+                    wasm_fold_heaptype(m, dst_ht, &dst_t)) {
+                    wv_fail(v, "invalid br_on_cast");
+                    break;
+                }
+                actual = wv_pop(v);
+                if (actual != WT_UNKNOWN &&
+                    !wasm_is_ref(actual))
+                    wv_fail(v, "br_on_cast on non-reference");
+                cat = (actual == WT_FUNCREF ||
+                       actual == WT_NULLFUNCREF) ? 1 :
+                      (actual == WT_EXTERNREF ||
+                       actual == WT_NULLEXTERNREF) ? 2 :
+                      (actual == WT_EXNREF ||
+                       actual == WT_NULLEXNREF) ? 3 : 0;
+                c = wv_ctrl_at(v, (int)depth);
+                if (!c)
+                    break;
+                arity = wv_label_arity(c);
+                if (arity < 1) {
+                    wv_fail(v, "br_on_cast arity");
+                    break;
+                }
+                wv_pop_many(v, wv_label_types(c), arity - 1);
+                wv_push_many(v, wv_label_types(c), arity - 1);
+                if (c->op == 0x03) {
+                    pc = wv_emit(v, WOP_FB, (uint16_t)sub,
+                                 c->instr_pc + 1,
+                                 c->height + arity,
+                                 (uint64_t)dst_ht);
+                } else if (c->instr_pc < 0) {
+                    pc = wv_emit(v, WOP_FB, (uint16_t)sub,
+                                 -2, arity,
+                                 (uint64_t)dst_ht);
+                } else {
+                    pc = wv_emit(v, WOP_FB, (uint16_t)sub,
+                                 -1, c->height + arity,
+                                 (uint64_t)dst_ht);
+                    wp_add(v, &patches, pc, c->instr_pc);
+                }
+                v->code[pc].immhi =
+                    (uint64_t)flags | ((uint64_t)cat << 8) |
+                    ((uint64_t)(uint16_t)arity << 16) |
+                    ((uint64_t)dst_exact << 32);
+                /* fallthrough keeps the reference */
+                wv_push(v, sub == 24 ? src_t : dst_t);
+            } else if (sub == 26) { /* any.convert_extern */
+                wv_pop_expect(v, WT_EXTERNREF);
+                wv_push(v, WT_ANYREF);
+                wv_emit(v, WOP_FB, 26, 0, 0, 0);
+            } else if (sub == 27) { /* extern.convert_any */
+                wv_pop_expect(v, WT_ANYREF);
+                wv_push(v, WT_EXTERNREF);
+                wv_emit(v, WOP_FB, 27, 0, 0, 0);
+            } else if (sub == 28) { /* ref.i31 */
+                wv_pop_expect(v, WT_I32);
+                wv_push(v, WT_I31REF);
+                wv_emit(v, WOP_FB, 28, 0, 0, 0);
+            } else if (sub == 29 || sub == 30) {
+                /* i31.get_s / i31.get_u */
+                wv_pop_expect(v, WT_I31REF);
+                wv_push(v, WT_I32);
+                wv_emit(v, WOP_FB, (uint16_t)sub, 0, 0, 0);
+            } else if (sub <= 5) { /* struct ops */
+                uint32_t t = wr_u32leb(r);
+                const WasmFuncType *ct;
+                if (r->fail || t >= (uint32_t)m->ntypes ||
+                    m->types[t].kind != 1) {
+                    wv_fail(v, "invalid struct type");
+                    break;
+                }
+                ct = &m->types[t];
+                if (sub == 0) { /* struct.new */
+                    int j;
+                    for (j = ct->nparams - 1; j >= 0; j--)
+                        wv_pop_expect(v, wasm_storage_val(
+                                             ct->params[j]));
+                    wv_push(v, WT_STRUCTREF);
+                    wv_emit(v, WOP_FB, 0, (int32_t)t, 0, 0);
+                } else if (sub == 1) { /* new_default */
+                    wv_push(v, WT_STRUCTREF);
+                    wv_emit(v, WOP_FB, 1, (int32_t)t, 0, 0);
+                } else {
+                    uint32_t f = wr_u32leb(r);
+                    if (r->fail ||
+                        f >= (uint32_t)ct->nparams) {
+                        wv_fail(v, "unknown field");
+                        break;
+                    }
+                    if (sub == 5) { /* struct.set */
+                        if (!ct->field_mut[f])
+                            wv_fail(v, "field is immutable");
+                        wv_pop_expect(v, wasm_storage_val(
+                                             ct->params[f]));
+                        wv_pop_expect(v, WT_STRUCTREF);
+                        wv_emit(v, WOP_FB, 5, (int32_t)t,
+                                (int32_t)f, 0);
+                    } else { /* struct.get[_s|_u] */
+                        wv_pop_expect(v, WT_STRUCTREF);
+                        wv_push(v, wasm_storage_val(
+                                       ct->params[f]));
+                        wv_emit(v, WOP_FB, (uint16_t)sub,
+                                (int32_t)t, (int32_t)f, 0);
+                    }
+                }
+            } else if (sub == 15) { /* array.len */
+                wv_pop_expect(v, WT_ARRAYREF);
+                wv_push(v, WT_I32);
+                wv_emit(v, WOP_FB, 15, 0, 0, 0);
+            } else if (sub >= 6 && sub <= 19) {
+                /* array ops */
+                uint32_t t = wr_u32leb(r);
+                const WasmFuncType *ct;
+                uint8_t et;
+                if (r->fail || t >= (uint32_t)m->ntypes ||
+                    m->types[t].kind != 2) {
+                    wv_fail(v, "invalid array type");
+                    break;
+                }
+                ct = &m->types[t];
+                et = wasm_storage_val(ct->params[0]);
+                if (sub == 6) { /* array.new */
+                    wv_pop_expect(v, WT_I32);
+                    wv_pop_expect(v, et);
+                    wv_push(v, WT_ARRAYREF);
+                    wv_emit(v, WOP_FB, 6, (int32_t)t, 0, 0);
+                } else if (sub == 7) { /* new_default */
+                    wv_pop_expect(v, WT_I32);
+                    wv_push(v, WT_ARRAYREF);
+                    wv_emit(v, WOP_FB, 7, (int32_t)t, 0, 0);
+                } else if (sub == 8) { /* new_fixed */
+                    uint32_t cnt = wr_u32leb(r), j;
+                    if (r->fail || cnt > 100000) {
+                        wv_fail(v, "invalid array size");
+                        break;
+                    }
+                    for (j = 0; j < cnt; j++)
+                        wv_pop_expect(v, et);
+                    wv_push(v, WT_ARRAYREF);
+                    wv_emit(v, WOP_FB, 8, (int32_t)t,
+                            (int32_t)cnt, 0);
+                } else if (sub == 9 || sub == 18) {
+                    /* new_data / init_data */
+                    uint32_t d = wr_u32leb(r);
+                    if (r->fail || !m->has_datacount ||
+                        d >= m->datacount) {
+                        wv_fail(v, "unknown data segment");
+                        break;
+                    }
+                    if (wasm_is_ref(ct->params[0])) {
+                        wv_fail(v, "array.new_data on "
+                                   "reference element");
+                        break;
+                    }
+                    if (sub == 9) {
+                        wv_pop_expect(v, WT_I32);
+                        wv_pop_expect(v, WT_I32);
+                        wv_push(v, WT_ARRAYREF);
+                    } else {
+                        if (!ct->field_mut[0])
+                            wv_fail(v, "array is immutable");
+                        wv_pop_expect(v, WT_I32);
+                        wv_pop_expect(v, WT_I32);
+                        wv_pop_expect(v, WT_I32);
+                        wv_pop_expect(v, WT_ARRAYREF);
+                    }
+                    wv_emit(v, WOP_FB, (uint16_t)sub,
+                            (int32_t)t, (int32_t)d, 0);
+                } else if (sub == 10 || sub == 19) {
+                    /* new_elem / init_elem */
+                    uint32_t e = wr_u32leb(r);
+                    if (r->fail || e >= (uint32_t)m->nelems) {
+                        wv_fail(v, "unknown elem segment");
+                        break;
+                    }
+                    if (sub == 10) {
+                        wv_pop_expect(v, WT_I32);
+                        wv_pop_expect(v, WT_I32);
+                        wv_push(v, WT_ARRAYREF);
+                    } else {
+                        if (!ct->field_mut[0])
+                            wv_fail(v, "array is immutable");
+                        wv_pop_expect(v, WT_I32);
+                        wv_pop_expect(v, WT_I32);
+                        wv_pop_expect(v, WT_I32);
+                        wv_pop_expect(v, WT_ARRAYREF);
+                    }
+                    wv_emit(v, WOP_FB, (uint16_t)sub,
+                            (int32_t)t, (int32_t)e, 0);
+                } else if (sub >= 11 && sub <= 13) {
+                    /* array.get[_s|_u] */
+                    wv_pop_expect(v, WT_I32);
+                    wv_pop_expect(v, WT_ARRAYREF);
+                    wv_push(v, et);
+                    wv_emit(v, WOP_FB, (uint16_t)sub,
+                            (int32_t)t, 0, 0);
+                } else if (sub == 14) { /* array.set */
+                    if (!ct->field_mut[0])
+                        wv_fail(v, "array is immutable");
+                    wv_pop_expect(v, et);
+                    wv_pop_expect(v, WT_I32);
+                    wv_pop_expect(v, WT_ARRAYREF);
+                    wv_emit(v, WOP_FB, 14, (int32_t)t, 0, 0);
+                } else if (sub == 16) { /* array.fill */
+                    if (!ct->field_mut[0])
+                        wv_fail(v, "array is immutable");
+                    wv_pop_expect(v, WT_I32);
+                    wv_pop_expect(v, et);
+                    wv_pop_expect(v, WT_I32);
+                    wv_pop_expect(v, WT_ARRAYREF);
+                    wv_emit(v, WOP_FB, 16, (int32_t)t, 0, 0);
+                } else if (sub == 17) { /* array.copy */
+                    uint32_t t2 = wr_u32leb(r);
+                    if (r->fail ||
+                        t2 >= (uint32_t)m->ntypes ||
+                        m->types[t2].kind != 2) {
+                        wv_fail(v, "invalid array type");
+                        break;
+                    }
+                    if (!ct->field_mut[0])
+                        wv_fail(v, "array is immutable");
+                    wv_pop_expect(v, WT_I32);
+                    wv_pop_expect(v, WT_I32);
+                    wv_pop_expect(v, WT_ARRAYREF);
+                    wv_pop_expect(v, WT_I32);
+                    wv_pop_expect(v, WT_ARRAYREF);
+                    wv_emit(v, WOP_FB, 17, (int32_t)t,
+                            (int32_t)t2, 0);
+                }
+            } else {
+                wv_fail(v, "unsupported GC opcode");
+            }
             break;
         }
         case 0xfc: { /* misc prefix */
@@ -2305,7 +2841,7 @@ static int wasm_validate_func(WasmModule *m, WasmFunc *fn,
                     } else
                         et = m->def_tables[t - m->nimp_tables]
                                  .elem_type;
-                    if (et != m->elems[e].elem_type) {
+                    if (!wasm_subtype(m->elems[e].elem_type, et)) {
                         wv_fail(v, "elem segment type mismatch");
                         break;
                     }
@@ -2615,24 +3151,65 @@ static uint32_t wp_count(WParse *p, WReader *r, const char *what)
     }
     return n;
 }
-/* heap type -> our ref type; typed function references
- * collapse to funcref (execution-identical; subtyping of
- * distinct type indices is not distinguished) */
+/* heap type -> folded ref type: concrete types fold by
+ * target kind (struct/array/func); abstract heap types
+ * map to their shorthand ref type.  Returns 0 ok. */
+static int wasm_fold_heaptype(WasmModule *m, int64_t ht,
+                              uint8_t *out)
+{
+    if (ht >= 0) {
+        if (ht >= m->ntypes)
+            return -1;
+        *out = m->types[ht].kind == 1 ? WT_STRUCTREF :
+               m->types[ht].kind == 2 ? WT_ARRAYREF :
+                                        WT_FUNCREF;
+        return 0;
+    }
+    switch ((int)ht) {
+    case -16: *out = WT_FUNCREF; return 0;
+    case -17: *out = WT_EXTERNREF; return 0;
+    case -18: *out = WT_ANYREF; return 0;
+    case -19: *out = WT_EQREF; return 0;
+    case -20: *out = WT_I31REF; return 0;
+    case -21: *out = WT_STRUCTREF; return 0;
+    case -22: *out = WT_ARRAYREF; return 0;
+    case -23: *out = WT_EXNREF; return 0;
+    case -15: *out = WT_NULLREF; return 0;
+    case -14: *out = WT_NULLEXTERNREF; return 0;
+    case -13: *out = WT_NULLFUNCREF; return 0;
+    case -12: *out = WT_NULLEXNREF; return 0;
+    default: return -1;
+    }
+}
 static int wp_heaptype(WParse *p, WReader *r, uint8_t *out)
 {
-    int64_t ht = wr_sleb(r, 33);
-    if (r->fail) {
-        wp_fail(p, "malformed heap type");
+    int64_t ht = wr_heaptype(r, 0);
+    if (r->fail || wasm_fold_heaptype(p->m, ht, out)) {
+        wp_fail(p, "unsupported heap type");
         return -1;
     }
-    if (ht == -16 || ht >= 0)
-        *out = WT_FUNCREF;
-    else if (ht == -17)
-        *out = WT_EXTERNREF;
-    else if (ht == -23)
-        *out = WT_EXNREF;
-    else {
-        wp_fail(p, "unsupported heap type");
+    return 0;
+}
+static int wp_valtype(WParse *p, WReader *r, uint8_t *out);
+static int wp_storagetype(WParse *p, WReader *r,
+                          uint8_t *out, uint8_t *mut)
+{
+    uint32_t t = wr_u8(r);
+    if (r->fail) {
+        wp_fail(p, "invalid storage type");
+        return -1;
+    }
+    if (t == WT_I8 || t == WT_I16) {
+        *out = (uint8_t)t;
+    } else {
+        /* rewind one byte and read as value type */
+        r->p--;
+        if (wp_valtype(p, r, out))
+            return -1;
+    }
+    *mut = (uint8_t)wr_u8(r);
+    if (r->fail || *mut > 1) {
+        wp_fail(p, "invalid field mutability");
         return -1;
     }
     return 0;
@@ -2703,10 +3280,10 @@ static int wp_limits(WParse *p, WReader *r, uint32_t *min,
 static int wp_const_expr(WParse *p, WReader *r, uint8_t expect)
 {
     WasmModule *m = p->m;
-    uint8_t stack[16];
+    uint8_t stack[64];
     int sp = 0, nops = 0;
     struct { uint8_t op; uint64_t v; uint64_t vhi;
-             int index; } ops[16];
+             int index; } ops[64];
     for (;;) {
         uint32_t op = wr_u8(r);
         if (r->fail) {
@@ -2715,7 +3292,7 @@ static int wp_const_expr(WParse *p, WReader *r, uint8_t expect)
         }
         if (op == 0x0b)
             break;
-        if (nops >= 16) {
+        if (nops >= 64) {
             wp_fail(p, "constant expression too long");
             return -1;
         }
@@ -2825,6 +3402,125 @@ static int wp_const_expr(WParse *p, WReader *r, uint8_t expect)
             sp--;
             break;
         }
+        case 0xfb: { /* GC const ops */
+            uint32_t sub = wr_u32leb(r);
+            if (r->fail) {
+                wp_fail(p, "malformed constant expression");
+                return -1;
+            }
+            ops[nops].v = sub;
+            if (sub == 0 || sub == 1) { /* struct.new[_default] */
+                uint32_t t = wr_u32leb(r);
+                const WasmFuncType *ct;
+                int j;
+                if (r->fail || t >= (uint32_t)m->ntypes ||
+                    m->types[t].kind != 1) {
+                    wp_fail(p, "invalid struct type");
+                    return -1;
+                }
+                ct = &m->types[t];
+                ops[nops].index = (int)t;
+                if (sub == 0) {
+                    if (sp < ct->nparams) {
+                        wp_fail(p,
+                            "constant expression type mismatch");
+                        return -1;
+                    }
+                    for (j = ct->nparams - 1; j >= 0; j--)
+                        if (!wasm_subtype(
+                                stack[--sp],
+                                wasm_storage_val(
+                                    ct->params[j]))) {
+                            wp_fail(p, "constant expression "
+                                       "type mismatch");
+                            return -1;
+                        }
+                }
+                stack[sp++] = WT_STRUCTREF;
+            } else if (sub == 8) { /* array.new_fixed */
+                uint32_t t = wr_u32leb(r);
+                uint32_t cnt = wr_u32leb(r);
+                const WasmFuncType *ct;
+                uint32_t j;
+                if (r->fail || t >= (uint32_t)m->ntypes ||
+                    m->types[t].kind != 2 || cnt > 60) {
+                    wp_fail(p, "invalid array type");
+                    return -1;
+                }
+                ct = &m->types[t];
+                ops[nops].index = (int)t;
+                ops[nops].vhi = cnt;
+                if (sp < (int)cnt) {
+                    wp_fail(p,
+                        "constant expression type mismatch");
+                    return -1;
+                }
+                for (j = 0; j < cnt; j++)
+                    if (!wasm_subtype(
+                            stack[--sp],
+                            wasm_storage_val(ct->params[0]))) {
+                        wp_fail(p, "constant expression "
+                                   "type mismatch");
+                        return -1;
+                    }
+                stack[sp++] = WT_ARRAYREF;
+            } else if (sub == 6 || sub == 7) {
+                /* array.new / array.new_default */
+                uint32_t t = wr_u32leb(r);
+                const WasmFuncType *ct;
+                if (r->fail || t >= (uint32_t)m->ntypes ||
+                    m->types[t].kind != 2) {
+                    wp_fail(p, "invalid array type");
+                    return -1;
+                }
+                ct = &m->types[t];
+                ops[nops].index = (int)t;
+                if (sp < 1 || stack[sp - 1] != WT_I32) {
+                    wp_fail(p,
+                        "constant expression type mismatch");
+                    return -1;
+                }
+                sp--;
+                if (sub == 6) {
+                    if (sp < 1 || !wasm_subtype(
+                            stack[sp - 1],
+                            wasm_storage_val(ct->params[0]))) {
+                        wp_fail(p, "constant expression "
+                                   "type mismatch");
+                        return -1;
+                    }
+                    sp--;
+                }
+                stack[sp++] = WT_ARRAYREF;
+            } else if (sub == 28) { /* ref.i31 */
+                if (sp < 1 || stack[sp - 1] != WT_I32) {
+                    wp_fail(p,
+                        "constant expression type mismatch");
+                    return -1;
+                }
+                stack[sp - 1] = WT_I31REF;
+            } else if (sub == 26) { /* any.convert_extern */
+                if (sp < 1 ||
+                    !wasm_subtype(stack[sp - 1], WT_EXTERNREF)) {
+                    wp_fail(p,
+                        "constant expression type mismatch");
+                    return -1;
+                }
+                stack[sp - 1] = WT_ANYREF;
+            } else if (sub == 27) { /* extern.convert_any */
+                if (sp < 1 ||
+                    !wasm_subtype(stack[sp - 1], WT_ANYREF)) {
+                    wp_fail(p,
+                        "constant expression type mismatch");
+                    return -1;
+                }
+                stack[sp - 1] = WT_EXTERNREF;
+            } else {
+                wp_fail(p, "invalid constant expression");
+                return -1;
+            }
+            break;
+        }
         default:
             wp_fail(p, "invalid constant expression");
             return -1;
@@ -2839,7 +3535,7 @@ static int wp_const_expr(WParse *p, WReader *r, uint8_t expect)
         wp_fail(p, "constant expression type mismatch");
         return -1;
     }
-    if (expect && stack[0] != expect) {
+    if (expect && !wasm_subtype(stack[0], expect)) {
         wp_fail(p, "constant expression type mismatch");
         return -1;
     }
@@ -2875,6 +3571,172 @@ static int wp_const_expr(WParse *p, WReader *r, uint8_t expect)
         m->nconst_exprs++;
         return idx;
     }
+}
+
+/* ---- type section: rec/sub/struct/array/func ----
+ * Two passes: a scan pass records each type's kind
+ * (concrete heap types fold by target kind, and a
+ * rec group may forward-reference its own members),
+ * then the parse pass fills the definitions. */
+static int wp_skip_valtype(WReader *r)
+{
+    uint32_t t = wr_u8(r);
+    if (r->fail)
+        return -1;
+    if (t == 0x63 || t == 0x64)
+        (void)wr_heaptype(r, 0);
+    return r->fail ? -1 : 0;
+}
+static int wp_skip_fieldtype(WReader *r)
+{
+    uint32_t t = wr_u8(r);
+    if (r->fail)
+        return -1;
+    if (t != WT_I8 && t != WT_I16) {
+        r->p--;
+        if (wp_skip_valtype(r))
+            return -1;
+    }
+    (void)wr_u8(r); /* mutability */
+    return r->fail ? -1 : 0;
+}
+/* scan one subtype; returns kind 0/1/2 or -1 */
+static int wp_scan_subtype(WReader *r)
+{
+    uint32_t form = wr_u8(r), n, i;
+    if (r->fail)
+        return -1;
+    if (form == 0x50 || form == 0x4f) { /* sub [final] */
+        n = wr_u32leb(r);
+        if (r->fail || n > 1024)
+            return -1;
+        for (i = 0; i < n; i++)
+            (void)wr_u32leb(r);
+        if (r->fail)
+            return -1;
+        form = wr_u8(r);
+        if (r->fail)
+            return -1;
+    }
+    if (form == 0x5f) { /* struct */
+        n = wr_u32leb(r);
+        if (r->fail || n > 100000)
+            return -1;
+        for (i = 0; i < n; i++)
+            if (wp_skip_fieldtype(r))
+                return -1;
+        return 1;
+    }
+    if (form == 0x5e) { /* array */
+        return wp_skip_fieldtype(r) ? -1 : 2;
+    }
+    if (form == 0x60) { /* func */
+        int k;
+        for (k = 0; k < 2; k++) {
+            n = wr_u32leb(r);
+            if (r->fail || n > 100000)
+                return -1;
+            for (i = 0; i < n; i++)
+                if (wp_skip_valtype(r))
+                    return -1;
+        }
+        return 0;
+    }
+    return -1;
+}
+/* parse one subtype into m->types[idx] (kind preset) */
+static int wp_parse_subtype(WParse *p, WReader *r, int idx)
+{
+    WasmFuncType *t = &p->m->types[idx];
+    uint32_t form = wr_u8(r), n, i;
+    t->super_idx = -1;
+    if (r->fail) {
+        wp_fail(p, "malformed type");
+        return -1;
+    }
+    if (form == 0x50 || form == 0x4f) {
+        n = wr_u32leb(r);
+        if (r->fail || n > 1024) {
+            wp_fail(p, "malformed subtype");
+            return -1;
+        }
+        for (i = 0; i < n; i++) {
+            uint32_t sup = wr_u32leb(r);
+            if (r->fail || sup >= (uint32_t)p->m->ntypes) {
+                wp_fail(p, "unknown supertype");
+                return -1;
+            }
+            if (i == 0)
+                t->super_idx = (int)sup;
+        }
+        form = wr_u8(r);
+        if (r->fail) {
+            wp_fail(p, "malformed type");
+            return -1;
+        }
+    }
+    if (form == 0x5f) { /* struct */
+        n = wp_count(p, r, "fields");
+        if (p->fail)
+            return -1;
+        if (n > 10000) {
+            wp_fail(p, "too many fields");
+            return -1;
+        }
+        t->params = (uint8_t *)wasm_calloc(n, 1);
+        t->field_mut = (uint8_t *)wasm_calloc(n, 1);
+        t->nparams = (int)n;
+        if (n && (!t->params || !t->field_mut)) {
+            wp_fail(p, "out of memory");
+            return -1;
+        }
+        for (i = 0; i < n; i++)
+            if (wp_storagetype(p, r, &t->params[i],
+                               &t->field_mut[i]))
+                return -1;
+        return 0;
+    }
+    if (form == 0x5e) { /* array */
+        t->params = (uint8_t *)wasm_calloc(1, 1);
+        t->field_mut = (uint8_t *)wasm_calloc(1, 1);
+        t->nparams = 1;
+        if (!t->params || !t->field_mut) {
+            wp_fail(p, "out of memory");
+            return -1;
+        }
+        return wp_storagetype(p, r, &t->params[0],
+                              &t->field_mut[0]);
+    }
+    if (form == 0x60) { /* func */
+        uint32_t np_, nr, j;
+        np_ = wp_count(p, r, "params");
+        if (p->fail)
+            return -1;
+        if (np_ > 10000) {
+            wp_fail(p, "too many params");
+            return -1;
+        }
+        t->params = (uint8_t *)wasm_calloc(np_, 1);
+        t->nparams = (int)np_;
+        for (j = 0; j < np_; j++)
+            if (wp_valtype(p, r, &t->params[j]))
+                return -1;
+        nr = wp_count(p, r, "results");
+        if (p->fail)
+            return -1;
+        if (nr > 10000) {
+            wp_fail(p, "too many results");
+            return -1;
+        }
+        t->results = (uint8_t *)wasm_calloc(nr, 1);
+        t->nresults = (int)nr;
+        for (j = 0; j < nr; j++)
+            if (wp_valtype(p, r, &t->results[j]))
+                return -1;
+        return 0;
+    }
+    wp_fail(p, "unsupported type form");
+    return -1;
 }
 
 static WasmModule *wasm_module_compile(const uint8_t *bytes,
@@ -2973,46 +3835,73 @@ static WasmModule *wasm_module_compile(const uint8_t *bytes,
             s.p = s.end;
             break;
         }
-        case 1: { /* types */
+        case 1: { /* types (rec/sub/struct/array/func) */
             uint32_t n = wp_count(&p, &s, "types"), i;
+            WReader scan = s;
+            int total = 0, idx;
+            int *kinds = 0;
             if (p.fail) break;
+            /* scan pass: count + kinds */
+            for (i = 0; i < n && !scan.fail; i++) {
+                WReader save = scan;
+                if (wr_u8(&scan) == 0x4e) { /* rec group */
+                    uint32_t cnt = wr_u32leb(&scan), j;
+                    if (scan.fail || cnt > 100000)
+                        break;
+                    for (j = 0; j < cnt; j++) {
+                        int k = wp_scan_subtype(&scan);
+                        if (k < 0) { scan.fail = 1; break; }
+                        kinds = (int *)realloc(
+                            kinds, (size_t)(total + 1) *
+                                       sizeof(int));
+                        if (!kinds) { scan.fail = 1; break; }
+                        kinds[total++] = k;
+                    }
+                } else {
+                    int k;
+                    scan = save;
+                    k = wp_scan_subtype(&scan);
+                    if (k < 0) { scan.fail = 1; break; }
+                    kinds = (int *)realloc(
+                        kinds, (size_t)(total + 1) *
+                                   sizeof(int));
+                    if (!kinds) { scan.fail = 1; break; }
+                    kinds[total++] = k;
+                }
+            }
+            if (scan.fail) {
+                free(kinds);
+                wp_fail(&p, "malformed type section");
+                break;
+            }
             m->types = (WasmFuncType *)wasm_calloc(
-                n, sizeof(WasmFuncType));
-            if (!m->types) { wp_fail(&p, "out of memory"); break; }
-            m->ntypes = (int)n;
+                total, sizeof(WasmFuncType));
+            if (!m->types && total) {
+                free(kinds);
+                wp_fail(&p, "out of memory");
+                break;
+            }
+            m->ntypes = total;
+            for (idx = 0; idx < total; idx++) {
+                m->types[idx].kind = kinds[idx];
+                m->types[idx].super_idx = -1;
+            }
+            free(kinds);
+            idx = 0;
             for (i = 0; i < n && !p.fail; i++) {
-                uint32_t np_, nr, j;
-                if (wr_u8(&s) != 0x60) {
-                    wp_fail(&p, "unsupported type form");
-                    break;
-                }
-                np_ = wp_count(&p, &s, "params");
-                if (p.fail) break;
-                if (np_ > 10000) {
-                    wp_fail(&p, "too many params");
-                    break;
-                }
-                m->types[i].params =
-                    (uint8_t *)wasm_calloc(np_, 1);
-                m->types[i].nparams = (int)np_;
-                for (j = 0; j < np_; j++)
-                    if (wp_valtype(&p, &s,
-                                   &m->types[i].params[j]))
+                WReader save = s;
+                if (wr_u8(&s) == 0x4e) {
+                    uint32_t cnt = wr_u32leb(&s), j;
+                    if (s.fail) {
+                        wp_fail(&p, "malformed rec group");
                         break;
-                if (p.fail) break;
-                nr = wp_count(&p, &s, "results");
-                if (p.fail) break;
-                if (nr > 10000) {
-                    wp_fail(&p, "too many results");
-                    break;
+                    }
+                    for (j = 0; j < cnt && !p.fail; j++)
+                        wp_parse_subtype(&p, &s, idx++);
+                } else {
+                    s = save;
+                    wp_parse_subtype(&p, &s, idx++);
                 }
-                m->types[i].results =
-                    (uint8_t *)wasm_calloc(nr, 1);
-                m->types[i].nresults = (int)nr;
-                for (j = 0; j < nr; j++)
-                    if (wp_valtype(&p, &s,
-                                   &m->types[i].results[j]))
-                        break;
             }
             break;
         }
@@ -3035,7 +3924,8 @@ static WasmModule *wasm_module_compile(const uint8_t *bytes,
                 switch (im->kind) {
                 case 0: {
                     uint32_t t = wr_u32leb(&s);
-                    if (s.fail || t >= (uint32_t)m->ntypes) {
+                    if (s.fail || t >= (uint32_t)m->ntypes ||
+                        m->types[t].kind != 0) {
                         wp_fail(&p, "unknown import type");
                         break;
                     }
@@ -3068,6 +3958,7 @@ static WasmModule *wasm_module_compile(const uint8_t *bytes,
                     uint32_t t = wr_u32leb(&s);
                     if (s.fail || attr != 0 ||
                         t >= (uint32_t)m->ntypes ||
+                        m->types[t].kind != 0 ||
                         m->types[t].nresults != 0) {
                         wp_fail(&p, "invalid tag import");
                         break;
@@ -3137,7 +4028,8 @@ static WasmModule *wasm_module_compile(const uint8_t *bytes,
             }
             for (i = 0; i < n; i++) {
                 uint32_t t = wr_u32leb(&s);
-                if (s.fail || t >= (uint32_t)m->ntypes) {
+                if (s.fail || t >= (uint32_t)m->ntypes ||
+                    m->types[t].kind != 0) {
                     wp_fail(&p, "unknown function type");
                     break;
                 }
@@ -3202,6 +4094,7 @@ static WasmModule *wasm_module_compile(const uint8_t *bytes,
                 uint32_t t = wr_u32leb(&s);
                 if (s.fail || attr != 0 ||
                     t >= (uint32_t)m->ntypes ||
+                    m->types[t].kind != 0 ||
                     m->types[t].nresults != 0) {
                     wp_fail(&p, "invalid tag");
                     break;
@@ -3369,7 +4262,7 @@ static WasmModule *wasm_module_compile(const uint8_t *bytes,
                         et = m->def_tables[seg->table -
                                            m->nimp_tables]
                                  .elem_type;
-                    if (et != seg->elem_type) {
+                    if (!wasm_subtype(seg->elem_type, et)) {
                         wp_fail(&p, "elem segment type mismatch");
                         break;
                     }
@@ -3400,8 +4293,11 @@ static WasmModule *wasm_module_compile(const uint8_t *bytes,
                             cnt, 8);
                         seg->expr_kinds = (int *)wasm_calloc(
                             cnt, sizeof(int));
+                        seg->expr_ce = (int *)wasm_calloc(
+                            cnt, sizeof(int));
                         if ((!seg->expr_vals ||
-                             !seg->expr_kinds) && cnt) {
+                             !seg->expr_kinds ||
+                             !seg->expr_ce) && cnt) {
                             wp_fail(&p, "out of memory");
                             break;
                         }
@@ -3410,6 +4306,7 @@ static WasmModule *wasm_module_compile(const uint8_t *bytes,
                                 &p, &s, seg->elem_type);
                             if (ce < 0)
                                 break;
+                            seg->expr_ce[j] = ce;
                             seg->expr_kinds[j] =
                                 m->const_exprs[ce].kind;
                             seg->expr_vals[j] =
@@ -3726,6 +4623,69 @@ static WSlot wasm_eval_const(WasmInstance *inst, int ce_idx)
             sp--;
             stack[sp - 1].lo *= stack[sp].lo;
             break;
+        case 0xfb: { /* GC const ops */
+            if (v == 0 || v == 1) { /* struct.new[_default] */
+                const WasmFuncType *ct =
+                    &m->types[index];
+                WasmGcObj *o = wasm_gc_new(1, m, index,
+                                           ct->nparams);
+                int j;
+                if (o && v == 0)
+                    for (j = ct->nparams - 1; j >= 0; j--) {
+                        o->fields[j] = stack[--sp];
+                        if (ct->params[j] == WT_I8)
+                            o->fields[j].lo &= 0xff;
+                        else if (ct->params[j] == WT_I16)
+                            o->fields[j].lo &= 0xffff;
+                    }
+                else if (v == 0)
+                    sp -= ct->nparams;
+                stack[sp].lo = (uint64_t)(uintptr_t)o;
+                stack[sp].hi = 0;
+                sp++;
+            } else if (v == 8) { /* array.new_fixed */
+                uint32_t cnt =
+                    (uint32_t)m->const_exprs[ce_idx]
+                        .ops[i].vhi;
+                WasmGcObj *o =
+                    wasm_gc_new(2, m, index, cnt);
+                uint32_t j;
+                if (o)
+                    for (j = cnt; j-- > 0;)
+                        o->fields[j] = stack[--sp];
+                else
+                    sp -= (int)cnt;
+                stack[sp].lo = (uint64_t)(uintptr_t)o;
+                stack[sp].hi = 0;
+                sp++;
+            } else if (v == 6 || v == 7) {
+                /* array.new / array.new_default */
+                uint32_t len = (uint32_t)stack[--sp].lo;
+                WasmGcObj *o = len <= (1u << 20)
+                    ? wasm_gc_new(2, m, index, len) : 0;
+                uint32_t j;
+                if (v == 6) {
+                    WSlot val = stack[--sp];
+                    if (o)
+                        for (j = 0; j < len; j++)
+                            o->fields[j] = val;
+                }
+                stack[sp].lo = (uint64_t)(uintptr_t)o;
+                stack[sp].hi = 0;
+                sp++;
+            } else if (v == 28) { /* ref.i31 */
+                stack[sp - 1].lo =
+                    ((stack[sp - 1].lo & 0x7fffffffu) << 1)
+                    | 1;
+            } else if (v == 26) { /* any.convert_extern */
+                stack[sp - 1].lo =
+                    wasm_gc_internalize(stack[sp - 1].lo);
+            } else if (v == 27) { /* extern.convert_any */
+                stack[sp - 1].lo =
+                    wasm_gc_externalize(stack[sp - 1].lo);
+            }
+            break;
+        }
         default: /* const / ref.null / v128.const */
             stack[sp].lo = v;
             stack[sp].hi = m->const_exprs[ce_idx].ops[i].vhi;
@@ -3770,6 +4730,8 @@ static WasmInstance *wasm_instantiate(WasmModule *m,
     inst->tags = (WasmTag **)wasm_calloc(
         m->ntags, sizeof(void *));
     inst->elem_dropped = (uint8_t *)wasm_calloc(m->nelems, 1);
+    inst->elem_vals = (uint64_t **)wasm_calloc(
+        m->nelems ? m->nelems : 1, sizeof(uint64_t *));
     inst->data_dropped = (uint8_t *)wasm_calloc(m->ndatas, 1);
     inst->vstack_cap = 65536;
     inst->vstack = (WSlot *)wasm_calloc(
@@ -3935,7 +4897,23 @@ static WasmInstance *wasm_instantiate(WasmModule *m,
             wasm_exn_ref((WasmExn *)(uintptr_t)val.lo);
         inst->globals[m->nimp_globals + i] = g;
     }
-    /* elem segments */
+    /* elem segments: items evaluated exactly once */
+    for (i = 0; i < m->nelems; i++) {
+        WasmSegment *seg = &m->elems[i];
+        int j;
+        inst->elem_vals[i] = (uint64_t *)wasm_calloc(
+            seg->count ? seg->count : 1, 8);
+        if (!inst->elem_vals[i]) {
+            wasm_err_set(err, WASM_ERR_NOMEM, "out of memory");
+            goto fail;
+        }
+        for (j = 0; j < seg->count; j++)
+            inst->elem_vals[i][j] =
+                seg->kind <= 3
+                    ? (uint64_t)(uintptr_t)
+                          inst->funcs[seg->funcs[j]]
+                    : wasm_eval_const(inst, seg->expr_ce[j]).lo;
+    }
     for (i = 0; i < m->nelems; i++) {
         WasmSegment *seg = &m->elems[i];
         int active = (seg->kind == 0 || seg->kind == 2 ||
@@ -3956,19 +4934,7 @@ static WasmInstance *wasm_instantiate(WasmModule *m,
                 goto fail;
             }
             for (j = 0; j < seg->count; j++) {
-                uint64_t val;
-                if (seg->kind <= 3) {
-                    val = (uint64_t)(uintptr_t)
-                        inst->funcs[seg->funcs[j]];
-                } else if (seg->expr_kinds[j] == 2) {
-                    val = (uint64_t)(uintptr_t)
-                        inst->funcs[(int)seg->expr_vals[j]];
-                } else if (seg->expr_kinds[j] == 1) {
-                    val = inst->globals
-                              [(int)seg->expr_vals[j]]->v;
-                } else {
-                    val = seg->expr_vals[j];
-                }
+                uint64_t val = inst->elem_vals[i][j];
                 if (t->elem_type == WT_FUNCREF) {
                     if (t->elems[off + j])
                         wasm_funcinst_unref(
@@ -4110,6 +5076,13 @@ static void wasm_instance_teardown(WasmInstance *inst)
     inst->handlers = 0;
     inst->htop = inst->hcap = 0;
     free(inst->elem_dropped);
+    if (inst->elem_vals) {
+        int i;
+        for (i = 0; i < inst->mod->nelems; i++)
+            free(inst->elem_vals[i]);
+        free(inst->elem_vals);
+        inst->elem_vals = 0;
+    }
     free(inst->data_dropped);
     free(inst->vstack);
     inst->elem_dropped = 0;
@@ -5256,6 +6229,423 @@ static int wasm_exec_host(WasmFuncInst *f,
     return rc;
 }
 
+/* ---------- GC execution ---------- */
+/* runtime type test: cat = operand category
+ * (0 GC value, 1 funcref, 2 externref, 3 exnref) */
+/* callee's declared type is a subtype of m->types[t]
+ * (same-module identity via super chain; cross-module
+ * falls back to folded structural equality, stated) */
+static int wasm_func_subtype_of(WasmFuncInst *f,
+                                WasmModule *m, int t)
+{
+    if (f->inst && f->inst->mod == m &&
+        f->funcidx >= 0 && f->funcidx < m->nfuncs) {
+        int ct = m->func_type_idx[f->funcidx], guard = 0;
+        while (ct >= 0 && guard++ < 10000) {
+            if (ct == t)
+                return 1;
+            ct = m->types[ct].super_idx;
+        }
+        return 0;
+    }
+    return wasm_type_equal(f->sig, &m->types[t]);
+}
+static int wasm_gc_test(WasmModule *m, uint64_t val, int cat,
+                        int64_t ht, int nullable, int exact)
+{
+    WasmGcObj *o;
+    if (!val)
+        return nullable;
+    if (ht >= 0) {
+        const WasmFuncType *ct;
+        if (ht >= m->ntypes)
+            return 0;
+        ct = &m->types[ht];
+        if (ct->kind == 0) { /* concrete func type */
+            WasmFuncInst *f;
+            if (cat != 1)
+                return 0;
+            f = (WasmFuncInst *)(uintptr_t)val;
+            (void)ct;
+            if (exact)
+                return f->inst && f->inst->mod == m &&
+                       f->funcidx >= 0 &&
+                       f->funcidx < m->nfuncs &&
+                       m->func_type_idx[f->funcidx] == (int)ht;
+            return wasm_func_subtype_of(f, m, (int)ht);
+        }
+        if (cat != 0 || wasm_gc_is_i31(val))
+            return 0;
+        o = (WasmGcObj *)(uintptr_t)val;
+        if (o->kind != ct->kind)
+            return 0;
+        if (o->mod != m)
+            return !exact; /* cross-module: kind match
+                              only, canonical equivalence
+                              not distinguished (stated) */
+        if (exact)
+            return o->type_idx == (int)ht;
+        {
+            int t = o->type_idx, guard = 0;
+            while (t >= 0 && guard++ < 10000) {
+                if (t == (int)ht)
+                    return 1;
+                t = m->types[t].super_idx;
+            }
+            return 0;
+        }
+    }
+    switch ((int)ht) {
+    case -18: /* any */
+        return cat == 0;
+    case -19: /* eq */
+        if (cat != 0)
+            return 0;
+        if (wasm_gc_is_i31(val))
+            return 1;
+        return ((WasmGcObj *)(uintptr_t)val)->kind <= 2;
+    case -20: /* i31 */
+        return cat == 0 && wasm_gc_is_i31(val);
+    case -21: /* struct */
+        return cat == 0 && !wasm_gc_is_i31(val) &&
+               ((WasmGcObj *)(uintptr_t)val)->kind == 1;
+    case -22: /* array */
+        return cat == 0 && !wasm_gc_is_i31(val) &&
+               ((WasmGcObj *)(uintptr_t)val)->kind == 2;
+    case -16: return cat == 1;   /* func */
+    case -17: return cat == 2;   /* extern */
+    case -23: return cat == 3;   /* exn */
+    default: return 0;           /* none/nofunc/... */
+    }
+}
+static uint64_t wasm_gc_pack(uint8_t storage, uint64_t v)
+{
+    if (storage == WT_I8)
+        return v & 0xff;
+    if (storage == WT_I16)
+        return v & 0xffff;
+    return v;
+}
+static int wasm_gc_elem_size(uint8_t storage)
+{
+    switch (storage) {
+    case WT_I8: return 1;
+    case WT_I16: return 2;
+    case WT_I32: case WT_F32: return 4;
+    case WT_I64: case WT_F64: return 8;
+    case WT_V128: return 16;
+    default: return 0;
+    }
+}
+static WasmGcObj *wasm_gc_array_new(WasmModule *m, int t,
+                                    uint32_t len,
+                                    WasmError *err)
+{
+    WasmGcObj *o;
+    if (len > (1u << 20)) {
+        wasm_trap(err, "array too large");
+        return 0;
+    }
+    o = wasm_gc_new(2, m, t, len);
+    if (!o)
+        wasm_trap(err, "out of memory");
+    return o;
+}
+/* execute one 0xFB instruction except br_on_cast[_fail]
+ * (handled in the frame for pc control) */
+static int wasm_gc_exec(WasmInstance *inst, WasmInstr *in,
+                        WSlot *stk, int *spp,
+                        WasmError *err)
+{
+    WasmModule *m = inst->mod;
+    int sub = in->aux;
+    int sp = *spp;
+    if (sub == 20 || sub == 21 || sub == 22 || sub == 23) {
+        int64_t ht = (int64_t)in->imm;
+        int nullable = (sub & 1) != 0;
+        int ok = wasm_gc_test(
+            m, stk[sp - 1].lo, (int)(in->immhi & 0xff), ht,
+            nullable, (int)((in->immhi >> 8) & 1));
+        if (sub < 22) { /* ref.test */
+            stk[sp - 1].lo = (uint64_t)ok;
+            stk[sp - 1].hi = 0;
+        } else if (!ok) { /* ref.cast */
+            return wasm_trap(err, "cast failure");
+        }
+        return WASM_OK;
+    }
+    if (sub == 26) { /* any.convert_extern */
+        stk[sp - 1].lo = wasm_gc_internalize(stk[sp - 1].lo);
+        return WASM_OK;
+    }
+    if (sub == 27) { /* extern.convert_any */
+        stk[sp - 1].lo = wasm_gc_externalize(stk[sp - 1].lo);
+        return WASM_OK;
+    }
+    if (sub == 28) { /* ref.i31 */
+        stk[sp - 1].lo =
+            ((stk[sp - 1].lo & 0x7fffffffu) << 1) | 1;
+        stk[sp - 1].hi = 0;
+        return WASM_OK;
+    }
+    if (sub == 29 || sub == 30) { /* i31.get_s/u */
+        uint64_t v = stk[sp - 1].lo;
+        if (!v || !wasm_gc_is_i31(v))
+            return wasm_trap(err, "null i31 reference");
+        v = (v >> 1) & 0x7fffffffu;
+        if (sub == 29 && (v & 0x40000000u))
+            v |= 0xffffffff80000000ULL;
+        stk[sp - 1].lo = v;
+        stk[sp - 1].hi = 0;
+        return WASM_OK;
+    }
+    if (sub <= 5) { /* struct ops */
+        const WasmFuncType *ct = &m->types[in->a];
+        if (sub == 0 || sub == 1) {
+            WasmGcObj *o = wasm_gc_new(1, m, in->a,
+                                       ct->nparams);
+            int j;
+            if (!o)
+                return wasm_trap(err, "out of memory");
+            if (sub == 0)
+                for (j = ct->nparams - 1; j >= 0; j--) {
+                    o->fields[j] = stk[--sp];
+                    o->fields[j].lo = wasm_gc_pack(
+                        ct->params[j], o->fields[j].lo);
+                }
+            stk[sp].lo = (uint64_t)(uintptr_t)o;
+            stk[sp].hi = 0;
+            sp++;
+        } else if (sub == 5) { /* struct.set */
+            WSlot val = stk[--sp];
+            WasmGcObj *o =
+                (WasmGcObj *)(uintptr_t)stk[--sp].lo;
+            if (!o || wasm_gc_is_i31((uint64_t)
+                                     (uintptr_t)o) ||
+                o->kind != 1 ||
+                in->b >= (int32_t)o->len)
+                return wasm_trap(err,
+                                 "null struct reference");
+            val.lo = wasm_gc_pack(ct->params[in->b],
+                                  val.lo);
+            o->fields[in->b] = val;
+        } else { /* struct.get[_s|_u] */
+            WasmGcObj *o =
+                (WasmGcObj *)(uintptr_t)stk[sp - 1].lo;
+            uint64_t v;
+            if (!o || wasm_gc_is_i31(stk[sp - 1].lo) ||
+                o->kind != 1 ||
+                in->b >= (int32_t)o->len)
+                return wasm_trap(err,
+                                 "null struct reference");
+            stk[sp - 1] = o->fields[in->b];
+            v = stk[sp - 1].lo;
+            if (sub == 3) { /* get_s */
+                if (ct->params[in->b] == WT_I8 &&
+                    (v & 0x80))
+                    v |= ~0xffULL;
+                else if (ct->params[in->b] == WT_I16 &&
+                         (v & 0x8000))
+                    v |= ~0xffffULL;
+                stk[sp - 1].lo = v;
+            }
+        }
+        *spp = sp;
+        return WASM_OK;
+    }
+    /* array ops */
+    {
+        const WasmFuncType *ct =
+            sub == 15 ? 0 : &m->types[in->a];
+        if (sub == 15) { /* array.len */
+            WasmGcObj *o =
+                (WasmGcObj *)(uintptr_t)stk[sp - 1].lo;
+            if (!o || wasm_gc_is_i31(stk[sp - 1].lo) ||
+                o->kind != 2)
+                return wasm_trap(err,
+                                 "null array reference");
+            stk[sp - 1].lo = o->len;
+            stk[sp - 1].hi = 0;
+            return WASM_OK;
+        }
+        if (sub == 6 || sub == 7) { /* new / new_default */
+            uint32_t len = (uint32_t)stk[--sp].lo;
+            WasmGcObj *o =
+                wasm_gc_array_new(m, in->a, len, err);
+            uint32_t j;
+            if (!o)
+                return WASM_ERR_TRAP;
+            if (sub == 6) {
+                WSlot val = stk[--sp];
+                val.lo = wasm_gc_pack(ct->params[0],
+                                      val.lo);
+                for (j = 0; j < len; j++)
+                    o->fields[j] = val;
+            }
+            stk[sp].lo = (uint64_t)(uintptr_t)o;
+            stk[sp].hi = 0;
+            sp++;
+        } else if (sub == 8) { /* new_fixed */
+            uint32_t cnt = (uint32_t)in->b, j;
+            WasmGcObj *o =
+                wasm_gc_array_new(m, in->a, cnt, err);
+            if (!o)
+                return WASM_ERR_TRAP;
+            for (j = cnt; j-- > 0;) {
+                o->fields[j] = stk[--sp];
+                o->fields[j].lo = wasm_gc_pack(
+                    ct->params[0], o->fields[j].lo);
+            }
+            stk[sp].lo = (uint64_t)(uintptr_t)o;
+            stk[sp].hi = 0;
+            sp++;
+        } else if (sub == 9 || sub == 18) {
+            /* new_data / init_data */
+            WasmSegment *seg = &m->datas[in->b];
+            uint32_t slen = inst->data_dropped[in->b]
+                                ? 0 : seg->data_len;
+            int esz = wasm_gc_elem_size(ct->params[0]);
+            uint32_t n = (uint32_t)stk[--sp].lo;
+            uint32_t src = (uint32_t)stk[--sp].lo;
+            WasmGcObj *o;
+            uint32_t dst = 0, j;
+            if (sub == 18) {
+                dst = (uint32_t)stk[--sp].lo;
+                o = (WasmGcObj *)(uintptr_t)stk[--sp].lo;
+                if (!o || o->kind != 2)
+                    return wasm_trap(err,
+                                     "null array reference");
+            } else {
+                o = wasm_gc_array_new(m, in->a, n, err);
+                if (!o)
+                    return WASM_ERR_TRAP;
+            }
+            if (!esz ||
+                (uint64_t)src + (uint64_t)n * esz > slen ||
+                (uint64_t)dst + n > o->len)
+                return wasm_trap(err,
+                                 "out of bounds array access");
+            for (j = 0; j < n; j++) {
+                uint64_t lo = 0, hi = 0;
+                int k;
+                const uint8_t *p =
+                    seg->data + src + (size_t)j * esz;
+                for (k = esz - 1; k >= 0; k--) {
+                    if (k >= 8)
+                        hi = (hi << 8) | p[k];
+                    else
+                        lo = (lo << 8) | p[k];
+                }
+                o->fields[dst + j].lo = lo;
+                o->fields[dst + j].hi = hi;
+            }
+            if (sub == 9) {
+                stk[sp].lo = (uint64_t)(uintptr_t)o;
+                stk[sp].hi = 0;
+                sp++;
+            }
+        } else if (sub == 10 || sub == 19) {
+            /* new_elem / init_elem */
+            WasmSegment *seg = &m->elems[in->b];
+            uint32_t slen = inst->elem_dropped[in->b]
+                                ? 0 : (uint32_t)seg->count;
+            uint32_t n = (uint32_t)stk[--sp].lo;
+            uint32_t src = (uint32_t)stk[--sp].lo;
+            WasmGcObj *o;
+            uint32_t dst = 0, j;
+            if (sub == 19) {
+                dst = (uint32_t)stk[--sp].lo;
+                o = (WasmGcObj *)(uintptr_t)stk[--sp].lo;
+                if (!o || o->kind != 2)
+                    return wasm_trap(err,
+                                     "null array reference");
+            } else {
+                o = wasm_gc_array_new(m, in->a, n, err);
+                if (!o)
+                    return WASM_ERR_TRAP;
+            }
+            if ((uint64_t)src + n > slen ||
+                (uint64_t)dst + n > o->len)
+                return wasm_trap(err,
+                                 "out of bounds array access");
+            for (j = 0; j < n; j++) {
+                uint64_t v = inst->elem_vals[in->b][src + j];
+                o->fields[dst + j].lo = v;
+                o->fields[dst + j].hi = 0;
+            }
+            if (sub == 10) {
+                stk[sp].lo = (uint64_t)(uintptr_t)o;
+                stk[sp].hi = 0;
+                sp++;
+            }
+        } else if (sub >= 11 && sub <= 13) {
+            /* array.get[_s|_u] */
+            uint32_t idx = (uint32_t)stk[--sp].lo;
+            WasmGcObj *o =
+                (WasmGcObj *)(uintptr_t)stk[sp - 1].lo;
+            uint64_t v;
+            if (!o || wasm_gc_is_i31(stk[sp - 1].lo) ||
+                o->kind != 2 || idx >= o->len)
+                return wasm_trap(err,
+                                 "out of bounds array access");
+            stk[sp - 1] = o->fields[idx];
+            v = stk[sp - 1].lo;
+            if (sub == 12) { /* get_s */
+                if (ct->params[0] == WT_I8 && (v & 0x80))
+                    v |= ~0xffULL;
+                else if (ct->params[0] == WT_I16 &&
+                         (v & 0x8000))
+                    v |= ~0xffffULL;
+                stk[sp - 1].lo = v;
+            }
+        } else if (sub == 14) { /* array.set */
+            WSlot val = stk[--sp];
+            uint32_t idx = (uint32_t)stk[--sp].lo;
+            WasmGcObj *o =
+                (WasmGcObj *)(uintptr_t)stk[--sp].lo;
+            if (!o || o->kind != 2 || idx >= o->len)
+                return wasm_trap(err,
+                                 "out of bounds array access");
+            val.lo = wasm_gc_pack(ct->params[0], val.lo);
+            o->fields[idx] = val;
+        } else if (sub == 16) { /* array.fill */
+            uint32_t n = (uint32_t)stk[--sp].lo;
+            WSlot val = stk[--sp];
+            uint32_t dst = (uint32_t)stk[--sp].lo;
+            WasmGcObj *o =
+                (WasmGcObj *)(uintptr_t)stk[--sp].lo;
+            uint32_t j;
+            if (!o || o->kind != 2 ||
+                (uint64_t)dst + n > o->len)
+                return wasm_trap(err,
+                                 "out of bounds array access");
+            val.lo = wasm_gc_pack(ct->params[0], val.lo);
+            for (j = 0; j < n; j++)
+                o->fields[dst + j] = val;
+        } else if (sub == 17) { /* array.copy */
+            uint32_t n = (uint32_t)stk[--sp].lo;
+            uint32_t src = (uint32_t)stk[--sp].lo;
+            WasmGcObj *so =
+                (WasmGcObj *)(uintptr_t)stk[--sp].lo;
+            uint32_t dst = (uint32_t)stk[--sp].lo;
+            WasmGcObj *o =
+                (WasmGcObj *)(uintptr_t)stk[--sp].lo;
+            if (!o || o->kind != 2 || !so ||
+                so->kind != 2 ||
+                (uint64_t)dst + n > o->len ||
+                (uint64_t)src + n > so->len)
+                return wasm_trap(err,
+                                 "out of bounds array access");
+            memmove(o->fields + dst, so->fields + src,
+                    (size_t)n * sizeof(WSlot));
+        } else {
+            return wasm_trap(err, "unsupported GC opcode");
+        }
+        *spp = sp;
+        return WASM_OK;
+    }
+}
+
 static int wasm_exec_frame(WasmInstance *inst, WasmFuncInst *f,
                            const WSlot *arg_slots,
                            WSlot *ret_slots, WasmError *err)
@@ -5371,8 +6761,8 @@ exec_loop:
                     wasm_trap(err, "uninitialized element");
                     goto trap;
                 }
-                if (!wasm_type_equal(callee->sig,
-                                     &m->types[in->a])) {
+                if (!wasm_func_subtype_of(callee, m,
+                                          in->a)) {
                     wasm_trap(err,
                         "indirect call type mismatch");
                     goto trap;
@@ -5517,8 +6907,7 @@ exec_loop:
                 wasm_trap(err, "uninitialized element");
                 goto trap;
             }
-            if (!wasm_type_equal(callee->sig,
-                                 &m->types[in->a])) {
+            if (!wasm_func_subtype_of(callee, m, in->a)) {
                 wasm_trap(err, "indirect call type mismatch");
                 goto trap;
             }
@@ -5628,6 +7017,138 @@ exec_loop:
             stk[sp].hi = 0; stk[sp++].lo = (uint64_t)(uintptr_t)
                 inst->funcs[in->a];
             break;
+
+        case WOP_FB: {
+            int rc;
+            if (in->aux == 24 || in->aux == 25) {
+                /* br_on_cast / br_on_cast_fail */
+                int flags = (int)(in->immhi & 0xff);
+                int cat = (int)((in->immhi >> 8) & 0xff);
+                int arity = (int)((in->immhi >> 16) & 0xffff);
+                int ok = wasm_gc_test(
+                    m, stk[sp - 1].lo, cat, (int64_t)in->imm,
+                    (flags & 2) != 0,
+                    (int)((in->immhi >> 32) & 1));
+                int take = in->aux == 24 ? ok : !ok;
+                if (take) {
+                    int dest = in->b - arity;
+                    if (arity)
+                        memmove(stk + dest, stk + sp - arity,
+                                (size_t)arity *
+                                    sizeof(WSlot));
+                    sp = in->b;
+                    if (in->a == -2)
+                        goto finish;
+                    while (inst->htop > frame_hbase &&
+                           (in->a >= inst->handlers
+                                         [inst->htop - 1]
+                                         .end_pc ||
+                            in->a < inst->handlers
+                                        [inst->htop - 1]
+                                        .try_pc))
+                        inst->htop--;
+                    pc = in->a;
+                }
+                break;
+            }
+            rc = wasm_gc_exec(inst, in, stk, &sp, err);
+            if (rc != WASM_OK)
+                goto trap;
+            break;
+        }
+        case 0x14: { /* call_ref */
+            WasmFuncInst *callee =
+                (WasmFuncInst *)(uintptr_t)stk[--sp].lo;
+            int np, nr, rc;
+            if (!callee) {
+                wasm_trap(err, "null function reference");
+                goto trap;
+            }
+            if (!wasm_func_subtype_of(callee, m, in->a)) {
+                wasm_trap(err, "call_ref type mismatch");
+                goto trap;
+            }
+            np = callee->sig->nparams;
+            nr = callee->sig->nresults;
+            sp -= np;
+            rc = wasm_exec_func(inst, callee, stk + sp,
+                                stk + sp, err);
+            if (rc == WASM_ERR_EXN)
+                goto raise;
+            if (rc != WASM_OK)
+                goto trap;
+            sp += nr;
+            break;
+        }
+        case 0x15: { /* return_call_ref */
+            WasmFuncInst *callee =
+                (WasmFuncInst *)(uintptr_t)stk[--sp].lo;
+            int np = in->aux;
+            if (!callee) {
+                wasm_trap(err, "null function reference");
+                goto trap;
+            }
+            if (!wasm_func_subtype_of(callee, m, in->a)) {
+                wasm_trap(err, "call_ref type mismatch");
+                goto trap;
+            }
+            wasm_tail_args = (WSlot *)wasm_calloc(
+                np, sizeof(WSlot));
+            if (np && !wasm_tail_args) {
+                wasm_err_set(err, WASM_ERR_NOMEM,
+                             "out of memory");
+                goto trap;
+            }
+            if (np)
+                memcpy(wasm_tail_args, stk + sp - np,
+                       (size_t)np * sizeof(WSlot));
+            wasm_tail_callee = callee;
+            wasm_err_set(err, WASM_ERR_TAIL, "tail call");
+            goto trap;
+        }
+        case 0xd3: /* ref.eq */
+            sp--;
+            stk[sp - 1].lo =
+                stk[sp - 1].lo == stk[sp].lo;
+            stk[sp - 1].hi = 0;
+            break;
+        case 0xd4: /* ref.as_non_null */
+            if (!stk[sp - 1].lo) {
+                wasm_trap(err, "null reference");
+                goto trap;
+            }
+            break;
+        case 0xd5: case 0xd6: {
+            /* br_on_null / br_on_non_null */
+            int is_null = stk[sp - 1].lo == 0;
+            int take = in->op == 0xd5 ? is_null : !is_null;
+            if (take) {
+                int arity = in->aux;
+                int dest = in->b - arity;
+                /* stack top is the reference; label
+                 * values sit below it (br_on_null) or
+                 * include it as last (br_on_non_null) */
+                if (arity)
+                    memmove(stk + dest,
+                            stk + sp - arity -
+                                (in->op == 0xd5 ? 1 : 0),
+                            (size_t)arity * sizeof(WSlot));
+                sp = in->b;
+                if (in->a == -2)
+                    goto finish;
+                while (inst->htop > frame_hbase &&
+                       (in->a >= inst->handlers
+                                     [inst->htop - 1]
+                                     .end_pc ||
+                        in->a < inst->handlers[inst->htop - 1]
+                                    .try_pc))
+                    inst->htop--;
+                pc = in->a;
+            } else if (in->op == 0xd6) {
+                sp--; /* null reference consumed */
+            }
+            break;
+        }
         case WOP_FC: {
             int sub = in->aux;
             if (sub <= 7) {
@@ -5703,19 +7224,8 @@ exec_loop:
                     goto trap;
                 }
                 for (j = 0; j < n; j++) {
-                    uint64_t val;
-                    if (seg->kind <= 3)
-                        val = (uint64_t)(uintptr_t)
-                            inst->funcs[seg->funcs[src + j]];
-                    else if (seg->expr_kinds[src + j] == 2)
-                        val = (uint64_t)(uintptr_t)inst->funcs
-                            [(int)seg->expr_vals[src + j]];
-                    else if (seg->expr_kinds[src + j] == 1)
-                        val = inst->globals
-                                  [(int)seg->expr_vals[src + j]]
-                                  ->v;
-                    else
-                        val = seg->expr_vals[src + j];
+                    uint64_t val =
+                        inst->elem_vals[in->a][src + j];
                     if (t->elem_type == WT_FUNCREF) {
                         if (t->elems[dst + j])
                             wasm_funcinst_unref(

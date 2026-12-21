@@ -6390,6 +6390,123 @@ try {
 console.log("WASM2 DONE");
 </script>
 </body></html>"""
+WASMGC_PAGE = """<!DOCTYPE html>
+<html><head><title>WasmGC Page</title></head>
+<body style="background:#102018;color:#ffffff">
+<h1>WebAssembly GC</h1>
+<div id="out" style="font-size:40px">running</div>
+<script>
+function b64bytes(s) {
+  var T = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" +
+          "abcdefghijklmnopqrstuvwxyz0123456789+/";
+  var out = [], i, v = 0, bits = 0;
+  for (i = 0; i < s.length; i++) {
+    var c = T.indexOf(s[i]);
+    if (c < 0) continue;
+    v = (v << 6) | c; bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((v >> bits) & 255);
+    }
+  }
+  return new Uint8Array(out);
+}
+function ck(name, cond) {
+  console.log("WASMGC " + name + "=" + (cond ? "ok" : "FAIL"));
+}
+function traps(f) {
+  try { f(); } catch (e) {
+    return e instanceof WebAssembly.RuntimeError;
+  }
+  return false;
+}
+try {
+  var bytes = b64bytes("AGFzbQEAAAABQgxQAF8CfwF/AV5/AWAAAX9fAn8AYwMAYAF/AX9fAngBdwFeeAFecAFQAQBfA38BfwF/AGABbwFvYAFvAX9gAW4BbgMeHQQCAgICAgICAgICAgICAgICAgICCQoLAgICAgICBQMBAAEGDAFkAABBHkEM+wAACwf5Ah0DbWVtAgAMc3RydWN0LWJhc2ljAAEOc3RydWN0LWRlZmF1bHQAAg1zdHJ1Y3QtcGFja2VkAAMLYXJyYXktYmFzaWMABAlhcnJheS1vcHMABQphcnJheS1kYXRhAAYKYXJyYXktZWxlbQAHDGFycmF5LXBhY2tlZAAIA2kzMQAJBnJlZi1lcQAKCWNhc3QtdGVzdAALB2Nhc3Qtb2sADAljYXN0LXRyYXAADQdzdWJ0eXBlAA4HYnItbnVsbAAPC2JyLW5vbi1udWxsABAHYnItY2FzdAARDGJyLWNhc3QtZmFpbAASEGFzLW5vbi1udWxsLXRyYXAAExBleHRlcm4tcm91bmR0cmlwABQLZXh0ZXJuLXRlc3QAFQxhbnktaWRlbnRpdHkAFghjYWxsLXJlZgAXD3JldHVybi1jYWxsLXJlZgAYDGdsb2JhbC1jb25zdAAZCGxpc3Qtc3VtABoKYXJyYXktdHJhcAAbCW51bGwtdHJhcAAcCQUBAQABAAwBAQqLBh0HACAAQQFqCyMBAWQAQQpBIPsAACEAIABBBfsFAAEgAPsCAAAgAPsCAAFqCwkA+wEA+wIAAAseAQFkBUHIAUHAuAL7AAUhACAA+wMFACAA+wQFAWoLLgEBZAFBAUECQQP7CAEDIQAgAEEBQRT7DgEgAPsPIABBAfsLASAAQQL7CwFqagtFAQJkAUEHQQT7BgEhACAAQQFBCUEC+xABQQT7BwEhASABQQAgAEEAQQT7EQEBIAFBAPsLASABQQH7CwEgAUED+wsBamoLMgEBZAFBAEED+wkBACEAIABBAEEEQQH7EgEAIABBAPsLASAAQQH7CwEgAEEC+wsBamoLHQEBZAdBAEEB+woHACEAQSkgAEEA+wsH+xYEFAQLHwEBZAZB/wFBAvsIBgIhACAAQQD7DAYgAEEA+w0GagsPAEF7+xz7HUEH+xz7HmoLFQBBA/scQQP7HNNBA/scQQT7HNNqCyQBAW5BAUEC+wAAIQAgAPsUACAA+xQBIAD7FG4gAPsUbWpqagsWAQFuQShBAvsAACEAIAD7FgD7AgAACxUBAW5BAfsIAQEhACAA+xYA+wIAAAseAQFuQQtBFkEh+wAIIQAgAPsUACAA+xYA+wIAAWoLMwMCYwABZAADfwJ/AkBBByEEIAAhASAEIQMgAdUAIQIgAyEFIAIaIAUaQeMADAELIAMLCyIBAWMAQRFBAPsAACEAAmQAIADWAEHjAEEA+wAAC/sCAAALJgEBbkEVQQD7AAAhAAJkACAA+xgBAG4AGkHjAEEA+wAAC/sCAAALHQEBbkEF+xwhAAJuIAD7GQMAbgAaQeMADwsaQRcLCADQcdQaQQALCAAgAPsa+xsLCQAgAPsa+xRuCwQAIAALCABBKdIAFAQLCABBKdIAFQQLDwAjAPsCAAAjAPsCAAFqCz0CAWMDAX9BAUECQQPQcfsAA/sAA/sAAyEAAkADQCAA1QEaIAEgAPsCAwBqIQEgAPsCAwEhAAwACwALIAELFAEBZAFBAfsIAQEhACAAQQX7CwELBQDQcQALCw8BAQwKAAAAFAAAAB4AAAA=");
+  ck("validate", WebAssembly.validate(bytes) === true);
+  var e = new WebAssembly.Instance(
+    new WebAssembly.Module(bytes), {}).exports;
+  ck("struct-basic", e["struct-basic"]() === 15);
+  ck("struct-default", e["struct-default"]() === 0);
+  ck("struct-packed", e["struct-packed"]() === 39944);
+  ck("array-basic", e["array-basic"]() === 26);
+  ck("array-ops", e["array-ops"]() === 23);
+  ck("array-data", e["array-data"]() === 70);
+  ck("array-elem", e["array-elem"]() === 42);
+  ck("array-packed", e["array-packed"]() === 254);
+  ck("i31", e["i31"]() === 2);
+  ck("ref-eq", e["ref-eq"]() === 1);
+  ck("cast-test", e["cast-test"]() === 3);
+  ck("cast-ok", e["cast-ok"]() === 40);
+  ck("cast-trap", traps(function () { e["cast-trap"](); }));
+  ck("subtype", e["subtype"]() === 23);
+  ck("br-null", e["br-null"]() === 7);
+  ck("br-non-null", e["br-non-null"]() === 17);
+  ck("br-cast", e["br-cast"]() === 21);
+  ck("br-cast-fail", e["br-cast-fail"]() === 23);
+  ck("as-non-null-trap",
+     traps(function () { e["as-non-null-trap"](); }));
+  var obj = {a: 1};
+  ck("extern-roundtrip", e["extern-roundtrip"](obj) === obj);
+  ck("extern-test", e["extern-test"](obj) === 1);
+  ck("any-identity", e["any-identity"](obj) === obj &&
+     e["any-identity"](null) === null);
+  ck("call-ref", e["call-ref"]() === 42);
+  ck("return-call-ref", e["return-call-ref"]() === 42);
+  ck("global-const", e["global-const"]() === 42);
+  ck("list-sum", e["list-sum"]() === 6);
+  ck("array-trap", traps(function () { e["array-trap"](); }));
+  ck("null-trap", traps(function () { e["null-trap"](); }));
+  document.getElementById("out").textContent =
+    "struct=" + e["struct-basic"]() +
+    " list=" + e["list-sum"]() +
+    " callref=" + e["call-ref"]();
+} catch (err) {
+  console.log("WASMGC EXC " + err);
+}
+console.log("WASMGC DONE");
+</script>
+</body></html>"""
+WASMGC_DEMO_PAGE = """<!DOCTYPE html>
+<html><head><title>WasmGC Demo</title></head>
+<body style="background:#102018;color:#ffffff">
+<h1 style="font-size:54px">WebAssembly GC</h1>
+<div id="out" style="font-size:44px;line-height:1.5">running</div>
+<script>
+function b64bytes(s) {
+  var T = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" +
+          "abcdefghijklmnopqrstuvwxyz0123456789+/";
+  var out = [], i, v = 0, bits = 0;
+  for (i = 0; i < s.length; i++) {
+    var c = T.indexOf(s[i]);
+    if (c < 0) continue;
+    v = (v << 6) | c; bits += 6;
+    if (bits >= 8) { bits -= 8; out.push((v >> bits) & 255); }
+  }
+  return new Uint8Array(out);
+}
+try {
+  var e = new WebAssembly.Instance(new WebAssembly.Module(
+    b64bytes("AGFzbQEAAAABQgxQAF8CfwF/AV5/AWAAAX9fAn8AYwMAYAF/AX9fAngBdwFeeAFecAFQAQBfA38BfwF/AGABbwFvYAFvAX9gAW4BbgMeHQQCAgICAgICAgICAgICAgICAgICCQoLAgICAgICBQMBAAEGDAFkAABBHkEM+wAACwf5Ah0DbWVtAgAMc3RydWN0LWJhc2ljAAEOc3RydWN0LWRlZmF1bHQAAg1zdHJ1Y3QtcGFja2VkAAMLYXJyYXktYmFzaWMABAlhcnJheS1vcHMABQphcnJheS1kYXRhAAYKYXJyYXktZWxlbQAHDGFycmF5LXBhY2tlZAAIA2kzMQAJBnJlZi1lcQAKCWNhc3QtdGVzdAALB2Nhc3Qtb2sADAljYXN0LXRyYXAADQdzdWJ0eXBlAA4HYnItbnVsbAAPC2JyLW5vbi1udWxsABAHYnItY2FzdAARDGJyLWNhc3QtZmFpbAASEGFzLW5vbi1udWxsLXRyYXAAExBleHRlcm4tcm91bmR0cmlwABQLZXh0ZXJuLXRlc3QAFQxhbnktaWRlbnRpdHkAFghjYWxsLXJlZgAXD3JldHVybi1jYWxsLXJlZgAYDGdsb2JhbC1jb25zdAAZCGxpc3Qtc3VtABoKYXJyYXktdHJhcAAbCW51bGwtdHJhcAAcCQUBAQABAAwBAQqLBh0HACAAQQFqCyMBAWQAQQpBIPsAACEAIABBBfsFAAEgAPsCAAAgAPsCAAFqCwkA+wEA+wIAAAseAQFkBUHIAUHAuAL7AAUhACAA+wMFACAA+wQFAWoLLgEBZAFBAUECQQP7CAEDIQAgAEEBQRT7DgEgAPsPIABBAfsLASAAQQL7CwFqagtFAQJkAUEHQQT7BgEhACAAQQFBCUEC+xABQQT7BwEhASABQQAgAEEAQQT7EQEBIAFBAPsLASABQQH7CwEgAUED+wsBamoLMgEBZAFBAEED+wkBACEAIABBAEEEQQH7EgEAIABBAPsLASAAQQH7CwEgAEEC+wsBamoLHQEBZAdBAEEB+woHACEAQSkgAEEA+wsH+xYEFAQLHwEBZAZB/wFBAvsIBgIhACAAQQD7DAYgAEEA+w0GagsPAEF7+xz7HUEH+xz7HmoLFQBBA/scQQP7HNNBA/scQQT7HNNqCyQBAW5BAUEC+wAAIQAgAPsUACAA+xQBIAD7FG4gAPsUbWpqagsWAQFuQShBAvsAACEAIAD7FgD7AgAACxUBAW5BAfsIAQEhACAA+xYA+wIAAAseAQFuQQtBFkEh+wAIIQAgAPsUACAA+xYA+wIAAWoLMwMCYwABZAADfwJ/AkBBByEEIAAhASAEIQMgAdUAIQIgAyEFIAIaIAUaQeMADAELIAMLCyIBAWMAQRFBAPsAACEAAmQAIADWAEHjAEEA+wAAC/sCAAALJgEBbkEVQQD7AAAhAAJkACAA+xgBAG4AGkHjAEEA+wAAC/sCAAALHQEBbkEF+xwhAAJuIAD7GQMAbgAaQeMADwsaQRcLCADQcdQaQQALCAAgAPsa+xsLCQAgAPsa+xRuCwQAIAALCABBKdIAFAQLCABBKdIAFQQLDwAjAPsCAAAjAPsCAAFqCz0CAWMDAX9BAUECQQPQcfsAA/sAA/sAAyEAAkADQCAA1QEaIAEgAPsCAwBqIQEgAPsCAwEhAAwACwALIAELFAEBZAFBAfsIAQEhACAAQQX7CwELBQDQcQALCw8BAQwKAAAAFAAAAB4AAAA=")), {}).exports;
+  var lines = [
+    "struct point sum: " + e["struct-basic"](),
+    "packed i8/i16: " + e["struct-packed"](),
+    "array ops: " + e["array-ops"](),
+    "array from data: " + e["array-data"](),
+    "i31 + ref.eq: " + e["i31"]() + " / " + e["ref-eq"](),
+    "ref.test/cast: " + e["cast-test"]() + " / " + e["cast-ok"](),
+    "subtype cast: " + e["subtype"](),
+    "linked list sum: " + e["list-sum"](),
+    "call_ref: " + e["call-ref"](),
+    "global struct: " + e["global-const"]()
+  ];
+  document.getElementById("out").innerHTML = lines.join("<br>");
+  console.log("WASMGC DEMO DONE");
+} catch (err) {
+  document.getElementById("out").textContent = "EXC " + err;
+  console.log("WASMGC DEMO EXC " + err);
+}
+</script>
+</body></html>"""
 VIDEO6 = """<!DOCTYPE html>
 <html><head><title>Video6 Page</title></head>
 <body>
@@ -41962,6 +42079,8 @@ ROUTES = {
                     "/video8.html": (200, VIDEO8),
                     "/wasm.html": (200, WASM_PAGE),
                     "/wasm2.html": (200, WASM2_PAGE),
+                    "/wasmgc.html": (200, WASMGC_PAGE),
+                    "/wasmgc-demo.html": (200, WASMGC_DEMO_PAGE),
                     "/swpage.html": (200, SW_PAGE),
                     "/rtc.html": (200, RTC_PAGE),
                     "/h3.html": (200, H3_PAGE),
