@@ -32300,6 +32300,201 @@ PWA_NOSW_PAGE = """<!DOCTYPE html>
 """
 
 
+# NOTIF-S1 fixture: Notifications API subset.
+# /notif.html?p=1 main (permission dialog -> page + SW
+# notifications), ?p=deny on a second origin (dialog
+# denied), ?p=2 boot2 (persisted permission + SW
+# notification), /notif-demo.html video demo.
+NOTIF_ICON = _pwa_png(192, (239, 68, 68))
+NOTIF_BADGE = _pwa_png(192, (34, 197, 94))
+NOTIF_SW_JS = """self.addEventListener("install",function(e){
+ e.waitUntil(self.skipWaiting());});
+self.addEventListener("activate",function(e){
+ e.waitUntil(self.clients.claim());});
+self.addEventListener("fetch",function(e){});
+self.addEventListener("notificationclick",function(e){
+ console.log("NOTIFSW click action="+e.action+
+  " title="+e.notification.title+
+  " data="+(e.notification.data&&e.notification.data.n));
+ e.notification.close();
+});
+self.addEventListener("notificationclose",function(e){
+ console.log("NOTIFSW close title="+
+  e.notification.title+" tag="+e.notification.tag);
+});
+"""
+NOTIF_PAGE_JS = """
+var P=(location.search.match(/p=([a-z0-9]+)/)||[])[1]||"1";
+function log(s){console.log("NOTIF "+s);}
+function ck(n,c){log(n+"="+(c?"ok":"FAIL"));}
+var reg=null;
+function askFlow(){
+ Notification.requestPermission().then(function(p){
+  log("perm-after="+p);
+  ck("perm-static",Notification.permission===p);
+  if(p!=="granted"){
+   var nb=new Notification("Blocked One",{tag:"blk"});
+   ck("blocked-title",nb.title==="Blocked One");
+   if(reg)reg.showNotification("SW Blocked",{})
+    .then(function(){log("sw-blocked=FAIL");},
+     function(e){ck("sw-blocked-reject",
+      e&&e.name==="TypeError");log("done-deny");});
+   else log("done-deny");
+   return;
+  }
+  var n1=new Notification("Page Hello",{
+   body:"from the page",tag:"page1",
+   icon:"/notif-icon.png",badge:"/notif-badge.png",
+   data:{n:7},actions:[{action:"open",title:"Open"}]});
+  ck("ctor-fields",n1.title==="Page Hello"&&
+   n1.body==="from the page"&&n1.tag==="page1"&&
+   n1.data&&n1.data.n===7&&
+   n1.icon.indexOf("notif-icon.png")>=0);
+  n1.onclick=function(){log("page-click=ok");
+   document.getElementById("st").textContent="clicked";};
+  n1.onclose=function(){log("page-close=ok");};
+  var n2=new Notification("Page Hello 2",{
+   body:"replaced by tag",tag:"page1",
+   icon:"/notif-icon.png",badge:"/notif-badge.png",
+   data:{n:8},actions:[{action:"open",title:"Open"}]});
+  n2.onclick=function(){log("page-click=ok");
+   document.getElementById("st").textContent="clicked";};
+  n2.onclose=function(){log("page-close=ok");};
+  log("page-shown");
+  reg.showNotification("SW Hello",{
+   body:"from the worker",tag:"sw1",
+   icon:"/pwa-icon-192.png",data:{n:9},
+   actions:[{action:"open",title:"Open"}]})
+  .then(function(){log("sw-shown");
+   return reg.getNotifications();})
+  .then(function(ns){
+   ck("getnotif-count",ns.length===1);
+   ck("getnotif-title",ns[0]&&ns[0].title==="SW Hello"&&
+    ns[0].data&&ns[0].data.n===9);
+   return reg.getNotifications({tag:"nope"});})
+  .then(function(ns){
+   ck("getnotif-tagfilter",ns.length===0);
+   return reg.pushManager.subscribe(
+    {userVisibleOnly:true})
+    .then(function(){log("push-sub=FAIL");},
+     function(e){ck("push-reject",
+      e&&e.name==="NotSupportedError");});
+  }).then(function(){
+   return reg.pushManager.getSubscription();})
+  .then(function(sub){
+   ck("push-sub-null",sub===null);
+   return reg.pushManager.permissionState();})
+  .then(function(st){
+   ck("push-state",st==="denied");
+   return navigator.permissions.query(
+    {name:"notifications"});})
+  .then(function(st){
+   ck("permquery-granted",st.state==="granted");
+   return navigator.permissions.query({name:"push"});})
+  .then(function(st){
+   ck("permquery-push",st.state==="denied");
+   log("done1");
+   document.getElementById("st").textContent="shown";
+  }).catch(function(e){log("exc="+e);});
+ });
+}
+log("api="+(typeof Notification));
+ck("maxactions",Notification.maxActions===2);
+log("perm="+Notification.permission);
+navigator.permissions.query({name:"notifications"})
+ .then(function(st){log("permquery="+st.state);});
+if(navigator.serviceWorker)
+ navigator.serviceWorker.register("/notif-sw.js")
+  .then(function(r){reg=r;log("sw=ok");
+   if(P==="2"){
+    reg.getNotifications().then(function(ns){
+     ck("boot2-count",ns.length===1);
+     ck("boot2-title",ns[0]&&
+      ns[0].title==="Persist Me");
+     log("done2");
+    });
+   }
+  });
+document.getElementById("ask").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  askFlow();
+ });
+document.getElementById("check").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  reg.getNotifications().then(function(ns){
+   log("check-count="+ns.length);});
+ });
+document.getElementById("persist").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  reg.showNotification("Persist Me",{
+   body:"survives reboot",tag:"persist",
+   icon:"/pwa-icon-192.png",data:{n:11}})
+  .then(function(){log("persist-shown");});
+ });
+"""
+NOTIF_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Notif Page</title></head><body>
+<h1>NOTIFICATIONS</h1><p id="st">waiting</p>
+<p><a id="ask" href="/notif.html">Ask Permission</a></p>
+<p><a id="check" href="/notif.html">Check SW</a></p>
+<p><a id="persist" href="/notif.html">Persist SW</a></p>
+<script>
+""" + NOTIF_PAGE_JS + """
+</script></body></html>
+"""
+NOTIF_DEMO_JS = """
+function log(s){console.log("NOTIFDEMO "+s);
+ document.getElementById("st").textContent=s;}
+var reg=null;
+if(navigator.serviceWorker)
+ navigator.serviceWorker.register("/notif-sw.js")
+  .then(function(r){reg=r;log("ready perm="+
+   Notification.permission);});
+document.getElementById("ask").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  Notification.requestPermission().then(function(p){
+   log("permission "+p);});
+ });
+document.getElementById("page").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  var n=new Notification("Hello from Alex",{
+   body:"page notification, tap me in the shade",
+   tag:"demo-page",icon:"/notif-icon.png",
+   badge:"/notif-badge.png",data:{n:1},
+   actions:[{action:"open",title:"Open"}]});
+  n.onclick=function(){log("page notification clicked");};
+  n.onclose=function(){log("page notification closed");};
+  log("page notification shown");
+ });
+document.getElementById("sw").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  reg.showNotification("Worker says hi",{
+   body:"service worker notification",
+   tag:"demo-sw",icon:"/pwa-icon-192.png",data:{n:2},
+   actions:[{action:"open",title:"Open"}]})
+  .then(function(){log("worker notification shown");});
+ });
+"""
+NOTIF_DEMO = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Notif Demo</title></head><body>
+<h1>NOTIFICATIONS DEMO</h1><p id="st">waiting</p>
+<p><a id="ask" href="/notif-demo.html">Ask Permission</a></p>
+<p><a id="page" href="/notif-demo.html">Page Notify</a></p>
+<p><a id="sw" href="/notif-demo.html">Worker Notify</a></p>
+<script>
+""" + NOTIF_DEMO_JS + """
+</script></body></html>
+"""
+
+
 SW_VER = [1]
 SW_JS_V1 = """var V="v1",C="swcache-v1";
 self.addEventListener("install",function(e){
@@ -42384,6 +42579,8 @@ ROUTES = {
     "/codecs.html": (200, CODECS),
     "/xr.html": (200, XR),
     "/device.html": (200, DEVICE),
+    "/notif.html": (200, NOTIF_PAGE),
+    "/notif-demo.html": (200, NOTIF_DEMO),
     "/pwa.html": (200, PWA_PAGE),
     "/pwa-demo.html": (200, PWA_DEMO_PAGE),
     "/pwa-bad.html": (200, PWA_BAD_PAGE),
@@ -42722,7 +42919,10 @@ class Handler(BaseHTTPRequestHandler):
                     "/nosw/pwa.webmanifest",
                     "/pwa-sw.js",
                     "/pwa-icon-192.png",
-                    "/pwa-icon-512.png"):
+                    "/pwa-icon-512.png",
+                    "/notif-sw.js",
+                    "/notif-icon.png",
+                    "/notif-badge.png"):
             body, ctype = {
                 "/pwa.webmanifest":
                     (PWA_MANIFEST.encode(),
@@ -42746,6 +42946,13 @@ class Handler(BaseHTTPRequestHandler):
                     (PWA_ICON_192, "image/png"),
                 "/pwa-icon-512.png":
                     (PWA_ICON_512, "image/png"),
+                "/notif-sw.js":
+                    (NOTIF_SW_JS.encode(),
+                     "application/javascript"),
+                "/notif-icon.png":
+                    (NOTIF_ICON, "image/png"),
+                "/notif-badge.png":
+                    (NOTIF_BADGE, "image/png"),
             }[path]
             self._log(200)
             self.send_response(200)

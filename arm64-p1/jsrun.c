@@ -2096,6 +2096,14 @@ extern void device_install(JSContext *ctx, JSRuntime *rt,
 extern void device_tick(void);
 extern void device_end_page(void);
 extern void *device_live_table(int *size);
+/* NOTIF-S1: Notifications JS surface (notif.c) */
+extern void notif_install(JSContext *ctx, JSRuntime *rt,
+                          JSValue glob, const char *url);
+extern void notif_tick(void);
+extern void notif_end_page(void);
+extern void *notif_live_table(int *size);
+extern void notif_reg_props(JSContext *ctx, JSRuntime *rt,
+                            JSValue reg, int ri);
 /* PWA-S1: manifest/install JS surface (pwa.c) */
 extern void pwa_install(JSContext *ctx, JSValue glob);
 extern void pwa_tick(void);
@@ -20000,6 +20008,8 @@ static void js_install_globals(JSContext *ctx)
            matchMedia (wraps window addEventListener,
            chaining to the device registry) */
         pwa_install(ctx, glob);
+        /* NOTIF-S1: Notification constructor/permission */
+        notif_install(ctx, g_rt, glob, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -20234,6 +20244,9 @@ static JSValue js_sw_reg_wrap(int ri)
     if (JS_IsException(o))
         return o;
     JS_SetOpaque(o, (void *)(uintptr_t)(ri + 1));
+    /* NOTIF-S1: showNotification/getNotifications/
+       pushManager on the registration */
+    notif_reg_props(g_ctx, g_rt, o, ri);
     g_sw_reg_obj[ri] = JS_DupValue(g_ctx, o);
     g_sw_reg_filled[ri] = 1;
     return o;
@@ -21406,6 +21419,7 @@ void js_end_page(void)
         xr_end_page(); /* XR-S1 */
         device_end_page(); /* DEVICE-S1 */
         pwa_end_page(); /* PWA-S1 */
+        notif_end_page(); /* NOTIF-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -21495,6 +21509,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* XR-S1 table, filled at first save */
     { 0, 0 }, /* DEVICE-S1 table, filled at first save */
     { 0, 0 }, /* PWA-S1 table, filled at first save */
+    { 0, 0 }, /* NOTIF-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -21511,52 +21526,56 @@ static int js_live_total(void)
     int i, off = 0;
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
+    if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
+        js_live_ents[JS_LIVE_NENT - 9].ptr =
+            webgpu_live_table(
+                &js_live_ents[JS_LIVE_NENT - 9].size);
+    if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
+        js_live_ents[JS_LIVE_NENT - 13].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            rtc_live_table(
-                &js_live_ents[JS_LIVE_NENT - 10].size);
-    if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
-        js_live_ents[JS_LIVE_NENT - 9].ptr =
             rtc_evq_table(
-                &js_live_ents[JS_LIVE_NENT - 9].size);
+                &js_live_ents[JS_LIVE_NENT - 10].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -21871,6 +21890,8 @@ void js_tick(void)
     device_tick();
     /* PWA-S1: beforeinstallprompt/appinstalled/userChoice */
     pwa_tick();
+    /* NOTIF-S1: permission settle + page click/close */
+    notif_tick();
     if (g_js_nav_set)
         return;
     for (i = 0; i < JS_MAX_TIMERS && fired < 16; i++) {

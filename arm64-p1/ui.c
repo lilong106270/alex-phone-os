@@ -2429,6 +2429,9 @@ static void fmt2(char *dst, int v)
 #define STATE_LOCK 2 /* lock screen (P4-S4) */
 #define STATE_RECENTS 3 /* recent-tasks page (P4-S5) */
 #define STATE_SHADE 4   /* notification shade (P4-S5) */
+/* NOTIF-S1: live notification count for the status bar
+   badge (store + engine further down) */
+static int g_notif_count;
 static int g_state;
 static int g_app;  /* index into APPS while g_state == STATE_APP */
 static int g_page; /* settings section index while in its list app,
@@ -2576,6 +2579,16 @@ static void draw_statusbar(void)
     fmt2(tb + 3, mm);
     tb[5] = 0;
     draw_text(30, 24, 1, COL_WHITE, tb);
+    /* NOTIF-S1: notification badge next to the clock */
+    if (g_notif_count > 0) {
+        char nb[4];
+        nb[0] = (char)('0' + (g_notif_count > 9 ? 9
+                                                : g_notif_count));
+        nb[1] = g_notif_count > 9 ? '+' : 0;
+        nb[2] = 0;
+        fill_round_rect(150, 18, 54, 48, 24, PX(239, 68, 68));
+        draw_text_c(177, 30, 1, COL_WHITE, nb);
+    }
     /* signal bars */
     for (i = 0; i < 4; i++)
         fill_rect(796 + i * 21, 62 - (12 + i * 9), 14, 12 + i * 9,
@@ -71166,6 +71179,703 @@ static int pwa_prompt_hit(int tx, int ty)
     }
     return 1; /* modal: every other tap is spent */
 }
+
+/* ==================================================================
+   NOTIF-S1: Notifications host engine (2026-12-21)
+   ------------------------------------------------------------------
+   Store (<=16, newest last), per-origin permission store
+   (<=16, persisted), native permission dialog, shade
+   cards, click/close event queue for notif.c.  SW
+   notifications + permissions persist in kv key "notif"
+   (line format, tabs/newlines sanitized to spaces);
+   page notifications are session-only and die with the
+   page.  Icon/badge: PNG fetched on the serial path and
+   downsampled 32x32 (PWA-S1 precedent); non-PNG/data:
+   falls back to a letter tile, never faked.  Actions:
+   at most 2 rendered.  Push: no service, notif.c
+   rejects subscribe (stated).
+   ================================================================== */
+#define NOTIF_MAX 16
+#define NOTIF_PERM_MAX 16
+struct notif_ent {
+    int used, id, source; /* 0 page 1 service worker */
+    char origin[320];
+    char scope[512];
+    char title[160];
+    char body[320];
+    char tag[96];
+    char icon_url[512];
+    char badge_url[512];
+    char data[1024];
+    char actions[512];
+    int icon_ok, badge_ok;
+    u16 icon[32 * 32];
+    u16 badge_icon[32 * 32];
+};
+static struct notif_ent g_notifs[NOTIF_MAX];
+static int g_notif_seq = 1;
+static struct {
+    int used, state; /* 1 granted 2 denied */
+    char origin[320];
+} g_notif_perms[NOTIF_PERM_MAX];
+static struct {
+    int kind, id, source; /* 1 click 2 close */
+    char scope[512];
+    char action[64];
+    /* snapshot: close events fire after removal */
+    char title[160];
+    char body[320];
+    char tag[96];
+    char icon_url[512];
+    char badge_url[512];
+    char data[1024];
+} g_notif_evq[16];
+static int g_notif_evq_n;
+static int g_notif_prompt_show;
+static char g_notif_prompt_origin[320];
+static int g_notif_prompt_result = -2; /* -2 none -1 pend
+                                          1 granted 2 denied */
+extern void notif_sw_pump(void);
+extern int snprintf(char *, unsigned long, const char *,
+                    ...);
+extern char *strchr(const char *, int);
+extern char *strstr(const char *, const char *);
+extern int strncmp(const char *, const char *,
+                   unsigned long);
+
+static void notif_marker2(const char *a, const char *b)
+{
+    u_puts("UI NOTIF ");
+    u_puts(a);
+    u_puts(b);
+    u_putc('\n');
+}
+static void notif_sanitize(char *dst, const char *src,
+                           int cap)
+{
+    int i = 0;
+    while (src && src[i] && i < cap - 1) {
+        char c = src[i];
+        dst[i] = (c == '\t' || c == '\n' || c == '\r')
+                     ? ' '
+                     : c;
+        i++;
+    }
+    dst[i] = 0;
+}
+static int notif_recount(void)
+{
+    int i, n = 0;
+    for (i = 0; i < NOTIF_MAX; i++)
+        if (g_notifs[i].used)
+            n++;
+    g_notif_count = n;
+    return n;
+}
+static void notif_persist(void)
+{
+    static char buf[8176];
+    int n = 0, i;
+    if (!g_store_ok)
+        return;
+    for (i = 0; i < NOTIF_PERM_MAX; i++) {
+        int m;
+        if (!g_notif_perms[i].used)
+            continue;
+        m = snprintf(buf + n, sizeof buf - (unsigned long)n,
+                     "P\t%s\t%d\n", g_notif_perms[i].origin,
+                     g_notif_perms[i].state);
+        if (m < 0 || n + m >= (int)sizeof buf)
+            return; /* over quota: keep old state */
+        n += m;
+    }
+    for (i = 0; i < NOTIF_MAX; i++) {
+        struct notif_ent *e = &g_notifs[i];
+        int m;
+        if (!e->used || e->source != 1)
+            continue; /* page notifications do not persist */
+        m = snprintf(buf + n, sizeof buf - (unsigned long)n,
+                     "N\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+                     e->origin, e->scope, e->title, e->body,
+                     e->tag, e->icon_url, e->badge_url,
+                     e->data, e->actions);
+        if (m < 0 || n + m >= (int)sizeof buf)
+            return;
+        n += m;
+    }
+    kv_put("notif", (const u8 *)buf, n);
+}
+static int notif_perm_find(const char *origin)
+{
+    int i;
+    for (i = 0; i < NOTIF_PERM_MAX; i++)
+        if (g_notif_perms[i].used &&
+            s_eq(g_notif_perms[i].origin, origin))
+            return i;
+    return -1;
+}
+int notif_host_permission(const char *origin)
+{
+    int i = notif_perm_find(origin);
+    return i >= 0 ? g_notif_perms[i].state : 0;
+}
+static void notif_perm_set(const char *origin, int state)
+{
+    int i = notif_perm_find(origin);
+    if (i < 0)
+        for (i = 0; i < NOTIF_PERM_MAX; i++)
+            if (!g_notif_perms[i].used)
+                break;
+    if (i >= NOTIF_PERM_MAX)
+        return;
+    g_notif_perms[i].used = 1;
+    g_notif_perms[i].state = state;
+    web_scopy(g_notif_perms[i].origin, origin, 320);
+    notif_persist();
+}
+int notif_host_request(const char *origin)
+{
+    int p = notif_host_permission(origin);
+    if (p != 0) {
+        g_notif_prompt_result = p;
+        return p;
+    }
+    web_scopy(g_notif_prompt_origin, origin, 320);
+    g_notif_prompt_show = 1;
+    g_notif_prompt_result = -1;
+    draw_browser();
+    present();
+    notif_marker2("prompt dialog origin=", origin);
+    return -1;
+}
+int notif_host_prompt_result(void)
+{
+    int r = g_notif_prompt_result;
+    if (r >= 0)
+        g_notif_prompt_result = -2;
+    return r;
+}
+/* dialog geometry shared by draw + hit (PWA-S1 form) */
+#define NOTIF_DLG_X 90
+#define NOTIF_DLG_Y 900
+#define NOTIF_DLG_W 900
+#define NOTIF_DLG_H 420
+static void notif_draw_prompt(void)
+{
+    fill_round_rect_cov(0, 0, UI_W, UI_H, 0, PX(8, 10, 18),
+                        170);
+    fill_round_rect(NOTIF_DLG_X, NOTIF_DLG_Y, NOTIF_DLG_W,
+                    NOTIF_DLG_H, 36, PX(30, 41, 59));
+    fill_round_rect(NOTIF_DLG_X + 48, NOTIF_DLG_Y + 48, 144,
+                    144, 32, PX(239, 68, 68));
+    draw_text_c(NOTIF_DLG_X + 120, NOTIF_DLG_Y + 84, 3,
+                COL_WHITE, "!");
+    draw_text(NOTIF_DLG_X + 232, NOTIF_DLG_Y + 72, 2,
+              COL_WHITE, "发送通知");
+    draw_text(NOTIF_DLG_X + 232, NOTIF_DLG_Y + 150, 1,
+              PX(148, 163, 184), g_notif_prompt_origin);
+    fill_round_rect(NOTIF_DLG_X + 48, NOTIF_DLG_Y + 272,
+                    380, 100, 24, PX(51, 65, 85));
+    draw_text_c(NOTIF_DLG_X + 48 + 190,
+                NOTIF_DLG_Y + 272 + 32, 1, COL_WHITE,
+                "取消");
+    fill_round_rect(NOTIF_DLG_X + 472, NOTIF_DLG_Y + 272,
+                    380, 100, 24, PX(37, 99, 235));
+    draw_text_c(NOTIF_DLG_X + 472 + 190,
+                NOTIF_DLG_Y + 272 + 32, 1, COL_WHITE,
+                "同意");
+}
+static int notif_prompt_hit(int tx, int ty)
+{
+    int by = NOTIF_DLG_Y + 272;
+    if (!g_notif_prompt_show)
+        return 0;
+    if (ty >= by && ty < by + 100 &&
+        tx >= NOTIF_DLG_X + 472 && tx < NOTIF_DLG_X + 852) {
+        g_notif_prompt_show = 0;
+        notif_perm_set(g_notif_prompt_origin, 1);
+        g_notif_prompt_result = 1;
+        notif_marker2("prompt granted origin=",
+                      g_notif_prompt_origin);
+        draw_browser();
+        present();
+        return 1;
+    }
+    if (ty >= by && ty < by + 100 &&
+        tx >= NOTIF_DLG_X + 48 && tx < NOTIF_DLG_X + 428) {
+        g_notif_prompt_show = 0;
+        notif_perm_set(g_notif_prompt_origin, 2);
+        g_notif_prompt_result = 2;
+        notif_marker2("prompt denied origin=",
+                      g_notif_prompt_origin);
+        draw_browser();
+        present();
+        return 1;
+    }
+    return 1; /* modal: every other tap is spent */
+}
+static void notif_fetch_icon(const char *url, u16 *out,
+                             int *ok)
+{
+    static char loc[WEB_URL_MAX];
+    static u16 big[512 * 512];
+    pngdec_info info;
+    int st, x, y;
+    *ok = 0;
+    if (!url[0] || !strncmp(url, "data:", 5))
+        return;
+    st = web_fetch_once(url, loc, (int)sizeof loc);
+    if (st != 200 || g_http_len <= 0)
+        return;
+    if (pngdec_decode(g_http_body, g_http_len, big,
+                      512 * 512, &info) != 0 ||
+        info.w <= 0 || info.h <= 0)
+        return;
+    for (y = 0; y < 32; y++)
+        for (x = 0; x < 32; x++)
+            out[y * 32 + x] =
+                big[(y * info.h / 32) * info.w +
+                    (x * info.w / 32)];
+    *ok = 1;
+}
+static void notif_queue_event(int kind,
+                              struct notif_ent *e,
+                              const char *action)
+{
+    if (g_notif_evq_n >= 16)
+        return;
+    g_notif_evq[g_notif_evq_n].kind = kind;
+    g_notif_evq[g_notif_evq_n].id = e->id;
+    g_notif_evq[g_notif_evq_n].source = e->source;
+    web_scopy(g_notif_evq[g_notif_evq_n].scope, e->scope,
+              512);
+    web_scopy(g_notif_evq[g_notif_evq_n].action,
+              action ? action : "", 64);
+    web_scopy(g_notif_evq[g_notif_evq_n].title, e->title,
+              160);
+    web_scopy(g_notif_evq[g_notif_evq_n].body, e->body,
+              320);
+    web_scopy(g_notif_evq[g_notif_evq_n].tag, e->tag, 96);
+    web_scopy(g_notif_evq[g_notif_evq_n].icon_url,
+              e->icon_url, 512);
+    web_scopy(g_notif_evq[g_notif_evq_n].badge_url,
+              e->badge_url, 512);
+    web_scopy(g_notif_evq[g_notif_evq_n].data, e->data,
+              1024);
+    g_notif_evq_n++;
+}
+int notif_host_take_event(int *kind, int *id, int *source,
+                          char *scope, int scap,
+                          char *action, int cap,
+                          char *title, int tcap,
+                          char *body, int bcap, char *tag,
+                          int gcap, char *icon, int icap,
+                          char *badge, int dcap,
+                          char *data, int jcap)
+{
+    int i;
+    if (!g_notif_evq_n)
+        return 0;
+    *kind = g_notif_evq[0].kind;
+    *id = g_notif_evq[0].id;
+    *source = g_notif_evq[0].source;
+    web_scopy(scope, g_notif_evq[0].scope, scap);
+    web_scopy(action, g_notif_evq[0].action, cap);
+    web_scopy(title, g_notif_evq[0].title, tcap);
+    web_scopy(body, g_notif_evq[0].body, bcap);
+    web_scopy(tag, g_notif_evq[0].tag, gcap);
+    web_scopy(icon, g_notif_evq[0].icon_url, icap);
+    web_scopy(badge, g_notif_evq[0].badge_url, dcap);
+    web_scopy(data, g_notif_evq[0].data, jcap);
+    for (i = 1; i < g_notif_evq_n; i++)
+        g_notif_evq[i - 1] = g_notif_evq[i];
+    g_notif_evq_n--;
+    return 1;
+}
+int notif_host_show(const char *origin, const char *scope,
+                    int source, const char *title,
+                    const char *body, const char *tag,
+                    const char *icon, const char *badge,
+                    const char *data_json,
+                    const char *actions_json)
+{
+    struct notif_ent *e = 0;
+    int i;
+    /* tag replacement: same origin + non-empty tag
+       replaces in place (same host id) */
+    if (tag && tag[0])
+        for (i = 0; i < NOTIF_MAX; i++)
+            if (g_notifs[i].used &&
+                s_eq(g_notifs[i].origin, origin) &&
+                s_eq(g_notifs[i].tag, tag)) {
+                e = &g_notifs[i];
+                notif_marker2("replace tag=", tag);
+                break;
+            }
+    if (!e) {
+        for (i = 0; i < NOTIF_MAX; i++)
+            if (!g_notifs[i].used) {
+                e = &g_notifs[i];
+                break;
+            }
+        if (!e)
+            return -1;
+        memset(e, 0, sizeof *e);
+        e->id = g_notif_seq++;
+    }
+    e->used = 1;
+    e->source = source;
+    web_scopy(e->origin, origin, sizeof e->origin);
+    web_scopy(e->scope, scope ? scope : "",
+              sizeof e->scope);
+    notif_sanitize(e->title, title, sizeof e->title);
+    notif_sanitize(e->body, body, sizeof e->body);
+    notif_sanitize(e->tag, tag, sizeof e->tag);
+    web_scopy(e->icon_url, icon ? icon : "",
+              sizeof e->icon_url);
+    web_scopy(e->badge_url, badge ? badge : "",
+              sizeof e->badge_url);
+    notif_sanitize(e->data, data_json, sizeof e->data);
+    notif_sanitize(e->actions, actions_json,
+                   sizeof e->actions);
+    notif_fetch_icon(e->icon_url, e->icon, &e->icon_ok);
+    notif_fetch_icon(e->badge_url, e->badge_icon,
+                     &e->badge_ok);
+    notif_recount();
+    notif_persist();
+    u_puts("UI NOTIF show id=");
+    u_dec((u64)e->id);
+    u_puts(source ? " src=sw title=" : " src=page title=");
+    u_puts(e->title);
+    u_puts(" tag=");
+    u_puts(e->tag);
+    u_puts(" icon=");
+    u_dec((u64)e->icon_ok);
+    u_putc('\n');
+    return e->id;
+}
+static struct notif_ent *notif_find(int id)
+{
+    int i;
+    for (i = 0; i < NOTIF_MAX; i++)
+        if (g_notifs[i].used && g_notifs[i].id == id)
+            return &g_notifs[i];
+    return 0;
+}
+int notif_host_close_id(int id)
+{
+    struct notif_ent *e = notif_find(id);
+    if (!e)
+        return 0;
+    e->used = 0;
+    notif_recount();
+    notif_persist();
+    u_puts("UI NOTIF removed id=");
+    u_dec((u64)id);
+    u_putc('\n');
+    return 1;
+}
+int notif_host_list(const char *origin, const char *scope,
+                    const char *tag, int *ids, int max)
+{
+    int i, n = 0;
+    for (i = 0; i < NOTIF_MAX && n < max; i++) {
+        struct notif_ent *e = &g_notifs[i];
+        if (!e->used || e->source != 1)
+            continue;
+        if (!s_eq(e->origin, origin) ||
+            !s_eq(e->scope, scope))
+            continue;
+        if (tag && tag[0] && !s_eq(e->tag, tag))
+            continue;
+        ids[n++] = e->id;
+    }
+    return n;
+}
+int notif_host_get(int id, char *origin, int ocap,
+                   char *scope, int scap, int *source,
+                   char *title, int tcap, char *body,
+                   int bcap, char *tag, int gcap,
+                   char *icon, int icap, char *badge,
+                   int dcap, char *data, int jcap)
+{
+    struct notif_ent *e = notif_find(id);
+    if (!e)
+        return -1;
+    web_scopy(origin, e->origin, ocap);
+    web_scopy(scope, e->scope, scap);
+    *source = e->source;
+    web_scopy(title, e->title, tcap);
+    web_scopy(body, e->body, bcap);
+    web_scopy(tag, e->tag, gcap);
+    web_scopy(icon, e->icon_url, icap);
+    web_scopy(badge, e->badge_url, dcap);
+    web_scopy(data, e->data, jcap);
+    return 0;
+}
+void notif_host_page_gone(const char *origin)
+{
+    int i, n = 0;
+    for (i = 0; i < NOTIF_MAX; i++)
+        if (g_notifs[i].used && g_notifs[i].source == 0 &&
+            s_eq(g_notifs[i].origin, origin)) {
+            g_notifs[i].used = 0;
+            n++;
+        }
+    if (n) {
+        notif_recount();
+        u_puts("UI NOTIF page-gone n=");
+        u_dec((u64)n);
+        u_putc('\n');
+    }
+}
+/* split one kv line into tab fields (in place) */
+static int notif_split(char *line, char **f, int maxf)
+{
+    int n = 0;
+    char *p = line;
+    while (n < maxf) {
+        char *tab;
+        f[n++] = p;
+        tab = strchr(p, '\t');
+        if (!tab)
+            break;
+        *tab = 0;
+        p = tab + 1;
+    }
+    return n;
+}
+static void notif_load_all(void)
+{
+    static char buf[8176];
+    const u8 *p;
+    int len, nperm = 0, nnotif = 0;
+    char *line, *save = 0;
+    if (!g_store_ok)
+        return;
+    p = kv_get("notif", &len);
+    if (!p || len <= 0)
+        return;
+    if (len >= (int)sizeof buf)
+        len = (int)sizeof buf - 1;
+    memcpy(buf, p, (unsigned long)len);
+    buf[len] = 0;
+    for (line = buf; line && *line; line = save) {
+        char *nl = strchr(line, '\n');
+        char *f[12];
+        int nf;
+        save = nl ? nl + 1 : 0;
+        if (nl)
+            *nl = 0;
+        nf = notif_split(line, f, 12);
+        if (nf >= 3 && f[0][0] == 'P') {
+            int i = notif_perm_find(f[1]);
+            if (i < 0)
+                for (i = 0; i < NOTIF_PERM_MAX; i++)
+                    if (!g_notif_perms[i].used)
+                        break;
+            if (i < NOTIF_PERM_MAX) {
+                g_notif_perms[i].used = 1;
+                g_notif_perms[i].state =
+                    f[2][0] == '1' ? 1 : 2;
+                web_scopy(g_notif_perms[i].origin, f[1],
+                          320);
+                nperm++;
+            }
+        } else if (nf >= 10 && f[0][0] == 'N') {
+            int i;
+            struct notif_ent *e = 0;
+            for (i = 0; i < NOTIF_MAX; i++)
+                if (!g_notifs[i].used) {
+                    e = &g_notifs[i];
+                    break;
+                }
+            if (!e)
+                continue;
+            memset(e, 0, sizeof *e);
+            e->used = 1;
+            e->source = 1;
+            e->id = g_notif_seq++;
+            web_scopy(e->origin, f[1], sizeof e->origin);
+            web_scopy(e->scope, f[2], sizeof e->scope);
+            web_scopy(e->title, f[3], sizeof e->title);
+            web_scopy(e->body, f[4], sizeof e->body);
+            web_scopy(e->tag, f[5], sizeof e->tag);
+            web_scopy(e->icon_url, f[6],
+                      sizeof e->icon_url);
+            web_scopy(e->badge_url, f[7],
+                      sizeof e->badge_url);
+            web_scopy(e->data, f[8], sizeof e->data);
+            web_scopy(e->actions, f[9],
+                      sizeof e->actions);
+            nnotif++;
+        }
+    }
+    notif_recount();
+    if (nperm || nnotif) {
+        u_puts("UI LOAD notif perms=");
+        u_dec((u64)nperm);
+        u_puts(" notifs=");
+        u_dec((u64)nnotif);
+        u_putc('\n');
+    }
+}
+/* shade card geometry shared by draw + hit */
+#define NOTIF_CARD_Y0 460
+#define NOTIF_CARD_PITCH 216
+#define NOTIF_CARD_H 196
+#define NOTIF_CARD_MAX_SHOW 4
+static int notif_visible_ids(int *ids, int max)
+{
+    int i, n = 0;
+    /* newest first */
+    for (i = NOTIF_MAX - 1; i >= 0 && n < max; i--)
+        if (g_notifs[i].used)
+            ids[n++] = g_notifs[i].id;
+    return n;
+}
+/* parse actions JSON [{"action":"a","title":"T"}] subset:
+   extract up to 2 (action,title) pairs by key scan */
+static int notif_parse_actions(const char *json,
+                               char acts[][64],
+                               char titles[][64])
+{
+    int n = 0;
+    const char *p = json;
+    while (n < 2 && p) {
+        const char *a = strstr(p, "\"action\"");
+        const char *t, *q;
+        int i;
+        if (!a)
+            break;
+        a = strchr(a + 8, '"');
+        if (!a)
+            break;
+        a++;
+        i = 0;
+        while (a[i] && a[i] != '"' && i < 63) {
+            acts[n][i] = a[i];
+            i++;
+        }
+        acts[n][i] = 0;
+        t = strstr(a, "\"title\"");
+        titles[n][0] = 0;
+        if (t) {
+            q = strchr(t + 7, '"');
+            if (q) {
+                q++;
+                i = 0;
+                while (q[i] && q[i] != '"' && i < 63) {
+                    titles[n][i] = q[i];
+                    i++;
+                }
+                titles[n][i] = 0;
+            }
+        }
+        if (!titles[n][0])
+            web_scopy(titles[n], acts[n], 64);
+        n++;
+        p = a;
+    }
+    return n;
+}
+static void notif_draw_icon(struct notif_ent *e, int x,
+                            int y, int sz)
+{
+    int px, py;
+    if (e->icon_ok) {
+        for (py = 0; py < sz; py++)
+            for (px = 0; px < sz; px++) {
+                u16 v = e->icon[(py * 32 / sz) * 32 +
+                                (px * 32 / sz)];
+                int r = ((v >> 11) & 31) * 255 / 31;
+                int g = ((v >> 5) & 63) * 255 / 63;
+                int b = (v & 31) * 255 / 31;
+                fb[(y + py) * UI_W + x + px] = PX(r, g, b);
+            }
+    } else {
+        char buf[8];
+        int n = 0;
+        fill_round_rect(x, y, sz, sz, 24,
+                        e->source ? PX(37, 99, 235)
+                                  : PX(239, 68, 68));
+        if (e->title[0])
+            buf[n++] = e->title[0];
+        while (e->title[n] &&
+               (e->title[n] & 0xC0) == 0x80 && n < 7) {
+            buf[n] = e->title[n];
+            n++;
+        }
+        buf[n] = 0;
+        draw_text_c(x + sz / 2, y + sz / 2 - 24, 2,
+                    COL_WHITE, buf);
+    }
+    if (e->badge_ok) {
+        int bs = 36;
+        for (py = 0; py < bs; py++)
+            for (px = 0; px < bs; px++) {
+                u16 v = e->badge_icon[(py * 32 / bs) * 32 +
+                                      (px * 32 / bs)];
+                int r = ((v >> 11) & 31) * 255 / 31;
+                int g = ((v >> 5) & 63) * 255 / 63;
+                int b = (v & 31) * 255 / 31;
+                fb[(y + sz - bs + py) * UI_W + x + sz - bs +
+                   px] = PX(r, g, b);
+            }
+    }
+}
+static void notif_draw_cards(void)
+{
+    int ids[NOTIF_MAX], n, i;
+    n = notif_visible_ids(ids, NOTIF_MAX);
+    if (!n) {
+        draw_text(60, NOTIF_CARD_Y0 + 20, 1,
+                  PX(148, 163, 184), "暂无通知");
+        return;
+    }
+    for (i = 0; i < n && i < NOTIF_CARD_MAX_SHOW; i++) {
+        struct notif_ent *e = notif_find(ids[i]);
+        int y = NOTIF_CARD_Y0 + i * NOTIF_CARD_PITCH;
+        char acts[2][64], titles[2][64];
+        int na, k;
+        if (!e)
+            continue;
+        fill_round_rect(60, y, UI_W - 120, NOTIF_CARD_H,
+                        28, PX(24, 30, 54));
+        notif_draw_icon(e, 92, y + 32, 96);
+        draw_text(220, y + 28, 2, COL_WHITE, e->title);
+        draw_text(220, y + 92, 1, PX(148, 163, 184),
+                  e->body);
+        na = notif_parse_actions(e->actions, acts, titles);
+        if (!na)
+            draw_text(220, y + 140, 1, PX(100, 116, 139),
+                      e->origin);
+        /* dismiss X */
+        draw_text(UI_W - 140, y + 24, 2,
+                  PX(148, 163, 184), "x");
+        for (k = 0; k < na; k++) {
+            int bx = 220 + k * 300;
+            fill_round_rect(bx, y + NOTIF_CARD_H - 64, 280,
+                            52, 16, PX(37, 99, 235));
+            draw_text_c(bx + 140, y + NOTIF_CARD_H - 52, 1,
+                        COL_WHITE, titles[k]);
+        }
+    }
+    if (n > NOTIF_CARD_MAX_SHOW) {
+        char more[32];
+        snprintf(more, sizeof more, "+%d 更多",
+                 n - NOTIF_CARD_MAX_SHOW);
+        draw_text(60,
+                  NOTIF_CARD_Y0 +
+                      NOTIF_CARD_MAX_SHOW *
+                          NOTIF_CARD_PITCH +
+                      8,
+                  1, PX(148, 163, 184), more);
+    }
+}
+/* shade tap: 1 = handled (card/action/dismiss) */
+static int notif_shade_hit(int tx, int ty);
+
 /* current page's installed slot (browser menu), or -1 */
 static int pwa_current_installed(void)
 {
@@ -72773,6 +73483,9 @@ pwa_page_area:
     /* PWA-S1: install dialog floats over everything */
     if (g_pwa_prompt_show)
         pwa_draw_prompt();
+    /* NOTIF-S1: permission dialog floats over everything */
+    if (g_notif_prompt_show)
+        notif_draw_prompt();
 }
 
 /* FORMS-S2: a tap on a dropdown row - a disabled option
@@ -73206,6 +73919,8 @@ static void web_list_hit(int tx, int ty)
 static void web_hit(int tx, int ty)
 {
     int i;
+    if (notif_prompt_hit(tx, ty))
+        return; /* NOTIF-S1 modal permission dialog */
     if (pwa_prompt_hit(tx, ty))
         return; /* PWA-S1 modal install dialog */
     if (pwa_standalone_hit(tx, ty))
@@ -74713,12 +75428,12 @@ static void draw_current(void)
     }
 }
 
-/* notification shade placeholder: time/date header plus three
-   status rows; the real notification service arrives with P5 */
+/* notification shade: time/date header + NOTIF-S1 cards
+   (real notifications; empty state stated) */
 static void draw_shade(void)
 {
-    int hh, mm, ss, wd, i;
-    char tb[6], date[64];
+    int hh, mm, ss, wd;
+    char tb[6], date[64], cnt[32];
     fill_rect(0, 0, UI_W, 1420, PX(11, 14, 28));
     fill_rect(0, 1416, UI_W, 4, PX(56, 66, 96));
     wall_time(&hh, &mm, &ss, &wd);
@@ -74730,30 +75445,13 @@ static void draw_shade(void)
     fmt_date(date);
     draw_text(64, 268, 1, PX(148, 163, 184), date);
     draw_text(60, 380, 2, COL_WHITE, "通知");
-    for (i = 0; i < 3; i++) {
-        int y = 500 + i * 200;
-        const char *label, *val;
-        u32 color;
-        if (i == 0) {
-            label = "时钟";
-            val = tb;
-            color = PX(14, 165, 233);
-        } else if (i == 1) {
-            label = "网络";
-            val = "开";
-            color = PX(168, 85, 247);
-        } else {
-            label = "电池";
-            val = "51%";
-            color = PX(34, 197, 94);
-        }
-        fill_round_rect(60, y, UI_W - 120, 170, 28, PX(24, 30, 54));
-        fill_round_rect(92, y + 37, 96, 96, 24, color);
-        draw_text(240, y + 55, 2, COL_WHITE, label);
-        draw_text(980 - text_width(val, 2), y + 55, 2,
-                  PX(148, 163, 184), val);
+    if (g_notif_count > 0) {
+        snprintf(cnt, sizeof cnt, "%d", g_notif_count);
+        draw_text(240, 380, 2, PX(239, 68, 68), cnt);
     }
-    fill_round_rect(UI_W / 2 - 70, 1360, 140, 12, 6, PX(100, 116, 139));
+    notif_draw_cards();
+    fill_round_rect(UI_W / 2 - 70, 1360, 140, 12, 6,
+                    PX(100, 116, 139));
 }
 static int g_shade_from;
 static void open_shade(void)
@@ -74770,6 +75468,59 @@ static void close_shade(void)
     draw_current();
     present();
     u_puts("UI SHADE close\n");
+}
+/* NOTIF-S1 shade tap: dismiss X removes + close event
+   (shade stays); action button queues click(action) and
+   closes the shade; card body queues click("") and
+   closes the shade back to the page.  0 = not a card. */
+static int notif_shade_hit(int tx, int ty)
+{
+    int ids[NOTIF_MAX], n, i;
+    n = notif_visible_ids(ids, NOTIF_MAX);
+    for (i = 0; i < n && i < NOTIF_CARD_MAX_SHOW; i++) {
+        struct notif_ent *e = notif_find(ids[i]);
+        int y = NOTIF_CARD_Y0 + i * NOTIF_CARD_PITCH;
+        char acts[2][64], titles[2][64];
+        int na, k;
+        if (!e || tx < 60 || tx >= UI_W - 60 ||
+            ty < y || ty >= y + NOTIF_CARD_H)
+            continue;
+        if (tx >= UI_W - 180 && ty < y + 90) {
+            u_puts("UI NOTIF dismiss id=");
+            u_dec((u64)e->id);
+            u_putc('\n');
+            notif_queue_event(2, e, "");
+            e->used = 0;
+            notif_recount();
+            notif_persist();
+            draw_shade();
+            present();
+            return 1;
+        }
+        na = notif_parse_actions(e->actions, acts, titles);
+        for (k = 0; k < na; k++) {
+            int bx = 220 + k * 300;
+            if (tx >= bx && tx < bx + 280 &&
+                ty >= y + NOTIF_CARD_H - 64 &&
+                ty < y + NOTIF_CARD_H - 12) {
+                u_puts("UI NOTIF action id=");
+                u_dec((u64)e->id);
+                u_puts(" action=");
+                u_puts(acts[k]);
+                u_putc('\n');
+                notif_queue_event(1, e, acts[k]);
+                close_shade();
+                return 1;
+            }
+        }
+        u_puts("UI NOTIF click id=");
+        u_dec((u64)e->id);
+        u_putc('\n');
+        notif_queue_event(1, e, "");
+        close_shade();
+        return 1;
+    }
+    return 0;
 }
 
 /* ==================================================================
@@ -80852,6 +81603,8 @@ void ui_main(const void *dtb_ptr)
                          demo presets (no-op without a disk) */
     sw_load_all(); /* SW-S1: registrations + caches
                       (no-op without the keys) */
+    notif_load_all(); /* NOTIF-S1: permissions + SW
+                         notifications (kv "notif") */
     imgtab_load(); /* SAVEIMG-S1: the saved-image index
                       (no-op without the key) */
     atttab_load(); /* MAIL-S3: the saved-attachment index
@@ -81332,7 +82085,8 @@ void ui_main(const void *dtb_ptr)
                     }
                 }
             } else if (g_state == STATE_SHADE) {
-                close_shade(); /* any tap dismisses the shade */
+                if (!notif_shade_hit(tx, ty))
+                    close_shade();
             }
         }
         if (ev_gesture) {
@@ -81451,6 +82205,8 @@ void ui_main(const void *dtb_ptr)
            the open app (background pages' timers pause -
            the S1 boundary). A timer callback that set
            location.href navigates for real. */
+        notif_sw_pump(); /* NOTIF-S1: SW notification
+                            click/close delivery */
         if (g_state == STATE_APP &&
             app_at(g_app)->page == 25) {
             static char jsnav[WEB_URL_MAX], jstgt[WEB_URL_MAX];

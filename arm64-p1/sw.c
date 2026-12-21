@@ -27,6 +27,10 @@
  *  - Push, background/periodic sync, navigation
  *    preload, importScripts, clients.get/openWindow:
  *    not implemented (absent, feature-detectable).
+ *    NOTIF-S1 adds registration.showNotification/
+ *    getNotifications + notificationclick/close events
+ *    and a pushManager whose subscribe() rejects
+ *    NotSupportedError (no push service, stated).
  *  - Secure context: https, plus http on localhost /
  *    127.0.0.1 / [::1] (the browser localhost rule).
  *  - Scope: default is the script's directory; an
@@ -104,6 +108,18 @@ extern void js_invoke(void *fn, void *arg, void *stack_top);
 /* page-side event queue (jsrun.c): kind 0 controllerchange,
    1 updatefound, 2 statechange */
 extern void js_sw_event(int kind, int reg, int worker);
+/* NOTIF-S1 (notif.c): registration notification surface
+   + Notification object builder for click/close events */
+extern void notif_reg_props(JSContext *ctx, JSRuntime *rt,
+                            JSValue reg, int ri);
+extern JSValue notif_wrap_snapshot(JSContext *ctx,
+                                   JSRuntime *rt, int id,
+                                   const char *title,
+                                   const char *body,
+                                   const char *tag,
+                                   const char *icon,
+                                   const char *badge,
+                                   const char *data);
 
 #define SW_URL_MAX 512
 #define SW_MAX_REG 4
@@ -352,9 +368,10 @@ struct sw_worker {
     JSContext *ctx;
     int skip_waiting;
     /* listeners per type: 0 install 1 activate 2 fetch
-       3 message */
-    JSValue listeners[4][8];
-    int nlisteners[4];
+       3 message 4 notificationclick 5 notificationclose
+       (NOTIF-S1) */
+    JSValue listeners[6][8];
+    int nlisteners[6];
     /* timers (advance only during event pumps) */
     struct {
         int active;
@@ -2385,8 +2402,9 @@ static int sw_fire(int wi, int type, JSValue event,
     JSContext *ctx = w->ctx;
     struct sw_dispatch *saved = g_cur_dispatch;
     int i, rc = 0;
-    static const char *names[4] = {"install", "activate",
-                                   "fetch", "message"};
+    static const char *names[6] = {
+        "install", "activate", "fetch", "message",
+        "notificationclick", "notificationclose"};
     memset(d, 0, sizeof *d);
     d->worker = wi;
     d->type = type;
@@ -2483,6 +2501,10 @@ static JSValue sw_add_listener_fn(JSContext *ctx,
         ti = 2;
     else if (sw_eq(type, "message"))
         ti = 3;
+    else if (sw_eq(type, "notificationclick"))
+        ti = 4;
+    else if (sw_eq(type, "notificationclose"))
+        ti = 5;
     JS_FreeCString(ctx, type);
     if (ti < 0)
         return JS_UNDEFINED; /* unknown types never fire */
@@ -2517,6 +2539,10 @@ static JSValue sw_remove_listener_fn(JSContext *ctx,
         ti = 2;
     else if (sw_eq(type, "message"))
         ti = 3;
+    else if (sw_eq(type, "notificationclick"))
+        ti = 4;
+    else if (sw_eq(type, "notificationclose"))
+        ti = 5;
     JS_FreeCString(ctx, type);
     if (ti < 0)
         return JS_UNDEFINED;
@@ -2946,6 +2972,9 @@ static int sw_ensure_realm(int wi)
         JS_NewCFunctionMagic(w->ctx, sw_reg_update_fn,
                              "update", 0,
                              JS_CFUNC_generic_magic, wi));
+    /* NOTIF-S1: showNotification/getNotifications/
+       pushManager (push rejects: no push service) */
+    notif_reg_props(w->ctx, w->rt, v, w->reg);
     JS_SetPropertyStr(w->ctx, glob, "registration", v);
     /* location */
     v = JS_NewObject(w->ctx);
@@ -3035,7 +3064,7 @@ static void sw_free_realm(int wi)
     int t, i;
     if (!w->ctx)
         return;
-    for (t = 0; t < 4; t++) {
+    for (t = 0; t < 6; t++) {
         for (i = 0; i < w->nlisteners[t]; i++)
             JS_FreeValue(w->ctx, w->listeners[t][i]);
         w->nlisteners[t] = 0;
@@ -3819,6 +3848,78 @@ int sw_post_message_c(int wi, const char *json)
     a.wi = wi;
     a.json = json;
     return sw_call(sw_msg_inner, &a);
+}
+
+/* NOTIF-S1: notificationclick/notificationclose dispatch
+   (called from notif.c main-loop pump).  kind 0 click
+   1 close.  The event carries a Notification object
+   (notif.c builder) + action; waitUntil pumps as usual.
+   No active worker for the scope: dropped, stated. */
+struct sw_notif_args {
+    char scope[SW_URL_MAX];
+    char action[64];
+    char title[160];
+    char body[320];
+    char tag[96];
+    char icon[512];
+    char badge[512];
+    char data[1024];
+    int kind, id;
+};
+static int sw_notif_inner(void *arg)
+{
+    struct sw_notif_args *a = (struct sw_notif_args *)arg;
+    int ri = -1, wi, i;
+    struct sw_dispatch d;
+    JSValue ev;
+    for (i = 0; i < SW_MAX_REG; i++)
+        if (g_regs[i].used &&
+            sw_eq(g_regs[i].scope, a->scope)) {
+            ri = i;
+            break;
+        }
+    if (ri < 0 || g_regs[ri].active < 0) {
+        sw_host_marker("notif event dropped (no active "
+                       "worker)");
+        return -1;
+    }
+    wi = g_regs[ri].active;
+    if (sw_ensure_realm(wi) != 0)
+        return -1;
+    ev = sw_make_event(g_workers[wi].ctx,
+                       a->kind ? "notificationclose"
+                               : "notificationclick");
+    JS_SetPropertyStr(
+        g_workers[wi].ctx, ev, "notification",
+        notif_wrap_snapshot(g_workers[wi].ctx,
+                            g_workers[wi].rt, a->id,
+                            a->title, a->body, a->tag,
+                            a->icon, a->badge, a->data));
+    JS_SetPropertyStr(g_workers[wi].ctx, ev, "action",
+                      JS_NewString(g_workers[wi].ctx,
+                                   a->action));
+    sw_fire(wi, a->kind ? 5 : 4, ev, &d);
+    JS_FreeValue(g_workers[wi].ctx, ev);
+    return 0;
+}
+int sw_notif_event_c(const char *scope, int kind, int id,
+                     const char *action, const char *title,
+                     const char *body, const char *tag,
+                     const char *icon, const char *badge,
+                     const char *data)
+{
+    struct sw_notif_args a;
+    sw_scopy(a.scope, scope, SW_URL_MAX);
+    sw_scopy(a.action, action ? action : "", 64);
+    sw_scopy(a.title, title ? title : "", 160);
+    sw_scopy(a.body, body ? body : "", 320);
+    sw_scopy(a.tag, tag ? tag : "", 96);
+    sw_scopy(a.icon, icon ? icon : "", 512);
+    sw_scopy(a.badge, badge ? badge : "", 512);
+    sw_scopy(a.data, data ? data : "null", 1024);
+    a.kind = kind;
+    a.id = id;
+    return sw_call(sw_notif_inner, &a);
 }
 
 /* ---------- info API (jsrun.c) ---------- */

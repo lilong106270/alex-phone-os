@@ -42955,6 +42955,373 @@ def main_dl2():
 
 
 
+def main_notif():
+    """NOTIF-S1: Notifications API subset.
+
+    Two boots on one fresh 64 MiB disk, proxy :8126 +
+    site :8130 (+ second site :8131 for the deny origin):
+    - /notif.html?p=1: permission default/prompt, Ask ->
+      native dialog -> driver taps 允许 -> granted; page
+      Notification (tag replace), SW showNotification,
+      getNotifications + tag filter, pushManager
+      subscribe rejects NotSupportedError /
+      getSubscription null / permissionState denied,
+      permissions.query notifications=granted push=denied.
+    - shade: both cards rendered (pixel legs on the red
+      page icon + blue SW icon), tap page card body ->
+      onclick; tap SW card action -> notificationclick
+      action=open in the worker (closes itself);
+      Check SW -> 0; tap page card X -> onclose.
+    - deny origin :8131: dialog 拒绝 -> denied, page
+      constructor blocked, showNotification rejects.
+    - Persist SW notification, boot2 same disk:
+      UI LOAD notif, permission persisted granted,
+      getNotifications has Persist Me, shade X ->
+      notificationclose in the worker.
+    Evidence: logs/parallel-notif{,-boot2}-serial.log,
+    results/parallel-notif-{dialog,shade,page,boot2}.png.
+    """
+    tag = "parallel-notif"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "notif-s1",
+                        "notif-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+    cur_log = [log1]
+
+    def log_from(off):
+        try:
+            with open(cur_log[0], "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=180):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(cur_log[0])
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(cur_log[0], off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def no_fails(off, what):
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "NOTIF " in ln and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{what} failures: {fails}")
+        return chunk
+
+    def tap_link(off, text):
+        chunk = log_from(0)
+        link = None
+        for ln in chunk.splitlines():
+            if "UI WEB link" in ln and f"t={text}" in ln:
+                mx = re.search(r"y=(\d+) x=(\d+)", ln)
+                if mx:
+                    link = (int(mx.group(2)) + 40,
+                            int(mx.group(1)) + 20)
+        if not link:
+            raise RuntimeError(f"link {text} not found")
+        qmp.tap(*link)
+
+    def open_shade(off):
+        qmp.drag(540, 30, 540, 1000, steps=20,
+                 step_delay=0.08)
+        if not wait_marker(off, "UI SHADE open", 30):
+            raise RuntimeError("shade did not open")
+        time.sleep(0.6)
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130"),
+                     ("web-test-site.py", sitelog, "8131")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130, 8131):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + sites :8130/:8131 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY (boot1)")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        # leg 1: permission default -> dialog -> granted
+        off = nav("127.0.0.1:8130/notif.html?p=1",
+                  "Notif Page")
+        for want in ("UI JS log NOTIF api=function",
+                     "UI JS log NOTIF maxactions=ok",
+                     "UI JS log NOTIF perm=default",
+                     "UI JS log NOTIF permquery=prompt",
+                     "UI JS log NOTIF sw=ok"):
+            if not wait_marker(off, want, 60):
+                raise RuntimeError(f"marker {want} missing")
+        tap_link(off, "Ask Permission")
+        if not wait_marker(off, "UI NOTIF prompt dialog"):
+            raise RuntimeError("prompt dialog missing")
+        shot("parallel-notif-dialog")
+        qmp.tap(752, 1222)  # 允许
+        if not wait_marker(off, "UI JS log NOTIF done1"):
+            raise RuntimeError("done1 missing")
+        chunk = no_fails(off, "main")
+        for want in ("UI NOTIF prompt granted",
+                     "UI JS log NOTIF perm-after=granted",
+                     "UI JS log NOTIF ctor-fields=ok",
+                     "UI NOTIF replace tag=page1",
+                     "UI NOTIF show id=",
+                     "src=page title=Page Hello 2",
+                     "src=sw title=SW Hello",
+                     "UI JS log NOTIF getnotif-count=ok",
+                     "UI JS log NOTIF getnotif-title=ok",
+                     "UI JS log NOTIF getnotif-tagfilter=ok",
+                     "UI JS log NOTIF push-reject=ok",
+                     "UI JS log NOTIF push-sub-null=ok",
+                     "UI JS log NOTIF push-state=ok",
+                     "UI JS log NOTIF permquery-granted=ok",
+                     "UI JS log NOTIF permquery-push=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("permission+page/SW show+push reject ok")
+        shot("parallel-notif-page")
+
+        # leg 2: shade cards + pixel legs
+        off = _log_size(cur_log[0])
+        open_shade(off)
+        ppm = shot("parallel-notif-shade")
+        # SW card (newest) icon centre: 92+48, 460+32+48
+        px = ppm_pixel(ppm, 140, 540)
+        if not (px[2] > 150 and px[0] < 120):
+            raise RuntimeError(f"SW icon pixel {px}")
+        # page card icon centre: y += 216
+        px = ppm_pixel(ppm, 140, 756)
+        if not (px[0] > 180 and px[2] < 120):
+            raise RuntimeError(f"page icon pixel {px}")
+        steps.append("shade cards + icon pixels ok")
+
+        # tap page card body -> onclick, shade closes
+        qmp.tap(500, 756)
+        if not wait_marker(off, "UI NOTIF click id=", 30):
+            raise RuntimeError("card click marker missing")
+        if not wait_marker(off, "UI JS log NOTIF "
+                                "page-click=ok", 30):
+            raise RuntimeError("page onclick missing")
+        steps.append("page card click -> onclick ok")
+
+        # shade again: SW card action button
+        off = _log_size(cur_log[0])
+        open_shade(off)
+        qmp.tap(360, 460 + 158)  # action btn centre
+        if not wait_marker(
+                off, "UI SW log NOTIFSW click action=open "
+                     "title=SW Hello data=9", 30):
+            raise RuntimeError("notificationclick missing")
+        steps.append("SW action -> notificationclick ok")
+
+        # Check SW: worker closed it in the handler
+        off = _log_size(cur_log[0])
+        tap_link(off, "Check SW")
+        if not wait_marker(off, "UI JS log NOTIF "
+                                "check-count=0", 30):
+            raise RuntimeError("check-count=0 missing")
+        steps.append("getNotifications after close = 0")
+
+        # shade: dismiss page card via X -> onclose
+        off = _log_size(cur_log[0])
+        open_shade(off)
+        qmp.tap(950, 500)
+        if not wait_marker(off, "UI NOTIF dismiss id=", 30):
+            raise RuntimeError("dismiss marker missing")
+        qmp.tap(540, 1200)  # blank: close shade
+        if not wait_marker(off, "UI SHADE close", 30):
+            raise RuntimeError("shade close missing")
+        if not wait_marker(off, "UI JS log NOTIF "
+                                "page-close=ok", 30):
+            raise RuntimeError("page onclose missing")
+        steps.append("dismiss X -> onclose ok")
+
+        # leg 3: deny origin
+        off = nav("127.0.0.1:8131/notif.html?p=deny",
+                  "Notif Page")
+        if not wait_marker(off, "UI JS log NOTIF "
+                                "perm=default", 60):
+            raise RuntimeError("deny perm=default missing")
+        if not wait_marker(off, "UI JS log NOTIF sw=ok",
+                           60):
+            raise RuntimeError("deny sw=ok missing")
+        tap_link(off, "Ask Permission")
+        if not wait_marker(off, "UI NOTIF prompt dialog"):
+            raise RuntimeError("deny dialog missing")
+        qmp.tap(328, 1222)  # 拒绝
+        if not wait_marker(off, "UI JS log NOTIF done-deny"):
+            raise RuntimeError("done-deny missing")
+        chunk = no_fails(off, "deny")
+        for want in ("UI NOTIF prompt denied",
+                     "UI JS log NOTIF perm-after=denied",
+                     "UI JS log NOTIF blocked-title=ok",
+                     "UI JS log NOTIF sw-blocked-reject=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        if "src=page title=Blocked One" in chunk:
+            raise RuntimeError("blocked notification shown")
+        steps.append("deny origin: blocked + reject ok")
+
+        # leg 4: persist an SW notification, reboot
+        off = nav("127.0.0.1:8130/notif.html?p=1",
+                  "Notif Page")
+        if not wait_marker(off, "UI JS log NOTIF "
+                                "perm=granted", 60):
+            raise RuntimeError("perm persisted in-session "
+                               "missing")
+        if not wait_marker(off, "UI JS log NOTIF sw=ok",
+                           60):
+            raise RuntimeError("sw=ok (persist leg) missing")
+        tap_link(off, "Persist SW")
+        if not wait_marker(off, "UI JS log NOTIF "
+                                "persist-shown", 30):
+            raise RuntimeError("persist-shown missing")
+        steps.append("persist SW notification shown")
+
+        stop_qemu(qemu, qmp)
+        qemu = None
+        cur_log[0] = log2
+        qemu, qmp = start_qemu(log2, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("never READY (boot2)")
+        if not wait_serial("UI LOAD notif perms=2 "
+                           "notifs=1", 30, log2):
+            raise RuntimeError("UI LOAD notif missing")
+        steps.append("boot2: UI LOAD notif perms=2 notifs=1")
+        open_home_app(qmp, log2, "browser")
+        time.sleep(0.6)
+        off = nav("127.0.0.1:8130/notif.html?p=2",
+                  "Notif Page")
+        if not wait_marker(off, "UI JS log NOTIF "
+                                "perm=granted", 60):
+            raise RuntimeError("boot2 perm=granted missing")
+        if not wait_marker(off, "UI JS log NOTIF done2",
+                           60):
+            raise RuntimeError("done2 missing")
+        chunk = no_fails(off, "boot2")
+        for want in ("UI JS log NOTIF boot2-count=ok",
+                     "UI JS log NOTIF boot2-title=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("boot2 persisted perm+notification ok")
+        off = _log_size(cur_log[0])
+        open_shade(off)
+        shot("parallel-notif-boot2")
+        qmp.tap(950, 500)  # dismiss Persist Me
+        if not wait_marker(
+                off, "UI SW log NOTIFSW close "
+                     "title=Persist Me tag=persist", 30):
+            raise RuntimeError("notificationclose missing")
+        steps.append("boot2 dismiss -> notificationclose ok")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as fh:
+                        comm = fh.read().strip()
+                except OSError:
+                    continue
+                if comm.startswith("qemu-system-aar"):
+                    left.append(pid)
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            steps.append(f"FAIL qemu left {left}")
+            rc = 1
+    print("UI DRIVE NOTIF " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
+
 def main_pwa():
     """PWA-S1: Web App Manifest + install subset.
 
@@ -43664,6 +44031,8 @@ if __name__ == "__main__":
         sys.exit(main_wasm2())
     if len(sys.argv) > 1 and sys.argv[1] == "wasmgc":
         sys.exit(main_wasmgc())
+    if len(sys.argv) > 1 and sys.argv[1] == "notif":
+        sys.exit(main_notif())
     if len(sys.argv) > 1 and sys.argv[1] == "pwa":
         sys.exit(main_pwa())
     if len(sys.argv) > 1 and sys.argv[1] == "sw":

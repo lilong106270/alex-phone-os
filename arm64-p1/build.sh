@@ -339,9 +339,11 @@ if [ "$BUILD_UI" = "1" ]; then
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c device.c -o device.o
   # PWA-S1: manifest/install JS surface joins the same group
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c pwa.c -o pwa.o
+  # NOTIF-S1: Notifications JS surface joins the same group
+  $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c notif.c -o notif.o
   $CC $CFLAGS $EXTRA_CFLAGS -c js_tramp.S -o js_tramp.o
   LIBGCC=$(aarch64-linux-gnu-gcc -print-libgcc-file-name)
-  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o opusdec.o opus_silk.o opus_celt.o vorbisdec.o flacdec.o aacdec.o webgl.o wasm.o sw.o rtc.o webgpu.o h3.o waudio.o anim.o worker.o houdini.o codecs.o xr.o device.o pwa.o js_tramp.o $LIBGCC"
+  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o opusdec.o opus_silk.o opus_celt.o vorbisdec.o flacdec.o aacdec.o webgl.o wasm.o sw.o rtc.o webgpu.o h3.o waudio.o anim.o worker.o houdini.o codecs.o xr.o device.o pwa.o notif.o js_tramp.o $LIBGCC"
 fi
 $LD -T $LDSCRIPT $OBJS -o $OUTELF
 $OBJCOPY -O binary $OUTELF $OUTIMG

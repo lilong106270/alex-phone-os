@@ -72,6 +72,9 @@ extern int js_host_online(void);
 /* ui.c POWER-S1 model: milli-percent (100000 = 100%)
  * and the simulated-charging flag. */
 extern void js_host_battery(int *mpct, int *chg);
+/* NOTIF-S1: per-origin notification permission store
+   (ui.c); 0 default 1 granted 2 denied */
+extern int notif_host_permission(const char *origin);
 
 #define DEV_MAX_WATCH 8
 #define DEV_MAX_PEND 8
@@ -112,6 +115,7 @@ struct dev_sentinel {
 struct dev_state {
     JSContext *ctx;
     int secure; /* https or localhost page */
+    char origin[320]; /* NOTIF-S1 permission lookup */
     int watch_seq;
     struct dev_watch watch[DEV_MAX_WATCH];
     struct dev_pend pend[DEV_MAX_PEND];
@@ -878,8 +882,9 @@ dev_perm_states[] = {
     { "screen-wake-lock", "granted" },
     { "clipboard-write", "granted" },
     { "clipboard-read", "prompt" },
-    { "notifications", "denied" },      /* no push service */
-    { "push", "denied" },
+    { "notifications", "prompt" },      /* NOTIF-S1: live
+                                           state below */
+    { "push", "denied" },               /* no push service */
     { "camera", "denied" },             /* no camera (guest) */
     { "microphone", "denied" },         /* no mic (guest) */
     { "midi", "denied" },
@@ -909,10 +914,21 @@ static JSValue dev_perm_query(JSContext *ctx,
     for (i = 0; i < sizeof dev_perm_states /
                         sizeof dev_perm_states[0]; i++)
         if (!strcmp(name, dev_perm_states[i].name)) {
+            const char *state = dev_perm_states[i].state;
+            /* NOTIF-S1: notifications reflects the real
+               per-origin store (insecure = denied) */
+            if (!strcmp(name, "notifications")) {
+                int np = g_dev.secure
+                             ? notif_host_permission(
+                                   g_dev.origin)
+                             : 2;
+                state = np == 1 ? "granted"
+                        : np == 2 ? "denied"
+                                  : "prompt";
+            }
             st = JS_NewObject(ctx);
             dev_set_str(ctx, st, "name", name);
-            dev_set_str(ctx, st, "state",
-                        dev_perm_states[i].state);
+            dev_set_str(ctx, st, "state", state);
             dev_set_null(ctx, st, "onchange");
             JS_SetPropertyStr(
                 ctx, st, "addEventListener",
@@ -1293,6 +1309,22 @@ void device_install(JSContext *ctx, JSRuntime *rt,
         (!strncmp(url, "https://", 8) ||
          strstr(url, "://127.0.0.1") ||
          strstr(url, "://localhost"));
+    /* NOTIF-S1: origin for the permission store */
+    {
+        const char *p = url ? strstr(url, "://") : 0;
+        int i = 0;
+        if (p) {
+            p += 3;
+            while (url + i < p && i < 319) {
+                g_dev.origin[i] = url[i];
+                i++;
+            }
+            while (*p && *p != '/' && *p != '?' &&
+                   *p != '#' && i < 319)
+                g_dev.origin[i++] = *p++;
+        }
+        g_dev.origin[i] = 0;
+    }
 
     /* WakeLockSentinel class */
     {
