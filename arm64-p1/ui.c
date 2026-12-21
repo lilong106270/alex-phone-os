@@ -66779,6 +66779,13 @@ int js_host_online(void)
 {
     return net_state(0, 0, 0) == 1 ? 1 : 0;
 }
+/* DEVICE-S1: Battery Status reads the POWER-S1 model
+   (milli-percent + simulated-charging flag). */
+void js_host_battery(int *mpct, int *chg)
+{
+    *mpct = batt_mpct();
+    *chg = g_batt_chg;
+}
 int js_host_view_w(void)
 {
     return WEB_TEXTW;

@@ -40857,6 +40857,261 @@ chain.then(function() {
 </html>
 """
 
+DEVICE = r"""<!DOCTYPE html>
+<html><head><title>Device Page</title></head>
+<body><h1>DEVICE S1</h1><p id="out">device fixture</p>
+<canvas id="cv" width="240" height="180"></canvas>
+<script>
+function log(s) { console.log("DEV " + s); }
+function ck(name, cond) { log(name + "=" + (cond ? "ok" : "FAIL")); }
+function sleep(ms) { return new Promise(function (r) {
+  setTimeout(r, ms); }); }
+async function rejects(p, name) {
+  try { await p; return false; }
+  catch (e) { return e && e.name === name; }
+}
+function paint() {
+  var cv = document.getElementById("cv");
+  var g = cv.getContext("2d");
+  g.fillStyle = "#ff0000"; g.fillRect(0, 0, 120, 90);
+  g.fillStyle = "#0000ff"; g.fillRect(120, 0, 120, 90);
+  g.fillStyle = "#00c000"; g.fillRect(0, 90, 120, 90);
+  g.fillStyle = "#ffff00"; g.fillRect(120, 90, 120, 90);
+  g.fillStyle = "#ff00ff";
+  g.beginPath(); g.arc(120, 90, 30, 0, 6.3); g.fill();
+}
+(async function () {
+  paint();
+  ck("globals", !!navigator.geolocation &&
+     typeof navigator.getBattery === "function" &&
+     typeof navigator.vibrate === "function" &&
+     !!navigator.wakeLock && !!navigator.permissions &&
+     !!navigator.connection && !!screen &&
+     !!screen.orientation &&
+     typeof DeviceOrientationEvent === "function" &&
+     typeof DeviceMotionEvent === "function" &&
+     typeof GeolocationPositionError === "function" &&
+     GeolocationPositionError.PERMISSION_DENIED === 1 &&
+     GeolocationPositionError.TIMEOUT === 3);
+  /* geolocation one-shot (simulated fix) */
+  var pos = await new Promise(function (res, rej) {
+    navigator.geolocation.getCurrentPosition(res, rej);
+  });
+  ck("geo-fix", Math.abs(pos.coords.latitude - 31.497) < 0.001 &&
+     Math.abs(pos.coords.longitude - 120.378) < 0.001 &&
+     pos.coords.accuracy === 25 &&
+     pos.coords.altitude === null &&
+     pos.coords.heading === null &&
+     pos.timestamp > 0);
+  var pos2 = await new Promise(function (res, rej) {
+    navigator.geolocation.getCurrentPosition(res, rej,
+      { enableHighAccuracy: true, maximumAge: 60000,
+        timeout: 5000 });
+  });
+  ck("geo-high", pos2.coords.accuracy === 5);
+  var terr = await new Promise(function (res) {
+    navigator.geolocation.getCurrentPosition(
+      function () { res(null); }, res, { timeout: 0 });
+  });
+  ck("geo-timeout", !!terr && terr.code === 3 &&
+     terr.TIMEOUT === 3 && terr.message.length > 0);
+  var threw = false;
+  try { navigator.geolocation.getCurrentPosition(null); }
+  catch (e) { threw = e instanceof TypeError; }
+  ck("geo-badcb", threw);
+  /* watch: two fixes, then clear stops delivery */
+  var fixes = 0;
+  var wid = navigator.geolocation.watchPosition(
+    function () { fixes++; });
+  ck("geo-watch-id", typeof wid === "number" && wid > 0);
+  await sleep(2600);
+  ck("geo-watch-fixes", fixes >= 2);
+  navigator.geolocation.clearWatch(wid);
+  var atClear = fixes;
+  await sleep(2300);
+  ck("geo-watch-clear", fixes === atClear);
+  /* battery (POWER-S1 model) */
+  var batt = await navigator.getBattery();
+  ck("battery", batt.level > 0 && batt.level <= 1 &&
+     typeof batt.charging === "boolean" &&
+     batt.chargingTime >= 0 &&
+     batt.dischargingTime > 0 &&
+     typeof batt.addEventListener === "function");
+  var batt2 = await navigator.getBattery();
+  ck("battery-same", batt === batt2);
+  /* vibration (recorded, no motor on guest) */
+  ck("vibrate", navigator.vibrate(200) === true);
+  ck("vibrate-pattern",
+     navigator.vibrate([100, 50, 100]) === true);
+  ck("vibrate-cancel", navigator.vibrate(0) === true &&
+     navigator.vibrate([]) === true);
+  ck("vibrate-invalid", navigator.vibrate(-5) === false &&
+     navigator.vibrate(99999) === false);
+  /* orientation + motion events (simulated posture) */
+  var orient = null, motion = null;
+  function onOrient(e) { orient = e; }
+  window.addEventListener("deviceorientation", onOrient);
+  window.addEventListener("devicemotion",
+    function (e) { motion = e; });
+  await sleep(1200);
+  ck("orient-event", !!orient &&
+     orient.alpha >= 0 && orient.alpha < 360 &&
+     Math.abs(orient.beta) <= 20 &&
+     Math.abs(orient.gamma) <= 20 &&
+     orient.absolute === false);
+  ck("motion-event", !!motion &&
+     Math.abs(motion.accelerationIncludingGravity.z -
+              9.81) < 0.5 &&
+     Math.abs(motion.acceleration.x) < 1 &&
+     motion.interval === 500 &&
+     typeof motion.rotationRate.alpha === "number");
+  window.removeEventListener("deviceorientation",
+                             onOrient);
+  var frozen = orient;
+  await sleep(1100);
+  ck("orient-remove", orient === frozen);
+  ck("sensor-perm",
+     await DeviceOrientationEvent.requestPermission() ===
+       "granted" &&
+     await DeviceMotionEvent.requestPermission() ===
+       "granted");
+  /* screen + orientation lock */
+  ck("screen", screen.width === 1080 &&
+     screen.height === 2400 && screen.availWidth === 1080 &&
+     screen.colorDepth === 24 &&
+     screen.orientation.type === "portrait-primary" &&
+     screen.orientation.angle === 0);
+  var changes = 0;
+  screen.orientation.addEventListener("change",
+    function () { changes++; });
+  await screen.orientation.lock("landscape-primary");
+  await sleep(200);
+  ck("orient-lock",
+     screen.orientation.type === "landscape-primary" &&
+     screen.orientation.angle === 90 && changes >= 1);
+  ck("orient-lock-bogus",
+     await rejects(screen.orientation.lock("diagonal"),
+                   "TypeError"));
+  screen.orientation.unlock();
+  await sleep(200);
+  ck("orient-unlock",
+     screen.orientation.type === "portrait-primary" &&
+     screen.orientation.angle === 0);
+  /* wake lock */
+  var sentinel = await navigator.wakeLock.request("screen");
+  ck("wakelock", sentinel.type === "screen" &&
+     sentinel.released === false &&
+     sentinel instanceof WakeLockSentinel);
+  var relEvents = 0;
+  sentinel.addEventListener("release",
+    function () { relEvents++; });
+  sentinel.onrelease = function () { relEvents++; };
+  await sentinel.release();
+  await sleep(200);
+  ck("wakelock-release", sentinel.released === true &&
+     relEvents === 2);
+  ck("wakelock-bogus",
+     await rejects(navigator.wakeLock.request("cpu"),
+                   "TypeError"));
+  /* network information + onLine */
+  ck("connection", navigator.onLine === true &&
+     navigator.connection.effectiveType === "4g" &&
+     navigator.connection.downlink > 0 &&
+     navigator.connection.rtt > 0 &&
+     navigator.connection.saveData === false &&
+     typeof navigator.connection.addEventListener ===
+       "function");
+  /* permissions */
+  var pGeo = await navigator.permissions.query(
+    { name: "geolocation" });
+  ck("perm-geo", pGeo.state === "granted" &&
+     pGeo.name === "geolocation");
+  ck("perm-camera",
+     (await navigator.permissions.query(
+       { name: "camera" })).state === "denied");
+  ck("perm-notifications",
+     (await navigator.permissions.query(
+       { name: "notifications" })).state === "denied");
+  ck("perm-storage",
+     (await navigator.permissions.query(
+       { name: "persistent-storage" })).state ===
+       "granted");
+  ck("perm-unknown",
+     await rejects(navigator.permissions.query(
+       { name: "telepathy" }), "TypeError"));
+  ck("perm-noarg",
+     await rejects(navigator.permissions.query(),
+                   "TypeError"));
+  paint();
+  document.getElementById("out").textContent =
+    "device done batt=" + Math.round(batt.level * 100) +
+    "% geo=" + pos.coords.latitude.toFixed(3) + "," +
+    pos.coords.longitude.toFixed(3);
+  log("DONE");
+})();
+</script></body></html>
+"""
+
+DEVICE_DEMO = r"""<!DOCTYPE html>
+<html><head><title>Device Demo</title></head>
+<body><h1>DEVICE S1 DEMO</h1>
+<p id="geo">geo: waiting</p>
+<p id="batt">battery: waiting</p>
+<p id="ori">orientation: waiting</p>
+<p id="misc">vibrate/wakelock/perm: waiting</p>
+<canvas id="cv" width="300" height="200"></canvas>
+<script>
+function set(id, s) {
+  document.getElementById(id).textContent = s;
+}
+var g = document.getElementById("cv").getContext("2d");
+var t0 = Date.now();
+function draw(alpha) {
+  g.fillStyle = "#102040"; g.fillRect(0, 0, 300, 200);
+  g.save(); g.translate(150, 100);
+  g.rotate(alpha * Math.PI / 180);
+  g.fillStyle = "#00c000"; g.fillRect(-8, -80, 16, 80);
+  g.fillStyle = "#ffff00";
+  g.beginPath(); g.arc(0, -80, 14, 0, 6.3); g.fill();
+  g.restore();
+}
+draw(0);
+navigator.geolocation.getCurrentPosition(function (p) {
+  set("geo", "geo: " + p.coords.latitude.toFixed(4) +
+      ", " + p.coords.longitude.toFixed(4) +
+      " acc " + p.coords.accuracy + "m (simulated)");
+});
+navigator.getBattery().then(function (b) {
+  function show() {
+    set("batt", "battery: " +
+        Math.round(b.level * 100) + "% " +
+        (b.charging ? "charging" : "discharging") +
+        " (POWER-S1 model)");
+  }
+  show();
+  b.addEventListener("levelchange", show);
+  b.addEventListener("chargingchange", show);
+});
+window.addEventListener("deviceorientation", function (e) {
+  set("ori", "orientation: alpha " +
+      Math.round(e.alpha) + " beta " +
+      Math.round(e.beta) + " gamma " +
+      Math.round(e.gamma) + " (simulated)");
+  draw(e.alpha);
+});
+(async function () {
+  var v = navigator.vibrate([200, 100, 200]);
+  var s = await navigator.wakeLock.request("screen");
+  var p = await navigator.permissions.query(
+    { name: "geolocation" });
+  set("misc", "vibrate=" + v + " wakelock=" + s.type +
+      " perm-geo=" + p.state + " conn=" +
+      navigator.connection.effectiveType);
+  console.log("DEVDEMO READY");
+})();
+</script></body></html>
+"""
+
 XR = r"""<!DOCTYPE html>
 <html><head><title>XR Page</title></head>
 <body><h1>XR S1</h1><p id="out">xr fixture</p>
@@ -41824,6 +42079,8 @@ ROUTES = {
     "/houdini.html": (200, HOUDINI),
     "/codecs.html": (200, CODECS),
     "/xr.html": (200, XR),
+    "/device.html": (200, DEVICE),
+    "/device-demo.html": (200, DEVICE_DEMO),
     "/xr-demo.html": (200, XR_DEMO),
     "/codecs-demo.html": (200, CODECS_DEMO),
     "/codecs-data.js": (200, CODECS_DATA_JS),
