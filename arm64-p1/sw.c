@@ -3540,6 +3540,18 @@ int sw_nav_intercept(const char *url)
     return sw_call(sw_nav_inner, &a);
 }
 
+/* PWA-S1: installability needs an ACTIVE worker covering
+ * the manifest scope (ui.c asks; the registry lives here).
+ * Load-on-demand so a boot-restored registration counts
+ * even before any navigation this session. */
+int sw_has_active_for(const char *url)
+{
+    int ri;
+    sw_load_all();
+    ri = sw_find_reg_for_url(url);
+    return ri >= 0 && g_regs[ri].active >= 0;
+}
+
 /* ---------- page fetch/XHR intercept (jsrun.c) ---------- */
 struct sw_page_fetch_args {
     const char *page_url, *url, *method, *hdrtext, *body;

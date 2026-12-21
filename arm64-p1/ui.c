@@ -1470,6 +1470,18 @@ static const struct app APPS[8] = {
 static struct app g_extra[MAX_EXTRA];
 static int g_nextra;
 
+/* PWA-S1: installed web apps join g_extra as page kind 28;
+ * the host engine lives with the browser section below */
+static void pwa_draw_icon(const struct app *a, int cx,
+                          int cy, int glyph_px);
+static void pwa_load_all(void);
+static int pwa_open_app(const struct app *a);
+static void pwa_clear_standalone(void);
+static void web_load(const char *url);
+static const char *pwa_display_name(void);
+static void pwa_page_loaded(const char *page_url,
+                            const char *manifest_url);
+
 static const struct app *app_at(int idx)
 {
     return idx < 8 ? &APPS[idx] : &g_extra[idx - 8];
@@ -1724,7 +1736,9 @@ static void glyph_gallery(int cx, int cy, int g, u32 tile)
 
 static void draw_icon_glyph(const struct app *a, int cx, int cy, int glyph_px)
 {
-    if (s_eq(a->id, "gallery")) {
+    if (a->page == 28) {
+        pwa_draw_icon(a, cx, cy, glyph_px);
+    } else if (s_eq(a->id, "gallery")) {
         glyph_gallery(cx, cy, glyph_px, a->color);
     } else if (a->kind == IC_ART) {
         if (a->art == ART_PHONE)
@@ -3678,6 +3692,7 @@ static void mail_close_session(void);
 
 static void go_home(void)
 {
+    pwa_clear_standalone(); /* PWA-S1 */
     mail_close_session();
     g_state = STATE_HOME;
     g_page = -1;
@@ -16524,6 +16539,10 @@ static int g_web_slen;
 static void open_app(int idx)
 {
     const struct app *a = app_at(idx);
+    if (a->page == 28 && pwa_open_app(a))
+        return; /* PWA-S1 standalone launch */
+    if (a->page == 25)
+        pwa_clear_standalone();
     /* MAIL-S1: switching straight from the mail app to
        another app also ends the POP3 session (QUIT) */
     if (g_state == STATE_APP && app_at(g_app)->page == 27 &&
@@ -21734,6 +21753,7 @@ static char g_web_title[256];
 static char g_web_links[WEB_MAXLINKS][WEB_URL_MAX];
 static int g_web_nlinks;
 static char g_web_url[WEB_URL_MAX];  /* final URL of the loaded page */
+static char g_web_manifest_url[WEB_URL_MAX]; /* PWA-S1 */
 static char g_web_addr[WEB_URL_MAX]; /* address-bar text (last
                                         attempted URL) */
 static char g_web_hist[WEB_HIST_MAX][WEB_URL_MAX];
@@ -38087,7 +38107,8 @@ static int mq_feature(struct mq_cur *q)
         is_h = 1;
         mode = s_eq(name, "min-height") ? 1
                : s_eq(name, "max-height") ? 2 : 0;
-    } else if (!s_eq(name, "orientation")) {
+    } else if (!s_eq(name, "orientation") &&
+               !s_eq(name, "display-mode")) {
         q->bad = 1; /* unknown feature poisons the query */
         mq_skip_parens(q);
         return 0;
@@ -38108,6 +38129,24 @@ static int mq_feature(struct mq_cur *q)
         return 0;
     }
     q->i++; /* the ':' */
+    if (!is_w && !is_h && s_eq(name, "display-mode")) {
+        /* PWA-S1: true launch mode */
+        int r;
+        if (!mq_ident(q, val, (int)sizeof val)) {
+            q->bad = 1;
+            mq_skip_parens(q);
+            return 0;
+        }
+        r = s_eq(val, pwa_display_name());
+        mq_skip(q);
+        if (q->i >= q->len || q->s[q->i] != ')') {
+            q->bad = 1;
+            mq_skip_parens(q);
+            return 0;
+        }
+        q->i++;
+        return r;
+    }
     if (!is_w && !is_h) { /* orientation: portrait|landscape */
         int portrait = CSS_MQ_VIEW_H >= CSS_MQ_VIEW_W, r;
         if (!mq_ident(q, val, (int)sizeof val)) {
@@ -65845,6 +65884,19 @@ static void web_parse(const u8 *s, int len)
                 static char resolved[WEB_URL_MAX];
                 if (web_attr(s, p, tend, "rel", rel,
                              (int)sizeof rel) &&
+                    web_ci_contains(rel, "manifest") &&
+                    !g_web_manifest_url[0]) {
+                    /* PWA-S1: first manifest link wins */
+                    href[0] = 0;
+                    web_attr(s, p, tend, "href", href,
+                             (int)sizeof href);
+                    if (href[0] &&
+                        web_resolve(g_web_url, href,
+                                    resolved) == 0)
+                        web_scopy(g_web_manifest_url,
+                                  resolved, WEB_URL_MAX);
+                } else if (web_attr(s, p, tend, "rel", rel,
+                             (int)sizeof rel) &&
                     web_ci_contains(rel, "stylesheet")) {
                     g_web_extcss++;
                     href[0] = 0;
@@ -67995,6 +68047,7 @@ static void web_load_m(const char *url, int method,
        be displayed is a page (or an error), never a list */
     g_web_view = 0;
     g_web_menu = 0;
+    g_web_manifest_url[0] = 0; /* PWA-S1 */
     /* JS-S1: any new load ends the previous page's script
        context (its timers die with it) */
     js_end_page();
@@ -68148,6 +68201,10 @@ static void web_load_m(const char *url, int method,
         }
         g_web_state = 1;
         g_web_scroll = 0;
+        /* PWA-S1: manifest evaluation is deferred to the
+           main-loop poll (SW registration may still be in
+           flight from the page's async script) */
+        pwa_page_loaded(g_web_url, g_web_manifest_url);
         u_puts("UI WEB title=");
         u_puts(g_web_title);
         u_putc('\n');
@@ -69921,10 +69978,1293 @@ static void draw_web_list(void)
 
 /* HIST-S1: the toolbar menu overlay (drawn over the top
    of whatever page area is showing) */
+/* ==================================================================
+   PWA-S1: Web App Manifest + install subset (host engine;
+   the JS surface is pwa.c).  <link rel=manifest> is captured
+   during parse; after the page's scripts have had a chance
+   to register a service worker, the manifest is fetched and
+   parsed here and installability is judged honestly:
+   secure context (https or localhost/127.0.0.1), name or
+   short_name, an icon declared >=192px, display
+   standalone/minimal-ui/fullscreen, start_url inside scope,
+   an ACTIVE service worker covering the scope (SW-S1
+   registry), not already installed.  Every rejection prints
+   its reason (UI PWA notinstallable reason=...); nothing is
+   faked.  Install registers a launcher app (page kind 28)
+   with the manifest icon (decoded PNG downscaled to 32x32,
+   persisted per-slot in kv pwa0..pwa7); tapping it opens
+   start_url in standalone chrome (no tab strip/address bar,
+   theme-colour header, shortcut chips, uninstall button).
+   Uninstall also lives in the browser menu on an installed
+   scope.  Stated limits: at most 8 installed PWAs, manifest
+   <= 16 KiB, icons PNG only (other formats fall back to the
+   letter glyph), shortcuts at most 2, share_target parsed
+   and stored but no share sheet exists to invoke it,
+   display fullscreen renders as standalone chrome (the
+   framebuffer has no separate fullscreen mode here).
+   ================================================================== */
+extern int sw_has_active_for(const char *url);
+
+#define PWA_MAX 8
+#define PWA_URL_MAX 320
+struct pwa_app {
+    int used;
+    char id[8];            /* "pwa0".."pwa7" */
+    char name[64];
+    char short_name[32];
+    char start_url[PWA_URL_MAX];
+    char scope[PWA_URL_MAX];
+    char display[16];
+    u32 theme, bg;
+    char icon_url[PWA_URL_MAX];
+    int icon_ok;
+    u16 icon[32 * 32];     /* RGB565 downscale */
+    char sc_name[2][32];
+    char sc_url[2][PWA_URL_MAX];
+    int nsc;
+    char share_action[PWA_URL_MAX];
+    char share_method[8];
+    char share_title[32], share_text[32], share_url[32];
+};
+static struct pwa_app g_pwa_apps[PWA_MAX];
+static struct pwa_app g_pwa_cand;   /* current page candidate */
+static int g_pwa_cand_valid;        /* manifest parsed ok */
+static int g_pwa_installable;       /* judged installable */
+static int g_pwa_standalone = -1;   /* slot or -1 */
+static int g_pwa_prompt_show;       /* install dialog up */
+static int g_pwa_bip_pending;
+static int g_pwa_installed_pending;
+static int g_pwa_prompt_result = -1;
+static int g_pwa_eval_pending;
+static u64 g_pwa_eval_since;
+static char g_pwa_eval_page[PWA_URL_MAX];
+static char g_pwa_eval_manifest[PWA_URL_MAX];
+
+static const char *pwa_display_name(void)
+{
+    if (g_pwa_standalone >= 0 &&
+        g_pwa_apps[g_pwa_standalone].used)
+        return g_pwa_apps[g_pwa_standalone].display;
+    return "browser";
+}
+int pwa_host_display_mode(void)
+{
+    const char *d = pwa_display_name();
+    if (s_eq(d, "standalone"))
+        return 1;
+    if (s_eq(d, "minimal-ui"))
+        return 2;
+    if (s_eq(d, "fullscreen"))
+        return 3;
+    return 0;
+}
+int pwa_host_bip_pending(void)
+{
+    int v = g_pwa_bip_pending;
+    g_pwa_bip_pending = 0;
+    return v;
+}
+int pwa_host_installed_pending(void)
+{
+    int v = g_pwa_installed_pending;
+    g_pwa_installed_pending = 0;
+    return v;
+}
+int pwa_host_prompt_result(void)
+{
+    int v = g_pwa_prompt_result;
+    g_pwa_prompt_result = -1;
+    return v;
+}
+static void pwa_marker2(const char *a, const char *b)
+{
+    u_puts("UI PWA ");
+    u_puts(a);
+    u_puts(b);
+    u_putc('\n');
+}
+
+/* ---------- tiny JSON reader (manifest subset) ---------- */
+struct pjson {
+    const u8 *s;
+    int len, i, err;
+};
+static void pj_ws(struct pjson *j)
+{
+    while (j->i < j->len &&
+           (j->s[j->i] == ' ' || j->s[j->i] == '\t' ||
+            j->s[j->i] == '\n' || j->s[j->i] == '\r'))
+        j->i++;
+}
+static int pj_peek(struct pjson *j)
+{
+    pj_ws(j);
+    return j->i < j->len ? j->s[j->i] : -1;
+}
+static void pj_putc(char *out, int cap, int *n, int c)
+{
+    if (*n < cap - 1)
+        out[(*n)++] = (char)c;
+}
+static void pj_put_utf8(char *out, int cap, int *n, int cp)
+{
+    if (cp < 0x80)
+        pj_putc(out, cap, n, cp);
+    else if (cp < 0x800) {
+        pj_putc(out, cap, n, 0xC0 | (cp >> 6));
+        pj_putc(out, cap, n, 0x80 | (cp & 63));
+    } else {
+        pj_putc(out, cap, n, 0xE0 | (cp >> 12));
+        pj_putc(out, cap, n, 0x80 | ((cp >> 6) & 63));
+        pj_putc(out, cap, n, 0x80 | (cp & 63));
+    }
+}
+/* parse a JSON string into out (truncating); 1 ok */
+static int pj_string(struct pjson *j, char *out, int cap)
+{
+    int n = 0;
+    pj_ws(j);
+    if (j->i >= j->len || j->s[j->i] != '"') {
+        j->err = 1;
+        return 0;
+    }
+    j->i++;
+    while (j->i < j->len && j->s[j->i] != '"') {
+        int c = j->s[j->i++];
+        if (c == '\\' && j->i < j->len) {
+            int e = j->s[j->i++];
+            if (e == 'n') c = '\n';
+            else if (e == 't') c = '\t';
+            else if (e == 'r') c = '\r';
+            else if (e == 'b') c = '\b';
+            else if (e == 'f') c = '\f';
+            else if (e == 'u') {
+                int cp = 0, k;
+                for (k = 0; k < 4 && j->i < j->len; k++) {
+                    int h = j->s[j->i++];
+                    cp <<= 4;
+                    if (h >= '0' && h <= '9') cp |= h - '0';
+                    else if (h >= 'a' && h <= 'f')
+                        cp |= h - 'a' + 10;
+                    else if (h >= 'A' && h <= 'F')
+                        cp |= h - 'A' + 10;
+                    else { j->err = 1; return 0; }
+                }
+                pj_put_utf8(out, cap, &n, cp);
+                continue;
+            } else
+                c = e; /* \" \\ \/ and anything else */
+        }
+        pj_putc(out, cap, &n, c);
+    }
+    if (j->i >= j->len) {
+        j->err = 1;
+        return 0;
+    }
+    j->i++; /* closing quote */
+    out[n] = 0;
+    return 1;
+}
+static void pj_skip(struct pjson *j);
+static void pj_skip_composite(struct pjson *j, int open,
+                              int close)
+{
+    j->i++; /* the opener */
+    if (pj_peek(j) == close) {
+        j->i++;
+        return;
+    }
+    for (;;) {
+        if (open == '{') {
+            char tmp[8];
+            if (!pj_string(j, tmp, sizeof tmp))
+                return;
+            pj_ws(j);
+            if (j->i >= j->len || j->s[j->i] != ':') {
+                j->err = 1;
+                return;
+            }
+            j->i++;
+        }
+        pj_skip(j);
+        if (j->err)
+            return;
+        pj_ws(j);
+        if (j->i < j->len && j->s[j->i] == ',') {
+            j->i++;
+            continue;
+        }
+        if (j->i < j->len && j->s[j->i] == close) {
+            j->i++;
+            return;
+        }
+        j->err = 1;
+        return;
+    }
+}
+static void pj_skip(struct pjson *j)
+{
+    int c = pj_peek(j);
+    if (c == '"') {
+        char tmp[8];
+        pj_string(j, tmp, sizeof tmp);
+    } else if (c == '{')
+        pj_skip_composite(j, '{', '}');
+    else if (c == '[')
+        pj_skip_composite(j, '[', ']');
+    else if (c >= 0) {
+        /* number / true / false / null */
+        while (j->i < j->len) {
+            int ch = j->s[j->i];
+            if (ch == ',' || ch == '}' || ch == ']' ||
+                ch == ' ' || ch == '\t' || ch == '\n' ||
+                ch == '\r')
+                break;
+            j->i++;
+        }
+    } else
+        j->err = 1;
+}
+/* iterate an object: cb(key, j) parses or skips the value;
+ * the value cursor is positioned at the value */
+typedef void (*pj_obj_cb)(const char *key, struct pjson *j,
+                          void *arg);
+static void pj_object(struct pjson *j, pj_obj_cb cb, void *arg)
+{
+    if (pj_peek(j) != '{') {
+        j->err = 1;
+        return;
+    }
+    j->i++;
+    if (pj_peek(j) == '}') {
+        j->i++;
+        return;
+    }
+    for (;;) {
+        char key[48];
+        if (!pj_string(j, key, sizeof key))
+            return;
+        pj_ws(j);
+        if (j->i >= j->len || j->s[j->i] != ':') {
+            j->err = 1;
+            return;
+        }
+        j->i++;
+        cb(key, j, arg);
+        if (j->err)
+            return;
+        pj_ws(j);
+        if (j->i < j->len && j->s[j->i] == ',') {
+            j->i++;
+            continue;
+        }
+        if (j->i < j->len && j->s[j->i] == '}') {
+            j->i++;
+            return;
+        }
+        j->err = 1;
+        return;
+    }
+}
+static void pj_array(struct pjson *j, pj_obj_cb cb, void *arg)
+{
+    if (pj_peek(j) != '[') {
+        j->err = 1;
+        return;
+    }
+    j->i++;
+    if (pj_peek(j) == ']') {
+        j->i++;
+        return;
+    }
+    for (;;) {
+        cb("", j, arg);
+        if (j->err)
+            return;
+        pj_ws(j);
+        if (j->i < j->len && j->s[j->i] == ',') {
+            j->i++;
+            continue;
+        }
+        if (j->i < j->len && j->s[j->i] == ']') {
+            j->i++;
+            return;
+        }
+        j->err = 1;
+        return;
+    }
+}
+
+/* ---------- manifest field extraction ---------- */
+struct pwa_parse {
+    struct pwa_app *a;
+    const char *manifest_url;
+    int icon_best; /* largest declared square size seen */
+    char icon_best_src[PWA_URL_MAX];
+};
+static int pwa_parse_color(const char *s, u32 *out)
+{
+    /* #rgb / #rrggbb / #rrggbbaa subset */
+    int n = 0, v = 0, i;
+    if (!s || s[0] != '#')
+        return 0;
+    for (i = 1; s[i]; i++) {
+        int h = s[i];
+        v <<= 4;
+        if (h >= '0' && h <= '9') v |= h - '0';
+        else if (h >= 'a' && h <= 'f') v |= h - 'a' + 10;
+        else if (h >= 'A' && h <= 'F') v |= h - 'A' + 10;
+        else return 0;
+        n++;
+    }
+    if (n == 3) {
+        int r = (v >> 8) & 15, g = (v >> 4) & 15,
+            b = v & 15;
+        *out = PX(r * 17, g * 17, b * 17);
+        return 1;
+    }
+    if (n == 6) {
+        *out = (u32)v;
+        return 1;
+    }
+    if (n == 8) {
+        *out = (u32)(v >> 8);
+        return 1;
+    }
+    return 0;
+}
+static void pwa_resolve_into(const char *base, const char *ref,
+                             char *out, int cap)
+{
+    static char resolved[WEB_URL_MAX];
+    if (ref[0] && web_resolve(base, ref, resolved) == 0)
+        web_scopy(out, resolved, cap);
+    else
+        out[0] = 0;
+}
+struct pwa_icon_parse {
+    struct pwa_parse *pp;
+    char src[PWA_URL_MAX];
+    int size;
+};
+static void pwa_icon_cb(const char *key, struct pjson *j,
+                        void *arg)
+{
+    struct pwa_icon_parse *ip = arg;
+    if (s_eq(key, "src")) {
+        if (pj_peek(j) == '"')
+            pj_string(j, ip->src, PWA_URL_MAX);
+        else
+            pj_skip(j);
+    } else if (s_eq(key, "sizes")) {
+        char sizes[128];
+        if (pj_peek(j) == '"') {
+            const char *p;
+            pj_string(j, sizes, sizeof sizes);
+            /* "192x192 512x512" / "any" */
+            p = sizes;
+            while (*p) {
+                int w = 0;
+                while (*p == ' ')
+                    p++;
+                if (p[0] == 'a' && p[1] == 'n' &&
+                    p[2] == 'y') {
+                    if (ip->size < 512)
+                        ip->size = 512;
+                    p += 3;
+                    continue;
+                }
+                while (*p >= '0' && *p <= '9')
+                    w = w * 10 + (*p++ - '0');
+                if (*p == 'x' || *p == 'X') {
+                    p++;
+                    while (*p >= '0' && *p <= '9')
+                        p++;
+                }
+                if (w > ip->size)
+                    ip->size = w;
+                while (*p && *p != ' ')
+                    p++;
+            }
+        } else
+            pj_skip(j);
+    } else
+        pj_skip(j);
+}
+static void pwa_icons_cb(const char *key, struct pjson *j,
+                         void *arg)
+{
+    struct pwa_parse *pp = arg;
+    struct pwa_icon_parse ip;
+    (void)key;
+    memset(&ip, 0, sizeof ip);
+    ip.pp = pp;
+    if (pj_peek(j) != '{') {
+        pj_skip(j);
+        return;
+    }
+    pj_object(j, pwa_icon_cb, &ip);
+    if (j->err || !ip.src[0])
+        return;
+    /* prefer the smallest icon that clears 192 (decode
+     * cost), else the largest available */
+    if (pp->icon_best == 0 ||
+        (ip.size >= 192 &&
+         (pp->icon_best < 192 || ip.size < pp->icon_best)) ||
+        (ip.size < 192 && ip.size > pp->icon_best)) {
+        pp->icon_best = ip.size;
+        web_scopy(pp->icon_best_src, ip.src, PWA_URL_MAX);
+    }
+}
+struct pwa_sc_parse {
+    struct pwa_parse *pp;
+    char name[32];
+    char url[PWA_URL_MAX];
+};
+static void pwa_sc_cb(const char *key, struct pjson *j,
+                      void *arg)
+{
+    struct pwa_sc_parse *sp = arg;
+    if (s_eq(key, "name") || s_eq(key, "short_name")) {
+        if (pj_peek(j) == '"')
+            pj_string(j, sp->name, sizeof sp->name);
+        else
+            pj_skip(j);
+    } else if (s_eq(key, "url")) {
+        if (pj_peek(j) == '"')
+            pj_string(j, sp->url, PWA_URL_MAX);
+        else
+            pj_skip(j);
+    } else
+        pj_skip(j);
+}
+static void pwa_shortcuts_cb(const char *key, struct pjson *j,
+                             void *arg)
+{
+    struct pwa_parse *pp = arg;
+    struct pwa_sc_parse sp;
+    (void)key;
+    memset(&sp, 0, sizeof sp);
+    sp.pp = pp;
+    if (pj_peek(j) != '{') {
+        pj_skip(j);
+        return;
+    }
+    pj_object(j, pwa_sc_cb, &sp);
+    if (j->err || !sp.name[0] || !sp.url[0] ||
+        pp->a->nsc >= 2)
+        return;
+    web_scopy(pp->a->sc_name[pp->a->nsc], sp.name, 32);
+    pwa_resolve_into(pp->manifest_url, sp.url,
+                     pp->a->sc_url[pp->a->nsc], PWA_URL_MAX);
+    if (pp->a->sc_url[pp->a->nsc][0])
+        pp->a->nsc++;
+}
+static void pwa_share_params_cb(const char *key,
+                                struct pjson *j, void *arg)
+{
+    struct pwa_parse *pp = arg;
+    char *dst = 0;
+    if (s_eq(key, "title"))
+        dst = pp->a->share_title;
+    else if (s_eq(key, "text"))
+        dst = pp->a->share_text;
+    else if (s_eq(key, "url"))
+        dst = pp->a->share_url;
+    if (dst && pj_peek(j) == '"')
+        pj_string(j, dst, 32);
+    else
+        pj_skip(j);
+}
+static void pwa_share_cb(const char *key, struct pjson *j,
+                         void *arg)
+{
+    struct pwa_parse *pp = arg;
+    if (s_eq(key, "action")) {
+        char raw[PWA_URL_MAX];
+        if (pj_peek(j) == '"') {
+            pj_string(j, raw, PWA_URL_MAX);
+            pwa_resolve_into(pp->manifest_url, raw,
+                             pp->a->share_action,
+                             PWA_URL_MAX);
+        } else
+            pj_skip(j);
+    } else if (s_eq(key, "method")) {
+        if (pj_peek(j) == '"')
+            pj_string(j, pp->a->share_method, 8);
+        else
+            pj_skip(j);
+    } else if (s_eq(key, "params")) {
+        if (pj_peek(j) == '{')
+            pj_object(j, pwa_share_params_cb, pp);
+        else
+            pj_skip(j);
+    } else
+        pj_skip(j);
+}
+static void pwa_manifest_cb(const char *key, struct pjson *j,
+                            void *arg)
+{
+    struct pwa_parse *pp = arg;
+    struct pwa_app *a = pp->a;
+    char raw[PWA_URL_MAX];
+    if (s_eq(key, "name")) {
+        if (pj_peek(j) == '"')
+            pj_string(j, a->name, sizeof a->name);
+        else
+            pj_skip(j);
+    } else if (s_eq(key, "short_name")) {
+        if (pj_peek(j) == '"')
+            pj_string(j, a->short_name,
+                      sizeof a->short_name);
+        else
+            pj_skip(j);
+    } else if (s_eq(key, "start_url")) {
+        if (pj_peek(j) == '"') {
+            pj_string(j, raw, PWA_URL_MAX);
+            pwa_resolve_into(pp->manifest_url, raw,
+                             a->start_url, PWA_URL_MAX);
+        } else
+            pj_skip(j);
+    } else if (s_eq(key, "scope")) {
+        if (pj_peek(j) == '"') {
+            pj_string(j, raw, PWA_URL_MAX);
+            pwa_resolve_into(pp->manifest_url, raw,
+                             a->scope, PWA_URL_MAX);
+        } else
+            pj_skip(j);
+    } else if (s_eq(key, "display")) {
+        if (pj_peek(j) == '"')
+            pj_string(j, a->display, sizeof a->display);
+        else
+            pj_skip(j);
+    } else if (s_eq(key, "theme_color") ||
+               s_eq(key, "background_color")) {
+        char col[24];
+        u32 v;
+        if (pj_peek(j) == '"') {
+            pj_string(j, col, sizeof col);
+            if (pwa_parse_color(col, &v)) {
+                if (key[0] == 't')
+                    a->theme = v;
+                else
+                    a->bg = v;
+            }
+        } else
+            pj_skip(j);
+    } else if (s_eq(key, "icons")) {
+        if (pj_peek(j) == '[')
+            pj_array(j, pwa_icons_cb, pp);
+        else
+            pj_skip(j);
+    } else if (s_eq(key, "shortcuts")) {
+        if (pj_peek(j) == '[')
+            pj_array(j, pwa_shortcuts_cb, pp);
+        else
+            pj_skip(j);
+    } else if (s_eq(key, "share_target")) {
+        if (pj_peek(j) == '{')
+            pj_object(j, pwa_share_cb, pp);
+        else
+            pj_skip(j);
+    } else
+        pj_skip(j);
+}
+
+/* ---------- registry / persistence ---------- */
+static void pwa_register_extra(int slot)
+{
+    struct pwa_app *a = &g_pwa_apps[slot];
+    int k;
+    for (k = 0; k < g_nextra; k++)
+        if (s_eq(g_extra[k].id, a->id))
+            return;
+    if (g_nextra >= MAX_EXTRA) {
+        pwa_marker2("registry full slot=", a->id);
+        return;
+    }
+    g_extra[g_nextra].id = a->id;
+    g_extra[g_nextra].label =
+        a->short_name[0] ? a->short_name : a->name;
+    g_extra[g_nextra].color = a->theme;
+    g_extra[g_nextra].kind = IC_TEXT;
+    g_extra[g_nextra].art = 0;
+    g_extra[g_nextra].page = 28;
+    g_nextra++;
+}
+static void pwa_remove_extra(const char *id)
+{
+    int k;
+    for (k = 0; k < g_nextra; k++)
+        if (s_eq(g_extra[k].id, id))
+            break;
+    if (k >= g_nextra)
+        return;
+    for (; k + 1 < g_nextra; k++)
+        g_extra[k] = g_extra[k + 1];
+    g_nextra--;
+    g_hist_n = 0;
+}
+static int pwa_slot_of_id(const char *id)
+{
+    int i;
+    for (i = 0; i < PWA_MAX; i++)
+        if (g_pwa_apps[i].used &&
+            s_eq(g_pwa_apps[i].id, id))
+            return i;
+    return -1;
+}
+static int pwa_installed_scope(const char *scope)
+{
+    int i;
+    for (i = 0; i < PWA_MAX; i++)
+        if (g_pwa_apps[i].used &&
+            s_eq(g_pwa_apps[i].scope, scope))
+            return i;
+    return -1;
+}
+/* per-slot kv record: newline fields, then optional
+ * 32x32 RGB565 icon bytes after a "icon=1" line */
+static u8 pwa_ser[8192];
+static int pwa_ser_n;
+static void pwa_ser_line(const char *s)
+{
+    while (*s && pwa_ser_n < 6000)
+        pwa_ser[pwa_ser_n++] = (u8)*s++;
+    if (pwa_ser_n < 6000)
+        pwa_ser[pwa_ser_n++] = '\n';
+}
+static void pwa_hex6(char *out, u32 v)
+{
+    static const char *hd = "0123456789abcdef";
+    int i;
+    for (i = 0; i < 6; i++)
+        out[i] = hd[(v >> (20 - 4 * i)) & 15];
+    out[6] = 0;
+}
+static void pwa_save_slot(int slot)
+{
+    struct pwa_app *a = &g_pwa_apps[slot];
+    char hex[16];
+    int i;
+    if (!g_store_ok)
+        return;
+    pwa_ser_n = 0;
+    pwa_ser_line(a->name);
+    pwa_ser_line(a->short_name);
+    pwa_ser_line(a->start_url);
+    pwa_ser_line(a->scope);
+    pwa_ser_line(a->display);
+    pwa_hex6(hex, a->theme);
+    pwa_ser_line(hex);
+    pwa_hex6(hex, a->bg);
+    pwa_ser_line(hex);
+    pwa_ser_line(a->icon_url);
+    pwa_ser_line(a->sc_name[0]);
+    pwa_ser_line(a->sc_url[0]);
+    pwa_ser_line(a->sc_name[1]);
+    pwa_ser_line(a->sc_url[1]);
+    pwa_ser_line(a->share_action);
+    pwa_ser_line(a->share_method);
+    pwa_ser_line(a->share_title);
+    pwa_ser_line(a->share_text);
+    pwa_ser_line(a->share_url);
+    pwa_ser_line(a->icon_ok ? "icon=1" : "icon=0");
+    if (a->icon_ok) {
+        for (i = 0; i < 32 * 32; i++) {
+            pwa_ser[pwa_ser_n++] = (u8)(a->icon[i] & 255);
+            pwa_ser[pwa_ser_n++] = (u8)(a->icon[i] >> 8);
+        }
+    }
+    kv_put(a->id, pwa_ser, pwa_ser_n);
+}
+static int pwa_rd_line(const u8 *p, int len, int *off,
+                       char *out, int cap)
+{
+    int n = 0;
+    if (*off >= len)
+        return 0;
+    while (*off < len && p[*off] != '\n') {
+        if (n < cap - 1)
+            out[n++] = (char)p[*off];
+        (*off)++;
+    }
+    if (*off < len)
+        (*off)++; /* the newline */
+    out[n] = 0;
+    return 1;
+}
+static void pwa_load_all(void)
+{
+    int slot, restored = 0;
+    if (!g_store_ok)
+        return;
+    for (slot = 0; slot < PWA_MAX; slot++) {
+        char key[8], hex[16], iconline[16];
+        const u8 *p;
+        int len, off = 0, i;
+        struct pwa_app *a = &g_pwa_apps[slot];
+        key[0] = 'p'; key[1] = 'w'; key[2] = 'a';
+        key[3] = (char)('0' + slot); key[4] = 0;
+        p = kv_get(key, &len);
+        if (!p)
+            continue;
+        memset(a, 0, sizeof *a);
+        web_scopy(a->id, key, sizeof a->id);
+        if (!pwa_rd_line(p, len, &off, a->name, 64) ||
+            !pwa_rd_line(p, len, &off, a->short_name, 32) ||
+            !pwa_rd_line(p, len, &off, a->start_url,
+                         PWA_URL_MAX) ||
+            !pwa_rd_line(p, len, &off, a->scope,
+                         PWA_URL_MAX) ||
+            !pwa_rd_line(p, len, &off, a->display, 16) ||
+            !pwa_rd_line(p, len, &off, hex, 16))
+            continue;
+        {
+            u32 v = 0;
+            char with_hash[24];
+            with_hash[0] = '#';
+            web_scopy(with_hash + 1, hex, 23);
+            if (pwa_parse_color(with_hash, &v))
+                a->theme = v;
+        }
+        if (!pwa_rd_line(p, len, &off, hex, 16))
+            continue;
+        {
+            u32 v = 0;
+            char with_hash[24];
+            with_hash[0] = '#';
+            web_scopy(with_hash + 1, hex, 23);
+            if (pwa_parse_color(with_hash, &v))
+                a->bg = v;
+        }
+        pwa_rd_line(p, len, &off, a->icon_url, PWA_URL_MAX);
+        pwa_rd_line(p, len, &off, a->sc_name[0], 32);
+        pwa_rd_line(p, len, &off, a->sc_url[0],
+                    PWA_URL_MAX);
+        pwa_rd_line(p, len, &off, a->sc_name[1], 32);
+        pwa_rd_line(p, len, &off, a->sc_url[1],
+                    PWA_URL_MAX);
+        pwa_rd_line(p, len, &off, a->share_action,
+                    PWA_URL_MAX);
+        pwa_rd_line(p, len, &off, a->share_method, 8);
+        pwa_rd_line(p, len, &off, a->share_title, 32);
+        pwa_rd_line(p, len, &off, a->share_text, 32);
+        pwa_rd_line(p, len, &off, a->share_url, 32);
+        a->nsc = (a->sc_name[0][0] && a->sc_url[0][0]) +
+                 (a->sc_name[1][0] && a->sc_url[1][0]);
+        iconline[0] = 0;
+        pwa_rd_line(p, len, &off, iconline, 16);
+        if (s_eq(iconline, "icon=1") &&
+            len - off >= 32 * 32 * 2) {
+            for (i = 0; i < 32 * 32; i++)
+                a->icon[i] = (u16)(p[off + 2 * i] |
+                                   (p[off + 2 * i + 1] << 8));
+            a->icon_ok = 1;
+        }
+        if (!a->start_url[0] || !a->scope[0])
+            continue;
+        a->used = 1;
+        pwa_register_extra(slot);
+        restored++;
+    }
+    if (restored) {
+        u_puts("UI LOAD pwa n=");
+        u_dec((u64)restored);
+        u_putc('\n');
+    }
+}
+
+/* ---------- icon fetch/decode ---------- */
+static u16 pwa_icon_big[512 * 512];
+static void pwa_fetch_icon(struct pwa_app *a)
+{
+    static char loc[WEB_URL_MAX];
+    pngdec_info info;
+    int st, x, y;
+    a->icon_ok = 0;
+    if (!a->icon_url[0])
+        return;
+    st = web_fetch_once(a->icon_url, loc, (int)sizeof loc);
+    if (st != 200 || g_http_len <= 0) {
+        pwa_marker2("icon fetch fail status=",
+                    st == 200 ? "empty" : "net");
+        return;
+    }
+    if (pngdec_decode(g_http_body, g_http_len, pwa_icon_big,
+                      512 * 512, &info) != 0 ||
+        info.w <= 0 || info.h <= 0) {
+        pwa_marker2("icon decode fail (png only) ", "");
+        return;
+    }
+    for (y = 0; y < 32; y++)
+        for (x = 0; x < 32; x++)
+            a->icon[y * 32 + x] =
+                pwa_icon_big[(y * info.h / 32) * info.w +
+                             (x * info.w / 32)];
+    a->icon_ok = 1;
+    u_puts("UI PWA icon ok w=");
+    u_dec((u64)info.w);
+    u_puts(" h=");
+    u_dec((u64)info.h);
+    u_putc('\n');
+}
+/* launcher glyph: manifest icon scaled into the tile */
+static void pwa_draw_icon(const struct app *a, int cx, int cy,
+                          int glyph_px)
+{
+    int slot = pwa_slot_of_id(a->id);
+    int x, y, x0, y0;
+    if (slot < 0 || !g_pwa_apps[slot].icon_ok) {
+        /* letter fallback (same as IC_TEXT) */
+        char buf[8];
+        int n = 0, sc = (glyph_px + 18) / 36;
+        if (sc < 1)
+            sc = 1;
+        if (a->label[0])
+            buf[n++] = a->label[0];
+        while (a->label[n] && (a->label[n] & 0xC0) == 0x80 &&
+               n < 7)
+            buf[n] = a->label[n], n++;
+        buf[n] = 0;
+        draw_text_c(cx, cy - 18 * sc, sc, COL_WHITE, buf);
+        return;
+    }
+    x0 = cx - glyph_px / 2;
+    y0 = cy - glyph_px / 2;
+    for (y = 0; y < glyph_px; y++)
+        for (x = 0; x < glyph_px; x++) {
+            u16 v = g_pwa_apps[slot]
+                        .icon[(y * 32 / glyph_px) * 32 +
+                              (x * 32 / glyph_px)];
+            int r = ((v >> 11) & 31) * 255 / 31;
+            int g = ((v >> 5) & 63) * 255 / 63;
+            int b = (v & 31) * 255 / 31;
+            if (x0 + x >= 0 && x0 + x < UI_W &&
+                y0 + y >= 0 && y0 + y < UI_H)
+                fb[(y0 + y) * UI_W + x0 + x] = PX(r, g, b);
+        }
+}
+
+/* ---------- installability evaluation ---------- */
+static int pwa_secure_url(const char *url)
+{
+    return web_starts_ci(url, "https://") ||
+           web_starts_ci(url, "http://127.0.0.1") ||
+           web_starts_ci(url, "http://localhost");
+}
+static int pwa_url_under(const char *url, const char *scope)
+{
+    /* same origin + path prefix (scope is a URL) */
+    static char o1[320], o2[320];
+    int i;
+    web_origin(url, o1, sizeof o1);
+    web_origin(scope, o2, sizeof o2);
+    if (!s_eq(o1, o2))
+        return 0;
+    /* compare after origin */
+    {
+        const char *up = url + web_slen(o1);
+        const char *sp = scope + web_slen(o2);
+        for (i = 0; sp[i]; i++)
+            if (up[i] != sp[i])
+                return 0;
+        return 1;
+    }
+}
+static void pwa_notinstallable(const char *reason)
+{
+    pwa_marker2("notinstallable reason=", reason);
+    g_pwa_installable = 0;
+}
+static void pwa_evaluate(void)
+{
+    static char loc[WEB_URL_MAX];
+    struct pjson j;
+    struct pwa_parse pp;
+    int st, hops;
+    g_pwa_cand_valid = 0;
+    g_pwa_installable = 0;
+    memset(&g_pwa_cand, 0, sizeof g_pwa_cand);
+    g_pwa_cand.theme = PX(37, 99, 235);
+    g_pwa_cand.bg = PX(13, 17, 38);
+    web_scopy(g_pwa_cand.display, "browser", 16);
+    /* fetch manifest (redirects followed, 3 hops) */
+    {
+        static char cur[PWA_URL_MAX];
+        web_scopy(cur, g_pwa_eval_manifest, PWA_URL_MAX);
+        st = -1;
+        for (hops = 0; hops < 4; hops++) {
+            st = web_fetch_once(cur, loc, (int)sizeof loc);
+            if (st >= 300 && st < 400 && loc[0]) {
+                static char nxt[WEB_URL_MAX];
+                if (web_resolve(cur, loc, nxt) != 0)
+                    break;
+                web_scopy(cur, nxt, PWA_URL_MAX);
+                continue;
+            }
+            break;
+        }
+        web_scopy(g_pwa_eval_manifest, cur, PWA_URL_MAX);
+    }
+    if (st != 200) {
+        pwa_notinstallable("manifest-fetch");
+        return;
+    }
+    if (g_http_len > 16384) {
+        pwa_notinstallable("manifest-too-large");
+        return;
+    }
+    memset(&pp, 0, sizeof pp);
+    pp.a = &g_pwa_cand;
+    pp.manifest_url = g_pwa_eval_manifest;
+    j.s = g_http_body;
+    j.len = g_http_len;
+    j.i = 0;
+    j.err = 0;
+    pj_object(&j, pwa_manifest_cb, &pp);
+    if (j.err) {
+        pwa_notinstallable("manifest-json");
+        return;
+    }
+    /* defaults: start_url = page, scope = start_url dir */
+    if (!g_pwa_cand.start_url[0])
+        web_scopy(g_pwa_cand.start_url, g_pwa_eval_page,
+                  PWA_URL_MAX);
+    if (!g_pwa_cand.scope[0]) {
+        int i, last = -1;
+        web_scopy(g_pwa_cand.scope, g_pwa_cand.start_url,
+                  PWA_URL_MAX);
+        for (i = 0; g_pwa_cand.scope[i]; i++)
+            if (g_pwa_cand.scope[i] == '/')
+                last = i;
+        if (last >= 0)
+            g_pwa_cand.scope[last + 1] = 0;
+    }
+    if (pp.icon_best_src[0])
+        pwa_resolve_into(g_pwa_eval_manifest,
+                         pp.icon_best_src,
+                         g_pwa_cand.icon_url, PWA_URL_MAX);
+    g_pwa_cand_valid = 1;
+    u_puts("UI PWA manifest name=");
+    u_puts(g_pwa_cand.name[0] ? g_pwa_cand.name
+                              : g_pwa_cand.short_name);
+    u_puts(" display=");
+    u_puts(g_pwa_cand.display);
+    u_puts(" icon=");
+    u_dec((u64)pp.icon_best);
+    u_puts(" shortcuts=");
+    u_dec((u64)g_pwa_cand.nsc);
+    u_puts(" share=");
+    u_puts(g_pwa_cand.share_action[0] ? "1" : "0");
+    u_putc('\n');
+    if (!pwa_secure_url(g_pwa_eval_page))
+        return pwa_notinstallable("insecure");
+    if (!g_pwa_cand.name[0] && !g_pwa_cand.short_name[0])
+        return pwa_notinstallable("no-name");
+    if (pp.icon_best < 192)
+        return pwa_notinstallable("no-icon-192");
+    if (!s_eq(g_pwa_cand.display, "standalone") &&
+        !s_eq(g_pwa_cand.display, "minimal-ui") &&
+        !s_eq(g_pwa_cand.display, "fullscreen"))
+        return pwa_notinstallable("display-browser");
+    if (!pwa_url_under(g_pwa_cand.start_url,
+                       g_pwa_cand.scope))
+        return pwa_notinstallable("start-out-of-scope");
+    if (pwa_installed_scope(g_pwa_cand.scope) >= 0)
+        return pwa_notinstallable("already-installed");
+    if (!sw_has_active_for(g_pwa_cand.scope))
+        return pwa_notinstallable("no-active-sw");
+    g_pwa_installable = 1;
+    pwa_fetch_icon(&g_pwa_cand);
+    pwa_marker2("installable name=",
+                g_pwa_cand.short_name[0]
+                    ? g_pwa_cand.short_name
+                    : g_pwa_cand.name);
+    g_pwa_bip_pending = 1;
+}
+/* called from the main loop while the browser is open:
+ * wait briefly for the page's SW registration to land
+ * (register() is async from the page's view), then judge */
+static void pwa_host_poll(void)
+{
+    u64 freq = g_freq ? g_freq : 62500000;
+    if (!g_pwa_eval_pending)
+        return;
+    if (!sw_has_active_for(g_pwa_eval_page) &&
+        rd_cntpct() - g_pwa_eval_since < freq * 5 / 2)
+        return; /* give registration up to 2.5 s */
+    g_pwa_eval_pending = 0;
+    pwa_evaluate();
+}
+static void pwa_page_loaded(const char *page_url,
+                            const char *manifest_url)
+{
+    g_pwa_installable = 0;
+    g_pwa_cand_valid = 0;
+    g_pwa_bip_pending = 0;
+    g_pwa_eval_pending = 0;
+    if (!manifest_url || !manifest_url[0])
+        return;
+    web_scopy(g_pwa_eval_page, page_url, PWA_URL_MAX);
+    web_scopy(g_pwa_eval_manifest, manifest_url,
+              PWA_URL_MAX);
+    g_pwa_eval_since = rd_cntpct();
+    g_pwa_eval_pending = 1;
+    pwa_marker2("manifest link=", manifest_url);
+}
+
+/* ---------- install / uninstall ---------- */
+static int pwa_do_install(void)
+{
+    int slot;
+    if (!g_pwa_installable || !g_pwa_cand_valid)
+        return 0;
+    for (slot = 0; slot < PWA_MAX; slot++)
+        if (!g_pwa_apps[slot].used)
+            break;
+    if (slot >= PWA_MAX) {
+        pwa_marker2("install full", "");
+        return 0;
+    }
+    g_pwa_apps[slot] = g_pwa_cand;
+    g_pwa_apps[slot].used = 1;
+    g_pwa_apps[slot].id[0] = 'p';
+    g_pwa_apps[slot].id[1] = 'w';
+    g_pwa_apps[slot].id[2] = 'a';
+    g_pwa_apps[slot].id[3] = (char)('0' + slot);
+    g_pwa_apps[slot].id[4] = 0;
+    pwa_register_extra(slot);
+    pwa_save_slot(slot);
+    g_pwa_installable = 0;
+    g_pwa_installed_pending = 1;
+    pwa_marker2("installed app=", g_pwa_apps[slot].id);
+    u_puts("UI PWA installed name=");
+    u_puts(g_pwa_apps[slot].short_name[0]
+               ? g_pwa_apps[slot].short_name
+               : g_pwa_apps[slot].name);
+    u_puts(" start=");
+    u_puts(g_pwa_apps[slot].start_url);
+    u_putc('\n');
+    return 1;
+}
+static void pwa_do_uninstall(int slot)
+{
+    char id[8];
+    if (slot < 0 || slot >= PWA_MAX ||
+        !g_pwa_apps[slot].used)
+        return;
+    web_scopy(id, g_pwa_apps[slot].id, sizeof id);
+    pwa_remove_extra(id);
+    memset(&g_pwa_apps[slot], 0, sizeof g_pwa_apps[slot]);
+    if (g_store_ok)
+        kv_del(id);
+    if (g_pwa_standalone == slot)
+        g_pwa_standalone = -1;
+    g_hist_n = 0;
+    pwa_marker2("uninstalled app=", id);
+}
+int pwa_host_prompt_show(void)
+{
+    if (!g_pwa_installable)
+        return 0;
+    g_pwa_prompt_show = 1;
+    draw_browser();
+    present();
+    pwa_marker2("prompt dialog", "");
+    return 1;
+}
+/* dialog geometry shared by draw + hit */
+#define PWA_DLG_X 90
+#define PWA_DLG_Y 900
+#define PWA_DLG_W 900
+#define PWA_DLG_H 420
+static void pwa_draw_prompt(void)
+{
+    const char *name = g_pwa_cand.short_name[0]
+                           ? g_pwa_cand.short_name
+                           : g_pwa_cand.name;
+    fill_round_rect_cov(0, 0, UI_W, UI_H, 0, PX(8, 10, 18),
+                        170);
+    fill_round_rect(PWA_DLG_X, PWA_DLG_Y, PWA_DLG_W,
+                    PWA_DLG_H, 36, PX(30, 41, 59));
+    /* icon tile */
+    fill_round_rect(PWA_DLG_X + 48, PWA_DLG_Y + 48, 144, 144,
+                    32, g_pwa_cand.theme);
+    {
+        struct app fake;
+        fake.id = "pwa-cand";
+        fake.label = name;
+        fake.color = g_pwa_cand.theme;
+        fake.kind = IC_TEXT;
+        fake.art = 0;
+        fake.page = 28;
+        if (g_pwa_cand.icon_ok) {
+            int x, y;
+            for (y = 0; y < 120; y++)
+                for (x = 0; x < 120; x++) {
+                    u16 v = g_pwa_cand.icon[(y * 32 / 120) *
+                                                32 +
+                                            (x * 32 / 120)];
+                    int r = ((v >> 11) & 31) * 255 / 31;
+                    int g = ((v >> 5) & 63) * 255 / 63;
+                    int b = (v & 31) * 255 / 31;
+                    fb[(PWA_DLG_Y + 60 + y) * UI_W +
+                       PWA_DLG_X + 60 + x] = PX(r, g, b);
+                }
+        } else {
+            char buf[8];
+            int n = 0;
+            if (name[0])
+                buf[n++] = name[0];
+            while (name[n] && (name[n] & 0xC0) == 0x80 &&
+                   n < 7)
+                buf[n] = name[n], n++;
+            buf[n] = 0;
+            draw_text_c(PWA_DLG_X + 120, PWA_DLG_Y + 84, 3,
+                        COL_WHITE, buf);
+        }
+    }
+    draw_text(PWA_DLG_X + 232, PWA_DLG_Y + 72, 2, COL_WHITE,
+              name);
+    draw_text(PWA_DLG_X + 232, PWA_DLG_Y + 150, 1,
+              PX(148, 163, 184), "安装到主屏幕");
+    /* buttons: cancel left, install right */
+    fill_round_rect(PWA_DLG_X + 48, PWA_DLG_Y + 272, 380, 100,
+                    24, PX(51, 65, 85));
+    draw_text_c(PWA_DLG_X + 48 + 190, PWA_DLG_Y + 272 + 32, 1,
+                COL_WHITE, "取消");
+    fill_round_rect(PWA_DLG_X + 472, PWA_DLG_Y + 272, 380,
+                    100, 24, PX(37, 99, 235));
+    draw_text_c(PWA_DLG_X + 472 + 190, PWA_DLG_Y + 272 + 32,
+                1, COL_WHITE, "安装");
+}
+static int pwa_prompt_hit(int tx, int ty)
+{
+    int by = PWA_DLG_Y + 272;
+    if (!g_pwa_prompt_show)
+        return 0;
+    if (ty >= by && ty < by + 100 &&
+        tx >= PWA_DLG_X + 472 && tx < PWA_DLG_X + 852) {
+        g_pwa_prompt_show = 0;
+        if (pwa_do_install())
+            g_pwa_prompt_result = 1;
+        else
+            g_pwa_prompt_result = 0;
+        draw_browser();
+        present();
+        return 1;
+    }
+    if (ty >= by && ty < by + 100 &&
+        tx >= PWA_DLG_X + 48 && tx < PWA_DLG_X + 428) {
+        g_pwa_prompt_show = 0;
+        g_pwa_prompt_result = 0;
+        pwa_marker2("prompt dismissed", "");
+        draw_browser();
+        present();
+        return 1;
+    }
+    return 1; /* modal: every other tap is spent */
+}
+/* current page's installed slot (browser menu), or -1 */
+static int pwa_current_installed(void)
+{
+    int i;
+    for (i = 0; i < PWA_MAX; i++)
+        if (g_pwa_apps[i].used &&
+            pwa_url_under(g_web_url, g_pwa_apps[i].scope))
+            return i;
+    return -1;
+}
+/* standalone chrome header (replaces tab strip + toolbar) */
+static void pwa_draw_standalone_header(void)
+{
+    struct pwa_app *a = &g_pwa_apps[g_pwa_standalone];
+    int i;
+    fill_rect(0, 0, UI_W, UI_H, a->bg);
+    draw_statusbar();
+    fill_round_rect(30, 96, 264, 88, 20, a->theme);
+    draw_text(60, 122, 1, COL_WHITE, "< 返回");
+    draw_text_c(UI_W / 2, 122, 1, COL_WHITE,
+                a->short_name[0] ? a->short_name : a->name);
+    fill_round_rect(856, 96, 200, 88, 20, PX(153, 27, 27));
+    draw_text_c(856 + 100, 122, 1, COL_WHITE, "卸载");
+    /* shortcut chips row */
+    for (i = 0; i < a->nsc; i++) {
+        int x = 30 + i * 360;
+        fill_round_rect(x, 208, 330, 88, 20, PX(30, 41, 59));
+        draw_text_c(x + 165, 234, 1, COL_WHITE,
+                    a->sc_name[i]);
+    }
+    if (a->nsc == 0)
+        draw_text(36, 234, 1, PX(148, 163, 184),
+                  "独立应用 · standalone");
+}
+static int pwa_standalone_hit(int tx, int ty)
+{
+    struct pwa_app *a;
+    int i;
+    if (g_pwa_standalone < 0)
+        return 0;
+    a = &g_pwa_apps[g_pwa_standalone];
+    if (ty >= 96 && ty < 184 && tx >= 856 && tx < 1056) {
+        int slot = g_pwa_standalone;
+        pwa_do_uninstall(slot);
+        go_home();
+        return 1;
+    }
+    if (ty >= 208 && ty < 296) {
+        for (i = 0; i < a->nsc; i++) {
+            int x = 30 + i * 360;
+            if (tx >= x && tx < x + 330) {
+                pwa_marker2("shortcut ", a->sc_name[i]);
+                web_navigate(a->sc_url[i]);
+                return 1;
+            }
+        }
+        return 1; /* header band: spent */
+    }
+    if (ty < 368)
+        return 1;
+    return 0; /* page area: normal web hit path */
+}
+static void pwa_clear_standalone(void)
+{
+    g_pwa_standalone = -1;
+}
+/* launcher tap on a page-28 app: standalone open.
+ * Returns 1 when handled (open_app's caller is done). */
+static int pwa_open_app(const struct app *a)
+{
+    int slot = pwa_slot_of_id(a->id);
+    if (slot < 0)
+        return 0;
+    g_pwa_standalone = slot;
+    g_state = STATE_APP;
+    g_app = 2; /* browser registry index: page-25 paths */
+    g_page = -1;
+    g_web_edit = 0;
+    g_web_fedit = -1;
+    g_web_sedit = 0;
+    g_web_menu = 0;
+    g_web_view = 0;
+    u_puts("UI OPEN app=");
+    u_puts(a->id);
+    u_putc('\n');
+    pwa_marker2("standalone open start=",
+                g_pwa_apps[slot].start_url);
+    web_load(g_pwa_apps[slot].start_url);
+    draw_browser();
+    present();
+    return 1;
+}
+
 static void draw_web_menu(void)
 {
     char label[64];
-    fill_round_rect(616, 316, 440, 224, 16,
+    int pwa_row = g_pwa_installable ||
+                  pwa_current_installed() >= 0;
+    fill_round_rect(616, 316, 440, pwa_row ? 336 : 224, 16,
                     PX(37, 48, 66));
     s_copy(label, "历史记录 · ");
     s_cat_int(label, g_web_phist_n);
@@ -69934,6 +71274,10 @@ static void draw_web_menu(void)
     s_cat_int(label, g_web_bmk_n);
     s_cat(label, " 条");
     draw_text(648, 452, 1, COL_WHITE, label);
+    if (pwa_row)
+        draw_text(648, 564, 1, COL_WHITE,
+                  g_pwa_installable ? "安装应用"
+                                    : "卸载应用");
 }
 
 /* TAB-S1: the tab strip lives in the browser's header
@@ -70292,6 +71636,12 @@ static void draw_browser(void)
     /* FORMS-S2: the dropdown anchor is this frame's
        business - the select's draw below re-records it */
     g_web_dd_anchor = -1;
+    if (g_pwa_standalone >= 0) {
+        /* PWA-S1: standalone chrome - theme header, no
+           tab strip / address bar / toolbar */
+        pwa_draw_standalone_header();
+        goto pwa_page_area;
+    }
     draw_browser_header();
     /* toolbar: history back / forward + the address bar */
     fill_round_rect(24, 208, 126, 88, 16,
@@ -70373,7 +71723,8 @@ static void draw_browser(void)
                   "在上方输入网址");
     /* HIST-S1: the list views replace the page area
        under the toolbar, whatever the page state */
-    if (g_web_view) {
+pwa_page_area:
+    if (g_web_view && g_pwa_standalone < 0) {
         draw_web_list();
         if (g_web_menu)
             draw_web_menu();
@@ -71419,6 +72770,9 @@ static void draw_browser(void)
     /* HIST-S1: the menu overlay floats over the page */
     if (g_web_menu)
         draw_web_menu();
+    /* PWA-S1: install dialog floats over everything */
+    if (g_pwa_prompt_show)
+        pwa_draw_prompt();
 }
 
 /* FORMS-S2: a tap on a dropdown row - a disabled option
@@ -71780,6 +73134,21 @@ static void web_menu_hit(int tx, int ty)
         web_open_view(2);
         return;
     }
+    if (tx >= 616 && tx < 1056 && ty >= 540 &&
+        ty < 652 &&
+        (g_pwa_installable ||
+         pwa_current_installed() >= 0)) {
+        /* PWA-S1: install / uninstall from the menu */
+        g_web_menu = 0;
+        if (g_pwa_installable) {
+            pwa_host_prompt_show();
+        } else {
+            pwa_do_uninstall(pwa_current_installed());
+            draw_browser();
+            present();
+        }
+        return;
+    }
     /* any other tap just closes the menu, and is spent */
     g_web_menu = 0;
     draw_browser();
@@ -71837,6 +73206,10 @@ static void web_list_hit(int tx, int ty)
 static void web_hit(int tx, int ty)
 {
     int i;
+    if (pwa_prompt_hit(tx, ty))
+        return; /* PWA-S1 modal install dialog */
+    if (pwa_standalone_hit(tx, ty))
+        return; /* PWA-S1 standalone header */
     /* TAB-S1: the tab strip in the header row (the
        generic back-button zone ends at x=330, the
        strip starts at WEB_TAB_X0) */
@@ -77298,11 +78671,13 @@ static void store_save_installed(void)
     if (!g_store_ok)
         return;
     for (i = 0; i < g_nextra; i++)
-        if (!s_eq(g_extra[i].id, "gallery"))
+        if (!s_eq(g_extra[i].id, "gallery") &&
+            g_extra[i].page != 28)
             n++;
     ser_u8(&s, n);
     for (i = 0; i < g_nextra; i++)
-        if (!s_eq(g_extra[i].id, "gallery"))
+        if (!s_eq(g_extra[i].id, "gallery") &&
+            g_extra[i].page != 28)
             ser_str(&s, g_extra[i].id);
     kv_put("installed", kv_ser, s.n);
 }
@@ -78400,6 +79775,7 @@ static void store_load_all(void)
             }
         }
     }
+    pwa_load_all(); /* PWA-S1 installed web apps */
     /* SETTINGS-S1: the settings choices (validated on the
        way in; an out-of-range byte keeps the default) */
     p = kv_get("settings", &len);
@@ -80086,6 +81462,7 @@ void ui_main(const void *dtb_ptr)
             /* WS-S1: advance WebSocket connections on
                the same pass discipline */
             ws_pump();
+            pwa_host_poll(); /* PWA-S1 manifest judging */
             js_tick();
             /* GIFANIM-S1: advance animated GIF frames
                on the same main-loop pump (pauses with

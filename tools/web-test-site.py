@@ -32115,6 +32115,191 @@ AAAAAAAAAAAAAC1pbHN0AAAAJal0b28AAAAdZGF0YQAAAAEAAAAATGF2ZjYyLjEyLjEwMg==""")
 # /swpage.html phases via ?p= (1 register, 2 controlled,
 # 3 update+waiting+skip, 4 v2 active, 5 boot2+unregister,
 # no p = offline cache-served page).
+
+# PWA-S1 fixture: manifest + install subset.
+# /pwa.html main (SW + installable manifest), /nosw/pwa.html
+# (manifest, no SW -> no-active-sw), /pwa-bad.html (broken
+# JSON manifest), /pwa-browser.html (display=browser),
+# /pwa-demo.html (video demo, own manifest/start_url).
+import struct as _struct
+import zlib as _zlib
+
+
+def _pwa_png(size, rgb):
+    raw = b""
+    for y in range(size):
+        raw += b"\x00"
+        for x in range(size):
+            # white P-ish block on theme colour
+            if size // 4 <= x < size // 2 and \
+               size // 4 <= y < 3 * size // 4:
+                raw += bytes((255, 255, 255))
+            elif size // 4 <= x < 3 * size // 4 and \
+                    size // 4 <= y < size // 2:
+                raw += bytes((255, 255, 255))
+            else:
+                raw += bytes(rgb)
+
+    def chunk(tag, data):
+        c = _struct.pack(">I", len(data)) + tag + data
+        return c + _struct.pack(
+            ">I", _zlib.crc32(tag + data) & 0xffffffff)
+    ihdr = _struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) +
+            chunk(b"IDAT", _zlib.compress(raw)) +
+            chunk(b"IEND", b""))
+
+
+PWA_ICON_192 = _pwa_png(192, (37, 99, 235))
+PWA_ICON_512 = _pwa_png(512, (37, 99, 235))
+PWA_SW_JS = """self.addEventListener("install",function(e){
+ e.waitUntil(self.skipWaiting());});
+self.addEventListener("activate",function(e){
+ e.waitUntil(self.clients.claim());});
+self.addEventListener("fetch",function(e){});
+"""
+PWA_MANIFEST = """{
+ "name": "PWA Demo App",
+ "short_name": "PWADemo",
+ "start_url": "/pwa.html",
+ "scope": "/",
+ "display": "standalone",
+ "theme_color": "#2563eb",
+ "background_color": "#0d1126",
+ "icons": [
+  {"src": "/pwa-icon-192.png", "sizes": "192x192",
+   "type": "image/png", "purpose": "any"},
+  {"src": "/pwa-icon-512.png", "sizes": "512x512",
+   "type": "image/png", "purpose": "any maskable"}
+ ],
+ "shortcuts": [
+  {"name": "Demo Home", "url": "/pwa.html"}
+ ],
+ "share_target": {
+  "action": "/pwa.html", "method": "GET",
+  "params": {"title": "title", "text": "text",
+             "url": "url"}
+ }
+}
+"""
+PWA_DEMO_MANIFEST = PWA_MANIFEST.replace(
+    '"/pwa.html"', '"/pwa-demo.html"')
+PWA_BROWSER_MANIFEST = PWA_MANIFEST.replace(
+    '"standalone"', '"browser"')
+PWA_NOSW_MANIFEST = PWA_MANIFEST.replace(
+    '"/pwa.html"', '"/nosw/pwa.html"').replace(
+    '"scope": "/"', '"scope": "/nosw/"')
+PWA_BAD_MANIFEST = "{ this is not json "
+
+PWA_PAGE_JS = """
+var bipEvent = null;
+function log(s) { console.log("PWA " + s); }
+function ck(n, c) { log(n + "=" + (c ? "ok" : "FAIL")); }
+var standalone = matchMedia(
+  "(display-mode: standalone)").matches;
+log("mode=" + (standalone ? "standalone" : "browser"));
+ck("mm-consistency", standalone !== matchMedia(
+  "(display-mode: browser)").matches);
+ck("mm-width", matchMedia("(min-width: 600px)").matches &&
+   !matchMedia("(max-width: 600px)").matches);
+ck("mm-unknown", !matchMedia("(hover: hover)").matches);
+window.addEventListener("beforeinstallprompt",
+  function (e) {
+    e.preventDefault();
+    bipEvent = e;
+    log("bip=ok");
+    ck("platforms", e.platforms &&
+       e.platforms[0] === "web");
+    document.getElementById("st").textContent =
+      "installable";
+  });
+window.addEventListener("appinstalled", function () {
+  log("appinstalled=ok");
+  document.getElementById("st").textContent = "installed";
+});
+document.getElementById("inst").addEventListener(
+  "click", function (e) {
+   try {
+    if (e.preventDefault) e.preventDefault();
+    log("click bip=" + !!bipEvent + " prompt=" +
+        (bipEvent && typeof bipEvent.prompt));
+    if (!bipEvent) { log("prompt-nobip=FAIL"); return; }
+    bipEvent.prompt();
+    bipEvent.userChoice.then(function (c) {
+      log("choice=" + c.outcome);
+      ck("choice-platform", c.platform === "web");
+      bipEvent.prompt().then(function () {
+        log("prompt2=FAIL");
+      }, function (err) {
+        ck("prompt2-reject",
+           err && err.name === "InvalidStateError");
+      });
+    });
+   } catch (err) { log("click-exc=" + err); }
+  });
+setTimeout(function () {
+  if (!bipEvent) log("bip=none");
+}, 6000);
+"""
+
+PWA_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>PWA Page</title>
+<link rel="manifest" href="/pwa.webmanifest">
+<style>
+@media (display-mode: standalone) {
+  body { background: #123a7a; }
+}
+</style></head>
+<body>
+<h1>PWA DEMO</h1>
+<p id="st">waiting</p>
+<p><a id="inst" href="/pwa.html">Install App</a></p>
+<script>
+""" + PWA_PAGE_JS + """
+if (navigator.serviceWorker)
+  navigator.serviceWorker.register("/pwa-sw.js").then(
+    function () { log("sw=ok"); });
+</script></body></html>
+"""
+
+PWA_DEMO_PAGE = PWA_PAGE.replace(
+    "/pwa.webmanifest", "/pwa-demo.webmanifest").replace(
+    "<h1>PWA DEMO</h1>",
+    "<h1>PWA DEMO APP</h1><p>manifest + install + "
+    "standalone</p>")
+
+PWA_BAD_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>PWA Bad</title>
+<link rel="manifest" href="/pwa-bad.webmanifest">
+</head><body><h1>PWA BAD</h1><p id="st">bad</p>
+<p><a id="inst" href="/pwa-bad.html">Install App</a></p>
+<script>
+""" + PWA_PAGE_JS + """
+if (navigator.serviceWorker)
+  navigator.serviceWorker.register("/pwa-sw.js").then(
+    function () { log("sw=ok"); });
+</script></body></html>
+"""
+
+PWA_BROWSER_PAGE = PWA_BAD_PAGE.replace(
+    "/pwa-bad.webmanifest",
+    "/pwa-browser.webmanifest").replace("PWA BAD",
+                                        "PWA BROWSER")
+
+PWA_NOSW_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>PWA NoSW</title>
+<link rel="manifest" href="/nosw/pwa.webmanifest">
+</head><body><h1>PWA NOSW</h1><p id="st">nosw</p>
+<p><a id="inst" href="/nosw/pwa.html">Install App</a></p>
+<script>
+""" + PWA_PAGE_JS + """
+</script></body></html>
+"""
+
+
 SW_VER = [1]
 SW_JS_V1 = """var V="v1",C="swcache-v1";
 self.addEventListener("install",function(e){
@@ -42199,6 +42384,11 @@ ROUTES = {
     "/codecs.html": (200, CODECS),
     "/xr.html": (200, XR),
     "/device.html": (200, DEVICE),
+    "/pwa.html": (200, PWA_PAGE),
+    "/pwa-demo.html": (200, PWA_DEMO_PAGE),
+    "/pwa-bad.html": (200, PWA_BAD_PAGE),
+    "/pwa-browser.html": (200, PWA_BROWSER_PAGE),
+    "/nosw/pwa.html": (200, PWA_NOSW_PAGE),
     "/device-demo.html": (200, DEVICE_DEMO),
     "/xr-demo.html": (200, XR_DEMO),
     "/codecs-demo.html": (200, CODECS_DEMO),
@@ -42524,6 +42714,46 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+            return
+        if path in ("/pwa.webmanifest",
+                    "/pwa-demo.webmanifest",
+                    "/pwa-browser.webmanifest",
+                    "/pwa-bad.webmanifest",
+                    "/nosw/pwa.webmanifest",
+                    "/pwa-sw.js",
+                    "/pwa-icon-192.png",
+                    "/pwa-icon-512.png"):
+            body, ctype = {
+                "/pwa.webmanifest":
+                    (PWA_MANIFEST.encode(),
+                     "application/manifest+json"),
+                "/pwa-demo.webmanifest":
+                    (PWA_DEMO_MANIFEST.encode(),
+                     "application/manifest+json"),
+                "/pwa-browser.webmanifest":
+                    (PWA_BROWSER_MANIFEST.encode(),
+                     "application/manifest+json"),
+                "/pwa-bad.webmanifest":
+                    (PWA_BAD_MANIFEST.encode(),
+                     "application/manifest+json"),
+                "/nosw/pwa.webmanifest":
+                    (PWA_NOSW_MANIFEST.encode(),
+                     "application/manifest+json"),
+                "/pwa-sw.js":
+                    (PWA_SW_JS.encode(),
+                     "application/javascript"),
+                "/pwa-icon-192.png":
+                    (PWA_ICON_192, "image/png"),
+                "/pwa-icon-512.png":
+                    (PWA_ICON_512, "image/png"),
+            }[path]
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length",
+                             str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         if path == "/sw.js":
             self._log(200)

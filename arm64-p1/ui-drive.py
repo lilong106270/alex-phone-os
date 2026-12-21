@@ -42955,6 +42955,315 @@ def main_dl2():
 
 
 
+def main_pwa():
+    """PWA-S1: Web App Manifest + install subset.
+
+    Two boots on one fresh 64 MiB disk, proxy :8126 +
+    site :8130:
+    - /nosw/pwa.html: manifest but no service worker ->
+      notinstallable reason=no-active-sw, bip=none.
+    - /pwa-bad.html: broken JSON manifest ->
+      notinstallable reason=manifest-json.
+    - /pwa-browser.html: display=browser ->
+      notinstallable reason=display-browser.
+    - /pwa.html: installable; beforeinstallprompt fires,
+      page taps Install App -> prompt() dialog -> driver
+      taps 安装 -> userChoice accepted, appinstalled,
+      second prompt() rejects InvalidStateError.
+    - boot 2 same disk: UI LOAD pwa n=1, home page 1 icon
+      opens standalone (mode=standalone), shortcut chip
+      reloads, 卸载 uninstalls back to home.
+    Evidence: logs/parallel-pwa{,-boot2}-serial.log,
+    results/parallel-pwa-{dialog,home,standalone}.png.
+    """
+    tag = "parallel-pwa"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "pwa-s1",
+                        "pwa-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+    cur_log = [log1]
+
+    def log_from(off):
+        try:
+            with open(cur_log[0], "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=180):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(cur_log[0])
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(cur_log[0], off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+
+    def no_fails(off, what):
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if ln.startswith("UI JS log PWA ")
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{what} failures: {fails}")
+        return chunk
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY (boot1)")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        # leg 1: no service worker -> not installable
+        off = nav("127.0.0.1:8130/nosw/pwa.html",
+                  "PWA NoSW")
+        if not wait_marker(
+                off, "UI PWA notinstallable "
+                     "reason=no-active-sw"):
+            raise RuntimeError("nosw reason missing")
+        if not wait_marker(off, "UI JS log PWA bip=none",
+                           60):
+            raise RuntimeError("nosw bip=none missing")
+        no_fails(off, "nosw")
+        steps.append("nosw: no-active-sw, bip=none")
+
+        # leg 2: broken manifest JSON
+        off = nav("127.0.0.1:8130/pwa-bad.html", "PWA Bad")
+        if not wait_marker(
+                off, "UI PWA notinstallable "
+                     "reason=manifest-json"):
+            raise RuntimeError("bad-json reason missing")
+        steps.append("bad manifest: manifest-json")
+
+        # leg 3: display=browser
+        off = nav("127.0.0.1:8130/pwa-browser.html",
+                  "PWA Bad")
+        if not wait_marker(
+                off, "UI PWA notinstallable "
+                     "reason=display-browser"):
+            raise RuntimeError("display reason missing")
+        steps.append("display=browser rejected")
+
+        # leg 4: installable main page
+        off = nav("127.0.0.1:8130/pwa.html", "PWA Page")
+        if not wait_marker(off, "UI PWA installable name="):
+            raise RuntimeError("installable missing")
+        if not wait_marker(off, "UI JS log PWA bip=ok"):
+            raise RuntimeError("bip missing")
+        if not wait_marker(off,
+                           "UI JS log PWA platforms=ok"):
+            raise RuntimeError("platforms missing")
+        chunk = no_fails(off, "main")
+        for want in ("UI PWA manifest name=PWA Demo App "
+                     "display=standalone icon=192 "
+                     "shortcuts=1 share=1",
+                     "UI PWA icon ok w=192 h=192",
+                     "UI JS log PWA mode=browser",
+                     "UI JS log PWA mm-consistency=ok",
+                     "UI JS log PWA mm-width=ok",
+                     "UI JS log PWA mm-unknown=ok",
+                     "UI JS log PWA platforms=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("installable + bip + matchMedia ok")
+        # tap the Install App link (coords from link marker)
+        link = None
+        for ln in chunk.splitlines():
+            if "UI WEB link" in ln and \
+                    "t=Install App" in ln:
+                mx = re.search(r"y=(\d+) x=(\d+)", ln)
+                if mx:
+                    link = (int(mx.group(2)) + 40,
+                            int(mx.group(1)) + 20)
+        if not link:
+            raise RuntimeError("Install App link not found")
+        qmp.tap(*link)
+        if not wait_marker(off, "UI PWA prompt dialog"):
+            raise RuntimeError("prompt dialog missing")
+        shot("parallel-pwa-dialog")
+        # 安装 button centre: dlg 90,900 + 472+190, 272+50
+        qmp.tap(752, 1222)
+        if not wait_marker(
+                off, "UI JS log PWA choice=accepted"):
+            raise RuntimeError("userChoice accepted missing")
+        if not wait_marker(
+                off, "UI JS log PWA appinstalled=ok"):
+            raise RuntimeError("appinstalled missing")
+        if not wait_marker(
+                off, "UI JS log PWA prompt2-reject=ok"):
+            raise RuntimeError("prompt2 reject missing")
+        if not wait_marker(off, "UI PWA installed app=pwa0"):
+            raise RuntimeError("installed marker missing")
+        no_fails(off, "install")
+        steps.append("prompt->install->appinstalled ok")
+        shot("parallel-pwa-page")
+
+        # boot 2: persistence + standalone + uninstall
+        stop_qemu(qemu, qmp)
+        qemu = None
+        cur_log[0] = log2
+        qemu, qmp = start_qemu(log2, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("never READY (boot2)")
+        if not wait_serial("UI LOAD pwa n=1", 30, log2):
+            raise RuntimeError("UI LOAD pwa missing")
+        steps.append("boot2: UI LOAD pwa n=1")
+        goto_page(qmp, log2, 1,
+                  log_count("UI PAGE n=1", log2) + 1)
+        time.sleep(0.5)
+        shot("parallel-pwa-home")
+        off = _log_size(log2)
+        qmp.tap(*page1_center(3))
+        if not wait_marker(off, "UI OPEN app=pwa0"):
+            raise RuntimeError("standalone open missing")
+        if not wait_marker(
+                off, "UI PWA standalone open start="):
+            raise RuntimeError("standalone marker missing")
+        if not wait_marker(
+                off, "UI JS log PWA mode=standalone"):
+            raise RuntimeError("standalone mode log missing")
+        no_fails(off, "standalone")
+        steps.append("standalone open, mode=standalone")
+        shot("parallel-pwa-standalone")
+        # shortcut chip reloads start_url standalone
+        off = _log_size(log2)
+        qmp.tap(195, 252)
+        if not wait_marker(off, "UI PWA shortcut Demo Home"):
+            raise RuntimeError("shortcut marker missing")
+        if not wait_marker(
+                off, "UI JS log PWA mode=standalone"):
+            raise RuntimeError("shortcut reload missing")
+        steps.append("shortcut chip reload ok")
+        # uninstall from standalone header
+        off = _log_size(log2)
+        qmp.tap(956, 140)
+        if not wait_marker(
+                off, "UI PWA uninstalled app=pwa0"):
+            raise RuntimeError("uninstalled missing")
+        if not wait_marker(off, "UI BACK state=home"):
+            raise RuntimeError("home after uninstall missing")
+        steps.append("uninstall -> home ok")
+        time.sleep(0.5)
+        shot("parallel-pwa-after-uninstall")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        comm = f.read().strip()
+                    with open(f"/proc/{pid}/stat") as f:
+                        state = f.read().rsplit(
+                            ")", 1)[1].split()[0]
+                    if comm == "qemu-system-aar" and \
+                            state != "Z":
+                        left.append(pid)
+                except OSError:
+                    pass
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            rc = 1
+            steps.append(f"FAIL leftover qemu processes "
+                         f"{left}")
+    if rc == 0:
+        print("UI DRIVE PWA PASS")
+    else:
+        print("UI DRIVE PWA FAIL")
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 def main_sw():
     """SW-S1: Service Worker + Cache Storage.
 
@@ -43355,6 +43664,8 @@ if __name__ == "__main__":
         sys.exit(main_wasm2())
     if len(sys.argv) > 1 and sys.argv[1] == "wasmgc":
         sys.exit(main_wasmgc())
+    if len(sys.argv) > 1 and sys.argv[1] == "pwa":
+        sys.exit(main_pwa())
     if len(sys.argv) > 1 and sys.argv[1] == "sw":
         sys.exit(main_sw())
     if len(sys.argv) > 1 and sys.argv[1] == "rtc":
