@@ -693,6 +693,131 @@ static JSValue js_el_value_set(JSContext *ctx,
     JS_FreeCString(ctx, s);
     return JS_UNDEFINED;
 }
+/* CLIP-S1: focus + text selection model (subset).
+   focus() records the node; select() selects the whole
+   field value; setSelectionRange/selectionStart/End
+   track byte offsets into the field value.  The
+   execCommand copy/cut/paste subset in clip.c reads
+   and replaces through js_sel_info/js_sel_replace.
+   Only form fields (dom_node_field) carry a selection;
+   other elements focus without one (stated). */
+static int g_js_focus_node = -1;
+static int g_js_sel0, g_js_sel1;
+static int js_field_value_of(int node, char *buf, int cap)
+{
+    int fi = node >= 0 ? dom_node_field(node) : -1;
+    if (fi < 0)
+        return -1;
+    return dom_field_value(fi, buf, cap);
+}
+int js_sel_info(char *buf, int cap, int *sel0, int *sel1)
+{
+    int n = js_field_value_of(g_js_focus_node, buf, cap);
+    if (n < 0)
+        return 0;
+    *sel0 = g_js_sel0;
+    *sel1 = g_js_sel1;
+    if (*sel0 < 0)
+        *sel0 = 0;
+    if (*sel1 > n)
+        *sel1 = n;
+    if (*sel1 < *sel0)
+        *sel1 = *sel0;
+    return 1;
+}
+int js_sel_replace(const char *text)
+{
+    static char buf[8192];
+    static char out[8192];
+    int n = js_field_value_of(g_js_focus_node, buf,
+                              (int)sizeof buf);
+    int fi, s0, s1, tl, o = 0, i;
+    if (n < 0 || !text)
+        return 0;
+    fi = dom_node_field(g_js_focus_node);
+    s0 = g_js_sel0 < 0 ? 0 : g_js_sel0;
+    s1 = g_js_sel1 > n ? n : g_js_sel1;
+    if (s1 < s0)
+        s1 = s0;
+    tl = (int)strlen(text);
+    if (s0 + tl + (n - s1) >= (int)sizeof out)
+        return 0;
+    for (i = 0; i < s0; i++)
+        out[o++] = buf[i];
+    for (i = 0; i < tl; i++)
+        out[o++] = text[i];
+    for (i = s1; i < n; i++)
+        out[o++] = buf[i];
+    out[o] = 0;
+    dom_field_set_value(fi, out);
+    g_js_sel0 = g_js_sel1 = s0 + tl;
+    return 1;
+}
+int js_sel_select_all(void)
+{
+    static char buf[8192];
+    int n = js_field_value_of(g_js_focus_node, buf,
+                              (int)sizeof buf);
+    if (n < 0)
+        return 0;
+    g_js_sel0 = 0;
+    g_js_sel1 = n;
+    return 1;
+}
+static JSValue js_el_focus(JSContext *ctx,
+                           JSValueConst this_val, int argc,
+                           JSValueConst *argv)
+{
+    (void)argc; (void)argv;
+    g_js_focus_node = js_el_node(ctx, this_val);
+    g_js_sel0 = g_js_sel1 = 0;
+    return JS_UNDEFINED;
+}
+static JSValue js_el_blur(JSContext *ctx,
+                          JSValueConst this_val, int argc,
+                          JSValueConst *argv)
+{
+    (void)argc; (void)argv;
+    if (js_el_node(ctx, this_val) == g_js_focus_node)
+        g_js_focus_node = -1;
+    return JS_UNDEFINED;
+}
+static JSValue js_el_select(JSContext *ctx,
+                            JSValueConst this_val, int argc,
+                            JSValueConst *argv)
+{
+    (void)argc; (void)argv;
+    g_js_focus_node = js_el_node(ctx, this_val);
+    js_sel_select_all();
+    return JS_UNDEFINED;
+}
+static JSValue js_el_set_sel_range(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   int argc,
+                                   JSValueConst *argv)
+{
+    int32_t a = 0, b = 0;
+    g_js_focus_node = js_el_node(ctx, this_val);
+    if (argc > 0)
+        JS_ToInt32(ctx, &a, argv[0]);
+    if (argc > 1)
+        JS_ToInt32(ctx, &b, argv[1]);
+    g_js_sel0 = a;
+    g_js_sel1 = b;
+    return JS_UNDEFINED;
+}
+static JSValue js_el_sel_start_get(JSContext *ctx,
+                                   JSValueConst this_val)
+{
+    (void)this_val;
+    return JS_NewInt32(ctx, g_js_sel0);
+}
+static JSValue js_el_sel_end_get(JSContext *ctx,
+                                 JSValueConst this_val)
+{
+    (void)this_val;
+    return JS_NewInt32(ctx, g_js_sel1);
+}
 /* FORMS-S2: selectedIndex against the field model, or
    the option children's selected attributes for a
    script-built select */
@@ -2102,6 +2227,13 @@ extern void notif_install(JSContext *ctx, JSRuntime *rt,
 extern void notif_tick(void);
 extern void notif_end_page(void);
 extern void *notif_live_table(int *size);
+/* CLIP-S1: Clipboard + Web Share JS surface (clip.c) */
+extern void clip_install(JSContext *ctx, JSRuntime *rt,
+                         JSValue glob, JSValue nav,
+                         const char *url);
+extern void clip_tick(void);
+extern void clip_end_page(void);
+extern void *clip_live_table(int *size);
 extern void notif_reg_props(JSContext *ctx, JSRuntime *rt,
                             JSValue reg, int ri);
 /* PWA-S1: manifest/install JS surface (pwa.c) */
@@ -4502,6 +4634,32 @@ static JSValue js_blob_wrap(JSContext *ctx,
     }
     JS_SetOpaque(o, b);
     return o;
+}
+/* CLIP-S1 bridges for clip.c */
+int js_blob_bytes(JSValueConst v,
+                  const unsigned char **data, size_t *len,
+                  char *type, int tcap)
+{
+    struct js_blob *b = js_blob_of(v);
+    if (!b)
+        return 0;
+    *data = b->data;
+    *len = b->len;
+    if (type && tcap > 0)
+        js_scopy(type, b->type, tcap);
+    return 1;
+}
+JSValue js_blob_make(JSContext *ctx,
+                     const unsigned char *data, size_t len,
+                     const char *type)
+{
+    unsigned char *copy =
+        (unsigned char *)malloc(len ? len : 1);
+    if (!copy)
+        return JS_ThrowOutOfMemory(ctx);
+    if (len)
+        memcpy(copy, data, len);
+    return js_blob_wrap(ctx, copy, len, type);
 }
 static JSValue js_blob_size_get(JSContext *ctx,
                                 JSValueConst t)
@@ -8459,6 +8617,16 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("innerHTML", js_el_html_get,
                    js_el_html_set),
     JS_CGETSET_DEF("value", js_el_value_get, js_el_value_set),
+    /* CLIP-S1 focus/selection subset */
+    JS_CFUNC_DEF("focus", 0, js_el_focus),
+    JS_CFUNC_DEF("blur", 0, js_el_blur),
+    JS_CFUNC_DEF("select", 0, js_el_select),
+    JS_CFUNC_DEF("setSelectionRange", 2,
+                 js_el_set_sel_range),
+    JS_CGETSET_DEF("selectionStart", js_el_sel_start_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("selectionEnd", js_el_sel_end_get,
+                   js_noop_set),
     JS_CGETSET_DEF("selectedIndex", js_el_selidx_get,
                    js_el_selidx_set),
     JS_CGETSET_DEF("checked", js_el_checked_get,
@@ -20010,6 +20178,9 @@ static void js_install_globals(JSContext *ctx)
         pwa_install(ctx, glob);
         /* NOTIF-S1: Notification constructor/permission */
         notif_install(ctx, g_rt, glob, g_js_url);
+        /* CLIP-S1: navigator.clipboard/share/canShare,
+           ClipboardItem, document.execCommand subset */
+        clip_install(ctx, g_rt, glob, nav, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -21420,6 +21591,7 @@ void js_end_page(void)
         device_end_page(); /* DEVICE-S1 */
         pwa_end_page(); /* PWA-S1 */
         notif_end_page(); /* NOTIF-S1 */
+        clip_end_page(); /* CLIP-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -21510,6 +21682,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* DEVICE-S1 table, filled at first save */
     { 0, 0 }, /* PWA-S1 table, filled at first save */
     { 0, 0 }, /* NOTIF-S1 table, filled at first save */
+    { 0, 0 }, /* CLIP-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -21523,59 +21696,63 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 
 static int js_live_total(void)
 {
-    int i, off = 0;
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
+    int i, off = 0;
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
+    if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
+        js_live_ents[JS_LIVE_NENT - 10].ptr =
+            webgpu_live_table(
+                &js_live_ents[JS_LIVE_NENT - 10].size);
+    if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
+        js_live_ents[JS_LIVE_NENT - 14].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 14].size);
     if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
         js_live_ents[JS_LIVE_NENT - 13].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            rtc_live_table(
-                &js_live_ents[JS_LIVE_NENT - 11].size);
-    if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
-        js_live_ents[JS_LIVE_NENT - 10].ptr =
             rtc_evq_table(
-                &js_live_ents[JS_LIVE_NENT - 10].size);
+                &js_live_ents[JS_LIVE_NENT - 11].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -21892,6 +22069,8 @@ void js_tick(void)
     pwa_tick();
     /* NOTIF-S1: permission settle + page click/close */
     notif_tick();
+    /* CLIP-S1: read/share settle + clipboardchange */
+    clip_tick();
     if (g_js_nav_set)
         return;
     for (i = 0; i < JS_MAX_TIMERS && fired < 16; i++) {

@@ -8770,6 +8770,11 @@ static int g_notes_len[NOTES_MAX];
 static int g_notes_n;
 static int g_notes_view; /* 0 = list, 1 = editor */
 static int g_notes_cur;
+/* CLIP-S1: notes editor clipboard chips (host engine
+   with the browser section below) */
+static void clip_notes_paste(void);
+static void clip_notes_copy(void);
+static void draw_notes_editor(void);
 
 static void notes_title(int i, char *out)
 {
@@ -8893,6 +8898,11 @@ static void draw_notes_editor(void)
     if ((now_tenths() / 5) % 2 == 0)
         fill_rect(g_note_cur_x + 2, g_note_cur_y + 4, 4, 56,
                   COL_WHITE);
+    /* CLIP-S1: clipboard interop chips */
+    fill_round_rect(60, 1860, 300, 100, 24, PX(37, 99, 235));
+    draw_text_c(210, 1892, 1, COL_WHITE, "插入");
+    fill_round_rect(400, 1860, 300, 100, 24, PX(51, 65, 85));
+    draw_text_c(550, 1892, 1, COL_WHITE, "复制");
     draw_text(100, 1780, 1, PX(148, 163, 184), "键盘输入文字");
     s_copy(cnt, "");
     s_cat_int(cnt, len);
@@ -8969,8 +8979,20 @@ static void notes_key(int ch)
 static void notes_hit(int tx, int ty)
 {
     int i;
-    if (g_notes_view == 1)
+    if (g_notes_view == 1) {
+        /* CLIP-S1 chips: 插入 (paste) / 复制 (copy note) */
+        if (ty >= 1860 && ty < 1960 && tx >= 60 &&
+            tx < 360) {
+            clip_notes_paste();
+            return;
+        }
+        if (ty >= 1860 && ty < 1960 && tx >= 400 &&
+            tx < 700) {
+            clip_notes_copy();
+            return;
+        }
         return; /* the editor takes keyboard input only */
+    }
     /* delete chips first (they sit on top of the rows) */
     for (i = 0; i < g_notes_n; i++) {
         int y = 240 + i * 180;
@@ -71720,6 +71742,633 @@ static void notif_load_all(void)
         u_putc('\n');
     }
 }
+/* ==================================================================
+   CLIP-S1: Clipboard + Web Share host engine (JS surface
+   in clip.c).  One system clipboard shared by web pages
+   and native apps: text <= 4096 B (persisted in kv
+   "clip" with the per-origin clipboard-read decisions)
+   plus an optional image/png <= 64 KiB (memory-only,
+   stated).  Every change bumps a sequence number the
+   page polls for clipboardchange.  Read permission is
+   per origin (prompt dialog, decision persists); write
+   is granted in a secure context (clip.c gates that).
+   The share sheet offers 记事本 (new note), 邮箱 (mail
+   draft subject/body), 复制链接/复制文本 (back into the
+   clipboard) and installed PWAs with a GET share_target
+   (PWA-S1 manifest field, invoked for real now: the
+   browser navigates to action?title=..&text=..&url=..
+   with the manifest's parameter names).  POST
+   share_targets are not offered (stated).
+   ================================================================== */
+#define CLIP_TEXT_CAP 4096
+#define CLIP_IMG_CAP (64 * 1024)
+#define CLIP_PERM_MAX 16
+static char g_clip_text[CLIP_TEXT_CAP + 1];
+static int g_clip_text_len = -1; /* -1 = empty */
+static u8 g_clip_img[CLIP_IMG_CAP];
+static int g_clip_img_len;
+static int g_clip_seq;
+static char g_clip_origin[320];
+static struct {
+    int used, state; /* 1 granted 2 denied */
+    char origin[320];
+} g_clip_perms[CLIP_PERM_MAX];
+static int g_clip_prompt_show;
+static char g_clip_prompt_origin[320];
+static int g_clip_prompt_result = -2; /* -2 none -1 pend
+                                         1 granted 2 denied */
+/* share sheet state */
+#define CLIP_SHARE_MAX_ROWS 8
+static int g_share_show;
+static int g_share_result; /* 0 pend/none 1 done -1 cancel */
+static char g_share_title[256];
+static char g_share_text[1024];
+static char g_share_url[512];
+static char g_share_origin[320];
+struct share_row {
+    int kind; /* 0 notes 1 mail 2 copy 3 pwa */
+    int pwa_slot;
+    char label[64];
+    u32 color;
+};
+static struct share_row g_share_rows[CLIP_SHARE_MAX_ROWS];
+static int g_share_nrows;
+
+static void clip_marker2(const char *a, const char *b)
+{
+    u_puts("UI CLIP ");
+    u_puts(a);
+    u_puts(b);
+    u_putc('\n');
+}
+static void clip_persist(void)
+{
+    static char buf[8176];
+    int n = 0, i;
+    if (!g_store_ok)
+        return;
+    for (i = 0; i < CLIP_PERM_MAX; i++) {
+        int m;
+        if (!g_clip_perms[i].used)
+            continue;
+        m = snprintf(buf + n, sizeof buf - (unsigned long)n,
+                     "P\t%s\t%d\n", g_clip_perms[i].origin,
+                     g_clip_perms[i].state);
+        if (m < 0 || n + m >= (int)sizeof buf)
+            return; /* over quota: keep old state */
+        n += m;
+    }
+    if (g_clip_text_len >= 0) {
+        int m = snprintf(buf + n,
+                         sizeof buf - (unsigned long)n,
+                         "T\t%d\n", g_clip_text_len);
+        if (m < 0 || n + m + g_clip_text_len >=
+                         (int)sizeof buf)
+            return;
+        n += m;
+        memcpy(buf + n, g_clip_text,
+               (unsigned long)g_clip_text_len);
+        n += g_clip_text_len;
+    }
+    kv_put("clip", (const u8 *)buf, n);
+}
+static void clip_load_all(void)
+{
+    static char buf[8176];
+    const u8 *p;
+    int len, nperm = 0;
+    char *line, *save = 0;
+    if (!g_store_ok)
+        return;
+    p = kv_get("clip", &len);
+    if (!p || len <= 0)
+        return;
+    if (len >= (int)sizeof buf)
+        len = (int)sizeof buf - 1;
+    memcpy(buf, p, (unsigned long)len);
+    buf[len] = 0;
+    for (line = buf; line && *line; line = save) {
+        char *nl = strchr(line, '\n');
+        save = nl ? nl + 1 : 0;
+        if (nl)
+            *nl = 0;
+        if (line[0] == 'P' && line[1] == '\t') {
+            char *tab = strchr(line + 2, '\t');
+            int i;
+            if (!tab)
+                continue;
+            *tab = 0;
+            for (i = 0; i < CLIP_PERM_MAX; i++)
+                if (!g_clip_perms[i].used)
+                    break;
+            if (i < CLIP_PERM_MAX) {
+                g_clip_perms[i].used = 1;
+                g_clip_perms[i].state =
+                    tab[1] == '1' ? 1 : 2;
+                web_scopy(g_clip_perms[i].origin, line + 2,
+                          320);
+                nperm++;
+            }
+        } else if (line[0] == 'T' && line[1] == '\t') {
+            int want = 0, avail;
+            const char *q = line + 2;
+            while (*q >= '0' && *q <= '9')
+                want = want * 10 + (*q++ - '0');
+            avail = save ? len - (int)(save - buf) : 0;
+            if (want >= 0 && want <= CLIP_TEXT_CAP &&
+                want <= avail) {
+                memcpy(g_clip_text, save,
+                       (unsigned long)want);
+                g_clip_text[want] = 0;
+                g_clip_text_len = want;
+            }
+            break; /* text payload is the tail */
+        }
+    }
+    if (nperm || g_clip_text_len >= 0) {
+        u_puts("UI LOAD clip perms=");
+        u_dec((u64)nperm);
+        u_puts(" text=");
+        u_dec((u64)(g_clip_text_len >= 0
+                        ? g_clip_text_len
+                        : 0));
+        u_putc('\n');
+    }
+}
+int clip_host_seq(void)
+{
+    return g_clip_seq;
+}
+int clip_host_set_text(const char *text, const char *origin)
+{
+    int n = 0;
+    while (text && text[n] && n < CLIP_TEXT_CAP)
+        n++;
+    memcpy(g_clip_text, text, (unsigned long)n);
+    g_clip_text[n] = 0;
+    g_clip_text_len = n;
+    web_scopy(g_clip_origin, origin ? origin : "", 320);
+    g_clip_seq++;
+    clip_persist();
+    u_puts("UI CLIP set-text len=");
+    u_dec((u64)n);
+    u_puts(" origin=");
+    u_puts(g_clip_origin);
+    u_puts(" text=");
+    u_puts(g_clip_text);
+    u_putc('\n');
+    return n;
+}
+int clip_host_get_text(char *buf, int cap)
+{
+    int n;
+    if (g_clip_text_len < 0) {
+        if (cap > 0)
+            buf[0] = 0;
+        return -1;
+    }
+    n = g_clip_text_len < cap - 1 ? g_clip_text_len
+                                  : cap - 1;
+    memcpy(buf, g_clip_text, (unsigned long)n);
+    buf[n] = 0;
+    return n;
+}
+int clip_host_set_image(const unsigned char *png, int len,
+                        const char *origin)
+{
+    if (len <= 0 || len > CLIP_IMG_CAP)
+        return -1;
+    memcpy(g_clip_img, png, (unsigned long)len);
+    g_clip_img_len = len;
+    web_scopy(g_clip_origin, origin ? origin : "", 320);
+    g_clip_seq++;
+    u_puts("UI CLIP set-image len=");
+    u_dec((u64)len);
+    u_puts(" origin=");
+    u_puts(g_clip_origin);
+    u_putc('\n');
+    return len;
+}
+int clip_host_get_image(unsigned char *buf, int cap)
+{
+    int n = g_clip_img_len < cap ? g_clip_img_len : cap;
+    if (n > 0)
+        memcpy(buf, g_clip_img, (unsigned long)n);
+    return n;
+}
+int clip_host_has_image(void)
+{
+    return g_clip_img_len > 0;
+}
+static int clip_perm_find(const char *origin)
+{
+    int i;
+    for (i = 0; i < CLIP_PERM_MAX; i++)
+        if (g_clip_perms[i].used &&
+            s_eq(g_clip_perms[i].origin, origin))
+            return i;
+    return -1;
+}
+int clip_host_read_perm(const char *origin)
+{
+    int i = clip_perm_find(origin);
+    return i >= 0 ? g_clip_perms[i].state : 0;
+}
+static void clip_perm_set(const char *origin, int state)
+{
+    int i = clip_perm_find(origin);
+    if (i < 0)
+        for (i = 0; i < CLIP_PERM_MAX; i++)
+            if (!g_clip_perms[i].used)
+                break;
+    if (i >= CLIP_PERM_MAX)
+        return;
+    g_clip_perms[i].used = 1;
+    g_clip_perms[i].state = state;
+    web_scopy(g_clip_perms[i].origin, origin, 320);
+    clip_persist();
+}
+int clip_host_read_request(const char *origin)
+{
+    int p = clip_host_read_perm(origin);
+    if (p != 0) {
+        g_clip_prompt_result = p;
+        return p;
+    }
+    web_scopy(g_clip_prompt_origin, origin, 320);
+    g_clip_prompt_show = 1;
+    g_clip_prompt_result = -1;
+    draw_browser();
+    present();
+    clip_marker2("prompt dialog origin=", origin);
+    return -1;
+}
+int clip_host_prompt_result(void)
+{
+    int r = g_clip_prompt_result;
+    if (r >= 0)
+        g_clip_prompt_result = -2;
+    return r;
+}
+/* dialog geometry shared by draw + hit (NOTIF-S1 form) */
+static void clip_draw_prompt(void)
+{
+    fill_round_rect_cov(0, 0, UI_W, UI_H, 0, PX(8, 10, 18),
+                        170);
+    fill_round_rect(NOTIF_DLG_X, NOTIF_DLG_Y, NOTIF_DLG_W,
+                    NOTIF_DLG_H, 36, PX(30, 41, 59));
+    fill_round_rect(NOTIF_DLG_X + 48, NOTIF_DLG_Y + 48, 144,
+                    144, 32, PX(14, 165, 233));
+    draw_text_c(NOTIF_DLG_X + 120, NOTIF_DLG_Y + 84, 3,
+                COL_WHITE, "C");
+    draw_text(NOTIF_DLG_X + 232, NOTIF_DLG_Y + 72, 2,
+              COL_WHITE, "Clipboard 读取");
+    draw_text(NOTIF_DLG_X + 232, NOTIF_DLG_Y + 150, 1,
+              PX(148, 163, 184), g_clip_prompt_origin);
+    fill_round_rect(NOTIF_DLG_X + 48, NOTIF_DLG_Y + 272,
+                    380, 100, 24, PX(51, 65, 85));
+    draw_text_c(NOTIF_DLG_X + 48 + 190,
+                NOTIF_DLG_Y + 272 + 32, 1, COL_WHITE,
+                "取消");
+    fill_round_rect(NOTIF_DLG_X + 472, NOTIF_DLG_Y + 272,
+                    380, 100, 24, PX(37, 99, 235));
+    draw_text_c(NOTIF_DLG_X + 472 + 190,
+                NOTIF_DLG_Y + 272 + 32, 1, COL_WHITE,
+                "同意");
+}
+static int clip_prompt_hit(int tx, int ty)
+{
+    int by = NOTIF_DLG_Y + 272;
+    if (!g_clip_prompt_show)
+        return 0;
+    if (ty >= by && ty < by + 100 &&
+        tx >= NOTIF_DLG_X + 472 && tx < NOTIF_DLG_X + 852) {
+        g_clip_prompt_show = 0;
+        clip_perm_set(g_clip_prompt_origin, 1);
+        g_clip_prompt_result = 1;
+        clip_marker2("prompt granted origin=",
+                     g_clip_prompt_origin);
+        draw_browser();
+        present();
+        return 1;
+    }
+    if (ty >= by && ty < by + 100 &&
+        tx >= NOTIF_DLG_X + 48 && tx < NOTIF_DLG_X + 428) {
+        g_clip_prompt_show = 0;
+        clip_perm_set(g_clip_prompt_origin, 2);
+        g_clip_prompt_result = 2;
+        clip_marker2("prompt denied origin=",
+                     g_clip_prompt_origin);
+        draw_browser();
+        present();
+        return 1;
+    }
+    return 1; /* modal: every other tap is spent */
+}
+/* ---------- share sheet ---------- */
+#define SHARE_X 60
+#define SHARE_W (UI_W - 120)
+#define SHARE_ROW_H 132
+#define SHARE_ROW_PITCH 148
+static int share_sheet_y(void)
+{
+    int h = 120 + g_share_nrows * SHARE_ROW_PITCH + 148;
+    return UI_H - h - 48;
+}
+static void share_add_row(int kind, int slot,
+                          const char *label, u32 color)
+{
+    if (g_share_nrows >= CLIP_SHARE_MAX_ROWS)
+        return;
+    g_share_rows[g_share_nrows].kind = kind;
+    g_share_rows[g_share_nrows].pwa_slot = slot;
+    web_scopy(g_share_rows[g_share_nrows].label, label, 64);
+    g_share_rows[g_share_nrows].color = color;
+    g_share_nrows++;
+}
+int clip_host_share_open(const char *title,
+                         const char *text, const char *url,
+                         const char *origin)
+{
+    int i;
+    web_scopy(g_share_title, title ? title : "", 256);
+    web_scopy(g_share_text, text ? text : "", 1024);
+    web_scopy(g_share_url, url ? url : "", 512);
+    web_scopy(g_share_origin, origin ? origin : "", 320);
+    g_share_nrows = 0;
+    share_add_row(0, -1, "记事本", PX(245, 158, 11));
+    share_add_row(1, -1, "邮箱", PX(37, 99, 235));
+    share_add_row(2, -1,
+                  g_share_url[0] ? "复制链接" : "复制文本",
+                  PX(14, 165, 233));
+    for (i = 0; i < PWA_MAX; i++) {
+        struct pwa_app *a = &g_pwa_apps[i];
+        if (!a->used || !a->share_action[0])
+            continue;
+        if (a->share_method[0] &&
+            !s_eq(a->share_method, "GET") &&
+            !s_eq(a->share_method, "get"))
+            continue; /* POST share_target: stated */
+        share_add_row(3, i,
+                      a->short_name[0] ? a->short_name
+                                       : a->name,
+                      a->theme);
+    }
+    g_share_result = 0;
+    g_share_show = 1;
+    draw_browser();
+    present();
+    u_puts("UI SHARE open rows=");
+    u_dec((u64)g_share_nrows);
+    u_puts(" title=");
+    u_puts(g_share_title);
+    u_puts(" url=");
+    u_puts(g_share_url);
+    u_putc('\n');
+    return g_share_nrows;
+}
+int clip_host_share_result(void)
+{
+    return g_share_result;
+}
+static void share_draw_sheet(void)
+{
+    int y = share_sheet_y(), i;
+    int h = 120 + g_share_nrows * SHARE_ROW_PITCH + 148;
+    fill_round_rect_cov(0, 0, UI_W, UI_H, 0, PX(8, 10, 18),
+                        170);
+    fill_round_rect(SHARE_X, y, SHARE_W, h, 36,
+                    PX(30, 41, 59));
+    draw_text(SHARE_X + 48, y + 36, 2, COL_WHITE, "Share");
+    if (g_share_title[0])
+        draw_text(SHARE_X + 260, y + 48, 1,
+                  PX(148, 163, 184), g_share_title);
+    for (i = 0; i < g_share_nrows; i++) {
+        int ry = y + 120 + i * SHARE_ROW_PITCH;
+        fill_round_rect(SHARE_X + 36, ry, SHARE_W - 72,
+                        SHARE_ROW_H, 24, PX(51, 65, 85));
+        fill_round_rect(SHARE_X + 64, ry + 24, 84, 84, 20,
+                        g_share_rows[i].color);
+        draw_text(SHARE_X + 196, ry + 44, 2, COL_WHITE,
+                  g_share_rows[i].label);
+    }
+    {
+        int cy = y + 120 + g_share_nrows * SHARE_ROW_PITCH;
+        fill_round_rect(SHARE_X + 36, cy, SHARE_W - 72,
+                        SHARE_ROW_H, 24, PX(127, 29, 29));
+        draw_text_c(UI_W / 2, cy + 44, 2, COL_WHITE, "取消");
+    }
+}
+static void share_append(char *dst, int cap,
+                         const char *src)
+{
+    int n = 0, i = 0;
+    while (dst[n])
+        n++;
+    while (src && src[i] && n < cap - 1)
+        dst[n++] = src[i++];
+    dst[n] = 0;
+}
+static void share_urlenc(char *dst, int cap,
+                         const char *src)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    int n = 0, i;
+    for (i = 0; src && src[i] && n < cap - 4; i++) {
+        u8 c = (u8)src[i];
+        if ((c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' ||
+            c == '_' || c == '.' || c == '~')
+            dst[n++] = (char)c;
+        else {
+            dst[n++] = '%';
+            dst[n++] = hex[c >> 4];
+            dst[n++] = hex[c & 15];
+        }
+    }
+    dst[n] = 0;
+}
+static void share_do_row(struct share_row *row)
+{
+    g_share_show = 0;
+    if (row->kind == 0) {
+        /* new note: title, text, url lines */
+        static char body[NOTE_LEN];
+        int idx;
+        body[0] = 0;
+        if (g_share_title[0]) {
+            share_append(body, NOTE_LEN, g_share_title);
+            share_append(body, NOTE_LEN, "\n");
+        }
+        if (g_share_text[0]) {
+            share_append(body, NOTE_LEN, g_share_text);
+            share_append(body, NOTE_LEN, "\n");
+        }
+        if (g_share_url[0])
+            share_append(body, NOTE_LEN, g_share_url);
+        if (g_notes_n >= NOTES_MAX) {
+            /* full: replace the oldest note (stated) */
+            int k;
+            for (k = 1; k < g_notes_n; k++) {
+                s_copy(g_notes[k - 1], g_notes[k]);
+                g_notes_len[k - 1] = g_notes_len[k];
+            }
+            g_notes_n--;
+            clip_marker2("share-notes-full", "");
+        }
+        idx = g_notes_n++;
+        s_copy(g_notes[idx], body);
+        g_notes_len[idx] = 0;
+        while (g_notes[idx][g_notes_len[idx]])
+            g_notes_len[idx]++;
+        store_save_notes();
+        u_puts("UI SHARE notes idx=");
+        u_dec((u64)idx);
+        u_puts(" text=");
+        u_puts(body);
+        u_putc('\n');
+        g_share_result = 1;
+        draw_browser();
+        present();
+    } else if (row->kind == 1) {
+        /* mail draft: subject = title, body = text + url */
+        web_scopy(g_smtp_subj, g_share_title,
+                  SMTP_SUBJ_CAP);
+        g_smtp_subj_len = 0;
+        while (g_smtp_subj[g_smtp_subj_len])
+            g_smtp_subj_len++;
+        g_smtp_body[0] = 0;
+        if (g_share_text[0]) {
+            share_append(g_smtp_body, SMTP_BODY_CAP,
+                         g_share_text);
+            share_append(g_smtp_body, SMTP_BODY_CAP, "\n");
+        }
+        if (g_share_url[0])
+            share_append(g_smtp_body, SMTP_BODY_CAP,
+                         g_share_url);
+        g_smtp_body_len = 0;
+        while (g_smtp_body[g_smtp_body_len])
+            g_smtp_body_len++;
+        g_smtp_field = 3;
+        u_puts("UI SHARE mail-draft subj=");
+        u_puts(g_smtp_subj);
+        u_puts(" body=");
+        u_puts(g_smtp_body);
+        u_putc('\n');
+        g_share_result = 1;
+        draw_browser();
+        present();
+    } else if (row->kind == 2) {
+        clip_host_set_text(g_share_url[0] ? g_share_url
+                                          : g_share_text,
+                           "share-sheet");
+        clip_marker2("share-copy", "");
+        g_share_result = 1;
+        draw_browser();
+        present();
+    } else {
+        /* share_target PWA: GET navigation with the
+           manifest's parameter names */
+        struct pwa_app *a = &g_pwa_apps[row->pwa_slot];
+        static char nav[1600];
+        static char enc[1200];
+        int first = 1;
+        nav[0] = 0;
+        share_append(nav, (int)sizeof nav, a->share_action);
+        if (g_share_title[0] && a->share_title[0]) {
+            share_append(nav, (int)sizeof nav,
+                         first ? "?" : "&");
+            first = 0;
+            share_append(nav, (int)sizeof nav,
+                         a->share_title);
+            share_append(nav, (int)sizeof nav, "=");
+            share_urlenc(enc, (int)sizeof enc,
+                         g_share_title);
+            share_append(nav, (int)sizeof nav, enc);
+        }
+        if (g_share_text[0] && a->share_text[0]) {
+            share_append(nav, (int)sizeof nav,
+                         first ? "?" : "&");
+            first = 0;
+            share_append(nav, (int)sizeof nav,
+                         a->share_text);
+            share_append(nav, (int)sizeof nav, "=");
+            share_urlenc(enc, (int)sizeof enc, g_share_text);
+            share_append(nav, (int)sizeof nav, enc);
+        }
+        if (g_share_url[0] && a->share_url[0]) {
+            share_append(nav, (int)sizeof nav,
+                         first ? "?" : "&");
+            share_append(nav, (int)sizeof nav, a->share_url);
+            share_append(nav, (int)sizeof nav, "=");
+            share_urlenc(enc, (int)sizeof enc, g_share_url);
+            share_append(nav, (int)sizeof nav, enc);
+        }
+        u_puts("UI SHARE target app=");
+        u_puts(a->short_name);
+        u_puts(" nav=");
+        u_puts(nav);
+        u_putc('\n');
+        g_share_result = 1;
+        web_navigate(nav);
+    }
+}
+static int share_sheet_hit(int tx, int ty)
+{
+    int y, i, cy;
+    if (!g_share_show)
+        return 0;
+    y = share_sheet_y();
+    for (i = 0; i < g_share_nrows; i++) {
+        int ry = y + 120 + i * SHARE_ROW_PITCH;
+        if (ty >= ry && ty < ry + SHARE_ROW_H &&
+            tx >= SHARE_X + 36 &&
+            tx < SHARE_X + SHARE_W - 36) {
+            share_do_row(&g_share_rows[i]);
+            return 1;
+        }
+    }
+    cy = y + 120 + g_share_nrows * SHARE_ROW_PITCH;
+    if (ty >= cy && ty < cy + SHARE_ROW_H) {
+        g_share_show = 0;
+        g_share_result = -1;
+        clip_marker2("share-cancel", "");
+        draw_browser();
+        present();
+        return 1;
+    }
+    return 1; /* modal */
+}
+/* native-app clipboard interop (notes editor chips) */
+static void clip_notes_paste(void)
+{
+    int i = g_notes_cur, k;
+    if (g_clip_text_len <= 0) {
+        clip_marker2("notes-paste-empty", "");
+        return;
+    }
+    for (k = 0; k < g_clip_text_len &&
+                g_notes_len[i] < NOTE_LEN - 1;
+         k++)
+        g_notes[i][g_notes_len[i]++] = g_clip_text[k];
+    g_notes[i][g_notes_len[i]] = 0;
+    store_save_notes();
+    u_puts("UI CLIP notes-paste len=");
+    u_dec((u64)g_notes_len[i]);
+    u_puts(" text=");
+    u_puts(g_notes[i]);
+    u_putc('\n');
+    draw_notes_editor();
+    present();
+}
+static void clip_notes_copy(void)
+{
+    clip_host_set_text(g_notes[g_notes_cur], "notes");
+    clip_marker2("notes-copy", "");
+    draw_notes_editor();
+    present();
+}
 /* shade card geometry shared by draw + hit */
 #define NOTIF_CARD_Y0 460
 #define NOTIF_CARD_PITCH 216
@@ -73486,6 +74135,11 @@ pwa_page_area:
     /* NOTIF-S1: permission dialog floats over everything */
     if (g_notif_prompt_show)
         notif_draw_prompt();
+    /* CLIP-S1: clipboard-read dialog + share sheet */
+    if (g_clip_prompt_show)
+        clip_draw_prompt();
+    if (g_share_show)
+        share_draw_sheet();
 }
 
 /* FORMS-S2: a tap on a dropdown row - a disabled option
@@ -73921,6 +74575,10 @@ static void web_hit(int tx, int ty)
     int i;
     if (notif_prompt_hit(tx, ty))
         return; /* NOTIF-S1 modal permission dialog */
+    if (clip_prompt_hit(tx, ty))
+        return; /* CLIP-S1 modal clipboard-read dialog */
+    if (share_sheet_hit(tx, ty))
+        return; /* CLIP-S1 modal share sheet */
     if (pwa_prompt_hit(tx, ty))
         return; /* PWA-S1 modal install dialog */
     if (pwa_standalone_hit(tx, ty))
@@ -81605,6 +82263,8 @@ void ui_main(const void *dtb_ptr)
                       (no-op without the keys) */
     notif_load_all(); /* NOTIF-S1: permissions + SW
                          notifications (kv "notif") */
+    clip_load_all(); /* CLIP-S1: clipboard text + read
+                        permissions (kv "clip") */
     imgtab_load(); /* SAVEIMG-S1: the saved-image index
                       (no-op without the key) */
     atttab_load(); /* MAIL-S3: the saved-attachment index

@@ -75,6 +75,8 @@ extern void js_host_battery(int *mpct, int *chg);
 /* NOTIF-S1: per-origin notification permission store
    (ui.c); 0 default 1 granted 2 denied */
 extern int notif_host_permission(const char *origin);
+/* CLIP-S1: clipboard-read per-origin store (ui.c) */
+extern int clip_host_read_perm(const char *origin);
 
 #define DEV_MAX_WATCH 8
 #define DEV_MAX_PEND 8
@@ -926,6 +928,22 @@ static JSValue dev_perm_query(JSContext *ctx,
                         : np == 2 ? "denied"
                                   : "prompt";
             }
+            /* CLIP-S1: clipboard-read reflects the real
+               per-origin store; clipboard-write is
+               granted in a secure context, denied
+               outside one */
+            if (!strcmp(name, "clipboard-read")) {
+                int cp = g_dev.secure
+                             ? clip_host_read_perm(
+                                   g_dev.origin)
+                             : 2;
+                state = cp == 1 ? "granted"
+                        : cp == 2 ? "denied"
+                                  : "prompt";
+            }
+            if (!strcmp(name, "clipboard-write"))
+                state = g_dev.secure ? "granted"
+                                     : "denied";
             st = JS_NewObject(ctx);
             dev_set_str(ctx, st, "name", name);
             dev_set_str(ctx, st, "state", state);

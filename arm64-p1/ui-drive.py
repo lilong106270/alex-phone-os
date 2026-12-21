@@ -43322,6 +43322,387 @@ def main_notif():
 
 
 
+def main_clip():
+    """CLIP-S1: Clipboard + Web Share subset.
+
+    Two boots on one fresh 64 MiB disk, proxy :8126 +
+    site :8130 (+ second site :8131 for the deny origin):
+    - /clip.html?p=1: install the ClipShare PWA
+      (share_target), Run Clip -> writeText, readText
+      native prompt dialog -> driver taps 同意 ->
+      read/write ClipboardItem text+image/png,
+      execCommand copy/paste/cut, permissions legs,
+      clipboardchange, error legs (unsupported type,
+      invalid share, canShare files/bad url).
+    - share sheet (pixel legs on the sheet + notes row
+      icon): Share Notes -> 记事本 row creates a note;
+      Share Mail -> 邮箱 row fills the draft; Share
+      Copy -> 复制链接 row; Share Cancel -> 取消 rejects
+      AbortError; Share Target -> ClipShare row
+      navigates to the share_target action with
+      title/text/url params.
+    - native interop: install 记事本 from the store,
+      new note, tap 插入 chip pastes the system
+      clipboard, tap 复制 chip copies the note back.
+    - deny origin :8131: readText prompt -> 取消 ->
+      NotAllowedError + permission denied.
+    - boot2 same disk: UI LOAD clip, permission +
+      clipboard text persisted, readText no dialog.
+    Evidence: logs/parallel-clip{,-boot2}-serial.log,
+    results/parallel-clip-{dialog,sheet,page,notes}.png.
+    """
+    tag = "parallel-clip"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "clip-s1",
+                        "clip-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+    cur_log = [log1]
+
+    def log_from(off):
+        try:
+            with open(cur_log[0], "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=180):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 160)
+        off = _log_size(cur_log[0])
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(cur_log[0], off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def no_fails(off, what):
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "CLIP " in ln and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{what} failures: {fails}")
+        return chunk
+
+    def tap_link(text):
+        chunk = log_from(0)
+        link = None
+        for ln in chunk.splitlines():
+            if "UI WEB link" in ln and f"t={text}" in ln:
+                mx = re.search(r"y=(\d+) x=(\d+)", ln)
+                if mx:
+                    link = (int(mx.group(2)) + 40,
+                            int(mx.group(1)) + 20)
+        if not link:
+            raise RuntimeError(f"link {text} not found")
+        qmp.tap(*link)
+
+    # share sheet geometry (ui.c CLIP-S1): 4 rows
+    # (notes/mail/copy/pwa), sheet y=1492, row pitch 148
+    SHEET_ROW_Y = [1678, 1826, 1974, 2122]
+    SHEET_CANCEL_Y = 2270
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130"),
+                     ("web-test-site.py", sitelog, "8131")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130, 8131):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + sites :8130/:8131 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY (boot1)")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        # leg 1: install the share_target PWA
+        off = nav("127.0.0.1:8130/clip.html?p=1",
+                  "Clip Page")
+        if not wait_marker(off, "UI JS log CLIP bip=ok"):
+            raise RuntimeError("bip missing")
+        if not wait_marker(off, "UI JS log CLIP sw=ok"):
+            raise RuntimeError("sw=ok missing")
+        tap_link("Install App")
+        time.sleep(1.0)
+        shot("parallel-clip-install")
+        qmp.tap(752, 1222)  # 安装
+        if not wait_marker(
+                off, "UI JS log CLIP choice=accepted"):
+            raise RuntimeError("choice=accepted missing")
+        steps.append("ClipShare PWA installed")
+
+        # leg 2: clipboard run with read prompt dialog
+        tap_link("Run Clip")
+        if not wait_marker(off, "UI CLIP prompt dialog"):
+            raise RuntimeError("clip prompt dialog missing")
+        shot("parallel-clip-dialog")
+        qmp.tap(752, 1222)  # 同意
+        if not wait_marker(off, "UI JS log CLIP done1"):
+            raise RuntimeError("done1 missing")
+        chunk = no_fails(off, "main")
+        for want in ("UI JS log CLIP api=ok",
+                     "UI JS log CLIP supports=ok",
+                     "UI JS log CLIP canshare=ok",
+                     "UI JS log CLIP permread=prompt",
+                     "UI JS log CLIP permwrite=ok",
+                     "UI CLIP set-text len=13",
+                     "text=hello-clip-42",
+                     "UI JS log CLIP readtext=ok",
+                     "UI JS log CLIP permread-after=ok",
+                     "UI CLIP set-image len=69",
+                     "UI JS log CLIP read-items=ok",
+                     "UI JS log CLIP item-text=ok",
+                     "UI JS log CLIP item-png=ok",
+                     "UI JS log CLIP item-notfound=ok",
+                     "UI JS log CLIP write-unsupported=ok",
+                     "UI JS log CLIP share-invalid=ok",
+                     "UI JS log CLIP exec-copy=ok",
+                     "UI JS log CLIP exec-paste=ok",
+                     "UI JS log CLIP exec-cut=ok",
+                     "UI JS log CLIP exec-cut-clip=ok",
+                     "UI JS log CLIP change-event=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("clipboard read/write/items/exec ok")
+        shot("parallel-clip-page")
+
+        # leg 3: share sheet -> notes / mail / copy /
+        # cancel / share_target PWA
+        def share_leg(link, row, want, what, pixel=False):
+            o = _log_size(cur_log[0])
+            tap_link(link)
+            if not wait_marker(o, "UI SHARE open rows=4", 30):
+                raise RuntimeError(f"{what}: sheet missing")
+            if pixel:
+                ppm = shot("parallel-clip-sheet")
+                px = ppm_pixel(ppm, 166, SHEET_ROW_Y[0])
+                if not (px[0] > 200 and px[1] > 120
+                        and px[2] < 80):
+                    raise RuntimeError(
+                        f"notes row icon pixel {px}")
+                px = ppm_pixel(ppm, 540, 1520)
+                if not (px[2] > 40 and px[0] < 60):
+                    raise RuntimeError(
+                        f"sheet bg pixel {px}")
+            qmp.tap(540, row)
+            if not wait_marker(o, want, 30):
+                raise RuntimeError(f"{what}: {want} missing")
+            steps.append(what)
+
+        share_leg("Share Notes", SHEET_ROW_Y[0],
+                  "UI SHARE notes idx=", "share->notes note",
+                  pixel=True)
+        chunk = log_from(0)
+        if "share-body-1" not in chunk:
+            raise RuntimeError("note body missing")
+        share_leg("Share Mail", SHEET_ROW_Y[1],
+                  "UI SHARE mail-draft subj=MailSubj",
+                  "share->mail draft")
+        share_leg("Share Copy", SHEET_ROW_Y[2],
+                  "text=https://example.com/z",
+                  "share->copy link")
+        share_leg("Share Cancel", SHEET_CANCEL_Y,
+                  "UI JS log CLIP share-cancel-err=AbortError",
+                  "share cancel AbortError")
+        share_leg("Share Target", SHEET_ROW_Y[3],
+                  "UI SHARE target app=ClipShare",
+                  "share->share_target PWA")
+        if not wait_marker(
+                0, "UI JS log CLIP search=?title=TgtTitle"
+                   "&text=tgt-text"
+                   "&url=https%3A%2F%2Fexample.com%2Ft",
+                60):
+            raise RuntimeError("share_target params missing")
+        steps.append("share_target params delivered")
+
+        # leg 4: native notes interop (paste + copy chips)
+        off = _log_size(cur_log[0])
+        qmp.drag(540, 2360, 540, 1650)  # gesture home
+        if not wait_marker(off, "UI GESTURE home", 30):
+            raise RuntimeError("gesture home missing")
+        time.sleep(0.6)
+        qmp.tap(*icon_center(7))  # store
+        if not wait_serial("UI OPEN app=store", 30, log1):
+            raise RuntimeError("store did not open")
+        time.sleep(0.6)
+        qmp.tap(*store_row_center(4))  # notes row
+        if not wait_serial("UI INSTALL app=notes", 30, log1):
+            raise RuntimeError("notes install failed")
+        qmp.tap(*BACK_C)
+        time.sleep(0.6)
+        open_home_app(qmp, log1, "notes")
+        time.sleep(0.6)
+        shot("parallel-clip-notes")
+        qmp.tap(540, 2195)  # + 新建笔记
+        if not wait_marker(off, "UI NOTES new", 30):
+            raise RuntimeError("new note missing")
+        qmp.tap(210, 1910)  # 插入 chip (paste)
+        if not wait_marker(
+                off, "UI CLIP notes-paste", 30):
+            raise RuntimeError("notes paste missing")
+        chunk = log_from(off)
+        if "https://example.com/z" not in chunk:
+            raise RuntimeError(
+                "pasted text is not the clipboard text")
+        qmp.tap(550, 1910)  # 复制 chip (copy note)
+        if not wait_marker(
+                off, "text=https://example.com/z", 30):
+            raise RuntimeError("notes copy missing")
+        steps.append("notes paste/copy chips interop ok")
+
+        # leg 5: deny origin read prompt
+        qmp.drag(540, 2360, 540, 1650)
+        time.sleep(0.6)
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+        off = nav("127.0.0.1:8131/clip.html?p=deny",
+                  "Clip Page")
+        if not wait_marker(off, "UI JS log CLIP sw=ok"):
+            raise RuntimeError("deny sw=ok missing")
+        tap_link("Run Clip")
+        if not wait_marker(off, "UI CLIP prompt dialog"):
+            raise RuntimeError("deny dialog missing")
+        qmp.tap(328, 1222)  # 取消 = deny
+        if not wait_marker(off, "UI JS log CLIP done-deny"):
+            raise RuntimeError("done-deny missing")
+        chunk = no_fails(off, "deny")
+        for want in ("UI CLIP prompt denied",
+                     "UI JS log CLIP deny-read=ok",
+                     "UI JS log CLIP deny-perm=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("deny origin: read rejected ok")
+
+        # leg 6: boot2 persistence
+        stop_qemu(qemu, qmp)
+        qemu = None
+        cur_log[0] = log2
+        qemu, qmp = start_qemu(log2, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("never READY (boot2)")
+        if not wait_serial("UI LOAD clip perms=2", 30, log2):
+            raise RuntimeError("UI LOAD clip missing")
+        steps.append("boot2: UI LOAD clip perms=2")
+        open_home_app(qmp, log2, "browser")
+        time.sleep(0.6)
+        off = nav("127.0.0.1:8130/clip.html?p=2",
+                  "Clip Page")
+        tap_link("Run Clip")
+        if not wait_marker(off, "UI JS log CLIP done2"):
+            raise RuntimeError("done2 missing")
+        chunk = no_fails(off, "boot2")
+        for want in ("UI JS log CLIP boot2-perm=ok",
+                     "UI JS log CLIP boot2-text=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        if "UI CLIP prompt dialog" in chunk:
+            raise RuntimeError(
+                "boot2 read prompted despite persisted grant")
+        steps.append("boot2 persisted perm+text ok")
+        stop_qemu(qemu, qmp)
+        qemu = None
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL {e}")
+    finally:
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.kill()
+                qemu.wait(timeout=10)
+            except Exception:
+                pass
+        left = []
+        for _try in range(25):
+            left = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{pid}/comm") as fh:
+                        comm = fh.read().strip()
+                except OSError:
+                    continue
+                if comm.startswith("qemu-system-aar"):
+                    left.append(pid)
+            if not left:
+                break
+            time.sleep(0.2)
+        if left:
+            steps.append(f"FAIL qemu left {left}")
+            rc = 1
+    print("UI DRIVE CLIP " + ("PASS" if rc == 0 else "FAIL"))
+    for s in steps:
+        print(" -", s)
+    return rc
+
+
 def main_pwa():
     """PWA-S1: Web App Manifest + install subset.
 
@@ -44031,6 +44412,8 @@ if __name__ == "__main__":
         sys.exit(main_wasm2())
     if len(sys.argv) > 1 and sys.argv[1] == "wasmgc":
         sys.exit(main_wasmgc())
+    if len(sys.argv) > 1 and sys.argv[1] == "clip":
+        sys.exit(main_clip())
     if len(sys.argv) > 1 and sys.argv[1] == "notif":
         sys.exit(main_notif())
     if len(sys.argv) > 1 and sys.argv[1] == "pwa":

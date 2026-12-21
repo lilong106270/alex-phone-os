@@ -1,4 +1,4 @@
-# Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-22）
+# Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-21）
 
 **客机**：新 `animapi` 模式 PASS 41/41（logs/parallel-animapi-serial.log、results/parallel-animapi-page.png）：WAAPI opacity 线性插值 seek、ease-in 中点、cubic-bezier overshoot width=109px（prog=1.0874）、steps/steps-end、linear() stops、reverse/alternate、fill backwards/forwards、分数 iterations、composite add、iterationComposite accumulate、keyframe offset＋per-keyframe easing、property-indexed、color 插值 rgb(128,0,128)、transform matrix、KeyframeEffect/Animation 构造与 getKeyframes/getTiming/getComputedTiming、finish/playbackRate/reverse/cancel、负 delay、iterationStart、commitStyles、CSS @keyframes seek（fade）、document/element getAnimations、realtime finished promise＋onfinish、transition 中值 0.5（seek 定格）/终值/events、CSS animationstart/end events；像素腿红 #pxbox 经 CSS slide animation fill forwards 平移，截图红 bbox x 336..455（cnt=14400，人工核对截图）。
 

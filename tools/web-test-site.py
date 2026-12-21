@@ -32495,6 +32495,261 @@ NOTIF_DEMO = """<!DOCTYPE html>
 """
 
 
+# CLIP-S1 fixture: Clipboard + Web Share subset.
+# /clip.html?p=1 main (install share_target PWA first,
+# then Run Clip: writeText -> readText prompt dialog ->
+# read/write items incl. image/png -> execCommand ->
+# permissions), share links open the system sheet,
+# ?p=deny second origin read denied, ?p=2 boot2
+# persisted permission + clipboard text,
+# /clip-demo.html video demo.
+CLIP_MANIFEST = """{
+ "name": "Clip Share App",
+ "short_name": "ClipShare",
+ "start_url": "/clip.html",
+ "scope": "/",
+ "display": "standalone",
+ "theme_color": "#0ea5e9",
+ "background_color": "#0d1126",
+ "icons": [
+  {"src": "/pwa-icon-192.png", "sizes": "192x192",
+   "type": "image/png", "purpose": "any"},
+  {"src": "/pwa-icon-512.png", "sizes": "512x512",
+   "type": "image/png", "purpose": "any maskable"}
+ ],
+ "share_target": {
+  "action": "/clip.html", "method": "GET",
+  "params": {"title": "title", "text": "text",
+             "url": "url"}
+ }
+}
+"""
+CLIP_JS = """
+var P=(location.search.match(/p=(\\w+)/)||[])[1]||"1";
+function log(s){console.log("CLIP "+s);}
+function ck(n,c){log(n+"="+(c?"ok":"FAIL"));}
+log("search="+location.search);
+var bipEvent=null, changes=0;
+window.addEventListener("beforeinstallprompt",function(e){
+ e.preventDefault(); bipEvent=e; log("bip=ok");
+});
+window.addEventListener("appinstalled",function(){
+ log("appinstalled=ok");
+});
+if(navigator.clipboard&&navigator.clipboard.addEventListener)
+ navigator.clipboard.addEventListener(
+  "clipboardchange",function(){changes++;});
+var PNG1=new Uint8Array([137,80,78,71,13,10,26,10,0,0,0,13,
+73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222,0,0,
+0,12,73,68,65,84,120,156,99,248,207,192,0,0,3,1,1,0,201,
+254,146,239,0,0,0,0,73,69,78,68,174,66,96,130]);
+async function runClip(){
+ try{
+  ck("api",!!(navigator.clipboard&&navigator.share&&
+     navigator.canShare&&window.ClipboardItem));
+  ck("supports",ClipboardItem.supports("text/plain")&&
+     ClipboardItem.supports("image/png")&&
+     !ClipboardItem.supports("text/html"));
+  ck("canshare",navigator.canShare({title:"T",text:"x",
+     url:"https://example.com/a"})&&
+     !navigator.canShare({})&&
+     !navigator.canShare({files:[new File(["x"],"a.txt")]})&&
+     !navigator.canShare({url:"ht tp://bad url"}));
+  var pr=await navigator.permissions.query(
+   {name:"clipboard-read"});
+  log("permread="+pr.state);
+  var pw=await navigator.permissions.query(
+   {name:"clipboard-write"});
+  ck("permwrite",pw.state==="granted");
+  await navigator.clipboard.writeText("hello-clip-42");
+  log("wrote=ok");
+  var t=await navigator.clipboard.readText();
+  ck("readtext",t==="hello-clip-42");
+  var pr2=await navigator.permissions.query(
+   {name:"clipboard-read"});
+  ck("permread-after",pr2.state==="granted");
+  await navigator.clipboard.write([new ClipboardItem({
+   "text/plain":new Blob(["item-text-7"],
+     {type:"text/plain"}),
+   "image/png":new Blob([PNG1],{type:"image/png"})})]);
+  log("write-items=ok");
+  var items=await navigator.clipboard.read();
+  ck("read-items",items.length===1&&
+     items[0].types.indexOf("text/plain")>=0&&
+     items[0].types.indexOf("image/png")>=0);
+  var tb=await items[0].getType("text/plain");
+  ck("item-text",(await tb.text())==="item-text-7");
+  var ib=await items[0].getType("image/png");
+  var ab=await ib.arrayBuffer();
+  var u8=new Uint8Array(ab);
+  ck("item-png",ib.type==="image/png"&&ab.byteLength===69&&
+     u8[0]===137&&u8[1]===80&&u8[2]===78&&u8[3]===71);
+  try{await items[0].getType("text/html");
+   ck("item-notfound",false);}
+  catch(e){ck("item-notfound",e.name==="NotFoundError");}
+  try{await navigator.clipboard.write(
+    [new ClipboardItem({"text/html":"<b>x</b>"})]);
+   ck("write-unsupported",false);}
+  catch(e){ck("write-unsupported",
+   e.name==="NotSupportedError");}
+  try{await navigator.share({});
+   ck("share-invalid",false);}
+  catch(e){ck("share-invalid",e.name==="TypeError");}
+  /* execCommand subset over the focused field */
+  var inp=document.getElementById("fld");
+  inp.value="abcdef"; inp.focus();
+  inp.setSelectionRange(1,4);
+  ck("exec-copy",document.execCommand("copy")===true);
+  ck("exec-supported",
+     document.queryCommandSupported("paste")&&
+     !document.queryCommandSupported("bold"));
+  inp.value="XY"; inp.focus(); inp.setSelectionRange(2,2);
+  ck("exec-paste",document.execCommand("paste")===true&&
+     inp.value==="XYbcd");
+  inp.setSelectionRange(0,2);
+  ck("exec-cut",document.execCommand("cut")===true&&
+     inp.value==="bcd");
+  var t2=await navigator.clipboard.readText();
+  ck("exec-cut-clip",t2==="XY");
+  await navigator.clipboard.writeText("persist-clip-9");
+  log("changes="+changes);
+  ck("change-event",changes>=1);
+  log("done1");
+ }catch(e){log("exc="+e+" name="+(e&&e.name));}
+}
+async function runDeny(){
+ try{
+  var t=await navigator.clipboard.readText();
+  ck("deny-read",false); log("deny-text="+t);
+ }catch(e){ck("deny-read",e.name==="NotAllowedError");}
+ var pr=await navigator.permissions.query(
+  {name:"clipboard-read"});
+ ck("deny-perm",pr.state==="denied");
+ log("done-deny");
+}
+async function runBoot2(){
+ var pr=await navigator.permissions.query(
+  {name:"clipboard-read"});
+ ck("boot2-perm",pr.state==="granted");
+ var t=await navigator.clipboard.readText();
+ ck("boot2-text",t==="https://example.com/z");
+ log("done2");
+}
+function shareLink(id,data,tag){
+ document.getElementById(id).addEventListener(
+  "click",function(e){
+   if(e.preventDefault)e.preventDefault();
+   navigator.share(data).then(function(){
+    log("share-"+tag+"=ok");
+   },function(err){
+    log("share-"+tag+"-err="+(err&&err.name));
+   });
+  });
+}
+shareLink("shnotes",{title:"ShareTitle",
+ text:"share-body-1",url:"https://example.com/x"},"notes");
+shareLink("shmail",{title:"MailSubj",
+ text:"mail-body-2",url:"https://example.com/y"},"mail");
+shareLink("shcopy",{title:"CopyT",
+ url:"https://example.com/z"},"copy");
+shareLink("shtarget",{title:"TgtTitle",
+ text:"tgt-text",url:"https://example.com/t"},"target");
+shareLink("shcancel",{title:"CancelT",text:"nope"},
+ "cancel");
+document.getElementById("inst").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  if(!bipEvent){log("prompt-nobip=FAIL");return;}
+  bipEvent.prompt();
+  bipEvent.userChoice.then(function(c){
+   log("choice="+c.outcome);
+  });
+ });
+document.getElementById("run").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  if(P==="deny")runDeny();
+  else if(P==="2")runBoot2();
+  else runClip();
+ });
+if(navigator.serviceWorker)
+ navigator.serviceWorker.register("/pwa-sw.js").then(
+  function(){log("sw=ok");});
+"""
+CLIP_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Clip Page</title>
+<link rel="manifest" href="/clip.webmanifest">
+</head><body>
+<h1>CLIP SHARE</h1>
+<p><input id="fld" value="init"></p>
+<p><a id="inst" href="/clip.html">Install App</a></p>
+<p><a id="run" href="/clip.html">Run Clip</a></p>
+<p><a id="shnotes" href="/clip.html">Share Notes</a></p>
+<p><a id="shmail" href="/clip.html">Share Mail</a></p>
+<p><a id="shcopy" href="/clip.html">Share Copy</a></p>
+<p><a id="shtarget" href="/clip.html">Share Target</a></p>
+<p><a id="shcancel" href="/clip.html">Share Cancel</a></p>
+<script>
+""" + CLIP_JS + """
+</script></body></html>
+"""
+CLIP_DEMO_JS = """
+function log(s){console.log("CLIPDEMO "+s);}
+document.getElementById("st").textContent="ready";
+log("ready");
+document.getElementById("write").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  navigator.clipboard.writeText("demo-clip-text").then(
+   function(){
+    document.getElementById("st").textContent=
+     "clipboard = demo-clip-text";
+    log("wrote");
+   });
+ });
+document.getElementById("read").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  navigator.clipboard.readText().then(function(t){
+   document.getElementById("st").textContent=
+    "read back: "+t;
+   log("read "+t);
+  },function(err){
+   document.getElementById("st").textContent=
+    "read denied";
+   log("read-err "+(err&&err.name));
+  });
+ });
+document.getElementById("share").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  navigator.share({title:"Demo Share",
+   text:"shared from the browser",
+   url:"https://example.com/demo"}).then(function(){
+   document.getElementById("st").textContent=
+    "shared ok";
+   log("shared");
+  },function(err){
+   document.getElementById("st").textContent=
+    "share cancelled";
+   log("share-err "+(err&&err.name));
+  });
+ });
+"""
+CLIP_DEMO = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Clip Demo</title></head><body>
+<h1>CLIPBOARD + SHARE</h1><p id="st">waiting</p>
+<p><a id="write" href="/clip-demo.html">Write Clipboard</a></p>
+<p><a id="read" href="/clip-demo.html">Read Clipboard</a></p>
+<p><a id="share" href="/clip-demo.html">Share This</a></p>
+<script>
+""" + CLIP_DEMO_JS + """
+</script></body></html>
+"""
+
+
 SW_VER = [1]
 SW_JS_V1 = """var V="v1",C="swcache-v1";
 self.addEventListener("install",function(e){
@@ -42582,6 +42837,8 @@ ROUTES = {
     "/xr.html": (200, XR),
     "/device.html": (200, DEVICE),
     "/notif.html": (200, NOTIF_PAGE),
+    "/clip.html": (200, CLIP_PAGE),
+    "/clip-demo.html": (200, CLIP_DEMO),
     "/notif-demo.html": (200, NOTIF_DEMO),
     "/pwa.html": (200, PWA_PAGE),
     "/pwa-demo.html": (200, PWA_DEMO_PAGE),
@@ -42924,7 +43181,8 @@ class Handler(BaseHTTPRequestHandler):
                     "/pwa-icon-512.png",
                     "/notif-sw.js",
                     "/notif-icon.png",
-                    "/notif-badge.png"):
+                    "/notif-badge.png",
+                    "/clip.webmanifest"):
             body, ctype = {
                 "/pwa.webmanifest":
                     (PWA_MANIFEST.encode(),
@@ -42955,6 +43213,9 @@ class Handler(BaseHTTPRequestHandler):
                     (NOTIF_ICON, "image/png"),
                 "/notif-badge.png":
                     (NOTIF_BADGE, "image/png"),
+                "/clip.webmanifest":
+                    (CLIP_MANIFEST.encode(),
+                     "application/manifest+json"),
             }[path]
             self._log(200)
             self.send_response(200)
