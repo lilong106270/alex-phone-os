@@ -44113,6 +44113,396 @@ def main_webusb():
     print("UI DRIVE webusb", "PASS" if rc == 0 else "FAIL")
     return rc
 
+def main_msession():
+    """MSESSION-S1: Media Session + Document PiP subset.
+
+    One boot, disk 64 MiB + audio none, proxy :8126 +
+    site :8130:
+    - native leg: install music, play track 0, home,
+      shade media card (native source) pause/play/next
+      drive mus_*; stop from the music page.
+    - /msession.html load legs: api/metadata/state/
+      dpip-window null + validation error legs.
+    - Play Session: metadata/handlers/position +
+      slow.mp3; shade card pixel-asserted; system
+      buttons pause/play/seekfwd/seekback/next/prev
+      and progress-bar seekto reach page handlers.
+    - Pip Open: requestWindow + move #pipbox (overlay
+      pixel-asserted), X close -> pagehide -> element
+      restored; reopen + programmatic close.
+    - lock leg: pause, idle lock, lock-screen media
+      card play/pause while locked, swipe unlock.
+    Evidence: logs/parallel-msession-serial.log,
+    results/parallel-msession-{shade,pip,lock,page}.png.
+    """
+    tag = "parallel-msession"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    disk = os.path.join(ROOT, "state/msession-s1/disk.img")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 160)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def no_fails(off, what):
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "MSESSION " in ln and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{what} failures: {fails}")
+        return chunk
+
+    def tap_link(text):
+        chunk = log_from(0)
+        link = None
+        for ln in chunk.splitlines():
+            if "UI WEB link" in ln and \
+                    ln.rstrip().endswith(f"t={text}"):
+                mx = re.search(r"y=(\d+) x=(\d+)", ln)
+                if mx:
+                    link = (int(mx.group(2)) + 40,
+                            int(mx.group(1)) + 20)
+        if not link:
+            raise RuntimeError(f"link {text} not found")
+        qmp.tap(*link)
+
+    def open_shade(off):
+        for _ in range(3):
+            qmp.drag(540, 30, 540, 1000, steps=10,
+                     step_delay=0.25)
+            if wait_marker(off, "UI SHADE open", 10):
+                time.sleep(0.6)
+                return
+        raise RuntimeError("shade did not open")
+
+    def close_shade(off):
+        qmp.tap(540, 1250)
+        if not wait_marker(off, "UI SHADE close", 30):
+            raise RuntimeError("shade did not close")
+        time.sleep(0.4)
+
+    # shade card buttons (ui.c MS_* geometry)
+    PREV_B = (200, 688)
+    BACK_B = (370, 688)
+    PLAY_B = (540, 688)
+    FWD_B = (710, 688)
+    NEXT_B = (880, 688)
+    PROG_B = (590, 603)
+    LOCK_PLAY_B = (540, 1378)
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk,
+                               audio="none,id=aud0")
+        if not wait_serial("UI READY state=home", 90, log1):
+            raise RuntimeError("never READY")
+
+        # ---- native leg: music app + shade card
+        qmp.tap(*icon_center(7))
+        if not wait_serial("UI OPEN app=store", 30, log1):
+            raise RuntimeError("store did not open")
+        time.sleep(0.6)
+        off = 0
+        for _ in range(5):
+            qmp.drag(540, 1800, 540, 700)
+            time.sleep(0.5)
+            ms = re.findall(r"UI STORE scroll=(\d+)",
+                            log_from(0))
+            if ms:
+                new_off = int(ms[-1])
+                if new_off == off:
+                    break
+                off = new_off
+        qmp.tap(*store_row_center_at(20, off))
+        if not wait_serial("UI INSTALL app=music", 30, log1):
+            raise RuntimeError("music install failed")
+        time.sleep(0.4)
+        qmp.tap(*BACK_C)
+        if not wait_serial("UI BACK state=home", 30, log1):
+            raise RuntimeError("store back failed")
+        open_home_app(qmp, log1, "music")
+        if not wait_serial("UI MUS list tracks=3", 30, log1):
+            raise RuntimeError("music list missing")
+        off = _log_size(log1)
+        qmp.tap(410, 680)  # play track 0
+        if not wait_marker(off, "UI MUS play i=0", 30):
+            raise RuntimeError("native play missing")
+        qmp.drag(540, 2360, 540, 1650)  # home gesture
+        if not wait_marker(off, "UI BACK state=home", 30):
+            raise RuntimeError("home gesture failed")
+        off = _log_size(log1)
+        open_shade(off)
+        ppm = shot("parallel-msession-native-shade")
+        if ppm_pixel(ppm, 90, 640) != (38, 24, 54):
+            raise RuntimeError(
+                f"native card bg {ppm_pixel(ppm, 90, 640)}")
+        if ppm_pixel(ppm, 500, 672) != (219, 39, 119):
+            raise RuntimeError(
+                f"native play btn {ppm_pixel(ppm, 500, 672)}")
+        qmp.tap(*PLAY_B)
+        if not wait_marker(off, "UI MUS pause", 30):
+            raise RuntimeError("native card pause missing")
+        qmp.tap(*PLAY_B)
+        if not wait_marker(off, "UI MUS resume", 30):
+            raise RuntimeError("native card resume missing")
+        qmp.tap(*NEXT_B)
+        if not wait_marker(off, "UI MUS play i=1", 30):
+            raise RuntimeError("native card next missing")
+        steps.append("native: shade card pause/resume/"
+                     "next drive music app ok")
+        close_shade(off)
+        open_home_app(qmp, log1, "music")
+        off = _log_size(log1)
+        qmp.tap(655, 680)  # stop
+        if not wait_marker(off, "UI MUS stop", 30):
+            raise RuntimeError("native stop missing")
+        qmp.drag(540, 2360, 540, 1650)
+        if not wait_marker(off, "UI BACK state=home", 30):
+            raise RuntimeError("home gesture 2 failed")
+
+        # ---- web leg: load + play session
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+        off = nav("127.0.0.1:8130/msession.html",
+                  "Media Session Page")
+        if not wait_marker(off, "UI JS log MSESSION ready"):
+            raise RuntimeError("ready missing")
+        chunk = no_fails(off, "load")
+        for want in ("MSESSION api=ok",
+                     "MSESSION meta-null=ok",
+                     "MSESSION state-none=ok",
+                     "MSESSION dpip-window-null=ok",
+                     "MSESSION meta-ctor=ok",
+                     "MSESSION meta-bad-set=ok",
+                     "MSESSION state-bad=ok",
+                     "MSESSION action-bad=ok",
+                     "MSESSION handler-bad=ok",
+                     "MSESSION pos-bad-dur=ok",
+                     "MSESSION pos-bad-pos=ok",
+                     "MSESSION pos-bad-rate=ok",
+                     "MSESSION ctor-illegal=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("load legs: api/validation ok")
+
+        off = _log_size(log1)
+        tap_link("Play Session")
+        if not wait_marker(off,
+                           "UI JS log MSESSION done-play",
+                           90):
+            raise RuntimeError("done-play missing")
+        chunk = no_fails(off, "play")
+        for want in ("MSESSION meta-set=ok",
+                     "MSESSION state-playing=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("play session: metadata+playing ok")
+
+        # shade card drives page handlers
+        off = _log_size(log1)
+        open_shade(off)
+        ppm = shot("parallel-msession-shade")
+        if ppm_pixel(ppm, 90, 640) != (38, 24, 54):
+            raise RuntimeError(
+                f"web card bg {ppm_pixel(ppm, 90, 640)}")
+        if ppm_pixel(ppm, 500, 672) != (219, 39, 119):
+            raise RuntimeError(
+                f"web play btn {ppm_pixel(ppm, 500, 672)}")
+        if ppm_pixel(ppm, 140, 520) != (219, 39, 119):
+            raise RuntimeError(
+                f"web tile {ppm_pixel(ppm, 140, 520)}")
+        steps.append("shade card pixels ok")
+        for btn, marker in (
+                (PLAY_B, "MSESSION act-pause"),
+                (PLAY_B, "MSESSION act-play"),
+                (FWD_B, "MSESSION act-seekfwd off=10"),
+                (BACK_B, "MSESSION act-seekback off=10"),
+                (NEXT_B, "MSESSION act-next track=2"),
+                (PREV_B, "MSESSION act-prev track=1"),
+                (PROG_B, "MSESSION act-seekto")):
+            qmp.tap(*btn)
+            if not wait_marker(off, marker, 90):
+                raise RuntimeError(f"{marker} missing")
+            time.sleep(0.3)
+        steps.append("shade buttons: pause/play/seek/"
+                     "next/prev/seekto reach handlers ok")
+        close_shade(off)
+
+        # ---- Document PiP leg
+        off = _log_size(log1)
+        tap_link("Pip Open")
+        if not wait_marker(off,
+                           "UI JS log MSESSION done-pip-open",
+                           60):
+            raise RuntimeError("done-pip-open missing")
+        chunk = no_fails(off, "pip")
+        for want in ("MSESSION dpip-enter win=true",
+                     "MSESSION dpip-open=ok",
+                     "MSESSION dpip-enter-event=ok",
+                     "MSESSION dpip-moved=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        ppm = shot("parallel-msession-pip")
+        if ppm_pixel(ppm, 562, 1750) != (219, 39, 119):
+            raise RuntimeError(
+                f"dpip border {ppm_pixel(ppm, 562, 1750)}")
+        if ppm_pixel(ppm, 700, 1600) != (38, 24, 54):
+            raise RuntimeError(
+                f"dpip header {ppm_pixel(ppm, 700, 1600)}")
+        qmp.tap(1002, 1608)  # PiP X
+        if not wait_marker(off, "MSESSION dpip-pagehide",
+                           30):
+            raise RuntimeError("dpip pagehide missing")
+        if not wait_marker(off,
+                           "MSESSION dpip-restored true",
+                           30):
+            raise RuntimeError("dpip restored missing")
+        steps.append("dpip: open/move/pixels/X-close/"
+                     "pagehide/restore ok")
+        off = _log_size(log1)
+        tap_link("Pip Open")
+        if not wait_marker(off,
+                           "UI JS log MSESSION done-pip-open",
+                           60):
+            raise RuntimeError("done-pip-open 2 missing")
+        for _try in range(3):
+            tap_link("Pip Close")
+            if wait_marker(off,
+                           "UI JS log MSESSION done-pip-close",
+                           20):
+                break
+        else:
+            raise RuntimeError("done-pip-close missing")
+        chunk = no_fails(off, "pip-close")
+        if "MSESSION dpip-closed=ok" not in chunk:
+            raise RuntimeError("dpip-closed marker missing")
+        steps.append("dpip: reopen + programmatic close ok")
+        shot("parallel-msession-page")
+
+        # ---- lock leg: pause, idle lock, card control
+        off = _log_size(log1)
+        open_shade(off)
+        qmp.tap(*PLAY_B)  # pause (playing since seekto)
+        if not wait_marker(off, "MSESSION act-pause", 30):
+            raise RuntimeError("pre-lock pause missing")
+        close_shade(off)
+        # no keep-alive keys: idle timeout must fire
+        if not wait_serial_count("UI LOCK", 1, 70, log1):
+            raise RuntimeError("idle lock missing")
+        time.sleep(0.6)
+        ppm = shot("parallel-msession-lock")
+        if ppm_pixel(ppm, 90, 1350) != (38, 24, 54):
+            raise RuntimeError(
+                f"lock card bg {ppm_pixel(ppm, 90, 1350)}")
+        off = _log_size(log1)
+        qmp.tap(*LOCK_PLAY_B)
+        if not wait_marker(off, "MSESSION act-play", 30):
+            raise RuntimeError("lock card play missing")
+        qmp.tap(*LOCK_PLAY_B)
+        if not wait_marker(off, "MSESSION act-pause", 30):
+            raise RuntimeError("lock card pause missing")
+        steps.append("lock: card play/pause while "
+                     "locked ok")
+        qmp.drag(540, 2360, 540, 1650)
+        if not wait_serial_count("UI UNLOCK", 1, 30, log1):
+            raise RuntimeError("unlock missing")
+        steps.append("unlock ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for pr in procs:
+            try:
+                pr.terminate()
+            except Exception:
+                pass
+    for stp in steps:
+        print("STEP", stp)
+    print("UI DRIVE msession", "PASS" if rc == 0 else "FAIL")
+    return rc
+
 def main_cred():
     """CRED-S1: Credential Management + WebAuthn subset.
 
@@ -45493,6 +45883,8 @@ if __name__ == "__main__":
         sys.exit(main_pay())
     if len(sys.argv) > 1 and sys.argv[1] == "webusb":
         sys.exit(main_webusb())
+    if len(sys.argv) > 1 and sys.argv[1] == "msession":
+        sys.exit(main_msession())
     if len(sys.argv) > 1 and sys.argv[1] == "cred":
         sys.exit(main_cred())
     if len(sys.argv) > 1 and sys.argv[1] == "clip":

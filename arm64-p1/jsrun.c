@@ -2255,6 +2255,13 @@ extern void webusb_install(JSContext *ctx, JSRuntime *rt,
 extern void webusb_tick(void);
 extern void webusb_end_page(void);
 extern void *webusb_live_table(int *size);
+/* MSESSION-S1: Media Session + Document PiP (msession.c) */
+extern void msession_install(JSContext *ctx, JSRuntime *rt,
+                             JSValue glob, JSValue nav,
+                             const char *url);
+extern void msession_tick(void);
+extern void msession_end_page(void);
+extern void *msession_live_table(int *size);
 extern void notif_reg_props(JSContext *ctx, JSRuntime *rt,
                             JSValue reg, int ri);
 /* PWA-S1: manifest/install JS surface (pwa.c) */
@@ -20209,6 +20216,9 @@ static void js_install_globals(JSContext *ctx)
         pay_install(ctx, g_rt, glob, nav, g_js_url);
         /* WEBUSB-S1: navigator.usb/bluetooth + NDEFReader */
         webusb_install(ctx, g_rt, glob, nav, g_js_url);
+        /* MSESSION-S1: navigator.mediaSession +
+           documentPictureInPicture */
+        msession_install(ctx, g_rt, glob, nav, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -21623,6 +21633,7 @@ void js_end_page(void)
         cred_end_page(); /* CRED-S1 */
         pay_end_page(); /* PAY-S1 */
         webusb_end_page(); /* WEBUSB-S1 */
+        msession_end_page(); /* MSESSION-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -21717,6 +21728,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* CRED-S1 table, filled at first save */
     { 0, 0 }, /* PAY-S1 table, filled at first save */
     { 0, 0 }, /* WEBUSB-S1 table, filled at first save */
+    { 0, 0 }, /* MSESSION-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -21733,72 +21745,76 @@ static int js_live_total(void)
     int i, off = 0;
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
+    if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
+        js_live_ents[JS_LIVE_NENT - 2].ptr =
+            webusb_live_table(
+                &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
             pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
-    if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
-        js_live_ents[JS_LIVE_NENT - 3].ptr =
-            cred_live_table(
-                &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 10].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
         js_live_ents[JS_LIVE_NENT - 13].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
         js_live_ents[JS_LIVE_NENT - 14].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 14].size);
     if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
         js_live_ents[JS_LIVE_NENT - 15].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 15].size);
     if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
         js_live_ents[JS_LIVE_NENT - 16].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 16].size);
     if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
         js_live_ents[JS_LIVE_NENT - 17].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 17].size);
+    if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
+        js_live_ents[JS_LIVE_NENT - 18].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 18].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -22123,6 +22139,9 @@ void js_tick(void)
     pay_tick();
     /* WEBUSB-S1: picker settle + BT notify + NFC */
     webusb_tick();
+    /* MSESSION-S1: media actions + DPIP close (also
+       pumped from the ui.c main loop for shade/lock) */
+    msession_tick();
     if (g_js_nav_set)
         return;
     for (i = 0; i < JS_MAX_TIMERS && fired < 16; i++) {

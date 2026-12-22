@@ -33658,6 +33658,284 @@ WEBUSB_DEMO = """<!DOCTYPE html>
 </script></body></html>
 """
 
+# MSESSION-S1 fixture: Media Session + Document
+# Picture-in-Picture subset.  /msession.html load
+# legs + links: Play Session (metadata/handlers/
+# position + slow.mp3 play; system shade/lock card
+# buttons drive the handlers), Pip Open
+# (requestWindow + move #pipbox; X close ->
+# pagehide -> element moved back), Pip Close
+# (programmatic close).  /msession-demo.html video
+# demo.
+MSESSION_JS = """
+function log(s){console.log("MSESSION "+s);}
+function ck(n,c){log(n+"="+(c?"ok":"FAIL"));}
+function st(s){document.getElementById("st").
+  textContent=s;}
+function throwsName(fn){try{fn();return "none";}
+  catch(e){return e&&e.name;}}
+var au=document.getElementById("au");
+var track=1;
+function setMeta(){
+  navigator.mediaSession.metadata=new MediaMetadata({
+    title:"Slow Tone "+track,artist:"AlexSim Band",
+    album:"Fixture Album",
+    artwork:[{src:"/icon.png",sizes:"192x192",
+              type:"image/png"}]});
+}
+function setPos(){
+  try{navigator.mediaSession.setPositionState({
+    duration:au.duration||48.9,
+    playbackRate:au.playbackRate||1,
+    position:Math.min(au.currentTime||0,
+                      au.duration||48.9)});}catch(e){}
+}
+function loadLegs(){
+  ck("api",!!(navigator.mediaSession&&
+    window.MediaMetadata&&window.MediaSession&&
+    window.documentPictureInPicture&&
+    window.DocumentPictureInPicture&&
+    window.PictureInPictureWindow));
+  ck("meta-null",
+    navigator.mediaSession.metadata===null);
+  ck("state-none",
+    navigator.mediaSession.playbackState==="none");
+  ck("dpip-window-null",
+    documentPictureInPicture.window===null);
+  var md=new MediaMetadata({title:"T1",artist:"A1",
+    album:"AL1",artwork:[{src:"/i.png",
+    sizes:"96x96",type:"image/png"}]});
+  ck("meta-ctor",md.title==="T1"&&md.artist==="A1"&&
+    md.album==="AL1"&&md.artwork.length===1&&
+    md.artwork[0].src==="/i.png");
+  ck("meta-bad-set",throwsName(function(){
+    navigator.mediaSession.metadata={title:"x"};})===
+    "TypeError");
+  ck("state-bad",throwsName(function(){
+    navigator.mediaSession.playbackState="bogus";})===
+    "TypeError");
+  ck("action-bad",throwsName(function(){
+    navigator.mediaSession.setActionHandler(
+      "bogus",function(){});})==="TypeError");
+  ck("handler-bad",throwsName(function(){
+    navigator.mediaSession.setActionHandler(
+      "play",42);})==="TypeError");
+  ck("pos-bad-dur",throwsName(function(){
+    navigator.mediaSession.setPositionState(
+      {duration:-1});})==="TypeError");
+  ck("pos-bad-pos",throwsName(function(){
+    navigator.mediaSession.setPositionState(
+      {duration:10,position:11});})==="TypeError");
+  ck("pos-bad-rate",throwsName(function(){
+    navigator.mediaSession.setPositionState(
+      {duration:10,playbackRate:0});})==="TypeError");
+  ck("ctor-illegal",throwsName(function(){
+    new MediaSession();})==="TypeError");
+  log("ready");
+}
+async function playSession(){
+  try{
+    setMeta();
+    ck("meta-set",
+      navigator.mediaSession.metadata.title===
+      "Slow Tone 1"&&
+      navigator.mediaSession.metadata.artist===
+      "AlexSim Band");
+    var ms=navigator.mediaSession;
+    ms.setActionHandler("play",function(){
+      au.play();ms.playbackState="playing";setPos();
+      st("playing track "+track);
+      log("act-play ct="+au.currentTime.toFixed(1));});
+    ms.setActionHandler("pause",function(){
+      au.pause();ms.playbackState="paused";setPos();
+      st("paused track "+track);
+      log("act-pause ct="+au.currentTime.toFixed(1));});
+    ms.setActionHandler("stop",function(){
+      au.pause();au.currentTime=0;
+      ms.playbackState="none";setPos();
+      log("act-stop");});
+    ms.setActionHandler("seekbackward",function(d){
+      var off=(d&&d.seekOffset)||10;
+      au.currentTime=Math.max(0,au.currentTime-off);
+      setPos();
+      log("act-seekback off="+off+" ct="+
+          au.currentTime.toFixed(1));});
+    ms.setActionHandler("seekforward",function(d){
+      var off=(d&&d.seekOffset)||10;
+      au.currentTime=Math.min(au.duration||48.9,
+                              au.currentTime+off);
+      setPos();
+      log("act-seekfwd off="+off+" ct="+
+          au.currentTime.toFixed(1));});
+    ms.setActionHandler("seekto",function(d){
+      if(d&&typeof d.seekTime==="number")
+        au.currentTime=d.seekTime;
+      setPos();
+      log("act-seekto t="+
+          (d?d.seekTime.toFixed(1):"?")+" ct="+
+          au.currentTime.toFixed(1));});
+    ms.setActionHandler("previoustrack",function(){
+      track=Math.max(1,track-1);setMeta();setPos();
+      st("playing track "+track);
+      log("act-prev track="+track);});
+    ms.setActionHandler("nexttrack",function(){
+      track=track+1;setMeta();setPos();
+      st("playing track "+track);
+      log("act-next track="+track);});
+    await au.play();
+    ms.playbackState="playing";
+    setPos();
+    ck("state-playing",ms.playbackState==="playing");
+    st("playing track 1");
+    log("done-play");
+  }catch(e){ck("play-exc",false);
+    log("exc "+(e&&e.name)+" "+(e&&e.message));}
+}
+var pipWin=null,enterEvents=0;
+documentPictureInPicture.addEventListener(
+  "enterpictureinpicture",function(e){
+    enterEvents++;
+    log("dpip-enter win="+(!!e.window));});
+async function pipOpen(){
+  try{
+    pipWin=await documentPictureInPicture.
+      requestWindow({width:480,height:360});
+    ck("dpip-open",!!pipWin&&pipWin.closed===false&&
+      documentPictureInPicture.window===pipWin&&
+      pipWin.width===480&&pipWin.height===360);
+    ck("dpip-enter-event",enterEvents>=1);
+    var box=document.getElementById("pipbox");
+    pipWin.document.body.appendChild(box);
+    ck("dpip-moved",
+      document.getElementById("pipbox")===null);
+    pipWin.addEventListener("pagehide",function(){
+      log("dpip-pagehide");
+      document.getElementById("piphome").
+        appendChild(box);
+      log("dpip-restored "+
+          (document.getElementById("pipbox")!==null));
+      st("pip closed, box restored");
+    });
+    st("pip open");
+    log("done-pip-open");
+  }catch(e){ck("pip-exc",false);
+    log("exc "+(e&&e.name)+" "+(e&&e.message));}
+}
+function pipClose(){
+  if(pipWin)pipWin.close();
+  ck("dpip-closed",!!pipWin&&pipWin.closed===true&&
+    documentPictureInPicture.window===null);
+  log("done-pip-close");
+}
+function bind(id,fn){
+  document.getElementById(id).addEventListener(
+    "click",function(e){
+      if(e.preventDefault)e.preventDefault();
+      fn();});
+}
+bind("play",playSession);
+bind("pipopen",pipOpen);
+bind("pipclose",pipClose);
+loadLegs();
+"""
+MSESSION_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Media Session Page</title></head><body>
+<h1>MEDIA SESSION</h1><p id="st">waiting</p>
+<audio id="au" src="/slow.mp3" preload="auto"></audio>
+<p><a id="play" href="/msession.html">Play Session</a></p>
+<p><a id="pipopen" href="/msession.html">Pip Open</a></p>
+<p><a id="pipclose" href="/msession.html">Pip Close</a></p>
+<div id="piphome"><div id="pipbox">
+<p>PIP BOX TEXT</p><p>floating window content</p>
+</div></div>
+<script>
+""" + MSESSION_JS + """
+</script></body></html>
+"""
+MSESSION_DEMO_JS = """
+function log(s){console.log("MSESSIONDEMO "+s);}
+function st(s){document.getElementById("st").
+  textContent=s;}
+var au=document.getElementById("au");
+var track=1;
+function setMeta(){
+  navigator.mediaSession.metadata=new MediaMetadata({
+    title:"Slow Tone "+track,artist:"AlexSim Band",
+    album:"Fixture Album"});
+}
+function setPos(){
+  try{navigator.mediaSession.setPositionState({
+    duration:au.duration||48.9,playbackRate:1,
+    position:Math.min(au.currentTime||0,
+                      au.duration||48.9)});}catch(e){}
+}
+st("ready - media session demo");
+log("ready");
+document.getElementById("play").addEventListener(
+ "click",async function(e){
+  if(e.preventDefault)e.preventDefault();
+  var ms=navigator.mediaSession;
+  setMeta();
+  ms.setActionHandler("play",function(){
+    au.play();ms.playbackState="playing";setPos();
+    st("playing track "+track);log("act-play");});
+  ms.setActionHandler("pause",function(){
+    au.pause();ms.playbackState="paused";setPos();
+    st("paused track "+track);log("act-pause");});
+  ms.setActionHandler("nexttrack",function(){
+    track++;setMeta();setPos();
+    st("playing track "+track);log("act-next");});
+  ms.setActionHandler("previoustrack",function(){
+    track=Math.max(1,track-1);setMeta();setPos();
+    st("playing track "+track);log("act-prev");});
+  ms.setActionHandler("seekforward",function(d){
+    au.currentTime+=((d&&d.seekOffset)||10);setPos();
+    log("act-seekfwd");});
+  ms.setActionHandler("seekbackward",function(d){
+    au.currentTime=Math.max(0,au.currentTime-
+      ((d&&d.seekOffset)||10));setPos();
+    log("act-seekback");});
+  await au.play();
+  ms.playbackState="playing";setPos();
+  st("playing track 1");
+  log("playing");
+ });
+document.getElementById("pip").addEventListener(
+ "click",async function(e){
+  if(e.preventDefault)e.preventDefault();
+  try{
+    var w=await documentPictureInPicture.
+      requestWindow({width:480,height:360});
+    var box=document.getElementById("pipbox");
+    w.document.body.appendChild(box);
+    w.addEventListener("pagehide",function(){
+      document.getElementById("piphome").
+        appendChild(box);
+      st("pip closed");
+      log("dpip-pagehide");});
+    st("pip open");
+    log("dpip-open");
+  }catch(err){st("pip failed");
+    log("dpip-err "+(err&&err.name));}
+ });
+"""
+MSESSION_DEMO = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Media Session Demo</title></head><body>
+<h1>NOW PLAYING</h1><p id="st">waiting</p>
+<p>Pull down the shade for system controls.</p>
+<audio id="au" src="/slow.mp3" preload="auto"></audio>
+<p><a id="play" href="/msession-demo.html">Play Track</a></p>
+<p><a id="pip" href="/msession-demo.html">Open PiP</a></p>
+<div id="piphome"><div id="pipbox">
+<p>PIP BOX TEXT</p><p>floating window content</p>
+</div></div>
+<script>
+""" + MSESSION_DEMO_JS + """
+</script></body></html>
+"""
+
 SW_VER = [1]
 SW_JS_V1 = """var V="v1",C="swcache-v1";
 self.addEventListener("install",function(e){
@@ -43753,6 +44031,8 @@ ROUTES = {
     "/pay-demo.html": (200, PAY_DEMO),
     "/webusb.html": (200, WEBUSB_PAGE),
     "/webusb-demo.html": (200, WEBUSB_DEMO),
+    "/msession.html": (200, MSESSION_PAGE),
+    "/msession-demo.html": (200, MSESSION_DEMO),
     "/notif-demo.html": (200, NOTIF_DEMO),
     "/pwa.html": (200, PWA_PAGE),
     "/pwa-demo.html": (200, PWA_DEMO_PAGE),

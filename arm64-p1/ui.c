@@ -701,11 +701,13 @@ static int ramfb_setup(void)
    other frame of every other page is byte-identical */
 static void ime_bar_paint(void);
 static void web_pip_paint(void); /* MEDIA-S3 */
+static void dpip_paint(void); /* MSESSION-S1 */
 
 static void present(void)
 {
     ime_bar_paint();
     web_pip_paint();
+    dpip_paint(); /* MSESSION-S1: above video PiP */
     if (g_backend == 1)
         gpu_present();
     else
@@ -73210,6 +73212,464 @@ static int wu_picker_hit(int tx, int ty)
     }
     return 1; /* modal */
 }
+/* ==================================================================
+   MSESSION-S1 host engine: system media card +
+   Document Picture-in-Picture window (JS in
+   msession.c).
+   - Media card: one card shared by the notification
+     shade and the lock screen.  Source precedence
+     (stated): an active web MediaSession (metadata
+     set or playbackState != none) wins; otherwise
+     the native music app when it is playing/paused.
+     Web buttons queue MediaSession actions for the
+     page handler; native buttons drive mus_*.
+   - Card geometry (fixed for driver): shade card
+     y=460 h=196 (notification cards shift one pitch
+     down, max 3 shown while media card is up);
+     lock card y=1150 h=220.  Buttons row centers
+     x=200/370/540/710/880 (prev/-10/play-pause/
+     +10/next), progress bar tap = seekto.
+   - Position: page setPositionState (or native
+     played bytes) extrapolated at draw time by
+     playbackRate while playing.
+   - Document PiP: floating overlay 480x360 max at
+     (564,1580), painted in present() above the
+     <video> PiP (both may be open, stated).
+     Moved elements render as live text flow, or
+     the video frame for a <video> subtree (no CSS
+     layout inside, stated subset).
+   ================================================================== */
+static void draw_current(void);
+static void web_video_paint(int idx, int x0, int y0,
+                            int bw, int lh, int clip_top,
+                            int clip_bot, int mode);
+#define MS_CARD_X 60
+#define MS_CARD_W (UI_W - 120)
+#define MS_SHADE_Y 460
+#define MS_SHADE_H 268
+#define MS_LOCK_Y 1150
+#define MS_LOCK_H 268
+static char g_ms_title[160], g_ms_artist[160],
+    g_ms_album[160];
+static int g_ms_state; /* 0 none 1 playing 2 paused */
+static int g_ms_pos_ms = -1, g_ms_dur_ms = -1;
+static int g_ms_rate_milli = 1000;
+static u64 g_ms_stamp_t; /* now_tenths at last update */
+static int g_ms_evq[8], g_ms_evarg[8];
+static int g_ms_ev_head, g_ms_ev_n;
+static int g_notif_card_y0 = 460;
+static int g_notif_card_max = 4;
+
+void msession_host_update(const char *title,
+                          const char *artist,
+                          const char *album, int state,
+                          int pos_ms, int dur_ms,
+                          int rate_milli)
+{
+    web_scopy(g_ms_title, title ? title : "", 160);
+    web_scopy(g_ms_artist, artist ? artist : "", 160);
+    web_scopy(g_ms_album, album ? album : "", 160);
+    g_ms_state = state;
+    g_ms_pos_ms = pos_ms;
+    g_ms_dur_ms = dur_ms;
+    g_ms_rate_milli = rate_milli ? rate_milli : 1000;
+    g_ms_stamp_t = now_tenths();
+    u_puts("UI MSESSION update state=");
+    u_dec((u64)state);
+    u_puts(" title=");
+    u_puts(g_ms_title);
+    u_putc('\n');
+}
+void msession_host_clear(void)
+{
+    g_ms_title[0] = g_ms_artist[0] = g_ms_album[0] = 0;
+    g_ms_state = 0;
+    g_ms_pos_ms = g_ms_dur_ms = -1;
+    g_ms_ev_head = g_ms_ev_n = 0;
+}
+int msession_host_event(int *arg_ms)
+{
+    int act;
+    if (!g_ms_ev_n)
+        return -1;
+    act = g_ms_evq[g_ms_ev_head];
+    *arg_ms = g_ms_evarg[g_ms_ev_head];
+    g_ms_ev_head = (g_ms_ev_head + 1) & 7;
+    g_ms_ev_n--;
+    return act;
+}
+static void ms_queue_action(int act, int arg_ms)
+{
+    int tail;
+    if (g_ms_ev_n >= 8)
+        return;
+    tail = (g_ms_ev_head + g_ms_ev_n) & 7;
+    g_ms_evq[tail] = act;
+    g_ms_evarg[tail] = arg_ms;
+    g_ms_ev_n++;
+    u_puts("UI MSESSION action=");
+    u_dec((u64)act);
+    u_puts(" arg=");
+    u_dec((u64)arg_ms);
+    u_putc('\n');
+}
+/* 0 none, 1 web session, 2 native music */
+static int ms_card_source(void)
+{
+    if (g_ms_state != 0 || g_ms_title[0])
+        return 1;
+    if (g_mus_state != 0)
+        return 2;
+    return 0;
+}
+static void ms_card_fields(const char **title,
+                           const char **artist, int *playing,
+                           int *pos_ms, int *dur_ms)
+{
+    if (ms_card_source() == 1) {
+        *title = g_ms_title[0] ? g_ms_title : "Media";
+        *artist = g_ms_artist;
+        *playing = g_ms_state == 1;
+        *dur_ms = g_ms_dur_ms;
+        if (g_ms_pos_ms < 0) {
+            *pos_ms = -1;
+        } else {
+            long p = g_ms_pos_ms;
+            if (*playing) {
+                u64 dt = now_tenths() - g_ms_stamp_t;
+                p += (long)(dt * 100 *
+                            (u64)(g_ms_rate_milli < 0
+                                      ? 0
+                                      : g_ms_rate_milli) /
+                            1000);
+            }
+            if (*dur_ms >= 0 && p > *dur_ms)
+                p = *dur_ms;
+            *pos_ms = (int)p;
+        }
+    } else {
+        *title = g_mus_kind == 0 ? MEL_NAMES[g_mus_i]
+                                 : "录音";
+        *artist = "音乐";
+        *playing = g_mus_state == 1;
+        *pos_ms = mus_played() / 16; /* bytes->ms */
+        *dur_ms = g_mus_total / 16;
+    }
+}
+static void ms_fmt_ms(char *out, int ms)
+{
+    int s = ms < 0 ? 0 : ms / 1000, m = s / 60, p = 0;
+    s %= 60;
+    if (m >= 10)
+        out[p++] = (char)('0' + m / 10);
+    out[p++] = (char)('0' + m % 10);
+    out[p++] = ':';
+    out[p++] = (char)('0' + s / 10);
+    out[p++] = (char)('0' + s % 10);
+    out[p] = 0;
+}
+static const int MS_BTN_X[5] = {200, 370, 540, 710, 880};
+static void ms_draw_card(int y, int h)
+{
+    const char *title, *artist;
+    int playing, pos_ms, dur_ms, i;
+    char tb[16], eb[16], tile[8];
+    static const char *lbl[5] = {"|<", "-10", "", "+10",
+                                 ">|"};
+    ms_card_fields(&title, &artist, &playing, &pos_ms,
+                   &dur_ms);
+    fill_round_rect(MS_CARD_X, y, MS_CARD_W, h, 28,
+                    PX(38, 24, 54));
+    /* initial tile (artwork retained in JS, not
+       fetched/rendered - stated) */
+    fill_round_rect(92, y + 28, 96, 96, 24,
+                    PX(219, 39, 119));
+    tile[0] = title[0] ? title[0] : 'M';
+    tile[1] = 0;
+    if ((tile[0] & 0xC0) == 0xC0) { /* UTF-8 lead: copy
+                                       whole glyph */
+        int n = 1;
+        while (title[n] && (title[n] & 0xC0) == 0x80 &&
+               n < 7) {
+            tile[n] = title[n];
+            n++;
+        }
+        tile[n] = 0;
+    }
+    draw_text_c(140, y + 52, 2, COL_WHITE, tile);
+    draw_text(220, y + 28, 2, COL_WHITE, title);
+    draw_text(220, y + 92, 1, PX(203, 213, 225), artist);
+    /* progress bar */
+    fill_round_rect(220, y + 136, 740, 14, 7,
+                    PX(71, 85, 105));
+    if (dur_ms > 0 && pos_ms >= 0) {
+        int w = (int)((u64)pos_ms * 740 / (u64)dur_ms);
+        if (w > 740)
+            w = 740;
+        if (w >= 14)
+            fill_round_rect(220, y + 136, w, 14, 7,
+                            PX(219, 39, 119));
+    }
+    ms_fmt_ms(eb, pos_ms);
+    ms_fmt_ms(tb, dur_ms);
+    s_cat(eb, " / ");
+    s_cat(eb, tb);
+    draw_text(220, y + 156, 1, PX(148, 163, 184), eb);
+    /* transport buttons */
+    for (i = 0; i < 5; i++) {
+        int cx = MS_BTN_X[i];
+        int by = y + h - 64;
+        if (i == 2)
+            fill_round_rect(cx - 56, by - 8, 112, 64, 20,
+                            PX(219, 39, 119));
+        else
+            fill_round_rect(cx - 56, by - 8, 112, 64, 20,
+                            PX(51, 65, 85));
+        draw_text_c(cx, by + 12, 1, COL_WHITE,
+                    i == 2 ? (playing ? "||" : ">")
+                           : lbl[i]);
+    }
+}
+/* card tap: 1 consumed.  Buttons: prev/seekback/
+   play-pause/seekfwd/next; progress bar = seekto. */
+static int ms_card_hit(int tx, int ty, int y, int h)
+{
+    int src = ms_card_source(), i;
+    const char *title, *artist;
+    int playing, pos_ms, dur_ms;
+    if (!src || tx < MS_CARD_X ||
+        tx >= MS_CARD_X + MS_CARD_W || ty < y ||
+        ty >= y + h)
+        return 0;
+    ms_card_fields(&title, &artist, &playing, &pos_ms,
+                   &dur_ms);
+    if (ty >= y + 122 && ty < y + 164 && tx >= 220 &&
+        tx < 960 && dur_ms > 0) {
+        int seek_ms = (tx - 220) * dur_ms / 740;
+        u_puts("UI MSESSION tap seekto ms=");
+        u_dec((u64)seek_ms);
+        u_putc('\n');
+        if (src == 1) {
+            ms_queue_action(5, seek_ms);
+        } else if (g_mus_kind == 0) {
+            int off = seek_ms * 16;
+            if (off > g_mus_total)
+                off = g_mus_total;
+            mus_start_mel(g_mus_i, off);
+        }
+        return 1;
+    }
+    for (i = 0; i < 5; i++) {
+        int cx = MS_BTN_X[i];
+        int by = y + h - 64;
+        if (tx < cx - 64 || tx >= cx + 64 ||
+            ty < by - 16 || ty >= by + 64)
+            continue;
+        u_puts("UI MSESSION tap btn=");
+        u_dec((u64)i);
+        u_putc('\n');
+        if (src == 1) {
+            /* btn -> action: 6 prev, 3 seekback,
+               play/pause by state, 4 seekfwd, 7 next */
+            static const int act[5] = {6, 3, -1, 4, 7};
+            int a = act[i];
+            if (a < 0)
+                a = playing ? 1 : 0;
+            ms_queue_action(a, (i == 1 || i == 3)
+                                   ? 10000
+                                   : 0);
+        } else {
+            if (i == 0) {
+                int cur = g_mus_kind == 0 ? g_mus_i : 0;
+                mus_start_mel(cur > 0 ? cur - 1 : 0, 0);
+            } else if (i == 4) {
+                int cur = g_mus_kind == 0 ? g_mus_i : 0;
+                mus_start_mel(cur + 1 < MEL_NTRACKS
+                                  ? cur + 1
+                                  : MEL_NTRACKS - 1,
+                              0);
+            } else if (i == 2) {
+                if (g_mus_state == 1)
+                    mus_pause();
+                else if (g_mus_state == 2)
+                    mus_resume();
+            } else if (g_mus_kind == 0) {
+                int off = mus_played() +
+                          (i == 1 ? -160000 : 160000);
+                if (off < 0)
+                    off = 0;
+                if (off > g_mus_total)
+                    off = g_mus_total;
+                mus_start_mel(g_mus_i, off);
+            }
+        }
+        return 1;
+    }
+    return 1; /* card body tap consumed, shade stays */
+}
+
+/* ---- Document PiP overlay ---- */
+#define DPIP_X 564
+#define DPIP_Y 1580
+static int g_dpip_show, g_dpip_w = 480, g_dpip_h = 360;
+static int g_dpip_nodes[8], g_dpip_nnodes;
+static char g_dpip_text[512];
+static int g_dpip_event; /* 1 = X close */
+int dpip_host(int mode, int w, int h)
+{
+    if (mode == 2) {
+        g_dpip_show = 0;
+        g_dpip_nnodes = 0;
+        g_dpip_text[0] = 0;
+        u_puts("UI DPIP close\n");
+        draw_current();
+        present();
+        return 0;
+    }
+    g_dpip_w = w;
+    g_dpip_h = h;
+    g_dpip_nnodes = 0;
+    g_dpip_text[0] = 0;
+    g_dpip_show = 1;
+    u_puts("UI DPIP open w=");
+    u_dec((u64)w);
+    u_puts(" h=");
+    u_dec((u64)h);
+    u_putc('\n');
+    present();
+    return 0;
+}
+int dpip_host_move(int node)
+{
+    if (!g_dpip_show || node <= 0 ||
+        node >= g_dom_nnodes ||
+        dom_nodes[node].dead ||
+        g_dpip_nnodes >= 8)
+        return -1;
+    dom_detach(node);
+    dom_note_mutation();
+    g_dpip_nodes[g_dpip_nnodes++] = node;
+    u_puts("UI DPIP move node=");
+    u_dec((u64)node);
+    u_puts(" tag=");
+    u_puts(dom_nodes[node].tag);
+    u_putc('\n');
+    present();
+    return 0;
+}
+void dpip_host_text(const char *text)
+{
+    web_scopy(g_dpip_text, text ? text : "", 512);
+    present();
+}
+int dpip_host_event(void)
+{
+    int ev = g_dpip_event;
+    g_dpip_event = 0;
+    return ev;
+}
+static int dpip_find_video(int node, int depth)
+{
+    int i, c;
+    if (node < 0 || depth > 16)
+        return -1;
+    for (i = 0; i < WEB_MAXMEDIA; i++)
+        if (web_medias[i].owner && web_medias[i].kind == 1 &&
+            web_medias[i].node == node)
+            return i;
+    for (c = dom_nodes[node].child0; c >= 0;
+         c = dom_nodes[c].nsib) {
+        int r = dpip_find_video(c, depth + 1);
+        if (r >= 0)
+            return r;
+    }
+    return -1;
+}
+static void dpip_paint(void)
+{
+    int i, y;
+    if (!g_dpip_show || g_state == STATE_LOCK ||
+        g_state == STATE_SHADE ||
+        g_state == STATE_RECENTS || g_alarm_ring >= 0)
+        return;
+    fill_rect(DPIP_X - 4, DPIP_Y - 4, g_dpip_w + 8,
+              g_dpip_h + 8, PX(219, 39, 119));
+    fill_rect(DPIP_X, DPIP_Y, g_dpip_w, g_dpip_h,
+              PX(15, 23, 42));
+    fill_rect(DPIP_X, DPIP_Y, g_dpip_w, 56,
+              PX(38, 24, 54));
+    draw_text(DPIP_X + 20, DPIP_Y + 14, 1, COL_WHITE,
+              "PiP");
+    fill_round_rect(DPIP_X + g_dpip_w - 76, DPIP_Y + 6,
+                    68, 44, 12, PX(51, 65, 85));
+    draw_text_c(DPIP_X + g_dpip_w - 42, DPIP_Y + 16, 1,
+                COL_WHITE, "X");
+    y = DPIP_Y + 72;
+    if (g_dpip_text[0]) {
+        draw_text(DPIP_X + 20, y, 1,
+                  PX(226, 232, 240), g_dpip_text);
+        y += 48;
+    }
+    for (i = 0; i < g_dpip_nnodes; i++) {
+        int node = g_dpip_nodes[i];
+        int vid;
+        if (node < 0 || node >= g_dom_nnodes ||
+            dom_nodes[node].dead)
+            continue;
+        vid = dpip_find_video(node, 0);
+        if (vid >= 0) {
+            int vh = DPIP_Y + g_dpip_h - y - 12;
+            if (vh > 40)
+                web_video_paint(vid, DPIP_X + 12, y,
+                                g_dpip_w - 24, vh,
+                                0, UI_H, 2);
+            y = DPIP_Y + g_dpip_h;
+            continue;
+        }
+        {
+            char buf[512];
+            int n = dom_text_get(node, buf, sizeof buf);
+            int p = 0;
+            if (n < 0)
+                continue;
+            /* live text flow, wrapped at 24 chars
+               (no CSS layout in PiP, stated) */
+            while (buf[p] && y < DPIP_Y + g_dpip_h - 44) {
+                char line[40];
+                int j = 0;
+                while (buf[p] && j < 24 &&
+                       buf[p] != '\n') {
+                    line[j++] = buf[p++];
+                }
+                if (buf[p] == '\n')
+                    p++;
+                line[j] = 0;
+                if (j)
+                    draw_text(DPIP_X + 20, y, 1,
+                              PX(226, 232, 240), line);
+                y += 44;
+            }
+        }
+    }
+    if (!g_dpip_nnodes && !g_dpip_text[0])
+        draw_text(DPIP_X + 20, y, 1, PX(100, 116, 139),
+                  "(empty)");
+}
+static int dpip_tap(int tx, int ty)
+{
+    if (!g_dpip_show || tx < DPIP_X ||
+        tx >= DPIP_X + g_dpip_w || ty < DPIP_Y ||
+        ty >= DPIP_Y + g_dpip_h)
+        return 0;
+    if (ty < DPIP_Y + 56 &&
+        tx >= DPIP_X + g_dpip_w - 84) {
+        g_dpip_event = 1;
+        u_puts("UI DPIP tap close\n");
+    } else {
+        u_puts("UI DPIP tap body\n");
+    }
+    return 1;
+}
 /* shade card geometry shared by draw + hit */
 #define NOTIF_CARD_Y0 460
 #define NOTIF_CARD_PITCH 216
@@ -73319,13 +73779,13 @@ static void notif_draw_cards(void)
     int ids[NOTIF_MAX], n, i;
     n = notif_visible_ids(ids, NOTIF_MAX);
     if (!n) {
-        draw_text(60, NOTIF_CARD_Y0 + 20, 1,
+        draw_text(60, g_notif_card_y0 + 20, 1,
                   PX(148, 163, 184), "暂无通知");
         return;
     }
-    for (i = 0; i < n && i < NOTIF_CARD_MAX_SHOW; i++) {
+    for (i = 0; i < n && i < g_notif_card_max; i++) {
         struct notif_ent *e = notif_find(ids[i]);
-        int y = NOTIF_CARD_Y0 + i * NOTIF_CARD_PITCH;
+        int y = g_notif_card_y0 + i * NOTIF_CARD_PITCH;
         char acts[2][64], titles[2][64];
         int na, k;
         if (!e)
@@ -73351,13 +73811,13 @@ static void notif_draw_cards(void)
                         COL_WHITE, titles[k]);
         }
     }
-    if (n > NOTIF_CARD_MAX_SHOW) {
+    if (n > g_notif_card_max) {
         char more[32];
         snprintf(more, sizeof more, "+%d 更多",
-                 n - NOTIF_CARD_MAX_SHOW);
+                 n - g_notif_card_max);
         draw_text(60,
-                  NOTIF_CARD_Y0 +
-                      NOTIF_CARD_MAX_SHOW *
+                  g_notif_card_y0 +
+                      g_notif_card_max *
                           NOTIF_CARD_PITCH +
                       8,
                   1, PX(148, 163, 184), more);
@@ -76790,6 +77250,10 @@ static void draw_lock(void)
                     "电量低");
         u_puts("UI BATT low=1\n");
     }
+    /* MSESSION-S1: media card on the lock screen
+       (buttons work while locked, like a phone) */
+    if (ms_card_source())
+        ms_draw_card(MS_LOCK_Y, MS_LOCK_H);
     /* unlock hint: chevron + text near the bottom edge */
     draw_line(UI_W / 2 - 42, 2010, UI_W / 2, 1968, 7, PX(148, 163, 184));
     draw_line(UI_W / 2, 1968, UI_W / 2 + 42, 2010, 7, PX(148, 163, 184));
@@ -76963,6 +77427,16 @@ static void draw_shade(void)
         snprintf(cnt, sizeof cnt, "%d", g_notif_count);
         draw_text(240, 380, 2, PX(239, 68, 68), cnt);
     }
+    /* MSESSION-S1: media card above notification
+       cards (they shift one pitch, max 3 shown) */
+    if (ms_card_source()) {
+        g_notif_card_y0 = MS_SHADE_Y + MS_SHADE_H + 20;
+        g_notif_card_max = 3;
+        ms_draw_card(MS_SHADE_Y, MS_SHADE_H);
+    } else {
+        g_notif_card_y0 = NOTIF_CARD_Y0;
+        g_notif_card_max = NOTIF_CARD_MAX_SHOW;
+    }
     notif_draw_cards();
     fill_round_rect(UI_W / 2 - 70, 1360, 140, 12, 6,
                     PX(100, 116, 139));
@@ -76991,9 +77465,9 @@ static int notif_shade_hit(int tx, int ty)
 {
     int ids[NOTIF_MAX], n, i;
     n = notif_visible_ids(ids, NOTIF_MAX);
-    for (i = 0; i < n && i < NOTIF_CARD_MAX_SHOW; i++) {
+    for (i = 0; i < n && i < g_notif_card_max; i++) {
         struct notif_ent *e = notif_find(ids[i]);
-        int y = NOTIF_CARD_Y0 + i * NOTIF_CARD_PITCH;
+        int y = g_notif_card_y0 + i * NOTIF_CARD_PITCH;
         char acts[2][64], titles[2][64];
         int na, k;
         if (!e || tx < 60 || tx >= UI_W - 60 ||
@@ -83434,6 +83908,17 @@ void ui_main(const void *dtb_ptr)
             } else if (g_fs_media >= 0 &&
                        g_state != STATE_LOCK) {
                 web_fs_tap(tx, ty);
+            } else if (g_state == STATE_LOCK &&
+                       ms_card_hit(tx, ty, MS_LOCK_Y,
+                                   MS_LOCK_H)) {
+                /* MSESSION-S1 lock media card */
+                draw_lock();
+                present();
+            } else if (g_state != STATE_LOCK &&
+                       g_state != STATE_SHADE &&
+                       g_state != STATE_RECENTS &&
+                       dpip_tap(tx, ty)) {
+                /* MSESSION-S1 Document PiP overlay */
             } else if (g_pip_media >= 0 &&
                        g_state != STATE_LOCK &&
                        g_state != STATE_SHADE &&
@@ -83603,7 +84088,12 @@ void ui_main(const void *dtb_ptr)
                     }
                 }
             } else if (g_state == STATE_SHADE) {
-                if (!notif_shade_hit(tx, ty))
+                if (ms_card_source() &&
+                    ms_card_hit(tx, ty, MS_SHADE_Y,
+                                MS_SHADE_H)) {
+                    draw_shade();
+                    present();
+                } else if (!notif_shade_hit(tx, ty))
                     close_shade();
             }
         }
@@ -83725,6 +84215,11 @@ void ui_main(const void *dtb_ptr)
            location.href navigates for real. */
         notif_sw_pump(); /* NOTIF-S1: SW notification
                             click/close delivery */
+        { /* MSESSION-S1: system media buttons + DPIP
+             close reach the page from shade/lock too */
+            extern void msession_tick(void);
+            msession_tick();
+        }
         if (g_state == STATE_APP &&
             app_at(g_app)->page == 25) {
             static char jsnav[WEB_URL_MAX], jstgt[WEB_URL_MAX];
@@ -83770,6 +84265,12 @@ void ui_main(const void *dtb_ptr)
         } else if (g_state == STATE_LOCK && ss != last_sec) {
             last_sec = ss;
             draw_lock();
+            present();
+        } else if (g_state == STATE_SHADE &&
+                   ss != last_sec && ms_card_source()) {
+            /* MSESSION-S1: media card progress tick */
+            last_sec = ss;
+            draw_shade();
             present();
         } else if (g_state == STATE_APP && app_at(g_app)->page == 1 && ss != last_sec) {
             last_sec = ss;
