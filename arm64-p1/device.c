@@ -894,6 +894,9 @@ dev_perm_states[] = {
     { "storage-access", "prompt" },
     { "window-management", "prompt" },
     { "local-fonts", "prompt" },
+    { "usb", "prompt" },       /* WEBUSB-S1 picker */
+    { "bluetooth", "prompt" }, /* WEBUSB-S1 picker */
+    { "nfc", "prompt" },       /* WEBUSB-S1 picker */
 };
 static JSValue dev_perm_query(JSContext *ctx,
                               JSValueConst this_val,

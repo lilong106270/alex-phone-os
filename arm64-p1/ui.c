@@ -73079,6 +73079,137 @@ static int pay_sheet_hit(int tx, int ty)
     }
     return 1; /* modal */
 }
+/* ==================================================================
+   WEBUSB-S1 host engine: native device picker for
+   WebUSB / Web Bluetooth / Web NFC (JS in webusb.c).
+   ALL devices are SIMULATED virtual gadgets; no real
+   USB/BT/NFC radio is touched (real hardware is
+   real-device-line work).  Geometry fixed for driver:
+   rows y=980+140*i (h=120), Cancel center (540,1760).
+   ================================================================== */
+#define WU_PICK_X 60
+#define WU_PICK_Y 520
+#define WU_PICK_W 960
+#define WU_PICK_H 1400
+static int g_wu_show;
+static int g_wu_kind; /* 1 usb 2 bt 3 nfc */
+static char g_wu_origin[320];
+static char g_wu_lines[512];
+static int g_wu_event; /* 0 none, 1..n row, -1 cancel */
+static int wu_pick_rows(void)
+{
+    int i, n = 0;
+    if (!g_wu_lines[0])
+        return 0;
+    n = 1;
+    for (i = 0; g_wu_lines[i]; i++)
+        if (g_wu_lines[i] == '\n')
+            n++;
+    return n;
+}
+int webusb_host_picker(int kind, const char *origin,
+                       const char *lines, int mode)
+{
+    if (mode == 2) {
+        g_wu_show = 0;
+        u_puts("UI WEBUSB picker close\n");
+        draw_browser();
+        present();
+        return 0;
+    }
+    g_wu_kind = kind;
+    web_scopy(g_wu_origin, origin ? origin : "", 320);
+    web_scopy(g_wu_lines, lines ? lines : "", 512);
+    g_wu_show = 1;
+    draw_browser();
+    present();
+    u_puts("UI WEBUSB picker open kind=");
+    u_dec((u64)kind);
+    u_puts(" rows=");
+    u_dec((u64)wu_pick_rows());
+    u_putc('\n');
+    return 0;
+}
+int webusb_host_event(void)
+{
+    int ev = g_wu_event;
+    g_wu_event = 0;
+    return ev;
+}
+static void wu_draw_picker(void)
+{
+    const char *title = g_wu_kind == 1 ? "USB Device"
+                        : g_wu_kind == 2 ? "Bluetooth"
+                                         : "NFC Tag";
+    const char *sub = g_wu_kind == 1
+        ? "Simulated gadgets - no real USB"
+        : g_wu_kind == 2
+        ? "Simulated peripheral - no real radio"
+        : "Simulated tag - no real NFC";
+    int rows = wu_pick_rows(), i;
+    const char *p = g_wu_lines;
+    fill_round_rect_cov(0, 0, UI_W, UI_H, 0, PX(8, 10, 18),
+                        170);
+    fill_round_rect(WU_PICK_X, WU_PICK_Y, WU_PICK_W,
+                    WU_PICK_H, 36, PX(30, 41, 59));
+    fill_round_rect(WU_PICK_X + 48, WU_PICK_Y + 40, 144,
+                    144, 32, PX(37, 99, 235));
+    draw_text_c(WU_PICK_X + 120, WU_PICK_Y + 76, 3,
+                COL_WHITE,
+                g_wu_kind == 1 ? "U" : g_wu_kind == 2 ? "B"
+                                                      : "N");
+    draw_text(WU_PICK_X + 232, WU_PICK_Y + 64, 2,
+              COL_WHITE, title);
+    draw_text(WU_PICK_X + 232, WU_PICK_Y + 140, 1,
+              PX(148, 163, 184), g_wu_origin);
+    draw_text(WU_PICK_X + 48, WU_PICK_Y + 240, 1,
+              PX(248, 113, 113), sub);
+    draw_text(WU_PICK_X + 48, WU_PICK_Y + 300, 1,
+              PX(203, 213, 225), "Choose a device:");
+    for (i = 0; i < rows && i < 4; i++) {
+        char line[160];
+        int j = 0;
+        while (p[j] && p[j] != '\n' &&
+               j < (int)sizeof line - 1) {
+            line[j] = p[j];
+            j++;
+        }
+        line[j] = 0;
+        p += j + (p[j] == '\n' ? 1 : 0);
+        fill_round_rect(WU_PICK_X + 48, 980 + i * 140,
+                        WU_PICK_W - 96, 120, 24,
+                        PX(51, 65, 85));
+        draw_text(WU_PICK_X + 80, 980 + i * 140 + 44, 1,
+                  COL_WHITE, line);
+    }
+    fill_round_rect(WU_PICK_X + 48, 1700, WU_PICK_W - 96,
+                    120, 24, PX(51, 65, 85));
+    draw_text_c(UI_W / 2, 1700 + 42, 1, COL_WHITE,
+                "Cancel");
+}
+static int wu_picker_hit(int tx, int ty)
+{
+    int rows;
+    if (!g_wu_show)
+        return 0;
+    rows = wu_pick_rows();
+    if (ty >= 1700 && ty < 1820 && tx >= WU_PICK_X + 48 &&
+        tx < WU_PICK_X + WU_PICK_W - 48) {
+        g_wu_event = -1;
+        u_puts("UI WEBUSB tap cancel\n");
+        return 1;
+    }
+    if (ty >= 980 && ty < 980 + rows * 140 &&
+        tx >= WU_PICK_X + 48 &&
+        tx < WU_PICK_X + WU_PICK_W - 48) {
+        g_wu_event = (ty - 980) / 140 + 1;
+        u_puts("UI WEBUSB tap row=");
+        u_dec((u64)g_wu_event);
+        u_putc('\n');
+        return 1;
+    }
+    return 1; /* modal */
+}
 /* shade card geometry shared by draw + hit */
 #define NOTIF_CARD_Y0 460
 #define NOTIF_CARD_PITCH 216
@@ -74856,6 +74987,9 @@ pwa_page_area:
     /* PAY-S1: native payment sheet */
     if (g_pay_show)
         pay_draw_sheet();
+    /* WEBUSB-S1: device picker */
+    if (g_wu_show)
+        wu_draw_picker();
 }
 
 /* FORMS-S2: a tap on a dropdown row - a disabled option
@@ -75299,6 +75433,8 @@ static void web_hit(int tx, int ty)
         return; /* CRED-S1 modal consent dialog */
     if (pay_sheet_hit(tx, ty))
         return; /* PAY-S1 modal payment sheet */
+    if (wu_picker_hit(tx, ty))
+        return; /* WEBUSB-S1 modal device picker */
     if (pwa_prompt_hit(tx, ty))
         return; /* PWA-S1 modal install dialog */
     if (pwa_standalone_hit(tx, ty))

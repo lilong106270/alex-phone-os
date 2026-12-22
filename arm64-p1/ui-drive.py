@@ -43788,6 +43788,331 @@ def main_pay():
     print("UI DRIVE pay", "PASS" if rc == 0 else "FAIL")
     return rc
 
+def main_webusb():
+    """WEBUSB-S1: WebUSB/WebBluetooth/WebNFC subset.
+
+    ALL hardware simulated (virtual loopback/sensor
+    USB gadgets, virtual BLE heart-rate peripheral,
+    virtual NFC tag; stated in picker UI).
+    One boot, proxy :8126 + site :8130:
+    - /webusb.html load legs: api, getDevices empty,
+      USB filters/nomatch errors, BT availability/
+      noopts/nomatch, illegal ctor, permission prompt.
+    - USB Run: picker (pixel-asserted, screenshot)
+      row1 -> grant + connect event, open/config/
+      iface, bad config, unclaimed transfer, claim,
+      bulk echo HELLO-USB, stall ep, control in/out/
+      stall, release/close/forget.
+    - USB Cancel: picker Cancel -> NotFoundError.
+    - BT Run: picker -> GATT connect, 3 services,
+      heart_rate read, battery 79, echo write/read,
+      write-ro reject, notifications >=2, disconnect
+      event, read-disconnected NetworkError.
+    - BT Cancel: picker Cancel -> NotFoundError.
+    - NFC Run: scan picker -> reading (text+url),
+      write picker, rescan reading new text,
+      makeReadOnly.
+    - NFC Cancel: scan picker Cancel -> AbortError.
+    Evidence: logs/parallel-webusb-serial.log,
+    results/parallel-webusb-{picker,page}.png.
+    """
+    tag = "parallel-webusb"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 160)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def no_fails(off, what):
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "WEBUSB " in ln and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{what} failures: {fails}")
+        return chunk
+
+    def tap_link(text):
+        chunk = log_from(0)
+        link = None
+        for ln in chunk.splitlines():
+            if "UI WEB link" in ln and ln.rstrip().endswith(f"t={text}"):
+                mx = re.search(r"y=(\d+) x=(\d+)", ln)
+                if mx:
+                    link = (int(mx.group(2)) + 40,
+                            int(mx.group(1)) + 20)
+        if not link:
+            raise RuntimeError(f"link {text} not found")
+        qmp.tap(*link)
+
+    def picker_leg(off, kind, what, shot_name=None):
+        if not wait_marker(
+                off, f"UI WEBUSB picker open kind={kind}",
+                60):
+            raise RuntimeError(f"{what}: picker missing")
+        if shot_name:
+            ppm = shot(shot_name)
+            row_px = ppm_pixel(ppm, 200, 1040)
+            bg_px = ppm_pixel(ppm, 100, 600)
+            if row_px != (51, 65, 85):
+                raise RuntimeError(
+                    f"{what}: picker row pixel {row_px}")
+            if bg_px != (30, 41, 59):
+                raise RuntimeError(
+                    f"{what}: picker bg pixel {bg_px}")
+            steps.append(f"{what}: picker pixels ok")
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        # leg 1: load legs
+        off = nav("127.0.0.1:8130/webusb.html",
+                  "WebUSB Page")
+        if not wait_marker(off, "UI JS log WEBUSB ready"):
+            raise RuntimeError("ready missing")
+        chunk = no_fails(off, "load")
+        for want in ("WEBUSB api=ok",
+                     "WEBUSB usb-empty=ok",
+                     "WEBUSB usb-err-nofilters=ok",
+                     "WEBUSB usb-err-nomatch=ok",
+                     "WEBUSB bt-avail=ok",
+                     "WEBUSB bt-err-noopts=ok",
+                     "WEBUSB bt-err-nomatch=ok",
+                     "WEBUSB ctor-illegal=ok",
+                     "WEBUSB perm-usb=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("load legs: api/errors/perm ok")
+
+        # leg 2: USB run (picker row 1)
+        off = _log_size(log1)
+        tap_link("USB Run")
+        picker_leg(off, 1, "usb",
+                   shot_name="parallel-webusb-picker")
+        qmp.tap(540, 1040)  # row 1 center
+        if not wait_marker(off, "UI JS log WEBUSB done-usb",
+                           60):
+            raise RuntimeError("done-usb missing")
+        chunk = no_fails(off, "usb")
+        for want in ("WEBUSB usb-picked=ok",
+                     "WEBUSB usb-connect-event=ok",
+                     "WEBUSB usb-granted=ok",
+                     "WEBUSB usb-transfer-closed=ok",
+                     "WEBUSB usb-open=ok",
+                     "WEBUSB usb-iface=ok",
+                     "WEBUSB usb-bad-config=ok",
+                     "WEBUSB usb-transfer-unclaimed=ok",
+                     "WEBUSB usb-claimed=ok",
+                     "WEBUSB usb-out=ok",
+                     "WEBUSB usb-echo=ok",
+                     "WEBUSB usb-stall=ok",
+                     "WEBUSB usb-ctrl-in=ok",
+                     "WEBUSB usb-ctrl-out=ok",
+                     "WEBUSB usb-ctrl-stall=ok",
+                     "WEBUSB usb-closed=ok",
+                     "WEBUSB usb-forgotten=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("usb: picker/grant/echo/control/"
+                     "forget ok")
+        shot("parallel-webusb-page")
+
+        # leg 3: USB cancel
+        off = _log_size(log1)
+        tap_link("USB Cancel")
+        picker_leg(off, 1, "usb-cancel")
+        qmp.tap(540, 1760)  # Cancel
+        if not wait_marker(
+                off, "UI JS log WEBUSB done-usb-cancel", 60):
+            raise RuntimeError("done-usb-cancel missing")
+        chunk = no_fails(off, "usb-cancel")
+        if "WEBUSB usb-cancel=ok" not in chunk:
+            raise RuntimeError("usb-cancel marker missing")
+        steps.append("usb picker cancel -> NotFoundError ok")
+
+        # leg 4: BT run
+        off = _log_size(log1)
+        tap_link("BT Run")
+        picker_leg(off, 2, "bt")
+        qmp.tap(540, 1040)
+        if not wait_marker(off, "UI JS log WEBUSB done-bt",
+                           90):
+            raise RuntimeError("done-bt missing")
+        chunk = no_fails(off, "bt")
+        for want in ("WEBUSB bt-picked=ok",
+                     "WEBUSB bt-connected=ok",
+                     "WEBUSB bt-services=ok",
+                     "WEBUSB bt-hr-svc=ok",
+                     "WEBUSB bt-bad-svc=ok",
+                     "WEBUSB bt-hrm=ok",
+                     "WEBUSB bt-hr-read=ok",
+                     "WEBUSB bt-battery=ok",
+                     "WEBUSB bt-echo=ok",
+                     "WEBUSB bt-write-ro=ok",
+                     "WEBUSB bt-notify=ok",
+                     "WEBUSB bt-disconnected=ok",
+                     "WEBUSB bt-read-disconnected=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("bt: picker/GATT/read/write/notify/"
+                     "disconnect ok")
+
+        # leg 5: BT cancel
+        off = _log_size(log1)
+        tap_link("BT Cancel")
+        picker_leg(off, 2, "bt-cancel")
+        qmp.tap(540, 1760)
+        if not wait_marker(
+                off, "UI JS log WEBUSB done-bt-cancel", 60):
+            raise RuntimeError("done-bt-cancel missing")
+        chunk = no_fails(off, "bt-cancel")
+        if "WEBUSB bt-cancel=ok" not in chunk:
+            raise RuntimeError("bt-cancel marker missing")
+        steps.append("bt picker cancel -> NotFoundError ok")
+
+        # leg 6: NFC run (scan, write, rescan pickers)
+        off = _log_size(log1)
+        tap_link("NFC Run")
+        picker_leg(off, 3, "nfc-scan")
+        qmp.tap(540, 1040)
+        # write picker is the 2nd kind=3 open
+        deadline = time.time() + 60
+        while log_from(off).count(
+                "UI WEBUSB picker open kind=3") < 2:
+            if time.time() > deadline:
+                raise RuntimeError("nfc write picker missing")
+            time.sleep(0.2)
+        qmp.tap(540, 1040)
+        deadline = time.time() + 60
+        while log_from(off).count(
+                "UI WEBUSB picker open kind=3") < 3:
+            if time.time() > deadline:
+                raise RuntimeError("nfc rescan picker missing")
+            time.sleep(0.2)
+        qmp.tap(540, 1040)
+        if not wait_marker(off, "UI JS log WEBUSB done-nfc",
+                           60):
+            raise RuntimeError("done-nfc missing")
+        chunk = no_fails(off, "nfc")
+        for want in ("WEBUSB nfc-scan-ok=ok",
+                     "WEBUSB nfc-read1=ok",
+                     "WEBUSB nfc-write-ok=ok",
+                     "WEBUSB nfc-read2=ok",
+                     "WEBUSB nfc-readonly=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("nfc: scan/reading/write/rescan ok")
+
+        # leg 7: NFC cancel
+        off = _log_size(log1)
+        tap_link("NFC Cancel")
+        picker_leg(off, 3, "nfc-cancel")
+        qmp.tap(540, 1760)
+        if not wait_marker(
+                off, "UI JS log WEBUSB done-nfc-cancel", 60):
+            raise RuntimeError("done-nfc-cancel missing")
+        chunk = no_fails(off, "nfc-cancel")
+        if "WEBUSB nfc-cancel=ok" not in chunk:
+            raise RuntimeError("nfc-cancel marker missing")
+        steps.append("nfc picker cancel -> AbortError ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for pr in procs:
+            try:
+                pr.terminate()
+            except Exception:
+                pass
+    for stp in steps:
+        print("STEP", stp)
+    print("UI DRIVE webusb", "PASS" if rc == 0 else "FAIL")
+    return rc
+
 def main_cred():
     """CRED-S1: Credential Management + WebAuthn subset.
 
@@ -45166,6 +45491,8 @@ if __name__ == "__main__":
         sys.exit(main_wasmgc())
     if len(sys.argv) > 1 and sys.argv[1] == "pay":
         sys.exit(main_pay())
+    if len(sys.argv) > 1 and sys.argv[1] == "webusb":
+        sys.exit(main_webusb())
     if len(sys.argv) > 1 and sys.argv[1] == "cred":
         sys.exit(main_cred())
     if len(sys.argv) > 1 and sys.argv[1] == "clip":

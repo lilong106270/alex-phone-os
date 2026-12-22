@@ -33291,6 +33291,373 @@ PAY_DEMO = """<!DOCTYPE html>
 </script></body></html>
 """
 
+# WEBUSB-S1 fixture: WebUSB/WebBluetooth/WebNFC
+# subset (ALL hardware simulated virtual gadgets,
+# stated).  /webusb.html load legs + links:
+# USB Run (picker row1 -> open/claim/echo/control),
+# USB Cancel (picker cancel -> NotFoundError),
+# BT Run (picker -> GATT connect/services/read/
+# write/notify/disconnect), BT Cancel, NFC Run
+# (scan picker -> reading -> write picker -> rescan
+# reading new text), NFC Cancel.
+# /webusb-demo.html video demo.
+WEBUSB_JS = """
+function log(s){console.log("WEBUSB "+s);}
+function ck(n,c){log(n+"="+(c?"ok":"FAIL"));}
+function st(s){document.getElementById("st").
+  textContent=s;}
+function errName(p){return p.then(function(){
+  return "none";},function(e){return e&&e.name;});}
+function throwsName(fn){try{fn();return "none";}
+  catch(e){return e&&e.name;}}
+function dvStr(dv){var s="";for(var i=0;i<dv.byteLength;
+  i++)s+=String.fromCharCode(dv.getUint8(i));return s;}
+function enc(s){var a=new Uint8Array(s.length);
+  for(var i=0;i<s.length;i++)a[i]=s.charCodeAt(i)&255;
+  return a;}
+async function loadLegs(){
+  ck("api",!!(navigator.usb&&navigator.bluetooth&&
+    window.NDEFReader&&window.USBDevice&&
+    window.BluetoothDevice&&
+    window.BluetoothRemoteGATTCharacteristic&&
+    window.NDEFMessage&&window.NDEFRecord));
+  ck("usb-empty",(await navigator.usb.getDevices()).
+    length===0);
+  ck("usb-err-nofilters",
+    (await errName(navigator.usb.requestDevice({})))===
+    "TypeError");
+  ck("usb-err-nomatch",(await errName(
+    navigator.usb.requestDevice(
+      {filters:[{vendorId:0x9999}]})))===
+    "NotFoundError");
+  ck("bt-avail",
+    (await navigator.bluetooth.getAvailability())===true);
+  ck("bt-err-noopts",(await errName(
+    navigator.bluetooth.requestDevice({})))===
+    "TypeError");
+  ck("bt-err-nomatch",(await errName(
+    navigator.bluetooth.requestDevice(
+      {filters:[{name:"Nope"}]})))==="NotFoundError");
+  ck("ctor-illegal",throwsName(function(){
+    new USBDevice();})==="TypeError");
+  var perm=await navigator.permissions.query(
+    {name:"usb"});
+  ck("perm-usb",perm.state==="prompt");
+  log("ready");
+}
+var connectEvents=0;
+navigator.usb.addEventListener("connect",function(e){
+  connectEvents++;
+  log("connect-event "+(e.device&&
+    e.device.productName));
+});
+async function usbRun(){
+  try{
+    var dev=await navigator.usb.requestDevice(
+      {filters:[{vendorId:0x1209}]});
+    ck("usb-picked",dev.vendorId===0x1209&&
+      dev.productId===1&&
+      dev.serialNumber==="SIM-USB-001"&&
+      dev instanceof USBDevice&&!dev.opened);
+    ck("usb-connect-event",connectEvents>=1);
+    ck("usb-granted",
+      (await navigator.usb.getDevices()).length===1);
+    ck("usb-transfer-closed",(await errName(
+      dev.transferIn(1,64)))==="InvalidStateError");
+    await dev.open();
+    ck("usb-open",dev.opened===true&&
+      !!dev.configuration&&
+      dev.configuration.configurationValue===1&&
+      dev.configurations.length===1);
+    var iface=dev.configuration.interfaces[0];
+    ck("usb-iface",iface.interfaceNumber===0&&
+      iface.alternate.endpoints.length===2&&
+      iface.alternate.endpoints[0].direction==="in"&&
+      iface.alternate.endpoints[1].endpointNumber===2);
+    ck("usb-bad-config",(await errName(
+      dev.selectConfiguration(9)))==="NotFoundError");
+    await dev.selectConfiguration(1);
+    ck("usb-transfer-unclaimed",(await errName(
+      dev.transferOut(2,new Uint8Array([1]))))===
+      "InvalidStateError");
+    await dev.claimInterface(0);
+    ck("usb-claimed",
+      dev.configuration.interfaces[0].claimed===true);
+    var out=await dev.transferOut(2,
+      enc("HELLO-USB"));
+    ck("usb-out",out.status==="ok"&&
+      out.bytesWritten===9);
+    var inn=await dev.transferIn(1,64);
+    ck("usb-echo",inn.status==="ok"&&
+      dvStr(inn.data)==="HELLO-USB");
+    var stall=await dev.transferIn(7,64);
+    ck("usb-stall",stall.status==="stall");
+    var fw=await dev.controlTransferIn(
+      {requestType:"vendor",recipient:"device",
+       request:1,value:0,index:0},64);
+    ck("usb-ctrl-in",fw.status==="ok"&&
+      dvStr(fw.data)==="SIM-LOOPBACK-1.0");
+    var co=await dev.controlTransferOut(
+      {requestType:"vendor",recipient:"device",
+       request:3,value:0,index:0},
+      new Uint8Array([1,2,3]));
+    ck("usb-ctrl-out",co.status==="ok"&&
+      co.bytesWritten===3);
+    var cs=await dev.controlTransferIn(
+      {requestType:"vendor",recipient:"device",
+       request:99,value:0,index:0},64);
+    ck("usb-ctrl-stall",cs.status==="stall");
+    await dev.releaseInterface(0);
+    await dev.close();
+    ck("usb-closed",dev.opened===false);
+    await dev.forget();
+    ck("usb-forgotten",
+      (await navigator.usb.getDevices()).length===0);
+    st("usb loopback HELLO-USB ok (simulated)");
+    log("done-usb");
+  }catch(e){ck("usb-exc",false);
+    log("exc "+(e&&e.name)+" "+(e&&e.message));}
+}
+async function usbCancel(){
+  var name=await errName(navigator.usb.requestDevice(
+    {filters:[{vendorId:0x1209,productId:2}]}));
+  ck("usb-cancel",name==="NotFoundError");
+  st("usb picker cancelled");
+  log("done-usb-cancel");
+}
+async function btRun(){
+  try{
+    var dev=await navigator.bluetooth.requestDevice(
+      {filters:[{services:["heart_rate"]}],
+       optionalServices:["battery_service",0xfff0]});
+    ck("bt-picked",dev.name===
+      "AlexSim Sensor (simulated)"&&
+      dev instanceof BluetoothDevice&&
+      dev.gatt.connected===false);
+    var disc=0;
+    dev.addEventListener("gattserverdisconnected",
+      function(){disc++;});
+    var server=await dev.gatt.connect();
+    ck("bt-connected",server.connected===true&&
+      dev.gatt.connected===true);
+    var svcs=await server.getPrimaryServices();
+    ck("bt-services",svcs.length===3);
+    var hr=await server.getPrimaryService("heart_rate");
+    ck("bt-hr-svc",hr.uuid===
+      "0000180d-0000-1000-8000-00805f9b34fb"&&
+      hr.isPrimary===true);
+    ck("bt-bad-svc",(await errName(
+      server.getPrimaryService(0x9999)))===
+      "NotFoundError");
+    var hrm=await hr.getCharacteristic(
+      "heart_rate_measurement");
+    ck("bt-hrm",hrm.properties.notify===true&&
+      hrm.properties.read===true);
+    var v=await hrm.readValue();
+    ck("bt-hr-read",v.getUint8(1)>=72&&
+      v.getUint8(1)<=76);
+    var batt=await (await server.getPrimaryService(
+      "battery_service")).getCharacteristic(
+      "battery_level");
+    var bv=await batt.readValue();
+    ck("bt-battery",bv.getUint8(0)===79);
+    var echo=await (await server.getPrimaryService(
+      0xfff0)).getCharacteristic(0xfff1);
+    await echo.writeValueWithResponse(
+      enc("PING"));
+    var ev=await echo.readValue();
+    ck("bt-echo",dvStr(ev)==="PING");
+    ck("bt-write-ro",(await errName(
+      batt.writeValueWithResponse(
+        new Uint8Array([1]))))==="NotSupportedError");
+    var notes=0,lastBpm=0;
+    hrm.addEventListener(
+      "characteristicvaluechanged",function(e){
+        notes++;
+        lastBpm=e.target.value.getUint8(1);
+      });
+    await hrm.startNotifications();
+    await new Promise(function(r){
+      setTimeout(r,2600);});
+    ck("bt-notify",notes>=2&&lastBpm>=72&&
+      lastBpm<=76);
+    await hrm.stopNotifications();
+    dev.gatt.disconnect();
+    ck("bt-disconnected",dev.gatt.connected===false&&
+      disc===1);
+    ck("bt-read-disconnected",(await errName(
+      hrm.readValue()))==="NetworkError");
+    st("bt heart-rate + battery ok (simulated)");
+    log("done-bt");
+  }catch(e){ck("bt-exc",false);
+    log("exc "+(e&&e.name)+" "+(e&&e.message));}
+}
+async function btCancel(){
+  var name=await errName(
+    navigator.bluetooth.requestDevice(
+      {acceptAllDevices:true}));
+  ck("bt-cancel",name==="NotFoundError");
+  st("bt picker cancelled");
+  log("done-bt-cancel");
+}
+async function nfcRun(){
+  try{
+    var reader=new NDEFReader();
+    var readings=[];
+    reader.onreading=function(e){
+      var recs=e.message.records;
+      var txt=dvStr(recs[0].data);
+      readings.push(txt);
+      log("nfc-reading "+txt+" serial="+
+        e.serialNumber+" recs="+recs.length+
+        " type0="+recs[0].recordType+
+        " type1="+recs[1].recordType);
+    };
+    await reader.scan();
+    ck("nfc-scan-ok",true);
+    await new Promise(function(r){
+      setTimeout(r,900);});
+    ck("nfc-read1",readings.length>=1&&
+      readings[0]==="Hello NFC (simulated)");
+    await reader.write({records:[{recordType:"text",
+      data:"Written by Alex"}]});
+    ck("nfc-write-ok",true);
+    var reader2=new NDEFReader();
+    var got=null;
+    reader2.addEventListener("reading",function(e){
+      got=dvStr(e.message.records[0].data);
+    });
+    await reader2.scan();
+    await new Promise(function(r){
+      setTimeout(r,900);});
+    ck("nfc-read2",got==="Written by Alex");
+    await reader2.makeReadOnly();
+    ck("nfc-readonly",true);
+    st("nfc tag read/write ok (simulated)");
+    log("done-nfc");
+  }catch(e){ck("nfc-exc",false);
+    log("exc "+(e&&e.name)+" "+(e&&e.message));}
+}
+async function nfcCancel(){
+  var reader=new NDEFReader();
+  var name=await errName(reader.scan());
+  ck("nfc-cancel",name==="AbortError");
+  st("nfc scan cancelled");
+  log("done-nfc-cancel");
+}
+function bind(id,fn){
+  document.getElementById(id).addEventListener(
+    "click",function(e){
+      if(e.preventDefault)e.preventDefault();
+      fn();});
+}
+bind("usbrun",usbRun);
+bind("usbcancel",usbCancel);
+bind("btrun",btRun);
+bind("btcancel",btCancel);
+bind("nfcrun",nfcRun);
+bind("nfccancel",nfcCancel);
+loadLegs();
+"""
+WEBUSB_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>WebUSB Page</title></head><body>
+<h1>WEBUSB BT NFC</h1><p id="st">waiting</p>
+<p>All devices simulated virtual gadgets.</p>
+<p><a id="usbrun" href="/webusb.html">USB Run</a></p>
+<p><a id="usbcancel" href="/webusb.html">USB Cancel</a></p>
+<p><a id="btrun" href="/webusb.html">BT Run</a></p>
+<p><a id="btcancel" href="/webusb.html">BT Cancel</a></p>
+<p><a id="nfcrun" href="/webusb.html">NFC Run</a></p>
+<p><a id="nfccancel" href="/webusb.html">NFC Cancel</a></p>
+<script>
+""" + WEBUSB_JS + """
+</script></body></html>
+"""
+WEBUSB_DEMO_JS = """
+function log(s){console.log("WEBUSBDEMO "+s);}
+function st(s){document.getElementById("st").
+  textContent=s;}
+st("ready - simulated USB/BT/NFC gadgets");
+log("ready");
+function dvStr(dv){var s="";for(var i=0;i<dv.byteLength;
+  i++)s+=String.fromCharCode(dv.getUint8(i));return s;}
+function enc(s){var a=new Uint8Array(s.length);
+  for(var i=0;i<s.length;i++)a[i]=s.charCodeAt(i)&255;
+  return a;}
+document.getElementById("usb").addEventListener(
+ "click",async function(e){
+  if(e.preventDefault)e.preventDefault();
+  try{
+    var dev=await navigator.usb.requestDevice(
+      {filters:[{vendorId:0x1209}]});
+    st("picked "+dev.productName);
+    await dev.open();
+    await dev.claimInterface(0);
+    await dev.transferOut(2,
+      enc("HELLO-USB"));
+    var inn=await dev.transferIn(1,64);
+    st("USB echo: "+dvStr(inn.data)+
+       " (simulated gadget)");
+    log("usb-echo "+dvStr(inn.data));
+  }catch(err){st("usb cancelled");
+    log("usb-err "+(err&&err.name));}
+ });
+document.getElementById("bt").addEventListener(
+ "click",async function(e){
+  if(e.preventDefault)e.preventDefault();
+  try{
+    var dev=await navigator.bluetooth.requestDevice(
+      {acceptAllDevices:true});
+    var server=await dev.gatt.connect();
+    var hr=await server.getPrimaryService("heart_rate");
+    var hrm=await hr.getCharacteristic(
+      "heart_rate_measurement");
+    var notes=0;
+    hrm.addEventListener(
+      "characteristicvaluechanged",function(ev){
+        notes++;
+        st("heart rate "+
+           ev.target.value.getUint8(1)+
+           " bpm (simulated, note "+notes+")");
+        log("bt-note "+notes);
+      });
+    await hrm.startNotifications();
+    st("BT connected, waiting for heart rate...");
+    log("bt-connected");
+  }catch(err){st("bt cancelled");
+    log("bt-err "+(err&&err.name));}
+ });
+document.getElementById("nfc").addEventListener(
+ "click",async function(e){
+  if(e.preventDefault)e.preventDefault();
+  try{
+    var reader=new NDEFReader();
+    reader.onreading=function(ev){
+      var txt=dvStr(ev.message.records[0].data);
+      st("NFC tag: "+txt+" (simulated)");
+      log("nfc-read "+txt);
+    };
+    await reader.scan();
+    st("scanning virtual NFC tag...");
+    log("nfc-scanning");
+  }catch(err){st("nfc cancelled");
+    log("nfc-err "+(err&&err.name));}
+ });
+"""
+WEBUSB_DEMO = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>WebUSB Demo</title></head><body>
+<h1>DEVICES</h1><p id="st">waiting</p>
+<p>Simulated virtual gadgets, no real radio.</p>
+<p><a id="usb" href="/webusb-demo.html">Connect USB Gadget</a></p>
+<p><a id="bt" href="/webusb-demo.html">Connect Bluetooth Sensor</a></p>
+<p><a id="nfc" href="/webusb-demo.html">Scan NFC Tag</a></p>
+<script>
+""" + WEBUSB_DEMO_JS + """
+</script></body></html>
+"""
+
 SW_VER = [1]
 SW_JS_V1 = """var V="v1",C="swcache-v1";
 self.addEventListener("install",function(e){
@@ -43384,6 +43751,8 @@ ROUTES = {
     "/cred-demo.html": (200, CRED_DEMO),
     "/pay.html": (200, PAY_PAGE),
     "/pay-demo.html": (200, PAY_DEMO),
+    "/webusb.html": (200, WEBUSB_PAGE),
+    "/webusb-demo.html": (200, WEBUSB_DEMO),
     "/notif-demo.html": (200, NOTIF_DEMO),
     "/pwa.html": (200, PWA_PAGE),
     "/pwa-demo.html": (200, PWA_DEMO_PAGE),
