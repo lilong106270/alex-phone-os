@@ -72866,6 +72866,219 @@ static int cred_prompt_hit(int tx, int ty)
     }
     return 1; /* modal */
 }
+/* ==================================================================
+   PAY-S1 host engine: native payment sheet for the
+   Payment Request subset (JS surface in pay.c).  The
+   only instrument is a SIMULATED test card
+   (4242...4242); there is no real payment channel,
+   no real card is collected, charged or sent.
+   Sheet geometry is fixed so the driver can tap rows:
+   addr row center y=1250, option rows y=1362+84*i,
+   Cancel center (298,1820), Pay center (782,1820).
+   ================================================================== */
+#define PAY_SHEET_X 60
+#define PAY_SHEET_Y 520
+#define PAY_SHEET_W 960
+#define PAY_SHEET_H 1400
+static int g_pay_show;
+static int g_pay_processing;
+static char g_pay_origin[320];
+static char g_pay_total[160];
+static char g_pay_items[640];
+static char g_pay_ship[768];
+static char g_pay_note[160];
+static int g_pay_event; /* 0 none 1 pay 2 cancel
+                           3 address 4 option */
+static int g_pay_event_arg;
+static int pay_ship_lines(void)
+{
+    int i, n = 0;
+    if (!g_pay_ship[0])
+        return 0;
+    n = 1;
+    for (i = 0; g_pay_ship[i]; i++)
+        if (g_pay_ship[i] == '\n')
+            n++;
+    return n;
+}
+int pay_host_sheet(const char *origin, const char *total,
+                   const char *items, const char *ship,
+                   const char *note, int mode)
+{
+    if (mode == 2) {
+        g_pay_show = 0;
+        g_pay_processing = 0;
+        u_puts("UI PAY sheet close\n");
+        draw_browser();
+        present();
+        return 0;
+    }
+    web_scopy(g_pay_origin, origin ? origin : "", 320);
+    web_scopy(g_pay_total, total ? total : "", 160);
+    web_scopy(g_pay_items, items ? items : "", 640);
+    web_scopy(g_pay_ship, ship ? ship : "", 768);
+    web_scopy(g_pay_note, note ? note : "", 160);
+    g_pay_show = 1;
+    g_pay_processing = (mode == 1);
+    draw_browser();
+    present();
+    u_puts(mode == 1 ? "UI PAY sheet processing\n"
+                     : "UI PAY sheet open total=");
+    if (mode != 1) {
+        u_puts(g_pay_total);
+        u_putc('\n');
+    }
+    return 0;
+}
+int pay_host_event(int *arg)
+{
+    int ev = g_pay_event;
+    if (arg)
+        *arg = g_pay_event_arg;
+    g_pay_event = 0;
+    return ev;
+}
+static void pay_draw_lines(int x, int y, int pitch,
+                           int scale, u32 color,
+                           const char *text, int maxlines)
+{
+    char line[192];
+    int i = 0, n = 0;
+    while (text[i] && n < maxlines) {
+        int j = 0;
+        while (text[i] && text[i] != '\n' &&
+               j < (int)sizeof line - 1)
+            line[j++] = text[i++];
+        line[j] = 0;
+        if (text[i] == '\n')
+            i++;
+        draw_text(x, y + n * pitch, scale, color, line);
+        n++;
+    }
+}
+static void pay_draw_sheet(void)
+{
+    int lines = pay_ship_lines();
+    fill_round_rect_cov(0, 0, UI_W, UI_H, 0, PX(8, 10, 18),
+                        170);
+    fill_round_rect(PAY_SHEET_X, PAY_SHEET_Y, PAY_SHEET_W,
+                    PAY_SHEET_H, 36, PX(30, 41, 59));
+    fill_round_rect(PAY_SHEET_X + 48, PAY_SHEET_Y + 40,
+                    144, 144, 32, PX(22, 163, 74));
+    draw_text_c(PAY_SHEET_X + 120, PAY_SHEET_Y + 76, 3,
+                COL_WHITE, "$");
+    draw_text(PAY_SHEET_X + 232, PAY_SHEET_Y + 64, 2,
+              COL_WHITE, "Payment");
+    draw_text(PAY_SHEET_X + 232, PAY_SHEET_Y + 140, 1,
+              PX(148, 163, 184), g_pay_origin);
+    draw_text(PAY_SHEET_X + 48, PAY_SHEET_Y + 220, 2,
+              COL_WHITE, g_pay_total);
+    pay_draw_lines(PAY_SHEET_X + 48, PAY_SHEET_Y + 310, 52,
+                   1, PX(203, 213, 225), g_pay_items, 4);
+    /* simulated test card row */
+    fill_round_rect(PAY_SHEET_X + 48, PAY_SHEET_Y + 540,
+                    PAY_SHEET_W - 96, 110, 24,
+                    PX(51, 65, 85));
+    draw_text(PAY_SHEET_X + 80, PAY_SHEET_Y + 564, 1,
+              COL_WHITE, "Test Card **** 4242");
+    draw_text(PAY_SHEET_X + 80, PAY_SHEET_Y + 612, 1,
+              PX(148, 163, 184),
+              "Simulated - no real charge");
+    if (lines > 0) {
+        /* shipping address row */
+        fill_round_rect(PAY_SHEET_X + 48,
+                        PAY_SHEET_Y + 680,
+                        PAY_SHEET_W - 96, 100, 24,
+                        PX(51, 65, 85));
+        pay_draw_lines(PAY_SHEET_X + 80,
+                       PAY_SHEET_Y + 712, 52, 1,
+                       COL_WHITE, g_pay_ship, 1);
+        /* shipping option rows */
+        {
+            const char *p = g_pay_ship;
+            int i;
+            while (*p && *p != '\n')
+                p++;
+            if (*p == '\n')
+                p++;
+            for (i = 0; i < lines - 1 && i < 4; i++) {
+                fill_round_rect(
+                    PAY_SHEET_X + 48,
+                    PAY_SHEET_Y + 800 + i * 84,
+                    PAY_SHEET_W - 96, 72, 20,
+                    PX(51, 65, 85));
+                pay_draw_lines(
+                    PAY_SHEET_X + 80,
+                    PAY_SHEET_Y + 818 + i * 84, 52, 1,
+                    COL_WHITE, p, 1);
+                while (*p && *p != '\n')
+                    p++;
+                if (*p == '\n')
+                    p++;
+            }
+        }
+    }
+    if (g_pay_note[0])
+        draw_text(PAY_SHEET_X + 48, PAY_SHEET_Y + 1160, 1,
+                  PX(248, 113, 113), g_pay_note);
+    if (g_pay_processing) {
+        draw_text_c(UI_W / 2, PAY_SHEET_Y + 1268, 2,
+                    COL_WHITE, "Processing...");
+    } else {
+        fill_round_rect(PAY_SHEET_X + 48,
+                        PAY_SHEET_Y + 1240, 380, 120, 24,
+                        PX(51, 65, 85));
+        draw_text_c(PAY_SHEET_X + 48 + 190,
+                    PAY_SHEET_Y + 1240 + 42, 1, COL_WHITE,
+                    "Cancel");
+        fill_round_rect(PAY_SHEET_X + 472,
+                        PAY_SHEET_Y + 1240, 380, 120, 24,
+                        PX(22, 163, 74));
+        draw_text_c(PAY_SHEET_X + 472 + 190,
+                    PAY_SHEET_Y + 1240 + 42, 1, COL_WHITE,
+                    "Pay");
+    }
+}
+static int pay_sheet_hit(int tx, int ty)
+{
+    int lines;
+    if (!g_pay_show)
+        return 0;
+    if (g_pay_processing)
+        return 1; /* modal while processing */
+    lines = pay_ship_lines();
+    if (ty >= PAY_SHEET_Y + 1240 &&
+        ty < PAY_SHEET_Y + 1360) {
+        if (tx >= PAY_SHEET_X + 472 &&
+            tx < PAY_SHEET_X + 852) {
+            g_pay_event = 1;
+            u_puts("UI PAY tap pay\n");
+            return 1;
+        }
+        if (tx >= PAY_SHEET_X + 48 &&
+            tx < PAY_SHEET_X + 428) {
+            g_pay_event = 2;
+            u_puts("UI PAY tap cancel\n");
+            return 1;
+        }
+    }
+    if (lines > 0 && ty >= PAY_SHEET_Y + 680 &&
+        ty < PAY_SHEET_Y + 780) {
+        g_pay_event = 3;
+        u_puts("UI PAY tap address\n");
+        return 1;
+    }
+    if (lines > 1 && ty >= PAY_SHEET_Y + 800 &&
+        ty < PAY_SHEET_Y + 800 + (lines - 1) * 84) {
+        g_pay_event = 4;
+        g_pay_event_arg = (ty - (PAY_SHEET_Y + 800)) / 84;
+        u_puts("UI PAY tap option idx=");
+        u_dec((u64)g_pay_event_arg);
+        u_putc('\n');
+        return 1;
+    }
+    return 1; /* modal */
+}
 /* shade card geometry shared by draw + hit */
 #define NOTIF_CARD_Y0 460
 #define NOTIF_CARD_PITCH 216
@@ -74640,6 +74853,9 @@ pwa_page_area:
     /* CRED-S1: credential consent dialog */
     if (g_cred_prompt_show)
         cred_draw_prompt();
+    /* PAY-S1: native payment sheet */
+    if (g_pay_show)
+        pay_draw_sheet();
 }
 
 /* FORMS-S2: a tap on a dropdown row - a disabled option
@@ -75081,6 +75297,8 @@ static void web_hit(int tx, int ty)
         return; /* CLIP-S1 modal share sheet */
     if (cred_prompt_hit(tx, ty))
         return; /* CRED-S1 modal consent dialog */
+    if (pay_sheet_hit(tx, ty))
+        return; /* PAY-S1 modal payment sheet */
     if (pwa_prompt_hit(tx, ty))
         return; /* PWA-S1 modal install dialog */
     if (pwa_standalone_hit(tx, ty))

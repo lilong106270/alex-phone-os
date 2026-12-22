@@ -43499,6 +43499,295 @@ def _cred_verify(log_text):
     return "attestation CBOR + ES256 x2 + counts 0/1/2/3"
 
 
+def main_pay():
+    """PAY-S1: Payment Request subset (simulated test
+    card, no real payment channel).
+
+    One boot, proxy :8126 + site :8130:
+    - /pay.html load legs: api, ctor validation errors
+      (empty methods / no supportedMethods / missing
+      total / negative total / bad value TypeError,
+      bad currency RangeError, bad shippingType,
+      PaymentResponse illegal ctor), canMakePayment /
+      hasEnrolledInstrument true for basic-card,
+      false + show NotSupportedError for a URL method,
+      abort-not-showing InvalidStateError.
+    - Checkout: sheet opens (pixel-asserted Pay button
+      + sheet bg, screenshot), tap address row ->
+      shippingaddresschange + updateWith total 11.80,
+      tap Express option -> shippingoptionchange +
+      updateWith total 16.80, tap Pay -> response
+      (test card / payer / shipping), show-twice
+      InvalidStateError, retry(error) reopens sheet,
+      tap Pay again -> complete("success"),
+      complete-twice InvalidStateError.
+    - Checkout Fail: Pay -> complete("fail").
+    - Checkout Cancel: sheet Cancel -> AbortError.
+    - Checkout Abort: abort() -> AbortError.
+    Evidence: logs/parallel-pay-serial.log,
+    results/parallel-pay-{sheet,page}.png.
+    """
+    tag = "parallel-pay"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 160)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def no_fails(off, what):
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "PAY " in ln and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{what} failures: {fails}")
+        return chunk
+
+    def tap_link(text):
+        chunk = log_from(0)
+        link = None
+        for ln in chunk.splitlines():
+            if "UI WEB link" in ln and ln.rstrip().endswith(f"t={text}"):
+                mx = re.search(r"y=(\d+) x=(\d+)", ln)
+                if mx:
+                    link = (int(mx.group(2)) + 40,
+                            int(mx.group(1)) + 20)
+        if not link:
+            raise RuntimeError(f"link {text} not found")
+        qmp.tap(*link)
+
+    def sheet_leg(off, what, shot_name=None):
+        if not wait_marker(off, "UI PAY sheet open", 60):
+            raise RuntimeError(f"{what}: sheet missing")
+        if shot_name:
+            ppm = shot(shot_name)
+            pay_px = ppm_pixel(ppm, 650, 1790)
+            bg_px = ppm_pixel(ppm, 100, 600)
+            if pay_px != (22, 163, 74):
+                raise RuntimeError(
+                    f"{what}: Pay button pixel {pay_px}")
+            if bg_px != (30, 41, 59):
+                raise RuntimeError(
+                    f"{what}: sheet bg pixel {bg_px}")
+            steps.append(f"{what}: sheet pixels ok")
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        # leg 1: load legs (validation / can-make)
+        off = nav("127.0.0.1:8130/pay.html", "Pay Page")
+        if not wait_marker(off, "UI JS log PAY ready"):
+            raise RuntimeError("ready missing")
+        chunk = no_fails(off, "load")
+        for want in ("PAY api=ok",
+                     "PAY err-empty-methods=ok",
+                     "PAY err-no-method-name=ok",
+                     "PAY err-missing-total=ok",
+                     "PAY err-negative-total=ok",
+                     "PAY err-bad-value=ok",
+                     "PAY err-bad-currency=ok",
+                     "PAY err-bad-shiptype=ok",
+                     "PAY err-resp-ctor=ok",
+                     "PAY ctor=ok",
+                     "PAY can-make=ok",
+                     "PAY has-enrolled=ok",
+                     "PAY unsupported-can-make=ok",
+                     "PAY unsupported-enrolled=ok",
+                     "PAY unsupported-show=ok",
+                     "PAY abort-not-showing=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("load legs: validation/can-make/"
+                     "unsupported ok")
+
+        # leg 2: checkout with shipping events + retry
+        off = _log_size(log1)
+        tap_link("Checkout")
+        sheet_leg(off, "checkout",
+                  shot_name="parallel-pay-sheet")
+        qmp.tap(540, 1250)  # shipping address row
+        if not wait_marker(off, "PAY addr-event=ok", 60):
+            raise RuntimeError("addr event missing")
+        if not wait_marker(
+                off, "UI PAY sheet open total=Total  "
+                "USD 11.80", 60):
+            raise RuntimeError("updateWith 11.80 missing")
+        qmp.tap(540, 1446)  # Express option row
+        if not wait_marker(off, "PAY opt-event=ok", 60):
+            raise RuntimeError("option event missing")
+        if not wait_marker(
+                off, "UI PAY sheet open total=Total  "
+                "USD 16.80", 60):
+            raise RuntimeError("updateWith 16.80 missing")
+        steps.append("shipping address/option events + "
+                     "updateWith ok")
+        qmp.tap(782, 1820)  # Pay
+        if not wait_marker(off, "UI PAY sheet processing",
+                           60):
+            raise RuntimeError("processing missing")
+        # retry reopens the sheet: opens so far are
+        # initial + addr update + option update, the
+        # retry open is the 4th
+        deadline = time.time() + 60
+        while log_from(off).count(
+                "UI PAY sheet open") < 4:
+            if time.time() > deadline:
+                raise RuntimeError("retry open missing")
+            time.sleep(0.2)
+        qmp.tap(782, 1820)  # Pay again
+        if not wait_marker(off, "UI JS log PAY "
+                           "done-checkout", 60):
+            raise RuntimeError("done-checkout missing")
+        chunk = no_fails(off, "checkout")
+        for want in ("PAY resp=ok",
+                     "PAY events-fired=ok",
+                     "PAY show-twice=ok",
+                     "PAY retry-ok=ok",
+                     "PAY complete-success=ok",
+                     "PAY complete-twice=ok",
+                     "UI PAY sheet close"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("checkout: pay/retry/complete "
+                     "success ok")
+        shot("parallel-pay-page")
+
+        # leg 3: complete fail
+        off = _log_size(log1)
+        tap_link("Checkout Fail")
+        sheet_leg(off, "fail")
+        qmp.tap(782, 1820)
+        if not wait_marker(off, "UI JS log PAY done-fail",
+                           60):
+            raise RuntimeError("done-fail missing")
+        chunk = no_fails(off, "fail")
+        for want in ("PAY fail-resp=ok",
+                     "PAY complete-fail=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("complete fail ok")
+
+        # leg 4: sheet Cancel -> AbortError
+        off = _log_size(log1)
+        tap_link("Checkout Cancel")
+        sheet_leg(off, "cancel")
+        qmp.tap(298, 1820)  # Cancel
+        if not wait_marker(off, "UI JS log PAY "
+                           "done-cancel", 60):
+            raise RuntimeError("done-cancel missing")
+        chunk = no_fails(off, "cancel")
+        if "PAY cancel-abort=ok" not in chunk:
+            raise RuntimeError("cancel marker missing")
+        steps.append("sheet cancel -> AbortError ok")
+
+        # leg 5: abort() -> AbortError
+        off = _log_size(log1)
+        tap_link("Checkout Abort")
+        if not wait_marker(off, "UI JS log PAY done-abort",
+                           60):
+            raise RuntimeError("done-abort missing")
+        chunk = no_fails(off, "abort")
+        if "PAY abort-err=ok" not in chunk:
+            raise RuntimeError("abort marker missing")
+        steps.append("abort() -> AbortError ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for pr in procs:
+            try:
+                pr.terminate()
+            except Exception:
+                pass
+    for stp in steps:
+        print("STEP", stp)
+    print("UI DRIVE pay", "PASS" if rc == 0 else "FAIL")
+    return rc
+
 def main_cred():
     """CRED-S1: Credential Management + WebAuthn subset.
 
@@ -44875,6 +45164,8 @@ if __name__ == "__main__":
         sys.exit(main_wasm2())
     if len(sys.argv) > 1 and sys.argv[1] == "wasmgc":
         sys.exit(main_wasmgc())
+    if len(sys.argv) > 1 and sys.argv[1] == "pay":
+        sys.exit(main_pay())
     if len(sys.argv) > 1 and sys.argv[1] == "cred":
         sys.exit(main_cred())
     if len(sys.argv) > 1 and sys.argv[1] == "clip":

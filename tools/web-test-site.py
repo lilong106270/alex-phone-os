@@ -33033,6 +33033,264 @@ CRED_DEMO = """<!DOCTYPE html>
 </script></body></html>
 """
 
+# PAY-S1 fixture: Payment Request subset (simulated
+# test card, no real payment channel).  /pay.html load
+# legs: api/ctor validation errors/canMakePayment/
+# hasEnrolledInstrument/unsupported method.  Links:
+# Checkout (shipping+payer, address/option change
+# events with updateWith, Pay -> retry -> Pay ->
+# complete success), Checkout Fail (complete fail),
+# Checkout Cancel (sheet Cancel -> AbortError),
+# Checkout Abort (abort() -> AbortError).
+# /pay-demo.html video demo.
+PAY_JS = """
+function log(s){console.log("PAY "+s);}
+function ck(n,c){log(n+"="+(c?"ok":"FAIL"));}
+function st(s){document.getElementById("st").
+  textContent=s;}
+function errName(p){return p.then(function(){
+  return "none";},function(e){return e&&e.name;});}
+function throwsName(fn){try{fn();return "none";}
+  catch(e){return e&&e.name;}}
+var BC=[{supportedMethods:"basic-card",
+  data:{supportedNetworks:["visa"]}}];
+function details(total){
+  return {id:"order-42",
+    displayItems:[{label:"Widget",
+      amount:{currency:"USD",value:"10.00"}},
+      {label:"Tax",
+      amount:{currency:"USD",value:"0.80"}}],
+    shippingOptions:[
+      {id:"std",label:"Standard",
+       amount:{currency:"USD",value:"0.00"},
+       selected:true},
+      {id:"exp",label:"Express",
+       amount:{currency:"USD",value:"5.00"}}],
+    total:{label:"Total",
+      amount:{currency:"USD",value:total||"10.80"}}};
+}
+async function loadLegs(){
+  ck("api",!!(window.PaymentRequest&&
+    window.PaymentResponse&&window.PaymentAddress&&
+    window.PaymentRequestUpdateEvent));
+  ck("err-empty-methods",throwsName(function(){
+    new PaymentRequest([],details());})==="TypeError");
+  ck("err-no-method-name",throwsName(function(){
+    new PaymentRequest([{}],details());})==="TypeError");
+  ck("err-missing-total",throwsName(function(){
+    new PaymentRequest(BC,{});})==="TypeError");
+  ck("err-negative-total",throwsName(function(){
+    new PaymentRequest(BC,details("-1.00"));})
+    ==="TypeError");
+  ck("err-bad-value",throwsName(function(){
+    new PaymentRequest(BC,details("1.2.3"));})
+    ==="TypeError");
+  ck("err-bad-currency",throwsName(function(){
+    var d=details();
+    d.total.amount.currency="US";
+    new PaymentRequest(BC,d);})==="RangeError");
+  ck("err-bad-shiptype",throwsName(function(){
+    new PaymentRequest(BC,details(),
+      {shippingType:"teleport"});})==="TypeError");
+  ck("err-resp-ctor",throwsName(function(){
+    new PaymentResponse();})==="TypeError");
+  var pr=new PaymentRequest(BC,details(),
+    {requestShipping:true,requestPayerName:true,
+     requestPayerEmail:true,requestPayerPhone:true});
+  ck("ctor",pr.id==="order-42"&&
+     pr.shippingAddress===null&&
+     pr.shippingOption===null&&
+     pr.shippingType==="shipping"&&
+     pr instanceof PaymentRequest);
+  ck("can-make",(await pr.canMakePayment())===true);
+  ck("has-enrolled",
+     (await pr.hasEnrolledInstrument())===true);
+  var up=new PaymentRequest(
+    [{supportedMethods:"https://pay.example.com"}],
+    details());
+  ck("unsupported-can-make",
+     (await up.canMakePayment())===false);
+  ck("unsupported-enrolled",
+     (await up.hasEnrolledInstrument())===false);
+  ck("unsupported-show",
+     (await errName(up.show()))==="NotSupportedError");
+  ck("abort-not-showing",
+     (await errName(pr.abort()))==="InvalidStateError");
+  log("ready");
+}
+var addrEvents=0,optEvents=0;
+async function checkout(){
+  try{
+    var pr=new PaymentRequest(BC,details(),
+      {requestShipping:true,requestPayerName:true,
+       requestPayerEmail:true,requestPayerPhone:true});
+    pr.onshippingaddresschange=function(e){
+      addrEvents++;
+      ck("addr-event",e.type===
+        "shippingaddresschange"&&
+        !!pr.shippingAddress&&
+        pr.shippingAddress.city==="Wuxi");
+      e.updateWith(Promise.resolve(details("11.80")));
+    };
+    pr.addEventListener("shippingoptionchange",
+      function(e){
+        optEvents++;
+        ck("opt-event",e.type===
+          "shippingoptionchange"&&
+          pr.shippingOption==="exp");
+        var d=details("16.80");
+        d.shippingOptions[0].selected=false;
+        d.shippingOptions[1].selected=true;
+        e.updateWith(Promise.resolve(d));
+      });
+    var resp=await pr.show();
+    log("resp-debug id="+resp.requestId+" m="+
+       resp.methodName+" card="+
+       (resp.details&&resp.details.cardNumber)+
+       " name="+(resp.details&&
+       resp.details.cardholderName)+" payer="+
+       resp.payerName+" email="+resp.payerEmail+
+       " phone="+resp.payerPhone+" shipopt="+
+       resp.shippingOption+" city="+
+       (resp.shippingAddress&&
+        resp.shippingAddress.city)+" inst="+
+       (resp instanceof PaymentResponse));
+    ck("resp",resp.requestId==="order-42"&&
+       resp.methodName==="basic-card"&&
+       resp.details.cardNumber===
+         "4242424242424242"&&
+       resp.details.cardholderName==="TEST USER"&&
+       resp.payerName==="Test User"&&
+       resp.payerEmail==="test@example.com"&&
+       !!resp.payerPhone&&
+       resp.shippingOption==="exp"&&
+       !!resp.shippingAddress&&
+       resp.shippingAddress.city==="Wuxi"&&
+       resp instanceof PaymentResponse);
+    ck("events-fired",addrEvents===1&&optEvents===1);
+    ck("show-twice",
+       (await errName(pr.show()))===
+       "InvalidStateError");
+    await resp.retry({error:"Card declined (test)"});
+    ck("retry-ok",true);
+    await resp.complete("success");
+    ck("complete-success",true);
+    ck("complete-twice",
+       (await errName(resp.complete("success")))==
+       "InvalidStateError");
+    st("paid 16.80 test card");
+    log("done-checkout");
+  }catch(e){ck("checkout-exc",false);
+    log("exc "+(e&&e.name)+" "+(e&&e.message));}
+}
+async function checkoutFail(){
+  try{
+    var pr=new PaymentRequest(BC,details());
+    var resp=await pr.show();
+    ck("fail-resp",resp.methodName==="basic-card"&&
+       resp.shippingAddress===null&&
+       resp.payerName===null);
+    await resp.complete("fail");
+    ck("complete-fail",true);
+    st("payment failed (test)");
+    log("done-fail");
+  }catch(e){ck("fail-exc",false);
+    log("exc "+(e&&e.name));}
+}
+async function checkoutCancel(){
+  var pr=new PaymentRequest(BC,details());
+  var name=await errName(pr.show());
+  ck("cancel-abort",name==="AbortError");
+  st("cancelled");
+  log("done-cancel");
+}
+async function checkoutAbort(){
+  var pr=new PaymentRequest(BC,details());
+  var p=pr.show();
+  setTimeout(function(){pr.abort();},300);
+  var name=await errName(p);
+  ck("abort-err",name==="AbortError");
+  st("aborted");
+  log("done-abort");
+}
+function bind(id,fn){
+  document.getElementById(id).addEventListener(
+    "click",function(e){
+      if(e.preventDefault)e.preventDefault();
+      fn();});
+}
+bind("checkout",checkout);
+bind("fail",checkoutFail);
+bind("cancel",checkoutCancel);
+bind("abort",checkoutAbort);
+loadLegs();
+"""
+PAY_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Pay Page</title></head><body>
+<h1>PAYMENT REQUEST</h1><p id="st">waiting</p>
+<p><a id="checkout" href="/pay.html">Checkout</a></p>
+<p><a id="fail" href="/pay.html">Checkout Fail</a></p>
+<p><a id="cancel" href="/pay.html">Checkout Cancel</a></p>
+<p><a id="abort" href="/pay.html">Checkout Abort</a></p>
+<script>
+""" + PAY_JS + """
+</script></body></html>
+"""
+PAY_DEMO_JS = """
+function log(s){console.log("PAYDEMO "+s);}
+function st(s){document.getElementById("st").
+  textContent=s;}
+st("ready - widget USD 10.80");log("ready");
+document.getElementById("buy").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  var pr=new PaymentRequest(
+    [{supportedMethods:"basic-card"}],
+    {displayItems:[{label:"Widget",
+       amount:{currency:"USD",value:"10.00"}},
+      {label:"Tax",
+       amount:{currency:"USD",value:"0.80"}}],
+     shippingOptions:[
+       {id:"std",label:"Standard",
+        amount:{currency:"USD",value:"0.00"},
+        selected:true},
+       {id:"exp",label:"Express",
+        amount:{currency:"USD",value:"5.00"}}],
+     total:{label:"Total",
+       amount:{currency:"USD",value:"10.80"}}},
+    {requestShipping:true,requestPayerName:true,
+     requestPayerEmail:true});
+  pr.onshippingoptionchange=function(ev){
+    ev.updateWith(Promise.resolve(
+      {total:{label:"Total",
+        amount:{currency:"USD",value:"15.80"}}}));
+    log("express selected");
+  };
+  pr.show().then(function(resp){
+    st("processing test card...");
+    log("shown "+resp.methodName);
+    setTimeout(function(){
+      resp.complete("success").then(function(){
+        st("paid USD 15.80 with test card 4242");
+        log("paid");
+      });
+    },600);
+  },function(err){st("cancelled");
+    log("err "+(err&&err.name));});
+ });
+"""
+PAY_DEMO = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Pay Demo</title></head><body>
+<h1>CHECKOUT</h1><p id="st">waiting</p>
+<p>Widget - USD 10.00 + tax 0.80</p>
+<p><a id="buy" href="/pay-demo.html">Buy Now</a></p>
+<script>
+""" + PAY_DEMO_JS + """
+</script></body></html>
+"""
+
 SW_VER = [1]
 SW_JS_V1 = """var V="v1",C="swcache-v1";
 self.addEventListener("install",function(e){
@@ -43124,6 +43382,8 @@ ROUTES = {
     "/clip-demo.html": (200, CLIP_DEMO),
     "/cred.html": (200, CRED_PAGE),
     "/cred-demo.html": (200, CRED_DEMO),
+    "/pay.html": (200, PAY_PAGE),
+    "/pay-demo.html": (200, PAY_DEMO),
     "/notif-demo.html": (200, NOTIF_DEMO),
     "/pwa.html": (200, PWA_PAGE),
     "/pwa-demo.html": (200, PWA_DEMO_PAGE),
