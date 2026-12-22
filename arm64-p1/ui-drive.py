@@ -43322,6 +43322,469 @@ def main_notif():
 
 
 
+def _cred_verify(log_text):
+    """Host-side WebAuthn verification of the guest's
+    attestation + assertions (pure-python P-256)."""
+    import base64 as b64mod
+    import hashlib
+
+    def grab(tag):
+        m = re.search(r"CRED " + tag + r" ([A-Za-z0-9+/=]+)",
+                      log_text)
+        if not m:
+            raise RuntimeError(f"missing CRED {tag} line")
+        return b64mod.b64decode(m.group(1))
+
+    def chal(n):
+        return bytes(((n * 37 + i * 11 + 5) & 255)
+                     for i in range(32))
+
+    def b64url(b):
+        return b64mod.urlsafe_b64encode(b).rstrip(
+            b"=").decode()
+
+    # clientDataJSON checks
+    for tag, n, typ in (("CDJC", 2, "webauthn.create"),
+                        ("CDJG", 3, "webauthn.get"),
+                        ("CDJG3", 7, "webauthn.get")):
+        cdj = grab(tag).decode()
+        want = ('{"type":"%s","challenge":"%s",'
+                '"origin":"http://127.0.0.1:8130",'
+                '"crossOrigin":false}'
+                % (typ, b64url(chal(n))))
+        if cdj != want:
+            raise RuntimeError(f"{tag} mismatch: {cdj!r}")
+
+    # attestationObject CBOR (map fmt/attStmt/authData)
+    att = grab("ATTEST")
+    spki = grab("SPKI")
+    if len(spki) != 91 or spki[26] != 4:
+        raise RuntimeError("SPKI shape wrong")
+    pub = spki[27:]
+    # tiny CBOR reader for the shapes we emit
+    def cbor(buf, off):
+        ib = buf[off]
+        major, ai = ib >> 5, ib & 31
+        off += 1
+        if ai < 24:
+            v = ai
+        elif ai == 24:
+            v = buf[off]
+            off += 1
+        elif ai == 25:
+            v = int.from_bytes(buf[off:off + 2], "big")
+            off += 2
+        else:
+            raise RuntimeError("cbor ai unsupported")
+        if major == 0:
+            return v, off
+        if major == 1:
+            return -1 - v, off
+        if major == 2:
+            return buf[off:off + v], off + v
+        if major == 3:
+            return buf[off:off + v].decode(), off + v
+        if major == 5:
+            d = {}
+            for _ in range(v):
+                k, off = cbor(buf, off)
+                val, off = cbor(buf, off)
+                d[k] = val
+            return d, off
+        raise RuntimeError(f"cbor major {major}")
+
+    obj, end = cbor(att, 0)
+    if end != len(att) or obj.get("fmt") != "none" or \
+            obj.get("attStmt") != {}:
+        raise RuntimeError(f"attestation shape {obj!r}")
+    ad = obj["authData"]
+    rph = hashlib.sha256(b"127.0.0.1").digest()
+    if ad[:32] != rph:
+        raise RuntimeError("attest rpIdHash mismatch")
+    if ad[32] != 0x45:  # UP|UV|AT
+        raise RuntimeError(f"attest flags {ad[32]:#x}")
+    if int.from_bytes(ad[33:37], "big") != 0:
+        raise RuntimeError("attest signCount != 0")
+    if ad[37:53] != b"\x00" * 16:
+        raise RuntimeError("AAGUID not zero")
+    cidlen = int.from_bytes(ad[53:55], "big")
+    if cidlen != 32:
+        raise RuntimeError(f"credId len {cidlen}")
+    cose, cend = cbor(ad, 55 + cidlen)
+    if cend != len(ad):
+        raise RuntimeError("COSE trailing bytes")
+    if cose.get(1) != 2 or cose.get(3) != -7 or \
+            cose.get(-1) != 1:
+        raise RuntimeError(f"COSE head {cose!r}")
+    if cose.get(-2) != pub[:32] or cose.get(-3) != pub[32:]:
+        raise RuntimeError("COSE x/y != SPKI pubkey")
+
+    # ECDSA P-256 verify (pure python)
+    p = (2**256 - 2**224 + 2**192 + 2**96 - 1)
+    a = p - 3
+    n_ord = int(
+        "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84"
+        "F3B9CAC2FC632551", 16)
+    gx = int(
+        "6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0"
+        "F4A13945D898C296", 16)
+    gy = int(
+        "4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECE"
+        "CBB6406837BF51F5", 16)
+
+    def add(P, Q):
+        if P is None:
+            return Q
+        if Q is None:
+            return P
+        x1, y1 = P
+        x2, y2 = Q
+        if x1 == x2 and (y1 + y2) % p == 0:
+            return None
+        if P == Q:
+            lam = (3 * x1 * x1 + a) * pow(2 * y1, -1, p) % p
+        else:
+            lam = (y2 - y1) * pow(x2 - x1, -1, p) % p
+        x3 = (lam * lam - x1 - x2) % p
+        return x3, (lam * (x1 - x3) - y1) % p
+
+    def mul(k, P):
+        R = None
+        while k:
+            if k & 1:
+                R = add(R, P)
+            P = add(P, P)
+            k >>= 1
+        return R
+
+    qx = int.from_bytes(pub[:32], "big")
+    qy = int.from_bytes(pub[32:], "big")
+    for adtag, sigtag, cdtag, want_count in (
+            ("AUTHD", "SIG", "CDJG", 1),
+            ("AUTHD3", "SIG3", "CDJG3", 3)):
+        authd = grab(adtag)
+        sig = grab(sigtag)
+        cdj = grab(cdtag)
+        if authd[:32] != rph or authd[32] != 0x05:
+            raise RuntimeError(f"{adtag} head wrong")
+        cnt = int.from_bytes(authd[33:37], "big")
+        if cnt != want_count:
+            raise RuntimeError(
+                f"{adtag} signCount {cnt} != {want_count}")
+        # DER signature
+        if sig[0] != 0x30 or sig[1] != len(sig) - 2:
+            raise RuntimeError("sig DER head")
+        off = 2
+        vals = []
+        for _ in range(2):
+            if sig[off] != 0x02:
+                raise RuntimeError("sig DER int")
+            ln = sig[off + 1]
+            vals.append(int.from_bytes(
+                sig[off + 2:off + 2 + ln], "big"))
+            off += 2 + ln
+        r, s = vals
+        digest = hashlib.sha256(
+            authd + hashlib.sha256(cdj).digest()).digest()
+        z = int.from_bytes(digest, "big")
+        w = pow(s, -1, n_ord)
+        pt = add(mul(z * w % n_ord, (gx, gy)),
+                 mul(r * w % n_ord, (qx, qy)))
+        if pt is None or pt[0] % n_ord != r:
+            raise RuntimeError(f"{sigtag} ES256 verify FAIL")
+    # conditional assertion signCount 2
+    ad2 = grab("AUTHD2")
+    if int.from_bytes(ad2[33:37], "big") != 2:
+        raise RuntimeError("conditional signCount != 2")
+    return "attestation CBOR + ES256 x2 + counts 0/1/2/3"
+
+
+def main_cred():
+    """CRED-S1: Credential Management + WebAuthn subset.
+
+    Two boots on one fresh 64 MiB disk, proxy :8126 +
+    site :8130:
+    - /cred.html?p=1 load legs: api/uvpaa/conditional,
+      PasswordCredential ctor, store, silent get,
+      preventSilentAccess, error legs (rpId/alg/abort/
+      store/ctors).
+    - Run Cred: optional password get (consent dialog
+      同意) -> passkey create (dialog) -> assertion with
+      allowCredentials (dialog) -> conditional get
+      (dialog) -> excludeCredentials InvalidStateError.
+      Host verifies attestation CBOR/COSE/SPKI and both
+      ES256 signatures from serial base64 lines.
+    - Cancel Cred: create dialog 取消 -> NotAllowedError.
+    - insecure-origin leg not guest-tested: no insecure
+      fixture origin is reachable in this sandbox
+      (127.0.0.2 / 0.0.0.0 via proxy both 502, stated);
+      the secure-context gate is the same code shape as
+      CLIP/NOTIF.
+    - boot2 same disk: UI LOAD cred, silent still
+      blocked, optional get + assertion (signCount 3).
+    Evidence: logs/parallel-cred{,-boot2}-serial.log,
+    results/parallel-cred-{dialog,page}.png.
+    """
+    tag = "parallel-cred"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs", f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "cred-s1",
+                        "cred-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+    cur_log = [log1]
+
+    def log_from(off):
+        try:
+            with open(cur_log[0], "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=180):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 160)
+        off = _log_size(cur_log[0])
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(cur_log[0], off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def no_fails(off, what):
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "CRED " in ln and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{what} failures: {fails}")
+        return chunk
+
+    def tap_link(text):
+        chunk = log_from(0)
+        link = None
+        for ln in chunk.splitlines():
+            if "UI WEB link" in ln and f"t={text}" in ln:
+                mx = re.search(r"y=(\d+) x=(\d+)", ln)
+                if mx:
+                    link = (int(mx.group(2)) + 40,
+                            int(mx.group(1)) + 20)
+        if not link:
+            raise RuntimeError(f"link {text} not found")
+        qmp.tap(*link)
+
+    def dialog_leg(off, kind, accept, what, shot_name=None):
+        if not wait_marker(
+                off, f"UI CRED prompt dialog kind={kind}",
+                60):
+            raise RuntimeError(f"{what}: dialog missing")
+        if shot_name:
+            shot(shot_name)
+        qmp.tap(752 if accept else 328, 1222)
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY (boot1)")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        # leg 1: load legs (store/silent/prevent/errors)
+        off = nav("127.0.0.1:8130/cred.html?p=1",
+                  "Cred Page")
+        if not wait_marker(off, "UI JS log CRED ready1"):
+            raise RuntimeError("ready1 missing")
+        chunk = no_fails(off, "load")
+        for want in ("CRED api=ok", "CRED uvpaa=ok",
+                     "CRED conditional-avail=ok",
+                     "CRED pwctor=ok",
+                     "CRED pw-stored=ok",
+                     "UI CRED pw-store origin="
+                     "http://127.0.0.1:8130",
+                     "CRED pw-silent=ok",
+                     "CRED pw-prevented=ok",
+                     "UI CRED prevent-silent",
+                     "CRED err-rpid=ok",
+                     "CRED err-alg=ok",
+                     "CRED err-store=ok",
+                     "CRED err-pwctor=ok",
+                     "CRED err-pkctor=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        if "CRED err-abort=ok" not in chunk and \
+                "CRED err-abort=skip" not in chunk:
+            raise RuntimeError("err-abort leg missing")
+        steps.append("load legs: store/silent/prevent/"
+                     "errors ok")
+
+        # leg 2: Run Cred (4 consent dialogs)
+        off = _log_size(cur_log[0])
+        tap_link("Run Cred")
+        dialog_leg(off, 1, True, "pw optional")
+        dialog_leg(off, 2, True, "pk create",
+                   shot_name="parallel-cred-dialog")
+        dialog_leg(off, 3, True, "pk assert")
+        dialog_leg(off, 3, True, "pk conditional")
+        if not wait_marker(off, "UI JS log CRED done1",
+                           60):
+            raise RuntimeError("done1 missing")
+        chunk = no_fails(off, "run")
+        for want in ("CRED pw-optional=ok",
+                     "UI CRED pk-store rp=127.0.0.1",
+                     "CRED pk-create=ok",
+                     "CRED pk-resp=ok",
+                     "CRED pk-assert=ok",
+                     "CRED pk-conditional=ok",
+                     "CRED err-exclude=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("run: pw-get/create/assert/"
+                     "conditional/exclude ok")
+        shot("parallel-cred-page")
+
+        # leg 3: cancel dialog
+        off = _log_size(cur_log[0])
+        tap_link("Cancel Cred")
+        dialog_leg(off, 2, False, "pk cancel")
+        if not wait_marker(off,
+                           "UI JS log CRED done-cancel",
+                           60):
+            raise RuntimeError("done-cancel missing")
+        chunk = no_fails(off, "cancel")
+        if "CRED cancel-err=ok" not in chunk or \
+                "UI CRED prompt denied kind=2" not in chunk:
+            raise RuntimeError("cancel markers missing")
+        steps.append("cancel dialog -> NotAllowedError ok")
+
+        # leg 4: boot2 persistence
+        stop_qemu(qemu, qmp)
+        qemu = None
+        cur_log[0] = log2
+        qemu, qmp = start_qemu(log2, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("never READY (boot2)")
+        if not wait_serial("UI LOAD cred pw=1 pk=1", 30,
+                           log2):
+            raise RuntimeError("UI LOAD cred missing")
+        steps.append("boot2: UI LOAD cred pw=1 pk=1")
+        open_home_app(qmp, log2, "browser")
+        time.sleep(0.6)
+        off = nav("127.0.0.1:8130/cred.html?p=2",
+                  "Cred Page")
+        if not wait_marker(off, "UI JS log CRED ready2",
+                           60):
+            raise RuntimeError("ready2 missing")
+        chunk = no_fails(off, "boot2 load")
+        if "CRED boot2-silent-blocked=ok" not in chunk:
+            raise RuntimeError("boot2 silent leg missing")
+        off = _log_size(cur_log[0])
+        tap_link("Run Cred")
+        dialog_leg(off, 1, True, "boot2 pw")
+        dialog_leg(off, 3, True, "boot2 assert")
+        if not wait_marker(off, "UI JS log CRED done2",
+                           60):
+            raise RuntimeError("done2 missing")
+        chunk = no_fails(off, "boot2 run")
+        for want in ("CRED boot2-pw=ok",
+                     "CRED boot2-assert=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"marker {want} missing")
+        steps.append("boot2: pw + assertion persisted ok")
+
+        # host-side crypto verification over both logs
+        with open(log1, encoding="utf-8",
+                  errors="replace") as f:
+            both = f.read()
+        with open(log2, encoding="utf-8",
+                  errors="replace") as f:
+            both += f.read()
+        steps.append("host verify: " + _cred_verify(both))
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for pr in procs:
+            try:
+                pr.terminate()
+            except Exception:
+                pass
+    for s in steps:
+        print("CRED STEP", s)
+    print("UI DRIVE CRED PASS" if rc == 0
+          else "UI DRIVE CRED FAIL")
+    return rc
+
+
 def main_clip():
     """CLIP-S1: Clipboard + Web Share subset.
 
@@ -44412,6 +44875,8 @@ if __name__ == "__main__":
         sys.exit(main_wasm2())
     if len(sys.argv) > 1 and sys.argv[1] == "wasmgc":
         sys.exit(main_wasmgc())
+    if len(sys.argv) > 1 and sys.argv[1] == "cred":
+        sys.exit(main_cred())
     if len(sys.argv) > 1 and sys.argv[1] == "clip":
         sys.exit(main_clip())
     if len(sys.argv) > 1 and sys.argv[1] == "notif":

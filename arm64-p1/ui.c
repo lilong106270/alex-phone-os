@@ -72369,6 +72369,503 @@ static void clip_notes_copy(void)
     draw_notes_editor();
     present();
 }
+/* ==================================================================
+   CRED-S1 host engine: Credential Management + WebAuthn
+   subset.  Per-origin password credentials, passkey
+   records (ES256 private keys in the guest kv store --
+   stated trust domain, same as TOTP secrets; no secure
+   element / biometric on this simulated platform
+   authenticator), preventSilentAccess flags, native
+   consent dialog, password-vault linkage (store mirrors
+   into the vault when it is unlocked; get can read a
+   matching vault entry when unlocked).  JS surface in
+   cred.c.  Passwords / private keys are never logged.
+   ================================================================== */
+#define CRED_PW_MAX 16
+#define CRED_PK_MAX 16
+#define CRED_SILENT_MAX 16
+static struct {
+    int used;
+    char origin[320];
+    char id[128];
+    char name[128];
+    char password[256];
+    char icon[256];
+} g_cred_pw[CRED_PW_MAX];
+static struct {
+    int used;
+    char rp[256];
+    char cred_hex[80];
+    char priv_hex[80];
+    char pub_hex[160];
+    char uh_hex[160];
+    char username[128];
+    int sign_count;
+} g_cred_pk[CRED_PK_MAX];
+static char g_cred_silent[CRED_SILENT_MAX][320];
+static int g_cred_prompt_show;
+static int g_cred_prompt_kind; /* 1 pw-get 2 create 3 assert */
+static char g_cred_prompt_origin[320];
+static char g_cred_prompt_label[160];
+static int g_cred_prompt_result = -2; /* -2 none -1 pend
+                                         1 ok 2 cancel */
+static void cred_sanitize(char *s)
+{
+    int i;
+    for (i = 0; s[i]; i++)
+        if (s[i] == '\t' || s[i] == '\n' || s[i] == '\r')
+            s[i] = ' ';
+}
+static void cred_persist(void)
+{
+    static char buf[8176];
+    int n = 0, i;
+    if (!g_store_ok)
+        return;
+    for (i = 0; i < CRED_PW_MAX; i++) {
+        int m;
+        if (!g_cred_pw[i].used)
+            continue;
+        m = snprintf(buf + n, sizeof buf - (unsigned long)n,
+                     "W\t%s\t%s\t%s\t%s\t%s\n",
+                     g_cred_pw[i].origin, g_cred_pw[i].id,
+                     g_cred_pw[i].name,
+                     g_cred_pw[i].password,
+                     g_cred_pw[i].icon);
+        if (m < 0 || n + m >= (int)sizeof buf)
+            return; /* over quota: keep old state */
+        n += m;
+    }
+    for (i = 0; i < CRED_PK_MAX; i++) {
+        int m;
+        if (!g_cred_pk[i].used)
+            continue;
+        m = snprintf(buf + n, sizeof buf - (unsigned long)n,
+                     "K\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n",
+                     g_cred_pk[i].rp, g_cred_pk[i].cred_hex,
+                     g_cred_pk[i].priv_hex,
+                     g_cred_pk[i].pub_hex,
+                     g_cred_pk[i].uh_hex,
+                     g_cred_pk[i].username,
+                     g_cred_pk[i].sign_count);
+        if (m < 0 || n + m >= (int)sizeof buf)
+            return;
+        n += m;
+    }
+    for (i = 0; i < CRED_SILENT_MAX; i++) {
+        int m;
+        if (!g_cred_silent[i][0])
+            continue;
+        m = snprintf(buf + n, sizeof buf - (unsigned long)n,
+                     "S\t%s\n", g_cred_silent[i]);
+        if (m < 0 || n + m >= (int)sizeof buf)
+            return;
+        n += m;
+    }
+    kv_put("cred", (const u8 *)buf, n);
+}
+/* split a line into up to 8 tab fields in place */
+static int cred_split(char *line, char **f, int maxf)
+{
+    int n = 0;
+    char *p = line;
+    while (n < maxf) {
+        char *tab;
+        f[n++] = p;
+        tab = strchr(p, '\t');
+        if (!tab)
+            break;
+        *tab = 0;
+        p = tab + 1;
+    }
+    return n;
+}
+static void cred_load_all(void)
+{
+    static char buf[8176];
+    const u8 *p;
+    int len, npw = 0, npk = 0;
+    char *line, *save = 0;
+    if (!g_store_ok)
+        return;
+    p = kv_get("cred", &len);
+    if (!p || len <= 0)
+        return;
+    if (len >= (int)sizeof buf)
+        len = (int)sizeof buf - 1;
+    memcpy(buf, p, (unsigned long)len);
+    buf[len] = 0;
+    for (line = buf; line && *line; line = save) {
+        char *nl = strchr(line, '\n');
+        char *f[8];
+        int nf, i;
+        save = nl ? nl + 1 : 0;
+        if (nl)
+            *nl = 0;
+        nf = cred_split(line, f, 8);
+        if (nf >= 6 && f[0][0] == 'W' && !f[0][1]) {
+            for (i = 0; i < CRED_PW_MAX; i++)
+                if (!g_cred_pw[i].used)
+                    break;
+            if (i >= CRED_PW_MAX)
+                continue;
+            g_cred_pw[i].used = 1;
+            web_scopy(g_cred_pw[i].origin, f[1], 320);
+            web_scopy(g_cred_pw[i].id, f[2], 128);
+            web_scopy(g_cred_pw[i].name, f[3], 128);
+            web_scopy(g_cred_pw[i].password, f[4], 256);
+            web_scopy(g_cred_pw[i].icon, f[5], 256);
+            npw++;
+        } else if (nf >= 8 && f[0][0] == 'K' && !f[0][1]) {
+            int sc = 0;
+            const char *q;
+            for (i = 0; i < CRED_PK_MAX; i++)
+                if (!g_cred_pk[i].used)
+                    break;
+            if (i >= CRED_PK_MAX)
+                continue;
+            for (q = f[7]; *q >= '0' && *q <= '9'; q++)
+                sc = sc * 10 + (*q - '0');
+            g_cred_pk[i].used = 1;
+            web_scopy(g_cred_pk[i].rp, f[1], 256);
+            web_scopy(g_cred_pk[i].cred_hex, f[2], 80);
+            web_scopy(g_cred_pk[i].priv_hex, f[3], 80);
+            web_scopy(g_cred_pk[i].pub_hex, f[4], 160);
+            web_scopy(g_cred_pk[i].uh_hex, f[5], 160);
+            web_scopy(g_cred_pk[i].username, f[6], 128);
+            g_cred_pk[i].sign_count = sc;
+            npk++;
+        } else if (nf >= 2 && f[0][0] == 'S' && !f[0][1]) {
+            for (i = 0; i < CRED_SILENT_MAX; i++)
+                if (!g_cred_silent[i][0])
+                    break;
+            if (i < CRED_SILENT_MAX)
+                web_scopy(g_cred_silent[i], f[1], 320);
+        }
+    }
+    if (npw || npk) {
+        u_puts("UI LOAD cred pw=");
+        u_dec((u64)npw);
+        u_puts(" pk=");
+        u_dec((u64)npk);
+        u_putc('\n');
+    }
+}
+static void cred_host_of(const char *origin, char *out,
+                         int cap)
+{
+    const char *p = strstr(origin, "://");
+    int i = 0;
+    p = p ? p + 3 : origin;
+    while (*p && *p != ':' && *p != '/' && i < cap - 1)
+        out[i++] = *p++;
+    out[i] = 0;
+}
+/* vault linkage: mirror a stored web password into the
+   password vault when it is unlocked (ciphertext at
+   rest there), dedup by title+account */
+static void cred_vault_mirror(const char *origin,
+                              const char *id,
+                              const char *password)
+{
+    char host[64];
+    int i;
+    if (!g_vault_keyed)
+        return;
+    cred_host_of(origin, host, sizeof host);
+    for (i = 0; i < g_vault_n; i++) {
+        char t[72], a[72], p[72], n[72];
+        if (vault_entry_plain(i, t, a, p, n) == 0 &&
+            s_eq(t, host) && s_eq(a, id))
+            return; /* already mirrored */
+    }
+    if (g_vault_n >= VAULT_MAX)
+        return;
+    vault_add(host, id, password, "web credential", 0);
+    store_save_vault();
+    u_puts("UI CRED vault-mirror host=");
+    u_puts(host);
+    u_puts(" id=");
+    u_puts(id);
+    u_putc('\n');
+}
+int cred_host_pw_store(const char *origin, const char *id,
+                       const char *name,
+                       const char *password,
+                       const char *icon)
+{
+    int i, slot = -1;
+    for (i = 0; i < CRED_PW_MAX; i++) {
+        if (g_cred_pw[i].used &&
+            s_eq(g_cred_pw[i].origin, origin) &&
+            s_eq(g_cred_pw[i].id, id)) {
+            slot = i;
+            break;
+        }
+        if (!g_cred_pw[i].used && slot < 0)
+            slot = i;
+    }
+    if (slot < 0)
+        return -1;
+    g_cred_pw[slot].used = 1;
+    web_scopy(g_cred_pw[slot].origin, origin, 320);
+    web_scopy(g_cred_pw[slot].id, id, 128);
+    web_scopy(g_cred_pw[slot].name, name ? name : "", 128);
+    web_scopy(g_cred_pw[slot].password, password, 256);
+    web_scopy(g_cred_pw[slot].icon, icon ? icon : "", 256);
+    cred_sanitize(g_cred_pw[slot].origin);
+    cred_sanitize(g_cred_pw[slot].id);
+    cred_sanitize(g_cred_pw[slot].name);
+    cred_sanitize(g_cred_pw[slot].password);
+    cred_sanitize(g_cred_pw[slot].icon);
+    cred_persist();
+    u_puts("UI CRED pw-store origin=");
+    u_puts(origin);
+    u_puts(" id=");
+    u_puts(id);
+    u_putc('\n');
+    cred_vault_mirror(origin, id, password);
+    return 0;
+}
+int cred_host_pw_get(const char *origin, char *id, int idcap,
+                     char *name, int namecap, char *password,
+                     int pwcap, char *icon, int iconcap)
+{
+    int i;
+    for (i = 0; i < CRED_PW_MAX; i++) {
+        if (g_cred_pw[i].used &&
+            s_eq(g_cred_pw[i].origin, origin)) {
+            web_scopy(id, g_cred_pw[i].id, idcap);
+            web_scopy(name, g_cred_pw[i].name, namecap);
+            web_scopy(password, g_cred_pw[i].password,
+                      pwcap);
+            web_scopy(icon, g_cred_pw[i].icon, iconcap);
+            return 1;
+        }
+    }
+    /* vault linkage read: unlocked vault entry whose
+       title is this host */
+    if (g_vault_keyed) {
+        char host[64];
+        cred_host_of(origin, host, sizeof host);
+        for (i = 0; i < g_vault_n; i++) {
+            char t[72], a[72], p[72], n[72];
+            if (vault_entry_plain(i, t, a, p, n) == 0 &&
+                s_eq(t, host)) {
+                web_scopy(id, a, idcap);
+                web_scopy(name, "", namecap);
+                web_scopy(password, p, pwcap);
+                web_scopy(icon, "", iconcap);
+                u_puts("UI CRED vault-read host=");
+                u_puts(host);
+                u_putc('\n');
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+int cred_host_prevent_silent(const char *origin)
+{
+    int i;
+    for (i = 0; i < CRED_SILENT_MAX; i++)
+        if (s_eq(g_cred_silent[i], origin))
+            return 0;
+    for (i = 0; i < CRED_SILENT_MAX; i++)
+        if (!g_cred_silent[i][0]) {
+            web_scopy(g_cred_silent[i], origin, 320);
+            cred_sanitize(g_cred_silent[i]);
+            cred_persist();
+            u_puts("UI CRED prevent-silent origin=");
+            u_puts(origin);
+            u_putc('\n');
+            return 0;
+        }
+    return -1;
+}
+int cred_host_silent_blocked(const char *origin)
+{
+    int i;
+    for (i = 0; i < CRED_SILENT_MAX; i++)
+        if (g_cred_silent[i][0] &&
+            s_eq(g_cred_silent[i], origin))
+            return 1;
+    return 0;
+}
+int cred_host_pk_store(const char *rp, const char *cred_hex,
+                       const char *priv_hex,
+                       const char *pub_hex,
+                       const char *uh_hex,
+                       const char *username)
+{
+    int i, slot = -1;
+    /* discoverable credential: same rp + user handle
+       replaces the old record */
+    for (i = 0; i < CRED_PK_MAX; i++) {
+        if (g_cred_pk[i].used && s_eq(g_cred_pk[i].rp, rp) &&
+            uh_hex[0] && s_eq(g_cred_pk[i].uh_hex, uh_hex)) {
+            slot = i;
+            break;
+        }
+        if (!g_cred_pk[i].used && slot < 0)
+            slot = i;
+    }
+    if (slot < 0)
+        return -1;
+    g_cred_pk[slot].used = 1;
+    web_scopy(g_cred_pk[slot].rp, rp, 256);
+    web_scopy(g_cred_pk[slot].cred_hex, cred_hex, 80);
+    web_scopy(g_cred_pk[slot].priv_hex, priv_hex, 80);
+    web_scopy(g_cred_pk[slot].pub_hex, pub_hex, 160);
+    web_scopy(g_cred_pk[slot].uh_hex, uh_hex, 160);
+    web_scopy(g_cred_pk[slot].username,
+              username ? username : "", 128);
+    cred_sanitize(g_cred_pk[slot].username);
+    g_cred_pk[slot].sign_count = 0;
+    cred_persist();
+    u_puts("UI CRED pk-store rp=");
+    u_puts(rp);
+    u_puts(" user=");
+    u_puts(g_cred_pk[slot].username);
+    u_putc('\n');
+    return 0;
+}
+int cred_host_pk_count(const char *rp)
+{
+    int i, n = 0;
+    for (i = 0; i < CRED_PK_MAX; i++)
+        if (g_cred_pk[i].used && s_eq(g_cred_pk[i].rp, rp))
+            n++;
+    return n;
+}
+int cred_host_pk_get(const char *rp, int idx, char *cred_hex,
+                     int ccap, char *priv_hex, int pcap,
+                     char *pub_hex, int ucap, char *uh_hex,
+                     int hcap, char *username, int ncap,
+                     int *sign_count)
+{
+    int i, n = 0;
+    for (i = 0; i < CRED_PK_MAX; i++) {
+        if (!g_cred_pk[i].used || !s_eq(g_cred_pk[i].rp, rp))
+            continue;
+        if (n++ != idx)
+            continue;
+        web_scopy(cred_hex, g_cred_pk[i].cred_hex, ccap);
+        web_scopy(priv_hex, g_cred_pk[i].priv_hex, pcap);
+        web_scopy(pub_hex, g_cred_pk[i].pub_hex, ucap);
+        web_scopy(uh_hex, g_cred_pk[i].uh_hex, hcap);
+        web_scopy(username, g_cred_pk[i].username, ncap);
+        *sign_count = g_cred_pk[i].sign_count;
+        return 1;
+    }
+    return 0;
+}
+int cred_host_pk_exists(const char *rp, const char *cred_hex)
+{
+    int i;
+    for (i = 0; i < CRED_PK_MAX; i++)
+        if (g_cred_pk[i].used && s_eq(g_cred_pk[i].rp, rp) &&
+            s_eq(g_cred_pk[i].cred_hex, cred_hex))
+            return 1;
+    return 0;
+}
+int cred_host_pk_bump(const char *rp, const char *cred_hex)
+{
+    int i;
+    for (i = 0; i < CRED_PK_MAX; i++)
+        if (g_cred_pk[i].used && s_eq(g_cred_pk[i].rp, rp) &&
+            s_eq(g_cred_pk[i].cred_hex, cred_hex)) {
+            g_cred_pk[i].sign_count++;
+            cred_persist();
+            return g_cred_pk[i].sign_count;
+        }
+    return 0;
+}
+int cred_host_prompt(int kind, const char *origin,
+                     const char *label)
+{
+    g_cred_prompt_kind = kind;
+    web_scopy(g_cred_prompt_origin, origin, 320);
+    web_scopy(g_cred_prompt_label, label ? label : "", 160);
+    g_cred_prompt_show = 1;
+    g_cred_prompt_result = -1;
+    draw_browser();
+    present();
+    u_puts("UI CRED prompt dialog kind=");
+    u_dec((u64)kind);
+    u_puts(" origin=");
+    u_puts(origin);
+    u_putc('\n');
+    return 0;
+}
+int cred_host_prompt_result(void)
+{
+    int r = g_cred_prompt_result;
+    if (r >= 0)
+        g_cred_prompt_result = -2;
+    return r;
+}
+static void cred_draw_prompt(void)
+{
+    const char *title = g_cred_prompt_kind == 2
+                            ? "Passkey 注册"
+                        : g_cred_prompt_kind == 3
+                            ? "Passkey 登录"
+                            : "Credential 登录";
+    fill_round_rect_cov(0, 0, UI_W, UI_H, 0, PX(8, 10, 18),
+                        170);
+    fill_round_rect(NOTIF_DLG_X, NOTIF_DLG_Y, NOTIF_DLG_W,
+                    NOTIF_DLG_H, 36, PX(30, 41, 59));
+    fill_round_rect(NOTIF_DLG_X + 48, NOTIF_DLG_Y + 48, 144,
+                    144, 32, PX(124, 58, 237));
+    draw_text_c(NOTIF_DLG_X + 120, NOTIF_DLG_Y + 84, 3,
+                COL_WHITE, "K");
+    draw_text(NOTIF_DLG_X + 232, NOTIF_DLG_Y + 72, 2,
+              COL_WHITE, title);
+    draw_text(NOTIF_DLG_X + 232, NOTIF_DLG_Y + 150, 1,
+              PX(148, 163, 184), g_cred_prompt_origin);
+    draw_text(NOTIF_DLG_X + 232, NOTIF_DLG_Y + 198, 1,
+              PX(148, 163, 184), g_cred_prompt_label);
+    fill_round_rect(NOTIF_DLG_X + 48, NOTIF_DLG_Y + 272,
+                    380, 100, 24, PX(51, 65, 85));
+    draw_text_c(NOTIF_DLG_X + 48 + 190,
+                NOTIF_DLG_Y + 272 + 32, 1, COL_WHITE,
+                "取消");
+    fill_round_rect(NOTIF_DLG_X + 472, NOTIF_DLG_Y + 272,
+                    380, 100, 24, PX(37, 99, 235));
+    draw_text_c(NOTIF_DLG_X + 472 + 190,
+                NOTIF_DLG_Y + 272 + 32, 1, COL_WHITE,
+                "同意");
+}
+static int cred_prompt_hit(int tx, int ty)
+{
+    int by = NOTIF_DLG_Y + 272;
+    if (!g_cred_prompt_show)
+        return 0;
+    if (ty >= by && ty < by + 100 &&
+        tx >= NOTIF_DLG_X + 472 && tx < NOTIF_DLG_X + 852) {
+        g_cred_prompt_show = 0;
+        g_cred_prompt_result = 1;
+        u_puts("UI CRED prompt granted kind=");
+        u_dec((u64)g_cred_prompt_kind);
+        u_putc('\n');
+        draw_browser();
+        present();
+        return 1;
+    }
+    if (ty >= by && ty < by + 100 &&
+        tx >= NOTIF_DLG_X + 48 && tx < NOTIF_DLG_X + 428) {
+        g_cred_prompt_show = 0;
+        g_cred_prompt_result = 2;
+        u_puts("UI CRED prompt denied kind=");
+        u_dec((u64)g_cred_prompt_kind);
+        u_putc('\n');
+        draw_browser();
+        present();
+        return 1;
+    }
+    return 1; /* modal */
+}
 /* shade card geometry shared by draw + hit */
 #define NOTIF_CARD_Y0 460
 #define NOTIF_CARD_PITCH 216
@@ -74140,6 +74637,9 @@ pwa_page_area:
         clip_draw_prompt();
     if (g_share_show)
         share_draw_sheet();
+    /* CRED-S1: credential consent dialog */
+    if (g_cred_prompt_show)
+        cred_draw_prompt();
 }
 
 /* FORMS-S2: a tap on a dropdown row - a disabled option
@@ -74579,6 +75079,8 @@ static void web_hit(int tx, int ty)
         return; /* CLIP-S1 modal clipboard-read dialog */
     if (share_sheet_hit(tx, ty))
         return; /* CLIP-S1 modal share sheet */
+    if (cred_prompt_hit(tx, ty))
+        return; /* CRED-S1 modal consent dialog */
     if (pwa_prompt_hit(tx, ty))
         return; /* PWA-S1 modal install dialog */
     if (pwa_standalone_hit(tx, ty))
@@ -82265,6 +82767,8 @@ void ui_main(const void *dtb_ptr)
                          notifications (kv "notif") */
     clip_load_all(); /* CLIP-S1: clipboard text + read
                         permissions (kv "clip") */
+    cred_load_all(); /* CRED-S1: password credentials +
+                        passkeys (kv "cred") */
     imgtab_load(); /* SAVEIMG-S1: the saved-image index
                       (no-op without the key) */
     atttab_load(); /* MAIL-S3: the saved-attachment index

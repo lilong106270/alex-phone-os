@@ -2234,6 +2234,13 @@ extern void clip_install(JSContext *ctx, JSRuntime *rt,
 extern void clip_tick(void);
 extern void clip_end_page(void);
 extern void *clip_live_table(int *size);
+/* CRED-S1: Credential Management + WebAuthn (cred.c) */
+extern void cred_install(JSContext *ctx, JSRuntime *rt,
+                         JSValue glob, JSValue nav,
+                         const char *url);
+extern void cred_tick(void);
+extern void cred_end_page(void);
+extern void *cred_live_table(int *size);
 extern void notif_reg_props(JSContext *ctx, JSRuntime *rt,
                             JSValue reg, int ri);
 /* PWA-S1: manifest/install JS surface (pwa.c) */
@@ -20181,6 +20188,9 @@ static void js_install_globals(JSContext *ctx)
         /* CLIP-S1: navigator.clipboard/share/canShare,
            ClipboardItem, document.execCommand subset */
         clip_install(ctx, g_rt, glob, nav, g_js_url);
+        /* CRED-S1: navigator.credentials +
+           PasswordCredential/PublicKeyCredential */
+        cred_install(ctx, g_rt, glob, nav, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -21592,6 +21602,7 @@ void js_end_page(void)
         pwa_end_page(); /* PWA-S1 */
         notif_end_page(); /* NOTIF-S1 */
         clip_end_page(); /* CLIP-S1 */
+        cred_end_page(); /* CRED-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -21683,6 +21694,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* PWA-S1 table, filled at first save */
     { 0, 0 }, /* NOTIF-S1 table, filled at first save */
     { 0, 0 }, /* CLIP-S1 table, filled at first save */
+    { 0, 0 }, /* CRED-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -21696,63 +21708,67 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 
 static int js_live_total(void)
 {
+    int i, off = 0;
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
-    int i, off = 0;
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 10].size);
-    if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
-        js_live_ents[JS_LIVE_NENT - 14].ptr =
-            webgl_live_table(
-                &js_live_ents[JS_LIVE_NENT - 14].size);
-    if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
-        js_live_ents[JS_LIVE_NENT - 13].ptr =
-            wasm_live_table(
-                &js_live_ents[JS_LIVE_NENT - 13].size);
-    if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
-        js_live_ents[JS_LIVE_NENT - 12].ptr =
-            rtc_live_table(
-                &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
+    if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
+        js_live_ents[JS_LIVE_NENT - 12].ptr =
+            rtc_evq_table(
+                &js_live_ents[JS_LIVE_NENT - 12].size);
+    if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
+        js_live_ents[JS_LIVE_NENT - 13].ptr =
+            rtc_live_table(
+                &js_live_ents[JS_LIVE_NENT - 13].size);
+    if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
+        js_live_ents[JS_LIVE_NENT - 14].ptr =
+            wasm_live_table(
+                &js_live_ents[JS_LIVE_NENT - 14].size);
+    if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
+        js_live_ents[JS_LIVE_NENT - 15].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 15].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -22071,6 +22087,8 @@ void js_tick(void)
     notif_tick();
     /* CLIP-S1: read/share settle + clipboardchange */
     clip_tick();
+    /* CRED-S1: consent dialog settle */
+    cred_tick();
     if (g_js_nav_set)
         return;
     for (i = 0; i < JS_MAX_TIMERS && fired < 16; i++) {

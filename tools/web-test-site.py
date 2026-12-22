@@ -32750,6 +32750,289 @@ CLIP_DEMO = """<!DOCTYPE html>
 """
 
 
+
+# CRED-S1 fixture: Credential Management + WebAuthn
+# subset.  /cred.html?p=1 main (store/silent/prevent/
+# error legs on load; Run Cred link: optional password
+# get dialog -> passkey create dialog -> assertion
+# dialog -> conditional dialog -> excludeCredentials
+# reject; Cancel Cred link: create dialog cancelled),
+# ?p=2 boot2 persistence, ?p=insecure via 0.0.0.0,
+# /cred-demo.html video demo.
+CRED_JS = """
+var P=(location.search.match(/p=(\\w+)/)||[])[1]||"1";
+function log(s){console.log("CRED "+s);}
+function ck(n,c){log(n+"="+(c?"ok":"FAIL"));}
+function b64(buf){
+ var u=new Uint8Array(buf),s="";
+ var T="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"+
+   "ghijklmnopqrstuvwxyz0123456789+/";
+ for(var i=0;i<u.length;i+=3){
+  var a=u[i],b=i+1<u.length?u[i+1]:0,
+      c=i+2<u.length?u[i+2]:0;
+  s+=T[a>>2]+T[((a&3)<<4)|(b>>4)]+
+     (i+1<u.length?T[((b&15)<<2)|(c>>6)]:"=")+
+     (i+2<u.length?T[c&63]:"=");
+ }
+ return s;
+}
+function chal(n){
+ var u=new Uint8Array(32);
+ for(var i=0;i<32;i++)u[i]=(n*37+i*11+5)&255;
+ return u;
+}
+var UID=new Uint8Array([1,2,3,4,5,6,7,8]);
+async function errName(p){
+ try{await p;return "none";}catch(e){return e&&e.name;}
+}
+async function loadLegs(){
+ ck("api",!!(navigator.credentials&&
+    navigator.credentials.get&&
+    navigator.credentials.create&&
+    navigator.credentials.store&&
+    navigator.credentials.preventSilentAccess&&
+    window.PasswordCredential&&
+    window.PublicKeyCredential));
+ ck("uvpaa",(await PublicKeyCredential.
+    isUserVerifyingPlatformAuthenticatorAvailable())
+    ===false);
+ ck("conditional-avail",(await PublicKeyCredential.
+    isConditionalMediationAvailable())===true);
+ var pc=new PasswordCredential({id:"alice@example.com",
+   password:"s3cret-42",name:"Alice"});
+ ck("pwctor",pc.id==="alice@example.com"&&
+    pc.password==="s3cret-42"&&pc.type==="password"&&
+    pc instanceof PasswordCredential);
+ await navigator.credentials.store(pc);
+ log("pw-stored=ok");
+ var got=await navigator.credentials.get(
+   {password:true,mediation:"silent"});
+ ck("pw-silent",!!got&&got.id==="alice@example.com"&&
+    got.password==="s3cret-42");
+ await navigator.credentials.preventSilentAccess();
+ var got2=await navigator.credentials.get(
+   {password:true,mediation:"silent"});
+ ck("pw-prevented",got2===null);
+ ck("err-rpid",(await errName(navigator.credentials.
+   create({publicKey:{challenge:chal(1),
+     rp:{id:"evil.example",name:"Evil"},
+     user:{id:UID,name:"alice",displayName:"Alice"},
+     pubKeyCredParams:[{type:"public-key",alg:-7}]}})))
+   ==="SecurityError");
+ ck("err-alg",(await errName(navigator.credentials.
+   create({publicKey:{challenge:chal(1),
+     rp:{name:"Site"},
+     user:{id:UID,name:"alice",displayName:"Alice"},
+     pubKeyCredParams:[{type:"public-key",alg:-257}]}})))
+   ==="NotSupportedError");
+ var ac=(window.AbortController)?new AbortController()
+   :null;
+ if(ac){ac.abort();
+  ck("err-abort",(await errName(navigator.credentials.
+    get({password:true,signal:ac.signal})))
+    ==="AbortError");
+ }else log("err-abort=skip");
+ ck("err-store",(await errName(navigator.credentials.
+   store({id:"x",password:"y"})))
+   ==="NotSupportedError");
+ try{new PasswordCredential({id:"x"});
+   log("err-pwctor=FAIL");
+ }catch(e){ck("err-pwctor",e.name==="TypeError");}
+ try{new PublicKeyCredential();
+   log("err-pkctor=FAIL");
+ }catch(e){ck("err-pkctor",e.name==="TypeError");}
+ log("ready1");
+}
+var credId=null;
+async function runCred(){
+ try{
+  var got=await navigator.credentials.get(
+    {password:true,mediation:"optional"});
+  ck("pw-optional",!!got&&
+     got.password==="s3cret-42");
+  var cred=await navigator.credentials.create(
+    {publicKey:{challenge:chal(2),
+      rp:{name:"Cred Site"},
+      user:{id:UID,name:"alice@example.com",
+            displayName:"Alice"},
+      pubKeyCredParams:[{type:"public-key",alg:-7}],
+      authenticatorSelection:{
+        authenticatorAttachment:"platform",
+        residentKey:"required",
+        userVerification:"preferred"},
+      attestation:"none"}});
+  credId=cred.rawId;
+  ck("pk-create",cred.type==="public-key"&&
+     cred.authenticatorAttachment==="platform"&&
+     cred instanceof PublicKeyCredential&&
+     cred.rawId.byteLength===32&&cred.id.length>20);
+  ck("pk-resp",cred.response.
+     attestationObject.byteLength>100&&
+     cred.response.getPublicKeyAlgorithm()===-7&&
+     cred.response.getPublicKey().byteLength===91&&
+     cred.response.getAuthenticatorData().
+       byteLength>100&&
+     cred.response.getTransports()[0]==="internal");
+  log("ATTEST "+b64(cred.response.attestationObject));
+  log("CDJC "+b64(cred.response.clientDataJSON));
+  log("SPKI "+b64(cred.response.getPublicKey()));
+  var asr=await navigator.credentials.get(
+    {publicKey:{challenge:chal(3),
+      allowCredentials:[{type:"public-key",
+                         id:credId}],
+      userVerification:"preferred"}});
+  ck("pk-assert",asr.type==="public-key"&&
+     asr.response.signature.byteLength>60&&
+     asr.response.authenticatorData.byteLength===37&&
+     new Uint8Array(asr.response.userHandle).
+       length===8);
+  log("AUTHD "+b64(asr.response.authenticatorData));
+  log("SIG "+b64(asr.response.signature));
+  log("CDJG "+b64(asr.response.clientDataJSON));
+  var cond=await navigator.credentials.get(
+    {mediation:"conditional",
+     publicKey:{challenge:chal(4)}});
+  ck("pk-conditional",!!cond&&
+     cond.response.signature.byteLength>60);
+  log("AUTHD2 "+b64(cond.response.authenticatorData));
+  ck("err-exclude",(await errName(navigator.
+    credentials.create({publicKey:{challenge:chal(5),
+      rp:{name:"Cred Site"},
+      user:{id:UID,name:"alice@example.com",
+            displayName:"Alice"},
+      pubKeyCredParams:[{type:"public-key",alg:-7}],
+      excludeCredentials:[{type:"public-key",
+                           id:credId}]}})))
+    ==="InvalidStateError");
+  document.getElementById("st").textContent=
+    "passkey ok alice@example.com";
+  log("done1");
+ }catch(e){
+  log("run-err="+(e&&e.name));
+ }
+}
+async function cancelCred(){
+ var n=await errName(navigator.credentials.create(
+   {publicKey:{challenge:chal(6),
+     rp:{name:"Cred Site"},
+     user:{id:new Uint8Array([9,9,9]),
+           name:"bob",displayName:"Bob"},
+     pubKeyCredParams:[{type:"public-key",alg:-7}]}}));
+ ck("cancel-err",n==="NotAllowedError");
+ log("done-cancel");
+}
+async function boot2(){
+ var got=await navigator.credentials.get(
+   {password:true,mediation:"silent"});
+ ck("boot2-silent-blocked",got===null);
+ log("ready2");
+}
+async function runBoot2(){
+ try{
+  var got=await navigator.credentials.get(
+    {password:true,mediation:"optional"});
+  ck("boot2-pw",!!got&&got.id==="alice@example.com"&&
+     got.password==="s3cret-42");
+  var asr=await navigator.credentials.get(
+    {publicKey:{challenge:chal(7)}});
+  ck("boot2-assert",!!asr&&
+     asr.response.signature.byteLength>60);
+  log("AUTHD3 "+b64(asr.response.authenticatorData));
+  log("SIG3 "+b64(asr.response.signature));
+  log("CDJG3 "+b64(asr.response.clientDataJSON));
+  document.getElementById("st").textContent=
+    "boot2 passkey ok";
+  log("done2");
+ }catch(e){log("boot2-err="+(e&&e.name));}
+}
+async function insecure(){
+ var n=await errName(navigator.credentials.get(
+   {password:true,mediation:"silent"}));
+ ck("insecure-err",n==="NotAllowedError");
+ var n2=await errName(navigator.credentials.store(
+   new PasswordCredential({id:"x",password:"y"})));
+ ck("insecure-store",n2==="NotAllowedError");
+ log("done-insecure");
+}
+document.getElementById("run").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  if(P==="2")runBoot2();else runCred();
+ });
+document.getElementById("cancel").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  cancelCred();
+ });
+if(P==="1")loadLegs();
+else if(P==="2")boot2();
+else if(P==="insecure")insecure();
+"""
+CRED_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Cred Page</title></head><body>
+<h1>CREDENTIALS</h1><p id="st">waiting</p>
+<p><a id="run" href="/cred.html">Run Cred</a></p>
+<p><a id="cancel" href="/cred.html">Cancel Cred</a></p>
+<script>
+""" + CRED_JS + """
+</script></body></html>
+"""
+CRED_DEMO_JS = """
+function log(s){console.log("CREDDEMO "+s);}
+function st(s){document.getElementById("st").
+  textContent=s;}
+st("ready");log("ready");
+var uid=new Uint8Array([1,2,3,4,5,6,7,8]);
+function chal(n){var u=new Uint8Array(32);
+ for(var i=0;i<32;i++)u[i]=(n*37+i*11+5)&255;return u;}
+document.getElementById("store").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  navigator.credentials.store(new PasswordCredential(
+   {id:"alice@example.com",password:"s3cret-42",
+    name:"Alice"})).then(function(){
+     st("password saved for alice@example.com");
+     log("stored");});
+ });
+document.getElementById("create").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  navigator.credentials.create({publicKey:{
+    challenge:chal(2),rp:{name:"Cred Site"},
+    user:{id:uid,name:"alice@example.com",
+          displayName:"Alice"},
+    pubKeyCredParams:[{type:"public-key",alg:-7}],
+    attestation:"none"}}).then(function(c){
+     st("passkey created "+c.id.slice(0,16)+"...");
+     log("created");
+    },function(err){st("create cancelled");
+     log("create-err "+(err&&err.name));});
+ });
+document.getElementById("login").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  navigator.credentials.get({publicKey:{
+    challenge:chal(3)}}).then(function(c){
+     st("passkey login ok signature "+
+        c.response.signature.byteLength+" bytes");
+     log("login-ok");
+    },function(err){st("login cancelled");
+     log("login-err "+(err&&err.name));});
+ });
+"""
+CRED_DEMO = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Cred Demo</title></head><body>
+<h1>CREDENTIALS + PASSKEY</h1><p id="st">waiting</p>
+<p><a id="store" href="/cred-demo.html">Save Password</a></p>
+<p><a id="create" href="/cred-demo.html">Create Passkey</a></p>
+<p><a id="login" href="/cred-demo.html">Passkey Login</a></p>
+<script>
+""" + CRED_DEMO_JS + """
+</script></body></html>
+"""
+
 SW_VER = [1]
 SW_JS_V1 = """var V="v1",C="swcache-v1";
 self.addEventListener("install",function(e){
@@ -42839,6 +43122,8 @@ ROUTES = {
     "/notif.html": (200, NOTIF_PAGE),
     "/clip.html": (200, CLIP_PAGE),
     "/clip-demo.html": (200, CLIP_DEMO),
+    "/cred.html": (200, CRED_PAGE),
+    "/cred-demo.html": (200, CRED_DEMO),
     "/notif-demo.html": (200, NOTIF_DEMO),
     "/pwa.html": (200, PWA_PAGE),
     "/pwa-demo.html": (200, PWA_DEMO_PAGE),
