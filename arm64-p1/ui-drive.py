@@ -46418,6 +46418,291 @@ def main_midi():
     return rc
 
 
+def main_serial():
+    """SERIAL-S1: Web Serial + WebHID subset.
+
+    ALL hardware simulated (stated in picker UI and
+    device names): two virtual serial ports (loopback
+    echo + sensor TEMP reply) and two virtual HID
+    devices (sendReport echoes as inputreport).  One
+    boot, fresh 64 MiB disk, proxy :8126 + site :8130:
+    - /serial.html load legs: api, illegal ctors,
+      HIDInputReportEvent ctor, getPorts/getDevices
+      empty, hid filters-required, serial/hid nomatch,
+      permissions serial/hid prompt.
+    - Serial Run: native picker (pixel-asserted) tap
+      row 0 -> grant + connect event, getInfo,
+      getPorts, open validation errors, open 115200,
+      stream locks + double-lock TypeError, loopback
+      echo, setSignals/getSignals, locked close
+      reject, release + close.
+    - Sensor Run: filtered picker -> sensor port,
+      open 9600, write -> simulated TEMP reply,
+      forget + disconnect event.
+    - Serial Cancel: picker cancel -> NotFoundError.
+    - HID Run: picker -> grant + connect, collections
+      shape, send-while-closed reject, open,
+      sendReport inputreport echo, feature report
+      round-trip, close, forget + disconnect.
+    - HID Cancel: picker cancel -> NotFoundError.
+    Evidence: logs/parallel-serial-serial.log,
+    results/parallel-serial-{picker,page}.png.
+    """
+    tag = "parallel-serial"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs",
+                            f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs",
+                           f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "serial-s1",
+                        "disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        for attempt in range(2):
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.6)
+            type_rich(qmp, "\b" * 160)
+            off = _log_size(log1)
+            type_rich(qmp, typed)
+            qmp.key("ret")
+            try:
+                m = _wait_web_load(log1, off, 90)
+            except RuntimeError:
+                if attempt:
+                    raise
+                open_home_app(qmp, log1, "browser")
+                time.sleep(0.6)
+                continue
+            if m.get("status") != 200:
+                raise RuntimeError(
+                    f"nav {typed}: status "
+                    f"{m.get('status')}")
+            if m.get("title") != title:
+                raise RuntimeError(
+                    f"nav {typed}: title "
+                    f"{m.get('title')!r}")
+            return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def no_fails(off, what):
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "SERIAL " in ln and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{what} failures: {fails}")
+        return chunk
+
+    def tap_link(text):
+        chunk = log_from(0)
+        link = None
+        for ln in chunk.splitlines():
+            if "UI WEB link" in ln and ln.rstrip().endswith(f"t={text}"):
+                mx = re.search(r"y=(\d+) x=(\d+)", ln)
+                if mx:
+                    link = (int(mx.group(2)) + 40,
+                            int(mx.group(1)) + 20)
+        if not link:
+            raise RuntimeError(f"link {text} not found")
+        qmp.tap(*link)
+
+    def picker_leg(link, kind, done, wants, what,
+                   tap=(540, 1040), pixels=False):
+        off = _log_size(log1)
+        tap_link(link)
+        if not wait_marker(
+                off, f"UI WEBUSB picker open kind={kind}",
+                60):
+            raise RuntimeError(f"{what}: picker missing")
+        if pixels:
+            ppm = shot("parallel-serial-picker")
+            sheet_px = ppm_pixel(ppm, 500, 700)
+            tile_px = ppm_pixel(ppm, 180, 632)
+            if sheet_px != (30, 41, 59):
+                raise RuntimeError(
+                    f"picker sheet pixel {sheet_px}")
+            if tile_px != (37, 99, 235):
+                raise RuntimeError(
+                    f"picker tile pixel {tile_px}")
+            steps.append("picker pixels ok")
+        qmp.tap(*tap)
+        if not wait_marker(off, f"UI JS log SERIAL {done}",
+                           90):
+            raise RuntimeError(f"{what}: {done} missing")
+        chunk = no_fails(off, what)
+        for want in wants:
+            if want not in chunk:
+                raise RuntimeError(
+                    f"{what}: marker {want} missing")
+        steps.append(f"{what} ok")
+        return off, chunk
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        off = nav("127.0.0.1:8130/serial.html",
+                  "Serial Page")
+        if not wait_marker(off, "UI JS log SERIAL ready"):
+            raise RuntimeError("ready missing")
+        chunk = no_fails(off, "load")
+        for want in ("SERIAL api=ok",
+                     "SERIAL ctor-illegal=ok",
+                     "SERIAL hidinput-ctor=ok",
+                     "SERIAL ports-empty=ok",
+                     "SERIAL hid-empty=ok",
+                     "SERIAL hid-filters-required=ok",
+                     "SERIAL serial-nomatch=ok",
+                     "SERIAL hid-nomatch=ok",
+                     "SERIAL perm-serial=ok",
+                     "SERIAL perm-hid=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"load marker {want} "
+                                   "missing")
+        steps.append("load legs ok")
+
+        picker_leg(
+            "Serial Run", 4, "done-serial",
+            ("SERIAL grant=ok",
+             "SERIAL connect-event=ok",
+             "SERIAL info=ok",
+             "SERIAL getports=ok",
+             "SERIAL closed-streams=ok",
+             "SERIAL open-bad=ok",
+             "SERIAL open-badbits=ok",
+             "SERIAL open=ok",
+             "SERIAL open-twice=ok",
+             "SERIAL locked=ok",
+             "SERIAL lock-twice=ok",
+             "SERIAL echo=ok",
+             "SERIAL signals=ok",
+             "SERIAL signals-rts=ok",
+             "SERIAL close-locked=ok",
+             "SERIAL unlocked=ok",
+             "SERIAL close=ok"),
+            "serial-run", pixels=True)
+        shot("parallel-serial-page")
+
+        picker_leg(
+            "Sensor Run", 4, "done-sensor",
+            ("SERIAL sensor-grant=ok",
+             "SERIAL sensor-reply=ok",
+             "SERIAL forget-event=ok",
+             "SERIAL forget-ports=ok"),
+            "sensor-run")
+
+        picker_leg(
+            "Serial Cancel", 4, "done-serial-cancel",
+            ("SERIAL cancel=ok",),
+            "serial-cancel", tap=(540, 1760))
+
+        picker_leg(
+            "HID Run", 5, "done-hid",
+            ("SERIAL hid-grant=ok",
+             "SERIAL hid-connect-event=ok",
+             "SERIAL hid-shape=ok",
+             "SERIAL hid-getdevices=ok",
+             "SERIAL hid-send-closed=ok",
+             "SERIAL hid-open=ok",
+             "SERIAL hid-echo=ok",
+             "SERIAL hid-feature=ok",
+             "SERIAL hid-close=ok",
+             "SERIAL hid-forget-event=ok",
+             "SERIAL hid-forget-devices=ok"),
+            "hid-run")
+
+        picker_leg(
+            "HID Cancel", 5, "done-hid-cancel",
+            ("SERIAL hid-cancel=ok",),
+            "hid-cancel", tap=(540, 1760))
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for pr in procs:
+            try:
+                pr.terminate()
+            except Exception:
+                pass
+    for stp in steps:
+        print("STEP", stp)
+    print("UI DRIVE serial", "PASS" if rc == 0 else "FAIL")
+    return rc
+
+
 def main_fileapi():
     """FILEAPI-S1: File System Access + drag and drop
     + input type=file.
@@ -47171,6 +47456,8 @@ if __name__ == "__main__":
         sys.exit(main_fileapi())
     if len(sys.argv) > 1 and sys.argv[1] == "midi":
         sys.exit(main_midi())
+    if len(sys.argv) > 1 and sys.argv[1] == "serial":
+        sys.exit(main_serial())
     if len(sys.argv) > 1 and sys.argv[1] == "cred":
         sys.exit(main_cred())
     if len(sys.argv) > 1 and sys.argv[1] == "clip":

@@ -40,6 +40,7 @@ static void wu_noop_burst(void *arg) { (void)arg; }
 extern int webusb_host_picker(int kind, const char *origin,
                               const char *lines, int mode);
 extern int webusb_host_event(void);
+extern int webusb_host_picker_busy(void);
 
 #define WU_MAX_LISTEN 6
 struct wu_listen { char type[40]; JSValue fn; };
@@ -417,7 +418,7 @@ static JSValue picker_open(JSContext *ctx, int kind,
 {
     JSValue prom, resolving[2];
     int i;
-    if (g_wu.pend_kind)
+    if (g_wu.pend_kind || webusb_host_picker_busy())
         return wu_reject(ctx, "InvalidStateError",
                          "another picker is open");
     prom = JS_NewPromiseCapability(ctx, resolving);

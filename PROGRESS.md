@@ -1,4 +1,4 @@
-# Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-24）
+# Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-23）
 
 **回归（132 模式＝131 驱动含新 xr＋default 门禁，state/xr-s1/run-regress.py 断点续跑、模式间清 /tmp PPM）**：批跑 113/131 PASS＋14 环境单列＋4 FAIL，逐个单跑裁定后 **116 驱动 PASS＋15 环境单列、零未解释 FAIL**（含 default 117 PASS＋15 ENV）。15 环境带签名：css3/css4/css6/css7/css9 openbsd extcss、css5 example 首段、css8/flexprobe/table wikipedia、https status -2、ime search marker、nettiles 无瓦片、sattiles 41/50、search proxy 未起（真页/出口/瓦片上游族），live 单跑 HTTP 429（上游限流已知签名，批内 RemoteDisconnected 同族）。4 FAIL 裁定：polish/video4/video8 单跑全 PASS（nav status/时序），live 环境单列。xr 模式批内 PASS。过程如实记：回归途中 VM 两度换代抹工具链（62/131 处一次），两度恢复（精确 PID 杀 replay apt、清华源 sourcelist 覆盖装 qemu-system-arm/gcc-aarch64-linux-gnu/device-tree-compiler/ipxe-qemu/python3-pil/ffmpeg，核验 QEMU 8.2.2/gcc 13.3.0/dtc 1.7.0）凭 regress.json 断点续跑，全程同一 UI 构建 68950619…。
 

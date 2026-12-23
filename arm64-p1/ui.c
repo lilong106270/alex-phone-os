@@ -74748,7 +74748,7 @@ static int pay_sheet_hit(int tx, int ty)
 #define WU_PICK_W 960
 #define WU_PICK_H 1400
 static int g_wu_show;
-static int g_wu_kind; /* 1 usb 2 bt 3 nfc */
+static int g_wu_kind; /* 1 usb 2 bt 3 nfc 4 serial 5 hid */
 static char g_wu_origin[320];
 static char g_wu_lines[512];
 static int g_wu_event; /* 0 none, 1..n row, -1 cancel */
@@ -74786,6 +74786,10 @@ int webusb_host_picker(int kind, const char *origin,
     u_putc('\n');
     return 0;
 }
+int webusb_host_picker_busy(void)
+{
+    return g_wu_show;
+}
 int webusb_host_event(void)
 {
     int ev = g_wu_event;
@@ -74796,11 +74800,17 @@ static void wu_draw_picker(void)
 {
     const char *title = g_wu_kind == 1 ? "USB Device"
                         : g_wu_kind == 2 ? "Bluetooth"
+                        : g_wu_kind == 4 ? "Serial Port"
+                        : g_wu_kind == 5 ? "HID Device"
                                          : "NFC Tag";
     const char *sub = g_wu_kind == 1
         ? "Simulated gadgets - no real USB"
         : g_wu_kind == 2
         ? "Simulated peripheral - no real radio"
+        : g_wu_kind == 4
+        ? "Simulated ports - no real serial"
+        : g_wu_kind == 5
+        ? "Simulated devices - no real HID"
         : "Simulated tag - no real NFC";
     int rows = wu_pick_rows(), i;
     const char *p = g_wu_lines;
@@ -74813,6 +74823,7 @@ static void wu_draw_picker(void)
     draw_text_c(WU_PICK_X + 120, WU_PICK_Y + 76, 3,
                 COL_WHITE,
                 g_wu_kind == 1 ? "U" : g_wu_kind == 2 ? "B"
+                : g_wu_kind == 4 ? "S" : g_wu_kind == 5 ? "H"
                                                       : "N");
     draw_text(WU_PICK_X + 232, WU_PICK_Y + 64, 2,
               COL_WHITE, title);

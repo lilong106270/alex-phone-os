@@ -34987,6 +34987,351 @@ MIDI_DEMO = """<!DOCTYPE html>
 </script></body></html>
 """
 
+# SERIAL-S1 fixture: Web Serial + WebHID subset.
+# /serial.html load legs + links: Serial Run (picker
+# grant + connect event, getInfo, open validation,
+# stream locks, loopback echo, signals, locked close
+# reject, release + close), Sensor Run (filtered
+# picker, simulated TEMP reply), Serial Cancel
+# (picker cancel -> NotFoundError), HID Run (picker
+# grant + connect, collections, open, sendReport
+# inputreport echo, feature report round-trip, close,
+# forget + disconnect), HID Cancel.  All hardware is
+# simulated (stated in device names).
+# /serial-demo.html video demo.
+SERIAL_JS = """
+function log(s){console.log("SERIAL "+s);}
+function ck(n,c){log(n+"="+(c?"ok":"FAIL"));}
+function st(s){document.getElementById("st").
+  textContent=s.slice(0,30);}
+function throwsName(fn){try{fn();return "none";}
+  catch(e){return e&&e.name;}}
+function enc(s){var a=[];for(var i=0;i<s.length;i++)
+  a.push(s.charCodeAt(i)&255);return new Uint8Array(a);}
+function dec(u){var s="";for(var i=0;i<u.length;i++)
+  s+=String.fromCharCode(u[i]);return s;}
+var connEvents=[];
+if(navigator.serial){
+  navigator.serial.addEventListener("connect",
+    function(e){connEvents.push("serial-connect");
+      log("serial-connect");});
+  navigator.serial.addEventListener("disconnect",
+    function(e){connEvents.push("serial-disconnect");
+      log("serial-disconnect");});
+}
+if(navigator.hid){
+  navigator.hid.addEventListener("connect",
+    function(e){connEvents.push("hid-connect");
+      log("hid-connect");});
+  navigator.hid.addEventListener("disconnect",
+    function(e){connEvents.push("hid-disconnect");
+      log("hid-disconnect");});
+}
+async function loadLegs(){
+  ck("api",!!(navigator.serial&&navigator.hid&&
+    window.Serial&&window.SerialPort&&window.HID&&
+    window.HIDDevice&&window.HIDConnectionEvent&&
+    window.HIDInputReportEvent));
+  ck("ctor-illegal",throwsName(function(){
+    new SerialPort();})==="TypeError"&&
+    throwsName(function(){new HIDDevice();})===
+    "TypeError");
+  var ev=new HIDInputReportEvent("inputreport",
+    {reportId:1,data:new DataView(new ArrayBuffer(2))});
+  ck("hidinput-ctor",ev.type==="inputreport"&&
+    ev.reportId===1&&ev.data.byteLength===2);
+  try{
+    var ports=await navigator.serial.getPorts();
+    ck("ports-empty",ports.length===0);
+    var devs=await navigator.hid.getDevices();
+    ck("hid-empty",devs.length===0);
+  }catch(e){ck("ports-empty",false);}
+  try{
+    await navigator.hid.requestDevice({});
+    ck("hid-filters-required",false);
+  }catch(e){ck("hid-filters-required",
+    e&&e.name==="TypeError");}
+  try{
+    await navigator.serial.requestPort(
+      {filters:[{usbVendorId:0x9999}]});
+    ck("serial-nomatch",false);
+  }catch(e){ck("serial-nomatch",
+    e&&e.name==="NotFoundError");}
+  try{
+    await navigator.hid.requestDevice(
+      {filters:[{vendorId:0x9999}]});
+    ck("hid-nomatch",false);
+  }catch(e){ck("hid-nomatch",
+    e&&e.name==="NotFoundError");}
+  if(navigator.permissions&&navigator.permissions.query){
+    var p=await navigator.permissions.query(
+      {name:"serial"});
+    ck("perm-serial",p.state==="prompt");
+    var p2=await navigator.permissions.query(
+      {name:"hid"});
+    ck("perm-hid",p2.state==="prompt");
+  }
+  log("ready");
+}
+async function serialRun(){
+  try{
+    var port=await navigator.serial.requestPort();
+    ck("grant",port instanceof SerialPort);
+    ck("connect-event",
+      connEvents.indexOf("serial-connect")>=0);
+    var info=port.getInfo();
+    ck("info",info.usbVendorId===0x1209&&
+      info.usbProductId===0x0004);
+    var ports=await navigator.serial.getPorts();
+    ck("getports",ports.length===1&&ports[0]===port);
+    ck("closed-streams",port.readable===null&&
+      port.writable===null);
+    try{await port.open({});ck("open-bad",false);}
+    catch(e){ck("open-bad",e&&e.name==="TypeError");}
+    try{await port.open({baudRate:115200,dataBits:9});
+      ck("open-badbits",false);}
+    catch(e){ck("open-badbits",
+      e&&e.name==="TypeError");}
+    await port.open({baudRate:115200,dataBits:8,
+      stopBits:1,parity:"none",flowControl:"none"});
+    ck("open",!!port.readable&&!!port.writable);
+    try{await port.open({baudRate:9600});
+      ck("open-twice",false);}
+    catch(e){ck("open-twice",
+      e&&e.name==="InvalidStateError");}
+    var reader=port.readable.getReader();
+    var writer=port.writable.getWriter();
+    ck("locked",port.readable.locked===true&&
+      port.writable.locked===true);
+    ck("lock-twice",throwsName(function(){
+      port.readable.getReader();})==="TypeError"&&
+      throwsName(function(){
+        port.writable.getWriter();})==="TypeError");
+    var readP=reader.read();
+    await writer.write(enc("HELLO-SERIAL"));
+    var r=await readP;
+    ck("echo",r.done===false&&
+      dec(r.value)==="HELLO-SERIAL");
+    await port.setSignals({dataTerminalReady:true,
+      requestToSend:false,break:false});
+    var sig=await port.getSignals();
+    ck("signals",sig.clearToSend===false&&
+      sig.dataSetReady===true&&
+      sig.dataCarrierDetect===true&&
+      sig.ringIndicator===false);
+    await port.setSignals({requestToSend:true});
+    sig=await port.getSignals();
+    ck("signals-rts",sig.clearToSend===true);
+    try{await port.close();ck("close-locked",false);}
+    catch(e){ck("close-locked",
+      e&&e.name==="InvalidStateError");}
+    reader.releaseLock();
+    writer.releaseLock();
+    ck("unlocked",port.readable.locked===false&&
+      port.writable.locked===false);
+    await port.close();
+    ck("close",port.readable===null&&
+      port.writable===null);
+    st("done serial");
+    log("done-serial");
+  }catch(e){
+    ck("serial-err",false);
+    log("serial error "+(e&&e.name));
+    log("done-serial");
+  }
+}
+async function sensorRun(){
+  try{
+    var port=await navigator.serial.requestPort(
+      {filters:[{usbVendorId:0x1209,
+                 usbProductId:0x0005}]});
+    ck("sensor-grant",port.getInfo().usbProductId===
+      0x0005);
+    await port.open({baudRate:9600});
+    var reader=port.readable.getReader();
+    var writer=port.writable.getWriter();
+    var readP=reader.read();
+    await writer.write(enc("READ\\n"));
+    var r=await readP;
+    ck("sensor-reply",dec(r.value).indexOf("TEMP=")===0);
+    reader.releaseLock();
+    writer.releaseLock();
+    await port.close();
+    await port.forget();
+    ck("forget-event",
+      connEvents.indexOf("serial-disconnect")>=0);
+    var ports=await navigator.serial.getPorts();
+    ck("forget-ports",
+      ports.every(function(p){return p!==port;}));
+    st("done sensor");
+    log("done-sensor");
+  }catch(e){
+    ck("sensor-err",false);
+    log("sensor error "+(e&&e.name));
+    log("done-sensor");
+  }
+}
+async function serialCancel(){
+  try{
+    await navigator.serial.requestPort();
+    ck("cancel",false);
+  }catch(e){ck("cancel",e&&e.name==="NotFoundError");}
+  st("serial cancel ok");
+  log("done-serial-cancel");
+}
+async function hidRun(){
+  try{
+    var devs=await navigator.hid.requestDevice(
+      {filters:[{vendorId:0x1209}]});
+    ck("hid-grant",devs.length===1&&
+      devs[0] instanceof HIDDevice);
+    var dev=devs[0];
+    ck("hid-connect-event",
+      connEvents.indexOf("hid-connect")>=0);
+    ck("hid-shape",dev.vendorId===0x1209&&
+      dev.productId===0x0006&&
+      dev.productName.indexOf("simulated")>=0&&
+      dev.opened===false&&
+      dev.collections.length===1&&
+      dev.collections[0].usagePage===1&&
+      dev.collections[0].usage===6&&
+      dev.collections[0].inputReports.length===1&&
+      dev.collections[0].outputReports.length===1);
+    var all=await navigator.hid.getDevices();
+    ck("hid-getdevices",all.length===1&&all[0]===dev);
+    try{await dev.sendReport(1,new Uint8Array([1]));
+      ck("hid-send-closed",false);}
+    catch(e){ck("hid-send-closed",
+      e&&e.name==="InvalidStateError");}
+    await dev.open();
+    ck("hid-open",dev.opened===true);
+    var got=null;
+    dev.oninputreport=function(e){got=e;};
+    await dev.sendReport(1,new Uint8Array([0xaa,0xbb]));
+    await new Promise(function(res){
+      setTimeout(res,600);});
+    ck("hid-echo",!!got&&got.reportId===1&&
+      got.data.getUint8(0)===0xaa&&
+      got.data.getUint8(1)===0xbb&&got.device===dev);
+    await dev.sendFeatureReport(2,
+      new Uint8Array([9,8,7]));
+    var feat=await dev.receiveFeatureReport(2);
+    ck("hid-feature",feat.byteLength===3&&
+      feat.getUint8(0)===9&&feat.getUint8(2)===7);
+    await dev.close();
+    ck("hid-close",dev.opened===false);
+    await dev.forget();
+    ck("hid-forget-event",
+      connEvents.indexOf("hid-disconnect")>=0);
+    all=await navigator.hid.getDevices();
+    ck("hid-forget-devices",all.length===0);
+    st("done hid");
+    log("done-hid");
+  }catch(e){
+    ck("hid-err",false);
+    log("hid error "+(e&&e.name));
+    log("done-hid");
+  }
+}
+async function hidCancel(){
+  try{
+    await navigator.hid.requestDevice(
+      {filters:[{vendorId:0x1209}]});
+    ck("hid-cancel",false);
+  }catch(e){ck("hid-cancel",
+    e&&e.name==="NotFoundError");}
+  st("hid cancel ok");
+  log("done-hid-cancel");
+}
+function bind(id,fn){
+  document.getElementById(id).addEventListener(
+    "click",function(e){
+      if(e.preventDefault)e.preventDefault();
+      fn();});
+}
+bind("serial",serialRun);
+bind("sensor",sensorRun);
+bind("serialcancel",serialCancel);
+bind("hid",hidRun);
+bind("hidcancel",hidCancel);
+loadLegs();
+"""
+SERIAL_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Serial Page</title></head><body>
+<h1>WEB SERIAL + WEBHID</h1><p id="st">waiting</p>
+<p>Virtual ports and devices, simulated hardware.</p>
+<p><a id="serial" href="/serial.html">Serial Run</a></p>
+<p><a id="sensor" href="/serial.html">Sensor Run</a></p>
+<p><a id="serialcancel" href="/serial.html">Serial Cancel</a></p>
+<p><a id="hid" href="/serial.html">HID Run</a></p>
+<p><a id="hidcancel" href="/serial.html">HID Cancel</a></p>
+<script>
+""" + SERIAL_JS + """
+</script></body></html>
+"""
+SERIAL_DEMO_JS = """
+function log(s){console.log("SERIALDEMO "+s);}
+function st(s){document.getElementById("st").
+  textContent=s.slice(0,30);}
+function enc(s){var a=[];for(var i=0;i<s.length;i++)
+  a.push(s.charCodeAt(i)&255);return new Uint8Array(a);}
+function dec(u){var s="";for(var i=0;i<u.length;i++)
+  s+=String.fromCharCode(u[i]);return s;}
+var port=null,reader=null,writer=null,dev=null;
+st("ready - serial demo");
+log("ready");
+document.getElementById("connect").addEventListener(
+ "click",async function(e){
+  if(e.preventDefault)e.preventDefault();
+  port=await navigator.serial.requestPort();
+  await port.open({baudRate:115200});
+  reader=port.readable.getReader();
+  writer=port.writable.getWriter();
+  st("serial open 115200 (simulated)");
+  log("connected");
+ });
+document.getElementById("send").addEventListener(
+ "click",async function(e){
+  if(e.preventDefault)e.preventDefault();
+  if(!writer){st("connect first");return;}
+  var readP=reader.read();
+  await writer.write(enc("HELLO-SERIAL"));
+  var r=await readP;
+  st("echo: "+dec(r.value));
+  log("echoed");
+ });
+document.getElementById("hid").addEventListener(
+ "click",async function(e){
+  if(e.preventDefault)e.preventDefault();
+  var devs=await navigator.hid.requestDevice(
+    {filters:[{vendorId:0x1209}]});
+  dev=devs[0];
+  await dev.open();
+  dev.oninputreport=function(ev){
+    st("inputreport "+ev.reportId+" byte "+
+       ev.data.getUint8(0));
+    log("inputreport");
+  };
+  st("hid open: "+dev.productName);
+  log("hid-connected");
+  await dev.sendReport(1,new Uint8Array([0xaa,0xbb]));
+ });
+"""
+SERIAL_DEMO = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Serial Demo</title></head><body>
+<h1>WEB SERIAL + WEBHID</h1><p id="st">waiting</p>
+<p>Virtual serial port and HID device, simulated.</p>
+<p><a id="connect" href="/serial-demo.html">Connect Serial</a></p>
+<p><a id="send" href="/serial-demo.html">Send HELLO</a></p>
+<p><a id="hid" href="/serial-demo.html">Connect HID + Report</a></p>
+<script>
+""" + SERIAL_DEMO_JS + """
+</script></body></html>
+"""
+
+
 SW_VER = [1]
 SW_JS_V1 = """var V="v1",C="swcache-v1";
 self.addEventListener("install",function(e){
@@ -45090,6 +45435,8 @@ ROUTES = {
     "/speech-demo.html": (200, SPEECH_DEMO),
     "/midi.html": (200, MIDI_PAGE),
     "/midi-demo.html": (200, MIDI_DEMO),
+    "/serial.html": (200, SERIAL_PAGE),
+    "/serial-demo.html": (200, SERIAL_DEMO),
     "/notif-demo.html": (200, NOTIF_DEMO),
     "/pwa.html": (200, PWA_PAGE),
     "/pwa-demo.html": (200, PWA_DEMO_PAGE),
