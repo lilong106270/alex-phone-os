@@ -34653,6 +34653,340 @@ DROP HERE</div>
 </script></body></html>
 """
 
+# MIDI-S1 fixture: Web MIDI + Gamepad subset.
+# /midi.html load legs + links: MIDI Run (access,
+# maps, generated notes, loopback echo, scheduled
+# send + clear, invalid/sysex-without-access errors,
+# open/close statechange), Sysex Run (native dialog
+# -> sysexEnabled + sysex echo; on the deny origin
+# the driver cancels -> SecurityError), Pad Run
+# (getGamepads shape, buttons/axes pattern over
+# time, vibration playEffect/reset), Pad Disconnect
+# (simulation hooks + events).  All hardware is
+# simulated (stated in port/pad names).
+# /midi-demo.html video demo.
+MIDI_JS = """
+function log(s){console.log("MIDI "+s);}
+function ck(n,c){log(n+"="+(c?"ok":"FAIL"));}
+function st(s){document.getElementById("st").
+  textContent=s.slice(0,30);}
+function throwsName(fn){try{fn();return "none";}
+  catch(e){return e&&e.name;}}
+var padEvents=[];
+window.addEventListener("gamepadconnected",
+  function(e){padEvents.push("connected");
+    ck("pad-event",!!e.gamepad&&
+      e.gamepad.index===0&&
+      e.gamepad.mapping==="standard");
+    log("pad-connected");});
+window.addEventListener("gamepaddisconnected",
+  function(e){padEvents.push("disconnected");
+    log("pad-disconnected");});
+function loadLegs(){
+  ck("api",!!(navigator.requestMIDIAccess&&
+    navigator.getGamepads&&window.MIDIAccess&&
+    window.MIDIInput&&window.MIDIOutput&&
+    window.MIDIMessageEvent&&
+    window.MIDIConnectionEvent&&window.Gamepad&&
+    window.GamepadEvent));
+  ck("ctor-illegal",throwsName(function(){
+    new MIDIAccess();})==="TypeError"&&
+    throwsName(function(){new Gamepad();})===
+    "TypeError");
+  ck("perf-now",typeof performance!=="undefined"&&
+    performance.now()>=0);
+  var ev=new MIDIMessageEvent("midimessage",
+    {data:new Uint8Array([0x90,60,100])});
+  ck("msgev-ctor",ev.type==="midimessage"&&
+    ev.data.length===3&&ev.data[1]===60);
+  if(navigator.permissions&&navigator.permissions.query){
+    navigator.permissions.query({name:"midi"}).
+      then(function(p){
+        ck("perm-midi",p.state==="granted");
+        return navigator.permissions.query(
+          {name:"midi",sysex:true});
+      }).then(function(p){
+        log("perm-sysex-state "+p.state);
+        log("ready");
+      });
+  }else{log("ready");}
+}
+function midiRun(){
+  var msgs=[];
+  var stateChanges=0;
+  navigator.requestMIDIAccess().then(function(acc){
+    ck("access",acc instanceof MIDIAccess&&
+      acc.sysexEnabled===false);
+    ck("maps",acc.inputs.size===1&&
+      acc.outputs.size===2&&
+      acc.inputs.has("sim-keys-in")&&
+      acc.outputs.has("sim-synth-out")&&
+      !acc.inputs.has("nope"));
+    var inp=acc.inputs.get("sim-keys-in");
+    var out=acc.outputs.get("sim-synth-out");
+    ck("ports",inp instanceof MIDIInput&&
+      out instanceof MIDIOutput&&
+      inp.type==="input"&&out.type==="output"&&
+      inp.state==="connected"&&
+      inp.manufacturer==="AlexSim"&&
+      inp.name.indexOf("simulated")>=0);
+    var keys=[];var kit=acc.outputs.keys();
+    var step;while(!(step=kit.next()).done)
+      keys.push(step.value);
+    var vals=[];acc.inputs.forEach(function(v,k){
+      vals.push(k+":"+(v===inp));});
+    var ents=0;
+    for(var e of acc.outputs)ents++;
+    ck("map-iter",keys.join(",")===
+      "sim-synth-out,sim-thru-out"&&
+      vals.join(",")==="sim-keys-in:true"&&ents===2);
+    acc.onstatechange=function(e){
+      stateChanges++;
+      if(e.port&&e.port.id==="sim-synth-out")
+        log("statechange-out "+
+          e.port.connection);};
+    inp.onmidimessage=function(e){
+      msgs.push({d:[e.data[0],e.data[1],e.data[2]],
+                 t:e.timeStamp});};
+    ck("input-open",inp.connection==="open");
+    var t0=performance.now();
+    out.send([0x90,97,7],t0+2200);
+    out.clear(); /* cancels the scheduled 97 */
+    out.send([0x90,99,7]);
+    out.send(new Uint8Array([0x90,98,7]),
+             performance.now()+900);
+    ck("send-invalid",throwsName(function(){
+      out.send([0x90,60]);})==="TypeError"&&
+      throwsName(function(){
+        out.send([60,100]);})==="TypeError");
+    ck("send-sysex-blocked",throwsName(function(){
+      out.send([0xf0,0x7d,1,0xf7]);})===
+      "InvalidAccessError");
+    out.send([0xb0,7,100,0xc0,5]);
+    setTimeout(function(){
+      var echo99=msgs.some(function(m){
+        return m.d[0]===0x90&&m.d[1]===99;});
+      var early98=msgs.some(function(m){
+        return m.d[1]===98;});
+      ck("echo",echo99);
+      ck("sched-not-early",!early98);
+      var gen=msgs.some(function(m){
+        return m.d[0]===0x90&&m.d[2]===100&&
+          [60,64,67,72].indexOf(m.d[1])>=0;});
+      ck("generated",gen);
+      var multi=msgs.some(function(m){
+        return m.d[0]===0xb0&&m.d[1]===7;})&&
+        msgs.some(function(m){
+          return m.d[0]===0xc0&&m.d[1]===5;});
+      ck("multi",multi);
+      st("midi echo ok");
+    },450);
+    setTimeout(function(){
+      var m98=null,m97=false;
+      msgs.forEach(function(m){
+        if(m.d[1]===98)m98=m;
+        if(m.d[1]===97)m97=true;});
+      ck("sched-arrived",!!m98&&
+        m98.t-t0>=700);
+      ck("clear-cancelled",!m97);
+      out.close().then(function(p){
+        ck("close",p===out&&
+          out.connection==="closed");
+        return out.open();
+      }).then(function(p){
+        ck("reopen",out.connection==="open"&&
+          stateChanges>=2);
+        st("done midi");
+        log("done-midi");
+      });
+    },1800);
+  }).catch(function(e){
+    ck("access-err",false);
+    log("midi error "+(e&&e.name));
+    log("done-midi");
+  });
+}
+function sysexRun(){
+  navigator.requestMIDIAccess({sysex:true}).
+  then(function(acc){
+    ck("sysex-enabled",acc.sysexEnabled===true);
+    var inp=acc.inputs.get("sim-keys-in");
+    var out=acc.outputs.get("sim-synth-out");
+    var got=null;
+    inp.onmidimessage=function(e){
+      if(e.data[0]===0xf0)got=e.data;};
+    out.send([0xf0,0x7d,0x01,0x02,0xf7]);
+    setTimeout(function(){
+      ck("sysex-echo",!!got&&got.length===5&&
+        got[1]===0x7d&&got[4]===0xf7);
+      if(navigator.permissions){
+        navigator.permissions.query(
+          {name:"midi",sysex:true}).then(function(p){
+          ck("perm-sysex-granted",
+             p.state==="granted");
+          st("done sysex");
+          log("done-sysex");
+        });
+      }else log("done-sysex");
+    },500);
+  }).catch(function(e){
+    ck("sysex-err",e&&e.name==="SecurityError");
+    st("sysex denied");
+    log("done-sysex-deny");
+  });
+}
+function padRun(){
+  var pads=navigator.getGamepads();
+  ck("pad-list",pads.length===4&&!!pads[0]&&
+    pads[1]===null);
+  var p=pads[0];
+  ck("pad-shape",p instanceof Gamepad&&
+    p.connected===true&&p.index===0&&
+    p.mapping==="standard"&&
+    p.buttons.length===17&&p.axes.length===4&&
+    p.id.indexOf("simulated")>=0&&
+    !!p.vibrationActuator);
+  var b0first=p.buttons[0].pressed;
+  var axfirst=p.axes[0];
+  var seenToggle=false,seenAxis=false;
+  var iv=setInterval(function(){
+    var q=navigator.getGamepads()[0];
+    if(!q)return;
+    if(q.buttons[0].pressed!==b0first)
+      seenToggle=true;
+    if(Math.abs(q.axes[0]-axfirst)>0.3)
+      seenAxis=true;
+  },150);
+  setTimeout(function(){
+    clearInterval(iv);
+    ck("pad-buttons",seenToggle);
+    ck("pad-axes",seenAxis);
+    var act=navigator.getGamepads()[0].
+      vibrationActuator;
+    act.playEffect("dual-rumble",
+      {duration:300,strongMagnitude:0.8,
+       weakMagnitude:0.4}).then(function(r){
+      ck("vibrate",r==="complete");
+      return act.playEffect("bogus",{duration:10});
+    }).then(function(){
+      ck("vibrate-bad",false);
+      log("done-pad");
+    }).catch(function(e){
+      ck("vibrate-bad",e&&e.name==="TypeError");
+      act.reset().then(function(r){
+        ck("vibrate-reset",r==="complete");
+        st("done pad");
+        log("done-pad");
+      });
+    });
+  },1700);
+}
+function padDisconnect(){
+  navigator.__alexSimulateGamepadDisconnect();
+  setTimeout(function(){
+    ck("pad-gone",
+       navigator.getGamepads()[0]===null&&
+       padEvents.indexOf("disconnected")>=0);
+    navigator.__alexSimulateGamepadConnect();
+    setTimeout(function(){
+      var p=navigator.getGamepads()[0];
+      ck("pad-back",!!p&&p.connected===true);
+      st("done pad disconnect");
+      log("done-pad-disc");
+    },300);
+  },300);
+}
+function bind(id,fn){
+  document.getElementById(id).addEventListener(
+    "click",function(e){
+      if(e.preventDefault)e.preventDefault();
+      fn();});
+}
+bind("midi",midiRun);
+bind("sysex",sysexRun);
+bind("pad",padRun);
+bind("paddisc",padDisconnect);
+loadLegs();
+"""
+MIDI_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>MIDI Page</title></head><body>
+<h1>WEB MIDI + GAMEPAD</h1><p id="st">waiting</p>
+<p>Virtual ports and pad, simulated hardware.</p>
+<p><a id="midi" href="/midi.html">MIDI Run</a></p>
+<p><a id="sysex" href="/midi.html">Sysex Run</a></p>
+<p><a id="pad" href="/midi.html">Pad Run</a></p>
+<p><a id="paddisc" href="/midi.html">Pad Disconnect</a></p>
+<p><a id="denyorigin" href="http://127.0.0.1:8131/midi.html">Deny Origin</a></p>
+<script>
+""" + MIDI_JS + """
+</script></body></html>
+"""
+MIDI_DEMO_JS = """
+function log(s){console.log("MIDIDEMO "+s);}
+function st(s){document.getElementById("st").
+  textContent=s.slice(0,30);}
+var acc=null,out=null;
+st("ready - midi demo");
+log("ready");
+window.addEventListener("gamepadconnected",
+  function(e){st("pad connected (simulated)");
+    log("pad-connected");});
+document.getElementById("connect").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  navigator.requestMIDIAccess().then(function(a){
+    acc=a;
+    out=a.outputs.get("sim-synth-out");
+    var inp=a.inputs.get("sim-keys-in");
+    inp.onmidimessage=function(ev){
+      st("note "+ev.data[1]+" vel "+ev.data[2]);};
+    st("midi connected: 1 in, 2 out");
+    log("connected");
+  });
+ });
+document.getElementById("play").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  if(!out){st("connect first");return;}
+  var notes=[60,64,67,72,67,64];
+  var t0=performance.now();
+  for(var i=0;i<notes.length;i++){
+    out.send([0x90,notes[i],100],t0+i*350);
+    out.send([0x80,notes[i],0],t0+i*350+300);
+  }
+  st("playing arpeggio");
+  log("played");
+ });
+document.getElementById("pad").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  var p=navigator.getGamepads()[0];
+  if(!p){st("no pad");return;}
+  st("pad btn0="+p.buttons[0].pressed+
+     " axis0="+p.axes[0].toFixed(2));
+  log("pad-read");
+  p.vibrationActuator.playEffect("dual-rumble",
+    {duration:400,strongMagnitude:1,
+     weakMagnitude:0.5}).then(function(r){
+    st("vibration "+r);
+    log("vibrated");
+  });
+ });
+"""
+MIDI_DEMO = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>MIDI Demo</title></head><body>
+<h1>WEB MIDI + GAMEPAD</h1><p id="st">waiting</p>
+<p>Virtual MIDI ports and pad, simulated.</p>
+<p><a id="connect" href="/midi-demo.html">Connect MIDI</a></p>
+<p><a id="play" href="/midi-demo.html">Play Notes</a></p>
+<p><a id="pad" href="/midi-demo.html">Read Pad + Vibrate</a></p>
+<script>
+""" + MIDI_DEMO_JS + """
+</script></body></html>
+"""
+
 SW_VER = [1]
 SW_JS_V1 = """var V="v1",C="swcache-v1";
 self.addEventListener("install",function(e){
@@ -44754,6 +45088,8 @@ ROUTES = {
     "/fileapi.html": (200, FILEAPI_PAGE),
     "/fileapi-demo.html": (200, FILEAPI_DEMO),
     "/speech-demo.html": (200, SPEECH_DEMO),
+    "/midi.html": (200, MIDI_PAGE),
+    "/midi-demo.html": (200, MIDI_DEMO),
     "/notif-demo.html": (200, NOTIF_DEMO),
     "/pwa.html": (200, PWA_PAGE),
     "/pwa-demo.html": (200, PWA_DEMO_PAGE),

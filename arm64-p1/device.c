@@ -78,6 +78,7 @@ extern int notif_host_permission(const char *origin);
 /* CLIP-S1: clipboard-read per-origin store (ui.c) */
 extern int clip_host_read_perm(const char *origin);
 extern int speech_host_mic_perm(const char *origin);
+extern int midi_host_sysex_perm(const char *origin);
 
 #define DEV_MAX_WATCH 8
 #define DEV_MAX_PEND 8
@@ -893,7 +894,9 @@ dev_perm_states[] = {
                                            simulated
                                            recognition,
                                            live below */
-    { "midi", "denied" },
+    { "midi", "prompt" },       /* MIDI-S1: virtual
+                                   ports; sysex state
+                                   live below */
     { "background-sync", "denied" },
     { "storage-access", "prompt" },
     { "window-management", "prompt" },
@@ -962,6 +965,26 @@ static JSValue dev_perm_query(JSContext *ctx,
                 state = mp == 1 ? "granted"
                         : mp == 2 ? "denied"
                                   : "prompt";
+            }
+            /* MIDI-S1: plain midi access is granted in
+               a secure context (virtual ports, no
+               prompt); {name:"midi", sysex:true}
+               reflects the real per-origin sysex store */
+            if (!strcmp(name, "midi")) {
+                JSValue sx = JS_GetPropertyStr(
+                    ctx, argv[0], "sysex");
+                int want_sysex = JS_ToBool(ctx, sx);
+                JS_FreeValue(ctx, sx);
+                if (!g_dev.secure)
+                    state = "denied";
+                else if (want_sysex) {
+                    int mp = midi_host_sysex_perm(
+                        g_dev.origin);
+                    state = mp == 1 ? "granted"
+                            : mp == 2 ? "denied"
+                                      : "prompt";
+                } else
+                    state = "granted";
             }
             st = JS_NewObject(ctx);
             dev_set_str(ctx, st, "name", name);

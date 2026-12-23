@@ -73364,6 +73364,201 @@ static int speech_prompt_hit(int tx, int ty)
     }
     return 1; /* modal */
 }
+
+/* ==================================================================
+   MIDI-S1 host engine: sysex permission store + native
+   dialog for the SIMULATED Web MIDI subset (JS surface
+   + virtual ports/gamepad in midi.c).  There is no
+   real MIDI device or gamepad - ports are virtual and
+   send() loops back into the virtual input (stated);
+   real hardware is real-device work.  Sysex permission
+   is per-origin, persisted in kv "midi" (speech form).
+   ================================================================== */
+#define MIDI_PERM_MAX 16
+static struct {
+    int used, state; /* 1 granted 2 denied */
+    char origin[320];
+} g_midi_perms[MIDI_PERM_MAX];
+static int g_midi_prompt_show;
+static char g_midi_prompt_origin[320];
+static int g_midi_prompt_result = -2; /* -2 none
+    -1 pending 1 granted 2 denied */
+static void midi_marker2(const char *a, const char *b)
+{
+    u_puts("UI MIDI ");
+    u_puts(a);
+    u_puts(b);
+    u_putc('\n');
+}
+static int midi_perm_find(const char *origin)
+{
+    int i;
+    for (i = 0; i < MIDI_PERM_MAX; i++)
+        if (g_midi_perms[i].used &&
+            !strcmp(g_midi_perms[i].origin, origin))
+            return i;
+    return -1;
+}
+static void midi_persist(void)
+{
+    static char buf[8176];
+    int n = 0, i;
+    if (!g_store_ok)
+        return;
+    for (i = 0; i < MIDI_PERM_MAX; i++) {
+        int m;
+        if (!g_midi_perms[i].used)
+            continue;
+        m = snprintf(buf + n, sizeof buf - (unsigned long)n,
+                     "P\t%s\t%d\n",
+                     g_midi_perms[i].origin,
+                     g_midi_perms[i].state);
+        if (m < 0 || n + m >= (int)sizeof buf)
+            return;
+        n += m;
+    }
+    kv_put("midi", (const u8 *)buf, n);
+}
+static void midi_load_all(void)
+{
+    static char buf[8176];
+    const u8 *p;
+    int len, nperm = 0;
+    char *line, *save = 0;
+    if (!g_store_ok)
+        return;
+    p = kv_get("midi", &len);
+    if (!p || len <= 0)
+        return;
+    if (len >= (int)sizeof buf)
+        len = (int)sizeof buf - 1;
+    memcpy(buf, p, (unsigned long)len);
+    buf[len] = 0;
+    for (line = buf; line && *line; line = save) {
+        char *nl = strchr(line, '\n');
+        save = nl ? nl + 1 : 0;
+        if (nl)
+            *nl = 0;
+        if (line[0] == 'P' && line[1] == '\t') {
+            char *tab = strchr(line + 2, '\t');
+            int i;
+            if (!tab)
+                continue;
+            *tab = 0;
+            for (i = 0; i < MIDI_PERM_MAX; i++)
+                if (!g_midi_perms[i].used)
+                    break;
+            if (i < MIDI_PERM_MAX) {
+                g_midi_perms[i].used = 1;
+                g_midi_perms[i].state =
+                    tab[1] == '1' ? 1 : 2;
+                web_scopy(g_midi_perms[i].origin,
+                          line + 2, 320);
+                nperm++;
+            }
+        }
+    }
+    if (nperm) {
+        u_puts("UI LOAD midi perms=");
+        u_dec((u64)nperm);
+        u_putc('\n');
+    }
+}
+int midi_host_sysex_perm(const char *origin)
+{
+    int i = midi_perm_find(origin);
+    return i >= 0 ? g_midi_perms[i].state : 0;
+}
+static void midi_perm_set(const char *origin, int state)
+{
+    int i = midi_perm_find(origin);
+    if (i < 0)
+        for (i = 0; i < MIDI_PERM_MAX; i++)
+            if (!g_midi_perms[i].used)
+                break;
+    if (i >= MIDI_PERM_MAX)
+        return;
+    g_midi_perms[i].used = 1;
+    g_midi_perms[i].state = state;
+    web_scopy(g_midi_perms[i].origin, origin, 320);
+    midi_persist();
+}
+int midi_host_sysex_request(const char *origin)
+{
+    int p = midi_host_sysex_perm(origin);
+    if (p != 0) {
+        g_midi_prompt_result = p;
+        return p;
+    }
+    web_scopy(g_midi_prompt_origin, origin, 320);
+    g_midi_prompt_show = 1;
+    g_midi_prompt_result = -1;
+    draw_browser();
+    present();
+    midi_marker2("prompt dialog origin=", origin);
+    return -1;
+}
+int midi_host_sysex_result(void)
+{
+    int r = g_midi_prompt_result;
+    if (r >= 0)
+        g_midi_prompt_result = -2;
+    return r;
+}
+static void midi_draw_prompt(void)
+{
+    fill_round_rect_cov(0, 0, UI_W, UI_H, 0, PX(8, 10, 18),
+                        170);
+    fill_round_rect(NOTIF_DLG_X, NOTIF_DLG_Y, NOTIF_DLG_W,
+                    NOTIF_DLG_H, 36, PX(30, 41, 59));
+    fill_round_rect(NOTIF_DLG_X + 48, NOTIF_DLG_Y + 48, 144,
+                    144, 32, PX(234, 88, 12));
+    draw_text_c(NOTIF_DLG_X + 120, NOTIF_DLG_Y + 84, 3,
+                COL_WHITE, "M");
+    draw_text(NOTIF_DLG_X + 232, NOTIF_DLG_Y + 72, 2,
+              COL_WHITE, "MIDI Sysex");
+    draw_text(NOTIF_DLG_X + 232, NOTIF_DLG_Y + 150, 1,
+              PX(148, 163, 184), g_midi_prompt_origin);
+    fill_round_rect(NOTIF_DLG_X + 48, NOTIF_DLG_Y + 272,
+                    380, 100, 24, PX(51, 65, 85));
+    draw_text_c(NOTIF_DLG_X + 48 + 190,
+                NOTIF_DLG_Y + 272 + 32, 1, COL_WHITE,
+                "取消");
+    fill_round_rect(NOTIF_DLG_X + 472, NOTIF_DLG_Y + 272,
+                    380, 100, 24, PX(37, 99, 235));
+    draw_text_c(NOTIF_DLG_X + 472 + 190,
+                NOTIF_DLG_Y + 272 + 32, 1, COL_WHITE,
+                "同意");
+}
+static int midi_prompt_hit(int tx, int ty)
+{
+    int by = NOTIF_DLG_Y + 272;
+    if (!g_midi_prompt_show)
+        return 0;
+    if (ty >= by && ty < by + 100 &&
+        tx >= NOTIF_DLG_X + 472 && tx < NOTIF_DLG_X + 852) {
+        g_midi_prompt_show = 0;
+        midi_perm_set(g_midi_prompt_origin, 1);
+        g_midi_prompt_result = 1;
+        midi_marker2("prompt granted origin=",
+                     g_midi_prompt_origin);
+        draw_browser();
+        present();
+        return 1;
+    }
+    if (ty >= by && ty < by + 100 &&
+        tx >= NOTIF_DLG_X + 48 && tx < NOTIF_DLG_X + 428) {
+        g_midi_prompt_show = 0;
+        midi_perm_set(g_midi_prompt_origin, 2);
+        g_midi_prompt_result = 2;
+        midi_marker2("prompt denied origin=",
+                     g_midi_prompt_origin);
+        draw_browser();
+        present();
+        return 1;
+    }
+    return 1; /* modal */
+}
 /* ==================================================================
    FILEAPI-S1 host engine: the shared user file area +
    native file picker + permission dialog for the File
@@ -76935,6 +77130,9 @@ pwa_page_area:
     /* SPEECH-S1: microphone permission dialog */
     if (g_speech_prompt_show)
         speech_draw_prompt();
+    /* MIDI-S1: sysex permission dialog */
+    if (g_midi_prompt_show)
+        midi_draw_prompt();
     /* FILEAPI-S1: file picker + permission dialog */
     if (g_fa_show)
         fa_draw_picker();
@@ -77404,6 +77602,8 @@ static void web_hit(int tx, int ty)
         return; /* WEBUSB-S1 modal device picker */
     if (speech_prompt_hit(tx, ty))
         return; /* SPEECH-S1 modal mic dialog */
+    if (midi_prompt_hit(tx, ty))
+        return; /* MIDI-S1 modal sysex dialog */
     if (fa_picker_hit(tx, ty))
         return; /* FILEAPI-S1 modal file picker */
     if (fa_perm_hit(tx, ty))
@@ -85166,6 +85366,8 @@ void ui_main(const void *dtb_ptr)
     fa_load_all(); /* FILEAPI-S1: shared files + grants */
     speech_load_all(); /* SPEECH-S1: microphone
                           permissions (kv "speech") */
+    midi_load_all(); /* MIDI-S1: sysex permissions
+                        (kv "midi") */
     imgtab_load(); /* SAVEIMG-S1: the saved-image index
                       (no-op without the key) */
     atttab_load(); /* MAIL-S3: the saved-attachment index
