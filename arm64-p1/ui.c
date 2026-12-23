@@ -12047,6 +12047,28 @@ static void dl_region_init(void);
 static void dltab_load(void);
 static int dltab_save(void);
 static void dl_files_resume(int idx);
+/* FILEAPI-S1: shared file area (engine further down) */
+int fa_files_count(void);
+int fa_files_row(int idx, char *out, int cap, int *size);
+int fa_host_picker(int mode, const char *origin,
+                   const char *start_dir,
+                   const char *suggested,
+                   const char *exts, int multiple,
+                   int rw);
+int fa_host_picker_event(char *paths, int cap);
+int fa_host_read(const char *path, u8 *out, int cap);
+static void ws_origin(char *out, int cap);
+extern int js_dom_drag_start(int node, int x, int y);
+extern void js_dom_drag_move(int target, int x, int y);
+extern void js_dom_drag_end(int target, int x, int y);
+extern void js_dom_drop_files(int node,
+                              const char *paths,
+                              int x, int y);
+static int g_fa_input_field = -1;
+static int g_fa_drop_node = -1, g_fa_drop_x, g_fa_drop_y;
+static int g_fa_press_node = -1, g_fa_press_drag = -1;
+static u64 g_fa_press_ms;
+static int g_fa_dragging, g_fa_swallow_tap;
 /* block layer (defined with the store, further down) */
 static int blk_read(u64 sector, int nsec, u8 *buf);
 static int blk_write(u64 sector, int nsec, const u8 *buf);
@@ -18181,7 +18203,8 @@ static int files_cat_count(int cat)
         return g_att_n; /* MAIL-S3: saved attachments */
     if (cat == 5)
         return g_dl_n; /* DL-S2: download records */
-    return g_notes_n;
+    /* FILEAPI-S1: documents = notes + shared files */
+    return g_notes_n + fa_files_count();
 }
 /* PERSIST-S2: the entry shown in the store detail view
    (g_files_view == 7 since DL-S2 added the download
@@ -18319,7 +18342,7 @@ static void draw_files_list(void)
             draw_text(100, y + 92, 1, PX(148, 163, 184), sz);
         }
     } else {
-        if (g_notes_n == 0)
+        if (g_notes_n == 0 && fa_files_count() == 0)
             draw_text_c(UI_W / 2, 800, 2, PX(148, 163, 184),
                         "无文档");
         for (i = 0; i < g_notes_n; i++) {
@@ -18333,6 +18356,27 @@ static void draw_files_list(void)
             s_cat_int(sz, g_notes_len[i]);
             s_cat(sz, " 字节");
             draw_text(100, y + 92, 1, PX(148, 163, 184), sz);
+        }
+        /* FILEAPI-S1: shared user files after the notes */
+        for (i = 0; i < fa_files_count(); i++) {
+            int y = FILES_SUB_Y0 +
+                    (g_notes_n + i) * FILES_SUB_PITCH;
+            char path[256];
+            int fsz = 0;
+            if (y + FILES_SUB_H > 2320)
+                break;
+            if (fa_files_row(i, path, (int)sizeof path,
+                             &fsz) != 0)
+                break;
+            fill_round_rect(60, y, UI_W - 120, FILES_SUB_H,
+                            24, PX(30, 38, 70));
+            draw_text_trunc(100, y + 30, 2, COL_WHITE,
+                            path, UI_W - 200);
+            s_copy(sz, "");
+            s_cat_int(sz, fsz);
+            s_cat(sz, " 字节 · 共享文件");
+            draw_text(100, y + 92, 1, PX(148, 163, 184),
+                      sz);
         }
     }
 }
@@ -18490,6 +18534,16 @@ static void files_hit(int tx, int ty)
                 u_puts(istxt ? " kind=text\n" : " kind=bin\n");
                 draw_files_detail();
                 present();
+            } else if (cat == 2 && i >= g_notes_n) {
+                char path[256];
+                int fsz = 0;
+                fa_files_row(i - g_notes_n, path,
+                             (int)sizeof path, &fsz);
+                u_puts("UI FILES shared path=");
+                u_puts(path);
+                u_puts(" len=");
+                u_dec((u64)fsz);
+                u_putc('\n');
             } else {
                 int reg = resolve_app("notes");
                 u_puts("UI FILES jump notes i=");
@@ -22284,6 +22338,7 @@ static char g_web_savemsg[80]; /* save outcome line for the
 #define FT_AREA 5
 #define FT_SELECT 6
 #define FT_RADIO 7 /* FORMS-S2: group-exclusive radio */
+#define FT_FILE 8 /* FILEAPI-S1: file input, native picker */
 /* FORMS-S2: the option pool behind every select field.
    Options beyond the pool are dropped at parse time (the
    select still works with the ones that fit - the cap is
@@ -22297,6 +22352,8 @@ struct web_opt {
 struct web_form {
     char action[WEB_URL_MAX]; /* resolved at parse time */
     int method;               /* 0 GET, 1 POST */
+    int enctype; /* FILEAPI-S1: 0 urlencoded,
+                    1 multipart/form-data */
 };
 struct web_field {
     int form;    /* web_forms index, -1 = outside any form */
@@ -22337,6 +22394,11 @@ struct web_field {
        the control itself. -1 = no author value, the
        historical fixed widget colours stand. */
     int css_bg, css_bc, css_bw, css_color;
+    /* FILEAPI-S1: file input state */
+    char accept[64];
+    int multiple;
+    char fpaths[4][128]; /* chosen shared-area paths */
+    int nfiles;
 };
 static struct web_form web_forms[WEB_MAXFORMS];
 static int g_web_nforms;
@@ -47684,6 +47746,13 @@ static void web_field_block(int fi)
         web_cat(txt, &n, (int)sizeof txt, "=");
         web_cat(txt, &n, (int)sizeof txt, F->disp);
         break;
+    case FT_FILE:
+        web_cat(txt, &n, (int)sizeof txt, F->name);
+        web_cat(txt, &n, (int)sizeof txt,
+                F->nfiles ? "=" : "=[Choose File]");
+        if (F->nfiles)
+            web_cat(txt, &n, (int)sizeof txt, F->value);
+        break;
     case FT_PASS:
         web_cat(txt, &n, (int)sizeof txt, F->name);
         web_cat(txt, &n, (int)sizeof txt, "=");
@@ -50486,6 +50555,15 @@ void dom_field_set_value(int fi, const char *val)
     if (fi < 0 || fi >= g_web_nfields)
         return;
     F = &web_fields[fi];
+    if (F->type == FT_FILE) {
+        /* FILEAPI-S1: only "" clears a file input */
+        if (!val[0]) {
+            F->nfiles = 0;
+            F->value[0] = 0;
+        }
+        dom_note_mutation();
+        return;
+    }
     if (F->type == FT_SELECT) {
         /* FORMS-S2: setting a select's value selects the
            matching option (or clears the selection) */
@@ -50501,6 +50579,24 @@ void dom_field_set_value(int fi, const char *val)
             dom_set_attr(F->node, "value", F->value);
     }
     dom_note_mutation();
+}
+int dom_field_type(int fi)
+{
+    if (fi < 0 || fi >= g_web_nfields)
+        return -1;
+    return web_fields[fi].type;
+}
+int dom_field_files(int fi, int idx, char *out, int cap)
+{
+    struct web_field *F;
+    if (fi < 0 || fi >= g_web_nfields)
+        return -1;
+    F = &web_fields[fi];
+    if (F->type != FT_FILE || idx < 0 ||
+        idx >= F->nfiles)
+        return -1;
+    web_scopy(out, F->fpaths[idx], cap);
+    return 0;
 }
 int dom_field_checked(int fi)
 {
@@ -59982,6 +60078,8 @@ static void web_dom_mark_elems(void)
             tn = "area";
         else if (F->type == FT_SELECT)
             tn = "select";
+        else if (F->type == FT_FILE)
+            tn = "file";
         u_puts("UI DOM field i=");
         u_dec((u64)i);
         u_puts(" name=");
@@ -60043,6 +60141,8 @@ static void web_dom_relayout(void)
     static char snap_val[WEB_MAXFIELDS][WEB_FVAL_MAX];
     static int snap_chk[WEB_MAXFIELDS];
     static int snap_sel[WEB_MAXFIELDS]; /* FORMS-S2 */
+    static char snap_fpaths[WEB_MAXFIELDS][4][128];
+    static int snap_nfiles[WEB_MAXFIELDS]; /* FILEAPI */
     static struct web_img isnap[WEB_MAXIMG];
     static int iused[WEB_MAXIMG];
     static struct web_script ssnap[WEB_MAXSCRIPTS];
@@ -60066,6 +60166,10 @@ static void web_dom_relayout(void)
                   WEB_FVAL_MAX);
         snap_chk[i] = web_fields[i].checked;
         snap_sel[i] = web_fields[i].selidx;
+        snap_nfiles[i] = web_fields[i].nfiles;
+        for (j = 0; j < 4; j++)
+            web_scopy(snap_fpaths[i][j],
+                      web_fields[i].fpaths[j], 128);
     }
     for (i = 0; i < nsnap; i++)
         dom_sync_field(i);
@@ -60107,6 +60211,10 @@ static void web_dom_relayout(void)
         web_scopy(web_fields[i].value, snap_val[i],
                   WEB_FVAL_MAX);
         web_fields[i].checked = snap_chk[i];
+        web_fields[i].nfiles = snap_nfiles[i];
+        for (j = 0; j < 4; j++)
+            web_scopy(web_fields[i].fpaths[j],
+                      snap_fpaths[i][j], 128);
         if (web_fields[i].type == FT_SELECT) {
             /* FORMS-S2: the reparse rebuilt the option
                pool; restore the selection by index (the
@@ -66507,7 +66615,7 @@ static void web_parse(const u8 *s, int len)
                                  s_eq(itype, "image"))
                             ft = -2; /* inert without JS */
                         else if (s_eq(itype, "file"))
-                            ft = -3; /* upload unsupported */
+                            ft = FT_FILE; /* FILEAPI-S1 */
                         /* any other type falls back to
                            text, the HTML rule */
                         if (ft >= 0) {
@@ -66556,16 +66664,22 @@ static void web_parse(const u8 *s, int len)
                                 web_attr(s, p, tend,
                                          "placeholder", F->ph,
                                          WEB_FLABEL_MAX);
+                                if (ft == FT_FILE) {
+                                    web_attr(
+                                        s, p, tend,
+                                        "accept", F->accept,
+                                        (int)sizeof
+                                            F->accept);
+                                    F->multiple =
+                                        web_attr_present(
+                                            s, p, tend,
+                                            "multiple");
+                                    F->nfiles = 0;
+                                    F->value[0] = 0;
+                                }
                                 if (ft != FT_HIDDEN)
                                     web_field_block(fi);
                             }
-                        } else if (ft == -3) {
-                            /* honest inline note instead
-                               of a fake control */
-                            static const char note[] =
-                                "文件上传不支持";
-                            web_feed((const u8 *)note,
-                                     (int)sizeof note - 1, 0);
                         }
                     } else {
                         dom_skip_leaf(name);
@@ -66648,6 +66762,18 @@ static void web_parse(const u8 *s, int len)
                             web_starts_ci(fmethod, "post")
                                 ? 1
                                 : 0;
+                        {
+                            static char fenct[48];
+                            fenct[0] = 0;
+                            web_attr(s, p, tend, "enctype",
+                                     fenct,
+                                     (int)sizeof fenct);
+                            FM->enctype =
+                                web_starts_ci(
+                                    fenct, "multipart")
+                                    ? 1
+                                    : 0;
+                        }
                         g_web_cur_form = g_web_nforms++;
                     }
                     /* TABLE-S1: a block-level start
@@ -66943,8 +67069,12 @@ static void web_console_line(int kind, const char *text)
     g_web_cur_link = save_link;
     g_web_cur_scale = save_scale;
     g_web_cur_fs = save_fs;
-    if (g_state == STATE_APP && app_at(g_app)->page == 25 &&
-        g_web_state == 1) {
+    /* during a relayout replay the caller draws once
+       at the end; drawing per replayed console line
+       stalls the main loop for seconds and input
+       events (drag release) get lost */
+    if (!g_dom_relaying && g_state == STATE_APP &&
+        app_at(g_app)->page == 25 && g_web_state == 1) {
         draw_browser();
         present();
     }
@@ -68303,6 +68433,8 @@ static void web_load_m(const char *url, int method,
                     tn = "textarea";
                 else if (F->type == FT_SELECT)
                     tn = "select";
+                else if (F->type == FT_FILE)
+                    tn = "file";
                 u_puts("UI WEB field i=");
                 u_dec((u64)fi);
                 u_puts(" name=");
@@ -68591,6 +68723,150 @@ static void web_submit_form(int si)
     form = S->form;
     FM = &web_forms[form];
     body[0] = 0;
+    g_fetch_ctype[0] = 0;
+    if (FM->method == 1 && FM->enctype == 1) {
+        /* FILEAPI-S1: multipart/form-data (body cap
+           WEB_FBODY_MAX, stated; file parts carry the
+           chosen file's bytes) */
+        static const char bnd[] =
+            "----AlexPhoneBoundary7MA4YWxk";
+        int k;
+        for (fi = 0; fi < g_web_nfields; fi++) {
+            struct web_field *F = &web_fields[fi];
+            int inc = 0;
+            const char *v = F->value;
+            char fname[128];
+            fname[0] = 0;
+            if (F->form != form || !F->name[0] || F->dis)
+                continue;
+            switch (F->type) {
+            case FT_TEXT:
+            case FT_PASS:
+            case FT_HIDDEN:
+            case FT_AREA:
+            case FT_FILE:
+                inc = 1;
+                break;
+            case FT_SELECT:
+                inc = F->selidx >= 0;
+                break;
+            case FT_CHECK:
+            case FT_RADIO:
+                inc = F->checked;
+                break;
+            case FT_SUBMIT:
+                inc = fi == si;
+                break;
+            }
+            if (!inc)
+                continue;
+            {
+                char hdr[320];
+                int hn = 0;
+                const char *parts[12]; /* file part uses 9 */
+                int np = 0, q;
+                parts[np++] = "--";
+                parts[np++] = bnd;
+                parts[np++] =
+                    "\r\nContent-Disposition: form-data; "
+                    "name=\"";
+                parts[np++] = F->name;
+                parts[np++] = "\"";
+                if (F->type == FT_FILE) {
+                    const char *base = "";
+                    if (F->nfiles > 0) {
+                        const char *pp = F->fpaths[0];
+                        base = pp;
+                        for (q = 0; pp[q]; q++)
+                            if (pp[q] == '/')
+                                base = pp + q + 1;
+                    }
+                    web_scopy(fname, base,
+                              (int)sizeof fname);
+                    parts[np++] = "; filename=\"";
+                    parts[np++] = fname;
+                    parts[np++] =
+                        "\"\r\nContent-Type: "
+                        "application/octet-stream";
+                }
+                parts[np++] = "\r\n\r\n";
+                for (q = 0; q < np; q++) {
+                    const char *t = parts[q];
+                    while (*t && hn < (int)sizeof hdr - 1)
+                        hdr[hn++] = *t++;
+                }
+                hdr[hn] = 0;
+                if (bn + hn > WEB_FBODY_MAX - 1)
+                    goto toolong;
+                for (k = 0; k < hn; k++)
+                    body[bn++] = hdr[k];
+            }
+            if (F->type == FT_FILE) {
+                if (F->nfiles > 0) {
+                    static u8 fbuf[4096];
+                    int fn = fa_host_read(
+                        F->fpaths[0], fbuf,
+                        (int)sizeof fbuf);
+                    if (fn < 0)
+                        fn = 0;
+                    if (bn + fn > WEB_FBODY_MAX - 1)
+                        goto toolong;
+                    for (k = 0; k < fn; k++)
+                        body[bn++] = (char)fbuf[k];
+                }
+            } else {
+                int vl = web_slen(v);
+                if (bn + vl > WEB_FBODY_MAX - 1)
+                    goto toolong;
+                for (k = 0; k < vl; k++)
+                    body[bn++] = v[k];
+            }
+            if (bn + 2 > WEB_FBODY_MAX - 1)
+                goto toolong;
+            body[bn++] = '\r';
+            body[bn++] = '\n';
+            body[bn] = 0;
+        }
+        {
+            const char *tail = "--";
+            int k2;
+            if (bn + 2 + (int)sizeof bnd + 4 >
+                WEB_FBODY_MAX - 1)
+                goto toolong;
+            for (k2 = 0; tail[k2]; k2++)
+                body[bn++] = tail[k2];
+            for (k2 = 0; bnd[k2]; k2++)
+                body[bn++] = bnd[k2];
+            body[bn++] = '-';
+            body[bn++] = '-';
+            body[bn++] = '\r';
+            body[bn++] = '\n';
+            body[bn] = 0;
+        }
+        web_scopy(g_fetch_ctype,
+                  "multipart/form-data; boundary=",
+                  (int)sizeof g_fetch_ctype);
+        {
+            int cl = web_slen(g_fetch_ctype), k2;
+            for (k2 = 0; bnd[k2] &&
+                         cl < (int)sizeof g_fetch_ctype - 1;
+                 k2++)
+                g_fetch_ctype[cl++] = bnd[k2];
+            g_fetch_ctype[cl] = 0;
+        }
+        u_puts("UI WEB submit form=");
+        u_dec((u64)form);
+        u_puts(" method=POST multipart url=");
+        u_puts(FM->action);
+        u_putc('\n');
+        web_submit_nav(g_web_url);
+        web_load_m(FM->action, 1, body, bn);
+        if (g_web_hist_i >= 0 &&
+            g_web_hist_i < WEB_HIST_MAX)
+            web_scopy(g_web_hist[g_web_hist_i], g_web_url,
+                      WEB_URL_MAX);
+        return;
+    }
     for (fi = 0; fi < g_web_nfields; fi++) {
         struct web_field *F = &web_fields[fi];
         int inc = 0, el;
@@ -68618,6 +68894,9 @@ static void web_submit_form(int si)
         case FT_SUBMIT:
             inc = fi == si;
             break;
+        case FT_FILE:
+            inc = 1; /* FILEAPI-S1 */
+            break;
         }
         if (!inc)
             continue;
@@ -68637,7 +68916,25 @@ static void web_submit_form(int si)
         }
         body[bn++] = '=';
         body[bn] = 0;
-        el = web_urlenc(enc, (int)sizeof enc, F->value);
+        {
+            const char *v = F->value;
+            char fname[128];
+            if (F->type == FT_FILE) {
+                /* urlencoded sends the filename only */
+                const char *base = "";
+                int q;
+                if (F->nfiles > 0) {
+                    base = F->fpaths[0];
+                    for (q = 0; F->fpaths[0][q]; q++)
+                        if (F->fpaths[0][q] == '/')
+                            base = F->fpaths[0] + q + 1;
+                }
+                web_scopy(fname, base,
+                          (int)sizeof fname);
+                v = fname;
+            }
+            el = web_urlenc(enc, (int)sizeof enc, v);
+        }
         if (el < 0 || bn + el > WEB_FBODY_MAX - 1)
             goto toolong;
         {
@@ -73067,6 +73364,969 @@ static int speech_prompt_hit(int tx, int ty)
     return 1; /* modal */
 }
 /* ==================================================================
+   FILEAPI-S1 host engine: the shared user file area +
+   native file picker + permission dialog for the File
+   System Access subset (JS surface in jsrun.c, sharing
+   the OPFS-S1 FileSystemHandle classes; shared paths
+   start with '/', OPFS paths never do).
+   - Tree: flat entries (path, isdir, <=4096 B data),
+     seeded with Documents/Pictures/Music/Videos/
+     Downloads/Desktop + small text files, persisted
+     whole in kv "fileapi" on every mutation (kv-bound
+     quota like OPFS: serialized <= 8176 B, <= 64
+     entries, stated).  The Files app lists the shared
+     files under its documents category.
+   - Downloads linkage: done DL-S2 records appear as
+     read-only virtual files under /Downloads (a real
+     entry of the same name shadows the virtual one);
+     virtual files cannot be written or removed.
+   - Permissions: per (origin, path) read/write grants,
+     persisted in the same kv payload; a grant covers
+     the subtree.  The picker grants read (open), read+
+     write (save), read or read+write (directory,
+     options.mode); requestPermission shows the native
+     dialog; cancelling it records a denial.
+   - Picker: modal sheet, fixed geometry for the
+     driver: rows y=900+120*i (h=104, 6 visible),
+     Cancel center (298,1760), primary (Open/Save/
+     Choose) center (782,1760), Prev/Next at
+     (200,1640)/(880,1640) when paged.  Open single:
+     file tap picks at once; open multiple: file taps
+     toggle, Open confirms.  Save: file tap sets the
+     name, Save confirms (creates the file if absent,
+     keeps content until a writable closes over it).
+     Directory: dir taps navigate, Choose picks the
+     current directory.  ".." row navigates up.
+   ================================================================== */
+#define FA_MAX_ENT 64
+#define FA_FILE_MAX 4096
+#define FA_SER_MAX 8176
+#define FA_MAX_GRANT 32
+struct fa_ent {
+    char path[256];
+    u8 isdir;
+    u16 dlen;
+    u8 data[FA_FILE_MAX];
+};
+static struct fa_ent g_fa[FA_MAX_ENT];
+static int g_fa_nent;
+static struct {
+    char origin[128];
+    char path[256];
+    u8 bits;   /* 1 read, 2 write */
+    u8 denied; /* denied bits */
+} g_fa_grants[FA_MAX_GRANT];
+static int g_fa_ngrant;
+static int g_fa_seeded;
+
+static int fa_find(const char *path)
+{
+    int i;
+    for (i = 0; i < g_fa_nent; i++)
+        if (!strcmp(g_fa[i].path, path))
+            return i;
+    return -1;
+}
+static int fa_ser_size(void)
+{
+    int n = 4, i;
+    for (i = 0; i < g_fa_nent; i++)
+        n += 2 + web_slen(g_fa[i].path) + 1 + 2 +
+             g_fa[i].dlen;
+    n += 2;
+    for (i = 0; i < g_fa_ngrant; i++)
+        n += 2 + web_slen(g_fa_grants[i].origin) + 2 +
+             web_slen(g_fa_grants[i].path) + 2;
+    return n;
+}
+static void fa_put16(u8 *b, int *n, int v)
+{
+    b[(*n)++] = (u8)v;
+    b[(*n)++] = (u8)(v >> 8);
+}
+static void fa_putstr(u8 *b, int *n, const char *s)
+{
+    int l = web_slen(s), i;
+    fa_put16(b, n, l);
+    for (i = 0; i < l; i++)
+        b[(*n)++] = (u8)s[i];
+}
+static void fa_persist(void)
+{
+    static u8 buf[FA_SER_MAX];
+    int n = 0, i, j;
+    if (!g_store_ok)
+        return;
+    if (fa_ser_size() > FA_SER_MAX)
+        return;
+    buf[n++] = 1; /* version */
+    fa_put16(buf, &n, g_fa_nent);
+    for (i = 0; i < g_fa_nent; i++) {
+        fa_putstr(buf, &n, g_fa[i].path);
+        buf[n++] = g_fa[i].isdir;
+        fa_put16(buf, &n, g_fa[i].dlen);
+        for (j = 0; j < g_fa[i].dlen; j++)
+            buf[n++] = g_fa[i].data[j];
+    }
+    fa_put16(buf, &n, g_fa_ngrant);
+    for (i = 0; i < g_fa_ngrant; i++) {
+        fa_putstr(buf, &n, g_fa_grants[i].origin);
+        fa_putstr(buf, &n, g_fa_grants[i].path);
+        buf[n++] = g_fa_grants[i].bits;
+        buf[n++] = g_fa_grants[i].denied;
+    }
+    kv_put("fileapi", buf, n);
+}
+static int fa_add(const char *path, int isdir,
+                  const char *text)
+{
+    struct fa_ent *e;
+    int l;
+    if (fa_find(path) >= 0)
+        return 3;
+    if (g_fa_nent >= FA_MAX_ENT)
+        return 2;
+    e = &g_fa[g_fa_nent];
+    web_scopy(e->path, path, 256);
+    e->isdir = (u8)(isdir ? 1 : 0);
+    e->dlen = 0;
+    if (text) {
+        l = web_slen(text);
+        if (l > FA_FILE_MAX)
+            l = FA_FILE_MAX;
+        memcpy(e->data, text, (unsigned long)l);
+        e->dlen = (u16)l;
+    }
+    if (fa_ser_size() > FA_SER_MAX)
+        return 2;
+    g_fa_nent++;
+    return 0;
+}
+static void fa_seed(void)
+{
+    if (g_fa_seeded)
+        return;
+    g_fa_seeded = 1;
+    if (g_fa_nent > 0)
+        return;
+    fa_add("/Documents", 1, 0);
+    fa_add("/Pictures", 1, 0);
+    fa_add("/Music", 1, 0);
+    fa_add("/Videos", 1, 0);
+    fa_add("/Downloads", 1, 0);
+    fa_add("/Desktop", 1, 0);
+    fa_add("/Documents/hello.txt", 0,
+           "Hello from Alex Phone OS files.\n");
+    fa_add("/Documents/readme.md", 0,
+           "# Alex Phone OS\nShared user files live "
+           "here.\n");
+    fa_add("/Pictures/about.txt", 0,
+           "Pictures folder (shared file area).\n");
+    fa_add("/Music/about.txt", 0,
+           "Music folder (shared file area).\n");
+    fa_add("/Videos/about.txt", 0,
+           "Videos folder (shared file area).\n");
+    fa_add("/Desktop/welcome.txt", 0,
+           "Welcome to Alex Phone OS.\n");
+    fa_persist();
+    u_puts("UI FILEAPI seed ents=");
+    u_dec((u64)g_fa_nent);
+    u_putc('\n');
+    u_puts("UI LOAD fileapi ents=");
+    u_dec((u64)g_fa_nent);
+    u_puts(" grants=");
+    u_dec((u64)g_fa_ngrant);
+    u_putc('\n');
+}
+static int fa_rd16(const u8 *b, int len, int *n)
+{
+    int v;
+    if (*n + 2 > len)
+        return -1;
+    v = b[*n] | (b[*n + 1] << 8);
+    *n += 2;
+    return v;
+}
+static int fa_rdstr(const u8 *b, int len, int *n,
+                    char *out, int cap)
+{
+    int l = fa_rd16(b, len, n), i;
+    if (l < 0 || l >= cap || *n + l > len)
+        return -1;
+    for (i = 0; i < l; i++)
+        out[i] = (char)b[*n + i];
+    out[l] = 0;
+    *n += l;
+    return 0;
+}
+static void fa_load_all(void)
+{
+    const u8 *p;
+    int len, n = 0, nent, i;
+    if (!g_store_ok)
+        return;
+    p = kv_get("fileapi", &len);
+    if (!p || len <= 0) {
+        fa_seed();
+        return;
+    }
+    if (p[n++] != 1)
+        goto bad;
+    nent = fa_rd16(p, len, &n);
+    if (nent < 0 || nent > FA_MAX_ENT)
+        goto bad;
+    for (i = 0; i < nent; i++) {
+        struct fa_ent *e = &g_fa[g_fa_nent];
+        int dl, j;
+        if (fa_rdstr(p, len, &n, e->path, 256) < 0)
+            goto bad;
+        if (n >= len)
+            goto bad;
+        e->isdir = p[n++];
+        dl = fa_rd16(p, len, &n);
+        if (dl < 0 || dl > FA_FILE_MAX || n + dl > len)
+            goto bad;
+        for (j = 0; j < dl; j++)
+            e->data[j] = p[n + j];
+        e->dlen = (u16)dl;
+        n += dl;
+        g_fa_nent++;
+    }
+    {
+        int ng = fa_rd16(p, len, &n);
+        if (ng < 0 || ng > FA_MAX_GRANT)
+            goto bad;
+        for (i = 0; i < ng; i++) {
+            if (fa_rdstr(p, len, &n,
+                         g_fa_grants[i].origin,
+                         128) < 0 ||
+                fa_rdstr(p, len, &n, g_fa_grants[i].path,
+                         256) < 0 ||
+                n + 2 > len)
+                goto bad;
+            g_fa_grants[i].bits = p[n++];
+            g_fa_grants[i].denied = p[n++];
+            g_fa_ngrant++;
+        }
+    }
+    if (n != len)
+        goto bad;
+    g_fa_seeded = 1;
+    u_puts("UI LOAD fileapi ents=");
+    u_dec((u64)g_fa_nent);
+    u_puts(" grants=");
+    u_dec((u64)g_fa_ngrant);
+    u_putc('\n');
+    return;
+bad:
+    g_fa_nent = 0;
+    g_fa_ngrant = 0;
+    u_puts("UI LOAD fileapi bad\n");
+    fa_seed();
+}
+/* virtual Downloads entries from done DL records */
+static int fa_dl_index(const char *path)
+{
+    int i;
+    if (strncmp(path, "/Downloads/", 11) != 0)
+        return -1;
+    if (strchr(path + 11, '/'))
+        return -1;
+    for (i = 0; i < g_dl_n; i++)
+        if (g_dltab[i].state == 2 &&
+            !strcmp(g_dltab[i].name, path + 11))
+            return i;
+    return -1;
+}
+static int fa_dl_read(int idx, u8 *out, int cap)
+{
+    /* DL region sectors are read through the block
+       layer; the handle cap (4096) bounds the copy */
+    static u8 sec[512];
+    int total = (int)g_dltab[idx].total, done = 0;
+    if (total > cap)
+        return -2;
+    while (done < total) {
+        int chunk = total - done;
+        if (chunk > 512)
+            chunk = 512;
+        if (blk_read(g_dl_sec0 + g_dltab[idx].secoff +
+                         (u64)(done / 512),
+                     1, sec) != 0)
+            return -1;
+        memcpy(out + done, sec + (done % 512),
+               (unsigned long)chunk);
+        done += chunk;
+    }
+    return total;
+}
+/* host ops for jsrun.c; return codes match the OPFS
+   host API (0 ok, 1 absent, 2 quota, 3 exists/type) */
+int fa_host_stat(const char *path, int *isdir, int *size)
+{
+    int i, di;
+    fa_seed();
+    if (!strcmp(path, "/")) {
+        *isdir = 1;
+        *size = 0;
+        return 0;
+    }
+    i = fa_find(path);
+    if (i >= 0) {
+        *isdir = g_fa[i].isdir;
+        *size = g_fa[i].dlen;
+        return 0;
+    }
+    di = fa_dl_index(path);
+    if (di >= 0) {
+        *isdir = 0;
+        *size = (int)g_dltab[di].total;
+        return 0;
+    }
+    return 1;
+}
+int fa_host_create(const char *path, int isdir)
+{
+    int rc;
+    fa_seed();
+    if (fa_dl_index(path) >= 0)
+        return 3;
+    rc = fa_add(path, isdir, 0);
+    if (rc == 0)
+        fa_persist();
+    return rc;
+}
+int fa_host_write(const char *path, const u8 *data, int len)
+{
+    int i, old;
+    fa_seed();
+    if (len < 0 || len > FA_FILE_MAX)
+        return 2;
+    i = fa_find(path);
+    if (i < 0)
+        return fa_dl_index(path) >= 0 ? 3 : 1;
+    if (g_fa[i].isdir)
+        return 3;
+    old = g_fa[i].dlen;
+    if (fa_ser_size() - old + len > FA_SER_MAX)
+        return 2;
+    memcpy(g_fa[i].data, data, (unsigned long)len);
+    g_fa[i].dlen = (u16)len;
+    fa_persist();
+    u_puts("UI FILEAPI write path=");
+    u_puts(path);
+    u_puts(" len=");
+    u_dec((u64)len);
+    u_putc('\n');
+    return 0;
+}
+int fa_host_read(const char *path, u8 *out, int cap)
+{
+    int i, di;
+    fa_seed();
+    i = fa_find(path);
+    if (i >= 0) {
+        if (g_fa[i].isdir)
+            return -1;
+        if (g_fa[i].dlen > cap)
+            return -2;
+        memcpy(out, g_fa[i].data, g_fa[i].dlen);
+        return g_fa[i].dlen;
+    }
+    di = fa_dl_index(path);
+    if (di >= 0)
+        return fa_dl_read(di, out, cap);
+    return -1;
+}
+int fa_host_remove(const char *path)
+{
+    int i;
+    fa_seed();
+    if (!strcmp(path, "/"))
+        return 3;
+    i = fa_find(path);
+    if (i < 0)
+        return fa_dl_index(path) >= 0 ? 3 : 1;
+    for (; i + 1 < g_fa_nent; i++)
+        g_fa[i] = g_fa[i + 1];
+    g_fa_nent--;
+    fa_persist();
+    return 0;
+}
+static int fa_child_of(const char *dir, const char *path,
+                       const char **rest)
+{
+    int dl = web_slen(dir);
+    if (!strcmp(dir, "/")) {
+        if (path[0] != '/' || !path[1])
+            return 0;
+        *rest = path + 1;
+        return strchr(*rest, '/') == 0;
+    }
+    if (strncmp(path, dir, (unsigned long)dl) != 0 ||
+        path[dl] != '/')
+        return 0;
+    *rest = path + dl + 1;
+    return **rest && strchr(*rest, '/') == 0;
+}
+int fa_host_child(const char *dir, int idx, char *out,
+                  int cap, int *isdir)
+{
+    int i, seen = 0;
+    fa_seed();
+    for (i = 0; i < g_fa_nent; i++) {
+        const char *rest;
+        if (!fa_child_of(dir, g_fa[i].path, &rest))
+            continue;
+        if (seen++ != idx)
+            continue;
+        if (web_slen(rest) >= cap)
+            return -1;
+        web_scopy(out, rest, cap);
+        *isdir = g_fa[i].isdir;
+        return web_slen(rest);
+    }
+    if (!strcmp(dir, "/Downloads")) {
+        for (i = 0; i < g_dl_n; i++) {
+            char full[300];
+            if (g_dltab[i].state != 2)
+                continue;
+            snprintf(full, sizeof full, "/Downloads/%s",
+                     g_dltab[i].name);
+            if (fa_find(full) >= 0)
+                continue; /* real entry shadows */
+            if (seen++ != idx)
+                continue;
+            if (web_slen(g_dltab[i].name) >= cap)
+                return -1;
+            web_scopy(out, g_dltab[i].name, cap);
+            *isdir = 0;
+            return web_slen(g_dltab[i].name);
+        }
+    }
+    return -1;
+}
+/* Files app linkage (documents category) */
+int fa_files_count(void)
+{
+    int i, n = 0;
+    fa_seed();
+    for (i = 0; i < g_fa_nent; i++)
+        if (!g_fa[i].isdir)
+            n++;
+    return n;
+}
+int fa_files_row(int idx, char *out, int cap, int *size)
+{
+    int i, seen = 0;
+    fa_seed();
+    for (i = 0; i < g_fa_nent; i++) {
+        if (g_fa[i].isdir)
+            continue;
+        if (seen++ != idx)
+            continue;
+        web_scopy(out, g_fa[i].path, cap);
+        *size = g_fa[i].dlen;
+        return 0;
+    }
+    return -1;
+}
+/* ---- permissions ---- */
+static int fa_grant_find(const char *origin,
+                         const char *path)
+{
+    int i;
+    for (i = 0; i < g_fa_ngrant; i++)
+        if (!strcmp(g_fa_grants[i].origin, origin) &&
+            !strcmp(g_fa_grants[i].path, path))
+            return i;
+    return -1;
+}
+static void fa_grant_set(const char *origin,
+                         const char *path, int bits,
+                         int denied)
+{
+    int i = fa_grant_find(origin, path);
+    if (i < 0) {
+        if (g_fa_ngrant >= FA_MAX_GRANT)
+            return;
+        i = g_fa_ngrant++;
+        web_scopy(g_fa_grants[i].origin, origin, 128);
+        web_scopy(g_fa_grants[i].path, path, 256);
+        g_fa_grants[i].bits = 0;
+        g_fa_grants[i].denied = 0;
+    }
+    g_fa_grants[i].bits |= (u8)bits;
+    g_fa_grants[i].denied |= (u8)denied;
+    g_fa_grants[i].denied &= (u8)~g_fa_grants[i].bits;
+    fa_persist();
+}
+/* 1 granted, 0 prompt, -1 denied; a grant on an
+   ancestor directory covers the subtree */
+int fa_host_perm(const char *origin, const char *path,
+                 int write)
+{
+    int i, need = write ? 3 : 1, denied = 0;
+    fa_seed();
+    for (i = 0; i < g_fa_ngrant; i++) {
+        const char *gp;
+        int gl;
+        if (strcmp(g_fa_grants[i].origin, origin))
+            continue;
+        gp = g_fa_grants[i].path;
+        gl = web_slen(gp);
+        if (strcmp(path, gp) != 0 &&
+            !(strncmp(path, gp, (unsigned long)gl) == 0 &&
+              (gp[gl - 1] == '/' || path[gl] == '/')))
+            continue;
+        if ((g_fa_grants[i].bits & need) == need)
+            return 1;
+        if (g_fa_grants[i].denied & (write ? 2 : 1))
+            denied = 1;
+    }
+    return denied ? -1 : 0;
+}
+/* ---- native picker + permission dialog ---- */
+#define FA_PICK_X 60
+#define FA_PICK_Y 420
+#define FA_PICK_W 960
+#define FA_PICK_H 1560
+#define FA_ROW_Y0 900
+#define FA_ROW_PITCH 120
+#define FA_ROW_H 104
+#define FA_VIS 6
+static int g_fa_show;
+static int g_fa_mode; /* 1 open 2 save 3 directory
+                         4 input-file 5 file-drop */
+static int g_fa_multiple;
+static int g_fa_dirwrite;
+static char g_fa_origin[128];
+static char g_fa_dir[256];
+static char g_fa_name[128]; /* save suggested name */
+static char g_fa_accept[256]; /* comma ext list, ""=all */
+static int g_fa_page;
+static int g_fa_sel[FA_MAX_ENT]; /* entry idx toggled */
+static int g_fa_nsel;
+static int g_fa_event; /* 0 none 1 done -1 cancel */
+static char g_fa_result[1024]; /* newline paths */
+static int g_fa_perm_show;
+static char g_fa_perm_origin[128];
+static char g_fa_perm_path[256];
+static int g_fa_perm_write;
+static int g_fa_perm_event; /* 0 none 1 granted -1 denied */
+
+static int fa_accept_ok(const char *name)
+{
+    const char *dot, *p;
+    int el;
+    if (!g_fa_accept[0])
+        return 1;
+    dot = strrchr(name, '.');
+    if (!dot)
+        return 0;
+    el = web_slen(dot);
+    p = g_fa_accept;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        int l = comma ? (int)(comma - p) : web_slen(p);
+        if (l == el && !strncmp(p, dot, (unsigned long)l))
+            return 1;
+        /* mime wildcard like text/* matches by ext
+           family is not modelled; exact ext only */
+        if (!comma)
+            break;
+        p = comma + 1;
+    }
+    return 0;
+}
+/* visible row list: 0 = ".." when not root, then
+   children (dirs + accepted files) */
+static int fa_rows(char names[][64], int *isdirs,
+                   char paths[][256], int max)
+{
+    int n = 0, i;
+    char nm[64];
+    int isd;
+    if (strcmp(g_fa_dir, "/") != 0 && n < max) {
+        web_scopy(names[n], "..", 64);
+        isdirs[n] = 1;
+        web_scopy(paths[n], "..", 256);
+        n++;
+    }
+    for (i = 0; n < max &&
+                fa_host_child(g_fa_dir, i, nm, 64,
+                              &isd) >= 0;
+         i++) {
+        if (!isd && g_fa_mode != 3 && !fa_accept_ok(nm))
+            continue;
+        web_scopy(names[n], nm, 64);
+        isdirs[n] = isd;
+        if (!strcmp(g_fa_dir, "/"))
+            snprintf(paths[n], 256, "/%s", nm);
+        else
+            snprintf(paths[n], 256, "%s/%s", g_fa_dir,
+                     nm);
+        n++;
+    }
+    return n;
+}
+int fa_host_picker(int mode, const char *origin,
+                   const char *start_dir,
+                   const char *suggested,
+                   const char *accept, int multiple,
+                   int dirwrite)
+{
+    int isd, sz;
+    fa_seed();
+    g_fa_mode = mode;
+    g_fa_multiple = multiple;
+    g_fa_dirwrite = dirwrite;
+    web_scopy(g_fa_origin, origin ? origin : "", 128);
+    web_scopy(g_fa_dir,
+              start_dir && start_dir[0] ? start_dir : "/",
+              256);
+    if (fa_host_stat(g_fa_dir, &isd, &sz) != 0 || !isd)
+        web_scopy(g_fa_dir, "/", 256);
+    web_scopy(g_fa_name, suggested ? suggested : "", 128);
+    web_scopy(g_fa_accept, accept ? accept : "", 256);
+    g_fa_page = 0;
+    g_fa_nsel = 0;
+    g_fa_event = 0;
+    g_fa_result[0] = 0;
+    g_fa_show = 1;
+    draw_browser();
+    present();
+    u_puts("UI FILEAPI picker open mode=");
+    u_dec((u64)mode);
+    u_puts(" dir=");
+    u_puts(g_fa_dir);
+    u_putc('\n');
+    return 0;
+}
+int fa_host_picker_event(char *out, int cap)
+{
+    int ev = g_fa_event;
+    if (ev && out && cap > 0)
+        web_scopy(out, g_fa_result, cap);
+    g_fa_event = 0;
+    return ev;
+}
+int fa_host_perm_request(const char *origin,
+                         const char *path, int write)
+{
+    web_scopy(g_fa_perm_origin, origin, 128);
+    web_scopy(g_fa_perm_path, path, 256);
+    g_fa_perm_write = write;
+    g_fa_perm_event = 0;
+    g_fa_perm_show = 1;
+    draw_browser();
+    present();
+    u_puts("UI FILEAPI perm dialog path=");
+    u_puts(path);
+    u_puts(write ? " mode=readwrite\n" : " mode=read\n");
+    return 0;
+}
+void fa_host_close_all(void)
+{
+    g_fa_show = 0;
+    g_fa_perm_show = 0;
+    g_fa_event = 0;
+    g_fa_perm_event = 0;
+}
+int fa_host_perm_event(void)
+{
+    int ev = g_fa_perm_event;
+    g_fa_perm_event = 0;
+    return ev;
+}
+static void fa_picker_done(const char *result)
+{
+    web_scopy(g_fa_result, result, 1024);
+    g_fa_event = 1;
+    g_fa_show = 0;
+    u_puts("UI FILEAPI picker done result=");
+    u_puts(g_fa_result);
+    u_putc('\n');
+    draw_browser();
+    present();
+}
+static void fa_picker_cancel(void)
+{
+    g_fa_event = -1;
+    g_fa_show = 0;
+    u_puts("UI FILEAPI picker cancel\n");
+    draw_browser();
+    present();
+}
+static void fa_draw_picker(void)
+{
+    static char names[40][64];
+    static char paths[40][256];
+    static int isdirs[40];
+    int rows = fa_rows(names, isdirs, paths, 40);
+    int i, pages = (rows + FA_VIS - 1) / FA_VIS;
+    const char *title = g_fa_mode == 2 ? "Save File"
+                        : g_fa_mode == 3 ? "Choose Folder"
+                                         : "Open File";
+    const char *primary = g_fa_mode == 2 ? "Save"
+                          : g_fa_mode == 3 ? "Choose"
+                                           : "Open";
+    fill_round_rect_cov(0, 0, UI_W, UI_H, 0, PX(8, 10, 18),
+                        170);
+    fill_round_rect(FA_PICK_X, FA_PICK_Y, FA_PICK_W,
+                    FA_PICK_H, 36, PX(30, 41, 59));
+    fill_round_rect(FA_PICK_X + 48, FA_PICK_Y + 40, 144,
+                    144, 32, PX(245, 158, 11));
+    draw_text_c(FA_PICK_X + 120, FA_PICK_Y + 76, 3,
+                COL_WHITE, "F");
+    draw_text(FA_PICK_X + 232, FA_PICK_Y + 64, 2,
+              COL_WHITE, title);
+    draw_text(FA_PICK_X + 232, FA_PICK_Y + 140, 1,
+              PX(148, 163, 184), g_fa_origin);
+    draw_text(FA_PICK_X + 48, FA_PICK_Y + 240, 1,
+              PX(203, 213, 225), g_fa_dir);
+    if (g_fa_mode == 2) {
+        fill_round_rect(FA_PICK_X + 48, FA_PICK_Y + 300,
+                        FA_PICK_W - 96, 84, 20,
+                        PX(15, 23, 42));
+        draw_text(FA_PICK_X + 80, FA_PICK_Y + 326, 1,
+                  COL_WHITE,
+                  g_fa_name[0] ? g_fa_name
+                               : "untitled.txt");
+    }
+    for (i = 0; i < FA_VIS; i++) {
+        int r = g_fa_page * FA_VIS + i;
+        int y = FA_ROW_Y0 + i * FA_ROW_PITCH;
+        int sel = 0, j;
+        char line[96];
+        if (r >= rows)
+            break;
+        for (j = 0; j < g_fa_nsel; j++)
+            if (g_fa_sel[j] == r)
+                sel = 1;
+        fill_round_rect(FA_PICK_X + 48, y, FA_PICK_W - 96,
+                        FA_ROW_H, 24,
+                        sel ? PX(37, 99, 235)
+                            : PX(51, 65, 85));
+        snprintf(line, sizeof line, "%s%s%s",
+                 isdirs[r] ? "[dir] " : "",
+                 names[r], sel ? "  (selected)" : "");
+        draw_text(FA_PICK_X + 80, y + 38, 1, COL_WHITE,
+                  line);
+    }
+    if (pages > 1) {
+        draw_text_c(200, 1632, 1, PX(148, 163, 184),
+                    "< Prev");
+        draw_text_c(880, 1632, 1, PX(148, 163, 184),
+                    "Next >");
+    }
+    fill_round_rect(FA_PICK_X + 48, 1700, 380, 120, 24,
+                    PX(51, 65, 85));
+    draw_text_c(FA_PICK_X + 48 + 190, 1742, 1, COL_WHITE,
+                "Cancel");
+    fill_round_rect(FA_PICK_X + 472, 1700, 380, 120, 24,
+                    PX(37, 99, 235));
+    draw_text_c(FA_PICK_X + 472 + 190, 1742, 1, COL_WHITE,
+                primary);
+}
+static void fa_draw_perm(void)
+{
+    fill_round_rect_cov(0, 0, UI_W, UI_H, 0, PX(8, 10, 18),
+                        170);
+    fill_round_rect(NOTIF_DLG_X, NOTIF_DLG_Y, NOTIF_DLG_W,
+                    NOTIF_DLG_H, 36, PX(30, 41, 59));
+    fill_round_rect(NOTIF_DLG_X + 48, NOTIF_DLG_Y + 48,
+                    144, 144, 32, PX(245, 158, 11));
+    draw_text_c(NOTIF_DLG_X + 120, NOTIF_DLG_Y + 84, 3,
+                COL_WHITE, "F");
+    draw_text(NOTIF_DLG_X + 232, NOTIF_DLG_Y + 72, 2,
+              COL_WHITE, "File Access");
+    draw_text(NOTIF_DLG_X + 232, NOTIF_DLG_Y + 150, 1,
+              PX(148, 163, 184), g_fa_perm_origin);
+    draw_text(NOTIF_DLG_X + 48, NOTIF_DLG_Y + 216, 1,
+              PX(203, 213, 225), g_fa_perm_path);
+    fill_round_rect(NOTIF_DLG_X + 48, NOTIF_DLG_Y + 272,
+                    380, 100, 24, PX(51, 65, 85));
+    draw_text_c(NOTIF_DLG_X + 48 + 190,
+                NOTIF_DLG_Y + 272 + 32, 1, COL_WHITE,
+                "取消");
+    fill_round_rect(NOTIF_DLG_X + 472, NOTIF_DLG_Y + 272,
+                    380, 100, 24, PX(37, 99, 235));
+    draw_text_c(NOTIF_DLG_X + 472 + 190,
+                NOTIF_DLG_Y + 272 + 32, 1, COL_WHITE,
+                "同意");
+}
+static int fa_perm_hit(int tx, int ty)
+{
+    int by = NOTIF_DLG_Y + 272;
+    if (!g_fa_perm_show)
+        return 0;
+    if (ty >= by && ty < by + 100 &&
+        tx >= NOTIF_DLG_X + 472 && tx < NOTIF_DLG_X + 852) {
+        g_fa_perm_show = 0;
+        fa_grant_set(g_fa_perm_origin, g_fa_perm_path,
+                     g_fa_perm_write ? 3 : 1, 0);
+        g_fa_perm_event = 1;
+        u_puts("UI FILEAPI perm granted path=");
+        u_puts(g_fa_perm_path);
+        u_putc('\n');
+        draw_browser();
+        present();
+        return 1;
+    }
+    if (ty >= by && ty < by + 100 &&
+        tx >= NOTIF_DLG_X + 48 && tx < NOTIF_DLG_X + 428) {
+        g_fa_perm_show = 0;
+        fa_grant_set(g_fa_perm_origin, g_fa_perm_path, 0,
+                     g_fa_perm_write ? 2 : 1);
+        g_fa_perm_event = -1;
+        u_puts("UI FILEAPI perm denied path=");
+        u_puts(g_fa_perm_path);
+        u_putc('\n');
+        draw_browser();
+        present();
+        return 1;
+    }
+    return 1; /* modal */
+}
+static int fa_picker_hit(int tx, int ty)
+{
+    static char names[40][64];
+    static char paths[40][256];
+    static int isdirs[40];
+    int rows, i;
+    if (!g_fa_show)
+        return 0;
+    rows = fa_rows(names, isdirs, paths, 40);
+    /* paging */
+    if (ty >= 1610 && ty < 1690) {
+        if (tx < 400 && g_fa_page > 0) {
+            g_fa_page--;
+            draw_browser();
+            present();
+            return 1;
+        }
+        if (tx > 680 &&
+            (g_fa_page + 1) * FA_VIS < rows) {
+            g_fa_page++;
+            draw_browser();
+            present();
+            return 1;
+        }
+    }
+    if (ty >= 1700 && ty < 1820) {
+        if (tx >= FA_PICK_X + 48 && tx < FA_PICK_X + 428) {
+            fa_picker_cancel();
+            return 1;
+        }
+        if (tx >= FA_PICK_X + 472 &&
+            tx < FA_PICK_X + 852) {
+            /* primary button */
+            if (g_fa_mode == 3) {
+                fa_grant_set(g_fa_origin, g_fa_dir,
+                             g_fa_dirwrite ? 3 : 1, 0);
+                fa_picker_done(g_fa_dir);
+            } else if (g_fa_mode == 2) {
+                char full[300];
+                const char *nm =
+                    g_fa_name[0] ? g_fa_name
+                                 : "untitled.txt";
+                int isd, sz;
+                if (!strcmp(g_fa_dir, "/"))
+                    snprintf(full, sizeof full, "/%s",
+                             nm);
+                else
+                    snprintf(full, sizeof full, "%s/%s",
+                             g_fa_dir, nm);
+                if (fa_host_stat(full, &isd, &sz) != 0)
+                    fa_host_create(full, 0);
+                fa_grant_set(g_fa_origin, full, 3, 0);
+                fa_picker_done(full);
+            } else if (g_fa_nsel > 0) {
+                static char res[1024];
+                int n = 0, j;
+                res[0] = 0;
+                for (j = 0; j < g_fa_nsel; j++) {
+                    int r = g_fa_sel[j];
+                    fa_grant_set(g_fa_origin, paths[r],
+                                 1, 0);
+                    n += snprintf(res + n,
+                                  sizeof res -
+                                      (unsigned long)n,
+                                  "%s%s", j ? "\n" : "",
+                                  paths[r]);
+                }
+                fa_picker_done(res);
+            }
+            return 1;
+        }
+    }
+    if (ty >= FA_ROW_Y0 &&
+        ty < FA_ROW_Y0 + FA_VIS * FA_ROW_PITCH &&
+        tx >= FA_PICK_X + 48 &&
+        tx < FA_PICK_X + FA_PICK_W - 48) {
+        int r = g_fa_page * FA_VIS +
+                (ty - FA_ROW_Y0) / FA_ROW_PITCH;
+        if (r < 0 || r >= rows)
+            return 1;
+        u_puts("UI FILEAPI tap row=");
+        u_dec((u64)r);
+        u_puts(" name=");
+        u_puts(names[r]);
+        u_putc('\n');
+        if (!strcmp(names[r], "..")) {
+            char *slash = strrchr(g_fa_dir, '/');
+            if (slash && slash != g_fa_dir)
+                *slash = 0;
+            else
+                web_scopy(g_fa_dir, "/", 256);
+            g_fa_page = 0;
+            g_fa_nsel = 0;
+            draw_browser();
+            present();
+            return 1;
+        }
+        if (isdirs[r]) {
+            web_scopy(g_fa_dir, paths[r], 256);
+            g_fa_page = 0;
+            g_fa_nsel = 0;
+            draw_browser();
+            present();
+            return 1;
+        }
+        /* a file row */
+        if (g_fa_mode == 3)
+            return 1; /* directory mode: files inert */
+        if (g_fa_mode == 2) {
+            web_scopy(g_fa_name, names[r], 128);
+            draw_browser();
+            present();
+            return 1;
+        }
+        if (!g_fa_multiple) {
+            fa_grant_set(g_fa_origin, paths[r], 1, 0);
+            fa_picker_done(paths[r]);
+            return 1;
+        }
+        for (i = 0; i < g_fa_nsel; i++)
+            if (g_fa_sel[i] == r) {
+                for (; i + 1 < g_fa_nsel; i++)
+                    g_fa_sel[i] = g_fa_sel[i + 1];
+                g_fa_nsel--;
+                draw_browser();
+                present();
+                return 1;
+            }
+        if (g_fa_nsel < FA_MAX_ENT)
+            g_fa_sel[g_fa_nsel++] = r;
+        draw_browser();
+        present();
+        return 1;
+    }
+    return 1; /* modal */
+}
+
+/* ==================================================================
    PAY-S1 host engine: native payment sheet for the
    Payment Request subset (JS surface in pay.c).  The
    only instrument is a SIMULATED test card
@@ -74969,6 +76229,29 @@ pwa_page_area:
                             fill_rect(tx0 + 18, y + 38, 12,
                                       6, tc);
                         }
+                    } else if (F->type == FT_FILE) {
+                        /* FILEAPI-S1: Choose File button
+                           + chosen names */
+                        fill_round_rect(WEB_MARGIN, y + 6,
+                                        320, 64, 12,
+                                        F->dis
+                                            ? PX(51, 65, 85)
+                                            : PX(37, 99,
+                                                 235));
+                        draw_text_c(WEB_MARGIN + 160,
+                                    y + 24, 1, COL_WHITE,
+                                    "Choose File");
+                        draw_text_n(
+                            WEB_MARGIN + 344, y + 24, 1,
+                            F->dis ? PX(100, 116, 139)
+                                   : PX(226, 232, 240),
+                            F->nfiles ? F->value
+                                      : "No file chosen",
+                            web_slen(F->nfiles
+                                         ? F->value
+                                         : "No file "
+                                           "chosen"),
+                            0);
                     } else {
                         /* text / password / textarea: the
                            input box - value tail-fitted,
@@ -75651,6 +76934,11 @@ pwa_page_area:
     /* SPEECH-S1: microphone permission dialog */
     if (g_speech_prompt_show)
         speech_draw_prompt();
+    /* FILEAPI-S1: file picker + permission dialog */
+    if (g_fa_show)
+        fa_draw_picker();
+    if (g_fa_perm_show)
+        fa_draw_perm();
 }
 
 /* FORMS-S2: a tap on a dropdown row - a disabled option
@@ -75926,6 +77214,23 @@ static void web_field_tap(int fi)
             js_dom_change(F->node);
         return;
     }
+    if (F->type == FT_FILE) {
+        char origin[128];
+        ws_origin(origin, (int)sizeof origin);
+        if (fa_host_picker(4, origin, "/Documents", "",
+                           F->accept,
+                           F->multiple, 0) == 0) {
+            g_fa_input_field = fi;
+            u_puts("UI WEB filepick i=");
+            u_dec((u64)fi);
+            u_puts(" name=");
+            u_puts(F->name);
+            u_putc('\n');
+            draw_browser();
+            present();
+        }
+        return;
+    }
     if (F->type == FT_SUBMIT) {
         web_submit_form(fi);
         return;
@@ -76098,6 +77403,10 @@ static void web_hit(int tx, int ty)
         return; /* WEBUSB-S1 modal device picker */
     if (speech_prompt_hit(tx, ty))
         return; /* SPEECH-S1 modal mic dialog */
+    if (fa_picker_hit(tx, ty))
+        return; /* FILEAPI-S1 modal file picker */
+    if (fa_perm_hit(tx, ty))
+        return; /* FILEAPI-S1 modal permission dialog */
     if (pwa_prompt_hit(tx, ty))
         return; /* PWA-S1 modal install dialog */
     if (pwa_standalone_hit(tx, ty))
@@ -81410,6 +82719,8 @@ int js_host_opfs_stat(const char *path, int *isdir,
 {
     char origin[WS_ORIGIN_CAP];
     int i;
+    if (path[0] == '/') /* FILEAPI-S1 shared area */
+        return fa_host_stat(path, isdir, size);
     if (!path[0]) {
         *isdir = 1;
         *size = 0;
@@ -81429,6 +82740,8 @@ int js_host_opfs_stat(const char *path, int *isdir,
 int js_host_opfs_create(const char *path, int isdir)
 {
     char origin[WS_ORIGIN_CAP];
+    if (path[0] == '/')
+        return fa_host_create(path, isdir);
     struct opfs_ent *e;
     int olen, plen = web_slen(path);
     ws_origin(origin, (int)sizeof origin);
@@ -81461,6 +82774,8 @@ int js_host_opfs_write(const char *path, const u8 *data,
                        int len)
 {
     char origin[WS_ORIGIN_CAP];
+    if (path[0] == '/')
+        return fa_host_write(path, data, len);
     int i, delta;
     if (len < 0 || len > OPFS_FILE_MAX) {
         opfs_quota_marker(path);
@@ -81488,6 +82803,8 @@ int js_host_opfs_write(const char *path, const u8 *data,
 int js_host_opfs_read(const char *path, u8 *out, int cap)
 {
     char origin[WS_ORIGIN_CAP];
+    if (path[0] == '/')
+        return fa_host_read(path, out, cap);
     int i, j;
     ws_origin(origin, (int)sizeof origin);
     i = opfs_find(origin, web_slen(origin), path,
@@ -81506,6 +82823,8 @@ int js_host_opfs_read(const char *path, u8 *out, int cap)
 int js_host_opfs_remove(const char *path)
 {
     char origin[WS_ORIGIN_CAP];
+    if (path[0] == '/')
+        return fa_host_remove(path);
     int i;
     ws_origin(origin, (int)sizeof origin);
     i = opfs_find(origin, web_slen(origin), path,
@@ -81524,6 +82843,8 @@ int js_host_opfs_child(const char *dir, int idx, char *out,
                        int cap, int *isdir)
 {
     char origin[WS_ORIGIN_CAP];
+    if (dir[0] == '/')
+        return fa_host_child(dir, idx, out, cap, isdir);
     int olen, dlen = web_slen(dir), i, seen = 0;
     ws_origin(origin, (int)sizeof origin);
     olen = web_slen(origin);
@@ -83841,6 +85162,7 @@ void ui_main(const void *dtb_ptr)
                         permissions (kv "clip") */
     cred_load_all(); /* CRED-S1: password credentials +
                         passkeys (kv "cred") */
+    fa_load_all(); /* FILEAPI-S1: shared files + grants */
     speech_load_all(); /* SPEECH-S1: microphone
                           permissions (kv "speech") */
     imgtab_load(); /* SAVEIMG-S1: the saved-image index
@@ -83900,6 +85222,29 @@ void ui_main(const void *dtb_ptr)
         if (ev_press) {
             int px = ev_press_x, py = ev_press_y;
             ev_press = 0;
+            /* FILEAPI-S1: remember the pressed element
+               (drag source / long-press file drop) */
+            g_fa_press_node = -1;
+            g_fa_press_drag = -1;
+            g_fa_press_ms = js_host_millis();
+            if (g_state == STATE_APP &&
+                app_at(g_app)->page == 25 &&
+                g_web_state == 1 && !g_web_view &&
+                !g_web_menu && py >= WEB_TOP) {
+                int n = web_dyn_hit_node(px, py);
+                int a = n;
+                g_fa_press_node = n;
+                while (a > 0) {
+                    char dv[16];
+                    if (dom_get_attr(a, "draggable", dv,
+                                     (int)sizeof dv) >= 0 &&
+                        s_eq(dv, "true")) {
+                        g_fa_press_drag = a;
+                        break;
+                    }
+                    a = dom_parent(a);
+                }
+            }
             if (g_state == STATE_APP &&
                 app_at(g_app)->page == 25)
                 web_dyn_press(px, py);
@@ -83912,7 +85257,142 @@ void ui_main(const void *dtb_ptr)
         }
         if (ev_release) {
             ev_release = 0;
+            if (g_fa_dragging) {
+                int tgt = web_dyn_hit_node(g_ges_lx,
+                                           g_ges_ly);
+                u_puts("UI FILEAPI release tgt=");
+                u_dec((u64)(tgt + 1));
+                u_puts(" y=");
+                u_dec((u64)g_ges_ly);
+                u_putc('\n');
+                js_dom_drag_end(tgt, g_ges_lx, g_ges_ly);
+                g_fa_dragging = 0;
+                draw_browser();
+                present();
+            }
+            g_fa_press_node = -1;
+            g_fa_press_drag = -1;
             web_dyn_release();
+        }
+        /* FILEAPI-S1: long press (800 ms, no drift)
+           opens the picker in file-drop mode - the
+           simulated OS file drag; the chosen file
+           drops on the pressed element */
+        if (g_ges_active && g_fa_press_node > 0 &&
+            g_fa_press_drag < 0 &&
+            !g_fa_dragging && g_ges_max <= GES_TAP_SLOP &&
+            js_host_millis() - g_fa_press_ms >= 800 &&
+            g_fa_drop_node < 0 && g_fa_input_field < 0 &&
+            g_state == STATE_APP &&
+            app_at(g_app)->page == 25) {
+            char origin[128];
+            ws_origin(origin, (int)sizeof origin);
+            if (fa_host_picker(5, origin, "/Documents", "",
+                               "",
+                               0, 0) == 0) {
+                g_fa_drop_node = g_fa_press_node;
+                g_fa_drop_x = g_ges_lx;
+                g_fa_drop_y = g_ges_ly;
+                g_fa_swallow_tap = 1;
+                u_puts("UI FILEAPI longpress node=");
+                u_dec((u64)g_fa_drop_node);
+                u_putc('\n');
+                draw_browser();
+                present();
+            }
+            g_fa_press_node = -1;
+        }
+        /* FILEAPI-S1: input-file / file-drop picker
+           settle (the JS pickers settle in fa_tick) */
+        if (g_fa_input_field >= 0 || g_fa_drop_node >= 0) {
+            static char fpaths_buf[2048];
+            int ev = fa_host_picker_event(
+                fpaths_buf, (int)sizeof fpaths_buf);
+            if (ev != 0) {
+                if (g_fa_input_field >= 0) {
+                    int fi = g_fa_input_field;
+                    g_fa_input_field = -1;
+                    if (ev > 0 && fi < g_web_nfields) {
+                        struct web_field *F =
+                            &web_fields[fi];
+                        const char *pp = fpaths_buf;
+                        F->nfiles = 0;
+                        while (*pp && F->nfiles < 4) {
+                            int i2 = 0;
+                            while (pp[i2] &&
+                                   pp[i2] != '\n' &&
+                                   i2 < 127) {
+                                F->fpaths[F->nfiles]
+                                         [i2] = pp[i2];
+                                i2++;
+                            }
+                            F->fpaths[F->nfiles][i2] = 0;
+                            if (F->fpaths[F->nfiles][0])
+                                F->nfiles++;
+                            pp += i2 +
+                                  (pp[i2] == '\n'
+                                       ? 1
+                                       : 0);
+                        }
+                        if (F->nfiles > 0) {
+                            const char *base =
+                                F->fpaths[0];
+                            int q;
+                            for (q = 0;
+                                 F->fpaths[0][q]; q++)
+                                if (F->fpaths[0][q] ==
+                                    '/')
+                                    base = F->fpaths[0] +
+                                           q + 1;
+                            web_scopy(F->value,
+                                      "C:\\fakepath\\",
+                                      WEB_FVAL_MAX);
+                            {
+                                int vl =
+                                    web_slen(F->value);
+                                int q2;
+                                for (q2 = 0; base[q2] &&
+                                             vl <
+                                                 WEB_FVAL_MAX -
+                                                     1;
+                                     q2++)
+                                    F->value[vl++] =
+                                        base[q2];
+                                F->value[vl] = 0;
+                            }
+                        }
+                        u_puts("UI WEB filechosen i=");
+                        u_dec((u64)fi);
+                        u_puts(" n=");
+                        u_dec((u64)F->nfiles);
+                        u_puts(" value=");
+                        u_puts(F->value);
+                        u_putc('\n');
+                        draw_browser();
+                        present();
+                        if (F->node > 0)
+                            js_dom_change(F->node);
+                    } else {
+                        u_puts("UI WEB filecancel i=");
+                        u_dec((u64)fi);
+                        u_putc('\n');
+                        draw_browser();
+                        present();
+                    }
+                } else {
+                    int node = g_fa_drop_node;
+                    g_fa_drop_node = -1;
+                    draw_browser();
+                    present();
+                    if (ev > 0)
+                        js_dom_drop_files(node,
+                                          fpaths_buf,
+                                          g_fa_drop_x,
+                                          g_fa_drop_y);
+                    else
+                        u_puts("UI FILEAPI dropcancel\n");
+                }
+            }
         }
         if ((ev_tap || ev_gesture || ev_esc) && g_state != STATE_LOCK)
             g_last_activity = rd_cntpct();
@@ -83984,7 +85464,26 @@ void ui_main(const void *dtb_ptr)
                 present();
             } else if (g_state == STATE_APP &&
                        app_at(g_app)->page == 25) {
-                if (g_web_selopen >= 0) {
+                /* FILEAPI-S1: an in-page drag session
+                   owns the gesture (no page scroll) */
+                if (!g_fa_dragging &&
+                    g_fa_press_drag > 0 &&
+                    g_ges_max > 40) {
+                    if (js_dom_drag_start(
+                            g_fa_press_drag, g_ges_lx,
+                            g_ges_ly)) {
+                        g_fa_dragging = 1;
+                        g_fa_swallow_tap = 1;
+                    }
+                }
+                if (g_fa_dragging) {
+                    int tgt = web_dyn_hit_node(g_ges_lx,
+                                               g_ges_ly);
+                    js_dom_drag_move(tgt, g_ges_lx,
+                                     g_ges_ly);
+                    draw_browser();
+                    present();
+                } else if (g_web_selopen >= 0) {
                     /* FORMS-S2: with a dropdown open the
                        drag scrolls its option list, not
                        the page */
@@ -84139,6 +85638,12 @@ void ui_main(const void *dtb_ptr)
                 u_dec((u64)web_max_scroll());
                 u_putc('\n');
             }
+        }
+        if (ev_tap && g_fa_swallow_tap) {
+            /* FILEAPI-S1: the tap that ends a drag /
+               long press is not a click */
+            ev_tap = 0;
+            g_fa_swallow_tap = 0;
         }
         if (ev_tap) {
             int tx = ev_tap_x, ty = ev_tap_y;

@@ -303,6 +303,20 @@ extern int dom_remove_child(int parent, int child);
 extern int dom_insert_adjacent(int n, const char *pos,
                                const char *html);
 extern int dom_node_field(int n);
+/* FILEAPI-S1 host accessors (ui.c) */
+extern int dom_field_type(int fi);
+extern int dom_field_files(int fi, int idx, char *out,
+                           int cap);
+static JSValue fa_make_filelist(JSContext *ctx,
+                                JSValue *files, int n);
+static JSValue fa_file_for_path(JSContext *ctx,
+                                const char *path);
+int js_on_js_stack(void);
+static void js_dispatch_event_obj(JSContext *ctx,
+                                  int node,
+                                  const char *type,
+                                  JSValue ev);
+static void fa_event_decorate(JSContext *ctx, JSValue ev);
 extern int dom_field_value(int fi, char *buf, int cap);
 extern void dom_field_set_value(int fi, const char *val);
 extern int dom_field_checked(int fi);
@@ -683,6 +697,13 @@ static JSValue js_el_value_set(JSContext *ctx,
     const char *s = JS_ToCString(ctx, arg);
     if (node >= 0 && s) {
         fi = dom_node_field(node);
+        if (fi >= 0 && dom_field_type(fi) == 8 && s[0]) {
+            /* FILEAPI-S1: a file input's value may only
+               be set to the empty string (spec rule) */
+            JS_FreeCString(ctx, s);
+            return JS_ThrowTypeError(
+                ctx, "file input value is read-only");
+        }
         if (fi >= 0)
             dom_field_set_value(fi, s);
         else if (js_el_is_select(node))
@@ -1918,10 +1939,13 @@ static JSValue js_el_addlistener(JSContext *ctx,
             "animationstart", "animationiteration",
             "animationend", "transitionrun",
             "transitionstart", "transitionend",
-            "transitioncancel"
+            "transitioncancel",
+            /* FILEAPI-S1: 23..29 drag and drop */
+            "dragstart", "drag", "dragenter",
+            "dragover", "dragleave", "drop", "dragend"
         };
         int t = -1, k;
-        for (k = 0; k < 23; k++)
+        for (k = 0; k < 30; k++)
             if (strcmp(ty, names[k]) == 0)
                 t = k;
         if (t < 0) {
@@ -8637,6 +8661,84 @@ static JSValue js_url_revoke_object_url(
     return JS_UNDEFINED;
 }
 
+
+/* FILEAPI-S1: draggable / files / dispatchEvent */
+static JSValue js_el_draggable_get(JSContext *ctx,
+                                   JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val);
+    char buf[32];
+    if (node < 0 ||
+        dom_get_attr(node, "draggable", buf,
+                     (int)sizeof buf) < 0)
+        return JS_FALSE;
+    return JS_NewBool(ctx, strcmp(buf, "true") == 0);
+}
+static JSValue js_el_draggable_set(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   JSValueConst arg)
+{
+    int node = js_el_node(ctx, this_val);
+    if (node >= 0)
+        dom_set_attr(node, "draggable",
+                     JS_ToBool(ctx, arg) == 1 ? "true"
+                                              : "false");
+    return JS_UNDEFINED;
+}
+static JSValue js_el_files_get(JSContext *ctx,
+                               JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val), fi, i, n = 0;
+    JSValue files[4];
+    if (node < 0)
+        return JS_NULL;
+    fi = dom_node_field(node);
+    if (fi < 0 || dom_field_type(fi) != 8)
+        return JS_NULL; /* only file inputs (stated) */
+    for (i = 0; i < 4; i++) {
+        char path[256];
+        if (dom_field_files(fi, i, path,
+                            (int)sizeof path) < 0)
+            break;
+        files[n++] = fa_file_for_path(ctx, path);
+    }
+    return fa_make_filelist(ctx, files, n);
+}
+static JSValue js_el_dispatch(JSContext *ctx,
+                              JSValueConst this_val,
+                              int argc,
+                              JSValueConst *argv)
+{
+    int node = js_el_node(ctx, this_val);
+    JSValue tv, target;
+    const char *type;
+    int prevented = 0;
+    if (node < 0 || argc < 1 || !JS_IsObject(argv[0]))
+        return JS_ThrowTypeError(
+            ctx, "dispatchEvent: event object required");
+    tv = JS_GetPropertyStr(ctx, argv[0], "type");
+    type = JS_IsString(tv) ? JS_ToCString(ctx, tv) : 0;
+    JS_FreeValue(ctx, tv);
+    if (!type)
+        return JS_ThrowTypeError(
+            ctx, "dispatchEvent: event.type required");
+    target = JS_GetPropertyStr(ctx, argv[0], "target");
+    if (JS_IsUndefined(target))
+        JS_SetPropertyStr(ctx, argv[0], "target",
+                          js_el_wrap(node));
+    JS_FreeValue(ctx, target);
+    fa_event_decorate(ctx, argv[0]);
+    js_dispatch_event_obj(ctx, node, type, argv[0]);
+    {
+        JSValue dp = JS_GetPropertyStr(
+            ctx, argv[0], "defaultPrevented");
+        prevented = JS_ToBool(ctx, dp) == 1;
+        JS_FreeValue(ctx, dp);
+    }
+    JS_FreeCString(ctx, type);
+    return JS_NewBool(ctx, !prevented);
+}
+
 static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("tagName", js_el_tagname, js_noop_set),
     JS_CGETSET_DEF("id", js_el_id_get, js_el_id_set),
@@ -8686,6 +8788,11 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CFUNC_DEF("setAttribute", 2, js_el_setattr),
     JS_CFUNC_DEF("removeAttribute", 1, js_el_delattr),
     JS_CFUNC_DEF("addEventListener", 2, js_el_addlistener),
+    /* FILEAPI-S1 */
+    JS_CFUNC_DEF("dispatchEvent", 1, js_el_dispatch),
+    JS_CGETSET_DEF("draggable", js_el_draggable_get,
+                   js_el_draggable_set),
+    JS_CGETSET_DEF("files", js_el_files_get, js_noop_set),
     JS_CFUNC_DEF("appendChild", 1, js_el_append),
     JS_CFUNC_DEF("append", 1, js_el_append2),
     JS_CFUNC_DEF("prepend", 1, js_el_prepend),
@@ -9209,6 +9316,71 @@ static JSValue js_doc_root_get(JSContext *ctx,
     return js_qs_common(ctx, "html", 0);
 }
 
+
+/* FILEAPI-S1: shared event-object helpers
+   (preventDefault / stopPropagation on every
+   dispatched event object) */
+static JSValue fa_ev_prevent(JSContext *ctx,
+                             JSValueConst this_val,
+                             int argc,
+                             JSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    JS_SetPropertyStr(ctx, this_val, "defaultPrevented",
+                      JS_TRUE);
+    return JS_UNDEFINED;
+}
+static JSValue fa_ev_stop(JSContext *ctx,
+                          JSValueConst this_val, int argc,
+                          JSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    JS_SetPropertyStr(ctx, this_val, "_stopped", JS_TRUE);
+    return JS_UNDEFINED;
+}
+static JSValue fa_ev_stop_imm(JSContext *ctx,
+                              JSValueConst this_val,
+                              int argc,
+                              JSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    JS_SetPropertyStr(ctx, this_val, "_stopped", JS_TRUE);
+    JS_SetPropertyStr(ctx, this_val, "_imm", JS_TRUE);
+    return JS_UNDEFINED;
+}
+static void fa_event_decorate(JSContext *ctx, JSValue ev)
+{
+    JSValue dp;
+    JS_SetPropertyStr(
+        ctx, ev, "preventDefault",
+        JS_NewCFunction(ctx, fa_ev_prevent,
+                        "preventDefault", 0));
+    JS_SetPropertyStr(
+        ctx, ev, "stopPropagation",
+        JS_NewCFunction(ctx, fa_ev_stop, "stopPropagation",
+                        0));
+    JS_SetPropertyStr(
+        ctx, ev, "stopImmediatePropagation",
+        JS_NewCFunction(ctx, fa_ev_stop_imm,
+                        "stopImmediatePropagation", 0));
+    dp = JS_GetPropertyStr(ctx, ev, "defaultPrevented");
+    if (JS_IsUndefined(dp))
+        JS_SetPropertyStr(ctx, ev, "defaultPrevented",
+                          JS_FALSE);
+    JS_FreeValue(ctx, dp);
+}
+static int fa_ev_flag(JSContext *ctx, JSValue ev,
+                      const char *name)
+{
+    JSValue v = JS_GetPropertyStr(ctx, ev, name);
+    int r = JS_ToBool(ctx, v) == 1;
+    JS_FreeValue(ctx, v);
+    return r;
+}
+
 /* ----- event dispatch (called from ui.c) -----
  * js_dom_click: a tap, dispatched by web_hit. js_dom_
  * change (FORMS-S2): a user-driven value change on a
@@ -9219,6 +9391,8 @@ static JSValue js_doc_root_get(JSContext *ctx,
 struct js_click_job {
     int node;
     int type; /* 0 = click, 1 = change, 2..7 media */
+    JSValue ev; /* FILEAPI-S1: caller-built event object
+                   (JS_UNDEFINED = build here) */
     /* ANIMAPI-S1: animation/transition event fields */
     char anim_name[48];
     char trans_prop[40];
@@ -9238,10 +9412,13 @@ static void js_click_body(void *arg)
         "animationstart", "animationiteration",
         "animationend", "transitionrun",
         "transitionstart", "transitionend",
-        "transitioncancel"
+        "transitioncancel",
+        /* FILEAPI-S1: 23..29 */
+        "dragstart", "drag", "dragenter", "dragover",
+        "dragleave", "drop", "dragend"
     };
     const char *tname =
-        (j->type >= 0 && j->type < 23) ? tnames[j->type]
+        (j->type >= 0 && j->type < 30) ? tnames[j->type]
                                        : "click";
     int chain[64], nc = 0, n, i, k;
     /* the bubble chain is collected first: a handler may
@@ -9261,13 +9438,18 @@ static void js_click_body(void *arg)
         }
     }
     for (i = 0; i < nc; i++) {
-        JSValue ev = JS_NewObject(g_ctx);
-        JS_SetPropertyStr(g_ctx, ev, "type",
-                          JS_NewString(g_ctx, tname));
-        JS_SetPropertyStr(g_ctx, ev, "target",
-                          js_el_wrap(j->node));
+        JSValue ev = JS_IsUndefined(j->ev)
+                         ? JS_NewObject(g_ctx)
+                         : JS_DupValue(g_ctx, j->ev);
+        if (JS_IsUndefined(j->ev)) {
+            JS_SetPropertyStr(g_ctx, ev, "type",
+                              JS_NewString(g_ctx, tname));
+            JS_SetPropertyStr(g_ctx, ev, "target",
+                              js_el_wrap(j->node));
+        }
         JS_SetPropertyStr(g_ctx, ev, "currentTarget",
                           js_el_wrap(chain[i]));
+        fa_event_decorate(g_ctx, ev);
         if (j->type >= 16) {
             JS_SetPropertyStr(g_ctx, ev, "animationName",
                               JS_NewString(g_ctx,
@@ -9297,8 +9479,16 @@ static void js_click_body(void *arg)
                 js_report_exception(g_ctx);
             JS_FreeValue(g_ctx, r);
             JS_FreeValue(g_ctx, th);
+            if (fa_ev_flag(g_ctx, ev, "_imm"))
+                break;
         }
-        JS_FreeValue(g_ctx, ev);
+        {
+            int stopped = fa_ev_flag(g_ctx, ev,
+                                      "_stopped");
+            JS_FreeValue(g_ctx, ev);
+            if (stopped)
+                break;
+        }
     }
     js_drain_jobs();
     js_host_after_burst();
@@ -9324,18 +9514,68 @@ static void js_dom_event(int node, int type)
             "animationstart", "animationiteration",
             "animationend", "transitionrun",
             "transitionstart", "transitionend",
-            "transitioncancel"
+            "transitioncancel",
+            /* FILEAPI-S1: 23..29 drag and drop */
+            "dragstart", "drag", "dragenter",
+            "dragover", "dragleave", "drop", "dragend"
         };
         snprintf(mbuf, sizeof mbuf, "dom%s node=%d tag=%s",
-                 (type >= 0 && type < 23) ? tnames[type]
+                 (type >= 0 && type < 30) ? tnames[type]
                                           : "click",
                  node, tag);
     }
     js_host_marker(mbuf);
     job.node = node;
     job.type = type;
+    job.ev = JS_UNDEFINED;
+    job.anim_name[0] = 0;
+    job.trans_prop[0] = 0;
+    job.elapsed_s = 0;
     js_invoke((void *)js_click_body, &job,
               (void *)(g_js_stack + (1 << 20)));
+}
+
+/* FILEAPI-S1: dispatch a caller-built event object
+   (drag family / dispatchEvent) through the same
+   bubble walk on the JS stack */
+static void js_dispatch_event_obj(JSContext *ctx, int node,
+                                  const char *type,
+                                  JSValue ev)
+{
+    static const char *names[] = {
+        "click", "change", "loadedmetadata", "play",
+        "pause", "ended", "timeupdate", "error",
+        "ratechange", "waiting", "canplay", "progress",
+        "loadeddata", "fullscreenchange",
+        "enterpictureinpicture",
+        "leavepictureinpicture", "animationstart",
+        "animationiteration", "animationend",
+        "transitionrun", "transitionstart",
+        "transitionend", "transitioncancel",
+        "dragstart", "drag", "dragenter", "dragover",
+        "dragleave", "drop", "dragend"
+    };
+    struct js_click_job job;
+    int t = -1, k;
+    (void)ctx;
+    for (k = 0; k < 30; k++)
+        if (!strcmp(type, names[k]))
+            t = k;
+    if (t < 0 || !g_ctx || node <= 0)
+        return;
+    job.node = node;
+    job.type = t;
+    job.ev = ev;
+    job.anim_name[0] = 0;
+    job.trans_prop[0] = 0;
+    job.elapsed_s = 0;
+    if (js_on_js_stack())
+        js_click_body(&job); /* dispatchEvent from JS:
+                                nested stack switch would
+                                restart under live frames */
+    else
+        js_invoke((void *)js_click_body, &job,
+                  (void *)(g_js_stack + (1 << 20)));
 }
 
 void js_dom_click(int node)
@@ -18574,6 +18814,42 @@ static void js_idb_install_class(JSContext *ctx)
     JS_FreeValue(ctx, glob);
 }
 
+
+/* FILEAPI-S1 state (declared before OPFS-S1: the
+   handle family enforces shared-area permissions).
+   The full surface is further down, after OPFS. */
+int fa_host_picker(int mode, const char *origin,
+                   const char *start_dir,
+                   const char *suggested,
+                   const char *exts, int multiple,
+                   int rw);
+int fa_host_picker_event(char *paths, int cap);
+int fa_host_perm(const char *origin, const char *path,
+                 int write);
+int fa_host_perm_request(const char *origin,
+                         const char *path, int write);
+int fa_host_perm_event(void);
+void fa_host_close_all(void);
+int dom_field_files(int fi, int idx, char *out, int cap);
+int dom_field_type(int fi);
+static struct fa_state {
+    JSContext *ctx;
+    int pending; /* 1 picker, 2 permission */
+    int mode;    /* picker mode 1/2/3 */
+    JSValue resolve, reject;
+    char origin[128];
+    int secure;
+    JSValue dt;
+    int drag_node, drag_target, drop_ok, dragging;
+    char perm_path[256];
+} g_fa_js;
+static int fa_check(const char *path, int write)
+{
+    if (path[0] != '/')
+        return 1; /* OPFS: origin-private, always */
+    return fa_host_perm(g_fa_js.origin, path, write) == 1;
+}
+
 /* ---------- OPFS-S1: Origin Private File System ----
    navigator.storage.getDirectory() + FileSystemHandle/
    FileSystemDirectoryHandle/FileSystemFileHandle over
@@ -18780,10 +19056,12 @@ static int opfs_join(char *out, int cap, const char *dir,
                      const char *name)
 {
     int dl = (int)strlen(dir), nl = (int)strlen(name);
-    if (dl + (dl ? 1 : 0) + nl >= cap)
+    /* FILEAPI-S1: dir "/" joins without a second slash */
+    if (dl + ((dl && dir[dl - 1] != '/') ? 1 : 0) + nl >=
+        cap)
         return -1;
     memcpy(out, dir, (size_t)dl);
-    if (dl)
+    if (dl && dir[dl - 1] != '/')
         out[dl++] = '/';
     memcpy(out + dl, name, (size_t)nl + 1);
     return 0;
@@ -18800,6 +19078,9 @@ static JSValue opfs_name_get(JSContext *ctx,
                              JSValueConst this_val)
 {
     struct opfs_handle *h = opfs_handle_of(this_val);
+    if (h && strcmp(h->path, "/") == 0)
+        return JS_NewString(ctx, "Files"); /* FILEAPI-S1
+            shared root display name, stated */
     return JS_NewString(
         ctx, h ? opfs_basename(h->path) : "");
 }
@@ -18814,14 +19095,62 @@ static JSValue opfs_is_same(JSContext *ctx,
                strcmp(h->path, o->path) == 0;
     return opfs_resolved(ctx, JS_NewBool(ctx, same));
 }
+/* FILEAPI-S1: real permissions for shared-area
+   handles (magic 0 = query, 1 = request); OPFS handles
+   always resolve "granted" (origin-private) */
 static JSValue opfs_perm(JSContext *ctx,
                          JSValueConst this_val, int argc,
-                         JSValueConst *argv)
+                         JSValueConst *argv, int magic)
 {
-    (void)this_val;
-    (void)argc;
-    (void)argv;
-    return opfs_resolved(ctx, JS_NewString(ctx, "granted"));
+    struct opfs_handle *h = opfs_handle_of(this_val);
+    int write = 0, st;
+    if (!h || h->path[0] != '/')
+        return opfs_resolved(
+            ctx, JS_NewString(ctx, "granted"));
+    if (argc >= 1 && JS_IsObject(argv[0])) {
+        JSValue mv = JS_GetPropertyStr(ctx, argv[0],
+                                       "mode");
+        if (JS_IsString(mv)) {
+            const char *m = JS_ToCString(ctx, mv);
+            if (m && !strcmp(m, "readwrite"))
+                write = 1;
+            if (m)
+                JS_FreeCString(ctx, m);
+        }
+        JS_FreeValue(ctx, mv);
+    }
+    st = fa_host_perm(g_fa_js.origin, h->path, write);
+    if (magic == 0 || st == 1)
+        return opfs_resolved(
+            ctx, JS_NewString(ctx, st == 1 ? "granted"
+                                  : st == -1 ? "denied"
+                                             : "prompt"));
+    if (g_fa_js.pending)
+        return opfs_resolved(
+            ctx, JS_NewString(ctx, "prompt"));
+    if (fa_host_perm_request(g_fa_js.origin, h->path,
+                             write) != 0)
+        return opfs_resolved(
+            ctx, JS_NewString(ctx, "prompt"));
+    {
+        JSValue fns[2], prom;
+        prom = JS_NewPromiseCapability(ctx, fns);
+        if (JS_IsException(prom))
+            return prom;
+        g_fa_js.pending = 2;
+        g_fa_js.resolve = fns[0];
+        g_fa_js.reject = fns[1];
+        js_scopy(g_fa_js.perm_path, h->path,
+                 (int)sizeof g_fa_js.perm_path);
+        return prom;
+    }
+}
+static JSValue fa_not_allowed(JSContext *ctx)
+{
+    return opfs_rejected(
+        ctx, "NotAllowedError",
+        "permission not granted for this file "
+        "(requestPermission first)");
 }
 /* ----- directory ----- */
 static JSValue opfs_get_child(JSContext *ctx,
@@ -18852,6 +19181,8 @@ static JSValue opfs_get_child(JSContext *ctx,
         create = JS_ToBool(ctx, cv) == 1;
         JS_FreeValue(ctx, cv);
     }
+    if (!fa_check(h->path, create))
+        return fa_not_allowed(ctx); /* FILEAPI-S1 */
     if (js_host_opfs_stat(h->path, &isdir, &size) != 0 ||
         !isdir)
         return opfs_rejected(ctx, "NotFoundError",
@@ -18928,6 +19259,8 @@ static JSValue opfs_remove_entry(JSContext *ctx,
         recursive = JS_ToBool(ctx, rv) == 1;
         JS_FreeValue(ctx, rv);
     }
+    if (!fa_check(h->path, 1))
+        return fa_not_allowed(ctx); /* FILEAPI-S1 */
     if (opfs_join(path, (int)sizeof path, h->path, name) < 0)
         return opfs_rejected(ctx, "NotFoundError",
                              "entry not found");
@@ -18960,10 +19293,15 @@ static JSValue opfs_resolve(JSContext *ctx,
     int idx = 0;
     if (!h || !h->isdir || !o)
         return opfs_resolved(ctx, JS_NULL);
+    if ((h->path[0] == '/') != (o->path[0] == '/'))
+        return opfs_resolved(ctx, JS_NULL); /* FILEAPI-S1:
+            shared and OPFS trees never resolve */
     if (strcmp(h->path, o->path) == 0)
         return opfs_resolved(ctx, JS_NewArray(ctx));
     if (h->path[0] == 0) {
         rest = o->path;
+    } else if (strcmp(h->path, "/") == 0) {
+        rest = o->path + 1; /* FILEAPI-S1 shared root */
     } else {
         int dl = (int)strlen(h->path);
         if (strncmp(o->path, h->path, (size_t)dl) != 0 ||
@@ -19049,6 +19387,28 @@ static JSValue opfs_iterate(JSContext *ctx,
     if (!h || !h->isdir)
         return JS_ThrowTypeError(ctx,
                                  "not a directory handle");
+    if (!fa_check(h->path, 0)) {
+        /* FILEAPI-S1: iteration without a read grant
+           yields an empty iterator (stated; the async
+           iterator surface has no rejection channel
+           at creation) */
+        it = (struct opfs_iter *)calloc(1, sizeof *it);
+        if (!it)
+            return JS_ThrowOutOfMemory(ctx);
+        it->mode = magic;
+        js_scopy(it->dir, h->path, (int)sizeof it->dir);
+        it->names = (char (*)[64])calloc(1, 64);
+        it->isdirs = (int *)calloc(1, sizeof(int));
+        o = JS_NewObjectClass(ctx, g_opfs_iter_class_id);
+        if (JS_IsException(o)) {
+            free(it->names);
+            free(it->isdirs);
+            free(it);
+            return o;
+        }
+        JS_SetOpaque(o, it);
+        return o;
+    }
     it = (struct opfs_iter *)calloc(1, sizeof *it);
     if (!it)
         return JS_ThrowOutOfMemory(ctx);
@@ -19090,6 +19450,8 @@ static JSValue opfs_get_file(JSContext *ctx,
     (void)argv;
     if (!h || h->isdir)
         return JS_ThrowTypeError(ctx, "not a file handle");
+    if (!fa_check(h->path, 0))
+        return fa_not_allowed(ctx); /* FILEAPI-S1 */
     buf = (unsigned char *)malloc(OPFS_BUF_MAX);
     if (!buf)
         return JS_ThrowOutOfMemory(ctx);
@@ -19193,6 +19555,8 @@ static JSValue opfs_create_writable(JSContext *ctx,
         keep = JS_ToBool(ctx, kv) == 1;
         JS_FreeValue(ctx, kv);
     }
+    if (!fa_check(h->path, 1))
+        return fa_not_allowed(ctx); /* FILEAPI-S1 */
     if (js_host_opfs_stat(h->path, &isdir, &size) != 0 ||
         isdir)
         return opfs_rejected(ctx, "NotFoundError",
@@ -19222,6 +19586,8 @@ static JSValue opfs_create_sync(JSContext *ctx,
     (void)argv;
     if (!h || h->isdir)
         return JS_ThrowTypeError(ctx, "not a file handle");
+    if (!fa_check(h->path, 1))
+        return fa_not_allowed(ctx); /* FILEAPI-S1 */
     if (js_host_opfs_stat(h->path, &isdir, &size) != 0 ||
         isdir)
         return opfs_rejected(ctx, "NotFoundError",
@@ -19663,8 +20029,8 @@ static JSValue opfs_storage_persist(JSContext *ctx,
 }
 static const JSCFunctionListEntry opfs_handle_funcs[] = {
     JS_CFUNC_DEF("isSameEntry", 1, opfs_is_same),
-    JS_CFUNC_DEF("queryPermission", 0, opfs_perm),
-    JS_CFUNC_DEF("requestPermission", 0, opfs_perm),
+    JS_CFUNC_MAGIC_DEF("queryPermission", 0, opfs_perm, 0),
+    JS_CFUNC_MAGIC_DEF("requestPermission", 0, opfs_perm, 1),
     JS_CGETSET_DEF("kind", opfs_kind_get, 0),
     JS_CGETSET_DEF("name", opfs_name_get, 0),
 };
@@ -19679,8 +20045,8 @@ static const JSCFunctionListEntry opfs_dir_funcs[] = {
     JS_CFUNC_MAGIC_DEF("values", 0, opfs_iterate, 1),
     JS_CFUNC_MAGIC_DEF("entries", 0, opfs_iterate, 2),
     JS_CFUNC_DEF("isSameEntry", 1, opfs_is_same),
-    JS_CFUNC_DEF("queryPermission", 0, opfs_perm),
-    JS_CFUNC_DEF("requestPermission", 0, opfs_perm),
+    JS_CFUNC_MAGIC_DEF("queryPermission", 0, opfs_perm, 0),
+    JS_CFUNC_MAGIC_DEF("requestPermission", 0, opfs_perm, 1),
     JS_CGETSET_DEF("kind", opfs_kind_get, 0),
     JS_CGETSET_DEF("name", opfs_name_get, 0),
 };
@@ -19691,8 +20057,8 @@ static const JSCFunctionListEntry opfs_file_funcs[] = {
     JS_CFUNC_DEF("createSyncAccessHandle", 0,
                  opfs_create_sync),
     JS_CFUNC_DEF("isSameEntry", 1, opfs_is_same),
-    JS_CFUNC_DEF("queryPermission", 0, opfs_perm),
-    JS_CFUNC_DEF("requestPermission", 0, opfs_perm),
+    JS_CFUNC_MAGIC_DEF("queryPermission", 0, opfs_perm, 0),
+    JS_CFUNC_MAGIC_DEF("requestPermission", 0, opfs_perm, 1),
     JS_CGETSET_DEF("kind", opfs_kind_get, 0),
     JS_CGETSET_DEF("name", opfs_name_get, 0),
 };
@@ -19839,6 +20205,977 @@ static void opfs_install(JSContext *ctx, JSValue glob,
     JS_SetPropertyStr(ctx, nav, "storage", storage);
     /* File constructor + class */
     js_file_install(ctx, glob);
+}
+
+
+/* ---------- FILEAPI-S1: File System Access + drag and
+   drop + input type=file ----------
+   showOpenFilePicker / showSaveFilePicker /
+   showDirectoryPicker drive the native file picker
+   (ui.c) over the shared user file area (paths with a
+   leading '/': /Documents, /Pictures, /Music, /Videos,
+   /Downloads, /Desktop, seeded, kv-persisted, completed
+   downloads visible read-only under /Downloads, the
+   Files app lists them under Documents). Handles are
+   the OPFS-S1 FileSystemHandle family; the host routes
+   '/'-paths to the shared area, OPFS paths never start
+   with '/'. Permissions are real per (origin, path)
+   read/write grants: pickers grant what they picked,
+   queryPermission reports, requestPermission shows the
+   native dialog; handle operations enforce them
+   (NotAllowedError). Drag and drop: draggable elements
+   drag in-page (dragstart/drag/dragenter/dragover/
+   dragleave/drop/dragend, DataTransfer with data +
+   files/items); a long press opens the picker in
+   file-drop mode and the chosen file drops on the
+   pressed element (simulated OS file drag, stated).
+   input type=file opens the same picker; .files is a
+   FileList, value is C:\fakepath\<name>.
+   Caps (stated): shared area 64 entries, one file
+   4096 bytes, serialized 8176 bytes; one picker at a
+   time; picker needs a secure context. */
+static void fa_origin_of(const char *url, char *out,
+                         int cap)
+{
+    const char *p = strstr(url, "://");
+    int i = 0;
+    if (!p) {
+        js_scopy(out, url, cap);
+        return;
+    }
+    p += 3;
+    while (url + i < p && i < cap - 1) {
+        out[i] = url[i];
+        i++;
+    }
+    while (*p && *p != '/' && *p != '?' && *p != '#' &&
+           i < cap - 1)
+        out[i++] = *p++;
+    out[i] = 0;
+}
+static int fa_url_secure(const char *url)
+{
+    return url &&
+           (!strncmp(url, "https://", 8) ||
+            strstr(url, "://127.0.0.1") ||
+            strstr(url, "://localhost") ||
+            strstr(url, "://[::1]"));
+}
+static JSValue fa_dom_error(JSContext *ctx,
+                            const char *name,
+                            const char *msg)
+{
+    JSValue e = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, e, "name",
+                      JS_NewString(ctx, name));
+    JS_SetPropertyStr(ctx, e, "message",
+                      JS_NewString(ctx, msg));
+    return e;
+}
+static JSValue fa_promise(JSContext *ctx, JSValue val,
+                          int reject)
+{
+    JSValue glob = JS_GetGlobalObject(ctx);
+    JSValue prom = JS_GetPropertyStr(ctx, glob, "Promise");
+    JSValue fn = JS_GetPropertyStr(
+        ctx, prom, reject ? "reject" : "resolve");
+    JSValue r = JS_Call(ctx, fn, prom, 1, &val);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, prom);
+    JS_FreeValue(ctx, glob);
+    JS_FreeValue(ctx, val);
+    return r;
+}
+static JSValue fa_reject(JSContext *ctx, const char *name,
+                         const char *msg)
+{
+    return fa_promise(ctx, fa_dom_error(ctx, name, msg), 1);
+}
+/* ---- FileList / DataTransfer ---- */
+static JSValue fa_filelist_item(JSContext *ctx,
+                                JSValueConst this_val,
+                                int argc, JSValueConst *argv)
+{
+    int idx = 0;
+    JSValue v;
+    char key[16];
+    if (argc > 0)
+        JS_ToInt32(ctx, &idx, argv[0]);
+    if (idx < 0)
+        return JS_NULL;
+    snprintf(key, sizeof key, "%d", idx);
+    v = JS_GetPropertyStr(ctx, this_val, key);
+    if (JS_IsUndefined(v))
+        return JS_NULL;
+    return v;
+}
+static JSValue fa_make_filelist(JSContext *ctx,
+                                JSValue *files, int n)
+{
+    JSValue o = JS_NewObject(ctx);
+    int i;
+    for (i = 0; i < n; i++) {
+        char key[16];
+        snprintf(key, sizeof key, "%d", i);
+        JS_SetPropertyStr(ctx, o, key, files[i]);
+    }
+    JS_SetPropertyStr(ctx, o, "length",
+                      JS_NewInt32(ctx, n));
+    JS_SetPropertyStr(
+        ctx, o, "item",
+        JS_NewCFunction(ctx, fa_filelist_item, "item", 1));
+    return o;
+}
+/* a File object for a shared-area path (content read
+   through the OPFS host route) */
+static JSValue fa_file_for_path(JSContext *ctx,
+                                const char *path)
+{
+    static unsigned char buf[4096];
+    const char *base = path;
+    const char *p;
+    int n;
+    for (p = path; *p; p++)
+        if (*p == '/')
+            base = p + 1;
+    n = js_host_opfs_read(path, buf, (int)sizeof buf);
+    if (n < 0)
+        n = 0;
+    return js_blob_make_c(ctx, buf, n,
+                          "", base, 1);
+}
+static JSValue fa_dt_set_data(JSContext *ctx,
+                              JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+{
+    const char *type, *data;
+    JSValue store, types;
+    int i, n, found = 0;
+    if (argc < 2)
+        return JS_UNDEFINED;
+    type = JS_ToCString(ctx, argv[0]);
+    data = JS_ToCString(ctx, argv[1]);
+    if (!type || !data) {
+        if (type)
+            JS_FreeCString(ctx, type);
+        if (data)
+            JS_FreeCString(ctx, data);
+        return JS_UNDEFINED;
+    }
+    store = JS_GetPropertyStr(ctx, this_val, "_data");
+    JS_SetPropertyStr(ctx, store, type,
+                      JS_NewString(ctx, data));
+    JS_FreeValue(ctx, store);
+    types = JS_GetPropertyStr(ctx, this_val, "types");
+    n = 0;
+    {
+        JSValue lv = JS_GetPropertyStr(ctx, types,
+                                       "length");
+        JS_ToInt32(ctx, &n, lv);
+        JS_FreeValue(ctx, lv);
+    }
+    for (i = 0; i < n; i++) {
+        JSValue t = JS_GetPropertyUint32(ctx, types, i);
+        const char *ts = JS_ToCString(ctx, t);
+        if (ts && !strcmp(ts, type))
+            found = 1;
+        if (ts)
+            JS_FreeCString(ctx, ts);
+        JS_FreeValue(ctx, t);
+    }
+    if (!found) {
+        char key[16];
+        snprintf(key, sizeof key, "%d", n);
+        JS_SetPropertyStr(ctx, types, key,
+                          JS_NewString(ctx, type));
+        JS_SetPropertyStr(ctx, types, "length",
+                          JS_NewInt32(ctx, n + 1));
+        /* items entry */
+        {
+            JSValue items = JS_GetPropertyStr(
+                ctx, this_val, "items");
+            JSValue it = JS_NewObject(ctx);
+            JSValue lv = JS_GetPropertyStr(ctx, items,
+                                           "length");
+            int m = 0;
+            JS_ToInt32(ctx, &m, lv);
+            JS_FreeValue(ctx, lv);
+            JS_SetPropertyStr(ctx, it, "kind",
+                              JS_NewString(ctx,
+                                           "string"));
+            JS_SetPropertyStr(ctx, it, "type",
+                              JS_NewString(ctx, type));
+            JS_SetPropertyStr(ctx, it, "_data",
+                              JS_NewString(ctx, data));
+            snprintf(key, sizeof key, "%d", m);
+            JS_SetPropertyStr(ctx, items, key, it);
+            JS_SetPropertyStr(ctx, items, "length",
+                              JS_NewInt32(ctx, m + 1));
+            JS_FreeValue(ctx, items);
+        }
+    }
+    JS_FreeValue(ctx, types);
+    JS_FreeCString(ctx, type);
+    JS_FreeCString(ctx, data);
+    return JS_UNDEFINED;
+}
+static JSValue fa_dt_get_data(JSContext *ctx,
+                              JSValueConst this_val,
+                              int argc, JSValueConst *argv)
+{
+    const char *type;
+    JSValue store, v;
+    if (argc < 1)
+        return JS_NewString(ctx, "");
+    type = JS_ToCString(ctx, argv[0]);
+    if (!type)
+        return JS_NewString(ctx, "");
+    store = JS_GetPropertyStr(ctx, this_val, "_data");
+    v = JS_GetPropertyStr(ctx, store, type);
+    JS_FreeValue(ctx, store);
+    JS_FreeCString(ctx, type);
+    if (JS_IsUndefined(v))
+        return JS_NewString(ctx, "");
+    return v;
+}
+static JSValue fa_dt_clear_data(JSContext *ctx,
+                                JSValueConst this_val,
+                                int argc,
+                                JSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    JS_SetPropertyStr(ctx, this_val, "_data",
+                      JS_NewObject(ctx));
+    return JS_UNDEFINED;
+}
+static JSValue fa_dt_set_drag_image(JSContext *ctx,
+                                    JSValueConst this_val,
+                                    int argc,
+                                    JSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    /* stated: the drag image is not rendered */
+    return JS_UNDEFINED;
+}
+static JSValue fa_item_get_as_file(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   int argc,
+                                   JSValueConst *argv)
+{
+    (void)argc;
+    (void)argv;
+    return JS_GetPropertyStr(ctx, this_val, "_file");
+}
+static JSValue fa_item_get_as_string(JSContext *ctx,
+                                     JSValueConst this_val,
+                                     int argc,
+                                     JSValueConst *argv)
+{
+    JSValue d;
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0]))
+        return JS_UNDEFINED;
+    d = JS_GetPropertyStr(ctx, this_val, "_data");
+    {
+        JSValue r = JS_Call(ctx, argv[0], JS_UNDEFINED, 1,
+                            &d);
+        JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, d);
+    return JS_UNDEFINED;
+}
+static JSValue fa_make_dt(JSContext *ctx)
+{
+    JSValue o = JS_NewObject(ctx);
+    JSValue types = JS_NewArray(ctx);
+    JSValue items = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, items, "length",
+                      JS_NewInt32(ctx, 0));
+    JS_SetPropertyStr(ctx, o, "_data", JS_NewObject(ctx));
+    JS_SetPropertyStr(ctx, o, "types", types);
+    JS_SetPropertyStr(ctx, o, "items", items);
+    JS_SetPropertyStr(ctx, o, "files",
+                      fa_make_filelist(ctx, 0, 0));
+    JS_SetPropertyStr(ctx, o, "dropEffect",
+                      JS_NewString(ctx, "none"));
+    JS_SetPropertyStr(ctx, o, "effectAllowed",
+                      JS_NewString(ctx, "uninitialized"));
+    JS_SetPropertyStr(
+        ctx, o, "setData",
+        JS_NewCFunction(ctx, fa_dt_set_data, "setData",
+                        2));
+    JS_SetPropertyStr(
+        ctx, o, "getData",
+        JS_NewCFunction(ctx, fa_dt_get_data, "getData",
+                        1));
+    JS_SetPropertyStr(
+        ctx, o, "clearData",
+        JS_NewCFunction(ctx, fa_dt_clear_data,
+                        "clearData", 0));
+    JS_SetPropertyStr(
+        ctx, o, "setDragImage",
+        JS_NewCFunction(ctx, fa_dt_set_drag_image,
+                        "setDragImage", 3));
+    return o;
+}
+static void fa_dt_add_file(JSContext *ctx, JSValue dt,
+                           JSValue file)
+{
+    JSValue files = JS_GetPropertyStr(ctx, dt, "files");
+    JSValue lv = JS_GetPropertyStr(ctx, files, "length");
+    JSValue items, types, it;
+    int n = 0, m = 0, i, has_files = 0;
+    char key[16];
+    JS_ToInt32(ctx, &n, lv);
+    JS_FreeValue(ctx, lv);
+    snprintf(key, sizeof key, "%d", n);
+    JS_SetPropertyStr(ctx, files, key,
+                      JS_DupValue(ctx, file));
+    JS_SetPropertyStr(ctx, files, "length",
+                      JS_NewInt32(ctx, n + 1));
+    JS_FreeValue(ctx, files);
+    items = JS_GetPropertyStr(ctx, dt, "items");
+    lv = JS_GetPropertyStr(ctx, items, "length");
+    JS_ToInt32(ctx, &m, lv);
+    JS_FreeValue(ctx, lv);
+    it = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, it, "kind",
+                      JS_NewString(ctx, "file"));
+    {
+        JSValue tv = JS_GetPropertyStr(ctx, file, "type");
+        JS_SetPropertyStr(ctx, it, "type", tv);
+    }
+    JS_SetPropertyStr(ctx, it, "_file",
+                      JS_DupValue(ctx, file));
+    JS_SetPropertyStr(
+        ctx, it, "getAsFile",
+        JS_NewCFunction(ctx, fa_item_get_as_file,
+                        "getAsFile", 0));
+    JS_SetPropertyStr(
+        ctx, it, "getAsString",
+        JS_NewCFunction(ctx, fa_item_get_as_string,
+                        "getAsString", 1));
+    snprintf(key, sizeof key, "%d", m);
+    JS_SetPropertyStr(ctx, items, key, it);
+    JS_SetPropertyStr(ctx, items, "length",
+                      JS_NewInt32(ctx, m + 1));
+    JS_FreeValue(ctx, items);
+    types = JS_GetPropertyStr(ctx, dt, "types");
+    lv = JS_GetPropertyStr(ctx, types, "length");
+    n = 0;
+    JS_ToInt32(ctx, &n, lv);
+    JS_FreeValue(ctx, lv);
+    for (i = 0; i < n; i++) {
+        JSValue t = JS_GetPropertyUint32(ctx, types, i);
+        const char *ts = JS_ToCString(ctx, t);
+        if (ts && !strcmp(ts, "Files"))
+            has_files = 1;
+        if (ts)
+            JS_FreeCString(ctx, ts);
+        JS_FreeValue(ctx, t);
+    }
+    if (!has_files) {
+        snprintf(key, sizeof key, "%d", n);
+        JS_SetPropertyStr(ctx, types, key,
+                          JS_NewString(ctx, "Files"));
+        JS_SetPropertyStr(ctx, types, "length",
+                          JS_NewInt32(ctx, n + 1));
+    }
+    JS_FreeValue(ctx, types);
+    JS_FreeValue(ctx, file);
+}
+static JSValue fa_dt_ctor(JSContext *ctx,
+                          JSValueConst new_target,
+                          int argc, JSValueConst *argv)
+{
+    (void)new_target;
+    (void)argc;
+    (void)argv;
+    return fa_make_dt(ctx);
+}
+static JSValue fa_dragevent_ctor(JSContext *ctx,
+                                 JSValueConst new_target,
+                                 int argc,
+                                 JSValueConst *argv)
+{
+    JSValue o = JS_NewObject(ctx);
+    const char *type = "drag";
+    if (argc > 0) {
+        const char *t = JS_ToCString(ctx, argv[0]);
+        if (t) {
+            JS_SetPropertyStr(ctx, o, "type",
+                              JS_NewString(ctx, t));
+            JS_FreeCString(ctx, t);
+        } else
+            JS_SetPropertyStr(ctx, o, "type",
+                              JS_NewString(ctx, type));
+    } else
+        JS_SetPropertyStr(ctx, o, "type",
+                          JS_NewString(ctx, type));
+    JS_SetPropertyStr(ctx, o, "bubbles", JS_TRUE);
+    JS_SetPropertyStr(ctx, o, "cancelable", JS_TRUE);
+    JS_SetPropertyStr(ctx, o, "dataTransfer",
+                      fa_make_dt(ctx));
+    JS_SetPropertyStr(ctx, o, "clientX",
+                      JS_NewInt32(ctx, 0));
+    JS_SetPropertyStr(ctx, o, "clientY",
+                      JS_NewInt32(ctx, 0));
+    if (argc > 1 && JS_IsObject(argv[1])) {
+        JSValue v;
+        v = JS_GetPropertyStr(ctx, argv[1],
+                              "dataTransfer");
+        if (!JS_IsUndefined(v))
+            JS_SetPropertyStr(ctx, o, "dataTransfer", v);
+        else
+            JS_FreeValue(ctx, v);
+        v = JS_GetPropertyStr(ctx, argv[1], "clientX");
+        if (!JS_IsUndefined(v))
+            JS_SetPropertyStr(ctx, o, "clientX", v);
+        else
+            JS_FreeValue(ctx, v);
+        v = JS_GetPropertyStr(ctx, argv[1], "clientY");
+        if (!JS_IsUndefined(v))
+            JS_SetPropertyStr(ctx, o, "clientY", v);
+        else
+            JS_FreeValue(ctx, v);
+        v = JS_GetPropertyStr(ctx, argv[1], "bubbles");
+        if (!JS_IsUndefined(v))
+            JS_SetPropertyStr(ctx, o, "bubbles", v);
+        else
+            JS_FreeValue(ctx, v);
+    }
+    fa_event_decorate(ctx, o);
+    (void)new_target;
+    return o;
+}
+
+/* dispatch a drag-family event on a node with bubbling;
+   returns 1 when default was prevented */
+static int fa_dispatch(JSContext *ctx, int node,
+                       const char *type, JSValue dt,
+                       int x, int y)
+{
+    JSValue ev = JS_NewObject(ctx);
+    JSValue target = js_el_wrap(node);
+    int prevented = 0;
+    JS_SetPropertyStr(ctx, ev, "type",
+                      JS_NewString(ctx, type));
+    JS_SetPropertyStr(ctx, ev, "target",
+                      JS_DupValue(ctx, target));
+    JS_SetPropertyStr(ctx, ev, "bubbles", JS_TRUE);
+    JS_SetPropertyStr(ctx, ev, "cancelable", JS_TRUE);
+    JS_SetPropertyStr(ctx, ev, "clientX",
+                      JS_NewInt32(ctx, x));
+    JS_SetPropertyStr(ctx, ev, "clientY",
+                      JS_NewInt32(ctx, y));
+    if (!JS_IsUndefined(dt))
+        JS_SetPropertyStr(ctx, ev, "dataTransfer",
+                          JS_DupValue(ctx, dt));
+    fa_event_decorate(ctx, ev);
+    js_dispatch_event_obj(ctx, node, type, ev);
+    {
+        JSValue dp = JS_GetPropertyStr(
+            ctx, ev, "defaultPrevented");
+        prevented = JS_ToBool(ctx, dp) == 1;
+        JS_FreeValue(ctx, dp);
+    }
+    JS_FreeValue(ctx, target);
+    JS_FreeValue(ctx, ev);
+    return prevented;
+}
+
+/* ui.c drag session hooks (page coordinates) */
+int js_dom_drag_start(int node, int x, int y)
+{
+    JSContext *ctx = g_fa_js.ctx;
+    if (!ctx)
+        return 0;
+    if (!JS_IsUndefined(g_fa_js.dt))
+        JS_FreeValue(ctx, g_fa_js.dt);
+    g_fa_js.dt = fa_make_dt(ctx);
+    g_fa_js.drag_node = node;
+    g_fa_js.drag_target = -1;
+    g_fa_js.drop_ok = 0;
+    g_fa_js.dragging = 1;
+    fa_dispatch(ctx, node, "dragstart", g_fa_js.dt, x, y);
+    {
+        char mbuf[64];
+        snprintf(mbuf, sizeof mbuf,
+                 "FILEAPI dragstart node=%d", node);
+        js_host_marker(mbuf);
+    }
+    return 1;
+}
+void js_dom_drag_move(int target, int x, int y)
+{
+    JSContext *ctx = g_fa_js.ctx;
+    if (!ctx || !g_fa_js.dragging)
+        return;
+    fa_dispatch(ctx, g_fa_js.drag_node, "drag",
+                g_fa_js.dt, x, y);
+    if (target >= 0 && target != g_fa_js.drag_target) {
+        if (g_fa_js.drag_target >= 0)
+            fa_dispatch(ctx, g_fa_js.drag_target,
+                        "dragleave", g_fa_js.dt, x, y);
+        fa_dispatch(ctx, target, "dragenter",
+                    g_fa_js.dt, x, y);
+        g_fa_js.drag_target = target;
+    }
+    if (target >= 0)
+        g_fa_js.drop_ok = fa_dispatch(
+            ctx, target, "dragover", g_fa_js.dt, x, y);
+}
+void js_dom_drag_end(int target, int x, int y)
+{
+    JSContext *ctx = g_fa_js.ctx;
+    int dropped = 0;
+    if (!ctx || !g_fa_js.dragging)
+        return;
+    if (target >= 0) {
+        int ok = fa_dispatch(ctx, target, "dragover",
+                             g_fa_js.dt, x, y);
+        if (ok || g_fa_js.drop_ok) {
+            fa_dispatch(ctx, target, "drop", g_fa_js.dt,
+                        x, y);
+            dropped = 1;
+        }
+    }
+    fa_dispatch(ctx, g_fa_js.drag_node, "dragend",
+                g_fa_js.dt, x, y);
+    {
+        char mbuf[64];
+        snprintf(mbuf, sizeof mbuf,
+                 "FILEAPI dragend dropped=%d", dropped);
+        js_host_marker(mbuf);
+    }
+    JS_FreeValue(ctx, g_fa_js.dt);
+    g_fa_js.dt = JS_UNDEFINED;
+    g_fa_js.dragging = 0;
+}
+/* simulated OS file drop: chosen paths (newline list)
+   drop on the pressed node */
+void js_dom_drop_files(int node, const char *paths,
+                       int x, int y)
+{
+    JSContext *ctx = g_fa_js.ctx;
+    JSValue dt;
+    const char *p = paths;
+    int n = 0;
+    if (!ctx)
+        return;
+    dt = fa_make_dt(ctx);
+    while (*p) {
+        char path[256];
+        int i = 0;
+        while (p[i] && p[i] != '\n' && i < 255) {
+            path[i] = p[i];
+            i++;
+        }
+        path[i] = 0;
+        if (path[0]) {
+            fa_dt_add_file(ctx, dt,
+                           fa_file_for_path(ctx, path));
+            n++;
+        }
+        p += i + (p[i] == '\n' ? 1 : 0);
+    }
+    fa_dispatch(ctx, node, "dragenter", dt, x, y);
+    fa_dispatch(ctx, node, "dragover", dt, x, y);
+    fa_dispatch(ctx, node, "drop", dt, x, y);
+    {
+        char mbuf[64];
+        snprintf(mbuf, sizeof mbuf,
+                 "FILEAPI filedrop files=%d", n);
+        js_host_marker(mbuf);
+    }
+    JS_FreeValue(ctx, dt);
+}
+
+/* ---- pickers ---- */
+static int fa_parse_options(JSContext *ctx,
+                            JSValueConst opt, int mode,
+                            char *exts, int extcap,
+                            char *suggested, int sugcap,
+                            char *start, int startcap,
+                            int *multiple, int *rw)
+{
+    JSValue v;
+    exts[0] = 0;
+    suggested[0] = 0;
+    js_scopy(start, mode == 2 ? "/Documents" : "/",
+             startcap);
+    *multiple = 0;
+    *rw = 0;
+    if (!JS_IsObject(opt))
+        return 0;
+    v = JS_GetPropertyStr(ctx, opt, "multiple");
+    *multiple = JS_ToBool(ctx, v) == 1;
+    JS_FreeValue(ctx, v);
+    v = JS_GetPropertyStr(ctx, opt, "mode");
+    if (JS_IsString(v)) {
+        const char *m = JS_ToCString(ctx, v);
+        if (m && !strcmp(m, "readwrite"))
+            *rw = 1;
+        if (m)
+            JS_FreeCString(ctx, m);
+    }
+    JS_FreeValue(ctx, v);
+    v = JS_GetPropertyStr(ctx, opt, "suggestedName");
+    if (JS_IsString(v)) {
+        const char *sn = JS_ToCString(ctx, v);
+        if (sn) {
+            js_scopy(suggested, sn, sugcap);
+            JS_FreeCString(ctx, sn);
+        }
+    }
+    JS_FreeValue(ctx, v);
+    v = JS_GetPropertyStr(ctx, opt, "startIn");
+    if (JS_IsString(v)) {
+        const char *si = JS_ToCString(ctx, v);
+        static const char *names[6] = {
+            "documents", "downloads", "pictures",
+            "music",    "videos",    "desktop"};
+        static const char *dirs[6] = {
+            "/Documents", "/Downloads", "/Pictures",
+            "/Music",     "/Videos",    "/Desktop"};
+        int i;
+        if (si)
+            for (i = 0; i < 6; i++)
+                if (!strcmp(si, names[i]))
+                    js_scopy(start, dirs[i], startcap);
+        if (si)
+            JS_FreeCString(ctx, si);
+    } else if (JS_IsObject(v)) {
+        struct opfs_handle *o = opfs_handle_of(v);
+        if (o && o->path[0] == '/') {
+            if (o->isdir)
+                js_scopy(start, o->path, startcap);
+            else {
+                /* parent directory */
+                int i, last = -1;
+                js_scopy(start, o->path, startcap);
+                for (i = 0; start[i]; i++)
+                    if (start[i] == '/')
+                        last = i;
+                if (last > 0)
+                    start[last] = 0;
+                else
+                    js_scopy(start, "/", startcap);
+            }
+        }
+    }
+    JS_FreeValue(ctx, v);
+    /* types[].accept { mime: [".ext", ...] } */
+    v = JS_GetPropertyStr(ctx, opt, "types");
+    if (JS_IsArray(ctx, v)) {
+        JSValue lv = JS_GetPropertyStr(ctx, v, "length");
+        int n = 0, i;
+        JS_ToInt32(ctx, &n, lv);
+        JS_FreeValue(ctx, lv);
+        for (i = 0; i < n && i < 8; i++) {
+            JSValue t = JS_GetPropertyUint32(ctx, v, i);
+            JSValue acc = JS_GetPropertyStr(ctx, t,
+                                            "accept");
+            JS_FreeValue(ctx, t);
+            if (JS_IsObject(acc)) {
+                /* enumerate accept values via
+                   Object.values (small, bounded) */
+                JSValue glob = JS_GetGlobalObject(ctx);
+                JSValue obj = JS_GetPropertyStr(
+                    ctx, glob, "Object");
+                JSValue vals = JS_GetPropertyStr(
+                    ctx, obj, "values");
+                JSValue arr = JS_Call(ctx, vals, obj, 1,
+                                      &acc);
+                JSValue alv = JS_GetPropertyStr(
+                    ctx, arr, "length");
+                int an = 0, j;
+                JS_ToInt32(ctx, &an, alv);
+                JS_FreeValue(ctx, alv);
+                for (j = 0; j < an && j < 8; j++) {
+                    JSValue lst =
+                        JS_GetPropertyUint32(ctx, arr, j);
+                    if (JS_IsArray(ctx, lst)) {
+                        JSValue llv = JS_GetPropertyStr(
+                            ctx, lst, "length");
+                        int ln = 0, k;
+                        JS_ToInt32(ctx, &ln, llv);
+                        JS_FreeValue(ctx, llv);
+                        for (k = 0; k < ln && k < 16;
+                             k++) {
+                            JSValue e =
+                                JS_GetPropertyUint32(
+                                    ctx, lst, k);
+                            if (JS_IsString(e)) {
+                                const char *es =
+                                    JS_ToCString(ctx, e);
+                                if (es && es[0] == '.') {
+                                    int cur = 0;
+                                    while (exts[cur])
+                                        cur++;
+                                    if (cur > 0 &&
+                                        cur < extcap - 2)
+                                        exts[cur++] = ',';
+                                    {
+                                        int q = 0;
+                                        while (es[q] &&
+                                               cur <
+                                                   extcap -
+                                                       1)
+                                            exts[cur++] =
+                                                es[q++];
+                                        exts[cur] = 0;
+                                    }
+                                }
+                                if (es)
+                                    JS_FreeCString(ctx,
+                                                   es);
+                            }
+                            JS_FreeValue(ctx, e);
+                        }
+                    }
+                    JS_FreeValue(ctx, lst);
+                }
+                JS_FreeValue(ctx, arr);
+                JS_FreeValue(ctx, vals);
+                JS_FreeValue(ctx, obj);
+                JS_FreeValue(ctx, glob);
+            }
+            JS_FreeValue(ctx, acc);
+        }
+    }
+    JS_FreeValue(ctx, v);
+    return 0;
+}
+static JSValue fa_picker_common(JSContext *ctx, int mode,
+                                JSValueConst opt)
+{
+    char exts[256], suggested[128], start[256];
+    int multiple, rw;
+    JSValue prom, resolve, reject;
+    if (!g_fa_js.secure)
+        return fa_reject(ctx, "SecurityError",
+                         "file pickers need a secure "
+                         "context");
+    if (g_fa_js.pending)
+        return fa_reject(ctx, "InvalidStateError",
+                         "another picker is open "
+                         "(one at a time, stated)");
+    fa_parse_options(ctx, opt, mode, exts, sizeof exts,
+                     suggested, sizeof suggested, start,
+                     sizeof start, &multiple, &rw);
+    if (fa_host_picker(mode, g_fa_js.origin, start,
+                       suggested, exts, multiple,
+                       rw) != 0)
+        return fa_reject(ctx, "InvalidStateError",
+                         "picker busy");
+    {
+        JSValue fns[2];
+        prom = JS_NewPromiseCapability(ctx, fns);
+        if (JS_IsException(prom)) {
+            fa_host_close_all();
+            return prom;
+        }
+        resolve = fns[0];
+        reject = fns[1];
+    }
+    g_fa_js.pending = 1;
+    g_fa_js.mode = mode;
+    g_fa_js.resolve = resolve;
+    g_fa_js.reject = reject;
+    {
+        char mbuf[64];
+        snprintf(mbuf, sizeof mbuf,
+                 "FILEAPI picker mode=%d", mode);
+        js_host_marker(mbuf);
+    }
+    return prom;
+}
+static JSValue fa_show_open(JSContext *ctx,
+                            JSValueConst this_val,
+                            int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    return fa_picker_common(
+        ctx, 1, argc > 0 ? argv[0] : JS_UNDEFINED);
+}
+static JSValue fa_show_save(JSContext *ctx,
+                            JSValueConst this_val,
+                            int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    return fa_picker_common(
+        ctx, 2, argc > 0 ? argv[0] : JS_UNDEFINED);
+}
+static JSValue fa_show_dir(JSContext *ctx,
+                           JSValueConst this_val,
+                           int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    return fa_picker_common(
+        ctx, 3, argc > 0 ? argv[0] : JS_UNDEFINED);
+}
+
+/* settle pending picker / permission from js_tick;
+   runs on the JS stack (js_burst_call) so promise
+   continuations drain like timer callbacks */
+static void fa_tick_body(void *arg)
+{
+    (void)arg;
+    JSContext *ctx = g_fa_js.ctx;
+    if (!ctx || !g_fa_js.pending)
+        return;
+    if (g_fa_js.pending == 1) {
+        static char paths[2048];
+        int ev = fa_host_picker_event(paths,
+                                      (int)sizeof paths);
+        JSValue resolve, reject;
+        int mode;
+        if (ev == 0)
+            return;
+        resolve = g_fa_js.resolve;
+        reject = g_fa_js.reject;
+        mode = g_fa_js.mode;
+        g_fa_js.pending = 0;
+        g_fa_js.resolve = JS_UNDEFINED;
+        g_fa_js.reject = JS_UNDEFINED;
+        if (ev < 0) {
+            JSValue e = fa_dom_error(
+                ctx, "AbortError",
+                "the user aborted the picker");
+            JSValue r = JS_Call(ctx, reject, JS_UNDEFINED,
+                                1, &e);
+            JS_FreeValue(ctx, r);
+            JS_FreeValue(ctx, e);
+        } else {
+            /* split newline paths */
+            JSValue arr = JS_NewArray(ctx);
+            const char *p = paths;
+            int idx = 0;
+            JSValue single = JS_UNDEFINED;
+            while (*p) {
+                char path[256];
+                int i = 0, isdir = 0, size = 0;
+                while (p[i] && p[i] != '\n' && i < 255) {
+                    path[i] = p[i];
+                    i++;
+                }
+                path[i] = 0;
+                if (path[0]) {
+                    JSValue h;
+                    js_host_opfs_stat(path, &isdir,
+                                      &size);
+                    h = opfs_new_handle(ctx, path,
+                                         isdir);
+                    if (mode == 1) {
+                        JS_SetPropertyUint32(ctx, arr,
+                                             idx++, h);
+                    } else
+                        single = h;
+                }
+                p += i + (p[i] == '\n' ? 1 : 0);
+            }
+            {
+                JSValue val = mode == 1 ? arr : single;
+                JSValue r;
+                if (mode != 1)
+                    JS_FreeValue(ctx, arr);
+                r = JS_Call(ctx, resolve, JS_UNDEFINED, 1,
+                            &val);
+                JS_FreeValue(ctx, r);
+                JS_FreeValue(ctx, val);
+            }
+        }
+        JS_FreeValue(ctx, resolve);
+        JS_FreeValue(ctx, reject);
+        {
+            char mbuf[64];
+            snprintf(mbuf, sizeof mbuf,
+                     "FILEAPI picker settled ev=%d",
+                     ev > 0);
+            js_host_marker(mbuf);
+        }
+    } else if (g_fa_js.pending == 2) {
+        int ev = fa_host_perm_event();
+        JSValue resolve, reject;
+        if (ev == 0)
+            return;
+        resolve = g_fa_js.resolve;
+        reject = g_fa_js.reject;
+        g_fa_js.pending = 0;
+        g_fa_js.resolve = JS_UNDEFINED;
+        g_fa_js.reject = JS_UNDEFINED;
+        {
+            JSValue v = JS_NewString(
+                ctx, ev > 0 ? "granted" : "denied");
+            JSValue r = JS_Call(ctx, resolve,
+                                JS_UNDEFINED, 1, &v);
+            JS_FreeValue(ctx, r);
+            JS_FreeValue(ctx, v);
+        }
+        JS_FreeValue(ctx, resolve);
+        JS_FreeValue(ctx, reject);
+    }
+}
+void js_burst_call(void (*fn)(void *), void *arg);
+void fa_tick(void)
+{
+    if (g_fa_js.ctx && g_fa_js.pending)
+        js_burst_call(fa_tick_body, 0);
+}
+static void fa_end_page(void)
+{
+    if (g_fa_js.ctx) {
+        if (g_fa_js.pending) {
+            JS_FreeValue(g_fa_js.ctx, g_fa_js.resolve);
+            JS_FreeValue(g_fa_js.ctx, g_fa_js.reject);
+        }
+        if (!JS_IsUndefined(g_fa_js.dt))
+            JS_FreeValue(g_fa_js.ctx, g_fa_js.dt);
+    }
+    g_fa_js.ctx = 0;
+    g_fa_js.pending = 0;
+    g_fa_js.dragging = 0;
+    g_fa_js.dt = JS_UNDEFINED;
+    fa_host_close_all();
+}
+static void fa_install(JSContext *ctx, JSValue glob,
+                       const char *url)
+{
+    g_fa_js.ctx = ctx;
+    g_fa_js.pending = 0;
+    g_fa_js.dragging = 0;
+    g_fa_js.dt = JS_UNDEFINED;
+    g_fa_js.resolve = JS_UNDEFINED;
+    g_fa_js.reject = JS_UNDEFINED;
+    fa_origin_of(url ? url : "", g_fa_js.origin,
+                 (int)sizeof g_fa_js.origin);
+    g_fa_js.secure = fa_url_secure(url);
+    JS_SetPropertyStr(
+        ctx, glob, "showOpenFilePicker",
+        JS_NewCFunction(ctx, fa_show_open,
+                        "showOpenFilePicker", 1));
+    JS_SetPropertyStr(
+        ctx, glob, "showSaveFilePicker",
+        JS_NewCFunction(ctx, fa_show_save,
+                        "showSaveFilePicker", 1));
+    JS_SetPropertyStr(
+        ctx, glob, "showDirectoryPicker",
+        JS_NewCFunction(ctx, fa_show_dir,
+                        "showDirectoryPicker", 1));
+    JS_SetPropertyStr(
+        ctx, glob, "DataTransfer",
+        JS_NewCFunction2(ctx, (JSCFunction *)fa_dt_ctor,
+                         "DataTransfer", 0,
+                         JS_CFUNC_constructor, 0));
+    JS_SetPropertyStr(
+        ctx, glob, "DragEvent",
+        JS_NewCFunction2(ctx,
+                         (JSCFunction *)fa_dragevent_ctor,
+                         "DragEvent", 2,
+                         JS_CFUNC_constructor, 0));
 }
 
 /* ---------- location / document ---------- */
@@ -20228,6 +21565,8 @@ static void js_install_globals(JSContext *ctx)
         msession_install(ctx, g_rt, glob, nav, g_js_url);
         /* SPEECH-S1: speechSynthesis + SpeechRecognition */
         speech_install(ctx, g_rt, glob, nav, g_js_url);
+        /* FILEAPI-S1: file pickers + drag and drop */
+        fa_install(ctx, glob, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -21644,6 +22983,7 @@ void js_end_page(void)
         webusb_end_page(); /* WEBUSB-S1 */
         msession_end_page(); /* MSESSION-S1 */
         speech_end_page(); /* SPEECH-S1 */
+        fa_end_page(); /* FILEAPI-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -21740,6 +23080,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* WEBUSB-S1 table, filled at first save */
     { 0, 0 }, /* MSESSION-S1 table, filled at first save */
     { 0, 0 }, /* SPEECH-S1 table, filled at first save */
+    JS_LIVE_ENT(g_fa_js), /* FILEAPI-S1 */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -22159,6 +23500,8 @@ void js_tick(void)
     msession_tick();
     /* SPEECH-S1: utterance queue + recognition */
     speech_tick();
+    /* FILEAPI-S1: picker / permission settle */
+    fa_tick();
     if (g_js_nav_set)
         return;
     for (i = 0; i < JS_MAX_TIMERS && fired < 16; i++) {

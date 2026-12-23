@@ -34270,6 +34270,389 @@ SPEECH_DEMO = """<!DOCTYPE html>
 </script></body></html>
 """
 
+# FILEAPI-S1 fixture: File System Access + drag and
+# drop + input type=file.  /fileapi.html legs:
+# Open File (picker, getFile, permission prompt ->
+# NotAllowedError, requestPermission dialog -> write),
+# Open Multiple, Save File, Directory (iterate,
+# resolve, create+remove child), Cancel Open
+# (AbortError), Permission Deny (dialog cancel ->
+# denied), Drag Drop (in-page draggable + synthetic
+# DragEvent/DataTransfer), file drop zone (long press
+# picker), multipart + urlencoded upload forms.
+# /fileapi-demo.html video demo.  /upecho logs the
+# upload body + content type.
+FILEAPI_JS = """
+function log(s){console.log("FILEAPI "+s);}
+function ck(n,c){log(n+"="+(c?"ok":"FAIL"));}
+function st(s){document.getElementById("st").
+  textContent=s.slice(0,28);}
+function bind(id,fn){
+  document.getElementById(id).addEventListener(
+   "click",function(e){e.preventDefault();fn();});}
+function errName(e){return e&&e.name;}
+function loadLegs(){
+  ck("api",!!(window.showOpenFilePicker&&
+    window.showSaveFilePicker&&
+    window.showDirectoryPicker&&window.DataTransfer&&
+    window.DragEvent));
+  var dt=new DataTransfer();
+  dt.setData("text/plain","hello-dt");
+  ck("dt-data",dt.getData("text/plain")==="hello-dt"&&
+    dt.types.indexOf("text/plain")>=0&&
+    dt.files.length===0&&dt.items.length===1&&
+    dt.items[0].kind==="string");
+  var inp=document.getElementById("up");
+  ck("input-empty",inp.files&&inp.files.length===0&&
+    inp.value==="");
+  ck("draggable-prop",
+    document.getElementById("src").draggable===true);
+  log("ready");
+}
+async function openFile(){
+  try{
+    var hs=await showOpenFilePicker({
+      types:[{description:"Text",
+        accept:{"text/plain":[".txt",".md"]}}],
+      startIn:"documents"});
+    ck("open-count",hs.length===1);
+    var h=hs[0];
+    ck("open-handle",h.kind==="file"&&
+      h.name==="hello.txt");
+    var f=await h.getFile();
+    var t=await f.text();
+    ck("open-text",t.indexOf("Hello from")>=0);
+    ck("perm-read",
+      (await h.queryPermission())==="granted");
+    ck("perm-write-prompt",
+      (await h.queryPermission({mode:"readwrite"}))===
+        "prompt");
+    var denied="";
+    try{await h.createWritable();}
+    catch(e){denied=errName(e);}
+    ck("write-blocked",denied==="NotAllowedError");
+    st("requesting write permission");
+    var rp=await h.requestPermission(
+      {mode:"readwrite"});
+    ck("perm-granted",rp==="granted"&&
+      (await h.queryPermission({mode:"readwrite"}))===
+        "granted");
+    var w=await h.createWritable();
+    await w.write("edited by fileapi\\n");
+    await w.close();
+    var t2=await (await h.getFile()).text();
+    ck("write-readback",t2==="edited by fileapi\\n");
+    st("opened and edited hello.txt");
+    log("done-open");
+  }catch(e){ck("open-exc",false);
+    log("open error "+errName(e)+" "+e.message);}
+}
+async function openMulti(){
+  try{
+    var hs=await showOpenFilePicker({multiple:true,
+      startIn:"documents"});
+    var names=hs.map(function(h){return h.name;}).
+      sort().join(",");
+    ck("multi-names",
+      names==="hello.txt,readme.md");
+    st("opened "+names);
+    log("done-multi "+names);
+  }catch(e){ck("multi-exc",false);
+    log("multi error "+errName(e));}
+}
+async function saveFile(){
+  try{
+    var h=await showSaveFilePicker({
+      suggestedName:"notes.txt",
+      types:[{accept:{"text/plain":[".txt"]}}],
+      startIn:"documents"});
+    ck("save-handle",h.kind==="file"&&
+      h.name==="notes.txt");
+    ck("save-perm",
+      (await h.queryPermission({mode:"readwrite"}))===
+        "granted");
+    var w=await h.createWritable();
+    await w.write("saved content\\n");
+    await w.close();
+    var t=await (await h.getFile()).text();
+    ck("save-readback",t==="saved content\\n");
+    st("saved notes.txt");
+    log("done-save");
+  }catch(e){ck("save-exc",false);
+    log("save error "+errName(e)+" "+e.message);}
+}
+async function dirLeg(){
+  try{
+    var d=await showDirectoryPicker();
+    ck("dir-perm-read",
+      (await d.queryPermission())==="granted");
+    var drp=await d.requestPermission(
+      {mode:"readwrite"});
+    ck("dir-perm-write",drp==="granted");
+    ck("dir-handle",d.kind==="directory"&&
+      d.name==="Documents");
+    var names=[];
+    for await (var e of d.values())
+      names.push(e.kind+":"+e.name);
+    names.sort();
+    ck("dir-entries",
+      names.indexOf("file:hello.txt")>=0&&
+      names.indexOf("file:readme.md")>=0);
+    var fh=await d.getFileHandle("hello.txt");
+    var rel=await d.resolve(fh);
+    ck("dir-resolve",rel&&rel.length===1&&
+      rel[0]==="hello.txt");
+    var made=await d.getFileHandle("made.txt",
+      {create:true});
+    var w=await made.createWritable();
+    await w.write("made in dir\\n");
+    await w.close();
+    ck("dir-made",
+      (await (await made.getFile()).text())===
+        "made in dir\\n");
+    await d.removeEntry("made.txt");
+    var gone="";
+    try{await d.getFileHandle("made.txt");}
+    catch(e){gone=errName(e);}
+    ck("dir-removed",gone==="NotFoundError");
+    st("directory ok: "+names.join(" "));
+    log("done-dir "+names.join(","));
+  }catch(e){ck("dir-exc",false);
+    log("dir error "+errName(e)+" "+e.message);}
+}
+async function cancelOpen(){
+  try{
+    await showOpenFilePicker({startIn:"documents"});
+    ck("cancel-abort",false);
+  }catch(e){
+    ck("cancel-abort",errName(e)==="AbortError");
+    st("picker cancelled");
+    log("done-cancel");
+  }
+}
+async function permDeny(){
+  try{
+    var hs=await showOpenFilePicker(
+      {startIn:"pictures"});
+    var h=hs[0];
+    ck("deny-file",h.name==="about.txt");
+    var rp=await h.requestPermission(
+      {mode:"readwrite"});
+    ck("deny-result",rp==="denied"&&
+      (await h.queryPermission({mode:"readwrite"}))===
+        "denied");
+    st("write permission denied");
+    log("done-deny");
+  }catch(e){ck("deny-exc",false);
+    log("deny error "+errName(e));}
+}
+function dragLegs(){
+  var src=document.getElementById("src");
+  var dst=document.getElementById("dst");
+  var ev=[];
+  src.addEventListener("dragstart",function(e){
+    ev.push("dragstart");
+    e.dataTransfer.setData("text/plain","drag-payload");
+    e.dataTransfer.effectAllowed="copy";
+    st("dragging");
+  });
+  src.addEventListener("dragend",function(e){
+    ev.push("dragend");
+    log("drag-events "+ev.join(","));
+  });
+  dst.addEventListener("dragenter",function(e){
+    ev.push("dragenter");});
+  dst.addEventListener("dragover",function(e){
+    if(ev.indexOf("dragover")<0)ev.push("dragover");
+    e.preventDefault();
+    e.dataTransfer.dropEffect="copy";
+  });
+  dst.addEventListener("drop",function(e){
+    e.preventDefault();
+    ev.push("drop");
+    var data=e.dataTransfer.getData("text/plain");
+    ck("drop-data",data==="drag-payload"||
+      data==="synthetic");
+    ck("drop-types",
+      e.dataTransfer.types.indexOf("text/plain")>=0);
+    dst.textContent="dropped: "+data;
+    st("dropped "+data);
+    log("done-drop");
+  });
+  var fdrop=document.getElementById("fdrop");
+  fdrop.addEventListener("dragover",function(e){
+    e.preventDefault();});
+  fdrop.addEventListener("drop",async function(e){
+    e.preventDefault();
+    var files=e.dataTransfer.files;
+    ck("fdrop-files",files.length===1&&
+      files[0].name==="hello.txt");
+    ck("fdrop-items",
+      e.dataTransfer.items.length===1&&
+      e.dataTransfer.items[0].kind==="file"&&
+      e.dataTransfer.items[0].getAsFile().name===
+        "hello.txt");
+    var t=await files[0].text();
+    ck("fdrop-text",t.length>0);
+    fdrop.textContent="file dropped: "+files[0].name;
+    st("file dropped "+files[0].name);
+    log("done-fdrop");
+  });
+}
+function synthDrag(){
+  var dst=document.getElementById("dst");
+  var dt=new DataTransfer();
+  dt.setData("text/plain","synthetic");
+  var ev=new DragEvent("drop",{dataTransfer:dt,
+    bubbles:true});
+  ck("synth-event",ev.type==="drop"&&
+    ev.dataTransfer===dt);
+  var ret=dst.dispatchEvent(ev);
+  ck("synth-dispatch",ret===false);
+  log("done-synth");
+}
+bind("open",openFile);
+bind("multi",openMulti);
+bind("save",saveFile);
+bind("dir",dirLeg);
+bind("cancel",cancelOpen);
+bind("deny",permDeny);
+bind("synth",synthDrag);
+bind("persist",async function(){
+  try{
+    var hs=await showOpenFilePicker(
+      {startIn:"documents"});
+    var h=hs[0];
+    var t=await (await h.getFile()).text();
+    ck("persist-text",t==="edited by fileapi\\n");
+    ck("persist-perm",
+      (await h.queryPermission({mode:"readwrite"}))===
+        "granted");
+    st("persisted hello.txt");
+    log("done-persist");
+  }catch(e){ck("persist-exc",false);
+    log("persist error "+errName(e));}
+});
+dragLegs();
+document.getElementById("up").addEventListener(
+ "change",function(e){
+  var inp=e.target;
+  var fl=inp.files;
+  ck("input-files",fl.length===1&&
+    fl[0].name==="hello.txt"&&
+    fl.item(0)===fl[0]);
+  ck("input-value",
+    inp.value==="C:\\\\fakepath\\\\hello.txt");
+  st("chosen "+inp.files[0].name);
+  log("done-input");
+ });
+loadLegs();
+"""
+FILEAPI_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>File Page</title></head><body>
+<h1>FILE SYSTEM ACCESS</h1><p id="st">waiting</p>
+<p>Native picker, shared files, drag and drop.</p>
+<p><a id="open" href="/fileapi.html">Open File</a></p>
+<p><a id="multi" href="/fileapi.html">Open Multiple</a></p>
+<p><a id="save" href="/fileapi.html">Save File</a></p>
+<p><a id="dir" href="/fileapi.html">Directory</a></p>
+<p><a id="cancel" href="/fileapi.html">Cancel Open</a></p>
+<p><a id="deny" href="/fileapi.html">Permission Deny</a></p>
+<p><a id="synth" href="/fileapi.html">Synthetic Drop</a></p>
+<p><a id="persist" href="/fileapi.html">Verify Persist</a></p>
+<div id="src" draggable="true"
+ style="background:#2563eb;color:#ffffff;padding:24px">
+DRAG ME</div>
+<div id="dst"
+ style="background:#1e293b;color:#e2e8f0;padding:24px">
+DROP HERE</div>
+<div id="fdrop"
+ style="background:#14532d;color:#e2e8f0;padding:24px">
+LONG PRESS FOR FILE DROP</div>
+<form action="/upecho" method="post"
+ enctype="multipart/form-data">
+<p><input id="up" type="file" name="up"
+ accept=".txt,.md"></p>
+<p><input type="text" name="note" value="hi"></p>
+<p><input id="upload" type="submit" value="Upload"></p>
+</form>
+<script>
+""" + FILEAPI_JS + """
+</script></body></html>
+"""
+FILEAPI_DEMO_JS = """
+function log(s){console.log("FILEAPIDEMO "+s);}
+function st(s){document.getElementById("st").
+  textContent=s.slice(0,28);}
+st("ready - file demo");
+log("ready");
+document.getElementById("open").addEventListener(
+ "click",async function(e){
+  e.preventDefault();
+  var hs=await showOpenFilePicker(
+    {startIn:"documents"});
+  var f=await hs[0].getFile();
+  st("opened "+f.name+": "+(await f.text()));
+  log("opened");
+ });
+document.getElementById("save").addEventListener(
+ "click",async function(e){
+  e.preventDefault();
+  var h=await showSaveFilePicker(
+    {suggestedName:"demo.txt",
+     startIn:"documents"});
+  var w=await h.createWritable();
+  await w.write("written by the demo\\n");
+  await w.close();
+  st("saved demo.txt");
+  log("saved");
+ });
+document.getElementById("dir").addEventListener(
+ "click",async function(e){
+  e.preventDefault();
+  var d=await showDirectoryPicker();
+  var names=[];
+  for await (var en of d.values())
+    names.push(en.name);
+  st(d.name+": "+names.join(", "));
+  log("listed");
+ });
+var src=document.getElementById("src");
+var dst=document.getElementById("dst");
+src.addEventListener("dragstart",function(e){
+  e.dataTransfer.setData("text/plain","demo payload");
+  st("dragging...");
+});
+dst.addEventListener("dragover",function(e){
+  e.preventDefault();});
+dst.addEventListener("drop",function(e){
+  e.preventDefault();
+  dst.textContent="dropped: "+
+    e.dataTransfer.getData("text/plain");
+  st("dropped");
+  log("dropped");
+});
+"""
+FILEAPI_DEMO = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>File Demo</title></head><body>
+<h1>FILE SYSTEM ACCESS</h1><p id="st">waiting</p>
+<p>System picker over the shared file area.</p>
+<p><a id="open" href="/fileapi-demo.html">Open File</a></p>
+<p><a id="save" href="/fileapi-demo.html">Save File</a></p>
+<p><a id="dir" href="/fileapi-demo.html">Open Directory</a></p>
+<div id="src" draggable="true"
+ style="background:#2563eb;color:#ffffff;padding:24px">
+DRAG ME</div>
+<div id="dst"
+ style="background:#1e293b;color:#e2e8f0;padding:24px">
+DROP HERE</div>
+<script>
+""" + FILEAPI_DEMO_JS + """
+</script></body></html>
+"""
+
 SW_VER = [1]
 SW_JS_V1 = """var V="v1",C="swcache-v1";
 self.addEventListener("install",function(e){
@@ -44368,6 +44751,8 @@ ROUTES = {
     "/msession.html": (200, MSESSION_PAGE),
     "/msession-demo.html": (200, MSESSION_DEMO),
     "/speech.html": (200, SPEECH_PAGE),
+    "/fileapi.html": (200, FILEAPI_PAGE),
+    "/fileapi-demo.html": (200, FILEAPI_DEMO),
     "/speech-demo.html": (200, SPEECH_DEMO),
     "/notif-demo.html": (200, NOTIF_DEMO),
     "/pwa.html": (200, PWA_PAGE),
@@ -45279,6 +45664,23 @@ class Handler(BaseHTTPRequestHandler):
             q = (params.get("q") or [""])[0]
             self._log_post(200, body)
             self._send_page(DOMFORM_OK.replace("{q}", q))
+            return
+        if path == "/upecho":
+            # FILEAPI-S1: upload echo - content type and
+            # raw body are the evidence
+            ctype = self.headers.get("Content-Type") or ""
+            self._log_post(200, "upecho " + ctype + " " +
+                           body.replace("\r", "\\r").
+                           replace("\n", "\\n"))
+            esc = (body.replace("&", "&amp;").
+                   replace("<", "&lt;"))
+            self._send_page(
+                "<!DOCTYPE html><html><head>"
+                "<meta charset=\"utf-8\">"
+                "<title>Upload Echo</title></head>"
+                "<body><h1>UPLOAD ECHO</h1><p>" +
+                ctype + "</p><pre>" + esc +
+                "</pre></body></html>")
             return
         if path == "/fecho":
             # FORMS-S2: the raw body is the evidence

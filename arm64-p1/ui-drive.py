@@ -46097,6 +46097,610 @@ def main_speech():
     return rc
 
 
+def main_fileapi():
+    """FILEAPI-S1: File System Access + drag and drop
+    + input type=file.
+
+    Native picker over the shared user file area
+    (/Documents etc, seeded, kv-persisted; completed
+    downloads read-only under /Downloads; Files app
+    lists shared files under Documents).  Handles are
+    the OPFS family; per-(origin,path) read/write
+    grants enforced.  In-page drag (draggable element)
+    + long-press file-drop simulation + synthetic
+    DragEvent/DataTransfer.  input type=file opens the
+    same picker; multipart + urlencoded submission.
+    Two boots on one fresh 64 MiB disk, proxy :8126 +
+    site :8130:
+    - load legs: api, DataTransfer data, empty input,
+      draggable property.
+    - Open File: picker (pixel-asserted) pick
+      hello.txt, getFile text, read granted / write
+      prompt, createWritable NotAllowedError,
+      requestPermission dialog Allow -> write +
+      readback.
+    - Open Multiple: toggle hello+readme, Open.
+    - Save File: suggestedName notes.txt, write.
+    - Directory: root -> Documents -> Choose,
+      entries/resolve/create/remove child.
+    - Cancel Open: AbortError.  Permission Deny:
+      readme.md write dialog Deny -> denied.
+    - Synthetic Drop: dispatchEvent(DragEvent).
+    - Drag Drop: QMP drag src -> dst, drop payload.
+    - File Drop: long press fdrop -> picker ->
+      hello.txt drops with files/items.
+    - Upload: input picker choose hello.txt, change
+      event + fakepath value, multipart submit to
+      /upecho (site log carries filename + content).
+    - boot2 same disk: UI LOAD fileapi, Verify
+      Persist (edited content + write grant, no
+      dialog), Files app Documents shared row.
+    Evidence: logs/parallel-fileapi{,-boot2}-serial.log,
+    results/parallel-fileapi-{picker,page,files}.png.
+    """
+    tag = "parallel-fileapi"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs",
+                        f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs",
+                            f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs",
+                           f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "fileapi-s1",
+                        "disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+    cur_log = [log1]
+    ROW = lambda i: (540, 900 + 120 * i + 52)
+    CANCEL = (298, 1760)
+    MAIN = (782, 1760)
+    ALLOW = (782, 1222)
+    DENY = (298, 1222)
+
+    def log_from(off):
+        try:
+            with open(cur_log[0], "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        for attempt in range(2):
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.6)
+            type_rich(qmp, "\b" * 160)
+            off = _log_size(cur_log[0])
+            type_rich(qmp, typed)
+            qmp.key("ret")
+            try:
+                m = _wait_web_load(cur_log[0], off, 90)
+            except RuntimeError:
+                if attempt:
+                    raise
+                open_home_app(qmp, cur_log[0], "browser")
+                time.sleep(0.6)
+                continue
+            if m.get("status") != 200:
+                raise RuntimeError(
+                    f"nav {typed}: status "
+                    f"{m.get('status')}")
+            if m.get("title") != title:
+                raise RuntimeError(
+                    f"nav {typed}: title "
+                    f"{m.get('title')!r}")
+            return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def no_fails(off, what):
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "FILEAPI " in ln and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{what} failures: {fails}")
+        return chunk
+
+    IDS = {"Open File": "open", "Open Multiple": "multi",
+           "Save File": "save", "Directory": "dir",
+           "Cancel Open": "cancel",
+           "Permission Deny": "deny",
+           "Synthetic Drop": "synth",
+           "Verify Persist": "persist"}
+
+    def tap_link(text):
+        # latest DOM elem marker for the link id (the
+        # status line wraps and shifts links down as
+        # legs complete; load-time link markers stale)
+        chunk = log_from(0)
+        y = None
+        for ln in chunk.splitlines():
+            if f"UI DOM elem id={IDS[text]} " in ln:
+                mx = re.search(r"y=(\d+)", ln)
+                if mx:
+                    y = int(mx.group(1))
+        if y is None:
+            raise RuntimeError(f"link {text} not found")
+        qmp.tap(120, y + 20)
+
+    def field_y(name):
+        chunk = log_from(0)
+        y = None
+        for ln in chunk.splitlines():
+            if (f"UI WEB field" in ln and
+                    f"name={name} " in ln):
+                mx = re.search(r"y=(\d+)", ln)
+                if mx:
+                    y = int(mx.group(1))
+        if y is None:
+            raise RuntimeError(f"field {name} not found")
+        return y
+
+    def find_color(ppm, rgb):
+        # centroid of pixels matching rgb (sampled)
+        with open(ppm, "rb") as f:
+            data = f.read()
+        # P6 header: P6\n<w> <h>\n255\n
+        parts = data.split(b"\n", 3)
+        w, h = (int(x) for x in parts[1].split())
+        pix = parts[3]
+        sx = sy = n = 0
+        for yy in range(0, h, 4):
+            row = yy * w * 3
+            for xx in range(0, w, 4):
+                o = row + xx * 3
+                if (pix[o], pix[o + 1], pix[o + 2]) == rgb:
+                    sx += xx
+                    sy += yy
+                    n += 1
+        if n < 20:
+            raise RuntimeError(f"color {rgb} n={n}")
+        return (sx // n, sy // n)
+
+    def leg_done(off, done, wants, what, timeout=90):
+        if not wait_marker(off, f"UI JS log FILEAPI {done}",
+                           timeout):
+            raise RuntimeError(f"{what}: {done} missing")
+        chunk = no_fails(off, what)
+        for want in wants:
+            if want not in chunk:
+                raise RuntimeError(
+                    f"{what}: marker {want} missing")
+        steps.append(f"{what} ok")
+        return chunk
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        if "UI LOAD fileapi ents=" not in log_from(0):
+            raise RuntimeError("LOAD fileapi missing")
+        steps.append("boot1 UI LOAD fileapi ok")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        off = nav("127.0.0.1:8130/fileapi.html",
+                  "File Page")
+        if not wait_marker(off, "UI JS log FILEAPI ready"):
+            raise RuntimeError("ready missing")
+        chunk = no_fails(off, "load")
+        for want in ("FILEAPI api=ok",
+                     "FILEAPI dt-data=ok",
+                     "FILEAPI input-empty=ok",
+                     "FILEAPI draggable-prop=ok",
+                     "type=file"):
+            if want not in chunk:
+                raise RuntimeError(f"load marker {want} "
+                                   "missing")
+        steps.append("load legs ok")
+        shot("parallel-fileapi-page")
+
+        # Open File: picker -> hello.txt (row 0) ->
+        # permission dialog -> Allow
+        off = _log_size(cur_log[0])
+        tap_link("Open File")
+        if not wait_marker(off, "UI FILEAPI picker open",
+                           60):
+            raise RuntimeError("picker missing")
+        ppm = shot("parallel-fileapi-picker")
+        sheet_px = ppm_pixel(ppm, 540, 600)
+        if sheet_px != (30, 41, 59):
+            raise RuntimeError(f"picker sheet pixel "
+                               f"{sheet_px}")
+        steps.append("picker pixels ok")
+        qmp.tap(*ROW(1))  # .., hello.txt
+        if not wait_marker(off, "UI FILEAPI perm dialog",
+                           60):
+            raise RuntimeError("perm dialog missing")
+        qmp.tap(*ALLOW)
+        leg_done(off, "done-open",
+                 ("FILEAPI open-count=ok",
+                  "FILEAPI open-handle=ok",
+                  "FILEAPI open-text=ok",
+                  "FILEAPI perm-read=ok",
+                  "FILEAPI perm-write-prompt=ok",
+                  "FILEAPI write-blocked=ok",
+                  "FILEAPI perm-granted=ok",
+                  "FILEAPI write-readback=ok",
+                  "UI FILEAPI picker done result=/Documents/hello.txt",
+                  "UI FILEAPI perm granted"),
+                 "open-file")
+
+        # Open Multiple: toggle hello + readme, Open
+        off = _log_size(cur_log[0])
+        tap_link("Open Multiple")
+        if not wait_marker(off, "UI FILEAPI picker open",
+                           60):
+            raise RuntimeError("multi picker missing")
+        qmp.tap(*ROW(1))  # hello.txt
+        time.sleep(0.4)
+        qmp.tap(*ROW(2))  # readme.md
+        time.sleep(0.4)
+        qmp.tap(*MAIN)
+        leg_done(off, "done-multi",
+                 ("FILEAPI multi-names=ok",),
+                 "open-multiple")
+
+        # Save File: suggested notes.txt, tap Save
+        off = _log_size(cur_log[0])
+        tap_link("Save File")
+        if not wait_marker(off, "UI FILEAPI picker open",
+                           60):
+            raise RuntimeError("save picker missing")
+        qmp.tap(*MAIN)
+        leg_done(off, "done-save",
+                 ("FILEAPI save-handle=ok",
+                  "FILEAPI save-perm=ok",
+                  "FILEAPI save-readback=ok",
+                  "UI FILEAPI picker done result=/Documents/notes.txt"),
+                 "save-file")
+
+        # Directory: root rows Desktop/Documents/...;
+        # tap Documents (row 1) to navigate, Choose
+        off = _log_size(cur_log[0])
+        tap_link("Directory")
+        if not wait_marker(off, "UI FILEAPI picker open",
+                           60):
+            raise RuntimeError("dir picker missing")
+        qmp.tap(*ROW(0))  # Documents (seed order)
+        time.sleep(0.5)
+        qmp.tap(*MAIN)  # Choose
+        if not wait_marker(off, "UI FILEAPI perm dialog",
+                           60):
+            raise RuntimeError("dir perm dialog missing")
+        qmp.tap(*ALLOW)
+        leg_done(off, "done-dir",
+                 ("FILEAPI dir-perm-read=ok",
+                  "FILEAPI dir-perm-write=ok",
+                  "FILEAPI dir-handle=ok",
+                  "FILEAPI dir-entries=ok",
+                  "FILEAPI dir-resolve=ok",
+                  "FILEAPI dir-made=ok",
+                  "FILEAPI dir-removed=ok"),
+                 "directory")
+
+        # Cancel Open
+        off = _log_size(cur_log[0])
+        tap_link("Cancel Open")
+        if not wait_marker(off, "UI FILEAPI picker open",
+                           60):
+            raise RuntimeError("cancel picker missing")
+        qmp.tap(*CANCEL)
+        leg_done(off, "done-cancel",
+                 ("FILEAPI cancel-abort=ok",),
+                 "cancel-open")
+
+        # Permission Deny: readme.md is row 2 now
+        # (hello, notes, readme); dialog Deny
+        off = _log_size(cur_log[0])
+        tap_link("Permission Deny")
+        if not wait_marker(off, "UI FILEAPI picker open",
+                           60):
+            raise RuntimeError("deny picker missing")
+        qmp.tap(*ROW(1))  # about.txt in Pictures
+        if not wait_marker(off, "UI FILEAPI perm dialog",
+                           60):
+            raise RuntimeError("deny dialog missing")
+        qmp.tap(*DENY)
+        leg_done(off, "done-deny",
+                 ("FILEAPI deny-file=ok",
+                  "FILEAPI deny-result=ok",
+                  "UI FILEAPI perm denied"),
+                 "permission-deny")
+
+        # Synthetic Drop (tap can be lost while the
+        # guest relayouts after the deny leg: retap)
+        off = _log_size(cur_log[0])
+        time.sleep(2.0)
+        tap_link("Synthetic Drop")
+        if not wait_marker(off, "done-synth", 25):
+            tap_link("Synthetic Drop")
+        leg_done(off, "done-synth",
+                 ("FILEAPI synth-event=ok",
+                  "FILEAPI synth-dispatch=ok",
+                  "FILEAPI drop-data=ok"),
+                 "synthetic-drop")
+
+        # Drag Drop: DOM elem markers (chrome shares
+        # the zone colors, pixel centroid unusable)
+        ppm = shot("parallel-fileapi-drag")
+
+        def elem_center(eid):
+            y = None
+            for ln in log_from(0).splitlines():
+                if f"UI DOM elem id={eid} " in ln:
+                    mx = re.search(r"y=(\d+) h=(\d+)", ln)
+                    if mx:
+                        y = int(mx.group(1)) + \
+                            int(mx.group(2)) // 2
+            if y is None:
+                raise RuntimeError(f"elem {eid} missing")
+            return (540, y + 20)
+
+        src = elem_center("src")
+        dst = elem_center("dst")
+        off = _log_size(cur_log[0])
+        # manual drag: guest relayouts on dragstart,
+        # a fast release can be lost in the input queue
+        def abs_ev(px, py):
+            return [
+                {"type": "abs",
+                 "data": {"axis": "x",
+                          "value": round(px * 32767 /
+                                         (W - 1))}},
+                {"type": "abs",
+                 "data": {"axis": "y",
+                          "value": round(py * 32767 /
+                                         (H - 1))}},
+            ]
+        qmp.send_events(abs_ev(src[0], src[1]))
+        time.sleep(0.3)
+        qmp.send_events([{"type": "btn",
+                          "data": {"button": "left",
+                                   "down": True}}])
+        time.sleep(0.5)
+        for k in range(1, 11):
+            qmp.send_events(abs_ev(
+                src[0] + (dst[0] - src[0]) * k // 10,
+                src[1] + (dst[1] - src[1]) * k // 10))
+            time.sleep(0.4)
+        time.sleep(1.5)
+        qmp.send_events([{"type": "btn",
+                          "data": {"button": "left",
+                                   "down": False}}])
+        time.sleep(1.0)
+        if not wait_marker(off, "JS FILEAPI dragend",
+                           90):
+            raise RuntimeError("dragend missing")
+        leg_done(off, "done-drop",
+                 ("FILEAPI drop-data=ok",
+                  "FILEAPI drop-types=ok",
+                  "JS FILEAPI dragstart",
+                  "JS FILEAPI dragend dropped=1"),
+                 "drag-drop")
+        chunk = log_from(off)
+        if "dragstart,dragenter,dragover,drop,dragend" not in chunk:
+            raise RuntimeError("drag-events missing")
+        steps.append("drag event order ok")
+
+        # File Drop: long press the green zone
+        ppm = shot("parallel-fileapi-fdrop")
+        fz = elem_center("fdrop")
+        off = _log_size(cur_log[0])
+        ax = round(fz[0] * 32767 / (W - 1))
+        ay = round(fz[1] * 32767 / (H - 1))
+        qmp.send_events([
+            {"type": "abs",
+             "data": {"axis": "x", "value": ax}},
+            {"type": "abs",
+             "data": {"axis": "y", "value": ay}},
+        ])
+        time.sleep(0.15)
+        qmp.send_events([
+            {"type": "btn",
+             "data": {"button": "left", "down": True}},
+        ])
+        if not wait_marker(off, "UI FILEAPI longpress",
+                           30):
+            raise RuntimeError("longpress missing")
+        qmp.send_events([
+            {"type": "btn",
+             "data": {"button": "left", "down": False}},
+        ])
+        time.sleep(0.5)
+        qmp.tap(*ROW(1))  # hello.txt
+        if not wait_marker(off, "JS FILEAPI filedrop",
+                           90):
+            raise RuntimeError("filedrop marker missing")
+        leg_done(off, "done-fdrop",
+                 ("FILEAPI fdrop-files=ok",
+                  "FILEAPI fdrop-items=ok",
+                  "FILEAPI fdrop-text=ok",
+                  "JS FILEAPI filedrop files=1"),
+                 "file-drop")
+
+        # Upload: tap Choose File field, pick hello,
+        # change event, submit multipart
+        off = _log_size(cur_log[0])
+        qmp.tap(200, field_y("up") + 40)
+        if not wait_marker(off, "UI WEB filepick", 60):
+            raise RuntimeError("input picker missing")
+        qmp.tap(*ROW(1))  # hello.txt
+        leg_done(off, "done-input",
+                 ("FILEAPI input-files=ok",
+                  "FILEAPI input-value=ok",
+                  "UI WEB filechosen"),
+                 "input-file")
+        off = _log_size(cur_log[0])
+        # submit field has no name; find by type
+        sy = None
+        for ln in log_from(0).splitlines():
+            if "UI WEB field" in ln and \
+                    "type=submit" in ln:
+                mx = re.search(r"y=(\d+)", ln)
+                if mx:
+                    sy = int(mx.group(1))
+        if sy is None:
+            raise RuntimeError("submit field missing")
+        time.sleep(2.0)
+        shot("parallel-fileapi-upload")
+        for attempt in range(3):
+            qmp.tap(200, sy + 38)
+            if wait_marker(off, "UI WEB submit", 30):
+                break
+            time.sleep(2.0)
+        else:
+            raise RuntimeError("submit missing")
+        if not wait_marker(off, "UPLOAD ECHO", 60):
+            # title/text lands in dump markers
+            if "multipart" not in log_from(off):
+                raise RuntimeError("upload echo missing")
+        chunk = log_from(off)
+        if "method=POST multipart" not in chunk:
+            raise RuntimeError("multipart marker missing")
+        site = open(sitelog, "rb").read().decode(
+            "utf-8", "replace")
+        for want in ("upecho multipart/form-data",
+                     'filename="hello.txt"',
+                     "edited by fileapi",
+                     'name="note"'):
+            if want not in site:
+                raise RuntimeError(
+                    f"site log missing {want!r}")
+        steps.append("multipart upload ok")
+
+        stop_qemu(qemu, qmp)
+        qemu = None
+        qmp = None
+
+        # boot2: persisted files + grants; Files app
+        cur_log[0] = log2
+        qemu, qmp = start_qemu(log2, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("boot2 never READY")
+        chunk = log_from(0)
+        mx = re.search(
+            r"UI LOAD fileapi ents=(\d+) grants=(\d+)",
+            chunk)
+        if not mx or int(mx.group(1)) < 10 or \
+                int(mx.group(2)) < 3:
+            raise RuntimeError(
+                f"boot2 LOAD fileapi {mx and mx.groups()}")
+        steps.append(
+            f"boot2 UI LOAD fileapi ents={mx.group(1)} "
+            f"grants={mx.group(2)} ok")
+        open_home_app(qmp, log2, "browser")
+        time.sleep(0.6)
+        off = nav("127.0.0.1:8130/fileapi.html",
+                  "File Page")
+        if not wait_marker(off, "UI JS log FILEAPI ready"):
+            raise RuntimeError("boot2 ready missing")
+        off = _log_size(cur_log[0])
+        tap_link("Verify Persist")
+        if not wait_marker(off, "UI FILEAPI picker open",
+                           60):
+            raise RuntimeError("persist picker missing")
+        qmp.tap(*ROW(1))  # hello.txt
+        chunk = leg_done(
+            off, "done-persist",
+            ("FILEAPI persist-text=ok",
+             "FILEAPI persist-perm=ok"),
+            "boot2-persist")
+        if "UI FILEAPI perm dialog" in chunk:
+            raise RuntimeError("boot2 dialog reappeared")
+        steps.append("boot2 persisted grant, no dialog ok")
+
+        # Files app: Documents lists shared files
+        qmp.key("esc")
+        time.sleep(0.5)
+        open_home_app(qmp, log2, "files")
+        time.sleep(0.6)
+        off = _log_size(cur_log[0])
+        qmp.tap(540, 675)  # FILES_ROW[2] documents
+        if not wait_marker(off, "UI FILES open cat=doc",
+                           30):
+            raise RuntimeError("files documents missing")
+        shot("parallel-fileapi-files")
+        qmp.tap(540, 410)  # FILES_SUB0 first shared row
+        if not wait_marker(off, "UI FILES shared path=",
+                           30):
+            raise RuntimeError("shared row missing")
+        steps.append("files app shared files ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for pr in procs:
+            try:
+                pr.terminate()
+            except Exception:
+                pass
+    for stp in steps:
+        print("STEP", stp)
+    print("UI DRIVE fileapi", "PASS" if rc == 0 else "FAIL")
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -46242,6 +46846,8 @@ if __name__ == "__main__":
         sys.exit(main_msession())
     if len(sys.argv) > 1 and sys.argv[1] == "speech":
         sys.exit(main_speech())
+    if len(sys.argv) > 1 and sys.argv[1] == "fileapi":
+        sys.exit(main_fileapi())
     if len(sys.argv) > 1 and sys.argv[1] == "cred":
         sys.exit(main_cred())
     if len(sys.argv) > 1 and sys.argv[1] == "clip":
