@@ -675,11 +675,11 @@ def settings_s1_run(steps):
                 raise RuntimeError(f"A: disk size {diskb} wrong")
             if cap != (32768 - 8192) * 512:
                 raise RuntimeError(f"A: KV cap {cap} wrong")
-            if keys != 2 or bad != 0:
+            if keys != 3 or bad != 0:
                 raise RuntimeError(
-                    f"A: keys={keys} bad={bad}, want 2/0 "
-                    "(the settings key + the POWER-S1 power "
-                    "key, which the guest writes at boot)")
+                    f"A: keys={keys} bad={bad}, want 3/0 "
+                    "(settings + POWER-S1 power + FILEAPI-S1 fileapi "
+                    "keys, which the guest writes at boot)")
             if used <= 0 or used % 512:
                 raise RuntimeError(f"A: used {used} implausible")
             time.sleep(0.6)
@@ -12998,7 +12998,7 @@ def main_persist2():
         try:
             for marker in (
                     "UI BLK dev cap=32768",
-                    "UI STORE ready keys=6 bad=0",
+                    "UI STORE ready keys=7 bad=0",
                     "UI LOAD installed n=4 skip=0",
                     "UI LOAD notes n=1",
                     "UI LOAD sheet n=3",
@@ -13007,7 +13007,7 @@ def main_persist2():
                 if not wait_serial(marker, 30, log2):
                     raise RuntimeError(
                         f"boot2 marker missing: {marker}")
-            steps.append("boot2: keys=6 bad=0; installed n=4, "
+            steps.append("boot2: keys=7 bad=0; installed n=4, "
                          "sheet n=3, reader pages=2,0,0, notes "
                          "n=1, vault has=1 n=1 all restored")
 
@@ -13021,10 +13021,10 @@ def main_persist2():
             goto_page(qmp, log2, 0,
                       log_count("UI PAGE n=0", log2) + 1)
 
-            # files: the store category lists all six keys
+            # files: the store category lists all seven keys
             open_home_app(qmp, log2, "files")
             seen = {}
-            for i in range(6):
+            for i in range(7):
                 qmp.tap(540, 855)  # root row 3: store category
                 waitnext("UI FILES open cat=store", log2)
                 if i == 0:
@@ -13051,11 +13051,12 @@ def main_persist2():
                 waitnext("UI FILES root", log2)
             want = {"installed": "text", "notes": "text",
                     "sheet": "text", "reader": "text",
-                    "vault": "bin", "power": "bin"}
+                    "vault": "bin", "power": "bin",
+                    "fileapi": "bin"}
             if seen != want:
                 raise RuntimeError(f"files kv kinds {seen} "
                                    f"!= {want}")
-            steps.append("boot2: files store category lists 6 "
+            steps.append("boot2: files store category lists 7 "
                          "keys; notes/sheet/reader/installed "
                          "open as text, vault + power as binary")
             back_home(qmp, log2)
@@ -13129,7 +13130,7 @@ def main_persist2():
         qemu, qmp = boot(log3)
         try:
             for marker in (
-                    "UI STORE ready keys=6 bad=0",
+                    "UI STORE ready keys=7 bad=0",
                     "UI LOAD installed n=3 skip=0",
                     "UI LOAD sheet n=3",
                     "UI LOAD notes n=1",
@@ -13444,7 +13445,7 @@ def main_persist():
         try:
             for marker in (
                     "UI BLK dev cap=32768",
-                    "UI STORE ready keys=10 bad=0",  # +installed (S2) +power (POWER-S1)
+                    "UI STORE ready keys=11 bad=0",  # +installed (S2) +power (POWER-S1)
                     "UI LOAD notes n=1",
                     "UI LOAD todo n=2",
                     "UI LOAD contacts n=3",
@@ -13457,7 +13458,7 @@ def main_persist():
                 if not wait_serial(marker, 30, log2):
                     raise RuntimeError(
                         f"boot2 marker missing: {marker}")
-            steps.append("boot2: ready keys=10 bad=0, all 8 LOAD "
+            steps.append("boot2: ready keys=11 bad=0, all 8 LOAD "
                          "markers exact")
             time.sleep(0.6)
             qmp.screendump(f"/tmp/{tag}-boot2-home.ppm")
@@ -13591,7 +13592,7 @@ def main_persist():
         qemu, qmp = boot(log3)
         try:
             for marker in (
-                    "UI STORE ready keys=10 bad=1",  # +installed (S2) +power (POWER-S1)
+                    "UI STORE ready keys=11 bad=1",  # +installed (S2) +power (POWER-S1)
                     "UI LOAD todo n=1",
                     "UI LOAD notes n=1",
                     "UI LOAD contacts n=3",
@@ -25664,9 +25665,9 @@ def main_kv():
 
         # ---------------- boot 2: 25 keys read back ---------
         qemu, qmp = boot(log2)
-        if not wait_serial("UI STORE ready keys=25 bad=0", 30,
+        if not wait_serial("UI STORE ready keys=26 bad=0", 30,
                            log2):
-            raise RuntimeError("boot2: 25 keys did not read "
+            raise RuntimeError("boot2: 26 keys did not read "
                                "back clean")
         if not wait_serial("UI LOAD installed n=1", 30, log2):
             raise RuntimeError("boot2: installed registry "
@@ -25677,7 +25678,7 @@ def main_kv():
         if not mm or int(mm.group(2)) < 42000:
             raise RuntimeError("boot2: power payload lost "
                                "or regressed")
-        steps.append("boot2: 25/25 keys bad=0, installed "
+        steps.append("boot2: 26/26 keys bad=0, installed "
                      "n=1 and power restored from the "
                      "same disk")
         time.sleep(0.6)
@@ -25717,7 +25718,7 @@ def main_kv():
             assert latest.get(key) == payload, \
                 f"payload mismatch for {key}"
         assert "installed" in latest and "power" in latest
-        assert len(latest) == 25, f"latest keys {len(latest)}"
+        assert len(latest) == 26, f"latest keys {len(latest)}"
         steps.append("host re-parse: all 23 dummy payloads "
                      "byte-exact, power+installed present, "
                      "25 live keys, every record CRC ok")

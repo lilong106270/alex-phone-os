@@ -9628,6 +9628,7 @@ void js_dom_anim_event(int node, const char *type,
             char mbuf[96];
             memset(&job, 0, sizeof job);
             job.node = node;
+            job.ev = JS_UNDEFINED;
             job.type = 16 + k;
             js_scopy(job.anim_name, name ? name : "",
                      (int)sizeof job.anim_name);
@@ -20753,6 +20754,23 @@ void js_dom_drag_end(int target, int x, int y)
     JS_FreeValue(ctx, g_fa_js.dt);
     g_fa_js.dt = JS_UNDEFINED;
     g_fa_js.dragging = 0;
+}
+/* long-press file drop only arms on elements that
+   actually listen for dragover/drop (otherwise every
+   held press - :active styling, text selection -
+   would pop the picker) */
+int js_dom_drop_listener(int node)
+{
+    int n = node, k;
+    while (n > 0) {
+        for (k = 0; k < g_nlisteners; k++)
+            if (g_listeners[k].node == n &&
+                (g_listeners[k].type == 26 ||
+                 g_listeners[k].type == 28))
+                return 1;
+        n = dom_parent(n);
+    }
+    return 0;
 }
 /* simulated OS file drop: chosen paths (newline list)
    drop on the pressed node */

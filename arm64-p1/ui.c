@@ -12061,6 +12061,7 @@ static void ws_origin(char *out, int cap);
 extern int js_dom_drag_start(int node, int x, int y);
 extern void js_dom_drag_move(int target, int x, int y);
 extern void js_dom_drag_end(int target, int x, int y);
+extern int js_dom_drop_listener(int node);
 extern void js_dom_drop_files(int node,
                               const char *paths,
                               int x, int y);
@@ -85280,6 +85281,7 @@ void ui_main(const void *dtb_ptr)
            drops on the pressed element */
         if (g_ges_active && g_fa_press_node > 0 &&
             g_fa_press_drag < 0 &&
+            js_dom_drop_listener(g_fa_press_node) &&
             !g_fa_dragging && g_ges_max <= GES_TAP_SLOP &&
             js_host_millis() - g_fa_press_ms >= 800 &&
             g_fa_drop_node < 0 && g_fa_input_field < 0 &&
