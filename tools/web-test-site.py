@@ -33936,6 +33936,340 @@ MSESSION_DEMO = """<!DOCTYPE html>
 </script></body></html>
 """
 
+# SPEECH-S1 fixture: Web Speech subset.  /speech.html
+# load legs + links: Speak Hello (start/boundary/end
+# order), Speak Queue (two utterances, pending),
+# Pause Resume, Cancel Speech (interrupted+canceled),
+# Speak Chinese (zh voice), Recognize (mic dialog ->
+# simulated result), Recognize Inject (injected text,
+# interim+alternatives), Recognize Abort.
+# /speech-demo.html video demo.
+SPEECH_JS = """
+function log(s){console.log("SPEECH "+s);}
+function ck(n,c){log(n+"="+(c?"ok":"FAIL"));}
+function st(s){document.getElementById("st").
+  textContent=s;}
+function throwsName(fn){try{fn();return "none";}
+  catch(e){return e&&e.name;}}
+var synth=window.speechSynthesis;
+function loadLegs(){
+  ck("api",!!(synth&&window.SpeechSynthesisUtterance&&
+    window.SpeechRecognition&&
+    window.webkitSpeechRecognition&&
+    window.SpeechGrammarList));
+  var vs=synth.getVoices();
+  ck("voices",vs.length===2&&vs[0].lang==="en-US"&&
+    vs[0].default===true&&vs[0].localService===true&&
+    vs[1].lang==="zh-CN");
+  ck("idle",synth.speaking===false&&
+    synth.pending===false&&synth.paused===false);
+  var u=new SpeechSynthesisUtterance("hi");
+  ck("utt-defaults",u.text==="hi"&&u.lang===""&&
+    u.voice===null&&u.rate===1&&u.pitch===1&&
+    u.volume===1);
+  ck("speak-bad",throwsName(function(){
+    synth.speak({text:"x"});})==="TypeError");
+  ck("ctor-illegal",throwsName(function(){
+    new SpeechSynthesis();})==="TypeError");
+  var r=new SpeechRecognition();
+  ck("rec-defaults",r.lang===""&&
+    r.continuous===false&&r.interimResults===false&&
+    r.maxAlternatives===1&&!!r.grammars&&
+    r.grammars.length===0);
+  if(navigator.permissions&&navigator.permissions.query){
+    navigator.permissions.query({name:"microphone"}).
+      then(function(p){
+        ck("perm-mic",p.state==="prompt"||
+          p.state==="granted"||p.state==="denied");
+        log("perm-state "+p.state);
+        log("ready");
+      });
+  }else{log("ready");}
+}
+function speakHello(){
+  var ev=[];
+  var u=new SpeechSynthesisUtterance(
+    "Hello world, this is Alex Phone.");
+  u.onstart=function(){ev.push("start");
+    ck("speaking",synth.speaking===true);
+    st("speaking hello");};
+  u.onboundary=function(e){
+    ev.push("b"+e.charIndex);
+    if(e.charIndex===0)
+      ck("boundary0",e.name==="word"&&
+        e.elapsedTime>=0);};
+  u.onend=function(){
+    ev.push("end");
+    ck("order",ev[0]==="start"&&
+      ev[ev.length-1]==="end"&&ev.length>=5);
+    ck("boundaries",ev.indexOf("b6")>=0&&
+      ev.indexOf("b13")>=0);
+    ck("idle-after",synth.speaking===false);
+    st("done hello");
+    log("done-hello "+ev.join(","));};
+  u.onerror=function(e){ck("hello-err",false);
+    log("hello error "+e.error);};
+  synth.speak(u);
+}
+function speakQueue(){
+  var done=0;
+  var u1=new SpeechSynthesisUtterance(
+    "First utterance here.");
+  var u2=new SpeechSynthesisUtterance(
+    "Second one follows.");
+  u2.rate=1.6;
+  u1.onend=function(){done++;
+    log("queue-first-end");};
+  u2.onend=function(){done++;
+    ck("queue-order",done===2);
+    st("done queue");
+    log("done-queue");};
+  synth.speak(u1);
+  synth.speak(u2);
+  ck("pending",synth.pending===true);
+}
+function pauseResume(){
+  var ev=[];
+  var u=new SpeechSynthesisUtterance(
+    "Pause and resume this longer sentence please.");
+  u.rate=0.8;
+  u.onstart=function(){ev.push("start");
+    setTimeout(function(){
+      synth.pause();
+      ck("paused",synth.paused===true);
+      st("paused");
+      setTimeout(function(){
+        synth.resume();
+        ck("resumed",synth.paused===false);
+        st("resumed");
+      },900);
+    },700);};
+  u.onpause=function(){ev.push("pause");};
+  u.onresume=function(){ev.push("resume");};
+  u.onend=function(){
+    ck("pause-order",ev.join(",")===
+      "start,pause,resume");
+    st("done pause");
+    log("done-pause "+ev.join(","));};
+  synth.speak(u);
+}
+function cancelSpeech(){
+  var errs=[];
+  var u1=new SpeechSynthesisUtterance(
+    "This sentence will be interrupted soon.");
+  u1.rate=0.7;
+  var u2=new SpeechSynthesisUtterance("Queued one.");
+  u1.onerror=function(e){errs.push(e.error);};
+  u2.onerror=function(e){errs.push(e.error);
+    ck("cancel-errs",errs.join(",")===
+      "interrupted,canceled");
+    ck("cancel-idle",synth.speaking===false&&
+      synth.pending===false);
+    st("cancelled");
+    log("done-cancel "+errs.join(","));};
+  synth.speak(u1);
+  synth.speak(u2);
+  setTimeout(function(){synth.cancel();},800);
+}
+function speakChinese(){
+  var vs=synth.getVoices();
+  var u=new SpeechSynthesisUtterance(
+    "\\u4f60\\u597d\\uff0c\\u8fd9\\u662f\\u6a21"+
+    "\\u62df\\u8bed\\u97f3\\u8bc6\\u522b\\u3002");
+  u.voice=vs[1];
+  u.lang="zh-CN";
+  var nb=0;
+  u.onboundary=function(){nb++;};
+  u.onend=function(){
+    ck("zh-boundaries",nb>=8);
+    st("done chinese");
+    log("done-chinese b="+nb);};
+  u.onerror=function(e){ck("zh-err",false);
+    log("zh error "+e.error);};
+  synth.speak(u);
+  st("speaking chinese");
+}
+function recognize(inject){
+  var r=new SpeechRecognition();
+  r.lang="en-US";
+  r.interimResults=true;
+  r.maxAlternatives=3;
+  if(inject)r.__alexSimulateResult(
+    "injected fixture phrase");
+  var ev=[];
+  r.onstart=function(){ev.push("start");
+    st("listening (simulated)");};
+  r.onaudiostart=function(){ev.push("audiostart");};
+  r.onspeechstart=function(){ev.push("speechstart");};
+  r.onresult=function(e){
+    var res=e.results[e.resultIndex];
+    var alt=res[0];
+    ev.push(res.isFinal?"final":"interim");
+    if(!res.isFinal){
+      ck("interim",alt.transcript.length>0);
+      st("heard: "+alt.transcript);
+      return;
+    }
+    ck("final-text",inject?
+      alt.transcript==="injected fixture phrase":
+      alt.transcript==="hello from alex phone");
+    ck("final-conf",alt.confidence>0.8);
+    ck("alternatives",res.length===3&&
+      res.item(1).confidence<alt.confidence);
+    ck("result-list",e.results.length===1&&
+      e.results.item(0)===res);
+    st("recognized: "+alt.transcript);
+  };
+  r.onspeechend=function(){ev.push("speechend");};
+  r.onend=function(){
+    ev.push("end");
+    ck("rec-order",ev[0]==="start"&&
+      ev.indexOf("interim")>=0&&
+      ev.indexOf("final")>ev.indexOf("interim")&&
+      ev[ev.length-1]==="end");
+    if(navigator.permissions){
+      navigator.permissions.query(
+        {name:"microphone"}).then(function(p){
+        ck("perm-granted",p.state==="granted");
+        log("done-recognize "+ev.join(","));
+      });
+    }else log("done-recognize "+ev.join(","));
+  };
+  r.onerror=function(e){
+    ck("rec-err",false);
+    log("rec error "+e.error);
+    log("done-recognize-error "+e.error);
+  };
+  ck("rec-start-twice",throwsName(function(){
+    r.start();r.start();})==="InvalidStateError");
+  st("recognize started");
+}
+function recognizeDeny(){
+  var r=new SpeechRecognition();
+  r.lang="en-US";
+  r.onresult=function(){ck("deny-result",false);};
+  r.onerror=function(e){
+    ck("deny-err",e.error==="not-allowed");
+    st("mic denied");
+  };
+  r.onend=function(){
+    log("done-recognize-deny");};
+  r.start();
+  st("recognize deny started");
+}
+function recognizeAbort(){
+  var r=new SpeechRecognition();
+  var got=false;
+  r.onresult=function(){got=true;};
+  r.onerror=function(e){
+    ck("abort-err",e.error==="aborted"&&!got);
+    st("aborted");
+  };
+  r.onend=function(){log("done-recognize-abort");};
+  r.onstart=function(){
+    setTimeout(function(){r.abort();},300);};
+  r.start();
+}
+function bind(id,fn){
+  document.getElementById(id).addEventListener(
+    "click",function(e){
+      if(e.preventDefault)e.preventDefault();
+      fn();});
+}
+bind("hello",speakHello);
+bind("queue",speakQueue);
+bind("pause",pauseResume);
+bind("cancel",cancelSpeech);
+bind("chinese",speakChinese);
+bind("recognize",function(){recognize(false);});
+bind("inject",function(){recognize(true);});
+bind("deny",recognizeDeny);
+bind("abort",recognizeAbort);
+loadLegs();
+"""
+SPEECH_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Speech Page</title></head><body>
+<h1>WEB SPEECH</h1><p id="st">waiting</p>
+<p>Formant synthesis, simulated recognition.</p>
+<p><a id="hello" href="/speech.html">Speak Hello</a></p>
+<p><a id="queue" href="/speech.html">Speak Queue</a></p>
+<p><a id="pause" href="/speech.html">Pause Resume</a></p>
+<p><a id="cancel" href="/speech.html">Cancel Speech</a></p>
+<p><a id="chinese" href="/speech.html">Speak Chinese</a></p>
+<p><a id="recognize" href="/speech.html">Recognize</a></p>
+<p><a id="inject" href="/speech.html">Recognize Inject</a></p>
+<p><a id="deny" href="/speech.html">Recognize Deny</a></p>
+<p><a id="abort" href="/speech.html">Recognize Abort</a></p>
+<p><a id="denyorigin" href="http://127.0.0.1:8131/speech.html">Deny Origin</a></p>
+<script>
+""" + SPEECH_JS + """
+</script></body></html>
+"""
+SPEECH_DEMO_JS = """
+function log(s){console.log("SPEECHDEMO "+s);}
+function st(s){document.getElementById("st").
+  textContent=s;}
+var synth=window.speechSynthesis;
+st("ready - speech demo");
+log("ready");
+document.getElementById("speak").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  var u=new SpeechSynthesisUtterance(
+    "Hello! Welcome to Alex Phone. "+
+    "This voice is synthesized on the device.");
+  u.onstart=function(){st("speaking...");};
+  u.onboundary=function(ev){
+    st("speaking word at "+ev.charIndex);};
+  u.onend=function(){st("done speaking");
+    log("spoke");};
+  synth.speak(u);
+ });
+document.getElementById("chinese").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  var u=new SpeechSynthesisUtterance(
+    "\\u4f60\\u597d\\uff0c\\u6b22\\u8fce\\u4f7f"+
+    "\\u7528\\u7cfb\\u7edf\\u3002");
+  u.lang="zh-CN";
+  u.onstart=function(){st("speaking chinese...");};
+  u.onend=function(){st("done chinese");
+    log("spoke-zh");};
+  synth.speak(u);
+ });
+document.getElementById("listen").addEventListener(
+ "click",function(e){
+  if(e.preventDefault)e.preventDefault();
+  var r=new SpeechRecognition();
+  r.lang="en-US";
+  r.interimResults=true;
+  r.onstart=function(){
+    st("listening (simulated)...");};
+  r.onresult=function(ev){
+    var res=ev.results[ev.resultIndex];
+    st((res.isFinal?"recognized: ":"hearing: ")+
+       res[0].transcript);
+    if(res.isFinal)log("recognized");
+  };
+  r.onerror=function(ev){
+    st("recognition error "+ev.error);};
+  r.start();
+ });
+"""
+SPEECH_DEMO = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Speech Demo</title></head><body>
+<h1>WEB SPEECH</h1><p id="st">waiting</p>
+<p>On-device formant voice, simulated recognition.</p>
+<p><a id="speak" href="/speech-demo.html">Speak English</a></p>
+<p><a id="chinese" href="/speech-demo.html">Speak Chinese</a></p>
+<p><a id="listen" href="/speech-demo.html">Listen</a></p>
+<script>
+""" + SPEECH_DEMO_JS + """
+</script></body></html>
+"""
+
 SW_VER = [1]
 SW_JS_V1 = """var V="v1",C="swcache-v1";
 self.addEventListener("install",function(e){
@@ -44033,6 +44367,8 @@ ROUTES = {
     "/webusb-demo.html": (200, WEBUSB_DEMO),
     "/msession.html": (200, MSESSION_PAGE),
     "/msession-demo.html": (200, MSESSION_DEMO),
+    "/speech.html": (200, SPEECH_PAGE),
+    "/speech-demo.html": (200, SPEECH_DEMO),
     "/notif-demo.html": (200, NOTIF_DEMO),
     "/pwa.html": (200, PWA_PAGE),
     "/pwa-demo.html": (200, PWA_DEMO_PAGE),

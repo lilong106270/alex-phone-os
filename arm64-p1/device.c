@@ -77,6 +77,7 @@ extern void js_host_battery(int *mpct, int *chg);
 extern int notif_host_permission(const char *origin);
 /* CLIP-S1: clipboard-read per-origin store (ui.c) */
 extern int clip_host_read_perm(const char *origin);
+extern int speech_host_mic_perm(const char *origin);
 
 #define DEV_MAX_WATCH 8
 #define DEV_MAX_PEND 8
@@ -888,7 +889,10 @@ dev_perm_states[] = {
                                            state below */
     { "push", "denied" },               /* no push service */
     { "camera", "denied" },             /* no camera (guest) */
-    { "microphone", "denied" },         /* no mic (guest) */
+    { "microphone", "prompt" },         /* SPEECH-S1:
+                                           simulated
+                                           recognition,
+                                           live below */
     { "midi", "denied" },
     { "background-sync", "denied" },
     { "storage-access", "prompt" },
@@ -947,6 +951,18 @@ static JSValue dev_perm_query(JSContext *ctx,
             if (!strcmp(name, "clipboard-write"))
                 state = g_dev.secure ? "granted"
                                      : "denied";
+            /* SPEECH-S1: microphone reflects the real
+               per-origin store (simulated recognition;
+               insecure = denied) */
+            if (!strcmp(name, "microphone")) {
+                int mp = g_dev.secure
+                             ? speech_host_mic_perm(
+                                   g_dev.origin)
+                             : 2;
+                state = mp == 1 ? "granted"
+                        : mp == 2 ? "denied"
+                                  : "prompt";
+            }
             st = JS_NewObject(ctx);
             dev_set_str(ctx, st, "name", name);
             dev_set_str(ctx, st, "state", state);

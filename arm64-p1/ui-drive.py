@@ -45744,6 +45744,359 @@ def main_sw():
     return rc
 
 
+def main_speech():
+    """SPEECH-S1: Web Speech subset.
+
+    Synthesis is a real formant engine (glottal source
+    + formant resonators, en G2P-lite + zh pinyin
+    tones) rendered to 8000 Hz PCM and played through
+    virtio-snd TX mode 8; recognition is SIMULATED
+    (stated, no mic/ASR): native mic permission
+    dialog, deterministic transcripts, injection hook.
+    Two boots on one fresh 64 MiB disk, proxy :8126 +
+    sites :8130 (grant origin) / :8131 (deny origin),
+    audio wav capture on boot1:
+    - /speech.html load legs: api, voices, idle,
+      utterance defaults, error legs, rec defaults,
+      permissions.query(microphone).
+    - Speak Hello: start/boundary(charIndex)/end
+      order; Speak Queue: pending + order;
+      Pause Resume; Cancel Speech:
+      interrupted+canceled; Speak Chinese: zh voice.
+    - Recognize: mic dialog (pixel-asserted) tap
+      agree -> interim/final/alternatives/order +
+      perm granted; Recognize Inject: injected text;
+      Recognize Abort: aborted, no result.
+    - deny origin :8131: dialog tap cancel ->
+      not-allowed.
+    - boot2 same disk: UI LOAD speech perms,
+      Recognize with no dialog (persisted grant).
+    - host-side wav analysis: captured PCM nonzero
+      RMS over the spoken legs.
+    Evidence: logs/parallel-speech{,-boot2}-serial.log,
+    results/parallel-speech-{dialog,page}.png,
+    state/speech-s1/speech.wav.
+    """
+    tag = "parallel-speech"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs",
+                        f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs",
+                            f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs",
+                           f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "speech-s1",
+                        "disk.img")
+    wav = os.path.join(ROOT, "state", "speech-s1",
+                       "speech.wav")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    for p in (disk, wav):
+        if os.path.exists(p):
+            os.unlink(p)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+    cur_log = [log1]
+
+    def log_from(off):
+        try:
+            with open(cur_log[0], "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        for attempt in range(2):
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.6)
+            type_rich(qmp, "\b" * 160)
+            off = _log_size(cur_log[0])
+            type_rich(qmp, typed)
+            qmp.key("ret")
+            try:
+                m = _wait_web_load(cur_log[0], off, 90)
+            except RuntimeError:
+                if attempt:
+                    raise
+                # addr-bar tap missed -> backspaces went
+                # home; reopen browser and retry once
+                open_home_app(qmp, cur_log[0], "browser")
+                time.sleep(0.6)
+                continue
+            if m.get("status") != 200:
+                raise RuntimeError(
+                    f"nav {typed}: status "
+                    f"{m.get('status')}")
+            if m.get("title") != title:
+                raise RuntimeError(
+                    f"nav {typed}: title "
+                    f"{m.get('title')!r}")
+            return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def no_fails(off, what):
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "SPEECH " in ln and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{what} failures: {fails}")
+        return chunk
+
+    def tap_link(text):
+        chunk = log_from(0)
+        link = None
+        for ln in chunk.splitlines():
+            if "UI WEB link" in ln and ln.rstrip().endswith(f"t={text}"):
+                mx = re.search(r"y=(\d+) x=(\d+)", ln)
+                if mx:
+                    link = (int(mx.group(2)) + 40,
+                            int(mx.group(1)) + 20)
+        if not link:
+            raise RuntimeError(f"link {text} not found")
+        qmp.tap(*link)
+
+    def leg(link, done, wants, what, timeout=90):
+        off = _log_size(cur_log[0])
+        tap_link(link)
+        if not wait_marker(off, f"UI JS log SPEECH {done}",
+                           timeout):
+            raise RuntimeError(f"{what}: {done} missing")
+        chunk = no_fails(off, what)
+        for want in wants:
+            if want not in chunk:
+                raise RuntimeError(
+                    f"{what}: marker {want} missing")
+        steps.append(f"{what} ok")
+        return off, chunk
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130"),
+                     ("web-test-site.py", sitelog, "8131")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130, 8131):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + sites :8130/:8131 up")
+
+        qemu, qmp = start_qemu(
+            log1, net=True, disk=disk,
+            audio=f"wav,id=aud0,path={wav}")
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        off = nav("127.0.0.1:8130/speech.html",
+                  "Speech Page")
+        if not wait_marker(off, "UI JS log SPEECH ready"):
+            raise RuntimeError("ready missing")
+        chunk = no_fails(off, "load")
+        for want in ("SPEECH api=ok",
+                     "SPEECH voices=ok",
+                     "SPEECH idle=ok",
+                     "SPEECH utt-defaults=ok",
+                     "SPEECH speak-bad=ok",
+                     "SPEECH ctor-illegal=ok",
+                     "SPEECH rec-defaults=ok",
+                     "SPEECH perm-mic=ok",
+                     "SPEECH perm-state prompt"):
+            if want not in chunk:
+                raise RuntimeError(f"load marker {want} "
+                                   "missing")
+        steps.append("load legs ok")
+
+        leg("Speak Hello", "done-hello",
+            ("SPEECH speaking=ok", "SPEECH boundary0=ok",
+             "SPEECH order=ok", "SPEECH boundaries=ok",
+             "SPEECH idle-after=ok", "UI SPEECH tx start",
+             "UI SPEECH tx done"), "speak-hello")
+        leg("Speak Queue", "done-queue",
+            ("SPEECH pending=ok", "SPEECH queue-order=ok"),
+            "speak-queue")
+        leg("Pause Resume", "done-pause",
+            ("SPEECH paused=ok", "SPEECH resumed=ok",
+             "SPEECH pause-order=ok"), "pause-resume")
+        leg("Cancel Speech", "done-cancel",
+            ("SPEECH cancel-errs=ok",
+             "SPEECH cancel-idle=ok"), "cancel")
+        leg("Speak Chinese", "done-chinese",
+            ("SPEECH zh-boundaries=ok",), "speak-chinese")
+        shot("parallel-speech-page")
+
+        # recognize: mic dialog -> agree (752,1222)
+        off = _log_size(cur_log[0])
+        tap_link("Recognize")
+        if not wait_marker(
+                off, "UI SPEECH prompt dialog", 60):
+            raise RuntimeError("mic dialog missing")
+        ppm = shot("parallel-speech-dialog")
+        dlg_px = ppm_pixel(ppm, 500, 1000)
+        tile_px = ppm_pixel(ppm, 210, 1020)
+        if dlg_px != (30, 41, 59):
+            raise RuntimeError(f"dialog bg pixel {dlg_px}")
+        if tile_px != (168, 85, 247):
+            raise RuntimeError(f"dialog tile pixel "
+                               f"{tile_px}")
+        steps.append("mic dialog pixels ok")
+        qmp.tap(752, 1222)  # agree
+        if not wait_marker(off,
+                           "UI JS log SPEECH "
+                           "done-recognize", 60):
+            raise RuntimeError("done-recognize missing")
+        chunk = no_fails(off, "recognize")
+        for want in ("SPEECH rec-start-twice=ok",
+                     "SPEECH interim=ok",
+                     "SPEECH final-text=ok",
+                     "SPEECH final-conf=ok",
+                     "SPEECH alternatives=ok",
+                     "SPEECH result-list=ok",
+                     "SPEECH rec-order=ok",
+                     "SPEECH perm-granted=ok",
+                     "UI SPEECH prompt granted"):
+            if want not in chunk:
+                raise RuntimeError(
+                    f"recognize marker {want} missing")
+        steps.append("recognize grant+result ok")
+
+        leg("Recognize Inject", "done-recognize",
+            ("SPEECH final-text=ok",), "recognize-inject")
+        leg("Recognize Abort", "done-recognize-abort",
+            ("SPEECH abort-err=ok",), "recognize-abort")
+
+        # deny origin :8131 via cross-origin link
+        # (addr-bar retype after long page proved flaky:
+        # tap missed focus, backspaces went home)
+        off = _log_size(cur_log[0])
+        tap_link("Deny Origin")
+        if not wait_marker(off, "UI JS log SPEECH ready"):
+            raise RuntimeError("deny ready missing")
+        off = _log_size(cur_log[0])
+        tap_link("Recognize Deny")
+        if not wait_marker(
+                off, "UI SPEECH prompt dialog", 60):
+            raise RuntimeError("deny dialog missing")
+        qmp.tap(328, 1222)  # cancel
+        if not wait_marker(off,
+                           "UI JS log SPEECH "
+                           "done-recognize-deny", 60):
+            raise RuntimeError("done-deny missing")
+        chunk = no_fails(off, "deny")
+        if "SPEECH deny-err=ok" not in chunk:
+            raise RuntimeError("deny-err marker missing")
+        steps.append("deny origin not-allowed ok")
+
+        stop_qemu(qemu, qmp)
+        qemu = None
+        qmp = None
+
+        # host-side wav evidence
+        import struct as _st
+        data = open(wav, "rb").read()
+        # find data chunk
+        di = data.find(b"data")
+        pcm = data[di + 8:] if di >= 0 else b""
+        n = len(pcm) // 2
+        if n < 8000:
+            raise RuntimeError(f"wav too short n={n}")
+        vals = _st.unpack(f"<{n}h", pcm[:n * 2])
+        rms = (sum(v * v for v in vals) / n) ** 0.5
+        peak = max(abs(v) for v in vals)
+        steps.append(f"wav capture n={n} rms={rms:.0f} "
+                     f"peak={peak}")
+        if rms < 200 or peak < 2000:
+            raise RuntimeError("wav capture near-silent")
+
+        # boot2: persisted mic grant, no dialog
+        cur_log[0] = log2
+        qemu, qmp = start_qemu(
+            log2, net=True, disk=disk,
+            audio="none,id=aud0")
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("boot2 never READY")
+        if "UI LOAD speech perms=2" not in log_from(0):
+            raise RuntimeError("boot2 LOAD speech missing")
+        steps.append("boot2 UI LOAD speech perms=2 ok")
+        open_home_app(qmp, log2, "browser")
+        time.sleep(0.6)
+        off = nav("127.0.0.1:8130/speech.html",
+                  "Speech Page")
+        if not wait_marker(off, "UI JS log SPEECH ready"):
+            raise RuntimeError("boot2 ready missing")
+        chunk = log_from(off)
+        if "SPEECH perm-state granted" not in chunk:
+            raise RuntimeError("boot2 perm not granted")
+        off, chunk = leg(
+            "Recognize", "done-recognize",
+            ("SPEECH final-text=ok",), "boot2-recognize")
+        if "UI SPEECH prompt dialog" in chunk:
+            raise RuntimeError("boot2 dialog reappeared")
+        steps.append("boot2 persisted grant, no dialog ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for pr in procs:
+            try:
+                pr.terminate()
+            except Exception:
+                pass
+    for stp in steps:
+        print("STEP", stp)
+    print("UI DRIVE speech", "PASS" if rc == 0 else "FAIL")
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -45867,6 +46220,8 @@ if __name__ == "__main__":
         sys.exit(main_video4())
     if len(sys.argv) > 1 and sys.argv[1] == "video5":
         sys.exit(main_video5())
+
+
     if len(sys.argv) > 1 and sys.argv[1] == "video6":
         sys.exit(main_video6())
     if len(sys.argv) > 1 and sys.argv[1] == "video7":
@@ -45885,6 +46240,8 @@ if __name__ == "__main__":
         sys.exit(main_webusb())
     if len(sys.argv) > 1 and sys.argv[1] == "msession":
         sys.exit(main_msession())
+    if len(sys.argv) > 1 and sys.argv[1] == "speech":
+        sys.exit(main_speech())
     if len(sys.argv) > 1 and sys.argv[1] == "cred":
         sys.exit(main_cred())
     if len(sys.argv) > 1 and sys.argv[1] == "clip":

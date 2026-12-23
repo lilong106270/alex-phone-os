@@ -72868,6 +72868,204 @@ static int cred_prompt_hit(int tx, int ty)
     }
     return 1; /* modal */
 }
+
+/* ==================================================================
+   SPEECH-S1 host engine: microphone permission store +
+   native dialog for the SIMULATED SpeechRecognition
+   subset (JS surface + formant synthesis in speech.c).
+   There is no microphone capture and no ASR model -
+   recognition returns deterministic simulated
+   transcripts (stated); the real mic/ASR is
+   real-device work.  Permission is per-origin,
+   persisted in kv "speech" (clip/notif form).
+   TX playback bridge (mode 8) sits with the WAUDIO
+   bridge below the TX engine.
+   ================================================================== */
+#define SPEECH_PERM_MAX 16
+static struct {
+    int used, state; /* 1 granted 2 denied */
+    char origin[320];
+} g_speech_perms[SPEECH_PERM_MAX];
+static int g_speech_prompt_show;
+static char g_speech_prompt_origin[320];
+static int g_speech_prompt_result = -2; /* -2 none
+    -1 pending 1 granted 2 denied */
+static void speech_marker2(const char *a, const char *b)
+{
+    u_puts("UI SPEECH ");
+    u_puts(a);
+    u_puts(b);
+    u_putc('\n');
+}
+static int speech_perm_find(const char *origin)
+{
+    int i;
+    for (i = 0; i < SPEECH_PERM_MAX; i++)
+        if (g_speech_perms[i].used &&
+            !strcmp(g_speech_perms[i].origin, origin))
+            return i;
+    return -1;
+}
+static void speech_persist(void)
+{
+    static char buf[8176];
+    int n = 0, i;
+    if (!g_store_ok)
+        return;
+    for (i = 0; i < SPEECH_PERM_MAX; i++) {
+        int m;
+        if (!g_speech_perms[i].used)
+            continue;
+        m = snprintf(buf + n, sizeof buf - (unsigned long)n,
+                     "P\t%s\t%d\n",
+                     g_speech_perms[i].origin,
+                     g_speech_perms[i].state);
+        if (m < 0 || n + m >= (int)sizeof buf)
+            return;
+        n += m;
+    }
+    kv_put("speech", (const u8 *)buf, n);
+}
+static void speech_load_all(void)
+{
+    static char buf[8176];
+    const u8 *p;
+    int len, nperm = 0;
+    char *line, *save = 0;
+    if (!g_store_ok)
+        return;
+    p = kv_get("speech", &len);
+    if (!p || len <= 0)
+        return;
+    if (len >= (int)sizeof buf)
+        len = (int)sizeof buf - 1;
+    memcpy(buf, p, (unsigned long)len);
+    buf[len] = 0;
+    for (line = buf; line && *line; line = save) {
+        char *nl = strchr(line, '\n');
+        save = nl ? nl + 1 : 0;
+        if (nl)
+            *nl = 0;
+        if (line[0] == 'P' && line[1] == '\t') {
+            char *tab = strchr(line + 2, '\t');
+            int i;
+            if (!tab)
+                continue;
+            *tab = 0;
+            for (i = 0; i < SPEECH_PERM_MAX; i++)
+                if (!g_speech_perms[i].used)
+                    break;
+            if (i < SPEECH_PERM_MAX) {
+                g_speech_perms[i].used = 1;
+                g_speech_perms[i].state =
+                    tab[1] == '1' ? 1 : 2;
+                web_scopy(g_speech_perms[i].origin,
+                          line + 2, 320);
+                nperm++;
+            }
+        }
+    }
+    if (nperm) {
+        u_puts("UI LOAD speech perms=");
+        u_dec((u64)nperm);
+        u_putc('\n');
+    }
+}
+int speech_host_mic_perm(const char *origin)
+{
+    int i = speech_perm_find(origin);
+    return i >= 0 ? g_speech_perms[i].state : 0;
+}
+static void speech_perm_set(const char *origin, int state)
+{
+    int i = speech_perm_find(origin);
+    if (i < 0)
+        for (i = 0; i < SPEECH_PERM_MAX; i++)
+            if (!g_speech_perms[i].used)
+                break;
+    if (i >= SPEECH_PERM_MAX)
+        return;
+    g_speech_perms[i].used = 1;
+    g_speech_perms[i].state = state;
+    web_scopy(g_speech_perms[i].origin, origin, 320);
+    speech_persist();
+}
+int speech_host_mic_request(const char *origin)
+{
+    int p = speech_host_mic_perm(origin);
+    if (p != 0) {
+        g_speech_prompt_result = p;
+        return p;
+    }
+    web_scopy(g_speech_prompt_origin, origin, 320);
+    g_speech_prompt_show = 1;
+    g_speech_prompt_result = -1;
+    draw_browser();
+    present();
+    speech_marker2("prompt dialog origin=", origin);
+    return -1;
+}
+int speech_host_mic_result(void)
+{
+    int r = g_speech_prompt_result;
+    if (r >= 0)
+        g_speech_prompt_result = -2;
+    return r;
+}
+static void speech_draw_prompt(void)
+{
+    fill_round_rect_cov(0, 0, UI_W, UI_H, 0, PX(8, 10, 18),
+                        170);
+    fill_round_rect(NOTIF_DLG_X, NOTIF_DLG_Y, NOTIF_DLG_W,
+                    NOTIF_DLG_H, 36, PX(30, 41, 59));
+    fill_round_rect(NOTIF_DLG_X + 48, NOTIF_DLG_Y + 48, 144,
+                    144, 32, PX(168, 85, 247));
+    draw_text_c(NOTIF_DLG_X + 120, NOTIF_DLG_Y + 84, 3,
+                COL_WHITE, "M");
+    draw_text(NOTIF_DLG_X + 232, NOTIF_DLG_Y + 72, 2,
+              COL_WHITE, "Microphone");
+    draw_text(NOTIF_DLG_X + 232, NOTIF_DLG_Y + 150, 1,
+              PX(148, 163, 184), g_speech_prompt_origin);
+    fill_round_rect(NOTIF_DLG_X + 48, NOTIF_DLG_Y + 272,
+                    380, 100, 24, PX(51, 65, 85));
+    draw_text_c(NOTIF_DLG_X + 48 + 190,
+                NOTIF_DLG_Y + 272 + 32, 1, COL_WHITE,
+                "取消");
+    fill_round_rect(NOTIF_DLG_X + 472, NOTIF_DLG_Y + 272,
+                    380, 100, 24, PX(37, 99, 235));
+    draw_text_c(NOTIF_DLG_X + 472 + 190,
+                NOTIF_DLG_Y + 272 + 32, 1, COL_WHITE,
+                "同意");
+}
+static int speech_prompt_hit(int tx, int ty)
+{
+    int by = NOTIF_DLG_Y + 272;
+    if (!g_speech_prompt_show)
+        return 0;
+    if (ty >= by && ty < by + 100 &&
+        tx >= NOTIF_DLG_X + 472 && tx < NOTIF_DLG_X + 852) {
+        g_speech_prompt_show = 0;
+        speech_perm_set(g_speech_prompt_origin, 1);
+        g_speech_prompt_result = 1;
+        speech_marker2("prompt granted origin=",
+                       g_speech_prompt_origin);
+        draw_browser();
+        present();
+        return 1;
+    }
+    if (ty >= by && ty < by + 100 &&
+        tx >= NOTIF_DLG_X + 48 && tx < NOTIF_DLG_X + 428) {
+        g_speech_prompt_show = 0;
+        speech_perm_set(g_speech_prompt_origin, 2);
+        g_speech_prompt_result = 2;
+        speech_marker2("prompt denied origin=",
+                       g_speech_prompt_origin);
+        draw_browser();
+        present();
+        return 1;
+    }
+    return 1; /* modal */
+}
 /* ==================================================================
    PAY-S1 host engine: native payment sheet for the
    Payment Request subset (JS surface in pay.c).  The
@@ -75450,6 +75648,9 @@ pwa_page_area:
     /* WEBUSB-S1: device picker */
     if (g_wu_show)
         wu_draw_picker();
+    /* SPEECH-S1: microphone permission dialog */
+    if (g_speech_prompt_show)
+        speech_draw_prompt();
 }
 
 /* FORMS-S2: a tap on a dropdown row - a disabled option
@@ -75895,6 +76096,8 @@ static void web_hit(int tx, int ty)
         return; /* PAY-S1 modal payment sheet */
     if (wu_picker_hit(tx, ty))
         return; /* WEBUSB-S1 modal device picker */
+    if (speech_prompt_hit(tx, ty))
+        return; /* SPEECH-S1 modal mic dialog */
     if (pwa_prompt_hit(tx, ty))
         return; /* PWA-S1 modal install dialog */
     if (pwa_standalone_hit(tx, ty))
@@ -79247,6 +79450,12 @@ static void snd_poll(void)
                 u_puts(" bytes=");
                 u_dec((u64)bytes);
                 u_putc('\n');
+            } else if (mode == 8) {
+                u_puts("UI SPEECH tx done frames=");
+                u_dec((u64)frames);
+                u_puts(" bytes=");
+                u_dec((u64)bytes);
+                u_putc('\n');
             } else if (mode == 5) {
                 u_puts("UI SND mel done frames=");
                 u_dec((u64)frames);
@@ -79319,6 +79528,41 @@ void waudio_host_stop(void)
 int waudio_host_vol_amp(void)
 {
     return vol_amp();
+}
+
+/* ---------- SPEECH-S1 bridge (speech.c) ----------
+   Formant-synthesis PCM playback on the TX pipe:
+   mode 8 plays the rendered utterance buffer once;
+   snd_poll refills periods from the same buffer
+   (offset arithmetic as tone/alarm/melody).  One TX
+   owner at a time: begin fails while the pipe is
+   busy or absent and speech.c runs the utterance
+   on a virtual clock (stated). */
+int speech_host_begin(const short *buf, int bytes)
+{
+    if (g_snd_tx_mode || bytes <= 0)
+        return -1;
+    if (snd_tx_begin((const u8 *)buf, bytes, 8) != 0)
+        return -1;
+    u_puts("UI SPEECH tx start bytes=");
+    u_dec((u64)bytes);
+    u_putc('\n');
+    return 0;
+}
+int speech_host_played(void)
+{
+    if (g_snd_tx_mode != 8)
+        return -1;
+    return snd_tx_played();
+}
+void speech_host_stop(void)
+{
+    if (g_snd_tx_mode != 8)
+        return;
+    g_snd_tx_mode = 0;
+    snd_stream_op(SND_R_PCM_STOP, (u32)g_snd_out);
+    snd_stream_op(SND_R_PCM_RELEASE, (u32)g_snd_out);
+    u_puts("UI SPEECH tx stop\n");
 }
 
 /* ---------- device bring-up ---------- */
@@ -83597,6 +83841,8 @@ void ui_main(const void *dtb_ptr)
                         permissions (kv "clip") */
     cred_load_all(); /* CRED-S1: password credentials +
                         passkeys (kv "cred") */
+    speech_load_all(); /* SPEECH-S1: microphone
+                          permissions (kv "speech") */
     imgtab_load(); /* SAVEIMG-S1: the saved-image index
                       (no-op without the key) */
     atttab_load(); /* MAIL-S3: the saved-attachment index
