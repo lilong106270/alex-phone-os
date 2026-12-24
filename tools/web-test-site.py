@@ -46551,7 +46551,7 @@ async function startCall() {
     });
     out.textContent = "live video frames " + frames +
       " audio samples " + samples;
-    if (frames >= 20 && i > 12) break;
+    if (frames >= 20 && i > 8) break;
   }
   log("demo-done");
 }
