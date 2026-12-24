@@ -48199,6 +48199,13 @@ def main_bgsync():
         qmp.tap(*links[text])
         time.sleep(0.4)
 
+    def tap_until(text, off, marker, tries=3):
+        for _ in range(tries):
+            tap_link(text)
+            if wait_marker(off, marker, 15):
+                return True
+        return False
+
     def shot(name):
         time.sleep(0.5)
         ppm = f"/tmp/{name}.ppm"
@@ -48219,6 +48226,17 @@ def main_bgsync():
         if fails:
             raise RuntimeError(f"{what} failures: {fails}")
         return chunk
+
+    def reopen_page():
+        # console output scrolls the fixture links out of
+        # the viewport; reload for stable link geometry
+        reopen_browser()
+        off = nav("127.0.0.1:8130/bgsync.html",
+                  "BgSync Page")
+        if not wait_marker(off, "UI JS log BGSYNC sw=ok",
+                           60):
+            raise RuntimeError("reload sw=ok missing")
+        collect_links(off)
 
     def go_home():
         off = _log_size(cur_log[0])
@@ -48381,12 +48399,11 @@ def main_bgsync():
             raise RuntimeError("dock badge pixel not red "
                                f"{ppm_pixel(ppm, 604, 2188)}")
         steps.append("badge pixel on dock browser icon")
-        reopen_browser()
+        reopen_page()
         off = _log_size(log1)
-        tap_link("Clear Badge")
-        if not wait_marker(off,
-                           "UI JS log BGSYNC "
-                           "badge-cleared=ok", 60):
+        if not tap_until("Clear Badge", off,
+                         "UI JS log BGSYNC "
+                         "badge-cleared=ok"):
             raise RuntimeError("badge clear missing")
         go_home()
         ppm = shot("parallel-bgsync-home-clear")
@@ -48394,19 +48411,16 @@ def main_bgsync():
             raise RuntimeError("dock badge pixel still "
                                "red after clear")
         steps.append("badge clear removes pixel")
-        reopen_browser()
+        reopen_page()
         off = _log_size(log1)
-        tap_link("Set Badge")
-        if not wait_marker(off,
-                           "UI JS log BGSYNC badge-set=ok",
-                           60):
+        if not tap_until("Set Badge", off,
+                         "UI JS log BGSYNC badge-set=ok"):
             raise RuntimeError("badge re-set missing")
 
         # install PWA: badge moves to the PWA icon
         off = _log_size(log1)
-        tap_link("Install App")
-        if not wait_marker(off, "UI PWA prompt dialog",
-                           60):
+        if not tap_until("Install App", off,
+                         "UI PWA prompt dialog"):
             raise RuntimeError("install dialog missing")
         qmp.tap(752, 1222)
         for want in ("UI JS log BGSYNC choice=accepted",
@@ -48432,9 +48446,10 @@ def main_bgsync():
         # state check from the page
         goto_page(qmp, log1, 0,
                   log_count("UI PAGE n=0", log1) + 1)
-        reopen_browser()
+        reopen_page()
         off = _log_size(log1)
-        tap_link("Check State")
+        tap_until("Check State", off,
+                  "UI JS log BGSYNC check-sync-tags=")
         for want in ("UI JS log BGSYNC "
                      "check-sync-tags=[]",
                      "UI JS log BGSYNC "
