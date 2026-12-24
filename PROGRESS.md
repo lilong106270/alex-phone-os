@@ -1,4 +1,4 @@
-# Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-25）
+# Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-24）
 
 **残余（如实标）**：PWA ≤8 个、manifest ≤16 KiB、图标仅 PNG、shortcuts ≤2、share_target 只解析存储无 share sheet、fullscreen 以 standalone chrome 渲染、matchMedia change 不派发、getInstalledRelatedApps absent、click 事件无 preventDefault。**无新包**（商店仍 23 包、邮箱 mail 1.4）。**浏览器面：Web App Manifest＋beforeinstallprompt/userChoice＋安装到主屏＋standalone＋display-mode 真值落地，与 SW-S1 注册联动。**
 

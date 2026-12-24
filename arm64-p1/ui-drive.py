@@ -48089,6 +48089,444 @@ def main_rtcmedia():
 
 
 
+def main_bgsync():
+    """BGSYNC-S1: Background Sync / Periodic Sync /
+    Background Fetch / Badging subset.
+
+    Two boots on one fresh 64 MiB disk, proxy :8126 +
+    site :8130, /bgsync.html (SW + manifest):
+    - API surface + permissions granted (secure context).
+    - sync.register outbox -> sync event -> handler fetch
+      ping; retry tag rejects once -> 3 s backoff retry
+      -> success on attempt 2.
+    - periodicSync.register minInterval=1000 (10 s stated
+      floor) -> periodicsync event + ping.
+    - backgroundFetch file1 96 KiB: >=3 progress events,
+      success, records/responseReady body checksum,
+      SW backgroundfetchsuccess; shade card tap ->
+      backgroundfetchclick.
+    - failure legs: downloadTotal exceeded, 404
+      bad-status; abort leg on the slow file.
+    - setAppBadge(7): red badge pixel on the dock
+      browser icon; clear removes it; after PWA install
+      the badge moves to the PWA icon (dock clean).
+    - boot 2 same disk: UI LOAD bgsync, badge pixel
+      persists on the PWA icon, periodic tag + fetch
+      registrations + file1 success persist, sync fires
+      again from the persisted worker.
+    Evidence: logs/parallel-bgsync{,-boot2}-serial.log,
+    results/parallel-bgsync-{home,pwa,shade}.png.
+    """
+    tag = "parallel-bgsync"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs",
+                        f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs",
+                            f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "bgsync-s1",
+                        "bgsync-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+    cur_log = [log1]
+    links = {}
+
+    def log_from(off):
+        try:
+            with open(cur_log[0], "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=180):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(cur_log[0])
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(cur_log[0], off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def collect_links(off):
+        for ln in log_from(off).splitlines():
+            if "UI WEB link" in ln:
+                mx = re.search(r"y=(\d+) x=(\d+) .*t=(.+)$",
+                               ln)
+                if mx:
+                    links[mx.group(3).strip()] = (
+                        int(mx.group(2)) + 40,
+                        int(mx.group(1)) + 20)
+
+    def tap_link(text):
+        if text not in links:
+            raise RuntimeError(f"link {text!r} not found "
+                               f"({sorted(links)})")
+        qmp.tap(*links[text])
+        time.sleep(0.4)
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+        return ppm
+
+    def is_red(ppm, x, y):
+        r, g, b = ppm_pixel(ppm, x, y)
+        return r > 200 and g < 110 and b < 110
+
+    def no_fails(off, what):
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if ln.startswith("UI JS log BGSYNC ")
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{what} failures: {fails}")
+        return chunk
+
+    def go_home():
+        off = _log_size(cur_log[0])
+        qmp.drag(540, 2360, 540, 1650)
+        if not wait_marker(off, "UI GESTURE home", 30):
+            raise RuntimeError("home gesture missing")
+        time.sleep(0.6)
+
+    def reopen_browser():
+        n = log_count("UI OPEN app=browser", cur_log[0]) + 1
+        qmp.tap(*dock_center(2))
+        if not wait_serial_count("UI OPEN app=browser", n,
+                                 30, cur_log[0]):
+            raise RuntimeError("browser reopen failed")
+        time.sleep(0.6)
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY (boot1)")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        off = nav("127.0.0.1:8130/bgsync.html",
+                  "BgSync Page")
+        for want in ("UI JS log BGSYNC sw=ok",
+                     "UI JS log BGSYNC api-sync=ok",
+                     "UI JS log BGSYNC api-periodic=ok",
+                     "UI JS log BGSYNC api-bgfetch=ok",
+                     "UI JS log BGSYNC api-badge=ok",
+                     "UI JS log BGSYNC bip=ok"):
+            if not wait_marker(off, want, 60):
+                raise RuntimeError(f"{want} missing")
+        collect_links(off)
+        steps.append("api surface + bip ok")
+
+        # sync legs: outbox fires, retry rejects then wins
+        off = _log_size(log1)
+        tap_link("Register Sync")
+        for want in ("UI JS log BGSYNC sync-registered=ok",
+                     "BGSW sync tag=outbox",
+                     "BGSW ping tag=outbox status=200",
+                     "UI BGSYNC sync done tag=outbox",
+                     "UI BGSYNC sync retry tag=retry",
+                     "BGSW ping tag=retry status=200",
+                     "UI BGSYNC sync done tag=retry "
+                     "attempts=2"):
+            if not wait_marker(off, want, 90):
+                raise RuntimeError(f"sync leg: {want} "
+                                   "missing")
+        steps.append("sync outbox + retry attempt2 ok")
+
+        # periodic leg (10 s stated floor)
+        off = _log_size(log1)
+        tap_link("Periodic")
+        for want in ("UI JS log BGSYNC "
+                     "periodic-registered=ok",
+                     "UI JS log BGSYNC periodic-tags=news",
+                     "UI BGSYNC periodic fire tag=news",
+                     "BGSW periodicsync tag=news",
+                     "BGSW ping tag=periodic status=200"):
+            if not wait_marker(off, want, 90):
+                raise RuntimeError(f"periodic leg: {want} "
+                                   "missing")
+        steps.append("periodicSync fire ok")
+
+        # background fetch success + progress + records
+        off = _log_size(log1)
+        tap_link("Start Fetch")
+        for want in ("UI JS log BGSYNC fetch-result=success",
+                     "UI JS log BGSYNC fetch-prog=ok",
+                     "UI JS log BGSYNC fetch-bytes=ok",
+                     "UI JS log BGSYNC records=ok",
+                     "UI JS log BGSYNC body=ok",
+                     "BGSW bgfetchsuccess id=file1",
+                     "BGSW records n=1"):
+            if not wait_marker(off, want, 90):
+                raise RuntimeError(f"fetch leg: {want} "
+                                   "missing")
+        chunk = log_from(off)
+        nprog = chunk.count("UI BGFETCH prog id=file1")
+        if nprog < 3:
+            raise RuntimeError(f"host progress lines "
+                               f"{nprog} < 3")
+        steps.append(f"bgfetch success, {nprog} host "
+                     "progress chunks, body checksum ok")
+
+        # shade card tap -> backgroundfetchclick
+        off = _log_size(log1)
+        qmp.drag(540, 30, 540, 700)
+        if not wait_marker(off, "UI SHADE open", 30):
+            raise RuntimeError("shade open missing")
+        time.sleep(0.6)
+        shot("parallel-bgsync-shade")
+        qmp.tap(540, 558)
+        for want in ("UI BGFETCH click id=file1",
+                     "BGSW bgfetchclick id=file1"):
+            if not wait_marker(off, want, 60):
+                raise RuntimeError(f"shade click: {want} "
+                                   "missing")
+        time.sleep(0.6)
+        steps.append("shade card click event ok")
+
+        # failure legs
+        off = _log_size(log1)
+        tap_link("Fetch Fail")
+        for want in ("UI JS log BGSYNC toobig=ok",
+                     "UI JS log BGSYNC missing=ok",
+                     "BGSW bgfetchfail id=toobig",
+                     "reason=download-total-exceeded",
+                     "BGSW bgfetchfail id=missing",
+                     "reason=bad-status"):
+            if not wait_marker(off, want, 90):
+                raise RuntimeError(f"fail leg: {want} "
+                                   "missing")
+        steps.append("bgfetch failure reasons ok")
+
+        # abort leg
+        off = _log_size(log1)
+        tap_link("Fetch Abort")
+        for want in ("UI JS log BGSYNC abort=ok",
+                     "BGSW bgfetchabort id=slow1"):
+            if not wait_marker(off, want, 90):
+                raise RuntimeError(f"abort leg: {want} "
+                                   "missing")
+        steps.append("bgfetch abort ok")
+
+        # badge on dock browser icon, then clear
+        off = _log_size(log1)
+        tap_link("Set Badge")
+        if not wait_marker(off, "target=browser", 60):
+            raise RuntimeError("badge target=browser "
+                               "missing")
+        go_home()
+        ppm = shot("parallel-bgsync-home")
+        if not is_red(ppm, 604, 2188):
+            raise RuntimeError("dock badge pixel not red "
+                               f"{ppm_pixel(ppm, 604, 2188)}")
+        steps.append("badge pixel on dock browser icon")
+        reopen_browser()
+        off = _log_size(log1)
+        tap_link("Clear Badge")
+        if not wait_marker(off,
+                           "UI JS log BGSYNC "
+                           "badge-cleared=ok", 60):
+            raise RuntimeError("badge clear missing")
+        go_home()
+        ppm = shot("parallel-bgsync-home-clear")
+        if is_red(ppm, 604, 2188):
+            raise RuntimeError("dock badge pixel still "
+                               "red after clear")
+        steps.append("badge clear removes pixel")
+        reopen_browser()
+        off = _log_size(log1)
+        tap_link("Set Badge")
+        if not wait_marker(off,
+                           "UI JS log BGSYNC badge-set=ok",
+                           60):
+            raise RuntimeError("badge re-set missing")
+
+        # install PWA: badge moves to the PWA icon
+        off = _log_size(log1)
+        tap_link("Install App")
+        if not wait_marker(off, "UI PWA prompt dialog",
+                           60):
+            raise RuntimeError("install dialog missing")
+        qmp.tap(752, 1222)
+        for want in ("UI JS log BGSYNC choice=accepted",
+                     "UI JS log BGSYNC appinstalled=ok",
+                     "UI PWA installed app=pwa0"):
+            if not wait_marker(off, want, 60):
+                raise RuntimeError(f"install leg: {want} "
+                                   "missing")
+        go_home()
+        ppm = shot("parallel-bgsync-home-pwa")
+        if is_red(ppm, 604, 2188):
+            raise RuntimeError("dock badge still red "
+                               "after PWA install")
+        goto_page(qmp, log1, 1,
+                  log_count("UI PAGE n=1", log1) + 1)
+        time.sleep(0.6)
+        ppm = shot("parallel-bgsync-pwa")
+        if not is_red(ppm, 1014, 220):
+            raise RuntimeError("PWA badge pixel not red "
+                               f"{ppm_pixel(ppm, 1014, 220)}")
+        steps.append("badge moved to PWA icon, dock clean")
+
+        # state check from the page
+        goto_page(qmp, log1, 0,
+                  log_count("UI PAGE n=0", log1) + 1)
+        reopen_browser()
+        off = _log_size(log1)
+        tap_link("Check State")
+        for want in ("UI JS log BGSYNC "
+                     "check-sync-tags=[]",
+                     "UI JS log BGSYNC "
+                     "check-periodic-tags=[news]",
+                     "UI JS log BGSYNC "
+                     "check-file1=success 98304/98304",
+                     "UI JS log BGSYNC "
+                     "perm-sync=granted",
+                     "UI JS log BGSYNC "
+                     "perm-periodic=granted"):
+            if not wait_marker(off, want, 60):
+                raise RuntimeError(f"check leg: {want} "
+                                   "missing")
+        chunk = log_from(off)
+        if "check-ids=[" not in chunk or \
+                "file1" not in chunk:
+            raise RuntimeError("check-ids missing file1")
+        no_fails(0, "boot1")
+        steps.append("check state + permissions ok")
+
+        # boot 2: persistence
+        stop_qemu(qemu, qmp)
+        qemu = None
+        cur_log[0] = log2
+        qemu, qmp = start_qemu(log2, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("never READY (boot2)")
+        if not wait_serial("UI LOAD bgsync", 30, log2):
+            raise RuntimeError("UI LOAD bgsync missing")
+        chunk = log_from(0)
+        for want in ("periodic=1", "badges=1",
+                     "fetches=4"):
+            if want not in chunk:
+                raise RuntimeError(f"boot2 load {want} "
+                                   "missing")
+        steps.append("boot2: UI LOAD bgsync persisted")
+        goto_page(qmp, log2, 1,
+                  log_count("UI PAGE n=1", log2) + 1)
+        time.sleep(0.6)
+        ppm = shot("parallel-bgsync-pwa-boot2")
+        if not is_red(ppm, 1014, 220):
+            raise RuntimeError("boot2 PWA badge pixel "
+                               "not red "
+                               f"{ppm_pixel(ppm, 1014, 220)}")
+        steps.append("boot2: badge pixel persists")
+        goto_page(qmp, log2, 0,
+                  log_count("UI PAGE n=0", log2) + 1)
+        open_home_app(qmp, log2, "browser")
+        time.sleep(0.6)
+        off = nav("127.0.0.1:8130/bgsync.html",
+                  "BgSync Page")
+        if not wait_marker(off, "UI JS log BGSYNC sw=ok",
+                           60):
+            raise RuntimeError("boot2 sw=ok missing")
+        collect_links(off)
+        off = _log_size(log2)
+        tap_link("Check State")
+        for want in ("UI JS log BGSYNC "
+                     "check-periodic-tags=[news]",
+                     "UI JS log BGSYNC "
+                     "check-file1=success 98304/98304"):
+            if not wait_marker(off, want, 60):
+                raise RuntimeError(f"boot2 check: {want} "
+                                   "missing")
+        off = _log_size(log2)
+        tap_link("Register Sync")
+        if not wait_marker(off,
+                           "BGSW ping tag=outbox "
+                           "status=200", 90):
+            raise RuntimeError("boot2 sync ping missing")
+        no_fails(0, "boot2")
+        steps.append("boot2: state + sync refire ok")
+        rc = 0
+    except Exception as exc:
+        steps.append(f"ERROR: {exc}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for proc in procs:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+    for step in steps:
+        print(f"  bgsync: {step}")
+    print(f"UI DRIVE bgsync {'PASS' if rc == 0 else 'FAIL'}")
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -48240,6 +48678,8 @@ if __name__ == "__main__":
         sys.exit(main_midi())
     if len(sys.argv) > 1 and sys.argv[1] == "rtcmedia":
         sys.exit(main_rtcmedia())
+    if len(sys.argv) > 1 and sys.argv[1] == "bgsync":
+        sys.exit(main_bgsync())
     if len(sys.argv) > 1 and sys.argv[1] == "record":
         sys.exit(main_record())
     if len(sys.argv) > 1 and sys.argv[1] == "encoder":

@@ -24,13 +24,18 @@
  *  - Interception: GET navigations and page fetch/XHR
  *    from a controlled page. Subresources (img/css/
  *    script/media) are NOT intercepted in this step.
- *  - Push, background/periodic sync, navigation
- *    preload, importScripts, clients.get/openWindow:
- *    not implemented (absent, feature-detectable).
- *    NOTIF-S1 adds registration.showNotification/
- *    getNotifications + notificationclick/close events
- *    and a pushManager whose subscribe() rejects
- *    NotSupportedError (no push service, stated).
+ *  - Push, navigation preload, importScripts,
+ *    clients.get/openWindow: not implemented (absent,
+ *    feature-detectable).  NOTIF-S1 adds
+ *    registration.showNotification/getNotifications +
+ *    notificationclick/close events and a pushManager
+ *    whose subscribe() rejects NotSupportedError (no
+ *    push service, stated).  BGSYNC-S1 adds
+ *    registration.sync/periodicSync/backgroundFetch +
+ *    sync/periodicsync/backgroundfetchsuccess/fail/
+ *    abort/click events and worker
+ *    navigator.setAppBadge/clearAppBadge (bgsync.c
+ *    owns the JS surface, ui.c the host engine).
  *  - Secure context: https, plus http on localhost /
  *    127.0.0.1 / [::1] (the browser localhost rule).
  *  - Scope: default is the script's directory; an
@@ -120,6 +125,16 @@ extern JSValue notif_wrap_snapshot(JSContext *ctx,
                                    const char *icon,
                                    const char *badge,
                                    const char *data);
+/* BGSYNC-S1 (bgsync.c): registration sync/periodicSync/
+   backgroundFetch surface, worker navigator badging,
+   BackgroundFetchRegistration builder for bgfetch
+   events */
+extern void bgsync_reg_props(JSContext *ctx, JSRuntime *rt,
+                             JSValue reg, int ri);
+extern void bgsync_sw_nav(JSContext *ctx, JSRuntime *rt,
+                          JSValue nav, int ri);
+extern JSValue bgsync_wrap_fetch(JSContext *ctx,
+                                 JSRuntime *rt, int idx);
 
 #define SW_URL_MAX 512
 #define SW_MAX_REG 4
@@ -370,8 +385,13 @@ struct sw_worker {
     /* listeners per type: 0 install 1 activate 2 fetch
        3 message 4 notificationclick 5 notificationclose
        (NOTIF-S1) */
-    JSValue listeners[6][8];
-    int nlisteners[6];
+    /* 0 install 1 activate 2 fetch 3 message
+       4 notificationclick 5 notificationclose
+       6 sync 7 periodicsync
+       8 backgroundfetchsuccess 9 backgroundfetchfail
+       10 backgroundfetchabort 11 backgroundfetchclick */
+    JSValue listeners[12][8];
+    int nlisteners[12];
     /* timers (advance only during event pumps) */
     struct {
         int active;
@@ -2402,9 +2422,12 @@ static int sw_fire(int wi, int type, JSValue event,
     JSContext *ctx = w->ctx;
     struct sw_dispatch *saved = g_cur_dispatch;
     int i, rc = 0;
-    static const char *names[6] = {
+    static const char *names[12] = {
         "install", "activate", "fetch", "message",
-        "notificationclick", "notificationclose"};
+        "notificationclick", "notificationclose",
+        "sync", "periodicsync", "backgroundfetchsuccess",
+        "backgroundfetchfail", "backgroundfetchabort",
+        "backgroundfetchclick"};
     memset(d, 0, sizeof *d);
     d->worker = wi;
     d->type = type;
@@ -2505,6 +2528,18 @@ static JSValue sw_add_listener_fn(JSContext *ctx,
         ti = 4;
     else if (sw_eq(type, "notificationclose"))
         ti = 5;
+    else if (sw_eq(type, "sync"))
+        ti = 6;
+    else if (sw_eq(type, "periodicsync"))
+        ti = 7;
+    else if (sw_eq(type, "backgroundfetchsuccess"))
+        ti = 8;
+    else if (sw_eq(type, "backgroundfetchfail"))
+        ti = 9;
+    else if (sw_eq(type, "backgroundfetchabort"))
+        ti = 10;
+    else if (sw_eq(type, "backgroundfetchclick"))
+        ti = 11;
     JS_FreeCString(ctx, type);
     if (ti < 0)
         return JS_UNDEFINED; /* unknown types never fire */
@@ -2543,6 +2578,18 @@ static JSValue sw_remove_listener_fn(JSContext *ctx,
         ti = 4;
     else if (sw_eq(type, "notificationclose"))
         ti = 5;
+    else if (sw_eq(type, "sync"))
+        ti = 6;
+    else if (sw_eq(type, "periodicsync"))
+        ti = 7;
+    else if (sw_eq(type, "backgroundfetchsuccess"))
+        ti = 8;
+    else if (sw_eq(type, "backgroundfetchfail"))
+        ti = 9;
+    else if (sw_eq(type, "backgroundfetchabort"))
+        ti = 10;
+    else if (sw_eq(type, "backgroundfetchclick"))
+        ti = 11;
     JS_FreeCString(ctx, type);
     if (ti < 0)
         return JS_UNDEFINED;
@@ -2975,6 +3022,8 @@ static int sw_ensure_realm(int wi)
     /* NOTIF-S1: showNotification/getNotifications/
        pushManager (push rejects: no push service) */
     notif_reg_props(w->ctx, w->rt, v, w->reg);
+    /* BGSYNC-S1: sync/periodicSync/backgroundFetch */
+    bgsync_reg_props(w->ctx, w->rt, v, w->reg);
     JS_SetPropertyStr(w->ctx, glob, "registration", v);
     /* location */
     v = JS_NewObject(w->ctx);
@@ -2992,6 +3041,8 @@ static int sw_ensure_realm(int wi)
                      "Mozilla/5.0 (compatible; "
                      "AlexPhoneOS/1.0; ARM64) "
                      "AlexBrowser/1.0"));
+    /* BGSYNC-S1: worker badging (scope's app icon) */
+    bgsync_sw_nav(w->ctx, w->rt, v, w->reg);
     JS_SetPropertyStr(w->ctx, glob, "navigator", v);
     /* console */
     v = JS_NewObject(w->ctx);
@@ -3064,7 +3115,7 @@ static void sw_free_realm(int wi)
     int t, i;
     if (!w->ctx)
         return;
-    for (t = 0; t < 6; t++) {
+    for (t = 0; t < 12; t++) {
         for (i = 0; i < w->nlisteners[t]; i++)
             JS_FreeValue(w->ctx, w->listeners[t][i]);
         w->nlisteners[t] = 0;
@@ -3920,6 +3971,76 @@ int sw_notif_event_c(const char *scope, int kind, int id,
     a.kind = kind;
     a.id = id;
     return sw_call(sw_notif_inner, &a);
+}
+
+/* BGSYNC-S1: sync/periodicsync/backgroundfetch*
+   dispatch (called from the ui.c host pump).  kind:
+   0 sync (tag + lastChance), 1 periodicsync (tag),
+   2 backgroundfetchsuccess, 3 backgroundfetchfail,
+   4 backgroundfetchabort, 5 backgroundfetchclick
+   (fetch_idx -> event.registration).  Returns 0 ok,
+   1 listener/waitUntil failure, -1 no active worker
+   for the scope (host keeps the tag queued). */
+struct sw_bgsync_args {
+    char scope[SW_URL_MAX];
+    char tag[96];
+    int kind, last_chance, fetch_idx;
+};
+static int sw_bgsync_inner(void *arg)
+{
+    struct sw_bgsync_args *a = (struct sw_bgsync_args *)arg;
+    static const char *evnames[6] = {
+        "sync", "periodicsync", "backgroundfetchsuccess",
+        "backgroundfetchfail", "backgroundfetchabort",
+        "backgroundfetchclick"};
+    int ri = -1, wi, i, rc;
+    struct sw_dispatch d;
+    JSValue ev;
+    for (i = 0; i < SW_MAX_REG; i++)
+        if (g_regs[i].used &&
+            sw_eq(g_regs[i].scope, a->scope)) {
+            ri = i;
+            break;
+        }
+    if (ri < 0 || g_regs[ri].active < 0) {
+        sw_host_marker("bgsync event deferred (no active "
+                       "worker)");
+        return -1;
+    }
+    wi = g_regs[ri].active;
+    if (sw_ensure_realm(wi) != 0)
+        return -1;
+    ev = sw_make_event(g_workers[wi].ctx, evnames[a->kind]);
+    if (a->kind <= 1)
+        JS_SetPropertyStr(g_workers[wi].ctx, ev, "tag",
+                          JS_NewString(g_workers[wi].ctx,
+                                       a->tag));
+    if (a->kind == 0)
+        JS_SetPropertyStr(g_workers[wi].ctx, ev,
+                          "lastChance",
+                          JS_NewBool(g_workers[wi].ctx,
+                                     a->last_chance));
+    if (a->kind >= 2)
+        JS_SetPropertyStr(
+            g_workers[wi].ctx, ev, "registration",
+            bgsync_wrap_fetch(g_workers[wi].ctx,
+                              g_workers[wi].rt,
+                              a->fetch_idx));
+    rc = sw_fire(wi, 6 + a->kind, ev, &d);
+    JS_FreeValue(g_workers[wi].ctx, ev);
+    return rc == 0 ? 0 : 1;
+}
+int sw_bgsync_event_c(const char *scope, int kind,
+                      const char *tag, int last_chance,
+                      int fetch_idx)
+{
+    struct sw_bgsync_args a;
+    sw_scopy(a.scope, scope, SW_URL_MAX);
+    sw_scopy(a.tag, tag ? tag : "", 96);
+    a.kind = kind;
+    a.last_chance = last_chance;
+    a.fetch_idx = fetch_idx;
+    return sw_call(sw_bgsync_inner, &a);
 }
 
 /* ---------- info API (jsrun.c) ---------- */

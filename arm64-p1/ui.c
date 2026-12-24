@@ -2779,6 +2779,8 @@ static void draw_widgets(void)
     }
 }
 
+static void bgsync_draw_badge(const char *id, int x,
+                              int y, int tile);
 static void draw_home_item(const struct litem *it, int x, int y)
 {
     if (it->folder >= 0) {
@@ -2801,6 +2803,7 @@ static void draw_home_item(const struct litem *it, int x, int y)
         const struct app *a = app_at(it->reg);
         fill_round_rect(x, y, TILE, TILE, 40, a->color);
         draw_icon_glyph(a, x + TILE / 2, y + TILE / 2, 120);
+        bgsync_draw_badge(a->id, x, y, TILE);
         draw_text_c(x + TILE / 2 + 2, y + TILE + 19, 1, PX(10, 12, 24),
                     a->label);
         draw_text_c(x + TILE / 2, y + TILE + 16, 1, COL_WHITE,
@@ -2821,6 +2824,7 @@ static void draw_dock(void)
             continue;
         fill_round_rect(x, y, DOCK_TILE, DOCK_TILE, 32, a->color);
         draw_icon_glyph(a, x + DOCK_TILE / 2, y + DOCK_TILE / 2, 92);
+        bgsync_draw_badge(a->id, x, y, DOCK_TILE);
     }
 }
 
@@ -71619,6 +71623,12 @@ static int pwa_prompt_hit(int tx, int ty)
    ================================================================== */
 #define NOTIF_MAX 16
 #define NOTIF_PERM_MAX 16
+/* shade card geometry shared by draw + hit
+   (BGSYNC-S1 bgfetch card reuses it) */
+#define NOTIF_CARD_Y0 460
+#define NOTIF_CARD_PITCH 216
+#define NOTIF_CARD_H 196
+#define NOTIF_CARD_MAX_SHOW 4
 struct notif_ent {
     int used, id, source; /* 0 page 1 service worker */
     char origin[320];
@@ -72139,6 +72149,1148 @@ static void notif_load_all(void)
         u_dec((u64)nperm);
         u_puts(" notifs=");
         u_dec((u64)nnotif);
+        u_putc('\n');
+    }
+}
+/* ==================================================================
+   BGSYNC-S1: Background Sync / Periodic Background Sync /
+   Background Fetch / Badging host engine (JS surface in
+   bgsync.c).  Sync tags queue per scope (persisted in kv
+   "bgsync", written only once the API is used so other
+   modes' kv key counts are untouched) and fire at the
+   active worker from bgsync_pump (main loop, browser
+   foreground or not) as soon as the device is online;
+   offline they stay queued.  waitUntil rejection retries
+   after a stated 3 s backoff, 3 attempts max, the last
+   with lastChance=true.  Periodic tags fire when due and
+   online; minInterval clamps to a stated 10 s floor
+   (accelerated subset clock), default 12 h, next slot
+   scheduled regardless of outcome.  Background fetches
+   download one 16 KiB Range chunk per pump pass into the
+   DL-S2 region (Files app records, partials resumable
+   there), progress events per chunk, shade progress card
+   (tap = backgroundfetchclick), success/fail/abort events
+   to the worker.  Caps: 16 sync tags, 8 periodic tags,
+   4 fetches x 4 requests, DL caps apply (32 records,
+   1.5 MiB each) as quota-exceeded.  A fetch still in
+   flight at shutdown reloads as failure/"aborted"
+   (stated; the DL partial persists).  Badges persist per
+   origin and render on the installed PWA's launcher icon
+   for that origin, else the browser icon (stated).
+   ================================================================== */
+extern int sw_bgsync_event_c(const char *scope, int kind,
+                             const char *tag,
+                             int last_chance,
+                             int fetch_idx);
+#define BGSYNC_SYNC_MAX 16
+#define BGSYNC_PERIODIC_MAX 8
+#define BGSYNC_BADGE_MAX 8
+#define BGSYNC_FETCH_MAX 4
+#define BGSYNC_FETCH_REC_MAX 4
+#define BGSYNC_CHUNK (16 * 1024)
+struct bgsync_tag_ent {
+    int used;
+    char scope[512];
+    char tag[96];
+    int attempts;
+    u64 next_ms;
+};
+static struct bgsync_tag_ent g_bgsync_tags[BGSYNC_SYNC_MAX];
+struct bgsync_periodic_ent {
+    int used;
+    char scope[512];
+    char tag[96];
+    u64 interval_ms;
+    u64 next_ms;
+};
+static struct bgsync_periodic_ent
+    g_bgsync_periodic[BGSYNC_PERIODIC_MAX];
+struct bgsync_badge_ent {
+    int used;
+    char origin[320];
+    int count; /* -1 flag dot, >0 number */
+};
+static struct bgsync_badge_ent g_bgsync_badges[BGSYNC_BADGE_MAX];
+struct bgsync_fetch_rec {
+    char url[512];
+    char dl_name[48];
+    u32 got, total;
+    int done;
+    int started;
+};
+struct bgsync_fetch_ent {
+    int used;
+    char scope[512];
+    char id[96];
+    char title[160];
+    u64 download_total; /* 0 = unspecified */
+    u64 downloaded, total;
+    int result; /* 0 pending 1 success 2 failure */
+    char reason[32];
+    int nrec, cur;
+    int card_show;
+    int abort_req;
+    struct bgsync_fetch_rec rec[BGSYNC_FETCH_REC_MAX];
+};
+static struct bgsync_fetch_ent g_bgfetch[BGSYNC_FETCH_MAX];
+static struct {
+    int kind, idx; /* 0 progress 1 success 2 fail 3 abort */
+} g_bgsync_evq[32];
+static int g_bgsync_evq_n;
+static int g_bgsync_dirty; /* kv key exists / was written */
+
+static void bgsync_marker2(const char *a, const char *b)
+{
+    u_puts("UI BGSYNC ");
+    u_puts(a);
+    u_puts(b);
+    u_putc('\n');
+}
+static void bgsync_sanitize(char *dst, const char *src,
+                            int cap)
+{
+    int i = 0;
+    while (src && src[i] && i < cap - 1) {
+        char c = src[i];
+        dst[i] = (c == '\t' || c == '\n' || c == '\r')
+                     ? ' '
+                     : c;
+        i++;
+    }
+    dst[i] = 0;
+}
+static void bgsync_persist(void)
+{
+    static char buf[8176];
+    int n = 0, i, j;
+    if (!g_store_ok)
+        return;
+    for (i = 0; i < BGSYNC_SYNC_MAX; i++) {
+        int m;
+        if (!g_bgsync_tags[i].used)
+            continue;
+        m = snprintf(buf + n, sizeof buf - (unsigned long)n,
+                     "S\t%s\t%s\t%d\n",
+                     g_bgsync_tags[i].scope,
+                     g_bgsync_tags[i].tag,
+                     g_bgsync_tags[i].attempts);
+        if (m < 0 || n + m >= (int)sizeof buf)
+            return;
+        n += m;
+    }
+    for (i = 0; i < BGSYNC_PERIODIC_MAX; i++) {
+        int m;
+        if (!g_bgsync_periodic[i].used)
+            continue;
+        m = snprintf(buf + n, sizeof buf - (unsigned long)n,
+                     "P\t%s\t%s\t%llu\n",
+                     g_bgsync_periodic[i].scope,
+                     g_bgsync_periodic[i].tag,
+                     (unsigned long long)
+                         g_bgsync_periodic[i].interval_ms);
+        if (m < 0 || n + m >= (int)sizeof buf)
+            return;
+        n += m;
+    }
+    for (i = 0; i < BGSYNC_BADGE_MAX; i++) {
+        int m;
+        if (!g_bgsync_badges[i].used)
+            continue;
+        m = snprintf(buf + n, sizeof buf - (unsigned long)n,
+                     "B\t%s\t%d\n",
+                     g_bgsync_badges[i].origin,
+                     g_bgsync_badges[i].count);
+        if (m < 0 || n + m >= (int)sizeof buf)
+            return;
+        n += m;
+    }
+    for (i = 0; i < BGSYNC_FETCH_MAX; i++) {
+        struct bgsync_fetch_ent *f = &g_bgfetch[i];
+        int m;
+        if (!f->used)
+            continue;
+        m = snprintf(
+            buf + n, sizeof buf - (unsigned long)n,
+            "F\t%s\t%s\t%s\t%llu\t%llu\t%d\t%s\t%d\t%d\n",
+            f->scope, f->id, f->title,
+            (unsigned long long)f->downloaded,
+            (unsigned long long)f->total, f->result,
+            f->reason, f->nrec, f->card_show);
+        if (m < 0 || n + m >= (int)sizeof buf)
+            return;
+        n += m;
+        for (j = 0; j < f->nrec; j++) {
+            m = snprintf(
+                buf + n, sizeof buf - (unsigned long)n,
+                "R\t%s\t%s\t%u\t%u\t%d\n", f->rec[j].url,
+                f->rec[j].dl_name, f->rec[j].got,
+                f->rec[j].total, f->rec[j].done);
+            if (m < 0 || n + m >= (int)sizeof buf)
+                return;
+            n += m;
+        }
+    }
+    if (n == 0 && !g_bgsync_dirty)
+        return; /* never used: keep the key absent */
+    g_bgsync_dirty = 1;
+    kv_put("bgsync", (const u8 *)buf, n);
+}
+static int bgsync_scope_of(int ri, char *scope, int cap)
+{
+    int a, w, i;
+    extern int sw_reg_info_c(int ri, char *scope, int scap,
+                             int *active, int *waiting,
+                             int *installing);
+    return sw_reg_info_c(ri, scope, cap, &a, &w, &i);
+}
+static void bgsync_queue_event(int kind, int idx)
+{
+    if (g_bgsync_evq_n < 32) {
+        g_bgsync_evq[g_bgsync_evq_n].kind = kind;
+        g_bgsync_evq[g_bgsync_evq_n].idx = idx;
+        g_bgsync_evq_n++;
+    }
+}
+int bgsync_host_take_event(int *kind, int *idx)
+{
+    int i;
+    if (!g_bgsync_evq_n)
+        return 0;
+    *kind = g_bgsync_evq[0].kind;
+    *idx = g_bgsync_evq[0].idx;
+    for (i = 1; i < g_bgsync_evq_n; i++)
+        g_bgsync_evq[i - 1] = g_bgsync_evq[i];
+    g_bgsync_evq_n--;
+    return 1;
+}
+
+/* ---------- sync tags ---------- */
+int bgsync_host_sync_register(int ri, const char *tag)
+{
+    char scope[512];
+    int i;
+    if (bgsync_scope_of(ri, scope, sizeof scope) != 0)
+        return -1;
+    for (i = 0; i < BGSYNC_SYNC_MAX; i++)
+        if (g_bgsync_tags[i].used &&
+            s_eq(g_bgsync_tags[i].scope, scope) &&
+            s_eq(g_bgsync_tags[i].tag, tag)) {
+            bgsync_marker2("sync register dup tag=", tag);
+            return 0; /* same tag coalesces (spec) */
+        }
+    for (i = 0; i < BGSYNC_SYNC_MAX; i++)
+        if (!g_bgsync_tags[i].used)
+            break;
+    if (i >= BGSYNC_SYNC_MAX)
+        return -1;
+    memset(&g_bgsync_tags[i], 0, sizeof g_bgsync_tags[i]);
+    g_bgsync_tags[i].used = 1;
+    web_scopy(g_bgsync_tags[i].scope, scope, 512);
+    bgsync_sanitize(g_bgsync_tags[i].tag, tag, 96);
+    g_bgsync_tags[i].next_ms = js_host_millis();
+    bgsync_persist();
+    bgsync_marker2("sync register tag=", tag);
+    return 0;
+}
+int bgsync_host_sync_tags(int ri, char *out, int cap)
+{
+    char scope[512];
+    int i, n = 0, len = 0;
+    out[0] = 0;
+    if (bgsync_scope_of(ri, scope, sizeof scope) != 0)
+        return 0;
+    for (i = 0; i < BGSYNC_SYNC_MAX; i++) {
+        int tl;
+        if (!g_bgsync_tags[i].used ||
+            !s_eq(g_bgsync_tags[i].scope, scope))
+            continue;
+        tl = (int)web_slen(g_bgsync_tags[i].tag);
+        if (len + tl + 2 > cap)
+            break;
+        memcpy(out + len, g_bgsync_tags[i].tag,
+               (unsigned long)tl);
+        len += tl;
+        out[len++] = '\n';
+        out[len] = 0;
+        n++;
+    }
+    return n;
+}
+
+/* ---------- periodic sync tags ---------- */
+int bgsync_host_periodic_register(int ri, const char *tag,
+                                  long long min_interval_ms)
+{
+    char scope[512];
+    u64 interval;
+    int i;
+    if (bgsync_scope_of(ri, scope, sizeof scope) != 0)
+        return -1;
+    if (min_interval_ms < 0)
+        interval = 12ull * 3600 * 1000; /* default 12 h */
+    else if (min_interval_ms < 10000)
+        interval = 10000; /* stated accelerated floor */
+    else
+        interval = (u64)min_interval_ms;
+    for (i = 0; i < BGSYNC_PERIODIC_MAX; i++)
+        if (g_bgsync_periodic[i].used &&
+            s_eq(g_bgsync_periodic[i].scope, scope) &&
+            s_eq(g_bgsync_periodic[i].tag, tag))
+            break;
+    if (i >= BGSYNC_PERIODIC_MAX) {
+        for (i = 0; i < BGSYNC_PERIODIC_MAX; i++)
+            if (!g_bgsync_periodic[i].used)
+                break;
+        if (i >= BGSYNC_PERIODIC_MAX)
+            return -1;
+        memset(&g_bgsync_periodic[i], 0,
+               sizeof g_bgsync_periodic[i]);
+        g_bgsync_periodic[i].used = 1;
+        web_scopy(g_bgsync_periodic[i].scope, scope, 512);
+        bgsync_sanitize(g_bgsync_periodic[i].tag, tag, 96);
+    }
+    g_bgsync_periodic[i].interval_ms = interval;
+    g_bgsync_periodic[i].next_ms =
+        js_host_millis() + interval;
+    bgsync_persist();
+    u_puts("UI BGSYNC periodic register tag=");
+    u_puts(tag);
+    u_puts(" interval=");
+    u_dec(interval);
+    u_putc('\n');
+    return 0;
+}
+int bgsync_host_periodic_tags(int ri, char *out, int cap)
+{
+    char scope[512];
+    int i, n = 0, len = 0;
+    out[0] = 0;
+    if (bgsync_scope_of(ri, scope, sizeof scope) != 0)
+        return 0;
+    for (i = 0; i < BGSYNC_PERIODIC_MAX; i++) {
+        int tl;
+        if (!g_bgsync_periodic[i].used ||
+            !s_eq(g_bgsync_periodic[i].scope, scope))
+            continue;
+        tl = (int)web_slen(g_bgsync_periodic[i].tag);
+        if (len + tl + 2 > cap)
+            break;
+        memcpy(out + len, g_bgsync_periodic[i].tag,
+               (unsigned long)tl);
+        len += tl;
+        out[len++] = '\n';
+        out[len] = 0;
+        n++;
+    }
+    return n;
+}
+int bgsync_host_periodic_unregister(int ri,
+                                    const char *tag)
+{
+    char scope[512];
+    int i, found = 0;
+    if (bgsync_scope_of(ri, scope, sizeof scope) != 0)
+        return 0;
+    for (i = 0; i < BGSYNC_PERIODIC_MAX; i++)
+        if (g_bgsync_periodic[i].used &&
+            s_eq(g_bgsync_periodic[i].scope, scope) &&
+            s_eq(g_bgsync_periodic[i].tag, tag)) {
+            g_bgsync_periodic[i].used = 0;
+            found = 1;
+        }
+    if (found)
+        bgsync_persist();
+    bgsync_marker2("periodic unregister tag=", tag);
+    return found;
+}
+
+/* ---------- badging ---------- */
+/* origin covered by an installed PWA? returns slot/-1 */
+static int bgsync_pwa_slot_for_origin(const char *origin)
+{
+    int i;
+    for (i = 0; i < PWA_MAX; i++) {
+        char org[320];
+        const char *p;
+        int n = 0;
+        if (!g_pwa_apps[i].used)
+            continue;
+        p = strstr(g_pwa_apps[i].scope, "://");
+        if (!p)
+            continue;
+        p += 3;
+        while (g_pwa_apps[i].scope + n < p && n < 319) {
+            org[n] = g_pwa_apps[i].scope[n];
+            n++;
+        }
+        while (*p && *p != '/' && n < 319)
+            org[n++] = *p++;
+        org[n] = 0;
+        if (s_eq(org, origin))
+            return i;
+    }
+    return -1;
+}
+int bgsync_host_badge(const char *origin, int count)
+{
+    int i, target;
+    for (i = 0; i < BGSYNC_BADGE_MAX; i++)
+        if (g_bgsync_badges[i].used &&
+            s_eq(g_bgsync_badges[i].origin, origin))
+            break;
+    if (count == -2 || count == 0) {
+        if (i < BGSYNC_BADGE_MAX)
+            g_bgsync_badges[i].used = 0;
+        bgsync_persist();
+        bgsync_marker2("badge clear origin=", origin);
+        return bgsync_pwa_slot_for_origin(origin) >= 0
+                   ? 1
+                   : 0;
+    }
+    if (i >= BGSYNC_BADGE_MAX) {
+        for (i = 0; i < BGSYNC_BADGE_MAX; i++)
+            if (!g_bgsync_badges[i].used)
+                break;
+        if (i >= BGSYNC_BADGE_MAX)
+            return -1;
+        memset(&g_bgsync_badges[i], 0,
+               sizeof g_bgsync_badges[i]);
+        g_bgsync_badges[i].used = 1;
+        web_scopy(g_bgsync_badges[i].origin, origin, 320);
+    }
+    g_bgsync_badges[i].count = count;
+    bgsync_persist();
+    target = bgsync_pwa_slot_for_origin(origin) >= 0 ? 1 : 0;
+    u_puts("UI BGSYNC badge set origin=");
+    u_puts(origin);
+    u_puts(" count=");
+    if (count < 0)
+        u_puts("flag");
+    else
+        u_dec((u64)count);
+    u_puts(target ? " target=pwa\n" : " target=browser\n");
+    return target;
+}
+/* badge count for a launcher app id: -2 none, -1 flag,
+   >0 number.  PWA icons show their origin's badge; the
+   browser icon shows the first badge whose origin has no
+   installed PWA (stated approximation). */
+static int bgsync_badge_for_app(const char *id)
+{
+    int i;
+    if (id[0] == 'p' && id[1] == 'w' && id[2] == 'a' &&
+        id[3] >= '0' && id[3] <= '7' && !id[4]) {
+        int slot = id[3] - '0';
+        char org[320];
+        const char *p;
+        int n = 0;
+        if (!g_pwa_apps[slot].used)
+            return -2;
+        p = strstr(g_pwa_apps[slot].scope, "://");
+        if (!p)
+            return -2;
+        p += 3;
+        while (g_pwa_apps[slot].scope + n < p && n < 319) {
+            org[n] = g_pwa_apps[slot].scope[n];
+            n++;
+        }
+        while (*p && *p != '/' && n < 319)
+            org[n++] = *p++;
+        org[n] = 0;
+        for (i = 0; i < BGSYNC_BADGE_MAX; i++)
+            if (g_bgsync_badges[i].used &&
+                s_eq(g_bgsync_badges[i].origin, org))
+                return g_bgsync_badges[i].count;
+        return -2;
+    }
+    if (s_eq(id, "browser")) {
+        for (i = 0; i < BGSYNC_BADGE_MAX; i++)
+            if (g_bgsync_badges[i].used &&
+                bgsync_pwa_slot_for_origin(
+                    g_bgsync_badges[i].origin) < 0)
+                return g_bgsync_badges[i].count;
+    }
+    return -2;
+}
+static void bgsync_draw_badge(const char *id, int x, int y,
+                              int tile)
+{
+    int count = bgsync_badge_for_app(id);
+    int cx, cy, r;
+    char buf[8];
+    if (count == -2)
+        return;
+    if (count < 0) {
+        fill_circle(x + tile - 4, y + 4, 18,
+                    PX(239, 68, 68));
+        return;
+    }
+    r = tile > 160 ? 34 : 30;
+    cx = x + tile - 6;
+    cy = y + 6;
+    fill_circle(cx, cy, r + 4, COL_WHITE);
+    fill_circle(cx, cy, r, PX(239, 68, 68));
+    if (count > 99)
+        web_scopy(buf, "99+", sizeof buf);
+    else
+        snprintf(buf, sizeof buf, "%d", count);
+    draw_text_c(cx, cy - 16, 1, COL_WHITE, buf);
+}
+
+/* ---------- background fetch ---------- */
+static int bgsync_dl_find(const char *name)
+{
+    int i;
+    for (i = 0; i < g_dl_n; i++)
+        if (s_eq(g_dltab[i].name, name))
+            return i;
+    return -1;
+}
+int bgsync_host_fetch(int ri, const char *id,
+                      const char *urls_nl,
+                      const char *title,
+                      unsigned long long download_total)
+{
+    char scope[512];
+    struct bgsync_fetch_ent *f;
+    int i, n = 0;
+    const char *p = urls_nl;
+    if (bgsync_scope_of(ri, scope, sizeof scope) != 0)
+        return -2;
+    for (i = 0; i < BGSYNC_FETCH_MAX; i++)
+        if (g_bgfetch[i].used &&
+            s_eq(g_bgfetch[i].scope, scope) &&
+            s_eq(g_bgfetch[i].id, id) &&
+            g_bgfetch[i].result == 0)
+            return -1; /* id in use (spec TypeError) */
+    /* a finished registration with the same id is
+       replaced (stated; spec keeps it until click) */
+    for (i = 0; i < BGSYNC_FETCH_MAX; i++)
+        if (g_bgfetch[i].used &&
+            s_eq(g_bgfetch[i].scope, scope) &&
+            s_eq(g_bgfetch[i].id, id))
+            break;
+    if (i >= BGSYNC_FETCH_MAX)
+        for (i = 0; i < BGSYNC_FETCH_MAX; i++)
+            if (!g_bgfetch[i].used)
+                break;
+    if (i >= BGSYNC_FETCH_MAX)
+        return -2;
+    f = &g_bgfetch[i];
+    memset(f, 0, sizeof *f);
+    f->used = 1;
+    web_scopy(f->scope, scope, 512);
+    bgsync_sanitize(f->id, id, 96);
+    bgsync_sanitize(f->title, title, 160);
+    if (!f->title[0])
+        web_scopy(f->title, f->id, 160);
+    f->download_total = (u64)download_total;
+    f->card_show = 1;
+    while (*p && n < BGSYNC_FETCH_REC_MAX) {
+        const char *e = strchr(p, '\n');
+        int len = e ? (int)(e - p) : (int)web_slen(p);
+        if (len > 511)
+            len = 511;
+        memcpy(f->rec[n].url, p, (unsigned long)len);
+        f->rec[n].url[len] = 0;
+        if (len > 0)
+            n++;
+        if (!e)
+            break;
+        p = e + 1;
+    }
+    f->nrec = n;
+    bgsync_persist();
+    u_puts("UI BGFETCH start id=");
+    u_puts(f->id);
+    u_puts(" recs=");
+    u_dec((u64)n);
+    u_putc('\n');
+    return i;
+}
+int bgsync_host_fetch_get(int ri, const char *id)
+{
+    char scope[512];
+    int i;
+    if (bgsync_scope_of(ri, scope, sizeof scope) != 0)
+        return -1;
+    for (i = 0; i < BGSYNC_FETCH_MAX; i++)
+        if (g_bgfetch[i].used &&
+            s_eq(g_bgfetch[i].scope, scope) &&
+            s_eq(g_bgfetch[i].id, id))
+            return i;
+    return -1;
+}
+int bgsync_host_fetch_ids(int ri, char *out, int cap)
+{
+    char scope[512];
+    int i, n = 0, len = 0;
+    out[0] = 0;
+    if (bgsync_scope_of(ri, scope, sizeof scope) != 0)
+        return 0;
+    for (i = 0; i < BGSYNC_FETCH_MAX; i++) {
+        int tl;
+        if (!g_bgfetch[i].used ||
+            !s_eq(g_bgfetch[i].scope, scope))
+            continue;
+        tl = (int)web_slen(g_bgfetch[i].id);
+        if (len + tl + 2 > cap)
+            break;
+        memcpy(out + len, g_bgfetch[i].id,
+               (unsigned long)tl);
+        len += tl;
+        out[len++] = '\n';
+        out[len] = 0;
+        n++;
+    }
+    return n;
+}
+int bgsync_host_fetch_info(int idx, char *id, int idcap,
+                           char *title, int tcap,
+                           unsigned long long *downloaded,
+                           unsigned long long *total,
+                           int *result,
+                           char *reason, int rcap,
+                           int *nrec)
+{
+    struct bgsync_fetch_ent *f;
+    if (idx < 0 || idx >= BGSYNC_FETCH_MAX ||
+        !g_bgfetch[idx].used)
+        return -1;
+    f = &g_bgfetch[idx];
+    web_scopy(id, f->id, idcap);
+    web_scopy(title, f->title, tcap);
+    *downloaded = f->downloaded;
+    *total = f->total;
+    *result = f->result;
+    web_scopy(reason, f->reason, rcap);
+    *nrec = f->nrec;
+    return 0;
+}
+int bgsync_host_fetch_record(int idx, int rec, char *url,
+                             int ucap, int *done)
+{
+    if (idx < 0 || idx >= BGSYNC_FETCH_MAX ||
+        !g_bgfetch[idx].used || rec < 0 ||
+        rec >= g_bgfetch[idx].nrec)
+        return -1;
+    web_scopy(url, g_bgfetch[idx].rec[rec].url, ucap);
+    *done = g_bgfetch[idx].rec[rec].done;
+    return 0;
+}
+int bgsync_host_dl_read(int idx, int rec, char *buf,
+                        int cap)
+{
+    struct bgsync_fetch_rec *r;
+    int di;
+    u32 off;
+    int len, done_bytes = 0;
+    if (idx < 0 || idx >= BGSYNC_FETCH_MAX ||
+        !g_bgfetch[idx].used || rec < 0 ||
+        rec >= g_bgfetch[idx].nrec)
+        return -1;
+    r = &g_bgfetch[idx].rec[rec];
+    if (!r->done || r->total > (u32)cap)
+        return -1;
+    di = bgsync_dl_find(r->dl_name);
+    if (di < 0)
+        return -1;
+    off = g_dltab[di].secoff * 512;
+    len = (int)r->total;
+    while (done_bytes < len) {
+        u32 sec = (off + (u32)done_bytes) / 512;
+        int so = (int)((off + (u32)done_bytes) % 512);
+        int chunk = 512 - so;
+        if (chunk > len - done_bytes)
+            chunk = len - done_bytes;
+        if (blk_read(g_dl_sec0 + sec, 1, dl_stage) != 0)
+            return -1;
+        memcpy(buf + done_bytes, dl_stage + so,
+               (unsigned long)chunk);
+        done_bytes += chunk;
+    }
+    buf[len] = 0;
+    return len;
+}
+int bgsync_host_fetch_abort(int idx)
+{
+    if (idx < 0 || idx >= BGSYNC_FETCH_MAX ||
+        !g_bgfetch[idx].used ||
+        g_bgfetch[idx].result != 0)
+        return 0;
+    g_bgfetch[idx].abort_req = 1;
+    return 1;
+}
+static void bgsync_fetch_finish(int idx, int result,
+                                const char *reason)
+{
+    struct bgsync_fetch_ent *f = &g_bgfetch[idx];
+    int kind;
+    f->result = result;
+    web_scopy(f->reason, reason, 32);
+    bgsync_persist();
+    u_puts("UI BGFETCH ");
+    u_puts(result == 1 ? "success" : "fail");
+    u_puts(" id=");
+    u_puts(f->id);
+    u_puts(" downloaded=");
+    u_dec(f->downloaded);
+    u_puts(" total=");
+    u_dec(f->total);
+    if (reason[0]) {
+        u_puts(" reason=");
+        u_puts(reason);
+    }
+    u_putc('\n');
+    kind = result == 1 ? 1
+           : s_eq(reason, "aborted") ? 3
+                                     : 2;
+    bgsync_queue_event(kind, idx);
+    /* SW event: kind 2 success 3 fail 4 abort */
+    sw_bgsync_event_c(f->scope,
+                      result == 1 ? 2
+                      : s_eq(reason, "aborted") ? 4
+                                                : 3,
+                      "", 0, idx);
+}
+/* one chunk of the first active fetch; called per pump */
+static void bgsync_fetch_advance(void)
+{
+    int idx, hops = 0, st;
+    struct bgsync_fetch_ent *f;
+    struct bgsync_fetch_rec *r;
+    static char cur[WEB_URL_MAX], nxt[WEB_URL_MAX],
+        loc[WEB_URL_MAX];
+    for (idx = 0; idx < BGSYNC_FETCH_MAX; idx++)
+        if (g_bgfetch[idx].used &&
+            g_bgfetch[idx].result == 0)
+            break;
+    if (idx >= BGSYNC_FETCH_MAX)
+        return;
+    f = &g_bgfetch[idx];
+    if (f->abort_req) {
+        bgsync_fetch_finish(idx, 2, "aborted");
+        return;
+    }
+    if (!js_host_online())
+        return; /* downloads wait for connectivity */
+    while (f->cur < f->nrec && f->rec[f->cur].done)
+        f->cur++;
+    if (f->cur >= f->nrec) {
+        bgsync_fetch_finish(idx, 1, "");
+        return;
+    }
+    r = &f->rec[f->cur];
+    web_scopy(cur, r->url, WEB_URL_MAX);
+    for (;;) {
+        u32 to;
+        if (!r->started)
+            to = BGSYNC_CHUNK - 1;
+        else {
+            to = r->got + BGSYNC_CHUNK;
+            if (to > r->total)
+                to = r->total;
+            to -= 1;
+        }
+        st = dl_fetch_range(cur, r->got, to, loc,
+                            (int)sizeof loc);
+        if (st >= 300 && st < 400 && loc[0] && hops < 5) {
+            if (web_resolve(cur, loc, nxt) != 0)
+                break;
+            web_scopy(cur, nxt, WEB_URL_MAX);
+            hops++;
+            continue;
+        }
+        break;
+    }
+    if (st < 0) {
+        bgsync_fetch_finish(idx, 2, "fetch-error");
+        return;
+    }
+    if (st >= 400) {
+        bgsync_fetch_finish(idx, 2, "bad-status");
+        return;
+    }
+    if (!r->started) {
+        u32 total;
+        int di;
+        char name[48];
+        if (st == 206 && g_resp_cr_total > 0)
+            total = (u32)g_resp_cr_total;
+        else if (st == 200 &&
+                 (g_resp_chunked_ok ||
+                  (g_resp_clen >= 0 &&
+                   g_http_len >= g_resp_clen)))
+            total = (u32)g_http_len;
+        else {
+            bgsync_fetch_finish(idx, 2, "fetch-error");
+            return;
+        }
+        if (total > DL_MAX_BYTES || g_dl_n >= DL_MAX ||
+            !g_dl_sec0) {
+            bgsync_fetch_finish(idx, 2, "quota-exceeded");
+            return;
+        }
+        if (f->download_total &&
+            f->downloaded + total > f->download_total) {
+            bgsync_fetch_finish(idx, 2,
+                                "download-total-exceeded");
+            return;
+        }
+        web_dl_name(r->url, name, (int)sizeof name);
+        if (web_dl_dedup(name, (int)sizeof name) != 0) {
+            bgsync_fetch_finish(idx, 2, "quota-exceeded");
+            return;
+        }
+        di = g_dl_n++;
+        memset(&g_dltab[di], 0, sizeof g_dltab[di]);
+        web_scopy(g_dltab[di].name, name, 48);
+        if ((int)web_slen(r->url) < 128)
+            web_scopy(g_dltab[di].url, r->url, 128);
+        g_dltab[di].total = total;
+        g_dltab[di].got = 0;
+        g_dltab[di].secoff = dl_highwater();
+        g_dltab[di].state = 1;
+        web_scopy(r->dl_name, name, 48);
+        r->total = total;
+        r->started = 1;
+        f->total += total;
+        dltab_save();
+        u_puts("UI BGFETCH rec id=");
+        u_puts(f->id);
+        u_puts(" name=");
+        u_puts(name);
+        u_puts(" total=");
+        u_dec((u64)total);
+        u_putc('\n');
+    }
+    {
+        int di = bgsync_dl_find(r->dl_name);
+        int body = g_http_len;
+        if (di < 0) {
+            bgsync_fetch_finish(idx, 2, "fetch-error");
+            return;
+        }
+        if (st == 206 && g_resp_cr_start >= 0 &&
+            g_resp_cr_start != (int)r->got) {
+            bgsync_fetch_finish(idx, 2, "fetch-error");
+            return;
+        }
+        if (body < 0)
+            body = 0;
+        if (r->got + (u32)body > r->total)
+            body = (int)(r->total - r->got);
+        if (body > 0 &&
+            dl_write_at(g_dltab[di].secoff * 512 + r->got,
+                        (const u8 *)g_http_body,
+                        body) != 0) {
+            bgsync_fetch_finish(idx, 2, "quota-exceeded");
+            return;
+        }
+        r->got += (u32)body;
+        f->downloaded += (u64)body;
+        g_dltab[di].got = r->got;
+        if (r->got >= r->total) {
+            r->done = 1;
+            g_dltab[di].state = 2;
+            f->cur++;
+        }
+        dltab_save();
+        bgsync_persist();
+        u_puts("UI BGFETCH prog id=");
+        u_puts(f->id);
+        u_puts(" downloaded=");
+        u_dec(f->downloaded);
+        u_puts(" total=");
+        u_dec(f->total);
+        u_putc('\n');
+        bgsync_queue_event(0, idx);
+        if (f->cur >= f->nrec)
+            bgsync_fetch_finish(idx, 1, "");
+        else if (body == 0)
+            bgsync_fetch_finish(idx, 2, "fetch-error");
+    }
+}
+
+/* ---------- shade progress card ---------- */
+static int bgsync_card_idx(void)
+{
+    int i;
+    for (i = 0; i < BGSYNC_FETCH_MAX; i++)
+        if (g_bgfetch[i].used && g_bgfetch[i].card_show)
+            return i;
+    return -1;
+}
+static void bgsync_draw_card(int y)
+{
+    int idx = bgsync_card_idx();
+    struct bgsync_fetch_ent *f;
+    char line[96];
+    int pct;
+    if (idx < 0)
+        return;
+    f = &g_bgfetch[idx];
+    fill_round_rect(60, y, UI_W - 120, NOTIF_CARD_H, 28,
+                    PX(24, 30, 54));
+    fill_round_rect(92, y + 32, 96, 96, 24,
+                    PX(16, 185, 129));
+    draw_text_c(92 + 48, y + 32 + 24, 2, COL_WHITE, "DL");
+    draw_text(220, y + 28, 2, COL_WHITE, f->title);
+    pct = f->total
+              ? (int)(f->downloaded * 100 / f->total)
+              : 0;
+    if (f->result == 1)
+        snprintf(line, sizeof line, "下载完成 %llu 字节",
+                 (unsigned long long)f->downloaded);
+    else if (f->result == 2)
+        snprintf(line, sizeof line, "下载失败 %s",
+                 f->reason);
+    else
+        snprintf(line, sizeof line,
+                 "后台下载 %d%% %llu/%llu", pct,
+                 (unsigned long long)f->downloaded,
+                 (unsigned long long)f->total);
+    draw_text(220, y + 92, 1, PX(148, 163, 184), line);
+    fill_rect(220, y + 140, UI_W - 340, 10,
+              PX(30, 41, 59));
+    if (pct > 0)
+        fill_rect(220, y + 140, (UI_W - 340) * pct / 100,
+                  10, PX(16, 185, 129));
+}
+/* shade tap on the bgfetch card: 1 = handled (click
+   event to the worker, card dismissed, shade closes) */
+static int bgsync_card_y;
+static int bgsync_shade_hit(int tx, int ty)
+{
+    int idx = bgsync_card_idx();
+    if (idx < 0 || tx < 60 || tx >= UI_W - 60 ||
+        ty < bgsync_card_y ||
+        ty >= bgsync_card_y + NOTIF_CARD_H)
+        return 0;
+    u_puts("UI BGFETCH click id=");
+    u_puts(g_bgfetch[idx].id);
+    u_putc('\n');
+    g_bgfetch[idx].card_show = 0;
+    bgsync_persist();
+    sw_bgsync_event_c(g_bgfetch[idx].scope, 5, "", 0, idx);
+    return 1;
+}
+
+/* ---------- pump (main loop, every pass) ---------- */
+static void bgsync_pump(void)
+{
+    u64 now = js_host_millis();
+    int i;
+    if (js_host_online()) {
+        /* one sync tag per pass (dispatch blocks on the
+           worker's waitUntil) */
+        for (i = 0; i < BGSYNC_SYNC_MAX; i++) {
+            struct bgsync_tag_ent *e = &g_bgsync_tags[i];
+            int rc;
+            if (!e->used || now < e->next_ms)
+                continue;
+            rc = sw_bgsync_event_c(e->scope, 0, e->tag,
+                                   e->attempts >= 2, -1);
+            if (rc == 0) {
+                u_puts("UI BGSYNC sync done tag=");
+                u_puts(e->tag);
+                u_puts(" attempts=");
+                u_dec((u64)e->attempts + 1);
+                u_putc('\n');
+                e->used = 0;
+                bgsync_persist();
+            } else if (rc < 0) {
+                e->next_ms = now + 1000; /* no worker yet */
+            } else {
+                e->attempts++;
+                if (e->attempts >= 3) {
+                    u_puts("UI BGSYNC sync drop tag=");
+                    u_puts(e->tag);
+                    u_puts(" attempts=3\n");
+                    e->used = 0;
+                } else {
+                    u_puts("UI BGSYNC sync retry tag=");
+                    u_puts(e->tag);
+                    u_puts(" attempt=");
+                    u_dec((u64)e->attempts);
+                    u_putc('\n');
+                    e->next_ms = now + 3000;
+                }
+                bgsync_persist();
+            }
+            break;
+        }
+        for (i = 0; i < BGSYNC_PERIODIC_MAX; i++) {
+            struct bgsync_periodic_ent *e =
+                &g_bgsync_periodic[i];
+            if (!e->used || now < e->next_ms)
+                continue;
+            e->next_ms = now + e->interval_ms;
+            u_puts("UI BGSYNC periodic fire tag=");
+            u_puts(e->tag);
+            u_putc('\n');
+            sw_bgsync_event_c(e->scope, 1, e->tag, 0, -1);
+            break;
+        }
+    }
+    bgsync_fetch_advance();
+}
+
+/* ---------- load (boot) ---------- */
+static int bgsync_split(char *line, char **f, int maxf)
+{
+    int nf = 0;
+    char *p = line;
+    while (nf < maxf) {
+        char *tab;
+        f[nf++] = p;
+        tab = strchr(p, '\t');
+        if (!tab)
+            break;
+        *tab = 0;
+        p = tab + 1;
+    }
+    return nf;
+}
+static u64 bgsync_atou(const char *s)
+{
+    u64 v = 0;
+    while (*s >= '0' && *s <= '9')
+        v = v * 10 + (u64)(*s++ - '0');
+    return v;
+}
+static void bgsync_load_all(void)
+{
+    static char buf[8176];
+    const u8 *p;
+    int len, nsync = 0, nperiodic = 0, nbadge = 0,
+        nfetch = 0;
+    char *line, *save = 0;
+    struct bgsync_fetch_ent *curf = 0;
+    if (!g_store_ok)
+        return;
+    p = kv_get("bgsync", &len);
+    if (!p || len <= 0)
+        return;
+    g_bgsync_dirty = 1;
+    if (len >= (int)sizeof buf)
+        len = (int)sizeof buf - 1;
+    memcpy(buf, p, (unsigned long)len);
+    buf[len] = 0;
+    for (line = buf; line && *line; line = save) {
+        char *nl = strchr(line, '\n');
+        char *f[12];
+        int nf;
+        save = nl ? nl + 1 : 0;
+        if (nl)
+            *nl = 0;
+        nf = bgsync_split(line, f, 12);
+        if (nf >= 4 && f[0][0] == 'S') {
+            int i;
+            for (i = 0; i < BGSYNC_SYNC_MAX; i++)
+                if (!g_bgsync_tags[i].used)
+                    break;
+            if (i >= BGSYNC_SYNC_MAX)
+                continue;
+            memset(&g_bgsync_tags[i], 0,
+                   sizeof g_bgsync_tags[i]);
+            g_bgsync_tags[i].used = 1;
+            web_scopy(g_bgsync_tags[i].scope, f[1], 512);
+            web_scopy(g_bgsync_tags[i].tag, f[2], 96);
+            g_bgsync_tags[i].attempts = (int)bgsync_atou(f[3]);
+            g_bgsync_tags[i].next_ms = js_host_millis();
+            nsync++;
+        } else if (nf >= 4 && f[0][0] == 'P') {
+            int i;
+            for (i = 0; i < BGSYNC_PERIODIC_MAX; i++)
+                if (!g_bgsync_periodic[i].used)
+                    break;
+            if (i >= BGSYNC_PERIODIC_MAX)
+                continue;
+            memset(&g_bgsync_periodic[i], 0,
+                   sizeof g_bgsync_periodic[i]);
+            g_bgsync_periodic[i].used = 1;
+            web_scopy(g_bgsync_periodic[i].scope, f[1],
+                      512);
+            web_scopy(g_bgsync_periodic[i].tag, f[2], 96);
+            g_bgsync_periodic[i].interval_ms =
+                bgsync_atou(f[3]);
+            if (g_bgsync_periodic[i].interval_ms < 10000)
+                g_bgsync_periodic[i].interval_ms = 10000;
+            g_bgsync_periodic[i].next_ms =
+                js_host_millis() +
+                g_bgsync_periodic[i].interval_ms;
+            nperiodic++;
+        } else if (nf >= 3 && f[0][0] == 'B') {
+            int i;
+            for (i = 0; i < BGSYNC_BADGE_MAX; i++)
+                if (!g_bgsync_badges[i].used)
+                    break;
+            if (i >= BGSYNC_BADGE_MAX)
+                continue;
+            memset(&g_bgsync_badges[i], 0,
+                   sizeof g_bgsync_badges[i]);
+            g_bgsync_badges[i].used = 1;
+            web_scopy(g_bgsync_badges[i].origin, f[1],
+                      320);
+            g_bgsync_badges[i].count =
+                f[2][0] == '-' ? -1 : (int)bgsync_atou(f[2]);
+            nbadge++;
+        } else if (nf >= 10 && f[0][0] == 'F') {
+            int i;
+            curf = 0;
+            for (i = 0; i < BGSYNC_FETCH_MAX; i++)
+                if (!g_bgfetch[i].used)
+                    break;
+            if (i >= BGSYNC_FETCH_MAX)
+                continue;
+            curf = &g_bgfetch[i];
+            memset(curf, 0, sizeof *curf);
+            curf->used = 1;
+            web_scopy(curf->scope, f[1], 512);
+            web_scopy(curf->id, f[2], 96);
+            web_scopy(curf->title, f[3], 160);
+            curf->downloaded = bgsync_atou(f[4]);
+            curf->total = bgsync_atou(f[5]);
+            curf->result = (int)bgsync_atou(f[6]);
+            web_scopy(curf->reason, f[7], 32);
+            curf->nrec = (int)bgsync_atou(f[8]);
+            if (curf->nrec > BGSYNC_FETCH_REC_MAX)
+                curf->nrec = BGSYNC_FETCH_REC_MAX;
+            curf->card_show = (int)bgsync_atou(f[9]);
+            if (curf->result == 0) {
+                /* in flight at shutdown: stated
+                   failure/aborted, no resume */
+                curf->result = 2;
+                web_scopy(curf->reason, "aborted", 32);
+            }
+            nfetch++;
+        } else if (nf >= 6 && f[0][0] == 'R' && curf) {
+            int j;
+            for (j = 0; j < curf->nrec; j++)
+                if (!curf->rec[j].url[0])
+                    break;
+            if (j >= curf->nrec)
+                continue;
+            web_scopy(curf->rec[j].url, f[1], 512);
+            web_scopy(curf->rec[j].dl_name, f[2], 48);
+            curf->rec[j].got = (u32)bgsync_atou(f[3]);
+            curf->rec[j].total = (u32)bgsync_atou(f[4]);
+            curf->rec[j].done = (int)bgsync_atou(f[5]);
+            curf->rec[j].started = curf->rec[j].dl_name[0]
+                                       ? 1
+                                       : 0;
+        }
+    }
+    if (nsync || nperiodic || nbadge || nfetch) {
+        u_puts("UI LOAD bgsync sync=");
+        u_dec((u64)nsync);
+        u_puts(" periodic=");
+        u_dec((u64)nperiodic);
+        u_puts(" badges=");
+        u_dec((u64)nbadge);
+        u_puts(" fetches=");
+        u_dec((u64)nfetch);
         u_putc('\n');
     }
 }
@@ -75632,11 +76784,6 @@ static int dpip_tap(int tx, int ty)
     }
     return 1;
 }
-/* shade card geometry shared by draw + hit */
-#define NOTIF_CARD_Y0 460
-#define NOTIF_CARD_PITCH 216
-#define NOTIF_CARD_H 196
-#define NOTIF_CARD_MAX_SHOW 4
 static int notif_visible_ids(int *ids, int max)
 {
     int i, n = 0;
@@ -79454,14 +80601,26 @@ static void draw_shade(void)
         draw_text(240, 380, 2, PX(239, 68, 68), cnt);
     }
     /* MSESSION-S1: media card above notification
-       cards (they shift one pitch, max 3 shown) */
-    if (ms_card_source()) {
-        g_notif_card_y0 = MS_SHADE_Y + MS_SHADE_H + 20;
-        g_notif_card_max = 3;
-        ms_draw_card(MS_SHADE_Y, MS_SHADE_H);
-    } else {
-        g_notif_card_y0 = NOTIF_CARD_Y0;
+       cards (they shift one pitch, max 3 shown);
+       BGSYNC-S1: bgfetch progress card likewise */
+    {
+        int y = NOTIF_CARD_Y0;
         g_notif_card_max = NOTIF_CARD_MAX_SHOW;
+        if (ms_card_source()) {
+            ms_draw_card(MS_SHADE_Y, MS_SHADE_H);
+            y = MS_SHADE_Y + MS_SHADE_H + 20;
+            g_notif_card_max = 3;
+        }
+        if (bgsync_card_idx() >= 0) {
+            bgsync_card_y = y;
+            bgsync_draw_card(y);
+            y += NOTIF_CARD_PITCH;
+            if (g_notif_card_max > 2)
+                g_notif_card_max = 3;
+            else
+                g_notif_card_max = 2;
+        }
+        g_notif_card_y0 = y;
     }
     notif_draw_cards();
     fill_round_rect(UI_W / 2 - 70, 1360, 140, 12, 6,
@@ -85672,6 +86831,8 @@ void ui_main(const void *dtb_ptr)
                       (no-op without the keys) */
     notif_load_all(); /* NOTIF-S1: permissions + SW
                          notifications (kv "notif") */
+    bgsync_load_all(); /* BGSYNC-S1: sync/periodic tags,
+                          badges, fetches (kv "bgsync") */
     clip_load_all(); /* CLIP-S1: clipboard text + read
                         permissions (kv "clip") */
     cred_load_all(); /* CRED-S1: password credentials +
@@ -86363,6 +87524,8 @@ void ui_main(const void *dtb_ptr)
                                 MS_SHADE_H)) {
                     draw_shade();
                     present();
+                } else if (bgsync_shade_hit(tx, ty)) {
+                    close_shade();
                 } else if (!notif_shade_hit(tx, ty))
                     close_shade();
             }
@@ -86485,6 +87648,8 @@ void ui_main(const void *dtb_ptr)
            location.href navigates for real. */
         notif_sw_pump(); /* NOTIF-S1: SW notification
                             click/close delivery */
+        bgsync_pump(); /* BGSYNC-S1: sync/periodic dispatch
+                          + bgfetch chunk advance */
         { /* MSESSION-S1: system media buttons + DPIP
              close reach the page from shade/lock too */
             extern void msession_tick(void);
@@ -86537,7 +87702,9 @@ void ui_main(const void *dtb_ptr)
             draw_lock();
             present();
         } else if (g_state == STATE_SHADE &&
-                   ss != last_sec && ms_card_source()) {
+                   ss != last_sec &&
+                   (ms_card_source() ||
+                    bgsync_card_idx() >= 0)) {
             /* MSESSION-S1: media card progress tick */
             last_sec = ss;
             draw_shade();

@@ -46217,6 +46217,318 @@ log("ready");
 </script></body></html>
 """
 
+# BGSYNC-S1 fixture: Background Sync / Periodic Sync /
+# Background Fetch / Badging subset.
+# /bgsync.html main (SW + manifest, link-driven legs),
+# /bgsync-demo.html video demo, /bgsync-sw.js worker,
+# /bgsync-file.bin 96 KiB pattern (Range), /bgsync-slow.bin
+# same with per-request sleep (abort leg), /bgsync-ping
+# sync-handler fetch target.  Pattern bytes avoid NUL so
+# the text-materialized responseReady body checksums.
+BGSYNC_FILE = bytes(32 + (i % 95) for i in range(96 * 1024))
+BGSYNC_SW_JS = """self.addEventListener("install",function(e){
+ e.waitUntil(self.skipWaiting());});
+self.addEventListener("activate",function(e){
+ e.waitUntil(self.clients.claim());});
+self.addEventListener("fetch",function(e){});
+var retrySeen = 0;
+self.addEventListener("sync",function(e){
+ console.log("BGSW sync tag="+e.tag+
+  " lastChance="+e.lastChance);
+ if (e.tag === "retry" && retrySeen++ === 0) {
+  e.waitUntil(Promise.reject(new Error("try again")));
+  return;
+ }
+ e.waitUntil(fetch("/bgsync-ping?tag="+e.tag).then(
+  function(r){ console.log("BGSW ping tag="+e.tag+
+   " status="+r.status); }));
+});
+self.addEventListener("periodicsync",function(e){
+ console.log("BGSW periodicsync tag="+e.tag);
+ e.waitUntil(fetch("/bgsync-ping?tag=periodic").then(
+  function(r){ console.log("BGSW ping tag=periodic"+
+   " status="+r.status); }));
+});
+function bglog(kind, e) {
+ var r = e.registration;
+ console.log("BGSW "+kind+" id="+r.id+
+  " result="+r.result+" reason="+r.failureReason+
+  " downloaded="+r.downloaded+" total="+r.total);
+}
+self.addEventListener("backgroundfetchsuccess",
+ function(e){ bglog("bgfetchsuccess", e);
+  e.waitUntil(e.registration.records().then(
+   function(recs){
+    console.log("BGSW records n="+recs.length+
+     " url="+recs[0].request.url); })); });
+self.addEventListener("backgroundfetchfail",
+ function(e){ bglog("bgfetchfail", e); });
+self.addEventListener("backgroundfetchabort",
+ function(e){ bglog("bgfetchabort", e); });
+self.addEventListener("backgroundfetchclick",
+ function(e){ bglog("bgfetchclick", e); });
+"""
+BGSYNC_MANIFEST = """{
+ "name": "BgSync Demo App",
+ "short_name": "BgSync",
+ "start_url": "/bgsync.html",
+ "scope": "/",
+ "display": "standalone",
+ "theme_color": "#10b981",
+ "background_color": "#0d1126",
+ "icons": [
+  {"src": "/pwa-icon-192.png", "sizes": "192x192",
+   "type": "image/png", "purpose": "any"},
+  {"src": "/pwa-icon-512.png", "sizes": "512x512",
+   "type": "image/png", "purpose": "any maskable"}
+ ]
+}
+"""
+BGSYNC_DEMO_MANIFEST = BGSYNC_MANIFEST.replace(
+    '"/bgsync.html"', '"/bgsync-demo.html"')
+BGSYNC_PAGE_JS = """
+var reg = null, bipEvent = null;
+function log(s) { console.log("BGSYNC " + s); }
+function ck(n, c) { log(n + "=" + (c ? "ok" : "FAIL")); }
+function out(s) {
+  document.getElementById("out").textContent = s;
+}
+window.addEventListener("beforeinstallprompt",
+  function (e) {
+    e.preventDefault();
+    bipEvent = e;
+    log("bip=ok");
+  });
+window.addEventListener("appinstalled", function () {
+  log("appinstalled=ok");
+  out("installed");
+});
+function on(id, fn) {
+  document.getElementById(id).addEventListener(
+    "click", function (e) {
+      if (e.preventDefault) e.preventDefault();
+      try { fn(); } catch (err) { log(id + "-exc=" + err); }
+    });
+}
+on("inst", function () {
+  if (!bipEvent) { log("prompt-nobip=FAIL"); return; }
+  bipEvent.prompt();
+  bipEvent.userChoice.then(function (c) {
+    log("choice=" + c.outcome);
+  });
+});
+on("sync", function () {
+  reg.sync.register("outbox").then(function () {
+    log("sync-registered=ok");
+    return reg.sync.register("retry");
+  }).then(function () {
+    return reg.sync.getTags();
+  }).then(function (tags) {
+    log("sync-tags=" + tags.join(","));
+    out("sync registered");
+  }, function (err) { log("sync-err=" + err.name); });
+});
+on("periodic", function () {
+  reg.periodicSync.register("news",
+    { minInterval: 1000 }).then(function () {
+    log("periodic-registered=ok");
+    return reg.periodicSync.getTags();
+  }).then(function (tags) {
+    log("periodic-tags=" + tags.join(","));
+    out("periodic registered");
+  }, function (err) {
+    log("periodic-err=" + err.name);
+  });
+});
+on("fetch", function () {
+  var prog = 0;
+  reg.backgroundFetch.fetch("file1",
+    ["/bgsync-file.bin"],
+    { title: "Bg File", downloadTotal: 200000 })
+  .then(function (r) {
+    log("fetch-started id=" + r.id + " result=[" +
+        r.result + "]");
+    out("downloading...");
+    r.addEventListener("progress", function () {
+      prog++;
+      log("progress n=" + prog + " downloaded=" +
+          r.downloaded + " total=" + r.total);
+      out("downloaded " + r.downloaded + "/" + r.total);
+    });
+    var iv = setInterval(function () {
+      if (r.result) {
+        clearInterval(iv);
+        log("fetch-result=" + r.result + " reason=[" +
+            r.failureReason + "] downloaded=" +
+            r.downloaded + " total=" + r.total +
+            " prog=" + prog);
+        ck("fetch-prog", prog >= 3);
+        ck("fetch-bytes", r.downloaded === 98304 &&
+           r.total === 98304);
+        out("download " + r.result);
+        r.records().then(function (recs) {
+          ck("records", recs.length === 1);
+          return recs[0].responseReady;
+        }).then(function (resp) {
+          ck("resp-status", resp.status === 200);
+          return resp.text();
+        }).then(function (txt) {
+          var sum = 0, i;
+          for (i = 0; i < txt.length; i++)
+            sum += txt.charCodeAt(i);
+          log("body len=" + txt.length + " sum=" + sum);
+          ck("body", txt.length === 98304 &&
+             sum === 7765239);
+        }, function (err) {
+          log("records-err=" + err.name);
+        });
+      }
+    }, 300);
+  }, function (err) { log("fetch-err=" + err.name); });
+});
+on("fetchfail", function () {
+  reg.backgroundFetch.fetch("toobig",
+    ["/bgsync-file.bin"], { downloadTotal: 1000 })
+  .then(function (r) {
+    var iv = setInterval(function () {
+      if (r.result) {
+        clearInterval(iv);
+        log("toobig-result=" + r.result + " reason=" +
+            r.failureReason);
+        ck("toobig", r.result === "failure" &&
+           r.failureReason ===
+             "download-total-exceeded");
+        reg.backgroundFetch.fetch("missing",
+          ["/bgsync-404.bin"], {}).then(function (r2) {
+          var iv2 = setInterval(function () {
+            if (r2.result) {
+              clearInterval(iv2);
+              log("missing-result=" + r2.result +
+                  " reason=" + r2.failureReason);
+              ck("missing", r2.result === "failure" &&
+                 r2.failureReason === "bad-status");
+              out("fail legs done");
+            }
+          }, 300);
+        });
+      }
+    }, 300);
+  }, function (err) {
+    log("fetchfail-err=" + err.name);
+  });
+});
+on("fetchabort", function () {
+  reg.backgroundFetch.fetch("slow1",
+    ["/bgsync-slow.bin"], { title: "Slow File" })
+  .then(function (r) {
+    log("slow-started id=" + r.id);
+    setTimeout(function () {
+      r.abort().then(function (was) {
+        log("abort-was=" + was);
+        var iv = setInterval(function () {
+          if (r.result) {
+            clearInterval(iv);
+            log("slow-result=" + r.result +
+                " reason=" + r.failureReason +
+                " downloaded=" + r.downloaded);
+            ck("abort", r.result === "failure" &&
+               r.failureReason === "aborted" &&
+               r.downloaded < 98304);
+            out("aborted");
+          }
+        }, 300);
+      });
+    }, 700);
+  }, function (err) {
+    log("fetchabort-err=" + err.name);
+  });
+});
+on("badge", function () {
+  navigator.setAppBadge(7).then(function () {
+    log("badge-set=ok");
+    out("badge 7");
+  }, function (err) { log("badge-err=" + err.name); });
+});
+on("badgeclear", function () {
+  navigator.clearAppBadge().then(function () {
+    log("badge-cleared=ok");
+    out("badge cleared");
+  }, function (err) { log("badge-err=" + err.name); });
+});
+on("check", function () {
+  reg.sync.getTags().then(function (tags) {
+    log("check-sync-tags=[" + tags.join(",") + "]");
+    return reg.periodicSync.getTags();
+  }).then(function (tags) {
+    log("check-periodic-tags=[" + tags.join(",") + "]");
+    return reg.backgroundFetch.getIds();
+  }).then(function (ids) {
+    log("check-ids=[" + ids.join(",") + "]");
+    return reg.backgroundFetch.get("file1");
+  }).then(function (r) {
+    log("check-file1=" + (r ? r.result + " " +
+        r.downloaded + "/" + r.total : "none"));
+    return navigator.permissions.query(
+      { name: "background-sync" });
+  }).then(function (p) {
+    log("perm-sync=" + p.state);
+    return navigator.permissions.query(
+      { name: "periodic-background-sync" });
+  }).then(function (p) {
+    log("perm-periodic=" + p.state);
+    out("checked");
+  }, function (err) { log("check-err=" + err.name); });
+});
+if (navigator.serviceWorker) {
+  navigator.serviceWorker.register("/bgsync-sw.js")
+  .then(function (r) {
+    reg = r;
+    log("sw=ok scope=" + r.scope);
+    ck("api-sync", !!r.sync &&
+       typeof r.sync.register === "function" &&
+       typeof r.sync.getTags === "function");
+    ck("api-periodic", !!r.periodicSync &&
+       typeof r.periodicSync.register === "function" &&
+       typeof r.periodicSync.unregister ===
+         "function");
+    ck("api-bgfetch", !!r.backgroundFetch &&
+       typeof r.backgroundFetch.fetch === "function" &&
+       typeof r.backgroundFetch.get === "function" &&
+       typeof r.backgroundFetch.getIds === "function");
+    ck("api-badge",
+       typeof navigator.setAppBadge === "function" &&
+       typeof navigator.clearAppBadge === "function");
+    out("ready");
+  }, function (err) { log("sw-err=" + err.name); });
+} else {
+  log("sw=FAIL");
+}
+"""
+BGSYNC_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>BgSync Page</title>
+<link rel="manifest" href="/bgsync.webmanifest">
+</head>
+<body>
+<h1>BGSYNC DEMO</h1>
+<p id="out">waiting</p>
+<p><a id="sync" href="/bgsync.html">Register Sync</a></p>
+<p><a id="periodic" href="/bgsync.html">Periodic</a></p>
+<p><a id="fetch" href="/bgsync.html">Start Fetch</a></p>
+<p><a id="fetchfail" href="/bgsync.html">Fetch Fail</a></p>
+<p><a id="fetchabort" href="/bgsync.html">Fetch Abort</a></p>
+<p><a id="badge" href="/bgsync.html">Set Badge</a></p>
+<p><a id="badgeclear" href="/bgsync.html">Clear Badge</a></p>
+<p><a id="inst" href="/bgsync.html">Install App</a></p>
+<p><a id="check" href="/bgsync.html">Check State</a></p>
+<script>
+""" + BGSYNC_PAGE_JS + """
+</script></body></html>
+"""
+BGSYNC_DEMO_PAGE = BGSYNC_PAGE.replace(
+    "/bgsync.webmanifest", "/bgsync-demo.webmanifest")
+
+
 # RTC-S3: /rtcmedia.html fixture + demo page.
 # WebRTC audio/video tracks: addTrack (simulated
 # camera/mic + canvas.captureStream), SDP m=audio/
@@ -46733,6 +47045,8 @@ ROUTES = {
 
     "/record.html": (200, RECORD_PAGE),
     "/record-demo.html": (200, RECORD_DEMO),
+    "/bgsync.html": (200, BGSYNC_PAGE),
+    "/bgsync-demo.html": (200, BGSYNC_DEMO_PAGE),
     "/rtcmedia.html": (200, RTCMEDIA_PAGE),
     "/rtcmedia-demo.html": (200, RTCMEDIA_DEMO),
     "/serial-demo.html": (200, SERIAL_DEMO),
@@ -46787,6 +47101,8 @@ class Handler(BaseHTTPRequestHandler):
             "/dl2norange.bin": DL2_NORANGE,
             "/dl2slow.bin": DL2_SLOW,
             "/dl2name": DL2_NAME_BODY,
+            "/bgsync-file.bin": BGSYNC_FILE,
+            "/bgsync-slow.bin": BGSYNC_FILE,
         }
         body = bodies[path]
         rng = self.headers.get("Range") or "-"
@@ -46830,6 +47146,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
         if path == "/dl2slow.bin" and start is not None:
             time.sleep(0.5)
+        if path == "/bgsync-slow.bin" and start is not None:
+            time.sleep(0.35)
         if start is not None and start >= len(body):
             line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
                     f"WEBTEST GET {self.path} -> 416 "
@@ -47079,6 +47397,9 @@ class Handler(BaseHTTPRequestHandler):
                     "/notif-sw.js",
                     "/notif-icon.png",
                     "/notif-badge.png",
+                    "/bgsync.webmanifest",
+                    "/bgsync-demo.webmanifest",
+                    "/bgsync-sw.js",
                     "/clip.webmanifest"):
             body, ctype = {
                 "/pwa.webmanifest":
@@ -47113,6 +47434,15 @@ class Handler(BaseHTTPRequestHandler):
                 "/clip.webmanifest":
                     (CLIP_MANIFEST.encode(),
                      "application/manifest+json"),
+                "/bgsync.webmanifest":
+                    (BGSYNC_MANIFEST.encode(),
+                     "application/manifest+json"),
+                "/bgsync-demo.webmanifest":
+                    (BGSYNC_DEMO_MANIFEST.encode(),
+                     "application/manifest+json"),
+                "/bgsync-sw.js":
+                    (BGSYNC_SW_JS.encode(),
+                     "application/javascript"),
             }[path]
             self._log(200)
             self.send_response(200)
@@ -47583,8 +47913,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in ("/dl2big.bin", "/dl2huge.bin",
                     "/dl2cut.bin", "/dl2norange.bin",
-                    "/dl2slow.bin", "/dl2name"):
+                    "/dl2slow.bin", "/dl2name",
+                    "/bgsync-file.bin", "/bgsync-slow.bin"):
             self._dl2(path)
+            return
+        if path == "/bgsync-ping":
+            self._log(200)
+            raw = b"pong"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length",
+                             str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
             return
         if path == "/dlbig.bin":
             # DL-S1: over the 64 KiB store cap - the

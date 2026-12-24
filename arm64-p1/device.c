@@ -901,7 +901,11 @@ dev_perm_states[] = {
     { "midi", "prompt" },       /* MIDI-S1: virtual
                                    ports; sysex state
                                    live below */
-    { "background-sync", "denied" },
+    { "background-sync", "granted" }, /* BGSYNC-S1:
+                                          secure-only,
+                                          live below */
+    { "periodic-background-sync", "granted" },
+                                          /* BGSYNC-S1 */
     { "storage-access", "prompt" },
     { "window-management", "prompt" },
     { "local-fonts", "prompt" },
@@ -1004,6 +1008,15 @@ static JSValue dev_perm_query(JSContext *ctx,
                 } else
                     state = "granted";
             }
+            /* BGSYNC-S1: background-sync and
+               periodic-background-sync are granted in a
+               secure context (no prompt UI, stated),
+               denied outside one */
+            if (!strcmp(name, "background-sync") ||
+                !strcmp(name,
+                        "periodic-background-sync"))
+                state = g_dev.secure ? "granted"
+                                     : "denied";
             st = JS_NewObject(ctx);
             dev_set_str(ctx, st, "name", name);
             dev_set_str(ctx, st, "state", state);
