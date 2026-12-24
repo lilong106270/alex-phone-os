@@ -23095,7 +23095,7 @@ void js_end_page(void)
    its live-page id at the discarded page first), then
    puts the foreground page back. */
 #define JS_LIVE_SLOTS 2
-#define JS_LIVE_BLOB (1536 * 1024) /* HOUDINI-S1: +houdini table overflowed 1280K (tabs2 "live blob too small"); ANIMAPI-S1: anim
+#define JS_LIVE_BLOB (2048 * 1024) /* RECORD-S1: record table (embedded encoders) overflowed 1536K, tabs2 "live blob too small"; HOUDINI-S1: +houdini table overflowed 1280K (tabs2 "live blob too small"); ANIMAPI-S1: anim
                                       tables join */
 struct js_live_ent {
     void *ptr;
