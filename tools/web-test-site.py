@@ -35565,8 +35565,9 @@ async function main(){
    typeof RTCIceCandidate==="function");
  var pcA=new RTCPeerConnection();
  var pcB=new RTCPeerConnection();
- ok("nomedia",typeof pcA.addTrack==="undefined"&&
-   typeof pcA.addTransceiver==="undefined");
+ ok("media-api",typeof pcA.addTrack==="function"&&
+   typeof pcA.addTransceiver==="function"&&
+   typeof pcA.getStats==="function");
  var candA=[],candB=[],endA=false;
  pcA.onicecandidate=function(e){
    if(e.candidate)candA.push(e.candidate);else endA=true;};
@@ -46216,6 +46217,356 @@ log("ready");
 </script></body></html>
 """
 
+# RTC-S3: /rtcmedia.html fixture + demo page.
+# WebRTC audio/video tracks: addTrack (simulated
+# camera/mic + canvas.captureStream), SDP m=audio/
+# m=video, RTP/SRTP, receiver decode to <video
+# srcObject>, ontrack, replaceTrack, getStats.
+# Loopback pair in one page; TURN/public ICE not
+# done (stated).  All English (no new glyphs).
+RTCMEDIA_PAGE = r"""<!DOCTYPE html>
+<html><head><title>RTC Media Page</title></head>
+<body><h1>RTC S3 MEDIA</h1><p id="out">rtc media fixture</p>
+<canvas id="cv" width="320" height="240"></canvas>
+<video id="local" width="320" height="240" muted></video>
+<video id="remote" width="320" height="240"></video>
+<p><a id="call" href="/rtcmedia.html">Start Call</a></p>
+<script>
+function log(s) { console.log("RTCM " + s); }
+function ck(name, cond) {
+  log(name + "=" + (cond ? "ok" : "FAIL"));
+}
+function sleep(ms) {
+  return new Promise(function (r) { setTimeout(r, ms); });
+}
+async function waitFor(fn, ms) {
+  var t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    var v = null;
+    try { v = await fn(); } catch (e) { v = null; }
+    if (v) return v;
+    await sleep(200);
+  }
+  return null;
+}
+function loadLeg() {
+  var pc = new RTCPeerConnection();
+  ck("api", typeof pc.addTrack === "function" &&
+     typeof pc.addTransceiver === "function" &&
+     typeof pc.getSenders === "function" &&
+     typeof pc.getReceivers === "function" &&
+     typeof pc.getTransceivers === "function" &&
+     typeof pc.removeTrack === "function" &&
+     typeof pc.getStats === "function" &&
+     "ontrack" in pc);
+  var e1 = null;
+  try { pc.addTrack({}); } catch (e) { e1 = e; }
+  ck("addtrack-bad", !!e1);
+  var e2 = null;
+  try { pc.addTransceiver("data"); } catch (e) { e2 = e; }
+  ck("transceiver-bad-kind", !!e2);
+  var tr = pc.addTransceiver("video",
+    { direction: "recvonly" });
+  ck("transceiver-recvonly", !!tr &&
+     tr.direction === "recvonly" &&
+     tr.currentDirection === null &&
+     !!tr.sender && !!tr.receiver &&
+     tr.sender.track === null &&
+     pc.getTransceivers().length === 1 &&
+     pc.getSenders().length === 1 &&
+     pc.getReceivers().length === 1);
+  pc.close();
+  log("ready");
+}
+async function statsOf(pc) {
+  var m = await pc.getStats();
+  var out = { vout: null, aout: null, vin: null,
+              ain: null, pair: null, codecs: 0 };
+  m.forEach(function (v) {
+    if (v.type === "outbound-rtp" && v.kind === "video")
+      out.vout = v;
+    if (v.type === "outbound-rtp" && v.kind === "audio")
+      out.aout = v;
+    if (v.type === "inbound-rtp" && v.kind === "video")
+      out.vin = v;
+    if (v.type === "inbound-rtp" && v.kind === "audio")
+      out.ain = v;
+    if (v.type === "candidate-pair") out.pair = v;
+    if (v.type === "codec") out.codecs++;
+  });
+  return out;
+}
+async function startCall() {
+  var gum = { video: { width: 320, height: 240,
+                       frameRate: 10 },
+              audio: true };
+  var streamA = await navigator.mediaDevices
+    .getUserMedia(gum);
+  var streamB = await navigator.mediaDevices
+    .getUserMedia(gum);
+  ck("gum", streamA.getTracks().length === 2 &&
+     streamB.getTracks().length === 2);
+  var cv = document.getElementById("cv");
+  var cx = cv.getContext("2d");
+  cx.fillStyle = "#00c000";
+  cx.fillRect(0, 0, 320, 240);
+  cx.fillStyle = "#ffffff";
+  cx.fillRect(110, 70, 100, 100);
+  var canvasStream = cv.captureStream(10);
+  var pcA = new RTCPeerConnection();
+  var pcB = new RTCPeerConnection();
+  var tracksA = [], tracksB = [];
+  pcA.ontrack = function (e) { tracksA.push(e); };
+  pcB.ontrack = function (e) { tracksB.push(e); };
+  pcA.onicecandidate = function (e) {
+    if (e.candidate)
+      pcB.addIceCandidate(e.candidate);
+  };
+  pcB.onicecandidate = function (e) {
+    if (e.candidate)
+      pcA.addIceCandidate(e.candidate);
+  };
+  var dcB = null, msgB = "", msgA = "";
+  pcB.ondatachannel = function (e) {
+    dcB = e.channel;
+    dcB.onmessage = function (m) {
+      msgB = m.data;
+      dcB.send("pong-media");
+    };
+  };
+  var dcA = pcA.createDataChannel("chat");
+  dcA.onmessage = function (m) { msgA = m.data; };
+  var sendersA = streamA.getTracks().map(function (t) {
+    return pcA.addTrack(t, streamA);
+  });
+  streamB.getTracks().forEach(function (t) {
+    pcB.addTrack(t, streamB);
+  });
+  ck("senders", pcA.getSenders().length === 2 &&
+     pcB.getSenders().length === 2 &&
+     sendersA[0].track === streamA.getVideoTracks()[0] &&
+     typeof sendersA[0].replaceTrack === "function" &&
+     typeof sendersA[0].getStats === "function");
+  document.getElementById("local").srcObject = streamA;
+  var offer = await pcA.createOffer();
+  ck("offer-sdp", offer.sdp.indexOf("m=video") >= 0 &&
+     offer.sdp.indexOf("m=audio") >= 0 &&
+     offer.sdp.indexOf("m=application") >= 0 &&
+     offer.sdp.indexOf("VP8/90000") >= 0 &&
+     offer.sdp.indexOf("opus/48000") >= 0 &&
+     offer.sdp.indexOf("a=rtcp-mux") >= 0 &&
+     offer.sdp.indexOf("a=ssrc:") >= 0 &&
+     offer.sdp.indexOf("a=msid:") >= 0 &&
+     offer.sdp.indexOf("UDP/TLS/RTP/SAVPF") >= 0 &&
+     offer.sdp.indexOf("a=group:BUNDLE 0") >= 0);
+  await pcA.setLocalDescription(offer);
+  await pcB.setRemoteDescription(offer);
+  var answer = await pcB.createAnswer();
+  ck("answer-sdp", answer.sdp.indexOf("m=video") >= 0 &&
+     answer.sdp.indexOf("m=audio") >= 0 &&
+     answer.sdp.indexOf("a=sendrecv") >= 0);
+  await pcB.setLocalDescription(answer);
+  await pcA.setRemoteDescription(answer);
+  ck("directions",
+     pcA.getTransceivers()[0].currentDirection ===
+       "sendrecv" &&
+     pcB.getTransceivers()[0].currentDirection ===
+       "sendrecv");
+  var connected = await waitFor(function () {
+    return pcA.iceConnectionState === "connected" ||
+           pcA.iceConnectionState === "completed";
+  }, 30000);
+  ck("connected", !!connected);
+  var gotTracks = await waitFor(function () {
+    return tracksA.length >= 2 && tracksB.length >= 2;
+  }, 30000);
+  ck("ontrack", !!gotTracks &&
+     tracksB[0].track.kind !== tracksB[1].track.kind &&
+     tracksB[0].streams.length === 1 &&
+     !!tracksB[0].receiver &&
+     !!tracksB[0].transceiver);
+  var remoteStream = null;
+  tracksB.forEach(function (e) {
+    if (e.track.kind === "video")
+      remoteStream = e.streams[0];
+  });
+  var remoteEl = document.getElementById("remote");
+  remoteEl.srcObject = remoteStream;
+  ck("srcobject", remoteEl.srcObject === remoteStream);
+  var mediaOk = await waitFor(async function () {
+    var sa = await statsOf(pcA);
+    var sb = await statsOf(pcB);
+    return sa.vin && sb.vin && sa.ain && sb.ain &&
+      sa.vin.framesDecoded >= 10 &&
+      sb.vin.framesDecoded >= 10 &&
+      sa.ain.totalSamplesReceived >= 4800 &&
+      sb.ain.totalSamplesReceived >= 4800;
+  }, 60000);
+  ck("media-flow", !!mediaOk);
+  var sa = await statsOf(pcA);
+  var sb = await statsOf(pcB);
+  ck("stats-video", !!sa.vout && !!sb.vin &&
+     sa.vout.packetsSent > 0 && sa.vout.bytesSent > 0 &&
+     sa.vout.framesEncoded >= 10 &&
+     sb.vin.packetsReceived > 0 &&
+     sb.vin.bytesReceived > 0 &&
+     sb.vin.framesDecoded >= 10);
+  ck("stats-audio", !!sa.aout && !!sb.ain &&
+     sa.aout.packetsSent > 10 &&
+     sb.ain.packetsReceived > 10 &&
+     sb.ain.totalSamplesReceived >= 4800 &&
+     sb.ain.audioLevel > 0.01);
+  ck("stats-pair-codec", !!sa.pair &&
+     sa.pair.state === "succeeded" &&
+     sa.pair.bytesSent > 0 && sa.pair.bytesReceived > 0 &&
+     sa.codecs >= 2);
+  var sStats = await sendersA[0].getStats();
+  var sHas = false;
+  sStats.forEach(function (v) {
+    if (v.type === "outbound-rtp") sHas = true;
+  });
+  var rStats = await pcB.getReceivers()[0].getStats();
+  var rHas = false;
+  rStats.forEach(function (v) {
+    if (v.type === "inbound-rtp") rHas = true;
+  });
+  ck("sender-receiver-stats", sHas && rHas);
+  var dcOk = await waitFor(function () {
+    if (dcA.readyState === "open" && !msgB)
+      dcA.send("ping-media");
+    return msgB === "ping-media" &&
+           msgA === "pong-media";
+  }, 30000);
+  ck("datachannel-coexist", !!dcOk);
+  /* replaceTrack: camera -> canvas */
+  var before = (await statsOf(pcB)).vin.framesDecoded;
+  var vSender = sendersA.filter(function (s) {
+    return s.track && s.track.kind === "video";
+  })[0];
+  await vSender.replaceTrack(
+    canvasStream.getVideoTracks()[0]);
+  ck("replace-track",
+     vSender.track ===
+       canvasStream.getVideoTracks()[0]);
+  var replaced = await waitFor(async function () {
+    var s2 = await statsOf(pcB);
+    return s2.vin &&
+      s2.vin.framesDecoded >= before + 5;
+  }, 60000);
+  ck("replace-flow", !!replaced);
+  var e3 = null;
+  try {
+    await vSender.replaceTrack(
+      streamA.getAudioTracks()[0]);
+  } catch (e) { e3 = e; }
+  ck("replace-kind-mismatch", !!e3 &&
+     e3.name === "InvalidModificationError");
+  document.getElementById("out").textContent =
+    "call live frames=" +
+    (await statsOf(pcB)).vin.framesDecoded;
+  log("call-live");
+  await sleep(3000);
+  var remoteTrack = tracksB[0].track;
+  pcA.close();
+  pcB.close();
+  ck("close-ended", remoteTrack.readyState === "ended");
+  log("call-done");
+}
+document.getElementById("call").addEventListener("click", function (e) {
+  e.preventDefault();
+  startCall().catch(function (err) {
+    log("exc=" + err);
+    log("call-done");
+  });
+});
+loadLeg();
+</script>
+</body></html>
+"""
+
+RTCMEDIA_DEMO = r"""<!DOCTYPE html>
+<html><head><title>RTC Media Demo</title></head>
+<body style="background:#0b1220;color:#ffffff">
+<h1>WebRTC Call</h1>
+<p>Simulated camera + microphone, loopback pair,
+VP8 + Opus over SRTP</p>
+<video id="local" width="320" height="240" muted></video>
+<video id="remote" width="320" height="240"></video>
+<p id="out" style="font-size:36px">tap Start Call</p>
+<p><a id="call" href="/rtcmedia-demo.html"
+   style="font-size:44px;color:#7dd3fc">Start Call</a></p>
+<script>
+function log(s) { console.log("RTCM " + s); }
+function sleep(ms) {
+  return new Promise(function (r) { setTimeout(r, ms); });
+}
+async function startCall() {
+  var out = document.getElementById("out");
+  var gum = { video: { width: 320, height: 240,
+                       frameRate: 10 },
+              audio: true };
+  var streamA = await navigator.mediaDevices
+    .getUserMedia(gum);
+  var streamB = await navigator.mediaDevices
+    .getUserMedia(gum);
+  document.getElementById("local").srcObject = streamA;
+  var pcA = new RTCPeerConnection();
+  var pcB = new RTCPeerConnection();
+  pcB.ontrack = function (e) {
+    if (e.track.kind === "video")
+      document.getElementById("remote").srcObject =
+        e.streams[0];
+  };
+  pcA.onicecandidate = function (e) {
+    if (e.candidate) pcB.addIceCandidate(e.candidate);
+  };
+  pcB.onicecandidate = function (e) {
+    if (e.candidate) pcA.addIceCandidate(e.candidate);
+  };
+  streamA.getTracks().forEach(function (t) {
+    pcA.addTrack(t, streamA);
+  });
+  streamB.getTracks().forEach(function (t) {
+    pcB.addTrack(t, streamB);
+  });
+  var offer = await pcA.createOffer();
+  await pcA.setLocalDescription(offer);
+  await pcB.setRemoteDescription(offer);
+  var answer = await pcB.createAnswer();
+  await pcB.setLocalDescription(answer);
+  await pcA.setRemoteDescription(answer);
+  out.textContent = "connecting...";
+  log("demo-connecting");
+  for (var i = 0; i < 40; i++) {
+    await sleep(1000);
+    var m = await pcB.getStats();
+    var frames = 0, samples = 0;
+    m.forEach(function (v) {
+      if (v.type === "inbound-rtp" &&
+          v.kind === "video")
+        frames = v.framesDecoded;
+      if (v.type === "inbound-rtp" &&
+          v.kind === "audio")
+        samples = v.totalSamplesReceived;
+    });
+    out.textContent = "live video frames " + frames +
+      " audio samples " + samples;
+    if (frames >= 20 && i > 12) break;
+  }
+  log("demo-done");
+}
+document.getElementById("call").addEventListener("click", function (e) {
+  e.preventDefault();
+  startCall().catch(function (err) {
+    log("demo-exc=" + err);
+    log("demo-done");
+  });
+});
+log("demo-ready");
+</script>
+</body></html>
+"""
+
 ROUTES = {
     "/": (200, INDEX),
     "/media.html": (200, MEDIA),
@@ -46379,8 +46730,11 @@ ROUTES = {
     "/serial.html": (200, SERIAL_PAGE),
     "/encoder.html": (200, ENCODER_PAGE),
     "/encoder-demo.html": (200, ENCODER_DEMO),
+
     "/record.html": (200, RECORD_PAGE),
     "/record-demo.html": (200, RECORD_DEMO),
+    "/rtcmedia.html": (200, RTCMEDIA_PAGE),
+    "/rtcmedia-demo.html": (200, RTCMEDIA_DEMO),
     "/serial-demo.html": (200, SERIAL_DEMO),
     "/notif-demo.html": (200, NOTIF_DEMO),
     "/pwa.html": (200, PWA_PAGE),

@@ -1,9 +1,11 @@
-/* RTC-S1: WebRTC DataChannel subset (BUILD_UI only).
+/* RTC-S1 + RTC-S3: WebRTC DataChannel + media tracks
+ * subset (BUILD_UI only).
  *
  * What is real here, end to end, in the guest:
- *   - SDP offer/answer generation + parsing for a single
- *     m=application section (ice-ufrag/pwd, fingerprint,
- *     setup, mid, sctp-port, max-message-size, candidates).
+ *   - SDP offer/answer generation + parsing:
+ *     m=application (mid 0) + m=audio/m=video sections
+ *     (ice-ufrag/pwd, fingerprint, setup, mid, sctp-port,
+ *     max-message-size, candidates, rtpmap, ssrc, msid).
  *   - ICE (RFC 8445 subset): host candidates, srflx via a
  *     configured STUN server when UDP reaches it, candidate
  *     parsing (host/srflx/relay), connectivity checks with
@@ -15,9 +17,27 @@
  *     P-256 certificate generated per PeerConnection,
  *     fingerprint verified against the SDP, extended
  *     master secret, HelloVerifyRequest cookie.  Both
- *     client and server roles.  No SRTP: there are no
- *     media tracks in this subset (stated, not faked --
- *     addTrack/addTransceiver/getUserMedia are absent).
+ *     client and server roles.  use_srtp negotiated
+ *     (SRTP_AES128_CM_HMAC_SHA1_80).
+ *   - RTC-S3 media: addTrack/addTransceiver (VP8 video
+ *     PT96 + Opus audio PT111, bundle, rtcp-mux), SDP
+ *    m=audio/m=video sections, RTP packetization
+ *    (RFC 7741 VP8 descriptor subset / RFC 7587 Opus),
+ *    SRTP AES-CM + HMAC-SHA1-80 (RFC 3711, session keys
+ *    via RFC 5764 DTLS-SRTP exporter), SRTCP SR/RR/PLI,
+ *    receiver VP8 decode (shared ui.c decoder instance,
+ *    keyframe-reset; inter frames only continuing the
+ *    last stream - stated) + Opus decode to PCM stats,
+ *    ontrack, replaceTrack, getStats subset.  Sender
+ *    sources are the RECORD-S1 simulated camera/mic or
+ *    canvas.captureStream tracks; encoding reuses the
+ *    ENCODER-S1 intra-only VP8 / CELT-only Opus cores
+ *    (stated).  Remote audio is decoded and measured,
+ *    not played to the speaker (stated).  Renegotiation
+ *    after connect, simulcast, RTX/FEC, TURN relay and
+ *    real-public-network ICE are not done (stated);
+ *    addTrack after the first offer/answer needs a new
+ *     offer to take effect on the wire.
  *   - SCTP (RFC 4960 subset) over DTLS: INIT/INIT-ACK/
  *     COOKIE, DATA with fragmentation, SACK, retransmit,
  *     HEARTBEAT, stream reset (RE-CONFIG) for channel
@@ -41,7 +61,8 @@
  * environment-listed, never claimed (CHECKPOINT RTC-S1).
  *
  * Caps, stated: 4 PeerConnections/page, 4 data channels
- * per PC, message <= 8 KiB, SDP <= 4 KiB.
+ * per PC, 4 transceivers per PC, message <= 8 KiB,
+ * SDP <= 6 KiB, video <= 640x480.
  */
 #include <string.h>
 #include <stdlib.h>
@@ -54,6 +75,8 @@ typedef unsigned short u16;
 typedef unsigned int u32;
 typedef unsigned long long u64;
 #include "tls.h" /* sha256/prf/aes-gcm/x25519/p256 primitives */
+#include "encoder.h"   /* ENCODER-S1 VP8/Opus cores */
+#include "mediadec.h"  /* Opus packet decode */
 
 extern u64 js_host_millis(void);
 extern void js_host_marker(const char *text);
@@ -68,13 +91,44 @@ extern int js_host_rtc_udp_poll(int lport, unsigned *src,
                                 int *sport,
                                 unsigned char *buf, int cap);
 extern void js_host_rtc_rng(unsigned char *buf, int len);
+/* record.c track/stream bridges (RTC-S3) */
+extern int record_track_index(JSValue v);
+extern int record_stream_index(JSValue v);
+extern JSValue record_track_obj(JSContext *ctx, int idx);
+extern JSValue record_stream_obj(JSContext *ctx, int idx);
+extern int record_track_info(int idx, int *kind, int *w,
+    int *h, int *fps, int *enabled, int *ended,
+    int *source);
+extern const char *record_track_id(int idx);
+extern const char *record_stream_id(int idx);
+extern int record_track_frame_rgba(int idx, int frame_idx,
+    unsigned char *dst, int w, int h);
+extern int record_track_pcm(int idx, long sample0,
+    short *pcm, int frames);
+extern int record_remote_track_new(JSContext *ctx, int kind,
+    const char *label, int *stream_out);
+extern void record_remote_frame(int idx,
+    const unsigned short *rgb565, int stride_px, int w,
+    int h);
+extern void record_remote_pcm(int idx, const short *pcm,
+                              int frames);
+extern void record_remote_stats(int idx, long *frames,
+                                long *samples, double *rms);
+extern void record_track_end(JSContext *ctx, int idx);
+/* ui.c shared VP8 decoder (RTC-S3) */
+extern int rtc_vp8_decode(int owner,
+    const unsigned char *data, int len,
+    unsigned short *rgb565, int stride_px, int *w, int *h);
 
 #define RTC_MAXPC 4
 #define RTC_MAXCH 4
 #define RTC_MAXMSG 8192
-#define RTC_SDP_MAX 3072
-#define RTC_INBOX 12
+#define RTC_SDP_MAX 6144
+#define RTC_INBOX 24
 #define RTC_DGRAM_MAX 1500
+#define RTC_MAXTR 4    /* transceivers per PC */
+#define RTC_PT_VIDEO 96
+#define RTC_PT_AUDIO 111
 
 static u16 get16(const u8 *p) { return (u16)((p[0] << 8) | p[1]); }
 static u32 get32(const u8 *p)
@@ -200,6 +254,102 @@ static void hmac_sha1(const u8 *key, int klen, const u8 *msg,
     for (i = 0; i < 64; i++) pad[i] = k0[i] ^ 0x5c;
     sha1_init(&c); sha1_update(&c, pad, 64);
     sha1_update(&c, out, 20); sha1_final(&c, out);
+}
+
+/* ---------- SRTP (RFC 3711) primitives ----------
+ * AES-128 Counter Mode + HMAC-SHA1-80, the
+ * SRTP_AES128_CM_HMAC_SHA1_80 profile negotiated via
+ * DTLS use_srtp.  Session-key KDF verified against
+ * the RFC 3711 Appendix B.3 vectors on the host
+ * (master E1F97A0D.../salt 0EC675AD... ->
+ * enc C61E7A93..., auth CEBE321F..., salt
+ * 30CBBC08...). */
+static void hmac_sha1_2(const u8 *key, int klen,
+                        const u8 *m1, int l1,
+                        const u8 *m2, int l2, u8 out[20])
+{
+    u8 k0[64], pad[64];
+    sha1_ctx c;
+    int i;
+    memset(k0, 0, 64);
+    if (klen > 64) {
+        sha1_init(&c); sha1_update(&c, key, klen);
+        sha1_final(&c, k0);
+    } else memcpy(k0, key, klen);
+    for (i = 0; i < 64; i++) pad[i] = k0[i] ^ 0x36;
+    sha1_init(&c); sha1_update(&c, pad, 64);
+    sha1_update(&c, m1, l1);
+    if (m2 && l2 > 0) sha1_update(&c, m2, l2);
+    sha1_final(&c, out);
+    for (i = 0; i < 64; i++) pad[i] = k0[i] ^ 0x5c;
+    sha1_init(&c); sha1_update(&c, pad, 64);
+    sha1_update(&c, out, 20); sha1_final(&c, out);
+}
+/* RFC 3711 4.3.1: IV = master_salt with byte 7 XORed
+   by the label, low 16 bits are the block counter. */
+static void srtp_kdf(const u8 *mk, const u8 *ms, int label,
+                     u8 *out, int n)
+{
+    tls_aes_ctx aes;
+    u8 iv[16];
+    int done = 0;
+    tls_aes_expand(&aes, mk, 16);
+    memcpy(iv, ms, 14);
+    iv[7] ^= (u8)label;
+    iv[14] = 0; iv[15] = 0;
+    while (done < n) {
+        u8 ks[16];
+        int take = n - done > 16 ? 16 : n - done;
+        tls_aes_encrypt(&aes, iv, ks);
+        memcpy(out + done, ks, take);
+        done += take;
+        if (++iv[15] == 0) iv[14]++;
+    }
+}
+static void srtp_session_keys(const u8 *mk, const u8 *ms,
+                              int rtcp, u8 enc[16],
+                              u8 auth[20], u8 salt[14])
+{
+    srtp_kdf(mk, ms, rtcp ? 3 : 0, enc, 16);
+    srtp_kdf(mk, ms, rtcp ? 4 : 1, auth, 20);
+    srtp_kdf(mk, ms, rtcp ? 5 : 2, salt, 14);
+}
+/* AES-CM keystream XOR (encrypt == decrypt).
+   IV = (salt << 16) XOR (ssrc << 64) XOR (index << 16),
+   48-bit index = index_hi<<32 | index_lo; RTP passes
+   hi=ROC>>16, lo=(ROC<<16)|SEQ; SRTCP hi=0,
+   lo=SRTCP index. */
+static void srtp_crypt(const u8 *key, const u8 *salt,
+                       u32 ssrc, u32 index_hi, u32 index_lo,
+                       u8 *data, int len)
+{
+    tls_aes_ctx aes;
+    u8 iv[16];
+    int i, done = 0;
+    tls_aes_expand(&aes, key, 16);
+    memcpy(iv, salt, 14);
+    iv[14] = 0; iv[15] = 0;
+    iv[4] ^= (u8)(ssrc >> 24);
+    iv[5] ^= (u8)(ssrc >> 16);
+    iv[6] ^= (u8)(ssrc >> 8);
+    iv[7] ^= (u8)ssrc;
+    /* 48-bit index into bytes 8..13 */
+    iv[8] ^= (u8)(index_hi >> 8);
+    iv[9] ^= (u8)index_hi;
+    iv[10] ^= (u8)(index_lo >> 24);
+    iv[11] ^= (u8)(index_lo >> 16);
+    iv[12] ^= (u8)(index_lo >> 8);
+    iv[13] ^= (u8)index_lo;
+    while (done < len) {
+        u8 ks[16];
+        int take = len - done > 16 ? 16 : len - done;
+        tls_aes_encrypt(&aes, iv, ks);
+        for (i = 0; i < take; i++)
+            data[done + i] ^= ks[i];
+        done += take;
+        /* counter: low 16 bits */
+        if (++iv[15] == 0) iv[14]++;
+    }
 }
 
 /* ---------- CRC32 (STUN fingerprint) + CRC32C (SCTP) ---- */
@@ -407,6 +557,48 @@ struct rtc_chan {
     int buffered_low;
     int stream_set;
 };
+/* RTC-S3 transceiver: one m= section.  kind 1 video
+   2 audio; dir 0 sendrecv 1 sendonly 2 recvonly
+   3 inactive; cur_dir -1 until negotiated. */
+struct rtc_tr {
+    int used, kind, dir, cur_dir, stopped;
+    char mid[8];
+    /* sender */
+    int track_idx;      /* record.c slot or -1 */
+    int stream_idx;     /* record.c stream or -1 */
+    u32 ssrc;
+    u16 seq;
+    u32 ts;
+    int ts_started;
+    struct enc_video *venc;
+    struct enc_audio *aenc;
+    int enc_w, enc_h;
+    u64 next_ms;
+    long frame_idx;
+    long sample0;
+    long spkts, sbytes, sframes;
+    int want_key;
+    u32 sroc;           /* sender rollover counter */
+    u64 pli_ms;         /* last PLI sent */
+    JSValue sender_obj;
+    /* receiver */
+    u32 r_ssrc;
+    int r_track;        /* remote record.c slot or -1 */
+    int r_stream;
+    int ontrack_fired;
+    u8 *reasm;          /* VP8 frame reassembly */
+    int reasm_len, reasm_cap, reasm_active;
+    u32 reasm_ts;
+    u16 max_seq;
+    u32 roc;
+    int seq_init;
+    long rpkts, rbytes, rframes, rlost, rdropped;
+    u32 last_ts;
+    u64 last_rx_ms;
+    int pli_sent, pli_rx;
+    JSValue receiver_obj;
+    JSValue tr_obj;
+};
 struct rtc_pc {
     int used, id, closed;
     JSValue self;
@@ -480,6 +672,17 @@ struct rtc_pc {
              u8 data[RTC_DGRAM_MAX]; } inbox[RTC_INBOX];
     int inbox_head, inbox_count;
     struct rtc_chan chans[RTC_MAXCH];
+    /* RTC-S3 media */
+    struct rtc_tr trs[RTC_MAXTR];
+    int srtp_ready;
+    u8 srtp_wkey[16], srtp_wsalt[14], srtp_wauth[20];
+    u8 srtp_rkey[16], srtp_rsalt[14], srtp_rauth[20];
+    u8 srtcp_wkey[16], srtcp_wsalt[14], srtcp_wauth[20];
+    u8 srtcp_rkey[16], srtcp_rsalt[14], srtcp_rauth[20];
+    u32 srtcp_index;
+    u64 last_rtcp_ms;
+    long rtcp_rx, rtcp_tx;
+    long pair_bytes_sent, pair_bytes_recv;
     int next_stream; /* allocation parity by DTLS role */
     int check_tries;
     int ice_started;
@@ -521,11 +724,12 @@ struct rtc_event {
     int pc, chan; /* chan -1 = peer connection event */
     char type[28];
     int kind; /* 0 plain 1 candidate 2 channel 3 message-text
-                 4 message-binary */
+                 4 message-binary 5 track */
     char *data; int dlen;
     int cand_pc; /* candidate fields */
     u32 cand_ip; int cand_port, cand_type, cand_prio;
     int new_chan_stream;
+    int tr_idx; /* kind 5: transceiver index */
 };
 #define RTC_EVQ 64
 static struct {
@@ -613,6 +817,19 @@ static void rtc_dispatch_body(void *arg)
         if (ci < RTC_MAXCH)
             JS_SetPropertyStr(ctx, event, "channel",
                 JS_DupValue(ctx, pc->chans[ci].self));
+    } else if (ev->kind == 5) { /* track */
+        struct rtc_tr *tr = &pc->trs[ev->tr_idx];
+        JSValue streams = JS_NewArray(ctx);
+        JS_SetPropertyStr(ctx, event, "track",
+            record_track_obj(ctx, tr->r_track));
+        if (tr->r_stream >= 0)
+            JS_SetPropertyUint32(ctx, streams, 0,
+                record_stream_obj(ctx, tr->r_stream));
+        JS_SetPropertyStr(ctx, event, "streams", streams);
+        JS_SetPropertyStr(ctx, event, "receiver",
+            JS_DupValue(ctx, tr->receiver_obj));
+        JS_SetPropertyStr(ctx, event, "transceiver",
+            JS_DupValue(ctx, tr->tr_obj));
     } else if (ev->kind == 3) {
         JS_SetPropertyStr(ctx, event, "data",
             JS_NewStringLen(ctx, ev->data ? ev->data : "",
@@ -1058,6 +1275,34 @@ static void dtls_derive_keys(struct rtc_pc *pc,
         memcpy(pc->write_key, kb + 16, 16);
         memcpy(pc->read_iv, kb + 32, 4);
         memcpy(pc->write_iv, kb + 36, 4);
+    }
+    /* RTC-S3: RFC 5764 DTLS-SRTP exporter.
+       seed = client_random || server_random;
+       km = client_key || server_key ||
+            client_salt || server_salt (60 bytes). */
+    {
+        u8 km[60];
+        const u8 *wmk, *wms, *rmk, *rms;
+        tls_prf(pc->master, 48, "EXTRACTOR-dtls_srtp",
+                seed, 64, km, 60);
+        if (pc->dtls_client) {
+            wmk = km; wms = km + 32;
+            rmk = km + 16; rms = km + 46;
+        } else {
+            rmk = km; rms = km + 32;
+            wmk = km + 16; wms = km + 46;
+        }
+        srtp_session_keys(wmk, wms, 0, pc->srtp_wkey,
+                          pc->srtp_wauth, pc->srtp_wsalt);
+        srtp_session_keys(rmk, rms, 0, pc->srtp_rkey,
+                          pc->srtp_rauth, pc->srtp_rsalt);
+        srtp_session_keys(wmk, wms, 1, pc->srtcp_wkey,
+                          pc->srtcp_wauth, pc->srtcp_wsalt);
+        srtp_session_keys(rmk, rms, 1, pc->srtcp_rkey,
+                          pc->srtcp_rauth, pc->srtcp_rsalt);
+        pc->srtp_ready = 1;
+        rtc_marker("rtc srtp keys pc=%d client=%d", pc->id,
+                   pc->dtls_client);
     }
 }
 static void dtls_client_hello(struct rtc_pc *pc, int with_cookie)
@@ -2241,6 +2486,531 @@ static void rtc_sctp_input(struct rtc_pc *pc, const u8 *data,
     }
 }
 
+/* ---------- RTC-S3 media data plane ---------- */
+static void rtc_rtcp_send_reports(struct rtc_pc *pc);
+static struct rtc_tr *rtc_tr_by_ssrc(struct rtc_pc *pc,
+                                     u32 ssrc)
+{
+    int i;
+    for (i = 0; i < RTC_MAXTR; i++)
+        if (pc->trs[i].used && pc->trs[i].r_ssrc == ssrc &&
+            ssrc != 0)
+            return &pc->trs[i];
+    return 0;
+}
+static void rtc_rtp_send(struct rtc_pc *pc,
+                         struct rtc_tr *tr, int marker,
+                         const u8 *payload, int plen)
+{
+    u8 pkt[RTC_DGRAM_MAX];
+    u8 tag[20], rocb[4];
+    int pt = tr->kind == 1 ? RTC_PT_VIDEO : RTC_PT_AUDIO;
+    if (12 + plen + 10 > RTC_DGRAM_MAX)
+        return;
+    pkt[0] = 0x80;
+    pkt[1] = (u8)((marker ? 0x80 : 0) | pt);
+    put16(pkt + 2, tr->seq);
+    put32(pkt + 4, tr->ts);
+    put32(pkt + 8, tr->ssrc);
+    memcpy(pkt + 12, payload, plen);
+    srtp_crypt(pc->srtp_wkey, pc->srtp_wsalt, tr->ssrc,
+               tr->sroc >> 16,
+               (tr->sroc << 16) | tr->seq,
+               pkt + 12, plen);
+    put32(rocb, tr->sroc);
+    hmac_sha1_2(pc->srtp_wauth, 20, pkt, 12 + plen,
+                rocb, 4, tag);
+    memcpy(pkt + 12 + plen, tag, 10);
+    rtc_send_selected(pc, pkt, 12 + plen + 10);
+    pc->pair_bytes_sent += 12 + plen + 10;
+    tr->spkts++;
+    tr->sbytes += plen;
+    if (++tr->seq == 0)
+        tr->sroc++;
+}
+static u8 rtc_rgba[640 * 480 * 4];
+static u8 rtc_enc_out[128 * 1024];
+static void rtc_send_video_frame(struct rtc_pc *pc,
+                                 struct rtc_tr *tr)
+{
+    int kind, w, h, fps, en, ended, source;
+    int out_len = 0, is_key = 0, desc_len = 0;
+    int off;
+    if (record_track_info(tr->track_idx, &kind, &w, &h,
+                          &fps, &en, &ended, &source) != 0)
+        return;
+    if (w <= 0) w = 320;
+    if (h <= 0) h = 240;
+    if (w > 640) w = 640;
+    if (h > 480) h = 480;
+    if (!tr->venc || tr->enc_w != w || tr->enc_h != h) {
+        if (tr->venc) {
+            enc_video_free(tr->venc);
+            free(tr->venc);
+        }
+        tr->venc = malloc(sizeof *tr->venc);
+        if (!tr->venc)
+            return;
+        if (enc_video_init(tr->venc, ENC_VP8, w, h,
+                           800000, fps > 0 ? fps : 10) != 0) {
+            free(tr->venc);
+            tr->venc = 0;
+            return;
+        }
+        tr->enc_w = w;
+        tr->enc_h = h;
+    }
+    if (record_track_frame_rgba(tr->track_idx,
+                                (int)tr->frame_idx,
+                                rtc_rgba, w, h) != 0)
+        return;
+    if (enc_video_frame(tr->venc, rtc_rgba, 1, 0,
+                        rtc_enc_out,
+                        (int)sizeof rtc_enc_out,
+                        &out_len, &is_key, 0,
+                        &desc_len) != 0 || out_len <= 0)
+        return;
+    if (!tr->ts_started) {
+        js_host_rtc_rng((u8 *)&tr->ts, 4);
+        tr->ts_started = 1;
+    }
+    /* RFC 7741 subset: 1-byte descriptor, S=1 on the
+       first packet of the frame, PartID 0 */
+    off = 0;
+    while (off < out_len) {
+        u8 pay[1001];
+        int chunk = out_len - off;
+        int last;
+        if (chunk > 1000)
+            chunk = 1000;
+        last = off + chunk >= out_len;
+        pay[0] = off == 0 ? 0x10 : 0x00;
+        memcpy(pay + 1, rtc_enc_out + off, chunk);
+        rtc_rtp_send(pc, tr, last, pay, chunk + 1);
+        off += chunk;
+    }
+    tr->sframes++;
+    tr->frame_idx++;
+    tr->want_key = 0;
+    {
+        int f = fps > 0 ? fps : 10;
+        if (f > 30) f = 30;
+        tr->ts += (u32)(90000 / f);
+    }
+}
+static void rtc_send_audio_packet(struct rtc_pc *pc,
+                                  struct rtc_tr *tr)
+{
+    short pcm[960];
+    u8 out[1500];
+    int out_len = 0, desc_len = 0;
+    if (!tr->aenc) {
+        tr->aenc = malloc(sizeof *tr->aenc);
+        if (!tr->aenc)
+            return;
+        if (enc_audio_init(tr->aenc, ENC_OPUS, 48000, 1,
+                           64000) != 0) {
+            free(tr->aenc);
+            tr->aenc = 0;
+            return;
+        }
+    }
+    if (record_track_pcm(tr->track_idx, tr->sample0, pcm,
+                         960) != 0)
+        return;
+    if (!tr->ts_started) {
+        js_host_rtc_rng((u8 *)&tr->ts, 4);
+        tr->ts_started = 1;
+    }
+    if (enc_audio_frame(tr->aenc, pcm, 960, out,
+                        (int)sizeof out, &out_len, 0,
+                        &desc_len) != 0)
+        return;
+    tr->sample0 += 960;
+    if (out_len > 0) {
+        /* one-frame encoder lag: first call yields
+           nothing; ts still advances per packet sent */
+        rtc_rtp_send(pc, tr, tr->sframes == 0, out,
+                     out_len);
+        tr->sframes++;
+        tr->ts += 960;
+    }
+}
+static int rtc_tr_can_send(struct rtc_tr *tr)
+{
+    return tr->used && !tr->stopped &&
+           tr->track_idx >= 0 &&
+           (tr->cur_dir == 0 || tr->cur_dir == 1);
+}
+static void rtc_media_pump(struct rtc_pc *pc, u64 now)
+{
+    int i;
+    if (pc->dtls_state != 2 || !pc->pair_valid ||
+        !pc->srtp_ready || pc->closed)
+        return;
+    for (i = 0; i < RTC_MAXTR; i++) {
+        struct rtc_tr *tr = &pc->trs[i];
+        if (!rtc_tr_can_send(tr))
+            continue;
+        if (tr->kind == 1) {
+            int kind, w, h, fps, en, ended, source;
+            int interval;
+            if (record_track_info(tr->track_idx, &kind,
+                                  &w, &h, &fps, &en,
+                                  &ended, &source) != 0)
+                continue;
+            if (fps <= 0) fps = 10;
+            if (fps > 15) fps = 15;
+            interval = 1000 / fps;
+            if (tr->next_ms == 0)
+                tr->next_ms = now;
+            if ((int)(now - tr->next_ms) < 0)
+                continue;
+            rtc_send_video_frame(pc, tr);
+            tr->next_ms += (u64)interval;
+            if ((int)(now - tr->next_ms) > interval * 2)
+                tr->next_ms = now + (u64)interval;
+        } else {
+            int sent = 0;
+            if (tr->next_ms == 0)
+                tr->next_ms = now;
+            while ((int)(now - tr->next_ms) >= 0 &&
+                   sent < 4) {
+                rtc_send_audio_packet(pc, tr);
+                tr->next_ms += 20;
+                sent++;
+            }
+            if ((int)(now - tr->next_ms) > 200)
+                tr->next_ms = now + 20;
+        }
+    }
+    /* RTCP SR/RR every 2 s while media flows */
+    if ((int)(now - pc->last_rtcp_ms) >= 2000) {
+        int any = 0;
+        for (i = 0; i < RTC_MAXTR; i++)
+            if (pc->trs[i].used &&
+                (pc->trs[i].spkts > 0 ||
+                 pc->trs[i].rpkts > 0))
+                any = 1;
+        if (any) {
+            pc->last_rtcp_ms = now;
+            rtc_rtcp_send_reports(pc);
+        }
+    }
+}
+/* SRTCP protect + send one compound RTCP packet */
+static void rtc_srtcp_send(struct rtc_pc *pc, u8 *pkt,
+                           int len)
+{
+    u8 tag[20];
+    u32 ssrc;
+    if (len < 8 || len + 14 > RTC_DGRAM_MAX)
+        return;
+    ssrc = get32(pkt + 4);
+    srtp_crypt(pc->srtcp_wkey, pc->srtcp_wsalt, ssrc, 0,
+               pc->srtcp_index, pkt + 8, len - 8);
+    put32(pkt + len, 0x80000000u | pc->srtcp_index);
+    pc->srtcp_index++;
+    hmac_sha1(pc->srtcp_wauth, 20, pkt, len + 4, tag);
+    memcpy(pkt + len + 4, tag, 10);
+    rtc_send_selected(pc, pkt, len + 14);
+    pc->pair_bytes_sent += len + 14;
+    pc->rtcp_tx++;
+}
+static void rtc_rtcp_send_reports(struct rtc_pc *pc)
+{
+    u8 pkt[RTC_DGRAM_MAX];
+    int o = 0, i;
+    u64 now = js_host_millis();
+    for (i = 0; i < RTC_MAXTR; i++) {
+        struct rtc_tr *tr = &pc->trs[i];
+        if (!tr->used || tr->stopped)
+            continue;
+        if (tr->spkts > 0 && o + 28 <= RTC_DGRAM_MAX - 14) {
+            /* Sender Report */
+            pkt[o] = 0x80;
+            pkt[o + 1] = 200;
+            put16(pkt + o + 2, 6);
+            put32(pkt + o + 4, tr->ssrc);
+            /* NTP timestamp: seconds since 1900 from
+               the guest epoch base + uptime (approx,
+               stated: wall clock may be uncalibrated) */
+            put32(pkt + o + 8,
+                  (u32)(now / 1000) + 3980000000u);
+            put32(pkt + o + 12,
+                  (u32)((now % 1000) * 4294967u));
+            put32(pkt + o + 16, tr->ts);
+            put32(pkt + o + 20, (u32)tr->spkts);
+            put32(pkt + o + 24, (u32)tr->sbytes);
+            o += 28;
+        }
+        if (tr->rpkts > 0 && o + 32 <= RTC_DGRAM_MAX - 14) {
+            /* Receiver Report, one block */
+            pkt[o] = 0x81;
+            pkt[o + 1] = 201;
+            put16(pkt + o + 2, 7);
+            put32(pkt + o + 4, tr->ssrc);
+            put32(pkt + o + 8, tr->r_ssrc);
+            put32(pkt + o + 12, (u32)tr->rlost & 0xffffff);
+            put32(pkt + o + 16,
+                  (tr->roc << 16) | tr->max_seq);
+            put32(pkt + o + 20, 0); /* jitter: subset */
+            put32(pkt + o + 24, 0); /* LSR */
+            put32(pkt + o + 28, 0); /* DLSR */
+            o += 32;
+        }
+    }
+    if (o > 0)
+        rtc_srtcp_send(pc, pkt, o);
+}
+static void rtc_send_pli(struct rtc_pc *pc,
+                         struct rtc_tr *tr)
+{
+    u8 pkt[12];
+    u64 now = js_host_millis();
+    if ((int)(now - tr->pli_ms) < 500)
+        return;
+    tr->pli_ms = now;
+    pkt[0] = 0x81;
+    pkt[1] = 206;
+    put16(pkt + 2, 2);
+    put32(pkt + 4, tr->ssrc);
+    put32(pkt + 8, tr->r_ssrc);
+    rtc_srtcp_send(pc, pkt, 12);
+    tr->pli_sent++;
+}
+static void rtc_rtcp_input(struct rtc_pc *pc, u8 *data,
+                           int len)
+{
+    u8 tag[20];
+    int o = 0;
+    if (len < 8 + 14 || !pc->srtp_ready)
+        return;
+    hmac_sha1(pc->srtcp_rauth, 20, data, len - 10, tag);
+    if (memcmp(tag, data + len - 10, 10) != 0) {
+        rtc_marker("rtc srtcp auth fail pc=%d len=%d",
+                   pc->id, len);
+        return;
+    }
+    {
+        u32 eidx = get32(data + len - 14);
+        int plen = len - 14;
+        if (eidx & 0x80000000u)
+            srtp_crypt(pc->srtcp_rkey, pc->srtcp_rsalt,
+                       get32(data + 4), 0,
+                       eidx & 0x7fffffffu, data + 8,
+                       plen - 8);
+        pc->rtcp_rx++;
+        pc->pair_bytes_recv += len;
+        while (o + 4 <= plen) {
+            int pt = data[o + 1];
+            int words = get16(data + o + 2);
+            int blen = (words + 1) * 4;
+            if (blen < 4 || o + blen > plen)
+                break;
+            if (pt == 206 && (data[o] & 31) == 1 &&
+                blen >= 12) {
+                struct rtc_tr *tr =
+                    rtc_tr_by_ssrc(pc, get32(data + o + 8));
+                /* PLI names the media SSRC we send;
+                   match by our sender SSRC instead */
+                int i;
+                if (!tr)
+                    for (i = 0; i < RTC_MAXTR; i++)
+                        if (pc->trs[i].used &&
+                            pc->trs[i].ssrc ==
+                                get32(data + o + 8))
+                            tr = &pc->trs[i];
+                if (tr) {
+                    tr->pli_rx++;
+                    tr->want_key = 1;
+                }
+            }
+            o += blen;
+        }
+    }
+}
+static unsigned short rtc_f565[640 * 480];
+static void rtc_vp8_frame_done(struct rtc_pc *pc,
+                               struct rtc_tr *tr)
+{
+    int w = 0, h = 0, rc;
+    if (tr->r_track < 0 || tr->reasm_len <= 0)
+        return;
+    rc = rtc_vp8_decode(pc->id * 8 +
+                            (int)(tr - pc->trs) + 1,
+                        tr->reasm, tr->reasm_len,
+                        rtc_f565, 640, &w, &h);
+    if (rc == 0 && w > 0 && h > 0) {
+        record_remote_frame(tr->r_track, rtc_f565, 640,
+                            w, h);
+        tr->rframes++;
+        if (tr->rframes == 1 || tr->rframes % 50 == 0)
+            rtc_marker("rtc video frame pc=%d n=%ld "
+                       "%dx%d", pc->id, tr->rframes,
+                       w, h);
+    } else {
+        tr->rdropped++;
+        rtc_send_pli(pc, tr);
+    }
+}
+static void rtc_rtp_input(struct rtc_pc *pc, u8 *data,
+                          int len)
+{
+    int pt, marker, plen;
+    u16 seq;
+    u32 ts, ssrc, roc;
+    struct rtc_tr *tr;
+    u8 tag[20], rocb[4];
+    if (len < 12 + 10 || !pc->srtp_ready)
+        return;
+    marker = data[1] & 0x80;
+    pt = data[1] & 0x7f;
+    seq = get16(data + 2);
+    ts = get32(data + 4);
+    ssrc = get32(data + 8);
+    tr = rtc_tr_by_ssrc(pc, ssrc);
+    if (!tr) {
+        /* adopt: first transceiver of matching kind
+           without a remote SSRC yet */
+        int kind = pt == RTC_PT_VIDEO ? 1 :
+                   pt == RTC_PT_AUDIO ? 2 : 0;
+        int i;
+        if (!kind)
+            return;
+        for (i = 0; i < RTC_MAXTR; i++)
+            if (pc->trs[i].used &&
+                pc->trs[i].kind == kind &&
+                pc->trs[i].r_ssrc == 0 &&
+                (pc->trs[i].cur_dir == 0 ||
+                 pc->trs[i].cur_dir == 2)) {
+                tr = &pc->trs[i];
+                tr->r_ssrc = ssrc;
+                break;
+            }
+        if (!tr)
+            return;
+    }
+    /* ROC estimation (RFC 3711 A.1) */
+    if (!tr->seq_init)
+        roc = 0;
+    else if (seq > tr->max_seq)
+        roc = (seq - tr->max_seq < 0x8000) ? tr->roc
+                                           : tr->roc - 1;
+    else
+        roc = (tr->max_seq - seq < 0x8000) ? tr->roc
+                                           : tr->roc + 1;
+    plen = len - 12 - 10;
+    put32(rocb, roc);
+    hmac_sha1_2(pc->srtp_rauth, 20, data, len - 10,
+                rocb, 4, tag);
+    if (memcmp(tag, data + len - 10, 10) != 0) {
+        rtc_marker("rtc srtp auth fail pc=%d pt=%d",
+                   pc->id, pt);
+        return;
+    }
+    srtp_crypt(pc->srtp_rkey, pc->srtp_rsalt, ssrc,
+               roc >> 16, (roc << 16) | seq, data + 12,
+               plen);
+    pc->pair_bytes_recv += len;
+    if (!tr->seq_init) {
+        tr->seq_init = 1;
+        tr->max_seq = seq;
+        tr->roc = roc;
+    } else {
+        u32 ext = (roc << 16) | seq;
+        u32 maxext = (tr->roc << 16) | tr->max_seq;
+        if ((int)(ext - maxext) > 0) {
+            if (ext - maxext > 1)
+                tr->rlost += (long)(ext - maxext - 1);
+            tr->max_seq = seq;
+            tr->roc = roc;
+        }
+    }
+    tr->rpkts++;
+    tr->rbytes += plen;
+    tr->last_ts = ts;
+    tr->last_rx_ms = js_host_millis();
+    if (tr->kind == 1) {
+        /* VP8 depacketize (RFC 7741 subset) */
+        const u8 *pay = data + 12;
+        int off = 1, start;
+        if (plen < 2)
+            return;
+        start = (pay[0] & 0x10) && (pay[0] & 0x0f) == 0;
+        if (pay[0] & 0x80) {
+            /* extended descriptor */
+            if (plen < 3)
+                return;
+            off = 2;
+            if (pay[1] & 0x80) off += (pay[2] & 0x80) ? 2 : 1;
+            if (pay[1] & 0x40) off += 1;
+            if (pay[1] & 0x20) off += 1;
+            if (pay[1] & 0x10) off += 1;
+            if (off >= plen)
+                return;
+        }
+        if (start || !tr->reasm_active ||
+            tr->reasm_ts != ts) {
+            if (tr->reasm_active && !start &&
+                tr->reasm_ts != ts)
+                tr->rdropped++;
+            tr->reasm_len = 0;
+            tr->reasm_ts = ts;
+            tr->reasm_active = start;
+            if (!start) {
+                tr->rdropped++;
+                rtc_send_pli(pc, tr);
+                return;
+            }
+        }
+        if (tr->reasm_len + (plen - off) > tr->reasm_cap) {
+            int ncap = tr->reasm_cap ? tr->reasm_cap * 2
+                                     : 65536;
+            u8 *nb;
+            while (ncap < tr->reasm_len + plen - off)
+                ncap *= 2;
+            if (ncap > 512 * 1024) {
+                tr->reasm_active = 0;
+                tr->rdropped++;
+                return;
+            }
+            nb = realloc(tr->reasm, ncap);
+            if (!nb)
+                return;
+            tr->reasm = nb;
+            tr->reasm_cap = ncap;
+        }
+        memcpy(tr->reasm + tr->reasm_len, pay + off,
+               plen - off);
+        tr->reasm_len += plen - off;
+        if (marker) {
+            rtc_vp8_frame_done(pc, tr);
+            tr->reasm_active = 0;
+            tr->reasm_len = 0;
+        }
+    } else {
+        /* Opus packet -> PCM (per-packet decode;
+           CELT overlap loss stated) */
+        struct media_pkt pkt;
+        struct media_info info;
+        short pcm[960];
+        int n;
+        pkt.off = 0;
+        pkt.len = (unsigned int)plen;
+        pkt.time_ms = 0;
+        pkt.key = 1;
+        n = media_decode_opus_packets(data + 12, &pkt, 1,
+                                      1, 0, 0, pcm, 960,
+                                      48000, &info);
+        if (n > 0 && tr->r_track >= 0) {
+            record_remote_pcm(tr->r_track, pcm, n);
+            tr->rframes++;
+        } else if (n <= 0)
+            tr->rdropped++;
+    }
+}
+
 /* ---------- failure / close ---------- */
 static void rtc_fail(struct rtc_pc *pc, const char *why)
 {
@@ -2252,17 +3022,56 @@ static void rtc_fail(struct rtc_pc *pc, const char *why)
 }
 
 /* ---------- SDP ---------- */
+static const char *rtc_dir_str(int dir)
+{
+    switch (dir) {
+    case 1: return "sendonly";
+    case 2: return "recvonly";
+    case 3: return "inactive";
+    default: return "sendrecv";
+    }
+}
+static void sdp_append(struct rtc_pc *pc, const char *line)
+{
+    int cur = (int)strlen(pc->local_sdp);
+    int ll = (int)strlen(line);
+    if (cur + ll < (int)sizeof pc->local_sdp)
+        memcpy(pc->local_sdp + cur, line, ll + 1);
+}
+static void sdp_append_cands(struct rtc_pc *pc)
+{
+    int i;
+    for (i = 0; i < pc->nlocal_cands; i++) {
+        char line[192], cip[24];
+        struct rtc_cand *c = &pc->local_cands[i];
+        ip_str(c->ip, cip);
+        snprintf(line, sizeof line,
+            "a=candidate:%d 1 udp %u %s %d typ %s%s\r\n",
+            i + 1, c->priority, cip, c->port,
+            c->type == 1 ? "srflx" : c->type == 2 ? "relay" :
+            "host",
+            c->type == 1 ? " raddr 0.0.0.0 rport 0" : "");
+        sdp_append(pc, line);
+    }
+    sdp_append(pc, "a=end-of-candidates\r\n");
+}
 static void rtc_make_sdp(struct rtc_pc *pc, const char *type)
 {
-    char ip[24];
-    int i;
+    char ip[24], bundle[64], line[512];
+    int i, bo = 0;
     ip_str(pc->local_ip, ip);
+    bo += snprintf(bundle + bo, sizeof bundle - bo, "0");
+    for (i = 0; i < RTC_MAXTR; i++)
+        if (pc->trs[i].used && !pc->trs[i].stopped)
+            bo += snprintf(bundle + bo,
+                           sizeof bundle - bo, " %s",
+                           pc->trs[i].mid);
     snprintf(pc->local_sdp, sizeof pc->local_sdp,
         "v=0\r\n"
         "o=- %u 2 IN IP4 %s\r\n"
         "s=-\r\n"
         "t=0 0\r\n"
-        "a=group:BUNDLE 0\r\n"
+        "a=group:BUNDLE %s\r\n"
         "a=msid-semantic: WMS\r\n"
         "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
         "c=IN IP4 %s\r\n"
@@ -2274,33 +3083,72 @@ static void rtc_make_sdp(struct rtc_pc *pc, const char *type)
         "a=mid:0\r\n"
         "a=sctp-port:5000\r\n"
         "a=max-message-size:8192\r\n",
-        pc->session_id, ip, ip, pc->local_ufrag,
+        pc->session_id, ip, bundle, ip, pc->local_ufrag,
         pc->local_pwd, pc->local_fingerprint,
         pc->setup == 1 ? "active" :
         pc->setup == 2 ? "passive" : "actpass");
-    for (i = 0; i < pc->nlocal_cands; i++) {
-        char line[192], cip[24];
-        struct rtc_cand *c = &pc->local_cands[i];
-        ip_str(c->ip, cip);
+    sdp_append_cands(pc);
+    /* RTC-S3 media sections (bundle, rtcp-mux) */
+    for (i = 0; i < RTC_MAXTR; i++) {
+        struct rtc_tr *tr = &pc->trs[i];
+        int dir;
+        if (!tr->used || tr->stopped)
+            continue;
+        dir = tr->cur_dir >= 0 ? tr->cur_dir : tr->dir;
+        if (tr->kind == 1)
+            snprintf(line, sizeof line,
+                "m=video 9 UDP/TLS/RTP/SAVPF %d\r\n",
+                RTC_PT_VIDEO);
+        else
+            snprintf(line, sizeof line,
+                "m=audio 9 UDP/TLS/RTP/SAVPF %d\r\n",
+                RTC_PT_AUDIO);
+        sdp_append(pc, line);
+        snprintf(line, sizeof line, "c=IN IP4 %s\r\n", ip);
+        sdp_append(pc, line);
         snprintf(line, sizeof line,
-            "a=candidate:%d 1 udp %u %s %d typ %s%s\r\n",
-            i + 1, c->priority, cip, c->port,
-            c->type == 1 ? "srflx" : c->type == 2 ? "relay" :
-            "host",
-            c->type == 1 ? " raddr 0.0.0.0 rport 0" : "");
-        {
-            int cur = (int)strlen(pc->local_sdp);
-            int ll = (int)strlen(line);
-            if (cur + ll < (int)sizeof pc->local_sdp)
-                memcpy(pc->local_sdp + cur, line, ll + 1);
+            "a=rtcp:9 IN IP4 0.0.0.0\r\n"
+            "a=ice-ufrag:%s\r\n"
+            "a=ice-pwd:%s\r\n"
+            "a=ice-options:trickle\r\n"
+            "a=fingerprint:sha-256 %s\r\n"
+            "a=setup:%s\r\n"
+            "a=mid:%s\r\n"
+            "a=%s\r\n"
+            "a=rtcp-mux\r\n"
+            "a=rtcp-rsize\r\n",
+            pc->local_ufrag, pc->local_pwd,
+            pc->local_fingerprint,
+            pc->setup == 1 ? "active" :
+            pc->setup == 2 ? "passive" : "actpass",
+            tr->mid, rtc_dir_str(dir));
+        sdp_append(pc, line);
+        if (tr->kind == 1) {
+            snprintf(line, sizeof line,
+                "a=rtpmap:%d VP8/90000\r\n"
+                "a=rtcp-fb:%d nack pli\r\n"
+                "a=rtcp-fb:%d ccm fir\r\n",
+                RTC_PT_VIDEO, RTC_PT_VIDEO, RTC_PT_VIDEO);
+        } else {
+            snprintf(line, sizeof line,
+                "a=rtpmap:%d opus/48000/2\r\n"
+                "a=fmtp:%d minptime=10;useinbandfec=1\r\n",
+                RTC_PT_AUDIO, RTC_PT_AUDIO);
         }
-    }
-    {
-        const char *eoc = "a=end-of-candidates\r\n";
-        int cur = (int)strlen(pc->local_sdp);
-        int ll = (int)strlen(eoc);
-        if (cur + ll < (int)sizeof pc->local_sdp)
-            memcpy(pc->local_sdp + cur, eoc, ll + 1);
+        sdp_append(pc, line);
+        if (dir == 0 || dir == 1) {
+            const char *sid = tr->stream_idx >= 0
+                ? record_stream_id(tr->stream_idx) : "-";
+            const char *tid = tr->track_idx >= 0
+                ? record_track_id(tr->track_idx) : "-";
+            snprintf(line, sizeof line,
+                "a=msid:%s %s\r\n"
+                "a=ssrc:%u cname:alexsim\r\n"
+                "a=ssrc:%u msid:%s %s\r\n",
+                sid, tid, tr->ssrc, tr->ssrc, sid, tid);
+            sdp_append(pc, line);
+        }
+        sdp_append_cands(pc);
     }
     snprintf(pc->local_type, sizeof pc->local_type, "%s", type);
 }
@@ -2761,6 +3609,138 @@ static JSValue rtc_set_local(JSContext *ctx,
     rtc_maybe_start_ice(pc);
     return promise;
 }
+/* RTC-S3: parse m=audio/m=video sections of the
+   remote description, negotiate directions, create
+   receiver tracks + queue ontrack. */
+static int rtc_dir_parse(const char *sec, int seclen)
+{
+    /* direction attribute within one section */
+    static const char *names[4] = {
+        "a=sendrecv", "a=sendonly", "a=recvonly",
+        "a=inactive" };
+    int i;
+    for (i = 0; i < 4; i++) {
+        const char *p = sec;
+        int nl = (int)strlen(names[i]);
+        while (p < sec + seclen) {
+            const char *hit = strstr(p, names[i]);
+            if (!hit || hit >= sec + seclen)
+                break;
+            if (hit == sec || hit[-1] == '\n')
+                return i;
+            p = hit + 1;
+        }
+        (void)nl;
+    }
+    return 0;
+}
+static int rtc_negotiate_dir(int local, int remote)
+{
+    /* remote dir is from the peer's point of view */
+    int can_send = (local == 0 || local == 1) &&
+                   (remote == 0 || remote == 2);
+    int can_recv = (local == 0 || local == 2) &&
+                   (remote == 0 || remote == 1);
+    if (can_send && can_recv) return 0;
+    if (can_send) return 1;
+    if (can_recv) return 2;
+    return 3;
+}
+static struct rtc_tr *rtc_tr_alloc(struct rtc_pc *pc,
+                                   int kind, int dir);
+static JSValue rtc_sender_obj(JSContext *ctx,
+                              struct rtc_pc *pc,
+                              struct rtc_tr *tr);
+static JSValue rtc_receiver_obj(JSContext *ctx,
+                                struct rtc_pc *pc,
+                                struct rtc_tr *tr);
+static JSValue rtc_tr_obj(JSContext *ctx,
+                          struct rtc_pc *pc,
+                          struct rtc_tr *tr);
+static void rtc_parse_remote_media(JSContext *ctx,
+                                   struct rtc_pc *pc,
+                                   const char *sdp)
+{
+    const char *p = sdp;
+    while ((p = strstr(p, "\nm=")) != 0) {
+        const char *sec = p + 1;
+        const char *next = strstr(sec + 2, "\nm=");
+        int seclen = next ? (int)(next + 1 - sec)
+                          : (int)strlen(sec);
+        int kind = 0, rdir, i;
+        char mid[8] = "";
+        u32 rssrc = 0;
+        struct rtc_tr *tr = 0;
+        p = sec + 2;
+        if (strncmp(sec, "m=video", 7) == 0) kind = 1;
+        else if (strncmp(sec, "m=audio", 7) == 0) kind = 2;
+        else continue;
+        {
+            const char *m = strstr(sec, "a=mid:");
+            if (m && m < sec + seclen) {
+                int j = 0;
+                m += 6;
+                while (m[j] && m[j] != '\r' && m[j] != '\n' &&
+                       j < 7) {
+                    mid[j] = m[j];
+                    j++;
+                }
+                mid[j] = 0;
+            }
+            m = strstr(sec, "a=ssrc:");
+            if (m && m < sec + seclen) {
+                const char *d = m + 7;
+                rssrc = 0;
+                while (*d >= '0' && *d <= '9')
+                    rssrc = rssrc * 10 + (u32)(*d++ - '0');
+            }
+        }
+        rdir = rtc_dir_parse(sec, seclen);
+        for (i = 0; i < RTC_MAXTR; i++)
+            if (pc->trs[i].used &&
+                strcmp(pc->trs[i].mid, mid) == 0)
+                tr = &pc->trs[i];
+        if (!tr) {
+            /* peer offered a section we have no
+               transceiver for: create recvonly */
+            tr = rtc_tr_alloc(pc, kind, 2);
+            if (!tr)
+                continue;
+            snprintf(tr->mid, sizeof tr->mid, "%s", mid);
+            JS_SetPropertyStr(ctx, tr->tr_obj, "mid",
+                              JS_NewString(ctx, mid));
+        }
+        tr->cur_dir = rtc_negotiate_dir(tr->dir, rdir);
+        JS_SetPropertyStr(ctx, tr->tr_obj, "currentDirection",
+            JS_NewString(ctx, rtc_dir_str(tr->cur_dir)));
+        if (rssrc)
+            tr->r_ssrc = rssrc;
+        rtc_marker("rtc remote media pc=%d mid=%s kind=%d "
+                   "rdir=%d cur=%d ssrc=%u", pc->id, mid,
+                   kind, rdir, tr->cur_dir, rssrc);
+        if ((tr->cur_dir == 0 || tr->cur_dir == 2) &&
+            tr->r_track < 0) {
+            int stream_idx = -1;
+            tr->r_track = record_remote_track_new(
+                ctx, kind,
+                kind == 1 ? "remote video (simulated peer)"
+                          : "remote audio (simulated peer)",
+                &stream_idx);
+            tr->r_stream = stream_idx;
+            if (tr->r_track >= 0 && !tr->ontrack_fired) {
+                struct rtc_event ev;
+                tr->ontrack_fired = 1;
+                memset(&ev, 0, sizeof ev);
+                ev.pc = pc - R.pcs;
+                ev.chan = -1;
+                ev.kind = 5;
+                ev.tr_idx = (int)(tr - pc->trs);
+                snprintf(ev.type, sizeof ev.type, "track");
+                rtc_queue_event(&ev);
+            }
+        }
+    }
+}
 static JSValue rtc_set_remote(JSContext *ctx,
                               JSValueConst this_val, int argc,
                               JSValueConst *argv)
@@ -2816,13 +3796,14 @@ static JSValue rtc_set_remote(JSContext *ctx,
             i++;
         }
         line[i] = 0;
-        if (pc->nremote_cands < 8) {
+        if (pc->nremote_cands < 6) {
             struct rtc_cand c;
             if (parse_candidate_str(line, &c) == 0)
                 pc->remote_cands[pc->nremote_cands++] = c;
         }
         p += i;
     }
+    rtc_parse_remote_media(ctx, pc, sdp);
     if (strcmp(pc->remote_type, "offer") == 0)
         pc->signaling_state = 2;
     else if (strcmp(pc->remote_type, "answer") == 0)
@@ -2859,7 +3840,7 @@ static JSValue rtc_add_ice(JSContext *ctx,
                     if (pc->remote_cands[i].ip == c.ip &&
                         pc->remote_cands[i].port == c.port)
                         dup = 1;
-                if (!dup && pc->nremote_cands < 8) {
+                if (!dup && pc->nremote_cands < 6) {
                     pc->remote_cands[pc->nremote_cands++] = c;
                     if (pc->ice_started && !pc->pair_valid)
                         rtc_ice_send_check(pc, c.ip, c.port,
@@ -3169,6 +4150,22 @@ static JSValue rtc_pc_close(JSContext *ctx,
     pc->closed = 1;
     pc->signaling_state = 4;
     pc->ice_state = 6;
+    for (i = 0; i < RTC_MAXTR; i++) {
+        struct rtc_tr *tr = &pc->trs[i];
+        if (!tr->used) continue;
+        if (tr->r_track >= 0)
+            record_track_end(R.ctx, tr->r_track);
+        if (tr->venc) {
+            enc_video_free(tr->venc);
+            free(tr->venc);
+            tr->venc = 0;
+        }
+        free(tr->aenc);
+        tr->aenc = 0;
+        free(tr->reasm);
+        tr->reasm = 0;
+        tr->reasm_cap = tr->reasm_len = 0;
+    }
     for (i = 0; i < RTC_MAXCH; i++)
         if (pc->chans[i].used && pc->chans[i].state != 3) {
             pc->chans[i].state = 3;
@@ -3177,6 +4174,535 @@ static JSValue rtc_pc_close(JSContext *ctx,
     rtc_fire_simple(pc - R.pcs, -1, "signalingstatechange");
     return JS_UNDEFINED;
 }
+/* ---------- RTC-S3 JS API: tracks ---------- */
+static struct rtc_tr *rtc_tr_alloc(struct rtc_pc *pc,
+                                   int kind, int dir)
+{
+    int i;
+    for (i = 0; i < RTC_MAXTR; i++) {
+        struct rtc_tr *tr = &pc->trs[i];
+        if (tr->used)
+            continue;
+        memset(tr, 0, sizeof *tr);
+        tr->used = 1;
+        tr->kind = kind;
+        tr->dir = dir;
+        tr->cur_dir = -1;
+        tr->track_idx = -1;
+        tr->stream_idx = -1;
+        tr->r_track = -1;
+        tr->r_stream = -1;
+        snprintf(tr->mid, sizeof tr->mid, "%d", i + 1);
+        js_host_rtc_rng((u8 *)&tr->ssrc, 4);
+        if (!tr->ssrc)
+            tr->ssrc = 0x1000 + (u32)i;
+        js_host_rtc_rng((u8 *)&tr->seq, 2);
+        tr->sender_obj = JS_UNDEFINED;
+        tr->receiver_obj = JS_UNDEFINED;
+        tr->tr_obj = JS_UNDEFINED;
+        return tr;
+    }
+    return 0;
+}
+static JSValue rtc_stats_map(JSContext *ctx,
+                             struct rtc_pc *pc,
+                             struct rtc_tr *only,
+                             int which);
+static JSValue rtc_sender_get_stats(JSContext *ctx,
+    JSValueConst this_val, int argc, JSValueConst *argv,
+    int magic);
+static JSValue rtc_replace_track(JSContext *ctx,
+    JSValueConst this_val, int argc, JSValueConst *argv);
+static int rtc_tr_from_obj(JSValueConst v,
+                           struct rtc_pc **pc_out,
+                           struct rtc_tr **tr_out)
+{
+    JSValue pv, tv;
+    int32_t pi = -1, ti = -1;
+    pv = JS_GetPropertyStr(R.ctx, v, "__rtc_pc");
+    tv = JS_GetPropertyStr(R.ctx, v, "__rtc_tr");
+    JS_ToInt32(R.ctx, &pi, pv);
+    JS_ToInt32(R.ctx, &ti, tv);
+    JS_FreeValue(R.ctx, pv);
+    JS_FreeValue(R.ctx, tv);
+    if (pi < 0 || pi >= RTC_MAXPC || ti < 0 ||
+        ti >= RTC_MAXTR || !R.pcs[pi].used ||
+        !R.pcs[pi].trs[ti].used)
+        return -1;
+    *pc_out = &R.pcs[pi];
+    *tr_out = &R.pcs[pi].trs[ti];
+    return 0;
+}
+static JSValue rtc_sender_obj(JSContext *ctx,
+                              struct rtc_pc *pc,
+                              struct rtc_tr *tr)
+{
+    JSValue o;
+    if (!JS_IsUndefined(tr->sender_obj))
+        return JS_DupValue(ctx, tr->sender_obj);
+    o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "__rtc_pc",
+                      JS_NewInt32(ctx, pc - R.pcs));
+    JS_SetPropertyStr(ctx, o, "__rtc_tr",
+                      JS_NewInt32(ctx, tr - pc->trs));
+    JS_SetPropertyStr(ctx, o, "track",
+        tr->track_idx >= 0
+            ? record_track_obj(ctx, tr->track_idx)
+            : JS_NULL);
+    JS_SetPropertyStr(ctx, o, "replaceTrack",
+        JS_NewCFunction(ctx, rtc_replace_track,
+                        "replaceTrack", 1));
+    JS_SetPropertyStr(ctx, o, "getStats",
+        JS_NewCFunctionMagic(ctx, rtc_sender_get_stats,
+            "getStats", 0, JS_CFUNC_generic_magic, 1));
+    tr->sender_obj = JS_DupValue(ctx, o);
+    return o;
+}
+static JSValue rtc_receiver_obj(JSContext *ctx,
+                                struct rtc_pc *pc,
+                                struct rtc_tr *tr)
+{
+    JSValue o;
+    if (!JS_IsUndefined(tr->receiver_obj))
+        return JS_DupValue(ctx, tr->receiver_obj);
+    o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "__rtc_pc",
+                      JS_NewInt32(ctx, pc - R.pcs));
+    JS_SetPropertyStr(ctx, o, "__rtc_tr",
+                      JS_NewInt32(ctx, tr - pc->trs));
+    JS_SetPropertyStr(ctx, o, "track",
+        tr->r_track >= 0
+            ? record_track_obj(ctx, tr->r_track)
+            : JS_NULL);
+    JS_SetPropertyStr(ctx, o, "getStats",
+        JS_NewCFunctionMagic(ctx, rtc_sender_get_stats,
+            "getStats", 0, JS_CFUNC_generic_magic, 2));
+    tr->receiver_obj = JS_DupValue(ctx, o);
+    return o;
+}
+static JSValue rtc_tr_stop(JSContext *ctx,
+                           JSValueConst this_val, int argc,
+                           JSValueConst *argv)
+{
+    struct rtc_pc *pc;
+    struct rtc_tr *tr;
+    (void)argc; (void)argv;
+    if (rtc_tr_from_obj(this_val, &pc, &tr) != 0)
+        return JS_UNDEFINED;
+    tr->stopped = 1;
+    tr->cur_dir = 3;
+    JS_SetPropertyStr(ctx, tr->tr_obj, "currentDirection",
+                      JS_NewString(ctx, "stopped"));
+    return JS_UNDEFINED;
+}
+static JSValue rtc_tr_obj(JSContext *ctx,
+                          struct rtc_pc *pc,
+                          struct rtc_tr *tr)
+{
+    JSValue o;
+    if (!JS_IsUndefined(tr->tr_obj))
+        return JS_DupValue(ctx, tr->tr_obj);
+    o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "__rtc_pc",
+                      JS_NewInt32(ctx, pc - R.pcs));
+    JS_SetPropertyStr(ctx, o, "__rtc_tr",
+                      JS_NewInt32(ctx, tr - pc->trs));
+    JS_SetPropertyStr(ctx, o, "mid",
+                      JS_NewString(ctx, tr->mid));
+    JS_SetPropertyStr(ctx, o, "direction",
+        JS_NewString(ctx, rtc_dir_str(tr->dir)));
+    JS_SetPropertyStr(ctx, o, "currentDirection",
+        tr->cur_dir >= 0
+            ? JS_NewString(ctx, rtc_dir_str(tr->cur_dir))
+            : JS_NULL);
+    JS_SetPropertyStr(ctx, o, "sender",
+                      rtc_sender_obj(ctx, pc, tr));
+    JS_SetPropertyStr(ctx, o, "receiver",
+                      rtc_receiver_obj(ctx, pc, tr));
+    JS_SetPropertyStr(ctx, o, "stop",
+        JS_NewCFunction(ctx, rtc_tr_stop, "stop", 0));
+    tr->tr_obj = JS_DupValue(ctx, o);
+    return o;
+}
+static JSValue rtc_add_track(JSContext *ctx,
+                             JSValueConst this_val,
+                             int argc, JSValueConst *argv)
+{
+    struct rtc_pc *pc = rtc_pc_from(this_val);
+    int tidx, kind, w, h, fps, en, ended, source, i;
+    struct rtc_tr *tr = 0;
+    if (!pc || pc->closed || argc < 1)
+        return JS_ThrowTypeError(ctx, "closed");
+    tidx = record_track_index(argv[0]);
+    if (tidx < 0)
+        return JS_ThrowTypeError(ctx,
+                                 "not a MediaStreamTrack");
+    if (record_track_info(tidx, &kind, &w, &h, &fps, &en,
+                          &ended, &source) != 0)
+        return JS_ThrowTypeError(ctx, "track");
+    for (i = 0; i < RTC_MAXTR; i++)
+        if (pc->trs[i].used &&
+            pc->trs[i].track_idx == tidx)
+            return JS_ThrowTypeError(ctx,
+                "track already added");
+    /* reuse a same-kind transceiver without a track */
+    for (i = 0; i < RTC_MAXTR; i++)
+        if (pc->trs[i].used && pc->trs[i].kind == kind &&
+            pc->trs[i].track_idx < 0 &&
+            !pc->trs[i].stopped) {
+            tr = &pc->trs[i];
+            break;
+        }
+    if (!tr)
+        tr = rtc_tr_alloc(pc, kind, 0);
+    if (!tr)
+        return JS_ThrowTypeError(ctx,
+                                 "too many transceivers");
+    tr->track_idx = tidx;
+    if (tr->dir == 2)
+        tr->dir = 0;
+    if (argc >= 2) {
+        int sidx = record_stream_index(argv[1]);
+        if (sidx >= 0)
+            tr->stream_idx = sidx;
+    }
+    rtc_sender_obj(ctx, pc, tr);
+    JS_SetPropertyStr(ctx, tr->sender_obj, "track",
+                      record_track_obj(ctx, tidx));
+    rtc_tr_obj(ctx, pc, tr);
+    JS_SetPropertyStr(ctx, tr->tr_obj, "direction",
+        JS_NewString(ctx, rtc_dir_str(tr->dir)));
+    rtc_marker("rtc addTrack pc=%d kind=%d mid=%s",
+               pc->id, kind, tr->mid);
+    return JS_DupValue(ctx, tr->sender_obj);
+}
+static JSValue rtc_add_transceiver(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   int argc,
+                                   JSValueConst *argv)
+{
+    struct rtc_pc *pc = rtc_pc_from(this_val);
+    int kind = 0, dir = 0, tidx = -1;
+    struct rtc_tr *tr;
+    if (!pc || pc->closed || argc < 1)
+        return JS_ThrowTypeError(ctx, "closed");
+    if (JS_IsString(argv[0])) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s && strcmp(s, "video") == 0) kind = 1;
+        else if (s && strcmp(s, "audio") == 0) kind = 2;
+        if (s) JS_FreeCString(ctx, s);
+        if (!kind)
+            return JS_ThrowTypeError(ctx, "kind");
+    } else {
+        int w, h, fps, en, ended, source;
+        tidx = record_track_index(argv[0]);
+        if (tidx < 0 ||
+            record_track_info(tidx, &kind, &w, &h, &fps,
+                              &en, &ended, &source) != 0)
+            return JS_ThrowTypeError(ctx,
+                "not a MediaStreamTrack");
+    }
+    tr = rtc_tr_alloc(pc, kind, 0);
+    if (!tr)
+        return JS_ThrowTypeError(ctx,
+                                 "too many transceivers");
+    if (argc >= 2 && JS_IsObject(argv[1])) {
+        JSValue dv = JS_GetPropertyStr(ctx, argv[1],
+                                       "direction");
+        if (JS_IsString(dv)) {
+            const char *s = JS_ToCString(ctx, dv);
+            if (s) {
+                if (strcmp(s, "sendonly") == 0) dir = 1;
+                else if (strcmp(s, "recvonly") == 0)
+                    dir = 2;
+                else if (strcmp(s, "inactive") == 0)
+                    dir = 3;
+                JS_FreeCString(ctx, s);
+            }
+        }
+        JS_FreeValue(ctx, dv);
+        {
+            JSValue sv = JS_GetPropertyStr(ctx, argv[1],
+                                           "streams");
+            if (JS_IsArray(ctx, sv)) {
+                JSValue s0 = JS_GetPropertyUint32(ctx, sv,
+                                                  0);
+                int sidx = record_stream_index(s0);
+                if (sidx >= 0)
+                    tr->stream_idx = sidx;
+                JS_FreeValue(ctx, s0);
+            }
+            JS_FreeValue(ctx, sv);
+        }
+    }
+    tr->dir = dir;
+    if (tidx >= 0)
+        tr->track_idx = tidx;
+    rtc_marker("rtc addTransceiver pc=%d kind=%d dir=%d "
+               "mid=%s", pc->id, kind, dir, tr->mid);
+    return rtc_tr_obj(ctx, pc, tr);
+}
+static JSValue rtc_get_list(JSContext *ctx,
+                            JSValueConst this_val,
+                            int argc, JSValueConst *argv,
+                            int magic)
+{
+    struct rtc_pc *pc = rtc_pc_from(this_val);
+    JSValue arr;
+    int i, n = 0;
+    (void)argc; (void)argv;
+    if (!pc)
+        return JS_ThrowTypeError(ctx, "closed");
+    arr = JS_NewArray(ctx);
+    for (i = 0; i < RTC_MAXTR; i++) {
+        struct rtc_tr *tr = &pc->trs[i];
+        JSValue o;
+        if (!tr->used)
+            continue;
+        o = magic == 0 ? rtc_sender_obj(ctx, pc, tr) :
+            magic == 1 ? rtc_receiver_obj(ctx, pc, tr) :
+                         rtc_tr_obj(ctx, pc, tr);
+        JS_SetPropertyUint32(ctx, arr, n++, o);
+    }
+    return arr;
+}
+static JSValue rtc_remove_track(JSContext *ctx,
+                                JSValueConst this_val,
+                                int argc,
+                                JSValueConst *argv)
+{
+    struct rtc_pc *pc = rtc_pc_from(this_val);
+    struct rtc_pc *pc2;
+    struct rtc_tr *tr;
+    if (!pc || argc < 1 ||
+        rtc_tr_from_obj(argv[0], &pc2, &tr) != 0 ||
+        pc2 != pc)
+        return JS_ThrowTypeError(ctx, "sender");
+    tr->track_idx = -1;
+    JS_SetPropertyStr(ctx, tr->sender_obj, "track",
+                      JS_NULL);
+    return JS_UNDEFINED;
+}
+static JSValue rtc_replace_track(JSContext *ctx,
+                                 JSValueConst this_val,
+                                 int argc,
+                                 JSValueConst *argv)
+{
+    struct rtc_pc *pc;
+    struct rtc_tr *tr;
+    JSValue resolving[2], promise;
+    if (rtc_tr_from_obj(this_val, &pc, &tr) != 0)
+        return JS_ThrowTypeError(ctx, "sender");
+    promise = rtc_promise(ctx, resolving);
+    if (argc < 1 || JS_IsNull(argv[0]) ||
+        JS_IsUndefined(argv[0])) {
+        tr->track_idx = -1;
+        JS_SetPropertyStr(ctx, tr->sender_obj, "track",
+                          JS_NULL);
+        rtc_resolve(pc, resolving, JS_UNDEFINED);
+        return promise;
+    }
+    {
+        int tidx = record_track_index(argv[0]);
+        int kind, w, h, fps, en, ended, source;
+        if (tidx < 0 ||
+            record_track_info(tidx, &kind, &w, &h, &fps,
+                              &en, &ended, &source) != 0 ||
+            kind != tr->kind) {
+            JSValue err = JS_NewError(ctx);
+            JS_SetPropertyStr(ctx, err, "name",
+                JS_NewString(ctx, "InvalidModificationError"));
+            JS_SetPropertyStr(ctx, err, "message",
+                JS_NewString(ctx, "kind mismatch"));
+            /* reject */
+            {
+                JSValue r = JS_Call(ctx, resolving[1],
+                                    JS_UNDEFINED, 1, &err);
+                JS_FreeValue(ctx, r);
+            }
+            JS_FreeValue(ctx, err);
+            JS_FreeValue(ctx, resolving[0]);
+            JS_FreeValue(ctx, resolving[1]);
+            return promise;
+        }
+        tr->track_idx = tidx;
+        tr->enc_w = tr->enc_h = 0; /* re-init encoder */
+        tr->next_ms = 0;
+        JS_SetPropertyStr(ctx, tr->sender_obj, "track",
+                          record_track_obj(ctx, tidx));
+        rtc_marker("rtc replaceTrack pc=%d mid=%s",
+                   pc->id, tr->mid);
+    }
+    rtc_resolve(pc, resolving, JS_UNDEFINED);
+    return promise;
+}
+/* getStats subset: real counters only */
+static void stats_set_num(JSContext *ctx, JSValue o,
+                          const char *k, double v)
+{
+    JS_SetPropertyStr(ctx, o, k, JS_NewFloat64(ctx, v));
+}
+static void stats_set_str(JSContext *ctx, JSValue o,
+                          const char *k, const char *v)
+{
+    JS_SetPropertyStr(ctx, o, k, JS_NewString(ctx, v));
+}
+static JSValue rtc_stats_map(JSContext *ctx,
+                             struct rtc_pc *pc,
+                             struct rtc_tr *only, int which)
+{
+    JSValue glob, ctor, map, setfn;
+    int i;
+    glob = JS_GetGlobalObject(ctx);
+    ctor = JS_GetPropertyStr(ctx, glob, "Map");
+    map = JS_CallConstructor(ctx, ctor, 0, &ctor);
+    JS_FreeValue(ctx, ctor);
+    JS_FreeValue(ctx, glob);
+    setfn = JS_GetPropertyStr(ctx, map, "set");
+    for (i = 0; i < RTC_MAXTR; i++) {
+        struct rtc_tr *tr = &pc->trs[i];
+        char id[48];
+        JSValue o, args[2], r;
+        if (!tr->used || (only && tr != only))
+            continue;
+        if (which != 2 && tr->spkts >= 0 &&
+            tr->track_idx >= 0) {
+            o = JS_NewObject(ctx);
+            snprintf(id, sizeof id, "outbound-%s", tr->mid);
+            stats_set_str(ctx, o, "id", id);
+            stats_set_str(ctx, o, "type", "outbound-rtp");
+            stats_set_str(ctx, o, "kind",
+                          tr->kind == 1 ? "video" : "audio");
+            stats_set_num(ctx, o, "ssrc", tr->ssrc);
+            stats_set_num(ctx, o, "packetsSent",
+                          (double)tr->spkts);
+            stats_set_num(ctx, o, "bytesSent",
+                          (double)tr->sbytes);
+            stats_set_num(ctx, o, "framesEncoded",
+                          (double)tr->sframes);
+            stats_set_num(ctx, o, "pliCount",
+                          (double)tr->pli_rx);
+            args[0] = JS_NewString(ctx, id);
+            args[1] = o;
+            r = JS_Call(ctx, setfn, map, 2, args);
+            JS_FreeValue(ctx, r);
+            JS_FreeValue(ctx, args[0]);
+            JS_FreeValue(ctx, args[1]);
+        }
+        if (which != 1 && tr->r_track >= 0) {
+            long frames = 0, samples = 0;
+            double rms = 0;
+            record_remote_stats(tr->r_track, &frames,
+                                &samples, &rms);
+            o = JS_NewObject(ctx);
+            snprintf(id, sizeof id, "inbound-%s", tr->mid);
+            stats_set_str(ctx, o, "id", id);
+            stats_set_str(ctx, o, "type", "inbound-rtp");
+            stats_set_str(ctx, o, "kind",
+                          tr->kind == 1 ? "video" : "audio");
+            stats_set_num(ctx, o, "ssrc", tr->r_ssrc);
+            stats_set_num(ctx, o, "packetsReceived",
+                          (double)tr->rpkts);
+            stats_set_num(ctx, o, "bytesReceived",
+                          (double)tr->rbytes);
+            stats_set_num(ctx, o, "framesDecoded",
+                          (double)tr->rframes);
+            stats_set_num(ctx, o, "packetsLost",
+                          (double)tr->rlost);
+            stats_set_num(ctx, o, "framesDropped",
+                          (double)tr->rdropped);
+            stats_set_num(ctx, o, "jitter", 0);
+            stats_set_num(ctx, o, "pliCount",
+                          (double)tr->pli_sent);
+            if (tr->kind == 2) {
+                stats_set_num(ctx, o, "totalSamplesReceived",
+                              (double)samples);
+                stats_set_num(ctx, o, "audioLevel",
+                              rms / 32768.0);
+            }
+            args[0] = JS_NewString(ctx, id);
+            args[1] = o;
+            r = JS_Call(ctx, setfn, map, 2, args);
+            JS_FreeValue(ctx, r);
+            JS_FreeValue(ctx, args[0]);
+            JS_FreeValue(ctx, args[1]);
+        }
+        /* codec entry */
+        {
+            o = JS_NewObject(ctx);
+            snprintf(id, sizeof id, "codec-%s", tr->mid);
+            stats_set_str(ctx, o, "id", id);
+            stats_set_str(ctx, o, "type", "codec");
+            stats_set_num(ctx, o, "payloadType",
+                          tr->kind == 1 ? RTC_PT_VIDEO
+                                        : RTC_PT_AUDIO);
+            stats_set_str(ctx, o, "mimeType",
+                          tr->kind == 1 ? "video/VP8"
+                                        : "audio/opus");
+            stats_set_num(ctx, o, "clockRate",
+                          tr->kind == 1 ? 90000 : 48000);
+            args[0] = JS_NewString(ctx, id);
+            args[1] = o;
+            r = JS_Call(ctx, setfn, map, 2, args);
+            JS_FreeValue(ctx, r);
+            JS_FreeValue(ctx, args[0]);
+            JS_FreeValue(ctx, args[1]);
+        }
+    }
+    if (!only) {
+        JSValue o = JS_NewObject(ctx);
+        JSValue args[2], r;
+        stats_set_str(ctx, o, "id", "pair-1");
+        stats_set_str(ctx, o, "type", "candidate-pair");
+        stats_set_str(ctx, o, "state",
+                      pc->pair_valid ? "succeeded" : "waiting");
+        stats_set_num(ctx, o, "bytesSent",
+                      (double)pc->pair_bytes_sent);
+        stats_set_num(ctx, o, "bytesReceived",
+                      (double)pc->pair_bytes_recv);
+        stats_set_num(ctx, o, "nominated",
+                      pc->nominated ? 1 : 0);
+        args[0] = JS_NewString(ctx, "pair-1");
+        args[1] = o;
+        r = JS_Call(ctx, setfn, map, 2, args);
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, args[0]);
+        JS_FreeValue(ctx, args[1]);
+    }
+    JS_FreeValue(ctx, setfn);
+    return map;
+}
+static JSValue rtc_sender_get_stats(JSContext *ctx,
+    JSValueConst this_val, int argc, JSValueConst *argv,
+    int magic)
+{
+    struct rtc_pc *pc;
+    struct rtc_tr *tr;
+    JSValue resolving[2], promise;
+    (void)argc; (void)argv;
+    if (rtc_tr_from_obj(this_val, &pc, &tr) != 0)
+        return JS_ThrowTypeError(ctx, "sender/receiver");
+    promise = rtc_promise(ctx, resolving);
+    rtc_resolve(pc, resolving,
+                rtc_stats_map(ctx, pc, tr, magic));
+    return promise;
+}
+static JSValue rtc_pc_get_stats(JSContext *ctx,
+                                JSValueConst this_val,
+                                int argc,
+                                JSValueConst *argv)
+{
+    struct rtc_pc *pc = rtc_pc_from(this_val);
+    JSValue resolving[2], promise;
+    (void)argc; (void)argv;
+    if (!pc)
+        return JS_ThrowTypeError(ctx, "closed");
+    promise = rtc_promise(ctx, resolving);
+    rtc_resolve(pc, resolving,
+                rtc_stats_map(ctx, pc, 0, 0));
+    return promise;
+}
+
 static JSValue rtc_pc_ctor(JSContext *ctx,
                            JSValueConst new_target, int argc,
                            JSValueConst *argv)
@@ -3336,6 +4862,27 @@ static JSValue rtc_pc_ctor(JSContext *ctx,
                         "createDataChannel", 2));
     JS_SetPropertyStr(ctx, o, "close",
         JS_NewCFunction(ctx, rtc_pc_close, "close", 0));
+    JS_SetPropertyStr(ctx, o, "addTrack",
+        JS_NewCFunction(ctx, rtc_add_track, "addTrack", 2));
+    JS_SetPropertyStr(ctx, o, "addTransceiver",
+        JS_NewCFunction(ctx, rtc_add_transceiver,
+                        "addTransceiver", 2));
+    JS_SetPropertyStr(ctx, o, "getSenders",
+        JS_NewCFunctionMagic(ctx, rtc_get_list,
+            "getSenders", 0, JS_CFUNC_generic_magic, 0));
+    JS_SetPropertyStr(ctx, o, "getReceivers",
+        JS_NewCFunctionMagic(ctx, rtc_get_list,
+            "getReceivers", 0, JS_CFUNC_generic_magic, 1));
+    JS_SetPropertyStr(ctx, o, "getTransceivers",
+        JS_NewCFunctionMagic(ctx, rtc_get_list,
+            "getTransceivers", 0, JS_CFUNC_generic_magic,
+            2));
+    JS_SetPropertyStr(ctx, o, "removeTrack",
+        JS_NewCFunction(ctx, rtc_remove_track,
+                        "removeTrack", 1));
+    JS_SetPropertyStr(ctx, o, "getStats",
+        JS_NewCFunction(ctx, rtc_pc_get_stats,
+                        "getStats", 0));
     JS_SetPropertyStr(ctx, o, "addEventListener",
         JS_NewCFunctionMagic(ctx, rtc_add_listener,
                              "addEventListener", 2,
@@ -3352,6 +4899,9 @@ static JSValue rtc_pc_ctor(JSContext *ctx,
     JS_SetPropertyStr(ctx, o, "onicegatheringstatechange",
                       JS_NULL);
     JS_SetPropertyStr(ctx, o, "onconnectionstatechange",
+                      JS_NULL);
+    JS_SetPropertyStr(ctx, o, "ontrack", JS_NULL);
+    JS_SetPropertyStr(ctx, o, "onnegotiationneeded",
                       JS_NULL);
     pc->self = JS_DupValue(ctx, o);
     rtc_marker("rtc pc created id=%d", pc->id);
@@ -3406,6 +4956,15 @@ static void rtc_pc_input(struct rtc_pc *pc, u32 src, int sport,
     if (len >= 20 && get32(data + 4) == 0x2112A442u &&
         (data[0] & 0xc0) == 0) {
         rtc_stun_input(pc, src, sport, data, len);
+        return;
+    }
+    if ((data[0] & 0xc0) == 0x80 && len >= 12) {
+        /* RTP / RTCP (muxed): RTCP PT 192..223 in the
+           second byte; RTP PT 96/111 (+marker) outside */
+        if (data[1] >= 192 && data[1] <= 223)
+            rtc_rtcp_input(pc, (u8 *)data, len);
+        else
+            rtc_rtp_input(pc, (u8 *)data, len);
         return;
     }
     if (data[0] >= 20 && data[0] <= 23) {
@@ -3536,6 +5095,8 @@ void rtc_tick(void)
                 pc->heartbeat_deadline = now + 5000;
             }
         }
+        /* RTC-S3 media pump */
+        rtc_media_pump(pc, now);
     }
     /* settle promises on the JS stack */
     {
@@ -3602,6 +5163,22 @@ void rtc_end_page(void)
             for (k = 0; k < pc->chans[j].nlst; k++)
                 JS_FreeValue(R.ctx, pc->chans[j].lst[k].fn);
             JS_FreeValue(R.ctx, pc->chans[j].self);
+        }
+        for (j = 0; j < RTC_MAXTR; j++) {
+            struct rtc_tr *tr = &pc->trs[j];
+            if (!tr->used) continue;
+            if (tr->venc) {
+                enc_video_free(tr->venc);
+                free(tr->venc);
+            }
+            free(tr->aenc);
+            free(tr->reasm);
+            if (!JS_IsUndefined(tr->sender_obj))
+                JS_FreeValue(R.ctx, tr->sender_obj);
+            if (!JS_IsUndefined(tr->receiver_obj))
+                JS_FreeValue(R.ctx, tr->receiver_obj);
+            if (!JS_IsUndefined(tr->tr_obj))
+                JS_FreeValue(R.ctx, tr->tr_obj);
         }
         JS_FreeValue(R.ctx, pc->self);
     }

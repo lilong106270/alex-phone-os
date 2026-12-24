@@ -22251,6 +22251,8 @@ struct web_media {
     int seg_tsoff[16]; /* timestampOffset per segment */
     int nseg;
     int disable_pip;
+    int stream_mode; /* RTC-S3: srcObject MediaStream,
+                        frames injected, no file */
     u64 load_t0;     /* first fetch start (latency) */
     int meta_ms;     /* load start -> metadata, ms */
     int init_len;    /* WebM init segment length */
@@ -43967,6 +43969,96 @@ static void cd_reset_kind(int kind, int slot)
     case CD_HEVC: hevcdec_reset(&web_video_hevc[slot]); break;
     }
 }
+/* ===== RTC-S3 bridges =====
+   One extra VP8 decoder instance shared by all
+   receivers: our sender is intra-only, so keyframes
+   decode independently after reset; inter frames
+   decode only when they continue the last stream
+   fed here, else the caller counts a drop + PLI
+   (stated subset). */
+static void web_media_clear_stream(int idx, int keep_mse);
+static struct vp8dec rtc_video_dec;
+static int rtc_dec_owner; /* receiver tag, 0 = none */
+int rtc_vp8_decode(int owner, const unsigned char *data,
+                   int len, unsigned short *rgb565,
+                   int stride_px, int *w, int *h)
+{
+    int key = 0, rc;
+    if (!data || len < 3)
+        return -2;
+    if ((data[0] & 1) == 0) {
+        vp8dec_reset(&rtc_video_dec);
+        rtc_dec_owner = owner;
+    } else if (rtc_dec_owner != owner)
+        return -6;
+    rc = vp8dec_decode(&rtc_video_dec, data,
+                       (unsigned int)len, rgb565,
+                       stride_px, w, h, &key);
+    if (rc < 0)
+        rtc_dec_owner = 0;
+    return rc;
+}
+/* Inject a live MediaStream frame (RGB565, w*h
+   packed) into a <video> element.  Claims a video
+   slot on first frame.  0 ok. */
+int dom_media_stream_frame(int node,
+                           const unsigned short *rgb565,
+                           int w, int h)
+{
+    int idx = web_media_find(node);
+    struct web_media *M;
+    int y;
+    if (idx < 0 || !rgb565 || w <= 0 || h <= 0 ||
+        w > VP8DEC_MAXW || h > VP8DEC_MAXH)
+        return -1;
+    M = &web_medias[idx];
+    if (M->kind != 1)
+        return -1;
+    if (!M->stream_mode) {
+        web_media_clear_stream(idx, 0);
+        M->stream_mode = 1;
+        M->state = 2;
+        M->meta_done = 1;
+        M->data_done = 1;
+        M->playing = 1;
+        M->ended = 0;
+        M->dur_ms = 0;
+        if (web_media_claim_vslot(idx) != 0) {
+            M->stream_mode = 0;
+            M->state = 3;
+            return -1;
+        }
+        u_puts("UI STREAM attach node=");
+        u_dec((u64)node);
+        u_puts(" slot=");
+        u_dec((u64)M->vslot);
+        u_putc('\n');
+    }
+    for (y = 0; y < h; y++) {
+        int x;
+        for (x = 0; x < w; x++)
+            web_video_frame[M->vslot]
+                           [y * VP8DEC_MAXW + x] =
+                rgb565[y * w + x];
+    }
+    M->vw = w;
+    M->vh = h;
+    M->vvalid = 1;
+    M->vdec_frames++;
+    g_web_media_dirty = 1;
+    return 0;
+}
+void dom_media_stream_detach(int node)
+{
+    int idx = web_media_find(node);
+    if (idx < 0)
+        return;
+    if (web_medias[idx].stream_mode) {
+        web_media_clear_stream(idx, 0);
+        web_medias[idx].state = 0;
+        g_web_media_dirty = 1;
+    }
+}
 int cd_vdec_claim(int kind)
 {
     int v, j;
@@ -44325,6 +44417,7 @@ static void web_media_clear_stream(int idx, int keep_mse)
     M->load_t0 = 0;
     M->meta_ms = 0;
     M->init_len = 0;
+    M->stream_mode = 0;
     for (i = 0; i < WEB_SRC_CAP; i++)
         web_media_src[idx][i] = 0;
 }
@@ -44693,6 +44786,13 @@ static int web_video_start(int idx, int from_ms)
 {
     struct web_media *M = &web_medias[idx];
     int i;
+    if (M->stream_mode) {
+        /* RTC-S3 live stream: already rendering */
+        M->playing = 1;
+        M->ended = 0;
+        g_web_media_dirty = 1;
+        return 0;
+    }
     if (M->state != 2 || M->vframes <= 0)
         return -1;
     /* one media element plays at a time (audio rule) */

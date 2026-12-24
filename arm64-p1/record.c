@@ -23,6 +23,11 @@
  * WEBUSB/MIDI/SERIAL).  Caps (stated): video
  * <=640x480, fps <=30, recording buffer <=2 MiB,
  * one pending getUserMedia at a time.
+ *
+ * RTC-S3: bridge exports at the frame-source section
+ * let rtc.c pull camera/canvas RGBA + mic PCM from
+ * local tracks and push decoded remote frames/PCM
+ * into source=4 (remote) tracks for ontrack/srcObject.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -61,15 +66,16 @@ extern int speech_host_mic_result(void);
 #define RC_MAX_LISTEN 6
 struct rc_listen { char type[32]; JSValue fn; };
 
-#define RC_NTRACK 16
-#define RC_NSTREAM 8
+#define RC_NTRACK 24
+#define RC_NSTREAM 12
 #define RC_NREC 4
 #define RC_BUF_CAP (2 * 1024 * 1024)
 
 struct rc_track {
     int used;
     int kind;        /* 1 video 2 audio */
-    int source;      /* 1 camera 2 mic 3 canvas */
+    int source;      /* 1 camera 2 mic 3 canvas
+                        4 remote (RTC-S3) */
     int node;        /* canvas node or -1 */
     int w, h, fps;
     int enabled, ended;
@@ -79,6 +85,12 @@ struct rc_track {
     JSValue obj;
     struct rc_listen listen[RC_MAX_LISTEN];
     int nlisten;
+    /* RTC-S3 remote sink (source=4) */
+    unsigned short *rframe; /* latest RGB565, rw*rh */
+    int rw, rh;
+    long rframes;           /* decoded video frames */
+    long rsamples;          /* decoded audio samples */
+    double rsumsq;          /* audio energy */
 };
 struct rc_stream {
     int used;
@@ -1397,7 +1409,7 @@ static u8 rc_rgba[640 * 480 * 4];
 static u8 rc_row[4096 * 4];
 static u8 rc_chunk[256 * 1024];
 static void gen_camera_frame(int w, int h, int frame_idx,
-                             int enabled)
+                             int enabled, u8 *dst)
 {
     int x, y;
     static const u8 bars[7][3] = {
@@ -1409,7 +1421,7 @@ static void gen_camera_frame(int w, int h, int frame_idx,
     int box = (frame_idx * 16) % (w > 64 ? w - 64 : 1);
     for (y = 0; y < h; y++) {
         for (x = 0; x < w; x++) {
-            u8 *p = rc_rgba + ((size_t)y * w + x) * 4;
+            u8 *p = dst + ((size_t)y * w + x) * 4;
             int r, g, b;
             if (!enabled) {
                 r = g = b = 0;
@@ -1430,7 +1442,8 @@ static void gen_camera_frame(int w, int h, int frame_idx,
         }
     }
 }
-static int gen_canvas_frame(struct rc_track *t, int w, int h)
+static int gen_canvas_frame(struct rc_track *t, int w, int h,
+                            u8 *dst)
 {
     int cw = 0, ch = 0, x, y;
     if (dom_canvas_size(t->node, &cw, &ch) != 0 ||
@@ -1443,7 +1456,7 @@ static int gen_canvas_frame(struct rc_track *t, int w, int h)
             return -1;
         for (x = 0; x < w; x++) {
             int sx = x * cw / w;
-            u8 *p = rc_rgba + ((size_t)y * w + x) * 4;
+            u8 *p = dst + ((size_t)y * w + x) * 4;
             if (!t->enabled) {
                 p[0] = p[1] = p[2] = 0;
             } else {
@@ -1471,6 +1484,254 @@ static void gen_mic_pcm(short *pcm, int frames,
                        : 0;
         pcm[i] = (short)(v * 24000.0);
     }
+}
+
+
+/* ================= RTC-S3 bridge =================
+ * rtc.c pulls local track media and pushes decoded
+ * remote media through these.  Track/stream indices
+ * are the rc table slots; JSValues are dup'd. */
+int record_track_index(JSValue v)
+{
+    struct rc_ref *r = ref_of(v, cls_track);
+    if (!r || r->a < 0 || r->a >= RC_NTRACK ||
+        !g_tracks[r->a].used)
+        return -1;
+    return r->a;
+}
+int record_stream_index(JSValue v)
+{
+    struct rc_ref *r = ref_of(v, cls_stream);
+    if (!r || r->a < 0 || r->a >= RC_NSTREAM ||
+        !g_streams[r->a].used)
+        return -1;
+    return r->a;
+}
+JSValue record_track_obj(JSContext *ctx, int idx)
+{
+    if (idx < 0 || idx >= RC_NTRACK || !g_tracks[idx].used)
+        return JS_NULL;
+    return track_obj(ctx, idx);
+}
+JSValue record_stream_obj(JSContext *ctx, int idx)
+{
+    if (idx < 0 || idx >= RC_NSTREAM ||
+        !g_streams[idx].used)
+        return JS_NULL;
+    return stream_obj(ctx, idx);
+}
+/* kind/w/h/fps/enabled/ended/source out; 0 ok */
+int record_track_info(int idx, int *kind, int *w, int *h,
+                      int *fps, int *enabled, int *ended,
+                      int *source)
+{
+    struct rc_track *t;
+    if (idx < 0 || idx >= RC_NTRACK || !g_tracks[idx].used)
+        return -1;
+    t = &g_tracks[idx];
+    if (kind) *kind = t->kind;
+    if (w) *w = t->w;
+    if (h) *h = t->h;
+    if (fps) *fps = t->fps;
+    if (enabled) *enabled = t->enabled;
+    if (ended) *ended = t->ended;
+    if (source) *source = t->source;
+    return 0;
+}
+const char *record_track_id(int idx)
+{
+    if (idx < 0 || idx >= RC_NTRACK || !g_tracks[idx].used)
+        return "";
+    return g_tracks[idx].id;
+}
+const char *record_stream_id(int idx)
+{
+    if (idx < 0 || idx >= RC_NSTREAM ||
+        !g_streams[idx].used)
+        return "";
+    return g_streams[idx].id;
+}
+/* RGBA frame from a local video track into dst
+   (w*h*4).  Remote tracks return their latest frame
+   upconverted.  0 ok. */
+int record_track_frame_rgba(int idx, int frame_idx,
+                            unsigned char *dst, int w,
+                            int h)
+{
+    struct rc_track *t;
+    if (idx < 0 || idx >= RC_NTRACK || !g_tracks[idx].used ||
+        w <= 0 || h <= 0 || w > 640 || h > 480)
+        return -1;
+    t = &g_tracks[idx];
+    if (t->kind != 1)
+        return -1;
+    if (t->source == 3) {
+        if (gen_canvas_frame(t, w, h, dst) != 0)
+            gen_camera_frame(w, h, frame_idx, 0, dst);
+        return 0;
+    }
+    if (t->source == 4) {
+        int x, y;
+        if (!t->rframe || t->rw <= 0 || t->rh <= 0) {
+            gen_camera_frame(w, h, frame_idx, 0, dst);
+            return 0;
+        }
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++) {
+                unsigned short px = t->rframe[
+                    (y * t->rh / h) * t->rw +
+                    (x * t->rw / w)];
+                u8 *p = dst + ((size_t)y * w + x) * 4;
+                p[0] = (u8)((px >> 8) & 0xf8);
+                p[1] = (u8)((px >> 3) & 0xfc);
+                p[2] = (u8)((px << 3) & 0xf8);
+                p[3] = 255;
+            }
+        return 0;
+    }
+    gen_camera_frame(w, h, frame_idx,
+                     t->enabled && !t->ended, dst);
+    return 0;
+}
+/* 48 kHz mono PCM from a local audio track. */
+int record_track_pcm(int idx, long sample0, short *pcm,
+                     int frames)
+{
+    struct rc_track *t;
+    if (idx < 0 || idx >= RC_NTRACK || !g_tracks[idx].used)
+        return -1;
+    t = &g_tracks[idx];
+    if (t->kind != 2)
+        return -1;
+    gen_mic_pcm(pcm, frames, sample0,
+                t->enabled && !t->ended &&
+                t->source != 4);
+    return 0;
+}
+/* new remote track + stream; returns track idx,
+   stream idx via out (or -1) */
+int record_remote_track_new(JSContext *ctx, int kind,
+                            const char *label,
+                            int *stream_out)
+{
+    int ti = make_track(kind, 4, -1,
+                        kind == 1 ? 320 : 0,
+                        kind == 1 ? 240 : 0,
+                        kind == 1 ? 10 : 0,
+                        label ? label : "remote");
+    int si;
+    if (stream_out) *stream_out = -1;
+    if (ti < 0)
+        return -1;
+    si = stream_alloc();
+    if (si >= 0) {
+        stream_add_track_idx(ctx, si, ti, 0);
+        if (stream_out) *stream_out = si;
+    }
+    return ti;
+}
+void record_remote_frame(int idx,
+                         const unsigned short *rgb565,
+                         int stride_px, int w, int h)
+{
+    struct rc_track *t;
+    int y;
+    if (idx < 0 || idx >= RC_NTRACK || !g_tracks[idx].used)
+        return;
+    t = &g_tracks[idx];
+    if (w <= 0 || h <= 0 || w > 640 || h > 480)
+        return;
+    if (!t->rframe || t->rw != w || t->rh != h) {
+        free(t->rframe);
+        t->rframe = malloc((size_t)w * h * 2);
+        if (!t->rframe) { t->rw = t->rh = 0; return; }
+        t->rw = w; t->rh = h;
+    }
+    for (y = 0; y < h; y++)
+        memcpy(t->rframe + (size_t)y * w,
+               rgb565 + (size_t)y * stride_px,
+               (size_t)w * 2);
+    t->w = w; t->h = h;
+    t->rframes++;
+}
+void record_remote_pcm(int idx, const short *pcm,
+                       int frames)
+{
+    struct rc_track *t;
+    int i;
+    if (idx < 0 || idx >= RC_NTRACK || !g_tracks[idx].used)
+        return;
+    t = &g_tracks[idx];
+    for (i = 0; i < frames; i++)
+        t->rsumsq += (double)pcm[i] * (double)pcm[i];
+    t->rsamples += frames;
+}
+void record_remote_stats(int idx, long *frames,
+                         long *samples, double *rms)
+{
+    struct rc_track *t;
+    if (frames) *frames = 0;
+    if (samples) *samples = 0;
+    if (rms) *rms = 0;
+    if (idx < 0 || idx >= RC_NTRACK || !g_tracks[idx].used)
+        return;
+    t = &g_tracks[idx];
+    if (frames) *frames = t->rframes;
+    if (samples) *samples = t->rsamples;
+    if (rms && t->rsamples > 0)
+        *rms = sqrt(t->rsumsq / (double)t->rsamples);
+}
+void record_track_end(JSContext *ctx, int idx)
+{
+    int i;
+    if (idx < 0 || idx >= RC_NTRACK || !g_tracks[idx].used)
+        return;
+    g_tracks[idx].ended = 1;
+    track_sync(ctx, idx);
+    for (i = 0; i < RC_NSTREAM; i++)
+        if (g_streams[i].used)
+            stream_sync(ctx, i);
+}
+/* latest remote frame for srcObject display:
+   returns borrowed rgb565 (rw*rh) or NULL */
+const unsigned short *record_track_frame565(int idx,
+                                            int *w, int *h,
+                                            long *seq)
+{
+    struct rc_track *t;
+    if (idx < 0 || idx >= RC_NTRACK || !g_tracks[idx].used)
+        return 0;
+    t = &g_tracks[idx];
+    if (!t->rframe)
+        return 0;
+    if (w) *w = t->rw;
+    if (h) *h = t->rh;
+    if (seq) *seq = t->rframes;
+    return t->rframe;
+}
+/* first video track idx in stream or -1 */
+int record_stream_video_track(int sidx)
+{
+    struct rc_stream *s;
+    int i;
+    if (sidx < 0 || sidx >= RC_NSTREAM ||
+        !g_streams[sidx].used)
+        return -1;
+    s = &g_streams[sidx];
+    for (i = 0; i < s->ntracks; i++)
+        if (g_tracks[s->tracks[i]].kind == 1)
+            return s->tracks[i];
+    return -1;
+}
+int record_make_stream(JSContext *ctx, const int *tidx,
+                       int n)
+{
+    int si = stream_alloc(), i;
+    if (si < 0)
+        return -1;
+    for (i = 0; i < n; i++)
+        stream_add_track_idx(ctx, si, tidx[i], 0);
+    return si;
 }
 
 /* ================= MediaRecorder ================= */
@@ -1633,13 +1894,15 @@ static void rec_encode_due(JSContext *ctx, int idx)
                 t->frame_req = 0;
             }
             if (t->source == 3) {
-                if (gen_canvas_frame(t, rec->w, rec->h) != 0)
+                if (gen_canvas_frame(t, rec->w, rec->h,
+                                     rc_rgba) != 0)
                     gen_camera_frame(rec->w, rec->h,
-                                     rec->frame_idx, 0);
+                                     rec->frame_idx, 0,
+                                     rc_rgba);
             } else {
                 gen_camera_frame(rec->w, rec->h,
                                  rec->frame_idx,
-                                 t->enabled);
+                                 t->enabled, rc_rgba);
             }
             if (enc_video_frame(&rec->venc, rc_rgba,
                                 rec->frame_idx == 0, 0,
@@ -2114,6 +2377,10 @@ void record_tick(void)
 void record_end_page(void)
 {
     int i;
+    for (i = 0; i < RC_NTRACK; i++) {
+        free(g_tracks[i].rframe);
+        g_tracks[i].rframe = 0;
+    }
     for (i = 0; i < RC_NREC; i++) {
         if (!g_recs[i].used)
             continue;

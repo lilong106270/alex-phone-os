@@ -47828,6 +47828,267 @@ def main_record():
     return rc
 
 
+def main_rtcmedia():
+    """RTC-S3: WebRTC audio/video tracks.
+
+    Loopback pair in one page: addTrack (simulated
+    camera/mic + canvas.captureStream), SDP m=audio/
+    m=video, RTP/SRTP (AES-CM + HMAC-SHA1-80),
+    receiver VP8 decode into <video srcObject>,
+    Opus decode to PCM stats, ontrack, replaceTrack,
+    getStats subset, DataChannel coexistence.
+    TURN/public-network ICE not done (stated).
+    Fresh 64 MiB disk, proxy :8126 + site :8130:
+    load legs (api/errors/recvonly transceiver),
+    Start Call -> camera+mic dialogs agree ->
+    offer/answer SDP, directions, connected,
+    ontrack, srcObject, media flow both ways
+    (framesDecoded + audio samples), stats legs,
+    datachannel ping/pong, replaceTrack to canvas
+    + flow, kind-mismatch reject, close-ended.
+    Pixel leg: screenshot at call-live must contain
+    the test-pattern color bars (remote + local
+    video on screen).
+    Evidence: logs/parallel-rtcmedia-serial.log,
+    results/parallel-rtcmedia-page.png.
+    """
+    tag = "parallel-rtcmedia"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs",
+                            f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs",
+                           f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "rtc-s3",
+                        "disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        for attempt in range(2):
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.6)
+            type_rich(qmp, "\b" * 160)
+            off = _log_size(log1)
+            type_rich(qmp, typed)
+            qmp.key("ret")
+            try:
+                m = _wait_web_load(log1, off, 90)
+            except RuntimeError:
+                if attempt:
+                    raise
+                open_home_app(qmp, log1, "browser")
+                time.sleep(0.6)
+                continue
+            if m.get("status") != 200:
+                raise RuntimeError(
+                    f"nav {typed}: status "
+                    f"{m.get('status')}")
+            if m.get("title") != title:
+                raise RuntimeError(
+                    f"nav {typed}: title "
+                    f"{m.get('title')!r}")
+            return off
+
+    def no_fails(off, what):
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "RTCM " in ln and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{what} failures: {fails}")
+        return chunk
+
+    def tap_link(text):
+        chunk = log_from(0)
+        link = None
+        for ln in chunk.splitlines():
+            if "UI WEB link" in ln and ln.rstrip().endswith(f"t={text}"):
+                mx = re.search(r"y=(\d+) x=(\d+)", ln)
+                if mx:
+                    link = (int(mx.group(2)) + 40,
+                            int(mx.group(1)) + 20)
+        if not link:
+            raise RuntimeError(f"link {text} not found")
+        qmp.tap(*link)
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        off = nav("127.0.0.1:8130/rtcmedia.html",
+                  "RTC Media Page")
+        if not wait_marker(off, "UI JS log RTCM ready"):
+            raise RuntimeError("ready missing")
+        chunk = no_fails(off, "load")
+        for want in ("RTCM api=ok",
+                     "RTCM addtrack-bad=ok",
+                     "RTCM transceiver-bad-kind=ok",
+                     "RTCM transceiver-recvonly=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"load marker {want} "
+                                   "missing")
+        steps.append("load legs ok")
+
+        off = _log_size(log1)
+        tap_link("Start Call")
+        if not wait_marker(
+                off, "UI RECORD prompt dialog", 60):
+            raise RuntimeError("camera dialog missing")
+        qmp.tap(752, 1222)  # agree camera
+        if not wait_marker(
+                off, "UI SPEECH prompt dialog", 60):
+            raise RuntimeError("mic dialog missing")
+        qmp.tap(752, 1222)  # agree mic
+        steps.append("camera+mic dialogs agreed")
+
+        if not wait_marker(off,
+                           "UI JS log RTCM call-live",
+                           240):
+            raise RuntimeError("call-live missing")
+        # pixel leg: test-pattern color bars on screen
+        time.sleep(0.5)
+        ppm = "/tmp/parallel-rtcmedia-page.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(
+            RESULTS, "parallel-rtcmedia-page.png"))
+        with open(ppm, "rb") as fh:
+            data = fh.read()
+        # skip PPM header (P6\nW H\n255\n)
+        hdr_end = 0
+        newlines = 0
+        while newlines < 3:
+            if data[hdr_end:hdr_end + 1] == b"\n":
+                newlines += 1
+            hdr_end += 1
+        px = data[hdr_end:]
+        bars = {(255, 255, 0): 0, (0, 255, 255): 0,
+                (255, 0, 255): 0, (255, 0, 0): 0,
+                (0, 0, 255): 0, (0, 255, 0): 0}
+        for i in range(0, len(px) - 2, 3):
+            r, g, b = px[i], px[i + 1], px[i + 2]
+            for (br, bg, bb) in bars:
+                if (abs(r - br) < 40 and
+                        abs(g - bg) < 40 and
+                        abs(b - bb) < 40):
+                    bars[(br, bg, bb)] += 1
+        found = sum(1 for v in bars.values() if v > 200)
+        if found < 4:
+            raise RuntimeError(
+                f"color bars on screen: {bars}")
+        steps.append(f"video pixels on screen ok {bars}")
+
+        if not wait_marker(off,
+                           "UI JS log RTCM call-done",
+                           120):
+            raise RuntimeError("call-done missing")
+        chunk = no_fails(off, "call")
+        for want in ("RTCM gum=ok",
+                     "RTCM senders=ok",
+                     "RTCM offer-sdp=ok",
+                     "RTCM answer-sdp=ok",
+                     "RTCM directions=ok",
+                     "RTCM connected=ok",
+                     "RTCM ontrack=ok",
+                     "RTCM srcobject=ok",
+                     "RTCM media-flow=ok",
+                     "RTCM stats-video=ok",
+                     "RTCM stats-audio=ok",
+                     "RTCM stats-pair-codec=ok",
+                     "RTCM sender-receiver-stats=ok",
+                     "RTCM datachannel-coexist=ok",
+                     "RTCM replace-track=ok",
+                     "RTCM replace-flow=ok",
+                     "RTCM replace-kind-mismatch=ok",
+                     "RTCM close-ended=ok",
+                     "rtc srtp keys",
+                     "rtc video frame"):
+            if want not in chunk:
+                raise RuntimeError(
+                    f"call marker {want} missing")
+        if "srtp auth fail" in chunk:
+            raise RuntimeError("SRTP auth failures seen")
+        steps.append("call legs ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for pr in procs:
+            try:
+                pr.terminate()
+            except Exception:
+                pass
+    for stp in steps:
+        print("STEP", stp)
+    print("UI DRIVE rtcmedia", "PASS" if rc == 0 else "FAIL")
+    return rc
+
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -47977,6 +48238,8 @@ if __name__ == "__main__":
         sys.exit(main_fileapi())
     if len(sys.argv) > 1 and sys.argv[1] == "midi":
         sys.exit(main_midi())
+    if len(sys.argv) > 1 and sys.argv[1] == "rtcmedia":
+        sys.exit(main_rtcmedia())
     if len(sys.argv) > 1 and sys.argv[1] == "record":
         sys.exit(main_record())
     if len(sys.argv) > 1 and sys.argv[1] == "encoder":

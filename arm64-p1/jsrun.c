@@ -2107,6 +2107,19 @@ extern void dom_media_set_disable_pip(int node, int on);
 extern int dom_media_preload(int node);
 extern void dom_media_set_preload(int node, int v);
 extern void dom_media_detach_mse(int node);
+/* RTC-S3 MediaStream srcObject bridges */
+extern int dom_media_stream_frame(int node,
+    const unsigned short *rgb565, int w, int h);
+extern void dom_media_stream_detach(int node);
+extern int record_stream_index(JSValue v);
+extern int record_stream_video_track(int sidx);
+extern const unsigned short *record_track_frame565(
+    int idx, int *w, int *h, long *seq);
+extern int record_track_info(int idx, int *kind, int *w,
+    int *h, int *fps, int *enabled, int *ended,
+    int *source);
+extern int record_track_frame_rgba(int idx, int frame_idx,
+    unsigned char *dst, int w, int h);
 extern int dom_mse_create(void);
 extern int dom_mse_attach(int node, int id);
 extern int dom_mse_add_buffer(int id, int mime_kind);
@@ -7544,7 +7557,9 @@ static JSValue g_sb_objs[4];
 static unsigned char g_sb_filled[4];
 static struct {
     int node;
-    int mse_id;
+    int mse_id;     /* >=0 MSE, -1 MediaStream */
+    int stream_idx; /* record.c stream slot */
+    long frame_seq; /* last pushed frame seq */
     JSValue obj;
 } g_srcobj[8];
 static unsigned char g_srcobj_filled[8];
@@ -7683,6 +7698,8 @@ static void js_srcobj_set(JSContext *ctx, int node,
         JS_FreeValue(ctx, g_srcobj[slot].obj);
     g_srcobj[slot].node = node;
     g_srcobj[slot].mse_id = mse_id;
+    g_srcobj[slot].stream_idx = -1;
+    g_srcobj[slot].frame_seq = -1;
     g_srcobj[slot].obj = JS_DupValue(ctx, obj);
     g_srcobj_filled[slot] = 1;
 }
@@ -8522,13 +8539,30 @@ static JSValue js_el_srcobject_set(JSContext *ctx,
     if (JS_IsNull(a) || JS_IsUndefined(a)) {
         js_mse_clear_srcobj(ctx, node);
         dom_media_detach_mse(node);
+        dom_media_stream_detach(node);
         dom_set_attr(node, "src", 0);
         return JS_DupValue(ctx, a);
+    }
+    {
+        int sidx = record_stream_index(a);
+        if (sidx >= 0) {
+            /* RTC-S3: live MediaStream (local preview
+               or remote ontrack stream) */
+            js_srcobj_set(ctx, node, -1, a);
+            {
+                int i;
+                for (i = 0; i < 8; i++)
+                    if (g_srcobj_filled[i] &&
+                        g_srcobj[i].node == node)
+                        g_srcobj[i].stream_idx = sidx;
+            }
+            return JS_DupValue(ctx, a);
+        }
     }
     m = js_mse_of(a);
     if (!m)
         return JS_ThrowTypeError(
-            ctx, "srcObject: MediaSource only");
+            ctx, "srcObject: MediaSource/MediaStream only");
     if (dom_mse_attach(node, m->id) != 0)
         return js_throw_named(ctx, "InvalidStateError",
                               "attach failed");
@@ -23604,6 +23638,66 @@ void js_tick(void)
     serial_tick();
     /* RECORD-S1: permission settle + recorder frames */
     record_tick();
+    /* RTC-S3: push MediaStream frames to <video> */
+    {
+        static unsigned char rgba[640 * 480 * 4];
+        static unsigned short f565[640 * 480];
+        int i;
+        for (i = 0; i < 8; i++) {
+            int tidx, w = 0, h = 0, kind = 0, fps = 0;
+            int en = 0, ended = 0, source = 0;
+            long seq = -1;
+            const unsigned short *fr;
+            if (!g_srcobj_filled[i] ||
+                g_srcobj[i].mse_id != -1 ||
+                g_srcobj[i].stream_idx < 0)
+                continue;
+            tidx = record_stream_video_track(
+                g_srcobj[i].stream_idx);
+            if (tidx < 0)
+                continue;
+            fr = record_track_frame565(tidx, &w, &h, &seq);
+            if (fr) {
+                if (seq == g_srcobj[i].frame_seq)
+                    continue;
+                g_srcobj[i].frame_seq = seq;
+                dom_media_stream_frame(g_srcobj[i].node,
+                                       fr, w, h);
+                continue;
+            }
+            /* local track preview: generate at track
+               size, 10 fps cadence */
+            if (record_track_info(tidx, &kind, &w, &h,
+                                  &fps, &en, &ended,
+                                  &source) != 0 ||
+                kind != 1 || w <= 0 || h <= 0)
+                continue;
+            if (w > 640) w = 640;
+            if (h > 480) h = 480;
+            seq = (long)(js_host_millis() / 100);
+            if (seq == g_srcobj[i].frame_seq)
+                continue;
+            g_srcobj[i].frame_seq = seq;
+            if (record_track_frame_rgba(tidx, (int)seq,
+                                        rgba, w, h) != 0)
+                continue;
+            {
+                int x, y;
+                for (y = 0; y < h; y++)
+                    for (x = 0; x < w; x++) {
+                        unsigned char *px =
+                            rgba + ((size_t)y * w + x) * 4;
+                        f565[y * w + x] =
+                            (unsigned short)(
+                                ((px[0] >> 3) << 11) |
+                                ((px[1] >> 2) << 5) |
+                                (px[2] >> 3));
+                    }
+            }
+            dom_media_stream_frame(g_srcobj[i].node,
+                                   f565, w, h);
+        }
+    }
     if (g_js_nav_set)
         return;
     for (i = 0; i < JS_MAX_TIMERS && fired < 16; i++) {
