@@ -34,10 +34,12 @@
  *     drawImage(VideoFrame) in jsrun.c (nearest
  *     neighbour; transform/clip/alpha/composite not
  *     applied - stated).
- *   - VideoEncoder/AudioEncoder: present, but there is
- *     no encoder core on this guest: isConfigSupported
- *     answers false for every config and configure()
- *     throws NotSupportedError.  Not faked.
+ *   - VideoEncoder/AudioEncoder (ENCODER-S1): vp8 and
+ *     avc1/avc3 intra-only video, opus CELT-only mono
+ *     48 kHz and AAC-LC audio; see the encoder section
+ *     below for the stated scope.  Unsupported configs
+ *     answer isConfigSupported false and configure()
+ *     fails via the error callback.  Not faked.
  *   - Decoding is synchronous on the UI thread:
  *     decode() runs the core immediately, output/error
  *     callbacks fire before decode() returns,
@@ -54,6 +56,7 @@
 #include "quickjs.h"
 #include "codecs.h"
 #include "mediadec.h"
+#include "encoder.h"
 
 extern void *malloc(size_t);
 extern void *calloc(size_t, size_t);
@@ -1597,6 +1600,19 @@ static const JSCFunctionListEntry cd_adec_proto[] = {
     JS_CFUNC_MAGIC_DEF("reset", 0, cd_dec_reset, 1),
     JS_CFUNC_MAGIC_DEF("close", 0, cd_dec_close, 1),
 };
+struct cd_venc_cfg {
+    int kind, w, h, bitrate, annexb;
+    double framerate;
+    char codec[64];
+};
+struct cd_aenc_cfg {
+    int kind, rate, channels, bitrate;
+    char codec[64];
+};
+static int cd_parse_venc_cfg(JSContext *, JSValueConst,
+                             struct cd_venc_cfg *);
+static int cd_parse_aenc_cfg(JSContext *, JSValueConst,
+                             struct cd_aenc_cfg *);
 static JSValue cd_dec_is_supported(JSContext *ctx,
                                    JSValueConst t, int argc,
                                    JSValueConst *argv,
@@ -1618,7 +1634,15 @@ static JSValue cd_dec_is_supported(JSContext *ctx,
         } else if (magic == 1) {
             supported = cd_audio_kind(codec) != 0;
         }
-        /* magic 2/3 = encoders: never supported */
+        else if (magic == 2) {
+            struct cd_venc_cfg c;
+            supported =
+                cd_parse_venc_cfg(ctx, argv[0], &c) != 0;
+        } else if (magic == 3) {
+            struct cd_aenc_cfg c;
+            supported =
+                cd_parse_aenc_cfg(ctx, argv[0], &c) != 0;
+        }
     }
     o = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, o, "supported",
@@ -1629,62 +1653,542 @@ static JSValue cd_dec_is_supported(JSContext *ctx,
     return cd_promise_value(ctx, o, 0);
 }
 
-/* ---------- encoders: present, honestly unsupported -- */
+/* ---------- encoders (ENCODER-S1) ---------- */
+/* VideoEncoder: vp8 (intra-only, DC prediction) and
+   avc1/avc3 (H.264 Baseline intra-only CAVLC; avc.format
+   "avc" gives length-prefixed chunks + avcC description,
+   "annexb" gives Annex B with SPS/PPS on keyframes).
+   AudioEncoder: opus (CELT-only mono 48 kHz 20 ms; the
+   analysis MDCT needs 120 samples of lookahead so
+   output lags input by one frame, flush pads zeros)
+   and mp4a.40.2 (AAC-LC, long windows).  Everything
+   else answers isConfigSupported false and configure()
+   fails via the error callback + closed, mirroring the
+   decoders.  Encoding is synchronous like decoding:
+   output fires before encode() returns (the Opus
+   one-frame lag is algorithmic, not a queue),
+   encodeQueueSize is always 0. */
 struct cd_enc {
-    int state;
+    int audio;
+    int state;          /* 0 unconfigured 1 configured
+                           2 closed */
+    JSValue output, error;
+    JSContext *ctx;
+    char codec[64];
+    /* video */
+    struct enc_video ve;
+    int ve_init, w, h, annexb;
+    double framerate;
+    int force_key;
+    /* audio */
+    struct enc_audio ae;
+    int ae_init, rate, channels, frame_samples;
+    short *abuf;        /* accumulated interleaved pcm */
+    int alen, acap;     /* in frames */
+    double base_ts;
+    int have_base;
+    long long emitted;  /* chunks emitted since base */
 };
+#define CD_MAX_ENCODERS 8
+static struct cd_enc *g_cd_encs[CD_MAX_ENCODERS];
+
+static void cd_enc_teardown(struct cd_enc *e, int free_it)
+{
+    int i;
+    if (!e)
+        return;
+    if (e->ve_init)
+        enc_video_free(&e->ve);
+    e->ve_init = 0;
+    e->ae_init = 0;
+    free(e->abuf);
+    e->abuf = 0;
+    e->alen = e->acap = 0;
+    e->have_base = 0;
+    e->emitted = 0;
+    if (free_it) {
+        for (i = 0; i < CD_MAX_ENCODERS; i++)
+            if (g_cd_encs[i] == e)
+                g_cd_encs[i] = 0;
+        free(e);
+    }
+}
 static void cd_enc_finalizer(JSRuntime *rt, JSValue v)
 {
     struct cd_enc *e = JS_GetOpaque(v, g_cd_venc_id);
     if (!e)
         e = JS_GetOpaque(v, g_cd_aenc_id);
     (void)rt;
-    free(e);
+    /* callbacks leak like the decoders' (dying runtime) */
+    cd_enc_teardown(e, 1);
+}
+static struct cd_enc *cd_enc_of(JSValueConst t, int audio)
+{
+    return JS_GetOpaque(t, audio ? g_cd_aenc_id
+                                 : g_cd_venc_id);
+}
+static void cd_enc_call_error(struct cd_enc *e,
+                              const char *name,
+                              const char *msg)
+{
+    JSValue err, r;
+    if (JS_IsUndefined(e->error))
+        return;
+    err = cd_dom_error(e->ctx, name, msg);
+    r = JS_Call(e->ctx, e->error, JS_UNDEFINED, 1, &err);
+    JS_FreeValue(e->ctx, err);
+    JS_FreeValue(e->ctx, r);
+}
+static void cd_enc_fail(struct cd_enc *e, const char *name,
+                        const char *msg)
+{
+    e->state = 2;
+    cd_enc_teardown(e, 0);
+    cd_enc_call_error(e, name, msg);
 }
 static JSValue cd_enc_ctor(JSContext *ctx, JSValueConst t,
                            int argc, JSValueConst *argv,
                            int magic)
 {
-    struct cd_enc *e = calloc(1, sizeof *e);
+    struct cd_enc *e;
     JSValue o;
-    (void)t; 
+    int i;
+    (void)t;
+    if (argc < 1 || !JS_IsObject(argv[0]))
+        return JS_ThrowTypeError(ctx, "encoder init");
+    e = calloc(1, sizeof *e);
     if (!e)
         return JS_ThrowOutOfMemory(ctx);
+    e->audio = magic;
+    e->ctx = ctx;
+    e->output = JS_GetPropertyStr(ctx, argv[0], "output");
+    e->error = JS_GetPropertyStr(ctx, argv[0], "error");
+    if (!JS_IsFunction(ctx, e->output) ||
+        !JS_IsFunction(ctx, e->error)) {
+        JS_FreeValue(ctx, e->output);
+        JS_FreeValue(ctx, e->error);
+        free(e);
+        return JS_ThrowTypeError(
+            ctx, "output/error callbacks required");
+    }
+    for (i = 0; i < CD_MAX_ENCODERS; i++)
+        if (!g_cd_encs[i]) {
+            g_cd_encs[i] = e;
+            break;
+        }
     o = JS_NewObjectClass(ctx, magic ? g_cd_aenc_id
                                      : g_cd_venc_id);
     JS_SetOpaque(o, e);
     return o;
 }
-static struct cd_enc *cd_enc_of(JSValueConst t, int magic)
+
+/* config parsing shared by isConfigSupported/configure;
+   returns core kind or 0 when unsupported */
+static int cd_parse_venc_cfg(JSContext *ctx,
+                             JSValueConst cfg,
+                             struct cd_venc_cfg *out)
 {
-    return JS_GetOpaque(t, magic ? g_cd_aenc_id
-                                 : g_cd_venc_id);
+    char fmt[16] = "";
+    double br = 0, fr = 0;
+    memset(out, 0, sizeof *out);
+    if (!JS_IsObject(cfg) ||
+        !cd_prop_str(ctx, cfg, "codec", out->codec,
+                     (int)sizeof out->codec))
+        return 0;
+    if (!strcmp(out->codec, "vp8"))
+        out->kind = ENC_VP8;
+    else if (!strncmp(out->codec, "avc1", 4) ||
+             !strncmp(out->codec, "avc3", 4))
+        out->kind = ENC_AVC;
+    else
+        return 0;
+    if (!cd_prop_int(ctx, cfg, "width", &out->w) ||
+        !cd_prop_int(ctx, cfg, "height", &out->h))
+        return 0;
+    if (out->w <= 0 || out->h <= 0 ||
+        out->w > CD_MAX_W || out->h > CD_MAX_H)
+        return 0;
+    if (out->kind == ENC_AVC && ((out->w & 1) || (out->h & 1)))
+        return 0;               /* stated: even size */
+    if (cd_prop_num(ctx, cfg, "bitrate", &br)) {
+        if (br <= 0)
+            return 0;
+        out->bitrate = (int)br;
+    }
+    if (cd_prop_num(ctx, cfg, "framerate", &fr)) {
+        if (fr <= 0)
+            return 0;
+        out->framerate = fr;
+    }
+    if (out->kind == ENC_AVC) {
+        JSValue avc = JS_GetPropertyStr(ctx, cfg, "avc");
+        out->annexb = 0;
+        if (JS_IsObject(avc) &&
+            cd_prop_str(ctx, avc, "format", fmt,
+                        (int)sizeof fmt)) {
+            if (!strcmp(fmt, "annexb"))
+                out->annexb = 1;
+            else if (strcmp(fmt, "avc")) {
+                JS_FreeValue(ctx, avc);
+                return 0;
+            }
+        }
+        JS_FreeValue(ctx, avc);
+    }
+    return out->kind;
 }
+static int cd_parse_aenc_cfg(JSContext *ctx,
+                             JSValueConst cfg,
+                             struct cd_aenc_cfg *out)
+{
+    double br = 0;
+    memset(out, 0, sizeof *out);
+    if (!JS_IsObject(cfg) ||
+        !cd_prop_str(ctx, cfg, "codec", out->codec,
+                     (int)sizeof out->codec))
+        return 0;
+    if (!cd_prop_int(ctx, cfg, "sampleRate", &out->rate) ||
+        !cd_prop_int(ctx, cfg, "numberOfChannels",
+                     &out->channels))
+        return 0;
+    if (cd_prop_num(ctx, cfg, "bitrate", &br)) {
+        if (br <= 0)
+            return 0;
+        out->bitrate = (int)br;
+    }
+    if (!strcmp(out->codec, "opus")) {
+        /* stated: CELT-only mono 48 kHz */
+        if (out->rate != 48000 || out->channels != 1)
+            return 0;
+        out->kind = ENC_OPUS;
+    } else if (!strcmp(out->codec, "mp4a.40.2") ||
+               !strcmp(out->codec, "mp4a")) {
+        if (enc_aac_rate_index(out->rate) < 0 ||
+            out->channels < 1 || out->channels > 2)
+            return 0;
+        out->kind = ENC_AAC;
+    } else {
+        return 0;
+    }
+    return out->kind;
+}
+
 static JSValue cd_enc_configure(JSContext *ctx,
                                 JSValueConst t, int argc,
-                                JSValueConst *argv)
+                                JSValueConst *argv,
+                                int magic)
 {
-    (void)t; 
-    return cd_throw_dom(
-        ctx, "NotSupportedError",
-        "no encoder core on this guest (stated)");
+    struct cd_enc *e = cd_enc_of(t, magic);
+    if (!e)
+        return JS_UNDEFINED;
+    if (e->state == 2)
+        return cd_throw_dom(ctx, "InvalidStateError",
+                            "encoder is closed");
+    if (argc < 1 || !JS_IsObject(argv[0]))
+        return JS_ThrowTypeError(ctx, "config");
+    cd_enc_teardown(e, 0);
+    if (!magic) {
+        struct cd_venc_cfg c;
+        if (!cd_parse_venc_cfg(ctx, argv[0], &c)) {
+            cd_enc_fail(e, "NotSupportedError",
+                        "unsupported video encoder "
+                        "config (vp8/avc1, <=640x480, "
+                        "avc even size - stated)");
+            return JS_UNDEFINED;
+        }
+        if (enc_video_init(&e->ve, c.kind, c.w, c.h,
+                           c.bitrate, c.framerate) != 0) {
+            cd_enc_fail(e, "NotSupportedError",
+                        "encoder init failed");
+            return JS_UNDEFINED;
+        }
+        e->ve_init = 1;
+        e->w = c.w;
+        e->h = c.h;
+        e->annexb = c.annexb;
+        e->framerate = c.framerate;
+        e->force_key = 1;
+        cd_scopy(e->codec, c.codec, (int)sizeof e->codec);
+    } else {
+        struct cd_aenc_cfg c;
+        if (!cd_parse_aenc_cfg(ctx, argv[0], &c)) {
+            cd_enc_fail(e, "NotSupportedError",
+                        "unsupported audio encoder "
+                        "config (opus mono 48kHz / "
+                        "mp4a.40.2 - stated)");
+            return JS_UNDEFINED;
+        }
+        if (enc_audio_init(&e->ae, c.kind, c.rate,
+                           c.channels, c.bitrate) != 0) {
+            cd_enc_fail(e, "NotSupportedError",
+                        "encoder init failed");
+            return JS_UNDEFINED;
+        }
+        e->ae_init = 1;
+        e->rate = c.rate;
+        e->channels = c.channels;
+        e->frame_samples = c.kind == ENC_OPUS ? 960 : 1024;
+        cd_scopy(e->codec, c.codec, (int)sizeof e->codec);
+    }
+    e->state = 1;
+    return JS_UNDEFINED;
 }
-static JSValue cd_enc_encode(JSContext *ctx, JSValueConst t,
-                             int argc, JSValueConst *argv)
+
+static JSValue cd_chunk_wrap(JSContext *ctx, int audio,
+                             const unsigned char *data,
+                             int len, int key,
+                             double ts, double dur)
 {
-    (void)t; 
-    return cd_throw_dom(ctx, "InvalidStateError",
-                        "encoder not configured");
+    struct cd_chunk *c = calloc(1, sizeof *c);
+    JSValue o;
+    if (!c)
+        return JS_ThrowOutOfMemory(ctx);
+    c->data = malloc(len > 0 ? len : 1);
+    if (!c->data) {
+        free(c);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    memcpy(c->data, data, len);
+    c->len = len;
+    c->key = key;
+    c->ts_us = ts;
+    c->dur_us = dur;
+    o = JS_NewObjectClass(ctx, audio ? g_cd_achunk_id
+                                     : g_cd_vchunk_id);
+    JS_SetOpaque(o, c);
+    return o;
+}
+static void cd_enc_emit(struct cd_enc *e, int audio,
+                        const unsigned char *data, int len,
+                        int key, double ts, double dur,
+                        const unsigned char *desc,
+                        int desc_len, int with_config)
+{
+    JSContext *ctx = e->ctx;
+    JSValue chunk = cd_chunk_wrap(ctx, audio, data, len,
+                                  key, ts, dur);
+    JSValue meta = JS_NewObject(ctx);
+    JSValue args[2], r;
+    if (with_config) {
+        JSValue dc = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, dc, "codec",
+                          JS_NewString(ctx, e->codec));
+        if (audio) {
+            JS_SetPropertyStr(ctx, dc, "sampleRate",
+                              JS_NewInt32(ctx, e->rate));
+            JS_SetPropertyStr(ctx, dc, "numberOfChannels",
+                              JS_NewInt32(ctx, e->channels));
+        } else {
+            JS_SetPropertyStr(ctx, dc, "codedWidth",
+                              JS_NewInt32(ctx, e->w));
+            JS_SetPropertyStr(ctx, dc, "codedHeight",
+                              JS_NewInt32(ctx, e->h));
+        }
+        if (desc_len > 0)
+            JS_SetPropertyStr(
+                ctx, dc, "description",
+                JS_NewArrayBufferCopy(ctx, desc,
+                                      (size_t)desc_len));
+        JS_SetPropertyStr(ctx, meta, "decoderConfig", dc);
+    }
+    args[0] = chunk;
+    args[1] = meta;
+    r = JS_Call(ctx, e->output, JS_UNDEFINED, 2, args);
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, chunk);
+    JS_FreeValue(ctx, meta);
+}
+
+static JSValue cd_venc_encode(JSContext *ctx,
+                              JSValueConst t, int argc,
+                              JSValueConst *argv)
+{
+    struct cd_enc *e = cd_enc_of(t, 0);
+    struct cd_frame *f;
+    int key, is_key = 0, out_len = 0, desc_len = 0, cap, rc;
+    unsigned char *out, desc[256];
+    double dur;
+    if (!e)
+        return JS_UNDEFINED;
+    if (e->state != 1)
+        return cd_throw_dom(ctx, "InvalidStateError",
+                            "encoder not configured");
+    f = argc >= 1 ? cd_frame_of(ctx, argv[0]) : 0;
+    if (!f || f->closed)
+        return JS_ThrowTypeError(ctx, "VideoFrame");
+    if (f->w != e->w || f->h != e->h) {
+        cd_enc_fail(e, "EncodingError",
+                    "frame size does not match config "
+                    "(no scaling - stated)");
+        return JS_UNDEFINED;
+    }
+    key = e->force_key;
+    if (argc >= 2 && JS_IsObject(argv[1])) {
+        JSValue kv = JS_GetPropertyStr(ctx, argv[1],
+                                       "keyFrame");
+        if (JS_ToBool(ctx, kv) == 1)
+            key = 1;
+        JS_FreeValue(ctx, kv);
+    }
+    cap = e->w * e->h * 2 + 65536;
+    out = malloc(cap);
+    if (!out)
+        return JS_ThrowOutOfMemory(ctx);
+    rc = enc_video_frame(&e->ve, f->rgba, key, e->annexb,
+                         out, cap, &out_len, &is_key,
+                         desc, &desc_len);
+    if (rc != 0) {
+        free(out);
+        cd_enc_fail(e, "EncodingError", "encode failed");
+        return JS_UNDEFINED;
+    }
+    e->force_key = 0;
+    dur = f->dur_us >= 0 ? f->dur_us
+          : e->framerate > 0 ? 1000000.0 / e->framerate
+                             : -1;
+    cd_enc_emit(e, 0, out, out_len, is_key, f->ts_us, dur,
+                desc, desc_len, is_key);
+    free(out);
+    return JS_UNDEFINED;
+}
+
+static int cd_aenc_feed(struct cd_enc *e,
+                        const short *pcm, int frames)
+{
+    /* append + encode whole frames; 0 ok, -1 fail */
+    if (e->alen + frames > e->acap) {
+        int ncap = (e->alen + frames) * 2 + 2048;
+        short *nb = realloc(e->abuf,
+                            (size_t)ncap * e->channels *
+                                sizeof(short));
+        if (!nb)
+            return -1;
+        e->abuf = nb;
+        e->acap = ncap;
+    }
+    memcpy(e->abuf + (size_t)e->alen * e->channels, pcm,
+           (size_t)frames * e->channels * sizeof(short));
+    e->alen += frames;
+    while (e->alen >= e->frame_samples) {
+        unsigned char out[8192], desc[64];
+        int out_len = 0, desc_len = 0, rc;
+        rc = enc_audio_frame(&e->ae, e->abuf,
+                             e->frame_samples, out,
+                             (int)sizeof out, &out_len,
+                             desc, &desc_len);
+        if (rc != 0)
+            return -1;
+        e->alen -= e->frame_samples;
+        memmove(e->abuf,
+                e->abuf + (size_t)e->frame_samples *
+                              e->channels,
+                (size_t)e->alen * e->channels *
+                    sizeof(short));
+        if (out_len > 0) {
+            double ts = e->base_ts +
+                        (double)e->emitted *
+                            e->frame_samples * 1000000.0 /
+                            e->rate;
+            double dur = (double)e->frame_samples *
+                         1000000.0 / e->rate;
+            cd_enc_emit(e, 1, out, out_len, 1, ts, dur,
+                        desc, desc_len, desc_len > 0);
+            e->emitted++;
+        }
+    }
+    return 0;
+}
+static JSValue cd_aenc_encode(JSContext *ctx,
+                              JSValueConst t, int argc,
+                              JSValueConst *argv)
+{
+    struct cd_enc *e = cd_enc_of(t, 1);
+    struct cd_adata *a;
+    if (!e)
+        return JS_UNDEFINED;
+    if (e->state != 1)
+        return cd_throw_dom(ctx, "InvalidStateError",
+                            "encoder not configured");
+    a = argc >= 1 ? cd_adata_of(argv[0]) : 0;
+    if (!a || a->closed)
+        return JS_ThrowTypeError(ctx, "AudioData");
+    if (a->rate != e->rate || a->channels != e->channels) {
+        cd_enc_fail(e, "EncodingError",
+                    "AudioData rate/channels do not "
+                    "match config");
+        return JS_UNDEFINED;
+    }
+    if (!e->have_base) {
+        e->base_ts = a->ts_us;
+        e->have_base = 1;
+        e->emitted = 0;
+    }
+    if (cd_aenc_feed(e, a->pcm, a->frames) != 0)
+        cd_enc_fail(e, "EncodingError", "encode failed");
+    return JS_UNDEFINED;
 }
 static JSValue cd_enc_flush(JSContext *ctx, JSValueConst t,
-                            int argc, JSValueConst *argv)
+                            int argc, JSValueConst *argv,
+                            int magic)
 {
-    (void)t; 
-    return cd_promise_value(
-        ctx,
-        cd_dom_error(ctx, "InvalidStateError",
-                     "encoder not configured"),
-        1);
+    struct cd_enc *e = cd_enc_of(t, magic);
+    (void)argc;
+    (void)argv;
+    if (!e || e->state != 1)
+        return cd_promise_value(
+            ctx,
+            cd_dom_error(ctx, "InvalidStateError",
+                         "encoder not configured"),
+            1);
+    if (!magic) {
+        e->force_key = 1;   /* next frame is a keyframe */
+    } else {
+        if (e->alen > 0) {
+            /* zero-pad the partial frame */
+            int pad = e->frame_samples - e->alen;
+            short *zeros = calloc(
+                (size_t)pad * e->channels, sizeof(short));
+            if (!zeros)
+                return JS_ThrowOutOfMemory(ctx);
+            if (!e->have_base) {
+                e->base_ts = 0;
+                e->have_base = 1;
+                e->emitted = 0;
+            }
+            if (cd_aenc_feed(e, zeros, pad) != 0) {
+                free(zeros);
+                cd_enc_fail(e, "EncodingError",
+                            "flush failed");
+                return cd_promise_value(
+                    ctx,
+                    cd_dom_error(ctx, "EncodingError",
+                                 "flush failed"),
+                    1);
+            }
+            free(zeros);
+        }
+        {
+            unsigned char out[8192], desc[64];
+            int out_len = 0, desc_len = 0;
+            if (enc_audio_flush(&e->ae, out,
+                                (int)sizeof out, &out_len,
+                                desc, &desc_len) == 0 &&
+                out_len > 0) {
+                double ts = e->base_ts +
+                            (double)e->emitted *
+                                e->frame_samples *
+                                1000000.0 / e->rate;
+                double dur = (double)e->frame_samples *
+                             1000000.0 / e->rate;
+                cd_enc_emit(e, 1, out, out_len, 1, ts, dur,
+                            desc, desc_len, desc_len > 0);
+                e->emitted++;
+            }
+        }
+        e->have_base = 0;
+        e->emitted = 0;
+    }
+    return cd_promise_value(ctx, JS_UNDEFINED, 0);
 }
 static JSValue cd_enc_reset_close(JSContext *ctx,
                                   JSValueConst t, int argc,
@@ -1692,35 +2196,41 @@ static JSValue cd_enc_reset_close(JSContext *ctx,
                                   int magic)
 {
     struct cd_enc *e = cd_enc_of(t, magic >> 1);
-    
-    if (e)
+    (void)ctx;
+    (void)argc;
+    (void)argv;
+    if (e) {
+        cd_enc_teardown(e, 0);
         e->state = (magic & 1) ? 2 : 0;
+    }
     return JS_UNDEFINED;
 }
 static JSValue cd_enc_get_state(JSContext *ctx,
                                 JSValueConst t, int magic)
 {
     struct cd_enc *e = cd_enc_of(t, magic);
-    
-    return JS_NewString(ctx, e && e->state == 2
-                                 ? "closed"
+    if (!e)
+        return JS_UNDEFINED;
+    return JS_NewString(ctx, e->state == 2 ? "closed"
+                             : e->state == 1
+                                 ? "configured"
                                  : "unconfigured");
 }
 static const JSCFunctionListEntry cd_venc_proto[] = {
     JS_CGETSET_MAGIC_DEF("state", cd_enc_get_state, 0, 0),
     JS_CGETSET_DEF("encodeQueueSize", cd_dec_get_queue, 0),
-    JS_CFUNC_DEF("configure", 1, cd_enc_configure),
-    JS_CFUNC_DEF("encode", 2, cd_enc_encode),
-    JS_CFUNC_DEF("flush", 0, cd_enc_flush),
+    JS_CFUNC_MAGIC_DEF("configure", 1, cd_enc_configure, 0),
+    JS_CFUNC_DEF("encode", 2, cd_venc_encode),
+    JS_CFUNC_MAGIC_DEF("flush", 0, cd_enc_flush, 0),
     JS_CFUNC_MAGIC_DEF("reset", 0, cd_enc_reset_close, 0),
     JS_CFUNC_MAGIC_DEF("close", 0, cd_enc_reset_close, 1),
 };
 static const JSCFunctionListEntry cd_aenc_proto[] = {
     JS_CGETSET_MAGIC_DEF("state", cd_enc_get_state, 0, 1),
     JS_CGETSET_DEF("encodeQueueSize", cd_dec_get_queue, 0),
-    JS_CFUNC_DEF("configure", 1, cd_enc_configure),
-    JS_CFUNC_DEF("encode", 1, cd_enc_encode),
-    JS_CFUNC_DEF("flush", 0, cd_enc_flush),
+    JS_CFUNC_MAGIC_DEF("configure", 1, cd_enc_configure, 1),
+    JS_CFUNC_DEF("encode", 1, cd_aenc_encode),
+    JS_CFUNC_MAGIC_DEF("flush", 0, cd_enc_flush, 1),
     JS_CFUNC_MAGIC_DEF("reset", 0, cd_enc_reset_close, 2),
     JS_CFUNC_MAGIC_DEF("close", 0, cd_enc_reset_close, 3),
 };
@@ -2108,5 +2618,12 @@ void codecs_end_page(void)
             cd_vdec_release(d->kind, d->slot);
         d->slot = -1;
         d->state = 2;
+    }
+    for (i = 0; i < CD_MAX_ENCODERS; i++) {
+        struct cd_enc *e = g_cd_encs[i];
+        if (!e)
+            continue;
+        cd_enc_teardown(e, 0);
+        e->state = 2;
     }
 }

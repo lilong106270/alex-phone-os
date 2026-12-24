@@ -333,6 +333,8 @@ if [ "$BUILD_UI" = "1" ]; then
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c houdini.c -o houdini.o
   # CODECS-S1: WebCodecs subset joins the same group
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c codecs.c -o codecs.o
+  # ENCODER-S1: WebCodecs encoder cores, same group
+  $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c encoder.c -o encoder.o
   # XR-S1: WebXR inline subset joins the same group
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c xr.c -o xr.o
   # DEVICE-S1: device API subset joins the same group
@@ -359,7 +361,7 @@ if [ "$BUILD_UI" = "1" ]; then
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c serial.c -o serial.o
   $CC $CFLAGS $EXTRA_CFLAGS -c js_tramp.S -o js_tramp.o
   LIBGCC=$(aarch64-linux-gnu-gcc -print-libgcc-file-name)
-  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o opusdec.o opus_silk.o opus_celt.o vorbisdec.o flacdec.o aacdec.o webgl.o wasm.o sw.o rtc.o webgpu.o h3.o waudio.o anim.o worker.o houdini.o codecs.o xr.o device.o pwa.o notif.o clip.o cred.o pay.o webusb.o msession.o speech.o midi.o serial.o js_tramp.o $LIBGCC"
+  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o opusdec.o opus_silk.o opus_celt.o vorbisdec.o flacdec.o aacdec.o webgl.o wasm.o sw.o rtc.o webgpu.o h3.o waudio.o anim.o worker.o houdini.o codecs.o encoder.o xr.o device.o pwa.o notif.o clip.o cred.o pay.o webusb.o msession.o speech.o midi.o serial.o js_tramp.o $LIBGCC"
 fi
 $LD -T $LDSCRIPT $OBJS -o $OUTELF
 $OBJCOPY -O binary $OUTELF $OUTIMG
