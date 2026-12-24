@@ -47495,6 +47495,339 @@ def main_encoder():
     return rc
 
 
+def main_record():
+    """RECORD-S1: getUserMedia + MediaRecorder subset.
+
+    ALL capture hardware SIMULATED (stated in device
+    labels): virtual camera (animated test pattern)
+    + virtual microphone (440 Hz sine); real capture
+    is real-device work.  MediaRecorder muxes real
+    WebM (VP8 intra-only + Opus) played back through
+    MSE in the guest's own player.  Two boots on one
+    fresh 64 MiB disk, proxy :8126 + sites :8130
+    (grant origin) / :8131 (deny origin):
+    - /record.html load legs: api, mime matrix,
+      enumerate, supportedConstraints, permission
+      states, error legs (empty/overconstrained/
+      illegal ctor/bad mime/no stream).
+    - Get Media: camera dialog (pixel-asserted) tap
+      agree -> mic dialog tap agree -> tracks/
+      settings/labels, enumerate labeled, perm
+      granted.
+    - Record AV: timeslice chunks, webm magic, blob
+      size; Play Back: MSE append + play, ct/size;
+      Canvas Record: captureStream + requestData;
+      Pause Resume: audio-only pause/resume events;
+      Stop Track: disable/clone/stop/active.
+    - deny origin :8131: mic dialog tap cancel ->
+      NotAllowedError.
+    - boot2 same disk: UI LOAD record/speech perms,
+      Get Media with no dialog (persisted grants).
+    Evidence: logs/parallel-record{,-boot2}-serial.log,
+    results/parallel-record-{dialog,page}.png.
+    """
+    tag = "parallel-record"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    log2 = os.path.join(ROOT, "logs",
+                        f"{tag}-boot2-serial.log")
+    proxylog = os.path.join(ROOT, "logs",
+                            f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs",
+                           f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "record-s1",
+                        "disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+    cur_log = [log1]
+
+    def log_from(off):
+        try:
+            with open(cur_log[0], "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        for attempt in range(2):
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.6)
+            type_rich(qmp, "\b" * 160)
+            off = _log_size(cur_log[0])
+            type_rich(qmp, typed)
+            qmp.key("ret")
+            try:
+                m = _wait_web_load(cur_log[0], off, 90)
+            except RuntimeError:
+                if attempt:
+                    raise
+                open_home_app(qmp, cur_log[0], "browser")
+                time.sleep(0.6)
+                continue
+            if m.get("status") != 200:
+                raise RuntimeError(
+                    f"nav {typed}: status "
+                    f"{m.get('status')}")
+            if m.get("title") != title:
+                raise RuntimeError(
+                    f"nav {typed}: title "
+                    f"{m.get('title')!r}")
+            return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS, f"{name}.png"))
+        return ppm
+
+    def no_fails(off, what):
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "RECORD " in ln and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{what} failures: {fails}")
+        return chunk
+
+    def tap_link(text):
+        chunk = log_from(0)
+        link = None
+        for ln in chunk.splitlines():
+            if "UI WEB link" in ln and ln.rstrip().endswith(f"t={text}"):
+                mx = re.search(r"y=(\d+) x=(\d+)", ln)
+                if mx:
+                    link = (int(mx.group(2)) + 40,
+                            int(mx.group(1)) + 20)
+        if not link:
+            raise RuntimeError(f"link {text} not found")
+        qmp.tap(*link)
+
+    def leg(link, done, wants, what, timeout=120):
+        off = _log_size(cur_log[0])
+        tap_link(link)
+        if not wait_marker(off, f"UI JS log RECORD {done}",
+                           timeout):
+            raise RuntimeError(f"{what}: {done} missing")
+        chunk = no_fails(off, what)
+        for want in wants:
+            if want not in chunk:
+                raise RuntimeError(
+                    f"{what}: marker {want} missing")
+        steps.append(f"{what} ok")
+        return off, chunk
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130"),
+                     ("web-test-site.py", sitelog, "8131")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130, 8131):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + sites :8130/:8131 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        off = nav("127.0.0.1:8130/record.html",
+                  "Record Page")
+        if not wait_marker(off, "UI JS log RECORD ready"):
+            raise RuntimeError("ready missing")
+        chunk = no_fails(off, "load")
+        for want in ("RECORD api=ok",
+                     "RECORD mime=ok",
+                     "RECORD enumerate=ok",
+                     "RECORD supported-constraints=ok",
+                     "RECORD perm-camera=prompt",
+                     "RECORD perm-mic=prompt",
+                     "RECORD gum-empty=ok",
+                     "RECORD overconstrained=ok",
+                     "RECORD ctor-illegal=ok",
+                     "RECORD empty-stream=ok",
+                     "RECORD rec-bad-mime=ok",
+                     "RECORD rec-no-stream=ok"):
+            if want not in chunk:
+                raise RuntimeError(f"load marker {want} "
+                                   "missing")
+        steps.append("load legs ok")
+
+        # get media: camera dialog -> agree, then mic
+        # dialog -> agree (752,1222 both)
+        off = _log_size(cur_log[0])
+        tap_link("Get Media")
+        if not wait_marker(
+                off, "UI RECORD prompt dialog", 60):
+            raise RuntimeError("camera dialog missing")
+        ppm = shot("parallel-record-dialog")
+        dlg_px = ppm_pixel(ppm, 850, 1000)
+        tile_px = ppm_pixel(ppm, 210, 1020)
+        if dlg_px != (30, 41, 59):
+            raise RuntimeError(f"dialog bg pixel {dlg_px}")
+        if tile_px != (14, 165, 233):
+            raise RuntimeError(f"dialog tile pixel "
+                               f"{tile_px}")
+        steps.append("camera dialog pixels ok")
+        qmp.tap(752, 1222)  # agree camera
+        if not wait_marker(
+                off, "UI SPEECH prompt dialog", 60):
+            raise RuntimeError("mic dialog missing")
+        qmp.tap(752, 1222)  # agree mic
+        if not wait_marker(off,
+                           "UI JS log RECORD get-done",
+                           60):
+            raise RuntimeError("get-done missing")
+        chunk = no_fails(off, "get-media")
+        for want in ("RECORD gum-tracks=ok",
+                     "RECORD gum-settings=ok",
+                     "RECORD gum-audio-settings=ok",
+                     "RECORD enumerate-labeled=ok",
+                     "RECORD perm-granted=ok",
+                     "UI RECORD prompt granted",
+                     "UI SPEECH prompt granted"):
+            if want not in chunk:
+                raise RuntimeError(
+                    f"get-media marker {want} missing")
+        steps.append("get-media grant+tracks ok")
+
+        leg("Record AV", "record-done",
+            ("RECORD rec-mime=ok",
+             "RECORD rec-state=ok",
+             "RECORD rec-double-start=ok",
+             "RECORD rec-chunks=ok",
+             "RECORD rec-webm-magic=ok"), "record-av")
+        leg("Play Back", "play-done",
+            ("RECORD play-buffered=ok",
+             "RECORD play-ct=ok",
+             "RECORD play-size=ok"), "play-back")
+        shot("parallel-record-page")
+        leg("Canvas Record", "canvas-done",
+            ("RECORD canvas-track=ok",
+             "RECORD canvas-blob=ok"), "canvas-record")
+        leg("Pause Resume", "pause-done",
+            ("RECORD pause-state=ok",
+             "RECORD resume-state=ok",
+             "RECORD pause-blob=ok"), "pause-resume")
+        leg("Stop Track", "stop-done",
+            ("RECORD track-disable=ok",
+             "RECORD stream-clone=ok",
+             "RECORD clone-stopped=ok",
+             "RECORD orig-live=ok"), "stop-track")
+
+        # deny origin :8131 via cross-origin link
+        off = _log_size(cur_log[0])
+        tap_link("Deny Origin")
+        if not wait_marker(off, "UI JS log RECORD ready"):
+            raise RuntimeError("deny ready missing")
+        off = _log_size(cur_log[0])
+        tap_link("Get Deny")
+        if not wait_marker(
+                off, "UI SPEECH prompt dialog", 60):
+            raise RuntimeError("deny dialog missing")
+        qmp.tap(328, 1222)  # cancel
+        if not wait_marker(off,
+                           "UI JS log RECORD deny-done",
+                           60):
+            raise RuntimeError("deny-done missing")
+        chunk = no_fails(off, "deny")
+        if "RECORD deny-reject=ok" not in chunk:
+            raise RuntimeError("deny-reject marker missing")
+        steps.append("deny origin not-allowed ok")
+
+        stop_qemu(qemu, qmp)
+        qemu = None
+        qmp = None
+
+        # boot2: persisted grants, no dialogs
+        cur_log[0] = log2
+        qemu, qmp = start_qemu(log2, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log2):
+            raise RuntimeError("boot2 never READY")
+        chunk = log_from(0)
+        if "UI LOAD record perms=1" not in chunk:
+            raise RuntimeError("boot2 LOAD record missing")
+        if "UI LOAD speech perms=2" not in chunk:
+            raise RuntimeError("boot2 LOAD speech missing")
+        steps.append("boot2 UI LOAD record/speech ok")
+        open_home_app(qmp, log2, "browser")
+        time.sleep(0.6)
+        off = nav("127.0.0.1:8130/record.html",
+                  "Record Page")
+        if not wait_marker(off, "UI JS log RECORD ready"):
+            raise RuntimeError("boot2 ready missing")
+        chunk = log_from(off)
+        if "RECORD perm-camera=granted" not in chunk:
+            raise RuntimeError("boot2 perm not granted")
+        off, chunk = leg(
+            "Get Media", "get-done",
+            ("RECORD gum-tracks=ok",), "boot2-get-media")
+        if "prompt dialog" in chunk:
+            raise RuntimeError("boot2 dialog reappeared")
+        steps.append("boot2 persisted grants, no dialog ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qemu is not None:
+            try:
+                stop_qemu(qemu, qmp)
+            except Exception:
+                pass
+        for pr in procs:
+            try:
+                pr.terminate()
+            except Exception:
+                pass
+    for stp in steps:
+        print("STEP", stp)
+    print("UI DRIVE record", "PASS" if rc == 0 else "FAIL")
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -47644,6 +47977,8 @@ if __name__ == "__main__":
         sys.exit(main_fileapi())
     if len(sys.argv) > 1 and sys.argv[1] == "midi":
         sys.exit(main_midi())
+    if len(sys.argv) > 1 and sys.argv[1] == "record":
+        sys.exit(main_record())
     if len(sys.argv) > 1 and sys.argv[1] == "encoder":
         sys.exit(main_encoder())
     if len(sys.argv) > 1 and sys.argv[1] == "serial":

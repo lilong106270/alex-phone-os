@@ -44360,9 +44360,12 @@ function paint() {
     { name: "geolocation" });
   ck("perm-geo", pGeo.state === "granted" &&
      pGeo.name === "geolocation");
+  /* RECORD-S1: simulated camera exists; not yet
+     asked on this origin -> prompt (was denied when
+     there was no camera at all) */
   ck("perm-camera",
      (await navigator.permissions.query(
-       { name: "camera" })).state === "denied");
+       { name: "camera" })).state === "prompt");
   /* NOTIF-S1: localhost is a secure context and the
      permission has not been asked yet -> prompt */
   ck("perm-notifications",
@@ -45822,6 +45825,397 @@ log("ready");
 </script></body></html>
 """
 
+# RECORD-S1: /record.html fixture + demo page.
+# getUserMedia (simulated camera/mic, permission
+# dialogs), canvas.captureStream, MediaRecorder
+# WebM(VP8+Opus) record -> MSE playback in the
+# guest's own player.  All English (no new glyphs).
+RECORD_PAGE = r"""<!DOCTYPE html>
+<html><head><title>Record Page</title></head>
+<body><h1>RECORD S1</h1><p id="out">record fixture</p>
+<canvas id="cv" width="256" height="192"></canvas>
+<video id="vd" width="320" height="240" controls></video>
+<p><a id="get" href="/record.html">Get Media</a></p>
+<p><a id="rec" href="/record.html">Record AV</a></p>
+<p><a id="play" href="/record.html">Play Back</a></p>
+<p><a id="canvas" href="/record.html">Canvas Record</a></p>
+<p><a id="pause" href="/record.html">Pause Resume</a></p>
+<p><a id="stop" href="/record.html">Stop Track</a></p>
+<p><a id="deny" href="http://127.0.0.1:8131/record.html">Deny Origin</a></p>
+<p><a id="getdeny" href="/record.html">Get Deny</a></p>
+<script>
+function log(s) { console.log("RECORD " + s); }
+function ck(name, cond) {
+  log(name + "=" + (cond ? "ok" : "FAIL"));
+}
+function sleep(ms) {
+  return new Promise(function (r) { setTimeout(r, ms); });
+}
+var stream = null, blob = null, chunks = 0;
+async function loadLeg() {
+  ck("api", !!navigator.mediaDevices &&
+     typeof navigator.mediaDevices.getUserMedia ===
+       "function" &&
+     typeof navigator.mediaDevices.enumerateDevices ===
+       "function" &&
+     typeof MediaRecorder === "function" &&
+     typeof MediaStream === "function" &&
+     typeof MediaStreamTrack === "function");
+  ck("mime", MediaRecorder.isTypeSupported(
+       "video/webm;codecs=vp8,opus") &&
+     MediaRecorder.isTypeSupported("video/webm") &&
+     MediaRecorder.isTypeSupported(
+       "audio/webm;codecs=opus") &&
+     !MediaRecorder.isTypeSupported(
+       "video/webm;codecs=vp9,opus") &&
+     !MediaRecorder.isTypeSupported("video/mp4"));
+  var devs = await navigator.mediaDevices
+    .enumerateDevices();
+  var kinds = devs.map(function (d) {
+    return d.kind;
+  }).join(",");
+  ck("enumerate", devs.length === 3 &&
+     kinds === "videoinput,audioinput,audiooutput" &&
+     devs[0].deviceId === "sim-camera-1");
+  var sc = navigator.mediaDevices
+    .getSupportedConstraints();
+  ck("supported-constraints", sc.width && sc.height &&
+     sc.frameRate && sc.deviceId && sc.sampleRate);
+  var pc = await navigator.permissions.query(
+    { name: "camera" });
+  var pm = await navigator.permissions.query(
+    { name: "microphone" });
+  log("perm-camera=" + pc.state);
+  log("perm-mic=" + pm.state);
+  ck("perm-state", pc.state !== "denied" ||
+     location.port === "8131");
+  var e1 = null;
+  try {
+    await navigator.mediaDevices.getUserMedia({});
+  } catch (e) { e1 = e; }
+  ck("gum-empty", e1 && e1.name === "TypeError");
+  var e2 = null;
+  try {
+    await navigator.mediaDevices.getUserMedia(
+      { video: { width: { exact: 1920 } } });
+  } catch (e) { e2 = e; }
+  ck("overconstrained", e2 &&
+     e2.name === "OverconstrainedError" &&
+     e2.constraint === "width");
+  var e3 = null;
+  try { new MediaStreamTrack(); } catch (e) { e3 = e; }
+  ck("ctor-illegal", e3 && e3.name === "TypeError");
+  var empty = new MediaStream();
+  ck("empty-stream", empty.getTracks().length === 0 &&
+     empty.active === false && !!empty.id);
+  var e4 = null;
+  try {
+    new MediaRecorder(empty,
+      { mimeType: "video/mp4" });
+  } catch (e) { e4 = e; }
+  ck("rec-bad-mime", e4 &&
+     e4.name === "NotSupportedError");
+  var e5 = null;
+  try { new MediaRecorder(null); } catch (e) { e5 = e; }
+  ck("rec-no-stream", e5 && e5.name === "TypeError");
+  log("ready");
+}
+async function getMedia() {
+  stream = await navigator.mediaDevices.getUserMedia(
+    { video: { width: 320, height: 240,
+               frameRate: 10 },
+      audio: true });
+  var vt = stream.getVideoTracks();
+  var at = stream.getAudioTracks();
+  ck("gum-tracks", stream.getTracks().length === 2 &&
+     vt.length === 1 && at.length === 1 &&
+     stream.active === true);
+  var vs = vt[0].getSettings();
+  ck("gum-settings", vs.width === 320 &&
+     vs.height === 240 && vs.frameRate === 10 &&
+     vt[0].kind === "video" &&
+     vt[0].readyState === "live" &&
+     vt[0].enabled === true &&
+     vt[0].label.indexOf("simulated") >= 0);
+  var as = at[0].getSettings();
+  ck("gum-audio-settings", as.sampleRate === 48000 &&
+     as.channelCount === 1 &&
+     at[0].label.indexOf("simulated") >= 0);
+  var devs = await navigator.mediaDevices
+    .enumerateDevices();
+  ck("enumerate-labeled",
+     devs[0].label.indexOf("Camera") >= 0 &&
+     devs[1].label.indexOf("Microphone") >= 0);
+  var pc = await navigator.permissions.query(
+    { name: "camera" });
+  ck("perm-granted", pc.state === "granted");
+  log("get-done");
+}
+async function recordAV() {
+  var events = [];
+  chunks = 0;
+  var parts = [];
+  var rec = new MediaRecorder(stream);
+  ck("rec-mime", rec.mimeType ===
+       "video/webm;codecs=vp8,opus" &&
+     rec.state === "inactive" && rec.stream === stream);
+  rec.onstart = function () { events.push("start"); };
+  rec.ondataavailable = function (e) {
+    events.push("data");
+    chunks++;
+    parts.push(e.data);
+  };
+  var stopped = new Promise(function (r) {
+    rec.onstop = function () {
+      events.push("stop");
+      r();
+    };
+  });
+  rec.start(500);
+  ck("rec-state", rec.state === "recording");
+  var e1 = null;
+  try { rec.start(); } catch (e) { e1 = e; }
+  ck("rec-double-start", e1 &&
+     e1.name === "InvalidStateError");
+  await sleep(1700);
+  rec.stop();
+  await stopped;
+  blob = new Blob(parts, { type: rec.mimeType });
+  ck("rec-chunks", chunks >= 2 && blob.size > 4000 &&
+     events[0] === "start" &&
+     events[events.length - 1] === "stop" &&
+     rec.state === "inactive");
+  var buf = await blob.arrayBuffer();
+  var u8 = new Uint8Array(buf);
+  ck("rec-webm-magic", u8[0] === 0x1a && u8[1] === 0x45 &&
+     u8[2] === 0xdf && u8[3] === 0xa3);
+  log("blob-size=" + blob.size);
+  log("record-done");
+}
+async function playBack() {
+  var vd = document.getElementById("vd");
+  var ms = new MediaSource();
+  vd.srcObject = ms;
+  await new Promise(function (r) {
+    ms.addEventListener("sourceopen", r);
+  });
+  var sb = ms.addSourceBuffer(
+    'video/webm;codecs="vp8,opus"');
+  var buf = await blob.arrayBuffer();
+  sb.appendBuffer(buf);
+  await new Promise(function (r) {
+    sb.addEventListener("updateend", r);
+  });
+  ms.endOfStream();
+  ck("play-buffered", sb.buffered.length >= 1 &&
+     sb.buffered.end(0) > 1.0);
+  await vd.play();
+  var waited = 0;
+  while (vd.currentTime < 0.3 && waited < 20000) {
+    await sleep(250);
+    waited += 250;
+  }
+  ck("play-ct", vd.currentTime >= 0.3);
+  ck("play-size", vd.videoWidth === 320 &&
+     vd.videoHeight === 240);
+  log("play-dur=" + vd.duration);
+  vd.pause();
+  log("play-done");
+}
+async function canvasRecord() {
+  var cv = document.getElementById("cv");
+  var g = cv.getContext("2d");
+  g.fillStyle = "#ff0000";
+  g.fillRect(0, 0, 128, 192);
+  g.fillStyle = "#0000ff";
+  g.fillRect(128, 0, 128, 192);
+  var cs = cv.captureStream(10);
+  var vt = cs.getVideoTracks();
+  ck("canvas-track", vt.length === 1 &&
+     vt[0].getSettings().width === 256 &&
+     vt[0].getSettings().height === 192 &&
+     vt[0].label === "Canvas");
+  var parts = [];
+  var rec = new MediaRecorder(cs);
+  rec.ondataavailable = function (e) {
+    parts.push(e.data);
+  };
+  var stopped = new Promise(function (r) {
+    rec.onstop = r;
+  });
+  rec.start();
+  await sleep(700);
+  g.fillStyle = "#00ff00";
+  g.fillRect(0, 0, 256, 96);
+  if (vt[0].requestFrame) vt[0].requestFrame();
+  await sleep(700);
+  rec.requestData();
+  rec.stop();
+  await stopped;
+  var b = new Blob(parts, { type: rec.mimeType });
+  ck("canvas-blob", b.size > 2000 &&
+     rec.mimeType === "video/webm;codecs=vp8");
+  log("canvas-size=" + b.size);
+  log("canvas-done");
+}
+async function pauseResume() {
+  var as = await navigator.mediaDevices.getUserMedia(
+    { audio: true });
+  var parts = [];
+  var events = [];
+  var rec = new MediaRecorder(as);
+  rec.ondataavailable = function (e) {
+    parts.push(e.data);
+  };
+  rec.onpause = function () { events.push("pause"); };
+  rec.onresume = function () { events.push("resume"); };
+  var stopped = new Promise(function (r) {
+    rec.onstop = r;
+  });
+  rec.start(400);
+  await sleep(600);
+  rec.pause();
+  ck("pause-state", rec.state === "paused");
+  await sleep(500);
+  rec.resume();
+  ck("resume-state", rec.state === "recording");
+  await sleep(600);
+  rec.stop();
+  await stopped;
+  var b = new Blob(parts, { type: rec.mimeType });
+  ck("pause-blob", b.size > 1000 &&
+     rec.mimeType === "audio/webm;codecs=opus" &&
+     events.join(",") === "pause,resume");
+  as.getTracks()[0].stop();
+  log("pause-done");
+}
+async function stopTrack() {
+  var vt = stream.getVideoTracks()[0];
+  vt.enabled = false;
+  ck("track-disable", vt.enabled === false);
+  vt.enabled = true;
+  var clone = stream.clone();
+  ck("stream-clone", clone.getTracks().length === 2 &&
+     clone.id !== stream.id && clone.active === true);
+  clone.getTracks().forEach(function (t) { t.stop(); });
+  ck("clone-stopped", clone.active === false &&
+     clone.getTracks()[0].readyState === "ended");
+  ck("orig-live", stream.active === true);
+  log("stop-done");
+}
+async function getDeny() {
+  var e1 = null;
+  try {
+    await navigator.mediaDevices.getUserMedia(
+      { audio: true });
+  } catch (e) { e1 = e; }
+  ck("deny-reject", e1 &&
+     e1.name === "NotAllowedError");
+  log("deny-done");
+}
+function bind(id, fn) {
+  document.getElementById(id).addEventListener(
+    "click", function (e) {
+      e.preventDefault();
+      fn();
+    });
+}
+bind("get", getMedia);
+bind("rec", recordAV);
+bind("play", playBack);
+bind("canvas", canvasRecord);
+bind("pause", pauseResume);
+bind("stop", stopTrack);
+bind("getdeny", getDeny);
+loadLeg();
+</script></body></html>
+"""
+
+RECORD_DEMO = r"""<!DOCTYPE html>
+<html><head><title>Record Demo</title></head>
+<body><h1>RECORD S1 DEMO</h1>
+<p id="out">getUserMedia + MediaRecorder (simulated)</p>
+<canvas id="cv" width="256" height="192"></canvas>
+<video id="vd" width="320" height="240" controls></video>
+<p><a id="run" href="/record-demo.html">Record Demo Run</a></p>
+<script>
+function log(s) { console.log("RECDEMO " + s); }
+function sleep(ms) {
+  return new Promise(function (r) { setTimeout(r, ms); });
+}
+var step = 0;
+async function run() {
+  var out = document.getElementById("out");
+  if (step === 0) {
+    step = 1;
+    out.textContent = "asking camera + microphone...";
+    var stream = await navigator.mediaDevices
+      .getUserMedia({ video: { width: 320,
+                               height: 240,
+                               frameRate: 10 },
+                      audio: true });
+    window.__stream = stream;
+    out.textContent = "stream: " +
+      stream.getTracks().map(function (t) {
+        return t.label;
+      }).join(" + ");
+    log("stream");
+    return;
+  }
+  if (step === 1) {
+    step = 2;
+    out.textContent = "recording 2s webm vp8+opus...";
+    var parts = [];
+    var rec = new MediaRecorder(window.__stream);
+    rec.ondataavailable = function (e) {
+      parts.push(e.data);
+    };
+    var stopped = new Promise(function (r) {
+      rec.onstop = r;
+    });
+    rec.start(500);
+    await sleep(2000);
+    rec.stop();
+    await stopped;
+    window.__blob = new Blob(parts,
+      { type: rec.mimeType });
+    out.textContent = "recorded " + window.__blob.size +
+      " bytes " + rec.mimeType;
+    log("recorded " + window.__blob.size);
+    return;
+  }
+  if (step === 2) {
+    step = 3;
+    out.textContent = "playing back via MSE...";
+    var vd = document.getElementById("vd");
+    var ms = new MediaSource();
+    vd.srcObject = ms;
+    await new Promise(function (r) {
+      ms.addEventListener("sourceopen", r);
+    });
+    var sb = ms.addSourceBuffer(
+      'video/webm;codecs="vp8,opus"');
+    sb.appendBuffer(await window.__blob.arrayBuffer());
+    await new Promise(function (r) {
+      sb.addEventListener("updateend", r);
+    });
+    ms.endOfStream();
+    await vd.play();
+    out.textContent = "playing " + vd.videoWidth + "x" +
+      vd.videoHeight;
+    log("playing");
+    return;
+  }
+}
+document.getElementById("run").addEventListener(
+  "click", function (e) {
+    e.preventDefault();
+    run();
+  });
+log("ready");
+</script></body></html>
+"""
+
 ROUTES = {
     "/": (200, INDEX),
     "/media.html": (200, MEDIA),
@@ -45985,6 +46379,8 @@ ROUTES = {
     "/serial.html": (200, SERIAL_PAGE),
     "/encoder.html": (200, ENCODER_PAGE),
     "/encoder-demo.html": (200, ENCODER_DEMO),
+    "/record.html": (200, RECORD_PAGE),
+    "/record-demo.html": (200, RECORD_DEMO),
     "/serial-demo.html": (200, SERIAL_DEMO),
     "/notif-demo.html": (200, NOTIF_DEMO),
     "/pwa.html": (200, PWA_PAGE),

@@ -2307,6 +2307,15 @@ extern void serial_install(JSContext *ctx, JSRuntime *rt,
 extern void serial_tick(void);
 extern void serial_end_page(void);
 extern void *serial_live_table(int *size);
+/* RECORD-S1: getUserMedia + MediaRecorder (record.c) */
+extern void record_install(JSContext *ctx, JSRuntime *rt,
+                           JSValue glob, JSValue nav,
+                           const char *url);
+extern void record_tick(void);
+extern void record_end_page(void);
+extern void *record_live_table(int *size);
+extern JSValue record_capture_stream(JSContext *ctx,
+                                     int node, int fps);
 extern void notif_reg_props(JSContext *ctx, JSRuntime *rt,
                             JSValue reg, int ri);
 /* PWA-S1: manifest/install JS surface (pwa.c) */
@@ -6584,6 +6593,23 @@ static JSValue js_el_to_blob(JSContext *ctx, JSValueConst t,
     return JS_UNDEFINED;
 }
 
+/* RECORD-S1: canvas.captureStream(frameRate) */
+static JSValue js_el_capture_stream(JSContext *ctx,
+                                    JSValueConst t,
+                                    int argc,
+                                    JSValueConst *argv)
+{
+    int node, fps = -1;
+    if (!js_el_is_canvas(ctx, t, &node))
+        return JS_UNDEFINED;
+    if (argc >= 1 && JS_IsNumber(argv[0])) {
+        double d = 0;
+        JS_ToFloat64(ctx, &d, argv[0]);
+        fps = (int)d;
+    }
+    return record_capture_stream(ctx, node, fps);
+}
+
 
 /* ----- MEDIA-S1: the <audio> element side -----
    Tag-gated on the shared PhoneElement prototype (the
@@ -8824,6 +8850,9 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     /* CANVAS-S2 (canvas elements only) */
     JS_CFUNC_DEF("toDataURL", 0, js_el_to_data_url),
     JS_CFUNC_DEF("toBlob", 1, js_el_to_blob),
+    /* RECORD-S1 (canvas elements only) */
+    JS_CFUNC_DEF("captureStream", 0,
+                 js_el_capture_stream),
     /* MEDIA-S1 (audio elements; other tags report
        undefined, stated) */
     JS_CFUNC_DEF("play", 0, js_el_media_play),
@@ -21605,6 +21634,9 @@ static void js_install_globals(JSContext *ctx)
         midi_install(ctx, g_rt, glob, nav, g_js_url);
         /* SERIAL-S1: navigator.serial + navigator.hid */
         serial_install(ctx, g_rt, glob, nav, g_js_url);
+        /* RECORD-S1: navigator.mediaDevices +
+           MediaStream/MediaRecorder */
+        record_install(ctx, g_rt, glob, nav, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -23024,6 +23056,7 @@ void js_end_page(void)
         fa_end_page(); /* FILEAPI-S1 */
         midi_end_page(); /* MIDI-S1 */
         serial_end_page(); /* SERIAL-S1 */
+        record_end_page(); /* RECORD-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -23123,6 +23156,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* MIDI-S1 table, filled at first save */
     { 0, 0 }, /* SERIAL-S1 table, filled at first save */
     JS_LIVE_ENT(g_fa_js), /* FILEAPI-S1 */
+    { 0, 0 }, /* RECORD-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -23137,95 +23171,100 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 static int js_live_total(void)
 {
     int i, off = 0;
-    /* SERIAL-S1: fill offsets count from the end;
-       JS_LIVE_NENT-1 is the FILEAPI-S1 static entry.
-       (FILEAPI-S1 appended that entry without shifting
-       these offsets, so every table landed one slot
-       off and speech was never saved; fixed here.) */
-    if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
-        js_live_ents[JS_LIVE_NENT - 2].ptr =
-            serial_live_table(
-                &js_live_ents[JS_LIVE_NENT - 2].size);
+    /* Fill offsets count from the end: -1 RECORD-S1,
+       -2 is the FILEAPI-S1 static entry, -3 SERIAL-S1,
+       and so on.  (FILEAPI-S1 once appended its entry
+       without shifting these offsets, so every table
+       landed one slot off and speech was never saved;
+       RECORD-S1 appends and shifts every offset.) */
+    if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
+        js_live_ents[JS_LIVE_NENT - 1].ptr =
+            record_live_table(
+                &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            midi_live_table(
+            serial_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            speech_live_table(
+            midi_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            msession_live_table(
+            speech_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            pay_live_table(
+            webusb_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            cred_live_table(
+            pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 10].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
         js_live_ents[JS_LIVE_NENT - 13].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
         js_live_ents[JS_LIVE_NENT - 14].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 14].size);
     if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
         js_live_ents[JS_LIVE_NENT - 15].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 15].size);
     if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
         js_live_ents[JS_LIVE_NENT - 16].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 16].size);
     if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
         js_live_ents[JS_LIVE_NENT - 17].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 17].size);
     if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
         js_live_ents[JS_LIVE_NENT - 18].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 18].size);
     if (!js_live_ents[JS_LIVE_NENT - 19].ptr)
         js_live_ents[JS_LIVE_NENT - 19].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 19].size);
     if (!js_live_ents[JS_LIVE_NENT - 20].ptr)
         js_live_ents[JS_LIVE_NENT - 20].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 20].size);
     if (!js_live_ents[JS_LIVE_NENT - 21].ptr)
         js_live_ents[JS_LIVE_NENT - 21].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 21].size);
     if (!js_live_ents[JS_LIVE_NENT - 22].ptr)
         js_live_ents[JS_LIVE_NENT - 22].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 22].size);
+    if (!js_live_ents[JS_LIVE_NENT - 23].ptr)
+        js_live_ents[JS_LIVE_NENT - 23].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 23].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -23563,6 +23602,8 @@ void js_tick(void)
     /* SERIAL-S1: picker settle + sensor reply +
        HID inputreport echo */
     serial_tick();
+    /* RECORD-S1: permission settle + recorder frames */
+    record_tick();
     if (g_js_nav_set)
         return;
     for (i = 0; i < JS_MAX_TIMERS && fired < 16; i++) {

@@ -359,9 +359,11 @@ if [ "$BUILD_UI" = "1" ]; then
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c midi.c -o midi.o
   # SERIAL-S1: Web Serial/WebHID JS surface
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c serial.c -o serial.o
+  # RECORD-S1: getUserMedia/MediaRecorder JS surface
+  $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c record.c -o record.o
   $CC $CFLAGS $EXTRA_CFLAGS -c js_tramp.S -o js_tramp.o
   LIBGCC=$(aarch64-linux-gnu-gcc -print-libgcc-file-name)
-  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o opusdec.o opus_silk.o opus_celt.o vorbisdec.o flacdec.o aacdec.o webgl.o wasm.o sw.o rtc.o webgpu.o h3.o waudio.o anim.o worker.o houdini.o codecs.o encoder.o xr.o device.o pwa.o notif.o clip.o cred.o pay.o webusb.o msession.o speech.o midi.o serial.o js_tramp.o $LIBGCC"
+  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o opusdec.o opus_silk.o opus_celt.o vorbisdec.o flacdec.o aacdec.o webgl.o wasm.o sw.o rtc.o webgpu.o h3.o waudio.o anim.o worker.o houdini.o codecs.o encoder.o xr.o device.o pwa.o notif.o clip.o cred.o pay.o webusb.o msession.o speech.o midi.o serial.o record.o js_tramp.o $LIBGCC"
 fi
 $LD -T $LDSCRIPT $OBJS -o $OUTELF
 $OBJCOPY -O binary $OUTELF $OUTIMG

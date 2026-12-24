@@ -78,6 +78,7 @@ extern int notif_host_permission(const char *origin);
 /* CLIP-S1: clipboard-read per-origin store (ui.c) */
 extern int clip_host_read_perm(const char *origin);
 extern int speech_host_mic_perm(const char *origin);
+extern int record_host_cam_perm(const char *origin);
 extern int midi_host_sysex_perm(const char *origin);
 
 #define DEV_MAX_WATCH 8
@@ -889,7 +890,10 @@ dev_perm_states[] = {
     { "notifications", "prompt" },      /* NOTIF-S1: live
                                            state below */
     { "push", "denied" },               /* no push service */
-    { "camera", "denied" },             /* no camera (guest) */
+    { "camera", "prompt" },             /* RECORD-S1:
+                                           simulated
+                                           camera, live
+                                           below */
     { "microphone", "prompt" },         /* SPEECH-S1:
                                            simulated
                                            recognition,
@@ -956,6 +960,18 @@ static JSValue dev_perm_query(JSContext *ctx,
             if (!strcmp(name, "clipboard-write"))
                 state = g_dev.secure ? "granted"
                                      : "denied";
+            /* RECORD-S1: camera reflects the real
+               per-origin store (simulated camera;
+               insecure = denied) */
+            if (!strcmp(name, "camera")) {
+                int cp2 = g_dev.secure
+                              ? record_host_cam_perm(
+                                    g_dev.origin)
+                              : 2;
+                state = cp2 == 1 ? "granted"
+                        : cp2 == 2 ? "denied"
+                                   : "prompt";
+            }
             /* SPEECH-S1: microphone reflects the real
                per-origin store (simulated recognition;
                insecure = denied) */
