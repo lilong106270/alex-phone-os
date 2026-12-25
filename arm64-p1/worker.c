@@ -3721,9 +3721,12 @@ static void wk_register_class(JSContext *ctx, JSRuntime *rt,
     /* JS_SetClassProto takes ownership: do not free */
 }
 #define WK_NFUNCS(a) ((int)(sizeof(a) / sizeof((a)[0])))
+extern void intl_install(JSContext *ctx); /* INTL-S1 */
 static void wk_install_common(JSContext *ctx, JSRuntime *rt,
                               JSValue glob, int is_worker)
 {
+    if (is_worker)
+        intl_install(ctx); /* INTL-S1: worker realm Intl */
     JSValue ctor, proto, ab_proto;
     wk_register_class(ctx, rt, &g_wk_worker_class_id, "Worker",
                       wk_objref_finalizer, wk_worker_funcs,

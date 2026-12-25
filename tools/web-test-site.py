@@ -29046,6 +29046,192 @@ POLISH3 = '<!DOCTYPE html>\n<html>\n<head>\n<meta charset="utf-8">\n<title>Polis
 EXIFGAL = '<!DOCTYPE html>\n<html>\n<head>\n<meta charset="utf-8">\n<title>Exif Gallery Page</title>\n</head>\n<body>\n<h1>Exif Gallery</h1>\n<p><img src="/exif6.jpg" width="240" height="360"></p>\n<p>exifgal end</p>\n</body>\n</html>\n'
 SVG2 = '<!DOCTYPE html>\n<html>\n<head>\n<meta charset="utf-8">\n<title>SVG2 Page</title>\n</head>\n<body>\n<h1>SVG S2</h1>\n<p>svg2 fixture</p>\n<svg width="900" height="1000" viewBox="0 0 900 1000">\n<defs>\n<linearGradient id="lumgrad" x1="0" y1="0" x2="1" y2="0">\n<stop offset="0" stop-color="#ffffff"/>\n<stop offset="1" stop-color="#000000"/>\n</linearGradient>\n<mask id="mlum" maskUnits="userSpaceOnUse" x="0" y="40" width="200" height="120">\n<rect x="0" y="40" width="200" height="120" fill="url(#lumgrad)"/>\n</mask>\n<mask id="malpha" mask-type="alpha" maskUnits="userSpaceOnUse" x="220" y="40" width="200" height="120">\n<rect x="220" y="40" width="100" height="120" fill="#000000" fill-opacity="0.5"/>\n</mask>\n<mask id="mblack" maskUnits="userSpaceOnUse" x="440" y="40" width="200" height="120">\n<rect x="440" y="40" width="200" height="120" fill="#000000"/>\n</mask>\n<mask id="mobb" maskContentUnits="objectBoundingBox">\n<circle cx="0.5" cy="0.5" r="0.5" fill="#ffffff"/>\n</mask>\n<clipPath id="clipobb" clipPathUnits="objectBoundingBox">\n<circle cx="0.5" cy="0.5" r="0.5"/>\n</clipPath>\n<clipPath id="clipusu" transform="translate(20 0)">\n<rect x="220" y="190" width="100" height="120"/>\n</clipPath>\n<clipPath id="clipuse">\n<use href="#clipshape"/>\n</clipPath>\n<rect id="clipshape" x="440" y="190" width="100" height="120"/>\n<path id="motionpath" d="M0 0 L100 40"/>\n</defs>\n<rect x="0" y="0" width="900" height="1000" fill="#ffffff"/>\n<rect x="0" y="0" width="24" height="24" fill="#ff00ff"/>\n<rect x="876" y="0" width="24" height="24" fill="#ff00ff"/>\n<rect x="0" y="976" width="24" height="24" fill="#ff00ff"/>\n<rect x="876" y="976" width="24" height="24" fill="#ff00ff"/>\n<rect x="0" y="40" width="200" height="120" fill="#ff0000" mask="url(#mlum)"/>\n<rect x="220" y="40" width="200" height="120" fill="#0000ff" mask="url(#malpha)"/>\n<rect x="440" y="40" width="200" height="120" fill="#00c800" mask="url(#mblack)"/>\n<rect x="660" y="40" width="200" height="120" fill="#00c800" mask="url(#mobb)"/>\n<rect x="0" y="190" width="200" height="120" fill="#ff8000" clip-path="url(#clipobb)"/>\n<rect x="220" y="190" width="200" height="120" fill="#8000c8" clip-path="url(#clipusu)"/>\n<rect x="440" y="190" width="200" height="120" fill="#00c8c8" clip-path="url(#clipuse)"/>\n<image x="660" y="190" width="200" height="120" href="/demo.png"/>\n<image x="0" y="340" width="200" height="140" href="/demo.png" preserveAspectRatio="xMidYMid slice"/>\n<image x="220" y="340" width="200" height="140" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAoCAYAAACM/rhtAAAAOUlEQVR4nO3OsQ0AAAjDsJ7O58ARsFlKdqeTvnyr0wEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAX+AAxbJ5zd8Zv/uAAAAAElFTkSuQmCC"/>\n<foreignObject x="440" y="340" width="420" height="140">\n<div xmlns="http://www.w3.org/1999/xhtml" style="background-color:#123456;color:#ffffff;font-size:28px">Foreign text wraps inside the box here\n<p>Second block line</p></div>\n</foreignObject>\n<circle cx="60" cy="580" r="40" fill="#ff0000">\n<animate attributeName="cx" from="60" to="160" dur="0.8s" fill="freeze"/>\n</circle>\n<g transform="translate(300 580)">\n<rect x="-50" y="-15" width="100" height="30" fill="#0000ff">\n<animateTransform attributeName="transform" type="rotate" from="0" to="90" dur="0.8s" fill="freeze"/>\n</rect>\n</g>\n<rect x="440" y="540" width="80" height="80" fill="#ff0000" opacity="1">\n<animate attributeName="opacity" from="1" to="0.5" dur="0.8s" fill="freeze"/>\n<animate attributeName="fill" from="#ff0000" to="#0000ff" dur="0.8s" fill="freeze"/>\n</rect>\n<circle cx="760" cy="580" r="30" fill="#00c800">\n<animateMotion dur="0.8s" fill="freeze"><mpath href="#motionpath"/></animateMotion>\n</circle>\n<rect x="0" y="660" width="20" height="60" fill="#ff8000">\n<animate attributeName="width" values="20;120;60" keyTimes="0;0.5;1" dur="0.8s" fill="freeze"/>\n</rect>\n<rect x="220" y="660" width="100" height="60" fill="#c800c8" visibility="hidden">\n<set attributeName="visibility" to="visible" begin="0.2s" dur="indefinite"/>\n</rect>\n<rect x="440" y="660" width="100" height="60" fill="#0080c8">\n<animate attributeName="x" from="440" to="540" dur="0.8s" begin="0.4s" fill="freeze"/>\n</rect>\n<rect x="660" y="660" width="60" height="60" fill="#c8c800">\n<animateTransform attributeName="transform" type="translate" values="0 0;100 0" dur="0.8s" fill="freeze" additive="sum"/>\n</rect>\n<rect x="0" y="780" width="80" height="60" fill="#ff0000">\n<animate attributeName="x" from="0" to="760" dur="2.4s" repeatCount="indefinite"/>\n</rect>\n<text x="48" y="920" font-size="28" fill="#000000">smil row done</text>\n</svg>\n<p>Before <svg width="48" height="48" viewBox="0 0 48 48"><circle cx="24" cy="24" r="22" fill="#ff0000"/></svg> after inline icon text here</p>\n<p>Block <svg style="display:inline-block" width="200" height="80" viewBox="0 0 200 80"><rect x="0" y="0" width="200" height="80" fill="#0000ff"/></svg> tail text</p>\n<p>svg2 end</p>\n<script>\nfunction ck(name, cond) {\n  console.log("SVG2 " + name + "=" + (cond ? "ok" : "FAIL"));\n}\nck("dom", !!document.querySelector("svg"));\nck("mask", !!document.querySelector("mask"));\nck("image", document.querySelectorAll("image").length >= 3);\nck("foreign", !!document.querySelector("foreignObject") ||\n   !!document.querySelector("foreignobject"));\nck("animate", document.querySelectorAll("animate").length >= 5);\nconsole.log("SVG2 DONE");\n</script>\n</body>\n</html>\n'
 
+
+# INTL-S1 fixture: /intl.html checks (load-run, markers
+# INTL name=ok), /intl-demo.html video demo (locale
+# toggle links re-render samples).
+INTL_PAGE_JS = """
+function log(s) { console.log("INTL " + s); }
+function ck(n, c) { log(n + "=" + (c ? "ok" : "FAIL")); }
+function out(s) {
+  document.getElementById("out").textContent = s;
+}
+var D = new Date(Date.UTC(2026, 11, 25, 7, 7, 32));
+function runAll() {
+  ck("api", typeof Intl === "object" &&
+     typeof Intl.DateTimeFormat === "function" &&
+     typeof Intl.NumberFormat === "function" &&
+     typeof Intl.RelativeTimeFormat === "function" &&
+     typeof Intl.ListFormat === "function" &&
+     typeof Intl.PluralRules === "function" &&
+     typeof Intl.Collator === "function" &&
+     typeof Intl.Segmenter === "function" &&
+     typeof Intl.DisplayNames === "function" &&
+     typeof Intl.Locale === "function");
+  ck("default-locale",
+     new Intl.NumberFormat().resolvedOptions().locale === "zh-CN" &&
+     navigator.language === "zh-CN");
+  ck("zh-date", new Intl.DateTimeFormat("zh-CN").format(D) ===
+     "2026/12/25");
+  ck("en-date", new Intl.DateTimeFormat("en-US",
+     {timeZone: "UTC"}).format(D) === "12/25/2026");
+  ck("zh-full", new Intl.DateTimeFormat("zh-CN",
+     {dateStyle: "full", timeStyle: "medium",
+      timeZone: "Asia/Shanghai"}).format(D) ===
+     "2026\\u5e7412\\u670825\\u65e5\\u661f\\u671f\\u4e94 15:07:32");
+  ck("en-full", new Intl.DateTimeFormat("en-US",
+     {dateStyle: "full", timeStyle: "medium",
+      timeZone: "Asia/Shanghai"}).format(D) ===
+     "Friday, December 25, 2026 at 3:07:32 PM");
+  ck("tz-ny", new Intl.DateTimeFormat("en-US",
+     {year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hour12: false,
+      timeZone: "America/New_York"}).format(D) ===
+     "12/25/2026 at 02:07");
+  ck("tz-throw", (function () {
+    try {
+      new Intl.DateTimeFormat("en-US", {timeZone: "Mars/Olympus"});
+      return false;
+    } catch (e) { return e instanceof RangeError; }
+  })());
+  ck("zh-num", new Intl.NumberFormat("zh-CN").format(1234567.891) ===
+     "1,234,567.891");
+  ck("zh-cny", new Intl.NumberFormat("zh-CN",
+     {style: "currency", currency: "CNY"}).format(1234.5) ===
+     "\\u00a51,234.50");
+  ck("en-usd", new Intl.NumberFormat("en-US",
+     {style: "currency", currency: "USD"}).format(1234.5) ===
+     "$1,234.50");
+  ck("percent", new Intl.NumberFormat("en-US",
+     {style: "percent", minimumFractionDigits: 1}).format(0.1234) ===
+     "12.3%");
+  ck("unit", new Intl.NumberFormat("zh-CN",
+     {style: "unit", unit: "kilometer-per-hour"}).format(88) ===
+     "88 km/h");
+  ck("compact-zh", new Intl.NumberFormat("zh-CN",
+     {notation: "compact"}).format(12345678) === "1235\\u4e07");
+  ck("compact-en", new Intl.NumberFormat("en-US",
+     {notation: "compact"}).format(1234567) === "1.2M");
+  var parts = new Intl.NumberFormat("en-US").formatToParts(1234.5);
+  ck("parts", parts.length === 5 && parts[1].type === "group" &&
+     parts[3].type === "decimal" && parts[4].value === "5");
+  ck("rtf-zh", new Intl.RelativeTimeFormat("zh-CN",
+     {numeric: "auto"}).format(-1, "day") === "\\u6628\\u5929");
+  ck("rtf-en", new Intl.RelativeTimeFormat("en-US")
+     .format(3, "hour") === "in 3 hours");
+  ck("list-zh", new Intl.ListFormat("zh-CN")
+     .format(["a", "b", "c"]) === "a\\u3001b\\u548cc");
+  ck("list-en", new Intl.ListFormat("en-US")
+     .format(["a", "b", "c"]) === "a, b, and c");
+  ck("plural", new Intl.PluralRules("en-US").select(1) === "one" &&
+     new Intl.PluralRules("en-US").select(2) === "other" &&
+     new Intl.PluralRules("zh-CN").select(1) === "other" &&
+     new Intl.PluralRules("en-US", {type: "ordinal"})
+       .select(3) === "few");
+  ck("collator", new Intl.Collator("en-US",
+       {sensitivity: "base"}).compare("a", "A") === 0 &&
+     new Intl.Collator("en-US", {numeric: true})
+       .compare("a2", "a10") < 0 &&
+     "b".localeCompare("a", "en-US") > 0);
+  var graphemes = [];
+  var seg = new Intl.Segmenter("en-US").segment("a\\ud83d\\udc68\\u200d\\ud83d\\udc69\\u200d\\ud83d\\udc67b");
+  var it = seg[Symbol.iterator](), step;
+  while (!(step = it.next()).done) graphemes.push(step.value.segment);
+  ck("segmenter", graphemes.length === 3);
+  var words = [];
+  var wseg = new Intl.Segmenter("en-US", {granularity: "word"})
+    .segment("hello world");
+  var wit = wseg[Symbol.iterator]();
+  while (!(step = wit.next()).done)
+    if (step.value.isWordLike) words.push(step.value.segment);
+  ck("segmenter-word", words.join(",") === "hello,world");
+  ck("displaynames", new Intl.DisplayNames("zh-CN",
+       {type: "language"}).of("en") === "\\u82f1\\u8bed" &&
+     new Intl.DisplayNames("en-US", {type: "region"}).of("CN") ===
+       "China");
+  ck("canon", Intl.getCanonicalLocales("ZH-cn")[0] === "zh-CN" &&
+     Intl.supportedValuesOf("timeZone").length >= 6);
+  ck("tolocale", D.toLocaleDateString("en-US",
+       {timeZone: "UTC"}) === "12/25/2026" &&
+     (1234.5).toLocaleString("zh-CN") === "1,234.5");
+  ck("resolved", new Intl.DateTimeFormat("zh-CN",
+       {timeZone: "Asia/Shanghai"}).resolvedOptions().timeZone ===
+       "Asia/Shanghai" &&
+     new Intl.NumberFormat("en-US", {style: "currency",
+       currency: "USD"}).resolvedOptions().currency === "USD");
+  var w = new Worker("/intl-worker.js");
+  w.onmessage = function (e) {
+    ck("worker", e.data === "2026/12/25|1,234.5");
+    log("done=ok");
+    out("INTL done zh " +
+      new Intl.DateTimeFormat("zh-CN",
+        {dateStyle: "full", timeZone: "Asia/Shanghai"}).format(D) +
+      " " + new Intl.NumberFormat("zh-CN",
+        {style: "currency", currency: "CNY"}).format(1234.5));
+  };
+  w.postMessage("go");
+}
+runAll();
+"""
+INTL_WORKER_JS = """
+self.onmessage = function () {
+  var d = new Date(Date.UTC(2026, 11, 25, 7, 7, 32));
+  self.postMessage(
+    new Intl.DateTimeFormat("zh-CN").format(d) + "|" +
+    new Intl.NumberFormat("zh-CN").format(1234.5));
+};
+"""
+INTL_DEMO_JS = """
+var loc = "zh-CN";
+function render() {
+  var d = new Date(Date.UTC(2026, 11, 25, 7, 7, 32));
+  var lines = [
+    new Intl.DateTimeFormat(loc,
+      {dateStyle: "full", timeStyle: "medium",
+       timeZone: "Asia/Shanghai"}).format(d),
+    new Intl.NumberFormat(loc,
+      {style: "currency",
+       currency: loc === "zh-CN" ? "CNY" : "USD"}).format(1234567.89),
+    new Intl.RelativeTimeFormat(loc, {numeric: "auto"})
+      .format(-1, "day") + " / " +
+      new Intl.RelativeTimeFormat(loc).format(3, "hour"),
+    new Intl.ListFormat(loc).format(
+      loc === "zh-CN" ? ["\\u82f9\\u679c", "\\u9999\\u8549", "\\u6a59\\u5b50"]
+                      : ["apple", "banana", "orange"])
+  ];
+  document.getElementById("out").textContent = lines.join(" | ");
+  console.log("INTLDEMO " + loc + " " + lines[0]);
+}
+document.getElementById("zh").addEventListener("click",
+  function (e) { e.preventDefault(); loc = "zh-CN"; render(); });
+document.getElementById("en").addEventListener("click",
+  function (e) { e.preventDefault(); loc = "en-US"; render(); });
+render();
+"""
+INTL_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Intl Page</title></head>
+<body>
+<h1>INTL DEMO</h1>
+<p id="out">waiting</p>
+<script>
+""" + INTL_PAGE_JS + """
+</script></body></html>
+"""
+INTL_DEMO_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Intl Demo</title></head>
+<body>
+<h1>INTL DEMO</h1>
+<p id="out">waiting</p>
+<p><a id="zh" href="/intl-demo.html">Chinese</a></p>
+<p><a id="en" href="/intl-demo.html">English</a></p>
+<script>
+""" + INTL_DEMO_JS + """
+</script></body></html>
+"""
+
+
 EXIF_JPGS = {
     "/exif1.jpg": base64.b64decode("/9j/4QAiRXhpZgAASUkqAAgAAAABABIBAwABAAAAAQAAAAAAAAD/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAgADADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyKiiivyI/0YCvaq8Vr2quev0P4Q+mx/zI/wDua/8AdcKKKK5z+ET5fooor/Vg/oUK/U6vyxr9Tq/gv6bv/Mi/7mv/AHXP0jw+/wCYn/tz/wBuCiiiv4LP0g//2Q=="),
     "/exif2.jpg": base64.b64decode("/9j/4QAiRXhpZgAASUkqAAgAAAABABIBAwABAAAAAgAAAAAAAAD/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAgADADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyKiiivyI/0YCvaq8Vr2quev0P4Q+mx/zI/wDua/8AdcKKKK5z+ET5fooor/Vg/oUK/U6vyxr9Tq/gv6bv/Mi/7mv/AHXP0jw+/wCYn/tz/wBuCiiiv4LP0g//2Q=="),
@@ -47046,6 +47232,9 @@ ROUTES = {
     "/record.html": (200, RECORD_PAGE),
     "/record-demo.html": (200, RECORD_DEMO),
     "/bgsync.html": (200, BGSYNC_PAGE),
+    "/intl.html": (200, INTL_PAGE),
+    "/intl-demo.html": (200, INTL_DEMO_PAGE),
+    "/intl-worker.js": (200, INTL_WORKER_JS),
     "/bgsync-demo.html": (200, BGSYNC_DEMO_PAGE),
     "/rtcmedia.html": (200, RTCMEDIA_PAGE),
     "/rtcmedia-demo.html": (200, RTCMEDIA_DEMO),

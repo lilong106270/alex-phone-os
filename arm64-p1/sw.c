@@ -2940,6 +2940,8 @@ static int sw_ensure_realm(int wi)
         return -1;
     }
     sw_install_classes(w->ctx, w->rt);
+    { extern void intl_install(JSContext *); /* INTL-S1 */
+      intl_install(w->ctx); }
     glob = JS_GetGlobalObject(w->ctx);
     JS_SetPropertyStr(w->ctx, glob, "self",
                       JS_DupValue(w->ctx, glob));

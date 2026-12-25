@@ -363,9 +363,11 @@ if [ "$BUILD_UI" = "1" ]; then
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c record.c -o record.o
   # BGSYNC-S1: Background Sync/Fetch + Badging JS surface
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c bgsync.c -o bgsync.o
+  # INTL-S1: Intl subset JS surface
+  $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c intl.c -o intl.o
   $CC $CFLAGS $EXTRA_CFLAGS -c js_tramp.S -o js_tramp.o
   LIBGCC=$(aarch64-linux-gnu-gcc -print-libgcc-file-name)
-  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o opusdec.o opus_silk.o opus_celt.o vorbisdec.o flacdec.o aacdec.o webgl.o wasm.o sw.o rtc.o webgpu.o h3.o waudio.o anim.o worker.o houdini.o codecs.o encoder.o xr.o device.o pwa.o notif.o clip.o cred.o pay.o webusb.o msession.o speech.o midi.o serial.o record.o bgsync.o js_tramp.o $LIBGCC"
+  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o opusdec.o opus_silk.o opus_celt.o vorbisdec.o flacdec.o aacdec.o webgl.o wasm.o sw.o rtc.o webgpu.o h3.o waudio.o anim.o worker.o houdini.o codecs.o encoder.o xr.o device.o pwa.o notif.o clip.o cred.o pay.o webusb.o msession.o speech.o midi.o serial.o record.o bgsync.o intl.o js_tramp.o $LIBGCC"
 fi
 $LD -T $LDSCRIPT $OBJS -o $OUTELF
 $OBJCOPY -O binary $OUTELF $OUTIMG
