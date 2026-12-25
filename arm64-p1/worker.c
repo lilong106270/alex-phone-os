@@ -3532,25 +3532,6 @@ static JSValue wk_perf_now(JSContext *ctx, JSValueConst t,
     (void)argv;
     return JS_NewFloat64(ctx, (double)js_host_millis());
 }
-static JSValue wk_crypto_random(JSContext *ctx, JSValueConst t,
-                                int argc, JSValueConst *argv)
-{
-    size_t off, blen, bpe, alen;
-    JSValue buf;
-    uint8_t *p;
-    (void)t;
-    if (argc < 1)
-        return JS_ThrowTypeError(ctx, "typed array required");
-    buf = JS_GetTypedArrayBuffer(ctx, argv[0], &off, &blen,
-                                 &bpe);
-    if (JS_IsException(buf))
-        return buf;
-    p = JS_GetArrayBuffer(ctx, &alen, buf);
-    if (p)
-        js_host_rtc_rng(p + off, (int)blen);
-    JS_FreeValue(ctx, buf);
-    return JS_DupValue(ctx, argv[0]);
-}
 static JSValue wk_text_codec_ctor(JSContext *ctx,
                                   JSValueConst t, int argc,
                                   JSValueConst *argv,
@@ -3722,6 +3703,8 @@ static void wk_register_class(JSContext *ctx, JSRuntime *rt,
 }
 #define WK_NFUNCS(a) ((int)(sizeof(a) / sizeof((a)[0])))
 extern void intl_install(JSContext *ctx); /* INTL-S1 */
+extern void crypto_install(JSContext *ctx,
+                           const char *url); /* CRYPTO-S1 */
 static void wk_install_common(JSContext *ctx, JSRuntime *rt,
                               JSValue glob, int is_worker)
 {
@@ -3914,7 +3897,6 @@ static void wk_install_worker_globals(JSContext *ctx, int wi)
     JSValue loc = JS_NewObject(ctx);
     JSValue nav = JS_NewObject(ctx);
     JSValue perf = JS_NewObject(ctx);
-    JSValue crypto = JS_NewObject(ctx);
     JSValue url_obj = JS_NewObject(ctx);
     struct wk_worker *W = &g_wk.workers[wi];
     const char *u = W->url;
@@ -4073,11 +4055,8 @@ static void wk_install_worker_globals(JSContext *ctx, int wi)
         ctx, perf, "now",
         JS_NewCFunction(ctx, wk_perf_now, "now", 0));
     JS_SetPropertyStr(ctx, glob, "performance", perf);
-    JS_SetPropertyStr(
-        ctx, crypto, "getRandomValues",
-        JS_NewCFunction(ctx, wk_crypto_random,
-                        "getRandomValues", 1));
-    JS_SetPropertyStr(ctx, glob, "crypto", crypto);
+    /* CRYPTO-S1: full WebCrypto in worker realm */
+    crypto_install(ctx, W->url);
     JS_SetPropertyStr(
         ctx, url_obj, "createObjectURL",
         JS_NewCFunction(ctx, wk_url_create,

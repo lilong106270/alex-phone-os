@@ -2942,6 +2942,9 @@ static int sw_ensure_realm(int wi)
     sw_install_classes(w->ctx, w->rt);
     { extern void intl_install(JSContext *); /* INTL-S1 */
       intl_install(w->ctx); }
+    { extern void crypto_install(JSContext *,
+                                 const char *);
+      crypto_install(w->ctx, w->script_url); } /* CRYPTO-S1 */
     glob = JS_GetGlobalObject(w->ctx);
     JS_SetPropertyStr(w->ctx, glob, "self",
                       JS_DupValue(w->ctx, glob));

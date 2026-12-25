@@ -29468,6 +29468,373 @@ SENSOR_DEMO_PAGE = """<!DOCTYPE html>
 </script></body></html>
 """
 
+# CRYPTO-S1 fixture: /crypto.html checks (markers
+# CRYPTO name=ok), /crypto-demo.html video demo,
+# /crypto-worker.js worker-realm subtle check.
+CRYPTO_PAGE_JS = """
+function log(s) { console.log("CRYPTO " + s); }
+function ck(n, c) { log(n + "=" + (c ? "ok" : "FAIL")); }
+function enc(s) {
+  var out = new Uint8Array(s.length);
+  for (var i = 0; i < s.length; i++)
+    out[i] = s.charCodeAt(i) & 0xff;
+  return out;
+}
+function dec(b) {
+  var s = "", u = new Uint8Array(b);
+  for (var i = 0; i < u.length; i++)
+    s += String.fromCharCode(u[i]);
+  return s;
+}
+function hex(b) {
+  var u = new Uint8Array(b), s = "";
+  for (var i = 0; i < u.length; i++)
+    s += (u[i] < 16 ? "0" : "") + u[i].toString(16);
+  return s;
+}
+async function rejects(p, name) {
+  try { await p; return false; }
+  catch (e) { return e && e.name === name; }
+}
+async function main() {
+  var subtle = crypto.subtle;
+  ck("api", !!subtle && typeof subtle.digest === "function" &&
+     typeof subtle.generateKey === "function" &&
+     typeof CryptoKey === "function");
+  ck("secure", window.isSecureContext === true);
+  var r1 = crypto.getRandomValues(new Uint8Array(16));
+  var r2 = crypto.getRandomValues(new Uint8Array(16));
+  ck("random", r1.length === 16 && hex(r1) !== hex(r2));
+  ck("uuid", /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+       .test(crypto.randomUUID()));
+  ck("digest1", hex(await subtle.digest("SHA-1",
+       enc("abc"))) ===
+     "a9993e364706816aba3e25717850c26c9cd0d89d");
+  ck("digest256", hex(await subtle.digest("SHA-256",
+       enc("abc"))) ===
+     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  ck("digest384", hex(await subtle.digest("SHA-384",
+       enc("abc"))).slice(0, 32) ===
+     "cb00753f45a35e8bb5a03d699ac65007");
+  ck("digest512", hex(await subtle.digest("SHA-512",
+       enc("abc"))).slice(0, 32) ===
+     "ddaf35a193617abacc417349ae204131");
+  ck("digest-err", await rejects(
+       subtle.digest("SHA-224", enc("x")),
+       "NotSupportedError"));
+
+  var hk = await subtle.importKey(
+    "raw", enc("key"), { name: "HMAC", hash: "SHA-256" },
+    false, ["sign", "verify"]);
+  var mac = await subtle.sign("HMAC", hk,
+                              enc("The quick brown fox jumps over the lazy dog"));
+  ck("hmac", hex(mac) ===
+     "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+  ck("hmac-verify", await subtle.verify(
+       "HMAC", hk, mac,
+       enc("The quick brown fox jumps over the lazy dog")) &&
+     !(await subtle.verify("HMAC", hk, mac, enc("nope"))));
+
+  var ak = await subtle.generateKey(
+    { name: "AES-GCM", length: 256 }, true,
+    ["encrypt", "decrypt", "wrapKey", "unwrapKey"]);
+  var iv = crypto.getRandomValues(new Uint8Array(12));
+  var ct = await subtle.encrypt(
+    { name: "AES-GCM", iv: iv, additionalData: enc("aad") },
+    ak, enc("secret message"));
+  ck("aes-gcm", dec(await subtle.decrypt(
+       { name: "AES-GCM", iv: iv, additionalData: enc("aad") },
+       ak, ct)) === "secret message");
+  var bad = new Uint8Array(ct); bad[0] ^= 1;
+  ck("gcm-tamper", await rejects(
+       subtle.decrypt({ name: "AES-GCM", iv: iv,
+                        additionalData: enc("aad") },
+                      ak, bad), "OperationError"));
+
+  var ck128 = await subtle.generateKey(
+    { name: "AES-CBC", length: 128 }, true,
+    ["encrypt", "decrypt"]);
+  var iv16 = new Uint8Array(16);
+  var cct = await subtle.encrypt(
+    { name: "AES-CBC", iv: iv16 }, ck128,
+    enc("0123456789abcdef!"));
+  ck("aes-cbc", dec(await subtle.decrypt(
+       { name: "AES-CBC", iv: iv16 }, ck128, cct)) ===
+     "0123456789abcdef!");
+  var tk = await subtle.generateKey(
+    { name: "AES-CTR", length: 128 }, true,
+    ["encrypt", "decrypt"]);
+  var tct = await subtle.encrypt(
+    { name: "AES-CTR", counter: iv16, length: 64 }, tk,
+    enc("counter mode data"));
+  ck("aes-ctr", dec(await subtle.decrypt(
+       { name: "AES-CTR", counter: iv16, length: 64 }, tk,
+       tct)) === "counter mode data");
+
+  var ec = await subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" }, true,
+    ["sign", "verify"]);
+  var sig = await subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" }, ec.privateKey,
+    enc("sign me"));
+  ck("ecdsa", sig.byteLength === 64 && await subtle.verify(
+       { name: "ECDSA", hash: "SHA-256" }, ec.publicKey,
+       sig, enc("sign me")));
+  var spki = await subtle.exportKey("spki", ec.publicKey);
+  var pub2 = await subtle.importKey(
+    "spki", spki, { name: "ECDSA", namedCurve: "P-256" },
+    true, ["verify"]);
+  ck("ecdsa-spki", await subtle.verify(
+       { name: "ECDSA", hash: "SHA-256" }, pub2, sig,
+       enc("sign me")));
+  var pkcs8 = await subtle.exportKey("pkcs8", ec.privateKey);
+  var priv2 = await subtle.importKey(
+    "pkcs8", pkcs8, { name: "ECDSA", namedCurve: "P-256" },
+    true, ["sign"]);
+  ck("ecdsa-pkcs8", await subtle.verify(
+       { name: "ECDSA", hash: "SHA-256" }, ec.publicKey,
+       await subtle.sign({ name: "ECDSA", hash: "SHA-256" },
+                         priv2, enc("sign me")),
+       enc("sign me")));
+
+  var dh1 = await subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" }, false,
+    ["deriveBits", "deriveKey"]);
+  var dh2 = await subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" }, false,
+    ["deriveBits", "deriveKey"]);
+  var b1 = await subtle.deriveBits(
+    { name: "ECDH", public: dh2.publicKey },
+    dh1.privateKey, 256);
+  var b2 = await subtle.deriveBits(
+    { name: "ECDH", public: dh1.publicKey },
+    dh2.privateKey, 256);
+  ck("ecdh", hex(b1) === hex(b2) && b1.byteLength === 32);
+
+  var pw = await subtle.importKey(
+    "raw", enc("password"), "PBKDF2", false,
+    ["deriveBits", "deriveKey"]);
+  var dk = await subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: enc("salt"),
+      iterations: 1 }, pw, 256);
+  ck("pbkdf2", hex(dk) ===
+     "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+  var ikm = await subtle.importKey(
+    "raw", new Uint8Array(22).fill(0x0b), "HKDF", false,
+    ["deriveBits"]);
+  var salt = new Uint8Array(
+    [0,1,2,3,4,5,6,7,8,9,10,11,12]);
+  var info = new Uint8Array(
+    [0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9]);
+  var okm = await subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt: salt,
+      info: info }, ikm, 336);
+  ck("hkdf", hex(okm) ===
+     "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+
+  var rsa = await subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 1024,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256" }, true, ["sign", "verify"]);
+  var rsig = await subtle.sign("RSASSA-PKCS1-v1_5",
+                               rsa.privateKey, enc("rsa"));
+  ck("rsa-sign", rsig.byteLength === 128 &&
+     await subtle.verify("RSASSA-PKCS1-v1_5", rsa.publicKey,
+                         rsig, enc("rsa")));
+  var rsaJwk = await subtle.exportKey("jwk", rsa.privateKey);
+  var rsaBack = await subtle.importKey(
+    "jwk", rsaJwk,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, true,
+    ["sign"]);
+  ck("rsa-jwk", await subtle.verify(
+       "RSASSA-PKCS1-v1_5", rsa.publicKey,
+       await subtle.sign("RSASSA-PKCS1-v1_5", rsaBack,
+                         enc("rsa")), enc("rsa")));
+
+  var oaep = await subtle.generateKey(
+    { name: "RSA-OAEP", modulusLength: 1024,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256" }, true,
+    ["encrypt", "decrypt", "wrapKey", "unwrapKey"]);
+  var oct = await subtle.encrypt({ name: "RSA-OAEP" },
+                                 oaep.publicKey,
+                                 enc("oaep secret"));
+  ck("rsa-oaep", dec(await subtle.decrypt(
+       { name: "RSA-OAEP" }, oaep.privateKey, oct)) ===
+     "oaep secret");
+
+  var kek = await subtle.generateKey(
+    { name: "AES-KW", length: 256 }, true,
+    ["wrapKey", "unwrapKey"]);
+  var araw = hex(await subtle.exportKey("raw", ak));
+  var wrapped = await subtle.wrapKey("raw", ak, kek,
+                                     "AES-KW");
+  var unwrapped = await subtle.unwrapKey(
+    "raw", wrapped, kek, "AES-KW",
+    { name: "AES-GCM", length: 256 }, true, ["encrypt"]);
+  ck("wrap-kw", hex(await subtle.exportKey(
+       "raw", unwrapped)) === araw);
+  var wrapped2 = await subtle.wrapKey(
+    "raw", ak, oaep.publicKey, { name: "RSA-OAEP" });
+  var unwrapped2 = await subtle.unwrapKey(
+    "raw", wrapped2, oaep.privateKey, { name: "RSA-OAEP" },
+    { name: "AES-GCM", length: 256 }, true, ["encrypt"]);
+  ck("wrap-oaep", hex(await subtle.exportKey(
+       "raw", unwrapped2)) === araw);
+
+  var noExt = await subtle.generateKey(
+    { name: "AES-GCM", length: 128 }, false, ["encrypt"]);
+  ck("nonextract", await rejects(
+       subtle.exportKey("raw", noExt),
+       "InvalidAccessError"));
+  ck("usage-err", await rejects(
+       subtle.decrypt({ name: "AES-GCM", iv: iv }, noExt,
+                      enc("x")), "InvalidAccessError"));
+  ck("unsupported", await rejects(
+       subtle.generateKey(
+         { name: "ECDSA", namedCurve: "P-384" }, true,
+         ["sign"]), "NotSupportedError"));
+
+  var w = new Worker("/crypto-worker.js");
+  var wres = await new Promise(function (res) {
+    var to = setTimeout(function () { res("timeout"); },
+                        20000);
+    w.onmessage = function (e) {
+      clearTimeout(to); res(e.data);
+    };
+    w.onerror = function () {
+      clearTimeout(to); res("error");
+    };
+    w.postMessage("go");
+  });
+  ck("worker", wres === "worker-ok");
+  document.getElementById("out").textContent =
+    "crypto checks done";
+  log("done=ok");
+}
+main().catch(function (e) {
+  log("fatal=" + (e && e.name) + ":" + (e && e.message));
+  log("done=FAIL");
+});
+"""
+CRYPTO_WORKER_JS = """
+function enc(s) {
+  var out = new Uint8Array(s.length);
+  for (var i = 0; i < s.length; i++)
+    out[i] = s.charCodeAt(i) & 0xff;
+  return out;
+}
+function hex(b) {
+  var u = new Uint8Array(b), s = "";
+  for (var i = 0; i < u.length; i++)
+    s += (u[i] < 16 ? "0" : "") + u[i].toString(16);
+  return s;
+}
+onmessage = function () {
+  crypto.subtle.digest("SHA-256", enc("abc")).then(
+    function (d) {
+      var ok = hex(d) ===
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&
+        crypto.randomUUID().length === 36;
+      postMessage(ok ? "worker-ok" : "worker-bad");
+    },
+    function (e) { postMessage("worker-err:" + e.name); });
+};
+"""
+CRYPTO_DEMO_JS = """
+function enc(s) {
+  var out = new Uint8Array(s.length);
+  for (var i = 0; i < s.length; i++)
+    out[i] = s.charCodeAt(i) & 0xff;
+  return out;
+}
+function dec(b) {
+  var s = "", u = new Uint8Array(b);
+  for (var i = 0; i < u.length; i++)
+    s += String.fromCharCode(u[i]);
+  return s;
+}
+function hex(b) {
+  var u = new Uint8Array(b), s = "";
+  for (var i = 0; i < u.length; i++)
+    s += (u[i] < 16 ? "0" : "") + u[i].toString(16);
+  return s;
+}
+function show(id, text) {
+  document.getElementById(id).textContent = text;
+}
+var state = {};
+document.getElementById("run").addEventListener("click",
+  function (e) {
+    e.preventDefault();
+    run();
+  });
+async function run() {
+  var subtle = crypto.subtle;
+  show("out", "hashing...");
+  var d = await subtle.digest("SHA-256",
+                              enc("Alex Phone OS"));
+  show("hash", "SHA-256: " + hex(d).slice(0, 40) + "...");
+  console.log("CRYPTODEMO hash");
+  var key = await subtle.generateKey(
+    { name: "AES-GCM", length: 256 }, true,
+    ["encrypt", "decrypt"]);
+  var iv = crypto.getRandomValues(new Uint8Array(12));
+  var ct = await subtle.encrypt({ name: "AES-GCM", iv: iv },
+                                key,
+                                enc("hello from Alex Phone OS"));
+  show("cipher", "AES-GCM cipher: " +
+       hex(ct).slice(0, 40) + "...");
+  console.log("CRYPTODEMO cipher");
+  var pt = await subtle.decrypt({ name: "AES-GCM", iv: iv },
+                                key, ct);
+  show("plain", "decrypted: " + dec(pt));
+  console.log("CRYPTODEMO plain");
+  var ec = await subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" }, true,
+    ["sign", "verify"]);
+  var sig = await subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" }, ec.privateKey,
+    enc("Alex Phone OS"));
+  var okv = await subtle.verify(
+    { name: "ECDSA", hash: "SHA-256" }, ec.publicKey, sig,
+    enc("Alex Phone OS"));
+  show("sign", "ECDSA P-256 verify: " +
+       (okv ? "VALID" : "INVALID"));
+  console.log("CRYPTODEMO sign");
+  show("uuid", "randomUUID: " + crypto.randomUUID());
+  show("out", "crypto demo done");
+  console.log("CRYPTODEMO done");
+}
+console.log("CRYPTODEMO ready");
+"""
+CRYPTO_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Crypto Page</title></head>
+<body>
+<h1>CRYPTO DEMO</h1>
+<p id="out">waiting</p>
+<script>
+""" + CRYPTO_PAGE_JS + """
+</script></body></html>
+"""
+CRYPTO_DEMO_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Crypto Demo</title></head>
+<body>
+<h1>CRYPTO DEMO</h1>
+<p><a id="run" href="/crypto-demo.html">Run Crypto Demo</a></p>
+<p id="out">subtle crypto idle</p>
+<p id="hash">SHA-256: -</p>
+<p id="cipher">AES-GCM cipher: -</p>
+<p id="plain">decrypted: -</p>
+<p id="sign">ECDSA P-256 verify: -</p>
+<p id="uuid">randomUUID: -</p>
+<script>
+""" + CRYPTO_DEMO_JS + """
+</script></body></html>
+"""
+
 EXIF_JPGS = {
     "/exif1.jpg": base64.b64decode("/9j/4QAiRXhpZgAASUkqAAgAAAABABIBAwABAAAAAQAAAAAAAAD/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAgADADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyKiiivyI/0YCvaq8Vr2quev0P4Q+mx/zI/wDua/8AdcKKKK5z+ET5fooor/Vg/oUK/U6vyxr9Tq/gv6bv/Mi/7mv/AHXP0jw+/wCYn/tz/wBuCiiiv4LP0g//2Q=="),
     "/exif2.jpg": base64.b64decode("/9j/4QAiRXhpZgAASUkqAAgAAAABABIBAwABAAAAAgAAAAAAAAD/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAgADADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyKiiivyI/0YCvaq8Vr2quev0P4Q+mx/zI/wDua/8AdcKKKK5z+ET5fooor/Vg/oUK/U6vyxr9Tq/gv6bv/Mi/7mv/AHXP0jw+/wCYn/tz/wBuCiiiv4LP0g//2Q=="),
@@ -47473,6 +47840,9 @@ ROUTES = {
     "/intl-worker.js": (200, INTL_WORKER_JS),
     "/sensor.html": (200, SENSOR_PAGE),
     "/sensor-demo.html": (200, SENSOR_DEMO_PAGE),
+    "/crypto.html": (200, CRYPTO_PAGE),
+    "/crypto-demo.html": (200, CRYPTO_DEMO_PAGE),
+    "/crypto-worker.js": (200, CRYPTO_WORKER_JS),
     "/bgsync-demo.html": (200, BGSYNC_DEMO_PAGE),
     "/rtcmedia.html": (200, RTCMEDIA_PAGE),
     "/rtcmedia-demo.html": (200, RTCMEDIA_DEMO),
