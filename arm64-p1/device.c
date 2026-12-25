@@ -883,6 +883,8 @@ dev_perm_states[] = {
     { "accelerometer", "granted" },     /* simulated */
     { "gyroscope", "granted" },         /* simulated */
     { "magnetometer", "granted" },      /* simulated */
+    { "ambient-light-sensor", "granted" },
+                                          /* SENSOR-S1 */
     { "persistent-storage", "granted" },
     { "screen-wake-lock", "granted" },
     { "clipboard-write", "granted" },

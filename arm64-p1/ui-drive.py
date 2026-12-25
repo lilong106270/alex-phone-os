@@ -48268,6 +48268,193 @@ def main_intl():
     return rc
 
 
+def main_sensor():
+    """SENSOR-S1: Generic Sensor API subset (simulated).
+
+    Single boot, proxy :8126 + site :8130, /sensor.html
+    load-run checks (8 sensor types, activate/reading/
+    stop/restart, frequency clamp, quaternion/matrix,
+    posture consistency with deviceorientation,
+    permissions), then /sensor-demo.html Start/Stop.
+    Evidence: logs/parallel-sensor-serial.log,
+    results/parallel-sensor-{page,demo}.png.
+    """
+    tag = "parallel-sensor"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "sensor-s1",
+                        "sensor-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+    links = {}
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=120):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def collect_links(off):
+        for ln in log_from(off).splitlines():
+            if "UI WEB link" in ln:
+                mx = re.search(r"y=(\d+) x=(\d+) .*t=(.+)$",
+                               ln)
+                if mx:
+                    links[mx.group(3).strip()] = (
+                        int(mx.group(2)) + 40,
+                        int(mx.group(1)) + 20)
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        off = nav("127.0.0.1:8130/sensor.html",
+                  "Sensor Page")
+        wants = ["api", "abstract", "bad-options",
+                 "instanceof", "start", "accel",
+                 "timestamp", "freq-clamp", "gyro",
+                 "gravity", "linear", "magnetometer",
+                 "light", "absori", "relori", "matrix",
+                 "matrix-bad", "posture", "permissions",
+                 "stop-state", "stop", "restart",
+                 "remove-listener", "done"]
+        for w in wants:
+            if not wait_marker(
+                    off, f"UI JS log SENSOR {w}=ok", 90):
+                raise RuntimeError(f"SENSOR {w}=ok missing")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "UI JS log SENSOR " in ln
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"SENSOR failures: {fails}")
+        steps.append(f"{len(wants)} SENSOR checks ok")
+        shot("parallel-sensor-page")
+
+        off = nav("127.0.0.1:8130/sensor-demo.html",
+                  "Sensor Demo")
+        if not wait_marker(off, "SENSORDEMO ready", 60):
+            raise RuntimeError("demo ready missing")
+        collect_links(off)
+        if "Start Sensors" not in links:
+            raise RuntimeError(
+                f"Start Sensors link not found "
+                f"({sorted(links)})")
+        off = _log_size(log1)
+        qmp.tap(*links["Start Sensors"])
+        if not wait_marker(off, "SENSORDEMO started", 60):
+            raise RuntimeError("demo started missing")
+        if not wait_marker(off, "SENSORDEMO n=10", 90):
+            raise RuntimeError("demo readings missing")
+        steps.append("demo live readings flowing")
+        shot("parallel-sensor-demo")
+        collect_links(off)
+        off = _log_size(log1)
+        qmp.tap(*links["Stop Sensors"])
+        if not wait_marker(off, "SENSORDEMO stopped", 60):
+            raise RuntimeError("demo stopped missing")
+        steps.append("demo stop ok")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qmp is not None:
+            try:
+                qmp.quit()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.wait(timeout=10)
+            except Exception:
+                qemu.kill()
+        for p in procs:
+            p.terminate()
+    for s_ in steps:
+        print(s_)
+    print("RESULT sensor rc=%d" % rc)
+    return rc
+
+
 def main_bgsync():
     """BGSYNC-S1: Background Sync / Periodic Sync /
     Background Fetch / Badging subset.
@@ -48876,6 +49063,8 @@ if __name__ == "__main__":
         sys.exit(main_bgsync())
     if len(sys.argv) > 1 and sys.argv[1] == "intl":
         sys.exit(main_intl())
+    if len(sys.argv) > 1 and sys.argv[1] == "sensor":
+        sys.exit(main_sensor())
     if len(sys.argv) > 1 and sys.argv[1] == "record":
         sys.exit(main_record())
     if len(sys.argv) > 1 and sys.argv[1] == "encoder":

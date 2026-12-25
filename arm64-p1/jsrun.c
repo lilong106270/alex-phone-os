@@ -2342,6 +2342,12 @@ extern void bgsync_reg_props(JSContext *ctx, JSRuntime *rt,
                              JSValue reg, int ri);
 /* INTL-S1: Intl subset (intl.c) */
 extern void intl_install(JSContext *ctx);
+/* SENSOR-S1: Generic Sensor API subset (sensor.c) */
+extern void sensor_install(JSContext *ctx, JSRuntime *rt,
+                           JSValue glob, const char *url);
+extern void sensor_tick(void);
+extern void sensor_end_page(void);
+extern void *sensor_live_table(int *size);
 /* PWA-S1: manifest/install JS surface (pwa.c) */
 extern void pwa_install(JSContext *ctx, JSValue glob);
 extern void pwa_tick(void);
@@ -21686,6 +21692,8 @@ static void js_install_globals(JSContext *ctx)
         bgsync_install(ctx, g_rt, glob, nav, g_js_url);
         /* INTL-S1: Intl (zh-CN/en-US subset) */
         intl_install(ctx);
+        /* SENSOR-S1: Generic Sensor API (simulated) */
+        sensor_install(ctx, g_rt, glob, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -23122,6 +23130,7 @@ void js_end_page(void)
         serial_end_page(); /* SERIAL-S1 */
         record_end_page(); /* RECORD-S1 */
         bgsync_end_page(); /* BGSYNC-S1 */
+        sensor_end_page(); /* SENSOR-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -23223,6 +23232,7 @@ static struct js_live_ent js_live_ents[] = {
     JS_LIVE_ENT(g_fa_js), /* FILEAPI-S1 */
     { 0, 0 }, /* RECORD-S1 table, filled at first save */
     { 0, 0 }, /* BGSYNC-S1 table, filled at first save */
+    { 0, 0 }, /* SENSOR-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -23237,105 +23247,109 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 static int js_live_total(void)
 {
     int i, off = 0;
-    /* Fill offsets count from the end: -1 BGSYNC-S1,
-       -2 RECORD-S1, -3 is the FILEAPI-S1 static entry,
-       -4 SERIAL-S1, and so on.  (FILEAPI-S1 once
+    /* Fill offsets count from the end: -1 SENSOR-S1,
+       -2 BGSYNC-S1, -3 RECORD-S1, -4 is the FILEAPI-S1
+       static entry, -5 SERIAL-S1, and so on.  (FILEAPI-S1 once
        appended its entry without shifting these
        offsets, so every table landed one slot off and
        speech was never saved; appends shift every
        offset.) */
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            bgsync_live_table(
+            sensor_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            record_live_table(
+            bgsync_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
-    if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
-        js_live_ents[JS_LIVE_NENT - 4].ptr =
-            serial_live_table(
-                &js_live_ents[JS_LIVE_NENT - 4].size);
+    if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
+        js_live_ents[JS_LIVE_NENT - 3].ptr =
+            record_live_table(
+                &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            midi_live_table(
+            serial_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            speech_live_table(
+            midi_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            msession_live_table(
+            speech_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            pay_live_table(
+            webusb_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            cred_live_table(
+            pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 10].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
         js_live_ents[JS_LIVE_NENT - 13].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
         js_live_ents[JS_LIVE_NENT - 14].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 14].size);
     if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
         js_live_ents[JS_LIVE_NENT - 15].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 15].size);
     if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
         js_live_ents[JS_LIVE_NENT - 16].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 16].size);
     if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
         js_live_ents[JS_LIVE_NENT - 17].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 17].size);
     if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
         js_live_ents[JS_LIVE_NENT - 18].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 18].size);
     if (!js_live_ents[JS_LIVE_NENT - 19].ptr)
         js_live_ents[JS_LIVE_NENT - 19].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 19].size);
     if (!js_live_ents[JS_LIVE_NENT - 20].ptr)
         js_live_ents[JS_LIVE_NENT - 20].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 20].size);
     if (!js_live_ents[JS_LIVE_NENT - 21].ptr)
         js_live_ents[JS_LIVE_NENT - 21].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 21].size);
     if (!js_live_ents[JS_LIVE_NENT - 22].ptr)
         js_live_ents[JS_LIVE_NENT - 22].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 22].size);
     if (!js_live_ents[JS_LIVE_NENT - 23].ptr)
         js_live_ents[JS_LIVE_NENT - 23].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 23].size);
     if (!js_live_ents[JS_LIVE_NENT - 24].ptr)
         js_live_ents[JS_LIVE_NENT - 24].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 24].size);
+    if (!js_live_ents[JS_LIVE_NENT - 25].ptr)
+        js_live_ents[JS_LIVE_NENT - 25].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 25].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -23677,6 +23691,8 @@ void js_tick(void)
     record_tick();
     /* BGSYNC-S1: bgfetch progress delivery */
     bgsync_tick();
+    /* SENSOR-S1: generic sensor readings */
+    sensor_tick();
     /* RTC-S3: push MediaStream frames to <video> */
     {
         static unsigned char rgba[640 * 480 * 4];

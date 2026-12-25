@@ -29232,6 +29232,242 @@ INTL_DEMO_PAGE = """<!DOCTYPE html>
 """
 
 
+# SENSOR-S1 fixture: /sensor.html checks (markers
+# SENSOR name=ok), /sensor-demo.html video demo
+# (live simulated readouts + Start/Stop links).
+SENSOR_PAGE_JS = """
+function log(s) { console.log("SENSOR " + s); }
+function ck(n, c) { log(n + "=" + (c ? "ok" : "FAIL")); }
+function sleep(ms) { return new Promise(function (r) {
+  setTimeout(r, ms); }); }
+function mag3(o) {
+  return Math.sqrt(o.x * o.x + o.y * o.y + o.z * o.z);
+}
+function waitReading(sensor, ms) {
+  return new Promise(function (res) {
+    var done = false;
+    function h() {
+      if (done) return;
+      done = true;
+      sensor.removeEventListener("reading", h);
+      res(true);
+    }
+    sensor.addEventListener("reading", h);
+    setTimeout(function () {
+      if (!done) { done = true; res(false); }
+    }, ms);
+  });
+}
+(async function () {
+  ck("api", typeof Sensor === "function" &&
+     typeof SensorErrorEvent === "function" &&
+     typeof Accelerometer === "function" &&
+     typeof LinearAccelerationSensor === "function" &&
+     typeof GravitySensor === "function" &&
+     typeof Gyroscope === "function" &&
+     typeof Magnetometer === "function" &&
+     typeof AmbientLightSensor === "function" &&
+     typeof AbsoluteOrientationSensor === "function" &&
+     typeof RelativeOrientationSensor === "function");
+  var threw = false;
+  try { new Sensor(); } catch (e) {
+    threw = e instanceof TypeError;
+  }
+  ck("abstract", threw);
+  threw = false;
+  try { new Accelerometer({frequency: -1}); }
+  catch (e) { threw = e instanceof TypeError; }
+  var threw2 = false;
+  try { new Gyroscope({referenceFrame: "bogus"}); }
+  catch (e) { threw2 = e instanceof TypeError; }
+  ck("bad-options", threw && threw2);
+  var acc = new Accelerometer({frequency: 20});
+  ck("instanceof", acc instanceof Accelerometer &&
+     acc instanceof Sensor &&
+     acc.activated === false && acc.hasReading === false &&
+     acc.x === null && acc.timestamp === null &&
+     acc.onreading === null);
+  var acts = 0, reads = 0;
+  acc.addEventListener("activate", function () { acts++; });
+  acc.onreading = function () { reads++; };
+  acc.start();
+  acc.start(); /* second start: no-op */
+  ck("start", acc.activated === true);
+  await sleep(700);
+  ck("accel", acts === 1 && reads >= 3 &&
+     acc.hasReading === true &&
+     Math.abs(mag3(acc) - 9.81) < 0.35 &&
+     acc.z > 9.0 && acc.timestamp > 0);
+  var ts1 = acc.timestamp;
+  await sleep(300);
+  ck("timestamp", acc.timestamp > ts1);
+  /* frequency clamp: 1000 Hz request caps at 60 */
+  var fast = new Gyroscope({frequency: 1000});
+  var stamps = [];
+  fast.addEventListener("reading", function () {
+    stamps.push(fast.timestamp);
+  });
+  fast.start();
+  await sleep(600);
+  fast.stop();
+  var minGap = 1e9, i;
+  for (i = 1; i < stamps.length; i++)
+    minGap = Math.min(minGap, stamps[i] - stamps[i - 1]);
+  ck("freq-clamp", stamps.length >= 5 && minGap >= 10);
+  ck("gyro", Math.abs(fast.z - 0.1047) < 0.02 &&
+     Math.abs(fast.x) < 0.2 && Math.abs(fast.y) < 0.1);
+  var grav = new GravitySensor();
+  var lin = new LinearAccelerationSensor();
+  grav.start(); lin.start();
+  await sleep(400);
+  ck("gravity", Math.abs(mag3(grav) - 9.81) < 0.05 &&
+     grav.z > 9.0);
+  ck("linear", mag3(lin) < 0.5 &&
+     Math.abs(acc.x - lin.x - grav.x) < 0.6 &&
+     Math.abs(acc.z - lin.z - grav.z) < 0.6);
+  var mag = new Magnetometer();
+  mag.start();
+  await sleep(400);
+  ck("magnetometer", mag3(mag) > 38 && mag3(mag) < 52 &&
+     mag.z < -30);
+  var light = new AmbientLightSensor();
+  light.start();
+  await sleep(400);
+  ck("light", light.illuminance > 100 &&
+     light.illuminance < 600);
+  var abs = new AbsoluteOrientationSensor();
+  var rel = new RelativeOrientationSensor();
+  abs.start(); rel.start();
+  await sleep(400);
+  function qnorm(q) {
+    return Math.sqrt(q[0]*q[0] + q[1]*q[1] +
+                     q[2]*q[2] + q[3]*q[3]);
+  }
+  ck("absori", !!abs.quaternion &&
+     abs.quaternion.length === 4 &&
+     Math.abs(qnorm(abs.quaternion) - 1) < 0.01);
+  ck("relori", !!rel.quaternion &&
+     Math.abs(qnorm(rel.quaternion) - 1) < 0.01);
+  var m = new Float32Array(16);
+  abs.populateMatrix(m);
+  var col0 = Math.sqrt(m[0]*m[0] + m[1]*m[1] + m[2]*m[2]);
+  ck("matrix", m[15] === 1 && m[3] === 0 && m[7] === 0 &&
+     Math.abs(col0 - 1) < 0.01);
+  threw = false;
+  try { abs.populateMatrix(new Float32Array(4)); }
+  catch (e) { threw = e instanceof TypeError; }
+  ck("matrix-bad", threw);
+  /* posture consistency with DEVICE-S1 events */
+  var orient = null;
+  window.addEventListener("deviceorientation",
+    function (e) { orient = e; });
+  await sleep(1200);
+  var yaw = null;
+  if (abs.quaternion) {
+    var q = abs.quaternion;
+    yaw = Math.atan2(2 * (q[3] * q[2] + q[0] * q[1]),
+                     1 - 2 * (q[1] * q[1] + q[2] * q[2])) *
+          180 / Math.PI;
+    if (yaw < 0) yaw += 360;
+  }
+  var dyaw = orient && yaw !== null
+    ? Math.abs(((yaw - orient.alpha + 540) % 360) - 180)
+    : 999;
+  ck("posture", !!orient && dyaw < 20);
+  /* permissions: simulated-granted store */
+  var names = ["accelerometer", "gyroscope",
+               "magnetometer", "ambient-light-sensor"];
+  var permOk = true;
+  for (i = 0; i < names.length; i++) {
+    var st = await navigator.permissions.query(
+      {name: names[i]});
+    if (st.state !== "granted") permOk = false;
+  }
+  ck("permissions", permOk);
+  /* stop halts readings; restart resumes */
+  var before = reads;
+  acc.stop();
+  ck("stop-state", acc.activated === false);
+  await sleep(500);
+  ck("stop", reads === before);
+  acc.start();
+  var resumed = await waitReading(acc, 1500);
+  ck("restart", resumed && acc.activated === true);
+  /* removeEventListener */
+  var extra = 0;
+  function onExtra() { extra++; }
+  acc.addEventListener("reading", onExtra);
+  await sleep(300);
+  acc.removeEventListener("reading", onExtra);
+  var frozen = extra;
+  await sleep(400);
+  ck("remove-listener", extra >= 1 && extra === frozen);
+  [acc, grav, lin, mag, light, abs, rel].forEach(
+    function (s) { s.stop(); });
+  document.getElementById("out").textContent =
+    "accel z=" + acc.z.toFixed(2) +
+    " light=" + Math.round(light.illuminance) +
+    " lux (simulated)";
+  ck("done", true);
+})();
+"""
+SENSOR_DEMO_JS = """
+var acc = new Accelerometer({frequency: 10});
+var gyro = new Gyroscope({frequency: 10});
+var light = new AmbientLightSensor({frequency: 10});
+var abs = new AbsoluteOrientationSensor({frequency: 10});
+var n = 0;
+function render() {
+  n++;
+  var q = abs.quaternion || [0, 0, 0, 1];
+  document.getElementById("out").textContent =
+    "accel " + acc.x.toFixed(2) + " " + acc.y.toFixed(2) +
+    " " + acc.z.toFixed(2) + " m/s2 | gyro z " +
+    gyro.z.toFixed(3) + " rad/s | light " +
+    Math.round(light.illuminance) + " lux | quat " +
+    q.map(function (v) { return v.toFixed(2); }).join(" ") +
+    " (simulated) n=" + n;
+  if (n % 10 === 0)
+    console.log("SENSORDEMO n=" + n);
+}
+acc.addEventListener("reading", render);
+document.getElementById("start").addEventListener("click",
+  function (e) {
+    e.preventDefault();
+    acc.start(); gyro.start(); light.start(); abs.start();
+    console.log("SENSORDEMO started");
+  });
+document.getElementById("stop").addEventListener("click",
+  function (e) {
+    e.preventDefault();
+    acc.stop(); gyro.stop(); light.stop(); abs.stop();
+    console.log("SENSORDEMO stopped");
+  });
+console.log("SENSORDEMO ready");
+"""
+SENSOR_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Sensor Page</title></head>
+<body>
+<h1>SENSOR DEMO</h1>
+<p id="out">waiting</p>
+<script>
+""" + SENSOR_PAGE_JS + """
+</script></body></html>
+"""
+SENSOR_DEMO_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Sensor Demo</title></head>
+<body>
+<h1>SENSOR DEMO</h1>
+<p><a id="start" href="/sensor-demo.html">Start Sensors</a></p>
+<p><a id="stop" href="/sensor-demo.html">Stop Sensors</a></p>
+<p id="out">simulated sensors idle</p>
+<script>
+""" + SENSOR_DEMO_JS + """
+</script></body></html>
+"""
+
 EXIF_JPGS = {
     "/exif1.jpg": base64.b64decode("/9j/4QAiRXhpZgAASUkqAAgAAAABABIBAwABAAAAAQAAAAAAAAD/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAgADADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyKiiivyI/0YCvaq8Vr2quev0P4Q+mx/zI/wDua/8AdcKKKK5z+ET5fooor/Vg/oUK/U6vyxr9Tq/gv6bv/Mi/7mv/AHXP0jw+/wCYn/tz/wBuCiiiv4LP0g//2Q=="),
     "/exif2.jpg": base64.b64decode("/9j/4QAiRXhpZgAASUkqAAgAAAABABIBAwABAAAAAgAAAAAAAAD/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAgADADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyKiiivyI/0YCvaq8Vr2quev0P4Q+mx/zI/wDua/8AdcKKKK5z+ET5fooor/Vg/oUK/U6vyxr9Tq/gv6bv/Mi/7mv/AHXP0jw+/wCYn/tz/wBuCiiiv4LP0g//2Q=="),
@@ -47235,6 +47471,8 @@ ROUTES = {
     "/intl.html": (200, INTL_PAGE),
     "/intl-demo.html": (200, INTL_DEMO_PAGE),
     "/intl-worker.js": (200, INTL_WORKER_JS),
+    "/sensor.html": (200, SENSOR_PAGE),
+    "/sensor-demo.html": (200, SENSOR_DEMO_PAGE),
     "/bgsync-demo.html": (200, BGSYNC_DEMO_PAGE),
     "/rtcmedia.html": (200, RTCMEDIA_PAGE),
     "/rtcmedia-demo.html": (200, RTCMEDIA_DEMO),
