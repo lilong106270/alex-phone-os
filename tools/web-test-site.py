@@ -29835,6 +29835,247 @@ CRYPTO_DEMO_PAGE = """<!DOCTYPE html>
 </script></body></html>
 """
 
+# TEMPORAL-S1 fixture: /temporal.html checks (markers
+# TEMPORAL name=ok), /temporal-demo.html video demo,
+# /temporal-worker.js worker-realm check.
+TEMPORAL_PAGE_JS = """
+function log(s) { console.log("TEMPORAL " + s); }
+function ck(n, c) { log(n + "=" + (c ? "ok" : "FAIL")); }
+function throwsRange(f) {
+  try { f(); return false; }
+  catch (e) { return e && e.name === "RangeError"; }
+}
+var T = Temporal;
+ck("api", !!(T.Now && T.Instant && T.ZonedDateTime &&
+  T.PlainDateTime && T.PlainDate && T.PlainTime &&
+  T.PlainYearMonth && T.PlainMonthDay && T.Duration));
+var pd = T.PlainDate.from("2026-12-25");
+ck("pd-fields", pd.year === 2026 && pd.month === 12 &&
+  pd.monthCode === "M12" && pd.day === 25 &&
+  pd.dayOfWeek === 5 && pd.dayOfYear === 359 &&
+  pd.daysInYear === 365 && pd.calendarId === "iso8601");
+ck("pd-add", T.PlainDate.from("2026-01-31")
+  .add({ months: 1 }).toString() === "2026-02-28" &&
+  T.PlainDate.from("2024-02-29").add({ years: 1 })
+    .toString() === "2025-02-28");
+ck("pd-until", T.PlainDate.from("2026-01-31")
+  .until("2026-03-01", { largestUnit: "months" })
+    .toString() === "P1M1D" &&
+  T.PlainDate.from("2024-02-29")
+    .until("2026-02-28", { largestUnit: "years" })
+    .toString() === "P1Y11M30D");
+ck("pd-reject", throwsRange(function () {
+  T.PlainDate.from("2026-01-31")
+    .add({ months: 1 }, { overflow: "reject" });
+}) && throwsRange(function () {
+  return new T.PlainDate(2026, 2, 30);
+}));
+ck("pt", T.PlainTime.from("23:30").add({ hours: 2 })
+    .toString() === "01:30:00" &&
+  T.PlainTime.from("23:00").until("01:00").toString() ===
+    "-PT22H" &&
+  T.PlainTime.from("13:07:30").round(
+    { smallestUnit: "minute", roundingIncrement: 15 })
+    .toString() === "13:15:00");
+var pdt = T.PlainDateTime.from("2026-01-31T12:00");
+ck("pdt", pdt.add({ months: 1, hours: 3 }).toString() ===
+    "2026-02-28T15:00:00" &&
+  pdt.until("2026-03-01T11:00", { largestUnit: "months" })
+    .toString() === "P28DT23H" &&
+  T.PlainDateTime.from("2026-12-25T13:00")
+    .round({ smallestUnit: "day" }).toString() ===
+    "2026-12-26T00:00:00");
+ck("ym", T.PlainYearMonth.from("2026-12")
+    .add({ months: 2 }).toString() === "2027-02" &&
+  T.PlainYearMonth.from("2026-12")
+    .until("2028-02", { largestUnit: "years" })
+    .toString() === "P1Y2M" &&
+  T.PlainYearMonth.from("2026-02")
+    .toPlainDate({ day: 31 }).toString() === "2026-02-28");
+ck("md", T.PlainMonthDay.from("--12-25").toString() ===
+    "12-25" &&
+  T.PlainMonthDay.from("02-29")
+    .toPlainDate({ year: 2027 }).toString() ===
+    "2027-02-28");
+ck("dur", T.Duration.from("P1Y2M3DT4H5M6.5S").toString() ===
+    "P1Y2M3DT4H5M6.5S" &&
+  T.Duration.from({ minutes: 90 }).toString() === "PT90M" &&
+  T.Duration.from({ days: 1 }).add({ hours: 25 })
+    .toString() === "P2DT1H" &&
+  T.Duration.from("-P1DT2H").sign === -1);
+ck("dur-total", T.Duration.from({ months: 1 })
+    .total({ unit: "days", relativeTo: "2026-01-15" }) ===
+    31 &&
+  T.Duration.from({ hours: 1 })
+    .total({ unit: "minutes" }) === 60);
+ck("dur-round", T.Duration.from({ days: 40 })
+    .round({ largestUnit: "months",
+      smallestUnit: "months",
+      relativeTo: "2026-01-01" }).toString() === "P1M" &&
+  T.Duration.from({ hours: 25, minutes: 30 })
+    .round({ largestUnit: "days", smallestUnit: "hours" })
+    .toString() === "P1DT2H");
+ck("dur-compare", T.Duration.compare({ days: 1 },
+    { hours: 24 }) === 0 &&
+  T.Duration.compare({ months: 1 }, { days: 30 },
+    { relativeTo: "2026-01-01" }) === 1);
+var inst = T.Instant.from("2026-12-25T00:00:00.123456789Z");
+ck("inst", inst.epochMilliseconds === 1798156800123 &&
+  String(inst.epochNanoseconds) ===
+    "1798156800123456789" &&
+  inst.toString() === "2026-12-25T00:00:00.123456789Z");
+ck("inst-ops", T.Instant.from("2026-01-01T00:00Z")
+    .add({ hours: 36 }).toString() ===
+    "2026-01-02T12:00:00Z" &&
+  T.Instant.from("2026-12-25T00:00:30Z")
+    .round({ smallestUnit: "minute" }).toString() ===
+    "2026-12-25T00:01:00Z" &&
+  throwsRange(function () {
+    T.Instant.from("2026-01-01T00:00Z").add({ days: 1 });
+  }));
+var zdt = T.ZonedDateTime.from(
+  "2026-12-25T13:45+08:00[Asia/Shanghai]");
+ck("zdt", zdt.offset === "+08:00" &&
+  zdt.timeZoneId === "Asia/Shanghai" && zdt.hour === 13 &&
+  zdt.toInstant().toString() === "2026-12-25T05:45:00Z" &&
+  zdt.withTimeZone("UTC").hour === 5);
+ck("zdt-dst-add", T.ZonedDateTime.from(
+    "2026-03-07T12:00[America/New_York]")
+    .add({ days: 1 }).toString() ===
+    "2026-03-08T12:00:00-04:00[America/New_York]" &&
+  T.ZonedDateTime.from("2026-03-07T12:00[America/New_York]")
+    .add({ hours: 24 }).hour === 13);
+ck("zdt-until", T.ZonedDateTime.from(
+    "2026-03-07T12:00[America/New_York]")
+    .until("2026-03-09T12:00[America/New_York]",
+      { largestUnit: "days" }).toString() === "P2D" &&
+  T.ZonedDateTime.from("2026-03-07T12:00[America/New_York]")
+    .until("2026-03-09T12:00[America/New_York]",
+      { largestUnit: "hours" }).toString() === "PT47H");
+ck("gap", T.PlainDateTime.from("2026-03-08T02:30")
+    .toZonedDateTime("America/New_York").toString() ===
+    "2026-03-08T03:30:00-04:00[America/New_York]" &&
+  T.PlainDateTime.from("2026-03-08T02:30")
+    .toZonedDateTime("America/New_York",
+      { disambiguation: "earlier" }).hour === 1);
+ck("fold", T.PlainDateTime.from("2026-11-01T01:30")
+    .toZonedDateTime("America/New_York").offset ===
+    "-04:00" &&
+  T.PlainDateTime.from("2026-11-01T01:30")
+    .toZonedDateTime("America/New_York",
+      { disambiguation: "later" }).offset === "-05:00");
+ck("zdt-misc", T.ZonedDateTime.from(
+    "2026-03-08T12:00[America/New_York]").hoursInDay ===
+    23 &&
+  T.ZonedDateTime.from("2026-01-01T00:00[America/New_York]")
+    .getTimeZoneTransition("next").toString() ===
+    "2026-03-08T03:00:00-04:00[America/New_York]" &&
+  zdt.startOfDay().hour === 0);
+ck("bad-offset", throwsRange(function () {
+  T.ZonedDateTime.from(
+    "2026-12-25T13:45+09:00[Asia/Shanghai]");
+}) && T.ZonedDateTime.from(
+  "2026-12-25T13:45+09:00[Asia/Shanghai]",
+  { offset: "ignore" }).hour === 13);
+ck("now", T.Now.timeZoneId() === "Asia/Shanghai" &&
+  T.Now.instant().epochMilliseconds > 0 &&
+  T.Now.zonedDateTimeISO().timeZoneId ===
+    "Asia/Shanghai" &&
+  T.Now.plainDateISO().year >= 2026);
+ck("locale", pd.toLocaleString("en-US") === "12/25/2026" &&
+  pd.toLocaleString("zh-CN") === "2026/12/25" &&
+  T.PlainTime.from("13:45:30")
+    .toLocaleString("en-US") === "1:45:30 PM" &&
+  T.PlainDateTime.from("2026-12-25T13:45")
+    .toLocaleString("en-US").indexOf("12/25/2026") >= 0 &&
+  T.Duration.from({ years: 1, days: 3 })
+    .toLocaleString("zh-CN").length > 0);
+ck("compare", T.PlainDate.compare("2026-01-01",
+    "2026-01-02") === -1 &&
+  pd.equals("2026-12-25") &&
+  T.Instant.compare("2026-01-01T00:00Z",
+    "2026-01-01T01:00Z") === -1);
+document.getElementById("out").textContent =
+  "temporal checks done " + pd.toString() + " " +
+  zdt.toString();
+var w = new Worker("/temporal-worker.js");
+w.onmessage = function (e) {
+  ck("worker", e.data === "worker-ok");
+  log("done=ok");
+};
+w.onerror = function () {
+  ck("worker", false);
+  log("done=ok");
+};
+w.postMessage("go");
+"""
+TEMPORAL_WORKER_JS = """
+onmessage = function () {
+  try {
+    var ok = Temporal.PlainDate.from("2026-01-31")
+        .add({ months: 1 }).toString() === "2026-02-28" &&
+      Temporal.Now.timeZoneId() === "Asia/Shanghai";
+    postMessage(ok ? "worker-ok" : "worker-bad");
+  } catch (e) { postMessage("worker-err:" + e.name); }
+};
+"""
+TEMPORAL_DEMO_JS = """
+function show(id, text) {
+  document.getElementById(id).textContent = text;
+}
+document.getElementById("run").addEventListener("click",
+  function (ev) {
+  ev.preventDefault();
+  var T = Temporal;
+  var now = T.Now.zonedDateTimeISO();
+  show("now", "Now: " + now.toString());
+  console.log("TEMPORALDEMO now");
+  var pd = T.PlainDate.from("2026-01-31")
+    .add({ months: 1 });
+  show("add", "2026-01-31 + P1M = " + pd.toString());
+  console.log("TEMPORALDEMO add");
+  var zdt = T.ZonedDateTime.from(
+    "2026-03-07T12:00[America/New_York]")
+    .add({ days: 1 });
+  show("dst", "DST +P1D: " + zdt.toString());
+  console.log("TEMPORALDEMO dst");
+  var until = T.PlainDate.from("2026-12-25")
+    .until("2027-12-25", { largestUnit: "years" });
+  show("until", "until: " + until.toString() + " " +
+    T.PlainDate.from("2026-12-25")
+      .toLocaleString("zh-CN"));
+  console.log("TEMPORALDEMO until");
+  show("out", "temporal demo done");
+  console.log("TEMPORALDEMO done");
+  });
+console.log("TEMPORALDEMO ready");
+"""
+TEMPORAL_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Temporal Page</title></head>
+<body>
+<h1>TEMPORAL DEMO</h1>
+<p id="out">waiting</p>
+<script>
+""" + TEMPORAL_PAGE_JS + """
+</script></body></html>
+"""
+TEMPORAL_DEMO_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Temporal Demo</title></head>
+<body>
+<h1>TEMPORAL DEMO</h1>
+<p><a id="run" href="/temporal-demo.html">Run Temporal Demo</a></p>
+<p id="out">temporal idle</p>
+<p id="now">Now: -</p>
+<p id="add">add: -</p>
+<p id="dst">DST: -</p>
+<p id="until">until: -</p>
+<script>
+""" + TEMPORAL_DEMO_JS + """
+</script></body></html>
+"""
+
 EXIF_JPGS = {
     "/exif1.jpg": base64.b64decode("/9j/4QAiRXhpZgAASUkqAAgAAAABABIBAwABAAAAAQAAAAAAAAD/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAgADADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyKiiivyI/0YCvaq8Vr2quev0P4Q+mx/zI/wDua/8AdcKKKK5z+ET5fooor/Vg/oUK/U6vyxr9Tq/gv6bv/Mi/7mv/AHXP0jw+/wCYn/tz/wBuCiiiv4LP0g//2Q=="),
     "/exif2.jpg": base64.b64decode("/9j/4QAiRXhpZgAASUkqAAgAAAABABIBAwABAAAAAgAAAAAAAAD/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAgADADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyKiiivyI/0YCvaq8Vr2quev0P4Q+mx/zI/wDua/8AdcKKKK5z+ET5fooor/Vg/oUK/U6vyxr9Tq/gv6bv/Mi/7mv/AHXP0jw+/wCYn/tz/wBuCiiiv4LP0g//2Q=="),
@@ -47843,6 +48084,9 @@ ROUTES = {
     "/crypto.html": (200, CRYPTO_PAGE),
     "/crypto-demo.html": (200, CRYPTO_DEMO_PAGE),
     "/crypto-worker.js": (200, CRYPTO_WORKER_JS),
+    "/temporal.html": (200, TEMPORAL_PAGE),
+    "/temporal-demo.html": (200, TEMPORAL_DEMO_PAGE),
+    "/temporal-worker.js": (200, TEMPORAL_WORKER_JS),
     "/bgsync-demo.html": (200, BGSYNC_DEMO_PAGE),
     "/rtcmedia.html": (200, RTCMEDIA_PAGE),
     "/rtcmedia-demo.html": (200, RTCMEDIA_DEMO),

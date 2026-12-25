@@ -2350,6 +2350,8 @@ extern void sensor_end_page(void);
 extern void *sensor_live_table(int *size);
 /* CRYPTO-S1: WebCrypto (crypto.c) */
 extern void crypto_install(JSContext *ctx, const char *url);
+/* TEMPORAL-S1: Temporal API subset (temporal.c) */
+extern void temporal_install(JSContext *ctx);
 /* PWA-S1: manifest/install JS surface (pwa.c) */
 extern void pwa_install(JSContext *ctx, JSValue glob);
 extern void pwa_tick(void);
@@ -21698,6 +21700,8 @@ static void js_install_globals(JSContext *ctx)
         sensor_install(ctx, g_rt, glob, g_js_url);
         /* CRYPTO-S1: WebCrypto (lazy subtle) */
         crypto_install(ctx, g_js_url);
+        /* TEMPORAL-S1: Temporal (lazy) */
+        temporal_install(ctx);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));

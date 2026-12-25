@@ -3705,11 +3705,14 @@ static void wk_register_class(JSContext *ctx, JSRuntime *rt,
 extern void intl_install(JSContext *ctx); /* INTL-S1 */
 extern void crypto_install(JSContext *ctx,
                            const char *url); /* CRYPTO-S1 */
+extern void temporal_install(JSContext *ctx); /* TEMPORAL-S1 */
 static void wk_install_common(JSContext *ctx, JSRuntime *rt,
                               JSValue glob, int is_worker)
 {
-    if (is_worker)
+    if (is_worker) {
         intl_install(ctx); /* INTL-S1: worker realm Intl */
+        temporal_install(ctx); /* TEMPORAL-S1 */
+    }
     JSValue ctor, proto, ab_proto;
     wk_register_class(ctx, rt, &g_wk_worker_class_id, "Worker",
                       wk_objref_finalizer, wk_worker_funcs,

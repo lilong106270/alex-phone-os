@@ -2945,6 +2945,8 @@ static int sw_ensure_realm(int wi)
     { extern void crypto_install(JSContext *,
                                  const char *);
       crypto_install(w->ctx, w->script_url); } /* CRYPTO-S1 */
+    { extern void temporal_install(JSContext *);
+      temporal_install(w->ctx); } /* TEMPORAL-S1 */
     glob = JS_GetGlobalObject(w->ctx);
     JS_SetPropertyStr(w->ctx, glob, "self",
                       JS_DupValue(w->ctx, glob));
