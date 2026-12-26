@@ -1,4 +1,4 @@
-# Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-27）
+# Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-26）
 
 
 **回归（144 模式＝143 驱动含新 midi＋default 门禁，state/midi-s1/run-regress.py 断点续跑、模式间清 /tmp PPM）**：批跑 125/143 PASS＋12 环境单列＋6 FAIL，单跑裁定 ipv6（named leg 403 出口腿）/live（RemoteDisconnected 上游）/resume（hs 75ms vs full 65ms 时序）/vorbis（vpause 0.08）/video5（pause d=0.12）全 PASS；ws 两跑同签名 FAIL（addEventListener message listener never fired）定罪驱动竞态——leg1b 在 msg marker 出现后立即查 lst 行、客机 listener 派发在 TCG 下滞后超过 0.2s 轮询，FILEAPI 封存构建同模式 PASS 佐证非产品回归；驱动改 wait_marker 等 lst（断言不变）后 ws PASS。裁定后 **131 驱动 PASS＋12 环境单列、零未解释 FAIL**（含 default 132 PASS＋12 ENV；rerun 日志 state/midi-s1/regress-*-rerun*.log）。12 环境带签名：css3/css4/css6/css7/css9 openbsd extcss、css5 example 首段、css8/flexprobe/table wikipedia、https status=-2、ime search marker、search proxy 未起。midi/tabs2 批内 PASS。过程如实记：回归期 VM 三度换代抹工具链（18/143、73/143、136/143 处），均按既定流程恢复（精确 PID 杀 replay apt、清华源整行换源装 qemu-system-arm/gcc-aarch64-linux-gnu/device-tree-compiler/ipxe-qemu/python3-pil/ffmpeg 后还原源、核验 QEMU 8.2.2/gcc 13.3.0/dtc 1.7.0）凭 regress.json 断点续跑；全程同一 UI 构建 76d903f3…。
