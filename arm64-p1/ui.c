@@ -22758,6 +22758,13 @@ struct web_cstyle {
     char trans_spec[224];
     /* HOUDINI-S1: custom property map (inherited per
        registration) + paint() background (own only) */
+    /* POP-S1: anchor positioning + top layer */
+    char anchor_name[40];
+    char pos_anchor[40];
+    int anch_has[4], anch_side[4];
+    int anch_fb[4], anch_fbhas[4];
+    char anch_nm[4][40];
+    int topk, topnode;
     struct houd_custom cust[HOUD_MAX_CUSTOM];
     int ncust;
     char paint_name[40];
@@ -23118,6 +23125,9 @@ struct web_frame {
        the subtree paint records at finalize */
     int thas, tdx, tdy, tdxpct, tdypct, tsx, tsy, trot;
     int torigx, torigy;
+    /* POP-S1: anchor registry entry this frame binds
+       (-1 = not an anchor element) */
+    int anch_idx;
 };
 static struct web_frame web_frames[WEB_STYLE_DEPTH];
 static int g_web_nframes;
@@ -23167,6 +23177,14 @@ struct web_pos {
     int b0, b1, f0, f1;     /* box / float ranges */
     int t0, t1, g0, g1;     /* tblbox / gridline ranges */
     int done;               /* fixup applied */
+    /* POP-S1: top-layer kind (0 none, 1 popover,
+       2 dialog, 3 modal dialog) + DOM node, and the
+       anchor() inset specs (per side t/b/l/r) */
+    int topk, node;
+    int anch_has[4], anch_side[4];
+    int anch_fb[4], anch_fbhas[4];
+    char anch_nm[4][40];
+    char pos_anchor[40];
 };
 static struct web_pos web_pos_tab[WEB_POS_MAX];
 static int g_web_npos;
@@ -23175,6 +23193,144 @@ static int g_web_abs_depth;   /* open abs/fixed frames:
 static int g_web_fixed_depth; /* open fixed frames:
                                  records born inside are
                                  scroll-immune (fx) */
+
+/* ================= POP-S1: popover / dialog / anchor ==
+   The top layer is a small registry keyed by DOM node
+   index (stable within a page: the DOM arena is
+   append-only and relayout reparse binds the same
+   nodes). kind: 1 popover auto, 2 manual, 3 hint,
+   4 dialog (show), 5 dialog modal (showModal). seq is
+   the top-layer order; paint rides it as a huge
+   z-index so the existing stacking groups put top
+   layer above every author z-index. (x0..y1) is the
+   screen rect refreshed at draw for hit tests.
+   returnValue lives in its own table so it survives
+   close. The anchor registry maps anchor-name to the
+   element's paint record for anchor() resolution in
+   web_pos_fixup; it is rebuilt every parse. */
+static void web_scopy(char *dst, const char *src, int cap);
+#define POP_MAX 16
+#define POP_K_AUTO 1
+#define POP_K_MANUAL 2
+#define POP_K_HINT 3
+#define POP_K_DIALOG 4
+#define POP_K_MODAL 5
+struct pop_ent {
+    int node, kind, seq, invoker;
+    int x0, y0, x1, y1, has_rect;
+};
+static struct pop_ent g_pop[POP_MAX];
+static int g_pop_n, g_pop_seq;
+static struct { int node; char val[128]; } g_pop_ret[16];
+static int g_pop_nret;
+static int pop_find(int node)
+{
+    int i;
+    for (i = 0; i < g_pop_n; i++)
+        if (g_pop[i].node == node)
+            return i;
+    return -1;
+}
+int pop_host_state(int node)
+{
+    int i = pop_find(node);
+    return i >= 0 ? g_pop[i].kind : 0;
+}
+int pop_host_show(int node, int kind, int invoker)
+{
+    int i = pop_find(node);
+    if (i >= 0) {
+        g_pop[i].kind = kind;
+        g_pop[i].seq = ++g_pop_seq;
+        if (invoker > 0)
+            g_pop[i].invoker = invoker;
+        return 0;
+    }
+    if (g_pop_n >= POP_MAX)
+        return -1;
+    i = g_pop_n++;
+    g_pop[i].node = node;
+    g_pop[i].kind = kind;
+    g_pop[i].seq = ++g_pop_seq;
+    g_pop[i].invoker = invoker;
+    g_pop[i].has_rect = 0;
+    u_puts("UI POP show node=");
+    u_dec((u64)node);
+    u_puts(" kind=");
+    u_dec((u64)kind);
+    u_puts(" seq=");
+    u_dec((u64)g_pop[i].seq);
+    u_putc('\n');
+    return 0;
+}
+int pop_host_hide(int node)
+{
+    int i = pop_find(node), k;
+    if (i < 0)
+        return -1;
+    u_puts("UI POP hide node=");
+    u_dec((u64)node);
+    u_puts(" kind=");
+    u_dec((u64)g_pop[i].kind);
+    u_putc('\n');
+    for (k = i; k + 1 < g_pop_n; k++)
+        g_pop[k] = g_pop[k + 1];
+    g_pop_n--;
+    return 0;
+}
+void pop_host_set_ret(int node, const char *val)
+{
+    int i;
+    for (i = 0; i < g_pop_nret; i++)
+        if (g_pop_ret[i].node == node)
+            break;
+    if (i == g_pop_nret) {
+        if (g_pop_nret >= 16)
+            return;
+        g_pop_nret++;
+        g_pop_ret[i].node = node;
+    }
+    web_scopy(g_pop_ret[i].val, val,
+              (int)sizeof g_pop_ret[i].val);
+}
+int pop_host_get_ret(int node, char *out, int cap)
+{
+    int i;
+    for (i = 0; i < g_pop_nret; i++)
+        if (g_pop_ret[i].node == node) {
+            web_scopy(out, g_pop_ret[i].val, cap);
+            return 0;
+        }
+    if (cap > 0)
+        out[0] = 0;
+    return -1;
+}
+int pop_host_count(void) { return g_pop_n; }
+int pop_host_entry(int i, int *node, int *kind, int *seq)
+{
+    if (i < 0 || i >= g_pop_n)
+        return -1;
+    *node = g_pop[i].node;
+    *kind = g_pop[i].kind;
+    *seq = g_pop[i].seq;
+    return 0;
+}
+static int pop_top_modal(void)
+{
+    int i, best = -1;
+    for (i = 0; i < g_pop_n; i++)
+        if (g_pop[i].kind == POP_K_MODAL &&
+            (best < 0 || g_pop[i].seq > g_pop[best].seq))
+            best = i;
+    return best;
+}
+#define ANCH_MAX 32
+struct anch_ent {
+    char name[40];
+    int box, flt, l0, l1, node;
+};
+static struct anch_ent g_anch[ANCH_MAX];
+static int g_anch_n;
 
 /* ================= CSS-S7: flex state =================
    A flex container's children do not take part in the
@@ -33824,6 +33980,13 @@ struct web_cssdecl {
     int has_paint;
     char paint_name[40];
     char paint_args[96];
+    /* POP-S1: anchor positioning declarations */
+    int has_anchor_name, has_pos_anchor;
+    char anchor_name[40];
+    char pos_anchor[40];
+    int anch_has[4], anch_side[4];
+    int anch_fb[4], anch_fbhas[4];
+    char anch_nm[4][40];
 };
 #define WEB_MAXRULES 128 /* CSS-S1: 48; CSS-S3: external
                             sheets join the same table */
@@ -33894,6 +34057,8 @@ struct sel_aval {
 #define DYN_CHECKED  16
 #define DYN_DISABLED 32
 #define DYN_ENABLED  64
+#define DYN_POPOPEN  128 /* POP-S1 :popover-open */
+#define DYN_MODAL    256 /* POP-S1 :modal */
 struct sel_desc { /* one element, as the matcher sees it */
     char tag[20];
     char cls[64];
@@ -34037,6 +34202,18 @@ static void sel_desc_clear(struct sel_desc *d)
     d->dyn = 0; /* CSS-S10 */
 }
 static struct web_rule web_rules[WEB_MAXRULES];
+/* POP-S1: ::backdrop rules. A selector part ending in
+   ::backdrop is captured here instead of the rule
+   table: the chain matches the dialog element, the
+   decl carries background/opacity for the backdrop
+   paint. Cleared with the rule table each parse. */
+#define POP_BD_MAX 8
+static struct {
+    struct sel_chain chain;
+    int spec;
+    int has_bg, bg, has_op, op;
+} g_pop_bd[POP_BD_MAX];
+static int g_pop_nbd;
 static int g_web_nrules;
 
 /* ---------- CSS-S4: selector parsing ---------- */
@@ -34161,7 +34338,9 @@ static int sel_parse_pseudo(struct sel_ps *p, int *kind, int *arg)
     {
         static const char *dyn_names[] = {
             "active", "hover", "focus", "focus-within",
-            "checked", "disabled", "enabled", 0
+            "checked", "disabled", "enabled",
+            /* POP-S1: kinds 11/12, dyn bits 128/256 */
+            "popover-open", "modal", 0
         };
         int di;
         for (di = 0; dyn_names[di]; di++)
@@ -36983,14 +37162,153 @@ static void css_apply_decl(struct web_cssdecl *d,
             d->pos = 0;
         else
             d->has_pos = 0;
+    } else if (s_eq(prop, "anchor-name") ||
+               s_eq(prop, "position-anchor")) {
+        /* POP-S1: a dashed ident (lowercase-only in this
+           engine, like custom property names) or none /
+           auto clearing it */
+        int is_name = s_eq(prop, "anchor-name");
+        if (s_eq(val, "none") || s_eq(val, "auto")) {
+            if (is_name) {
+                d->has_anchor_name = 1;
+                d->anchor_name[0] = 0;
+            } else {
+                d->has_pos_anchor = 1;
+                d->pos_anchor[0] = 0;
+            }
+        } else if (val[0] == '-' && val[1] == '-' &&
+                   val[2]) {
+            if (is_name) {
+                d->has_anchor_name = 1;
+                web_scopy(d->anchor_name, val,
+                          (int)sizeof d->anchor_name);
+            } else {
+                d->has_pos_anchor = 1;
+                web_scopy(d->pos_anchor, val,
+                          (int)sizeof d->pos_anchor);
+            }
+        }
+    } else if (s_eq(prop, "inset")) {
+        /* POP-S1: 1-4 value shorthand; each value a
+           length, auto, or anchor(...) (no spaces inside
+           the function in this subset) */
+        char tok[4][96];
+        int nt = 0, i2 = 0;
+        while (val[i2] && nt < 4) {
+            int m = 0, depth = 0;
+            while (val[i2] == ' ')
+                i2++;
+            if (!val[i2])
+                break;
+            while (val[i2] &&
+                   (depth > 0 || val[i2] != ' ') &&
+                   m < 95) {
+                if (val[i2] == '(')
+                    depth++;
+                else if (val[i2] == ')')
+                    depth--;
+                tok[nt][m++] = val[i2++];
+            }
+            tok[nt][m] = 0;
+            nt++;
+        }
+        if (nt > 0) {
+            static const int map4[4][4] = {
+                {0, 0, 0, 0}, {0, 1, 0, 1},
+                {0, 1, 2, 1}, {0, 1, 2, 3}
+            };
+            static const char *pn[4] = {
+                "top", "right", "bottom", "left"
+            };
+            int k2;
+            for (k2 = 0; k2 < 4; k2++)
+                css_apply_decl(d, pn[k2],
+                               tok[map4[nt - 1][k2]]);
+        }
     } else if (s_eq(prop, "top") || s_eq(prop, "bottom") ||
                s_eq(prop, "left") || s_eq(prop, "right")) {
         /* CSS-S6: an offset length, px or % (either may
            be negative); "auto" simply never sets the
-           has-flag, which is exactly its meaning here */
+           has-flag, which is exactly its meaning here.
+           POP-S1: anchor([--name] side [, fallback])
+           records an anchor spec for the side instead. */
         int px2, pct;
-        if (!s_eq(val, "auto") &&
+        int side = s_eq(prop, "top") ? 0 :
+                   s_eq(prop, "bottom") ? 1 :
+                   s_eq(prop, "left") ? 2 : 3;
+        if (val[0] == 'a' && val[1] == 'n' &&
+            val[2] == 'c' && val[3] == 'h' &&
+            val[4] == 'o' && val[5] == 'r' &&
+            val[6] == '(') {
+            /* tokens: [--name] side [, fallback] */
+            char t1[48], t2[48], t3[48];
+            int nt = 0, i2 = 7;
+            t1[0] = t2[0] = t3[0] = 0;
+            while (val[i2] && val[i2] != ')' && nt < 3) {
+                char *dst = nt == 0 ? t1 :
+                            nt == 1 ? t2 : t3;
+                int m = 0;
+                while (val[i2] == ' ' || val[i2] == ',')
+                    i2++;
+                if (!val[i2] || val[i2] == ')')
+                    break;
+                while (val[i2] && val[i2] != ' ' &&
+                       val[i2] != ',' && val[i2] != ')' &&
+                       m < 47)
+                    dst[m++] = val[i2++];
+                dst[m] = 0;
+                nt++;
+            }
+            {
+                const char *nm = 0, *sd = 0, *fb = 0;
+                int vs = -1;
+                if (nt >= 1 && t1[0] == '-' &&
+                    t1[1] == '-') {
+                    nm = t1;
+                    sd = nt >= 2 ? t2 : 0;
+                    fb = nt >= 3 ? t3 : 0;
+                } else if (nt >= 1) {
+                    sd = t1;
+                    fb = nt >= 2 ? t2 : 0;
+                }
+                if (sd) {
+                    if (s_eq(sd, "top") ||
+                        (s_eq(sd, "start") && side < 2))
+                        vs = 0;
+                    else if (s_eq(sd, "bottom") ||
+                             (s_eq(sd, "end") && side < 2))
+                        vs = 1;
+                    else if (s_eq(sd, "left") ||
+                             (s_eq(sd, "start") && side >= 2))
+                        vs = 2;
+                    else if (s_eq(sd, "right") ||
+                             (s_eq(sd, "end") && side >= 2))
+                        vs = 3;
+                    else if (s_eq(sd, "center"))
+                        vs = 4;
+                }
+                if (vs >= 0) {
+                    d->anch_has[side] = 1;
+                    d->anch_side[side] = vs;
+                    web_scopy(d->anch_nm[side],
+                              nm ? nm : "",
+                              (int)sizeof d->anch_nm[side]);
+                    d->anch_fbhas[side] = 0;
+                    if (fb && css_px(fb, &px2)) {
+                        d->anch_fbhas[side] = 1;
+                        d->anch_fb[side] = px2;
+                    }
+                    /* the plain offset for the side is
+                       superseded */
+                    if (side == 0) d->has_ot = 0;
+                    else if (side == 1) d->has_ob = 0;
+                    else if (side == 2) d->has_ol = 0;
+                    else d->has_or = 0;
+                }
+            }
+        } else if (!s_eq(val, "auto") &&
             css_off_len(val, &px2, &pct)) {
+            d->anch_has[side] = 0;
             if (s_eq(prop, "top")) {
                 d->has_ot = 1;
                 d->otpx = px2;
@@ -38956,6 +39274,49 @@ static void css_parse_sheet(const u8 *s, int len)
                 struct sel_chain ch;
                 if (pn == 0)
                     continue;
+                /* POP-S1: a part ending in ::backdrop
+                   styles the modal backdrop, not the
+                   element; the chain before it (or
+                   dialog when empty) selects which
+                   dialog it belongs to. The decl block
+                   d is already parsed. */
+                {
+                    int bl = pn;
+                    while (bl > 0 && part[bl - 1] == ' ')
+                        bl--;
+                    if (bl >= 10 &&
+                        memcmp(part + bl - 10,
+                               "::backdrop", 10) == 0) {
+                        int head = bl - 10;
+                        while (head > 0 &&
+                               part[head - 1] == ' ')
+                            head--;
+                        if (head == 0)
+                            sel_parse_chain("dialog", 6,
+                                            &ch);
+                        else
+                            sel_parse_chain(part, head,
+                                            &ch);
+                        if (ch.n > 0 &&
+                            g_pop_nbd < POP_BD_MAX) {
+                            g_pop_bd[g_pop_nbd].chain = ch;
+                            g_pop_bd[g_pop_nbd].spec =
+                                ch.spec;
+                            g_pop_bd[g_pop_nbd].has_bg =
+                                d.has_bg;
+                            g_pop_bd[g_pop_nbd].bg = d.bg;
+                            g_pop_bd[g_pop_nbd].has_op =
+                                d.has_op;
+                            g_pop_bd[g_pop_nbd].op = d.op;
+                            g_pop_nbd++;
+                            u_puts("UI POP backdrop-rule"
+                                   " spec=");
+                            u_dec((u64)ch.spec);
+                            u_putc('\n');
+                        }
+                        continue;
+                    }
+                }
                 if (sel_parse_chain(part, pn, &ch) &&
                     g_web_nrules < WEB_MAXRULES) {
                     struct web_rule *r =
@@ -39005,6 +39366,7 @@ enum {
     CSP_IORIENT, /* POLISH-S1 */
     CSP_TF, CSP_TORIG, CSP_ANIM, CSP_TRANS, /* ANIMAPI-S1 */
     CSP_PAINT, /* HOUDINI-S1 */
+    CSP_ANCHOR_NAME, CSP_POS_ANCHOR, /* POP-S1 */
     CSP_N
 };
 /* CSS-S5: the font-size resolution bases for the
@@ -39157,24 +39519,61 @@ static void css_apply(struct web_cstyle *st,
         st->ohas |= 1;
         st->otpx = d->otpx;
         st->otpct = d->otpct;
+        st->anch_has[0] = 0;
         specs[CSP_OT] = spec;
+    }
+    /* POP-S1: anchor() insets + anchor names */
+    {
+        int sd2;
+        static const int ocsp[4] = {
+            CSP_OT, CSP_OB, CSP_OL, CSP_OR
+        };
+        for (sd2 = 0; sd2 < 4; sd2++)
+            if (d->anch_has[sd2] &&
+                spec >= specs[ocsp[sd2]]) {
+                st->anch_has[sd2] = 1;
+                st->anch_side[sd2] = d->anch_side[sd2];
+                st->anch_fb[sd2] = d->anch_fb[sd2];
+                st->anch_fbhas[sd2] =
+                    d->anch_fbhas[sd2];
+                web_scopy(st->anch_nm[sd2],
+                          d->anch_nm[sd2],
+                          (int)sizeof st->anch_nm[sd2]);
+                st->ohas &= ~(1 << sd2);
+                specs[ocsp[sd2]] = spec;
+            }
+    }
+    if (d->has_anchor_name &&
+        spec >= specs[CSP_ANCHOR_NAME]) {
+        web_scopy(st->anchor_name, d->anchor_name,
+                  (int)sizeof st->anchor_name);
+        specs[CSP_ANCHOR_NAME] = spec;
+    }
+    if (d->has_pos_anchor &&
+        spec >= specs[CSP_POS_ANCHOR]) {
+        web_scopy(st->pos_anchor, d->pos_anchor,
+                  (int)sizeof st->pos_anchor);
+        specs[CSP_POS_ANCHOR] = spec;
     }
     if (d->has_ob && spec >= specs[CSP_OB]) {
         st->ohas |= 2;
         st->obpx = d->obpx;
         st->obpct = d->obpct;
+        st->anch_has[1] = 0;
         specs[CSP_OB] = spec;
     }
     if (d->has_ol && spec >= specs[CSP_OL]) {
         st->ohas |= 4;
         st->olpx = d->olpx;
         st->olpct = d->olpct;
+        st->anch_has[2] = 0;
         specs[CSP_OL] = spec;
     }
     if (d->has_or && spec >= specs[CSP_OR]) {
         st->ohas |= 8;
         st->orpx = d->orpx;
         st->orpct = d->orpct;
+        st->anch_has[3] = 0;
         specs[CSP_OR] = spec;
     }
     if (d->has_z && spec >= specs[CSP_Z]) {
@@ -39631,6 +40030,13 @@ static void web_cascade(const struct sel_ops *ops, int h,
     out->ncust = 0;
     out->paint_name[0] = 0;
     out->paint_args[0] = 0;
+    /* POP-S1: anchor/top-layer fields are own only */
+    out->anchor_name[0] = 0;
+    out->pos_anchor[0] = 0;
+    out->anch_has[0] = out->anch_has[1] = 0;
+    out->anch_has[2] = out->anch_has[3] = 0;
+    out->topk = 0;
+    out->topnode = -1;
     {
         int ci;
         for (ci = 0; ci < par->ncust; ci++) {
@@ -40003,6 +40409,76 @@ static void web_compute_style(const char *name, const u8 *s,
     else
         web_cascade(sel_ops_stream(&u), SELH_SELF, name,
                     inl, has_inl, is_link, out);
+    /* POP-S1: the UA top-layer style. An element with a
+       popover attribute, or a <dialog>, is blockified
+       and taken out of flow (fixed for popover/modal,
+       absolute for a non-modal dialog) when the author
+       left position static; closed ones are laid out
+       invisible (visibility hidden, huge negative z)
+       so the DOM node and its subtree exist for script
+       while nothing paints or hit-tests. Open ones get
+       z = 1000000 + seq so the paint groups put the
+       top layer above all author z-index. UA geometry
+       defaults (width 640, centred-ish, padding 24,
+       2px border, dark panel) apply only where the
+       author set nothing - fit-content sizing is the
+       stated approximation. Author display:none keeps
+       its meaning (the subtree is skipped as usual). */
+    {
+        static char popv[24], openv[8];
+        int has_pop = web_attr(s, from, to, "popover",
+                               popv, (int)sizeof popv);
+        int is_dlg = s_eq(name, "dialog");
+        if ((has_pop || is_dlg) && !out->hidden) {
+            int kind = node >= 0 ? pop_host_state(node)
+                                 : 0;
+            int open = kind != 0 ||
+                (is_dlg &&
+                 web_attr_present(s, from, to, "open"));
+            int seq = 0, ei;
+            if (out->disp < 3)
+                out->disp = 3; /* blockify */
+            if (out->pos == 0)
+                out->pos = (kind == POP_K_DIALOG) ? 2 : 3;
+            out->topk = kind == POP_K_MODAL ? 3 :
+                        is_dlg ? 2 : 1;
+            out->topnode = node;
+            if (out->wpx < 0 && out->wpct < 0) {
+                out->wpx = 640;
+                out->wpct = -1;
+            }
+            if (!out->ohas && !out->anch_has[0] &&
+                !out->anch_has[1] && !out->anch_has[2] &&
+                !out->anch_has[3]) {
+                out->ohas = 1 | 4; /* top + left */
+                out->otpx = 760;
+                out->otpct = -1;
+                out->olpx = 184;
+                out->olpct = -1;
+            }
+            if (!out->pt && !out->pb && !out->pl &&
+                !out->pr)
+                out->pt = out->pb = out->pl = out->pr = 24;
+            if (!out->bsolid) {
+                out->bsolid = 1;
+                out->bw = 2;
+                if (out->bc < 0)
+                    out->bc = (int)PX(100, 116, 139);
+            }
+            if (out->bg < 0)
+                out->bg = (int)PX(30, 41, 59);
+            if (open) {
+                ei = node >= 0 ? pop_find(node) : -1;
+                seq = ei >= 0 ? g_pop[ei].seq : 0;
+                out->z = 1000000 + seq;
+                out->zhas = 1;
+            } else {
+                out->vis = 1;
+                out->z = -1000000;
+                out->zhas = 1;
+            }
+        }
+    }
     /* File the element as a sibling at its depth: it
        counts toward the :nth-child / + of everything that
        follows, whether or not it gets pushed (void and
@@ -40089,7 +40565,8 @@ static int web_is_block(const char *name)
         "blockquote", "section", "article", "header",
         "footer", "nav", "main", "figure", "figcaption",
         "dl", "dt", "dd", "form", "fieldset", "address",
-        "aside", "pre", "details", "summary", "hr", 0
+        "aside", "pre", "details", "summary", "hr",
+        "dialog", 0 /* POP-S1 */
     };
     int i;
     for (i = 0; blocks[i]; i++)
@@ -40231,6 +40708,15 @@ static int web_frame_finalize(struct web_frame *fr,
        flex container */
     if (fr->gridc >= 0)
         web_grid_close(fr);
+    /* POP-S1: bind the anchor registry entry to this
+       frame's paint record / line range */
+    if (fr->anch_idx >= 0 && fr->anch_idx < g_anch_n) {
+        struct anch_ent *AE = &g_anch[fr->anch_idx];
+        AE->box = fr->box;
+        AE->flt = fr->flt;
+        AE->l0 = fr->lfirst;
+        AE->l1 = fr->llast;
+    }
     if (fr->flt >= 0) {
         struct web_float *F = &web_floats[fr->flt];
         int ctop = F->y + fr->bw2 + fr->pt;
@@ -40824,6 +41310,18 @@ static void web_frame_push(const char *name,
     fr->trot = st->trot;
     fr->torigx = st->torigx;
     fr->torigy = st->torigy;
+    fr->anch_idx = -1; /* POP-S1 */
+    if (st->anchor_name[0] && g_anch_n < ANCH_MAX) {
+        struct anch_ent *AE = &g_anch[g_anch_n];
+        web_scopy(AE->name, st->anchor_name,
+                  (int)sizeof AE->name);
+        AE->box = -1;
+        AE->flt = -1;
+        AE->l0 = g_web_nlines;
+        AE->l1 = -1;
+        AE->node = st->topnode;
+        fr->anch_idx = g_anch_n++;
+    }
     fr->lfirst = g_web_nlines;
     fr->bfirst = g_web_nboxes;
     fr->ffirst = g_web_nfloats;
@@ -40857,6 +41355,24 @@ static void web_frame_push(const char *name,
         P->mr = st->mr;
         P->mt = st->mt;
         P->mb = st->mb;
+        /* POP-S1: top layer + anchor specs */
+        P->topk = st->topk;
+        P->node = st->topnode;
+        {
+            int sd2;
+            for (sd2 = 0; sd2 < 4; sd2++) {
+                P->anch_has[sd2] = st->anch_has[sd2];
+                P->anch_side[sd2] = st->anch_side[sd2];
+                P->anch_fb[sd2] = st->anch_fb[sd2];
+                P->anch_fbhas[sd2] =
+                    st->anch_fbhas[sd2];
+                web_scopy(P->anch_nm[sd2],
+                          st->anch_nm[sd2],
+                          (int)sizeof P->anch_nm[sd2]);
+            }
+        }
+        web_scopy(P->pos_anchor, st->pos_anchor,
+                  (int)sizeof P->pos_anchor);
         if (g_web_nframes > 0) {
             struct web_frame *pf =
                 &web_frames[g_web_nframes - 1];
@@ -50474,6 +50990,15 @@ static int sel_dom_desc(void *ud, int h, struct sel_desc *out)
             }
         if (h == g_dyn_focus_node)
             out->dyn |= DYN_FOCUS;
+        /* POP-S1: :popover-open / :modal from the
+           top-layer registry */
+        {
+            int pk = pop_host_state(h);
+            if (pk >= POP_K_AUTO && pk <= POP_K_HINT)
+                out->dyn |= DYN_POPOPEN;
+            if (pk == POP_K_MODAL)
+                out->dyn |= DYN_MODAL;
+        }
         for (t = g_dyn_focus_node; t > 0;
              t = dom_nodes[t].parent)
             if (t == h) {
@@ -51345,8 +51870,37 @@ int dom_computed(int n, const char *prop, char *buf,
         buf[o] = 0;
     } else if (s_eq(prop, "font-weight")) {
         return cs_str(buf, cap, st.bold ? "700" : "400");
+    } else if (s_eq(prop, "anchor-name")) {
+        return cs_str(buf, cap,
+                      st.anchor_name[0] ? st.anchor_name
+                                        : "none");
+    } else if (s_eq(prop, "position-anchor")) {
+        return cs_str(buf, cap,
+                      st.pos_anchor[0] ? st.pos_anchor
+                                       : "auto");
     } else if (s_eq(prop, "display")) {
         const char *tag = dom_nodes[n].tag;
+        /* POP-S1: closed popover/dialog compute to
+           none, open ones to their blockified display */
+        {
+            char pv[16];
+            int is_pop =
+                dom_get_attr(n, "popover", pv,
+                             (int)sizeof pv) >= 0;
+            int is_dlg = s_eq(tag, "dialog");
+            if ((is_pop || is_dlg) && !st.hidden) {
+                int open = pop_host_state(n) != 0 ||
+                    (is_dlg &&
+                     dom_has_attr(n, "open"));
+                if (!open)
+                    return cs_str(buf, cap, "none");
+                if (st.disp == 4)
+                    return cs_str(buf, cap, "flex");
+                if (st.disp == 6)
+                    return cs_str(buf, cap, "grid");
+                return cs_str(buf, cap, "block");
+            }
+        }
         const char *d;
         if (st.hidden || st.disp == 1)
             d = "none";
@@ -60121,12 +60675,50 @@ static int dom_line_node(int line)
     }
     return best;
 }
+/* POP-S1: the deepest node with a popovertarget
+   attribute covering a laid-out line, or -1 */
+static int dom_line_pop_target(int line)
+{
+    int i, best = -1, bestd = -1;
+    char v[64];
+    for (i = 1; i < g_dom_nnodes; i++) {
+        struct dom_node *N = &dom_nodes[i];
+        if (N->dead || N->tag[0] == '#')
+            continue;
+        if (N->line0 <= line && line <= N->line1 &&
+            dom_get_attr(i, "popovertarget", v,
+                         (int)sizeof v) >= 0 && v[0]) {
+            int d = dom_depth(i);
+            if (d > bestd) {
+                bestd = d;
+                best = i;
+            }
+        }
+    }
+    return best;
+}
 /* serial markers for elements carrying an id: the test
    driver reads a target's on-page y from these */
 static void web_dom_mark_elems(void)
 {
     int i, li;
     static char idb[64];
+    /* POP-S1: line tops honouring pinned (yfix) lines,
+       so top-layer elements report their real y; for
+       in-flow lines this equals the old gap sum */
+    static int mtops[WEB_MAXLINES];
+    {
+        int ry = 0, ti;
+        for (ti = 0; ti < g_web_nlines; ti++) {
+            if (web_lines[ti].yfix >= 0) {
+                mtops[ti] = web_lines[ti].yfix;
+            } else {
+                ry += web_lines[ti].gap;
+                mtops[ti] = ry;
+                ry += web_line_h(&web_lines[ti]);
+            }
+        }
+    }
     for (i = 1; i < g_dom_nnodes; i++) {
         struct dom_node *N = &dom_nodes[i];
         int y = WEB_TOP, top = -1, bot = -1;
@@ -60136,15 +60728,14 @@ static void web_dom_mark_elems(void)
         if (dom_get_attr(i, "id", idb, (int)sizeof idb) < 0 ||
             !idb[0])
             continue;
-        for (li = 0; li < g_web_nlines && li <= N->line1;
-             li++) {
-            y += web_lines[li].gap;
-            if (li == N->line0)
-                top = y;
-            if (li == N->line1)
-                bot = y + web_line_h(&web_lines[li]);
-            y += web_line_h(&web_lines[li]);
+        (void)li;
+        if (N->line0 >= 0 && N->line0 < g_web_nlines &&
+            N->line1 < g_web_nlines) {
+            top = WEB_TOP + mtops[N->line0];
+            bot = WEB_TOP + mtops[N->line1] +
+                  web_line_h(&web_lines[N->line1]);
         }
+        (void)y;
         if (top < 0)
             continue;
         u_puts("UI DOM elem id=");
@@ -60168,7 +60759,7 @@ static void web_dom_mark_elems(void)
             continue;
         for (li2 = 0; li2 < g_web_nlines && li2 <= N->line1;
              li2++) {
-            y += web_lines[li2].gap;
+            y = WEB_TOP + mtops[li2];
             if (li2 == N->line0)
                 top = y;
             if (li2 >= N->line0 && sx < 0) {
@@ -60201,12 +60792,8 @@ static void web_dom_mark_elems(void)
         int ly = WEB_TOP, li3;
         if (M->line < 0)
             continue;
-        for (li3 = 0; li3 <= M->line; li3++) {
-            ly += web_lines[li3].gap;
-            if (li3 == M->line)
-                break;
-            ly += web_line_h(&web_lines[li3]);
-        }
+        ly = WEB_TOP + mtops[M->line];
+        (void)li3;
         u_puts("UI DOM media i=");
         u_dec((u64)i);
         u_puts(" node=");
@@ -60223,12 +60810,8 @@ static void web_dom_mark_elems(void)
         int ly = WEB_TOP, li3;
         if (F->line < 0)
             continue;
-        for (li3 = 0; li3 <= F->line; li3++) {
-            ly += web_lines[li3].gap;
-            if (li3 == F->line)
-                break;
-            ly += web_line_h(&web_lines[li3]);
-        }
+        ly = WEB_TOP + mtops[F->line];
+        (void)li3;
         if (F->type == FT_PASS)
             tn = "pass";
         else if (F->type == FT_HIDDEN)
@@ -60587,6 +61170,147 @@ static void web_pos_fixup(void)
                  P->mb - bh;
         else
             ty = by;
+        /* POP-S1: anchor() insets override the plain
+           offset on their axis. The anchor rect is read
+           at use time (entries run in document order,
+           so an earlier fixup translation of the anchor
+           itself is already in its records). A missing
+           anchor uses the fallback length as a plain
+           offset, else the static position stands. */
+        if (P->anch_has[0] || P->anch_has[1] ||
+            P->anch_has[2] || P->anch_has[3]) {
+            int sd2;
+            for (sd2 = 0; sd2 < 4; sd2++) {
+                const char *nm;
+                int ax = 0, ay = 0, aw = 0, ah = 0;
+                int have = 0, coord = 0, vs;
+                if (!P->anch_has[sd2])
+                    continue;
+                if ((sd2 == 1 && P->anch_has[0]) ||
+                    (sd2 == 3 && P->anch_has[2]))
+                    continue; /* top/left beat bottom/
+                                 right, as plain offsets */
+                nm = P->anch_nm[sd2][0] ? P->anch_nm[sd2]
+                     : P->pos_anchor[0] ? P->pos_anchor
+                                        : 0;
+                if (nm) {
+                    int ai;
+                    for (ai = g_anch_n - 1; ai >= 0; ai--)
+                        if (s_eq(g_anch[ai].name, nm))
+                            break;
+                    if (ai >= 0) {
+                        struct anch_ent *AE =
+                            &g_anch[ai];
+                        if (AE->box >= 0 &&
+                            AE->box < g_web_nboxes) {
+                            struct web_box *AB =
+                                &web_boxes[AE->box];
+                            if (AB->l0 >= 0 &&
+                                AB->l1 >= AB->l0 &&
+                                AB->l1 < g_web_nlines) {
+                                ax = AB->x + AB->pdx;
+                                ay = tops[AB->l0] -
+                                     AB->etop + AB->pdy;
+                                aw = AB->w;
+                                ah = tops[AB->l1] +
+                                     web_line_h(
+                                         &web_lines[AB->l1]) +
+                                     AB->ebot -
+                                     (tops[AB->l0] -
+                                      AB->etop);
+                                have = 1;
+                            }
+                        } else if (AE->flt >= 0 &&
+                                   AE->flt <
+                                       g_web_nfloats) {
+                            struct web_float *AF =
+                                &web_floats[AE->flt];
+                            ax = AF->x + AF->pdx;
+                            ay = AF->y + AF->pdy;
+                            aw = AF->w;
+                            ah = AF->h;
+                            have = 1;
+                        } else if (AE->l0 >= 0 &&
+                                   AE->l1 >= AE->l0 &&
+                                   AE->l1 < g_web_nlines) {
+                            ax = web_lines[AE->l0].xoff;
+                            ay = tops[AE->l0];
+                            aw = web_lines[AE->l0].lw;
+                            ah = tops[AE->l1] +
+                                 web_line_h(
+                                     &web_lines[AE->l1]) -
+                                 ay;
+                            have = 1;
+                        }
+                    }
+                }
+                if (!have && P->topk == 1 &&
+                    P->node > 0) {
+                    /* implicit anchor: the popover's
+                       invoker element */
+                    int ei = pop_find(P->node);
+                    int inv = ei >= 0 ? g_pop[ei].invoker
+                                      : -1;
+                    if (inv > 0 && inv < g_dom_nnodes) {
+                        int l0 = dom_nodes[inv].line0;
+                        int l1 = dom_nodes[inv].line1;
+                        if (l0 >= 0 && l1 >= l0 &&
+                            l1 < g_web_nlines) {
+                            ax = web_lines[l0].xoff;
+                            ay = tops[l0];
+                            aw = web_lines[l0].lw;
+                            ah = tops[l1] +
+                                 web_line_h(
+                                     &web_lines[l1]) - ay;
+                            have = 1;
+                        }
+                    }
+                }
+                vs = P->anch_side[sd2];
+                if (have) {
+                    if (sd2 < 2)
+                        coord = vs == 0 ? ay :
+                                vs == 1 ? ay + ah :
+                                vs == 4 ? ay + ah / 2 : ay;
+                    else
+                        coord = vs == 2 ? ax :
+                                vs == 3 ? ax + aw :
+                                vs == 4 ? ax + aw / 2 : ax;
+                    u_puts("UI ANCHOR name=");
+                    u_puts(nm ? nm : "(implicit)");
+                    u_puts(" x=");
+                    u_dec((u64)ax);
+                    u_puts(" y=");
+                    u_dec((u64)ay);
+                    u_puts(" w=");
+                    u_dec((u64)aw);
+                    u_puts(" h=");
+                    u_dec((u64)ah);
+                    u_putc('\n');
+                    if (sd2 == 0)
+                        ty = coord + P->mt;
+                    else if (sd2 == 1)
+                        ty = coord - P->mb - bh;
+                    else if (sd2 == 2)
+                        tx = coord + P->ml;
+                    else
+                        tx = coord - P->mr - bw2;
+                } else if (P->anch_fbhas[sd2]) {
+                    if (sd2 == 0)
+                        ty = cby + P->anch_fb[sd2] +
+                             P->mt;
+                    else if (sd2 == 1)
+                        ty = cby + cbh -
+                             P->anch_fb[sd2] - P->mb - bh;
+                    else if (sd2 == 2)
+                        tx = cbx + P->anch_fb[sd2] +
+                             P->ml;
+                    else
+                        tx = cbx + cbw -
+                             P->anch_fb[sd2] - P->mr - bw2;
+                }
+            }
+        }
         dx = tx - bx;
         dy = ty - by;
         if (!dx && !dy)
@@ -65908,6 +66632,7 @@ static void web_parse(const u8 *s, int len)
     g_web_mgn_thru = 0;
     g_web_extcss = 0;
     g_web_nrules = 0;
+    g_pop_nbd = 0; /* POP-S1: ::backdrop rules per parse */
     g_web_nkfs = 0; /* ANIMAPI-S1: sheets re-register */
     if (!g_dom_reparse)
         g_web_anim_css = 0;
@@ -65977,6 +66702,12 @@ static void web_parse(const u8 *s, int len)
     g_web_nfloats = 0;
     /* CSS-S6: fresh positioning state */
     g_web_npos = 0;
+    g_anch_n = 0; /* POP-S1: anchor registry per parse */
+    if (!g_dom_reparse) {
+        /* POP-S1: a fresh page has an empty top layer */
+        g_pop_n = 0;
+        g_pop_nret = 0;
+    }
     g_web_abs_depth = 0;
     g_web_fixed_depth = 0;
     /* CSS-S7: fresh flex state */
@@ -66926,7 +67657,10 @@ static void web_parse(const u8 *s, int len)
                         FM->method =
                             web_starts_ci(fmethod, "post")
                                 ? 1
-                                : 0;
+                                : web_starts_ci(fmethod,
+                                                "dialog")
+                                      ? 2 /* POP-S1 */
+                                      : 0;
                         {
                             static char fenct[48];
                             fenct[0] = 0;
@@ -68890,6 +69624,16 @@ static void web_submit_form(int si)
     }
     form = S->form;
     FM = &web_forms[form];
+    if (FM->method == 2) {
+        /* POP-S1: <form method=dialog> closes the
+           ancestor dialog with the submitter's value as
+           returnValue; no navigation */
+        extern void js_pop_form_dialog(int field_node,
+                                       const char *value);
+        u_puts("UI POP form-dialog submit\n");
+        js_pop_form_dialog(S->node, S->value);
+        return;
+    }
     body[0] = 0;
     g_fetch_ctype[0] = 0;
     if (FM->method == 1 && FM->enctype == 1) {
@@ -77968,10 +78712,81 @@ pwa_page_area:
            web_paint_groups_build); the flow group alone
            reproduces the historical order exactly */
         web_paint_groups_build();
+        /* POP-S1: refresh top-layer screen rects for
+           hit tests (light dismiss / modal block) */
+        {
+            int pi2;
+            for (pi2 = 0; pi2 < g_web_npos; pi2++) {
+                struct web_pos *PP = &web_pos_tab[pi2];
+                int ei;
+                if (!PP->topk || PP->node <= 0 ||
+                    PP->own_kind != 1 || PP->own_idx < 0)
+                    continue;
+                ei = pop_find(PP->node);
+                if (ei < 0)
+                    continue;
+                {
+                    struct web_box *B =
+                        &web_boxes[PP->own_idx];
+                    int scr = B->fx ? 0 : g_web_scroll;
+                    if (B->l0 < 0 || B->l1 < B->l0 ||
+                        B->l1 >= g_web_nlines)
+                        continue;
+                    g_pop[ei].x0 = WEB_MARGIN + B->x +
+                                   B->pdx;
+                    g_pop[ei].x1 = g_pop[ei].x0 + B->w;
+                    g_pop[ei].y0 = WEB_TOP - scr +
+                                   web_ltop[B->l0] -
+                                   B->etop + B->pdy;
+                    g_pop[ei].y1 = g_pop[ei].y0 +
+                        web_ltop[B->l1] +
+                        web_line_h(&web_lines[B->l1]) +
+                        B->ebot -
+                        (web_ltop[B->l0] - B->etop);
+                    g_pop[ei].has_rect = 1;
+                }
+            }
+        }
         {
             int gi;
             for (gi = 0; gi < g_paint_ngroups; gi++) {
             int gowner = g_paint_groups[gi];
+            /* POP-S1: a modal dialog's ::backdrop paints
+               just below its group (above the page and
+               any lower top-layer entries). Author
+               ::backdrop background/opacity win by
+               specificity; the UA default is black at
+               50%. */
+            if (gowner >= 0 &&
+                web_pos_tab[gowner].topk == 3 &&
+                pop_host_state(web_pos_tab[gowner].node) ==
+                    POP_K_MODAL) {
+                int bg = (int)PX(0, 0, 0), op = 50;
+                int bi, bs = -1;
+                for (bi = 0; bi < g_pop_nbd; bi++) {
+                    if (g_pop_bd[bi].spec < bs)
+                        continue;
+                    if (sel_match_from(
+                            &g_pop_bd[bi].chain,
+                            g_pop_bd[bi].chain.n - 1,
+                            sel_ops_dom(),
+                            web_pos_tab[gowner].node)) {
+                        bs = g_pop_bd[bi].spec;
+                        if (g_pop_bd[bi].has_bg)
+                            bg = g_pop_bd[bi].bg;
+                        if (g_pop_bd[bi].has_op)
+                            op = g_pop_bd[bi].op;
+                    }
+                }
+                fill_rect_op(0, WEB_TOP, UI_W,
+                             WEB_BOT - WEB_TOP,
+                             (u32)bg, op);
+                u_puts("UI POP backdrop node=");
+                u_dec((u64)web_pos_tab[gowner].node);
+                u_puts(" op=");
+                u_dec((u64)op);
+                u_putc('\n');
+            }
             if (gowner >= 0 && web_pos_tab[gowner].zhas &&
                 web_pos_tab[gowner].z < 0)
                 web_paint_cb_bg(gowner);
@@ -78735,7 +79550,36 @@ pwa_page_area:
                node pass in web_hit runs before the
                segment pass) */
             {
-                int dn = dom_line_node(i);
+                /* POP-S1: a fully hidden line (closed
+                   popover/dialog, visibility:hidden)
+                   registers no node hit */
+                int line_vis = L->vis;
+                int dn = -1, pt = -1;
+                if (!line_vis && L->nseg > 0) {
+                    int s2, allv = 1;
+                    for (s2 = 0; s2 < L->nseg; s2++)
+                        if (!L->seg_vis[s2])
+                            allv = 0;
+                    line_vis = allv;
+                }
+                if (!line_vis) {
+                    dn = dom_line_node(i);
+                    pt = dom_line_pop_target(i);
+                }
+                if (pt >= 0 && pt != dn &&
+                    g_web_nhits < WEB_MAXHITS) {
+                    struct web_hitrect *h =
+                        &web_hits[g_web_nhits++];
+                    h->x0 = lx0;
+                    h->x1 = lx0 + L->lw;
+                    h->y0 = y;
+                    h->y1 = y + lh;
+                    h->link = -1;
+                    h->field = -1;
+                    h->pic = -1;
+                    h->node = pt;
+                    h->media = -1;
+                }
                 if (dn >= 0 && g_web_nhits < WEB_MAXHITS) {
                     struct web_hitrect *h =
                         &web_hits[g_web_nhits++];
@@ -79572,6 +80416,77 @@ static void web_hit(int tx, int ty)
         present();
         return;
     }
+    if (g_web_state == 1 && g_pop_n > 0) {
+        /* POP-S1: top-layer hit gate. A modal dialog
+           blocks page taps outside itself (and outside
+           any popover above it). A tap outside every
+           open auto/hint popover light-dismisses them
+           (the tap is spent - stated subset; browsers
+           also deliver the click). A tap on a
+           popovertarget invoker is exempt: it toggles. */
+        int mi = pop_top_modal();
+        int inside_any = 0, has_auto = 0, k2;
+        for (k2 = 0; k2 < g_pop_n; k2++) {
+            struct pop_ent *E = &g_pop[k2];
+            if (E->kind == POP_K_AUTO ||
+                E->kind == POP_K_HINT)
+                has_auto = 1;
+            if (E->has_rect && tx >= E->x0 &&
+                tx < E->x1 && ty >= E->y0 && ty < E->y1)
+                inside_any = 1;
+        }
+        if (mi >= 0) {
+            struct pop_ent *M = &g_pop[mi];
+            int in_modal = M->has_rect && tx >= M->x0 &&
+                           tx < M->x1 && ty >= M->y0 &&
+                           ty < M->y1;
+            int in_above = 0;
+            for (k2 = 0; k2 < g_pop_n; k2++) {
+                struct pop_ent *E = &g_pop[k2];
+                if (E->seq > M->seq && E->has_rect &&
+                    tx >= E->x0 && tx < E->x1 &&
+                    ty >= E->y0 && ty < E->y1)
+                    in_above = 1;
+            }
+            if (!in_modal && !in_above) {
+                u_puts("UI POP modal-block node=");
+                u_dec((u64)M->node);
+                u_putc('\n');
+                return;
+            }
+        }
+        if (has_auto && !inside_any) {
+            /* invoker exemption: the node under the tap
+               carries popovertarget for an open popover */
+            int exempt = 0;
+            for (i = g_web_nhits - 1; i >= 0 && !exempt;
+                 i--) {
+                char idb[64];
+                int tgt;
+                if (web_hits[i].node < 0 ||
+                    tx < web_hits[i].x0 ||
+                    tx >= web_hits[i].x1 ||
+                    ty < web_hits[i].y0 ||
+                    ty >= web_hits[i].y1)
+                    continue;
+                if (dom_get_attr(web_hits[i].node,
+                                 "popovertarget", idb,
+                                 (int)sizeof idb) < 0)
+                    continue;
+                tgt = dom_by_id(idb);
+                if (tgt > 0 && pop_host_state(tgt) >=
+                                   POP_K_AUTO &&
+                    pop_host_state(tgt) <= POP_K_HINT)
+                    exempt = 1;
+            }
+            if (!exempt) {
+                extern void js_pop_light_dismiss(void);
+                u_puts("UI POP light-dismiss\n");
+                js_pop_light_dismiss();
+                return;
+            }
+        }
+    }
     if (g_web_state == 1) {
         /* JS-S2: the node pass runs first - an element
            with a click listener claims its whole line
@@ -79582,9 +80497,27 @@ static void web_hit(int tx, int ty)
                 tx < web_hits[i].x1 &&
                 ty >= web_hits[i].y0 &&
                 ty < web_hits[i].y1) {
-                js_dom_click(web_hits[i].node);
-                if (web_js_nav_pending())
-                    return;
+                {
+                    int cnode = web_hits[i].node;
+                    char idb[64], act[16];
+                    js_dom_click(cnode);
+                    if (web_js_nav_pending())
+                        return;
+                    /* POP-S1: popovertarget invoker */
+                    if (dom_get_attr(cnode,
+                                     "popovertarget", idb,
+                                     (int)sizeof idb) >= 0 &&
+                        idb[0]) {
+                        extern void js_pop_invoker(
+                            int invoker, const char *id,
+                            const char *action);
+                        act[0] = 0;
+                        dom_get_attr(cnode,
+                                     "popovertargetaction",
+                                     act, (int)sizeof act);
+                        js_pop_invoker(cnode, idb, act);
+                    }
+                }
                 draw_browser();
                 present();
                 return;
@@ -87920,6 +88853,16 @@ void ui_main(const void *dtb_ptr)
                 alarm_dismiss();
             else if (g_fs_media >= 0)
                 dom_fs_exit();
+            else if (g_state == STATE_APP &&
+                     app_at(g_app)->page == 25 &&
+                     g_web_state == 1 && g_pop_n > 0) {
+                /* POP-S1: Esc closes the topmost
+                   auto/hint popover, or fires cancel on
+                   the topmost modal dialog */
+                extern int js_pop_esc(void);
+                if (!js_pop_esc())
+                    go_home();
+            }
             else if (g_state == STATE_APP || g_state == STATE_RECENTS)
                 go_home();
             else if (g_state == STATE_SHADE)

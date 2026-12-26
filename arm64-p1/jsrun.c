@@ -298,6 +298,21 @@ extern void dom_text_set(int n, const char *text);
 extern int dom_html_get(int n, char *buf, int cap);
 extern void dom_html_set(int n, const char *html);
 extern int dom_create_elem(const char *tag);
+/* POP-S1: top-layer registry in ui.c (kind: 1 auto,
+   2 manual, 3 hint, 4 dialog, 5 modal dialog) */
+extern int pop_host_state(int node);
+extern int pop_host_show(int node, int kind, int invoker);
+extern int pop_host_hide(int node);
+extern void pop_host_set_ret(int node, const char *val);
+extern int pop_host_get_ret(int node, char *out, int cap);
+extern int pop_host_count(void);
+extern int pop_host_entry(int i, int *node, int *kind,
+                          int *seq);
+extern void dom_note_mutation(void);
+static int pop_show(JSContext *ctx, int node, int invoker);
+static int pop_hide(JSContext *ctx, int node);
+static int pop_is_dialog(int node);
+static int pop_kind_attr(int node); /* 0 = no popover attr */
 extern int dom_append_child(int parent, int child);
 extern int dom_remove_child(int parent, int child);
 extern int dom_insert_adjacent(int n, const char *pos,
@@ -1706,6 +1721,9 @@ JS_CS_GETTER(animation, "animation")
 JS_CS_GETTER(transition, "transition")
 /* NAV-S1 */
 JS_CS_GETTER(view_transition_name, "view-transition-name")
+/* POP-S1 */
+JS_CS_GETTER(anchor_name, "anchor-name")
+JS_CS_GETTER(position_anchor, "position-anchor")
 
 static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("color", js_cs_color_get, js_noop_set),
@@ -1777,6 +1795,11 @@ static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("viewTransitionName",
                    js_cs_view_transition_name_get,
                    js_noop_set),
+    /* POP-S1 */
+    JS_CGETSET_DEF("anchorName", js_cs_anchor_name_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("positionAnchor",
+                   js_cs_position_anchor_get, js_noop_set),
     JS_CFUNC_DEF("getPropertyValue", 1, js_cs_getprop),
 };
 static JSValue js_gcs_fn(JSContext *ctx, JSValueConst t,
@@ -1948,10 +1971,12 @@ static JSValue js_el_addlistener(JSContext *ctx,
             "transitioncancel",
             /* FILEAPI-S1: 23..29 drag and drop */
             "dragstart", "drag", "dragenter",
-            "dragover", "dragleave", "drop", "dragend"
+            "dragover", "dragleave", "drop", "dragend",
+            /* POP-S1: 30..33 */
+            "beforetoggle", "toggle", "close", "cancel"
         };
         int t = -1, k;
-        for (k = 0; k < 30; k++)
+        for (k = 0; k < 34; k++)
             if (strcmp(ty, names[k]) == 0)
                 t = k;
         if (t < 0) {
@@ -2005,6 +2030,27 @@ static JSValue js_el_qs(JSContext *ctx, JSValueConst t,
     r = js_qs_common(ctx, sel, node);
     JS_FreeCString(ctx, sel);
     return r;
+}
+/* POP-S1: Element.matches via the shared selector
+   engine (document query, membership test) */
+static JSValue js_el_matches(JSContext *ctx,
+                             JSValueConst t, int argc,
+                             JSValueConst *argv)
+{
+    int node = js_el_node(ctx, t);
+    const char *sel;
+    int out[256], n, i, hit = 0;
+    if (node < 0 || argc < 1)
+        return JS_FALSE;
+    sel = JS_ToCString(ctx, argv[0]);
+    if (!sel)
+        return JS_FALSE;
+    n = dom_query_all(sel, 0, out, 256);
+    for (i = 0; i < n; i++)
+        if (out[i] == node)
+            hit = 1;
+    JS_FreeCString(ctx, sel);
+    return JS_NewBool(ctx, hit);
 }
 static JSValue js_el_qsa(JSContext *ctx, JSValueConst t,
                          int argc, JSValueConst *argv)
@@ -6640,6 +6686,264 @@ static JSValue js_el_to_blob(JSContext *ctx, JSValueConst t,
     return JS_UNDEFINED;
 }
 
+/* ----- POP-S1: popover + dialog element face -----
+   Tag/attr-gated on the shared PhoneElement prototype.
+   showPopover/hidePopover/togglePopover exist on every
+   element (the HTML rule) and throw InvalidStateError
+   when the popover attribute is absent or the state is
+   wrong; show/showModal/close/open/returnValue are
+   dialog-only (undefined elsewhere, the canvas
+   pattern). Errors are Error objects carrying the DOM
+   name (no DOMException class, the engine-wide stated
+   subset). The state machine itself is below with the
+   event dispatch (pop_show/pop_hide). */
+static JSValue pop_throw(JSContext *ctx, const char *name,
+                         const char *msg)
+{
+    JSValue e = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, e, "name",
+                      JS_NewString(ctx, name));
+    JS_SetPropertyStr(ctx, e, "message",
+                      JS_NewString(ctx, msg));
+    return JS_Throw(ctx, e);
+}
+static int pop_source_arg(JSContext *ctx, int argc,
+                          JSValueConst *argv)
+{
+    /* showPopover({source}) / togglePopover({source}) */
+    int i;
+    for (i = 0; i < argc; i++) {
+        JSValue src;
+        if (!JS_IsObject(argv[i]))
+            continue;
+        src = JS_GetPropertyStr(ctx, argv[i], "source");
+        if (!JS_IsUndefined(src) && !JS_IsNull(src)) {
+            int n = js_el_node(ctx, src);
+            JS_FreeValue(ctx, src);
+            return n;
+        }
+        JS_FreeValue(ctx, src);
+    }
+    return -1;
+}
+static JSValue js_el_show_popover(JSContext *ctx,
+                                  JSValueConst t, int argc,
+                                  JSValueConst *argv)
+{
+    int node = js_el_node(ctx, t);
+    int r;
+    if (node < 0)
+        return JS_UNDEFINED;
+    r = pop_show(ctx, node,
+                 pop_source_arg(ctx, argc, argv));
+    if (r == -2)
+        return pop_throw(ctx, "InvalidStateError",
+                         "element has no popover attribute");
+    if (r == -3)
+        return pop_throw(ctx, "InvalidStateError",
+                         "popover already showing");
+    return JS_UNDEFINED;
+}
+static JSValue js_el_hide_popover(JSContext *ctx,
+                                  JSValueConst t, int argc,
+                                  JSValueConst *argv)
+{
+    int node = js_el_node(ctx, t);
+    (void)argc;
+    (void)argv;
+    if (node < 0)
+        return JS_UNDEFINED;
+    if (!pop_kind_attr(node))
+        return pop_throw(ctx, "InvalidStateError",
+                         "element has no popover attribute");
+    if (pop_host_state(node) < 1 ||
+        pop_host_state(node) > 3)
+        return pop_throw(ctx, "InvalidStateError",
+                         "popover not showing");
+    pop_hide(ctx, node);
+    return JS_UNDEFINED;
+}
+static JSValue js_el_toggle_popover(JSContext *ctx,
+                                    JSValueConst t, int argc,
+                                    JSValueConst *argv)
+{
+    int node = js_el_node(ctx, t);
+    int force = -1, showing;
+    if (node < 0)
+        return JS_FALSE;
+    if (!pop_kind_attr(node))
+        return pop_throw(ctx, "InvalidStateError",
+                         "element has no popover attribute");
+    if (argc >= 1 && JS_IsBool(argv[0]))
+        force = JS_ToBool(ctx, argv[0]);
+    else if (argc >= 1 && JS_IsObject(argv[0])) {
+        JSValue f = JS_GetPropertyStr(ctx, argv[0],
+                                      "force");
+        if (JS_IsBool(f))
+            force = JS_ToBool(ctx, f);
+        JS_FreeValue(ctx, f);
+    }
+    showing = pop_host_state(node) >= 1 &&
+              pop_host_state(node) <= 3;
+    if (force == 1 && showing)
+        return JS_TRUE;
+    if (force == 0 && !showing)
+        return JS_FALSE;
+    if (showing) {
+        pop_hide(ctx, node);
+        return JS_FALSE;
+    }
+    pop_show(ctx, node, pop_source_arg(ctx, argc, argv));
+    return JS_NewBool(ctx, pop_host_state(node) >= 1 &&
+                           pop_host_state(node) <= 3);
+}
+static JSValue js_el_popover_get(JSContext *ctx,
+                                 JSValueConst t)
+{
+    int node = js_el_node(ctx, t);
+    char v[24];
+    if (node < 0 ||
+        dom_get_attr(node, "popover", v,
+                     (int)sizeof v) < 0)
+        return JS_NULL;
+    if (!strcmp(v, "manual"))
+        return JS_NewString(ctx, "manual");
+    if (!strcmp(v, "hint"))
+        return JS_NewString(ctx, "hint");
+    return JS_NewString(ctx, "auto");
+}
+static JSValue js_el_popover_set(JSContext *ctx,
+                                 JSValueConst t,
+                                 JSValueConst a)
+{
+    int node = js_el_node(ctx, t);
+    const char *v;
+    if (node < 0)
+        return JS_UNDEFINED;
+    if (JS_IsNull(a) || JS_IsUndefined(a)) {
+        dom_del_attr(node, "popover");
+        return JS_UNDEFINED;
+    }
+    v = JS_ToCString(ctx, a);
+    if (v) {
+        dom_set_attr(node, "popover", v);
+        JS_FreeCString(ctx, v);
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_el_dialog_show(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv)
+{
+    int node = js_el_node(ctx, t);
+    (void)argc;
+    (void)argv;
+    if (node < 0 || !pop_is_dialog(node))
+        return JS_UNDEFINED;
+    if (pop_host_state(node) != 0 ||
+        dom_has_attr(node, "open"))
+        return pop_throw(ctx, "InvalidStateError",
+                         "dialog already open");
+    pop_host_show(node, 4, -1);
+    dom_set_attr(node, "open", "");
+    dom_note_mutation();
+    return JS_UNDEFINED;
+}
+static JSValue js_el_dialog_show_modal(JSContext *ctx,
+                                       JSValueConst t,
+                                       int argc,
+                                       JSValueConst *argv)
+{
+    int node = js_el_node(ctx, t);
+    (void)argc;
+    (void)argv;
+    if (node < 0 || !pop_is_dialog(node))
+        return JS_UNDEFINED;
+    if (pop_host_state(node) != 0 ||
+        dom_has_attr(node, "open"))
+        return pop_throw(ctx, "InvalidStateError",
+                         "dialog already open");
+    pop_host_show(node, 5, -1);
+    dom_set_attr(node, "open", "");
+    dom_note_mutation();
+    return JS_UNDEFINED;
+}
+static JSValue js_el_dialog_close(JSContext *ctx,
+                                  JSValueConst t, int argc,
+                                  JSValueConst *argv)
+{
+    int node = js_el_node(ctx, t);
+    extern void js_pop_dialog_close(int node,
+                                    const char *ret);
+    if (node < 0 || !pop_is_dialog(node))
+        return JS_UNDEFINED;
+    if (pop_host_state(node) == 0 &&
+        !dom_has_attr(node, "open"))
+        return JS_UNDEFINED; /* close on closed: no-op */
+    if (argc >= 1 && !JS_IsUndefined(argv[0])) {
+        const char *v = JS_ToCString(ctx, argv[0]);
+        js_pop_dialog_close(node, v ? v : "");
+        if (v)
+            JS_FreeCString(ctx, v);
+    } else {
+        js_pop_dialog_close(node, 0);
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_el_dialog_open_get(JSContext *ctx,
+                                     JSValueConst t)
+{
+    int node = js_el_node(ctx, t);
+    if (node < 0 || !pop_is_dialog(node))
+        return JS_UNDEFINED;
+    return JS_NewBool(ctx, dom_has_attr(node, "open"));
+}
+static JSValue js_el_dialog_open_set(JSContext *ctx,
+                                     JSValueConst t,
+                                     JSValueConst a)
+{
+    int node = js_el_node(ctx, t);
+    if (node < 0 || !pop_is_dialog(node))
+        return JS_UNDEFINED;
+    if (JS_ToBool(ctx, a)) {
+        if (!dom_has_attr(node, "open") &&
+            pop_host_state(node) == 0) {
+            pop_host_show(node, 4, -1);
+            dom_set_attr(node, "open", "");
+        }
+    } else if (dom_has_attr(node, "open")) {
+        extern void js_pop_dialog_close(int node,
+                                        const char *ret);
+        js_pop_dialog_close(node, 0);
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_el_dialog_ret_get(JSContext *ctx,
+                                    JSValueConst t)
+{
+    int node = js_el_node(ctx, t);
+    char v[128];
+    if (node < 0 || !pop_is_dialog(node))
+        return JS_UNDEFINED;
+    pop_host_get_ret(node, v, (int)sizeof v);
+    return JS_NewString(ctx, v);
+}
+static JSValue js_el_dialog_ret_set(JSContext *ctx,
+                                    JSValueConst t,
+                                    JSValueConst a)
+{
+    int node = js_el_node(ctx, t);
+    const char *v;
+    if (node < 0 || !pop_is_dialog(node))
+        return JS_UNDEFINED;
+    v = JS_ToCString(ctx, a);
+    if (v) {
+        pop_host_set_ret(node, v);
+        JS_FreeCString(ctx, v);
+    }
+    return JS_UNDEFINED;
+}
+
 /* RECORD-S1: canvas.captureStream(frameRate) */
 static JSValue js_el_capture_stream(JSContext *ctx,
                                     JSValueConst t,
@@ -8907,6 +9211,7 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CFUNC_DEF("removeChild", 1, js_el_remove),
     JS_CFUNC_DEF("insertAdjacentHTML", 2, js_el_insert_adj),
     JS_CFUNC_DEF("querySelector", 1, js_el_qs),
+    JS_CFUNC_DEF("matches", 1, js_el_matches),
     JS_CFUNC_DEF("querySelectorAll", 1, js_el_qsa),
     /* CANVAS-S1 (canvas elements; other tags report
        undefined / null, stated) */
@@ -8921,6 +9226,21 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     /* RECORD-S1 (canvas elements only) */
     JS_CFUNC_DEF("captureStream", 0,
                  js_el_capture_stream),
+    /* POP-S1: popover on every element; dialog face
+       tag-gated (undefined elsewhere, stated) */
+    JS_CFUNC_DEF("showPopover", 0, js_el_show_popover),
+    JS_CFUNC_DEF("hidePopover", 0, js_el_hide_popover),
+    JS_CFUNC_DEF("togglePopover", 0,
+                 js_el_toggle_popover),
+    JS_CGETSET_DEF("popover", js_el_popover_get,
+                   js_el_popover_set),
+    JS_CFUNC_DEF("show", 0, js_el_dialog_show),
+    JS_CFUNC_DEF("showModal", 0, js_el_dialog_show_modal),
+    JS_CFUNC_DEF("close", 0, js_el_dialog_close),
+    JS_CGETSET_DEF("open", js_el_dialog_open_get,
+                   js_el_dialog_open_set),
+    JS_CGETSET_DEF("returnValue", js_el_dialog_ret_get,
+                   js_el_dialog_ret_set),
     /* MEDIA-S1 (audio elements; other tags report
        undefined, stated) */
     JS_CFUNC_DEF("play", 0, js_el_media_play),
@@ -9044,6 +9364,9 @@ JS_ST_PAIR(transition, "transition")
 /* NAV-S1 */
 JS_ST_PAIR(view_transition_name, "view-transition-name")
 JS_ST_PAIR(view_transition_class, "view-transition-class")
+/* POP-S1 */
+JS_ST_PAIR(anchor_name, "anchor-name")
+JS_ST_PAIR(position_anchor, "position-anchor")
 
 static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("display", js_st_display_get,
@@ -9126,6 +9449,12 @@ static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("viewTransitionClass",
                    js_st_view_transition_class_get,
                    js_st_view_transition_class_set),
+    /* POP-S1 */
+    JS_CGETSET_DEF("anchorName", js_st_anchor_name_get,
+                   js_st_anchor_name_set),
+    JS_CGETSET_DEF("positionAnchor",
+                   js_st_position_anchor_get,
+                   js_st_position_anchor_set),
     /* HOUDINI-S1 */
     JS_CFUNC_DEF("setProperty", 2, js_st_set_property),
     JS_CFUNC_DEF("getPropertyValue", 1,
@@ -9518,6 +9847,10 @@ struct js_click_job {
     char anim_name[48];
     char trans_prop[40];
     double elapsed_s;
+    /* POP-S1: ToggleEvent states + preventDefault
+       readback for beforetoggle/cancel */
+    char old_state[8], new_state[8];
+    int *prevented_out;
 };
 static void js_click_body(void *arg)
 {
@@ -9536,16 +9869,19 @@ static void js_click_body(void *arg)
         "transitioncancel",
         /* FILEAPI-S1: 23..29 */
         "dragstart", "drag", "dragenter", "dragover",
-        "dragleave", "drop", "dragend"
+        "dragleave", "drop", "dragend",
+        /* POP-S1: 30..33 */
+        "beforetoggle", "toggle", "close", "cancel"
     };
     const char *tname =
-        (j->type >= 0 && j->type < 30) ? tnames[j->type]
+        (j->type >= 0 && j->type < 34) ? tnames[j->type]
                                        : "click";
     int chain[64], nc = 0, n, i, k;
     /* the bubble chain is collected first: a handler may
        mutate the tree while it runs */
     n = j->node;
-    if (j->type >= 2 && j->type < 16 && j->type != 13) {
+    if ((j->type >= 2 && j->type < 16 && j->type != 13) ||
+        j->type >= 30) { /* POP-S1: no bubbling */
         /* MEDIA-S1: media events do not bubble (the
            HTML rule for loadedmetadata/play/pause/
            ended/timeupdate); MEDIA-S3:
@@ -9571,7 +9907,15 @@ static void js_click_body(void *arg)
         JS_SetPropertyStr(g_ctx, ev, "currentTarget",
                           js_el_wrap(chain[i]));
         fa_event_decorate(g_ctx, ev);
-        if (j->type >= 16) {
+        if (j->type >= 30 && j->type <= 31) {
+            JS_SetPropertyStr(g_ctx, ev, "oldState",
+                              JS_NewString(g_ctx,
+                                           j->old_state));
+            JS_SetPropertyStr(g_ctx, ev, "newState",
+                              JS_NewString(g_ctx,
+                                           j->new_state));
+        }
+        if (j->type >= 16 && j->type < 23) {
             JS_SetPropertyStr(g_ctx, ev, "animationName",
                               JS_NewString(g_ctx,
                                            j->anim_name));
@@ -9606,6 +9950,10 @@ static void js_click_body(void *arg)
         {
             int stopped = fa_ev_flag(g_ctx, ev,
                                       "_stopped");
+            if (j->prevented_out)
+                *j->prevented_out =
+                    fa_ev_flag(g_ctx, ev,
+                               "defaultPrevented");
             JS_FreeValue(g_ctx, ev);
             if (stopped)
                 break;
@@ -9638,10 +9986,12 @@ static void js_dom_event(int node, int type)
             "transitioncancel",
             /* FILEAPI-S1: 23..29 drag and drop */
             "dragstart", "drag", "dragenter",
-            "dragover", "dragleave", "drop", "dragend"
+            "dragover", "dragleave", "drop", "dragend",
+            /* POP-S1: 30..33 */
+            "beforetoggle", "toggle", "close", "cancel"
         };
         snprintf(mbuf, sizeof mbuf, "dom%s node=%d tag=%s",
-                 (type >= 0 && type < 30) ? tnames[type]
+                 (type >= 0 && type < 34) ? tnames[type]
                                           : "click",
                  node, tag);
     }
@@ -9652,6 +10002,9 @@ static void js_dom_event(int node, int type)
     job.anim_name[0] = 0;
     job.trans_prop[0] = 0;
     job.elapsed_s = 0;
+    job.old_state[0] = 0;
+    job.new_state[0] = 0;
+    job.prevented_out = 0;
     js_invoke((void *)js_click_body, &job,
               (void *)(g_js_stack + (1 << 20)));
 }
@@ -9674,12 +10027,13 @@ static void js_dispatch_event_obj(JSContext *ctx, int node,
         "transitionrun", "transitionstart",
         "transitionend", "transitioncancel",
         "dragstart", "drag", "dragenter", "dragover",
-        "dragleave", "drop", "dragend"
+        "dragleave", "drop", "dragend",
+        "beforetoggle", "toggle", "close", "cancel"
     };
     struct js_click_job job;
     int t = -1, k;
     (void)ctx;
-    for (k = 0; k < 30; k++)
+    for (k = 0; k < 34; k++)
         if (!strcmp(type, names[k]))
             t = k;
     if (t < 0 || !g_ctx || node <= 0)
@@ -9690,6 +10044,9 @@ static void js_dispatch_event_obj(JSContext *ctx, int node,
     job.anim_name[0] = 0;
     job.trans_prop[0] = 0;
     job.elapsed_s = 0;
+    job.old_state[0] = 0;
+    job.new_state[0] = 0;
+    job.prevented_out = 0;
     if (js_on_js_stack())
         js_click_body(&job); /* dispatchEvent from JS:
                                 nested stack switch would
@@ -9764,6 +10121,253 @@ void js_dom_anim_event(int node, const char *type,
             return;
         }
     }
+}
+
+/* ---------- POP-S1: popover/dialog state machine --
+   beforetoggle fires synchronously (cancelable when
+   showing: preventDefault aborts the show; hiding is
+   not cancelable, the HTML rule). toggle/close queue
+   and fire from js_tick (the spec queues them as
+   tasks). Showing an auto popover hides other auto
+   and hint popovers that are not its ancestors;
+   showing a hint hides other hints only; manual
+   popovers never auto-hide and never light-dismiss.
+   Nested-popover ancestor chains beyond that rule,
+   and the invoker-relationship stacking refinements,
+   are the stated subset boundary. */
+static int pop_is_dialog(int node)
+{
+    char tag[24];
+    if (node < 0)
+        return 0;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    return !strcmp(tag, "dialog");
+}
+static int pop_kind_attr(int node)
+{
+    char v[24];
+    if (node < 0 ||
+        dom_get_attr(node, "popover", v,
+                     (int)sizeof v) < 0)
+        return 0;
+    if (!strcmp(v, "manual"))
+        return 2;
+    if (!strcmp(v, "hint"))
+        return 3;
+    return 1; /* auto, empty, or invalid (HTML rule) */
+}
+static int pop_is_ancestor(int anc, int node)
+{
+    int n;
+    for (n = dom_parent(node); n > 0; n = dom_parent(n))
+        if (n == anc)
+            return 1;
+    return 0;
+}
+static struct {
+    int node, type;
+    char old_state[8], new_state[8];
+} g_pop_tq[32];
+static int g_pop_tq_n;
+static void pop_queue(int node, int type,
+                      const char *old_s, const char *new_s)
+{
+    if (g_pop_tq_n >= 32)
+        return;
+    g_pop_tq[g_pop_tq_n].node = node;
+    g_pop_tq[g_pop_tq_n].type = type;
+    js_scopy(g_pop_tq[g_pop_tq_n].old_state, old_s, 8);
+    js_scopy(g_pop_tq[g_pop_tq_n].new_state, new_s, 8);
+    g_pop_tq_n++;
+}
+static void pop_dispatch(int node, int type,
+                         const char *old_s,
+                         const char *new_s, int *prevented)
+{
+    struct js_click_job job;
+    if (!g_ctx || node <= 0)
+        return;
+    memset(&job, 0, sizeof job);
+    job.node = node;
+    job.type = type;
+    job.ev = JS_UNDEFINED;
+    js_scopy(job.old_state, old_s, (int)sizeof job.old_state);
+    js_scopy(job.new_state, new_s, (int)sizeof job.new_state);
+    job.prevented_out = prevented;
+    if (js_on_js_stack())
+        js_click_body(&job);
+    else
+        js_invoke((void *)js_click_body, &job,
+                  (void *)(g_js_stack + (1 << 20)));
+}
+static void pop_tick(void)
+{
+    int i, n = g_pop_tq_n;
+    static typeof(g_pop_tq) snap;
+    if (!n || !g_ctx)
+        return;
+    memcpy(snap, g_pop_tq, sizeof snap);
+    g_pop_tq_n = 0;
+    for (i = 0; i < n; i++)
+        pop_dispatch(snap[i].node, snap[i].type,
+                     snap[i].old_state, snap[i].new_state,
+                     0);
+}
+static int pop_hide(JSContext *ctx, int node)
+{
+    (void)ctx;
+    if (pop_host_state(node) < 1 ||
+        pop_host_state(node) > 3)
+        return -1;
+    pop_dispatch(node, 30, "open", "closed", 0);
+    pop_host_hide(node);
+    dom_note_mutation();
+    pop_queue(node, 31, "open", "closed");
+    return 0;
+}
+static int pop_show(JSContext *ctx, int node, int invoker)
+{
+    int kind = pop_kind_attr(node);
+    int prevented = 0, i, cnt;
+    (void)ctx;
+    if (!kind)
+        return -2;
+    if (pop_host_state(node) >= 1 &&
+        pop_host_state(node) <= 3)
+        return -3;
+    pop_dispatch(node, 30, "closed", "open", &prevented);
+    if (prevented)
+        return -4;
+    /* auto/hint stacking: hide the others first */
+    if (kind == 1 || kind == 3) {
+        int nodes[16], kinds[16], nn = 0;
+        cnt = pop_host_count();
+        for (i = 0; i < cnt && nn < 16; i++) {
+            int en = -1, ek = 0, es = 0;
+            if (pop_host_entry(i, &en, &ek, &es) != 0)
+                continue;
+            if (en == node || ek < 1 || ek > 3)
+                continue;
+            if (kind == 3 && ek != 3)
+                continue;
+            if (kind == 1 && ek == 2)
+                continue; /* manual survives auto */
+            if (pop_is_ancestor(en, node))
+                continue;
+            nodes[nn] = en;
+            kinds[nn] = ek;
+            nn++;
+        }
+        for (i = 0; i < nn; i++)
+            pop_hide(ctx, nodes[i]);
+    }
+    if (pop_host_show(node, kind, invoker) != 0)
+        return -5;
+    dom_note_mutation();
+    pop_queue(node, 31, "closed", "open");
+    return 0;
+}
+void js_pop_dialog_close(int node, const char *ret)
+{
+    if (ret)
+        pop_host_set_ret(node, ret);
+    pop_host_hide(node);
+    dom_del_attr(node, "open");
+    dom_note_mutation();
+    pop_queue(node, 32, "", "");
+}
+/* ui.c: popovertarget invoker activation */
+void js_pop_invoker(int invoker, const char *id,
+                    const char *action)
+{
+    int tgt = dom_by_id(id);
+    int showing;
+    if (tgt <= 0 || !pop_kind_attr(tgt))
+        return;
+    showing = pop_host_state(tgt) >= 1 &&
+              pop_host_state(tgt) <= 3;
+    if (action && !strcmp(action, "show")) {
+        if (!showing)
+            pop_show(g_ctx, tgt, invoker);
+    } else if (action && !strcmp(action, "hide")) {
+        if (showing)
+            pop_hide(g_ctx, tgt);
+    } else {
+        if (showing)
+            pop_hide(g_ctx, tgt);
+        else
+            pop_show(g_ctx, tgt, invoker);
+    }
+    js_host_after_burst();
+}
+/* ui.c: light dismiss (tap outside auto/hint) */
+void js_pop_light_dismiss(void)
+{
+    int nodes[16], seqs[16], nn = 0, i, j, cnt;
+    cnt = pop_host_count();
+    for (i = 0; i < cnt && nn < 16; i++) {
+        int en = -1, ek = 0, es = 0;
+        if (pop_host_entry(i, &en, &ek, &es) != 0)
+            continue;
+        if (ek == 1 || ek == 3) {
+            nodes[nn] = en;
+            seqs[nn] = es;
+            nn++;
+        }
+    }
+    /* topmost first */
+    for (i = 0; i < nn; i++)
+        for (j = i + 1; j < nn; j++)
+            if (seqs[j] > seqs[i]) {
+                int tn = nodes[i], ts = seqs[i];
+                nodes[i] = nodes[j];
+                seqs[i] = seqs[j];
+                nodes[j] = tn;
+                seqs[j] = ts;
+            }
+    for (i = 0; i < nn; i++)
+        pop_hide(g_ctx, nodes[i]);
+    js_host_after_burst();
+}
+/* ui.c: Esc. Returns 1 when consumed. */
+int js_pop_esc(void)
+{
+    int i, cnt, best_node = -1, best_kind = 0, best_seq = -1;
+    cnt = pop_host_count();
+    for (i = 0; i < cnt; i++) {
+        int en = -1, ek = 0, es = 0;
+        if (pop_host_entry(i, &en, &ek, &es) != 0)
+            continue;
+        if ((ek == 1 || ek == 3 || ek == 5) &&
+            es > best_seq) {
+            best_seq = es;
+            best_node = en;
+            best_kind = ek;
+        }
+    }
+    if (best_node < 0)
+        return 0;
+    if (best_kind == 5) {
+        int prevented = 0;
+        pop_dispatch(best_node, 33, "", "", &prevented);
+        if (!prevented)
+            js_pop_dialog_close(best_node, 0);
+    } else {
+        pop_hide(g_ctx, best_node);
+    }
+    js_host_after_burst();
+    return 1;
+}
+/* ui.c: <form method=dialog> submission */
+void js_pop_form_dialog(int field_node, const char *value)
+{
+    int n;
+    for (n = field_node; n > 0; n = dom_parent(n))
+        if (pop_is_dialog(n)) {
+            js_pop_dialog_close(n, value ? value : "");
+            js_host_after_burst();
+            return;
+        }
 }
 
 /* ---------- FETCH-S1: Headers / FormData / signal --
@@ -23743,6 +24347,8 @@ void js_tick(void)
     sensor_tick();
     /* NAV-S1: toolbar traverse + view transition pump */
     nav_tick();
+    /* POP-S1: queued toggle/close events */
+    pop_tick();
     /* RTC-S3: push MediaStream frames to <video> */
     {
         static unsigned char rgba[640 * 480 * 4];

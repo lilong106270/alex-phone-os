@@ -49521,6 +49521,370 @@ def main_nav():
     return rc
 
 
+
+def main_pop():
+    """POP-S1: Popover + Dialog + Anchor subset.
+
+    Single boot, proxy :8126 + site :8130. /pop.html
+    load-run checks (api/reflection, closed display,
+    show/hide/toggle events + order, error legs,
+    beforetoggle cancel, auto/hint/manual stacking,
+    dialog show/showModal/close/returnValue/:modal,
+    open attribute, anchor CSS computed), then real
+    taps: popovertarget invoker open + light dismiss,
+    manual popover surviving an outside tap, anchored
+    popover pixel position below its anchor, modal
+    dialog backdrop dim + outside-tap block, Esc
+    cancel (prevented once, then closes), and
+    form method=dialog submit closing with
+    returnValue. /pop-demo.html at the end.
+    Evidence: logs/parallel-pop-serial.log,
+    results/parallel-pop-{page,modal,demo}.png.
+    """
+    tag = "parallel-pop"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "pop-s1",
+                        "pop-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=90):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def elem_y(off, eid):
+        y = None
+        for ln in log_from(off).splitlines():
+            mm = re.search(
+                r"UI DOM elem id=" + re.escape(eid) +
+                r" tag=\S+ y=(\d+) h=(\d+)", ln)
+            if mm:
+                y = (int(mm.group(1)), int(mm.group(2)))
+        if y is None:
+            raise RuntimeError(f"no elem marker {eid}")
+        return y
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+        from PIL import Image
+        return Image.open(os.path.join(
+            RESULTS, f"{name}.png")).convert("RGB")
+
+    def find_colour(img, rgb, tol=28):
+        hits = []
+        for y in range(380, 2350, 6):
+            for x in range(40, 1040, 12):
+                r, g, b = img.getpixel((x, y))
+                if abs(r - rgb[0]) < tol and \
+                        abs(g - rgb[1]) < tol and \
+                        abs(b - rgb[2]) < tol:
+                    hits.append((x, y))
+        return hits
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        off = nav("127.0.0.1:8130/pop.html", "Pop Page")
+        wants = ["api", "closed-display", "show-sync",
+                 "toggle-queued", "show-again-throws",
+                 "hide-events", "hide-closed-throws",
+                 "toggle-returns", "toggle-force",
+                 "beforetoggle-cancel",
+                 "beforetoggle-after-cancel", "auto-stack",
+                 "hint-keeps-auto", "hint-stack",
+                 "manual-survives-auto", "no-attr-throws",
+                 "popover-reflect-set",
+                 "popover-reflect-clear", "dialog-show",
+                 "dialog-showmodal-open-throws",
+                 "dialog-close-rv", "dialog-close-noop",
+                 "dialog-modal", "dialog-modal-close",
+                 "dialog-open-attr", "anchor-css", "done"]
+        for w in wants:
+            if not wait_marker(
+                    off, f"UI JS log POP {w}=ok", 90):
+                raise RuntimeError(f"POP {w}=ok missing")
+        if not wait_marker(off, "UI JS log POP ready", 30):
+            raise RuntimeError("POP ready missing")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "UI JS log POP " in ln and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"POP failures: {fails}")
+        steps.append(f"{len(wants)} POP checks ok")
+        time.sleep(1.0)
+        base = _log_size(log1)
+
+        # invoker tap opens the auto popover (red panel)
+        y, h = elem_y(off, "inv")
+        qmp.tap(300, y + h // 2)
+        if not wait_marker(base, "POP state pop1 open", 60):
+            raise RuntimeError("invoker open missing")
+        img = shot("parallel-pop-page")
+        if not find_colour(img, (0xC0, 0x20, 0x40)):
+            raise RuntimeError("popover red panel missing")
+        steps.append("invoker open + red panel painted")
+
+        # light dismiss: tap far outside
+        base = _log_size(log1)
+        qmp.tap(540, 2280)
+        if not wait_marker(base, "UI POP light-dismiss",
+                           60):
+            raise RuntimeError("light dismiss missing")
+        if not wait_marker(base, "POP state pop1 closed",
+                           60):
+            raise RuntimeError("pop1 closed missing")
+        img = shot("parallel-pop-dismissed")
+        if find_colour(img, (0xC0, 0x20, 0x40)):
+            raise RuntimeError("red panel still painted")
+        steps.append("light dismiss closes + unpaints")
+
+        # manual popover survives an outside tap
+        y, h = elem_y(off, "invM")
+        base = _log_size(log1)
+        qmp.tap(300, y + h // 2)
+        if not wait_marker(base, "POP state popM2 open",
+                           60):
+            raise RuntimeError("manual open missing")
+        base = _log_size(log1)
+        qmp.tap(540, 2280)
+        time.sleep(1.5)
+        if "POP state popM2 closed" in log_from(base):
+            raise RuntimeError("manual light-dismissed")
+        img = shot("parallel-pop-manual")
+        if not find_colour(img, (0x20, 0xC0, 0x40)):
+            raise RuntimeError("manual green panel missing")
+        qmp.tap(300, y + h // 2)
+        if not wait_marker(base, "POP state popM2 closed",
+                           60):
+            raise RuntimeError("manual invoker close "
+                               "missing")
+        steps.append("manual survives outside tap, "
+                     "invoker toggles closed")
+
+        # anchored popover sits below the anchor box
+        y, h = elem_y(off, "invA")
+        base = _log_size(log1)
+        qmp.tap(300, y + h // 2)
+        if not wait_marker(base, "POP state popA open",
+                           60):
+            raise RuntimeError("anchored open missing")
+        if "UI ANCHOR name=--anch" not in log_from(off):
+            raise RuntimeError("anchor marker missing")
+        img = shot("parallel-pop-anchor")
+        blue = find_colour(img, (0x20, 0x40, 0xC0))
+        grey = find_colour(img, (0x80, 0x80, 0x80))
+        if not blue or not grey:
+            raise RuntimeError(
+                f"anchor colours blue={len(blue)} "
+                f"grey={len(grey)}")
+        blue_top = min(p[1] for p in blue)
+        grey_bot = max(p[1] for p in grey)
+        if not (grey_bot - 12 <= blue_top <=
+                grey_bot + 90):
+            raise RuntimeError(
+                f"anchored top {blue_top} vs anchor "
+                f"bottom {grey_bot}")
+        steps.append(f"anchored below anchor "
+                     f"(top={blue_top} anchor_bot="
+                     f"{grey_bot})")
+        base = _log_size(log1)
+        qmp.tap(540, 2280)
+        if not wait_marker(base, "POP state popA closed",
+                           60):
+            raise RuntimeError("anchored dismiss missing")
+
+        # modal dialog: backdrop dim + outside block
+        img = shot("parallel-pop-before-modal")
+        before_px = img.getpixel((60, 520))
+        y, h = elem_y(off, "openModal")
+        base = _log_size(log1)
+        qmp.tap(300, y + h // 2)
+        if not wait_marker(base, "POP state dlg modal-open",
+                           60):
+            raise RuntimeError("modal open missing")
+        if not wait_marker(base, "UI POP backdrop", 30):
+            raise RuntimeError("backdrop marker missing")
+        img = shot("parallel-pop-modal")
+        after_px = img.getpixel((60, 520))
+        if sum(after_px) >= sum(before_px):
+            raise RuntimeError(
+                f"backdrop not dimming {before_px} -> "
+                f"{after_px}")
+        steps.append(f"backdrop dims {before_px} -> "
+                     f"{after_px}")
+        yb, hb = elem_y(off, "pagebtn")
+        base = _log_size(log1)
+        qmp.tap(300, yb + hb // 2)
+        time.sleep(1.5)
+        chunk = log_from(base)
+        if "UI POP modal-block" not in chunk:
+            raise RuntimeError("modal-block missing")
+        if "pagebtn clicked" in chunk:
+            raise RuntimeError("page button reached "
+                               "through modal")
+        steps.append("modal blocks outside tap")
+
+        # form method=dialog submit closes with rv=done
+        base = _log_size(log1)
+        closed = False
+        for yy in range(1140, 1560, 28):
+            qmp.tap(300, yy)
+            time.sleep(0.4)
+            if "POP state dlg form-closed rv=done" in \
+                    log_from(base):
+                closed = True
+                break
+        if not closed:
+            raise RuntimeError("form-dialog close missing")
+        steps.append("form method=dialog closes rv=done")
+
+        # Esc cancel: prevented once, then closes
+        y, h = elem_y(off, "openModal2")
+        base = _log_size(log1)
+        # a stray scan tap may have opened a popover;
+        # the first tap then light-dismisses it and is
+        # spent, so retry until the modal opens
+        opened = False
+        for _try in range(4):
+            qmp.tap(300, y + h // 2)
+            if wait_marker(base,
+                           "POP state dlg2 modal-open", 15):
+                opened = True
+                break
+            time.sleep(1.0)
+        if not opened:
+            raise RuntimeError("dlg2 open missing")
+        qmp.key("esc")
+        if not wait_marker(base, "POP state dlg2 cancel 1",
+                           60):
+            raise RuntimeError("cancel 1 missing")
+        time.sleep(1.0)
+        if "POP state dlg2 closed" in log_from(base):
+            raise RuntimeError("cancel preventDefault "
+                               "ignored")
+        qmp.key("esc")
+        if not wait_marker(base, "POP state dlg2 cancel 2",
+                           60):
+            raise RuntimeError("cancel 2 missing")
+        if not wait_marker(base, "POP state dlg2 closed",
+                           60):
+            raise RuntimeError("dlg2 esc close missing")
+        steps.append("Esc cancel prevented once, then "
+                     "closes")
+
+        # demo page
+        off = nav("127.0.0.1:8130/pop-demo.html",
+                  "Pop Demo")
+        if not wait_marker(off, "POPDEMO ready", 60):
+            raise RuntimeError("demo ready missing")
+        y, h = elem_y(off, "invMenu")
+        base = _log_size(log1)
+        qmp.tap(300, y + h // 2)
+        if not wait_marker(base, "POPDEMO menu open", 60):
+            raise RuntimeError("demo menu missing")
+        shot("parallel-pop-demo")
+        steps.append("demo menu open")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qmp is not None:
+            try:
+                qmp.quit()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.wait(timeout=10)
+            except Exception:
+                qemu.kill()
+        for p in procs:
+            p.terminate()
+    for s_ in steps:
+        print(s_)
+    print("RESULT pop rc=%d" % rc)
+    return rc
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -49682,6 +50046,8 @@ if __name__ == "__main__":
         sys.exit(main_crypto())
     if len(sys.argv) > 1 and sys.argv[1] == "temporal":
         sys.exit(main_temporal())
+    if len(sys.argv) > 1 and sys.argv[1] == "pop":
+        sys.exit(main_pop())
     if len(sys.argv) > 1 and sys.argv[1] == "nav":
         sys.exit(main_nav())
     if len(sys.argv) > 1 and sys.argv[1] == "record":

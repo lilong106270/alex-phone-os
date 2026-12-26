@@ -30420,6 +30420,297 @@ console.log("NAV2 loaded=ok len=" + history.length +
 </script></body></html>
 """
 
+
+# POP-S1 fixture: /pop.html (markers POP name=ok plus
+# driver-leg state logs), /pop-demo.html video demo.
+POP_PAGE_JS = """
+function log(s) { console.log("POP " + s); }
+function ck(n, c) { log(n + "=" + (c ? "ok" : "FAIL")); }
+function tick() {
+  return new Promise(function (r) { setTimeout(r, 30); });
+}
+var ev = [];
+function watch(el, id) {
+  el.addEventListener("beforetoggle", function (e) {
+    ev.push(id + ":before:" + e.oldState + ">" +
+            e.newState);
+  });
+  el.addEventListener("toggle", function (e) {
+    ev.push(id + ":toggle:" + e.oldState + ">" +
+            e.newState);
+    log("state " + id + " " + e.newState);
+  });
+}
+(async function () {
+try {
+  var pop = document.getElementById("pop");
+  var popM = document.getElementById("popM");
+  var popH = document.getElementById("popH");
+  var popH2 = document.getElementById("popH2");
+  var popB = document.getElementById("popB");
+  var plain = document.getElementById("plain");
+  var dlg = document.getElementById("dlg");
+  var dopen = document.getElementById("dopen");
+  watch(pop, "pop"); watch(popB, "popB");
+  watch(popH, "popH"); watch(popH2, "popH2");
+  watch(popM, "popM");
+  ck("api", typeof pop.showPopover === "function" &&
+    typeof pop.hidePopover === "function" &&
+    typeof pop.togglePopover === "function" &&
+    typeof dlg.showModal === "function" &&
+    typeof dlg.show === "function" &&
+    typeof dlg.close === "function" &&
+    plain.popover === null && pop.popover === "auto" &&
+    popM.popover === "manual" &&
+    popH.popover === "hint" &&
+    dlg.open === false && dlg.returnValue === "");
+  ck("closed-display",
+    getComputedStyle(pop).display === "none" &&
+    getComputedStyle(dlg).display === "none" &&
+    !pop.matches(":popover-open"));
+  pop.showPopover();
+  ck("show-sync", pop.matches(":popover-open") &&
+    ev.join(",") === "pop:before:closed>open" &&
+    getComputedStyle(pop).display === "block");
+  await tick();
+  ck("toggle-queued",
+    ev.join(",") ===
+      "pop:before:closed>open,pop:toggle:closed>open");
+  var err = "";
+  try { pop.showPopover(); } catch (e) { err = e.name; }
+  ck("show-again-throws", err === "InvalidStateError");
+  pop.hidePopover();
+  await tick();
+  ck("hide-events", !pop.matches(":popover-open") &&
+    ev.join(",").indexOf(
+      "pop:before:open>closed,pop:toggle:open>closed") >= 0);
+  err = "";
+  try { pop.hidePopover(); } catch (e) { err = e.name; }
+  ck("hide-closed-throws", err === "InvalidStateError");
+  ck("toggle-returns", pop.togglePopover() === true &&
+    pop.matches(":popover-open") &&
+    pop.togglePopover() === false &&
+    !pop.matches(":popover-open"));
+  ck("toggle-force", pop.togglePopover(true) === true &&
+    pop.togglePopover(true) === true &&
+    pop.togglePopover(false) === false &&
+    pop.togglePopover({ force: true }) === true &&
+    pop.togglePopover(false) === false);
+  await tick();
+  var cancelOnce = true;
+  pop.addEventListener("beforetoggle", function (e) {
+    if (cancelOnce && e.newState === "open") {
+      cancelOnce = false;
+      e.preventDefault();
+    }
+  });
+  pop.showPopover();
+  ck("beforetoggle-cancel",
+    !pop.matches(":popover-open"));
+  pop.showPopover();
+  ck("beforetoggle-after-cancel",
+    pop.matches(":popover-open"));
+  popB.showPopover();
+  await tick();
+  ck("auto-stack", !pop.matches(":popover-open") &&
+    popB.matches(":popover-open"));
+  popH.showPopover();
+  ck("hint-keeps-auto", popB.matches(":popover-open") &&
+    popH.matches(":popover-open"));
+  popH2.showPopover();
+  ck("hint-stack", !popH.matches(":popover-open") &&
+    popH2.matches(":popover-open") &&
+    popB.matches(":popover-open"));
+  popH2.hidePopover();
+  popM.showPopover();
+  pop.showPopover();
+  ck("manual-survives-auto",
+    popM.matches(":popover-open") &&
+    pop.matches(":popover-open") &&
+    !popB.matches(":popover-open"));
+  pop.hidePopover();
+  popM.hidePopover();
+  err = "";
+  try { plain.showPopover(); } catch (e) { err = e.name; }
+  ck("no-attr-throws", err === "InvalidStateError");
+  plain.popover = "manual";
+  ck("popover-reflect-set", plain.popover === "manual" &&
+    plain.getAttribute("popover") === "manual");
+  plain.popover = null;
+  ck("popover-reflect-clear", plain.popover === null);
+  var closeCount = 0;
+  dlg.addEventListener("close", function () {
+    closeCount++;
+    log("state dlg closed rv=" + dlg.returnValue);
+  });
+  dlg.show();
+  ck("dialog-show", dlg.open === true &&
+    getComputedStyle(dlg).display === "block" &&
+    !dlg.matches(":modal"));
+  err = "";
+  try { dlg.showModal(); } catch (e) { err = e.name; }
+  ck("dialog-showmodal-open-throws",
+    err === "InvalidStateError");
+  dlg.close("rv1");
+  await tick();
+  ck("dialog-close-rv", dlg.open === false &&
+    dlg.returnValue === "rv1" && closeCount === 1);
+  dlg.close("rv2");
+  await tick();
+  ck("dialog-close-noop", dlg.returnValue === "rv1" &&
+    closeCount === 1);
+  dlg.showModal();
+  ck("dialog-modal", dlg.open === true &&
+    dlg.matches(":modal"));
+  dlg.close();
+  await tick();
+  ck("dialog-modal-close", dlg.open === false &&
+    closeCount === 2);
+  ck("dialog-open-attr", dopen.open === true);
+  dopen.close();
+  var anch = document.getElementById("anch");
+  var popA = document.getElementById("popA");
+  ck("anchor-css",
+    getComputedStyle(anch).anchorName === "--anch" &&
+    getComputedStyle(popA).positionAnchor === "--anch");
+  ck("done", true);
+  log("ready");
+} catch (e) {
+  log("EXC " + (e && e.message ? e.message : e));
+}
+})();
+/* driver legs */
+var dlg2 = document.getElementById("dlg2");
+var cancelN = 0;
+dlg2.addEventListener("cancel", function (e) {
+  cancelN++;
+  log("state dlg2 cancel " + cancelN);
+  if (cancelN === 1)
+    e.preventDefault();
+});
+dlg2.addEventListener("close", function () {
+  log("state dlg2 closed");
+});
+document.getElementById("openModal")
+  .addEventListener("click", function () {
+    document.getElementById("dlg").showModal();
+    log("state dlg modal-open");
+  });
+document.getElementById("openModal2")
+  .addEventListener("click", function () {
+    dlg2.showModal();
+    log("state dlg2 modal-open");
+  });
+document.getElementById("pagebtn")
+  .addEventListener("click", function () {
+    log("state pagebtn clicked");
+  });
+["pop1", "popM2", "popA"].forEach(function (id) {
+  var el = document.getElementById(id);
+  el.addEventListener("toggle", function (e) {
+    log("state " + id + " " + e.newState);
+  });
+});
+document.getElementById("dlg")
+  .addEventListener("close", function () {
+    log("state dlg form-closed rv=" +
+        document.getElementById("dlg").returnValue);
+  });
+"""
+POP_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Pop Page</title>
+<style>
+dialog::backdrop { background: #102040; }
+#pop1 { background: #c02040; width: 500px; }
+#popM2 { background: #20c040; width: 500px; }
+#anch { anchor-name: --anch; background: #808080;
+        height: 80px; width: 400px; }
+#popA { position-anchor: --anch; top: anchor(bottom);
+        left: anchor(left); background: #2040c0;
+        width: 400px; }
+</style></head>
+<body>
+<h1>POP PAGE</h1>
+<div id="plain">plain</div>
+<div id="pop" popover>auto pop</div>
+<div id="popB" popover>auto pop B</div>
+<div id="popM" popover="manual">manual pop</div>
+<div id="popH" popover="hint">hint pop</div>
+<div id="popH2" popover="hint">hint pop 2</div>
+<dialog id="dlg"><p>modal dialog</p>
+<form method="dialog">
+<input type="submit" value="done">
+</form></dialog>
+<dialog id="dlg2"><p>cancel dialog</p></dialog>
+<dialog id="dopen" open><p>open dialog</p></dialog>
+<p><button id="inv" popovertarget="pop1">Open Pop</button></p>
+<div id="pop1" popover>invoker popover</div>
+<p><button id="invM" popovertarget="popM2">Open Manual</button></p>
+<div id="popM2" popover="manual">manual invoker popover</div>
+<p><button id="openModal">Open Modal</button></p>
+<p><button id="openModal2">Open Cancel Modal</button></p>
+<p><button id="pagebtn">Page Button</button></p>
+<div id="anch">anchor box</div>
+<p><button id="invA" popovertarget="popA">Open Anchored</button></p>
+<div id="popA" popover>anchored popover</div>
+<script>
+""" + POP_PAGE_JS + """
+</script></body></html>
+"""
+POP_DEMO_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Pop Demo</title>
+<style>
+dialog::backdrop { background: #0a1030; }
+#menu { background: #1e3a5f; width: 560px; }
+#tip { background: #14532d; width: 480px; }
+#card { position-anchor: --btn; top: anchor(bottom);
+        left: anchor(left); background: #5b21b6;
+        width: 520px; }
+#btn { anchor-name: --btn; background: #334155;
+       height: 90px; width: 520px; }
+</style></head>
+<body>
+<h1>POPOVER DEMO</h1>
+<p>Top layer, dialog and anchor positioning</p>
+<p><button id="invMenu" popovertarget="menu">Open Menu</button></p>
+<div id="menu" popover>
+<p>MENU</p><p>Profile</p><p>Settings</p><p>Sign out</p>
+</div>
+<p><button id="invTip" popovertarget="tip">Show Hint</button></p>
+<div id="tip" popover="hint"><p>HINT: tap outside to dismiss</p></div>
+<div id="btn">anchor target</div>
+<p><button id="invCard" popovertarget="card">Anchored Card</button></p>
+<div id="card" popover><p>ANCHORED below the grey box</p></div>
+<p><button id="openDlg">Open Dialog</button></p>
+<dialog id="dlg"><p>MODAL DIALOG</p>
+<p>The page behind is blocked.</p>
+<form method="dialog">
+<input type="submit" value="OK">
+</form></dialog>
+<script>
+function log(s) { console.log("POPDEMO " + s); }
+["menu", "tip", "card"].forEach(function (id) {
+  document.getElementById(id)
+    .addEventListener("toggle", function (e) {
+      log(id + " " + e.newState);
+    });
+});
+document.getElementById("openDlg")
+  .addEventListener("click", function () {
+    document.getElementById("dlg").showModal();
+    log("dlg open");
+  });
+document.getElementById("dlg")
+  .addEventListener("close", function () {
+    log("dlg closed rv=" +
+        document.getElementById("dlg").returnValue);
+  });
+log("ready");
+</script></body></html>
+"""
+
 EXIF_JPGS = {
     "/exif1.jpg": base64.b64decode("/9j/4QAiRXhpZgAASUkqAAgAAAABABIBAwABAAAAAQAAAAAAAAD/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAgADADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyKiiivyI/0YCvaq8Vr2quev0P4Q+mx/zI/wDua/8AdcKKKK5z+ET5fooor/Vg/oUK/U6vyxr9Tq/gv6bv/Mi/7mv/AHXP0jw+/wCYn/tz/wBuCiiiv4LP0g//2Q=="),
     "/exif2.jpg": base64.b64decode("/9j/4QAiRXhpZgAASUkqAAgAAAABABIBAwABAAAAAgAAAAAAAAD/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAgADADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyKiiivyI/0YCvaq8Vr2quev0P4Q+mx/zI/wDua/8AdcKKKK5z+ET5fooor/Vg/oUK/U6vyxr9Tq/gv6bv/Mi/7mv/AHXP0jw+/wCYn/tz/wBuCiiiv4LP0g//2Q=="),
@@ -48434,6 +48725,8 @@ ROUTES = {
     "/nav.html": (200, NAV_PAGE),
     "/nav-demo.html": (200, NAV_DEMO_PAGE),
     "/nav2.html": (200, NAV2_PAGE),
+    "/pop.html": (200, POP_PAGE),
+    "/pop-demo.html": (200, POP_DEMO_PAGE),
     "/bgsync-demo.html": (200, BGSYNC_DEMO_PAGE),
     "/rtcmedia.html": (200, RTCMEDIA_PAGE),
     "/rtcmedia-demo.html": (200, RTCMEDIA_DEMO),
