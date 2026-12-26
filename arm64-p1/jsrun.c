@@ -284,6 +284,43 @@ extern int dom_by_id(const char *id);
 extern int dom_query_all(const char *sel, int scope,
                          int *out, int cap);
 extern int dom_parent(int n);
+/* SHADOW-S1: Shadow DOM + Custom Elements (shadow.c)
+   and the ui.c shadow engine */
+extern void shadow_install(JSContext *ctx, JSRuntime *rt,
+                           JSValue glob);
+extern void shadow_tick(void);
+extern void shadow_end_page(void);
+extern void *shadow_live_table(int *size);
+extern void shadow_subtree_inserted(int node);
+extern int shadow_collect(int node, int include_self,
+                          int *out, int cap);
+extern void shadow_fire_disconnected(int *nodes, int n);
+extern void shadow_attr_changed(int node,
+                                const char *name,
+                                const char *oldv,
+                                const char *newv);
+extern JSValue shadow_create_element(JSContext *ctx,
+                                     const char *tag,
+                                     int *handled);
+extern JSValue shadow_attach_el(JSContext *ctx, int node,
+                                JSValueConst opts);
+extern JSValue shadow_root_get_el(JSContext *ctx,
+                                  int node);
+extern JSValue shadow_root_wrap(int root);
+extern JSValue shadow_get_root_node_el(JSContext *ctx,
+                                       int node);
+extern JSValue shadow_assigned_slot_el(JSContext *ctx,
+                                       int node);
+extern JSValue shadow_assigned_nodes_el(JSContext *ctx,
+                                        int node,
+                                        JSValueConst opts,
+                                        int elems_only);
+extern int shadow_is_root(int n);
+extern int shadow_host_root(int host);
+extern int dom_root_of(int n);
+extern int dom_is_connected(int n);
+extern int dom_flat_parent(int n);
+extern int dom_retarget(int target, int chain_node);
 extern int dom_elem_child0(int n);
 extern int dom_elem_next(int n);
 extern void dom_tag_name(int n, char *buf, int cap);
@@ -382,11 +419,101 @@ static unsigned char g_cs_filled[JS_DOM_MAXNODES];
 struct js_listener {
     int node;
     int type; /* 0 = click, 1 = change (FORMS-S2),
-                 2..7 = media events (MEDIA-S1) */
+                 2..7 = media events (MEDIA-S1);
+                 -1 = custom name in cname (SHADOW-S1) */
+    char cname[24];
     JSValue fn;
 };
 static struct js_listener g_listeners[JS_MAX_LISTENERS];
 static int g_nlisteners;
+/* the built-in event names, index = listener type.
+   SHADOW-S1 adds slotchange (34); any other name is
+   a custom event and registers by name. */
+static const char *js_event_names[] = {
+    "click", "change", "loadedmetadata", "play",
+    "pause", "ended", "timeupdate", "error",
+    "ratechange", "waiting", "canplay", "progress",
+    "loadeddata", "fullscreenchange",
+    "enterpictureinpicture", "leavepictureinpicture",
+    /* ANIMAPI-S1: 16..22 */
+    "animationstart", "animationiteration",
+    "animationend", "transitionrun", "transitionstart",
+    "transitionend", "transitioncancel",
+    /* FILEAPI-S1: 23..29 drag and drop */
+    "dragstart", "drag", "dragenter", "dragover",
+    "dragleave", "drop", "dragend",
+    /* POP-S1: 30..33 */
+    "beforetoggle", "toggle", "close", "cancel",
+    /* SHADOW-S1: 34 */
+    "slotchange"
+};
+#define JS_EVENT_NNAMES \
+    (int)(sizeof(js_event_names) / \
+          sizeof(js_event_names[0]))
+static int js_event_type_of(const char *name)
+{
+    int k;
+    for (k = 0; k < JS_EVENT_NNAMES; k++)
+        if (strcmp(name, js_event_names[k]) == 0)
+            return k;
+    return -1;
+}
+int js_listener_add(int node, const char *type, JSValue fn)
+{
+    int t;
+    if (!g_ctx || node <= 0 ||
+        g_nlisteners >= JS_MAX_LISTENERS)
+        return 0;
+    t = js_event_type_of(type);
+    g_listeners[g_nlisteners].node = node;
+    g_listeners[g_nlisteners].type = t;
+    g_listeners[g_nlisteners].cname[0] = 0;
+    if (t < 0) {
+        int i = 0;
+        while (type[i] && i < 23) {
+            g_listeners[g_nlisteners].cname[i] = type[i];
+            i++;
+        }
+        g_listeners[g_nlisteners].cname[i] = 0;
+    }
+    g_listeners[g_nlisteners].fn =
+        JS_DupValue(g_ctx, fn);
+    g_nlisteners++;
+    if (t == 0)
+        dom_set_clickflag(node, 1);
+    return 1;
+}
+int js_listener_remove(int node, const char *type,
+                       JSValue fn)
+{
+    int t = js_event_type_of(type), k, i;
+    for (k = 0; k < g_nlisteners; k++) {
+        if (g_listeners[k].node != node ||
+            g_listeners[k].type != t)
+            continue;
+        if (t < 0 &&
+            strcmp(g_listeners[k].cname, type) != 0)
+            continue;
+        if (JS_VALUE_GET_OBJ(g_listeners[k].fn) !=
+            JS_VALUE_GET_OBJ(fn))
+            continue;
+        JS_FreeValue(g_ctx, g_listeners[k].fn);
+        for (i = k; i + 1 < g_nlisteners; i++)
+            g_listeners[i] = g_listeners[i + 1];
+        g_nlisteners--;
+        if (t == 0) {
+            int any = 0;
+            for (i = 0; i < g_nlisteners; i++)
+                if (g_listeners[i].node == node &&
+                    g_listeners[i].type == 0)
+                    any = 1;
+            if (!any)
+                dom_set_clickflag(node, 0);
+        }
+        return 1;
+    }
+    return 0;
+}
 
 static int js_el_node(JSContext *ctx, JSValueConst this_val)
 {
@@ -450,6 +577,23 @@ JSValue js_el_wrap_anim(int node)
 int js_el_node_anim(JSValueConst v)
 {
     return js_el_node(g_ctx, v);
+}
+/* SHADOW-S1 bridges for shadow.c */
+JSValue js_el_wrap_node(int node)
+{
+    return js_el_wrap(node);
+}
+int js_el_node_of(JSValueConst v)
+{
+    return js_el_node(g_ctx, v);
+}
+JSValue js_el_proto_value(JSContext *ctx)
+{
+    return JS_GetClassProto(ctx, g_el_class_id);
+}
+void js_report_exc(JSContext *ctx)
+{
+    js_report_exception(ctx);
 }
 static JSValue js_el_animate(JSContext *ctx,
                              JSValueConst this_val, int argc,
@@ -558,8 +702,16 @@ static JSValue js_attr_set(JSContext *ctx,
 {
     int node = js_el_node(ctx, this_val);
     const char *s = JS_ToCString(ctx, arg);
-    if (node >= 0 && s)
+    if (node >= 0 && s) {
+        char old[512];
+        int had = dom_get_attr(node, name, old,
+                               (int)sizeof old) >= 0;
         dom_set_attr(node, name, s);
+        /* SHADOW-S1: reflected-attribute writes are
+           attribute changes */
+        shadow_attr_changed(node, name, had ? old : 0,
+                            s);
+    }
     JS_FreeCString(ctx, s);
     return JS_UNDEFINED;
 }
@@ -643,8 +795,13 @@ static JSValue js_el_text_set(JSContext *ctx,
 {
     int node = js_el_node(ctx, this_val);
     const char *s = JS_ToCString(ctx, arg);
-    if (node >= 0 && s)
+    if (node >= 0 && s) {
+        /* SHADOW-S1: replaced children disconnect */
+        static int gone[256];
+        int ngone = shadow_collect(node, 0, gone, 256);
         dom_text_set(node, s);
+        shadow_fire_disconnected(gone, ngone);
+    }
     JS_FreeCString(ctx, s);
     return JS_UNDEFINED;
 }
@@ -670,8 +827,22 @@ static JSValue js_el_html_set(JSContext *ctx,
 {
     int node = js_el_node(ctx, this_val);
     const char *s = JS_ToCString(ctx, arg);
-    if (node >= 0 && s)
+    if (node >= 0 && s) {
+        /* SHADOW-S1: old children disconnect, new
+           children upgrade + connect */
+        static int gone[256];
+        int ngone = shadow_collect(node, 0, gone, 256);
+        int before = dom_node_count(), n, total;
         dom_html_set(node, s);
+        shadow_fire_disconnected(gone, ngone);
+        total = dom_node_count();
+        for (n = before; n < total; n++) {
+            char tag[24];
+            dom_tag_name(n, tag, (int)sizeof tag);
+            if (tag[0] != '#' && dom_parent(n) == node)
+                shadow_subtree_inserted(n);
+        }
+    }
     JS_FreeCString(ctx, s);
     return JS_UNDEFINED;
 }
@@ -961,8 +1132,14 @@ static JSValue js_el_setattr(JSContext *ctx,
     v = JS_ToCString(ctx, argv[1]);
     if (nm && v) {
         js_lower_name(name, nm, (int)sizeof name);
-        if (name[0])
+        if (name[0]) {
+            char old[512];
+            int had = dom_get_attr(node, name, old,
+                                   (int)sizeof old) >= 0;
             dom_set_attr(node, name, v);
+            shadow_attr_changed(node, name,
+                                had ? old : 0, v);
+        }
     }
     JS_FreeCString(ctx, nm);
     JS_FreeCString(ctx, v);
@@ -979,8 +1156,14 @@ static JSValue js_el_delattr(JSContext *ctx,
         return JS_UNDEFINED;
     nm = JS_ToCString(ctx, argv[0]);
     if (nm) {
+        char old[512];
+        int had;
         js_lower_name(name, nm, (int)sizeof name);
+        had = dom_get_attr(node, name, old,
+                           (int)sizeof old) >= 0;
         dom_del_attr(node, name);
+        if (had)
+            shadow_attr_changed(node, name, old, 0);
         JS_FreeCString(ctx, nm);
     }
     return JS_UNDEFINED;
@@ -1823,9 +2006,109 @@ static JSValue js_el_parent_get(JSContext *ctx,
     if (node < 0)
         return JS_NULL;
     p = dom_parent(node);
-    if (p <= 0)
+    /* SHADOW-S1: a shadow child's parentElement is
+       null (its parentNode is the shadow root) */
+    if (p <= 0 || shadow_is_root(p))
         return JS_NULL;
     return js_el_wrap(p);
+}
+/* SHADOW-S1: parentNode / nodeType / isConnected /
+   getRootNode / attachShadow / shadowRoot /
+   assignedSlot / assignedNodes / assignedElements */
+static JSValue js_el_parentnode_get(JSContext *ctx,
+                                    JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val), p;
+    if (node < 0)
+        return JS_NULL;
+    p = dom_parent(node);
+    if (p < 0)
+        return JS_NULL;
+    if (p == 0)
+        return shadow_get_root_node_el(ctx, node);
+    if (shadow_is_root(p))
+        return shadow_root_wrap(p);
+    return js_el_wrap(p);
+}
+static JSValue js_el_nodetype_get(JSContext *ctx,
+                                  JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val);
+    char tag[24];
+    if (node < 0)
+        return JS_NewInt32(ctx, 1);
+    dom_tag_name(node, tag, (int)sizeof tag);
+    return JS_NewInt32(ctx,
+                       strcmp(tag, "#text") == 0 ? 3 : 1);
+}
+static JSValue js_el_isconnected_get(
+    JSContext *ctx, JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val);
+    return JS_NewBool(ctx, node > 0 &&
+                               dom_is_connected(node));
+}
+static JSValue js_el_getrootnode(JSContext *ctx,
+                                 JSValueConst this_val,
+                                 int argc,
+                                 JSValueConst *argv)
+{
+    int node = js_el_node(ctx, this_val);
+    (void)argc;
+    (void)argv; /* {composed} not modelled (stated) */
+    if (node < 0)
+        return JS_NULL;
+    return shadow_get_root_node_el(ctx, node);
+}
+static JSValue js_el_attach_shadow(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   int argc,
+                                   JSValueConst *argv)
+{
+    int node = js_el_node(ctx, this_val);
+    if (node < 0 || argc < 1)
+        return JS_ThrowTypeError(
+            ctx, "attachShadow requires options");
+    return shadow_attach_el(ctx, node, argv[0]);
+}
+static JSValue js_el_shadowroot_get(
+    JSContext *ctx, JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val);
+    if (node < 0)
+        return JS_NULL;
+    return shadow_root_get_el(ctx, node);
+}
+static JSValue js_el_assigned_slot_get(
+    JSContext *ctx, JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val);
+    if (node < 0)
+        return JS_NULL;
+    return shadow_assigned_slot_el(ctx, node);
+}
+static JSValue js_el_assigned_nodes(JSContext *ctx,
+                                    JSValueConst this_val,
+                                    int argc,
+                                    JSValueConst *argv)
+{
+    int node = js_el_node(ctx, this_val);
+    if (node < 0)
+        return JS_UNDEFINED;
+    return shadow_assigned_nodes_el(
+        ctx, node, argc >= 1 ? argv[0] : JS_UNDEFINED,
+        0);
+}
+static JSValue js_el_assigned_elements(
+    JSContext *ctx, JSValueConst this_val, int argc,
+    JSValueConst *argv)
+{
+    int node = js_el_node(ctx, this_val);
+    if (node < 0)
+        return JS_UNDEFINED;
+    return shadow_assigned_nodes_el(
+        ctx, node, argc >= 1 ? argv[0] : JS_UNDEFINED,
+        1);
 }
 static JSValue js_el_children_get(JSContext *ctx,
                                   JSValueConst this_val)
@@ -1846,13 +2129,22 @@ static JSValue js_el_append(JSContext *ctx,
                             JSValueConst *argv)
 {
     int node = js_el_node(ctx, this_val), child;
+    static int gone[256];
+    int was, ngone = 0;
     if (node < 0 || argc < 1)
         return JS_NULL;
     child = js_el_node(ctx, argv[0]);
     if (child < 0)
         return JS_NULL;
+    /* SHADOW-S1: a move disconnects then reconnects */
+    was = dom_is_connected(child);
+    if (was)
+        ngone = shadow_collect(child, 1, gone, 256);
     if (dom_append_child(node, child) != 0)
         return JS_NULL;
+    if (was)
+        shadow_fire_disconnected(gone, ngone);
+    shadow_subtree_inserted(child);
     return JS_DupValue(ctx, argv[0]);
 }
 /* JS-S4: append / prepend with the spec's mixed argument
@@ -1889,8 +2181,19 @@ static JSValue js_el_appendmulti(JSContext *ctx,
         if (cn >= 0)
             kids[nk++] = cn;
     }
-    for (i = 0; i < nk; i++)
-        dom_attach_at(node, kids[i], prepend ? ref : -1);
+    for (i = 0; i < nk; i++) {
+        static int gone[256];
+        int was = dom_is_connected(kids[i]);
+        int ngone = 0;
+        if (was)
+            ngone = shadow_collect(kids[i], 1, gone, 256);
+        if (dom_attach_at(node, kids[i],
+                          prepend ? ref : -1) == 0) {
+            if (was)
+                shadow_fire_disconnected(gone, ngone);
+            shadow_subtree_inserted(kids[i]);
+        }
+    }
     return JS_UNDEFINED;
 }
 static JSValue js_el_append2(JSContext *ctx,
@@ -1917,9 +2220,18 @@ static JSValue js_el_remove(JSContext *ctx,
     if (node < 0 || argc < 1)
         return JS_NULL;
     child = js_el_node(ctx, argv[0]);
-    if (child < 0 || dom_remove_child(node, child) != 0)
+    if (child < 0)
         return JS_ThrowTypeError(
             ctx, "removeChild: not a child of this node");
+    {
+        static int gone[256];
+        int ngone = shadow_collect(child, 1, gone, 256);
+        if (dom_remove_child(node, child) != 0)
+            return JS_ThrowTypeError(
+                ctx,
+                "removeChild: not a child of this node");
+        shadow_fire_disconnected(gone, ngone);
+    }
     return JS_DupValue(ctx, argv[0]);
 }
 /* DOM-S3: insertAdjacentHTML(position, html) */
@@ -1933,8 +2245,23 @@ static JSValue js_el_insert_adj(JSContext *ctx,
         return JS_UNDEFINED;
     pos = JS_ToCString(ctx, argv[0]);
     html = JS_ToCString(ctx, argv[1]);
-    if (pos && html)
+    if (pos && html) {
+        int before = dom_node_count(), n, total;
         rc = dom_insert_adjacent(node, pos, html);
+        if (rc == 0) {
+            /* SHADOW-S1: upgrade + connect the fresh
+               top-level inserted nodes */
+            total = dom_node_count();
+            for (n = before; n < total; n++) {
+                char tag[24];
+                int p = dom_parent(n);
+                dom_tag_name(n, tag, (int)sizeof tag);
+                if (tag[0] != '#' && p >= 0 &&
+                    p < before)
+                    shadow_subtree_inserted(n);
+            }
+        }
+    }
     JS_FreeCString(ctx, pos);
     JS_FreeCString(ctx, html);
     if (rc != 0)
@@ -1944,7 +2271,8 @@ static JSValue js_el_insert_adj(JSContext *ctx,
 }
 static JSValue js_el_addlistener(JSContext *ctx,
                                  JSValueConst this_val,
-                                 int argc, JSValueConst *argv)
+                                 int argc,
+                                 JSValueConst *argv)
 {
     int node = js_el_node(ctx, this_val);
     const char *ty;
@@ -1952,46 +2280,31 @@ static JSValue js_el_addlistener(JSContext *ctx,
         !JS_IsFunction(ctx, argv[1]))
         return JS_UNDEFINED;
     ty = JS_ToCString(ctx, argv[0]);
-    if (ty && g_nlisteners < JS_MAX_LISTENERS) {
-        /* MEDIA-S1: the media event names join click /
-           change; anything else stays unregistered
-           (the stated subset) */
-        static const char *names[] = {
-            "click", "change", "loadedmetadata",
-            "play", "pause", "ended", "timeupdate",
-            "error", "ratechange", "waiting",
-            "canplay", "progress", "loadeddata",
-            "fullscreenchange",
-            "enterpictureinpicture",
-            "leavepictureinpicture",
-            /* ANIMAPI-S1: 16..22 */
-            "animationstart", "animationiteration",
-            "animationend", "transitionrun",
-            "transitionstart", "transitionend",
-            "transitioncancel",
-            /* FILEAPI-S1: 23..29 drag and drop */
-            "dragstart", "drag", "dragenter",
-            "dragover", "dragleave", "drop", "dragend",
-            /* POP-S1: 30..33 */
-            "beforetoggle", "toggle", "close", "cancel"
-        };
-        int t = -1, k;
-        for (k = 0; k < 34; k++)
-            if (strcmp(ty, names[k]) == 0)
-                t = k;
-        if (t < 0) {
-            JS_FreeCString(ctx, ty);
-            return JS_UNDEFINED;
-        }
-        g_listeners[g_nlisteners].node = node;
-        g_listeners[g_nlisteners].type = t;
-        g_listeners[g_nlisteners].fn =
-            JS_DupValue(ctx, argv[1]);
-        g_nlisteners++;
-        if (g_listeners[g_nlisteners - 1].type == 0)
-            dom_set_clickflag(node, 1);
+    if (ty) {
+        /* built-in names by type index; SHADOW-S1:
+           any other name registers as a custom event
+           (dispatchEvent can then reach it, composed
+           or not) */
+        js_listener_add(node, ty, argv[1]);
+        JS_FreeCString(ctx, ty);
     }
-    JS_FreeCString(ctx, ty);
+    return JS_UNDEFINED;
+}
+/* SHADOW-S1: removeEventListener (element face) */
+static JSValue js_el_removelistener(JSContext *ctx,
+                                    JSValueConst this_val,
+                                    int argc,
+                                    JSValueConst *argv)
+{
+    int node = js_el_node(ctx, this_val);
+    const char *ty;
+    if (node < 0 || argc < 2)
+        return JS_UNDEFINED;
+    ty = JS_ToCString(ctx, argv[0]);
+    if (ty) {
+        js_listener_remove(node, ty, argv[1]);
+        JS_FreeCString(ctx, ty);
+    }
     return JS_UNDEFINED;
 }
 
@@ -2045,7 +2358,13 @@ static JSValue js_el_matches(JSContext *ctx,
     sel = JS_ToCString(ctx, argv[0]);
     if (!sel)
         return JS_FALSE;
-    n = dom_query_all(sel, 0, out, 256);
+    /* SHADOW-S1: an element inside a shadow tree
+       matches against that tree (the document walk
+       never visits it) */
+    {
+        int r = dom_root_of(node);
+        n = dom_query_all(sel, r > 0 ? r : 0, out, 256);
+    }
     for (i = 0; i < n; i++)
         if (out[i] == node)
             hit = 1;
@@ -9116,39 +9435,44 @@ static JSValue js_el_files_get(JSContext *ctx,
     }
     return fa_make_filelist(ctx, files, n);
 }
+/* SHADOW-S1: shared dispatchEvent core (element and
+   shadowRoot faces); node may be a shadow root */
+JSValue js_dispatch_to(JSContext *ctx, int node,
+                       JSValue ev)
+{
+    JSValue tv;
+    const char *type;
+    int prevented = 0;
+    if (node < 0 || !JS_IsObject(ev))
+        return JS_ThrowTypeError(
+            ctx, "dispatchEvent: event object required");
+    tv = JS_GetPropertyStr(ctx, ev, "type");
+    type = JS_IsString(tv) ? JS_ToCString(ctx, tv) : 0;
+    JS_FreeValue(ctx, tv);
+    if (!type)
+        return JS_ThrowTypeError(
+            ctx, "dispatchEvent: event.type required");
+    fa_event_decorate(ctx, ev);
+    js_dispatch_event_obj(ctx, node, type, ev);
+    {
+        JSValue dp =
+            JS_GetPropertyStr(ctx, ev, "defaultPrevented");
+        prevented = JS_ToBool(ctx, dp) == 1;
+        JS_FreeValue(ctx, dp);
+    }
+    JS_FreeCString(ctx, type);
+    return JS_NewBool(ctx, !prevented);
+}
 static JSValue js_el_dispatch(JSContext *ctx,
                               JSValueConst this_val,
                               int argc,
                               JSValueConst *argv)
 {
     int node = js_el_node(ctx, this_val);
-    JSValue tv, target;
-    const char *type;
-    int prevented = 0;
-    if (node < 0 || argc < 1 || !JS_IsObject(argv[0]))
+    if (node < 0 || argc < 1)
         return JS_ThrowTypeError(
             ctx, "dispatchEvent: event object required");
-    tv = JS_GetPropertyStr(ctx, argv[0], "type");
-    type = JS_IsString(tv) ? JS_ToCString(ctx, tv) : 0;
-    JS_FreeValue(ctx, tv);
-    if (!type)
-        return JS_ThrowTypeError(
-            ctx, "dispatchEvent: event.type required");
-    target = JS_GetPropertyStr(ctx, argv[0], "target");
-    if (JS_IsUndefined(target))
-        JS_SetPropertyStr(ctx, argv[0], "target",
-                          js_el_wrap(node));
-    JS_FreeValue(ctx, target);
-    fa_event_decorate(ctx, argv[0]);
-    js_dispatch_event_obj(ctx, node, type, argv[0]);
-    {
-        JSValue dp = JS_GetPropertyStr(
-            ctx, argv[0], "defaultPrevented");
-        prevented = JS_ToBool(ctx, dp) == 1;
-        JS_FreeValue(ctx, dp);
-    }
-    JS_FreeCString(ctx, type);
-    return JS_NewBool(ctx, !prevented);
+    return js_dispatch_to(ctx, node, argv[0]);
 }
 
 static const JSCFunctionListEntry js_el_proto_funcs[] = {
@@ -9187,6 +9511,27 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
                    js_noop_set),
     JS_CGETSET_DEF("children", js_el_children_get,
                    js_noop_set),
+    /* SHADOW-S1 */
+    JS_CGETSET_DEF("parentNode", js_el_parentnode_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("nodeType", js_el_nodetype_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("isConnected",
+                   js_el_isconnected_get, js_noop_set),
+    JS_CFUNC_DEF("getRootNode", 0, js_el_getrootnode),
+    JS_CFUNC_DEF("attachShadow", 1,
+                 js_el_attach_shadow),
+    JS_CGETSET_DEF("shadowRoot", js_el_shadowroot_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("assignedSlot",
+                   js_el_assigned_slot_get,
+                   js_noop_set),
+    JS_CFUNC_DEF("assignedNodes", 0,
+                 js_el_assigned_nodes),
+    JS_CFUNC_DEF("assignedElements", 0,
+                 js_el_assigned_elements),
+    JS_CFUNC_DEF("removeEventListener", 2,
+                 js_el_removelistener),
     /* ANIMAPI-S1 */
     JS_CFUNC_DEF("animate", 2, js_el_animate),
     /* HOUDINI-S1 */
@@ -9747,6 +10092,17 @@ static JSValue js_doc_create(JSContext *ctx,
     tag = JS_ToCString(ctx, argv[0]);
     if (!tag)
         return JS_NULL;
+    {
+        /* SHADOW-S1: a defined tag constructs through
+           its constructor */
+        int handled = 0;
+        JSValue r = shadow_create_element(ctx, tag,
+                                          &handled);
+        if (handled) {
+            JS_FreeCString(ctx, tag);
+            return r;
+        }
+    }
     n = dom_create_elem(tag);
     JS_FreeCString(ctx, tag);
     if (n < 0)
@@ -9840,7 +10196,10 @@ static int fa_ev_flag(JSContext *ctx, JSValue ev,
  * their registered type. */
 struct js_click_job {
     int node;
-    int type; /* 0 = click, 1 = change, 2..7 media */
+    int type; /* 0 = click, 1 = change, 2..7 media;
+                 -1 = custom name in ctype (SHADOW-S1) */
+    char ctype[24];
+    int bubbles, composed; /* SHADOW-S1 */
     JSValue ev; /* FILEAPI-S1: caller-built event object
                    (JS_UNDEFINED = build here) */
     /* ANIMAPI-S1: animation/transition event fields */
@@ -9852,48 +10211,88 @@ struct js_click_job {
     char old_state[8], new_state[8];
     int *prevented_out;
 };
+/* SHADOW-S1: wrap a chain node for JS - shadow
+   roots present as ShadowRoot objects */
+static JSValue js_wrap_any(int node)
+{
+    if (shadow_is_root(node))
+        return shadow_root_wrap(node);
+    return js_el_wrap(node);
+}
+/* SHADOW-S1: the next node on an event's propagation
+   path: assigned node -> slot, shadow child -> its
+   root, root -> host, else the light parent */
+static int js_chain_parent(int n)
+{
+    int p;
+    extern int shadow_assigned_slot(int node);
+    if (n <= 0)
+        return -1;
+    if (shadow_is_root(n))
+        return dom_flat_parent(n); /* the host */
+    p = dom_parent(n);
+    if (p < 0)
+        return -1;
+    if (shadow_is_root(p))
+        return p;
+    if (p > 0 && shadow_host_root(p) >= 0) {
+        int slot = shadow_assigned_slot(n);
+        if (slot >= 0)
+            return slot;
+    }
+    return p;
+}
+static JSValue js_ev_composed_path(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   int argc,
+                                   JSValueConst *argv)
+{
+    JSValue p;
+    (void)argc;
+    (void)argv;
+    p = JS_GetPropertyStr(ctx, this_val, "_path");
+    if (JS_IsUndefined(p)) {
+        JS_FreeValue(ctx, p);
+        return JS_NewArray(ctx);
+    }
+    return p;
+}
 static void js_click_body(void *arg)
 {
     js_reanchor_stack();
     struct js_click_job *j = (struct js_click_job *)arg;
-    static const char *tnames[] = {
-        "click", "change", "loadedmetadata", "play",
-        "pause", "ended", "timeupdate", "error",
-        "ratechange", "waiting", "canplay", "progress",
-        "loadeddata", "fullscreenchange",
-        "enterpictureinpicture",
-        "leavepictureinpicture",
-        "animationstart", "animationiteration",
-        "animationend", "transitionrun",
-        "transitionstart", "transitionend",
-        "transitioncancel",
-        /* FILEAPI-S1: 23..29 */
-        "dragstart", "drag", "dragenter", "dragover",
-        "dragleave", "drop", "dragend",
-        /* POP-S1: 30..33 */
-        "beforetoggle", "toggle", "close", "cancel"
-    };
     const char *tname =
-        (j->type >= 0 && j->type < 34) ? tnames[j->type]
-                                       : "click";
+        j->type >= 0 && j->type < JS_EVENT_NNAMES
+            ? js_event_names[j->type]
+            : j->ctype;
     int chain[64], nc = 0, n, i, k;
-    /* the bubble chain is collected first: a handler may
-       mutate the tree while it runs */
+    JSValue path;
+    /* the propagation chain is collected first: a
+       handler may mutate the tree while it runs.
+       SHADOW-S1: the chain follows the flat tree
+       (assigned node -> slot -> shadow ancestors ->
+       root -> host -> ...); a non-composed event
+       stops at its shadow root. Media events and the
+       POP toggle family do not bubble (the stated
+       rules); slotchange (34) bubbles and composes. */
     n = j->node;
     if ((j->type >= 2 && j->type < 16 && j->type != 13) ||
-        j->type >= 30) { /* POP-S1: no bubbling */
-        /* MEDIA-S1: media events do not bubble (the
-           HTML rule for loadedmetadata/play/pause/
-           ended/timeupdate); MEDIA-S3:
-           fullscreenchange (13) does bubble */
+        (j->type >= 30 && j->type <= 33) ||
+        !j->bubbles) {
         if (n > 0)
             chain[nc++] = n;
     } else {
         while (n > 0 && nc < 64) {
             chain[nc++] = n;
-            n = dom_parent(n);
+            if (shadow_is_root(n) && !j->composed)
+                break;
+            n = js_chain_parent(n);
         }
     }
+    path = JS_NewArray(g_ctx);
+    for (i = 0; i < nc; i++)
+        JS_SetPropertyUint32(g_ctx, path, (uint32_t)i,
+                             js_wrap_any(chain[i]));
     for (i = 0; i < nc; i++) {
         JSValue ev = JS_IsUndefined(j->ev)
                          ? JS_NewObject(g_ctx)
@@ -9901,11 +10300,28 @@ static void js_click_body(void *arg)
         if (JS_IsUndefined(j->ev)) {
             JS_SetPropertyStr(g_ctx, ev, "type",
                               JS_NewString(g_ctx, tname));
-            JS_SetPropertyStr(g_ctx, ev, "target",
-                              js_el_wrap(j->node));
+            JS_SetPropertyStr(
+                g_ctx, ev, "bubbles",
+                JS_NewBool(g_ctx, j->bubbles));
+            JS_SetPropertyStr(
+                g_ctx, ev, "composed",
+                JS_NewBool(g_ctx, j->composed));
+            JS_SetPropertyStr(g_ctx, ev, "cancelable",
+                              JS_TRUE);
         }
+        /* SHADOW-S1: retargeting - listeners outside
+           the target's shadow tree see the host */
+        JS_SetPropertyStr(
+            g_ctx, ev, "target",
+            js_wrap_any(dom_retarget(j->node, chain[i])));
         JS_SetPropertyStr(g_ctx, ev, "currentTarget",
-                          js_el_wrap(chain[i]));
+                          js_wrap_any(chain[i]));
+        JS_SetPropertyStr(g_ctx, ev, "_path",
+                          JS_DupValue(g_ctx, path));
+        JS_SetPropertyStr(
+            g_ctx, ev, "composedPath",
+            JS_NewCFunction(g_ctx, js_ev_composed_path,
+                            "composedPath", 0));
         fa_event_decorate(g_ctx, ev);
         if (j->type >= 30 && j->type <= 31) {
             JS_SetPropertyStr(g_ctx, ev, "oldState",
@@ -9930,10 +10346,17 @@ static void js_click_body(void *arg)
         }
         for (k = 0; k < g_nlisteners; k++) {
             JSValue r, th;
-            if (g_listeners[k].node != chain[i] ||
-                g_listeners[k].type != j->type)
+            if (g_listeners[k].node != chain[i])
                 continue;
-            th = js_el_wrap(chain[i]);
+            if (j->type >= 0) {
+                if (g_listeners[k].type != j->type)
+                    continue;
+            } else if (g_listeners[k].type != -1 ||
+                       strcmp(g_listeners[k].cname,
+                              j->ctype) != 0) {
+                continue;
+            }
+            th = js_wrap_any(chain[i]);
             g_js_interrupted = 0;
             g_js_deadline =
                 js_host_millis() + JS_TIMER_BUDGET_MS;
@@ -9959,6 +10382,7 @@ static void js_click_body(void *arg)
                 break;
         }
     }
+    JS_FreeValue(g_ctx, path);
     js_drain_jobs();
     js_host_after_burst();
 }
@@ -9970,43 +10394,49 @@ static void js_dom_event(int node, int type)
     if (!g_ctx || node <= 0)
         return;
     dom_tag_name(node, tag, (int)sizeof tag);
-    {
-        static const char *tnames[] = {
-            "click", "change", "loadedmetadata",
-            "play", "pause", "ended", "timeupdate",
-            "error", "ratechange", "waiting",
-            "canplay", "progress", "loadeddata",
-            "fullscreenchange",
-            "enterpictureinpicture",
-            "leavepictureinpicture",
-            /* ANIMAPI-S1: 16..22 */
-            "animationstart", "animationiteration",
-            "animationend", "transitionrun",
-            "transitionstart", "transitionend",
-            "transitioncancel",
-            /* FILEAPI-S1: 23..29 drag and drop */
-            "dragstart", "drag", "dragenter",
-            "dragover", "dragleave", "drop", "dragend",
-            /* POP-S1: 30..33 */
-            "beforetoggle", "toggle", "close", "cancel"
-        };
-        snprintf(mbuf, sizeof mbuf, "dom%s node=%d tag=%s",
-                 (type >= 0 && type < 34) ? tnames[type]
-                                          : "click",
-                 node, tag);
-    }
+    snprintf(mbuf, sizeof mbuf, "dom%s node=%d tag=%s",
+             (type >= 0 && type < JS_EVENT_NNAMES)
+                 ? js_event_names[type]
+                 : "click",
+             node, tag);
     js_host_marker(mbuf);
+    memset(&job, 0, sizeof job);
     job.node = node;
     job.type = type;
+    job.bubbles = 1;
+    job.composed = 1; /* built-in events compose */
     job.ev = JS_UNDEFINED;
-    job.anim_name[0] = 0;
-    job.trans_prop[0] = 0;
-    job.elapsed_s = 0;
-    job.old_state[0] = 0;
-    job.new_state[0] = 0;
-    job.prevented_out = 0;
     js_invoke((void *)js_click_body, &job,
               (void *)(g_js_stack + (1 << 20)));
+}
+/* SHADOW-S1: dispatch a built event by name
+   (slotchange from shadow.c's tick; custom names
+   bubble and compose) */
+void js_dom_event_named(int node, const char *type)
+{
+    int t;
+    if (!g_ctx || node <= 0 || !type)
+        return;
+    t = js_event_type_of(type);
+    if (t >= 0) {
+        js_dom_event(node, t);
+        return;
+    }
+    {
+        struct js_click_job job;
+        memset(&job, 0, sizeof job);
+        job.node = node;
+        job.type = -1;
+        js_scopy(job.ctype, type, (int)sizeof job.ctype);
+        job.bubbles = 1;
+        job.composed = 1;
+        job.ev = JS_UNDEFINED;
+        if (js_on_js_stack())
+            js_click_body(&job);
+        else
+            js_invoke((void *)js_click_body, &job,
+                      (void *)(g_js_stack + (1 << 20)));
+    }
 }
 
 /* FILEAPI-S1: dispatch a caller-built event object
@@ -10016,37 +10446,38 @@ static void js_dispatch_event_obj(JSContext *ctx, int node,
                                   const char *type,
                                   JSValue ev)
 {
-    static const char *names[] = {
-        "click", "change", "loadedmetadata", "play",
-        "pause", "ended", "timeupdate", "error",
-        "ratechange", "waiting", "canplay", "progress",
-        "loadeddata", "fullscreenchange",
-        "enterpictureinpicture",
-        "leavepictureinpicture", "animationstart",
-        "animationiteration", "animationend",
-        "transitionrun", "transitionstart",
-        "transitionend", "transitioncancel",
-        "dragstart", "drag", "dragenter", "dragover",
-        "dragleave", "drop", "dragend",
-        "beforetoggle", "toggle", "close", "cancel"
-    };
     struct js_click_job job;
-    int t = -1, k;
+    int t;
+    JSValue v;
     (void)ctx;
-    for (k = 0; k < 34; k++)
-        if (!strcmp(type, names[k]))
-            t = k;
-    if (t < 0 || !g_ctx || node <= 0)
+    if (!g_ctx || node <= 0)
         return;
+    t = js_event_type_of(type);
+    memset(&job, 0, sizeof job);
     job.node = node;
     job.type = t;
+    if (t < 0)
+        js_scopy(job.ctype, type, (int)sizeof job.ctype);
     job.ev = ev;
-    job.anim_name[0] = 0;
-    job.trans_prop[0] = 0;
-    job.elapsed_s = 0;
-    job.old_state[0] = 0;
-    job.new_state[0] = 0;
-    job.prevented_out = 0;
+    /* bubbles: explicit property wins; a plain
+       {type} object keeps the legacy bubbling
+       behaviour (stated). composed: explicit wins;
+       built-in bubbling events compose by default,
+       custom events do not (the spec default). */
+    v = JS_GetPropertyStr(g_ctx, ev, "bubbles");
+    job.bubbles = JS_IsUndefined(v)
+                      ? 1
+                      : (JS_ToBool(g_ctx, v) == 1);
+    JS_FreeValue(g_ctx, v);
+    v = JS_GetPropertyStr(g_ctx, ev, "composed");
+    if (JS_IsUndefined(v))
+        job.composed =
+            t >= 0 &&
+            !((t >= 2 && t < 16 && t != 13) ||
+              (t >= 30 && t <= 33));
+    else
+        job.composed = JS_ToBool(g_ctx, v) == 1;
+    JS_FreeValue(g_ctx, v);
     if (js_on_js_stack())
         js_click_body(&job); /* dispatchEvent from JS:
                                 nested stack switch would
@@ -10108,6 +10539,8 @@ void js_dom_anim_event(int node, const char *type,
             job.node = node;
             job.ev = JS_UNDEFINED;
             job.type = 16 + k;
+            job.bubbles = 1;
+            job.composed = 1;
             js_scopy(job.anim_name, name ? name : "",
                      (int)sizeof job.anim_name);
             js_scopy(job.trans_prop, prop ? prop : "",
@@ -10190,6 +10623,8 @@ static void pop_dispatch(int node, int type,
     memset(&job, 0, sizeof job);
     job.node = node;
     job.type = type;
+    job.bubbles = 1;
+    job.composed = 1;
     job.ev = JS_UNDEFINED;
     js_scopy(job.old_state, old_s, (int)sizeof job.old_state);
     js_scopy(job.new_state, new_s, (int)sizeof job.new_state);
@@ -22339,6 +22774,10 @@ static void js_install_globals(JSContext *ctx)
            (installs last: its window listener wrap chains
            over every earlier registry) */
         nav_install(ctx, g_rt, glob, g_js_url);
+        /* SHADOW-S1: customElements + HTMLElement +
+           declarative shadow scan (before page
+           scripts run) */
+        shadow_install(ctx, g_rt, glob);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -23777,6 +24216,7 @@ void js_end_page(void)
         bgsync_end_page(); /* BGSYNC-S1 */
         sensor_end_page(); /* SENSOR-S1 */
         nav_end_page(); /* NAV-S1 */
+        shadow_end_page(); /* SHADOW-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -23880,6 +24320,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* BGSYNC-S1 table, filled at first save */
     { 0, 0 }, /* SENSOR-S1 table, filled at first save */
     { 0, 0 }, /* NAV-S1 table, filled at first save */
+    { 0, 0 }, /* SHADOW-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -23894,114 +24335,126 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 static int js_live_total(void)
 {
     int i, off = 0;
-    /* Fill offsets count from the end: -1 NAV-S1,
-       -2 SENSOR-S1, -3 BGSYNC-S1, -4 RECORD-S1, -5 is
-       the FILEAPI-S1 static entry, -6 SERIAL-S1, and so
-       on.  (FILEAPI-S1 once
-       appended its entry without shifting these
+    /* Fill offsets count from the end: -1 SHADOW-S1,
+       -2 NAV-S1, -3 SENSOR-S1, -4 BGSYNC-S1,
+       -5 RECORD-S1, -6 is the FILEAPI-S1 static
+       entry, -7 SERIAL-S1, and so on.  (FILEAPI-S1
+       once appended its entry without shifting these
        offsets, so every table landed one slot off and
        speech was never saved; appends shift every
-       offset.) */
+       offset. SHADOW-S1 shifted all of them by one
+       and re-verified each against the table above:
+       nav -2, sensor -3, bgsync -4, record -5,
+       serial -7, midi -8, speech -9, msession -10,
+       webusb -11, pay -12, cred -13, clip -14,
+       notif -15, pwa -16, device -17, xr -18,
+       houdini -19, worker -20, anim -21, waudio -22,
+       webgpu -23, rtc_evq -24, rtc -25, wasm -26,
+       webgl -27.) */
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            nav_live_table(
+            shadow_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            sensor_live_table(
+            nav_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            bgsync_live_table(
+            sensor_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            record_live_table(
+            bgsync_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
-    if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
-        js_live_ents[JS_LIVE_NENT - 6].ptr =
-            serial_live_table(
-                &js_live_ents[JS_LIVE_NENT - 6].size);
+    if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
+        js_live_ents[JS_LIVE_NENT - 5].ptr =
+            record_live_table(
+                &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            midi_live_table(
+            serial_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            speech_live_table(
+            midi_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            msession_live_table(
+            speech_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 10].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            pay_live_table(
+            webusb_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            cred_live_table(
+            pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
         js_live_ents[JS_LIVE_NENT - 13].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
         js_live_ents[JS_LIVE_NENT - 14].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 14].size);
     if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
         js_live_ents[JS_LIVE_NENT - 15].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 15].size);
     if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
         js_live_ents[JS_LIVE_NENT - 16].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 16].size);
     if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
         js_live_ents[JS_LIVE_NENT - 17].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 17].size);
     if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
         js_live_ents[JS_LIVE_NENT - 18].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 18].size);
     if (!js_live_ents[JS_LIVE_NENT - 19].ptr)
         js_live_ents[JS_LIVE_NENT - 19].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 19].size);
     if (!js_live_ents[JS_LIVE_NENT - 20].ptr)
         js_live_ents[JS_LIVE_NENT - 20].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 20].size);
     if (!js_live_ents[JS_LIVE_NENT - 21].ptr)
         js_live_ents[JS_LIVE_NENT - 21].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 21].size);
     if (!js_live_ents[JS_LIVE_NENT - 22].ptr)
         js_live_ents[JS_LIVE_NENT - 22].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 22].size);
     if (!js_live_ents[JS_LIVE_NENT - 23].ptr)
         js_live_ents[JS_LIVE_NENT - 23].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 23].size);
     if (!js_live_ents[JS_LIVE_NENT - 24].ptr)
         js_live_ents[JS_LIVE_NENT - 24].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 24].size);
     if (!js_live_ents[JS_LIVE_NENT - 25].ptr)
         js_live_ents[JS_LIVE_NENT - 25].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 25].size);
     if (!js_live_ents[JS_LIVE_NENT - 26].ptr)
         js_live_ents[JS_LIVE_NENT - 26].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 26].size);
+    if (!js_live_ents[JS_LIVE_NENT - 27].ptr)
+        js_live_ents[JS_LIVE_NENT - 27].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 27].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -24349,6 +24802,8 @@ void js_tick(void)
     nav_tick();
     /* POP-S1: queued toggle/close events */
     pop_tick();
+    /* SHADOW-S1: queued slotchange events */
+    shadow_tick();
     /* RTC-S3: push MediaStream frames to <video> */
     {
         static unsigned char rgba[640 * 480 * 4];

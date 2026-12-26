@@ -373,9 +373,11 @@ if [ "$BUILD_UI" = "1" ]; then
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c temporal.c -o temporal.o
   # NAV-S1: Navigation API + View Transitions JS surface
   $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c nav.c -o nav.o
+  # SHADOW-S1: Shadow DOM + Custom Elements JS surface
+  $CC $JSCFLAGS -Ijs/inc -Ijs -Ijs/libm -c shadow.c -o shadow.o
   $CC $CFLAGS $EXTRA_CFLAGS -c js_tramp.S -o js_tramp.o
   LIBGCC=$(aarch64-linux-gnu-gcc -print-libgcc-file-name)
-  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o opusdec.o opus_silk.o opus_celt.o vorbisdec.o flacdec.o aacdec.o webgl.o wasm.o sw.o rtc.o webgpu.o h3.o waudio.o anim.o worker.o houdini.o codecs.o encoder.o xr.o device.o pwa.o notif.o clip.o cred.o pay.o webusb.o msession.o speech.o midi.o serial.o record.o bgsync.o intl.o sensor.o crypto.o temporal.o nav.o js_tramp.o $LIBGCC"
+  OBJS="$OBJS $JSOBJS js_shim.o jsrun.o mediadec.o opusdec.o opus_silk.o opus_celt.o vorbisdec.o flacdec.o aacdec.o webgl.o wasm.o sw.o rtc.o webgpu.o h3.o waudio.o anim.o worker.o houdini.o codecs.o encoder.o xr.o device.o pwa.o notif.o clip.o cred.o pay.o webusb.o msession.o speech.o midi.o serial.o record.o bgsync.o intl.o sensor.o crypto.o temporal.o nav.o shadow.o js_tramp.o $LIBGCC"
 fi
 $LD -T $LDSCRIPT $OBJS -o $OUTELF
 $OBJCOPY -O binary $OUTELF $OUTIMG

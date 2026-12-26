@@ -49885,6 +49885,264 @@ def main_pop():
     print("RESULT pop rc=%d" % rc)
     return rc
 
+
+def main_shadow():
+    """SHADOW-S1: Shadow DOM + Custom Elements subset.
+
+    Single boot, proxy :8126 + site :8130. /shadow.html
+    load-run checks (define/get/whenDefined, upgrade,
+    lifecycle, attributeChanged, attachShadow
+    open/closed + errors, slots named/default/
+    fallback/slotchange, style isolation + :host +
+    ::slotted computed, query isolation, parent links,
+    declarative open/closed, composed/non-composed/
+    custom events + retargeting + composedPath,
+    nested trees, shadowRoot innerHTML lifecycle),
+    then pixel legs (host green, shadow blue, slotted
+    purple, shadow-only green, declarative blue) and
+    a real tap on the button inside the shadow root.
+    /shadow-demo.html at the end (tap inside a card,
+    page sees the host as target).
+    Evidence: logs/parallel-shadow-serial.log,
+    results/parallel-shadow-{page,demo}.png.
+    """
+    tag = "parallel-shadow"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "shadow-s1",
+                        "shadow-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=90):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def elem_y(off, eid):
+        y = None
+        for ln in log_from(off).splitlines():
+            mm = re.search(
+                r"UI DOM elem id=" + re.escape(eid) +
+                r" tag=\S+ y=(\d+) h=(\d+)", ln)
+            if mm:
+                y = (int(mm.group(1)), int(mm.group(2)))
+        if y is None:
+            raise RuntimeError(f"no elem marker {eid}")
+        return y
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+        from PIL import Image
+        return Image.open(os.path.join(
+            RESULTS, f"{name}.png")).convert("RGB")
+
+    def find_colour(img, rgb, tol=28):
+        hits = []
+        for y in range(380, 2350, 6):
+            for x in range(40, 1040, 12):
+                r, g, b = img.getpixel((x, y))
+                if abs(r - rgb[0]) < tol and \
+                        abs(g - rgb[1]) < tol and \
+                        abs(b - rgb[2]) < tol:
+                    hits.append((x, y))
+        return hits
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        off = nav("127.0.0.1:8130/shadow.html",
+                  "Shadow Page")
+        wants = ["api", "predefine", "upgrade",
+                 "upgrade-order", "get", "create",
+                 "lifecycle", "move", "newctor",
+                 "attrchange", "whendefined",
+                 "define-errors", "attach-errors",
+                 "closed", "slots", "fallback",
+                 "fallback-swap", "slotchange",
+                 "style-isolation", "style-no-leak",
+                 "host-style", "slotted-style",
+                 "query-isolation", "parent-links",
+                 "innerhtml-faces", "declarative",
+                 "declarative-closed", "event-composed",
+                 "event-noncomposed", "event-custom",
+                 "event-nobubble", "remove-listener",
+                 "nested", "shadow-innerhtml"]
+        for w in wants:
+            if not wait_marker(
+                    off, f"UI JS log SHADOW {w}=ok", 90):
+                raise RuntimeError(f"SHADOW {w}=ok missing")
+        if not wait_marker(off, "UI JS log SHADOW ready=ok",
+                           30):
+            raise RuntimeError("SHADOW ready missing")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "UI JS log SHADOW " in ln
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"SHADOW failures: {fails}")
+        steps.append(f"{len(wants)} SHADOW checks ok")
+
+        # pixel legs: shadow content really painted,
+        # styles isolated in both directions
+        time.sleep(1.0)
+        img = shot("parallel-shadow-page")
+        for name, rgb in (("host :host green",
+                           (0x00, 0x80, 0x00)),
+                          ("shadow p blue",
+                           (0x00, 0x00, 0xFF)),
+                          ("slotted purple",
+                           (0x80, 0x00, 0x80)),
+                          ("shadow-only green",
+                           (0x00, 0xC0, 0x00)),
+                          ("declarative blue",
+                           (0x20, 0x40, 0xC0))):
+            if not find_colour(img, rgb):
+                raise RuntimeError(f"pixel missing: {name}")
+        steps.append("shadow pixels painted "
+                     "(host/shadow/slotted/only/decl)")
+
+        # real tap on the button inside the shadow root
+        # (first sbtn marker = card1's button; later
+        # x-card instances reuse the id)
+        y = h = None
+        for ln in log_from(off).splitlines():
+            mm = re.search(
+                r"UI DOM elem id=sbtn tag=\S+ y=(\d+) "
+                r"h=(\d+)", ln)
+            if mm:
+                y, h = int(mm.group(1)), int(mm.group(2))
+                break
+        if y is None:
+            raise RuntimeError("no sbtn marker")
+        base = _log_size(log1)
+        qmp.tap(300, y + h // 2)
+        if not wait_marker(base, "SHADOW tapcount=2", 60):
+            raise RuntimeError("shadow button tap missing")
+        steps.append("real tap reaches shadow button")
+
+        # demo page: tap inside a card, the page sees
+        # the host as the click target (retargeting)
+        off = nav("127.0.0.1:8130/shadow-demo.html",
+                  "Shadow Demo")
+        if not wait_marker(off, "SHADOWDEMO ready", 60):
+            raise RuntimeError("demo ready missing")
+        if not wait_marker(off,
+                           "SHADOWDEMO connected dc1", 30):
+            raise RuntimeError("demo connected missing")
+        img = shot("parallel-shadow-demo")
+        if not find_colour(img, (0x1E, 0x3A, 0x5F)):
+            raise RuntimeError("demo card colour missing")
+        y, h = elem_y(off, "inc")
+        base = _log_size(log1)
+        qmp.tap(300, y + h // 2)
+        if not wait_marker(base, "SHADOWDEMO count", 60):
+            raise RuntimeError("demo count missing")
+        if not wait_marker(
+                base, "SHADOWDEMO page-click target=dc", 60):
+            raise RuntimeError("demo retarget missing")
+        shot("parallel-shadow-demo-tapped")
+        steps.append("demo card tap + retargeted "
+                     "page click")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qmp is not None:
+            try:
+                qmp.quit()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.wait(timeout=10)
+            except Exception:
+                qemu.kill()
+        for p in procs:
+            p.terminate()
+    for s_ in steps:
+        print(s_)
+    print("RESULT shadow rc=%d" % rc)
+    return rc
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -50048,6 +50306,8 @@ if __name__ == "__main__":
         sys.exit(main_temporal())
     if len(sys.argv) > 1 and sys.argv[1] == "pop":
         sys.exit(main_pop())
+    if len(sys.argv) > 1 and sys.argv[1] == "shadow":
+        sys.exit(main_shadow())
     if len(sys.argv) > 1 and sys.argv[1] == "nav":
         sys.exit(main_nav())
     if len(sys.argv) > 1 and sys.argv[1] == "record":

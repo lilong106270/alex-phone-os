@@ -23221,6 +23221,29 @@ struct pop_ent {
 };
 static struct pop_ent g_pop[POP_MAX];
 static int g_pop_n, g_pop_seq;
+
+/* ================= SHADOW-S1: shadow DOM registry ==
+   One entry per shadow root, keyed by host DOM node
+   index (stable within a page, like the top layer).
+   The root itself is a detached arena node tagged
+   "#shadow" whose light children are the shadow
+   content; the host's own light children stay put
+   (slot assignment is computed, never moved). mode:
+   1 open, 2 closed. id is the per-page sequence used
+   in the serializer's data-sh / data-shh / data-sha
+   marker attributes. The engine proper (flat-tree
+   walks, serializer expansion, style rewriting) sits
+   with the DOM code below; only the table lives here
+   so the fresh-page reset and the TAB-S2 live blob
+   can see it. Cap 32 roots per page (stated). */
+#define SHADOW_MAX 32
+#define SHADOW_OPEN 1
+#define SHADOW_CLOSED 2
+struct shadow_ent {
+    int host, root, mode, id;
+};
+static struct shadow_ent g_shadow[SHADOW_MAX];
+static int g_shadow_n, g_shadow_seq;
 static struct { int node; char val[128]; } g_pop_ret[16];
 static int g_pop_nret;
 static int pop_find(int node)
@@ -34059,6 +34082,7 @@ struct sel_aval {
 #define DYN_ENABLED  64
 #define DYN_POPOPEN  128 /* POP-S1 :popover-open */
 #define DYN_MODAL    256 /* POP-S1 :modal */
+#define DYN_HOST     512 /* SHADOW-S1 :host (kind 13) */
 struct sel_desc { /* one element, as the matcher sees it */
     char tag[20];
     char cls[64];
@@ -34340,7 +34364,9 @@ static int sel_parse_pseudo(struct sel_ps *p, int *kind, int *arg)
             "active", "hover", "focus", "focus-within",
             "checked", "disabled", "enabled",
             /* POP-S1: kinds 11/12, dyn bits 128/256 */
-            "popover-open", "modal", 0
+            "popover-open", "modal",
+            /* SHADOW-S1: kind 13, dyn bit 512 */
+            "host", 0
         };
         int di;
         for (di = 0; dyn_names[di]; di++)
@@ -34587,14 +34613,17 @@ static int sel_parse_chain(const char *s, int len,
         for (j = 0; j < ch->c[i].nps; j++) {
             if (ch->c[i].ps[j].kind == 2)
                 ch->has_last = 1;
-            if (ch->c[i].ps[j].kind >= 4) /* CSS-S10 */
+            if (ch->c[i].ps[j].kind >= 4 &&
+                ch->c[i].ps[j].kind != 13) /* CSS-S10;
+                SHADOW-S1 :host is not dynamic */
                 ch->has_dyn = 1;
         }
         if (ch->c[i].has_not && ch->c[i].notc.kind == 5 &&
             ch->c[i].notc.pkind == 2)
             ch->has_last = 1;
         if (ch->c[i].has_not && ch->c[i].notc.kind == 5 &&
-            ch->c[i].notc.pkind >= 4)
+            ch->c[i].notc.pkind >= 4 &&
+            ch->c[i].notc.pkind != 13)
             ch->has_dyn = 1;
     }
     return n > 0;
@@ -35051,6 +35080,12 @@ static void sel_desc_span(const char *name, const u8 *s,
                 d->dyn |= DYN_CHECKED;
         }
     }
+    /* SHADOW-S1: the serializer marks shadow hosts
+       data-shh="k"; on the stream backend that is the
+       :host state (the DOM backend answers from the
+       registry on a track reparse) */
+    if (sel_desc_attr(d, "data-shh"))
+        d->dyn |= DYN_HOST;
 }
 /* File an element into its depth's sibling history and
    count. Called once per styled element (and once per
@@ -50309,6 +50344,9 @@ static char dom_ser[DOM_SER_SZ];
 static int g_dom_mode;    /* 1 build (fresh page), 2 track
                              (relayout reparse) */
 static int g_dom_reparse; /* web_parse is a relayout */
+static int g_css_pre_n; /* SHADOW-S1: shadow-sheet rules
+                           pre-registered before a relayout
+                           reparse (see web_dom_relayout) */
 static int g_dom_dirty;   /* a mutation awaits a relayout */
 static int g_dom_relaying; /* inside web_dom_relayout */
 static int g_dom_quiet; /* ANIMAPI-S1: animation tick
@@ -50684,20 +50722,394 @@ static int dom_next_elem_sib(int n)
         c = dom_nodes[c].nsib;
     return c;
 }
-/* next element in preorder after n (n may be the root) */
+/* ================= SHADOW-S1: shadow DOM engine ====
+   The render path is the serialize/track round trip,
+   so shadow content renders by EXPANSION: the
+   serializer emits, in place of a host's light
+   children, its shadow tree with assigned light
+   nodes substituted at <slot> positions (the flat
+   tree), and the track-mode preorder walk
+   (dom_pre_next) walks that same flat tree, so every
+   serialized element binds back to its real arena
+   node - identity, listeners and geometry are the
+   node's own, never a copy. Queries stay on the
+   light tree (dom_pre_next_scoped), which is what
+   makes document.querySelector not pierce shadow
+   roots and shadowRoot.querySelector see only its
+   own tree.
+
+   Style isolation is a serializer rewrite, applied
+   only while the page has at least one shadow root
+   (pages without shadow serialize byte-identically
+   to before): every emitted element carries marker
+   attributes - data-sh="k" inside shadow tree k,
+   data-shh="k" on the host of k, data-sha="k" on a
+   node assigned into k. A page <style> gets
+   :not([data-sh]) appended to each selector's last
+   compound (assigned light nodes carry no data-sh,
+   so page rules still reach them, as in the spec);
+   a shadow <style> gets [data-sh="k"] appended to
+   every compound, :host rewritten to
+   [data-shh="k"][data-shh] (the doubled attribute
+   keeps :host ahead of a page type selector after
+   the page side gained its :not), and ::slotted(sel)
+   rewritten to sel[data-sha="k"]. @media/@supports/
+   @layer recurse; @keyframes and friends copy
+   verbatim. Stated residuals: external <link> sheets
+   are not rewritten (their rules leak both ways),
+   specificity shifts by the marker attributes in
+   exotic compound-count races, a style text over
+   40 KiB serializes unrewritten, and author
+   data-sh/data-shh/data-sha attributes collide with
+   the markers (the marker is emitted first and wins
+   selector matching; getAttribute still reads the
+   author's own attribute off the node).
+
+   Caps (stated): 32 shadow roots per page. */
+static int dom_pre_next_scoped(int n, int scope);
+static int shadow_find_host(int host)
+{
+    int i;
+    for (i = 0; i < g_shadow_n; i++)
+        if (g_shadow[i].host == host)
+            return i;
+    return -1;
+}
+static int shadow_find_root(int root)
+{
+    int i;
+    for (i = 0; i < g_shadow_n; i++)
+        if (g_shadow[i].root == root)
+            return i;
+    return -1;
+}
+int shadow_is_root(int n)
+{
+    return n > 0 && n < g_dom_nnodes &&
+           s_eq(dom_nodes[n].tag, "#shadow");
+}
+int shadow_host_root(int host)
+{
+    int i = shadow_find_host(host);
+    return i >= 0 ? g_shadow[i].root : -1;
+}
+int shadow_host_mode(int host)
+{
+    int i = shadow_find_host(host);
+    return i >= 0 ? g_shadow[i].mode : 0;
+}
+int shadow_root_host(int root)
+{
+    int i = shadow_find_root(root);
+    return i >= 0 ? g_shadow[i].host : -1;
+}
+static int shadow_host_id(int host)
+{
+    int i = shadow_find_host(host);
+    return i >= 0 ? g_shadow[i].id : 0;
+}
+static int shadow_root_id(int root)
+{
+    int i = shadow_find_root(root);
+    return i >= 0 ? g_shadow[i].id : 0;
+}
+int shadow_count(void)
+{
+    return g_shadow_n;
+}
+/* attach a fresh shadow root to host; returns the
+   root node, or -1 (already attached / cap / bad
+   host). Tag validity is the JS surface's call. */
+int shadow_host_attach(int host, int mode)
+{
+    int root;
+    if (host <= 0 || host >= g_dom_nnodes ||
+        dom_nodes[host].dead ||
+        dom_nodes[host].tag[0] == '#')
+        return -1;
+    if (shadow_find_host(host) >= 0 ||
+        g_shadow_n >= SHADOW_MAX)
+        return -1;
+    root = dom_new_node("#shadow");
+    if (root < 0)
+        return -1;
+    g_shadow[g_shadow_n].host = host;
+    g_shadow[g_shadow_n].root = root;
+    g_shadow[g_shadow_n].mode = mode;
+    g_shadow[g_shadow_n].id = ++g_shadow_seq;
+    g_shadow_n++;
+    u_puts("UI SHADOW attach host=");
+    u_dec((u64)host);
+    u_puts(" root=");
+    u_dec((u64)root);
+    u_puts(mode == SHADOW_CLOSED ? " mode=closed\n"
+                                 : " mode=open\n");
+    dom_note_mutation();
+    return root;
+}
+/* the tree root of n: a shadow root node, 0 for the
+   document, or the topmost detached ancestor */
+int dom_root_of(int n)
+{
+    int x = n, guard = 0;
+    if (n < 0 || n >= g_dom_nnodes)
+        return -1;
+    while (guard++ < 512) {
+        int p = dom_nodes[x].parent;
+        if (p < 0)
+            return x;
+        if (p == 0)
+            return 0;
+        if (shadow_is_root(p))
+            return p;
+        x = p;
+    }
+    return x;
+}
+int dom_is_connected(int n)
+{
+    int x = n, guard = 0;
+    if (n <= 0 || n >= g_dom_nnodes)
+        return n == 0;
+    while (guard++ < 512) {
+        int p = dom_nodes[x].parent;
+        if (p == 0)
+            return 1;
+        if (p < 0)
+            return 0;
+        if (shadow_is_root(p)) {
+            x = shadow_root_host(p);
+            if (x < 0)
+                return 0;
+            continue;
+        }
+        x = p;
+    }
+    return 0;
+}
+int dom_node_dead(int n)
+{
+    if (n < 0 || n >= g_dom_nnodes)
+        return 1;
+    return dom_nodes[n].dead;
+}
+int dom_next_sib(int n)
+{
+    if (n <= 0 || n >= g_dom_nnodes)
+        return -1;
+    return dom_nodes[n].nsib;
+}
+/* slot assignment. A slot's name is its name
+   attribute ("" = the default slot). Only the first
+   slot of a name in tree order receives assignment;
+   later same-name slots render their fallback. */
+static void shadow_slot_name(int slot, char *buf, int cap)
+{
+    if (dom_get_attr(slot, "name", buf, cap) < 0)
+        buf[0] = 0;
+}
+static int shadow_slot_is_first(int slot)
+{
+    int root = dom_root_of(slot), n;
+    char nm[64], nm2[64];
+    if (root <= 0)
+        return 0;
+    shadow_slot_name(slot, nm, (int)sizeof nm);
+    n = dom_first_elem_child(root);
+    while (n >= 0 && n != slot) {
+        if (s_eq(dom_nodes[n].tag, "slot")) {
+            shadow_slot_name(n, nm2, (int)sizeof nm2);
+            if (s_eq(nm, nm2))
+                return 0;
+        }
+        n = dom_pre_next_scoped(n, root);
+    }
+    return 1;
+}
+/* the slot node a light child is assigned to, or -1
+   (parent is not a host, or no slot takes it) */
+int shadow_assigned_slot(int node)
+{
+    int p, root, n;
+    char want[64], nm[64];
+    if (node <= 0 || node >= g_dom_nnodes)
+        return -1;
+    p = dom_nodes[node].parent;
+    if (p <= 0)
+        return -1;
+    root = shadow_host_root(p);
+    if (root < 0)
+        return -1;
+    if (dom_is_elem(node)) {
+        if (dom_get_attr(node, "slot", want,
+                         (int)sizeof want) < 0)
+            want[0] = 0;
+    } else if (s_eq(dom_nodes[node].tag, "#text")) {
+        want[0] = 0;
+    } else {
+        return -1;
+    }
+    n = dom_first_elem_child(root);
+    while (n >= 0) {
+        if (s_eq(dom_nodes[n].tag, "slot")) {
+            shadow_slot_name(n, nm, (int)sizeof nm);
+            if (s_eq(nm, want))
+                return n; /* first in tree order */
+        }
+        n = dom_pre_next_scoped(n, root);
+    }
+    return -1;
+}
+/* assigned nodes of a slot, in light-child order;
+   elems_only skips text nodes. Returns the count
+   written (<= cap). */
+int shadow_slot_assigned(int slot, int *out, int cap,
+                         int elems_only)
+{
+    int root, host, c, cnt = 0;
+    char nm[64], want[64];
+    if (slot <= 0 || slot >= g_dom_nnodes ||
+        !s_eq(dom_nodes[slot].tag, "slot"))
+        return 0;
+    root = dom_root_of(slot);
+    if (root <= 0 || !shadow_slot_is_first(slot))
+        return 0;
+    host = shadow_root_host(root);
+    if (host < 0)
+        return 0;
+    shadow_slot_name(slot, nm, (int)sizeof nm);
+    for (c = dom_nodes[host].child0; c >= 0;
+         c = dom_nodes[c].nsib) {
+        if (dom_nodes[c].dead)
+            continue;
+        if (dom_is_elem(c)) {
+            if (dom_get_attr(c, "slot", want,
+                             (int)sizeof want) < 0)
+                want[0] = 0;
+            if (!s_eq(want, nm))
+                continue;
+        } else if (s_eq(dom_nodes[c].tag, "#text")) {
+            if (elems_only || nm[0])
+                continue;
+        } else {
+            continue;
+        }
+        if (cnt < cap)
+            out[cnt] = c;
+        cnt++;
+    }
+    return cnt < cap ? cnt : cap;
+}
+static int shadow_is_slot_in_tree(int n)
+{
+    return n > 0 && s_eq(dom_nodes[n].tag, "slot") &&
+           dom_root_of(n) > 0;
+}
+/* ---------- flat tree (render / track / events) -- */
+static int dom_flat_first_elem_child(int n)
+{
+    int root, assigned[1];
+    if (n < 0 || n >= g_dom_nnodes)
+        return -1;
+    root = shadow_host_root(n);
+    if (root >= 0)
+        return dom_first_elem_child(root);
+    if (shadow_is_slot_in_tree(n) &&
+        shadow_slot_assigned(n, assigned, 1, 0) > 0) {
+        /* assigned content (even text-only) replaces
+           the fallback wholesale */
+        if (shadow_slot_assigned(n, assigned, 1, 1) > 0)
+            return assigned[0];
+        return -1;
+    }
+    return dom_first_elem_child(n);
+}
+static int dom_flat_next_elem_sib(int n)
+{
+    int p, slot, c;
+    if (n <= 0 || n >= g_dom_nnodes)
+        return -1;
+    p = dom_nodes[n].parent;
+    if (p > 0 && shadow_host_root(p) >= 0) {
+        /* a light child of a host: flat siblings are
+           its co-assigned elements; unassigned light
+           children are not in the flat tree at all */
+        slot = shadow_assigned_slot(n);
+        if (slot < 0)
+            return -1;
+        for (c = dom_nodes[n].nsib; c >= 0;
+             c = dom_nodes[c].nsib)
+            if (dom_is_elem(c) &&
+                shadow_assigned_slot(c) == slot)
+                return c;
+        return -1;
+    }
+    return dom_next_elem_sib(n);
+}
+/* the flat-tree parent: shadow content parents to
+   the host, an assigned node parents to its slot,
+   everything else to its light parent. Event
+   chains and depth walks use this; selector
+   ancestor matching crosses only the root boundary
+   (sel_dom_parent), keeping assigned nodes under
+   their host for page selectors. */
+int dom_flat_parent(int n)
+{
+    int p, slot;
+    if (n <= 0 || n >= g_dom_nnodes)
+        return -1;
+    if (shadow_is_root(n))
+        return shadow_root_host(n);
+    p = dom_nodes[n].parent;
+    if (p < 0)
+        return -1;
+    if (shadow_is_root(p))
+        return shadow_root_host(p);
+    if (p > 0 && shadow_host_root(p) >= 0) {
+        slot = shadow_assigned_slot(n);
+        if (slot >= 0)
+            return slot;
+    }
+    return p;
+}
+/* event retargeting: the node presented as target
+   to a listener at chain_node */
+int dom_retarget(int target, int chain_node)
+{
+    int t = target, guard = 0;
+    while (guard++ < 32) {
+        int r = dom_root_of(t);
+        if (r <= 0)
+            return t; /* document / detached */
+        if (chain_node == r ||
+            dom_root_of(chain_node) == r)
+            return t;
+        t = shadow_root_host(r);
+        if (t < 0)
+            return target;
+    }
+    return t;
+}
+
+/* next element in FLAT preorder after n (n may be
+   the root): shadow content in place of a host's
+   light children, assigned nodes at their slot.
+   Without shadow roots this is exactly the light
+   preorder. The track-mode reparse binds serialized
+   elements through this walk. */
 static int dom_pre_next(int n)
 {
     int c;
     if (n < 0)
         return -1;
-    c = dom_first_elem_child(n);
+    c = dom_flat_first_elem_child(n);
     if (c >= 0)
         return c;
     while (n > 0) {
-        c = dom_next_elem_sib(n);
+        c = dom_flat_next_elem_sib(n);
         if (c >= 0)
             return c;
-        n = dom_nodes[n].parent;
+        n = dom_flat_parent(n);
     }
     return -1;
 }
@@ -50717,10 +51129,12 @@ static int dom_pre_next_scoped(int n, int scope)
 }
 static int dom_depth(int n)
 {
+    /* flat depth: shadow content sits below its host,
+       so hit tests pick the deepest painted node */
     int d = 0;
     while (n > 0 && d < 256) {
         d++;
-        n = dom_nodes[n].parent;
+        n = dom_flat_parent(n);
     }
     return d;
 }
@@ -50815,7 +51229,8 @@ static void dom_replace_text(int n, const char *text)
 void dom_text_set(int n, const char *text)
 {
     if (n <= 0 || n >= g_dom_nnodes ||
-        dom_nodes[n].tag[0] == '#')
+        (dom_nodes[n].tag[0] == '#' &&
+         !s_eq(dom_nodes[n].tag, "#shadow")))
         return;
     dom_replace_text(n, text);
     dom_note_mutation();
@@ -50871,10 +51286,373 @@ static int dom_is_void(const char *t)
             return 1;
     return 0;
 }
-static void dom_ser_node(struct dom_wr *w, int n, int depth)
+/* SHADOW-S1: style-text rewriting for isolation.
+   Operates on raw CSS bytes, writing through the
+   serializer's writer. shadow_id > 0 rewrites a
+   shadow sheet for tree k; 0 rewrites a page sheet
+   to exclude shadow content. Anything unparseable
+   copies verbatim - a dropped rule is the worst
+   case, never a corrupted sheet. */
+static void sh_wr_id(struct dom_wr *w, const char *name,
+                     int id)
+{
+    char tmp[16];
+    int n = 0;
+    dom_wr_put(w, "[", 1);
+    dom_wr_str(w, name);
+    dom_wr_str(w, "=\"");
+    if (id <= 0)
+        tmp[n++] = '0';
+    while (id > 0 && n < 15) {
+        tmp[n++] = (char)('0' + id % 10);
+        id /= 10;
+    }
+    while (n > 0)
+        dom_wr_put(w, &tmp[--n], 1);
+    dom_wr_str(w, "\"]");
+}
+static int sh_is_ws(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' ||
+           c == '\r' || c == '\f';
+}
+static int sh_is_ident(char c)
+{
+    return (c >= 'a' && c <= 'z') ||
+           (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '-' ||
+           c == '_' || (unsigned char)c >= 0x80;
+}
+/* scan [i,len) for a top-level character in set
+   (quotes, [] and () nest); returns its index or
+   len */
+static int sh_scan_to(const char *s, int len, int i,
+                      const char *set)
+{
+    int db = 0, dp = 0, q = 0, k;
+    while (i < len) {
+        char c = s[i];
+        if (q) {
+            if (c == '\\')
+                i++;
+            else if (c == q)
+                q = 0;
+        } else if (c == '"' || c == '\'') {
+            q = c;
+        } else if (c == '/' && i + 1 < len &&
+                   s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < len &&
+                   !(s[i] == '*' && s[i + 1] == '/'))
+                i++;
+            i++;
+        } else if (c == '[') {
+            db++;
+        } else if (c == ']' && db > 0) {
+            db--;
+        } else if (c == '(') {
+            dp++;
+        } else if (c == ')' && dp > 0) {
+            dp--;
+        } else if (!db && !dp) {
+            for (k = 0; set[k]; k++)
+                if (c == set[k])
+                    return i;
+        }
+        i++;
+    }
+    return len;
+}
+/* index just past the matching close brace for the
+   '{' at i (or len) */
+static int sh_block_end(const char *s, int len, int i)
+{
+    int depth = 0, q = 0;
+    while (i < len) {
+        char c = s[i];
+        if (q) {
+            if (c == '\\')
+                i++;
+            else if (c == q)
+                q = 0;
+        } else if (c == '"' || c == '\'') {
+            q = c;
+        } else if (c == '/' && i + 1 < len &&
+                   s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < len &&
+                   !(s[i] == '*' && s[i + 1] == '/'))
+                i++;
+            i++;
+        } else if (c == '{') {
+            depth++;
+        } else if (c == '}') {
+            depth--;
+            if (depth == 0)
+                return i + 1;
+        }
+        i++;
+    }
+    return len;
+}
+/* index of a top-level "::" in [a,b), or b */
+static int sh_pseudo_elem_at(const char *s, int a, int b)
+{
+    int i = a;
+    while (i < b) {
+        i = sh_scan_to(s, b, i, ":");
+        if (i + 1 < b && s[i + 1] == ':')
+            return i;
+        i++;
+    }
+    return b;
+}
+static void sh_rewrite_sheet(struct dom_wr *w,
+                             const char *s, int len,
+                             int shadow_id, int depth);
+/* rewrite one compound selector [a,b) */
+static void sh_rewrite_compound(struct dom_wr *w,
+                                const char *s, int a,
+                                int b, int shadow_id,
+                                int is_last)
+{
+    int i;
+    while (a < b && sh_is_ws(s[a]))
+        a++;
+    while (b > a && sh_is_ws(s[b - 1]))
+        b--;
+    if (a >= b)
+        return;
+    if (shadow_id > 0) {
+        /* ::slotted(sel) -> sel[data-sha="k"] */
+        if (b - a > 10 &&
+            memcmp(s + a, "::slotted(", 10) == 0 &&
+            s[b - 1] == ')') {
+            int ia = a + 10, ib = b - 1;
+            while (ia < ib && sh_is_ws(s[ia]))
+                ia++;
+            while (ib > ia && sh_is_ws(s[ib - 1]))
+                ib--;
+            dom_wr_put(w, s + ia, ib - ia);
+            sh_wr_id(w, "data-sha", shadow_id);
+            return;
+        }
+        /* :host / :host(inner) ->
+           [data-shh="k"][data-shh] + inner */
+        for (i = a; i + 5 <= b; i++) {
+            if (memcmp(s + i, ":host", 5) == 0 &&
+                (i + 5 >= b ||
+                 !sh_is_ident(s[i + 5]))) {
+                int j = i + 5;
+                dom_wr_put(w, s + a, i - a);
+                sh_wr_id(w, "data-shh", shadow_id);
+                dom_wr_str(w, "[data-shh]");
+                if (j < b && s[j] == '(') {
+                    int e = sh_scan_to(s, b, j + 1, ")");
+                    int ia = j + 1, ib = e;
+                    while (ia < ib && sh_is_ws(s[ia]))
+                        ia++;
+                    while (ib > ia &&
+                           sh_is_ws(s[ib - 1]))
+                        ib--;
+                    dom_wr_put(w, s + ia, ib - ia);
+                    j = e < b ? e + 1 : b;
+                }
+                dom_wr_put(w, s + j, b - j);
+                return;
+            }
+        }
+        /* ordinary compound: pin to this tree,
+           inserting before a pseudo-element */
+        i = sh_pseudo_elem_at(s, a, b);
+        if (i < b) {
+            dom_wr_put(w, s + a, i - a);
+            sh_wr_id(w, "data-sh", shadow_id);
+            dom_wr_put(w, s + i, b - i);
+        } else {
+            dom_wr_put(w, s + a, b - a);
+            sh_wr_id(w, "data-sh", shadow_id);
+        }
+        return;
+    }
+    /* page sheet: exclude shadow content on the last
+       compound only (ancestors may legitimately be
+       hosts; assigned nodes stay reachable). Insert
+       before a ::pseudo-element so ::backdrop stays
+       at the end of the part (POP-S1 capture). */
+    if (!is_last) {
+        dom_wr_put(w, s + a, b - a);
+        return;
+    }
+    i = sh_pseudo_elem_at(s, a, b);
+    if (i < b) {
+        dom_wr_put(w, s + a, i - a);
+        dom_wr_str(w, ":not([data-sh])");
+        dom_wr_put(w, s + i, b - i);
+    } else {
+        dom_wr_put(w, s + a, b - a);
+        dom_wr_str(w, ":not([data-sh])");
+    }
+}
+/* rewrite one complex selector [a,b) */
+static void sh_rewrite_complex(struct dom_wr *w,
+                               const char *s, int a,
+                               int b, int shadow_id)
+{
+    /* find compound spans: split on top-level
+       combinators (whitespace runs, >, +, ~) */
+    int spans[16][2], nsp = 0, i = a, start;
+    while (i < b && nsp < 16) {
+        int j;
+        while (i < b &&
+               (sh_is_ws(s[i]) || s[i] == '>' ||
+                s[i] == '+' || s[i] == '~'))
+            i++;
+        if (i >= b)
+            break;
+        start = i;
+        j = sh_scan_to(s, b, i, " \t\n\r>+~");
+        spans[nsp][0] = start;
+        spans[nsp][1] = j;
+        nsp++;
+        i = j;
+    }
+    if (!nsp) {
+        dom_wr_put(w, s + a, b - a);
+        return;
+    }
+    /* re-emit with the original combinator text
+       between compounds */
+    dom_wr_put(w, s + a, spans[0][0] - a);
+    for (i = 0; i < nsp; i++) {
+        if (i > 0)
+            dom_wr_put(w, s + spans[i - 1][1],
+                       spans[i][0] - spans[i - 1][1]);
+        sh_rewrite_compound(w, s, spans[i][0],
+                            spans[i][1], shadow_id,
+                            i == nsp - 1);
+    }
+    dom_wr_put(w, s + spans[nsp - 1][1],
+               b - spans[nsp - 1][1]);
+}
+static void sh_rewrite_selector_list(struct dom_wr *w,
+                                     const char *s,
+                                     int len,
+                                     int shadow_id)
+{
+    int i = 0;
+    while (i < len) {
+        int j = sh_scan_to(s, len, i, ",");
+        sh_rewrite_complex(w, s, i, j, shadow_id);
+        if (j < len)
+            dom_wr_put(w, ",", 1);
+        i = j + 1;
+    }
+}
+static void sh_rewrite_sheet(struct dom_wr *w,
+                             const char *s, int len,
+                             int shadow_id, int depth)
+{
+    int i = 0;
+    if (depth > 6) {
+        dom_wr_put(w, s, len);
+        return;
+    }
+    while (i < len) {
+        int j, k;
+        /* whitespace + comments verbatim */
+        while (i < len &&
+               (sh_is_ws(s[i]) ||
+                (s[i] == '/' && i + 1 < len &&
+                 s[i + 1] == '*'))) {
+            if (s[i] == '/') {
+                int e = i + 2;
+                while (e + 1 < len &&
+                       !(s[e] == '*' && s[e + 1] == '/'))
+                    e++;
+                e = e + 2 <= len ? e + 2 : len;
+                dom_wr_put(w, s + i, e - i);
+                i = e;
+            } else {
+                dom_wr_put(w, s + i, 1);
+                i++;
+            }
+        }
+        if (i >= len)
+            break;
+        if (s[i] == '@') {
+            char name[24];
+            int n = 0;
+            j = i + 1;
+            while (j < len && sh_is_ident(s[j])) {
+                if (n < 23) {
+                    char c = s[j];
+                    if (c >= 'A' && c <= 'Z')
+                        c = (char)(c - 'A' + 'a');
+                    name[n++] = c;
+                }
+                j++;
+            }
+            name[n] = 0;
+            k = sh_scan_to(s, len, j, "{;");
+            if (k >= len || s[k] == ';') {
+                /* @import/@charset/... verbatim */
+                int e = k < len ? k + 1 : len;
+                dom_wr_put(w, s + i, e - i);
+                i = e;
+                continue;
+            }
+            if (s_eq(name, "media") ||
+                s_eq(name, "supports") ||
+                s_eq(name, "layer") ||
+                s_eq(name, "container") ||
+                s_eq(name, "scope")) {
+                int e = sh_block_end(s, len, k);
+                dom_wr_put(w, s + i, k + 1 - i);
+                sh_rewrite_sheet(w, s + k + 1,
+                                 (e > k + 1 ? e - 1 : k + 1) -
+                                     (k + 1),
+                                 shadow_id, depth + 1);
+                if (e > k + 1)
+                    dom_wr_put(w, "}", 1);
+                i = e;
+                continue;
+            }
+            /* @keyframes/@font-face/@page/@property/
+               unknown block at-rules: verbatim */
+            {
+                int e = sh_block_end(s, len, k);
+                dom_wr_put(w, s + i, e - i);
+                i = e;
+                continue;
+            }
+        }
+        /* style rule */
+        k = sh_scan_to(s, len, i, "{;}");
+        if (k >= len || s[k] != '{') {
+            /* malformed: copy the rest verbatim */
+            dom_wr_put(w, s + i, len - i);
+            return;
+        }
+        sh_rewrite_selector_list(w, s + i, k - i,
+                                 shadow_id);
+        j = sh_block_end(s, len, k);
+        dom_wr_put(w, s + k, j - k);
+        i = j;
+    }
+}
+
+/* Serialize one node. render=1 is the relayout form:
+   shadow expansion + marker attributes + style
+   rewriting (SHADOW-S1). render=0 is the plain
+   light-tree form innerHTML reads - no markers, no
+   expansion, byte-identical to the pre-shadow
+   serializer. */
+static void dom_ser_node(struct dom_wr *w, int n,
+                         int depth, int render)
 {
     struct dom_node *N = &dom_nodes[n];
-    int i, c, raw;
+    int i, c, raw, root = -1;
     if (N->dead)
         return;
     if (depth > 128) {
@@ -50886,9 +51664,58 @@ static void dom_ser_node(struct dom_wr *w, int n, int depth)
         return;
     }
     if (N->tag[0] == '#')
-        return; /* the root itself is not serialized */
+        return; /* roots are not serialized */
     dom_wr_put(w, "<", 1);
     dom_wr_str(w, N->tag);
+    if (render && g_shadow_n > 0) {
+        int rid = dom_root_of(n);
+        int hid = shadow_host_id(n);
+        int slot = shadow_assigned_slot(n);
+        char idb[16];
+        int m;
+        /* markers first: selector matching reads the
+           first attribute of a name */
+        if (rid > 0) {
+            dom_wr_str(w, " data-sh=\"");
+            m = 0;
+            i = shadow_root_id(rid);
+            if (i <= 0)
+                idb[m++] = '0';
+            while (i > 0 && m < 15) {
+                idb[m++] = (char)('0' + i % 10);
+                i /= 10;
+            }
+            while (m > 0)
+                dom_wr_put(w, &idb[--m], 1);
+            dom_wr_put(w, "\"", 1);
+        }
+        if (hid > 0) {
+            dom_wr_str(w, " data-shh=\"");
+            m = 0;
+            i = hid;
+            while (i > 0 && m < 15) {
+                idb[m++] = (char)('0' + i % 10);
+                i /= 10;
+            }
+            while (m > 0)
+                dom_wr_put(w, &idb[--m], 1);
+            dom_wr_put(w, "\"", 1);
+        }
+        if (slot >= 0) {
+            dom_wr_str(w, " data-sha=\"");
+            m = 0;
+            i = shadow_root_id(dom_root_of(slot));
+            if (i <= 0)
+                idb[m++] = '0';
+            while (i > 0 && m < 15) {
+                idb[m++] = (char)('0' + i % 10);
+                i /= 10;
+            }
+            while (m > 0)
+                dom_wr_put(w, &idb[--m], 1);
+            dom_wr_put(w, "\"", 1);
+        }
+    }
     for (i = 0; i < N->nattr; i++) {
         struct dom_attr *A = &dom_attrs[N->aoff + i];
         dom_wr_put(w, " ", 1);
@@ -50900,13 +51727,52 @@ static void dom_ser_node(struct dom_wr *w, int n, int depth)
     dom_wr_put(w, ">", 1);
     if (dom_is_void(N->tag))
         return;
-    raw = s_eq(N->tag, "script") || s_eq(N->tag, "style");
-    for (c = N->child0; c >= 0; c = dom_nodes[c].nsib) {
-        if (raw && s_eq(dom_nodes[c].tag, "#text"))
-            dom_wr_put(w, dom_tpool + dom_nodes[c].toff,
-                       dom_nodes[c].tlen);
-        else
-            dom_ser_node(w, c, depth + 1);
+    if (render)
+        root = shadow_host_root(n);
+    if (root >= 0) {
+        /* host: shadow content replaces light
+           children (assigned ones reappear at slots) */
+        for (c = dom_nodes[root].child0; c >= 0;
+             c = dom_nodes[c].nsib)
+            dom_ser_node(w, c, depth + 1, render);
+    } else if (render && shadow_is_slot_in_tree(n)) {
+        static int assigned[512];
+        int na = shadow_slot_assigned(n, assigned, 512,
+                                      0);
+        if (na > 0) {
+            for (i = 0; i < na; i++)
+                dom_ser_node(w, assigned[i], depth + 1,
+                             render);
+        } else {
+            for (c = N->child0; c >= 0;
+                 c = dom_nodes[c].nsib)
+                dom_ser_node(w, c, depth + 1, render);
+        }
+    } else {
+        raw = s_eq(N->tag, "script") ||
+              s_eq(N->tag, "style");
+        for (c = N->child0; c >= 0;
+             c = dom_nodes[c].nsib) {
+            if (raw && s_eq(dom_nodes[c].tag, "#text")) {
+                if (render && g_shadow_n > 0 &&
+                    s_eq(N->tag, "style") &&
+                    dom_nodes[c].tlen <= 40960) {
+                    int rid = dom_root_of(n);
+                    sh_rewrite_sheet(
+                        w, dom_tpool + dom_nodes[c].toff,
+                        dom_nodes[c].tlen,
+                        rid > 0 ? shadow_root_id(rid)
+                                : 0,
+                        0);
+                } else {
+                    dom_wr_put(
+                        w, dom_tpool + dom_nodes[c].toff,
+                        dom_nodes[c].tlen);
+                }
+            } else {
+                dom_ser_node(w, c, depth + 1, render);
+            }
+        }
     }
     dom_wr_str(w, "</");
     dom_wr_str(w, N->tag);
@@ -50930,7 +51796,7 @@ int dom_html_get(int n, char *buf, int cap)
             dom_wr_put(&w, dom_tpool + dom_nodes[c].toff,
                        dom_nodes[c].tlen);
         else
-            dom_ser_node(&w, c, 0);
+            dom_ser_node(&w, c, 0, 0);
     }
     buf[w.len] = 0;
     return w.len;
@@ -50966,6 +51832,60 @@ static int sel_dom_desc(void *ud, int h, struct sel_desc *out)
         for (k = 0; k < m; k++)
             V->val[k] = dom_vpool[A->voff + k];
         V->val[m] = 0;
+    }
+    /* SHADOW-S1: marker attributes + :host state, so
+       the rewritten sheets match on the DOM backend
+       exactly as the stream backend reads them off
+       the serialized tag. A full attribute snapshot
+       overwrites its last slot (stated). */
+    if (g_shadow_n > 0) {
+        int rid = dom_root_of(h);
+        int hid = shadow_host_id(h);
+        int slot = shadow_assigned_slot(h);
+        struct {
+            const char *name;
+            int id;
+        } marks[3];
+        int nm = 0, mi;
+        if (rid > 0) {
+            marks[nm].name = "data-sh";
+            marks[nm].id = shadow_root_id(rid);
+            nm++;
+        }
+        if (hid > 0) {
+            marks[nm].name = "data-shh";
+            marks[nm].id = hid;
+            nm++;
+            out->dyn |= DYN_HOST;
+        }
+        if (slot >= 0) {
+            marks[nm].name = "data-sha";
+            marks[nm].id =
+                shadow_root_id(dom_root_of(slot));
+            nm++;
+        }
+        for (mi = 0; mi < nm; mi++) {
+            struct sel_aval *V;
+            int id = marks[mi].id, vn = 0;
+            char rev[16];
+            if (out->nattr < SEL_ATTRS)
+                V = &out->at[out->nattr++];
+            else
+                V = &out->at[SEL_ATTRS - 1];
+            web_scopy(V->name, marks[mi].name,
+                      (int)sizeof V->name);
+            if (id <= 0)
+                rev[vn++] = '0';
+            while (id > 0 && vn < 15) {
+                rev[vn++] = (char)('0' + id % 10);
+                id /= 10;
+            }
+            V->vlen = vn;
+            i = 0;
+            while (vn > 0)
+                V->val[i++] = rev[--vn];
+            V->val[i] = 0;
+        }
     }
     /* CSS-S10: dynamic-state bits from the live state.
        Ancestor-or-self tests walk up from the state
@@ -51089,6 +52009,15 @@ static int sel_dom_parent(void *ud, int h)
     if (h <= 0 || h >= g_dom_nnodes)
         return SEL_NONE;
     p = dom_nodes[h].parent;
+    /* SHADOW-S1: ancestor matching crosses from
+       shadow content to the host (so :host > div,
+       rewritten [data-shh] > div[data-sh], can
+       match); the marker attributes keep page and
+       shadow rules in their own trees. Assigned
+       nodes keep their light parent (the host), the
+       page-selector rule. */
+    if (shadow_is_root(p))
+        return shadow_root_host(p);
     return p >= 0 ? p : SEL_NONE;
 }
 static int sel_dom_prev(void *ud, int h)
@@ -51408,7 +52337,7 @@ int dom_append_child(int parent, int child)
     if (dom_nodes[child].tag[0] == '#' ||
         dom_nodes[child].dead)
         return -1;
-    for (n = parent; n > 0; n = dom_nodes[n].parent)
+    for (n = parent; n > 0; n = dom_flat_parent(n))
         if (n == child)
             return -1; /* would make a cycle */
     if (dom_depth(parent) > 120)
@@ -51452,12 +52381,13 @@ int dom_attach_at(int parent, int child, int ref)
         child <= 0 || child >= g_dom_nnodes)
         return -1;
     if (dom_nodes[child].dead ||
-        dom_nodes[parent].tag[0] == '#')
+        (dom_nodes[parent].tag[0] == '#' &&
+         !s_eq(dom_nodes[parent].tag, "#shadow")))
         return -1;
     if (dom_nodes[child].tag[0] == '#' &&
         !s_eq(dom_nodes[child].tag, "#text"))
         return -1; /* only elements and text may move */
-    for (n = parent; n > 0; n = dom_nodes[n].parent)
+    for (n = parent; n > 0; n = dom_flat_parent(n))
         if (n == child)
             return -1; /* would make a cycle */
     if (dom_depth(parent) > 120)
@@ -52465,7 +53395,7 @@ static void dom_parse_text(const u8 *s, int len)
 }
 static void dom_clear_range_subtree(int n, int depth)
 {
-    int c;
+    int c, root;
     if (n < 0 || depth > 256)
         return;
     dom_nodes[n].line0 = 0;
@@ -52473,6 +53403,13 @@ static void dom_clear_range_subtree(int n, int depth)
     for (c = dom_nodes[n].child0; c >= 0;
          c = dom_nodes[c].nsib)
         dom_clear_range_subtree(c, depth + 1);
+    /* SHADOW-S1: shadow content ranges clear too, so
+       a detached host's shadow cannot capture taps */
+    root = shadow_host_root(n);
+    if (root >= 0)
+        for (c = dom_nodes[root].child0; c >= 0;
+             c = dom_nodes[c].nsib)
+            dom_clear_range_subtree(c, depth + 1);
 }
 /* track mode: the parser skipped this whole subtree
    (display:none) - consume it and clear its line ranges */
@@ -52495,7 +53432,7 @@ static void dom_skip_subtree(const char *name)
         if (nx < 0)
             break;
         inside = 0;
-        for (a = nx; a > 0; a = dom_nodes[a].parent)
+        for (a = nx; a > 0; a = dom_flat_parent(a))
             if (a == node) {
                 inside = 1;
                 break;
@@ -52568,7 +53505,7 @@ static void dom_canvas_branch(const u8 *s, int p, int tend,
         if (nx < 0)
             break;
         inside = 0;
-        for (a = nx; a > 0; a = dom_nodes[a].parent)
+        for (a = nx; a > 0; a = dom_flat_parent(a))
             if (a == node) {
                 inside = 1;
                 break;
@@ -52651,7 +53588,7 @@ static void dom_audio_branch(const char *tag,
         if (nx < 0)
             break;
         inside = 0;
-        for (a = nx; a > 0; a = dom_nodes[a].parent)
+        for (a = nx; a > 0; a = dom_flat_parent(a))
             if (a == node) {
                 inside = 1;
                 break;
@@ -60418,7 +61355,7 @@ static void dom_svg_branch(const u8 *s, int p, int tend,
         if (nx < 0)
             break;
         inside = 0;
-        for (a = nx; a > 0; a = dom_nodes[a].parent)
+        for (a = nx; a > 0; a = dom_flat_parent(a))
             if (a == node) {
                 inside = 1;
                 break;
@@ -60584,7 +61521,7 @@ static void dom_frag_parse(int parent, const char *html)
             p++;
         }
         nl = 0;
-        while (p < len && web_isalnum(s[p]) && nl < 19)
+        while (p < len && (web_isalnum(s[p]) || s[p] == '-') && nl < 19)
             name[nl++] = (char)web_lower(s[p++]);
         name[nl] = 0;
         tend = p;
@@ -60647,7 +61584,8 @@ static void dom_frag_parse(int parent, const char *html)
 void dom_html_set(int n, const char *html)
 {
     if (n <= 0 || n >= g_dom_nnodes ||
-        dom_nodes[n].tag[0] == '#')
+        (dom_nodes[n].tag[0] == '#' &&
+         !s_eq(dom_nodes[n].tag, "#shadow")))
         return;
     dom_clear_children(n);
     dom_frag_parse(n, html);
@@ -60938,13 +61876,54 @@ static void web_dom_relayout(void)
     w.ovf = 0;
     for (c = dom_nodes[0].child0; c >= 0;
          c = dom_nodes[c].nsib)
-        dom_ser_node(&w, c, 0);
+        dom_ser_node(&w, c, 0, 1);
     if (w.ovf) {
         u_puts("UI DOM relayout overflow\n");
         g_dom_relaying = 0;
         return;
     }
     dom_ser[w.len] = 0;
+    /* SHADOW-S1: pre-register shadow sheets. A shadow
+       <style> sits inside its host in the flattened
+       stream, so its rules would only take effect for
+       elements after it - but :host styles the host
+       itself, which precedes it. Registering the
+       rewritten shadow sheets first (web_parse keeps
+       them at the head of the rule table) makes :host
+       apply; the natural registration during the
+       parse still happens for cascade order. */
+    g_css_pre_n = 0;
+    if (g_shadow_n > 0) {
+        static char shbuf[45056];
+        int sn;
+        g_web_nrules = 0;
+        for (sn = 1; sn < g_dom_nnodes; sn++) {
+            int rid, tc;
+            struct dom_wr sw;
+            if (!s_eq(dom_nodes[sn].tag, "style"))
+                continue;
+            rid = dom_root_of(sn);
+            if (rid <= 0)
+                continue;
+            tc = dom_nodes[sn].child0;
+            if (tc < 0 ||
+                !s_eq(dom_nodes[tc].tag, "#text") ||
+                dom_nodes[tc].tlen > 40960)
+                continue;
+            sw.buf = shbuf;
+            sw.cap = (int)sizeof shbuf;
+            sw.len = 0;
+            sw.ovf = 0;
+            sh_rewrite_sheet(
+                &sw, dom_tpool + dom_nodes[tc].toff,
+                dom_nodes[tc].tlen, shadow_root_id(rid),
+                0);
+            if (!sw.ovf)
+                css_parse_sheet((const u8 *)shbuf,
+                                sw.len);
+        }
+        g_css_pre_n = g_web_nrules;
+    }
     g_dom_reparse = 1;
     g_dom_mode = 2;
     g_dom_track_ok = 1;
@@ -60952,6 +61931,7 @@ static void web_dom_relayout(void)
     g_dom_sp2 = 0;
     web_parse((const u8 *)dom_ser, w.len);
     g_dom_reparse = 0;
+    g_css_pre_n = 0;
     g_dom_mode = 1;
     if (!g_dom_track_ok)
         u_puts("UI DOM track lost\n");
@@ -61772,7 +62752,7 @@ static int web_tbl_tag(const u8 *s, int len, int i,
         *closing = 1;
         p++;
     }
-    while (p < len && web_isalnum(s[p]) && nl < 19)
+    while (p < len && (web_isalnum(s[p]) || s[p] == '-') && nl < 19)
         name[nl++] = (char)web_lower(s[p++]);
     name[nl] = 0;
     *name_from = p;
@@ -66631,7 +67611,12 @@ static void web_parse(const u8 *s, int len)
     g_web_mgn_join = 0;
     g_web_mgn_thru = 0;
     g_web_extcss = 0;
-    g_web_nrules = 0;
+    /* SHADOW-S1: a relayout reparse keeps the
+       pre-registered shadow-sheet rules at the head
+       of the table; the parse re-registers them at
+       their natural position too (duplicates are
+       harmless, order for ties is the natural one) */
+    g_web_nrules = g_dom_reparse ? g_css_pre_n : 0;
     g_pop_nbd = 0; /* POP-S1: ::backdrop rules per parse */
     g_web_nkfs = 0; /* ANIMAPI-S1: sheets re-register */
     if (!g_dom_reparse)
@@ -66707,6 +67692,9 @@ static void web_parse(const u8 *s, int len)
         /* POP-S1: a fresh page has an empty top layer */
         g_pop_n = 0;
         g_pop_nret = 0;
+        /* SHADOW-S1: and no shadow roots */
+        g_shadow_n = 0;
+        g_shadow_seq = 0;
     }
     g_web_abs_depth = 0;
     g_web_fixed_depth = 0;
@@ -66808,7 +67796,7 @@ static void web_parse(const u8 *s, int len)
                 closing = 1;
                 p++;
             }
-            while (p < len && web_isalnum(s[p]) && nl < 19)
+            while (p < len && (web_isalnum(s[p]) || s[p] == '-') && nl < 19)
                 name[nl++] = (char)web_lower(s[p++]);
             name[nl] = 0;
             tend = p;
@@ -70094,6 +71082,10 @@ static struct web_live_ent web_live_ents[] = {
     LEC(dom_tpool, g_dom_tlen),
     LEC(dom_cons_text, g_dom_ncons),
     LEC(dom_cons_kind, g_dom_ncons),
+    /* SHADOW-S1: shadow registry rides the live blob
+       (the root nodes themselves are in dom_nodes) */
+    LE(g_shadow_n), LE(g_shadow_seq),
+    LEC(g_shadow, g_shadow_n),
 };
 #define WEB_LIVE_NENT \
     (int)(sizeof(web_live_ents) / sizeof(web_live_ents[0]))
