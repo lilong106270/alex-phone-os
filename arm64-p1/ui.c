@@ -21854,6 +21854,17 @@ static char g_web_addr[WEB_URL_MAX]; /* address-bar text (last
                                         attempted URL) */
 static char g_web_hist[WEB_HIST_MAX][WEB_URL_MAX];
 static int g_web_hist_n, g_web_hist_i;
+/* NAV-S1: per-entry same-document flag, parallel to the
+   session stack: 1 when the entry was committed inside
+   the currently loaded document (pushState / intercepted
+   navigate / hash), so toolbar traversal to it can be
+   offered to the page instead of reloading. Cross-
+   document entries (and every entry after a reload of
+   another document) carry 0. */
+static int g_web_hist_samedoc[WEB_HIST_MAX];
+/* NAV-S1 view transition: while held, relayouts compute
+   but do not repaint - the blend owns the page area */
+static int g_vt_hold;
 /* HIST-S1: the persistent visit history and the bookmark
    list - the session stack above only lives for this
    boot's back/forward; these two tables are the record
@@ -21916,6 +21927,7 @@ static int g_web_list_off; /* list view scroll, px */
 #define WEB_TAB_MAX 6
 struct web_tab {
     char hist[WEB_HIST_MAX][WEB_URL_MAX];
+    int hist_samedoc[WEB_HIST_MAX]; /* NAV-S1 */
     int hist_n, hist_i;
     char url[WEB_URL_MAX];
     char addr[WEB_URL_MAX];
@@ -22474,6 +22486,11 @@ extern int sw_nav_intercept(const char *url);
 extern void sw_load_all(void);
 extern void js_sw_drain(void);
 extern int js_take_nav(char *out, int cap);
+/* NAV-S1: navigation/view-transition engine (nav.c) */
+extern int nav_offer_link(const char *url);
+extern int nav_offer_traverse(int idx);
+extern int nav_take_pending(char *url, int cap, int *index);
+static int nav_pending_consume(void);
 /* JS-S2: dispatch a tap as a DOM click event (bubbling)
    on a retained-tree node */
 extern void js_dom_click(int node);
@@ -51577,6 +51594,49 @@ int dom_computed(int n, const char *prop, char *buf,
         if (!spec[0])
             return cs_str(buf, cap, "none");
         return cs_str(buf, cap, spec);
+    } else if (s_eq(prop, "view-transition-name") ||
+               s_eq(prop, "view-transition-class")) {
+        /* NAV-S1: read from the inline style only
+           (stylesheet-sourced names are not computed -
+           stated subset); default "none" */
+        char inl[512];
+        const char *p;
+        int pl = 0;
+        while (prop[pl])
+            pl++;
+        if (dom_get_attr(n, "style", inl,
+                         (int)sizeof inl) < 0)
+            return cs_str(buf, cap, "none");
+        for (p = inl; *p; p++) {
+            const char *q = p;
+            int k = 0;
+            while (*q == ' ' || *q == '\t')
+                q++;
+            while (k < pl && q[k] == prop[k])
+                k++;
+            if (k == pl) {
+                const char *v = q + pl;
+                int o = 0;
+                while (*v == ' ' || *v == '\t')
+                    v++;
+                if (*v != ':')
+                    continue;
+                v++;
+                while (*v == ' ' || *v == '\t')
+                    v++;
+                while (*v && *v != ';' && o < cap - 1)
+                    buf[o++] = *v++;
+                while (o > 0 && buf[o - 1] == ' ')
+                    o--;
+                buf[o] = 0;
+                return o ? 0 : cs_str(buf, cap, "none");
+            }
+            while (*p && *p != ';')
+                p++;
+            if (!*p)
+                break;
+        }
+        return cs_str(buf, cap, "none");
     } else {
         return -1;
     }
@@ -60371,7 +60431,7 @@ static void web_dom_relayout(void)
     if (g_web_state == 1) {
         if (!g_dom_quiet)
             web_dump_text();
-        if (g_state == STATE_APP &&
+        if (!g_vt_hold && g_state == STATE_APP &&
             app_at(g_app)->page == 25) {
             draw_browser();
             present();
@@ -68764,6 +68824,8 @@ static int web_js_load(void)
             continue;
         js_eval_script(web_script_pool + sc->off, sc->len,
                        sc->ext ? sc->url : "inline");
+        if (nav_pending_consume())
+            return 1;
         if (js_take_nav(nav, (int)sizeof(nav))) {
             js_end_page();
             if (g_js_hops >= 5) {
@@ -68797,6 +68859,7 @@ static void web_submit_nav(const char *form_url)
         ;
     if (n < WEB_HIST_MAX) {
         web_scopy(g_web_hist[n], form_url, WEB_URL_MAX);
+        g_web_hist_samedoc[n] = 0; /* NAV-S1 */
         g_web_hist_n = n + 1;
         g_web_hist_i = n;
     }
@@ -69483,8 +69546,10 @@ static void web_tab_clear(int i)
 {
     struct web_tab *T = &g_web_tabs[i];
     int k;
-    for (k = 0; k < WEB_HIST_MAX; k++)
+    for (k = 0; k < WEB_HIST_MAX; k++) {
         T->hist[k][0] = 0;
+        T->hist_samedoc[k] = 0;
+    }
     T->hist_n = 0;
     T->hist_i = 0;
     T->url[0] = 0;
@@ -69503,8 +69568,10 @@ static void web_tab_save(int i)
 {
     struct web_tab *T = &g_web_tabs[i];
     int k;
-    for (k = 0; k < WEB_HIST_MAX; k++)
+    for (k = 0; k < WEB_HIST_MAX; k++) {
         web_scopy(T->hist[k], g_web_hist[k], WEB_URL_MAX);
+        T->hist_samedoc[k] = g_web_hist_samedoc[k];
+    }
     T->hist_n = g_web_hist_n;
     T->hist_i = g_web_hist_i;
     web_scopy(T->url, g_web_url, WEB_URL_MAX);
@@ -69521,8 +69588,10 @@ static void web_tab_restore(int i)
 {
     struct web_tab *T = &g_web_tabs[i];
     int k;
-    for (k = 0; k < WEB_HIST_MAX; k++)
+    for (k = 0; k < WEB_HIST_MAX; k++) {
         web_scopy(g_web_hist[k], T->hist[k], WEB_URL_MAX);
+        g_web_hist_samedoc[k] = T->hist_samedoc[k];
+    }
     g_web_hist_n = T->hist_n;
     g_web_hist_i = T->hist_i;
     web_scopy(g_web_url, T->url, WEB_URL_MAX);
@@ -69536,8 +69605,10 @@ static void web_tab_dup(int d, int s)
 {
     struct web_tab *D = &g_web_tabs[d], *S = &g_web_tabs[s];
     int k;
-    for (k = 0; k < WEB_HIST_MAX; k++)
+    for (k = 0; k < WEB_HIST_MAX; k++) {
         web_scopy(D->hist[k], S->hist[k], WEB_URL_MAX);
+        D->hist_samedoc[k] = S->hist_samedoc[k];
+    }
     D->hist_n = S->hist_n;
     D->hist_i = S->hist_i;
     web_scopy(D->url, S->url, WEB_URL_MAX);
@@ -69751,12 +69822,16 @@ static void web_navigate(const char *url)
     int n = g_web_hist_n == 0 ? 0 : g_web_hist_i + 1;
     int k;
     if (n >= WEB_HIST_MAX) {
-        for (k = 0; k + 1 < WEB_HIST_MAX; k++)
+        for (k = 0; k + 1 < WEB_HIST_MAX; k++) {
             web_scopy(g_web_hist[k], g_web_hist[k + 1],
                       WEB_URL_MAX);
+            g_web_hist_samedoc[k] =
+                g_web_hist_samedoc[k + 1];
+        }
         n = WEB_HIST_MAX - 1;
     }
     web_scopy(g_web_hist[n], url, WEB_URL_MAX);
+    g_web_hist_samedoc[n] = 0; /* NAV-S1 cross-document */
     g_web_hist_n = n + 1;
     g_web_hist_i = n;
     g_web_state = 3;
@@ -69813,6 +69888,16 @@ static void web_back(void)
 {
     if (g_web_hist_i <= 0)
         return;
+    /* NAV-S1: a same-document entry is offered to the
+       page as a traverse navigate event (popstate),
+       not reloaded */
+    if (g_web_state == 1 &&
+        nav_offer_traverse(g_web_hist_i - 1)) {
+        u_puts("UI WEB nav back samedoc url=");
+        u_puts(g_web_hist[g_web_hist_i - 1]);
+        u_putc('\n');
+        return;
+    }
     g_web_hist_i--;
     u_puts("UI WEB nav back url=");
     u_puts(g_web_hist[g_web_hist_i]);
@@ -69829,6 +69914,13 @@ static void web_forward(void)
 {
     if (g_web_hist_i + 1 >= g_web_hist_n)
         return;
+    if (g_web_state == 1 &&
+        nav_offer_traverse(g_web_hist_i + 1)) {
+        u_puts("UI WEB nav fwd samedoc url=");
+        u_puts(g_web_hist[g_web_hist_i + 1]);
+        u_putc('\n');
+        return;
+    }
     g_web_hist_i++;
     u_puts("UI WEB nav fwd url=");
     u_puts(g_web_hist[g_web_hist_i]);
@@ -69839,6 +69931,212 @@ static void web_forward(void)
     web_load(g_web_hist[g_web_hist_i]);
     draw_browser();
     present();
+}
+
+/* ---------- NAV-S1 host bridge (nav.c) ---------- */
+static u32 g_vt_old[UI_W * (UI_H - WEB_TOP)]
+    __attribute__((aligned(4096)));
+static u32 g_vt_new[UI_W * (UI_H - WEB_TOP)]
+    __attribute__((aligned(4096)));
+static int g_vt_blend_marked;
+static unsigned g_nav_seq;
+
+int nav_host_hist_count(void) { return g_web_hist_n; }
+int nav_host_hist_index(void) { return g_web_hist_i; }
+void nav_host_hist_url(int i, char *out, int cap)
+{
+    if (i >= 0 && i < g_web_hist_n)
+        web_scopy(out, g_web_hist[i], cap);
+    else if (cap > 0)
+        out[0] = 0;
+}
+int nav_host_hist_samedoc(int i)
+{
+    return i >= 0 && i < WEB_HIST_MAX
+               ? g_web_hist_samedoc[i]
+               : 0;
+}
+void nav_host_hist_set(int i, const char *url, int samedoc)
+{
+    if (i < 0 || i >= WEB_HIST_MAX)
+        return;
+    web_scopy(g_web_hist[i], url, WEB_URL_MAX);
+    g_web_hist_samedoc[i] = samedoc;
+}
+void nav_host_hist_push(const char *url, int samedoc)
+{
+    int n = g_web_hist_n == 0 ? 0 : g_web_hist_i + 1;
+    int k;
+    if (n >= WEB_HIST_MAX) {
+        for (k = 0; k + 1 < WEB_HIST_MAX; k++) {
+            web_scopy(g_web_hist[k], g_web_hist[k + 1],
+                      WEB_URL_MAX);
+            g_web_hist_samedoc[k] =
+                g_web_hist_samedoc[k + 1];
+        }
+        n = WEB_HIST_MAX - 1;
+    }
+    web_scopy(g_web_hist[n], url, WEB_URL_MAX);
+    g_web_hist_samedoc[n] = samedoc;
+    g_web_hist_n = n + 1;
+    g_web_hist_i = n;
+}
+void nav_host_hist_set_index(int i)
+{
+    if (i >= 0 && i < g_web_hist_n)
+        g_web_hist_i = i;
+}
+void nav_host_set_current_url(const char *url)
+{
+    web_scopy(g_web_url, url, WEB_URL_MAX);
+    web_scopy(g_web_addr, url, WEB_URL_MAX);
+    if (!g_vt_hold && g_state == STATE_APP &&
+        app_at(g_app)->page == 25) {
+        draw_browser();
+        present();
+    }
+}
+unsigned nav_host_next_seq(void) { return ++g_nav_seq; }
+
+static void vt_capture(u32 *dst)
+{
+    int y;
+    for (y = WEB_TOP; y < UI_H; y++) {
+        u32 *d = dst + (y - WEB_TOP) * UI_W;
+        u32 *src = fb + y * UI_W;
+        int x;
+        for (x = 0; x < UI_W; x++)
+            d[x] = src[x];
+    }
+}
+void nav_host_vt_capture_old(void)
+{
+    vt_capture(g_vt_old);
+    g_vt_hold = 1;
+    g_vt_blend_marked = 0;
+    u_puts("UI NAV vt capture-old\n");
+}
+void nav_host_vt_capture_new(void)
+{
+    /* paint the mutated DOM into fb without presenting,
+       snapshot it, then put the old frame back on
+       screen for the blend */
+    draw_browser();
+    vt_capture(g_vt_new);
+    {
+        int y;
+        for (y = WEB_TOP; y < UI_H; y++) {
+            u32 *d = fb + y * UI_W;
+            u32 *src = g_vt_old + (y - WEB_TOP) * UI_W;
+            int x;
+            for (x = 0; x < UI_W; x++)
+                d[x] = src[x];
+        }
+    }
+    present();
+    u_puts("UI NAV vt capture-new\n");
+}
+void nav_host_vt_blend(int permille)
+{
+    int y;
+    if (permille < 0)
+        permille = 0;
+    if (permille > 1000)
+        permille = 1000;
+    for (y = WEB_TOP; y < UI_H; y++) {
+        u32 *d = fb + y * UI_W;
+        u32 *o = g_vt_old + (y - WEB_TOP) * UI_W;
+        u32 *nw = g_vt_new + (y - WEB_TOP) * UI_W;
+        int x;
+        for (x = 0; x < UI_W; x++) {
+            u32 a = o[x], b = nw[x];
+            u32 r = ((a >> 16) & 0xFF) +
+                    ((((b >> 16) & 0xFF) -
+                      ((a >> 16) & 0xFF)) *
+                     permille) /
+                        1000;
+            u32 g = ((a >> 8) & 0xFF) +
+                    ((((b >> 8) & 0xFF) -
+                      ((a >> 8) & 0xFF)) *
+                     permille) /
+                        1000;
+            u32 bl = (a & 0xFF) +
+                     (((b & 0xFF) - (a & 0xFF)) *
+                      permille) /
+                         1000;
+            d[x] = (r << 16) | (g << 8) | bl;
+        }
+    }
+    present();
+    if (!g_vt_blend_marked && permille > 0 &&
+        permille < 1000) {
+        g_vt_blend_marked = 1;
+        u_puts("UI NAV vt blend a=");
+        u_dec((u64)permille);
+        u_puts(" px=");
+        u_hex(fb[1200 * UI_W + 540]);
+        u_putc('\n');
+    }
+}
+void nav_host_vt_finish(void)
+{
+    if (!g_vt_hold)
+        return;
+    g_vt_hold = 0;
+    if (g_state == STATE_APP && app_at(g_app)->page == 25) {
+        draw_browser();
+        present();
+    }
+    u_puts("UI NAV vt finish\n");
+}
+/* consume a pending cross-document navigation queued by
+   nav.c; returns 1 when the host navigated */
+static int nav_pending_consume(void)
+{
+    static char url[WEB_URL_MAX];
+    int index = -1;
+    int action = nav_take_pending(url, WEB_URL_MAX, &index);
+    if (!action)
+        return 0;
+    js_end_page();
+    u_puts("UI NAV pending action=");
+    u_dec((u64)action);
+    u_puts(" url=");
+    u_puts(url);
+    u_putc('\n');
+    if (action == 1) { /* push */
+        web_navigate(url);
+    } else if (action == 2) { /* replace current entry */
+        if (g_web_hist_i >= 0 &&
+            g_web_hist_i < WEB_HIST_MAX) {
+            web_scopy(g_web_hist[g_web_hist_i], url,
+                      WEB_URL_MAX);
+            g_web_hist_samedoc[g_web_hist_i] = 0;
+        }
+        g_web_state = 3;
+        draw_browser();
+        present();
+        web_load(url);
+        draw_browser();
+        present();
+    } else if (action == 3) { /* traverse cross-doc */
+        if (index >= 0 && index < g_web_hist_n)
+            g_web_hist_i = index;
+        g_web_state = 3;
+        draw_browser();
+        present();
+        web_load(url);
+        draw_browser();
+        present();
+    } else { /* reload */
+        g_web_state = 3;
+        draw_browser();
+        present();
+        web_load(url);
+        draw_browser();
+        present();
+    }
+    return 1;
 }
 
 /* ---------- browser rendering / input ---------- */
@@ -78938,6 +79236,8 @@ static void web_field_tap(int fi)
 static int web_js_nav_pending(void)
 {
     static char nav[WEB_URL_MAX], tgt[WEB_URL_MAX];
+    if (nav_pending_consume())
+        return 1;
     if (!js_take_nav(nav, (int)sizeof nav))
         return 0;
     js_end_page();
@@ -79366,6 +79666,16 @@ static void web_hit(int tx, int ty)
                 u_puts(" url=");
                 u_puts(g_web_links[li]);
                 u_putc('\n');
+                /* NAV-S1: same-origin link clicks are
+                   offered to the navigate event first;
+                   intercepted/prevented stays in-page */
+                if (nav_offer_link(g_web_links[li])) {
+                    draw_browser();
+                    present();
+                    return;
+                }
+                if (nav_pending_consume())
+                    return;
                 web_navigate(g_web_links[li]);
                 return;
             }
@@ -87668,6 +87978,10 @@ void ui_main(const void *dtb_ptr)
             ws_pump();
             pwa_host_poll(); /* PWA-S1 manifest judging */
             js_tick();
+            if (nav_pending_consume()) {
+                /* cross-document navigation queued by
+                   the Navigation API */
+            }
             /* GIFANIM-S1: advance animated GIF frames
                on the same main-loop pump (pauses with
                the browser, like the script timers) */

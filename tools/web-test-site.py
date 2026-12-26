@@ -30076,6 +30076,350 @@ TEMPORAL_DEMO_PAGE = """<!DOCTYPE html>
 </script></body></html>
 """
 
+
+# NAV-S1 fixture: /nav.html checks (markers NAV name=ok),
+# /nav-demo.html video demo, /nav2.html cross-document
+# target.
+NAV_PAGE_JS = """
+function log(s) { console.log("NAV " + s); }
+function ck(n, c) { log(n + "=" + (c ? "ok" : "FAIL")); }
+var order = [];
+var cecCount = 0, popStates = [], hashEvents = [];
+var navErrCount = 0, navOkCount = 0, lastDest = null;
+var lastSignal = null;
+navigation.addEventListener("currententrychange",
+  function (e) { cecCount++; order.push("cec"); });
+navigation.addEventListener("navigatesuccess",
+  function () { navOkCount++; order.push("success"); });
+navigation.addEventListener("navigateerror",
+  function () { navErrCount++; order.push("error"); });
+window.addEventListener("popstate", function (e) {
+  popStates.push(e.state);
+  log("popstate state=" + JSON.stringify(e.state));
+});
+window.addEventListener("hashchange", function (e) {
+  hashEvents.push(e.newURL);
+});
+navigation.addEventListener("navigate", function (e) {
+  order.push("navigate");
+  lastDest = e.destination;
+  lastSignal = e.signal;
+  var u = e.destination.url;
+  if (u.indexOf("/nav-spa") >= 0) {
+    e.intercept({ handler: function () {
+      order.push("handler");
+      document.getElementById("out").textContent =
+        "SPA PAGE";
+    }});
+  } else if (u.indexOf("/nav-link") >= 0) {
+    e.intercept({ handler: function () {
+      document.getElementById("out").textContent =
+        "LINK PAGE";
+      log("link=ok user=" + e.userInitiated);
+    }});
+  } else if (u.indexOf("/nav-blocked") >= 0) {
+    e.preventDefault();
+  } else if (u.indexOf("/nav-slow") >= 0) {
+    e.intercept({ handler: function () {
+      return new Promise(function (res) {
+        window.__releaseSlow = res;
+      });
+    }});
+  } else if (u.indexOf("/nav-fast") >= 0) {
+    e.intercept({ handler: function () {} });
+  }
+});
+(async function () {
+try {
+  ck("api", typeof navigation === "object" &&
+    typeof navigation.navigate === "function" &&
+    typeof navigation.back === "function" &&
+    typeof navigation.forward === "function" &&
+    typeof navigation.traverseTo === "function" &&
+    typeof history === "object" &&
+    typeof history.pushState === "function" &&
+    typeof document.startViewTransition ===
+      "function" &&
+    document.activeViewTransition === null &&
+    navigation.currentEntry.url.indexOf("/nav.html") >= 0 &&
+    navigation.entries().length === history.length &&
+    typeof navigation.canGoBack === "boolean");
+  var len0 = history.length;
+  var cec0 = cecCount;
+  history.pushState({ n: 1 }, "", "/nav.html?a=1");
+  ck("pushstate", location.href.indexOf("a=1") >= 0 &&
+    history.state.n === 1 &&
+    navigation.currentEntry.getState().n === 1 &&
+    history.length === len0 + 1 && cecCount > cec0);
+  var key1 = navigation.currentEntry.key;
+  var id1 = navigation.currentEntry.id;
+  history.replaceState({ n: 2 }, "", "/nav.html?a=2");
+  ck("replacestate", location.href.indexOf("a=2") >= 0 &&
+    history.state.n === 2 &&
+    history.length === len0 + 1 &&
+    navigation.currentEntry.key === key1 &&
+    navigation.currentEntry.id !== id1);
+  var secErr = "";
+  try {
+    history.pushState({}, "",
+      "https://example.com/x");
+  } catch (e) { secErr = e.name; }
+  ck("pushstate-xorigin", secErr === "SecurityError" &&
+    location.href.indexOf("a=2") >= 0);
+  order = [];
+  var r1 = navigation.navigate("/nav-spa",
+    { state: { s: 3 } });
+  await r1.committed;
+  await r1.finished;
+  ck("navigate-intercept",
+    location.href.indexOf("/nav-spa") >= 0 &&
+    document.getElementById("out").textContent ===
+      "SPA PAGE" &&
+    history.state.s === 3 &&
+    lastDest && lastDest.sameDocument === true &&
+    lastDest.url.indexOf("/nav-spa") >= 0 &&
+    lastDest.key === "" && lastDest.id === "" &&
+    lastDest.index === navigation.currentEntry.index);
+  ck("event-order",
+    order.indexOf("navigate") >= 0 &&
+    order.indexOf("navigate") <
+      order.indexOf("cec") &&
+    order.indexOf("cec") < order.indexOf("handler") &&
+    order.indexOf("handler") <
+      order.indexOf("success"));
+  var pops0 = popStates.length;
+  await navigation.back().finished;
+  ck("back-traverse",
+    location.href.indexOf("a=2") >= 0 &&
+    popStates.length === pops0 + 1 &&
+    popStates[popStates.length - 1].n === 2 &&
+    navigation.canGoForward === true);
+  await navigation.forward().finished;
+  ck("forward-traverse",
+    location.href.indexOf("/nav-spa") >= 0 &&
+    history.state.s === 3);
+  var hash0 = hashEvents.length;
+  await navigation.navigate("#frag").finished;
+  ck("hash-navigate",
+    location.href.indexOf("#frag") >= 0 &&
+    hashEvents.length === hash0 + 1);
+  await navigation.back().finished;
+  ck("hash-back",
+    location.href.indexOf("#frag") < 0 &&
+    hashEvents.length === hash0 + 2);
+  var err0 = navErrCount;
+  var blockedName = "";
+  try {
+    await navigation.navigate("/nav-blocked").finished;
+  } catch (e) { blockedName = e.name; }
+  ck("prevent-default", blockedName === "AbortError" &&
+    navErrCount === err0 + 1 &&
+    location.href.indexOf("/nav-spa") >= 0);
+  var a2key = navigation.entries()
+    [navigation.currentEntry.index - 1].key;
+  await navigation.traverseTo(a2key).finished;
+  ck("traverse-to", location.href.indexOf("a=2") >= 0);
+  var cec1 = cecCount;
+  navigation.updateCurrentEntry({ state: { u: 9 } });
+  ck("update-current", history.state.u === 9 &&
+    cecCount > cec1);
+  history.scrollRestoration = "manual";
+  var sr1 = history.scrollRestoration;
+  history.scrollRestoration = "bogus";
+  ck("scroll-restoration", sr1 === "manual" &&
+    history.scrollRestoration === "manual");
+  history.scrollRestoration = "auto";
+  /* supersede: slow intercepted nav aborted by fast */
+  var slow = navigation.navigate("/nav-slow");
+  var slowSignal = lastSignal;
+  var slowName = "";
+  var slowDone = slow.finished.catch(function (e) {
+    slowName = e.name;
+  });
+  await navigation.navigate("/nav-fast").finished;
+  await slowDone;
+  ck("supersede", slowName === "AbortError" &&
+    slowSignal.aborted === true &&
+    location.href.indexOf("/nav-fast") >= 0);
+  if (window.__releaseSlow) window.__releaseSlow();
+  /* at the newest entry forward() rejects, and an
+     unknown traverseTo key rejects (traversing to the
+     initial cross-document entry would reload) */
+  var backName = "", unkName = "";
+  try {
+    await navigation.forward().finished;
+  } catch (e) { backName = e.name; }
+  try {
+    await navigation.traverseTo("no-such-key").finished;
+  } catch (e) { unkName = e.name; }
+  ck("back-at-start", backName === "InvalidStateError" &&
+    unkName === "InvalidStateError" &&
+    navigation.canGoForward === false &&
+    navigation.canGoBack === true);
+  /* view transition: basic flow + order */
+  var box = document.getElementById("box");
+  var vtOrder = [];
+  var vt = document.startViewTransition(function () {
+    box.style.backgroundColor = "#c02040";
+    document.getElementById("out").textContent =
+      "VT PAGE";
+  });
+  var vtActive = document.activeViewTransition === vt;
+  vt.ready.then(function () { vtOrder.push("ready"); });
+  vt.updateCallbackDone.then(function () {
+    vtOrder.push("update");
+  });
+  await vt.finished;
+  vtOrder.push("finished");
+  ck("vt-basic", vtActive &&
+    document.activeViewTransition === null &&
+    vtOrder.indexOf("update") >= 0 &&
+    vtOrder.indexOf("ready") >= 0 &&
+    vtOrder.indexOf("finished") ===
+      vtOrder.length - 1 &&
+    box.style.backgroundColor !== "");
+  /* skipTransition: ready rejects, update still runs */
+  var skipRan = false, skipReadyName = "";
+  var vt2 = document.startViewTransition(function () {
+    skipRan = true;
+    box.style.backgroundColor = "#20c040";
+  });
+  vt2.ready.catch(function (e) {
+    skipReadyName = e.name;
+  });
+  vt2.skipTransition();
+  await vt2.finished;
+  ck("vt-skip", skipRan &&
+    skipReadyName === "AbortError");
+  /* types */
+  var vt3 = document.startViewTransition({
+    update: function () {
+      box.style.backgroundColor = "#4020c0";
+    },
+    types: ["slide"]
+  });
+  var typesOk = vt3.types.has("slide") &&
+    vt3.types.size === 1;
+  vt3.types.add("fade");
+  typesOk = typesOk && vt3.types.size === 2 &&
+    vt3.types.delete("slide") &&
+    !vt3.types.has("slide");
+  await vt3.finished;
+  ck("vt-types", typesOk);
+  /* update throws: all three reject */
+  var vt4 = document.startViewTransition(function () {
+    throw new Error("vtboom");
+  });
+  var vt4names = [];
+  vt4.ready.catch(function (e) {
+    vt4names.push(e.message);
+  });
+  vt4.updateCallbackDone.catch(function (e) {
+    vt4names.push(e.message);
+  });
+  try { await vt4.finished; }
+  catch (e) { vt4names.push(e.message); }
+  ck("vt-update-throw", vt4names.length === 3 &&
+    vt4names[0] === "vtboom");
+  /* view-transition-name style surface */
+  box.style.viewTransitionName = "hero";
+  box.style.viewTransitionClass = "card";
+  var cs = getComputedStyle(box);
+  var cs2 = getComputedStyle(
+    document.getElementById("out"));
+  ck("vt-name", box.style.viewTransitionName ===
+      "hero" &&
+    box.style.viewTransitionClass === "card" &&
+    cs.viewTransitionName === "hero" &&
+    cs2.viewTransitionName === "none");
+  /* dispose on truncation past the 10-entry cap */
+  var disposed = false;
+  navigation.currentEntry.addEventListener("dispose",
+    function () { disposed = true; });
+  for (var i = 0; i < 12; i++)
+    history.pushState({ d: i }, "",
+      "/nav.html?d=" + i);
+  ck("dispose", disposed &&
+    navigation.entries().length === 10 &&
+    location.href.indexOf("d=11") >= 0);
+  log("done=ok");
+} catch (e) {
+  log("fatal=" + (e && e.message ? e.message : e));
+}
+})();
+"""
+NAV_DEMO_JS = """
+function show(t) {
+  document.getElementById("out").textContent = t;
+}
+var box = document.getElementById("box");
+var routes = {
+  "/demo-home": ["HOME PAGE", "#2040c0"],
+  "/demo-about": ["ABOUT PAGE", "#c02040"],
+  "/demo-settings": ["SETTINGS PAGE", "#20a040"]
+};
+navigation.addEventListener("navigate", function (e) {
+  var u = e.destination.url;
+  for (var k in routes) {
+    if (u.indexOf(k) >= 0) {
+      (function (r, key) {
+        e.intercept({ handler: function () {
+          document.startViewTransition(function () {
+            show(r[0]);
+            box.style.backgroundColor = r[1];
+          });
+          console.log("NAVDEMO route " + key);
+        }});
+      })(routes[k], k);
+    }
+  }
+});
+window.addEventListener("popstate", function () {
+  console.log("NAVDEMO popstate " + location.href);
+});
+console.log("NAVDEMO ready");
+"""
+NAV_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Nav Page</title></head>
+<body>
+<h1>NAV DEMO</h1>
+<div id="box" style="height:600px;background-color:#2040c0">
+</div>
+<p id="out">waiting</p>
+<p><a id="spa-link" href="/nav-link">Open Link Page</a></p>
+<script>
+""" + NAV_PAGE_JS + """
+</script></body></html>
+"""
+NAV_DEMO_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Nav Demo</title></head>
+<body>
+<h1>NAV DEMO</h1>
+<div id="box" style="height:600px;background-color:#2040c0">
+</div>
+<p id="out">HOME PAGE</p>
+<p><a href="/demo-home">Home Route</a></p>
+<p><a href="/demo-about">About Route</a></p>
+<p><a href="/demo-settings">Settings Route</a></p>
+<script>
+""" + NAV_DEMO_JS + """
+</script></body></html>
+"""
+NAV2_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>Nav Two</title></head>
+<body>
+<h1>NAV TWO</h1>
+<p id="out">second document</p>
+<script>
+console.log("NAV2 loaded=ok len=" + history.length +
+  " canBack=" + navigation.canGoBack +
+  " url=" + navigation.currentEntry.url);
+</script></body></html>
+"""
+
 EXIF_JPGS = {
     "/exif1.jpg": base64.b64decode("/9j/4QAiRXhpZgAASUkqAAgAAAABABIBAwABAAAAAQAAAAAAAAD/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAgADADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyKiiivyI/0YCvaq8Vr2quev0P4Q+mx/zI/wDua/8AdcKKKK5z+ET5fooor/Vg/oUK/U6vyxr9Tq/gv6bv/Mi/7mv/AHXP0jw+/wCYn/tz/wBuCiiiv4LP0g//2Q=="),
     "/exif2.jpg": base64.b64decode("/9j/4QAiRXhpZgAASUkqAAgAAAABABIBAwABAAAAAgAAAAAAAAD/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAgADADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyKiiivyI/0YCvaq8Vr2quev0P4Q+mx/zI/wDua/8AdcKKKK5z+ET5fooor/Vg/oUK/U6vyxr9Tq/gv6bv/Mi/7mv/AHXP0jw+/wCYn/tz/wBuCiiiv4LP0g//2Q=="),
@@ -48087,6 +48431,9 @@ ROUTES = {
     "/temporal.html": (200, TEMPORAL_PAGE),
     "/temporal-demo.html": (200, TEMPORAL_DEMO_PAGE),
     "/temporal-worker.js": (200, TEMPORAL_WORKER_JS),
+    "/nav.html": (200, NAV_PAGE),
+    "/nav-demo.html": (200, NAV_DEMO_PAGE),
+    "/nav2.html": (200, NAV2_PAGE),
     "/bgsync-demo.html": (200, BGSYNC_DEMO_PAGE),
     "/rtcmedia.html": (200, RTCMEDIA_PAGE),
     "/rtcmedia-demo.html": (200, RTCMEDIA_DEMO),

@@ -1704,6 +1704,8 @@ JS_CS_GETTER(transform, "transform")
 JS_CS_GETTER(transform_origin, "transform-origin")
 JS_CS_GETTER(animation, "animation")
 JS_CS_GETTER(transition, "transition")
+/* NAV-S1 */
+JS_CS_GETTER(view_transition_name, "view-transition-name")
 
 static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("color", js_cs_color_get, js_noop_set),
@@ -1770,6 +1772,10 @@ static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("animation", js_cs_animation_get,
                    js_noop_set),
     JS_CGETSET_DEF("transition", js_cs_transition_get,
+                   js_noop_set),
+    /* NAV-S1 */
+    JS_CGETSET_DEF("viewTransitionName",
+                   js_cs_view_transition_name_get,
                    js_noop_set),
     JS_CFUNC_DEF("getPropertyValue", 1, js_cs_getprop),
 };
@@ -2352,6 +2358,13 @@ extern void *sensor_live_table(int *size);
 extern void crypto_install(JSContext *ctx, const char *url);
 /* TEMPORAL-S1: Temporal API subset (temporal.c) */
 extern void temporal_install(JSContext *ctx);
+/* NAV-S1: Navigation API + View Transitions (nav.c) */
+extern void nav_install(JSContext *ctx, JSRuntime *rt,
+                        JSValue glob, const char *url);
+extern void nav_tick(void);
+extern void nav_end_page(void);
+extern void *nav_live_table(int *size);
+extern const char *nav_current_url(void);
 /* PWA-S1: manifest/install JS surface (pwa.c) */
 extern void pwa_install(JSContext *ctx, JSValue glob);
 extern void pwa_tick(void);
@@ -9028,6 +9041,9 @@ JS_ST_PAIR(transform, "transform")
 JS_ST_PAIR(transform_origin, "transform-origin")
 JS_ST_PAIR(animation, "animation")
 JS_ST_PAIR(transition, "transition")
+/* NAV-S1 */
+JS_ST_PAIR(view_transition_name, "view-transition-name")
+JS_ST_PAIR(view_transition_class, "view-transition-class")
 
 static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("display", js_st_display_get,
@@ -9103,6 +9119,13 @@ static const JSCFunctionListEntry js_st_proto_funcs[] = {
                    js_st_animation_set),
     JS_CGETSET_DEF("transition", js_st_transition_get,
                    js_st_transition_set),
+    /* NAV-S1 */
+    JS_CGETSET_DEF("viewTransitionName",
+                   js_st_view_transition_name_get,
+                   js_st_view_transition_name_set),
+    JS_CGETSET_DEF("viewTransitionClass",
+                   js_st_view_transition_class_get,
+                   js_st_view_transition_class_set),
     /* HOUDINI-S1 */
     JS_CFUNC_DEF("setProperty", 2, js_st_set_property),
     JS_CFUNC_DEF("getPropertyValue", 1,
@@ -21297,8 +21320,12 @@ static void fa_install(JSContext *ctx, JSValue glob,
 /* ---------- location / document ---------- */
 static JSValue js_loc_get(JSContext *ctx, JSValueConst this_val)
 {
+    const char *u;
     (void)this_val;
-    return JS_NewString(ctx, g_js_url);
+    /* NAV-S1: same-document commits move the URL ahead
+       of the loaded document */
+    u = nav_current_url();
+    return JS_NewString(ctx, u ? u : g_js_url);
 }
 
 static JSValue js_loc_set(JSContext *ctx, JSValueConst this_val,
@@ -21323,10 +21350,12 @@ static JSValue js_loc_part_get(JSContext *ctx,
                                JSValueConst this_val,
                                int magic)
 {
-    const char *u = g_js_url, *p, *auth, *path;
+    const char *u = nav_current_url(), *p, *auth, *path;
     char buf[JS_URL_MAX];
     int n;
     (void)this_val;
+    if (!u)
+        u = g_js_url;
     p = strstr(u, "://");
     if (!p)
         return JS_NewString(ctx, "");
@@ -21702,6 +21731,10 @@ static void js_install_globals(JSContext *ctx)
         crypto_install(ctx, g_js_url);
         /* TEMPORAL-S1: Temporal (lazy) */
         temporal_install(ctx);
+        /* NAV-S1: navigation/history + view transitions
+           (installs last: its window listener wrap chains
+           over every earlier registry) */
+        nav_install(ctx, g_rt, glob, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -23139,6 +23172,7 @@ void js_end_page(void)
         record_end_page(); /* RECORD-S1 */
         bgsync_end_page(); /* BGSYNC-S1 */
         sensor_end_page(); /* SENSOR-S1 */
+        nav_end_page(); /* NAV-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -23241,6 +23275,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* RECORD-S1 table, filled at first save */
     { 0, 0 }, /* BGSYNC-S1 table, filled at first save */
     { 0, 0 }, /* SENSOR-S1 table, filled at first save */
+    { 0, 0 }, /* NAV-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -23255,109 +23290,114 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 static int js_live_total(void)
 {
     int i, off = 0;
-    /* Fill offsets count from the end: -1 SENSOR-S1,
-       -2 BGSYNC-S1, -3 RECORD-S1, -4 is the FILEAPI-S1
-       static entry, -5 SERIAL-S1, and so on.  (FILEAPI-S1 once
+    /* Fill offsets count from the end: -1 NAV-S1,
+       -2 SENSOR-S1, -3 BGSYNC-S1, -4 RECORD-S1, -5 is
+       the FILEAPI-S1 static entry, -6 SERIAL-S1, and so
+       on.  (FILEAPI-S1 once
        appended its entry without shifting these
        offsets, so every table landed one slot off and
        speech was never saved; appends shift every
        offset.) */
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            sensor_live_table(
+            nav_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            bgsync_live_table(
+            sensor_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            record_live_table(
+            bgsync_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
-    if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
-        js_live_ents[JS_LIVE_NENT - 5].ptr =
-            serial_live_table(
-                &js_live_ents[JS_LIVE_NENT - 5].size);
+    if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
+        js_live_ents[JS_LIVE_NENT - 4].ptr =
+            record_live_table(
+                &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            midi_live_table(
+            serial_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            speech_live_table(
+            midi_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            msession_live_table(
+            speech_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            pay_live_table(
+            webusb_live_table(
                 &js_live_ents[JS_LIVE_NENT - 10].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            cred_live_table(
+            pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
         js_live_ents[JS_LIVE_NENT - 13].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
         js_live_ents[JS_LIVE_NENT - 14].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 14].size);
     if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
         js_live_ents[JS_LIVE_NENT - 15].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 15].size);
     if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
         js_live_ents[JS_LIVE_NENT - 16].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 16].size);
     if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
         js_live_ents[JS_LIVE_NENT - 17].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 17].size);
     if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
         js_live_ents[JS_LIVE_NENT - 18].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 18].size);
     if (!js_live_ents[JS_LIVE_NENT - 19].ptr)
         js_live_ents[JS_LIVE_NENT - 19].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 19].size);
     if (!js_live_ents[JS_LIVE_NENT - 20].ptr)
         js_live_ents[JS_LIVE_NENT - 20].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 20].size);
     if (!js_live_ents[JS_LIVE_NENT - 21].ptr)
         js_live_ents[JS_LIVE_NENT - 21].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 21].size);
     if (!js_live_ents[JS_LIVE_NENT - 22].ptr)
         js_live_ents[JS_LIVE_NENT - 22].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 22].size);
     if (!js_live_ents[JS_LIVE_NENT - 23].ptr)
         js_live_ents[JS_LIVE_NENT - 23].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 23].size);
     if (!js_live_ents[JS_LIVE_NENT - 24].ptr)
         js_live_ents[JS_LIVE_NENT - 24].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 24].size);
     if (!js_live_ents[JS_LIVE_NENT - 25].ptr)
         js_live_ents[JS_LIVE_NENT - 25].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 25].size);
+    if (!js_live_ents[JS_LIVE_NENT - 26].ptr)
+        js_live_ents[JS_LIVE_NENT - 26].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 26].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -23701,6 +23741,8 @@ void js_tick(void)
     bgsync_tick();
     /* SENSOR-S1: generic sensor readings */
     sensor_tick();
+    /* NAV-S1: toolbar traverse + view transition pump */
+    nav_tick();
     /* RTC-S3: push MediaStream frames to <video> */
     {
         static unsigned char rgba[640 * 480 * 4];
