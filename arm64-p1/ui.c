@@ -28160,11 +28160,94 @@ have_tunnel:
 /* scheme dispatch shared by page loads and image fetches:
    http keeps the pre-TLS-S1 proxy path untouched, https
    goes end-to-end through tls_https_get */
+/* ================= PERF-S1 host recorder =================
+   Navigation stamps + serial subresource fetch records
+   for perf.c (Performance API). web_load_m arms the
+   recorder at navigation start; the document fetch and
+   its redirect hops are excluded from the resource list
+   (g_perf_doc_pending until the document response lands,
+   they are the navigation entry). Every later serial
+   web_fetch_once during the load (css/img/script/media)
+   is recorded with true start/end/status/body bytes.
+   The https concurrent engine batches bypass
+   web_fetch_once and are not recorded (stated in
+   perf.c). perf_install consumes the navigation stamp
+   once; the resource list resets at the next load. */
+#define PERF_REC_MAX 64
+static int g_perf_recording;
+static int g_perf_doc_pending;
+static int g_perf_nav_valid;
+static u64 g_perf_nav_start, g_perf_fetch_end;
+static int g_perf_redirects, g_perf_doc_bytes;
+static char g_perf_nav_url[WEB_URL_MAX];
+static struct {
+    char url[WEB_URL_MAX];
+    u64 start_ms, end_ms;
+    int status, bytes;
+} g_perf_res[PERF_REC_MAX];
+static int g_perf_res_n;
+
+int js_host_perf_nav(u64 *start_ms, u64 *fetch_end_ms,
+                     int *redirects, int *doc_bytes,
+                     char *url, int urlcap)
+{
+    int i;
+    if (!g_perf_nav_valid)
+        return 0;
+    g_perf_nav_valid = 0;
+    *start_ms = g_perf_nav_start;
+    *fetch_end_ms = g_perf_fetch_end;
+    *redirects = g_perf_redirects;
+    *doc_bytes = g_perf_doc_bytes;
+    for (i = 0; g_perf_nav_url[i] && i < urlcap - 1; i++)
+        url[i] = g_perf_nav_url[i];
+    url[i] = 0;
+    return 1;
+}
+int js_host_perf_res_count(void)
+{
+    return g_perf_res_n;
+}
+int js_host_perf_res_get(int i, char *url, int urlcap,
+                         u64 *start_ms, u64 *end_ms,
+                         int *status, int *bytes)
+{
+    int k;
+    if (i < 0 || i >= g_perf_res_n)
+        return 0;
+    for (k = 0; g_perf_res[i].url[k] && k < urlcap - 1; k++)
+        url[k] = g_perf_res[i].url[k];
+    url[k] = 0;
+    *start_ms = g_perf_res[i].start_ms;
+    *end_ms = g_perf_res[i].end_ms;
+    *status = g_perf_res[i].status;
+    *bytes = g_perf_res[i].bytes;
+    return 1;
+}
+
 static int web_fetch_once(const char *url, char *loc, int loccap)
 {
+    u64 t0 = 0;
+    int st, i;
+    if (g_perf_recording && !g_perf_doc_pending)
+        t0 = js_host_millis();
     if (web_starts_ci(url, "https://"))
-        return tls_https_get(url, loc, loccap);
-    return web_http_once(url, loc, loccap);
+        st = tls_https_get(url, loc, loccap);
+    else
+        st = web_http_once(url, loc, loccap);
+    if (t0 && g_perf_res_n < PERF_REC_MAX) {
+        struct { char url[WEB_URL_MAX]; u64 start_ms, end_ms;
+                 int status, bytes; } *r =
+            (void *)&g_perf_res[g_perf_res_n++];
+        for (i = 0; url[i] && i < WEB_URL_MAX - 1; i++)
+            r->url[i] = url[i];
+        r->url[i] = 0;
+        r->start_ms = t0;
+        r->end_ms = js_host_millis();
+        r->status = st;
+        r->bytes = g_http_len > 0 ? g_http_len : 0;
+    }
+    return st;
 }
 
 /* ================= SW-S1 host bridges =================
@@ -49408,6 +49491,11 @@ static void web_fetch_images(void)
 {
     int i, ok = 0, maxconn = 0, tlspeak = -1;
     u64 t0 = rd_cntpct(), freq = rd_cntfrq();
+    /* PERF-S1: image jobs run on the parallel engines,
+       which bypass web_fetch_once; record each image at
+       phase completion with true status/bytes and the
+       phase start/end stamps (stated approximation) */
+    u64 perf_t0 = js_host_millis();
     if (!freq)
         freq = 62500000;
     for (i = 0; i < g_web_nimg; i++) {
@@ -49446,6 +49534,23 @@ static void web_fetch_images(void)
     for (i = 0; i < g_web_nimg; i++) {
         struct web_img *im = &web_imgs[i];
         struct web_imgrec *rec = &web_imgrecs[i];
+        if (g_perf_recording && !g_perf_doc_pending &&
+            g_perf_res_n < PERF_REC_MAX &&
+            rec->status >= 0) {
+            int k;
+            struct { char url[WEB_URL_MAX];
+                     u64 start_ms, end_ms;
+                     int status, bytes; } *r =
+                (void *)&g_perf_res[g_perf_res_n++];
+            for (k = 0; im->url[k] &&
+                        k < WEB_URL_MAX - 1; k++)
+                r->url[k] = im->url[k];
+            r->url[k] = 0;
+            r->start_ms = perf_t0;
+            r->end_ms = js_host_millis();
+            r->status = rec->status;
+            r->bytes = rec->bytes > 0 ? rec->bytes : 0;
+        }
         u_puts("UI WEB img url=");
         u_puts(im->url);
         u_puts(" status=");
@@ -70125,6 +70230,16 @@ static void web_load_m(const char *url, int method,
     /* JS-S1: any new load ends the previous page's script
        context (its timers die with it) */
     js_end_page();
+    /* PERF-S1: arm the navigation/resource recorder */
+    g_perf_recording = 1;
+    g_perf_doc_pending = 1;
+    g_perf_nav_valid = 1;
+    g_perf_nav_start = js_host_millis();
+    g_perf_fetch_end = 0;
+    g_perf_redirects = 0;
+    g_perf_doc_bytes = 0;
+    g_perf_res_n = 0;
+    web_scopy(g_perf_nav_url, url, WEB_URL_MAX);
     web_media_reset_page(); /* MEDIA-S1 */
     /* TAB-S2: the incoming page instance gets a
        fresh identity; engine/media work from here
@@ -70208,11 +70323,18 @@ static void web_load_m(const char *url, int method,
                 g_fetch_body_len = 0;
             }
             hops++;
+            g_perf_redirects = hops;
             continue;
         }
         break;
     }
     } /* SW-S1: end of network path (st < 0) */
+    /* PERF-S1: document response landed (or SW answered);
+       subresource fetches from here are resource entries */
+    g_perf_doc_pending = 0;
+    g_perf_fetch_end = js_host_millis();
+    g_perf_doc_bytes = g_http_len > 0 ? g_http_len : 0;
+    web_scopy(g_perf_nav_url, cur, WEB_URL_MAX);
     if (st == -2)
         u_puts("UI WEB status=-2\n");
     else {

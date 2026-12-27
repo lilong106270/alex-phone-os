@@ -308,6 +308,21 @@ extern void observer_install(JSContext *ctx,
 extern void observer_tick(void);
 extern void observer_end_page(void);
 extern void *observer_live_table(int *size);
+/* PERF-S1: Performance API subset (perf.c) */
+extern void perf_install(JSContext *ctx, JSRuntime *rt,
+                         JSValue glob, const char *page_url);
+extern void perf_tick(void);
+extern void perf_end_page(void);
+extern void *perf_live_table(int *size);
+extern void perf_resource(const char *url,
+                          const char *initiator,
+                          unsigned long long start_ms,
+                          unsigned long long end_ms,
+                          unsigned long long head_ms,
+                          int status, long body_bytes,
+                          long hdr_bytes);
+extern void perf_longtask(unsigned long long start_ms,
+                          unsigned long long dur_ms);
 extern int dom_node_geom(int n, int *x, int *y, int *w,
                          int *h, int *fx);
 extern int dom_host_scroll_y(void);
@@ -12112,6 +12127,9 @@ struct js_net_req {
     int bd_kind; /* 0 text, 1 json, 2 arrayBuffer */
     int xhr_rs;  /* last readyState fired (2/3) */
     int up_started, up_done;
+    /* PERF-S1: resource timing stamps */
+    u64 perf_start, perf_head;
+    int perf_done;
 };
 static struct js_net_req g_net_reqs[JS_NET_MAXREQ];
 static int g_net_seq = 1;
@@ -13581,6 +13599,7 @@ static JSValue js_fetch_fn(JSContext *ctx,
             r->id = g_net_seq++;
             r->kind = 0;
             r->state = 1;
+            r->perf_start = js_host_millis();
             r->total = -1;
             js_scopy(r->url, resolved, JS_NET_URL_MAX);
             js_scopy(r->method, o.method,
@@ -13888,7 +13907,8 @@ static JSValue js_xhr_send(JSContext *ctx,
         return JS_UNDEFINED;
     }
     r->state = 1;
-    r->xhr_t0 = js_host_millis(); /* XHR-S1: the
+    r->xhr_t0 = js_host_millis();
+    r->perf_start = r->xhr_t0; /* XHR-S1: the
                        timeout clock starts at send() */
     /* FETCH-S2: loadstart opens the event sequence */
     js_xhr_fire(r, "loadstart", 0,
@@ -14575,6 +14595,22 @@ static struct js_net_req *js_net_by_id(int id, int *idx)
         }
     return 0;
 }
+/* PERF-S1: one resource timing entry per completed
+   fetch/XHR (end, abort and timeout drains all land
+   here; perf_done makes it once-only) */
+static void js_perf_net_done(struct js_net_req *r, int status)
+{
+    if (r->perf_done || !r->perf_start)
+        return;
+    r->perf_done = 1;
+    perf_resource(r->url,
+                  r->kind ? "xmlhttprequest" : "fetch",
+                  r->perf_start, js_host_millis(),
+                  r->perf_head,
+                  status > 0 ? status : 0,
+                  r->rlen > 0 ? r->rlen : 0,
+                  r->hdlen > 0 ? r->hdlen : 0);
+}
 void js_net_head(int id, int status, const char *hdrs,
                  int hlen, int total)
 {
@@ -14588,6 +14624,7 @@ void js_net_head(int id, int status, const char *hdrs,
     if (!r || r->head_done)
         return;
     r->head_done = 1;
+    r->perf_head = js_host_millis();
     r->status = status;
     r->total = total;
     if (hdrs && hlen > 0) {
@@ -14657,6 +14694,7 @@ void js_net_end(int id, int status)
         return;
     r->state = 3;
     r->ended = 1;
+    js_perf_net_done(r, status);
     if (status < 0)
         r->stream_err = 1;
     else
@@ -14853,6 +14891,7 @@ static void js_net_abort_drain(void)
             js_host_net_cancel(r->id);
         r->state = 3;
         r->status = -2;
+        js_perf_net_done(r, 0);
         {
             char mbuf[64];
             snprintf(mbuf, sizeof mbuf,
@@ -14894,6 +14933,7 @@ static void js_net_timeout_drain(void)
             js_host_net_cancel(r->id);
         r->state = 3;
         r->status = -4;
+        js_perf_net_done(r, 0);
         {
             char mbuf[64];
             snprintf(mbuf, sizeof mbuf,
@@ -23051,6 +23091,9 @@ static void js_install_globals(JSContext *ctx)
         /* OBSERVER-S1: Intersection/Resize/Mutation
            Observer + DOMRect */
         observer_install(ctx, g_rt, glob);
+        /* PERF-S1: Performance API (replaces the midi.c
+           performance stub; origin = navigation start) */
+        perf_install(ctx, g_rt, glob, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -24533,6 +24576,7 @@ void js_end_page(void)
         nav_end_page(); /* NAV-S1 */
         shadow_end_page(); /* SHADOW-S1 */
         observer_end_page(); /* OBSERVER-S1 */
+        perf_end_page(); /* PERF-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -24639,6 +24683,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* SHADOW-S1 table, filled at first save */
     { 0, 0 }, /* OBSERVER-S1 table, filled at first
                  save */
+    { 0, 0 }, /* PERF-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -24653,8 +24698,9 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 static int js_live_total(void)
 {
     int i, off = 0;
-    /* Fill offsets count from the end: -1 OBSERVER-S1,
-       -2 SHADOW-S1, -3 NAV-S1, -4 SENSOR-S1,
+    /* Fill offsets count from the end: -1 PERF-S1,
+       -2 OBSERVER-S1, -3 SHADOW-S1, -4 NAV-S1,
+       -5 SENSOR-S1,
        -5 BGSYNC-S1, -6 RECORD-S1, -7 is the
        FILEAPI-S1 static entry, -8 SERIAL-S1, and so
        on.  OBSERVER-S1 shifted all of them by one and
@@ -24680,112 +24726,116 @@ static int js_live_total(void)
        webgl -27.) */
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            observer_live_table(
+            perf_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            shadow_live_table(
+            observer_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            nav_live_table(
+            shadow_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            sensor_live_table(
+            nav_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            bgsync_live_table(
+            sensor_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            record_live_table(
+            bgsync_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
-    if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
-        js_live_ents[JS_LIVE_NENT - 8].ptr =
-            serial_live_table(
-                &js_live_ents[JS_LIVE_NENT - 8].size);
+    if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
+        js_live_ents[JS_LIVE_NENT - 7].ptr =
+            record_live_table(
+                &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            midi_live_table(
+            serial_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            speech_live_table(
+            midi_live_table(
                 &js_live_ents[JS_LIVE_NENT - 10].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            msession_live_table(
+            speech_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
         js_live_ents[JS_LIVE_NENT - 13].ptr =
-            pay_live_table(
+            webusb_live_table(
                 &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
         js_live_ents[JS_LIVE_NENT - 14].ptr =
-            cred_live_table(
+            pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 14].size);
     if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
         js_live_ents[JS_LIVE_NENT - 15].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 15].size);
     if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
         js_live_ents[JS_LIVE_NENT - 16].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 16].size);
     if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
         js_live_ents[JS_LIVE_NENT - 17].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 17].size);
     if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
         js_live_ents[JS_LIVE_NENT - 18].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 18].size);
     if (!js_live_ents[JS_LIVE_NENT - 19].ptr)
         js_live_ents[JS_LIVE_NENT - 19].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 19].size);
     if (!js_live_ents[JS_LIVE_NENT - 20].ptr)
         js_live_ents[JS_LIVE_NENT - 20].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 20].size);
     if (!js_live_ents[JS_LIVE_NENT - 21].ptr)
         js_live_ents[JS_LIVE_NENT - 21].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 21].size);
     if (!js_live_ents[JS_LIVE_NENT - 22].ptr)
         js_live_ents[JS_LIVE_NENT - 22].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 22].size);
     if (!js_live_ents[JS_LIVE_NENT - 23].ptr)
         js_live_ents[JS_LIVE_NENT - 23].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 23].size);
     if (!js_live_ents[JS_LIVE_NENT - 24].ptr)
         js_live_ents[JS_LIVE_NENT - 24].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 24].size);
     if (!js_live_ents[JS_LIVE_NENT - 25].ptr)
         js_live_ents[JS_LIVE_NENT - 25].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 25].size);
     if (!js_live_ents[JS_LIVE_NENT - 26].ptr)
         js_live_ents[JS_LIVE_NENT - 26].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 26].size);
     if (!js_live_ents[JS_LIVE_NENT - 27].ptr)
         js_live_ents[JS_LIVE_NENT - 27].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 27].size);
     if (!js_live_ents[JS_LIVE_NENT - 28].ptr)
         js_live_ents[JS_LIVE_NENT - 28].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 28].size);
+    if (!js_live_ents[JS_LIVE_NENT - 29].ptr)
+        js_live_ents[JS_LIVE_NENT - 29].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 29].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -24941,10 +24991,14 @@ static void js_eval_body(void *arg)
     struct js_eval_job *j = (struct js_eval_job *)arg;
     JSValue v;
     g_js_interrupted = 0;
-    g_js_deadline = js_host_millis() + JS_EVAL_BUDGET_MS;
-    v = JS_Eval(g_ctx, j->src, (size_t)j->len, j->name,
-                JS_EVAL_TYPE_GLOBAL);
-    g_js_deadline = 0;
+    {
+        u64 t0 = js_host_millis();
+        g_js_deadline = t0 + JS_EVAL_BUDGET_MS;
+        v = JS_Eval(g_ctx, j->src, (size_t)j->len, j->name,
+                    JS_EVAL_TYPE_GLOBAL);
+        g_js_deadline = 0;
+        perf_longtask(t0, js_host_millis() - t0);
+    }
     if (JS_IsException(v)) {
         js_report_exception(g_ctx);
         j->ok = 0;
@@ -25005,9 +25059,13 @@ static void js_call_body(void *arg)
     struct js_call_job *j = (struct js_call_job *)arg;
     JSValue r;
     g_js_interrupted = 0;
-    g_js_deadline = js_host_millis() + JS_TIMER_BUDGET_MS;
-    r = JS_Call(g_ctx, j->fn, JS_UNDEFINED, 0, 0);
-    g_js_deadline = 0;
+    {
+        u64 t0 = js_host_millis();
+        g_js_deadline = t0 + JS_TIMER_BUDGET_MS;
+        r = JS_Call(g_ctx, j->fn, JS_UNDEFINED, 0, 0);
+        g_js_deadline = 0;
+        perf_longtask(t0, js_host_millis() - t0);
+    }
     if (JS_IsException(r))
         js_report_exception(g_ctx);
     JS_FreeValue(g_ctx, r);
@@ -25137,6 +25195,8 @@ void js_tick(void)
     shadow_tick();
     /* OBSERVER-S1: IO/RO entries + host-side MO diff */
     observer_tick();
+    /* PERF-S1: PerformanceObserver delivery */
+    perf_tick();
     /* RTC-S3: push MediaStream frames to <video> */
     {
         static unsigned char rgba[640 * 480 * 4];
