@@ -2927,6 +2927,8 @@ extern void *sensor_live_table(int *size);
 extern void crypto_install(JSContext *ctx, const char *url);
 /* TEMPORAL-S1: Temporal API subset (temporal.c) */
 extern void temporal_install(JSContext *ctx);
+/* URLPAT-S1: URLPattern + URLSearchParams (urlpat.c) */
+extern void urlpat_install(JSContext *ctx);
 /* NAV-S1: Navigation API + View Transitions (nav.c) */
 extern void nav_install(JSContext *ctx, JSRuntime *rt,
                         JSValue glob, const char *url);
@@ -23094,6 +23096,9 @@ static void js_install_globals(JSContext *ctx)
         /* PERF-S1: Performance API (replaces the midi.c
            performance stub; origin = navigation start) */
         perf_install(ctx, g_rt, glob, g_js_url);
+        /* URLPAT-S1: URLPattern + URLSearchParams
+           (lazy; also upgrades the URL stub) */
+        urlpat_install(ctx);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
