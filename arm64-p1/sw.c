@@ -2949,6 +2949,8 @@ static int sw_ensure_realm(int wi)
       temporal_install(w->ctx); } /* TEMPORAL-S1 */
     { extern void urlpat_install(JSContext *);
       urlpat_install(w->ctx); } /* URLPAT-S1 */
+    { extern void stream_install(JSContext *);
+      stream_install(w->ctx); } /* STREAM-S1 */
     glob = JS_GetGlobalObject(w->ctx);
     JS_SetPropertyStr(w->ctx, glob, "self",
                       JS_DupValue(w->ctx, glob));

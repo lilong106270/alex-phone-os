@@ -2929,6 +2929,8 @@ extern void crypto_install(JSContext *ctx, const char *url);
 extern void temporal_install(JSContext *ctx);
 /* URLPAT-S1: URLPattern + URLSearchParams (urlpat.c) */
 extern void urlpat_install(JSContext *ctx);
+/* STREAM-S1: Streams API (stream.c) */
+extern void stream_install(JSContext *ctx);
 /* NAV-S1: Navigation API + View Transitions (nav.c) */
 extern void nav_install(JSContext *ctx, JSRuntime *rt,
                         JSValue glob, const char *url);
@@ -23220,6 +23222,11 @@ static void js_install_globals(JSContext *ctx)
         JS_SetPropertyStr(ctx, glob, "ReadableStream",
                           ctor);
     }
+    /* STREAM-S1: Streams API (lazy; must install after
+       the native ReadableStream global above so the
+       bootstrap can capture it and share the body-stream
+       prototype) */
+    stream_install(ctx);
     JS_SetPropertyStr(ctx, glob, "AbortController",
                       JS_NewCFunction2(ctx, js_abortctrl_ctor,
                                        "AbortController", 0,
