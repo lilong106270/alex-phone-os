@@ -138,20 +138,30 @@ static void js_report_exception(JSContext *ctx)
 
 /* drain the promise job queue; bounded so a self-feeding
  * microtask chain cannot starve the UI either */
+extern int observer_microtask(void); /* OBSERVER-S1 */
 static void js_drain_jobs(void)
 {
-    int i;
-    for (i = 0; i < 256; i++) {
+    int i, round;
+    /* OBSERVER-S1: MutationObserver delivery is a
+       microtask - after the promise queue empties,
+       deliver mutation records; callbacks may queue
+       more jobs/mutations, so loop (bounded) */
+    /* one job per round, mutation delivery between
+       jobs: a mutation made inside a job queues its
+       delivery microtask ahead of promise jobs queued
+       after the mutation, so draining every job first
+       would invert the order (stated approximation of
+       the queue order) */
+    for (round = 0; round < 2048; round++) {
         JSContext *c = 0;
+        int m = observer_microtask();
         int r = JS_ExecutePendingJob(g_rt, &c);
-        if (r == 0)
+        if (r < 0 && c)
+            js_report_exception(c);
+        if (!m && r == 0)
             break;
-        if (r < 0) {
-            if (c)
-                js_report_exception(c);
-            break;
-        }
     }
+    (void)i;
 }
 
 /* ---------- console ---------- */
@@ -291,6 +301,20 @@ extern void shadow_install(JSContext *ctx, JSRuntime *rt,
 extern void shadow_tick(void);
 extern void shadow_end_page(void);
 extern void *shadow_live_table(int *size);
+/* OBSERVER-S1: Intersection/Resize/Mutation Observer
+   (observer.c) and the ui.c geometry/scroll bridge */
+extern void observer_install(JSContext *ctx,
+                             JSRuntime *rt, JSValue glob);
+extern void observer_tick(void);
+extern void observer_end_page(void);
+extern void *observer_live_table(int *size);
+extern int dom_node_geom(int n, int *x, int *y, int *w,
+                         int *h, int *fx);
+extern int dom_host_scroll_y(void);
+extern int dom_host_scroll_to(int y);
+extern int dom_next_sib(int n);
+extern int dom_prev_sib(int n);
+extern int dom_text_node_set(int n, const char *text);
 extern void shadow_subtree_inserted(int node);
 extern int shadow_collect(int node, int include_self,
                           int *out, int cap);
@@ -594,6 +618,171 @@ JSValue js_el_proto_value(JSContext *ctx)
 void js_report_exc(JSContext *ctx)
 {
     js_report_exception(ctx);
+}
+/* OBSERVER-S1 bridges for observer.c */
+void js_arm_deadline(int ms)
+{
+    g_js_deadline = js_host_millis() + (u64)ms;
+}
+void js_clear_deadline(void)
+{
+    g_js_deadline = 0;
+}
+/* OBSERVER-S1 geometry/scroll faces (the line-model
+   box approximation is stated in ui.c dom_node_geom):
+   getBoundingClientRect, offset/client sizes,
+   scrollIntoView */
+static JSValue js_el_gbcr(JSContext *ctx,
+                          JSValueConst this_val,
+                          int argc, JSValueConst *argv)
+{
+    int node = js_el_node(ctx, this_val);
+    int x, y, w, h, fx;
+    JSValue o;
+    (void)argc; (void)argv;
+    if (node < 0)
+        return JS_UNDEFINED;
+    dom_node_geom(node, &x, &y, &w, &h, &fx);
+    if (!fx)
+        y -= dom_host_scroll_y();
+    o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "x", JS_NewInt32(ctx, x));
+    JS_SetPropertyStr(ctx, o, "y", JS_NewInt32(ctx, y));
+    JS_SetPropertyStr(ctx, o, "width",
+                      JS_NewInt32(ctx, w));
+    JS_SetPropertyStr(ctx, o, "height",
+                      JS_NewInt32(ctx, h));
+    JS_SetPropertyStr(ctx, o, "top", JS_NewInt32(ctx, y));
+    JS_SetPropertyStr(ctx, o, "left",
+                      JS_NewInt32(ctx, x));
+    JS_SetPropertyStr(ctx, o, "right",
+                      JS_NewInt32(ctx, x + w));
+    JS_SetPropertyStr(ctx, o, "bottom",
+                      JS_NewInt32(ctx, y + h));
+    return o;
+}
+static JSValue js_el_geom_get(JSContext *ctx,
+                              JSValueConst this_val,
+                              int magic)
+{
+    int node = js_el_node(ctx, this_val);
+    int x, y, w, h, fx;
+    if (node < 0)
+        return JS_NewInt32(ctx, 0);
+    dom_node_geom(node, &x, &y, &w, &h, &fx);
+    /* offset* = border box (the geom box), client* =
+       same box (padding split not modelled, stated),
+       offsetLeft/Top = page coords (offsetParent is
+       the initial containing block, stated) */
+    switch (magic) {
+    case 0: return JS_NewInt32(ctx, w);
+    case 1: return JS_NewInt32(ctx, h);
+    case 2: return JS_NewInt32(ctx, x);
+    case 3: return JS_NewInt32(ctx, y);
+    case 4: return JS_NewInt32(ctx, w);
+    default: return JS_NewInt32(ctx, h);
+    }
+}
+static JSValue js_el_scroll_into_view(
+    JSContext *ctx, JSValueConst this_val,
+    int argc, JSValueConst *argv)
+{
+    int node = js_el_node(ctx, this_val);
+    int x, y, w, h, fx, align_top = 1;
+    if (node < 0)
+        return JS_UNDEFINED;
+    if (argc >= 1 && JS_IsBool(argv[0]))
+        align_top = JS_ToBool(ctx, argv[0]);
+    else if (argc >= 1 && JS_IsObject(argv[0])) {
+        JSValue v = JS_GetPropertyStr(ctx, argv[0],
+                                      "block");
+        const char *s = JS_ToCString(ctx, v);
+        if (s && (!strcmp(s, "end") ||
+                  !strcmp(s, "center") ||
+                  !strcmp(s, "nearest")))
+            align_top = 0;
+        if (s)
+            JS_FreeCString(ctx, s);
+        JS_FreeValue(ctx, v);
+    }
+    dom_node_geom(node, &x, &y, &w, &h, &fx);
+    if (!fx) {
+        int target = align_top
+                         ? y
+                         : y + h - js_host_view_h();
+        dom_host_scroll_to(target);
+    }
+    return JS_UNDEFINED;
+}
+/* OBSERVER-S1 node traversal faces (firstChild /
+   lastChild / nextSibling / previousSibling /
+   nodeName / nodeValue / data; childNodes remains
+   unmodelled, stated) */
+static JSValue js_el_trav_get(JSContext *ctx,
+                              JSValueConst this_val,
+                              int magic)
+{
+    int node = js_el_node(ctx, this_val);
+    int r = -1, c;
+    if (node < 0)
+        return JS_NULL;
+    switch (magic) {
+    case 0:
+        r = dom_child0(node);
+        break;
+    case 1:
+        for (c = dom_child0(node); c >= 0;
+             c = dom_next_sib(c))
+            r = c;
+        break;
+    case 2:
+        r = dom_next_sib(node);
+        break;
+    default:
+        r = dom_prev_sib(node);
+        break;
+    }
+    return r >= 0 ? js_el_wrap(r) : JS_NULL;
+}
+static JSValue js_el_nodename_get(JSContext *ctx,
+                                  JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val);
+    char tag[24];
+    int i;
+    if (node < 0)
+        return JS_NewString(ctx, "");
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (!strcmp(tag, "#text"))
+        return JS_NewString(ctx, "#text");
+    for (i = 0; tag[i]; i++)
+        if (tag[i] >= 'a' && tag[i] <= 'z')
+            tag[i] = (char)(tag[i] - 'a' + 'A');
+    return JS_NewString(ctx, tag);
+}
+static JSValue js_el_nodevalue_get(JSContext *ctx,
+                                   JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val);
+    char tag[24], buf[1024];
+    if (node < 0)
+        return JS_NULL;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "#text"))
+        return JS_NULL;
+    dom_text_get(node, buf, (int)sizeof buf);
+    return JS_NewString(ctx, buf);
+}
+static JSValue js_el_nodevalue_set(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   JSValueConst arg)
+{
+    int node = js_el_node(ctx, this_val);
+    const char *s = JS_ToCString(ctx, arg);
+    if (node >= 0 && s)
+        dom_text_node_set(node, s);
+    JS_FreeCString(ctx, s);
+    return JS_UNDEFINED;
 }
 static JSValue js_el_animate(JSContext *ctx,
                              JSValueConst this_val, int argc,
@@ -9532,6 +9721,36 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
                  js_el_assigned_elements),
     JS_CFUNC_DEF("removeEventListener", 2,
                  js_el_removelistener),
+    /* OBSERVER-S1 geometry/scroll faces */
+    JS_CFUNC_DEF("getBoundingClientRect", 0, js_el_gbcr),
+    JS_CFUNC_DEF("scrollIntoView", 0,
+                 js_el_scroll_into_view),
+    JS_CGETSET_MAGIC_DEF("offsetWidth", js_el_geom_get,
+                         js_noop_set, 0),
+    JS_CGETSET_MAGIC_DEF("offsetHeight", js_el_geom_get,
+                         js_noop_set, 1),
+    JS_CGETSET_MAGIC_DEF("offsetLeft", js_el_geom_get,
+                         js_noop_set, 2),
+    JS_CGETSET_MAGIC_DEF("offsetTop", js_el_geom_get,
+                         js_noop_set, 3),
+    JS_CGETSET_MAGIC_DEF("clientWidth", js_el_geom_get,
+                         js_noop_set, 4),
+    JS_CGETSET_MAGIC_DEF("clientHeight", js_el_geom_get,
+                         js_noop_set, 5),
+    JS_CGETSET_MAGIC_DEF("firstChild", js_el_trav_get,
+                         js_noop_set, 0),
+    JS_CGETSET_MAGIC_DEF("lastChild", js_el_trav_get,
+                         js_noop_set, 1),
+    JS_CGETSET_MAGIC_DEF("nextSibling", js_el_trav_get,
+                         js_noop_set, 2),
+    JS_CGETSET_MAGIC_DEF("previousSibling",
+                         js_el_trav_get, js_noop_set, 3),
+    JS_CGETSET_DEF("nodeName", js_el_nodename_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("nodeValue", js_el_nodevalue_get,
+                   js_el_nodevalue_set),
+    JS_CGETSET_DEF("data", js_el_nodevalue_get,
+                   js_el_nodevalue_set),
     /* ANIMAPI-S1 */
     JS_CFUNC_DEF("animate", 2, js_el_animate),
     /* HOUDINI-S1 */
@@ -22509,6 +22728,57 @@ static JSValue js_win_ih(JSContext *ctx,
     (void)this_val;
     return JS_NewInt32(ctx, js_host_view_h());
 }
+/* OBSERVER-S1: window scroll faces (instant scroll;
+   behavior:"smooth" is accepted and applied instantly,
+   stated) */
+static JSValue js_win_sy(JSContext *ctx,
+                         JSValueConst this_val)
+{
+    (void)this_val;
+    return JS_NewInt32(ctx, dom_host_scroll_y());
+}
+static JSValue js_win_sx(JSContext *ctx,
+                         JSValueConst this_val)
+{
+    (void)this_val;
+    return JS_NewInt32(ctx, 0);
+}
+static JSValue js_win_scroll_to(JSContext *ctx,
+                                JSValueConst this_val,
+                                int argc,
+                                JSValueConst *argv)
+{
+    double y = 0;
+    (void)this_val;
+    if (argc >= 1 && JS_IsObject(argv[0])) {
+        JSValue v = JS_GetPropertyStr(ctx, argv[0],
+                                      "top");
+        JS_ToFloat64(ctx, &y, v);
+        JS_FreeValue(ctx, v);
+    } else if (argc >= 2) {
+        JS_ToFloat64(ctx, &y, argv[1]);
+    }
+    dom_host_scroll_to((int)y);
+    return JS_UNDEFINED;
+}
+static JSValue js_win_scroll_by(JSContext *ctx,
+                                JSValueConst this_val,
+                                int argc,
+                                JSValueConst *argv)
+{
+    double y = 0;
+    (void)this_val;
+    if (argc >= 1 && JS_IsObject(argv[0])) {
+        JSValue v = JS_GetPropertyStr(ctx, argv[0],
+                                      "top");
+        JS_ToFloat64(ctx, &y, v);
+        JS_FreeValue(ctx, v);
+    } else if (argc >= 2) {
+        JS_ToFloat64(ctx, &y, argv[1]);
+    }
+    dom_host_scroll_to(dom_host_scroll_y() + (int)y);
+    return JS_UNDEFINED;
+}
 
 static void js_install_globals(JSContext *ctx)
 {
@@ -22778,6 +23048,9 @@ static void js_install_globals(JSContext *ctx)
            declarative shadow scan (before page
            scripts run) */
         shadow_install(ctx, g_rt, glob);
+        /* OBSERVER-S1: Intersection/Resize/Mutation
+           Observer + DOMRect */
+        observer_install(ctx, g_rt, glob);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -22808,6 +23081,48 @@ static void js_install_globals(JSContext *ctx)
     JS_FreeAtom(ctx, at);
     JS_SetPropertyStr(ctx, glob, "devicePixelRatio",
                       JS_NewInt32(ctx, 1));
+    /* OBSERVER-S1: window scroll faces */
+    {
+        static const char *names[4] = {
+            "scrollY", "pageYOffset", "scrollX",
+            "pageXOffset"
+        };
+        int i;
+        for (i = 0; i < 4; i++) {
+            at = JS_NewAtom(ctx, names[i]);
+            JS_DefinePropertyGetSet(
+                ctx, glob, at,
+                JS_NewCFunction2(
+                    ctx,
+                    (JSCFunction *)(i < 2 ? js_win_sy
+                                          : js_win_sx),
+                    "get scroll", 0, JS_CFUNC_getter, 0),
+                JS_NewCFunction2(
+                    ctx, (JSCFunction *)js_noop_set,
+                    "set scroll", 1, JS_CFUNC_setter, 0),
+                JS_PROP_CONFIGURABLE |
+                    JS_PROP_ENUMERABLE);
+            JS_FreeAtom(ctx, at);
+        }
+    }
+    JS_SetPropertyStr(ctx, glob, "scrollTo",
+                      JS_NewCFunction2(ctx,
+                                       js_win_scroll_to,
+                                       "scrollTo", 2,
+                                       JS_CFUNC_generic,
+                                       0));
+    JS_SetPropertyStr(ctx, glob, "scrollBy",
+                      JS_NewCFunction2(ctx,
+                                       js_win_scroll_by,
+                                       "scrollBy", 2,
+                                       JS_CFUNC_generic,
+                                       0));
+    JS_SetPropertyStr(ctx, glob, "scroll",
+                      JS_NewCFunction2(ctx,
+                                       js_win_scroll_to,
+                                       "scroll", 2,
+                                       JS_CFUNC_generic,
+                                       0));
     JS_SetPropertyStr(ctx, glob, "getComputedStyle",
                       JS_NewCFunction2(ctx, js_gcs_fn,
                                        "getComputedStyle", 1,
@@ -24217,6 +24532,7 @@ void js_end_page(void)
         sensor_end_page(); /* SENSOR-S1 */
         nav_end_page(); /* NAV-S1 */
         shadow_end_page(); /* SHADOW-S1 */
+        observer_end_page(); /* OBSERVER-S1 */
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -24321,6 +24637,8 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* SENSOR-S1 table, filled at first save */
     { 0, 0 }, /* NAV-S1 table, filled at first save */
     { 0, 0 }, /* SHADOW-S1 table, filled at first save */
+    { 0, 0 }, /* OBSERVER-S1 table, filled at first
+                 save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -24335,10 +24653,19 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 static int js_live_total(void)
 {
     int i, off = 0;
-    /* Fill offsets count from the end: -1 SHADOW-S1,
-       -2 NAV-S1, -3 SENSOR-S1, -4 BGSYNC-S1,
-       -5 RECORD-S1, -6 is the FILEAPI-S1 static
-       entry, -7 SERIAL-S1, and so on.  (FILEAPI-S1
+    /* Fill offsets count from the end: -1 OBSERVER-S1,
+       -2 SHADOW-S1, -3 NAV-S1, -4 SENSOR-S1,
+       -5 BGSYNC-S1, -6 RECORD-S1, -7 is the
+       FILEAPI-S1 static entry, -8 SERIAL-S1, and so
+       on.  OBSERVER-S1 shifted all of them by one and
+       re-verified each against the table above:
+       shadow -2, nav -3, sensor -4, bgsync -5,
+       record -6, serial -8, midi -9, speech -10,
+       msession -11, webusb -12, pay -13, cred -14,
+       clip -15, notif -16, pwa -17, device -18,
+       xr -19, houdini -20, worker -21, anim -22,
+       waudio -23, webgpu -24, rtc_evq -25, rtc -26,
+       wasm -27, webgl -28.  (FILEAPI-S1
        once appended its entry without shifting these
        offsets, so every table landed one slot off and
        speech was never saved; appends shift every
@@ -24353,108 +24680,112 @@ static int js_live_total(void)
        webgl -27.) */
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            shadow_live_table(
+            observer_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            nav_live_table(
+            shadow_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            sensor_live_table(
+            nav_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            bgsync_live_table(
+            sensor_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            record_live_table(
+            bgsync_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
-    if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
-        js_live_ents[JS_LIVE_NENT - 7].ptr =
-            serial_live_table(
-                &js_live_ents[JS_LIVE_NENT - 7].size);
+    if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
+        js_live_ents[JS_LIVE_NENT - 6].ptr =
+            record_live_table(
+                &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            midi_live_table(
+            serial_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            speech_live_table(
+            midi_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            msession_live_table(
+            speech_live_table(
                 &js_live_ents[JS_LIVE_NENT - 10].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            pay_live_table(
+            webusb_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
         js_live_ents[JS_LIVE_NENT - 13].ptr =
-            cred_live_table(
+            pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
         js_live_ents[JS_LIVE_NENT - 14].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 14].size);
     if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
         js_live_ents[JS_LIVE_NENT - 15].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 15].size);
     if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
         js_live_ents[JS_LIVE_NENT - 16].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 16].size);
     if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
         js_live_ents[JS_LIVE_NENT - 17].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 17].size);
     if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
         js_live_ents[JS_LIVE_NENT - 18].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 18].size);
     if (!js_live_ents[JS_LIVE_NENT - 19].ptr)
         js_live_ents[JS_LIVE_NENT - 19].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 19].size);
     if (!js_live_ents[JS_LIVE_NENT - 20].ptr)
         js_live_ents[JS_LIVE_NENT - 20].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 20].size);
     if (!js_live_ents[JS_LIVE_NENT - 21].ptr)
         js_live_ents[JS_LIVE_NENT - 21].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 21].size);
     if (!js_live_ents[JS_LIVE_NENT - 22].ptr)
         js_live_ents[JS_LIVE_NENT - 22].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 22].size);
     if (!js_live_ents[JS_LIVE_NENT - 23].ptr)
         js_live_ents[JS_LIVE_NENT - 23].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 23].size);
     if (!js_live_ents[JS_LIVE_NENT - 24].ptr)
         js_live_ents[JS_LIVE_NENT - 24].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 24].size);
     if (!js_live_ents[JS_LIVE_NENT - 25].ptr)
         js_live_ents[JS_LIVE_NENT - 25].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 25].size);
     if (!js_live_ents[JS_LIVE_NENT - 26].ptr)
         js_live_ents[JS_LIVE_NENT - 26].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 26].size);
     if (!js_live_ents[JS_LIVE_NENT - 27].ptr)
         js_live_ents[JS_LIVE_NENT - 27].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 27].size);
+    if (!js_live_ents[JS_LIVE_NENT - 28].ptr)
+        js_live_ents[JS_LIVE_NENT - 28].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 28].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -24804,6 +25135,8 @@ void js_tick(void)
     pop_tick();
     /* SHADOW-S1: queued slotchange events */
     shadow_tick();
+    /* OBSERVER-S1: IO/RO entries + host-side MO diff */
+    observer_tick();
     /* RTC-S3: push MediaStream frames to <video> */
     {
         static unsigned char rgba[640 * 480 * 4];

@@ -51235,6 +51235,26 @@ void dom_text_set(int n, const char *text)
     dom_replace_text(n, text);
     dom_note_mutation();
 }
+/* OBSERVER-S1: in-place character-data mutation - the
+   same #text node keeps its identity (a
+   characterData mutation, not a childList replace).
+   New bytes append to the text pool (append-only,
+   like the node arena). */
+int dom_text_node_set(int n, const char *text)
+{
+    int start, cnt;
+    if (n <= 0 || n >= g_dom_nnodes ||
+        !s_eq(dom_nodes[n].tag, "#text"))
+        return -1;
+    start = g_dom_tlen;
+    cnt = dom_pool_put(dom_tpool, &g_dom_tlen,
+                       DOM_TPOOL_SZ, (const u8 *)text,
+                       web_slen(text), 1);
+    dom_nodes[n].toff = start;
+    dom_nodes[n].tlen = cnt;
+    dom_note_mutation();
+    return 0;
+}
 
 /* ---------- serializer ---------- */
 struct dom_wr {
@@ -72103,6 +72123,137 @@ static int web_max_scroll(void)
 {
     int m = web_total_height() - (WEB_BOT - WEB_TOP);
     return m > 0 ? m : 0;
+}
+
+/* OBSERVER-S1: geometry + scroll bridge for observer.c
+   (Intersection/Resize observers) and the element
+   getBoundingClientRect / scrollIntoView faces in
+   jsrun.c. The layout is a line model, so a node's
+   rect starts as the union of its laid-out lines
+   (page coords, 0 = the WEB_MARGIN edge = CSS x 0),
+   then computed style refines it to a border box:
+   the line union is the content box, so x/y step
+   back over padding+border and w/h grow by them; a
+   specified width/height wins over the union (the
+   line model charges specified height to the box
+   bottom, not to any line, and overflowing content
+   must not stretch a specified-height box).
+   Approximations (stated): an inline element reports
+   its line's width; a parent whose only content is a
+   padded child reports that child's content edge.
+   fx reports a fixed-subtree line (scroll does not
+   apply). Returns 1 when the node has lines, 0 for a
+   zero rect (no lines: display:none, not yet laid
+   out, detached). */
+static int dom_geom_px(int n, const char *prop)
+{
+    char buf[64];
+    int i, v = 0, neg = 0, any = 0;
+    if (dom_computed(n, prop, buf, (int)sizeof buf) < 0)
+        return -1;
+    for (i = 0; buf[i]; i++) {
+        if (buf[i] == '-' && !any)
+            neg = 1;
+        else if (buf[i] >= '0' && buf[i] <= '9') {
+            v = v * 10 + (buf[i] - '0');
+            any = 1;
+        } else if (buf[i] == '.')
+            break;
+        else if (any)
+            break;
+    }
+    if (!any)
+        return -1;
+    return neg ? -v : v;
+}
+int dom_node_geom(int n, int *x, int *y, int *w, int *h,
+                  int *fx)
+{
+    struct dom_node *N;
+    int i, x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+    *x = *y = *w = *h = 0;
+    *fx = 0;
+    if (n <= 0 || n >= g_dom_nnodes)
+        return 0;
+    N = &dom_nodes[n];
+    if (N->dead || N->line1 < N->line0 || N->line0 < 0 ||
+        N->line1 >= g_web_nlines)
+        return 0;
+    web_compute_tops();
+    for (i = N->line0; i <= N->line1; i++) {
+        struct web_line *L = &web_lines[i];
+        int lx = L->xoff + L->pdx;
+        int lx1 = lx + L->lw;
+        int ly = web_ltop[i] + L->pdy;
+        int ly1 = ly + web_line_h(L);
+        if (i == N->line0) {
+            x0 = lx; x1 = lx1; y0 = ly; y1 = ly1;
+            *fx = L->fx;
+        } else {
+            if (lx < x0) x0 = lx;
+            if (lx1 > x1) x1 = lx1;
+            if (ly < y0) y0 = ly;
+            if (ly1 > y1) y1 = ly1;
+        }
+    }
+    {
+        int pl = dom_geom_px(n, "padding-left");
+        int pr = dom_geom_px(n, "padding-right");
+        int pt = dom_geom_px(n, "padding-top");
+        int pb = dom_geom_px(n, "padding-bottom");
+        int bw = dom_geom_px(n, "border-width");
+        int cw = dom_geom_px(n, "width");
+        int ch = dom_geom_px(n, "height");
+        if (pl < 0) pl = 0;
+        if (pr < 0) pr = 0;
+        if (pt < 0) pt = 0;
+        if (pb < 0) pb = 0;
+        if (bw < 0) bw = 0;
+        *x = x0 - pl - bw;
+        *y = y0 - pt - bw;
+        *w = (cw >= 0 ? cw : x1 - x0) + pl + pr + 2 * bw;
+        *h = (ch >= 0 ? ch : y1 - y0) + pt + pb + 2 * bw;
+    }
+    if (*w < 0) *w = 0;
+    if (*h < 0) *h = 0;
+    return 1;
+}
+int dom_host_scroll_y(void)
+{
+    return g_web_scroll;
+}
+int dom_host_scroll_to(int y)
+{
+    int m = web_max_scroll();
+    if (y < 0)
+        y = 0;
+    if (y > m)
+        y = m;
+    if (y != g_web_scroll) {
+        g_web_scroll = y;
+        if (g_web_state == 1 && g_state == STATE_APP &&
+            app_at(g_app)->page == 25) {
+            draw_browser();
+            present();
+        }
+    }
+    return g_web_scroll;
+}
+int dom_prev_sib(int n)
+{
+    int p, c, prev = -1;
+    if (n <= 0 || n >= g_dom_nnodes)
+        return -1;
+    p = dom_nodes[n].parent;
+    if (p < 0)
+        return -1;
+    for (c = dom_nodes[p].child0; c >= 0;
+         c = dom_nodes[c].nsib) {
+        if (c == n)
+            return prev;
+        prev = c;
+    }
+    return -1;
 }
 
 /* CSS-S6: one box record's paint (background, then
