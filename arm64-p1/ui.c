@@ -22787,6 +22787,10 @@ extern int a11y_tree_entry(int i, int *node, int *depth,
                            char *name, int ncap,
                            int *flags);
 extern void a11y_announce_node(int node);
+/* SEL-S1: contenteditable keyboard + tap caret (sel.c) */
+extern int sel_host_key(int ch, int mods);
+extern int sel_host_codepoint(int cp);
+extern void sel_tap_caret(int node);
 static void a11y_focus_to(int node, int via);
 static void a11y_panel_open(void);
 static void draw_a11y_panel(void);
@@ -52852,9 +52856,14 @@ int dom_create_elem(const char *tag)
     }
     return dom_new_node(lt); /* detached until appended */
 }
+int dom_attach_at(int parent, int child, int ref);
 int dom_append_child(int parent, int child)
 {
     int n;
+    if (parent > 0 && parent < g_dom_nnodes &&
+        child > 0 && child < g_dom_nnodes &&
+        s_eq(dom_nodes[child].tag, "#frag"))
+        return dom_attach_at(parent, child, -1);
     if (parent <= 0 || parent >= g_dom_nnodes ||
         child <= 0 || child >= g_dom_nnodes)
         return -1;
@@ -52906,8 +52915,21 @@ int dom_attach_at(int parent, int child, int ref)
         return -1;
     if (dom_nodes[child].dead ||
         (dom_nodes[parent].tag[0] == '#' &&
-         !s_eq(dom_nodes[parent].tag, "#shadow")))
+         !s_eq(dom_nodes[parent].tag, "#shadow") &&
+         !s_eq(dom_nodes[parent].tag, "#frag")))
         return -1;
+    /* SEL-S1: inserting a DocumentFragment splices its
+       children in order before ref, leaving it empty. */
+    if (s_eq(dom_nodes[child].tag, "#frag")) {
+        int c = dom_nodes[child].child0, rc = 0;
+        while (c >= 0) {
+            int nx = dom_nodes[c].nsib;
+            if (dom_attach_at(parent, c, ref) != 0)
+                rc = -1;
+            c = nx;
+        }
+        return rc;
+    }
     if (dom_nodes[child].tag[0] == '#' &&
         !s_eq(dom_nodes[child].tag, "#text"))
         return -1; /* only elements and text may move */
@@ -53671,6 +53693,69 @@ static void dom_frag_parse(int parent, const char *html);
    subtree can never capture a tap through stale geometry
    (dom_line_node scans every node). Returns 0, or -1 when
    child is not a child of parent. */
+/* SEL-S1: deep/shallow clone (elements, text, fragment;
+   attributes copied, children only when deep), fragment
+   creation, and detach of any node kind (text included -
+   dom_remove_child above stays element-only). Clones are
+   detached arena nodes like createElement results. */
+int dom_clone_node(int n, int deep)
+{
+    int cl, i, c;
+    if (n <= 0 || n >= g_dom_nnodes || dom_nodes[n].dead)
+        return -1;
+    cl = dom_new_node(dom_nodes[n].tag);
+    if (cl < 0)
+        return -1;
+    if (s_eq(dom_nodes[n].tag, "#text")) {
+        int start = g_dom_tlen, cnt;
+        cnt = dom_pool_put(dom_tpool, &g_dom_tlen,
+                           DOM_TPOOL_SZ,
+                           (const u8 *)dom_tpool +
+                               dom_nodes[n].toff,
+                           dom_nodes[n].tlen, 1);
+        dom_nodes[cl].toff = start;
+        dom_nodes[cl].tlen = cnt;
+        return cl;
+    }
+    for (i = 0; i < dom_nodes[n].nattr; i++) {
+        struct dom_attr *A = &dom_attrs[dom_nodes[n].aoff + i];
+        static char vbuf[1024];
+        int vl = A->vlen < 1023 ? A->vlen : 1023;
+        int k;
+        for (k = 0; k < vl; k++)
+            vbuf[k] = dom_vpool[A->voff + k];
+        vbuf[vl] = 0;
+        dom_set_attr(cl, A->name, vbuf);
+    }
+    if (deep) {
+        for (c = dom_nodes[n].child0; c >= 0;
+             c = dom_nodes[c].nsib) {
+            int cc;
+            if (dom_nodes[c].dead)
+                continue;
+            cc = dom_clone_node(c, 1);
+            if (cc >= 0) {
+                dom_nodes[cc].parent = cl;
+                dom_attach(cl, cc);
+                dom_nodes[cc].parent = cl;
+            }
+        }
+    }
+    return cl;
+}
+int dom_create_frag(void)
+{
+    return dom_new_node("#frag");
+}
+int dom_detach_node(int n)
+{
+    if (n <= 0 || n >= g_dom_nnodes || dom_nodes[n].dead)
+        return -1;
+    dom_detach(n);
+    dom_clear_range_subtree(n, 0);
+    dom_note_mutation();
+    return 0;
+}
 int dom_remove_child(int parent, int child)
 {
     if (parent <= 0 || parent >= g_dom_nnodes ||
@@ -62119,7 +62204,8 @@ void dom_html_set(int n, const char *html)
 {
     if (n <= 0 || n >= g_dom_nnodes ||
         (dom_nodes[n].tag[0] == '#' &&
-         !s_eq(dom_nodes[n].tag, "#shadow")))
+         !s_eq(dom_nodes[n].tag, "#shadow") &&
+         !s_eq(dom_nodes[n].tag, "#frag"))) /* SEL-S1 */
         return;
     dom_clear_children(n);
     dom_frag_parse(n, html);
@@ -62130,14 +62216,50 @@ void dom_html_set(int n, const char *html)
 /* the deepest node with a click listener covering a laid-
    out line, or -1 (used by draw_browser to register the
    node's hit rectangles) */
+/* SEL-S1: cheap focusable test for the paint-time line
+   scan (a11y_focusable's hidden-ancestor walk per node
+   per line made big pages paint slowly enough to garble
+   address-bar typing; hidden subtrees lay out no lines,
+   so the walk is not needed here) */
+static int line_node_focusable(int i)
+{
+    struct dom_node *N = &dom_nodes[i];
+    char v[32];
+    if (s_eq(N->tag, "button") || s_eq(N->tag, "select") ||
+        s_eq(N->tag, "textarea") ||
+        s_eq(N->tag, "summary") || s_eq(N->tag, "iframe") ||
+        s_eq(N->tag, "input"))
+        return 1;
+    if ((s_eq(N->tag, "a") || s_eq(N->tag, "area")) &&
+        dom_get_attr(i, "href", v, (int)sizeof v) >= 0)
+        return 1;
+    if ((s_eq(N->tag, "audio") || s_eq(N->tag, "video")) &&
+        dom_get_attr(i, "controls", v, (int)sizeof v) >= 0)
+        return 1;
+    if (dom_get_attr(i, "tabindex", v, (int)sizeof v) >= 0)
+        return 1;
+    if (dom_get_attr(i, "contenteditable", v,
+                     (int)sizeof v) >= 0 &&
+        !s_eq(v, "false"))
+        return 1;
+    return 0;
+}
 static int dom_line_node(int line)
 {
     int i, best = -1, bestd = -1;
     for (i = 1; i < g_dom_nnodes; i++) {
         struct dom_node *N = &dom_nodes[i];
-        if (N->dead || !N->click || N->tag[0] == '#')
+        /* SEL-S1: focusable elements (contenteditable,
+           tabindex, buttons...) claim their line too, so
+           a tap can focus them even with no click
+           listener; the node pass falls through to the
+           field/link pass when nothing listens */
+        if (N->dead || N->tag[0] == '#' ||
+            N->line0 > line || line > N->line1)
             continue;
-        if (N->line0 <= line && line <= N->line1) {
+        if (!N->click && !line_node_focusable(i))
+            continue;
+        {
             int d = dom_depth(i);
             if (d > bestd) {
                 bestd = d;
@@ -81760,6 +81882,7 @@ static int a11y_tap_focus(int node)
     while (n > 0 && hops++ < 64) {
         if (a11y_focusable(n, 0)) {
             js_focus_set(n, 1);
+            sel_tap_caret(node); /* SEL-S1 */
             return 1;
         }
         n = dom_nodes[n].parent;
@@ -82369,12 +82492,43 @@ static void web_hit(int tx, int ty)
                 }
             }
         }
-        g_web_fedit = -1;
-        a11y_tap_blur(); /* A11Y-S1 */
-        u_puts("UI WEB fedit end tap\n");
-        draw_browser();
-        present();
-        return;
+        /* SEL-S1: a tap on a focusable / clickable node
+           (e.g. a contenteditable) while a field is being
+           edited switches to it through the normal node
+           pass below, as in a browser; only a tap on
+           inert page space just ends the edit */
+        {
+            int node_hit = 0;
+            if (g_web_state == 1) {
+                for (i = g_web_nhits - 1; i >= 0; i--) {
+                    int cn, hops = 0;
+                    if (web_hits[i].node < 0 ||
+                        tx < web_hits[i].x0 ||
+                        tx >= web_hits[i].x1 ||
+                        ty < web_hits[i].y0 ||
+                        ty >= web_hits[i].y1)
+                        continue;
+                    cn = web_hits[i].node;
+                    if (js_has_click_listener(cn))
+                        node_hit = 1;
+                    while (!node_hit && cn > 0 &&
+                           hops++ < 64) {
+                        if (a11y_focusable(cn, 0))
+                            node_hit = 1;
+                        cn = dom_nodes[cn].parent;
+                    }
+                    break;
+                }
+            }
+            g_web_fedit = -1;
+            if (!node_hit) {
+                a11y_tap_blur(); /* A11Y-S1 */
+                u_puts("UI WEB fedit end tap\n");
+                draw_browser();
+                present();
+                return;
+            }
+        }
     }
     if (g_web_state == 0) {
         if (tx >= 190 && tx < 890 && ty >= 1020 && ty < 1120) {
@@ -82560,9 +82714,27 @@ static void web_hit(int tx, int ty)
                        not swallow the tap - the click
                        already bubbled from it, and the
                        media/pic/field/link pass below
-                       still runs, as in a browser */
+                       still runs, as in a browser.
+                       SEL-S1: except a focusable claimant
+                       that is neither field nor link (a
+                       contenteditable, a tabindex div):
+                       the tap focused it, and falling
+                       through would end in the empty-area
+                       blur, so it claims the tap. */
+                    /* media elements are focusable with
+                       controls but their taps belong to the
+                       media pass below (seek/play/FS), so
+                       they still fall through */
                     if (!js_has_click_listener(cnode) &&
-                        !has_pop)
+                        !has_pop &&
+                        !(a11y_focusable(cnode, 0) &&
+                          dom_node_field(cnode) < 0 &&
+                          !s_eq(dom_nodes[cnode].tag,
+                                "audio") &&
+                          !s_eq(dom_nodes[cnode].tag,
+                                "video") &&
+                          dom_get_attr(cnode, "href", idb,
+                                       (int)sizeof idb) < 0))
                         break;
                 }
                 draw_browser();
@@ -83769,6 +83941,8 @@ static void web_a11y_key(int ch)
            no keydown (composition is not a key) */
         if (down && g_web_fedit >= 0)
             web_key(base);
+        else if (down)
+            sel_host_codepoint(base); /* SEL-S1 */
         return;
     } else {
         return;
@@ -83806,6 +83980,17 @@ static void web_a11y_key(int ch)
         if (base < 0x100)
             web_key(base);
         return;
+    }
+    /* SEL-S1: contenteditable editing (insert / delete /
+       Enter / caret keys / Ctrl+A/B/I/U); arrows the
+       editor does not take keep scrolling below */
+    if (base < 0x100 || base == 0x112 || base == 0x113 ||
+        base == 0x114 || base == 0x115) {
+        if (sel_host_key(base, mods)) {
+            draw_browser();
+            present();
+            return;
+        }
     }
     if (base == 0x08) {
         ev_esc = 1; /* legacy back meaning, unless the

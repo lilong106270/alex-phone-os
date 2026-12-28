@@ -51840,6 +51840,259 @@ def main_input():
     return rc
 
 
+def main_sel():
+    """SEL-S1: Selection / Range + editing.
+
+    Single boot, proxy :8126 + site :8130, fresh disk.
+    /sel.html load legs (api, range basics, clone/extract/
+    delete/surround/insert, compare+rects, selection,
+    field selection, execCommand edit+clipboard,
+    beforeinput/input), then real-input legs: tap the
+    contenteditable, type, backspace, Enter, type more
+    (EDINPUT markers), tap Bold (wrap + queryCommandState).
+    Demo page: tap editor, type, Bold all button.
+    Evidence: logs/parallel-sel-serial.log,
+    results/parallel-sel-{page,demo}.png.
+    """
+    tag = "parallel-sel"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "sel-s1",
+                        "sel-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=90):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+        from PIL import Image
+        return Image.open(os.path.join(
+            RESULTS, f"{name}.png")).convert("RGB")
+
+    def find_colour(img, rgb, tol=28, y0=380, y1=2350):
+        hits = []
+        for y in range(y0, y1, 6):
+            for x in range(40, 1040, 12):
+                r, g, b = img.getpixel((x, y))
+                if abs(r - rgb[0]) < tol and \
+                        abs(g - rgb[1]) < tol and \
+                        abs(b - rgb[2]) < tol:
+                    hits.append((x, y))
+        return hits
+
+    def centroid(hits):
+        return (sum(h[0] for h in hits) // len(hits),
+                sum(h[1] for h in hits) // len(hits))
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        steps.append("boot ok")
+
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+        off = nav("127.0.0.1:8130/sel.html", "SEL Fixture")
+        wants = ["api", "range-basic", "range-mutate",
+                 "range-compare", "selection", "field-sel",
+                 "exec-edit", "input-events"]
+        for w in wants:
+            if not wait_marker(
+                    off, f"UI JS log SEL {w}=ok", 90):
+                chunk = log_from(off)
+                fails = [ln for ln in chunk.splitlines()
+                         if "UI JS log SEL " in ln]
+                raise RuntimeError(
+                    f"SEL {w}=ok missing: {fails}")
+        if not wait_marker(off, "UI JS log SEL ready=ok",
+                           30):
+            raise RuntimeError("SEL ready missing")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "UI JS log SEL " in ln
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"SEL failures: {fails}")
+        # selectionchange is a queued task (tick delivery);
+        # wait for it rather than sampling the log once
+        if not wait_marker(off, "SELCHANGE n=", 30):
+            raise RuntimeError("selectionchange missing")
+        steps.append(f"{len(wants)} SEL load checks ok")
+        img = shot("parallel-sel-page")
+        blue = find_colour(img, (30, 60, 120))
+        if not blue:
+            raise RuntimeError("editor box missing")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("green ok box missing")
+        steps.append("page shot + green box ok")
+
+        # tap the contenteditable text line (hit testing is
+        # line-box based; the tall background box overlaps
+        # following siblings, so tap near its top edge)
+        ed_pt = (60, min(y for _, y in blue) + 26)
+        base = _log_size(log1)
+        qmp.tap(*ed_pt)
+        time.sleep(0.5)
+        type_rich(qmp, "Hi")
+        if not wait_marker(base, "EDINPUT type=insertText",
+                           30):
+            raise RuntimeError(
+                "typing into editable missing: " +
+                str([ln for ln in log_from(base)
+                     .splitlines() if "EDINPUT" in ln or
+                     "SEL " in ln][-8:]))
+        type_rich(qmp, "\b")
+        if not wait_marker(
+                base, "deleteContentBackward", 30):
+            raise RuntimeError("backspace delete missing")
+        qmp.key("ret")
+        time.sleep(0.3)
+        type_rich(qmp, "Yo")
+        if not wait_marker(base, "text=EvHY", 30):
+            # caret was at end of "Ev", +Hi -i +br +Yo
+            chunk = log_from(base)
+            raise RuntimeError(
+                "edited text wrong: " +
+                str([ln for ln in chunk.splitlines()
+                     if "EDINPUT" in ln][-6:]))
+        steps.append("tap+type+backspace+enter edit ok")
+
+        # Bold button below the fields: find it by tapping
+        # down the left column until BOLDED appears
+        base = _log_size(log1)
+        img = shot("parallel-sel-edit")
+        # button is a light block; scan rows for a wide
+        # non-white, non-blue band under the editor
+        bolded = False
+        for y in range(ed_pt[1] + 160, 2300, 40):
+            qmp.tap(80, y)
+            if wait_marker(base, "BOLDED html=", 4):
+                bolded = True
+                break
+        if not bolded:
+            raise RuntimeError("Bold button tap failed")
+        chunk = log_from(base)
+        if "state=true" not in chunk:
+            raise RuntimeError(
+                "queryCommandState after bold wrong: " +
+                str([ln for ln in chunk.splitlines()
+                     if "BOLDED" in ln]))
+        steps.append("bold wrap + state ok")
+
+        # demo page
+        off = nav("127.0.0.1:8130/sel-demo.html",
+                  "Selection Demo")
+        if not wait_marker(off, "DEMO ready", 60):
+            raise RuntimeError("demo ready missing")
+        img = shot("parallel-sel-demo")
+        blue = find_colour(img, (30, 60, 120))
+        if not blue:
+            raise RuntimeError("demo editor missing")
+        qmp.tap(100, min(y for _, y in blue) + 45)
+        time.sleep(0.5)
+        base = _log_size(log1)
+        type_rich(qmp, "Ok")
+        if not wait_marker(base, "DEMO input insertText",
+                           30):
+            raise RuntimeError("demo typing missing")
+        img = shot("parallel-sel-demo2")
+        steps.append("demo page ok")
+
+        rc = 0
+    except Exception as exc:
+        steps.append(f"FAIL: {exc}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    for s in steps:
+        print(f"SEL {s}")
+    print(f"RESULT sel rc={rc}")
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -52013,6 +52266,8 @@ if __name__ == "__main__":
         sys.exit(main_urlpat())
     if len(sys.argv) > 1 and sys.argv[1] == "input":
         sys.exit(main_input())
+    if len(sys.argv) > 1 and sys.argv[1] == "sel":
+        sys.exit(main_sel())
     if len(sys.argv) > 1 and sys.argv[1] == "a11y":
         sys.exit(main_a11y())
     if len(sys.argv) > 1 and sys.argv[1] == "stream":

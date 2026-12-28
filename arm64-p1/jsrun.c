@@ -373,6 +373,13 @@ extern JSValue input_el_has_capture(JSContext *ctx,
                                     JSValueConst this_val,
                                     int argc,
                                     JSValueConst *argv);
+/* SEL-S1: Selection/Range + editing (sel.c) */
+extern void sel_install(JSContext *ctx, JSRuntime *rt,
+                        JSValue glob, const char *url);
+extern void sel_tick(void);
+extern void sel_end_page(void);
+extern void *sel_live_table(int *size);
+extern int sel_is_content_editable(int node);
 extern int dom_node_geom(int n, int *x, int *y, int *w,
                          int *h, int *fx);
 extern int dom_host_scroll_y(void);
@@ -545,7 +552,10 @@ static const char *js_event_names[] = {
     "lostpointercapture", "mousedown", "mouseup",
     "mousemove", "mouseover", "mouseout", "mouseenter",
     "mouseleave", "dblclick", "contextmenu", "wheel",
-    "touchstart", "touchmove", "touchend", "touchcancel"
+    "touchstart", "touchmove", "touchend", "touchcancel",
+    /* SEL-S1: 65..68 selection + editing */
+    "selectionchange", "beforeinput", "input",
+    "selectstart"
 };
 #define JS_EVENT_NNAMES \
     (int)(sizeof(js_event_names) / \
@@ -1179,6 +1189,45 @@ static JSValue js_el_value_set(JSContext *ctx,
    other elements focus without one (stated). */
 static int g_js_focus_node = -1;
 static int g_js_sel0, g_js_sel1;
+/* SEL-S1: the field selection record names its node and
+   direction (forward/backward/none); offsets are UTF-16
+   code units at the JS surface, converted at the field
+   value boundary below (the value store is UTF-8). */
+static int g_js_sel_node = -1;
+static char g_js_sel_dir[10] = "none";
+static int js_u16_len(const char *s, int bytes)
+{
+    int i = 0, u = 0;
+    while (i < bytes) {
+        unsigned char c = (unsigned char)s[i];
+        int l = c < 0x80 ? 1
+                : (c & 0xE0) == 0xC0 ? 2
+                : (c & 0xF0) == 0xE0 ? 3
+                : (c & 0xF8) == 0xF0 ? 4 : 1;
+        if (i + l > bytes)
+            l = 1;
+        u += l == 4 ? 2 : 1;
+        i += l;
+    }
+    return u;
+}
+static int js_bytes_of_u16(const char *s, int total,
+                           int u16)
+{
+    int i = 0, u = 0;
+    while (i < total && u < u16) {
+        unsigned char c = (unsigned char)s[i];
+        int l = c < 0x80 ? 1
+                : (c & 0xE0) == 0xC0 ? 2
+                : (c & 0xF0) == 0xE0 ? 3
+                : (c & 0xF8) == 0xF0 ? 4 : 1;
+        if (i + l > total)
+            l = 1;
+        u += l == 4 ? 2 : 1;
+        i += l;
+    }
+    return i;
+}
 static int js_field_value_of(int node, char *buf, int cap)
 {
     int fi = node >= 0 ? dom_node_field(node) : -1;
@@ -1191,8 +1240,9 @@ int js_sel_info(char *buf, int cap, int *sel0, int *sel1)
     int n = js_field_value_of(g_js_focus_node, buf, cap);
     if (n < 0)
         return 0;
-    *sel0 = g_js_sel0;
-    *sel1 = g_js_sel1;
+    /* byte offsets for the clipboard path */
+    *sel0 = js_bytes_of_u16(buf, n, g_js_sel0);
+    *sel1 = js_bytes_of_u16(buf, n, g_js_sel1);
     if (*sel0 < 0)
         *sel0 = 0;
     if (*sel1 > n)
@@ -1211,8 +1261,9 @@ int js_sel_replace(const char *text)
     if (n < 0 || !text)
         return 0;
     fi = dom_node_field(g_js_focus_node);
-    s0 = g_js_sel0 < 0 ? 0 : g_js_sel0;
-    s1 = g_js_sel1 > n ? n : g_js_sel1;
+    s0 = js_bytes_of_u16(buf, n,
+                         g_js_sel0 < 0 ? 0 : g_js_sel0);
+    s1 = js_bytes_of_u16(buf, n, g_js_sel1);
     if (s1 < s0)
         s1 = s0;
     tl = (int)strlen(text);
@@ -1226,7 +1277,9 @@ int js_sel_replace(const char *text)
         out[o++] = buf[i];
     out[o] = 0;
     dom_field_set_value(fi, out);
-    g_js_sel0 = g_js_sel1 = s0 + tl;
+    g_js_sel_node = g_js_focus_node;
+    g_js_sel0 = g_js_sel1 =
+        js_u16_len(out, s0 + tl);
     return 1;
 }
 int js_sel_select_all(void)
@@ -1236,8 +1289,9 @@ int js_sel_select_all(void)
                               (int)sizeof buf);
     if (n < 0)
         return 0;
+    g_js_sel_node = g_js_focus_node;
     g_js_sel0 = 0;
-    g_js_sel1 = n;
+    g_js_sel1 = js_u16_len(buf, n);
     return 1;
 }
 /* A11Y-S1: the one focus model. via: 0 script,
@@ -1255,6 +1309,7 @@ static JSValue js_el_focus(JSContext *ctx,
 {
     (void)argc; (void)argv;
     js_focus_set(js_el_node(ctx, this_val), 0);
+    g_js_sel_node = js_el_node(ctx, this_val);
     g_js_sel0 = g_js_sel1 = 0;
     return JS_UNDEFINED;
 }
@@ -1276,32 +1331,242 @@ static JSValue js_el_select(JSContext *ctx,
     js_sel_select_all();
     return JS_UNDEFINED;
 }
+static int js_field_supports_sel(int node)
+{
+    char tag[24], ty[32];
+    if (node < 0)
+        return 0;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (!strcmp(tag, "textarea"))
+        return 1;
+    if (strcmp(tag, "input"))
+        return 0;
+    ty[0] = 0;
+    dom_get_attr(node, "type", ty, (int)sizeof ty);
+    return !ty[0] || !strcmp(ty, "text") ||
+           !strcmp(ty, "search") || !strcmp(ty, "tel") ||
+           !strcmp(ty, "url") || !strcmp(ty, "password") ||
+           !strcmp(ty, "email");
+}
 static JSValue js_el_set_sel_range(JSContext *ctx,
                                    JSValueConst this_val,
                                    int argc,
                                    JSValueConst *argv)
 {
+    int node = js_el_node(ctx, this_val);
     int32_t a = 0, b = 0;
-    js_focus_set(js_el_node(ctx, this_val), 0);
+    static char buf[8192];
+    int n;
+    if (!js_field_supports_sel(node))
+        return JS_ThrowTypeError(
+            ctx, "setSelectionRange: not a text field");
+    js_focus_set(node, 0);
     if (argc > 0)
         JS_ToInt32(ctx, &a, argv[0]);
     if (argc > 1)
         JS_ToInt32(ctx, &b, argv[1]);
+    n = js_field_value_of(node, buf, (int)sizeof buf);
+    if (n >= 0) {
+        int len = js_u16_len(buf, n);
+        if (a < 0) a = 0;
+        if (b < 0) b = 0;
+        if (a > len) a = len;
+        if (b > len) b = len;
+        if (b < a) b = a;
+    }
+    g_js_sel_node = node;
     g_js_sel0 = a;
     g_js_sel1 = b;
+    js_scopy(g_js_sel_dir, "none",
+             (int)sizeof g_js_sel_dir);
+    if (argc > 2) {
+        const char *d = JS_ToCString(ctx, argv[2]);
+        if (d && (!strcmp(d, "forward") ||
+                  !strcmp(d, "backward")))
+            js_scopy(g_js_sel_dir, d,
+                     (int)sizeof g_js_sel_dir);
+        if (d)
+            JS_FreeCString(ctx, d);
+    }
     return JS_UNDEFINED;
 }
 static JSValue js_el_sel_start_get(JSContext *ctx,
                                    JSValueConst this_val)
 {
-    (void)this_val;
-    return JS_NewInt32(ctx, g_js_sel0);
+    int node = js_el_node(ctx, this_val);
+    if (!js_field_supports_sel(node))
+        return JS_NULL;
+    return JS_NewInt32(
+        ctx, node == g_js_sel_node ? g_js_sel0 : 0);
 }
 static JSValue js_el_sel_end_get(JSContext *ctx,
                                  JSValueConst this_val)
 {
-    (void)this_val;
-    return JS_NewInt32(ctx, g_js_sel1);
+    int node = js_el_node(ctx, this_val);
+    if (!js_field_supports_sel(node))
+        return JS_NULL;
+    return JS_NewInt32(
+        ctx, node == g_js_sel_node ? g_js_sel1 : 0);
+}
+static JSValue js_el_sel_start_set(JSContext *ctx,
+                                   JSValueConst this_val,
+                                   JSValueConst arg)
+{
+    int node = js_el_node(ctx, this_val);
+    int32_t v = 0;
+    JSValueConst a2[2];
+    if (!js_field_supports_sel(node))
+        return JS_UNDEFINED;
+    JS_ToInt32(ctx, &v, arg);
+    a2[0] = JS_NewInt32(ctx, v);
+    a2[1] = JS_NewInt32(
+        ctx, v > g_js_sel1 ? v : g_js_sel1);
+    js_el_set_sel_range(ctx, this_val, 2, a2);
+    JS_FreeValue(ctx, a2[0]);
+    JS_FreeValue(ctx, a2[1]);
+    return JS_UNDEFINED;
+}
+static JSValue js_el_sel_end_set(JSContext *ctx,
+                                 JSValueConst this_val,
+                                 JSValueConst arg)
+{
+    int node = js_el_node(ctx, this_val);
+    int32_t v = 0;
+    JSValueConst a2[2];
+    if (!js_field_supports_sel(node))
+        return JS_UNDEFINED;
+    JS_ToInt32(ctx, &v, arg);
+    a2[0] = JS_NewInt32(ctx, g_js_sel0);
+    a2[1] = JS_NewInt32(ctx, v);
+    js_el_set_sel_range(ctx, this_val, 2, a2);
+    JS_FreeValue(ctx, a2[0]);
+    JS_FreeValue(ctx, a2[1]);
+    return JS_UNDEFINED;
+}
+static JSValue js_el_sel_dir_get(JSContext *ctx,
+                                 JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val);
+    if (!js_field_supports_sel(node))
+        return JS_NULL;
+    return JS_NewString(ctx, g_js_sel_dir);
+}
+static JSValue js_el_set_range_text(JSContext *ctx,
+                                    JSValueConst this_val,
+                                    int argc,
+                                    JSValueConst *argv)
+{
+    /* setRangeText(replacement[, start, end[, mode]]):
+       mode select / start / end / preserve (subset) */
+    int node = js_el_node(ctx, this_val);
+    const char *rep, *mode = "preserve";
+    static char buf[8192];
+    static char out[8192];
+    int n, fi, s0, s1, rl, o = 0;
+    int32_t a = -1, b = -1;
+    if (!js_field_supports_sel(node) || argc < 1)
+        return JS_UNDEFINED;
+    rep = JS_ToCString(ctx, argv[0]);
+    if (!rep)
+        return JS_EXCEPTION;
+    js_focus_set(node, 0);
+    n = js_field_value_of(node, buf, (int)sizeof buf);
+    fi = dom_node_field(node);
+    if (n < 0 || fi < 0) {
+        JS_FreeCString(ctx, rep);
+        return JS_UNDEFINED;
+    }
+    if (argc > 2) {
+        JS_ToInt32(ctx, &a, argv[1]);
+        JS_ToInt32(ctx, &b, argv[2]);
+    }
+    if (argc > 3) {
+        const char *m = JS_ToCString(ctx, argv[3]);
+        if (m) {
+            if (!strcmp(m, "select") ||
+                !strcmp(m, "start") ||
+                !strcmp(m, "end"))
+                mode = m;
+            /* keep m alive via copy below */
+            {
+                static char mbuf[16];
+                js_scopy(mbuf, mode, (int)sizeof mbuf);
+                mode = mbuf;
+            }
+            JS_FreeCString(ctx, m);
+        }
+    }
+    if (a < 0) {
+        a = g_js_sel0;
+        b = g_js_sel1;
+    }
+    s0 = js_bytes_of_u16(buf, n, a);
+    s1 = js_bytes_of_u16(buf, n, b);
+    if (s1 < s0)
+        s1 = s0;
+    rl = (int)strlen(rep);
+    if (s0 + rl + (n - s1) < (int)sizeof out) {
+        memcpy(out, buf, (size_t)s0);
+        o = s0;
+        memcpy(out + o, rep, (size_t)rl);
+        o += rl;
+        memcpy(out + o, buf + s1, (size_t)(n - s1));
+        o += n - s1;
+        out[o] = 0;
+        dom_field_set_value(fi, out);
+        g_js_sel_node = node;
+        if (!strcmp(mode, "select")) {
+            g_js_sel0 = js_u16_len(out, s0);
+            g_js_sel1 = js_u16_len(out, s0 + rl);
+        } else if (!strcmp(mode, "start")) {
+            g_js_sel0 = g_js_sel1 = js_u16_len(out, s0);
+        } else if (!strcmp(mode, "end")) {
+            g_js_sel0 = g_js_sel1 =
+                js_u16_len(out, s0 + rl);
+        }
+        /* preserve: selection offsets unchanged */
+    }
+    JS_FreeCString(ctx, rep);
+    return JS_UNDEFINED;
+}
+/* SEL-S1: contentEditable reflection */
+static JSValue js_el_ce_get(JSContext *ctx,
+                            JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val);
+    char v[32];
+    if (node < 0 ||
+        dom_get_attr(node, "contenteditable", v,
+                     (int)sizeof v) < 0)
+        return JS_NewString(ctx, "inherit");
+    if (!strcmp(v, "false"))
+        return JS_NewString(ctx, "false");
+    return JS_NewString(ctx, "true");
+}
+static JSValue js_el_ce_set(JSContext *ctx,
+                            JSValueConst this_val,
+                            JSValueConst arg)
+{
+    int node = js_el_node(ctx, this_val);
+    const char *v = JS_ToCString(ctx, arg);
+    if (node >= 0 && v) {
+        if (!strcmp(v, "inherit"))
+            dom_del_attr(node, "contenteditable");
+        else if (!strcmp(v, "false"))
+            dom_set_attr(node, "contenteditable", "false");
+        else
+            dom_set_attr(node, "contenteditable", "true");
+    }
+    if (v)
+        JS_FreeCString(ctx, v);
+    return JS_UNDEFINED;
+}
+static JSValue js_el_is_ce_get(JSContext *ctx,
+                               JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val);
+    return JS_NewBool(ctx, node > 0 &&
+                           sel_is_content_editable(node));
 }
 /* FORMS-S2: selectedIndex against the field model, or
    the option children's selected attributes for a
@@ -2346,8 +2611,9 @@ static JSValue js_el_nodetype_get(JSContext *ctx,
     if (node < 0)
         return JS_NewInt32(ctx, 1);
     dom_tag_name(node, tag, (int)sizeof tag);
-    return JS_NewInt32(ctx,
-                       strcmp(tag, "#text") == 0 ? 3 : 1);
+    return JS_NewInt32(
+        ctx, strcmp(tag, "#text") == 0 ? 3
+             : strcmp(tag, "#frag") == 0 ? 11 : 1);
 }
 static JSValue js_el_isconnected_get(
     JSContext *ctx, JSValueConst this_val)
@@ -9809,8 +10075,16 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CFUNC_DEF("setSelectionRange", 2,
                  js_el_set_sel_range),
     JS_CGETSET_DEF("selectionStart", js_el_sel_start_get,
-                   js_noop_set),
+                   js_el_sel_start_set),
     JS_CGETSET_DEF("selectionEnd", js_el_sel_end_get,
+                   js_el_sel_end_set),
+    /* SEL-S1 */
+    JS_CGETSET_DEF("selectionDirection",
+                   js_el_sel_dir_get, js_noop_set),
+    JS_CFUNC_DEF("setRangeText", 1, js_el_set_range_text),
+    JS_CGETSET_DEF("contentEditable", js_el_ce_get,
+                   js_el_ce_set),
+    JS_CGETSET_DEF("isContentEditable", js_el_is_ce_get,
                    js_noop_set),
     JS_CGETSET_DEF("selectedIndex", js_el_selidx_get,
                    js_el_selidx_set),
@@ -10699,6 +10973,9 @@ struct js_click_job {
        in_has marks a click carrying MouseEvent fields */
     int in_has;
     struct js_input_ev in;
+    /* SEL-S1: beforeinput/input payload */
+    char input_type[32];
+    char input_data[256];
 };
 /* SHADOW-S1: wrap a chain node for JS - shadow
    roots present as ShadowRoot objects */
@@ -10864,6 +11141,21 @@ static void js_click_body(void *arg)
                               JS_FALSE);
             JS_SetPropertyStr(g_ctx, ev, "isComposing",
                               JS_FALSE);
+        }
+        if (j->type == 66 || j->type == 67) {
+            /* SEL-S1: InputEvent fields */
+            JS_SetPropertyStr(
+                g_ctx, ev, "inputType",
+                JS_NewString(g_ctx, j->input_type));
+            JS_SetPropertyStr(
+                g_ctx, ev, "data",
+                j->input_data[0]
+                    ? JS_NewString(g_ctx, j->input_data)
+                    : JS_NULL);
+            JS_SetPropertyStr(g_ctx, ev, "isComposing",
+                              JS_FALSE);
+            JS_SetPropertyStr(g_ctx, ev, "dataTransfer",
+                              JS_NULL);
         }
         if (j->in_has &&
             ((j->type >= 41 && j->type <= 64) ||
@@ -11077,6 +11369,35 @@ int js_dom_key(int node, int down, const char *key,
     js_scopy(job.code, code, (int)sizeof job.code);
     job.key_code = key_code;
     job.mods = mods;
+    job.prevented_out = &prevented;
+    if (js_on_js_stack())
+        js_click_body(&job);
+    else
+        js_invoke((void *)js_click_body, &job,
+                  (void *)(g_js_stack + (1 << 20)));
+    return prevented;
+}
+
+/* SEL-S1: beforeinput/input dispatch from sel.c;
+   returns 1 when a handler preventDefaulted */
+int js_dispatch_input(int node, const char *type,
+                      const char *input_type,
+                      const char *data)
+{
+    struct js_click_job job;
+    int prevented = 0;
+    if (!g_ctx || node <= 0)
+        return 0;
+    memset(&job, 0, sizeof job);
+    job.node = node;
+    job.type = js_event_type_of(type);
+    job.bubbles = 1;
+    job.composed = 1;
+    job.ev = JS_UNDEFINED;
+    js_scopy(job.input_type, input_type,
+             (int)sizeof job.input_type);
+    js_scopy(job.input_data, data ? data : "",
+             (int)sizeof job.input_data);
     job.prevented_out = &prevented;
     if (js_on_js_stack())
         js_click_body(&job);
@@ -23604,6 +23925,9 @@ static void js_install_globals(JSContext *ctx)
         a11y_install(ctx, glob);
         /* INPUT-S1: Pointer/Touch/Mouse/Wheel events */
         input_install(ctx, glob, nav);
+        /* SEL-S1: Selection/Range + editing (extends
+           CLIP-S1 execCommand; after clip_install) */
+        sel_install(ctx, g_rt, glob, g_js_url);
         /* URLPAT-S1: URLPattern + URLSearchParams
            (lazy; also upgrades the URL stub) */
         urlpat_install(ctx);
@@ -25097,6 +25421,7 @@ void js_end_page(void)
         perf_end_page(); /* PERF-S1 */
         a11y_end_page(); /* A11Y-S1 */
         input_end_page(); /* INPUT-S1 */
+        sel_end_page(); /* SEL-S1 */
         g_js_focus_node = -1;
         JS_FreeContext(g_ctx);
         g_ctx = 0;
@@ -25207,6 +25532,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* PERF-S1 table, filled at first save */
     { 0, 0 }, /* A11Y-S1 table, filled at first save */
     { 0, 0 }, /* INPUT-S1 table, filled at first save */
+    { 0, 0 }, /* SEL-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -25251,124 +25577,128 @@ static int js_live_total(void)
        webgl -27.) */
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            input_live_table(
+            sel_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            a11y_live_table(
+            input_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            perf_live_table(
+            a11y_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            observer_live_table(
+            perf_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            shadow_live_table(
+            observer_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            nav_live_table(
+            shadow_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            sensor_live_table(
+            nav_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            bgsync_live_table(
+            sensor_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            record_live_table(
+            bgsync_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
-    if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
-        js_live_ents[JS_LIVE_NENT - 11].ptr =
-            serial_live_table(
-                &js_live_ents[JS_LIVE_NENT - 11].size);
+    if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
+        js_live_ents[JS_LIVE_NENT - 10].ptr =
+            record_live_table(
+                &js_live_ents[JS_LIVE_NENT - 10].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            midi_live_table(
+            serial_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
         js_live_ents[JS_LIVE_NENT - 13].ptr =
-            speech_live_table(
+            midi_live_table(
                 &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
         js_live_ents[JS_LIVE_NENT - 14].ptr =
-            msession_live_table(
+            speech_live_table(
                 &js_live_ents[JS_LIVE_NENT - 14].size);
     if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
         js_live_ents[JS_LIVE_NENT - 15].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 15].size);
     if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
         js_live_ents[JS_LIVE_NENT - 16].ptr =
-            pay_live_table(
+            webusb_live_table(
                 &js_live_ents[JS_LIVE_NENT - 16].size);
     if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
         js_live_ents[JS_LIVE_NENT - 17].ptr =
-            cred_live_table(
+            pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 17].size);
     if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
         js_live_ents[JS_LIVE_NENT - 18].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 18].size);
     if (!js_live_ents[JS_LIVE_NENT - 19].ptr)
         js_live_ents[JS_LIVE_NENT - 19].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 19].size);
     if (!js_live_ents[JS_LIVE_NENT - 20].ptr)
         js_live_ents[JS_LIVE_NENT - 20].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 20].size);
     if (!js_live_ents[JS_LIVE_NENT - 21].ptr)
         js_live_ents[JS_LIVE_NENT - 21].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 21].size);
     if (!js_live_ents[JS_LIVE_NENT - 22].ptr)
         js_live_ents[JS_LIVE_NENT - 22].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 22].size);
     if (!js_live_ents[JS_LIVE_NENT - 23].ptr)
         js_live_ents[JS_LIVE_NENT - 23].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 23].size);
     if (!js_live_ents[JS_LIVE_NENT - 24].ptr)
         js_live_ents[JS_LIVE_NENT - 24].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 24].size);
     if (!js_live_ents[JS_LIVE_NENT - 25].ptr)
         js_live_ents[JS_LIVE_NENT - 25].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 25].size);
     if (!js_live_ents[JS_LIVE_NENT - 26].ptr)
         js_live_ents[JS_LIVE_NENT - 26].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 26].size);
     if (!js_live_ents[JS_LIVE_NENT - 27].ptr)
         js_live_ents[JS_LIVE_NENT - 27].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 27].size);
     if (!js_live_ents[JS_LIVE_NENT - 28].ptr)
         js_live_ents[JS_LIVE_NENT - 28].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 28].size);
     if (!js_live_ents[JS_LIVE_NENT - 29].ptr)
         js_live_ents[JS_LIVE_NENT - 29].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 29].size);
     if (!js_live_ents[JS_LIVE_NENT - 30].ptr)
         js_live_ents[JS_LIVE_NENT - 30].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 30].size);
     if (!js_live_ents[JS_LIVE_NENT - 31].ptr)
         js_live_ents[JS_LIVE_NENT - 31].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 31].size);
+    if (!js_live_ents[JS_LIVE_NENT - 32].ptr)
+        js_live_ents[JS_LIVE_NENT - 32].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 32].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -25734,6 +26064,8 @@ void js_tick(void)
     a11y_tick();
     /* INPUT-S1: got/lostpointercapture delivery */
     input_tick();
+    /* SEL-S1: selectionchange delivery */
+    sel_tick();
     /* RTC-S3: push MediaStream frames to <video> */
     {
         static unsigned char rgba[640 * 480 * 4];
