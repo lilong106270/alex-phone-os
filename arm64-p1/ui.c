@@ -23549,6 +23549,35 @@ struct shadow_ent {
 };
 static struct shadow_ent g_shadow[SHADOW_MAX];
 static int g_shadow_n, g_shadow_seq;
+
+/* ================= IFRAME-S1: frame registry =======
+   One entry per loaded <iframe>, keyed by host DOM
+   node index. The subdocument root is a detached
+   arena node tagged "#frame" whose light children
+   are the subdocument content (the shadow pattern):
+   the serializer expands the host to the frame
+   content, the flat preorder binds it back, and
+   document queries never reach it (detached root).
+   flags: sandbox state as set by iframe.c -
+   FRAME_F_SANDBOXED plus the allow-* bits the
+   sandbox attribute granted. Cap 8 frames per page
+   (stated). The engine sits with the DOM code
+   below; only the table lives here so the
+   fresh-page reset and the TAB-S2 live blob see
+   it. */
+#define FRAME_MAX 8
+#define FRAME_F_SANDBOXED 1
+#define FRAME_F_SCRIPTS 2
+#define FRAME_F_SAME_ORIGIN 4
+#define FRAME_F_FORMS 8
+#define FRAME_F_TOPNAV 16
+#define FRAME_F_POPUPS 32
+#define FRAME_F_MODALS 64
+struct frame_ent {
+    int host, root, flags;
+};
+static struct frame_ent g_frame[FRAME_MAX];
+static int g_frame_n;
 static struct { int node; char val[128]; } g_pop_ret[16];
 static int g_pop_nret;
 static int pop_find(int node)
@@ -41076,7 +41105,7 @@ static int web_is_block(const char *name)
         "footer", "nav", "main", "figure", "figcaption",
         "dl", "dt", "dd", "form", "fieldset", "address",
         "aside", "pre", "details", "summary", "hr",
-        "dialog", 0 /* POP-S1 */
+        "dialog", "iframe", 0 /* POP-S1, IFRAME-S1 */
     };
     int i;
     for (i = 0; blocks[i]; i++)
@@ -51352,6 +51381,152 @@ int shadow_host_attach(int host, int mode)
     dom_note_mutation();
     return root;
 }
+/* ================= IFRAME-S1: frame engine ======== */
+static int frame_find_host(int host)
+{
+    int i;
+    for (i = 0; i < g_frame_n; i++)
+        if (g_frame[i].host == host)
+            return i;
+    return -1;
+}
+static int frame_find_root(int root)
+{
+    int i;
+    for (i = 0; i < g_frame_n; i++)
+        if (g_frame[i].root == root)
+            return i;
+    return -1;
+}
+int frame_is_root(int n)
+{
+    return n > 0 && n < g_dom_nnodes &&
+           s_eq(dom_nodes[n].tag, "#frame");
+}
+int frame_host_root(int host)
+{
+    int i = frame_find_host(host);
+    return i >= 0 ? g_frame[i].root : -1;
+}
+int frame_root_host(int root)
+{
+    int i = frame_find_root(root);
+    return i >= 0 ? g_frame[i].host : -1;
+}
+int frame_count(void)
+{
+    return g_frame_n;
+}
+/* attach a fresh subdocument root to an iframe host;
+   returns the root node, the existing root when the
+   host already has one (navigation reuses it - the
+   caller clears its children), or -1 at the cap. */
+int frame_host_attach(int host)
+{
+    int i = frame_find_host(host), root;
+    if (i >= 0)
+        return g_frame[i].root;
+    if (host <= 0 || host >= g_dom_nnodes ||
+        dom_nodes[host].dead ||
+        dom_nodes[host].tag[0] == '#' ||
+        g_frame_n >= FRAME_MAX)
+        return -1;
+    root = dom_new_node("#frame");
+    if (root < 0)
+        return -1;
+    g_frame[g_frame_n].host = host;
+    g_frame[g_frame_n].root = root;
+    g_frame[g_frame_n].flags = 0;
+    g_frame_n++;
+    u_puts("UI FRAME attach host=");
+    u_dec((u64)host);
+    u_puts(" root=");
+    u_dec((u64)root);
+    u_putc('\n');
+    dom_note_mutation();
+    return root;
+}
+void frame_set_flags(int host, int flags)
+{
+    int i = frame_find_host(host);
+    if (i >= 0)
+        g_frame[i].flags = flags;
+}
+int frame_flags_of_host(int host)
+{
+    int i = frame_find_host(host);
+    return i >= 0 ? g_frame[i].flags : 0;
+}
+/* the iframe host whose subdocument contains n, or
+   -1 when n is in the top document / detached */
+int frame_of_node(int n)
+{
+    int x = n, guard = 0;
+    if (n <= 0 || n >= g_dom_nnodes)
+        return -1;
+    while (guard++ < 512) {
+        int p = dom_nodes[x].parent;
+        if (p < 0)
+            return -1;
+        if (frame_is_root(p))
+            return frame_root_host(p);
+        if (shadow_is_root(p)) {
+            x = shadow_root_host(p);
+            if (x < 0)
+                return -1;
+            continue;
+        }
+        x = p;
+    }
+    return -1;
+}
+/* IFRAME-S1: navigation routing for links and forms.
+   Returns the iframe host to navigate, -1 for the
+   top document, or -2 when the sandbox forbids it
+   (top navigation without allow-top-navigation,
+   _blank without allow-popups). An unknown named
+   target navigates the top document (stated: no
+   new tab is opened for it); _blank likewise
+   navigates top when allowed (stated). The actual
+   frame load is queued in iframe.c and runs on the
+   next JS tick. */
+extern int iframe_navigate_host(int host,
+                                const char *url,
+                                const char *method,
+                                const char *body,
+                                int blen);
+static int frame_route_target(int from_node,
+                              const char *target)
+{
+    int src = frame_of_node(from_node);
+    int flags = src >= 0 ? frame_flags_of_host(src) : 0;
+    int i;
+    if (!target || !target[0] || s_eq(target, "_self"))
+        return src;
+    if (s_eq(target, "_parent") || s_eq(target, "_top")) {
+        if ((flags & FRAME_F_SANDBOXED) &&
+            !(flags & FRAME_F_TOPNAV))
+            return -2;
+        return -1;
+    }
+    if (s_eq(target, "_blank")) {
+        if ((flags & FRAME_F_SANDBOXED) &&
+            !(flags & FRAME_F_POPUPS))
+            return -2;
+        return -1;
+    }
+    for (i = 1; i < g_dom_nnodes; i++) {
+        char nm[64];
+        if (dom_nodes[i].dead ||
+            !s_eq(dom_nodes[i].tag, "iframe"))
+            continue;
+        if (dom_get_attr(i, "name", nm,
+                         (int)sizeof nm) >= 0 &&
+            s_eq(nm, target))
+            return i;
+    }
+    return -1;
+}
 /* the tree root of n: a shadow root node, 0 for the
    document, or the topmost detached ancestor */
 int dom_root_of(int n)
@@ -51366,6 +51541,8 @@ int dom_root_of(int n)
         if (p == 0)
             return 0;
         if (shadow_is_root(p))
+            return p;
+        if (frame_is_root(p)) /* IFRAME-S1 */
             return p;
         x = p;
     }
@@ -51384,6 +51561,12 @@ int dom_is_connected(int n)
             return 0;
         if (shadow_is_root(p)) {
             x = shadow_root_host(p);
+            if (x < 0)
+                return 0;
+            continue;
+        }
+        if (frame_is_root(p)) { /* IFRAME-S1 */
+            x = frame_root_host(p);
             if (x < 0)
                 return 0;
             continue;
@@ -51519,6 +51702,9 @@ static int dom_flat_first_elem_child(int n)
     root = shadow_host_root(n);
     if (root >= 0)
         return dom_first_elem_child(root);
+    root = frame_host_root(n); /* IFRAME-S1 */
+    if (root >= 0)
+        return dom_first_elem_child(root);
     if (shadow_is_slot_in_tree(n) &&
         shadow_slot_assigned(n, assigned, 1, 0) > 0) {
         /* assigned content (even text-only) replaces
@@ -51535,6 +51721,8 @@ static int dom_flat_next_elem_sib(int n)
     if (n <= 0 || n >= g_dom_nnodes)
         return -1;
     p = dom_nodes[n].parent;
+    if (p > 0 && frame_host_root(p) >= 0)
+        return -1; /* IFRAME-S1: fallback content */
     if (p > 0 && shadow_host_root(p) >= 0) {
         /* a light child of a host: flat siblings are
            its co-assigned elements; unassigned light
@@ -51565,11 +51753,15 @@ int dom_flat_parent(int n)
         return -1;
     if (shadow_is_root(n))
         return shadow_root_host(n);
+    if (frame_is_root(n)) /* IFRAME-S1 */
+        return frame_root_host(n);
     p = dom_nodes[n].parent;
     if (p < 0)
         return -1;
     if (shadow_is_root(p))
         return shadow_root_host(p);
+    if (frame_is_root(p)) /* IFRAME-S1 */
+        return frame_root_host(p);
     if (p > 0 && shadow_host_root(p) >= 0) {
         slot = shadow_assigned_slot(n);
         if (slot >= 0)
@@ -52254,6 +52446,8 @@ static void dom_ser_node(struct dom_wr *w, int n,
         return;
     if (render)
         root = shadow_host_root(n);
+    if (render && root < 0)
+        root = frame_host_root(n); /* IFRAME-S1 */
     if (root >= 0) {
         /* host: shadow content replaces light
            children (assigned ones reappear at slots) */
@@ -52916,6 +53110,7 @@ int dom_attach_at(int parent, int child, int ref)
     if (dom_nodes[child].dead ||
         (dom_nodes[parent].tag[0] == '#' &&
          !s_eq(dom_nodes[parent].tag, "#shadow") &&
+         !s_eq(dom_nodes[parent].tag, "#frame") &&
          !s_eq(dom_nodes[parent].tag, "#frag")))
         return -1;
     /* SEL-S1: inserting a DocumentFragment splices its
@@ -54025,6 +54220,12 @@ static void dom_clear_range_subtree(int n, int depth)
     /* SHADOW-S1: shadow content ranges clear too, so
        a detached host's shadow cannot capture taps */
     root = shadow_host_root(n);
+    if (root >= 0)
+        for (c = dom_nodes[root].child0; c >= 0;
+             c = dom_nodes[c].nsib)
+            dom_clear_range_subtree(c, depth + 1);
+    /* IFRAME-S1: subdocument ranges likewise */
+    root = frame_host_root(n);
     if (root >= 0)
         for (c = dom_nodes[root].child0; c >= 0;
              c = dom_nodes[c].nsib)
@@ -62205,6 +62406,7 @@ void dom_html_set(int n, const char *html)
     if (n <= 0 || n >= g_dom_nnodes ||
         (dom_nodes[n].tag[0] == '#' &&
          !s_eq(dom_nodes[n].tag, "#shadow") &&
+         !s_eq(dom_nodes[n].tag, "#frame") &&
          !s_eq(dom_nodes[n].tag, "#frag"))) /* SEL-S1 */
         return;
     dom_clear_children(n);
@@ -68353,6 +68555,8 @@ static void web_parse(const u8 *s, int len)
         /* SHADOW-S1: and no shadow roots */
         g_shadow_n = 0;
         g_shadow_seq = 0;
+        /* IFRAME-S1: and no subdocuments */
+        g_frame_n = 0;
     }
     g_web_abs_depth = 0;
     g_web_fixed_depth = 0;
@@ -71161,8 +71365,17 @@ static int web_js_load(void)
         tgt[WEB_URL_MAX];
     static int was_pending[WEB_MAXSCRIPTS];
     int i, nj = 0;
-    if (g_web_nscripts == 0)
-        return 0;
+    if (g_web_nscripts == 0) {
+        /* IFRAME-S1: a scriptless page with iframes
+           still needs a JS context so the frames
+           load (iframe_install scans the DOM) */
+        for (i = 1; i < g_dom_nnodes; i++)
+            if (!dom_nodes[i].dead &&
+                s_eq(dom_nodes[i].tag, "iframe"))
+                break;
+        if (i >= g_dom_nnodes)
+            return 0;
+    }
     for (i = 0; i < g_web_nscripts; i++) {
         struct web_script *sc = &web_scripts[i];
         int st, hops = 0;
@@ -71434,6 +71647,41 @@ static void web_submit_form(int si)
         u_puts(" method=POST multipart url=");
         u_puts(FM->action);
         u_putc('\n');
+        /* IFRAME-S1: multipart forms route like the
+           urlencoded path below */
+        {
+            int src = S ? frame_of_node(S->node) : -1;
+            int flags = src >= 0
+                            ? frame_flags_of_host(src)
+                            : 0;
+            int route = -1;
+            if ((flags & FRAME_F_SANDBOXED) &&
+                !(flags & FRAME_F_FORMS)) {
+                u_puts("UI FRAME form-blocked\n");
+                return;
+            }
+            if (S && S->node > 0) {
+                char tgt[64];
+                int fn = S->node, guard = 0;
+                tgt[0] = 0;
+                while (fn > 0 && guard++ < 64 &&
+                       !s_eq(dom_nodes[fn].tag, "form"))
+                    fn = dom_nodes[fn].parent;
+                if (fn > 0)
+                    dom_get_attr(fn, "target", tgt,
+                                 (int)sizeof tgt);
+                route = frame_route_target(S->node, tgt);
+            }
+            if (route == -2) {
+                u_puts("UI FRAME nav-blocked form\n");
+                return;
+            }
+            if (route >= 0) {
+                iframe_navigate_host(route, FM->action,
+                                     "POST", body, bn);
+                return;
+            }
+        }
         web_submit_nav(g_web_url);
         web_load_m(FM->action, 1, body, bn);
         if (g_web_hist_i >= 0 &&
@@ -71524,7 +71772,6 @@ static void web_submit_form(int si)
     u_puts(FM->method ? " method=POST url=" : " method=GET url=");
     u_puts(FM->action);
     u_putc('\n');
-    web_submit_nav(g_web_url);
     if (FM->method == 0) {
         /* GET: the data set replaces any query/fragment
            the action carried */
@@ -71545,6 +71792,50 @@ static void web_submit_form(int si)
                 target[tn++] = body[k];
             target[tn] = 0;
         }
+    }
+    /* IFRAME-S1: a form inside a subdocument submits
+       into that frame (or its named target); a
+       sandboxed frame without allow-forms cannot
+       submit at all */
+    {
+        int src = S ? frame_of_node(S->node) : -1;
+        int flags = src >= 0
+                        ? frame_flags_of_host(src)
+                        : 0;
+        int route = -1;
+        if ((flags & FRAME_F_SANDBOXED) &&
+            !(flags & FRAME_F_FORMS)) {
+            u_puts("UI FRAME form-blocked\n");
+            return;
+        }
+        if (S && S->node > 0) {
+            char tgt[64];
+            int fn = S->node, guard = 0;
+            tgt[0] = 0;
+            while (fn > 0 && guard++ < 64 &&
+                   !s_eq(dom_nodes[fn].tag, "form"))
+                fn = dom_nodes[fn].parent;
+            if (fn > 0)
+                dom_get_attr(fn, "target", tgt,
+                             (int)sizeof tgt);
+            route = frame_route_target(S->node, tgt);
+        }
+        if (route == -2) {
+            u_puts("UI FRAME nav-blocked form\n");
+            return;
+        }
+        if (route >= 0) {
+            if (FM->method == 0)
+                iframe_navigate_host(route, target,
+                                     "GET", 0, 0);
+            else
+                iframe_navigate_host(route, FM->action,
+                                     "POST", body, bn);
+            return;
+        }
+    }
+    web_submit_nav(g_web_url);
+    if (FM->method == 0) {
         web_load(target);
     } else {
         web_load_m(FM->action, 1, body, bn);
@@ -71761,6 +72052,9 @@ static struct web_live_ent web_live_ents[] = {
        (the root nodes themselves are in dom_nodes) */
     LE(g_shadow_n), LE(g_shadow_seq),
     LEC(g_shadow, g_shadow_n),
+    /* IFRAME-S1: frame registry (roots in dom_nodes) */
+    LE(g_frame_n),
+    LEC(g_frame, g_frame_n),
 };
 #define WEB_LIVE_NENT \
     (int)(sizeof(web_live_ents) / sizeof(web_live_ents[0]))
@@ -82830,6 +83124,43 @@ static void web_hit(int tx, int ty)
                 u_puts(" url=");
                 u_puts(g_web_links[li]);
                 u_putc('\n');
+                /* IFRAME-S1: a link inside a subdocument
+                   (or naming a frame) navigates that
+                   frame, not the top document; the
+                   sandbox may forbid top navigation */
+                {
+                    int ln = -1, k2, route;
+                    char tgt[64];
+                    tgt[0] = 0;
+                    for (k2 = 1; k2 < g_dom_nnodes; k2++)
+                        if (!dom_nodes[k2].dead &&
+                            dom_nodes[k2].link == li) {
+                            ln = k2;
+                            break;
+                        }
+                    if (ln > 0)
+                        dom_get_attr(ln, "target", tgt,
+                                     (int)sizeof tgt);
+                    route = ln > 0
+                                ? frame_route_target(ln,
+                                                     tgt)
+                                : -1;
+                    if (route == -2) {
+                        u_puts("UI FRAME nav-blocked "
+                               "link\n");
+                        draw_browser();
+                        present();
+                        return;
+                    }
+                    if (route >= 0) {
+                        iframe_navigate_host(
+                            route, g_web_links[li],
+                            "GET", 0, 0);
+                        draw_browser();
+                        present();
+                        return;
+                    }
+                }
                 /* NAV-S1: same-origin link clicks are
                    offered to the navigate event first;
                    intercepted/prevented stays in-page */

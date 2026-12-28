@@ -379,6 +379,24 @@ extern void sel_install(JSContext *ctx, JSRuntime *rt,
 extern void sel_tick(void);
 extern void sel_end_page(void);
 extern void *sel_live_table(int *size);
+/* IFRAME-S1: iframe + postMessage (iframe.c) */
+extern void iframe_install(JSContext *ctx, JSRuntime *rt,
+                           JSValue glob, const char *url);
+extern void iframe_tick(void);
+extern void iframe_end_page(void);
+extern void *iframe_live_table(int *size);
+extern JSValue iframe_content_window(JSContext *ctx,
+                                     int host);
+extern JSValue iframe_content_document(JSContext *ctx,
+                                       int host);
+extern JSValue iframe_sandbox_list(JSContext *ctx,
+                                   int host);
+extern void iframe_src_changed(int host);
+extern void iframe_dispatch_enter(int node);
+extern void iframe_dispatch_exit(void);
+extern int frame_is_root(int n);
+extern int frame_host_root(int host);
+extern int frame_of_node(int n);
 extern int sel_is_content_editable(int node);
 extern int dom_node_geom(int n, int *x, int *y, int *w,
                          int *h, int *fx);
@@ -555,7 +573,9 @@ static const char *js_event_names[] = {
     "touchstart", "touchmove", "touchend", "touchcancel",
     /* SEL-S1: 65..68 selection + editing */
     "selectionchange", "beforeinput", "input",
-    "selectstart"
+    "selectstart",
+    /* IFRAME-S1: 69..70 frame load + postMessage */
+    "load", "message"
 };
 #define JS_EVENT_NNAMES \
     (int)(sizeof(js_event_names) / \
@@ -7438,6 +7458,14 @@ static JSValue js_el_canvas_dim_get(JSContext *ctx,
     if (node < 0)
         return JS_UNDEFINED;
     dom_tag_name(node, tag, (int)sizeof tag);
+    /* IFRAME-S1: iframe width/height are string
+       reflections (the IDL shape) */
+    if (strcmp(tag, "iframe") == 0) {
+        if (dom_get_attr(node, is_w ? "width" : "height",
+                         buf, (int)sizeof buf) < 0)
+            buf[0] = 0;
+        return JS_NewString(ctx, buf);
+    }
     if (strcmp(tag, "img") != 0)
         return JS_UNDEFINED;
     if (dom_get_attr(node, is_w ? "width" : "height", buf,
@@ -7467,7 +7495,15 @@ static JSValue js_el_canvas_dim_set(JSContext *ctx,
         node = js_el_node(ctx, t);
         if (node >= 0) {
             dom_tag_name(node, tag, (int)sizeof tag);
-            if (strcmp(tag, "img") == 0 &&
+            if (strcmp(tag, "iframe") == 0) {
+                const char *sv = JS_ToCString(ctx, a);
+                if (sv) {
+                    dom_set_attr(node,
+                                 is_w ? "width" : "height",
+                                 sv);
+                    JS_FreeCString(ctx, sv);
+                }
+            } else if (strcmp(tag, "img") == 0 &&
                 JS_ToInt32(ctx, &v, a) >= 0) {
                 snprintf(buf, sizeof buf, "%d", v);
                 dom_set_attr(node,
@@ -8150,6 +8186,28 @@ static JSValue js_el_media_src_get(JSContext *ctx,
 {
     int node;
     char buf[512];
+    /* IFRAME-S1: iframe src resolves against the page */
+    {
+        char tag[24];
+        node = js_el_node(ctx, t);
+        if (node >= 0) {
+            dom_tag_name(node, tag, (int)sizeof tag);
+            if (strcmp(tag, "iframe") == 0) {
+                char abs[512];
+                extern int sw_host_resolve(
+                    const char *base, const char *ref,
+                    char *out, int cap);
+                if (dom_get_attr(node, "src", buf,
+                                 (int)sizeof buf) < 0 ||
+                    !buf[0])
+                    return JS_NewString(ctx, "");
+                if (sw_host_resolve(g_js_url, buf, abs,
+                                    (int)sizeof abs) == 0)
+                    return JS_NewString(ctx, abs);
+                return JS_NewString(ctx, buf);
+            }
+        }
+    }
     if (!js_el_is_audio(ctx, t, &node))
         return JS_UNDEFINED;
     if (dom_get_attr(node, "src", buf, (int)sizeof buf) < 0)
@@ -8162,6 +8220,24 @@ static JSValue js_el_media_src_set(JSContext *ctx,
 {
     int node;
     const char *v;
+    /* IFRAME-S1: setting iframe src navigates the frame
+       (queued to the tick scan) */
+    {
+        char tag[24];
+        node = js_el_node(ctx, t);
+        if (node >= 0) {
+            dom_tag_name(node, tag, (int)sizeof tag);
+            if (strcmp(tag, "iframe") == 0) {
+                v = JS_ToCString(ctx, a);
+                if (v) {
+                    dom_set_attr(node, "src", v);
+                    iframe_src_changed(node);
+                    JS_FreeCString(ctx, v);
+                }
+                return JS_DupValue(ctx, a);
+            }
+        }
+    }
     if (!js_el_is_audio(ctx, t, &node))
         return JS_DupValue(ctx, a);
     v = JS_ToCString(ctx, a);
@@ -10053,6 +10129,112 @@ static JSValue js_el_dispatch(JSContext *ctx,
     return js_dispatch_to(ctx, node, argv[0]);
 }
 
+/* IFRAME-S1: iframe element surface (tag-gated, the
+   house rule: non-iframe elements read undefined) */
+static int js_el_is_iframe(JSContext *ctx, JSValueConst t,
+                           int *node_out)
+{
+    int node = js_el_node(ctx, t);
+    char tag[24];
+    if (node < 0)
+        return 0;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "iframe") != 0)
+        return 0;
+    *node_out = node;
+    return 1;
+}
+static JSValue js_el_content_window_get(JSContext *ctx,
+                                        JSValueConst t)
+{
+    int node;
+    if (!js_el_is_iframe(ctx, t, &node))
+        return JS_UNDEFINED;
+    return iframe_content_window(ctx, node);
+}
+static JSValue js_el_content_document_get(JSContext *ctx,
+                                          JSValueConst t)
+{
+    int node;
+    if (!js_el_is_iframe(ctx, t, &node))
+        return JS_UNDEFINED;
+    return iframe_content_document(ctx, node);
+}
+static JSValue js_el_sandbox_get(JSContext *ctx,
+                                 JSValueConst t)
+{
+    int node;
+    if (!js_el_is_iframe(ctx, t, &node))
+        return JS_UNDEFINED;
+    return iframe_sandbox_list(ctx, node);
+}
+static JSValue js_el_sandbox_set(JSContext *ctx,
+                                 JSValueConst t,
+                                 JSValueConst a)
+{
+    int node;
+    const char *v;
+    if (!js_el_is_iframe(ctx, t, &node))
+        return JS_DupValue(ctx, a);
+    v = JS_ToCString(ctx, a);
+    if (v) {
+        dom_set_attr(node, "sandbox", v);
+        JS_FreeCString(ctx, v);
+    }
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_el_iframe_attr_get(JSContext *ctx,
+                                     JSValueConst t,
+                                     const char *name)
+{
+    int node;
+    if (!js_el_is_iframe(ctx, t, &node))
+        return JS_UNDEFINED;
+    return js_attr_get(ctx, t, name);
+}
+static JSValue js_el_iframe_attr_set(JSContext *ctx,
+                                     JSValueConst t,
+                                     JSValueConst a,
+                                     const char *name)
+{
+    int node;
+    if (!js_el_is_iframe(ctx, t, &node))
+        return JS_DupValue(ctx, a);
+    js_attr_set(ctx, t, a, name);
+    if (strcmp(name, "srcdoc") == 0)
+        iframe_src_changed(node);
+    return JS_DupValue(ctx, a);
+}
+#define IFRAME_ATTR(name, attr)                              \
+    static JSValue js_el_##name##_get(JSContext *ctx,        \
+                                      JSValueConst t)        \
+    {                                                        \
+        return js_el_iframe_attr_get(ctx, t, attr);          \
+    }                                                        \
+    static JSValue js_el_##name##_set(JSContext *ctx,        \
+                                      JSValueConst t,        \
+                                      JSValueConst a)        \
+    {                                                        \
+        return js_el_iframe_attr_set(ctx, t, a, attr);       \
+    }
+IFRAME_ATTR(srcdoc, "srcdoc")
+IFRAME_ATTR(ifname, "name")
+IFRAME_ATTR(allow, "allow")
+IFRAME_ATTR(loading, "loading")
+IFRAME_ATTR(referrer_policy, "referrerpolicy")
+IFRAME_ATTR(scrolling, "scrolling")
+static JSValue js_el_get_svg_document(JSContext *ctx,
+                                      JSValueConst t,
+                                      int argc,
+                                      JSValueConst *argv)
+{
+    int node;
+    (void)argc; (void)argv;
+    if (!js_el_is_iframe(ctx, t, &node))
+        return JS_UNDEFINED;
+    return JS_NULL; /* no SVG document in a frame */
+}
+
 static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("tagName", js_el_tagname, js_noop_set),
     JS_CGETSET_DEF("id", js_el_id_get, js_el_id_set),
@@ -10086,6 +10268,29 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
                    js_el_ce_set),
     JS_CGETSET_DEF("isContentEditable", js_el_is_ce_get,
                    js_noop_set),
+    /* IFRAME-S1 */
+    JS_CGETSET_DEF("contentWindow",
+                   js_el_content_window_get, js_noop_set),
+    JS_CGETSET_DEF("contentDocument",
+                   js_el_content_document_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("sandbox", js_el_sandbox_get,
+                   js_el_sandbox_set),
+    JS_CGETSET_DEF("srcdoc", js_el_srcdoc_get,
+                   js_el_srcdoc_set),
+    JS_CGETSET_DEF("name", js_el_ifname_get,
+                   js_el_ifname_set),
+    JS_CGETSET_DEF("allow", js_el_allow_get,
+                   js_el_allow_set),
+    JS_CGETSET_DEF("loading", js_el_loading_get,
+                   js_el_loading_set),
+    JS_CGETSET_DEF("referrerPolicy",
+                   js_el_referrer_policy_get,
+                   js_el_referrer_policy_set),
+    JS_CGETSET_DEF("scrolling", js_el_scrolling_get,
+                   js_el_scrolling_set),
+    JS_CFUNC_DEF("getSVGDocument", 0,
+                 js_el_get_svg_document),
     JS_CGETSET_DEF("selectedIndex", js_el_selidx_get,
                    js_el_selidx_set),
     JS_CGETSET_DEF("checked", js_el_checked_get,
@@ -10996,10 +11201,14 @@ static int js_chain_parent(int n)
         return -1;
     if (shadow_is_root(n))
         return dom_flat_parent(n); /* the host */
+    if (frame_is_root(n)) /* IFRAME-S1: chain ends here */
+        return -1;
     p = dom_parent(n);
     if (p < 0)
         return -1;
     if (shadow_is_root(p))
+        return p;
+    if (frame_is_root(p)) /* IFRAME-S1: doc-level */
         return p;
     if (p > 0 && shadow_host_root(p) >= 0) {
         int slot = shadow_assigned_slot(n);
@@ -11044,6 +11253,7 @@ static void js_click_body(void *arg)
     n = j->node;
     if ((j->type >= 2 && j->type < 16 && j->type != 13) ||
         (j->type >= 30 && j->type <= 33) ||
+        j->type == 69 || /* IFRAME-S1: load */
         j->type == 35 || j->type == 36 ||
         j->type == 47 || j->type == 48 ||
         j->type == 56 || j->type == 57 ||
@@ -11055,6 +11265,10 @@ static void js_click_body(void *arg)
             chain[nc++] = n;
             if (shadow_is_root(n) && !j->composed)
                 break;
+            /* IFRAME-S1: events do not cross the frame
+               boundary into the parent document */
+            if (frame_is_root(n))
+                break;
             n = js_chain_parent(n);
         }
     }
@@ -11062,6 +11276,9 @@ static void js_click_body(void *arg)
     for (i = 0; i < nc; i++)
         JS_SetPropertyUint32(g_ctx, path, (uint32_t)i,
                              js_wrap_any(chain[i]));
+    /* IFRAME-S1: handlers inside a subdocument run as
+       that frame's script for access checks */
+    iframe_dispatch_enter(j->node);
     for (i = 0; i < nc; i++) {
         JSValue ev = JS_IsUndefined(j->ev)
                          ? JS_NewObject(g_ctx)
@@ -11217,6 +11434,7 @@ static void js_click_body(void *arg)
                 break;
         }
     }
+    iframe_dispatch_exit(); /* IFRAME-S1 */
     JS_FreeValue(g_ctx, path);
     js_drain_jobs();
     js_host_after_burst();
@@ -23931,6 +24149,11 @@ static void js_install_globals(JSContext *ctx)
         /* URLPAT-S1: URLPattern + URLSearchParams
            (lazy; also upgrades the URL stub) */
         urlpat_install(ctx);
+        /* IFRAME-S1: iframe + postMessage; scans the DOM
+           and loads subdocuments synchronously so parent
+           scripts see contentDocument; chains the window
+           addEventListener for message */
+        iframe_install(ctx, g_rt, glob, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -25422,6 +25645,7 @@ void js_end_page(void)
         a11y_end_page(); /* A11Y-S1 */
         input_end_page(); /* INPUT-S1 */
         sel_end_page(); /* SEL-S1 */
+        iframe_end_page(); /* IFRAME-S1 */
         g_js_focus_node = -1;
         JS_FreeContext(g_ctx);
         g_ctx = 0;
@@ -25533,6 +25757,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* A11Y-S1 table, filled at first save */
     { 0, 0 }, /* INPUT-S1 table, filled at first save */
     { 0, 0 }, /* SEL-S1 table, filled at first save */
+    { 0, 0 }, /* IFRAME-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -25547,7 +25772,8 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 static int js_live_total(void)
 {
     int i, off = 0;
-    /* Fill offsets count from the end: -1 INPUT-S1,
+    /* Fill offsets count from the end: -1 IFRAME-S1,
+       -2 SEL-S1, -3 INPUT-S1,
        -2 A11Y-S1, -3 PERF-S1, -4 OBSERVER-S1,
        -5 SHADOW-S1,
        -5 NAV-S1,
@@ -25577,128 +25803,132 @@ static int js_live_total(void)
        webgl -27.) */
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            sel_live_table(
+            iframe_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            input_live_table(
+            sel_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            a11y_live_table(
+            input_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            perf_live_table(
+            a11y_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            observer_live_table(
+            perf_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            shadow_live_table(
+            observer_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            nav_live_table(
+            shadow_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            sensor_live_table(
+            nav_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            bgsync_live_table(
+            sensor_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            record_live_table(
+            bgsync_live_table(
                 &js_live_ents[JS_LIVE_NENT - 10].size);
-    if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
-        js_live_ents[JS_LIVE_NENT - 12].ptr =
-            serial_live_table(
-                &js_live_ents[JS_LIVE_NENT - 12].size);
+    if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
+        js_live_ents[JS_LIVE_NENT - 11].ptr =
+            record_live_table(
+                &js_live_ents[JS_LIVE_NENT - 11].size);
     if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
         js_live_ents[JS_LIVE_NENT - 13].ptr =
-            midi_live_table(
+            serial_live_table(
                 &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
         js_live_ents[JS_LIVE_NENT - 14].ptr =
-            speech_live_table(
+            midi_live_table(
                 &js_live_ents[JS_LIVE_NENT - 14].size);
     if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
         js_live_ents[JS_LIVE_NENT - 15].ptr =
-            msession_live_table(
+            speech_live_table(
                 &js_live_ents[JS_LIVE_NENT - 15].size);
     if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
         js_live_ents[JS_LIVE_NENT - 16].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 16].size);
     if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
         js_live_ents[JS_LIVE_NENT - 17].ptr =
-            pay_live_table(
+            webusb_live_table(
                 &js_live_ents[JS_LIVE_NENT - 17].size);
     if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
         js_live_ents[JS_LIVE_NENT - 18].ptr =
-            cred_live_table(
+            pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 18].size);
     if (!js_live_ents[JS_LIVE_NENT - 19].ptr)
         js_live_ents[JS_LIVE_NENT - 19].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 19].size);
     if (!js_live_ents[JS_LIVE_NENT - 20].ptr)
         js_live_ents[JS_LIVE_NENT - 20].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 20].size);
     if (!js_live_ents[JS_LIVE_NENT - 21].ptr)
         js_live_ents[JS_LIVE_NENT - 21].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 21].size);
     if (!js_live_ents[JS_LIVE_NENT - 22].ptr)
         js_live_ents[JS_LIVE_NENT - 22].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 22].size);
     if (!js_live_ents[JS_LIVE_NENT - 23].ptr)
         js_live_ents[JS_LIVE_NENT - 23].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 23].size);
     if (!js_live_ents[JS_LIVE_NENT - 24].ptr)
         js_live_ents[JS_LIVE_NENT - 24].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 24].size);
     if (!js_live_ents[JS_LIVE_NENT - 25].ptr)
         js_live_ents[JS_LIVE_NENT - 25].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 25].size);
     if (!js_live_ents[JS_LIVE_NENT - 26].ptr)
         js_live_ents[JS_LIVE_NENT - 26].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 26].size);
     if (!js_live_ents[JS_LIVE_NENT - 27].ptr)
         js_live_ents[JS_LIVE_NENT - 27].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 27].size);
     if (!js_live_ents[JS_LIVE_NENT - 28].ptr)
         js_live_ents[JS_LIVE_NENT - 28].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 28].size);
     if (!js_live_ents[JS_LIVE_NENT - 29].ptr)
         js_live_ents[JS_LIVE_NENT - 29].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 29].size);
     if (!js_live_ents[JS_LIVE_NENT - 30].ptr)
         js_live_ents[JS_LIVE_NENT - 30].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 30].size);
     if (!js_live_ents[JS_LIVE_NENT - 31].ptr)
         js_live_ents[JS_LIVE_NENT - 31].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 31].size);
     if (!js_live_ents[JS_LIVE_NENT - 32].ptr)
         js_live_ents[JS_LIVE_NENT - 32].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 32].size);
+    if (!js_live_ents[JS_LIVE_NENT - 33].ptr)
+        js_live_ents[JS_LIVE_NENT - 33].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 33].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -26066,6 +26296,9 @@ void js_tick(void)
     input_tick();
     /* SEL-S1: selectionchange delivery */
     sel_tick();
+    /* IFRAME-S1: frame scan/navigation, load events,
+       postMessage delivery */
+    iframe_tick();
     /* RTC-S3: push MediaStream frames to <video> */
     {
         static unsigned char rgba[640 * 480 * 4];
