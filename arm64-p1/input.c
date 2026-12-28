@@ -649,6 +649,12 @@ int input_suppress_click(void)
 {
     return g_input.suppress_click;
 }
+/* the suppression covers exactly one tap: consuming
+   it must not swallow a later chrome tap */
+void input_clear_suppress(void)
+{
+    g_input.suppress_click = 0;
+}
 int input_click_detail(void)
 {
     return g_input.click_detail ? g_input.click_detail

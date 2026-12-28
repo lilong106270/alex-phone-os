@@ -22768,6 +22768,7 @@ extern int input_wheel(int node, int x, int y, int dx,
                        int dy);
 extern void input_longpress(int drift);
 extern int input_suppress_click(void);
+extern void input_clear_suppress(void);
 extern int input_click_detail(void);
 extern void input_after_click(int node, int x, int y);
 /* A11Y-S1: focus model + accessibility tree (jsrun.c /
@@ -91171,6 +91172,8 @@ void ui_main(const void *dtb_ptr)
                        contextmenu, suppresses the click */
                     if (!input_suppress_click())
                         web_hit(tx, ty);
+                    else
+                        input_clear_suppress();
                 } else if (app_at(g_app)->page == 26) {
                     mus_hit(tx, ty);
                 } else if (app_at(g_app)->page == 27) {
