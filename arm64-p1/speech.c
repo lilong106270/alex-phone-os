@@ -1319,6 +1319,33 @@ static JSValue synth_cancel(JSContext *ctx,
     g_sp.paused = 0;
     return JS_UNDEFINED;
 }
+
+/* A11Y-S1: system reader announcements ride the same
+   synthesis queue as page speech. The utterance is a
+   real SpeechSynthesisUtterance object (no listeners),
+   so start/end/boundary machinery treats it like any
+   other queued utterance. */
+void speech_announce(const char *text)
+{
+    JSValue obj, argv[1];
+    if (!g_sp.ctx || !text || !text[0])
+        return;
+    obj = JS_NewObjectClass(g_sp.ctx, cls_utt);
+    JS_SetPropertyStr(g_sp.ctx, obj, "text",
+                      JS_NewString(g_sp.ctx, text));
+    JS_SetPropertyStr(g_sp.ctx, obj, "lang",
+                      JS_NewString(g_sp.ctx, "en-US"));
+    argv[0] = obj;
+    synth_speak(g_sp.ctx, JS_UNDEFINED, 1, argv);
+    JS_FreeValue(g_sp.ctx, obj);
+    sp_marker("announce", (long)strlen(text));
+}
+void speech_cancel_all(void)
+{
+    if (!g_sp.ctx)
+        return;
+    synth_cancel(g_sp.ctx, JS_UNDEFINED, 0, 0);
+}
 static JSValue synth_add_listener(JSContext *ctx,
                                   JSValueConst this_val,
                                   int argc,

@@ -62,7 +62,8 @@ extern int pwa_host_bip_pending(void);   /* consume: 1 once */
 extern int pwa_host_installed_pending(void);
 extern int pwa_host_prompt_show(void);   /* 1 = dialog up */
 extern int pwa_host_prompt_result(void); /* -1 pend 0 no 1 yes */
-extern int pwa_host_display_mode(void);  /* 0 browser 1 standalone
+extern int pwa_host_display_mode(void);
+extern int a11y_host_prefs(void); /* A11Y-S1 */  /* 0 browser 1 standalone
                                             2 minimal-ui 3 fullscreen */
 
 #define PWA_MAX_LISTEN 16
@@ -353,6 +354,34 @@ static int mq_feature_js(const char **p, int *bad)
         if (!strncmp(name, "max-", 4))
             return actual <= v;
         return actual == v;
+    }
+    /* A11Y-S1: user preference features, driven by
+       the settings toggles through the ui.c bridge
+       (bit1 reduced motion, bit2 contrast) */
+    if (!strcmp(name, "prefers-reduced-motion")) {
+        int on = (a11y_host_prefs() >> 1) & 1;
+        if (!val[0])
+            return on;
+        if (!strcmp(val, "reduce"))
+            return on;
+        if (!strcmp(val, "no-preference"))
+            return !on;
+        *bad = 1;
+        return 0;
+    }
+    if (!strcmp(name, "prefers-contrast")) {
+        int on = (a11y_host_prefs() >> 2) & 1;
+        if (!val[0])
+            return on;
+        if (!strcmp(val, "more"))
+            return on;
+        if (!strcmp(val, "no-preference"))
+            return !on;
+        if (!strcmp(val, "less") ||
+            !strcmp(val, "custom"))
+            return 0;
+        *bad = 1;
+        return 0;
     }
     *bad = 1; /* unknown feature poisons (CSS rule) */
     return 0;

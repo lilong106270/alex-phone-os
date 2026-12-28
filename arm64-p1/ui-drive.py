@@ -51000,6 +51000,357 @@ def main_stream():
     return rc
 
 
+def main_a11y():
+    """A11Y-S1: accessibility / ARIA subset.
+
+    Single boot, proxy :8126 + site :8130, fresh disk.
+    Settings first: the sixth section (reader) opens and
+    all three toggles (reader announcements, reduced
+    motion, contrast) turn on. Then /a11y.html load-run
+    legs (reflection IDL, implicit/explicit roles,
+    accessible name sources, descriptions, tabIndex,
+    focus events + relatedTarget + activeElement,
+    :focus vs :focus-visible under script focus,
+    matchMedia + CSS prefers-*), live-region
+    announcements (polite status, assertive alert with
+    speech cancel), the real Tab order (positive
+    tabindex first, then document order) with reader
+    announcements and :focus-visible, Shift+Tab back,
+    Enter activation, the reader panel from the browser
+    menu (tree sheet, next/read/close), a settings
+    contrast toggle firing matchMedia change on return,
+    and the demo page.
+    Evidence: logs/parallel-a11y-serial.log,
+    results/parallel-a11y-{page,panel,demo}.png.
+    """
+    tag = "parallel-a11y"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "a11y-s1",
+                        "a11y-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=90):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+        from PIL import Image
+        return Image.open(os.path.join(
+            RESULTS, f"{name}.png")).convert("RGB")
+
+    def find_colour(img, rgb, tol=28, y0=380, y1=2350):
+        hits = []
+        for y in range(y0, y1, 6):
+            for x in range(40, 1040, 12):
+                r, g, b = img.getpixel((x, y))
+                if abs(r - rgb[0]) < tol and \
+                        abs(g - rgb[1]) < tol and \
+                        abs(b - rgb[2]) < tol:
+                    hits.append((x, y))
+        return hits
+
+    def settings_a11y(toggles):
+        """From home: open settings, the reader section,
+        flip the named toggle rows (0 reader, 1 motion,
+        2 contrast), back home. Returns log offset."""
+        off = _log_size(log1)
+        open_home_app(qmp, log1, "settings")
+        time.sleep(0.5)
+        qmp.tap(*set_row_center(5))
+        if not wait_marker(off, "UI OPEN page=a11y", 30):
+            raise RuntimeError("a11y section did not open")
+        time.sleep(0.5)
+        for row in toggles:
+            qmp.tap(*set_option_center(row))
+            time.sleep(0.6)
+        qmp.tap(*BACK_C)
+        time.sleep(0.5)
+        qmp.tap(*BACK_C)
+        time.sleep(0.5)
+        return off
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+
+        # settings: reader + motion + contrast on
+        off = settings_a11y([0, 1, 2])
+        if not wait_marker(
+                off, "UI SET a11y reader=1 motion=1 "
+                     "contrast=1", 30):
+            raise RuntimeError("a11y toggles did not set")
+        steps.append("settings reader/motion/contrast on")
+
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+        off = nav("127.0.0.1:8130/a11y.html", "A11Y Fixture")
+        wants = ["api", "reflect", "role-implicit",
+                 "role-explicit", "name-labelledby",
+                 "name-label", "name-content", "name-host",
+                 "name-placeholder-title", "desc",
+                 "tabindex-idl", "focus-events",
+                 "focus-visible-script", "mq-motion",
+                 "mq-contrast", "mq-css"]
+        for w in wants:
+            if not wait_marker(
+                    off, f"UI JS log A11Y {w}=ok", 90):
+                raise RuntimeError(f"A11Y {w}=ok missing")
+        if not wait_marker(off, "UI JS log A11Y ready=ok",
+                           30):
+            raise RuntimeError("A11Y ready missing")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "UI JS log A11Y " in ln
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"A11Y failures: {fails}")
+        steps.append(f"{len(wants)} A11Y load checks ok")
+
+        # live regions speak through the synth queue
+        if not wait_marker(
+                off, "A11Y live", 60):
+            raise RuntimeError("live polite marker missing")
+        if not wait_marker(
+                off, "text=Saved OK", 30):
+            raise RuntimeError("live polite text missing")
+        if not wait_marker(
+                off, "text=Error now", 60):
+            raise RuntimeError("live assertive missing")
+        if not wait_marker(off, "SPEECH cancel", 30):
+            raise RuntimeError("assertive cancel missing")
+        steps.append("live polite + assertive announced")
+
+        # real Tab order: positive tabindex first
+        seq = ["ti1", "ti2", "lnk", "b1", "b2", "em",
+               "ck", "dv"]
+        base = _log_size(log1)
+        for eid in seq:
+            qmp.key("tab")
+            if not wait_marker(
+                    base, f"UI JS log FOCUSIN {eid} fv=true",
+                    30):
+                raise RuntimeError(
+                    f"tab focus {eid} missing")
+            time.sleep(0.35)
+        steps.append("tab order + focus-visible ok")
+        if not wait_marker(
+                base, "announce", 30):
+            raise RuntimeError("focus announce missing")
+        if not wait_marker(
+                base, "text=First field, textbox", 30):
+            raise RuntimeError("announce name/role missing")
+        if not wait_marker(
+                base, "text=Save, button", 30):
+            raise RuntimeError("announce button missing")
+        steps.append("reader announces name + role")
+
+        # Shift+Tab walks back to the checkbox
+        base = _log_size(log1)
+        qmp.key_combo("shift", "tab")
+        if not wait_marker(
+                base, "UI JS log FOCUSIN ck fv=true", 30):
+            raise RuntimeError("shift+tab back missing")
+        steps.append("shift+tab ok")
+
+        # Space toggles the focused checkbox
+        base = _log_size(log1)
+        qmp.key("spc")
+        if not wait_marker(base, "UI WEB check", 30):
+            raise RuntimeError("space toggle missing")
+        steps.append("space activates checkbox")
+
+        # Tab to dv, Enter activates the role=button div
+        base = _log_size(log1)
+        qmp.key("tab")
+        if not wait_marker(
+                base, "UI JS log FOCUSIN dv fv=true", 30):
+            raise RuntimeError("tab to dv missing")
+        base = _log_size(log1)
+        qmp.key("ret")
+        if not wait_marker(base, "UI JS log CLICK dv", 30):
+            raise RuntimeError("enter activation missing")
+        if not wait_marker(
+                base, "KEYDOWN key=Enter", 30):
+            raise RuntimeError("keydown Enter missing")
+        steps.append("enter activates + keydown ok")
+
+        img = shot("parallel-a11y-page")
+        if not find_colour(img, (250, 204, 21)):
+            raise RuntimeError("focus ring colour missing")
+        steps.append("focus ring painted")
+
+        # reader panel from the browser menu
+        base = _log_size(log1)
+        qmp.tap(1000, 252)  # menu button
+        time.sleep(0.6)
+        qmp.tap(836, 596)   # reader panel row
+        if not wait_marker(base, "UI A11Y panel open n=",
+                           30):
+            raise RuntimeError("panel did not open")
+        time.sleep(0.8)
+        img = shot("parallel-a11y-panel")
+        if not find_colour(img, (15, 23, 42), y0=1200):
+            raise RuntimeError("panel sheet colour missing")
+        steps.append("reader panel open + painted")
+        base = _log_size(log1)
+        qmp.tap(417, 2276)  # next item
+        if not wait_marker(base, "UI A11Y panel step node=",
+                           30):
+            raise RuntimeError("panel next missing")
+        time.sleep(0.6)
+        base = _log_size(log1)
+        qmp.tap(675, 2276)  # read current
+        if not wait_marker(base, "UI A11Y panel read node=",
+                           30):
+            raise RuntimeError("panel read missing")
+        base = _log_size(log1)
+        qmp.tap(933, 2276)  # close
+        if not wait_marker(base, "UI A11Y panel close", 30):
+            raise RuntimeError("panel close missing")
+        steps.append("panel next/read/close ok")
+
+        # settings contrast off -> matchMedia change on
+        # return to the browser page
+        qmp.key("esc")  # back home (legacy channel)
+        time.sleep(0.8)
+        off = settings_a11y([2])
+        if not wait_marker(
+                off, "UI SET a11y reader=1 motion=1 "
+                     "contrast=0", 30):
+            raise RuntimeError("contrast toggle off failed")
+        base = _log_size(log1)
+        open_home_app(qmp, log1, "browser")
+        if not wait_marker(
+                base, "MQCHANGE contrast matches=false",
+                60):
+            raise RuntimeError("matchMedia change missing")
+        steps.append("matchMedia change event ok")
+
+        # demo page
+        off = nav("127.0.0.1:8130/a11y-demo.html",
+                  "朗读演示")
+        if not wait_marker(off, "UI JS log DEMO ready", 60):
+            raise RuntimeError("demo ready missing")
+        base = _log_size(log1)
+        # three nav links, then Save; the reader
+        # announcement is the evidence (and keeps the
+        # idle lock away - no long silent waits)
+        for _ in range(4):
+            qmp.key("tab")
+            time.sleep(0.5)
+        if not wait_marker(base, "text=Save, button", 30):
+            raise RuntimeError("demo tab to save missing")
+        base = _log_size(log1)
+        qmp.key("ret")
+        if not wait_marker(base, "UI JS log DEMO saved",
+                           30):
+            raise RuntimeError("demo save missing")
+        if not wait_marker(base, "text=Saved OK", 60):
+            raise RuntimeError("demo live announce missing")
+        steps.append("demo tab + save + live announce ok")
+        img = shot("parallel-a11y-demo")
+        steps.append("demo painted")
+        rc = 0
+    except Exception as e:
+        steps.append(f"FAIL: {e}")
+    finally:
+        if qmp is not None:
+            try:
+                qmp.quit()
+            except Exception:
+                pass
+        if qemu is not None:
+            try:
+                qemu.wait(timeout=10)
+            except Exception:
+                qemu.kill()
+        for p in procs:
+            p.terminate()
+    for s_ in steps:
+        print(s_)
+    print("RESULT a11y rc=%d" % rc)
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -51171,6 +51522,8 @@ if __name__ == "__main__":
         sys.exit(main_perf())
     if len(sys.argv) > 1 and sys.argv[1] == "urlpat":
         sys.exit(main_urlpat())
+    if len(sys.argv) > 1 and sys.argv[1] == "a11y":
+        sys.exit(main_a11y())
     if len(sys.argv) > 1 and sys.argv[1] == "stream":
         sys.exit(main_stream())
     if len(sys.argv) > 1 and sys.argv[1] == "nav":

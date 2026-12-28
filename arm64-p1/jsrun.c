@@ -323,6 +323,21 @@ extern void perf_resource(const char *url,
                           long hdr_bytes);
 extern void perf_longtask(unsigned long long start_ms,
                           unsigned long long dur_ms);
+/* A11Y-S1: accessibility / ARIA subset (a11y.c) plus
+   the ui.c focus host bridge */
+extern void a11y_install(JSContext *ctx, JSValue glob);
+extern void a11y_tick(void);
+extern void a11y_end_page(void);
+extern void *a11y_live_table(int *size);
+extern JSValue a11y_el_get(JSContext *ctx,
+                           JSValueConst this_val,
+                           int magic);
+extern JSValue a11y_el_set(JSContext *ctx,
+                           JSValueConst this_val,
+                           JSValueConst val, int magic);
+extern void a11y_focus_changed(int node, int via);
+extern void a11y_host_focus_set(int node, int via);
+extern int a11y_focusable(int node, int sequential);
 extern int dom_node_geom(int n, int *x, int *y, int *w,
                          int *h, int *fx);
 extern int dom_host_scroll_y(void);
@@ -484,7 +499,10 @@ static const char *js_event_names[] = {
     /* POP-S1: 30..33 */
     "beforetoggle", "toggle", "close", "cancel",
     /* SHADOW-S1: 34 */
-    "slotchange"
+    "slotchange",
+    /* A11Y-S1: 35..40 focus + keyboard */
+    "focus", "blur", "focusin", "focusout",
+    "keydown", "keyup"
 };
 #define JS_EVENT_NNAMES \
     (int)(sizeof(js_event_names) / \
@@ -1175,12 +1193,21 @@ int js_sel_select_all(void)
     g_js_sel1 = n;
     return 1;
 }
+/* A11Y-S1: the one focus model. via: 0 script,
+   1 tap, 2 keyboard. Defined with the event dispatch
+   machinery below; every focus change in the system
+   (element.focus()/blur(), tap, Tab navigation, the
+   a11y panel) goes through it so activeElement, the
+   :focus/:focus-visible state, focus events and the
+   reader announcement can never disagree. */
+int js_focus_set(int node, int via);
+int js_focus_node(void);
 static JSValue js_el_focus(JSContext *ctx,
                            JSValueConst this_val, int argc,
                            JSValueConst *argv)
 {
     (void)argc; (void)argv;
-    g_js_focus_node = js_el_node(ctx, this_val);
+    js_focus_set(js_el_node(ctx, this_val), 0);
     g_js_sel0 = g_js_sel1 = 0;
     return JS_UNDEFINED;
 }
@@ -1190,7 +1217,7 @@ static JSValue js_el_blur(JSContext *ctx,
 {
     (void)argc; (void)argv;
     if (js_el_node(ctx, this_val) == g_js_focus_node)
-        g_js_focus_node = -1;
+        js_focus_set(-1, 0);
     return JS_UNDEFINED;
 }
 static JSValue js_el_select(JSContext *ctx,
@@ -1198,7 +1225,7 @@ static JSValue js_el_select(JSContext *ctx,
                             JSValueConst *argv)
 {
     (void)argc; (void)argv;
-    g_js_focus_node = js_el_node(ctx, this_val);
+    js_focus_set(js_el_node(ctx, this_val), 0);
     js_sel_select_all();
     return JS_UNDEFINED;
 }
@@ -1208,7 +1235,7 @@ static JSValue js_el_set_sel_range(JSContext *ctx,
                                    JSValueConst *argv)
 {
     int32_t a = 0, b = 0;
-    g_js_focus_node = js_el_node(ctx, this_val);
+    js_focus_set(js_el_node(ctx, this_val), 0);
     if (argc > 0)
         JS_ToInt32(ctx, &a, argv[0]);
     if (argc > 1)
@@ -1322,6 +1349,31 @@ static JSValue js_el_getattr(JSContext *ctx,
     if (dom_get_attr(node, name, buf, (int)sizeof buf) < 0)
         return JS_NULL;
     return JS_NewString(ctx, buf);
+}
+
+/* A11Y-S1: hasAttribute (the reflection legs and
+   page code expect it beside get/set/remove) */
+static JSValue js_el_hasattr(JSContext *ctx,
+                             JSValueConst this_val,
+                             int argc,
+                             JSValueConst *argv)
+{
+    int node = js_el_node(ctx, this_val);
+    const char *nm;
+    char name[24];
+    int r;
+    if (node < 0 || argc < 1)
+        return JS_FALSE;
+    nm = JS_ToCString(ctx, argv[0]);
+    if (!nm)
+        return JS_FALSE;
+    if (nm[0] == '-' && nm[1] == '-')
+        js_scopy(name, nm, (int)sizeof name);
+    else
+        js_lower_name(name, nm, (int)sizeof name);
+    JS_FreeCString(ctx, nm);
+    r = dom_has_attr(node, name);
+    return JS_NewBool(ctx, r);
 }
 static JSValue js_el_setattr(JSContext *ctx,
                              JSValueConst this_val, int argc,
@@ -9780,6 +9832,7 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CFUNC_DEF("getAnimations", 1,
                  js_el_get_animations),
     JS_CFUNC_DEF("getAttribute", 1, js_el_getattr),
+    JS_CFUNC_DEF("hasAttribute", 1, js_el_hasattr),
     JS_CFUNC_DEF("setAttribute", 2, js_el_setattr),
     JS_CFUNC_DEF("removeAttribute", 1, js_el_delattr),
     JS_CFUNC_DEF("addEventListener", 2, js_el_addlistener),
@@ -9884,6 +9937,112 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
                    js_el_preload_set),
     JS_CGETSET_DEF("srcObject", js_el_srcobject_get,
                    js_el_srcobject_set),
+    /* A11Y-S1: ARIA reflection + computedRole/Name +
+       tabIndex + hidden (magic = a11y.c table row) */
+    JS_CGETSET_MAGIC_DEF("role", a11y_el_get,
+                         a11y_el_set, 0),
+    JS_CGETSET_MAGIC_DEF("ariaLabel", a11y_el_get,
+                         a11y_el_set, 1),
+    JS_CGETSET_MAGIC_DEF("ariaLabelledBy", a11y_el_get,
+                         a11y_el_set, 2),
+    JS_CGETSET_MAGIC_DEF("ariaDescribedBy", a11y_el_get,
+                         a11y_el_set, 3),
+    JS_CGETSET_MAGIC_DEF("ariaDescription", a11y_el_get,
+                         a11y_el_set, 4),
+    JS_CGETSET_MAGIC_DEF("ariaHidden", a11y_el_get,
+                         a11y_el_set, 5),
+    JS_CGETSET_MAGIC_DEF("ariaChecked", a11y_el_get,
+                         a11y_el_set, 6),
+    JS_CGETSET_MAGIC_DEF("ariaDisabled", a11y_el_get,
+                         a11y_el_set, 7),
+    JS_CGETSET_MAGIC_DEF("ariaExpanded", a11y_el_get,
+                         a11y_el_set, 8),
+    JS_CGETSET_MAGIC_DEF("ariaSelected", a11y_el_get,
+                         a11y_el_set, 9),
+    JS_CGETSET_MAGIC_DEF("ariaPressed", a11y_el_get,
+                         a11y_el_set, 10),
+    JS_CGETSET_MAGIC_DEF("ariaCurrent", a11y_el_get,
+                         a11y_el_set, 11),
+    JS_CGETSET_MAGIC_DEF("ariaLevel", a11y_el_get,
+                         a11y_el_set, 12),
+    JS_CGETSET_MAGIC_DEF("ariaValueNow", a11y_el_get,
+                         a11y_el_set, 13),
+    JS_CGETSET_MAGIC_DEF("ariaValueMin", a11y_el_get,
+                         a11y_el_set, 14),
+    JS_CGETSET_MAGIC_DEF("ariaValueMax", a11y_el_get,
+                         a11y_el_set, 15),
+    JS_CGETSET_MAGIC_DEF("ariaValueText", a11y_el_get,
+                         a11y_el_set, 16),
+    JS_CGETSET_MAGIC_DEF("ariaRequired", a11y_el_get,
+                         a11y_el_set, 17),
+    JS_CGETSET_MAGIC_DEF("ariaInvalid", a11y_el_get,
+                         a11y_el_set, 18),
+    JS_CGETSET_MAGIC_DEF("ariaReadOnly", a11y_el_get,
+                         a11y_el_set, 19),
+    JS_CGETSET_MAGIC_DEF("ariaMultiline", a11y_el_get,
+                         a11y_el_set, 20),
+    JS_CGETSET_MAGIC_DEF("ariaOrientation", a11y_el_get,
+                         a11y_el_set, 21),
+    JS_CGETSET_MAGIC_DEF("ariaLive", a11y_el_get,
+                         a11y_el_set, 22),
+    JS_CGETSET_MAGIC_DEF("ariaAtomic", a11y_el_get,
+                         a11y_el_set, 23),
+    JS_CGETSET_MAGIC_DEF("ariaBusy", a11y_el_get,
+                         a11y_el_set, 24),
+    JS_CGETSET_MAGIC_DEF("ariaControls", a11y_el_get,
+                         a11y_el_set, 25),
+    JS_CGETSET_MAGIC_DEF("ariaOwns", a11y_el_get,
+                         a11y_el_set, 26),
+    JS_CGETSET_MAGIC_DEF("ariaFlowTo", a11y_el_get,
+                         a11y_el_set, 27),
+    JS_CGETSET_MAGIC_DEF("ariaActiveDescendant", a11y_el_get,
+                         a11y_el_set, 28),
+    JS_CGETSET_MAGIC_DEF("ariaColCount", a11y_el_get,
+                         a11y_el_set, 29),
+    JS_CGETSET_MAGIC_DEF("ariaColIndex", a11y_el_get,
+                         a11y_el_set, 30),
+    JS_CGETSET_MAGIC_DEF("ariaColSpan", a11y_el_get,
+                         a11y_el_set, 31),
+    JS_CGETSET_MAGIC_DEF("ariaRowCount", a11y_el_get,
+                         a11y_el_set, 32),
+    JS_CGETSET_MAGIC_DEF("ariaRowIndex", a11y_el_get,
+                         a11y_el_set, 33),
+    JS_CGETSET_MAGIC_DEF("ariaRowSpan", a11y_el_get,
+                         a11y_el_set, 34),
+    JS_CGETSET_MAGIC_DEF("ariaPosInSet", a11y_el_get,
+                         a11y_el_set, 35),
+    JS_CGETSET_MAGIC_DEF("ariaSetSize", a11y_el_get,
+                         a11y_el_set, 36),
+    JS_CGETSET_MAGIC_DEF("ariaSort", a11y_el_get,
+                         a11y_el_set, 37),
+    JS_CGETSET_MAGIC_DEF("ariaAutoComplete", a11y_el_get,
+                         a11y_el_set, 38),
+    JS_CGETSET_MAGIC_DEF("ariaHasPopup", a11y_el_get,
+                         a11y_el_set, 39),
+    JS_CGETSET_MAGIC_DEF("ariaKeyShortcuts", a11y_el_get,
+                         a11y_el_set, 40),
+    JS_CGETSET_MAGIC_DEF("ariaModal", a11y_el_get,
+                         a11y_el_set, 41),
+    JS_CGETSET_MAGIC_DEF("ariaMultiSelectable", a11y_el_get,
+                         a11y_el_set, 42),
+    JS_CGETSET_MAGIC_DEF("ariaPlaceholder", a11y_el_get,
+                         a11y_el_set, 43),
+    JS_CGETSET_MAGIC_DEF("ariaRelevant", a11y_el_get,
+                         a11y_el_set, 44),
+    JS_CGETSET_MAGIC_DEF("ariaRoleDescription", a11y_el_get,
+                         a11y_el_set, 45),
+    JS_CGETSET_MAGIC_DEF("computedRole", a11y_el_get,
+                         a11y_el_set, 46),
+    JS_CGETSET_MAGIC_DEF("computedName", a11y_el_get,
+                         a11y_el_set, 47),
+    JS_CGETSET_MAGIC_DEF("tabIndex", a11y_el_get,
+                         a11y_el_set, 48),
+    JS_CGETSET_MAGIC_DEF("hidden", a11y_el_get,
+                         a11y_el_set, 49),
+    JS_CGETSET_MAGIC_DEF("ariaDetails", a11y_el_get,
+                         a11y_el_set, 50),
+    JS_CGETSET_MAGIC_DEF("ariaErrorMessage", a11y_el_get,
+                         a11y_el_set, 51),
 };
 static const JSCFunctionListEntry js_cl_proto_funcs[] = {
     JS_CFUNC_DEF("add", 1, js_cl_add),
@@ -10353,6 +10512,23 @@ static JSValue js_doc_body_get(JSContext *ctx,
     (void)this_val;
     return js_qs_common(ctx, "body", 0);
 }
+/* A11Y-S1: activeElement is the focused element, or
+   <body> when nothing is focused (the browser rule) */
+static JSValue js_doc_active_element_get(
+    JSContext *ctx, JSValueConst this_val)
+{
+    (void)this_val;
+    if (g_js_focus_node > 0)
+        return js_el_wrap(g_js_focus_node);
+    return js_qs_common(ctx, "body", 0);
+}
+static JSValue js_doc_has_focus(JSContext *ctx,
+                                JSValueConst t, int argc,
+                                JSValueConst *argv)
+{
+    (void)t; (void)argc; (void)argv;
+    return JS_TRUE; /* single-window guest, stated */
+}
 static JSValue js_doc_root_get(JSContext *ctx,
                                JSValueConst this_val)
 {
@@ -10448,6 +10624,12 @@ struct js_click_job {
        readback for beforetoggle/cancel */
     char old_state[8], new_state[8];
     int *prevented_out;
+    /* A11Y-S1: FocusEvent.relatedTarget and the
+       KeyboardEvent fields (mods: 1 shift 2 ctrl
+       4 alt 8 meta) */
+    int related;
+    char key[24], code[24];
+    int key_code, mods;
 };
 /* SHADOW-S1: wrap a chain node for JS - shadow
    roots present as ShadowRoot objects */
@@ -10516,6 +10698,7 @@ static void js_click_body(void *arg)
     n = j->node;
     if ((j->type >= 2 && j->type < 16 && j->type != 13) ||
         (j->type >= 30 && j->type <= 33) ||
+        j->type == 35 || j->type == 36 ||
         !j->bubbles) {
         if (n > 0)
             chain[nc++] = n;
@@ -10568,6 +10751,48 @@ static void js_click_body(void *arg)
             JS_SetPropertyStr(g_ctx, ev, "newState",
                               JS_NewString(g_ctx,
                                            j->new_state));
+        }
+        if (j->type >= 35 && j->type <= 38) {
+            /* A11Y-S1: FocusEvent.relatedTarget */
+            if (j->related > 0)
+                JS_SetPropertyStr(
+                    g_ctx, ev, "relatedTarget",
+                    js_wrap_any(j->related));
+            else
+                JS_SetPropertyStr(g_ctx, ev,
+                                  "relatedTarget",
+                                  JS_NULL);
+        }
+        if (j->type == 39 || j->type == 40) {
+            /* A11Y-S1: KeyboardEvent fields */
+            JS_SetPropertyStr(g_ctx, ev, "key",
+                              JS_NewString(g_ctx,
+                                           j->key));
+            JS_SetPropertyStr(g_ctx, ev, "code",
+                              JS_NewString(g_ctx,
+                                           j->code));
+            JS_SetPropertyStr(
+                g_ctx, ev, "keyCode",
+                JS_NewInt32(g_ctx, j->key_code));
+            JS_SetPropertyStr(
+                g_ctx, ev, "which",
+                JS_NewInt32(g_ctx, j->key_code));
+            JS_SetPropertyStr(
+                g_ctx, ev, "shiftKey",
+                JS_NewBool(g_ctx, j->mods & 1));
+            JS_SetPropertyStr(
+                g_ctx, ev, "ctrlKey",
+                JS_NewBool(g_ctx, j->mods & 2));
+            JS_SetPropertyStr(
+                g_ctx, ev, "altKey",
+                JS_NewBool(g_ctx, j->mods & 4));
+            JS_SetPropertyStr(
+                g_ctx, ev, "metaKey",
+                JS_NewBool(g_ctx, j->mods & 8));
+            JS_SetPropertyStr(g_ctx, ev, "repeat",
+                              JS_FALSE);
+            JS_SetPropertyStr(g_ctx, ev, "isComposing",
+                              JS_FALSE);
         }
         if (j->type >= 16 && j->type < 23) {
             JS_SetPropertyStr(g_ctx, ev, "animationName",
@@ -10675,6 +10900,110 @@ void js_dom_event_named(int node, const char *type)
             js_invoke((void *)js_click_body, &job,
                       (void *)(g_js_stack + (1 << 20)));
     }
+}
+
+/* A11Y-S1: focus change with events. Order follows
+   the UI-events sequence: focusout, blur on the old
+   element, then focusin, focus on the new one;
+   relatedTarget names the other side. The host bridge
+   (a11y_host_focus_set) moves the :focus /
+   :focus-visible state first so handlers reading
+   matches(':focus') see the new state. Re-entrant
+   focus() from inside a handler is queued by depth:
+   the innermost call wins after the outer dispatch
+   (stated subset). */
+static int g_focus_dispatch_depth;
+static int g_focus_pending_node = -2, g_focus_pending_via;
+static void js_focus_fire(int node, int type, int related,
+                          int bubbles)
+{
+    struct js_click_job job;
+    if (!g_ctx || node <= 0)
+        return;
+    memset(&job, 0, sizeof job);
+    job.node = node;
+    job.type = type;
+    job.bubbles = bubbles;
+    job.composed = 1;
+    job.related = related;
+    job.ev = JS_UNDEFINED;
+    if (js_on_js_stack())
+        js_click_body(&job);
+    else
+        js_invoke((void *)js_click_body, &job,
+                  (void *)(g_js_stack + (1 << 20)));
+}
+int js_focus_node(void)
+{
+    return g_js_focus_node;
+}
+int js_focus_set(int node, int via)
+{
+    int old;
+    if (g_focus_dispatch_depth > 0) {
+        g_focus_pending_node = node;
+        g_focus_pending_via = via;
+        return g_js_focus_node;
+    }
+    old = g_js_focus_node;
+    if (old == node) {
+        a11y_host_focus_set(node, via);
+        return old;
+    }
+    g_js_focus_node = node;
+    a11y_host_focus_set(node, via);
+    g_focus_dispatch_depth++;
+    if (old > 0) {
+        js_focus_fire(old, 38, node, 1); /* focusout */
+        js_focus_fire(old, 36, node, 0); /* blur */
+    }
+    if (node > 0) {
+        js_focus_fire(node, 37, old, 1); /* focusin */
+        js_focus_fire(node, 35, old, 0); /* focus */
+    }
+    g_focus_dispatch_depth--;
+    a11y_focus_changed(node, via);
+    if (g_focus_pending_node != -2) {
+        int pn = g_focus_pending_node;
+        int pv = g_focus_pending_via;
+        g_focus_pending_node = -2;
+        if (pn != g_js_focus_node)
+            js_focus_set(pn, pv);
+    }
+    return old;
+}
+/* A11Y-S1: keyboard event dispatch from the ui.c key
+   channel. Returns 1 when a handler preventDefaulted
+   (the caller then skips the default action: Tab
+   navigation, activation, field input). */
+int js_dom_key(int node, int down, const char *key,
+               const char *code, int key_code, int mods)
+{
+    struct js_click_job job;
+    int prevented = 0;
+    char mbuf[96];
+    if (!g_ctx || node <= 0)
+        return 0;
+    snprintf(mbuf, sizeof mbuf, "domkey %s node=%d key=%s",
+             down ? "keydown" : "keyup", node, key);
+    js_host_marker(mbuf);
+    memset(&job, 0, sizeof job);
+    job.node = node;
+    job.type = down ? 39 : 40;
+    job.bubbles = 1;
+    job.composed = 1;
+    job.ev = JS_UNDEFINED;
+    js_scopy(job.key, key, (int)sizeof job.key);
+    js_scopy(job.code, code, (int)sizeof job.code);
+    job.key_code = key_code;
+    job.mods = mods;
+    job.prevented_out = &prevented;
+    if (js_on_js_stack())
+        js_click_body(&job);
+    else
+        js_invoke((void *)js_click_body, &job,
+                  (void *)(g_js_stack + (1 << 20)));
+    return prevented;
 }
 
 /* FILEAPI-S1: dispatch a caller-built event object
@@ -22981,6 +23310,23 @@ static void js_install_globals(JSContext *ctx)
                             JS_UNDEFINED,
                             JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
     JS_FreeAtom(ctx, at);
+    /* A11Y-S1: document.activeElement / hasFocus */
+    at = JS_NewAtom(ctx, "activeElement");
+    JS_DefinePropertyGetSet(
+        ctx, doc, at,
+        JS_NewCFunction2(ctx,
+                         (JSCFunction *)
+                             js_doc_active_element_get,
+                         "get activeElement", 0,
+                         JS_CFUNC_getter, 0),
+        JS_UNDEFINED,
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_FreeAtom(ctx, at);
+    JS_SetPropertyStr(ctx, doc, "hasFocus",
+                      JS_NewCFunction2(
+                          ctx, js_doc_has_focus,
+                          "hasFocus", 0,
+                          JS_CFUNC_generic, 0));
     JS_SetPropertyStr(ctx, glob, "document", doc);
 
     JS_SetPropertyStr(ctx, glob, "window", JS_DupValue(ctx, glob));
@@ -23098,6 +23444,10 @@ static void js_install_globals(JSContext *ctx)
         /* PERF-S1: Performance API (replaces the midi.c
            performance stub; origin = navigation start) */
         perf_install(ctx, g_rt, glob, g_js_url);
+        /* A11Y-S1: ARIA reflection lives on the element
+           prototype; this wraps matchMedia for live
+           change events (after PWA-S1 installed it) */
+        a11y_install(ctx, glob);
         /* URLPAT-S1: URLPattern + URLSearchParams
            (lazy; also upgrades the URL stub) */
         urlpat_install(ctx);
@@ -24589,6 +24939,8 @@ void js_end_page(void)
         shadow_end_page(); /* SHADOW-S1 */
         observer_end_page(); /* OBSERVER-S1 */
         perf_end_page(); /* PERF-S1 */
+        a11y_end_page(); /* A11Y-S1 */
+        g_js_focus_node = -1;
         JS_FreeContext(g_ctx);
         g_ctx = 0;
     }
@@ -24696,6 +25048,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* OBSERVER-S1 table, filled at first
                  save */
     { 0, 0 }, /* PERF-S1 table, filled at first save */
+    { 0, 0 }, /* A11Y-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -24710,8 +25063,9 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 static int js_live_total(void)
 {
     int i, off = 0;
-    /* Fill offsets count from the end: -1 PERF-S1,
-       -2 OBSERVER-S1, -3 SHADOW-S1, -4 NAV-S1,
+    /* Fill offsets count from the end: -1 A11Y-S1,
+       -2 PERF-S1, -3 OBSERVER-S1, -4 SHADOW-S1,
+       -5 NAV-S1,
        -5 SENSOR-S1,
        -5 BGSYNC-S1, -6 RECORD-S1, -7 is the
        FILEAPI-S1 static entry, -8 SERIAL-S1, and so
@@ -24738,116 +25092,120 @@ static int js_live_total(void)
        webgl -27.) */
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            perf_live_table(
+            a11y_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            observer_live_table(
+            perf_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            shadow_live_table(
+            observer_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            nav_live_table(
+            shadow_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            sensor_live_table(
+            nav_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            bgsync_live_table(
+            sensor_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            record_live_table(
+            bgsync_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
-    if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
-        js_live_ents[JS_LIVE_NENT - 9].ptr =
-            serial_live_table(
-                &js_live_ents[JS_LIVE_NENT - 9].size);
+    if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
+        js_live_ents[JS_LIVE_NENT - 8].ptr =
+            record_live_table(
+                &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            midi_live_table(
+            serial_live_table(
                 &js_live_ents[JS_LIVE_NENT - 10].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            speech_live_table(
+            midi_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            msession_live_table(
+            speech_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
         js_live_ents[JS_LIVE_NENT - 13].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
         js_live_ents[JS_LIVE_NENT - 14].ptr =
-            pay_live_table(
+            webusb_live_table(
                 &js_live_ents[JS_LIVE_NENT - 14].size);
     if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
         js_live_ents[JS_LIVE_NENT - 15].ptr =
-            cred_live_table(
+            pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 15].size);
     if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
         js_live_ents[JS_LIVE_NENT - 16].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 16].size);
     if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
         js_live_ents[JS_LIVE_NENT - 17].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 17].size);
     if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
         js_live_ents[JS_LIVE_NENT - 18].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 18].size);
     if (!js_live_ents[JS_LIVE_NENT - 19].ptr)
         js_live_ents[JS_LIVE_NENT - 19].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 19].size);
     if (!js_live_ents[JS_LIVE_NENT - 20].ptr)
         js_live_ents[JS_LIVE_NENT - 20].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 20].size);
     if (!js_live_ents[JS_LIVE_NENT - 21].ptr)
         js_live_ents[JS_LIVE_NENT - 21].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 21].size);
     if (!js_live_ents[JS_LIVE_NENT - 22].ptr)
         js_live_ents[JS_LIVE_NENT - 22].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 22].size);
     if (!js_live_ents[JS_LIVE_NENT - 23].ptr)
         js_live_ents[JS_LIVE_NENT - 23].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 23].size);
     if (!js_live_ents[JS_LIVE_NENT - 24].ptr)
         js_live_ents[JS_LIVE_NENT - 24].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 24].size);
     if (!js_live_ents[JS_LIVE_NENT - 25].ptr)
         js_live_ents[JS_LIVE_NENT - 25].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 25].size);
     if (!js_live_ents[JS_LIVE_NENT - 26].ptr)
         js_live_ents[JS_LIVE_NENT - 26].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 26].size);
     if (!js_live_ents[JS_LIVE_NENT - 27].ptr)
         js_live_ents[JS_LIVE_NENT - 27].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 27].size);
     if (!js_live_ents[JS_LIVE_NENT - 28].ptr)
         js_live_ents[JS_LIVE_NENT - 28].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 28].size);
     if (!js_live_ents[JS_LIVE_NENT - 29].ptr)
         js_live_ents[JS_LIVE_NENT - 29].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 29].size);
+    if (!js_live_ents[JS_LIVE_NENT - 30].ptr)
+        js_live_ents[JS_LIVE_NENT - 30].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 30].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -25209,6 +25567,8 @@ void js_tick(void)
     observer_tick();
     /* PERF-S1: PerformanceObserver delivery */
     perf_tick();
+    /* A11Y-S1: matchMedia change + live regions */
+    a11y_tick();
     /* RTC-S3: push MediaStream frames to <video> */
     {
         static unsigned char rgba[640 * 480 * 4];

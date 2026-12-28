@@ -786,6 +786,8 @@ static int key_to_char(u32 code, int shift)
         return shift ? dhi[code - 2] : dlo[code - 2];
     }
     switch (code) {
+    case 15:
+        return 0x09; /* A11Y-S1: Tab (focus navigation) */
     case 57:
         return ' ';
     case 28:
@@ -1039,8 +1041,38 @@ static void input_poll_dev(struct idev *d)
             } else if (code == IN_KEY_ESC && val == 1) {
                 ev_esc = 1;
                 u_puts("UI KEY esc\n");
-            } else if (val == 1) {
-                int ch = key_to_char(code, g_kbd_shift);
+            } else if (val == 1 || val == 0) {
+                /* A11Y-S1: keydown and keyup both queue.
+                   Encoding: the character itself for
+                   printable/Enter/Backspace/Tab (Shift+Tab
+                   is 0x109), 0x110..0x117 for the
+                   navigation keys, keyup = keydown |
+                   0x200. ESC keeps its legacy channel
+                   above (system back), so no Escape
+                   keydown is delivered - stated. */
+                int ch = 0;
+                if (code == 15)
+                    ch = g_kbd_shift ? 0x109 : 0x09;
+                else if (code == 103)
+                    ch = 0x110; /* ArrowUp */
+                else if (code == 108)
+                    ch = 0x111; /* ArrowDown */
+                else if (code == 105)
+                    ch = 0x112; /* ArrowLeft */
+                else if (code == 106)
+                    ch = 0x113; /* ArrowRight */
+                else if (code == 102)
+                    ch = 0x114; /* Home */
+                else if (code == 107)
+                    ch = 0x115; /* End */
+                else if (code == 104)
+                    ch = 0x116; /* PageUp */
+                else if (code == 109)
+                    ch = 0x117; /* PageDown */
+                else
+                    ch = key_to_char(code, g_kbd_shift);
+                if (ch && val == 0)
+                    ch |= 0x200; /* keyup */
                 if (ch) {
                     int nt = (ev_keyq_tail + 1) % KEYQ_MAX;
                     if (nt != ev_keyq_head) {
@@ -2450,12 +2482,14 @@ struct setsec {
     const char *label;
     u32 color;
 };
-static const struct setsec SETSECS[5] = {
+static const struct setsec SETSECS[6] = {
     {"display", "显示", PX(14, 165, 233)},
     {"sound", "声音", PX(34, 197, 94)},
     {"network", "网络", PX(168, 85, 247)},
     {"storage", "存储", PX(245, 158, 11)},
     {"about", "关于本机", PX(100, 116, 139)},
+    /* A11Y-S1: reader / motion / contrast toggles */
+    {"a11y", "朗读", PX(236, 72, 153)},
 };
 #define SET_ROW_Y0 240
 #define SET_ROW_PITCH 180
@@ -3146,6 +3180,26 @@ static const char *SET_LOCK_LABEL[SET_LOCK_N] = {
 static int g_set_lock; /* SET_LOCK_SECS index; 0 = 20 s, the
                           pre-SETTINGS-S1 behaviour */
 static int g_vol = 2;  /* master volume: 0 low, 1 mid, 2 high */
+/* A11Y-S1: accessibility preferences (the settings
+   section labelled with the reader glyphs - the font
+   has no glyphs for the full term). Persisted as three
+   tail bytes in the settings record; the version
+   counter is what a11y.c watches to fire matchMedia
+   change events. */
+static int g_a11y_reader;   /* focus/live announcements */
+static int g_a11y_motion;   /* prefers-reduced-motion */
+static int g_a11y_contrast; /* prefers-contrast: more */
+static int g_a11y_prefs_ver;
+int a11y_host_prefs(void)
+{
+    return (g_a11y_reader ? 1 : 0) |
+           (g_a11y_motion ? 2 : 0) |
+           (g_a11y_contrast ? 4 : 0);
+}
+int a11y_host_prefs_version(void)
+{
+    return g_a11y_prefs_ver;
+}
 #define SET_OS_VERSION "P1"
 #define SET_BUILD_TAG "SETTINGS-S1"
 
@@ -3294,7 +3348,7 @@ static void draw_settings_list(void)
 {
     int i;
     draw_app_header("设置");
-    for (i = 0; i < 5; i++) {
+    for (i = 0; i < 6; i++) {
         int y = SET_ROW_Y0 + i * SET_ROW_PITCH;
         fill_round_rect(60, y, UI_W - 120, SET_ROW_H, 28, PX(30, 38, 70));
         fill_round_rect(92, y + 39, 72, 72, 18, SETSECS[i].color);
@@ -3307,7 +3361,7 @@ static int settings_hit(int tx, int ty)
     int i;
     if (tx < 60 || tx >= UI_W - 60)
         return -1;
-    for (i = 0; i < 5; i++) {
+    for (i = 0; i < 6; i++) {
         int y = SET_ROW_Y0 + i * SET_ROW_PITCH;
         if (ty >= y && ty < y + SET_ROW_H)
             return i;
@@ -3556,6 +3610,35 @@ static void draw_set_about(const struct setsec *s)
     u_dec((u64)g_batt_chg);
     u_putc('\n');
 }
+/* A11Y-S1: the accessibility section - three toggles.
+   Reader announcements speak the focused element and
+   live-region text through the SPEECH synthesizer;
+   reduced motion and contrast drive the
+   prefers-reduced-motion / prefers-contrast media
+   features (CSS @media at parse time, matchMedia live
+   with change events). */
+static const char *SET_A11Y_LABEL[3] = {
+    "朗读播报", "减少动态效果", "高对比度"};
+static void draw_set_a11y(const struct setsec *s)
+{
+    int vals[3], i;
+    vals[0] = g_a11y_reader;
+    vals[1] = g_a11y_motion;
+    vals[2] = g_a11y_contrast;
+    draw_app_header(s->label);
+    draw_text(60, 260, 2, COL_WHITE, "显示与朗读");
+    for (i = 0; i < 3; i++)
+        draw_option_row(i, SET_A11Y_LABEL[i], vals[i]);
+    draw_set_footer("点选立即生效 · 设置已保存",
+                    "点选立即生效 · 重启恢复默认");
+    u_puts("UI SET a11y reader=");
+    u_dec((u64)g_a11y_reader);
+    u_puts(" motion=");
+    u_dec((u64)g_a11y_motion);
+    u_puts(" contrast=");
+    u_dec((u64)g_a11y_contrast);
+    u_putc('\n');
+}
 /* secondary page for one settings section (P4-S2 shape kept:
    same entry point for open_section / draw_current) */
 static void draw_settings_section(const struct setsec *s)
@@ -3569,6 +3652,8 @@ static void draw_settings_section(const struct setsec *s)
         draw_set_network(s);
     else if (idx == 3)
         draw_set_storage(s);
+    else if (idx == 5)
+        draw_set_a11y(s);
     else
         draw_set_about(s);
 }
@@ -3656,8 +3741,26 @@ static void settings_section_hit(int tx, int ty)
             draw_settings_section(&SETSECS[3]);
             present();
         }
+    } else if (g_page == 5) {
+        /* A11Y-S1: flip one preference toggle */
+        i = option_hit(tx, ty, 3);
+        if (i < 0)
+            return;
+        if (i == 0)
+            g_a11y_reader = !g_a11y_reader;
+        else if (i == 1)
+            g_a11y_motion = !g_a11y_motion;
+        else
+            g_a11y_contrast = !g_a11y_contrast;
+        g_a11y_prefs_ver++;
+        store_save_settings();
+        draw_settings_section(&SETSECS[5]);
+        present();
     }
 }
+/* A11Y-S1 tap tail for settings_section_hit is folded
+   into the function above via g_page == 5 (see the
+   branch inserted before this comment's function). */
 static void open_section(int i)
 {
     g_page = i;
@@ -22494,6 +22597,26 @@ static int nav_pending_consume(void);
 /* JS-S2: dispatch a tap as a DOM click event (bubbling)
    on a retained-tree node */
 extern void js_dom_click(int node);
+/* A11Y-S1: focus model + accessibility tree (jsrun.c /
+   a11y.c) */
+extern int js_focus_set(int node, int via);
+extern int js_focus_node(void);
+extern int js_dom_key(int node, int down, const char *key,
+                      const char *code, int key_code,
+                      int mods);
+extern int a11y_focusable(int node, int sequential);
+extern int a11y_tab_next(int cur, int dir);
+extern int a11y_tree_rebuild(void);
+extern int a11y_tree_count(void);
+extern int a11y_tree_entry(int i, int *node, int *depth,
+                           char *role, int rcap,
+                           char *name, int ncap,
+                           int *flags);
+extern void a11y_announce_node(int node);
+static void a11y_focus_to(int node, int via);
+static void a11y_panel_open(void);
+static void draw_a11y_panel(void);
+static int a11y_panel_hit(int tx, int ty);
 /* FORMS-S2: dispatch a user-driven value change as a DOM
    change event (bubbling) on a retained-tree node */
 extern void js_dom_change(int node);
@@ -34141,7 +34264,7 @@ struct web_cssdecl {
 #define SEL_NONE (-9999) /* "no such node" cursor handle */
 
 struct sel_aval {
-    char name[16];
+    char name[24]; /* A11Y-S1: aria-* names reach 21 */
     char val[48]; /* first 47 bytes of the value */
     int vlen;     /* the value's full length */
 };
@@ -34166,6 +34289,8 @@ struct sel_aval {
 #define DYN_POPOPEN  128 /* POP-S1 :popover-open */
 #define DYN_MODAL    256 /* POP-S1 :modal */
 #define DYN_HOST     512 /* SHADOW-S1 :host (kind 13) */
+#define DYN_FVISIBLE 1024 /* A11Y-S1 :focus-visible
+                             (kind 14) */
 struct sel_desc { /* one element, as the matcher sees it */
     char tag[20];
     char cls[64];
@@ -34192,7 +34317,7 @@ struct sel_comp { /* one compound selector */
     char cls[SEL_MAXCLS][40];
     int ncls;
     struct {
-        char name[16];
+        char name[24]; /* A11Y-S1: aria-* names */
         int op; /* 0 exists, 1 =, 2 ^=, 3 $=, 4 *= */
         char val[48];
     } at[SEL_MAXATTRC];
@@ -34282,6 +34407,15 @@ static int g_web_need_lastfix; /* a :last-child rule was
 static int g_dyn_active_node = -1;
 static int g_dyn_hover_node = -1;
 static int g_dyn_focus_node = -1;
+/* A11Y-S1: the unified focus state. g_focus_sticky is
+   the focused element when it is not a form field under
+   edit (fields report through g_web_fedit/g_web_selopen
+   as before); g_focus_visible is the :focus-visible
+   modality (keyboard entry, or a text-entry field).
+   a11y_host_focus_set below is the only writer, called
+   from jsrun.c js_focus_set. */
+static int g_focus_sticky = -1;
+static int g_focus_visible;
 static int g_web_dyn_rules; /* rules using a dynamic
                                pseudo on the current page:
                                state changes only pay a
@@ -34449,7 +34583,9 @@ static int sel_parse_pseudo(struct sel_ps *p, int *kind, int *arg)
             /* POP-S1: kinds 11/12, dyn bits 128/256 */
             "popover-open", "modal",
             /* SHADOW-S1: kind 13, dyn bit 512 */
-            "host", 0
+            "host",
+            /* A11Y-S1: kind 14, dyn bit 1024 */
+            "focus-visible", 0
         };
         int di;
         for (di = 0; dyn_names[di]; di++)
@@ -38667,7 +38803,9 @@ static int mq_feature(struct mq_cur *q)
         mode = s_eq(name, "min-height") ? 1
                : s_eq(name, "max-height") ? 2 : 0;
     } else if (!s_eq(name, "orientation") &&
-               !s_eq(name, "display-mode")) {
+               !s_eq(name, "display-mode") &&
+               !s_eq(name, "prefers-reduced-motion") &&
+               !s_eq(name, "prefers-contrast")) {
         q->bad = 1; /* unknown feature poisons the query */
         mq_skip_parens(q);
         return 0;
@@ -38677,9 +38815,15 @@ static int mq_feature(struct mq_cur *q)
         q->i++;
         /* boolean context: a dimension is non-zero; the
            orientation always has a value; a min-/max-
-           prefix in boolean context is malformed */
+           prefix in boolean context is malformed.
+           A11Y-S1: a preference feature in boolean
+           context tests whether it is on. */
         if (mode)
             q->bad = 1;
+        if (s_eq(name, "prefers-reduced-motion"))
+            return !q->bad && g_a11y_motion;
+        if (s_eq(name, "prefers-contrast"))
+            return !q->bad && g_a11y_contrast;
         return !q->bad;
     }
     if (q->i >= q->len || q->s[q->i] != ':') {
@@ -38697,6 +38841,42 @@ static int mq_feature(struct mq_cur *q)
             return 0;
         }
         r = s_eq(val, pwa_display_name());
+        mq_skip(q);
+        if (q->i >= q->len || q->s[q->i] != ')') {
+            q->bad = 1;
+            mq_skip_parens(q);
+            return 0;
+        }
+        q->i++;
+        return r;
+    }
+    if (!is_w && !is_h &&
+        (s_eq(name, "prefers-reduced-motion") ||
+         s_eq(name, "prefers-contrast"))) {
+        /* A11Y-S1: settings-driven preference features.
+           Evaluated when the sheet is parsed, so a
+           toggle takes CSS effect on the next page load
+           (matchMedia answers live - stated split). */
+        int on = s_eq(name, "prefers-reduced-motion")
+                     ? g_a11y_motion
+                     : g_a11y_contrast;
+        int r;
+        if (!mq_ident(q, val, (int)sizeof val)) {
+            q->bad = 1;
+            mq_skip_parens(q);
+            return 0;
+        }
+        if (s_eq(val, "reduce") || s_eq(val, "more"))
+            r = on;
+        else if (s_eq(val, "no-preference"))
+            r = !on;
+        else if (s_eq(val, "less") || s_eq(val, "custom"))
+            r = 0; /* never this device's answer */
+        else {
+            q->bad = 1;
+            mq_skip_parens(q);
+            return 0;
+        }
         mq_skip(q);
         if (q->i >= q->len || q->s[q->i] != ')') {
             q->bad = 1;
@@ -50420,7 +50600,7 @@ static void tls_selftest(void)
 #define DOM_MAXCONS 24
 
 struct dom_attr {
-    char name[16];
+    char name[24]; /* A11Y-S1: aria-* names reach 21 */
     int voff, vlen; /* value bytes in dom_vpool */
 };
 struct dom_node {
@@ -50473,10 +50653,18 @@ static void web_console_line(int kind, const char *text);
 static int web_line_h(const struct web_line *L);
 static void web_dump_text(void);
 
+static int g_dom_mut_count;
 void dom_note_mutation(void)
 {
+    g_dom_mut_count++;
     if (!g_dom_relaying && !g_dom_reparse)
         g_dom_dirty = 1;
+}
+/* A11Y-S1: monotonic mutation stamp for the hidden
+   memo in a11y.c */
+int dom_mutation_count(void)
+{
+    return g_dom_mut_count;
 }
 
 /* append s[0..len) to a byte pool, decoding HTML entities
@@ -50753,7 +50941,7 @@ static void dom_capture_attrs(int node, const u8 *s,
 {
     int i = from;
     while (i < to) {
-        char aname[16];
+        char aname[24];
         int an = 0, istart = i, vfrom, vto, q;
         while (i < to && (s[i] == ' ' || s[i] == '\t' ||
                           s[i] == '\r' || s[i] == '\n' ||
@@ -52033,8 +52221,11 @@ static int sel_dom_desc(void *ud, int h, struct sel_desc *out)
                 out->dyn |= DYN_HOVER;
                 break;
             }
-        if (h == g_dyn_focus_node)
+        if (h == g_dyn_focus_node) {
             out->dyn |= DYN_FOCUS;
+            if (g_focus_visible)
+                out->dyn |= DYN_FVISIBLE;
+        }
         /* POP-S1: :popover-open / :modal from the
            top-layer registry */
         {
@@ -53348,6 +53539,7 @@ int dom_insert_adjacent(int n, const char *pos,
 /* ---------- parse hooks (called from web_parse) ---------- */
 static void dom_reset(void)
 {
+    g_dom_mut_count++; /* A11Y-S1 memo invalidation */
     g_dom_nnodes = 0;
     g_dom_nattrs = 0;
     g_dom_vlen = 0;
@@ -67756,6 +67948,8 @@ static void web_parse(const u8 *s, int len)
         g_dyn_active_node = -1;
         g_dyn_hover_node = -1;
         g_dyn_focus_node = -1;
+        g_focus_sticky = -1; /* A11Y-S1 */
+        g_focus_visible = 0;
     }
     g_web_css_imports = 0;
     g_web_mq_hit = 0;
@@ -79340,7 +79534,8 @@ static void draw_web_menu(void)
     char label[64];
     int pwa_row = g_pwa_installable ||
                   pwa_current_installed() >= 0;
-    fill_round_rect(616, 316, 440, pwa_row ? 336 : 224, 16,
+    /* A11Y-S1: the reader panel row is always present */
+    fill_round_rect(616, 316, 440, pwa_row ? 448 : 336, 16,
                     PX(37, 48, 66));
     s_copy(label, "历史记录 · ");
     s_cat_int(label, g_web_phist_n);
@@ -79354,6 +79549,8 @@ static void draw_web_menu(void)
         draw_text(648, 564, 1, COL_WHITE,
                   g_pwa_installable ? "安装应用"
                                     : "卸载应用");
+    draw_text(648, pwa_row ? 676 : 564, 1, COL_WHITE,
+              "朗读面板");
 }
 
 /* TAB-S1: the tab strip lives in the browser's header
@@ -80966,9 +81163,43 @@ pwa_page_area:
             }
         }
     }
+    /* A11Y-S1: the keyboard focus ring (only in the
+       :focus-visible modality) */
+    if (g_focus_visible && g_focus_sticky > 0 &&
+        g_web_state == 1 &&
+        /* text-entry and select fields show their own
+           edit/dropdown state (and the page's :focus
+           styles); the UA ring is for the rest */
+        !(dom_node_field(g_focus_sticky) >= 0 &&
+          (web_fields[dom_node_field(g_focus_sticky)]
+                   .type == FT_TEXT ||
+           web_fields[dom_node_field(g_focus_sticky)]
+                   .type == FT_PASS ||
+           web_fields[dom_node_field(g_focus_sticky)]
+                   .type == FT_AREA ||
+           web_fields[dom_node_field(g_focus_sticky)]
+                   .type == FT_SELECT))) {
+        int fx, fy, fw, fh, ffx;
+        if (dom_node_geom(g_focus_sticky, &fx, &fy, &fw,
+                          &fh, &ffx)) {
+            int sx = WEB_MARGIN + fx - 5;
+            int sy = WEB_TOP + fy -
+                     (ffx ? 0 : g_web_scroll) - 5;
+            int sw = fw + 10, sh = fh + 10;
+            u32 ring = PX(250, 204, 21);
+            if (sy + sh > WEB_TOP && sy < WEB_BOT) {
+                fill_rect(sx, sy, sw, 5, ring);
+                fill_rect(sx, sy + sh - 5, sw, 5, ring);
+                fill_rect(sx, sy, 5, sh, ring);
+                fill_rect(sx + sw - 5, sy, 5, sh, ring);
+            }
+        }
+    }
     /* HIST-S1: the menu overlay floats over the page */
     if (g_web_menu)
         draw_web_menu();
+    /* A11Y-S1: reader panel floats over the page */
+    draw_a11y_panel();
     /* PWA-S1: install dialog floats over everything */
     if (g_pwa_prompt_show)
         pwa_draw_prompt();
@@ -81196,27 +81427,95 @@ static void web_dyn_watch(void)
 {
     static int sig_fedit = -2, sig_selopen = -2;
     static int sig_chk = -1, sig_nf = -1;
+    static int sig_sticky = -2, sig_vis = -1;
     int chk = 0, i;
     for (i = 0; i < g_web_nfields && i < 24; i++)
         if (web_fields[i].checked)
             chk |= 1 << i;
     if (g_web_fedit == sig_fedit &&
         g_web_selopen == sig_selopen && chk == sig_chk &&
-        g_web_nfields == sig_nf)
+        g_web_nfields == sig_nf &&
+        g_focus_sticky == sig_sticky &&
+        g_focus_visible == sig_vis)
         return;
     sig_fedit = g_web_fedit;
     sig_selopen = g_web_selopen;
     sig_chk = chk;
     sig_nf = g_web_nfields;
+    sig_sticky = g_focus_sticky;
+    sig_vis = g_focus_visible;
+    /* A11Y-S1: one effective focus - a field under edit
+       or with its dropdown open reports as before, any
+       other focused element through the sticky slot */
     if (g_web_fedit >= 0 && g_web_fedit < g_web_nfields)
         g_dyn_focus_node = web_fields[g_web_fedit].node;
     else if (g_web_selopen >= 0 &&
              g_web_selopen < g_web_nfields)
         g_dyn_focus_node = web_fields[g_web_selopen].node;
     else
-        g_dyn_focus_node = -1;
+        g_dyn_focus_node = g_focus_sticky;
     if (g_web_state == 1)
         web_dyn_relayout("state", g_dyn_focus_node);
+}
+
+/* A11Y-S1: the focus host bridge, called by jsrun.c
+   js_focus_set on every focus change. via: 0 script,
+   1 tap, 2 keyboard/panel. :focus-visible modality:
+   keyboard entry is visible, tap entry is not, script
+   entry keeps the previous modality; text-entry fields
+   are always visible (the browser rule). */
+void a11y_host_focus_set(int node, int via)
+{
+    int fi = node > 0 ? dom_node_field(node) : -1;
+    int text_field = fi >= 0 &&
+                     (web_fields[fi].type == FT_TEXT ||
+                      web_fields[fi].type == FT_PASS ||
+                      web_fields[fi].type == FT_AREA);
+    g_focus_sticky = node;
+    /* publish immediately: focusin handlers reading
+       matches(':focus') in the same burst must see the
+       new element (the watcher re-derives the same
+       value from fedit/selopen/sticky each pass) */
+    g_dyn_focus_node = node;
+    if (node <= 0)
+        g_focus_visible = 0;
+    else if (text_field || via == 2)
+        g_focus_visible = 1;
+    else if (via == 1)
+        g_focus_visible = 0;
+    /* via == 0: keep the previous modality */
+    u_puts("UI A11Y hostfocus node=");
+    if (node < 0)
+        u_puts("-1");
+    else
+        u_dec((u64)node);
+    u_puts(" via=");
+    u_dec((u64)via);
+    u_puts(" vis=");
+    u_dec((u64)g_focus_visible);
+    u_putc('\n');
+}
+/* A11Y-S1: tap focus - the nearest focusable
+   ancestor-or-self of the tapped node takes focus
+   before the click dispatch (the browser order) */
+static int a11y_tap_focus(int node)
+{
+    int n = node, hops = 0;
+    while (n > 0 && hops++ < 64) {
+        if (a11y_focusable(n, 0)) {
+            js_focus_set(n, 1);
+            return 1;
+        }
+        n = dom_nodes[n].parent;
+    }
+    return 0;
+}
+/* A11Y-S1: a tap that lands on nothing focusable
+   blurs, the browser mousedown rule */
+static void a11y_tap_blur(void)
+{
+    if (js_focus_node() > 0)
+        js_focus_set(-1, 1);
 }
 
 static void web_field_tap(int fi)
@@ -81372,6 +81671,200 @@ static void web_open_view(int v)
     present();
 }
 
+/* A11Y-S1: the reader panel - a bottom sheet listing
+   the accessibility tree (role + accessible name,
+   indented by depth, focused row highlighted) with
+   previous/next/read/close controls. Tapping a row
+   focuses that element and speaks it; the panel is
+   the system screen-reader surface for the page. */
+static int g_a11y_panel;
+static int g_a11y_panel_off;
+#define A11Y_PANEL_Y 1180
+#define A11Y_PANEL_ROWS_Y 1330
+#define A11Y_PANEL_PITCH 78
+#define A11Y_PANEL_VIS 11
+#define A11Y_PANEL_BTN_Y 2220
+static void a11y_panel_follow(void)
+{
+    int i, n = a11y_tree_count(), cur = js_focus_node();
+    for (i = 0; i < n; i++) {
+        int node, depth, flags;
+        char role[24], name[112];
+        if (a11y_tree_entry(i, &node, &depth, role,
+                            (int)sizeof role, name,
+                            (int)sizeof name, &flags) != 0)
+            continue;
+        if (node == cur) {
+            if (i < g_a11y_panel_off)
+                g_a11y_panel_off = i;
+            if (i >= g_a11y_panel_off + A11Y_PANEL_VIS)
+                g_a11y_panel_off =
+                    i - A11Y_PANEL_VIS + 1;
+            return;
+        }
+    }
+}
+static void a11y_panel_open(void)
+{
+    g_a11y_panel = 1;
+    g_a11y_panel_off = 0;
+    a11y_tree_rebuild();
+    a11y_panel_follow();
+    u_puts("UI A11Y panel open n=");
+    u_dec((u64)a11y_tree_count());
+    u_putc('\n');
+    draw_browser();
+    present();
+}
+static void draw_a11y_panel(void)
+{
+    static const char *btns[4] = {"上一项", "下一项",
+                                  "朗读当前", "关闭"};
+    int i, n;
+    if (!g_a11y_panel)
+        return;
+    fill_round_rect(24, A11Y_PANEL_Y, UI_W - 48,
+                    UI_H - A11Y_PANEL_Y - 24, 24,
+                    PX(15, 23, 42));
+    draw_text(60, A11Y_PANEL_Y + 36, 2, COL_WHITE,
+              "朗读面板");
+    draw_text_r(1020, A11Y_PANEL_Y + 44, 1,
+                g_a11y_reader ? PX(74, 222, 128)
+                              : PX(148, 163, 184),
+                g_a11y_reader ? "朗读播报已开启"
+                              : "朗读播报已关闭");
+    n = a11y_tree_count();
+    for (i = 0; i < A11Y_PANEL_VIS; i++) {
+        int idx = g_a11y_panel_off + i;
+        int node, depth, flags, y, x;
+        char role[24], name[112], line[160];
+        int p = 0;
+        const char *t;
+        if (idx >= n)
+            break;
+        if (a11y_tree_entry(idx, &node, &depth, role,
+                            (int)sizeof role, name,
+                            (int)sizeof name, &flags) != 0)
+            continue;
+        y = A11Y_PANEL_ROWS_Y + i * A11Y_PANEL_PITCH;
+        if (flags & 1)
+            fill_round_rect(44, y - 8, UI_W - 88,
+                            A11Y_PANEL_PITCH - 6, 14,
+                            PX(37, 99, 235));
+        if (depth > 6)
+            depth = 6;
+        x = 64 + depth * 36;
+        for (t = role; *t && p < 150; t++)
+            line[p++] = *t;
+        if (name[0]) {
+            line[p++] = ' ';
+            line[p++] = ' ';
+            for (t = name; *t && p < 150; t++)
+                line[p++] = *t;
+        }
+        line[p] = 0;
+        draw_text_n(x, y + 8, 1,
+                    (flags & 1) ? COL_WHITE
+                                : PX(226, 232, 240),
+                    line, p, 0);
+    }
+    if (n == 0)
+        draw_text(64, A11Y_PANEL_ROWS_Y + 8, 1,
+                  PX(148, 163, 184), "本页无可朗读元素");
+    for (i = 0; i < 4; i++) {
+        int x = 36 + i * (246 + 12);
+        fill_round_rect(x, A11Y_PANEL_BTN_Y, 246, 112, 20,
+                        PX(37, 58, 110));
+        draw_text_c(x + 123, A11Y_PANEL_BTN_Y + 32, 1,
+                    COL_WHITE, btns[i]);
+    }
+}
+static int a11y_panel_hit(int tx, int ty)
+{
+    int i;
+    if (!g_a11y_panel)
+        return 0;
+    if (ty >= A11Y_PANEL_BTN_Y &&
+        ty < A11Y_PANEL_BTN_Y + 112) {
+        for (i = 0; i < 4; i++) {
+            int x = 36 + i * (246 + 12);
+            if (tx < x || tx >= x + 246)
+                continue;
+            if (i == 3) {
+                g_a11y_panel = 0;
+                u_puts("UI A11Y panel close\n");
+                draw_browser();
+                present();
+                return 1;
+            }
+            if (i == 2) {
+                int node = js_focus_node();
+                if (node > 0) {
+                    a11y_announce_node(node);
+                    u_puts("UI A11Y panel read node=");
+                    u_dec((u64)node);
+                    u_putc('\n');
+                }
+                return 1;
+            }
+            {
+                int next = a11y_tab_next(
+                    js_focus_node(), i == 0 ? -1 : 1);
+                u_puts("UI A11Y panel step node=");
+                if (next < 0)
+                    u_puts("-1");
+                else
+                    u_dec((u64)next);
+                u_putc('\n');
+                if (next > 0) {
+                    a11y_focus_to(next, 2);
+                    if (!g_a11y_reader)
+                        a11y_announce_node(next);
+                    a11y_tree_rebuild();
+                    a11y_panel_follow();
+                    draw_browser();
+                    present();
+                }
+                return 1;
+            }
+        }
+        return 1;
+    }
+    if (ty >= A11Y_PANEL_ROWS_Y &&
+        ty < A11Y_PANEL_ROWS_Y +
+                 A11Y_PANEL_VIS * A11Y_PANEL_PITCH) {
+        int idx = g_a11y_panel_off +
+                  (ty - A11Y_PANEL_ROWS_Y) /
+                      A11Y_PANEL_PITCH;
+        int node, depth, flags;
+        char role[24], name[112];
+        if (idx >= 0 && idx < a11y_tree_count() &&
+            a11y_tree_entry(idx, &node, &depth, role,
+                            (int)sizeof role, name,
+                            (int)sizeof name,
+                            &flags) == 0) {
+            u_puts("UI A11Y panel focus node=");
+            u_dec((u64)node);
+            u_putc('\n');
+            a11y_focus_to(node, 2);
+            if (!g_a11y_reader)
+                a11y_announce_node(node);
+            a11y_tree_rebuild();
+            a11y_panel_follow();
+            draw_browser();
+            present();
+        }
+        return 1;
+    }
+    if (ty < A11Y_PANEL_Y) {
+        g_a11y_panel = 0;
+        u_puts("UI A11Y panel close\n");
+        draw_browser();
+        present();
+    }
+    return 1; /* the sheet claims its taps */
+}
+
 static void web_menu_hit(int tx, int ty)
 {
     if (tx >= 616 && tx < 1056 && ty >= 316 && ty < 428) {
@@ -81381,6 +81874,18 @@ static void web_menu_hit(int tx, int ty)
     if (tx >= 616 && tx < 1056 && ty >= 428 &&
         ty < 540) {
         web_open_view(2);
+        return;
+    }
+    if (tx >= 616 && tx < 1056 &&
+        ((ty >= 540 && ty < 652 &&
+          !(g_pwa_installable ||
+            pwa_current_installed() >= 0)) ||
+         (ty >= 652 && ty < 764 &&
+          (g_pwa_installable ||
+           pwa_current_installed() >= 0)))) {
+        /* A11Y-S1: open the reader panel */
+        g_web_menu = 0;
+        a11y_panel_open();
         return;
     }
     if (tx >= 616 && tx < 1056 && ty >= 540 &&
@@ -81481,6 +81986,8 @@ static void web_hit(int tx, int ty)
         return; /* PWA-S1 modal install dialog */
     if (pwa_standalone_hit(tx, ty))
         return; /* PWA-S1 standalone header */
+    if (a11y_panel_hit(tx, ty))
+        return; /* A11Y-S1 reader panel */
     /* TAB-S1: the tab strip in the header row (the
        generic back-button zone ends at x=330, the
        strip starts at WEB_TAB_X0) */
@@ -81607,6 +82114,7 @@ static void web_hit(int tx, int ty)
             }
         }
         g_web_fedit = -1;
+        a11y_tap_blur(); /* A11Y-S1 */
         u_puts("UI WEB fedit end tap\n");
         draw_browser();
         present();
@@ -81765,6 +82273,8 @@ static void web_hit(int tx, int ty)
                 {
                     int cnode = web_hits[i].node;
                     char idb[64], act[16];
+                    if (!a11y_tap_focus(cnode))
+                        a11y_tap_blur(); /* A11Y-S1 */
                     js_dom_click(cnode);
                     if (web_js_nav_pending())
                         return;
@@ -81841,6 +82351,8 @@ static void web_hit(int tx, int ty)
                        controls act first, then dispatch */
                     int fi2 = web_hits[i].field;
                     int nd = web_fields[fi2].node;
+                    if (nd > 0)
+                        js_focus_set(nd, 1); /* A11Y-S1 */
                     if (nd > 0 &&
                         web_fields[fi2].type == FT_SUBMIT) {
                         js_dom_click(nd);
@@ -81878,6 +82390,7 @@ static void web_hit(int tx, int ty)
                 return;
             }
         }
+        a11y_tap_blur(); /* A11Y-S1: empty-area tap */
         if (g_web_selpic >= 0) {
             /* SAVEIMG-S1: a tap on empty page space drops
                the selection (and is not a navigation) */
@@ -81891,6 +82404,9 @@ static void web_hit(int tx, int ty)
 
 static void web_key(int ch)
 {
+    if (ch >= 0x200 && ch < 0x400)
+        return; /* A11Y-S1: keyup, chrome editing is
+                   keydown-only */
     if (g_web_selopen >= 0 && ch == 0x1B) {
         /* FORMS-S2: Esc closes an open dropdown */
         g_web_selopen = -1;
@@ -82205,6 +82721,7 @@ static int g_ime_slot_x[IME_PAGE_N], g_ime_slot_w[IME_PAGE_N];
 static int g_ime_prev_x, g_ime_next_x; /* -1 when absent */
 
 static void route_key(int ch);
+static void web_a11y_key(int ch); /* A11Y-S1 */
 static void draw_current(void); /* defined below, after this
                                    section */
 
@@ -82793,6 +83310,256 @@ static int ime_bar_tap(int tx, int ty)
     return 1; /* the rest of the bar is inert overlay */
 }
 
+/* A11Y-S1: the page keyboard. Every key dispatches
+   keydown/keyup to the focused element (or <body>)
+   first; a preventDefault stops the default action.
+   Defaults: Tab / Shift+Tab walk the sequential focus
+   order (positive tabindex first, then document
+   order), Enter/Space activate the focused control,
+   the navigation keys scroll, field editing keeps the
+   FORMS-S1 channel. Address-bar and search-box chrome
+   never reaches here (route_key keeps those). */
+static int web_body_node(void)
+{
+    int i;
+    for (i = 1; i < g_dom_nnodes; i++)
+        if (s_eq(dom_nodes[i].tag, "body"))
+            return i;
+    return -1;
+}
+static void a11y_scroll_into_view(int node)
+{
+    int x, y, w, h, fx, sy;
+    if (!dom_node_geom(node, &x, &y, &w, &h, &fx) || fx)
+        return;
+    sy = WEB_TOP + y - g_web_scroll;
+    if (sy < WEB_TOP + 8)
+        g_web_scroll = y - 8;
+    else if (sy + h > WEB_BOT - 140)
+        g_web_scroll = y + h - (WEB_BOT - WEB_TOP) + 140;
+    if (g_web_scroll < 0)
+        g_web_scroll = 0;
+    {
+        int ms = web_max_scroll();
+        if (g_web_scroll > ms)
+            g_web_scroll = ms;
+    }
+}
+static void a11y_focus_to(int node, int via)
+{
+    int fi;
+    if (node <= 0)
+        return;
+    js_focus_set(node, via);
+    fi = dom_node_field(node);
+    if (fi >= 0 && (web_fields[fi].type == FT_TEXT ||
+                    web_fields[fi].type == FT_PASS ||
+                    web_fields[fi].type == FT_AREA)) {
+        g_web_fedit = fi;
+        g_web_edit = 0;
+    } else {
+        g_web_fedit = -1;
+    }
+    g_web_selopen = -1;
+    a11y_scroll_into_view(node);
+    draw_browser();
+    present();
+}
+static void a11y_activate(int node)
+{
+    int fi = dom_node_field(node);
+    char tag[16], href[WEB_URL_MAX];
+    if (fi >= 0) {
+        /* the tap path's order: submit clicks first,
+           other controls act then dispatch */
+        if (web_fields[fi].type == FT_SUBMIT) {
+            js_dom_click(node);
+            if (web_js_nav_pending())
+                return;
+        }
+        web_field_tap(fi);
+        if (web_fields[fi].type != FT_SUBMIT) {
+            js_dom_click(node);
+            if (web_js_nav_pending())
+                return;
+            draw_browser();
+            present();
+        }
+        return;
+    }
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (s_eq(tag, "a") &&
+        dom_get_attr(node, "href", href,
+                     (int)sizeof href) >= 0 && href[0]) {
+        static char resolved[WEB_URL_MAX];
+        js_dom_click(node);
+        if (web_js_nav_pending())
+            return;
+        if (web_resolve(g_web_url, href, resolved) != 0)
+            web_scopy(resolved, href, WEB_URL_MAX);
+        if (nav_offer_link(resolved)) {
+            draw_browser();
+            present();
+            return;
+        }
+        if (nav_pending_consume())
+            return;
+        web_navigate(resolved);
+        return;
+    }
+    js_dom_click(node);
+    if (web_js_nav_pending())
+        return;
+    draw_browser();
+    present();
+}
+static void web_a11y_key(int ch)
+{
+    int down = !(ch >= 0x200 && ch < 0x400);
+    int base = down ? ch : (ch & ~0x200);
+    int mods = (g_kbd_shift ? 1 : 0) |
+               (g_kbd_ctrl ? 2 : 0);
+    const char *key = "", *code = "";
+    char keybuf[8], codebuf[16];
+    int key_code = 0, target, prevented;
+    if (base == 0x09 || base == 0x109) {
+        key = "Tab"; code = "Tab"; key_code = 9;
+        if (base == 0x109)
+            mods |= 1;
+    } else if (base == 0x0A) {
+        key = "Enter"; code = "Enter"; key_code = 13;
+    } else if (base == 0x08) {
+        key = "Backspace"; code = "Backspace";
+        key_code = 8;
+    } else if (base == ' ') {
+        key = " "; code = "Space"; key_code = 32;
+    } else if (base == 0x110) {
+        key = "ArrowUp"; code = "ArrowUp"; key_code = 38;
+    } else if (base == 0x111) {
+        key = "ArrowDown"; code = "ArrowDown";
+        key_code = 40;
+    } else if (base == 0x112) {
+        key = "ArrowLeft"; code = "ArrowLeft";
+        key_code = 37;
+    } else if (base == 0x113) {
+        key = "ArrowRight"; code = "ArrowRight";
+        key_code = 39;
+    } else if (base == 0x114) {
+        key = "Home"; code = "Home"; key_code = 36;
+    } else if (base == 0x115) {
+        key = "End"; code = "End"; key_code = 35;
+    } else if (base == 0x116) {
+        key = "PageUp"; code = "PageUp"; key_code = 33;
+    } else if (base == 0x117) {
+        key = "PageDown"; code = "PageDown";
+        key_code = 34;
+    } else if (base >= 0x20 && base < 0x7F) {
+        keybuf[0] = (char)base;
+        keybuf[1] = 0;
+        key = keybuf;
+        if (base >= 'a' && base <= 'z') {
+            codebuf[0] = 'K'; codebuf[1] = 'e';
+            codebuf[2] = 'y';
+            codebuf[3] = (char)(base - 'a' + 'A');
+            codebuf[4] = 0;
+            code = codebuf;
+            key_code = base - 'a' + 'A';
+        } else if (base >= 'A' && base <= 'Z') {
+            codebuf[0] = 'K'; codebuf[1] = 'e';
+            codebuf[2] = 'y'; codebuf[3] = (char)base;
+            codebuf[4] = 0;
+            code = codebuf;
+            key_code = base;
+        } else if (base >= '0' && base <= '9') {
+            const char *dp = "Digit";
+            int k;
+            for (k = 0; dp[k]; k++)
+                codebuf[k] = dp[k];
+            codebuf[5] = (char)base;
+            codebuf[6] = 0;
+            code = codebuf;
+            key_code = base;
+        } else {
+            key_code = base;
+        }
+    } else if (base >= 0x80) {
+        /* IME-committed codepoint: field input only,
+           no keydown (composition is not a key) */
+        if (down && g_web_fedit >= 0)
+            web_key(base);
+        return;
+    } else {
+        return;
+    }
+    target = js_focus_node();
+    if (target <= 0)
+        target = web_body_node();
+    prevented = target > 0
+                    ? js_dom_key(target, down, key, code,
+                                 key_code, mods)
+                    : 0;
+    if (!down || prevented)
+        return;
+    if (base == 0x09 || base == 0x109) {
+        int dir = (mods & 1) ? -1 : 1;
+        int next = a11y_tab_next(js_focus_node(), dir);
+        u_puts("UI A11Y tab dir=");
+        if (dir < 0)
+            u_puts("-1");
+        else
+            u_dec(1);
+        u_puts(" node=");
+        if (next < 0)
+            u_puts("-1");
+        else
+            u_dec((u64)next);
+        u_putc('\n');
+        if (next > 0)
+            a11y_focus_to(next, 2);
+        return;
+    }
+    if (g_web_fedit >= 0) {
+        /* field editing keeps the FORMS-S1 channel
+           (Enter ends the edit, printable inserts) */
+        if (base < 0x100)
+            web_key(base);
+        return;
+    }
+    if (base == 0x08) {
+        ev_esc = 1; /* legacy back meaning, unless the
+                       page preventDefaulted above */
+        return;
+    }
+    if (base == 0x0A || base == ' ') {
+        int node = js_focus_node();
+        if (node > 0)
+            a11y_activate(node);
+        return;
+    }
+    if (base >= 0x110 && base <= 0x117) {
+        int ms = web_max_scroll();
+        if (base == 0x110)
+            g_web_scroll -= 240;
+        else if (base == 0x111)
+            g_web_scroll += 240;
+        else if (base == 0x116)
+            g_web_scroll -= 1400;
+        else if (base == 0x117)
+            g_web_scroll += 1400;
+        else if (base == 0x114)
+            g_web_scroll = 0;
+        else if (base == 0x115)
+            g_web_scroll = ms;
+        if (g_web_scroll < 0)
+            g_web_scroll = 0;
+        if (g_web_scroll > ms)
+            g_web_scroll = ms;
+        draw_browser();
+        present();
+        return;
+    }
+}
+
 /* the key routing chain, extracted from the main loop so
    the IME can deliver committed codepoints through exactly
    the same path as physical keys (IME-S1). ch is a keyboard
@@ -82832,9 +83599,11 @@ static void route_key(int ch)
         health_key((char)ch);
     else if (g_state == STATE_APP &&
              app_at(g_app)->page == 25 &&
-             (g_web_edit || g_web_fedit >= 0 ||
-              g_web_sedit))
-        web_key(ch);
+             (g_web_edit || g_web_sedit))
+        web_key(ch); /* address bar / search box chrome */
+    else if (g_state == STATE_APP &&
+             app_at(g_app)->page == 25)
+        web_a11y_key(ch); /* A11Y-S1 page keyboard */
     else if (g_state == STATE_APP &&
              app_at(g_app)->page == 27 &&
              (g_mail_view == 2 || g_mail_view == 3))
@@ -85303,6 +86072,12 @@ static void store_save_settings(void)
         return;
     ser_u8(&s, g_set_lock);
     ser_u8(&s, g_vol);
+    /* A11Y-S1 tail bytes (old 2-byte records load with
+       the defaults; the load side reads them only when
+       the record is long enough) */
+    ser_u8(&s, g_a11y_reader);
+    ser_u8(&s, g_a11y_motion);
+    ser_u8(&s, g_a11y_contrast);
     kv_put("settings", kv_ser, s.n);
 }
 /* --- MAIL-S2: the mail account. The password is part of
@@ -88277,6 +89052,26 @@ static void store_load_all(void)
             u_puts(" vol=");
             u_dec((u64)g_vol);
             u_putc('\n');
+            if (len >= 5) {
+                /* A11Y-S1 tail bytes */
+                int rd = rd_u8(&r), mo = rd_u8(&r),
+                    co = rd_u8(&r);
+                if (!r.err) {
+                    if (rd == 0 || rd == 1)
+                        g_a11y_reader = rd;
+                    if (mo == 0 || mo == 1)
+                        g_a11y_motion = mo;
+                    if (co == 0 || co == 1)
+                        g_a11y_contrast = co;
+                    u_puts("UI LOAD a11y reader=");
+                    u_dec((u64)g_a11y_reader);
+                    u_puts(" motion=");
+                    u_dec((u64)g_a11y_motion);
+                    u_puts(" contrast=");
+                    u_dec((u64)g_a11y_contrast);
+                    u_putc('\n');
+                }
+            }
         }
     }
     /* MAIL-S2: the saved mail account overrides the
@@ -89594,8 +90389,18 @@ void ui_main(const void *dtb_ptr)
                 g_last_activity = rd_cntpct();
             /* IME-S1: the pinyin IME sits between the queue
                and the routing chain; in English mode (and
-               outside text contexts) it consumes nothing */
-            if (!ime_feed(ch))
+               outside text contexts) it consumes nothing.
+               A11Y-S1: Tab and the encoded navigation /
+               keyup values bypass the IME entirely, and
+               keyups are dropped outside the browser page
+               (other apps never saw them). */
+            if (ch >= 0x200 && ch < 0x400 &&
+                !(g_state == STATE_APP &&
+                  app_at(g_app)->page == 25))
+                continue;
+            if (ch == 0x09 || ch >= 0x100)
+                route_key(ch);
+            else if (!ime_feed(ch))
                 route_key(ch);
         }
         if (g_ime_dirty) {
