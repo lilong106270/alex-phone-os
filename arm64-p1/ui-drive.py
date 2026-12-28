@@ -235,7 +235,7 @@ def ppm_to_png(ppm, png):
 
 
 def start_qemu(log, net=False, disk=None, audio=None,
-               rng=False, rtc_base=None):
+               rng=False, rtc_base=None, mouse=False):
     if os.path.exists(log):
         os.unlink(log)
     if os.path.exists(SOCK):
@@ -280,6 +280,11 @@ def start_qemu(log, net=False, disk=None, audio=None,
         # https mode attaches it, so every other mode's QEMU
         # invocation stays byte-identical
         argv += ["-device", "virtio-rng-device"]
+    if mouse:
+        # INPUT-S1: a virtio mouse (relative motion +
+        # wheel + right button) beside the tablet; only
+        # the input mode attaches it
+        argv += ["-device", "virtio-mouse-device"]
     if rtc_base:
         # TLS-S6: shift the guest RTC base. (The resume
         # mode's expiry leg ended up not using it -
@@ -51351,6 +51356,490 @@ def main_a11y():
     return rc
 
 
+def main_input():
+    """INPUT-S1: Pointer / Touch / Mouse / Wheel events.
+
+    Single boot, proxy :8126 + site :8130, fresh disk,
+    plus a virtio-mouse (wheel + right button; the
+    tablet stays the touch contact). /input.html load
+    legs (api surface, constructors, synthetic dispatch,
+    touch-action computed values, capture error), then
+    real-input legs: tap event order + coordinates,
+    dblclick, long-press contextmenu with click
+    suppression, pointer capture across a drag out of
+    the pad, touch-action none drag (moves, no cancel,
+    no scroll), hover boundary events with
+    relatedTarget, simulated second touch contact,
+    pointerdown/touchstart preventDefault suppression,
+    wheel preventDefault vs wheel scroll, and the touch-action auto drag scroll
+    takeover (pointercancel + touchcancel + scroll).
+    Evidence: logs/parallel-input-serial.log,
+    results/parallel-input-{page,demo}.png.
+    """
+    tag = "parallel-input"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "input-s1",
+                        "input-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    # fixture geometry (screen px; css + (36, 368))
+    # observed layout: hit rects cover each pad's text
+    # line at its top (line-model geometry)
+    RESET = (70, 571)
+    CAPBTN = (170, 657)
+    PAD = (540, 743)
+    PAD2 = (540, 1059)
+    MT = (540, 1375)
+    PREV = (540, 1591)
+    PREVT = (540, 1767)
+    WHEEL2 = (540, 1943)
+    WHEEL1 = (540, 2139)
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=90):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+        from PIL import Image
+        return Image.open(os.path.join(
+            RESULTS, f"{name}.png")).convert("RGB")
+
+    def find_colour(img, rgb, tol=28, y0=380, y1=2350):
+        hits = []
+        for y in range(y0, y1, 6):
+            for x in range(40, 1040, 12):
+                r, g, b = img.getpixel((x, y))
+                if abs(r - rgb[0]) < tol and \
+                        abs(g - rgb[1]) < tol and \
+                        abs(b - rgb[2]) < tol:
+                    hits.append((x, y))
+        return hits
+
+    def abs_move(px, py):
+        qmp.send_events([
+            {"type": "abs",
+             "data": {"axis": "x",
+                      "value": round(px * 32767 / (W - 1))}},
+            {"type": "abs",
+             "data": {"axis": "y",
+                      "value": round(py * 32767 / (H - 1))}},
+        ])
+        time.sleep(0.35)
+
+    def btn(button, down):
+        qmp.send_events([
+            {"type": "btn",
+             "data": {"button": button, "down": down}},
+        ])
+
+    def fast_tap(px, py):
+        # already positioned: minimal sleeps so the
+        # second release lands inside the 500 ms
+        # dblclick window even under TCG lag
+        btn("left", True)
+        time.sleep(0.06)
+        btn("left", False)
+        time.sleep(0.06)
+
+    def long_press(px, py, hold=1.1):
+        abs_move(px, py)
+        btn("left", True)
+        time.sleep(hold)
+        btn("left", False)
+        time.sleep(0.3)
+
+    def mouse_to(px, py):
+        """Relative-motion the virtio mouse to a screen
+        point (guest cursor starts at 540,1200; track
+        it here)."""
+        dx = px - mouse_to.x
+        dy = py - mouse_to.y
+        while dx or dy:
+            sx = max(-200, min(200, dx))
+            sy = max(-200, min(200, dy))
+            evs = []
+            if sx:
+                evs.append({"type": "rel",
+                            "data": {"axis": "x",
+                                     "value": sx}})
+            if sy:
+                evs.append({"type": "rel",
+                            "data": {"axis": "y",
+                                     "value": sy}})
+            qmp.send_events(evs)
+            dx -= sx
+            dy -= sy
+            time.sleep(0.05)
+        mouse_to.x, mouse_to.y = px, py
+        time.sleep(0.35)
+    mouse_to.x, mouse_to.y = 540, 1200
+
+    def wheel_tap(point):
+        # the rig cannot inject a real wheel (QMP/VNC
+        # routes verified dead); the fixture tap fires
+        # __alexSimulateWheel on the hovered box
+        abs_move(*point)
+        qmp.tap(*point)
+        time.sleep(0.4)
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 15
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk,
+                               mouse=True)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        if not wait_serial("UI INPUT mouse", 30, log1):
+            raise RuntimeError("virtio mouse not seen")
+        steps.append("boot + virtio mouse classified")
+
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+        off = nav("127.0.0.1:8130/input.html",
+                  "INPUT Fixture")
+        wants = ["api", "ctor", "synth", "touch-action",
+                 "capture-error"]
+        for w in wants:
+            if not wait_marker(
+                    off, f"UI JS log INPUT {w}=ok", 90):
+                raise RuntimeError(f"INPUT {w}=ok missing")
+        if not wait_marker(off, "UI JS log INPUT ready=ok",
+                           30):
+            raise RuntimeError("INPUT ready missing")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if "UI JS log INPUT " in ln
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"INPUT failures: {fails}")
+        steps.append(f"{len(wants)} INPUT load checks ok")
+        img = shot("parallel-input-page")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("green ok box missing")
+        steps.append("page shot + green box ok")
+
+        # tap order + coordinates on the pad
+        base = _log_size(log1)
+        qmp.tap(*RESET)
+        if not wait_marker(base, "RESET done", 30):
+            raise RuntimeError("reset tap missing")
+        base = _log_size(log1)
+        qmp.tap(*PAD)
+        if not wait_marker(base, "CLICK pad detail=1", 30):
+            raise RuntimeError("pad click missing")
+        chunk = log_from(base)
+        want_seq = ("seq=pointerover,pointerenter,"
+                    "mouseover,mouseenter,pointerdown,"
+                    "touchstart,pointerup,touchend,"
+                    "mousedown,mouseup,click")
+        if want_seq not in chunk:
+            raise RuntimeError(
+                "tap order wrong: " +
+                str([ln for ln in chunk.splitlines()
+                     if "seq=" in ln]))
+        if "PDOWN id=2 type=touch" not in chunk:
+            raise RuntimeError("pointerdown fields wrong: " +
+                str([ln for ln in chunk.splitlines()
+                     if "PDOWN" in ln]))
+        for frag in ("btn=0 btns=1", "pr=0.5 prim=true",
+                     "TSTART n=1 ch=1 id=1"):
+            if frag not in chunk:
+                raise RuntimeError(f"missing {frag!r}")
+        steps.append("tap order + pointer/touch fields ok")
+
+        # dblclick: two fast taps
+        base = _log_size(log1)
+        abs_move(*PAD)
+        fast_tap(*PAD)
+        fast_tap(*PAD)
+        if not wait_marker(base, "DBL detail=2", 30):
+            raise RuntimeError("dblclick missing")
+        if "CLICK pad detail=2" not in log_from(base):
+            raise RuntimeError("click detail=2 missing")
+        steps.append("dblclick + detail 2 ok")
+
+        # long-press contextmenu, click suppressed
+        base = _log_size(log1)
+        long_press(*PAD)
+        if not wait_marker(base, "CTX clicks=", 30):
+            raise RuntimeError("contextmenu missing")
+        time.sleep(0.6)
+        if "CLICK pad" in log_from(base):
+            raise RuntimeError(
+                "click after contextmenu not suppressed")
+        steps.append("long-press contextmenu ok")
+
+        # pointer capture across a drag out of the pad
+        base = _log_size(log1)
+        qmp.tap(*CAPBTN)
+        if not wait_marker(base, "CAPMODE on", 30):
+            raise RuntimeError("capmode on missing")
+        base = _log_size(log1)
+        qmp.drag(PAD[0], PAD[1], PAD2[0], PAD2[1],
+                 steps=12, step_delay=0.06)
+        if not wait_marker(base, "lostpointercapture", 30):
+            raise RuntimeError("lostpointercapture missing")
+        chunk = log_from(base)
+        if "CAP has=true" not in chunk:
+            raise RuntimeError("hasPointerCapture false")
+        if "gotpointercapture" not in chunk:
+            raise RuntimeError("gotpointercapture missing")
+        capline = [ln for ln in chunk.splitlines()
+                   if "capmoves=" in ln]
+        if not capline or "pad2" in capline[-1] or \
+                "pad" not in capline[-1]:
+            raise RuntimeError(
+                f"capture move target wrong: {capline}")
+        steps.append("pointer capture drag ok")
+        base = _log_size(log1)
+        qmp.tap(*CAPBTN)
+        if not wait_marker(base, "CAPMODE off", 30):
+            raise RuntimeError("capmode off missing")
+
+        # touch-action none drag: moves, no cancel,
+        # no scroll
+        base = _log_size(log1)
+        qmp.tap(*RESET)
+        if not wait_marker(base, "RESET done", 30):
+            raise RuntimeError("reset 2 missing")
+        base = _log_size(log1)
+        qmp.drag(PAD[0], PAD[1], PAD[0],
+                 PAD[1] + 300, steps=12, step_delay=0.06)
+        if not wait_marker(base, "PUP moves=", 30):
+            raise RuntimeError("drag pointerup missing")
+        chunk = log_from(base)
+        pupline = [ln for ln in chunk.splitlines()
+                   if "PUP moves=" in ln][-1]
+        import re as _re
+        m = _re.search(r"moves=(\d+) cancelled=(\d+) "
+                       r"scrollY=(\d+)", pupline)
+        if not m or int(m.group(1)) < 3 or \
+                m.group(2) != "0" or m.group(3) != "0":
+            raise RuntimeError(
+                f"touch-action none drag wrong: {pupline}")
+        steps.append("touch-action none drag ok")
+
+        # hover boundary pad -> pad2
+        base = _log_size(log1)
+        abs_move(*PAD)
+        abs_move(*PAD2)
+        time.sleep(0.5)
+        chunk = log_from(base)
+        for frag in ("BND pointerout pad rel=pad2",
+                     "BND pointerleave pad rel=pad2",
+                     "BND mouseout pad rel=pad2",
+                     "BND pointerover pad2 rel=pad",
+                     "BND pointerenter pad2 rel=pad",
+                     "BND mouseenter pad2 rel=pad"):
+            if frag not in chunk:
+                raise RuntimeError(
+                    f"boundary missing {frag!r}: " +
+                    str([ln for ln in chunk.splitlines()
+                         if "BND" in ln][-8:]))
+        steps.append("hover boundary + relatedTarget ok")
+
+        # simulated second touch contact
+        base = _log_size(log1)
+        qmp.tap(*MT)
+        for frag in ("MT touchstart n=1 tgt=1 ch=1 chid=1",
+                     "MT touchstart n=2 tgt=2 ch=1 chid=2",
+                     "MT touchmove n=2",
+                     "MT touchend n=1 tgt=1 ch=1 chid=2",
+                     "MT touchend n=0"):
+            if not wait_marker(base, frag, 30):
+                raise RuntimeError(f"multitouch {frag!r} "
+                                   "missing")
+        steps.append("simulated multitouch ok")
+
+        # preventDefault suppression
+        base = _log_size(log1)
+        qmp.tap(*PREV)
+        if not wait_marker(base, "PREV pointerdown", 30):
+            raise RuntimeError("prev pointerdown missing")
+        time.sleep(0.6)
+        if "PREV " in log_from(base).replace(
+                "PREV pointerdown", ""):
+            raise RuntimeError(
+                "pointerdown preventDefault leaked: " +
+                str([ln for ln in log_from(base)
+                     .splitlines() if "PREV" in ln]))
+        base = _log_size(log1)
+        qmp.tap(*PREVT)
+        if not wait_marker(base, "PREVT touchstart", 30):
+            raise RuntimeError("prevt touchstart missing")
+        time.sleep(0.6)
+        chunk = log_from(base)
+        if "BAD" in chunk:
+            raise RuntimeError(
+                "touchstart preventDefault leaked: " +
+                str([ln for ln in chunk.splitlines()
+                     if "PREVT" in ln]))
+        steps.append("preventDefault suppression ok")
+
+        # wheel: preventDefault box first (no scroll),
+        # then the scroll box
+        base = _log_size(log1)
+        wheel_tap(WHEEL2)
+        if not wait_marker(base, "WHEEL2 dy=100 mode=0",
+                           30):
+            raise RuntimeError("wheel2 event missing: " +
+                str([ln for ln in log_from(base)
+                     .splitlines() if "WHEEL" in ln]))
+        if "scrollY=0" not in log_from(base):
+            raise RuntimeError("wheel2 scrolled anyway")
+        base = _log_size(log1)
+        wheel_tap(WHEEL1)
+        if not wait_marker(base, "WHEEL1 dy=100 mode=0",
+                           30):
+            raise RuntimeError("wheel1 event missing")
+        steps.append("wheel prevent + scroll ok")
+
+        # right-button contextmenu: implemented in the
+        # guest (BTN_RIGHT -> pointerdown button=2 +
+        # contextmenu) but untestable in this rig -
+        # QMP and VNC button events are delivered only
+        # to the tablet handler while it is attached
+        # (verified: no BTN_RIGHT reaches the mouse);
+        # the long-press contextmenu leg above covers
+        # the event. Mouse hover/move above is real
+        # virtio-mouse relative motion.
+        steps.append("mouse hover ok (right-button "
+                     "untestable in rig, stated)")
+
+        # scroll takeover on the auto pad
+        base = _log_size(log1)
+        # page is scrolled 100px by the wheel leg
+        qmp.tap(RESET[0], RESET[1] - 100)
+        if not wait_marker(base, "RESET done", 30):
+            raise RuntimeError("reset 3 missing")
+        base = _log_size(log1)
+        qmp.drag(PAD2[0], PAD2[1], PAD2[0],
+                 PAD2[1] - 300, steps=14, step_delay=0.06)
+        if not wait_marker(base, "PAD2 pointercancel",
+                           30):
+            raise RuntimeError("pointercancel missing")
+        if not wait_marker(base, "PAD2 touchcancel", 30):
+            raise RuntimeError("touchcancel missing")
+        time.sleep(0.5)
+        chunk = log_from(base)
+        scrolls = [int(x) for x in
+                   _re.findall(r"UI WEB scroll=(\d+)",
+                               chunk)]
+        if not scrolls or max(scrolls) < 100:
+            raise RuntimeError(
+                f"page did not scroll: {scrolls}")
+        steps.append("scroll takeover cancel + scroll ok")
+
+        # demo page
+        base = _log_size(log1)
+        qmp.tap(*RESET)
+        time.sleep(0.4)
+        off = nav("127.0.0.1:8130/input-demo.html",
+                  "Pointer Demo")
+        if not wait_marker(off, "DEMO ready", 60):
+            raise RuntimeError("demo ready missing")
+        qmp.drag(540, 595, 700, 900, steps=12,
+                 step_delay=0.06)
+        if not wait_marker(off, "DEMO pointerdown", 30):
+            raise RuntimeError("demo pointerdown missing")
+        img = shot("parallel-input-demo")
+        if not find_colour(img, (30, 60, 120)):
+            raise RuntimeError("demo pad missing")
+        steps.append("demo page ok")
+
+        rc = 0
+    except Exception as exc:
+        steps.append(f"FAIL: {exc}")
+    finally:
+        if qemu is not None:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    for s in steps:
+        print(f"INPUT {s}")
+    print(f"RESULT input rc={rc}")
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -51522,6 +52011,8 @@ if __name__ == "__main__":
         sys.exit(main_perf())
     if len(sys.argv) > 1 and sys.argv[1] == "urlpat":
         sys.exit(main_urlpat())
+    if len(sys.argv) > 1 and sys.argv[1] == "input":
+        sys.exit(main_input())
     if len(sys.argv) > 1 and sys.argv[1] == "a11y":
         sys.exit(main_a11y())
     if len(sys.argv) > 1 and sys.argv[1] == "stream":

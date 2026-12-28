@@ -717,10 +717,16 @@ static void present(void)
 /* ---------- virtio-input ---------- */
 #define IN_EV_SYN 0x00
 #define IN_EV_KEY 0x01
+#define IN_EV_REL 0x02
 #define IN_EV_ABS 0x03
 #define IN_ABS_X 0x00
 #define IN_ABS_Y 0x01
+#define IN_REL_X 0x00
+#define IN_REL_Y 0x01
+#define IN_REL_HWHEEL 0x06
+#define IN_REL_WHEEL 0x08
 #define IN_BTN_LEFT 0x110
+#define IN_BTN_RIGHT 0x111
 #define IN_BTN_TOUCH 0x14a
 #define IN_KEY_ESC 1
 #define IN_KEY_BACKSPACE 14
@@ -730,6 +736,7 @@ struct idev {
     struct vdev v;
     int present;
     int is_tablet;
+    int is_mouse; /* INPUT-S1: relative pointer + wheel */
     u32 abs_max_x, abs_max_y;
     u8 evbuf[IN_BUFS][8] __attribute__((aligned(8)));
 };
@@ -746,6 +753,15 @@ static volatile int ev_tap_x, ev_tap_y; /* screen pixels */
    the dynamic-pseudo state machine in the main loop. */
 static volatile int ev_press, ev_press_x, ev_press_y;
 static volatile int ev_release;
+/* INPUT-S1: press flavour (0 touch / 1 mouse, button),
+   release position + tap verdict, hover position (no
+   button down), wheel deltas in px */
+static volatile int ev_press_ptype, ev_press_btn;
+static volatile int ev_release_x, ev_release_y;
+static volatile int ev_release_tap;
+static volatile int ev_hover, ev_hover_x, ev_hover_y;
+static volatile int ev_wheel_dx, ev_wheel_dy;
+static int g_mouse_x = 540, g_mouse_y = 1200;
 static volatile int ev_esc;
 static volatile int ev_gesture; /* P4-S3/S5: 1 = home, 2 = back, 3 = shade */
 /* keyboard character channel (2026-12-01 apps batch 2, notes app):
@@ -758,6 +774,12 @@ static volatile int ev_keyq[KEYQ_MAX];
 static volatile int ev_keyq_head, ev_keyq_tail;
 static int g_kbd_shift;
 static int g_kbd_ctrl;
+/* INPUT-S1: modifier state for MouseEvent fields
+   (1 shift, 2 ctrl; alt/meta are not tracked) */
+int dom_host_mods(void)
+{
+    return (g_kbd_shift ? 1 : 0) | (g_kbd_ctrl ? 2 : 0);
+}
 /* IME-S1: Ctrl+Space toggles the pinyin IME (defined with
    the IME section below) */
 static void ime_toggle(void);
@@ -830,6 +852,10 @@ static int cur_raw_x, cur_raw_y;
 #define GES_EDGE_TOP 100    /* shade swipe must start in this strip */
 static int g_ges_active;
 static int g_ges_x0, g_ges_y0, g_ges_max;
+static int g_ges_owner = -1; /* INPUT-S1: 0 tablet,
+   1 mouse - a QMP button event reaches both pointer
+   devices; the first press owns the gesture and the
+   other device's press/release are ignored */
 
 static void input_cfg_str(u64 base, char *dst, int max)
 {
@@ -877,6 +903,25 @@ static int input_setup_one(struct idev *d, u64 base)
         u8 b0 = *(volatile u8 *)(base + VIO_CONFIG + 8);
         d->is_tablet = (b0 & 0x3) != 0;
     }
+    if (!d->is_tablet) {
+        /* INPUT-S1: a relative pointer (virtio-mouse)
+           reports REL_X/REL_Y in its EV_REL bitmap */
+        *(volatile u8 *)(base + VIO_CONFIG + 0) = 0x11;
+        *(volatile u8 *)(base + VIO_CONFIG + 1) =
+            IN_EV_REL;
+        {
+            u8 b0 = *(volatile u8 *)(base + VIO_CONFIG +
+                                     8);
+            u8 b1 = *(volatile u8 *)(base + VIO_CONFIG +
+                                     9);
+            d->is_mouse = (b0 & 0x3) != 0;
+            u_puts("UI INPUT relbits b0=");
+            u_hex(b0);
+            u_puts(" b1=");
+            u_hex(b1);
+            u_putc('\n');
+        }
+    }
     if (d->is_tablet) {
         d->abs_max_x = input_cfg_abs_max(base, IN_ABS_X);
         d->abs_max_y = input_cfg_abs_max(base, IN_ABS_Y);
@@ -909,7 +954,9 @@ static int input_setup_one(struct idev *d, u64 base)
     u_hex((u64)((u8 *)d->v.q[0].used - d->v.q[0].buf));
     u_putc('\n');
     u_puts("UI INPUT ");
-    u_puts(d->is_tablet ? "tablet" : "keyboard");
+    u_puts(d->is_tablet ? "tablet"
+                        : d->is_mouse ? "mouse"
+                                      : "keyboard");
     u_puts(" name=");
     u_puts(name);
     if (d->is_tablet) {
@@ -947,7 +994,67 @@ static void input_poll_dev(struct idev *d)
             cur_raw_x = (int)val;
         else if (type == IN_EV_ABS && code == IN_ABS_Y)
             cur_raw_y = (int)val;
-        if (type == IN_EV_ABS && g_ges_active && d->is_tablet) {
+        if (type == IN_EV_ABS && !g_ges_active &&
+            d->is_tablet) {
+            /* INPUT-S1: cursor motion with no button
+               down is the hover channel */
+            int px, py;
+            raw_to_px(d, &px, &py);
+            if (px != ev_hover_x || py != ev_hover_y) {
+                ev_hover_x = px;
+                ev_hover_y = py;
+                ev_hover = 1;
+            }
+        }
+        if (d->is_mouse && type == IN_EV_REL) {
+            /* INPUT-S1: relative mouse motion + wheel */
+            int v = (int)val;
+            if (code == IN_REL_X || code == IN_REL_Y) {
+                if (code == IN_REL_X)
+                    g_mouse_x += v;
+                else
+                    g_mouse_y += v;
+                if (g_mouse_x < 0)
+                    g_mouse_x = 0;
+                if (g_mouse_x >= UI_W)
+                    g_mouse_x = UI_W - 1;
+                if (g_mouse_y < 0)
+                    g_mouse_y = 0;
+                if (g_mouse_y >= UI_H)
+                    g_mouse_y = UI_H - 1;
+                if (g_ges_active && g_ges_owner == 1) {
+                    int adx = g_mouse_x - g_ges_x0;
+                    int ady = g_mouse_y - g_ges_y0;
+                    if (adx < 0)
+                        adx = -adx;
+                    if (ady < 0)
+                        ady = -ady;
+                    if (adx > g_ges_max)
+                        g_ges_max = adx;
+                    if (ady > g_ges_max)
+                        g_ges_max = ady;
+                    ev_drag_dx += g_mouse_x - g_ges_lx;
+                    ev_drag_dy += g_mouse_y - g_ges_ly;
+                    g_ges_lx = g_mouse_x;
+                    g_ges_ly = g_mouse_y;
+                } else if (!g_ges_active) {
+                    ev_hover_x = g_mouse_x;
+                    ev_hover_y = g_mouse_y;
+                    ev_hover = 1;
+                }
+            } else if (code == IN_REL_WHEEL) {
+                ev_wheel_dy += -v * 100;
+            } else if (code == IN_REL_HWHEEL) {
+                ev_wheel_dx += v * 100;
+            }
+            u_puts("UI INPUT mouse rel code=");
+            u_dec(code);
+            u_puts(" val=");
+            u_dec((u64)(v < 0 ? -v : v));
+            u_putc('\n');
+        }
+        if (type == IN_EV_ABS && g_ges_active &&
+            g_ges_owner == 0 && d->is_tablet) {
             /* track the finger's drift from the press point so the
                release can tell a tap from a swipe (P4-S3) */
             int px, py, adx, ady;
@@ -968,37 +1075,85 @@ static void input_poll_dev(struct idev *d)
             g_ges_lx = px;
             g_ges_ly = py;
         }
-        if (type == IN_EV_KEY &&
-            (code == IN_BTN_LEFT || code == IN_BTN_TOUCH) &&
-            d->is_tablet) {
+        if (type == IN_EV_KEY && d->is_mouse &&
+            code != IN_BTN_LEFT && code != IN_BTN_RIGHT) {
+            u_puts("UI INPUT mouse key code=");
+            u_dec(code);
+            u_puts(" val=");
+            u_dec(val);
+            u_putc('\n');
+        }
+        if (type == IN_EV_KEY && d->is_mouse &&
+            code == IN_BTN_RIGHT) {
+            /* INPUT-S1: right button = contextmenu
+               press; no gesture/tap tracking */
             if (val == 1) {
+                ev_press_x = g_mouse_x;
+                ev_press_y = g_mouse_y;
+                ev_press_ptype = 1;
+                ev_press_btn = 2;
+                ev_press = 1;
+            } else if (val == 0) {
+                ev_release_x = g_mouse_x;
+                ev_release_y = g_mouse_y;
+                ev_release_tap = 0;
+                ev_release = 1;
+            }
+        } else if (type == IN_EV_KEY &&
+            ((code == IN_BTN_LEFT || code == IN_BTN_TOUCH) &&
+                 d->is_tablet ||
+             code == IN_BTN_LEFT && d->is_mouse)) {
+            if (val == 1 && g_ges_active &&
+                g_ges_owner != (d->is_mouse ? 1 : 0)) {
+                /* INPUT-S1: the other pointer device
+                   already owns this press (QMP button
+                   broadcast) */
+            } else if (val == 1) {
                 /* press: begin gesture tracking; a plain tap is
                    fired on release, once it is known not to be a
                    swipe */
                 int px, py;
-                raw_to_px(d, &px, &py);
+                if (d->is_mouse) {
+                    px = g_mouse_x;
+                    py = g_mouse_y;
+                } else
+                    raw_to_px(d, &px, &py);
                 g_ges_x0 = px;
                 g_ges_y0 = py;
                 g_ges_lx = px;
                 g_ges_ly = py;
                 g_ges_max = 0;
                 g_ges_active = 1;
+                g_ges_owner = d->is_mouse ? 1 : 0;
                 ev_press_x = px; /* CSS-S10 */
                 ev_press_y = py;
+                ev_press_ptype = d->is_mouse ? 1 : 0;
+                ev_press_btn = 0;
                 ev_press = 1;
                 u_puts("UI RAW DOWN raw_x=");
                 u_dec((u64)cur_raw_x);
                 u_puts(" raw_y=");
                 u_dec((u64)cur_raw_y);
                 u_putc('\n');
-            } else if (val == 0 && g_ges_active) {
+            } else if (val == 0 && g_ges_active &&
+                       g_ges_owner ==
+                           (d->is_mouse ? 1 : 0)) {
                 int px, py, dx, dy, adx, ady;
-                raw_to_px(d, &px, &py);
+                if (d->is_mouse) {
+                    px = g_mouse_x;
+                    py = g_mouse_y;
+                } else
+                    raw_to_px(d, &px, &py);
                 dx = px - g_ges_x0;
                 dy = py - g_ges_y0;
                 adx = dx < 0 ? -dx : dx;
                 ady = dy < 0 ? -dy : dy;
                 g_ges_active = 0;
+                g_ges_owner = -1;
+                ev_release_x = px; /* INPUT-S1 */
+                ev_release_y = py;
+                ev_release_tap =
+                    g_ges_max <= GES_TAP_SLOP;
                 ev_release = 1; /* CSS-S10 */
                 u_puts("UI RAW UP raw_x=");
                 u_dec((u64)cur_raw_x);
@@ -1026,7 +1181,8 @@ static void input_poll_dev(struct idev *d)
                     ev_dragend = 1;
                 }
             }
-        } else if (type == IN_EV_KEY && !d->is_tablet) {
+        } else if (type == IN_EV_KEY && !d->is_tablet &&
+                   !d->is_mouse) {
             /* keyboard device: shift state, ESC on its legacy
                channel, everything else resolved to a character
                and queued for the main loop (notes editor) */
@@ -12175,6 +12331,8 @@ extern void js_dom_drop_files(int node,
 static int g_fa_input_field = -1;
 static int g_fa_drop_node = -1, g_fa_drop_x, g_fa_drop_y;
 static int g_fa_press_node = -1, g_fa_press_drag = -1;
+static int g_in_press_active; /* INPUT-S1 browser press */
+static int g_in_suppress_scroll;
 static u64 g_fa_press_ms;
 static int g_fa_dragging, g_fa_swallow_tap;
 /* block layer (defined with the store, further down) */
@@ -22597,6 +22755,21 @@ static int nav_pending_consume(void);
 /* JS-S2: dispatch a tap as a DOM click event (bubbling)
    on a retained-tree node */
 extern void js_dom_click(int node);
+/* INPUT-S1: Pointer/Touch/Mouse/Wheel (input.c) */
+extern void js_dom_click_at(int node, int x, int y,
+                            int detail);
+extern int js_has_click_listener(int node);
+extern void input_press(int node, int x, int y,
+                        int ptype, int button);
+extern int input_move(int node, int x, int y);
+extern void input_release(int x, int y, int is_tap);
+extern void input_hover(int node, int x, int y);
+extern int input_wheel(int node, int x, int y, int dx,
+                       int dy);
+extern void input_longpress(int drift);
+extern int input_suppress_click(void);
+extern int input_click_detail(void);
+extern void input_after_click(int node, int x, int y);
 /* A11Y-S1: focus model + accessibility tree (jsrun.c /
    a11y.c) */
 extern int js_focus_set(int node, int via);
@@ -22892,6 +23065,10 @@ struct web_cstyle {
     int ncust;
     char paint_name[40];
     char paint_args[96];
+    /* INPUT-S1: touch-action, own only (never
+       inherited): 0 auto, 1 none, 2 pan-x, 3 pan-y,
+       4 manipulation, 5 pan-x pan-y. Appended last. */
+    int ta;
 };
 #define WEB_STYLE_DEPTH 32
 struct web_elen {
@@ -34106,6 +34283,7 @@ struct web_cssdecl {
     int has_sclip;
     char sclip[40];
     int has_iorient, iorient; /* POLISH-S1 */
+    int has_ta, ta; /* INPUT-S1 touch-action */
     /* POLISH-S1: SVG marker/filter/flood */
     int has_smarker_start, has_smarker_mid;
     int has_smarker_end;
@@ -38474,6 +38652,29 @@ static void css_apply_decl(struct web_cssdecl *d,
             d->has_iorient = 1;
             d->iorient = 0;
         }
+    } else if (s_eq(prop, "touch-action")) {
+        /* INPUT-S1 subset; other values (pinch-zoom
+           combos etc.) drop the declaration */
+        if (s_eq(val, "auto")) {
+            d->has_ta = 1;
+            d->ta = 0;
+        } else if (s_eq(val, "none")) {
+            d->has_ta = 1;
+            d->ta = 1;
+        } else if (s_eq(val, "pan-x")) {
+            d->has_ta = 1;
+            d->ta = 2;
+        } else if (s_eq(val, "pan-y")) {
+            d->has_ta = 1;
+            d->ta = 3;
+        } else if (s_eq(val, "manipulation")) {
+            d->has_ta = 1;
+            d->ta = 4;
+        } else if (s_eq(val, "pan-x pan-y") ||
+                   s_eq(val, "pan-y pan-x")) {
+            d->has_ta = 1;
+            d->ta = 5;
+        }
     } else if (s_eq(prop, "transform")) {
         /* ANIMAPI-S1 */
         struct web_cssdecl tmp;
@@ -39665,6 +39866,7 @@ enum {
     CSP_TF, CSP_TORIG, CSP_ANIM, CSP_TRANS, /* ANIMAPI-S1 */
     CSP_PAINT, /* HOUDINI-S1 */
     CSP_ANCHOR_NAME, CSP_POS_ANCHOR, /* POP-S1 */
+    CSP_TA, /* INPUT-S1 */
     CSP_N
 };
 /* CSS-S5: the font-size resolution bases for the
@@ -39997,6 +40199,10 @@ static void css_apply(struct web_cstyle *st,
         st->iorient = d->iorient;
         specs[CSP_IORIENT] = spec;
     }
+    if (d->has_ta && spec >= specs[CSP_TA]) {
+        st->ta = d->ta;
+        specs[CSP_TA] = spec;
+    }
     /* ANIMAPI-S1 */
     if (d->has_tf && spec >= specs[CSP_TF]) {
         st->thas = d->thas;
@@ -40231,6 +40437,7 @@ static void web_cascade(const struct sel_ops *ops, int h,
     out->mb = 0;
     out->hidden = 0;
     out->iorient = 0; /* POLISH-S1: own only */
+    out->ta = 0; /* INPUT-S1: own only, auto */
     /* CSS-S2: box properties are the element's own
        only, never inherited */
     out->ml = 0;
@@ -53021,6 +53228,15 @@ int dom_computed(int n, const char *prop, char *buf,
             return -1;
         web_scopy(buf, v, cap);
         return 0;
+    } else if (s_eq(prop, "touch-action")) {
+        static const char *ta_names[6] = {
+            "auto", "none", "pan-x", "pan-y",
+            "manipulation", "pan-x pan-y"
+        };
+        return cs_str(buf, cap,
+                      ta_names[st.ta >= 0 && st.ta < 6
+                                   ? st.ta
+                                   : 0]);
     } else if (s_eq(prop, "background-image")) {
         if (!st.paint_name[0])
             return cs_str(buf, cap, "none");
@@ -72555,6 +72771,14 @@ int dom_host_scroll_to(int y)
     }
     return g_web_scroll;
 }
+
+/* INPUT-S1: simulated-wheel scroll (input.c hook) */
+void dom_host_scroll_by(int dy)
+{
+    dom_host_scroll_to(dom_host_scroll_y() + dy);
+    draw_browser();
+    present();
+}
 int dom_prev_sib(int n)
 {
     int p, c, prev = -1;
@@ -81300,30 +81524,61 @@ static void web_select_pick(int oi)
 static int web_dyn_hit_node(int tx, int ty)
 {
     int i, line = -1, best = -1, bestd = -1, bestr = 0;
-    /* registered hit rects first: fields, pictures,
-       listener nodes and links know their element */
+    /* INPUT-S1 priority across all rects under the
+       point: field, then media/pic, then link, then
+       the deepest listener node. Before, the first
+       rect in registration order won, so an ancestor
+       with a pointer listener (whose rect registers
+       ahead of a descendant control) would shadow the
+       control; events still bubble to the ancestor. */
+    int hit_field = -1, hit_media = -1, hit_link = -1;
+    int hit_node = -1, hit_node_d = -1;
+    long hit_node_area = 0;
     for (i = 0; i < g_web_nhits; i++) {
         struct web_hitrect *h = &web_hits[i];
         if (tx < h->x0 || tx >= h->x1 ||
             ty < h->y0 || ty >= h->y1)
             continue;
-        if (h->field >= 0 &&
-            h->field < g_web_nfields)
-            return web_fields[h->field].node;
-        if (h->node > 0)
-            return h->node;
-        if (h->media >= 0 && h->media < g_web_nmedia)
-            return web_medias[h->media].node;
-        if (h->pic >= 0 && h->pic < g_web_nimg)
-            return web_imgs[h->pic].node;
-        if (h->link >= 0) {
+        if (h->field >= 0 && h->field < g_web_nfields &&
+            hit_field < 0)
+            hit_field = web_fields[h->field].node;
+        else if (h->media >= 0 &&
+                 h->media < g_web_nmedia &&
+                 hit_media < 0)
+            hit_media = web_medias[h->media].node;
+        else if (h->pic >= 0 && h->pic < g_web_nimg &&
+                 hit_media < 0)
+            hit_media = web_imgs[h->pic].node;
+        else if (h->link >= 0 && hit_link < 0) {
             int n;
             for (n = 1; n < g_dom_nnodes; n++)
                 if (!dom_nodes[n].dead &&
-                    dom_nodes[n].link == h->link)
-                    return n;
+                    dom_nodes[n].link == h->link) {
+                    hit_link = n;
+                    break;
+                }
+        }
+        if (h->node > 0) {
+            int d = dom_depth(h->node);
+            long area = (long)(h->x1 - h->x0) *
+                        (h->y1 - h->y0);
+            if (d > hit_node_d ||
+                (d == hit_node_d &&
+                 area < hit_node_area)) {
+                hit_node = h->node;
+                hit_node_d = d;
+                hit_node_area = area;
+            }
         }
     }
+    if (hit_field > 0)
+        return hit_field;
+    if (hit_media > 0)
+        return hit_media;
+    if (hit_link > 0)
+        return hit_link;
+    if (hit_node > 0)
+        return hit_node;
     /* otherwise: the laid-out line under the point, then
        the deepest element whose line range covers it
        (line-range geometry, the dom_line_node pattern;
@@ -82273,16 +82528,22 @@ static void web_hit(int tx, int ty)
                 {
                     int cnode = web_hits[i].node;
                     char idb[64], act[16];
+                    int has_pop;
                     if (!a11y_tap_focus(cnode))
                         a11y_tap_blur(); /* A11Y-S1 */
-                    js_dom_click(cnode);
+                    js_dom_click_at(
+                        cnode, tx, ty,
+                        input_click_detail());
+                    input_after_click(cnode, tx, ty);
                     if (web_js_nav_pending())
                         return;
                     /* POP-S1: popovertarget invoker */
-                    if (dom_get_attr(cnode,
+                    has_pop =
+                        dom_get_attr(cnode,
                                      "popovertarget", idb,
                                      (int)sizeof idb) >= 0 &&
-                        idb[0]) {
+                        idb[0];
+                    if (has_pop) {
                         extern void js_pop_invoker(
                             int invoker, const char *id,
                             const char *action);
@@ -82292,6 +82553,16 @@ static void web_hit(int tx, int ty)
                                      act, (int)sizeof act);
                         js_pop_invoker(cnode, idb, act);
                     }
+                    /* INPUT-S1: a claimant with only
+                       pointer/touch listeners (no click
+                       listener, no popovertarget) does
+                       not swallow the tap - the click
+                       already bubbled from it, and the
+                       media/pic/field/link pass below
+                       still runs, as in a browser */
+                    if (!js_has_click_listener(cnode) &&
+                        !has_pop)
+                        break;
                 }
                 draw_browser();
                 present();
@@ -82335,8 +82606,12 @@ static void web_hit(int tx, int ty)
                     u_puts(web_imgs[g_web_selpic].url);
                     u_putc('\n');
                     if (web_imgs[g_web_selpic].node > 0) {
-                        js_dom_click(
-                            web_imgs[g_web_selpic].node);
+                        js_dom_click_at(
+                            web_imgs[g_web_selpic].node,
+                            tx, ty, input_click_detail());
+                        input_after_click(
+                            web_imgs[g_web_selpic].node,
+                            tx, ty);
                         if (web_js_nav_pending())
                             return;
                     }
@@ -82355,14 +82630,20 @@ static void web_hit(int tx, int ty)
                         js_focus_set(nd, 1); /* A11Y-S1 */
                     if (nd > 0 &&
                         web_fields[fi2].type == FT_SUBMIT) {
-                        js_dom_click(nd);
+                        js_dom_click_at(
+                            nd, tx, ty,
+                            input_click_detail());
+                        input_after_click(nd, tx, ty);
                         if (web_js_nav_pending())
                             return;
                     }
                     web_field_tap(fi2);
                     if (nd > 0 &&
                         web_fields[fi2].type != FT_SUBMIT) {
-                        js_dom_click(nd);
+                        js_dom_click_at(
+                            nd, tx, ty,
+                            input_click_detail());
+                        input_after_click(nd, tx, ty);
                         if (web_js_nav_pending())
                             return;
                         draw_browser();
@@ -90201,6 +90482,41 @@ void ui_main(const void *dtb_ptr)
            style paints ahead of the tap the release is
            about to deliver; the tap flow itself is
            untouched */
+        if (ev_hover) {
+            /* INPUT-S1: hover move (no button down) */
+            int hx = ev_hover_x, hy = ev_hover_y;
+            ev_hover = 0;
+            if (g_state == STATE_APP &&
+                app_at(g_app)->page == 25 &&
+                g_web_state == 1 && !g_web_view &&
+                !g_web_menu && hy >= WEB_TOP)
+                input_hover(web_dyn_hit_node(hx, hy), hx,
+                            hy);
+        }
+        if (ev_wheel_dx || ev_wheel_dy) {
+            /* INPUT-S1: wheel over the page; a
+               preventDefaulted wheel does not scroll */
+            int wdx = ev_wheel_dx, wdy = ev_wheel_dy;
+            ev_wheel_dx = 0;
+            ev_wheel_dy = 0;
+            if (g_state == STATE_APP &&
+                app_at(g_app)->page == 25 &&
+                g_web_state == 1 && !g_web_view &&
+                !g_web_menu) {
+                int wx = g_mouse_x, wy = g_mouse_y;
+                if (!input_wheel(
+                        web_dyn_hit_node(wx, wy), wx, wy,
+                        wdx, wdy)) {
+                    g_web_scroll += wdy;
+                    if (g_web_scroll < 0)
+                        g_web_scroll = 0;
+                    if (g_web_scroll > web_max_scroll())
+                        g_web_scroll = web_max_scroll();
+                    draw_browser();
+                    present();
+                }
+            }
+        }
         if (ev_press) {
             int px = ev_press_x, py = ev_press_y;
             ev_press = 0;
@@ -90230,6 +90546,19 @@ void ui_main(const void *dtb_ptr)
             if (g_state == STATE_APP &&
                 app_at(g_app)->page == 25)
                 web_dyn_press(px, py);
+            /* INPUT-S1: pointerdown (+ touchstart /
+               mousedown) on the pressed element */
+            g_in_press_active = 0;
+            g_in_suppress_scroll = 0;
+            if (g_state == STATE_APP &&
+                app_at(g_app)->page == 25 &&
+                g_web_state == 1 && !g_web_view &&
+                !g_web_menu && py >= WEB_TOP) {
+                input_press(web_dyn_hit_node(px, py), px,
+                            py, ev_press_ptype,
+                            ev_press_btn);
+                g_in_press_active = 1;
+            }
             else if (g_dyn_active_node >= 0 ||
                      g_dyn_hover_node >= 0) {
                 g_dyn_active_node = -1;
@@ -90255,6 +90584,13 @@ void ui_main(const void *dtb_ptr)
             g_fa_press_node = -1;
             g_fa_press_drag = -1;
             web_dyn_release();
+            /* INPUT-S1: pointerup (+ touchend /
+               compatibility mouse events) */
+            if (g_in_press_active) {
+                input_release(ev_release_x, ev_release_y,
+                              ev_release_tap);
+                g_in_press_active = 0;
+            }
         }
         /* FILEAPI-S1: long press (800 ms, no drift)
            opens the picker in file-drop mode - the
@@ -90285,6 +90621,14 @@ void ui_main(const void *dtb_ptr)
             }
             g_fa_press_node = -1;
         }
+        /* INPUT-S1: long-press contextmenu (the
+           FILEAPI file-drop long press above wins when
+           it claimed the press) */
+        if (g_ges_active && g_in_press_active &&
+            !g_fa_swallow_tap && g_fa_drop_node < 0 &&
+            g_state == STATE_APP &&
+            app_at(g_app)->page == 25)
+            input_longpress(g_ges_max);
         /* FILEAPI-S1: input-file / file-drop picker
            settle (the JS pickers settle in fa_tick) */
         if (g_fa_input_field >= 0 || g_fa_drop_node >= 0) {
@@ -90457,6 +90801,15 @@ void ui_main(const void *dtb_ptr)
                 present();
             } else if (g_state == STATE_APP &&
                        app_at(g_app)->page == 25) {
+                /* INPUT-S1: pointermove/touchmove; a
+                   scroll takeover cancels inside, a
+                   touch-action pan ban suppresses the
+                   page scroll below */
+                if (g_in_press_active)
+                    g_in_suppress_scroll = input_move(
+                        web_dyn_hit_node(g_ges_lx,
+                                         g_ges_ly),
+                        g_ges_lx, g_ges_ly);
                 /* FILEAPI-S1: an in-page drag session
                    owns the gesture (no page scroll) */
                 if (!g_fa_dragging &&
@@ -90527,8 +90880,11 @@ void ui_main(const void *dtb_ptr)
                                          g_dyn_hover_node);
                     }
                     /* browser: drag scrolls the page in
-                       pixels */
-                    g_web_scroll -= ev_drag_dy;
+                       pixels (INPUT-S1: unless the
+                       effective touch-action forbids
+                       the pan) */
+                    if (!g_in_suppress_scroll)
+                        g_web_scroll -= ev_drag_dy;
                     if (g_web_scroll < 0)
                         g_web_scroll = 0;
                     if (g_web_scroll > web_max_scroll())
@@ -90810,7 +91166,11 @@ void ui_main(const void *dtb_ptr)
                 } else if (app_at(g_app)->page == 24) {
                     health_hit(tx, ty);
                 } else if (app_at(g_app)->page == 25) {
-                    web_hit(tx, ty);
+                    /* INPUT-S1: a canceled pointerdown /
+                       touchstart, or a fired
+                       contextmenu, suppresses the click */
+                    if (!input_suppress_click())
+                        web_hit(tx, ty);
                 } else if (app_at(g_app)->page == 26) {
                     mus_hit(tx, ty);
                 } else if (app_at(g_app)->page == 27) {

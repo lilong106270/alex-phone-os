@@ -338,6 +338,41 @@ extern JSValue a11y_el_set(JSContext *ctx,
 extern void a11y_focus_changed(int node, int via);
 extern void a11y_host_focus_set(int node, int via);
 extern int a11y_focusable(int node, int sequential);
+/* INPUT-S1: Pointer/Touch/Mouse/Wheel subset (input.c) */
+struct js_input_ev {
+    int x, y;
+    int buttons;
+    int button;
+    int detail;
+    int related;
+    int dx, dy;
+    int mvx, mvy;
+    int ptype;
+    int pts[4][4];
+    int npts;
+    int changed;
+    int active;
+};
+extern void input_install(JSContext *ctx, JSValue glob,
+                          JSValue nav);
+extern void input_tick(void);
+extern void input_end_page(void);
+extern void *input_live_table(int *size);
+extern void input_decorate(JSContext *ctx, JSValue ev,
+                           int type,
+                           const struct js_input_ev *in,
+                           int target_node);
+extern JSValue input_el_set_capture(JSContext *ctx,
+                                    JSValueConst this_val,
+                                    int argc,
+                                    JSValueConst *argv);
+extern JSValue input_el_release_capture(
+    JSContext *ctx, JSValueConst this_val, int argc,
+    JSValueConst *argv);
+extern JSValue input_el_has_capture(JSContext *ctx,
+                                    JSValueConst this_val,
+                                    int argc,
+                                    JSValueConst *argv);
 extern int dom_node_geom(int n, int *x, int *y, int *w,
                          int *h, int *fx);
 extern int dom_host_scroll_y(void);
@@ -502,7 +537,15 @@ static const char *js_event_names[] = {
     "slotchange",
     /* A11Y-S1: 35..40 focus + keyboard */
     "focus", "blur", "focusin", "focusout",
-    "keydown", "keyup"
+    "keydown", "keyup",
+    /* INPUT-S1: 41..64 pointer/touch/mouse/wheel */
+    "pointerdown", "pointerup", "pointermove",
+    "pointercancel", "pointerover", "pointerout",
+    "pointerenter", "pointerleave", "gotpointercapture",
+    "lostpointercapture", "mousedown", "mouseup",
+    "mousemove", "mouseover", "mouseout", "mouseenter",
+    "mouseleave", "dblclick", "contextmenu", "wheel",
+    "touchstart", "touchmove", "touchend", "touchcancel"
 };
 #define JS_EVENT_NNAMES \
     (int)(sizeof(js_event_names) / \
@@ -536,7 +579,9 @@ int js_listener_add(int node, const char *type, JSValue fn)
     g_listeners[g_nlisteners].fn =
         JS_DupValue(g_ctx, fn);
     g_nlisteners++;
-    if (t == 0)
+    /* INPUT-S1: pointer/touch/mouse listeners also need
+       hit rectangles (the same registration click uses) */
+    if (t == 0 || (t >= 41 && t <= 64))
         dom_set_clickflag(node, 1);
     return 1;
 }
@@ -558,11 +603,13 @@ int js_listener_remove(int node, const char *type,
         for (i = k; i + 1 < g_nlisteners; i++)
             g_listeners[i] = g_listeners[i + 1];
         g_nlisteners--;
-        if (t == 0) {
+        if (t == 0 || (t >= 41 && t <= 64)) {
             int any = 0;
             for (i = 0; i < g_nlisteners; i++)
                 if (g_listeners[i].node == node &&
-                    g_listeners[i].type == 0)
+                    (g_listeners[i].type == 0 ||
+                     (g_listeners[i].type >= 41 &&
+                      g_listeners[i].type <= 64)))
                     any = 1;
             if (!any)
                 dom_set_clickflag(node, 0);
@@ -2163,6 +2210,8 @@ JS_CS_GETTER(view_transition_name, "view-transition-name")
 /* POP-S1 */
 JS_CS_GETTER(anchor_name, "anchor-name")
 JS_CS_GETTER(position_anchor, "position-anchor")
+/* INPUT-S1 */
+JS_CS_GETTER(touch_action, "touch-action")
 
 static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("color", js_cs_color_get, js_noop_set),
@@ -2239,6 +2288,9 @@ static const JSCFunctionListEntry js_cs_proto_funcs[] = {
                    js_noop_set),
     JS_CGETSET_DEF("positionAnchor",
                    js_cs_position_anchor_get, js_noop_set),
+    /* INPUT-S1 */
+    JS_CGETSET_DEF("touchAction",
+                   js_cs_touch_action_get, js_noop_set),
     JS_CFUNC_DEF("getPropertyValue", 1, js_cs_getprop),
 };
 static JSValue js_gcs_fn(JSContext *ctx, JSValueConst t,
@@ -9836,6 +9888,13 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CFUNC_DEF("setAttribute", 2, js_el_setattr),
     JS_CFUNC_DEF("removeAttribute", 1, js_el_delattr),
     JS_CFUNC_DEF("addEventListener", 2, js_el_addlistener),
+    /* INPUT-S1 pointer capture */
+    JS_CFUNC_DEF("setPointerCapture", 1,
+                 input_el_set_capture),
+    JS_CFUNC_DEF("releasePointerCapture", 1,
+                 input_el_release_capture),
+    JS_CFUNC_DEF("hasPointerCapture", 1,
+                 input_el_has_capture),
     /* FILEAPI-S1 */
     JS_CFUNC_DEF("dispatchEvent", 1, js_el_dispatch),
     JS_CGETSET_DEF("draggable", js_el_draggable_get,
@@ -10109,6 +10168,8 @@ JS_ST_PAIR(view_transition_class, "view-transition-class")
 /* POP-S1 */
 JS_ST_PAIR(anchor_name, "anchor-name")
 JS_ST_PAIR(position_anchor, "position-anchor")
+/* INPUT-S1 */
+JS_ST_PAIR(touch_action, "touch-action")
 
 static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("display", js_st_display_get,
@@ -10197,6 +10258,10 @@ static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("positionAnchor",
                    js_st_position_anchor_get,
                    js_st_position_anchor_set),
+    /* INPUT-S1 */
+    JS_CGETSET_DEF("touchAction",
+                   js_st_touch_action_get,
+                   js_st_touch_action_set),
     /* HOUDINI-S1 */
     JS_CFUNC_DEF("setProperty", 2, js_st_set_property),
     JS_CFUNC_DEF("getPropertyValue", 1,
@@ -10630,6 +10695,10 @@ struct js_click_job {
     int related;
     char key[24], code[24];
     int key_code, mods;
+    /* INPUT-S1: pointer/touch/mouse/wheel payload;
+       in_has marks a click carrying MouseEvent fields */
+    int in_has;
+    struct js_input_ev in;
 };
 /* SHADOW-S1: wrap a chain node for JS - shadow
    roots present as ShadowRoot objects */
@@ -10699,6 +10768,8 @@ static void js_click_body(void *arg)
     if ((j->type >= 2 && j->type < 16 && j->type != 13) ||
         (j->type >= 30 && j->type <= 33) ||
         j->type == 35 || j->type == 36 ||
+        j->type == 47 || j->type == 48 ||
+        j->type == 56 || j->type == 57 ||
         !j->bubbles) {
         if (n > 0)
             chain[nc++] = n;
@@ -10794,6 +10865,13 @@ static void js_click_body(void *arg)
             JS_SetPropertyStr(g_ctx, ev, "isComposing",
                               JS_FALSE);
         }
+        if (j->in_has &&
+            ((j->type >= 41 && j->type <= 64) ||
+             j->type == 0)) {
+            /* INPUT-S1: Mouse/Pointer/Wheel/Touch fields */
+            input_decorate(g_ctx, ev, j->type, &j->in,
+                           j->node);
+        }
         if (j->type >= 16 && j->type < 23) {
             JS_SetPropertyStr(g_ctx, ev, "animationName",
                               JS_NewString(g_ctx,
@@ -10836,10 +10914,12 @@ static void js_click_body(void *arg)
         {
             int stopped = fa_ev_flag(g_ctx, ev,
                                       "_stopped");
-            if (j->prevented_out)
-                *j->prevented_out =
-                    fa_ev_flag(g_ctx, ev,
-                               "defaultPrevented");
+            /* INPUT-S1: preventDefault at any chain
+               node counts; a fresh event object per
+               node must not clear an earlier cancel */
+            if (j->prevented_out &&
+                fa_ev_flag(g_ctx, ev, "defaultPrevented"))
+                *j->prevented_out = 1;
             JS_FreeValue(g_ctx, ev);
             if (stopped)
                 break;
@@ -11054,6 +11134,80 @@ static void js_dispatch_event_obj(JSContext *ctx, int node,
                   (void *)(g_js_stack + (1 << 20)));
 }
 
+/* INPUT-S1: dispatch one input event (pointer/touch/
+   mouse/wheel family) through the bubble walk; returns
+   1 when a handler preventDefaulted. Called from ui.c
+   (host stack) and from input.c hooks (JS stack). */
+int js_input_dispatch(int node, int type,
+                      const struct js_input_ev *in)
+{
+    struct js_click_job job;
+    int prevented = 0;
+    if (!g_ctx || node <= 0)
+        return 0;
+    memset(&job, 0, sizeof job);
+    job.node = node;
+    job.type = type;
+    job.bubbles = !(type == 47 || type == 48 ||
+                    type == 56 || type == 57);
+    job.composed = 1;
+    job.ev = JS_UNDEFINED;
+    job.in_has = 1;
+    if (in)
+        job.in = *in;
+    job.prevented_out = &prevented;
+    if (type != 43 && type != 53 && type != 62) {
+        char mbuf[96], tag[24];
+        dom_tag_name(node, tag, (int)sizeof tag);
+        snprintf(mbuf, sizeof mbuf,
+                 "dominput %s node=%d tag=%s",
+                 js_event_names[type], node, tag);
+        js_host_marker(mbuf);
+    }
+    if (js_on_js_stack())
+        js_click_body(&job);
+    else
+        js_invoke((void *)js_click_body, &job,
+                  (void *)(g_js_stack + (1 << 20)));
+    return prevented;
+}
+/* INPUT-S1: does the node carry a click listener?
+   (web_hit fallthrough for input-only claimants) */
+int js_has_click_listener(int node)
+{
+    int k;
+    for (k = 0; k < g_nlisteners; k++)
+        if (g_listeners[k].node == node &&
+            g_listeners[k].type == 0)
+            return 1;
+    return 0;
+}
+void js_dom_click_at(int node, int x, int y, int detail)
+{
+    struct js_click_job job;
+    char mbuf[80], tag[24];
+    if (!g_ctx || node <= 0)
+        return;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    snprintf(mbuf, sizeof mbuf, "domclick node=%d tag=%s",
+             node, tag);
+    js_host_marker(mbuf);
+    memset(&job, 0, sizeof job);
+    job.node = node;
+    job.type = 0;
+    job.bubbles = 1;
+    job.composed = 1;
+    job.ev = JS_UNDEFINED;
+    job.in_has = 1;
+    job.in.x = x;
+    job.in.y = y;
+    job.in.button = 0;
+    job.in.buttons = 0;
+    job.in.detail = detail;
+    job.in.related = -1;
+    js_invoke((void *)js_click_body, &job,
+              (void *)(g_js_stack + (1 << 20)));
+}
 void js_dom_click(int node)
 {
     js_dom_event(node, 0);
@@ -23448,6 +23602,8 @@ static void js_install_globals(JSContext *ctx)
            prototype; this wraps matchMedia for live
            change events (after PWA-S1 installed it) */
         a11y_install(ctx, glob);
+        /* INPUT-S1: Pointer/Touch/Mouse/Wheel events */
+        input_install(ctx, glob, nav);
         /* URLPAT-S1: URLPattern + URLSearchParams
            (lazy; also upgrades the URL stub) */
         urlpat_install(ctx);
@@ -24940,6 +25096,7 @@ void js_end_page(void)
         observer_end_page(); /* OBSERVER-S1 */
         perf_end_page(); /* PERF-S1 */
         a11y_end_page(); /* A11Y-S1 */
+        input_end_page(); /* INPUT-S1 */
         g_js_focus_node = -1;
         JS_FreeContext(g_ctx);
         g_ctx = 0;
@@ -25049,6 +25206,7 @@ static struct js_live_ent js_live_ents[] = {
                  save */
     { 0, 0 }, /* PERF-S1 table, filled at first save */
     { 0, 0 }, /* A11Y-S1 table, filled at first save */
+    { 0, 0 }, /* INPUT-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -25063,8 +25221,9 @@ static unsigned char js_live_tmp[JS_LIVE_BLOB];
 static int js_live_total(void)
 {
     int i, off = 0;
-    /* Fill offsets count from the end: -1 A11Y-S1,
-       -2 PERF-S1, -3 OBSERVER-S1, -4 SHADOW-S1,
+    /* Fill offsets count from the end: -1 INPUT-S1,
+       -2 A11Y-S1, -3 PERF-S1, -4 OBSERVER-S1,
+       -5 SHADOW-S1,
        -5 NAV-S1,
        -5 SENSOR-S1,
        -5 BGSYNC-S1, -6 RECORD-S1, -7 is the
@@ -25092,120 +25251,124 @@ static int js_live_total(void)
        webgl -27.) */
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            a11y_live_table(
+            input_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            perf_live_table(
+            a11y_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            observer_live_table(
+            perf_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            shadow_live_table(
+            observer_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            nav_live_table(
+            shadow_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            sensor_live_table(
+            nav_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            bgsync_live_table(
+            sensor_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            record_live_table(
+            bgsync_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
-    if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
-        js_live_ents[JS_LIVE_NENT - 10].ptr =
-            serial_live_table(
-                &js_live_ents[JS_LIVE_NENT - 10].size);
+    if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
+        js_live_ents[JS_LIVE_NENT - 9].ptr =
+            record_live_table(
+                &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            midi_live_table(
+            serial_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            speech_live_table(
+            midi_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
         js_live_ents[JS_LIVE_NENT - 13].ptr =
-            msession_live_table(
+            speech_live_table(
                 &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
         js_live_ents[JS_LIVE_NENT - 14].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 14].size);
     if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
         js_live_ents[JS_LIVE_NENT - 15].ptr =
-            pay_live_table(
+            webusb_live_table(
                 &js_live_ents[JS_LIVE_NENT - 15].size);
     if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
         js_live_ents[JS_LIVE_NENT - 16].ptr =
-            cred_live_table(
+            pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 16].size);
     if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
         js_live_ents[JS_LIVE_NENT - 17].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 17].size);
     if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
         js_live_ents[JS_LIVE_NENT - 18].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 18].size);
     if (!js_live_ents[JS_LIVE_NENT - 19].ptr)
         js_live_ents[JS_LIVE_NENT - 19].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 19].size);
     if (!js_live_ents[JS_LIVE_NENT - 20].ptr)
         js_live_ents[JS_LIVE_NENT - 20].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 20].size);
     if (!js_live_ents[JS_LIVE_NENT - 21].ptr)
         js_live_ents[JS_LIVE_NENT - 21].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 21].size);
     if (!js_live_ents[JS_LIVE_NENT - 22].ptr)
         js_live_ents[JS_LIVE_NENT - 22].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 22].size);
     if (!js_live_ents[JS_LIVE_NENT - 23].ptr)
         js_live_ents[JS_LIVE_NENT - 23].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 23].size);
     if (!js_live_ents[JS_LIVE_NENT - 24].ptr)
         js_live_ents[JS_LIVE_NENT - 24].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 24].size);
     if (!js_live_ents[JS_LIVE_NENT - 25].ptr)
         js_live_ents[JS_LIVE_NENT - 25].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 25].size);
     if (!js_live_ents[JS_LIVE_NENT - 26].ptr)
         js_live_ents[JS_LIVE_NENT - 26].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 26].size);
     if (!js_live_ents[JS_LIVE_NENT - 27].ptr)
         js_live_ents[JS_LIVE_NENT - 27].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 27].size);
     if (!js_live_ents[JS_LIVE_NENT - 28].ptr)
         js_live_ents[JS_LIVE_NENT - 28].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 28].size);
     if (!js_live_ents[JS_LIVE_NENT - 29].ptr)
         js_live_ents[JS_LIVE_NENT - 29].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 29].size);
     if (!js_live_ents[JS_LIVE_NENT - 30].ptr)
         js_live_ents[JS_LIVE_NENT - 30].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 30].size);
+    if (!js_live_ents[JS_LIVE_NENT - 31].ptr)
+        js_live_ents[JS_LIVE_NENT - 31].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 31].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -25569,6 +25732,8 @@ void js_tick(void)
     perf_tick();
     /* A11Y-S1: matchMedia change + live regions */
     a11y_tick();
+    /* INPUT-S1: got/lostpointercapture delivery */
+    input_tick();
     /* RTC-S3: push MediaStream frames to <video> */
     {
         static unsigned char rgba[640 * 480 * 4];
