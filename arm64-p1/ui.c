@@ -22,6 +22,7 @@ typedef unsigned long u64;
 #include "anim.h" /* ANIMAPI-S1 */
 #include "houdini.h" /* HOUDINI-S1 */
 #include "codecs.h" /* CODECS-S1 */
+#include "csp.h" /* CSP-S1 */
 
 #define UI_W 1080
 #define UI_H 2400
@@ -22110,6 +22111,15 @@ static char g_web_title[256];
 static char g_web_links[WEB_MAXLINKS][WEB_URL_MAX];
 static int g_web_nlinks;
 static char g_web_url[WEB_URL_MAX];  /* final URL of the loaded page */
+/* CSP-S1: document base URL - first <base href> that
+   passes base-uri wins per parse; resolution sites use
+   web_base_url() instead of the page URL */
+static char g_web_base[WEB_URL_MAX];
+static int g_web_base_set;
+static const char *web_base_url(void)
+{
+    return g_web_base_set ? g_web_base : g_web_url;
+}
 static char g_web_manifest_url[WEB_URL_MAX]; /* PWA-S1 */
 static char g_web_addr[WEB_URL_MAX]; /* address-bar text (last
                                         attempted URL) */
@@ -22721,6 +22731,7 @@ struct web_script {
     char url[WEB_URL_MAX]; /* resolved, when ext */
     int off, len;        /* source bytes in the pool */
     int state;           /* 0 ext pending, 1 ready, 2 failed */
+    char nonce[64];      /* CSP-S1: nonce attribute */
 };
 static char web_script_pool[WEB_SCRIPT_POOL];
 static int g_web_script_pool_len;
@@ -23173,6 +23184,7 @@ struct web_extcss {
                      skipped, never recursed */
     int scanned;  /* web_css_load already scanned its body
                      for @import statements */
+    char nonce[64]; /* CSP-S1: <link nonce> (imports: "") */
 };
 static struct web_extcss web_extcss_tab[WEB_MAXEXTCSS];
 static int g_web_nextcss_tab;
@@ -39375,6 +39387,11 @@ static int css_import_register(const char *resolved,
     e->depth = idepth + 1;
     e->applying = 0;
     e->scanned = 0;
+    e->nonce[0] = 0;
+    /* CSP-S1: style-src gates @import targets */
+    if (e->state == 0 &&
+        !csp_allow_url(CSPD_STYLE, resolved))
+        e->state = 2;
     return g_web_nextcss_tab++;
 }
 
@@ -39768,6 +39785,44 @@ static void css_parse_sheet(const u8 *s, int len)
                 }
                 if (nm[0] == '-' && nm[1] == '-')
                     houd_register_css(nm, syn, inh, ini);
+            } else if (css_at_name(s + ps, pe - ps,
+                                   "@font-face")) {
+                /* CSP-S1: font-src - no webfont is ever
+                   loaded in this engine; the check
+                   records the would-be load (deduped
+                   across relayout reparses) */
+                int bi;
+                for (bi = bs; bi + 4 < be; bi++) {
+                    if ((s[bi] == 'u' || s[bi] == 'U') &&
+                        (s[bi + 1] == 'r' ||
+                         s[bi + 1] == 'R') &&
+                        (s[bi + 2] == 'l' ||
+                         s[bi + 2] == 'L') &&
+                        s[bi + 3] == '(') {
+                        char raw[WEB_URL_MAX];
+                        static char fres[WEB_URL_MAX];
+                        int j = bi + 4, o = 0;
+                        while (j < be &&
+                               (s[j] == ' ' || s[j] == '\t' ||
+                                s[j] == '"' ||
+                                s[j] == '\''))
+                            j++;
+                        while (j < be && s[j] != ')' &&
+                               s[j] != '"' && s[j] != '\'' &&
+                               o < WEB_URL_MAX - 1)
+                            raw[o++] = (char)s[j++];
+                        raw[o] = 0;
+                        if (raw[0] &&
+                            web_resolve(
+                                g_css_base[0]
+                                    ? g_css_base
+                                    : web_base_url(),
+                                raw, fres) == 0)
+                            csp_allow_url_dedupe(
+                                CSPD_FONT, fres);
+                        break;
+                    }
+                }
             } else if (css_at_name(s + ps, pe - ps,
                                    "@media")) {
                 if (css_media_applies(s + ps + 6, pe - ps - 6)) {
@@ -40446,6 +40501,15 @@ static void web_cascade(const struct sel_ops *ops, int h,
     const struct web_cstyle *par = web_eff();
     int specs[CSP_N];
     int i;
+    /* CSP-S1: style-src gates style attributes
+       ('unsafe-inline' / hash; nonce cannot apply).
+       Deduped: the cascade runs per relayout/computed
+       walk. CSSOM-set attributes ride the same gate -
+       stated subset deviation. */
+    if (has_inl && inl && inl[0] &&
+        !csp_allow_inline_dedupe(CSPD_STYLE, 0, inl,
+                                 web_slen(inl)))
+        has_inl = 0;
     out->color = par->color;
     out->bg = par->bg;
     out->bg_own = -1; /* CSS-S10: own only, never inherited */
@@ -42162,7 +42226,7 @@ static int web_img_register(const char *src_raw)
     if (!src_raw || !src_raw[0] ||
         g_web_nimg >= WEB_MAXIMG)
         return -1;
-    if (web_resolve(g_web_url, src_raw, resolved) != 0)
+    if (web_resolve(web_base_url(), src_raw, resolved) != 0)
         return -1;
     slot = g_web_nimg++;
     web_scopy(web_imgs[slot].url, resolved, WEB_URL_MAX);
@@ -46117,6 +46181,11 @@ static void web_video_fetch_poster(int idx)
     int st = -1, hops = 0, rc = -1, w = 0, h = 0;
     if (!M->poster_url[0] || M->vslot < 0 || M->pw > 0)
         return;
+    /* CSP-S1: poster rides img-src */
+    if (!csp_allow_url(CSPD_IMG, M->poster_url)) {
+        M->pw = -1; /* do not retry/report again */
+        return;
+    }
     web_scopy(cur, M->poster_url, WEB_URL_MAX);
     for (;;) {
         st = web_fetch_once(cur, loc, (int)sizeof(loc));
@@ -46980,6 +47049,13 @@ static void web_video_fetch_one(int idx)
 {
     struct web_media *M = &web_medias[idx];
     int rc;
+    /* CSP-S1: media-src (poster rides img-src inside
+       web_video_fetch_poster) */
+    if (M->state == 1 && M->url[0] && !M->mse_id &&
+        !csp_allow_url(CSPD_MEDIA, M->url)) {
+        web_media_fail(idx, 0);
+        return;
+    }
     web_video_fetch_poster(idx);
     if (M->state != 1 || !M->url[0] || M->mse_id)
         return;
@@ -47203,6 +47279,11 @@ static void web_media_fetch_one(int idx)
     }
     if (M->state != 1 || !M->url[0] || M->mse_id)
         return;
+    /* CSP-S1: media-src */
+    if (!csp_allow_url(CSPD_MEDIA, M->url)) {
+        web_media_fail(idx, 0);
+        return;
+    }
     if (M->preload == 2 && !M->want_play &&
         !M->autoplay)
         return;
@@ -47306,7 +47387,7 @@ static int web_media_register(int node, const char *src_raw,
         }
     }
     if (poster_raw && poster_raw[0] &&
-        web_resolve(g_web_url, poster_raw,
+        web_resolve(web_base_url(), poster_raw,
                     resolved) == 0 &&
         !s_eq(M->poster_url, resolved)) {
         web_scopy(M->poster_url, resolved, WEB_URL_MAX);
@@ -47321,7 +47402,7 @@ static int web_media_register(int node, const char *src_raw,
         !(src_raw[0] == 'b' && src_raw[1] == 'l' &&
           src_raw[2] == 'o' && src_raw[3] == 'b' &&
           src_raw[4] == ':') &&
-        web_resolve(g_web_url, src_raw, resolved) == 0) {
+        web_resolve(web_base_url(), src_raw, resolved) == 0) {
         if (!s_eq(M->url, resolved) || M->mse_id) {
             web_media_clear_stream(idx, 0);
             web_scopy(M->url, resolved, WEB_URL_MAX);
@@ -48245,7 +48326,7 @@ void dom_media_load(int node, const char *src_raw)
         return;
     }
     if (src_raw && src_raw[0]) {
-        if (web_resolve(g_web_url, src_raw,
+        if (web_resolve(web_base_url(), src_raw,
                         resolved) != 0)
             return;
         web_scopy(keep, resolved, WEB_URL_MAX);
@@ -49926,6 +50007,15 @@ static void web_fetch_images(void)
         web_imgrecs[i].anim_frames = 0;
         web_imgrecs[i].anim_capped = 0;
     }
+    /* CSP-S1: img-src gates every pending image
+       before either fetch engine sees it */
+    for (i = 0; i < g_web_nimg; i++)
+        if (web_imgs[i].state == 0 &&
+            !csp_allow_url(CSPD_IMG, web_imgs[i].url)) {
+            web_imgs[i].state = 2;
+            web_imgs[i].rc = 0;
+            web_imgrecs[i].status = 0;
+        }
 #ifdef TLS_S4_SERIAL_BASELINE
     /* A/B baseline only: the pre-TLS-S4 serial walk */
     for (i = 0; i < g_web_nimg; i++)
@@ -68469,6 +68559,10 @@ static void web_parse(const u8 *s, int len)
     g_web_mgn_join = 0;
     g_web_mgn_thru = 0;
     g_web_extcss = 0;
+    /* CSP-S1: base re-derived per parse (first
+       <base href> wins); policy itself is per-load */
+    g_web_base_set = 0;
+    g_web_base[0] = 0;
     /* SHADOW-S1: a relayout reparse keeps the
        pre-registered shadow-sheet rules at the head
        of the table; the parse re-registers them at
@@ -68677,6 +68771,59 @@ static void web_parse(const u8 *s, int len)
                     tend++;
                 }
             }
+            if (!closing && s_eq(name, "meta")) {
+                /* CSP-S1: <meta http-equiv=
+                   "Content-Security-Policy" content=...>
+                   installs as the parser meets it (fresh
+                   parse only - a relayout reparse must
+                   not stack duplicates) */
+                static char equiv[64];
+                static char content[1024];
+                equiv[0] = 0;
+                content[0] = 0;
+                if (!g_dom_reparse &&
+                    web_attr(s, p, tend, "http-equiv",
+                             equiv, (int)sizeof equiv) &&
+                    web_ci_contains(
+                        equiv,
+                        "content-security-policy") &&
+                    web_attr(s, p, tend, "content",
+                             content,
+                             (int)sizeof content) &&
+                    content[0]) {
+                    web_decode_attr(content);
+                    csp_add_meta(content);
+                }
+                sel_leaf_event("meta", s, p, tend);
+                dom_leaf("meta", s, p, tend, 0, 0, 0);
+                i = tend < len ? tend + 1 : len;
+                continue;
+            }
+            if (!closing && s_eq(name, "base")) {
+                /* CSP-S1: first <base href> wins, gated
+                   by base-uri on the fresh parse */
+                static char bhref[WEB_URL_MAX];
+                static char bres[WEB_URL_MAX];
+                bhref[0] = 0;
+                if (!g_web_base_set &&
+                    web_attr(s, p, tend, "href", bhref,
+                             (int)sizeof bhref) &&
+                    bhref[0]) {
+                    web_decode_attr(bhref);
+                    if (web_resolve(g_web_url, bhref,
+                                    bres) == 0 &&
+                        csp_allow_url_dedupe(
+                            CSPD_BASE_URI, bres)) {
+                        web_scopy(g_web_base, bres,
+                                  WEB_URL_MAX);
+                        g_web_base_set = 1;
+                    }
+                }
+                sel_leaf_event("base", s, p, tend);
+                dom_leaf("base", s, p, tend, 0, 0, 0);
+                i = tend < len ? tend + 1 : len;
+                continue;
+            }
             if (!closing && s_eq(name, "title")) {
                 int tcs = tend < len ? tend + 1 : len,
                     tce = tcs;
@@ -68709,11 +68856,15 @@ static void web_parse(const u8 *s, int len)
                         &web_scripts[g_web_nscripts];
                     sc->off = 0;
                     sc->len = 0;
+                    sc->nonce[0] = 0;
+                    web_attr(s, p, tend, "nonce",
+                             sc->nonce,
+                             (int)sizeof sc->nonce);
                     if (hassrc) {
                         sc->ext = 1;
                         sc->state = 0;
                         sc->url[0] = 0;
-                        if (web_resolve(g_web_url, srcbuf,
+                        if (web_resolve(web_base_url(), srcbuf,
                                         sc->url) != 0)
                             sc->state = 2;
                     } else if (ce > cs &&
@@ -68749,14 +68900,28 @@ static void web_parse(const u8 *s, int len)
                    page URL and its chain depth is 0 */
                 {
                     static char pb[WEB_URL_MAX];
+                    static char snonce[64];
                     int pd = g_css_depth;
-                    web_scopy(pb, g_css_base, WEB_URL_MAX);
-                    web_scopy(g_css_base, g_web_url,
-                              WEB_URL_MAX);
-                    g_css_depth = 0;
-                    css_parse_sheet(s + cs, ce - cs);
-                    web_scopy(g_css_base, pb, WEB_URL_MAX);
-                    g_css_depth = pd;
+                    snonce[0] = 0;
+                    web_attr(s, p, tend, "nonce", snonce,
+                             (int)sizeof snonce);
+                    /* CSP-S1: style-src gates the inline
+                       sheet before it enters the cascade
+                       (deduped across reparses) */
+                    if (csp_allow_inline_dedupe(
+                            CSPD_STYLE, snonce,
+                            (const char *)s + cs,
+                            ce - cs)) {
+                        web_scopy(pb, g_css_base,
+                                  WEB_URL_MAX);
+                        web_scopy(g_css_base, web_base_url(),
+                                  WEB_URL_MAX);
+                        g_css_depth = 0;
+                        css_parse_sheet(s + cs, ce - cs);
+                        web_scopy(g_css_base, pb,
+                                  WEB_URL_MAX);
+                        g_css_depth = pd;
+                    }
                 }
                 continue;
             }
@@ -68782,7 +68947,7 @@ static void web_parse(const u8 *s, int len)
                     web_attr(s, p, tend, "href", href,
                              (int)sizeof href);
                     if (href[0] &&
-                        web_resolve(g_web_url, href,
+                        web_resolve(web_base_url(), href,
                                     resolved) == 0)
                         web_scopy(g_web_manifest_url,
                                   resolved, WEB_URL_MAX);
@@ -68797,7 +68962,7 @@ static void web_parse(const u8 *s, int len)
                     web_attr(s, p, tend, "media", media,
                              (int)sizeof media);
                     if (href[0] &&
-                        web_resolve(g_web_url, href,
+                        web_resolve(web_base_url(), href,
                                     resolved) == 0) {
                         int ei = extcss_find(resolved);
                         if (ei >= 0 &&
@@ -68850,6 +69015,11 @@ static void web_parse(const u8 *s, int len)
                             e->depth = 0;
                             e->applying = 0;
                             e->scanned = 0;
+                            e->nonce[0] = 0;
+                            web_attr(s, p, tend, "nonce",
+                                     e->nonce,
+                                     (int)sizeof
+                                         e->nonce);
                         }
                     }
                 }
@@ -69450,7 +69620,7 @@ static void web_parse(const u8 *s, int len)
                         if (web_attr(s, p, tend, "href", href,
                                      (int)sizeof(href))) {
                             web_decode_attr(href);
-                            if (web_resolve(g_web_url, href,
+                            if (web_resolve(web_base_url(), href,
                                             resolved) == 0 &&
                                 g_web_nlinks < WEB_MAXLINKS) {
                                 web_scopy(
@@ -69498,7 +69668,7 @@ static void web_parse(const u8 *s, int len)
                         if (faction[0])
                             web_decode_attr(faction);
                         if (!faction[0] ||
-                            web_resolve(g_web_url, faction,
+                            web_resolve(web_base_url(), faction,
                                         fresolved) != 0)
                             web_scopy(fresolved, g_web_url,
                                       WEB_URL_MAX);
@@ -69852,7 +70022,7 @@ int js_host_resolve(const char *ref, char *out, int cap)
 {
     static char tmp[WEB_URL_MAX];
     int n = 0;
-    if (web_resolve(g_web_url, ref, tmp) != 0)
+    if (web_resolve(web_base_url(), ref, tmp) != 0)
         return -1;
     while (tmp[n] && n < cap - 1) {
         out[n] = tmp[n];
@@ -69887,7 +70057,7 @@ int js_host_ws_url(const char *ref, char *out, int cap)
         web_scopy(mapped + k, rest, WEB_URL_MAX - k);
         src = mapped;
     } else {
-        if (web_resolve(g_web_url, ref, tmp) != 0)
+        if (web_resolve(web_base_url(), ref, tmp) != 0)
             return -1;
         if (web_starts_ci(tmp, "https://")) {
             int k = 0;
@@ -69991,6 +70161,13 @@ static int web_css_load(void)
             if (e->state != 0)
                 continue;
             pending = 1;
+            /* CSP-S1: style-src (URL or link nonce) */
+            if (!csp_allow_url_nonce(CSPD_STYLE, e->url,
+                                     e->nonce)) {
+                e->state = 2;
+                e->status = 0;
+                continue;
+            }
             if (web_starts_ci(e->url, "https://")) {
                 /* TLS-S4: batch https sheets onto the
                    concurrent engine below */
@@ -71094,6 +71271,11 @@ static void web_load_m(const char *url, int method,
         u_puts("UI WEB bytes=");
         u_dec((u64)g_http_len);
         u_putc('\n');
+        /* CSP-S1: header policies install before the
+           parse (inline style/script capture meet them);
+           g_resp_hdrs still holds the document response
+           (SW-synthesized included) at this point */
+        csp_page_begin(cur, g_resp_hdrs, g_resp_hdrs_len);
         web_parse(g_http_body, g_http_len);
         /* CSS-S3: fetch external stylesheets and re-lay the
            page out with their rules in document order */
@@ -71293,6 +71475,7 @@ static void web_load_m(const char *url, int method,
             }
         }
     } else if (st > 0) {
+        csp_page_begin(cur, "", 0);
         web_set_err_status(st);
     } else if (st == -2) {
         /* TLS-S1: honest per-class failure text (the
@@ -71373,7 +71556,7 @@ static int web_js_load(void)
             if (!dom_nodes[i].dead &&
                 s_eq(dom_nodes[i].tag, "iframe"))
                 break;
-        if (i >= g_dom_nnodes)
+        if (i >= g_dom_nnodes && !csp_has_policy())
             return 0;
     }
     for (i = 0; i < g_web_nscripts; i++) {
@@ -71382,6 +71565,15 @@ static int web_js_load(void)
         was_pending[i] = (sc->ext && sc->state == 0);
         if (!was_pending[i])
             continue;
+        /* CSP-S1: script-src (URL or nonce) before
+           either fetch engine */
+        if (!csp_allow_url_nonce(CSPD_SCRIPT, sc->url,
+                                 sc->nonce)) {
+            sc->state = 2;
+            web_script_st[i] = 0;
+            web_script_bl[i] = 0;
+            continue;
+        }
         if (web_starts_ci(sc->url, "https://")) {
             /* TLS-S4: batch https scripts onto the
                concurrent engine below */
@@ -71432,6 +71624,13 @@ static int web_js_load(void)
         static char nav[WEB_URL_MAX];
         if (sc->state != 1)
             continue;
+        /* CSP-S1: inline script-src (nonce/hash/
+           'unsafe-inline'); external already gated */
+        if (!sc->ext &&
+            !csp_allow_inline(CSPD_SCRIPT, sc->nonce,
+                              web_script_pool + sc->off,
+                              sc->len))
+            continue;
         js_eval_script(web_script_pool + sc->off, sc->len,
                        sc->ext ? sc->url : "inline");
         if (nav_pending_consume())
@@ -71443,7 +71642,7 @@ static int web_js_load(void)
                 return 0;
             }
             g_js_hops++;
-            if (web_resolve(g_web_url, nav, tgt) != 0)
+            if (web_resolve(web_base_url(), nav, tgt) != 0)
                 web_scopy(tgt, nav, WEB_URL_MAX);
             web_load(tgt);
             return 1;
@@ -71508,6 +71707,15 @@ static void web_submit_form(int si)
                                        const char *value);
         u_puts("UI POP form-dialog submit\n");
         js_pop_form_dialog(S->node, S->value);
+        return;
+    }
+    /* CSP-S1: form-action gates the submission target
+       (the parent page policy; child-document forms
+       ride it too - stated subset) */
+    if (!csp_allow_url(CSPD_FORM_ACTION, FM->action)) {
+        u_puts("UI WEB submit csp-blocked url=");
+        u_puts(FM->action);
+        u_putc('\n');
         return;
     }
     body[0] = 0;
@@ -82322,7 +82530,7 @@ static int web_js_nav_pending(void)
     if (!js_take_nav(nav, (int)sizeof nav))
         return 0;
     js_end_page();
-    if (web_resolve(g_web_url, nav, tgt) == 0)
+    if (web_resolve(web_base_url(), nav, tgt) == 0)
         web_navigate(tgt);
     else
         web_navigate(nav);
@@ -84180,7 +84388,7 @@ static void a11y_activate(int node)
         js_dom_click(node);
         if (web_js_nav_pending())
             return;
-        if (web_resolve(g_web_url, href, resolved) != 0)
+        if (web_resolve(web_base_url(), href, resolved) != 0)
             web_scopy(resolved, href, WEB_URL_MAX);
         if (nav_offer_link(resolved)) {
             draw_browser();
@@ -91881,7 +92089,7 @@ void ui_main(const void *dtb_ptr)
             svg_smil_tick(); /* SVG-S2 */
             if (js_take_nav(jsnav, (int)sizeof(jsnav))) {
                 js_end_page();
-                if (web_resolve(g_web_url, jsnav, jstgt) == 0)
+                if (web_resolve(web_base_url(), jsnav, jstgt) == 0)
                     web_navigate(jstgt);
                 else
                     web_navigate(jsnav);

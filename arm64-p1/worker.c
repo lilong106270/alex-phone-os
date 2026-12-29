@@ -51,6 +51,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "quickjs.h"
+#include "csp.h" /* CSP-S1 */
 
 extern void *malloc(size_t);
 extern void *calloc(size_t, size_t);
@@ -2586,6 +2587,31 @@ static JSValue wk_create_worker(JSContext *ctx, int shared,
                 ctx, "SecurityError",
                 "worker script must be same-origin");
     }
+    /* CSP-S1: worker-src gates the worker script
+       (blob:/data: need an explicit source, as in
+       browsers; nested workers ride the page policy -
+       stated subset). A refused worker loads dead:
+       the error event fires, the ctor does not throw. */
+    {
+        int csp_ok = csp_allow_url(CSPD_WORKER, url);
+        if (!csp_ok) {
+            wi = wk_worker_alloc();
+            if (wi < 0)
+                return JS_ThrowRangeError(
+                    ctx, "too many workers");
+            g_wk.workers[wi].shared = shared;
+            g_wk.workers[wi].owner_client = client;
+            wk_scopy(g_wk.workers[wi].url, url,
+                     sizeof g_wk.workers[wi].url);
+            wk_scopy(g_wk.workers[wi].name, name,
+                     sizeof g_wk.workers[wi].name);
+            wk_scopy(g_wk.workers[wi].origin, origin,
+                     sizeof g_wk.workers[wi].origin);
+            g_wk.workers[wi].state = 3;
+            wk_marker("csp-blocked ", url);
+            goto worker_object;
+        }
+    }
     /* shared: reuse a live realm with same url+name */
     wi = -1;
     if (shared) {
@@ -2629,6 +2655,7 @@ static JSValue wk_create_worker(JSContext *ctx, int shared,
                          sizeof g_wk.workers[wi].url);
         }
     }
+worker_object:
     /* owner-side object */
     oref = (struct wk_objref *)calloc(1, sizeof *oref);
     if (!oref)

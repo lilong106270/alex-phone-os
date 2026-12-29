@@ -579,6 +579,17 @@ class Handler(BaseHTTPRequestHandler):
         if "content-range" in hdrs:
             self.send_header("Content-Range",
                              hdrs["content-range"])
+        # CSP-S1: policy headers ride along - dropping
+        # them here would silently disarm CSP on the
+        # http path (https terminates in the guest)
+        if "content-security-policy" in hdrs:
+            self.send_header(
+                "Content-Security-Policy",
+                hdrs["content-security-policy"])
+        if "content-security-policy-report-only" in hdrs:
+            self.send_header(
+                "Content-Security-Policy-Report-Only",
+                hdrs["content-security-policy-report-only"])
         for sc in hdrs.get("set-cookie", []):
             self.send_header("Set-Cookie", sc)
         # FETCH-S1: script-readable response headers

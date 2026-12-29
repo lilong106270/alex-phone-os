@@ -394,6 +394,15 @@ extern JSValue iframe_sandbox_list(JSContext *ctx,
 extern void iframe_src_changed(int host);
 extern void iframe_dispatch_enter(int node);
 extern void iframe_dispatch_exit(void);
+/* CSP-S1: Content Security Policy subset (csp.c) */
+extern void csp_install(JSContext *ctx, JSRuntime *rt,
+                        JSValue glob, const char *url);
+extern void csp_tick(void);
+extern void csp_end_page(void);
+extern void *csp_live_table(int *size);
+extern int csp_allow_url(int dir, const char *url);
+#define CSPD_CONNECT_JS 4
+#define CSPD_WORKER_JS 9
 extern int frame_is_root(int n);
 extern int frame_host_root(int host);
 extern int frame_of_node(int n);
@@ -575,7 +584,9 @@ static const char *js_event_names[] = {
     "selectionchange", "beforeinput", "input",
     "selectstart",
     /* IFRAME-S1: 69..70 frame load + postMessage */
-    "load", "message"
+    "load", "message",
+    /* CSP-S1: 71 (24 chars - cannot ride cname[24]) */
+    "securitypolicyviolation"
 };
 #define JS_EVENT_NNAMES \
     (int)(sizeof(js_event_names) / \
@@ -10117,6 +10128,19 @@ JSValue js_dispatch_to(JSContext *ctx, int node,
     JS_FreeCString(ctx, type);
     return JS_NewBool(ctx, !prevented);
 }
+/* CSP-S1: dispatch a caller-built event at the
+   document (the <html> node, where document listeners
+   register - js_doc_add_listener's mapping) */
+void js_dispatch_document(JSContext *ctx, JSValue ev)
+{
+    JSValue el = js_qs_common(ctx, "html", 0);
+    int node = -1;
+    if (!JS_IsException(el) && !JS_IsNull(el))
+        node = js_el_node(ctx, el);
+    JS_FreeValue(ctx, el);
+    if (node > 0)
+        js_dispatch_to(ctx, node, ev);
+}
 static JSValue js_el_dispatch(JSContext *ctx,
                               JSValueConst this_val,
                               int argc,
@@ -14610,6 +14634,13 @@ static JSValue js_fetch_fn(JSContext *ctx,
         fail = "fetch: GET/HEAD cannot have a body";
     if (fail || fail_abort)
         goto reject;
+    /* CSP-S1: connect-src gates fetch (before the SW
+       intercept drain and the network engine) */
+    if (!csp_allow_url(CSPD_CONNECT_JS, resolved)) {
+        fail = "fetch: blocked by Content Security "
+               "Policy";
+        goto reject;
+    }
     {
         char hdrtext[JS_HDR_TEXT_MAX];
         hdrtext[0] = 0;
@@ -14875,6 +14906,21 @@ static JSValue js_xhr_send(JSContext *ctx,
         if (JS_IsFunction(ctx, h))
             JS_Call(ctx, h, this_val, 0, 0);
         JS_FreeValue(ctx, h);
+        return JS_UNDEFINED;
+    }
+    /* CSP-S1: connect-src gates XHR at send() - the
+       error sequence, no network job is queued */
+    if (!csp_allow_url(CSPD_CONNECT_JS, r->url)) {
+        JSValue h = JS_GetPropertyStr(ctx, this_val,
+                                      "onerror");
+        js_xhr_fire(r, "loadstart", 0, 0, 0);
+        if (JS_IsFunction(ctx, h))
+            JS_Call(ctx, h, this_val, 0, 0);
+        JS_FreeValue(ctx, h);
+        js_xhr_fire(r, "loadend", 0, 0, 0);
+        r->state = 3;
+        JS_SetPropertyStr(ctx, this_val, "readyState",
+                          JS_NewInt32(ctx, 4));
         return JS_UNDEFINED;
     }
     /* FETCH-S1: the body may be a string (any method
@@ -16076,6 +16122,8 @@ struct js_ws_conn {
     int state; /* 0 connecting, 1 open, 2 closing,
                   3 closed */
     int taken; /* the engine took the connect request */
+    int csp_blocked; /* CSP-S1: connect-src refused -
+                        error+close queued for the tick */
     int want_close;
     int close_code;
     int close_taken;
@@ -16158,6 +16206,13 @@ static JSValue js_ws_ctor(JSContext *ctx,
         JS_SetOpaque(o, (void *)(uintptr_t)(i + 1));
         snprintf(mbuf, sizeof mbuf, "ws url=%s", w->url);
         js_host_marker(mbuf);
+        /* CSP-S1: connect-src gates the socket; the
+           constructor does not throw (browser rule) -
+           error + close(1006) fire from the tick */
+        if (!csp_allow_url(CSPD_CONNECT_JS, resolved)) {
+            w->taken = 1; /* engine never sees it */
+            w->csp_blocked = 1;
+        }
     }
     JS_SetPropertyStr(ctx, o, "readyState",
                       JS_NewInt32(ctx, 0));
@@ -24161,6 +24216,9 @@ static void js_install_globals(JSContext *ctx)
            scripts see contentDocument; chains the window
            addEventListener for message */
         iframe_install(ctx, g_rt, glob, g_js_url);
+        /* CSP-S1: SecurityPolicyViolationEvent +
+           eval/Function gate on policy pages */
+        csp_install(ctx, g_rt, glob, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -24761,6 +24819,20 @@ static JSValue js_swcont_register(JSContext *ctx,
         JS_FreeValue(ctx, sv);
     }
     err[0] = 0;
+    /* CSP-S1: worker-src gates service-worker scripts */
+    {
+        char resolved[512];
+        if (js_host_resolve(script, resolved,
+                            (int)sizeof resolved) == 0 &&
+            !csp_allow_url(CSPD_WORKER_JS, resolved)) {
+            JS_FreeCString(ctx, script);
+            return js_sw_promise_rejected(
+                ctx, js_sw_error(
+                         ctx, "SecurityError",
+                         "service worker blocked by "
+                         "Content Security Policy"));
+        }
+    }
     if (sw_register_c(g_js_url, script, scope, &ri, err,
                       (int)sizeof err) != 0) {
         const char *name = "TypeError";
@@ -25653,6 +25725,7 @@ void js_end_page(void)
         input_end_page(); /* INPUT-S1 */
         sel_end_page(); /* SEL-S1 */
         iframe_end_page(); /* IFRAME-S1 */
+        csp_end_page(); /* CSP-S1 */
         g_js_focus_node = -1;
         JS_FreeContext(g_ctx);
         g_ctx = 0;
@@ -25765,6 +25838,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* INPUT-S1 table, filled at first save */
     { 0, 0 }, /* SEL-S1 table, filled at first save */
     { 0, 0 }, /* IFRAME-S1 table, filled at first save */
+    { 0, 0 }, /* CSP-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -25810,132 +25884,136 @@ static int js_live_total(void)
        webgl -27.) */
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            iframe_live_table(
+            csp_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            sel_live_table(
+            iframe_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            input_live_table(
+            sel_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            a11y_live_table(
+            input_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            perf_live_table(
+            a11y_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            observer_live_table(
+            perf_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            shadow_live_table(
+            observer_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            nav_live_table(
+            shadow_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            sensor_live_table(
+            nav_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            bgsync_live_table(
+            sensor_live_table(
                 &js_live_ents[JS_LIVE_NENT - 10].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            record_live_table(
+            bgsync_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
-    if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
-        js_live_ents[JS_LIVE_NENT - 13].ptr =
-            serial_live_table(
-                &js_live_ents[JS_LIVE_NENT - 13].size);
+    if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
+        js_live_ents[JS_LIVE_NENT - 12].ptr =
+            record_live_table(
+                &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
         js_live_ents[JS_LIVE_NENT - 14].ptr =
-            midi_live_table(
+            serial_live_table(
                 &js_live_ents[JS_LIVE_NENT - 14].size);
     if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
         js_live_ents[JS_LIVE_NENT - 15].ptr =
-            speech_live_table(
+            midi_live_table(
                 &js_live_ents[JS_LIVE_NENT - 15].size);
     if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
         js_live_ents[JS_LIVE_NENT - 16].ptr =
-            msession_live_table(
+            speech_live_table(
                 &js_live_ents[JS_LIVE_NENT - 16].size);
     if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
         js_live_ents[JS_LIVE_NENT - 17].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 17].size);
     if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
         js_live_ents[JS_LIVE_NENT - 18].ptr =
-            pay_live_table(
+            webusb_live_table(
                 &js_live_ents[JS_LIVE_NENT - 18].size);
     if (!js_live_ents[JS_LIVE_NENT - 19].ptr)
         js_live_ents[JS_LIVE_NENT - 19].ptr =
-            cred_live_table(
+            pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 19].size);
     if (!js_live_ents[JS_LIVE_NENT - 20].ptr)
         js_live_ents[JS_LIVE_NENT - 20].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 20].size);
     if (!js_live_ents[JS_LIVE_NENT - 21].ptr)
         js_live_ents[JS_LIVE_NENT - 21].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 21].size);
     if (!js_live_ents[JS_LIVE_NENT - 22].ptr)
         js_live_ents[JS_LIVE_NENT - 22].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 22].size);
     if (!js_live_ents[JS_LIVE_NENT - 23].ptr)
         js_live_ents[JS_LIVE_NENT - 23].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 23].size);
     if (!js_live_ents[JS_LIVE_NENT - 24].ptr)
         js_live_ents[JS_LIVE_NENT - 24].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 24].size);
     if (!js_live_ents[JS_LIVE_NENT - 25].ptr)
         js_live_ents[JS_LIVE_NENT - 25].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 25].size);
     if (!js_live_ents[JS_LIVE_NENT - 26].ptr)
         js_live_ents[JS_LIVE_NENT - 26].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 26].size);
     if (!js_live_ents[JS_LIVE_NENT - 27].ptr)
         js_live_ents[JS_LIVE_NENT - 27].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 27].size);
     if (!js_live_ents[JS_LIVE_NENT - 28].ptr)
         js_live_ents[JS_LIVE_NENT - 28].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 28].size);
     if (!js_live_ents[JS_LIVE_NENT - 29].ptr)
         js_live_ents[JS_LIVE_NENT - 29].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 29].size);
     if (!js_live_ents[JS_LIVE_NENT - 30].ptr)
         js_live_ents[JS_LIVE_NENT - 30].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 30].size);
     if (!js_live_ents[JS_LIVE_NENT - 31].ptr)
         js_live_ents[JS_LIVE_NENT - 31].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 31].size);
     if (!js_live_ents[JS_LIVE_NENT - 32].ptr)
         js_live_ents[JS_LIVE_NENT - 32].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 32].size);
     if (!js_live_ents[JS_LIVE_NENT - 33].ptr)
         js_live_ents[JS_LIVE_NENT - 33].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 33].size);
+    if (!js_live_ents[JS_LIVE_NENT - 34].ptr)
+        js_live_ents[JS_LIVE_NENT - 34].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 34].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;
@@ -26306,6 +26384,21 @@ void js_tick(void)
     /* IFRAME-S1: frame scan/navigation, load events,
        postMessage delivery */
     iframe_tick();
+    /* CSP-S1: violation events + report-uri POSTs,
+       and CSP-blocked WebSocket error/close */
+    csp_tick();
+    {
+        int wi;
+        for (wi = 0; wi < JS_WS_MAXCONN; wi++) {
+            struct js_ws_conn *w = &g_ws_conns[wi];
+            if (w->used && w->csp_blocked) {
+                int id = w->id;
+                w->csp_blocked = 0;
+                js_ws_event(id, 2, 0, 0, 0);
+                js_ws_event(id, 3, 0, 0, 1006);
+            }
+        }
+    }
     /* RTC-S3: push MediaStream frames to <video> */
     {
         static unsigned char rgba[640 * 480 * 4];

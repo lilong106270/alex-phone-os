@@ -77,6 +77,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "quickjs.h"
+#include "csp.h" /* CSP-S1 */
 
 typedef unsigned long long u64;
 typedef unsigned char u8;
@@ -1900,7 +1901,9 @@ static void run_child_script(int idx, const char *code,
 /* collect script/style/title/body structure of a freshly
    parsed subdocument, strip html/head/body, run the
    scripts. root children are the parsed document. */
-static void process_subdocument(int idx)
+static void process_subdocument(int idx,
+                                const char *child_hdrs,
+                                int child_hlen)
 {
     struct frame_state *F = &g_if.fr[idx];
     int root = F->root;
@@ -1961,9 +1964,16 @@ static void process_subdocument(int idx)
        the elements (stated) */
     {
         int run = !frame_sandboxed(idx, FRAME_F_SCRIPTS);
+        /* CSP-S1: the child document's own header policy
+           gates its scripts (meta policy in a child is
+           not modelled - stated) */
+        csp_child_begin(F->url, child_hdrs, child_hlen);
         for (i = 0; i < nscripts; i++) {
             int sn = scripts[i];
-            char type[64], src[512];
+            char type[64], src[512], nonce[64];
+            nonce[0] = 0;
+            dom_get_attr(sn, "nonce", nonce,
+                         (int)sizeof nonce);
             if (dom_node_dead(sn))
                 continue;
             if (run) {
@@ -1985,6 +1995,8 @@ static void process_subdocument(int idx)
                     if (sw_host_resolve(F->url, src, abs,
                                         (int)sizeof abs) ==
                             0 &&
+                        csp_child_allow_script(abs, nonce,
+                                               0, 0) &&
                         sw_host_net_fetch(
                             abs, "GET", 0, 0, 0, 0,
                             &status, hdrs,
@@ -2009,8 +2021,12 @@ static void process_subdocument(int idx)
                 } else {
                     char *code = (char *)malloc(96 * 1024);
                     if (code) {
+                        int clen;
                         dom_text_get(sn, code, 96 * 1024);
-                        if (code[0])
+                        clen = (int)strlen(code);
+                        if (code[0] &&
+                            csp_child_allow_script(
+                                0, nonce, code, clen))
                             run_child_script(idx, code,
                                              "inline");
                         free(code);
@@ -2021,6 +2037,7 @@ static void process_subdocument(int idx)
         }
         if (!run && nscripts > 0)
             marker2("scripts-blocked", F->url, "");
+        csp_child_end();
     }
 }
 
@@ -2045,7 +2062,10 @@ static void load_frame(int idx, const char *url_override,
     int host = F->host, root, flags;
     char *html = 0;
     char final_url[512];
+    static char child_hdrs[2048];
+    int child_hlen = 0;
     int inherit_origin = 0, fetch_failed = 0;
+    child_hdrs[0] = 0;
     root = frame_host_attach(host);
     if (root < 0) {
         marker2("cap", "", "");
@@ -2084,6 +2104,16 @@ static void load_frame(int idx, const char *url_override,
             scopy(final_url, "about:blank",
                   (int)sizeof final_url);
             inherit_origin = 1;
+        } else if (starts_ci(want, "data:") &&
+                   !csp_allow_url(CSPD_FRAME, want)) {
+            /* CSP-S1: frame-src refused the data: frame */
+            fetch_failed = 1;
+            html = (char *)malloc(512);
+            if (html)
+                snprintf(html, 512,
+                         "<p>frame load failed</p>");
+            scopy(final_url, want,
+                  (int)sizeof final_url);
         } else if (starts_ci(want, "data:")) {
             /* data:text/html[,;base64],... subset:
                percent-decoded payload, opaque origin */
@@ -2150,6 +2180,19 @@ static void load_frame(int idx, const char *url_override,
             if (sw_host_resolve(base, want, abs,
                                 (int)sizeof abs) != 0)
                 scopy(abs, want, (int)sizeof abs);
+            /* CSP-S1: frame-src gates the load itself
+               (srcdoc/about:blank are not gated - the
+               spec rule for srcdoc) */
+            if (!csp_allow_url(CSPD_FRAME, abs)) {
+                fetch_failed = 1;
+                html = (char *)malloc(512);
+                if (html)
+                    snprintf(html, 512,
+                             "<p>frame load failed</p>");
+                scopy(final_url, abs,
+                      (int)sizeof final_url);
+                goto frame_done;
+            }
             rc = sw_host_net_fetch(
                 abs, method ? method : "GET", 0, body, blen,
                 body ? "application/x-www-form-urlencoded"
@@ -2157,8 +2200,35 @@ static void load_frame(int idx, const char *url_override,
                 &status, hdrs, (int)sizeof hdrs, &hlen,
                 &body_out, &out_len, final_url,
                 (int)sizeof final_url);
-            if (rc != 0 || status < 200 || status >= 400 ||
-                !body_out) {
+            /* CSP-S1: keep the child response headers
+               for frame-ancestors + child policy */
+            if (hlen > 0) {
+                int hn = hlen < (int)sizeof child_hdrs - 1
+                             ? hlen
+                             : (int)sizeof child_hdrs - 1;
+                memcpy(child_hdrs, hdrs, (size_t)hn);
+                child_hdrs[hn] = 0;
+                child_hlen = hn;
+            }
+            if (rc == 0 && status >= 200 && status < 400 &&
+                body_out &&
+                !csp_check_frame_ancestors(
+                    child_hdrs, child_hlen,
+                    final_url[0] ? final_url : abs,
+                    g_if.page_origin)) {
+                /* CSP-S1: frame-ancestors refused the
+                   embedding - same presentation as a
+                   failed load */
+                fetch_failed = 1;
+                html = (char *)malloc(512);
+                if (html)
+                    snprintf(html, 512,
+                             "<p>frame load failed</p>");
+                if (!final_url[0])
+                    scopy(final_url, abs,
+                          (int)sizeof final_url);
+            } else if (rc != 0 || status < 200 ||
+                       status >= 400 || !body_out) {
                 fetch_failed = 1;
                 html = (char *)malloc(512);
                 if (html)
@@ -2177,6 +2247,7 @@ static void load_frame(int idx, const char *url_override,
             free(body_out);
         }
     }
+frame_done:
     scopy(F->url, final_url, (int)sizeof F->url);
     if (inherit_origin)
         scopy(F->origin, g_if.page_origin,
@@ -2191,7 +2262,7 @@ static void load_frame(int idx, const char *url_override,
     free(html);
     F->loaded = 1;
     F->nav_pending = 0;
-    process_subdocument(idx);
+    process_subdocument(idx, child_hdrs, child_hlen);
     F->load_queued = 1;
     if (fetch_failed)
         F->error_queued = 1;

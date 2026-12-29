@@ -48572,6 +48572,62 @@ IFRAME_CHILD_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="u
 IFRAME_DEMO_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>IFRAME Demo</title>\n<style>\n  body { font-family: sans-serif; margin: 0; padding: 0; }\n  h1 { font-size: 40px; height: 60px; margin: 0; padding: 0;\n       background-color: rgb(60, 60, 60);\n       color: rgb(255,255,255); }\n  iframe { display: block; width: 760px; height: 420px;\n           margin: 0; padding: 0; }\n  #sendp { display: block; width: 640px; height: 130px;\n           font-size: 38px; margin: 0; padding: 0;\n           background-color: rgb(200, 90, 0);\n           color: rgb(255,255,255); }\n  #log { font-size: 36px; height: 200px;\n         background-color: rgb(255, 245, 200); }\n  #ok { width: 200px; height: 60px;\n        background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n</style>\n</head>\n<body>\n<h1>IFRAME Demo</h1>\n<iframe id="kid" name="kid" width="760" height="420"\n        src="/iframe-demo-child.html"></iframe>\n<button id="sendp">Send to child</button>\n<div id="log">parent log: waiting</div>\n<div id="ok"></div>\n<script>\nvar kid = document.getElementById("kid");\nvar log = document.getElementById("log");\nvar count = 0;\nwindow.addEventListener("message", function (e) {\n  if (e.data && e.data.type === "demo-hello") {\n    count = e.data.n;\n    log.textContent = "parent got hello #" + count +\n      " origin ok=" +\n      (e.origin === window.location.origin) +\n      " source ok=" + (e.source === kid.contentWindow);\n    console.log("DEMO parent-got n=" + count);\n    if (count >= 1)\n      document.getElementById("ok").className = "good";\n  }\n});\ndocument.getElementById("sendp").addEventListener(\n  "click", function () {\n    kid.contentWindow.postMessage("hello-child", "*");\n    console.log("DEMO parent-sent");\n  });\nkid.addEventListener("load", function () {\n  console.log("DEMO kid-loaded title=" +\n              kid.contentDocument.title);\n});\nconsole.log("DEMO ready=ok");\n</script>\n</body>\n</html>\n'
 IFRAME_DEMO_CHILD_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>Demo Child</title>\n<style>\n  body { font-family: sans-serif; margin: 0; padding: 0;\n         background-color: rgb(230, 240, 255); }\n  #chead { font-size: 36px; height: 60px;\n           background-color: rgb(30, 90, 180);\n           color: rgb(255,255,255); }\n  #send { display: block; width: 640px; height: 130px;\n          font-size: 38px; margin: 0; padding: 0;\n          background-color: rgb(0, 170, 80);\n          color: rgb(255,255,255); }\n  #cgot { font-size: 34px; height: 70px; }\n</style>\n</head>\n<body>\n<div id="chead">Child frame</div>\n<button id="send">Send to parent</button>\n<div id="cgot">from parent: none</div>\n<script>\nvar n = 0;\ndocument.getElementById("send").addEventListener(\n  "click", function () {\n    n++;\n    parent.postMessage({ type: "demo-hello", n: n }, "*");\n    document.getElementById("cgot").textContent =\n      "sent " + n;\n  });\naddEventListener("message", function (e) {\n  document.getElementById("cgot").textContent =\n    "from parent: " + e.data;\n});\n</script>\n</body>\n</html>\n'
 
+# CSP-S1 fixtures (source in state/csp-s1/)
+CSP_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>CSP Fixture</title>\n<base href="http://localhost:8130/">\n<link rel="stylesheet" href="/csp-ext.css">\n<link rel="stylesheet" href="http://localhost:8130/csp-cross.css">\n<style nonce="style1">\n  body { font-family: sans-serif; margin: 0; padding: 0; }\n  h1 { font-size: 36px; height: 50px; margin: 0; padding: 0; }\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  #noncebox { width: 200px; height: 60px; background-color: rgb(0, 0, 200); }\n  #extbox { width: 200px; height: 60px; }\n  #crossbox { width: 200px; height: 60px; }\n  #log { font-size: 28px; }\n  iframe { display: block; width: 600px; height: 140px; margin: 0; padding: 0; }\n  @font-face { font-family: CspFont; src: url(/csp-font.woff); }\n</style>\n<style>\n  #badbox { width: 200px; height: 60px; background-color: rgb(200, 0, 200); }\n</style>\n</head>\n<body>\n<h1>CSP Fixture</h1>\n<div id="ok"></div>\n<div id="noncebox"></div>\n<div id="extbox"></div>\n<div id="crossbox"></div>\n<div id="badbox"></div>\n<div id="attrbox" style="width:200px;height:60px;background-color:rgb(200,200,0)"></div>\n<img id="imgok" src="/poster.png" width="120" height="80">\n<img id="imgbad" src="http://localhost:8130/poster.png" width="120" height="80">\n<a id="rel" href="csp-rel.html">rel</a>\n<audio id="au" src="/tone.wav" controls></audio>\n<iframe id="frameok" src="/csp-frame-child.html"></iframe>\n<iframe id="framebad" src="http://localhost:8130/csp-frame-child.html"></iframe>\n<form action="http://localhost:8130/csp-form-ok.html" method="get">\n  <input name="q" value="x">\n  <input id="go" type="submit" value="Cross submit">\n</form>\n<div id="log">log</div>\n<script src="/csp-ext.js"></script>\n<script src="http://localhost:8130/csp-cross.js"></script>\n<script>window.__cspInlineBad=1;</script>\n<script nonce="abc123">window.__cspNonce=1;</script>\n<script>window.__cspHash=1;</script>\n<script nonce="abc123">\nfunction leg(name, ok, detail) {\n  console.log("CSP " + name + "=" + (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nfunction $(id) { return document.getElementById(id); }\nvar vio = [];\ndocument.addEventListener("securitypolicyviolation", function (e) {\n  vio.push(e);\n  console.log("CSP vio " + e.effectiveDirective + " " +\n              e.blockedURI + " " + e.disposition);\n});\nvar loadOk = true;\nloadOk = leg("ext-self", window.__cspExt === 1) && loadOk;\nloadOk = leg("ext-cross", window.__cspCross === undefined) && loadOk;\nloadOk = leg("inline-blocked",\n             window.__cspInlineBad === undefined) && loadOk;\nloadOk = leg("nonce", window.__cspNonce === 1) && loadOk;\nloadOk = leg("hash", window.__cspHash === 1) && loadOk;\nvar evalErr = "", fnErr = "";\ntry { eval("1+1"); } catch (e) { evalErr = e.name; }\ntry { new Function("return 1")(); } catch (e) { fnErr = e.name; }\nloadOk = leg("eval-blocked",\n             evalErr === "EvalError" && fnErr === "EvalError",\n             evalErr + "/" + fnErr) && loadOk;\nfunction bg(id) {\n  return getComputedStyle($(id)).backgroundColor;\n}\nloadOk = leg("style-ext-self",\n             bg("extbox").indexOf("0, 200, 0") >= 0,\n             bg("extbox")) && loadOk;\nloadOk = leg("style-ext-cross",\n             bg("crossbox").indexOf("200, 0, 200") < 0,\n             bg("crossbox")) && loadOk;\nloadOk = leg("style-nonce",\n             bg("noncebox").indexOf("0, 0, 200") >= 0,\n             bg("noncebox")) && loadOk;\nloadOk = leg("style-inline-blocked",\n             bg("badbox").indexOf("200, 0, 200") < 0,\n             bg("badbox")) && loadOk;\nloadOk = leg("style-attr-blocked",\n             bg("attrbox").indexOf("200, 200, 0") < 0,\n             bg("attrbox")) && loadOk;\nloadOk = leg("img-self", !!$("imgok")) && loadOk;\nloadOk = leg("img-cross", !!$("imgbad")) && loadOk;\nloadOk = leg("base-uri",\n             ($("rel").getAttribute("href") || "")\n               .indexOf("localhost") < 0,\n             $("rel").getAttribute("href")) && loadOk;\nloadOk = leg("media-blocked",\n             $("au").readyState === 0,\n             "rs=" + $("au").readyState) && loadOk;\n(function () {\n  var okDoc = $("frameok").contentDocument;\n  var badDoc = $("framebad").contentDocument;\n  var okTxt = okDoc && okDoc.body ?\n              okDoc.body.textContent : "";\n  var badTxt = badDoc && badDoc.body ?\n               badDoc.body.textContent : "";\n  loadOk = leg("frame-self",\n               okTxt.indexOf("frame-child") >= 0,\n               okTxt) && loadOk;\n  loadOk = leg("frame-cross",\n               badTxt.indexOf("frame-child") < 0,\n               badTxt) && loadOk;\n})();\nconsole.log("CSP ready=" + (loadOk ? "ok" : "FAIL"));\n\nvar async = { fetchOk: 0, fetchBad: 0, xhrBad: 0,\n              wsBad: 0, workerOk: 0, report: -1 };\nfetch("/csp-data.txt").then(function (r) {\n  if (r.status === 200) async.fetchOk = 1;\n  return r.text();\n}).catch(function () {});\nfetch("http://localhost:8130/csp-data.txt").then(\n  function () {}).catch(function () {\n    async.fetchBad = 1;\n  });\nvar xhr = new XMLHttpRequest();\nxhr.open("GET", "http://localhost:8130/csp-data.txt");\nxhr.onerror = function () { async.xhrBad = 1; };\nxhr.onload = function () {};\nxhr.send();\nvar ws = new WebSocket("ws://localhost:8130/csp-ws");\nws.onerror = function () { async.wsBad = 1; };\nws.onclose = function (e) {\n  if (e.code === 1006) async.wsBad = 1;\n};\nvar wk = new Worker("/csp-worker.js");\nwk.onmessage = function (e) {\n  if (e.data === "csp-worker-ok") async.workerOk = 1;\n};\nwk.postMessage("ping");\n\nvar tries = 0;\nvar iv = setInterval(function () {\n  tries++;\n  if (tries === 6) {\n    fetch("/csp-report-count").then(function (r) {\n      return r.text();\n    }).then(function (t) {\n      async.report = parseInt(t, 10);\n    }).catch(function () { async.report = -2; });\n  }\n  var done = async.fetchOk && async.fetchBad &&\n             async.xhrBad && async.wsBad &&\n             async.workerOk && async.report >= 0;\n  if (done || tries > 40) {\n    clearInterval(iv);\n    var dirs = {};\n    var fieldsOk = vio.length > 0;\n    for (var i = 0; i < vio.length; i++) {\n      dirs[vio[i].effectiveDirective] = 1;\n      if (!(vio[i] instanceof\n            SecurityPolicyViolationEvent) ||\n          vio[i].disposition !== "enforce" ||\n          !vio[i].originalPolicy ||\n          vio[i].documentURI.indexOf("/csp.html") < 0)\n        fieldsOk = false;\n    }\n    var wantDirs = ["script-src", "style-src", "img-src",\n                    "connect-src", "font-src",\n                    "media-src", "frame-src", "base-uri"];\n    var dirsOk = true;\n    for (var j = 0; j < wantDirs.length; j++)\n      if (!dirs[wantDirs[j]]) dirsOk = false;\n    var ok = done && dirsOk && fieldsOk &&\n             async.report > 0;\n    leg("connect", async.fetchOk === 1 &&\n        async.fetchBad === 1 && async.xhrBad === 1 &&\n        async.wsBad === 1,\n        JSON.stringify(async));\n    leg("worker-self", async.workerOk === 1);\n    leg("violation-event", dirsOk && fieldsOk,\n        "n=" + vio.length + " dirs=" +\n        Object.keys(dirs).join(","));\n    leg("report-uri", async.report > 0,\n        "count=" + async.report);\n    if (ok && loadOk) $("ok").className = "good";\n    $("log").textContent = "csp done vio=" + vio.length;\n    console.log("CSP done=" +\n                (ok && loadOk ? "ok" : "FAIL"));\n  }\n}, 200);\n</script>\n</body>\n</html>\n'
+CSP_META_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy"\n      content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src \'self\' data:">\n<title>CSP Meta</title>\n<style>\n  body { font-family: sans-serif; margin: 0; }\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  #box { width: 200px; height: 60px; background-color: rgb(0, 0, 200); }\n</style>\n</head>\n<body>\n<h1>CSP Meta</h1>\n<div id="ok"></div>\n<div id="box"></div>\n<div id="attr" style="width:200px;height:60px;background-color:rgb(200,200,0)"></div>\n<img id="img" src="/poster.png" width="120" height="80">\n<script src="/csp-ext.js"></script>\n<script>\nfunction leg(name, ok, detail) {\n  console.log("CSPMETA " + name + "=" +\n              (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nvar ok = true;\nok = leg("inline-unsafe", true) && ok;\nok = leg("ext-blocked", window.__cspExt === undefined) && ok;\nvar evalErr = "";\ntry { eval("1"); } catch (e) { evalErr = e.name; }\nok = leg("eval-blocked", evalErr === "EvalError",\n         evalErr) && ok;\nfunction bg(id) {\n  return getComputedStyle(\n    document.getElementById(id)).backgroundColor;\n}\nok = leg("style-unsafe",\n         bg("box").indexOf("0, 0, 200") >= 0 &&\n         bg("attr").indexOf("200, 200, 0") >= 0,\n         bg("box") + "/" + bg("attr")) && ok;\nok = leg("img-self",\n         !!document.getElementById("img")) && ok;\nvar fetchBad = 0;\nfetch("/csp-data.txt").then(function () {\n}).catch(function () { fetchBad = 1; });\nsetTimeout(function () {\n  ok = leg("connect-default-none", fetchBad === 1) && ok;\n  if (ok) document.getElementById("ok").className = "good";\n  console.log("CSPMETA done=" + (ok ? "ok" : "FAIL"));\n}, 800);\n</script>\n</body>\n</html>\n'
+CSP_RO_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>CSP Report Only</title>\n<style>\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n</style></head>\n<body>\n<h1>CSP Report Only</h1>\n<div id="ok"></div>\n<script>\nvar vio = [];\ndocument.addEventListener("securitypolicyviolation",\n  function (e) { vio.push(e); });\nconsole.log("CSPRO inline-ran=ok");\nsetTimeout(function () {\n  var ok = vio.length >= 1 &&\n           vio[0].disposition === "report" &&\n           vio[0].effectiveDirective === "script-src";\n  console.log("CSPRO report-only=" + (ok ? "ok" : "FAIL") +\n              " n=" + vio.length);\n  if (ok) document.getElementById("ok").className = "good";\n  console.log("CSPRO done=" + (ok ? "ok" : "FAIL"));\n}, 800);\n</script>\n</body>\n</html>\n'
+CSP_ANC_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>CSP Ancestors</title>\n<style>\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  iframe { display: block; width: 600px; height: 120px; }\n</style></head>\n<body>\n<h1>CSP Ancestors</h1>\n<div id="ok"></div>\n<iframe id="none" src="/csp-child-none.html"></iframe>\n<iframe id="self" src="/csp-child-self.html"></iframe>\n<iframe id="crossself"\n        src="http://localhost:8130/csp-child-self.html"></iframe>\n<iframe id="childpol" src="/csp-child-policy.html"></iframe>\n<script>\nfunction leg(name, ok, detail) {\n  console.log("CSPANC " + name + "=" +\n              (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nfunction txt(id) {\n  var d = document.getElementById(id).contentDocument;\n  return d && d.body ? d.body.textContent : "";\n}\nvar ok = true;\nok = leg("ancestors-none",\n         txt("none").indexOf("child-none") < 0,\n         txt("none")) && ok;\nok = leg("ancestors-self",\n         txt("self").indexOf("child-self") >= 0,\n         txt("self")) && ok;\nok = leg("ancestors-cross-self",\n         txt("crossself").indexOf("child-self") < 0,\n         txt("crossself")) && ok;\nok = leg("child-policy",\n         txt("childpol").indexOf("child-policy") >= 0 &&\n         txt("childpol").indexOf("child-ran") < 0,\n         txt("childpol")) && ok;\nif (ok) document.getElementById("ok").className = "good";\nconsole.log("CSPANC done=" + (ok ? "ok" : "FAIL"));\n</script>\n</body>\n</html>\n'
+CSP_WK_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>CSP Worker</title>\n<style>\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n</style></head>\n<body>\n<h1>CSP Worker</h1>\n<div id="ok"></div>\n<script>\nvar blobOk = 0, selfBad = 0;\nvar blob = new Blob(\n  ["onmessage=function(){postMessage(\'blob-ok\');}"],\n  { type: "text/javascript" });\nvar bw = new Worker(URL.createObjectURL(blob));\nbw.onmessage = function (e) {\n  if (e.data === "blob-ok") blobOk = 1;\n};\nbw.postMessage("ping");\nvar sw = new Worker("/csp-worker.js");\nsw.onerror = function () { selfBad = 1; };\nsw.onmessage = function () { selfBad = -1; };\nsw.postMessage("ping");\nsetTimeout(function () {\n  var ok = blobOk === 1 && selfBad === 1;\n  console.log("CSPWK blob=" + (blobOk ? "ok" : "FAIL"));\n  console.log("CSPWK self-blocked=" +\n              (selfBad === 1 ? "ok" : "FAIL") +\n              " v=" + selfBad);\n  if (ok) document.getElementById("ok").className = "good";\n  console.log("CSPWK done=" + (ok ? "ok" : "FAIL"));\n}, 1200);\n</script>\n</body>\n</html>\n'
+CSP_EVAL_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>CSP Eval</title>\n<style>\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n</style></head>\n<body>\n<h1>CSP Eval</h1>\n<div id="ok"></div>\n<script>\nvar a = eval("40+2");\nvar b = new Function("return 7")();\nvar ok = a === 42 && b === 7;\nconsole.log("CSPEVAL unsafe-eval=" + (ok ? "ok" : "FAIL") +\n            " a=" + a + " b=" + b);\nif (ok) document.getElementById("ok").className = "good";\nconsole.log("CSPEVAL done=" + (ok ? "ok" : "FAIL"));\n</script>\n</body>\n</html>\n'
+CSP_BASE_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>CSP Base</title>\n<base href="/sub/">\n<style>\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n</style></head>\n<body>\n<h1>CSP Base</h1>\n<div id="ok"></div>\n<a id="rel" href="csp-rel.html">rel</a>\n<form action="/csp-form-ok.html" method="get">\n  <input name="q" value="y">\n  <input id="go" type="submit" value="Same submit"\n         style="display:block;width:520px;height:110px;background-color:rgb(0,160,160);font-size:34px">\n</form>\n<script src="csp-ext.js"></script>\n<script>\nvar href = document.getElementById("rel")\n  .getAttribute("href") || "";\nvar ok = window.__cspExt === 1 &&\n         href === "csp-rel.html";\nconsole.log("CSPBASE base=" + (ok ? "ok" : "FAIL") +\n            " href=" + href);\nif (ok) document.getElementById("ok").className = "good";\nconsole.log("CSPBASE done=" + (ok ? "ok" : "FAIL"));\n</script>\n</body>\n</html>\n'
+CSP_DEMO_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>CSP Demo</title>\n<style>\n  body { font-family: sans-serif; margin: 0; }\n  h1 { font-size: 44px; height: 70px; margin: 0;\n       background-color: rgb(60, 60, 60);\n       color: rgb(255,255,255); }\n  #try { display: block; width: 700px; height: 140px;\n         font-size: 40px; background-color: rgb(200, 90, 0);\n         color: rgb(255,255,255); }\n  #log { font-size: 36px; height: 260px;\n         background-color: rgb(255, 245, 200); }\n  #ok { width: 240px; height: 80px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  iframe { display: block; width: 700px; height: 160px; }\n</style></head>\n<body>\n<h1>CSP Demo</h1>\n<div id="ok"></div>\n<button id="try">Try blocked actions</button>\n<div id="log">policy: script nonce only, connect self</div>\n<iframe src="/csp-frame-child.html"></iframe>\n<script nonce="demo1">\nvar vio = 0;\ndocument.addEventListener("securitypolicyviolation",\n  function (e) {\n    vio++;\n    document.getElementById("log").textContent =\n      "violation " + vio + ": " + e.effectiveDirective +\n      " blocked " + e.blockedURI;\n    console.log("DEMO vio " + e.effectiveDirective);\n  });\ndocument.getElementById("try").addEventListener(\n  "click", function () {\n    var msg = "";\n    try { eval("1+1"); msg = "eval ran"; }\n    catch (e) { msg = "eval blocked (" + e.name + ")"; }\n    fetch("http://localhost:8130/csp-data.txt")\n      .then(function () {\n        document.getElementById("log").textContent =\n          msg + "; cross fetch ran";\n      }).catch(function () {\n        document.getElementById("log").textContent =\n          msg + "; cross fetch blocked";\n        document.getElementById("ok").className = "good";\n        console.log("DEMO blocked=ok");\n      });\n    console.log("DEMO tried");\n  });\nconsole.log("DEMO ready=ok");\n</script>\n</body>\n</html>\n'
+CSP_FRAME_CHILD = '<!DOCTYPE html><html><head><title>CSP Frame Child</title></head>\n<body><p>frame-child</p></body></html>\n'
+CSP_CHILD_NONE = '<!DOCTYPE html><html><head><title>Child None</title></head>\n<body><p>child-none</p></body></html>\n'
+CSP_CHILD_SELF = '<!DOCTYPE html><html><head><title>Child Self</title></head>\n<body><p>child-self</p></body></html>\n'
+CSP_CHILD_POLICY = '<!DOCTYPE html><html><head><title>Child Policy</title></head>\n<body><p id="t">child-policy</p>\n<script>document.getElementById("t").textContent="child-ran";</script>\n</body></html>\n'
+CSP_FORM_OK = '<!DOCTYPE html><html><head><title>CSP Form OK</title></head>\n<body><h1>form-ok</h1></body></html>\n'
+CSP_EXT_JS = 'window.__cspExt=1;\n'
+CSP_CROSS_JS = 'window.__cspCross=1;\n'
+CSP_EXT_CSS = ('#extbox { background-color: rgb(0, 200, 0); }\n#go { display: block; width: 520px; height: 110px; background-color: rgb(200, 120, 0); font-size: 34px; }\n')
+CSP_CROSS_CSS = ('#crossbox { background-color: rgb(200, 0, 200); }\n')
+CSP_WORKER_JS = ('onmessage=function(){postMessage(\'csp-worker-ok\');};\n')
+CSP_DATA = 'csp-data\n'
+CSP_REPORTS = [0]
+CSP_HEADERS = {
+    "/csp.html": (
+        "Content-Security-Policy",
+        "default-src 'self'; "
+        "script-src 'self' 'nonce-abc123' "
+        "'sha256-mYw0+9nioOKMGPbcma+vGrhyp2MHGytFU7Mxjxuset0='; "
+        "style-src 'self' 'nonce-style1'; "
+        "img-src 'self'; connect-src 'self'; "
+        "font-src 'none'; media-src 'none'; "
+        "frame-src 'self'; worker-src 'self'; "
+        "object-src 'none'; base-uri 'self'; "
+        "form-action 'self'; report-uri /csp-report"),
+    "/csp-report-only.html": (
+        "Content-Security-Policy-Report-Only",
+        "script-src 'none'; report-uri /csp-report"),
+    "/csp-child-none.html": (
+        "Content-Security-Policy",
+        "frame-ancestors 'none'"),
+    "/csp-child-self.html": (
+        "Content-Security-Policy",
+        "frame-ancestors 'self'"),
+    "/csp-child-policy.html": (
+        "Content-Security-Policy", "script-src 'none'"),
+    "/csp-worker.html": (
+        "Content-Security-Policy",
+        "script-src 'unsafe-inline'; worker-src blob:"),
+    "/csp-eval.html": (
+        "Content-Security-Policy",
+        "script-src 'unsafe-inline' 'unsafe-eval'"),
+    "/csp-demo.html": (
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'nonce-demo1'; "
+        "style-src 'unsafe-inline'; img-src 'self'; "
+        "connect-src 'self'; frame-src 'self'"),
+}
 ROUTES = {
     "/": (200, INDEX),
     "/media.html": (200, MEDIA),
@@ -48767,6 +48823,26 @@ ROUTES = {
     "/iframe-child.html": (200, IFRAME_CHILD_PAGE),
     "/iframe-demo.html": (200, IFRAME_DEMO_PAGE),
     "/iframe-demo-child.html": (200, IFRAME_DEMO_CHILD_PAGE),
+    "/csp.html": (200, CSP_PAGE),
+    "/csp-meta.html": (200, CSP_META_PAGE),
+    "/csp-report-only.html": (200, CSP_RO_PAGE),
+    "/csp-ancestors.html": (200, CSP_ANC_PAGE),
+    "/csp-worker.html": (200, CSP_WK_PAGE),
+    "/csp-eval.html": (200, CSP_EVAL_PAGE),
+    "/csp-base.html": (200, CSP_BASE_PAGE),
+    "/csp-demo.html": (200, CSP_DEMO_PAGE),
+    "/csp-frame-child.html": (200, CSP_FRAME_CHILD),
+    "/csp-child-none.html": (200, CSP_CHILD_NONE),
+    "/csp-child-self.html": (200, CSP_CHILD_SELF),
+    "/csp-child-policy.html": (200, CSP_CHILD_POLICY),
+    "/csp-form-ok.html": (200, CSP_FORM_OK),
+    "/csp-ext.js": (200, CSP_EXT_JS),
+    "/sub/csp-ext.js": (200, CSP_EXT_JS),
+    "/csp-cross.js": (200, CSP_CROSS_JS),
+    "/csp-ext.css": (200, CSP_EXT_CSS),
+    "/csp-cross.css": (200, CSP_CROSS_CSS),
+    "/csp-worker.js": (200, CSP_WORKER_JS),
+    "/csp-data.txt": (200, CSP_DATA),
     "/sel-demo.html": (200, SEL_DEMO_PAGE),
     "/input-demo.html": (200, INPUT_DEMO_PAGE),
     "/a11y-demo.html": (200, A11Y_DEMO_PAGE),
@@ -49105,6 +49181,33 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path == "/csp-report-count":
+            # CSP-S1: report-uri POST tally
+            self._log(200)
+            raw = str(CSP_REPORTS[0]).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length",
+                             str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path in CSP_HEADERS and path in ROUTES:
+            # CSP-S1: per-route policy header
+            status, body = ROUTES[path]
+            raw = body.encode("utf-8")
+            self._log(status)
+            self.send_response(status)
+            self.send_header(
+                "Content-Type",
+                "text/html; charset=utf-8")
+            hname, hval = CSP_HEADERS[path]
+            self.send_header(hname, hval)
+            self.send_header("Content-Length",
+                             str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path == "/swctl":
             q = urllib.parse.parse_qs(
                 urllib.parse.urlparse(self.path).query)
@@ -49697,6 +49800,16 @@ class Handler(BaseHTTPRequestHandler):
             with open(up, "w") as fh:
                 fh.write(body)
             self._log_post(200, "canvas2-png %d" % len(body))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+        if path == "/csp-report":
+            # CSP-S1: violation report sink
+            CSP_REPORTS[0] += 1
+            self._log_post(200, "csp-report " + body[:400])
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", "2")
