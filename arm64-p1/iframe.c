@@ -95,6 +95,8 @@ extern void js_host_marker(const char *text);
 extern int js_el_node_of(JSValueConst v);
 extern JSValue js_el_wrap_node(int node);
 extern void js_dom_event_named(int node, const char *type);
+extern void js_burst_call(void (*fn)(void *), void *arg);
+extern int js_on_js_stack(void);
 extern int js_listener_add(int node, const char *type,
                            JSValue fn);
 extern int js_listener_remove(int node, const char *type,
@@ -1573,16 +1575,82 @@ static void set_prop(JSContext *ctx, JSValue obj,
 {
     JS_SetPropertyStr(ctx, obj, name, v);
 }
-static void copy_glob_prop(JSContext *ctx, JSValue obj,
-                           const char *name)
-{
-    JSValue v = JS_GetPropertyStr(ctx, g_if.glob, name);
-    if (!JS_IsUndefined(v) && !JS_IsException(v))
-        JS_SetPropertyStr(ctx, obj, name, v);
-    else
-        JS_FreeValue(ctx, v);
-}
 
+/* QuickJS function-list properties are autoinit: the
+   entry pointer is stored and materialized on first
+   access, so per-frame lists cannot live on the stack.
+   Install every member directly instead. */
+static void def_fn(JSContext *ctx, JSValue obj,
+                   const char *name, int len,
+                   JSCFunctionMagic *fn, int magic)
+{
+    JS_SetPropertyStr(ctx, obj, name,
+                      JS_NewCFunctionMagic(
+                          ctx, fn, name, len,
+                          JS_CFUNC_generic_magic, magic));
+}
+static void def_fn0(JSContext *ctx, JSValue obj,
+                    const char *name, int len,
+                    JSCFunction *fn)
+{
+    JS_SetPropertyStr(ctx, obj, name,
+                      JS_NewCFunction(ctx, fn, name, len));
+}
+static void def_getset(JSContext *ctx, JSValue obj,
+                       const char *name,
+                       void *getter, void *setter,
+                       int magic)
+{
+    JSAtom at = JS_NewAtom(ctx, name);
+    JSValue g = getter
+        ? JS_NewCFunctionMagic(
+              ctx, (JSCFunctionMagic *)getter, name, 0,
+                               JS_CFUNC_getter_magic, magic)
+        : JS_UNDEFINED;
+    JSValue st = setter
+        ? JS_NewCFunctionMagic(
+              ctx, (JSCFunctionMagic *)setter, name, 1,
+                               JS_CFUNC_setter_magic, magic)
+        : JS_UNDEFINED;
+    JS_DefinePropertyGetSet(ctx, obj, at, g, st,
+                            JS_PROP_CONFIGURABLE |
+                                JS_PROP_ENUMERABLE);
+    JS_FreeAtom(ctx, at);
+}
+/* shared realm facilities are forwarded through a
+   getter so lazy globals (crypto, URL) materialize on
+   the JS stack when the child first touches them, not
+   during install on the UI stack */
+static const char *const g_fwd_names[] = {
+    "navigator", "console", "fetch", "setTimeout",
+    "clearTimeout", "setInterval", "clearInterval",
+    "requestAnimationFrame", "cancelAnimationFrame",
+    "getComputedStyle", "matchMedia", "history",
+    "localStorage", "sessionStorage", "structuredClone",
+    "MessageChannel", "MessagePort", "URL",
+    "URLSearchParams", "Event", "CustomEvent",
+    "MessageEvent", "getSelection", "crypto",
+    "performance", "screen", "queueMicrotask",
+    "TextEncoder", "TextDecoder", "atob", "btoa",
+};
+#define IF_FWD_N (int)(sizeof(g_fwd_names) / \
+                       sizeof(g_fwd_names[0]))
+static JSValue fwd_get(JSContext *ctx, JSValueConst t,
+                       int magic)
+{
+    (void)t;
+    if (magic < 0 || magic >= IF_FWD_N)
+        return JS_UNDEFINED;
+    return JS_GetPropertyStr(ctx, g_if.glob,
+                             g_fwd_names[magic]);
+}
+static void install_fwd_props(JSContext *ctx, JSValue win)
+{
+    int i;
+    for (i = 0; i < IF_FWD_N; i++)
+        def_getset(ctx, win, g_fwd_names[i], fwd_get, 0,
+                   i);
+}
 static void build_frame_objects(int idx)
 {
     JSContext *ctx = g_if.ctx;
@@ -1598,90 +1666,45 @@ static void build_frame_objects(int idx)
     F->parent_proxy = par;
 
     /* location */
-    for (i = 0; i < 9; i++) {
-        JSCFunctionListEntry e = JS_CGETSET_MAGIC_DEF(
-            loc_whats[i], loc_get,
-            i == 0 ? loc_href_set : 0, idx * 16 + i);
-        JS_SetPropertyFunctionList(ctx, loc, &e, 1);
-    }
+    for (i = 0; i < 9; i++)
+        def_getset(ctx, loc, loc_whats[i], loc_get,
+                   i == 0 ? loc_href_set : 0,
+                   idx * 16 + i);
     {
-        JSCFunctionListEntry es[] = {
-            JS_CFUNC_MAGIC_DEF("assign", 1, loc_assign,
-                               idx),
-            JS_CFUNC_MAGIC_DEF("replace", 1, loc_assign,
-                               idx),
-            JS_CFUNC_MAGIC_DEF("reload", 0, loc_reload,
-                               idx),
-            JS_CFUNC_MAGIC_DEF("toString", 0, loc_tostring,
-                               idx),
-        };
-        JS_SetPropertyFunctionList(ctx, loc, es, 4);
-    }
+        def_fn(ctx, loc, "assign", 1, loc_assign, idx);
+        def_fn(ctx, loc, "replace", 1, loc_assign, idx);
+        def_fn(ctx, loc, "reload", 0, loc_reload, idx);
+        def_fn(ctx, loc, "toString", 0, loc_tostring, idx);
+        def_getset(ctx, win, "document", win_document_get, 0, idx);
+        def_getset(ctx, win, "location", win_location_get, win_location_set, idx);
+        def_getset(ctx, win, "frameElement", win_frame_element_get, 0, idx);
+        def_getset(ctx, win, "name", win_name_get, win_name_set, idx);
+        def_getset(ctx, win, "length", win_length_get, 0, idx);
+        def_getset(ctx, win, "closed", win_closed_get, 0, idx);
+        def_getset(ctx, win, "innerWidth", win_dim_get, 0, idx * 2);
+        def_getset(ctx, win, "innerHeight", win_dim_get, 0, idx * 2 + 1);
+        def_getset(ctx, win, "outerWidth", win_dim_get, 0, idx * 2);
+        def_getset(ctx, win, "outerHeight", win_dim_get, 0, idx * 2 + 1);
+        def_getset(ctx, win, "scrollX", win_scroll_get, 0, idx * 2);
+        def_getset(ctx, win, "scrollY", win_scroll_get, 0, idx * 2 + 1);
+        def_getset(ctx, win, "pageXOffset", win_scroll_get, 0, idx * 2);
+        def_getset(ctx, win, "pageYOffset", win_scroll_get, 0, idx * 2 + 1);
+        def_fn(ctx, win, "postMessage", 1, win_post_message, idx);
+        def_fn(ctx, win, "addEventListener", 2, win_add_listener, idx);
+        def_fn(ctx, win, "removeEventListener", 2, win_remove_listener, idx);
+        def_fn(ctx, win, "scrollTo", 2, win_scroll_to, idx);
+        def_fn(ctx, win, "scrollBy", 2, win_scroll_to, idx);
+        def_fn(ctx, win, "scroll", 2, win_scroll_to, idx);
+        def_fn(ctx, win, "alert", 1, win_alert, idx);
+        def_fn(ctx, win, "confirm", 1, win_confirm, idx);
+        def_fn(ctx, win, "prompt", 2, win_prompt, idx);
+        def_fn(ctx, win, "open", 1, win_open, idx);
+        def_fn0(ctx, win, "focus", 0, noop_fn);
+        def_fn0(ctx, win, "blur", 0, noop_fn);
+        def_fn0(ctx, win, "close", 0, noop_fn);
+        def_fn0(ctx, win, "stop", 0, noop_fn);
+        def_fn0(ctx, win, "print", 0, noop_fn);
 
-    /* child window */
-    {
-        JSCFunctionListEntry es[] = {
-            JS_CGETSET_MAGIC_DEF("document",
-                                 win_document_get, 0, idx),
-            JS_CGETSET_MAGIC_DEF("location",
-                                 win_location_get,
-                                 win_location_set, idx),
-            JS_CGETSET_MAGIC_DEF("frameElement",
-                                 win_frame_element_get, 0,
-                                 idx),
-            JS_CGETSET_MAGIC_DEF("name", win_name_get,
-                                 win_name_set, idx),
-            JS_CGETSET_MAGIC_DEF("length", win_length_get,
-                                 0, idx),
-            JS_CGETSET_MAGIC_DEF("closed", win_closed_get,
-                                 0, idx),
-            JS_CGETSET_MAGIC_DEF("innerWidth", win_dim_get,
-                                 0, idx * 2),
-            JS_CGETSET_MAGIC_DEF("innerHeight",
-                                 win_dim_get, 0,
-                                 idx * 2 + 1),
-            JS_CGETSET_MAGIC_DEF("outerWidth", win_dim_get,
-                                 0, idx * 2),
-            JS_CGETSET_MAGIC_DEF("outerHeight",
-                                 win_dim_get, 0,
-                                 idx * 2 + 1),
-            JS_CGETSET_MAGIC_DEF("scrollX", win_scroll_get,
-                                 0, idx * 2),
-            JS_CGETSET_MAGIC_DEF("scrollY", win_scroll_get,
-                                 0, idx * 2 + 1),
-            JS_CGETSET_MAGIC_DEF("pageXOffset",
-                                 win_scroll_get, 0,
-                                 idx * 2),
-            JS_CGETSET_MAGIC_DEF("pageYOffset",
-                                 win_scroll_get, 0,
-                                 idx * 2 + 1),
-            JS_CFUNC_MAGIC_DEF("postMessage", 1,
-                               win_post_message, idx),
-            JS_CFUNC_MAGIC_DEF("addEventListener", 2,
-                               win_add_listener, idx),
-            JS_CFUNC_MAGIC_DEF("removeEventListener", 2,
-                               win_remove_listener, idx),
-            JS_CFUNC_MAGIC_DEF("scrollTo", 2,
-                               win_scroll_to, idx),
-            JS_CFUNC_MAGIC_DEF("scrollBy", 2,
-                               win_scroll_to, idx),
-            JS_CFUNC_MAGIC_DEF("scroll", 2, win_scroll_to,
-                               idx),
-            JS_CFUNC_MAGIC_DEF("alert", 1, win_alert, idx),
-            JS_CFUNC_MAGIC_DEF("confirm", 1, win_confirm,
-                               idx),
-            JS_CFUNC_MAGIC_DEF("prompt", 2, win_prompt,
-                               idx),
-            JS_CFUNC_MAGIC_DEF("open", 1, win_open, idx),
-            JS_CFUNC_DEF("focus", 0, noop_fn),
-            JS_CFUNC_DEF("blur", 0, noop_fn),
-            JS_CFUNC_DEF("close", 0, noop_fn),
-            JS_CFUNC_DEF("stop", 0, noop_fn),
-            JS_CFUNC_DEF("print", 0, noop_fn),
-        };
-        JS_SetPropertyFunctionList(
-            ctx, win, es,
-            (int)(sizeof es / sizeof es[0]));
     }
     set_prop(ctx, win, "window", JS_DupValue(ctx, win));
     set_prop(ctx, win, "self", JS_DupValue(ctx, win));
@@ -1693,57 +1716,20 @@ static void build_frame_objects(int idx)
              JS_NewFloat64(ctx, 1.0));
     set_prop(ctx, win, "onmessage", JS_NULL);
     set_prop(ctx, win, "onload", JS_NULL);
-    /* page-realm services, shared (stated) */
-    copy_glob_prop(ctx, win, "navigator");
-    copy_glob_prop(ctx, win, "console");
-    copy_glob_prop(ctx, win, "fetch");
-    copy_glob_prop(ctx, win, "setTimeout");
-    copy_glob_prop(ctx, win, "setInterval");
-    copy_glob_prop(ctx, win, "clearTimeout");
-    copy_glob_prop(ctx, win, "clearInterval");
-    copy_glob_prop(ctx, win, "requestAnimationFrame");
-    copy_glob_prop(ctx, win, "cancelAnimationFrame");
-    copy_glob_prop(ctx, win, "getComputedStyle");
-    copy_glob_prop(ctx, win, "matchMedia");
-    copy_glob_prop(ctx, win, "history");
-    copy_glob_prop(ctx, win, "localStorage");
-    copy_glob_prop(ctx, win, "sessionStorage");
-    copy_glob_prop(ctx, win, "structuredClone");
-    copy_glob_prop(ctx, win, "MessageChannel");
-    copy_glob_prop(ctx, win, "MessagePort");
-    copy_glob_prop(ctx, win, "URL");
-    copy_glob_prop(ctx, win, "URLSearchParams");
-    copy_glob_prop(ctx, win, "Event");
-    copy_glob_prop(ctx, win, "CustomEvent");
-    copy_glob_prop(ctx, win, "MessageEvent");
-    copy_glob_prop(ctx, win, "getSelection");
-    copy_glob_prop(ctx, win, "crypto");
-    copy_glob_prop(ctx, win, "performance");
-    copy_glob_prop(ctx, win, "screen");
+    /* page-realm services, forwarded (stated) */
+    install_fwd_props(ctx, win);
 
     /* parent proxy (what the child sees as parent/top) */
     {
-        JSCFunctionListEntry es[] = {
-            JS_CGETSET_MAGIC_DEF("document",
-                                 parent_document_get, 0,
-                                 idx),
-            JS_CGETSET_MAGIC_DEF("location",
-                                 parent_location_get, 0,
-                                 idx),
-            JS_CGETSET_MAGIC_DEF("length", win_length_get,
-                                 0, idx),
-            JS_CGETSET_MAGIC_DEF("closed", win_closed_get,
-                                 0, idx),
-            JS_CFUNC_MAGIC_DEF("postMessage", 1,
-                               parent_post_message, idx),
-            JS_CFUNC_MAGIC_DEF("addEventListener", 2,
-                               parent_add_listener, idx),
-            JS_CFUNC_DEF("focus", 0, noop_fn),
-            JS_CFUNC_DEF("blur", 0, noop_fn),
-        };
-        JS_SetPropertyFunctionList(
-            ctx, par, es,
-            (int)(sizeof es / sizeof es[0]));
+        def_getset(ctx, par, "document", parent_document_get, 0, idx);
+        def_getset(ctx, par, "location", parent_location_get, 0, idx);
+        def_getset(ctx, par, "length", win_length_get, 0, idx);
+        def_getset(ctx, par, "closed", win_closed_get, 0, idx);
+        def_fn(ctx, par, "postMessage", 1, parent_post_message, idx);
+        def_fn(ctx, par, "addEventListener", 2, parent_add_listener, idx);
+        def_fn0(ctx, par, "focus", 0, noop_fn);
+        def_fn0(ctx, par, "blur", 0, noop_fn);
+
     }
     set_prop(ctx, par, "window", JS_DupValue(ctx, par));
     set_prop(ctx, par, "self", JS_DupValue(ctx, par));
@@ -1756,56 +1742,30 @@ static void build_frame_objects(int idx)
 
     /* child document */
     {
-        JSCFunctionListEntry es[] = {
-            JS_CGETSET_MAGIC_DEF("body", doc_body_get, 0,
-                                 idx),
-            JS_CGETSET_MAGIC_DEF("documentElement",
-                                 doc_body_get, 0, idx),
-            JS_CGETSET_MAGIC_DEF("title", doc_title_get,
-                                 doc_title_set, idx),
-            JS_CGETSET_MAGIC_DEF("URL", doc_url_get, 0,
-                                 idx),
-            JS_CGETSET_MAGIC_DEF("documentURI",
-                                 doc_url_get, 0, idx),
-            JS_CGETSET_MAGIC_DEF("domain", doc_domain_get,
-                                 0, idx),
-            JS_CGETSET_MAGIC_DEF("cookie", doc_cookie_get,
-                                 doc_cookie_set, idx),
-            JS_CGETSET_MAGIC_DEF("location",
-                                 win_location_get,
-                                 win_location_set, idx),
-            JS_CFUNC_MAGIC_DEF("getElementById", 1,
-                               doc_get_by_id, idx),
-            JS_CFUNC_MAGIC_DEF("querySelector", 1,
-                               doc_query, idx * 2),
-            JS_CFUNC_MAGIC_DEF("querySelectorAll", 1,
-                               doc_query, idx * 2 + 1),
-            JS_CFUNC_MAGIC_DEF("getElementsByTagName", 1,
-                               doc_get_by_tag, idx),
-            JS_CFUNC_MAGIC_DEF("getElementsByClassName",
-                               1, doc_get_by_class, idx),
-            JS_CFUNC_MAGIC_DEF("createElement", 1,
-                               doc_create_element, idx),
-            JS_CFUNC_MAGIC_DEF("createTextNode", 1,
-                               doc_create_text, idx),
-            JS_CFUNC_MAGIC_DEF("createDocumentFragment",
-                               0, doc_create_frag, idx),
-            JS_CFUNC_MAGIC_DEF("addEventListener", 2,
-                               doc_add_listener, idx),
-            JS_CFUNC_MAGIC_DEF("removeEventListener", 2,
-                               doc_remove_listener, idx),
-            JS_CFUNC_MAGIC_DEF("write", 1, doc_write,
-                               idx),
-            JS_CFUNC_MAGIC_DEF("writeln", 1, doc_write,
-                               idx),
-            JS_CFUNC_MAGIC_DEF("hasFocus", 0,
-                               doc_has_focus, idx),
-            JS_CFUNC_DEF("open", 0, noop_fn),
-            JS_CFUNC_DEF("close", 0, noop_fn),
-        };
-        JS_SetPropertyFunctionList(
-            ctx, doc, es,
-            (int)(sizeof es / sizeof es[0]));
+        def_getset(ctx, doc, "body", doc_body_get, 0, idx);
+        def_getset(ctx, doc, "documentElement", doc_body_get, 0, idx);
+        def_getset(ctx, doc, "title", doc_title_get, doc_title_set, idx);
+        def_getset(ctx, doc, "URL", doc_url_get, 0, idx);
+        def_getset(ctx, doc, "documentURI", doc_url_get, 0, idx);
+        def_getset(ctx, doc, "domain", doc_domain_get, 0, idx);
+        def_getset(ctx, doc, "cookie", doc_cookie_get, doc_cookie_set, idx);
+        def_getset(ctx, doc, "location", win_location_get, win_location_set, idx);
+        def_fn(ctx, doc, "getElementById", 1, doc_get_by_id, idx);
+        def_fn(ctx, doc, "querySelector", 1, doc_query, idx * 2);
+        def_fn(ctx, doc, "querySelectorAll", 1, doc_query, idx * 2 + 1);
+        def_fn(ctx, doc, "getElementsByTagName", 1, doc_get_by_tag, idx);
+        def_fn(ctx, doc, "getElementsByClassName", 1, doc_get_by_class, idx);
+        def_fn(ctx, doc, "createElement", 1, doc_create_element, idx);
+        def_fn(ctx, doc, "createTextNode", 1, doc_create_text, idx);
+        def_fn(ctx, doc, "createDocumentFragment", 0, doc_create_frag, idx);
+        def_fn(ctx, doc, "addEventListener", 2, doc_add_listener, idx);
+        def_fn(ctx, doc, "removeEventListener", 2, doc_remove_listener, idx);
+        def_fn(ctx, doc, "write", 1, doc_write, idx);
+        def_fn(ctx, doc, "writeln", 1, doc_write, idx);
+        def_fn(ctx, doc, "hasFocus", 0, doc_has_focus, idx);
+        def_fn0(ctx, doc, "open", 0, noop_fn);
+        def_fn0(ctx, doc, "close", 0, noop_fn);
+
     }
     set_prop(ctx, doc, "defaultView",
              JS_DupValue(ctx, win));
@@ -1888,12 +1848,15 @@ static void run_child_script(int idx, const char *code,
     args[3] = JS_DupValue(ctx, F->parent_proxy);
     args[4] = JS_DupValue(ctx, F->win);
     args[5] = JS_DupValue(ctx, F->loc);
-    args[6] = JS_GetPropertyStr(ctx, F->win,
-                                 "addEventListener");
-    args[7] = JS_GetPropertyStr(ctx, F->win,
-                                "removeEventListener");
-    args[8] = JS_GetPropertyStr(ctx, F->win,
-                                "postMessage");
+    args[6] = JS_NewCFunctionMagic(
+        ctx, win_add_listener, "addEventListener", 2,
+        JS_CFUNC_generic_magic, idx);
+    args[7] = JS_NewCFunctionMagic(
+        ctx, win_remove_listener, "removeEventListener",
+        2, JS_CFUNC_generic_magic, idx);
+    args[8] = JS_NewCFunctionMagic(
+        ctx, win_post_message, "postMessage", 1,
+        JS_CFUNC_generic_magic, idx);
     args[9] = origin_same(F->origin, g_if.page_origin)
                   ? js_el_wrap_node(F->host)
                   : JS_NULL;
@@ -1905,10 +1868,18 @@ static void run_child_script(int idx, const char *code,
         args[10] = JS_NewString(ctx, nm);
     }
     args[11] = JS_DupValue(ctx, F->win);
-    args[12] = JS_GetPropertyStr(ctx, F->win, "alert");
-    args[13] = JS_GetPropertyStr(ctx, F->win, "confirm");
-    args[14] = JS_GetPropertyStr(ctx, F->win, "prompt");
-    args[15] = JS_GetPropertyStr(ctx, F->win, "open");
+    args[12] = JS_NewCFunctionMagic(
+        ctx, win_alert, "alert", 1,
+        JS_CFUNC_generic_magic, idx);
+    args[13] = JS_NewCFunctionMagic(
+        ctx, win_confirm, "confirm", 1,
+        JS_CFUNC_generic_magic, idx);
+    args[14] = JS_NewCFunctionMagic(
+        ctx, win_prompt, "prompt", 2,
+        JS_CFUNC_generic_magic, idx);
+    args[15] = JS_NewCFunctionMagic(
+        ctx, win_open, "open", 1,
+        JS_CFUNC_generic_magic, idx);
     saved = g_if.cur_frame;
     g_if.cur_frame = idx;
     r = JS_Call(ctx, fn, F->win, 16, args);
@@ -2296,9 +2267,23 @@ static void update_frames_props(void)
                              (uint32_t)count,
                              JS_DupValue(ctx, F->win));
         if (dom_get_attr(F->host, "name", nm,
-                         (int)sizeof nm) >= 0 && nm[0])
-            JS_SetPropertyStr(ctx, g_if.glob, nm,
-                              JS_DupValue(ctx, F->win));
+                         (int)sizeof nm) >= 0 && nm[0]) {
+            /* named access lives on WindowProperties in
+               browsers: a page var of the same name
+               shadows it, so never overwrite a value
+               that is not already this frame window */
+            JSValue cur = JS_GetPropertyStr(ctx,
+                                            g_if.glob, nm);
+            int same = JS_VALUE_GET_TAG(cur) ==
+                           JS_VALUE_GET_TAG(F->win) &&
+                       JS_VALUE_GET_PTR(cur) ==
+                           JS_VALUE_GET_PTR(F->win);
+            if (JS_IsUndefined(cur) || same)
+                JS_SetPropertyStr(ctx, g_if.glob, nm,
+                                  JS_DupValue(ctx,
+                                              F->win));
+            JS_FreeValue(ctx, cur);
+        }
         count++;
     }
     JS_SetPropertyStr(ctx, g_if.glob, "length",
@@ -2392,37 +2377,8 @@ static void dispatch_load_events(void)
     }
 }
 
-void iframe_tick(void)
-{
-    int i;
-    if (!g_if.ctx || g_if.ticking)
-        return;
-    g_if.ticking = 1;
-    for (i = 0; i < g_if.nfr; i++) {
-        struct frame_state *F = &g_if.fr[i];
-        if (F->nav_pending) {
-            char url[512], method[8], body[2048];
-            int blen = F->pblen;
-            scopy(url, F->pending_url, (int)sizeof url);
-            scopy(method, F->pending_method,
-                  (int)sizeof method);
-            memcpy(body, F->pbody, blen);
-            F->nav_pending = 0;
-            /* navigation wins over the src key: record
-               the element key so scan does not reload */
-            frame_key(F->host, F->last_key,
-                      (int)sizeof F->last_key);
-            load_frame(i, url, method, blen ? body : 0,
-                       blen);
-        }
-    }
-    scan_frames();
-    dispatch_load_events();
-    dispatch_messages();
-    update_frames_props();
-    g_if.ticking = 0;
-}
-
+/* top-level window message listeners are intercepted
+   here; every other type forwards to the chain below */
 static JSValue glob_add_listener(JSContext *ctx,
                                  JSValueConst t, int argc,
                                  JSValueConst *argv)
@@ -2432,21 +2388,24 @@ static JSValue glob_add_listener(JSContext *ctx,
     if (argc < 2)
         return JS_UNDEFINED;
     type = JS_ToCString(ctx, argv[0]);
-    if (type && seq(type, "message")) {
+    if (!type)
+        return JS_UNDEFINED;
+    if (seq(type, "message"))
         listener_add(g_if.plisteners, &g_if.nplisteners,
                      type, argv[1],
                      opts_once(ctx, argc, argv, 2));
-        JS_FreeCString(ctx, type);
-        return JS_UNDEFINED;
-    }
-    JS_FreeCString(ctx, type);
-    if (JS_IsFunction(ctx, g_if.prev_add)) {
-        JSValue r = JS_Call(ctx, g_if.prev_add, g_if.glob,
-                            argc, argv);
-        if (JS_IsException(r))
-            return r;
+    else if (JS_IsFunction(ctx, g_if.prev_add)) {
+        JSValue args[3];
+        JSValue r;
+        int na = argc > 3 ? 3 : argc;
+        int i;
+        for (i = 0; i < na; i++)
+            args[i] = argv[i];
+        r = JS_Call(ctx, g_if.prev_add, g_if.glob, na,
+                    args);
         JS_FreeValue(ctx, r);
     }
+    JS_FreeCString(ctx, type);
     return JS_UNDEFINED;
 }
 static JSValue glob_remove_listener(JSContext *ctx,
@@ -2459,85 +2418,117 @@ static JSValue glob_remove_listener(JSContext *ctx,
     if (argc < 2)
         return JS_UNDEFINED;
     type = JS_ToCString(ctx, argv[0]);
-    if (type && seq(type, "message")) {
+    if (!type)
+        return JS_UNDEFINED;
+    if (seq(type, "message"))
         listener_remove(g_if.plisteners,
                         &g_if.nplisteners, type, argv[1]);
-        JS_FreeCString(ctx, type);
-        return JS_UNDEFINED;
-    }
-    JS_FreeCString(ctx, type);
-    if (JS_IsFunction(ctx, g_if.prev_remove)) {
-        JSValue r = JS_Call(ctx, g_if.prev_remove,
-                            g_if.glob, argc, argv);
-        if (JS_IsException(r))
-            return r;
+    else if (JS_IsFunction(ctx, g_if.prev_remove)) {
+        JSValue args[3];
+        JSValue r;
+        int na = argc > 3 ? 3 : argc;
+        int i;
+        for (i = 0; i < na; i++)
+            args[i] = argv[i];
+        r = JS_Call(ctx, g_if.prev_remove, g_if.glob, na,
+                    args);
         JS_FreeValue(ctx, r);
     }
+    JS_FreeCString(ctx, type);
     return JS_UNDEFINED;
 }
-
 void iframe_install(JSContext *ctx, JSRuntime *rt,
                     JSValue glob, const char *url)
 {
+    int n, total;
     (void)rt;
     memset(&g_if, 0, sizeof g_if);
     g_if.ctx = ctx;
     g_if.glob = JS_DupValue(ctx, glob);
-    g_if.prev_add = JS_UNDEFINED;
-    g_if.prev_remove = JS_UNDEFINED;
     g_if.cur_frame = -1;
     scopy(g_if.page_url, url ? url : "",
           (int)sizeof g_if.page_url);
     origin_of_url(g_if.page_url, g_if.page_origin,
                   (int)sizeof g_if.page_origin);
-    /* top window identity surface */
-    JS_SetPropertyStr(ctx, glob, "window",
-                      JS_DupValue(ctx, glob));
-    JS_SetPropertyStr(ctx, glob, "self",
-                      JS_DupValue(ctx, glob));
-    JS_SetPropertyStr(ctx, glob, "parent",
-                      JS_DupValue(ctx, glob));
-    JS_SetPropertyStr(ctx, glob, "top",
-                      JS_DupValue(ctx, glob));
-    JS_SetPropertyStr(ctx, glob, "frames",
-                      JS_DupValue(ctx, glob));
-    JS_SetPropertyStr(ctx, glob, "frameElement", JS_NULL);
-    JS_SetPropertyStr(ctx, glob, "opener", JS_NULL);
-    JS_SetPropertyStr(ctx, glob, "length",
-                      JS_NewInt32(ctx, 0));
-    JS_SetPropertyStr(ctx, glob, "closed", JS_FALSE);
-    {
-        JSValue om = JS_GetPropertyStr(ctx, glob,
-                                       "onmessage");
-        if (JS_IsUndefined(om))
-            JS_SetPropertyStr(ctx, glob, "onmessage",
-                              JS_NULL);
-        JS_FreeValue(ctx, om);
-    }
-    JS_SetPropertyStr(
-        ctx, glob, "postMessage",
-        JS_NewCFunction(ctx, glob_post_message,
-                        "postMessage", 1));
-    /* chain the window listener registration (message
-       is ours; everything else forwards) */
     g_if.prev_add = JS_GetPropertyStr(ctx, glob,
                                       "addEventListener");
     g_if.prev_remove = JS_GetPropertyStr(
         ctx, glob, "removeEventListener");
-    JS_SetPropertyStr(
-        ctx, glob, "addEventListener",
-        JS_NewCFunction(ctx, glob_add_listener,
-                        "addEventListener", 2));
-    JS_SetPropertyStr(
-        ctx, glob, "removeEventListener",
-        JS_NewCFunction(ctx, glob_remove_listener,
-                        "removeEventListener", 2));
-    /* synchronous first load so parent scripts can read
-       contentDocument right away */
-    scan_frames();
+    set_prop(ctx, glob, "addEventListener",
+             JS_NewCFunction(ctx, glob_add_listener,
+                             "addEventListener", 2));
+    set_prop(ctx, glob, "removeEventListener",
+             JS_NewCFunction(ctx, glob_remove_listener,
+                             "removeEventListener", 2));
+    set_prop(ctx, glob, "window", JS_DupValue(ctx, glob));
+    set_prop(ctx, glob, "self", JS_DupValue(ctx, glob));
+    set_prop(ctx, glob, "parent", JS_DupValue(ctx, glob));
+    set_prop(ctx, glob, "top", JS_DupValue(ctx, glob));
+    set_prop(ctx, glob, "frames", JS_DupValue(ctx, glob));
+    set_prop(ctx, glob, "frameElement", JS_NULL);
+    set_prop(ctx, glob, "opener", JS_NULL);
+    set_prop(ctx, glob, "closed", JS_FALSE);
+    set_prop(ctx, glob, "postMessage",
+             JS_NewCFunction(ctx, glob_post_message,
+                             "postMessage", 1));
+    set_prop(ctx, glob, "length", JS_NewInt32(ctx, 0));
+    /* ensure frame objects for static iframes so
+       frames[i] / frames[name] / length are live for
+       the parent script; loading itself is deferred
+       to first access (JS stack) or the tick scan,
+       never run on the UI stack here */
+    total = dom_node_count();
+    for (n = 1; n < total; n++) {
+        char tag[24];
+        if (dom_node_dead(n))
+            continue;
+        dom_tag_name(n, tag, (int)sizeof tag);
+        if (seq(tag, "iframe") && dom_is_connected(n))
+            ensure_frame(n);
+    }
     update_frames_props();
 }
-
+static void iframe_tick_body(void *arg)
+{
+    int i;
+    (void)arg;
+    if (!g_if.ctx || g_if.ticking)
+        return;
+    g_if.ticking = 1;
+    scan_frames();
+    for (i = 0; i < IF_MAX; i++) {
+        struct frame_state *F = &g_if.fr[i];
+        if (i < g_if.nfr && F->nav_pending) {
+            char url[512], method[8], body[2048];
+            int blen = F->pblen;
+            scopy(url, F->pending_url, (int)sizeof url);
+            scopy(method, F->pending_method,
+                  (int)sizeof method);
+            memcpy(body, F->pbody, blen);
+            body[blen] = 0;
+            F->nav_pending = 0;
+            load_frame(i, url, method, body, blen);
+            /* the host src attribute follows frame
+               navigations (stated: attribute reflects) */
+            if (F->host >= 0 && F->url[0] &&
+                strncmp(F->url, "about:", 6) != 0)
+                dom_set_attr(F->host, "src", F->url);
+        }
+    }
+    dispatch_load_events();
+    dispatch_messages();
+    update_frames_props();
+    g_if.ticking = 0;
+}
+void iframe_tick(void)
+{
+    if (!g_if.ctx)
+        return;
+    if (js_on_js_stack())
+        iframe_tick_body(0);
+    else
+        js_burst_call(iframe_tick_body, 0);
+}
 void iframe_end_page(void)
 {
     int i;
@@ -2824,19 +2815,12 @@ static JSValue sb_length_get(JSContext *ctx, JSValueConst t,
 static JSValue sandbox_list_value(JSContext *ctx, int host)
 {
     JSValue o = JS_NewObject(ctx);
-    JSCFunctionListEntry es[] = {
-        JS_CFUNC_MAGIC_DEF("contains", 1, sb_contains,
-                           host),
-        JS_CFUNC_MAGIC_DEF("add", 1, sb_add, host),
-        JS_CFUNC_MAGIC_DEF("remove", 1, sb_remove, host),
-        JS_CFUNC_MAGIC_DEF("toggle", 1, sb_toggle, host),
-        JS_CGETSET_MAGIC_DEF("value", sb_value_get,
-                             sb_value_set, host),
-        JS_CGETSET_MAGIC_DEF("length", sb_length_get, 0,
-                             host),
-    };
-    JS_SetPropertyFunctionList(
-        ctx, o, es, (int)(sizeof es / sizeof es[0]));
+    def_fn(ctx, o, "contains", 1, sb_contains, host);
+    def_fn(ctx, o, "add", 1, sb_add, host);
+    def_fn(ctx, o, "remove", 1, sb_remove, host);
+    def_fn(ctx, o, "toggle", 1, sb_toggle, host);
+    def_getset(ctx, o, "value", sb_value_get, sb_value_set, host);
+    def_getset(ctx, o, "length", sb_length_get, 0, host);
     return o;
 }
 JSValue iframe_sandbox_list(JSContext *ctx, int host)

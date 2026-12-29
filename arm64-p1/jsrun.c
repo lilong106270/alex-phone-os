@@ -11459,8 +11459,15 @@ static void js_dom_event(int node, int type)
     job.bubbles = 1;
     job.composed = 1; /* built-in events compose */
     job.ev = JS_UNDEFINED;
-    js_invoke((void *)js_click_body, &job,
-              (void *)(g_js_stack + (1 << 20)));
+    /* IFRAME-S1: frame load dispatch runs inside the
+       tick burst, already on the JS stack; a nested
+       js_invoke would restart the stack under the live
+       burst frames */
+    if (js_on_js_stack())
+        js_click_body(&job);
+    else
+        js_invoke((void *)js_click_body, &job,
+                  (void *)(g_js_stack + (1 << 20)));
 }
 /* SHADOW-S1: dispatch a built event by name
    (slotchange from shadow.c's tick; custom names
@@ -25685,7 +25692,7 @@ void js_end_page(void)
    its live-page id at the discarded page first), then
    puts the foreground page back. */
 #define JS_LIVE_SLOTS 2
-#define JS_LIVE_BLOB (2048 * 1024) /* RECORD-S1: record table (embedded encoders) overflowed 1536K, tabs2 "live blob too small"; HOUDINI-S1: +houdini table overflowed 1280K (tabs2 "live blob too small"); ANIMAPI-S1: anim
+#define JS_LIVE_BLOB (2560 * 1024) /* IFRAME-S1: iframe table overflowed 2048K, tabs2 "live blob too small" (paused fetch never delivered); RECORD-S1: record table (embedded encoders) overflowed 1536K, tabs2 "live blob too small"; HOUDINI-S1: +houdini table overflowed 1280K (tabs2 "live blob too small"); ANIMAPI-S1: anim
                                       tables join */
 struct js_live_ent {
     void *ptr;
