@@ -11260,6 +11260,11 @@ static void js_click_body(void *arg)
 {
     js_reanchor_stack();
     struct js_click_job *j = (struct js_click_job *)arg;
+    /* CORS-S1: an event-handler burst is a task like
+       a timer callback - record its longtask (the
+       perf demo's 120 ms click handler previously
+       only surfaced through a buffered-replay race) */
+    u64 lt_t0 = js_host_millis();
     const char *tname =
         j->type >= 0 && j->type < JS_EVENT_NNAMES
             ? js_event_names[j->type]
@@ -11460,6 +11465,7 @@ static void js_click_body(void *arg)
     }
     iframe_dispatch_exit(); /* IFRAME-S1 */
     JS_FreeValue(g_ctx, path);
+    perf_longtask(lt_t0, js_host_millis() - lt_t0);
     js_drain_jobs();
     js_host_after_burst();
 }
@@ -13121,14 +13127,24 @@ struct js_net_desc {
     const char *ctype;  /* explicit Content-Type for
                            the body (FormData), "" when
                            the builder default applies */
+    /* CORS-S1: cred=1 suppresses the cookie jar both
+       ways for this job (no Cookie header, no Set-Cookie
+       harvest); preflight=1 marks a CORS preflight
+       (the engine must not follow its redirects) */
+    int cred;
+    int preflight;
 };
 
 struct js_net_req {
     int used;
     int id;
-    int kind;  /* 0 fetch, 1 xhr */
+    int kind;  /* 0 fetch, 1 xhr, 2 CORS preflight */
     int state; /* 0 idle (xhr, unsent), 1 queued,
-                  2 in flight, 3 settled */
+                  2 in flight, 3 settled,
+                  4 held (actual request awaiting its
+                  preflight / the SW decision),
+                  5 preflight awaiting the SW decision,
+                  6 held, SW passed, preflight running */
     int post;
     char url[JS_NET_URL_MAX];
     char body[JS_NET_BODY_MAX];
@@ -13187,6 +13203,23 @@ struct js_net_req {
     /* PERF-S1: resource timing stamps */
     u64 perf_start, perf_head;
     int perf_done;
+    /* CORS-S1: mode 0 cors / 1 no-cors / 2 same-origin;
+       cred 0 same-origin / 1 omit / 2 include;
+       cors_xo cross-origin (initial URL, refreshed to
+       the final URL at the head); cors_blocked the
+       response failed the CORS check (body discarded,
+       network error at the end); cors_opaque a no-cors
+       opaque response; pre_idx/act_idx link an actual
+       request and its preflight record (-1 = none) */
+    int mode;
+    int cred;
+    int cors_xo;
+    int cors_blocked;
+    int cors_opaque;
+    int pre_idx;
+    int act_idx;
+    char cors_origin[320]; /* page origin snapshot */
+    char final_url[JS_NET_URL_MAX];
 };
 static struct js_net_req g_net_reqs[JS_NET_MAXREQ];
 static int g_net_seq = 1;
@@ -13209,6 +13242,648 @@ static JSValue js_net_error(JSContext *ctx,
                       JS_NewString(ctx, msg));
     return e;
 }
+/* ---------- CORS-S1: cross-origin resource sharing --
+ * The CORS state machine lives in this record layer:
+ * the plan (simple vs preflight, cookie decision,
+ * Origin header) is made at enqueue, a preflight is an
+ * internal record (kind 2) the engine runs like any
+ * other request while the actual record is held
+ * (state 4), and the response check runs at the head
+ * (js_net_head) before anything is exposed to script.
+ * ui.c only learns two job flags through the
+ * descriptor: suppress cookies, and do not follow a
+ * preflight's redirects.
+ *
+ * Subset, stated: mode cors/no-cors/same-origin and
+ * credentials omit/same-origin/include for fetch;
+ * XHR is always cors mode with withCredentials mapping
+ * to include vs same-origin. Simple requests, preflight
+ * OPTIONS with Access-Control-Request-Method/Headers,
+ * Allow-Origin (* / exact echo / credentials
+ * combination), Allow-Methods/Headers/Max-Age with a
+ * preflight cache (16 entries, origin+URL+credentials
+ * keyed, Max-Age default 5 s clamped to 86400 s, kept
+ * across pages like the spec's origin-level cache but
+ * not persisted), Expose-Headers filtering, opaque
+ * no-cors responses. The Origin header rides
+ * cross-origin cors/no-cors requests and same-origin
+ * non-GET/HEAD requests; forbidden request headers
+ * are stripped at the fetch/XHR/Request entry points
+ * (the Headers object itself has no guard - stated).
+ * Residuals, stated: worker/SW-realm fetch is not
+ * CORS-gated (the CSP-S1 precedent; a SW respondWith
+ * answer to a page request IS checked); redirect hops
+ * are not checked one by one - the final response is
+ * checked against the final URL, and the cookie
+ * decision is fixed at enqueue; the Origin header is
+ * not recomputed across redirects; Range safelisting
+ * covers a single bytes range; private-network-access
+ * and COEP/COOP are not modelled. */
+#define CORS_MODE_CORS 0
+#define CORS_MODE_NOCORS 1
+#define CORS_MODE_SAMEORIGIN 2
+#define CORS_CRED_SAMEORIGIN 0
+#define CORS_CRED_OMIT 1
+#define CORS_CRED_INCLUDE 2
+
+static int cors_lower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? c + 32 : c;
+}
+/* origin of an http(s) URL: scheme://authority,
+   lowercased, default port stripped; "null" for
+   anything else (an opaque origin) */
+static void cors_origin_of(const char *url, char *out,
+                           int cap)
+{
+    const char *p = url, *auth;
+    int n = 0, https = 0, alen;
+    if (cap <= 0)
+        return;
+    out[0] = 0;
+    while (p[n] && p[n] != ':' && n < 8)
+        n++;
+    if (p[n] != ':' || p[n + 1] != '/' || p[n + 2] != '/' ||
+        !(n == 4 || n == 5)) {
+        js_scopy(out, "null", cap);
+        return;
+    }
+    {
+        char sch[8];
+        int i;
+        for (i = 0; i < n; i++)
+            sch[i] = (char)cors_lower(p[i]);
+        sch[n] = 0;
+        if (strcmp(sch, "http") == 0)
+            https = 0;
+        else if (strcmp(sch, "https") == 0)
+            https = 1;
+        else {
+            js_scopy(out, "null", cap);
+            return;
+        }
+        auth = p + n + 3;
+        alen = 0;
+        while (auth[alen] && auth[alen] != '/' &&
+               auth[alen] != '?' && auth[alen] != '#')
+            alen++;
+        /* strip userinfo */
+        {
+            int at = -1, i2;
+            for (i2 = 0; i2 < alen; i2++)
+                if (auth[i2] == '@')
+                    at = i2;
+            if (at >= 0) {
+                auth += at + 1;
+                alen -= at + 1;
+            }
+        }
+        if (!https && alen > 3 &&
+            auth[alen - 3] == ':' && auth[alen - 2] == '8' &&
+            auth[alen - 1] == '0')
+            alen -= 3;
+        if (https && alen > 4 && auth[alen - 4] == ':' &&
+            auth[alen - 3] == '4' && auth[alen - 2] == '4' &&
+            auth[alen - 1] == '3')
+            alen -= 4;
+        if (alen <= 0 || n + 3 + alen >= cap) {
+            js_scopy(out, "null", cap);
+            return;
+        }
+        {
+            int o = 0, i3;
+            for (i3 = 0; i3 < n; i3++)
+                out[o++] = sch[i3];
+            out[o++] = ':';
+            out[o++] = '/';
+            out[o++] = '/';
+            for (i3 = 0; i3 < alen; i3++)
+                out[o++] = (char)cors_lower(auth[i3]);
+            out[o] = 0;
+        }
+    }
+}
+static void cors_page_origin(char *out, int cap)
+{
+    cors_origin_of(g_js_url, out, cap);
+}
+/* 1 when url's origin differs from the page origin;
+   a non-http(s) target is never gated (stated) */
+static int cors_is_xo(const char *url,
+                      const char *page_origin)
+{
+    char o[320];
+    cors_origin_of(url, o, (int)sizeof o);
+    if (strcmp(o, "null") == 0)
+        return 0;
+    return strcmp(o, page_origin) != 0;
+}
+static int cors_forbidden_req_hdr(const char *name)
+{
+    static const char *bad[] = {
+        "accept-charset", "accept-encoding",
+        "access-control-request-headers",
+        "access-control-request-method", "connection",
+        "content-length", "cookie", "cookie2", "date",
+        "dnt", "expect", "host", "keep-alive", "origin",
+        "referer", "te", "trailer",
+        "transfer-encoding", "upgrade", "via"
+    };
+    int i;
+    if ((name[0] == 'p' || name[0] == 'P') &&
+        (name[1] == 'r' || name[1] == 'R') &&
+        (name[2] == 'o' || name[2] == 'O') &&
+        (name[3] == 'x' || name[3] == 'X') &&
+        (name[4] == 'y' || name[4] == 'Y') &&
+        name[5] == '-')
+        return 1; /* Proxy-* */
+    if ((name[0] == 's' || name[0] == 'S') &&
+        (name[1] == 'e' || name[1] == 'E') &&
+        (name[2] == 'c' || name[2] == 'C') &&
+        name[3] == '-')
+        return 1; /* Sec-* */
+    for (i = 0; i < (int)(sizeof bad / sizeof bad[0]); i++)
+        if (js_hdr_ci_eq(name, bad[i]))
+            return 1;
+    return 0;
+}
+static void cors_strip_forbidden(struct js_headers *hh)
+{
+    int i = 0;
+    if (!hh)
+        return;
+    while (i < hh->n) {
+        if (cors_forbidden_req_hdr(hh->name[i]))
+            js_hdr_delete(hh, hh->name[i]);
+        else
+            i++;
+    }
+}
+/* a CORS-safelisted request-header value carries no
+   forbidden bytes (controls, DEL, and the separator
+   set) - the spec byte check, subset-exact */
+static int cors_safe_val(const char *v)
+{
+    for (; *v; v++) {
+        unsigned char c = (unsigned char)*v;
+        if (c < 0x20 || c == 0x7f)
+            return 0;
+        if (c == '"' || c == '(' || c == ')' || c == ':' ||
+            c == '<' || c == '>' || c == '?' || c == '@' ||
+            c == '[' || c == '\\' || c == ']' || c == '^' ||
+            c == '{' || c == '}' || c == 0x7f)
+            return 0;
+    }
+    return 1;
+}
+static int cors_ct_simple(const char *ct)
+{
+    char ess[128];
+    int n = 0;
+    while (ct[n] && ct[n] != ';' && n < 127) {
+        ess[n] = (char)cors_lower((unsigned char)ct[n]);
+        n++;
+    }
+    while (n > 0 && (ess[n - 1] == ' ' || ess[n - 1] == '\t'))
+        n--;
+    ess[n] = 0;
+    return strcmp(ess, "application/x-www-form-urlencoded") == 0 ||
+           strcmp(ess, "multipart/form-data") == 0 ||
+           strcmp(ess, "text/plain") == 0;
+}
+static int cors_range_simple(const char *v)
+{
+    /* single range: bytes=N- or bytes=N-M (stated) */
+    int i = 6, digits = 0;
+    if (!(cors_lower(v[0]) == 'b' && cors_lower(v[1]) == 'y' &&
+          cors_lower(v[2]) == 't' && cors_lower(v[3]) == 'e' &&
+          cors_lower(v[4]) == 's' && v[5] == '='))
+        return 0;
+    while (v[i] >= '0' && v[i] <= '9') {
+        i++;
+        digits++;
+    }
+    if (!digits || v[i] != '-')
+        return 0;
+    i++;
+    while (v[i] >= '0' && v[i] <= '9')
+        i++;
+    return v[i] == 0;
+}
+static int cors_hdr_safelisted(const char *name,
+                               const char *val)
+{
+    if (js_hdr_ci_eq(name, "accept") ||
+        js_hdr_ci_eq(name, "accept-language") ||
+        js_hdr_ci_eq(name, "content-language"))
+        return cors_safe_val(val);
+    if (js_hdr_ci_eq(name, "content-type"))
+        return cors_ct_simple(val);
+    if (js_hdr_ci_eq(name, "range"))
+        return cors_range_simple(val);
+    return 0;
+}
+static int cors_method_simple(const char *m)
+{
+    return strcmp(m, "GET") == 0 || strcmp(m, "HEAD") == 0 ||
+           strcmp(m, "POST") == 0;
+}
+/* comma-separated header value contains token
+   (case-insensitive, blanks trimmed) */
+static int cors_list_has(const char *list, const char *tok)
+{
+    int tl = (int)strlen(tok);
+    const char *p = list;
+    if (!list)
+        return 0;
+    while (*p) {
+        const char *e;
+        int n, i, ok = 1;
+        while (*p == ' ' || *p == '\t' || *p == ',')
+            p++;
+        e = p;
+        while (*e && *e != ',')
+            e++;
+        n = (int)(e - p);
+        while (n > 0 && (p[n - 1] == ' ' || p[n - 1] == '\t'))
+            n--;
+        if (n == tl) {
+            for (i = 0; i < n; i++)
+                if (cors_lower((unsigned char)p[i]) !=
+                    cors_lower((unsigned char)tok[i]))
+                    ok = 0;
+            if (ok)
+                return 1;
+        }
+        p = *e ? e + 1 : e;
+    }
+    return 0;
+}
+/* the CORS check on a response header block:
+   Allow-Origin must be * (non-credentialed only) or
+   the exact page origin; credentialed also needs
+   Allow-Credentials: true */
+static int cors_acao_ok(const char *hdrs, int hdlen,
+                        int cred_include,
+                        const char *page_origin)
+{
+    char acao[JS_HDR_VAL_MAX], acac[64];
+    int n;
+    if (!hdrs)
+        return 0;
+    n = js_hdr_raw_find(hdrs, hdlen,
+                        "access-control-allow-origin",
+                        acao, (int)sizeof acao);
+    if (n < 0)
+        return 0;
+    if (strcmp(acao, "*") == 0) {
+        if (cred_include)
+            return 0;
+    } else if (strcmp(acao, page_origin) != 0) {
+        return 0;
+    }
+    if (cred_include) {
+        n = js_hdr_raw_find(
+            hdrs, hdlen,
+            "access-control-allow-credentials", acac,
+            (int)sizeof acac);
+        if (n < 0 || !js_hdr_ci_eq(acac, "true"))
+            return 0;
+    }
+    return 1;
+}
+/* preflight cache: origin + URL + credentials keyed */
+#define CORS_CACHE_MAX 16
+struct cors_cache_ent {
+    int used;
+    int cred;
+    char origin[320];
+    char url[JS_NET_URL_MAX];
+    char methods[256];
+    char headers[512];
+    u64 expiry; /* host millis */
+};
+static struct cors_cache_ent g_cors_cache[CORS_CACHE_MAX];
+static int cors_cache_covers(const char *origin,
+                             const char *url, int cred,
+                             const char *method,
+                             const char *nonsafe)
+{
+    int i;
+    u64 now = js_host_millis();
+    for (i = 0; i < CORS_CACHE_MAX; i++) {
+        struct cors_cache_ent *e = &g_cors_cache[i];
+        const char *p;
+        if (!e->used || e->cred != cred ||
+            strcmp(e->origin, origin) != 0 ||
+            strcmp(e->url, url) != 0)
+            continue;
+        if (now > e->expiry) {
+            e->used = 0;
+            continue;
+        }
+        if (!cors_method_simple(method) &&
+            !cors_list_has(e->methods, method) &&
+            !(cred != CORS_CRED_INCLUDE &&
+              cors_list_has(e->methods, "*")))
+            return 0;
+        p = nonsafe;
+        while (*p) {
+            char tok[JS_HDR_NAME_MAX];
+            int n = 0;
+            while (*p == ',' || *p == ' ')
+                p++;
+            while (*p && *p != ',' &&
+                   n < JS_HDR_NAME_MAX - 1)
+                tok[n++] = *p++;
+            tok[n] = 0;
+            if (!n)
+                break;
+            if (!cors_list_has(e->headers, tok) &&
+                !(cred != CORS_CRED_INCLUDE &&
+                  cors_list_has(e->headers, "*")))
+                return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+static void cors_cache_store(const char *origin,
+                             const char *url, int cred,
+                             const char *methods,
+                             const char *headers,
+                             const char *hdrs, int hdlen)
+{
+    char ma[64];
+    long secs = 5;
+    int i, slot = -1;
+    u64 now = js_host_millis();
+    if (hdrs &&
+        js_hdr_raw_find(hdrs, hdlen,
+                        "access-control-max-age", ma,
+                        (int)sizeof ma) >= 0) {
+        long v = 0;
+        int any = 0;
+        const char *p = ma;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10 + (*p - '0');
+            if (v > 86400)
+                v = 86400;
+            p++;
+            any = 1;
+        }
+        if (any)
+            secs = v;
+    }
+    for (i = 0; i < CORS_CACHE_MAX; i++) {
+        struct cors_cache_ent *e = &g_cors_cache[i];
+        if (e->used && e->cred == cred &&
+            strcmp(e->origin, origin) == 0 &&
+            strcmp(e->url, url) == 0) {
+            slot = i;
+            break;
+        }
+        if (!e->used && slot < 0)
+            slot = i;
+    }
+    if (slot < 0)
+        slot = 0; /* full: evict the first (stated cap) */
+    {
+        struct cors_cache_ent *e = &g_cors_cache[slot];
+        e->used = 1;
+        e->cred = cred;
+        js_scopy(e->origin, origin, (int)sizeof e->origin);
+        js_scopy(e->url, url, (int)sizeof e->url);
+        js_scopy(e->methods, methods ? methods : "",
+                 (int)sizeof e->methods);
+        js_scopy(e->headers, headers ? headers : "",
+                 (int)sizeof e->headers);
+        e->expiry = now + (u64)secs * 1000;
+    }
+}
+/* is a response header script-visible on this record?
+   Set-Cookie never; same-origin everything else;
+   cross-origin the safelisted response headers plus
+   Expose-Headers names (* non-credentialed only);
+   opaque nothing */
+static int cors_hdr_visible(struct js_net_req *r,
+                            const char *name)
+{
+    static const char *safe[] = {
+        "cache-control", "content-language",
+        "content-length", "content-type", "expires",
+        "last-modified", "pragma"
+    };
+    char aceh[JS_HDR_VAL_MAX];
+    int i;
+    if (js_hdr_ci_eq(name, "set-cookie") ||
+        js_hdr_ci_eq(name, "set-cookie2"))
+        return 0;
+    if (r->cors_opaque)
+        return 0;
+    if (!r->cors_xo)
+        return 1;
+    for (i = 0; i < (int)(sizeof safe / sizeof safe[0]); i++)
+        if (js_hdr_ci_eq(name, safe[i]))
+            return 1;
+    if (r->hdrs &&
+        js_hdr_raw_find(r->hdrs, r->hdlen,
+                        "access-control-expose-headers",
+                        aceh, (int)sizeof aceh) >= 0) {
+        if (cors_list_has(aceh, name))
+            return 1;
+        if (r->cred != CORS_CRED_INCLUDE &&
+            cors_list_has(aceh, "*"))
+            return 1;
+    }
+    return 0;
+}
+/* the enqueue plan, computed before the record is
+   filled: strips forbidden headers from hh (and, for
+   no-cors, every non-safelisted header), decides
+   cross-origin / preflight / cookie suppression /
+   Origin injection, and lists the non-safelisted
+   header names (lowercase, comma-joined, sorted by
+   insertion - the spec sorts; stated subset) */
+struct cors_plan {
+    int xo;
+    int need_preflight;
+    int suppress_cookies;
+    int send_origin;
+    char origin[320];
+    char nonsafe[512];
+};
+static void cors_plan_make(struct cors_plan *pl,
+                           const char *url,
+                           const char *method,
+                           struct js_headers *hh,
+                           const char *ctype, int has_body,
+                           int mode, int cred)
+{
+    int i, simple;
+    memset(pl, 0, sizeof *pl);
+    cors_page_origin(pl->origin, (int)sizeof pl->origin);
+    pl->xo = cors_is_xo(url, pl->origin);
+    cors_strip_forbidden(hh);
+    if (mode == CORS_MODE_NOCORS && hh) {
+        i = 0;
+        while (i < hh->n) {
+            if (!cors_hdr_safelisted(hh->name[i],
+                                     hh->val[i]))
+                js_hdr_delete(hh, hh->name[i]);
+            else
+                i++;
+        }
+    }
+    /* non-safelisted author headers; the effective
+       Content-Type (explicit ctype wins on the wire,
+       an author Content-Type header also rides) must
+       be safelisted for a simple request */
+    simple = cors_method_simple(method);
+    if (hh) {
+        for (i = 0; i < hh->n; i++) {
+            if (cors_hdr_safelisted(hh->name[i],
+                                    hh->val[i]))
+                continue;
+            simple = 0;
+            {
+                int cur = (int)strlen(pl->nonsafe);
+                int k;
+                if (cur > 0 && cur < 510) {
+                    pl->nonsafe[cur++] = ',';
+                    pl->nonsafe[cur] = 0;
+                }
+                for (k = 0; hh->name[i][k] && cur < 511;
+                     k++)
+                    pl->nonsafe[cur++] =
+                        (char)cors_lower(
+                            (unsigned char)hh->name[i][k]);
+                pl->nonsafe[cur] = 0;
+            }
+        }
+    }
+    if (ctype && ctype[0] && !cors_ct_simple(ctype)) {
+        simple = 0;
+        if (!cors_list_has(pl->nonsafe, "content-type")) {
+            int cur = (int)strlen(pl->nonsafe);
+            const char *ct = "content-type";
+            if (cur > 0 && cur < 510)
+                pl->nonsafe[cur++] = ',';
+            while (*ct && cur < 511)
+                pl->nonsafe[cur++] = *ct++;
+            pl->nonsafe[cur] = 0;
+        }
+    }
+    if (has_body && !(ctype && ctype[0]) &&
+        !(hh && js_hdr_get(hh, "content-type"))) {
+        /* the builder's default Content-Type rides;
+           urlencoded is safelisted, so still simple */
+    }
+    pl->need_preflight = pl->xo && mode == CORS_MODE_CORS &&
+                         !simple;
+    if (pl->need_preflight &&
+        cors_cache_covers(pl->origin, url, cred, method,
+                          pl->nonsafe))
+        pl->need_preflight = 0;
+    pl->suppress_cookies =
+        cred == CORS_CRED_OMIT ||
+        (cred == CORS_CRED_SAMEORIGIN && pl->xo);
+    pl->send_origin =
+        (pl->xo && mode != CORS_MODE_SAMEORIGIN) ||
+        (!pl->xo && strcmp(method, "GET") != 0 &&
+         strcmp(method, "HEAD") != 0);
+}
+/* prepend the Origin header to a serialized header
+   block; -1 when it would not fit whole */
+static int cors_prepend_origin(char *hdrtext, int cap,
+                               const char *origin)
+{
+    char tmp[JS_HDR_TEXT_MAX];
+    int n = snprintf(tmp, sizeof tmp, "Origin: %s\r\n%s",
+                     origin, hdrtext);
+    if (n < 0 || n >= cap)
+        return -1;
+    memcpy(hdrtext, tmp, (size_t)n + 1);
+    return 0;
+}
+/* after the actual record is filled: when the plan
+   needs a preflight, allocate the internal preflight
+   record and hold the actual (state 4; the preflight
+   waits in state 5 for the SW decision in
+   js_sw_drain, which releases it to state 1).
+   Returns 0, or -1 when no record slot is free. */
+static int cors_enqueue(int idx, struct cors_plan *pl)
+{
+    struct js_net_req *r = &g_net_reqs[idx];
+    int pi;
+    struct js_net_req *pr;
+    char mbuf[JS_NET_URL_MAX + 64];
+    r->cors_xo = pl->xo;
+    js_scopy(r->cors_origin, pl->origin,
+             (int)sizeof r->cors_origin);
+    r->pre_idx = -1;
+    r->act_idx = -1;
+    if (!pl->need_preflight) {
+        r->state = 1;
+        return 0;
+    }
+    pi = js_net_alloc();
+    if (pi < 0)
+        return -1;
+    pr = &g_net_reqs[pi];
+    memset(pr, 0, sizeof *pr);
+    pr->used = 1;
+    pr->id = g_net_seq++;
+    pr->kind = 2;
+    pr->state = 5;
+    pr->total = -1;
+    pr->mode = CORS_MODE_CORS;
+    pr->cred = CORS_CRED_OMIT;
+    pr->cors_xo = 1;
+    pr->pre_idx = -1;
+    pr->act_idx = idx;
+    js_scopy(pr->url, r->url, JS_NET_URL_MAX);
+    js_scopy(pr->method, "OPTIONS",
+             (int)sizeof pr->method);
+    js_scopy(pr->cors_origin, pl->origin,
+             (int)sizeof pr->cors_origin);
+    snprintf(pr->hdrtext, sizeof pr->hdrtext,
+             "Origin: %s\r\n"
+             "Access-Control-Request-Method: %s\r\n%s%s%s",
+             pl->origin, r->method,
+             pl->nonsafe[0]
+                 ? "Access-Control-Request-Headers: "
+                 : "",
+             pl->nonsafe,
+             pl->nonsafe[0] ? "\r\n" : "");
+    r->pre_idx = pi;
+    r->state = 4;
+    snprintf(mbuf, sizeof mbuf,
+             "cors preflight url=%s method=%s",
+             r->url, r->method);
+    js_host_marker(mbuf);
+    return 0;
+}
+/* kill a held actual request's preflight record
+   (SW answered, abort, timeout): the engine job is
+   cancelled when one is in flight */
+static void cors_kill_preflight(struct js_net_req *r)
+{
+    if (r->pre_idx >= 0) {
+        struct js_net_req *pr = &g_net_reqs[r->pre_idx];
+        if (pr->used && pr->kind == 2 &&
+            pr->state != 3) {
+            if (pr->state == 2)
+                js_host_net_cancel(pr->id);
+            pr->state = 3;
+        }
+        r->pre_idx = -1;
+    }
+}
+
+
 
 /* ----- FETCH-S2: body streams (ReadableStream subset) -----
  * A stream object is a view over a body source: a fetch
@@ -13331,6 +14006,8 @@ struct js_request {
     int has_hdr_obj;
     JSValue stream_obj;
     int has_stream;
+    int mode; /* CORS-S1: CORS_MODE_* */
+    int cred; /* CORS-S1: CORS_CRED_* */
 };
 static JSValue js_stream_wrap(int kind, int idx,
                               struct js_request *q);
@@ -13346,9 +14023,42 @@ static JSValue js_resp_status_get(JSContext *ctx,
                                   JSValueConst t)
 {
     int i = js_resp_idx(ctx, t);
-    if (i < 0)
+    if (i < 0 || g_net_reqs[i].cors_opaque)
         return JS_NewInt32(ctx, 0);
     return JS_NewInt32(ctx, g_net_reqs[i].status);
+}
+/* CORS-S1: Response.type - opaque (no-cors), cors
+   (cross-origin, check passed), basic (same-origin) */
+static JSValue js_resp_type_get(JSContext *ctx,
+                                JSValueConst t)
+{
+    int i = js_resp_idx(ctx, t);
+    if (i < 0)
+        return JS_NewString(ctx, "basic");
+    if (g_net_reqs[i].cors_opaque)
+        return JS_NewString(ctx, "opaque");
+    return JS_NewString(ctx, g_net_reqs[i].cors_xo
+                                 ? "cors"
+                                 : "basic");
+}
+/* CORS-S1: the reason phrase is not carried by the
+   engine bridge - statusText is honestly "" */
+static JSValue js_resp_statustext_get(JSContext *ctx,
+                                      JSValueConst t)
+{
+    (void)t;
+    return JS_NewString(ctx, "");
+}
+static JSValue js_resp_redirected_get(JSContext *ctx,
+                                      JSValueConst t)
+{
+    int i = js_resp_idx(ctx, t);
+    if (i < 0 || g_net_reqs[i].cors_opaque ||
+        !g_net_reqs[i].final_url[0])
+        return JS_NewBool(ctx, 0);
+    return JS_NewBool(
+        ctx, strcmp(g_net_reqs[i].final_url,
+                    g_net_reqs[i].url) != 0);
 }
 static JSValue js_resp_ok_get(JSContext *ctx,
                               JSValueConst t)
@@ -13357,14 +14067,15 @@ static JSValue js_resp_ok_get(JSContext *ctx,
     if (i < 0)
         return JS_NewBool(ctx, 0);
     return JS_NewBool(
-        ctx, g_net_reqs[i].status >= 200 &&
+        ctx, !g_net_reqs[i].cors_opaque &&
+                 g_net_reqs[i].status >= 200 &&
                  g_net_reqs[i].status < 300);
 }
 static JSValue js_resp_url_get(JSContext *ctx,
                                JSValueConst t)
 {
     int i = js_resp_idx(ctx, t);
-    if (i < 0)
+    if (i < 0 || g_net_reqs[i].cors_opaque)
         return JS_NewString(ctx, "");
     return JS_NewString(ctx, g_net_reqs[i].url);
 }
@@ -13372,17 +14083,29 @@ static JSValue js_resp_url_get(JSContext *ctx,
    parsed from the raw header block the engine handed
    over with the body (a new object per access; the
    entries are the response's, combined per the shared
-   Headers rules) */
+   Headers rules). CORS-S1: entries the CORS filter
+   hides (Set-Cookie always; cross-origin everything
+   but the safelisted response headers and
+   Expose-Headers names; opaque all) are removed. */
 static JSValue js_resp_headers_get(JSContext *ctx,
                                    JSValueConst t)
 {
     int i = js_resp_idx(ctx, t);
     struct js_headers *h = js_hdr_new();
+    int k = 0;
     if (!h)
         return JS_NULL;
-    if (i >= 0 && g_net_reqs[i].hdrs)
+    if (i >= 0 && g_net_reqs[i].hdrs) {
         js_hdr_parse_raw(h, g_net_reqs[i].hdrs,
                          g_net_reqs[i].hdlen);
+        while (k < h->n) {
+            if (!cors_hdr_visible(&g_net_reqs[i],
+                                  h->name[k]))
+                js_hdr_delete(h, h->name[k]);
+            else
+                k++;
+        }
+    }
     return js_hdr_wrap(h);
 }
 /* FETCH-S2: consuming a Response body. The fetch
@@ -13408,6 +14131,21 @@ static JSValue js_resp_consume(JSContext *ctx, int i,
         goto out;
     }
     r = &g_net_reqs[i];
+    if (r->cors_opaque) {
+        /* CORS-S1: an opaque body is null; text() is
+           "", arrayBuffer() empty, json() rejects on
+           the empty parse - the spec shape */
+        JSValue v = js_body_value(ctx, kind, "", 0);
+        if (JS_IsException(v)) {
+            JSValue e = JS_GetException(ctx);
+            JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
+            JS_FreeValue(ctx, e);
+        } else {
+            JS_Call(ctx, fns[0], JS_UNDEFINED, 1, &v);
+            JS_FreeValue(ctx, v);
+        }
+        goto out;
+    }
     if (r->disturbed || r->locked) {
         JSValue e = js_type_error(
             ctx, "Body has already been used");
@@ -13483,7 +14221,8 @@ static JSValue js_resp_body_get(JSContext *ctx,
     if (i < 0)
         return JS_NULL;
     r = &g_net_reqs[i];
-    if (r->status == 204 || r->status == 304)
+    if (r->cors_opaque || r->status == 204 ||
+        r->status == 304)
         return JS_NULL;
     if (!r->has_stream) {
         r->stream_obj = js_stream_wrap(0, i, 0);
@@ -13539,6 +14278,16 @@ static JSValue js_resp_clone(JSContext *ctx,
     js_scopy(nr->url, r->url, JS_NET_URL_MAX);
     js_scopy(nr->method, r->method,
              (int)sizeof nr->method);
+    nr->mode = r->mode;
+    nr->cred = r->cred;
+    nr->cors_xo = r->cors_xo;
+    nr->cors_opaque = r->cors_opaque;
+    nr->pre_idx = -1;
+    nr->act_idx = -1;
+    js_scopy(nr->cors_origin, r->cors_origin,
+             (int)sizeof nr->cors_origin);
+    js_scopy(nr->final_url, r->final_url,
+             JS_NET_URL_MAX);
     if (r->resp) {
         nr->resp = (char *)malloc((size_t)r->rlen + 1);
         if (nr->resp) {
@@ -13561,6 +14310,12 @@ static JSValue js_resp_clone(JSContext *ctx,
 static const JSCFunctionListEntry js_resp_proto_funcs[] = {
     JS_CGETSET_DEF("status", js_resp_status_get,
                    js_noop_set),
+    JS_CGETSET_DEF("type", js_resp_type_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("statusText",
+                   js_resp_statustext_get, js_noop_set),
+    JS_CGETSET_DEF("redirected",
+                   js_resp_redirected_get, js_noop_set),
     JS_CGETSET_DEF("ok", js_resp_ok_get, js_noop_set),
     JS_CGETSET_DEF("url", js_resp_url_get, js_noop_set),
     JS_CGETSET_DEF("headers", js_resp_headers_get,
@@ -14015,10 +14770,10 @@ static void js_net_wake(struct js_net_req *r)
  * the body is stored bytes). fetch(request) disturbs
  * the request's body; a disturbed request rejects.
  * Stated subset: init honours method/headers/body/
- * signal only (mode/credentials/cache/redirect are
- * accepted and ignored - every request rides the
- * browser's own cookie jar and redirect walk, the
- * FETCH-S1口径); GET/HEAD with a body and forbidden
+ * signal (mode/credentials land in CORS-S1 below;
+ * cache/redirect are still accepted and ignored -
+ * every request rides the browser's redirect walk);
+ * GET/HEAD with a body and forbidden
  * methods throw TypeError from the constructor, as in
  * browsers; the body cap is the engine's
  * JS_NET_BODY_MAX, exceeded loudly, never truncated. */
@@ -14294,6 +15049,30 @@ static JSValue js_req_bodyused_get(JSContext *ctx,
     struct js_request *q = js_req_self(t);
     return JS_NewBool(ctx, q ? q->disturbed : 0);
 }
+static JSValue js_req_mode_get(JSContext *ctx,
+                               JSValueConst t)
+{
+    struct js_request *q = js_req_self(t);
+    return JS_NewString(
+        ctx, !q ? "cors"
+                : q->mode == CORS_MODE_NOCORS
+                      ? "no-cors"
+                      : q->mode == CORS_MODE_SAMEORIGIN
+                            ? "same-origin"
+                            : "cors");
+}
+static JSValue js_req_cred_get(JSContext *ctx,
+                               JSValueConst t)
+{
+    struct js_request *q = js_req_self(t);
+    return JS_NewString(
+        ctx, !q ? "same-origin"
+                : q->cred == CORS_CRED_OMIT
+                      ? "omit"
+                      : q->cred == CORS_CRED_INCLUDE
+                            ? "include"
+                            : "same-origin");
+}
 static JSValue js_req_signal_get(JSContext *ctx,
                                  JSValueConst t)
 {
@@ -14341,6 +15120,8 @@ static JSValue js_req_clone(JSContext *ctx,
         nq->signal = JS_DupValue(ctx, q->signal);
         nq->has_signal = 1;
     }
+    nq->mode = q->mode;
+    nq->cred = q->cred;
     o = JS_NewObjectClass(ctx, g_req_class_id);
     if (JS_IsException(o)) {
         js_req_free(nq);
@@ -14359,6 +15140,9 @@ static const JSCFunctionListEntry js_req_proto_funcs[] = {
     JS_CGETSET_DEF("bodyUsed", js_req_bodyused_get,
                    js_noop_set),
     JS_CGETSET_DEF("signal", js_req_signal_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("mode", js_req_mode_get, js_noop_set),
+    JS_CGETSET_DEF("credentials", js_req_cred_get,
                    js_noop_set),
     JS_CFUNC_DEF("text", 0, js_req_text),
     JS_CFUNC_DEF("json", 0, js_req_json),
@@ -14382,13 +15166,15 @@ struct js_init_out {
     char ctype[160];
     JSValue signal;
     int has_signal;
+    int mode; /* CORS-S1 */
+    int cred;
 };
 static const char *js_init_parse(JSContext *ctx,
                                  JSValueConst init,
                                  struct js_init_out *o,
                                  int *fail_abort)
 {
-    JSValue mv, hv, bv, sv;
+    JSValue mv, hv, bv, sv, xv;
     *fail_abort = 0;
     if (!JS_IsObject(init))
         return 0;
@@ -14443,6 +15229,50 @@ static const char *js_init_parse(JSContext *ctx,
             *fail_abort = 1;
     }
     JS_FreeValue(ctx, sv);
+    /* CORS-S1: mode / credentials enums; an unknown
+       value is a TypeError, as in browsers */
+    xv = JS_GetPropertyStr(ctx, init, "mode");
+    if (!JS_IsUndefined(xv) && !JS_IsNull(xv)) {
+        const char *ms = JS_ToCString(ctx, xv);
+        if (!ms) {
+            JS_FreeValue(ctx, xv);
+            return "bad mode";
+        }
+        if (strcmp(ms, "cors") == 0)
+            o->mode = CORS_MODE_CORS;
+        else if (strcmp(ms, "no-cors") == 0)
+            o->mode = CORS_MODE_NOCORS;
+        else if (strcmp(ms, "same-origin") == 0)
+            o->mode = CORS_MODE_SAMEORIGIN;
+        else {
+            JS_FreeCString(ctx, ms);
+            JS_FreeValue(ctx, xv);
+            return "bad mode";
+        }
+        JS_FreeCString(ctx, ms);
+    }
+    JS_FreeValue(ctx, xv);
+    xv = JS_GetPropertyStr(ctx, init, "credentials");
+    if (!JS_IsUndefined(xv) && !JS_IsNull(xv)) {
+        const char *ms = JS_ToCString(ctx, xv);
+        if (!ms) {
+            JS_FreeValue(ctx, xv);
+            return "bad credentials";
+        }
+        if (strcmp(ms, "same-origin") == 0)
+            o->cred = CORS_CRED_SAMEORIGIN;
+        else if (strcmp(ms, "omit") == 0)
+            o->cred = CORS_CRED_OMIT;
+        else if (strcmp(ms, "include") == 0)
+            o->cred = CORS_CRED_INCLUDE;
+        else {
+            JS_FreeCString(ctx, ms);
+            JS_FreeValue(ctx, xv);
+            return "bad credentials";
+        }
+        JS_FreeCString(ctx, ms);
+    }
+    JS_FreeValue(ctx, xv);
     return 0;
 }
 
@@ -14487,6 +15317,8 @@ static JSValue js_req_ctor(JSContext *ctx,
             o.signal = JS_DupValue(ctx, src->signal);
             o.has_signal = 1;
         }
+        o.mode = src->mode;
+        o.cred = src->cred;
     } else {
         const char *u = JS_ToCString(ctx, argv[0]);
         if (!u ||
@@ -14520,6 +15352,15 @@ static JSValue js_req_ctor(JSContext *ctx,
         return JS_ThrowTypeError(
             ctx, "GET/HEAD cannot have a body");
     }
+    if (o.mode == CORS_MODE_NOCORS &&
+        !cors_method_simple(o.method)) {
+        if (o.hh)
+            js_hdr_free(o.hh);
+        if (o.has_signal)
+            JS_FreeValue(ctx, o.signal);
+        return JS_ThrowTypeError(
+            ctx, "no-cors method must be simple");
+    }
     q = (struct js_request *)calloc(1, sizeof *q);
     if (!q) {
         if (o.hh)
@@ -14547,6 +15388,8 @@ static JSValue js_req_ctor(JSContext *ctx,
         q->signal = o.signal;
         q->has_signal = 1;
     }
+    q->mode = o.mode;
+    q->cred = o.cred;
     obj = JS_NewObjectClass(ctx, g_req_class_id);
     if (JS_IsException(obj)) {
         js_req_free(q);
@@ -14610,6 +15453,8 @@ static JSValue js_fetch_fn(JSContext *ctx,
             if (js_signal_is_aborted(src->signal))
                 fail_abort = 1;
         }
+        o.mode = src->mode;
+        o.cred = src->cred;
     } else {
         const char *u = JS_ToCString(ctx, argv[0]);
         if (!u || js_host_resolve(u, resolved,
@@ -14634,6 +15479,20 @@ static JSValue js_fetch_fn(JSContext *ctx,
         fail = "fetch: GET/HEAD cannot have a body";
     if (fail || fail_abort)
         goto reject;
+    /* CORS-S1: no-cors with a non-simple method throws
+       synchronously (the Request constructor rule) */
+    if (o.mode == CORS_MODE_NOCORS &&
+        !cors_method_simple(o.method)) {
+        if (o.hh)
+            js_hdr_free(o.hh);
+        if (o.has_signal)
+            JS_FreeValue(ctx, o.signal);
+        JS_FreeValue(ctx, fns[0]);
+        JS_FreeValue(ctx, fns[1]);
+        JS_FreeValue(ctx, prom);
+        return JS_ThrowTypeError(
+            ctx, "no-cors method must be simple");
+    }
     /* CSP-S1: connect-src gates fetch (before the SW
        intercept drain and the network engine) */
     if (!csp_allow_url(CSPD_CONNECT_JS, resolved)) {
@@ -14643,10 +15502,28 @@ static JSValue js_fetch_fn(JSContext *ctx,
     }
     {
         char hdrtext[JS_HDR_TEXT_MAX];
+        struct cors_plan pl;
         hdrtext[0] = 0;
+        /* CORS-S1: the plan strips forbidden (and, for
+           no-cors, non-safelisted) headers from o.hh */
+        cors_plan_make(&pl, resolved, o.method, o.hh,
+                       o.ctype, o.has_body, o.mode,
+                       o.cred);
+        if (o.mode == CORS_MODE_SAMEORIGIN && pl.xo) {
+            fail = "fetch: same-origin mode, "
+                   "cross-origin URL";
+            goto reject;
+        }
         if (o.hh &&
             js_hdr_serialize(o.hh, hdrtext,
                              (int)sizeof hdrtext) < 0) {
+            fail = "fetch: headers too large";
+            goto reject;
+        }
+        if (pl.send_origin &&
+            cors_prepend_origin(hdrtext,
+                                (int)sizeof hdrtext,
+                                pl.origin) < 0) {
             fail = "fetch: headers too large";
             goto reject;
         }
@@ -14665,6 +15542,8 @@ static JSValue js_fetch_fn(JSContext *ctx,
             r->state = 1;
             r->perf_start = js_host_millis();
             r->total = -1;
+            r->mode = o.mode;
+            r->cred = o.cred;
             js_scopy(r->url, resolved, JS_NET_URL_MAX);
             js_scopy(r->method, o.method,
                      (int)sizeof r->method);
@@ -14698,6 +15577,28 @@ static JSValue js_fetch_fn(JSContext *ctx,
             }
             if (o.hh)
                 js_hdr_free(o.hh);
+            /* CORS-S1: hold for a preflight when the
+               plan needs one (state 4; js_sw_drain
+               releases the preflight) */
+            if (cors_enqueue(i, &pl) < 0) {
+                fail = "fetch: too many requests "
+                       "in flight";
+                /* the record stays queued without its
+                   preflight would break CORS; settle
+                   it as a network error instead */
+                r->state = 3;
+                r->status = -1;
+                r->ended = 1;
+                r->stream_err = 1;
+                {
+                    JSValue e = js_type_error(
+                        ctx, "network error");
+                    JS_Call(ctx, r->reject,
+                            JS_UNDEFINED, 1, &e);
+                    JS_FreeValue(ctx, e);
+                }
+                return prom;
+            }
             return prom;
         }
     }
@@ -14705,7 +15606,7 @@ reject:
     {
         JSValue e = fail_abort
                         ? js_abort_error(ctx)
-                        : js_net_error(ctx, fail);
+                        : js_type_error(ctx, fail);
         JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &e);
         JS_FreeValue(ctx, e);
     }
@@ -14765,10 +15666,10 @@ static JSValue js_xhr_ctor(JSContext *ctx,
                       JS_NewString(ctx, ""));
     /* XHR-S1: response mirrors responseText for the
        text types and is the parsed value (or null)
-       for responseType "json"; withCredentials is
-       accepted and stored - it changes nothing here
-       because every request rides the browser's own
-       cookie jar (COOKIE-S1 governs the jar itself) */
+       for responseType "json". CORS-S1:
+       withCredentials is read at send() - true maps
+       to credentials include, false to same-origin
+       (cross-origin cookies suppressed) */
     JS_SetPropertyStr(ctx, o, "response",
                       JS_NewString(ctx, ""));
     JS_SetPropertyStr(ctx, o, "withCredentials",
@@ -14833,8 +15734,11 @@ static JSValue js_xhr_setrh(JSContext *ctx,
         return JS_UNDEFINED;
     nm = JS_ToCString(ctx, argv[0]);
     vs = JS_ToCString(ctx, argv[1]);
+    /* CORS-S1: a forbidden request header is silently
+       ignored, as in browsers */
     if (nm && vs && js_hdr_name_ok(nm) &&
-        js_hdr_val_ok(vs))
+        js_hdr_val_ok(vs) &&
+        !cors_forbidden_req_hdr(nm))
         js_hdr_append(r->reqh, nm, vs);
     if (nm)
         JS_FreeCString(ctx, nm);
@@ -14861,6 +15765,12 @@ static JSValue js_xhr_getrh(JSContext *ctx,
     nm = JS_ToCString(ctx, argv[0]);
     if (!nm)
         return JS_NULL;
+    /* CORS-S1: a header the CORS filter hides reads
+       as absent */
+    if (!cors_hdr_visible(r, nm)) {
+        JS_FreeCString(ctx, nm);
+        return JS_NULL;
+    }
     n = js_hdr_raw_find(r->hdrs, r->hdlen, nm, buf,
                         (int)sizeof buf);
     JS_FreeCString(ctx, nm);
@@ -14869,13 +15779,17 @@ static JSValue js_xhr_getrh(JSContext *ctx,
 /* FETCH-S1: XHR getAllResponseHeaders - the raw
    header block as received (CRLF lines, no status
    line); stated subset: names are not lowercased or
-   re-sorted the way the spec's serialization does */
+   re-sorted the way the spec's serialization does.
+   CORS-S1: lines the CORS filter hides are dropped. */
 static JSValue js_xhr_getallrh(JSContext *ctx,
                                JSValueConst this_val,
                                int argc, JSValueConst *argv)
 {
     int i = js_xhr_idx(ctx, this_val);
     struct js_net_req *r;
+    struct js_headers *h;
+    char out[4096];
+    int k, n = 0;
     (void)argc;
     (void)argv;
     if (i < 0)
@@ -14883,8 +15797,25 @@ static JSValue js_xhr_getallrh(JSContext *ctx,
     r = &g_net_reqs[i];
     if (!r->hdrs)
         return JS_NewString(ctx, "");
-    return JS_NewStringLen(ctx, r->hdrs,
-                           (size_t)r->hdlen);
+    h = js_hdr_new();
+    if (!h)
+        return JS_NewString(ctx, "");
+    js_hdr_parse_raw(h, r->hdrs, r->hdlen);
+    out[0] = 0;
+    for (k = 0; k < h->n; k++) {
+        int need;
+        if (!cors_hdr_visible(r, h->name[k]))
+            continue;
+        need = (int)strlen(h->name[k]) + 2 +
+               (int)strlen(h->val[k]) + 2;
+        if (n + need >= (int)sizeof out)
+            break;
+        n += snprintf(out + n, sizeof out - (size_t)n,
+                      "%s: %s\r\n", h->name[k],
+                      h->val[k]);
+    }
+    js_hdr_free(h);
+    return JS_NewStringLen(ctx, out, (size_t)n);
 }
 static void js_xhr_fire(struct js_net_req *r,
                         const char *name, int loaded,
@@ -14973,19 +15904,55 @@ static JSValue js_xhr_send(JSContext *ctx,
                       strcmp(r->method, "POST") == 0
                   ? 1
                   : 0;
-    /* FETCH-S1: freeze the accumulated request headers
-       into the record's wire text */
-    if (r->reqh &&
-        js_hdr_serialize(r->reqh, r->hdrtext,
-                         (int)sizeof r->hdrtext) < 0) {
-        JSValue h = JS_GetPropertyStr(ctx, this_val,
-                                      "onerror");
-        if (JS_IsFunction(ctx, h))
-            JS_Call(ctx, h, this_val, 0, 0);
-        JS_FreeValue(ctx, h);
-        return JS_UNDEFINED;
+    /* CORS-S1: XHR is cors mode; withCredentials maps
+       to credentials include vs same-origin. The plan
+       strips forbidden headers from reqh and decides
+       preflight / cookies / Origin. */
+    {
+        JSValue wcv = JS_GetPropertyStr(
+            ctx, this_val, "withCredentials");
+        struct cors_plan pl;
+        r->mode = CORS_MODE_CORS;
+        r->cred = JS_ToBool(ctx, wcv)
+                      ? CORS_CRED_INCLUDE
+                      : CORS_CRED_SAMEORIGIN;
+        JS_FreeValue(ctx, wcv);
+        cors_plan_make(&pl, r->url, r->method, r->reqh,
+                       r->ctype, r->blen > 0, r->mode,
+                       r->cred);
+        /* FETCH-S1: freeze the accumulated request
+           headers into the record's wire text */
+        if (r->reqh &&
+            js_hdr_serialize(r->reqh, r->hdrtext,
+                             (int)sizeof r->hdrtext) < 0) {
+            JSValue h = JS_GetPropertyStr(ctx, this_val,
+                                          "onerror");
+            if (JS_IsFunction(ctx, h))
+                JS_Call(ctx, h, this_val, 0, 0);
+            JS_FreeValue(ctx, h);
+            return JS_UNDEFINED;
+        }
+        if (pl.send_origin &&
+            cors_prepend_origin(r->hdrtext,
+                                (int)sizeof r->hdrtext,
+                                pl.origin) < 0) {
+            JSValue h = JS_GetPropertyStr(ctx, this_val,
+                                          "onerror");
+            if (JS_IsFunction(ctx, h))
+                JS_Call(ctx, h, this_val, 0, 0);
+            JS_FreeValue(ctx, h);
+            return JS_UNDEFINED;
+        }
+        if (cors_enqueue(i, &pl) < 0) {
+            JSValue h = JS_GetPropertyStr(ctx, this_val,
+                                          "onerror");
+            r->state = 3;
+            if (JS_IsFunction(ctx, h))
+                JS_Call(ctx, h, this_val, 0, 0);
+            JS_FreeValue(ctx, h);
+            return JS_UNDEFINED;
+        }
     }
-    r->state = 1;
     r->xhr_t0 = js_host_millis();
     r->perf_start = r->xhr_t0; /* XHR-S1: the
                        timeout clock starts at send() */
@@ -15020,7 +15987,9 @@ static JSValue js_xhr_abort(JSContext *ctx,
     if (i < 0)
         return JS_UNDEFINED;
     if (g_net_reqs[i].state == 1 ||
-        g_net_reqs[i].state == 2)
+        g_net_reqs[i].state == 2 ||
+        g_net_reqs[i].state == 4 ||
+        g_net_reqs[i].state == 6)
         g_net_reqs[i].abort_pending = 1;
     return JS_UNDEFINED;
 }
@@ -15235,6 +16204,14 @@ int js_net_take(struct js_net_desc *d)
             d->method = r->method;
             d->hdrs = r->hdrtext;
             d->ctype = r->ctype;
+            d->cred = (r->kind == 2 ||
+                       r->cred == CORS_CRED_OMIT ||
+                       (r->cred ==
+                            CORS_CRED_SAMEORIGIN &&
+                        r->cors_xo))
+                          ? 1
+                          : 0;
+            d->preflight = r->kind == 2;
             return 1;
         }
     }
@@ -15264,6 +16241,14 @@ int js_net_peek(struct js_net_desc *d)
             d->method = r->method;
             d->hdrs = r->hdrtext;
             d->ctype = r->ctype;
+            d->cred = (r->kind == 2 ||
+                       r->cred == CORS_CRED_OMIT ||
+                       (r->cred ==
+                            CORS_CRED_SAMEORIGIN &&
+                        r->cors_xo))
+                          ? 1
+                          : 0;
+            d->preflight = r->kind == 2;
             return 1;
         }
     }
@@ -15562,8 +16547,11 @@ static void js_net_settle(void *arg)
                     &e);
             JS_FreeValue(g_ctx, e);
         } else if (j->status < 0) {
-            JSValue e = js_net_error(g_ctx,
-                                     "network error");
+            /* CORS-S1: a network error (transport or
+               CORS block) rejects with a TypeError,
+               as in browsers */
+            JSValue e = js_type_error(g_ctx,
+                                      "network error");
             JS_Call(g_ctx, r->reject, JS_UNDEFINED, 1,
                     &e);
             JS_FreeValue(g_ctx, e);
@@ -15579,6 +16567,149 @@ static void js_net_settle(void *arg)
     g_js_deadline = 0;
     js_drain_jobs();
     js_host_after_burst();
+}
+
+static void js_perf_net_done(struct js_net_req *r,
+                             int status);
+/* CORS-S1: recompute the non-safelisted header names
+   of a held actual request from its wire header text
+   (the Origin line we prepended is not an author
+   header) plus its explicit Content-Type */
+static void cors_nonsafe_of(struct js_net_req *r,
+                            char *out, int cap)
+{
+    struct js_headers *h = js_hdr_new();
+    int i;
+    out[0] = 0;
+    if (h) {
+        js_hdr_parse_raw(h, r->hdrtext,
+                         (int)strlen(r->hdrtext));
+        for (i = 0; i < h->n; i++) {
+            int cur;
+            if (js_hdr_ci_eq(h->name[i], "origin"))
+                continue;
+            if (cors_hdr_safelisted(h->name[i],
+                                    h->val[i]))
+                continue;
+            cur = (int)strlen(out);
+            if (cur > 0 && cur < cap - 2) {
+                out[cur++] = ',';
+                out[cur] = 0;
+            }
+            {
+                int k;
+                for (k = 0; h->name[i][k] &&
+                            cur < cap - 1; k++)
+                    out[cur++] = (char)cors_lower(
+                        (unsigned char)h->name[i][k]);
+                out[cur] = 0;
+            }
+        }
+        js_hdr_free(h);
+    }
+    if (r->ctype[0] && !cors_ct_simple(r->ctype) &&
+        !cors_list_has(out, "content-type")) {
+        int cur = (int)strlen(out);
+        const char *ct = "content-type";
+        if (cur > 0 && cur < cap - 2)
+            out[cur++] = ',';
+        while (*ct && cur < cap - 1)
+            out[cur++] = *ct++;
+        out[cur] = 0;
+    }
+}
+/* CORS-S1: a preflight response landed (head or whole
+   delivery). Validate it; on success cache the answer
+   and release the held actual request to the engine,
+   on failure settle the actual request as a network
+   error - it is never sent. */
+static void cors_preflight_done(int pi, int status,
+                                const char *hdrs,
+                                int hlen)
+{
+    struct js_net_req *pr = &g_net_reqs[pi];
+    struct js_net_req *r;
+    int ai = pr->act_idx, ok = 0;
+    char methods[JS_HDR_VAL_MAX], headers[JS_HDR_VAL_MAX];
+    char nonsafe[512];
+    pr->state = 3;
+    pr->ended = 1;
+    if (ai < 0 || ai >= JS_NET_MAXREQ)
+        return;
+    r = &g_net_reqs[ai];
+    r->pre_idx = -1;
+    if (!r->used || (r->state != 4 && r->state != 6))
+        return; /* aborted / settled meanwhile */
+    methods[0] = 0;
+    headers[0] = 0;
+    if (status >= 200 && status < 300 && hdrs &&
+        cors_acao_ok(hdrs, hlen,
+                     r->cred == CORS_CRED_INCLUDE,
+                     r->cors_origin)) {
+        ok = 1;
+        js_hdr_raw_find(hdrs, hlen,
+                        "access-control-allow-methods",
+                        methods, (int)sizeof methods);
+        js_hdr_raw_find(hdrs, hlen,
+                        "access-control-allow-headers",
+                        headers, (int)sizeof headers);
+        if (!cors_method_simple(r->method) &&
+            !cors_list_has(methods, r->method) &&
+            !(r->cred != CORS_CRED_INCLUDE &&
+              cors_list_has(methods, "*")))
+            ok = 0;
+        cors_nonsafe_of(r, nonsafe, (int)sizeof nonsafe);
+        {
+            const char *p = nonsafe;
+            while (ok && *p) {
+                char tok[JS_HDR_NAME_MAX];
+                int n = 0;
+                while (*p == ',' || *p == ' ')
+                    p++;
+                while (*p && *p != ',' &&
+                       n < JS_HDR_NAME_MAX - 1)
+                    tok[n++] = *p++;
+                tok[n] = 0;
+                if (!n)
+                    break;
+                if (!cors_list_has(headers, tok) &&
+                    !(r->cred != CORS_CRED_INCLUDE &&
+                      cors_list_has(headers, "*") &&
+                      !js_hdr_ci_eq(tok,
+                                    "authorization")))
+                    ok = 0;
+            }
+        }
+    }
+    if (ok) {
+        char mbuf[JS_NET_URL_MAX + 64];
+        cors_cache_store(r->cors_origin, r->url, r->cred,
+                         methods, headers, hdrs, hlen);
+        r->state = 1;
+        snprintf(mbuf, sizeof mbuf,
+                 "cors preflight ok url=%s", r->url);
+        js_host_marker(mbuf);
+        return;
+    }
+    {
+        char mbuf[JS_NET_URL_MAX + 64];
+        struct js_net_job job;
+        snprintf(mbuf, sizeof mbuf,
+                 "cors preflight blocked url=%s "
+                 "status=%d",
+                 r->url, status);
+        js_host_marker(mbuf);
+        r->state = 3;
+        r->status = -1;
+        r->ended = 1;
+        r->stream_err = 1;
+        js_perf_net_done(r, -1);
+        memset(&job, 0, sizeof job);
+        job.idx = ai;
+        job.status = -1;
+        js_invoke((void *)js_net_settle, &job,
+                  (void *)(g_js_stack + (1 << 20)));
+    }
 }
 
 /* the ui.c engine reports a finished request: status
@@ -15606,9 +16737,38 @@ void js_net_deliver(int id, int status, const char *body,
             break;
     if (i >= JS_NET_MAXREQ)
         return;
+    if (g_net_reqs[i].kind == 2) {
+        /* CORS-S1: a preflight delivered whole */
+        cors_preflight_done(i, status, hdrs, hlen);
+        return;
+    }
     {
         struct js_net_req *r = &g_net_reqs[i];
         char mbuf[96];
+        /* CORS-S1: the whole-body path checks the
+           initial URL's origin (the final URL is not
+           carried here - stated residual; the streamed
+           head path checks the final URL) */
+        if (status >= 0 && r->cors_xo &&
+            r->mode == CORS_MODE_CORS &&
+            !cors_acao_ok(hdrs, hlen,
+                          r->cred == CORS_CRED_INCLUDE,
+                          r->cors_origin)) {
+            char bbuf[JS_NET_URL_MAX + 64];
+            snprintf(bbuf, sizeof bbuf,
+                     "cors blocked url=%s", r->url);
+            js_host_marker(bbuf);
+            status = -1;
+            body = 0;
+            blen = 0;
+            hdrs = 0;
+            hlen = 0;
+        } else if (status >= 0 && r->cors_xo &&
+                   r->mode == CORS_MODE_NOCORS) {
+            r->cors_opaque = 1;
+            body = 0;
+            blen = 0;
+        }
         r->state = 3;
         r->status = status;
         r->ended = 1;
@@ -15690,18 +16850,64 @@ static void js_perf_net_done(struct js_net_req *r, int status)
                   r->rlen > 0 ? r->rlen : 0,
                   r->hdlen > 0 ? r->hdlen : 0);
 }
-void js_net_head(int id, int status, const char *hdrs,
-                 int hlen, int total)
+/* CORS-S1: returns 1 when the head may stream to
+   script, 0 when the CORS check blocked it (the
+   engine then stops streaming and suppresses the
+   cookie harvest; js_net_end settles the network
+   error). final_url is the URL after redirects. */
+int js_net_head(int id, int status, const char *hdrs,
+                int hlen, int total,
+                const char *final_url)
 {
     int i;
     struct js_net_req *r;
     struct js_net_job job;
     char mbuf[96];
     if (!g_ctx)
-        return;
+        return 0;
     r = js_net_by_id(id, &i);
-    if (!r || r->head_done)
-        return;
+    if (!r)
+        return 0;
+    if (r->kind == 2) {
+        cors_preflight_done(i, status, hdrs, hlen);
+        return 1;
+    }
+    if (r->head_done)
+        return 1;
+    if (final_url && final_url[0]) {
+        js_scopy(r->final_url, final_url,
+                 JS_NET_URL_MAX);
+        r->cors_xo = cors_is_xo(final_url,
+                                r->cors_origin);
+    }
+    if (r->cors_xo && r->mode == CORS_MODE_SAMEORIGIN) {
+        char bbuf[JS_NET_URL_MAX + 64];
+        snprintf(bbuf, sizeof bbuf,
+                 "cors blocked url=%s", r->url);
+        js_host_marker(bbuf);
+        r->cors_blocked = 1;
+        r->status = status;
+        return 0;
+    }
+    if (r->cors_xo && r->mode == CORS_MODE_CORS &&
+        !cors_acao_ok(hdrs, hlen,
+                      r->cred == CORS_CRED_INCLUDE,
+                      r->cors_origin)) {
+        char bbuf[JS_NET_URL_MAX + 64];
+        snprintf(bbuf, sizeof bbuf,
+                 "cors blocked url=%s", r->url);
+        js_host_marker(bbuf);
+        r->cors_blocked = 1;
+        r->status = status;
+        return 0;
+    }
+    if (r->cors_xo && r->mode == CORS_MODE_NOCORS) {
+        char bbuf[JS_NET_URL_MAX + 64];
+        r->cors_opaque = 1;
+        snprintf(bbuf, sizeof bbuf,
+                 "cors opaque url=%s", r->url);
+        js_host_marker(bbuf);
+    }
     r->head_done = 1;
     r->perf_head = js_host_millis();
     r->status = status;
@@ -15724,6 +16930,7 @@ void js_net_head(int id, int status, const char *hdrs,
     job.kind = 1;
     js_invoke((void *)js_net_settle, &job,
               (void *)(g_js_stack + (1 << 20)));
+    return 1;
 }
 #define JS_NET_RESP_MAX (256 * 1024)
 void js_net_chunk(int id, const char *data, int len)
@@ -15736,6 +16943,9 @@ void js_net_chunk(int id, const char *data, int len)
     r = js_net_by_id(id, &i);
     if (!r || !r->head_done || r->ended)
         return;
+    if (r->kind == 2 || r->cors_blocked ||
+        r->cors_opaque)
+        return; /* CORS-S1: never exposed to script */
     if (r->rlen + len > JS_NET_RESP_MAX)
         len = JS_NET_RESP_MAX - r->rlen;
     if (len <= 0)
@@ -15771,8 +16981,31 @@ void js_net_end(int id, int status)
     r = js_net_by_id(id, &i);
     if (!r)
         return;
+    if (r->kind == 2) {
+        r->state = 3;
+        r->ended = 1;
+        return;
+    }
     r->state = 3;
     r->ended = 1;
+    if (r->cors_blocked) {
+        /* CORS-S1: the head failed the CORS check and
+           was never exposed; settle as a network
+           error now the transport is done */
+        js_perf_net_done(r, -1);
+        r->stream_err = 1;
+        r->status = -1;
+        snprintf(mbuf, sizeof mbuf,
+                 "%s done status=-1",
+                 r->kind ? "xhr" : "fetch");
+        js_host_marker(mbuf);
+        memset(&job, 0, sizeof job);
+        job.idx = i;
+        job.status = -1;
+        js_invoke((void *)js_net_settle, &job,
+                  (void *)(g_js_stack + (1 << 20)));
+        return;
+    }
     js_perf_net_done(r, status);
     if (status < 0)
         r->stream_err = 1;
@@ -15916,7 +17149,8 @@ static JSValue js_abort_fn(JSContext *ctx,
             if (idx >= 0 && idx < JS_NET_MAXREQ) {
                 struct js_net_req *r = &g_net_reqs[idx];
                 if (r->used && r->has_signal &&
-                    (r->state == 1 || r->state == 2))
+                    (r->state == 1 || r->state == 2 ||
+                     r->state == 4 || r->state == 6))
                     r->abort_pending = 1;
             }
         }
@@ -15964,8 +17198,10 @@ static void js_net_abort_drain(void)
         if (!r->used || !r->abort_pending)
             continue;
         r->abort_pending = 0;
-        if (r->state != 1 && r->state != 2)
+        if (r->state != 1 && r->state != 2 &&
+            r->state != 4 && r->state != 6)
             continue; /* completed in the meantime */
+        cors_kill_preflight(r); /* CORS-S1 */
         if (r->state == 2)
             js_host_net_cancel(r->id);
         r->state = 3;
@@ -16004,10 +17240,12 @@ static void js_net_timeout_drain(void)
         if (!r->used || r->kind != 1 ||
             r->xhr_timeout_ms <= 0)
             continue;
-        if (r->state != 1 && r->state != 2)
+        if (r->state != 1 && r->state != 2 &&
+            r->state != 4 && r->state != 6)
             continue;
         if (now - r->xhr_t0 < (u64)r->xhr_timeout_ms)
             continue;
+        cors_kill_preflight(r); /* CORS-S1 */
         if (r->state == 2)
             js_host_net_cancel(r->id);
         r->state = 3;
@@ -25595,21 +26833,38 @@ static void js_sw_end_page(void)
     g_sw_evq_n = 0;
 }
 /* ui.c jsf_pump head: deliver SW events, then offer
-   queued fetch/XHR records to the controlling worker */
+   queued fetch/XHR records to the controlling worker.
+   CORS-S1: a held actual request (state 4, awaiting
+   its preflight) is offered first - a respondWith
+   answer settles it (still CORS-checked in
+   js_net_deliver) and kills the preflight; a pass
+   releases the preflight (state 5 -> 1) to the
+   engine. With no controlling worker every waiting
+   preflight is simply released. A preflight record
+   itself is never offered. */
 void js_sw_drain(void)
 {
     int i;
     if (!g_ctx)
         return;
     js_sw_deliver_events();
-    if (!sw_page_controlled_c(g_js_url))
+    if (!sw_page_controlled_c(g_js_url)) {
+        for (i = 0; i < JS_NET_MAXREQ; i++) {
+            struct js_net_req *r = &g_net_reqs[i];
+            if (r->used && r->kind == 2 &&
+                r->state == 5)
+                r->state = 1;
+        }
         return;
+    }
     for (i = 0; i < JS_NET_MAXREQ; i++) {
         struct js_net_req *r = &g_net_reqs[i];
         int status = 0, hlen = 0, blen = 0, rc;
         char *hdrs = 0, *body = 0;
         char mbuf[160];
-        if (!r->used || r->state != 1 || r->abort_pending)
+        if (!r->used || r->abort_pending ||
+            (r->state != 1 && r->state != 4) ||
+            r->kind == 2)
             continue;
         r->state = 2;
         rc = sw_page_fetch_c(g_js_url, r->url, r->method,
@@ -25617,13 +26872,26 @@ void js_sw_drain(void)
                              r->ctype, &status, &hdrs,
                              &hlen, &body, &blen);
         if (rc == 0) {
-            r->state = 1; /* pass to the network engine */
+            if (r->pre_idx >= 0) {
+                /* pass: release the preflight, stay
+                   held until it answers */
+                struct js_net_req *pr =
+                    &g_net_reqs[r->pre_idx];
+                if (pr->used && pr->kind == 2 &&
+                    pr->state == 5)
+                    pr->state = 1;
+                r->state = 6; /* offered once; the
+                                 preflight owns it now */
+            } else {
+                r->state = 1; /* pass to the engine */
+            }
             continue;
         }
         snprintf(mbuf, sizeof mbuf, "sw intercept %s status=%d",
                  r->kind ? "xhr" : "fetch",
                  rc > 0 ? status : -1);
         js_host_marker(mbuf);
+        cors_kill_preflight(r);
         js_net_deliver(r->id, rc > 0 ? status : -1,
                        body, blen, hdrs, hlen);
         if (hdrs)

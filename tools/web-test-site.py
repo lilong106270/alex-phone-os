@@ -48628,6 +48628,11 @@ CSP_HEADERS = {
         "style-src 'unsafe-inline'; img-src 'self'; "
         "connect-src 'self'; frame-src 'self'"),
 }
+# CORS-S1 fixtures (source in state/cors-s1/)
+CORS_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>CORS Fixture</title>\n<style>\n  body { font-family: sans-serif; margin: 0; padding: 0; }\n  h1 { font-size: 36px; height: 50px; margin: 0; padding: 0; }\n  #ok { width: 200px; height: 60px;\n        background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  #log { font-size: 28px; }\n</style>\n</head>\n<body>\n<h1>CORS Fixture</h1>\n<div id="ok"></div>\n<div id="log">log</div>\n<script>\nfunction leg(name, ok, detail) {\n  console.log("CORS " + name + "=" + (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nvar X = "http://localhost:8130";\nvar allOk = true;\nvar chain = Promise.resolve();\nfunction step(fn) {\n  chain = chain.then(fn).catch(function (e) {\n    allOk = leg("step-throw", false,\n                e && e.message ? e.message : "" + e) && allOk;\n  });\n}\nfunction expectReject(name, p) {\n  return p.then(function (r) {\n    allOk = leg(name, false,\n                "resolved status=" + r.status) && allOk;\n  }, function (e) {\n    allOk = leg(name, e && e.name === "TypeError",\n                "err=" + (e && e.name)) && allOk;\n  });\n}\n\n/* 1 same-origin: type basic, X-Reply visible,\n   Set-Cookie never script-visible */\nstep(function () {\n  return fetch("/cors-same").then(function (r) {\n    var ok = r.type === "basic" && r.status === 200 &&\n      r.headers.get("x-reply") === "same-hdr" &&\n      r.headers.get("set-cookie") === null;\n    return r.text().then(function (t) {\n      allOk = leg("same", ok && t.indexOf("same-ok") >= 0,\n                  "type=" + r.type + " body=" + t) && allOk;\n    });\n  });\n});\n/* 2 simple cross GET, ACAO * : type cors, X-Reply\n   hidden without expose, content-type visible */\nstep(function () {\n  return fetch(X + "/cors-echo").then(function (r) {\n    var ok = r.type === "cors" && r.status === 200 &&\n      r.headers.get("x-reply") === null &&\n      (r.headers.get("content-type") || "")\n        .indexOf("text/plain") >= 0;\n    return r.text().then(function (t) {\n      allOk = leg("simple-star", ok &&\n          t.indexOf("method=GET") >= 0 &&\n          t.indexOf("origin=http://127.0.0.1:8130") >= 0,\n          "type=" + r.type + " body=" + t) && allOk;\n    });\n  });\n});\n/* 3 expose-headers: X-Reply visible, X-Secret hidden */\nstep(function () {\n  return fetch(X + "/cors-echo-expose").then(function (r) {\n    var ok = r.headers.get("x-reply") === "hello-hdr" &&\n      r.headers.get("x-secret") === null;\n    return r.text().then(function () {\n      allOk = leg("expose", ok,\n                  "x-reply=" + r.headers.get("x-reply")) &&\n              allOk;\n    });\n  });\n});\n/* 4 no ACAO: blocked */\nstep(function () {\n  return expectReject("blocked-none",\n                      fetch(X + "/cors-none"));\n});\n/* 5 ACAO for another origin: blocked */\nstep(function () {\n  return expectReject("blocked-wrong",\n                      fetch(X + "/cors-wrong"));\n});\n/* 6 preflight: PUT + X-Test + JSON content-type */\nstep(function () {\n  return fetch(X + "/cors-pre", {\n    method: "PUT",\n    headers: { "X-Test": "pv1",\n               "Content-Type": "application/json" },\n    body: "{}"\n  }).then(function (r) {\n    return r.text().then(function (t) {\n      allOk = leg("preflight", r.status === 200 &&\n          t.indexOf("method=PUT") >= 0 &&\n          t.indexOf("x-test=pv1") >= 0,\n          "body=" + t) && allOk;\n    });\n  });\n});\n/* 7 preflight answer too narrow: blocked, actual\n   request must never be sent (site log evidence) */\nstep(function () {\n  return expectReject("preflight-narrow",\n    fetch(X + "/cors-pre-narrow", {\n      method: "PUT", headers: { "X-Test": "pv2" },\n      body: "x"\n    }));\n});\n/* 8 preflight redirect: blocked */\nstep(function () {\n  return expectReject("preflight-redir",\n    fetch(X + "/cors-pre-redir", {\n      method: "PUT", headers: { "X-Test": "pv3" },\n      body: "x"\n    }));\n});\n/* 9 preflight cache: second PUT reuses Max-Age */\nstep(function () {\n  var init = { method: "PUT",\n               headers: { "X-Test": "cache1" },\n               body: "x" };\n  return fetch(X + "/cors-pre-cache", init)\n    .then(function (r) { return r.text(); })\n    .then(function (t1) {\n      return fetch(X + "/cors-pre-cache", init)\n        .then(function (r) { return r.text(); })\n        .then(function (t2) {\n          allOk = leg("preflight-cache",\n              t1.indexOf("pre=1") >= 0 &&\n              t2.indexOf("pre=1") >= 0,\n              t1 + " | " + t2) && allOk;\n        });\n    });\n});\n/* 10 credentials include: cookie set then sent,\n   ACAO echo + ACAC, exposed header visible */\nstep(function () {\n  return fetch(X + "/cors-cred",\n               { credentials: "include" })\n    .then(function (r) { return r.text(); })\n    .then(function () {\n      return fetch(X + "/cors-cred",\n                   { credentials: "include" });\n    })\n    .then(function (r) {\n      var xr = r.headers.get("x-reply");\n      return r.text().then(function (t) {\n        allOk = leg("cred-include",\n            t.indexOf("cookie=corsc=cred1") >= 0 &&\n            xr === "cred-hdr",\n            "body=" + t + " x-reply=" + xr) && allOk;\n      });\n    });\n});\n/* 11 credentials include against ACAO * : blocked */\nstep(function () {\n  return expectReject("cred-star",\n    fetch(X + "/cors-cred-star",\n          { credentials: "include" }));\n});\n/* 12 credentials include without ACAC: blocked */\nstep(function () {\n  return expectReject("cred-noacac",\n    fetch(X + "/cors-cred-noacac",\n          { credentials: "include" }));\n});\n/* 13 mode same-origin cross: rejected, no network */\nstep(function () {\n  return expectReject("mode-same-origin",\n    fetch(X + "/cors-mode-so", { mode: "same-origin" }));\n});\n/* 14 mode no-cors: opaque response, honest shape */\nstep(function () {\n  return fetch(X + "/cors-echo", { mode: "no-cors" })\n    .then(function (r) {\n      var ok = r.type === "opaque" && r.status === 0 &&\n        r.ok === false && r.body === null &&\n        r.headers.get("content-type") === null;\n      return r.text().then(function (t) {\n        allOk = leg("no-cors-opaque", ok && t === "",\n                    "type=" + r.type + " status=" +\n                    r.status + " textlen=" + t.length) &&\n                allOk;\n      });\n    });\n});\n/* 15 no-cors non-simple method throws; Request\n   mode/credentials attributes; invalid enums */\nstep(function () {\n  var threw = "", reqOk = false, badMode = "";\n  try {\n    fetch(X + "/cors-echo",\n          { mode: "no-cors", method: "PUT" });\n  } catch (e) { threw = e.name; }\n  var rq = new Request(X + "/cors-echo",\n                       { mode: "no-cors",\n                         credentials: "include" });\n  reqOk = rq.mode === "no-cors" &&\n          rq.credentials === "include";\n  try {\n    new Request(X + "/cors-echo", { mode: "bogus" });\n  } catch (e) { badMode = e.name; }\n  allOk = leg("no-cors-throw",\n              threw === "TypeError" && reqOk &&\n              badMode === "TypeError",\n              threw + "/" + reqOk + "/" + badMode) &&\n          allOk;\n  return expectReject("bad-credentials",\n    fetch(X + "/cors-echo", { credentials: "bogus" }));\n});\n/* 16 forbidden request headers are stripped: the\n   Origin on the wire is the page origin, and no\n   script-set Cookie rides along */\nstep(function () {\n  return fetch(X + "/cors-echo", {\n    headers: { "Origin": "http://evil.example",\n               "Cookie": "evil=1" }\n  }).then(function (r) {\n    return r.text().then(function (t) {\n      allOk = leg("forbidden-strip",\n          t.indexOf("origin=http://127.0.0.1:8130") >= 0 &&\n          t.indexOf("evil") < 0,\n          "body=" + t) && allOk;\n    });\n  });\n});\nchain.then(function () {\n  if (allOk) document.getElementById("ok").className =\n    "good";\n  document.getElementById("log").textContent =\n    "cors done";\n  console.log("CORS done=" + (allOk ? "ok" : "FAIL"));\n});\nconsole.log("CORS ready=ok");\n</script>\n</body>\n</html>\n'
+CORS2_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>CORS Fixture 2</title>\n<style>\n  body { font-family: sans-serif; margin: 0; padding: 0; }\n  h1 { font-size: 36px; height: 50px; margin: 0; padding: 0; }\n  #ok { width: 200px; height: 60px;\n        background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  #log { font-size: 28px; }\n</style>\n</head>\n<body>\n<h1>CORS Fixture 2</h1>\n<div id="ok"></div>\n<div id="log">log</div>\n<script>\nfunction leg(name, ok, detail) {\n  console.log("CORS2 " + name + "=" + (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nvar X = "http://localhost:8130";\nvar allOk = true;\nvar chain = Promise.resolve();\nfunction step(fn) {\n  chain = chain.then(fn).catch(function (e) {\n    allOk = leg("step-throw", false,\n                e && e.message ? e.message : "" + e) && allOk;\n  });\n}\nfunction xhrP(method, url, opts) {\n  opts = opts || {};\n  return new Promise(function (resolve) {\n    var x = new XMLHttpRequest();\n    x.open(method, url);\n    if (opts.wc) x.withCredentials = true;\n    if (opts.headers) {\n      for (var k in opts.headers)\n        x.setRequestHeader(k, opts.headers[k]);\n    }\n    x.onload = function () {\n      resolve({ ok: true, status: x.status,\n                text: x.responseText, xhr: x });\n    };\n    x.onerror = function () {\n      resolve({ ok: false, status: x.status,\n                text: "", xhr: x });\n    };\n    x.send(opts.body || null);\n  });\n}\n\n/* 1 credentials omit same-origin: the same=1 cookie\n   set by cors.html must not ride; default sends it */\nstep(function () {\n  return fetch("/cors-same-echo",\n               { credentials: "omit" })\n    .then(function (r) { return r.text(); })\n    .then(function (t1) {\n      return fetch("/cors-same-echo")\n        .then(function (r) { return r.text(); })\n        .then(function (t2) {\n          allOk = leg("cred-omit",\n              t1.indexOf("same=1") < 0 &&\n              t2.indexOf("same=1") >= 0,\n              t1 + " | " + t2) && allOk;\n        });\n    });\n});\n/* 2 credentials same-origin (default) cross: the\n   localhost cookie must not ride */\nstep(function () {\n  return fetch(X + "/cors-cred").then(function (r) {\n    return r.text().then(function (t) {\n      allOk = leg("cred-same-origin-cross",\n          t.indexOf("corsc=") < 0, "body=" + t) && allOk;\n    });\n  });\n});\n/* 3 XHR simple cross + expose filtering */\nstep(function () {\n  return xhrP("GET", X + "/cors-echo-expose")\n    .then(function (res) {\n      var x = res.xhr;\n      var all = x.getAllResponseHeaders();\n      var ok = res.ok && res.status === 200 &&\n        x.getResponseHeader("x-reply") === "hello-hdr" &&\n        x.getResponseHeader("x-secret") === null &&\n        all.toLowerCase().indexOf("x-secret") < 0 &&\n        all.toLowerCase().indexOf("x-reply") >= 0;\n      allOk = leg("xhr-simple", ok,\n                  "status=" + res.status) && allOk;\n    });\n});\n/* 4 XHR preflight PUT + X-Test */\nstep(function () {\n  return xhrP("PUT", X + "/cors-pre",\n              { headers: { "X-Test": "xhr1" },\n                body: "x" })\n    .then(function (res) {\n      allOk = leg("xhr-preflight", res.ok &&\n          res.text.indexOf("method=PUT") >= 0 &&\n          res.text.indexOf("x-test=xhr1") >= 0,\n          "body=" + res.text) && allOk;\n    });\n});\n/* 5 XHR blocked: onerror, status 0 */\nstep(function () {\n  return xhrP("GET", X + "/cors-none").then(function (res) {\n    allOk = leg("xhr-blocked", !res.ok &&\n                res.status === 0,\n                "ok=" + res.ok + " status=" + res.status) &&\n            allOk;\n  });\n});\n/* 6 XHR withCredentials true sends the cookie */\nstep(function () {\n  return xhrP("GET", X + "/cors-cred", { wc: true })\n    .then(function (res) {\n      allOk = leg("xhr-wc-true", res.ok &&\n          res.text.indexOf("cookie=corsc=cred1") >= 0,\n          "body=" + res.text) && allOk;\n    });\n});\n/* 7 XHR withCredentials false cross: no cookie */\nstep(function () {\n  return xhrP("GET", X + "/cors-cred").then(function (res) {\n    allOk = leg("xhr-wc-false", res.ok &&\n        res.text.indexOf("corsc=") < 0,\n        "body=" + res.text) && allOk;\n  });\n});\n/* 8 redirect same-origin start to cross with ACAO */\nstep(function () {\n  return fetch("/cors-redir-cross").then(function (r) {\n    return r.text().then(function (t) {\n      allOk = leg("redir-cross-ok", r.status === 200 &&\n          r.type === "cors" &&\n          t.indexOf("method=GET") >= 0,\n          "type=" + r.type + " body=" + t) && allOk;\n    });\n  });\n});\n/* 9 redirect same-origin start to cross without ACAO */\nstep(function () {\n  return fetch("/cors-redir-none").then(function (r) {\n    allOk = leg("redir-cross-blocked", false,\n                "resolved " + r.status) && allOk;\n  }, function (e) {\n    allOk = leg("redir-cross-blocked",\n                e && e.name === "TypeError",\n                "err=" + (e && e.name)) && allOk;\n  });\n});\n/* 10 simple POST text/plain: no preflight\n   (site log evidence: no OPTIONS /cors-simple-post) */\nstep(function () {\n  return fetch(X + "/cors-simple-post", {\n    method: "POST",\n    headers: { "Content-Type": "text/plain" },\n    body: "hello"\n  }).then(function (r) {\n    return r.text().then(function (t) {\n      allOk = leg("simple-post", r.status === 200 &&\n          t.indexOf("method=POST") >= 0,\n          "body=" + t) && allOk;\n    });\n  });\n});\n/* 11 POST application/json: preflight first */\nstep(function () {\n  return fetch(X + "/cors-pre-json", {\n    method: "POST",\n    headers: { "Content-Type": "application/json" },\n    body: "{}"\n  }).then(function (r) {\n    return r.text().then(function (t) {\n      allOk = leg("preflight-json", r.status === 200 &&\n          t.indexOf("method=POST") >= 0,\n          "body=" + t) && allOk;\n    });\n  });\n});\nchain.then(function () {\n  if (allOk) document.getElementById("ok").className =\n    "good";\n  document.getElementById("log").textContent =\n    "cors2 done";\n  console.log("CORS2 done=" + (allOk ? "ok" : "FAIL"));\n});\nconsole.log("CORS2 ready=ok");\n</script>\n</body>\n</html>\n'
+CORS_DEMO_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>CORS Demo</title>\n<style>\n  body { font-family: sans-serif; margin: 0; }\n  h1 { font-size: 44px; height: 70px; margin: 0;\n       background-color: rgb(60, 60, 60);\n       color: rgb(255,255,255); }\n  #try { display: block; width: 700px; height: 140px;\n         font-size: 40px; background-color: rgb(200, 90, 0);\n         color: rgb(255,255,255); }\n  #log { font-size: 34px; height: 420px;\n         background-color: rgb(255, 245, 200); }\n  #ok { width: 240px; height: 80px;\n        background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n</style></head>\n<body>\n<h1>CORS Demo</h1>\n<div id="ok"></div>\n<button id="try">Try cross-origin requests</button>\n<div id="log">page origin http://127.0.0.1:8130, API on\nhttp://localhost:8130</div>\n<script>\nvar X = "http://localhost:8130";\nfunction show(lines) {\n  document.getElementById("log").textContent =\n    lines.join(" | ");\n}\ndocument.getElementById("try").addEventListener(\n  "click", function () {\n    var lines = [];\n    fetch(X + "/cors-echo")\n      .then(function (r) {\n        lines.push("simple GET: " + r.type + " " +\n                   r.status);\n        return fetch(X + "/cors-none");\n      })\n      .then(function () {\n        lines.push("no-ACAO GET: ran (bad)");\n        show(lines);\n      }, function () {\n        lines.push("no-ACAO GET: blocked");\n        return fetch(X + "/cors-pre", {\n          method: "PUT",\n          headers: { "X-Test": "demo1",\n                     "Content-Type":\n                       "application/json" },\n          body: "{}"\n        });\n      })\n      .then(function (r) {\n        lines.push("preflight PUT: " + r.status);\n        return fetch(X + "/cors-echo",\n                     { mode: "no-cors" });\n      })\n      .then(function (r) {\n        lines.push("no-cors: " + r.type + " status " +\n                   r.status);\n        show(lines);\n        document.getElementById("ok").className =\n          "good";\n        console.log("DEMO cors=ok " + lines.join("; "));\n      })\n      .catch(function (e) {\n        lines.push("error " + (e && e.name));\n        show(lines);\n        console.log("DEMO cors=FAIL " + lines.join("; "));\n      });\n    console.log("DEMO tried");\n  });\nconsole.log("DEMO ready=ok");\n</script>\n</body>\n</html>\n'
+CORS_PRE_COUNT = {}  # path -> OPTIONS tally
 ROUTES = {
     "/": (200, INDEX),
     "/media.html": (200, MEDIA),
@@ -48843,6 +48848,9 @@ ROUTES = {
     "/csp-cross.css": (200, CSP_CROSS_CSS),
     "/csp-worker.js": (200, CSP_WORKER_JS),
     "/csp-data.txt": (200, CSP_DATA),
+    "/cors.html": (200, CORS_PAGE),
+    "/cors2.html": (200, CORS2_PAGE),
+    "/cors-demo.html": (200, CORS_DEMO_PAGE),
     "/sel-demo.html": (200, SEL_DEMO_PAGE),
     "/input-demo.html": (200, INPUT_DEMO_PAGE),
     "/a11y-demo.html": (200, A11Y_DEMO_PAGE),
@@ -49147,7 +49155,172 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(out)
 
+    def _cors(self, path):
+        """CORS-S1: dual-origin fixture endpoints. The
+        page lives on http://127.0.0.1:8130 and calls
+        these on http://localhost:8130 (cross-origin,
+        same server). Every hit is logged with method,
+        Origin, preflight headers and Cookie - the
+        wire evidence the drive checks (preflight
+        order/count, actual never sent on a failed
+        preflight, cookie presence per credentials
+        mode)."""
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n > 0 else b""
+        origin = self.headers.get("Origin") or "-"
+        cookie = self.headers.get("Cookie") or "-"
+        acrm = self.headers.get(
+            "Access-Control-Request-Method") or "-"
+        acrh = self.headers.get(
+            "Access-Control-Request-Headers") or "-"
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST CORS {self.command} {path} "
+                f"origin={origin} acrm={acrm} "
+                f"acrh={acrh} cookie={cookie}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+        echo = (f"method={self.command} "
+                f"origin={origin} "
+                f"x-test={self.headers.get('X-Test') or '-'} "
+                f"cookie={cookie} "
+                f"body={raw.decode('utf-8', 'replace')}")
+        pre_ok = ("/cors-pre", "/cors-pre-cache",
+                  "/cors-pre-json")
+        if self.command == "OPTIONS":
+            CORS_PRE_COUNT[path] = \
+                CORS_PRE_COUNT.get(path, 0) + 1
+            if path == "/cors-pre-redir":
+                self.send_response(302)
+                self.send_header(
+                    "Location",
+                    "http://localhost:8130/cors-echo")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(204)
+            if path in pre_ok:
+                self.send_header(
+                    "Access-Control-Allow-Origin", origin)
+                self.send_header(
+                    "Access-Control-Allow-Credentials",
+                    "true")
+                self.send_header(
+                    "Access-Control-Allow-Methods",
+                    "GET, POST, PUT, DELETE")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "X-Test, Content-Type")
+                self.send_header(
+                    "Access-Control-Max-Age", "600")
+            elif path == "/cors-pre-narrow":
+                self.send_header(
+                    "Access-Control-Allow-Origin", origin)
+                self.send_header(
+                    "Access-Control-Allow-Methods", "GET")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "X-Other")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        status = 200
+        hdrs = [("Content-Type", "text/plain")]
+        body = echo
+        if path == "/cors-same":
+            body = "same-ok " + echo
+            hdrs.append(("X-Reply", "same-hdr"))
+            hdrs.append(("Set-Cookie", "same=1; Path=/"))
+        elif path == "/cors-same-echo":
+            body = "same-echo " + echo
+        elif path in ("/cors-echo", "/cors-simple-post"):
+            hdrs.append(
+                ("Access-Control-Allow-Origin", "*"))
+            hdrs.append(("X-Reply", "hello-hdr"))
+            hdrs.append(("X-Secret", "hidden"))
+        elif path == "/cors-echo-expose":
+            hdrs.append(
+                ("Access-Control-Allow-Origin", "*"))
+            hdrs.append(
+                ("Access-Control-Expose-Headers",
+                 "X-Reply"))
+            hdrs.append(("X-Reply", "hello-hdr"))
+            hdrs.append(("X-Secret", "hidden"))
+        elif path == "/cors-none":
+            hdrs.append(("X-Reply", "hello-hdr"))
+        elif path == "/cors-wrong":
+            hdrs.append(
+                ("Access-Control-Allow-Origin",
+                 "http://example.com"))
+        elif path == "/cors-cred":
+            hdrs.append(
+                ("Access-Control-Allow-Origin", origin))
+            hdrs.append(
+                ("Access-Control-Allow-Credentials",
+                 "true"))
+            hdrs.append(
+                ("Access-Control-Expose-Headers",
+                 "X-Reply"))
+            hdrs.append(("X-Reply", "cred-hdr"))
+            hdrs.append(
+                ("Set-Cookie", "corsc=cred1; Path=/"))
+        elif path == "/cors-cred-star":
+            hdrs.append(
+                ("Access-Control-Allow-Origin", "*"))
+            hdrs.append(
+                ("Access-Control-Allow-Credentials",
+                 "true"))
+        elif path == "/cors-cred-noacac":
+            hdrs.append(
+                ("Access-Control-Allow-Origin", origin))
+        elif path in pre_ok or path in (
+                "/cors-pre-narrow", "/cors-pre-redir"):
+            hdrs.append(
+                ("Access-Control-Allow-Origin", origin))
+            hdrs.append(
+                ("Access-Control-Allow-Credentials",
+                 "true"))
+            if path == "/cors-pre-cache":
+                body = (echo + " pre=" +
+                        str(CORS_PRE_COUNT.get(path, 0)))
+        elif path == "/cors-redir-cross":
+            status = 302
+            hdrs.append(
+                ("Location",
+                 "http://localhost:8130/cors-echo"))
+            body = ""
+        elif path == "/cors-redir-none":
+            status = 302
+            hdrs.append(
+                ("Location",
+                 "http://localhost:8130/cors-none"))
+            body = ""
+        elif path == "/cors-mode-so":
+            hdrs.append(
+                ("Access-Control-Allow-Origin", "*"))
+        else:
+            status = 404
+            body = "no such cors fixture"
+        out = body.encode("utf-8")
+        self.send_response(status)
+        for k, v in hdrs:
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(out)
+
+    def do_OPTIONS(self):
+        path = self.path.split("?")[0]
+        if path.startswith("/cors-") and not path.endswith(".html"):
+            self._cors(path)
+            return
+        self._log(404)
+        self.send_error(404)
+
     def do_PUT(self):
+        if self.path.split("?")[0].startswith("/cors-") and not self.path.split("?")[0].endswith(".html"):
+            self._cors(self.path.split("?")[0])
+            return
         if self.path.split("?")[0] == "/hdecho":
             self._hdecho()
             return
@@ -49155,6 +49328,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_DELETE(self):
+        if self.path.split("?")[0].startswith("/cors-") and not self.path.split("?")[0].endswith(".html"):
+            self._cors(self.path.split("?")[0])
+            return
         if self.path.split("?")[0] == "/hdecho":
             self._hdecho()
             return
@@ -49162,6 +49338,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_PATCH(self):
+        if self.path.split("?")[0].startswith("/cors-") and not self.path.split("?")[0].endswith(".html"):
+            self._cors(self.path.split("?")[0])
+            return
         if self.path.split("?")[0] == "/hdecho":
             self._hdecho()
             return
@@ -49181,6 +49360,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path.startswith("/cors-") and not path.endswith(".html"):
+            self._cors(path)
+            return
         if path == "/csp-report-count":
             # CSP-S1: report-uri POST tally
             self._log(200)
@@ -49786,6 +49968,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
+        if path.startswith("/cors-") and not path.endswith(".html"):
+            self._cors(path)
+            return
         if path == "/hdecho":
             self._hdecho()
             return

@@ -28,6 +28,8 @@ const server = https.createServer({
   const headers = {
     'content-type': 'text/plain',
     'alt-svc': 'h3=":4433"; ma=3600',
+    /* CORS-S1: the guest page fetches cross-origin */
+    'access-control-allow-origin': '*',
   };
   if (req.url === '/altsvc') {
     res.writeHead(200, headers);

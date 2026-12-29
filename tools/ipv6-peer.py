@@ -266,6 +266,8 @@ def content_for(path):
 def http_response(path, keep_alive):
     body, ctype = content_for(path)
     resp = (b"HTTP/1.1 200 OK\r\n"
+            # CORS-S1: literal-IP fetch is cross-origin
+            b"Access-Control-Allow-Origin: *\r\n"
             b"Content-Type: " +
             ctype.encode() + b"\r\n"
             b"Content-Length: " +

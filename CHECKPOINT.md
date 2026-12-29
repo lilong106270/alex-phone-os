@@ -2539,3 +2539,109 @@
 
 **残余（如实标）**：'strict-dynamic' 只解析不建模（host 源仍生效）；'unsafe-hashes' 不建模；sha384/sha512 解析永不匹配；inline 事件处理属性与 javascript: URL 不 gate；object-src 只解析＋fallback 无加载闸口；manifest/worker realm 内 fetch/child 文档 connect/img/style（child 只 gate script）/importScripts/SW update/动态插入 script（引擎无此路径）未 gate；font-src 无 webfont 加载只记录；report 同步抓取 tick 内阻塞；policy 页 eval indirect；child meta 未建模；嵌套 worker 走父页 policy；X-Frame-Options 未建模；frame-ancestors 只看最终响应头、iframe 头缓冲 2048 截断；下载响应不清旧策略。**无新包**（商店仍 23 包、邮箱 mail 1.4）。**浏览器面：CSP 响应头/meta＋指令/源/nonce/hash/report-only/violation/report-uri/frame-ancestors/base-uri/form-action 子集落地。**
 
+
+## CORS-S1 CORS 跨源子集（2026-12-30 收官）
+
+**口径**：fetch/XHR 跨源请求按 Fetch/CORS 规范子集放行/阻断——简单请求直发、非简单先预检
+OPTIONS、响应 Allow-Origin/Allow-Credentials 校验、Expose-Headers 过滤、mode
+cors/no-cors/same-origin、credentials include/same-origin/omit 与 cookie 联动、opaque
+response 如实。动手前现状核实：全树无 CORS 校验/预检/Origin 注入（仅 sw.c request mode
+默认字符串与 HPACK/QPACK 静态表条目），fetch/XHR 跨源原先直接放行、cookie 照带；FETCH-S2
+明标的 mode/credentials 接受忽略残余本步销账。双 origin 夹具：页面
+http://127.0.0.1:8130、跨源 http://localhost:8130（经 web-proxy 转发）。
+
+**实现**（全进 BUILD_UI，无新文件、build.sh 未动；备份 state/cors-s1/*.orig）：
+- `arm64-p1/jsrun.c` 26494→27762 行：记录表扩 kind 2（预检）/state 4（held）/5（预检
+  等 SW）/6（SW 已放行）与 CORS 字段；origin 解析（小写化、默认端口剥离、userinfo
+  剥离、非 http(s) 回 "null" 不 gate）；简单请求判定（method GET/HEAD/POST、safelisted
+  头、Content-Type 三值、Range 单段）；forbidden header 剥离（含 Proxy-*/Sec-* 前缀，
+  fetch/XHR/Request 入口剥、Headers 对象本身无 guard 明标）；预检缓存 16 条（键
+  origin+URL+credentials，Max-Age 缺省 5s 钳 86400s、不落盘、跨页保留）；cors_plan/
+  cors_enqueue 建预检+actual 对、Origin 头入队前拼 hdrtext（跨源 cors/no-cors、同源
+  非 GET/HEAD）；js_net_head 改 int 回值＋final_url，响应头到达即校验（失败不
+  resolve、XHR 不进 readyState 2、chunk 丢弃、end/deliver settle network error
+  TypeError）；Expose-Headers 过滤（safelisted 响应头＋ACEH 列名、`*` 仅非凭证，
+  同源全暴露但 Set-Cookie/Set-Cookie2 恒过滤）；Response type/statusText（恒 ""）/
+  redirected＋opaque 掩码（status 0/ok false/url ""/headers 空/body null/text ""）；
+  Request mode/credentials 属性与 clone；init mode/credentials 枚举非法 TypeError；
+  no-cors 非简单 method 同步 throw＋剥非 safelisted 头；mode same-origin 跨源入队前
+  reject 不占记录；CSP connect-src 闸口在 CORS plan 之前；XHR withCredentials
+  send() 时读定 cred、getResponseHeader/getAllResponseHeaders 过滤；SW 拦截重排
+  （held actual 先 offer、respondWith 杀预检且答复仍过 CORS 校验、放行释放预检
+  actual 转 state 6 防重复 offer、未被控直接释放预检）；abort/timeout 连带杀预检。
+- `arm64-p1/ui.c` 92250→92304 行：desc 镜像 cred/preflight；g_ck_suppress cookie
+  抑制开关（武装窗口只覆盖本 job 同步 build/split 并恢复）接 http/https/h3 三路
+  构建与收获（credentials omit、same-origin 跨源、预检恒抑制、校验失败抑制收获）；
+  预检不跟随重定向（3xx 即预检失败）、流式头扫描置 cors_blocked。
+- `arm64-p1/h3.c`：loopback origin 响应加 ACAO `*`（测试 origin opt-in，见定罪链）。
+- 夹具/代理：web-test-site.py 增 /cors.html（17 腿）、/cors2.html（11 腿）、
+  /cors-demo.html 与 /cors-* 端点族（echo 回显 method/origin/x-test/cookie/body、
+  OPTIONS 计数、wire 日志行 WEBTEST CORS …）、Handler do_OPTIONS；web-proxy.py
+  _relay 转发全部 Access-Control-* 响应头（原白名单丢头，与 CSP 步同病，本步定罪
+  修复）、stream.test 夹具加 ACAO `*`＋ACEH X-Stream；tls-par-server 加 ACAO `*`；
+  h3-altsvc-fixture.js 加 ACAO `*`；ipv6-peer.py 响应加 ACAO `*`。夹具全英文零新字。
+
+**客机证据**（cors 模式 rc=0，logs/parallel-cors-{serial,proxy,site}.log、
+results/parallel-cors-{page,demo,scan}.png）：cors.html 17 腿全 ok——same（type
+basic、X-Reply 可见、Set-Cookie 不可见）／simple-star（type cors、X-Reply 隐藏、
+content-type 可见、echo origin=http://127.0.0.1:8130）／expose（X-Reply 可见
+X-Secret 隐藏）／blocked-none／blocked-wrong（TypeError）／preflight（PUT+X-Test
+pv1+JSON）／preflight-narrow／preflight-redir／preflight-cache（两次 PUT body 均
+pre=1）／cred-include（cookie corsc=cred1、X-Reply=cred-hdr）／cred-star／
+cred-noacac／mode-same-origin／no-cors-opaque（type opaque/status 0/text ""）／
+no-cors-throw（同步 throw＋Request 属性＋非法 mode throw）／bad-credentials／
+forbidden-strip（Origin/Cookie 注入被剥、echo 无 evil）；末行 CORS done=ok 绿盒。
+cors2.html 11 腿全 ok——cred-omit（omit 不带、default 带）／cred-same-origin-cross
+（localhost cookie 不带）／xhr-simple（expose 过滤＋getAll 不含 x-secret）／
+xhr-preflight（骑预检缓存）／xhr-blocked（onerror status 0）／xhr-wc-true／
+xhr-wc-false／redir-cross-ok（type cors）／redir-cross-blocked／simple-post
+（text/plain）／preflight-json。wire 检查 17 项全 ok（OPTIONS /cors-pre 恰 1 且在
+PUT 前、PUT 恰 2 含 XHR 骑缓存、narrow/redir actual 零命中、cache OPTIONS 1/PUT 2、
+mode-so 零命中、simple-post 无 OPTIONS、pre-json OPTIONS 1、Origin 头正确、无
+evil、omit 无 cookie）。demo 页点橙钮串行 simple→blocked→preflight→opaque，
+DEMO cors=ok 绿盒。串口 marker：cors blocked ×4、preflight ok ×2、preflight
+blocked narrow status=204/redir status=302、opaque。
+
+**定罪链**（均修复复验）：①fetch 网络错误 reject 原为 Error、spec 口径应 TypeError
+（首跑 5 腿 err=Error）→ js_net_settle 改 js_type_error。②web-proxy 丢
+Access-Control-* 头（http 路径 ACAO 永不达客机）→ 转发全族。③夹具站 /cors- 前缀
+分发吞 /cors-demo.html 致 demo 404 → 分发排除 .html。④交叉面 jsfetch2 stream-hdr
+null：x-stream 跨源被过滤是正确 CORS 行为，夹具 opt-in ACEH 后 PASS。⑤perf demo
+longtask missing（CORS 构建 3/3 FAIL、CSP 封存 PASS）：click handler burst 原只靠
+buffered-replay 竞态浮现，js_click_body 加 perf_longtask 记录后 PASS。⑥回归批
+h3/ipv6eng FAIL：跨源 fetch 目标夹具未 opt-in（h3-altsvc /echo、ipv6-peer 字面
+[2001:db8:1::99] data.json、客机 h3 loopback origin /hello，串口 cors blocked
+url=… 在案）→ 三处加 ACAO `*`，单跑全 PASS（h3/ipv6eng 在封存构建复验）。
+
+**回归**：166 模式（165 驱动＋default）。批跑（构建 69261be5）145 PASS＋12 ENV＋
+8 FAIL；单跑裁定 conn/idb/nettiles/polish PASS（时序/夹具 bind/瓦片上游）、
+http2 PASS（批+首单 perf 页 tls err=io 传输抖动）、h3/ipv6eng PASS（夹具 opt-in，
+封存构建）、https ENV（example.com status -2 出口签名）。**总账 152/165 驱动 PASS
+＋13 环境单列＋0 未解释 FAIL（含 default 153 PASS）**。ENV 13 项带签名：css3/4/6/7/9
+openbsd extcss、css5 example 首段、css8/flexprobe/table wikipedia、ime search
+marker、sattiles 瓦片、search proxy 未起、https example.com status -2。VM 三度
+换代抹工具链均按既定流程恢复（杀 replay apt 精确 PID 含父 sh、清华源整行换源装
+qemu-system-arm/gcc-aarch64/device-tree-compiler/ipxe-qemu/python3-pil、还原源、
+独立核验 QEMU 8.2.2/gcc 13.3.0/dtc 1.7.0）凭 regress.json 断点续跑；批跑构建
+69261be5 与封存构建 3a956505 仅差 h3.c origin ACAO 字符串，h3/ipv6eng/http2/
+https/cors 五模式已在封存构建复验，如实记不冒充单构建。模式间清 /tmp PPM。
+
+**门禁**（state/cors-s1/gates.txt 全 rc=0）：默认构建 MD5
+`07ff86acf3959c10ec7373ac93488b9a` 不变、run-shell 真跑与 logs/s8-full-serial.log
+diff 零差异、字库 font_data.h MD5 `ce9d3ff55674695d9c436a55e7111f0c` 未动零新字
+（1350 字形）、无 qemu-system-aarch64 残留、longos-419 未动、新代码只进 BUILD_UI。
+UI 封存构建 43,376,232 B／MD5 `3a95650596a958041363f928d143cc7a`，存
+state/cors-s1/Image-cors-s1-final（门禁重建 MD5 与候选一致）。
+
+**演示视频**：results/demo-cors-s1.mp4（70 秒、837,999 B，封存构建脚本化键鼠真屏
+实录，关键帧 demo-cors-s1-key{1,2,3}.png 目检）。
+
+**残余明标**：worker/SW realm fetch 不 CORS-gate（SW respondWith 答复过校验）；
+重定向中间跳不逐跳校验、Origin 不重算/不补（同源起始重定向到跨源 wire origin=-）、
+cookie 决策入队定版不随重定向重算、Response.url 恒原始 URL（final_url 仅供
+分类/redirected）；预检缓存 cap 16/Max-Age 钳制/不落盘；ACRH 头名插入序非 spec
+排序；Range safelist 单段子集；getAllResponseHeaders 格式子集；legacy/h3 deliver
+路径 cookie 已收获（流式为主路径、deliver 无 final_url 用初始 xo 校验）；非
+http(s) 目标不 gate；private network access/COEP/COOP 不做；Headers 对象无
+guard；statusText 恒 ""。**无新包**（商店仍 23 包、邮箱 mail 1.4）。
+**浏览器面：CORS 跨源子集落地，FETCH-S2 mode/credentials 残余销账。**

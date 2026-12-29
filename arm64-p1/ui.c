@@ -22827,6 +22827,9 @@ struct js_net_desc {
     const char *method;
     const char *hdrs;
     const char *ctype;
+    /* CORS-S1: mirrors jsrun.c */
+    int cred;
+    int preflight;
 };
 extern int js_net_take(struct js_net_desc *d);
 extern int js_net_peek(struct js_net_desc *d);
@@ -22835,9 +22838,10 @@ extern void js_net_deliver(int id, int status,
                            const char *hdrs, int hlen);
 /* FETCH-S2: the streaming bridge - head, decoded body
    chunks as they arrive, stream end, upload progress */
-extern void js_net_head(int id, int status,
-                        const char *hdrs, int hlen,
-                        int total);
+extern int js_net_head(int id, int status,
+                       const char *hdrs, int hlen,
+                       int total,
+                       const char *final_url);
 extern void js_net_chunk(int id, const char *data,
                          int len);
 extern void js_net_end(int id, int status);
@@ -24232,6 +24236,14 @@ static struct web_cookie g_cookies[CK_MAX];
 static int g_ncookies;
 /* the URL whose response web_split_response is parsing */
 static char g_ck_ctx_url[WEB_URL_MAX];
+/* CORS-S1: armed only around one script job's request
+   build / response split when the job's credentials
+   decision suppresses the jar (or its head failed the
+   CORS check): cookie_header then attaches nothing
+   and web_split_response harvests nothing. The engine
+   is single-threaded and every arm window covers one
+   synchronous build/split, restored right after. */
+static int g_ck_suppress;
 
 static void ck_url_host(const char *url, char *out, int cap)
 {
@@ -24635,6 +24647,10 @@ static int cookie_header(const char *url, char *out,
                          int cap)
 {
     char host[CK_DOM_CAP], path[CK_PATH_CAP];
+    if (g_ck_suppress) {
+        out[0] = 0;
+        return 0;
+    }
     int https = web_starts_ci(url, "https://");
     int i, n = 0;
     ck_purge_expired();
@@ -26531,7 +26547,7 @@ body_framed:
        lines are walked whole - an Expires date contains
        commas but never a line break, so no comma
        splitting is wanted here. */
-    if (g_ck_ctx_url[0]) {
+    if (g_ck_ctx_url[0] && !g_ck_suppress) {
         int p = 0;
         while (p + 1 < hoff &&
                !(net_httpbuf[p] == '\r' &&
@@ -29106,6 +29122,7 @@ struct tls_pjob {
     const char *method;
     const char *hdrs;
     const char *ctype;
+    int no_cookies; /* CORS-S1: suppress the jar */
     /* HTTP2-S1: h2 stream state for this attempt.
        h2_stream indexes ps->x.h2.streams (-1 = the
        attempt rides HTTP/1.1); resp/resp_len mirror
@@ -29282,10 +29299,14 @@ static int tls_par_build_get(struct tls_pjob *j,
         req[n++] = *s;
     {
         /* the jar's Cookie header for this URL (Secure
-           cookies eligible: https by construction) */
+           cookies eligible: https by construction);
+           CORS-S1: suppressed per job credentials */
         static char ckh[1024];
-        int cl = cookie_header(j->cur, ckh,
-                               (int)sizeof(ckh)), k;
+        int cl, k;
+        g_ck_suppress = j->no_cookies;
+        cl = cookie_header(j->cur, ckh,
+                           (int)sizeof(ckh));
+        g_ck_suppress = 0;
         if (cl > 0 && n + cl + 12 < cap - 40) {
             for (s = "Cookie: "; *s; s++)
                 req[n++] = *s;
@@ -30574,6 +30595,14 @@ struct jsf_job {
     int st_left; /* chunked: data left, -1 = size line */
     int st_up;   /* upload loaded last reported */
     int st_up_done;
+    /* CORS-S1: cred_suppress keeps the cookie jar out
+       of this job both ways; cors_preflight refuses
+       redirect following; cors_blocked (the head failed
+       the CORS check in jsrun) suppresses the split's
+       cookie harvest */
+    int cred_suppress;
+    int cors_preflight;
+    int cors_blocked;
 };
 static struct jsf_job jsf_jobs[JSF_MAX];
 static u8 jsf_rx[JSF_MAX][NET_HTTP_CAP]
@@ -30663,10 +30692,14 @@ static void jsf_stream_scan(struct jsf_job *j,
         }
         if (status >= 300 && status < 400 &&
             j->hops < JSF_MAXHOPS &&
+            !j->cors_preflight &&
             jsf_head_location(b, hoff)) {
             j->st_nostream = 1; /* redirect hop: only
                                    the final response
-                                   streams */
+                                   streams (a CORS
+                                   preflight never
+                                   follows: its 3xx is
+                                   the final answer) */
             return;
         }
         j->st_head = 1;
@@ -30698,8 +30731,18 @@ static void jsf_stream_scan(struct jsf_job *j,
             n = (int)sizeof(hdrs) - 1;
         net_copy((u8 *)hdrs, b + s, n);
         hdrs[n] = 0;
-        js_net_head(j->id, status, hdrs, n,
-                    j->st_chunked ? -1 : j->st_cl);
+        if (!js_net_head(j->id, status, hdrs, n,
+                         j->st_chunked ? -1 : j->st_cl,
+                         j->cur)) {
+            /* CORS-S1: the head failed the CORS check
+               in jsrun - stop streaming body bytes to
+               script; completion ends the record as a
+               network error and the split harvests no
+               cookies */
+            j->cors_blocked = 1;
+            j->st_nostream = 1;
+            return;
+        }
     }
     if (j->st_nobody)
         return;
@@ -30867,10 +30910,12 @@ static void jsf_http_complete(struct jsf_job *j)
     jsf_stream_scan(j, c->rx, c->rx_len);
     net_copy(net_httpbuf, c->rx, c->rx_len);
     web_scopy(g_ck_ctx_url, j->cur, WEB_URL_MAX);
+    g_ck_suppress = j->cred_suppress || j->cors_blocked;
     st = web_split_response(c->rx_len, loc,
                             (int)sizeof(loc));
+    g_ck_suppress = 0;
     if (st >= 300 && st < 400 && loc[0] &&
-        j->hops < JSF_MAXHOPS &&
+        j->hops < JSF_MAXHOPS && !j->cors_preflight &&
         web_resolve(j->cur, loc, nxt) == 0) {
         char name[256];
         int port;
@@ -31178,6 +31223,7 @@ static void jsf_progress(struct jsf_job *j)
                the legacy GET / urlencoded-POST shapes);
                DNS-S3: the origin-form twin on the
                direct route */
+            g_ck_suppress = j->cred_suppress;
             j->req_len = j->via
                 ? web_build_req3_o(
                       j->cur, j->method, j->post, j->hdrs,
@@ -31187,6 +31233,7 @@ static void jsf_progress(struct jsf_job *j)
                       j->cur, j->method, j->post, j->hdrs,
                       j->ctype, j->body, j->blen, j->req,
                       (int)sizeof(j->req));
+            g_ck_suppress = 0;
             if (j->req_len < 0) {
                 jsf_fail(j, "why=toobig");
                 return;
@@ -31367,6 +31414,7 @@ static void jsf_tls_arm(struct jsf_job *j)
     tj->method = j->method;
     tj->hdrs = j->hdrs;
     tj->ctype = j->ctype;
+    tj->no_cookies = j->cred_suppress; /* CORS-S1 */
     tj->h2_stream = -1; /* HTTP2-S1 (memset left 0) */
     tj->resp_pool = -1;
 }
@@ -31446,8 +31494,10 @@ static int jsf_h3_try(struct jsf_job *j)
     web_scopy(g_req_extra_hdrs, j->hdrs,
               (int)sizeof(g_req_extra_hdrs));
     web_scopy(g_ck_ctx_url, j->cur, WEB_URL_MAX);
+    g_ck_suppress = j->cred_suppress;
     st = h3_fetch(j->cur, name, host, path, dst, alt_port,
                   loc, (int)sizeof(loc));
+    g_ck_suppress = 0;
     g_fetch_method = 0;
     g_fetch_body_len = 0;
     g_fetch_ctype[0] = 0;
@@ -31455,7 +31505,7 @@ static int jsf_h3_try(struct jsf_job *j)
     if (st == -3)
         return 0; /* TCP fallback, untouched */
     if (st >= 300 && st < 400 && loc[0] &&
-        j->hops < JSF_MAXHOPS &&
+        j->hops < JSF_MAXHOPS && !j->cors_preflight &&
         web_resolve(j->cur, loc, nxt) == 0) {
         if (st == 301 || st == 302 || st == 303) {
             j->post = 0;
@@ -31547,10 +31597,12 @@ static void jsf_https_complete(struct jsf_job *j)
     jsf_stream_scan(j, ps->resp, ps->resp_len);
     net_copy(net_httpbuf, ps->resp, ps->resp_len);
     web_scopy(g_ck_ctx_url, j->cur, WEB_URL_MAX);
+    g_ck_suppress = j->cred_suppress || j->cors_blocked;
     st = web_split_response(ps->resp_len, loc,
                             (int)sizeof(loc));
+    g_ck_suppress = 0;
     if (st >= 300 && st < 400 && loc[0] &&
-        j->hops < JSF_MAXHOPS &&
+        j->hops < JSF_MAXHOPS && !j->cors_preflight &&
         web_resolve(j->cur, loc, nxt) == 0) {
         if (st == 301 || st == 302 || st == 303) {
             j->post = 0; /* the browser downgrade rule */
@@ -31738,6 +31790,8 @@ static void jsf_start(struct jsf_job *j,
     j->st_up = -1;
     j->st_cl = -1;
     j->st_left = -1;
+    j->cred_suppress = d->cred;       /* CORS-S1 */
+    j->cors_preflight = d->preflight; /* CORS-S1 */
     jsf_marker("start", j->id, j->cur);
 }
 

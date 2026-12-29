@@ -352,6 +352,10 @@ class Handler(BaseHTTPRequestHandler):
             body = body.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", ctype)
+        # CORS-S1: script pages on the http origin fetch
+        # this fixture cross-origin (JSMIX/JSFETCH2)
+        self.send_header("Access-Control-Allow-Origin",
+                         "*")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -409,6 +413,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(
                     b"HTTP/1.1 200 OK\r\n"
                     b"Content-Type: text/plain\r\n"
+                    b"Access-Control-Allow-Origin: *\r\n"
                     b"X-Stream: slow\r\n"
                     b"Transfer-Encoding: chunked\r\n"
                     b"\r\n")

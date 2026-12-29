@@ -52650,6 +52650,304 @@ def main_csp():
     return rc
 
 
+
+def main_cors():
+    """CORS-S1: CORS cross-origin subset.
+
+    Single boot, proxy :8126 + site :8130, fresh disk.
+    Page origin http://127.0.0.1:8130, cross origin
+    http://localhost:8130 (same fixture server).
+    /cors.html: same-origin basic + Set-Cookie hidden,
+    simple star, expose-headers filter, blocked none/
+    wrong, preflight PUT, narrow preflight, redirecting
+    preflight, Max-Age cache, credentials include/star/
+    no-ACAC, same-origin mode, no-cors opaque + throw,
+    bad credentials enum, forbidden-header stripping.
+    /cors2.html: credentials omit vs default, same-origin
+    credentials cross-origin, XHR simple/preflight/
+    blocked/withCredentials both ways, redirect into
+    cross-origin ok/blocked, simple POST, JSON preflight.
+    Wire evidence: the site log's WEBTEST CORS hits
+    (preflight counts/order, blocked actuals absent).
+    /cors-demo.html tap runs the four headline cases.
+    Evidence: logs/parallel-cors-serial.log,
+    results/parallel-cors-{page,demo}.png.
+    """
+    tag = "parallel-cors"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "cors-s1",
+                        "cors-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=90):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+        from PIL import Image
+        return Image.open(os.path.join(
+            RESULTS, f"{name}.png")).convert("RGB")
+
+    def find_colour(img, rgb, tol=28, y0=380, y1=2350):
+        hits = []
+        for y in range(y0, y1, 6):
+            for x in range(40, 1040, 12):
+                r, g, b = img.getpixel((x, y))
+                if abs(r - rgb[0]) < tol and \
+                        abs(g - rgb[1]) < tol and \
+                        abs(b - rgb[2]) < tol:
+                    hits.append((x, y))
+        return hits
+
+    def tap_colour(rgb, what, scrolls=5):
+        for attempt in range(scrolls + 1):
+            img = shot("parallel-cors-scan")
+            hits = find_colour(img, rgb)
+            if hits:
+                top = min(y for _, y in hits)
+                cluster = [(x, y) for x, y in hits
+                           if y < top + 90]
+                cx = sum(h[0] for h in cluster) // \
+                    len(cluster)
+                cy = sum(h[1] for h in cluster) // \
+                    len(cluster)
+                qmp.tap(cx, cy)
+                return (cx, cy)
+            if attempt < scrolls:
+                qmp.drag(540, 1800, 540, 800)
+                time.sleep(0.6)
+        raise RuntimeError(f"{what} colour {rgb} not found")
+
+    def page(typed, title, prefix, wants):
+        off = nav(typed, title)
+        for w in wants:
+            if not wait_marker(
+                    off, f"UI JS log {prefix} {w}=ok", 90):
+                chunk = log_from(off)
+                fails = [ln for ln in chunk.splitlines()
+                         if f"UI JS log {prefix} " in ln]
+                raise RuntimeError(
+                    f"{prefix} {w}=ok missing: {fails}")
+        if not wait_marker(
+                off, f"UI JS log {prefix} done=ok", 60):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if prefix in ln or "cors " in ln]
+            raise RuntimeError(
+                f"{prefix} done missing: {fails[-10:]}")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if f"UI JS log {prefix} " in ln
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{prefix} failures: {fails}")
+        steps.append(f"{typed} {len(wants)} legs ok")
+        return off
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        steps.append("boot ok")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        page("127.0.0.1:8130/cors.html", "CORS Fixture",
+             "CORS",
+             ["same", "simple-star", "expose",
+              "blocked-none", "blocked-wrong", "preflight",
+              "preflight-narrow", "preflight-redir",
+              "preflight-cache", "cred-include",
+              "cred-star", "cred-noacac",
+              "mode-same-origin", "no-cors-opaque",
+              "no-cors-throw", "bad-credentials",
+              "forbidden-strip"])
+        img = shot("parallel-cors-page")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("green ok box missing")
+        steps.append("page shot + green box ok")
+
+        page("127.0.0.1:8130/cors2.html", "CORS Fixture 2",
+             "CORS2",
+             ["cred-omit", "cred-same-origin-cross",
+              "xhr-simple", "xhr-preflight", "xhr-blocked",
+              "xhr-wc-true", "xhr-wc-false",
+              "redir-cross-ok", "redir-cross-blocked",
+              "simple-post", "preflight-json"])
+
+        # wire evidence from the fixture log
+        with open(sitelog, errors="replace") as fh:
+            hits = [ln for ln in fh.read().splitlines()
+                    if "WEBTEST CORS " in ln]
+
+        def count(method, path):
+            return sum(1 for ln in hits
+                       if f"CORS {method} {path} " in ln)
+
+        def first_idx(method, path):
+            for i, ln in enumerate(hits):
+                if f"CORS {method} {path} " in ln:
+                    return i
+            return -1
+
+        wire = [
+            ("options-pre-1",
+             count("OPTIONS", "/cors-pre") == 1),
+            ("options-before-put",
+             0 <= first_idx("OPTIONS", "/cors-pre") <
+             first_idx("PUT", "/cors-pre")),
+            # fetch leg + XHR leg (cors2) both PUT here;
+            # the XHR one rides the preflight cache, so
+            # OPTIONS /cors-pre stays at one total
+            ("put-pre-2", count("PUT", "/cors-pre") == 2),
+            ("options-narrow-1",
+             count("OPTIONS", "/cors-pre-narrow") == 1),
+            ("put-narrow-0",
+             count("PUT", "/cors-pre-narrow") == 0),
+            ("options-redir-1",
+             count("OPTIONS", "/cors-pre-redir") == 1),
+            ("put-redir-0",
+             count("PUT", "/cors-pre-redir") == 0),
+            ("options-cache-1",
+             count("OPTIONS", "/cors-pre-cache") == 1),
+            ("put-cache-2",
+             count("PUT", "/cors-pre-cache") == 2),
+            ("mode-so-0",
+             count("GET", "/cors-mode-so") == 0),
+            ("options-simple-post-0",
+             count("OPTIONS", "/cors-simple-post") == 0),
+            ("options-pre-json-1",
+             count("OPTIONS", "/cors-pre-json") == 1),
+            ("post-pre-json-1",
+             count("POST", "/cors-pre-json") == 1),
+            ("options-pre-total-1",
+             count("OPTIONS", "/cors-pre") == 1),
+            ("origin-header",
+             any("origin=http://127.0.0.1:8130" in ln
+                 for ln in hits)),
+            ("no-evil-origin",
+             not any("evil.example" in ln for ln in hits)),
+            ("omit-no-cookie",
+             any("CORS GET /cors-same-echo " in ln and
+                 "cookie=-" in ln for ln in hits)),
+        ]
+        bad = [name for name, ok in wire if not ok]
+        if bad:
+            raise RuntimeError(f"wire checks failed: {bad}")
+        steps.append(f"wire checks {len(wire)} ok")
+
+        off = nav("127.0.0.1:8130/cors-demo.html",
+                  "CORS Demo")
+        if not wait_marker(off, "UI JS log DEMO ready=ok",
+                           60):
+            raise RuntimeError("demo ready missing")
+        tap_colour((200, 90, 0), "cors demo button")
+        if not wait_marker(off, "UI JS log DEMO cors=ok",
+                           90):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if "DEMO" in ln or "cors " in ln]
+            raise RuntimeError(f"demo run missing: {fails}")
+        img = shot("parallel-cors-demo")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("demo green box missing")
+        steps.append("demo tap + green box ok")
+        rc = 0
+    except Exception as exc:
+        print(f"FAIL cors: {exc}")
+        rc = 1
+    finally:
+        if qemu:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    for st in steps:
+        print(f"CORS {st}")
+    print(f"RESULT cors rc={rc}")
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -52980,6 +53278,8 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "all":
         sys.exit(main_all(sys.argv[2] if len(sys.argv) > 2
                            else "parallel-p4s1"))
+    if len(sys.argv) > 1 and sys.argv[1] == "cors":
+        sys.exit(main_cors())
     if len(sys.argv) > 1 and sys.argv[1] == "settings":
         sys.exit(main_settings())
     sys.exit(main())

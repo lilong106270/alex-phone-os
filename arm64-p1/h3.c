@@ -583,30 +583,35 @@ static void origin_on_request(void *ctx, struct q_conn *c,
     if (!strcmp(path, "/hello")) {
         static const char body[] = "hello h3\n";
         q_h3_respond(&H.origin, sid, 200,
-                     "content-type: text/plain\n",
+                     "content-type: text/plain\n"
+                     "access-control-allow-origin: *\n",
                      (const u8 *)body, sizeof(body) - 1, 1);
     } else if (!strcmp(path, "/echo")) {
         int blen = 0;
         const u8 *body = q_h3_request_body(&H.origin, sid,
                                            &blen);
         q_h3_respond(&H.origin, sid, 200,
-                     "content-type: application/octet-stream\n",
+                     "content-type: application/octet-stream\n"
+                     "access-control-allow-origin: *\n",
                      body, blen, 1);
     } else if (!strcmp(path, "/big")) {
         static u8 big[12000];
         memset(big, 'x', sizeof big);
         q_h3_respond(&H.origin, sid, 200,
-                     "content-type: text/plain\n",
+                     "content-type: text/plain\n"
+                     "access-control-allow-origin: *\n",
                      big, (int)sizeof big, 1);
     } else if (!strcmp(path, "/multi")) {
         static const char body[] = "multi h3\n";
         q_h3_respond(&H.origin, sid, 200,
-                     "content-type: text/plain\n",
+                     "content-type: text/plain\n"
+                     "access-control-allow-origin: *\n",
                      (const u8 *)body, sizeof(body) - 1, 1);
     } else {
         static const char body[] = "not found\n";
         q_h3_respond(&H.origin, sid, 404,
-                     "content-type: text/plain\n",
+                     "content-type: text/plain\n"
+                     "access-control-allow-origin: *\n",
                      (const u8 *)body, sizeof(body) - 1, 1);
     }
 }

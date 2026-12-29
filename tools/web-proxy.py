@@ -519,6 +519,9 @@ class Handler(BaseHTTPRequestHandler):
         total = sum(len(p) for p in pieces)
         head = ("HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/plain\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Access-Control-Expose-Headers: "
+                "X-Stream\r\n"
                 "X-Stream: slow\r\n")
         if chunked:
             head += "Transfer-Encoding: chunked\r\n"
@@ -590,6 +593,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(
                 "Content-Security-Policy-Report-Only",
                 hdrs["content-security-policy-report-only"])
+        # CORS-S1: CORS answer headers ride along -
+        # dropping them here would silently disarm CORS
+        # on the http path (https terminates in the
+        # guest), the CSP-S1定罪 shape exactly
+        for k, v in hdrs.items():
+            if k.startswith("access-control-"):
+                self.send_header(k, v)
         for sc in hdrs.get("set-cookie", []):
             self.send_header("Set-Cookie", sc)
         # FETCH-S1: script-readable response headers
