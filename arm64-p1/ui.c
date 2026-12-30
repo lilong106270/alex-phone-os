@@ -23,6 +23,7 @@ typedef unsigned long u64;
 #include "houdini.h" /* HOUDINI-S1 */
 #include "codecs.h" /* CODECS-S1 */
 #include "csp.h" /* CSP-S1 */
+#include "coopcoep.h" /* COOPCOEP-S1 */
 
 #define UI_W 1080
 #define UI_H 2400
@@ -24244,6 +24245,12 @@ static char g_ck_ctx_url[WEB_URL_MAX];
    is single-threaded and every arm window covers one
    synchronous build/split, restored right after. */
 static int g_ck_suppress;
+/* COOPCOEP-S1: credentialless cookie omission for
+   the iframe/worker host-fetch paths */
+void ui_ck_suppress_set(int v)
+{
+    g_ck_suppress = v;
+}
 
 static void ck_url_host(const char *url, char *out, int cap)
 {
@@ -46241,6 +46248,10 @@ static void web_video_fetch_poster(int idx)
         return;
     }
     web_scopy(cur, M->poster_url, WEB_URL_MAX);
+    /* COOPCOEP-S1: credentialless omits cookies on
+       cross-origin no-cors loads */
+    g_ck_suppress = coop_credentialless() &&
+                    coop_url_cross_origin(cur);
     for (;;) {
         st = web_fetch_once(cur, loc, (int)sizeof(loc));
         if (st >= 300 && st < 400 && loc[0] &&
@@ -46252,8 +46263,16 @@ static void web_video_fetch_poster(int idx)
         }
         break;
     }
+    g_ck_suppress = 0;
     if (st != 200)
         return;
+    /* COOPCOEP-S1: CORP / COEP response gate */
+    if (!coop_subresource_allow("image", cur,
+                                g_resp_hdrs,
+                                g_resp_hdrs_len)) {
+        M->pw = -1;
+        return;
+    }
     if (g_http_len >= 2 &&
         (u8)g_http_body[0] == 0xFF &&
         (u8)g_http_body[1] == 0xD8) {
@@ -47124,6 +47143,13 @@ static void web_video_fetch_one(int idx)
         web_media_fail(idx, M->status);
         return;
     }
+    /* COOPCOEP-S1: CORP / COEP response gate */
+    if (!coop_subresource_allow("video", M->url,
+                                g_resp_hdrs,
+                                g_resp_hdrs_len)) {
+        web_media_fail(idx, 0);
+        return;
+    }
     M->bytes = web_dl_bytes(idx);
     web_video_demux_prefix(idx);
     web_media_stream_marker(
@@ -47347,6 +47373,13 @@ static void web_media_fetch_one(int idx)
                                 WEB_STREAM_FIRST);
     if (rc < 0) {
         web_media_fail(idx, M->status);
+        return;
+    }
+    /* COOPCOEP-S1: CORP / COEP response gate */
+    if (!coop_subresource_allow("audio", M->url,
+                                g_resp_hdrs,
+                                g_resp_hdrs_len)) {
+        web_media_fail(idx, 0);
         return;
     }
     M->bytes = web_dl_bytes(idx);
@@ -49486,7 +49519,16 @@ static void tls_img_done(struct tls_pjob *j)
     struct web_imgrec *rec = &web_imgrecs[j->idx];
     rec->status = j->status;
     rec->bytes = (j->status == 200) ? g_http_len : 0;
-    if (j->status == 200)
+    /* COOPCOEP-S1: CORP / COEP response gate (the
+       split just landed, g_resp_hdrs is this job's) */
+    if (j->status == 200 &&
+        !coop_subresource_allow("image", j->cur,
+                                g_resp_hdrs,
+                                g_resp_hdrs_len)) {
+        rec->bytes = 0;
+        im->state = 2;
+        im->rc = 0;
+    } else if (j->status == 200)
         web_img_decode(im, rec);
     else {
         im->state = 2;
@@ -49519,7 +49561,15 @@ static void web_img_fetch_serial(int idx)
     }
     rec->status = st;
     rec->bytes = (st == 200) ? g_http_len : 0;
-    if (st == 200)
+    /* COOPCOEP-S1: CORP / COEP response gate */
+    if (st == 200 &&
+        !coop_subresource_allow("image", cur,
+                                g_resp_hdrs,
+                                g_resp_hdrs_len)) {
+        rec->bytes = 0;
+        im->state = 2;
+        im->rc = 0;
+    } else if (st == 200)
         web_img_decode(im, rec);
     else {
         im->state = 2;
@@ -49607,7 +49657,15 @@ static int web_pjob_complete(struct web_pjob *j)
     }
     rec->status = st;
     rec->bytes = (st == 200) ? g_http_len : 0;
-    if (st == 200)
+    /* COOPCOEP-S1: CORP / COEP response gate */
+    if (st == 200 &&
+        !coop_subresource_allow("image", j->cur,
+                                g_resp_hdrs,
+                                g_resp_hdrs_len)) {
+        rec->bytes = 0;
+        im->state = 2;
+        im->rc = 0;
+    } else if (st == 200)
         web_img_decode(im, rec);
     else {
         im->state = 2;
@@ -49914,6 +49972,11 @@ static int web_par_fetch(void)
                     /* DNS-S3: the request form follows
                        the route - origin form direct,
                        absolute form to the proxy */
+                    /* COOPCOEP-S1: credentialless
+                       omits cookies cross-origin */
+                    g_ck_suppress =
+                        coop_credentialless() &&
+                        coop_url_cross_origin(j->cur);
                     j->req_len = j->via
                         ? web_build_req_o(
                               j->cur, j->req,
@@ -49921,6 +49984,7 @@ static int web_par_fetch(void)
                         : web_build_req(
                               j->cur, j->req,
                               (int)sizeof(j->req));
+                    g_ck_suppress = 0;
                     j->req_seq = c->snd_nxt;
                     tcp_xsend(c, j->req_seq,
                               (const u8 *)j->req,
@@ -50089,6 +50153,10 @@ static void web_fetch_images(void)
                           WEB_URL_MAX);
                 j->idx = i;
                 j->hops = 0;
+                /* COOPCOEP-S1: credentialless */
+                j->no_cookies =
+                    coop_credentialless() &&
+                    coop_url_cross_origin(j->cur);
             }
         if (nj)
             tlspeak = tls_par_run(tls_img_jobs, nj,
@@ -70188,7 +70256,13 @@ static void tls_css_done(struct tls_pjob *j)
 {
     struct web_extcss *e = &web_extcss_tab[j->idx];
     e->status = j->status;
-    if (j->status == 200) {
+    /* COOPCOEP-S1: CORP / COEP response gate */
+    if (j->status == 200 &&
+        !coop_subresource_allow("style", j->cur,
+                                g_resp_hdrs,
+                                g_resp_hdrs_len)) {
+        e->state = 2;
+    } else if (j->status == 200) {
         if (web_css_store(e))
             g_tls_css_any = 1;
     } else {
@@ -70229,9 +70303,16 @@ static int web_css_load(void)
                 web_scopy(j->cur, e->url, WEB_URL_MAX);
                 j->idx = i;
                 j->hops = 0;
+                /* COOPCOEP-S1: credentialless */
+                j->no_cookies =
+                    coop_credentialless() &&
+                    coop_url_cross_origin(j->cur);
                 continue;
             }
             web_scopy(nxt, e->url, WEB_URL_MAX);
+            /* COOPCOEP-S1: credentialless */
+            g_ck_suppress = coop_credentialless() &&
+                            coop_url_cross_origin(nxt);
             for (;;) {
                 st = web_fetch_once(nxt, loc,
                                     (int)sizeof(loc));
@@ -70244,8 +70325,15 @@ static int web_css_load(void)
                 }
                 break;
             }
+            g_ck_suppress = 0;
             e->status = st;
-            if (st == 200) {
+            /* COOPCOEP-S1: CORP / COEP gate */
+            if (st == 200 &&
+                !coop_subresource_allow(
+                    "style", nxt, g_resp_hdrs,
+                    g_resp_hdrs_len)) {
+                e->state = 2;
+            } else if (st == 200) {
                 if (web_css_store(e))
                     any = 1;
             } else {
@@ -71330,6 +71418,9 @@ static void web_load_m(const char *url, int method,
            g_resp_hdrs still holds the document response
            (SW-synthesized included) at this point */
         csp_page_begin(cur, g_resp_hdrs, g_resp_hdrs_len);
+        /* COOPCOEP-S1: COOP/COEP install with it */
+        coop_page_begin(cur, g_resp_hdrs,
+                        g_resp_hdrs_len);
         web_parse(g_http_body, g_http_len);
         /* CSS-S3: fetch external stylesheets and re-lay the
            page out with their rules in document order */
@@ -71530,6 +71621,7 @@ static void web_load_m(const char *url, int method,
         }
     } else if (st > 0) {
         csp_page_begin(cur, "", 0);
+        coop_page_begin(cur, "", 0);
         web_set_err_status(st);
     } else if (st == -2) {
         /* TLS-S1: honest per-class failure text (the
@@ -71590,7 +71682,14 @@ static void tls_js_done(struct tls_pjob *j)
     web_script_st[j->idx] = j->status;
     web_script_bl[j->idx] =
         (j->status == 200) ? g_http_len : 0;
-    if (j->status == 200)
+    /* COOPCOEP-S1: CORP / COEP response gate */
+    if (j->status == 200 &&
+        !coop_subresource_allow("script", j->cur,
+                                g_resp_hdrs,
+                                g_resp_hdrs_len)) {
+        web_script_bl[j->idx] = 0;
+        sc->state = 2;
+    } else if (j->status == 200)
         web_script_store(sc);
     else
         sc->state = 2;
@@ -71610,7 +71709,9 @@ static int web_js_load(void)
             if (!dom_nodes[i].dead &&
                 s_eq(dom_nodes[i].tag, "iframe"))
                 break;
-        if (i >= g_dom_nnodes && !csp_has_policy())
+        if (i >= g_dom_nnodes && !csp_has_policy() &&
+            !coop_isolated() &&
+            coop_coep_mode() == COEP_NONE)
             return 0;
     }
     for (i = 0; i < g_web_nscripts; i++) {
@@ -71635,9 +71736,15 @@ static int web_js_load(void)
             web_scopy(j->cur, sc->url, WEB_URL_MAX);
             j->idx = i;
             j->hops = 0;
+            /* COOPCOEP-S1: credentialless */
+            j->no_cookies = coop_credentialless() &&
+                            coop_url_cross_origin(j->cur);
             continue;
         }
         web_scopy(nxt, sc->url, WEB_URL_MAX);
+        /* COOPCOEP-S1: credentialless */
+        g_ck_suppress = coop_credentialless() &&
+                        coop_url_cross_origin(nxt);
         for (;;) {
             st = web_fetch_once(nxt, loc, (int)sizeof(loc));
             if (st >= 300 && st < 400 && loc[0] && hops < 3 &&
@@ -71648,9 +71755,17 @@ static int web_js_load(void)
             }
             break;
         }
+        g_ck_suppress = 0;
         web_script_st[i] = st;
         web_script_bl[i] = (st == 200) ? g_http_len : 0;
-        if (st == 200)
+        /* COOPCOEP-S1: CORP / COEP response gate */
+        if (st == 200 &&
+            !coop_subresource_allow("script", nxt,
+                                    g_resp_hdrs,
+                                    g_resp_hdrs_len)) {
+            web_script_bl[i] = 0;
+            sc->state = 2;
+        } else if (st == 200)
             web_script_store(sc);
         else
             sc->state = 2;

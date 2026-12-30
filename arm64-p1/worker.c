@@ -52,6 +52,8 @@
 #include <stdio.h>
 #include "quickjs.h"
 #include "csp.h" /* CSP-S1 */
+#include "coopcoep.h" /* COOPCOEP-S1 */
+extern void ui_ck_suppress_set(int v);
 
 extern void *malloc(size_t);
 extern void *calloc(size_t, size_t);
@@ -1009,6 +1011,20 @@ static JSValue wk_sab_wrap(JSContext *ctx,
     JS_FreeValue(ctx, ctor);
     JS_FreeValue(ctx, glob);
     return v;
+}
+/* COOPCOEP-S1: our SAB object is a plain ArrayBuffer
+   class instance over registry-managed shared backing,
+   so the native SharedArrayBuffer.prototype byteLength
+   getter (class-checked) throws on it. The ctor gets a
+   fresh prototype with this getter instead. */
+static JSValue wk_sab_bytelen(JSContext *ctx,
+                              JSValueConst t, int magic)
+{
+    size_t len = 0;
+    (void)magic;
+    if (!JS_GetArrayBuffer(ctx, &len, t))
+        return JS_EXCEPTION;
+    return JS_NewInt64(ctx, (int64_t)len);
 }
 static JSValue wk_sab_ctor(JSContext *ctx, JSValueConst t,
                            int argc, JSValueConst *argv)
@@ -2041,10 +2057,22 @@ static int wk_fetch_script(const char *url, char **out,
             wk_scopy(final_url, url, final_cap);
         return wk_blob_url_lookup(url, out, out_len);
     }
+    /* COOPCOEP-S1: credentialless omits cookies */
+    ui_ck_suppress_set(coop_credentialless() &&
+                       coop_url_cross_origin(url));
     rc = sw_host_net_fetch(url, "GET", 0, 0, 0, 0, &status,
                            hdrs, sizeof hdrs, &hlen, &body,
                            &blen, final_url, final_cap);
+    ui_ck_suppress_set(0);
     if (rc != 0 || status < 200 || status >= 300) {
+        free(body);
+        return -1;
+    }
+    /* COOPCOEP-S1: CORP / COEP response gate */
+    if (!coop_subresource_allow(
+            "worker",
+            final_url && final_url[0] ? final_url : url,
+            hdrs, hlen)) {
         free(body);
         return -1;
     }
@@ -3812,40 +3840,54 @@ static void wk_install_common(JSContext *ctx, JSRuntime *rt,
     ctor = JS_NewCFunction2(ctx, wk_sab_ctor,
                             "SharedArrayBuffer", 1,
                             JS_CFUNC_constructor, 0);
-    /* WASM-S2 already installed a SharedArrayBuffer on
-       the page: adopt its prototype object so WASM
-       shared-memory buffers stay instanceof
-       SharedArrayBuffer under our ctor (and vice versa) */
+    /* Fresh prototype (COOPCOEP-S1): adopting the
+       native SAB prototype made sab.byteLength throw
+       (its getter class-checks JS_CLASS_SHARED_ARRAY_
+       BUFFER; our object is a plain ArrayBuffer over
+       shared backing). WASM shared-memory buffers get
+       this same prototype via wk_sab_wrap, so
+       instanceof SharedArrayBuffer still holds. */
     {
-        JSValue old = JS_GetPropertyStr(
-            ctx, glob, "SharedArrayBuffer");
-        proto = JS_IsObject(old)
-                    ? JS_GetPropertyStr(ctx, old,
-                                        "prototype")
-                    : JS_UNDEFINED;
-        JS_FreeValue(ctx, old);
-        if (!JS_IsObject(proto)) {
-            JS_FreeValue(ctx, proto);
-            proto = JS_NewObject(ctx);
-            {
-                JSValue ab = JS_GetPropertyStr(
-                    ctx, glob, "ArrayBuffer");
-                ab_proto = JS_GetPropertyStr(
-                    ctx, ab, "prototype");
-                JS_SetPrototype(ctx, proto, ab_proto);
-                JS_FreeValue(ctx, ab_proto);
-                JS_FreeValue(ctx, ab);
-            }
-        }
+        JSValue ab, at;
+        proto = JS_NewObject(ctx);
+        ab = JS_GetPropertyStr(ctx, glob, "ArrayBuffer");
+        ab_proto = JS_GetPropertyStr(ctx, ab, "prototype");
+        JS_SetPrototype(ctx, proto, ab_proto);
+        JS_FreeValue(ctx, ab_proto);
+        JS_FreeValue(ctx, ab);
+        at = JS_NewAtom(ctx, "byteLength");
+        JS_DefinePropertyGetSet(
+            ctx, proto, at,
+            JS_NewCFunctionMagic(
+                ctx, (JSCFunctionMagic *)wk_sab_bytelen,
+                "get byteLength", 0,
+                JS_CFUNC_getter_magic, 0),
+            JS_UNDEFINED, JS_PROP_CONFIGURABLE);
+        JS_FreeAtom(ctx, at);
     }
     JS_SetPropertyStr(ctx, ctor, "prototype",
                       JS_DupValue(ctx, proto));
     JS_SetPropertyStr(ctx, proto, "constructor",
                       JS_DupValue(ctx, ctor));
-    JS_SetPropertyStr(ctx, glob, "SharedArrayBuffer", ctor);
+    /* COOPCOEP-S1: SAB only for isolated agents.
+       The page realm installs unconditionally here
+       and coop_install removes it when the document
+       is not isolated; a worker realm inherits the
+       page state directly. */
+    if (!is_worker || coop_isolated())
+        JS_SetPropertyStr(ctx, glob,
+                          "SharedArrayBuffer", ctor);
+    else {
+        JSAtom at = JS_NewAtom(ctx,
+                               "SharedArrayBuffer");
+        JS_DeleteProperty(ctx, glob, at, 0);
+        JS_FreeAtom(ctx, at);
+        JS_FreeValue(ctx, ctor);
+    }
     JS_FreeValue(ctx, proto);
     JS_SetPropertyStr(ctx, glob, "crossOriginIsolated",
-                      JS_NewBool(ctx, 1));
+                      JS_NewBool(ctx,
+                                 coop_isolated()));
     /* Atomics: single-agent wait/notify semantics */
     {
         static const char shim[] =
@@ -3866,10 +3908,14 @@ static void wk_install_common(JSContext *ctx, JSRuntime *rt,
             "throw new TypeError('Atomics.wait would block "
             "the single-threaded agent');"
             "return 'timed-out';};"
-            "if(typeof Atomics!=='undefined'){"
-            "Atomics.wait=waitFn;"
-            "Atomics.notify=function(){return 0;};"
-            "}else{"
+            /* COOPCOEP-S1: always install the JS Atomics
+               shim. Our SharedArrayBuffer wraps a plain
+               ArrayBuffer object (shared backing managed
+               by the wk registry), so native Atomics
+               rejects it ("SharedArrayBuffer object
+               expected"); single-agent semantics are
+               stated, and the shim covers every op. */
+            "{"
             "var chk=function(ta,i){"
             "if(!ArrayBuffer.isView(ta)||ta instanceof "
             "DataView||ta instanceof Float32Array||"

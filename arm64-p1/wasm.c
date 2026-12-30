@@ -24,6 +24,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "quickjs.h"
+#include "coopcoep.h" /* COOPCOEP-S1 */
 #include "wasmcore.h"
 
 extern unsigned long long js_host_millis(void);
@@ -896,6 +897,12 @@ static JSValue wasm_memory_ctor(JSContext *ctx,
     {
         int is_shared = JS_ToBool(ctx, shared);
         JS_FreeValue(ctx, shared);
+        /* COOPCOEP-S1: shared memory needs isolation */
+        if (is_shared && !coop_isolated())
+            return JS_ThrowTypeError(
+                ctx,
+                "shared memory requires "
+                "cross-origin isolation");
         if (is_shared && !has_max)
             return JS_ThrowTypeError(
                 ctx, "shared memory must have a maximum");

@@ -48656,6 +48656,73 @@ TT_ENFORCE_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8
 TT_DEFAULT_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>TT Default</title>\n<style>\n  body { font-family: sans-serif; margin: 0; }\n  h1 { font-size: 36px; height: 50px; margin: 0; }\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  #log { font-size: 28px; }\n</style></head>\n<body>\n<h1>TT Default</h1>\n<div id="ok"></div>\n<div id="host">orig</div>\n<div id="log">log</div>\n<script>\nfunction leg(name, ok, detail) {\n  console.log("TTD " + name + "=" + (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nfunction $(id) { return document.getElementById(id); }\nfunction throwsType(fn) {\n  try { fn(); return false; }\n  catch (e) { return e.name === "TypeError"; }\n}\nvar ok = true;\nvar seenSink = "";\nvar pol = trustedTypes.createPolicy("default", {\n  createHTML: function (s, sink) {\n    seenSink = sink || "";\n    return s.replace(/evil/g, "safe");\n  },\n  createScript: function (s) { return s; },\n  createScriptURL: function (s) { return s; }\n});\nok = leg("default-policy",\n  trustedTypes.defaultPolicy === pol) && ok;\n$("host").innerHTML = "<p>evil plan</p>";\nok = leg("default-convert",\n  $("host").textContent.indexOf("safe plan") >= 0 &&\n  $("host").textContent.indexOf("evil") < 0,\n  $("host").textContent) && ok;\nok = leg("default-sink-name",\n  seenSink.indexOf("innerHTML") >= 0, seenSink) && ok;\nok = leg("default-eval", eval("40+2") === 42) && ok;\nvar sc = document.createElement("script");\nsc.src = "/tt-ext.js";\nok = leg("default-script-url",\n  sc.getAttribute("src") === "/tt-ext.js") && ok;\nok = leg("default-dup", throwsType(function () {\n  trustedTypes.createPolicy("default", {});\n})) && ok;\nif (ok) $("ok").className = "good";\n$("log").textContent = "ttd done";\nconsole.log("TTD done=" + (ok ? "ok" : "FAIL"));\n</script>\n</body>\n</html>\n'
 TT_REPORT_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>TT Report</title>\n<style>\n  body { font-family: sans-serif; margin: 0; }\n  h1 { font-size: 36px; height: 50px; margin: 0; }\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  #log { font-size: 28px; }\n</style></head>\n<body>\n<h1>TT Report</h1>\n<div id="ok"></div>\n<div id="host">orig</div>\n<div id="log">log</div>\n<script>\nfunction leg(name, ok, detail) {\n  console.log("TTR " + name + "=" + (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nfunction $(id) { return document.getElementById(id); }\nvar vio = [];\ndocument.addEventListener("securitypolicyviolation",\n  function (e) {\n    vio.push(e);\n    console.log("TTR vio " + e.effectiveDirective +\n                " " + e.disposition);\n  });\nvar ok = true;\n$("host").innerHTML = "<p>reported but allowed</p>";\nok = leg("inner-allowed",\n  $("host").textContent.indexOf("allowed") >= 0) && ok;\nok = leg("eval-allowed", eval("40+2") === 42) && ok;\nsetTimeout(function () {\n  var vioOk = vio.length >= 2;\n  for (var i = 0; i < vio.length; i++) {\n    if (vio[i].effectiveDirective !==\n          "require-trusted-types-for" ||\n        vio[i].disposition !== "report")\n      vioOk = false;\n  }\n  ok = leg("violation-event", vioOk,\n           "n=" + vio.length) && ok;\n  if (ok) $("ok").className = "good";\n  $("log").textContent = "ttr done vio=" + vio.length;\n  console.log("TTR done=" + (ok ? "ok" : "FAIL"));\n}, 700);\n</script>\n</body>\n</html>\n'
 TT_DEMO_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>TT Demo</title>\n<style>\n  body { font-family: sans-serif; margin: 0; }\n  h1 { font-size: 44px; height: 70px; margin: 0;\n       background-color: rgb(60, 60, 60);\n       color: rgb(255,255,255); }\n  #try { display: block; width: 700px; height: 140px;\n         font-size: 40px; background-color: rgb(200, 90, 0);\n         color: rgb(255,255,255); }\n  #log { font-size: 36px; height: 300px;\n         background-color: rgb(255, 245, 200); }\n  #host { font-size: 36px; height: 160px;\n          background-color: rgb(220, 240, 255); }\n  #ok { width: 240px; height: 80px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n</style></head>\n<body>\n<h1>Trusted Types Demo</h1>\n<div id="ok"></div>\n<button id="try">Try unsafe then safe</button>\n<div id="log">policy: require trusted types</div>\n<div id="host">host</div>\n<script>\nvar pol = trustedTypes.createPolicy("demopol", {\n  createHTML: function (s) { return s; }\n});\ndocument.getElementById("try").addEventListener(\n  "click", function () {\n    var lines = [];\n    try {\n      document.getElementById("host").innerHTML =\n        "<p onclick=\\"x()\\">raw string</p>";\n      lines.push("string innerHTML: allowed");\n    } catch (e) {\n      lines.push("string innerHTML: blocked (" +\n                 e.name + ")");\n    }\n    document.getElementById("host").setHTML(\n      "<p onclick=\\"x()\\">sanitized <b>markup</b></p>" +\n      "<script>window.__pwn=1</" + "script>");\n    lines.push("setHTML: cleaned, script dropped");\n    document.getElementById("host").innerHTML =\n      pol.createHTML("<p>trusted markup</p>");\n    lines.push("policy createHTML: allowed");\n    document.getElementById("log").textContent =\n      lines.join(" | ");\n    document.getElementById("ok").className = "good";\n    console.log("DEMO tt=ok");\n  });\nconsole.log("DEMO ready=ok");\n</script>\n</body>\n</html>\n'
+# COOPCOEP-S1 fixtures (source in state/coopcoep-s1/)
+XISO_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>XISO Fixture</title>\n<style>\n  body { font-family: sans-serif; margin: 0; }\n  h1 { font-size: 36px; height: 50px; margin: 0; }\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  #log { font-size: 28px; }\n</style></head>\n<body>\n<h1>XISO Fixture</h1>\n<div id="ok"></div>\n<div id="log">log</div>\n<script>\nfunction leg(name, ok, detail) {\n  console.log("XISO " + name + "=" + (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nvar X = "http://localhost:8130";\nvar ok = true;\nok = leg("not-isolated",\n  window.crossOriginIsolated === false,\n  "" + window.crossOriginIsolated) && ok;\nok = leg("sab-absent",\n  typeof SharedArrayBuffer === "undefined",\n  typeof SharedArrayBuffer) && ok;\nok = leg("atomics-present",\n  typeof Atomics === "object" &&\n  typeof Atomics.wait === "function") && ok;\nvar sharedThrew = "";\ntry {\n  new WebAssembly.Memory({ initial: 1, maximum: 1,\n                           shared: true });\n} catch (e) { sharedThrew = e.name; }\nok = leg("wasm-shared-blocked",\n  sharedThrew === "TypeError", sharedThrew) && ok;\nok = leg("opener-null", window.opener === null) && ok;\nvar p1 = window.open("/xiso-child.html", "pop1");\nok = leg("open-same",\n  !!p1 && p1.opener === window && p1.closed === false &&\n  p1.name === "pop1" &&\n  p1.location.href.indexOf("xiso-child") >= 0,\n  p1 && p1.location.href) && ok;\nvar p1b = window.open("/xiso-child-corp.html", "pop1");\nok = leg("open-reuse", p1b === p1 &&\n  p1.location.href.indexOf("xiso-child-corp") >= 0) && ok;\nvar p2 = window.open(X + "/xiso-child.html", "_blank");\nok = leg("open-cross-kept",\n  !!p2 && p2.opener === window,\n  "" + (p2 && p2.opener === window)) && ok;\nvar p3 = window.open(X + "/xiso-child.html", "_blank",\n                     "noopener");\nok = leg("open-noopener-null", p3 === null) && ok;\nvar p4 = window.open(X + "/xiso-child.html", "_blank",\n                     "noreferrer,width=400");\nok = leg("open-noreferrer-null", p4 === null) && ok;\np2.close();\nok = leg("open-close", p2.closed === true &&\n  p2.opener === null) && ok;\nif (ok) document.getElementById("ok").className = "good";\ndocument.getElementById("log").textContent = "xiso done";\nconsole.log("XISO done=" + (ok ? "ok" : "FAIL"));\n</script>\n</body>\n</html>\n'
+XISO_ISO_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>XISO Isolated</title>\n<link rel="stylesheet" href="http://localhost:8130/xiso-style.css">\n<link rel="stylesheet" href="http://localhost:8130/xiso-style-corp.css">\n<style>\n  body { font-family: sans-serif; margin: 0; }\n  h1 { font-size: 36px; height: 50px; margin: 0; }\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  #log { font-size: 28px; }\n  iframe { display: block; width: 600px; height: 90px; }\n  img { width: 40px; height: 40px; }\n</style></head>\n<body>\n<h1>XISO Isolated</h1>\n<div id="ok"></div>\n<div id="styled" class="xiso-red">styled</div>\n<img src="/xiso-img.png">\n<img src="http://localhost:8130/xiso-img.png">\n<img src="http://localhost:8130/xiso-img-corp.png">\n<img src="http://localhost:8130/xiso-img-corp-so.png">\n<img src="http://localhost:8130/xiso-img-acao.png">\n<iframe id="fr-same" src="/xiso-child.html"></iframe>\n<iframe id="fr-blocked" src="http://localhost:8130/xiso-child.html"></iframe>\n<iframe id="fr-coep" src="http://localhost:8130/xiso-child-coep.html"></iframe>\n<iframe id="fr-corp" src="http://localhost:8130/xiso-child-corp.html"></iframe>\n<div id="log">log</div>\n<script src="http://localhost:8130/xiso-script.js"></script>\n<script src="http://localhost:8130/xiso-script-corp.js"></script>\n<script>\nfunction leg(name, ok, detail) {\n  console.log("XISOI " + name + "=" + (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nvar X = "http://localhost:8130";\nvar ok = true;\nok = leg("isolated", window.crossOriginIsolated === true,\n  "" + window.crossOriginIsolated) && ok;\nvar sab = null, sabOk = false;\ntry {\n  sab = new SharedArrayBuffer(64);\n  var ia = new Int32Array(sab);\n  Atomics.store(ia, 0, 7);\n  var _l1 = Atomics.load(ia, 0);\n  var _ad = Atomics.add(ia, 0, 1);\n  var _l2 = Atomics.load(ia, 0);\n  sabOk = sab.byteLength === 64 && _l1 === 7 &&\n    _ad === 7 && _l2 === 8;\n  window.__sabD = sab.byteLength + "/" + ia[0] + "/" +\n    _l1 + "/" + _ad + "/" + _l2;\n} catch (e) { sabOk = false; window.__sabD = "" + e; }\nok = leg("sab", sabOk, window.__sabD) && ok;\nvar waitOk = false, waitDetail = "";\ntry {\n  var ia2 = new Int32Array(sab);\n  var r1 = Atomics.wait(ia2, 0, 99, 0);\n  var r2 = Atomics.wait(ia2, 0, 8, 10);\n  var threw = "";\n  try { Atomics.wait(ia2, 0, 8); }\n  catch (e) { threw = e.name; }\n  waitOk = r1 === "not-equal" && r2 === "timed-out" &&\n           threw === "TypeError";\n  waitDetail = r1 + "/" + r2 + "/" + threw;\n} catch (e) { waitDetail = "" + e; }\nok = leg("atomics-wait", waitOk, waitDetail) && ok;\nvar memOk = false, memDetail = "";\ntry {\n  var mem = new WebAssembly.Memory({ initial: 1,\n    maximum: 1, shared: true });\n  memOk = mem.buffer.byteLength === 65536 &&\n    mem.buffer instanceof SharedArrayBuffer;\n  memDetail = "" + mem.buffer.byteLength;\n} catch (e) { memDetail = "" + e; }\nok = leg("wasm-shared", memOk, memDetail) && ok;\nok = leg("script-blocked",\n  typeof window.__xisoScript === "undefined",\n  "" + window.__xisoScript) && ok;\nok = leg("script-corp",\n  window.__xisoScriptCorp === 1,\n  "" + window.__xisoScriptCorp) && ok;\nvar col = "";\ntry {\n  col = getComputedStyle(\n    document.getElementById("styled")).color;\n} catch (e) { col = "" + e; }\nok = leg("style-corp", col.indexOf("255") >= 0, col) && ok;\nfunction frameIso(id) {\n  var f = document.getElementById(id);\n  return f && f.contentWindow &&\n    f.contentWindow.crossOriginIsolated;\n}\nok = leg("frame-same-isolated",\n  frameIso("fr-same") === true,\n  "" + frameIso("fr-same")) && ok;\nok = leg("frame-blocked",\n  frameIso("fr-blocked") === false,\n  "" + frameIso("fr-blocked")) && ok;\nok = leg("frame-coep-isolated",\n  frameIso("fr-coep") === true,\n  "" + frameIso("fr-coep")) && ok;\nok = leg("frame-corp-not-isolated",\n  frameIso("fr-corp") === false,\n  "" + frameIso("fr-corp")) && ok;\nvar pop = window.open(X + "/xiso-child.html", "_blank");\nvar hrefThrew = "";\ntry { var h = pop.location.href; }\ncatch (e) { hrefThrew = e.name; }\nvar navOk = true;\ntry { pop.location.href = X + "/xiso-child-corp.html"; }\ncatch (e) { navOk = false; }\nok = leg("popup-severed",\n  !!pop && pop.opener === null && pop.closed === false &&\n  hrefThrew === "SecurityError" && navOk,\n  hrefThrew) && ok;\nvar popSame = window.open("/xiso-child.html", "_blank");\nok = leg("popup-same-kept",\n  !!popSame && popSame.opener === window) && ok;\nvar chain = Promise.resolve();\nfunction step(fn) {\n  chain = chain.then(fn).catch(function (e) {\n    ok = leg("step-throw", false,\n             e && e.message ? e.message : "" + e) && ok;\n  });\n}\nstep(function () {\n  var src = "self.postMessage([self.crossOriginIsolated," +\n            "typeof SharedArrayBuffer]);";\n  var w = new Worker(URL.createObjectURL(\n    new Blob([src], { type: "text/javascript" })));\n  return new Promise(function (resolve) {\n    w.onmessage = function (e) {\n      ok = leg("worker-isolated",\n        e.data[0] === true &&\n        e.data[1] === "function",\n        JSON.stringify(e.data)) && ok;\n      resolve();\n    };\n    w.onerror = function () {\n      ok = leg("worker-isolated", false, "error") && ok;\n      resolve();\n    };\n    setTimeout(resolve, 4000);\n  });\n});\nstep(function () {\n  return fetch(X + "/xiso-fetch", { mode: "no-cors" })\n    .then(function (r) {\n      ok = leg("fetch-nocors-blocked", false,\n               "resolved " + r.type) && ok;\n    }, function (e) {\n      ok = leg("fetch-nocors-blocked",\n               e && e.name === "TypeError",\n               "" + (e && e.name)) && ok;\n    });\n});\nstep(function () {\n  return fetch(X + "/xiso-fetch-corp", { mode: "no-cors" })\n    .then(function (r) {\n      ok = leg("fetch-nocors-corp",\n               r.type === "opaque", r.type) && ok;\n    }, function (e) {\n      ok = leg("fetch-nocors-corp", false,\n               "" + (e && e.name)) && ok;\n    });\n});\nstep(function () {\n  return fetch(X + "/xiso-fetch-acao")\n    .then(function (r) { return r.text(); })\n    .then(function (t) {\n      ok = leg("fetch-cors-acao",\n               t.indexOf("xiso-fetch-ok") >= 0, t) && ok;\n    });\n});\nstep(function () {\n  return new Promise(function (resolve) {\n    setTimeout(resolve, 600);\n  }).then(function () {\n    return fetch("/xiso-report-count");\n  }).then(function (r) { return r.text(); })\n    .then(function (t) {\n      var n = parseInt(t, 10);\n      ok = leg("reports", n > 0, "count=" + t) && ok;\n    });\n});\nchain.then(function () {\n  if (ok) document.getElementById("ok").className = "good";\n  document.getElementById("log").textContent = "xiso-iso done";\n  console.log("XISOI done=" + (ok ? "ok" : "FAIL"));\n});\n</script>\n</body>\n</html>\n'
+XISO_CRED_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>XISO Credentialless</title>\n<style>\n  body { font-family: sans-serif; margin: 0; }\n  h1 { font-size: 36px; height: 50px; margin: 0; }\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  #log { font-size: 28px; }\n  img { width: 40px; height: 40px; }\n</style></head>\n<body>\n<h1>XISO Credentialless</h1>\n<div id="ok"></div>\n<img src="http://localhost:8130/xiso-img.png">\n<img src="http://localhost:8130/xiso-img-cookie.png">\n<iframe id="fr" src="http://localhost:8130/xiso-child.html"\n        style="display:block;width:600px;height:90px"></iframe>\n<div id="log">log</div>\n<script>\nfunction leg(name, ok, detail) {\n  console.log("XISOC " + name + "=" + (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nvar X = "http://localhost:8130";\nvar ok = true;\nok = leg("isolated", window.crossOriginIsolated === true,\n  "" + window.crossOriginIsolated) && ok;\nok = leg("sab", typeof SharedArrayBuffer === "function",\n  typeof SharedArrayBuffer) && ok;\nvar chain = Promise.resolve();\nfunction step(fn) {\n  chain = chain.then(fn).catch(function (e) {\n    ok = leg("step-throw", false,\n             e && e.message ? e.message : "" + e) && ok;\n  });\n}\n/* plant a cookie on the cross origin first */\nstep(function () {\n  return fetch(X + "/xiso-set-cookie",\n               { credentials: "include" })\n    .then(function (r) { return r.text(); })\n    .then(function (t) {\n      ok = leg("set-cookie",\n               t.indexOf("xiso-set-ok") >= 0, t) && ok;\n    });\n});\n/* credentialless no-cors: loads without CORP opt-in,\n   and the planted cookie must not ride (site log) */\nstep(function () {\n  return fetch(X + "/xiso-echo-cookie", { mode: "no-cors" })\n    .then(function (r) {\n      ok = leg("fetch-credentialless",\n               r.type === "opaque", r.type) && ok;\n    }, function (e) {\n      ok = leg("fetch-credentialless", false,\n               "" + (e && e.name)) && ok;\n    });\n});\nchain.then(function () {\n  if (ok) document.getElementById("ok").className = "good";\n  document.getElementById("log").textContent = "xiso-cred done";\n  console.log("XISOC done=" + (ok ? "ok" : "FAIL"));\n});\n</script>\n</body>\n</html>\n'
+XISO_RO_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>XISO Report Only</title>\n<style>\n  body { font-family: sans-serif; margin: 0; }\n  h1 { font-size: 36px; height: 50px; margin: 0; }\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  #log { font-size: 28px; }\n  img { width: 40px; height: 40px; }\n</style></head>\n<body>\n<h1>XISO Report Only</h1>\n<div id="ok"></div>\n<img src="http://localhost:8130/xiso-img.png">\n<div id="log">log</div>\n<script>\nfunction leg(name, ok, detail) {\n  console.log("XISOR " + name + "=" + (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nvar X = "http://localhost:8130";\nvar ok = true;\nok = leg("not-isolated",\n  window.crossOriginIsolated === false,\n  "" + window.crossOriginIsolated) && ok;\nok = leg("sab-absent",\n  typeof SharedArrayBuffer === "undefined") && ok;\nvar pop = window.open(X + "/xiso-child.html", "_blank");\nok = leg("popup-not-severed",\n  !!pop && pop.opener === window) && ok;\nfetch(X + "/xiso-fetch", { mode: "no-cors" })\n  .then(function (r) {\n    ok = leg("fetch-allowed", r.type === "opaque",\n             r.type) && ok;\n    return new Promise(function (resolve) {\n      setTimeout(resolve, 600);\n    });\n  })\n  .then(function () { return fetch("/xiso-report-count"); })\n  .then(function (r) { return r.text(); })\n  .then(function (t) {\n    var n = parseInt(t, 10);\n    ok = leg("reports", n > 0, "count=" + t) && ok;\n    if (ok) document.getElementById("ok").className = "good";\n    document.getElementById("log").textContent = "xiso-ro done";\n    console.log("XISOR done=" + (ok ? "ok" : "FAIL"));\n  })\n  .catch(function (e) {\n    ok = leg("fetch-allowed", false,\n             "" + (e && e.name)) && ok;\n    console.log("XISOR done=FAIL");\n  });\n</script>\n</body>\n</html>\n'
+XISO_ALLOWPOP_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>XISO Allow Popups</title>\n<style>\n  body { font-family: sans-serif; margin: 0; }\n  h1 { font-size: 36px; height: 50px; margin: 0; }\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  #log { font-size: 28px; }\n</style></head>\n<body>\n<h1>XISO Allow Popups</h1>\n<div id="ok"></div>\n<div id="log">log</div>\n<script>\nfunction leg(name, ok, detail) {\n  console.log("XISOA " + name + "=" + (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nvar X = "http://localhost:8130";\nvar ok = true;\nok = leg("not-isolated",\n  window.crossOriginIsolated === false,\n  "" + window.crossOriginIsolated) && ok;\nok = leg("sab-absent",\n  typeof SharedArrayBuffer === "undefined") && ok;\nvar pop = window.open(X + "/xiso-child.html", "_blank");\nok = leg("popup-kept", !!pop && pop.opener === window) && ok;\nif (ok) document.getElementById("ok").className = "good";\ndocument.getElementById("log").textContent = "xiso-allowpop done";\nconsole.log("XISOA done=" + (ok ? "ok" : "FAIL"));\n</script>\n</body>\n</html>\n'
+XISO_CORP_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>XISO CORP</title>\n<style>\n  body { font-family: sans-serif; margin: 0; }\n  h1 { font-size: 36px; height: 50px; margin: 0; }\n  #ok { width: 200px; height: 60px; background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  #log { font-size: 28px; }\n  img { width: 40px; height: 40px; }\n</style></head>\n<body>\n<h1>XISO CORP</h1>\n<div id="ok"></div>\n<img src="http://localhost:8130/xiso-img.png">\n<img src="http://localhost:8130/xiso-img-corp.png">\n<img src="http://localhost:8130/xiso-img-corp-so.png">\n<img src="http://localhost:8130/xiso-img-corp-ss.png">\n<div id="log">log</div>\n<script>\nfunction leg(name, ok, detail) {\n  console.log("XISOP " + name + "=" + (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nvar ok = true;\nok = leg("not-isolated",\n  window.crossOriginIsolated === false) && ok;\nif (ok) document.getElementById("ok").className = "good";\ndocument.getElementById("log").textContent = "xiso-corp done";\nconsole.log("XISOP done=" + (ok ? "ok" : "FAIL"));\n</script>\n</body>\n</html>\n'
+XISO_DEMO_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>XISO Demo</title>\n<style>\n  body { font-family: sans-serif; margin: 0; }\n  h1 { font-size: 44px; height: 70px; margin: 0;\n       background-color: rgb(60, 60, 60);\n       color: rgb(255,255,255); }\n  #try { display: block; width: 700px; height: 140px;\n         font-size: 40px; background-color: rgb(200, 90, 0);\n         color: rgb(255,255,255); }\n  #log { font-size: 34px; height: 420px;\n         background-color: rgb(255, 245, 200); }\n  #ok { width: 240px; height: 80px;\n        background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  img { width: 60px; height: 60px; }\n</style></head>\n<body>\n<h1>Cross-Origin Isolation Demo</h1>\n<div id="ok"></div>\n<button id="try">Run isolation checks</button>\n<img src="http://localhost:8130/xiso-img.png">\n<img src="http://localhost:8130/xiso-img-corp.png">\n<div id="log">COOP same-origin + COEP require-corp</div>\n<script>\nvar X = "http://localhost:8130";\ndocument.getElementById("try").addEventListener(\n  "click", function () {\n    var lines = [];\n    lines.push("crossOriginIsolated=" +\n               window.crossOriginIsolated);\n    var sab = new SharedArrayBuffer(64);\n    var ia = new Int32Array(sab);\n    Atomics.store(ia, 0, 42);\n    lines.push("SharedArrayBuffer ok, Atomics=" +\n               Atomics.load(ia, 0));\n    var pop = window.open(X + "/xiso-child.html",\n                          "_blank");\n    lines.push("cross-origin popup opener=" +\n               (pop.opener === null ? "severed"\n                                    : "kept"));\n    fetch(X + "/xiso-fetch", { mode: "no-cors" })\n      .then(function () {\n        lines.push("no-cors fetch without CORP: ran (bad)");\n        show();\n      }, function () {\n        lines.push("no-cors fetch without CORP: blocked");\n        return fetch(X + "/xiso-fetch-corp",\n                     { mode: "no-cors" });\n      })\n      .then(function (r) {\n        if (r) lines.push("no-cors fetch with CORP: " +\n                          r.type);\n        show();\n        document.getElementById("ok").className = "good";\n        console.log("DEMO xiso=ok " + lines.join("; "));\n      })\n      .catch(function (e) {\n        lines.push("error " + (e && e.name));\n        show();\n        console.log("DEMO xiso=FAIL " + lines.join("; "));\n      });\n    function show() {\n      document.getElementById("log").textContent =\n        lines.join(" | ");\n    }\n    console.log("DEMO tried");\n  });\nconsole.log("DEMO ready=ok");\n</script>\n</body>\n</html>\n'
+XISO_CHILD_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8"><title>XISO Child</title></head>\n<body><h1>XISO Child</h1>\n<script>console.log("XISOCHILD isolated=" + window.crossOriginIsolated);</script>\n</body>\n</html>\n'
+XISO_REPORTS = [0]
+# per-route extra response headers (multi-header
+# generalization of CSP_HEADERS)
+ROUTE_HEADERS = {
+    "/xiso-iso.html": [
+        ("Cross-Origin-Opener-Policy",
+         'same-origin; report-to="xiso"'),
+        ("Cross-Origin-Embedder-Policy",
+         'require-corp; report-to="xiso"'),
+        ("Reporting-Endpoints",
+         'xiso="/xiso-report"'),
+    ],
+    "/xiso-cred.html": [
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+        ("Cross-Origin-Embedder-Policy",
+         "credentialless"),
+    ],
+    "/xiso-ro.html": [
+        ("Cross-Origin-Opener-Policy-Report-Only",
+         'same-origin; report-to="xiso"'),
+        ("Cross-Origin-Embedder-Policy-Report-Only",
+         'require-corp; report-to="xiso"'),
+        ("Reporting-Endpoints",
+         'xiso="/xiso-report"'),
+    ],
+    "/xiso-allowpop.html": [
+        ("Cross-Origin-Opener-Policy",
+         "same-origin-allow-popups"),
+        ("Cross-Origin-Embedder-Policy",
+         "require-corp"),
+    ],
+    "/xiso-demo.html": [
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+        ("Cross-Origin-Embedder-Policy",
+         "require-corp"),
+    ],
+    "/xiso-child-coep.html": [
+        ("Cross-Origin-Embedder-Policy",
+         "require-corp"),
+    ],
+    "/xiso-child-corp.html": [
+        ("Cross-Origin-Resource-Policy",
+         "cross-origin"),
+    ],
+    # WORKER-S1 / WASM-S2 pages use SharedArrayBuffer,
+    # which COOPCOEP-S1 gates on isolation: serve them
+    # isolated so the feature stays exercised honestly
+    "/worker.html": [
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+        ("Cross-Origin-Embedder-Policy",
+         "require-corp"),
+    ],
+    "/wasm2.html": [
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+        ("Cross-Origin-Embedder-Policy",
+         "require-corp"),
+    ],
+}
 ROUTES = {
     "/": (200, INDEX),
     "/media.html": (200, MEDIA),
@@ -48879,6 +48946,16 @@ ROUTES = {
     "/tt-default.html": (200, TT_DEFAULT_PAGE),
     "/tt-report.html": (200, TT_REPORT_PAGE),
     "/tt-demo.html": (200, TT_DEMO_PAGE),
+    "/xiso.html": (200, XISO_PAGE),
+    "/xiso-iso.html": (200, XISO_ISO_PAGE),
+    "/xiso-cred.html": (200, XISO_CRED_PAGE),
+    "/xiso-ro.html": (200, XISO_RO_PAGE),
+    "/xiso-allowpop.html": (200, XISO_ALLOWPOP_PAGE),
+    "/xiso-corp.html": (200, XISO_CORP_PAGE),
+    "/xiso-demo.html": (200, XISO_DEMO_PAGE),
+    "/xiso-child.html": (200, XISO_CHILD_PAGE),
+    "/xiso-child-coep.html": (200, XISO_CHILD_PAGE),
+    "/xiso-child-corp.html": (200, XISO_CHILD_PAGE),
     "/sel-demo.html": (200, SEL_DEMO_PAGE),
     "/input-demo.html": (200, INPUT_DEMO_PAGE),
     "/a11y-demo.html": (200, A11Y_DEMO_PAGE),
@@ -49386,10 +49463,136 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _xiso(self, path):
+        """COOPCOEP-S1 subresource fixtures: CORP /
+        ACAO variants; cookie-bearing paths log the
+        Cookie header as wire evidence."""
+        png = PAR_PNGS[0]
+        table = {
+            "/xiso-img.png": (png, "image/png", []),
+            "/xiso-img-corp.png": (
+                png, "image/png",
+                [("Cross-Origin-Resource-Policy",
+                  "cross-origin")]),
+            "/xiso-img-corp-so.png": (
+                png, "image/png",
+                [("Cross-Origin-Resource-Policy",
+                  "same-origin")]),
+            "/xiso-img-corp-ss.png": (
+                png, "image/png",
+                [("Cross-Origin-Resource-Policy",
+                  "same-site")]),
+            "/xiso-img-acao.png": (
+                png, "image/png",
+                [("Access-Control-Allow-Origin",
+                  "*")]),
+            "/xiso-img-cookie.png": (
+                png, "image/png", []),
+            "/xiso-script.js": (
+                b"window.__xisoScript = 1;\n",
+                "application/javascript", []),
+            "/xiso-script-corp.js": (
+                b"window.__xisoScriptCorp = 1;\n",
+                "application/javascript",
+                [("Cross-Origin-Resource-Policy",
+                  "cross-origin")]),
+            "/xiso-style.css": (
+                b".xiso-red { color: rgb(0, 0, 255); }"
+                b"\n",
+                "text/css", []),
+            "/xiso-style-corp.css": (
+                b".xiso-red { color: rgb(255, 0, 0); }"
+                b"\n",
+                "text/css",
+                [("Cross-Origin-Resource-Policy",
+                  "cross-origin")]),
+            "/xiso-fetch": (
+                b"xiso-fetch-ok\n", "text/plain", []),
+            "/xiso-fetch-corp": (
+                b"xiso-fetch-ok\n", "text/plain",
+                [("Cross-Origin-Resource-Policy",
+                  "cross-origin")]),
+            "/xiso-fetch-acao": (
+                b"xiso-fetch-ok\n", "text/plain",
+                [("Access-Control-Allow-Origin",
+                  "*")]),
+            "/xiso-echo-cookie": (
+                ("cookie=" +
+                 (self.headers.get("Cookie") or "-") +
+                 "\n").encode(),
+                "text/plain",
+                [("Cross-Origin-Resource-Policy",
+                  "cross-origin")]),
+        }
+        if path == "/xiso-set-cookie":
+            origin = self.headers.get("Origin") or "*"
+            body = b"xiso-set-ok\n"
+            self._log_ck(200)
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "text/plain")
+            self.send_header(
+                "Access-Control-Allow-Origin", origin)
+            self.send_header(
+                "Access-Control-Allow-Credentials",
+                "true")
+            self.send_header("Set-Cookie",
+                             "xisoc=1; Path=/")
+            self.send_header("Content-Length",
+                             str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        body, ctype, extra = table[path]
+        if "cookie" in path:
+            self._log_ck(200)
+        else:
+            self._log(200)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        for k, v in extra:
+            self.send_header(k, v)
+        self.send_header("Content-Length",
+                         str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         path = self.path.split("?")[0]
         if path.startswith("/cors-") and not path.endswith(".html"):
             self._cors(path)
+            return
+        if path.startswith("/xiso-") and \
+                not path.endswith(".html") and \
+                path != "/xiso-report-count":
+            self._xiso(path)
+            return
+        if path == "/xiso-report-count":
+            self._log(200)
+            raw = str(XISO_REPORTS[0]).encode()
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "text/plain")
+            self.send_header("Content-Length",
+                             str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path in ROUTE_HEADERS and path in ROUTES:
+            # COOPCOEP-S1: per-route header set
+            status, body = ROUTES[path]
+            raw = body.encode("utf-8")
+            self._log(status)
+            self.send_response(status)
+            self.send_header(
+                "Content-Type",
+                "text/html; charset=utf-8")
+            for hname, hval in ROUTE_HEADERS[path]:
+                self.send_header(hname, hval)
+            self.send_header("Content-Length",
+                             str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
             return
         if path == "/csp-report-count":
             # CSP-S1: report-uri POST tally
@@ -50015,6 +50218,18 @@ class Handler(BaseHTTPRequestHandler):
             self._log_post(200, "canvas2-png %d" % len(body))
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+        if path == "/xiso-report":
+            # COOPCOEP-S1: Reporting API sink
+            XISO_REPORTS[0] += 1
+            self._log_post(200, "xiso-report " +
+                           body[:400])
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "text/plain")
             self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"ok")

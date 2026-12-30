@@ -53213,6 +53213,316 @@ def main_tt():
     return rc
 
 
+def main_coopcoep():
+    """COOPCOEP-S1: cross-origin isolation subset.
+
+    Single boot, proxy :8126 + site :8130, fresh disk.
+    /xiso.html (no policy): not isolated, SAB absent,
+    Atomics present, wasm shared memory refused,
+    opener null, window.open same/cross kept, named
+    reuse, noopener/noreferrer null, close.
+    /xiso-iso.html (COOP same-origin + COEP
+    require-corp + Reporting-Endpoints): isolated,
+    SAB + Atomics.wait, wasm shared memory, worker
+    realm isolation, cross script/style/img/iframe/
+    fetch blocked without CORP, allowed with CORP or
+    ACAO, CORP same-origin blocked, same-origin and
+    COEP child frames isolated, CORP-only child not,
+    cross popup severed, reports posted.
+    /xiso-cred.html (credentialless): isolated, cross
+    img loads without CORP, planted cookie does not
+    ride the no-cors fetch (site log evidence).
+    /xiso-ro.html (report-only): not isolated, loads
+    allowed, popup kept, reports posted.
+    /xiso-allowpop.html: not isolated, popup kept.
+    /xiso-corp.html (CORP alone): same-origin and
+    same-site CORP block cross-site embeds.
+    /xiso-demo.html tap runs the checks.
+    Evidence: logs/parallel-coopcoep-serial.log,
+    results/parallel-coopcoep-{page,demo}.png.
+    """
+    tag = "parallel-coopcoep"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "coopcoep-s1",
+                        "coopcoep-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=90):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+        from PIL import Image
+        return Image.open(os.path.join(
+            RESULTS, f"{name}.png")).convert("RGB")
+
+    def find_colour(img, rgb, tol=28, y0=380, y1=2350):
+        hits = []
+        for y in range(y0, y1, 6):
+            for x in range(40, 1040, 12):
+                r, g, b = img.getpixel((x, y))
+                if abs(r - rgb[0]) < tol and \
+                        abs(g - rgb[1]) < tol and \
+                        abs(b - rgb[2]) < tol:
+                    hits.append((x, y))
+        return hits
+
+    def tap_colour(rgb, what, scrolls=5):
+        for attempt in range(scrolls + 1):
+            img = shot("parallel-coopcoep-scan")
+            hits = find_colour(img, rgb)
+            if hits:
+                top = min(y for _, y in hits)
+                cluster = [(x, y) for x, y in hits
+                           if y < top + 90]
+                cx = sum(h[0] for h in cluster) // \
+                    len(cluster)
+                cy = sum(h[1] for h in cluster) // \
+                    len(cluster)
+                qmp.tap(cx, cy)
+                return (cx, cy)
+            if attempt < scrolls:
+                qmp.drag(540, 1800, 540, 800)
+                time.sleep(0.6)
+        raise RuntimeError(f"{what} colour {rgb} not found")
+
+    def page(typed, title, prefix, wants, serial=()):
+        off = nav(typed, title)
+        for w in wants:
+            if not wait_marker(
+                    off, f"UI JS log {prefix} {w}=ok", 90):
+                chunk = log_from(off)
+                fails = [ln for ln in chunk.splitlines()
+                         if f"UI JS log {prefix} " in ln]
+                raise RuntimeError(
+                    f"{prefix} {w}=ok missing: {fails}")
+        if not wait_marker(
+                off, f"UI JS log {prefix} done=ok", 60):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if prefix in ln or "COOP" in ln
+                     or "COEP" in ln or "CORP" in ln]
+            raise RuntimeError(
+                f"{prefix} done missing: {fails[-12:]}")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if f"UI JS log {prefix} " in ln
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{prefix} failures: {fails}")
+        for needle in serial:
+            if needle not in chunk:
+                raise RuntimeError(
+                    f"{prefix} serial missing {needle!r}")
+        steps.append(f"{typed} {len(wants)} legs ok")
+        return off
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        steps.append("boot ok")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        page("127.0.0.1:8130/xiso.html", "XISO Fixture",
+             "XISO",
+             ["not-isolated", "sab-absent",
+              "atomics-present", "wasm-shared-blocked",
+              "opener-null", "open-same", "open-reuse",
+              "open-cross-kept", "open-noopener-null",
+              "open-noreferrer-null", "open-close"])
+
+        page("127.0.0.1:8130/xiso-iso.html",
+             "XISO Isolated", "XISOI",
+             ["isolated", "sab", "atomics-wait",
+              "wasm-shared", "script-blocked",
+              "script-corp", "style-corp",
+              "frame-same-isolated", "frame-blocked",
+              "frame-coep-isolated",
+              "frame-corp-not-isolated",
+              "popup-severed", "popup-same-kept",
+              "worker-isolated",
+              "fetch-nocors-blocked",
+              "fetch-nocors-corp", "fetch-cors-acao",
+              "reports"],
+             serial=[
+                 "COOPCOEP policy coop=same-origin",
+                 "isolated=1",
+                 "COEP blocked kind=image "
+                 "url=http://localhost:8130/xiso-img.png",
+                 "CORP blocked kind=image "
+                 "url=http://localhost:8130/"
+                 "xiso-img-corp-so.png",
+                 "COEP blocked kind=script",
+                 "COEP blocked kind=style",
+                 "COEP blocked kind=iframe",
+                 "COEP blocked kind=fetch",
+                 "COOP severed",
+                 "COOPCOEP report-sent type=coep",
+                 "UI WEB img url=http://localhost:8130/"
+                 "xiso-img-corp.png",
+             ])
+        img = shot("parallel-coopcoep-page")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("green ok box missing")
+        steps.append("page shot + green box ok")
+
+        page("127.0.0.1:8130/xiso-cred.html",
+             "XISO Credentialless", "XISOC",
+             ["isolated", "sab", "set-cookie",
+              "fetch-credentialless"],
+             serial=["isolated=1"])
+        # wire evidence: the planted cookie must not
+        # ride the credentialless no-cors fetch
+        with open(sitelog) as fh:
+            site = fh.read()
+        echo = [ln for ln in site.splitlines()
+                if "xiso-echo-cookie" in ln]
+        if not echo or any("xisoc=" in ln for ln in echo):
+            raise RuntimeError(
+                f"credentialless cookie rode: {echo}")
+        steps.append("credentialless cookie omitted "
+                     "(site log)")
+
+        page("127.0.0.1:8130/xiso-ro.html",
+             "XISO Report Only", "XISOR",
+             ["not-isolated", "sab-absent",
+              "popup-not-severed", "fetch-allowed",
+              "reports"],
+             serial=["COEP report kind=image",
+                     "COOP report"])
+
+        page("127.0.0.1:8130/xiso-allowpop.html",
+             "XISO Allow Popups", "XISOA",
+             ["not-isolated", "sab-absent",
+              "popup-kept"])
+
+        page("127.0.0.1:8130/xiso-corp.html",
+             "XISO CORP", "XISOP",
+             ["not-isolated"],
+             serial=[
+                 "CORP blocked kind=image "
+                 "url=http://localhost:8130/"
+                 "xiso-img-corp-so.png",
+                 "CORP blocked kind=image "
+                 "url=http://localhost:8130/"
+                 "xiso-img-corp-ss.png",
+             ])
+
+        off = nav("127.0.0.1:8130/xiso-demo.html",
+                  "XISO Demo")
+        if not wait_marker(off, "UI JS log DEMO ready=ok",
+                           60):
+            raise RuntimeError("demo ready missing")
+        tap_colour((200, 90, 0), "xiso demo button")
+        if not wait_marker(off, "UI JS log DEMO xiso=ok",
+                           90):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if "DEMO" in ln or "COOP" in ln
+                     or "COEP" in ln]
+            raise RuntimeError(f"demo run missing: {fails}")
+        img = shot("parallel-coopcoep-demo")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("demo green box missing")
+        steps.append("demo tap + green box ok")
+        rc = 0
+    except Exception as exc:
+        print(f"FAIL coopcoep: {exc}")
+        rc = 1
+    finally:
+        if qemu:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    for st in steps:
+        print(f"COOPCOEP {st}")
+    print(f"RESULT coopcoep rc={rc}")
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -53547,6 +53857,8 @@ if __name__ == "__main__":
         sys.exit(main_cors())
     if len(sys.argv) > 1 and sys.argv[1] == "tt":
         sys.exit(main_tt())
+    if len(sys.argv) > 1 and sys.argv[1] == "coopcoep":
+        sys.exit(main_coopcoep())
     if len(sys.argv) > 1 and sys.argv[1] == "settings":
         sys.exit(main_settings())
     sys.exit(main())

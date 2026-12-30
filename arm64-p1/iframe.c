@@ -78,6 +78,8 @@
 #include <stdlib.h>
 #include "quickjs.h"
 #include "csp.h" /* CSP-S1 */
+#include "coopcoep.h" /* COOPCOEP-S1 */
+extern void ui_ck_suppress_set(int v);
 
 typedef unsigned long long u64;
 typedef unsigned char u8;
@@ -165,6 +167,7 @@ struct if_listener {
 struct frame_state {
     int host, root, loaded, nav_pending;
     int load_queued, error_queued;
+    int isolated; /* COOPCOEP-S1 child isolation */
     int scroll_x, scroll_y;
     char url[512];
     char origin[320];
@@ -1652,6 +1655,17 @@ static void install_fwd_props(JSContext *ctx, JSValue win)
         def_getset(ctx, win, g_fwd_names[i], fwd_get, 0,
                    i);
 }
+/* COOPCOEP-S1: child crossOriginIsolated truth */
+static JSValue win_isolated_get(JSContext *ctx,
+                                JSValueConst t,
+                                int magic)
+{
+    (void)t;
+    if (magic < 0 || magic >= IF_MAX)
+        return JS_FALSE;
+    return JS_NewBool(ctx,
+                      g_if.fr[magic].isolated);
+}
 static void build_frame_objects(int idx)
 {
     JSContext *ctx = g_if.ctx;
@@ -1682,6 +1696,8 @@ static void build_frame_objects(int idx)
         def_getset(ctx, win, "name", win_name_get, win_name_set, idx);
         def_getset(ctx, win, "length", win_length_get, 0, idx);
         def_getset(ctx, win, "closed", win_closed_get, 0, idx);
+        def_getset(ctx, win, "crossOriginIsolated",
+                   win_isolated_get, 0, idx);
         def_getset(ctx, win, "innerWidth", win_dim_get, 0, idx * 2);
         def_getset(ctx, win, "innerHeight", win_dim_get, 0, idx * 2 + 1);
         def_getset(ctx, win, "outerWidth", win_dim_get, 0, idx * 2);
@@ -2193,6 +2209,11 @@ static void load_frame(int idx, const char *url_override,
                       (int)sizeof final_url);
                 goto frame_done;
             }
+            /* COOPCOEP-S1: credentialless omits
+               cookies on cross-origin frames */
+            ui_ck_suppress_set(
+                coop_credentialless() &&
+                coop_url_cross_origin(abs));
             rc = sw_host_net_fetch(
                 abs, method ? method : "GET", 0, body, blen,
                 body ? "application/x-www-form-urlencoded"
@@ -2200,6 +2221,7 @@ static void load_frame(int idx, const char *url_override,
                 &status, hdrs, (int)sizeof hdrs, &hlen,
                 &body_out, &out_len, final_url,
                 (int)sizeof final_url);
+            ui_ck_suppress_set(0);
             /* CSP-S1: keep the child response headers
                for frame-ancestors + child policy */
             if (hlen > 0) {
@@ -2212,6 +2234,22 @@ static void load_frame(int idx, const char *url_override,
             }
             if (rc == 0 && status >= 200 && status < 400 &&
                 body_out &&
+                !coop_frame_allow(
+                    final_url[0] ? final_url : abs,
+                    child_hdrs, child_hlen,
+                    &F->isolated)) {
+                /* COOPCOEP-S1: CORP / parent COEP
+                   refused the embedding */
+                fetch_failed = 1;
+                html = (char *)malloc(512);
+                if (html)
+                    snprintf(html, 512,
+                             "<p>frame load failed</p>");
+                if (!final_url[0])
+                    scopy(final_url, abs,
+                          (int)sizeof final_url);
+            } else if (rc == 0 && status >= 200 &&
+                       status < 400 && body_out &&
                 !csp_check_frame_ancestors(
                     child_hdrs, child_hlen,
                     final_url[0] ? final_url : abs,
@@ -2249,6 +2287,8 @@ static void load_frame(int idx, const char *url_override,
     }
 frame_done:
     scopy(F->url, final_url, (int)sizeof F->url);
+    if (inherit_origin)
+        F->isolated = coop_isolated();
     if (inherit_origin)
         scopy(F->origin, g_if.page_origin,
               (int)sizeof F->origin);

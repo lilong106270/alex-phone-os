@@ -593,6 +593,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(
                 "Content-Security-Policy-Report-Only",
                 hdrs["content-security-policy-report-only"])
+        # COOPCOEP-S1: isolation headers ride along -
+        # dropping them here would silently disarm
+        # COOP/COEP/CORP on the http path (https
+        # terminates in the guest), the CSP-S1 shape
+        for k in ("cross-origin-opener-policy",
+                  "cross-origin-opener-policy-"
+                  "report-only",
+                  "cross-origin-embedder-policy",
+                  "cross-origin-embedder-policy-"
+                  "report-only",
+                  "cross-origin-resource-policy",
+                  "reporting-endpoints",
+                  "report-to"):
+            if k in hdrs:
+                self.send_header(k, hdrs[k])
         # CORS-S1: CORS answer headers ride along -
         # dropping them here would silently disarm CORS
         # on the http path (https terminates in the
