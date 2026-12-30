@@ -24,6 +24,7 @@ typedef unsigned long u64;
 #include "codecs.h" /* CODECS-S1 */
 #include "csp.h" /* CSP-S1 */
 #include "coopcoep.h" /* COOPCOEP-S1 */
+#include "pna.h" /* PNA-S1 */
 
 #define UI_W 1080
 #define UI_H 2400
@@ -39453,6 +39454,11 @@ static int css_import_register(const char *resolved,
     if (e->state == 0 &&
         !csp_allow_url(CSPD_STYLE, resolved))
         e->state = 2;
+    /* PNA-S1: a more-private @import target is
+       refused before any request */
+    if (e->state == 0 &&
+        !pna_allow_subresource("style-import", resolved))
+        e->state = 2;
     return g_web_nextcss_tab++;
 }
 
@@ -46243,7 +46249,9 @@ static void web_video_fetch_poster(int idx)
     if (!M->poster_url[0] || M->vslot < 0 || M->pw > 0)
         return;
     /* CSP-S1: poster rides img-src */
-    if (!csp_allow_url(CSPD_IMG, M->poster_url)) {
+    if (!csp_allow_url(CSPD_IMG, M->poster_url) ||
+        !pna_allow_subresource("poster",
+                               M->poster_url)) {
         M->pw = -1; /* do not retry/report again */
         return;
     }
@@ -47125,7 +47133,8 @@ static void web_video_fetch_one(int idx)
     /* CSP-S1: media-src (poster rides img-src inside
        web_video_fetch_poster) */
     if (M->state == 1 && M->url[0] && !M->mse_id &&
-        !csp_allow_url(CSPD_MEDIA, M->url)) {
+        (!csp_allow_url(CSPD_MEDIA, M->url) ||
+         !pna_allow_subresource("media", M->url))) {
         web_media_fail(idx, 0);
         return;
     }
@@ -47360,7 +47369,8 @@ static void web_media_fetch_one(int idx)
     if (M->state != 1 || !M->url[0] || M->mse_id)
         return;
     /* CSP-S1: media-src */
-    if (!csp_allow_url(CSPD_MEDIA, M->url)) {
+    if (!csp_allow_url(CSPD_MEDIA, M->url) ||
+        !pna_allow_subresource("media", M->url)) {
         web_media_fail(idx, 0);
         return;
     }
@@ -50129,7 +50139,9 @@ static void web_fetch_images(void)
        before either fetch engine sees it */
     for (i = 0; i < g_web_nimg; i++)
         if (web_imgs[i].state == 0 &&
-            !csp_allow_url(CSPD_IMG, web_imgs[i].url)) {
+            (!csp_allow_url(CSPD_IMG, web_imgs[i].url) ||
+             !pna_allow_subresource("img",
+                                    web_imgs[i].url))) {
             web_imgs[i].state = 2;
             web_imgs[i].rc = 0;
             web_imgrecs[i].status = 0;
@@ -70291,7 +70303,8 @@ static int web_css_load(void)
             pending = 1;
             /* CSP-S1: style-src (URL or link nonce) */
             if (!csp_allow_url_nonce(CSPD_STYLE, e->url,
-                                     e->nonce)) {
+                                     e->nonce) ||
+                !pna_allow_subresource("style", e->url)) {
                 e->state = 2;
                 e->status = 0;
                 continue;
@@ -71421,6 +71434,8 @@ static void web_load_m(const char *url, int method,
         /* COOPCOEP-S1: COOP/COEP install with it */
         coop_page_begin(cur, g_resp_hdrs,
                         g_resp_hdrs_len);
+        /* PNA-S1: page address space installs too */
+        pna_page_begin(cur);
         web_parse(g_http_body, g_http_len);
         /* CSS-S3: fetch external stylesheets and re-lay the
            page out with their rules in document order */
@@ -71622,6 +71637,7 @@ static void web_load_m(const char *url, int method,
     } else if (st > 0) {
         csp_page_begin(cur, "", 0);
         coop_page_begin(cur, "", 0);
+        pna_page_begin(cur);
         web_set_err_status(st);
     } else if (st == -2) {
         /* TLS-S1: honest per-class failure text (the
@@ -71723,7 +71739,8 @@ static int web_js_load(void)
         /* CSP-S1: script-src (URL or nonce) before
            either fetch engine */
         if (!csp_allow_url_nonce(CSPD_SCRIPT, sc->url,
-                                 sc->nonce)) {
+                                 sc->nonce) ||
+            !pna_allow_subresource("script", sc->url)) {
             sc->state = 2;
             web_script_st[i] = 0;
             web_script_bl[i] = 0;

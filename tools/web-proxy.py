@@ -124,6 +124,19 @@ def fetch(url, cookie=None, data=None, ctype=None,
     u = urllib.parse.urlsplit(url)
     if u.scheme not in ("http", "https") or not u.hostname:
         raise ValueError("only http(s):// URLs")
+    # PNA-S1 fixture plumbing: the guest classifies
+    # address spaces by URL host, so the fixture needs
+    # public/private literal-IP origins; on the fixture
+    # port only, those alias hosts are served by the
+    # local test site (original authority kept as the
+    # Host header). Real 80/443 traffic is untouched.
+    alias_host = None
+    if u.port == 8130 and u.hostname in (
+            "93.184.216.34", "192.168.1.50", "10.0.0.5"):
+        alias_host = u.netloc
+        url = urllib.parse.urlunsplit(
+            (u.scheme, "127.0.0.1:8130", u.path,
+             u.query, u.fragment))
     hdrs_out = {
         "User-Agent": UA,
         "Accept": "text/html, */*",
@@ -139,6 +152,8 @@ def fetch(url, cookie=None, data=None, ctype=None,
     if extra:
         for k, v in extra.items():
             hdrs_out[k] = v
+    if alias_host:
+        hdrs_out["Host"] = alias_host
     req = urllib.request.Request(url, data=data,
                                  headers=hdrs_out,
                                  method=method)

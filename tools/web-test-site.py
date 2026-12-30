@@ -48668,6 +48668,375 @@ XISO_CHILD_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head><meta charset="utf-8
 XISO_REPORTS = [0]
 # per-route extra response headers (multi-header
 # generalization of CSP_HEADERS)
+
+# ---- PNA-S1: private network access fixture ----
+# Origins (proxy alias hosts on :8130, see web-proxy):
+# public 93.184.216.34, private 192.168.1.50,
+# local 127.0.0.1. Pages log one leg per direction.
+PNA_HEAD = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>%s</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #log { font-size: 28px; }
+  iframe { display: block; width: 600px; height: 80px; }
+  img { width: 40px; height: 40px; }
+</style>%s</head>
+<body>
+<h1>%s</h1>
+<div id="ok"></div>
+"""
+
+PNA_JS_COMMON = """
+function leg(name, ok, detail) {
+  console.log(TAG + " " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var ok = true;
+var childMsgs = 0;
+window.addEventListener("message", function (e) {
+  if (e.data === "pna-child") childMsgs++;
+});
+var chain = Promise.resolve();
+function step(fn) {
+  chain = chain.then(fn).catch(function (e) {
+    ok = leg("step-throw", false,
+             e && e.message ? e.message : "" + e) && ok;
+  });
+}
+function fetchLeg(name, url, init, want) {
+  step(function () {
+    return fetch(url, init).then(function (r) {
+      if (want === "opaque") {
+        ok = leg(name, r.type === "opaque", r.type) && ok;
+        return null;
+      }
+      return r.text().then(function (t) {
+        ok = leg(name, t.indexOf(want) >= 0, t) && ok;
+      });
+    }, function (e) {
+      ok = leg(name, want === "reject" &&
+               e && e.name === "TypeError",
+               "" + (e && e.name)) && ok;
+    });
+  });
+}
+function finish() {
+  chain.then(function () {
+    if (ok) document.getElementById("ok").className =
+      "good";
+    document.getElementById("log").textContent =
+      TAG + " done";
+    console.log(TAG + " done=" + (ok ? "ok" : "FAIL"));
+  });
+}
+"""
+
+PNA_PAGE = (PNA_HEAD % (
+    "PNA Public",
+    '<link rel="stylesheet" '
+    'href="http://192.168.1.50:8130/pna-style.css">'
+    '<link rel="stylesheet" href="/pna-style-same.css">',
+    "PNA Public")) + """
+<div id="styled" class="pna-red">styled</div>
+<div id="styled2" class="pna-blue">styled2</div>
+<img src="http://192.168.1.50:8130/pna-img.png">
+<img src="/pna-img.png">
+<iframe id="fr-noallow"
+  src="http://192.168.1.50:8130/pna-child.html"></iframe>
+<iframe id="fr-allow" allow="private-network-access"
+  src="http://192.168.1.50:8130/pna-child-allow.html">
+</iframe>
+<iframe id="fr-allow-nohdr"
+  allow="private-network-access"
+  src="http://192.168.1.50:8130/pna-child.html"></iframe>
+<div id="log">log</div>
+<script src="http://192.168.1.50:8130/pna-script.js">
+</script>
+<script src="/pna-script-same.js"></script>
+<script>
+var TAG = "PNA";
+var PRIV = "http://192.168.1.50:8130";
+var LOC = "http://127.0.0.1:8130";
+""" + PNA_JS_COMMON + """
+step(function () {
+  return new Promise(function (res) {
+    setTimeout(res, 800);
+  });
+});
+step(function () {
+  ok = leg("embed-script-blocked",
+    typeof window.__pnaScript === "undefined",
+    "" + window.__pnaScript) && ok;
+  ok = leg("embed-script-same",
+    window.__pnaScriptSame === 1,
+    "" + window.__pnaScriptSame) && ok;
+  var c1 = "", c2 = "";
+  try {
+    c1 = getComputedStyle(
+      document.getElementById("styled")).color;
+    c2 = getComputedStyle(
+      document.getElementById("styled2")).color;
+  } catch (e) { c1 = "" + e; }
+  ok = leg("embed-style-blocked",
+    c1 !== "rgb(255, 0, 0)", c1) && ok;
+  ok = leg("embed-style-same",
+    c2 === "rgb(0, 0, 255)", c2) && ok;
+  ok = leg("iframe-allow-only", childMsgs === 1,
+    "msgs=" + childMsgs) && ok;
+});
+fetchLeg("fetch-priv-ok", PRIV + "/pna-ok", null,
+         "pna-ok");
+fetchLeg("fetch-priv-noallow", PRIV + "/pna-noallow",
+         null, "reject");
+fetchLeg("fetch-local-ok", LOC + "/pna-ok", null,
+         "pna-ok");
+fetchLeg("fetch-local-noallow", LOC + "/pna-noallow",
+         null, "reject");
+fetchLeg("fetch-cache-1", PRIV + "/pna-cache", null,
+         "pre=1");
+fetchLeg("fetch-cache-2", PRIV + "/pna-cache", null,
+         "pre=1");
+fetchLeg("fetch-nocors-ok", PRIV + "/pna-ok",
+         { mode: "no-cors" }, "opaque");
+fetchLeg("fetch-nocors-noallow", PRIV + "/pna-noallow",
+         { mode: "no-cors" }, "reject");
+step(function () {
+  return new Promise(function (resolve) {
+    var x = new XMLHttpRequest();
+    x.open("GET", PRIV + "/pna-ok");
+    x.onload = function () {
+      ok = leg("xhr-priv-ok",
+        x.status === 200 &&
+        x.responseText.indexOf("pna-ok") >= 0,
+        x.status + " " + x.responseText) && ok;
+      resolve();
+    };
+    x.onerror = function () {
+      ok = leg("xhr-priv-ok", false, "error") && ok;
+      resolve();
+    };
+    x.send();
+  });
+});
+step(function () {
+  return new Promise(function (resolve) {
+    var x = new XMLHttpRequest();
+    x.open("GET", PRIV + "/pna-noallow");
+    x.onload = function () {
+      ok = leg("xhr-priv-noallow", false,
+        "loaded " + x.status) && ok;
+      resolve();
+    };
+    x.onerror = function () {
+      ok = leg("xhr-priv-noallow", true, "error") && ok;
+      resolve();
+    };
+    x.send();
+  });
+});
+fetchLeg("tas-match", PRIV + "/pna-ok",
+         { targetAddressSpace: "private" }, "pna-ok");
+fetchLeg("tas-mismatch", PRIV + "/pna-ok",
+         { targetAddressSpace: "local" }, "reject");
+fetchLeg("tas-bogus", PRIV + "/pna-ok",
+         { targetAddressSpace: "bogus" }, "reject");
+step(function () {
+  var r1 = new Request(PRIV + "/pna-ok",
+    { targetAddressSpace: "private" });
+  var r2 = new Request(PRIV + "/pna-ok");
+  var threw = "";
+  try {
+    new Request(PRIV + "/pna-ok",
+      { targetAddressSpace: "bogus" });
+  } catch (e) { threw = e.name; }
+  ok = leg("tas-request-prop",
+    r1.targetAddressSpace === "private" &&
+    r2.targetAddressSpace === "unknown" &&
+    threw === "TypeError",
+    r1.targetAddressSpace + "/" +
+    r2.targetAddressSpace + "/" + threw) && ok;
+  return fetch(r1).then(function (r) {
+    return r.text();
+  }).then(function (t) {
+    ok = leg("tas-request-fetch",
+      t.indexOf("pna-ok") >= 0, t) && ok;
+  });
+});
+step(function () {
+  return new Promise(function (resolve) {
+    var done = false;
+    var ws = new WebSocket(
+      "ws://192.168.1.50:8130/pna-ws");
+    function fin(good, detail) {
+      if (done) return;
+      done = true;
+      ok = leg("ws-priv-blocked", good, detail) && ok;
+      resolve();
+    }
+    ws.onopen = function () { fin(false, "open"); };
+    ws.onerror = function () { fin(true, "error"); };
+    ws.onclose = function (e) {
+      fin(e.code === 1006, "close " + e.code);
+    };
+    setTimeout(function () { fin(false, "timeout"); },
+               4000);
+  });
+});
+finish();
+</script>
+</body>
+</html>
+"""
+
+PNA_PRIVATE_PAGE = (PNA_HEAD % (
+    "PNA Private", "", "PNA Private")) + """
+<img src="http://127.0.0.1:8130/pna-img.png">
+<img src="http://93.184.216.34:8130/pna-img.png">
+<iframe id="fr-local"
+  src="http://127.0.0.1:8130/pna-child.html"></iframe>
+<div id="log">log</div>
+<script>
+var TAG = "PNAP";
+var PUB = "http://93.184.216.34:8130";
+var LOC = "http://127.0.0.1:8130";
+""" + PNA_JS_COMMON + """
+step(function () {
+  return new Promise(function (res) {
+    setTimeout(res, 800);
+  });
+});
+step(function () {
+  ok = leg("iframe-local-blocked", childMsgs === 0,
+    "msgs=" + childMsgs) && ok;
+});
+fetchLeg("fetch-local-ok", LOC + "/pna-ok", null,
+         "pna-ok");
+fetchLeg("fetch-local-noallow", LOC + "/pna-noallow",
+         null, "reject");
+fetchLeg("fetch-public-acao", PUB + "/pna-acao", null,
+         "pna-acao");
+finish();
+</script>
+</body>
+</html>
+"""
+
+PNA_LOCAL_PAGE = (PNA_HEAD % (
+    "PNA Local", "", "PNA Local")) + """
+<img src="http://192.168.1.50:8130/pna-img.png">
+<iframe id="fr-priv"
+  src="http://192.168.1.50:8130/pna-child.html"></iframe>
+<div id="log">log</div>
+<script>
+var TAG = "PNAL";
+var PUB = "http://93.184.216.34:8130";
+var PRIV = "http://192.168.1.50:8130";
+""" + PNA_JS_COMMON + """
+step(function () {
+  return new Promise(function (res) {
+    setTimeout(res, 800);
+  });
+});
+step(function () {
+  ok = leg("iframe-priv-loads", childMsgs === 1,
+    "msgs=" + childMsgs) && ok;
+});
+fetchLeg("fetch-priv-acao", PRIV + "/pna-acao", null,
+         "pna-acao");
+fetchLeg("fetch-public-acao", PUB + "/pna-acao", null,
+         "pna-acao");
+fetchLeg("fetch-priv-ok", PRIV + "/pna-ok", null,
+         "pna-ok");
+finish();
+</script>
+</body>
+</html>
+"""
+
+PNA_DEMO_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>PNA Demo</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 44px; height: 70px; margin: 0;
+       background-color: rgb(60, 60, 60);
+       color: rgb(255,255,255); }
+  #try { display: block; width: 700px; height: 140px;
+         font-size: 40px;
+         background-color: rgb(200, 90, 0);
+         color: rgb(255,255,255); }
+  #log { font-size: 34px; height: 420px;
+         background-color: rgb(255, 245, 200); }
+  #ok { width: 240px; height: 80px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  img { width: 60px; height: 60px; }
+</style></head>
+<body>
+<h1>Private Network Access Demo</h1>
+<div id="ok"></div>
+<button id="try">Run PNA checks</button>
+<img src="http://192.168.1.50:8130/pna-img.png">
+<div id="log">public page, private targets</div>
+<script>
+var PRIV = "http://192.168.1.50:8130";
+document.getElementById("try").addEventListener(
+  "click", function () {
+    var lines = ["public page (93.184.216.34)"];
+    lines.push("private img embed: blocked");
+    fetch(PRIV + "/pna-ok")
+      .then(function (r) { return r.text(); })
+      .then(function (t) {
+        lines.push("fetch private with opt-in: " + t);
+        return fetch(PRIV + "/pna-noallow").then(
+          function () {
+            lines.push("fetch private no opt-in: ran (bad)");
+          }, function () {
+            lines.push(
+              "fetch private no opt-in: blocked");
+          });
+      })
+      .then(function () {
+        document.getElementById("log").textContent =
+          lines.join(" | ");
+        document.getElementById("ok").className =
+          "good";
+        console.log("DEMO pna=ok " + lines.join("; "));
+      })
+      .catch(function (e) {
+        lines.push("error " + (e && e.name));
+        document.getElementById("log").textContent =
+          lines.join(" | ");
+        console.log("DEMO pna=FAIL " + lines.join("; "));
+      });
+    console.log("DEMO tried");
+  });
+console.log("DEMO ready=ok");
+</script>
+</body>
+</html>
+"""
+
+PNA_CHILD_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>PNA Child</title></head>
+<body><p>pna child</p>
+<script>
+console.log("PNA child=ok " + location.href);
+parent.postMessage("pna-child", "*");
+</script>
+</body></html>
+"""
+
+PNA_PRE_COUNT = {}
+
 ROUTE_HEADERS = {
     "/xiso-iso.html": [
         ("Cross-Origin-Opener-Policy",
@@ -48953,6 +49322,10 @@ ROUTES = {
     "/xiso-allowpop.html": (200, XISO_ALLOWPOP_PAGE),
     "/xiso-corp.html": (200, XISO_CORP_PAGE),
     "/xiso-demo.html": (200, XISO_DEMO_PAGE),
+    "/pna.html": (200, PNA_PAGE),
+    "/pna-private.html": (200, PNA_PRIVATE_PAGE),
+    "/pna-local.html": (200, PNA_LOCAL_PAGE),
+    "/pna-demo.html": (200, PNA_DEMO_PAGE),
     "/xiso-child.html": (200, XISO_CHILD_PAGE),
     "/xiso-child-coep.html": (200, XISO_CHILD_PAGE),
     "/xiso-child-corp.html": (200, XISO_CHILD_PAGE),
@@ -49419,6 +49792,9 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/cors-") and not path.endswith(".html"):
             self._cors(path)
             return
+        if path.startswith("/pna-"):
+            self._pna(path)
+            return
         self._log(404)
         self.send_error(404)
 
@@ -49462,6 +49838,105 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+
+    def _pna(self, path):
+        """PNA-S1 endpoints. Every hit is logged with
+        method, Host, Origin and the private-network
+        preflight header - the wire evidence the drive
+        checks (preflight sent, actual never sent on a
+        refused opt-in, embed never requested)."""
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 0:
+            self.rfile.read(n)
+        origin = self.headers.get("Origin") or "-"
+        host = self.headers.get("Host") or "-"
+        acrpn = self.headers.get(
+            "Access-Control-Request-Private-Network") \
+            or "-"
+        acrm = self.headers.get(
+            "Access-Control-Request-Method") or "-"
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST PNA {self.command} {path} "
+                f"host={host} origin={origin} "
+                f"acrpn={acrpn} acrm={acrm}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+        allow = ("/pna-ok", "/pna-cache", "/pna-acao")
+        if self.command == "OPTIONS":
+            PNA_PRE_COUNT[path] = \
+                PNA_PRE_COUNT.get(path, 0) + 1
+            self.send_response(204)
+            self.send_header(
+                "Access-Control-Allow-Origin", origin)
+            self.send_header(
+                "Access-Control-Allow-Methods",
+                "GET, POST")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "X-Test, Content-Type")
+            if path in allow:
+                self.send_header(
+                    "Access-Control-Allow-Private-"
+                    "Network", "true")
+            self.send_header("Access-Control-Max-Age",
+                             "600")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        png = PAR_PNGS[0]
+        table = {
+            "/pna-ok": (b"pna-ok\n", "text/plain",
+                        [("Access-Control-Allow-Origin",
+                          origin)]),
+            "/pna-noallow": (
+                b"pna-noallow\n", "text/plain",
+                [("Access-Control-Allow-Origin",
+                  origin)]),
+            "/pna-cache": (
+                ("pna-cache pre=%d\n" %
+                 PNA_PRE_COUNT.get(path, 0)).encode(),
+                "text/plain",
+                [("Access-Control-Allow-Origin",
+                  origin)]),
+            "/pna-acao": (
+                b"pna-acao\n", "text/plain",
+                [("Access-Control-Allow-Origin", "*")]),
+            "/pna-img.png": (png, "image/png", []),
+            "/pna-script.js": (
+                b"window.__pnaScript = 1;\n",
+                "application/javascript", []),
+            "/pna-script-same.js": (
+                b"window.__pnaScriptSame = 1;\n",
+                "application/javascript", []),
+            "/pna-style.css": (
+                b".pna-red { color: rgb(255, 0, 0); }\n",
+                "text/css", []),
+            "/pna-style-same.css": (
+                b".pna-blue { color: rgb(0, 0, 255); }\n",
+                "text/css", []),
+            "/pna-child.html": (
+                PNA_CHILD_PAGE.encode(),
+                "text/html; charset=utf-8", []),
+            "/pna-child-allow.html": (
+                PNA_CHILD_PAGE.encode(),
+                "text/html; charset=utf-8",
+                [("Access-Control-Allow-Private-"
+                  "Network", "true")]),
+        }
+        if path not in table:
+            self.send_error(404)
+            return
+        body, ctype, extra = table[path]
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        for k, v in extra:
+            self.send_header(k, v)
+        self.send_header("Content-Length",
+                         str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _xiso(self, path):
         """COOPCOEP-S1 subresource fixtures: CORP /
@@ -49561,6 +50036,9 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path.startswith("/cors-") and not path.endswith(".html"):
             self._cors(path)
+            return
+        if path.startswith("/pna-") and path not in ROUTES:
+            self._pna(path)
             return
         if path.startswith("/xiso-") and \
                 not path.endswith(".html") and \
@@ -50201,6 +50679,9 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path.startswith("/cors-") and not path.endswith(".html"):
             self._cors(path)
+            return
+        if path.startswith("/pna-"):
+            self._pna(path)
             return
         if path == "/hdecho":
             self._hdecho()

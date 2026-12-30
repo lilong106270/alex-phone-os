@@ -37,6 +37,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "quickjs.h"
+#include "pna.h" /* PNA-S1 */
 
 extern void *malloc(size_t); /* CANVAS-S2: was implicit */
 
@@ -13416,6 +13417,7 @@ struct js_net_req {
     int cors_xo;
     int cors_blocked;
     int cors_opaque;
+    int pna; /* PNA-S1: private-network preflight */
     int pre_idx;
     int act_idx;
     char cors_origin[320]; /* page origin snapshot */
@@ -13477,8 +13479,12 @@ static JSValue js_net_error(JSContext *ctx,
  * checked against the final URL, and the cookie
  * decision is fixed at enqueue; the Origin header is
  * not recomputed across redirects; Range safelisting
- * covers a single bytes range; private-network-access
- * and COEP/COOP are not modelled. */
+ * covers a single bytes range. PNA-S1: a fetch/XHR
+ * target in a more-private address space than the
+ * page forces a preflight (even for simple and
+ * no-cors requests) carrying Access-Control-Request-
+ * Private-Network: true, and the answer must carry
+ * Access-Control-Allow-Private-Network: true. */
 #define CORS_MODE_CORS 0
 #define CORS_MODE_NOCORS 1
 #define CORS_MODE_SAMEORIGIN 2
@@ -13583,7 +13589,9 @@ static int cors_forbidden_req_hdr(const char *name)
     static const char *bad[] = {
         "accept-charset", "accept-encoding",
         "access-control-request-headers",
-        "access-control-request-method", "connection",
+        "access-control-request-method",
+        "access-control-request-private-network",
+        "connection",
         "content-length", "cookie", "cookie2", "date",
         "dnt", "expect", "host", "keep-alive", "origin",
         "referer", "te", "trailer",
@@ -13757,6 +13765,7 @@ static int cors_acao_ok(const char *hdrs, int hdlen,
 struct cors_cache_ent {
     int used;
     int cred;
+    int pna; /* PNA-S1: answer allowed private net */
     char origin[320];
     char url[JS_NET_URL_MAX];
     char methods[256];
@@ -13767,7 +13776,8 @@ static struct cors_cache_ent g_cors_cache[CORS_CACHE_MAX];
 static int cors_cache_covers(const char *origin,
                              const char *url, int cred,
                              const char *method,
-                             const char *nonsafe)
+                             const char *nonsafe,
+                             int pna)
 {
     int i;
     u64 now = js_host_millis();
@@ -13775,6 +13785,7 @@ static int cors_cache_covers(const char *origin,
         struct cors_cache_ent *e = &g_cors_cache[i];
         const char *p;
         if (!e->used || e->cred != cred ||
+            (pna && !e->pna) ||
             strcmp(e->origin, origin) != 0 ||
             strcmp(e->url, url) != 0)
             continue;
@@ -13812,7 +13823,8 @@ static void cors_cache_store(const char *origin,
                              const char *url, int cred,
                              const char *methods,
                              const char *headers,
-                             const char *hdrs, int hdlen)
+                             const char *hdrs, int hdlen,
+                             int pna)
 {
     char ma[64];
     long secs = 5;
@@ -13854,6 +13866,7 @@ static void cors_cache_store(const char *origin,
         struct cors_cache_ent *e = &g_cors_cache[slot];
         e->used = 1;
         e->cred = cred;
+        e->pna = pna;
         js_scopy(e->origin, origin, (int)sizeof e->origin);
         js_scopy(e->url, url, (int)sizeof e->url);
         js_scopy(e->methods, methods ? methods : "",
@@ -13909,6 +13922,7 @@ static int cors_hdr_visible(struct js_net_req *r,
    insertion - the spec sorts; stated subset) */
 struct cors_plan {
     int xo;
+    int pna;
     int need_preflight;
     int suppress_cookies;
     int send_origin;
@@ -13981,11 +13995,19 @@ static void cors_plan_make(struct cors_plan *pl,
         /* the builder's default Content-Type rides;
            urlencoded is safelisted, so still simple */
     }
-    pl->need_preflight = pl->xo && mode == CORS_MODE_CORS &&
-                         !simple;
+    /* PNA-S1: a more-private target forces the
+       preflight even for simple and no-cors requests
+       (same-origin mode cross-origin already rejects
+       before enqueue, and a same-origin target is by
+       construction in the page's own space) */
+    pl->pna = mode != CORS_MODE_SAMEORIGIN &&
+              pna_more_private(g_js_url, url);
+    pl->need_preflight = (pl->xo &&
+                          mode == CORS_MODE_CORS &&
+                          !simple) || pl->pna;
     if (pl->need_preflight &&
         cors_cache_covers(pl->origin, url, cred, method,
-                          pl->nonsafe))
+                          pl->nonsafe, pl->pna))
         pl->need_preflight = 0;
     pl->suppress_cookies =
         cred == CORS_CRED_OMIT ||
@@ -14024,6 +14046,7 @@ static int cors_enqueue(int idx, struct cors_plan *pl)
     struct js_net_req *pr;
     char mbuf[JS_NET_URL_MAX + 64];
     r->cors_xo = pl->xo;
+    r->pna = pl->pna;
     js_scopy(r->cors_origin, pl->origin,
              (int)sizeof r->cors_origin);
     r->pre_idx = -1;
@@ -14045,6 +14068,7 @@ static int cors_enqueue(int idx, struct cors_plan *pl)
     pr->mode = CORS_MODE_CORS;
     pr->cred = CORS_CRED_OMIT;
     pr->cors_xo = 1;
+    pr->pna = pl->pna;
     pr->pre_idx = -1;
     pr->act_idx = idx;
     js_scopy(pr->url, r->url, JS_NET_URL_MAX);
@@ -14054,18 +14078,22 @@ static int cors_enqueue(int idx, struct cors_plan *pl)
              (int)sizeof pr->cors_origin);
     snprintf(pr->hdrtext, sizeof pr->hdrtext,
              "Origin: %s\r\n"
-             "Access-Control-Request-Method: %s\r\n%s%s%s",
+             "Access-Control-Request-Method: %s\r\n%s%s%s%s",
              pl->origin, r->method,
              pl->nonsafe[0]
                  ? "Access-Control-Request-Headers: "
                  : "",
              pl->nonsafe,
-             pl->nonsafe[0] ? "\r\n" : "");
+             pl->nonsafe[0] ? "\r\n" : "",
+             pl->pna ? "Access-Control-Request-"
+                       "Private-Network: true\r\n"
+                     : "");
     r->pre_idx = pi;
     r->state = 4;
     snprintf(mbuf, sizeof mbuf,
-             "cors preflight url=%s method=%s",
-             r->url, r->method);
+             "%s preflight url=%s method=%s",
+             pl->pna ? "pna" : "cors", r->url,
+             r->method);
     js_host_marker(mbuf);
     return 0;
 }
@@ -14211,6 +14239,7 @@ struct js_request {
     int has_stream;
     int mode; /* CORS-S1: CORS_MODE_* */
     int cred; /* CORS-S1: CORS_CRED_* */
+    int tas;  /* PNA-S1: declared target space, 0=unknown */
 };
 static JSValue js_stream_wrap(int kind, int idx,
                               struct js_request *q);
@@ -15276,6 +15305,14 @@ static JSValue js_req_cred_get(JSContext *ctx,
                             ? "include"
                             : "same-origin");
 }
+static JSValue js_req_tas_get(JSContext *ctx,
+                              JSValueConst t)
+{
+    struct js_request *q = js_req_self(t);
+    return JS_NewString(
+        ctx, !q || !q->tas ? "unknown"
+                           : pna_space_name(q->tas));
+}
 static JSValue js_req_signal_get(JSContext *ctx,
                                  JSValueConst t)
 {
@@ -15325,6 +15362,7 @@ static JSValue js_req_clone(JSContext *ctx,
     }
     nq->mode = q->mode;
     nq->cred = q->cred;
+    nq->tas = q->tas;
     o = JS_NewObjectClass(ctx, g_req_class_id);
     if (JS_IsException(o)) {
         js_req_free(nq);
@@ -15346,6 +15384,8 @@ static const JSCFunctionListEntry js_req_proto_funcs[] = {
                    js_noop_set),
     JS_CGETSET_DEF("mode", js_req_mode_get, js_noop_set),
     JS_CGETSET_DEF("credentials", js_req_cred_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("targetAddressSpace", js_req_tas_get,
                    js_noop_set),
     JS_CFUNC_DEF("text", 0, js_req_text),
     JS_CFUNC_DEF("json", 0, js_req_json),
@@ -15371,6 +15411,7 @@ struct js_init_out {
     int has_signal;
     int mode; /* CORS-S1 */
     int cred;
+    int tas; /* PNA-S1 */
 };
 static const char *js_init_parse(JSContext *ctx,
                                  JSValueConst init,
@@ -15476,6 +15517,30 @@ static const char *js_init_parse(JSContext *ctx,
         JS_FreeCString(ctx, ms);
     }
     JS_FreeValue(ctx, xv);
+    /* PNA-S1: targetAddressSpace enum */
+    xv = JS_GetPropertyStr(ctx, init, "targetAddressSpace");
+    if (!JS_IsUndefined(xv) && !JS_IsNull(xv)) {
+        const char *ms = JS_ToCString(ctx, xv);
+        if (!ms) {
+            JS_FreeValue(ctx, xv);
+            return "bad targetAddressSpace";
+        }
+        if (strcmp(ms, "unknown") == 0)
+            o->tas = 0;
+        else if (strcmp(ms, "public") == 0)
+            o->tas = PNA_PUBLIC;
+        else if (strcmp(ms, "private") == 0)
+            o->tas = PNA_PRIVATE;
+        else if (strcmp(ms, "local") == 0)
+            o->tas = PNA_LOCAL;
+        else {
+            JS_FreeCString(ctx, ms);
+            JS_FreeValue(ctx, xv);
+            return "bad targetAddressSpace";
+        }
+        JS_FreeCString(ctx, ms);
+    }
+    JS_FreeValue(ctx, xv);
     return 0;
 }
 
@@ -15522,6 +15587,7 @@ static JSValue js_req_ctor(JSContext *ctx,
         }
         o.mode = src->mode;
         o.cred = src->cred;
+        o.tas = src->tas;
     } else {
         const char *u = JS_ToCString(ctx, argv[0]);
         if (!u ||
@@ -15593,6 +15659,7 @@ static JSValue js_req_ctor(JSContext *ctx,
     }
     q->mode = o.mode;
     q->cred = o.cred;
+    q->tas = o.tas;
     obj = JS_NewObjectClass(ctx, g_req_class_id);
     if (JS_IsException(obj)) {
         js_req_free(q);
@@ -15658,6 +15725,7 @@ static JSValue js_fetch_fn(JSContext *ctx,
         }
         o.mode = src->mode;
         o.cred = src->cred;
+        o.tas = src->tas;
     } else {
         const char *u = JS_ToCString(ctx, argv[0]);
         if (!u || js_host_resolve(u, resolved,
@@ -15701,6 +15769,18 @@ static JSValue js_fetch_fn(JSContext *ctx,
     if (!csp_allow_url(CSPD_CONNECT_JS, resolved)) {
         fail = "fetch: blocked by Content Security "
                "Policy";
+        goto reject;
+    }
+    /* PNA-S1: a declared targetAddressSpace that
+       disagrees with the URL host's space rejects
+       before any request is sent (stated subset) */
+    if (o.tas && pna_url_space(resolved) != o.tas) {
+        char mbuf[JS_NET_URL_MAX + 64];
+        snprintf(mbuf, sizeof mbuf,
+                 "pna tas-mismatch url=%s declared=%s",
+                 resolved, pna_space_name(o.tas));
+        js_host_marker(mbuf);
+        fail = "fetch: targetAddressSpace mismatch";
         goto reject;
     }
     {
@@ -16861,6 +16941,10 @@ static void cors_preflight_done(int pi, int status,
             !(r->cred != CORS_CRED_INCLUDE &&
               cors_list_has(methods, "*")))
             ok = 0;
+        /* PNA-S1: the answer must opt in to private-
+           network access explicitly */
+        if (r->pna && !pna_header_allow(hdrs, hlen))
+            ok = 0;
         cors_nonsafe_of(r, nonsafe, (int)sizeof nonsafe);
         {
             const char *p = nonsafe;
@@ -16887,10 +16971,12 @@ static void cors_preflight_done(int pi, int status,
     if (ok) {
         char mbuf[JS_NET_URL_MAX + 64];
         cors_cache_store(r->cors_origin, r->url, r->cred,
-                         methods, headers, hdrs, hlen);
+                         methods, headers, hdrs, hlen,
+                         r->pna);
         r->state = 1;
         snprintf(mbuf, sizeof mbuf,
-                 "cors preflight ok url=%s", r->url);
+                 "%s preflight ok url=%s",
+                 r->pna ? "pna" : "cors", r->url);
         js_host_marker(mbuf);
         return;
     }
@@ -16898,9 +16984,10 @@ static void cors_preflight_done(int pi, int status,
         char mbuf[JS_NET_URL_MAX + 64];
         struct js_net_job job;
         snprintf(mbuf, sizeof mbuf,
-                 "cors preflight blocked url=%s "
+                 "%s preflight blocked url=%s "
                  "status=%d",
-                 r->url, status);
+                 r->pna ? "pna" : "cors", r->url,
+                 status);
         js_host_marker(mbuf);
         r->state = 3;
         r->status = -1;
@@ -17669,6 +17756,18 @@ static JSValue js_ws_ctor(JSContext *ctx,
            error + close(1006) fire from the tick */
         if (!csp_allow_url(CSPD_CONNECT_JS, resolved)) {
             w->taken = 1; /* engine never sees it */
+            w->csp_blocked = 1;
+        }
+        /* PNA-S1: a socket to a more-private address
+           space is refused the same way (no preflight
+           exists for WebSocket; stated) */
+        if (pna_more_private(g_js_url, resolved)) {
+            char mbuf[JS_WS_URL_MAX + 64];
+            snprintf(mbuf, sizeof mbuf,
+                     "PNA blocked websocket url=%s",
+                     resolved);
+            js_host_marker(mbuf);
+            w->taken = 1;
             w->csp_blocked = 1;
         }
     }

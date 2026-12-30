@@ -53523,6 +53523,344 @@ def main_coopcoep():
     return rc
 
 
+
+def main_pna():
+    """PNA-S1: Private Network Access subset.
+
+    Single boot, proxy :8126 + site :8130, fresh disk.
+    Fixture origins are literal IPs (proxy alias hosts
+    on :8130): public 93.184.216.34, private
+    192.168.1.50, local 127.0.0.1.
+    /pna.html (public page): private/local img, script
+    and style embeds blocked before any request;
+    same-origin embeds load; iframe to private needs
+    allow="private-network-access" AND the child
+    opt-in header (exactly one of three frames posts
+    back); fetch/XHR to private and local force a
+    preflight carrying Access-Control-Request-Private-
+    Network, allowed with the opt-in answer, refused
+    without it (actual never sent, site log); no-cors
+    the same; preflight cache answers the second
+    fetch; targetAddressSpace match/mismatch/bogus +
+    Request property; WebSocket to private refused.
+    /pna-private.html: local img/iframe blocked,
+    public img loads, fetch local preflights, fetch
+    public is plain CORS (no PNA preflight on wire).
+    /pna-local.html: private/public fetch and embeds
+    all load, no PNA preflight.
+    /pna-demo.html tap runs the checks.
+    Evidence: logs/parallel-pna-serial.log,
+    results/parallel-pna-{page,demo}.png.
+    """
+    tag = "parallel-pna"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "pna-s1",
+                        "pna-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=90):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+        from PIL import Image
+        return Image.open(os.path.join(
+            RESULTS, f"{name}.png")).convert("RGB")
+
+    def find_colour(img, rgb, tol=28, y0=380, y1=2350):
+        hits = []
+        for y in range(y0, y1, 6):
+            for x in range(40, 1040, 12):
+                r, g, b = img.getpixel((x, y))
+                if abs(r - rgb[0]) < tol and \
+                        abs(g - rgb[1]) < tol and \
+                        abs(b - rgb[2]) < tol:
+                    hits.append((x, y))
+        return hits
+
+    def tap_colour(rgb, what, scrolls=5):
+        for attempt in range(scrolls + 1):
+            img = shot("parallel-pna-scan")
+            hits = find_colour(img, rgb)
+            if hits:
+                top = min(y for _, y in hits)
+                cluster = [(x, y) for x, y in hits
+                           if y < top + 90]
+                cx = sum(h[0] for h in cluster) // \
+                    len(cluster)
+                cy = sum(h[1] for h in cluster) // \
+                    len(cluster)
+                qmp.tap(cx, cy)
+                return (cx, cy)
+            if attempt < scrolls:
+                qmp.drag(540, 1800, 540, 800)
+                time.sleep(0.6)
+        raise RuntimeError(f"{what} colour {rgb} not found")
+
+    def page(typed, title, prefix, wants, serial=()):
+        off = nav(typed, title)
+        for w in wants:
+            if not wait_marker(
+                    off, f"UI JS log {prefix} {w}=ok", 90):
+                chunk = log_from(off)
+                fails = [ln for ln in chunk.splitlines()
+                         if f"UI JS log {prefix} " in ln]
+                raise RuntimeError(
+                    f"{prefix} {w}=ok missing: {fails}")
+        if not wait_marker(
+                off, f"UI JS log {prefix} done=ok", 60):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if prefix in ln or "PNA" in ln
+                     or "pna" in ln]
+            raise RuntimeError(
+                f"{prefix} done missing: {fails[-14:]}")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if f"UI JS log {prefix} " in ln
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{prefix} failures: {fails}")
+        for needle in serial:
+            if needle not in chunk:
+                raise RuntimeError(
+                    f"{prefix} serial missing {needle!r}")
+        steps.append(f"{typed} {len(wants)} legs ok")
+        return off
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        steps.append("boot ok")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        page("93.184.216.34:8130/pna.html", "PNA Public",
+             "PNA",
+             ["embed-script-blocked", "embed-script-same",
+              "embed-style-blocked", "embed-style-same",
+              "iframe-allow-only",
+              "fetch-priv-ok", "fetch-priv-noallow",
+              "fetch-local-ok", "fetch-local-noallow",
+              "fetch-cache-1", "fetch-cache-2",
+              "fetch-nocors-ok", "fetch-nocors-noallow",
+              "xhr-priv-ok", "xhr-priv-noallow",
+              "tas-match", "tas-mismatch", "tas-bogus",
+              "tas-request-prop", "tas-request-fetch",
+              "ws-priv-blocked"],
+             serial=[
+                 "PNA page space=public",
+                 "PNA blocked img url=http://"
+                 "192.168.1.50:8130/pna-img.png",
+                 "PNA blocked script url=http://"
+                 "192.168.1.50:8130/pna-script.js",
+                 "PNA blocked style url=http://"
+                 "192.168.1.50:8130/pna-style.css",
+                 "PNA blocked iframe url=http://"
+                 "192.168.1.50:8130/pna-child.html "
+                 "(no allow token)",
+                 "PNA blocked iframe url=http://"
+                 "192.168.1.50:8130/pna-child.html "
+                 "(no allow header)",
+                 "pna preflight url=http://"
+                 "192.168.1.50:8130/pna-ok",
+                 "pna preflight ok url=http://"
+                 "192.168.1.50:8130/pna-ok",
+                 "pna preflight blocked url=http://"
+                 "192.168.1.50:8130/pna-noallow",
+                 "pna tas-mismatch",
+                 "PNA blocked websocket url=ws://"
+                 "192.168.1.50:8130/pna-ws",
+             ])
+        img = shot("parallel-pna-page")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("green ok box missing")
+        steps.append("page shot + green box ok")
+
+        page("192.168.1.50:8130/pna-private.html",
+             "PNA Private", "PNAP",
+             ["iframe-local-blocked",
+              "fetch-local-ok", "fetch-local-noallow",
+              "fetch-public-acao"],
+             serial=[
+                 "PNA page space=private",
+                 "PNA blocked img url=http://"
+                 "127.0.0.1:8130/pna-img.png",
+                 "PNA blocked iframe url=http://"
+                 "127.0.0.1:8130/pna-child.html "
+                 "(no allow token)",
+             ])
+
+        page("127.0.0.1:8130/pna-local.html",
+             "PNA Local", "PNAL",
+             ["iframe-priv-loads",
+              "fetch-priv-acao", "fetch-public-acao",
+              "fetch-priv-ok"],
+             serial=["PNA page space=local"])
+
+        # wire evidence from the site log
+        with open(sitelog) as fh:
+            site = fh.read()
+        lines = [ln for ln in site.splitlines()
+                 if "WEBTEST PNA " in ln]
+
+        def wire(method, path, host=None):
+            out = []
+            for ln in lines:
+                if f"WEBTEST PNA {method} {path} " in ln \
+                        and (host is None or
+                             f"host={host}" in ln):
+                    out.append(ln)
+            return out
+
+        checks = [
+            ("preflight carried acrpn",
+             any("acrpn=true" in ln for ln in
+                 wire("OPTIONS", "/pna-ok"))),
+            ("noallow actual never sent",
+             wire("GET", "/pna-noallow") == []),
+            ("noallow preflight sent",
+             len(wire("OPTIONS", "/pna-noallow")) >= 2),
+            ("cache preflight once",
+             len(wire("OPTIONS", "/pna-cache")) == 1),
+            ("acao no preflight",
+             wire("OPTIONS", "/pna-acao") == []),
+            ("private img only from local page",
+             len(wire("GET", "/pna-img.png",
+                      "192.168.1.50:8130")) == 1),
+            ("private script never requested",
+             wire("GET", "/pna-script.js") == []),
+            ("private style never requested",
+             wire("GET", "/pna-style.css") == []),
+            ("child-allow fetched once",
+             len(wire("GET", "/pna-child-allow.html"))
+             == 1),
+            ("child fetched allow-nohdr + local only",
+             len(wire("GET", "/pna-child.html",
+                      "192.168.1.50:8130")) == 2),
+            ("local child never fetched",
+             wire("GET", "/pna-child.html",
+                  "127.0.0.1:8130") == []),
+        ]
+        for name, good in checks:
+            if not good:
+                raise RuntimeError(
+                    f"wire check failed: {name}: {lines}")
+        steps.append(f"{len(checks)} wire checks ok")
+
+        off = nav("93.184.216.34:8130/pna-demo.html",
+                  "PNA Demo")
+        if not wait_marker(off, "UI JS log DEMO ready=ok",
+                           60):
+            raise RuntimeError("demo ready missing")
+        tap_colour((200, 90, 0), "pna demo button")
+        if not wait_marker(off, "UI JS log DEMO pna=ok",
+                           90):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if "DEMO" in ln or "PNA" in ln
+                     or "pna" in ln]
+            raise RuntimeError(f"demo run missing: {fails}")
+        img = shot("parallel-pna-demo")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("demo green box missing")
+        steps.append("demo tap + green box ok")
+        rc = 0
+    except Exception as exc:
+        print(f"FAIL pna: {exc}")
+        rc = 1
+    finally:
+        if qemu:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    for st in steps:
+        print(f"PNA {st}")
+    print(f"RESULT pna rc={rc}")
+    return rc
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -53859,6 +54197,8 @@ if __name__ == "__main__":
         sys.exit(main_tt())
     if len(sys.argv) > 1 and sys.argv[1] == "coopcoep":
         sys.exit(main_coopcoep())
+    if len(sys.argv) > 1 and sys.argv[1] == "pna":
+        sys.exit(main_pna())
     if len(sys.argv) > 1 and sys.argv[1] == "settings":
         sys.exit(main_settings())
     sys.exit(main())

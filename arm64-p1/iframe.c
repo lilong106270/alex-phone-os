@@ -65,7 +65,10 @@
  * access checks (element handlers and message/load
  * listeners have it); loading=lazy is accepted but
  * loads eagerly;
- * referrerpolicy/allow reflect only; javascript: URLs
+ * referrerpolicy reflects only; allow carries the
+ * PNA-S1 private-network-access token (a more-
+ * private frame needs it plus the child response
+ * opt-in); javascript: URLs
  * do not execute; cap 8 frames per page, 16 message
  * listeners per window, 32 queued messages.
  * Per-page state joins the TAB-S2 live blob via
@@ -79,6 +82,7 @@
 #include "quickjs.h"
 #include "csp.h" /* CSP-S1 */
 #include "coopcoep.h" /* COOPCOEP-S1 */
+#include "pna.h" /* PNA-S1 */
 extern void ui_ck_suppress_set(int v);
 
 typedef unsigned long long u64;
@@ -2199,6 +2203,59 @@ static void load_frame(int idx, const char *url_override,
             /* CSP-S1: frame-src gates the load itself
                (srcdoc/about:blank are not gated - the
                spec rule for srcdoc) */
+            /* PNA-S1: a more-private frame target needs
+               allow="private-network-access" on the
+               element; without it the load is refused
+               before any request (the child response
+               opt-in is checked after the fetch) */
+            if (pna_more_private(g_if.page_url, abs)) {
+                char allowv[256];
+                int has = 0;
+                if (dom_get_attr(host, "allow", allowv,
+                                 (int)sizeof allowv) >= 0) {
+                    /* token scan: ; and , and space
+                       separated, src-qualified forms
+                       still carry the token */
+                    const char *p = allowv;
+                    while (*p) {
+                        const char *t = p;
+                        int n = 0;
+                        while (*p && *p != ';' &&
+                               *p != ',' && *p != ' ' &&
+                               *p != '\t')
+                            p++;
+                        n = (int)(p - t);
+                        if (n == 22) {
+                            static const char tok[] =
+                                "private-network-access";
+                            int k, ok = 1;
+                            for (k = 0; k < 22; k++)
+                                if (if_lower(t[k]) != tok[k])
+                                    ok = 0;
+                            if (ok)
+                                has = 1;
+                        }
+                        while (*p == ';' || *p == ',' ||
+                               *p == ' ' || *p == '\t')
+                            p++;
+                    }
+                }
+                if (!has) {
+                    char mbuf[640];
+                    snprintf(mbuf, sizeof mbuf,
+                             "PNA blocked iframe url=%s "
+                             "(no allow token)", abs);
+                    js_host_marker(mbuf);
+                    fetch_failed = 1;
+                    html = (char *)malloc(512);
+                    if (html)
+                        snprintf(html, 512,
+                                 "<p>frame load failed</p>");
+                    scopy(final_url, abs,
+                          (int)sizeof final_url);
+                    goto frame_done;
+                }
+            }
             if (!csp_allow_url(CSPD_FRAME, abs)) {
                 fetch_failed = 1;
                 html = (char *)malloc(512);
@@ -2234,6 +2291,27 @@ static void load_frame(int idx, const char *url_override,
             }
             if (rc == 0 && status >= 200 && status < 400 &&
                 body_out &&
+                pna_more_private(g_if.page_url, abs) &&
+                !pna_header_allow(child_hdrs,
+                                  child_hlen)) {
+                /* PNA-S1: allow token present but the
+                   child document did not opt in with
+                   Access-Control-Allow-Private-Network */
+                char mbuf[640];
+                snprintf(mbuf, sizeof mbuf,
+                         "PNA blocked iframe url=%s "
+                         "(no allow header)", abs);
+                js_host_marker(mbuf);
+                fetch_failed = 1;
+                html = (char *)malloc(512);
+                if (html)
+                    snprintf(html, 512,
+                             "<p>frame load failed</p>");
+                if (!final_url[0])
+                    scopy(final_url, abs,
+                          (int)sizeof final_url);
+            } else if (rc == 0 && status >= 200 &&
+                       status < 400 && body_out &&
                 !coop_frame_allow(
                     final_url[0] ? final_url : abs,
                     child_hdrs, child_hlen,
