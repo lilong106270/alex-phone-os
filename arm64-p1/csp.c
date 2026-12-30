@@ -348,7 +348,8 @@ static const char *const csp_dir_names[CSPD_N] = {
     "default-src", "script-src", "style-src", "img-src",
     "connect-src", "font-src", "media-src", "frame-src",
     "child-src", "worker-src", "object-src", "base-uri",
-    "form-action", "frame-ancestors"
+    "form-action", "frame-ancestors",
+    "require-trusted-types-for", "trusted-types"
 };
 static int dir_of_name(const char *name)
 {
@@ -381,7 +382,9 @@ static const signed char csp_fallback[CSPD_N][4] = {
     { CSPD_DEFAULT, -1, -1, -1 },             /* object */
     { -1, -1, -1, -1 },                       /* base-uri */
     { -1, -1, -1, -1 },                       /* form */
-    { -1, -1, -1, -1 }                        /* ancestors */
+    { -1, -1, -1, -1 },                       /* ancestors */
+    { -1, -1, -1, -1 },                       /* require-tt */
+    { -1, -1, -1, -1 }                        /* trusted-types */
 };
 /* effective source list for dir in one policy; returns
    the directive that supplied it, or -1 (no rule) */
@@ -1425,6 +1428,65 @@ static void send_report(struct csp_violation *v)
     }
     if (out_body) free(out_body);
     v->reported = 1;
+}
+
+/* ---------- TT-S1 hooks ---------- */
+int csp_tt_mode(void)
+{
+    int i, mode = 0;
+    for (i = 0; i < g_csp.npol; i++) {
+        const struct csp_policy *pol = &g_csp.pol[i];
+        if (!pol->present[CSPD_REQUIRE_TT])
+            continue;
+        if (!src_has(pol->src[CSPD_REQUIRE_TT],
+                     "'script'"))
+            continue;
+        if (!pol->report_only)
+            return 1;
+        mode = 2;
+    }
+    return mode;
+}
+int csp_tt_policy_allowed(const char *name,
+                          int *allow_dup)
+{
+    int i;
+    *allow_dup = 0;
+    for (i = 0; i < g_csp.npol; i++) {
+        const struct csp_policy *pol = &g_csp.pol[i];
+        const char *src;
+        if (!pol->present[CSPD_TRUSTED_TYPES])
+            continue;
+        src = pol->src[CSPD_TRUSTED_TYPES];
+        if (src_has(src, "'allow-duplicates'"))
+            *allow_dup = 1;
+        if (pol->report_only)
+            continue;
+        if (src_count(src) == 1 &&
+            src_has(src, "'none'"))
+            return 0;
+        if (!src_has(src, name))
+            return 0;
+    }
+    return 1;
+}
+void csp_tt_violation(const char *sink,
+                      const char *sample)
+{
+    int i;
+    char smp[160];
+    snprintf(smp, sizeof smp, "%s %s", sink,
+             sample ? sample : "");
+    for (i = 0; i < g_csp.npol; i++) {
+        const struct csp_policy *pol = &g_csp.pol[i];
+        if (!pol->present[CSPD_REQUIRE_TT])
+            continue;
+        if (!src_has(pol->src[CSPD_REQUIRE_TT],
+                     "'script'"))
+            continue;
+        record_violation(pol, CSPD_REQUIRE_TT,
+                         "trusted-types-sink", smp);
+    }
 }
 
 /* tick: dispatch queued violation events to the

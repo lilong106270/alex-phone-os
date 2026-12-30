@@ -402,6 +402,17 @@ extern void csp_end_page(void);
 extern void *csp_live_table(int *size);
 extern int csp_allow_url(int dir, const char *url);
 #define CSPD_CONNECT_JS 4
+/* TT-S1: Trusted Types + Sanitizer subset (tt.c) */
+extern void tt_install(JSContext *ctx, JSRuntime *rt,
+                       JSValue glob, const char *url);
+extern void tt_end_page(void);
+extern void *tt_live_table(int *size);
+extern JSValue tt_unwrap_html(JSContext *ctx,
+                              JSValueConst arg,
+                              const char *sink);
+extern JSValue tt_unwrap_script_url(JSContext *ctx,
+                                    JSValueConst arg,
+                                    const char *sink);
 #define CSPD_WORKER_JS 9
 extern int frame_is_root(int n);
 extern int frame_host_root(int host);
@@ -1136,7 +1147,13 @@ static JSValue js_el_html_set(JSContext *ctx,
                               JSValueConst arg)
 {
     int node = js_el_node(ctx, this_val);
-    const char *s = JS_ToCString(ctx, arg);
+    /* TT-S1: TrustedHTML sink */
+    JSValue unwrapped = tt_unwrap_html(
+        ctx, arg, "Element innerHTML");
+    const char *s;
+    if (JS_IsException(unwrapped))
+        return unwrapped;
+    s = JS_ToCString(ctx, unwrapped);
     if (node >= 0 && s) {
         /* SHADOW-S1: old children disconnect, new
            children upgrade + connect */
@@ -1154,6 +1171,90 @@ static JSValue js_el_html_set(JSContext *ctx,
         }
     }
     JS_FreeCString(ctx, s);
+    JS_FreeValue(ctx, unwrapped);
+    return JS_UNDEFINED;
+}
+/* TT-S1: outerHTML (getter serializes tag + attrs +
+   inner; setter is a TrustedHTML sink replacing the
+   node with the parsed fragment) */
+static JSValue js_el_outer_html_get(JSContext *ctx,
+                                    JSValueConst this_val)
+{
+    int node = js_el_node(ctx, this_val);
+    char tag[24];
+    char *buf, *inner;
+    JSValue r;
+    int off;
+    if (node < 0)
+        return JS_NewString(ctx, "");
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (tag[0] == '#')
+        return js_el_html_get(ctx, this_val);
+    buf = (char *)malloc(96 * 1024);
+    inner = (char *)malloc(96 * 1024);
+    if (!buf || !inner) {
+        free(buf);
+        free(inner);
+        return JS_NewString(ctx, "");
+    }
+    dom_html_get(node, inner, 96 * 1024);
+    off = snprintf(buf, 96 * 1024, "<%s", tag);
+    {
+        char names[32][16];
+        int nn = dom_attr_names(node, names, 32), i;
+        for (i = 0; i < nn && off < 96 * 1024 - 600;
+             i++) {
+            char val[512];
+            if (dom_get_attr(node, names[i], val,
+                             (int)sizeof val) >= 0)
+                off += snprintf(buf + off,
+                                96 * 1024 - off,
+                                " %s=\"%s\"",
+                                names[i], val);
+        }
+    }
+    snprintf(buf + off, 96 * 1024 - off, ">%s</%s>",
+             inner, tag);
+    r = JS_NewString(ctx, buf);
+    free(buf);
+    free(inner);
+    return r;
+}
+static JSValue js_el_outer_html_set(JSContext *ctx,
+                                    JSValueConst this_val,
+                                    JSValueConst arg)
+{
+    int node = js_el_node(ctx, this_val);
+    JSValue unwrapped = tt_unwrap_html(
+        ctx, arg, "Element outerHTML");
+    const char *html;
+    int parent;
+    if (JS_IsException(unwrapped))
+        return unwrapped;
+    html = JS_ToCString(ctx, unwrapped);
+    if (node >= 0 && html) {
+        parent = dom_parent(node);
+        if (parent >= 0) {
+            static int gone[256];
+            int ngone = shadow_collect(node, 1, gone,
+                                       256);
+            int before = dom_node_count(), n, total;
+            dom_insert_adjacent(node, "beforebegin",
+                                html);
+            dom_remove_child(parent, node);
+            shadow_fire_disconnected(gone, ngone);
+            total = dom_node_count();
+            for (n = before; n < total; n++) {
+                char tag[24];
+                dom_tag_name(n, tag, (int)sizeof tag);
+                if (tag[0] != '#' &&
+                    dom_parent(n) == parent)
+                    shadow_subtree_inserted(n);
+            }
+        }
+    }
+    JS_FreeCString(ctx, html);
+    JS_FreeValue(ctx, unwrapped);
     return JS_UNDEFINED;
 }
 
@@ -1728,7 +1829,33 @@ static JSValue js_el_setattr(JSContext *ctx,
     if (node < 0 || argc < 2)
         return JS_UNDEFINED;
     nm = JS_ToCString(ctx, argv[0]);
-    v = JS_ToCString(ctx, argv[1]);
+    v = 0;
+    if (nm) {
+        /* TT-S1: script src is a TrustedScriptURL
+           sink, iframe srcdoc a TrustedHTML sink */
+        char tag[24], lname[24];
+        JSValue unwrapped;
+        dom_tag_name(node, tag, (int)sizeof tag);
+        js_lower_name(lname, nm, (int)sizeof lname);
+        if (strcmp(tag, "script") == 0 &&
+            strcmp(lname, "src") == 0)
+            unwrapped = tt_unwrap_script_url(
+                ctx, argv[1],
+                "HTMLScriptElement src");
+        else if (strcmp(tag, "iframe") == 0 &&
+                 strcmp(lname, "srcdoc") == 0)
+            unwrapped = tt_unwrap_html(
+                ctx, argv[1],
+                "HTMLIFrameElement srcdoc");
+        else
+            unwrapped = JS_DupValue(ctx, argv[1]);
+        if (JS_IsException(unwrapped)) {
+            JS_FreeCString(ctx, nm);
+            return unwrapped;
+        }
+        v = JS_ToCString(ctx, unwrapped);
+        JS_FreeValue(ctx, unwrapped);
+    }
     if (nm && v) {
         js_lower_name(name, nm, (int)sizeof name);
         if (name[0]) {
@@ -2849,7 +2976,17 @@ static JSValue js_el_insert_adj(JSContext *ctx,
     if (node < 0 || argc < 2)
         return JS_UNDEFINED;
     pos = JS_ToCString(ctx, argv[0]);
-    html = JS_ToCString(ctx, argv[1]);
+    {
+        /* TT-S1: TrustedHTML sink */
+        JSValue unwrapped = tt_unwrap_html(
+            ctx, argv[1], "Element insertAdjacentHTML");
+        if (JS_IsException(unwrapped)) {
+            JS_FreeCString(ctx, pos);
+            return unwrapped;
+        }
+        html = JS_ToCString(ctx, unwrapped);
+        JS_FreeValue(ctx, unwrapped);
+    }
     if (pos && html) {
         int before = dom_node_count(), n, total;
         rc = dom_insert_adjacent(node, pos, html);
@@ -8219,6 +8356,20 @@ static JSValue js_el_media_src_get(JSContext *ctx,
             }
         }
     }
+    /* TT-S1: script src reads back the attribute */
+    {
+        char tag[24];
+        node = js_el_node(ctx, t);
+        if (node >= 0) {
+            dom_tag_name(node, tag, (int)sizeof tag);
+            if (strcmp(tag, "script") == 0) {
+                if (dom_get_attr(node, "src", buf,
+                                 (int)sizeof buf) < 0)
+                    buf[0] = 0;
+                return JS_NewString(ctx, buf);
+            }
+        }
+    }
     if (!js_el_is_audio(ctx, t, &node))
         return JS_UNDEFINED;
     if (dom_get_attr(node, "src", buf, (int)sizeof buf) < 0)
@@ -8245,6 +8396,31 @@ static JSValue js_el_media_src_set(JSContext *ctx,
                     iframe_src_changed(node);
                     JS_FreeCString(ctx, v);
                 }
+                return JS_DupValue(ctx, a);
+            }
+        }
+    }
+    /* TT-S1: script src is a TrustedScriptURL sink
+       (dynamic script execution itself is the stated
+       CSP-S1 no-path residual) */
+    {
+        char tag[24];
+        node = js_el_node(ctx, t);
+        if (node >= 0) {
+            dom_tag_name(node, tag, (int)sizeof tag);
+            if (strcmp(tag, "script") == 0) {
+                JSValue unwrapped =
+                    tt_unwrap_script_url(
+                        ctx, a,
+                        "HTMLScriptElement src");
+                if (JS_IsException(unwrapped))
+                    return unwrapped;
+                v = JS_ToCString(ctx, unwrapped);
+                if (v) {
+                    dom_set_attr(node, "src", v);
+                    JS_FreeCString(ctx, v);
+                }
+                JS_FreeValue(ctx, unwrapped);
                 return JS_DupValue(ctx, a);
             }
         }
@@ -10224,9 +10400,18 @@ static JSValue js_el_iframe_attr_set(JSContext *ctx,
     int node;
     if (!js_el_is_iframe(ctx, t, &node))
         return JS_DupValue(ctx, a);
-    js_attr_set(ctx, t, a, name);
-    if (strcmp(name, "srcdoc") == 0)
+    if (strcmp(name, "srcdoc") == 0) {
+        /* TT-S1: TrustedHTML sink */
+        JSValue unwrapped = tt_unwrap_html(
+            ctx, a, "HTMLIFrameElement srcdoc");
+        if (JS_IsException(unwrapped))
+            return unwrapped;
+        js_attr_set(ctx, t, unwrapped, name);
+        JS_FreeValue(ctx, unwrapped);
         iframe_src_changed(node);
+        return JS_DupValue(ctx, a);
+    }
+    js_attr_set(ctx, t, a, name);
     return JS_DupValue(ctx, a);
 }
 #define IFRAME_ATTR(name, attr)                              \
@@ -10273,6 +10458,9 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
                    js_el_text_set),
     JS_CGETSET_DEF("innerHTML", js_el_html_get,
                    js_el_html_set),
+    /* TT-S1 */
+    JS_CGETSET_DEF("outerHTML", js_el_outer_html_get,
+                   js_el_outer_html_set),
     JS_CGETSET_DEF("value", js_el_value_get, js_el_value_set),
     /* CLIP-S1 focus/selection subset */
     JS_CFUNC_DEF("focus", 0, js_el_focus),
@@ -25066,6 +25254,35 @@ static JSValue js_doc_title_get(JSContext *ctx, JSValueConst this_val)
     (void)this_val;
     return JS_NewString(ctx, g_js_title);
 }
+/* TT-S1: document.write/writeln - TrustedHTML sinks.
+   Subset semantics (stated): the parsed markup is
+   appended at the end of <body>; there is no
+   parser-insertion point in this engine. */
+static JSValue js_doc_write(JSContext *ctx,
+                            JSValueConst t, int argc,
+                            JSValueConst *argv,
+                            int magic)
+{
+    int i, out[1], body;
+    (void)t;
+    body = dom_query_all("body", 0, out, 1) > 0
+               ? out[0] : -1;
+    for (i = 0; i < argc; i++) {
+        JSValue unwrapped = tt_unwrap_html(
+            ctx, argv[i], "Document write");
+        const char *html;
+        if (JS_IsException(unwrapped))
+            return unwrapped;
+        html = JS_ToCString(ctx, unwrapped);
+        if (body >= 0 && html)
+            dom_insert_adjacent(body, "beforeend", html);
+        JS_FreeCString(ctx, html);
+        JS_FreeValue(ctx, unwrapped);
+    }
+    if (magic && body >= 0)
+        dom_insert_adjacent(body, "beforeend", "\n");
+    return JS_UNDEFINED;
+}
 
 /* JS-S4: navigator + window environment. The userAgent
    self-reports this browser (no borrowed engine tokens
@@ -25315,6 +25532,17 @@ static void js_install_globals(JSContext *ctx)
         JS_UNDEFINED,
         JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
     JS_FreeAtom(ctx, at);
+    /* TT-S1: document.write/writeln */
+    JS_SetPropertyStr(
+        ctx, doc, "write",
+        JS_NewCFunctionMagic(ctx, js_doc_write, "write",
+                             1, JS_CFUNC_generic_magic,
+                             0));
+    JS_SetPropertyStr(
+        ctx, doc, "writeln",
+        JS_NewCFunctionMagic(ctx, js_doc_write,
+                             "writeln", 1,
+                             JS_CFUNC_generic_magic, 1));
     JS_SetPropertyStr(ctx, doc, "hasFocus",
                       JS_NewCFunction2(
                           ctx, js_doc_has_focus,
@@ -25457,6 +25685,11 @@ static void js_install_globals(JSContext *ctx)
         /* CSP-S1: SecurityPolicyViolationEvent +
            eval/Function gate on policy pages */
         csp_install(ctx, g_rt, glob, g_js_url);
+        /* TT-S1: Trusted Types + Sanitizer (after CSP:
+           eval/Function/timer wrappers chain over the
+           CSP gate; require-trusted-types-for state
+           comes from the parsed policy) */
+        tt_install(ctx, g_rt, glob, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -26994,6 +27227,7 @@ void js_end_page(void)
         sel_end_page(); /* SEL-S1 */
         iframe_end_page(); /* IFRAME-S1 */
         csp_end_page(); /* CSP-S1 */
+        tt_end_page(); /* TT-S1 */
         g_js_focus_node = -1;
         JS_FreeContext(g_ctx);
         g_ctx = 0;
@@ -27107,6 +27341,7 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* SEL-S1 table, filled at first save */
     { 0, 0 }, /* IFRAME-S1 table, filled at first save */
     { 0, 0 }, /* CSP-S1 table, filled at first save */
+    { 0, 0 }, /* TT-S1 table, filled at first save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -27152,136 +27387,140 @@ static int js_live_total(void)
        webgl -27.) */
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            csp_live_table(
+            tt_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            iframe_live_table(
+            csp_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            sel_live_table(
+            iframe_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            input_live_table(
+            sel_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            a11y_live_table(
+            input_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            perf_live_table(
+            a11y_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            observer_live_table(
+            perf_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            shadow_live_table(
+            observer_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            nav_live_table(
+            shadow_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            sensor_live_table(
+            nav_live_table(
                 &js_live_ents[JS_LIVE_NENT - 10].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            bgsync_live_table(
+            sensor_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            record_live_table(
+            bgsync_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
-    if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
-        js_live_ents[JS_LIVE_NENT - 14].ptr =
-            serial_live_table(
-                &js_live_ents[JS_LIVE_NENT - 14].size);
+    if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
+        js_live_ents[JS_LIVE_NENT - 13].ptr =
+            record_live_table(
+                &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
         js_live_ents[JS_LIVE_NENT - 15].ptr =
-            midi_live_table(
+            serial_live_table(
                 &js_live_ents[JS_LIVE_NENT - 15].size);
     if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
         js_live_ents[JS_LIVE_NENT - 16].ptr =
-            speech_live_table(
+            midi_live_table(
                 &js_live_ents[JS_LIVE_NENT - 16].size);
     if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
         js_live_ents[JS_LIVE_NENT - 17].ptr =
-            msession_live_table(
+            speech_live_table(
                 &js_live_ents[JS_LIVE_NENT - 17].size);
     if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
         js_live_ents[JS_LIVE_NENT - 18].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 18].size);
     if (!js_live_ents[JS_LIVE_NENT - 19].ptr)
         js_live_ents[JS_LIVE_NENT - 19].ptr =
-            pay_live_table(
+            webusb_live_table(
                 &js_live_ents[JS_LIVE_NENT - 19].size);
     if (!js_live_ents[JS_LIVE_NENT - 20].ptr)
         js_live_ents[JS_LIVE_NENT - 20].ptr =
-            cred_live_table(
+            pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 20].size);
     if (!js_live_ents[JS_LIVE_NENT - 21].ptr)
         js_live_ents[JS_LIVE_NENT - 21].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 21].size);
     if (!js_live_ents[JS_LIVE_NENT - 22].ptr)
         js_live_ents[JS_LIVE_NENT - 22].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 22].size);
     if (!js_live_ents[JS_LIVE_NENT - 23].ptr)
         js_live_ents[JS_LIVE_NENT - 23].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 23].size);
     if (!js_live_ents[JS_LIVE_NENT - 24].ptr)
         js_live_ents[JS_LIVE_NENT - 24].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 24].size);
     if (!js_live_ents[JS_LIVE_NENT - 25].ptr)
         js_live_ents[JS_LIVE_NENT - 25].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 25].size);
     if (!js_live_ents[JS_LIVE_NENT - 26].ptr)
         js_live_ents[JS_LIVE_NENT - 26].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 26].size);
     if (!js_live_ents[JS_LIVE_NENT - 27].ptr)
         js_live_ents[JS_LIVE_NENT - 27].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 27].size);
     if (!js_live_ents[JS_LIVE_NENT - 28].ptr)
         js_live_ents[JS_LIVE_NENT - 28].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 28].size);
     if (!js_live_ents[JS_LIVE_NENT - 29].ptr)
         js_live_ents[JS_LIVE_NENT - 29].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 29].size);
     if (!js_live_ents[JS_LIVE_NENT - 30].ptr)
         js_live_ents[JS_LIVE_NENT - 30].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 30].size);
     if (!js_live_ents[JS_LIVE_NENT - 31].ptr)
         js_live_ents[JS_LIVE_NENT - 31].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 31].size);
     if (!js_live_ents[JS_LIVE_NENT - 32].ptr)
         js_live_ents[JS_LIVE_NENT - 32].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 32].size);
     if (!js_live_ents[JS_LIVE_NENT - 33].ptr)
         js_live_ents[JS_LIVE_NENT - 33].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 33].size);
     if (!js_live_ents[JS_LIVE_NENT - 34].ptr)
         js_live_ents[JS_LIVE_NENT - 34].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 34].size);
+    if (!js_live_ents[JS_LIVE_NENT - 35].ptr)
+        js_live_ents[JS_LIVE_NENT - 35].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 35].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;

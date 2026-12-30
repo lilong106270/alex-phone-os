@@ -20,6 +20,8 @@ enum {
     CSPD_BASE_URI,
     CSPD_FORM_ACTION,
     CSPD_FRAME_ANCESTORS,
+    CSPD_REQUIRE_TT,
+    CSPD_TRUSTED_TYPES,
     CSPD_N
 };
 
@@ -63,5 +65,14 @@ int csp_child_allow_script(const char *url,
                            const char *nonce,
                            const char *text, int len);
 void csp_child_end(void);
+/* TT-S1 hooks: require-trusted-types-for 'script'
+   mode (0 = absent, 1 = enforcing, 2 = report-only),
+   trusted-types policy-name allowance, and sink
+   violation recording (event + report-uri) */
+int csp_tt_mode(void);
+int csp_tt_policy_allowed(const char *name,
+                          int *allow_dup);
+void csp_tt_violation(const char *sink,
+                      const char *sample);
 
 #endif

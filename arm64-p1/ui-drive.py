@@ -52948,6 +52948,271 @@ def main_cors():
     return rc
 
 
+def main_tt():
+    """TT-S1: Trusted Types + Sanitizer subset.
+
+    Single boot, proxy :8126 + site :8130, fresh disk.
+    /tt.html (no policy): policy create/args/dup/
+    badname/norule/null, illegal constructors, empty
+    values, defaultPolicy null, getAttributeType/
+    getPropertyType, open string sinks (innerHTML/
+    outerHTML/insertAdjacentHTML/document.write/
+    script src/srcdoc), Sanitizer default/allow/
+    remove/dataAttributes, sanitize fragment,
+    sanitizeFor, get(), setHTMLUnsafe.
+    /tt-enforce.html (require-trusted-types-for
+    'script'; trusted-types ttpol default): policy
+    name gate, string sinks blocked (inner/adjacent/
+    outer/write/eval/Function/timers/script src
+    property+setAttribute/srcdoc/setHTMLUnsafe),
+    trusted values allowed, wrong type blocked,
+    setHTML open, violation events + report-uri.
+    /tt-default.html: default policy converts strings
+    (sink name forwarded), eval + script URL via
+    default, duplicate default refused.
+    /tt-report.html (report-only): strings allowed,
+    report-disposition violation events.
+    /tt-demo.html tap runs blocked/sanitized/trusted.
+    Evidence: logs/parallel-tt-serial.log,
+    results/parallel-tt-{page,demo}.png.
+    """
+    tag = "parallel-tt"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "tt-s1",
+                        "tt-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=90):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+        from PIL import Image
+        return Image.open(os.path.join(
+            RESULTS, f"{name}.png")).convert("RGB")
+
+    def find_colour(img, rgb, tol=28, y0=380, y1=2350):
+        hits = []
+        for y in range(y0, y1, 6):
+            for x in range(40, 1040, 12):
+                r, g, b = img.getpixel((x, y))
+                if abs(r - rgb[0]) < tol and \
+                        abs(g - rgb[1]) < tol and \
+                        abs(b - rgb[2]) < tol:
+                    hits.append((x, y))
+        return hits
+
+    def tap_colour(rgb, what, scrolls=5):
+        for attempt in range(scrolls + 1):
+            img = shot("parallel-tt-scan")
+            hits = find_colour(img, rgb)
+            if hits:
+                top = min(y for _, y in hits)
+                cluster = [(x, y) for x, y in hits
+                           if y < top + 90]
+                cx = sum(h[0] for h in cluster) // \
+                    len(cluster)
+                cy = sum(h[1] for h in cluster) // \
+                    len(cluster)
+                qmp.tap(cx, cy)
+                return (cx, cy)
+            if attempt < scrolls:
+                qmp.drag(540, 1800, 540, 800)
+                time.sleep(0.6)
+        raise RuntimeError(f"{what} colour {rgb} not found")
+
+    def page(typed, title, prefix, wants):
+        off = nav(typed, title)
+        for w in wants:
+            if not wait_marker(
+                    off, f"UI JS log {prefix} {w}=ok", 90):
+                chunk = log_from(off)
+                fails = [ln for ln in chunk.splitlines()
+                         if f"UI JS log {prefix} " in ln]
+                raise RuntimeError(
+                    f"{prefix} {w}=ok missing: {fails}")
+        if not wait_marker(
+                off, f"UI JS log {prefix} done=ok", 60):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if prefix in ln or "tt " in ln]
+            raise RuntimeError(
+                f"{prefix} done missing: {fails[-10:]}")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if f"UI JS log {prefix} " in ln
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{prefix} failures: {fails}")
+        steps.append(f"{typed} {len(wants)} legs ok")
+        return off
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        steps.append("boot ok")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        page("127.0.0.1:8130/tt.html", "TT Fixture",
+             "TT",
+             ["api", "policy-create", "policy-args",
+              "policy-dup", "policy-badname",
+              "policy-norule", "policy-null",
+              "ctor-illegal", "empty", "default-null",
+              "type-lookup", "string-inner",
+              "trusted-inner", "outer", "adjacent",
+              "doc-write", "script-src-open",
+              "srcdoc-open", "san-default", "san-allow",
+              "san-remove", "san-dataattr", "san-frag",
+              "san-for", "san-get", "sethtml-unsafe"])
+        img = shot("parallel-tt-page")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("green ok box missing")
+        steps.append("page shot + green box ok")
+
+        page("127.0.0.1:8130/tt-enforce.html",
+             "TT Enforce", "TTE",
+             ["policy-allowed", "policy-denied",
+              "inner-string-blocked", "inner-trusted",
+              "inner-wrong-type", "adjacent-blocked",
+              "adjacent-trusted", "outer-blocked",
+              "outer-trusted", "write-blocked",
+              "write-trusted", "eval-blocked",
+              "eval-trusted", "function-blocked",
+              "function-trusted", "timer-blocked",
+              "script-src-blocked", "script-src-trusted",
+              "script-setattr-blocked",
+              "script-setattr-trusted", "srcdoc-blocked",
+              "srcdoc-trusted", "sethtml-open",
+              "unsafe-blocked", "unsafe-trusted",
+              "timer-trusted", "violation-event",
+              "report-uri"])
+
+        page("127.0.0.1:8130/tt-default.html",
+             "TT Default", "TTD",
+             ["default-policy", "default-convert",
+              "default-sink-name", "default-eval",
+              "default-script-url", "default-dup"])
+
+        page("127.0.0.1:8130/tt-report.html",
+             "TT Report", "TTR",
+             ["inner-allowed", "eval-allowed",
+              "violation-event"])
+
+        off = nav("127.0.0.1:8130/tt-demo.html",
+                  "TT Demo")
+        if not wait_marker(off, "UI JS log DEMO ready=ok",
+                           60):
+            raise RuntimeError("demo ready missing")
+        tap_colour((200, 90, 0), "tt demo button")
+        if not wait_marker(off, "UI JS log DEMO tt=ok",
+                           90):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if "DEMO" in ln or "tt " in ln]
+            raise RuntimeError(f"demo run missing: {fails}")
+        img = shot("parallel-tt-demo")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("demo green box missing")
+        steps.append("demo tap + green box ok")
+        rc = 0
+    except Exception as exc:
+        print(f"FAIL tt: {exc}")
+        rc = 1
+    finally:
+        if qemu:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    for st in steps:
+        print(f"TT {st}")
+    print(f"RESULT tt rc={rc}")
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -53280,6 +53545,8 @@ if __name__ == "__main__":
                            else "parallel-p4s1"))
     if len(sys.argv) > 1 and sys.argv[1] == "cors":
         sys.exit(main_cors())
+    if len(sys.argv) > 1 and sys.argv[1] == "tt":
+        sys.exit(main_tt())
     if len(sys.argv) > 1 and sys.argv[1] == "settings":
         sys.exit(main_settings())
     sys.exit(main())
