@@ -3848,7 +3848,8 @@ static void wk_install_common(JSContext *ctx, JSRuntime *rt,
        this same prototype via wk_sab_wrap, so
        instanceof SharedArrayBuffer still holds. */
     {
-        JSValue ab, at;
+        JSValue ab;
+        JSAtom at;
         proto = JS_NewObject(ctx);
         ab = JS_GetPropertyStr(ctx, glob, "ArrayBuffer");
         ab_proto = JS_GetPropertyStr(ctx, ab, "prototype");

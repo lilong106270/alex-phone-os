@@ -831,6 +831,25 @@ static JSValue wasm_memory_buffer_get(JSContext *ctx,
             w->buffer = JS_UNDEFINED;
             return JS_EXCEPTION;
         }
+        if (w->mem->shared) {
+            /* COOPCOEP-S1: point the shared buffer at
+               our SharedArrayBuffer.prototype so
+               instanceof holds (the native SAB proto
+               is no longer adopted; see worker.c). */
+            JSValue glob = JS_GetGlobalObject(ctx);
+            JSValue ctor = JS_GetPropertyStr(
+                ctx, glob, "SharedArrayBuffer");
+            if (JS_IsObject(ctor)) {
+                JSValue proto = JS_GetPropertyStr(
+                    ctx, ctor, "prototype");
+                if (JS_IsObject(proto))
+                    JS_SetPrototype(ctx, w->buffer,
+                                    proto);
+                JS_FreeValue(ctx, proto);
+            }
+            JS_FreeValue(ctx, ctor);
+            JS_FreeValue(ctx, glob);
+        }
     }
     return JS_DupValue(ctx, w->buffer);
 }
