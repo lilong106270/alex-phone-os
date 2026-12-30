@@ -1,100 +1,5 @@
-# Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-30）
+# Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-31）
 
-（good day）/policy-args/policy-dup/policy-badname/policy-norule/policy-null/
-ctor-illegal/empty/default-null/type-lookup/string-inner/trusted-inner/outer
-（outerHTML get 含 id、set 替换）/adjacent/doc-write/script-src-open/srcdoc-open/
-san-default（onclick/script/javascript:/onerror/iframe/style 全除、data:image
-保留、__pwn=0）/san-allow（div/span 解包、title/id 除、class 留）/san-remove/
-san-dataattr/san-frag/san-for（DIV）/san-get/sethtml-unsafe（onclick 保留）；
-绿盒。tt-enforce.html 28 腿全 ok——policy-allowed/policy-denied/
-inner-string-blocked（内容不变）/inner-trusted/inner-wrong-type/adjacent 双向/
-outer 双向/write 双向/eval 双向/function 双向/timer-blocked/timer-trusted/
-script-src property 双向/script-setattr 双向/srcdoc 双向/sethtml-open（消毒
-非 TT sink）/unsafe 双向/violation-event（n=12、directive/disposition/
-blockedURI 全对）/report-uri（count>0）。tt-default.html 6 腿——default-policy/
-default-convert（evil→safe）/default-sink-name（含 innerHTML）/default-eval/
-default-script-url/default-dup。tt-report.html 3 腿——inner-allowed/
-eval-allowed/violation-event（disposition=report）。demo 真 tap 绿盒
-（DEMO tt=ok）。
-
-**定罪链**：①san-allow 嵌套解包漏 span（promoted 子节点未再查白名单）→
-san_process 递归处理 promoted 子节点；②dataAttributes:false 未生效（只在
-attributes 白名单分支判）→data-* 无条件丢弃；③new Function(TrustedScript)
-报 must be called with new（tt 包装 JS_Call 调 CSP constructor 包装）→改
-JS_CallConstructor；④setTimeout(TrustedScript) 不跑（引擎 timer 只收函数、
-字符串静默回 0）→unwrap 后经 CSP-gated Function 构造转函数体；⑤report-uri
-腿时序（fetch 计数 900ms 未回）→夹具等待放宽 1800ms。均修复复验（tt-run6
-rc=0）。VM 四度换代丢工具链（回归两度 SIGTERM 中断、裁定跑一度被杀），均按
-既定流程恢复（清华源整行换源、装 qemu-system-arm/gcc-aarch64-linux-gnu/
-device-tree-compiler/ipxe-qemu/python3-pil/ffmpeg、还原源、版本核验
-QEMU 8.2.2/gcc 13.3.0/dtc 1.7.0），回归凭 regress.json 断点续跑、全程同一
-构建（封存 MD5 与回归构建一致）。
-
-**回归与门禁**：交叉先行 csp/iframe/forms/jsdom/shadow/sel/clip/tabs2/web/
-worker/sw 11/11 rc=0。167 模式（166 驱动含新 tt＋default）批跑
-152/166 PASS＋12 环境单列＋2 FAIL，单跑裁定 idb PASS（批跑 test site 未起
-基础设施抖动）、live PASS（批跑 RemoteDisconnected 上游断连）→**154 驱动
-PASS＋12 环境单列、零未解释 FAIL**（含 default 155 PASS）。环境单列签名：
-css3/4/6/7/9 openbsd extcss、css5 example、css8/flexprobe/table wikipedia、
-https status -2、ime search marker、search proxy 未起。门禁全过
-（state/tt-s1/gates.txt）：默认构建 MD5 恒 07ff86acf3959c10ec7373ac93488b9a、
-run-shell.sh 带 logfile 真跑与 s8 基线 diff 零、字库 MD5
-ce9d3ff55674695d9c436a55e7111f0c 不变零新字、无 aarch64 QEMU 残留、
-longos-419 未动；UI 封存构建 43,398,720 B／MD5
-167e754810dad08dfd6dafd188e1748c，盘上 Image 即封存构建，存
-state/tt-s1/Image-tt-s1-final。演示视频 results/demo-tt-s1.mp4（65 秒，
-封存构建脚本化真屏实录，关键帧目检绿盒＋三行日志）。
-
-**残余明标**：cap 16 策略/256 trusted 值（槽位 end_page 才释放，长页大量
-create 可耗尽）/32 sanitizer/48 名；属性名 >15 字符无法枚举过滤
-（dom_attr_names cap）；注释被解析器先行丢弃；setHTML 不触发 shadow DOM
-生命周期回调（innerHTML setter 会）；worker realm 无 trustedTypes；
-eval 包装 indirect（CSP-S1 先例）；document.write 无解析插入点（追加 body
-末尾）；动态 script 执行无路径（CSP-S1 残余，script src 只 gate＋落属性）；
-meta 交付 require/trusted-types 按 CSP meta 规则处理；Sanitizer 配置
-elements/attributes 的命名空间/属性级 {name,attributes} 细粒度不建模；
-getAttributeType/getPropertyType 子集表外回 null。**无新包**（商店仍
-23 包、邮箱 mail 1.4）。
-**浏览器面：Trusted Types＋Sanitizer 子集落地。**
-
-## COOPCOEP-S1 跨源隔离子集（2026-12-30 收官）
-
-**口径**：Cross-Origin-Opener-Policy（same-origin/same-origin-allow-popups/
-unsafe-none＋Report-Only）、Cross-Origin-Embedder-Policy（require-corp/
-credentialless＋Report-Only）、Cross-Origin-Resource-Policy（same-origin/
-same-site/cross-origin 本体执法）、crossOriginIsolated 真值（secure context
-＋COOP same-origin＋COEP require-corp/credentialless）、隔离联动
-SharedArrayBuffer/Atomics.wait/WebAssembly.Memory({shared:true}) 真门控、
-COEP 下跨源子资源 CORP/CORS 闸口、Reporting-Endpoints/Report-To 报告
-（application/reports+json）。同站判定 scheme 相同＋host 末两段相同
-（IP/localhost/单段为自身站、127.0.0.1 与 localhost 互为跨站，无公共
-后缀表明标）。
-
-**实现**（全进 BUILD_UI；备份 state/coopcoep-s1/*.orig）：
-- `arm64-p1/coopcoep.c/h` 新约 1100 行：文档头解析（非法值回落
-  unsafe-none/none、多头首个获胜明标、report-to 参数、Reporting-Endpoints
-  name="url" 列表、Report-To JSON 子集首 group 首 url、cap 4 端点）、
-  隔离真值、CORP 本体闸口（no-cors 子资源 img/script/style/media/poster/
-  fetch/worker 脚本/iframe 文档）、COEP require-corp 闸口（跨源 no-cors
-  无 CORP 放行且无 ACAO 则阻断、report-only 放行＋报告）、credentialless
-  省略 cookie（fetch/jsrun cors_plan suppress、iframe/worker 脚本/ui.c
-  ui_ck_suppress_set＋g_ck_suppress＋TLS job no_cookies 逐 job；CORP 在
-  credentialless 下仍执法明标）、iframe 闸口（父 require-corp 时跨源子
-  文档须 CORP 放行或自带 COEP、子 crossOriginIsolated＝父隔离∧（同源
-  ∨子带 COEP）、srcdoc/about:blank 继承）、window.open WindowProxy
-  （closed/opener/name/location.href get/set/postMessage/close/focus/blur，
-  弹窗文档不真加载不新开标签明标、COOP same-origin 跨源切断 opener=null
-  ＋href getter SecurityError＋setter 可导航、allow-popups 保留、
-  report-only 只报告、noopener/noreferrer 返回 null、命名复用、cap 8）、
-  报告队列 cap 16 tick 泵 POST、串口 marker COOPCOEP/COEP/CORP/COOP。
-- SAB 真门控：非隔离页 coop_install 删除全局 SharedArrayBuffer、worker
-  realm 按 coop_isolated() 装 SAB＋真值 crossOriginIsolated（替换原硬编码
-  true）、wasm shared 非隔离抛 TypeError；/wasm2.html 与 /worker.html
-  路由加 COOP+COEP 头走诚实隔离路线。定罪三项：wk SAB 套原生 SAB 原型
-  致 sab.byteLength 类校验抛错（改自建原型＋自有 byteLength getter）、
-  原生 Atomics 拒非 shared 类 SAB（Atomics 全套改 JS shim 无条件安装、
-  单 agent 口径）、wasm shared buffer instanceof（buffer 原型指向自家
-  SAB.prototype）。
 - 接线：ui.c 文档头 coop_page_begin 与 csp 并列、子资源事后闸口读
   g_resp_hdrs（串行/并行/TLS 完成点、poster、音视频 range 后）；jsrun.c
   tt_install 后 coop_install、fetch no-cors 双路闸口、live 表尾追加
@@ -150,3 +55,98 @@ Atomics 单 agent（wait 不真阻塞、notify 恒 0）；SAB 原型继承
 ArrayBuffer.prototype（与规范不符明标）。**无新包**（商店仍 23 包、
 邮箱 mail 1.4）。
 **浏览器面：跨源隔离（COOP/COEP/CORP）子集落地，PNA 仍未做。**
+
+## PNA-S1 Private Network Access 子集（2026-12-31 收官）
+
+**范围**：地址空间分类 public/private/local、公网→私有/本地
+fetch/XHR 预检（Access-Control-Request-Private-Network /
+Allow-Private-Network）、targetAddressSpace、iframe
+allow="private-network-access" 联动、子资源预抓取闸口；
+残余明标。只进 BUILD_UI。
+
+**实现**：
+- 新 pna.c/h（分类＋页面空间＋子资源闸口＋响应头 opt-in
+  检查，宿主单测 29 例全过）：127/8、0/8、::1、localhost、
+  *.localhost=local；10/8、172.16/12、192.168/16、
+  169.254/16、100.64/10、fc00::/7、fe80::/10、*.local=
+  private；其余主机名/IP=public；非 http(s)/ws(s)=unknown
+  不 gate。按 URL host 分类不按 DNS 结果（明标）。
+- jsrun.c：cors_plan 增 pna（目标比页面更私密且 mode 非
+  same-origin 时强制预检，simple/no-cors 亦然；XHR 同路），
+  预检带 ACRPN: true，答案须 ACAPN: true 否则 actual 永不
+  发送 TypeError；预检缓存带 pna 位（非 PNA 答案不覆盖
+  PNA 请求）；forbidden 表加 ACRPN 防伪造；
+  targetAddressSpace 解析（unknown/public/private/local，
+  非法 TypeError）、Request 属性/继承/clone、声明与实际
+  空间不一致 fetch 入队前 reject（子集口径明标）；
+  WebSocket 到更私密空间异步 error/close 1006 拒绝
+  （无预检，明标）。
+- ui.c：pna_page_begin 与 coop 并列安装（文档＋错误页）；
+  img/script/style/@import/media/poster 预抓取闸口紧邻
+  CSP 闸口，阻断打 PNA blocked marker 且 wire 零请求。
+- iframe.c：更私密 frame 须 allow token（无则抓取前阻断）
+  ＋子文档响应 ACAPN（无则抓取后阻断不呈现）；
+  srcdoc/about:blank/data: 不 gate。无完整 Permissions
+  Policy API（明标）。
+- 夹具：proxy :8130 别名主机 plumbing（93.184.216.34
+  public / 192.168.1.50 private / 10.0.0.5，改写上游
+  127.0.0.1 保 Host 头，真 80/443 不受影响，明标）；
+  site /pna.html、/pna-private.html、/pna-local.html、
+  /pna-demo.html＋/pna-* 端点（wire 日志 host/origin/
+  acrpn）；ui-drive pna 模式单 boot 逐页腿＋串口＋wire
+  11 项＋demo 点按。
+
+**验收逐腿**：public 页 21 腿全过（embed script/style 阻断 wire 零请求＋
+同源放行；iframe 三帧仅 allow token＋ACAPN 头一帧
+postMessage msgs=1，无 token 抓取前阻断、有 token 无头
+抓取后阻断；fetch priv/local 预检带 ACRPN 放行、
+noallow 预检无 ACAPN reject 且 actual 零命中、预检缓存
+OPTIONS 恰 1 次两次命中、no-cors opaque 放行/reject、
+XHR 放行/onerror；targetAddressSpace match 放行、
+mismatch reject、bogus TypeError、Request 属性＋fetch
+继承；WebSocket 私有 error/close 1006），private 页 4 腿
+（img 同空间放行、local img 阻断、fetch local 预检放行、
+fetch public 无预检 acao 零预检）、local 页 4 腿（img
+私有放行、fetch 三向放行），wire 11 项全过（预检
+acrpn=true、noallow actual 零命中、私有 img 仅 local 页
+命中 1 次、私有 script/style 零请求、child-allow 恰 1
+次、child 私有 host 恰 2 次、local child 零命中），
+demo 点按绿盒。串口 marker 齐（page space 三档、PNA
+blocked img/script/style/iframe×2/websocket、pna
+preflight ok/blocked、tas-mismatch）。证据
+logs/parallel-pna-{serial,proxy,site}.log、
+results/parallel-pna-{page,demo,scan}.png。交叉模式
+cors/csp/iframe/coopcoep/tt/web 单跑全过。
+
+**回归与门禁**：169 模式（168 驱动含新增 pna＋default 门禁）回归
+**155 驱动 PASS＋13 环境单列、零未解释 FAIL**（含
+default 156 PASS）。批跑 150 PASS＋12 ENV＋6 FAIL，批
+FAIL 单跑裁定：conn/mail3/sec/nettiles/http2 单跑全
+PASS（批污染/时序，mail3 body 截断、nettiles z7 28/55、
+http2 h2-api 缺失均单跑复原），https 单跑 status -2
+为已知出口环境签名（批内 status -1 同族）转 ENV；13
+ENV 签名：css3/4/6/7/9 openbsd extcss、css5 example、
+css8/flexprobe/table wikipedia、ime search marker、
+sattiles 40/50、search proxy 未起、https status -2。
+回归跨 VM 三度换代凭 regress.json 断点续跑，Image MD5
+全程不变同一构建；工具链按清华源整行换 URIs 恢复后
+还原。门禁全过：默认构建 MD5
+`07ff86acf3959c10ec7373ac93488b9a` 不变、run-shell 与
+s8 diff 零、字库 MD5 未动零新字、无 aarch64 QEMU
+残留、longos-419 未动。UI 封存构建 43,423,520 B／MD5
+`87445fdf4b427e658a1fbb4a2ae4f983`（门禁重建与回归
+构建一致），存 state/pna-s1/Image-pna-s1-final，盘上
+Image 为封存构建。演示视频 results/demo-pna-s1.mp4
+（70 秒，封存构建录制，关键帧目检绿盒＋DEMO pna=ok）。
+
+**残余明标**：DNS 结果不分类（public 名解析到私有 IP
+不抓）；简写/十六进制 IPv4 按主机名；顶层导航与表单
+提交不 gate（规范口径）；worker 脚本 same-origin 不
+单独 gate、worker/SW realm fetch 不 gate（CORS 先例）；
+重定向中间跳进更私密空间不逐跳复查（CORS 残余）；
+font 本就不抓取、SW 脚本未 gate；targetAddressSpace
+不一致在 fetch 时 reject（构造只存声明）；iframe allow
+只做 private-network-access token、无 permissionsPolicy
+API；WebSocket 无预检直接拒绝。**无新包**（商店仍
+23 包、邮箱 mail 1.4）。
+**浏览器面：Private Network Access 子集落地。**
