@@ -54890,6 +54890,342 @@ def main_pna():
     print(f"RESULT pna rc={rc}")
     return rc
 
+def main_wgate():
+    """WGATE-S1: worker/SW realm fetch gate.
+
+    Single boot, proxy :8126 + site :8130, fresh disk.
+    /wgate.html (127.0.0.1): dedicated-worker fetch
+    legs - same-origin basic, cross-origin without
+    ACAO rejected, with ACAO allowed + Origin echo +
+    expose filtering, PUT preflight, narrow preflight
+    rejected (actual never sent), same-origin mode
+    rejected (no wire hit), no-cors opaque shape,
+    credentials include/same-origin/omit cookie
+    rules, bad enums, forbidden-header stripping.
+    /wgate-csp.html: creating-page CSP connect-src
+    blocks the worker cross fetch, same + importScripts
+    allowed. /wgate-csp2.html: script-src without
+    'self' blocks importScripts. /wgate-pna.html
+    (public origin): worker fetch to private forces
+    the PNA preflight, no-allow rejected with the
+    actual never sent. /wgate-pp.html: Permissions-
+    Policy private-network-access=() rejects before
+    any preflight. /wgate-sw/page.html: SW realm
+    fetch legs + Cache add/addAll gate, reported
+    through a fetch-intercepted results response.
+    /wgate-demo.html tap runs the headline legs.
+    Evidence: logs/parallel-wgate-serial.log,
+    results/parallel-wgate-{page,demo}.png.
+    """
+    tag = "parallel-wgate"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "wgate-s1",
+                        "wgate-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=90):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+        from PIL import Image
+        return Image.open(os.path.join(
+            RESULTS, f"{name}.png")).convert("RGB")
+
+    def find_colour(img, rgb, tol=28, y0=380, y1=2350):
+        hits = []
+        for y in range(y0, y1, 6):
+            for x in range(40, 1040, 12):
+                r, g, b = img.getpixel((x, y))
+                if abs(r - rgb[0]) < tol and \
+                        abs(g - rgb[1]) < tol and \
+                        abs(b - rgb[2]) < tol:
+                    hits.append((x, y))
+        return hits
+
+    def tap_colour(rgb, what, scrolls=5):
+        for attempt in range(scrolls + 1):
+            img = shot("parallel-wgate-scan")
+            hits = find_colour(img, rgb)
+            if hits:
+                top = min(y for _, y in hits)
+                cluster = [(x, y) for x, y in hits
+                           if y < top + 90]
+                cx = sum(h[0] for h in cluster) // \
+                    len(cluster)
+                cy = sum(h[1] for h in cluster) // \
+                    len(cluster)
+                qmp.tap(cx, cy)
+                return (cx, cy)
+            if attempt < scrolls:
+                qmp.drag(540, 1800, 540, 800)
+                time.sleep(0.6)
+        raise RuntimeError(f"{what} colour {rgb} not found")
+
+    def page(typed, title, prefix, wants, serial=()):
+        off = nav(typed, title)
+        for w in wants:
+            if not wait_marker(
+                    off, f"UI JS log {prefix} {w}=ok", 90):
+                chunk = log_from(off)
+                fails = [ln for ln in chunk.splitlines()
+                         if f"UI JS log {prefix} " in ln]
+                raise RuntimeError(
+                    f"{prefix} {w}=ok missing: {fails}")
+        if not wait_marker(
+                off, f"UI JS log {prefix} done=ok", 60):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if prefix in ln or "wgate" in ln]
+            raise RuntimeError(
+                f"{prefix} done missing: {fails[-14:]}")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if f"UI JS log {prefix} " in ln
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{prefix} failures: {fails}")
+        for needle in serial:
+            if needle not in chunk:
+                raise RuntimeError(
+                    f"{prefix} serial missing {needle!r}")
+        steps.append(f"{typed} {len(wants)} legs ok")
+        return off
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        steps.append("boot ok")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        page("127.0.0.1:8130/wgate.html", "WGATE Fixture",
+             "WGATE",
+             ["same", "cross-none", "cross-acao", "expose",
+              "preflight", "preflight-narrow",
+              "mode-same-origin", "no-cors-opaque",
+              "cred-include", "cred-same-origin-cross",
+              "cred-omit", "bad-mode", "bad-credentials",
+              "forbidden-strip"],
+             serial=[
+                 "wgate blocked cors "
+                 "url=http://localhost:8130/cors-none",
+                 "wgate preflight "
+                 "url=http://localhost:8130/cors-pre",
+                 "wgate preflight ok "
+                 "url=http://localhost:8130/cors-pre",
+                 "wgate cors preflight blocked "
+                 "url=http://localhost:8130/"
+                 "cors-pre-narrow",
+                 "wgate blocked same-origin-mode "
+                 "url=http://localhost:8130/cors-mode-so",
+                 "wgate opaque "
+                 "url=http://localhost:8130/cors-echo",
+             ])
+        img = shot("parallel-wgate-page")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("green ok box missing")
+        steps.append("page shot + green box ok")
+
+        page("127.0.0.1:8130/wgate-csp.html", "WGATE CSP",
+             "WGATECSP",
+             ["csp-cross", "csp-same", "csp-import"],
+             serial=["CSP blocked directive=connect-src"])
+
+        page("127.0.0.1:8130/wgate-csp2.html",
+             "WGATE Import", "WGATEIMP",
+             ["import-blocked"],
+             serial=["CSP blocked directive=script-src"])
+
+        page("93.184.216.34:8130/wgate-pna.html",
+             "WGATE PNA", "WGATEPNA",
+             ["pna-ok", "pna-noallow"],
+             serial=[
+                 "wgate pna preflight "
+                 "url=http://192.168.1.50:8130/pna-ok",
+                 "wgate pna preflight ok "
+                 "url=http://192.168.1.50:8130/pna-ok",
+                 "wgate pna preflight blocked "
+                 "url=http://192.168.1.50:8130/"
+                 "pna-noallow",
+             ])
+
+        page("93.184.216.34:8130/wgate-pp.html",
+             "WGATE PP", "WGATEPP",
+             ["pp-blocked"],
+             serial=["wgate blocked permpol "
+                     "url=http://192.168.1.50:8130/"
+                     "pna-cache"])
+
+        page("127.0.0.1:8130/wgate-sw/page.html",
+             "WGATE SW", "WGATESW",
+             ["controller", "cache-add-none",
+              "cache-add-acao", "cache-addall",
+              "sw-cross-none", "sw-cross-acao",
+              "sw-expose", "sw-mode-same-origin",
+              "sw-no-cors-opaque", "sw-same",
+              "sw-request-attrs"])
+
+        # wire evidence from the site log
+        with open(sitelog) as fh:
+            site = fh.read()
+        cors = [ln for ln in site.splitlines()
+                if "WEBTEST CORS " in ln]
+        pna = [ln for ln in site.splitlines()
+               if "WEBTEST PNA " in ln]
+
+        def cwire(method, path):
+            return [ln for ln in cors
+                    if f"WEBTEST CORS {method} {path} "
+                    in ln]
+
+        def pwire(method, path):
+            return [ln for ln in pna
+                    if f"WEBTEST PNA {method} {path} "
+                    in ln]
+
+        checks = [
+            ("worker preflight sent with acrm/acrh",
+             any("acrm=PUT" in ln and
+                 "x-test" in ln.lower() and
+                 "origin=http://127.0.0.1:8130" in ln
+                 for ln in cwire("OPTIONS", "/cors-pre"))),
+            ("worker PUT actual sent with origin",
+             any("origin=http://127.0.0.1:8130" in ln
+                 for ln in cwire("PUT", "/cors-pre"))),
+            ("narrow preflight actual never sent",
+             cwire("PUT", "/cors-pre-narrow") == []),
+            ("same-origin mode never sent",
+             cwire("GET", "/cors-mode-so") == []),
+            ("pna preflight carried acrpn",
+             any("acrpn=true" in ln
+                 for ln in pwire("OPTIONS", "/pna-ok"))),
+            ("pna noallow actual never sent",
+             pwire("GET", "/pna-noallow") == []),
+            ("pp block sent no preflight",
+             pwire("OPTIONS", "/pna-cache") == [] and
+             pwire("GET", "/pna-cache") == []),
+        ]
+        for name, good in checks:
+            if not good:
+                raise RuntimeError(
+                    f"wire check failed: {name}: "
+                    f"{cors[-8:]} {pna[-8:]}")
+        steps.append(f"{len(checks)} wire checks ok")
+
+        off = nav("127.0.0.1:8130/wgate-demo.html",
+                  "WGATE Demo")
+        if not wait_marker(off, "UI JS log DEMO ready=ok",
+                           60):
+            raise RuntimeError("demo ready missing")
+        tap_colour((200, 90, 0), "wgate demo button")
+        if not wait_marker(off, "UI JS log DEMO done=ok",
+                           90):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if "DEMO" in ln or "wgate" in ln]
+            raise RuntimeError(f"demo run missing: {fails}")
+        img = shot("parallel-wgate-demo")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("demo green box missing")
+        steps.append("demo tap + green box ok")
+        rc = 0
+    except Exception as exc:
+        print(f"FAIL wgate: {exc}")
+        rc = 1
+    finally:
+        if qemu:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    for st in steps:
+        print(f"WGATE {st}")
+    print(f"RESULT wgate rc={rc}")
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -55234,6 +55570,8 @@ if __name__ == "__main__":
         sys.exit(main_fetchmeta())
     if len(sys.argv) > 1 and sys.argv[1] == "sri":
         sys.exit(main_sri())
+    if len(sys.argv) > 1 and sys.argv[1] == "wgate":
+        sys.exit(main_wgate())
     if len(sys.argv) > 1 and sys.argv[1] == "settings":
         sys.exit(main_settings())
     sys.exit(main())

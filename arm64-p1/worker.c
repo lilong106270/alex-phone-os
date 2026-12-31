@@ -54,6 +54,7 @@
 #include "csp.h" /* CSP-S1 */
 #include "coopcoep.h" /* COOPCOEP-S1 */
 #include "fetchmeta.h" /* FETCHMETA-S1 */
+#include "wgate.h" /* WGATE-S1 */
 extern void ui_ck_suppress_set(int v);
 
 extern void *malloc(size_t);
@@ -2910,6 +2911,13 @@ static JSValue wk_import_scripts(JSContext *ctx,
                     ctx, "NetworkError",
                     "importScripts must be same-origin");
         }
+        /* WGATE-S1: importScripts rides the creating
+           page's CSP script-src (stated inheritance);
+           the same-origin rule above stays */
+        if (!csp_allow_url(CSPD_SCRIPT, url))
+            return wk_throw_dom(ctx, "NetworkError",
+                                "importScripts blocked "
+                                "by CSP");
         wk_scopy(final_url, url, sizeof final_url);
         if (wk_fetch_script(url, &script, &slen, final_url,
                             sizeof final_url,
@@ -3099,6 +3107,8 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
     char method[16], hdrtext[2048], ctype[128];
     char fm_mode[24], fm_init[WK_URL_MAX];
     int fm_pol = FM_POL_DEFAULT, fm_no_ref = 0;
+    int wg_mode = WG_MODE_CORS, wg_cred = WG_CRED_SAMEORIGIN;
+    int wg_bad_enum = 0;
     wk_scopy(fm_mode, "cors", sizeof fm_mode);
     wk_scopy(fm_init, "", sizeof fm_init);
     char *body = 0;
@@ -3187,10 +3197,26 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
                                           "mode");
             if (JS_IsString(xv)) {
                 const char *ms = JS_ToCString(ctx, xv);
-                if (ms && (!strcmp(ms, "cors") ||
-                           !strcmp(ms, "no-cors") ||
-                           !strcmp(ms, "same-origin")))
+                int m = ms ? wg_parse_mode(ms) : -1;
+                if (m < 0)
+                    wg_bad_enum = 1;
+                else {
+                    wg_mode = m;
                     wk_scopy(fm_mode, ms, sizeof fm_mode);
+                }
+                if (ms)
+                    JS_FreeCString(ctx, ms);
+            }
+            JS_FreeValue(ctx, xv);
+            xv = JS_GetPropertyStr(ctx, argv[1],
+                                   "credentials");
+            if (JS_IsString(xv)) {
+                const char *ms = JS_ToCString(ctx, xv);
+                int c = ms ? wg_parse_cred(ms) : -1;
+                if (c < 0)
+                    wg_bad_enum = 1;
+                else
+                    wg_cred = c;
                 if (ms)
                     JS_FreeCString(ctx, ms);
             }
@@ -3241,47 +3267,117 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
             JS_FreeValue(ctx, bv);
         }
     }
-    wk_scopy(final_url, url, sizeof final_url);
-    {
-        struct fm_ctx fctx;
-        fm_ctx_init(&fctx,
-                    fm_init[0] ? fm_init
-                               : g_wk.workers[wi].url,
-                    fm_pol, fm_mode, "empty", 0);
-        fctx.no_referrer = fm_no_ref;
-        fm_arm(&fctx);
-    }
-    rc = sw_host_net_fetch(url, method,
-                           hdrtext[0] ? hdrtext : 0, body,
-                           blen, ctype[0] ? ctype : 0,
-                           &status, hdrs, sizeof hdrs, &hlen,
-                           &resp_body, &resp_len, final_url,
-                           sizeof final_url);
-    fm_disarm();
-    free(body);
-    if (rc != 0) {
-        free(resp_body);
+    if (wg_bad_enum) {
+        free(body);
         return wk_rejected(
             ctx, wk_dom_error(ctx, "TypeError",
-                              "fetch failed"));
+                              "invalid mode/credentials"));
     }
-    resp = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, resp, "status",
-                      JS_NewInt32(ctx, status));
-    JS_SetPropertyStr(ctx, resp, "ok",
-                      JS_NewBool(ctx, status >= 200 &&
-                                          status < 300));
-    JS_SetPropertyStr(ctx, resp, "url",
-                      JS_NewString(ctx, final_url));
-    JS_SetPropertyStr(
-        ctx, resp, "__wk_body",
-        JS_NewArrayBufferCopy(
-            ctx, (const uint8_t *)(resp_body ? resp_body : ""),
-            (size_t)resp_len));
-    free(resp_body);
-    headers = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, headers, "__wk_hdrs",
-                      JS_NewStringLen(ctx, hdrs, (size_t)hlen));
+    /* normalize the well-known methods (fetch rule) */
+    {
+        static const char *known[] = {
+            "DELETE", "GET", "HEAD", "OPTIONS", "POST",
+            "PUT", 0};
+        int i, j;
+        for (i = 0; known[i]; i++) {
+            int eq = 1;
+            for (j = 0; known[i][j]; j++) {
+                char c = method[j];
+                if (c >= 'a' && c <= 'z')
+                    c = (char)(c - 32);
+                if (c != known[i][j])
+                    eq = 0;
+            }
+            if (eq && !method[j])
+                wk_scopy(method, known[i], sizeof method);
+        }
+    }
+    /* a string body defaults to text/plain unless the
+       author set a Content-Type header (fetch rule;
+       the header then rides hdrtext, ctype stays 0 so
+       the builder does not duplicate it) */
+    if (body && !strstr(hdrtext, "Content-Type:") &&
+        !strstr(hdrtext, "content-type:"))
+        wk_scopy(ctype, "text/plain;charset=UTF-8",
+                 sizeof ctype);
+    wk_scopy(final_url, url, sizeof final_url);
+    {
+        /* WGATE-S1: CSP connect-src + CORS/PNA/
+           Permissions-Policy gate + Origin injection,
+           against the creating page's policy state
+           (stated inheritance) */
+        struct wg_req rq;
+        struct wg_out gout;
+        char vis[4096];
+        int vlen;
+        memset(&rq, 0, sizeof rq);
+        rq.worker_url = g_wk.workers[wi].url;
+        rq.url = url;
+        rq.method = method;
+        rq.hdrtext = hdrtext[0] ? hdrtext : 0;
+        rq.body = body;
+        rq.blen = blen;
+        rq.ctype = ctype[0] ? ctype : 0;
+        rq.mode = wg_mode;
+        rq.cred = wg_cred;
+        rq.fm_init = fm_init[0] ? fm_init : 0;
+        rq.fm_pol = fm_pol;
+        rq.fm_mode = fm_mode;
+        rq.fm_dest = "empty";
+        rq.fm_no_ref = fm_no_ref;
+        rc = wg_fetch(&rq, hdrs, (int)sizeof hdrs, &gout);
+        free(body);
+        if (rc != 0)
+            return wk_rejected(
+                ctx, wk_dom_error(ctx, "TypeError",
+                                  "fetch failed"));
+        status = gout.status;
+        hlen = gout.hlen;
+        resp_body = gout.body;
+        resp_len = gout.blen;
+        wk_scopy(final_url, gout.final_url,
+                 sizeof final_url);
+        resp = JS_NewObject(ctx);
+        /* opaque masking: status 0 / ok false / url ""
+           / headers empty / body empty (CORS-S1 shape) */
+        JS_SetPropertyStr(ctx, resp, "status",
+                          JS_NewInt32(ctx, gout.opaque
+                                               ? 0
+                                               : status));
+        JS_SetPropertyStr(
+            ctx, resp, "ok",
+            JS_NewBool(ctx, !gout.opaque && status >= 200 &&
+                                status < 300));
+        JS_SetPropertyStr(
+            ctx, resp, "url",
+            JS_NewString(ctx, gout.opaque ? ""
+                                          : final_url));
+        JS_SetPropertyStr(
+            ctx, resp, "type",
+            JS_NewString(ctx, gout.opaque ? "opaque"
+                               : gout.xo ? "cors"
+                                         : "basic"));
+        if (gout.opaque)
+            JS_SetPropertyStr(ctx, resp, "body", JS_NULL);
+        JS_SetPropertyStr(
+            ctx, resp, "__wk_body",
+            JS_NewArrayBufferCopy(
+                ctx,
+                (const uint8_t *)(gout.opaque
+                                      ? ""
+                                      : resp_body
+                                            ? resp_body
+                                            : ""),
+                (size_t)(gout.opaque ? 0 : resp_len)));
+        free(resp_body);
+        vlen = wg_filter_headers(hdrs, hlen, gout.xo,
+                                 wg_cred, gout.opaque, vis,
+                                 (int)sizeof vis);
+        headers = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, headers, "__wk_hdrs",
+                          JS_NewStringLen(ctx, vis,
+                                          (size_t)vlen));
+    }
     JS_SetPropertyStr(
         ctx, headers, "get",
         JS_NewCFunction(ctx, wk_headers_get, "get", 1));

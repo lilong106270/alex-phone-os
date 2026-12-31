@@ -50705,6 +50705,405 @@ console.log("SRI done=ok");
 </html>
 """
 
+# WGATE-S1 fixtures: worker/SW realm fetch gate.
+# The page lives on http://127.0.0.1:8130, cross-origin
+# targets on http://localhost:8130 (the CORS-S1 dual
+# origin), private targets on 192.168.1.50 (the PNA-S1
+# proxy alias). Worker legs run inside the worker and
+# report back as [name, ok, detail] triples.
+WGATE_WORKER_JS = r"""
+var X = "http://localhost:8130";
+var results = [];
+function leg(name, ok, detail) {
+  results.push([name, !!ok, detail || ""]);
+}
+function expectReject(name, p) {
+  return p.then(function (r) {
+    leg(name, false, "resolved status=" + r.status);
+  }, function (e) {
+    leg(name, e && e.name === "TypeError",
+        "err=" + (e && e.name));
+  });
+}
+async function runMain() {
+  var r = await fetch("/cors-same");
+  var t = await r.text();
+  leg("same", r.type === "basic" && r.status === 200 &&
+      r.headers.get("x-reply") === "same-hdr" &&
+      r.headers.get("set-cookie") === null &&
+      t.indexOf("same-ok") >= 0,
+      "type=" + r.type + " body=" + t);
+  await expectReject("cross-none", fetch(X + "/cors-none"));
+  r = await fetch(X + "/cors-echo");
+  t = await r.text();
+  leg("cross-acao", r.type === "cors" &&
+      r.status === 200 &&
+      r.headers.get("x-reply") === null &&
+      (r.headers.get("content-type") || "")
+        .indexOf("text/plain") >= 0 &&
+      t.indexOf("origin=http://127.0.0.1:8130") >= 0,
+      "type=" + r.type + " body=" + t);
+  r = await fetch(X + "/cors-echo-expose");
+  leg("expose", r.headers.get("x-reply") === "hello-hdr" &&
+      r.headers.get("x-secret") === null,
+      "x-reply=" + r.headers.get("x-reply"));
+  await r.text();
+  r = await fetch(X + "/cors-pre", {
+    method: "PUT",
+    headers: { "X-Test": "wg1",
+               "Content-Type": "application/json" },
+    body: "{}"
+  });
+  t = await r.text();
+  leg("preflight", r.status === 200 &&
+      t.indexOf("method=PUT") >= 0 &&
+      t.indexOf("x-test=wg1") >= 0 &&
+      t.indexOf("origin=http://127.0.0.1:8130") >= 0,
+      "body=" + t);
+  await expectReject("preflight-narrow",
+    fetch(X + "/cors-pre-narrow", {
+      method: "PUT", headers: { "X-Test": "wg2" },
+      body: "x"
+    }));
+  await expectReject("mode-same-origin",
+    fetch(X + "/cors-mode-so", { mode: "same-origin" }));
+  r = await fetch(X + "/cors-echo", { mode: "no-cors" });
+  t = await r.text();
+  leg("no-cors-opaque", r.type === "opaque" &&
+      r.status === 0 && r.ok === false && r.url === "" &&
+      r.body === null &&
+      r.headers.get("content-type") === null && t === "",
+      "type=" + r.type + " status=" + r.status);
+  r = await fetch(X + "/cors-cred",
+                  { credentials: "include" });
+  await r.text();
+  r = await fetch(X + "/cors-cred",
+                  { credentials: "include" });
+  t = await r.text();
+  leg("cred-include",
+      t.indexOf("corsc=") >= 0 &&
+      r.headers.get("x-reply") === "cred-hdr",
+      "body=" + t);
+  r = await fetch(X + "/cors-cred");
+  t = await r.text();
+  leg("cred-same-origin-cross",
+      t.indexOf("corsc=") < 0, "body=" + t);
+  r = await fetch("/cors-same-echo",
+                  { credentials: "omit" });
+  var t1 = await r.text();
+  r = await fetch("/cors-same-echo");
+  var t2 = await r.text();
+  leg("cred-omit", t1.indexOf("same=1") < 0 &&
+      t2.indexOf("same=1") >= 0, t1 + " | " + t2);
+  await expectReject("bad-mode",
+    fetch(X + "/cors-echo", { mode: "bogus" }));
+  await expectReject("bad-credentials",
+    fetch(X + "/cors-echo", { credentials: "bogus" }));
+  r = await fetch(X + "/cors-echo", {
+    headers: { "Origin": "http://evil.example",
+               "Cookie": "evil=1" }
+  });
+  t = await r.text();
+  leg("forbidden-strip",
+      t.indexOf("origin=http://127.0.0.1:8130") >= 0 &&
+      t.indexOf("evil") < 0, "body=" + t);
+}
+async function runCsp() {
+  await expectReject("csp-cross",
+                     fetch(X + "/cors-echo"));
+  var r = await fetch("/cors-same");
+  leg("csp-same", r.status === 200, "status=" + r.status);
+  await r.text();
+  try {
+    importScripts("/wgate-lib.js");
+    leg("csp-import", self.__wgateLib === 7,
+        "lib=" + self.__wgateLib);
+  } catch (e) {
+    leg("csp-import", false, "err=" + (e && e.name));
+  }
+}
+async function runPna() {
+  var P = "http://192.168.1.50:8130";
+  var r = await fetch(P + "/pna-ok");
+  var t = await r.text();
+  leg("pna-ok", r.status === 200 &&
+      t.indexOf("pna-ok") >= 0, "body=" + t);
+  await expectReject("pna-noallow",
+                     fetch(P + "/pna-noallow"));
+}
+async function runPp() {
+  var P = "http://192.168.1.50:8130";
+  await expectReject("pp-blocked", fetch(P + "/pna-cache"));
+}
+async function runDemo() {
+  var r = await fetch(X + "/cors-echo");
+  var t = await r.text();
+  leg("demo-acao", r.status === 200 &&
+      t.indexOf("origin=http://127.0.0.1:8130") >= 0,
+      "body=" + t);
+  await expectReject("demo-blocked",
+                     fetch(X + "/cors-none"));
+  r = await fetch(X + "/cors-echo", { mode: "no-cors" });
+  leg("demo-opaque", r.type === "opaque" &&
+      r.status === 0, "type=" + r.type);
+}
+self.onmessage = function (e) {
+  var mode = e.data && e.data.mode;
+  var run = mode === "csp" ? runCsp
+          : mode === "pna" ? runPna
+          : mode === "pp" ? runPp
+          : mode === "demo" ? runDemo
+          : runMain;
+  run().then(function () {
+    postMessage({ results: results });
+  }, function (err) {
+    leg("step-throw", false,
+        err && err.message ? err.message : "" + err);
+    postMessage({ results: results });
+  });
+};
+"""
+WGATE_LIB_JS = "self.__wgateLib = 7;\n"
+WGATE_WORKER_IMP_JS = r"""
+self.onmessage = function () {
+  var results = [];
+  try {
+    importScripts("/wgate-lib.js");
+    results.push(["import-allowed",
+                  self.__wgateLib === 7,
+                  "lib=" + self.__wgateLib]);
+  } catch (e) {
+    results.push(["import-blocked", true,
+                  "err=" + (e && e.name)]);
+  }
+  postMessage({ results: results });
+};
+"""
+
+def _wgate_page(title, prefix, worker, mode, extra=""):
+    return """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>%s</title>
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; padding: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #go { display: block; width: 520px; height: 110px;
+        background-color: rgb(200, 90, 0);
+        font-size: 34px; }
+  #log { font-size: 28px; }
+</style></head>
+<body>
+<h1>%s</h1>
+<div id="ok"></div>
+%s
+<div id="log">log</div>
+<script>
+var PREFIX = "%s";
+function runWorker() {
+  var w = new Worker("%s");
+  var allOk = true;
+  w.onmessage = function (e) {
+    var rs = e.data.results;
+    for (var i = 0; i < rs.length; i++) {
+      console.log(PREFIX + " " + rs[i][0] + "=" +
+                  (rs[i][1] ? "ok" : "FAIL") +
+                  (rs[i][2] ? " " + rs[i][2] : ""));
+      if (!rs[i][1]) allOk = false;
+    }
+    if (allOk)
+      document.getElementById("ok").className = "good";
+    document.getElementById("log").textContent =
+      PREFIX + " done";
+    console.log(PREFIX + " done=" +
+                (allOk ? "ok" : "FAIL"));
+    w.terminate();
+  };
+  w.onerror = function (e) {
+    console.log(PREFIX + " worker-error=FAIL " +
+                (e.message || ""));
+    console.log(PREFIX + " done=FAIL");
+  };
+  w.postMessage({ mode: "%s" });
+}
+%s
+</script>
+</body></html>
+""" % (title, title, extra, prefix, worker, mode,
+       "document.getElementById('go')"
+       ".addEventListener('click', runWorker);\n"
+       "console.log(PREFIX + ' ready=ok');"
+       if extra else "runWorker();")
+
+WGATE_PAGE = _wgate_page("WGATE Fixture", "WGATE",
+                         "/wgate-worker.js", "main")
+WGATE_CSP_PAGE = _wgate_page("WGATE CSP", "WGATECSP",
+                             "/wgate-worker.js", "csp")
+WGATE_IMP_PAGE = _wgate_page("WGATE Import", "WGATEIMP",
+                             "/wgate-worker-imp.js", "imp")
+WGATE_PNA_PAGE = _wgate_page("WGATE PNA", "WGATEPNA",
+                             "/wgate-worker.js", "pna")
+WGATE_PP_PAGE = _wgate_page("WGATE PP", "WGATEPP",
+                            "/wgate-worker.js", "pp")
+WGATE_DEMO_PAGE = _wgate_page(
+    "WGATE Demo", "DEMO", "/wgate-worker.js", "demo",
+    extra='<button id="go">Run worker gate</button>')
+
+WGATE_SW_JS = r"""
+var X = "http://localhost:8130";
+var installResults = [];
+function leg(name, ok, detail) {
+  installResults.push([name, !!ok, detail || ""]);
+}
+self.addEventListener("install", function (e) {
+  e.waitUntil((async function () {
+    var c = await caches.open("wgate-cache");
+    try {
+      await c.add(X + "/cors-none");
+      leg("cache-add-none", false, "resolved");
+    } catch (err) {
+      leg("cache-add-none",
+          err && err.name === "TypeError",
+          "err=" + (err && err.name));
+    }
+    try {
+      await c.add(X + "/cors-echo");
+      var m = await c.match(X + "/cors-echo");
+      var t = m ? await m.text() : "";
+      leg("cache-add-acao", !!m &&
+          t.indexOf("origin=http://127.0.0.1:8130") >= 0,
+          "body=" + t);
+    } catch (err) {
+      leg("cache-add-acao", false,
+          "err=" + (err && err.name));
+    }
+    try {
+      await c.addAll(["/cors-same", X + "/cors-echo"]);
+      leg("cache-addall", true, "");
+    } catch (err) {
+      leg("cache-addall", false,
+          "err=" + (err && err.name));
+    }
+    await self.skipWaiting();
+  })());
+});
+self.addEventListener("activate", function (e) {
+  e.waitUntil(self.clients.claim());
+});
+async function runLegs() {
+  var results = installResults.slice();
+  function l(name, ok, detail) {
+    results.push([name, !!ok, detail || ""]);
+  }
+  async function rej(name, p) {
+    try {
+      var r = await p;
+      l(name, false, "resolved status=" + r.status);
+    } catch (e) {
+      l(name, e && e.name === "TypeError",
+        "err=" + (e && e.name));
+    }
+  }
+  await rej("sw-cross-none", fetch(X + "/cors-none"));
+  var r = await fetch(X + "/cors-echo");
+  var t = await r.text();
+  l("sw-cross-acao", r.type === "cors" &&
+    r.status === 200 &&
+    r.headers.get("x-reply") === null &&
+    t.indexOf("origin=http://127.0.0.1:8130") >= 0,
+    "type=" + r.type + " body=" + t);
+  r = await fetch(X + "/cors-echo-expose");
+  l("sw-expose",
+    r.headers.get("x-reply") === "hello-hdr" &&
+    r.headers.get("x-secret") === null,
+    "x-reply=" + r.headers.get("x-reply"));
+  await r.text();
+  await rej("sw-mode-same-origin",
+            fetch(X + "/cors-mode-so",
+                  { mode: "same-origin" }));
+  r = await fetch(X + "/cors-echo", { mode: "no-cors" });
+  t = await r.text();
+  l("sw-no-cors-opaque", r.type === "opaque" &&
+    r.status === 0 && r.ok === false && r.url === "" &&
+    r.headers.get("content-type") === null && t === "",
+    "type=" + r.type + " status=" + r.status);
+  r = await fetch("/cors-same");
+  l("sw-same", r.type === "basic" && r.status === 200,
+    "type=" + r.type);
+  await r.text();
+  var rq = new Request(X + "/cors-echo",
+                       { mode: "no-cors",
+                         credentials: "include" });
+  l("sw-request-attrs", rq.mode === "no-cors" &&
+    rq.credentials === "include",
+    rq.mode + "/" + rq.credentials);
+  return results;
+}
+self.addEventListener("fetch", function (e) {
+  if (e.request.url.indexOf("/wgate-sw/results") >= 0) {
+    e.respondWith(runLegs().then(function (results) {
+      return new Response(JSON.stringify(results), {
+        headers: { "Content-Type": "application/json" }
+      });
+    }));
+  }
+});
+"""
+WGATE_SW_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>WGATE SW</title>
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; padding: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #log { font-size: 28px; }
+</style></head>
+<body>
+<h1>WGATE SW</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<script>
+async function main() {
+  var allOk = true;
+  var reg = await navigator.serviceWorker
+    .register("/wgate-sw/sw.js");
+  var t0 = Date.now();
+  while (!navigator.serviceWorker.controller &&
+         Date.now() - t0 < 8000)
+    await new Promise(function (r) {
+      setTimeout(r, 100);
+    });
+  var ctl = !!navigator.serviceWorker.controller;
+  console.log("WGATESW controller=" +
+              (ctl ? "ok" : "FAIL"));
+  if (!ctl) allOk = false;
+  var r = await fetch("/wgate-sw/results");
+  var rs = await r.json();
+  for (var i = 0; i < rs.length; i++) {
+    console.log("WGATESW " + rs[i][0] + "=" +
+                (rs[i][1] ? "ok" : "FAIL") +
+                (rs[i][2] ? " " + rs[i][2] : ""));
+    if (!rs[i][1]) allOk = false;
+  }
+  if (allOk)
+    document.getElementById("ok").className = "good";
+  document.getElementById("log").textContent =
+    "WGATESW done";
+  console.log("WGATESW done=" + (allOk ? "ok" : "FAIL"));
+}
+main().catch(function (e) {
+  console.log("WGATESW exc=FAIL " +
+              (e && e.message ? e.message : "" + e));
+  console.log("WGATESW done=FAIL");
+});
+</script>
+</body></html>
+"""
+
 ROUTE_HEADERS = {
     "/permpol.html": [
         ("Permissions-Policy",
@@ -50813,6 +51212,21 @@ ROUTE_HEADERS = {
         ("Cross-Origin-Opener-Policy", "same-origin"),
         ("Cross-Origin-Embedder-Policy",
          "require-corp"),
+    ],
+    # WGATE-S1: creating-page policy inheritance legs
+    "/wgate-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'unsafe-inline' 'self'; "
+         "worker-src 'self'; connect-src 'self'"),
+    ],
+    "/wgate-csp2.html": [
+        ("Content-Security-Policy",
+         "script-src 'unsafe-inline'; "
+         "worker-src 'self'"),
+    ],
+    "/wgate-pp.html": [
+        ("Permissions-Policy",
+         "private-network-access=()"),
     ],
 }
 ROUTES = {
@@ -51107,6 +51521,16 @@ ROUTES = {
     "/worker-shared.js": (200, WORKER_SHARED_JS),
     "/worker-throw.js": (200, WORKER_THROW_JS),
     "/worker-demo.js": (200, WORKER_DEMO_JS),
+    "/wgate.html": (200, WGATE_PAGE),
+    "/wgate-csp.html": (200, WGATE_CSP_PAGE),
+    "/wgate-csp2.html": (200, WGATE_IMP_PAGE),
+    "/wgate-pna.html": (200, WGATE_PNA_PAGE),
+    "/wgate-pp.html": (200, WGATE_PP_PAGE),
+    "/wgate-demo.html": (200, WGATE_DEMO_PAGE),
+    "/wgate-worker.js": (200, WGATE_WORKER_JS),
+    "/wgate-worker-imp.js": (200, WGATE_WORKER_IMP_JS),
+    "/wgate-lib.js": (200, WGATE_LIB_JS),
+    "/wgate-sw/page.html": (200, WGATE_SW_PAGE),
     "/webgpu.html": (200, WEBGPU),
     "/css10.html": (200, CSS10),
     "/disp.html": (200, DISP_HTML),
@@ -52286,6 +52710,18 @@ class Handler(BaseHTTPRequestHandler):
                              str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        if path == "/wgate-sw/sw.js":
+            # WGATE-S1: scoped SW script, JS MIME
+            self._log(200)
+            raw = WGATE_SW_JS.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "application/javascript")
+            self.send_header("Content-Length",
+                             str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
             return
         if path == "/sw.js":
             self._log(200)

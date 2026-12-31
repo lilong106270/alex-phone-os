@@ -80,6 +80,8 @@
 #include <stdio.h>
 #include "quickjs.h"
 #include "fetchmeta.h" /* FETCHMETA-S1 */
+#include "csp.h" /* CSP-S1 */
+#include "wgate.h" /* WGATE-S1 */
 
 extern void *malloc(size_t);
 extern void *calloc(size_t, size_t);
@@ -779,6 +781,8 @@ struct sw_req_obj {
     char fm_init[SW_URL_MAX];
     int fm_pol;
     int fm_no_ref;
+    int cred; /* WGATE-S1: WG_CRED_* (0 = same-origin,
+                 the calloc default) */
     struct sw_headers *hdrs;
     char *body;
     int blen;
@@ -792,6 +796,13 @@ struct sw_resp_obj {
     char *body;
     int blen;
     int disturbed;
+    /* WGATE-S1: gate outcome for the script-visible
+       shape; status/hdrs/body stay raw internally so
+       respondWith serialization and Cache storage
+       keep the wire truth */
+    int wg_xo;
+    int wg_cred;
+    int wg_opaque;
 };
 struct sw_cache_obj {
     int cache; /* g_caches index */
@@ -1212,6 +1223,18 @@ static int sw_req_init(JSContext *ctx, struct sw_req_obj *q,
         }
     }
     JS_FreeValue(ctx, v);
+    v = JS_GetPropertyStr(ctx, init, "credentials");
+    if (JS_IsString(v)) {
+        const char *ms = JS_ToCString(ctx, v);
+        int c = ms ? wg_parse_cred(ms) : -1;
+        if (c >= 0)
+            q->cred = c;
+        else
+            q->cred = -1; /* invalid enum: fetch rejects */
+        if (ms)
+            JS_FreeCString(ctx, ms);
+    }
+    JS_FreeValue(ctx, v);
     v = JS_GetPropertyStr(ctx, init, "referrerPolicy");
     if (JS_IsString(v)) {
         const char *ms = JS_ToCString(ctx, v);
@@ -1313,6 +1336,13 @@ static JSValue sw_req_mode_get(JSContext *ctx, JSValueConst t)
     struct sw_req_obj *q = sw_req_self(t);
     return JS_NewString(ctx, q ? q->mode : "cors");
 }
+static JSValue sw_req_cred_get(JSContext *ctx, JSValueConst t)
+{
+    struct sw_req_obj *q = sw_req_self(t);
+    return JS_NewString(ctx, q && q->cred >= 0
+                                 ? wg_cred_name(q->cred)
+                                 : "same-origin");
+}
 static JSValue sw_req_dest_get(JSContext *ctx, JSValueConst t)
 {
     struct sw_req_obj *q = sw_req_self(t);
@@ -1366,6 +1396,7 @@ static const JSCFunctionListEntry sw_req_proto[] = {
     JS_CGETSET_DEF("url", sw_req_url_get, 0),
     JS_CGETSET_DEF("method", sw_req_method_get, 0),
     JS_CGETSET_DEF("mode", sw_req_mode_get, 0),
+    JS_CGETSET_DEF("credentials", sw_req_cred_get, 0),
     JS_CGETSET_DEF("destination", sw_req_dest_get, 0),
     JS_CGETSET_DEF("headers", sw_req_headers_get, 0),
     JS_CGETSET_DEF("bodyUsed", sw_req_bodyused_get, 0),
@@ -1499,18 +1530,30 @@ static JSValue sw_resp_status_get(JSContext *ctx,
                                   JSValueConst t)
 {
     struct sw_resp_obj *r = sw_resp_self(t);
-    return JS_NewInt32(ctx, r ? r->status : 0);
+    /* WGATE-S1: opaque responses read status 0 */
+    return JS_NewInt32(ctx,
+                       r && !r->wg_opaque ? r->status : 0);
 }
 static JSValue sw_resp_ok_get(JSContext *ctx, JSValueConst t)
 {
     struct sw_resp_obj *r = sw_resp_self(t);
-    return JS_NewBool(ctx, r && r->status >= 200 &&
+    return JS_NewBool(ctx, r && !r->wg_opaque &&
+                               r->status >= 200 &&
                                r->status < 300);
 }
 static JSValue sw_resp_url_get(JSContext *ctx, JSValueConst t)
 {
     struct sw_resp_obj *r = sw_resp_self(t);
-    return JS_NewString(ctx, r ? r->url : "");
+    return JS_NewString(ctx,
+                        r && !r->wg_opaque ? r->url : "");
+}
+static JSValue sw_resp_type_get(JSContext *ctx, JSValueConst t)
+{
+    struct sw_resp_obj *r = sw_resp_self(t);
+    return JS_NewString(ctx, !r ? "default"
+                             : r->wg_opaque ? "opaque"
+                             : r->wg_xo ? "cors"
+                                        : "basic");
 }
 static JSValue sw_resp_statustext_get(JSContext *ctx,
                                       JSValueConst t)
@@ -1524,6 +1567,23 @@ static JSValue sw_resp_headers_get(JSContext *ctx,
     struct sw_resp_obj *r = sw_resp_self(t);
     struct sw_headers *h = sw_hdr_new();
     int i;
+    if (h && r && r->hdrs && (r->wg_xo || r->wg_opaque)) {
+        /* WGATE-S1: script-visible set only
+           (safelisted + Expose-Headers; opaque none).
+           The raw block stays in r->hdrs for
+           respondWith / Cache serialization. */
+        static char raw[4096], vis[4096];
+        int rl = sw_hdr_serialize(r->hdrs, raw,
+                                  (int)sizeof raw);
+        int vl;
+        if (rl < 0)
+            rl = 0;
+        vl = wg_filter_headers(raw, rl, r->wg_xo,
+                               r->wg_cred, r->wg_opaque,
+                               vis, (int)sizeof vis);
+        sw_hdr_parse(h, vis, vl);
+        return sw_hdr_wrap(ctx, h);
+    }
     if (h && r && r->hdrs)
         for (i = 0; i < r->hdrs->n; i++)
             sw_hdr_append(h, r->hdrs->name[i],
@@ -1547,7 +1607,10 @@ static JSValue sw_resp_consume(JSContext *ctx, JSValueConst t,
         return sw_promise_rejected(
             ctx, sw_type_error(ctx, "body already used"));
     r->disturbed = 1;
-    return sw_body_value(ctx, magic, r->body, r->blen);
+    /* WGATE-S1: an opaque body reads empty */
+    return sw_body_value(ctx, magic,
+                         r->wg_opaque ? "" : r->body,
+                         r->wg_opaque ? 0 : r->blen);
 }
 static JSValue sw_resp_clone(JSContext *ctx, JSValueConst t,
                              int argc, JSValueConst *argv)
@@ -1566,6 +1629,7 @@ static const JSCFunctionListEntry sw_resp_proto[] = {
     JS_CGETSET_DEF("status", sw_resp_status_get, 0),
     JS_CGETSET_DEF("ok", sw_resp_ok_get, 0),
     JS_CGETSET_DEF("url", sw_resp_url_get, 0),
+    JS_CGETSET_DEF("type", sw_resp_type_get, 0),
     JS_CGETSET_DEF("statusText", sw_resp_statustext_get, 0),
     JS_CGETSET_DEF("headers", sw_resp_headers_get, 0),
     JS_CGETSET_DEF("bodyUsed", sw_resp_bodyused_get, 0),
@@ -1818,17 +1882,40 @@ int sw_cache_add_c(int ci, const char *url)
     static char hdrs[4096];
     char *body = 0;
     char final_url[SW_URL_MAX];
+    char worker_url[SW_URL_MAX];
+    /* WGATE-S1: Cache add/addAll fetch through the
+       gate (CSP connect-src + CORS + PNA + Origin),
+       cors mode / same-origin credentials - the
+       fetch defaults. The cache origin is the realm
+       origin for both the page and SW callers. */
+    snprintf(worker_url, sizeof worker_url, "%s/",
+             ci >= 0 && ci < SW_MAX_CACHES &&
+                     g_caches[ci].used
+                 ? g_caches[ci].origin
+                 : "");
     {
-        struct fm_ctx fctx;
-        fm_ctx_init(&fctx, g_page_url, FM_POL_DEFAULT,
-                    "cors", "empty", 0);
-        fm_arm(&fctx);
+        struct wg_req rq;
+        struct wg_out gout;
+        memset(&rq, 0, sizeof rq);
+        rq.worker_url = worker_url;
+        rq.url = url;
+        rq.method = "GET";
+        rq.mode = WG_MODE_CORS;
+        rq.cred = WG_CRED_SAMEORIGIN;
+        rq.fm_init = g_page_url[0] ? g_page_url : 0;
+        rq.fm_pol = FM_POL_DEFAULT;
+        rq.fm_mode = "cors";
+        rq.fm_dest = "empty";
+        rc = wg_fetch(&rq, hdrs, (int)sizeof hdrs, &gout);
+        if (rc == 0) {
+            status = gout.status;
+            hlen = gout.hlen;
+            body = gout.body;
+            blen = gout.blen;
+            sw_scopy(final_url, gout.final_url,
+                     SW_URL_MAX);
+        }
     }
-    rc = sw_host_net_fetch(url, "GET", 0, 0, 0, 0, &status,
-                           hdrs, (int)sizeof hdrs, &hlen,
-                           &body, &blen, final_url,
-                           SW_URL_MAX);
-    fm_disarm();
     if (rc != 0 || status < 200 || status >= 300) {
         if (body)
             free(body);
@@ -2856,6 +2943,8 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
     char final_url[SW_URL_MAX];
     const char *ctype = 0;
     char ctype_buf[160];
+    int wg_mode_v = WG_MODE_CORS, wg_xo_v = 0,
+        wg_opaque_v = 0;
     (void)t;
     (void)magic;
     if (argc < 1)
@@ -2882,15 +2971,29 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
         sw_req_init(ctx, q, argv[1], q->url);
     sw_scopy(url, q->url, SW_URL_MAX);
     sw_scopy(method, q->method, (int)sizeof method);
-    if (!sw_eq(method, "GET") && !sw_eq(method, "POST")) {
-        if (q->hdrs)
-            free(q->hdrs);
-        if (q->body)
-            free(q->body);
-        free(q);
-        return sw_promise_rejected(
-            ctx, sw_type_error(
-                     ctx, "method subset is GET/POST"));
+    /* WGATE-S1: any method token rides the host verb
+       channel now (the GET/POST subset is gone);
+       mode/credentials enums validate here. A
+       navigation request re-fetched by the worker
+       (fetch(event.request)) keeps working: its
+       navigate mode gates as cors, its Sec-Fetch
+       metadata still says navigate. */
+    {
+        int wg_mode = wg_parse_mode(q->mode);
+        if (sw_eq(q->mode, "navigate"))
+            wg_mode = WG_MODE_CORS;
+        if (wg_mode < 0 || q->cred < 0) {
+            if (q->hdrs)
+                free(q->hdrs);
+            if (q->body)
+                free(q->body);
+            free(q);
+            return sw_promise_rejected(
+                ctx, sw_type_error(
+                         ctx,
+                         "invalid mode/credentials"));
+        }
+        wg_mode_v = wg_mode;
     }
     hdrtext[0] = 0;
     if (q->hdrs) {
@@ -2916,8 +3019,14 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
             hdrtext[0] = 0;
     }
     {
-        struct fm_ctx fctx;
+        /* WGATE-S1: CSP connect-src + CORS/PNA/
+           Permissions-Policy gate + Origin injection.
+           The realm origin is the script URL; the
+           policy state is the creating page's
+           (stated inheritance). */
         char base[SW_URL_MAX];
+        struct wg_req rq;
+        struct wg_out gout;
         JSValue glob = JS_GetGlobalObject(ctx);
         JSValue bv = JS_GetPropertyStr(ctx, glob,
                                       "__sw_base");
@@ -2928,39 +3037,60 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
             JS_FreeCString(ctx, bs);
         JS_FreeValue(ctx, bv);
         JS_FreeValue(ctx, glob);
-        fm_ctx_init(&fctx,
-                    q->fm_init[0] ? q->fm_init : base,
-                    q->fm_pol,
-                    q->mode[0] ? q->mode : "cors",
-                    q->dest[0] ? q->dest : "empty", 0);
-        fctx.no_referrer = q->fm_no_ref;
-        fm_arm(&fctx);
+        memset(&rq, 0, sizeof rq);
+        rq.worker_url = base;
+        rq.url = url;
+        rq.method = method;
+        rq.hdrtext = hdrtext[0] ? hdrtext : 0;
+        rq.body = q->body;
+        rq.blen = q->blen;
+        rq.ctype = ctype;
+        rq.mode = wg_mode_v;
+        rq.cred = q->cred;
+        rq.fm_init = q->fm_init[0] ? q->fm_init : base;
+        rq.fm_pol = q->fm_pol;
+        rq.fm_mode = q->mode[0] ? q->mode : "cors";
+        rq.fm_dest = q->dest[0] ? q->dest : "empty";
+        rq.fm_no_ref = q->fm_no_ref;
+        rc = wg_fetch(&rq, hdrs, (int)sizeof hdrs, &gout);
+        if (rc == 0) {
+            status = gout.status;
+            hlen = gout.hlen;
+            body = gout.body;
+            blen = gout.blen;
+            sw_scopy(final_url, gout.final_url,
+                     SW_URL_MAX);
+            wg_xo_v = gout.xo;
+            wg_opaque_v = gout.opaque;
+        }
     }
-    rc = sw_host_net_fetch(url, method,
-                           hdrtext[0] ? hdrtext : 0,
-                           q->body, q->blen, ctype, &status,
-                           hdrs, (int)sizeof hdrs, &hlen,
-                           &body, &blen, final_url,
-                           SW_URL_MAX);
-    fm_disarm();
     if (q->hdrs)
         free(q->hdrs);
     if (q->body)
         free(q->body);
-    free(q);
-    if (rc != 0) {
-        if (body)
-            free(body);
-        return sw_promise_rejected(
-            ctx, sw_type_error(ctx, "network error"));
-    }
     {
-        JSValue r = sw_resp_from_parts(ctx, status, hdrs,
-                                       hlen, body ? body : "",
-                                       blen, final_url);
-        if (body)
-            free(body);
-        return sw_promise_resolved(ctx, r);
+        int cred = q->cred;
+        free(q);
+        if (rc != 0) {
+            if (body)
+                free(body);
+            return sw_promise_rejected(
+                ctx, sw_type_error(ctx, "network error"));
+        }
+        {
+            JSValue r = sw_resp_from_parts(
+                ctx, status, hdrs, hlen, body ? body : "",
+                blen, final_url);
+            struct sw_resp_obj *ro = sw_resp_self(r);
+            if (ro) {
+                ro->wg_xo = wg_xo_v;
+                ro->wg_opaque = wg_opaque_v;
+                ro->wg_cred = cred;
+            }
+            if (body)
+                free(body);
+            return sw_promise_resolved(ctx, r);
+        }
     }
 }
 
@@ -2977,9 +3107,9 @@ static void sw_install_classes(JSContext *ctx, JSRuntime *rt)
         {&g_sw_hdr_class, "Headers", sw_hdr_finalizer,
          sw_hdr_proto, 6},
         {&g_sw_req_class, "Request", sw_req_finalizer,
-         sw_req_proto, 10},
+         sw_req_proto, 11},
         {&g_sw_resp_class, "Response", sw_resp_finalizer,
-         sw_resp_proto, 10},
+         sw_resp_proto, 11},
         {&g_sw_cache_class, "Cache", sw_cache_finalizer,
          sw_cache_proto, 7},
         {&g_sw_caches_class, "CacheStorage",
@@ -3426,6 +3556,16 @@ static int sw_fetch_and_install(int ri, const char *script_url,
     static char hdrs[4096];
     char *body = 0;
     char final_url[SW_URL_MAX];
+    /* WGATE-S1: the script fetch / update check rides
+       the current page's CSP worker-src (register
+       already gated in jsrun.c; update checks and
+       navigation-triggered checks now gate too -
+       stated inheritance) */
+    if (!csp_allow_url(CSPD_WORKER, script_url)) {
+        sw_scopy(err, "script blocked by CSP", errcap);
+        sw_marker2("update csp-blocked ", script_url);
+        return -1;
+    }
     {
         struct fm_ctx fctx;
         fm_ctx_init(&fctx, g_page_url, fm_page_policy(),
