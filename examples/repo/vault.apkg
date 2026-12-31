@@ -1,0 +1,22 @@
+APKG1
+file /APPS/vault/ABOUT.TXT 175 0f27aa764052c890e0525fa754e19165d114a2ec2f2f8bb8e1e34a4c8c33fbed
+file /APPS/vault/APP.TXT 345 41de48d125fe7b19bef3a4a41443923d09ff7c3cc6d39196af5a51fc1fec1c90
+file /APPS/vault/MANIFEST.TXT 142 9d48be84422ae1420578677aa0811536e76f9015f429d88a96db02f7a59beff6
+DATA
+保险箱 1.0 — Alex Phone OS 原生应用（批四）
+AES-256-CBC + PBKDF2-HMAC-SHA256，启动自检含 FIPS-197 与 RFC 向量。
+密文仅存内存，重启不保留。
+page=20
+kind=native-ui
+note=真加密保险箱：主密码经 PBKDF2-HMAC-SHA256（4096 轮）派生密钥，条目以自写 AES-256-CBC 加密后只存密文于内存，错密码拒绝解锁。诚实边界：数据仅内存、重启不保留（待块存储落盘）；内置一条虚构示例条目并标注「示例」，不是真实凭据。
+name=vault
+title=保险箱
+entry=APP.TXT
+icon=锁
+version=1.0
+category=工具
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

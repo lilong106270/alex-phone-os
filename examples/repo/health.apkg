@@ -1,0 +1,21 @@
+APKG1
+file /APPS/health/ABOUT.TXT 129 910cd2b4bc344f1e3860338cf7f40bfaac3bcb4a5edbe2313da0b47e31420712
+file /APPS/health/APP.TXT 357 f745ad8570ce4a7b60eab13dfa791124ff96e50f0a93376012991a3baded49d3
+file /APPS/health/MANIFEST.TXT 140 851103e3515dd7043ad6d784f3dde3cf3f6e23ab61c564d94fdd64d392b33a87
+DATA
+健康 1.0 — Alex Phone OS 原生应用（批五）
+手动体重记录与 BMI 计算；仅内存保存，无传感器数据。
+page=24
+kind=native-ui
+note=健康记录：手动记录体重（键盘输入 kg、可带小数）与身高（cm），BMI 定点自动计算，历史列表加最近 8 条柱状走势，可删条目。仅内存保存、重启不保留（页面页脚明标）。客机无步数/心率等传感器通路，本应用不采集也不编造任何传感器数据。
+name=health
+title=健康
+entry=APP.TXT
+icon=健
+version=1.0
+category=生活
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

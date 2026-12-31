@@ -1,0 +1,21 @@
+APKG1
+file /APPS/sheet/ABOUT.TXT 160 31d10bbb56aa42d9dfd95ca9cc3451185adb506d43ad28a8b28c8f08402537e8
+file /APPS/sheet/APP.TXT 288 e87f1e845c7da2abc88a45c1fa5b8d5b84e5546b4a3a8a1f3472dd3fc95daf6e
+file /APPS/sheet/MANIFEST.TXT 139 26283aa36157c655256834c735c2a105a431bdcb21d6454a0a6b2d5ac13d5132
+DATA
+表格 1.0 — Alex Phone OS 原生应用（批四）
+真电子表格：公式实时求值、拖动滚动、输入栏回显原文、结果格显示计算值。
+page=19
+kind=native-ui
+note=真功能电子表格：8 列 x 16 行网格、点选编辑、键盘输入数字/文本/公式；公式引擎支持单元格引用、+ - x / 与括号、SUM/AVG/MIN/MAX(范围)，定点运算（x10^6）。数据仅内存，重启不保留（待块存储）。
+name=sheet
+title=表格
+entry=APP.TXT
+icon=表
+version=1.0
+category=工具
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

@@ -1,0 +1,36 @@
+APKG1
+file /APPS/todo/ABOUT.TXT 195 99f3136cc86f0cb8e41b79ce367bfd63eb97c547131d3d1f22a0240b2c19b422
+file /APPS/todo/APP.TXT 467 e2ee4795e4a3cdac28b33a7266ab3729ea8855239d89918ec4e8262b36360536
+file /APPS/todo/MANIFEST.TXT 414 b1e2c9ac73eac1270800db1e4df7f9582f22bd12945c05a3cae82bd450177f90
+DATA
+todo: the Alex Phone OS reminder list (2026-12-01 batch 3).
+Add / check off / delete, all through the UI framework's
+keyboard channel. RAM-only data, labelled in the footer;
+no timed alarms yet.
+page=todo
+kind=15
+runtime=ui-framework
+Todo: a reminder list - add items through the keyboard
+channel, tap the round checkbox to complete an item
+(strikethrough), tap the chip to delete it. Serial markers:
+UI TODO add / toggle / del. Boundary: items live in RAM
+only - there is no block storage yet, so the list is gone
+after a reboot; the page footer says so. No timed reminders
+exist yet: there is no background alarm service, the app is
+a list, honestly labelled.
+# Alex Phone OS todo app (2026-12-01 batch 3): desktop v1
+# manifest keys plus the phone target fields
+# (PACKAGE-FORMAT.md). The app runs as a page of the built-in
+# UI framework (page kind 15); APP.TXT carries the binding,
+# this package is its signed store artifact.
+name=todo
+title=待办
+entry=APP.TXT
+icon=办
+version=1.0
+category=productivity
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

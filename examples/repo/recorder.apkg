@@ -1,0 +1,46 @@
+APKG1
+file /APPS/recorder/ABOUT.TXT 448 605af4a70489b6e3ab200ac3e01d6444f58c3131f837046ea43c9e15c2a2d097
+file /APPS/recorder/APP.TXT 805 05d1210014722b34f9df64ad8aaeb28fdfbcc0041f035c6964a43bdcc5c12cd9
+file /APPS/recorder/MANIFEST.TXT 417 22f4d9142de1d06e52a9584bc38319a7fc44ccc66985339e686a62c2cd93c810
+DATA
+recorder: the Alex Phone OS voice recorder (2026-12-01
+utility batch 2). The UI and state machine are complete and
+really timed - pause freezes the elapsed counter, resume
+continues it, playback runs for exactly the recorded
+duration and reports completion. What does not exist yet
+is the capture path itself: there is no audio device or
+driver under the guest, so the app records durations, not
+sound, and says so on screen instead of pretending.
+page=recorder
+kind=12
+runtime=ui-framework
+Voice recorder: full record / pause / resume / stop state
+machine, a clip list (up to 6) and a playback page whose
+progress and duration are measured on the kernel tick; the
+level meter animates while recording or playing. Boundary:
+the guest has no audio path at all (no sound device in the
+QEMU machine, no audio driver in the kernel), so capture
+waits for the audio driver / real hardware. Nothing is
+faked: the page states on screen that no audio input was
+detected, and clips store durations only, never audio data.
+Serial markers: UI REC start, UI REC pause t=<tenths>,
+UI REC resume, UI REC stop dur=<tenths> n=<n>, UI REC full,
+UI REC play i=<i> dur=<tenths>, UI REC playpause t=<tenths>,
+UI REC playresume, UI REC playstop i=<i>,
+UI REC playdone i=<i>.
+# Alex Phone OS utility app (2026-12-01 batch 2): desktop v1
+# manifest keys plus the phone target fields (PACKAGE-FORMAT.md).
+# The app runs as a page of the built-in UI framework (page kind
+# 12); APP.TXT carries the binding, this package is its signed
+# store artifact.
+name=recorder
+title=录音机
+entry=APP.TXT
+icon=录
+version=1.0
+category=tools
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

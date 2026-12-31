@@ -1,0 +1,39 @@
+APKG1
+file /APPS/worldclock/ABOUT.TXT 408 d1eb5917b133fab8b0b9cc20eb8a00389c966b048da7397fed74e69b4de71066
+file /APPS/worldclock/APP.TXT 480 422ed852818924f91e29aa5a9f9f772fdbd521040b8d8be395c93b0fe1004030
+file /APPS/worldclock/MANIFEST.TXT 422 75d4d7ad81b4e54ef33a8ac43f31b81b21b8a67cad39e5b69da124c50f4db222
+DATA
+worldclock: the Alex Phone OS world clock (2026-12-01
+utility batch 2). Every city is derived arithmetically from
+the same kernel wall-clock reading as the home clock - no
+stored times - so the six rows can never drift apart; the
+ui-drive check re-derives each city from the Beijing row and
+compares. Dates roll across midnight with the day-shift tag.
+DST is intentionally not modelled and the page says so.
+page=worldclock
+kind=10
+runtime=ui-framework
+World clock: Beijing, Tokyo, London, Paris, New York and Los
+Angeles, each computed live from the kernel wall clock (the
+Beijing baseline) plus a fixed standard-time offset, with the
+local date, weekday and a today/yesterday/tomorrow day-shift
+tag. Boundary: standard-time offsets only - daylight saving
+is not modelled.
+Serial markers: UI WC <city> hh=<h> mm=<m> shift=<d> per city
+on page open; the page also refreshes every second.
+# Alex Phone OS utility app (2026-12-01 batch 2): desktop v1
+# manifest keys plus the phone target fields (PACKAGE-FORMAT.md).
+# The app runs as a page of the built-in UI framework (page kind
+# 10); APP.TXT carries the binding, this package is its signed
+# store artifact.
+name=worldclock
+title=世界时钟
+entry=APP.TXT
+icon=世
+version=1.0
+category=tools
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

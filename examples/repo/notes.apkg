@@ -1,0 +1,39 @@
+APKG1
+file /APPS/notes/ABOUT.TXT 426 9d610ba6c31c12864aeb262b95749caa6e37b05654c0d92773571a581446cdb1
+file /APPS/notes/APP.TXT 498 7a99aed96a7f8a0c95b1452e195009629551529a20e82e57e8586c13ff633d21
+file /APPS/notes/MANIFEST.TXT 413 d648c7fa4bc02578f801b9ebfd3f8b04806db21dabec4bd2eecd33f08101a3e8
+DATA
+notes: the Alex Phone OS notepad (2026-12-01 utility batch 2).
+A real editor on the framework's keyboard channel: key events
+from the virtio keyboard are translated (US layout, shift state
+tracked) into text; Enter and Backspace edit, the body wraps by
+glyph advance and the caret blinks on the kernel tick. Notes
+are RAM-only for now - the guest has no block device, so
+nothing survives a reboot; the page says so on screen.
+page=notes
+kind=8
+runtime=ui-framework
+Notes: up to 6 notes, typed on the virtio keyboard (US layout,
+shift combos for capitals), multi-line wrapped display, list
+with create / open / delete. Boundary: the guest has no block
+storage yet, so notes live in RAM only and are lost on reboot;
+on-disk persistence waits for the storage milestone.
+Serial markers: UI NOTES new n=<n>, UI NOTES open i=<i> len=<n>,
+UI NOTES del i=<i> n=<n>, UI NOTES save i=<i> len=<n>,
+UI NOTES text=<body, newlines as |>.
+# Alex Phone OS utility app (2026-12-01 batch 2): desktop v1
+# manifest keys plus the phone target fields (PACKAGE-FORMAT.md).
+# The app runs as a page of the built-in UI framework (page kind
+# 8); APP.TXT carries the binding, this package is its signed
+# store artifact.
+name=notes
+title=记事本
+entry=APP.TXT
+icon=记
+version=1.0
+category=tools
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

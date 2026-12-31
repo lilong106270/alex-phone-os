@@ -1,0 +1,47 @@
+APKG1
+file /APPS/gallery/ABOUT.TXT 366 929a0c58156c22a60db4e531e18d6200bad33ace02d79b04164e8700c39cf81f
+file /APPS/gallery/APP.TXT 879 f473de33cbf033fe0eb87726bf7518b163a820ed7d8bcd37e47437514dfeea9c
+file /APPS/gallery/MANIFEST.TXT 500 26cb2b40c27ee9a64552ec84a04c6d01070fd32727cc72dfa71b537766b59ae1
+DATA
+gallery: the Alex Phone OS photo gallery (2026-12-01
+launcher step). Browses six embedded pictures (wallpaper
+scene, two lakeside scenes, Wuxi satellite and street mosaics,
+abstract light ribbons) with tap/drag navigation and a
+counter. Pictures are packed on the host by
+tools/pack-images.py; sources are listed there and in
+APP.TXT - no user screenshots are used.
+page=gallery
+kind=13
+runtime=ui-framework
+Gallery: browses the embedded picture set packed by
+tools/pack-images.py (per-image RGB565 palette + PackBits
+index stream, the map-tile record format; the kernel decodes
+a picture once into a buffer and blits it - no image codec
+in the kernel). Set of six: the home wallpaper (procedural
+dusk mountain-lake scene), a lakeside scene (the photo-card
+picture's sibling), the Wuxi satellite mosaic and standard
+tile mosaic around the company point (from the map tile
+cache: Esri World Imagery / OpenStreetMap data), and a
+procedural abstract light-ribbons picture. Full-width
+viewing; tap the left/right third or drag horizontally to
+move through the set; counter chip "n / 6" at the bottom.
+Serial markers: UI GAL show n=<i>. Boundary: the set is
+embedded at build time; a media library over real storage
+waits for the block-storage work.
+# Alex Phone OS gallery app (2026-12-01 launcher step): desktop
+# v1 manifest keys plus the phone target fields
+# (PACKAGE-FORMAT.md). The app runs as a page of the built-in UI
+# framework (page kind 13); APP.TXT carries the binding, this
+# package is its signed store artifact. The gallery is preset
+# on the home screen; the store row stays as its artifact.
+name=gallery
+title=相册
+entry=APP.TXT
+icon=相
+version=1.0
+category=media
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

@@ -1,0 +1,46 @@
+APKG1
+file /APPS/totp/ABOUT.TXT 323 da70ab2d3ea72108eeab43736b3a2b4e58e75b0354eb976065999e1c641f6b85
+file /APPS/totp/APP.TXT 937 8cd7c809b1346a8c7d18c65951cd1cca360b88d72ba750b3b28afc460c29ee49
+file /APPS/totp/MANIFEST.TXT 423 e47729f96d1cdcb3b1e2c6cea10d070deea0c60c077546ed92ae212ef1861775
+DATA
+totp: the Alex Phone OS authenticator (2026-12-01 batch 3).
+Real RFC 6238 TOTP with in-kernel SHA-1/HMAC/Base32,
+self-tested at boot against the official vectors and
+verified against a host reference by the apps3 drive mode.
+Accounts are RAM-only (no block storage yet) and one demo
+account is preset and labelled as such.
+page=totp
+kind=14
+runtime=ui-framework
+Authenticator: RFC 6238 TOTP codes computed in the kernel -
+self-written SHA-1 + HMAC-SHA1 and a Base32 decoder, no
+crypto library. Codes roll on the kernel wall clock's
+30-second windows with a remaining-seconds progress bar.
+Multiple accounts (name + issuer); secrets are typed in
+Base32 through the keyboard channel; accounts can be added
+and deleted. Correctness: a boot self-test checks the
+RFC 6238 Appendix B SHA-1 vectors and the RFC 4648 Base32
+vectors (13/13, serial marker "UI TOTP selftest"); the
+drive mode verifies the on-screen codes against a host
+reference implementation at the same counter. One preset
+demo account (the RFC test secret) is labelled demo.
+Boundary: accounts live in RAM only - there is no block
+storage yet, so they are gone after a reboot; the clock is
+the boot baseline plus elapsed time, so codes match a real
+authenticator only once a real time source lands.
+# Alex Phone OS authenticator app (2026-12-01 batch 3): desktop
+# v1 manifest keys plus the phone target fields
+# (PACKAGE-FORMAT.md). The app runs as a page of the built-in UI
+# framework (page kind 14); APP.TXT carries the binding, this
+# package is its signed store artifact.
+name=totp
+title=验证器
+entry=APP.TXT
+icon=验
+version=1.0
+category=utilities
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

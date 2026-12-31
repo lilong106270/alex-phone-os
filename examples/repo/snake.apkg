@@ -1,0 +1,21 @@
+APKG1
+file /APPS/snake/ABOUT.TXT 133 934ac29fed1c0969baa54395164d31369c12e271b1aa10ab3687f28d19545c1e
+file /APPS/snake/APP.TXT 264 3f05e63e61a7af3594037aaa2105e9de7f6800c03b2cefdf2bc0cec7032f6574
+file /APPS/snake/MANIFEST.TXT 142 c4c1e52fe4d48e461e0b4242ec5295fb8ec0720468a2310b9a45ef153604a756
+DATA
+贪吃蛇 1.0 — Alex Phone OS 原生应用（批四）
+方向键、滑动与 WASD 三种转向；吃食加速；结束可重开。
+page=22
+kind=native-ui
+note=经典贪吃蛇：14x18 格棋盘，屏幕方向键/滑动/WASD 转向，吃食计分并逐步加速，撞墙或自咬结束、可一键重开。食物位置由固定种子伪随机生成（验收可复现），无排行榜与存档。
+name=snake
+title=贪吃蛇
+entry=APP.TXT
+icon=蛇
+version=1.0
+category=游戏
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

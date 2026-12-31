@@ -1,0 +1,30 @@
+APKG1
+file /APPS/stopwatch/ABOUT.TXT 184 aa463fce351d931305939df14b8f23bba738fcd0e2dc15b38061e9bf5cb28ce9
+file /APPS/stopwatch/APP.TXT 284 c776952d2826acb26f3bac9c0a5bdaae477726937d712d2e61256270d10f116e
+file /APPS/stopwatch/MANIFEST.TXT 410 a8473c77fa25cedfe02bb3978ab1e006a529b78901b4d1bc11a8fd10adee6f29
+DATA
+stopwatch: the Alex Phone OS stopwatch and countdown timer
+(2026-12-01 utility batch). Readings derive from CNTPCT, so
+they track real elapsed time; up to six laps are kept on screen.
+page=stopwatch
+kind=6
+runtime=ui-framework
+Stopwatch with start/pause/lap/reset at 0.1 s resolution off the
+generic timer, plus a countdown tab (+60 s / +10 s setting) that
+raises an on-screen time-up notice at zero.
+Serial markers: UI SW start/pause/lap/reset, UI CD set/start/done.
+# Alex Phone OS utility app (2026-12-01 batch): desktop v1 manifest
+# keys plus the phone target fields (PACKAGE-FORMAT.md). The app
+# runs as a page of the built-in UI framework (page kind 6); APP.TXT
+# carries the binding, this package is its signed store artifact.
+name=stopwatch
+title=秒表
+entry=APP.TXT
+icon=秒
+version=1.0
+category=tools
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

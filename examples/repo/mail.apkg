@@ -1,0 +1,21 @@
+APKG1
+file /APPS/mail/ABOUT.TXT 346 bea7d0dda40b6a50b0c689ef281ea1b6f8f9fee636be564968613500e89b6fb7
+file /APPS/mail/APP.TXT 1278 fbc4e95b22b24b91112a7d8713e0d51e91f65397429896696461517fd923d15d
+file /APPS/mail/MANIFEST.TXT 138 2bfbecb4237b0578f71cc9ada381b84378b4670eb1823193fbf3a9d8178fbf8d
+DATA
+邮箱 1.1 — Alex Phone OS 原生应用（MAIL-S1＋SMTP-S1）
+客机自研 POP3 客户端：真登录、真拉信、真删除（退出时 QUIT 落盘）。当前接测试邮箱，非真实账号；POP3 收信＋SMTP 发信（写信页三段编辑、中文主题 RFC 2047 编码、失败按阶段＋应答码明示），无 IMAP、无附件。
+page=27
+kind=native-ui
+note=邮箱：POP3 收信（MAIL-S1）＋SMTP 发信（SMTP-S1，1.1 新增）。收信：连测试邮箱服务器（tools/pop3-server.py，10.0.2.2:8110）走 USER/PASS/STAT 后逐封 RETR，标题与发件人按 RFC 2047 解码，正文去点填充并按 LF 规范形显示、可翻页阅读；读信页可删除（DELE），退出应用时 QUIT 提交删除、服务器端真落盘。发信：列表页「写信」进写信页，收件人/主题/正文三段经键盘通道编辑（另有中文主题/中文正文模板片一键填入），发送走真 SMTP 会话（tools/smtp-server.py，10.0.2.2:8025：EHLO 多行应答、MAIL/RCPT/DATA、DATA 点填充＋CRLF 规范化），含中文的主题按 RFC 2047 B 编码发出；发送前先 QUIT 结束 POP3 会话（自研 TCP 栈单连接），发完重开 POP3 刷新收件箱、已投递的新信即在列表中。错误口径诚实：收信五分类；发信按阶段分类并带服务器应答码（如收件人被拒 550 明示失败、绝不假成功）。范围边界：测试邮箱（账号 alex、口令见 CHECKPOINT 的 MAIL-S1 节，非真实凭据），无 SMTP AUTH、无 TLS、无附件、单收件人，无 IMAP；真账号接入是后续在同一协议路径上换端点与凭据。
+name=mail
+title=邮箱
+entry=APP.TXT
+icon=邮
+version=1.4
+category=通讯
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

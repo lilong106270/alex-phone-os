@@ -1,0 +1,21 @@
+APKG1
+file /APPS/music/ABOUT.TXT 164 4deaf54c2b8db7f4216a6a97084bc9f3f0e33dcc9dab3dc8a78a0976cbd27edb
+file /APPS/music/APP.TXT 789 f873355822577c7c5faa824ff2f7c56ae1c10ef4ea9468ba64050a7128b9b35f
+file /APPS/music/MANIFEST.TXT 139 2b4031c11cf92fead422ef0a09065c52938a5028ddf47df83448b7df76a889fe
+DATA
+音乐 1.0 — Alex Phone OS 原生应用（MUSIC-S1）
+内置欢乐颂/小星星/茉莉花三首公版旋律，客机自研合成播放；可播录音机片段。
+page=26
+kind=native-ui
+note=音乐：首个娱乐类真应用。内置三首公版旋律（欢乐颂/小星星/茉莉花）的音符表，客机侧用等音律整数频率表＋256 项正弦表逐音合成（每音 80 采样边沿斜坡防咔哒），经 virtio-snd TX 旋律模式（mode 5）流式播放，音量服从设置主音量档。播放器支持播放/暂停（按已播采样偏移续播）/继续/停止/上一首/下一首、播完自动切下一首（末首停），进度条与串口进度标记均按 TX 已完成采样推进。列表尾部并入录音机落盘片段，点播走既有录音回放路径（不缩放音量）。无音频设备时页面明示、播放键无效。旋律与前四音频率序列经 ui-drive music 模式以宿主 WAV Goertzel 分析验收。
+name=music
+title=音乐
+entry=APP.TXT
+icon=乐
+version=1.0
+category=娱乐
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

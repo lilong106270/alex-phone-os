@@ -1,0 +1,255 @@
+APKG1
+file /APPS/map/ABOUT.TXT 4184 2bbce156ad9d6b47a52b88181fba3d8d1ebc1364398ce32b0ccb0faf3ce42662
+file /APPS/map/APP.TXT 7884 7924b580e95cd9d4943e8b9295364fb917f76eb815545ddaa947166c16f2df3d
+file /APPS/map/MANIFEST.TXT 409 9d27fc10b176652d194c7d8be2421a3d96eeefd096923c8a6a01b608fd4d86bf
+DATA
+map: the Alex Phone OS tile map (2026-12-01, replacing the
+batch-2 schematic map on the user's order to make it "like
+Google Maps"; 2.1 the same day modernised the interface
+layer to current mobile-map conventions - floating search
+capsule + offline place list, category chips, POI pins with
+a bottom info card, FAB controls - with the tile engine
+untouched). Google's own tiles cannot be used (API key,
+terms of service, reachability), so the data is
+OpenStreetMap's, in the standard openstreetmap-carto style
+- the look and interaction are the Google Maps ones:
+sliding canvas, seamless tile stitching, multi-level zoom.
+Endpoint note: tile.openstreetmap.org blocklists this
+host's egress (it serves its "Access blocked" policy tile
+with HTTP 200), so the one-time host fetch used the
+FOSSGIS mirror tile.openstreetmap.de - same OSM data, same
+style family, attribution unchanged. The first fetch run
+cached 328 copies of the block image before content guards
+existed; that cache was wiped, and both pipeline scripts
+now refuse non-tile content. The packed blob is verified
+twice on the host: every tile round-trips through the
+PackBits codec byte-for-byte, and per-tile 256-colour
+quantisation of the source PNGs measured lossless (the
+OSM PNGs are already paletted), so what the guest shows
+is the source art at RGB565 display depth.
+
+3.0 (2026-12-01): the interface was rebuilt to the Amap
+standard from a user-supplied screenshot and the coverage
+home moved from Shenzhen to the user's workplace in
+Wuxi Xinwu District (company point 120.378E, 31.497N):
+standard grids re-fetched around Wuxi (575 tiles total,
+Shenzhen retained at z8), plus an Esri World Imagery
+satellite layer for the Wuxi z13-z15 grids (168 JPEG
+tiles, 3.1 MB source, packed 10.5 MB at MAE ~2.0 - the
+256-colour palette is visibly posterised up close but
+fully legible; the standard layer remains lossless).
+The fetch/pack tools now carry both layers in one blob
+and keep their content guards (the satellite source is
+plain JPEG over HTTPS, magic-checked). The Amap panel,
+service grid, quick chips, favourites and home-city
+switch are documented in APP.TXT; online-service names
+in the grid are offline category entries only, and the
+app says so wherever a tap cannot do more.
+
+3.1 (2026-12-01, NET-S2): the standard layer is no
+longer offline-only. Tiles outside the packed coverage
+are fetched live by the guest over its own network
+stack through a host-side transcoding proxy
+(tools/tile-proxy.py) - the guest carries no PNG
+decoder, so the proxy turns the FOSSGIS PNG into the
+engine's packed record with the identical pack_tile()
+quantiser; the guest's decode/cache/display path is
+the same one the packed tiles use. Verified in QEMU:
+Beijing z13 drawn entirely from live fetches, centre
+tile pixel-exact against the host-packed record of the
+same PNG, and the Wuxi home view still served from the
+blob (only the two window-edge rows outside the packed
+grid fetch live). Guest-direct DNS/PNG and a spare-host
+KVM pass remain future work, and the satellite layer
+stays packed-only.
+
+3.2 (2026-12-01, MAP-S4): live tiles no longer pass
+through a transcoding proxy. The guest requests the
+raw FOSSGIS PNG through the general web proxy
+(name resolution + TLS termination only) and decodes
+it in-kernel with its own PNG decoder, retiring
+tools/tile-proxy.py. Verified in QEMU: Beijing z6-z13
+drawn entirely from live raw-PNG fetches, centre tile
+pixel-exact against a host build of the same decoder
+on the same PNG, Wuxi home still served from the blob.
+
+3.3 (2026-12-02, MAP-S5): the satellite layer fetches
+live as well. Outside the packed Wuxi windows a
+satellite tile is the original Esri World Imagery
+JPEG, requested through the same web proxy (Esri
+path order z/y/x) and decoded in-kernel with the
+guest's own JPEG decoder into the same cache under
+its layer-1 key; the tile cache doubles to 128 slots
+so switching layers refetches nothing. Verified in
+QEMU: Beijing z13 satellite window drawn entirely
+from live JPEG fetches, centre tile pixel-exact
+against a host build of the same decoder on the same
+JPEG, layer round trips with zero new requests, Wuxi
+home satellite still served from the blob.
+page=map
+kind=11
+runtime=ui-framework
+Tile map: Google-Maps-style pan/zoom tile engine over
+OpenStreetMap data (standard openstreetmap-carto style).
+Tiles are pre-fetched on the host (tools/fetch-tiles.py,
+one bounded fetch, cached) and packed into the UI image by
+tools/pack-tiles.py - per-tile RGB565 palette + PackBits
+index stream; the kernel decodes tiles once into a cache
+and blits them seamlessly across tile boundaries. Slippy
+math throughout: drag pans continuously across tiles
+(live tablet deltas), +/- buttons and double-tap step
+z5..z15, reset returns to the Shenzhen home view.
+Coverage (3.0): z5 China + surroundings, tightening
+bboxes z6-z10, Wuxi detail grids z11-z15 around the
+company home point (120.378E, 31.497N, Xinwu District -
+the user's workplace), Shenzhen kept at z8 with its POIs.
+A satellite layer (Esri World Imagery, same packing) is
+packed for the Wuxi z13-z15 grids. Outside the packed
+coverage the OSM land colour shows. Boundary: the guest
+has no network stack, so this is an OFFLINE tile map;
+live tile fetching is a follow-up once the network stack
+(virtio-net + TCP/IP) lands - the engine's tile source is
+already abstracted behind one lookup. No positioning, no
+routing. Attribution is drawn on the page itself:
+(c) OpenStreetMap contributors.
+2.1 (2026-12-01) modernises the interface layer only (the
+tile engine and blob are unchanged): full-bleed viewport
+under the status bar; floating search capsule opening an
+offline place list (10 cities + 15 Shenzhen POIs, drag to
+scroll, tap flies there - per-POI zoom is the deepest level
+whose packed grid still frames the place); category chips
+(sight/transit/shop/food) filtering teardrop POI pins;
+tapping a pin opens a bottom info card (name, category,
+coordinates, recenter button); floating locate FAB and
++/- zoom pill with press feedback replace the old bottom
+buttons; the zoom/coordinate readout moved into a
+translucent chip that also carries the OSM attribution.
+Search is list-pick only - no text filter yet. Pins are
+reference points: the guest has no positioning.
+Serial markers: UI MAP z=<z> lon=<mdeg> lat=<mdeg>,
+UI MAP tiles cx=<px> cy=<px> x=<x0>-<x1> y=<y0>-<y1>
+n=<drawn>, UI MAP poi n=<visible> cat=<all|sight|transit|
+shop|food>, UI MAP reset, UI MAP chip cat=<...>,
+UI MAP search open/close, UI MAP list top=<n>,
+UI MAP fly id=<place>, UI MAP card id=<poi>,
+UI MAP card close.
+3.0 (2026-12-01) rebuilds the interface to the Amap
+(高德地图) standard on the user's order, screenshot in
+hand, and moves the coverage home to Wuxi: the bottom
+half is now a fixed panel - search bar (camera/mic icons
+are honest toasts, the bar body opens the place list),
+a 2x5 service grid (bus/ride/food/hotel/sight/shop/
+train/flight/favourites/tools - all offline category
+filters, list shortcuts or toasts, never fake online
+services), quick chips carrying live straight-line
+distances (labelled 直线距离, no invented drive times),
+a place card (selected POI, else the company home card)
+with a go button and a favourite star, and a three-tab
+bar (Explore/Favourites/Mine). POI markers are now a
+category icon disc plus a white-haloed name label on the
+map itself; the company point gets the blue-dot treatment
+with a 公司 label. A right-hand floating column (+ key,
+layers key, locate and nav-arrow round buttons - the
+arrow flies home to the company, it is not routing)
+replaces the zoom pill/FAB; the readout chip tap zooms
+out. The layers key switches standard/satellite; the
+satellite layer is Esri World Imagery pre-fetched for
+the Wuxi z13-z15 grids (168 tiles, quantisation MAE
+~2.0) with fallback to the standard tile where a
+satellite tile is not packed, and the readout credits
+Esri while it is active. Places: company + 16 Wuxi POIs
+(+ new hotel category) + 15 Shenzhen POIs + 11 cities;
+favourites are a place bitmask (company pre-favourited),
+listed in the Favourites sheet and the 常去地点 entries;
+Mine switches the home city between Wuxi and Shenzhen.
+Totals: 575 standard tiles (13.6 MB source PNG) + 168
+satellite tiles, packed blob 28.7 MB; standard-layer
+quantisation still lossless. Honest boundaries, unchanged
+in spirit: offline only - no live tiles, no positioning
+(the blue dot marks the company, not a GPS fix), no
+routing/traffic/transit data; 打车/实时公交/路况/语音
+exist only as category entries or toasts that say so.
+Serial markers add: UI MAP svc id=<...>, UI MAP quick
+id=<...>, UI MAP layer=<std|sat>, UI MAP sheet
+open=<explore|fav|mine>/close, UI MAP fav id=<...> on|off,
+UI MAP favlist n=<n>, UI MAP homecity=<wuxi|shenzhen>,
+UI MAP nav, UI TOAST id=<...>; poi cat gains hotel.
+3.1 (2026-12-01, NET-S2) adds LIVE standard-layer tiles:
+the "offline only" boundary above is lifted for the
+standard layer. When a tile misses the packed blob, the
+guest fetches it over the NET-S1 stack (virtio-net +
+TCP/IP) and decodes it through the same PackBits path
+into the same LRU cache (RAM only, nothing persisted).
+Transcode boundary, stated plainly: the guest has no PNG
+decoder, so the fetch goes through a small forwarding
+proxy on the host (tools/tile-proxy.py; guest endpoint
+constants NET_TILE_IP/NET_TILE_PORT, 10.0.2.2:8125 in
+QEMU) which resolves tile.openstreetmap.de, downloads
+the PNG and transcodes it with the very same pack_tile()
+the offline pipeline uses - pixels are identical to the
+packed path by construction. Guest-direct fetching (own
+DNS + own PNG decode) is NOT done and stays on the debt
+list, as does spare-host KVM re-verification of the live
+path. The satellite layer stays packed-only with its
+fallback unchanged; a failed fetch (3 in a row) latches
+the live path off for the boot and the land colour shows,
+exactly like a packed miss. Fetching draws also count as
+activity for the idle auto-lock (a long batch must not
+lock the screen mid-load). New serial markers: UI MAP
+net z=<z> x=<x> y=<y> bytes=<n> per fetched tile and
+UI MAP netdone n=<k> per fetching draw.
+3.2 (2026-12-01, MAP-S4) retires the transcode: the
+guest now fetches the ORIGINAL tile PNG itself. It
+builds the canonical URL
+https://tile.openstreetmap.de/<z>/<x>/<y>.png and
+requests it through the general web proxy
+(tools/web-proxy.py, 10.0.2.2:8126 - the same proxy the
+browser uses), which only resolves the name and
+terminates TLS; the PNG bytes arrive untranscoded and
+the guest decodes them with its own PNG decoder
+(pngdec.h, WEB-S2) into the same LRU cache.
+tools/tile-proxy.py is retired (kept as history). The
+3.1 markers UI MAP net are replaced by UI MAP png
+z=<z> x=<x> y=<y> bytes=<n> per decoded tile and
+UI MAP pngfail on failure; a failed tile shows the land
+colour, is not retried for 20 s, and three consecutive
+failures cool the fetch path down for 30 s - there is
+no fallback to the transcoded path. UI MAP netdone
+still summarises a fetching draw. Guest-direct DNS
+(no proxy) and live satellite tiles remain undone.
+3.3 (2026-12-02, MAP-S5) lifts the last one: the
+satellite layer now fetches live too. A satellite tile
+outside the packed Wuxi windows is requested as the
+original Esri World Imagery JPEG through the same web
+proxy (Esri path order is z/y/x) and decoded in-kernel
+with its own JPEG decoder (jpegdec.h) into the same
+LRU cache under its layer-1 key; the packed standard
+tile is only the fallback when the live path cannot
+serve, and the failure discipline is the 3.2 one
+(jpgfail marker, 20 s per-tile retry throttle, 30 s
+whole-path cooldown - never a fake tile). The tile
+cache doubles to 128 slots so both layers' windows
+stay resident and a layer switch refetches nothing.
+New serial markers: UI MAP jpg z=<z> x=<x> y=<y>
+bytes=<n> per decoded satellite tile, UI MAP jpgfail
+on failure. The Esri Reference_Labels overlay was
+evaluated and cut (its RGBA tiles are reachable, but
+compositing needs an alpha path plus a second cache -
+a separate step). Guest-direct DNS (no proxy)
+remains undone.
+# Alex Phone OS utility app (2026-12-01 batch 2): desktop v1
+# manifest keys plus the phone target fields (PACKAGE-FORMAT.md).
+# The app runs as a page of the built-in UI framework (page kind
+# 11); APP.TXT carries the binding, this package is its signed
+# store artifact.
+name=map
+title=地图
+entry=APP.TXT
+icon=地
+version=3.3
+category=tools
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

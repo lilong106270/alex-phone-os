@@ -1,0 +1,21 @@
+APKG1
+file /APPS/games/ABOUT.TXT 136 d1e3cdcc676a71cbf1745074e8fab3f657e9b4f898289bd6695121b2d5191da5
+file /APPS/games/APP.TXT 476 8d179190338b9d9d49fd6e177ccc972c71257bbd0068772ace1305659df15926
+file /APPS/games/MANIFEST.TXT 145 60c9619fc1fabf17f06e184b3416ecb019ee4cadd4766cda573fc9b3ed1484bf
+DATA
+游戏中心 1.0 — Alex Phone OS 原生应用（批五）
+2048 · 扫雷 · 数独，三款离线小游戏，固定种子可复现。
+page=23
+kind=native-ui
+note=游戏中心：一包三款真游戏。2048（4x4 滑动合并、同数相加计分、满盘无可合并判负、合成 2048 判胜续玩）；扫雷（9x9/10 雷、点开/模式键插旗、固定种子 2025 布雷可复现、首击不保证安全——页面明标、无首击保护）；数独（预置 3 张残局、定解判对错、点格+数字垫填数、冲突标红）。三款逻辑均经 ui-drive apps5 与宿主同算法对拍验收。
+name=games
+title=游戏中心
+entry=APP.TXT
+icon=游
+version=1.0
+category=游戏
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

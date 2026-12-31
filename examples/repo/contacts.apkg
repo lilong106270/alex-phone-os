@@ -1,0 +1,38 @@
+APKG1
+file /APPS/contacts/ABOUT.TXT 212 3fb96a217a8a1b7d7fabd5626889e93ae7e3c80b2ff9a30225040c76b38fb9a9
+file /APPS/contacts/APP.TXT 591 e9898374e5f99632caa2bc9d3d7c5844f95bdc28ae901ee5331b2f4cda32ec5c
+file /APPS/contacts/MANIFEST.TXT 422 b475ebb0a9bfbe485813b4ff5b17940a62046fabbab692933c8e6c6b4d46ef67
+DATA
+contacts: the Alex Phone OS address book (2026-12-01
+batch 3). List / add / view / delete through the keyboard
+channel; two preset entries are fictional, labelled
+examples. RAM-only data, labelled in the footer.
+page=contacts
+kind=16
+runtime=ui-framework
+Contacts: a name + number list with add (keyboard channel),
+detail view and delete. Two preset entries are fictional
+examples (a company front desk and a property service desk
+on invented 0512 numbers) and are labelled example in the
+list and on the detail page; no real person's data is
+bundled. Serial markers: UI CONTACT view / add / del.
+Boundary: contacts live in RAM only - there is no block
+storage yet, so additions are gone after a reboot; the
+page footer says so. There is no telephony stack, so a
+contact cannot be called from here yet.
+# Alex Phone OS contacts app (2026-12-01 batch 3): desktop
+# v1 manifest keys plus the phone target fields
+# (PACKAGE-FORMAT.md). The app runs as a page of the built-in
+# UI framework (page kind 16); APP.TXT carries the binding,
+# this package is its signed store artifact.
+name=contacts
+title=通讯录
+entry=APP.TXT
+icon=讯
+version=1.0
+category=utilities
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

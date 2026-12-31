@@ -1,0 +1,38 @@
+APKG1
+file /APPS/torch/ABOUT.TXT 368 f2c818afde710b18844ba2a0b27d92e72fd385afef529b37e5bdd4face301f61
+file /APPS/torch/APP.TXT 430 db9d2cbe31a0402ec8d4e641ffcaf18e09751fe1229619eb4917c973420eb93f
+file /APPS/torch/MANIFEST.TXT 413 2d47225737dade82ac84dd15f9732321d796a7ffba76b0e33f398fc30b470f27
+DATA
+torch: the Alex Phone OS flashlight (2026-12-01 utility
+batch 2). The panel brightness follows the selected level,
+and SOS mode really blinks: the pattern phase is computed
+from the kernel tick on every redraw, not faked with a
+static screen. On real hardware the same state machine will
+drive the camera LED; in QEMU it drives the screen panel,
+and the page says so.
+page=torch
+kind=9
+runtime=ui-framework
+Flashlight: full-screen light panel with a big power button,
+three brightness levels and an SOS blink mode driven by the
+kernel tick (... --- ... at 0.2 s units). Boundary: in the
+guest this lights the screen panel only; driving a real LED
+is real-hardware work for the device line.
+Serial markers: UI TORCH on level=<n>, UI TORCH off,
+UI TORCH level=<n>, UI TORCH sos=on, UI TORCH sos=off.
+# Alex Phone OS utility app (2026-12-01 batch 2): desktop v1
+# manifest keys plus the phone target fields (PACKAGE-FORMAT.md).
+# The app runs as a page of the built-in UI framework (page kind
+# 9); APP.TXT carries the binding, this package is its signed
+# store artifact.
+name=torch
+title=手电筒
+entry=APP.TXT
+icon=手
+version=1.0
+category=tools
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

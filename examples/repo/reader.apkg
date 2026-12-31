@@ -1,0 +1,21 @@
+APKG1
+file /APPS/reader/ABOUT.TXT 205 1242166e10323b2ead2858e876e19641c97dfd0c0eaeed475d8b00a97b4587ab
+file /APPS/reader/APP.TXT 394 4868ebdc70140a2e4455c464b201f6a9387b33c8294f71450745ddf2f8d8e748
+file /APPS/reader/MANIFEST.TXT 143 e3f5ba8b399aa811a7c67686931e361ff2dacd1845f55a4f270c755382bf57ea
+DATA
+阅读器 1.0 — Alex Phone OS 原生应用（批四）
+公版短文：《春》（朱自清，全文）、《孔乙己》（鲁迅，《呐喊》节选）、《荷塘月色》（朱自清，节选）。
+page=21
+kind=native-ui
+note=内置三篇公版短文离线阅读：朱自清《春》（全文）、鲁迅《孔乙己》（《呐喊》节选）、朱自清《荷塘月色》（节选）；两位作者逝世均已满 50 年，作品为公有领域。点按/滑动翻页、字号两档、页码进度显示。书目为编译期内嵌文本，无书架管理与外部导入（待块存储）。
+name=reader
+title=阅读器
+entry=APP.TXT
+icon=读
+version=1.0
+category=生活
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

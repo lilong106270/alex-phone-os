@@ -1,0 +1,40 @@
+APKG1
+file /APPS/theme/ABOUT.TXT 242 046a6d61b6da9171a1de10c18b19f2984961d4c0bad94588f1b0045bda117aba
+file /APPS/theme/APP.TXT 620 6e51ff14b3f30cef9e7f3b73dda6e42ecaf311c47fe5980c21ce1f7c08beaebc
+file /APPS/theme/MANIFEST.TXT 419 3b8fff0dab7482c79a79368c523f72819bde8c4509fe5f752c39711de3951602
+DATA
+theme: the Alex Phone OS theme picker (2026-12-01
+batch 3). Six embedded wallpapers and five accent colours,
+applied immediately to the wallpaper, dock, folder title
+and header chips. Not persisted across reboots yet,
+labelled in the footer.
+page=theme
+kind=17
+runtime=ui-framework
+Theme: pick any of the six embedded pictures as the home
+wallpaper (rebuilt scale-to-cover into the wallpaper
+buffer) and one of five accent colours (blue, green,
+purple, orange, pink). The accent retints the points the
+UI already colours by role: app-page header chips, the
+dock tint and the folder overlay title. Changes apply
+immediately and are visible back on the home screen; the
+apps3 drive mode verifies both by pixel sampling. Serial
+markers: UI THEME wall / accent. Boundary: no persistent
+storage exists yet, so a reboot restores the defaults;
+the page footer says so.
+# Alex Phone OS theme app (2026-12-01 batch 3): desktop v1
+# manifest keys plus the phone target fields
+# (PACKAGE-FORMAT.md). The app runs as a page of the built-in
+# UI framework (page kind 17); APP.TXT carries the binding,
+# this package is its signed store artifact.
+name=theme
+title=主题
+entry=APP.TXT
+icon=主
+version=1.0
+category=personalization
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

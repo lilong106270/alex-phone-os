@@ -1,0 +1,31 @@
+APKG1
+file /APPS/calendar/ABOUT.TXT 239 7f9a69199f34da4cf8191b31d417cc82970082f1a03d44748cf539f53e56d996
+file /APPS/calendar/APP.TXT 229 5989aac72d2844b6b17babecfe4368de0b447d7db1cd971cbe7203345c8b8d88
+file /APPS/calendar/MANIFEST.TXT 409 4dad6421d07c0524fb1c63d8efd4ea5d3d264ed560b2e52dbdab54696050aa3e
+DATA
+calendar: the Alex Phone OS month calendar (2026-12-01 utility
+batch). Dates are computed with days-from-civil conversions (no
+lookup tables); "today" follows the same clock base as the home
+screen. Leap years and month lengths are exact.
+page=calendar
+kind=5
+runtime=ui-framework
+Calendar: real month grid from civil-date arithmetic, today
+highlighted from the kernel wall-clock base, prev/next month
+navigation and day picking.
+Serial markers: UI CAL open/nav/pick.
+# Alex Phone OS utility app (2026-12-01 batch): desktop v1 manifest
+# keys plus the phone target fields (PACKAGE-FORMAT.md). The app
+# runs as a page of the built-in UI framework (page kind 5); APP.TXT
+# carries the binding, this package is its signed store artifact.
+name=calendar
+title=日历
+entry=APP.TXT
+icon=历
+version=1.0
+category=tools
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400

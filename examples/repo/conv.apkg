@@ -1,0 +1,47 @@
+APKG1
+file /APPS/conv/ABOUT.TXT 527 4ec7a0707900c28218b87641bae869d30d7c9b0ad062fc73e570a01643fd19c1
+file /APPS/conv/APP.TXT 901 30838baf2e09c1c4e910ef71f46d427f76153ff5a2b033a9ce1da1a64f97629f
+file /APPS/conv/MANIFEST.TXT 411 c32e1273acb5082a04261aaa0a6ff12d23c8505265ba9000a38c4598bf51530c
+DATA
+conv: the Alex Phone OS unit converter (2026-12-01 utility
+batch). Factors are exact rationals evaluated in fixed point
+(mile = 1609.344 m, lb = 0.45359237 kg, chi = 1/3 m, jin = 0.5 kg);
+temperature uses the exact C*9/5+32 affine rule.
+1.1 (batch 5): currency category with built-in fixed rates
+(late-2026 ballpark, labelled on screen as not real-time).
+1.2 (NET-S4): live ECB reference rates (Frankfurter) via the
+host data proxy when online, labelled with the upstream
+data date; built-in rates remain the offline fallback.
+page=conv
+kind=7
+runtime=ui-framework
+Unit converter: length (m/km/mi/chi), weight (kg/jin/lb) and
+temperature (C/F) with a numeric keypad and live results.
+Serial markers: UI CONV cat=<c> from=<u> to=<u> in=<v> out=<v>.
+1.1 (batch 5): a fourth category, currency - CNY/USD/EUR/JPY/
+HKD cross-converted through CNY with BUILT-IN fixed rates at
+late-2026 ballpark levels (1 USD = 7.10 CNY, 1 EUR = 7.45,
+1 JPY = 0.047, 1 HKD = 0.91). The guest has no network, so
+these are NOT live quotes; the page labels them on screen
+(built-in rates, not real-time).
+1.2 (NET-S4): the currency rates are now REAL when the guest
+is online - ECB reference rates via Frankfurter, pulled at
+boot through the host data proxy, and the page label switches
+to "live rates - data date <upstream date>". The 1.1 built-in
+rates remain as the offline fallback, with the not-real-time
+label restored whenever they are in force.
+# Alex Phone OS utility app (2026-12-01 batch): desktop v1 manifest
+# keys plus the phone target fields (PACKAGE-FORMAT.md). The app
+# runs as a page of the built-in UI framework (page kind 7); APP.TXT
+# carries the binding, this package is its signed store artifact.
+name=conv
+title=单位换算
+entry=APP.TXT
+icon=换
+version=1.2
+category=tools
+loader=native
+target=phone
+arch=arm64
+minapi=1
+screen=1080x2400
