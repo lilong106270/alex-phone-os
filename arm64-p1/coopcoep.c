@@ -51,6 +51,7 @@
 #include <stdlib.h>
 #include "quickjs.h"
 #include "coopcoep.h"
+#include "fetchmeta.h" /* FETCHMETA-S1 */
 
 extern void js_host_marker(const char *text);
 extern int sw_host_resolve(const char *base,
@@ -673,6 +674,13 @@ static void send_report(struct coop_report *r)
                  "\"effectivePolicy\":\"%s\"}}]",
                  e_page, e_blocked, r->dest,
                  r->disposition, r->policy);
+    {
+        struct fm_ctx fctx;
+        fm_ctx_init(&fctx, g_coop.page_url,
+                    fm_page_policy(), "no-cors", "empty",
+                    0);
+        fm_arm(&fctx);
+    }
     if (sw_host_net_fetch(abs_url, "POST", 0, body,
                           (int)strlen(body),
                           "application/reports+json",
@@ -690,6 +698,7 @@ static void send_report(struct coop_report *r)
     } else {
         js_host_marker("COOPCOEP report-send-failed");
     }
+    fm_disarm();
     if (out_body) free(out_body);
 }
 void coop_tick(void)

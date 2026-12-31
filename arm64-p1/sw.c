@@ -79,6 +79,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "quickjs.h"
+#include "fetchmeta.h" /* FETCHMETA-S1 */
 
 extern void *malloc(size_t);
 extern void *calloc(size_t, size_t);
@@ -772,6 +773,12 @@ struct sw_req_obj {
     char method[16];
     char mode[16];
     char dest[16];
+    /* FETCHMETA-S1: initiator/policy carried through
+       dispatch so fetch(event.request) keeps the
+       page's metadata; never exposed as headers */
+    char fm_init[SW_URL_MAX];
+    int fm_pol;
+    int fm_no_ref;
     struct sw_headers *hdrs;
     char *body;
     int blen;
@@ -1205,6 +1212,43 @@ static int sw_req_init(JSContext *ctx, struct sw_req_obj *q,
         }
     }
     JS_FreeValue(ctx, v);
+    v = JS_GetPropertyStr(ctx, init, "referrerPolicy");
+    if (JS_IsString(v)) {
+        const char *ms = JS_ToCString(ctx, v);
+        if (ms && ms[0]) {
+            int pol = fm_policy_parse(ms);
+            if (pol >= 0)
+                q->fm_pol = pol;
+        }
+        if (ms)
+            JS_FreeCString(ctx, ms);
+    }
+    JS_FreeValue(ctx, v);
+    v = JS_GetPropertyStr(ctx, init, "referrer");
+    if (JS_IsString(v)) {
+        const char *ms = JS_ToCString(ctx, v);
+        if (ms && !ms[0])
+            q->fm_no_ref = 1;
+        else if (ms && strcmp(ms, "about:client")) {
+            char base[SW_URL_MAX];
+            JSValue glob = JS_GetGlobalObject(ctx);
+            JSValue bv = JS_GetPropertyStr(ctx, glob,
+                                          "__sw_base");
+            const char *bs = JS_ToCString(ctx, bv);
+            sw_scopy(base, bs ? bs : q->url,
+                     (int)sizeof base);
+            if (bs)
+                JS_FreeCString(ctx, bs);
+            JS_FreeValue(ctx, bv);
+            JS_FreeValue(ctx, glob);
+            sw_host_resolve(base, ms, q->fm_init,
+                            SW_URL_MAX);
+            q->fm_no_ref = 0;
+        }
+        if (ms)
+            JS_FreeCString(ctx, ms);
+    }
+    JS_FreeValue(ctx, v);
     return 0;
 }
 static JSValue sw_req_ctor(JSContext *ctx, JSValueConst t,
@@ -1230,6 +1274,7 @@ static JSValue sw_req_ctor(JSContext *ctx, JSValueConst t,
         q->hdrs = sw_hdr_new();
         sw_scopy(q->method, "GET", (int)sizeof q->method);
         sw_scopy(q->mode, "cors", (int)sizeof q->mode);
+        q->fm_pol = FM_POL_DEFAULT;
         if (u) {
             /* resolve against worker script URL if the
                realm recorded one in a global */
@@ -1773,10 +1818,17 @@ int sw_cache_add_c(int ci, const char *url)
     static char hdrs[4096];
     char *body = 0;
     char final_url[SW_URL_MAX];
+    {
+        struct fm_ctx fctx;
+        fm_ctx_init(&fctx, g_page_url, FM_POL_DEFAULT,
+                    "cors", "empty", 0);
+        fm_arm(&fctx);
+    }
     rc = sw_host_net_fetch(url, "GET", 0, 0, 0, 0, &status,
                            hdrs, (int)sizeof hdrs, &hlen,
                            &body, &blen, final_url,
                            SW_URL_MAX);
+    fm_disarm();
     if (rc != 0 || status < 200 || status >= 300) {
         if (body)
             free(body);
@@ -2842,6 +2894,16 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
     }
     hdrtext[0] = 0;
     if (q->hdrs) {
+        /* FETCHMETA-S1: author-forged metadata never
+           reaches the wire */
+        static const char *forbid[] = {
+            "referer", "origin", "host",
+            "sec-fetch-site", "sec-fetch-mode",
+            "sec-fetch-dest", "sec-fetch-user", 0};
+        int fi;
+        for (fi = 0; forbid[fi]; fi++)
+            while (sw_hdr_find(q->hdrs, forbid[fi]) >= 0)
+                sw_hdr_del(q->hdrs, forbid[fi]);
         int hi = sw_hdr_find(q->hdrs, "content-type");
         if (hi >= 0) {
             sw_scopy(ctype_buf, q->hdrs->val[hi],
@@ -2853,12 +2915,34 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
                              (int)sizeof hdrtext) < 0)
             hdrtext[0] = 0;
     }
+    {
+        struct fm_ctx fctx;
+        char base[SW_URL_MAX];
+        JSValue glob = JS_GetGlobalObject(ctx);
+        JSValue bv = JS_GetPropertyStr(ctx, glob,
+                                      "__sw_base");
+        const char *bs = JS_ToCString(ctx, bv);
+        sw_scopy(base, bs ? bs : g_page_url,
+                 (int)sizeof base);
+        if (bs)
+            JS_FreeCString(ctx, bs);
+        JS_FreeValue(ctx, bv);
+        JS_FreeValue(ctx, glob);
+        fm_ctx_init(&fctx,
+                    q->fm_init[0] ? q->fm_init : base,
+                    q->fm_pol,
+                    q->mode[0] ? q->mode : "cors",
+                    q->dest[0] ? q->dest : "empty", 0);
+        fctx.no_referrer = q->fm_no_ref;
+        fm_arm(&fctx);
+    }
     rc = sw_host_net_fetch(url, method,
                            hdrtext[0] ? hdrtext : 0,
                            q->body, q->blen, ctype, &status,
                            hdrs, (int)sizeof hdrs, &hlen,
                            &body, &blen, final_url,
                            SW_URL_MAX);
+    fm_disarm();
     if (q->hdrs)
         free(q->hdrs);
     if (q->body)
@@ -3335,10 +3419,17 @@ static int sw_fetch_and_install(int ri, const char *script_url,
     static char hdrs[4096];
     char *body = 0;
     char final_url[SW_URL_MAX];
+    {
+        struct fm_ctx fctx;
+        fm_ctx_init(&fctx, g_page_url, fm_page_policy(),
+                    "same-origin", "serviceworker", 0);
+        fm_arm(&fctx);
+    }
     rc = sw_host_net_fetch(script_url, "GET", 0, 0, 0, 0,
                            &status, hdrs, (int)sizeof hdrs,
                            &hlen, &body, &blen, final_url,
                            SW_URL_MAX);
+    fm_disarm();
     if (rc != 0 || status != 200) {
         if (body)
             free(body);
@@ -3441,7 +3532,9 @@ static int sw_dispatch_fetch(int wi, const char *url,
                              const char *body, int blen,
                              const char *ctype,
                              const char *mode,
-                             const char *dest, int *status,
+                             const char *dest,
+                             const char *fm_init, int fm_pol,
+                             int fm_no_ref, int *status,
                              char **hdrs_out, int *hlen_out,
                              char **body_out, int *blen_out)
 {
@@ -3468,6 +3561,10 @@ static int sw_dispatch_fetch(int wi, const char *url,
     sw_scopy(q->method, method, (int)sizeof q->method);
     sw_scopy(q->mode, mode, (int)sizeof q->mode);
     sw_scopy(q->dest, dest, (int)sizeof q->dest);
+    sw_scopy(q->fm_init, fm_init ? fm_init : "",
+             SW_URL_MAX);
+    q->fm_pol = fm_pol;
+    q->fm_no_ref = fm_no_ref;
     if (body && blen > 0) {
         q->body = (char *)malloc((size_t)blen + 1);
         if (q->body) {
@@ -3595,7 +3692,9 @@ static int sw_nav_inner(void *arg)
     wi = g_regs[ri].active;
     g_page_controller = wi;
     rc = sw_dispatch_fetch(wi, url, "GET", 0, 0, 0, 0,
-                           "navigate", "document", &status,
+                           "navigate", "document",
+                           g_page_url, fm_page_policy(), 0,
+                           &status,
                            &hdrs, &hlen, &body, &blen);
     /* update check after the response is decided (the
        synchronous form of the async browser check); a
@@ -3648,6 +3747,10 @@ struct sw_page_fetch_args {
     const char *page_url, *url, *method, *hdrtext, *body;
     int blen;
     const char *ctype;
+    const char *mode;
+    const char *fm_init;
+    int fm_pol;
+    int fm_no_ref;
     int *status, *hlen, *blen_out;
     char **hdrs, **body_out;
 };
@@ -3670,14 +3773,19 @@ static int sw_page_fetch_inner(void *arg)
         return 0;
     return sw_dispatch_fetch(wi, a->url, a->method,
                              a->hdrtext, a->body, a->blen,
-                             a->ctype, "cors", "",
+                             a->ctype,
+                             a->mode ? a->mode : "cors",
+                             "", a->fm_init, a->fm_pol,
+                             a->fm_no_ref,
                              a->status, a->hdrs, a->hlen,
                              a->body_out, a->blen_out);
 }
 int sw_page_fetch_c(const char *page_url, const char *url,
                     const char *method, const char *hdrtext,
                     const char *body, int blen,
-                    const char *ctype, int *status,
+                    const char *ctype, const char *mode,
+                    const char *fm_init, int fm_pol,
+                    int fm_no_ref, int *status,
                     char **hdrs, int *hlen, char **body_out,
                     int *blen_out)
 {
@@ -3689,6 +3797,10 @@ int sw_page_fetch_c(const char *page_url, const char *url,
     a.body = body;
     a.blen = blen;
     a.ctype = ctype;
+    a.mode = mode;
+    a.fm_init = fm_init;
+    a.fm_pol = fm_pol;
+    a.fm_no_ref = fm_no_ref;
     a.status = status;
     a.hdrs = hdrs;
     a.hlen = hlen;

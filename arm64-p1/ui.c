@@ -26,6 +26,7 @@ typedef unsigned long u64;
 #include "coopcoep.h" /* COOPCOEP-S1 */
 #include "pna.h" /* PNA-S1 */
 #include "permpol.h" /* PERMPOL-S1 */
+#include "fetchmeta.h" /* FETCHMETA-S1 */
 
 #define UI_W 1080
 #define UI_H 2400
@@ -22112,6 +22113,7 @@ static char web_text[WEB_TEXT_SZ]; /* plain text, '\n' between
 static int g_web_textlen;
 static char g_web_title[256];
 static char g_web_links[WEB_MAXLINKS][WEB_URL_MAX];
+static int g_web_link_pol[WEB_MAXLINKS]; /* FETCHMETA-S1: per-link referrerpolicy/rel override (FM_POL_*) */
 static int g_web_nlinks;
 static char g_web_url[WEB_URL_MAX];  /* final URL of the loaded page */
 /* CSP-S1: document base URL - first <base href> that
@@ -22124,6 +22126,7 @@ static const char *web_base_url(void)
     return g_web_base_set ? g_web_base : g_web_url;
 }
 static char g_web_manifest_url[WEB_URL_MAX]; /* PWA-S1 */
+static int g_web_manifest_pol; /* FETCHMETA-S1 */
 static char g_web_addr[WEB_URL_MAX]; /* address-bar text (last
                                         attempted URL) */
 static char g_web_hist[WEB_HIST_MAX][WEB_URL_MAX];
@@ -22303,6 +22306,7 @@ struct web_img {
                          instead of the natural size */
     int noexif; /* POLISH-S1: image-orientation: none -
                    the EXIF tag is not applied */
+    int refpol; /* FETCHMETA-S1: element override */
     int cur;   /* GIFANIM-S1: the frame currently shown
                   (web_anims drives it; 0 for static
                   images); the draw paths read the pool
@@ -22492,6 +22496,7 @@ struct web_media {
                         because playback ran ahead */
     int pw, ph;      /* poster size, 0 = no poster */
     char poster_url[WEB_URL_MAX];
+    int refpol; /* FETCHMETA-S1: element override */
     int vcodec;     /* 8 = VP8/WebM, 9 = H.264/MP4,
                        10 = VP9/WebM (VIDEO-S3),
                        11 = AV1/WebM+MP4 (VIDEO-S4),
@@ -22645,6 +22650,7 @@ struct web_opt {
 struct web_form {
     char action[WEB_URL_MAX]; /* resolved at parse time */
     int method;               /* 0 GET, 1 POST */
+    int refpol; /* FETCHMETA-S1: form override */
     int enctype; /* FILEAPI-S1: 0 urlencoded,
                     1 multipart/form-data */
 };
@@ -22735,6 +22741,7 @@ struct web_script {
     int off, len;        /* source bytes in the pool */
     int state;           /* 0 ext pending, 1 ready, 2 failed */
     char nonce[64];      /* CSP-S1: nonce attribute */
+    int refpol; /* FETCHMETA-S1: element override */
 };
 static char web_script_pool[WEB_SCRIPT_POOL];
 static int g_web_script_pool_len;
@@ -22833,6 +22840,11 @@ struct js_net_desc {
     /* CORS-S1: mirrors jsrun.c */
     int cred;
     int preflight;
+    /* FETCHMETA-S1: mirrors jsrun.c */
+    const char *fm_init;
+    int fm_pol;
+    int fm_no_ref;
+    const char *fm_mode;
 };
 extern int js_net_take(struct js_net_desc *d);
 extern int js_net_peek(struct js_net_desc *d);
@@ -23192,6 +23204,8 @@ struct web_extcss {
     int scanned;  /* web_css_load already scanned its body
                      for @import statements */
     char nonce[64]; /* CSP-S1: <link nonce> (imports: "") */
+    int refpol; /* FETCHMETA-S1: link override */
+    char fm_init[WEB_URL_MAX]; /* FETCHMETA-S1: @import initiator sheet ("" = page) */
 };
 static struct web_extcss web_extcss_tab[WEB_MAXEXTCSS];
 static int g_web_nextcss_tab;
@@ -24775,6 +24789,58 @@ static int web_range_hdr(char *req, int n, int cap)
     return n;
 }
 
+
+/* FETCHMETA-S1: Referer + Sec-Fetch-* lines for the
+   armed request context (serial paths) or an explicit
+   per-job context (parallel engines), computed
+   against this hop's target URL so redirect hops
+   recompute Site/Referer.  The block rides whole or
+   not at all - never truncated mid-line; the request
+   buffers below are 4096 so it fits in practice. */
+static int web_fm_hdr_ctx(const struct fm_ctx *ctx,
+                          const char *url, char *req,
+                          int n, int cap)
+{
+    static char fm[1024];
+    int fl, k;
+    if (!ctx || !ctx->used)
+        return n;
+    fl = fm_headers(ctx, url, fm, (int)sizeof fm);
+    if (fl <= 0 || n + fl + 80 >= cap)
+        return n;
+    for (k = 0; k < fl; k++)
+        req[n++] = fm[k];
+    return n;
+}
+static int web_fm_hdr(const char *url, char *req, int n,
+                      int cap)
+{
+    return web_fm_hdr_ctx(fm_armed_ctx(), url, req, n,
+                          cap);
+}
+/* FETCHMETA-S1: a page-initiated request context.
+   The initiator is the current document URL (a
+   same-document navigation moves g_web_url, and the
+   referrer follows it - the spec rule); override is
+   the element's FM_POL_* or FM_POL_NONE for the
+   document policy. */
+static void web_fm_page_ctx(struct fm_ctx *ctx,
+                            const char *mode,
+                            const char *dest,
+                            int override)
+{
+    char init[WEB_URL_MAX];
+    if (g_web_url[0])
+        web_scopy(init, g_web_url, WEB_URL_MAX);
+    else
+        fm_current_initiator(init, WEB_URL_MAX);
+    fm_ctx_init(ctx, init,
+                override == FM_POL_NONE
+                    ? fm_current_policy()
+                    : override,
+                mode, dest, 0);
+}
+
 /* build the proxy-form GET request for url into req
    (cap bytes incl. NUL); returns its length. Shared by
    web_http_once and the TCP-S2 parallel fetch engine,
@@ -24817,6 +24883,7 @@ static int web_build_req(const char *url, char *req, int cap)
        HTTP11-S1 framing layer still ends the wait
        early when a peer holds the line) */
     n = web_extra_hdr(req, n, cap); /* SW-S1 */
+    n = web_fm_hdr(url, req, n, cap); /* FETCHMETA-S1 */
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s; s++)
         req[n++] = *s;
@@ -24882,6 +24949,7 @@ static int web_build_req2(const char *url, const char *body,
     for (s = "\r\n"; *s; s++)
         req[n++] = *s;
     n = web_extra_hdr(req, n, cap); /* SW-S1 */
+    n = web_fm_hdr(url, req, n, cap); /* FETCHMETA-S1 */
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s;
          s++)
@@ -24946,6 +25014,7 @@ static int web_build_req_o(const char *url, char *req,
         }
     }
     n = web_extra_hdr(req, n, cap); /* SW-S1 */
+    n = web_fm_hdr(url, req, n, cap); /* FETCHMETA-S1 */
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s; s++)
         req[n++] = *s;
@@ -25007,6 +25076,7 @@ static int web_build_req2_o(const char *url,
     for (s = "\r\n"; *s; s++)
         req[n++] = *s;
     n = web_extra_hdr(req, n, cap); /* SW-S1 */
+    n = web_fm_hdr(url, req, n, cap); /* FETCHMETA-S1 */
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s;
          s++)
@@ -25131,6 +25201,7 @@ static int web_build_req3_v(const char *url,
         for (s = "\r\n"; *s; s++)
             req[n++] = *s;
     }
+    n = web_fm_hdr(url, req, n, cap); /* FETCHMETA-S1 */
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s;
          s++)
@@ -25807,7 +25878,7 @@ static int web_http_once_route(const char *url, char *loc,
                                int pre_claimed,
                                int *sent_out)
 {
-    static char req[2048];
+    static char req[4096]; /* FETCHMETA-S1 headroom */
     int n;
     loc[0] = 0;
     web_scopy(g_ck_ctx_url, url, WEB_URL_MAX);
@@ -27629,7 +27700,7 @@ static int h3_fetch(const char *url, const char *name,
                     u32 dst, int alt_port,
                     char *loc, int loccap)
 {
-    static char req[2048];
+    static char req[4096]; /* FETCHMETA-S1 headroom */
     const char *s;
     int n = 0, i;
     long sid;
@@ -27685,6 +27756,7 @@ static int h3_fetch(const char *url, const char *name,
         req[n++] = '\n';
     }
     n = web_extra_hdr(req, n, (int)sizeof(req));
+    n = web_fm_hdr(url, req, n, (int)sizeof(req));
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s; s++)
         req[n++] = *s;
@@ -27797,7 +27869,7 @@ static int tls_https_get(const char *url, char *loc, int loccap)
 {
     char host[320], name[256];
     static char path[WEB_URL_MAX];
-    static char req[2048];
+    static char req[4096]; /* FETCHMETA-S1 headroom */
     int port = 443, i, n = 0, st, total;
     const char *s;
     /* CONN-S1: the config is static on purpose -
@@ -28291,6 +28363,7 @@ have_tunnel:
         req[n++] = '\n';
     }
     n = web_extra_hdr(req, n, (int)sizeof(req)); /* SW-S1 */
+    n = web_fm_hdr(url, req, n, (int)sizeof(req));
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s; s++)
         req[n++] = *s;
@@ -28606,6 +28679,11 @@ static int web_fetch_once(const char *url, char *loc, int loccap)
         st = tls_https_get(url, loc, loccap);
     else
         st = web_http_once(url, loc, loccap);
+    /* FETCHMETA-S1: a redirect response may restate
+       the referrer policy for the remaining hops */
+    if (st >= 300 && st < 400)
+        fm_redirect_policy(fm_armed_ctx(), g_resp_hdrs,
+                           g_resp_hdrs_len);
     if (t0 && g_perf_res_n < PERF_REC_MAX) {
         struct { char url[WEB_URL_MAX]; u64 start_ms, end_ms;
                  int status, bytes; } *r =
@@ -29132,6 +29210,7 @@ struct tls_pjob {
     const char *hdrs;
     const char *ctype;
     int no_cookies; /* CORS-S1: suppress the jar */
+    struct fm_ctx fm; /* FETCHMETA-S1: per-job metadata */
     /* HTTP2-S1: h2 stream state for this attempt.
        h2_stream indexes ps->x.h2.streams (-1 = the
        attempt rides HTTP/1.1); resp/resp_len mirror
@@ -29153,7 +29232,7 @@ struct tls_pjob {
     char name[256];
     int port;
     char path[WEB_URL_MAX];
-    char req[2048];
+    char req[4096]; /* FETCHMETA-S1 headroom */
     int req_len;
     u32 req_seq;
     u64 t_start, t_tx;
@@ -29373,6 +29452,7 @@ static int tls_par_build_get(struct tls_pjob *j,
         req[n++] = '\r';
         req[n++] = '\n';
     }
+    n = web_fm_hdr_ctx(&j->fm, j->cur, req, n, cap);
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s; s++)
         req[n++] = *s;
@@ -29527,6 +29607,8 @@ static int tls_par_complete(struct tls_pslot *ps,
                             (int)sizeof(loc));
     if (st >= 300 && st < 400 && loc[0] && j->hops < 3 &&
         web_resolve(j->cur, loc, nxt) == 0) {
+        fm_redirect_policy(&j->fm, g_resp_hdrs,
+                           g_resp_hdrs_len);
         web_scopy(j->cur, nxt, WEB_URL_MAX);
         j->hops++;
         tls_job_detach(ps, j, 1); /* CONN-S1: the
@@ -30578,7 +30660,7 @@ struct jsf_job {
     struct tls_pjob tj; /* the https session's job
                            (unused for http jobs) */
     char cur[WEB_URL_MAX];
-    char req[2048];
+    char req[4096]; /* FETCHMETA-S1 headroom */
     int req_len;
     u32 req_seq;
     u64 t_start, t_tx;
@@ -30612,6 +30694,7 @@ struct jsf_job {
     int cred_suppress;
     int cors_preflight;
     int cors_blocked;
+    struct fm_ctx fm; /* FETCHMETA-S1: per-job metadata */
 };
 static struct jsf_job jsf_jobs[JSF_MAX];
 static u8 jsf_rx[JSF_MAX][NET_HTTP_CAP]
@@ -30939,6 +31022,8 @@ static void jsf_http_complete(struct jsf_job *j)
             j->blen = 0;
             j->ctype[0] = 0;
         }
+        fm_redirect_policy(&j->fm, g_resp_hdrs,
+                           g_resp_hdrs_len);
         web_scopy(j->cur, nxt, WEB_URL_MAX);
         j->hops++;
         cpool_plain_park_or_close(j->slot, c->rx,
@@ -31233,6 +31318,7 @@ static void jsf_progress(struct jsf_job *j)
                DNS-S3: the origin-form twin on the
                direct route */
             g_ck_suppress = j->cred_suppress;
+            fm_arm(&j->fm);
             j->req_len = j->via
                 ? web_build_req3_o(
                       j->cur, j->method, j->post, j->hdrs,
@@ -31242,6 +31328,7 @@ static void jsf_progress(struct jsf_job *j)
                       j->cur, j->method, j->post, j->hdrs,
                       j->ctype, j->body, j->blen, j->req,
                       (int)sizeof(j->req));
+            fm_disarm();
             g_ck_suppress = 0;
             if (j->req_len < 0) {
                 jsf_fail(j, "why=toobig");
@@ -31366,6 +31453,7 @@ static void jsf_run_serial(struct jsf_job *j)
         g_fetch_body[k] = 0;
         g_fetch_body_len = k;
     }
+    fm_arm(&j->fm);
     for (;;) {
         st = web_fetch_once(j->cur, loc,
                             (int)sizeof(loc));
@@ -31382,6 +31470,8 @@ static void jsf_run_serial(struct jsf_job *j)
         }
         break;
     }
+    j->fm = *fm_armed_ctx();
+    fm_disarm();
     g_fetch_method = 0;
     g_fetch_body_len = 0;
     {
@@ -31424,6 +31514,7 @@ static void jsf_tls_arm(struct jsf_job *j)
     tj->hdrs = j->hdrs;
     tj->ctype = j->ctype;
     tj->no_cookies = j->cred_suppress; /* CORS-S1 */
+    tj->fm = j->fm; /* FETCHMETA-S1 */
     tj->h2_stream = -1; /* HTTP2-S1 (memset left 0) */
     tj->resp_pool = -1;
 }
@@ -31504,8 +31595,12 @@ static int jsf_h3_try(struct jsf_job *j)
               (int)sizeof(g_req_extra_hdrs));
     web_scopy(g_ck_ctx_url, j->cur, WEB_URL_MAX);
     g_ck_suppress = j->cred_suppress;
+    fm_arm(&j->fm);
     st = h3_fetch(j->cur, name, host, path, dst, alt_port,
                   loc, (int)sizeof(loc));
+    if (fm_armed_ctx())
+        j->fm = *fm_armed_ctx();
+    fm_disarm();
     g_ck_suppress = 0;
     g_fetch_method = 0;
     g_fetch_body_len = 0;
@@ -31523,6 +31618,8 @@ static int jsf_h3_try(struct jsf_job *j)
             j->blen = 0;
             j->ctype[0] = 0;
         }
+        fm_redirect_policy(&j->fm, g_resp_hdrs,
+                           g_resp_hdrs_len);
         web_scopy(j->cur, nxt, WEB_URL_MAX);
         j->hops++;
         j->slot = -1;
@@ -31620,6 +31717,8 @@ static void jsf_https_complete(struct jsf_job *j)
             j->blen = 0;
             j->ctype[0] = 0;
         }
+        fm_redirect_policy(&j->fm, g_resp_hdrs,
+                           g_resp_hdrs_len);
         web_scopy(j->cur, nxt, WEB_URL_MAX);
         j->hops++;
         tls_job_detach(ps, &j->tj, 1); /* CONN-S1: parks
@@ -31801,6 +31900,11 @@ static void jsf_start(struct jsf_job *j,
     j->st_left = -1;
     j->cred_suppress = d->cred;       /* CORS-S1 */
     j->cors_preflight = d->preflight; /* CORS-S1 */
+    fm_ctx_init(&j->fm, d->fm_init ? d->fm_init : "",
+                d->fm_pol,
+                d->fm_mode ? d->fm_mode : "cors",
+                "empty", 0);
+    j->fm.no_referrer = d->fm_no_ref;
     jsf_marker("start", j->id, j->cur);
 }
 
@@ -32085,6 +32189,8 @@ struct ws_conn {
     int ctrl_len;
     int ctrl_op; /* 0 none, 8 close, 10 pong */
     int err_fired, close_fired;
+    struct fm_ctx fm; /* FETCHMETA-S1 */
+    char fm_url[WEB_URL_MAX];
     /* wss state (the config must live as long as the
        connection: tls_init_conn stores the pointer) */
     tls_conn tls;
@@ -32508,7 +32614,7 @@ static void ws_hdr_val(const u8 *b, int len,
    stage the upgrade on whichever transport applies */
 static int ws_after_connect(struct ws_conn *w, int hend)
 {
-    static char req[1024];
+    static char req[2048];
     static char auth[320];
     int n = 0;
     if (w->secure) {
@@ -32553,8 +32659,20 @@ static int ws_after_connect(struct ws_conn *w, int hend)
                     "Connection: Upgrade\r\n"
                     "Sec-WebSocket-Key: ");
     ws_cat(req, &n, w->key);
-    ws_cat(req, &n, "\r\nSec-WebSocket-Version: 13\r\n"
-                    "\r\n");
+    ws_cat(req, &n, "\r\nSec-WebSocket-Version: 13\r\n");
+    {
+        /* FETCHMETA-S1: Referer + Sec-Fetch-* on the
+           upgrade request (never on CONNECT) */
+        static char fmbuf[1024];
+        int fl = fm_headers(&w->fm, w->fm_url, fmbuf,
+                            (int)sizeof fmbuf);
+        if (fl > 0 && n + fl < (int)sizeof req - 4) {
+            int k;
+            for (k = 0; k < fl; k++)
+                req[n++] = fmbuf[k];
+        }
+    }
+    ws_cat(req, &n, "\r\n");
     req[n] = 0;
     if (w->secure) {
         if (tls_write_app(&w->tls, (const u8 *)req, n) !=
@@ -33099,6 +33217,15 @@ static void ws_start(struct ws_conn *w,
     w->id = d->id;
     w->owner = g_live_id;
     w->slot = -1;
+    {
+        char init[WEB_URL_MAX];
+        fm_current_initiator(init, WEB_URL_MAX);
+        if (!init[0])
+            web_scopy(init, g_web_url, WEB_URL_MAX);
+        fm_ctx_init(&w->fm, init, fm_current_policy(),
+                    "websocket", "empty", 0);
+        web_scopy(w->fm_url, d->url, WEB_URL_MAX);
+    }
     if (ws_parse_url(w, d->url) != 0) {
         ws_fail(w, "why=url");
         return;
@@ -34239,6 +34366,19 @@ static int web_attr(const u8 *s, int from, int to,
     }
     return 0;
 }
+
+/* FETCHMETA-S1: an element's referrer override from
+   its tag attributes (referrerpolicy / rel) */
+static int web_fm_tag_override(const u8 *s, int p, int tend)
+{
+    char rp[64], rl[160];
+    rp[0] = rl[0] = 0;
+    web_attr(s, p, tend, "referrerpolicy", rp,
+             (int)sizeof rp);
+    web_attr(s, p, tend, "rel", rl, (int)sizeof rl);
+    return fm_override_policy(rp, rl);
+}
+static int g_fm_img_pol = FM_POL_NONE;
 
 /* FORMS-S1: attribute presence, with or without a value
    (for boolean attributes like checked) - the same walk
@@ -39451,6 +39591,11 @@ static int css_import_register(const char *resolved,
     e->applying = 0;
     e->scanned = 0;
     e->nonce[0] = 0;
+    e->refpol = FM_POL_NONE;
+    /* FETCHMETA-S1: the importing sheet is the
+       initiator (g_css_base in the parse path; the
+       scan path restates it from its base) */
+    web_scopy(e->fm_init, g_css_base, WEB_URL_MAX);
     /* CSP-S1: style-src gates @import targets */
     if (e->state == 0 &&
         !csp_allow_url(CSPD_STYLE, resolved))
@@ -39544,9 +39689,13 @@ static void css_scan_imports(const u8 *s, int len,
             if (css_import_parse(s + ps, i - ps, raw,
                                  (int)sizeof raw,
                                  &moff, &mlen) &&
-                web_resolve(base, raw, resolved) == 0)
-                css_import_register(resolved, s + ps + moff,
-                                    mlen, depth);
+                web_resolve(base, raw, resolved) == 0) {
+                int ei2 = css_import_register(
+                    resolved, s + ps + moff, mlen, depth);
+                if (ei2 >= 0)
+                    web_scopy(web_extcss_tab[ei2].fm_init,
+                              base, WEB_URL_MAX);
+            }
         } else if (!css_at_name(s + ps, i - ps, "@charset")) {
             return; /* another statement ends the run */
         }
@@ -42310,6 +42459,8 @@ static int web_img_register(const char *src_raw)
     web_imgs[slot].fixdw = 0;
     web_imgs[slot].fixdh = 0;
     web_imgs[slot].noexif = 0;
+    web_imgs[slot].refpol = g_fm_img_pol;
+    g_fm_img_pol = FM_POL_NONE;
     web_imgs[slot].cur = 0;
     web_anims[slot].nframes = 0;
     web_anims[slot].loop = -1;
@@ -44972,6 +45123,13 @@ static int web_stream_fetch_range(int idx, int from,
     if (to <= from)
         return 0;
     web_scopy(cur, M->url, WEB_URL_MAX);
+    {
+        struct fm_ctx fmctx;
+        web_fm_page_ctx(&fmctx, "no-cors",
+                        M->kind == 1 ? "video" : "audio",
+                        M->refpol);
+        fm_arm(&fmctx);
+    }
     for (;;) {
         g_req_range_from = from;
         g_req_range_to = to - 1;
@@ -44987,6 +45145,7 @@ static int web_stream_fetch_range(int idx, int from,
         }
         break;
     }
+    fm_disarm();
     M->status = st;
     if (hops > 0)
         web_scopy(M->url, cur, WEB_URL_MAX);
@@ -46261,6 +46420,12 @@ static void web_video_fetch_poster(int idx)
        cross-origin no-cors loads */
     g_ck_suppress = coop_credentialless() &&
                     coop_url_cross_origin(cur);
+    {
+        struct fm_ctx fmctx;
+        web_fm_page_ctx(&fmctx, "no-cors", "image",
+                        M->refpol);
+        fm_arm(&fmctx);
+    }
     for (;;) {
         st = web_fetch_once(cur, loc, (int)sizeof(loc));
         if (st >= 300 && st < 400 && loc[0] &&
@@ -46272,6 +46437,7 @@ static void web_video_fetch_poster(int idx)
         }
         break;
     }
+    fm_disarm();
     g_ck_suppress = 0;
     if (st != 200)
         return;
@@ -47467,6 +47633,7 @@ static int web_media_register(int node, const char *src_raw,
         M->vlen_size = 4;
         M->pw = M->ph = 0;
         M->poster_url[0] = 0;
+        M->refpol = FM_POL_NONE;
         M->preload = 0;
         M->disable_pip = 0;
         M->mse_id = 0;
@@ -47531,6 +47698,7 @@ static void web_media_attrs(int idx, const u8 *s,
     }
     M->disable_pip = web_attr_present(
         s, p, tend, "disablepictureinpicture");
+    M->refpol = web_fm_tag_override(s, p, tend);
 }
 /* one <audio>: fallback content consumed (never laid
    out); with controls, one replaced-element line
@@ -49560,6 +49728,12 @@ static void web_img_fetch_serial(int idx)
     struct web_imgrec *rec = &web_imgrecs[idx];
     int st = -1, hops = 0;
     web_scopy(cur, im->url, WEB_URL_MAX);
+    {
+        struct fm_ctx fmctx;
+        web_fm_page_ctx(&fmctx, "no-cors", "image",
+                        im->refpol);
+        fm_arm(&fmctx);
+    }
     for (;;) {
         st = web_fetch_once(cur, loc, (int)sizeof(loc));
         if (st >= 300 && st < 400 && loc[0] && hops < 3 &&
@@ -49570,6 +49744,7 @@ static void web_img_fetch_serial(int idx)
         }
         break;
     }
+    fm_disarm();
     rec->status = st;
     rec->bytes = (st == 200) ? g_http_len : 0;
     /* COOPCOEP-S1: CORP / COEP response gate */
@@ -49625,7 +49800,8 @@ struct web_pjob {
     int routed;
     int have4, have6, alt_tried; /* NET-S3 race state */
     char cur[WEB_URL_MAX];
-    char req[2048];
+    struct fm_ctx fm; /* FETCHMETA-S1: per-job metadata */
+    char req[4096]; /* FETCHMETA-S1 headroom */
     int req_len;
     u32 req_seq;
     u64 t_start; /* cntpct the current attempt launched */
@@ -49654,6 +49830,8 @@ static int web_pjob_complete(struct web_pjob *j)
         int port;
         cpool_url_key(j->cur, name, (int)sizeof(name),
                       &port); /* the OLD origin */
+        fm_redirect_policy(&j->fm, g_resp_hdrs,
+                           g_resp_hdrs_len);
         web_scopy(j->cur, nxt, WEB_URL_MAX);
         j->hops++;
         cpool_plain_park_or_close(j->slot, c->rx,
@@ -49780,6 +49958,8 @@ static int web_par_fetch(void)
         j->routed = 0;
         j->have4 = j->have6 = j->alt_tried = 0;
         web_scopy(j->cur, web_imgs[i].url, WEB_URL_MAX);
+        web_fm_page_ctx(&j->fm, "no-cors", "image",
+                        web_imgs[i].refpol);
     }
     while (done < njobs) {
         /* launch queued jobs into free slots -
@@ -49988,6 +50168,7 @@ static int web_par_fetch(void)
                     g_ck_suppress =
                         coop_credentialless() &&
                         coop_url_cross_origin(j->cur);
+                    fm_arm(&j->fm);
                     j->req_len = j->via
                         ? web_build_req_o(
                               j->cur, j->req,
@@ -49995,6 +50176,7 @@ static int web_par_fetch(void)
                         : web_build_req(
                               j->cur, j->req,
                               (int)sizeof(j->req));
+                    fm_disarm();
                     g_ck_suppress = 0;
                     j->req_seq = c->snd_nxt;
                     tcp_xsend(c, j->req_seq,
@@ -50166,6 +50348,9 @@ static void web_fetch_images(void)
                           WEB_URL_MAX);
                 j->idx = i;
                 j->hops = 0;
+                web_fm_page_ctx(&j->fm, "no-cors",
+                                "image",
+                                web_imgs[i].refpol);
                 /* COOPCOEP-S1: credentialless */
                 j->no_cookies =
                     coop_credentialless() &&
@@ -51720,6 +51905,56 @@ extern int iframe_navigate_host(int host,
                                 const char *method,
                                 const char *body,
                                 int blen);
+extern int iframe_navigate_host_fm(int host,
+                                   const char *url,
+                                   const char *method,
+                                   const char *body,
+                                   int blen,
+                                   const char *initiator,
+                                   int policy);
+/* FETCHMETA-S1: routed frame navigation metadata -
+   initiator is the source document, policy the
+   element override or the source document policy */
+static void web_fm_route_meta(int src_frame, int override,
+                              char *init, int cap,
+                              int *pol)
+{
+    if (src_frame >= 0) {
+        fm_frame_url(src_frame, init, cap);
+        if (!init[0])
+            web_scopy(init, g_web_url, cap);
+        *pol = override == FM_POL_NONE
+                   ? fm_frame_policy(src_frame)
+                   : override;
+    } else {
+        web_scopy(init, g_web_url, cap);
+        *pol = override == FM_POL_NONE
+                   ? fm_current_policy()
+                   : override;
+    }
+}
+/* FETCHMETA-S1: a link's override read live at tap
+   time (script may have set rel/referrerPolicy after
+   parse), falling back to the parse-time capture */
+static int web_fm_link_override(int node, int li)
+{
+    char rp[128], rl[256];
+    int ovr;
+    if (node > 0) {
+        if (dom_get_attr(node, "referrerpolicy", rp,
+                         (int)sizeof rp) < 0)
+            rp[0] = 0;
+        if (dom_get_attr(node, "rel", rl,
+                         (int)sizeof rl) < 0)
+            rl[0] = 0;
+        ovr = fm_override_policy(rp, rl);
+        if (ovr != FM_POL_NONE)
+            return ovr;
+        if (rp[0] || rl[0])
+            return FM_POL_NONE;
+    }
+    return li >= 0 ? g_web_link_pol[li] : FM_POL_NONE;
+}
 static int frame_route_target(int from_node,
                               const char *target)
 {
@@ -60822,6 +61057,11 @@ static void svg_scan_images(int node, int depth)
                 if (web_imgs[i].node == node)
                     dup = 1;
             if (!dup) {
+                char rp[64];
+                rp[0] = 0;
+                dom_get_attr(node, "referrerpolicy", rp,
+                             (int)sizeof rp);
+                g_fm_img_pol = fm_override_policy(rp, 0);
                 int slot = web_img_register(href);
                 if (slot >= 0)
                     web_imgs[slot].node = node;
@@ -68929,6 +69169,29 @@ static void web_parse(const u8 *s, int len)
                     web_decode_attr(content);
                     csp_add_meta(content);
                 }
+                /* FETCHMETA-S1: <meta name="referrer"
+                   content="..."> overrides the
+                   Referrer-Policy header (exact name
+                   match, fresh parse only) */
+                {
+                    static char mname[64];
+                    mname[0] = 0;
+                    content[0] = 0;
+                    if (!g_dom_reparse &&
+                        web_attr(s, p, tend, "name",
+                                 mname,
+                                 (int)sizeof mname) &&
+                        web_ci_word((const u8 *)mname,
+                                    "referrer", 8) &&
+                        !mname[8] &&
+                        web_attr(s, p, tend, "content",
+                                 content,
+                                 (int)sizeof content) &&
+                        content[0]) {
+                        web_decode_attr(content);
+                        fm_meta_referrer(content);
+                    }
+                }
                 sel_leaf_event("meta", s, p, tend);
                 dom_leaf("meta", s, p, tend, 0, 0, 0);
                 i = tend < len ? tend + 1 : len;
@@ -68995,6 +69258,8 @@ static void web_parse(const u8 *s, int len)
                     web_attr(s, p, tend, "nonce",
                              sc->nonce,
                              (int)sizeof sc->nonce);
+                    sc->refpol =
+                        web_fm_tag_override(s, p, tend);
                     if (hassrc) {
                         sc->ext = 1;
                         sc->state = 0;
@@ -69086,6 +69351,9 @@ static void web_parse(const u8 *s, int len)
                                     resolved) == 0)
                         web_scopy(g_web_manifest_url,
                                   resolved, WEB_URL_MAX);
+                        g_web_manifest_pol =
+                            web_fm_tag_override(s, p,
+                                                tend);
                 } else if (web_attr(s, p, tend, "rel", rel,
                              (int)sizeof rel) &&
                     web_ci_contains(rel, "stylesheet")) {
@@ -69155,6 +69423,10 @@ static void web_parse(const u8 *s, int len)
                                      e->nonce,
                                      (int)sizeof
                                          e->nonce);
+                            e->refpol =
+                                web_fm_tag_override(
+                                    s, p, tend);
+                            e->fm_init[0] = 0;
                         }
                     }
                 }
@@ -69598,6 +69870,9 @@ static void web_parse(const u8 *s, int len)
                                      hab, (int)sizeof hab) &&
                             css_px(hab, &pxv))
                             hattr = pxv;
+                        g_fm_img_pol =
+                            web_fm_tag_override(s, p,
+                                                tend);
                         if (st.fl)
                             web_img_float(src, alt, &st,
                                           wattr, hattr);
@@ -69761,6 +70036,9 @@ static void web_parse(const u8 *s, int len)
                                 web_scopy(
                                     g_web_links[g_web_nlinks],
                                     resolved, WEB_URL_MAX);
+                                g_web_link_pol[g_web_nlinks] =
+                                    web_fm_tag_override(
+                                        s, p, tend);
                                 g_web_cur_link = g_web_nlinks++;
                             }
                         }
@@ -69828,6 +70106,9 @@ static void web_parse(const u8 *s, int len)
                                     ? 1
                                     : 0;
                         }
+                        FM->refpol =
+                            web_fm_tag_override(s, p,
+                                                tend);
                         g_web_cur_form = g_web_nforms++;
                     }
                     /* TABLE-S1: a block-level start
@@ -70317,6 +70598,15 @@ static int web_css_load(void)
                 web_scopy(j->cur, e->url, WEB_URL_MAX);
                 j->idx = i;
                 j->hops = 0;
+                if (e->fm_init[0])
+                    fm_ctx_init(&j->fm, e->fm_init,
+                                e->refpol == FM_POL_NONE
+                                    ? fm_current_policy()
+                                    : e->refpol,
+                                "no-cors", "style", 0);
+                else
+                    web_fm_page_ctx(&j->fm, "no-cors",
+                                    "style", e->refpol);
                 /* COOPCOEP-S1: credentialless */
                 j->no_cookies =
                     coop_credentialless() &&
@@ -70327,6 +70617,19 @@ static int web_css_load(void)
             /* COOPCOEP-S1: credentialless */
             g_ck_suppress = coop_credentialless() &&
                             coop_url_cross_origin(nxt);
+            {
+                struct fm_ctx fmctx;
+                if (e->fm_init[0])
+                    fm_ctx_init(&fmctx, e->fm_init,
+                                e->refpol == FM_POL_NONE
+                                    ? fm_current_policy()
+                                    : e->refpol,
+                                "no-cors", "style", 0);
+                else
+                    web_fm_page_ctx(&fmctx, "no-cors",
+                                    "style", e->refpol);
+                fm_arm(&fmctx);
+            }
             for (;;) {
                 st = web_fetch_once(nxt, loc,
                                     (int)sizeof(loc));
@@ -70339,6 +70642,7 @@ static int web_css_load(void)
                 }
                 break;
             }
+            fm_disarm();
             g_ck_suppress = 0;
             e->status = st;
             /* COOPCOEP-S1: CORP / COEP gate */
@@ -71285,18 +71589,91 @@ static void web_download(const char *url)
    the POST body globals for the first hop; a 301/302/303
    downgrades the rest of the walk to GET (the browser
    rule), 307/308 keep the method */
+/* FETCHMETA-S1: the pending navigation context.
+   Whoever initiates a top-level navigation arms it
+   (link/form: the source document + element override
+   + user activation; script: the page, no user;
+   browser UI - address bar, search, bookmark,
+   history, tab reload, PWA launch - arms nothing
+   and web_load_m defaults to site=none + user).
+   web_load_m consumes and clears it, so a stale arm
+   can never leak into an unrelated load. */
+static int g_fm_link_node = -1; /* FETCHMETA-S1 */
+static struct fm_ctx g_fm_nav_pending;
+static int g_fm_nav_pending_used;
+static void web_fm_nav_arm_ctx(const struct fm_ctx *ctx)
+{
+    g_fm_nav_pending = *ctx;
+    g_fm_nav_pending_used = 1;
+}
+static void web_fm_nav_arm(int src_frame, int override,
+                           int user)
+{
+    struct fm_ctx ctx;
+    char init[WEB_URL_MAX];
+    int pol;
+    if (src_frame >= 0) {
+        fm_frame_url(src_frame, init, WEB_URL_MAX);
+        if (!init[0])
+            web_scopy(init, g_web_url, WEB_URL_MAX);
+        pol = override == FM_POL_NONE
+                  ? fm_frame_policy(src_frame)
+                  : override;
+    } else {
+        if (g_web_url[0])
+            web_scopy(init, g_web_url, WEB_URL_MAX);
+        else
+            fm_current_initiator(init, WEB_URL_MAX);
+        pol = override == FM_POL_NONE
+                  ? fm_current_policy()
+                  : override;
+    }
+    fm_ctx_init(&ctx, init, pol, "navigate",
+                "document", user);
+    web_fm_nav_arm_ctx(&ctx);
+}
+static void web_fm_nav_arm_script(void)
+{
+    /* location.href / Navigation API: initiator is
+       the running document (child frame included),
+       no Sec-Fetch-User */
+    struct fm_ctx ctx;
+    char init[WEB_URL_MAX];
+    fm_current_initiator(init, WEB_URL_MAX);
+    if (!init[0] && g_web_url[0])
+        web_scopy(init, g_web_url, WEB_URL_MAX);
+    fm_ctx_init(&ctx, init, fm_current_policy(),
+                "navigate", "document", 0);
+    web_fm_nav_arm_ctx(&ctx);
+}
+
 static void web_load_m(const char *url, int method,
                        const char *body, int blen)
 {
     static char cur[WEB_URL_MAX], nxt[WEB_URL_MAX],
         loc[WEB_URL_MAX];
     int hops = 0, st;
+    /* FETCHMETA-S1: consume the armed navigation
+       context (default: browser-UI navigation) and
+       arm it for the document fetch walk; it is
+       disarmed when the response lands, before any
+       subresource fetch, so subresources never
+       inherit navigate/document/user */
+    struct fm_ctx nav_ctx;
+    if (g_fm_nav_pending_used) {
+        nav_ctx = g_fm_nav_pending;
+        g_fm_nav_pending_used = 0;
+    } else {
+        fm_ctx_nav_ui(&nav_ctx, 1);
+    }
+    fm_arm(&nav_ctx);
     /* HIST-S1: any new load closes the history/bookmark
        list views and the toolbar menu - what is about to
        be displayed is a page (or an error), never a list */
     g_web_view = 0;
     g_web_menu = 0;
     g_web_manifest_url[0] = 0; /* PWA-S1 */
+    g_web_manifest_pol = FM_POL_NONE; /* FETCHMETA-S1 */
     /* JS-S1: any new load ends the previous page's script
        context (its timers die with it) */
     js_end_page();
@@ -71343,6 +71720,7 @@ static void web_load_m(const char *url, int method,
         st = sw_nav_intercept(cur);
     if (st < 0) {
     if (!g_net_ok) {
+        fm_disarm();
         web_set_err("无网络设备");
         u_puts("UI WEB status=-1\n");
         g_last_activity = rd_cntpct();
@@ -71350,6 +71728,7 @@ static void web_load_m(const char *url, int method,
     }
     if (!g_net_bound) {
         if (dhcp_bind() != 0 || arp_resolve(g_gw_ip) != 0) {
+            fm_disarm();
             web_set_err("网络连接失败");
             u_puts("UI WEB status=-1\n");
             g_last_activity = rd_cntpct();
@@ -71362,6 +71741,7 @@ static void web_load_m(const char *url, int method,
            the whole file as a page load */
         int di = web_dl_partial_for(cur);
         if (di >= 0) {
+            fm_disarm();
             dl_resume_idx(di, 0);
             if (g_web_url[0])
                 web_scopy(g_web_addr, g_web_url,
@@ -71375,6 +71755,7 @@ static void web_load_m(const char *url, int method,
         if (st >= 300 && st < 400 && loc[0] && hops < 5) {
             int r = web_resolve(cur, loc, nxt);
             if (r != 0) {
+                fm_disarm();
                 web_set_err("跳转失败");
                 u_puts("UI WEB status=");
                 u_dec((u64)st);
@@ -71399,6 +71780,15 @@ static void web_load_m(const char *url, int method,
         break;
     }
     } /* SW-S1: end of network path (st < 0) */
+    /* FETCHMETA-S1: the document response landed;
+       take back any redirect-restated policy, then
+       disarm before subresources */
+    {
+        struct fm_ctx *armed = fm_armed_ctx();
+        if (armed)
+            nav_ctx = *armed;
+    }
+    fm_disarm();
     /* PERF-S1: document response landed (or SW answered);
        subresource fetches from here are resource entries */
     g_perf_doc_pending = 0;
@@ -71440,6 +71830,10 @@ static void web_load_m(const char *url, int method,
         /* PERMPOL-S1: Permissions Policy installs too */
         pp_page_begin(cur, g_resp_hdrs,
                       g_resp_hdrs_len);
+        /* FETCHMETA-S1: referrer policy + document
+           referrer install with them */
+        fm_page_begin(cur, g_resp_hdrs,
+                      g_resp_hdrs_len, &nav_ctx);
         web_parse(g_http_body, g_http_len);
         /* CSS-S3: fetch external stylesheets and re-lay the
            page out with their rules in document order */
@@ -71643,6 +72037,7 @@ static void web_load_m(const char *url, int method,
         coop_page_begin(cur, "", 0);
         pna_page_begin(cur);
         pp_page_begin(cur, "", 0); /* PERMPOL-S1 */
+        fm_page_begin(cur, "", 0, &nav_ctx);
         web_set_err_status(st);
     } else if (st == -2) {
         /* TLS-S1: honest per-class failure text (the
@@ -71758,6 +72153,8 @@ static int web_js_load(void)
             web_scopy(j->cur, sc->url, WEB_URL_MAX);
             j->idx = i;
             j->hops = 0;
+            web_fm_page_ctx(&j->fm, "no-cors", "script",
+                            sc->refpol);
             /* COOPCOEP-S1: credentialless */
             j->no_cookies = coop_credentialless() &&
                             coop_url_cross_origin(j->cur);
@@ -71767,6 +72164,12 @@ static int web_js_load(void)
         /* COOPCOEP-S1: credentialless */
         g_ck_suppress = coop_credentialless() &&
                         coop_url_cross_origin(nxt);
+        {
+            struct fm_ctx fmctx;
+            web_fm_page_ctx(&fmctx, "no-cors",
+                            "script", sc->refpol);
+            fm_arm(&fmctx);
+        }
         for (;;) {
             st = web_fetch_once(nxt, loc, (int)sizeof(loc));
             if (st >= 300 && st < 400 && loc[0] && hops < 3 &&
@@ -71777,6 +72180,7 @@ static int web_js_load(void)
             }
             break;
         }
+        fm_disarm();
         g_ck_suppress = 0;
         web_script_st[i] = st;
         web_script_bl[i] = (st == 200) ? g_http_len : 0;
@@ -71835,6 +72239,7 @@ static int web_js_load(void)
             g_js_hops++;
             if (web_resolve(web_base_url(), nav, tgt) != 0)
                 web_scopy(tgt, nav, WEB_URL_MAX);
+            web_fm_nav_arm_script();
             web_load(tgt);
             return 1;
         }
@@ -72076,11 +72481,20 @@ static void web_submit_form(int si)
                 return;
             }
             if (route >= 0) {
-                iframe_navigate_host(route, FM->action,
-                                     "POST", body, bn);
+                char finit[WEB_URL_MAX];
+                int fpol;
+                web_fm_route_meta(
+                    S ? frame_of_node(S->node) : -1,
+                    FM->refpol, finit,
+                    (int)sizeof finit, &fpol);
+                iframe_navigate_host_fm(
+                    route, FM->action, "POST", body, bn,
+                    finit, fpol);
                 return;
             }
         }
+        web_fm_nav_arm(S ? frame_of_node(S->node) : -1,
+                       FM->refpol, 1);
         web_submit_nav(g_web_url);
         web_load_m(FM->action, 1, body, bn);
         if (g_web_hist_i >= 0 &&
@@ -72224,15 +72638,25 @@ static void web_submit_form(int si)
             return;
         }
         if (route >= 0) {
+            char finit[WEB_URL_MAX];
+            int fpol;
+            web_fm_route_meta(
+                S ? frame_of_node(S->node) : -1,
+                FM->refpol, finit, (int)sizeof finit,
+                &fpol);
             if (FM->method == 0)
-                iframe_navigate_host(route, target,
-                                     "GET", 0, 0);
+                iframe_navigate_host_fm(route, target,
+                                        "GET", 0, 0,
+                                        finit, fpol);
             else
-                iframe_navigate_host(route, FM->action,
-                                     "POST", body, bn);
+                iframe_navigate_host_fm(
+                    route, FM->action, "POST", body, bn,
+                    finit, fpol);
             return;
         }
     }
+    web_fm_nav_arm(S ? frame_of_node(S->node) : -1,
+                   FM->refpol, 1);
     web_submit_nav(g_web_url);
     if (FM->method == 0) {
         web_load(target);
@@ -72416,6 +72840,8 @@ static struct web_live_ent web_live_ents[] = {
     LEC(web_lines, g_web_nlines),
     LEC(web_text, g_web_textlen),
     LEC(g_web_links, g_web_nlinks),
+    LEC(g_web_link_pol, g_web_nlinks), /* FETCHMETA-S1 */
+    LE(g_web_manifest_pol),
     LEC(web_hits, g_web_nhits),
     LEC(web_png_pool, g_web_png_pool_used),
     LEC(web_imgs, g_web_nimg),
@@ -73208,6 +73634,12 @@ static int nav_pending_consume(void)
     u_puts(" url=");
     u_puts(url);
     u_putc('\n');
+    /* FETCHMETA-S1: Navigation API cross-document
+       loads are script-initiated (no Sec-Fetch-User),
+       unless a link tap already armed its own
+       user-activated metadata before the offer */
+    if (!g_fm_nav_pending_used)
+        web_fm_nav_arm_script();
     if (action == 1) { /* push */
         web_navigate(url);
     } else if (action == 2) { /* replace current entry */
@@ -74765,7 +75197,18 @@ static void pwa_fetch_icon(struct pwa_app *a)
     a->icon_ok = 0;
     if (!a->icon_url[0])
         return;
+    {
+        struct fm_ctx fmctx;
+        fm_ctx_init(&fmctx,
+                    g_pwa_eval_manifest[0]
+                        ? g_pwa_eval_manifest
+                        : g_web_url,
+                    fm_current_policy(), "no-cors",
+                    "image", 0);
+        fm_arm(&fmctx);
+    }
     st = web_fetch_once(a->icon_url, loc, (int)sizeof loc);
+    fm_disarm();
     if (st != 200 || g_http_len <= 0) {
         pwa_marker2("icon fetch fail status=",
                     st == 200 ? "empty" : "net");
@@ -74872,7 +75315,14 @@ static void pwa_evaluate(void)
     /* fetch manifest (redirects followed, 3 hops) */
     {
         static char cur[PWA_URL_MAX];
+        struct fm_ctx fmctx;
         web_scopy(cur, g_pwa_eval_manifest, PWA_URL_MAX);
+        fm_ctx_init(&fmctx, g_pwa_eval_page,
+                    g_web_manifest_pol == FM_POL_NONE
+                        ? fm_current_policy()
+                        : g_web_manifest_pol,
+                    "cors", "manifest", 0);
+        fm_arm(&fmctx);
         st = -1;
         for (hops = 0; hops < 4; hops++) {
             st = web_fetch_once(cur, loc, (int)sizeof loc);
@@ -74885,6 +75335,7 @@ static void pwa_evaluate(void)
             }
             break;
         }
+        fm_disarm();
         web_scopy(g_pwa_eval_manifest, cur, PWA_URL_MAX);
     }
     if (st != 200) {
@@ -75397,7 +75848,14 @@ static void notif_fetch_icon(const char *url, u16 *out,
     *ok = 0;
     if (!url[0] || !strncmp(url, "data:", 5))
         return;
+    {
+        struct fm_ctx fmctx;
+        web_fm_page_ctx(&fmctx, "no-cors", "image",
+                        FM_POL_NONE);
+        fm_arm(&fmctx);
+    }
     st = web_fetch_once(url, loc, (int)sizeof loc);
+    fm_disarm();
     if (st != 200 || g_http_len <= 0)
         return;
     if (pngdec_decode(g_http_body, g_http_len, big,
@@ -82720,6 +83178,7 @@ static int web_js_nav_pending(void)
         return 1;
     if (!js_take_nav(nav, (int)sizeof nav))
         return 0;
+    web_fm_nav_arm_script();
     js_end_page();
     if (web_resolve(web_base_url(), nav, tgt) == 0)
         web_navigate(tgt);
@@ -83530,6 +83989,9 @@ static void web_hit(int tx, int ty)
                 {
                     int ln = -1, k2, route;
                     char tgt[64];
+                    /* FETCHMETA-S1: remember the link
+                       node for the arm below */
+                    g_fm_link_node = -1;
                     tgt[0] = 0;
                     for (k2 = 1; k2 < g_dom_nnodes; k2++)
                         if (!dom_nodes[k2].dead &&
@@ -83537,6 +83999,7 @@ static void web_hit(int tx, int ty)
                             ln = k2;
                             break;
                         }
+                    g_fm_link_node = ln;
                     if (ln > 0)
                         dom_get_attr(ln, "target", tgt,
                                      (int)sizeof tgt);
@@ -83552,18 +84015,39 @@ static void web_hit(int tx, int ty)
                         return;
                     }
                     if (route >= 0) {
-                        iframe_navigate_host(
+                        char finit[WEB_URL_MAX];
+                        int fpol;
+                        web_fm_route_meta(
+                            ln > 0 ? frame_of_node(ln)
+                                   : -1,
+                            web_fm_link_override(ln, li), finit,
+                            (int)sizeof finit, &fpol);
+                        iframe_navigate_host_fm(
                             route, g_web_links[li],
-                            "GET", 0, 0);
+                            "GET", 0, 0, finit, fpol);
                         draw_browser();
                         present();
                         return;
                     }
                 }
+                /* FETCHMETA-S1: arm the user-activated
+                   link metadata before the Navigation
+                   API offer, so a cross-document
+                   pending load keeps the element
+                   override (rel=noreferrer etc.) */
+                web_fm_nav_arm(
+                    g_fm_link_node > 0
+                        ? frame_of_node(g_fm_link_node)
+                        : -1,
+                    web_fm_link_override(
+                        g_fm_link_node, li),
+                    1);
                 /* NAV-S1: same-origin link clicks are
                    offered to the navigate event first;
                    intercepted/prevented stays in-page */
                 if (nav_offer_link(g_web_links[li])) {
+                    if (!nav_pending_consume())
+                        g_fm_nav_pending_used = 0;
                     draw_browser();
                     present();
                     return;
@@ -84581,7 +85065,20 @@ static void a11y_activate(int node)
             return;
         if (web_resolve(web_base_url(), href, resolved) != 0)
             web_scopy(resolved, href, WEB_URL_MAX);
+        {
+            char rp[64], rl[128];
+            rp[0] = rl[0] = 0;
+            dom_get_attr(node, "referrerpolicy", rp,
+                         (int)sizeof rp);
+            dom_get_attr(node, "rel", rl,
+                         (int)sizeof rl);
+            web_fm_nav_arm(frame_of_node(node),
+                           fm_override_policy(rp, rl),
+                           1);
+        }
         if (nav_offer_link(resolved)) {
+            if (!nav_pending_consume())
+                g_fm_nav_pending_used = 0;
             draw_browser();
             present();
             return;
@@ -92279,6 +92776,7 @@ void ui_main(const void *dtb_ptr)
             web_anim_tick();
             svg_smil_tick(); /* SVG-S2 */
             if (js_take_nav(jsnav, (int)sizeof(jsnav))) {
+                web_fm_nav_arm_script();
                 js_end_page();
                 if (web_resolve(web_base_url(), jsnav, jstgt) == 0)
                     web_navigate(jstgt);

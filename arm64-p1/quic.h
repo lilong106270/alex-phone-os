@@ -5406,6 +5406,13 @@ static int q_parse_header_lines(const u8 *text, int len,
                 vend--;
             if (name_len > 63)
                 name_len = 63;
+            /* FETCHMETA-S1: never write past the field
+               table (extra header lines are dropped,
+               not overflowed) */
+            if (n >= max_fields) {
+                at = line_end + 1;
+                continue;
+            }
             for (i = 0; i < name_len; i++) {
                 char ch = (char)text[at + i];
                 if (ch >= 'A' && ch <= 'Z')
@@ -5455,8 +5462,8 @@ static long q_h3_request(struct q_conn *c,
 {
     char method[16], path[512], host[256];
     int at = 0, i, hdr_end = -1, body_at;
-    struct q_field fields[24];
-    char names[24][64];
+    struct q_field fields[40];
+    char names[40][64];
     int nfields = 0;
     u64 sid;
     struct q_stream *s;
@@ -5517,7 +5524,7 @@ static long q_h3_request(struct q_conn *c,
     {
         int extra = q_parse_header_lines(
             req + at, hdr_end - at, fields + nfields,
-            24 - nfields, names + nfields, 1, host,
+            40 - nfields, names + nfields, 1, host,
             sizeof host);
         if (extra < 0)
             return -1;
@@ -5637,7 +5644,7 @@ static int q_h3_respond(struct q_conn *c, u64 sid,
         if (extra > 0)
             nfields += extra;
     }
-    if (fin) {
+    if (fin && nfields < 24) {
         /* content-length */
         char rev[24];
         int rn = 0, cn = 0;

@@ -69,6 +69,7 @@
 #include <stdlib.h>
 #include "quickjs.h"
 #include "csp.h"
+#include "fetchmeta.h" /* FETCHMETA-S1 */
 
 typedef unsigned long long u64;
 extern void js_host_marker(const char *text);
@@ -1409,6 +1410,13 @@ static void send_report(struct csp_violation *v)
              v->report_only ? "report" : "enforce",
              e_blocked, e_sample);
     g_csp.nreports++;
+    {
+        struct fm_ctx fctx;
+        fm_ctx_init(&fctx, g_csp.page_url,
+                    fm_page_policy(), "no-cors", "empty",
+                    0);
+        fm_arm(&fctx);
+    }
     if (sw_host_net_fetch(abs_url, "POST", 0, body,
                           (int)strlen(body),
                           "application/csp-report",
@@ -1426,6 +1434,7 @@ static void send_report(struct csp_violation *v)
     } else {
         js_host_marker("CSP report-send-failed");
     }
+    fm_disarm();
     if (out_body) free(out_body);
     v->reported = 1;
 }

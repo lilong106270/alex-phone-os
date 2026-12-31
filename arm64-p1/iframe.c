@@ -84,6 +84,7 @@
 #include "coopcoep.h" /* COOPCOEP-S1 */
 #include "pna.h" /* PNA-S1 */
 #include "permpol.h" /* PERMPOL-S1 */
+#include "fetchmeta.h" /* FETCHMETA-S1 */
 extern JSValue pp_make_obj(JSContext *ctx, int magic);
 extern void ui_ck_suppress_set(int v);
 
@@ -181,6 +182,11 @@ struct frame_state {
     char last_key[512]; /* src value + srcdoc hash */
     char pending_url[512];
     char pending_method[8];
+    /* FETCHMETA-S1: pending navigation metadata
+       (link/form routed into this frame) */
+    char fm_init[512];
+    int fm_pol;
+    int fm_pending;
     char pbody[2048];
     int pblen;
     char cookie[512];
@@ -1405,6 +1411,13 @@ static JSValue doc_url_get(JSContext *ctx, JSValueConst t,
     (void)t;
     return JS_NewString(ctx, g_if.fr[magic].url);
 }
+/* FETCHMETA-S1: child document.referrer, live */
+static JSValue doc_referrer_get(JSContext *ctx,
+                                JSValueConst t, int magic)
+{
+    (void)t;
+    return JS_NewString(ctx, fm_frame_referrer(magic));
+}
 static JSValue doc_domain_get(JSContext *ctx,
                               JSValueConst t, int magic)
 {
@@ -1784,6 +1797,8 @@ static void build_frame_objects(int idx)
         def_getset(ctx, doc, "documentElement", doc_body_get, 0, idx);
         def_getset(ctx, doc, "title", doc_title_get, doc_title_set, idx);
         def_getset(ctx, doc, "URL", doc_url_get, 0, idx);
+        def_getset(ctx, doc, "referrer", doc_referrer_get,
+                   0, idx);
         def_getset(ctx, doc, "documentURI", doc_url_get, 0, idx);
         def_getset(ctx, doc, "domain", doc_domain_get, 0, idx);
         def_getset(ctx, doc, "cookie", doc_cookie_get, doc_cookie_set, idx);
@@ -1820,8 +1835,6 @@ static void build_frame_objects(int idx)
     set_prop(ctx, doc, "hidden", JS_FALSE);
     set_prop(ctx, doc, "visibilityState",
              JS_NewString(ctx, "visible"));
-    set_prop(ctx, doc, "referrer",
-             JS_NewString(ctx, g_if.page_url));
     set_prop(ctx, doc, "onmessage", JS_NULL);
     /* PERMPOL-S1: child document policy face; the
        object reads live state by frame index */
@@ -2038,6 +2051,21 @@ static void process_subdocument(int idx,
                             0 &&
                         csp_child_allow_script(abs, nonce,
                                                0, 0) &&
+                        ({ struct fm_ctx sctx;
+                           char rp[128];
+                           int ovr = FM_POL_NONE;
+                           if (dom_get_attr(
+                                   sn, "referrerpolicy",
+                                   rp, (int)sizeof rp) >= 0)
+                               ovr = fm_policy_parse(rp);
+                           fm_ctx_init(
+                               &sctx, F->url,
+                               ovr == FM_POL_NONE
+                                   ? fm_frame_policy(idx)
+                                   : ovr,
+                               "no-cors", "script", 0);
+                           fm_arm(&sctx);
+                           1; }) &&
                         sw_host_net_fetch(
                             abs, "GET", 0, 0, 0, 0,
                             &status, hdrs,
@@ -2058,6 +2086,7 @@ static void process_subdocument(int idx,
                         marker2("script-fetch-fail", src,
                                 "");
                     }
+                    fm_disarm();
                     free(body_out);
                 } else {
                     char *code = (char *)malloc(96 * 1024);
@@ -2106,7 +2135,35 @@ static void load_frame(int idx, const char *url_override,
     static char child_hdrs[2048];
     int child_hlen = 0;
     int inherit_origin = 0, fetch_failed = 0;
+    struct fm_ctx nav_ctx;
+    int nav_armed = 0;
     child_hdrs[0] = 0;
+    /* FETCHMETA-S1: nested navigation metadata.
+       A routed link/form carries its source document;
+       a child location navigation initiates from the
+       child's current URL; the initial load initiates
+       from the parent document with the element's
+       referrerpolicy override when present. */
+    if (F->fm_pending) {
+        fm_ctx_init(&nav_ctx, F->fm_init, F->fm_pol,
+                    "nested-navigate", "iframe", 0);
+        F->fm_pending = 0;
+    } else if (url_override && F->loaded) {
+        fm_ctx_init(&nav_ctx, F->url,
+                    fm_frame_policy(idx),
+                    "nested-navigate", "iframe", 0);
+    } else {
+        char rp[128];
+        int ovr = FM_POL_NONE;
+        if (dom_get_attr(host, "referrerpolicy", rp,
+                         (int)sizeof rp) >= 0)
+            ovr = fm_policy_parse(rp);
+        fm_ctx_init(&nav_ctx, g_if.page_url,
+                    ovr == FM_POL_NONE
+                        ? fm_page_policy()
+                        : ovr,
+                    "nested-navigate", "iframe", 0);
+    }
     root = frame_host_attach(host);
     if (root < 0) {
         marker2("cap", "", "");
@@ -2292,6 +2349,8 @@ static void load_frame(int idx, const char *url_override,
             ui_ck_suppress_set(
                 coop_credentialless() &&
                 coop_url_cross_origin(abs));
+            fm_arm(&nav_ctx);
+            nav_armed = 1;
             rc = sw_host_net_fetch(
                 abs, method ? method : "GET", 0, body, blen,
                 body ? "application/x-www-form-urlencoded"
@@ -2300,6 +2359,12 @@ static void load_frame(int idx, const char *url_override,
                 &body_out, &out_len, final_url,
                 (int)sizeof final_url);
             ui_ck_suppress_set(0);
+            if (nav_armed) {
+                if (fm_armed_ctx())
+                    nav_ctx = *fm_armed_ctx();
+                fm_disarm();
+                nav_armed = 0;
+            }
             /* CSP-S1: keep the child response headers
                for frame-ancestors + child policy */
             if (hlen > 0) {
@@ -2407,6 +2472,8 @@ frame_done:
         if (dom_get_attr(host, "allow", allowv,
                          (int)sizeof allowv) < 0)
             allowv[0] = 0;
+        fm_frame_begin(idx, F->url, child_hdrs,
+                       child_hlen, &nav_ctx);
         pp_frame_begin(
             idx,
             ((flags & FRAME_F_SANDBOXED) &&
@@ -2790,9 +2857,11 @@ void *iframe_live_table(int *size)
 
 /* ui.c link/form routing lands here: queue the frame
    navigation for the next tick */
-int iframe_navigate_host(int host, const char *url,
-                         const char *method,
-                         const char *body, int blen)
+int iframe_navigate_host_fm(int host, const char *url,
+                            const char *method,
+                            const char *body, int blen,
+                            const char *initiator,
+                            int policy)
 {
     int idx;
     if (!g_if.ctx)
@@ -2811,9 +2880,23 @@ int iframe_navigate_host(int host, const char *url,
         g_if.fr[idx].pblen = blen;
     } else
         g_if.fr[idx].pblen = 0;
+    if (initiator && initiator[0]) {
+        scopy(g_if.fr[idx].fm_init, initiator,
+              (int)sizeof g_if.fr[idx].fm_init);
+        g_if.fr[idx].fm_pol = policy;
+        g_if.fr[idx].fm_pending = 1;
+    } else
+        g_if.fr[idx].fm_pending = 0;
     g_if.fr[idx].nav_pending = 1;
     marker2("navigate", url, method);
     return 1;
+}
+int iframe_navigate_host(int host, const char *url,
+                         const char *method,
+                         const char *body, int blen)
+{
+    return iframe_navigate_host_fm(host, url, method,
+                                   body, blen, 0, 0);
 }
 
 /* jsrun dispatch hook: element handlers inside a frame

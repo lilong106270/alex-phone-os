@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include "quickjs.h"
 #include "pna.h" /* PNA-S1 */
+#include "fetchmeta.h" /* FETCHMETA-S1 */
 
 extern void *malloc(size_t); /* CANVAS-S2: was implicit */
 
@@ -10461,7 +10462,78 @@ IFRAME_ATTR(srcdoc, "srcdoc")
 IFRAME_ATTR(ifname, "name")
 IFRAME_ATTR(allow, "allow")
 IFRAME_ATTR(loading, "loading")
-IFRAME_ATTR(referrer_policy, "referrerpolicy")
+/* FETCHMETA-S1: referrerPolicy reflection on the
+   elements that carry it (a/area/img/iframe/link);
+   an invalid attribute value reads back "" (the
+   enumerated-attribute rule), a valid one reads back
+   normalized lowercase */
+static JSValue js_el_referrer_policy_get(JSContext *ctx,
+                                         JSValueConst t)
+{
+    int node = js_el_node(ctx, t);
+    char tag[24], buf[128];
+    int pol;
+    if (node < 0)
+        return JS_UNDEFINED;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "a") && strcmp(tag, "area") &&
+        strcmp(tag, "img") && strcmp(tag, "iframe") &&
+        strcmp(tag, "link"))
+        return JS_UNDEFINED;
+    if (dom_get_attr(node, "referrerpolicy", buf,
+                     (int)sizeof buf) < 0)
+        return JS_NewString(ctx, "");
+    pol = fm_policy_parse(buf);
+    return JS_NewString(
+        ctx, pol < 0 ? "" : fm_policy_name(pol));
+}
+/* FETCHMETA-S1: rel reflection (a/area/link) so
+   script-set rel=noreferrer reaches the tap-time
+   override read */
+static JSValue js_el_rel_get(JSContext *ctx,
+                             JSValueConst t)
+{
+    int node = js_el_node(ctx, t);
+    char tag[24];
+    if (node < 0)
+        return JS_UNDEFINED;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "a") && strcmp(tag, "area") &&
+        strcmp(tag, "link"))
+        return JS_UNDEFINED;
+    return js_attr_get(ctx, t, "rel");
+}
+static JSValue js_el_rel_set(JSContext *ctx,
+                             JSValueConst t,
+                             JSValueConst a)
+{
+    int node = js_el_node(ctx, t);
+    char tag[24];
+    if (node < 0)
+        return JS_DupValue(ctx, a);
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "a") && strcmp(tag, "area") &&
+        strcmp(tag, "link"))
+        return JS_DupValue(ctx, a);
+    js_attr_set(ctx, t, a, "rel");
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_el_referrer_policy_set(JSContext *ctx,
+                                         JSValueConst t,
+                                         JSValueConst a)
+{
+    int node = js_el_node(ctx, t);
+    char tag[24];
+    if (node < 0)
+        return JS_DupValue(ctx, a);
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "a") && strcmp(tag, "area") &&
+        strcmp(tag, "img") && strcmp(tag, "iframe") &&
+        strcmp(tag, "link"))
+        return JS_DupValue(ctx, a);
+    js_attr_set(ctx, t, a, "referrerpolicy");
+    return JS_DupValue(ctx, a);
+}
 IFRAME_ATTR(scrolling, "scrolling")
 /* PERMPOL-S1: iframe element policy face */
 static JSValue js_el_permissions_policy_get(
@@ -10542,6 +10614,7 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("referrerPolicy",
                    js_el_referrer_policy_get,
                    js_el_referrer_policy_set),
+    JS_CGETSET_DEF("rel", js_el_rel_get, js_el_rel_set),
     JS_CGETSET_DEF("scrolling", js_el_scrolling_get,
                    js_el_scrolling_set),
     JS_CGETSET_DEF("permissionsPolicy",
@@ -13367,6 +13440,13 @@ struct js_net_desc {
        (the engine must not follow its redirects) */
     int cred;
     int preflight;
+    /* FETCHMETA-S1: borrowed initiator URL, effective
+       policy, explicit-empty-referrer flag, Sec-Fetch
+       mode token */
+    const char *fm_init;
+    int fm_pol;
+    int fm_no_ref;
+    const char *fm_mode;
 };
 
 struct js_net_req {
@@ -13455,6 +13535,10 @@ struct js_net_req {
     int act_idx;
     char cors_origin[320]; /* page origin snapshot */
     char final_url[JS_NET_URL_MAX];
+    /* FETCHMETA-S1 */
+    char fm_init[JS_NET_URL_MAX];
+    int fm_pol;
+    int fm_no_ref;
 };
 static struct js_net_req g_net_reqs[JS_NET_MAXREQ];
 static int g_net_seq = 1;
@@ -14102,6 +14186,9 @@ static int cors_enqueue(int idx, struct cors_plan *pl)
     pr->cred = CORS_CRED_OMIT;
     pr->cors_xo = 1;
     pr->pna = pl->pna;
+    js_scopy(pr->fm_init, r->fm_init, JS_NET_URL_MAX);
+    pr->fm_pol = r->fm_pol;
+    pr->fm_no_ref = r->fm_no_ref;
     pr->pre_idx = -1;
     pr->act_idx = idx;
     js_scopy(pr->url, r->url, JS_NET_URL_MAX);
@@ -14273,6 +14360,13 @@ struct js_request {
     int mode; /* CORS-S1: CORS_MODE_* */
     int cred; /* CORS-S1: CORS_CRED_* */
     int tas;  /* PNA-S1: declared target space, 0=unknown */
+    /* FETCHMETA-S1: initiator snapshot, effective
+       policy, override (-1 none), referrer kind
+       0 client / 1 empty / 2 explicit / 3 about:client */
+    char fm_init[JS_NET_URL_MAX];
+    int fm_pol;
+    int fm_pol_ovr;
+    int fm_ref_kind;
 };
 static JSValue js_stream_wrap(int kind, int idx,
                               struct js_request *q);
@@ -15354,6 +15448,25 @@ static JSValue js_req_signal_get(JSContext *ctx,
         return JS_NULL;
     return JS_DupValue(ctx, q->signal);
 }
+static JSValue js_req_referrer_get(JSContext *ctx,
+                                   JSValueConst t)
+{
+    struct js_request *q = js_req_self(t);
+    if (!q || q->fm_ref_kind == 1)
+        return JS_NewString(ctx, "");
+    if (q->fm_ref_kind == 3)
+        return JS_NewString(ctx, "about:client");
+    return JS_NewString(ctx, q->fm_init);
+}
+static JSValue js_req_refpol_get(JSContext *ctx,
+                                 JSValueConst t)
+{
+    struct js_request *q = js_req_self(t);
+    if (!q || q->fm_pol_ovr < 0)
+        return JS_NewString(ctx, "");
+    return JS_NewString(ctx,
+                        fm_policy_name(q->fm_pol_ovr));
+}
 static JSValue js_req_clone(JSContext *ctx,
                             JSValueConst t, int argc,
                             JSValueConst *argv)
@@ -15396,6 +15509,10 @@ static JSValue js_req_clone(JSContext *ctx,
     nq->mode = q->mode;
     nq->cred = q->cred;
     nq->tas = q->tas;
+    js_scopy(nq->fm_init, q->fm_init, JS_NET_URL_MAX);
+    nq->fm_pol = q->fm_pol;
+    nq->fm_pol_ovr = q->fm_pol_ovr;
+    nq->fm_ref_kind = q->fm_ref_kind;
     o = JS_NewObjectClass(ctx, g_req_class_id);
     if (JS_IsException(o)) {
         js_req_free(nq);
@@ -15419,6 +15536,10 @@ static const JSCFunctionListEntry js_req_proto_funcs[] = {
     JS_CGETSET_DEF("credentials", js_req_cred_get,
                    js_noop_set),
     JS_CGETSET_DEF("targetAddressSpace", js_req_tas_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("referrer", js_req_referrer_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("referrerPolicy", js_req_refpol_get,
                    js_noop_set),
     JS_CFUNC_DEF("text", 0, js_req_text),
     JS_CFUNC_DEF("json", 0, js_req_json),
@@ -15445,6 +15566,12 @@ struct js_init_out {
     int mode; /* CORS-S1 */
     int cred;
     int tas; /* PNA-S1 */
+    /* FETCHMETA-S1 */
+    char fm_init[JS_NET_URL_MAX];
+    int fm_pol;
+    int fm_pol_ovr;
+    int fm_ref_kind;
+    int fm_set;
 };
 static const char *js_init_parse(JSContext *ctx,
                                  JSValueConst init,
@@ -15574,9 +15701,92 @@ static const char *js_init_parse(JSContext *ctx,
         JS_FreeCString(ctx, ms);
     }
     JS_FreeValue(ctx, xv);
+    /* FETCHMETA-S1: referrerPolicy enum; "" clears the
+       override back to the document policy */
+    xv = JS_GetPropertyStr(ctx, init, "referrerPolicy");
+    if (!JS_IsUndefined(xv) && !JS_IsNull(xv)) {
+        const char *ms = JS_ToCString(ctx, xv);
+        if (!ms) {
+            JS_FreeValue(ctx, xv);
+            return "bad referrerPolicy";
+        }
+        if (!ms[0]) {
+            o->fm_pol_ovr = -1;
+            o->fm_pol = fm_current_policy();
+        } else {
+            int pol = fm_policy_parse(ms);
+            if (pol < 0) {
+                JS_FreeCString(ctx, ms);
+                JS_FreeValue(ctx, xv);
+                return "bad referrerPolicy";
+            }
+            o->fm_pol_ovr = pol;
+            o->fm_pol = pol;
+        }
+        o->fm_set = 1;
+        JS_FreeCString(ctx, ms);
+    }
+    JS_FreeValue(ctx, xv);
+    /* FETCHMETA-S1: referrer - "" suppresses the
+       Referer (site still computed from the client),
+       "about:client" is the default initiator, any
+       other value must resolve same-origin with the
+       client (the spec TypeError otherwise) */
+    xv = JS_GetPropertyStr(ctx, init, "referrer");
+    if (!JS_IsUndefined(xv) && !JS_IsNull(xv)) {
+        const char *ms = JS_ToCString(ctx, xv);
+        if (!ms) {
+            JS_FreeValue(ctx, xv);
+            return "bad referrer";
+        }
+        if (!ms[0]) {
+            o->fm_ref_kind = 1;
+        } else if (strcmp(ms, "about:client") == 0) {
+            o->fm_ref_kind = 3;
+            fm_current_initiator(o->fm_init,
+                                 JS_NET_URL_MAX);
+        } else {
+            char res[JS_NET_URL_MAX];
+            char oo[320], co[320];
+            if (js_host_resolve(ms, res,
+                                (int)sizeof res) != 0) {
+                JS_FreeCString(ctx, ms);
+                JS_FreeValue(ctx, xv);
+                return "bad referrer";
+            }
+            cors_origin_of(res, oo, (int)sizeof oo);
+            fm_current_initiator(co, (int)sizeof co);
+            {
+                char io[320];
+                cors_origin_of(co, io, (int)sizeof io);
+                if (strcmp(oo, io) != 0) {
+                    JS_FreeCString(ctx, ms);
+                    JS_FreeValue(ctx, xv);
+                    return "referrer must be same-origin";
+                }
+            }
+            js_scopy(o->fm_init, res, JS_NET_URL_MAX);
+            o->fm_ref_kind = 2;
+        }
+        o->fm_set = 1;
+        JS_FreeCString(ctx, ms);
+    }
+    JS_FreeValue(ctx, xv);
     return 0;
 }
 
+/* FETCHMETA-S1: seed an init-out with the current
+   document as initiator + its policy (callers then
+   let js_init_parse override, or copy from a source
+   Request) */
+static void js_fm_seed(struct js_init_out *o)
+{
+    fm_current_initiator(o->fm_init, JS_NET_URL_MAX);
+    o->fm_pol = fm_current_policy();
+    o->fm_pol_ovr = -1;
+    o->fm_ref_kind = 0;
+    o->fm_set = 1;
+}
 static JSValue js_req_ctor(JSContext *ctx,
                            JSValueConst this_val, int argc,
                            JSValueConst *argv)
@@ -15590,6 +15800,7 @@ static JSValue js_req_ctor(JSContext *ctx,
     (void)this_val;
     memset(&o, 0, sizeof o);
     js_scopy(o.method, "GET", (int)sizeof o.method);
+    js_fm_seed(&o);
     if (argc < 1)
         return JS_ThrowTypeError(
             ctx, "Request requires a URL");
@@ -15621,6 +15832,11 @@ static JSValue js_req_ctor(JSContext *ctx,
         o.mode = src->mode;
         o.cred = src->cred;
         o.tas = src->tas;
+        js_scopy(o.fm_init, src->fm_init,
+                 JS_NET_URL_MAX);
+        o.fm_pol = src->fm_pol;
+        o.fm_pol_ovr = src->fm_pol_ovr;
+        o.fm_ref_kind = src->fm_ref_kind;
     } else {
         const char *u = JS_ToCString(ctx, argv[0]);
         if (!u ||
@@ -15693,6 +15909,10 @@ static JSValue js_req_ctor(JSContext *ctx,
     q->mode = o.mode;
     q->cred = o.cred;
     q->tas = o.tas;
+    js_scopy(q->fm_init, o.fm_init, JS_NET_URL_MAX);
+    q->fm_pol = o.fm_pol;
+    q->fm_pol_ovr = o.fm_pol_ovr;
+    q->fm_ref_kind = o.fm_ref_kind;
     obj = JS_NewObjectClass(ctx, g_req_class_id);
     if (JS_IsException(obj)) {
         js_req_free(q);
@@ -15715,6 +15935,7 @@ static JSValue js_fetch_fn(JSContext *ctx,
     (void)this_val;
     memset(&o, 0, sizeof o);
     js_scopy(o.method, "GET", (int)sizeof o.method);
+    js_fm_seed(&o);
     prom = JS_NewPromiseCapability(ctx, fns);
     if (JS_IsException(prom))
         return prom;
@@ -15759,6 +15980,11 @@ static JSValue js_fetch_fn(JSContext *ctx,
         o.mode = src->mode;
         o.cred = src->cred;
         o.tas = src->tas;
+        js_scopy(o.fm_init, src->fm_init,
+                 JS_NET_URL_MAX);
+        o.fm_pol = src->fm_pol;
+        o.fm_pol_ovr = src->fm_pol_ovr;
+        o.fm_ref_kind = src->fm_ref_kind;
     } else {
         const char *u = JS_ToCString(ctx, argv[0]);
         if (!u || js_host_resolve(u, resolved,
@@ -15860,6 +16086,10 @@ static JSValue js_fetch_fn(JSContext *ctx,
             r->total = -1;
             r->mode = o.mode;
             r->cred = o.cred;
+            js_scopy(r->fm_init, o.fm_init,
+                     JS_NET_URL_MAX);
+            r->fm_pol = o.fm_pol;
+            r->fm_no_ref = o.fm_ref_kind == 1;
             js_scopy(r->url, resolved, JS_NET_URL_MAX);
             js_scopy(r->method, o.method,
                      (int)sizeof r->method);
@@ -16229,6 +16459,10 @@ static JSValue js_xhr_send(JSContext *ctx,
             ctx, this_val, "withCredentials");
         struct cors_plan pl;
         r->mode = CORS_MODE_CORS;
+        fm_current_initiator(r->fm_init,
+                             JS_NET_URL_MAX);
+        r->fm_pol = fm_current_policy();
+        r->fm_no_ref = 0;
         r->cred = JS_ToBool(ctx, wcv)
                       ? CORS_CRED_INCLUDE
                       : CORS_CRED_SAMEORIGIN;
@@ -16528,6 +16762,15 @@ int js_net_take(struct js_net_desc *d)
                           ? 1
                           : 0;
             d->preflight = r->kind == 2;
+            d->fm_init = r->fm_init;
+            d->fm_pol = r->fm_pol;
+            d->fm_no_ref = r->fm_no_ref;
+            d->fm_mode =
+                r->mode == CORS_MODE_NOCORS
+                    ? "no-cors"
+                    : r->mode == CORS_MODE_SAMEORIGIN
+                          ? "same-origin"
+                          : "cors";
             return 1;
         }
     }
@@ -16565,6 +16808,15 @@ int js_net_peek(struct js_net_desc *d)
                           ? 1
                           : 0;
             d->preflight = r->kind == 2;
+            d->fm_init = r->fm_init;
+            d->fm_pol = r->fm_pol;
+            d->fm_no_ref = r->fm_no_ref;
+            d->fm_mode =
+                r->mode == CORS_MODE_NOCORS
+                    ? "no-cors"
+                    : r->mode == CORS_MODE_SAMEORIGIN
+                          ? "same-origin"
+                          : "cors";
             return 1;
         }
     }
@@ -25418,6 +25670,14 @@ static JSValue js_doc_title_get(JSContext *ctx, JSValueConst this_val)
     (void)this_val;
     return JS_NewString(ctx, g_js_title);
 }
+/* FETCHMETA-S1: document.referrer - the referrer
+   actually sent for this navigation, policy-trimmed */
+static JSValue js_doc_referrer_get(JSContext *ctx,
+                                   JSValueConst this_val)
+{
+    (void)this_val;
+    return JS_NewString(ctx, fm_document_referrer());
+}
 /* TT-S1: document.write/writeln - TrustedHTML sinks.
    Subset semantics (stated): the parsed markup is
    appended at the end of <body>; there is no
@@ -25593,6 +25853,15 @@ static void js_install_globals(JSContext *ctx)
                             JS_NewCFunction2(ctx,
                                              (JSCFunction *)js_doc_title_get,
                                              "get title", 0,
+                                             JS_CFUNC_getter, 0),
+                            JS_UNDEFINED,
+                            JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_FreeAtom(ctx, at);
+    at = JS_NewAtom(ctx, "referrer");
+    JS_DefinePropertyGetSet(ctx, doc, at,
+                            JS_NewCFunction2(ctx,
+                                             (JSCFunction *)js_doc_referrer_get,
+                                             "get referrer", 0,
                                              JS_CFUNC_getter, 0),
                             JS_UNDEFINED,
                             JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
@@ -26045,7 +26314,10 @@ extern int sw_page_fetch_c(const char *page_url,
                            const char *method,
                            const char *hdrtext,
                            const char *body, int blen,
-                           const char *ctype, int *status,
+                           const char *ctype,
+                           const char *mode,
+                           const char *fm_init, int fm_pol,
+                           int fm_no_ref, int *status,
                            char **hdrs, int *hlen,
                            char **body_out, int *blen_out);
 extern void sw_origin_c(const char *url, char *out, int cap);
@@ -27269,10 +27541,16 @@ void js_sw_drain(void)
             r->kind == 2)
             continue;
         r->state = 2;
-        rc = sw_page_fetch_c(g_js_url, r->url, r->method,
-                             r->hdrtext, r->body, r->blen,
-                             r->ctype, &status, &hdrs,
-                             &hlen, &body, &blen);
+        rc = sw_page_fetch_c(
+            g_js_url, r->url, r->method, r->hdrtext,
+            r->body, r->blen, r->ctype,
+            r->mode == CORS_MODE_NOCORS
+                ? "no-cors"
+                : r->mode == CORS_MODE_SAMEORIGIN
+                      ? "same-origin"
+                      : "cors",
+            r->fm_init, r->fm_pol, r->fm_no_ref,
+            &status, &hdrs, &hlen, &body, &blen);
         if (rc == 0) {
             if (r->pre_idx >= 0) {
                 /* pass: release the preflight, stay
@@ -27518,6 +27796,8 @@ static struct js_live_ent js_live_ents[] = {
                  save */
     { 0, 0 }, /* PERMPOL-S1 table, filled at first
                  save */
+    { 0, 0 }, /* FETCHMETA-S1 table, filled at first
+                 save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -27563,148 +27843,152 @@ static int js_live_total(void)
        webgl -27.) */
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            pp_live_table(
+            fm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            coop_live_table(
+            pp_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            tt_live_table(
+            coop_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            csp_live_table(
+            tt_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            iframe_live_table(
+            csp_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            sel_live_table(
+            iframe_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            input_live_table(
+            sel_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            a11y_live_table(
+            input_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            perf_live_table(
+            a11y_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            observer_live_table(
+            perf_live_table(
                 &js_live_ents[JS_LIVE_NENT - 10].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            shadow_live_table(
+            observer_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            nav_live_table(
+            shadow_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
         js_live_ents[JS_LIVE_NENT - 13].ptr =
-            sensor_live_table(
+            nav_live_table(
                 &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
         js_live_ents[JS_LIVE_NENT - 14].ptr =
-            bgsync_live_table(
+            sensor_live_table(
                 &js_live_ents[JS_LIVE_NENT - 14].size);
     if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
         js_live_ents[JS_LIVE_NENT - 15].ptr =
-            record_live_table(
+            bgsync_live_table(
                 &js_live_ents[JS_LIVE_NENT - 15].size);
-    if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
-        js_live_ents[JS_LIVE_NENT - 17].ptr =
-            serial_live_table(
-                &js_live_ents[JS_LIVE_NENT - 17].size);
+    if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
+        js_live_ents[JS_LIVE_NENT - 16].ptr =
+            record_live_table(
+                &js_live_ents[JS_LIVE_NENT - 16].size);
     if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
         js_live_ents[JS_LIVE_NENT - 18].ptr =
-            midi_live_table(
+            serial_live_table(
                 &js_live_ents[JS_LIVE_NENT - 18].size);
     if (!js_live_ents[JS_LIVE_NENT - 19].ptr)
         js_live_ents[JS_LIVE_NENT - 19].ptr =
-            speech_live_table(
+            midi_live_table(
                 &js_live_ents[JS_LIVE_NENT - 19].size);
     if (!js_live_ents[JS_LIVE_NENT - 20].ptr)
         js_live_ents[JS_LIVE_NENT - 20].ptr =
-            msession_live_table(
+            speech_live_table(
                 &js_live_ents[JS_LIVE_NENT - 20].size);
     if (!js_live_ents[JS_LIVE_NENT - 21].ptr)
         js_live_ents[JS_LIVE_NENT - 21].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 21].size);
     if (!js_live_ents[JS_LIVE_NENT - 22].ptr)
         js_live_ents[JS_LIVE_NENT - 22].ptr =
-            pay_live_table(
+            webusb_live_table(
                 &js_live_ents[JS_LIVE_NENT - 22].size);
     if (!js_live_ents[JS_LIVE_NENT - 23].ptr)
         js_live_ents[JS_LIVE_NENT - 23].ptr =
-            cred_live_table(
+            pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 23].size);
     if (!js_live_ents[JS_LIVE_NENT - 24].ptr)
         js_live_ents[JS_LIVE_NENT - 24].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 24].size);
     if (!js_live_ents[JS_LIVE_NENT - 25].ptr)
         js_live_ents[JS_LIVE_NENT - 25].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 25].size);
     if (!js_live_ents[JS_LIVE_NENT - 26].ptr)
         js_live_ents[JS_LIVE_NENT - 26].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 26].size);
     if (!js_live_ents[JS_LIVE_NENT - 27].ptr)
         js_live_ents[JS_LIVE_NENT - 27].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 27].size);
     if (!js_live_ents[JS_LIVE_NENT - 28].ptr)
         js_live_ents[JS_LIVE_NENT - 28].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 28].size);
     if (!js_live_ents[JS_LIVE_NENT - 29].ptr)
         js_live_ents[JS_LIVE_NENT - 29].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 29].size);
     if (!js_live_ents[JS_LIVE_NENT - 30].ptr)
         js_live_ents[JS_LIVE_NENT - 30].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 30].size);
     if (!js_live_ents[JS_LIVE_NENT - 31].ptr)
         js_live_ents[JS_LIVE_NENT - 31].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 31].size);
     if (!js_live_ents[JS_LIVE_NENT - 32].ptr)
         js_live_ents[JS_LIVE_NENT - 32].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 32].size);
     if (!js_live_ents[JS_LIVE_NENT - 33].ptr)
         js_live_ents[JS_LIVE_NENT - 33].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 33].size);
     if (!js_live_ents[JS_LIVE_NENT - 34].ptr)
         js_live_ents[JS_LIVE_NENT - 34].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 34].size);
     if (!js_live_ents[JS_LIVE_NENT - 35].ptr)
         js_live_ents[JS_LIVE_NENT - 35].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 35].size);
     if (!js_live_ents[JS_LIVE_NENT - 36].ptr)
         js_live_ents[JS_LIVE_NENT - 36].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 36].size);
     if (!js_live_ents[JS_LIVE_NENT - 37].ptr)
         js_live_ents[JS_LIVE_NENT - 37].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 37].size);
+    if (!js_live_ents[JS_LIVE_NENT - 38].ptr)
+        js_live_ents[JS_LIVE_NENT - 38].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 38].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;

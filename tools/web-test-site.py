@@ -49717,6 +49717,431 @@ console.log("DEMO ready=ok");
 </body></html>
 """
 
+# ---------- FETCHMETA-S1: Fetch Metadata + Referer ----
+# Page origin http://127.0.0.1:8130, cross origin
+# http://localhost:8130 (same server). Dynamic targets
+# under /fetchmeta- are served by Handler._fetchmeta,
+# which logs Sec-Fetch-* / Referer per request and
+# echoes them at /fetchmeta-echo for JS assertions.
+FETCHMETA_HEAD = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #log { font-size: 28px; }
+  iframe { display: block; width: 600px; height: 80px; }
+  img { width: 40px; height: 40px; }
+</style>
+"""
+
+FETCHMETA_JS_COMMON = """
+function leg(name, ok, detail) {
+  console.log("FM " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var ok = true;
+var chain = Promise.resolve();
+function step(fn) {
+  chain = chain.then(fn).catch(function (e) {
+    ok = leg("step-throw", false,
+             e && e.message ? e.message : "" + e) && ok;
+  });
+}
+function parseEcho(t) {
+  var m = {};
+  var lines = ("" + t).split("\\n");
+  for (var i = 0; i < lines.length; i++) {
+    var j = lines[i].indexOf("=");
+    if (j > 0)
+      m[lines[i].substring(0, j)] =
+        lines[i].substring(j + 1);
+  }
+  return m;
+}
+function echoDetail(m) {
+  return "dest=" + m.dest + " mode=" + m.mode +
+         " site=" + m.site + " user=" + m.user +
+         " referer=" + m.referer;
+}
+function withTimeout(p, ms) {
+  return Promise.race([p, new Promise(
+    function (resolve, reject) {
+      setTimeout(function () {
+        reject(new Error("timeout"));
+      }, ms);
+    })]);
+}
+function fetchLeg(name, url, init, check) {
+  step(function () {
+    return withTimeout(fetch(url, init), 6000)
+      .then(function (r) { return r.text(); })
+      .then(function (t) {
+        var m = parseEcho(t);
+        var good = false;
+        try { good = !!check(m, t); }
+        catch (e) { good = false; }
+        ok = leg(name, good, echoDetail(m)) && ok;
+      }, function (e) {
+        ok = leg(name, false,
+                 "" + (e && e.name ? e.name : e)) && ok;
+      });
+  });
+}
+function finish() {
+  step(function () {
+    return new Promise(function (res) {
+      setTimeout(res, 800);
+    });
+  });
+  chain.then(function () {
+    if (ok) document.getElementById("ok").className =
+      "good";
+    document.getElementById("log").textContent =
+      "fm done";
+    console.log("FM done=ok");
+  });
+}
+"""
+
+FETCHMETA_PAGE = FETCHMETA_HEAD + """<title>FetchMeta Fixture</title>
+<link rel="manifest" href="/fetchmeta-manifest.webmanifest">
+<link rel="stylesheet" href="/fetchmeta-style.css">
+</head>
+<body>
+<h1>FetchMeta Fixture</h1>
+<div id="ok"></div>
+<div id="styled" class="fmcss">styled</div>
+<img id="rimg" src="/fetchmeta-img.png">
+<img src="http://localhost:8130/fetchmeta-img-cross.png"
+     referrerpolicy="no-referrer">
+<iframe id="rframe" src="/fetchmeta-frame.html"></iframe>
+<iframe src="http://localhost:8130/fetchmeta-frame-cross.html"
+        referrerpolicy="origin"></iframe>
+<a id="alink" href="/fetchmeta-target.html">target</a>
+<audio src="/fetchmeta-audio.mp3" preload="auto"></audio>
+<video src="/fetchmeta-video.mp4" preload="auto"
+       width="160" height="90"></video>
+<div id="log">log</div>
+<script src="/fetchmeta-script.js"></script>
+<script>
+var X = "http://localhost:8130";
+""" + FETCHMETA_JS_COMMON + """
+ok = leg("referrer-empty", document.referrer === "",
+  document.referrer || "-") && ok;
+fetchLeg("fetch-same", "/fetchmeta-echo", null,
+  function (m) {
+    return m.dest === "empty" && m.mode === "cors" &&
+      m.site === "same-origin" &&
+      m.referer === location.href;
+  });
+fetchLeg("fetch-cross", X + "/fetchmeta-echo", null,
+  function (m) {
+    return m.dest === "empty" && m.mode === "cors" &&
+      m.site === "cross-site" &&
+      m.host === "localhost:8130" &&
+      m.referer === "http://127.0.0.1:8130/";
+  });
+fetchLeg("fetch-same-origin-mode",
+  "/fetchmeta-echo?leg=same-origin-mode",
+  { mode: "same-origin" },
+  function (m) {
+    return m.mode === "same-origin" &&
+      m.site === "same-origin" &&
+      m.referer === location.href;
+  });
+fetchLeg("fetch-cross-preflight",
+  X + "/fetchmeta-echo?leg=preflight",
+  { headers: { "X-Test": "fm1" } },
+  function (m) {
+    return m.site === "cross-site" &&
+      m.mode === "cors" && m.dest === "empty";
+  });
+fetchLeg("fetch-no-referrer",
+  "/fetchmeta-echo?leg=no-referrer",
+  { referrerPolicy: "no-referrer" },
+  function (m) { return m.referer === "-"; });
+step(function () {
+  var r = new Request("/fetchmeta-echo",
+    { referrerPolicy: "origin" });
+  ok = leg("request-reflect",
+    r.referrerPolicy === "origin" &&
+    r.referrer.indexOf("fetchmeta.html") >= 0,
+    r.referrerPolicy + " " + r.referrer) && ok;
+});
+step(function () {
+  return withTimeout(new Promise(function (resolve) {
+    var x = new XMLHttpRequest();
+    x.open("GET", "/fetchmeta-echo?leg=xhr");
+    x.onload = function () {
+      var m = parseEcho(x.responseText);
+      ok = leg("xhr-same",
+        x.status === 200 && m.dest === "empty" &&
+        m.mode === "cors" &&
+        m.site === "same-origin" &&
+        m.referer === location.href,
+        echoDetail(m)) && ok;
+      resolve();
+    };
+    x.onerror = function () {
+      ok = leg("xhr-same", false, "error") && ok;
+      resolve();
+    };
+    x.send();
+  }), 6000).catch(function (e) {
+    ok = leg("xhr-same", false, "" + e) && ok;
+  });
+});
+step(function () {
+  return new Promise(function (res) {
+    setTimeout(res, 800);
+  });
+});
+step(function () {
+  ok = leg("script-loaded",
+    window.__fmScript === 1,
+    "" + window.__fmScript) && ok;
+  var bg = "";
+  try {
+    bg = getComputedStyle(
+      document.getElementById("styled"))
+      .backgroundColor;
+  } catch (e) { bg = "" + e; }
+  ok = leg("style-loaded",
+    bg === "rgb(0, 200, 0)", bg) && ok;
+  var im = document.getElementById("rimg");
+  var al = document.getElementById("alink");
+  var fr = document.getElementById("rframe");
+  im.referrerPolicy = "no-referrer";
+  al.referrerPolicy = "origin";
+  fr.referrerPolicy = "same-origin";
+  ok = leg("element-reflect",
+    im.referrerPolicy === "no-referrer" &&
+    al.referrerPolicy === "origin" &&
+    fr.referrerPolicy === "same-origin",
+    im.referrerPolicy + "/" + al.referrerPolicy +
+    "/" + fr.referrerPolicy) && ok;
+});
+step(function () {
+  return withTimeout(new Promise(function (resolve) {
+    var w = new Worker("/fetchmeta-worker.js");
+    w.onmessage = function (e) {
+      var m = parseEcho(e.data);
+      ok = leg("worker-fetch",
+        m.dest === "empty" &&
+        m.site === "same-origin" &&
+        m.referer.indexOf("fetchmeta-worker.js") >= 0,
+        echoDetail(m)) && ok;
+      resolve();
+    };
+    w.onerror = function () {
+      ok = leg("worker-fetch", false, "error") && ok;
+      resolve();
+    };
+  }), 6000).catch(function (e) {
+    ok = leg("worker-fetch", false, "" + e) && ok;
+  });
+});
+finish();
+</script>
+</body>
+</html>
+"""
+
+# Served with Referrer-Policy: origin (ROUTE_HEADERS),
+# so the same-origin fetch and img carry only the
+# origin form of the referer.
+FETCHMETA_POLICY_PAGE = FETCHMETA_HEAD + """<title>FetchMeta Policy</title>
+</head>
+<body>
+<h1>FetchMeta Policy</h1>
+<div id="ok"></div>
+<img src="/fetchmeta-policy-img.png">
+<div id="log">log</div>
+<script>
+""" + FETCHMETA_JS_COMMON + """
+fetchLeg("fetch-policy-origin", "/fetchmeta-echo",
+  null, function (m) {
+    return m.dest === "empty" &&
+      m.site === "same-origin" &&
+      m.referer === "http://127.0.0.1:8130/";
+  });
+finish();
+</script>
+</body>
+</html>
+"""
+
+FETCHMETA_META_PAGE = FETCHMETA_HEAD + """<title>FetchMeta Meta</title>
+<meta name="referrer" content="no-referrer">
+</head>
+<body>
+<h1>FetchMeta Meta</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<script>
+""" + FETCHMETA_JS_COMMON + """
+fetchLeg("fetch-meta-no-referrer", "/fetchmeta-echo",
+  null, function (m) {
+    return m.dest === "empty" &&
+      m.site === "same-origin" && m.referer === "-";
+  });
+finish();
+</script>
+</body>
+</html>
+"""
+
+FETCHMETA_LINK_PAGE = FETCHMETA_HEAD + """<title>FetchMeta Link</title>
+<style>
+  #go { display: block; width: 360px; height: 120px;
+        font-size: 44px;
+        background-color: rgb(200, 90, 0);
+        color: rgb(255,255,255); }
+</style>
+</head>
+<body>
+<h1>FetchMeta Link</h1>
+<div id="ok"></div>
+<a id="go" href="fetchmeta-target.html">Open target</a>
+<div id="log">log</div>
+<script>
+var v = "normal";
+var q = location.search;
+if (q.indexOf("v=noreferrer") >= 0) v = "noreferrer";
+else if (q.indexOf("v=origin") >= 0) v = "origin";
+var go = document.getElementById("go");
+go.href = "fetchmeta-target.html";
+if (v === "noreferrer") go.rel = "noreferrer";
+if (v === "origin") go.referrerPolicy = "origin";
+document.getElementById("log").textContent =
+  "link " + v;
+document.getElementById("ok").className = "good";
+console.log("FM link-ready=ok v=" + v + " rel=" + go.rel + " rp=" + go.referrerPolicy + " attr=" + go.getAttribute("rel"));
+</script>
+</body>
+</html>
+"""
+
+FETCHMETA_TARGET_PAGE = FETCHMETA_HEAD + """<title>FetchMeta Target</title>
+</head>
+<body>
+<h1>FetchMeta Target</h1>
+<div id="ok" class="good"></div>
+<div id="log">log</div>
+<script>
+document.getElementById("log").textContent =
+  "referrer " + (document.referrer || "-");
+console.log("FM target-referrer=" +
+            (document.referrer || "-"));
+console.log("FM done=ok");
+</script>
+</body>
+</html>
+"""
+
+FETCHMETA_DEMO_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>FetchMeta Demo</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 44px; height: 70px; margin: 0;
+       background-color: rgb(60, 60, 60);
+       color: rgb(255,255,255); }
+  #try { display: block; width: 700px; height: 140px;
+         font-size: 40px;
+         background-color: rgb(200, 90, 0);
+         color: rgb(255,255,255); }
+  #log { font-size: 34px; height: 460px;
+         background-color: rgb(255, 245, 200); }
+  #ok { width: 240px; height: 80px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+</style></head>
+<body>
+<h1>Fetch Metadata Demo</h1>
+<div id="ok"></div>
+<button id="try">Run fetch metadata checks</button>
+<div id="log">Sec-Fetch-Dest / Mode / Site / User</div>
+<script>
+var X = "http://localhost:8130";
+function parseEcho(t) {
+  var m = {};
+  var lines = ("" + t).split("\\n");
+  for (var i = 0; i < lines.length; i++) {
+    var j = lines[i].indexOf("=");
+    if (j > 0)
+      m[lines[i].substring(0, j)] =
+        lines[i].substring(j + 1);
+  }
+  return m;
+}
+function show(tag, m) {
+  return tag + " dest=" + m.dest + " mode=" + m.mode +
+    " site=" + m.site + " user=" + m.user +
+    " referer=" + m.referer;
+}
+document.getElementById("try").addEventListener(
+  "click", function () {
+    var lines = [];
+    fetch("/fetchmeta-echo")
+      .then(function (r) { return r.text(); })
+      .then(function (t) {
+        lines.push(show("same", parseEcho(t)));
+        return fetch(X + "/fetchmeta-echo");
+      })
+      .then(function (r) { return r.text(); })
+      .then(function (t) {
+        lines.push(show("cross", parseEcho(t)));
+        document.getElementById("log").textContent =
+          lines.join(" | ");
+        document.getElementById("ok").className =
+          "good";
+        console.log("DEMO fetchmeta=ok " +
+                    lines.join("; "));
+      })
+      .catch(function (e) {
+        lines.push("error " + (e && e.name));
+        document.getElementById("log").textContent =
+          lines.join(" | ");
+        console.log("DEMO fetchmeta=FAIL " +
+                    lines.join("; "));
+      });
+    console.log("DEMO tried");
+  });
+console.log("DEMO ready=ok");
+</script>
+</body></html>
+"""
+
+FETCHMETA_CHECKS_PAGE = FETCHMETA_HEAD + """<title>FetchMeta Checks</title>
+</head>
+<body>
+<h1>FetchMeta Checks</h1>
+<div id="ok" class="good"></div>
+<ul>
+<li>Sec-Fetch-Dest on fetch, img, script, style,
+    iframe, manifest, audio and video</li>
+<li>Sec-Fetch-Mode cors and same-origin</li>
+<li>Sec-Fetch-Site same-origin and cross-site</li>
+<li>Sec-Fetch-User on link navigation</li>
+<li>Referer full, origin and suppressed forms</li>
+<li>Referrer-Policy header, meta and element policy</li>
+<li>Worker fetch metadata</li>
+</ul>
+<div id="log">checks done</div>
+<script>
+console.log("FM checks=ok");
+console.log("FM done=ok");
+</script>
+</body>
+</html>
+"""
+
 ROUTE_HEADERS = {
     "/permpol.html": [
         ("Permissions-Policy",
@@ -49753,6 +50178,9 @@ ROUTE_HEADERS = {
     "/permpol-demo.html": [
         ("Permissions-Policy",
          "camera=(), geolocation=(self)"),
+    ],
+    "/fetchmeta-policy.html": [
+        ("Referrer-Policy", "origin"),
     ],
     "/xiso-iso.html": [
         ("Cross-Origin-Opener-Policy",
@@ -49818,6 +50246,13 @@ ROUTES = {
     "/permpol-child.html": (200, PERMPOL_CHILD_PAGE),
     "/permpol-child-hdr.html": (200, PERMPOL_CHILD_PAGE),
     "/permpol-demo.html": (200, PERMPOL_DEMO_PAGE),
+    "/fetchmeta.html": (200, FETCHMETA_PAGE),
+    "/fetchmeta-policy.html": (200, FETCHMETA_POLICY_PAGE),
+    "/fetchmeta-meta.html": (200, FETCHMETA_META_PAGE),
+    "/fetchmeta-link.html": (200, FETCHMETA_LINK_PAGE),
+    "/fetchmeta-target.html": (200, FETCHMETA_TARGET_PAGE),
+    "/fetchmeta-demo.html": (200, FETCHMETA_DEMO_PAGE),
+    "/fetchmeta-checks.html": (200, FETCHMETA_CHECKS_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),
@@ -50513,6 +50948,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         path = self.path.split("?")[0]
+        if path.startswith("/fetchmeta-") and \
+                path not in ROUTES:
+            self._fetchmeta(path)
+            return
         if path.startswith("/cors-") and not path.endswith(".html"):
             self._cors(path)
             return
@@ -50523,6 +50962,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_PUT(self):
+        if self.path.split("?")[0].startswith("/fetchmeta-") and self.path.split("?")[0] not in ROUTES:
+            self._fetchmeta(self.path.split("?")[0])
+            return
         if self.path.split("?")[0].startswith("/cors-") and not self.path.split("?")[0].endswith(".html"):
             self._cors(self.path.split("?")[0])
             return
@@ -50533,6 +50975,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_DELETE(self):
+        if self.path.split("?")[0].startswith("/fetchmeta-") and self.path.split("?")[0] not in ROUTES:
+            self._fetchmeta(self.path.split("?")[0])
+            return
         if self.path.split("?")[0].startswith("/cors-") and not self.path.split("?")[0].endswith(".html"):
             self._cors(self.path.split("?")[0])
             return
@@ -50543,6 +50988,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_PATCH(self):
+        if self.path.split("?")[0].startswith("/fetchmeta-") and self.path.split("?")[0] not in ROUTES:
+            self._fetchmeta(self.path.split("?")[0])
+            return
         if self.path.split("?")[0].startswith("/cors-") and not self.path.split("?")[0].endswith(".html"):
             self._cors(self.path.split("?")[0])
             return
@@ -50756,8 +51204,224 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _fetchmeta(self, path):
+        """FETCHMETA-S1 endpoints: every hit is logged
+        with Host, Origin, Referer and the Sec-Fetch-*
+        headers (the wire evidence the drive checks).
+        /fetchmeta-echo echoes the same fields as plain
+        text for JS assertions; other /fetchmeta-*
+        targets serve usable content by suffix so any
+        subresource destination can be exercised."""
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 0:
+            self.rfile.read(n)
+        host = self.headers.get("Host") or "-"
+        origin = self.headers.get("Origin") or "-"
+        referer = self.headers.get("Referer") or "-"
+        dest = self.headers.get("Sec-Fetch-Dest") or "-"
+        mode = self.headers.get("Sec-Fetch-Mode") or "-"
+        site = self.headers.get("Sec-Fetch-Site") or "-"
+        user = self.headers.get("Sec-Fetch-User") or "-"
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST FETCHMETA {self.command} "
+                f"{path} host={host} origin={origin} "
+                f"referer={referer} dest={dest} "
+                f"mode={mode} site={site} "
+                f"user={user}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+        cors = [
+            ("Access-Control-Allow-Origin", "*"),
+            ("Access-Control-Allow-Methods",
+             "GET, POST, PUT, DELETE, PATCH, OPTIONS"),
+            ("Access-Control-Allow-Headers",
+             "Content-Type, X-Test, Authorization, "
+             "Access-Control-Request-Private-Network"),
+            ("Access-Control-Allow-Private-Network",
+             "true"),
+            ("Access-Control-Max-Age", "600"),
+        ]
+        if self.command == "OPTIONS":
+            self.send_response(204)
+            for k, v in cors:
+                self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/fetchmeta-redir":
+            q = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            to = (q.get("to") or
+                  ["/fetchmeta-echo"])[0]
+            policy = (q.get("policy") or [""])[0]
+            self.send_response(302)
+            self.send_header("Location", to)
+            if policy:
+                self.send_header("Referrer-Policy",
+                                 policy)
+            for k, v in cors:
+                self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        echo = (f"method={self.command}\n"
+                f"path={path}\n"
+                f"host={host}\n"
+                f"origin={origin}\n"
+                f"referer={referer}\n"
+                f"dest={dest}\n"
+                f"mode={mode}\n"
+                f"site={site}\n"
+                f"user={user}\n").encode()
+        manifest = (
+            b'{"name":"FetchMeta","short_name":"FM",'
+            b'"start_url":"/fetchmeta.html",'
+            b'"display":"standalone","icons":[]}\n')
+        frame = (
+            "<!DOCTYPE html>\n"
+            '<html lang="en"><head>'
+            '<meta charset="utf-8">'
+            "<title>FetchMeta Frame</title>"
+            "<style>body{font-family:sans-serif;"
+            "margin:0}"
+            "#ok{width:200px;height:60px;"
+            "background-color:rgb(0, 200, 0)}</style>"
+            "</head>\n<body><h1>FetchMeta Frame</h1>"
+            '<div id="ok"></div>'
+            "<script>"
+            'console.log("FM frame=ok");'
+            'console.log("FM frame-referrer=" + '
+            '(document.referrer || "-"));'
+            "</script>\n</body>\n</html>\n").encode()
+        worker = (
+            "fetch('/fetchmeta-echo')"
+            ".then(function (r) { return r.text(); })"
+            ".then(function (t) { postMessage(t); })"
+            ".catch(function (e) {"
+            " postMessage('error=' +"
+            " (e && e.name ? e.name : e)); });\n"
+        ).encode()
+        shared = (
+            "onconnect = function (e) {"
+            " var port = e.ports[0];"
+            " fetch('/fetchmeta-echo')"
+            " .then(function (r) { return r.text(); })"
+            " .then(function (t) {"
+            "   port.postMessage(t); })"
+            " .catch(function (err) {"
+            "   port.postMessage('error=' +"
+            "     (err && err.name ? err.name : err));"
+            " });"
+            " if (port.start) port.start();"
+            " };\n"
+        ).encode()
+        gif = base64.b64decode(
+            "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAA"
+            "ABAAEAAAIBRAA7")
+        wav = (b"RIFF$\x00\x00\x00WAVEfmt "
+               b"\x10\x00\x00\x00\x01\x00\x01\x00"
+               b"@\x1f\x00\x00@\x1f\x00\x00"
+               b"\x01\x00\x08\x00data\x00\x00\x00\x00")
+        if path == "/fetchmeta-echo":
+            body, ctype = echo, "text/plain"
+        elif path == "/fetchmeta-worker.js":
+            body, ctype = worker, "application/javascript"
+        elif path == "/fetchmeta-shared.js":
+            body, ctype = shared, "application/javascript"
+        elif path.endswith(".png"):
+            body, ctype = PAR_PNGS[0], "image/png"
+        elif path.endswith(".gif"):
+            body, ctype = gif, "image/gif"
+        elif path.endswith((".jpg", ".jpeg")):
+            body, ctype = DEMO_JPG, "image/jpeg"
+        elif path.endswith(".webp"):
+            body, ctype = DEMO_WEBP, "image/webp"
+        elif path.endswith(".svg"):
+            body = (b'<svg xmlns="http://www.w3.org/'
+                    b'2000/svg" width="40" height="40">'
+                    b'<rect width="40" height="40" '
+                    b'fill="rgb(0,200,0)"/></svg>\n')
+            ctype = "image/svg+xml"
+        elif path.endswith(".js"):
+            body = b"window.__fmScript = 1;\n"
+            ctype = "application/javascript"
+        elif path.endswith(".css"):
+            body = (b"#ok.fmcss, .fmcss { "
+                    b"background-color: "
+                    b"rgb(0, 200, 0); }\n")
+            ctype = "text/css"
+        elif path.endswith(".html"):
+            body = frame
+            ctype = "text/html; charset=utf-8"
+        elif path.endswith(".webmanifest"):
+            body = manifest
+            ctype = "application/manifest+json"
+        elif path.endswith(".json"):
+            body, ctype = manifest, "application/json"
+        elif path.endswith(".mp3"):
+            body = (b"ID3\x03\x00\x00\x00\x00\x00\x00" +
+                    b"\xff\xfb\x90\x00" * 32)
+            ctype = "audio/mpeg"
+        elif path.endswith(".wav"):
+            body, ctype = wav, "audio/wav"
+        elif path.endswith((".ogg", ".opus")):
+            body = b"OggS\x00" + b"\x00" * 27
+            ctype = "audio/ogg"
+        elif path.endswith((".m4a", ".aac")):
+            body = (b"\x00\x00\x00\x18ftypM4A "
+                    b"\x00\x00\x00\x00M4A mp42")
+            ctype = "audio/mp4"
+        elif path.endswith(".mp4"):
+            body = (b"\x00\x00\x00\x18ftypmp42"
+                    b"\x00\x00\x00\x00mp42isom")
+            ctype = "video/mp4"
+        elif path.endswith(".webm"):
+            body = b"\x1aE\xdf\xa3" + b"\x00" * 28
+            ctype = "video/webm"
+        elif "audio" in path:
+            body = (b"ID3\x03\x00\x00\x00\x00\x00\x00" +
+                    b"\xff\xfb\x90\x00" * 32)
+            ctype = "audio/mpeg"
+        elif "video" in path:
+            body = (b"\x00\x00\x00\x18ftypmp42"
+                    b"\x00\x00\x00\x00mp42isom")
+            ctype = "video/mp4"
+        else:
+            body, ctype = b"fetchmeta-ok\n", "text/plain"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        for k, v in cors:
+            self.send_header(k, v)
+        self.send_header("Content-Length",
+                         str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path.startswith("/fetchmeta-") and \
+                path not in ROUTES:
+            self._fetchmeta(path)
+            return
+        if path.startswith("/fetchmeta"):
+            # FETCHMETA-S1: navigation wire evidence for
+            # the fixture pages themselves
+            host = self.headers.get("Host") or "-"
+            origin = self.headers.get("Origin") or "-"
+            referer = self.headers.get("Referer") or "-"
+            dest = self.headers.get("Sec-Fetch-Dest") or "-"
+            mode = self.headers.get("Sec-Fetch-Mode") or "-"
+            site = self.headers.get("Sec-Fetch-Site") or "-"
+            user = self.headers.get("Sec-Fetch-User") or "-"
+            line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                    f"WEBTEST FETCHMETA {self.command} "
+                    f"{path} host={host} origin={origin} "
+                    f"referer={referer} dest={dest} "
+                    f"mode={mode} site={site} "
+                    f"user={user}\n")
+            with open(LOGPATH, "a") as fh:
+                fh.write(line)
         if path.startswith("/cors-") and not path.endswith(".html"):
             self._cors(path)
             return
@@ -51401,6 +52065,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
+        if path.startswith("/fetchmeta-") and \
+                path not in ROUTES:
+            self._fetchmeta(path)
+            return
         if path.startswith("/cors-") and not path.endswith(".html"):
             self._cors(path)
             return

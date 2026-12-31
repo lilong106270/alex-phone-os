@@ -61,6 +61,7 @@
 #include <math.h>
 #include "quickjs.h"
 #include "houdini.h"
+#include "fetchmeta.h" /* FETCHMETA-S1 */
 
 extern void *malloc(size_t);
 extern void *calloc(size_t, size_t);
@@ -2589,11 +2590,21 @@ static int hd_fetch_module(const char *ref, char **out,
         if (strcmp(po, uo))
             return -2;
     }
+    {
+        struct fm_ctx fctx;
+        fm_ctx_init(&fctx, g_hd.page_url,
+                    fm_current_policy(), "same-origin",
+                    "script", 0);
+        fm_arm(&fctx);
+    }
     if (sw_host_net_fetch(url, "GET", "", 0, 0, 0, &status,
                           hdrs, (int)sizeof hdrs, &hlen,
                           out, out_len, final_url,
-                          (int)sizeof final_url) != 0)
+                          (int)sizeof final_url) != 0) {
+        fm_disarm();
         return -1;
+    }
+    fm_disarm();
     if (status < 200 || status >= 300) {
         free(*out);
         *out = 0;

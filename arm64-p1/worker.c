@@ -53,6 +53,7 @@
 #include "quickjs.h"
 #include "csp.h" /* CSP-S1 */
 #include "coopcoep.h" /* COOPCOEP-S1 */
+#include "fetchmeta.h" /* FETCHMETA-S1 */
 extern void ui_ck_suppress_set(int v);
 
 extern void *malloc(size_t);
@@ -2041,7 +2042,10 @@ static int wk_data_url_decode(const char *url, char **out,
 /* fetch a script body synchronously; 0 ok */
 static int wk_fetch_script(const char *url, char **out,
                            int *out_len, char *final_url,
-                           int final_cap)
+                           int final_cap,
+                           const char *initiator,
+                           int policy, const char *mode,
+                           const char *dest)
 {
     int status = -1, hlen = 0;
     char hdrs[2048];
@@ -2060,9 +2064,16 @@ static int wk_fetch_script(const char *url, char **out,
     /* COOPCOEP-S1: credentialless omits cookies */
     ui_ck_suppress_set(coop_credentialless() &&
                        coop_url_cross_origin(url));
+    {
+        struct fm_ctx fctx;
+        fm_ctx_init(&fctx, initiator, policy, mode, dest,
+                    0);
+        fm_arm(&fctx);
+    }
     rc = sw_host_net_fetch(url, "GET", 0, 0, 0, 0, &status,
                            hdrs, sizeof hdrs, &hlen, &body,
                            &blen, final_url, final_cap);
+    fm_disarm();
     ui_ck_suppress_set(0);
     if (rc != 0 || status < 200 || status >= 300) {
         free(body);
@@ -2669,8 +2680,12 @@ static JSValue wk_create_worker(JSContext *ctx, int shared,
         wk_scopy(g_wk.workers[wi].origin, origin,
                  sizeof g_wk.workers[wi].origin);
         wk_scopy(final_url, url, sizeof final_url);
-        if (wk_fetch_script(url, &script, &slen, final_url,
-                            sizeof final_url) != 0) {
+        if (wk_fetch_script(
+                url, &script, &slen, final_url,
+                sizeof final_url,
+                g_wk.clients[client].base_url,
+                fm_current_policy(), "same-origin",
+                shared ? "sharedworker" : "worker") != 0) {
             g_wk.workers[wi].state = 3; /* dead: error event */
             wk_marker("load fail ", url);
         } else {
@@ -2897,7 +2912,10 @@ static JSValue wk_import_scripts(JSContext *ctx,
         }
         wk_scopy(final_url, url, sizeof final_url);
         if (wk_fetch_script(url, &script, &slen, final_url,
-                            sizeof final_url) != 0)
+                            sizeof final_url,
+                            g_wk.workers[wi].url,
+                            FM_POL_DEFAULT, "same-origin",
+                            "script") != 0)
             return wk_throw_dom(ctx, "NetworkError",
                                 "importScripts load failed");
         v = JS_Eval(ctx, script, (size_t)slen, url,
@@ -3079,6 +3097,10 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
     int wi;
     char ref[WK_URL_MAX], url[WK_URL_MAX];
     char method[16], hdrtext[2048], ctype[128];
+    char fm_mode[24], fm_init[WK_URL_MAX];
+    int fm_pol = FM_POL_DEFAULT, fm_no_ref = 0;
+    wk_scopy(fm_mode, "cors", sizeof fm_mode);
+    wk_scopy(fm_init, "", sizeof fm_init);
     char *body = 0;
     int blen = 0, status = -1, hlen = 0, rc;
     char hdrs[4096], final_url[WK_URL_MAX];
@@ -3133,7 +3155,15 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
                             JS_GetProperty(ctx, hv, tab[k].atom);
                         const char *vs =
                             JS_ToCString(ctx, val);
-                        if (name && vs)
+                        if (name && vs &&
+                            !wk_starts(name, "Sec-") &&
+                            !wk_starts(name, "sec-") &&
+                            strcmp(name, "Referer") &&
+                            strcmp(name, "referer") &&
+                            strcmp(name, "Origin") &&
+                            strcmp(name, "origin") &&
+                            strcmp(name, "Host") &&
+                            strcmp(name, "host"))
                             off += snprintf(
                                 hdrtext + off,
                                 sizeof hdrtext - (size_t)off,
@@ -3153,6 +3183,48 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
             JS_FreeValue(ctx, hv);
         }
         {
+            JSValue xv = JS_GetPropertyStr(ctx, argv[1],
+                                          "mode");
+            if (JS_IsString(xv)) {
+                const char *ms = JS_ToCString(ctx, xv);
+                if (ms && (!strcmp(ms, "cors") ||
+                           !strcmp(ms, "no-cors") ||
+                           !strcmp(ms, "same-origin")))
+                    wk_scopy(fm_mode, ms, sizeof fm_mode);
+                if (ms)
+                    JS_FreeCString(ctx, ms);
+            }
+            JS_FreeValue(ctx, xv);
+            xv = JS_GetPropertyStr(ctx, argv[1],
+                                   "referrerPolicy");
+            if (JS_IsString(xv)) {
+                const char *ms = JS_ToCString(ctx, xv);
+                if (ms && ms[0]) {
+                    int pol = fm_policy_parse(ms);
+                    if (pol >= 0)
+                        fm_pol = pol;
+                }
+                if (ms)
+                    JS_FreeCString(ctx, ms);
+            }
+            JS_FreeValue(ctx, xv);
+            xv = JS_GetPropertyStr(ctx, argv[1],
+                                   "referrer");
+            if (JS_IsString(xv)) {
+                const char *ms = JS_ToCString(ctx, xv);
+                if (ms && !ms[0])
+                    fm_no_ref = 1;
+                else if (ms &&
+                         strcmp(ms, "about:client"))
+                    sw_host_resolve(
+                        g_wk.workers[wi].url, ms,
+                        fm_init, sizeof fm_init);
+                if (ms)
+                    JS_FreeCString(ctx, ms);
+            }
+            JS_FreeValue(ctx, xv);
+        }
+        {
             JSValue bv = JS_GetPropertyStr(ctx, argv[1], "body");
             if (JS_IsString(bv)) {
                 size_t n;
@@ -3170,12 +3242,22 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
         }
     }
     wk_scopy(final_url, url, sizeof final_url);
+    {
+        struct fm_ctx fctx;
+        fm_ctx_init(&fctx,
+                    fm_init[0] ? fm_init
+                               : g_wk.workers[wi].url,
+                    fm_pol, fm_mode, "empty", 0);
+        fctx.no_referrer = fm_no_ref;
+        fm_arm(&fctx);
+    }
     rc = sw_host_net_fetch(url, method,
                            hdrtext[0] ? hdrtext : 0, body,
                            blen, ctype[0] ? ctype : 0,
                            &status, hdrs, sizeof hdrs, &hlen,
                            &resp_body, &resp_len, final_url,
                            sizeof final_url);
+    fm_disarm();
     free(body);
     if (rc != 0) {
         free(resp_body);

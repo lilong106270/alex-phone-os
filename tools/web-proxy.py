@@ -629,7 +629,10 @@ class Handler(BaseHTTPRequestHandler):
         # terminates in the guest), the CSP-S1 shape
         for k in ("permissions-policy",
                   "permissions-policy-report-only",
-                  "feature-policy"):
+                  "feature-policy",
+                  # FETCHMETA-S1: Referrer-Policy rides
+                  # along (the CSP-S1 shape, sixth time)
+                  "referrer-policy"):
             if k in hdrs:
                 self.send_header(k, hdrs[k])
         # CORS-S1: CORS answer headers ride along -
