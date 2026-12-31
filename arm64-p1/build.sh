@@ -269,14 +269,8 @@ $CC $CFLAGS $EXTRA_CFLAGS -c user.S -o user$SUF.o
 $CC $CFLAGS $EXTRA_CFLAGS -c kernel.c -o kernel$SUF.o
 if [ "$BUILD_UI" = "1" ]; then
   python3 gen-pkg.py
-  # Blobs are in the repo; only repack when the source cache exists
-  # (fresh clone without tiles-cache builds from the shipped blob).
-  if [ -f ../tiles-cache/manifest.json ]; then
-    python3 ../tools/pack-tiles.py
-  fi
-  if [ ! -f images.bin ]; then
-    python3 ../tools/pack-images.py
-  fi
+  python3 ../tools/pack-tiles.py
+  python3 ../tools/pack-images.py
   $CC $CFLAGS $EXTRA_CFLAGS -c tiles_blob.S -o tiles_blob.o
   $CC $CFLAGS $EXTRA_CFLAGS -c images_blob.S -o images_blob.o
   $CC $CFLAGS $EXTRA_CFLAGS -c ui.c -o ui.o
