@@ -406,6 +406,7 @@ static JSValue sensor_abstract_ctor(JSContext *ctx,
     (void)this_val; (void)argc; (void)argv;
     return JS_ThrowTypeError(ctx, "Illegal constructor");
 }
+extern int pp_allows(const char *feature); /* PERMPOL-S1 */
 static JSValue sensor_start(JSContext *ctx,
                             JSValueConst this_val,
                             int argc, JSValueConst *argv)
@@ -419,6 +420,16 @@ static JSValue sensor_start(JSContext *ctx,
     if (!g_sensor.secure) {
         s->pend_error = 1;
         sensor_marker("start-insecure", s->type, 0);
+        return JS_UNDEFINED;
+    }
+    /* PERMPOL-S1: per-type policy feature */
+    if (!pp_allows(s->type == ST_GYRO ? "gyroscope"
+                   : s->type == ST_MAG ? "magnetometer"
+                   : s->type == ST_LIGHT
+                       ? "ambient-light-sensor"
+                       : "accelerometer")) {
+        s->pend_error = 1;
+        sensor_marker("start-policy", s->type, 0);
         return JS_UNDEFINED;
     }
     s->activated = 1;

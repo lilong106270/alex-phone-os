@@ -845,6 +845,7 @@ static JSValue req_has_enrolled(JSContext *ctx,
     return pay_resolve(ctx,
                        JS_NewBool(ctx, r->has_basic));
 }
+extern int pp_allows(const char *feature); /* PERMPOL-S1 */
 static JSValue req_show(JSContext *ctx,
                         JSValueConst this_val, int argc,
                         JSValueConst *argv)
@@ -858,6 +859,10 @@ static JSValue req_show(JSContext *ctx,
     if (!g_pay.secure)
         return pay_reject(ctx, "NotAllowedError",
                           "secure context required");
+    if (!pp_allows("payment"))
+        return pay_reject(
+            ctx, "NotAllowedError",
+            "payment blocked by Permissions Policy");
     if (!r->has_basic)
         return pay_reject(ctx, "NotSupportedError",
                           "no supported payment method");

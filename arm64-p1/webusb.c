@@ -857,6 +857,7 @@ static int usb_filter_match(JSContext *ctx,
     }
     return 0;
 }
+extern int pp_allows(const char *feature); /* PERMPOL-S1 */
 static JSValue usb_request_device(JSContext *ctx,
                                   JSValueConst this_val,
                                   int argc,
@@ -869,6 +870,10 @@ static JSValue usb_request_device(JSContext *ctx,
     if (!g_wu.secure)
         return wu_reject(ctx, "NotAllowedError",
                          "secure context required");
+    if (!pp_allows("usb"))
+        return wu_reject(
+            ctx, "NotAllowedError",
+            "usb blocked by Permissions Policy");
     if (argc < 1 || !JS_IsObject(argv[0]))
         return wu_reject(ctx, "TypeError",
                          "options required");
@@ -1411,6 +1416,10 @@ static JSValue bt_request_device(JSContext *ctx,
     if (!g_wu.secure)
         return wu_reject(ctx, "NotAllowedError",
                          "secure context required");
+    if (!pp_allows("bluetooth"))
+        return wu_reject(
+            ctx, "NotAllowedError",
+            "bluetooth blocked by Permissions Policy");
     if (argc < 1 || !JS_IsObject(argv[0]))
         return wu_reject(ctx, "TypeError",
                          "options required");
@@ -1516,6 +1525,10 @@ static JSValue ndef_scan(JSContext *ctx,
     if (!g_wu.secure)
         return wu_reject(ctx, "NotAllowedError",
                          "secure context required");
+    if (!pp_allows("nfc"))
+        return wu_reject(
+            ctx, "NotAllowedError",
+            "nfc blocked by Permissions Policy");
     if (r->scanning)
         return wu_reject(ctx, "InvalidStateError",
                          "scan already active");

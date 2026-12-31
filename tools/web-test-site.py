@@ -49037,7 +49037,723 @@ parent.postMessage("pna-child", "*");
 
 PNA_PRE_COUNT = {}
 
+
+# ---------- PERMPOL-S1: Permissions Policy ----------
+PERMPOL_HEAD = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #log { font-size: 28px; }
+  iframe { display: block; width: 700px; height: 80px; }
+</style></head>
+<body>
+"""
+
+PERMPOL_PAGE = PERMPOL_HEAD + """<title>PermPol Fixture</title>
+<h1>PermPol Fixture</h1>
+<div id="ok"></div>
+<video id="v" width="320" height="180"></video>
+<div id="log">log</div>
+<script>
+function leg(name, ok, detail) {
+  console.log("PP " + name + "=" + (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var pp = document.permissionsPolicy;
+var ok = true;
+ok = leg("api-present", !!pp &&
+  typeof pp.allowsFeature === "function" &&
+  typeof pp.features === "function" &&
+  typeof pp.allowedFeatures === "function" &&
+  typeof pp.getAllowlistForFeature === "function") && ok;
+var feats = pp.features();
+ok = leg("features-list", feats.length >= 30 &&
+  feats.indexOf("camera") >= 0 &&
+  feats.indexOf("geolocation") >= 0 &&
+  feats.indexOf("payment") >= 0,
+  "n=" + feats.length) && ok;
+var allowed = pp.allowedFeatures();
+ok = leg("allowed-features",
+  allowed.indexOf("microphone") >= 0 &&
+  allowed.indexOf("geolocation") >= 0 &&
+  allowed.indexOf("camera") < 0 &&
+  allowed.indexOf("payment") < 0,
+  allowed.join(",")) && ok;
+ok = leg("allows-camera-false",
+  pp.allowsFeature("camera") === false) && ok;
+ok = leg("allows-mic-true",
+  pp.allowsFeature("microphone") === true) && ok;
+ok = leg("allows-geo-self",
+  pp.allowsFeature("geolocation") === true) && ok;
+ok = leg("allows-geo-cross-arg",
+  pp.allowsFeature("geolocation",
+    "http://localhost:8130") === true) && ok;
+ok = leg("allows-geo-other-false",
+  pp.allowsFeature("geolocation",
+    "http://example.com") === false) && ok;
+ok = leg("allows-midi-star",
+  pp.allowsFeature("midi", "http://example.com")
+    === true) && ok;
+ok = leg("allows-unknown-false",
+  pp.allowsFeature("no-such-feature") === false) && ok;
+ok = leg("allowlist-camera-empty",
+  pp.getAllowlistForFeature("camera").length === 0) && ok;
+var gal = pp.getAllowlistForFeature("geolocation");
+ok = leg("allowlist-geo", gal.length === 2 &&
+  gal.indexOf("http://127.0.0.1:8130") >= 0 &&
+  gal.indexOf("http://localhost:8130") >= 0,
+  gal.join(",")) && ok;
+var mal = pp.getAllowlistForFeature("midi");
+ok = leg("allowlist-midi-star",
+  mal.length === 1 && mal[0] === "*") && ok;
+var chain = Promise.resolve();
+function step(fn) {
+  chain = chain.then(fn).catch(function (e) {
+    ok = leg("step-throw", false,
+             e && e.message ? e.message : "" + e) && ok;
+  });
+}
+function expectReject(name, promise, errName) {
+  step(function () {
+    return promise.then(function () {
+      ok = leg(name, false, "resolved") && ok;
+    }, function (e) {
+      ok = leg(name, e && e.name === errName,
+               "" + (e && e.name)) && ok;
+    });
+  });
+}
+expectReject("gum-camera-blocked",
+  navigator.mediaDevices.getUserMedia({ video: true }),
+  "NotAllowedError");
+step(function () {
+  return new Promise(function (resolve) {
+    navigator.geolocation.getCurrentPosition(
+      function (pos) {
+        ok = leg("geo-ok", !!pos.coords &&
+          Math.abs(pos.coords.latitude - 31.497) < 0.01,
+          "" + pos.coords.latitude) && ok;
+        resolve();
+      },
+      function (e) {
+        ok = leg("geo-ok", false, "code=" + e.code) && ok;
+        resolve();
+      });
+  });
+});
+expectReject("battery-blocked",
+  navigator.getBattery(), "NotAllowedError");
+expectReject("wakelock-blocked",
+  navigator.wakeLock.request("screen"),
+  "NotAllowedError");
+step(function () {
+  var req = new PaymentRequest(
+    [{ supportedMethods: "basic-card" }],
+    { total: { label: "t",
+               amount: { currency: "USD",
+                         value: "1.00" } } });
+  return req.show().then(function () {
+    ok = leg("payment-blocked", false, "resolved") && ok;
+  }, function (e) {
+    ok = leg("payment-blocked",
+             e && e.name === "NotAllowedError",
+             "" + (e && e.name)) && ok;
+  });
+});
+expectReject("usb-blocked",
+  navigator.usb.requestDevice(
+    { filters: [{ vendorId: 0x1209 }] }),
+  "NotAllowedError");
+expectReject("bluetooth-blocked",
+  navigator.bluetooth.requestDevice(
+    { acceptAllDevices: true }),
+  "NotAllowedError");
+step(function () {
+  var r = new NDEFReader();
+  return r.scan().then(function () {
+    ok = leg("nfc-blocked", false, "resolved") && ok;
+  }, function (e) {
+    ok = leg("nfc-blocked",
+             e && e.name === "NotAllowedError",
+             "" + (e && e.name)) && ok;
+  });
+});
+expectReject("serial-blocked",
+  navigator.serial.requestPort(), "NotAllowedError");
+expectReject("hid-blocked",
+  navigator.hid.requestDevice({ filters: [{}] }),
+  "NotAllowedError");
+step(function () {
+  return navigator.requestMIDIAccess().then(
+    function (acc) {
+      ok = leg("midi-ok", !!acc &&
+        typeof acc.inputs === "object") && ok;
+    }, function (e) {
+      ok = leg("midi-ok", false,
+               "" + (e && e.name)) && ok;
+    });
+});
+expectReject("clipboard-write-blocked",
+  navigator.clipboard.writeText("x"),
+  "NotAllowedError");
+expectReject("share-blocked",
+  navigator.share({ title: "t", text: "x" }),
+  "NotAllowedError");
+step(function () {
+  return new Promise(function (resolve) {
+    var s = new Accelerometer();
+    var done = false;
+    s.addEventListener("error", function (e) {
+      if (done) return;
+      done = true;
+      ok = leg("sensor-blocked",
+               e.error && e.error.name ===
+                 "NotAllowedError",
+               "" + (e.error && e.error.name)) && ok;
+      resolve();
+    });
+    s.addEventListener("activate", function () {
+      if (done) return;
+      done = true;
+      ok = leg("sensor-blocked", false,
+               "activated") && ok;
+      resolve();
+    });
+    s.start();
+    setTimeout(function () {
+      if (!done) {
+        done = true;
+        ok = leg("sensor-blocked", false,
+                 "no event") && ok;
+        resolve();
+      }
+    }, 3000);
+  });
+});
+expectReject("xr-blocked",
+  navigator.xr.requestSession("inline"),
+  "NotAllowedError");
+step(function () {
+  var ch = new Uint8Array(16);
+  return navigator.credentials.get({
+    publicKey: { challenge: ch, rpId: "127.0.0.1" }
+  }).then(function () {
+    ok = leg("cred-get-blocked", false,
+             "resolved") && ok;
+  }, function (e) {
+    ok = leg("cred-get-blocked",
+             e && e.name === "NotAllowedError",
+             "" + (e && e.name)) && ok;
+  });
+});
+step(function () {
+  var ch = new Uint8Array(16);
+  return navigator.credentials.create({
+    publicKey: {
+      challenge: ch,
+      rp: { id: "127.0.0.1", name: "t" },
+      user: { id: new Uint8Array(4), name: "u",
+              displayName: "u" },
+      pubKeyCredParams: [{ type: "public-key",
+                           alg: -7 }]
+    }
+  }).then(function () {
+    ok = leg("cred-create-blocked", false,
+             "resolved") && ok;
+  }, function (e) {
+    ok = leg("cred-create-blocked",
+             e && e.name === "NotAllowedError",
+             "" + (e && e.name)) && ok;
+  });
+});
+step(function () {
+  var v = document.getElementById("v");
+  return v.requestFullscreen().then(function () {
+    ok = leg("fullscreen-ok", true) && ok;
+  }, function (e) {
+    ok = leg("fullscreen-ok", false,
+             "" + (e && e.name)) && ok;
+  });
+});
+step(function () {
+  var v = document.getElementById("v");
+  return v.requestPictureInPicture().then(
+    function (w) {
+      ok = leg("pip-ok", !!w && w.width === 480) && ok;
+    }, function (e) {
+      ok = leg("pip-ok", false,
+               "" + (e && e.name)) && ok;
+    });
+});
+step(function () {
+  return navigator.permissions.query({ name: "camera" })
+    .then(function (st) {
+      ok = leg("perm-query-camera-denied",
+               st.state === "denied", st.state) && ok;
+    });
+});
+step(function () {
+  return navigator.permissions.query(
+    { name: "geolocation" }).then(function (st) {
+      ok = leg("perm-query-geo-granted",
+               st.state === "granted", st.state) && ok;
+    });
+});
+step(function () {
+  return navigator.permissions.query(
+    { name: "clipboard-write" }).then(function (st) {
+      ok = leg("perm-query-clipwrite-denied",
+               st.state === "denied", st.state) && ok;
+    });
+});
+chain.then(function () {
+  if (ok) document.getElementById("ok").className = "good";
+  document.getElementById("log").textContent = "pp done";
+  console.log("PP done=" + (ok ? "ok" : "FAIL"));
+});
+</script>
+</body></html>
+"""
+
+PERMPOL_BLOCK_PAGE = PERMPOL_HEAD + """<title>PermPol Block</title>
+<h1>PermPol Block</h1>
+<div id="ok"></div>
+<video id="v" width="320" height="180"></video>
+<div id="log">log</div>
+<script>
+function leg(name, ok, detail) {
+  console.log("PPB " + name + "=" + (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var pp = document.permissionsPolicy;
+var ok = true;
+ok = leg("allows-mic-false",
+  pp.allowsFeature("microphone") === false) && ok;
+ok = leg("allows-camera-default",
+  pp.allowsFeature("camera") === true) && ok;
+var chain = Promise.resolve();
+function step(fn) {
+  chain = chain.then(fn).catch(function (e) {
+    ok = leg("step-throw", false,
+             e && e.message ? e.message : "" + e) && ok;
+  });
+}
+step(function () {
+  return new Promise(function (resolve) {
+    navigator.geolocation.getCurrentPosition(
+      function () {
+        ok = leg("geo-blocked", false, "fix") && ok;
+        resolve();
+      },
+      function (e) {
+        ok = leg("geo-blocked", e.code === 1,
+                 "code=" + e.code) && ok;
+        resolve();
+      });
+  });
+});
+step(function () {
+  return new Promise(function (resolve) {
+    var id = navigator.geolocation.watchPosition(
+      function () {
+        ok = leg("geo-watch-blocked", false,
+                 "fix") && ok;
+        navigator.geolocation.clearWatch(id);
+        resolve();
+      },
+      function (e) {
+        ok = leg("geo-watch-blocked", e.code === 1,
+                 "code=" + e.code) && ok;
+        navigator.geolocation.clearWatch(id);
+        resolve();
+      });
+    setTimeout(resolve, 4000);
+  });
+});
+step(function () {
+  return navigator.mediaDevices.getUserMedia(
+    { audio: true }).then(function () {
+      ok = leg("gum-mic-blocked", false,
+               "resolved") && ok;
+    }, function (e) {
+      ok = leg("gum-mic-blocked",
+               e && e.name === "NotAllowedError",
+               "" + (e && e.name)) && ok;
+    });
+});
+step(function () {
+  return new Promise(function (resolve) {
+    var SR = window.SpeechRecognition ||
+             window.webkitSpeechRecognition;
+    var r = new SR();
+    var done = false;
+    r.onerror = function (e) {
+      if (done) return;
+      done = true;
+      ok = leg("speech-blocked",
+               e.error === "not-allowed",
+               "" + e.error) && ok;
+      resolve();
+    };
+    r.onresult = function () {
+      if (done) return;
+      done = true;
+      ok = leg("speech-blocked", false,
+               "result") && ok;
+      resolve();
+    };
+    r.start();
+    setTimeout(function () {
+      if (!done) {
+        done = true;
+        ok = leg("speech-blocked", false,
+                 "no event") && ok;
+        resolve();
+      }
+    }, 4000);
+  });
+});
+step(function () {
+  var v = document.getElementById("v");
+  return v.requestFullscreen().then(function () {
+    ok = leg("fullscreen-blocked", false,
+             "resolved") && ok;
+  }, function (e) {
+    ok = leg("fullscreen-blocked",
+             e && e.name === "NotAllowedError",
+             "" + (e && e.name)) && ok;
+  });
+});
+step(function () {
+  var v = document.getElementById("v");
+  return v.requestPictureInPicture().then(
+    function () {
+      ok = leg("pip-blocked", false, "resolved") && ok;
+    }, function (e) {
+      ok = leg("pip-blocked",
+               e && e.name === "NotAllowedError",
+               "" + (e && e.name)) && ok;
+    });
+});
+step(function () {
+  return navigator.clipboard.readText().then(
+    function () {
+      ok = leg("clipboard-read-blocked", false,
+               "resolved") && ok;
+    }, function (e) {
+      ok = leg("clipboard-read-blocked",
+               e && e.name === "NotAllowedError",
+               "" + (e && e.name)) && ok;
+    });
+});
+step(function () {
+  return navigator.permissions.query(
+    { name: "geolocation" }).then(function (st) {
+      ok = leg("perm-query-geo-denied",
+               st.state === "denied", st.state) && ok;
+    });
+});
+chain.then(function () {
+  if (ok) document.getElementById("ok").className = "good";
+  document.getElementById("log").textContent = "ppb done";
+  console.log("PPB done=" + (ok ? "ok" : "FAIL"));
+});
+</script>
+</body></html>
+"""
+
+PERMPOL_LEGACY_PAGE = PERMPOL_HEAD + """<title>PermPol Legacy</title>
+<h1>PermPol Legacy</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<script>
+function leg(name, ok, detail) {
+  console.log("PPL " + name + "=" + (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var pp = document.permissionsPolicy;
+var ok = true;
+ok = leg("legacy-camera-false",
+  pp.allowsFeature("camera") === false) && ok;
+ok = leg("legacy-geo-true",
+  pp.allowsFeature("geolocation") === true) && ok;
+ok = leg("legacy-payment-star",
+  pp.allowsFeature("payment", "http://example.com")
+    === true) && ok;
+navigator.mediaDevices.getUserMedia({ video: true })
+  .then(function () {
+    ok = leg("gum-camera-blocked", false,
+             "resolved") && ok;
+    finish();
+  }, function (e) {
+    ok = leg("gum-camera-blocked",
+             e && e.name === "NotAllowedError",
+             "" + (e && e.name)) && ok;
+    finish();
+  });
+function finish() {
+  if (ok) document.getElementById("ok").className = "good";
+  document.getElementById("log").textContent = "ppl done";
+  console.log("PPL done=" + (ok ? "ok" : "FAIL"));
+}
+</script>
+</body></html>
+"""
+
+PERMPOL_RO_PAGE = PERMPOL_HEAD + """<title>PermPol Report Only</title>
+<h1>PermPol Report Only</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<script>
+function leg(name, ok, detail) {
+  console.log("PPR " + name + "=" + (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var pp = document.permissionsPolicy;
+var ok = true;
+ok = leg("ro-allows-camera-true",
+  pp.allowsFeature("camera") === true) && ok;
+ok = leg("ro-allowed-features",
+  pp.allowedFeatures().indexOf("camera") >= 0) && ok;
+if (ok) document.getElementById("ok").className = "good";
+document.getElementById("log").textContent = "ppr done";
+console.log("PPR done=" + (ok ? "ok" : "FAIL"));
+</script>
+</body></html>
+"""
+
+PERMPOL_CHILD_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>PermPol Child</title></head>
+<body><p>permpol child</p>
+<script>
+var n = location.search.replace("?n=", "") || "x";
+var pp = document.permissionsPolicy;
+function b(v) { return v ? "1" : "0"; }
+console.log("PPC " + n + " cam=" +
+  b(pp && pp.allowsFeature("camera")) +
+  " geo=" + b(pp && pp.allowsFeature("geolocation")) +
+  " fs=" + b(pp && pp.allowsFeature("fullscreen")) +
+  " mic=" + b(pp && pp.allowsFeature("microphone")) +
+  " pip=" +
+  b(pp && pp.allowsFeature("picture-in-picture")));
+navigator.geolocation.getCurrentPosition(
+  function () {
+    console.log("PPC " + n + "-geo=fix");
+  },
+  function (e) {
+    console.log("PPC " + n + "-geo=err" + e.code);
+  });
+parent.postMessage("permpol-child-" + n, "*");
+</script>
+</body></html>
+"""
+
+PERMPOL_FRAMES_PAGE = PERMPOL_HEAD + """<title>PermPol Frames</title>
+<h1>PermPol Frames</h1>
+<div id="ok"></div>
+<iframe id="fr-same" src="/permpol-child.html?n=same">
+</iframe>
+<iframe id="fr-cross"
+  src="http://localhost:8130/permpol-child.html?n=cross">
+</iframe>
+<iframe id="fr-allow" allow="camera; geolocation"
+  src="http://localhost:8130/permpol-child.html?n=allow">
+</iframe>
+<iframe id="fr-none"
+  allow="camera 'none'; geolocation *"
+  src="http://localhost:8130/permpol-child.html?n=none">
+</iframe>
+<iframe id="fr-hdr" allow="camera; fullscreen"
+  src="http://localhost:8130/permpol-child-hdr.html?n=hdr">
+</iframe>
+<iframe id="fr-afs" allowfullscreen
+  src="http://localhost:8130/permpol-child.html?n=afs">
+</iframe>
+<div id="log">log</div>
+<script>
+function leg(name, ok, detail) {
+  console.log("PPF " + name + "=" + (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+function elpp(id) {
+  var f = document.getElementById(id);
+  return f && f.permissionsPolicy;
+}
+var ok = true;
+ok = leg("el-same-camera",
+  elpp("fr-same") &&
+  elpp("fr-same").allowsFeature("camera") === true,
+  typeof elpp("fr-same") + "/" +
+  (elpp("fr-same") &&
+   elpp("fr-same").allowsFeature("camera")) + "/" +
+  (elpp("fr-same") &&
+   elpp("fr-same").allowedFeatures().length) + "/" +
+  (elpp("fr-same") === document.permissionsPolicy)) && ok;
+ok = leg("el-cross-noallow-camera-false",
+  elpp("fr-cross") &&
+  elpp("fr-cross").allowsFeature("camera") === false) && ok;
+ok = leg("el-cross-noallow-geo-false",
+  elpp("fr-cross").allowsFeature("geolocation")
+    === false) && ok;
+ok = leg("el-cross-pip-default-star",
+  elpp("fr-cross").allowsFeature("picture-in-picture")
+    === true) && ok;
+ok = leg("el-cross-allow-camera",
+  elpp("fr-allow").allowsFeature("camera") === true &&
+  elpp("fr-allow").allowsFeature("geolocation")
+    === true &&
+  elpp("fr-allow").allowsFeature("microphone")
+    === false) && ok;
+ok = leg("el-cross-allow-none",
+  elpp("fr-none").allowsFeature("camera") === false &&
+  elpp("fr-none").allowsFeature("geolocation")
+    === true) && ok;
+ok = leg("el-child-hdr-narrows",
+  elpp("fr-hdr").allowsFeature("fullscreen")
+    === false &&
+  elpp("fr-hdr").allowsFeature("camera") === true) && ok;
+ok = leg("el-allowfullscreen",
+  elpp("fr-afs").allowsFeature("fullscreen")
+    === true) && ok;
+var sameDoc = document.getElementById("fr-same")
+  .contentDocument;
+ok = leg("doc-same-child-camera",
+  !!sameDoc && !!sameDoc.permissionsPolicy &&
+  sameDoc.permissionsPolicy.allowsFeature("camera")
+    === true) && ok;
+setTimeout(function () {
+  if (ok) document.getElementById("ok").className = "good";
+  document.getElementById("log").textContent = "ppf done";
+  console.log("PPF done=" + (ok ? "ok" : "FAIL"));
+}, 1500);
+</script>
+</body></html>
+"""
+
+PERMPOL_DEMO_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>PermPol Demo</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 44px; height: 70px; margin: 0;
+       background-color: rgb(60, 60, 60);
+       color: rgb(255,255,255); }
+  #try { display: block; width: 700px; height: 140px;
+         font-size: 40px; background-color: rgb(200, 90, 0);
+         color: rgb(255,255,255); }
+  #log { font-size: 34px; height: 460px;
+         background-color: rgb(255, 245, 200); }
+  #ok { width: 240px; height: 80px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  iframe { display: block; width: 700px; height: 90px; }
+</style></head>
+<body>
+<h1>Permissions Policy Demo</h1>
+<div id="ok"></div>
+<button id="try">Run policy checks</button>
+<iframe allow="camera"
+  src="http://localhost:8130/permpol-child.html?n=demo">
+</iframe>
+<div id="log">camera=() geolocation=(self)</div>
+<script>
+document.getElementById("try").addEventListener(
+  "click", function () {
+    var pp = document.permissionsPolicy;
+    var lines = [];
+    lines.push("allowsFeature camera=" +
+               pp.allowsFeature("camera"));
+    lines.push("allowsFeature geolocation=" +
+               pp.allowsFeature("geolocation"));
+    lines.push("allowedFeatures=" +
+               pp.allowedFeatures().length + " of " +
+               pp.features().length);
+    navigator.mediaDevices.getUserMedia(
+      { video: true }).then(function () {
+        lines.push("getUserMedia camera: ran (bad)");
+        show(false);
+      }, function (e) {
+        lines.push("getUserMedia camera: " + e.name +
+                   " (policy)");
+        navigator.geolocation.getCurrentPosition(
+          function (pos) {
+            lines.push("geolocation: " +
+              pos.coords.latitude.toFixed(3) + "," +
+              pos.coords.longitude.toFixed(3));
+            show(true);
+          },
+          function (e2) {
+            lines.push("geolocation error " + e2.code);
+            show(false);
+          });
+      });
+    function show(good) {
+      document.getElementById("log").textContent =
+        lines.join(" | ");
+      if (good) {
+        document.getElementById("ok").className =
+          "good";
+        console.log("DEMO permpol=ok " +
+                    lines.join("; "));
+      } else {
+        console.log("DEMO permpol=FAIL " +
+                    lines.join("; "));
+      }
+    }
+    console.log("DEMO tried");
+  });
+console.log("DEMO ready=ok");
+</script>
+</body></html>
+"""
+
 ROUTE_HEADERS = {
+    "/permpol.html": [
+        ("Permissions-Policy",
+         "camera=(), microphone=(self), "
+         "geolocation=(self \"http://localhost:8130\"), "
+         "payment=(), usb=(), midi=*, "
+         "fullscreen=(self), clipboard-write=(), "
+         "web-share=(), screen-wake-lock=(), "
+         "battery=(), accelerometer=(), "
+         "xr-spatial-tracking=(), serial=(), hid=(), "
+         "bluetooth=(), nfc=(), "
+         "publickey-credentials-get=(), "
+         "publickey-credentials-create=()"),
+    ],
+    "/permpol-block.html": [
+        ("Permissions-Policy",
+         "microphone=(), geolocation=(), "
+         "fullscreen=(), picture-in-picture=(), "
+         "clipboard-read=()"),
+    ],
+    "/permpol-legacy.html": [
+        ("Feature-Policy",
+         "camera 'none'; geolocation 'self'; "
+         "payment *"),
+    ],
+    "/permpol-ro.html": [
+        ("Permissions-Policy-Report-Only",
+         "camera=()"),
+    ],
+    "/permpol-child-hdr.html": [
+        ("Permissions-Policy",
+         "fullscreen=(), camera=*"),
+    ],
+    "/permpol-demo.html": [
+        ("Permissions-Policy",
+         "camera=(), geolocation=(self)"),
+    ],
     "/xiso-iso.html": [
         ("Cross-Origin-Opener-Policy",
          'same-origin; report-to="xiso"'),
@@ -49094,6 +49810,14 @@ ROUTE_HEADERS = {
 }
 ROUTES = {
     "/": (200, INDEX),
+    "/permpol.html": (200, PERMPOL_PAGE),
+    "/permpol-block.html": (200, PERMPOL_BLOCK_PAGE),
+    "/permpol-legacy.html": (200, PERMPOL_LEGACY_PAGE),
+    "/permpol-ro.html": (200, PERMPOL_RO_PAGE),
+    "/permpol-frames.html": (200, PERMPOL_FRAMES_PAGE),
+    "/permpol-child.html": (200, PERMPOL_CHILD_PAGE),
+    "/permpol-child-hdr.html": (200, PERMPOL_CHILD_PAGE),
+    "/permpol-demo.html": (200, PERMPOL_DEMO_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),

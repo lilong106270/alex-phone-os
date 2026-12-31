@@ -1050,6 +1050,7 @@ static JSValue picker_open(JSContext *ctx, int kind,
     sr_marker("picker-open", kind);
     return prom;
 }
+extern int pp_allows(const char *feature); /* PERMPOL-S1 */
 static JSValue serial_request_port(JSContext *ctx,
                                    JSValueConst this_val,
                                    int argc,
@@ -1062,6 +1063,10 @@ static JSValue serial_request_port(JSContext *ctx,
         return sr_reject(ctx, "NotAllowedError",
                          "Web Serial requires a secure "
                          "context");
+    if (!pp_allows("serial"))
+        return sr_reject(
+            ctx, "NotAllowedError",
+            "serial blocked by Permissions Policy");
     /* filters optional; each may pin vid/pid */
     for (i = 0; i < SR_NPORT; i++) {
         int match = 1;
@@ -1386,6 +1391,10 @@ static JSValue hid_request_device(JSContext *ctx,
         return sr_reject(ctx, "NotAllowedError",
                          "WebHID requires a secure "
                          "context");
+    if (!pp_allows("hid"))
+        return sr_reject(
+            ctx, "NotAllowedError",
+            "hid blocked by Permissions Policy");
     if (argc < 1 || !JS_IsObject(argv[0]))
         return sr_reject(ctx, "TypeError",
                          "options with filters required");

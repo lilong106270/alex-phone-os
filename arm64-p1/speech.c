@@ -1566,6 +1566,7 @@ static void rec_begin_session(JSContext *ctx,
     rec_fire_simple(ctx, r, "soundstart");
     rec_fire_simple(ctx, r, "speechstart");
 }
+extern int pp_allows(const char *feature); /* PERMPOL-S1 */
 static JSValue rec_start(JSContext *ctx,
                          JSValueConst this_val,
                          int argc, JSValueConst *argv)
@@ -1591,6 +1592,12 @@ static JSValue rec_start(JSContext *ctx,
         return JS_UNDEFINED;
     }
     g_sp.active_rec = (int)(r - g_sp.recs);
+    if (!pp_allows("microphone")) {
+        r->phase = 3;
+        r->t0 = js_host_millis();
+        r->stage = 91; /* not-allowed */
+        return JS_UNDEFINED;
+    }
     if (!g_sp.secure) {
         r->phase = 3;
         r->t0 = js_host_millis();

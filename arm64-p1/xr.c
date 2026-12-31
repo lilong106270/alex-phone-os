@@ -1162,6 +1162,7 @@ static JSValue xr_system_supported(JSContext *ctx,
     }
     return r;
 }
+extern int pp_allows(const char *feature); /* PERMPOL-S1 */
 static JSValue xr_system_request(JSContext *ctx,
                                  JSValueConst t, int argc,
                                  JSValueConst *argv)
@@ -1181,6 +1182,11 @@ static JSValue xr_system_request(JSContext *ctx,
     if (kind < 0)
         return xr_reject_dom(ctx, "TypeError",
                              "unknown XR mode");
+    if (!pp_allows("xr-spatial-tracking"))
+        return xr_reject_dom(
+            ctx, "NotAllowedError",
+            "xr-spatial-tracking blocked by "
+            "Permissions Policy");
     if (kind == 1)
         return xr_reject_dom(
             ctx, "NotSupportedError",

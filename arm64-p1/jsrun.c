@@ -418,6 +418,14 @@ extern int coop_subresource_allow(const char *kind,
                                   int hlen);
 extern int coop_credentialless(void);
 extern int coop_url_cross_origin(const char *url);
+/* PERMPOL-S1: Permissions Policy (permpol.c) */
+extern void pp_install(JSContext *ctx, JSRuntime *rt,
+                       JSValue glob, const char *url);
+extern void pp_end_page(void);
+extern void *pp_live_table(int *size);
+extern int pp_allows(const char *feature);
+extern JSValue pp_make_obj(JSContext *ctx, int magic);
+extern int iframe_ensure_loaded(int host);
 extern void tt_end_page(void);
 extern void *tt_live_table(int *size);
 extern JSValue tt_unwrap_html(JSContext *ctx,
@@ -9947,6 +9955,11 @@ static JSValue js_el_request_fullscreen(
     int node;
     (void)argc;
     (void)argv;
+    if (!pp_allows("fullscreen"))
+        return js_promise_done(
+            ctx, 0, "NotAllowedError",
+            "fullscreen blocked by Permissions Policy",
+            JS_UNDEFINED);
     if (!js_el_is_video(ctx, t, &node) ||
         dom_fs_request(node) != 0)
         return js_promise_done(
@@ -9964,6 +9977,11 @@ static JSValue js_el_request_pip(JSContext *ctx,
     JSValue win;
     (void)argc;
     (void)argv;
+    if (!pp_allows("picture-in-picture"))
+        return js_promise_done(
+            ctx, 0, "NotAllowedError",
+            "picture-in-picture blocked by "
+            "Permissions Policy", JS_UNDEFINED);
     if (!js_el_is_video(ctx, t, &node) ||
         dom_pip_request(node) != 0)
         return js_promise_done(
@@ -10445,6 +10463,18 @@ IFRAME_ATTR(allow, "allow")
 IFRAME_ATTR(loading, "loading")
 IFRAME_ATTR(referrer_policy, "referrerpolicy")
 IFRAME_ATTR(scrolling, "scrolling")
+/* PERMPOL-S1: iframe element policy face */
+static JSValue js_el_permissions_policy_get(
+    JSContext *ctx, JSValueConst t)
+{
+    int node, idx;
+    if (!js_el_is_iframe(ctx, t, &node))
+        return JS_UNDEFINED;
+    idx = iframe_ensure_loaded(node);
+    if (idx < 0)
+        return JS_UNDEFINED;
+    return pp_make_obj(ctx, idx + 1);
+}
 static JSValue js_el_get_svg_document(JSContext *ctx,
                                       JSValueConst t,
                                       int argc,
@@ -10514,6 +10544,9 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
                    js_el_referrer_policy_set),
     JS_CGETSET_DEF("scrolling", js_el_scrolling_get,
                    js_el_scrolling_set),
+    JS_CGETSET_DEF("permissionsPolicy",
+                   js_el_permissions_policy_get,
+                   js_noop_set), /* PERMPOL-S1 */
     JS_CFUNC_DEF("getSVGDocument", 0,
                  js_el_get_svg_document),
     JS_CGETSET_DEF("selectedIndex", js_el_selidx_get,
@@ -25824,6 +25857,8 @@ static void js_install_globals(JSContext *ctx)
         /* COOPCOEP-S1: crossOriginIsolated truth,
            SAB exposure gate, window.open proxy */
         coop_install(ctx, g_rt, glob, g_js_url);
+        /* PERMPOL-S1: document.permissionsPolicy */
+        pp_install(ctx, g_rt, glob, g_js_url);
         /* WEBGPU-S1: navigator.gpu + GPU*Usage constants */
         JS_SetPropertyStr(ctx, nav, "gpu",
                           webgpu_make_gpu(ctx));
@@ -27363,6 +27398,7 @@ void js_end_page(void)
         csp_end_page(); /* CSP-S1 */
         tt_end_page(); /* TT-S1 */
         coop_end_page(); /* COOPCOEP-S1 */
+        pp_end_page(); /* PERMPOL-S1 */
         g_js_focus_node = -1;
         JS_FreeContext(g_ctx);
         g_ctx = 0;
@@ -27402,7 +27438,8 @@ void js_end_page(void)
    its live-page id at the discarded page first), then
    puts the foreground page back. */
 #define JS_LIVE_SLOTS 2
-#define JS_LIVE_BLOB (2560 * 1024) /* IFRAME-S1: iframe table overflowed 2048K, tabs2 "live blob too small" (paused fetch never delivered); RECORD-S1: record table (embedded encoders) overflowed 1536K, tabs2 "live blob too small"; HOUDINI-S1: +houdini table overflowed 1280K (tabs2 "live blob too small"); ANIMAPI-S1: anim
+#define JS_LIVE_BLOB (3072 * 1024) /* PERMPOL-S1: permpol table joins */
+#define JS_LIVE_BLOB_OLD (2560 * 1024) /* IFRAME-S1: iframe table overflowed 2048K, tabs2 "live blob too small" (paused fetch never delivered); RECORD-S1: record table (embedded encoders) overflowed 1536K, tabs2 "live blob too small"; HOUDINI-S1: +houdini table overflowed 1280K (tabs2 "live blob too small"); ANIMAPI-S1: anim
                                       tables join */
 struct js_live_ent {
     void *ptr;
@@ -27479,6 +27516,8 @@ static struct js_live_ent js_live_ents[] = {
     { 0, 0 }, /* TT-S1 table, filled at first save */
     { 0, 0 }, /* COOPCOEP-S1 table, filled at first
                  save */
+    { 0, 0 }, /* PERMPOL-S1 table, filled at first
+                 save */
 };
 #define JS_LIVE_NENT \
     (int)(sizeof(js_live_ents) / sizeof(js_live_ents[0]))
@@ -27524,144 +27563,148 @@ static int js_live_total(void)
        webgl -27.) */
     if (!js_live_ents[JS_LIVE_NENT - 1].ptr)
         js_live_ents[JS_LIVE_NENT - 1].ptr =
-            coop_live_table(
+            pp_live_table(
                 &js_live_ents[JS_LIVE_NENT - 1].size);
     if (!js_live_ents[JS_LIVE_NENT - 2].ptr)
         js_live_ents[JS_LIVE_NENT - 2].ptr =
-            tt_live_table(
+            coop_live_table(
                 &js_live_ents[JS_LIVE_NENT - 2].size);
     if (!js_live_ents[JS_LIVE_NENT - 3].ptr)
         js_live_ents[JS_LIVE_NENT - 3].ptr =
-            csp_live_table(
+            tt_live_table(
                 &js_live_ents[JS_LIVE_NENT - 3].size);
     if (!js_live_ents[JS_LIVE_NENT - 4].ptr)
         js_live_ents[JS_LIVE_NENT - 4].ptr =
-            iframe_live_table(
+            csp_live_table(
                 &js_live_ents[JS_LIVE_NENT - 4].size);
     if (!js_live_ents[JS_LIVE_NENT - 5].ptr)
         js_live_ents[JS_LIVE_NENT - 5].ptr =
-            sel_live_table(
+            iframe_live_table(
                 &js_live_ents[JS_LIVE_NENT - 5].size);
     if (!js_live_ents[JS_LIVE_NENT - 6].ptr)
         js_live_ents[JS_LIVE_NENT - 6].ptr =
-            input_live_table(
+            sel_live_table(
                 &js_live_ents[JS_LIVE_NENT - 6].size);
     if (!js_live_ents[JS_LIVE_NENT - 7].ptr)
         js_live_ents[JS_LIVE_NENT - 7].ptr =
-            a11y_live_table(
+            input_live_table(
                 &js_live_ents[JS_LIVE_NENT - 7].size);
     if (!js_live_ents[JS_LIVE_NENT - 8].ptr)
         js_live_ents[JS_LIVE_NENT - 8].ptr =
-            perf_live_table(
+            a11y_live_table(
                 &js_live_ents[JS_LIVE_NENT - 8].size);
     if (!js_live_ents[JS_LIVE_NENT - 9].ptr)
         js_live_ents[JS_LIVE_NENT - 9].ptr =
-            observer_live_table(
+            perf_live_table(
                 &js_live_ents[JS_LIVE_NENT - 9].size);
     if (!js_live_ents[JS_LIVE_NENT - 10].ptr)
         js_live_ents[JS_LIVE_NENT - 10].ptr =
-            shadow_live_table(
+            observer_live_table(
                 &js_live_ents[JS_LIVE_NENT - 10].size);
     if (!js_live_ents[JS_LIVE_NENT - 11].ptr)
         js_live_ents[JS_LIVE_NENT - 11].ptr =
-            nav_live_table(
+            shadow_live_table(
                 &js_live_ents[JS_LIVE_NENT - 11].size);
     if (!js_live_ents[JS_LIVE_NENT - 12].ptr)
         js_live_ents[JS_LIVE_NENT - 12].ptr =
-            sensor_live_table(
+            nav_live_table(
                 &js_live_ents[JS_LIVE_NENT - 12].size);
     if (!js_live_ents[JS_LIVE_NENT - 13].ptr)
         js_live_ents[JS_LIVE_NENT - 13].ptr =
-            bgsync_live_table(
+            sensor_live_table(
                 &js_live_ents[JS_LIVE_NENT - 13].size);
     if (!js_live_ents[JS_LIVE_NENT - 14].ptr)
         js_live_ents[JS_LIVE_NENT - 14].ptr =
-            record_live_table(
+            bgsync_live_table(
                 &js_live_ents[JS_LIVE_NENT - 14].size);
-    if (!js_live_ents[JS_LIVE_NENT - 16].ptr)
-        js_live_ents[JS_LIVE_NENT - 16].ptr =
-            serial_live_table(
-                &js_live_ents[JS_LIVE_NENT - 16].size);
+    if (!js_live_ents[JS_LIVE_NENT - 15].ptr)
+        js_live_ents[JS_LIVE_NENT - 15].ptr =
+            record_live_table(
+                &js_live_ents[JS_LIVE_NENT - 15].size);
     if (!js_live_ents[JS_LIVE_NENT - 17].ptr)
         js_live_ents[JS_LIVE_NENT - 17].ptr =
-            midi_live_table(
+            serial_live_table(
                 &js_live_ents[JS_LIVE_NENT - 17].size);
     if (!js_live_ents[JS_LIVE_NENT - 18].ptr)
         js_live_ents[JS_LIVE_NENT - 18].ptr =
-            speech_live_table(
+            midi_live_table(
                 &js_live_ents[JS_LIVE_NENT - 18].size);
     if (!js_live_ents[JS_LIVE_NENT - 19].ptr)
         js_live_ents[JS_LIVE_NENT - 19].ptr =
-            msession_live_table(
+            speech_live_table(
                 &js_live_ents[JS_LIVE_NENT - 19].size);
     if (!js_live_ents[JS_LIVE_NENT - 20].ptr)
         js_live_ents[JS_LIVE_NENT - 20].ptr =
-            webusb_live_table(
+            msession_live_table(
                 &js_live_ents[JS_LIVE_NENT - 20].size);
     if (!js_live_ents[JS_LIVE_NENT - 21].ptr)
         js_live_ents[JS_LIVE_NENT - 21].ptr =
-            pay_live_table(
+            webusb_live_table(
                 &js_live_ents[JS_LIVE_NENT - 21].size);
     if (!js_live_ents[JS_LIVE_NENT - 22].ptr)
         js_live_ents[JS_LIVE_NENT - 22].ptr =
-            cred_live_table(
+            pay_live_table(
                 &js_live_ents[JS_LIVE_NENT - 22].size);
     if (!js_live_ents[JS_LIVE_NENT - 23].ptr)
         js_live_ents[JS_LIVE_NENT - 23].ptr =
-            clip_live_table(
+            cred_live_table(
                 &js_live_ents[JS_LIVE_NENT - 23].size);
     if (!js_live_ents[JS_LIVE_NENT - 24].ptr)
         js_live_ents[JS_LIVE_NENT - 24].ptr =
-            notif_live_table(
+            clip_live_table(
                 &js_live_ents[JS_LIVE_NENT - 24].size);
     if (!js_live_ents[JS_LIVE_NENT - 25].ptr)
         js_live_ents[JS_LIVE_NENT - 25].ptr =
-            pwa_live_table(
+            notif_live_table(
                 &js_live_ents[JS_LIVE_NENT - 25].size);
     if (!js_live_ents[JS_LIVE_NENT - 26].ptr)
         js_live_ents[JS_LIVE_NENT - 26].ptr =
-            device_live_table(
+            pwa_live_table(
                 &js_live_ents[JS_LIVE_NENT - 26].size);
     if (!js_live_ents[JS_LIVE_NENT - 27].ptr)
         js_live_ents[JS_LIVE_NENT - 27].ptr =
-            xr_live_table(
+            device_live_table(
                 &js_live_ents[JS_LIVE_NENT - 27].size);
     if (!js_live_ents[JS_LIVE_NENT - 28].ptr)
         js_live_ents[JS_LIVE_NENT - 28].ptr =
-            houdini_live_table(
+            xr_live_table(
                 &js_live_ents[JS_LIVE_NENT - 28].size);
     if (!js_live_ents[JS_LIVE_NENT - 29].ptr)
         js_live_ents[JS_LIVE_NENT - 29].ptr =
-            worker_live_table(
+            houdini_live_table(
                 &js_live_ents[JS_LIVE_NENT - 29].size);
     if (!js_live_ents[JS_LIVE_NENT - 30].ptr)
         js_live_ents[JS_LIVE_NENT - 30].ptr =
-            anim_live_table(
+            worker_live_table(
                 &js_live_ents[JS_LIVE_NENT - 30].size);
     if (!js_live_ents[JS_LIVE_NENT - 31].ptr)
         js_live_ents[JS_LIVE_NENT - 31].ptr =
-            waudio_live_table(
+            anim_live_table(
                 &js_live_ents[JS_LIVE_NENT - 31].size);
     if (!js_live_ents[JS_LIVE_NENT - 32].ptr)
         js_live_ents[JS_LIVE_NENT - 32].ptr =
-            webgpu_live_table(
+            waudio_live_table(
                 &js_live_ents[JS_LIVE_NENT - 32].size);
     if (!js_live_ents[JS_LIVE_NENT - 33].ptr)
         js_live_ents[JS_LIVE_NENT - 33].ptr =
-            rtc_evq_table(
+            webgpu_live_table(
                 &js_live_ents[JS_LIVE_NENT - 33].size);
     if (!js_live_ents[JS_LIVE_NENT - 34].ptr)
         js_live_ents[JS_LIVE_NENT - 34].ptr =
-            rtc_live_table(
+            rtc_evq_table(
                 &js_live_ents[JS_LIVE_NENT - 34].size);
     if (!js_live_ents[JS_LIVE_NENT - 35].ptr)
         js_live_ents[JS_LIVE_NENT - 35].ptr =
-            wasm_live_table(
+            rtc_live_table(
                 &js_live_ents[JS_LIVE_NENT - 35].size);
     if (!js_live_ents[JS_LIVE_NENT - 36].ptr)
         js_live_ents[JS_LIVE_NENT - 36].ptr =
-            webgl_live_table(
+            wasm_live_table(
                 &js_live_ents[JS_LIVE_NENT - 36].size);
+    if (!js_live_ents[JS_LIVE_NENT - 37].ptr)
+        js_live_ents[JS_LIVE_NENT - 37].ptr =
+            webgl_live_table(
+                &js_live_ents[JS_LIVE_NENT - 37].size);
     for (i = 0; i < JS_LIVE_NENT; i++) {
         off = (off + 7) & ~7;
         off += js_live_ents[i].size;

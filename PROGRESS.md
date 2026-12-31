@@ -1,130 +1,5 @@
 # Alex Phone OS 进度（自动同步自 CHECKPOINT 尾部，2026-12-31）
 
-- 接线：ui.c 文档头 coop_page_begin 与 csp 并列、子资源事后闸口读
-  g_resp_hdrs（串行/并行/TLS 完成点、poster、音视频 range 后）；jsrun.c
-  tt_install 后 coop_install、fetch no-cors 双路闸口、live 表尾追加
-  coop 条目（34 个 fill 偏移 +1 程序核验）；iframe.c 闸口在
-  frame-ancestors 前；worker.c 脚本闸口；build.sh coopcoep.o。
-  tools/web-proxy.py _relay 新增转发 COOP/COOP-RO/COEP/COEP-RO/CORP/
-  Reporting-Endpoints/Report-To（丢头同病第四次，宿主冒烟实证）。
-- 夹具 tools/web-test-site.py ROUTE_HEADERS＋/xiso* 端点（双 origin
-  127.0.0.1/localhost:8130 经 proxy 8126）；ui-drive coopcoep 模式单 boot
-  逐页腿＋串口 marker＋site 日志 cookie 证据＋demo 点按绿盒。
-
-**验收逐腿**：/xiso.html 11 腿（not-isolated/sab-absent/atomics-present/
-wasm-shared-blocked/opener-null/open-same/reuse/cross-kept/noopener-null/
-noreferrer-null/close）、/xiso-iso.html 18 腿（isolated/sab 64/8/7/7/8/
-atomics-wait not-equal/timed-out/TypeError/wasm-shared 65536 instanceof/
-script-blocked/script-corp/style-corp rgb(255,0,0)/frame-same-isolated/
-frame-blocked/frame-coep-isolated/frame-corp-not-isolated/popup-severed
-SecurityError/popup-same-kept/worker-isolated [true,"function"]/
-fetch-nocors-blocked TypeError/fetch-nocors-corp opaque/fetch-cors-acao/
-reports count=7；串口 policy isolated=1、COEP blocked
-style/image/script/iframe/fetch、CORP blocked corp-so、COOP severed、
-report-sent type=coep/coop status=200）、/xiso-cred.html 4 腿＋site 日志
-xiso-echo-cookie 无 xisoc=（credentialless cookie 省略实证）、
-/xiso-ro.html 5 腿、/xiso-allowpop.html 3 腿、/xiso-corp.html 1 腿＋CORP
-blocked corp-so/corp-ss、demo 点按 DEMO xiso=ok 绿盒。coopcoep 模式
-rc=0（批内亦 PASS 218s）。
-
-**回归与门禁**：168 模式（167 驱动含新 coopcoep＋default）批跑
-141 驱动 PASS＋12 环境单列＋14 FAIL；14 FAIL 单跑逐个裁定全 PASS
-（conn/jsdom/jsfetch/jsfetch2/jsnet/nettiles/par/sattiles/tabs2/tlspar/
-cred/stream/a11y/input，日志在 state/coopcoep-s1/adjudicate-*.log；
-批内 site/proxy 日志类签名簇、单跑全过，批污染）→**155 驱动 PASS＋12
-环境单列、零未解释 FAIL**（含 default 156 PASS）。环境单列：css3/4/6/7/9
-openbsd extcss、css5 example、css8/flexprobe/table wikipedia、https
-status -2、ime search marker、search status -2。VM 三度换代（工具链
-清华源整行换源恢复 qemu-system-arm/gcc-aarch64/dtc/ipxe-qemu、还原源、
-QEMU 8.2.2/gcc 13.3.0 核验），回归凭 regress.json 断点续跑、全程同一
-构建。门禁全过（state/coopcoep-s1/gates.txt）：默认构建 MD5 恒
-07ff86acf3959c10ec7373ac93488b9a、run-shell.sh 带 logfile 真跑与 s8
-基线 diff 零、字库 MD5 ce9d3ff55674695d9c436a55e7111f0c 不变零新字、
-无 aarch64 QEMU 残留、longos-419 未动；UI 封存构建 43,416,800 B／MD5
-4122369b6f80a91e673eebe43b13319d，盘上 Image 即封存构建，存
-state/coopcoep-s1/Image-coopcoep-s1-final。演示视频
-results/demo-coopcoep-s1.mp4（70 秒，封存构建脚本化真屏实录，关键帧
-目检绿盒＋DEMO xiso=ok 日志）。
-
-**残余明标**：弹窗文档不真加载/不新开标签（WindowProxy 形、切断判定只用
-opener 页策略＋目标 origin、弹窗自身 COOP 不可知）；COOP 导航切断只报告
-不执行；多头首个获胜；Report-To JSON 子集（首 group 首 url）；同站末两段
-近似无公共后缀表；credentialless 下 CORP 仍执法；cap 4 端点/16 报告/
-8 弹窗；font/SW 脚本未 gate；动态 script 无执行路径（既有残余）；
-Atomics 单 agent（wait 不真阻塞、notify 恒 0）；SAB 原型继承
-ArrayBuffer.prototype（与规范不符明标）。**无新包**（商店仍 23 包、
-邮箱 mail 1.4）。
-**浏览器面：跨源隔离（COOP/COEP/CORP）子集落地，PNA 仍未做。**
-
-## PNA-S1 Private Network Access 子集（2026-12-31 收官）
-
-**范围**：地址空间分类 public/private/local、公网→私有/本地
-fetch/XHR 预检（Access-Control-Request-Private-Network /
-Allow-Private-Network）、targetAddressSpace、iframe
-allow="private-network-access" 联动、子资源预抓取闸口；
-残余明标。只进 BUILD_UI。
-
-**实现**：
-- 新 pna.c/h（分类＋页面空间＋子资源闸口＋响应头 opt-in
-  检查，宿主单测 29 例全过）：127/8、0/8、::1、localhost、
-  *.localhost=local；10/8、172.16/12、192.168/16、
-  169.254/16、100.64/10、fc00::/7、fe80::/10、*.local=
-  private；其余主机名/IP=public；非 http(s)/ws(s)=unknown
-  不 gate。按 URL host 分类不按 DNS 结果（明标）。
-- jsrun.c：cors_plan 增 pna（目标比页面更私密且 mode 非
-  same-origin 时强制预检，simple/no-cors 亦然；XHR 同路），
-  预检带 ACRPN: true，答案须 ACAPN: true 否则 actual 永不
-  发送 TypeError；预检缓存带 pna 位（非 PNA 答案不覆盖
-  PNA 请求）；forbidden 表加 ACRPN 防伪造；
-  targetAddressSpace 解析（unknown/public/private/local，
-  非法 TypeError）、Request 属性/继承/clone、声明与实际
-  空间不一致 fetch 入队前 reject（子集口径明标）；
-  WebSocket 到更私密空间异步 error/close 1006 拒绝
-  （无预检，明标）。
-- ui.c：pna_page_begin 与 coop 并列安装（文档＋错误页）；
-  img/script/style/@import/media/poster 预抓取闸口紧邻
-  CSP 闸口，阻断打 PNA blocked marker 且 wire 零请求。
-- iframe.c：更私密 frame 须 allow token（无则抓取前阻断）
-  ＋子文档响应 ACAPN（无则抓取后阻断不呈现）；
-  srcdoc/about:blank/data: 不 gate。无完整 Permissions
-  Policy API（明标）。
-- 夹具：proxy :8130 别名主机 plumbing（93.184.216.34
-  public / 192.168.1.50 private / 10.0.0.5，改写上游
-  127.0.0.1 保 Host 头，真 80/443 不受影响，明标）；
-  site /pna.html、/pna-private.html、/pna-local.html、
-  /pna-demo.html＋/pna-* 端点（wire 日志 host/origin/
-  acrpn）；ui-drive pna 模式单 boot 逐页腿＋串口＋wire
-  11 项＋demo 点按。
-
-**验收逐腿**：public 页 21 腿全过（embed script/style 阻断 wire 零请求＋
-同源放行；iframe 三帧仅 allow token＋ACAPN 头一帧
-postMessage msgs=1，无 token 抓取前阻断、有 token 无头
-抓取后阻断；fetch priv/local 预检带 ACRPN 放行、
-noallow 预检无 ACAPN reject 且 actual 零命中、预检缓存
-OPTIONS 恰 1 次两次命中、no-cors opaque 放行/reject、
-XHR 放行/onerror；targetAddressSpace match 放行、
-mismatch reject、bogus TypeError、Request 属性＋fetch
-继承；WebSocket 私有 error/close 1006），private 页 4 腿
-（img 同空间放行、local img 阻断、fetch local 预检放行、
-fetch public 无预检 acao 零预检）、local 页 4 腿（img
-私有放行、fetch 三向放行），wire 11 项全过（预检
-acrpn=true、noallow actual 零命中、私有 img 仅 local 页
-命中 1 次、私有 script/style 零请求、child-allow 恰 1
-次、child 私有 host 恰 2 次、local child 零命中），
-demo 点按绿盒。串口 marker 齐（page space 三档、PNA
-blocked img/script/style/iframe×2/websocket、pna
-preflight ok/blocked、tas-mismatch）。证据
-logs/parallel-pna-{serial,proxy,site}.log、
-results/parallel-pna-{page,demo,scan}.png。交叉模式
-cors/csp/iframe/coopcoep/tt/web 单跑全过。
-
-**回归与门禁**：169 模式（168 驱动含新增 pna＋default 门禁）回归
-**155 驱动 PASS＋13 环境单列、零未解释 FAIL**（含
-default 156 PASS）。批跑 150 PASS＋12 ENV＋6 FAIL，批
-FAIL 单跑裁定：conn/mail3/sec/nettiles/http2 单跑全
-PASS（批污染/时序，mail3 body 截断、nettiles z7 28/55、
-http2 h2-api 缺失均单跑复原），https 单跑 status -2
-为已知出口环境签名（批内 status -1 同族）转 ENV；13
 ENV 签名：css3/4/6/7/9 openbsd extcss、css5 example、
 css8/flexprobe/table wikipedia、ime search marker、
 sattiles 40/50、search proxy 未起、https status -2。
@@ -150,3 +25,128 @@ font 本就不抓取、SW 脚本未 gate；targetAddressSpace
 API；WebSocket 无预检直接拒绝。**无新包**（商店仍
 23 包、邮箱 mail 1.4）。
 **浏览器面：Private Network Access 子集落地。**
+
+## PERMPOL-S1 Permissions Policy 子集（2026-12-31 收官）
+
+PNA-S1 残余「iframe allow 只做 private-network-access
+token、无 permissionsPolicy API」销账。只进 BUILD_UI：
+新 `arm64-p1/permpol.c/h`（约 950 行）＋ui.c 页面安装
+（pp_page_begin 与 csp/coop/pna 并列、文档响应头）＋
+jsrun.c 接线（pp_install 在 coop_install 后、
+pp_end_page、live 表尾追加 PERMPOL 条目且全部填充
+偏移逐项 +1 程序化核对、live blob 2560K→3072K、
+iframe 元素 permissionsPolicy getter、全屏/PiP 闸口）
+＋iframe.c（pp_frame_begin 在 load_frame 尾、子脚本
+前；子 document permissionsPolicy；iframe_cur_frame
+导出供闸口判当前文档；iframe_ensure_loaded 供元素面
+首次访问触发加载——元素面首跑全假定罪：父脚本在
+tick scan 加载子帧前读元素面、策略未装，与
+contentWindow 同口径首次访问加载修复）＋各功能
+模块闸口（record/device/pay/webusb/serial/midi/
+clip/sensor/xr/cred/speech 各一至三处 pp_allows）
+＋build.sh permpol.o＋web-proxy.py 转发
+Permissions-Policy/Report-Only/Feature-Policy 头
+（白名单丢头第五度定罪同 CSP/CORS/COOPCOEP/PNA）
+＋夹具 /permpol*.html＋ui-drive permpol 模式。
+longos-419 只读未动，字库零新字。
+
+**实现**：38 功能表（accelerometer 至
+xr-spatial-tracking，默认 self，autoplay/gamepad/
+picture-in-picture/attribution-reporting/
+browsing-topics 默认 *，Chrome 形）；Permissions-
+Policy 头指令 feature=(allowlist)/feature=*/feature=()
+（self/星号/带引号 origin 解析、未知指令忽略、
+不可解析 origin 丢弃、allowlist 上限 4 origin）；
+legacy Feature-Policy 头（分号、'self'/'none'/星号，
+PP 头同名指令覆盖）；Permissions-Policy-Report-Only
+不执法、allowsFeature 命中 would-block 打串口
+marker（无 Reporting API body 明标）；iframe allow
+属性委托（裸 feature=src origin、allowlist 形
+self/src/星号/'none'/origin、allowfullscreen 旧式
+fullscreen 星号）；子帧有效策略＝委托 ∩ 子文档头
+策略，同源子帧无 allow 继承父策略、跨源无 allow
+默认 self 功能全阻断而默认星号功能放行、srcdoc/
+about:blank 继承父 origin 与策略再被 allow 收窄、
+sandbox 无 allow-same-origin 子帧 origin null 全
+阻断；document.permissionsPolicy（顶层＋子文档）与
+iframe 元素 permissionsPolicy 三面同源
+allowsFeature（含 origin 参数）/features/
+allowedFeatures/getAllowlistForFeature，未知功能
+allowsFeature 回 false。闸口与既有权限仓联动：
+getUserMedia camera/microphone（提示对话框前
+NotAllowedError）、geolocation get/watch（error
+code 1）、battery、screen-wake-lock、PaymentRequest
+.show、usb/bluetooth/nfc、serial/hid、midi、
+clipboard read/write、web-share、Generic Sensor
+start（error 事件 NotAllowedError）、xr
+requestSession、WebAuthn get/create
+（publickey-credentials-get/create）、speech
+recognition（error not-allowed）、fullscreen/
+picture-in-picture、navigator.permissions.query
+对策略阻断名回 denied（仓状态不变、放行名照旧
+反映真实仓）；阻断打串口 PERMPOL blocked
+feature=<名> marker，页面/子帧策略打 PERMPOL
+policy/frame marker。子帧脚本闸口按子帧策略判
+（iframe_cur_frame），父页脚本按顶层策略。
+
+**验收逐腿**：/permpol.html 35 腿全过（API 面/
+features 38/allowedFeatures 含 mic geo 不含
+camera payment/allowsFeature self 与 origin 参数
+三向/未知 false/getAllowlist 空/双 origin/星号；
+gum camera、battery、wakelock、payment、usb、
+bluetooth、nfc、serial、hid、clipboard-write、
+share、sensor、xr、cred get/create 逐一
+NotAllowedError 阻断，geo 定位、midi、fullscreen、
+PiP 放行，perm query camera/clipboard-write
+denied 而 geo granted）；/permpol-block.html 10 腿
+（mic/geo/fullscreen/PiP/clipboard-read 阻断、
+geo get+watch code 1、gum mic、speech
+not-allowed、perm query geo denied、camera 默认
+放行）；/permpol-legacy.html 4 腿（Feature-Policy
+camera 'none'/geo 'self'/payment 星号＋gum 阻断）；
+/permpol-ro.html 2 腿＋report-only marker；
+/permpol-frames.html 9 腿＋子帧串口逐帧
+（same cam=1 geo=1 继承、cross cam=0 geo=0
+pip=1、allow cam=1 geo=1 mic=0、none cam=0
+geo=1、hdr cam=1 fs=0 子头收窄、afs fs=1；
+子帧 geo same/allow fix、cross err1；元素面与
+子文档面一致）；demo 点按绿盒。证据
+logs/parallel-permpol-{serial,proxy,site}.log、
+results/parallel-permpol-{page,demo,scan}.png。
+
+**回归与门禁**：170 模式（169 驱动含新增 permpol＋
+default 门禁）回归批跑 155 PASS＋12 ENV＋2 FAIL，
+批 FAIL 单跑裁定 forms/http2 均 PASS（批污染/时序，
+http2 flow-echo 缺失单跑复原），裁定后 **157 驱动
+PASS＋12 环境单列、零未解释 FAIL**（含 default
+158 PASS）。12 ENV 签名：css3/4/6/7/9 openbsd
+extcss、css5 example、css8/flexprobe/table
+wikipedia、ime search marker、search proxy 未起、
+https status -2（sattiles/nettiles 本轮 PASS）。
+回归跨 VM 四度换代凭 regress.json 断点续跑、工具链
+按清华源整行换 URIs 恢复后还原，Image MD5 全程不变
+同一构建。门禁全过：默认构建 MD5
+`07ff86acf3959c10ec7373ac93488b9a` 不变、run-shell 与
+s8 diff 零、字库 MD5 未动零新字、无 aarch64 QEMU
+残留、longos-419 未动。UI 封存构建 43,438,016 B／
+MD5 `cb1c1ccb1b04086b35a1c970931fd5d1`（门禁重建与
+回归构建一致），存 state/permpol-s1/
+Image-permpol-s1-final，盘上 Image 为封存构建。
+演示视频 results/demo-permpol-s1.mp4（70 秒，封存
+构建录制，关键帧目检绿盒＋DEMO permpol=ok＋子帧
+cam=0 geo=0 pip=1）。
+
+**残余明标**：allowlist 上限 4 origin、未知指令
+忽略、不可解析 origin 丢弃；report-only 只打
+marker 无 Reporting API body；autoplay/
+display-capture/encrypted-media/storage-access/
+local-fonts/idle-detection/window-management/
+speaker-selection/compute-pressure/sync-xhr 只
+列名可查无闸口（无对应 API 面或 play() 非
+autoplay）；worker realm 无 permissionsPolicy 面、
+其功能调用不 gate（CORS 先例）；嵌套 iframe 按
+顶层策略委托（iframe.c 父模型）；父头显式
+feature=星号 时跨源子帧无 allow 仍阻断（委托须
+allow 属性、默认星号功能除外，规范口径）。
+**无新包**（商店仍 23 包、邮箱 mail 1.4）。
+**浏览器面：Permissions Policy 子集落地。**

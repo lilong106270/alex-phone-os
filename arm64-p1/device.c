@@ -95,6 +95,7 @@ struct dev_watch {
     JSValue ok, err;
     u64 last_fire;
     int high;
+    int blocked; /* PERMPOL-S1 policy gate */
 };
 struct dev_pend {
     int active;
@@ -486,6 +487,7 @@ static int dev_geo_options(JSContext *ctx, int argc,
     }
     return 0;
 }
+extern int pp_allows(const char *feature); /* PERMPOL-S1 */
 static JSValue dev_geo_get(JSContext *ctx,
                            JSValueConst this_val, int argc,
                            JSValueConst *argv)
@@ -510,6 +512,7 @@ static JSValue dev_geo_get(JSContext *ctx,
         p->due = js_host_millis() + 50;
         p->high = high;
         p->code = !g_dev.secure ? 1
+                  : !pp_allows("geolocation") ? 1
                   : timeout == 0 ? 3 : 0;
         dev_marker("geo-get", p->code, high);
         return JS_UNDEFINED;
@@ -541,6 +544,7 @@ static JSValue dev_geo_watch(JSContext *ctx,
             ? JS_DupValue(ctx, argv[1]) : JS_UNDEFINED;
         w->last_fire = 0;
         w->high = high;
+        w->blocked = !pp_allows("geolocation");
         dev_marker("geo-watch", w->id, high);
         return JS_NewInt32(ctx, w->id);
     }
@@ -602,6 +606,10 @@ static JSValue dev_get_battery(JSContext *ctx,
                                JSValueConst *argv)
 {
     (void)this_val; (void)argc; (void)argv;
+    if (!pp_allows("battery"))
+        return dev_reject_dom(
+            ctx, "NotAllowedError",
+            "battery blocked by Permissions Policy");
     if (JS_IsUndefined(g_dev.battery)) {
         JSValue b = JS_NewObject(ctx);
         JS_SetPropertyStr(
@@ -838,6 +846,11 @@ static JSValue dev_wakelock_request(JSContext *ctx,
         return dev_reject_dom(
             ctx, "NotAllowedError",
             "wake lock requires a secure context");
+    if (!pp_allows("screen-wake-lock"))
+        return dev_reject_dom(
+            ctx, "NotAllowedError",
+            "screen-wake-lock blocked by Permissions "
+            "Policy");
     for (i = 0; i < DEV_MAX_SENTINEL; i++) {
         struct dev_sentinel *s = &g_dev.sentinel[i];
         JSValue v;
@@ -1019,6 +1032,11 @@ static JSValue dev_perm_query(JSContext *ctx,
                         "periodic-background-sync"))
                 state = g_dev.secure ? "granted"
                                      : "denied";
+            /* PERMPOL-S1: a policy-blocked feature
+               reports denied whatever the store says
+               (names that are also policy features) */
+            if (!pp_allows(name))
+                state = "denied";
             st = JS_NewObject(ctx);
             dev_set_str(ctx, st, "name", name);
             dev_set_str(ctx, st, "state", state);
@@ -1150,7 +1168,7 @@ void device_tick(void)
         if (w->last_fire && now - w->last_fire < 2000)
             continue;
         w->last_fire = now;
-        if (!g_dev.secure) {
+        if (!g_dev.secure || w->blocked) {
             if (!JS_IsUndefined(w->err)) {
                 dev_job_push(&d, JOB_GEO_ERR, w->err,
                              JS_UNDEFINED, 0);

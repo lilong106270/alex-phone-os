@@ -83,6 +83,8 @@
 #include "csp.h" /* CSP-S1 */
 #include "coopcoep.h" /* COOPCOEP-S1 */
 #include "pna.h" /* PNA-S1 */
+#include "permpol.h" /* PERMPOL-S1 */
+extern JSValue pp_make_obj(JSContext *ctx, int magic);
 extern void ui_ck_suppress_set(int v);
 
 typedef unsigned long long u64;
@@ -690,6 +692,21 @@ static void dispatch_messages(void)
 }
 
 /* ---------- child window / document / location ---- */
+/* PERMPOL-S1: which frame's script is running
+   (-1 = top page), and host node -> frame idx */
+int iframe_cur_frame(void)
+{
+    return g_if.cur_frame;
+}
+int iframe_idx_of_host(int host)
+{
+    int i;
+    for (i = 0; i < g_if.nfr; i++)
+        if (g_if.fr[i].host == host)
+            return i;
+    return -1;
+}
+
 static int find_frame_by_host(int host)
 {
     int i;
@@ -1806,6 +1823,10 @@ static void build_frame_objects(int idx)
     set_prop(ctx, doc, "referrer",
              JS_NewString(ctx, g_if.page_url));
     set_prop(ctx, doc, "onmessage", JS_NULL);
+    /* PERMPOL-S1: child document policy face; the
+       object reads live state by frame index */
+    set_prop(ctx, doc, "permissionsPolicy",
+             pp_make_obj(ctx, idx + 1));
 }
 
 static int ensure_frame(int host)
@@ -2376,6 +2397,24 @@ frame_done:
     if ((flags & FRAME_F_SANDBOXED) &&
         !(flags & FRAME_F_SAME_ORIGIN))
         scopy(F->origin, "null", (int)sizeof F->origin);
+    /* PERMPOL-S1: the child's effective policy
+       (parent delegation through allow /
+       allowfullscreen, intersected with the child
+       header policy) installs before its scripts */
+    {
+        static char allowv[512];
+        int afs = dom_has_attr(host, "allowfullscreen");
+        if (dom_get_attr(host, "allow", allowv,
+                         (int)sizeof allowv) < 0)
+            allowv[0] = 0;
+        pp_frame_begin(
+            idx,
+            ((flags & FRAME_F_SANDBOXED) &&
+             !(flags & FRAME_F_SAME_ORIGIN))
+                ? "null" : F->url,
+            allowv, afs, child_hdrs, child_hlen,
+            inherit_origin);
+    }
     dom_html_set(root, html ? html : "");
     free(html);
     F->loaded = 1;
@@ -2796,6 +2835,21 @@ void iframe_dispatch_exit(void)
 }
 
 /* ---------- element-facing API (jsrun.c) ---------- */
+/* PERMPOL-S1: element policy face needs the frame
+   loaded (policy installs in load_frame), same
+   first-access load as contentWindow */
+int iframe_ensure_loaded(int host)
+{
+    int idx = ensure_frame(host);
+    if (idx < 0)
+        return -1;
+    if (!g_if.fr[idx].loaded && dom_is_connected(host)) {
+        frame_key(host, g_if.fr[idx].last_key,
+                  (int)sizeof g_if.fr[idx].last_key);
+        load_frame(idx, 0, "GET", 0, 0);
+    }
+    return idx;
+}
 JSValue iframe_content_window(JSContext *ctx, int host)
 {
     int idx = ensure_frame(host);

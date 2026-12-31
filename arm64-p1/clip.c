@@ -401,6 +401,7 @@ static int clip_check_secure(JSContext *ctx, JSValue *err)
                        "context");
     return 0;
 }
+extern int pp_allows(const char *feature); /* PERMPOL-S1 */
 static JSValue clip_write_text(JSContext *ctx,
                                JSValueConst t, int argc,
                                JSValueConst *argv)
@@ -412,6 +413,11 @@ static JSValue clip_write_text(JSContext *ctx,
     (void)t;
     if (!clip_check_secure(ctx, &err))
         return err;
+    if (!pp_allows("clipboard-write"))
+        return clip_reject(
+            ctx, "NotAllowedError",
+            "clipboard-write blocked by Permissions "
+            "Policy");
     if (argc < 1)
         return clip_reject(ctx, "TypeError",
                            "text required");
@@ -438,6 +444,11 @@ static JSValue clip_write(JSContext *ctx, JSValueConst t,
     (void)t;
     if (!clip_check_secure(ctx, &err))
         return err;
+    if (!pp_allows("clipboard-write"))
+        return clip_reject(
+            ctx, "NotAllowedError",
+            "clipboard-write blocked by Permissions "
+            "Policy");
     if (argc < 1 || !JS_IsArray(ctx, argv[0]))
         return clip_reject(ctx, "TypeError",
                            "array of ClipboardItem "
@@ -563,6 +574,11 @@ static JSValue clip_read_common(JSContext *ctx, int kind)
     int perm;
     if (!clip_check_secure(ctx, &err))
         return err;
+    if (!pp_allows("clipboard-read"))
+        return clip_reject(
+            ctx, "NotAllowedError",
+            "clipboard-read blocked by Permissions "
+            "Policy");
     perm = clip_host_read_perm(g_clip.origin);
     if (perm == 1) {
         clip_marker(kind == 1 ? "readText" : "read", 1);
@@ -813,6 +829,10 @@ static JSValue clip_share(JSContext *ctx, JSValueConst t,
         return clip_reject(ctx, "NotAllowedError",
                            "share requires a secure "
                            "context");
+    if (!pp_allows("web-share"))
+        return clip_reject(
+            ctx, "NotAllowedError",
+            "web-share blocked by Permissions Policy");
     if (argc < 1 || share_parse(ctx, argv[0], &d) != 0 ||
         !share_valid(&d))
         return clip_reject(

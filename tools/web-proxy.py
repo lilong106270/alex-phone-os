@@ -623,6 +623,15 @@ class Handler(BaseHTTPRequestHandler):
                   "report-to"):
             if k in hdrs:
                 self.send_header(k, hdrs[k])
+        # PERMPOL-S1: Permissions Policy headers ride
+        # along - dropping them here would silently
+        # disarm the policy on the http path (https
+        # terminates in the guest), the CSP-S1 shape
+        for k in ("permissions-policy",
+                  "permissions-policy-report-only",
+                  "feature-policy"):
+            if k in hdrs:
+                self.send_header(k, hdrs[k])
         # CORS-S1: CORS answer headers ride along -
         # dropping them here would silently disarm CORS
         # on the http path (https terminates in the

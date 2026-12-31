@@ -974,6 +974,7 @@ static JSValue over_reject(JSContext *ctx,
     set_str(ctx, e, "constraint", constraint);
     return rc_promise(ctx, e, 1);
 }
+extern int pp_allows(const char *feature); /* PERMPOL-S1 */
 static JSValue dev_get_user_media(JSContext *ctx,
                                   JSValueConst this_val,
                                   int argc,
@@ -1040,6 +1041,15 @@ static JSValue dev_get_user_media(JSContext *ctx,
     if (!want_v && !want_a)
         return rc_reject(ctx, "TypeError",
                          "at least one of audio/video");
+    /* PERMPOL-S1: policy gate before any prompt */
+    if (want_v && !pp_allows("camera"))
+        return rc_reject(
+            ctx, "NotAllowedError",
+            "camera blocked by Permissions Policy");
+    if (want_a && !pp_allows("microphone"))
+        return rc_reject(
+            ctx, "NotAllowedError",
+            "microphone blocked by Permissions Policy");
     if (g_rc.pend_stage)
         return rc_reject(ctx, "AbortError",
                          "getUserMedia already pending");

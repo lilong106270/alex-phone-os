@@ -929,6 +929,7 @@ static const JSCFunctionListEntry access_proto[] = {
     JS_CFUNC_DEF("addEventListener", 2, access_add),
     JS_CFUNC_DEF("removeEventListener", 2, access_remove),
 };
+extern int pp_allows(const char *feature); /* PERMPOL-S1 */
 static JSValue nav_request_midi(JSContext *ctx,
                                 JSValueConst this_val,
                                 int argc,
@@ -942,6 +943,10 @@ static JSValue nav_request_midi(JSContext *ctx,
         sysex = JS_ToBool(ctx, v);
         JS_FreeValue(ctx, v);
     }
+    if (!pp_allows("midi"))
+        return md_reject(
+            ctx, "NotAllowedError",
+            "midi blocked by Permissions Policy");
     if (!g_md.secure) {
         md_marker("access-insecure", sysex);
         return md_reject(ctx, "NotAllowedError",

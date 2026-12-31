@@ -982,6 +982,7 @@ static JSValue cred_do_create(JSContext *ctx)
     cred_marker("pk-create", p->attest_len);
     return cred_pk_make(ctx, p);
 }
+extern int pp_allows(const char *feature); /* PERMPOL-S1 */
 static JSValue cred_create(JSContext *ctx, JSValueConst t,
                            int argc, JSValueConst *argv)
 {
@@ -1005,6 +1006,13 @@ static JSValue cred_create(JSContext *ctx, JSValueConst t,
         JS_FreeValue(ctx, pk);
         return cred_reject(ctx, "NotSupportedError",
                            "only publicKey create");
+    }
+    if (!pp_allows("publickey-credentials-create")) {
+        JS_FreeValue(ctx, pk);
+        return cred_reject(
+            ctx, "NotAllowedError",
+            "publickey-credentials-create blocked by "
+            "Permissions Policy");
     }
     /* challenge */
     {
@@ -1220,6 +1228,14 @@ static JSValue cred_get(JSContext *ctx, JSValueConst t,
     get_str(ctx, argv[0], "mediation", mediation,
             sizeof mediation);
     pk = JS_GetPropertyStr(ctx, argv[0], "publicKey");
+    if (JS_IsObject(pk) &&
+        !pp_allows("publickey-credentials-get")) {
+        JS_FreeValue(ctx, pk);
+        return cred_reject(
+            ctx, "NotAllowedError",
+            "publickey-credentials-get blocked by "
+            "Permissions Policy");
+    }
     if (JS_IsObject(pk)) {
         char rp_id[256] = "";
         JSValue ch = JS_GetPropertyStr(ctx, pk, "challenge");

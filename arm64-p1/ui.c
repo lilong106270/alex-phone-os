@@ -25,6 +25,7 @@ typedef unsigned long u64;
 #include "csp.h" /* CSP-S1 */
 #include "coopcoep.h" /* COOPCOEP-S1 */
 #include "pna.h" /* PNA-S1 */
+#include "permpol.h" /* PERMPOL-S1 */
 
 #define UI_W 1080
 #define UI_H 2400
@@ -71436,6 +71437,9 @@ static void web_load_m(const char *url, int method,
                         g_resp_hdrs_len);
         /* PNA-S1: page address space installs too */
         pna_page_begin(cur);
+        /* PERMPOL-S1: Permissions Policy installs too */
+        pp_page_begin(cur, g_resp_hdrs,
+                      g_resp_hdrs_len);
         web_parse(g_http_body, g_http_len);
         /* CSS-S3: fetch external stylesheets and re-lay the
            page out with their rules in document order */
@@ -71638,6 +71642,7 @@ static void web_load_m(const char *url, int method,
         csp_page_begin(cur, "", 0);
         coop_page_begin(cur, "", 0);
         pna_page_begin(cur);
+        pp_page_begin(cur, "", 0); /* PERMPOL-S1 */
         web_set_err_status(st);
     } else if (st == -2) {
         /* TLS-S1: honest per-class failure text (the

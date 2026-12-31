@@ -53524,6 +53524,322 @@ def main_coopcoep():
 
 
 
+def main_permpol():
+    """PERMPOL-S1: Permissions Policy subset.
+
+    Single boot, proxy :8126 + site :8130, fresh disk.
+    Parent origin http://127.0.0.1:8130, cross-origin
+    child http://localhost:8130 (both secure).
+    /permpol.html header blocks camera/payment/usb/
+    bluetooth/nfc/serial/hid/battery/wake-lock/
+    clipboard-write/web-share/accelerometer/xr/
+    publickey-credentials-*, allows microphone/
+    fullscreen self, geolocation self+cross, midi *:
+    document.permissionsPolicy face (allowsFeature
+    incl. origin argument, features, allowedFeatures,
+    getAllowlistForFeature), every gate rejects
+    NotAllowedError, geo/midi/fullscreen/PiP run,
+    permissions.query reports denied for blocked
+    names and granted for allowed geo.
+    /permpol-block.html: microphone/geolocation/
+    fullscreen/picture-in-picture/clipboard-read
+    blocked - geo error code 1 (get + watch), gum
+    mic, speech recognition not-allowed, fullscreen/
+    PiP/clipboard-read reject.
+    /permpol-legacy.html: Feature-Policy header.
+    /permpol-ro.html: report-only does not enforce,
+    serial marker records the would-block.
+    /permpol-frames.html: same-origin inherit,
+    cross-origin no-allow blocked (default-* PiP
+    still allowed), allow delegation, allow 'none'/*,
+    child header narrowing, allowfullscreen, element
+    + child document policy faces, child geo fix/err.
+    /permpol-demo.html tap runs the checks.
+    Evidence: logs/parallel-permpol-serial.log,
+    results/parallel-permpol-{page,demo}.png.
+    """
+    tag = "parallel-permpol"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "permpol-s1",
+                        "permpol-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=90):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+        from PIL import Image
+        return Image.open(os.path.join(
+            RESULTS, f"{name}.png")).convert("RGB")
+
+    def find_colour(img, rgb, tol=28, y0=380, y1=2350):
+        hits = []
+        for y in range(y0, y1, 6):
+            for x in range(40, 1040, 12):
+                r, g, b = img.getpixel((x, y))
+                if abs(r - rgb[0]) < tol and \
+                        abs(g - rgb[1]) < tol and \
+                        abs(b - rgb[2]) < tol:
+                    hits.append((x, y))
+        return hits
+
+    def tap_colour(rgb, what, scrolls=5):
+        for attempt in range(scrolls + 1):
+            img = shot("parallel-permpol-scan")
+            hits = find_colour(img, rgb)
+            if hits:
+                top = min(y for _, y in hits)
+                cluster = [(x, y) for x, y in hits
+                           if y < top + 90]
+                cx = sum(h[0] for h in cluster) // \
+                    len(cluster)
+                cy = sum(h[1] for h in cluster) // \
+                    len(cluster)
+                qmp.tap(cx, cy)
+                return (cx, cy)
+            if attempt < scrolls:
+                qmp.drag(540, 1800, 540, 800)
+                time.sleep(0.6)
+        raise RuntimeError(f"{what} colour {rgb} not found")
+
+    def page(typed, title, prefix, wants, serial=()):
+        off = nav(typed, title)
+        for w in wants:
+            if not wait_marker(
+                    off, f"UI JS log {prefix} {w}=ok", 90):
+                chunk = log_from(off)
+                fails = [ln for ln in chunk.splitlines()
+                         if f"UI JS log {prefix} " in ln]
+                raise RuntimeError(
+                    f"{prefix} {w}=ok missing: {fails}")
+        if not wait_marker(
+                off, f"UI JS log {prefix} done=ok", 60):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if prefix in ln or "PERMPOL" in ln]
+            raise RuntimeError(
+                f"{prefix} done missing: {fails[-14:]}")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if f"UI JS log {prefix} " in ln
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{prefix} failures: {fails}")
+        for needle in serial:
+            if needle not in chunk:
+                raise RuntimeError(
+                    f"{prefix} serial missing {needle!r}")
+        steps.append(f"{typed} {len(wants)} legs ok")
+        return off
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        steps.append("boot ok")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        page("127.0.0.1:8130/permpol.html",
+             "PermPol Fixture", "PP",
+             ["api-present", "features-list",
+              "allowed-features", "allows-camera-false",
+              "allows-mic-true", "allows-geo-self",
+              "allows-geo-cross-arg",
+              "allows-geo-other-false",
+              "allows-midi-star", "allows-unknown-false",
+              "allowlist-camera-empty", "allowlist-geo",
+              "allowlist-midi-star",
+              "gum-camera-blocked", "geo-ok",
+              "battery-blocked", "wakelock-blocked",
+              "payment-blocked", "usb-blocked",
+              "bluetooth-blocked", "nfc-blocked",
+              "serial-blocked", "hid-blocked", "midi-ok",
+              "clipboard-write-blocked", "share-blocked",
+              "sensor-blocked", "xr-blocked",
+              "cred-get-blocked", "cred-create-blocked",
+              "fullscreen-ok", "pip-ok",
+              "perm-query-camera-denied",
+              "perm-query-geo-granted",
+              "perm-query-clipwrite-denied"],
+             serial=[
+                 "PERMPOL policy restricted=",
+                 "PERMPOL blocked feature=camera",
+                 "PERMPOL blocked feature=payment",
+                 "PERMPOL blocked feature=usb",
+                 "PERMPOL blocked feature=accelerometer",
+                 "PERMPOL blocked feature="
+                 "publickey-credentials-get",
+             ])
+        img = shot("parallel-permpol-page")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("green ok box missing")
+        steps.append("page shot + green box ok")
+
+        page("127.0.0.1:8130/permpol-block.html",
+             "PermPol Block", "PPB",
+             ["allows-mic-false", "allows-camera-default",
+              "geo-blocked", "geo-watch-blocked",
+              "gum-mic-blocked", "speech-blocked",
+              "fullscreen-blocked", "pip-blocked",
+              "clipboard-read-blocked",
+              "perm-query-geo-denied"],
+             serial=[
+                 "PERMPOL blocked feature=geolocation",
+                 "PERMPOL blocked feature=microphone",
+                 "PERMPOL blocked feature=fullscreen",
+             ])
+
+        page("127.0.0.1:8130/permpol-legacy.html",
+             "PermPol Legacy", "PPL",
+             ["legacy-camera-false", "legacy-geo-true",
+              "legacy-payment-star",
+              "gum-camera-blocked"])
+
+        page("127.0.0.1:8130/permpol-ro.html",
+             "PermPol Report Only", "PPR",
+             ["ro-allows-camera-true",
+              "ro-allowed-features"],
+             serial=[
+                 "PERMPOL report-only feature=camera",
+             ])
+
+        page("127.0.0.1:8130/permpol-frames.html",
+             "PermPol Frames", "PPF",
+             ["el-same-camera",
+              "el-cross-noallow-camera-false",
+              "el-cross-noallow-geo-false",
+              "el-cross-pip-default-star",
+              "el-cross-allow-camera",
+              "el-cross-allow-none",
+              "el-child-hdr-narrows",
+              "el-allowfullscreen",
+              "doc-same-child-camera"],
+             serial=[
+                 "UI JS log PPC same cam=1 geo=1",
+                 "UI JS log PPC cross cam=0 geo=0",
+                 "UI JS log PPC allow cam=1 geo=1",
+                 "UI JS log PPC none cam=0 geo=1",
+                 "UI JS log PPC hdr cam=1 geo=0 fs=0",
+                 "UI JS log PPC afs cam=0 geo=0 fs=1",
+                 "UI JS log PPC same-geo=fix",
+                 "UI JS log PPC cross-geo=err1",
+                 "UI JS log PPC allow-geo=fix",
+                 "PERMPOL frame idx=",
+             ])
+
+        off = nav("127.0.0.1:8130/permpol-demo.html",
+                  "PermPol Demo")
+        if not wait_marker(off, "UI JS log DEMO ready=ok",
+                           60):
+            raise RuntimeError("demo ready missing")
+        tap_colour((200, 90, 0), "permpol demo button")
+        if not wait_marker(
+                off, "UI JS log DEMO permpol=ok", 90):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if "DEMO" in ln or "PERMPOL" in ln]
+            raise RuntimeError(f"demo run missing: {fails}")
+        img = shot("parallel-permpol-demo")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("demo green box missing")
+        steps.append("demo tap + green box ok")
+        rc = 0
+    except Exception as exc:
+        print(f"FAIL permpol: {exc}")
+        rc = 1
+    finally:
+        if qemu:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    for st in steps:
+        print(f"PERMPOL {st}")
+    print(f"RESULT permpol rc={rc}")
+    return rc
+
 def main_pna():
     """PNA-S1: Private Network Access subset.
 
@@ -54199,6 +54515,8 @@ if __name__ == "__main__":
         sys.exit(main_coopcoep())
     if len(sys.argv) > 1 and sys.argv[1] == "pna":
         sys.exit(main_pna())
+    if len(sys.argv) > 1 and sys.argv[1] == "permpol":
+        sys.exit(main_permpol())
     if len(sys.argv) > 1 and sys.argv[1] == "settings":
         sys.exit(main_settings())
     sys.exit(main())
