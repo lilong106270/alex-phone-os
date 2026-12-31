@@ -1,0 +1,130 @@
+/* wgate.h - WGATE-S1: worker / service-worker realm
+ * fetch gate, shared by worker.c and sw.c.
+ *
+ * The five stated residuals this closes (CSP-S1 /
+ * CORS-S1 / PNA-S1 / PERMPOL-S1 / FETCHMETA-S1):
+ * worker-realm fetch now runs the same CSP connect-src
+ * check, CORS mode/credentials/preflight/ACAO rules,
+ * private-network preflight, Permissions-Policy
+ * private-network-access check and Origin injection
+ * the page realm already had, instead of riding the
+ * synchronous host fetch ungated.
+ *
+ * Stated subset / inheritance, honest boundary:
+ *  - The CSP and Permissions-Policy state consulted
+ *    is the creating page's (the only policy state
+ *    this browser keeps); a worker script's own
+ *    response policy is not installed, so a worker
+ *    outliving its page is gated by the last page
+ *    policy. Same for a service worker answering a
+ *    navigation before any page policy exists (no
+ *    policy = allowed, as on the page).
+ *  - Redirect hops are not re-gated one by one; the
+ *    final URL re-decides cross-origin for the ACAO
+ *    check and opaque masking (the CORS-S1 page
+ *    residual, mirrored). Origin is not recomputed
+ *    across redirects.
+ *  - No preflight cache in the worker realm: every
+ *    non-simple / private-network request preflights
+ *    (the page cache is keyed to the page origin and
+ *    not shared - stated).
+ *  - Non-http(s) targets are not gated (the page
+ *    rule); the host fetch then fails them as before.
+ */
+#ifndef ALEX_WGATE_H
+#define ALEX_WGATE_H
+
+/* mode / credentials values mirror jsrun.c CORS-S1 */
+enum {
+    WG_MODE_CORS = 0,
+    WG_MODE_NOCORS = 1,
+    WG_MODE_SAMEORIGIN = 2
+};
+enum {
+    WG_CRED_SAMEORIGIN = 0,
+    WG_CRED_OMIT = 1,
+    WG_CRED_INCLUDE = 2
+};
+
+/* parse an init mode / credentials string; returns
+ * the WG_* value, or -1 for an invalid enum (the
+ * caller rejects TypeError, the page rule) */
+int wg_parse_mode(const char *s);
+int wg_parse_cred(const char *s);
+const char *wg_mode_name(int mode);
+const char *wg_cred_name(int cred);
+
+/* origin of an http(s) URL: scheme://authority,
+ * lowercased, userinfo stripped, default port
+ * stripped; "null" for anything else. Identical
+ * rule to jsrun.c cors_origin_of. */
+void wg_origin_of(const char *url, char *out, int cap);
+
+struct wg_req {
+    const char *worker_url; /* realm script URL: the
+                               origin / address-space
+                               initiator */
+    const char *url;        /* resolved target */
+    const char *method;     /* normalized by caller
+                               (uppercase token) */
+    const char *hdrtext;    /* author headers, CRLF
+                               lines, may be 0;
+                               forbidden names are
+                               stripped here */
+    const char *body;
+    int blen;
+    const char *ctype;      /* explicit Content-Type
+                               for the body, may be 0 */
+    int mode;               /* WG_MODE_* */
+    int cred;               /* WG_CRED_* */
+    /* FETCHMETA-S1 arming for the wire request */
+    const char *fm_init;    /* initiator URL (0 =
+                               worker_url) */
+    int fm_pol;             /* FM_POL_* resolved */
+    const char *fm_mode;    /* Sec-Fetch-Mode (0 =
+                               derived from mode) */
+    const char *fm_dest;    /* Sec-Fetch-Dest (0 =
+                               "empty") */
+    int fm_no_ref;
+};
+
+struct wg_out {
+    int status;        /* final HTTP status */
+    int hlen;          /* bytes in caller's hdrs */
+    char *body;        /* malloc'd, caller frees */
+    int blen;
+    int opaque;        /* no-cors cross-origin: the
+                          caller masks status/ok/url/
+                          headers/body (body is kept
+                          here for Cache storage,
+                          which may hold opaque
+                          responses) */
+    int xo;            /* final URL cross-origin vs
+                          the worker origin */
+    char origin[320];  /* worker origin */
+    char final_url[512];
+};
+
+/* Run one gated synchronous fetch. hdrs/hdrcap receive
+ * the raw final response header block (unfiltered;
+ * use wg_filter_headers for the script-visible set).
+ * Returns 0 on a response the realm may see (opaque
+ * included), -1 on any gate refusal or transport
+ * failure (the caller rejects TypeError). Serial
+ * markers: "wgate blocked|preflight ok|preflight
+ * blocked|opaque url=..." via js_host_marker. */
+int wg_fetch(const struct wg_req *rq, char *hdrs,
+             int hdrcap, struct wg_out *out);
+
+/* Serialize the script-visible subset of a raw
+ * response header block into out (CRLF lines, NUL
+ * terminated): Set-Cookie never; same-origin
+ * everything else; cross-origin the CORS-safelisted
+ * response headers plus Access-Control-Expose-Headers
+ * names ("*" only when not credentialed); opaque
+ * nothing. Returns the byte length. */
+int wg_filter_headers(const char *hdrs, int hlen,
+                      int xo, int cred, int opaque,
+                      char *out, int cap);
+
+#endif

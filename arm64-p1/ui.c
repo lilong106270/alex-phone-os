@@ -24749,6 +24749,28 @@ static void cookies_clear(void)
    globals are cleared before the post-parse image fetch
    so images always go out as plain GETs. */
 static int g_fetch_method; /* 0 GET, 1 POST */
+/* WGATE-S1: a non-GET/POST verb (OPTIONS preflight,
+   PUT/DELETE/... worker fetch) armed only around one
+   sw_host_net_fetch leg; empty at every other time, so
+   page loads, subresources and the script job engine
+   keep the exact GET/POST construction they had. The
+   body rides g_fetch_body like a POST body. */
+static char g_fetch_verb[16];
+static int web_req_has_body(void)
+{
+    return g_fetch_method == 1 ||
+           (g_fetch_verb[0] && !s_eq(g_fetch_verb, "GET") &&
+            !s_eq(g_fetch_verb, "HEAD") &&
+            !s_eq(g_fetch_verb, "OPTIONS"));
+}
+/* WGATE-S1: armed around a CORS/PNA preflight leg - a
+   redirected preflight is a failed preflight, so the
+   sw_host_net_fetch redirect walk stands down */
+static int g_net_no_redirect;
+void ui_net_no_redirect_set(int v)
+{
+    g_net_no_redirect = v;
+}
 static char g_fetch_body[WEB_FBODY_MAX];
 static int g_fetch_body_len;
 /* SW-S1: armed only around a synchronous script fetch
@@ -25919,7 +25941,18 @@ static int web_http_once_route(const char *url, char *loc,
     int n;
     loc[0] = 0;
     web_scopy(g_ck_ctx_url, url, WEB_URL_MAX);
-    if (g_fetch_method == 1) {
+    if (g_fetch_verb[0]) {
+        /* WGATE-S1: arbitrary verb via the script
+           builder (extra headers are its hdrs block) */
+        n = web_build_req3_v(url, g_fetch_verb,
+                             web_req_has_body(),
+                             g_req_extra_hdrs,
+                             g_fetch_ctype, g_fetch_body,
+                             g_fetch_body_len, req,
+                             (int)sizeof(req), via ? 1 : 0);
+        if (n < 0)
+            return -1;
+    } else if (g_fetch_method == 1) {
         n = via ? web_build_req2_o(url, g_fetch_body,
                                    g_fetch_body_len, req,
                                    (int)sizeof(req))
@@ -25986,6 +26019,8 @@ static int web_http_once_route(const char *url, char *loc,
                    wait; FIN still ends a close-delimited
                    one, the deadline caps both */
             if (reused && g_fetch_method == 0 &&
+                (!g_fetch_verb[0] ||
+                 s_eq(g_fetch_verb, "OPTIONS")) &&
                 (rc != 0 ||
                  (TC[g_tcp_cur].rx_len == 0 &&
                   (TC[g_tcp_cur].fin ||
@@ -27749,9 +27784,11 @@ static int h3_fetch(const char *url, const char *name,
     u64 dl;
     int resp_len = 0, status = 0, rc;
     /* request text, same shape as the TCP path */
-    for (s = g_fetch_method == 1 ? "POST " : "GET "; *s;
-         s++)
+    for (s = g_fetch_verb[0] ? g_fetch_verb
+             : g_fetch_method == 1 ? "POST" : "GET";
+         *s; s++)
         req[n++] = *s;
+    req[n++] = ' ';
     for (s = path; *s && n < 1100; s++)
         req[n++] = *s;
     for (s = " HTTP/1.1\r\nHost: "; *s; s++)
@@ -27760,7 +27797,7 @@ static int h3_fetch(const char *url, const char *name,
         req[n++] = *s;
     for (s = "\r\n"; *s; s++)
         req[n++] = *s;
-    if (g_fetch_method == 0)
+    if (g_fetch_method == 0 && !g_fetch_verb[0])
         n = web_range_hdr(req, n, (int)sizeof(req));
     {
         static char ckh[1024];
@@ -27775,7 +27812,7 @@ static int h3_fetch(const char *url, const char *name,
             req[n++] = '\n';
         }
     }
-    if (g_fetch_method == 1) {
+    if (web_req_has_body()) {
         char tmp[8];
         int tl = 0, v = g_fetch_body_len;
         for (s = "Content-Type: "; *s; s++)
@@ -27802,7 +27839,7 @@ static int h3_fetch(const char *url, const char *name,
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s; s++)
         req[n++] = *s;
-    if (g_fetch_method == 1) {
+    if (web_req_has_body()) {
         int k;
         if (n + g_fetch_body_len > (int)sizeof(req) - 1)
             return -3;
@@ -28067,7 +28104,7 @@ static int tls_https_get(const char *url, char *loc, int loccap)
             if (ok)
                 h3dst = v;
         }
-        if (alt_port && h3dst) {
+        if (alt_port && h3dst && !g_fetch_verb[0]) {
             int hr = h3_fetch(url, name, host, path,
                               h3dst, alt_port, loc,
                               loccap);
@@ -28351,8 +28388,11 @@ have_tunnel:
        a form POST rides the same tunnel, body appended
        after the headers) */
     n = 0;
-    for (s = g_fetch_method == 1 ? "POST " : "GET "; *s; s++)
+    for (s = g_fetch_verb[0] ? g_fetch_verb
+             : g_fetch_method == 1 ? "POST" : "GET";
+         *s; s++)
         req[n++] = *s;
+    req[n++] = ' ';
     for (s = path; *s && n < 1100; s++)
         req[n++] = *s;
     for (s = " HTTP/1.1\r\nHost: "; *s; s++)
@@ -28361,7 +28401,7 @@ have_tunnel:
         req[n++] = *s;
     for (s = "\r\n"; *s; s++)
         req[n++] = *s;
-    if (g_fetch_method == 0)
+    if (g_fetch_method == 0 && !g_fetch_verb[0])
         n = web_range_hdr(req, n, (int)sizeof(req));
     {
         /* COOKIE-S1: the jar's Cookie header for this
@@ -28380,7 +28420,7 @@ have_tunnel:
             req[n++] = '\n';
         }
     }
-    if (g_fetch_method == 1) {
+    if (web_req_has_body()) {
         for (s = "Content-Type: "; *s; s++)
             req[n++] = *s;
         for (s = g_fetch_ctype[0] ? g_fetch_ctype
@@ -28409,7 +28449,7 @@ have_tunnel:
     for (s = "User-Agent: AlexPhoneOS/0.1\r\n"
              "Connection: keep-alive\r\n\r\n"; *s; s++)
         req[n++] = *s;
-    if (g_fetch_method == 1) {
+    if (web_req_has_body()) {
         int k;
         if (n + g_fetch_body_len > (int)sizeof(req) - 1) {
             g_tls_err = TLS_E_IO;
@@ -28825,10 +28865,18 @@ int sw_host_net_fetch(const char *url, const char *method,
         if (dhcp_bind() != 0 || arp_resolve(g_gw_ip) != 0)
             return -1;
     }
-    post = method && method[0] == 'P' && method[1] == 'O';
+    post = method && s_eq(method, "POST");
     g_fetch_method = post ? 1 : 0;
+    /* WGATE-S1: any other verb (OPTIONS preflight,
+       PUT/DELETE/... from a worker realm) arms the
+       verb channel for this leg only; GET stays the
+       plain construction */
+    g_fetch_verb[0] = 0;
+    if (method && !post && !s_eq(method, "GET"))
+        web_scopy(g_fetch_verb, method,
+                  (int)sizeof(g_fetch_verb));
     g_fetch_body_len = 0;
-    if (post && body && blen > 0) {
+    if (web_req_has_body() && body && blen > 0) {
         int k;
         for (k = 0; k < blen && k < WEB_FBODY_MAX - 1; k++)
             g_fetch_body[k] = body[k];
@@ -28852,12 +28900,14 @@ int sw_host_net_fetch(const char *url, const char *method,
     web_scopy(cur, url, WEB_URL_MAX);
     for (;;) {
         st = web_fetch_once(cur, loc, (int)sizeof(loc));
-        if (st >= 300 && st < 400 && loc[0] && hops < 5) {
+        if (st >= 300 && st < 400 && loc[0] && hops < 5 &&
+            !g_net_no_redirect) {
             if (web_resolve(cur, loc, nxt) != 0)
                 break;
             web_scopy(cur, nxt, WEB_URL_MAX);
             if (st == 301 || st == 302 || st == 303) {
                 g_fetch_method = 0;
+                g_fetch_verb[0] = 0;
                 g_fetch_body_len = 0;
             }
             hops++;
@@ -28866,6 +28916,7 @@ int sw_host_net_fetch(const char *url, const char *method,
         break;
     }
     g_fetch_method = 0;
+    g_fetch_verb[0] = 0;
     g_fetch_body_len = 0;
     g_req_extra_hdrs[0] = 0;
     g_fetch_ctype[0] = 0;
