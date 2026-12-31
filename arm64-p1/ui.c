@@ -27,6 +27,7 @@ typedef unsigned long u64;
 #include "pna.h" /* PNA-S1 */
 #include "permpol.h" /* PERMPOL-S1 */
 #include "fetchmeta.h" /* FETCHMETA-S1 */
+#include "sri.h" /* SRI-S1 */
 
 #define UI_W 1080
 #define UI_H 2400
@@ -22742,6 +22743,9 @@ struct web_script {
     int state;           /* 0 ext pending, 1 ready, 2 failed */
     char nonce[64];      /* CSP-S1: nonce attribute */
     int refpol; /* FETCHMETA-S1: element override */
+    int node; /* SRI-S1: element node (load/error) */
+    char integrity[512]; /* SRI-S1: integrity attr */
+    int cors; /* SRI-S1: SRI_CORS_* */
 };
 static char web_script_pool[WEB_SCRIPT_POOL];
 static int g_web_script_pool_len;
@@ -23206,9 +23210,13 @@ struct web_extcss {
     char nonce[64]; /* CSP-S1: <link nonce> (imports: "") */
     int refpol; /* FETCHMETA-S1: link override */
     char fm_init[WEB_URL_MAX]; /* FETCHMETA-S1: @import initiator sheet ("" = page) */
+    int node; /* SRI-S1: link element node (-1 import) */
+    char integrity[512]; /* SRI-S1: integrity attr */
+    int cors; /* SRI-S1: SRI_CORS_* */
 };
 static struct web_extcss web_extcss_tab[WEB_MAXEXTCSS];
 static int g_web_nextcss_tab;
+static int g_sri_link_ei = -1; /* SRI-S1 parse hand-off */
 static char web_css_pool[WEB_EXTCSS_POOL];
 static int g_web_css_pool_len;
 static int g_web_css_imports; /* @import statements seen
@@ -23256,6 +23264,23 @@ static int extcss_find(const char *url)
     int i;
     for (i = 0; i < g_web_nextcss_tab; i++)
         if (s_eq(web_extcss_tab[i].url, url))
+            return i;
+    return -1;
+}
+/* SRI-S1: a link sheet's identity includes its
+   integrity metadata and CORS mode - the same URL
+   under a different integrity is a different sheet
+   (it must be fetched and verified on its own) */
+static int extcss_find_key(const char *url,
+                           const char *integrity,
+                           int cors)
+{
+    int i;
+    for (i = 0; i < g_web_nextcss_tab; i++)
+        if (s_eq(web_extcss_tab[i].url, url) &&
+            s_eq(web_extcss_tab[i].integrity,
+                 integrity) &&
+            web_extcss_tab[i].cors == cors)
             return i;
     return -1;
 }
@@ -24806,10 +24831,22 @@ static int web_fm_hdr_ctx(const struct fm_ctx *ctx,
     if (!ctx || !ctx->used)
         return n;
     fl = fm_headers(ctx, url, fm, (int)sizeof fm);
-    if (fl <= 0 || n + fl + 80 >= cap)
-        return n;
-    for (k = 0; k < fl; k++)
-        req[n++] = fm[k];
+    if (fl > 0 && n + fl + 80 < cap) {
+        for (k = 0; k < fl; k++)
+            req[n++] = fm[k];
+    }
+    /* SRI-S1: Client Hints ride the same request
+       contexts (low entropy always to trustworthy
+       targets; high entropy after Accept-CH) */
+    {
+        static char ch[1024];
+        int cl = ch_headers(url, ctx->initiator,
+                            ctx->site_none, ch,
+                            (int)sizeof ch);
+        if (cl > 0 && n + cl + 80 < cap)
+            for (k = 0; k < cl; k++)
+                req[n++] = ch[k];
+    }
     return n;
 }
 static int web_fm_hdr(const char *url, char *req, int n,
@@ -26509,6 +26546,11 @@ static int web_split_response(int total, char *loc, int loccap)
         g_resp_hdrs[n] = 0;
         g_resp_hdrs_len = n;
     }
+    /* SRI-S1: Accept-CH opt-in for this response's
+       origin (g_ck_ctx_url is the fetched URL) */
+    if (g_ck_ctx_url[0])
+        ch_observe(g_ck_ctx_url, g_resp_hdrs,
+                   g_resp_hdrs_len);
     i = 0;
     while (i < hoff && net_httpbuf[i] != ' ')
         i++;
@@ -32666,6 +32708,15 @@ static int ws_after_connect(struct ws_conn *w, int hend)
         static char fmbuf[1024];
         int fl = fm_headers(&w->fm, w->fm_url, fmbuf,
                             (int)sizeof fmbuf);
+        if (fl > 0 && n + fl < (int)sizeof req - 4) {
+            int k;
+            for (k = 0; k < fl; k++)
+                req[n++] = fmbuf[k];
+        }
+        /* SRI-S1: Client Hints on the upgrade too */
+        fl = ch_headers(w->fm_url, w->fm.initiator,
+                        w->fm.site_none, fmbuf,
+                        (int)sizeof fmbuf);
         if (fl > 0 && n + fl < (int)sizeof req - 4) {
             int k;
             for (k = 0; k < fl; k++)
@@ -39591,6 +39642,9 @@ static int css_import_register(const char *resolved,
     e->applying = 0;
     e->scanned = 0;
     e->nonce[0] = 0;
+    e->node = -1; /* SRI-S1: @import has no element */
+    e->integrity[0] = 0;
+    e->cors = SRI_CORS_ABSENT;
     e->refpol = FM_POL_NONE;
     /* FETCHMETA-S1: the importing sheet is the
        initiator (g_css_base in the parse path; the
@@ -68993,6 +69047,8 @@ static void web_parse(const u8 *s, int len)
         g_web_css_pool_len = 0;
     }
     /* JS-S1: a fresh page means a fresh script registry */
+    if (!g_dom_reparse)
+        sri_clear_events(); /* SRI-S1 */
     g_web_nscripts = 0;
     g_web_script_pool_len = 0;
     /* FORMS-S1: a fresh page means fresh forms, and any
@@ -69260,6 +69316,29 @@ static void web_parse(const u8 *s, int len)
                              (int)sizeof sc->nonce);
                     sc->refpol =
                         web_fm_tag_override(s, p, tend);
+                    /* SRI-S1: element node + integrity
+                       + crossorigin, captured at parse
+                       (the DOM attr caps would clip a
+                       long integrity value) */
+                    sc->node = g_dom_cur;
+                    sc->integrity[0] = 0;
+                    web_attr(s, p, tend, "integrity",
+                             sc->integrity,
+                             (int)sizeof sc->integrity);
+                    {
+                        static char co[64];
+                        co[0] = 0;
+                        sc->cors =
+                            web_attr(s, p, tend,
+                                     "crossorigin", co,
+                                     (int)sizeof co)
+                                ? sri_crossorigin_mode(co)
+                                : (web_attr_present(
+                                       s, p, tend,
+                                       "crossorigin")
+                                       ? SRI_CORS_ANON
+                                       : SRI_CORS_ABSENT);
+                    }
                     if (hassrc) {
                         sc->ext = 1;
                         sc->state = 0;
@@ -69364,10 +69443,32 @@ static void web_parse(const u8 *s, int len)
                              (int)sizeof href);
                     web_attr(s, p, tend, "media", media,
                              (int)sizeof media);
-                    if (href[0] &&
-                        web_resolve(web_base_url(), href,
-                                    resolved) == 0) {
-                        int ei = extcss_find(resolved);
+                    /* SRI-S1: integrity + crossorigin
+                       are part of the sheet identity */
+                    {
+                        static char integ[512];
+                        static char co[64];
+                        int cors;
+                        integ[0] = 0;
+                        co[0] = 0;
+                        web_attr(s, p, tend, "integrity",
+                                 integ,
+                                 (int)sizeof integ);
+                        cors = web_attr(s, p, tend,
+                                        "crossorigin", co,
+                                        (int)sizeof co)
+                                   ? sri_crossorigin_mode(co)
+                                   : (web_attr_present(
+                                          s, p, tend,
+                                          "crossorigin")
+                                          ? SRI_CORS_ANON
+                                          : SRI_CORS_ABSENT);
+                        if (href[0] &&
+                            web_resolve(web_base_url(),
+                                        href,
+                                        resolved) == 0) {
+                        int ei = extcss_find_key(
+                            resolved, integ, cors);
                         if (ei >= 0 &&
                             web_extcss_tab[ei].state == 1) {
                             struct web_extcss *e =
@@ -69427,11 +69528,28 @@ static void web_parse(const u8 *s, int len)
                                 web_fm_tag_override(
                                     s, p, tend);
                             e->fm_init[0] = 0;
+                            e->node = -1;
+                            web_scopy(e->integrity, integ,
+                                      (int)sizeof
+                                          e->integrity);
+                            e->cors = cors;
+                        }
+                        /* SRI-S1: remember which entry
+                           this link element owns; the
+                           node is bound after dom_leaf
+                           below (fresh parse and the
+                           relayout reparse alike) */
+                        g_sri_link_ei = ei;
                         }
                     }
                 }
                 sel_leaf_event("link", s, p, tend);
                 dom_leaf("link", s, p, tend, 0, 0, 0);
+                if (g_sri_link_ei >= 0 &&
+                    g_sri_link_ei < g_web_nextcss_tab)
+                    web_extcss_tab[g_sri_link_ei].node =
+                        g_dom_cur;
+                g_sri_link_ei = -1;
                 i = tend < len ? tend + 1 : len;
                 continue;
             }
@@ -70522,6 +70640,25 @@ int js_host_ws_url(const char *ref, char *out, int cap)
 /* copy the just-split response body (g_http_body /
    g_http_len) into the stylesheet pool for e; returns 1
    when the sheet landed (state 1) */
+/* SRI-S1: script/style credentials - no-cors and
+   crossorigin=anonymous are credentials same-origin
+   (cross-origin hops carry no cookies),
+   use-credentials is include; COEP credentialless
+   still suppresses cross-origin cookies */
+static int sri_ck_suppress(const char *initiator,
+                           const char *target, int cors)
+{
+    if (coop_credentialless() &&
+        coop_url_cross_origin(target))
+        return 1;
+    if (cors == SRI_CORS_CREDS)
+        return 0;
+    return !sri_same_origin(initiator, target);
+}
+static const char *sri_fm_mode(int cors)
+{
+    return cors == SRI_CORS_ABSENT ? "no-cors" : "cors";
+}
 static int web_css_store(struct web_extcss *e)
 {
     int n = g_http_len, k;
@@ -70556,12 +70693,22 @@ static void tls_css_done(struct tls_pjob *j)
                                 g_resp_hdrs,
                                 g_resp_hdrs_len)) {
         e->state = 2;
+    } else if (j->status == 200 &&
+               !sri_check("style",
+                          e->fm_init[0] ? e->fm_init
+                                        : g_web_url,
+                          j->cur, e->integrity, e->cors,
+                          g_resp_hdrs, g_resp_hdrs_len,
+                          g_http_body, g_http_len)) {
+        e->state = 2; /* SRI-S1: never applies */
     } else if (j->status == 200) {
         if (web_css_store(e))
             g_tls_css_any = 1;
     } else {
         e->state = 2;
     }
+    if (e->node >= 0)
+        sri_queue_event(e->node, e->state != 1);
 }
 
 static int web_css_load(void)
@@ -70589,6 +70736,8 @@ static int web_css_load(void)
                 !pna_allow_subresource("style", e->url)) {
                 e->state = 2;
                 e->status = 0;
+                if (e->node >= 0)
+                    sri_queue_event(e->node, 1);
                 continue;
             }
             if (web_starts_ci(e->url, "https://")) {
@@ -70603,20 +70752,23 @@ static int web_css_load(void)
                                 e->refpol == FM_POL_NONE
                                     ? fm_current_policy()
                                     : e->refpol,
-                                "no-cors", "style", 0);
+                                sri_fm_mode(e->cors),
+                                "style", 0);
                 else
-                    web_fm_page_ctx(&j->fm, "no-cors",
+                    web_fm_page_ctx(&j->fm,
+                                    sri_fm_mode(e->cors),
                                     "style", e->refpol);
-                /* COOPCOEP-S1: credentialless */
-                j->no_cookies =
-                    coop_credentialless() &&
-                    coop_url_cross_origin(j->cur);
+                j->fm.cors_origin =
+                    e->cors != SRI_CORS_ABSENT;
+                j->no_cookies = sri_ck_suppress(
+                    e->fm_init[0] ? e->fm_init : g_web_url,
+                    j->cur, e->cors);
                 continue;
             }
             web_scopy(nxt, e->url, WEB_URL_MAX);
-            /* COOPCOEP-S1: credentialless */
-            g_ck_suppress = coop_credentialless() &&
-                            coop_url_cross_origin(nxt);
+            g_ck_suppress = sri_ck_suppress(
+                e->fm_init[0] ? e->fm_init : g_web_url,
+                nxt, e->cors);
             {
                 struct fm_ctx fmctx;
                 if (e->fm_init[0])
@@ -70624,10 +70776,14 @@ static int web_css_load(void)
                                 e->refpol == FM_POL_NONE
                                     ? fm_current_policy()
                                     : e->refpol,
-                                "no-cors", "style", 0);
+                                sri_fm_mode(e->cors),
+                                "style", 0);
                 else
-                    web_fm_page_ctx(&fmctx, "no-cors",
+                    web_fm_page_ctx(&fmctx,
+                                    sri_fm_mode(e->cors),
                                     "style", e->refpol);
+                fmctx.cors_origin =
+                    e->cors != SRI_CORS_ABSENT;
                 fm_arm(&fmctx);
             }
             for (;;) {
@@ -70651,12 +70807,25 @@ static int web_css_load(void)
                     "style", nxt, g_resp_hdrs,
                     g_resp_hdrs_len)) {
                 e->state = 2;
+            } else if (st == 200 &&
+                       !sri_check(
+                           "style",
+                           e->fm_init[0] ? e->fm_init
+                                         : g_web_url,
+                           nxt, e->integrity, e->cors,
+                           g_resp_hdrs,
+                           g_resp_hdrs_len, g_http_body,
+                           g_http_len)) {
+                e->state = 2; /* SRI-S1 */
             } else if (st == 200) {
                 if (web_css_store(e))
                     any = 1;
             } else {
                 e->state = 2;
             }
+            if (e->node >= 0)
+                sri_queue_event(e->node,
+                                e->state != 1);
         }
         if (nj) {
             g_tls_css_any = 0;
@@ -72105,10 +72274,18 @@ static void tls_js_done(struct tls_pjob *j)
                                 g_resp_hdrs_len)) {
         web_script_bl[j->idx] = 0;
         sc->state = 2;
+    } else if (j->status == 200 &&
+               !sri_check("script", g_web_url, j->cur,
+                          sc->integrity, sc->cors,
+                          g_resp_hdrs, g_resp_hdrs_len,
+                          g_http_body, g_http_len)) {
+        web_script_bl[j->idx] = 0;
+        sc->state = 2; /* SRI-S1: never executes */
     } else if (j->status == 200)
         web_script_store(sc);
     else
         sc->state = 2;
+    sri_queue_event(sc->node, sc->state != 1);
 }
 
 static int web_js_load(void)
@@ -72127,7 +72304,8 @@ static int web_js_load(void)
                 break;
         if (i >= g_dom_nnodes && !csp_has_policy() &&
             !coop_isolated() &&
-            coop_coep_mode() == COEP_NONE)
+            coop_coep_mode() == COEP_NONE &&
+            !sri_pending_events())
             return 0;
     }
     for (i = 0; i < g_web_nscripts; i++) {
@@ -72144,6 +72322,7 @@ static int web_js_load(void)
             sc->state = 2;
             web_script_st[i] = 0;
             web_script_bl[i] = 0;
+            sri_queue_event(sc->node, 1);
             continue;
         }
         if (web_starts_ci(sc->url, "https://")) {
@@ -72153,21 +72332,23 @@ static int web_js_load(void)
             web_scopy(j->cur, sc->url, WEB_URL_MAX);
             j->idx = i;
             j->hops = 0;
-            web_fm_page_ctx(&j->fm, "no-cors", "script",
-                            sc->refpol);
-            /* COOPCOEP-S1: credentialless */
-            j->no_cookies = coop_credentialless() &&
-                            coop_url_cross_origin(j->cur);
+            web_fm_page_ctx(&j->fm, sri_fm_mode(sc->cors),
+                            "script", sc->refpol);
+            j->fm.cors_origin =
+                sc->cors != SRI_CORS_ABSENT;
+            j->no_cookies = sri_ck_suppress(
+                g_web_url, j->cur, sc->cors);
             continue;
         }
         web_scopy(nxt, sc->url, WEB_URL_MAX);
-        /* COOPCOEP-S1: credentialless */
-        g_ck_suppress = coop_credentialless() &&
-                        coop_url_cross_origin(nxt);
+        g_ck_suppress =
+            sri_ck_suppress(g_web_url, nxt, sc->cors);
         {
             struct fm_ctx fmctx;
-            web_fm_page_ctx(&fmctx, "no-cors",
+            web_fm_page_ctx(&fmctx, sri_fm_mode(sc->cors),
                             "script", sc->refpol);
+            fmctx.cors_origin =
+                sc->cors != SRI_CORS_ABSENT;
             fm_arm(&fmctx);
         }
         for (;;) {
@@ -72191,10 +72372,19 @@ static int web_js_load(void)
                                     g_resp_hdrs_len)) {
             web_script_bl[i] = 0;
             sc->state = 2;
+        } else if (st == 200 &&
+                   !sri_check("script", g_web_url, nxt,
+                              sc->integrity, sc->cors,
+                              g_resp_hdrs,
+                              g_resp_hdrs_len,
+                              g_http_body, g_http_len)) {
+            web_script_bl[i] = 0;
+            sc->state = 2; /* SRI-S1 */
         } else if (st == 200)
             web_script_store(sc);
         else
             sc->state = 2;
+        sri_queue_event(sc->node, sc->state != 1);
     }
     if (nj)
         tls_par_run(tls_js_jobs, nj, tls_js_done);
@@ -72228,8 +72418,10 @@ static int web_js_load(void)
             continue;
         js_eval_script(web_script_pool + sc->off, sc->len,
                        sc->ext ? sc->url : "inline");
-        if (nav_pending_consume())
+        if (nav_pending_consume()) {
+            sri_clear_events();
             return 1;
+        }
         if (js_take_nav(nav, (int)sizeof(nav))) {
             js_end_page();
             if (g_js_hops >= 5) {
@@ -72237,6 +72429,7 @@ static int web_js_load(void)
                 return 0;
             }
             g_js_hops++;
+            sri_clear_events();
             if (web_resolve(web_base_url(), nav, tgt) != 0)
                 web_scopy(tgt, nav, WEB_URL_MAX);
             web_fm_nav_arm_script();
@@ -72244,6 +72437,10 @@ static int web_js_load(void)
             return 1;
         }
     }
+    /* SRI-S1: script/link load+error events, after
+       the page scripts (handlers they registered
+       observe them; stated timing) */
+    sri_dispatch_events();
     return 0;
 }
 

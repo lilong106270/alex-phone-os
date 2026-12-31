@@ -105,6 +105,9 @@ extern void js_host_marker(const char *text);
 extern int js_el_node_of(JSValueConst v);
 extern JSValue js_el_wrap_node(int node);
 extern void js_dom_event_named(int node, const char *type);
+extern void js_dom_resource_event(int node,
+                                  const char *type);
+#include "sri.h" /* SRI-S1 */
 extern void js_burst_call(void (*fn)(void *), void *arg);
 extern int js_on_js_stack(void);
 extern int js_listener_add(int node, const char *type,
@@ -2046,6 +2049,20 @@ static void process_subdocument(int idx,
                     char hdrs[1024];
                     char *body_out = 0;
                     int status = 0, hlen = 0, blen = 0;
+                    /* SRI-S1: child-document script
+                       integrity + crossorigin */
+                    char integ[512], co[64];
+                    int cors;
+                    integ[0] = 0;
+                    co[0] = 0;
+                    dom_get_attr(sn, "integrity", integ,
+                                 (int)sizeof integ);
+                    cors = dom_get_attr(
+                               sn, "crossorigin", co,
+                               (int)sizeof co) >= 0
+                               ? sri_crossorigin_mode(co)
+                               : SRI_CORS_ABSENT;
+                    final_url[0] = 0;
                     if (sw_host_resolve(F->url, src, abs,
                                         (int)sizeof abs) ==
                             0 &&
@@ -2063,7 +2080,12 @@ static void process_subdocument(int idx,
                                ovr == FM_POL_NONE
                                    ? fm_frame_policy(idx)
                                    : ovr,
-                               "no-cors", "script", 0);
+                               cors == SRI_CORS_ABSENT
+                                   ? "no-cors"
+                                   : "cors",
+                               "script", 0);
+                           sctx.cors_origin =
+                               cors != SRI_CORS_ABSENT;
                            fm_arm(&sctx);
                            1; }) &&
                         sw_host_net_fetch(
@@ -2072,7 +2094,15 @@ static void process_subdocument(int idx,
                             (int)sizeof hdrs, &hlen,
                             &body_out, &blen, final_url,
                             (int)sizeof final_url) == 0 &&
-                        status == 200 && body_out) {
+                        status == 200 && body_out &&
+                        sri_check(
+                            "script", F->url,
+                            final_url[0] ? final_url
+                                         : abs,
+                            integ, cors, hdrs, hlen,
+                            (const unsigned char *)
+                                body_out,
+                            blen)) {
                         char *code = (char *)malloc(
                             (size_t)blen + 1);
                         if (code) {
@@ -2082,9 +2112,13 @@ static void process_subdocument(int idx,
                                              abs);
                             free(code);
                         }
+                        js_dom_resource_event(sn,
+                                              "load");
                     } else {
                         marker2("script-fetch-fail", src,
                                 "");
+                        js_dom_resource_event(sn,
+                                              "error");
                     }
                     fm_disarm();
                     free(body_out);

@@ -50142,6 +50142,569 @@ console.log("FM done=ok");
 </html>
 """
 
+
+# ---------- SRI-S1: Subresource Integrity + Client Hints ----
+# Page origin http://127.0.0.1:8130, cross origin
+# http://localhost:8130 (same server).  Integrity hashes
+# are computed at import from the exact served bytes -
+# never hand-copied.  Dynamic targets under /sri- are
+# served by Handler._sri, which logs Origin / Cookie /
+# Sec-CH-UA* / Sec-Fetch-* per request (wire evidence)
+# and echoes the Client Hints at /sri-echo.
+import hashlib as _hashlib
+import base64 as _base64
+
+def _sri_hash(alg, body):
+    return alg + "-" + _base64.b64encode(
+        _hashlib.new(alg, body).digest()).decode()
+
+SRI_JS_GOOD = b"window.__sriGood = 1;\n"
+SRI_JS_384 = b"window.__sri384 = 1;\n"
+SRI_JS_512 = b"window.__sri512 = 1;\n"
+SRI_JS_MULTI = b"window.__sriMulti = 1;\n"
+SRI_JS_TAMPER_SERVED = b"window.__sriTamper = 1;\n"
+SRI_JS_TAMPER_PINNED = b"window.__sriTamper = 0;\n"
+SRI_JS_INVALID = b"window.__sriInvalid = 1;\n"
+SRI_JS_CROSS = b"window.__sriCross = 1;\n"
+SRI_JS_OPAQUE = b"window.__sriOpaque = 1;\n"
+SRI_JS_CREDS = b"window.__sriCreds = 1;\n"
+SRI_JS_NOACAO = b"window.__sriNoAcao = 1;\n"
+SRI_JS_CREDSTAR = b"window.__sriCredStar = 1;\n"
+SRI_JS_REDIR = b"window.__sriRedir = 1;\n"
+SRI_CSS_GOOD = b"#goodbox { background-color: rgb(0, 200, 0); }\n"
+SRI_CSS_TAMPER_SERVED = \
+    b"#badbox { background-color: rgb(0, 200, 0); }\n"
+SRI_CSS_TAMPER_PINNED = \
+    b"#badbox { background-color: rgb(0, 0, 200); }\n"
+SRI_CSS_CROSS = \
+    b"#crossbox { background-color: rgb(0, 200, 0); }\n"
+SRI_CSS_OPAQUE = \
+    b"#opaquebox { background-color: rgb(0, 200, 0); }\n"
+SRI_CSS_NOACAO = \
+    b"#noacaobox { background-color: rgb(0, 200, 0); }\n"
+SRI_CSS_CREDS = \
+    b"#credsbox { background-color: rgb(0, 200, 0); }\n"
+SRI_BAD256 = "sha256-" + "A" * 43 + "="
+SRI_BAD512 = "sha512-" + "A" * 86 + "=="
+
+SRI_HEAD = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #log { font-size: 28px; }
+  .box { width: 120px; height: 40px;
+         background-color: rgb(200, 0, 0); }
+</style>
+"""
+
+SRI_JS_COMMON = """
+function leg(name, ok, detail) {
+  console.log("SRI " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var ok = true;
+function parseEcho(t) {
+  var m = {};
+  var lines = ("" + t).split("\\n");
+  for (var i = 0; i < lines.length; i++) {
+    var j = lines[i].indexOf("=");
+    if (j > 0)
+      m[lines[i].substring(0, j)] =
+        lines[i].substring(j + 1);
+  }
+  return m;
+}
+"""
+
+# main page: 8 external scripts (the page cap) -
+# sha256/384/512 match, strongest-algorithm block,
+# tamper block, invalid metadata eligible, cross
+# anonymous match, cross opaque block.  The inline
+# script runs first and arms load/error handlers.
+SRI_PAGE = SRI_HEAD + """<title>SRI Fixture</title>
+</head>
+<body>
+<h1>SRI Fixture</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<script>
+window.__ev = {};
+function arm(id) {
+  var el = document.getElementById(id);
+  el.addEventListener("load", function () {
+    window.__ev[id] = "load";
+  });
+  el.addEventListener("error", function () {
+    window.__ev[id] = "error";
+  });
+}
+["s-good","s-384","s-512","s-multi","s-invalid",
+ "s-cross","s-opaque"].forEach(arm);
+document.getElementById("s-good").onload =
+  function () { window.__ev.goodProp = "load"; };
+</script>
+<script id="s-good" src="/sri-good.js"
+  integrity="__H_GOOD__"></script>
+<script id="s-384" src="/sri-384.js"
+  integrity="__H_384__"></script>
+<script id="s-512" src="/sri-512.js"
+  integrity="__H_512__?foo=bar"></script>
+<script id="s-multi" src="/sri-multi.js"
+  integrity="__H_MULTI256__ __BAD512__"></script>
+<script id="s-tamper" src="/sri-tamper.js"
+  integrity="__H_TAMPER__"
+  onerror="window.__ev.tamperAttr='error'"></script>
+<script id="s-invalid" src="/sri-invalid.js"
+  integrity="md5-abc sha999-xyz garbage"></script>
+<script id="s-cross"
+  src="http://localhost:8130/sri-cross.js"
+  integrity="__H_CROSS__"
+  crossorigin="anonymous"></script>
+<script id="s-opaque"
+  src="http://localhost:8130/sri-opaque.js"
+  integrity="__H_OPAQUE__"></script>
+<script>
+""" + SRI_JS_COMMON + """
+var X = "http://localhost:8130";
+function finish() {
+  if (ok) document.getElementById("ok").className =
+    "good";
+  document.getElementById("log").textContent =
+    "sri done";
+  console.log("SRI done=ok");
+}
+setTimeout(function () {
+  ok = leg("sha256", window.__sriGood === 1 &&
+           window.__ev["s-good"] === "load" &&
+           window.__ev.goodProp === "load",
+           "ev=" + window.__ev["s-good"]) && ok;
+  ok = leg("sha384", window.__sri384 === 1 &&
+           window.__ev["s-384"] === "load") && ok;
+  ok = leg("sha512-options",
+           window.__sri512 === 1 &&
+           window.__ev["s-512"] === "load") && ok;
+  ok = leg("strongest-block",
+           !window.__sriMulti &&
+           window.__ev["s-multi"] === "error",
+           "ev=" + window.__ev["s-multi"]) && ok;
+  ok = leg("tamper-block", !window.__sriTamper &&
+           window.__ev.tamperAttr === "error",
+           "ev=" + window.__ev.tamperAttr) && ok;
+  ok = leg("invalid-eligible",
+           window.__sriInvalid === 1 &&
+           window.__ev["s-invalid"] === "load") && ok;
+  ok = leg("cross-anon", window.__sriCross === 1 &&
+           window.__ev["s-cross"] === "load") && ok;
+  ok = leg("cross-opaque-block",
+           !window.__sriOpaque &&
+           window.__ev["s-opaque"] === "error") && ok;
+  var g = document.getElementById("s-good");
+  var c = document.getElementById("s-cross");
+  ok = leg("reflect",
+           g.integrity.indexOf("sha256-") === 0 &&
+           g.crossOrigin === null &&
+           c.crossOrigin === "anonymous",
+           "co=" + c.crossOrigin) && ok;
+  c.crossOrigin = "use-credentials";
+  var coSet = c.crossOrigin === "use-credentials";
+  c.crossOrigin = null;
+  ok = leg("reflect-set", coSet &&
+           c.crossOrigin === null &&
+           c.getAttribute("crossorigin") === null) && ok;
+  var uad = navigator.userAgentData;
+  ok = leg("uadata-low", !!uad &&
+           uad.mobile === true &&
+           uad.platform === "AlexPhoneOS" &&
+           uad.brands.length === 1 &&
+           uad.brands[0].brand === "AlexBrowser" &&
+           uad.brands[0].version === "1" &&
+           uad.toJSON().platform === "AlexPhoneOS",
+           uad ? uad.platform : "none") && ok;
+  var chain = Promise.resolve();
+  if (uad) {
+    chain = chain.then(function () {
+      return uad.getHighEntropyValues(
+        ["architecture", "bitness", "model",
+         "platformVersion", "fullVersionList",
+         "formFactors", "wow64", "uaFullVersion",
+         "bogus-hint"]);
+    }).then(function (h) {
+      ok = leg("uadata-high",
+               h.architecture === "arm" &&
+               h.bitness === "64" &&
+               h.model === "" &&
+               h.platformVersion === "1.0.0" &&
+               h.fullVersionList[0].version ===
+                 "1.0.0.0" &&
+               h.formFactors[0] === "Mobile" &&
+               h.wow64 === false &&
+               h.uaFullVersion === "1.0.0.0" &&
+               h.mobile === true &&
+               !("bogus-hint" in h),
+               JSON.stringify(h)) && ok;
+    }, function (e) {
+      ok = leg("uadata-high", false,
+               "" + (e && e.name)) && ok;
+    });
+  }
+  chain = chain.then(function () {
+    return fetch("/sri-echo").then(function (r) {
+      return r.text();
+    }).then(function (t) {
+      var m = parseEcho(t);
+      ok = leg("ch-low-high",
+               m.ua === '"AlexBrowser";v="1"' &&
+               m.mobile === "?1" &&
+               m.platform === '"AlexPhoneOS"' &&
+               m.arch === '"arm"' &&
+               m.bitness === '"64"' &&
+               m.model === '""' &&
+               m.platver === '"1.0.0"' &&
+               m.wow64 === "?0",
+               t.replace(/\\n/g, ";")) && ok;
+    });
+  }).then(function () {
+    return fetch(X + "/sri-echo").then(function (r) {
+      return r.text();
+    }).then(function (t) {
+      var m = parseEcho(t);
+      ok = leg("ch-cross-low-only",
+               m.ua === '"AlexBrowser";v="1"' &&
+               m.arch === "-" && m.model === "-",
+               t.replace(/\\n/g, ";")) && ok;
+    });
+  }).then(function () {
+    /* plant a localhost cookie for the cross page's
+       credentials legs */
+    return fetch(X + "/sri-set-cookie",
+                 { credentials: "include" })
+      .then(function (r) { return r.text(); });
+  }).then(finish, function (e) {
+    ok = leg("chain", false, "" + (e && e.name)) && ok;
+    finish();
+  });
+}, 900);
+</script>
+</body>
+</html>
+"""
+SRI_PAGE = (SRI_PAGE
+    .replace("__H_GOOD__", _sri_hash("sha256", SRI_JS_GOOD))
+    .replace("__H_384__", _sri_hash("sha384", SRI_JS_384))
+    .replace("__H_512__", _sri_hash("sha512", SRI_JS_512))
+    .replace("__H_MULTI256__",
+             _sri_hash("sha256", SRI_JS_MULTI))
+    .replace("__BAD512__", SRI_BAD512)
+    .replace("__H_TAMPER__",
+             _sri_hash("sha256", SRI_JS_TAMPER_PINNED))
+    .replace("__H_CROSS__", _sri_hash("sha256", SRI_JS_CROSS))
+    .replace("__H_OPAQUE__",
+             _sri_hash("sha256", SRI_JS_OPAQUE)))
+
+# cross page: use-credentials match, anonymous without
+# ACAO block, use-credentials against ACAO * block,
+# same-origin redirect to cross anonymous match
+SRI_CROSS_PAGE = SRI_HEAD + """<title>SRI Cross</title>
+</head>
+<body>
+<h1>SRI Cross</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<script>
+window.__ev = {};
+["s-creds","s-noacao","s-credstar","s-redir"]
+  .forEach(function (id) {
+    var el = document.getElementById(id);
+    el.addEventListener("load", function () {
+      window.__ev[id] = "load";
+    });
+    el.addEventListener("error", function () {
+      window.__ev[id] = "error";
+    });
+  });
+</script>
+<script id="s-creds"
+  src="http://localhost:8130/sri-creds.js"
+  integrity="__H_CREDS__"
+  crossorigin="use-credentials"></script>
+<script id="s-noacao"
+  src="http://localhost:8130/sri-noacao.js"
+  integrity="__H_NOACAO__"
+  crossorigin="anonymous"></script>
+<script id="s-credstar"
+  src="http://localhost:8130/sri-credstar.js"
+  integrity="__H_CREDSTAR__"
+  crossorigin="use-credentials"></script>
+<script id="s-redir" src="/sri-redir.js"
+  integrity="__H_REDIR__"
+  crossorigin="anonymous"></script>
+<script>
+""" + SRI_JS_COMMON + """
+setTimeout(function () {
+  ok = leg("cross-creds", window.__sriCreds === 1 &&
+           window.__ev["s-creds"] === "load") && ok;
+  ok = leg("cross-noacao-block",
+           !window.__sriNoAcao &&
+           window.__ev["s-noacao"] === "error") && ok;
+  ok = leg("cross-credstar-block",
+           !window.__sriCredStar &&
+           window.__ev["s-credstar"] === "error") && ok;
+  ok = leg("redir-cross", window.__sriRedir === 1 &&
+           window.__ev["s-redir"] === "load") && ok;
+  if (ok) document.getElementById("ok").className =
+    "good";
+  document.getElementById("log").textContent =
+    "sri cross done";
+  console.log("SRI done=ok");
+}, 900);
+</script>
+</body>
+</html>
+"""
+SRI_CROSS_PAGE = (SRI_CROSS_PAGE
+    .replace("__H_CREDS__", _sri_hash("sha256", SRI_JS_CREDS))
+    .replace("__H_NOACAO__",
+             _sri_hash("sha256", SRI_JS_NOACAO))
+    .replace("__H_CREDSTAR__",
+             _sri_hash("sha256", SRI_JS_CREDSTAR))
+    .replace("__H_REDIR__", _sri_hash("sha256", SRI_JS_REDIR)))
+
+# style page: 3 link sheets (the page cap) - match
+# applies, tamper never applies, cross anonymous
+# applies; load/error events on the link elements
+SRI_STYLE_PAGE = SRI_HEAD + """<title>SRI Style</title>
+<link id="l-good" rel="stylesheet" href="/sri-good.css"
+  integrity="__H_CSSGOOD__">
+<link id="l-tamper" rel="stylesheet"
+  href="/sri-tamper.css" integrity="__H_CSSTAMPER__">
+<link id="l-cross" rel="stylesheet"
+  href="http://localhost:8130/sri-cross.css"
+  integrity="__H_CSSCROSS__" crossorigin="anonymous">
+</head>
+<body>
+<h1>SRI Style</h1>
+<div id="ok"></div>
+<div id="goodbox" class="box"></div>
+<div id="badbox" class="box"></div>
+<div id="crossbox" class="box"></div>
+<div id="log">log</div>
+<script>
+window.__ev = {};
+["l-good","l-tamper","l-cross"].forEach(function (id) {
+  var el = document.getElementById(id);
+  el.addEventListener("load", function () {
+    window.__ev[id] = "load";
+  });
+  el.addEventListener("error", function () {
+    window.__ev[id] = "error";
+  });
+});
+</script>
+<script>
+""" + SRI_JS_COMMON + """
+function bg(id) {
+  var cs = getComputedStyle(
+    document.getElementById(id));
+  return cs ? cs.backgroundColor : "?";
+}
+setTimeout(function () {
+  ok = leg("style-match",
+           bg("goodbox") === "rgb(0, 200, 0)" &&
+           window.__ev["l-good"] === "load",
+           bg("goodbox")) && ok;
+  ok = leg("style-tamper-block",
+           bg("badbox") !== "rgb(0, 200, 0)" &&
+           window.__ev["l-tamper"] === "error",
+           bg("badbox")) && ok;
+  ok = leg("style-cross-anon",
+           bg("crossbox") === "rgb(0, 200, 0)" &&
+           window.__ev["l-cross"] === "load",
+           bg("crossbox")) && ok;
+  if (ok) document.getElementById("ok").className =
+    "good";
+  document.getElementById("log").textContent =
+    "sri style done";
+  console.log("SRI done=ok");
+}, 900);
+</script>
+</body>
+</html>
+"""
+SRI_STYLE_PAGE = (SRI_STYLE_PAGE
+    .replace("__H_CSSGOOD__",
+             _sri_hash("sha256", SRI_CSS_GOOD))
+    .replace("__H_CSSTAMPER__",
+             _sri_hash("sha256", SRI_CSS_TAMPER_PINNED))
+    .replace("__H_CSSCROSS__",
+             _sri_hash("sha256", SRI_CSS_CROSS)))
+
+# style cross page: opaque block, no-ACAO block,
+# use-credentials applies
+SRI_STYLE2_PAGE = SRI_HEAD + """<title>SRI Style Cross</title>
+<link id="l-opaque" rel="stylesheet"
+  href="http://localhost:8130/sri-opaque.css"
+  integrity="__H_CSSOPAQUE__">
+<link id="l-noacao" rel="stylesheet"
+  href="http://localhost:8130/sri-noacao.css"
+  integrity="__H_CSSNOACAO__" crossorigin="anonymous">
+<link id="l-creds" rel="stylesheet"
+  href="http://localhost:8130/sri-creds.css"
+  integrity="__H_CSSCREDS__"
+  crossorigin="use-credentials">
+</head>
+<body>
+<h1>SRI Style Cross</h1>
+<div id="ok"></div>
+<div id="opaquebox" class="box"></div>
+<div id="noacaobox" class="box"></div>
+<div id="credsbox" class="box"></div>
+<div id="log">log</div>
+<script>
+window.__ev = {};
+["l-opaque","l-noacao","l-creds"].forEach(
+  function (id) {
+    var el = document.getElementById(id);
+    el.addEventListener("load", function () {
+      window.__ev[id] = "load";
+    });
+    el.addEventListener("error", function () {
+      window.__ev[id] = "error";
+    });
+  });
+</script>
+<script>
+""" + SRI_JS_COMMON + """
+function bg(id) {
+  var cs = getComputedStyle(
+    document.getElementById(id));
+  return cs ? cs.backgroundColor : "?";
+}
+setTimeout(function () {
+  ok = leg("style-opaque-block",
+           bg("opaquebox") !== "rgb(0, 200, 0)" &&
+           window.__ev["l-opaque"] === "error",
+           bg("opaquebox")) && ok;
+  ok = leg("style-noacao-block",
+           bg("noacaobox") !== "rgb(0, 200, 0)" &&
+           window.__ev["l-noacao"] === "error",
+           bg("noacaobox")) && ok;
+  ok = leg("style-creds",
+           bg("credsbox") === "rgb(0, 200, 0)" &&
+           window.__ev["l-creds"] === "load",
+           bg("credsbox")) && ok;
+  if (ok) document.getElementById("ok").className =
+    "good";
+  document.getElementById("log").textContent =
+    "sri style2 done";
+  console.log("SRI done=ok");
+}, 900);
+</script>
+</body>
+</html>
+"""
+SRI_STYLE2_PAGE = (SRI_STYLE2_PAGE
+    .replace("__H_CSSOPAQUE__",
+             _sri_hash("sha256", SRI_CSS_OPAQUE))
+    .replace("__H_CSSNOACAO__",
+             _sri_hash("sha256", SRI_CSS_NOACAO))
+    .replace("__H_CSSCREDS__",
+             _sri_hash("sha256", SRI_CSS_CREDS)))
+
+SRI_DEMO_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>SRI Demo</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 44px; height: 70px; margin: 0;
+       background-color: rgb(60, 60, 60);
+       color: rgb(255,255,255); }
+  #try { display: block; width: 700px; height: 140px;
+         font-size: 40px;
+         background-color: rgb(200, 90, 0);
+         color: rgb(255,255,255); }
+  #log { font-size: 34px; height: 460px;
+         background-color: rgb(255, 245, 200); }
+  #ok { width: 240px; height: 80px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+</style></head>
+<body>
+<h1>Subresource Integrity Demo</h1>
+<div id="ok"></div>
+<button id="try">Run integrity checks</button>
+<div id="log">sha256/384/512 + Client Hints</div>
+<script src="/sri-good.js" integrity="__H_GOOD__"></script>
+<script src="/sri-tamper.js"
+  integrity="__H_TAMPER__"></script>
+<script>
+document.getElementById("try").addEventListener(
+  "click", function () {
+    var lines = [];
+    lines.push("good script ran=" +
+               (window.__sriGood === 1));
+    lines.push("tampered script blocked=" +
+               (!window.__sriTamper));
+    var uad = navigator.userAgentData;
+    lines.push("brands=" +
+               (uad ? uad.brands[0].brand + " " +
+                      uad.brands[0].version : "none"));
+    lines.push("platform=" +
+               (uad ? uad.platform : "none") +
+               " mobile=" + (uad ? uad.mobile : "?"));
+    fetch("/sri-echo").then(function (r) {
+      return r.text();
+    }).then(function (t) {
+      lines.push(t.replace(/\\n/g, " | "));
+      document.getElementById("log").textContent =
+        lines.join(" ;; ");
+      document.getElementById("ok").className =
+        "good";
+      console.log("DEMO sri=ok " + lines.join("; "));
+    }).catch(function (e) {
+      console.log("DEMO sri=FAIL " + (e && e.name));
+    });
+    console.log("DEMO tried");
+  });
+console.log("DEMO ready=ok");
+</script>
+</body></html>
+"""
+SRI_DEMO_PAGE = (SRI_DEMO_PAGE
+    .replace("__H_GOOD__", _sri_hash("sha256", SRI_JS_GOOD))
+    .replace("__H_TAMPER__",
+             _sri_hash("sha256", SRI_JS_TAMPER_PINNED)))
+
+SRI_CHECKS_PAGE = SRI_HEAD + """<title>SRI Checks</title>
+</head>
+<body>
+<h1>SRI Checks</h1>
+<div id="ok" class="good"></div>
+<ul>
+<li>sha256 / sha384 / sha512 integrity match</li>
+<li>Strongest-algorithm rule, options suffix</li>
+<li>Tampered script blocked, sheet never applies</li>
+<li>Invalid metadata stays eligible</li>
+<li>Cross-origin anonymous / use-credentials</li>
+<li>Opaque and no-ACAO cross-origin blocked</li>
+<li>Load and error events on script and link</li>
+<li>Sec-CH-UA low entropy, Accept-CH high entropy</li>
+<li>navigator.userAgentData low and high entropy</li>
+</ul>
+<div id="log">checks done</div>
+<script>
+console.log("SRI checks=ok");
+console.log("SRI done=ok");
+</script>
+</body>
+</html>
+"""
+
 ROUTE_HEADERS = {
     "/permpol.html": [
         ("Permissions-Policy",
@@ -50181,6 +50744,22 @@ ROUTE_HEADERS = {
     ],
     "/fetchmeta-policy.html": [
         ("Referrer-Policy", "origin"),
+    ],
+    # SRI-S1: high-entropy Client Hints opt-in
+    "/sri.html": [
+        ("Accept-CH",
+         "Sec-CH-UA-Arch, Sec-CH-UA-Bitness, "
+         "Sec-CH-UA-Form-Factors, "
+         "Sec-CH-UA-Full-Version-List, "
+         "Sec-CH-UA-Model, "
+         "Sec-CH-UA-Platform-Version, "
+         "Sec-CH-UA-WoW64, "
+         "Sec-CH-UA-Full-Version"),
+    ],
+    "/sri-demo.html": [
+        ("Accept-CH",
+         "Sec-CH-UA-Arch, Sec-CH-UA-Model, "
+         "Sec-CH-UA-Platform-Version"),
     ],
     "/xiso-iso.html": [
         ("Cross-Origin-Opener-Policy",
@@ -50253,6 +50832,12 @@ ROUTES = {
     "/fetchmeta-target.html": (200, FETCHMETA_TARGET_PAGE),
     "/fetchmeta-demo.html": (200, FETCHMETA_DEMO_PAGE),
     "/fetchmeta-checks.html": (200, FETCHMETA_CHECKS_PAGE),
+    "/sri.html": (200, SRI_PAGE),
+    "/sri-cross.html": (200, SRI_CROSS_PAGE),
+    "/sri-style.html": (200, SRI_STYLE_PAGE),
+    "/sri-style2.html": (200, SRI_STYLE2_PAGE),
+    "/sri-demo.html": (200, SRI_DEMO_PAGE),
+    "/sri-checks.html": (200, SRI_CHECKS_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),
@@ -51398,8 +51983,145 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+
+    def _sri(self, path):
+        """SRI-S1 endpoints: every hit is logged with
+        Host, Origin, Cookie, Sec-CH-UA* and
+        Sec-Fetch-Mode/Dest (wire evidence).  Bodies
+        are the exact bytes the fixture pages pin;
+        ACAO shape varies by path (star / credentialed
+        echo / none)."""
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 0:
+            self.rfile.read(n)
+        host = self.headers.get("Host") or "-"
+        origin = self.headers.get("Origin") or "-"
+        cookie = self.headers.get("Cookie") or "-"
+        ua = self.headers.get("Sec-CH-UA") or "-"
+        mobile = self.headers.get(
+            "Sec-CH-UA-Mobile") or "-"
+        platform = self.headers.get(
+            "Sec-CH-UA-Platform") or "-"
+        arch = self.headers.get("Sec-CH-UA-Arch") or "-"
+        model = self.headers.get(
+            "Sec-CH-UA-Model") or "-"
+        mode = self.headers.get("Sec-Fetch-Mode") or "-"
+        dest = self.headers.get("Sec-Fetch-Dest") or "-"
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST SRI {self.command} {path} "
+                f"host={host} origin={origin} "
+                f"cookie={cookie} ua={ua} "
+                f"mobile={mobile} platform={platform} "
+                f"arch={arch} model={model} "
+                f"mode={mode} dest={dest}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+        star = [("Access-Control-Allow-Origin", "*")]
+        cred = [("Access-Control-Allow-Origin",
+                 origin if origin != "-" else "*"),
+                ("Access-Control-Allow-Credentials",
+                 "true")]
+        js = "application/javascript"
+        css = "text/css"
+        table = {
+            "/sri-good.js": (SRI_JS_GOOD, js, []),
+            "/sri-384.js": (SRI_JS_384, js, []),
+            "/sri-512.js": (SRI_JS_512, js, []),
+            "/sri-multi.js": (SRI_JS_MULTI, js, []),
+            "/sri-tamper.js": (SRI_JS_TAMPER_SERVED,
+                               js, []),
+            "/sri-invalid.js": (SRI_JS_INVALID, js, []),
+            "/sri-cross.js": (SRI_JS_CROSS, js, star),
+            "/sri-opaque.js": (SRI_JS_OPAQUE, js, star),
+            "/sri-creds.js": (SRI_JS_CREDS, js, cred),
+            "/sri-noacao.js": (SRI_JS_NOACAO, js, []),
+            "/sri-credstar.js": (SRI_JS_CREDSTAR, js,
+                                 star + [(
+                                     "Access-Control-"
+                                     "Allow-Credentials",
+                                     "true")]),
+            "/sri-redir-target.js": (SRI_JS_REDIR, js,
+                                     star),
+            "/sri-good.css": (SRI_CSS_GOOD, css, []),
+            "/sri-tamper.css": (SRI_CSS_TAMPER_SERVED,
+                                css, []),
+            "/sri-cross.css": (SRI_CSS_CROSS, css, star),
+            "/sri-opaque.css": (SRI_CSS_OPAQUE, css,
+                                star),
+            "/sri-noacao.css": (SRI_CSS_NOACAO, css, []),
+            "/sri-creds.css": (SRI_CSS_CREDS, css, cred),
+        }
+        if path == "/sri-redir.js":
+            self.send_response(302)
+            self.send_header(
+                "Location",
+                "http://localhost:8130"
+                "/sri-redir-target.js")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/sri-set-cookie":
+            body = b"sri-set-ok\n"
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "text/plain")
+            for k, v in cred:
+                self.send_header(k, v)
+            self.send_header("Set-Cookie",
+                             "sric=1; Path=/")
+            self.send_header("Content-Length",
+                             str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/sri-echo":
+            def h(name):
+                return self.headers.get(name) or "-"
+            body = (
+                f"ua={h('Sec-CH-UA')}\n"
+                f"mobile={h('Sec-CH-UA-Mobile')}\n"
+                f"platform={h('Sec-CH-UA-Platform')}\n"
+                f"arch={h('Sec-CH-UA-Arch')}\n"
+                f"bitness={h('Sec-CH-UA-Bitness')}\n"
+                f"form={h('Sec-CH-UA-Form-Factors')}\n"
+                f"fvl={h('Sec-CH-UA-Full-Version-List')}\n"
+                f"model={h('Sec-CH-UA-Model')}\n"
+                f"platver="
+                f"{h('Sec-CH-UA-Platform-Version')}\n"
+                f"wow64={h('Sec-CH-UA-WoW64')}\n"
+                f"fullver={h('Sec-CH-UA-Full-Version')}\n"
+                f"origin={origin}\n"
+                f"cookie={cookie}\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "text/plain")
+            for k, v in star:
+                self.send_header(k, v)
+            self.send_header("Content-Length",
+                             str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path not in table:
+            self.send_error(404)
+            return
+        body, ctype, extra = table[path]
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        for k, v in extra:
+            self.send_header(k, v)
+        self.send_header("Content-Length",
+                         str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path.startswith("/sri-") and \
+                path not in ROUTES:
+            self._sri(path)
+            return
         if path.startswith("/fetchmeta-") and \
                 path not in ROUTES:
             self._fetchmeta(path)

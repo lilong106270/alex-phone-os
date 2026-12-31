@@ -632,7 +632,10 @@ class Handler(BaseHTTPRequestHandler):
                   "feature-policy",
                   # FETCHMETA-S1: Referrer-Policy rides
                   # along (the CSP-S1 shape, sixth time)
-                  "referrer-policy"):
+                  "referrer-policy",
+                  # SRI-S1: Client Hints negotiation
+                  # rides along (the same shape)
+                  "accept-ch", "critical-ch"):
             if k in hdrs:
                 self.send_header(k, hdrs[k])
         # CORS-S1: CORS answer headers ride along -

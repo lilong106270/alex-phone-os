@@ -43,6 +43,9 @@ struct fm_ctx {
     int user;      /* Sec-Fetch-User: ?1 */
     int site_none;
     int no_referrer; /* FETCHMETA: explicit referrer:"" - site still from initiator, no Referer */
+    int cors_origin; /* SRI-S1: send Origin on a
+                        cross-origin CORS-mode request
+                        (script/link crossorigin) */
 };
 
 int fm_policy_parse(const char *s);

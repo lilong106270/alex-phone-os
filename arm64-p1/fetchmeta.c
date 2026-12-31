@@ -552,6 +552,20 @@ int fm_headers(const struct fm_ctx *ctx,
     if (!ctx || !ctx->used || !target) return 0;
     fm_parse_url(target, &b);
     if (!b.ok) return 0;
+    if (ctx->cors_origin && ctx->initiator[0] &&
+        n < cap) {
+        /* SRI-S1: Origin names the initiator, sent
+           only when the hop is cross-origin */
+        struct fm_url ia;
+        char origin[560];
+        fm_parse_url(ctx->initiator, &ia);
+        if (ia.ok && !fm_same_origin(&ia, &b)) {
+            fm_origin_value(&ia, origin,
+                            (int)sizeof origin);
+            n += snprintf(out + n, (size_t)(cap - n),
+                          "Origin: %s\r\n", origin);
+        }
+    }
     if (!ctx->site_none && !ctx->no_referrer) {
         fm_referrer_value(ctx->initiator, ctx->policy,
                           target, ref,

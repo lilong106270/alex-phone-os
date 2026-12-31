@@ -4210,6 +4210,13 @@ static void wk_install_worker_globals(JSContext *ctx, int wi)
                       JS_NewInt32(ctx, js_host_cores()));
     JS_SetPropertyStr(ctx, nav, "onLine",
                       JS_NewBool(ctx, 1));
+    {
+        /* SRI-S1: navigator.userAgentData */
+        extern void sri_install_uadata(JSContext *,
+                                       JSValue,
+                                       const char *);
+        sri_install_uadata(ctx, nav, W->url);
+    }
     JS_SetPropertyStr(ctx, glob, "navigator", nav);
     JS_SetPropertyStr(
         ctx, glob, "fetch",

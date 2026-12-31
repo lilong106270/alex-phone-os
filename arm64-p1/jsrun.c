@@ -292,6 +292,10 @@ static JSValue js_clear_fn(JSContext *ctx, JSValueConst this_val,
  * absent, not faked: no combinator selectors, no
  * screen object, no accessor properties on dataset. */
 extern int dom_node_count(void);
+/* SRI-S1: Client Hints identity (sri.c) */
+extern void sri_install_uadata(JSContext *ctx,
+                               JSValue nav,
+                               const char *url);
 extern int dom_by_id(const char *id);
 extern int dom_query_all(const char *sel, int scope,
                          int *out, int cap);
@@ -10559,6 +10563,77 @@ static JSValue js_el_get_svg_document(JSContext *ctx,
     return JS_NULL; /* no SVG document in a frame */
 }
 
+/* SRI-S1: integrity (script/link) and crossOrigin
+   (script/link/img/video/audio) reflection.
+   crossOrigin absent reads null; "" and invalid
+   values read "anonymous"; use-credentials reads
+   itself; setting null removes the attribute. */
+static int js_el_tag_is(JSContext *ctx, JSValueConst t,
+                        const char *a, const char *b,
+                        const char *c, const char *d,
+                        const char *e, int *node_out)
+{
+    int node = js_el_node(ctx, t);
+    char tag[24];
+    if (node < 0)
+        return 0;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (node_out)
+        *node_out = node;
+    return (a && strcmp(tag, a) == 0) ||
+           (b && strcmp(tag, b) == 0) ||
+           (c && strcmp(tag, c) == 0) ||
+           (d && strcmp(tag, d) == 0) ||
+           (e && strcmp(tag, e) == 0);
+}
+static JSValue js_el_integrity_get(JSContext *ctx,
+                                   JSValueConst t)
+{
+    if (!js_el_tag_is(ctx, t, "script", "link", 0, 0,
+                      0, 0))
+        return JS_UNDEFINED;
+    return js_attr_get(ctx, t, "integrity");
+}
+static JSValue js_el_integrity_set(JSContext *ctx,
+                                   JSValueConst t,
+                                   JSValueConst a)
+{
+    if (!js_el_tag_is(ctx, t, "script", "link", 0, 0,
+                      0, 0))
+        return JS_DupValue(ctx, a);
+    js_attr_set(ctx, t, a, "integrity");
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_el_crossorigin_get(JSContext *ctx,
+                                     JSValueConst t)
+{
+    int node;
+    char buf[128];
+    if (!js_el_tag_is(ctx, t, "script", "link", "img",
+                      "video", "audio", &node))
+        return JS_UNDEFINED;
+    if (dom_get_attr(node, "crossorigin", buf,
+                     (int)sizeof buf) < 0)
+        return JS_NULL;
+    if (strcmp(buf, "use-credentials") == 0)
+        return JS_NewString(ctx, "use-credentials");
+    return JS_NewString(ctx, "anonymous");
+}
+static JSValue js_el_crossorigin_set(JSContext *ctx,
+                                     JSValueConst t,
+                                     JSValueConst a)
+{
+    int node;
+    if (!js_el_tag_is(ctx, t, "script", "link", "img",
+                      "video", "audio", &node))
+        return JS_DupValue(ctx, a);
+    if (JS_IsNull(a) || JS_IsUndefined(a)) {
+        dom_del_attr(node, "crossorigin");
+        return JS_DupValue(ctx, a);
+    }
+    js_attr_set(ctx, t, a, "crossorigin");
+    return JS_DupValue(ctx, a);
+}
 static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("tagName", js_el_tagname, js_noop_set),
     JS_CGETSET_DEF("id", js_el_id_get, js_el_id_set),
@@ -10614,6 +10689,12 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("referrerPolicy",
                    js_el_referrer_policy_get,
                    js_el_referrer_policy_set),
+    /* SRI-S1 */
+    JS_CGETSET_DEF("integrity", js_el_integrity_get,
+                   js_el_integrity_set),
+    JS_CGETSET_DEF("crossOrigin",
+                   js_el_crossorigin_get,
+                   js_el_crossorigin_set),
     JS_CGETSET_DEF("rel", js_el_rel_get, js_el_rel_set),
     JS_CGETSET_DEF("scrolling", js_el_scrolling_get,
                    js_el_scrolling_set),
@@ -11809,6 +11890,93 @@ static void js_dom_event(int node, int type)
 /* SHADOW-S1: dispatch a built event by name
    (slotchange from shadow.c's tick; custom names
    bubble and compose) */
+/* SRI-S1: script/link load+error - resource events
+   do not bubble; the onload/onerror property and
+   the inline handler attribute run beside the
+   addEventListener listeners */
+void js_dom_resource_event(int node, const char *type)
+{
+    struct js_click_job job;
+    int t;
+    if (!g_ctx || node <= 0 || !type)
+        return;
+    t = js_event_type_of(type);
+    if (t < 0)
+        return;
+    memset(&job, 0, sizeof job);
+    job.node = node;
+    job.type = t;
+    job.bubbles = 0;
+    job.composed = 0;
+    job.ev = JS_UNDEFINED;
+    if (js_on_js_stack())
+        js_click_body(&job);
+    else
+        js_invoke((void *)js_click_body, &job,
+                  (void *)(g_js_stack + (1 << 20)));
+    /* handler property / attribute */
+    {
+        JSValue el = js_el_wrap(node);
+        char pname[16], code[1024];
+        JSValue fn;
+        snprintf(pname, sizeof pname, "on%s", type);
+        fn = JS_GetPropertyStr(g_ctx, el, pname);
+        if (JS_IsFunction(g_ctx, fn)) {
+            JSValue ev = JS_NewObject(g_ctx);
+            JSValue r;
+            JS_SetPropertyStr(g_ctx, ev, "type",
+                              JS_NewString(g_ctx, type));
+            JS_SetPropertyStr(g_ctx, ev, "target",
+                              JS_DupValue(g_ctx, el));
+            JS_SetPropertyStr(
+                g_ctx, ev, "currentTarget",
+                JS_DupValue(g_ctx, el));
+            r = JS_Call(g_ctx, fn, el, 1, &ev);
+            if (JS_IsException(r))
+                js_report_exception(g_ctx);
+            JS_FreeValue(g_ctx, r);
+            JS_FreeValue(g_ctx, ev);
+        } else if (dom_get_attr(node, pname, code,
+                                (int)sizeof code) >= 0 &&
+                   code[0]) {
+            /* inline handler attribute: compiled as
+               function(event){...} with this=element;
+               CSP script-src-attr folds into the
+               inline-script gate */
+            extern int csp_allow_inline(int, const char *,
+                                        const char *, int);
+            if (csp_allow_inline(1 /* CSPD_SCRIPT */, "", code,
+                                 (int)strlen(code))) {
+                char src[1200];
+                JSValue f, ev, r;
+                snprintf(src, sizeof src,
+                         "(function(event){%s})", code);
+                f = JS_Eval(g_ctx, src, strlen(src),
+                            "inline-handler",
+                            JS_EVAL_TYPE_GLOBAL);
+                if (JS_IsFunction(g_ctx, f)) {
+                    ev = JS_NewObject(g_ctx);
+                    JS_SetPropertyStr(
+                        g_ctx, ev, "type",
+                        JS_NewString(g_ctx, type));
+                    JS_SetPropertyStr(
+                        g_ctx, ev, "target",
+                        JS_DupValue(g_ctx, el));
+                    r = JS_Call(g_ctx, f, el, 1, &ev);
+                    if (JS_IsException(r))
+                        js_report_exception(g_ctx);
+                    JS_FreeValue(g_ctx, r);
+                    JS_FreeValue(g_ctx, ev);
+                } else if (JS_IsException(f)) {
+                    js_report_exception(g_ctx);
+                }
+                JS_FreeValue(g_ctx, f);
+            }
+        }
+        JS_FreeValue(g_ctx, fn);
+        JS_FreeValue(g_ctx, el);
+    }
+}
 void js_dom_event_named(int node, const char *type)
 {
     int t;
@@ -26015,6 +26183,9 @@ static void js_install_globals(JSContext *ctx)
             JS_UNDEFINED,
             JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
         JS_FreeAtom(ctx, at);
+        /* SRI-S1: navigator.userAgentData (secure
+           context only, inside the installer) */
+        sri_install_uadata(ctx, nav, g_js_url);
         JS_SetPropertyStr(ctx, glob, "navigator",
                           JS_DupValue(ctx, nav));
         /* SW-S1: navigator.serviceWorker + caches */

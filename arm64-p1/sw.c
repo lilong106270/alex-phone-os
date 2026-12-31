@@ -3138,6 +3138,13 @@ static int sw_ensure_realm(int wi)
                      "AlexBrowser/1.0"));
     /* BGSYNC-S1: worker badging (scope's app icon) */
     bgsync_sw_nav(w->ctx, w->rt, v, w->reg);
+    {
+        /* SRI-S1: navigator.userAgentData */
+        extern void sri_install_uadata(JSContext *,
+                                       JSValue,
+                                       const char *);
+        sri_install_uadata(w->ctx, v, w->script_url);
+    }
     JS_SetPropertyStr(w->ctx, glob, "navigator", v);
     /* console */
     v = JS_NewObject(w->ctx);
