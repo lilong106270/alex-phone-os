@@ -2090,6 +2090,13 @@ int sw_cache_add_c(int ci, const char *url,
        Request rejects before any fetch), so a
        body rides only when the realm's Request
        carries one on a GET. */
+    /* WGATE-S11: Cache storage is http(s)-only
+       (the Cache spec put rule): a data:/blob:/
+       other-scheme add rejects before any fetch,
+       even though fetch() itself can read data:/
+       blob: behind connect-src */
+    if (!wg_is_http_url(url))
+        return -2;
     snprintf(worker_url, sizeof worker_url, "%s/",
              ci >= 0 && ci < SW_MAX_CACHES &&
                      g_caches[ci].used

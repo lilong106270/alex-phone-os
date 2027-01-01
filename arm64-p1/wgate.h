@@ -59,8 +59,23 @@
  *    hit skips the OPTIONS leg, an expired or
  *    non-covering entry re-preflights. The page
  *    realm no longer keeps a cache of its own.
- *  - Non-http(s) targets are not gated (the page
- *    rule); the host fetch then fails them as before.
+ *  - WGATE-S11: non-http(s) targets are gated.
+ *    data:/blob: ride the same CSP connect-src check
+ *    as http(s) (an explicit data:/blob: source is
+ *    required when a policy names connect-src;
+ *    'self' and * never match them), then resolve
+ *    locally: data: decodes (mime from the URL,
+ *    default text/plain;charset=US-ASCII), blob:
+ *    reads the registered bytes only when the
+ *    creator origin embedded in the URL is the
+ *    realm origin (a cross-origin or revoked blob
+ *    is a network error in every mode; mode
+ *    same-origin likewise refuses data:, whose
+ *    origin is opaque). GET/HEAD only, HEAD body
+ *    empty, type basic (never opaque, even
+ *    no-cors). Every other scheme (file:, about:,
+ *    ws:, javascript:, ...) is a network error
+ *    after the CSP check, never sent anywhere.
  */
 #ifndef ALEX_WGATE_H
 #define ALEX_WGATE_H
@@ -195,6 +210,21 @@ int wg_filter_headers(const char *hdrs, int hlen,
  * validated preflight answer (methods/headers are
  * the Allow-Methods/Allow-Headers values, hdrs the
  * raw response block Max-Age is read from). */
+/* WGATE-S11: 1 when url's scheme is http/https.
+ * wg_nonhttp_fetch settles a data:/blob: target
+ * locally (or refuses another scheme) for the page
+ * realm, which runs its own CSP connect-src check
+ * first; wg_fetch runs that check itself before
+ * delegating here. origin is the realm origin,
+ * mode WG_MODE_*, method normalized. hdrs/out are
+ * filled like wg_fetch's. Returns 0 / -1. */
+int wg_is_http_url(const char *url);
+int wg_nonhttp_fetch(const char *url,
+                     const char *origin,
+                     const char *method, int mode,
+                     char *hdrs, int hdrcap,
+                     struct wg_out *out);
+
 int wg_pcache_covers(const char *origin,
                      const char *url, int cred,
                      const char *method,

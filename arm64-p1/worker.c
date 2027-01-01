@@ -2002,8 +2002,9 @@ void wk_blob_url_revoke(int id)
                    sizeof g_wk.bloburls[i]);
         }
 }
-int wk_blob_url_lookup(const char *url, char **out,
-                       int *out_len)
+int wk_blob_url_lookup2(const char *url, char **out,
+                        int *out_len, char *type,
+                        int tcap)
 {
     /* ORIGIN-S1: blob:<origin>/alexphone-blob-<id>,
        legacy blob:alexphone-blob-<id> still parses */
@@ -2030,9 +2031,17 @@ int wk_blob_url_lookup(const char *url, char **out,
                    (size_t)g_wk.bloburls[i].len);
             (*out)[g_wk.bloburls[i].len] = 0;
             *out_len = g_wk.bloburls[i].len;
+            if (type && tcap > 0)
+                wk_scopy(type, g_wk.bloburls[i].type,
+                         tcap);
             return 0;
         }
     return -1;
+}
+int wk_blob_url_lookup(const char *url, char **out,
+                       int *out_len)
+{
+    return wk_blob_url_lookup2(url, out, out_len, 0, 0);
 }
 static int wk_b64_val(int c)
 {
@@ -3025,6 +3034,18 @@ static JSValue wk_import_scripts(JSContext *ctx,
         xo = 0;
         if (wk_starts(ref, "data:") || wk_starts(ref, "blob:")) {
             wk_scopy(url, ref, sizeof url);
+            /* WGATE-S11: a blob: script is readable
+               only by its creator origin */
+            if (wk_starts(ref, "blob:")) {
+                wk_origin_of(url, origin,
+                             sizeof origin);
+                if (!wk_eq(origin, "null") &&
+                    !wk_eq(origin,
+                           g_wk.workers[wi].origin))
+                    return wk_throw_dom(
+                        ctx, "NetworkError",
+                        "importScripts blob origin");
+            }
         } else {
             if (sw_host_resolve(g_wk.workers[wi].url, ref,
                                 url, sizeof url) != 0)
@@ -3311,8 +3332,19 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
         wk_scopy(ref, s, sizeof ref);
         JS_FreeCString(ctx, s);
     }
-    if (sw_host_resolve(g_wk.workers[wi].url, ref, url,
-                        sizeof url) != 0)
+    /* WGATE-S11: an absolute scheme URL rides
+       verbatim to the gate (data:/blob: settle
+       locally behind CSP connect-src, any other
+       scheme refuses there); relative refs resolve
+       as before */
+    if (strchr(ref, ':') &&
+        (!strchr(ref, '/') ||
+         strchr(ref, ':') < strchr(ref, '/')) &&
+        !wk_starts(ref, "http:") &&
+        !wk_starts(ref, "https:"))
+        wk_scopy(url, ref, sizeof url);
+    else if (sw_host_resolve(g_wk.workers[wi].url, ref,
+                             url, sizeof url) != 0)
         return wk_rejected(
             ctx, wk_dom_error(ctx, "TypeError", "bad URL"));
     wk_scopy(method, "GET", sizeof method);

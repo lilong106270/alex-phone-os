@@ -24879,17 +24879,19 @@ static int g_fetch_method; /* 0 GET, 1 POST */
    keep the exact GET/POST construction they had. The
    body rides g_fetch_body like a POST body. */
 static char g_fetch_verb[16];
-/* WGATE-S10: armed only around one sw_host_net_fetch
-   leg whose GET carries a body (a Cache add Request
-   body threaded through the gate): the verb channel
-   then reads "GET" and the script builder emits
-   Content-Type/Content-Length + body like a POST.
-   Page loads and the script job engine never arm it
-   (their GET/HEAD body rule already threw). */
-static int g_fetch_get_body;
+/* WGATE-S10/S11: armed only around one
+   sw_host_net_fetch leg whose GET or HEAD carries
+   a body (a Cache add Request body, or an SW/
+   worker HEAD body, threaded through the gate):
+   the verb channel then reads "GET"/"HEAD" and
+   the script builder emits Content-Type/
+   Content-Length + body like a POST. Page loads
+   and the script job engine never arm it (their
+   GET/HEAD body rule already threw). */
+static int g_fetch_verb_body;
 static int web_req_has_body(void)
 {
-    return g_fetch_method == 1 || g_fetch_get_body ||
+    return g_fetch_method == 1 || g_fetch_verb_body ||
            (g_fetch_verb[0] && !s_eq(g_fetch_verb, "GET") &&
             !s_eq(g_fetch_verb, "HEAD") &&
             !s_eq(g_fetch_verb, "OPTIONS"));
@@ -29031,7 +29033,7 @@ int sw_host_net_fetch(const char *url, const char *method,
        get-body flag so the script builder emits
        the body */
     g_fetch_verb[0] = 0;
-    g_fetch_get_body = 0;
+    g_fetch_verb_body = 0;
     if (method && !post && !s_eq(method, "GET"))
         web_scopy(g_fetch_verb, method,
                   (int)sizeof(g_fetch_verb));
@@ -29039,8 +29041,17 @@ int sw_host_net_fetch(const char *url, const char *method,
              blen > 0) {
         web_scopy(g_fetch_verb, "GET",
                   (int)sizeof(g_fetch_verb));
-        g_fetch_get_body = 1;
+        g_fetch_verb_body = 1;
     }
+    /* WGATE-S11: HEAD with a body (SW/worker realm
+       Request) rides the same channel - the verb
+       already armed above, the flag makes
+       web_req_has_body true so the builder emits
+       Content-Type/Content-Length + body instead
+       of silently dropping it */
+    if (method && s_eq(method, "HEAD") && body &&
+        blen > 0)
+        g_fetch_verb_body = 1;
     g_fetch_body_len = 0;
     if (web_req_has_body() && body && blen > 0) {
         int k;
@@ -29074,7 +29085,7 @@ int sw_host_net_fetch(const char *url, const char *method,
             if (st == 301 || st == 302 || st == 303) {
                 g_fetch_method = 0;
                 g_fetch_verb[0] = 0;
-                g_fetch_get_body = 0;
+                g_fetch_verb_body = 0;
                 g_fetch_body_len = 0;
             }
             hops++;
@@ -29084,7 +29095,7 @@ int sw_host_net_fetch(const char *url, const char *method,
     }
     g_fetch_method = 0;
     g_fetch_verb[0] = 0;
-    g_fetch_get_body = 0;
+    g_fetch_verb_body = 0;
     g_fetch_body_len = 0;
     g_req_extra_hdrs[0] = 0;
     g_fetch_ctype[0] = 0;
