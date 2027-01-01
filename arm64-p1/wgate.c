@@ -590,9 +590,108 @@ struct wg_pcache_ent {
     char methods[256];
     char headers[512];
     uint64_t expiry; /* host millis */
+    uint64_t expiry_epoch; /* WGATE-S9: wall epoch ms */
 };
 static struct wg_pcache_ent g_wg_pcache[WG_PCACHE_MAX];
 extern uint64_t js_host_millis(void);
+extern uint64_t js_host_epoch_ms(void);
+extern int sw_host_kv_put(const char *key,
+                          const unsigned char *data,
+                          int len);
+extern int sw_host_kv_get(const char *key,
+                          unsigned char *buf, int cap);
+/* WGATE-S9: the cache persists under KV "wgpc"
+   (8176 B quota, entries that do not fit stay
+   session-only); expiry rides the wall epoch so a
+   restart keeps unexpired entries and drops the
+   rest. Loaded lazily on first use. */
+static int g_wg_pcache_loaded;
+static void wg_pcache_persist(void)
+{
+    static unsigned char buf[8176];
+    int n = 0, i;
+    buf[n++] = 1;
+    buf[n++] = 0; /* count patched below */
+    for (i = 0; i < WG_PCACHE_MAX; i++) {
+        struct wg_pcache_ent *e = &g_wg_pcache[i];
+        const char *fields[4];
+        int need = 2 + 8, j;
+        if (!e->used)
+            continue;
+        fields[0] = e->origin;
+        fields[1] = e->url;
+        fields[2] = e->methods;
+        fields[3] = e->headers;
+        for (j = 0; j < 4; j++)
+            need += 2 + (int)strlen(fields[j]);
+        if (n + need > 8176)
+            continue;
+        buf[n++] = (unsigned char)e->cred;
+        buf[n++] = (unsigned char)e->pna;
+        for (j = 0; j < 8; j++)
+            buf[n++] = (unsigned char)
+                (e->expiry_epoch >> (8 * j));
+        for (j = 0; j < 4; j++) {
+            int len = (int)strlen(fields[j]);
+            buf[n++] = (unsigned char)(len & 255);
+            buf[n++] = (unsigned char)(len >> 8);
+            memcpy(buf + n, fields[j], (size_t)len);
+            n += len;
+        }
+        buf[1]++;
+    }
+    sw_host_kv_put("wgpc", buf, n);
+}
+static void wg_pcache_load(void)
+{
+    static unsigned char buf[8176];
+    int len, pos, count, i;
+    uint64_t epoch_now, millis_now;
+    if (g_wg_pcache_loaded)
+        return;
+    g_wg_pcache_loaded = 1;
+    len = sw_host_kv_get("wgpc", buf, 8176);
+    if (len < 2 || buf[0] != 1)
+        return;
+    count = buf[1];
+    pos = 2;
+    epoch_now = js_host_epoch_ms();
+    millis_now = js_host_millis();
+    for (i = 0; i < count && i < WG_PCACHE_MAX; i++) {
+        struct wg_pcache_ent *e = &g_wg_pcache[i];
+        char *fields[4];
+        int caps[4], j;
+        uint64_t exp = 0;
+        if (pos + 10 > len)
+            return;
+        e->cred = buf[pos++];
+        e->pna = buf[pos++];
+        for (j = 0; j < 8; j++)
+            exp |= (uint64_t)buf[pos++] << (8 * j);
+        fields[0] = e->origin; caps[0] = 320;
+        fields[1] = e->url; caps[1] = 512;
+        fields[2] = e->methods; caps[2] = 256;
+        fields[3] = e->headers; caps[3] = 512;
+        for (j = 0; j < 4; j++) {
+            int flen, k;
+            if (pos + 2 > len)
+                return;
+            flen = buf[pos] | (buf[pos + 1] << 8);
+            pos += 2;
+            if (pos + flen > len)
+                return;
+            for (k = 0; k < flen && k < caps[j] - 1; k++)
+                fields[j][k] = (char)buf[pos + k];
+            fields[j][k] = 0;
+            pos += flen;
+        }
+        if (exp <= epoch_now)
+            continue; /* expired while off */
+        e->used = 1;
+        e->expiry_epoch = exp;
+        e->expiry = millis_now + (exp - epoch_now);
+    }
+}
 extern int sw_host_resolve(const char *base,
                            const char *ref, char *out,
                            int cap);
@@ -603,7 +702,9 @@ int wg_pcache_covers(const char *origin,
                             const char *nonsafe, int pna)
 {
     int i;
-    uint64_t now = js_host_millis();
+    uint64_t now;
+    wg_pcache_load();
+    now = js_host_millis();
     for (i = 0; i < WG_PCACHE_MAX; i++) {
         struct wg_pcache_ent *e = &g_wg_pcache[i];
         const char *p;
@@ -652,7 +753,9 @@ void wg_pcache_store(const char *origin,
     char ma[64];
     long secs = 5;
     int i, slot = -1;
-    uint64_t now = js_host_millis();
+    uint64_t now;
+    wg_pcache_load();
+    now = js_host_millis();
     if (hdrs &&
         wg_hdr_find(hdrs, hlen,
                     "access-control-max-age", ma,
@@ -697,7 +800,10 @@ void wg_pcache_store(const char *origin,
         wg_scopy(e->headers, headers ? headers : "",
                  (int)sizeof e->headers);
         e->expiry = now + (uint64_t)secs * 1000;
+        e->expiry_epoch = js_host_epoch_ms() +
+                          (uint64_t)secs * 1000;
     }
+    wg_pcache_persist();
 }
 
 /* CSP connect-src for one hop URL: the realm's own

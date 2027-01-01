@@ -55475,7 +55475,8 @@ def main_wgate():
 
         page("127.0.0.1:8130/wgate-shared.html",
              "WGATE Shared", "WGATESHARED",
-             ["worker-preflight", "shared-cache"],
+             ["worker-preflight", "shared-cache",
+              "persist-preflight"],
              serial=[
                  "wgate preflight ok "
                  "url=http://localhost:8130/"
@@ -55743,6 +55744,71 @@ def main_wgate():
         if not find_colour(img, (0, 200, 0)):
             raise RuntimeError("demo green box missing")
         steps.append("demo tap + green box ok")
+
+        # WGATE-S9 boot2: same disk, fresh boot. The
+        # SW realm recreates from persisted script +
+        # stored imports (no lib refetch on the wire)
+        # and the persisted preflight entry covers
+        # the boot2 PUT (one OPTIONS total).
+        stop_qemu(qemu, qmp)
+        qemu = None
+        log2 = os.path.join(ROOT, "logs",
+                            f"{tag}-boot2-serial.log")
+        qemu, qmp = start_qemu(log2, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60,
+                           log2):
+            raise RuntimeError("boot2 never READY")
+        steps.append("boot2 ok")
+        open_home_app(qmp, log2, "browser")
+        time.sleep(0.6)
+        # page()/nav() read log1; point them at log2
+        log1_orig = log1
+        log1 = log2
+        try:
+            page("127.0.0.1:8130/wgate-sw/boot2.html",
+                 "WGATE Boot2", "WGATEBOOT2",
+                 ["controller", "sw-realm",
+                  "persist-preflight"],
+                 serial=[
+                     "importScripts stored "
+                     "http://127.0.0.1:8130/"
+                     "wgate-sw-lib.js",
+                 ])
+        finally:
+            log1 = log1_orig
+        with open(sitelog) as fh:
+            site2 = fh.read()
+        cors2 = [ln for ln in site2.splitlines()
+                 if "WEBTEST CORS " in ln]
+
+        def cwire2(method, path):
+            return [ln for ln in cors2
+                    if f"WEBTEST CORS {method} {path} "
+                    in ln]
+        checks2 = [
+            ("persisted preflight: one OPTIONS, "
+             "two PUTs across boots",
+             len(cwire2("OPTIONS",
+                        "/cors-pre-persist")) == 1
+             and len(cwire2("PUT",
+                            "/cors-pre-persist"))
+             == 2),
+            ("stored imports: lib fetched once "
+             "across boots",
+             site2.count("WEBTEST GET "
+                         "/wgate-sw-lib.js"
+                         " -> 200") == 1
+             and site2.count(
+                 "WEBTEST GET "
+                 "/wgate-sw-lib-cross.js"
+                 " -> 200") == 2),
+        ]
+        for name, good in checks2:
+            if not good:
+                raise RuntimeError(
+                    f"boot2 wire check failed: {name}")
+        steps.append("boot2 stored imports + persisted "
+                     "preflight ok")
         rc = 0
     except Exception as exc:
         print(f"FAIL wgate: {exc}")
