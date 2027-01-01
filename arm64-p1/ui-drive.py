@@ -55233,9 +55233,18 @@ def main_wgate():
     redirect limit, CSP/PNA on the hop), worker+SW
     preflight cache (hit skips OPTIONS, mismatch
     and Max-Age 0 re-preflight), HEAD cross, SW
-    importScripts (order/sync, cross/throw/missing
+    importScripts (order/sync, throw/missing
     NetworkError) and /wgate-sw2/page.html realm
     script-src blocking SW importScripts.
+    WGATE-S4 legs: /wgate-shared.html worker
+    preflight then page-realm fetch of the same
+    origin+URL+credentials rides the shared cache
+    (pre=1, one OPTIONS for worker+page+SW PUTs on
+    the wire), SW cross-origin importScripts of a
+    no-ACAO lib executes (no-cors classic script),
+    data: import still NetworkError, and
+    /wgate-sw2 realm script-src blocks a cross
+    origin it does not name (no wire hit).
     /wgate-demo.html tap runs the headline legs.
     Evidence: logs/parallel-wgate-serial.log,
     results/parallel-wgate-{page,demo}.png.
@@ -55450,6 +55459,15 @@ def main_wgate():
             raise RuntimeError("green ok box missing")
         steps.append("page shot + green box ok")
 
+        page("127.0.0.1:8130/wgate-shared.html",
+             "WGATE Shared", "WGATESHARED",
+             ["worker-preflight", "shared-cache"],
+             serial=[
+                 "wgate preflight ok "
+                 "url=http://localhost:8130/"
+                 "cors-pre-shared",
+             ])
+
         page("127.0.0.1:8130/wgate-csp.html", "WGATE CSP",
              "WGATECSP",
              ["csp-cross", "csp-redir-cross", "csp-same",
@@ -55499,27 +55517,37 @@ def main_wgate():
               "sw-expose", "sw-mode-same-origin",
               "sw-no-cors-opaque", "sw-same",
               "sw-request-attrs", "sw-import",
-              "sw-import-cross", "sw-import-throw",
+              "sw-import-cross", "sw-import-data",
+              "sw-import-throw",
               "sw-import-missing",
-              "sw-preflight-cache", "sw-redir-ok",
+              "sw-preflight-cache", "sw-shared-cache",
+              "sw-redir-ok",
               "sw-redir-acao-none", "sw-cred-omit",
               "sw-cred-default"],
              serial=[
                  "importScripts "
                  "http://127.0.0.1:8130/wgate-sw-lib.js",
-                 "importScripts blocked origin "
-                 "http://localhost:8130/wgate-sw-lib.js",
+                 "importScripts "
+                 "http://localhost:8130/"
+                 "wgate-sw-lib-cross.js",
                  "wgate preflight cache-hit "
                  "url=http://localhost:8130/"
                  "cors-pre-swcache",
+                 "wgate preflight cache-hit "
+                 "url=http://localhost:8130/"
+                 "cors-pre-shared",
              ])
 
         page("127.0.0.1:8130/wgate-sw2/page.html",
              "WGATE SW2", "WGATESW2",
-             ["controller", "sw2-import-blocked"],
+             ["controller", "sw2-import-blocked",
+              "sw2-import-cross-blocked"],
              serial=[
                  "importScripts blocked csp "
                  "http://127.0.0.1:8130/wgate-sw-lib.js",
+                 "importScripts blocked csp "
+                 "http://192.168.1.50:8130/"
+                 "wgate-sw-lib-cross.js",
              ])
 
         # wire evidence from the site log
@@ -55596,6 +55624,18 @@ def main_wgate():
                    "/pna-redir-noallow-target") == []),
             ("head cross sent once",
              len(cwire("HEAD", "/cors-echo")) == 1),
+            # WGATE-S4 wire evidence
+            ("shared cache: one OPTIONS for worker+"
+             "page+SW PUTs",
+             len(cwire("OPTIONS", "/cors-pre-shared"))
+             == 1 and
+             len(cwire("PUT", "/cors-pre-shared"))
+             == 3),
+            ("sw cross import fetched once, csp-"
+             "blocked cross never sent",
+             site.count("WEBTEST GET "
+                        "/wgate-sw-lib-cross.js"
+                        " -> 200") == 1),
         ]
         for name, good in checks:
             if not good:

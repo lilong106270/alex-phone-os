@@ -3616,3 +3616,75 @@ g_req_extra_hdrs 1024B cap、非 http(s) 不 gate
 保留。tls_root_ca.h 既有修改未纳入。
 **浏览器面：页面 realm 重定向逐跳重 gate +
 SW credentials 线程化销账。**
+
+## WGATE-S4 预检缓存三 realm 共享 + SW importScripts 跨源（2027-01-01）
+
+按 WGATE-S3 明标残余销账两项：
+
+1. **预检缓存三 realm 共享**：wgate.c 的
+   `wg_pcache_covers`/`wg_pcache_store` 去 static 并在
+   wgate.h 声明；jsrun.c 页面缓存（g_cors_cache 结构与
+   实现）删除，`cors_cache_covers`/`cors_cache_store`
+   保留函数名签名改为委托 wg_pcache_*，三处调用点不动。
+   cred 枚举值一致（0/1/2）、URL 字段同为 512 B，委托
+   精确。语义统一到 wgate：expiry 含界（Max-Age: 0 永不
+   覆盖，页面旧语义 `now > expiry` 就此修正）、
+   authorization 不被 `*` allow-headers 覆盖（页面旧
+   covers 本会放行）。页面 realm 不再有独立缓存，
+   wgate.h/jsrun.c 头注释同步。
+2. **SW importScripts 跨源**：sw.c 删除初始 URL 与重定向
+   final_url 两处 same-origin 阻断，改为非 http(s)
+   拒绝（origin 为 "null" 即 NetworkError，data:/blob:
+   仍拒；resolve 本已拒绝，此为明标闸口）。跨源脚本按
+   no-cors 经典脚本语义执行、无 ACAO 要求；fm_ctx_init
+   mode 按 origin 比较：同源 "same-origin"、跨源
+   "no-cors"。保留 realm script-src CSP 闸口（初始与
+   final_url）、COEP/CORP coop_subresource_allow、
+   64 KiB cap、按序同步、异常传播。文件头子集注释同步。
+
+夹具：新增 /wgate-shared.html（worker 先预检
+/cors-pre-shared、页面后同 origin+URL+cred fetch 命中，
+pre=1；SW 腿 sw-shared-cache 再骑同一条目）；
+sw-import-cross 翻为跨源成功执行（无 ACAO 的
+/wgate-sw-lib-cross.js 设全局 23）、新增 sw-import-data
+仍 NetworkError、/wgate-sw2 新增
+sw2-import-cross-blocked（realm script-src 只命名
+localhost，192.168.1.50 跨源被 CSP 阻断且无 wire 命中）。
+首轮夹具为页面先预检、worker 后 fetch，worker 同步脚本
+加载在 fetch promise 续体中失败（load fail、未到站），
+故翻为 worker 先、页面后（任务允许的方向），如实记。
+
+**验证**：BUILD_UI rc=0，UI Image 43,538,744 B／MD5
+`5c2da49ec7cc94b4f94085e3d6d043af`（复建逐字节一致）。
+wgate rc=0（主页 27 腿、shared 2 腿、csp 4 腿、imp
+1 腿、pna 4 腿、pp 1 腿、SW 22 腿、SW2 3 腿、wire
+18 项含共享缓存一 OPTIONS 三 PUT 与跨源 lib 只抓一次、
+demo 绿盒）；cors rc=0（17+18 腿、24 wire）；sw、
+worker（32 checks）、pna（21+4+4 腿、11 wire）、
+fetchmeta rc=0。证据 logs/parallel-{wgate,cors,sw,
+worker,pna,fetchmeta}-*.log、results/parallel-wgate-
+{page,demo}.png。夹具全英文零新字。三门禁全过：默认
+构建 MD5 `07ff86acf3959c10ec7373ac93488b9a`（16,520 B）、
+run-shell s8 diff 零、font_data.h MD5
+`ce9d3ff55674695d9c436a55e7111f0c` 零新字、无 QEMU
+残留。环境插曲：门禁阶段 VM 重启丢工具链（run-shell
+首跑日志为空、qemu 不存在），系统 replay 的 apt-get
+update 在 azure/cogent 源长挂，杀掉该 update 后 replay
+走缓存安装但未含工具链；按既定流程恢复（源备份
+state/ubuntu.sources.wgate-s4.bak→清华源整行换 URIs→
+装 qemu-system-arm/gcc-aarch64-linux-gnu/
+device-tree-compiler/ipxe-qemu→还原 azure+cogent
+源行），核验 QEMU 8.2.2／gcc 13.3.0／dtc 1.7.0 对版，
+默认构建复建 MD5 不变。
+
+**残余明标**：dedicated worker importScripts 仍同源
+子集（data:/blob: 在该 realm 放行，未动）；SW 导入
+字节不持久化；Sec-Fetch-Mode 按初始 URL 定，重定向
+跨 origin 边界保留初始 mode（host 跟随重定向）；跨源
+导入 cookie 行为与同源路径一致（未加抑制）；预检缓存
+满时淘汰首条、不持久化；页面 hop 上限仍引擎 5
+（worker/SW 20）；opaque respondWith 全语义、
+g_req_extra_hdrs 1024B cap、非 http(s) fetch 不 gate
+保留。tls_root_ca.h 既有修改未纳入。
+**浏览器面：预检缓存三 realm 共享 + SW importScripts
+跨源销账。**

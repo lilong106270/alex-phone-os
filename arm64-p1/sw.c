@@ -24,20 +24,27 @@
  *  - Interception: GET navigations and page fetch/XHR
  *    from a controlled page. Subresources (img/css/
  *    script/media) are NOT intercepted in this step.
- *  - WGATE-S2: importScripts in the SW realm -
+ *  - WGATE-S2/S4: importScripts in the SW realm -
  *    synchronous, arguments in order, resolved
- *    against the SW script URL, same-origin only
- *    (data:/blob:/cross-origin throw NetworkError),
- *    gated by the realm policy's script-src when
- *    the SW script carried one (else the creating
- *    page's set, the stated inheritance), COEP/CORP
- *    checked on the response, redirect targets
- *    re-checked same-origin + script-src, body cap
- *    64 KiB, evaluated in the realm global scope
- *    with exceptions propagating to the caller.
- *    Imported bytes are not persisted: a recreated
- *    realm re-evaluates the main script, which
- *    re-imports over the network (stated).
+ *    against the SW script URL, http(s) only
+ *    (data:/blob:/other schemes throw NetworkError).
+ *    WGATE-S4: cross-origin imports run, as classic
+ *    no-cors scripts do - no ACAO requirement, the
+ *    Sec-Fetch-Mode is "no-cors" cross-origin and
+ *    "same-origin" same-origin (decided on the
+ *    initial URL; the host follows redirects, so a
+ *    hop crossing an origin boundary keeps the
+ *    initial mode - stated). Gated by the realm
+ *    policy's script-src when the SW script carried
+ *    one (else the creating page's set, the stated
+ *    inheritance), COEP/CORP checked on the
+ *    response, redirect targets re-checked http(s)
+ *    + script-src, body cap 64 KiB, evaluated in
+ *    the realm global scope with exceptions
+ *    propagating to the caller. Imported bytes are
+ *    not persisted: a recreated realm re-evaluates
+ *    the main script, which re-imports over the
+ *    network (stated).
  *  - Push, navigation preload,
  *    clients.get/openWindow: not implemented (absent,
  *    feature-detectable).  NOTIF-S1 adds
@@ -3023,9 +3030,11 @@ static JSValue sw_cleartimeout_fn(JSContext *ctx,
     }
     return JS_UNDEFINED;
 }
-/* WGATE-S2: SW realm importScripts - synchronous,
-   in argument order, same-origin only, realm
-   script-src gate (see the file-header subset) */
+/* WGATE-S2/S4: SW realm importScripts -
+   synchronous, in argument order, http(s) only,
+   cross-origin as a classic no-cors script (no
+   ACAO requirement), realm script-src gate (see
+   the file-header subset) */
 static JSValue sw_import_scripts_fn(JSContext *ctx,
                                     JSValueConst t,
                                     int argc,
@@ -3041,7 +3050,7 @@ static JSValue sw_import_scripts_fn(JSContext *ctx,
         char origin[320], final_url[SW_URL_MAX];
         static char hdrs[4096];
         char *body = 0;
-        int status = -1, hlen = 0, blen = 0, rc;
+        int status = -1, hlen = 0, blen = 0, rc, xo;
         JSValue v;
         if (!s)
             return JS_EXCEPTION;
@@ -3053,15 +3062,19 @@ static JSValue sw_import_scripts_fn(JSContext *ctx,
                                      ctx, "NetworkError",
                                      "invalid import URL"));
         sw_origin_of(url, origin, (int)sizeof origin);
-        if (!sw_eq(origin, g_regs[w->reg].origin)) {
+        if (sw_eq(origin, "null")) {
+            /* data:/blob:/other non-http(s) schemes:
+               resolve already refuses them, this is
+               the stated gate if that ever changes */
             sw_marker2("importScripts blocked origin ",
                        url);
             return JS_Throw(
                 ctx, sw_dom_error(
                          ctx, "NetworkError",
                          "importScripts must be "
-                         "same-origin"));
+                         "http(s)"));
         }
+        xo = !sw_eq(origin, g_regs[w->reg].origin);
         {
             int realm = csp_realm_allow_url(
                 w->script_url, CSPD_SCRIPT, url);
@@ -3080,7 +3093,8 @@ static JSValue sw_import_scripts_fn(JSContext *ctx,
         {
             struct fm_ctx fctx;
             fm_ctx_init(&fctx, w->script_url,
-                        FM_POL_DEFAULT, "same-origin",
+                        FM_POL_DEFAULT,
+                        xo ? "no-cors" : "same-origin",
                         "script", 0);
             fm_arm(&fctx);
         }
@@ -3100,10 +3114,12 @@ static JSValue sw_import_scripts_fn(JSContext *ctx,
                          "importScripts load failed"));
         }
         /* a redirect target is re-checked: still
-           same-origin and still script-src allowed */
+           http(s) and still script-src allowed; a
+           cross-origin landing runs no-cors like a
+           cross-origin start (WGATE-S4) */
         sw_origin_of(final_url, origin,
                      (int)sizeof origin);
-        if (!sw_eq(origin, g_regs[w->reg].origin)) {
+        if (sw_eq(origin, "null")) {
             free(body);
             sw_marker2("importScripts blocked origin ",
                        final_url);
@@ -3111,7 +3127,7 @@ static JSValue sw_import_scripts_fn(JSContext *ctx,
                 ctx, sw_dom_error(
                          ctx, "NetworkError",
                          "importScripts must be "
-                         "same-origin"));
+                         "http(s)"));
         }
         {
             int realm = csp_realm_allow_url(

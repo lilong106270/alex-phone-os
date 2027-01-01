@@ -1,5 +1,7 @@
-/* wgate.h - WGATE-S1/S2: worker / service-worker
- * realm fetch gate, shared by worker.c and sw.c.
+/* wgate.h - WGATE-S1/S2/S4: worker / service-
+ * worker realm fetch gate, shared by worker.c and
+ * sw.c; WGATE-S4 also hosts the one preflight
+ * cache all three realms (page included) share.
  *
  * The five stated residuals this closes (CSP-S1 /
  * CORS-S1 / PNA-S1 / PERMPOL-S1 / FETCHMETA-S1):
@@ -46,14 +48,17 @@
  *    method and body. A redirect to a non-http(s)
  *    URL is a network error. Cookie suppression
  *    is likewise decided per hop.
- *  - WGATE-S2: a worker/SW preflight cache (16
- *    entries, origin+URL+credentials keyed, PNA
- *    answers flagged, Access-Control-Max-Age
- *    default 5 s clamped to 86400 s, expiry
- *    inclusive) shared by both realms; a covering
+ *  - WGATE-S2/S4: ONE preflight cache (16 entries,
+ *    origin+URL+credentials keyed, PNA answers
+ *    flagged, Access-Control-Max-Age default 5 s
+ *    clamped to 86400 s, expiry inclusive so
+ *    Max-Age: 0 never covers, a "*" allow-headers
+ *    answer never covers authorization) shared by
+ *    all three realms - page (jsrun.c delegates
+ *    here, WGATE-S4), worker and SW; a covering
  *    hit skips the OPTIONS leg, an expired or
  *    non-covering entry re-preflights. The page
- *    realm cache (jsrun.c) stays separate.
+ *    realm no longer keeps a cache of its own.
  *  - Non-http(s) targets are not gated (the page
  *    rule); the host fetch then fails them as before.
  */
@@ -164,5 +169,28 @@ int wg_fetch(const struct wg_req *rq, char *hdrs,
 int wg_filter_headers(const char *hdrs, int hlen,
                       int xo, int cred, int opaque,
                       char *out, int cap);
+
+/* WGATE-S4: the shared three-realm preflight cache.
+ * cred is WG_CRED_* (the page realm's CORS_CRED_*
+ * values are identical: 0/1/2); nonsafe is the
+ * comma-separated non-safelisted request header
+ * names; pna asks for a private-network-flagged
+ * answer. wg_pcache_covers returns 1 when a live
+ * entry covers method+headers (expiry inclusive:
+ * Max-Age: 0 never covers; "*" never covers
+ * authorization). wg_pcache_store records a
+ * validated preflight answer (methods/headers are
+ * the Allow-Methods/Allow-Headers values, hdrs the
+ * raw response block Max-Age is read from). */
+int wg_pcache_covers(const char *origin,
+                     const char *url, int cred,
+                     const char *method,
+                     const char *nonsafe, int pna);
+void wg_pcache_store(const char *origin,
+                     const char *url, int cred,
+                     const char *methods,
+                     const char *headers,
+                     const char *hdrs, int hlen,
+                     int pna);
 
 #endif

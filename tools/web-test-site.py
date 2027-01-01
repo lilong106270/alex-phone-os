@@ -51370,6 +51370,21 @@ async function runMain() {
   leg("head-cross", r.status === 200 && t === "",
       "status=" + r.status + " len=" + t.length);
 }
+async function runShared() {
+  /* WGATE-S4: this worker preflights
+     /cors-pre-shared first; the page realm fetch
+     of the same origin+URL+credentials afterwards
+     must ride the shared cache - pre stays 1 (no
+     second OPTIONS on the wire) */
+  var r = await fetch(X + "/cors-pre-shared",
+                      { method: "PUT",
+                        headers: { "X-Test": "shared1" },
+                        body: "x" });
+  var t = await r.text();
+  leg("worker-preflight",
+      r.status === 200 && t.indexOf("pre=1") >= 0,
+      "body=" + t);
+}
 async function runCsp() {
   await expectReject("csp-cross",
                      fetch(X + "/cors-echo"));
@@ -51419,7 +51434,8 @@ async function runDemo() {
 }
 self.onmessage = function (e) {
   var mode = e.data && e.data.mode;
-  var run = mode === "csp" ? runCsp
+  var run = mode === "shared" ? runShared
+          : mode === "csp" ? runCsp
           : mode === "pna" ? runPna
           : mode === "pp" ? runPp
           : mode === "demo" ? runDemo
@@ -52280,12 +52296,25 @@ async function runLegs() {
     self.__swLib2 === 12,
     "lib=" + self.__swLib + "/" + self.__swLib2);
   try {
+    /* WGATE-S4: cross-origin importScripts runs as
+       a classic no-cors script - the lib is served
+       with no ACAO at all */
     importScripts("http://localhost:8130/" +
-                  "wgate-sw-lib.js");
-    l("sw-import-cross", false, "resolved");
+                  "wgate-sw-lib-cross.js");
+    l("sw-import-cross", self.__swLibCross === 23,
+      "lib=" + self.__swLibCross);
   } catch (e) {
-    l("sw-import-cross",
-      e && e.name === "NetworkError",
+    l("sw-import-cross", false,
+      "err=" + (e && e.name));
+  }
+  try {
+    importScripts("data:text/javascript," +
+                  "self.__swLibData = 1;");
+    l("sw-import-data", false, "resolved");
+  } catch (e) {
+    l("sw-import-data",
+      e && e.name === "NetworkError" &&
+        self.__swLibData === undefined,
       "err=" + (e && e.name));
   }
   try {
@@ -52314,6 +52343,16 @@ async function runLegs() {
   l("sw-preflight-cache",
     ct1.indexOf("pre=1") >= 0 &&
     ct2.indexOf("pre=1") >= 0, ct1 + " | " + ct2);
+  /* WGATE-S4: worker + page already rode this
+     entry; the SW realm hits the same cache */
+  r = await fetch(X + "/cors-pre-shared",
+                  { method: "PUT",
+                    headers: { "X-Test": "shared1" },
+                    body: "x" });
+  t = await r.text();
+  l("sw-shared-cache",
+    r.status === 200 && t.indexOf("pre=1") >= 0,
+    "body=" + t);
   r = await fetch(X + "/cors-redir-acao-ok");
   t = await r.text();
   l("sw-redir-ok", r.status === 200 &&
@@ -52410,6 +52449,9 @@ main().catch(function (e) {
 WGATE_SW_LIB_JS = "self.__swLib = 11;\n"
 WGATE_SW_LIB2_JS = "self.__swLib2 = self.__swLib + 1;\n"
 WGATE_SW_LIB_THROW_JS = 'throw new Error("boom");\n'
+# WGATE-S4: served plain (no ACAO) - a cross-origin
+# importScripts must still execute it (no-cors)
+WGATE_SW_LIB_CROSS_JS = "self.__swLibCross = 23;\n"
 # WGATE-S2: the SW script response carries a realm
 # script-src without 'self', so its importScripts of
 # a same-origin lib is blocked by the realm policy
@@ -52421,6 +52463,20 @@ try {
             "resolved lib=" + self.__swLib]);
 } catch (e) {
   res.push(["sw2-import-blocked",
+            e && e.name === "NetworkError",
+            "err=" + (e && e.name)]);
+}
+try {
+  /* WGATE-S4: cross-origin import, but the realm
+     script-src names only http://localhost:8130 -
+     this cross origin is blocked by CSP before
+     any wire hit */
+  importScripts("http://192.168.1.50:8130/" +
+                "wgate-sw-lib-cross.js");
+  res.push(["sw2-import-cross-blocked", false,
+            "resolved lib=" + self.__swLibCross]);
+} catch (e) {
+  res.push(["sw2-import-cross-blocked",
             e && e.name === "NetworkError",
             "err=" + (e && e.name)]);
 }
@@ -52445,6 +52501,77 @@ WGATE_SW2_PAGE = WGATE_SW_PAGE.replace(
     "/wgate-sw/sw.js", "/wgate-sw2/sw.js").replace(
     "/wgate-sw/results", "/wgate-sw2/results").replace(
     "WGATESW", "WGATESW2")
+# WGATE-S4: a dedicated worker preflights
+# /cors-pre-shared, then the page realm fetches the
+# same origin+URL+credentials - one OPTIONS total
+# proves the three-realm shared cache (the SW
+# realm leg rides the same entry later in the
+# drive). Worker first: the synchronous worker
+# script load does not run inside a fetch promise
+# continuation in this engine.
+WGATE_SHARED_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>WGATE Shared</title>
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; padding: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #log { font-size: 28px; }
+</style></head>
+<body>
+<h1>WGATE Shared</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<script>
+var X = "http://localhost:8130";
+var allOk = true;
+function leg(name, ok, detail) {
+  console.log("WGATESHARED " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  if (!ok) allOk = false;
+}
+function main() {
+  var w = new Worker("/wgate-worker.js");
+  w.onmessage = async function (e) {
+    var rs = e.data.results;
+    for (var i = 0; i < rs.length; i++)
+      leg(rs[i][0], rs[i][1], rs[i][2]);
+    w.terminate();
+    try {
+      var r = await fetch(X + "/cors-pre-shared",
+                          { method: "PUT",
+                            headers: {
+                              "X-Test": "shared1" },
+                            body: "x" });
+      var t = await r.text();
+      leg("shared-cache",
+          r.status === 200 &&
+            t.indexOf("pre=1") >= 0,
+          "body=" + t);
+    } catch (err) {
+      leg("shared-cache", false,
+          "err=" + (err && err.name));
+    }
+    if (allOk)
+      document.getElementById("ok").className = "good";
+    document.getElementById("log").textContent =
+      "WGATESHARED done";
+    console.log("WGATESHARED done=" +
+                (allOk ? "ok" : "FAIL"));
+  };
+  w.onerror = function (e) {
+    leg("worker-error", false, e.message || "");
+    console.log("WGATESHARED done=FAIL");
+  };
+  w.postMessage({ mode: "shared" });
+}
+main();
+</script>
+</body></html>
+"""
 
 # RESIDUAL-S2 fixture pages (COOPCOEP/IFRAME residual
 # closure): font/SW gates, target-COOP probe, nav
@@ -53434,6 +53561,8 @@ ROUTES = {
     "/wgate-sw-lib.js": (200, WGATE_SW_LIB_JS),
     "/wgate-sw-lib2.js": (200, WGATE_SW_LIB2_JS),
     "/wgate-sw-lib-throw.js": (200, WGATE_SW_LIB_THROW_JS),
+    "/wgate-sw-lib-cross.js": (200, WGATE_SW_LIB_CROSS_JS),
+    "/wgate-shared.html": (200, WGATE_SHARED_PAGE),
     "/wgate-sw2/page.html": (200, WGATE_SW2_PAGE),
     "/webgpu.html": (200, WEBGPU),
     "/css10.html": (200, CSS10),
@@ -53736,7 +53865,8 @@ class Handler(BaseHTTPRequestHandler):
                 f"body={raw.decode('utf-8', 'replace')}")
         pre_ok = ("/cors-pre", "/cors-pre-cache",
                   "/cors-pre-json", "/cors-pre-cache0",
-                  "/cors-pre-swcache", "/cors-pre-hop")
+                  "/cors-pre-swcache", "/cors-pre-hop",
+                  "/cors-pre-shared")
         if self.command == "OPTIONS":
             CORS_PRE_COUNT[path] = \
                 CORS_PRE_COUNT.get(path, 0) + 1
@@ -53834,7 +53964,8 @@ class Handler(BaseHTTPRequestHandler):
                  "true"))
             if path in ("/cors-pre-cache",
                         "/cors-pre-cache0",
-                        "/cors-pre-swcache"):
+                        "/cors-pre-swcache",
+                        "/cors-pre-shared"):
                 body = (echo + " pre=" +
                         str(CORS_PRE_COUNT.get(path, 0)))
         elif path == "/cors-redir-cross":
