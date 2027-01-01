@@ -51380,6 +51380,50 @@ async function runMain() {
   t = await r.text();
   leg("head-cross", r.status === 200 && t === "",
       "status=" + r.status + " len=" + t.length);
+  /* WGATE-S11: non-http(s) fetch gate in the
+     worker realm - data:/blob: settle locally,
+     other schemes and cross-origin/revoked blobs
+     refuse, mode same-origin refuses data: */
+  r = await fetch("data:text/plain,hello%20data");
+  t = await r.text();
+  leg("data-fetch", r.status === 200 &&
+      r.type === "basic" && t === "hello data" &&
+      (r.headers.get("content-type") || "")
+        .indexOf("text/plain") >= 0,
+      "type=" + r.type + " body=" + t);
+  r = await fetch("data:;base64,aGk=");
+  t = await r.text();
+  leg("data-b64", t === "hi" &&
+      (r.headers.get("content-type") || "")
+        .indexOf("US-ASCII") >= 0,
+      "ct=" + r.headers.get("content-type"));
+  var bu = URL.createObjectURL(new Blob(
+    ["blob-body"], { type: "text/plain" }));
+  r = await fetch(bu);
+  t = await r.text();
+  leg("blob-fetch", r.status === 200 && t === "blob-body" &&
+      (r.headers.get("content-type") || "")
+        .indexOf("text/plain") >= 0, "body=" + t);
+  URL.revokeObjectURL(bu);
+  await expectReject("blob-revoked", fetch(bu));
+  await expectReject("blob-cross-origin",
+    fetch("blob:http://localhost:8130/" +
+          "alexphone-blob-1"));
+  await expectReject("data-same-origin-mode",
+    fetch("data:,x", { mode: "same-origin" }));
+  await expectReject("file-scheme",
+    fetch("file:///etc/passwd"));
+  await expectReject("about-scheme",
+    fetch("about:blank"));
+  /* WGATE-S11: HEAD with a body rides the wire
+     (echoed back in a header; the HEAD response
+     itself carries no body) */
+  r = await fetch(X + "/cors-head-body",
+                  { method: "HEAD", body: "head-body-1" });
+  t = await r.text();
+  leg("head-body", r.status === 200 && t === "" &&
+      r.headers.get("x-echo-body") === "head-body-1",
+      "echo=" + r.headers.get("x-echo-body"));
 }
 async function runShared() {
   /* WGATE-S4: this worker preflights
@@ -51397,6 +51441,13 @@ async function runShared() {
       "body=" + t);
 }
 async function runCsp() {
+  /* WGATE-S11: connect-src 'self' blocks data:/
+     blob: fetch in the worker realm too */
+  await expectReject("csp-data",
+                     fetch("data:text/plain,x"));
+  var cbu = URL.createObjectURL(new Blob(["x"]));
+  await expectReject("csp-blob", fetch(cbu));
+  URL.revokeObjectURL(cbu);
   await expectReject("csp-cross",
                      fetch(X + "/cors-echo"));
   await expectReject("csp-redir-cross",
@@ -52829,6 +52880,30 @@ try {
   l("sw-import-mode-same", false,
     "err=" + (e && e.name));
 }
+/* WGATE-S11: non-http(s) fetch gate in the SW
+   realm + HEAD-with-body transport + Cache add
+   scheme refusal */
+r = await fetch("data:text/plain,sw-data");
+t = await r.text();
+l("sw-data-fetch", r.status === 200 &&
+  r.type === "basic" && t === "sw-data",
+  "type=" + r.type + " body=" + t);
+var swRej = false;
+try { await fetch("file:///etc/passwd"); }
+catch (e) { swRej = e && e.name === "TypeError"; }
+l("sw-file-scheme", swRej);
+r = await fetch(new Request(X + "/cors-head-body",
+  { method: "HEAD", body: "sw-head-body" }));
+t = await r.text();
+l("sw-head-body", r.status === 200 && t === "" &&
+  r.headers.get("x-echo-body") === "sw-head-body",
+  "echo=" + r.headers.get("x-echo-body"));
+var addDataRej = false;
+try { await oc.add("data:text/plain,x"); }
+catch (e) {
+  addDataRej = e && e.name === "TypeError";
+}
+l("sw-cache-add-data-reject", addDataRej);
 };
 """
 
@@ -53038,6 +53113,267 @@ function main() {
   w.postMessage({ mode: "shared" });
 }
 main();
+</script>
+</body></html>
+"""
+
+
+# WGATE-S11: page-realm non-http(s) fetch gate.
+# The plain page reads data:/blob: (fetch + XHR);
+# the csp variant (connect-src 'self') blocks both;
+# the allow variant names data:/blob: explicitly.
+def _wgate_scheme_page(title, prefix, blocked):
+    return """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>%s</title>
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; padding: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #log { font-size: 28px; }
+</style></head>
+<body>
+<h1>%s</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<script>
+var PREFIX = "%s";
+var BLOCKED = %s;
+var allOk = true;
+function leg(name, ok, detail) {
+  console.log(PREFIX + " " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  if (!ok) allOk = false;
+}
+async function rej(name, p) {
+  try {
+    var r = await p;
+    leg(name, false, "resolved status=" + r.status);
+  } catch (e) {
+    leg(name, e && e.name === "TypeError",
+        "err=" + (e && e.name));
+  }
+}
+function xhrP(url) {
+  return new Promise(function (resolve) {
+    var x = new XMLHttpRequest();
+    x.open("GET", url);
+    x.onload = function () {
+      resolve({ ok: true, status: x.status,
+                text: x.responseText,
+                ct: x.getResponseHeader(
+                  "content-type") });
+    };
+    x.onerror = function () {
+      resolve({ ok: false, status: x.status,
+                text: "" });
+    };
+    x.send();
+  });
+}
+async function main() {
+  var bu = URL.createObjectURL(new Blob(
+    ["page-blob"], { type: "text/plain" }));
+  if (BLOCKED) {
+    await rej("data-blocked",
+              fetch("data:text/plain,x"));
+    await rej("blob-blocked", fetch(bu));
+    var xb = await xhrP("data:text/plain,x");
+    leg("xhr-data-blocked", !xb.ok && xb.status === 0,
+        "status=" + xb.status);
+    var rs = await fetch("/cors-same");
+    leg("same-ok", rs.status === 200,
+        "status=" + rs.status);
+    await rs.text();
+  } else {
+    var r = await fetch("data:text/plain,page%%20data");
+    var t = await r.text();
+    leg("data-fetch", r.status === 200 &&
+        r.type === "basic" && t === "page data" &&
+        (r.headers.get("content-type") || "")
+          .indexOf("text/plain") >= 0,
+        "type=" + r.type + " body=" + t);
+    r = await fetch(bu);
+    t = await r.text();
+    leg("blob-fetch", r.status === 200 &&
+        t === "page-blob", "body=" + t);
+    var x1 = await xhrP("data:text/plain,xhr-data");
+    leg("xhr-data", x1.ok && x1.status === 200 &&
+        x1.text === "xhr-data" &&
+        (x1.ct || "").indexOf("text/plain") >= 0,
+        "status=" + x1.status + " text=" + x1.text);
+    var x2 = await xhrP(bu);
+    leg("xhr-blob", x2.ok && x2.text === "page-blob",
+        "text=" + x2.text);
+    await rej("file-scheme", fetch("file:///etc/passwd"));
+    await rej("data-same-origin-mode",
+              fetch("data:,x", { mode: "same-origin" }));
+    var rq = new Request("data:text/plain,req-data");
+    r = await fetch(rq);
+    t = await r.text();
+    leg("data-request", t === "req-data" &&
+        rq.url.indexOf("data:") === 0, "body=" + t);
+  }
+  URL.revokeObjectURL(bu);
+  if (allOk)
+    document.getElementById("ok").className = "good";
+  document.getElementById("log").textContent =
+    PREFIX + " done";
+  console.log(PREFIX + " done=" +
+              (allOk ? "ok" : "FAIL"));
+}
+main().catch(function (e) {
+  leg("step-throw", false,
+      e && e.message ? e.message : "" + e);
+  console.log(PREFIX + " done=FAIL");
+});
+</script>
+</body></html>
+""" % (title, title, prefix,
+       "true" if blocked else "false")
+
+WGATE_SCHEME_PAGE = _wgate_scheme_page(
+    "WGATE Scheme", "WGATESCHEME", False)
+WGATE_SCHEME_CSP_PAGE = _wgate_scheme_page(
+    "WGATE Scheme CSP", "WGATESCHEMECSP", True)
+WGATE_SCHEME_ALLOW_PAGE = _wgate_scheme_page(
+    "WGATE Scheme Allow", "WGATESCHEMEALLOW", False)
+
+# WGATE-S11: shared-worker dedicated legs - the
+# same gate the dedicated worker runs (fetch CORS,
+# importScripts cross-origin cookie suppression,
+# data: fetch), proven in the shared realm with
+# two clients on one realm.
+WGATE_SHAREDWORKER_JS = r"""
+var X = "http://localhost:8130";
+var ports = [];
+var ran = false;
+self.onconnect = function (e) {
+  var p = e.ports[0];
+  ports.push(p);
+  p.onmessage = function () {
+    if (ran) {
+      if (self.__swResults)
+        p.postMessage({ results: self.__swResults });
+      return;
+    }
+    ran = true;
+    run().then(function (results) {
+      self.__swResults = results;
+      for (var i = 0; i < ports.length; i++)
+        ports[i].postMessage({ results: results });
+    }, function (err) {
+      var results = [["step-throw", false,
+                      "" + (err && err.message)]];
+      self.__swResults = results;
+      for (var i = 0; i < ports.length; i++)
+        ports[i].postMessage({ results: results });
+    });
+  };
+};
+async function run() {
+  var results = [];
+  function leg(name, ok, detail) {
+    results.push([name, !!ok, detail || ""]);
+  }
+  try {
+    await fetch(X + "/cors-none");
+    leg("shared-cross-none", false, "resolved");
+  } catch (e) {
+    leg("shared-cross-none",
+        e && e.name === "TypeError",
+        "err=" + (e && e.name));
+  }
+  var r = await fetch(X + "/cors-echo");
+  var t = await r.text();
+  leg("shared-cross-acao", r.type === "cors" &&
+      t.indexOf("origin=http://127.0.0.1:8130") >= 0,
+      "type=" + r.type + " body=" + t);
+  r = await fetch(X + "/cors-cred",
+                  { credentials: "include" });
+  await r.text();
+  try {
+    importScripts(X + "/wgate-lib-cookie.js");
+    leg("shared-import-cross-cookie",
+        ("" + self.__impCookieLib)
+          .indexOf("corsc=") < 0,
+        "echo=" + self.__impCookieLib);
+  } catch (e) {
+    leg("shared-import-cross-cookie", false,
+        "err=" + (e && e.name));
+  }
+  r = await fetch(X + "/cors-cred",
+                  { credentials: "include" });
+  t = await r.text();
+  leg("shared-import-noharvest",
+      t.indexOf("impc=") < 0 &&
+      t.indexOf("corsc=") >= 0, "body=" + t);
+  r = await fetch("data:text/plain,shared-data");
+  t = await r.text();
+  leg("shared-data-fetch", r.status === 200 &&
+      t === "shared-data", "body=" + t);
+  return results;
+}
+"""
+WGATE_SHAREDWORKER_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>WGATE SharedWorker</title>
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; padding: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #log { font-size: 28px; }
+</style></head>
+<body>
+<h1>WGATE SharedWorker</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<script>
+var allOk = true;
+var seen = 0;
+function leg(name, ok, detail) {
+  console.log("WGATESWKR " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  if (!ok) allOk = false;
+}
+function client(tag) {
+  var sw = new SharedWorker(
+    "/wgate-sharedworker.js", "wgate-s11");
+  sw.port.onmessage = function (e) {
+    var rs = e.data.results;
+    seen++;
+    if (seen === 1) {
+      for (var i = 0; i < rs.length; i++)
+        leg(rs[i][0], rs[i][1], rs[i][2]);
+    } else {
+      leg("shared-second-client",
+          rs.length > 0 && rs[0][1] === true,
+          "legs=" + rs.length);
+    }
+    if (seen >= 2) {
+      if (allOk)
+        document.getElementById("ok").className =
+          "good";
+      document.getElementById("log").textContent =
+        "WGATESWKR done";
+      console.log("WGATESWKR done=" +
+                  (allOk ? "ok" : "FAIL"));
+    }
+  };
+  sw.onerror = function (e) {
+    leg("shared-error", false, e.message || "");
+    console.log("WGATESWKR done=FAIL");
+  };
+  sw.port.postMessage({ go: tag });
+}
+client(1);
+client(2);
 </script>
 </body></html>
 """
@@ -53671,6 +54007,16 @@ ROUTE_HEADERS = {
          "script-src 'unsafe-inline'; "
          "worker-src 'self'"),
     ],
+    "/wgate-scheme-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'unsafe-inline' 'self'; "
+         "connect-src 'self'"),
+    ],
+    "/wgate-scheme-allow.html": [
+        ("Content-Security-Policy",
+         "script-src 'unsafe-inline' 'self'; "
+         "connect-src 'self' data: blob:"),
+    ],
     "/wgate-pp.html": [
         ("Permissions-Policy",
          "private-network-access=()"),
@@ -54035,6 +54381,15 @@ ROUTES = {
     "/wgate-sw-lib-cross.js": (200, WGATE_SW_LIB_CROSS_JS),
     "/wgate-sw-lib3.js": (200, WGATE_SW_LIB3_JS),
     "/wgate-shared.html": (200, WGATE_SHARED_PAGE),
+    "/wgate-scheme.html": (200, WGATE_SCHEME_PAGE),
+    "/wgate-scheme-csp.html": (
+        200, WGATE_SCHEME_CSP_PAGE),
+    "/wgate-scheme-allow.html": (
+        200, WGATE_SCHEME_ALLOW_PAGE),
+    "/wgate-sharedworker.html": (
+        200, WGATE_SHAREDWORKER_PAGE),
+    "/wgate-sharedworker.js": (
+        200, WGATE_SHAREDWORKER_JS),
     "/wgate-sw2/page.html": (200, WGATE_SW2_PAGE),
     "/webgpu.html": (200, WEBGPU),
     "/css10.html": (200, CSS10),
@@ -54617,6 +54972,19 @@ class Handler(BaseHTTPRequestHandler):
             hdrs.append(
                 ("Location", "/cors-same-echo"))
             body = ""
+        elif path == "/cors-head-body":
+            # WGATE-S11: echo the request body in a
+            # header so a HEAD-with-body leg can prove
+            # the body rode the wire (a HEAD response
+            # carries no body to echo it in)
+            hdrs.append(
+                ("Access-Control-Allow-Origin", "*"))
+            hdrs.append(
+                ("Access-Control-Expose-Headers",
+                 "X-Echo-Body"))
+            hdrs.append(("X-Echo-Body",
+                         raw.decode("utf-8",
+                                    "replace")))
         elif path == "/cors-mode-so":
             hdrs.append(
                 ("Access-Control-Allow-Origin", "*"))

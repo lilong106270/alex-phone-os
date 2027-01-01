@@ -44,6 +44,10 @@ extern int sw_host_net_fetch(const char *url,
                              int *out_len, char *final_url,
                              int final_cap);
 extern void ui_ck_suppress_set(int v);
+/* worker.c blob registry (WGATE-S11): bytes + type */
+extern int wk_blob_url_lookup2(const char *url,
+                               char **out, int *out_len,
+                               char *type, int tcap);
 extern void ui_net_no_redirect_set(int v);
 
 /* ---------- small utils ---------- */
@@ -164,6 +168,15 @@ void wg_origin_of(const char *url, char *out, int cap)
         wg_scopy(out, "null", cap);
         return;
     }
+    /* WGATE-S11: blob: carries its creator origin */
+    if (wg_lower((unsigned char)url[0]) == 'b' &&
+        wg_lower((unsigned char)url[1]) == 'l' &&
+        wg_lower((unsigned char)url[2]) == 'o' &&
+        wg_lower((unsigned char)url[3]) == 'b' &&
+        url[4] == ':') {
+        wg_origin_of(url + 5, out, cap);
+        return;
+    }
     while (p[n] && p[n] != ':' && n < 8)
         n++;
     if (p[n] != ':' || p[n + 1] != '/' || p[n + 2] != '/' ||
@@ -227,7 +240,9 @@ void wg_origin_of(const char *url, char *out, int cap)
     }
 }
 /* 1 when url's origin differs from the worker origin;
- * a non-http(s) target is never gated (stated) */
+ * data:/other opaque schemes read same here - the
+ * WGATE-S11 non-http gate decides them explicitly,
+ * and blob: compares by its creator origin */
 static int wg_is_xo(const char *url, const char *origin)
 {
     char o[320];
@@ -947,6 +962,216 @@ static int wg_leg(const struct wg_req *rq, const char *url,
     return rc;
 }
 
+/* ---------- WGATE-S11: non-http(s) fetch gate ----------
+ * data:/blob: resolve locally after the caller's CSP
+ * connect-src check; every other scheme refuses.
+ * See wgate.h for the stated rules. */
+static int wg_scheme_len(const char *url)
+{
+    int i;
+    if (!url || !((url[0] >= 'a' && url[0] <= 'z') ||
+                  (url[0] >= 'A' && url[0] <= 'Z')))
+        return 0;
+    for (i = 1; url[i]; i++) {
+        char c = url[i];
+        if (c == ':')
+            return i;
+        if (!((c >= 'a' && c <= 'z') ||
+              (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '+' ||
+              c == '-' || c == '.'))
+            return 0;
+    }
+    return 0;
+}
+int wg_is_http_url(const char *url)
+{
+    int n = wg_scheme_len(url);
+    return (n == 4 && wg_ci_eqn(url, 4, "http")) ||
+           (n == 5 && wg_ci_eqn(url, 5, "https"));
+}
+static int wg_b64_val(int c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+static int wg_hex_val(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+/* data:[mime][;base64],data - mime out (default
+ * text/plain;charset=US-ASCII; a bare ;param keeps
+ * the default type with the parameter, RFC 2397) */
+static int wg_data_decode(const char *url, char **out,
+                          int *out_len, char *mime,
+                          int mcap)
+{
+    const char *comma = strchr(url, ',');
+    const char *meta, *data;
+    int mlen, is_b64 = 0, n, i, o;
+    char *buf;
+    if (!comma)
+        return -1;
+    meta = url + 5;
+    mlen = (int)(comma - meta);
+    if (mlen >= 7 &&
+        wg_ci_eqn(comma - 7, 7, ";base64")) {
+        is_b64 = 1;
+        mlen -= 7;
+    }
+    if (mlen <= 0)
+        wg_scopy(mime, "text/plain;charset=US-ASCII",
+                 mcap);
+    else if (meta[0] == ';')
+        snprintf(mime, (size_t)mcap, "text/plain%.*s",
+                 mlen, meta);
+    else
+        snprintf(mime, (size_t)mcap, "%.*s", mlen,
+                 meta);
+    data = comma + 1;
+    n = wg_slen(data);
+    buf = (char *)malloc((size_t)n + 1);
+    if (!buf)
+        return -1;
+    o = 0;
+    if (is_b64) {
+        int acc = 0, nbits = 0;
+        for (i = 0; i < n; i++) {
+            int v;
+            if (data[i] == '=')
+                break;
+            v = wg_b64_val((unsigned char)data[i]);
+            if (v < 0)
+                continue;
+            acc = (acc << 6) | v;
+            nbits += 6;
+            if (nbits >= 8) {
+                nbits -= 8;
+                buf[o++] = (char)(acc >> nbits);
+            }
+        }
+    } else {
+        for (i = 0; i < n; i++) {
+            if (data[i] == '%' && i + 2 < n) {
+                int a = wg_hex_val(
+                        (unsigned char)data[i + 1]);
+                int b = wg_hex_val(
+                        (unsigned char)data[i + 2]);
+                if (a >= 0 && b >= 0) {
+                    buf[o++] = (char)(a * 16 + b);
+                    i += 2;
+                    continue;
+                }
+            }
+            buf[o++] = data[i];
+        }
+    }
+    buf[o] = 0;
+    *out = buf;
+    *out_len = o;
+    return 0;
+}
+int wg_nonhttp_fetch(const char *url,
+                     const char *origin,
+                     const char *method, int mode,
+                     char *hdrs, int hdrcap,
+                     struct wg_out *out)
+{
+    int n = wg_scheme_len(url);
+    int is_data = n == 4 && wg_ci_eqn(url, 4, "data");
+    int is_blob = n == 4 && wg_ci_eqn(url, 4, "blob");
+    char mime[160];
+    char *body = 0;
+    int blen = 0;
+    memset(out, 0, sizeof *out);
+    out->status = -1;
+    wg_scopy(out->origin, origin ? origin : "null",
+             (int)sizeof out->origin);
+    wg_scopy(out->final_url, url,
+             (int)sizeof out->final_url);
+    if (hdrcap > 0)
+        hdrs[0] = 0;
+    if (!is_data && !is_blob) {
+        wg_marker("blocked scheme", url);
+        return -1;
+    }
+    if (!wg_eq(method, "GET") &&
+        !wg_eq(method, "HEAD")) {
+        wg_marker("blocked scheme-method", url);
+        return -1;
+    }
+    mime[0] = 0;
+    if (is_data) {
+        /* data: origin is opaque: mode same-origin
+           refuses it like a cross-origin target */
+        if (mode == WG_MODE_SAMEORIGIN) {
+            wg_marker("blocked same-origin-mode",
+                      url);
+            return -1;
+        }
+        if (wg_data_decode(url, &body, &blen, mime,
+                           (int)sizeof mime) != 0) {
+            wg_marker("blocked scheme", url);
+            return -1;
+        }
+    } else {
+        char creator[320];
+        wg_origin_of(url, creator,
+                     (int)sizeof creator);
+        /* a blob: is readable only by its creator
+           origin, in every mode (legacy URLs with
+           no embedded origin keep the old parse) */
+        if (strcmp(creator, "null") != 0 &&
+            strcmp(creator,
+                   origin ? origin : "null") != 0) {
+            wg_marker("blocked blob-origin", url);
+            return -1;
+        }
+        if (wk_blob_url_lookup2(url, &body, &blen,
+                                mime,
+                                (int)sizeof mime) != 0) {
+            wg_marker("blocked blob-missing", url);
+            return -1;
+        }
+    }
+    out->status = 200;
+    out->xo = 0;
+    out->opaque = 0;
+    if (wg_eq(method, "HEAD")) {
+        free(body);
+        body = (char *)malloc(1);
+        if (body)
+            body[0] = 0;
+        /* Content-Length still reports the GET size */
+        snprintf(hdrs, (size_t)hdrcap,
+                 "Content-Type: %s\r\n"
+                 "Content-Length: %d\r\n",
+                 mime[0] ? mime
+                         : "application/octet-stream",
+                 blen);
+        out->blen = 0;
+    } else {
+        snprintf(hdrs, (size_t)hdrcap,
+                 "Content-Type: %s\r\n"
+                 "Content-Length: %d\r\n",
+                 mime[0] ? mime
+                         : "application/octet-stream",
+                 blen);
+        out->blen = blen;
+    }
+    out->hlen = wg_slen(hdrs);
+    out->body = body;
+    wg_marker(is_data ? "data" : "blob", url);
+    return 0;
+}
+
 int wg_fetch(const struct wg_req *rq, char *hdrs,
              int hdrcap, struct wg_out *out)
 {
@@ -998,6 +1223,18 @@ int wg_fetch(const struct wg_req *rq, char *hdrs,
             wg_marker("blocked csp", cur);
             free(body);
             return -1;
+        }
+        /* WGATE-S11: a non-http(s) start settles
+           locally (data:/blob:) or refuses (any
+           other scheme) behind the CSP check above;
+           redirect hops never land here - a redirect
+           to a non-http(s) URL already refused */
+        if (!wg_is_http_url(cur)) {
+            int rc2 = wg_nonhttp_fetch(
+                cur, origin, method, rq->mode, hdrs,
+                hdrcap, out);
+            free(body);
+            return rc2;
         }
 
         xo = wg_is_xo(cur, origin);

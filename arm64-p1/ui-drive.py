@@ -55440,7 +55440,11 @@ def main_wgate():
               "bad-redirect",
               "preflight-cache",
               "preflight-cache-mismatch",
-              "preflight-cache-expired", "head-cross"],
+              "preflight-cache-expired", "head-cross",
+              "data-fetch", "data-b64", "blob-fetch",
+              "blob-revoked", "blob-cross-origin",
+              "data-same-origin-mode", "file-scheme",
+              "about-scheme", "head-body"],
              serial=[
                  "wgate blocked cors "
                  "url=http://localhost:8130/cors-none",
@@ -55483,9 +55487,34 @@ def main_wgate():
                  "cors-pre-shared",
              ])
 
+        # WGATE-S11: page-realm scheme gate (plain,
+        # connect-src 'self' blocked, explicit
+        # data:/blob: allowed) + shared-worker legs
+        page("127.0.0.1:8130/wgate-scheme.html",
+             "WGATE Scheme", "WGATESCHEME",
+             ["data-fetch", "blob-fetch", "xhr-data",
+              "xhr-blob", "file-scheme",
+              "data-same-origin-mode", "data-request"])
+        page("127.0.0.1:8130/wgate-scheme-csp.html",
+             "WGATE Scheme CSP", "WGATESCHEMECSP",
+             ["data-blocked", "blob-blocked",
+              "xhr-data-blocked", "same-ok"])
+        page("127.0.0.1:8130/wgate-scheme-allow.html",
+             "WGATE Scheme Allow", "WGATESCHEMEALLOW",
+             ["data-fetch", "blob-fetch", "xhr-data",
+              "xhr-blob", "file-scheme",
+              "data-same-origin-mode", "data-request"])
+        page("127.0.0.1:8130/wgate-sharedworker.html",
+             "WGATE SharedWorker", "WGATESWKR",
+             ["shared-cross-none", "shared-cross-acao",
+              "shared-import-cross-cookie",
+              "shared-import-noharvest",
+              "shared-data-fetch",
+              "shared-second-client"])
         page("127.0.0.1:8130/wgate-csp.html", "WGATE CSP",
              "WGATECSP",
-             ["csp-cross", "csp-redir-cross", "csp-same",
+             ["csp-data", "csp-blob", "csp-cross",
+              "csp-redir-cross", "csp-same",
               "csp-import"],
              serial=["CSP blocked directive=connect-src",
                      "wgate blocked csp "
@@ -55558,6 +55587,9 @@ def main_wgate():
               "sw-cache-add-post-reject",
               "sw-cache-add-headers-body",
               "sw-cache-addall-headers",
+              "sw-data-fetch", "sw-file-scheme",
+              "sw-head-body",
+              "sw-cache-add-data-reject",
               "sw-import-mode-cross",
               "sw-import-mode-same",
               "sw-preflight-cache", "sw-shared-cache",
@@ -55692,6 +55724,11 @@ def main_wgate():
                    "/pna-redir-noallow-target") == []),
             ("head cross sent once",
              len(cwire("HEAD", "/cors-echo")) == 1),
+            # WGATE-S11 wire evidence: HEAD bodies
+            # from worker + SW realms both rode
+            ("head-body sent twice (worker+SW)",
+             len(cwire("HEAD", "/cors-head-body"))
+             == 2),
             # WGATE-S7: nav opaque hard fail never
             # fell back to the network
             ("nav opaque never hit network",
@@ -55711,15 +55748,16 @@ def main_wgate():
              site.count("WEBTEST GET "
                         "/wgate-sw-lib-cross.js"
                         " -> 200") == 2),
-            # WGATE-S6 wire evidence: the cookie echo
-            # lib is fetched cross-origin by worker+SW
+            # WGATE-S6/S11 wire evidence: the cookie
+            # echo lib is fetched cross-origin by
+            # worker+SW+shared-worker
             # with no planted cookie on the wire, and
             # same-origin by the SW with same=1 riding
             ("cross import cookie suppressed on wire, "
              "same-origin import keeps cookie",
              len([ln for ln in site.splitlines()
                   if "WEBTEST IMPCOOKIE " in ln
-                  and "host=localhost:8130" in ln]) == 2
+                  and "host=localhost:8130" in ln]) == 3
              and all("corsc=" not in ln
                      for ln in site.splitlines()
                      if "WEBTEST IMPCOOKIE " in ln

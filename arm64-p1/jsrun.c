@@ -13650,6 +13650,31 @@ static int js_resolve_current(const char *ref, char *out,
                               int cap)
 {
     char init[512];
+    /* WGATE-S11: an absolute scheme URL rides
+       verbatim (data:/blob: settle behind CSP
+       connect-src at fetch/XHR send, any other
+       scheme refuses there; a Request may still
+       be constructed for it, as in browsers) */
+    {
+        int i;
+        if (ref && ((ref[0] >= 'a' && ref[0] <= 'z') ||
+                    (ref[0] >= 'A' && ref[0] <= 'Z'))) {
+            for (i = 1; ref[i]; i++) {
+                char c = ref[i];
+                if (c == ':') {
+                    if ((int)strlen(ref) >= cap)
+                        return -1;
+                    js_scopy(out, ref, cap);
+                    return 0;
+                }
+                if (!((c >= 'a' && c <= 'z') ||
+                      (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') ||
+                      c == '+' || c == '-' || c == '.'))
+                    break;
+            }
+        }
+    }
     if (iframe_cur_frame() >= 0) {
         fm_current_initiator(init, (int)sizeof init);
         if (init[0])
@@ -16298,6 +16323,78 @@ static JSValue js_fetch_fn(JSContext *ctx,
         fail = "fetch: targetAddressSpace mismatch";
         goto reject;
     }
+    /* WGATE-S11: a non-http(s) target settles
+       locally behind the CSP connect-src check
+       above (data:/blob: read, any other scheme
+       refuses); it never reaches the SW intercept
+       drain or the network engine */
+    if (!wg_is_http_url(resolved)) {
+        char org[320], hdrs[512];
+        struct wg_out gout;
+        int idx;
+        iframe_current_origin(org, (int)sizeof org);
+        if (wg_nonhttp_fetch(resolved, org, o.method,
+                             o.mode, hdrs,
+                             (int)sizeof hdrs,
+                             &gout) != 0) {
+            fail = "fetch: network error";
+            goto reject;
+        }
+        idx = js_net_alloc();
+        if (idx < 0) {
+            free(gout.body);
+            fail = "fetch: too many requests in flight";
+            goto reject;
+        }
+        {
+            struct js_net_req *r = &g_net_reqs[idx];
+            JSValue resp;
+            memset(r, 0, sizeof *r);
+            r->used = 1;
+            r->id = g_net_seq++;
+            r->kind = 0;
+            r->state = 3;
+            r->head_done = 1;
+            r->ended = 1;
+            r->status = gout.status;
+            r->total = gout.blen;
+            r->mode = o.mode;
+            r->cred = o.cred;
+            r->redir_mode = o.redir;
+            r->pre_idx = -1;
+            r->act_idx = -1;
+            js_scopy(r->url, resolved, JS_NET_URL_MAX);
+            js_scopy(r->method, o.method,
+                     (int)sizeof r->method);
+            js_scopy(r->cors_origin, org,
+                     (int)sizeof r->cors_origin);
+            js_scopy(r->final_url, gout.final_url,
+                     JS_NET_URL_MAX);
+            r->resp = gout.body;
+            r->rlen = gout.blen;
+            r->rcap = gout.blen + 1;
+            r->hdrs = (char *)malloc(
+                (size_t)gout.hlen + 1);
+            if (r->hdrs) {
+                memcpy(r->hdrs, hdrs,
+                       (size_t)gout.hlen + 1);
+                r->hdlen = gout.hlen;
+            }
+            if (src && src->body)
+                src->disturbed = 1;
+            if (o.hh)
+                js_hdr_free(o.hh);
+            if (o.has_signal)
+                JS_FreeValue(ctx, o.signal);
+            resp = js_resp_wrap(idx);
+            JS_Call(ctx, fns[0], JS_UNDEFINED, 1,
+                    &resp);
+            JS_FreeValue(ctx, resp);
+            JS_FreeValue(ctx, fns[0]);
+            JS_FreeValue(ctx, fns[1]);
+            return prom;
+        }
+    }
     {
         char hdrtext[JS_HDR_TEXT_MAX];
         struct cors_plan pl;
@@ -16623,6 +16720,8 @@ static JSValue js_xhr_getallrh(JSContext *ctx,
 static void js_xhr_fire(struct js_net_req *r,
                         const char *name, int loaded,
                         int total, int computable);
+static void js_xhr_terminal(struct js_net_req *r,
+                            int st);
 static JSValue js_xhr_send(JSContext *ctx,
                            JSValueConst this_val, int argc,
                            JSValueConst *argv)
@@ -16655,6 +16754,47 @@ static JSValue js_xhr_send(JSContext *ctx,
         r->state = 3;
         JS_SetPropertyStr(ctx, this_val, "readyState",
                           JS_NewInt32(ctx, 4));
+        return JS_UNDEFINED;
+    }
+    /* WGATE-S11: a non-http(s) XHR settles locally
+       behind the CSP check above (data:/blob:
+       read, any other scheme errors); the event
+       sequence is synchronous here, like the CSP
+       block above (stated) */
+    if (!wg_is_http_url(r->url)) {
+        char org[320], hdrs[512];
+        struct wg_out gout;
+        int rc;
+        iframe_current_origin(org, (int)sizeof org);
+        rc = wg_nonhttp_fetch(r->url, org, r->method,
+                              CORS_MODE_CORS, hdrs,
+                              (int)sizeof hdrs, &gout);
+        js_xhr_fire(r, "loadstart", 0, 0, 0);
+        if (rc != 0) {
+            r->state = 3;
+            r->status = -1;
+            r->ended = 1;
+            r->stream_err = 1;
+            js_xhr_terminal(r, -1);
+            return JS_UNDEFINED;
+        }
+        r->state = 3;
+        r->status = gout.status;
+        r->resp = gout.body;
+        r->rlen = gout.blen;
+        r->rcap = gout.blen + 1;
+        r->total = gout.blen;
+        r->head_done = 1;
+        r->ended = 1;
+        r->hdrs = (char *)malloc((size_t)gout.hlen + 1);
+        if (r->hdrs) {
+            memcpy(r->hdrs, hdrs,
+                   (size_t)gout.hlen + 1);
+            r->hdlen = gout.hlen;
+        }
+        js_scopy(r->final_url, gout.final_url,
+                 JS_NET_URL_MAX);
+        js_xhr_terminal(r, gout.status);
         return JS_UNDEFINED;
     }
     /* FETCH-S1: the body may be a string (any method

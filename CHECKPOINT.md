@@ -4024,3 +4024,78 @@ quota 条目仅会话内；Cache add 非 GET 仍拒绝
 tls_root_ca.h 既有修改未纳入。
 **浏览器面：Cache add headers/body 线程化 +
 Sec-Fetch-Mode 逐跳重算销账。**
+
+## WGATE-S11（2027-01-01，本地 wgate-s1）
+
+三项明标残余销账：非 http(s) fetch gate +
+HEAD 带 body 传输 + shared worker 专用腿。
+
+- 非 http(s) fetch（页面 fetch/XHR、worker、SW
+  三 realm）：data:/blob: 先过 CSP connect-src
+  （connect-src 'self' 阻断，显式 data:/blob:
+  源放行，'self' 与 * 永不匹配），再本地结算
+  ——data: 解码（mime 取 URL，缺省
+  text/plain;charset=US-ASCII，base64/百分号），
+  blob: 只读创建源与 realm 同源的注册字节
+  （跨源/已撤销 blob 任何 mode 拒绝，worker
+  importScripts blob 同规则），mode
+  same-origin 拒绝 data:（opaque origin），
+  GET/HEAD only、HEAD body 空、type basic
+  （no-cors 也不 opaque）。其余 scheme
+  （file:/about:/ws:/javascript: 等）CSP 后
+  网络错误拒绝、永不外发。页面 data/blob
+  不经 SW 拦截与网络引擎；Request 构造可
+  持 scheme URL。Cache add/addAll 仍
+  http(s)-only（Cache 规范 put 规则），
+  data: add 拒绝。
+- HEAD 带 body（SW/worker realm）：传输层
+  GET-body 通道泛化为 verb-body，HEAD body
+  发 Content-Type/Content-Length+body 上线
+  （回显头实证），不再静默丢弃。页面构造器
+  仍按规范拒绝 GET/HEAD body。
+- shared worker 专用腿：双 client 同 realm，
+  cross-none 拒绝、cross-acao、importScripts
+  跨源 cookie 抑制+不收获、data: fetch，
+  第二 client 读同一结果集。
+
+夹具（全英文零新字）：worker 腿 data-fetch/
+data-b64/blob-fetch/blob-revoked/blob-cross-
+origin/data-same-origin-mode/file-scheme/
+about-scheme/head-body，csp 腿 csp-data/
+csp-blob；页面新页 /wgate-scheme.html（7 腿，
+fetch+XHR data/blob）、-csp（4 腿阻断）、
+-allow（7 腿显式放行）；sharedworker 页
+6 腿；SW 腿 sw-data-fetch/sw-file-scheme/
+sw-head-body/sw-cache-add-data-reject；新端点
+/cors-head-body（body 回显入 X-Echo-Body 头）。
+wire 实证：HEAD /cors-head-body 两次
+（worker+SW），跨源 import cookie echo lib
+三次（worker+SW+shared）均无 corsc。
+
+验证：BUILD_UI rc=0，Image 43,553,960 B，MD5
+`0af0a9e73a8529e20e74058dafbbeb28`；wgate rc=0
+（39+3+7+4+7+6+6+6+6+4+1+51+3 腿、nav hard
+fail、23 wire、demo 绿盒、boot2 3 腿；多跑
+环境瞬断轮换——sw2/demo nav -1、SW script
+fetch -1、sw-import-throw 单腿、import-mode-
+same 单腿，均非新腿，最终全过）；cors rc=0
+（17+23 腿、24 wire）；worker rc=0（32
+checks）；fetchmeta rc=0（12 wire）；sw rc=0
+（五阶段+offline+boot2）。三门禁全过：默认
+MD5 `07ff86acf3959c10ec7373ac93488b9a`
+（16,520 B）、s8 diff 零、font MD5
+`ce9d3ff55674695d9c436a55e7111f0c`。视频录制
+首跑 /tmp 帧目录满、次跑 SW 页 network
+error 瞬断，第三跑全过。验证视频
+hidden_files/videos/wgate-s11.mp4（29 帧
+29.0 s，末帧目检 SW 页绿盒+done）。
+
+**残余明标**：opaque/opaqueredirect 原始
+status/headers/body 内部保留、仅 getter
+遮蔽；导入单独变更不更新检测；预检/导入
+超 quota 条目仅会话内；data:/blob: 非
+GET/HEAD 方法拒绝（stated subset）；XHR
+非 http 结算同步发事件（与 CSP 阻断同形，
+stated）。tls_root_ca.h 既有修改未纳入。
+**浏览器面：非 http(s) fetch gate + HEAD
+body 传输 + shared worker 腿销账。**
