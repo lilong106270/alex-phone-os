@@ -3851,3 +3851,57 @@ shared worker 无专用腿。tls_root_ca.h 既有修改
 未纳入。
 **浏览器面：opaqueredirect + 导航 opaque 硬失败
 销账。**
+
+## WGATE-S8（2027-01-01，本地 wgate-s1）
+
+Cache add/addAll 存 opaque + event.request.redirect
+线程化，销 WGATE-S7 两项明标残余。add/addAll
+（页面+SW）：Request 参数贡献自身
+mode/credentials/redirect/method（字符串保持
+cors/same-origin/follow 默认），sw_cache_add_c
+按之 gate；no-cors 跨源存 opaque（原始 status
+不限、读时遮蔽，与 put 同形），opaqueredirect
+拒绝（manual 命中重定向），非 GET 拒绝，坏枚举
+拒绝。redirect 线程化：页面 record redir_mode 经
+sw_page_fetch_c 进 sw_dispatch_fetch，
+event.request.redirect 读真值，
+fetch(event.request) 按页面 manual/error/follow
+gate（导航 follow）；respondWith(opaqueredirect)
+仅答 manual 请求（页面得 opaqueredirect 遮蔽形，
+cors_opaque 孪生），follow/error 网络错误、导航
+硬失败 -2。
+
+夹具：SW lib3 加 sw-cache-add-opaque、
+sw-cache-addall-opaque、
+sw-cache-add-opaqueredir-reject、
+sw-cache-add-post-reject（SW 页 42 腿）；页面加
+sw-redir-attr、sw-redir-manual-page、
+sw-redir-error-page、sw-cache-add-opaque-page。
+WGATE_SW_JS 主脚本逼近 6144 cap 已压缩注释
+（6020 B）。
+
+验证：BUILD_UI rc=0，Image 43,545,368 B，MD5
+`749dd9e9687a926ed879df8ed6b21e89`；wgate rc=0
+（30+2+4+4+4+4+1+42+3 腿、nav hard fail、
+20 wire、demo 绿盒；多跑环境瞬断轮换——残留
+site 进程致 preflight 计数、nav -1、step-throw，
+均非新腿，最终全过；首跑 SW 脚本超 cap 与
+manual-page 遮蔽孪生缺失为真问题已修）；cors
+rc=0（17+23 腿、24 wire）；sw rc=0（五阶段+
+offline+boot2）。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`、s8 diff 零、
+font MD5 `ce9d3ff55674695d9c436a55e7111f0c`。
+验证视频 hidden_files/videos/wgate-s8.mp4
+（QEMU screendump 49 帧合成 16.3 s，SW 页
+42 腿跑完绿盒）。
+
+**残余明标**：SW 导入字节不持久化；预检缓存不
+持久化；Sec-Fetch-Mode 按初始 URL 定；
+g_req_extra_hdrs 1024B cap；非 http(s) fetch 不
+gate；opaque/opaqueredirect 原始
+status/headers/body 内部保留、仅 getter 遮蔽；
+shared worker 无专用腿；Cache add 的 Request
+headers/body 不线程化（只 mode/cred/redirect/
+method）。tls_root_ca.h 既有修改未纳入。
+**浏览器面：Cache add opaque + SW redirect
+线程化销账。**

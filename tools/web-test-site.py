@@ -52418,7 +52418,6 @@ async function runLegs() {
 }
 self.addEventListener("fetch", function (e) {
   if (e.request.url.indexOf("/wgate-sw/opaque-") >= 0) {
-    /* WGATE-S6: respondWith(opaque) */
     if (e.request.url.indexOf("opaque-cached") >= 0) {
       e.respondWith(caches.match("/wgate-opaque-cached"));
     } else {
@@ -52427,9 +52426,15 @@ self.addEventListener("fetch", function (e) {
     }
     return;
   }
+  if (e.request.url.indexOf("swredirval=") >= 0) {
+    e.respondWith(new Response(e.request.redirect));
+    return;
+  }
+  if (e.request.url.indexOf("swredir=") >= 0) {
+    e.respondWith(fetch(e.request));
+    return;
+  }
   if (e.request.url.indexOf("swcred=") >= 0) {
-    /* WGATE-S3: fetch(event.request) must gate
-       with the page request's credentials */
     e.respondWith(fetch(e.request));
     return;
   }
@@ -52494,6 +52499,48 @@ async function main() {
   console.log("WGATESW sw-cred-default=" +
               (okc2 ? "ok" : "FAIL") + " " + tc2);
   if (!okc2) allOk = false;
+  /* WGATE-S8: page redirect mode threads into
+     event.request and fetch(event.request) */
+  if (location.pathname.indexOf("/wgate-sw2/") < 0) {
+  var rv = await fetch("/cors-same?swredirval=1",
+                       { redirect: "manual" });
+  var tv = await rv.text();
+  var okv = tv === "manual";
+  console.log("WGATESW sw-redir-attr=" +
+              (okv ? "ok" : "FAIL") + " " + tv);
+  if (!okv) allOk = false;
+  var rm = await fetch(
+    "/cors-redir-same-cross?swredir=1",
+    { redirect: "manual" });
+  var tm2 = await rm.text();
+  var okm2 = rm.type === "opaqueredirect" &&
+    rm.status === 0 && rm.url === "" && tm2 === "";
+  console.log("WGATESW sw-redir-manual-page=" +
+              (okm2 ? "ok" : "FAIL") + " type=" +
+              rm.type + " status=" + rm.status);
+  if (!okm2) allOk = false;
+  var oke = false;
+  try {
+    await fetch("/cors-redir-same-cross?swredir=2",
+                { redirect: "error" });
+  } catch (e) { oke = e && e.name === "TypeError"; }
+  console.log("WGATESW sw-redir-error-page=" +
+              (oke ? "ok" : "FAIL"));
+  if (!oke) allOk = false;
+  /* page-realm Cache add with a no-cors Request */
+  var pc = await caches.open("wgate-page-cache");
+  await pc.add(new Request(
+    "http://localhost:8130/cors-none",
+    { mode: "no-cors" }));
+  var pm = await pc.match(
+    "http://localhost:8130/cors-none");
+  var okp = !!pm && pm.type === "opaque" &&
+    pm.status === 0;
+  console.log("WGATESW sw-cache-add-opaque-page=" +
+              (okp ? "ok" : "FAIL") + " type=" +
+              (pm && pm.type));
+  if (!okp) allOk = false;
+  }
   /* WGATE-S6: page fetch answered with an opaque
      response - no-cors gets the opaque shape even
      though the request URL is same-origin (the
@@ -52645,6 +52692,49 @@ var putRej = false;
 try { await oc.put("/wgate-opaqueredir", r); }
 catch (e) { putRej = e && e.name === "TypeError"; }
 l("sw-opaqueredir-cache-reject", putRej);
+/* WGATE-S8: Cache add/addAll honor the Request's
+   mode - a no-cors Request stores opaque (the
+   /cors-none leg above proves the cors default
+   still refuses the same URL) */
+try {
+  await oc.add(new Request(X + "/cors-none",
+                           { mode: "no-cors" }));
+  var am = await oc.match(X + "/cors-none");
+  var at = am ? await am.text() : "missing";
+  l("sw-cache-add-opaque",
+    !!am && am.type === "opaque" && am.status === 0 &&
+    am.url === "" && at === "",
+    "type=" + (am && am.type));
+} catch (e) {
+  l("sw-cache-add-opaque", false,
+    "err=" + (e && e.name));
+}
+try {
+  await oc.addAll([new Request(X + "/cors-echo",
+                               { mode: "no-cors" })]);
+  var am2 = await oc.match(X + "/cors-echo");
+  l("sw-cache-addall-opaque",
+    !!am2 && am2.type === "opaque",
+    "type=" + (am2 && am2.type));
+} catch (e) {
+  l("sw-cache-addall-opaque", false,
+    "err=" + (e && e.name));
+}
+var addRej = false;
+try {
+  await oc.add(new Request(
+    X + "/cors-redir-acao-ok",
+    { redirect: "manual" }));
+} catch (e) { addRej = e && e.name === "TypeError"; }
+l("sw-cache-add-opaqueredir-reject", addRej);
+var addPostRej = false;
+try {
+  await oc.add(new Request("/cors-same",
+                           { method: "POST" }));
+} catch (e) {
+  addPostRej = e && e.name === "TypeError";
+}
+l("sw-cache-add-post-reject", addPostRej);
 };
 """
 

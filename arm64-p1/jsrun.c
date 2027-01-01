@@ -27093,6 +27093,7 @@ extern int sw_page_fetch_c(const char *page_url,
                            const char *body, int blen,
                            const char *ctype,
                            const char *mode, int cred,
+                           int redir,
                            const char *fm_init, int fm_pol,
                            int fm_no_ref, int *status,
                            char **hdrs, int *hlen,
@@ -27119,7 +27120,8 @@ extern int sw_cache_put_c(int ci, const char *url, int status,
                           const char *body, int blen,
                           int opaque);
 extern int sw_cache_add_c(int ci, const char *url,
-                          const char *csp_realm_url);
+                          const char *csp_realm_url,
+                          int mode, int cred, int redir);
 extern int sw_cache_delete_entry_c(int ci, const char *url,
                                    int ignore_search);
 extern int sw_cache_keys_c(int ci, char urls[][512], int max);
@@ -28004,13 +28006,25 @@ static JSValue js_swcache_add(JSContext *ctx, JSValueConst t,
             ctx, js_sw_error(ctx, "TypeError", "bad request"));
     if (!magic) {
         char url[512];
-        int rc;
+        int rc, mode = 0, cred = 0, redir = 0;
+        struct js_request *q = js_req_self(argv[0]);
+        if (q) { /* WGATE-S8: the Request's own
+                    mode/credentials/redirect */
+            mode = q->mode;
+            cred = q->cred;
+            redir = q->redir;
+            if (strcmp(q->method, "GET") != 0)
+                return js_sw_promise_rejected(
+                    ctx, js_sw_error(ctx, "TypeError",
+                                     "bad request"));
+        }
         if (js_sw_arg_url(ctx, argv[0], url, (int)sizeof url,
                           0, 0) != 0)
             return js_sw_promise_rejected(
                 ctx, js_sw_error(ctx, "TypeError",
                                  "bad request"));
-        rc = sw_cache_add_c(o->ci, url, 0);
+        rc = sw_cache_add_c(o->ci, url, 0, mode, cred,
+                            redir);
         if (rc == -1)
             return js_sw_promise_rejected(
                 ctx, js_sw_error(ctx, "QuotaExceededError",
@@ -28036,16 +28050,24 @@ static JSValue js_swcache_add(JSContext *ctx, JSValueConst t,
                 JS_GetPropertyUint32(ctx, argv[0],
                                      (uint32_t)i);
             char url[512];
-            int rc;
+            int rc, mode = 0, cred = 0, redir = 0;
+            struct js_request *q = js_req_self(item);
+            if (q) {
+                mode = q->mode;
+                cred = q->cred;
+                redir = q->redir;
+            }
             if (js_sw_arg_url(ctx, item, url,
-                              (int)sizeof url, 0, 0) != 0) {
+                              (int)sizeof url, 0, 0) != 0 ||
+                (q && strcmp(q->method, "GET") != 0)) {
                 JS_FreeValue(ctx, item);
                 return js_sw_promise_rejected(
                     ctx, js_sw_error(ctx, "TypeError",
                                      "bad request"));
             }
             JS_FreeValue(ctx, item);
-            rc = sw_cache_add_c(o->ci, url, 0);
+            rc = sw_cache_add_c(o->ci, url, 0, mode, cred,
+                                redir);
             if (rc == -1)
                 return js_sw_promise_rejected(
                     ctx, js_sw_error(ctx, "QuotaExceededError",
@@ -28439,6 +28461,7 @@ int js_sw_drain(void)
                       : "cors",
             r->cred, /* WGATE-S3: credentials ride
                         into event.request */
+            r->redir_mode, /* WGATE-S8: redirect too */
             r->fm_init, r->fm_pol, r->fm_no_ref,
             &status, &hdrs, &hlen, &body, &blen, &opaque);
         if (rc == 0) {
@@ -28465,8 +28488,15 @@ int js_sw_drain(void)
         /* WGATE-S6: respondWith(opaque) to a no-cors
            request - the record masks as opaque even
            when the request URL itself is same-origin */
-        if (rc > 0 && opaque)
+        if (rc > 0 && opaque == 1)
             r->cors_opaque = 1;
+        if (rc > 0 && opaque == 2) {
+            r->opaqueredir = 1; /* WGATE-S8:
+                                   respondWith
+                                   opaqueredirect to a
+                                   manual request */
+            r->cors_opaque = 1; /* masking twin */
+        }
         js_net_deliver(r->id, rc > 0 ? status : -1,
                        body, blen, hdrs, hlen);
         if (hdrs)
