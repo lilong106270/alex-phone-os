@@ -51778,6 +51778,291 @@ var iv = setInterval(function () {
 </html>
 """
 
+# DYNLOAD-S3: img srcset/sizes selection. Viewport
+# 1008 CSS px, DPR 1: default sizes 100vw = 1008 slot,
+# so a 400/800/1200/1600w set picks 1200w; sizes
+# 300px picks 400w; 50vw (504) picks 800w; the media
+# leg's (max-width: 600px) does not apply, so its
+# 25vw (252) default picks 400w. Every candidate has
+# its own endpoint so the wire log proves which URL
+# was fetched and that unselected candidates (and a
+# src that lost to srcset) never hit the wire.
+for _leg, _cands in (
+        ("pw", ("src", "400", "800", "1200", "1600")),
+        ("ps", ("400", "800", "1200")),
+        ("pm", ("400", "800", "1200")),
+        ("px", ("src", "1", "2", "3")),
+        ("p1x", ("src", "2", "3")),
+        ("plain", ("src",)),
+        ("dw", ("400", "800", "1200")),
+        ("dx", ("1", "2")),
+        ("det", ("1", "2")),
+        ("di", ("400", "800", "1200")),
+        ("ch", ("src", "400", "1200")),
+        ("sz", ("400", "800", "1200")),
+        ("csp-same", ("400", "1200")),
+        ("csp-cross", ("400", "1200")),
+        ("csp-dyn-same", ("1", "2")),
+        ("csp-dyn-cross", ("1", "2"))):
+    for _cand in _cands:
+        DYN_SUB[f"/dyn-s3-{_leg}{_cand}.png"] = (
+            DEMO_PNG, "image/png")
+
+DYN3_PAGE = DYN_HEAD + """<title>DYN3 Fixture</title>
+<style>img { width: 120px; height: 80px; }</style>
+</head>
+<body>
+<h1>DYN3 Fixture</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<img id="pw" src="/dyn-s3-pwsrc.png"
+  srcset="/dyn-s3-pw400.png 400w, /dyn-s3-pw800.png 800w, /dyn-s3-pw1200.png 1200w, /dyn-s3-pw1600.png 1600w">
+<img id="ps" sizes="300px"
+  srcset="/dyn-s3-ps400.png 400w, /dyn-s3-ps800.png 800w, /dyn-s3-ps1200.png 1200w">
+<img id="pm" sizes="(max-width: 600px) 900px, 25vw"
+  srcset="/dyn-s3-pm400.png 400w, /dyn-s3-pm800.png 800w, /dyn-s3-pm1200.png 1200w">
+<img id="px" src="/dyn-s3-pxsrc.png"
+  srcset="/dyn-s3-px1.png 1x, /dyn-s3-px2.png 2x, /dyn-s3-px3.png 3x">
+<img id="p1x" src="/dyn-s3-p1xsrc.png"
+  srcset="/dyn-s3-p1x2.png 2x, /dyn-s3-p1x3.png 3x">
+<img id="plain" src="/dyn-s3-plainsrc.png">
+<script>
+""" + DYN_COMMON + """
+function ends(s, suf) {
+  return s.length >= suf.length &&
+    s.substring(s.length - suf.length) === suf;
+}
+function img(id) { return document.getElementById(id); }
+var tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  var settled = img("pw").complete && img("ps").complete &&
+    img("pm").complete && img("px").complete &&
+    img("p1x").complete && img("plain").complete;
+  if (!settled && tries < 80) return;
+  clearInterval(iv);
+  ok = leg("parser-w-default",
+           ends(img("pw").currentSrc,
+                "/dyn-s3-pw1200.png") &&
+           img("pw").naturalWidth === 240,
+           "cur=" + img("pw").currentSrc) && ok;
+  ok = leg("parser-w-sizes-px",
+           ends(img("ps").currentSrc,
+                "/dyn-s3-ps400.png") &&
+           img("ps").naturalWidth === 240 &&
+           img("ps").sizes === "300px",
+           "cur=" + img("ps").currentSrc) && ok;
+  ok = leg("parser-w-sizes-media",
+           ends(img("pm").currentSrc,
+                "/dyn-s3-pm400.png") &&
+           img("pm").naturalWidth === 240,
+           "cur=" + img("pm").currentSrc) && ok;
+  ok = leg("parser-x",
+           ends(img("px").currentSrc,
+                "/dyn-s3-px1.png") &&
+           img("px").naturalWidth === 240 &&
+           img("px").srcset.indexOf("2x") >= 0,
+           "cur=" + img("px").currentSrc) && ok;
+  ok = leg("parser-src-as-1x",
+           ends(img("p1x").currentSrc,
+                "/dyn-s3-p1xsrc.png") &&
+           img("p1x").naturalWidth === 240,
+           "cur=" + img("p1x").currentSrc) && ok;
+  ok = leg("parser-plain-src",
+           ends(img("plain").currentSrc,
+                "/dyn-s3-plainsrc.png") &&
+           img("plain").naturalWidth === 240 &&
+           img("plain").srcset === "",
+           "cur=" + img("plain").currentSrc) && ok;
+  finish();
+}, 250);
+</script>
+</body>
+</html>
+"""
+
+DYN3_DYN_PAGE = DYN_HEAD + """<title>DYN3 Dyn</title>
+<style>img { width: 120px; height: 80px; }</style>
+</head>
+<body>
+<h1>DYN3 Dyn</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<div id="holder"></div>
+<script>
+""" + DYN_COMMON + """
+function ends(s, suf) {
+  return s.length >= suf.length &&
+    s.substring(s.length - suf.length) === suf;
+}
+var loads = {}, errs = {};
+function arm(s, id) {
+  s.addEventListener("load", function () {
+    loads[id] = (loads[id] || 0) + 1;
+  });
+  s.addEventListener("error", function () {
+    errs[id] = (errs[id] || 0) + 1;
+  });
+  return s;
+}
+/* dynamic w: sizes then srcset property, append */
+var i1 = arm(document.createElement("img"), "dw");
+i1.sizes = "300px";
+i1.srcset = "/dyn-s3-dw400.png 400w, " +
+  "/dyn-s3-dw800.png 800w, /dyn-s3-dw1200.png 1200w";
+document.body.appendChild(i1);
+/* dynamic x via setAttribute */
+var i2 = arm(document.createElement("img"), "dx");
+i2.setAttribute("srcset",
+  "/dyn-s3-dx1.png 1x, /dyn-s3-dx2.png 2x");
+document.body.appendChild(i2);
+/* detached srcset preload, appended later */
+var i3 = arm(document.createElement("img"), "det");
+i3.srcset = "/dyn-s3-det1.png 1x, /dyn-s3-det2.png 2x";
+/* innerHTML img with srcset+sizes (50vw -> 800w) */
+var holder = document.getElementById("holder");
+holder.innerHTML = "<img id='s3inner' sizes='50vw' " +
+  "srcset='/dyn-s3-di400.png 400w, " +
+  "/dyn-s3-di800.png 800w, /dyn-s3-di1200.png 1200w'>";
+var i4 = arm(document.getElementById("s3inner"), "di");
+/* src first, srcset assigned after load */
+var i5 = arm(document.createElement("img"), "ch");
+i5.src = "/dyn-s3-chsrc.png";
+document.body.appendChild(i5);
+/* sizes change re-selects */
+var i6 = arm(document.createElement("img"), "sz");
+i6.sizes = "300px";
+i6.srcset = "/dyn-s3-sz400.png 400w, " +
+  "/dyn-s3-sz800.png 800w, /dyn-s3-sz1200.png 1200w";
+document.body.appendChild(i6);
+var stage = 0, tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  if (stage === 0) {
+    var settled = loads.dw && loads.dx && loads.det &&
+      loads.di && loads.ch && loads.sz;
+    if (!settled && tries < 80) return;
+    stage = 1;
+    document.body.appendChild(i3);
+    i5.srcset = "/dyn-s3-ch400.png 400w, " +
+      "/dyn-s3-ch1200.png 1200w";
+    i6.sizes = "100vw";
+    return;
+  }
+  if (!(loads.ch >= 2 && loads.sz >= 2) &&
+      tries < 160) return;
+  clearInterval(iv);
+  ok = leg("dyn-w-sizes", loads.dw === 1 &&
+           ends(i1.currentSrc, "/dyn-s3-dw400.png") &&
+           i1.naturalWidth === 240 &&
+           i1.sizes === "300px",
+           "cur=" + i1.currentSrc) && ok;
+  ok = leg("dyn-x-setattr", loads.dx === 1 &&
+           ends(i2.currentSrc, "/dyn-s3-dx1.png") &&
+           i2.naturalWidth === 240 &&
+           i2.srcset.indexOf("2x") >= 0,
+           "cur=" + i2.currentSrc) && ok;
+  ok = leg("dyn-srcset-detached", loads.det === 1 &&
+           ends(i3.currentSrc, "/dyn-s3-det1.png") &&
+           i3.naturalWidth === 240,
+           "cur=" + i3.currentSrc) && ok;
+  ok = leg("dyn-innerhtml-srcset", loads.di === 1 &&
+           ends(i4.currentSrc, "/dyn-s3-di800.png") &&
+           i4.naturalWidth === 240,
+           "cur=" + i4.currentSrc) && ok;
+  ok = leg("dyn-srcset-after-src", loads.ch === 2 &&
+           ends(i5.currentSrc, "/dyn-s3-ch1200.png") &&
+           i5.naturalWidth === 240,
+           "loads=" + loads.ch + " cur=" +
+           i5.currentSrc) && ok;
+  ok = leg("dyn-sizes-change", loads.sz === 2 &&
+           ends(i6.currentSrc, "/dyn-s3-sz1200.png") &&
+           i6.naturalWidth === 240,
+           "loads=" + loads.sz + " cur=" +
+           i6.currentSrc) && ok;
+  finish();
+}, 250);
+</script>
+</body>
+</html>
+"""
+
+# CSP img-src 'self' over srcset: the selected URL is
+# gated, same-origin loads, cross-origin selected
+# candidate blocked pre-wire (parser and dynamic).
+DYN3_CSP_PAGE = DYN_HEAD + """<title>DYN3 CSP</title>
+<style>img { width: 120px; height: 80px; }</style>
+</head>
+<body>
+<h1>DYN3 CSP</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<img id="same"
+  srcset="/dyn-s3-csp-same400.png 400w, /dyn-s3-csp-same1200.png 1200w">
+<img id="cross"
+  srcset="http://localhost:8130/dyn-s3-csp-cross400.png 400w, http://localhost:8130/dyn-s3-csp-cross1200.png 1200w">
+<script nonce="csp3">
+""" + DYN_COMMON + """
+function ends(s, suf) {
+  return s.length >= suf.length &&
+    s.substring(s.length - suf.length) === suf;
+}
+var ev = {};
+function arm(s, id) {
+  s.addEventListener("load", function () {
+    ev[id] = "load";
+  });
+  s.addEventListener("error", function () {
+    ev[id] = "error";
+  });
+  return s;
+}
+var i1 = arm(document.createElement("img"), "dynsame");
+i1.srcset = "/dyn-s3-csp-dyn-same1.png 1x, " +
+  "/dyn-s3-csp-dyn-same2.png 2x";
+document.body.appendChild(i1);
+var i2 = arm(document.createElement("img"), "dyncross");
+i2.srcset =
+  "http://localhost:8130/dyn-s3-csp-dyn-cross1.png 1x, " +
+  "http://localhost:8130/dyn-s3-csp-dyn-cross2.png 2x";
+document.body.appendChild(i2);
+var tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  var same = document.getElementById("same");
+  var cross = document.getElementById("cross");
+  var settled = same.complete && cross.complete &&
+    ev.dynsame && ev.dyncross;
+  if (!settled && tries < 80) return;
+  clearInterval(iv);
+  ok = leg("csp-parser-srcset-same",
+           ends(same.currentSrc,
+                "/dyn-s3-csp-same1200.png") &&
+           same.naturalWidth === 240,
+           "cur=" + same.currentSrc) && ok;
+  ok = leg("csp-parser-srcset-cross-block",
+           ends(cross.currentSrc,
+                "/dyn-s3-csp-cross1200.png") &&
+           cross.naturalWidth === 0,
+           "cur=" + cross.currentSrc) && ok;
+  ok = leg("csp-dyn-srcset-same",
+           ev.dynsame === "load" &&
+           ends(i1.currentSrc,
+                "/dyn-s3-csp-dyn-same1.png") &&
+           i1.naturalWidth === 240,
+           "ev=" + ev.dynsame + " cur=" +
+           i1.currentSrc) && ok;
+  ok = leg("csp-dyn-srcset-cross-block",
+           ev.dyncross === "error" &&
+           i2.naturalWidth === 0,
+           "ev=" + ev.dyncross) && ok;
+  finish();
+}, 250);
+</script>
+</body>
+</html>
+"""
+
 # WGATE-S1 fixtures: worker/SW realm fetch gate.
 # The page lives on http://127.0.0.1:8130, cross-origin
 # targets on http://localhost:8130 (the CORS-S1 dual
@@ -54857,6 +55142,11 @@ ROUTE_HEADERS = {
          "script-src 'nonce-csp2'; img-src 'self'; "
          "style-src 'unsafe-inline' 'self'"),
     ],
+    "/dynload3-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-csp3'; img-src 'self'; "
+         "style-src 'unsafe-inline' 'self'"),
+    ],
     "/permpol.html": [
         ("Permissions-Policy",
          "camera=(), microphone=(self), "
@@ -55053,6 +55343,9 @@ ROUTES = {
     "/dynload-nonce.html": (200, DYN_NONCE_PAGE),
     "/dynload2.html": (200, DYN2_PAGE),
     "/dynload2-csp.html": (200, DYN2_CSP_PAGE),
+    "/dynload3.html": (200, DYN3_PAGE),
+    "/dynload3-dyn.html": (200, DYN3_DYN_PAGE),
+    "/dynload3-csp.html": (200, DYN3_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),

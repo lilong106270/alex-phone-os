@@ -34866,28 +34866,34 @@ static int web_cors_allow(const char *kind, int cors,
 }
 
 /* entity-decode an attribute value in place-ish (href) */
-static void web_decode_attr(char *v)
+static void web_decode_attr_n(char *v, int cap)
 {
-    static char tmp[WEB_URL_MAX];
+    static char tmp[1024];
     int i = 0, n = 0, len = web_slen(v);
     const u8 *s = (const u8 *)v;
+    if (cap > (int)sizeof(tmp))
+        cap = (int)sizeof(tmp);
     while (i < len) {
         if (s[i] == '&') {
             u32 ecp;
             int used;
             if (web_entity(s + i, len - i, &ecp, &used)) {
-                if (ecp < 0x80 && n < WEB_URL_MAX - 1)
+                if (ecp < 0x80 && n < cap - 1)
                     tmp[n++] = (char)ecp;
                 i += used;
                 continue;
             }
         }
-        if (n < WEB_URL_MAX - 1)
+        if (n < cap - 1)
             tmp[n++] = (char)s[i];
         i++;
     }
     tmp[n] = 0;
-    web_scopy(v, tmp, WEB_URL_MAX);
+    web_scopy(v, tmp, cap);
+}
+static void web_decode_attr(char *v)
+{
+    web_decode_attr_n(v, WEB_URL_MAX);
 }
 
 /* like web_skip_content, but also reports the index where
@@ -42871,6 +42877,362 @@ static void web_frame_push(const char *name,
     }
 }
 
+/* DYNLOAD-S3: img srcset/sizes candidate selection.
+   Stated subset of the HTML "update the image data"
+   algorithm:
+   - srcset candidates carry a w descriptor (positive
+     integer width), an x descriptor (positive density,
+     decimals allowed) or no descriptor (= 1x). A
+     candidate with an unknown/duplicated descriptor,
+     both w and x, or a non-positive value is dropped;
+     a later candidate whose density duplicates an
+     earlier one is dropped (first wins). At most
+     IMG_SRCSET_MAXCAND candidates are considered.
+     data: URLs are not split specially (a comma inside
+     one ends the candidate - stated).
+   - sizes entries are "[media-condition] length" split
+     on top-level commas; the condition is one or more
+     parenthesised features joined by "and", evaluated
+     by the CSS-S8 media evaluator (width/height/
+     orientation features against the 1008x2032 layout
+     viewport); the length is px, vw, em or rem (em/rem
+     at the 16px initial size). calc(), %, vh and other
+     units are not in the subset: such an entry is
+     skipped. The first entry whose condition applies
+     (a bare length always applies) gives the source
+     size (slot width); no sizes / no applicable entry
+     defaults to 100vw, per spec. The slot is clamped
+     to at least 1px.
+   - Selection is density-normalised, as the spec
+     computes it: a w candidate's density is w / slot,
+     an x candidate's is its descriptor. The chosen
+     candidate is the smallest density that is at least
+     devicePixelRatio (1 here - the framebuffer is
+     presented 1:1, the jsrun.c stated value), else the
+     largest density available. For a pure w set that
+     is the smallest w >= slot x DPR, else the largest
+     w; for a pure x set the smallest x >= DPR, else
+     the largest x.
+   - src alongside srcset: srcset wins. In an x-only
+     set (no w candidate, no 1x candidate) a non-empty
+     src joins as the 1x candidate (stated subset of
+     the spec rule); in a w set src is ignored.
+   - No usable srcset candidate: selection fails and
+     the caller falls back to src exactly as before
+     (no srcset = behaviour unchanged).
+   The chosen raw URL then travels the ordinary img
+   path (parser registry or the DYNLOAD-S2 dynamic
+   queue), so every gate - CSP img-src, PNA, CORS per
+   crossorigin, COOP/COEP CORP, cookie suppression,
+   Fetch Metadata dest=image - applies to the selected
+   URL and unselected candidates are never fetched. */
+#define IMG_SRCSET_MAXCAND 16
+#define IMG_DPR_MILLI 1000 /* devicePixelRatio = 1 */
+
+static int img_is_ws(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' ||
+           c == '\n' || c == '\f';
+}
+
+/* parse an unsigned decimal at s[0..len) into
+   milli-units; returns chars consumed, 0 = no digits.
+   At most 3 fraction digits are kept. */
+static int img_num_milli(const char *s, int len,
+                         long *out)
+{
+    long num = 0, frac = 0;
+    int i = 0, ndig = 0, fdig = 0;
+    while (i < len && s[i] >= '0' && s[i] <= '9') {
+        if (num < 100000000L)
+            num = num * 10 + (s[i] - '0');
+        i++;
+        ndig++;
+    }
+    if (i < len && s[i] == '.') {
+        i++;
+        while (i < len && s[i] >= '0' && s[i] <= '9') {
+            if (fdig < 3) {
+                frac = frac * 10 + (s[i] - '0');
+                fdig++;
+            }
+            i++;
+            ndig++;
+        }
+        while (fdig < 3) {
+            frac *= 10;
+            fdig++;
+        }
+    }
+    if (!ndig)
+        return 0;
+    *out = num * 1000 + frac;
+    return i;
+}
+
+/* one sizes length (the trimmed tail of an entry) into
+   slot milli-px; 0 = not in the subset */
+static int img_sizes_length(const char *s, int len,
+                            long *out_milli)
+{
+    long num;
+    int used, ulen;
+    char unit[4];
+    while (len > 0 && img_is_ws(s[len - 1]))
+        len--;
+    used = img_num_milli(s, len, &num);
+    if (!used || num < 0)
+        return 0;
+    ulen = len - used;
+    if (ulen == 0) {
+        if (num != 0)
+            return 0; /* unitless non-zero: invalid */
+        *out_milli = 0;
+        return 1;
+    }
+    if (ulen > 3)
+        return 0;
+    {
+        int i;
+        for (i = 0; i < ulen; i++)
+            unit[i] = (char)web_lower((u8)s[used + i]);
+        unit[ulen] = 0;
+    }
+    if (s_eq(unit, "px"))
+        *out_milli = num;
+    else if (s_eq(unit, "vw"))
+        *out_milli = num * WEB_TEXTW / 100;
+    else if (s_eq(unit, "em") || s_eq(unit, "rem"))
+        *out_milli = num * 16;
+    else
+        return 0;
+    return 1;
+}
+
+/* the source size (slot width) in milli-px for a sizes
+   attribute; 100vw when absent/unmatched */
+static long img_sizes_slot_milli(const char *sizes)
+{
+    int len, i = 0;
+    if (!sizes || !sizes[0])
+        return (long)WEB_TEXTW * 1000;
+    len = web_slen(sizes);
+    while (i < len) {
+        int es = i, depth = 0, pos, cond_end = 0;
+        long slot;
+        while (i < len) {
+            char c = sizes[i];
+            if (c == '(')
+                depth++;
+            else if (c == ')') {
+                if (depth)
+                    depth--;
+            } else if (c == ',' && depth == 0)
+                break;
+            i++;
+        }
+        /* entry is sizes[es..i); a leading run of
+           parenthesised conditions joined by "and" is
+           the media condition, the rest the length */
+        pos = es;
+        for (;;) {
+            int d = 0;
+            while (pos < i && img_is_ws(sizes[pos]))
+                pos++;
+            if (pos >= i || sizes[pos] != '(')
+                break;
+            while (pos < i) {
+                if (sizes[pos] == '(')
+                    d++;
+                else if (sizes[pos] == ')') {
+                    d--;
+                    pos++;
+                    if (d == 0)
+                        break;
+                    continue;
+                }
+                pos++;
+            }
+            if (d != 0) {
+                cond_end = -1; /* unbalanced: skip */
+                break;
+            }
+            cond_end = pos;
+            while (pos < i && img_is_ws(sizes[pos]))
+                pos++;
+            if (pos + 3 <= i &&
+                web_lower((u8)sizes[pos]) == 'a' &&
+                web_lower((u8)sizes[pos + 1]) == 'n' &&
+                web_lower((u8)sizes[pos + 2]) == 'd' &&
+                (pos + 3 == i ||
+                 img_is_ws(sizes[pos + 3]) ||
+                 sizes[pos + 3] == '(')) {
+                pos += 3;
+                continue;
+            }
+            break;
+        }
+        if (cond_end >= 0 &&
+            (cond_end == 0 ||
+             css_media_applies((const u8 *)sizes + es,
+                               cond_end - es)) &&
+            img_sizes_length(sizes + pos, i - pos,
+                             &slot)) {
+            if (slot < 1000)
+                slot = 1000; /* clamp: at least 1px */
+            return slot;
+        }
+        if (i < len)
+            i++; /* the comma */
+    }
+    return (long)WEB_TEXTW * 1000;
+}
+
+struct img_cand {
+    int uoff, ulen; /* URL slice of the srcset string */
+    long density;   /* milli-density */
+    int is_w;
+};
+
+/* choose the srcset candidate for src/sizes; on
+   success the raw chosen URL lands in out and 1 is
+   returned, else 0 (caller falls back to src) */
+static int img_srcset_select(const char *src,
+                             const char *srcset,
+                             const char *sizes,
+                             char *out, int cap)
+{
+    struct img_cand cands[IMG_SRCSET_MAXCAND];
+    int ncand = 0, len, i = 0, k, best = -1;
+    int have_w = 0, have_1x = 0;
+    long slot;
+    if (!srcset || !srcset[0] || cap <= 0)
+        return 0;
+    len = web_slen(srcset);
+    slot = img_sizes_slot_milli(sizes);
+    while (i < len && ncand < IMG_SRCSET_MAXCAND) {
+        int us, ue, valid = 1, seen_desc = 0, is_w = 0;
+        long density = 1000; /* no descriptor = 1x */
+        while (i < len && (img_is_ws(srcset[i]) ||
+                           srcset[i] == ','))
+            i++;
+        if (i >= len)
+            break;
+        us = i;
+        while (i < len && !img_is_ws(srcset[i]))
+            i++;
+        ue = i;
+        /* a URL token ending in commas has no
+           descriptors (the spec's splitting rule) */
+        if (ue > us && srcset[ue - 1] == ',') {
+            while (ue > us && srcset[ue - 1] == ',')
+                ue--;
+            if (ue == us)
+                continue;
+        } else {
+            /* descriptor tokens up to the comma */
+            for (;;) {
+                int ts, tl;
+                while (i < len && img_is_ws(srcset[i]))
+                    i++;
+                if (i >= len || srcset[i] == ',') {
+                    if (i < len)
+                        i++;
+                    break;
+                }
+                ts = i;
+                while (i < len && !img_is_ws(srcset[i]) &&
+                       srcset[i] != ',')
+                    i++;
+                tl = i - ts;
+                if (seen_desc) {
+                    valid = 0; /* second descriptor */
+                    continue;
+                }
+                seen_desc = 1;
+                if (tl >= 2 &&
+                    web_lower((u8)srcset[ts + tl - 1]) ==
+                        'w') {
+                    long num;
+                    int used = img_num_milli(
+                        srcset + ts, tl - 1, &num);
+                    /* w is a positive integer */
+                    if (!used || used != tl - 1 ||
+                        num <= 0 || num % 1000 != 0)
+                        valid = 0;
+                    else {
+                        is_w = 1;
+                        density = (num / 1000) * 1000000L /
+                                  slot;
+                    }
+                } else if (tl >= 2 &&
+                           web_lower(
+                               (u8)srcset[ts + tl - 1]) ==
+                               'x') {
+                    long num;
+                    int used = img_num_milli(
+                        srcset + ts, tl - 1, &num);
+                    if (!used || used != tl - 1 ||
+                        num <= 0)
+                        valid = 0;
+                    else
+                        density = num;
+                } else
+                    valid = 0; /* h / unknown descriptor */
+            }
+        }
+        if (!valid || ue <= us)
+            continue;
+        for (k = 0; k < ncand; k++)
+            if (cands[k].density == density)
+                break;
+        if (k < ncand)
+            continue; /* duplicate density: first wins */
+        cands[ncand].uoff = us;
+        cands[ncand].ulen = ue - us;
+        cands[ncand].density = density;
+        cands[ncand].is_w = is_w;
+        ncand++;
+        if (is_w)
+            have_w = 1;
+        if (density == 1000)
+            have_1x = 1;
+    }
+    if (ncand == 0)
+        return 0;
+    /* src as the 1x candidate of an x-only set */
+    if (!have_w && !have_1x && src && src[0] &&
+        IMG_DPR_MILLI <= 1000) {
+        /* density 1x is the smallest sufficient when
+           every candidate is denser, and never beats a
+           sufficient candidate below 1x (none exists
+           at DPR 1 - a sub-1x candidate is not
+           sufficient, so 1x wins over it too) */
+        web_scopy(out, src, cap);
+        return out[0] != 0;
+    }
+    for (k = 0; k < ncand; k++) {
+        if (cands[k].density >= IMG_DPR_MILLI &&
+            (best < 0 ||
+             cands[k].density < cands[best].density))
+            best = k;
+    }
+    if (best < 0) /* none sufficient: the largest */
+        for (k = 0; k < ncand; k++)
+            if (best < 0 ||
+                cands[k].density > cands[best].density)
+                best = k;
+    {
+        int n = cands[best].ulen;
+        if (n > cap - 1)
+            n = cap - 1;
+        for (k = 0; k < n; k++)
+            out[k] = srcset[cands[best].uoff + k];
+        out[n] = 0;
+    }
+    return out[0] != 0;
+}
+
 /* one <img>: a picture line (registered for a post-parse
    fetch when its src resolves), the "[图] alt" text the
    plain-text dump and the fallback placeholder both use,
@@ -43451,6 +43813,47 @@ int dom_img_state(int node, int *w, int *h)
             return web_imgs[i].state;
         }
     return -1;
+}
+/* DYNLOAD-S3: img currentSrc - the selected URL,
+   resolved. The registry entry (parser-registered or
+   dynamically fetched) is the truth once it exists;
+   before that (queued dynamic img, cap-dropped parser
+   img) the selection is recomputed from the current
+   attributes, which is deterministic for a fixed
+   viewport/DPR. Empty when no src/srcset candidate. */
+int dom_img_current_src(int node, char *buf, int cap)
+{
+    int i;
+    static char src[WEB_URL_MAX], srcset[1024];
+    static char sizes[512], chosen[WEB_URL_MAX];
+    if (cap <= 0)
+        return -1;
+    buf[0] = 0;
+    for (i = 0; i < g_web_nimg; i++)
+        if (web_imgs[i].node == node) {
+            web_scopy(buf, web_imgs[i].url, cap);
+            return web_slen(buf);
+        }
+    src[0] = srcset[0] = sizes[0] = 0;
+    dom_get_attr(node, "src", src, (int)sizeof src);
+    dom_get_attr(node, "srcset", srcset,
+                 (int)sizeof srcset);
+    dom_get_attr(node, "sizes", sizes,
+                 (int)sizeof sizes);
+    if (img_srcset_select(src, srcset, sizes, chosen,
+                          (int)sizeof chosen))
+        web_scopy(src, chosen, (int)sizeof src);
+    if (!src[0])
+        return 0;
+    {
+        static char resolved[WEB_URL_MAX];
+        if (web_resolve(web_base_url(), src,
+                        resolved) == 0)
+            web_scopy(buf, resolved, cap);
+        else
+            web_scopy(buf, src, cap);
+    }
+    return web_slen(buf);
 }
 int dom_canvas_img_size(int node, int *w, int *h)
 {
@@ -52155,6 +52558,11 @@ void dom_set_attr(int n, const char *name, const char *val)
         dyn_script_maybe(n);
         dyn_sub_maybe(n, 1); /* DYNLOAD-S2 img */
     }
+    /* DYNLOAD-S3: srcset/sizes assignment re-runs
+       candidate selection and fetches the chosen URL
+       (property and setAttribute both land here) */
+    if (s_eq(name, "srcset") || s_eq(name, "sizes"))
+        dyn_sub_maybe(n, 1);
     if (s_eq(name, "href") || s_eq(name, "rel"))
         dyn_sub_maybe(n, 1); /* DYNLOAD-S2 link */
 }
@@ -70587,15 +70995,45 @@ static void web_parse(const u8 *s, int len)
                         dom_branch("img", s, p, tend);
                         static char alt[256];
                         static char src[WEB_URL_MAX];
+                        static char srcset[1024];
+                        static char sizes[512];
+                        static char chosen[WEB_URL_MAX];
                         static char wab[16], hab[16];
                         int wattr = 0, hattr = 0, pxv;
                         alt[0] = 0;
                         src[0] = 0;
+                        srcset[0] = 0;
+                        sizes[0] = 0;
                         web_attr(s, p, tend, "alt", alt,
                                  (int)sizeof(alt));
                         if (web_attr(s, p, tend, "src", src,
                                      (int)sizeof(src)))
                             web_decode_attr(src);
+                        /* DYNLOAD-S3: srcset/sizes
+                           selection (attr caps stated:
+                           srcset 1023, sizes 511 bytes;
+                           longer values truncate). The
+                           selected URL registers exactly
+                           as a src would - same gates,
+                           same registry; no usable
+                           candidate falls back to src. */
+                        if (web_attr(s, p, tend, "srcset",
+                                     srcset,
+                                     (int)sizeof(srcset)))
+                            web_decode_attr_n(
+                                srcset,
+                                (int)sizeof(srcset));
+                        if (web_attr(s, p, tend, "sizes",
+                                     sizes,
+                                     (int)sizeof(sizes)))
+                            web_decode_attr_n(
+                                sizes,
+                                (int)sizeof(sizes));
+                        if (img_srcset_select(
+                                src, srcset, sizes, chosen,
+                                (int)sizeof(chosen)))
+                            web_scopy(src, chosen,
+                                      (int)sizeof(src));
                         if (web_attr(s, p, tend, "width",
                                      wab, (int)sizeof wab) &&
                             css_px(wab, &pxv))
@@ -73542,7 +73980,23 @@ static void dyn_sub_maybe(int node, int force)
         return;
     raw[0] = 0;
     if (kind == 1) {
+        /* DYNLOAD-S3: select from srcset/sizes when
+           present (srcset wins over src; x-only sets
+           take src as the 1x candidate); no usable
+           candidate falls back to src unchanged */
+        static char srcset[1024], sizes[512];
+        static char chosen[WEB_URL_MAX];
+        srcset[0] = 0;
+        sizes[0] = 0;
         dom_get_attr(node, "src", raw, (int)sizeof raw);
+        dom_get_attr(node, "srcset", srcset,
+                     (int)sizeof srcset);
+        dom_get_attr(node, "sizes", sizes,
+                     (int)sizeof sizes);
+        if (img_srcset_select(raw, srcset, sizes,
+                              chosen,
+                              (int)sizeof chosen))
+            web_scopy(raw, chosen, (int)sizeof raw);
         if (!raw[0])
             return;
     } else {

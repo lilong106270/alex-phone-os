@@ -54884,8 +54884,16 @@ def main_dynload():
     trust propagation to cross + inline dynamic.
     /dynload-nonce.html (nonce only): nonce dynamic
     runs, bare dynamic blocked.
+    /dynload3.html: parser srcset/sizes (w default/
+    px/media, x, src-as-1x, plain src) with
+    currentSrc evidence. /dynload3-dyn.html: dynamic
+    srcset property/setAttribute/detached/innerHTML,
+    srcset-after-src and sizes-change re-selection.
+    /dynload3-csp.html (img-src 'self'): selected
+    cross-origin candidate blocked, same loads.
     Wire: WEBTEST DYN lines (mode/dest/origin/host);
-    blocked/inert targets must have no wire hit.
+    blocked/inert/unselected targets must have no
+    wire hit.
     Evidence: logs/parallel-dynload-serial.log,
     results/parallel-dynload-*.png.
     """
@@ -54934,16 +54942,26 @@ def main_dynload():
         return False
 
     def nav(typed, title):
-        qmp.tap(*WEB_ADDR_BAR)
-        time.sleep(0.3)
-        type_rich(qmp, "\b" * 48)
-        off = _log_size(log1)
-        type_rich(qmp, typed)
-        qmp.key("ret")
-        m = _wait_web_load(log1, off, 180)
-        if m.get("status") != 200:
-            raise RuntimeError(f"nav {typed}: status "
-                               f"{m.get('status')}")
+        # one retry: a nav fetch on a pooled keepalive
+        # connection the proxy has idle-closed lands
+        # status=-1 with no wire hit (seen twice on
+        # the dynload3-csp transition, DYNLOAD-S3);
+        # the retry opens a fresh connection
+        for attempt in (0, 1):
+            qmp.tap(*WEB_ADDR_BAR)
+            time.sleep(0.3)
+            type_rich(qmp, "\b" * 48)
+            off = _log_size(log1)
+            type_rich(qmp, typed)
+            qmp.key("ret")
+            m = _wait_web_load(log1, off, 180)
+            if m.get("status") == 200:
+                break
+            if attempt == 1:
+                raise RuntimeError(
+                    f"nav {typed}: status "
+                    f"{m.get('status')}")
+            time.sleep(2)
         if m.get("title") != title:
             raise RuntimeError(f"nav {typed}: title "
                                f"{m.get('title')!r}")
@@ -55063,6 +55081,20 @@ def main_dynload():
              serial=("UI JS dynsub img blocked url="
                      "http://localhost:8130"
                      "/dyn-img-csp-cross.png",))
+        # DYNLOAD-S3: srcset/sizes selection
+        page("127.0.0.1:8130/dynload3.html",
+             "DYN3 Fixture", "parallel-dynload3-page")
+        page("127.0.0.1:8130/dynload3-dyn.html",
+             "DYN3 Dyn", "parallel-dynload3-dyn",
+             serial=("UI JS dynsub img url="
+                     "http://127.0.0.1:8130"
+                     "/dyn-s3-dw400.png status=200 "
+                     "result=ok",))
+        page("127.0.0.1:8130/dynload3-csp.html",
+             "DYN3 CSP", "parallel-dynload3-csp",
+             serial=("UI JS dynsub img blocked url="
+                     "http://localhost:8130"
+                     "/dyn-s3-csp-dyn-cross1.png",))
 
         time.sleep(1)
         try:
@@ -55143,6 +55175,57 @@ def main_dynload():
              absent("/dyn-img-csp-cross.png")),
             ("csp cross link blocked no wire",
              absent("/dyn-sheet-csp-cross.css")),
+            # DYNLOAD-S3 wire legs: selected fetched,
+            # unselected / losing src never on wire
+            ("s3 parser w selected 1200 fetched",
+             has("/dyn-s3-pw1200.png", dest="image",
+                 mode="no-cors",
+                 host="127.0.0.1:8130")),
+            ("s3 parser w unselected no wire",
+             absent("/dyn-s3-pw400.png") and
+             absent("/dyn-s3-pw800.png") and
+             absent("/dyn-s3-pw1600.png")),
+            ("s3 parser src loses to srcset no wire",
+             absent("/dyn-s3-pwsrc.png") and
+             absent("/dyn-s3-pxsrc.png")),
+            ("s3 parser sizes 300px selected 400",
+             has("/dyn-s3-ps400.png") and
+             absent("/dyn-s3-ps800.png")),
+            ("s3 parser sizes media default 400",
+             has("/dyn-s3-pm400.png") and
+             absent("/dyn-s3-pm1200.png")),
+            ("s3 parser x selected 1x",
+             has("/dyn-s3-px1.png") and
+             absent("/dyn-s3-px2.png")),
+            ("s3 parser src as 1x fetched",
+             has("/dyn-s3-p1xsrc.png") and
+             absent("/dyn-s3-p1x2.png")),
+            ("s3 dyn w sizes selected 400",
+             has("/dyn-s3-dw400.png", dest="image") and
+             absent("/dyn-s3-dw1200.png")),
+            ("s3 dyn x setAttribute selected 1x",
+             has("/dyn-s3-dx1.png") and
+             absent("/dyn-s3-dx2.png")),
+            ("s3 dyn detached srcset fetched",
+             has("/dyn-s3-det1.png") and
+             absent("/dyn-s3-det2.png")),
+            ("s3 dyn innerHTML 50vw selected 800",
+             has("/dyn-s3-di800.png") and
+             absent("/dyn-s3-di400.png")),
+            ("s3 dyn srcset-after-src refetch 1200",
+             has("/dyn-s3-chsrc.png") and
+             has("/dyn-s3-ch1200.png") and
+             absent("/dyn-s3-ch400.png")),
+            ("s3 dyn sizes-change refetch 1200",
+             has("/dyn-s3-sz400.png") and
+             has("/dyn-s3-sz1200.png") and
+             absent("/dyn-s3-sz800.png")),
+            ("s3 csp same selected fetched",
+             has("/dyn-s3-csp-same1200.png") and
+             has("/dyn-s3-csp-dyn-same1.png")),
+            ("s3 csp cross selected blocked no wire",
+             absent("/dyn-s3-csp-cross1200.png") and
+             absent("/dyn-s3-csp-dyn-cross1.png")),
         ]
         wire_fails = []
         if not recs:

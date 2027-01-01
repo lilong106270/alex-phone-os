@@ -4448,3 +4448,78 @@ rel=preload/modulepreload/icon 动态抓取、CSS
 src 赋值后改不影响已入队抓取；tls_root_ca.h 既有
 修改未纳入。
 **浏览器面：动态 img/link 抓取销账。**
+
+## DYNLOAD-S3（2027-01-02，本地 wgate-s1）
+
+img srcset/sizes 候选选择落地，销 DYNLOAD-S2
+「srcset/sizes 动态选择无路径」残余。选择器
+（ui.c img_srcset_select，规范 update-the-image-data
+子集明标）：srcset 解析 w（正整数）/x（正密度，
+可小数）/无描述符=1x，未知或重复描述符、w+x
+并存、非正值候选丢弃，同密度后者丢弃（先者胜），
+候选 cap 16，data: URL 逗号不特殊处理。sizes
+条目「[media 条件] 长度」顶层逗号分割，条件为
+括号特征 and 链、走 CSS-S8 媒体求值器（视口
+1008×2032），长度 px/vw/em/rem（em/rem 按
+16px），calc()/%/vh 等子集外条目跳过；首个适用
+条目定槽宽，无 sizes/无适用默认 100vw，槽宽
+钳制 ≥1px。选择按规范密度归一化：w 候选密度
+=w/槽宽，x 候选为其描述符，取密度 ≥DPR（=1，
+帧缓冲 1:1 既有明标）的最小者、无够用取最大者
+——纯 w 即最小 w≥槽宽×DPR，纯 x 即最小 x≥DPR。
+src 与 srcset 并存 srcset 优先；x-only 集（无 w、
+无 1x 候选）src 作 1x 候选（子集明标），w 集
+src 忽略。无可用候选回退 src，无 srcset 行为
+不变。parser img（属性 cap srcset 1023/sizes
+511 字节，超长截断明标）与动态 img（srcset/sizes
+属性赋值、setAttribute、带 srcset 插入、innerHTML、
+分离预载、src 后设 srcset、sizes 改动重选）均走
+选择后 URL 进既有路径（parser 注册表/DYNLOAD-S2
+队列），闸口同构（CSP img-src、PNA、按
+crossorigin 的 CORS、COOP/COEP CORP、cookie
+抑制、Fetch Metadata dest=image），未选候选永不
+抓取。反射补齐：currentSrc（注册表选中 URL 为
+准，未注册时按当前属性确定性重算）、srcset/
+sizes 读写；complete 认 srcset-only。附带
+web_decode_attr 改带 cap 版本（srcset 实体解码
+不再被 512 临时缓冲截断）。
+
+验证：BUILD_UI rc=0，Image 43,581,480 B，MD5
+`94f02a2da0d2dce95704126d83781d4d`（门禁后重建
+一致）；选择器主机单测 20 例全过（w/x/sizes/
+media/em/calc 跳过/重复密度/无效候选等）。
+dynload 模式 rc=0（S1/S2 六页照旧 + S3 三页
+16 腿：parser w 默认选 1200/sizes 300px 选
+400/media 默认 25vw 选 400/x 选 1x/src 作 1x/
+plain src，动态 w/x-setAttribute/分离预载/
+innerHTML 50vw 选 800/src 后设 srcset 重选/
+sizes 改动重选，CSP img-src 'self' 同源选
+中过、跨源选中挡（parser+动态），currentSrc
+逐腿实证；29 wire 检查含选中 URL dest=image
+抓取、未选候选与落败 src 无 wire、被挡无
+wire）。前三跑环境瞬断轮换（dynload3-csp nav
+-1 两次同页——池化 keepalive 被代理空闲关闭后
+nav 抓取无 wire 失败，ui-drive dynload nav 加
+一次重试后过；一跑 img-cross-anon 掉线），复跑
+整过。回归 sri rc=0。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`（16,520 B）、
+run-shell 与 logs/s8-full-serial.log diff 零、
+font MD5 `ce9d3ff55674695d9c436a55e7111f0c`；
+无 QEMU 残留。验证视频
+hidden_files/videos/dynload-s3.mp4（6 帧 6.0 s，
+540×1200，脚本 record_dynload_s3.py 同目录；
+末帧目检 DYN3 CSP 绿盒+同源图渲染+跨源占位+
+CSP 四腿 ok+done=ok）。中途 VM 重启丢工具链，
+清华源恢复对版 QEMU 8.2.2/gcc 13.3.0/dtc
+1.7.0 并还原源行。
+
+**残余明标**：sizes calc()/%/vh 与 media 条件
+子集外形态跳过该条目（非整表失效）；srcset
+data: URL 逗号不特殊处理、h 描述符候选丢弃、
+候选 cap 16、属性 cap srcset 1023/sizes 511
+字节截断；`<picture>/<source>` srcset 无路径；
+link rel=preload/modulepreload/icon 动态抓取、
+CSS 背景图/PWA·通知图标仍 no-cors（既有）；
+img cap WEB_MAXIMG 8 与 parser 共用未扩；
+tls_root_ca.h 既有修改未纳入。
+**浏览器面：img srcset/sizes 选择销账。**

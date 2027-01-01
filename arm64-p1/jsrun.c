@@ -10644,11 +10644,17 @@ static JSValue js_el_img_nat(JSContext *ctx,
     if (strcmp(tag, "img"))
         return JS_UNDEFINED;
     st = dom_img_state(node, &w, &h);
-    if (which == 2) /* complete: settled or no src */
+    if (which == 2) /* complete: settled or no source */
     {
         char buf[64];
-        if (dom_get_attr(node, "src", buf,
-                         (int)sizeof buf) < 0 || !buf[0])
+        int has = dom_get_attr(node, "src", buf,
+                               (int)sizeof buf) >= 0 &&
+                  buf[0];
+        if (!has) /* DYNLOAD-S3: srcset alone loads */
+            has = dom_get_attr(node, "srcset", buf,
+                               (int)sizeof buf) >= 0 &&
+                  buf[0];
+        if (!has)
             return JS_TRUE;
         return st == 1 || st == 2 ? JS_TRUE : JS_FALSE;
     }
@@ -10668,6 +10674,86 @@ static JSValue js_el_complete_get(JSContext *ctx,
                                   JSValueConst t)
 {
     return js_el_img_nat(ctx, t, 2);
+}
+/* DYNLOAD-S3: img srcset/sizes reflection (raw
+   attribute read, assignment re-runs selection via
+   the dom_set_attr hook) and currentSrc (the selected
+   URL, resolved; read-only) */
+extern int dom_img_current_src(int node, char *buf,
+                               int cap);
+static JSValue js_el_img_attr_get(JSContext *ctx,
+                                  JSValueConst t,
+                                  const char *name)
+{
+    int node = js_el_node(ctx, t);
+    char tag[24];
+    static char buf[1024];
+    if (node < 0)
+        return JS_UNDEFINED;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "img"))
+        return JS_UNDEFINED;
+    if (dom_get_attr(node, name, buf,
+                     (int)sizeof buf) < 0)
+        buf[0] = 0;
+    return JS_NewString(ctx, buf);
+}
+static JSValue js_el_srcset_get(JSContext *ctx,
+                                JSValueConst t)
+{
+    return js_el_img_attr_get(ctx, t, "srcset");
+}
+static JSValue js_el_sizes_get(JSContext *ctx,
+                               JSValueConst t)
+{
+    return js_el_img_attr_get(ctx, t, "sizes");
+}
+static JSValue js_el_img_attr_set(JSContext *ctx,
+                                  JSValueConst t,
+                                  JSValueConst a,
+                                  const char *name)
+{
+    int node = js_el_node(ctx, t);
+    char tag[24];
+    const char *v;
+    if (node < 0)
+        return JS_DupValue(ctx, a);
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "img"))
+        return JS_DupValue(ctx, a);
+    v = JS_ToCString(ctx, a);
+    if (v) {
+        dom_set_attr(node, name, v);
+        JS_FreeCString(ctx, v);
+    }
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_el_srcset_set(JSContext *ctx,
+                                JSValueConst t,
+                                JSValueConst a)
+{
+    return js_el_img_attr_set(ctx, t, a, "srcset");
+}
+static JSValue js_el_sizes_set(JSContext *ctx,
+                               JSValueConst t,
+                               JSValueConst a)
+{
+    return js_el_img_attr_set(ctx, t, a, "sizes");
+}
+static JSValue js_el_current_src_get(JSContext *ctx,
+                                     JSValueConst t)
+{
+    int node = js_el_node(ctx, t);
+    char tag[24], buf[512];
+    if (node < 0)
+        return JS_UNDEFINED;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "img"))
+        return JS_UNDEFINED;
+    if (dom_img_current_src(node, buf,
+                            (int)sizeof buf) < 0)
+        buf[0] = 0;
+    return JS_NewString(ctx, buf);
 }
 static JSValue js_el_referrer_policy_set(JSContext *ctx,
                                          JSValueConst t,
@@ -10885,6 +10971,14 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("naturalHeight", js_el_nat_h_get,
                    js_noop_set),
     JS_CGETSET_DEF("complete", js_el_complete_get,
+                   js_noop_set),
+    /* DYNLOAD-S3 */
+    JS_CGETSET_DEF("srcset", js_el_srcset_get,
+                   js_el_srcset_set),
+    JS_CGETSET_DEF("sizes", js_el_sizes_get,
+                   js_el_sizes_set),
+    JS_CGETSET_DEF("currentSrc",
+                   js_el_current_src_get,
                    js_noop_set),
     JS_CGETSET_DEF("scrolling", js_el_scrolling_get,
                    js_el_scrolling_set),
