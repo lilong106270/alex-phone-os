@@ -55496,14 +55496,17 @@ def main_wgate():
              "WGATE Import", "WGATEIMP",
              ["import-blocked", "import-cross-blocked",
               "import-cross-cookie-blocked",
-              "import-cookie-noharvest"],
+              "import-cookie-noharvest",
+              "import-mode-cross-blocked",
+              "import-mode-same-blocked"],
              serial=["CSP blocked directive=script-src"])
 
         page("127.0.0.1:8130/wgate-imp-cross.html",
              "WGATE Import Cross", "WGATEIMPC",
              ["import-allowed", "import-cross",
               "import-cross-cookie",
-              "import-cookie-noharvest"])
+              "import-cookie-noharvest",
+              "import-mode-cross", "import-mode-same"])
 
         page("93.184.216.34:8130/wgate-pna.html",
              "WGATE PNA", "WGATEPNA",
@@ -55553,6 +55556,10 @@ def main_wgate():
               "sw-cache-addall-opaque",
               "sw-cache-add-opaqueredir-reject",
               "sw-cache-add-post-reject",
+              "sw-cache-add-headers-body",
+              "sw-cache-addall-headers",
+              "sw-import-mode-cross",
+              "sw-import-mode-same",
               "sw-preflight-cache", "sw-shared-cache",
               "sw-redir-ok",
               "sw-redir-acao-none", "sw-cred-omit",
@@ -55560,6 +55567,7 @@ def main_wgate():
               "sw-redir-manual-page",
               "sw-redir-error-page",
               "sw-cache-add-opaque-page",
+              "sw-cache-add-headers-page",
               "sw-opaque-respondwith",
               "sw-opaque-cors-blocked",
               "sw-opaque-cache-respondwith",
@@ -55720,6 +55728,59 @@ def main_wgate():
                      and "same=1" in ln
                      for ln in site.splitlines()
                      if "WEBTEST IMPCOOKIE " in ln)),
+            # WGATE-S10 wire evidence: Cache
+            # add/addAll (SW) + add (page) with a
+            # custom header each owe a GET preflight
+            # naming x-test, and the actual GETs ride
+            ("cache add headers/body preflighted: "
+             "three OPTIONS acrm=GET, three GETs",
+             len(cwire("OPTIONS",
+                       "/cors-pre-cacheadd")) == 3
+             and all("acrm=GET" in ln and
+                     "x-test" in ln.lower()
+                     for ln in cwire(
+                         "OPTIONS",
+                         "/cors-pre-cacheadd"))
+             and len(cwire("GET",
+                           "/cors-pre-cacheadd"))
+             == 3),
+            # WGATE-S10 wire evidence: importScripts
+            # Sec-Fetch-Mode flips per redirect hop
+            # in worker+SW realms (two fetches each;
+            # the csp2 variants never send)
+            ("import mode per hop: same->cross "
+             "flips to no-cors, cross->same flips "
+             "back to same-origin",
+             len([ln for ln in site.splitlines()
+                  if "WEBTEST IMPMODE GET "
+                     "/wgate-lib-mode-redir.js " in ln
+                  and "host=127.0.0.1:8130" in ln
+                  and "mode=same-origin" in ln
+                  and "site=same-origin" in ln
+                  and "dest=script" in ln]) == 2
+             and len([ln for ln in site.splitlines()
+                      if "WEBTEST IMPMODE GET "
+                         "/wgate-lib-mode-cross.js "
+                      in ln
+                      and "host=localhost:8130" in ln
+                      and "mode=no-cors" in ln
+                      and "site=cross-site" in ln
+                      and "dest=script" in ln]) == 2
+             and len([ln for ln in site.splitlines()
+                      if "WEBTEST IMPMODE GET "
+                         "/wgate-lib-mode-"
+                         "redir-back.js " in ln
+                      and "host=localhost:8130" in ln
+                      and "mode=no-cors" in ln
+                      and "dest=script" in ln]) == 2
+             and len([ln for ln in site.splitlines()
+                      if "WEBTEST IMPMODE GET "
+                         "/wgate-lib-mode-same.js "
+                      in ln
+                      and "host=127.0.0.1:8130" in ln
+                      and "mode=same-origin" in ln
+                      and "site=same-origin" in ln
+                      and "dest=script" in ln]) == 2),
         ]
         for name, good in checks:
             if not good:

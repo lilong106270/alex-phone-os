@@ -24879,9 +24879,17 @@ static int g_fetch_method; /* 0 GET, 1 POST */
    keep the exact GET/POST construction they had. The
    body rides g_fetch_body like a POST body. */
 static char g_fetch_verb[16];
+/* WGATE-S10: armed only around one sw_host_net_fetch
+   leg whose GET carries a body (a Cache add Request
+   body threaded through the gate): the verb channel
+   then reads "GET" and the script builder emits
+   Content-Type/Content-Length + body like a POST.
+   Page loads and the script job engine never arm it
+   (their GET/HEAD body rule already threw). */
+static int g_fetch_get_body;
 static int web_req_has_body(void)
 {
-    return g_fetch_method == 1 ||
+    return g_fetch_method == 1 || g_fetch_get_body ||
            (g_fetch_verb[0] && !s_eq(g_fetch_verb, "GET") &&
             !s_eq(g_fetch_verb, "HEAD") &&
             !s_eq(g_fetch_verb, "OPTIONS"));
@@ -24902,13 +24910,20 @@ static int g_fetch_body_len;
    POST Content-Type overriding the form default. Empty
    at every other time, so page loads and subresources
    never carry them. */
-static char g_req_extra_hdrs[1024];
+/* WGATE-S10: 2560 aligns the wgate wire block
+   (Origin + cleaned author headers), so a gated
+   leg's headers are no longer silently truncated
+   at the old 1024 cap */
+static char g_req_extra_hdrs[2560];
 static char g_fetch_ctype[160];
 static int web_extra_hdr(char *req, int n, int cap)
 {
     const char *s;
     for (s = g_req_extra_hdrs; *s; s++) {
-        if (n >= cap - 1)
+        /* reserve the tail for the Fetch Metadata
+           block + User-Agent/Connection lines the
+           builders append after this */
+        if (n >= cap - 512)
             break;
         req[n++] = *s;
     }
@@ -29010,11 +29025,22 @@ int sw_host_net_fetch(const char *url, const char *method,
     /* WGATE-S1: any other verb (OPTIONS preflight,
        PUT/DELETE/... from a worker realm) arms the
        verb channel for this leg only; GET stays the
-       plain construction */
+       plain construction - unless it carries a
+       body (WGATE-S10 Cache add threading), which
+       arms the verb channel as "GET" plus the
+       get-body flag so the script builder emits
+       the body */
     g_fetch_verb[0] = 0;
+    g_fetch_get_body = 0;
     if (method && !post && !s_eq(method, "GET"))
         web_scopy(g_fetch_verb, method,
                   (int)sizeof(g_fetch_verb));
+    else if (method && s_eq(method, "GET") && body &&
+             blen > 0) {
+        web_scopy(g_fetch_verb, "GET",
+                  (int)sizeof(g_fetch_verb));
+        g_fetch_get_body = 1;
+    }
     g_fetch_body_len = 0;
     if (web_req_has_body() && body && blen > 0) {
         int k;
@@ -29048,6 +29074,7 @@ int sw_host_net_fetch(const char *url, const char *method,
             if (st == 301 || st == 302 || st == 303) {
                 g_fetch_method = 0;
                 g_fetch_verb[0] = 0;
+                g_fetch_get_body = 0;
                 g_fetch_body_len = 0;
             }
             hops++;
@@ -29057,6 +29084,7 @@ int sw_host_net_fetch(const char *url, const char *method,
     }
     g_fetch_method = 0;
     g_fetch_verb[0] = 0;
+    g_fetch_get_body = 0;
     g_fetch_body_len = 0;
     g_req_extra_hdrs[0] = 0;
     g_fetch_ctype[0] = 0;

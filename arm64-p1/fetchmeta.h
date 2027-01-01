@@ -46,6 +46,15 @@ struct fm_ctx {
     int cors_origin; /* SRI-S1: send Origin on a
                         cross-origin CORS-mode request
                         (script/link crossorigin) */
+    int mode_hop;    /* WGATE-S10: classic-script
+                        import (importScripts) -
+                        Sec-Fetch-Mode is recomputed
+                        per redirect hop against the
+                        initiator: same-origin hop
+                        "same-origin", cross-origin
+                        hop "no-cors", instead of
+                        keeping the initial URL's
+                        mode across the boundary */
 };
 
 int fm_policy_parse(const char *s);
