@@ -54891,6 +54891,14 @@ def main_dynload():
     srcset-after-src and sizes-change re-selection.
     /dynload3-csp.html (img-src 'self'): selected
     cross-origin candidate blocked, same loads.
+    /dynload4.html: parser picture/source (media
+    hit/miss, type skip, webp + img sizes, fallback
+    img srcset/src, source-after-img, source-only).
+    /dynload4-dyn.html: dynamic createElement picture,
+    innerHTML picture, source inserted / media change
+    / removed, picture innerHTML, cross-anon source.
+    /dynload4-csp.html (img-src 'self'): selected
+    cross-origin source blocked, same loads.
     Wire: WEBTEST DYN lines (mode/dest/origin/host);
     blocked/inert/unselected targets must have no
     wire hit.
@@ -55095,6 +55103,20 @@ def main_dynload():
              serial=("UI JS dynsub img blocked url="
                      "http://localhost:8130"
                      "/dyn-s3-csp-dyn-cross1.png",))
+        # DYNLOAD-S4: picture/source selection
+        page("127.0.0.1:8130/dynload4.html",
+             "DYN4 Fixture", "parallel-dynload4-page")
+        page("127.0.0.1:8130/dynload4-dyn.html",
+             "DYN4 Dyn", "parallel-dynload4-dyn",
+             serial=("UI JS dynsub img url="
+                     "http://127.0.0.1:8130"
+                     "/dyn-s4-dyn1.png status=200 "
+                     "result=ok",))
+        page("127.0.0.1:8130/dynload4-csp.html",
+             "DYN4 CSP", "parallel-dynload4-csp",
+             serial=("UI JS dynsub img blocked url="
+                     "http://localhost:8130"
+                     "/dyn-s4-cspdyncross1.png",))
 
         time.sleep(1)
         try:
@@ -55226,6 +55248,81 @@ def main_dynload():
             ("s3 csp cross selected blocked no wire",
              absent("/dyn-s3-csp-cross1200.png") and
              absent("/dyn-s3-csp-dyn-cross1.png")),
+            # DYNLOAD-S4 wire legs: selected source
+            # fetched dest=image, unselected sources /
+            # candidates / losing fallbacks no wire
+            ("s4 parser media-hit sizes selected 400",
+             has("/dyn-s4-mh400.png", dest="image",
+                 mode="no-cors",
+                 host="127.0.0.1:8130") and
+             absent("/dyn-s4-mh1200.png") and
+             absent("/dyn-s4-mhalt1.png") and
+             absent("/dyn-s4-mhfb.png")),
+            ("s4 parser media-miss then hit",
+             has("/dyn-s4-mmhit1.png") and
+             absent("/dyn-s4-mmmiss1.png") and
+             absent("/dyn-s4-mmhit2.png") and
+             absent("/dyn-s4-mmfb.png")),
+            ("s4 parser type skip avif/svg",
+             has("/dyn-s4-typng1.png") and
+             absent("/dyn-s4-tyavif1.png") and
+             absent("/dyn-s4-tysvg1.png") and
+             absent("/dyn-s4-tyfb.png")),
+            ("s4 parser webp type img sizes 400",
+             has("/dyn-s4-tw400.png") and
+             absent("/dyn-s4-tw1200.png") and
+             absent("/dyn-s4-twfb.png")),
+            ("s4 parser fallback img srcset 1200",
+             has("/dyn-s4-fb1200.png") and
+             absent("/dyn-s4-fbmiss1.png") and
+             absent("/dyn-s4-fbavif1.png") and
+             absent("/dyn-s4-fbsrc.png") and
+             absent("/dyn-s4-fb400.png")),
+            ("s4 parser fallback img src",
+             has("/dyn-s4-fb2src.png") and
+             absent("/dyn-s4-fb2miss1.png")),
+            ("s4 parser source after img ignored",
+             has("/dyn-s4-aftersrc.png") and
+             absent("/dyn-s4-after1.png")),
+            ("s4 parser source only",
+             has("/dyn-s4-only1.png", dest="image")),
+            ("s4 dyn create picture selected",
+             has("/dyn-s4-dyn1.png", dest="image") and
+             absent("/dyn-s4-dyn2.png") and
+             absent("/dyn-s4-dynfb.png")),
+            ("s4 dyn innerHTML picture selected",
+             has("/dyn-s4-ih1.png") and
+             absent("/dyn-s4-ihmiss.png") and
+             absent("/dyn-s4-ihfb.png")),
+            ("s4 dyn source inserted refetch",
+             has("/dyn-s4-insfb.png") and
+             has("/dyn-s4-ins1.png")),
+            ("s4 dyn media change refetch",
+             has("/dyn-s4-mcfb.png") and
+             has("/dyn-s4-mc1.png")),
+            ("s4 dyn source removed fallback",
+             has("/dyn-s4-rm1.png") and
+             has("/dyn-s4-rmfb.png")),
+            ("s4 dyn picture innerHTML selected",
+             has("/dyn-s4-ihp1.png") and
+             absent("/dyn-s4-ihpfb.png")),
+            ("s4 dyn cross anon Origin+mode=cors",
+             has("/dyn-s4-xo1.png", dest="image",
+                 mode="cors",
+                 origin="http://127.0.0.1:8130",
+                 host="localhost:8130") and
+             absent("/dyn-s4-xofb.png")),
+            ("s4 csp same selected fetched",
+             has("/dyn-s4-cspsame1.png") and
+             has("/dyn-s4-cspdynsame1.png") and
+             absent("/dyn-s4-cspsamefb.png") and
+             absent("/dyn-s4-cspdynsamefb.png")),
+            ("s4 csp cross selected blocked no wire",
+             absent("/dyn-s4-cspcross400.png") and
+             absent("/dyn-s4-cspcross1200.png") and
+             absent("/dyn-s4-cspdyncross1.png") and
+             absent("/dyn-s4-cspcrossfb.png") and
+             absent("/dyn-s4-cspdyncrossfb.png")),
         ]
         wire_fails = []
         if not recs:
