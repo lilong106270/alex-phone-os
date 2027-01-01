@@ -22746,7 +22746,11 @@ static int g_dom_cur = -1;
    WEB_MAXSCRIPTS scripts and WEB_SCRIPT_POOL bytes of
    source per page; extras are dropped (the eval markers
    count what actually ran). */
-#define WEB_MAXSCRIPTS 8
+#define WEB_MAXSCRIPTS 16 /* SRI-S2: was 8; the SRI
+   fixture page alone carries 10 scripts and its main
+   inline script was cap-dropped, so the whole sri
+   mode could never pass. All per-script arrays
+   (snapshot, state, TLS jobs) scale off this. */
 #define WEB_SCRIPT_POOL (128 * 1024)
 struct web_script {
     int ext;             /* 1 = fetch url, 0 = inline */
@@ -70036,9 +70040,13 @@ static void web_parse(const u8 *s, int len)
                         } else if (ei < 0 && !g_dom_reparse &&
                                    g_web_nextcss_tab <
                                        WEB_MAXEXTCSS) {
-                            struct web_extcss *e =
-                                &web_extcss_tab[
-                                    g_web_nextcss_tab++];
+                            struct web_extcss *e;
+                            /* SRI-S2: ei must name the
+                               fresh entry or the link
+                               node below never binds and
+                               load/error never fire */
+                            ei = g_web_nextcss_tab++;
+                            e = &web_extcss_tab[ei];
                             web_scopy(e->url, resolved,
                                       WEB_URL_MAX);
                             e->state =
