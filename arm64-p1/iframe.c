@@ -229,6 +229,10 @@ struct frame_state {
     char fm_init[512];
     int fm_pol;
     int fm_pending;
+    char fm_origin[320]; /* ORIGIN-S2: source
+                            document effective
+                            origin for a routed
+                            form POST */
     char pbody[2048];
     int pblen;
     char cookie[512];
@@ -552,6 +556,19 @@ void iframe_current_origin(char *out, int cap)
 void iframe_page_origin(char *out, int cap)
 {
     frame_effective_origin(-1, out, cap);
+}
+/* ORIGIN-S2: effective origin of the subdocument
+   hosted by element host (ui.c form/link routing
+   knows the source host, not the frame index);
+   "null" when the frame is unknown or opaque */
+void iframe_host_origin(int host, char *out, int cap)
+{
+    int idx = find_frame_by_host(host);
+    if (idx < 0) {
+        scopy(out, "null", cap);
+        return;
+    }
+    frame_effective_origin(idx, out, cap);
 }
 const char *iframe_page_domain_get(void)
 {
@@ -3200,11 +3217,21 @@ static void load_frame(int idx, const char *url_override,
     if (F->fm_pending) {
         fm_ctx_init(&nav_ctx, F->fm_init, F->fm_pol,
                     "nested-navigate", "iframe", 0);
+        /* ORIGIN-S2: routed form/link source origin */
+        scopy(nav_ctx.origin_value, F->fm_origin,
+              (int)sizeof nav_ctx.origin_value);
         F->fm_pending = 0;
+        F->fm_origin[0] = 0;
     } else if (url_override && F->loaded) {
         fm_ctx_init(&nav_ctx, F->url,
                     fm_frame_policy(idx),
                     "nested-navigate", "iframe", 0);
+        /* ORIGIN-S2: the child's own current document
+           initiates (its effective origin, opaque =
+           "null") */
+        frame_effective_origin(
+            idx, nav_ctx.origin_value,
+            (int)sizeof nav_ctx.origin_value);
     } else {
         char rp[128];
         int ovr = FM_POL_NONE;
@@ -3216,7 +3243,16 @@ static void load_frame(int idx, const char *url_override,
                         ? fm_page_policy()
                         : ovr,
                     "nested-navigate", "iframe", 0);
+        frame_effective_origin(
+            -1, nav_ctx.origin_value,
+            (int)sizeof nav_ctx.origin_value);
     }
+    /* ORIGIN-S2: a form POST into the frame carries
+       Origin on every hop (same-origin included,
+       kept across redirects); a GET nested navigation
+       sends none */
+    if (method && seq(method, "POST"))
+        nav_ctx.origin_always = 1;
     root = frame_host_attach(host);
     if (root < 0) {
         marker2("cap", "", "");
@@ -3988,7 +4024,8 @@ int iframe_navigate_host_fm(int host, const char *url,
                             const char *method,
                             const char *body, int blen,
                             const char *initiator,
-                            int policy)
+                            int policy,
+                            const char *origin)
 {
     int idx;
     if (!g_if.ctx)
@@ -4011,6 +4048,11 @@ int iframe_navigate_host_fm(int host, const char *url,
         scopy(g_if.fr[idx].fm_init, initiator,
               (int)sizeof g_if.fr[idx].fm_init);
         g_if.fr[idx].fm_pol = policy;
+        /* ORIGIN-S2: source effective origin rides
+           along for the form POST Origin header */
+        scopy(g_if.fr[idx].fm_origin,
+              origin ? origin : "",
+              (int)sizeof g_if.fr[idx].fm_origin);
         g_if.fr[idx].fm_pending = 1;
     } else
         g_if.fr[idx].fm_pending = 0;
@@ -4023,7 +4065,7 @@ int iframe_navigate_host(int host, const char *url,
                          const char *body, int blen)
 {
     return iframe_navigate_host_fm(host, url, method,
-                                   body, blen, 0, 0);
+                                   body, blen, 0, 0, 0);
 }
 
 /* jsrun dispatch hook: element handlers inside a frame

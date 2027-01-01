@@ -55948,6 +55948,16 @@ def main_origin():
     isolation, document.domain relaxation both sides,
     effective origin, relaxed access + postMessage.
     /origin-ip.html: exact-IP domain set.
+    ORIGIN-S2 legs (same boot): /origin2.html -
+    manifest cors Origin, img GET no-Origin, beacon
+    string/Blob-cross/URLSearchParams/FormData/
+    ArrayBuffer/no-data/refused, WebSocket handshake
+    Origin (ws-echo :8131 log), worker beacon,
+    iframe-target form POST, top form POST same ->
+    cross -> GET form chain; /origin2-csp.html
+    connect-src 'none' beacon (returns true, no
+    wire).  Wire evidence in the site log
+    (WEBTEST ORIGIN2 lines) + ws-echo origin line.
     /origin-demo.html tap.
     Evidence: logs/parallel-origin-serial.log,
     results/parallel-origin-{page,demo}.png.
@@ -55999,7 +56009,7 @@ def main_origin():
     def nav(typed, title):
         qmp.tap(*WEB_ADDR_BAR)
         time.sleep(0.3)
-        type_rich(qmp, "\b" * 48)
+        type_rich(qmp, "\b" * 96)
         off = _log_size(log1)
         type_rich(qmp, typed)
         qmp.key("ret")
@@ -56079,15 +56089,19 @@ def main_origin():
         return off
 
     try:
+        echolog = os.path.join(
+            ROOT, "logs", f"{tag}-ws-echo.log")
         for args in (("web-proxy.py", proxylog, "8126"),
-                     ("web-test-site.py", sitelog, "8130")):
+                     ("web-test-site.py", sitelog, "8130"),
+                     ("ws-echo-server.py", echolog,
+                      "8131")):
             procs.append(subprocess.Popen(
                 [sys.executable,
                  os.path.join(ROOT, "tools", args[0]),
                  args[1], args[2]],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL))
-        for port in (8126, 8130):
+        for port in (8126, 8130, 8131):
             deadline = time.time() + 90
             while True:
                 try:
@@ -56100,7 +56114,8 @@ def main_origin():
                         raise RuntimeError(
                             f"port {port} never came up")
                     time.sleep(0.3)
-        steps.append("proxy :8126 + site :8130 up")
+        steps.append(
+            "proxy :8126 + site :8130 + ws-echo :8131 up")
 
         qemu, qmp = start_qemu(log1, net=True, disk=disk)
         if not wait_serial("UI READY state=home", 60, log1):
@@ -56161,6 +56176,208 @@ def main_origin():
                     f"wire check failed: {name}: "
                     f"{wire[-8:]}")
         steps.append(f"{len(checks)} wire checks ok")
+
+        # ORIGIN-S2: beacon / WS / worker legs, then
+        # the form chain.  Submit controls are tapped
+        # by their field-marker y (forms precedent).
+        def ensure_unlocked():
+            # 20 s idle locks the screen and taps do
+            # not leak through; the beacon legs can
+            # outlast that, so swipe up first if the
+            # last lock state is locked
+            seg = log_from(0)
+            if seg.rfind("UI LOCK") > seg.rfind(
+                    "UI UNLOCK"):
+                qmp.drag(540, 2360, 540, 1650)
+                time.sleep(0.8)
+
+        def tap_submit_named(off, name):
+            ensure_unlocked()
+            import re as _re
+            # the field markers print after the page
+            # script runs; wait for this control's
+            deadline = time.time() + 60
+            while True:
+                seg = log_from(off)
+                if ("name=" + name + " type=submit"
+                        in seg):
+                    break
+                if time.time() > deadline:
+                    break
+                time.sleep(0.3)
+            # last marker wins: a relayout after the
+            # first parse moves the widget lines
+            ms = _re.findall(
+                r"UI (?:WEB|DOM) field i=\d+ name=" +
+                name +
+                r" type=submit y=(\d+) h=(\d+)", seg)
+            m = ms[-1] if ms else None
+            if not m:
+                raise RuntimeError(
+                    f"submit {name} field marker missing")
+            qmp.tap(196, int(m[0]) + int(m[1]) // 2)
+            time.sleep(0.6)
+
+        off = nav("127.0.0.1:8130/origin2.html",
+                  "ORIGIN2 Fixture")
+        if not wait_marker(
+                off, "UI JS log ORIGIN2 ready=ok", 60):
+            raise RuntimeError("origin2 ready missing")
+        tap_colour((200, 90, 0), "origin2 run button")
+        for w in ("beacon-api", "beacon-string",
+                  "beacon-blob", "beacon-usp",
+                  "beacon-formdata",
+                  "beacon-arraybuffer",
+                  "beacon-nodata", "beacon-refused",
+                  "ws-open", "worker-beacon"):
+            if not wait_marker(
+                    off, f"UI JS log ORIGIN2 {w}=ok",
+                    90):
+                chunk = log_from(off)
+                fails = [ln for ln in chunk.splitlines()
+                         if "ORIGIN2" in ln]
+                raise RuntimeError(
+                    f"ORIGIN2 {w}=ok missing: {fails}")
+        if not wait_marker(
+                off, "UI JS log ORIGIN2 done=ok", 60):
+            raise RuntimeError("ORIGIN2 done missing")
+        img = shot("parallel-origin2-page")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError(
+                "origin2 green ok box missing")
+        steps.append(
+            "origin2.html 10 legs ok + green box")
+
+        tap_submit_named(off, "goiframe")
+        if not wait_marker(
+                off,
+                "UI JS log ORIGIN2 frame-target=ok",
+                90):
+            raise RuntimeError(
+                "iframe form POST target missing")
+        steps.append("iframe form POST ok")
+
+        off = _log_size(log1)
+        tap_submit_named(
+            _log_size(log1) - 200000
+            if _log_size(log1) > 200000 else 0,
+            "gosame")
+        if not wait_marker(
+                off,
+                "UI JS log ORIGIN2 target=ok "
+                "leg=form-same", 90):
+            raise RuntimeError(
+                "same-origin form POST target missing")
+        steps.append("top form POST same-origin ok")
+
+        off = _log_size(log1)
+        tap_submit_named(
+            off - 200000 if off > 200000 else 0,
+            "gocross")
+        if not wait_marker(
+                off,
+                "UI JS log ORIGIN2 target=ok "
+                "leg=form-cross", 90):
+            raise RuntimeError(
+                "cross-origin form POST target missing")
+        steps.append("top form POST cross-origin ok")
+
+        off = _log_size(log1)
+        tap_submit_named(
+            off - 200000 if off > 200000 else 0,
+            "goget")
+        if not wait_marker(
+                off,
+                "UI JS log ORIGIN2 target=ok "
+                "leg=form-get", 90):
+            raise RuntimeError(
+                "GET form target missing")
+        steps.append("GET form ok")
+
+        ensure_unlocked()
+        page("127.0.0.1:8130/origin2-csp.html",
+             "ORIGIN2 CSP", "ORIGIN2",
+             ["beacon-csp"])
+        time.sleep(2.0)
+
+        with open(sitelog) as fh:
+            site = fh.read()
+        wire2 = [ln for ln in site.splitlines()
+                 if "WEBTEST ORIGIN2 " in ln]
+        org = "origin=http://127.0.0.1:8130"
+
+        def has2(*subs):
+            return any(all(x in ln for x in subs)
+                       for ln in wire2)
+
+        checks2 = [
+            ("GET nav no Origin",
+             has2("GET /origin2.html", "origin=-")),
+            ("img GET no Origin",
+             has2("leg=img-get", "origin=-")),
+            ("manifest cors Origin same-origin",
+             has2("GET /origin2.webmanifest", org)),
+            ("beacon string Origin+ctype+body",
+             has2("POST /origin2-echo?leg=beacon-string",
+                  org,
+                  "ctype=text/plain;charset=UTF-8",
+                  "body=hello-beacon")),
+            ("beacon Blob cross Origin+ctype+body",
+             has2("POST /origin2-echo?leg=beacon-blob",
+                  org, "host=localhost:8130",
+                  "ctype=text/plain",
+                  "body=blob-body")),
+            ("beacon URLSearchParams ctype+body",
+             has2("leg=beacon-usp", org,
+                  "ctype=application/x-www-form-"
+                  "urlencoded;charset=UTF-8",
+                  "body=a=1&b=two")),
+            ("beacon FormData multipart+body",
+             has2("leg=beacon-formdata", org,
+                  "ctype=multipart/form-data",
+                  "fdval")),
+            ("beacon ArrayBuffer ctype+body",
+             has2("leg=beacon-arraybuffer", org,
+                  "ctype=application/octet-stream",
+                  "body=AB")),
+            ("beacon no-data Origin",
+             has2("leg=beacon-nodata", org)),
+            ("worker beacon Origin+body",
+             has2("leg=beacon-worker", org,
+                  "body=worker-beacon")),
+            ("iframe form POST Origin",
+             has2("POST /origin2-frame-form"
+                  "?leg=iframe-form", org,
+                  "q=iframe")),
+            ("top form POST same Origin",
+             has2("POST /origin2-form?leg=form-same",
+                  org, "q=same")),
+            ("top form POST cross Origin",
+             has2("POST /origin2-form?leg=form-cross",
+                  org, "host=localhost:8130",
+                  "q=cross")),
+            ("GET form no Origin",
+             has2("GET /origin2-form?",
+                  "leg=form-get", "origin=-")),
+            ("CSP beacon no wire",
+             not has2("leg=beacon-csp")),
+            ("oversize beacon no wire",
+             not has2("leg=beacon-big")),
+        ]
+        for name, good in checks2:
+            if not good:
+                raise RuntimeError(
+                    f"origin2 wire check failed: "
+                    f"{name}: {wire2[-10:]}")
+        with open(echolog) as fh:
+            echo = fh.read()
+        if ("WSECHO origin=http://127.0.0.1:8130"
+                not in echo):
+            raise RuntimeError(
+                f"ws handshake Origin missing: "
+                f"{echo.splitlines()[-8:]}")
+        steps.append(
+            f"{len(checks2) + 1} origin2 wire checks ok")
 
         off = nav("127.0.0.1:8130/origin-demo.html",
                   "ORIGIN Demo")

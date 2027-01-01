@@ -4099,3 +4099,115 @@ GET/HEAD 方法拒绝（stated subset）；XHR
 stated）。tls_root_ca.h 既有修改未纳入。
 **浏览器面：非 http(s) fetch gate + HEAD
 body 传输 + shared worker 腿销账。**
+
+## ORIGIN-S2（2027-01-01，本地 wgate-s1）
+
+FETCHMETA-S1 明标相邻缺口收官：Origin 头从
+页面 fetch/XHR 扩到表单 POST 导航（顶层+
+iframe）、WebSocket 握手、manifest cors 抓取，
+并补 navigator.sendBeacon（页面+worker 两
+realm）。script/style crossorigin 既有
+cors_origin 跨源 Origin 不变。
+
+- fetchmeta fm_ctx 增 origin_always +
+  origin_value：fm_headers 每跳发序列化 Origin
+  （无尾斜杠，含同源）；initiator opaque/非
+  http(s) 发 Origin: null；origin_value 为调用
+  方捕获的 initiator 文档 effective origin
+  （opaque="null"、document.domain relaxed 形
+  式），空则由 initiator URL 推导。ctx 随重定
+  向 walk 不变，故 origin_always 全跳保留、含
+  301/302/303 降级 GET 跳（stated，类 fetch 层
+  Origin tainting）；fetch/XHR/beacon 逐跳
+  Origin 仍由既有 CORS plan/wgate 规则决定。
+- 武装点：顶层导航 POST（web_load_m method==1
+  且 initiator 非空，浏览器 UI 导航不武装）、
+  iframe load_frame POST（三条 initiator 路径
+  均捕获 effective origin，routed form/link 经
+  iframe_navigate_host_fm 新增 origin 参数存
+  frame fm_origin）、WS 握手（ws_start w->fm，
+  opaque 子帧为 null）、pwa manifest cors 抓
+  取（此前 cors_origin 从未武装、完全无
+  Origin）。GET 导航/GET 子资源不发 Origin
+  （负腿 wire 实证）。
+- sendBeacon 页面 realm：POST、no-cors、
+  credentials include、Origin 必发（同源含、
+  opaque 为 null）、CSP connect-src 闸口、复
+  用 fetch record 层异步排队不阻塞、经 SW
+  intercept drain、返回 bool。data 子集
+  string/Blob/ArrayBuffer/typed array/
+  URLSearchParams/FormData，Content-Type 按类
+  型（string text/plain;charset=UTF-8、Blob
+  用其 type、USP urlencoded、FormData
+  multipart、无 data 空 POST 无 CT）。CSP 阻
+  断不排队无 wire 返回 true（spec queue 语
+  义）；URL 坏/非 http(s)/超 cap 返回 false。
+- sendBeacon worker realm：经 wg_fetch gate
+  同语义（CSP/Origin 在 gate 内）；该 realm
+  fetch 模型同步故 beacon 同步发送（stated）。
+  SW realm 无此 API（spec），未加。
+- 夹具全英文零新字：web-test-site 增
+  /origin2.html（10 腿：beacon-api/string/
+  blob 跨源/usp/formdata/arraybuffer/nodata/
+  refused、ws-open、worker-beacon）+
+  /origin2-csp.html（connect-src 'none' 阻断
+  腿）+ Origin 回显日志（WEBTEST ORIGIN2 行
+  含 method/path/origin/referer/host/ctype/
+  body）；ws-echo 握手日志增 origin= 行。
+  ui-drive 扩既有 origin 模式（已拥有 origin
+  wire 夹具；wgate 已庞大易瞬断）增 origin2
+  序列：run 腿+绿盒、iframe form POST、顶层
+  form POST 同源→跨源→GET 链、CSP 页、
+  17 项 wire 检查（GET 导航/img GET 无
+  Origin、manifest Origin、beacon 六型+worker
+  的 Origin+ctype+body、iframe/顶层 form
+  POST Origin、GET form 无 Origin、CSP beacon
+  无 wire、oversize 无 wire、WS 握手 Origin）。
+
+验证：BUILD_UI rc=0，Image 43,558,200 B，MD5
+`fd90d2788763c2d8165ef88c1356e991`；origin
+rc=0（23+5+1 既有腿、4 既有 wire、origin2
+10 腿+绿盒、iframe/顶层 form 链、CSP 1 腿、
+17 origin2 wire、demo 绿盒）；cors rc=0
+（24 wire）；fetchmeta rc=0（12 wire）；sw
+rc=0；worker rc=0（32 checks）；wgate 第 16
+跑 rc=0（39+3+7+4+7+6+6+6+6+4+1+51+3 腿、
+nav hard fail、23 wire、demo 绿盒、boot2
+3 腿；前 15 跑环境瞬断轮换——import-mode
+单腿、nav -1、SW/SW2 script fetch -1、
+redir 单腿等，均非本步新腿，如实记录）。
+三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`
+（16,520 B）、run-shell 与
+logs/s8-full-serial.log diff 零、font MD5
+`ce9d3ff55674695d9c436a55e7111f0c`；无 QEMU
+残留。环境插曲：验收中途 VM 换代丢工具链+
+服务重启，按既定流程恢复（备份
+state/origin-s2-ubuntu.sources.bak、清华源整
+行换 URIs 装 qemu-system-arm/
+gcc-aarch64-linux-gnu/device-tree-compiler/
+ipxe-qemu 后还原源，独立核验 QEMU 8.2.2/
+gcc 13.3.0/dtc 1.7.0），UI Image 尺寸/MD5
+分毫不差。验证视频
+hidden_files/videos/origin-s2.mp4（21 帧
+21.0 s，脚本 record_origin_s2.py 同目录；
+末帧目检 ORIGIN2 Target 绿盒+target=ok
+leg=form-get，中帧 10 腿全 ok+绿盒）。
+
+**残余明标**：img/media/poster crossorigin
+未捕获（fetch 硬编码 no-cors、属性仅 IDL 反
+射，无 Origin 无 CORS 模式；script/style 已
+有）；beacon 页面 body cap 2048（record cap，
+非 spec 64KiB）、排队不 survive 页面
+teardown、空 type Blob/ArrayBuffer ctype 为
+application/octet-stream（spec 为无 CT，取
+fetch parity）、其他 data 值 stringify；
+worker beacon 同步发送；子帧 form/link
+initiator 的 fm_frame_url 既有疑似偏差未修
+（本步 Origin 已用 host effective origin 捕
+获绕开，Referer 路径未动）；WS opaque
+initiator 的 Referer fallback 既有行为未动
+（Origin 已为 null）。tls_root_ca.h 既有修改
+未纳入。
+**浏览器面：Origin 头全表面 + sendBeacon
+销账。**

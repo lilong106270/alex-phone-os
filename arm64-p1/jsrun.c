@@ -16519,6 +16519,170 @@ reject:
     return prom;
 }
 
+/* ----- ORIGIN-S2: navigator.sendBeacon -----
+ * POST, mode no-cors, credentials include, queued on
+ * the same record layer as fetch (so it is genuinely
+ * asynchronous and never blocks the caller, rides
+ * the SW intercept drain like a fetch, and its
+ * Origin comes from the CORS plan - a POST always
+ * sends Origin, same-origin included, an opaque
+ * initiator as "null").  CSP connect-src gates it
+ * before the queue: a blocked beacon sends no wire
+ * but still returns true, the spec queue semantics
+ * (the block happens inside fetch, after queueing).
+ * Returns false only when nothing was queued: bad
+ * or non-http(s) URL, body over the record cap
+ * (JS_NET_BODY_MAX, stated - the spec queue cap is
+ * 64 KiB), or no free record slot.  Data subset:
+ * string (text/plain;charset=UTF-8), Blob (its own
+ * type; empty type rides as octet-stream, the fetch
+ * body parity), ArrayBuffer / typed array
+ * (octet-stream), URLSearchParams
+ * (application/x-www-form-urlencoded;charset=UTF-8),
+ * FormData (multipart, via js_body_extract); other
+ * values stringify like a fetch body here (stated).
+ * No data: an empty POST.  Stated residuals: a
+ * queued beacon does not survive page teardown
+ * (js_end_page drops the record like a fetch), and
+ * the response is discarded through a dummy promise
+ * nobody observes. */
+static JSValue js_send_beacon(JSContext *ctx,
+                              JSValueConst this_val,
+                              int argc,
+                              JSValueConst *argv)
+{
+    char resolved[JS_NET_URL_MAX];
+    char body[JS_NET_BODY_MAX];
+    char ctype[160];
+    char hdrtext[JS_HDR_TEXT_MAX];
+    struct cors_plan pl;
+    JSValue fns[2], prom;
+    int blen = 0, has_body = 0, i;
+    (void)this_val;
+    if (argc < 1)
+        return JS_ThrowTypeError(
+            ctx, "sendBeacon requires a URL");
+    {
+        const char *u = JS_ToCString(ctx, argv[0]);
+        if (!u || js_resolve_current(
+                      u, resolved,
+                      (int)sizeof resolved) != 0) {
+            if (u)
+                JS_FreeCString(ctx, u);
+            return JS_NewBool(ctx, 0);
+        }
+        JS_FreeCString(ctx, u);
+    }
+    if (!wg_is_http_url(resolved))
+        return JS_NewBool(ctx, 0);
+    ctype[0] = 0;
+    body[0] = 0;
+    if (argc >= 2 && !JS_IsUndefined(argv[1]) &&
+        !JS_IsNull(argv[1])) {
+        const char *f = js_body_extract(
+            ctx, argv[1], body, (int)sizeof body,
+            &blen, &has_body, ctype,
+            (int)sizeof ctype, 0);
+        if (f)
+            return JS_NewBool(ctx, 0);
+        if (JS_IsString(argv[1]))
+            js_scopy(ctype, "text/plain;charset=UTF-8",
+                     (int)sizeof ctype);
+        else if (!ctype[0]) {
+            /* URLSearchParams stringified by the
+               extractor with no type of its own */
+            JSValue ctor = JS_GetPropertyStr(
+                ctx, argv[1], "constructor");
+            JSValue nm = JS_IsObject(ctor)
+                             ? JS_GetPropertyStr(
+                                   ctx, ctor, "name")
+                             : JS_UNDEFINED;
+            const char *ns = JS_ToCString(ctx, nm);
+            if (ns && strcmp(ns, "URLSearchParams") == 0)
+                js_scopy(ctype,
+                         "application/x-www-form-"
+                         "urlencoded;charset=UTF-8",
+                         (int)sizeof ctype);
+            if (ns)
+                JS_FreeCString(ctx, ns);
+            JS_FreeValue(ctx, nm);
+            JS_FreeValue(ctx, ctor);
+        }
+    }
+    /* CSP-S1: connect-src gates the beacon - no wire
+       when blocked, return true (queued semantics) */
+    if (!csp_allow_url(CSPD_CONNECT_JS, resolved)) {
+        char mbuf[JS_NET_URL_MAX + 32];
+        snprintf(mbuf, sizeof mbuf,
+                 "beacon csp-blocked url=%s", resolved);
+        js_host_marker(mbuf);
+        return JS_NewBool(ctx, 1);
+    }
+    cors_plan_make(&pl, resolved, "POST", 0, ctype,
+                   has_body, CORS_MODE_NOCORS,
+                   CORS_CRED_INCLUDE);
+    hdrtext[0] = 0;
+    if (pl.send_origin &&
+        cors_prepend_origin(hdrtext,
+                            (int)sizeof hdrtext,
+                            pl.origin) < 0)
+        return JS_NewBool(ctx, 0);
+    i = js_net_alloc();
+    if (i < 0)
+        return JS_NewBool(ctx, 0);
+    prom = JS_NewPromiseCapability(ctx, fns);
+    if (JS_IsException(prom))
+        return JS_NewBool(ctx, 0);
+    JS_FreeValue(ctx, prom);
+    {
+        struct js_net_req *r = &g_net_reqs[i];
+        memset(r, 0, sizeof *r);
+        r->used = 1;
+        r->id = g_net_seq++;
+        r->kind = 0;
+        r->state = 1;
+        r->perf_start = js_host_millis();
+        r->total = -1;
+        r->mode = CORS_MODE_NOCORS;
+        r->cred = CORS_CRED_INCLUDE;
+        r->redir_mode = 0; /* follow */
+        fm_current_initiator(r->fm_init, JS_NET_URL_MAX);
+        r->fm_pol = fm_current_policy();
+        js_scopy(r->url, resolved, JS_NET_URL_MAX);
+        js_scopy(r->method, "POST",
+                 (int)sizeof r->method);
+        js_scopy(r->hdrtext, hdrtext,
+                 (int)sizeof r->hdrtext);
+        js_scopy(r->ctype, ctype,
+                 (int)sizeof r->ctype);
+        if (has_body && blen > 0) {
+            memcpy(r->body, body, (size_t)blen);
+            r->body[blen] = 0;
+            r->blen = blen;
+        }
+        r->post = 1;
+        r->resolve = fns[0];
+        r->reject = fns[1];
+        r->has_promise = 1;
+        {
+            char mbuf[JS_NET_URL_MAX + 32];
+            snprintf(mbuf, sizeof mbuf,
+                     "beacon url=%s", r->url);
+            js_host_marker(mbuf);
+        }
+        if (cors_enqueue(i, &pl) < 0) {
+            /* held without its preflight would break
+               the gate; drop the record, report not
+               queued */
+            JS_FreeValue(ctx, r->resolve);
+            JS_FreeValue(ctx, r->reject);
+            memset(r, 0, sizeof *r);
+            return JS_NewBool(ctx, 0);
+        }
+    }
+    return JS_NewBool(ctx, 1);
+}
+
 /* ----- XMLHttpRequest ----- */
 static int js_xhr_idx(JSContext *ctx,
                       JSValueConst this_val)
@@ -26929,6 +27093,12 @@ static void js_install_globals(JSContext *ctx)
             JS_UNDEFINED,
             JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
         JS_FreeAtom(ctx, at);
+        /* ORIGIN-S2: navigator.sendBeacon */
+        JS_SetPropertyStr(
+            ctx, nav, "sendBeacon",
+            JS_NewCFunction2(ctx, js_send_beacon,
+                             "sendBeacon", 1,
+                             JS_CFUNC_generic, 0));
         /* SRI-S1: navigator.userAgentData (secure
            context only, inside the installer) */
         sri_install_uadata(ctx, nav, g_js_url);

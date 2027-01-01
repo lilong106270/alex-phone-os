@@ -11,6 +11,7 @@ host-side evidence for ui-drive's ws mode:
 
     WSECHO up port=<n> tls=<0|1>
     WSECHO accept key=<sec-websocket-key>
+    WSECHO origin=<origin header or -> (ORIGIN-S2)
     WSECHO push sent
     WSECHO ping sent probe42
     WSECHO echo <text>
@@ -130,9 +131,12 @@ def handle(raw):
         c = Conn(sock)
         head = c.read_until(b"\r\n\r\n").decode("latin1")
         key = None
+        origin = "-"
         for line in head.split("\r\n"):
             if line.lower().startswith("sec-websocket-key:"):
                 key = line.split(":", 1)[1].strip()
+            if line.lower().startswith("origin:"):
+                origin = line.split(":", 1)[1].strip()
         if not key:
             log("WSECHO no-key")
             return
@@ -145,6 +149,7 @@ def handle(raw):
                 f"Sec-WebSocket-Accept: {accept}\r\n\r\n")
         sock.sendall(resp.encode())
         log(f"WSECHO accept key={key}")
+        log(f"WSECHO origin={origin}")
         c.send_frame(0x1, b"srv-push-hello")
         log("WSECHO push sent")
         c.send_frame(0x9, b"probe42")

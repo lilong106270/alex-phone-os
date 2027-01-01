@@ -29,6 +29,13 @@ typedef unsigned long u64;
 #include "fetchmeta.h" /* FETCHMETA-S1 */
 #include "sri.h" /* SRI-S1 */
 
+/* ORIGIN-S2: effective-origin accessors (iframe.c) -
+   current document, top page, subdocument by host */
+extern void iframe_current_origin(char *out, int cap);
+extern void iframe_page_origin(char *out, int cap);
+extern void iframe_host_origin(int host, char *out,
+                               int cap);
+
 #define UI_W 1080
 #define UI_H 2400
 
@@ -33577,6 +33584,14 @@ static void ws_start(struct ws_conn *w,
             web_scopy(init, g_web_url, WEB_URL_MAX);
         fm_ctx_init(&w->fm, init, fm_current_policy(),
                     "websocket", "empty", 0);
+        /* ORIGIN-S2: the handshake always carries
+           Origin (same-origin included; an opaque
+           initiator serializes as "null") - RFC 6455
+           / Fetch websocket mode rule */
+        w->fm.origin_always = 1;
+        iframe_current_origin(
+            w->fm.origin_value,
+            (int)sizeof w->fm.origin_value);
         web_scopy(w->fm_url, d->url, WEB_URL_MAX);
     }
     if (ws_parse_url(w, d->url) != 0) {
@@ -52287,13 +52302,18 @@ extern int iframe_navigate_host_fm(int host,
                                    const char *body,
                                    int blen,
                                    const char *initiator,
-                                   int policy);
+                                   int policy,
+                                   const char *origin);
 /* FETCHMETA-S1: routed frame navigation metadata -
    initiator is the source document, policy the
-   element override or the source document policy */
+   element override or the source document policy.
+   ORIGIN-S2: org receives the source document's
+   effective origin (opaque = "null") for the form
+   POST Origin header */
 static void web_fm_route_meta(int src_frame, int override,
                               char *init, int cap,
-                              int *pol)
+                              int *pol, char *org,
+                              int ocap)
 {
     if (src_frame >= 0) {
         fm_frame_url(src_frame, init, cap);
@@ -52302,11 +52322,13 @@ static void web_fm_route_meta(int src_frame, int override,
         *pol = override == FM_POL_NONE
                    ? fm_frame_policy(src_frame)
                    : override;
+        iframe_host_origin(src_frame, org, ocap);
     } else {
         web_scopy(init, g_web_url, cap);
         *pol = override == FM_POL_NONE
                    ? fm_current_policy()
                    : override;
+        iframe_page_origin(org, ocap);
     }
 }
 /* FETCHMETA-S1: a link's override read live at tap
@@ -72243,6 +72265,18 @@ static void web_fm_nav_arm(int src_frame, int override,
     }
     fm_ctx_init(&ctx, init, pol, "navigate",
                 "document", user);
+    /* ORIGIN-S2: capture the source document's
+       effective origin now (child host / top page;
+       opaque = "null") - web_load_m arms
+       origin_always from it on a form POST */
+    if (src_frame >= 0)
+        iframe_host_origin(
+            src_frame, ctx.origin_value,
+            (int)sizeof ctx.origin_value);
+    else
+        iframe_page_origin(
+            ctx.origin_value,
+            (int)sizeof ctx.origin_value);
     web_fm_nav_arm_ctx(&ctx);
 }
 static void web_fm_nav_arm_script(void)
@@ -72257,6 +72291,8 @@ static void web_fm_nav_arm_script(void)
         web_scopy(init, g_web_url, WEB_URL_MAX);
     fm_ctx_init(&ctx, init, fm_current_policy(),
                 "navigate", "document", 0);
+    iframe_current_origin(ctx.origin_value,
+                          (int)sizeof ctx.origin_value);
     web_fm_nav_arm_ctx(&ctx);
 }
 
@@ -72279,6 +72315,16 @@ static void web_load_m(const char *url, int method,
     } else {
         fm_ctx_nav_ui(&nav_ctx, 1);
     }
+    /* ORIGIN-S2: a form POST navigation carries
+       Origin on every hop (same-origin included,
+       kept across redirects incl. a 301/302/303
+       downgrade to GET - stated); a GET navigation
+       (link, address bar, form GET) sends none.
+       Only a page-initiated POST arms it: a
+       browser-UI context has no initiator document */
+    if (method == 1 && !nav_ctx.site_none &&
+        nav_ctx.initiator[0])
+        nav_ctx.origin_always = 1;
     fm_arm(&nav_ctx);
     /* HIST-S1: any new load closes the history/bookmark
        list views and the toolbar menu - what is about to
@@ -73186,15 +73232,16 @@ static void web_submit_form(int si)
                 return;
             }
             if (route >= 0) {
-                char finit[WEB_URL_MAX];
+                char finit[WEB_URL_MAX], forg[320];
                 int fpol;
                 web_fm_route_meta(
                     S ? frame_of_node(S->node) : -1,
                     FM->refpol, finit,
-                    (int)sizeof finit, &fpol);
+                    (int)sizeof finit, &fpol, forg,
+                    (int)sizeof forg);
                 iframe_navigate_host_fm(
                     route, FM->action, "POST", body, bn,
-                    finit, fpol);
+                    finit, fpol, forg);
                 return;
             }
         }
@@ -73343,20 +73390,20 @@ static void web_submit_form(int si)
             return;
         }
         if (route >= 0) {
-            char finit[WEB_URL_MAX];
+            char finit[WEB_URL_MAX], forg[320];
             int fpol;
             web_fm_route_meta(
                 S ? frame_of_node(S->node) : -1,
                 FM->refpol, finit, (int)sizeof finit,
-                &fpol);
+                &fpol, forg, (int)sizeof forg);
             if (FM->method == 0)
                 iframe_navigate_host_fm(route, target,
                                         "GET", 0, 0,
-                                        finit, fpol);
+                                        finit, fpol, forg);
             else
                 iframe_navigate_host_fm(
                     route, FM->action, "POST", body, bn,
-                    finit, fpol);
+                    finit, fpol, forg);
             return;
         }
     }
@@ -76242,6 +76289,13 @@ static void pwa_evaluate(void)
                         ? fm_current_policy()
                         : g_web_manifest_pol,
                     "cors", "manifest", 0);
+        /* ORIGIN-S2: the manifest fetch is mode cors,
+           so Origin rides every hop, same-origin
+           included (previously cors_origin was never
+           armed here and no Origin went out at all) */
+        fmctx.origin_always = 1;
+        iframe_page_origin(fmctx.origin_value,
+                           (int)sizeof fmctx.origin_value);
         fm_arm(&fmctx);
         st = -1;
         for (hops = 0; hops < 4; hops++) {
@@ -85003,16 +85057,19 @@ static void web_hit(int tx, int ty)
                         return;
                     }
                     if (route >= 0) {
-                        char finit[WEB_URL_MAX];
+                        char finit[WEB_URL_MAX],
+                            forg[320];
                         int fpol;
                         web_fm_route_meta(
                             ln > 0 ? frame_of_node(ln)
                                    : -1,
                             web_fm_link_override(ln, li), finit,
-                            (int)sizeof finit, &fpol);
+                            (int)sizeof finit, &fpol,
+                            forg, (int)sizeof forg);
                         iframe_navigate_host_fm(
                             route, g_web_links[li],
-                            "GET", 0, 0, finit, fpol);
+                            "GET", 0, 0, finit, fpol,
+                            forg);
                         draw_browser();
                         present();
                         return;

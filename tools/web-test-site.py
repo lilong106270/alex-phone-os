@@ -48594,6 +48594,9 @@ CSP_WORKER_JS = ('onmessage=function(){postMessage(\'csp-worker-ok\');};\n')
 CSP_DATA = 'csp-data\n'
 CSP_REPORTS = [0]
 CSP_HEADERS = {
+    "/origin2-csp.html": (
+        "Content-Security-Policy",
+        "connect-src 'none'"),
     "/csp.html": (
         "Content-Security-Policy",
         "default-src 'self'; "
@@ -52317,6 +52320,187 @@ console.log("DEMO ready=ok");
 </script></body></html>
 """
 
+# ORIGIN-S2 fixture: Origin header completion +
+# navigator.sendBeacon.  /origin2.html (127.0.0.1)
+# carries a same-origin manifest link, an img GET
+# (no-Origin negative), beacon legs (string / Blob
+# cross / URLSearchParams / FormData / ArrayBuffer /
+# no-data / bad+oversize refusals), a WebSocket to
+# the ws-echo fixture :8131, a worker beacon, an
+# iframe-target form POST and a top form POST; the
+# form target chain continues cross-origin POST then
+# GET form (no-Origin negative).  /origin2-csp.html
+# (connect-src 'none') proves the CSP gate: beacon
+# returns true, no wire.  Every /origin2* hit is
+# logged by Handler._origin2 with method, Origin,
+# Referer, Host, Content-Type and body - the wire
+# evidence ui-drive origin mode checks.
+ORIGIN2_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN2 Fixture</title>
+<link rel="manifest" href="/origin2.webmanifest">
+<style>
+body { font-family: sans-serif; margin: 0; }
+h1 { font-size: 44px; height: 70px; margin: 0;
+     background-color: rgb(60, 60, 60);
+     color: rgb(255,255,255); }
+#run { display: block; width: 700px; height: 120px;
+       font-size: 40px; background-color: rgb(200, 90, 0);
+       color: rgb(255,255,255); }
+iframe { display: block; width: 600px; height: 110px; }
+input[type=submit] { display: block; width: 700px;
+       height: 100px; font-size: 36px;
+       color: rgb(255,255,255); }
+#goiframe { background-color: rgb(30, 90, 220); }
+#gosame { background-color: rgb(160, 0, 160); }
+#log { font-size: 32px; height: 120px;
+       background-color: rgb(255, 245, 200); }
+#ok { width: 240px; height: 80px;
+      background-color: rgb(200, 0, 0); }
+#ok.good { background-color: rgb(0, 200, 0); }
+</style></head><body>
+<h1>ORIGIN2 Fixture</h1>
+<button id="run">Run beacon legs</button>
+<img src="/origin2-echo?leg=img-get" width="40" height="40">
+<iframe name="fr" src="/origin2-frame.html"></iframe>
+<form target="fr" method="post"
+      action="/origin2-frame-form?leg=iframe-form">
+<input type="hidden" name="q" value="iframe">
+<input id="goiframe" type="submit" name="goiframe"
+       value="Post into frame">
+</form>
+<form method="post" action="/origin2-form?leg=form-same">
+<input type="hidden" name="q" value="same">
+<input id="gosame" type="submit" name="gosame"
+       value="Post same origin">
+</form>
+<div id="log">ready</div>
+<div id="ok"></div>
+<script>
+function leg(name, ok, detail) {
+  console.log("ORIGIN2 " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var pending = { ws: false, worker: false };
+var allOk = true;
+function maybeDone() {
+  if (!pending.ws || !pending.worker) return;
+  document.getElementById("log").textContent =
+    "beacon ws worker done";
+  if (allOk)
+    document.getElementById("ok").className = "good";
+  console.log("ORIGIN2 done=" + (allOk ? "ok" : "FAIL"));
+}
+document.getElementById("run").addEventListener(
+  "click", function () {
+    /* WS first: six queued beacons would hold every
+       TCP slot and the handshake would fail noslot */
+    var ws = new WebSocket("ws://127.0.0.1:8131/ws");
+    ws.onopen = function () {
+      allOk = leg("ws-open", true) && allOk;
+      pending.ws = true;
+      ws.close();
+      runBeacons();
+    };
+    ws.onerror = function () {
+      allOk = leg("ws-open", false, "error") && allOk;
+      pending.ws = true;
+      runBeacons();
+    };
+  });
+function runBeacons() {
+    var X = "http://localhost:8130";
+    allOk = leg("beacon-api",
+      typeof navigator.sendBeacon === "function") && allOk;
+    allOk = leg("beacon-string",
+      navigator.sendBeacon(
+        "/origin2-echo?leg=beacon-string",
+        "hello-beacon") === true) && allOk;
+    allOk = leg("beacon-blob",
+      navigator.sendBeacon(
+        X + "/origin2-echo?leg=beacon-blob",
+        new Blob(["blob-body"],
+                 { type: "text/plain" })) === true) && allOk;
+    var usp = new URLSearchParams();
+    usp.append("a", "1");
+    usp.append("b", "two");
+    allOk = leg("beacon-usp",
+      navigator.sendBeacon(
+        "/origin2-echo?leg=beacon-usp", usp) === true) && allOk;
+    var fd = new FormData();
+    fd.append("f", "fdval");
+    allOk = leg("beacon-formdata",
+      navigator.sendBeacon(
+        "/origin2-echo?leg=beacon-formdata",
+        fd) === true) && allOk;
+    allOk = leg("beacon-arraybuffer",
+      navigator.sendBeacon(
+        "/origin2-echo?leg=beacon-arraybuffer",
+        new Uint8Array([65, 66]).buffer) === true) && allOk;
+    allOk = leg("beacon-nodata",
+      navigator.sendBeacon(
+        "/origin2-echo?leg=beacon-nodata") === true) && allOk;
+    var big = "";
+    for (var i = 0; i < 3000; i++) big += "x";
+    allOk = leg("beacon-refused",
+      navigator.sendBeacon("data:text/plain,x",
+                           "x") === false &&
+      navigator.sendBeacon(
+        "/origin2-echo?leg=beacon-big",
+        big) === false) && allOk;
+    var wk = new Worker("/origin2-worker.js");
+    wk.onmessage = function (e) {
+      allOk = leg("worker-beacon",
+                  e.data === "beacon-true",
+                  "data=" + e.data) && allOk;
+      pending.worker = true;
+      maybeDone();
+    };
+    wk.postMessage("go");
+}
+console.log("ORIGIN2 ready=ok");
+</script></body></html>
+"""
+
+ORIGIN2_FRAME_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN2 Frame</title></head><body>
+<p>frame ready</p>
+<script>console.log("ORIGIN2 frame-ready=ok");</script>
+</body></html>
+"""
+
+ORIGIN2_WORKER_JS = r"""
+self.onmessage = function () {
+  var ok = navigator.sendBeacon(
+    "/origin2-echo?leg=beacon-worker", "worker-beacon");
+  self.postMessage(ok ? "beacon-true" : "beacon-false");
+};
+"""
+
+ORIGIN2_CSP_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN2 CSP</title><style>
+body { font-family: sans-serif; margin: 0; }
+h1 { font-size: 44px; height: 70px; margin: 0;
+     background-color: rgb(60, 60, 60);
+     color: rgb(255,255,255); }
+#ok { width: 240px; height: 80px;
+      background-color: rgb(0, 200, 0); }
+</style></head><body>
+<h1>ORIGIN2 CSP</h1>
+<div id="ok"></div>
+<script>
+var r = navigator.sendBeacon(
+  "/origin2-echo?leg=beacon-csp", "csp-beacon");
+console.log("ORIGIN2 beacon-csp=" +
+            (r === true ? "ok" : "FAIL") + " ret=" + r);
+console.log("ORIGIN2 done=ok");
+</script></body></html>
+"""
+
 WGATE_PAGE = _wgate_page("WGATE Fixture", "WGATE",
                          "/wgate-worker.js", "main")
 WGATE_CSP_PAGE = _wgate_page("WGATE CSP", "WGATECSP",
@@ -54363,6 +54547,10 @@ ROUTES = {
         (200, ORIGIN_DOMAIN_CHILD_PAGE),
     "/origin-ip.html": (200, ORIGIN_IP_PAGE),
     "/origin-demo.html": (200, ORIGIN_DEMO_PAGE),
+    "/origin2.html": (200, ORIGIN2_PAGE),
+    "/origin2-frame.html": (200, ORIGIN2_FRAME_PAGE),
+    "/origin2-worker.js": (200, ORIGIN2_WORKER_JS),
+    "/origin2-csp.html": (200, ORIGIN2_CSP_PAGE),
     "/wgate.html": (200, WGATE_PAGE),
     "/wgate-csp.html": (200, WGATE_CSP_PAGE),
     "/wgate-csp2.html": (200, WGATE_IMP_PAGE),
@@ -55000,6 +55188,135 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(out)
 
+
+    def _origin2(self, path):
+        """ORIGIN-S2: every /origin2* hit logged with
+        method/Origin/Referer/Host/Content-Type/body
+        (the wire evidence), then served: fixture
+        pages, the manifest, the beacon echo, and the
+        form target chain (same POST -> cross POST ->
+        GET form)."""
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n > 0 else b""
+        origin = self.headers.get("Origin") or "-"
+        referer = self.headers.get("Referer") or "-"
+        host = self.headers.get("Host") or "-"
+        ctype = self.headers.get("Content-Type") or "-"
+        body = raw.decode("utf-8", "replace")
+        esc = body.replace("\r", "\\r").replace(
+            "\n", "\\n")
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST ORIGIN2 {self.command} "
+                f"{self.path} origin={origin} "
+                f"referer={referer} host={host} "
+                f"ctype={ctype} body={esc}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+        if path == "/origin2.webmanifest":
+            out = (b'{"name":"ORIGIN2 App",'
+                   b'"short_name":"ORIGIN2",'
+                   b'"start_url":"/origin2.html",'
+                   b'"display":"standalone"}')
+            self.send_response(200)
+            self.send_header(
+                "Content-Type",
+                "application/manifest+json")
+            self.send_header("Content-Length",
+                             str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        if path in ("/origin2-form",
+                    "/origin2-frame-form"):
+            q = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            leg = (q.get("leg") or [""])[0]
+            nxt = ""
+            if leg == "form-same":
+                nxt = (
+                    '<form method="post" action='
+                    '"http://localhost:8130'
+                    '/origin2-form?leg=form-cross">'
+                    '<input type="hidden" name="q" '
+                    'value="cross">'
+                    '<input type="submit" '
+                    'name="gocross" '
+                    'value="Post cross origin">'
+                    '</form>')
+            elif leg == "form-cross":
+                nxt = (
+                    '<form method="get" action='
+                    '"/origin2-form">'
+                    '<input type="hidden" name="leg" '
+                    'value="form-get">'
+                    '<input type="hidden" name="q" '
+                    'value="get">'
+                    '<input type="submit" '
+                    'name="goget" '
+                    'value="Get form">'
+                    '</form>')
+            marker = ("frame-target"
+                      if path == "/origin2-frame-form"
+                      else "target")
+            page = (
+                "<!DOCTYPE html><html lang=\"en\">"
+                "<head><meta charset=\"utf-8\">"
+                "<title>ORIGIN2 Target</title>"
+                "<style>body{font-family:sans-serif;"
+                "margin:0}h1{font-size:44px;"
+                "height:70px;margin:0;"
+                "background-color:rgb(60,60,60);"
+                "color:rgb(255,255,255)}"
+                "#ok{width:240px;height:80px;"
+                "background-color:rgb(0,200,0)}"
+                "input[type=submit]{display:block;"
+                "width:700px;height:100px;"
+                "font-size:36px;"
+                "background-color:rgb(160,0,160);"
+                "color:rgb(255,255,255)}</style>"
+                "</head><body><h1>ORIGIN2 Target</h1>"
+                "<div id=\"ok\"></div>" + nxt +
+                "<script>console.log(\"ORIGIN2 " +
+                marker + "=ok leg=" + leg + "\");"
+                "</script></body></html>")
+            out = page.encode("utf-8")
+            self.send_response(200)
+            self.send_header(
+                "Content-Type",
+                "text/html; charset=utf-8")
+            self.send_header("Content-Length",
+                             str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        if path == "/origin2-echo":
+            out = (f"method={self.command} "
+                   f"origin={origin}").encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "text/plain")
+            self.send_header(
+                "Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length",
+                             str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        status, page = ROUTES.get(
+            path, (404, "no such origin2 fixture"))
+        out = page.encode("utf-8")
+        self.send_response(status)
+        self.send_header(
+            "Content-Type",
+            "application/javascript"
+            if path.endswith(".js")
+            else "text/html; charset=utf-8")
+        if path in CSP_HEADERS:
+            hname, hval = CSP_HEADERS[path]
+            self.send_header(hname, hval)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
 
     def _origin_echo(self):
         """ORIGIN-S1: echo Origin/Referer/Cookie/Host
@@ -55696,6 +56013,9 @@ class Handler(BaseHTTPRequestHandler):
                     f"user={user}\n")
             with open(LOGPATH, "a") as fh:
                 fh.write(line)
+        if path.startswith("/origin2"):
+            self._origin2(path)
+            return
         if path == "/origin-echo":
             self._origin_echo()
             return
@@ -56397,6 +56717,9 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/fetchmeta-") and \
                 path not in ROUTES:
             self._fetchmeta(path)
+            return
+        if path.startswith("/origin2"):
+            self._origin2(path)
             return
         if path == "/origin-echo":
             self._origin_echo()

@@ -53,6 +53,18 @@
  * Sec-* and Referer are already forbidden request
  * headers in the CORS layer.
  *
+ * ORIGIN-S2: the Origin header rides the same
+ * contexts.  cors_origin (script/link crossorigin)
+ * sends it only on cross-origin hops; origin_always
+ * (form POST navigation top-level and iframe,
+ * WebSocket handshake, manifest cors fetch) sends it
+ * on every hop, same-origin included, kept across
+ * the redirect walk (301/302/303 downgrade hops
+ * included, stated).  GET navigations and GET
+ * subresources arm neither flag and send no Origin.
+ * sendBeacon's Origin comes from the jsrun.c CORS
+ * plan (POST always sends it), not from here.
+ *
  * Stated subset: no public suffix list; worker /
  * service-worker realms use the default policy
  * unless their script response stated one (the
@@ -553,7 +565,38 @@ int fm_headers(const struct fm_ctx *ctx,
     if (!ctx || !ctx->used || !target) return 0;
     fm_parse_url(target, &b);
     if (!b.ok) return 0;
-    if (ctx->cors_origin && ctx->initiator[0] &&
+    if (ctx->origin_always && n < cap) {
+        /* ORIGIN-S2: Origin on every hop, same-origin
+           included.  A captured effective origin wins
+           (opaque "null", document.domain relaxed);
+           otherwise derive from the initiator URL -
+           only an http(s) initiator has a serialized
+           origin, anything else (opaque, data:, empty)
+           is "null".  No trailing slash (ORIGIN-S1:
+           that form is Referer-only). */
+        char origin[560];
+        if (ctx->origin_value[0]) {
+            scopy(origin, ctx->origin_value,
+                  (int)sizeof origin);
+        } else {
+            struct fm_url ia;
+            fm_parse_url(ctx->initiator, &ia);
+            if (ia.ok && (ci_eq(ia.scheme, "http") ||
+                          ci_eq(ia.scheme, "https"))) {
+                fm_origin_value(&ia, origin,
+                                (int)sizeof origin);
+                {
+                    int ol = (int)strlen(origin);
+                    if (ol > 0 && origin[ol - 1] == '/')
+                        origin[ol - 1] = 0;
+                }
+            } else
+                scopy(origin, "null",
+                      (int)sizeof origin);
+        }
+        n += snprintf(out + n, (size_t)(cap - n),
+                      "Origin: %s\r\n", origin);
+    } else if (ctx->cors_origin && ctx->initiator[0] &&
         n < cap) {
         /* SRI-S1: Origin names the initiator, sent
            only when the hop is cross-origin */
