@@ -51823,6 +51823,7 @@ def main_input():
             raise RuntimeError("demo pad missing")
         steps.append("demo page ok")
 
+
         rc = 0
     except Exception as exc:
         steps.append(f"FAIL: {exc}")
@@ -52346,6 +52347,103 @@ def main_iframe():
             raise RuntimeError("demo green ok box missing")
         steps.append("demo page ok")
 
+        # RESIDUAL-S2 legs
+        off = nav("127.0.0.1:8130/iframe2.html",
+                  "IFRAME Residual")
+        for w in ("style-iso", "nested", "ctx-timer",
+                  "allow-pp", "referrerpolicy",
+                  "ctx-fetch", "ctx-settimeout"):
+            if not wait_marker(
+                    off, f"UI JS log IFRAME2 {w}=ok", 90):
+                chunk = log_from(off)
+                fails = [ln for ln in chunk.splitlines()
+                         if "UI JS log IFRAME2 " in ln]
+                raise RuntimeError(
+                    f"IFRAME2 {w}=ok missing: {fails}")
+        if not wait_marker(
+                off, "UI JS log IFRAME2 done=ok", 30):
+            raise RuntimeError("IFRAME2 done missing")
+        steps.append("style iso/nested/ctx/allow/"
+                     "referrerpolicy ok")
+
+        off = nav("127.0.0.1:8130/iframe3.html",
+                  "IFRAME Residual3")
+        if not wait_marker(
+                off, "UI JS log IFRAME3 ready=ok", 60):
+            raise RuntimeError("IFRAME3 ready missing")
+        if not wait_marker(
+                off, "UI JS log IFRAME3 lazy-deferred=ok",
+                60):
+            chunk = log_from(off)
+            raise RuntimeError(
+                "lazy-deferred missing: " + str(
+                    [ln for ln in chunk.splitlines()
+                     if "IFRAME3" in ln or "lazy" in ln]
+                    [-8:]))
+        img = shot("parallel-iframe-clip0")
+        if find_colour(img, (30, 30, 220), tol=16):
+            raise RuntimeError(
+                "clip: blue visible before scroll")
+        if not find_colour(img, (220, 30, 30), tol=16):
+            raise RuntimeError(
+                "clip: red missing before scroll")
+        base = _log_size(log1)
+        tap_colour((230, 140, 0), "scroll child",
+                   scrolls=0)
+        if not wait_marker(
+                base, "UI JS log IFRAME3 scrolled=ok",
+                30):
+            raise RuntimeError("child scroll missing")
+        img = shot("parallel-iframe-clip1")
+        if not find_colour(img, (30, 30, 220), tol=16):
+            raise RuntimeError(
+                "clip: blue missing after scroll")
+        steps.append("frame clip + child scroll ok")
+
+        base = _log_size(log1)
+        tap_colour((0, 180, 180), "button submit")
+        if not wait_marker(
+                base,
+                "IFRAME load http://127.0.0.1:8130/"
+                "iframe-child.html?q=btn", 60):
+            chunk = log_from(base)
+            raise RuntimeError(
+                "button submit nav missing: " + str(
+                    [ln for ln in chunk.splitlines()
+                     if "FRAME" in ln or "submit" in ln]
+                    [-8:]))
+        steps.append("button type=submit ok")
+
+        base = _log_size(log1)
+        tap_colour((180, 0, 180), "button type button")
+        if not wait_marker(
+                base, "UI JS log IFRAME3 button-type=ok",
+                30):
+            raise RuntimeError("button-type click missing")
+        time.sleep(1.0)
+        if "iframe-child.html?q=nope" in log_from(base):
+            raise RuntimeError(
+                "button type=button submitted")
+        steps.append("button type=button inert ok")
+
+        for _ in range(10):
+            if "UI JS log IFRAME3 lazy-loaded=ok" in \
+                    log_from(off):
+                break
+            qmp.drag(540, 1800, 540, 700)
+            time.sleep(0.8)
+        if not wait_marker(
+                off, "UI JS log IFRAME3 lazy-loaded=ok",
+                30):
+            chunk = log_from(off)
+            raise RuntimeError(
+                "lazy-loaded missing: " + str(
+                    [ln for ln in chunk.splitlines()
+                     if "lazy" in ln][-8:]))
+        if "IFRAME lazy-defer" not in log_from(off):
+            raise RuntimeError("lazy-defer serial missing")
+        steps.append("loading=lazy defer + load ok")
+
         rc = 0
     except Exception as exc:
         steps.append(f"FAIL: {exc}")
@@ -52377,6 +52475,19 @@ def main_csp():
     /csp-ancestors.html frame-ancestors none/self/cross
     + child own policy. /csp-worker.html worker-src
     blob: only. /csp-eval.html unsafe-eval.
+    CSP-S2 legs: /csp2-hash.html sha384/512 script +
+    style hash sources. /csp2-strict.html
+    strict-dynamic (host + unsafe-inline ignored,
+    nonce admits). /csp2-handler*.html unsafe-hashes
+    handler + javascript: URL, unsafe-inline alone,
+    and both blocked. /csp2-object*.html object-src
+    none/self serial markers. /csp2-manifest*.html
+    manifest-src none/self. /csp2-xfo.html
+    X-Frame-Options DENY/SAMEORIGIN + frame-ancestors
+    override (serial). /csp2-child.html child header
+    + meta policy connect/img/style gates.
+    /csp2-worker*.html + /csp2-sw/page.html realm
+    script-response policy connect-src.
     /csp-base.html <base> resolution + same form submit
     tap navigates. /csp-demo.html tap blocked actions.
     Evidence: logs/parallel-csp-serial.log,
@@ -52599,6 +52710,102 @@ def main_csp():
              ["blob", "self-blocked"], "done")
         page("127.0.0.1:8130/csp-eval.html", "CSP Eval",
              "CSPEVAL", ["unsafe-eval"], "done")
+
+        # CSP-S2 legs
+        page("127.0.0.1:8130/csp2-hash.html",
+             "CSP2 Hash", "CSP2HASH",
+             ["sha384", "sha512", "hash-blocked",
+              "style-sha384"], "done")
+        page("127.0.0.1:8130/csp2-strict.html",
+             "CSP2 Strict", "CSP2SD",
+             ["ext-host-blocked", "ext-nonce",
+              "inline-blocked"], "done")
+        page("127.0.0.1:8130/csp2-handler.html",
+             "CSP2 Handler", "CSP2HND",
+             ["handler-hash", "handler-blocked",
+              "jsurl-hash"], "done")
+        page("127.0.0.1:8130/csp2-handler2.html",
+             "CSP2 Handler Unsafe", "CSP2HND2",
+             ["handler-unsafe-inline",
+              "jsurl-unsafe-inline"], "done")
+        page("127.0.0.1:8130/csp2-handler3.html",
+             "CSP2 Handler Blocked", "CSP2HND3",
+             ["handler-blocked", "jsurl-blocked"],
+             "done")
+        off = page("127.0.0.1:8130/csp2-object.html",
+                   "CSP2 Object", "CSP2OBJ",
+                   ["object-page"], "done")
+        chunk = log_from(off)
+        if chunk.count("UI CSP object blocked") < 2 or \
+                "directive=object-src" not in chunk:
+            raise RuntimeError(
+                "object-src block markers missing: " +
+                str([ln for ln in chunk.splitlines()
+                     if "object" in ln][-6:]))
+        steps.append("object-src none blocks object+embed")
+        off = page("127.0.0.1:8130/csp2-object-ok.html",
+                   "CSP2 Object OK", "CSP2OBJOK",
+                   ["object-ok-page"], "done")
+        if "UI CSP object allowed" not in log_from(off):
+            raise RuntimeError(
+                "object-src self allowed marker missing")
+        steps.append("object-src self allowed ok")
+        off = page("127.0.0.1:8130/csp2-manifest.html",
+                   "CSP2 Manifest", "CSP2MAN",
+                   ["manifest-page"], "done")
+        if not wait_marker(
+                off, "directive=manifest-src", 30) or \
+                not wait_marker(
+                    off,
+                    "notinstallable reason=manifest-csp",
+                    30):
+            raise RuntimeError(
+                "manifest-src block markers missing")
+        steps.append("manifest-src none blocks fetch")
+        off = page(
+            "127.0.0.1:8130/csp2-manifest-ok.html",
+            "CSP2 Manifest OK", "CSP2MANOK",
+            ["manifest-ok-page"], "done")
+        if not wait_marker(
+                off, "UI PWA manifest name=CSP2 App", 30):
+            raise RuntimeError(
+                "manifest-src self fetch marker missing")
+        steps.append("manifest-src self fetches ok")
+        off = page("127.0.0.1:8130/csp2-xfo.html",
+                   "CSP2 XFO", "CSP2XFO",
+                   ["xfo-deny", "xfo-sameorigin-cross",
+                    "xfo-sameorigin-same"], "done")
+        # 4th (override) frame load can lag the page
+        # script; wait for its serial load line
+        wait_marker(off, "csp2-kid-override", 30)
+        chunk = log_from(off)
+        if chunk.count(
+                "CSP x-frame-options blocked") != 2:
+            raise RuntimeError(
+                "xfo blocked count != 2: " +
+                str([ln for ln in chunk.splitlines()
+                     if "x-frame" in ln][-6:]))
+        if "csp2-kid-override" not in chunk:
+            raise RuntimeError(
+                "frame-ancestors override load missing")
+        steps.append(
+            "xfo deny/sameorigin + ancestors override")
+        page("127.0.0.1:8130/csp2-child.html",
+             "CSP2 Child", "CSP2CHILD",
+             ["child-connect", "child-img",
+              "child-style-link", "child-style-attr",
+              "child-meta-script", "child-meta-img"],
+             "done")
+        page("127.0.0.1:8130/csp2-worker.html",
+             "CSP2 Worker Realm", "CSP2WK",
+             ["realm-connect-allowed"], "done")
+        page("127.0.0.1:8130/csp2-worker2.html",
+             "CSP2 Worker Realm Blocked", "CSP2WK2",
+             ["realm-connect-blocked"], "done")
+        page("127.0.0.1:8130/csp2-sw/page.html",
+             "CSP2 SW Realm", "CSP2SW",
+             ["controller", "sw-realm-connect"],
+             "done")
 
         # base resolution + same-origin form submit tap
         page("127.0.0.1:8130/csp-base.html", "CSP Base",
@@ -53505,6 +53712,84 @@ def main_coopcoep():
         if not find_colour(img, (0, 200, 0)):
             raise RuntimeError("demo green box missing")
         steps.append("demo tap + green box ok")
+
+        # RESIDUAL-S2 legs
+        off = page("127.0.0.1:8130/xiso2.html",
+                   "XISO Residual", "XISO2",
+                   ["isolated", "sab-proto",
+                    "atomics-wait-block", "sw-register",
+                    "sw-update"])
+        for needle in (
+                "COOPCOEP font blocked "
+                "url=http://localhost:8130/"
+                "xiso-font.woff2",
+                "COOPCOEP font allowed "
+                "url=http://localhost:8130/"
+                "xiso-font-corp.woff2",
+                "COOPCOEP font allowed "
+                "url=http://localhost:8130/"
+                "xiso-font-acao.woff2",
+                "COOPCOEP font allowed "
+                "url=http://127.0.0.1:8130/"
+                "xiso-font.woff2"):
+            if not wait_marker(off, needle, 30):
+                raise RuntimeError(
+                    f"font gate serial missing {needle!r}")
+        chunk = log_from(off)
+        if chunk.count("UI SW coop-gate ok") < 2:
+            raise RuntimeError(
+                "SW coop-gate markers < 2: " + str(
+                    [ln for ln in chunk.splitlines()
+                     if "coop-gate" in ln]))
+        steps.append("font + SW gates, SAB proto, "
+                     "Atomics.wait block ok")
+
+        page("127.0.0.1:8130/xiso3.html",
+             "XISO Target", "XISO3",
+             ["plain-kept", "target-coop-severed",
+              "nav-target-severed"],
+             serial=["COOP probe",
+                     "COOP severed-by-target",
+                     "COOP severed-by-navigation"])
+        page("127.0.0.1:8130/xiso3b.html",
+             "XISO Target AllowPop", "XISO3",
+             ["plain-kept", "target-coop-severed",
+              "nav-target-severed"],
+             serial=["COOP severed-by-target"])
+        steps.append("popup target COOP probe ok")
+
+        nav("127.0.0.1:8130/xiso-nav.html", "XISO Nav")
+        off = nav("localhost:8130/xiso-nav.html",
+                  "XISO Nav")
+        if not wait_marker(
+                off, "UI JS log XISONAV done=ok", 60):
+            raise RuntimeError("xiso-nav done missing")
+        if "COOP nav-severed" not in log_from(off):
+            raise RuntimeError(
+                "COOP nav-severed serial missing: " +
+                str([ln for ln in
+                     log_from(off).splitlines()
+                     if "COOP" in ln][-8:]))
+        if not wait_marker(
+                off,
+                "COOPCOEP report-sent type=coop", 30):
+            raise RuntimeError(
+                "COOP nav report-sent missing")
+        steps.append("COOP navigation severing ok")
+
+        page("127.0.0.1:8130/xiso-cred2.html",
+             "XISO Cred2", "XISOC2",
+             ["isolated", "fetch-corp-exempt",
+              "frame-corp-exempt"],
+             serial=[
+                 "COEP credentialless corp-exempt "
+                 "kind=image",
+                 "COEP credentialless corp-exempt "
+                 "kind=fetch",
+                 "COEP credentialless corp-exempt "
+                 "kind=iframe",
+             ])
+        steps.append("credentialless CORP exemption ok")
         rc = 0
     except Exception as exc:
         print(f"FAIL coopcoep: {exc}")
@@ -55226,6 +55511,276 @@ def main_wgate():
     return rc
 
 
+
+def main_origin():
+    """ORIGIN-S1: origin serialization + isolation.
+
+    Single boot, proxy :8126 + site :8130, fresh disk.
+    /origin.html (127.0.0.1): window/location/self
+    origin, URL origin (default port, userinfo, IDN
+    punycode, blob/file/data), document.domain throws,
+    same/cross/srcdoc/data/sandbox-opaque/
+    sandbox-same/blob/about:blank child reports
+    (origin, domain, parent access, storage, cookie,
+    referrer), cross-origin Location reads + assign
+    throw with href-setter navigation, storage/cookie
+    partitioning, postMessage targetOrigin (exact,
+    "/", "null", wrong drops), fetch Origin +
+    referrer per child kind, worker/blob-worker/SW
+    realm origin, cross blob worker SecurityError.
+    /origin-domain.html (a.origin.test, child
+    b.origin.test via proxy alias): pre-relax
+    isolation, document.domain relaxation both sides,
+    effective origin, relaxed access + postMessage.
+    /origin-ip.html: exact-IP domain set.
+    /origin-demo.html tap.
+    Evidence: logs/parallel-origin-serial.log,
+    results/parallel-origin-{page,demo}.png.
+    """
+    tag = "parallel-origin"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "origin-s1",
+                        "origin-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=90):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+        from PIL import Image
+        return Image.open(os.path.join(
+            RESULTS, f"{name}.png")).convert("RGB")
+
+    def find_colour(img, rgb, tol=28, y0=380, y1=2350):
+        hits = []
+        for y in range(y0, y1, 6):
+            for x in range(40, 1040, 12):
+                r, g, b = img.getpixel((x, y))
+                if abs(r - rgb[0]) < tol and \
+                        abs(g - rgb[1]) < tol and \
+                        abs(b - rgb[2]) < tol:
+                    hits.append((x, y))
+        return hits
+
+    def tap_colour(rgb, what, scrolls=5):
+        for attempt in range(scrolls + 1):
+            img = shot("parallel-origin-scan")
+            hits = find_colour(img, rgb)
+            if hits:
+                top = min(y for _, y in hits)
+                cluster = [(x, y) for x, y in hits
+                           if y < top + 90]
+                cx = sum(h[0] for h in cluster) // \
+                    len(cluster)
+                cy = sum(h[1] for h in cluster) // \
+                    len(cluster)
+                qmp.tap(cx, cy)
+                return (cx, cy)
+            if attempt < scrolls:
+                qmp.drag(540, 1800, 540, 800)
+                time.sleep(0.6)
+        raise RuntimeError(f"{what} colour {rgb} not found")
+
+    def page(typed, title, prefix, wants):
+        off = nav(typed, title)
+        for w in wants:
+            if not wait_marker(
+                    off, f"UI JS log {prefix} {w}=ok", 90):
+                chunk = log_from(off)
+                fails = [ln for ln in chunk.splitlines()
+                         if f"UI JS log {prefix} " in ln]
+                raise RuntimeError(
+                    f"{prefix} {w}=ok missing: {fails}")
+        if not wait_marker(
+                off, f"UI JS log {prefix} done=ok", 60):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if prefix in ln]
+            raise RuntimeError(
+                f"{prefix} done missing: {fails[-14:]}")
+        chunk = log_from(off)
+        fails = [ln for ln in chunk.splitlines()
+                 if f"UI JS log {prefix} " in ln
+                 and "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{prefix} failures: {fails}")
+        steps.append(f"{typed} {len(wants)} legs ok")
+        return off
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        steps.append("boot ok")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        page("127.0.0.1:8130/origin.html", "ORIGIN Fixture",
+             "ORIGIN",
+             ["api", "url-origin", "domain-throw",
+              "blob-worker-url", "cross-blob-worker-throw",
+              "blob-url", "cross-location", "same-report",
+              "cross-report", "srcdoc-report",
+              "data-report", "sandbox-opaque-report",
+              "sandbox-same-report", "blob-report",
+              "blank-inherit", "storage-partition",
+              "cookie-partition", "postmessage-target",
+              "fetch-origin", "fetch-referrer",
+              "worker-origin", "blob-worker-origin",
+              "sw-origin"])
+        img = shot("parallel-origin-page")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("green ok box missing")
+        steps.append("page shot + green box ok")
+
+        page("a.origin.test:8130/origin-domain.html",
+             "ORIGIN Domain", "ORIGINDOM",
+             ["pre-relax", "domain-set",
+              "domain-relaxed-self", "relaxed-access",
+              "relaxed-postmessage"])
+        page("127.0.0.1:8130/origin-ip.html", "ORIGIN IP",
+             "ORIGINIP", ["exact"])
+
+        with open(sitelog) as fh:
+            site = fh.read()
+        wire = [ln for ln in site.splitlines()
+                if "WEBTEST ORIGIN " in ln]
+        checks = [
+            ("sandbox fetch Origin null on wire",
+             any("from=sbopaque" in ln and
+                 "origin=null" in ln for ln in wire)),
+            ("data fetch Origin null on wire",
+             any("from=data" in ln and
+                 "origin=null" in ln for ln in wire)),
+            ("cross fetch Origin localhost on wire",
+             any("from=cross" in ln and
+                 "origin=http://localhost:8130" in ln
+                 for ln in wire)),
+            ("srcdoc referer is parent page on wire",
+             any("from=srcdoc" in ln and
+                 "referer=http://127.0.0.1:8130/"
+                 "origin.html" in ln for ln in wire)),
+        ]
+        for name, good in checks:
+            if not good:
+                raise RuntimeError(
+                    f"wire check failed: {name}: "
+                    f"{wire[-8:]}")
+        steps.append(f"{len(checks)} wire checks ok")
+
+        off = nav("127.0.0.1:8130/origin-demo.html",
+                  "ORIGIN Demo")
+        if not wait_marker(off, "UI JS log DEMO ready=ok",
+                           60):
+            raise RuntimeError("demo ready missing")
+        tap_colour((200, 90, 0), "origin demo button")
+        if not wait_marker(off, "UI JS log DEMO origin=ok",
+                           60):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if "DEMO" in ln]
+            raise RuntimeError(f"demo run missing: {fails}")
+        img = shot("parallel-origin-demo")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError("demo green box missing")
+        steps.append("demo tap + green box ok")
+        rc = 0
+    except Exception as exc:
+        print(f"FAIL origin: {exc}")
+        rc = 1
+    finally:
+        if qemu:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    for st in steps:
+        print(f"ORIGIN {st}")
+    print(f"RESULT origin rc={rc}")
+    return rc
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "net3":
         sys.exit(main_net3())
@@ -55572,6 +56127,8 @@ if __name__ == "__main__":
         sys.exit(main_sri())
     if len(sys.argv) > 1 and sys.argv[1] == "wgate":
         sys.exit(main_wgate())
+    if len(sys.argv) > 1 and sys.argv[1] == "origin":
+        sys.exit(main_origin())
     if len(sys.argv) > 1 and sys.argv[1] == "settings":
         sys.exit(main_settings())
     sys.exit(main())

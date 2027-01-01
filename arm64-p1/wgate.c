@@ -602,7 +602,11 @@ int wg_fetch(const struct wg_req *rq, char *hdrs,
 
     memset(out, 0, sizeof *out);
     out->status = -1;
-    wg_origin_of(rq->worker_url, origin, (int)sizeof origin);
+    if (rq->origin && rq->origin[0])
+        wg_scopy(origin, rq->origin, (int)sizeof origin);
+    else
+        wg_origin_of(rq->worker_url, origin,
+                     (int)sizeof origin);
     wg_scopy(out->origin, origin, (int)sizeof out->origin);
     wg_scopy(final_url, rq->url, (int)sizeof final_url);
     wg_scopy(out->final_url, rq->url,
@@ -610,15 +614,30 @@ int wg_fetch(const struct wg_req *rq, char *hdrs,
     if (hdrcap > 0)
         hdrs[0] = 0;
 
-    /* CSP-S1: connect-src gates the worker fetch
-     * against the creating page's policy (stated
-     * inheritance - see wgate.h) */
-    if (!csp_allow_url(CSPD_CONNECT, rq->url)) {
-        wg_marker("blocked csp", rq->url);
-        return -1;
+    /* CSP-S1/S2: connect-src gates the worker fetch.
+     * The realm's own script-response policy governs
+     * when one is installed; otherwise the creating
+     * page's set (stated inheritance - see wgate.h) */
+    {
+        int realm = rq->csp_realm_url
+                        ? csp_realm_allow_url(
+                              rq->csp_realm_url,
+                              CSPD_CONNECT, rq->url)
+                        : -1;
+        if (realm == 0 ||
+            (realm < 0 &&
+             !csp_allow_url(CSPD_CONNECT, rq->url))) {
+            wg_marker("blocked csp", rq->url);
+            return -1;
+        }
     }
 
     xo = wg_is_xo(rq->url, origin);
+    if (strcmp(origin, "null") == 0) {
+        char to[320];
+        wg_origin_of(rq->url, to, (int)sizeof to);
+        xo = strcmp(to, "null") != 0;
+    }
     out->xo = xo;
     if (xo && rq->mode == WG_MODE_SAMEORIGIN) {
         wg_marker("blocked same-origin-mode", rq->url);
@@ -630,7 +649,12 @@ int wg_fetch(const struct wg_req *rq, char *hdrs,
      * creating page's Permissions-Policy must allow
      * private-network-access at all */
     pna = rq->mode != WG_MODE_SAMEORIGIN &&
-          pna_more_private(rq->worker_url, rq->url);
+          pna_more_private(
+              rq->origin && rq->origin[0] &&
+                      strcmp(rq->origin, "null") != 0
+                  ? rq->origin
+                  : rq->worker_url,
+              rq->url);
     if (pna && !pp_allows("private-network-access")) {
         wg_marker("blocked permpol", rq->url);
         return -1;

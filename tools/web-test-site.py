@@ -48645,6 +48645,491 @@ CSP_HEADERS = {
         "require-trusted-types-for 'script'; "
         "trusted-types demopol"),
 }
+# CSP-S2 fixtures: sha384/512 hash sources,
+# strict-dynamic, unsafe-hashes (handler + javascript:
+# URL), object-src, manifest-src, X-Frame-Options,
+# child header+meta policy (connect/img/style),
+# worker/SW realm policy.  All English, zero new
+# glyphs.  Hash values are base64 digests of the exact
+# inline texts below.
+def _csp2_page(title, prefix, body, script,
+               nonce=None, extra_head=""):
+    nattr = ' nonce="%s"' % nonce if nonce else ""
+    return """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>%s</title>%s
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #log { font-size: 28px; }
+  iframe { display: block; width: 600px;
+           height: 110px; }
+  button { display: block; width: 520px;
+           height: 90px; font-size: 32px; }
+</style></head>
+<body>
+<h1>%s</h1>
+<div id="ok"></div>
+%s
+<div id="log">log</div>
+<script%s>
+function leg(name, ok, detail) {
+  console.log("%s " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+function $(id) { return document.getElementById(id); }
+function finish(ok) {
+  if (ok) $("ok").className = "good";
+  $("log").textContent = "%s done";
+  console.log("%s done=" + (ok ? "ok" : "FAIL"));
+}
+%s
+</script>
+</body></html>
+""" % (title, extra_head, title, body, nattr,
+       prefix, prefix.lower(), prefix, script)
+
+CSP2_HASH_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>CSP2 Hash</title>
+<style nonce="hstyle">
+  body { font-family: sans-serif; margin: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #h384box { width: 200px; height: 60px; }
+</style>
+<style>#h384box { background-color: rgb(0, 0, 200); }</style>
+</head>
+<body>
+<h1>CSP2 Hash</h1>
+<div id="ok"></div>
+<div id="h384box"></div>
+<div id="log">log</div>
+<script>window.__h384=1;</script>
+<script>window.__h512=1;</script>
+<script>window.__hbad=1;</script>
+<script nonce="hmain">
+function leg(name, ok, detail) {
+  console.log("CSP2HASH " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var ok = true;
+ok = leg("sha384", window.__h384 === 1) && ok;
+ok = leg("sha512", window.__h512 === 1) && ok;
+ok = leg("hash-blocked",
+         window.__hbad === undefined) && ok;
+var bg = getComputedStyle(
+  document.getElementById("h384box")).backgroundColor;
+ok = leg("style-sha384", bg.indexOf("0, 0, 200") >= 0,
+         bg) && ok;
+if (ok) document.getElementById("ok").className =
+  "good";
+console.log("CSP2HASH done=" + (ok ? "ok" : "FAIL"));
+</script>
+</body></html>
+"""
+
+CSP2_STRICT_PAGE = _csp2_page(
+    "CSP2 Strict", "CSP2SD",
+    '<script src="/csp-ext.js"></script>\n'
+    '<script nonce="sd1" src="/csp2-sd.js"></script>\n'
+    '<script>window.__sdInlineBad=1;</script>',
+    """
+var ok = true;
+ok = leg("ext-host-blocked",
+         window.__cspExt === undefined) && ok;
+ok = leg("ext-nonce", window.__sdExt === 1) && ok;
+ok = leg("inline-blocked",
+         window.__sdInlineBad === undefined) && ok;
+finish(ok);
+""", nonce="sd1")
+CSP2_SD_JS = "window.__sdExt=1;\n"
+
+CSP2_HANDLER_PAGE = _csp2_page(
+    "CSP2 Handler", "CSP2HND",
+    '<button id="good" '
+    'onclick="window.__hnd=1">Good</button>\n'
+    '<button id="bad" '
+    'onclick="window.__hndBad=1">Bad</button>',
+    """
+$("good").dispatchEvent({ type: "click" });
+$("bad").dispatchEvent({ type: "click" });
+location.href = "javascript:window.__jsurl=1";
+setTimeout(function () {
+  var ok = true;
+  ok = leg("handler-hash", window.__hnd === 1) && ok;
+  ok = leg("handler-blocked",
+           window.__hndBad === undefined) && ok;
+  ok = leg("jsurl-hash", window.__jsurl === 1) && ok;
+  finish(ok);
+}, 700);
+""", nonce="h1")
+
+CSP2_HANDLER2_PAGE = _csp2_page(
+    "CSP2 Handler Unsafe", "CSP2HND2",
+    '<button id="b" '
+    'onclick="window.__hnd2=1">Tap</button>',
+    """
+$("b").dispatchEvent({ type: "click" });
+location.href = "javascript:window.__jsurl2=1";
+setTimeout(function () {
+  var ok = true;
+  ok = leg("handler-unsafe-inline",
+           window.__hnd2 === 1) && ok;
+  ok = leg("jsurl-unsafe-inline",
+           window.__jsurl2 === 1) && ok;
+  finish(ok);
+}, 700);
+""")
+
+CSP2_HANDLER3_PAGE = _csp2_page(
+    "CSP2 Handler Blocked", "CSP2HND3",
+    '<button id="b" '
+    'onclick="window.__hnd3=1">Tap</button>',
+    """
+$("b").dispatchEvent({ type: "click" });
+location.href = "javascript:window.__jsurl3=1";
+setTimeout(function () {
+  var ok = true;
+  ok = leg("handler-blocked",
+           window.__hnd3 === undefined) && ok;
+  ok = leg("jsurl-blocked",
+           window.__jsurl3 === undefined) && ok;
+  finish(ok);
+}, 700);
+""", nonce="h3")
+
+CSP2_OBJECT_PAGE = _csp2_page(
+    "CSP2 Object", "CSP2OBJ",
+    '<object data="/csp-data.txt"></object>\n'
+    '<embed src="/csp-img.png">',
+    'finish(leg("object-page", true));')
+CSP2_OBJECT_OK_PAGE = _csp2_page(
+    "CSP2 Object OK", "CSP2OBJOK",
+    '<object data="/csp-data.txt"></object>',
+    'finish(leg("object-ok-page", true));')
+
+CSP2_MANIFEST_PAGE = _csp2_page(
+    "CSP2 Manifest", "CSP2MAN",
+    "<p>manifest blocked</p>",
+    'finish(leg("manifest-page", true));',
+    extra_head='<link rel="manifest" '
+               'href="/csp2.webmanifest">')
+CSP2_MANIFEST_OK_PAGE = _csp2_page(
+    "CSP2 Manifest OK", "CSP2MANOK",
+    "<p>manifest allowed</p>",
+    'finish(leg("manifest-ok-page", true));',
+    extra_head='<link rel="manifest" '
+               'href="/csp2.webmanifest">')
+CSP2_MANIFEST = (
+    '{"name":"CSP2 App","short_name":"CSP2",'
+    '"start_url":"/csp2-manifest-ok.html",'
+    '"scope":"/","display":"standalone","icons":[]}')
+
+CSP2_XFO_PAGE = _csp2_page(
+    "CSP2 XFO", "CSP2XFO",
+    '<iframe style="height:60px" id="deny" '
+    'src="/csp2-kid-deny.html"></iframe>\n'
+    '<iframe style="height:60px" id="samecross" '
+    'src="http://localhost:8130/'
+    'csp2-kid-same.html"></iframe>\n'
+    '<iframe style="height:60px" id="samesame" '
+    'src="/csp2-kid-same.html"></iframe>\n'
+    '<iframe style="height:60px" id="override" '
+    'src="http://localhost:8130/'
+    'csp2-kid-override.html"></iframe>',
+    """
+function txt(id) {
+  var d = $(id).contentDocument;
+  return d && d.body ? d.body.textContent : "";
+}
+var ok = true;
+ok = leg("xfo-deny",
+         txt("deny").indexOf("kid-deny") < 0,
+         txt("deny")) && ok;
+ok = leg("xfo-sameorigin-cross",
+         txt("samecross").indexOf("kid-same") < 0,
+         txt("samecross")) && ok;
+ok = leg("xfo-sameorigin-same",
+         txt("samesame").indexOf("kid-same") >= 0,
+         txt("samesame")) && ok;
+finish(ok);
+""")
+CSP2_KID_DENY = ("<!DOCTYPE html><html><head>"
+                 "<title>Kid Deny</title></head>"
+                 "<body><p>kid-deny</p></body></html>\n")
+CSP2_KID_SAME = ("<!DOCTYPE html><html><head>"
+                 "<title>Kid Same</title></head>"
+                 "<body><p>kid-same</p></body></html>\n")
+CSP2_KID_OVERRIDE = (
+    "<!DOCTYPE html><html><head>"
+    "<title>Kid Override</title></head>"
+    "<body><p>kid-override</p></body></html>\n")
+
+CSP2_CHILD_PAGE = _csp2_page(
+    "CSP2 Child", "CSP2CHILD",
+    '<iframe id="kid" src="/csp2-kid.html"></iframe>\n'
+    '<iframe id="kidmeta" '
+    'src="/csp2-kid-meta.html"></iframe>',
+    """
+setTimeout(function () {
+  var ok = true;
+  var d = $("kid").contentDocument;
+  var t = d && d.getElementById("t")
+    ? d.getElementById("t").textContent : "";
+  ok = leg("child-connect",
+           t.indexOf("kid-fetch-blocked") >= 0, t) && ok;
+  var im = d ? d.getElementById("im") : null;
+  ok = leg("child-img",
+           !!im && (im.getAttribute("src") || "") === "",
+           im ? im.getAttribute("src") : "none") && ok;
+  var lk = d ? d.getElementById("lk") : null;
+  ok = leg("child-style-link",
+           !!lk && (lk.getAttribute("href") || "") === "",
+           lk ? lk.getAttribute("href") : "none") && ok;
+  var sa = d ? d.getElementById("sa") : null;
+  ok = leg("child-style-attr",
+           !!sa && (sa.getAttribute("style") || "") === "",
+           sa ? sa.getAttribute("style") : "none") && ok;
+  var md = $("kidmeta").contentDocument;
+  var mt = md && md.getElementById("t")
+    ? md.getElementById("t").textContent : "";
+  ok = leg("child-meta-script",
+           mt.indexOf("kid-meta-orig") >= 0 &&
+           mt.indexOf("kid-meta-ran") < 0, mt) && ok;
+  var mim = md ? md.getElementById("im") : null;
+  ok = leg("child-meta-img",
+           !!mim &&
+           (mim.getAttribute("src") || "") === "",
+           mim ? mim.getAttribute("src") : "none") && ok;
+  finish(ok);
+}, 1600);
+""")
+CSP2_KID_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>CSP2 Kid</title>
+<style>#t { color: rgb(9, 9, 9); }</style>
+</head>
+<body>
+<link id="lk" rel="stylesheet" href="/csp-ext.css">
+<p id="t">kid-orig</p>
+<img id="im" src="/poster.png" width="60" height="40">
+<div id="sa" style="color: rgb(1, 2, 3)">styled</div>
+<script>
+fetch("/csp-data.txt").then(function (r) {
+  document.getElementById("t").textContent =
+    "kid-fetch-ran " + r.status;
+}).catch(function () {
+  document.getElementById("t").textContent =
+    "kid-fetch-blocked";
+});
+</script>
+</body></html>
+"""
+CSP2_KID_META_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+      content="script-src 'none'; img-src 'none'; connect-src 'none'">
+<title>CSP2 Kid Meta</title>
+</head>
+<body>
+<p id="t">kid-meta-orig</p>
+<img id="im" src="/poster.png" width="60" height="40">
+<script>
+document.getElementById("t").textContent =
+  "kid-meta-ran";
+</script>
+</body></html>
+"""
+
+def _csp2_worker_page(title, prefix, worker, legname):
+    return _csp2_page(title, prefix, "<p>worker</p>", """
+var w = new Worker("%s");
+w.onmessage = function (e) {
+  var ok = leg("%s", e.data === "fetch-ok",
+               "data=" + e.data);
+  finish(ok);
+};
+w.onerror = function (e) {
+  leg("%s", false, "worker error");
+  finish(false);
+};
+w.postMessage("go");
+""" % (worker, legname, legname))
+
+CSP2_WORKER_PAGE = _csp2_worker_page(
+    "CSP2 Worker Realm", "CSP2WK",
+    "/csp2-worker-ok.js", "realm-connect-allowed")
+CSP2_WORKER2_PAGE = _csp2_worker_page(
+    "CSP2 Worker Realm Blocked", "CSP2WK2",
+    "/csp2-worker-none.js", "realm-connect-blocked")
+# the blocked worker answers "fetch-blocked"; the page
+# leg above expects fetch-ok, so invert for page 2
+CSP2_WORKER2_PAGE = CSP2_WORKER2_PAGE.replace(
+    'e.data === "fetch-ok"', 'e.data === "fetch-blocked"')
+CSP2_WORKER_OK_JS = """importScripts("/wgate-lib.js");
+onmessage = function () {
+  fetch("/csp-data.txt").then(function (r) {
+    postMessage(r.status === 200 && self.__wgateLib === 7
+      ? "fetch-ok" : "fetch-status-" + r.status);
+  }).catch(function () {
+    postMessage("fetch-blocked");
+  });
+};
+"""
+CSP2_WORKER_NONE_JS = """onmessage = function () {
+  fetch("/csp-data.txt").then(function (r) {
+    postMessage("fetch-ok");
+  }).catch(function () {
+    postMessage("fetch-blocked");
+  });
+};
+"""
+
+CSP2_SW_PAGE = _csp2_page(
+    "CSP2 SW Realm", "CSP2SW", "<p>sw</p>", """
+async function main() {
+  await navigator.serviceWorker
+    .register("/csp2-sw/sw.js");
+  var t0 = Date.now();
+  while (!navigator.serviceWorker.controller &&
+         Date.now() - t0 < 8000)
+    await new Promise(function (r) {
+      setTimeout(r, 100);
+    });
+  var ctl = !!navigator.serviceWorker.controller;
+  var ok = leg("controller", ctl);
+  var r = await fetch("/csp2-sw/data");
+  var t = await r.text();
+  ok = leg("sw-realm-connect",
+           t.indexOf("sw-csp-blocked") >= 0, t) && ok;
+  finish(ok);
+}
+main().catch(function (e) {
+  leg("sw-exc", false, e && e.message ? e.message : "");
+  finish(false);
+});
+""")
+CSP2_SW_JS = """self.addEventListener("install", function (e) {
+  e.waitUntil(self.skipWaiting());
+});
+self.addEventListener("activate", function (e) {
+  e.waitUntil(self.clients.claim());
+});
+self.addEventListener("fetch", function (e) {
+  if (e.request.url.indexOf("/csp2-sw/data") >= 0) {
+    e.respondWith(
+      fetch("/csp-data.txt").then(function (r) {
+        return new Response("sw-fetch-ran");
+      }).catch(function () {
+        return new Response("sw-csp-blocked");
+      }));
+  }
+});
+"""
+
+CSP2_HEADERS = {
+    "/csp2-hash.html": (
+        "Content-Security-Policy",
+        "script-src "
+        "'sha384-gXeL3wXPqc+eGI2xTd0pgzLPtfw2D04LpGCjMOaChOgTvmmISuiCiwnR93mQlNsX' "
+        "'sha512-XGJpg2J1EpRuMDKh+hoODoOEsUj6ENtLbfhdBeu/hO//QZe08TaaWeCYl3S+uqMjO80yLaTJxCd5IuXOBrDUNA==' "
+        "'nonce-hmain'; "
+        "style-src 'nonce-hstyle' "
+        "'sha384-jSJ7V2MpCtQ0WCLc3NlM6g7LdykpOBREnueE3QRmahbTIYDzFyE6DFnB/EVY7u1/'"),
+    "/csp2-strict.html": (
+        "Content-Security-Policy",
+        "script-src 'strict-dynamic' 'self' "
+        "'unsafe-inline' 'nonce-sd1'; "
+        "style-src 'unsafe-inline'"),
+    "/csp2-handler.html": (
+        "Content-Security-Policy",
+        "script-src 'unsafe-hashes' "
+        "'sha256-S9gdTvj5X4yhKH5SOHzSSL0WCgOKedKbAdx9VxTMGvY=' "
+        "'sha256-UxNYzBg1HH1+eFIqQ6j6yG+bLERMODYyxaH4ppJRagY=' "
+        "'nonce-h1'; style-src 'unsafe-inline'"),
+    "/csp2-handler2.html": (
+        "Content-Security-Policy",
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'"),
+    "/csp2-handler3.html": (
+        "Content-Security-Policy",
+        "script-src 'self' 'nonce-h3'; "
+        "style-src 'unsafe-inline'"),
+    "/csp2-object.html": (
+        "Content-Security-Policy",
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "object-src 'none'"),
+    "/csp2-object-ok.html": (
+        "Content-Security-Policy",
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "object-src 'self'"),
+    "/csp2-manifest.html": (
+        "Content-Security-Policy",
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "manifest-src 'none'"),
+    "/csp2-manifest-ok.html": (
+        "Content-Security-Policy",
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "manifest-src 'self'"),
+    "/csp2-xfo.html": (
+        "Content-Security-Policy",
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'"),
+    "/csp2-kid.html": (
+        "Content-Security-Policy",
+        "script-src 'unsafe-inline'; "
+        "connect-src 'none'; img-src 'none'; "
+        "style-src 'none'"),
+    "/csp2-worker.html": (
+        "Content-Security-Policy",
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "worker-src 'self'; connect-src 'none'"),
+    "/csp2-worker2.html": (
+        "Content-Security-Policy",
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "worker-src 'self'; connect-src 'self'"),
+    "/csp2-sw/page.html": (
+        "Content-Security-Policy",
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "worker-src 'self'; connect-src 'self'"),
+}
+CSP2_ROUTE_HEADERS = {
+    "/csp2-kid-deny.html": [
+        ("X-Frame-Options", "DENY")],
+    "/csp2-kid-same.html": [
+        ("X-Frame-Options", "SAMEORIGIN")],
+    "/csp2-kid-override.html": [
+        ("Content-Security-Policy",
+         "frame-ancestors http://127.0.0.1:8130"),
+        ("X-Frame-Options", "DENY")],
+}
+# worker/SW script routes served with their own CSP
+# header + JS MIME by a dedicated handler branch
+CSP2_SCRIPT_ROUTES = {
+    "/csp2-worker-ok.js": (
+        CSP2_WORKER_OK_JS, "connect-src 'self'"),
+    "/csp2-worker-none.js": (
+        CSP2_WORKER_NONE_JS, "connect-src 'none'"),
+    "/csp2-sw/sw.js": (
+        CSP2_SW_JS, "connect-src 'none'"),
+}
+
 # CORS-S1 fixtures (source in state/cors-s1/)
 CORS_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>CORS Fixture</title>\n<style>\n  body { font-family: sans-serif; margin: 0; padding: 0; }\n  h1 { font-size: 36px; height: 50px; margin: 0; padding: 0; }\n  #ok { width: 200px; height: 60px;\n        background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  #log { font-size: 28px; }\n</style>\n</head>\n<body>\n<h1>CORS Fixture</h1>\n<div id="ok"></div>\n<div id="log">log</div>\n<script>\nfunction leg(name, ok, detail) {\n  console.log("CORS " + name + "=" + (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nvar X = "http://localhost:8130";\nvar allOk = true;\nvar chain = Promise.resolve();\nfunction step(fn) {\n  chain = chain.then(fn).catch(function (e) {\n    allOk = leg("step-throw", false,\n                e && e.message ? e.message : "" + e) && allOk;\n  });\n}\nfunction expectReject(name, p) {\n  return p.then(function (r) {\n    allOk = leg(name, false,\n                "resolved status=" + r.status) && allOk;\n  }, function (e) {\n    allOk = leg(name, e && e.name === "TypeError",\n                "err=" + (e && e.name)) && allOk;\n  });\n}\n\n/* 1 same-origin: type basic, X-Reply visible,\n   Set-Cookie never script-visible */\nstep(function () {\n  return fetch("/cors-same").then(function (r) {\n    var ok = r.type === "basic" && r.status === 200 &&\n      r.headers.get("x-reply") === "same-hdr" &&\n      r.headers.get("set-cookie") === null;\n    return r.text().then(function (t) {\n      allOk = leg("same", ok && t.indexOf("same-ok") >= 0,\n                  "type=" + r.type + " body=" + t) && allOk;\n    });\n  });\n});\n/* 2 simple cross GET, ACAO * : type cors, X-Reply\n   hidden without expose, content-type visible */\nstep(function () {\n  return fetch(X + "/cors-echo").then(function (r) {\n    var ok = r.type === "cors" && r.status === 200 &&\n      r.headers.get("x-reply") === null &&\n      (r.headers.get("content-type") || "")\n        .indexOf("text/plain") >= 0;\n    return r.text().then(function (t) {\n      allOk = leg("simple-star", ok &&\n          t.indexOf("method=GET") >= 0 &&\n          t.indexOf("origin=http://127.0.0.1:8130") >= 0,\n          "type=" + r.type + " body=" + t) && allOk;\n    });\n  });\n});\n/* 3 expose-headers: X-Reply visible, X-Secret hidden */\nstep(function () {\n  return fetch(X + "/cors-echo-expose").then(function (r) {\n    var ok = r.headers.get("x-reply") === "hello-hdr" &&\n      r.headers.get("x-secret") === null;\n    return r.text().then(function () {\n      allOk = leg("expose", ok,\n                  "x-reply=" + r.headers.get("x-reply")) &&\n              allOk;\n    });\n  });\n});\n/* 4 no ACAO: blocked */\nstep(function () {\n  return expectReject("blocked-none",\n                      fetch(X + "/cors-none"));\n});\n/* 5 ACAO for another origin: blocked */\nstep(function () {\n  return expectReject("blocked-wrong",\n                      fetch(X + "/cors-wrong"));\n});\n/* 6 preflight: PUT + X-Test + JSON content-type */\nstep(function () {\n  return fetch(X + "/cors-pre", {\n    method: "PUT",\n    headers: { "X-Test": "pv1",\n               "Content-Type": "application/json" },\n    body: "{}"\n  }).then(function (r) {\n    return r.text().then(function (t) {\n      allOk = leg("preflight", r.status === 200 &&\n          t.indexOf("method=PUT") >= 0 &&\n          t.indexOf("x-test=pv1") >= 0,\n          "body=" + t) && allOk;\n    });\n  });\n});\n/* 7 preflight answer too narrow: blocked, actual\n   request must never be sent (site log evidence) */\nstep(function () {\n  return expectReject("preflight-narrow",\n    fetch(X + "/cors-pre-narrow", {\n      method: "PUT", headers: { "X-Test": "pv2" },\n      body: "x"\n    }));\n});\n/* 8 preflight redirect: blocked */\nstep(function () {\n  return expectReject("preflight-redir",\n    fetch(X + "/cors-pre-redir", {\n      method: "PUT", headers: { "X-Test": "pv3" },\n      body: "x"\n    }));\n});\n/* 9 preflight cache: second PUT reuses Max-Age */\nstep(function () {\n  var init = { method: "PUT",\n               headers: { "X-Test": "cache1" },\n               body: "x" };\n  return fetch(X + "/cors-pre-cache", init)\n    .then(function (r) { return r.text(); })\n    .then(function (t1) {\n      return fetch(X + "/cors-pre-cache", init)\n        .then(function (r) { return r.text(); })\n        .then(function (t2) {\n          allOk = leg("preflight-cache",\n              t1.indexOf("pre=1") >= 0 &&\n              t2.indexOf("pre=1") >= 0,\n              t1 + " | " + t2) && allOk;\n        });\n    });\n});\n/* 10 credentials include: cookie set then sent,\n   ACAO echo + ACAC, exposed header visible */\nstep(function () {\n  return fetch(X + "/cors-cred",\n               { credentials: "include" })\n    .then(function (r) { return r.text(); })\n    .then(function () {\n      return fetch(X + "/cors-cred",\n                   { credentials: "include" });\n    })\n    .then(function (r) {\n      var xr = r.headers.get("x-reply");\n      return r.text().then(function (t) {\n        allOk = leg("cred-include",\n            t.indexOf("cookie=corsc=cred1") >= 0 &&\n            xr === "cred-hdr",\n            "body=" + t + " x-reply=" + xr) && allOk;\n      });\n    });\n});\n/* 11 credentials include against ACAO * : blocked */\nstep(function () {\n  return expectReject("cred-star",\n    fetch(X + "/cors-cred-star",\n          { credentials: "include" }));\n});\n/* 12 credentials include without ACAC: blocked */\nstep(function () {\n  return expectReject("cred-noacac",\n    fetch(X + "/cors-cred-noacac",\n          { credentials: "include" }));\n});\n/* 13 mode same-origin cross: rejected, no network */\nstep(function () {\n  return expectReject("mode-same-origin",\n    fetch(X + "/cors-mode-so", { mode: "same-origin" }));\n});\n/* 14 mode no-cors: opaque response, honest shape */\nstep(function () {\n  return fetch(X + "/cors-echo", { mode: "no-cors" })\n    .then(function (r) {\n      var ok = r.type === "opaque" && r.status === 0 &&\n        r.ok === false && r.body === null &&\n        r.headers.get("content-type") === null;\n      return r.text().then(function (t) {\n        allOk = leg("no-cors-opaque", ok && t === "",\n                    "type=" + r.type + " status=" +\n                    r.status + " textlen=" + t.length) &&\n                allOk;\n      });\n    });\n});\n/* 15 no-cors non-simple method throws; Request\n   mode/credentials attributes; invalid enums */\nstep(function () {\n  var threw = "", reqOk = false, badMode = "";\n  try {\n    fetch(X + "/cors-echo",\n          { mode: "no-cors", method: "PUT" });\n  } catch (e) { threw = e.name; }\n  var rq = new Request(X + "/cors-echo",\n                       { mode: "no-cors",\n                         credentials: "include" });\n  reqOk = rq.mode === "no-cors" &&\n          rq.credentials === "include";\n  try {\n    new Request(X + "/cors-echo", { mode: "bogus" });\n  } catch (e) { badMode = e.name; }\n  allOk = leg("no-cors-throw",\n              threw === "TypeError" && reqOk &&\n              badMode === "TypeError",\n              threw + "/" + reqOk + "/" + badMode) &&\n          allOk;\n  return expectReject("bad-credentials",\n    fetch(X + "/cors-echo", { credentials: "bogus" }));\n});\n/* 16 forbidden request headers are stripped: the\n   Origin on the wire is the page origin, and no\n   script-set Cookie rides along */\nstep(function () {\n  return fetch(X + "/cors-echo", {\n    headers: { "Origin": "http://evil.example",\n               "Cookie": "evil=1" }\n  }).then(function (r) {\n    return r.text().then(function (t) {\n      allOk = leg("forbidden-strip",\n          t.indexOf("origin=http://127.0.0.1:8130") >= 0 &&\n          t.indexOf("evil") < 0,\n          "body=" + t) && allOk;\n    });\n  });\n});\nchain.then(function () {\n  if (allOk) document.getElementById("ok").className =\n    "good";\n  document.getElementById("log").textContent =\n    "cors done";\n  console.log("CORS done=" + (allOk ? "ok" : "FAIL"));\n});\nconsole.log("CORS ready=ok");\n</script>\n</body>\n</html>\n'
 CORS2_PAGE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>CORS Fixture 2</title>\n<style>\n  body { font-family: sans-serif; margin: 0; padding: 0; }\n  h1 { font-size: 36px; height: 50px; margin: 0; padding: 0; }\n  #ok { width: 200px; height: 60px;\n        background-color: rgb(200, 0, 0); }\n  #ok.good { background-color: rgb(0, 200, 0); }\n  #log { font-size: 28px; }\n</style>\n</head>\n<body>\n<h1>CORS Fixture 2</h1>\n<div id="ok"></div>\n<div id="log">log</div>\n<script>\nfunction leg(name, ok, detail) {\n  console.log("CORS2 " + name + "=" + (ok ? "ok" : "FAIL") +\n              (detail ? " " + detail : ""));\n  return ok;\n}\nvar X = "http://localhost:8130";\nvar allOk = true;\nvar chain = Promise.resolve();\nfunction step(fn) {\n  chain = chain.then(fn).catch(function (e) {\n    allOk = leg("step-throw", false,\n                e && e.message ? e.message : "" + e) && allOk;\n  });\n}\nfunction xhrP(method, url, opts) {\n  opts = opts || {};\n  return new Promise(function (resolve) {\n    var x = new XMLHttpRequest();\n    x.open(method, url);\n    if (opts.wc) x.withCredentials = true;\n    if (opts.headers) {\n      for (var k in opts.headers)\n        x.setRequestHeader(k, opts.headers[k]);\n    }\n    x.onload = function () {\n      resolve({ ok: true, status: x.status,\n                text: x.responseText, xhr: x });\n    };\n    x.onerror = function () {\n      resolve({ ok: false, status: x.status,\n                text: "", xhr: x });\n    };\n    x.send(opts.body || null);\n  });\n}\n\n/* 1 credentials omit same-origin: the same=1 cookie\n   set by cors.html must not ride; default sends it */\nstep(function () {\n  return fetch("/cors-same-echo",\n               { credentials: "omit" })\n    .then(function (r) { return r.text(); })\n    .then(function (t1) {\n      return fetch("/cors-same-echo")\n        .then(function (r) { return r.text(); })\n        .then(function (t2) {\n          allOk = leg("cred-omit",\n              t1.indexOf("same=1") < 0 &&\n              t2.indexOf("same=1") >= 0,\n              t1 + " | " + t2) && allOk;\n        });\n    });\n});\n/* 2 credentials same-origin (default) cross: the\n   localhost cookie must not ride */\nstep(function () {\n  return fetch(X + "/cors-cred").then(function (r) {\n    return r.text().then(function (t) {\n      allOk = leg("cred-same-origin-cross",\n          t.indexOf("corsc=") < 0, "body=" + t) && allOk;\n    });\n  });\n});\n/* 3 XHR simple cross + expose filtering */\nstep(function () {\n  return xhrP("GET", X + "/cors-echo-expose")\n    .then(function (res) {\n      var x = res.xhr;\n      var all = x.getAllResponseHeaders();\n      var ok = res.ok && res.status === 200 &&\n        x.getResponseHeader("x-reply") === "hello-hdr" &&\n        x.getResponseHeader("x-secret") === null &&\n        all.toLowerCase().indexOf("x-secret") < 0 &&\n        all.toLowerCase().indexOf("x-reply") >= 0;\n      allOk = leg("xhr-simple", ok,\n                  "status=" + res.status) && allOk;\n    });\n});\n/* 4 XHR preflight PUT + X-Test */\nstep(function () {\n  return xhrP("PUT", X + "/cors-pre",\n              { headers: { "X-Test": "xhr1" },\n                body: "x" })\n    .then(function (res) {\n      allOk = leg("xhr-preflight", res.ok &&\n          res.text.indexOf("method=PUT") >= 0 &&\n          res.text.indexOf("x-test=xhr1") >= 0,\n          "body=" + res.text) && allOk;\n    });\n});\n/* 5 XHR blocked: onerror, status 0 */\nstep(function () {\n  return xhrP("GET", X + "/cors-none").then(function (res) {\n    allOk = leg("xhr-blocked", !res.ok &&\n                res.status === 0,\n                "ok=" + res.ok + " status=" + res.status) &&\n            allOk;\n  });\n});\n/* 6 XHR withCredentials true sends the cookie */\nstep(function () {\n  return xhrP("GET", X + "/cors-cred", { wc: true })\n    .then(function (res) {\n      allOk = leg("xhr-wc-true", res.ok &&\n          res.text.indexOf("cookie=corsc=cred1") >= 0,\n          "body=" + res.text) && allOk;\n    });\n});\n/* 7 XHR withCredentials false cross: no cookie */\nstep(function () {\n  return xhrP("GET", X + "/cors-cred").then(function (res) {\n    allOk = leg("xhr-wc-false", res.ok &&\n        res.text.indexOf("corsc=") < 0,\n        "body=" + res.text) && allOk;\n  });\n});\n/* 8 redirect same-origin start to cross with ACAO */\nstep(function () {\n  return fetch("/cors-redir-cross").then(function (r) {\n    return r.text().then(function (t) {\n      allOk = leg("redir-cross-ok", r.status === 200 &&\n          r.type === "cors" &&\n          t.indexOf("method=GET") >= 0,\n          "type=" + r.type + " body=" + t) && allOk;\n    });\n  });\n});\n/* 9 redirect same-origin start to cross without ACAO */\nstep(function () {\n  return fetch("/cors-redir-none").then(function (r) {\n    allOk = leg("redir-cross-blocked", false,\n                "resolved " + r.status) && allOk;\n  }, function (e) {\n    allOk = leg("redir-cross-blocked",\n                e && e.name === "TypeError",\n                "err=" + (e && e.name)) && allOk;\n  });\n});\n/* 10 simple POST text/plain: no preflight\n   (site log evidence: no OPTIONS /cors-simple-post) */\nstep(function () {\n  return fetch(X + "/cors-simple-post", {\n    method: "POST",\n    headers: { "Content-Type": "text/plain" },\n    body: "hello"\n  }).then(function (r) {\n    return r.text().then(function (t) {\n      allOk = leg("simple-post", r.status === 200 &&\n          t.indexOf("method=POST") >= 0,\n          "body=" + t) && allOk;\n    });\n  });\n});\n/* 11 POST application/json: preflight first */\nstep(function () {\n  return fetch(X + "/cors-pre-json", {\n    method: "POST",\n    headers: { "Content-Type": "application/json" },\n    body: "{}"\n  }).then(function (r) {\n    return r.text().then(function (t) {\n      allOk = leg("preflight-json", r.status === 200 &&\n          t.indexOf("method=POST") >= 0,\n          "body=" + t) && allOk;\n    });\n  });\n});\nchain.then(function () {\n  if (allOk) document.getElementById("ok").className =\n    "good";\n  document.getElementById("log").textContent =\n    "cors2 done";\n  console.log("CORS2 done=" + (allOk ? "ok" : "FAIL"));\n});\nconsole.log("CORS2 ready=ok");\n</script>\n</body>\n</html>\n'
@@ -50937,6 +51422,670 @@ function runWorker() {
        "console.log(PREFIX + ' ready=ok');"
        if extra else "runWorker();")
 
+
+# ORIGIN-S1 fixtures: origin serialization, cross-origin
+# Location whitelist, document.domain relaxation,
+# opaque origins (sandbox/data:), srcdoc/blob
+# inheritance, storage/cookie partitioning, fetch
+# Origin + referrer, worker/SW realm origin.
+ORIGIN_CHILD_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN Child</title></head><body>
+<p id="msg">origin-child</p>
+<script>
+var tag = (location.search.match(/tag=([a-z0-9]+)/) ||
+           [])[1] || "child";
+function attempt(fn) {
+  try { return { v: fn() }; }
+  catch (e) { return { err: e.name }; }
+}
+var store = attempt(function () {
+  localStorage.setItem("origin-child-" + tag, tag);
+  return localStorage.getItem("origin-child-" + tag);
+});
+var cook = attempt(function () {
+  document.cookie = "origin-c-" + tag + "=1; Path=/";
+  return document.cookie;
+});
+var report = {
+  type: "origin-report", tag: tag,
+  origin: window.origin, locOrigin: location.origin,
+  domain: document.domain, href: location.href,
+  referrer: document.referrer,
+  parentDoc: attempt(function () {
+    return parent.document.title; }),
+  parentLoc: attempt(function () {
+    return parent.location.href; }),
+  store: store, cookie: cook
+};
+parent.postMessage(report, "*");
+window.addEventListener("message", function (e) {
+  if (e.data && e.data.type === "ping")
+    parent.postMessage({ type: "pong", tag: tag,
+                         origin: window.origin }, "*");
+});
+fetch("http://127.0.0.1:8130/origin-echo?from=" + tag,
+      { method: "POST", body: "x" })
+  .then(function (r) { return r.text(); })
+  .then(function (t) {
+    parent.postMessage({ type: "origin-fetch",
+                         tag: tag, text: t }, "*");
+  })
+  .catch(function (e) {
+    parent.postMessage({ type: "origin-fetch",
+                         tag: tag,
+                         text: "ERR " + e.name }, "*");
+  });
+</script></body></html>
+"""
+
+ORIGIN_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN Fixture</title><style>
+body { font-family: sans-serif; margin: 0; }
+h1 { font-size: 36px; height: 50px; margin: 0; }
+iframe { display: block; width: 600px; height: 120px; }
+#ok { width: 200px; height: 60px;
+      background-color: rgb(200, 0, 0); }
+#ok.good { background-color: rgb(0, 200, 0); }
+#log { font-size: 28px; }
+</style></head><body>
+<h1>ORIGIN Fixture</h1>
+<iframe id="same" src="/origin-child.html?tag=same"></iframe>
+<iframe id="cross"
+  src="http://localhost:8130/origin-child.html?tag=cross"></iframe>
+<div id="ok"></div><div id="log">log</div>
+<script>
+var PAGE = "http://127.0.0.1:8130";
+var allOk = true;
+function leg(name, ok, detail) {
+  console.log("ORIGIN " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  if (!ok) allOk = false;
+  return ok;
+}
+function $(id) { return document.getElementById(id); }
+function throwsSec(fn) {
+  try { fn(); return ""; } catch (e) { return e.name; }
+}
+leg("api",
+  window.origin === PAGE &&
+  location.origin === PAGE && self.origin === PAGE &&
+  document.domain === "127.0.0.1" &&
+  document.URL.indexOf("/origin.html") > 0 &&
+  location.host === "127.0.0.1:8130" &&
+  location.hostname === "127.0.0.1" &&
+  location.port === "8130" && location.hash === "" &&
+  document.referrer === "",
+  "origin=" + window.origin + " dom=" + document.domain +
+  " url=" + document.URL + " host=" + location.host +
+  " hn=" + location.hostname + " port=" + location.port +
+  " hash=" + JSON.stringify(location.hash) +
+  " ref=" + JSON.stringify(document.referrer) +
+  " self=" + self.origin);
+leg("url-origin",
+  new URL("http://EXAMPLE.com:80/p").origin ===
+    "http://example.com" &&
+  new URL("https://user:pass@Example.com:443/p").origin ===
+    "https://example.com" &&
+  new URL("http://example.com:8080/p").origin ===
+    "http://example.com:8080" &&
+  new URL("file:///tmp/x").origin === "null" &&
+  new URL("data:text/html,hi").origin === "null" &&
+  new URL("about:blank").origin === "null" &&
+  new URL("blob:http://example.com:8080/abc").origin ===
+    "http://example.com:8080" &&
+  new URL("ws://example.com:80/s").origin ===
+    "ws://example.com" &&
+  new URL("http://m\u00fcnchen.example/").origin ===
+    "http://xn--mnchen-3ya.example",
+  "idn=" + new URL("http://m\u00fcnchen.example/").origin);
+leg("domain-throw",
+  throwsSec(function () {
+    document.domain = "0.0.1"; }) === "SecurityError" &&
+  throwsSec(function () {
+    document.domain = "localhost"; }) ===
+    "SecurityError" &&
+  throwsSec(function () {
+    document.domain = ""; }) === "SecurityError" &&
+  document.domain === "127.0.0.1");
+
+var reports = {}, fetches = {}, pongs = {};
+var crossNavDone = false;
+window.addEventListener("message", function (e) {
+  var d = e.data || {};
+  if (d.type === "origin-report") {
+    d._eventOrigin = e.origin;
+    reports[d.tag] = d;
+    if (d.tag === "crossnav") crossNavDone = true;
+  } else if (d.type === "origin-fetch") {
+    fetches[d.tag] = d.text;
+  } else if (d.type === "pong") {
+    pongs[d.tag] = (pongs[d.tag] || 0) + 1;
+    pongs[d.tag + "Origin"] = e.origin;
+  } else if (d.type === "origin-worker") {
+    reports.worker = d;
+  } else if (d.type === "origin-blob-worker") {
+    reports.blobWorker = d;
+  }
+});
+if (navigator.serviceWorker) {
+  navigator.serviceWorker.addEventListener("message",
+    function (e) {
+      if (e.data && e.data.type === "origin-sw")
+        reports.sw = e.data;
+    });
+  navigator.serviceWorker.register("/origin-sw/sw.js",
+      { scope: "/origin-sw/" })
+    .then(function (reg) {
+      function ping(w) {
+        if (w) w.postMessage({ type: "ping" });
+      }
+      if (reg.active) ping(reg.active);
+      var w = reg.installing || reg.waiting;
+      if (w) w.addEventListener("statechange",
+        function () {
+          if (w.state === "activated") ping(w);
+        });
+    })
+    .catch(function (e) {
+      reports.sw = { type: "origin-sw",
+                     origin: "ERR " + e.name + " " +
+                             (e.message || "") };
+    });
+}
+var worker = new Worker("/origin-worker.js");
+worker.onmessage = function (e) {
+  reports.worker = e.data;
+};
+var blobWorkerUrl = URL.createObjectURL(new Blob(
+  ["postMessage({type:'origin-blob-worker'," +
+   "origin:self.origin,loc:location.origin," +
+   "href:location.href});"],
+  { type: "text/javascript" }));
+var blobWorker = new Worker(blobWorkerUrl);
+blobWorker.onmessage = function (e) {
+  reports.blobWorker = e.data;
+};
+leg("blob-worker-url",
+  blobWorkerUrl.indexOf("blob:" + PAGE + "/") === 0 &&
+  new URL(blobWorkerUrl).origin === PAGE,
+  blobWorkerUrl);
+leg("cross-blob-worker-throw",
+  throwsSec(function () {
+    new Worker("blob:http://localhost:8130/" +
+               "alexphone-blob-999");
+  }) === "SecurityError");
+
+function reporter(tag) {
+  return "<p>" + tag + "</p><script>" +
+    "function attempt(fn){try{return{v:fn()};}" +
+    "catch(e){return{err:e.name};}}" +
+    "var store=attempt(function(){" +
+    "localStorage.setItem('origin-child-" + tag + "','" +
+    tag + "');" +
+    "return localStorage.getItem('origin-child-" +
+    tag + "');});" +
+    "var cook=attempt(function(){" +
+    "document.cookie='origin-c-" + tag + "=1; Path=/';" +
+    "return document.cookie;});" +
+    "parent.postMessage({type:'origin-report',tag:'" +
+    tag + "',origin:window.origin," +
+    "locOrigin:location.origin,domain:document.domain," +
+    "href:location.href,referrer:document.referrer," +
+    "parentDoc:attempt(function(){" +
+    "return parent.document.title;})," +
+    "parentLoc:attempt(function(){" +
+    "return parent.location.href;})," +
+    "store:store,cookie:cook},'*');" +
+    "window.addEventListener('message',function(e){" +
+    "if(e.data&&e.data.type==='ping')" +
+    "parent.postMessage({type:'pong',tag:'" + tag +
+    "',origin:window.origin},'*');});" +
+    "fetch('http://127.0.0.1:8130/origin-echo?from=" +
+    tag + "',{method:'POST',body:'x'})" +
+    ".then(function(r){return r.text();})" +
+    ".then(function(t){parent.postMessage(" +
+    "{type:'origin-fetch',tag:'" + tag +
+    "',text:t},'*');})" +
+    ".catch(function(e){parent.postMessage(" +
+    "{type:'origin-fetch',tag:'" + tag +
+    "',text:'ERR '+e.name},'*');});" +
+    "<\/script>";
+}
+function addFrame(id, setup) {
+  var f = document.createElement("iframe");
+  f.id = id;
+  setup(f);
+  document.body.appendChild(f);
+  return f;
+}
+var srcdocF = addFrame("srcdoc", function (f) {
+  f.srcdoc = reporter("srcdoc");
+});
+var dataF = addFrame("dataf", function (f) {
+  f.src = "data:text/html," +
+          encodeURIComponent(reporter("data"));
+});
+var sbF = addFrame("sbopaque", function (f) {
+  f.setAttribute("sandbox", "allow-scripts");
+  f.srcdoc = reporter("sbopaque");
+});
+var sbSameF = addFrame("sbsame", function (f) {
+  f.setAttribute("sandbox",
+                 "allow-scripts allow-same-origin");
+  f.srcdoc = reporter("sbsame");
+});
+var blobUrl = URL.createObjectURL(new Blob(
+  [reporter("blob")], { type: "text/html" }));
+var blobF = addFrame("blobf", function (f) {
+  f.src = blobUrl;
+});
+var blankF = addFrame("blank", function (f) {});
+leg("blob-url",
+  blobUrl.indexOf("blob:" + PAGE + "/") === 0 &&
+  new URL(blobUrl).origin === PAGE, blobUrl);
+
+var parentFetch = "";
+fetch("http://localhost:8130/origin-echo?from=parent",
+      { method: "POST", body: "x" })
+  .then(function (r) { return r.text(); })
+  .then(function (t) { parentFetch = t; });
+
+var tries = 0, pinged = false, naved = false;
+var iv = setInterval(function () {
+  tries++;
+  var ready = reports.same && reports.cross &&
+    reports.srcdoc && reports.data &&
+    reports.sbopaque && reports.sbsame &&
+    reports.blob && reports.worker &&
+    reports.blobWorker && reports.sw && parentFetch &&
+    fetches.same && fetches.cross && fetches.srcdoc &&
+    fetches.data && fetches.sbopaque && fetches.blob;
+  if (ready && !pinged) {
+    pinged = true;
+    $("same").contentWindow.postMessage(
+      { type: "ping" }, "/");
+    $("cross").contentWindow.postMessage(
+      { type: "ping" }, "http://localhost:8130");
+    $("cross").contentWindow.postMessage(
+      { type: "ping" }, PAGE);
+    sbF.contentWindow.postMessage(
+      { type: "ping" }, "null");
+    sbF.contentWindow.postMessage(
+      { type: "ping" }, PAGE);
+    return;
+  }
+  if (pinged && !naved && pongs.same && pongs.cross &&
+      pongs.sbopaque) {
+    naved = true;
+    /* cross-origin location: reads + assign throw,
+       href setter navigates */
+    var cw = $("cross").contentWindow;
+    leg("cross-location",
+      throwsSec(function () {
+        return cw.location.href; }) ===
+        "SecurityError" &&
+      throwsSec(function () {
+        return cw.location.origin; }) ===
+        "SecurityError" &&
+      throwsSec(function () { return cw.origin; }) ===
+        "SecurityError" &&
+      throwsSec(function () {
+        cw.location.assign(
+          "http://localhost:8130/origin-child.html" +
+          "?tag=badnav"); }) === "SecurityError" &&
+      $("cross").contentDocument === null);
+    cw.location.href =
+      "http://localhost:8130/origin-child.html" +
+      "?tag=crossnav";
+    return;
+  }
+  if (!(ready && crossNavDone) && tries <= 60) return;
+  clearInterval(iv);
+  var same = reports.same || {}, cross = reports.cross || {};
+  var sd = reports.srcdoc || {}, da = reports.data || {};
+  var sb = reports.sbopaque || {}, sbs = reports.sbsame || {};
+  var bl = reports.blob || {};
+  leg("same-report",
+    same.origin === PAGE && same.locOrigin === PAGE &&
+    same.domain === "127.0.0.1" &&
+    same._eventOrigin === PAGE &&
+    same.parentDoc && same.parentDoc.v ===
+      "ORIGIN Fixture" &&
+    same.referrer.indexOf("/origin.html") > 0,
+    JSON.stringify(same));
+  leg("cross-report",
+    cross.origin === "http://localhost:8130" &&
+    cross.domain === "localhost" &&
+    cross._eventOrigin === "http://localhost:8130" &&
+    cross.parentDoc && cross.parentDoc.err ===
+      "SecurityError" &&
+    cross.parentLoc && cross.parentLoc.err ===
+      "SecurityError" &&
+    cross.referrer === PAGE + "/",
+    JSON.stringify(cross));
+  leg("srcdoc-report",
+    sd.origin === PAGE && sd.href === "about:srcdoc" &&
+    sd.domain === "127.0.0.1" &&
+    sd._eventOrigin === PAGE &&
+    !!srcdocF.contentDocument,
+    JSON.stringify(sd));
+  leg("data-report",
+    da.origin === "null" && da.locOrigin === "null" &&
+    da.domain === "" && da._eventOrigin === "null" &&
+    dataF.contentDocument === null &&
+    da.store && da.store.err === "SecurityError" &&
+    da.cookie && da.cookie.err === "SecurityError",
+    JSON.stringify(da));
+  leg("sandbox-opaque-report",
+    sb.origin === "null" && sb.domain === "" &&
+    sb._eventOrigin === "null" &&
+    sbF.contentDocument === null &&
+    sb.store && sb.store.err === "SecurityError" &&
+    sb.cookie && sb.cookie.err === "SecurityError" &&
+    throwsSec(function () {
+      return sbF.contentWindow.location.href; }) ===
+      "SecurityError",
+    JSON.stringify(sb));
+  leg("sandbox-same-report",
+    sbs.origin === PAGE && !!sbSameF.contentDocument,
+    JSON.stringify(sbs));
+  leg("blob-report",
+    bl.origin === PAGE && bl._eventOrigin === PAGE &&
+    !!blobF.contentDocument,
+    JSON.stringify(bl));
+  leg("blank-inherit",
+    blankF.contentWindow.origin === PAGE &&
+    blankF.contentWindow.location.href ===
+      "about:blank" &&
+    blankF.contentDocument.domain === "127.0.0.1");
+  leg("storage-partition",
+    localStorage.getItem("origin-child-same") ===
+      "same" &&
+    localStorage.getItem("origin-child-srcdoc") ===
+      "srcdoc" &&
+    localStorage.getItem("origin-child-cross") ===
+      null &&
+    cross.store && cross.store.v === "cross",
+    "parent-k=" +
+      localStorage.getItem("origin-child-same"));
+  leg("cookie-partition",
+    document.cookie.indexOf("origin-c-same=1") >= 0 &&
+    document.cookie.indexOf("origin-c-srcdoc=1") >= 0 &&
+    document.cookie.indexOf("origin-c-cross=1") < 0 &&
+    cross.cookie &&
+    (cross.cookie.v || "").indexOf(
+      "origin-c-cross=1") >= 0,
+    "cookie=" + document.cookie);
+  leg("postmessage-target",
+    pongs.same === 1 && pongs.cross === 1 &&
+    pongs.sbopaque === 1 &&
+    pongs.crossOrigin === "http://localhost:8130" &&
+    pongs.sbopaqueOrigin === "null",
+    JSON.stringify(pongs));
+  leg("fetch-origin",
+    parentFetch.indexOf("origin=" + PAGE + " ") >= 0 &&
+    (fetches.same || "").indexOf(
+      "origin=" + PAGE + " ") >= 0 &&
+    (fetches.cross || "").indexOf(
+      "origin=http://localhost:8130 ") >= 0 &&
+    (fetches.srcdoc || "").indexOf(
+      "origin=" + PAGE + " ") >= 0 &&
+    (fetches.data || "").indexOf("origin=null ") >= 0 &&
+    (fetches.sbopaque || "").indexOf(
+      "origin=null ") >= 0 &&
+    (fetches.blob || "").indexOf(
+      "origin=" + PAGE + " ") >= 0,
+    "parent=" + parentFetch + " sb=" +
+      fetches.sbopaque);
+  leg("fetch-referrer",
+    (fetches.cross || "").indexOf(
+      "referer=http://localhost:8130/ ") >= 0 &&
+    (fetches.srcdoc || "").indexOf(
+      "referer=" + PAGE + "/origin.html ") >= 0 &&
+    (fetches.data || "").indexOf("referer=- ") >= 0 &&
+    (fetches.sbopaque || "").indexOf(
+      "referer=- ") >= 0,
+    "cross=" + fetches.cross + " sd=" +
+      fetches.srcdoc);
+  var wk = reports.worker || {}, bw = reports.blobWorker || {};
+  var sw = reports.sw || {};
+  leg("worker-origin",
+    wk.origin === PAGE && wk.loc === PAGE,
+    JSON.stringify(wk));
+  leg("blob-worker-origin",
+    bw.origin === PAGE && bw.loc === PAGE,
+    JSON.stringify(bw));
+  leg("sw-origin",
+    sw.origin === PAGE && sw.loc === PAGE &&
+    (sw.scope || "").indexOf("/origin-sw/") > 0,
+    JSON.stringify(sw));
+  if (allOk) $("ok").className = "good";
+  $("log").textContent = "origin done";
+  console.log("ORIGIN done=" + (allOk ? "ok" : "FAIL"));
+}, 250);
+console.log("ORIGIN ready=ok");
+</script></body></html>
+"""
+
+ORIGIN_WORKER_JS = r"""
+postMessage({ type: "origin-worker", origin: self.origin,
+              loc: location.origin, href: location.href });
+"""
+
+ORIGIN_SW_JS = r"""
+self.addEventListener("install", function (e) {
+  e.waitUntil(self.skipWaiting());
+});
+self.addEventListener("activate", function (e) {
+  e.waitUntil(self.clients.claim());
+});
+self.addEventListener("message", function (e) {
+  if (e.data && e.data.type === "ping" && e.source)
+    e.source.postMessage({
+      type: "origin-sw", origin: self.origin,
+      loc: location.origin,
+      scope: self.registration.scope });
+});
+"""
+
+ORIGIN_DOMAIN_CHILD_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN Domain Child</title></head><body>
+<p id="msg">domain-child</p>
+<script>
+parent.postMessage({ type: "dom-ready",
+                     origin: window.origin,
+                     domain: document.domain }, "*");
+window.addEventListener("message", function (e) {
+  var d = e.data || {};
+  if (d.type === "relax") {
+    var err = "";
+    try { document.domain = "test"; }
+    catch (x) { err = x.name; }
+    document.domain = "origin.test";
+    parent.postMessage({ type: "dom-relaxed",
+                         origin: window.origin,
+                         domain: document.domain,
+                         badErr: err },
+                       "http://origin.test");
+  } else if (d.type === "ping") {
+    parent.postMessage({ type: "dom-pong",
+                         origin: window.origin },
+                       "http://origin.test");
+  }
+});
+</script></body></html>
+"""
+
+ORIGIN_DOMAIN_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN Domain</title><style>
+body { font-family: sans-serif; margin: 0; }
+h1 { font-size: 36px; height: 50px; margin: 0; }
+iframe { display: block; width: 600px; height: 140px; }
+#ok { width: 200px; height: 60px;
+      background-color: rgb(200, 0, 0); }
+#ok.good { background-color: rgb(0, 200, 0); }
+#log { font-size: 28px; }
+</style></head><body>
+<h1>ORIGIN Domain</h1>
+<iframe id="kid"
+  src="http://b.origin.test:8130/origin-domain-child.html"></iframe>
+<div id="ok"></div><div id="log">log</div>
+<script>
+var allOk = true;
+function leg(name, ok, detail) {
+  console.log("ORIGINDOM " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  if (!ok) allOk = false;
+  return ok;
+}
+function throwsSec(fn) {
+  try { fn(); return ""; } catch (e) { return e.name; }
+}
+var kid = document.getElementById("kid");
+var stage = 0;
+window.addEventListener("message", function (e) {
+  var d = e.data || {};
+  if (d.type === "dom-ready" && stage === 0) {
+    stage = 1;
+    leg("pre-relax",
+      window.origin === "http://a.origin.test:8130" &&
+      document.domain === "a.origin.test" &&
+      d.origin === "http://b.origin.test:8130" &&
+      e.origin === "http://b.origin.test:8130" &&
+      kid.contentDocument === null &&
+      throwsSec(function () {
+        return kid.contentWindow.location.href; }) ===
+        "SecurityError",
+      "origin=" + window.origin);
+    leg("domain-set",
+      throwsSec(function () {
+        document.domain = "other.test"; }) ===
+        "SecurityError" &&
+      throwsSec(function () {
+        document.domain = "test"; }) ===
+        "SecurityError");
+    document.domain = "origin.test";
+    leg("domain-relaxed-self",
+      document.domain === "origin.test" &&
+      window.origin === "http://origin.test" &&
+      location.origin === "http://origin.test" &&
+      throwsSec(function () {
+        document.domain = "a.origin.test"; }) ===
+        "SecurityError");
+    kid.contentWindow.postMessage({ type: "relax" },
+                                  "*");
+  } else if (d.type === "dom-relaxed" && stage === 1) {
+    stage = 2;
+    leg("relaxed-access",
+      e.origin === "http://origin.test" &&
+      d.origin === "http://origin.test" &&
+      d.badErr === "SecurityError" &&
+      !!kid.contentDocument &&
+      kid.contentDocument.title ===
+        "ORIGIN Domain Child" &&
+      kid.contentWindow.origin ===
+        "http://origin.test" &&
+      kid.contentWindow.location.href.indexOf(
+        "b.origin.test") > 0,
+      "ev=" + e.origin);
+    kid.contentWindow.postMessage({ type: "ping" },
+                                  "http://origin.test");
+    kid.contentWindow.postMessage({ type: "ping" },
+                                  "http://a.origin.test:8130");
+  } else if (d.type === "dom-pong" && stage === 2) {
+    stage = 3;
+    setTimeout(function () {
+      leg("relaxed-postmessage",
+        e.origin === "http://origin.test");
+      if (allOk)
+        document.getElementById("ok").className =
+          "good";
+      document.getElementById("log").textContent =
+        "domain done";
+      console.log("ORIGINDOM done=" +
+                  (allOk ? "ok" : "FAIL"));
+    }, 600);
+  }
+});
+console.log("ORIGINDOM ready=ok");
+</script></body></html>
+"""
+
+ORIGIN_IP_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN IP</title><style>
+#ok { width: 200px; height: 60px;
+      background-color: rgb(200, 0, 0); }
+#ok.good { background-color: rgb(0, 200, 0); }
+</style></head><body>
+<h1>ORIGIN IP</h1><div id="ok"></div>
+<script>
+var ok = true;
+try { document.domain = "127.0.0.1"; }
+catch (e) { ok = false; }
+ok = ok && document.domain === "127.0.0.1" &&
+     window.origin === "http://127.0.0.1" &&
+     location.origin === "http://127.0.0.1";
+console.log("ORIGINIP exact=" + (ok ? "ok" : "FAIL") +
+            " origin=" + window.origin);
+if (ok) document.getElementById("ok").className = "good";
+console.log("ORIGINIP done=" + (ok ? "ok" : "FAIL"));
+</script></body></html>
+"""
+
+ORIGIN_DEMO_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN Demo</title><style>
+body { font-family: sans-serif; margin: 0; }
+h1 { font-size: 44px; height: 70px; margin: 0;
+     background-color: rgb(60, 60, 60);
+     color: rgb(255,255,255); }
+#try { display: block; width: 700px; height: 140px;
+       font-size: 40px; background-color: rgb(200, 90, 0);
+       color: rgb(255,255,255); }
+iframe { display: block; width: 600px; height: 120px; }
+#log { font-size: 34px; height: 300px;
+       background-color: rgb(255, 245, 200); }
+#ok { width: 240px; height: 80px;
+      background-color: rgb(200, 0, 0); }
+#ok.good { background-color: rgb(0, 200, 0); }
+</style></head><body>
+<h1>ORIGIN Demo</h1>
+<button id="try">Check origins</button>
+<iframe id="cross"
+  src="http://localhost:8130/origin-child.html?tag=demo"></iframe>
+<div id="log">page origin http://127.0.0.1:8130</div>
+<div id="ok"></div>
+<script>
+document.getElementById("try").addEventListener(
+  "click", function () {
+    var lines = [];
+    lines.push("window.origin " + window.origin);
+    try {
+      void document.getElementById("cross")
+        .contentWindow.location.href;
+      lines.push("cross href readable (bad)");
+    } catch (e) {
+      lines.push("cross href " + e.name);
+    }
+    var u = URL.createObjectURL(new Blob(["x"]));
+    lines.push("blob " + new URL(u).origin);
+    lines.push("domain " + document.domain);
+    document.getElementById("log").textContent =
+      lines.join(" | ");
+    document.getElementById("ok").className = "good";
+    console.log("DEMO origin=ok " + lines.join("; "));
+  });
+console.log("DEMO ready=ok");
+</script></body></html>
+"""
+
 WGATE_PAGE = _wgate_page("WGATE Fixture", "WGATE",
                          "/wgate-worker.js", "main")
 WGATE_CSP_PAGE = _wgate_page("WGATE CSP", "WGATECSP",
@@ -51104,6 +52253,482 @@ main().catch(function (e) {
 </body></html>
 """
 
+# RESIDUAL-S2 fixture pages (COOPCOEP/IFRAME residual
+# closure): font/SW gates, target-COOP probe, nav
+# severing, credentialless CORP exemption, SAB
+# prototype, Atomics.wait blocking; style isolation,
+# nested frames, child timer/fetch context, lazy,
+# referrerpolicy/allow, button submit, clip/scroll.
+XISO2_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>XISO Residual</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #log { font-size: 28px; }
+  @font-face { font-family: F1;
+    src: url(http://localhost:8130/xiso-font.woff2); }
+  @font-face { font-family: F2;
+    src: url(http://localhost:8130/xiso-font-corp.woff2); }
+  @font-face { font-family: F3;
+    src: url(http://localhost:8130/xiso-font-acao.woff2); }
+  @font-face { font-family: F4;
+    src: url(/xiso-font.woff2); }
+</style></head><body>
+<h1>XISO Residual</h1><div id="ok"></div>
+<div id="log">log</div>
+<script>
+function leg(name, ok, detail) {
+  console.log("XISO2 " + name + "=" + (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var ok = true;
+ok = leg("isolated",
+  window.crossOriginIsolated === true) && ok;
+try {
+  var sab = new SharedArrayBuffer(16);
+  var ia = new Int32Array(sab);
+  ia[0] = 5; ia[1] = 6;
+  var sl = sab.slice(4, 8);
+  var protoOk =
+    sab instanceof SharedArrayBuffer &&
+    !(sab instanceof ArrayBuffer) &&
+    Object.getPrototypeOf(SharedArrayBuffer.prototype) ===
+      Object.prototype &&
+    sab.byteLength === 16 &&
+    sab.maxByteLength === 16 &&
+    sab.growable === false &&
+    Object.prototype.toString.call(sab) ===
+      "[object SharedArrayBuffer]" &&
+    sl instanceof SharedArrayBuffer &&
+    sl.byteLength === 4 &&
+    new Int32Array(sl)[0] === 6 &&
+    typeof sab.transfer === "undefined";
+  ok = leg("sab-proto", protoOk,
+    Object.prototype.toString.call(sab)) && ok;
+  var t0 = Date.now();
+  var r = Atomics.wait(ia, 0, 5, 60);
+  var el = Date.now() - t0;
+  ok = leg("atomics-wait-block",
+    r === "timed-out" && el >= 40,
+    r + " elapsed=" + el) && ok;
+} catch (e) {
+  ok = leg("sab-proto", false, "" + e) && ok;
+}
+var chain = Promise.resolve();
+chain = chain.then(function () {
+  return navigator.serviceWorker.register(
+    "/xiso-sw2.js", { scope: "/" });
+}).then(function (reg) {
+  ok = leg("sw-register", !!reg) && ok;
+  return reg.update().then(function () {
+    ok = leg("sw-update", true) && ok;
+    return reg.unregister();
+  });
+}).catch(function (e) {
+  ok = leg("sw-register", false, "" + e) && ok;
+});
+chain.then(function () {
+  setTimeout(function () {
+    if (ok) document.getElementById("ok").className = "good";
+    document.getElementById("log").textContent = "xiso2 done";
+    console.log("XISO2 done=" + (ok ? "ok" : "FAIL"));
+  }, 800);
+});
+</script></body></html>
+"""
+XISO3_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>XISO Target</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+</style></head><body>
+<h1>XISO Target</h1><div id="ok"></div>
+<script>
+function leg(name, ok, detail) {
+  console.log("XISO3 " + name + "=" + (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var X = "http://localhost:8130";
+var ok = true;
+var p1 = window.open(X + "/xiso-child.html", "_blank");
+ok = leg("plain-kept", !!p1 && p1.opener === window) && ok;
+var p2 = window.open(X + "/xiso-child-coop.html", "_blank");
+ok = leg("target-coop-severed",
+  !!p2 && p2.opener === null) && ok;
+var p3 = window.open(X + "/xiso-child.html", "_blank");
+var keptBefore = !!p3 && p3.opener === window;
+if (p3) p3.location.href = X + "/xiso-child-coop.html";
+ok = leg("nav-target-severed",
+  keptBefore && p3.opener === null) && ok;
+if (ok) document.getElementById("ok").className = "good";
+console.log("XISO3 done=" + (ok ? "ok" : "FAIL"));
+</script></body></html>
+"""
+XISO3B_PAGE = XISO3_PAGE.replace("XISO Target",
+                                 "XISO Target AllowPop")
+XISO_NAV_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>XISO Nav</title></head><body>
+<h1>XISO Nav</h1>
+<script>
+console.log("XISONAV opener-null=" +
+  (window.opener === null ? "ok" : "FAIL"));
+console.log("XISONAV done=ok");
+</script></body></html>
+"""
+XISO_CRED2_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>XISO Cred2</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  img { width: 40px; height: 40px; }
+  iframe { display: block; width: 600px; height: 90px; }
+</style></head><body>
+<h1>XISO Cred2</h1><div id="ok"></div>
+<img src="http://localhost:8130/xiso-img-corp-so.png">
+<iframe id="fr"
+  src="http://localhost:8130/xiso-child-corp-so.html">
+</iframe>
+<script>
+function leg(name, ok, detail) {
+  console.log("XISOC2 " + name + "=" + (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var X = "http://localhost:8130";
+var ok = true;
+var frameMsg = false;
+window.addEventListener("message", function (e) {
+  if (e.data && e.data.type === "corp-so-hello")
+    frameMsg = true;
+});
+ok = leg("isolated",
+  window.crossOriginIsolated === true) && ok;
+fetch(X + "/xiso-fetch-corp-so", { mode: "no-cors" })
+  .then(function (r) {
+    ok = leg("fetch-corp-exempt",
+             r.type === "opaque", r.type) && ok;
+  }, function (e) {
+    ok = leg("fetch-corp-exempt", false,
+             "" + (e && e.name)) && ok;
+  })
+  .then(function () {
+    return new Promise(function (res) {
+      setTimeout(res, 900);
+    });
+  })
+  .then(function () {
+    ok = leg("frame-corp-exempt", frameMsg) && ok;
+    if (ok) document.getElementById("ok").className = "good";
+    console.log("XISOC2 done=" + (ok ? "ok" : "FAIL"));
+  });
+</script></body></html>
+"""
+XISO_CHILD_CORPSO_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>XISO Child CorpSO</title></head><body>
+<p>corp-so child</p>
+<script>
+parent.postMessage({ type: "corp-so-hello" }, "*");
+</script></body></html>
+"""
+IFRAME2_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Residual</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; }
+  iframe { display: block; width: 640px; height: 120px;
+           margin: 0; padding: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  .iso { color: rgb(255, 0, 0); }
+  .ponly { color: rgb(0, 180, 0); }
+</style></head><body>
+<h1>IFRAME Residual</h1>
+<div id="piso" class="iso">parent iso</div>
+<div id="pconly" class="conly">parent conly</div>
+<iframe id="iso" srcdoc="&lt;style&gt;.iso{color:rgb(0,0,255)} .conly{color:rgb(180,0,180)}&lt;/style&gt;&lt;div id='ciso' class='iso'&gt;child iso&lt;/div&gt;&lt;div id='cponly' class='ponly'&gt;child ponly&lt;/div&gt;&lt;div id='cconly' class='conly'&gt;child conly&lt;/div&gt;"></iframe>
+<iframe id="nest" src="/iframe-nest.html"></iframe>
+<iframe id="ctx"
+  src="http://localhost:8130/iframe-ctx.html"></iframe>
+<iframe id="pp" allow="camera 'none'; geolocation"
+  src="/iframe-pp.html"></iframe>
+<iframe id="ref" referrerpolicy="no-referrer"
+  src="/iframe-ref.html"></iframe>
+<iframe id="refo" referrerpolicy="origin"
+  src="/iframe-ref.html"></iframe>
+<div id="ok"></div><div id="log">log</div>
+<script>
+function leg(name, ok, detail) {
+  console.log("IFRAME2 " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+function $(id) { return document.getElementById(id); }
+var ok = true;
+var got = {};
+window.addEventListener("message", function (e) {
+  var d = e.data || {};
+  if (d.type) got[d.type] = d;
+});
+function col(el) {
+  try { return getComputedStyle(el).color; }
+  catch (e) { return "" + e; }
+}
+var tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  var nestWin = $("nest").contentWindow;
+  var ready = got["ctx-timer"] && got["nest-relay"] &&
+    nestWin && nestWin.length === 1 &&
+    $("pp").contentWindow.__pp &&
+    $("ref").contentWindow.__ref !== undefined &&
+    $("refo").contentWindow.__ref !== undefined;
+  if (!ready && tries <= 50) return;
+  clearInterval(iv);
+  var isoDoc = $("iso").contentDocument;
+  var pc = col($("piso"));
+  var cc = isoDoc ? col(isoDoc.getElementById("ciso")) : "";
+  var cp = isoDoc ? col(isoDoc.getElementById("cponly")) : "";
+  var pco = col($("pconly"));
+  ok = leg("style-iso",
+    pc.indexOf("255") >= 0 && cc.indexOf("255") >= 0 &&
+    cc !== pc && cp.indexOf("180") < 0 &&
+    pco.indexOf("180") < 0,
+    pc + "|" + cc + "|" + cp + "|" + pco) && ok;
+  var nest2Win = nestWin && nestWin.frames[0];
+  ok = leg("nested",
+    !!nest2Win && nestWin.length === 1 &&
+    nest2Win.parent === nestWin &&
+    nest2Win.top === nestWin.parent &&
+    nestWin.top === nestWin.parent &&
+    window.length === 6 &&
+    got["nest-relay"] &&
+    got["nest-relay"].plen === 1 &&
+    got["nest-relay"].pIsTop === false,
+    "len=" + window.length + " nest=" +
+    (nestWin && nestWin.length) + " relay=" +
+    JSON.stringify(got["nest-relay"])) && ok;
+  ok = leg("ctx-timer",
+    !!got["ctx-timer"] &&
+    got["ctx-timer"].body.indexOf(
+      "host=localhost:8130") >= 0 &&
+    got["ctx-timer"].body.indexOf(
+      "referer=http://localhost:8130/iframe-ctx.html") >= 0,
+    got["ctx-timer"] && got["ctx-timer"].body) && ok;
+  var pp = $("pp").contentWindow.__pp;
+  ok = leg("allow-pp",
+    !!pp && pp[0] === false && pp[1] === true,
+    JSON.stringify(pp)) && ok;
+  ok = leg("referrerpolicy",
+    $("ref").contentWindow.__ref === "" &&
+    $("refo").contentWindow.__ref ===
+      "http://127.0.0.1:8130/",
+    JSON.stringify($("ref").contentWindow.__ref) +
+    "|" +
+    JSON.stringify($("refo").contentWindow.__ref)) && ok;
+  var ctxWin = $("ctx").contentWindow;
+  ctxWin.fetch("http://localhost:8130/origin-echo")
+    .then(function (r) { return r.text(); })
+    .then(function (t) {
+      ok = leg("ctx-fetch",
+        t.indexOf("host=localhost:8130") >= 0 &&
+        t.indexOf(
+          "referer=http://localhost:8130/iframe-ctx.html")
+          >= 0,
+        t) && ok;
+      return new Promise(function (res) {
+        ctxWin.setTimeout(function () {
+          fetch("/origin-echo")
+            .then(function (r) { return r.text(); })
+            .then(function (t2) { res(t2); },
+                  function (e) { res("ERR " + e); });
+        }, 30);
+      });
+    })
+    .then(function (t2) {
+      ok = leg("ctx-settimeout",
+        t2.indexOf("host=localhost:8130") >= 0 &&
+        t2.indexOf(
+          "referer=http://localhost:8130/iframe-ctx.html")
+          >= 0,
+        t2) && ok;
+      if (ok) $("ok").className = "good";
+      $("log").textContent = "iframe2 done";
+      console.log("IFRAME2 done=" + (ok ? "ok" : "FAIL"));
+    })
+    .catch(function (e) {
+      ok = leg("ctx-fetch", false, "" + e) && ok;
+      console.log("IFRAME2 done=FAIL");
+    });
+}, 200);
+</script></body></html>
+"""
+IFRAME_NEST_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Nest</title></head><body>
+<p>nest level 1</p>
+<iframe id="nest2" src="/iframe-nest2.html"
+  style="display:block;width:500px;height:80px"></iframe>
+<script>
+window.addEventListener("message", function (e) {
+  var d = e.data || {};
+  if (d.type === "nest2-hello")
+    parent.postMessage({ type: "nest-relay",
+      plen: d.plen, pIsTop: d.pIsTop }, "*");
+});
+</script></body></html>
+"""
+IFRAME_NEST2_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Nest2</title></head><body>
+<p>nest level 2</p>
+<script>
+parent.postMessage({ type: "nest2-hello",
+  plen: parent.length,
+  pIsTop: parent === top }, "*");
+</script></body></html>
+"""
+IFRAME_CTX_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Ctx</title></head><body>
+<p>ctx child</p>
+<script>
+setTimeout(function () {
+  fetch("/origin-echo")
+    .then(function (r) { return r.text(); })
+    .then(function (t) {
+      parent.postMessage({ type: "ctx-timer",
+        body: t }, "*");
+    }, function (e) {
+      parent.postMessage({ type: "ctx-timer",
+        body: "ERR " + e }, "*");
+    });
+}, 50);
+</script></body></html>
+"""
+IFRAME_PP_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME PP</title></head><body>
+<p>pp child</p>
+<script>
+window.__pp = [
+  document.permissionsPolicy.allowsFeature("camera"),
+  document.permissionsPolicy.allowsFeature("geolocation")
+];
+</script></body></html>
+"""
+IFRAME_REF_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Ref</title></head><body>
+<p>ref child</p>
+<script>
+window.__ref = document.referrer;
+</script></body></html>
+"""
+IFRAME3_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Residual3</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; }
+  iframe { display: block; width: 640px; margin: 0;
+           padding: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #scrollbtn { display: block; width: 640px;
+    height: 110px; font-size: 34px;
+    background-color: rgb(230, 140, 0);
+    color: rgb(255,255,255); }
+  #spacer { height: 2600px; }
+</style></head><body>
+<h1>IFRAME Residual3</h1>
+<iframe id="clip" src="/iframe-clip.html"
+  style="height:120px"></iframe>
+<button id="scrollbtn">Scroll child</button>
+<iframe id="btn" sandbox="allow-same-origin allow-forms"
+  style="height:170px"
+  srcdoc="&lt;form action='/iframe-child.html' method='get'&gt;&lt;input type='hidden' name='q' value='btn'&gt;&lt;button type='submit' style='display:block;width:520px;height:110px;background-color:rgb(0,180,180);font-size:34px'&gt;SEND BTN&lt;/button&gt;&lt;/form&gt;"></iframe>
+<iframe id="btnno"
+  sandbox="allow-same-origin allow-forms allow-scripts"
+  style="height:170px"
+  srcdoc="&lt;form action='/iframe-child.html' method='get'&gt;&lt;input type='hidden' name='q' value='nope'&gt;&lt;button type='button' onclick='parent.postMessage({type:&quot;btn-nope&quot;},&quot;*&quot;)' style='display:block;width:520px;height:110px;background-color:rgb(180,0,180);font-size:34px'&gt;NO SEND&lt;/button&gt;&lt;/form&gt;"></iframe>
+<div id="spacer"></div>
+<iframe id="lazy" loading="lazy" src="/iframe-lazy.html"
+  style="height:120px"></iframe>
+<div id="ok"></div><div id="log">log</div>
+<script>
+var lazyMsg = false;
+window.addEventListener("message", function (e) {
+  var d = e.data || {};
+  if (d.type === "lazy-hello") lazyMsg = true;
+  if (d.type === "btn-nope")
+    console.log("IFRAME3 button-type=ok");
+});
+document.getElementById("scrollbtn")
+  .addEventListener("click", function () {
+    document.getElementById("clip")
+      .contentWindow.scrollTo(0, 220);
+    console.log("IFRAME3 scrolled=ok");
+  });
+setTimeout(function () {
+  var doc = document.getElementById("lazy")
+    .contentDocument;
+  var title = doc ? doc.title : "null";
+  console.log("IFRAME3 lazy-deferred=" +
+    (!lazyMsg && title !== "IFRAME Lazy"
+       ? "ok" : "FAIL") + " title=" + title);
+}, 1000);
+var iv = setInterval(function () {
+  if (lazyMsg) {
+    clearInterval(iv);
+    document.getElementById("ok").className = "good";
+    console.log("IFRAME3 lazy-loaded=ok");
+    console.log("IFRAME3 done=ok");
+  }
+}, 200);
+console.log("IFRAME3 ready=ok");
+</script></body></html>
+"""
+IFRAME_CLIP_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Clip</title>
+<style>
+  body { margin: 0; }
+  .red { width: 600px; height: 200px;
+         background-color: rgb(220, 30, 30); }
+  .blue { width: 600px; height: 200px;
+          background-color: rgb(30, 30, 220); }
+</style></head><body>
+<div class="red">RED</div>
+<div class="blue">BLUE</div>
+</body></html>
+"""
+IFRAME_LAZY_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Lazy</title></head><body>
+<p>lazy child</p>
+<script>
+parent.postMessage({ type: "lazy-hello" }, "*");
+</script></body></html>
+"""
+
 ROUTE_HEADERS = {
     "/permpol.html": [
         ("Permissions-Policy",
@@ -51199,6 +52824,39 @@ ROUTE_HEADERS = {
     "/xiso-child-corp.html": [
         ("Cross-Origin-Resource-Policy",
          "cross-origin"),
+    ],
+    # RESIDUAL-S2
+    "/xiso2.html": [
+        ("Cross-Origin-Opener-Policy",
+         'same-origin; report-to="xiso"'),
+        ("Cross-Origin-Embedder-Policy",
+         'require-corp; report-to="xiso"'),
+        ("Reporting-Endpoints",
+         'xiso="/xiso-report"'),
+    ],
+    "/xiso3b.html": [
+        ("Cross-Origin-Opener-Policy",
+         "same-origin-allow-popups"),
+    ],
+    "/xiso-nav.html": [
+        ("Cross-Origin-Opener-Policy",
+         'same-origin; report-to="xiso"'),
+        ("Cross-Origin-Embedder-Policy",
+         "require-corp"),
+        ("Reporting-Endpoints",
+         'xiso="/xiso-report"'),
+    ],
+    "/xiso-cred2.html": [
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+        ("Cross-Origin-Embedder-Policy",
+         "credentialless"),
+    ],
+    "/xiso-child-coop.html": [
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+    ],
+    "/xiso-child-corp-so.html": [
+        ("Cross-Origin-Resource-Policy",
+         "same-origin"),
     ],
     # WORKER-S1 / WASM-S2 pages use SharedArrayBuffer,
     # which COOPCOEP-S1 gates on isolation: serve them
@@ -51465,6 +53123,29 @@ ROUTES = {
     "/csp-cross.css": (200, CSP_CROSS_CSS),
     "/csp-worker.js": (200, CSP_WORKER_JS),
     "/csp-data.txt": (200, CSP_DATA),
+    "/csp2-hash.html": (200, CSP2_HASH_PAGE),
+    "/csp2-strict.html": (200, CSP2_STRICT_PAGE),
+    "/csp2-sd.js": (200, CSP2_SD_JS),
+    "/csp2-handler.html": (200, CSP2_HANDLER_PAGE),
+    "/csp2-handler2.html": (200, CSP2_HANDLER2_PAGE),
+    "/csp2-handler3.html": (200, CSP2_HANDLER3_PAGE),
+    "/csp2-object.html": (200, CSP2_OBJECT_PAGE),
+    "/csp2-object-ok.html": (200, CSP2_OBJECT_OK_PAGE),
+    "/csp2-manifest.html": (200, CSP2_MANIFEST_PAGE),
+    "/csp2-manifest-ok.html": (200,
+                               CSP2_MANIFEST_OK_PAGE),
+    "/csp2.webmanifest": (200, CSP2_MANIFEST),
+    "/csp2-xfo.html": (200, CSP2_XFO_PAGE),
+    "/csp2-kid-deny.html": (200, CSP2_KID_DENY),
+    "/csp2-kid-same.html": (200, CSP2_KID_SAME),
+    "/csp2-kid-override.html": (200,
+                                CSP2_KID_OVERRIDE),
+    "/csp2-child.html": (200, CSP2_CHILD_PAGE),
+    "/csp2-kid.html": (200, CSP2_KID_PAGE),
+    "/csp2-kid-meta.html": (200, CSP2_KID_META_PAGE),
+    "/csp2-worker.html": (200, CSP2_WORKER_PAGE),
+    "/csp2-worker2.html": (200, CSP2_WORKER2_PAGE),
+    "/csp2-sw/page.html": (200, CSP2_SW_PAGE),
     "/cors.html": (200, CORS_PAGE),
     "/cors2.html": (200, CORS2_PAGE),
     "/cors-demo.html": (200, CORS_DEMO_PAGE),
@@ -51485,6 +53166,23 @@ ROUTES = {
     "/pna-local.html": (200, PNA_LOCAL_PAGE),
     "/pna-demo.html": (200, PNA_DEMO_PAGE),
     "/xiso-child.html": (200, XISO_CHILD_PAGE),
+    "/xiso2.html": (200, XISO2_PAGE),
+    "/xiso3.html": (200, XISO3_PAGE),
+    "/xiso3b.html": (200, XISO3B_PAGE),
+    "/xiso-nav.html": (200, XISO_NAV_PAGE),
+    "/xiso-cred2.html": (200, XISO_CRED2_PAGE),
+    "/xiso-child-coop.html": (200, XISO_CHILD_PAGE),
+    "/xiso-child-corp-so.html":
+        (200, XISO_CHILD_CORPSO_PAGE),
+    "/iframe2.html": (200, IFRAME2_PAGE),
+    "/iframe3.html": (200, IFRAME3_PAGE),
+    "/iframe-nest.html": (200, IFRAME_NEST_PAGE),
+    "/iframe-nest2.html": (200, IFRAME_NEST2_PAGE),
+    "/iframe-ctx.html": (200, IFRAME_CTX_PAGE),
+    "/iframe-pp.html": (200, IFRAME_PP_PAGE),
+    "/iframe-ref.html": (200, IFRAME_REF_PAGE),
+    "/iframe-clip.html": (200, IFRAME_CLIP_PAGE),
+    "/iframe-lazy.html": (200, IFRAME_LAZY_PAGE),
     "/xiso-child-coep.html": (200, XISO_CHILD_PAGE),
     "/xiso-child-corp.html": (200, XISO_CHILD_PAGE),
     "/sel-demo.html": (200, SEL_DEMO_PAGE),
@@ -51521,6 +53219,15 @@ ROUTES = {
     "/worker-shared.js": (200, WORKER_SHARED_JS),
     "/worker-throw.js": (200, WORKER_THROW_JS),
     "/worker-demo.js": (200, WORKER_DEMO_JS),
+    "/origin.html": (200, ORIGIN_PAGE),
+    "/origin-child.html": (200, ORIGIN_CHILD_PAGE),
+    "/origin-worker.js": (200, ORIGIN_WORKER_JS),
+    "/origin-sw/sw.js": (200, ORIGIN_SW_JS),
+    "/origin-domain.html": (200, ORIGIN_DOMAIN_PAGE),
+    "/origin-domain-child.html":
+        (200, ORIGIN_DOMAIN_CHILD_PAGE),
+    "/origin-ip.html": (200, ORIGIN_IP_PAGE),
+    "/origin-demo.html": (200, ORIGIN_DEMO_PAGE),
     "/wgate.html": (200, WGATE_PAGE),
     "/wgate-csp.html": (200, WGATE_CSP_PAGE),
     "/wgate-csp2.html": (200, WGATE_IMP_PAGE),
@@ -51955,6 +53662,37 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(out)
 
+
+    def _origin_echo(self):
+        """ORIGIN-S1: echo Origin/Referer/Cookie/Host
+        with ACAO * so opaque/cross children can read
+        what rode the wire."""
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 0:
+            self.rfile.read(n)
+        origin = self.headers.get("Origin") or "-"
+        referer = self.headers.get("Referer") or "-"
+        cookie = self.headers.get("Cookie") or "-"
+        host = self.headers.get("Host") or "-"
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST ORIGIN {self.command} "
+                f"{self.path} origin={origin} "
+                f"referer={referer} host={host}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+        body = (f"method={self.command} "
+                f"origin={origin} referer={referer} "
+                f"cookie={cookie} host={host}")
+        out = body.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Access-Control-Allow-Origin",
+                         "*")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(out)
+
     def do_OPTIONS(self):
         path = self.path.split("?")[0]
         if path.startswith("/fetchmeta-") and \
@@ -52172,6 +53910,24 @@ class Handler(BaseHTTPRequestHandler):
                 b"xiso-fetch-ok\n", "text/plain",
                 [("Access-Control-Allow-Origin",
                   "*")]),
+            "/xiso-font.woff2": (
+                b"wOF2-fixture\n", "font/woff2", []),
+            "/xiso-font-corp.woff2": (
+                b"wOF2-fixture\n", "font/woff2",
+                [("Cross-Origin-Resource-Policy",
+                  "cross-origin")]),
+            "/xiso-font-acao.woff2": (
+                b"wOF2-fixture\n", "font/woff2",
+                [("Access-Control-Allow-Origin",
+                  "*")]),
+            "/xiso-fetch-corp-so": (
+                b"xiso-fetch-ok\n", "text/plain",
+                [("Cross-Origin-Resource-Policy",
+                  "same-origin")]),
+            "/xiso-sw2.js": (
+                b"self.addEventListener('install',"
+                b"function(e){});\n",
+                "application/javascript", []),
             "/xiso-echo-cookie": (
                 ("cookie=" +
                  (self.headers.get("Cookie") or "-") +
@@ -52568,6 +54324,9 @@ class Handler(BaseHTTPRequestHandler):
                     f"user={user}\n")
             with open(LOGPATH, "a") as fh:
                 fh.write(line)
+        if path == "/origin-echo":
+            self._origin_echo()
+            return
         if path.startswith("/cors-") and not path.endswith(".html"):
             self._cors(path)
             return
@@ -52590,7 +54349,9 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
-        if path in ROUTE_HEADERS and path in ROUTES:
+        if (path in ROUTE_HEADERS or
+                path in CSP2_ROUTE_HEADERS) and \
+                path in ROUTES:
             # COOPCOEP-S1: per-route header set
             status, body = ROUTES[path]
             raw = body.encode("utf-8")
@@ -52599,7 +54360,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(
                 "Content-Type",
                 "text/html; charset=utf-8")
-            for hname, hval in ROUTE_HEADERS[path]:
+            for hname, hval in ROUTE_HEADERS.get(
+                    path, CSP2_ROUTE_HEADERS.get(path,
+                                                 [])):
                 self.send_header(hname, hval)
             self.send_header("Content-Length",
                              str(len(raw)))
@@ -52617,7 +54380,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
-        if path in CSP_HEADERS and path in ROUTES:
+        if (path in CSP_HEADERS or
+                path in CSP2_HEADERS) and path in ROUTES:
             # CSP-S1: per-route policy header
             status, body = ROUTES[path]
             raw = body.encode("utf-8")
@@ -52626,7 +54390,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(
                 "Content-Type",
                 "text/html; charset=utf-8")
-            hname, hval = CSP_HEADERS[path]
+            hname, hval = CSP_HEADERS.get(
+                path, CSP2_HEADERS.get(path))
             self.send_header(hname, hval)
             self.send_header("Content-Length",
                              str(len(raw)))
@@ -52710,6 +54475,34 @@ class Handler(BaseHTTPRequestHandler):
                              str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        if path in CSP2_SCRIPT_ROUTES:
+            # CSP-S2: worker/SW script with its own
+            # Content-Security-Policy response header
+            body, pol = CSP2_SCRIPT_ROUTES[path]
+            raw = body.encode("utf-8")
+            self._log(200)
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "application/javascript")
+            self.send_header("Content-Security-Policy",
+                             pol)
+            self.send_header("Content-Length",
+                             str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path == "/origin-sw/sw.js":
+            # ORIGIN-S1: scoped SW script, JS MIME
+            self._log(200)
+            raw = ORIGIN_SW_JS.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "application/javascript")
+            self.send_header("Content-Length",
+                             str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
             return
         if path == "/wgate-sw/sw.js":
             # WGATE-S1: scoped SW script, JS MIME
@@ -53226,6 +55019,9 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/fetchmeta-") and \
                 path not in ROUTES:
             self._fetchmeta(path)
+            return
+        if path == "/origin-echo":
+            self._origin_echo()
             return
         if path.startswith("/cors-") and not path.endswith(".html"):
             self._cors(path)

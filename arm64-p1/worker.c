@@ -157,19 +157,25 @@ static void wk_marker(const char *a, const char *b)
     js_host_marker(buf);
 }
 /* origin of an http(s) URL, default port stripped;
-   "opaque" otherwise */
+   "null" otherwise (ORIGIN-S1 serialization; blob:
+   carries its creator origin) */
 static void wk_origin_of(const char *url, char *out, int cap)
 {
-    const char *p = strstr(url, "://");
+    const char *p;
     const char *auth, *end;
     int n, https;
+    if (wk_starts(url, "blob:")) {
+        wk_origin_of(url + 5, out, cap);
+        return;
+    }
+    p = strstr(url, "://");
     if (!p) {
-        wk_scopy(out, "opaque", cap);
+        wk_scopy(out, "null", cap);
         return;
     }
     https = (p - url == 5);
     if (!(p - url == 4 || https)) {
-        wk_scopy(out, "opaque", cap);
+        wk_scopy(out, "null", cap);
         return;
     }
     auth = p + 3;
@@ -1056,6 +1062,66 @@ static JSValue wk_sab_ctor(JSContext *ctx, JSValueConst t,
     g_wk.sabs[i].ptr = blk->data;
     return wk_sab_wrap(ctx, blk);
 }
+/* RESIDUAL-S2: SharedArrayBuffer.prototype.slice -
+   a fresh SAB holding a copy of the range */
+static JSValue wk_sab_slice(JSContext *ctx,
+                            JSValueConst t, int argc,
+                            JSValueConst *argv)
+{
+    size_t len = 0;
+    unsigned char *data;
+    double ds = 0, de;
+    long start, end, n;
+    int i;
+    struct wk_sab_block *blk;
+    JSValue out;
+    data = JS_GetArrayBuffer(ctx, &len, t);
+    if (!data)
+        return JS_EXCEPTION;
+    de = (double)len;
+    if (argc > 0 && !JS_IsUndefined(argv[0]))
+        JS_ToFloat64(ctx, &ds, argv[0]);
+    if (argc > 1 && !JS_IsUndefined(argv[1]))
+        JS_ToFloat64(ctx, &de, argv[1]);
+    start = ds < 0 ? (long)len + (long)ds : (long)ds;
+    end = de < 0 ? (long)len + (long)de : (long)de;
+    if (start < 0) start = 0;
+    if (start > (long)len) start = (long)len;
+    if (end < start) end = start;
+    if (end > (long)len) end = (long)len;
+    n = end - start;
+    for (i = 0; i < WK_MAX_SAB; i++)
+        if (!g_wk.sabs[i].blk)
+            break;
+    if (i >= WK_MAX_SAB)
+        return JS_ThrowRangeError(
+            ctx, "too many SharedArrayBuffers");
+    blk = (struct wk_sab_block *)calloc(
+        1, sizeof(struct wk_sab_block) + (size_t)n);
+    if (!blk)
+        return JS_ThrowOutOfMemory(ctx);
+    blk->ref = 1;
+    blk->len = (int)n;
+    memcpy(blk->data, data + start, (size_t)n);
+    g_wk.sabs[i].blk = blk;
+    g_wk.sabs[i].ptr = blk->data;
+    out = wk_sab_wrap(ctx, blk);
+    return out;
+}
+static JSValue wk_sab_growable(JSContext *ctx,
+                               JSValueConst t, int magic)
+{
+    (void)t; (void)magic;
+    return JS_FALSE; /* no maxByteLength option yet */
+}
+static JSValue wk_sab_grow(JSContext *ctx,
+                           JSValueConst t, int argc,
+                           JSValueConst *argv)
+{
+    (void)t; (void)argc; (void)argv;
+    return JS_ThrowRangeError(
+        ctx, "SharedArrayBuffer is not growable");
+}
 static JSValue wk_illegal_ctor(JSContext *ctx, JSValueConst t,
                                int argc, JSValueConst *argv)
 {
@@ -1933,15 +1999,17 @@ void wk_blob_url_revoke(int id)
                    sizeof g_wk.bloburls[i]);
         }
 }
-static int wk_blob_url_lookup(const char *url, char **out,
-                              int *out_len)
+int wk_blob_url_lookup(const char *url, char **out,
+                       int *out_len)
 {
-    static const char pre[] = "blob:alexphone-blob-";
+    /* ORIGIN-S1: blob:<origin>/alexphone-blob-<id>,
+       legacy blob:alexphone-blob-<id> still parses */
+    const char *pre = strstr(url, "alexphone-blob-");
     int id = 0, i;
     const char *p;
-    if (!wk_starts(url, pre))
+    if (!pre || !wk_starts(url, "blob:"))
         return -1;
-    p = url + sizeof(pre) - 1;
+    p = pre + 15;
     if (!*p)
         return -1;
     while (*p >= '0' && *p <= '9')
@@ -2040,16 +2108,25 @@ static int wk_data_url_decode(const char *url, char **out,
     *out_len = o;
     return 0;
 }
-/* fetch a script body synchronously; 0 ok */
+/* fetch a script body synchronously; 0 ok.  CSP-S2:
+   the response header block is handed back (hdrs_out
+   may be 0) so the caller can install the realm
+   policy from the worker script response */
 static int wk_fetch_script(const char *url, char **out,
                            int *out_len, char *final_url,
                            int final_cap,
                            const char *initiator,
                            int policy, const char *mode,
-                           const char *dest)
+                           const char *dest,
+                           char *hdrs_out, int hdrs_cap,
+                           int *hlen_out)
 {
     int status = -1, hlen = 0;
     char hdrs[2048];
+    if (hdrs_out && hdrs_cap > 0)
+        hdrs_out[0] = 0;
+    if (hlen_out)
+        *hlen_out = 0;
     char *body = 0;
     int blen = 0, rc;
     if (wk_starts(url, "data:")) {
@@ -2095,6 +2172,14 @@ static int wk_fetch_script(const char *url, char **out,
     if (blen > WK_SCRIPT_MAX) {
         free(body);
         return -1;
+    }
+    if (hdrs_out && hdrs_cap > 0) {
+        int hn = hlen < hdrs_cap - 1 ? hlen
+                                     : hdrs_cap - 1;
+        memcpy(hdrs_out, hdrs, (size_t)hn);
+        hdrs_out[hn] = 0;
+        if (hlen_out)
+            *hlen_out = hn;
     }
     *out = body;
     *out_len = blen;
@@ -2614,8 +2699,22 @@ static JSValue wk_create_worker(JSContext *ctx, int shared,
     }
     if (wk_starts(ref, "data:") || wk_starts(ref, "blob:")) {
         wk_scopy(url, ref, sizeof url);
-        wk_scopy(origin, g_wk.clients[client].origin,
-                 sizeof origin);
+        if (wk_starts(ref, "blob:") &&
+            strstr(ref, "alexphone-blob-") &&
+            ref[5] != 'a') {
+            /* ORIGIN-S1: a blob worker inherits the
+               creator origin encoded in the URL and
+               must match the creating document */
+            wk_origin_of(ref, origin, sizeof origin);
+            if (!wk_eq(origin,
+                       g_wk.clients[client].origin))
+                return wk_throw_dom(
+                    ctx, "SecurityError",
+                    "worker script must be same-origin");
+        } else
+            wk_scopy(origin,
+                     g_wk.clients[client].origin,
+                     sizeof origin);
     } else {
         if (sw_host_resolve(g_wk.clients[client].base_url,
                             ref, url, sizeof url) != 0)
@@ -2681,22 +2780,37 @@ static JSValue wk_create_worker(JSContext *ctx, int shared,
         wk_scopy(g_wk.workers[wi].origin, origin,
                  sizeof g_wk.workers[wi].origin);
         wk_scopy(final_url, url, sizeof final_url);
-        if (wk_fetch_script(
-                url, &script, &slen, final_url,
-                sizeof final_url,
-                g_wk.clients[client].base_url,
-                fm_current_policy(), "same-origin",
-                shared ? "sharedworker" : "worker") != 0) {
-            g_wk.workers[wi].state = 3; /* dead: error event */
-            wk_marker("load fail ", url);
-        } else {
-            g_wk.workers[wi].script = script;
-            g_wk.workers[wi].script_len = slen;
-            g_wk.workers[wi].state = 0;
-            if (!wk_starts(final_url, "data:") &&
-                !wk_starts(final_url, "blob:"))
-                wk_scopy(g_wk.workers[wi].url, final_url,
-                         sizeof g_wk.workers[wi].url);
+        {
+            static char script_hdrs[2048];
+            int script_hlen = 0;
+            if (wk_fetch_script(
+                    url, &script, &slen, final_url,
+                    sizeof final_url,
+                    g_wk.clients[client].base_url,
+                    fm_current_policy(), "same-origin",
+                    shared ? "sharedworker" : "worker",
+                    script_hdrs,
+                    (int)sizeof script_hdrs,
+                    &script_hlen) != 0) {
+                g_wk.workers[wi].state = 3;
+                wk_marker("load fail ", url);
+            } else {
+                g_wk.workers[wi].script = script;
+                g_wk.workers[wi].script_len = slen;
+                g_wk.workers[wi].state = 0;
+                if (!wk_starts(final_url, "data:") &&
+                    !wk_starts(final_url, "blob:"))
+                    wk_scopy(g_wk.workers[wi].url,
+                             final_url,
+                             sizeof g_wk.workers[wi].url);
+                /* CSP-S2: the worker script response
+                   policy installs as this realm's set
+                   (a response without CSP clears any
+                   stale slot) */
+                csp_realm_install(g_wk.workers[wi].url,
+                                  script_hdrs,
+                                  script_hlen);
+            }
         }
     }
 worker_object:
@@ -2911,19 +3025,28 @@ static JSValue wk_import_scripts(JSContext *ctx,
                     ctx, "NetworkError",
                     "importScripts must be same-origin");
         }
-        /* WGATE-S1: importScripts rides the creating
-           page's CSP script-src (stated inheritance);
-           the same-origin rule above stays */
-        if (!csp_allow_url(CSPD_SCRIPT, url))
-            return wk_throw_dom(ctx, "NetworkError",
-                                "importScripts blocked "
-                                "by CSP");
+        /* WGATE-S1/CSP-S2: importScripts rides the
+           realm's own script-src when the worker
+           script carried a policy, else the creating
+           page's (stated inheritance); the same-origin
+           rule above stays.  An imported script's own
+           CSP header does not replace the realm set. */
+        {
+            int realm = csp_realm_allow_url(
+                g_wk.workers[wi].url, CSPD_SCRIPT, url);
+            if (realm == 0 ||
+                (realm < 0 &&
+                 !csp_allow_url(CSPD_SCRIPT, url)))
+                return wk_throw_dom(
+                    ctx, "NetworkError",
+                    "importScripts blocked by CSP");
+        }
         wk_scopy(final_url, url, sizeof final_url);
         if (wk_fetch_script(url, &script, &slen, final_url,
                             sizeof final_url,
                             g_wk.workers[wi].url,
                             FM_POL_DEFAULT, "same-origin",
-                            "script") != 0)
+                            "script", 0, 0, 0) != 0)
             return wk_throw_dom(ctx, "NetworkError",
                                 "importScripts load failed");
         v = JS_Eval(ctx, script, (size_t)slen, url,
@@ -3302,16 +3425,18 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
                  sizeof ctype);
     wk_scopy(final_url, url, sizeof final_url);
     {
-        /* WGATE-S1: CSP connect-src + CORS/PNA/
-           Permissions-Policy gate + Origin injection,
-           against the creating page's policy state
-           (stated inheritance) */
+        /* WGATE-S1/CSP-S2: CSP connect-src (realm
+           policy when installed, else the creating
+           page's - stated inheritance) + CORS/PNA/
+           Permissions-Policy gate + Origin injection */
         struct wg_req rq;
         struct wg_out gout;
         char vis[4096];
         int vlen;
         memset(&rq, 0, sizeof rq);
         rq.worker_url = g_wk.workers[wi].url;
+        rq.origin = g_wk.workers[wi].origin;
+        rq.csp_realm_url = g_wk.workers[wi].url;
         rq.url = url;
         rq.method = method;
         rq.hdrtext = hdrtext[0] ? hdrtext : 0;
@@ -3625,8 +3750,18 @@ static JSValue wk_url_create(JSContext *ctx, JSValueConst t,
     id = wk_blob_url_register(b->data, (int)b->len, b->type);
     if (id < 0)
         return JS_ThrowRangeError(ctx, "too many blob URLs");
-    snprintf(buf, sizeof buf, "blob:alexphone-blob-%d", id);
-    return JS_NewString(ctx, buf);
+    {
+        int client = wk_client_of_ctx(ctx);
+        char big[512];
+        snprintf(big, sizeof big,
+                 "blob:%s/alexphone-blob-%d",
+                 client >= 0
+                     ? g_wk.clients[client].origin
+                     : "null",
+                 id);
+        (void)buf;
+        return JS_NewString(ctx, big);
+    }
 }
 static JSValue wk_url_revoke(JSContext *ctx, JSValueConst t,
                              int argc, JSValueConst *argv)
@@ -3635,10 +3770,11 @@ static JSValue wk_url_revoke(JSContext *ctx, JSValueConst t,
     if (argc > 0) {
         const char *s = JS_ToCString(ctx, argv[0]);
         if (s) {
-            static const char pre[] = "blob:alexphone-blob-";
-            if (wk_starts(s, pre))
+            const char *pre =
+                strstr(s, "alexphone-blob-");
+            if (pre && wk_starts(s, "blob:"))
                 {
-                const char *d = s + sizeof(pre) - 1;
+                const char *d = pre + 15;
                 int id = 0;
                 while (*d >= '0' && *d <= '9')
                     id = id * 10 + (*d++ - '0');
@@ -3950,7 +4086,7 @@ static void wk_install_common(JSContext *ctx, JSRuntime *rt,
         urlpat_install(ctx); /* URLPAT-S1 */
         stream_install(ctx); /* STREAM-S1 */
     }
-    JSValue ctor, proto, ab_proto;
+    JSValue ctor, proto;
     wk_register_class(ctx, rt, &g_wk_worker_class_id, "Worker",
                       wk_objref_finalizer, wk_worker_funcs,
                       WK_NFUNCS(wk_worker_funcs), glob,
@@ -4024,16 +4160,17 @@ static void wk_install_common(JSContext *ctx, JSRuntime *rt,
        BUFFER; our object is a plain ArrayBuffer over
        shared backing). WASM shared-memory buffers get
        this same prototype via wk_sab_wrap, so
-       instanceof SharedArrayBuffer still holds. */
+       instanceof SharedArrayBuffer still holds.
+       RESIDUAL-S2: the prototype inherits
+       Object.prototype only, as the spec has it -
+       it does NOT inherit ArrayBuffer.prototype, so
+       sab instanceof ArrayBuffer is false and the
+       ArrayBuffer methods (transfer/resize) are
+       absent; slice/growable/maxByteLength/grow and
+       Symbol.toStringTag are its own. */
     {
-        JSValue ab;
         JSAtom at;
         proto = JS_NewObject(ctx);
-        ab = JS_GetPropertyStr(ctx, glob, "ArrayBuffer");
-        ab_proto = JS_GetPropertyStr(ctx, ab, "prototype");
-        JS_SetPrototype(ctx, proto, ab_proto);
-        JS_FreeValue(ctx, ab_proto);
-        JS_FreeValue(ctx, ab);
         at = JS_NewAtom(ctx, "byteLength");
         JS_DefinePropertyGetSet(
             ctx, proto, at,
@@ -4043,6 +4180,47 @@ static void wk_install_common(JSContext *ctx, JSRuntime *rt,
                 JS_CFUNC_getter_magic, 0),
             JS_UNDEFINED, JS_PROP_CONFIGURABLE);
         JS_FreeAtom(ctx, at);
+        at = JS_NewAtom(ctx, "maxByteLength");
+        JS_DefinePropertyGetSet(
+            ctx, proto, at,
+            JS_NewCFunctionMagic(
+                ctx, (JSCFunctionMagic *)wk_sab_bytelen,
+                "get maxByteLength", 0,
+                JS_CFUNC_getter_magic, 0),
+            JS_UNDEFINED, JS_PROP_CONFIGURABLE);
+        JS_FreeAtom(ctx, at);
+        at = JS_NewAtom(ctx, "growable");
+        JS_DefinePropertyGetSet(
+            ctx, proto, at,
+            JS_NewCFunctionMagic(
+                ctx, (JSCFunctionMagic *)wk_sab_growable,
+                "get growable", 0,
+                JS_CFUNC_getter_magic, 0),
+            JS_UNDEFINED, JS_PROP_CONFIGURABLE);
+        JS_FreeAtom(ctx, at);
+        JS_SetPropertyStr(
+            ctx, proto, "slice",
+            JS_NewCFunction(ctx, wk_sab_slice,
+                            "slice", 2));
+        JS_SetPropertyStr(
+            ctx, proto, "grow",
+            JS_NewCFunction(ctx, wk_sab_grow,
+                            "grow", 1));
+        {
+            JSValue sym = JS_GetPropertyStr(
+                ctx, glob, "Symbol");
+            JSValue tag = JS_GetPropertyStr(
+                ctx, sym, "toStringTag");
+            JSAtom tat = JS_ValueToAtom(ctx, tag);
+            JS_DefinePropertyValue(
+                ctx, proto, tat,
+                JS_NewString(ctx,
+                             "SharedArrayBuffer"),
+                JS_PROP_CONFIGURABLE);
+            JS_FreeAtom(ctx, tat);
+            JS_FreeValue(ctx, tag);
+            JS_FreeValue(ctx, sym);
+        }
     }
     JS_SetPropertyStr(ctx, ctor, "prototype",
                       JS_DupValue(ctx, proto));
@@ -4086,6 +4264,17 @@ static void wk_install_common(JSContext *ctx, JSRuntime *rt,
             "if(t===undefined||t===Infinity)"
             "throw new TypeError('Atomics.wait would block "
             "the single-threaded agent');"
+            /* RESIDUAL-S2: a finite wait truly blocks
+               until the deadline (single agent: no
+               other agent can notify, so it always
+               runs to timed-out unless the value was
+               already unequal) */
+            "var dl=Date.now()+Math.max(0,t);"
+            "while(Date.now()<dl){"
+            "var c2=ta[i];"
+            "var s2=(typeof c2==='bigint')"
+            "?c2===BigInt(v):c2===(v|0);"
+            "if(!s2)return 'ok';}"
             "return 'timed-out';};"
             /* COOPCOEP-S1: always install the JS Atomics
                shim. Our SharedArrayBuffer wraps a plain
@@ -4161,6 +4350,9 @@ static void wk_install_worker_globals(JSContext *ctx, int wi)
     const char *u = W->url;
     JS_SetPropertyStr(ctx, glob, "self",
                       JS_DupValue(ctx, glob));
+    /* ORIGIN-S1: self.origin === location.origin */
+    JS_SetPropertyStr(ctx, glob, "origin",
+                      JS_NewString(ctx, W->origin));
     JS_SetPropertyStr(ctx, glob, "name",
                       JS_NewString(ctx, W->name));
     if (!W->shared)

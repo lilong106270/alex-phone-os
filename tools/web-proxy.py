@@ -132,7 +132,8 @@ def fetch(url, cookie=None, data=None, ctype=None,
     # Host header). Real 80/443 traffic is untouched.
     alias_host = None
     if u.port == 8130 and u.hostname in (
-            "93.184.216.34", "192.168.1.50", "10.0.0.5"):
+            "93.184.216.34", "192.168.1.50", "10.0.0.5",
+            "a.origin.test", "b.origin.test"):
         alias_host = u.netloc
         url = urllib.parse.urlunsplit(
             (u.scheme, "127.0.0.1:8130", u.path,

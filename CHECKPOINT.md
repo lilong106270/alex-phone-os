@@ -3187,3 +3187,276 @@ form/script 无 referrerPolicy IDL 反射（form 覆盖
 parse 期捕获、script 同）。**无新包**（商店仍
 23 包、邮箱 mail 1.4）。
 **浏览器面：Fetch Metadata＋Referrer Policy 子集落地。**
+
+## ORIGIN-S1（2027-01-01）
+
+仓库无 ORIGIN-S1 定义，按 IFRAME-S1／FETCHMETA-S1
+既有残余重构并明标。销账六项：
+
+1. **跨源 Location 读抛错**（IFRAME-S1 明标偏差）：
+   跨源 `contentWindow.location` 全部部件读
+   （href/origin/toString 等）与 `assign()` 抛
+   SecurityError，`href` setter／`replace()` 导航
+   保留；子帧 `parent.location` 同口径（setter
+   受 sandbox allow-top-navigation gate，阻断打
+   `IFRAME nav-blocked parent-location`）；
+   跨源 `window.origin` 读亦抛错。
+2. **document.domain 经典放宽子集**：读返回 host
+   （opaque 返回 ""）；setter 只接受 host 自身或
+   dot-suffix（至少两段、IP 只接受自身、已放宽
+   只能继续放宽），跨站抛 SecurityError。放宽后
+   effective origin 以 relaxed domain 替换 host
+   并去端口，联动 iframe 同源判定
+   （contentDocument/frameElement/parent 访问）与
+   postMessage（event.origin、exact targetOrigin、
+   "/"、opaque 的 "null" 均按 effective origin）。
+   明标子集：无 Origin-Agent-Cluster gate，公共
+   后缀判断为「至少两段」近似、无完整 PSL。
+3. **opaque origin 一致性**：sandbox 无
+   allow-same-origin、data: 子文档 origin 序列化
+   "null"（window/location/self、postMessage
+   event.origin、fetch Origin 头、ACAO 校验均
+   以 "null" 为准）；子帧 local/sessionStorage
+   按 child origin 分区（同源共享页面 store、
+   跨源内存分区表、opaque 访问抛 SecurityError），
+   不再串父 origin；子文档 document.cookie 走
+   ui.c 网络 jar（domain/path/HttpOnly 规则同
+   wire，脚本设 HttpOnly 忽略），opaque 抛错、
+   不与父共享；子帧 fetch 以子帧 effective
+   origin 计算 CORS/Origin/PNA initiator。
+4. **origin 继承**：srcdoc/about:blank 继承父
+   origin（sandbox opaque 时为 opaque）；blob URL
+   改形 `blob:<creator-origin>/alexphone-blob-<id>`
+   （MediaSource 同形），iframe blob: 子文档按内层
+   origin 加载、legacy 形继承页面 origin；跨源
+   blob Worker 构造同步抛 SecurityError，legacy
+   blob/data worker 继承创建者 origin 且 fetch
+   Origin/CORS 用继承 origin；worker/SW realm
+   `self.origin` 与 `location.origin` 一致，SW
+   scope 注册时已校验 same-origin。附带补 SW→page
+   消息通道（event.source／clients.matchAll 的
+   Client.postMessage，此前 source 为 null、无
+   通道）。
+5. **暴露与序列化**：顶层补 `window.origin`／
+   `self.origin`／`document.domain`／
+   `document.cookie`／`document.URL`／
+   `location.hash`；location 部件小写化、剥
+   userinfo、默认端口剥离（host/port/origin），
+   opaque origin 为 "null"；URL.origin 对 blob
+   解析内层、file/data/about 为 "null"；IDN
+   hostname punycode（RFC3492，nameprep 除小写
+   外未建模）；Origin 头去尾斜杠（FETCHMETA-S1
+   偏差，尾斜杠只留 Referer origin 形）。
+6. **referrer 联动**：默认
+   strict-origin-when-cross-origin 下，srcdoc/
+   about:blank 子帧 fetch 以父文档为 referrer
+   source，data:/sandbox-opaque 子帧无 referrer
+   source（Referer 抑制），跨源子帧 origin 形。
+
+**验收**：新增 ui-drive `origin` 模式 rc=0——
+/origin.html 23 腿（api、url-origin 含 IDN、
+domain-throw、blob-worker-url、
+cross-blob-worker-throw、blob-url、
+cross-location、same/cross/srcdoc/data/
+sandbox-opaque/sandbox-same/blob report、
+blank-inherit、storage-partition、
+cookie-partition、postmessage-target、
+fetch-origin、fetch-referrer、worker-origin、
+blob-worker-origin、sw-origin）＋绿盒截图；
+/origin-domain.html 5 腿（a/b.origin.test 经
+代理 alias、放宽前 contentDocument null＋
+location 读抛错、双边放宽后同源访问＋
+postMessage exact 投递/旧 origin 丢弃、非法
+放宽抛错）；/origin-ip.html 1 腿（IP domain
+放宽去端口）；wire 4 项（sandbox/data Origin
+null、cross Origin localhost、srcdoc referer
+父页）；demo 页点按绿盒＋`DEMO origin=ok`。
+证据 logs/parallel-origin-{serial,proxy,site}.log、
+results/parallel-origin-{page,demo}.png。
+夹具全英文零新字。
+
+**回归与门禁**：origin/iframe/csp/wgate/cors/
+worker/sw 七模式 rc=0。BUILD_UI rc=0，UI Image
+43,516,336 B／MD5 `e331428bcd934614a3c29eb4af6481bf`。
+三门禁全过：默认构建 MD5
+`07ff86acf3959c10ec7373ac93488b9a`、run-shell.sh
+与 s8 基线 diff 零、font_data.h MD5
+`ce9d3ff55674695d9c436a55e7111f0c` 零新字。
+环境插曲：中途 VM 换代丢工具链＋/tmp 草稿，
+按既定流程恢复（源备份
+state/origin-s1/ubuntu.sources.bak→清华源整行
+换 URIs→装 qemu-system-arm/gcc-aarch64-linux-gnu/
+device-tree-compiler/ipxe-qemu→还原 azure+cogent
+源行），独立核验 QEMU 8.2.2／gcc 13.3.0／
+dtc 1.7.0 与清单一致。tls_root_ca.h 既有修改
+未纳入本步。
+
+**残余明标**：document.domain 为经典子集（无
+Origin-Agent-Cluster gate、公共后缀近似）；
+跨源子帧 storage 为内存分区表不持久化、named
+property 未建模、容量 96 条且 key/value 截断；
+opaque 子帧裸 localStorage 标识符访问瞬间不
+抛错（方法/length 抛，window.localStorage 抛）；
+顶层 opaque document.cookie 返回 ""／setter
+抑制（与子帧抛错不同口径）；IDN 只有 punycode
+编码、UTS46 规范化未建模、地址栏直输 IDN 未
+验；file: 顶层页无可达夹具、仅序列化逻辑
+覆盖未客机实测；SW fetch origin 由 script/base
+URL 推导未显式传 registration origin；nested
+iframe、子 timer 无 frame context、子文档样式
+不隔离等 IFRAME-S1 既有残余未动。
+**浏览器面：origin 模型（跨源 Location、
+document.domain、opaque、继承、序列化）落地。**
+
+## RESIDUAL-S2 COOPCOEP/IFRAME 残余销账（2027-01-01 收官）
+
+按 COOPCOEP-S1／IFRAME-S1 残余清单重构（仓库无
+RESIDUAL 定义，逐项对着两步的残余明标销账），
+14 项全部落地或子集落地，残余如实保留不假销账：
+
+COOPCOEP：
+1. **font 子资源 COEP/CORP 闸口**：@font-face
+   would-be-load 记录升级为真闸口——CSS 解析时
+   排队（去重，上限 8），coop_tick 同步抓取
+   （no-cors/font 元数据、credentialless 省
+   cookie）后过 coop_subresource_allow，
+   allowed/blocked/fetch-failed 标记。字体字节
+   丢弃不渲染 webfont（明标）。
+2. **SW 脚本 COEP/CORP 闸口**：register/update
+   共用 sw_fetch_and_install，脚本抓取后、
+   重定向拒绝前过闸口，blocked 拒绝安装
+   （"script blocked by COEP/CORP"），allowed
+   标记 `UI SW coop-gate ok`。脚本本须同源，
+   闸口主要覆盖跨源重定向目标头。
+3. **COOP 导航切断真执行**：coop_page_begin 在
+   状态重置前判定——跨源导航且旧/新任一文档
+   COOP same-origin 时切断全部存活弹窗关系
+   （`COOP nav-severed`），report-only 只报告
+   不切断（`COOP nav-report`）；报告因文档缓冲
+   占用延到下个 coop_tick 发出（property=
+   navigation）。顶层 opener 本恒 null，切断
+   执行在弹窗/opener 关系状态与报告联动上
+   （明标）。
+4. **弹窗目标 COOP 预抓判定**：window.open 跨源
+   非 noopener 目标先 GET 预抓头（文档仍不
+   加载、不开 tab，明标），目标 COOP
+   same-origin 时即使 opener 为 unsafe-none／
+   same-origin-allow-popups 也切断
+   （severed-by-target＋报告）；命名窗复用与
+   弹窗 location.href 跨源导航同判定
+   （severed-by-navigation）；预抓失败回退
+   opener 策略单独判定。
+5. **credentialless 免 CORP 偏差修正**：
+   credentialless 下 CORP 不再执法（只省
+   cookie），子资源与 iframe 文档两路同免，
+   `COEP credentialless corp-exempt` 标记；
+   无 COEP 时 CORP 单独仍执法不变。
+6. **SAB 原型修正**：SharedArrayBuffer.prototype
+   不再继承 ArrayBuffer.prototype（只继承
+   Object.prototype），自有 byteLength／
+   maxByteLength／growable=false／slice（返新
+   SAB）／grow 抛 RangeError／Symbol.toStringTag。
+7. **Atomics.wait 真阻塞子集**：有限 timeout 真
+   阻塞到截止或值变化（worker/wasm 两 shim
+   同步），值不等 not-equal、无限 timeout 仍
+   抛 TypeError、notify 返 0——单 agent 无他者
+   可 notify，明标保留。
+
+IFRAME：
+8. **子文档样式隔离**：复用 shadow 序列化隔离
+   机器——frame 内元素打 data-sh=100000+idx，
+   子 style 按 frame id 重写、父 style 加
+   :not([data-sh])，嵌套取最内层，shadow 在
+   frame 内取 shadow id；DOM 选择器后端同步
+   打标，getComputedStyle 与流后端一致。外链
+   <link> 表不重写（同 shadow 残余）、子
+   body/html 选择器因外壳剥离可能不生效、继承
+   属性仍可经布局继承跨界（明标）。
+9. **嵌套 frame parent/top/length**：parent/top
+   按真实嵌套，length 只数直属子 frame，命名/
+   索引属性按文档分发，frameElement/父
+   document/origin/location/postMessage/消息
+   监听/访问判定全部对真实父文档。嵌套帧的
+   初始 base URL 与 COEP/CSP/Permissions
+   Policy/sandbox 继承未全面重构（明标）。
+10. **子 timers/fetch frame context**：timer 注册
+    捕获 cur_frame、触发时恢复；子窗
+    fetch/setTimeout/setInterval/queueMicrotask
+    包装以子帧身份执行；子帧相对 URL
+    （fetch/Request/XHR）按子文档 initiator
+    解析。promise reaction 一般仍无 frame
+    context（queueMicrotask 包装除外，明标）。
+11. **loading=lazy 真延迟**：视口外（+256px
+    预看）不加载（lazy-defer），滚动进入后
+    加载（lazy-load）；contentWindow/Document
+    不强制加载；几何未知时急切加载（明标），
+    无行宿主以下一行顶近似位置。
+12. **referrerpolicy/allow 真生效**：此前
+    FETCHMETA-S1（referrerpolicy→Referer/
+    document.referrer）与 PERMPOL-S1/PNA-S1
+    （allow→Permissions Policy）已落地，本步
+    在 iframe 模式补夹具腿实证（camera 'none'
+    拒绝、geolocation 允许；no-referrer 空、
+    origin 形）。
+13. **button type=submit 触发提交**：form 内
+    button（缺省/非法 type 亦提交，type=
+    button/reset 除外）注册 FT_SUBMIT，点按
+    先派发 click、未 preventDefault 则提交
+    （sandbox allow-forms 闸口/帧导航/GET
+    数据集含命名提交者走既有表单路由）；
+    hidden input 不再抢行/点按。程序化
+    el.click() 默认动作未建模（明标）。
+14. **内部滚动/裁剪子集**：指定 height 的
+    iframe 绘制期真裁剪（盒/行/表/网格线/
+    float 背景子集，行粒度），子
+    scrollTo/scrollBy 偏移真移动绘制
+    （scrollBy 修正为相对）。布局空间仍为
+    内容高不收缩、媒体/canvas 不裁剪、横向
+    裁剪非子集重点（明标）。
+
+**验收**：coopcoep 模式扩腿——/xiso2.html
+5 腿（font 闸口四象限＋SAB 原型＋Atomics.wait
+真阻塞 60ms＋SW register/update 闸口标记）、
+/xiso3.html 与 /xiso3b.html 各 3 腿（目标 COOP
+预抓切断/保留/导航切断）、COOP 导航切断＋
+报告、/xiso-cred2.html 3 腿（credentialless
+免 CORP image/fetch/iframe）；iframe 模式扩腿
+——/iframe2.html（样式隔离双向、嵌套
+parent/top/length/postMessage 中继、子 timer/
+fetch/setTimeout context、allow、referrerpolicy）
+＋/iframe3.html（裁剪截图红有蓝无→子滚动后
+蓝现、button submit 导航 q=btn、type=button
+不导航、lazy 延迟→拖动滚动加载）。夹具全英文
+零新字。证据 logs/parallel-{coopcoep,iframe}-
+{serial,proxy,site}.log、results/parallel-iframe-*.png。
+
+**回归与门禁**：coopcoep/iframe/csp/origin/
+wgate/worker/sw/permpol 八模式 rc=0（origin
+一轮 demo 导航 status -1 flake、iframe 一轮
+demo 子帧加载失败 flake，均复跑 rc=0，未
+掩盖）。BUILD_UI rc=0，UI Image 43,529,904 B／
+MD5 `81d6d5305bcfacf899ee69846585e065`。三门禁全过：默认
+构建 MD5 `07ff86acf3959c10ec7373ac93488b9a`、
+run-shell.sh 与 s8 基线 diff 零、font_data.h
+MD5 `ce9d3ff55674695d9c436a55e7111f0c` 零新字、
+无 QEMU 残留。环境插曲：中途两次服务/VM
+重启丢工具链。第一次按既定流程恢复（源备份
+state/ubuntu.sources.residual-s2.bak→清华源
+整行换 URIs→装 qemu-system-arm/
+gcc-aarch64-linux-gnu/device-tree-compiler→
+还原 azure+cogent 源行）；第二次系统 intent
+replay 自行装回。两次核验 QEMU 8.2.2／
+gcc 13.3.0／dtc 1.7.0 对版，源行原样。
+tls_root_ca.h 既有修改未纳入本步，产物/
+logs/results/state 不提交。
+
+**残余明标**：弹窗文档不加载只预抓头；字体
+抓取过闸口但不渲染；Atomics.wait 无限等待抛
+错、notify 无他 agent 可唤；外链表样式不隔
+离、子 body/html 选择器外壳剥离、继承属性
+跨界；嵌套帧策略继承未全面重构；promise
+reaction 无 frame context；lazy 几何未知急切
+加载；el.click() 提交默认动作未建模；帧裁剪
+为绘制子集（布局不收缩、行粒度、媒体不裁）。
+**浏览器面：COOPCOEP/IFRAME 两步残余基本
+销账，余项皆为明标子集边界。**

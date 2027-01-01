@@ -68,6 +68,7 @@
 
 extern void js_host_marker(const char *text);
 extern int iframe_cur_frame(void); /* iframe.c */
+extern void iframe_current_origin(char *out, int cap);
 
 /* ---------- small helpers ---------- */
 static int ci_eq(const char *a, const char *b)
@@ -560,8 +561,16 @@ int fm_headers(const struct fm_ctx *ctx,
         char origin[560];
         fm_parse_url(ctx->initiator, &ia);
         if (ia.ok && !fm_same_origin(&ia, &b)) {
+            /* ORIGIN-S1: the Origin header is the
+               serialized origin, no trailing slash
+               (that form is Referer-only) */
             fm_origin_value(&ia, origin,
                             (int)sizeof origin);
+            {
+                int ol = (int)strlen(origin);
+                if (ol > 0 && origin[ol - 1] == '/')
+                    origin[ol - 1] = 0;
+            }
             n += snprintf(out + n, (size_t)(cap - n),
                           "Origin: %s\r\n", origin);
         }
@@ -763,10 +772,33 @@ int fm_current_policy(void)
 void fm_current_initiator(char *out, int cap)
 {
     int f = iframe_cur_frame();
+    /* ORIGIN-S1: an opaque-origin initiator (sandbox
+       without allow-same-origin, data:) has no
+       referrer source at all */
+    {
+        char org[320];
+        iframe_current_origin(org, (int)sizeof org);
+        if (ci_eq(org, "null")) {
+            if (cap > 0)
+                out[0] = 0;
+            return;
+        }
+    }
     if (f >= 0 && f < FM_MAX_FRAMES &&
         g_fm.frames[f].used &&
         g_fm.frames[f].url[0] &&
-        !ci_eq(g_fm.frames[f].url, "about:blank")) {
+        !ci_eq(g_fm.frames[f].url, "about:blank") &&
+        !ci_eq(g_fm.frames[f].url, "about:srcdoc")) {
+        /* ORIGIN-S1: a data: child is opaque - no
+           referrer source (empty initiator); srcdoc /
+           about:blank inherit the parent document as
+           referrer source, below */
+        if (ci_prefix(g_fm.frames[f].url, "data:") ||
+            ci_prefix(g_fm.frames[f].url, "blob:null/")) {
+            if (cap > 0)
+                out[0] = 0;
+            return;
+        }
         scopy(out, g_fm.frames[f].url, cap);
         return;
     }

@@ -2026,6 +2026,13 @@ void wasm_install_classes(JSContext *ctx, JSRuntime *rt)
             "if(t===undefined||t===Infinity)"
             "throw new TypeError('Atomics.wait would block "
             "the single-threaded agent');"
+            /* RESIDUAL-S2: finite wait truly blocks */
+            "var dl=Date.now()+Math.max(0,t);"
+            "while(Date.now()<dl){"
+            "var c2=ta[i];"
+            "var s2=(typeof c2==='bigint')"
+            "?c2===BigInt(v):c2===(v|0);"
+            "if(!s2)return 'ok';}"
             "return 'timed-out';};"
             "if(typeof Atomics!=='undefined'){"
             "Atomics.wait=waitFn;"

@@ -11,14 +11,17 @@
  * synchronous host fetch ungated.
  *
  * Stated subset / inheritance, honest boundary:
- *  - The CSP and Permissions-Policy state consulted
- *    is the creating page's (the only policy state
- *    this browser keeps); a worker script's own
- *    response policy is not installed, so a worker
- *    outliving its page is gated by the last page
- *    policy. Same for a service worker answering a
- *    navigation before any page policy exists (no
- *    policy = allowed, as on the page).
+ *  - CSP-S2: a worker/SW script response policy is
+ *    installed per realm (csp.c) and its connect-src
+ *    governs realm fetch, replacing the page set.
+ *    A realm whose script carried no CSP falls back
+ *    to the creating page's policy (the WGATE-S1
+ *    inheritance), so a worker outliving its page is
+ *    gated by the last page policy; same for a
+ *    service worker answering a navigation before
+ *    any page policy exists (no policy = allowed,
+ *    as on the page).  Permissions-Policy state is
+ *    still the creating page's.
  *  - Redirect hops are not re-gated one by one; the
  *    final URL re-decides cross-origin for the ACAO
  *    check and opaque masking (the CORS-S1 page
@@ -64,6 +67,16 @@ struct wg_req {
     const char *worker_url; /* realm script URL: the
                                origin / address-space
                                initiator */
+    const char *origin;     /* ORIGIN-S1: realm origin
+                               override (blob:/data:
+                               workers inherit the
+                               creator origin, which
+                               the script URL alone
+                               does not carry); 0 =
+                               derive from worker_url */
+    const char *csp_realm_url; /* CSP-S2: script URL
+                               keying the realm policy
+                               slot (0 = page set) */
     const char *url;        /* resolved target */
     const char *method;     /* normalized by caller
                                (uppercase token) */

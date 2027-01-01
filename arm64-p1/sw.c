@@ -82,6 +82,7 @@
 #include "fetchmeta.h" /* FETCHMETA-S1 */
 #include "csp.h" /* CSP-S1 */
 #include "wgate.h" /* WGATE-S1 */
+#include "coopcoep.h" /* COOPCOEP-S1 */
 
 extern void *malloc(size_t);
 extern void *calloc(size_t, size_t);
@@ -116,6 +117,7 @@ extern void js_invoke(void *fn, void *arg, void *stack_top);
 /* page-side event queue (jsrun.c): kind 0 controllerchange,
    1 updatefound, 2 statechange */
 extern void js_sw_event(int kind, int reg, int worker);
+extern void js_sw_page_message(const char *json);
 /* NOTIF-S1 (notif.c): registration notification surface
    + Notification object builder for click/close events */
 extern void notif_reg_props(JSContext *ctx, JSRuntime *rt,
@@ -283,20 +285,20 @@ static int sw_parse_url(const char *url, char *scheme, int scap,
     return 0;
 }
 /* origin = scheme://auth with default port stripped;
-   "opaque" for non-http(s) */
+   "null" for non-http(s) (ORIGIN-S1) */
 static void sw_origin_of(const char *url, char *out, int cap)
 {
     char scheme[16], auth[320], path[SW_URL_MAX];
     int al, is_http, is_https;
     if (sw_parse_url(url, scheme, sizeof scheme, auth,
                      sizeof auth, path, sizeof path) != 0) {
-        sw_scopy(out, "opaque", cap);
+        sw_scopy(out, "null", cap);
         return;
     }
     is_http = sw_eq(scheme, "http");
     is_https = sw_eq(scheme, "https");
     if (!is_http && !is_https) {
-        sw_scopy(out, "opaque", cap);
+        sw_scopy(out, "null", cap);
         return;
     }
     al = sw_slen(auth);
@@ -1876,7 +1878,8 @@ int sw_cache_put_c(int ci, const char *url, int status,
     sw_persist_caches();
     return 0;
 }
-int sw_cache_add_c(int ci, const char *url)
+int sw_cache_add_c(int ci, const char *url,
+                   const char *csp_realm_url)
 {
     int status = -1, hlen = 0, blen = 0, rc;
     static char hdrs[4096];
@@ -1898,6 +1901,7 @@ int sw_cache_add_c(int ci, const char *url)
         struct wg_out gout;
         memset(&rq, 0, sizeof rq);
         rq.worker_url = worker_url;
+        rq.csp_realm_url = csp_realm_url;
         rq.url = url;
         rq.method = "GET";
         rq.mode = WG_MODE_CORS;
@@ -2191,9 +2195,24 @@ static JSValue sw_cache_add_fn(JSContext *ctx, JSValueConst t,
                                int magic)
 {
     struct sw_cache_obj *o = sw_cache_self(t);
+    char realm_url[SW_URL_MAX];
     if (!o || argc < 1)
         return sw_promise_rejected(
             ctx, sw_type_error(ctx, "bad request"));
+    /* CSP-S2: Cache add/addAll in the SW realm ride
+       the script response policy */
+    {
+        JSValue glob = JS_GetGlobalObject(ctx);
+        JSValue bv = JS_GetPropertyStr(ctx, glob,
+                                      "__sw_base");
+        const char *bs = JS_ToCString(ctx, bv);
+        sw_scopy(realm_url, bs ? bs : "",
+                 (int)sizeof realm_url);
+        if (bs)
+            JS_FreeCString(ctx, bs);
+        JS_FreeValue(ctx, bv);
+        JS_FreeValue(ctx, glob);
+    }
     if (!magic) {
         char url[SW_URL_MAX];
         int rc;
@@ -2201,7 +2220,8 @@ static JSValue sw_cache_add_fn(JSContext *ctx, JSValueConst t,
                        0) != 0)
             return sw_promise_rejected(
                 ctx, sw_type_error(ctx, "bad request"));
-        rc = sw_cache_add_c(o->cache, url);
+        rc = sw_cache_add_c(o->cache, url,
+                            realm_url[0] ? realm_url : 0);
         if (rc == -1)
             return sw_promise_rejected(ctx,
                                        sw_quota_error(ctx));
@@ -2233,7 +2253,9 @@ static JSValue sw_cache_add_fn(JSContext *ctx, JSValueConst t,
                     ctx, sw_type_error(ctx, "bad request"));
             }
             JS_FreeValue(ctx, item);
-            rc = sw_cache_add_c(o->cache, url);
+            rc = sw_cache_add_c(
+                o->cache, url,
+                realm_url[0] ? realm_url : 0);
             if (rc == -1)
                 return sw_promise_rejected(
                     ctx, sw_quota_error(ctx));
@@ -2792,6 +2814,51 @@ static JSValue sw_clients_claim_fn(JSContext *ctx,
     sw_persist_regs();
     return sw_promise_resolved(ctx, JS_UNDEFINED);
 }
+/* ORIGIN-S1: a Client face for the one tracked page;
+   postMessage queues a message event on the page's
+   serviceWorker container (jsrun.c delivers). Used by
+   clients.matchAll and as the message event source,
+   which was null before (no SW -> page channel). */
+static JSValue sw_client_postmessage_fn(JSContext *ctx,
+                                        JSValueConst t,
+                                        int argc,
+                                        JSValueConst *argv,
+                                        int magic)
+{
+    JSValue json;
+    const char *s;
+    (void)t; (void)magic;
+    if (argc < 1)
+        return JS_UNDEFINED;
+    json = JS_JSONStringify(ctx, argv[0], JS_UNDEFINED,
+                            JS_UNDEFINED);
+    s = JS_ToCString(ctx, json);
+    if (s) {
+        js_sw_page_message(s);
+        JS_FreeCString(ctx, s);
+    }
+    JS_FreeValue(ctx, json);
+    return JS_UNDEFINED;
+}
+static JSValue sw_client_wrap(JSContext *ctx, int wi)
+{
+    JSValue c = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, c, "url",
+                      JS_NewString(ctx, g_page_url));
+    JS_SetPropertyStr(ctx, c, "type",
+                      JS_NewString(ctx, "window"));
+    JS_SetPropertyStr(ctx, c, "id",
+                      JS_NewString(ctx, "1"));
+    JS_SetPropertyStr(ctx, c, "focused",
+                      JS_NewBool(ctx, 1));
+    JS_SetPropertyStr(
+        ctx, c, "postMessage",
+        JS_NewCFunctionMagic(ctx,
+                             sw_client_postmessage_fn,
+                             "postMessage", 1,
+                             JS_CFUNC_generic_magic, wi));
+    return c;
+}
 static JSValue sw_clients_matchall_fn(JSContext *ctx,
                                       JSValueConst t, int argc,
                                       JSValueConst *argv,
@@ -2813,16 +2880,9 @@ static JSValue sw_clients_matchall_fn(JSContext *ctx,
         sw_path_only(g_page_url, ppath, SW_URL_MAX);
         if (sw_eq(origin, g->origin) &&
             sw_starts(ppath, spath)) {
-            JSValue c = JS_NewObject(ctx);
-            JS_SetPropertyStr(ctx, c, "url",
-                              JS_NewString(ctx, g_page_url));
-            JS_SetPropertyStr(ctx, c, "type",
-                              JS_NewString(ctx, "window"));
-            JS_SetPropertyStr(ctx, c, "id",
-                              JS_NewString(ctx, "1"));
-            JS_SetPropertyStr(
-                ctx, c, "focused", JS_NewBool(ctx, 1));
-            JS_SetPropertyUint32(ctx, arr, 0, c);
+            JS_SetPropertyUint32(
+                ctx, arr, 0,
+                sw_client_wrap(ctx, magic));
         }
     }
     return sw_promise_resolved(ctx, arr);
@@ -3019,11 +3079,12 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
             hdrtext[0] = 0;
     }
     {
-        /* WGATE-S1: CSP connect-src + CORS/PNA/
-           Permissions-Policy gate + Origin injection.
-           The realm origin is the script URL; the
-           policy state is the creating page's
-           (stated inheritance). */
+        /* WGATE-S1/CSP-S2: CSP connect-src (the SW
+           script response policy when installed, else
+           the creating page's - stated inheritance)
+           + CORS/PNA/Permissions-Policy gate + Origin
+           injection.  The realm origin is the script
+           URL. */
         char base[SW_URL_MAX];
         struct wg_req rq;
         struct wg_out gout;
@@ -3039,6 +3100,7 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
         JS_FreeValue(ctx, glob);
         memset(&rq, 0, sizeof rq);
         rq.worker_url = base;
+        rq.csp_realm_url = base;
         rq.url = url;
         rq.method = method;
         rq.hdrtext = hdrtext[0] ? hdrtext : 0;
@@ -3258,6 +3320,12 @@ static int sw_ensure_realm(int wi)
         w->ctx, v, "origin",
         JS_NewString(w->ctx, g_regs[w->reg].origin));
     JS_SetPropertyStr(w->ctx, glob, "location", v);
+    /* ORIGIN-S1: self.origin === location.origin
+       (the registration origin; scope is checked
+       same-origin at register time) */
+    JS_SetPropertyStr(
+        w->ctx, glob, "origin",
+        JS_NewString(w->ctx, g_regs[w->reg].origin));
     /* navigator */
     v = JS_NewObject(w->ctx);
     JS_SetPropertyStr(
@@ -3585,6 +3653,23 @@ static int sw_fetch_and_install(int ri, const char *script_url,
         sw_marker2("update fetch fail ", script_url);
         return -1;
     }
+    /* RESIDUAL-S2: the SW script response rides the
+       COEP/CORP gate like a worker script. Scripts
+       are same-origin by registration rule, so this
+       passes in the common case; a cross-origin
+       redirect target is gated on its own headers
+       before the redirect refusal below. */
+    if (!coop_subresource_allow(
+            "serviceworker",
+            final_url[0] ? final_url : script_url,
+            hdrs, hlen)) {
+        free(body);
+        sw_scopy(err, "script blocked by COEP/CORP",
+                 errcap);
+        sw_marker2("update coop-blocked ", script_url);
+        return -1;
+    }
+    sw_marker2("coop-gate ok ", script_url);
     if (!sw_eq(final_url, script_url)) {
         /* spec: a redirect on the script fetch fails
            registration (subset stated) */
@@ -3618,6 +3703,11 @@ static int sw_fetch_and_install(int ri, const char *script_url,
         sw_scopy(err, "script too large", errcap);
         return -1;
     }
+    /* CSP-S2: the SW script response policy installs
+       as this realm's set, refreshed on every update
+       check even when the script bytes are unchanged
+       (a response without CSP clears the slot) */
+    csp_realm_install(script_url, hdrs, hlen);
     /* byte-compare against installing/waiting/active */
     for (slot = 0; slot < 3; slot++) {
         int wi = slot == 0 ? g->installing
@@ -4156,7 +4246,8 @@ static int sw_msg_inner(void *arg)
         data = JS_NULL;
     }
     JS_SetPropertyStr(w->ctx, ev, "data", data);
-    JS_SetPropertyStr(w->ctx, ev, "source", JS_NULL);
+    JS_SetPropertyStr(w->ctx, ev, "source",
+                      sw_client_wrap(w->ctx, a->wi));
     JS_SetPropertyStr(w->ctx, ev, "ports",
                       JS_NewArray(w->ctx));
     sw_fire(a->wi, 3, ev, &d);

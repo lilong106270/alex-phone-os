@@ -42,6 +42,7 @@ int coop_subresource_allow(const char *kind,
  * plus the parent COEP rule (require-corp: the child
  * needs CORP opt-in or its own COEP).  *child_isolated
  * receives the child's crossOriginIsolated truth. */
+void coop_font_queue(const char *url);
 int coop_frame_allow(const char *url, const char *hdrs,
                      int hlen, int *child_isolated);
 

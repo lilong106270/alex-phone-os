@@ -198,9 +198,14 @@ struct js_timer {
     int id;
     int active;
     int interval; /* ms, 0 = one-shot */
+    int frame;    /* RESIDUAL-S2: registering frame
+                     (-1 = top page); fills the old
+                     padding, size unchanged */
     u64 due;      /* monotonic ms */
     JSValue fn;
 };
+extern int iframe_cur_frame(void);
+extern int iframe_set_cur_frame(int idx);
 static struct js_timer g_timers[JS_MAX_TIMERS];
 static int g_timer_seq = 1;
 
@@ -228,6 +233,7 @@ static JSValue js_timer_fn(JSContext *ctx, JSValueConst this_val,
     g_timers[i].active = 1;
     g_timers[i].interval = magic ? (msd < 1 ? 1 : (int)msd) : 0;
     g_timers[i].due = js_host_millis() + (u64)msd;
+    g_timers[i].frame = iframe_cur_frame();
     g_timers[i].fn = JS_DupValue(ctx, argv[0]);
     return JS_NewInt32(ctx, id);
 }
@@ -400,6 +406,15 @@ extern JSValue iframe_sandbox_list(JSContext *ctx,
 extern void iframe_src_changed(int host);
 extern void iframe_dispatch_enter(int node);
 extern void iframe_dispatch_exit(void);
+/* ORIGIN-S1 (iframe.c / ui.c) */
+extern void iframe_current_origin(char *out, int cap);
+extern void iframe_page_origin(char *out, int cap);
+extern const char *iframe_page_domain_get(void);
+extern int iframe_page_domain_set(const char *val);
+extern int js_host_cookie_get(const char *url, char *out,
+                              int cap);
+extern void js_host_cookie_set(const char *url,
+                               const char *val);
 /* CSP-S1: Content Security Policy subset (csp.c) */
 extern void csp_install(JSContext *ctx, JSRuntime *rt,
                         JSValue glob, const char *url);
@@ -407,6 +422,8 @@ extern void csp_tick(void);
 extern void csp_end_page(void);
 extern void *csp_live_table(int *size);
 extern int csp_allow_url(int dir, const char *url);
+extern int csp_allow_inline_handler(const char *text,
+                                    int len); /* CSP-S2 */
 #define CSPD_CONNECT_JS 4
 /* TT-S1: Trusted Types + Sanitizer subset (tt.c) */
 extern void tt_install(JSContext *ctx, JSRuntime *rt,
@@ -9181,6 +9198,7 @@ static void js_queue_obj_event(JSContext *ctx,
     g_timers[i].active = 1;
     g_timers[i].interval = 0;
     g_timers[i].due = js_host_millis();
+    g_timers[i].frame = -1;
     g_timers[i].fn = fn;
 }
 static void js_mse_track(JSContext *ctx, JSValue obj,
@@ -9250,14 +9268,16 @@ static void js_mse_maybe_sourceopen(JSContext *ctx,
 static void js_mse_note_attach(JSContext *ctx, int node,
                                const char *src)
 {
-    static const char pre[] = "blob:alexphone-ms-";
+    /* ORIGIN-S1: blob:<origin>/alexphone-ms-<id>
+       (legacy blob:alexphone-ms-<id> still parses) */
+    const char *pre = strstr(src, "alexphone-ms-");
     int id = 0, i;
     JSValue obj;
-    if (strncmp(src, pre, sizeof pre - 1) != 0) {
+    if (!pre || strncmp(src, "blob:", 5) != 0) {
         js_mse_clear_srcobj(ctx, node);
         return;
     }
-    for (i = (int)sizeof pre - 1;
+    for (i = (int)(pre - src) + 13;
          src[i] >= '0' && src[i] <= '9'; i++)
         id = id * 10 + (src[i] - '0');
     obj = js_mse_find_obj(id);
@@ -10220,9 +10240,12 @@ static JSValue js_url_create_object_url(
                                  "object required");
     m = js_mse_of(argv[0]);
     if (m) {
-        snprintf(buf, sizeof buf,
-                 "blob:alexphone-ms-%d", m->id);
-        return JS_NewString(ctx, buf);
+        char org[320];
+        char big[512];
+        iframe_current_origin(org, (int)sizeof org);
+        snprintf(big, sizeof big,
+                 "blob:%s/alexphone-ms-%d", org, m->id);
+        return JS_NewString(ctx, big);
     }
     {
         struct js_blob *b = js_blob_of(argv[0]);
@@ -10234,9 +10257,16 @@ static JSValue js_url_create_object_url(
             if (id < 0)
                 return JS_ThrowRangeError(
                     ctx, "too many blob URLs");
-            snprintf(buf, sizeof buf,
-                     "blob:alexphone-blob-%d", id);
-            return JS_NewString(ctx, buf);
+            {
+                char org[320];
+                char big[512];
+                iframe_current_origin(org,
+                                      (int)sizeof org);
+                snprintf(big, sizeof big,
+                         "blob:%s/alexphone-blob-%d",
+                         org, id);
+                return JS_NewString(ctx, big);
+            }
         }
     }
     return JS_ThrowTypeError(
@@ -10252,12 +10282,10 @@ static JSValue js_url_revoke_object_url(
     if (argc > 0) {
         const char *s = JS_ToCString(ctx, argv[0]);
         if (s) {
-            static const char pre[] =
-                "blob:alexphone-blob-";
-            int i = 0, id = 0;
-            while (pre[i] && s[i] == pre[i])
-                i++;
-            if (!pre[i]) {
+            const char *pre =
+                strstr(s, "alexphone-blob-");
+            if (pre && strncmp(s, "blob:", 5) == 0) {
+                int i = (int)(pre - s) + 15, id = 0;
                 while (s[i] >= '0' && s[i] <= '9')
                     id = id * 10 + (s[i++] - '0');
                 if (id > 0)
@@ -11837,6 +11865,70 @@ static void js_click_body(void *arg)
             if (fa_ev_flag(g_ctx, ev, "_imm"))
                 break;
         }
+        /* CSP-S2: inline event-handler attribute
+           (on<type>="...") runs at its chain node,
+           compiled as function(event){...} with
+           this=element, gated by the script-src-attr
+           rule ('unsafe-hashes' + hash, or
+           'unsafe-inline' when not ignored).  Before
+           this step only resource onload/onerror
+           attributes ran.  A script-set on<type>
+           property wins over the attribute (stated;
+           the property itself is not invoked by this
+           dispatch - the existing subset).  Returning
+           false cancels the event.  Order vs
+           addEventListener listeners: after them
+           (stated).  Child-document handlers route to
+           the child policy via iframe_dispatch_enter
+           + csp.c child routing. */
+        {
+            char pname[40], code[1024];
+            snprintf(pname, sizeof pname, "on%s", tname);
+            if (dom_get_attr(chain[i], pname, code,
+                             (int)sizeof code) >= 0 &&
+                code[0]) {
+                JSValue el = js_wrap_any(chain[i]);
+                JSValue prop = JS_GetPropertyStr(
+                    g_ctx, el, pname);
+                int prop_fn =
+                    JS_IsFunction(g_ctx, prop);
+                JS_FreeValue(g_ctx, prop);
+                if (!prop_fn &&
+                    csp_allow_inline_handler(
+                        code, (int)strlen(code))) {
+                    char src[1200];
+                    JSValue f;
+                    snprintf(src, sizeof src,
+                             "(function(event){%s})",
+                             code);
+                    g_js_interrupted = 0;
+                    g_js_deadline = js_host_millis() +
+                                    JS_TIMER_BUDGET_MS;
+                    f = JS_Eval(g_ctx, src,
+                                strlen(src),
+                                "inline-handler",
+                                JS_EVAL_TYPE_GLOBAL);
+                    if (JS_IsFunction(g_ctx, f)) {
+                        JSValue r = JS_Call(g_ctx, f, el,
+                                            1, &ev);
+                        if (JS_IsException(r))
+                            js_report_exception(g_ctx);
+                        else if (JS_IsBool(r) &&
+                                 JS_ToBool(g_ctx, r) == 0)
+                            JS_SetPropertyStr(
+                                g_ctx, ev,
+                                "defaultPrevented",
+                                JS_TRUE);
+                        JS_FreeValue(g_ctx, r);
+                    } else if (JS_IsException(f)) {
+                        js_report_exception(g_ctx);
+                    }
+                    JS_FreeValue(g_ctx, f);
+                    g_js_deadline = 0;
+                }
+                JS_FreeValue(g_ctx, el);
+            }
+        }
         {
             int stopped = fa_ev_flag(g_ctx, ev,
                                       "_stopped");
@@ -11917,7 +12009,7 @@ void js_dom_resource_event(int node, const char *type)
     /* handler property / attribute */
     {
         JSValue el = js_el_wrap(node);
-        char pname[16], code[1024];
+        char pname[16];
         JSValue fn;
         snprintf(pname, sizeof pname, "on%s", type);
         fn = JS_GetPropertyStr(g_ctx, el, pname);
@@ -11936,43 +12028,10 @@ void js_dom_resource_event(int node, const char *type)
                 js_report_exception(g_ctx);
             JS_FreeValue(g_ctx, r);
             JS_FreeValue(g_ctx, ev);
-        } else if (dom_get_attr(node, pname, code,
-                                (int)sizeof code) >= 0 &&
-                   code[0]) {
-            /* inline handler attribute: compiled as
-               function(event){...} with this=element;
-               CSP script-src-attr folds into the
-               inline-script gate */
-            extern int csp_allow_inline(int, const char *,
-                                        const char *, int);
-            if (csp_allow_inline(1 /* CSPD_SCRIPT */, "", code,
-                                 (int)strlen(code))) {
-                char src[1200];
-                JSValue f, ev, r;
-                snprintf(src, sizeof src,
-                         "(function(event){%s})", code);
-                f = JS_Eval(g_ctx, src, strlen(src),
-                            "inline-handler",
-                            JS_EVAL_TYPE_GLOBAL);
-                if (JS_IsFunction(g_ctx, f)) {
-                    ev = JS_NewObject(g_ctx);
-                    JS_SetPropertyStr(
-                        g_ctx, ev, "type",
-                        JS_NewString(g_ctx, type));
-                    JS_SetPropertyStr(
-                        g_ctx, ev, "target",
-                        JS_DupValue(g_ctx, el));
-                    r = JS_Call(g_ctx, f, el, 1, &ev);
-                    if (JS_IsException(r))
-                        js_report_exception(g_ctx);
-                    JS_FreeValue(g_ctx, r);
-                    JS_FreeValue(g_ctx, ev);
-                } else if (JS_IsException(f)) {
-                    js_report_exception(g_ctx);
-                }
-                JS_FreeValue(g_ctx, f);
-            }
         }
+        /* CSP-S2: the inline handler attribute ran in
+           js_click_body above (gated there); this
+           section keeps the onload/onerror property */
         JS_FreeValue(g_ctx, fn);
         JS_FreeValue(g_ctx, el);
     }
@@ -12233,12 +12292,15 @@ int js_has_click_listener(int node)
             return 1;
     return 0;
 }
-void js_dom_click_at(int node, int x, int y, int detail)
+/* RESIDUAL-S2: returns 1 when a handler called
+   preventDefault (the tap default action checks) */
+int js_dom_click_at(int node, int x, int y, int detail)
 {
     struct js_click_job job;
+    int prevented = 0;
     char mbuf[80], tag[24];
     if (!g_ctx || node <= 0)
-        return;
+        return 0;
     dom_tag_name(node, tag, (int)sizeof tag);
     snprintf(mbuf, sizeof mbuf, "domclick node=%d tag=%s",
              node, tag);
@@ -12256,8 +12318,10 @@ void js_dom_click_at(int node, int x, int y, int detail)
     job.in.buttons = 0;
     job.in.detail = detail;
     job.in.related = -1;
+    job.prevented_out = &prevented;
     js_invoke((void *)js_click_body, &job,
               (void *)(g_js_stack + (1 << 20)));
+    return prevented;
 }
 void js_dom_click(int node)
 {
@@ -13575,6 +13639,23 @@ static const JSCFunctionListEntry js_sig_proto_funcs[] = {
  * and its jar. */
 extern int js_host_resolve(const char *ref, char *out,
                            int cap);
+extern int sw_host_resolve(const char *base,
+                           const char *ref, char *out,
+                           int cap);
+/* RESIDUAL-S2: a child frame's relative fetch/XHR/
+   Request URL resolves against the child document,
+   not the top page */
+static int js_resolve_current(const char *ref, char *out,
+                              int cap)
+{
+    char init[512];
+    if (iframe_cur_frame() >= 0) {
+        fm_current_initiator(init, (int)sizeof init);
+        if (init[0])
+            return sw_host_resolve(init, ref, out, cap);
+    }
+    return js_host_resolve(ref, out, cap);
+}
 extern void js_host_net_reset(void);
 extern void js_host_net_cancel(int id);
 
@@ -13792,6 +13873,15 @@ static void cors_origin_of(const char *url, char *out,
     if (cap <= 0)
         return;
     out[0] = 0;
+    /* ORIGIN-S1: blob: carries the creator origin */
+    if (url && (url[0] == 'b' || url[0] == 'B') &&
+        (url[1] == 'l' || url[1] == 'L') &&
+        (url[2] == 'o' || url[2] == 'O') &&
+        (url[3] == 'b' || url[3] == 'B') &&
+        url[4] == ':') {
+        cors_origin_of(url + 5, out, cap);
+        return;
+    }
     while (p[n] && p[n] != ':' && n < 8)
         n++;
     if (p[n] != ':' || p[n + 1] != '/' || p[n + 2] != '/' ||
@@ -14223,8 +14313,19 @@ static void cors_plan_make(struct cors_plan *pl,
 {
     int i, simple;
     memset(pl, 0, sizeof *pl);
-    cors_page_origin(pl->origin, (int)sizeof pl->origin);
+    /* ORIGIN-S1: the fetching document's origin - a
+       child frame fetches as itself (cross-origin
+       child = its origin, opaque child = "null",
+       which is cross-origin to every http(s) target
+       and rides the Origin header as null) */
+    iframe_current_origin(pl->origin,
+                          (int)sizeof pl->origin);
     pl->xo = cors_is_xo(url, pl->origin);
+    if (strcmp(pl->origin, "null") == 0) {
+        char to[320];
+        cors_origin_of(url, to, (int)sizeof to);
+        pl->xo = strcmp(to, "null") != 0;
+    }
     cors_strip_forbidden(hh);
     if (mode == CORS_MODE_NOCORS && hh) {
         i = 0;
@@ -14285,8 +14386,15 @@ static void cors_plan_make(struct cors_plan *pl,
        (same-origin mode cross-origin already rejects
        before enqueue, and a same-origin target is by
        construction in the page's own space) */
-    pl->pna = mode != CORS_MODE_SAMEORIGIN &&
-              pna_more_private(g_js_url, url);
+    {
+        char init_url[JS_NET_URL_MAX];
+        fm_current_initiator(init_url,
+                             (int)sizeof init_url);
+        pl->pna = mode != CORS_MODE_SAMEORIGIN &&
+                  pna_more_private(
+                      init_url[0] ? init_url : g_js_url,
+                      url);
+    }
     pl->need_preflight = (pl->xo &&
                           mode == CORS_MODE_CORS &&
                           !simple) || pl->pna;
@@ -16008,7 +16116,7 @@ static JSValue js_req_ctor(JSContext *ctx,
     } else {
         const char *u = JS_ToCString(ctx, argv[0]);
         if (!u ||
-            js_host_resolve(u, resolved,
+            js_resolve_current(u, resolved,
                             (int)sizeof resolved) != 0) {
             if (u)
                 JS_FreeCString(ctx, u);
@@ -16155,9 +16263,9 @@ static JSValue js_fetch_fn(JSContext *ctx,
         o.fm_ref_kind = src->fm_ref_kind;
     } else {
         const char *u = JS_ToCString(ctx, argv[0]);
-        if (!u || js_host_resolve(u, resolved,
-                                  (int)sizeof resolved) !=
-                      0) {
+        if (!u || js_resolve_current(
+                      u, resolved,
+                      (int)sizeof resolved) != 0) {
             if (u)
                 JS_FreeCString(ctx, u);
             fail = "fetch: bad url";
@@ -16409,8 +16517,8 @@ static JSValue js_xhr_open(JSContext *ctx,
     m = JS_ToCString(ctx, argv[0]);
     u = JS_ToCString(ctx, argv[1]);
     if (m && u &&
-        js_host_resolve(u, resolved,
-                        (int)sizeof resolved) == 0) {
+        js_resolve_current(u, resolved,
+                           (int)sizeof resolved) == 0) {
         struct js_net_req *r = &g_net_reqs[i];
         char mm[16];
         /* FETCH-S1: any method token (validated and
@@ -25740,31 +25848,80 @@ static JSValue js_loc_set(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
-/* SW-S1: location parts (protocol/host/hostname/port/
-   pathname/search/origin) parsed live from the page URL */
+/* SW-S1 + ORIGIN-S1: location parts parsed live
+   from the page URL, canonical form: scheme/host
+   lowercased, userinfo stripped, default port
+   stripped from host/port/origin, origin is the
+   serialized origin ("null" for opaque schemes -
+   data:/file:/about: - blob: carries its creator).
+   magic: 0 protocol 1 host 2 hostname 3 pathname
+   4 search 5 origin 6 port 7 hash */
 static JSValue js_loc_part_get(JSContext *ctx,
                                JSValueConst this_val,
                                int magic)
 {
     const char *u = nav_current_url(), *p, *auth, *path;
     char buf[JS_URL_MAX];
-    int n;
+    int n, i;
     (void)this_val;
     if (!u)
         u = g_js_url;
+    if (magic == 5) { /* origin */
+        /* the effective origin (document.domain
+           relaxation included) for the loaded
+           document; a same-document URL move does
+           not change it */
+        char org[320];
+        iframe_page_origin(org, (int)sizeof org);
+        if (strcmp(org, "null") != 0 ||
+            strncmp(u, "http", 4) != 0)
+            return JS_NewString(ctx, org);
+        cors_origin_of(u, org, (int)sizeof org);
+        return JS_NewString(ctx, org);
+    }
+    if (magic == 7) { /* hash */
+        const char *h = strchr(u, '#');
+        return JS_NewString(ctx, h ? h : "");
+    }
     p = strstr(u, "://");
-    if (!p)
+    if (!p) {
+        if (magic == 0) {
+            const char *c = strchr(u, ':');
+            if (c && c - u < 30) {
+                n = (int)(c - u);
+                for (i = 0; i < n; i++)
+                    buf[i] = (char)cors_lower(
+                        (unsigned char)u[i]);
+                buf[n] = ':';
+                buf[n + 1] = 0;
+                return JS_NewString(ctx, buf);
+            }
+        }
+        if (magic == 3)
+            return JS_NewString(ctx, u);
         return JS_NewString(ctx, "");
+    }
     auth = p + 3;
     path = auth;
     while (*path && *path != '/' && *path != '?' &&
            *path != '#')
         path++;
+    /* strip userinfo */
+    {
+        const char *at = 0, *q;
+        for (q = auth; q < path; q++)
+            if (*q == '@')
+                at = q;
+        if (at)
+            auth = at + 1;
+    }
     if (magic == 0) { /* protocol */
         n = (int)(p - u);
         if (n > 30)
             n = 30;
-        memcpy(buf, u, (size_t)n);
+        for (i = 0; i < n; i++)
+            buf[i] = (char)cors_lower(
+                (unsigned char)u[i]);
         buf[n] = ':';
         buf[n + 1] = 0;
         return JS_NewString(ctx, buf);
@@ -25772,26 +25929,78 @@ static JSValue js_loc_part_get(JSContext *ctx,
     if (magic == 1 || magic == 2 || magic == 6) {
         const char *colon = 0, *q;
         int bracket = auth[0] == '[';
+        int is_https = (p - u == 5);
         for (q = auth; q < path; q++) {
             if (bracket) {
                 if (*q == ']')
                     bracket = 0;
-            } else if (*q == ':') {
+            } else if (*q == ':')
                 colon = q;
-                break;
-            }
         }
-        if (magic == 6)
-            return JS_NewString(ctx,
-                                colon ? colon + 1 : "");
+        /* default port reads as "" */
+        if (colon) {
+            int port = atoi(colon + 1);
+            if (port == (is_https ? 443 : 80) &&
+                (p - u == 4 || is_https))
+                colon = 0;
+        }
+        if (magic == 6) {
+            if (!colon)
+                return JS_NewString(ctx, "");
+            n = (int)(path - (colon + 1));
+            if (n >= JS_URL_MAX)
+                n = JS_URL_MAX - 1;
+            memcpy(buf, colon + 1, (size_t)n);
+            buf[n] = 0;
+            return JS_NewString(ctx, buf);
+        }
         {
             const char *end = magic == 1
-                                  ? path
-                                  : (colon ? colon : path);
+                                  ? (colon ? path
+                                           : (strchr(auth, ':') &&
+                                                      auth[0] != '['
+                                                  ? strchr(auth, ':')
+                                                  : path))
+                                  : (colon ? colon
+                                           : (auth[0] == '['
+                                                  ? path
+                                                  : (strchr(auth, ':')
+                                                         ? strchr(auth, ':')
+                                                         : path)));
+            /* host with a default port: cut at the
+               port colon even though colon was
+               cleared above */
+            if (magic == 1 && !colon && auth[0] != '[') {
+                const char *c2 = 0;
+                for (q = auth; q < path; q++)
+                    if (*q == ':')
+                        c2 = q;
+                if (c2 && atoi(c2 + 1) ==
+                              (is_https ? 443 : 80))
+                    end = c2;
+                else
+                    end = path;
+            }
+            if (magic == 1 && !colon && auth[0] == '[') {
+                const char *rb = strchr(auth, ']');
+                if (rb && rb + 1 < path &&
+                    rb[1] == ':' &&
+                    atoi(rb + 2) ==
+                        (is_https ? 443 : 80))
+                    end = rb + 1;
+                else
+                    end = path;
+            }
+            if (magic == 2 && auth[0] == '[') {
+                const char *rb = strchr(auth, ']');
+                end = rb ? rb + 1 : path;
+            }
             n = (int)(end - auth);
             if (n >= JS_URL_MAX)
                 n = JS_URL_MAX - 1;
-            memcpy(buf, auth, (size_t)n);
+            for (i = 0; i < n; i++)
+                buf[i] = (char)cors_lower(
+                    (unsigned char)auth[i]);
             buf[n] = 0;
             return JS_NewString(ctx, buf);
         }
@@ -25809,7 +26018,8 @@ static JSValue js_loc_part_get(JSContext *ctx,
         buf[n] = 0;
         return JS_NewString(ctx, buf);
     }
-    if (magic == 4) { /* search */
+    /* search */
+    {
         const char *q = strchr(u, '?');
         const char *e;
         if (!q)
@@ -25824,13 +26034,80 @@ static JSValue js_loc_part_get(JSContext *ctx,
         buf[n] = 0;
         return JS_NewString(ctx, buf);
     }
-    /* origin */
-    n = (int)(path - u);
-    if (n >= JS_URL_MAX)
-        n = JS_URL_MAX - 1;
-    memcpy(buf, u, (size_t)n);
-    buf[n] = 0;
+}
+/* ORIGIN-S1: window.origin / document.domain /
+   document.cookie / document.URL */
+static JSValue js_win_origin_get(JSContext *ctx,
+                                 JSValueConst this_val)
+{
+    char org[320];
+    (void)this_val;
+    iframe_page_origin(org, (int)sizeof org);
+    return JS_NewString(ctx, org);
+}
+static JSValue js_doc_domain_get(JSContext *ctx,
+                                 JSValueConst this_val)
+{
+    (void)this_val;
+    return JS_NewString(ctx,
+                        iframe_page_domain_get());
+}
+static JSValue js_doc_domain_set(JSContext *ctx,
+                                 JSValueConst this_val,
+                                 JSValueConst arg)
+{
+    const char *v = JS_ToCString(ctx, arg);
+    int rc;
+    (void)this_val;
+    rc = v ? iframe_page_domain_set(v) : -1;
+    JS_FreeCString(ctx, v);
+    if (rc != 0) {
+        JSValue e = JS_NewError(ctx);
+        JS_SetPropertyStr(ctx, e, "name",
+                          JS_NewString(ctx,
+                                       "SecurityError"));
+        JS_SetPropertyStr(
+            ctx, e, "message",
+            JS_NewString(
+                ctx,
+                "Failed to set the 'domain' property "
+                "on 'Document': the value is not a "
+                "suffix of the current domain."));
+        return JS_Throw(ctx, e);
+    }
+    return JS_UNDEFINED;
+}
+static JSValue js_doc_cookie_get(JSContext *ctx,
+                                 JSValueConst this_val)
+{
+    char buf[2048], org[320];
+    (void)this_val;
+    iframe_page_origin(org, (int)sizeof org);
+    if (strcmp(org, "null") == 0)
+        return JS_NewString(ctx, "");
+    js_host_cookie_get(g_js_url, buf, (int)sizeof buf);
     return JS_NewString(ctx, buf);
+}
+static JSValue js_doc_cookie_set(JSContext *ctx,
+                                 JSValueConst this_val,
+                                 JSValueConst arg)
+{
+    const char *v = JS_ToCString(ctx, arg);
+    char org[320];
+    (void)this_val;
+    iframe_page_origin(org, (int)sizeof org);
+    if (v && strcmp(org, "null") != 0)
+        js_host_cookie_set(g_js_url, v);
+    JS_FreeCString(ctx, v);
+    return JS_UNDEFINED;
+}
+static JSValue js_doc_url_get(JSContext *ctx,
+                              JSValueConst this_val)
+{
+    const char *u;
+    (void)this_val;
+    u = nav_current_url();
+    return JS_NewString(ctx, u ? u : g_js_url);
 }
 
 static JSValue js_doc_title_get(JSContext *ctx, JSValueConst this_val)
@@ -25998,11 +26275,11 @@ static void js_install_globals(JSContext *ctx)
                             JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
     JS_FreeAtom(ctx, at);
     {
-        static const char *parts[7] = {
+        static const char *parts[8] = {
             "protocol", "host", "hostname", "pathname",
-            "search", "origin", "port"};
+            "search", "origin", "port", "hash"};
         int pi;
-        for (pi = 0; pi < 7; pi++) {
+        for (pi = 0; pi < 8; pi++) {
             at = JS_NewAtom(ctx, parts[pi]);
             JS_DefinePropertyGetSet(
                 ctx, loc, at,
@@ -26149,7 +26426,55 @@ static void js_install_globals(JSContext *ctx)
                           ctx, js_doc_has_focus,
                           "hasFocus", 0,
                           JS_CFUNC_generic, 0));
+    /* ORIGIN-S1: document.domain / cookie / URL */
+    {
+        static const struct {
+            const char *name;
+            void *get;
+            void *set;
+        } doc_props[] = {
+            { "domain", (void *)js_doc_domain_get,
+              (void *)js_doc_domain_set },
+            { "cookie", (void *)js_doc_cookie_get,
+              (void *)js_doc_cookie_set },
+            { "URL", (void *)js_doc_url_get, 0 },
+            { "documentURI", (void *)js_doc_url_get, 0 },
+        };
+        int di;
+        for (di = 0; di < 4; di++) {
+            at = JS_NewAtom(ctx, doc_props[di].name);
+            JS_DefinePropertyGetSet(
+                ctx, doc, at,
+                JS_NewCFunction2(
+                    ctx,
+                    (JSCFunction *)doc_props[di].get,
+                    "get", 0, JS_CFUNC_getter, 0),
+                doc_props[di].set
+                    ? JS_NewCFunction2(
+                          ctx,
+                          (JSCFunction *)
+                              doc_props[di].set,
+                          "set", 1, JS_CFUNC_setter, 0)
+                    : JS_UNDEFINED,
+                JS_PROP_CONFIGURABLE |
+                    JS_PROP_ENUMERABLE);
+            JS_FreeAtom(ctx, at);
+        }
+    }
     JS_SetPropertyStr(ctx, glob, "document", doc);
+    /* ORIGIN-S1: window.origin (self.origin is the
+       same object) */
+    at = JS_NewAtom(ctx, "origin");
+    JS_DefinePropertyGetSet(
+        ctx, glob, at,
+        JS_NewCFunction2(ctx,
+                         (JSCFunction *)
+                             js_win_origin_get,
+                         "get origin", 0,
+                         JS_CFUNC_getter, 0),
+        JS_UNDEFINED,
+        JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_FreeAtom(ctx, at);
 
     JS_SetPropertyStr(ctx, glob, "window", JS_DupValue(ctx, glob));
 
@@ -26509,7 +26834,8 @@ extern int sw_cache_match_c(int ci, const char *origin,
 extern int sw_cache_put_c(int ci, const char *url, int status,
                           const char *hdrs, int hlen,
                           const char *body, int blen);
-extern int sw_cache_add_c(int ci, const char *url);
+extern int sw_cache_add_c(int ci, const char *url,
+                          const char *csp_realm_url);
 extern int sw_cache_delete_entry_c(int ci, const char *url,
                                    int ignore_search);
 extern int sw_cache_keys_c(int ci, char urls[][512], int max);
@@ -26526,6 +26852,7 @@ static JSValue g_sw_ready_promise, g_sw_ready_resolve;
 static int g_sw_ready_pending;
 struct js_sw_ev {
     int kind, reg, worker;
+    char json[2048]; /* kind 3: SW -> page message */
 };
 static struct js_sw_ev g_sw_evq[32];
 static int g_sw_evq_n;
@@ -26536,6 +26863,20 @@ void js_sw_event(int kind, int reg, int worker)
         g_sw_evq[g_sw_evq_n].kind = kind;
         g_sw_evq[g_sw_evq_n].reg = reg;
         g_sw_evq[g_sw_evq_n].worker = worker;
+        g_sw_evq[g_sw_evq_n].json[0] = 0;
+        g_sw_evq_n++;
+    }
+}
+/* ORIGIN-S1: SW client.postMessage / event.source
+   .postMessage lands here; delivered as a message
+   event on navigator.serviceWorker */
+void js_sw_page_message(const char *json)
+{
+    if (g_sw_evq_n < 32 && json) {
+        g_sw_evq[g_sw_evq_n].kind = 3;
+        g_sw_evq[g_sw_evq_n].reg = -1;
+        g_sw_evq[g_sw_evq_n].worker = -1;
+        js_scopy(g_sw_evq[g_sw_evq_n].json, json, 2048);
         g_sw_evq_n++;
     }
 }
@@ -26703,6 +27044,72 @@ static void js_sw_fire_on(JSValue target, const char *type)
     JS_FreeValue(g_ctx, on);
     JS_FreeValue(g_ctx, ev);
 }
+static void js_sw_fire_message(const char *json)
+{
+    JSValue bag, arr, ev, data, on;
+    int len = 0, i;
+    JSValue lv;
+    if (!g_ctx || !g_sw_container_filled)
+        return;
+    ev = JS_NewObject(g_ctx);
+    JS_SetPropertyStr(g_ctx, ev, "type",
+                      JS_NewString(g_ctx, "message"));
+    data = JS_ParseJSON(g_ctx, json, strlen(json),
+                        "<sw-msg>");
+    if (JS_IsException(data)) {
+        JSValue e = JS_GetException(g_ctx);
+        JS_FreeValue(g_ctx, e);
+        data = JS_NULL;
+    }
+    JS_SetPropertyStr(g_ctx, ev, "data", data);
+    {
+        char org[320];
+        iframe_page_origin(org, (int)sizeof org);
+        JS_SetPropertyStr(g_ctx, ev, "origin",
+                          JS_NewString(g_ctx, org));
+    }
+    JS_SetPropertyStr(g_ctx, ev, "source", JS_NULL);
+    JS_SetPropertyStr(g_ctx, ev, "target",
+                      JS_DupValue(g_ctx,
+                                  g_sw_container_obj));
+    bag = JS_GetPropertyStr(g_ctx, g_sw_container_obj,
+                            "__swl");
+    if (JS_IsObject(bag)) {
+        arr = JS_GetPropertyStr(g_ctx, bag, "message");
+        if (JS_IsArray(g_ctx, arr)) {
+            lv = JS_GetPropertyStr(g_ctx, arr, "length");
+            JS_ToInt32(g_ctx, &len, lv);
+            JS_FreeValue(g_ctx, lv);
+            for (i = 0; i < len; i++) {
+                JSValue fn =
+                    JS_GetPropertyUint32(g_ctx, arr,
+                                         (uint32_t)i);
+                if (JS_IsFunction(g_ctx, fn)) {
+                    JSValue r = JS_Call(
+                        g_ctx, fn, g_sw_container_obj, 1,
+                        &ev);
+                    if (JS_IsException(r))
+                        js_report_exception(g_ctx);
+                    JS_FreeValue(g_ctx, r);
+                }
+                JS_FreeValue(g_ctx, fn);
+            }
+        }
+        JS_FreeValue(g_ctx, arr);
+    }
+    JS_FreeValue(g_ctx, bag);
+    on = JS_GetPropertyStr(g_ctx, g_sw_container_obj,
+                           "onmessage");
+    if (JS_IsFunction(g_ctx, on)) {
+        JSValue r = JS_Call(g_ctx, on,
+                            g_sw_container_obj, 1, &ev);
+        if (JS_IsException(r))
+            js_report_exception(g_ctx);
+        JS_FreeValue(g_ctx, r);
+    }
+    JS_FreeValue(g_ctx, on);
+    JS_FreeValue(g_ctx, ev);
+}
 static void js_sw_deliver_events(void)
 {
     int i, n;
@@ -26723,6 +27130,8 @@ static void js_sw_deliver_events(void)
                 g_sw_reg_filled[evs[i].reg])
                 js_sw_fire_on(g_sw_reg_obj[evs[i].reg],
                               "updatefound");
+        } else if (evs[i].kind == 3) {
+            js_sw_fire_message(evs[i].json);
         } else if (evs[i].kind == 2) {
             if (evs[i].worker >= 0 && evs[i].worker < 8 &&
                 g_sw_worker_filled[evs[i].worker])
@@ -27306,7 +27715,7 @@ static JSValue js_swcache_add(JSContext *ctx, JSValueConst t,
             return js_sw_promise_rejected(
                 ctx, js_sw_error(ctx, "TypeError",
                                  "bad request"));
-        rc = sw_cache_add_c(o->ci, url);
+        rc = sw_cache_add_c(o->ci, url, 0);
         if (rc == -1)
             return js_sw_promise_rejected(
                 ctx, js_sw_error(ctx, "QuotaExceededError",
@@ -27341,7 +27750,7 @@ static JSValue js_swcache_add(JSContext *ctx, JSValueConst t,
                                      "bad request"));
             }
             JS_FreeValue(ctx, item);
-            rc = sw_cache_add_c(o->ci, url);
+            rc = sw_cache_add_c(o->ci, url, 0);
             if (rc == -1)
                 return js_sw_promise_rejected(
                     ctx, js_sw_error(ctx, "QuotaExceededError",
@@ -28620,8 +29029,16 @@ void js_tick(void)
             JS_FreeValue(g_ctx, t->fn);
             t->active = 0;
         }
-        js_invoke((void *)js_call_body, &job,
-                  (void *)(g_js_stack + (1 << 20)));
+        {
+            /* RESIDUAL-S2: the callback runs as its
+               registering document */
+            int saved_frame =
+                iframe_set_cur_frame(t->frame);
+            js_invoke((void *)js_call_body, &job,
+                      (void *)(g_js_stack +
+                               (1 << 20)));
+            iframe_set_cur_frame(saved_frame);
+        }
         JS_FreeValue(g_ctx, job.fn);
         fired++;
         if (g_js_nav_set)
