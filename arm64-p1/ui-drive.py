@@ -54869,6 +54869,280 @@ def main_sri():
     return rc
 
 
+def main_dynload():
+    """DYNLOAD-S1: dynamically inserted <script>.
+
+    Single boot, proxy :8126 + site :8130, fresh disk.
+    /dynload.html: external basic + async turn,
+    insertion order, inline text, src property /
+    setAttribute after append, 404 error, innerHTML
+    inert, cross-origin anonymous, SRI match/tamper,
+    nested insertion, detached-then-append.
+    /dynload-csp.html (script-src 'self' + nonce):
+    same-origin dynamic runs, cross + inline blocked.
+    /dynload-strict.html (strict-dynamic + nonce):
+    trust propagation to cross + inline dynamic.
+    /dynload-nonce.html (nonce only): nonce dynamic
+    runs, bare dynamic blocked.
+    Wire: WEBTEST DYN lines (mode/dest/origin/host);
+    blocked/inert targets must have no wire hit.
+    Evidence: logs/parallel-dynload-serial.log,
+    results/parallel-dynload-*.png.
+    """
+    tag = "parallel-dynload"
+    log1 = os.path.join(ROOT, "logs", f"{tag}-serial.log")
+    proxylog = os.path.join(ROOT, "logs", f"{tag}-proxy.log")
+    sitelog = os.path.join(ROOT, "logs", f"{tag}-site.log")
+    for p in (proxylog, sitelog):
+        if os.path.exists(p):
+            os.unlink(p)
+    os.makedirs(RESULTS, exist_ok=True)
+    disk = os.path.join(ROOT, "state", "dynload-s1",
+                        "dynload-disk.img")
+    os.makedirs(os.path.dirname(disk), exist_ok=True)
+    if os.path.exists(disk):
+        os.unlink(disk)
+    with open(disk, "wb") as fh:
+        fh.truncate(64 * 1024 * 1024)
+    steps = []
+    rc = 1
+    procs = []
+    qemu = None
+    qmp = None
+
+    def log_from(off):
+        try:
+            with open(log1, "rb") as f:
+                f.seek(off)
+                return f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_marker(off, needle, timeout=90):
+        deadline = time.time() + timeout
+        last_ka = time.time()
+        while time.time() < deadline:
+            if needle in log_from(off):
+                return True
+            if time.time() - last_ka > 8:
+                try:
+                    qmp.key("shift")
+                except Exception:
+                    pass
+                last_ka = time.time()
+            time.sleep(0.2)
+        return False
+
+    def nav(typed, title):
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, typed)
+        qmp.key("ret")
+        m = _wait_web_load(log1, off, 180)
+        if m.get("status") != 200:
+            raise RuntimeError(f"nav {typed}: status "
+                               f"{m.get('status')}")
+        if m.get("title") != title:
+            raise RuntimeError(f"nav {typed}: title "
+                               f"{m.get('title')!r}")
+        return off
+
+    def shot(name):
+        time.sleep(0.5)
+        ppm = f"/tmp/{name}.ppm"
+        qmp.screendump(ppm)
+        ppm_to_png(ppm, os.path.join(RESULTS,
+                                     f"{name}.png"))
+        from PIL import Image
+        return Image.open(os.path.join(
+            RESULTS, f"{name}.png")).convert("RGB")
+
+    def find_colour(img, rgb, tol=28, y0=380, y1=2350):
+        hits = []
+        for y in range(y0, y1, 6):
+            for x in range(40, 1040, 12):
+                r, g, b = img.getpixel((x, y))
+                if abs(r - rgb[0]) < tol and \
+                        abs(g - rgb[1]) < tol and \
+                        abs(b - rgb[2]) < tol:
+                    hits.append((x, y))
+        return hits
+
+    def page(typed, title, shot_name, serial=()):
+        off = nav(typed, title)
+        if not wait_marker(off, "UI JS log DYN done=ok",
+                           90):
+            chunk = log_from(off)
+            fails = [ln for ln in chunk.splitlines()
+                     if "UI JS log DYN " in ln
+                     or "dyn" in ln]
+            raise RuntimeError(
+                f"{typed} DYN done=ok missing: "
+                f"{fails[-16:]}")
+        chunk = log_from(off)
+        legs = [ln for ln in chunk.splitlines()
+                if "UI JS log DYN " in ln]
+        fails = [ln for ln in legs if "=FAIL" in ln]
+        if fails:
+            raise RuntimeError(f"{typed} failures: {fails}")
+        for needle in serial:
+            if needle not in chunk:
+                raise RuntimeError(
+                    f"{typed} serial missing {needle!r}")
+        img = shot(shot_name)
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError(
+                f"{typed} green ok box missing")
+        steps.append(f"{typed} {len(legs)} DYN legs, "
+                     f"done=ok, no FAIL, green box")
+        return off
+
+    try:
+        for args in (("web-proxy.py", proxylog, "8126"),
+                     ("web-test-site.py", sitelog, "8130")):
+            procs.append(subprocess.Popen(
+                [sys.executable,
+                 os.path.join(ROOT, "tools", args[0]),
+                 args[1], args[2]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL))
+        for port in (8126, 8130):
+            deadline = time.time() + 90
+            while True:
+                try:
+                    socket.create_connection(
+                        ("127.0.0.1", port),
+                        timeout=2).close()
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        raise RuntimeError(
+                            f"port {port} never came up")
+                    time.sleep(0.3)
+        steps.append("proxy :8126 + site :8130 up")
+
+        qemu, qmp = start_qemu(log1, net=True, disk=disk)
+        if not wait_serial("UI READY state=home", 60, log1):
+            raise RuntimeError("never READY")
+        steps.append("boot ok")
+        open_home_app(qmp, log1, "browser")
+        time.sleep(0.6)
+
+        page("127.0.0.1:8130/dynload.html", "DYN Fixture",
+             "parallel-dynload-page",
+             serial=("UI JS dyn ext url="
+                     "http://127.0.0.1:8130/dyn-a.js "
+                     "status=200",
+                     "UI JS dyn inline bytes="))
+        page("127.0.0.1:8130/dynload-csp.html", "DYN CSP",
+             "parallel-dynload-csp",
+             serial=("UI JS dyn ext blocked url="
+                     "http://localhost:8130"
+                     "/dyn-csp-cross.js",))
+        page("127.0.0.1:8130/dynload-strict.html",
+             "DYN Strict", "parallel-dynload-strict")
+        page("127.0.0.1:8130/dynload-nonce.html",
+             "DYN Nonce", "parallel-dynload-nonce",
+             serial=("UI JS dyn ext blocked url="
+                     "http://127.0.0.1:8130"
+                     "/dyn-nonce-no.js",))
+
+        time.sleep(1)
+        try:
+            with open(sitelog) as fh:
+                site = fh.read()
+        except OSError:
+            site = ""
+        lines = [ln for ln in site.splitlines()
+                 if "WEBTEST DYN" in ln]
+        recs = []
+        for ln in lines:
+            toks = ln.split()
+            rec = {"_line": ln}
+            if "DYN" in toks:
+                i = toks.index("DYN")
+                if i + 1 < len(toks):
+                    rec["method"] = toks[i + 1]
+                if i + 2 < len(toks):
+                    rec["path"] = toks[i + 2]
+            for tok in toks:
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    rec[k.lower()] = v
+            recs.append(rec)
+
+        def has(path, **want):
+            for rec in recs:
+                if rec.get("path") != path:
+                    continue
+                if all(rec.get(k) == v
+                       for k, v in want.items()):
+                    return True
+            return False
+
+        def absent(path):
+            return not any(rec.get("path") == path
+                           for rec in recs)
+
+        checks = [
+            ("same-origin dyn dest=script mode=no-cors",
+             has("/dyn-a.js", dest="script",
+                 mode="no-cors", origin="-",
+                 host="127.0.0.1:8130")),
+            ("cross anon dyn Origin + mode=cors",
+             has("/dyn-cross.js", dest="script",
+                 mode="cors",
+                 origin="http://127.0.0.1:8130",
+                 host="localhost:8130")),
+            ("nested2 fetched", has("/dyn-nested2.js")),
+            ("innerHTML script no wire",
+             absent("/dyn-inner.js")),
+            ("csp cross blocked no wire",
+             absent("/dyn-csp-cross.js")),
+            ("strict cross fetched",
+             has("/dyn-strict-cross.js",
+                 host="localhost:8130")),
+            ("nonce ok fetched",
+             has("/dyn-nonce-ok.js")),
+            ("nonce bare blocked no wire",
+             absent("/dyn-nonce-no.js")),
+        ]
+        wire_fails = []
+        if not recs:
+            wire_fails.append(
+                "no WEBTEST DYN lines in sitelog")
+        for name, good in checks:
+            if not good:
+                wire_fails.append(name)
+        for name in wire_fails:
+            print(f"FAIL dynload wire: {name} "
+                  f"(dyn lines={len(lines)})")
+        if wire_fails:
+            raise RuntimeError(
+                f"{len(wire_fails)} wire check(s) failed: "
+                f"{wire_fails}; lines={lines[-20:]}")
+        steps.append(f"{len(checks)} wire checks ok "
+                     f"({len(lines)} DYN lines)")
+        rc = 0
+    except Exception as exc:
+        print(f"FAIL dynload: {exc}")
+        rc = 1
+    finally:
+        if qemu:
+            stop_qemu(qemu, qmp)
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+    for st in steps:
+        print(f"DYNLOAD {st}")
+    print(f"RESULT dynload rc={rc}")
+    return rc
+
+
 def main_pna():
     """PNA-S1: Private Network Access subset.
 
@@ -56915,6 +57189,8 @@ if __name__ == "__main__":
         sys.exit(main_fetchmeta())
     if len(sys.argv) > 1 and sys.argv[1] == "sri":
         sys.exit(main_sri())
+    if len(sys.argv) > 1 and sys.argv[1] == "dynload":
+        sys.exit(main_dynload())
     if len(sys.argv) > 1 and sys.argv[1] == "wgate":
         sys.exit(main_wgate())
     if len(sys.argv) > 1 and sys.argv[1] == "origin":

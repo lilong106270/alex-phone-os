@@ -4341,3 +4341,51 @@ no-cors（ORIGIN-S3 残余未动）；WEB_MAXEXTCSS
 仍 3、WEB_MAXIMG 仍 8，同类 cap 未扩；
 tls_root_ca.h 既有修改未纳入。
 **浏览器面：sri 模式销账。**
+
+## DYNLOAD-S1（2027-01-02，本地 wgate-s1）
+
+动态插入 `<script>` 执行落地，销 CSP-S1/S2「动态插入
+script 无路径、strict-dynamic 信任传播无从建模」残余。
+运行中脚本 createElement 后 appendChild/append/prepend
+插入连接树、或连接态设 src（属性/setAttribute 同走
+dom_set_attr 钩子），入队主循环下一 pass 按插入序抓取
+执行（内联亦异步一 turn，明标时序子集：嵌套 eval 会
+重启专用 JS 栈）。闸口与 parser 脚本同构：CSP
+script-src（新 csp_allow_dynamic_*：strict-dynamic 信任
+传播放行跨源/内联，无则 URL/nonce/内联规则照旧）、
+PNA、COOP/COEP CORP、SRI/CORS 响应校验、cookie 抑制、
+Fetch Metadata dest=script；load/error 事件执行后派发。
+parser 脚本（注册表）与 innerHTML/insertAdjacentHTML
+碎片脚本（frag parse 标记 started）永不走此路，移动后
+亦不执行。type=module/非 JS 类型为 data block 不运行
+无事件；script/link type 属性反射补齐。队列 cap 16、
+started cap 64/页，超限 error 明标。
+
+附带两真修复：①relayout 序列化含动态/innerHTML 脚本，
+reparse 全注册进 parser 注册表——快照无条件恢复注册表
++脚本池，动态/惰性脚本永不冒充 parser 脚本；②
+web_js_load 只跑入场时注册表快照计数，parser 脚本插入
+动态脚本触发的 relayout 增长不进本轮执行集（此前
+innerHTML 内联脚本会被当 parser 脚本执行）。
+
+验证：BUILD_UI rc=0，Image 43,568,680 B，MD5
+`e891dae2b463206b078631ce7bec7a2f`；新 dynload 模式
+rc=0（主面 13 腿：ext/异步 turn/插入序/内联/src 后设/
+setAttribute/404/innerHTML 惰性/跨源 anon/SRI 匹配+
+篡改挡/嵌套/分离后 append；CSP 'self' 3 腿；
+strict-dynamic 跨源+内联 2 腿；nonce 2 腿；8 wire
+检查含被挡/惰性无 wire）；csp rc=0、sri rc=0、tt
+rc=0、cors rc=0。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`（16,520 B）、
+run-shell 与 logs/s8-full-serial.log diff 零、font
+MD5 `ce9d3ff55674695d9c436a55e7111f0c`。验证视频
+hidden_files/videos/dynload-s1.mp4（11 帧 11.0 s，
+540×1200，脚本 record_dynload_s1.py 同目录；末帧
+目检 DYN Nonce 绿盒+nonce 两腿 ok+done=ok）。
+
+**残余明标**：内联动态脚本异步一 turn 非同步执行；
+async=false 插入序与默认同（串行泵恒插入序）；空脚本
+append 后改 textContent 不执行；动态 img/link 仍无抓取
+路径；CSS 背景图/PWA·通知图标仍 no-cors；
+tls_root_ca.h 既有修改未纳入。
+**浏览器面：动态 script 执行 + strict-dynamic 信任传播销账。**
