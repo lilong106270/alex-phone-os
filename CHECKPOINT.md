@@ -3905,3 +3905,49 @@ headers/body 不线程化（只 mode/cred/redirect/
 method）。tls_root_ca.h 既有修改未纳入。
 **浏览器面：Cache add opaque + SW redirect
 线程化销账。**
+
+## WGATE-S9（2027-01-01，本地 wgate-s1）
+
+两项明标残余销账：SW 导入持久化 + 预检缓存
+持久化。
+
+- SW importScripts 字节记录进 worker（上限 8），
+  按 registration 存 KV `swi<reg>`，以主脚本
+  URL+长度打标（主脚本变更不骑旧导入集），
+  8176 B quota 超限仅会话内（marker 明标）。
+  realm 重建（含重启）从存储重演导入、不走
+  网络（serial `importScripts stored`）；CSP
+  闸口仍先行；注销删 KV。导入单独变更而主
+  脚本不变不触发更新检测（明标）。
+- 预检缓存存 KV `wgpc`（8176 B，放不下的条目
+  仅会话内），到期以墙钟 epoch 记，重启保留
+  未过期、丢弃已过期；首次使用懒加载。
+- 夹具：/cors-pre-persist（Max-Age 86400）、
+  shared 页 persist-preflight 腿、boot2 页
+  /wgate-sw/boot2.html（controller/sw-realm/
+  persist-preflight）；wgate 模式新增 boot2
+  阶段（同盘重启）：wire 实证 lib 跨重启只抓
+  一次、persist OPTIONS 全程一次 PUT 两次。
+
+验证：BUILD_UI rc=0，Image 43,547,592 B，MD5
+`0d5ad830aae3672bc24bca8b3bd7696c`；wgate rc=0
+（30+3+4+4+4+4+1+42+3 腿、nav hard fail、
+20 wire、demo 绿盒、boot2 3 腿+2 wire；多跑
+环境瞬断轮换均非新腿，最终全过）；cors rc=0
+（17+23 腿、24 wire）；sw rc=0（五阶段+
+offline+boot2）。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`、s8 diff 零、
+font MD5 `ce9d3ff55674695d9c436a55e7111f0c`。
+验证视频 hidden_files/videos/wgate-s9.mp4；
+另补 S1–S8 合集演示
+hidden_files/videos/wgate-s1-s8-compilation.mp4。
+
+**残余明标**：Sec-Fetch-Mode 按初始 URL 定；
+g_req_extra_hdrs 1024B cap；非 http(s) fetch 不
+gate；opaque/opaqueredirect 原始
+status/headers/body 内部保留、仅 getter 遮蔽；
+shared worker 无专用腿；Cache add 的 Request
+headers/body 不线程化；导入单独变更不更新
+检测；预检/导入超 quota 条目仅会话内。
+tls_root_ca.h 既有修改未纳入。
+**浏览器面：SW 导入 + 预检缓存持久化销账。**

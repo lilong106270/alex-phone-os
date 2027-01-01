@@ -52795,6 +52795,78 @@ WGATE_SW2_PAGE = WGATE_SW_PAGE.replace(
 # drive). Worker first: the synchronous worker
 # script load does not run inside a fetch promise
 # continuation in this engine.
+# WGATE-S9 boot2 page (under the SW scope): the
+# recreated realm must re-evaluate imports from the
+# store, and the persisted preflight entry must
+# cover this PUT with no second OPTIONS (wire).
+WGATE_BOOT2_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>WGATE Boot2</title>
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; padding: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #log { font-size: 28px; }
+</style></head>
+<body>
+<h1>WGATE Boot2</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<script>
+async function main() {
+  var allOk = true;
+  function leg(name, ok, detail) {
+    console.log("WGATEBOOT2 " + name + "=" +
+                (ok ? "ok" : "FAIL") +
+                (detail ? " " + detail : ""));
+    if (!ok) allOk = false;
+  }
+  var reg = await navigator.serviceWorker
+    .register("/wgate-sw/sw.js");
+  var t0 = Date.now();
+  while (!navigator.serviceWorker.controller &&
+         Date.now() - t0 < 8000)
+    await new Promise(function (r) {
+      setTimeout(r, 100);
+    });
+  leg("controller",
+      !!navigator.serviceWorker.controller, "");
+  try {
+    var rv = await fetch("/cors-same?swredirval=1",
+                         { redirect: "manual" });
+    var tv = await rv.text();
+    leg("sw-realm", tv === "manual", "body=" + tv);
+  } catch (err) {
+    leg("sw-realm", false,
+        "err=" + (err && err.name));
+  }
+  try {
+    var r = await fetch(
+      "http://localhost:8130/cors-pre-persist",
+      { method: "PUT",
+        headers: { "X-Test": "persist1" },
+        body: "x" });
+    var t = await r.text();
+    leg("persist-preflight",
+        r.status === 200 && t.indexOf("pre=1") >= 0,
+        "body=" + t);
+  } catch (err) {
+    leg("persist-preflight", false,
+        "err=" + (err && err.name));
+  }
+  if (allOk)
+    document.getElementById("ok").className = "good";
+  document.getElementById("log").textContent =
+    "WGATEBOOT2 done";
+  console.log("WGATEBOOT2 done=" +
+              (allOk ? "ok" : "FAIL"));
+}
+main();
+</script>
+</body></html>
+"""
 WGATE_SHARED_PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <title>WGATE Shared</title>
@@ -52839,6 +52911,23 @@ function main() {
           "body=" + t);
     } catch (err) {
       leg("shared-cache", false,
+          "err=" + (err && err.name));
+    }
+    /* WGATE-S9: long Max-Age preflight, persisted;
+       boot2 rides it with no second OPTIONS */
+    try {
+      var r2 = await fetch(X + "/cors-pre-persist",
+                          { method: "PUT",
+                            headers: {
+                              "X-Test": "persist1" },
+                            body: "x" });
+      var t2 = await r2.text();
+      leg("persist-preflight",
+          r2.status === 200 &&
+            t2.indexOf("pre=1") >= 0,
+          "body=" + t2);
+    } catch (err) {
+      leg("persist-preflight", false,
           "err=" + (err && err.name));
     }
     if (allOk)
@@ -53845,6 +53934,7 @@ ROUTES = {
     "/wgate-worker-imp.js": (200, WGATE_WORKER_IMP_JS),
     "/wgate-lib.js": (200, WGATE_LIB_JS),
     "/wgate-sw/page.html": (200, WGATE_SW_PAGE),
+    "/wgate-sw/boot2.html": (200, WGATE_BOOT2_PAGE),
     "/wgate-sw-lib.js": (200, WGATE_SW_LIB_JS),
     "/wgate-sw-lib2.js": (200, WGATE_SW_LIB2_JS),
     "/wgate-sw-lib-throw.js": (200, WGATE_SW_LIB_THROW_JS),
@@ -54181,7 +54271,8 @@ class Handler(BaseHTTPRequestHandler):
         pre_ok = ("/cors-pre", "/cors-pre-cache",
                   "/cors-pre-json", "/cors-pre-cache0",
                   "/cors-pre-swcache", "/cors-pre-hop",
-                  "/cors-pre-shared")
+                  "/cors-pre-shared",
+                  "/cors-pre-persist")
         if self.command == "OPTIONS":
             CORS_PRE_COUNT[path] = \
                 CORS_PRE_COUNT.get(path, 0) + 1
@@ -54209,6 +54300,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header(
                     "Access-Control-Max-Age",
                     "0" if path == "/cors-pre-cache0"
+                    else "86400"
+                    if path == "/cors-pre-persist"
                     else "600")
             elif path == "/cors-pre-narrow":
                 self.send_header(
@@ -54280,7 +54373,8 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/cors-pre-cache",
                         "/cors-pre-cache0",
                         "/cors-pre-swcache",
-                        "/cors-pre-shared"):
+                        "/cors-pre-shared",
+                        "/cors-pre-persist"):
                 body = (echo + " pre=" +
                         str(CORS_PRE_COUNT.get(path, 0)))
         elif path == "/cors-redir-cross":

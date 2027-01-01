@@ -53,10 +53,14 @@
  *    script credentials are same-origin per hop -
  *    a cross-origin hop sends no Cookie and its
  *    Set-Cookie is not harvested (ui.c armed rule),
- *    same-origin hops keep the jar. Imported bytes are
- *    not persisted: a recreated realm re-evaluates
- *    the main script, which re-imports over the
- *    network (stated).
+ *    same-origin hops keep the jar. WGATE-S9:
+ *    imported bytes persist per registration (KV
+ *    "swi<reg>", tagged by main script URL+length,
+ *    8176 B quota - over quota session-only); a
+ *    recreated realm re-evaluates them from the
+ *    store, never the network. An import-only
+ *    change under an unchanged main script is not
+ *    update-detected (stated).
  *  - Push, navigation preload,
  *    clients.get/openWindow: not implemented (absent,
  *    feature-detectable).  NOTIF-S1 adds
@@ -441,6 +445,18 @@ struct sw_worker {
         JSValue fn;
     } timers[16];
     int timer_seq;
+    /* WGATE-S9: imported scripts are part of the
+       worker resource - bytes recorded on fetch,
+       persisted per registration (KV "swi<reg>"),
+       re-evaluated from the store on realm recreate
+       instead of the network */
+    struct {
+        char url[SW_URL_MAX];
+        char final_url[SW_URL_MAX];
+        char *body;
+        int blen;
+    } imports[8];
+    int nimports;
 };
 struct sw_reg {
     int used;
@@ -689,6 +705,62 @@ static int sw_regs_ser_len(void)
 {
     static unsigned char buf[SW_SER_MAX];
     return sw_ser_regs(buf, SW_SER_MAX);
+}
+/* WGATE-S9: persist one worker's imported scripts
+   under KV "swi<reg>", tagged with the main script
+   URL+length so a changed main script never rides
+   a stale import set. Over the 8176 B quota the
+   imports stay session-only (marker, stated). */
+static void sw_persist_imports(struct sw_worker *w)
+{
+    static unsigned char buf[SW_SER_MAX];
+    struct sw_wtr wr = {buf, SW_SER_MAX, 0, 0};
+    char key[8];
+    int i;
+    sw_w8(&wr, 1);
+    sw_wstr(&wr, w->script_url);
+    sw_w32(&wr, w->script_len);
+    sw_w8(&wr, w->nimports);
+    for (i = 0; i < w->nimports; i++) {
+        sw_wstr(&wr, w->imports[i].url);
+        sw_wstr(&wr, w->imports[i].final_url);
+        sw_w32(&wr, w->imports[i].blen);
+        sw_wbytes(&wr, w->imports[i].body ?
+                  w->imports[i].body : "",
+                  w->imports[i].blen);
+    }
+    if (wr.err) {
+        sw_host_marker("persist imports over quota");
+        return;
+    }
+    snprintf(key, sizeof key, "swi%d", w->reg);
+    sw_host_kv_put(key, buf, wr.n);
+}
+static void sw_record_import(struct sw_worker *w,
+                             const char *url,
+                             const char *final_url,
+                             const char *body, int blen)
+{
+    int i;
+    for (i = 0; i < w->nimports; i++)
+        if (sw_eq(w->imports[i].url, url))
+            return;
+    if (w->nimports >= 8)
+        return;
+    i = w->nimports++;
+    sw_scopy(w->imports[i].url, url, SW_URL_MAX);
+    sw_scopy(w->imports[i].final_url, final_url,
+             SW_URL_MAX);
+    w->imports[i].body = (char *)malloc((size_t)blen + 1);
+    if (!w->imports[i].body) {
+        w->nimports--;
+        return;
+    }
+    memcpy(w->imports[i].body, body ? body : "",
+           (size_t)blen);
+    w->imports[i].body[blen] = 0;
+    w->imports[i].blen = blen;
+    sw_persist_imports(w);
 }
 
 /* ---------- headers (worker realm value type) ---------- */
@@ -3212,6 +3284,29 @@ static JSValue sw_import_scripts_fn(JSContext *ctx,
                              "by CSP"));
             }
         }
+        /* WGATE-S9: a recorded import re-evaluates
+           from the store (realm recreate after
+           restart never re-fetches it); the CSP gate
+           above still ran on the requested URL */
+        {
+            int ii;
+            for (ii = 0; ii < w->nimports; ii++) {
+                if (!sw_eq(w->imports[ii].url, url))
+                    continue;
+                sw_marker2("importScripts stored ",
+                           w->imports[ii].final_url);
+                v = JS_Eval(ctx,
+                            w->imports[ii].body ?
+                            w->imports[ii].body : "",
+                            (size_t)w->imports[ii].blen,
+                            w->imports[ii].final_url,
+                            JS_EVAL_TYPE_GLOBAL);
+                if (JS_IsException(v))
+                    return v;
+                JS_FreeValue(ctx, v);
+                goto next_import;
+            }
+        }
         {
             struct fm_ctx fctx;
             fm_ctx_init(&fctx, w->script_url,
@@ -3284,12 +3379,15 @@ static JSValue sw_import_scripts_fn(JSContext *ctx,
                          "by COEP/CORP"));
         }
         sw_marker2("importScripts ", final_url);
+        sw_record_import(w, url, final_url, body, blen);
         v = JS_Eval(ctx, body ? body : "", (size_t)blen,
                     final_url, JS_EVAL_TYPE_GLOBAL);
         free(body);
         if (JS_IsException(v))
             return v;
         JS_FreeValue(ctx, v);
+    next_import:
+        ;
     }
     return JS_UNDEFINED;
 }
@@ -3784,6 +3882,12 @@ static int sw_alloc_worker(void)
             g->installing != i) {
             if (g_workers[i].script)
                 free(g_workers[i].script);
+            {
+                int j;
+                for (j = 0; j < g_workers[i].nimports;
+                     j++)
+                    free(g_workers[i].imports[j].body);
+            }
             memset(&g_workers[i], 0, sizeof g_workers[i]);
             return i;
         }
@@ -4624,11 +4728,19 @@ static int sw_unreg_inner(void *arg)
         return 0;
     for (i = 0; i < SW_MAX_WORKER; i++)
         if (g_workers[i].used && g_workers[i].reg == ri) {
+            int j;
             sw_free_realm(i);
             if (g_workers[i].script)
                 free(g_workers[i].script);
+            for (j = 0; j < g_workers[i].nimports; j++)
+                free(g_workers[i].imports[j].body);
             memset(&g_workers[i], 0, sizeof g_workers[i]);
         }
+    {
+        char key[8];
+        snprintf(key, sizeof key, "swi%d", ri);
+        sw_host_kv_del(key);
+    }
     if (g_page_controller >= 0 &&
         !g_workers[g_page_controller].used)
         g_page_controller = -1;
@@ -4950,6 +5062,46 @@ static int sw_load_inner(void *arg)
         }
         if (r.err)
             sw_host_marker("load regs bad");
+    }
+    /* WGATE-S9: reattach persisted imports to the
+       active worker whose main script they were
+       recorded under (URL+length tag) */
+    for (i = 0; i < SW_MAX_REG; i++) {
+        char key[8];
+        struct sw_rdr r;
+        struct sw_worker *w;
+        char surl[SW_URL_MAX];
+        int slen, ni, j;
+        if (!g_regs[i].used || g_regs[i].active < 0)
+            continue;
+        w = &g_workers[g_regs[i].active];
+        snprintf(key, sizeof key, "swi%d", i);
+        len = sw_host_kv_get(key, buf, SW_SER_MAX);
+        if (len <= 0)
+            continue;
+        r.buf = buf; r.len = len; r.pos = 0; r.err = 0;
+        if (sw_r8(&r) != 1)
+            continue;
+        sw_rstr(&r, surl, SW_URL_MAX);
+        slen = sw_r32(&r);
+        ni = sw_r8(&r);
+        if (r.err || !sw_eq(surl, w->script_url) ||
+            slen != w->script_len || ni > 8)
+            continue;
+        for (j = 0; j < ni && !r.err; j++) {
+            int k = w->nimports;
+            if (k >= 8)
+                break;
+            sw_rstr(&r, w->imports[k].url, SW_URL_MAX);
+            sw_rstr(&r, w->imports[k].final_url,
+                    SW_URL_MAX);
+            w->imports[k].body =
+                sw_rblob(&r, &w->imports[k].blen);
+            if (!r.err)
+                w->nimports++;
+        }
+        if (w->nimports)
+            sw_host_marker("load imports ok");
     }
     {
         int slot;
