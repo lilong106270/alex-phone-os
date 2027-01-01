@@ -52659,7 +52659,8 @@ def main_csp():
               "style-attr-blocked", "img-self",
               "img-cross", "base-uri", "media-blocked",
               "frame-self", "frame-cross", "connect",
-              "worker-self", "violation-event",
+              "worker-self", "connect-redir",
+              "violation-event",
               "report-uri"],
              "done")
         chunk = log_from(off)
@@ -53058,7 +53059,11 @@ def main_cors():
               "xhr-simple", "xhr-preflight", "xhr-blocked",
               "xhr-wc-true", "xhr-wc-false",
               "redir-cross-ok", "redir-cross-blocked",
-              "simple-post", "preflight-json"])
+              "simple-post", "preflight-json",
+              "hop-acao-none", "hop-preflight",
+              "hop-preflight-blocked", "hop-mode-so",
+              "hop-nocors-taint", "hop-post-downgrade",
+              "hop-302-put-preserve"])
 
         # wire evidence from the fixture log
         with open(sitelog, errors="replace") as fh:
@@ -53115,6 +53120,29 @@ def main_cors():
             ("omit-no-cookie",
              any("CORS GET /cors-same-echo " in ln and
                  "cookie=-" in ln for ln in hits)),
+            # WGATE-S3 hop evidence: the blocked hop
+            # target is fetched only by the no-cors
+            # taint leg (Origin: null), the hop
+            # preflight precedes its PUT, the blocked
+            # hop preflight's PUT never rides
+            ("hop-target-once",
+             count("GET", "/cors-redir-target") == 1),
+            ("hop-target-origin-null",
+             any("CORS GET /cors-redir-target " in ln
+                 and "origin=null" in ln
+                 for ln in hits)),
+            ("hop-options-1",
+             count("OPTIONS", "/cors-pre-hop") == 1),
+            ("hop-put-1",
+             count("PUT", "/cors-pre-hop") == 1),
+            ("hop-options-before-put",
+             0 <= first_idx("OPTIONS", "/cors-pre-hop")
+             < first_idx("PUT", "/cors-pre-hop")),
+            ("hop-none-options-1",
+             count("OPTIONS", "/cors-pre-hop-none")
+             == 1),
+            ("hop-none-put-0",
+             count("PUT", "/cors-pre-hop-none") == 0)
         ]
         bad = [name for name, ok in wire if not ok]
         if bad:
@@ -55474,7 +55502,8 @@ def main_wgate():
               "sw-import-cross", "sw-import-throw",
               "sw-import-missing",
               "sw-preflight-cache", "sw-redir-ok",
-              "sw-redir-acao-none"],
+              "sw-redir-acao-none", "sw-cred-omit",
+              "sw-cred-default"],
              serial=[
                  "importScripts "
                  "http://127.0.0.1:8130/wgate-sw-lib.js",

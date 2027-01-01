@@ -3936,7 +3936,7 @@ static int sw_dispatch_fetch(int wi, const char *url,
                              const char *hdrtext,
                              const char *body, int blen,
                              const char *ctype,
-                             const char *mode,
+                             const char *mode, int cred,
                              const char *dest,
                              const char *fm_init, int fm_pol,
                              int fm_no_ref, int *status,
@@ -3970,6 +3970,11 @@ static int sw_dispatch_fetch(int wi, const char *url,
              SW_URL_MAX);
     q->fm_pol = fm_pol;
     q->fm_no_ref = fm_no_ref;
+    q->cred = cred; /* WGATE-S3: the page request's
+                       credentials, so
+                       fetch(event.request) gates
+                       with them (navigation =
+                       include) */
     if (body && blen > 0) {
         q->body = (char *)malloc((size_t)blen + 1);
         if (q->body) {
@@ -4097,7 +4102,8 @@ static int sw_nav_inner(void *arg)
     wi = g_regs[ri].active;
     g_page_controller = wi;
     rc = sw_dispatch_fetch(wi, url, "GET", 0, 0, 0, 0,
-                           "navigate", "document",
+                           "navigate", WG_CRED_INCLUDE,
+                           "document",
                            g_page_url, fm_page_policy(), 0,
                            &status,
                            &hdrs, &hlen, &body, &blen);
@@ -4153,6 +4159,7 @@ struct sw_page_fetch_args {
     int blen;
     const char *ctype;
     const char *mode;
+    int cred;
     const char *fm_init;
     int fm_pol;
     int fm_no_ref;
@@ -4180,6 +4187,7 @@ static int sw_page_fetch_inner(void *arg)
                              a->hdrtext, a->body, a->blen,
                              a->ctype,
                              a->mode ? a->mode : "cors",
+                             a->cred,
                              "", a->fm_init, a->fm_pol,
                              a->fm_no_ref,
                              a->status, a->hdrs, a->hlen,
@@ -4189,6 +4197,7 @@ int sw_page_fetch_c(const char *page_url, const char *url,
                     const char *method, const char *hdrtext,
                     const char *body, int blen,
                     const char *ctype, const char *mode,
+                    int cred,
                     const char *fm_init, int fm_pol,
                     int fm_no_ref, int *status,
                     char **hdrs, int *hlen, char **body_out,
@@ -4203,6 +4212,7 @@ int sw_page_fetch_c(const char *page_url, const char *url,
     a.blen = blen;
     a.ctype = ctype;
     a.mode = mode;
+    a.cred = cred;
     a.fm_init = fm_init;
     a.fm_pol = fm_pol;
     a.fm_no_ref = fm_no_ref;

@@ -3562,3 +3562,57 @@ gate 均保留。tls_root_ca.h 既有修改未纳入
 **浏览器面：WGATE-S1 三项明标残余
 （逐跳重 gate、预检缓存、SW importScripts）
 销账。**
+
+## WGATE-S3 页面 realm 重定向逐跳重 gate（2027-01-01）
+
+按 WGATE-S2 明标下一步候选销账：页面 realm
+重定向不再只判最终 URL。ui.c 引擎三条完成路径
+（http/https/h3）在跟随 3xx 前调 jsrun.c
+`js_net_redirect_gate`，与 worker/SW 走法同构：
+重定向响应本身先查（跨源 cors 跳 ACAO、no-cors
+跳 COEP/CORP），非 http(s) 目标拒绝，降级规则
+对齐 fetch（303 全降、301/302 仅 POST 降、307/308
+保 method/body，降级丢 body 与 content 头——
+页面旧规则 301/302/303 一律降 GET 就此修正），
+下一跳重跑入队计划：CSP connect-src、
+same-origin mode 拒绝、PNA+Permissions-Policy、
+欠预检则真预检（缓存命中跳过；预检期间引擎
+job 释放、记录 state 6 持有，预检过后记录回
+队列续跳，hop 数随记录携带不重置引擎上限 5）、
+Origin 逐跳重算（cors 保页面 origin、no-cors
+跨源 tainted 发 "null"、降级同源 GET/HEAD
+移除）、cookie 抑制逐跳重算。SW 只 offer 一次
+（sw_offered），hop 预检重排队不二次 offer。
+附带销 SW credentials 残余：页面记录 cred 经
+sw_page_fetch_c 线程化进 event.request，
+fetch(event.request) 按页面 credentials gate；
+导航请求 cred=include。
+
+夹具：cors2 新增 7 腿（hop-acao-none/
+hop-preflight/hop-preflight-blocked/hop-mode-so/
+hop-nocors-taint/hop-post-downgrade/
+hop-302-put-preserve）+ 7 wire 检查；csp.html
+新增 connect-redir 腿；wgate SW 页新增
+sw-cred-omit/sw-cred-default 腿。
+
+**验证**：BUILD_UI rc=0，UI Image 43,540,760 B／
+MD5 `8291e40cf43d2b1676cd350e3a1521d4`。
+cors rc=0（17+18 腿、24 wire、demo 绿盒）；
+wgate/pna/fetchmeta rc=0；csp 三轮全部腿 ok
+（含 csp.html 22 腿 connect-redir），失败仅
+不同页 nav status -1／worker 脚本加载瞬断
+（WGATE-S2 同型环境问题，非回归）。三门禁全过：默认构建 MD5
+`07ff86acf3959c10ec7373ac93488b9a`（16,520 B）、
+run-shell s8 diff 零、font_data.h MD5
+`ce9d3ff55674695d9c436a55e7111f0c` 零新字、
+无 QEMU 残留。
+
+**残余明标**：页面 hop 上限仍引擎 5（worker/SW
+20）；重定向响应 cookie 在 ACAO 判定前已由
+split 收割（与 wgate 传输腿同序）；预检缓存
+页面/worker-SW 仍不共享；SW importScripts
+仅同源不持久化、opaque respondWith 全语义、
+g_req_extra_hdrs 1024B cap、非 http(s) 不 gate
+保留。tls_root_ca.h 既有修改未纳入。
+**浏览器面：页面 realm 重定向逐跳重 gate +
+SW credentials 线程化销账。**
