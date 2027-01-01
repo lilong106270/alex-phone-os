@@ -23263,6 +23263,85 @@ struct web_extcss {
 static struct web_extcss web_extcss_tab[WEB_MAXEXTCSS];
 static int g_web_nextcss_tab;
 static int g_sri_link_ei = -1; /* SRI-S1 parse hand-off */
+
+/* DYNLOAD-S5: <link rel=preload/modulepreload/icon>
+   fetching - the DYNLOAD-S2/S4 residual. Parser links
+   register here on a fresh parse and web_preload_load
+   fetches them in the subresource phase (after external
+   sheets, before images/scripts); dynamically inserted
+   or attribute-changed links queue through the
+   DYNLOAD-S2 dyn_sub queue (kind 3) into this same
+   table and fetch runner. The `as` value maps to a
+   Fetch destination and a CSP directive (script ->
+   script/script-src, style -> style/style-src, image
+   -> image/img-src, font -> font/font-src with CORS
+   anonymous by default, fetch -> empty/connect-src,
+   document -> document/default-src, worker ->
+   worker/worker-src, audio/video/track -> same-named
+   dest/media-src, object/embed -> same-named
+   dest/object-src, manifest -> manifest/manifest-src);
+   modulepreload is dest=script under script-src with
+   CORS anonymous by default, icon (incl. shortcut icon
+   / apple-touch-icon tokens) is dest=image under
+   img-src. A preload with a missing/invalid `as` is
+   never fetched and settles as error; a media list
+   that does not apply registers state 3, never
+   fetches, no event - the stylesheet shape. Gates
+   mirror the other subresources: CSP by mapped
+   directive (link nonce honoured), PNA, CORS per
+   crossorigin (with the font/modulepreload anonymous
+   defaults), COOP/COEP CORP, SRI, cookie suppression,
+   Fetch Metadata dest by mapping. Bodies are fetched
+   and discarded - this engine has no HTTP cache, so a
+   later real use refetches (stated; the fetch, gates
+   and load/error events are the observable contract).
+   A duplicate kind+url+dest+cors+integrity entry
+   reuses the settled outcome without a second wire
+   fetch. Icon bodies that decode as PNG become the
+   page favicon (latest successful icon wins, so a
+   dynamic icon change updates it), drawn in the
+   address bar; other icon formats fetch and record
+   but do not decode (stated). Cap WEB_MAXPRELOAD
+   shared parser+dynamic; over-cap settles as error. */
+#define WEB_MAXPRELOAD 16
+struct web_preload {
+    char url[WEB_URL_MAX];
+    char as[16];   /* preload `as` ("" module/icon) */
+    char dest[16]; /* Fetch destination */
+    int kind;      /* 1 preload, 2 modulepreload,
+                      3 icon */
+    int cspd;      /* CSPD_* directive */
+    int state;     /* 0 pending, 1 ok, 2 fail,
+                      3 media skip */
+    int status;
+    int bytes;
+    int node;
+    char nonce[64];
+    char integrity[512];
+    int cors;      /* SRI_CORS_* */
+    int refpol;
+};
+static struct web_preload web_preloads[WEB_MAXPRELOAD];
+static int g_web_npreload;
+static int g_preload_ei = -1; /* parse hand-off */
+/* DYNLOAD-S5: page favicon record (decoded PNG icon,
+   32x32 RGB565 downscale, drawn in the address bar) */
+static char g_favicon_url[WEB_URL_MAX];
+static int g_favicon_ok, g_favicon_w, g_favicon_h;
+static u16 g_favicon_px[32 * 32];
+static int web_rel_has(const char *rel,
+                       const char *token);
+static int web_link_classify(const char *rel,
+                             const char *as,
+                             int *kind, char *dest,
+                             int destcap, int *cspd,
+                             int *cors_anon_default);
+static int web_preload_register(
+    int kind, const char *url, const char *as,
+    const char *dest, int cspd, int cors, int refpol,
+    const char *integrity, const char *nonce,
+    int media_skip, int node);
+static void web_preload_load(void);
 static char web_css_pool[WEB_EXTCSS_POOL];
 static int g_web_css_pool_len;
 static int g_web_css_imports; /* @import statements seen
@@ -34933,6 +35012,142 @@ static int web_ci_contains(const char *hay, const char *needle)
             return 1;
     }
     return nl == 0;
+}
+
+/* DYNLOAD-S5: rel is a token list - exact
+   case-insensitive token match (rel="shortcut icon"
+   carries the icon token; rel="icons" does not) */
+static int web_rel_has(const char *rel,
+                       const char *token)
+{
+    int tl = web_slen(token), i = 0;
+    while (rel[i]) {
+        int st, k, eq = 1;
+        while (rel[i] == ' ' || rel[i] == '\t' ||
+               rel[i] == '\n' || rel[i] == '\r' ||
+               rel[i] == '\f')
+            i++;
+        st = i;
+        while (rel[i] && rel[i] != ' ' && rel[i] != '\t' &&
+               rel[i] != '\n' && rel[i] != '\r' &&
+               rel[i] != '\f')
+            i++;
+        if (i - st != tl)
+            continue;
+        for (k = 0; k < tl; k++)
+            if (web_lower((u8)rel[st + k]) !=
+                web_lower((u8)token[k]))
+                eq = 0;
+        if (eq)
+            return 1;
+    }
+    return 0;
+}
+
+/* DYNLOAD-S5: classify a fetchable link rel. Returns
+   1 and fills kind/dest/cspd for preload (valid `as`
+   required), modulepreload and icon; 0 for anything
+   else (stylesheet/manifest keep their own paths). */
+static int web_link_classify(const char *rel,
+                             const char *as,
+                             int *kind, char *dest,
+                             int destcap, int *cspd,
+                             int *cors_anon_default)
+{
+    static const struct {
+        const char *as, *dest;
+        int cspd, anon;
+    } MAP[] = {
+        { "script", "script", CSPD_SCRIPT, 0 },
+        { "style", "style", CSPD_STYLE, 0 },
+        { "image", "image", CSPD_IMG, 0 },
+        { "font", "font", CSPD_FONT, 1 },
+        { "fetch", "empty", CSPD_CONNECT, 0 },
+        { "document", "document", CSPD_DEFAULT, 0 },
+        { "worker", "worker", CSPD_WORKER, 0 },
+        { "audio", "audio", CSPD_MEDIA, 0 },
+        { "video", "video", CSPD_MEDIA, 0 },
+        { "track", "track", CSPD_MEDIA, 0 },
+        { "object", "object", CSPD_OBJECT, 0 },
+        { "embed", "embed", CSPD_OBJECT, 0 },
+        { "manifest", "manifest", CSPD_MANIFEST, 0 },
+    };
+    int i;
+    *cors_anon_default = 0;
+    if (web_rel_has(rel, "modulepreload")) {
+        *kind = 2;
+        web_scopy(dest, "script", destcap);
+        *cspd = CSPD_SCRIPT;
+        *cors_anon_default = 1;
+        return 1;
+    }
+    if (web_rel_has(rel, "icon") ||
+        web_rel_has(rel, "apple-touch-icon") ||
+        web_rel_has(rel,
+                    "apple-touch-icon-precomposed")) {
+        *kind = 3;
+        web_scopy(dest, "image", destcap);
+        *cspd = CSPD_IMG;
+        return 1;
+    }
+    if (!web_rel_has(rel, "preload"))
+        return 0;
+    for (i = 0; i < (int)(sizeof MAP / sizeof MAP[0]);
+         i++) {
+        const char *a = as, *b = MAP[i].as;
+        int eq = 1;
+        while (*a == ' ' || *a == '\t')
+            a++;
+        while (*b) {
+            if (web_lower((u8)*a) != (u8)*b) {
+                eq = 0;
+                break;
+            }
+            a++;
+            b++;
+        }
+        if (eq) {
+            while (*a == ' ' || *a == '\t')
+                a++;
+            if (*a)
+                eq = 0;
+        }
+        if (eq) {
+            *kind = 1;
+            web_scopy(dest, MAP[i].dest, destcap);
+            *cspd = MAP[i].cspd;
+            *cors_anon_default = MAP[i].anon;
+            return 1;
+        }
+    }
+    return 0; /* missing/invalid `as`: never fetched */
+}
+
+static int web_preload_register(
+    int kind, const char *url, const char *as,
+    const char *dest, int cspd, int cors, int refpol,
+    const char *integrity, const char *nonce,
+    int media_skip, int node)
+{
+    struct web_preload *e;
+    if (g_web_npreload >= WEB_MAXPRELOAD)
+        return -1;
+    e = &web_preloads[g_web_npreload];
+    web_scopy(e->url, url, WEB_URL_MAX);
+    web_scopy(e->as, as, (int)sizeof e->as);
+    web_scopy(e->dest, dest, (int)sizeof e->dest);
+    e->kind = kind;
+    e->cspd = cspd;
+    e->state = media_skip ? 3 : 0;
+    e->status = 0;
+    e->bytes = 0;
+    e->node = node;
+    web_scopy(e->nonce, nonce, (int)sizeof e->nonce);
+    web_scopy(e->integrity, integrity,
+              (int)sizeof e->integrity);
+    e->cors = cors;
+    e->refpol = refpol;
+    return g_web_npreload++;
 }
 
 /* ---------- CSS-S1: stylesheet parsing + cascade ----------
@@ -52739,12 +52954,17 @@ void dom_set_attr(int n, const char *name, const char *val)
         s_eq(name, "media") || s_eq(name, "type")) {
         if (s_eq(dom_nodes[n].tag, "source"))
             dyn_picture_source_maybe(n, 1);
+        else if (s_eq(dom_nodes[n].tag, "link"))
+            dyn_sub_maybe(n, 1); /* DYNLOAD-S5 */
         else if (s_eq(name, "srcset") ||
                  s_eq(name, "sizes"))
             dyn_sub_maybe(n, 1);
     }
-    if (s_eq(name, "href") || s_eq(name, "rel"))
-        dyn_sub_maybe(n, 1); /* DYNLOAD-S2 link */
+    if (s_eq(name, "href") || s_eq(name, "rel") ||
+        s_eq(name, "as") ||
+        s_eq(name, "imagesrcset") ||
+        s_eq(name, "imagesizes"))
+        dyn_sub_maybe(n, 1); /* DYNLOAD-S2/S5 link */
 }
 
 void dom_del_attr(int n, const char *name)
@@ -52766,12 +52986,21 @@ void dom_del_attr(int n, const char *name)
        source srcset/sizes/media/type) */
     if (s_eq(name, "src") || s_eq(name, "srcset") ||
         s_eq(name, "sizes") || s_eq(name, "media") ||
-        s_eq(name, "type")) {
+        s_eq(name, "type") || s_eq(name, "href") ||
+        s_eq(name, "rel") || s_eq(name, "as") ||
+        s_eq(name, "imagesrcset") ||
+        s_eq(name, "imagesizes")) {
         if (s_eq(dom_nodes[n].tag, "source")) {
             if (!s_eq(name, "src"))
                 dyn_picture_source_maybe(n, 1);
-        } else if (!s_eq(name, "media") &&
-                   !s_eq(name, "type"))
+        } else if (s_eq(dom_nodes[n].tag, "link") ||
+                   (!s_eq(name, "media") &&
+                    !s_eq(name, "type") &&
+                    !s_eq(name, "href") &&
+                    !s_eq(name, "rel") &&
+                    !s_eq(name, "as") &&
+                    !s_eq(name, "imagesrcset") &&
+                    !s_eq(name, "imagesizes")))
             dyn_sub_maybe(n, 1);
     }
 }
@@ -70285,6 +70514,14 @@ static void web_parse(const u8 *s, int len)
         g_web_nextcss_tab = 0;
         g_web_css_pool_len = 0;
     }
+    /* DYNLOAD-S5: preload/icon registry + favicon
+       are per-page, reset on a fresh parse only */
+    if (!g_dom_reparse) {
+        g_web_npreload = 0;
+        g_favicon_url[0] = 0;
+        g_favicon_ok = 0;
+        g_favicon_w = g_favicon_h = 0;
+    }
     /* JS-S1: a fresh page means a fresh script registry */
     if (!g_dom_reparse) {
         sri_clear_events(); /* SRI-S1 */
@@ -70788,6 +71025,138 @@ static void web_parse(const u8 *s, int len)
                         g_sri_link_ei = ei;
                         }
                     }
+                } else if (web_attr(s, p, tend, "rel",
+                                    rel, (int)sizeof rel)) {
+                    /* DYNLOAD-S5: preload /
+                       modulepreload / icon register
+                       on a fresh parse (web_preload_
+                       load fetches after the parse);
+                       a relayout reparse only rebinds
+                       the node. Invalid/missing `as`
+                       on a preload registers nothing
+                       and settles as error after the
+                       node binds (g_preload_ei=-2). */
+                    static char asv[32], dest[16];
+                    static char integ[512], co[64];
+                    static char nonce[64];
+                    static char isrcset[1024];
+                    static char isizes[512];
+                    static char chosen[WEB_URL_MAX];
+                    int kind = 0, cspd = 0, anon = 0;
+                    int cors, media_skip = 0;
+                    asv[0] = dest[0] = 0;
+                    web_attr(s, p, tend, "as", asv,
+                             (int)sizeof asv);
+                    if (web_link_classify(rel, asv, &kind,
+                                          dest,
+                                          (int)sizeof dest,
+                                          &cspd, &anon)) {
+                        href[0] = 0;
+                        media[0] = 0;
+                        isrcset[0] = isizes[0] = 0;
+                        web_attr(s, p, tend, "href",
+                                 href,
+                                 (int)sizeof href);
+                        web_attr(s, p, tend, "media",
+                                 media,
+                                 (int)sizeof media);
+                        /* preload as=image candidate
+                           selection (imagesrcset /
+                           imagesizes, DYNLOAD-S3
+                           selector; href is the src
+                           fallback) */
+                        if (kind == 1 &&
+                            s_eq(dest, "image")) {
+                            web_attr(s, p, tend,
+                                     "imagesrcset",
+                                     isrcset,
+                                     (int)sizeof
+                                         isrcset);
+                            web_attr(s, p, tend,
+                                     "imagesizes",
+                                     isizes,
+                                     (int)sizeof
+                                         isizes);
+                            if (isrcset[0] &&
+                                img_srcset_select(
+                                    href, isrcset,
+                                    isizes, chosen,
+                                    (int)sizeof
+                                        chosen))
+                                web_scopy(
+                                    href, chosen,
+                                    (int)sizeof href);
+                        }
+                        integ[0] = co[0] = nonce[0] = 0;
+                        web_attr(s, p, tend,
+                                 "integrity", integ,
+                                 (int)sizeof integ);
+                        web_attr(s, p, tend, "nonce",
+                                 nonce,
+                                 (int)sizeof nonce);
+                        cors = web_attr(s, p, tend,
+                                        "crossorigin",
+                                        co,
+                                        (int)sizeof co)
+                                   ? sri_crossorigin_mode(
+                                         co)
+                                   : (web_attr_present(
+                                          s, p, tend,
+                                          "crossorigin")
+                                          ? SRI_CORS_ANON
+                                          : (anon
+                                                 ? SRI_CORS_ANON
+                                                 : SRI_CORS_ABSENT));
+                        media_skip =
+                            media[0] &&
+                            !css_media_applies(
+                                (const u8 *)media,
+                                web_slen(media));
+                        if (href[0] &&
+                            web_resolve(web_base_url(),
+                                        href,
+                                        resolved) == 0) {
+                            if (!g_dom_reparse) {
+                                g_preload_ei =
+                                    web_preload_register(
+                                        kind, resolved,
+                                        kind == 1 ? asv
+                                                  : "",
+                                        dest, cspd,
+                                        cors,
+                                        web_fm_tag_override(
+                                            s, p, tend),
+                                        integ, nonce,
+                                        media_skip, -1);
+                                if (g_preload_ei < 0)
+                                    g_preload_ei = -2;
+                            } else {
+                                int pi;
+                                for (pi = 0;
+                                     pi <
+                                     g_web_npreload;
+                                     pi++)
+                                    if (web_preloads[pi]
+                                                .kind ==
+                                            kind &&
+                                        s_eq(web_preloads
+                                                 [pi]
+                                                     .url,
+                                             resolved) &&
+                                        s_eq(web_preloads
+                                                 [pi]
+                                                     .dest,
+                                             dest)) {
+                                        g_preload_ei =
+                                            pi;
+                                        break;
+                                    }
+                            }
+                        }
+                    } else if (web_rel_has(rel,
+                                           "preload")) {
+                        g_preload_ei = -2;
+                    }
                 }
                 sel_leaf_event("link", s, p, tend);
                 dom_leaf("link", s, p, tend, 0, 0, 0);
@@ -70796,6 +71165,14 @@ static void web_parse(const u8 *s, int len)
                     web_extcss_tab[g_sri_link_ei].node =
                         g_dom_cur;
                 g_sri_link_ei = -1;
+                if (g_preload_ei >= 0 &&
+                    g_preload_ei < g_web_npreload)
+                    web_preloads[g_preload_ei].node =
+                        g_dom_cur;
+                else if (g_preload_ei == -2 &&
+                         !g_dom_reparse)
+                    sri_queue_event(g_dom_cur, 1);
+                g_preload_ei = -1;
                 i = tend < len ? tend + 1 : len;
                 continue;
             }
@@ -72069,6 +72446,195 @@ static const char *sri_fm_mode(int cors)
 {
     return cors == SRI_CORS_ABSENT ? "no-cors" : "cors";
 }
+/* DYNLOAD-S5: fetch one registered preload /
+   modulepreload / icon entry through the shared
+   subresource gates and settle it (state, status,
+   bytes, load/error event, favicon record for icons).
+   Duplicate settled entries reuse the outcome with no
+   second wire fetch. */
+static u16 g_favicon_big[512 * 512];
+static void web_favicon_record(struct web_preload *e)
+{
+    pngdec_info info;
+    int x, y;
+    web_scopy(g_favicon_url, e->url, WEB_URL_MAX);
+    g_favicon_ok = 0;
+    g_favicon_w = g_favicon_h = 0;
+    if (g_http_len > 0 &&
+        pngdec_decode(g_http_body, g_http_len,
+                      g_favicon_big, 512 * 512,
+                      &info) == 0 &&
+        info.w > 0 && info.h > 0) {
+        for (y = 0; y < 32; y++)
+            for (x = 0; x < 32; x++)
+                g_favicon_px[y * 32 + x] =
+                    g_favicon_big[(y * info.h / 32) *
+                                      info.w +
+                                  (x * info.w / 32)];
+        g_favicon_ok = 1;
+        g_favicon_w = info.w;
+        g_favicon_h = info.h;
+    }
+    u_puts("UI WEB favicon url=");
+    u_puts(e->url);
+    u_puts(" ok=");
+    u_dec((u64)g_favicon_ok);
+    u_puts(" w=");
+    u_dec((u64)g_favicon_w);
+    u_puts(" h=");
+    u_dec((u64)g_favicon_h);
+    u_putc('\n');
+}
+static struct web_preload *g_tls_preload_cur;
+static int g_tls_preload_ok;
+static void tls_preload_done(struct tls_pjob *j)
+{
+    struct web_preload *e = g_tls_preload_cur;
+    g_tls_preload_ok =
+        j->status >= 200 && j->status < 300 &&
+        coop_subresource_allow(e->dest, j->cur,
+                               g_resp_hdrs,
+                               g_resp_hdrs_len) &&
+        sri_check(e->dest, g_web_url, j->cur,
+                  e->integrity, e->cors, g_resp_hdrs,
+                  g_resp_hdrs_len, g_http_body,
+                  g_http_len);
+    if (g_tls_preload_ok && e->kind == 3)
+        web_favicon_record(e);
+}
+static void web_preload_fetch(struct web_preload *e)
+{
+    static char loc[WEB_URL_MAX], nxt[WEB_URL_MAX],
+        tgt[WEB_URL_MAX];
+    int i, st = 0, hops = 0, ok = 0;
+    if (e->state != 0)
+        return;
+    /* duplicate of a settled entry: reuse, no wire */
+    for (i = 0; i < g_web_npreload; i++) {
+        struct web_preload *o = &web_preloads[i];
+        if (o == e || o->state == 0 || o->state == 3)
+            continue;
+        if (o->kind == e->kind &&
+            s_eq(o->url, e->url) &&
+            s_eq(o->dest, e->dest) &&
+            o->cors == e->cors &&
+            s_eq(o->integrity, e->integrity)) {
+            e->state = o->state;
+            e->status = o->status;
+            e->bytes = o->bytes;
+            if (e->node >= 0)
+                sri_queue_event(e->node,
+                                e->state != 1);
+            return;
+        }
+    }
+    if (!csp_allow_url_nonce(e->cspd, e->url,
+                             e->nonce) ||
+        !pna_allow_subresource(e->dest, e->url)) {
+        e->state = 2;
+        e->status = 0;
+        if (e->node >= 0)
+            sri_queue_event(e->node, 1);
+        return;
+    }
+    if (web_starts_ci(e->url, "https://")) {
+        static struct tls_pjob job;
+        web_scopy(job.cur, e->url, WEB_URL_MAX);
+        job.idx = 0;
+        job.hops = 0;
+        web_fm_page_ctx(&job.fm, sri_fm_mode(e->cors),
+                        e->dest, e->refpol);
+        job.fm.cors_origin = e->cors != SRI_CORS_ABSENT;
+        job.no_cookies =
+            sri_ck_suppress(g_web_url, job.cur, e->cors);
+        g_tls_preload_cur = e;
+        g_tls_preload_ok = 0;
+        tls_par_run(&job, 1, tls_preload_done);
+        st = job.status;
+        ok = g_tls_preload_ok;
+        g_tls_preload_cur = 0;
+    } else {
+        web_scopy(nxt, e->url, WEB_URL_MAX);
+        g_ck_suppress =
+            sri_ck_suppress(g_web_url, nxt, e->cors);
+        {
+            struct fm_ctx fmctx;
+            web_fm_page_ctx(&fmctx,
+                            sri_fm_mode(e->cors),
+                            e->dest, e->refpol);
+            fmctx.cors_origin =
+                e->cors != SRI_CORS_ABSENT;
+            fm_arm(&fmctx);
+        }
+        for (;;) {
+            st = web_fetch_once(nxt, loc,
+                                (int)sizeof(loc));
+            if (st >= 300 && st < 400 && loc[0] &&
+                hops < 3 &&
+                web_resolve(nxt, loc, tgt) == 0) {
+                web_scopy(nxt, tgt, WEB_URL_MAX);
+                hops++;
+                continue;
+            }
+            break;
+        }
+        fm_disarm();
+        g_ck_suppress = 0;
+        ok = st >= 200 && st < 300 &&
+             coop_subresource_allow(e->dest, nxt,
+                                    g_resp_hdrs,
+                                    g_resp_hdrs_len) &&
+             sri_check(e->dest, g_web_url, nxt,
+                       e->integrity, e->cors,
+                       g_resp_hdrs, g_resp_hdrs_len,
+                       g_http_body, g_http_len);
+        if (ok && e->kind == 3)
+            web_favicon_record(e);
+    }
+    e->status = st;
+    e->state = ok ? 1 : 2;
+    e->bytes = ok ? g_http_len : 0;
+    if (e->node >= 0)
+        sri_queue_event(e->node, !ok);
+}
+/* DYNLOAD-S5: parser preload/modulepreload/icon
+   phase - after external sheets, before images and
+   scripts, so a preloaded script/style is on the wire
+   ahead of the real use (which refetches: no HTTP
+   cache, stated at the table). Events queue for the
+   post-script dispatch, like sheet/img events. */
+static void web_preload_load(void)
+{
+    int i;
+    for (i = 0; i < g_web_npreload; i++) {
+        struct web_preload *e = &web_preloads[i];
+        if (e->state == 0)
+            web_preload_fetch(e);
+        u_puts("UI WEB preload kind=");
+        u_puts(e->kind == 1 ? "preload"
+               : e->kind == 2 ? "modulepreload"
+                              : "icon");
+        u_puts(" as=");
+        u_puts(e->as[0] ? e->as : "-");
+        u_puts(" dest=");
+        u_puts(e->dest);
+        u_puts(" url=");
+        u_puts(e->url);
+        u_puts(" status=");
+        if (e->state == 3)
+            u_puts("skip");
+        else if (e->status < 0)
+            u_puts("-1");
+        else
+            u_dec((u64)e->status);
+        u_puts(" bytes=");
+        u_dec((u64)e->bytes);
+        u_puts(e->state == 1 ? " result=ok\n"
+               : e->state == 3 ? " result=skip\n"
+                               : " result=fail\n");
+    }
+}
+
 static int web_css_store(struct web_extcss *e)
 {
     int n = g_http_len, k;
@@ -73451,6 +74017,9 @@ static void web_load_m(const char *url, int method,
         /* CSS-S3: fetch external stylesheets and re-lay the
            page out with their rules in document order */
         web_css_load();
+        /* DYNLOAD-S5: parser preload/modulepreload/
+           icon fetches, ahead of images/scripts */
+        web_preload_load();
         /* CSS-S4: a sheet that uses :last-child could not
            be answered by the stream (a sibling's "last"
            is only known once it closes); replay one
@@ -74152,13 +74721,19 @@ static void dyn_script_pump(void)
 #define DYN_SUB_MAXSEEN 64
 struct dyn_sub {
     int node;
-    int kind; /* 1 img, 2 link */
+    int kind; /* 1 img, 2 stylesheet link,
+                 3 preload/modulepreload/icon link */
     char url[WEB_URL_MAX];
     char nonce[64];
     char integrity[512];
     int cors;
     int refpol;
     int media_skip;
+    /* DYNLOAD-S5 (kind 3) */
+    int subkind; /* web_preload kind 1/2/3 */
+    char as[16];
+    char dest[16];
+    int cspd;
 };
 static struct dyn_sub dyn_sub_queue[DYN_SUB_MAXQ];
 static int dyn_sub_qn;
@@ -74202,6 +74777,10 @@ static void dyn_sub_mark_seen(int node, int kind,
                   WEB_URL_MAX);
     }
 }
+/* DYNLOAD-S5: classification hand-off inside
+   dyn_sub_maybe (single-threaded pump) */
+static int dyn_subkind_tmp, dyn_cspd_tmp, dyn_anon_tmp;
+static char dyn_as_tmp[16], dyn_dest_tmp[16];
 static void dyn_sub_maybe(int node, int force)
 {
     static char raw[WEB_URL_MAX], url[WEB_URL_MAX];
@@ -74266,12 +74845,59 @@ static void dyn_sub_maybe(int node, int force)
             return;
         }
     } else {
+        static char asv[32];
+        int subkind = 0, cspd = 0, anon = 0;
         rel[0] = 0;
         dom_get_attr(node, "rel", rel, (int)sizeof rel);
-        if (!web_ci_contains(rel, "stylesheet") ||
-            !dom_is_connected(node))
+        if (!dom_is_connected(node))
             return;
+        if (web_ci_contains(rel, "stylesheet")) {
+            kind = 2;
+        } else {
+            /* DYNLOAD-S5: preload/modulepreload/icon */
+            asv[0] = 0;
+            dom_get_attr(node, "as", asv,
+                         (int)sizeof asv);
+            if (!web_link_classify(
+                    rel, asv, &subkind, dyn_dest_tmp,
+                    (int)sizeof dyn_dest_tmp, &cspd,
+                    &anon)) {
+                /* invalid/missing `as` on an explicit
+                   assignment settles as error, no wire
+                   (insertion scans stay silent) */
+                if (force &&
+                    web_rel_has(rel, "preload")) {
+                    sri_queue_event(node, 1);
+                    sri_dispatch_events();
+                }
+                return;
+            }
+            kind = 3;
+            dyn_subkind_tmp = subkind;
+            dyn_cspd_tmp = cspd;
+            dyn_anon_tmp = anon;
+            web_scopy(dyn_as_tmp, asv,
+                      (int)sizeof dyn_as_tmp);
+        }
         dom_get_attr(node, "href", raw, (int)sizeof raw);
+        if (kind == 3 && dyn_subkind_tmp == 1 &&
+            s_eq(dyn_dest_tmp, "image")) {
+            /* imagesrcset/imagesizes selection, href
+               as the src fallback (parser shape) */
+            static char isrcset[1024], isizes[512];
+            static char chosen[WEB_URL_MAX];
+            isrcset[0] = isizes[0] = 0;
+            dom_get_attr(node, "imagesrcset", isrcset,
+                         (int)sizeof isrcset);
+            dom_get_attr(node, "imagesizes", isizes,
+                         (int)sizeof isizes);
+            if (isrcset[0] &&
+                img_srcset_select(raw, isrcset, isizes,
+                                  chosen,
+                                  (int)sizeof chosen))
+                web_scopy(raw, chosen,
+                          (int)sizeof raw);
+        }
         if (!raw[0])
             return;
     }
@@ -74292,10 +74918,16 @@ static void dyn_sub_maybe(int node, int force)
                 if (web_imgs[i].node == node &&
                     s_eq(web_imgs[i].url, url))
                     return;
-        } else {
+        } else if (kind == 2) {
             for (i = 0; i < g_web_nextcss_tab; i++)
                 if (web_extcss_tab[i].node == node &&
                     s_eq(web_extcss_tab[i].url, url))
+                    return;
+        } else {
+            /* DYNLOAD-S5: parser preload/icon moved */
+            for (i = 0; i < g_web_npreload; i++)
+                if (web_preloads[i].node == node &&
+                    s_eq(web_preloads[i].url, url))
                     return;
         }
     }
@@ -74324,14 +74956,22 @@ static void dyn_sub_maybe(int node, int force)
     d->cors = dom_get_attr(node, "crossorigin", co,
                            (int)sizeof co) >= 0
                   ? sri_crossorigin_mode(co)
-                  : SRI_CORS_ABSENT;
+                  : (kind == 3 && dyn_anon_tmp
+                         ? SRI_CORS_ANON
+                         : SRI_CORS_ABSENT);
+    d->subkind = kind == 3 ? dyn_subkind_tmp : 0;
+    d->cspd = kind == 3 ? dyn_cspd_tmp : 0;
+    web_scopy(d->as, kind == 3 ? dyn_as_tmp : "",
+              (int)sizeof d->as);
+    web_scopy(d->dest, kind == 3 ? dyn_dest_tmp : "",
+              (int)sizeof d->dest);
     rp[0] = rel[0] = 0;
     dom_get_attr(node, "referrerpolicy", rp,
                  (int)sizeof rp);
     dom_get_attr(node, "rel", rel, (int)sizeof rel);
     d->refpol = fm_override_policy(rp, rel);
     d->media_skip = 0;
-    if (kind == 2) {
+    if (kind == 2 || kind == 3) {
         media[0] = 0;
         dom_get_attr(node, "media", media,
                      (int)sizeof media);
@@ -74341,7 +74981,8 @@ static void dyn_sub_maybe(int node, int force)
             d->media_skip = 1;
     }
     u_puts("UI JS dynsub queue kind=");
-    u_puts(kind == 1 ? "img" : "link");
+    u_puts(kind == 1 ? "img"
+           : kind == 2 ? "link" : "preload");
     u_puts(" url=");
     u_puts(d->url);
     u_putc('\n');
@@ -74531,6 +75172,51 @@ static void dyn_sub_run_link(struct dyn_sub *d)
     web_css_load();
     sri_dispatch_events();
 }
+/* DYNLOAD-S5: dynamic preload/modulepreload/icon -
+   register into the shared table and run the same
+   fetch/gates/event path as parser links. An explicit
+   href/rel/as assignment re-registers (refetch, or
+   duplicate-reuse when nothing changed); the table
+   cap settles as error. */
+static void dyn_sub_run_preload(struct dyn_sub *d)
+{
+    int ei = web_preload_register(
+        d->subkind, d->url,
+        d->subkind == 1 ? d->as : "", d->dest, d->cspd,
+        d->cors, d->refpol, d->integrity, d->nonce,
+        d->media_skip, d->node);
+    if (ei < 0) {
+        u_puts("UI JS dynsub preload cap url=");
+        u_puts(d->url);
+        u_putc('\n');
+        sri_queue_event(d->node, 1);
+        sri_dispatch_events();
+        return;
+    }
+    if (!d->media_skip)
+        web_preload_fetch(&web_preloads[ei]);
+    u_puts("UI JS dynsub preload kind=");
+    u_puts(d->subkind == 1 ? "preload"
+           : d->subkind == 2 ? "modulepreload"
+                             : "icon");
+    u_puts(" dest=");
+    u_puts(d->dest);
+    u_puts(" url=");
+    u_puts(d->url);
+    u_puts(" status=");
+    if (d->media_skip)
+        u_puts("skip");
+    else if (web_preloads[ei].status < 0)
+        u_puts("-1");
+    else
+        u_dec((u64)web_preloads[ei].status);
+    u_puts(web_preloads[ei].state == 1
+               ? " result=ok\n"
+               : web_preloads[ei].state == 3
+                     ? " result=skip\n"
+                     : " result=fail\n");
+    sri_dispatch_events();
+}
 static void dyn_sub_pump(void)
 {
     int guard = 0;
@@ -74542,8 +75228,10 @@ static void dyn_sub_pump(void)
         dyn_sub_qn--;
         if (d.kind == 1)
             dyn_sub_run_img(&d);
-        else
+        else if (d.kind == 2)
             dyn_sub_run_link(&d);
+        else
+            dyn_sub_run_preload(&d);
     }
 }
 
@@ -75322,6 +76010,10 @@ static struct web_live_ent web_live_ents[] = {
     LEC(web_script_pool, g_web_script_pool_len),
     LEC(web_scripts, g_web_nscripts),
     LEC(web_extcss_tab, g_web_nextcss_tab),
+    LEC(web_preloads, g_web_npreload), /* DYNLOAD-S5 */
+    LE(g_favicon_url), LE(g_favicon_ok),
+    LE(g_favicon_w), LE(g_favicon_h),
+    LE(g_favicon_px),
     LEC(web_css_pool, g_web_css_pool_len),
     LEC(web_rules, g_web_nrules),
     LEC(web_boxes, g_web_nboxes),
@@ -84126,11 +84818,29 @@ static void draw_browser(void)
         const char *at = g_web_edit ? g_web_editbuf
                                     : g_web_addr;
         int ph = !g_web_edit && !g_web_addr[0];
+        int fav = g_favicon_ok && !g_web_edit;
         if (g_web_edit && !g_web_editbuf[0])
             ph = 1;
-        web_draw_tail(324, 234, 1,
+        /* DYNLOAD-S5: decoded page favicon at the
+           address bar's left edge */
+        if (fav) {
+            int fx, fy;
+            for (fy = 0; fy < 44; fy++)
+                for (fx = 0; fx < 44; fx++) {
+                    u16 v = g_favicon_px
+                        [(fy * 32 / 44) * 32 +
+                         (fx * 32 / 44)];
+                    int r = ((v >> 11) & 31) * 255 / 31;
+                    int g = ((v >> 5) & 63) * 255 / 63;
+                    int b = (v & 31) * 255 / 31;
+                    fb[(230 + fy) * UI_W + 312 + fx] =
+                        PX(r, g, b);
+                }
+        }
+        web_draw_tail(fav ? 368 : 324, 234, 1,
                       ph ? PX(100, 116, 139) : COL_WHITE,
-                      ph ? "输入网址" : at, 452);
+                      ph ? "输入网址" : at,
+                      fav ? 408 : 452);
         if (g_web_edit) {
             int w = text_width(g_web_editbuf, 1);
             int cx = 324 + (w < 452 ? w : 452);
