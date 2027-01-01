@@ -55958,6 +55958,13 @@ def main_origin():
     connect-src 'none' beacon (returns true, no
     wire).  Wire evidence in the site log
     (WEBTEST ORIGIN2 lines) + ws-echo origin line.
+    ORIGIN-S3 legs (same boot): img/media/poster
+    crossorigin - setup cookie plant, 8 cross img
+    legs (anon star/empty/bad/none, cred ok/bad
+    ACAC/star, no-cors), 3 same-origin img legs,
+    audio anon/cred/none + video cred poster, then
+    poster-none/source-anon/media no-cors/bad-ACAC;
+    wire in WEBTEST ORIGIN3 lines.
     /origin-demo.html tap.
     Evidence: logs/parallel-origin-serial.log,
     results/parallel-origin-{page,demo}.png.
@@ -56378,6 +56385,157 @@ def main_origin():
                 f"{echo.splitlines()[-8:]}")
         steps.append(
             f"{len(checks2) + 1} origin2 wire checks ok")
+
+        # ORIGIN-S3: img/media/poster crossorigin.
+        # Origin mode owns the origin wire fixture;
+        # the legs ride this boot after origin2.
+        ensure_unlocked()
+        page("127.0.0.1:8130/origin3-setup.html",
+             "ORIGIN3 Setup", "ORIGIN3",
+             ["setcross", "setsame"])
+        page("127.0.0.1:8130/origin3.html",
+             "ORIGIN3 Img", "ORIGIN3",
+             ["anon-star", "anon-empty", "anon-bad",
+              "anon-none"])
+        page("127.0.0.1:8130/origin3-cred.html",
+             "ORIGIN3 Cred", "ORIGIN3",
+             ["cred-ok", "cred-badacac",
+              "cred-star", "nocors"])
+        img = shot("parallel-origin3-page")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError(
+                "origin3 green ok box missing")
+        steps.append("origin3 img 4+4 legs + green box")
+        page("127.0.0.1:8130/origin3-same.html",
+             "ORIGIN3 Same", "ORIGIN3",
+             ["same-anon", "same-cred", "same-nocors"])
+        page("127.0.0.1:8130/origin3-media.html",
+             "ORIGIN3 Media", "ORIGIN3",
+             ["audio-anon", "audio-cred", "audio-none",
+              "video-cred"])
+        img = shot("parallel-origin3-media")
+        if not find_colour(img, (0, 200, 0)):
+            raise RuntimeError(
+                "origin3 media green box missing")
+        poster_ok = log_from(0).count(
+            "UI VIDEO poster")
+        if poster_ok < 1:
+            raise RuntimeError(
+                "origin3 poster-cred serial missing")
+        steps.append(
+            "origin3 media 4 legs + poster ok")
+        page("127.0.0.1:8130/origin3-media2.html",
+             "ORIGIN3 Media2", "ORIGIN3",
+             ["poster-none", "source-anon",
+              "media-nocors", "media-badacac"])
+        if log_from(0).count("UI VIDEO poster") != \
+                poster_ok:
+            raise RuntimeError(
+                "origin3 poster-none rendered a poster")
+        steps.append(
+            "origin3 media2 4 legs, poster blocked")
+
+        with open(sitelog) as fh:
+            site = fh.read()
+        wire3 = [ln for ln in site.splitlines()
+                 if "WEBTEST ORIGIN3 " in ln]
+
+        def has3(*subs):
+            return any(all(x in ln for x in subs)
+                       for ln in wire3)
+
+        def cookie_has(leg, name):
+            for ln in wire3:
+                if "leg=" + leg not in ln:
+                    continue
+                for field in ln.split():
+                    if field.startswith("cookie="):
+                        return name in field[7:].split(
+                            ",")
+            return False
+
+        checks3 = [
+            ("setcookie cred Origin, no cookie yet",
+             has3("leg=setcookie ", org,
+                  "mode=cors", "dest=image") and
+             not cookie_has("setcookie", "o3")),
+            ("anon-star Origin no cookie cors",
+             has3("leg=anon-star", org, "mode=cors",
+                  "dest=image") and
+             not cookie_has("anon-star", "o3")),
+            ("anon-empty Origin no cookie",
+             has3("leg=anon-empty", org) and
+             not cookie_has("anon-empty", "o3")),
+            ("anon-bad value is anonymous",
+             has3("leg=anon-bad", org, "mode=cors") and
+             not cookie_has("anon-bad", "o3")),
+            ("anon-none Origin sent, blocked",
+             has3("leg=anon-none", org)),
+            ("cred-ok Origin + cookie",
+             has3("leg=cred-ok", org, "mode=cors") and
+             cookie_has("cred-ok", "o3")),
+            ("cred-badacac Origin + cookie, blocked",
+             has3("leg=cred-badacac", org) and
+             cookie_has("cred-badacac", "o3")),
+            ("cred-star Origin + cookie, blocked",
+             has3("leg=cred-star", org) and
+             cookie_has("cred-star", "o3")),
+            ("nocors no Origin no cookie no-cors",
+             has3("leg=nocors", "origin=-",
+                  "mode=no-cors") and
+             not cookie_has("nocors", "o3")),
+            ("same-anon no Origin, cookie, cors",
+             has3("leg=same-anon", "origin=-",
+                  "host=127.0.0.1:8130", "mode=cors") and
+             cookie_has("same-anon", "o3same")),
+            ("same-cred no Origin, cookie, cors",
+             has3("leg=same-cred", "origin=-",
+                  "mode=cors") and
+             cookie_has("same-cred", "o3same")),
+            ("same-nocors no Origin no-cors",
+             has3("leg=same-nocors", "origin=-",
+                  "mode=no-cors")),
+            ("audio-anon Origin no cookie",
+             has3("leg=audio-anon", org, "mode=cors",
+                  "dest=audio") and
+             not cookie_has("audio-anon", "o3")),
+            ("audio-cred Origin + cookie",
+             has3("leg=audio-cred", org,
+                  "dest=audio") and
+             cookie_has("audio-cred", "o3")),
+            ("audio-none Origin sent, blocked",
+             has3("leg=audio-none", org)),
+            ("video-cred Origin + cookie",
+             has3("leg=video-cred", org,
+                  "dest=video") and
+             cookie_has("video-cred", "o3")),
+            ("poster-cred Origin + cookie",
+             has3("leg=poster-cred", org,
+                  "dest=image") and
+             cookie_has("poster-cred", "o3")),
+            ("poster-none Origin no cookie, blocked",
+             has3("leg=poster-none", org,
+                  "dest=image") and
+             not cookie_has("poster-none", "o3")),
+            ("source-anon Origin no cookie",
+             has3("leg=source-anon", org,
+                  "dest=audio") and
+             not cookie_has("source-anon", "o3")),
+            ("media-nocors no Origin no cookie",
+             has3("leg=media-nocors", "origin=-",
+                  "mode=no-cors", "dest=audio") and
+             not cookie_has("media-nocors", "o3")),
+            ("media-badacac Origin + cookie, blocked",
+             has3("leg=media-badacac", org) and
+             cookie_has("media-badacac", "o3")),
+        ]
+        for name, good in checks3:
+            if not good:
+                raise RuntimeError(
+                    f"origin3 wire check failed: "
+                    f"{name}: {wire3[-12:]}")
+        steps.append(
+            f"{len(checks3)} origin3 wire checks ok")
 
         off = nav("127.0.0.1:8130/origin-demo.html",
                   "ORIGIN Demo")

@@ -22315,6 +22315,7 @@ struct web_img {
     int noexif; /* POLISH-S1: image-orientation: none -
                    the EXIF tag is not applied */
     int refpol; /* FETCHMETA-S1: element override */
+    int cors;   /* ORIGIN-S3: SRI_CORS_* crossorigin */
     int cur;   /* GIFANIM-S1: the frame currently shown
                   (web_anims drives it; 0 for static
                   images); the draw paths read the pool
@@ -22505,6 +22506,10 @@ struct web_media {
     int pw, ph;      /* poster size, 0 = no poster */
     char poster_url[WEB_URL_MAX];
     int refpol; /* FETCHMETA-S1: element override */
+    int cors;   /* ORIGIN-S3: SRI_CORS_* crossorigin;
+                   governs the media fetch and the
+                   poster fetch (the element's CORS
+                   settings attribute) */
     int vcodec;     /* 8 = VP8/WebM, 9 = H.264/MP4,
                        10 = VP9/WebM (VIDEO-S3),
                        11 = AV1/WebM+MP4 (VIDEO-S4),
@@ -34747,6 +34752,7 @@ static int web_fm_tag_override(const u8 *s, int p, int tend)
     return fm_override_policy(rp, rl);
 }
 static int g_fm_img_pol = FM_POL_NONE;
+static int g_fm_img_cors = SRI_CORS_ABSENT;
 
 /* FORMS-S1: attribute presence, with or without a value
    (for boolean attributes like checked) - the same walk
@@ -34796,6 +34802,51 @@ static int web_attr_present(const u8 *s, int from, int to,
             p++;
     }
     return 0;
+}
+
+/* ORIGIN-S3: crossorigin capture for img/media
+   (script/link already capture theirs).  The HTML
+   enumerated-attribute rule via sri_crossorigin_mode:
+   absent = no-cors, "" / "anonymous" / any invalid
+   value = anonymous, "use-credentials" = credentials
+   include.  A <source> child carries no crossorigin
+   in the spec - the parent media element's attribute
+   governs its fetch - but a crossorigin written on
+   the <source> that supplied the src is honoured when
+   the parent has none (stated, so the attribute is
+   never silently dropped). */
+static int web_tag_cors(const u8 *s, int p, int tend)
+{
+    static char co[64];
+    co[0] = 0;
+    return web_attr(s, p, tend, "crossorigin", co,
+                    (int)sizeof co)
+               ? sri_crossorigin_mode(co)
+               : (web_attr_present(s, p, tend,
+                                   "crossorigin")
+                      ? SRI_CORS_ANON
+                      : SRI_CORS_ABSENT);
+}
+static int sri_ck_suppress(const char *initiator,
+                           const char *target, int cors);
+static const char *sri_fm_mode(int cors);
+/* ORIGIN-S3: the CORS response check for one
+   img/media/poster hop, reusing the script/style
+   checker with no integrity metadata: same-origin
+   always passes; cross-origin anonymous needs ACAO
+   "*" or the exact page origin; use-credentials
+   needs the exact origin plus ACAC true.  Absent
+   (no-cors) never checks.  g_resp_hdrs holds the
+   just-split hop's header block at every call site. */
+static int web_cors_allow(const char *kind, int cors,
+                          const char *final_url)
+{
+    if (cors == SRI_CORS_ABSENT)
+        return 1;
+    return sri_check(kind, g_web_url, final_url, "",
+                     cors, g_resp_hdrs,
+                     g_resp_hdrs_len, g_http_body,
+                     g_http_len);
 }
 
 /* entity-decode an attribute value in place-ish (href) */
@@ -42815,6 +42866,10 @@ static int web_img_register(const char *src_raw)
 {
     static char resolved[WEB_URL_MAX];
     int slot;
+    int refpol = g_fm_img_pol;
+    int cors = g_fm_img_cors;
+    g_fm_img_pol = FM_POL_NONE;
+    g_fm_img_cors = SRI_CORS_ABSENT;
     if (!src_raw || !src_raw[0] ||
         g_web_nimg >= WEB_MAXIMG)
         return -1;
@@ -42834,8 +42889,8 @@ static int web_img_register(const char *src_raw)
     web_imgs[slot].fixdw = 0;
     web_imgs[slot].fixdh = 0;
     web_imgs[slot].noexif = 0;
-    web_imgs[slot].refpol = g_fm_img_pol;
-    g_fm_img_pol = FM_POL_NONE;
+    web_imgs[slot].refpol = refpol;
+    web_imgs[slot].cors = cors;
     web_imgs[slot].cur = 0;
     web_anims[slot].nframes = 0;
     web_anims[slot].loop = -1;
@@ -45500,17 +45555,41 @@ static int web_stream_fetch_range(int idx, int from,
     web_scopy(cur, M->url, WEB_URL_MAX);
     {
         struct fm_ctx fmctx;
-        web_fm_page_ctx(&fmctx, "no-cors",
+        /* ORIGIN-S3: crossorigin present = cors mode
+           + cross-origin Origin; absent keeps the
+           no-cors shape exactly */
+        web_fm_page_ctx(&fmctx, sri_fm_mode(M->cors),
                         M->kind == 1 ? "video" : "audio",
                         M->refpol);
+        fmctx.cors_origin =
+            M->cors != SRI_CORS_ABSENT;
         fm_arm(&fmctx);
     }
     for (;;) {
         g_req_range_from = from;
         g_req_range_to = to - 1;
+        /* ORIGIN-S3: credentials same-origin for
+           absent/anonymous (cross hops carry no
+           cookie), include for use-credentials;
+           COEP credentialless still suppresses */
+        g_ck_suppress = sri_ck_suppress(g_web_url,
+                                        cur, M->cors);
         st = web_fetch_once(cur, loc, (int)sizeof(loc));
+        g_ck_suppress = 0;
         g_req_range_from = -1;
         g_req_range_to = -1;
+        /* ORIGIN-S3: every hop's response (redirect
+           hops and later Range chunks included) must
+           pass CORS in cors mode; a failure is a
+           media load error, never decoded bytes */
+        if (st >= 200 &&
+            !web_cors_allow(M->kind == 1 ? "video"
+                                         : "audio",
+                            M->cors, cur)) {
+            fm_disarm();
+            M->status = st;
+            return -1;
+        }
         if (st >= 300 && st < 400 && loc[0] &&
             hops < 3 &&
             web_resolve(cur, loc, nxt) == 0) {
@@ -46791,18 +46870,29 @@ static void web_video_fetch_poster(int idx)
         return;
     }
     web_scopy(cur, M->poster_url, WEB_URL_MAX);
-    /* COOPCOEP-S1: credentialless omits cookies on
-       cross-origin no-cors loads */
-    g_ck_suppress = coop_credentialless() &&
-                    coop_url_cross_origin(cur);
     {
         struct fm_ctx fmctx;
-        web_fm_page_ctx(&fmctx, "no-cors", "image",
-                        M->refpol);
+        /* ORIGIN-S3: the video element's crossorigin
+           governs its poster fetch too */
+        web_fm_page_ctx(&fmctx, sri_fm_mode(M->cors),
+                        "image", M->refpol);
+        fmctx.cors_origin =
+            M->cors != SRI_CORS_ABSENT;
         fm_arm(&fmctx);
     }
     for (;;) {
+        g_ck_suppress = sri_ck_suppress(g_web_url,
+                                        cur, M->cors);
         st = web_fetch_once(cur, loc, (int)sizeof(loc));
+        g_ck_suppress = 0;
+        if (st >= 200 &&
+            !web_cors_allow("poster", M->cors, cur)) {
+            fm_disarm();
+            M->pw = -1; /* CORS-blocked: no poster,
+                            the media itself is
+                            unaffected (stated) */
+            return;
+        }
         if (st >= 300 && st < 400 && loc[0] &&
             hops < 3 &&
             web_resolve(cur, loc, nxt) == 0) {
@@ -46813,7 +46903,6 @@ static void web_video_fetch_poster(int idx)
         break;
     }
     fm_disarm();
-    g_ck_suppress = 0;
     if (st != 200)
         return;
     /* COOPCOEP-S1: CORP / COEP response gate */
@@ -48009,6 +48098,7 @@ static int web_media_register(int node, const char *src_raw,
         M->pw = M->ph = 0;
         M->poster_url[0] = 0;
         M->refpol = FM_POL_NONE;
+        M->cors = SRI_CORS_ABSENT;
         M->preload = 0;
         M->disable_pip = 0;
         M->mse_id = 0;
@@ -48074,6 +48164,14 @@ static void web_media_attrs(int idx, const u8 *s,
     M->disable_pip = web_attr_present(
         s, p, tend, "disablepictureinpicture");
     M->refpol = web_fm_tag_override(s, p, tend);
+    /* ORIGIN-S3: the element's crossorigin; a
+       <source>-only value captured by the block
+       parsers into g_fm_img_cors is the fallback
+       when the parent carries none */
+    M->cors = web_tag_cors(s, p, tend);
+    if (M->cors == SRI_CORS_ABSENT)
+        M->cors = g_fm_img_cors;
+    g_fm_img_cors = SRI_CORS_ABSENT;
 }
 /* one <audio>: fallback content consumed (never laid
    out); with controls, one replaced-element line
@@ -48087,6 +48185,7 @@ static int web_audio_block(const u8 *s, int len, int p,
 {
     int cs = tend < len ? tend + 1 : len, ce = cs, next;
     int slot, node, controls;
+    int src_cors = SRI_CORS_ABSENT;
     static char src[WEB_URL_MAX];
     struct web_line *L;
     static const char txt[] = "[audio]";
@@ -48125,6 +48224,7 @@ static int web_audio_block(const u8 *s, int len, int p,
                 if (web_attr(s, k, ot, "src", src,
                              (int)sizeof(src))) {
                     web_decode_attr(src);
+                    src_cors = web_tag_cors(s, k, ot);
                     break;
                 }
                 k = ot;
@@ -48139,6 +48239,7 @@ static int web_audio_block(const u8 *s, int len, int p,
         web_attr_present(s, p, tend, "loop"),
         web_attr_present(s, p, tend, "muted"), 0, 0);
     if (slot >= 0) {
+        g_fm_img_cors = src_cors;
         web_media_attrs(slot, s, p, tend);
         web_medias[slot].line = -1;
     }
@@ -48237,6 +48338,7 @@ static int web_video_block(const u8 *s, int len, int p,
 {
     int cs = tend < len ? tend + 1 : len, ce = cs, next;
     int slot, node, controls, dw, dh, aw, ah;
+    int src_cors = SRI_CORS_ABSENT;
     static char src[WEB_URL_MAX], poster[WEB_URL_MAX];
     struct web_line *L;
     static const char txt[] = "[video]";
@@ -48275,6 +48377,7 @@ static int web_video_block(const u8 *s, int len, int p,
                 if (web_attr(s, k, ot, "src", src,
                              (int)sizeof(src))) {
                     web_decode_attr(src);
+                    src_cors = web_tag_cors(s, k, ot);
                     break;
                 }
                 k = ot;
@@ -48293,6 +48396,7 @@ static int web_video_block(const u8 *s, int len, int p,
         web_attr_present(s, p, tend, "muted"), 1,
         poster);
     if (slot >= 0) {
+        g_fm_img_cors = src_cors;
         web_media_attrs(slot, s, p, tend);
         web_medias[slot].line = -1;
     }
@@ -48977,6 +49081,16 @@ void dom_media_load(int node, const char *src_raw)
         web_scopy(keep, M->url, WEB_URL_MAX);
     } else {
         return;
+    }
+    {
+        /* ORIGIN-S3: a JS-set crossOrigin / attribute
+           change since parse governs this load */
+        char co[64];
+        co[0] = 0;
+        M->cors = dom_get_attr(node, "crossorigin",
+                               co, (int)sizeof co) < 0
+                      ? SRI_CORS_ABSENT
+                      : sri_crossorigin_mode(co);
     }
     web_media_clear_stream(idx, 0);
     web_scopy(M->url, keep, WEB_URL_MAX);
@@ -50073,9 +50187,16 @@ static void tls_img_done(struct tls_pjob *j)
     struct web_imgrec *rec = &web_imgrecs[j->idx];
     rec->status = j->status;
     rec->bytes = (j->status == 200) ? g_http_len : 0;
-    /* COOPCOEP-S1: CORP / COEP response gate (the
-       split just landed, g_resp_hdrs is this job's) */
+    /* ORIGIN-S3: CORS gate on the final response
+       (redirect hops inside the TLS engine are not
+       individually checked - the script/style TLS
+       paths share this stated shape) */
     if (j->status == 200 &&
+        !web_cors_allow("image", im->cors, j->cur)) {
+        rec->bytes = 0;
+        im->state = 2;
+        im->rc = 0;
+    } else if (j->status == 200 &&
         !coop_subresource_allow("image", j->cur,
                                 g_resp_hdrs,
                                 g_resp_hdrs_len)) {
@@ -50105,12 +50226,26 @@ static void web_img_fetch_serial(int idx)
     web_scopy(cur, im->url, WEB_URL_MAX);
     {
         struct fm_ctx fmctx;
-        web_fm_page_ctx(&fmctx, "no-cors", "image",
-                        im->refpol);
+        web_fm_page_ctx(&fmctx, sri_fm_mode(im->cors),
+                        "image", im->refpol);
+        fmctx.cors_origin =
+            im->cors != SRI_CORS_ABSENT;
         fm_arm(&fmctx);
     }
     for (;;) {
+        g_ck_suppress = sri_ck_suppress(g_web_url,
+                                        cur, im->cors);
         st = web_fetch_once(cur, loc, (int)sizeof(loc));
+        g_ck_suppress = 0;
+        if (st >= 200 &&
+            !web_cors_allow("image", im->cors, cur)) {
+            fm_disarm();
+            rec->status = st;
+            rec->bytes = 0;
+            im->state = 2; /* error event + no render */
+            im->rc = 0;
+            return;
+        }
         if (st >= 300 && st < 400 && loc[0] && hops < 3 &&
             web_resolve(cur, loc, nxt) == 0) {
             web_scopy(cur, nxt, WEB_URL_MAX);
@@ -50197,8 +50332,32 @@ static int web_pjob_complete(struct web_pjob *j)
     int st;
     net_copy(net_httpbuf, c->rx, c->rx_len);
     web_scopy(g_ck_ctx_url, j->cur, WEB_URL_MAX);
+    /* ORIGIN-S3: the split harvests Set-Cookie, so
+       the credentials decision arms around it too */
+    g_ck_suppress = sri_ck_suppress(g_web_url, j->cur,
+                                    im->cors);
     st = web_split_response(c->rx_len, loc,
                             (int)sizeof(loc));
+    g_ck_suppress = 0;
+    /* ORIGIN-S3: CORS check on every hop, redirect
+       hops included, before following or decoding */
+    if (st >= 200 &&
+        !web_cors_allow("image", im->cors, j->cur)) {
+        char name[256];
+        int port;
+        rec->status = st;
+        rec->bytes = 0;
+        im->state = 2;
+        im->rc = 0;
+        cpool_url_key(j->cur, name, (int)sizeof(name),
+                      &port);
+        cpool_plain_park_or_close(j->slot, c->rx,
+                                  c->rx_len, name, port,
+                                  j->via);
+        j->slot = -1;
+        j->phase = 3;
+        return 1;
+    }
     if (st >= 300 && st < 400 && loc[0] && j->hops < 3 &&
         web_resolve(j->cur, loc, nxt) == 0) {
         char name[256];
@@ -50333,8 +50492,11 @@ static int web_par_fetch(void)
         j->routed = 0;
         j->have4 = j->have6 = j->alt_tried = 0;
         web_scopy(j->cur, web_imgs[i].url, WEB_URL_MAX);
-        web_fm_page_ctx(&j->fm, "no-cors", "image",
-                        web_imgs[i].refpol);
+        web_fm_page_ctx(&j->fm,
+                        sri_fm_mode(web_imgs[i].cors),
+                        "image", web_imgs[i].refpol);
+        j->fm.cors_origin =
+            web_imgs[i].cors != SRI_CORS_ABSENT;
     }
     while (done < njobs) {
         /* launch queued jobs into free slots -
@@ -50538,11 +50700,13 @@ static int web_par_fetch(void)
                     /* DNS-S3: the request form follows
                        the route - origin form direct,
                        absolute form to the proxy */
-                    /* COOPCOEP-S1: credentialless
-                       omits cookies cross-origin */
-                    g_ck_suppress =
-                        coop_credentialless() &&
-                        coop_url_cross_origin(j->cur);
+                    /* ORIGIN-S3: credentials
+                       same-origin / include per
+                       crossorigin (credentialless
+                       still suppresses) */
+                    g_ck_suppress = sri_ck_suppress(
+                        g_web_url, j->cur,
+                        web_imgs[j->img].cors);
                     fm_arm(&j->fm);
                     j->req_len = j->via
                         ? web_build_req_o(
@@ -50723,13 +50887,16 @@ static void web_fetch_images(void)
                           WEB_URL_MAX);
                 j->idx = i;
                 j->hops = 0;
-                web_fm_page_ctx(&j->fm, "no-cors",
-                                "image",
-                                web_imgs[i].refpol);
-                /* COOPCOEP-S1: credentialless */
-                j->no_cookies =
-                    coop_credentialless() &&
-                    coop_url_cross_origin(j->cur);
+                web_fm_page_ctx(
+                    &j->fm,
+                    sri_fm_mode(web_imgs[i].cors),
+                    "image", web_imgs[i].refpol);
+                j->fm.cors_origin =
+                    web_imgs[i].cors !=
+                    SRI_CORS_ABSENT;
+                j->no_cookies = sri_ck_suppress(
+                    g_web_url, j->cur,
+                    web_imgs[i].cors);
             }
         if (nj)
             tlspeak = tls_par_run(tls_img_jobs, nj,
@@ -50740,6 +50907,14 @@ static void web_fetch_images(void)
     for (i = 0; i < g_web_nimg; i++) {
         struct web_img *im = &web_imgs[i];
         struct web_imgrec *rec = &web_imgrecs[i];
+        /* ORIGIN-S3: img load/error events queue
+           here (fetch ran pre-script) and dispatch
+           after the page scripts, the script/link
+           timing; a CORS-blocked image is state 2,
+           so it fires error and never renders */
+        if (im->node >= 0 && im->state != 0)
+            sri_queue_event(im->node,
+                            im->state != 1);
         if (g_perf_recording && !g_perf_doc_pending &&
             g_perf_res_n < PERF_REC_MAX &&
             rec->status >= 0) {
@@ -61461,6 +61636,16 @@ static void svg_scan_images(int node, int depth)
                 dom_get_attr(node, "referrerpolicy", rp,
                              (int)sizeof rp);
                 g_fm_img_pol = fm_override_policy(rp, 0);
+                {
+                    char co[64];
+                    co[0] = 0;
+                    g_fm_img_cors =
+                        dom_get_attr(node,
+                                     "crossorigin", co,
+                                     (int)sizeof co) < 0
+                            ? SRI_CORS_ABSENT
+                            : sri_crossorigin_mode(co);
+                }
                 int slot = web_img_register(href);
                 if (slot >= 0)
                     web_imgs[slot].node = node;
@@ -70342,6 +70527,8 @@ static void web_parse(const u8 *s, int len)
                         g_fm_img_pol =
                             web_fm_tag_override(s, p,
                                                 tend);
+                        g_fm_img_cors =
+                            web_tag_cors(s, p, tend);
                         if (st.fl)
                             web_img_float(src, alt, &st,
                                           wattr, hattr);

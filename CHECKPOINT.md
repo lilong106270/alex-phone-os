@@ -4211,3 +4211,98 @@ initiator 的 Referer fallback 既有行为未动
 未纳入。
 **浏览器面：Origin 头全表面 + sendBeacon
 销账。**
+
+## ORIGIN-S3（2027-01-02，本地 wgate-s1）
+
+销 ORIGIN-S2 明标残余：img/media/poster
+crossorigin 从仅 IDL 反射改为 parse 期捕获 +
+CORS 模式抓取（script/style 既有 cors_origin
+为参照）。
+
+- 捕获：web_img/web_media 增 cors 字段
+  （SRI_CORS_*）；img parse、SVG <image>、
+  audio/video parse 经 web_tag_cors 捕获
+  （absent=no-cors、空值/anonymous/坏值=
+  anonymous、use-credentials=include，HTML
+  enumerated 规则）；<source> 子元素无 spec
+  属性、父元素 governs，父无而 source 写了
+  则 honoured（stated）；poster 由 video 元
+  素 crossorigin governs；JS 改 crossOrigin
+  后 dom_media_load 按 DOM 属性刷新。crossOrigin
+  IDL getter 改 ASCII 大小写不敏感。
+- 抓取：crossorigin 在场 fm mode=cors +
+  cors_origin（跨源 Origin、同源不发，与
+  script/style 一致）；absent 保持 no-cors
+  无 Origin。cookie 按 credentials 语义：
+  absent/anonymous 跨源不带（same-origin
+  带）、use-credentials 带，COEP
+  credentialless 仍抑制（sri_ck_suppress，
+  含并行 img split 期 Set-Cookie harvest
+  抑制）。响应校验复用 sri_check（无
+  integrity）：同源直通；跨源 anonymous 需
+  ACAO * 或精确 origin；use-credentials 需
+  精确 origin + ACAC true。校验覆盖 img
+  并行/TLS/串行、media Range 每 chunk、
+  poster，含重定向跳（TLS img 仅终跳，
+  与 script/style TLS 同形 stated）。
+- 失败语义：img state=2 不渲染 + error
+  事件（load/error 事件本步起队列、脚本后
+  分发，script/link 时序）；media 走
+  web_media_fail error 事件；poster 失败
+  无 poster、media 本体不受影响（stated）。
+
+夹具全英文零新字（font_data.h 不动）：
+web-test-site 增 origin3 六页（setup 种
+cookie、img anonymous 4 腿、cred 4 腿、
+same 3 腿、media 4 腿、media2 4 腿）+
+/origin3-img|media 端点（ACAO/ACAC/
+Set-Cookie 变体）+ WEBTEST ORIGIN3 wire
+日志（Origin/Host/cookie 名/mode/dest）。
+ui-drive 扩既有 origin 模式（延续 S2 归
+属：origin 已拥有 wire 夹具）增 21 项
+wire 检查。img 腿 4+4 分页：首跑 8 并行
+跨源 img 掉一连接（anon-none status=-1
+无 wire、error 腿假过），分页后稳。
+
+验证：BUILD_UI rc=0，Image 43,562,312 B，
+MD5 `ca89eab76feea5d7c6615edd6944dde8`；
+origin 第 6 跑 rc=0（既有 23+5+1 腿、4
+wire、origin2 10 腿+form 链+CSP、17
+origin2 wire、origin3 setup2+img4+4+
+same3+media4+media2 4 腿、21 origin3
+wire、demo 绿盒；前 5 跑瞬断轮换——
+anon-none 并行掉线、origin2-csp nav -1、
+origin3-media2 nav -1、beacon-blob wire
+缺、audio-anon error，均复跑过）；cors
+rc=0（17+23 腿、24 wire）；fetchmeta
+rc=0（12 wire）；coopcoep 第 2 跑 rc=0
+（首跑 font gate 标记缺）；media rc=0；
+video rc=0。sri 模式 3 跑均 rc=1 且为既
+有失败：sri.html 10 个脚本超
+WEB_MAXSCRIPTS=8、主内联脚本被 cap 丢弃，
+本步未动脚本 cap/该夹具，不假销账。
+三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`
+（16,520 B）、run-shell 与
+logs/s8-full-serial.log diff 零、font MD5
+`ce9d3ff55674695d9c436a55e7111f0c`；无
+QEMU 残留。验证视频
+hidden_files/videos/origin-s3.mp4（20 帧
+20.0 s，540×1200，脚本 record_origin_s3.py
+同目录；末帧目检 ORIGIN3 Media2 绿盒+4
+腿 ok，中帧 Cred 页绿盒+blocked img 占
+位；录制中 /tmp 帧目录满盘一次，改帧率
+与帧目录后成片）。
+
+**残余明标**：CSS 背景图/PWA·通知图标无
+元素 crossorigin、仍 no-cors；JS 动态
+img src 无抓取路径（既有）；iframe 子帧
+img 引擎不加载（既有）；TLS img 重定向
+跳不逐跳 CORS 校验（终跳校验）；media
+Range 头不做 preflight（元素抓取本无
+preflight，响应校验）；JS load() 刷新
+cors 时 source-only fallback 不保留；
+sri 模式既有 cap 失败（见上）。
+tls_root_ca.h 既有修改未纳入。
+**浏览器面：img/media/poster crossorigin
+销账。**
