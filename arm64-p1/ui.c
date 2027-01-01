@@ -22790,6 +22790,10 @@ static void dyn_script_pump(void);
 /* DYNLOAD-S2: dynamic <img>/<link> hooks */
 static void dyn_sub_maybe(int node, int force);
 static void dyn_sub_subtree(int node);
+/* DYNLOAD-S4: a picture <source> changed/inserted -
+   re-run selection for its following <img> siblings */
+static void dyn_picture_source_maybe(int node,
+                                     int force);
 static void dyn_sub_reset(void);
 static void dyn_sub_pump(void);
 extern void js_end_page(void);
@@ -43233,6 +43237,145 @@ static int img_srcset_select(const char *src,
     return out[0] != 0;
 }
 
+/* DYNLOAD-S4: <picture>/<source> srcset selection.
+   Stated subset of the HTML "update the image data"
+   algorithm, continuing DYNLOAD-S3:
+   - Only when the <img>'s parent is a <picture>: its
+     preceding <source> siblings are considered in
+     document order (a source after the img, or outside
+     a picture, never participates). The first source
+     that is applicable wins; later sources and every
+     unselected candidate are never fetched.
+   - A source is applicable when it carries a non-empty
+     srcset with at least one usable candidate, its
+     media list (when present) applies under the CSS-S8
+     media evaluator, and its type (when present) names
+     a format this engine's <img> decoder supports.
+     Supported essences: image/png, image/jpeg,
+     image/webp, image/gif (the web_img_decode magic
+     dispatch). image/svg+xml is NOT in the set - the
+     img path has no SVG decoder (inline <svg> is a
+     separate surface) - so such a source is skipped,
+     as are image/avif and any other/unknown essence.
+     Type parameters ("; codecs=...") are ignored, the
+     essence match is ASCII case-insensitive with
+     surrounding whitespace trimmed (stated subset).
+   - The winning source's srcset is chosen among by
+     the DYNLOAD-S3 selector (img_srcset_select with no
+     src candidate - a picture source's src attribute
+     plays no part). Its sizes attribute, when present,
+     gives the slot; otherwise the img's sizes is used
+     (the spec rule). Attribute caps mirror S3: srcset
+     1023, sizes 511, media 511, type 127 bytes, longer
+     values truncate (stated).
+   - No applicable source: the caller falls back to the
+     img's own srcset/sizes selection, then its src,
+     exactly the S3 behaviour. A selected source URL
+     that then fails a gate or the fetch does NOT fall
+     back (the spec rule); it travels the ordinary img
+     path, so CSP img-src, PNA, CORS per crossorigin,
+     COOP/COEP CORP, cookie suppression and Fetch
+     Metadata dest=image all apply to it.
+   - The source width/height aspect-ratio attributes
+     are not honoured (stated residual). */
+int dom_get_attr(int n, const char *name, char *buf,
+                 int cap);
+static int dom_node_parent(int n);
+static int dom_node_child0(int n);
+static int dom_node_nsib(int n);
+static int dom_node_tag_is(int n, const char *tag);
+
+static int picture_type_supported(const char *type)
+{
+    static const char *const ok[] = {
+        "image/png", "image/jpeg", "image/webp",
+        "image/gif", 0
+    };
+    char ess[64];
+    int i = 0, n = 0;
+    while (type[i] && img_is_ws(type[i]))
+        i++;
+    if (!type[i])
+        return 1; /* empty type: no restriction */
+    while (type[i] && type[i] != ';' && n < 63) {
+        ess[n++] = (char)web_lower((u8)type[i]);
+        i++;
+    }
+    while (n > 0 && img_is_ws(ess[n - 1]))
+        n--;
+    ess[n] = 0;
+    for (i = 0; ok[i]; i++)
+        if (s_eq(ess, ok[i]))
+            return 1;
+    return 0;
+}
+
+/* choose the <picture> source candidate for img node;
+   img_sizes is the img's own sizes (the fallback slot
+   source). On success the raw chosen URL lands in out
+   and 1 is returned, else 0 (no applicable source). */
+static int picture_srcset_select(int img,
+                                 const char *img_sizes,
+                                 char *out, int cap)
+{
+    static char srcset[1024], sizes[512], media[512];
+    static char type[128], chosen[WEB_URL_MAX];
+    int parent, c;
+    if (img <= 0 || cap <= 0)
+        return 0;
+    parent = dom_node_parent(img);
+    if (parent <= 0 ||
+        !dom_node_tag_is(parent, "picture"))
+        return 0;
+    for (c = dom_node_child0(parent); c >= 0 && c != img;
+         c = dom_node_nsib(c)) {
+        if (!dom_node_tag_is(c, "source"))
+            continue;
+        srcset[0] = sizes[0] = media[0] = type[0] = 0;
+        if (dom_get_attr(c, "srcset", srcset,
+                         (int)sizeof srcset) < 0 ||
+            !srcset[0])
+            continue; /* no srcset: not applicable */
+        if (dom_get_attr(c, "media", media,
+                         (int)sizeof media) >= 0 &&
+            media[0] &&
+            !css_media_applies((const u8 *)media,
+                               web_slen(media)))
+            continue;
+        if (dom_get_attr(c, "type", type,
+                         (int)sizeof type) >= 0 &&
+            !picture_type_supported(type))
+            continue;
+        if (dom_get_attr(c, "sizes", sizes,
+                         (int)sizeof sizes) < 0)
+            web_scopy(sizes, img_sizes ? img_sizes : "",
+                      (int)sizeof sizes);
+        if (img_srcset_select("", srcset, sizes, chosen,
+                              (int)sizeof chosen)) {
+            web_scopy(out, chosen, cap);
+            return out[0] != 0;
+        }
+        /* no usable candidate: try the next source */
+    }
+    return 0;
+}
+
+/* the full DYNLOAD-S3/S4 choice for an img node given
+   its own src/srcset/sizes attribute values: picture
+   source first, then the img srcset. Returns 1 with
+   the chosen raw URL in out, else 0 (caller uses src
+   unchanged). */
+static int img_choose_url(int node, const char *src,
+                          const char *srcset,
+                          const char *sizes, char *out,
+                          int cap)
+{
+    if (picture_srcset_select(node, sizes, out, cap))
+        return 1;
+    return img_srcset_select(src, srcset, sizes, out,
+                             cap);
+}
+
 /* one <img>: a picture line (registered for a post-parse
    fetch when its src resolves), the "[图] alt" text the
    plain-text dump and the fallback placeholder both use,
@@ -43814,7 +43957,8 @@ int dom_img_state(int node, int *w, int *h)
         }
     return -1;
 }
-/* DYNLOAD-S3: img currentSrc - the selected URL,
+/* DYNLOAD-S3/S4: img currentSrc - the selected URL
+   (picture source, else img srcset, else src),
    resolved. The registry entry (parser-registered or
    dynamically fetched) is the truth once it exists;
    before that (queued dynamic img, cap-dropped parser
@@ -43840,8 +43984,8 @@ int dom_img_current_src(int node, char *buf, int cap)
                  (int)sizeof srcset);
     dom_get_attr(node, "sizes", sizes,
                  (int)sizeof sizes);
-    if (img_srcset_select(src, srcset, sizes, chosen,
-                          (int)sizeof chosen))
+    if (img_choose_url(node, src, srcset, sizes,
+                       chosen, (int)sizeof chosen))
         web_scopy(src, chosen, (int)sizeof src);
     if (!src[0])
         return 0;
@@ -52488,6 +52632,33 @@ int dom_get_attr(int n, const char *name, char *buf, int cap)
     return l;
 }
 
+/* DYNLOAD-S4: tree accessors for the picture selector
+   (defined with the DOM; declared beside it) */
+static int dom_node_parent(int n)
+{
+    if (n <= 0 || n >= g_dom_nnodes || dom_nodes[n].dead)
+        return -1;
+    return dom_nodes[n].parent;
+}
+static int dom_node_child0(int n)
+{
+    if (n <= 0 || n >= g_dom_nnodes)
+        return -1;
+    return dom_nodes[n].child0;
+}
+static int dom_node_nsib(int n)
+{
+    if (n <= 0 || n >= g_dom_nnodes)
+        return -1;
+    return dom_nodes[n].nsib;
+}
+static int dom_node_tag_is(int n, const char *tag)
+{
+    return n > 0 && n < g_dom_nnodes &&
+           !dom_nodes[n].dead &&
+           s_eq(dom_nodes[n].tag, tag);
+}
+
 int dom_has_attr(int n, const char *name)
 {
     if (n < 0 || n >= g_dom_nnodes)
@@ -52560,9 +52731,18 @@ void dom_set_attr(int n, const char *name, const char *val)
     }
     /* DYNLOAD-S3: srcset/sizes assignment re-runs
        candidate selection and fetches the chosen URL
-       (property and setAttribute both land here) */
-    if (s_eq(name, "srcset") || s_eq(name, "sizes"))
-        dyn_sub_maybe(n, 1);
+       (property and setAttribute both land here).
+       DYNLOAD-S4: the same attributes on a picture
+       <source> (plus media/type) re-run the following
+       <img>'s picture selection instead */
+    if (s_eq(name, "srcset") || s_eq(name, "sizes") ||
+        s_eq(name, "media") || s_eq(name, "type")) {
+        if (s_eq(dom_nodes[n].tag, "source"))
+            dyn_picture_source_maybe(n, 1);
+        else if (s_eq(name, "srcset") ||
+                 s_eq(name, "sizes"))
+            dyn_sub_maybe(n, 1);
+    }
     if (s_eq(name, "href") || s_eq(name, "rel"))
         dyn_sub_maybe(n, 1); /* DYNLOAD-S2 link */
 }
@@ -52581,6 +52761,19 @@ void dom_del_attr(int n, const char *name)
         dom_attrs[N->aoff + i] = dom_attrs[N->aoff + i + 1];
     N->nattr--;
     dom_note_mutation();
+    /* DYNLOAD-S4: removing a selection attribute
+       re-runs selection (img src/srcset/sizes, picture
+       source srcset/sizes/media/type) */
+    if (s_eq(name, "src") || s_eq(name, "srcset") ||
+        s_eq(name, "sizes") || s_eq(name, "media") ||
+        s_eq(name, "type")) {
+        if (s_eq(dom_nodes[n].tag, "source")) {
+            if (!s_eq(name, "src"))
+                dyn_picture_source_maybe(n, 1);
+        } else if (!s_eq(name, "media") &&
+                   !s_eq(name, "type"))
+            dyn_sub_maybe(n, 1);
+    }
 }
 
 /* capture an element's attributes from its tag span
@@ -55430,17 +55623,43 @@ int dom_create_frag(void)
 {
     return dom_new_node("#frag");
 }
+/* DYNLOAD-S4: collect the <img> siblings following a
+   picture <source> (before it leaves the tree) so the
+   caller can re-run their selection after removal */
+static int dom_picture_following_imgs(int source,
+                                      int *imgs, int cap)
+{
+    int parent, c, n = 0;
+    if (source <= 0 || source >= g_dom_nnodes ||
+        !s_eq(dom_nodes[source].tag, "source"))
+        return 0;
+    parent = dom_nodes[source].parent;
+    if (parent <= 0 ||
+        !s_eq(dom_nodes[parent].tag, "picture"))
+        return 0;
+    for (c = dom_nodes[source].nsib; c >= 0 && n < cap;
+         c = dom_nodes[c].nsib)
+        if (!dom_nodes[c].dead &&
+            s_eq(dom_nodes[c].tag, "img"))
+            imgs[n++] = c;
+    return n;
+}
 int dom_detach_node(int n)
 {
+    int imgs[8], nimgs, i;
     if (n <= 0 || n >= g_dom_nnodes || dom_nodes[n].dead)
         return -1;
+    nimgs = dom_picture_following_imgs(n, imgs, 8);
     dom_detach(n);
     dom_clear_range_subtree(n, 0);
     dom_note_mutation();
+    for (i = 0; i < nimgs; i++)
+        dyn_sub_maybe(imgs[i], 0);
     return 0;
 }
 int dom_remove_child(int parent, int child)
 {
+    int imgs[8], nimgs, i;
     if (parent <= 0 || parent >= g_dom_nnodes ||
         child <= 0 || child >= g_dom_nnodes)
         return -1;
@@ -55448,9 +55667,12 @@ int dom_remove_child(int parent, int child)
         dom_nodes[child].tag[0] == '#' ||
         dom_nodes[child].parent != parent)
         return -1;
+    nimgs = dom_picture_following_imgs(child, imgs, 8);
     dom_detach(child);
     dom_clear_range_subtree(child, 0);
     dom_note_mutation();
+    for (i = 0; i < nimgs; i++)
+        dyn_sub_maybe(imgs[i], 0);
     return 0;
 }
 
@@ -71029,8 +71251,12 @@ static void web_parse(const u8 *s, int len)
                             web_decode_attr_n(
                                 sizes,
                                 (int)sizeof(sizes));
-                        if (img_srcset_select(
-                                src, srcset, sizes, chosen,
+                        /* DYNLOAD-S4: a preceding
+                           picture <source> wins over
+                           the img's own srcset/src */
+                        if (img_choose_url(
+                                g_dom_cur, src, srcset,
+                                sizes, chosen,
                                 (int)sizeof(chosen)))
                             web_scopy(src, chosen,
                                       (int)sizeof(src));
@@ -71223,6 +71449,19 @@ static void web_parse(const u8 *s, int len)
                         web_break(16 + g_web_pending_mb);
                         g_web_pending_mb = 0;
                         g_web_pend_valid = 0;
+                    }
+                    if (s_eq(name, "source")) {
+                        /* DYNLOAD-S4: bind the source
+                           node (fresh build / track
+                           consume) so a following
+                           picture <img> can select
+                           among its preceding sources
+                           and script can reach it;
+                           other void elements keep
+                           their historical no-node
+                           shape */
+                        dom_leaf("source", s, p, tend,
+                                 0, 0, 0);
                     }
                 } else {
                     struct web_cstyle st;
@@ -73972,6 +74211,14 @@ static void dyn_sub_maybe(int node, int force)
     if (node <= 0 || node >= g_dom_nnodes ||
         dom_nodes[node].dead)
         return;
+    if (s_eq(dom_nodes[node].tag, "source")) {
+        /* DYNLOAD-S4: an inserted picture source
+           re-runs its following img's selection
+           (dedupe by last queued / registered URL, so
+           moving a loaded picture never refetches) */
+        dyn_picture_source_maybe(node, 0);
+        return;
+    }
     if (s_eq(dom_nodes[node].tag, "img"))
         kind = 1;
     else if (s_eq(dom_nodes[node].tag, "link"))
@@ -73980,10 +74227,11 @@ static void dyn_sub_maybe(int node, int force)
         return;
     raw[0] = 0;
     if (kind == 1) {
-        /* DYNLOAD-S3: select from srcset/sizes when
-           present (srcset wins over src; x-only sets
-           take src as the 1x candidate); no usable
-           candidate falls back to src unchanged */
+        /* DYNLOAD-S3/S4: a picture source wins first,
+           then the img srcset/sizes selection (srcset
+           wins over src; x-only sets take src as the
+           1x candidate); no usable candidate falls
+           back to src unchanged */
         static char srcset[1024], sizes[512];
         static char chosen[WEB_URL_MAX];
         srcset[0] = 0;
@@ -73993,12 +74241,30 @@ static void dyn_sub_maybe(int node, int force)
                      (int)sizeof srcset);
         dom_get_attr(node, "sizes", sizes,
                      (int)sizeof sizes);
-        if (img_srcset_select(raw, srcset, sizes,
-                              chosen,
-                              (int)sizeof chosen))
+        if (img_choose_url(node, raw, srcset, sizes,
+                           chosen, (int)sizeof chosen))
             web_scopy(raw, chosen, (int)sizeof raw);
-        if (!raw[0])
+        if (!raw[0]) {
+            /* selection went empty (src removed, the
+               last applicable picture source removed or
+               made inapplicable): drop the stale
+               registry image instead of keeping it as
+               currentSrc, and settle as broken */
+            for (i = 0; i < g_web_nimg; i++)
+                if (web_imgs[i].node == node &&
+                    web_imgs[i].url[0]) {
+                    web_imgs[i].url[0] = 0;
+                    web_imgs[i].state = 2;
+                    web_imgs[i].w = web_imgs[i].h = 0;
+                    web_imgs[i].dw = web_imgs[i].dh = 0;
+                    dyn_sub_mark_seen(node, 1, "");
+                    dom_mark_dirty();
+                    sri_queue_event(node, 1);
+                    sri_dispatch_events();
+                    break;
+                }
             return;
+        }
     } else {
         rel[0] = 0;
         dom_get_attr(node, "rel", rel, (int)sizeof rel);
@@ -74079,6 +74345,30 @@ static void dyn_sub_maybe(int node, int force)
     u_puts(" url=");
     u_puts(d->url);
     u_putc('\n');
+}
+/* DYNLOAD-S4: re-run selection for every <img>
+   following this <source> in its <picture> parent.
+   force=1 (a srcset/sizes/media/type assignment or
+   removal on the source) refetches like an explicit
+   img assignment; force=0 (insertion) dedupes. A
+   source outside a picture, or after the img, is a
+   no-op. */
+static void dyn_picture_source_maybe(int node, int force)
+{
+    int parent, c;
+    if (node <= 0 || node >= g_dom_nnodes ||
+        dom_nodes[node].dead ||
+        !s_eq(dom_nodes[node].tag, "source"))
+        return;
+    parent = dom_nodes[node].parent;
+    if (parent <= 0 ||
+        !s_eq(dom_nodes[parent].tag, "picture"))
+        return;
+    for (c = dom_nodes[node].nsib; c >= 0;
+         c = dom_nodes[c].nsib)
+        if (!dom_nodes[c].dead &&
+            s_eq(dom_nodes[c].tag, "img"))
+            dyn_sub_maybe(c, force);
 }
 static void dyn_sub_subtree(int node)
 {

@@ -52063,6 +52063,400 @@ var iv = setInterval(function () {
 </html>
 """
 
+# DYNLOAD-S4: <picture>/<source> srcset selection.
+# Viewport 1008 CSS px, DPR 1 (the DYNLOAD-S3 basis):
+# (min-width: 600px) applies, (max-width: 600px) does
+# not. Every candidate / fallback has its own endpoint
+# so the wire log proves the selected URL was fetched
+# and unselected sources, losing candidates and losing
+# img fallbacks never hit the wire.
+for _name in (
+        "mh400", "mh1200", "mhalt1", "mhfb",
+        "mmmiss1", "mmhit1", "mmhit2", "mmfb",
+        "tyavif1", "tysvg1", "typng1", "tyfb",
+        "tw400", "tw1200", "twfb",
+        "fbmiss1", "fbavif1", "fbsrc", "fb400", "fb1200",
+        "fb2miss1", "fb2src", "aftersrc", "after1",
+        "only1",
+        "dyn1", "dyn2", "dynfb", "ihmiss", "ih1", "ihfb",
+        "insfb", "ins1", "mcfb", "mc1", "rm1", "rmfb",
+        "ihp1", "ihpfb", "xo1", "xofb",
+        "cspsame1", "cspsamefb", "cspcross400",
+        "cspcross1200", "cspcrossfb", "cspdynsame1",
+        "cspdynsamefb", "cspdyncross1", "cspdyncrossfb"):
+    DYN_SUB[f"/dyn-s4-{_name}.png"] = (DEMO_PNG,
+                                       "image/png")
+
+DYN4_PAGE = DYN_HEAD + """<title>DYN4 Fixture</title>
+<style>img { width: 120px; height: 80px; }</style>
+</head>
+<body>
+<h1>DYN4 Fixture</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<picture>
+  <source id="mhs" media="(min-width: 600px)"
+    sizes="300px"
+    srcset="/dyn-s4-mh400.png 400w, /dyn-s4-mh1200.png 1200w">
+  <source srcset="/dyn-s4-mhalt1.png">
+  <img id="mh" src="/dyn-s4-mhfb.png">
+</picture>
+<picture>
+  <source media="(max-width: 600px)"
+    srcset="/dyn-s4-mmmiss1.png">
+  <source media="(min-width: 600px)"
+    srcset="/dyn-s4-mmhit1.png 1x, /dyn-s4-mmhit2.png 2x">
+  <img id="mm" src="/dyn-s4-mmfb.png">
+</picture>
+<picture>
+  <source type="image/avif" srcset="/dyn-s4-tyavif1.png">
+  <source type="image/svg+xml" srcset="/dyn-s4-tysvg1.png">
+  <source type="IMAGE/PNG; x=y" srcset="/dyn-s4-typng1.png">
+  <img id="ty" src="/dyn-s4-tyfb.png">
+</picture>
+<picture>
+  <source type="image/webp"
+    srcset="/dyn-s4-tw400.png 400w, /dyn-s4-tw1200.png 1200w">
+  <img id="tw" sizes="300px" src="/dyn-s4-twfb.png">
+</picture>
+<picture>
+  <source media="(max-width: 600px)"
+    srcset="/dyn-s4-fbmiss1.png">
+  <source type="image/avif" srcset="/dyn-s4-fbavif1.png">
+  <img id="fb" src="/dyn-s4-fbsrc.png"
+    srcset="/dyn-s4-fb400.png 400w, /dyn-s4-fb1200.png 1200w">
+</picture>
+<picture>
+  <source media="(max-width: 600px)"
+    srcset="/dyn-s4-fb2miss1.png">
+  <img id="fb2" src="/dyn-s4-fb2src.png">
+</picture>
+<picture>
+  <img id="after" src="/dyn-s4-aftersrc.png">
+  <source srcset="/dyn-s4-after1.png">
+</picture>
+<picture>
+  <source srcset="/dyn-s4-only1.png">
+  <img id="only" alt="only">
+</picture>
+<script>
+""" + DYN_COMMON + """
+function ends(s, suf) {
+  return s.length >= suf.length &&
+    s.substring(s.length - suf.length) === suf;
+}
+function img(id) { return document.getElementById(id); }
+var ids = ["mh", "mm", "ty", "tw", "fb", "fb2",
+           "after", "only"];
+var tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  var settled = true, k;
+  for (k = 0; k < ids.length; k++)
+    if (!img(ids[k]).complete) settled = false;
+  if (!settled && tries < 80) return;
+  clearInterval(iv);
+  ok = leg("parser-media-hit-sizes",
+           ends(img("mh").currentSrc,
+                "/dyn-s4-mh400.png") &&
+           img("mh").naturalWidth === 240,
+           "cur=" + img("mh").currentSrc) && ok;
+  ok = leg("parser-media-miss-then-hit",
+           ends(img("mm").currentSrc,
+                "/dyn-s4-mmhit1.png") &&
+           img("mm").naturalWidth === 240,
+           "cur=" + img("mm").currentSrc) && ok;
+  ok = leg("parser-type-skip",
+           ends(img("ty").currentSrc,
+                "/dyn-s4-typng1.png") &&
+           img("ty").naturalWidth === 240,
+           "cur=" + img("ty").currentSrc) && ok;
+  ok = leg("parser-type-webp-img-sizes",
+           ends(img("tw").currentSrc,
+                "/dyn-s4-tw400.png") &&
+           img("tw").naturalWidth === 240,
+           "cur=" + img("tw").currentSrc) && ok;
+  ok = leg("parser-fallback-img-srcset",
+           ends(img("fb").currentSrc,
+                "/dyn-s4-fb1200.png") &&
+           img("fb").naturalWidth === 240,
+           "cur=" + img("fb").currentSrc) && ok;
+  ok = leg("parser-fallback-img-src",
+           ends(img("fb2").currentSrc,
+                "/dyn-s4-fb2src.png") &&
+           img("fb2").naturalWidth === 240,
+           "cur=" + img("fb2").currentSrc) && ok;
+  ok = leg("parser-source-after-img",
+           ends(img("after").currentSrc,
+                "/dyn-s4-aftersrc.png") &&
+           img("after").naturalWidth === 240,
+           "cur=" + img("after").currentSrc) && ok;
+  ok = leg("parser-source-only-img",
+           ends(img("only").currentSrc,
+                "/dyn-s4-only1.png") &&
+           img("only").naturalWidth === 240 &&
+           img("only").complete === true,
+           "cur=" + img("only").currentSrc) && ok;
+  var mhs = document.getElementById("mhs");
+  ok = leg("parser-source-reflection",
+           document.querySelectorAll("source").length ===
+             13 &&
+           mhs.media === "(min-width: 600px)" &&
+           mhs.sizes === "300px" &&
+           mhs.srcset.indexOf("mh400") >= 0 &&
+           mhs.type === "",
+           "media=" + mhs.media + " sizes=" +
+           mhs.sizes) && ok;
+  finish();
+}, 250);
+</script>
+</body>
+</html>
+"""
+
+DYN4_DYN_PAGE = DYN_HEAD + """<title>DYN4 Dyn</title>
+<style>img { width: 120px; height: 80px; }</style>
+</head>
+<body>
+<h1>DYN4 Dyn</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<div id="holder"></div>
+<script>
+""" + DYN_COMMON + """
+function ends(s, suf) {
+  return s.length >= suf.length &&
+    s.substring(s.length - suf.length) === suf;
+}
+var loads = {}, errs = {};
+function arm(s, id) {
+  s.addEventListener("load", function () {
+    loads[id] = (loads[id] || 0) + 1;
+  });
+  s.addEventListener("error", function () {
+    errs[id] = (errs[id] || 0) + 1;
+  });
+  return s;
+}
+function mkpic() {
+  return document.createElement("picture");
+}
+function mksrc() {
+  return document.createElement("source");
+}
+/* dynamic createElement picture/source/img */
+var pic1 = mkpic(), src1 = mksrc();
+src1.media = "(min-width: 600px)";
+src1.type = "image/png";
+src1.srcset = "/dyn-s4-dyn1.png 1x, " +
+  "/dyn-s4-dyn2.png 2x";
+var i1 = arm(document.createElement("img"), "dyn");
+pic1.appendChild(src1);
+pic1.appendChild(i1);
+document.body.appendChild(pic1);
+/* innerHTML picture */
+var holder = document.getElementById("holder");
+holder.innerHTML = "<picture>" +
+  "<source media='(max-width: 600px)' " +
+  "srcset='/dyn-s4-ihmiss.png'>" +
+  "<source type='image/png' " +
+  "srcset='/dyn-s4-ih1.png'>" +
+  "<img id='s4inner' src='/dyn-s4-ihfb.png'>" +
+  "</picture>";
+var i2 = arm(document.getElementById("s4inner"), "ih");
+/* source inserted before a loaded fallback img */
+var pic3 = mkpic();
+var i3 = arm(document.createElement("img"), "ins");
+i3.src = "/dyn-s4-insfb.png";
+pic3.appendChild(i3);
+document.body.appendChild(pic3);
+/* source media change makes it applicable */
+var pic4 = mkpic(), src4 = mksrc();
+src4.media = "(max-width: 600px)";
+src4.srcset = "/dyn-s4-mc1.png";
+var i4 = arm(document.createElement("img"), "mc");
+pic4.appendChild(src4);
+pic4.appendChild(i4);
+i4.src = "/dyn-s4-mcfb.png";
+document.body.appendChild(pic4);
+/* source removal falls back to img src */
+var pic5 = mkpic(), src5 = mksrc();
+src5.srcset = "/dyn-s4-rm1.png";
+var i5 = arm(document.createElement("img"), "rm");
+pic5.appendChild(src5);
+pic5.appendChild(i5);
+i5.src = "/dyn-s4-rmfb.png";
+document.body.appendChild(pic5);
+/* innerHTML on the picture element itself */
+var pic6 = mkpic();
+document.body.appendChild(pic6);
+pic6.innerHTML =
+  "<source srcset='/dyn-s4-ihp1.png'>" +
+  "<img id='s4ihp' src='/dyn-s4-ihpfb.png'>";
+var i6 = arm(document.getElementById("s4ihp"), "ihp");
+/* cross-origin anonymous selected source */
+var pic7 = mkpic(), src7 = mksrc();
+src7.srcset =
+  "http://localhost:8130/dyn-s4-xo1.png";
+var i7 = arm(document.createElement("img"), "xo");
+i7.crossOrigin = "anonymous";
+pic7.appendChild(src7);
+pic7.appendChild(i7);
+i7.src = "/dyn-s4-xofb.png";
+document.body.appendChild(pic7);
+var stage = 0, tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  if (stage === 0) {
+    var settled = loads.dyn && loads.ih && loads.ins &&
+      loads.mc && loads.rm && loads.ihp && loads.xo;
+    if (!settled && tries < 80) return;
+    stage = 1;
+    var insSrc = mksrc();
+    insSrc.srcset = "/dyn-s4-ins1.png";
+    pic3.prepend(insSrc);
+    src4.media = "(min-width: 600px)";
+    pic5.removeChild(src5);
+    return;
+  }
+  if (!(loads.ins >= 2 && loads.mc >= 2 &&
+        loads.rm >= 2) && tries < 160) return;
+  clearInterval(iv);
+  ok = leg("dyn-create-picture",
+           ends(i1.currentSrc, "/dyn-s4-dyn1.png") &&
+           i1.naturalWidth === 240 &&
+           src1.media === "(min-width: 600px)" &&
+           src1.type === "image/png" &&
+           src1.srcset.indexOf("dyn2") >= 0,
+           "cur=" + i1.currentSrc) && ok;
+  ok = leg("dyn-innerhtml-picture",
+           ends(i2.currentSrc, "/dyn-s4-ih1.png") &&
+           i2.naturalWidth === 240,
+           "cur=" + i2.currentSrc) && ok;
+  ok = leg("dyn-source-inserted",
+           loads.ins === 2 &&
+           ends(i3.currentSrc, "/dyn-s4-ins1.png") &&
+           i3.naturalWidth === 240,
+           "loads=" + loads.ins + " cur=" +
+           i3.currentSrc) && ok;
+  ok = leg("dyn-source-media-change",
+           loads.mc === 2 &&
+           ends(i4.currentSrc, "/dyn-s4-mc1.png") &&
+           i4.naturalWidth === 240,
+           "loads=" + loads.mc + " cur=" +
+           i4.currentSrc) && ok;
+  ok = leg("dyn-source-removed",
+           loads.rm === 2 &&
+           ends(i5.currentSrc, "/dyn-s4-rmfb.png") &&
+           i5.naturalWidth === 240,
+           "loads=" + loads.rm + " cur=" +
+           i5.currentSrc) && ok;
+  ok = leg("dyn-picture-innerhtml",
+           ends(i6.currentSrc, "/dyn-s4-ihp1.png") &&
+           i6.naturalWidth === 240,
+           "cur=" + i6.currentSrc) && ok;
+  ok = leg("dyn-cross-anon-source",
+           ends(i7.currentSrc, "/dyn-s4-xo1.png") &&
+           i7.naturalWidth === 240,
+           "cur=" + i7.currentSrc) && ok;
+  finish();
+}, 250);
+</script>
+</body>
+</html>
+"""
+
+# CSP img-src 'self' over picture selection: the
+# selected source URL is gated, same-origin loads,
+# cross-origin selected source blocked pre-wire with
+# no fallback to the img src (parser and dynamic).
+DYN4_CSP_PAGE = DYN_HEAD + """<title>DYN4 CSP</title>
+<style>img { width: 120px; height: 80px; }</style>
+</head>
+<body>
+<h1>DYN4 CSP</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<picture>
+  <source srcset="/dyn-s4-cspsame1.png">
+  <img id="same" src="/dyn-s4-cspsamefb.png">
+</picture>
+<picture>
+  <source srcset="http://localhost:8130/dyn-s4-cspcross400.png 400w, http://localhost:8130/dyn-s4-cspcross1200.png 1200w">
+  <img id="cross" src="/dyn-s4-cspcrossfb.png">
+</picture>
+<script nonce="csp4">
+""" + DYN_COMMON + """
+function ends(s, suf) {
+  return s.length >= suf.length &&
+    s.substring(s.length - suf.length) === suf;
+}
+var ev = {};
+function arm(s, id) {
+  s.addEventListener("load", function () {
+    ev[id] = "load";
+  });
+  s.addEventListener("error", function () {
+    ev[id] = "error";
+  });
+  return s;
+}
+function mkdyn(srcset, fb, id) {
+  var pic = document.createElement("picture");
+  var src = document.createElement("source");
+  src.srcset = srcset;
+  var im = arm(document.createElement("img"), id);
+  pic.appendChild(src);
+  pic.appendChild(im);
+  im.src = fb;
+  document.body.appendChild(pic);
+  return im;
+}
+var i1 = mkdyn("/dyn-s4-cspdynsame1.png",
+               "/dyn-s4-cspdynsamefb.png", "dynsame");
+var i2 = mkdyn(
+  "http://localhost:8130/dyn-s4-cspdyncross1.png",
+  "/dyn-s4-cspdyncrossfb.png", "dyncross");
+var tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  var same = document.getElementById("same");
+  var cross = document.getElementById("cross");
+  var settled = same.complete && cross.complete &&
+    ev.dynsame && ev.dyncross;
+  if (!settled && tries < 80) return;
+  clearInterval(iv);
+  ok = leg("csp-parser-picture-same",
+           ends(same.currentSrc,
+                "/dyn-s4-cspsame1.png") &&
+           same.naturalWidth === 240,
+           "cur=" + same.currentSrc) && ok;
+  ok = leg("csp-parser-picture-cross-block",
+           ends(cross.currentSrc,
+                "/dyn-s4-cspcross1200.png") &&
+           cross.naturalWidth === 0,
+           "cur=" + cross.currentSrc) && ok;
+  ok = leg("csp-dyn-picture-same",
+           ev.dynsame === "load" &&
+           ends(i1.currentSrc,
+                "/dyn-s4-cspdynsame1.png") &&
+           i1.naturalWidth === 240,
+           "ev=" + ev.dynsame + " cur=" +
+           i1.currentSrc) && ok;
+  ok = leg("csp-dyn-picture-cross-block",
+           ev.dyncross === "error" &&
+           ends(i2.currentSrc,
+                "/dyn-s4-cspdyncross1.png") &&
+           i2.naturalWidth === 0,
+           "ev=" + ev.dyncross + " cur=" +
+           i2.currentSrc) && ok;
+  finish();
+}, 250);
+</script>
+</body>
+</html>
+"""
+
 # WGATE-S1 fixtures: worker/SW realm fetch gate.
 # The page lives on http://127.0.0.1:8130, cross-origin
 # targets on http://localhost:8130 (the CORS-S1 dual
@@ -55147,6 +55541,11 @@ ROUTE_HEADERS = {
          "script-src 'nonce-csp3'; img-src 'self'; "
          "style-src 'unsafe-inline' 'self'"),
     ],
+    "/dynload4-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-csp4'; img-src 'self'; "
+         "style-src 'unsafe-inline' 'self'"),
+    ],
     "/permpol.html": [
         ("Permissions-Policy",
          "camera=(), microphone=(self), "
@@ -55346,6 +55745,9 @@ ROUTES = {
     "/dynload3.html": (200, DYN3_PAGE),
     "/dynload3-dyn.html": (200, DYN3_DYN_PAGE),
     "/dynload3-csp.html": (200, DYN3_CSP_PAGE),
+    "/dynload4.html": (200, DYN4_PAGE),
+    "/dynload4-dyn.html": (200, DYN4_DYN_PAGE),
+    "/dynload4-csp.html": (200, DYN4_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),

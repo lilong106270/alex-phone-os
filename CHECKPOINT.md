@@ -4523,3 +4523,82 @@ CSS 背景图/PWA·通知图标仍 no-cors（既有）；
 img cap WEB_MAXIMG 8 与 parser 共用未扩；
 tls_root_ca.h 既有修改未纳入。
 **浏览器面：img srcset/sizes 选择销账。**
+
+## DYNLOAD-S4（2027-01-02，本地 wgate-s1）
+
+`<picture>/<source>` srcset 选择落地，销 DYNLOAD-S3
+「`<picture>/<source>` srcset 无路径」残余。选择器
+（ui.c picture_srcset_select，规范 update-the-image-data
+子集明标）：img 父元素为 picture 时，按文档序考虑其
+前置 `<source>` 兄弟（img 之后的 source、picture 外的
+source 永不参与），首个适用者胜，后续 source 与一切
+未选候选永不抓取。适用条件：srcset 非空且有可用候选、
+media（存在时）经 CSS-S8 媒体求值器（视口 1008×2032）
+适用、type（存在时）为 img 解码器已支持格式
+（image/png、image/jpeg、image/webp、image/gif；
+image/svg+xml 无 img 解码路径、image/avif 等未知
+essence 一律跳过该 source，type 参数忽略、essence
+大小写不敏感去空白，子集明标）。胜出 source 的
+srcset 走 DYNLOAD-S3 选择器 img_srcset_select（无
+src 候选，source 的 src 属性不参与），sizes 取
+source 自身、缺失时用 img 的 sizes（规范规则）；
+属性 cap srcset 1023/sizes 511/media 511/type 127
+字节截断明标。无适用 source 回退 img 自身
+srcset/sizes 选择再回退 src（S3 行为）；选中后被闸口
+挡或抓取失败不回退（规范规则）。parser 路径：source
+在主解析 void 分支绑定 DOM 节点（fresh build/track
+consume，relayout 序列化往返一致），img 注册选中 URL；
+动态路径复用 DYNLOAD-S2 队列：createElement
+picture/source/img 组装插入、innerHTML picture、
+picture 元素 innerHTML、source 插入（prepend 等）到
+已加载 img 前、source srcset/sizes/media/type 属性
+赋值与 removeAttribute、source removeChild 移除，
+均重选抓取；选择变空（src 移除/最后适用 source
+移除或变不适用）清注册表旧图并 error 落定，不留
+stale currentSrc。闸口同构既有 img 路径（CSP
+img-src、PNA、按 crossorigin 的 CORS、COOP/COEP
+CORP、cookie 抑制、Fetch Metadata dest=image）。
+反射补齐：currentSrc 反射选中 URL（注册表为准、
+未注册按 picture 选择重算）、source 的
+srcset/sizes/media/type/src 读写、link media 读写；
+complete 认 picture-source-only。
+
+验证：BUILD_UI rc=0，Image 43,587,704 B，MD5
+`55704cc0a58d8e421aad4c4becf03593`（门禁后重建
+一致）。dynload 模式 rc=0（S1–S3 九页照旧 + S4
+三页 20 腿：parser media 命中+sizes 选 400/media
+不命中后命中/type 跳过 avif+svg 选 png/webp+
+img sizes 继承选 400/回退 img srcset 选 1200/
+回退 img src/source 在 img 后忽略/source-only
+img/source 反射；动态 createElement picture/
+innerHTML picture/source 插入重选/media 改动
+重选/source 移除回退/picture innerHTML/跨源
+anonymous 选中；CSP img-src 'self' 同源选中过、
+跨源选中挡 parser+动态且不回退 img src，
+currentSrc 逐腿实证；46 wire 检查含选中 URL
+dest=image 抓取、跨源 anon mode=cors+Origin、
+未选 source/候选与落败 fallback 无 wire、被挡
+无 wire）。首跑误用构建完成前的旧 Image（构建
+后台未完即开跑）S4 页全 FAIL，如实记录、重跑整过，
+非环境瞬断。回归 sri rc=0。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`（16,520 B）、
+run-shell 与 logs/s8-full-serial.log diff 零、font
+MD5 `ce9d3ff55674695d9c436a55e7111f0c`；无 QEMU
+残留。验证视频 hidden_files/videos/dynload-s4.mp4
+（8 帧 8.0 s，540×1200，脚本 record_dynload_s4.py
+同目录；末帧目检 DYN4 CSP 绿盒+同源选中图渲染+
+跨源占位+CSP 四腿 ok+done=ok）。
+
+**残余明标**：source width/height 纵横比属性不 honoured；image/svg+xml、image/avif 等无 img
+解码格式的 type 跳过（非假支持）；type 参数
+（codecs 等）忽略只判 essence；属性 cap 同上；
+clone picture 时 img src 拷贝可能先预载 fallback、
+插入后重选选中图（多一次 wire）；insertBefore/
+Element.remove() API 既有缺失（prepend/
+insertAdjacentHTML/innerHTML/removeChild 已覆盖）；
+link rel=preload/modulepreload/icon 动态抓取、
+CSS 背景图/PWA·通知图标仍 no-cors（既有）；img
+cap WEB_MAXIMG 8 与 parser 共用未扩；https picture
+选中未单独夹具腿（TLS 单 job 同构 parser 路径）；
+tls_root_ca.h 既有修改未纳入。
+**浏览器面：picture/source srcset 选择销账。**

@@ -8424,13 +8424,18 @@ static JSValue js_el_media_src_get(JSContext *ctx,
             }
         }
     }
-    /* TT-S1: script src reads back the attribute */
+    /* TT-S1: script src reads back the attribute;
+       DYNLOAD-S4: picture/media source src likewise
+       (raw, not resolved - the HTMLSourceElement
+       reflection; in a picture it plays no part in
+       selection) */
     {
         char tag[24];
         node = js_el_node(ctx, t);
         if (node >= 0) {
             dom_tag_name(node, tag, (int)sizeof tag);
-            if (strcmp(tag, "script") == 0) {
+            if (strcmp(tag, "script") == 0 ||
+                strcmp(tag, "source") == 0) {
                 if (dom_get_attr(node, "src", buf,
                                  (int)sizeof buf) < 0)
                     buf[0] = 0;
@@ -8500,6 +8505,24 @@ static JSValue js_el_media_src_set(JSContext *ctx,
         if (node >= 0) {
             dom_tag_name(node, tag, (int)sizeof tag);
             if (strcmp(tag, "img") == 0) {
+                v = JS_ToCString(ctx, a);
+                if (v) {
+                    dom_set_attr(node, "src", v);
+                    JS_FreeCString(ctx, v);
+                }
+                return JS_DupValue(ctx, a);
+            }
+        }
+    }
+    /* DYNLOAD-S4: source src assignment stores the
+       attribute only (picture selection ignores it;
+       a media source change does not reload) */
+    {
+        char tag[24];
+        node = js_el_node(ctx, t);
+        if (node >= 0) {
+            dom_tag_name(node, tag, (int)sizeof tag);
+            if (strcmp(tag, "source") == 0) {
                 v = JS_ToCString(ctx, a);
                 if (v) {
                     dom_set_attr(node, "src", v);
@@ -10646,14 +10669,15 @@ static JSValue js_el_img_nat(JSContext *ctx,
     st = dom_img_state(node, &w, &h);
     if (which == 2) /* complete: settled or no source */
     {
-        char buf[64];
-        int has = dom_get_attr(node, "src", buf,
-                               (int)sizeof buf) >= 0 &&
-                  buf[0];
-        if (!has) /* DYNLOAD-S3: srcset alone loads */
-            has = dom_get_attr(node, "srcset", buf,
-                               (int)sizeof buf) >= 0 &&
-                  buf[0];
+        char buf[512];
+        extern int dom_img_current_src(int node,
+                                       char *buf,
+                                       int cap);
+        /* DYNLOAD-S3/S4: srcset alone loads, and a
+           picture source alone loads too - currentSrc
+           is the selected-URL truth for both */
+        int has = dom_img_current_src(node, buf,
+                                      (int)sizeof buf) > 0;
         if (!has)
             return JS_TRUE;
         return st == 1 || st == 2 ? JS_TRUE : JS_FALSE;
@@ -10675,10 +10699,10 @@ static JSValue js_el_complete_get(JSContext *ctx,
 {
     return js_el_img_nat(ctx, t, 2);
 }
-/* DYNLOAD-S3: img srcset/sizes reflection (raw
-   attribute read, assignment re-runs selection via
-   the dom_set_attr hook) and currentSrc (the selected
-   URL, resolved; read-only) */
+/* DYNLOAD-S3/S4: img and picture-source srcset/sizes
+   reflection (raw attribute read, assignment re-runs
+   selection via the dom_set_attr hook) and currentSrc
+   (the selected URL, resolved; read-only) */
 extern int dom_img_current_src(int node, char *buf,
                                int cap);
 static JSValue js_el_img_attr_get(JSContext *ctx,
@@ -10691,7 +10715,7 @@ static JSValue js_el_img_attr_get(JSContext *ctx,
     if (node < 0)
         return JS_UNDEFINED;
     dom_tag_name(node, tag, (int)sizeof tag);
-    if (strcmp(tag, "img"))
+    if (strcmp(tag, "img") && strcmp(tag, "source"))
         return JS_UNDEFINED;
     if (dom_get_attr(node, name, buf,
                      (int)sizeof buf) < 0)
@@ -10719,7 +10743,7 @@ static JSValue js_el_img_attr_set(JSContext *ctx,
     if (node < 0)
         return JS_DupValue(ctx, a);
     dom_tag_name(node, tag, (int)sizeof tag);
-    if (strcmp(tag, "img"))
+    if (strcmp(tag, "img") && strcmp(tag, "source"))
         return JS_DupValue(ctx, a);
     v = JS_ToCString(ctx, a);
     if (v) {
@@ -10739,6 +10763,33 @@ static JSValue js_el_sizes_set(JSContext *ctx,
                                JSValueConst a)
 {
     return js_el_img_attr_set(ctx, t, a, "sizes");
+}
+static int js_el_tag_is(JSContext *ctx, JSValueConst t,
+                        const char *a, const char *b,
+                        const char *c, const char *d,
+                        const char *e, int *node_out);
+/* DYNLOAD-S4: media reflection (picture source and
+   stylesheet link); assignment on a source re-runs
+   picture selection via the dom_set_attr hook */
+static JSValue js_el_media_attr_get(JSContext *ctx,
+                                    JSValueConst t)
+{
+    int node;
+    if (!js_el_tag_is(ctx, t, "source", "link", 0, 0,
+                      0, &node))
+        return JS_UNDEFINED;
+    return js_attr_get(ctx, t, "media");
+}
+static JSValue js_el_media_attr_set(JSContext *ctx,
+                                    JSValueConst t,
+                                    JSValueConst a)
+{
+    int node;
+    if (!js_el_tag_is(ctx, t, "source", "link", 0, 0,
+                      0, &node))
+        return JS_DupValue(ctx, a);
+    js_attr_set(ctx, t, a, "media");
+    return JS_DupValue(ctx, a);
 }
 static JSValue js_el_current_src_get(JSContext *ctx,
                                      JSValueConst t)
@@ -10884,8 +10935,8 @@ static JSValue js_el_crossorigin_set(JSContext *ctx,
 static JSValue js_el_type_get(JSContext *ctx,
                               JSValueConst t)
 {
-    if (!js_el_tag_is(ctx, t, "script", "link", 0, 0,
-                      0, 0))
+    if (!js_el_tag_is(ctx, t, "script", "link",
+                      "source", 0, 0, 0))
         return JS_UNDEFINED;
     return js_attr_get(ctx, t, "type");
 }
@@ -10893,8 +10944,8 @@ static JSValue js_el_type_set(JSContext *ctx,
                               JSValueConst t,
                               JSValueConst a)
 {
-    if (!js_el_tag_is(ctx, t, "script", "link", 0, 0,
-                      0, 0))
+    if (!js_el_tag_is(ctx, t, "script", "link",
+                      "source", 0, 0, 0))
         return JS_DupValue(ctx, a);
     js_attr_set(ctx, t, a, "type");
     return JS_DupValue(ctx, a);
@@ -10980,6 +11031,8 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("currentSrc",
                    js_el_current_src_get,
                    js_noop_set),
+    JS_CGETSET_DEF("media", js_el_media_attr_get,
+                   js_el_media_attr_set),
     JS_CGETSET_DEF("scrolling", js_el_scrolling_get,
                    js_el_scrolling_set),
     JS_CGETSET_DEF("permissionsPolicy",
