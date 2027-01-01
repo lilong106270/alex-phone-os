@@ -1973,18 +1973,23 @@ int sw_cache_put_c(int ci, const char *url, int status,
     return 0;
 }
 int sw_cache_add_c(int ci, const char *url,
-                   const char *csp_realm_url)
+                   const char *csp_realm_url,
+                   int mode, int cred, int redir)
 {
     int status = -1, hlen = 0, blen = 0, rc;
+    int opaque = 0, opaqueredir = 0;
     static char hdrs[4096];
     char *body = 0;
     char final_url[SW_URL_MAX];
     char worker_url[SW_URL_MAX];
-    /* WGATE-S1: Cache add/addAll fetch through the
-       gate (CSP connect-src + CORS + PNA + Origin),
-       cors mode / same-origin credentials - the
-       fetch defaults. The cache origin is the realm
-       origin for both the page and SW callers. */
+    /* WGATE-S1/S8: Cache add/addAll fetch through
+       the gate (CSP connect-src + CORS + PNA +
+       Origin) with the Request's own mode /
+       credentials / redirect (string args keep the
+       cors / same-origin / follow defaults), so a
+       no-cors Request stores an opaque response
+       like put() can. The cache origin is the
+       realm origin for page and SW callers. */
     snprintf(worker_url, sizeof worker_url, "%s/",
              ci >= 0 && ci < SW_MAX_CACHES &&
                      g_caches[ci].used
@@ -1998,11 +2003,12 @@ int sw_cache_add_c(int ci, const char *url,
         rq.csp_realm_url = csp_realm_url;
         rq.url = url;
         rq.method = "GET";
-        rq.mode = WG_MODE_CORS;
-        rq.cred = WG_CRED_SAMEORIGIN;
+        rq.mode = mode;
+        rq.cred = cred;
+        rq.redir = redir;
         rq.fm_init = g_page_url[0] ? g_page_url : 0;
         rq.fm_pol = FM_POL_DEFAULT;
-        rq.fm_mode = "cors";
+        rq.fm_mode = wg_mode_name(mode);
         rq.fm_dest = "empty";
         rc = wg_fetch(&rq, hdrs, (int)sizeof hdrs, &gout);
         if (rc == 0) {
@@ -2010,19 +2016,24 @@ int sw_cache_add_c(int ci, const char *url,
             hlen = gout.hlen;
             body = gout.body;
             blen = gout.blen;
+            opaque = gout.opaque && !gout.opaqueredir;
+            opaqueredir = gout.opaqueredir;
             sw_scopy(final_url, gout.final_url,
                      SW_URL_MAX);
         }
     }
-    if (rc != 0 || status < 200 || status >= 300) {
+    /* WGATE-S8: an opaqueredirect is never cacheable
+       (the put() rule); an opaque response is stored
+       whatever its raw status (masked on read);
+       anything else must be 2xx */
+    if (rc != 0 || opaqueredir ||
+        (!opaque && (status < 200 || status >= 300))) {
         if (body)
             free(body);
         return -2;
     }
     rc = sw_cache_put_c(ci, url, status, hdrs, hlen,
-                        body ? body : "", blen,
-                        0 /* cors-mode add: never
-                             opaque */);
+                        body ? body : "", blen, opaque);
     if (body)
         free(body);
     return rc;
@@ -2144,6 +2155,34 @@ static int sw_arg_url(JSContext *ctx, JSValueConst arg,
             sw_scopy(method, "GET", mcap);
         return rc;
     }
+}
+/* WGATE-S8: fetch options carried by a Cache
+   add/addAll argument - a Request contributes its
+   mode/credentials/redirect/method, a string the
+   fetch defaults. Returns 0 ok, -1 invalid enum. */
+static int sw_arg_fetch_opts(JSContext *ctx,
+                             JSValueConst arg,
+                             int *mode, int *cred,
+                             int *redir, char *method,
+                             int mcap)
+{
+    struct sw_req_obj *q = sw_req_self(arg);
+    (void)ctx;
+    *mode = WG_MODE_CORS;
+    *cred = WG_CRED_SAMEORIGIN;
+    *redir = WG_REDIR_FOLLOW;
+    if (method)
+        sw_scopy(method, "GET", mcap);
+    if (!q)
+        return 0;
+    *mode = wg_parse_mode(q->mode);
+    *cred = q->cred;
+    *redir = q->redir;
+    if (method)
+        sw_scopy(method, q->method, mcap);
+    return (*mode < 0 || *cred < 0 || *redir < 0)
+               ? -1
+               : 0;
 }
 static int sw_arg_ignore_search(JSContext *ctx, int argc,
                                 JSValueConst *argv, int idx)
@@ -2323,14 +2362,19 @@ static JSValue sw_cache_add_fn(JSContext *ctx, JSValueConst t,
         JS_FreeValue(ctx, glob);
     }
     if (!magic) {
-        char url[SW_URL_MAX];
-        int rc;
+        char url[SW_URL_MAX], method[16];
+        int rc, mode, cred, redir;
         if (sw_arg_url(ctx, argv[0], url, SW_URL_MAX, 0,
-                       0) != 0)
+                       0) != 0 ||
+            sw_arg_fetch_opts(ctx, argv[0], &mode, &cred,
+                              &redir, method,
+                              (int)sizeof method) != 0 ||
+            !sw_eq(method, "GET"))
             return sw_promise_rejected(
                 ctx, sw_type_error(ctx, "bad request"));
         rc = sw_cache_add_c(o->cache, url,
-                            realm_url[0] ? realm_url : 0);
+                            realm_url[0] ? realm_url : 0,
+                            mode, cred, redir);
         if (rc == -1)
             return sw_promise_rejected(ctx,
                                        sw_quota_error(ctx));
@@ -2353,10 +2397,15 @@ static JSValue sw_cache_add_fn(JSContext *ctx, JSValueConst t,
             JSValue item =
                 JS_GetPropertyUint32(ctx, argv[0],
                                      (uint32_t)i);
-            char url[SW_URL_MAX];
-            int rc;
+            char url[SW_URL_MAX], method[16];
+            int rc, mode, cred, redir;
             if (sw_arg_url(ctx, item, url, SW_URL_MAX, 0,
-                           0) != 0) {
+                           0) != 0 ||
+                sw_arg_fetch_opts(ctx, item, &mode,
+                                  &cred, &redir, method,
+                                  (int)sizeof method) !=
+                    0 ||
+                !sw_eq(method, "GET")) {
                 JS_FreeValue(ctx, item);
                 return sw_promise_rejected(
                     ctx, sw_type_error(ctx, "bad request"));
@@ -2364,7 +2413,8 @@ static JSValue sw_cache_add_fn(JSContext *ctx, JSValueConst t,
             JS_FreeValue(ctx, item);
             rc = sw_cache_add_c(
                 o->cache, url,
-                realm_url[0] ? realm_url : 0);
+                realm_url[0] ? realm_url : 0, mode, cred,
+                redir);
             if (rc == -1)
                 return sw_promise_rejected(
                     ctx, sw_quota_error(ctx));
@@ -4035,7 +4085,7 @@ static int sw_dispatch_fetch(int wi, const char *url,
                              const char *body, int blen,
                              const char *ctype,
                              const char *mode, int cred,
-                             const char *dest,
+                             int redir, const char *dest,
                              const char *fm_init, int fm_pol,
                              int fm_no_ref, int *status,
                              char **hdrs_out, int *hlen_out,
@@ -4071,6 +4121,13 @@ static int sw_dispatch_fetch(int wi, const char *url,
              SW_URL_MAX);
     q->fm_pol = fm_pol;
     q->fm_no_ref = fm_no_ref;
+    q->redir = redir; /* WGATE-S8: the page
+                         request's redirect mode, so
+                         event.request.redirect reads
+                         true and fetch(event.request)
+                         follows/manual/errors like
+                         the page asked (navigation =
+                         follow) */
     q->cred = cred; /* WGATE-S3: the page request's
                        credentials, so
                        fetch(event.request) gates
@@ -4131,7 +4188,24 @@ static int sw_dispatch_fetch(int wi, const char *url,
             JS_FreeValue(w->ctx, ev);
             return -1;
         }
+        if (r->wg_opaqueredir &&
+            redir != WG_REDIR_MANUAL) {
+            /* WGATE-S8: an opaqueredirect may only
+               answer a manual-redirect request;
+               follow/error/navigate get a network
+               error (navigation hard-fails, S7) */
+            char buf[640];
+            snprintf(buf, sizeof buf,
+                     "respondWith opaqueredirect "
+                     "blocked mode=%s url=%s",
+                     mode, url);
+            sw_host_marker(buf);
+            JS_FreeValue(w->ctx, out);
+            JS_FreeValue(w->ctx, ev);
+            return sw_eq(mode, "navigate") ? -2 : -1;
+        }
         if (r->wg_opaque &&
+            !r->wg_opaqueredir &&
             !sw_eq(mode, "no-cors")) {
             /* WGATE-S6: an opaque response may only
                answer a no-cors request; cors /
@@ -4175,8 +4249,13 @@ static int sw_dispatch_fetch(int wi, const char *url,
             *hlen_out = 0;
             *blen_out = 0;
             if (opaque_out)
-                *opaque_out = 1;
-            sw_host_marker("respondWith opaque");
+                *opaque_out = r->wg_opaqueredir
+                                  ? 2 /* opaqueredirect */
+                                  : 1;
+            sw_host_marker(r->wg_opaqueredir
+                               ? "respondWith "
+                                 "opaqueredirect"
+                               : "respondWith opaque");
             JS_FreeValue(w->ctx, out);
             JS_FreeValue(w->ctx, ev);
             return 1;
@@ -4254,7 +4333,7 @@ static int sw_nav_inner(void *arg)
     g_page_controller = wi;
     rc = sw_dispatch_fetch(wi, url, "GET", 0, 0, 0, 0,
                            "navigate", WG_CRED_INCLUDE,
-                           "document",
+                           WG_REDIR_FOLLOW, "document",
                            g_page_url, fm_page_policy(), 0,
                            &status,
                            &hdrs, &hlen, &body, &blen, 0);
@@ -4316,6 +4395,7 @@ struct sw_page_fetch_args {
     const char *ctype;
     const char *mode;
     int cred;
+    int redir;
     const char *fm_init;
     int fm_pol;
     int fm_no_ref;
@@ -4344,7 +4424,7 @@ static int sw_page_fetch_inner(void *arg)
                              a->hdrtext, a->body, a->blen,
                              a->ctype,
                              a->mode ? a->mode : "cors",
-                             a->cred,
+                             a->cred, a->redir,
                              "", a->fm_init, a->fm_pol,
                              a->fm_no_ref,
                              a->status, a->hdrs, a->hlen,
@@ -4355,7 +4435,7 @@ int sw_page_fetch_c(const char *page_url, const char *url,
                     const char *method, const char *hdrtext,
                     const char *body, int blen,
                     const char *ctype, const char *mode,
-                    int cred,
+                    int cred, int redir,
                     const char *fm_init, int fm_pol,
                     int fm_no_ref, int *status,
                     char **hdrs, int *hlen, char **body_out,
@@ -4371,6 +4451,7 @@ int sw_page_fetch_c(const char *page_url, const char *url,
     a.ctype = ctype;
     a.mode = mode;
     a.cred = cred;
+    a.redir = redir;
     a.fm_init = fm_init;
     a.fm_pol = fm_pol;
     a.fm_no_ref = fm_no_ref;
