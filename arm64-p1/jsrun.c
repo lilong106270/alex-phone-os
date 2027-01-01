@@ -10674,6 +10674,27 @@ static JSValue js_el_crossorigin_set(JSContext *ctx,
     js_attr_set(ctx, t, a, "crossorigin");
     return JS_DupValue(ctx, a);
 }
+/* DYNLOAD-S1: script/link type reflection (the
+   dynamic-script data-block check reads the
+   attribute; the property must land there) */
+static JSValue js_el_type_get(JSContext *ctx,
+                              JSValueConst t)
+{
+    if (!js_el_tag_is(ctx, t, "script", "link", 0, 0,
+                      0, 0))
+        return JS_UNDEFINED;
+    return js_attr_get(ctx, t, "type");
+}
+static JSValue js_el_type_set(JSContext *ctx,
+                              JSValueConst t,
+                              JSValueConst a)
+{
+    if (!js_el_tag_is(ctx, t, "script", "link", 0, 0,
+                      0, 0))
+        return JS_DupValue(ctx, a);
+    js_attr_set(ctx, t, a, "type");
+    return JS_DupValue(ctx, a);
+}
 static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("tagName", js_el_tagname, js_noop_set),
     JS_CGETSET_DEF("id", js_el_id_get, js_el_id_set),
@@ -10735,6 +10756,8 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("crossOrigin",
                    js_el_crossorigin_get,
                    js_el_crossorigin_set),
+    JS_CGETSET_DEF("type", js_el_type_get,
+                   js_el_type_set), /* DYNLOAD-S1 */
     JS_CGETSET_DEF("rel", js_el_rel_get, js_el_rel_set),
     JS_CGETSET_DEF("scrolling", js_el_scrolling_get,
                    js_el_scrolling_set),

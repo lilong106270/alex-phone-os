@@ -22780,6 +22780,13 @@ extern void js_live_discard(int slot);
 extern int js_live_used(int slot);
 extern void js_eval_script(const char *src, int len,
                            const char *name);
+/* DYNLOAD-S1: dynamic <script> insertion hooks
+   (defined with web_js_load below) */
+static void dyn_script_maybe(int node);
+static void dyn_script_subtree(int node);
+static void dyn_mark_started(int node);
+static void dyn_script_reset(void);
+static void dyn_script_pump(void);
 extern void js_end_page(void);
 extern void js_tick(void);
 /* SW-S1: service worker engine (sw.c) + the page-side
@@ -52119,6 +52126,11 @@ void dom_set_attr(int n, const char *name, const char *val)
         dom_attr_store(n, name, start, cnt);
     }
     dom_note_mutation();
+    /* DYNLOAD-S1: src set on a connected script
+       element prepares it (property + setAttribute
+       both land here) */
+    if (s_eq(name, "src"))
+        dyn_script_maybe(n);
 }
 
 void dom_del_attr(int n, const char *name)
@@ -54110,6 +54122,7 @@ int dom_append_child(int parent, int child)
     dom_detach(child);
     dom_attach(parent, child);
     dom_note_mutation();
+    dyn_script_subtree(child); /* DYNLOAD-S1 */
     return 0;
 }
 
@@ -54174,6 +54187,7 @@ int dom_attach_at(int parent, int child, int ref)
     dom_detach(child);
     dom_insert_before(parent, child, ref);
     dom_note_mutation();
+    dyn_script_subtree(child); /* DYNLOAD-S1 */
     return 0;
 }
 
@@ -63425,6 +63439,11 @@ static void dom_frag_parse(int parent, const char *html)
             node = dom_new_node(name);
             if (node >= 0)
                 dom_capture_attrs(node, s, p, tend);
+            /* DYNLOAD-S1: fragment-parsed scripts
+               (innerHTML / insertAdjacentHTML) never
+               execute, even if later moved */
+            if (node >= 0 && s_eq(name, "script"))
+                dyn_mark_started(node);
             i = web_close_span(s, len, cs, name, &ce);
             if (node >= 0) {
                 dom_attach(stack[sp - 1], node);
@@ -63889,11 +63908,16 @@ static void web_dom_relayout(void)
     }
     g_web_png_pool_used = png_used;
     g_web_raw_used = raw_used;
-    if (g_web_nscripts == nssnap) {
-        for (i = 0; i < nssnap; i++)
-            web_scripts[i] = ssnap[i];
-        g_web_script_pool_len = spool;
-    }
+    /* DYNLOAD-S1: the serialized tree carries dynamic
+       and innerHTML scripts too; the reparse registers
+       them all, but the parser registry snapshot is
+       the truth - restore it unconditionally so a
+       dynamic/inert script never becomes a parser
+       script (and never re-runs in web_js_load) */
+    for (i = 0; i < nssnap; i++)
+        web_scripts[i] = ssnap[i];
+    g_web_nscripts = nssnap;
+    g_web_script_pool_len = spool;
     if (sv_fedit >= 0 && sv_fedit < g_web_nfields)
         g_web_fedit = sv_fedit; /* CSS-S10 */
     if (sv_selopen >= 0 && sv_selopen < g_web_nfields)
@@ -69587,8 +69611,10 @@ static void web_parse(const u8 *s, int len)
         g_web_css_pool_len = 0;
     }
     /* JS-S1: a fresh page means a fresh script registry */
-    if (!g_dom_reparse)
+    if (!g_dom_reparse) {
         sri_clear_events(); /* SRI-S1 */
+        dyn_script_reset(); /* DYNLOAD-S1 */
+    }
     g_web_nscripts = 0;
     g_web_script_pool_len = 0;
     /* FORMS-S1: a fresh page means fresh forms, and any
@@ -73033,12 +73059,342 @@ static int web_js_url_nav(const char *url)
     return 1;
 }
 
+/* DYNLOAD-S1: dynamically inserted <script> execution.
+   A script element created by running script and
+   inserted into the connected tree (appendChild /
+   append / prepend via dom_append_child /
+   dom_attach_at), or given a src while connected
+   (dom_set_attr hook), is queued here and fetched +
+   executed by dyn_script_pump on the next main-loop
+   pass, in insertion order.  External and inline
+   alike take that async turn (inline insertion is
+   synchronous in a browser - stated timing subset;
+   nested eval on the JS stack would restart the
+   dedicated stack under live frames).  Parser-inserted
+   scripts (web_scripts registry) and fragment-parsed
+   scripts (innerHTML / insertAdjacentHTML, marked
+   started in dom_frag_parse) never take this path -
+   the browser rule.  Gates mirror parser scripts:
+   CSP script-src with strict-dynamic trust
+   propagation (csp_allow_dynamic_*), PNA, COOP/COEP
+   CORP, SRI/CORS response check, cookie suppression
+   and Fetch Metadata dest=script.  load/error fire
+   on the element after execution / failure.  Caps:
+   16 queued, 64 started nodes per page; over-cap
+   external scripts fire error, stated.  type=module
+   and non-JavaScript types are data blocks here
+   (marked started, never run, no event - stated). */
+#define DYN_MAXQ 16
+#define DYN_MAXSTARTED 64
+#define DYN_INLINE_POOL (64 * 1024)
+struct dyn_script {
+    int node;
+    int ext; /* 1 = fetch url, 0 = inline pool text */
+    char url[WEB_URL_MAX];
+    int off, len; /* inline source in dyn pool */
+    char nonce[64];
+    char integrity[512];
+    int cors;   /* SRI_CORS_* */
+    int refpol; /* element referrerpolicy override */
+};
+static struct dyn_script dyn_queue[DYN_MAXQ];
+static int dyn_qn;
+static int dyn_started[DYN_MAXSTARTED];
+static int dyn_started_n;
+static char dyn_pool[DYN_INLINE_POOL];
+static int dyn_pool_len;
+static void dyn_script_reset(void)
+{
+    dyn_qn = 0;
+    dyn_started_n = 0;
+    dyn_pool_len = 0;
+}
+static int dyn_is_started(int node)
+{
+    int i;
+    for (i = 0; i < dyn_started_n; i++)
+        if (dyn_started[i] == node)
+            return 1;
+    return 0;
+}
+static void dyn_mark_started(int node)
+{
+    if (node < 0 || dyn_is_started(node))
+        return;
+    if (dyn_started_n < DYN_MAXSTARTED)
+        dyn_started[dyn_started_n++] = node;
+}
+static int dyn_parser_node(int node)
+{
+    int i;
+    for (i = 0; i < g_web_nscripts; i++)
+        if (web_scripts[i].node == node)
+            return 1;
+    return 0;
+}
+static void dyn_script_maybe(int node)
+{
+    static char src[WEB_URL_MAX], co[64], rp[64],
+        rl[160], ty[64];
+    struct dyn_script *d;
+    if (node <= 0 || node >= g_dom_nnodes ||
+        dom_nodes[node].dead ||
+        !s_eq(dom_nodes[node].tag, "script") ||
+        dyn_is_started(node) || dyn_parser_node(node) ||
+        !dom_is_connected(node))
+        return;
+    ty[0] = 0;
+    dom_get_attr(node, "type", ty, (int)sizeof ty);
+    if (ty[0] && !s_eq(ty, "text/javascript") &&
+        !s_eq(ty, "application/javascript") &&
+        !s_eq(ty, "text/ecmascript") &&
+        !s_eq(ty, "application/ecmascript")) {
+        dyn_mark_started(node); /* data block / module */
+        return;
+    }
+    src[0] = 0;
+    dom_get_attr(node, "src", src, (int)sizeof src);
+    if (!src[0]) {
+        /* inline: queue the current text, if any; an
+           empty script stays unstarted so a later src
+           assignment can still prepare it */
+        static char text[32 * 1024];
+        int tl = dom_text_get(node, text,
+                              (int)sizeof text);
+        if (tl <= 0)
+            return;
+        dyn_mark_started(node);
+        if (dyn_qn >= DYN_MAXQ ||
+            dyn_pool_len + tl > DYN_INLINE_POOL) {
+            sri_queue_event(node, 1);
+            return;
+        }
+        d = &dyn_queue[dyn_qn++];
+        d->node = node;
+        d->ext = 0;
+        d->url[0] = 0;
+        d->off = dyn_pool_len;
+        d->len = tl;
+        {
+            int k;
+            for (k = 0; k < tl; k++)
+                dyn_pool[dyn_pool_len++] = text[k];
+        }
+        d->nonce[0] = 0;
+        dom_get_attr(node, "nonce", d->nonce,
+                     (int)sizeof d->nonce);
+        d->integrity[0] = 0;
+        d->cors = SRI_CORS_ABSENT;
+        d->refpol = FM_POL_NONE;
+        return;
+    }
+    dyn_mark_started(node);
+    if (dyn_qn >= DYN_MAXQ) {
+        sri_queue_event(node, 1);
+        return;
+    }
+    d = &dyn_queue[dyn_qn];
+    d->node = node;
+    d->ext = 1;
+    d->off = d->len = 0;
+    d->url[0] = 0;
+    if (web_resolve(web_base_url(), src, d->url) != 0) {
+        sri_queue_event(node, 1);
+        return;
+    }
+    d->nonce[0] = 0;
+    dom_get_attr(node, "nonce", d->nonce,
+                 (int)sizeof d->nonce);
+    d->integrity[0] = 0;
+    dom_get_attr(node, "integrity", d->integrity,
+                 (int)sizeof d->integrity);
+    co[0] = 0;
+    d->cors = dom_get_attr(node, "crossorigin", co,
+                           (int)sizeof co) >= 0
+                  ? sri_crossorigin_mode(co)
+                  : SRI_CORS_ABSENT;
+    rp[0] = rl[0] = 0;
+    dom_get_attr(node, "referrerpolicy", rp,
+                 (int)sizeof rp);
+    dom_get_attr(node, "rel", rl, (int)sizeof rl);
+    d->refpol = fm_override_policy(rp, rl);
+    dyn_qn++;
+    u_puts("UI JS dyn queue node=");
+    u_dec((u64)node);
+    u_puts(" url=");
+    u_puts(d->url);
+    u_putc('\n');
+}
+/* insertion hook: scan the inserted subtree */
+static void dyn_script_subtree(int node)
+{
+    int c;
+    if (node <= 0 || node >= g_dom_nnodes)
+        return;
+    dyn_script_maybe(node);
+    for (c = dom_nodes[node].child0; c >= 0;
+         c = dom_nodes[c].nsib)
+        dyn_script_subtree(c);
+}
+/* one queued external script over https, on the
+   concurrent engine with a single job (the parser
+   script shape); outcome lands in the dyn entry via
+   the file-scope slot below */
+static struct dyn_script *dyn_tls_cur;
+static int dyn_tls_ok;
+static void dyn_tls_done(struct tls_pjob *j)
+{
+    struct dyn_script *d = dyn_tls_cur;
+    dyn_tls_ok = 0;
+    if (!d || j->status != 200)
+        return;
+    if (!coop_subresource_allow("script", j->cur,
+                                g_resp_hdrs,
+                                g_resp_hdrs_len))
+        return;
+    if (!sri_check("script", g_web_url, j->cur,
+                   d->integrity, d->cors, g_resp_hdrs,
+                   g_resp_hdrs_len, g_http_body,
+                   g_http_len))
+        return;
+    dyn_tls_ok = 1;
+}
+static void dyn_script_run_one(struct dyn_script *d)
+{
+    static char loc[WEB_URL_MAX], nxt[WEB_URL_MAX],
+        tgt[WEB_URL_MAX];
+    int st = 0, hops = 0, ok = 0;
+    if (!d->ext) {
+        if (!csp_allow_dynamic_inline(
+                d->nonce, dyn_pool + d->off, d->len)) {
+            u_puts("UI JS dyn inline csp-blocked\n");
+            sri_queue_event(d->node, 1);
+            sri_dispatch_events();
+            return;
+        }
+        u_puts("UI JS dyn inline bytes=");
+        u_dec((u64)d->len);
+        u_putc('\n');
+        js_eval_script(dyn_pool + d->off, d->len,
+                       "dynamic-inline");
+        sri_queue_event(d->node, 0);
+        sri_dispatch_events();
+        return;
+    }
+    if (!csp_allow_dynamic_script(d->url, d->nonce) ||
+        !pna_allow_subresource("script", d->url)) {
+        u_puts("UI JS dyn ext blocked url=");
+        u_puts(d->url);
+        u_putc('\n');
+        sri_queue_event(d->node, 1);
+        sri_dispatch_events();
+        return;
+    }
+    if (web_starts_ci(d->url, "https://")) {
+        static struct tls_pjob job;
+        web_scopy(job.cur, d->url, WEB_URL_MAX);
+        job.idx = 0;
+        job.hops = 0;
+        web_fm_page_ctx(&job.fm, sri_fm_mode(d->cors),
+                        "script", d->refpol);
+        job.fm.cors_origin = d->cors != SRI_CORS_ABSENT;
+        job.no_cookies =
+            sri_ck_suppress(g_web_url, job.cur, d->cors);
+        dyn_tls_cur = d;
+        dyn_tls_ok = 0;
+        tls_par_run(&job, 1, dyn_tls_done);
+        st = job.status;
+        ok = dyn_tls_ok;
+        dyn_tls_cur = 0;
+        if (ok) {
+            u_puts("UI JS dyn ext url=");
+            u_puts(d->url);
+            u_puts(" status=200 bytes=");
+            u_dec((u64)g_http_len);
+            u_putc('\n');
+            js_eval_script((const char *)g_http_body,
+                           g_http_len, d->url);
+        }
+    } else {
+        web_scopy(nxt, d->url, WEB_URL_MAX);
+        g_ck_suppress =
+            sri_ck_suppress(g_web_url, nxt, d->cors);
+        {
+            struct fm_ctx fmctx;
+            web_fm_page_ctx(&fmctx, sri_fm_mode(d->cors),
+                            "script", d->refpol);
+            fmctx.cors_origin =
+                d->cors != SRI_CORS_ABSENT;
+            fm_arm(&fmctx);
+        }
+        for (;;) {
+            st = web_fetch_once(nxt, loc,
+                                (int)sizeof(loc));
+            if (st >= 300 && st < 400 && loc[0] &&
+                hops < 3 &&
+                web_resolve(nxt, loc, tgt) == 0) {
+                web_scopy(nxt, tgt, WEB_URL_MAX);
+                hops++;
+                continue;
+            }
+            break;
+        }
+        fm_disarm();
+        g_ck_suppress = 0;
+        ok = st == 200 &&
+             coop_subresource_allow("script", nxt,
+                                    g_resp_hdrs,
+                                    g_resp_hdrs_len) &&
+             sri_check("script", g_web_url, nxt,
+                       d->integrity, d->cors,
+                       g_resp_hdrs, g_resp_hdrs_len,
+                       g_http_body, g_http_len);
+        u_puts("UI JS dyn ext url=");
+        u_puts(d->url);
+        u_puts(" status=");
+        if (st < 0)
+            u_puts("-1");
+        else
+            u_dec((u64)st);
+        u_puts(" bytes=");
+        u_dec((u64)(ok ? g_http_len : 0));
+        u_putc('\n');
+        if (ok)
+            js_eval_script((const char *)g_http_body,
+                           g_http_len, d->url);
+    }
+    sri_queue_event(d->node, ok ? 0 : 1);
+    sri_dispatch_events();
+}
+/* main-loop pump: drain the queue in insertion order;
+   scripts inserted by a dynamic script queue behind
+   the rest (the loop re-reads dyn_qn), bounded per
+   pass so a self-inserting chain cannot starve the
+   loop */
+static void dyn_script_pump(void)
+{
+    int guard = 0;
+    while (dyn_qn > 0 && guard++ < 32) {
+        struct dyn_script d = dyn_queue[0];
+        int i;
+        for (i = 1; i < dyn_qn; i++)
+            dyn_queue[i - 1] = dyn_queue[i];
+        dyn_qn--;
+        dyn_script_run_one(&d);
+    }
+}
+
 static int web_js_load(void)
 {
     static char loc[WEB_URL_MAX], nxt[WEB_URL_MAX],
         tgt[WEB_URL_MAX];
     static int was_pending[WEB_MAXSCRIPTS];
     int i, nj = 0;
+    /* DYNLOAD-S1: a parser script that inserts dynamic
+       scripts triggers a relayout whose reparse grows
+       the registry; only the scripts present at entry
+       are parser scripts for this load */
+    int n0 = g_web_nscripts;
     if (g_web_nscripts == 0) {
         /* IFRAME-S1: a scriptless page with iframes
            still needs a JS context so the frames
@@ -73053,7 +73409,7 @@ static int web_js_load(void)
             !sri_pending_events())
             return 0;
     }
-    for (i = 0; i < g_web_nscripts; i++) {
+    for (i = 0; i < n0; i++) {
         struct web_script *sc = &web_scripts[i];
         int st, hops = 0;
         was_pending[i] = (sc->ext && sc->state == 0);
@@ -73133,7 +73489,7 @@ static int web_js_load(void)
     }
     if (nj)
         tls_par_run(tls_js_jobs, nj, tls_js_done);
-    for (i = 0; i < g_web_nscripts; i++) {
+    for (i = 0; i < n0; i++) {
         struct web_script *sc = &web_scripts[i];
         if (!was_pending[i])
             continue;
@@ -73149,7 +73505,7 @@ static int web_js_load(void)
         u_putc('\n');
     }
     js_begin_page(g_web_url, g_web_title);
-    for (i = 0; i < g_web_nscripts; i++) {
+    for (i = 0; i < n0; i++) {
         struct web_script *sc = &web_scripts[i];
         static char nav[WEB_URL_MAX];
         if (sc->state != 1)
@@ -94005,6 +94361,7 @@ void ui_main(const void *dtb_ptr)
                the same pass discipline */
             ws_pump();
             pwa_host_poll(); /* PWA-S1 manifest judging */
+            dyn_script_pump(); /* DYNLOAD-S1 */
             js_tick();
             if (nav_pending_consume()) {
                 /* cross-document navigation queued by

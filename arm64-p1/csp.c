@@ -32,13 +32,13 @@
  * URL sources and 'unsafe-inline' are ignored; a
  * nonce still admits a parser-inserted script) and
  * 'unsafe-hashes' for inline event-handler attributes,
- * javascript: URL bodies and style attributes.  The
- * engine has no dynamic-script execution path (a
- * script element created by a trusted script is gated
- * + attributed, never run - the TT-S1 stated subset),
- * so strict-dynamic trust propagation to dynamically
- * inserted sub-scripts has no path to model; that
- * boundary is stated, not silently claimed.
+ * javascript: URL bodies and style attributes.
+ * DYNLOAD-S1 adds the dynamic-script execution path
+ * (createElement + append / src set while connected),
+ * so strict-dynamic trust propagation is modelled:
+ * a script inserted by running script is admitted
+ * under 'strict-dynamic' regardless of host sources
+ * or 'unsafe-inline' (csp_allow_dynamic_*).
  *
  * Enforcement hooks (ui.c / jsrun.c / iframe.c /
  * worker.c / sw.c / wgate.c): external + inline
@@ -874,11 +874,10 @@ static int src_allows_url_dir(const char *src, int dir,
     /* CSP-S2 'strict-dynamic': in script-src the
        host/scheme/'self' URL sources are ignored - a
        parser-inserted external script is admitted by
-       nonce only (the kind-3 caller checks it), and
-       trust would propagate to scripts it inserts
-       (no dynamic-script execution path in this
-       engine, stated in the header).  Other directives
-       are unaffected. */
+       nonce only (the kind-3 caller checks it); trust
+       propagates to scripts it inserts via the
+       DYNLOAD-S1 kind-5 dynamic check.  Other
+       directives are unaffected. */
     if (dir == CSPD_SCRIPT &&
         src_has(src, "'strict-dynamic'"))
         return 0;
@@ -1160,7 +1159,8 @@ static int check_set(const struct csp_policy *pols,
     struct url_parts u;
     if (nvio_out) *nvio_out = 0;
     if (npol == 0) return 1;
-    if (kind == 0 || kind == 3) url_parse(url, &u);
+    if (kind == 0 || kind == 3 || kind == 5)
+        url_parse(url, &u);
     for (i = 0; i < npol; i++) {
         const struct csp_policy *pol = &pols[i];
         const char *src;
@@ -1172,6 +1172,19 @@ static int check_set(const struct csp_policy *pols,
         else if (kind == 3)
             ok = src_allows_url_dir(src, dir, &u, page) ||
                  src_allows_nonce(src, nonce);
+        else if (kind == 5)
+            /* DYNLOAD-S1 dynamic external script:
+               'strict-dynamic' trust propagation admits
+               it outright; otherwise URL/nonce rules */
+            ok = src_has(src, "'strict-dynamic'") ||
+                 src_allows_url_dir(src, dir, &u, page) ||
+                 src_allows_nonce(src, nonce);
+        else if (kind == 6)
+            /* DYNLOAD-S1 dynamic inline script: same
+               trust propagation, else inline rules */
+            ok = src_has(src, "'strict-dynamic'") ||
+                 src_allows_inline_dir(src, dir, nonce,
+                                       text, len);
         else if (kind == 1)
             ok = src_allows_inline_dir(src, dir, nonce,
                                        text, len);
@@ -1184,10 +1197,11 @@ static int check_set(const struct csp_policy *pols,
             if (record)
                 record_violation(
                     pol, eff,
-                    (kind == 0 || kind == 3)
+                    (kind == 0 || kind == 3 || kind == 5)
                         ? url
                         : (kind == 2 ? "eval" : "inline"),
-                    (kind == 1 || kind == 4) ? text : 0);
+                    (kind == 1 || kind == 4 || kind == 6)
+                        ? text : 0);
             if (!pol->report_only)
                 allowed = 0;
         }
@@ -1241,6 +1255,18 @@ int csp_allow_inline(int dir, const char *nonce,
                      const char *text, int len)
 {
     return csp_check(dir, 1, 0, nonce, text, len);
+}
+int csp_allow_dynamic_script(const char *url,
+                             const char *nonce)
+{
+    if (!url || !url[0]) return 1;
+    return csp_check(CSPD_SCRIPT, 5, url, nonce, 0, 0);
+}
+int csp_allow_dynamic_inline(const char *nonce,
+                             const char *text, int len)
+{
+    return csp_check(CSPD_SCRIPT, 6, 0, nonce, text,
+                     len);
 }
 int csp_allow_inline_dedupe(int dir, const char *nonce,
                             const char *text, int len)

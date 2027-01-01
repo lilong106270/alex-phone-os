@@ -44,6 +44,18 @@ int csp_allow_url_nonce(int dir, const char *url,
                         const char *nonce);
 int csp_allow_inline(int dir, const char *nonce,
                      const char *text, int len);
+/* DYNLOAD-S1: a script element inserted by running
+ * script (createElement + append, src set while
+ * connected).  Under 'strict-dynamic' trust
+ * propagates from the inserting script: the load is
+ * admitted regardless of host sources (external) or
+ * 'unsafe-inline' absence (inline).  Without
+ * 'strict-dynamic' the ordinary URL/nonce (external)
+ * or inline rules apply unchanged. */
+int csp_allow_dynamic_script(const char *url,
+                             const char *nonce);
+int csp_allow_dynamic_inline(const char *nonce,
+                             const char *text, int len);
 /* inline style element/attribute: same check, but a
    repeated identical blocked text (relayout reparses,
    computed-style walks) records only one violation */

@@ -51193,6 +51193,341 @@ console.log("SRI done=ok");
 </html>
 """
 
+# ---------- DYNLOAD-S1: dynamic <script> insertion ----
+# Page origin http://127.0.0.1:8130, cross origin
+# http://localhost:8130 (same server).  /dyn-*.js
+# endpoints are served by Handler._dyn, logging
+# WEBTEST DYN lines (host/origin/mode/dest) as wire
+# evidence.  Integrity hash computed at import.
+DYN_JS = {
+    "/dyn-a.js": b"window.__dynA = 1;\n",
+    "/dyn-b1.js": b"(window.__dynOrder = "
+                  b"window.__dynOrder || []).push('b1');\n",
+    "/dyn-b2.js": b"(window.__dynOrder = "
+                  b"window.__dynOrder || []).push('b2');\n",
+    "/dyn-late.js": b"window.__dynLate = 1;\n",
+    "/dyn-attr.js": b"window.__dynAttr = 1;\n",
+    "/dyn-detached.js": b"window.__dynDetached = 1;\n",
+    "/dyn-inner.js": b"window.__dynInner = 1;\n",
+    "/dyn-cross.js": b"window.__dynCross = 1;\n",
+    "/dyn-sri.js": b"window.__dynSri = 1;\n",
+    "/dyn-sri-bad.js": b"window.__dynSriBad = 1;\n",
+    "/dyn-nested.js": b"window.__dynNested = 1;\n"
+                      b"var s = document.createElement"
+                      b"('script');\n"
+                      b"s.src = '/dyn-nested2.js';\n"
+                      b"document.body.appendChild(s);\n",
+    "/dyn-nested2.js": b"window.__dynNested2 = 1;\n",
+    "/dyn-csp-same.js": b"window.__dynCspSame = 1;\n",
+    "/dyn-csp-cross.js": b"window.__dynCspCross = 1;\n",
+    "/dyn-strict-cross.js": b"window.__dynStrict = 1;\n",
+    "/dyn-nonce-ok.js": b"window.__dynNonceOk = 1;\n",
+    "/dyn-nonce-no.js": b"window.__dynNonceNo = 1;\n",
+}
+DYN_SRI_HASH = _sri_hash("sha256", DYN_JS["/dyn-sri.js"])
+
+DYN_HEAD = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #log { font-size: 28px; }
+</style>
+"""
+DYN_COMMON = """
+function leg(name, ok, detail) {
+  console.log("DYN " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var ok = true;
+function finish() {
+  if (ok) document.getElementById("ok").className =
+    "good";
+  document.getElementById("log").textContent =
+    "dyn done";
+  console.log("DYN done=ok");
+}
+function mk(src) {
+  var s = document.createElement("script");
+  if (src) s.src = src;
+  return s;
+}
+"""
+
+DYN_PAGE = DYN_HEAD + """<title>DYN Fixture</title>
+</head>
+<body>
+<h1>DYN Fixture</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<div id="holder"></div>
+<script>
+""" + DYN_COMMON + """
+var ev = {};
+function arm(s, id) {
+  s.addEventListener("load", function () {
+    ev[id] = "load";
+  });
+  s.addEventListener("error", function () {
+    ev[id] = "error";
+  });
+  return s;
+}
+/* ext basic + async turn: not run synchronously */
+var sa = arm(mk("/dyn-a.js"), "a");
+document.body.appendChild(sa);
+var syncA = window.__dynA;
+/* insertion order */
+document.body.appendChild(arm(mk("/dyn-b1.js"), "b1"));
+document.body.appendChild(arm(mk("/dyn-b2.js"), "b2"));
+/* inline text */
+var si = arm(mk(), "inline");
+si.textContent = "window.__dynInline = 1;";
+document.body.appendChild(si);
+/* src property after append */
+var sl = arm(mk(), "late");
+document.body.appendChild(sl);
+sl.src = "/dyn-late.js";
+/* setAttribute src after append */
+var st = arm(mk(), "attr");
+document.body.appendChild(st);
+st.setAttribute("src", "/dyn-attr.js");
+/* 404 error */
+document.body.appendChild(
+  arm(mk("/dyn-missing.js"), "missing"));
+/* innerHTML scripts are inert */
+var holder = document.getElementById("holder");
+holder.innerHTML =
+  "<script src='/dyn-inner.js'><\\/script>" +
+  "<script>window.__dynInnerInline = 1;<\\/script>";
+/* cross-origin anonymous + SRI match / tamper */
+var sc = arm(mk("http://localhost:8130/dyn-cross.js"),
+             "cross");
+sc.crossOrigin = "anonymous";
+document.body.appendChild(sc);
+var ss = arm(mk("/dyn-sri.js"), "sri");
+ss.integrity = "__DYN_SRI_HASH__";
+document.body.appendChild(ss);
+var sb = arm(mk("/dyn-sri-bad.js"), "sribad");
+sb.integrity = "__DYN_SRI_HASH__";
+document.body.appendChild(sb);
+/* nested insertion from a dynamic script */
+document.body.appendChild(
+  arm(mk("/dyn-nested.js"), "nested"));
+/* non-JS type is a data block */
+var sm = mk("/dyn-a.js");
+sm.type = "text/plain";
+document.body.appendChild(sm);
+/* detached: no fetch until appended (appended in
+   the settle check below, after the wire check
+   window has had its chance) */
+var sd = arm(mk("/dyn-detached.js"), "detached");
+var tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  var settled = ev.a && ev.b1 && ev.b2 && ev.inline &&
+    ev.late && ev.attr && ev.missing && ev.cross &&
+    ev.sri && ev.sribad && ev.nested &&
+    window.__dynNested2;
+  if (!settled && tries < 60) return;
+  clearInterval(iv);
+  var detachedBefore = window.__dynDetached;
+  document.body.appendChild(sd);
+  setTimeout(function () {
+    ok = leg("ext-basic", window.__dynA === 1 &&
+             ev.a === "load", "ev=" + ev.a) && ok;
+    ok = leg("async-turn", syncA === undefined) && ok;
+    ok = leg("order",
+             (window.__dynOrder || []).join(",") ===
+               "b1,b2" && ev.b1 === "load" &&
+             ev.b2 === "load",
+             (window.__dynOrder || []).join(",")) && ok;
+    ok = leg("inline", window.__dynInline === 1 &&
+             ev.inline === "load",
+             "ev=" + ev.inline) && ok;
+    ok = leg("src-after-append",
+             window.__dynLate === 1 &&
+             ev.late === "load", "ev=" + ev.late) && ok;
+    ok = leg("setattr-src", window.__dynAttr === 1 &&
+             ev.attr === "load", "ev=" + ev.attr) && ok;
+    ok = leg("error-404", ev.missing === "error",
+             "ev=" + ev.missing) && ok;
+    ok = leg("innerhtml-inert", !window.__dynInner &&
+             !window.__dynInnerInline) && ok;
+    ok = leg("cross-anon", window.__dynCross === 1 &&
+             ev.cross === "load", "ev=" + ev.cross) && ok;
+    ok = leg("sri-match", window.__dynSri === 1 &&
+             ev.sri === "load", "ev=" + ev.sri) && ok;
+    ok = leg("sri-tamper-block", !window.__dynSriBad &&
+             ev.sribad === "error",
+             "ev=" + ev.sribad) && ok;
+    ok = leg("nested", window.__dynNested === 1 &&
+             window.__dynNested2 === 1 &&
+             ev.nested === "load") && ok;
+    ok = leg("detached-then-append",
+             detachedBefore === undefined &&
+             window.__dynDetached === 1 &&
+             ev.detached === "load",
+             "ev=" + ev.detached) && ok;
+    finish();
+  }, 600);
+}, 250);
+</script>
+</body>
+</html>
+"""
+DYN_PAGE = DYN_PAGE.replace("__DYN_SRI_HASH__",
+                            DYN_SRI_HASH)
+
+# CSP script-src 'self': same-origin dynamic runs,
+# cross-origin dynamic blocked before any request.
+DYN_CSP_PAGE = DYN_HEAD + """<title>DYN CSP</title>
+</head>
+<body>
+<h1>DYN CSP</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<script nonce="csp1">
+""" + DYN_COMMON + """
+var ev = {};
+function arm(s, id) {
+  s.addEventListener("load", function () {
+    ev[id] = "load";
+  });
+  s.addEventListener("error", function () {
+    ev[id] = "error";
+  });
+  return s;
+}
+document.body.appendChild(
+  arm(mk("/dyn-csp-same.js"), "same"));
+document.body.appendChild(arm(
+  mk("http://localhost:8130/dyn-csp-cross.js"),
+  "cross"));
+var si = arm(mk(), "inline");
+si.textContent = "window.__dynCspInline = 1;";
+document.body.appendChild(si);
+var tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  if (!(ev.same && ev.cross && ev.inline) &&
+      tries < 60) return;
+  clearInterval(iv);
+  ok = leg("csp-self-same",
+           window.__dynCspSame === 1 &&
+           ev.same === "load", "ev=" + ev.same) && ok;
+  ok = leg("csp-self-cross-block",
+           !window.__dynCspCross &&
+           ev.cross === "error",
+           "ev=" + ev.cross) && ok;
+  ok = leg("csp-self-inline-block",
+           !window.__dynCspInline &&
+           ev.inline === "error",
+           "ev=" + ev.inline) && ok;
+  finish();
+}, 250);
+</script>
+</body>
+</html>
+"""
+
+# CSP script-src 'strict-dynamic' 'nonce-abc'
+# https://example.com: the nonce'd parser script runs
+# and its dynamically inserted cross-origin script
+# (no nonce, host not listed) is admitted by trust
+# propagation; dynamic inline likewise.
+DYN_STRICT_PAGE = DYN_HEAD + """<title>DYN Strict</title>
+</head>
+<body>
+<h1>DYN Strict</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<script nonce="abc">
+""" + DYN_COMMON + """
+var ev = {};
+function arm(s, id) {
+  s.addEventListener("load", function () {
+    ev[id] = "load";
+  });
+  s.addEventListener("error", function () {
+    ev[id] = "error";
+  });
+  return s;
+}
+document.body.appendChild(arm(
+  mk("http://localhost:8130/dyn-strict-cross.js"),
+  "cross"));
+var si = arm(mk(), "inline");
+si.textContent = "window.__dynStrictInline = 1;";
+document.body.appendChild(si);
+var tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  if (!(ev.cross && ev.inline) && tries < 60) return;
+  clearInterval(iv);
+  ok = leg("strict-dynamic-cross",
+           window.__dynStrict === 1 &&
+           ev.cross === "load",
+           "ev=" + ev.cross) && ok;
+  ok = leg("strict-dynamic-inline",
+           window.__dynStrictInline === 1 &&
+           ev.inline === "load",
+           "ev=" + ev.inline) && ok;
+  finish();
+}, 250);
+</script>
+</body>
+</html>
+"""
+
+# CSP script-src 'nonce-xyz': dynamic external with
+# the nonce runs, without it is blocked.
+DYN_NONCE_PAGE = DYN_HEAD + """<title>DYN Nonce</title>
+</head>
+<body>
+<h1>DYN Nonce</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<script nonce="xyz">
+""" + DYN_COMMON + """
+var ev = {};
+function arm(s, id) {
+  s.addEventListener("load", function () {
+    ev[id] = "load";
+  });
+  s.addEventListener("error", function () {
+    ev[id] = "error";
+  });
+  return s;
+}
+var s1 = arm(mk("/dyn-nonce-ok.js"), "ok");
+s1.setAttribute("nonce", "xyz");
+document.body.appendChild(s1);
+document.body.appendChild(
+  arm(mk("/dyn-nonce-no.js"), "no"));
+var tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  if (!(ev.ok && ev.no) && tries < 60) return;
+  clearInterval(iv);
+  ok = leg("nonce-dynamic-ok",
+           window.__dynNonceOk === 1 &&
+           ev.ok === "load", "ev=" + ev.ok) && ok;
+  ok = leg("nonce-dynamic-block",
+           !window.__dynNonceNo &&
+           ev.no === "error", "ev=" + ev.no) && ok;
+  finish();
+}, 250);
+</script>
+</body>
+</html>
+"""
+
 # WGATE-S1 fixtures: worker/SW realm fetch gate.
 # The page lives on http://127.0.0.1:8130, cross-origin
 # targets on http://localhost:8130 (the CORS-S1 dual
@@ -54254,6 +54589,19 @@ parent.postMessage({ type: "lazy-hello" }, "*");
 """
 
 ROUTE_HEADERS = {
+    "/dynload-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'self' 'nonce-csp1'"),
+    ],
+    "/dynload-strict.html": [
+        ("Content-Security-Policy",
+         "script-src 'strict-dynamic' 'nonce-abc' "
+         "https://example.com"),
+    ],
+    "/dynload-nonce.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-xyz'"),
+    ],
     "/permpol.html": [
         ("Permissions-Policy",
          "camera=(), microphone=(self), "
@@ -54444,6 +54792,10 @@ ROUTES = {
     "/sri-style2.html": (200, SRI_STYLE2_PAGE),
     "/sri-demo.html": (200, SRI_DEMO_PAGE),
     "/sri-checks.html": (200, SRI_CHECKS_PAGE),
+    "/dynload.html": (200, DYN_PAGE),
+    "/dynload-csp.html": (200, DYN_CSP_PAGE),
+    "/dynload-strict.html": (200, DYN_STRICT_PAGE),
+    "/dynload-nonce.html": (200, DYN_NONCE_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),
@@ -56158,6 +56510,36 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
+    def _dyn(self, path):
+        """DYNLOAD-S1 endpoints: /dyn-*.js bodies from
+        DYN_JS, logged WEBTEST DYN with host/origin/
+        mode/dest (wire evidence).  Cross-origin legs
+        get ACAO * so anonymous CORS passes."""
+        host = self.headers.get("Host") or "-"
+        origin = self.headers.get("Origin") or "-"
+        mode = self.headers.get("Sec-Fetch-Mode") or "-"
+        dest = self.headers.get("Sec-Fetch-Dest") or "-"
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST DYN {self.command} {path} "
+                f"host={host} origin={origin} "
+                f"mode={mode} dest={dest}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+        if path not in DYN_JS:
+            self.send_error(404)
+            return
+        body = DYN_JS[path]
+        self.send_response(200)
+        self.send_header("Content-Type",
+                         "application/javascript")
+        self.send_header("Access-Control-Allow-Origin",
+                         "*")
+        self.send_header("Content-Length",
+                         str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
     def _sri(self, path):
         """SRI-S1 endpoints: every hit is logged with
         Host, Origin, Cookie, Sec-CH-UA* and
@@ -56292,6 +56674,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path.startswith("/dyn-") and \
+                path not in ROUTES:
+            self._dyn(path)
+            return
         if path.startswith("/sri-") and \
                 path not in ROUTES:
             self._sri(path)
