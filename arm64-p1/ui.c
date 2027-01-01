@@ -22770,7 +22770,7 @@ extern void js_tick(void);
    fetch/XHR intercept drain (jsrun.c) */
 extern int sw_nav_intercept(const char *url);
 extern void sw_load_all(void);
-extern void js_sw_drain(void);
+extern int js_sw_drain(void);
 extern int js_take_nav(char *out, int cap);
 /* NAV-S1: navigation/view-transition engine (nav.c) */
 extern int nav_offer_link(const char *url);
@@ -24306,6 +24306,34 @@ void ui_ck_suppress_set(int v)
 {
     g_ck_suppress = v;
 }
+/* WGATE-S6: credentials same-origin armed around one
+   synchronous importScripts host fetch (SW/worker
+   realm): the realm script URL is armed, and every
+   hop of the transport redirect walk re-decides -
+   a hop whose origin differs from the realm's sends
+   no Cookie and its Set-Cookie is not harvested,
+   a same-origin hop keeps the jar exactly as
+   before. Empty (the resting state) decides
+   nothing, so page loads, subresources and the
+   parallel engines are untouched. */
+static char g_ck_same_origin_url[WEB_URL_MAX];
+void ui_ck_same_origin_set(const char *realm_url)
+{
+    if (realm_url && realm_url[0])
+        web_scopy(g_ck_same_origin_url, realm_url,
+                  WEB_URL_MAX);
+    else
+        g_ck_same_origin_url[0] = 0;
+}
+static int ck_suppressed_for(const char *url)
+{
+    if (g_ck_suppress)
+        return 1;
+    if (g_ck_same_origin_url[0] && url &&
+        !sri_same_origin(g_ck_same_origin_url, url))
+        return 1;
+    return 0;
+}
 
 static void ck_url_host(const char *url, char *out, int cap)
 {
@@ -24709,7 +24737,7 @@ static int cookie_header(const char *url, char *out,
                          int cap)
 {
     char host[CK_DOM_CAP], path[CK_PATH_CAP];
-    if (g_ck_suppress) {
+    if (ck_suppressed_for(url)) {
         out[0] = 0;
         return 0;
     }
@@ -26815,7 +26843,8 @@ body_framed:
        lines are walked whole - an Expires date contains
        commas but never a line break, so no comma
        splitting is wanted here. */
-    if (g_ck_ctx_url[0] && !g_ck_suppress) {
+    if (g_ck_ctx_url[0] &&
+        !ck_suppressed_for(g_ck_ctx_url)) {
         int p = 0;
         while (p + 1 < hoff &&
                !(net_httpbuf[p] == '\r' &&
@@ -32155,8 +32184,20 @@ static void jsf_pump(void)
     /* SW-S1: queued page fetch/XHR records pass the
        controlling worker before the engine takes them;
        a responded record settles here and never reaches
-       the network, a passed one stays queued below */
-    js_sw_drain();
+       the network, a passed one stays queued below.
+       WGATE-S6: loop - a settle runs page continuations
+       synchronously, and fetches they enqueue must be
+       offered too, here and again after the progress
+       pass below (a chained fetch enqueued by a settle
+       in jsf_progress would otherwise be taken by the
+       launch loop in this same pump, bypassing the
+       worker entirely) */
+    {
+        int guard;
+        for (guard = 0; guard < 16 && js_sw_drain() > 0;
+             guard++)
+            ;
+    }
     /* the engine drives the stack itself: outside the
        blocking helpers nothing else pumps the network
        in the idle main loop (the TCP-S2 engine does the
@@ -32199,6 +32240,12 @@ static void jsf_pump(void)
         inflight = 0;
     }
 #endif
+    {
+        int guard;
+        for (guard = 0; guard < 16 && js_sw_drain() > 0;
+             guard++)
+            ;
+    }
     for (;;) {
         struct js_net_desc d;
         struct jsf_job *j = 0;

@@ -24,6 +24,14 @@
  *  - Interception: GET navigations and page fetch/XHR
  *    from a controlled page. Subresources (img/css/
  *    script/media) are NOT intercepted in this step.
+ *    WGATE-S6: respondWith(opaque) answers only a
+ *    no-cors request, and the page then receives the
+ *    opaque filtered shape (status 0, type opaque,
+ *    empty headers, null body); cors/same-origin/
+ *    navigate requests get a network error instead
+ *    of the raw response. Opaque responses stored
+ *    in Cache keep the flag (ser v2, v1 still loads)
+ *    and match back opaque in both realms.
  *  - WGATE-S2/S4: importScripts in the SW realm -
  *    synchronous, arguments in order, resolved
  *    against the SW script URL, http(s) only
@@ -41,7 +49,11 @@
  *    response, redirect targets re-checked http(s)
  *    + script-src, body cap 64 KiB, evaluated in
  *    the realm global scope with exceptions
- *    propagating to the caller. Imported bytes are
+ *    propagating to the caller. WGATE-S6: classic
+ *    script credentials are same-origin per hop -
+ *    a cross-origin hop sends no Cookie and its
+ *    Set-Cookie is not harvested (ui.c armed rule),
+ *    same-origin hops keep the jar. Imported bytes are
  *    not persisted: a recreated realm re-evaluates
  *    the main script, which re-imports over the
  *    network (stated).
@@ -132,6 +144,9 @@ extern int sw_host_synth_response(int status,
                                   const char *hdrs, int hlen,
                                   const unsigned char *body,
                                   int blen);
+/* WGATE-S6: arm credentials same-origin (per hop)
+   around one importScripts host fetch; 0 disarms */
+extern void ui_ck_same_origin_set(const char *realm_url);
 typedef uint64_t u64;
 extern u64 js_host_millis(void);
 extern void js_invoke(void *fn, void *arg, void *stack_top);
@@ -450,6 +465,9 @@ struct sw_entry {
     int cache;
     char url[SW_URL_MAX];
     int status;
+    int opaque; /* WGATE-S6: stored opaque response;
+                   status/hdrs/body stay raw, every
+                   script-visible shape masks them */
     char *hdrs;
     int hlen;
     char *body;
@@ -611,7 +629,9 @@ static int sw_ser_one_cache(int ci, unsigned char *buf,
                 eo[i] = eo[j];
                 eo[j] = t;
             }
-    sw_w8(&w, 1);
+    sw_w8(&w, 2); /* WGATE-S6: v2 adds the opaque
+                     flag byte per entry; the loader
+                     still reads v1 (opaque = 0) */
     sw_wstr(&w, c->origin);
     sw_wstr(&w, c->name);
     sw_w16(&w, neo);
@@ -619,6 +639,7 @@ static int sw_ser_one_cache(int ci, unsigned char *buf,
         struct sw_entry *e = &g_entries[eo[i]];
         sw_wstr(&w, e->url);
         sw_w16(&w, e->status);
+        sw_w8(&w, e->opaque ? 1 : 0);
         sw_w32(&w, e->hlen);
         sw_wbytes(&w, e->hdrs ? e->hdrs : "", e->hlen);
         sw_w32(&w, e->blen);
@@ -1594,13 +1615,20 @@ static JSValue sw_resp_redirected_get(JSContext *ctx,
                                       JSValueConst t)
 {
     struct sw_resp_obj *r = sw_resp_self(t);
-    return JS_NewBool(ctx, r && r->wg_redirected);
+    /* WGATE-S6: an opaque filtered response has an
+       empty URL list - redirected reads false */
+    return JS_NewBool(ctx, r && !r->wg_opaque &&
+                               r->wg_redirected);
 }
 static JSValue sw_resp_statustext_get(JSContext *ctx,
                                       JSValueConst t)
 {
     struct sw_resp_obj *r = sw_resp_self(t);
-    return JS_NewString(ctx, r ? r->status_text : "");
+    /* WGATE-S6: opaque status message is "" */
+    return JS_NewString(ctx,
+                        r && !r->wg_opaque
+                            ? r->status_text
+                            : "");
 }
 static JSValue sw_resp_headers_get(JSContext *ctx,
                                    JSValueConst t)
@@ -1804,7 +1832,8 @@ int sw_cache_match_c(int ci, const char *origin,
                      const char *url, int ignore_search,
                      int *status, char **hdrs, int *hlen,
                      char **body, int *blen,
-                     char *matched_url, int mcap)
+                     char *matched_url, int mcap,
+                     int *opaque_out)
 {
     char clean[SW_URL_MAX];
     int ei = -1;
@@ -1833,6 +1862,8 @@ int sw_cache_match_c(int ci, const char *origin,
     {
         struct sw_entry *e = &g_entries[ei];
         *status = e->status;
+        if (opaque_out)
+            *opaque_out = e->opaque;
         *hlen = e->hlen;
         *blen = e->blen;
         *hdrs = (char *)malloc((size_t)e->hlen + 1);
@@ -1857,7 +1888,7 @@ int sw_cache_match_c(int ci, const char *origin,
 }
 int sw_cache_put_c(int ci, const char *url, int status,
                    const char *hdrs, int hlen,
-                   const char *body, int blen)
+                   const char *body, int blen, int opaque)
 {
     char clean[SW_URL_MAX];
     int ei, is_new = 0;
@@ -1881,6 +1912,7 @@ int sw_cache_put_c(int ci, const char *url, int status,
     g_entries[ei].cache = ci;
     sw_scopy(g_entries[ei].url, clean, SW_URL_MAX);
     g_entries[ei].status = status;
+    g_entries[ei].opaque = opaque ? 1 : 0;
     g_entries[ei].hdrs = (char *)malloc((size_t)hlen + 1);
     g_entries[ei].body = (char *)malloc((size_t)blen + 1);
     if (!g_entries[ei].hdrs || !g_entries[ei].body) {
@@ -1966,7 +1998,9 @@ int sw_cache_add_c(int ci, const char *url,
         return -2;
     }
     rc = sw_cache_put_c(ci, url, status, hdrs, hlen,
-                        body ? body : "", blen);
+                        body ? body : "", blen,
+                        0 /* cors-mode add: never
+                             opaque */);
     if (body)
         free(body);
     return rc;
@@ -2129,7 +2163,7 @@ static JSValue sw_cache_match_fn(JSContext *ctx,
 {
     struct sw_cache_obj *o = sw_cache_self(t);
     char url[SW_URL_MAX], murl[SW_URL_MAX];
-    int status, hlen, blen;
+    int status, hlen, blen, opaque = 0;
     char *hdrs = 0, *body = 0;
     if (!o || argc < 1 ||
         sw_arg_url(ctx, argv[0], url, SW_URL_MAX, 0, 0) != 0)
@@ -2139,12 +2173,15 @@ static JSValue sw_cache_match_fn(JSContext *ctx,
                           sw_arg_ignore_search(ctx, argc,
                                                argv, 1),
                           &status, &hdrs, &hlen, &body,
-                          &blen, murl, SW_URL_MAX))
+                          &blen, murl, SW_URL_MAX, &opaque))
         return sw_promise_resolved(ctx, JS_UNDEFINED);
     {
         JSValue r = sw_resp_from_parts(ctx, status, hdrs,
                                        hlen, body, blen,
                                        murl);
+        struct sw_resp_obj *ro = sw_resp_self(r);
+        if (ro)
+            ro->wg_opaque = opaque;
         free(hdrs);
         free(body);
         return sw_promise_resolved(ctx, r);
@@ -2170,21 +2207,26 @@ static JSValue sw_cache_matchall_fn(JSContext *ctx,
     }
     n = sw_cache_keys_c(o->cache, urls, SW_MAX_ENTRIES);
     for (i = 0; i < n; i++) {
-        int status, hlen, blen;
+        int status, hlen, blen, opaque = 0;
         char *hdrs = 0, *body = 0;
         char murl[SW_URL_MAX];
+        JSValue rv;
+        struct sw_resp_obj *ro;
         if (have_want &&
             !sw_url_eq_search(urls[i], want, ignore))
             continue;
         if (!sw_cache_match_c(o->cache, o->origin, urls[i],
                               0, &status, &hdrs, &hlen,
                               &body, &blen, murl,
-                              SW_URL_MAX))
+                              SW_URL_MAX, &opaque))
             continue;
-        JS_SetPropertyUint32(
-            ctx, arr, (uint32_t)out++,
-            sw_resp_from_parts(ctx, status, hdrs, hlen,
-                               body, blen, murl));
+        rv = sw_resp_from_parts(ctx, status, hdrs, hlen,
+                                body, blen, murl);
+        ro = sw_resp_self(rv);
+        if (ro)
+            ro->wg_opaque = opaque;
+        JS_SetPropertyUint32(ctx, arr, (uint32_t)out++,
+                             rv);
         free(hdrs);
         free(body);
     }
@@ -2222,7 +2264,8 @@ static JSValue sw_cache_put_fn(JSContext *ctx, JSValueConst t,
     if (hlen < 0)
         hlen = 0;
     rc = sw_cache_put_c(o->cache, url, r->status, hdrs, hlen,
-                        r->body ? r->body : "", r->blen);
+                        r->body ? r->body : "", r->blen,
+                        r->wg_opaque);
     if (rc == -1)
         return sw_promise_rejected(ctx, sw_quota_error(ctx));
     if (rc != 0)
@@ -2433,7 +2476,7 @@ static JSValue sw_caches_match_fn(JSContext *ctx,
 {
     char *origin = sw_caches_origin(t);
     char url[SW_URL_MAX], murl[SW_URL_MAX];
-    int status, hlen, blen;
+    int status, hlen, blen, opaque = 0;
     char *hdrs = 0, *body = 0;
     if (!origin || argc < 1 ||
         sw_arg_url(ctx, argv[0], url, SW_URL_MAX, 0, 0) != 0)
@@ -2443,12 +2486,15 @@ static JSValue sw_caches_match_fn(JSContext *ctx,
                           sw_arg_ignore_search(ctx, argc,
                                                argv, 1),
                           &status, &hdrs, &hlen, &body,
-                          &blen, murl, SW_URL_MAX))
+                          &blen, murl, SW_URL_MAX, &opaque))
         return sw_promise_resolved(ctx, JS_UNDEFINED);
     {
         JSValue r = sw_resp_from_parts(ctx, status, hdrs,
                                        hlen, body, blen,
                                        murl);
+        struct sw_resp_obj *ro = sw_resp_self(r);
+        if (ro)
+            ro->wg_opaque = opaque;
         free(hdrs);
         free(body);
         return sw_promise_resolved(ctx, r);
@@ -3098,11 +3144,16 @@ static JSValue sw_import_scripts_fn(JSContext *ctx,
                         "script", 0);
             fm_arm(&fctx);
         }
+        /* WGATE-S6: credentials same-origin per hop
+           (classic no-cors script): cross-origin hops
+           send no cookie, harvest no Set-Cookie */
+        ui_ck_same_origin_set(w->script_url);
         rc = sw_host_net_fetch(url, "GET", 0, 0, 0, 0,
                                &status, hdrs,
                                (int)sizeof hdrs, &hlen,
                                &body, &blen, final_url,
                                SW_URL_MAX);
+        ui_ck_same_origin_set(0);
         fm_disarm();
         if (rc != 0 || status < 200 || status >= 300 ||
             blen > 64 * 1024) {
@@ -3957,7 +4008,8 @@ static int sw_dispatch_fetch(int wi, const char *url,
                              const char *fm_init, int fm_pol,
                              int fm_no_ref, int *status,
                              char **hdrs_out, int *hlen_out,
-                             char **body_out, int *blen_out)
+                             char **body_out, int *blen_out,
+                             int *opaque_out)
 {
     struct sw_worker *w = &g_workers[wi];
     struct sw_dispatch d;
@@ -3968,6 +4020,8 @@ static int sw_dispatch_fetch(int wi, const char *url,
     *body_out = 0;
     *hlen_out = 0;
     *blen_out = 0;
+    if (opaque_out)
+        *opaque_out = 0;
     if (sw_ensure_realm(wi) != 0)
         return -1;
     q = (struct sw_req_obj *)calloc(1, sizeof *q);
@@ -4046,6 +4100,52 @@ static int sw_dispatch_fetch(int wi, const char *url,
             JS_FreeValue(w->ctx, ev);
             return -1;
         }
+        if (r->wg_opaque &&
+            !sw_eq(mode, "no-cors")) {
+            /* WGATE-S6: an opaque response may only
+               answer a no-cors request; cors /
+               same-origin / navigate get a network
+               error (the raw status/body never leak
+               to the page) */
+            char buf[640];
+            snprintf(buf, sizeof buf,
+                     "respondWith opaque blocked "
+                     "mode=%s url=%s", mode, url);
+            sw_host_marker(buf);
+            JS_FreeValue(w->ctx, out);
+            JS_FreeValue(w->ctx, ev);
+            return -1;
+        }
+        if (r->wg_opaque) {
+            /* WGATE-S6: the page receives the opaque
+               filtered shape - status 0, no headers,
+               no body; the caller marks its record
+               opaque so type/url/ok/body mask too */
+            *status = 0;
+            *hdrs_out = (char *)malloc(1);
+            *body_out = (char *)malloc(1);
+            if (!*hdrs_out || !*body_out) {
+                if (*hdrs_out)
+                    free(*hdrs_out);
+                if (*body_out)
+                    free(*body_out);
+                *hdrs_out = 0;
+                *body_out = 0;
+                JS_FreeValue(w->ctx, out);
+                JS_FreeValue(w->ctx, ev);
+                return -1;
+            }
+            (*hdrs_out)[0] = 0;
+            (*body_out)[0] = 0;
+            *hlen_out = 0;
+            *blen_out = 0;
+            if (opaque_out)
+                *opaque_out = 1;
+            sw_host_marker("respondWith opaque");
+            JS_FreeValue(w->ctx, out);
+            JS_FreeValue(w->ctx, ev);
+            return 1;
+        }
         *status = r->status;
         hlen = sw_hdr_serialize(r->hdrs, hdrs,
                                 (int)sizeof hdrs);
@@ -4122,7 +4222,7 @@ static int sw_nav_inner(void *arg)
                            "document",
                            g_page_url, fm_page_policy(), 0,
                            &status,
-                           &hdrs, &hlen, &body, &blen);
+                           &hdrs, &hlen, &body, &blen, 0);
     /* update check after the response is decided (the
        synchronous form of the async browser check); a
        failed check (offline) is ignored */
@@ -4181,6 +4281,7 @@ struct sw_page_fetch_args {
     int fm_no_ref;
     int *status, *hlen, *blen_out;
     char **hdrs, **body_out;
+    int *opaque_out;
 };
 static int sw_page_fetch_inner(void *arg)
 {
@@ -4207,7 +4308,8 @@ static int sw_page_fetch_inner(void *arg)
                              "", a->fm_init, a->fm_pol,
                              a->fm_no_ref,
                              a->status, a->hdrs, a->hlen,
-                             a->body_out, a->blen_out);
+                             a->body_out, a->blen_out,
+                             a->opaque_out);
 }
 int sw_page_fetch_c(const char *page_url, const char *url,
                     const char *method, const char *hdrtext,
@@ -4217,7 +4319,7 @@ int sw_page_fetch_c(const char *page_url, const char *url,
                     const char *fm_init, int fm_pol,
                     int fm_no_ref, int *status,
                     char **hdrs, int *hlen, char **body_out,
-                    int *blen_out)
+                    int *blen_out, int *opaque_out)
 {
     struct sw_page_fetch_args a;
     a.page_url = page_url;
@@ -4237,6 +4339,7 @@ int sw_page_fetch_c(const char *page_url, const char *url,
     a.hlen = hlen;
     a.body_out = body_out;
     a.blen_out = blen_out;
+    a.opaque_out = opaque_out;
     return sw_call(sw_page_fetch_inner, &a);
 }
 int sw_page_controlled_c(const char *page_url)
@@ -4763,6 +4866,8 @@ static int sw_load_inner(void *arg)
                 memset(e, 0, sizeof *e);
                 sw_rstr(&r, e->url, SW_URL_MAX);
                 e->status = sw_r16(&r);
+                if (ver == 2)
+                    e->opaque = sw_r8(&r) ? 1 : 0;
                 e->hdrs = sw_rblob(&r, &e->hlen);
                 e->body = sw_rblob(&r, &e->blen);
                 if (!r.err) {
@@ -4772,7 +4877,7 @@ static int sw_load_inner(void *arg)
                     nentry++;
                 }
             }
-            if (ver == 1 && !r.err) {
+            if ((ver == 1 || ver == 2) && !r.err) {
                 c->used = 1;
                 ncache++;
             } else {

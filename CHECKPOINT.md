@@ -3726,3 +3726,73 @@ g_req_extra_hdrs 1024B cap、非 http(s) fetch 不
 gate 保留。tls_root_ca.h 既有修改未纳入。
 **浏览器面：dedicated worker importScripts 跨源 +
 页面 hop 上限 20 销账。**
+
+## WGATE-S6（2027-01-01，主环境本地分支）
+
+跨源 importScripts cookie 抑制 + opaque
+respondWith 全语义，销 WGATE-S5 明标两残余。
+ui.c 新增 ui_ck_same_origin_set(realm_url)：武装
+期间 cookie 附着与 Set-Cookie 收割只对与 realm
+同源的 URL 生效（ck_suppressed_for 逐跳重判，
+重定向跨 origin 边界自动切换），静息态为空不影
+响页面/子资源/并行引擎；sw.c/worker.c 的
+importScripts 在 host fetch 前后武装/解除
+（SW script_url、dedicated worker URL），经典
+no-cors 脚本 credentials same-origin 语义落地：
+跨源导入不发 cookie、响应 Set-Cookie 不收割，
+同源导入保持现状。opaque：SW realm 补
+redirected/statusText 遮蔽；sw_dispatch_fetch
+respondWith(opaque) 按请求 mode 分流——no-cors
+交付 status 0/空 headers/空 body 并回传 opaque
+标记，页面 record 遮蔽为 type opaque（同源 URL
+亦然）；cors/same-origin mode 拒绝为网络错误
+（marker respondWith opaque blocked，导航走既
+有 fallback）；Cache entry 增 opaque 标记（序列
+化 v2、loader 兼容 v1），put(opaque)/match
+往返保持 opaque 形状，页面与 SW realm 一致。
+附带修复 page fetch SW offer 竞态：settle 同步跑
+微任务，链式 fetch 在同一 jsf_pump 内被引擎 take
+绕过 worker；js_sw_drain 改回传 offer 数，pump
+在 take 前循环 drain（sw-cred 腿此前靠网络直达
+假绿，现真经 worker）。
+
+夹具：新端点 /wgate-lib-cookie.js（回显 Cookie
+头为 realm 全局 + Set-Cookie impc，IMPCOOKIE
+wire 日志）；worker imp 页加 import-cross-cookie/
+import-cookie-noharvest（CSP 页 blocked 变体）；
+SW 腿放 importScripts 的 lib3（SW 脚本 6144B
+cap，主脚本 5933B）：sw-import-cookie-cross/
+noharvest/same、sw-opaque-redirected、
+sw-opaque-cache；页面腿 sw-opaque-respondwith/
+cors-blocked/cache-respondwith/cache-page（sw2
+共用模板按路径跳过）；wire 检查 IMPCOOKIE 跨源
+恰 2 条无 corsc、同源含 same=1。
+
+验证：BUILD_UI rc=0，Image 43,540,824 B，MD5
+`b31d69605ff814ca3546353b3b4c3e85`；wgate rc=0
+（27+2+4+4+4+4+1+31+3 腿、19 wire、demo 绿
+盒；多跑环境瞬断各腿轮换、VM 重启丢工具链后按
+清华源流程恢复 QEMU 8.2.2/gcc 13.3.0/dtc 1.7.0
+并还原源行，最终全过）；worker rc=0（32
+checks）、sw rc=0（五阶段+offline+boot2）、
+cors rc=0（17+18 腿、24 wire）。三门禁全过：
+默认 MD5 `07ff86acf3959c10ec7373ac93488b9a`、
+s8 diff 零、font MD5
+`ce9d3ff55674695d9c436a55e7111f0c` 零新字、
+无 QEMU 残留。
+
+**残余明标**：SW 导入字节不持久化；
+Sec-Fetch-Mode 按初始 URL 定、重定向跨 origin
+保留初始 mode；预检缓存满淘汰首条、不持久化；
+g_req_extra_hdrs 1024B cap、非 http(s) fetch
+不 gate 保留。opaque 子集边界：opaqueredirect
+type 未建模（redirect manual 跨源仍 opaque
+形状）；导航 respondWith(opaque) 走网络
+fallback 而非硬失败；Cache add/addAll 仍 cors
+模式、不能存 opaque（put 可）；opaque 原始
+status/headers/body 内部保留、仅 getter 遮蔽。
+shared worker 与 dedicated 同走
+wk_import_scripts、同样武装（无专用腿）。tls_root_ca.h 既有修改未
+纳入。
+**浏览器面：跨源 importScripts cookie 抑制 +
+opaque respondWith 销账。**
