@@ -4306,3 +4306,38 @@ sri 模式既有 cap 失败（见上）。
 tls_root_ca.h 既有修改未纳入。
 **浏览器面：img/media/poster crossorigin
 销账。**
+
+## SRI-S2（2027-01-02，本地 wgate-s1）
+
+销 ORIGIN-S3 明标的 sri 模式既有失败，两个
+真 bug：①WEB_MAXSCRIPTS 8→16，sri.html 10 个
+脚本主内联脚本被 cap 丢弃、整模式永不通过；
+per-script 数组（snapshot/state/TLS jobs）全
+按 cap 缩放。②新样式表条目 ei=-1 未回填，
+g_sri_link_ei=-1 使 link node 永不绑定，
+load/error 事件丢失（颜色腿全对、事件腿全
+挂）；创建分支先 ei=g_web_nextcss_tab++ 再取
+条目。
+
+验证：BUILD_UI rc=0，Image 43,562,312 B，MD5
+`5f7a90608647affa898cc55baac7d071`（VM 重启后
+重建一致）；sri rc=0（sri.html 15 腿、cross
+5 腿、style 4 腿、style2 4 腿、7 wire/22 行，
+全绿盒）；style rc=0；csp 两跑 nav -1 轮换页
+环境瞬断（handler2/handler3，与历步同型），
+第三跑被 VM 重启打断未确认，不冒充 PASS。
+三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`、run-shell
+与 logs/s8-full-serial.log diff 零、font MD5
+`ce9d3ff55674695d9c436a55e7111f0c`。工具链 VM
+重启丢失，清华源恢复对版 QEMU 8.2.2/gcc
+13.3.0/dtc 1.7.0 并还原源行。验证视频
+hidden_files/videos/sri-s2.mp4（16 帧 16.0 s，
+540×1200，脚本 record_sri_s2.py 同目录；末帧
+目检 SRI Style Cross 绿盒+3 腿 ok+done=ok）。
+
+**残余明标**：CSS 背景图/PWA·通知图标仍
+no-cors（ORIGIN-S3 残余未动）；WEB_MAXEXTCSS
+仍 3、WEB_MAXIMG 仍 8，同类 cap 未扩；
+tls_root_ca.h 既有修改未纳入。
+**浏览器面：sri 模式销账。**
