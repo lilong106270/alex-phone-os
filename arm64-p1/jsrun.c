@@ -10727,10 +10727,88 @@ static JSValue js_el_srcset_get(JSContext *ctx,
 {
     return js_el_img_attr_get(ctx, t, "srcset");
 }
+/* DYNLOAD-S5: link as/imageSrcset/imageSizes (and
+   sizes) reflection; assignment fetches via the
+   dom_set_attr hook */
+static JSValue js_el_link_attr_get(JSContext *ctx,
+                                   JSValueConst t,
+                                   const char *name)
+{
+    int node = js_el_node(ctx, t);
+    char tag[24];
+    static char buf[1024];
+    if (node < 0)
+        return JS_UNDEFINED;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "link"))
+        return JS_UNDEFINED;
+    if (dom_get_attr(node, name, buf,
+                     (int)sizeof buf) < 0)
+        buf[0] = 0;
+    return JS_NewString(ctx, buf);
+}
+static JSValue js_el_link_attr_set(JSContext *ctx,
+                                   JSValueConst t,
+                                   JSValueConst a,
+                                   const char *name)
+{
+    int node = js_el_node(ctx, t);
+    char tag[24];
+    const char *v;
+    if (node < 0)
+        return JS_DupValue(ctx, a);
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "link"))
+        return JS_DupValue(ctx, a);
+    v = JS_ToCString(ctx, a);
+    if (v) {
+        dom_set_attr(node, name, v);
+        JS_FreeCString(ctx, v);
+    }
+    return JS_DupValue(ctx, a);
+}
+static JSValue js_el_as_get(JSContext *ctx,
+                            JSValueConst t)
+{
+    return js_el_link_attr_get(ctx, t, "as");
+}
+static JSValue js_el_as_set(JSContext *ctx,
+                            JSValueConst t,
+                            JSValueConst a)
+{
+    return js_el_link_attr_set(ctx, t, a, "as");
+}
+static JSValue js_el_imagesrcset_get(JSContext *ctx,
+                                     JSValueConst t)
+{
+    return js_el_link_attr_get(ctx, t, "imagesrcset");
+}
+static JSValue js_el_imagesrcset_set(JSContext *ctx,
+                                     JSValueConst t,
+                                     JSValueConst a)
+{
+    return js_el_link_attr_set(ctx, t, a,
+                               "imagesrcset");
+}
+static JSValue js_el_imagesizes_get(JSContext *ctx,
+                                    JSValueConst t)
+{
+    return js_el_link_attr_get(ctx, t, "imagesizes");
+}
+static JSValue js_el_imagesizes_set(JSContext *ctx,
+                                    JSValueConst t,
+                                    JSValueConst a)
+{
+    return js_el_link_attr_set(ctx, t, a,
+                               "imagesizes");
+}
 static JSValue js_el_sizes_get(JSContext *ctx,
                                JSValueConst t)
 {
-    return js_el_img_attr_get(ctx, t, "sizes");
+    JSValue v = js_el_img_attr_get(ctx, t, "sizes");
+    if (!JS_IsUndefined(v))
+        return v;
+    return js_el_link_attr_get(ctx, t, "sizes");
 }
 static JSValue js_el_img_attr_set(JSContext *ctx,
                                   JSValueConst t,
@@ -10762,6 +10840,14 @@ static JSValue js_el_sizes_set(JSContext *ctx,
                                JSValueConst t,
                                JSValueConst a)
 {
+    int node = js_el_node(ctx, t);
+    char tag[24];
+    if (node >= 0) {
+        dom_tag_name(node, tag, (int)sizeof tag);
+        if (!strcmp(tag, "link"))
+            return js_el_link_attr_set(ctx, t, a,
+                                       "sizes");
+    }
     return js_el_img_attr_set(ctx, t, a, "sizes");
 }
 static int js_el_tag_is(JSContext *ctx, JSValueConst t,
@@ -11028,6 +11114,14 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
                    js_el_srcset_set),
     JS_CGETSET_DEF("sizes", js_el_sizes_get,
                    js_el_sizes_set),
+    /* DYNLOAD-S5 */
+    JS_CGETSET_DEF("as", js_el_as_get, js_el_as_set),
+    JS_CGETSET_DEF("imageSrcset",
+                   js_el_imagesrcset_get,
+                   js_el_imagesrcset_set),
+    JS_CGETSET_DEF("imageSizes",
+                   js_el_imagesizes_get,
+                   js_el_imagesizes_set),
     JS_CGETSET_DEF("currentSrc",
                    js_el_current_src_get,
                    js_noop_set),

@@ -4602,3 +4602,86 @@ cap WEB_MAXIMG 8 与 parser 共用未扩；https picture
 选中未单独夹具腿（TLS 单 job 同构 parser 路径）；
 tls_root_ca.h 既有修改未纳入。
 **浏览器面：picture/source srcset 选择销账。**
+
+## DYNLOAD-S5（2027-01-02，本地 wgate-s1）
+
+link rel=preload/modulepreload/icon 抓取落地，销
+DYNLOAD-S2/S4「link preload/modulepreload/icon 动态
+抓取无路径」残余（parser 亦无路径，一并补）。判定：
+CSS 背景图不同构——background-image:url() 在 CSS
+声明层根本未解析、无抓取/绘制路径（只有 paint()/
+颜色），CORS 改造无从附着，留作 CSS 图片层独立步；
+本步只做 link 三类。rel 按 token 精确匹配
+（shortcut icon/apple-touch-icon 认 icon 类）。
+`as`→dest/CSP 映射：script→script/script-src、
+style→style/style-src、image→image/img-src、
+font→font/font-src 且默认 CORS anonymous、
+fetch→empty/connect-src、document→document/
+default-src、worker→worker/worker-src、
+audio/video/track→同名 dest/media-src、
+object/embed→同名 dest/object-src、
+manifest→manifest/manifest-src；modulepreload=
+dest script/script-src 默认 anonymous；icon=
+dest image/img-src。缺失/无效 `as` 永不抓取、
+error 落定；media 不适用注册 state 3 不抓无事件
+（stylesheet 形）；preload as=image 的
+imagesrcset/imagesizes 走 DYNLOAD-S3 选择器
+（href 作 src 回退）。parser 注册表 web_preloads
+（cap 16 parser+动态共用，超限 error），子资源
+阶段在外链样式后、图片/脚本前抓取；动态插入/
+innerHTML/href/rel/as/imagesrcset/imagesizes/
+media/type 属性赋值与 removeAttribute 经
+DYNLOAD-S2 队列 kind=3 入同一表同一抓取器，
+分离 link 不抓、插入后抓，移动 parser link 去重
+不重抓。闸口同构既有子资源（映射指令 CSP+link
+nonce、PNA、crossorigin CORS 含 font/module
+默认 anonymous、COOP/COEP CORP、SRI、cookie
+抑制、Fetch Metadata dest 按映射）；同
+kind+url+dest+cors+integrity 已落定条目复用结果
+不二次上 wire。预载 script/style 不执行/不应用。
+引擎无 HTTP 缓存：body 抓后丢弃、真实使用时
+重抓（明标，抓取/闸口/load-error 事件为可观察
+契约）。icon 成功抓取后 PNG 解码为页面 favicon
+（32×32 记录、地址栏绘制，最新成功 icon 胜出故
+动态换 icon 即更新；非 PNG 格式只抓取记录不
+解码，明标），tab 快照带注册表+favicon。
+反射补齐 link as/imageSrcset/imageSizes/sizes。
+
+验证：BUILD_UI rc=0，Image 43,596,776 B，MD5
+`3edf5a2ce53097a486d0bee735972c50`（门禁后重建
+一致）。dynload 模式 rc=0（S1–S4 十二页照旧 +
+S5 三页 32 腿：parser preload script/style 不
+执行不应用、image/font/fetch/imagesrcset 选
+400、无效 as error、media skip 无事件、
+modulepreload 不执行、icon、跨源 anon/no-cors、
+404；动态 basic/href 后设/rel 后设/icon+href
+换图/innerHTML/分离后插入/modulepreload 跨源/
+as 变更；CSP 逐指令映射跨源 script/style/
+image/font/fetch/module/icon 全挡 parser+动态、
+同源过；65 wire 检查含 dest/mode/Origin 逐
+映射、未选候选与被挡/无效/media-skip 无 wire）。
+首跑两条 wire 期望写错（同源 cors 模式不带
+Origin，引擎行为正确），修正期望后整过，非环境
+瞬断。回归 sri rc=0。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`（16,520 B）、
+run-shell 与 logs/s8-full-serial.log diff 零、
+font MD5 `ce9d3ff55674695d9c436a55e7111f0c`；无
+QEMU 残留。验证视频
+hidden_files/videos/dynload-s5.mp4（10 帧 10.0 s，
+540×1200，脚本 record_dynload_s5.py 同目录；末帧
+目检 DYN5 CSP 绿盒+CSP 十一腿 ok+done=ok，
+parser/动态 icon 帧地址栏 favicon 实证）。录制
+中途 VM 重启丢工具链，清华源恢复对版 QEMU
+8.2.2/gcc 13.3.0/dtc 1.7.0 并还原源行。
+
+**残余明标**：无 HTTP 缓存，preload 真实使用
+重抓（double fetch）；icon 仅 PNG 解码显示
+（ico/svg 只抓取记录）、sizes 多 icon 不做最优
+选择（最新成功胜出）；fetchpriority/type 协商
+不 honoured；as=document 映射 default-src 为
+子集口径；CSS 背景图 url() 无解析/抓取/绘制
+路径、PWA·通知图标仍 no-cors（既有）；img cap
+WEB_MAXIMG 8 与 parser 共用未扩；https preload
+未单独夹具腿（TLS 单 job 同构）；tls_root_ca.h
+既有修改未纳入。
+**浏览器面：link preload/modulepreload/icon 销账。**

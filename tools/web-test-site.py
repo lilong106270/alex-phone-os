@@ -52457,6 +52457,404 @@ var iv = setInterval(function () {
 </html>
 """
 
+
+# DYNLOAD-S5: <link rel=preload/modulepreload/icon>.
+# Every target has its own endpoint so the wire log
+# proves dest/mode/origin per `as` mapping and that
+# invalid-as / media-skip / CSP-blocked targets never
+# hit the wire. Preloaded script/style must NOT
+# execute/apply (flag/box legs).
+for _name in ("pimg", "is400", "is1200", "icon",
+              "ximg", "missing", "bogus", "mediaskip",
+              "dynimg", "dynhref", "dynrel", "dynicon",
+              "dynicon2", "dyninner", "dyndetach",
+              "dynmod", "dynasimg", "dynasscript",
+              "cspsameimg", "cspdynsame", "cspdyncross"):
+    DYN_SUB[f"/dyn-s5-{_name}.png"] = (DEMO_PNG,
+                                       "image/png")
+DYN_SUB.update({
+    "/dyn-s5-pscript.js": (
+        b"window.__s5PreScript = 1;\n",
+        "application/javascript"),
+    "/dyn-s5-pstyle.css": (
+        b"#s5box { background-color: "
+        b"rgb(0, 200, 0); }\n", "text/css"),
+    "/dyn-s5-font.woff2": (b"wOF2dynload5font",
+                           "font/woff2"),
+    "/dyn-s5-fetch.json": (b'{"s5":1}\n',
+                           "application/json"),
+    "/dyn-s5-mod.js": (
+        b"window.__s5Mod = 1;\n",
+        "application/javascript"),
+    "/dyn-s5-xscript.js": (
+        b"window.__s5XScript = 1;\n",
+        "application/javascript"),
+    "/dyn-s5-cspsamescript.js": (
+        b"window.__s5CspSame = 1;\n",
+        "application/javascript"),
+    "/dyn-s5-cspxscript.js": (
+        b"window.__s5CspX = 1;\n",
+        "application/javascript"),
+    "/dyn-s5-cspxstyle.css": (
+        b"#s5box { background-color: "
+        b"rgb(0, 200, 0); }\n", "text/css"),
+    "/dyn-s5-cspxfont.woff2": (b"wOF2dynload5xfont",
+                               "font/woff2"),
+    "/dyn-s5-cspxfetch.json": (b'{"s5x":1}\n',
+                               "application/json"),
+    "/dyn-s5-cspxmod.js": (
+        b"window.__s5CspMod = 1;\n",
+        "application/javascript"),
+    "/dyn-s5-cspxicon.png": (DEMO_PNG, "image/png"),
+    "/dyn-s5-cspximg.png": (DEMO_PNG, "image/png"),
+})
+
+DYN5_PAGE = DYN_HEAD + """<title>DYN5 Fixture</title>
+<style>#s5box { width: 200px; height: 60px;
+  background-color: rgb(200, 0, 0); }</style>
+<link id="pscript" rel="preload" as="script"
+  href="/dyn-s5-pscript.js">
+<link id="pstyle" rel="preload" as="style"
+  href="/dyn-s5-pstyle.css">
+<link id="pimg" rel="preload" as="image"
+  href="/dyn-s5-pimg.png">
+<link id="pfont" rel="preload" as="font"
+  href="/dyn-s5-font.woff2">
+<link id="pfetch" rel="preload" as="fetch"
+  href="/dyn-s5-fetch.json">
+<link id="pimagesrc" rel="preload" as="image"
+  imagesizes="300px"
+  imagesrcset="/dyn-s5-is400.png 400w, /dyn-s5-is1200.png 1200w">
+<link id="pbogus" rel="preload" as="bogus"
+  href="/dyn-s5-bogus.png">
+<link id="pmedia" rel="preload" as="image"
+  media="(max-width: 600px)"
+  href="/dyn-s5-mediaskip.png">
+<link id="pmod" rel="modulepreload"
+  href="/dyn-s5-mod.js">
+<link id="picon" rel="icon" href="/dyn-s5-icon.png">
+<link id="pximg" rel="preload" as="image"
+  crossorigin="anonymous"
+  href="http://localhost:8130/dyn-s5-ximg.png">
+<link id="pxscript" rel="preload" as="script"
+  href="http://localhost:8130/dyn-s5-xscript.js">
+<link id="pmissing" rel="preload" as="image"
+  href="/dyn-s5-missing404.png">
+</head>
+<body>
+<h1>DYN5 Fixture</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<div id="s5box"></div>
+<script>
+""" + DYN_COMMON + """
+var ev = {};
+function arm(id) {
+  var el = document.getElementById(id);
+  el.addEventListener("load", function () {
+    ev[id] = "load";
+  });
+  el.addEventListener("error", function () {
+    ev[id] = "error";
+  });
+  return el;
+}
+var ids = ["pscript", "pstyle", "pimg", "pfont",
+           "pfetch", "pimagesrc", "pbogus", "pmod",
+           "picon", "pximg", "pxscript", "pmissing"];
+var els = {};
+for (var k = 0; k < ids.length; k++)
+  els[ids[k]] = arm(ids[k]);
+arm("pmedia");
+var tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  var settled = true;
+  for (var k = 0; k < ids.length; k++)
+    if (!ev[ids[k]]) settled = false;
+  if (!settled && tries < 80) return;
+  clearInterval(iv);
+  ok = leg("parser-preload-script",
+           ev.pscript === "load" &&
+           !window.__s5PreScript &&
+           els.pscript.as === "script",
+           "ev=" + ev.pscript) && ok;
+  var bg = getComputedStyle(
+    document.getElementById("s5box")).backgroundColor;
+  ok = leg("parser-preload-style-not-applied",
+           ev.pstyle === "load" &&
+           bg.indexOf("200, 0, 0") >= 0,
+           "ev=" + ev.pstyle + " bg=" + bg) && ok;
+  ok = leg("parser-preload-image",
+           ev.pimg === "load", "ev=" + ev.pimg) && ok;
+  ok = leg("parser-preload-font",
+           ev.pfont === "load" &&
+           els.pfont.as === "font",
+           "ev=" + ev.pfont) && ok;
+  ok = leg("parser-preload-fetch",
+           ev.pfetch === "load",
+           "ev=" + ev.pfetch) && ok;
+  ok = leg("parser-preload-imagesrcset",
+           ev.pimagesrc === "load" &&
+           els.pimagesrc.imageSizes === "300px" &&
+           els.pimagesrc.imageSrcset.indexOf(
+             "is400") >= 0,
+           "ev=" + ev.pimagesrc) && ok;
+  ok = leg("parser-preload-invalid-as",
+           ev.pbogus === "error",
+           "ev=" + ev.pbogus) && ok;
+  ok = leg("parser-preload-media-skip",
+           !ev.pmedia, "ev=" + ev.pmedia) && ok;
+  ok = leg("parser-modulepreload",
+           ev.pmod === "load" && !window.__s5Mod,
+           "ev=" + ev.pmod) && ok;
+  ok = leg("parser-icon", ev.picon === "load" &&
+           els.picon.rel === "icon",
+           "ev=" + ev.picon) && ok;
+  ok = leg("parser-cross-anon-image",
+           ev.pximg === "load",
+           "ev=" + ev.pximg) && ok;
+  ok = leg("parser-cross-nocors-script",
+           ev.pxscript === "load" &&
+           !window.__s5XScript,
+           "ev=" + ev.pxscript) && ok;
+  ok = leg("parser-preload-404",
+           ev.pmissing === "error",
+           "ev=" + ev.pmissing) && ok;
+  finish();
+}, 250);
+</script>
+</body>
+</html>
+"""
+
+DYN5_DYN_PAGE = DYN_HEAD + """<title>DYN5 Dyn</title>
+</head>
+<body>
+<h1>DYN5 Dyn</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<div id="holder"></div>
+<script>
+""" + DYN_COMMON + """
+var loads = {}, errs = {};
+function arm(s, id) {
+  s.addEventListener("load", function () {
+    loads[id] = (loads[id] || 0) + 1;
+  });
+  s.addEventListener("error", function () {
+    errs[id] = (errs[id] || 0) + 1;
+  });
+  return s;
+}
+function mkl() { return document.createElement("link"); }
+/* basic dynamic preload image */
+var l1 = arm(mkl(), "basic");
+l1.rel = "preload"; l1.as = "image";
+l1.href = "/dyn-s5-dynimg.png";
+document.head.appendChild(l1);
+/* href after append */
+var l2 = arm(mkl(), "href");
+l2.rel = "preload"; l2.as = "image";
+document.head.appendChild(l2);
+l2.href = "/dyn-s5-dynhref.png";
+/* rel after append (href+as first: no fetch yet) */
+var l3 = arm(mkl(), "rel");
+l3.as = "image";
+l3.href = "/dyn-s5-dynrel.png";
+document.head.appendChild(l3);
+var relBefore = loads.rel;
+l3.rel = "preload";
+/* dynamic icon, then href change updates it */
+var l4 = arm(mkl(), "icon");
+l4.rel = "icon";
+l4.href = "/dyn-s5-dynicon.png";
+document.head.appendChild(l4);
+/* innerHTML preload link */
+var holder = document.getElementById("holder");
+holder.innerHTML = "<link id='s5inner' " +
+  "rel='preload' as='image' " +
+  "href='/dyn-s5-dyninner.png'>";
+var l5 = arm(document.getElementById("s5inner"),
+             "inner");
+/* detached: no fetch until appended */
+var l6 = arm(mkl(), "detach");
+l6.rel = "preload"; l6.as = "image";
+l6.href = "/dyn-s5-dyndetach.png";
+/* dynamic modulepreload cross-origin */
+var l7 = arm(mkl(), "mod");
+l7.rel = "modulepreload";
+l7.href = "http://localhost:8130/dyn-s5-dynmod.js";
+document.head.appendChild(l7);
+/* as change: image preload, then as=script + href */
+var l8 = arm(mkl(), "aschange");
+l8.rel = "preload"; l8.as = "image";
+l8.href = "/dyn-s5-dynasimg.png";
+document.head.appendChild(l8);
+var stage = 0, tries = 0, detachBefore = -1;
+var iv = setInterval(function () {
+  tries++;
+  if (stage === 0) {
+    var settled = loads.basic && loads.href &&
+      loads.rel && loads.icon && loads.inner &&
+      loads.mod && loads.aschange;
+    if (!settled && tries < 80) return;
+    stage = 1;
+    detachBefore = loads.detach || 0;
+    document.head.appendChild(l6);
+    l4.href = "/dyn-s5-dynicon2.png";
+    l8.as = "script";
+    l8.href = "/dyn-s5-dynasscript.js";
+    return;
+  }
+  if (!(loads.detach && loads.icon >= 2 &&
+        loads.aschange >= 2) && tries < 160) return;
+  clearInterval(iv);
+  ok = leg("dyn-preload-basic",
+           loads.basic === 1 && l1.as === "image",
+           "loads=" + loads.basic) && ok;
+  ok = leg("dyn-href-after-append",
+           loads.href === 1,
+           "loads=" + loads.href) && ok;
+  ok = leg("dyn-rel-after-append",
+           !relBefore && loads.rel === 1,
+           "before=" + relBefore +
+           " loads=" + loads.rel) && ok;
+  ok = leg("dyn-icon-href-change",
+           loads.icon === 2,
+           "loads=" + loads.icon) && ok;
+  ok = leg("dyn-innerhtml-preload",
+           loads.inner === 1,
+           "loads=" + loads.inner) && ok;
+  ok = leg("dyn-detached-then-append",
+           detachBefore === 0 && loads.detach === 1,
+           "before=" + detachBefore +
+           " loads=" + loads.detach) && ok;
+  ok = leg("dyn-modulepreload-cross",
+           loads.mod === 1, "loads=" + loads.mod) && ok;
+  ok = leg("dyn-as-change",
+           loads.aschange >= 2 &&
+           l8.as === "script",
+           "loads=" + loads.aschange) && ok;
+  finish();
+}, 250);
+</script>
+</body>
+</html>
+"""
+DYN_SUB["/dyn-s5-dynmod.js"] = (
+    b"window.__s5DynMod = 1;\n",
+    "application/javascript")
+DYN_SUB["/dyn-s5-dynasscript.js"] = (
+    b"window.__s5DynAs = 1;\n",
+    "application/javascript")
+
+# CSP per-directive mapping: each cross-origin preload
+# kind is blocked by its own directive pre-wire, the
+# same-origin script/image counterparts load.
+DYN5_CSP_PAGE = DYN_HEAD + """<title>DYN5 CSP</title>
+<link id="samescript" rel="preload" as="script"
+  href="/dyn-s5-cspsamescript.js">
+<link id="xscript" rel="preload" as="script"
+  href="http://localhost:8130/dyn-s5-cspxscript.js">
+<link id="xstyle" rel="preload" as="style"
+  href="http://localhost:8130/dyn-s5-cspxstyle.css">
+<link id="ximg" rel="preload" as="image"
+  href="http://localhost:8130/dyn-s5-cspximg.png">
+<link id="xfont" rel="preload" as="font"
+  href="http://localhost:8130/dyn-s5-cspxfont.woff2">
+<link id="xfetch" rel="preload" as="fetch"
+  href="http://localhost:8130/dyn-s5-cspxfetch.json">
+<link id="xmod" rel="modulepreload"
+  href="http://localhost:8130/dyn-s5-cspxmod.js">
+<link id="xicon" rel="icon"
+  href="http://localhost:8130/dyn-s5-cspxicon.png">
+<link id="sameimg" rel="preload" as="image"
+  href="/dyn-s5-cspsameimg.png">
+</head>
+<body>
+<h1>DYN5 CSP</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<script nonce="csp5">
+""" + DYN_COMMON + """
+var ev = {};
+function armEl(el, id) {
+  el.addEventListener("load", function () {
+    ev[id] = "load";
+  });
+  el.addEventListener("error", function () {
+    ev[id] = "error";
+  });
+  return el;
+}
+var ids = ["samescript", "xscript", "xstyle", "ximg",
+           "xfont", "xfetch", "xmod", "xicon",
+           "sameimg"];
+for (var k = 0; k < ids.length; k++)
+  armEl(document.getElementById(ids[k]), ids[k]);
+/* dynamic same/cross image preload */
+function mkdyn(href, id) {
+  var l = document.createElement("link");
+  l.rel = "preload"; l.as = "image";
+  armEl(l, id);
+  l.href = href;
+  document.head.appendChild(l);
+  return l;
+}
+mkdyn("/dyn-s5-cspdynsame.png", "dynsame");
+mkdyn("http://localhost:8130/dyn-s5-cspdyn" +
+      "cross.png", "dyncross");
+var all = ids.concat(["dynsame", "dyncross"]);
+var tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  var settled = true;
+  for (var k = 0; k < all.length; k++)
+    if (!ev[all[k]]) settled = false;
+  if (!settled && tries < 80) return;
+  clearInterval(iv);
+  ok = leg("csp-same-script",
+           ev.samescript === "load" &&
+           !window.__s5CspSame,
+           "ev=" + ev.samescript) && ok;
+  ok = leg("csp-cross-script-block",
+           ev.xscript === "error" &&
+           !window.__s5CspX, "ev=" + ev.xscript) && ok;
+  ok = leg("csp-cross-style-block",
+           ev.xstyle === "error",
+           "ev=" + ev.xstyle) && ok;
+  ok = leg("csp-cross-image-block",
+           ev.ximg === "error", "ev=" + ev.ximg) && ok;
+  ok = leg("csp-cross-font-block",
+           ev.xfont === "error",
+           "ev=" + ev.xfont) && ok;
+  ok = leg("csp-cross-fetch-block",
+           ev.xfetch === "error",
+           "ev=" + ev.xfetch) && ok;
+  ok = leg("csp-cross-module-block",
+           ev.xmod === "error" && !window.__s5CspMod,
+           "ev=" + ev.xmod) && ok;
+  ok = leg("csp-cross-icon-block",
+           ev.xicon === "error",
+           "ev=" + ev.xicon) && ok;
+  ok = leg("csp-same-image",
+           ev.sameimg === "load",
+           "ev=" + ev.sameimg) && ok;
+  ok = leg("csp-dyn-same-image",
+           ev.dynsame === "load",
+           "ev=" + ev.dynsame) && ok;
+  ok = leg("csp-dyn-cross-image-block",
+           ev.dyncross === "error",
+           "ev=" + ev.dyncross) && ok;
+  finish();
+}, 250);
+</script>
+</body>
+</html>
+"""
+
+
 # WGATE-S1 fixtures: worker/SW realm fetch gate.
 # The page lives on http://127.0.0.1:8130, cross-origin
 # targets on http://localhost:8130 (the CORS-S1 dual
@@ -55546,6 +55944,13 @@ ROUTE_HEADERS = {
          "script-src 'nonce-csp4'; img-src 'self'; "
          "style-src 'unsafe-inline' 'self'"),
     ],
+    "/dynload5-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-csp5' 'self'; "
+         "style-src 'unsafe-inline' 'self'; "
+         "img-src 'self'; font-src 'self'; "
+         "connect-src 'self'"),
+    ],
     "/permpol.html": [
         ("Permissions-Policy",
          "camera=(), microphone=(self), "
@@ -55748,6 +56153,9 @@ ROUTES = {
     "/dynload4.html": (200, DYN4_PAGE),
     "/dynload4-dyn.html": (200, DYN4_DYN_PAGE),
     "/dynload4-csp.html": (200, DYN4_CSP_PAGE),
+    "/dynload5.html": (200, DYN5_PAGE),
+    "/dynload5-dyn.html": (200, DYN5_DYN_PAGE),
+    "/dynload5-csp.html": (200, DYN5_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),

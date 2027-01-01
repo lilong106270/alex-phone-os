@@ -54899,6 +54899,15 @@ def main_dynload():
     / removed, picture innerHTML, cross-anon source.
     /dynload4-csp.html (img-src 'self'): selected
     cross-origin source blocked, same loads.
+    /dynload5.html: parser preload as=script/style/
+    image/font/fetch/imagesrcset, invalid-as error,
+    media skip, modulepreload, icon, cross anon /
+    no-cors, 404. /dynload5-dyn.html: dynamic preload
+    basic/href-after/rel-after/icon+href-change/
+    innerHTML/detached/modulepreload-cross/as-change.
+    /dynload5-csp.html: per-directive CSP mapping,
+    cross script/style/image/font/fetch/module/icon
+    blocked pre-wire, same loads.
     Wire: WEBTEST DYN lines (mode/dest/origin/host);
     blocked/inert/unselected targets must have no
     wire hit.
@@ -55117,6 +55126,37 @@ def main_dynload():
              serial=("UI JS dynsub img blocked url="
                      "http://localhost:8130"
                      "/dyn-s4-cspdyncross1.png",))
+        # DYNLOAD-S5: preload/modulepreload/icon
+        page("127.0.0.1:8130/dynload5.html",
+             "DYN5 Fixture", "parallel-dynload5-page",
+             serial=("UI WEB preload kind=preload "
+                     "as=script dest=script url="
+                     "http://127.0.0.1:8130"
+                     "/dyn-s5-pscript.js status=200",
+                     "UI WEB favicon url="
+                     "http://127.0.0.1:8130"
+                     "/dyn-s5-icon.png ok=1"))
+        page("127.0.0.1:8130/dynload5-dyn.html",
+             "DYN5 Dyn", "parallel-dynload5-dyn",
+             serial=("UI JS dynsub preload kind=icon "
+                     "dest=image url="
+                     "http://127.0.0.1:8130"
+                     "/dyn-s5-dynicon2.png status=200 "
+                     "result=ok",
+                     "UI WEB favicon url="
+                     "http://127.0.0.1:8130"
+                     "/dyn-s5-dynicon2.png ok=1"))
+        page("127.0.0.1:8130/dynload5-csp.html",
+             "DYN5 CSP", "parallel-dynload5-csp",
+             serial=("UI WEB preload kind=preload "
+                     "as=font dest=font url="
+                     "http://localhost:8130"
+                     "/dyn-s5-cspxfont.woff2 status=0",
+                     "UI JS dynsub preload kind=preload "
+                     "dest=image url="
+                     "http://localhost:8130"
+                     "/dyn-s5-cspdyncross.png "
+                     "status=0 result=fail"))
 
         time.sleep(1)
         try:
@@ -55323,6 +55363,84 @@ def main_dynload():
              absent("/dyn-s4-cspdyncross1.png") and
              absent("/dyn-s4-cspcrossfb.png") and
              absent("/dyn-s4-cspdyncrossfb.png")),
+            # DYNLOAD-S5 wire legs: dest/mode/origin
+            # per `as` mapping; invalid-as, media-skip
+            # and CSP-blocked targets never on wire
+            ("s5 parser preload script dest=script",
+             has("/dyn-s5-pscript.js", dest="script",
+                 mode="no-cors", origin="-",
+                 host="127.0.0.1:8130")),
+            ("s5 parser preload style dest=style",
+             has("/dyn-s5-pstyle.css", dest="style",
+                 mode="no-cors")),
+            ("s5 parser preload image dest=image",
+             has("/dyn-s5-pimg.png", dest="image",
+                 mode="no-cors")),
+            ("s5 parser preload font dest=font cors",
+             has("/dyn-s5-font.woff2", dest="font",
+                 mode="cors", origin="-",
+                 host="127.0.0.1:8130")),
+            ("s5 parser preload fetch dest=empty",
+             has("/dyn-s5-fetch.json", dest="empty",
+                 mode="no-cors")),
+            ("s5 parser imagesrcset selected 400",
+             has("/dyn-s5-is400.png", dest="image") and
+             absent("/dyn-s5-is1200.png")),
+            ("s5 parser invalid as no wire",
+             absent("/dyn-s5-bogus.png")),
+            ("s5 parser media skip no wire",
+             absent("/dyn-s5-mediaskip.png")),
+            ("s5 parser modulepreload dest=script cors",
+             has("/dyn-s5-mod.js", dest="script",
+                 mode="cors", origin="-",
+                 host="127.0.0.1:8130")),
+            ("s5 parser icon dest=image",
+             has("/dyn-s5-icon.png", dest="image",
+                 mode="no-cors")),
+            ("s5 parser cross anon Origin+mode=cors",
+             has("/dyn-s5-ximg.png", dest="image",
+                 mode="cors",
+                 origin="http://127.0.0.1:8130",
+                 host="localhost:8130")),
+            ("s5 parser cross no-cors script",
+             has("/dyn-s5-xscript.js", dest="script",
+                 mode="no-cors", origin="-",
+                 host="localhost:8130")),
+            ("s5 dyn preload basic fetched",
+             has("/dyn-s5-dynimg.png", dest="image") and
+             has("/dyn-s5-dynhref.png") and
+             has("/dyn-s5-dynrel.png")),
+            ("s5 dyn icon + href change fetched",
+             has("/dyn-s5-dynicon.png", dest="image") and
+             has("/dyn-s5-dynicon2.png", dest="image")),
+            ("s5 dyn innerHTML + detached fetched",
+             has("/dyn-s5-dyninner.png") and
+             has("/dyn-s5-dyndetach.png")),
+            ("s5 dyn modulepreload cross cors",
+             has("/dyn-s5-dynmod.js", dest="script",
+                 mode="cors",
+                 origin="http://127.0.0.1:8130",
+                 host="localhost:8130")),
+            ("s5 dyn as change script fetched",
+             has("/dyn-s5-dynasimg.png", dest="image") and
+             has("/dyn-s5-dynasscript.js",
+                 dest="script")),
+            ("s5 csp same script/image fetched",
+             has("/dyn-s5-cspsamescript.js",
+                 dest="script") and
+             has("/dyn-s5-cspsameimg.png",
+                 dest="image") and
+             has("/dyn-s5-cspdynsame.png",
+                 dest="image")),
+            ("s5 csp cross all blocked no wire",
+             absent("/dyn-s5-cspxscript.js") and
+             absent("/dyn-s5-cspxstyle.css") and
+             absent("/dyn-s5-cspximg.png") and
+             absent("/dyn-s5-cspxfont.woff2") and
+             absent("/dyn-s5-cspxfetch.json") and
+             absent("/dyn-s5-cspxmod.js") and
+             absent("/dyn-s5-cspxicon.png") and
+             absent("/dyn-s5-cspdyncross.png")),
         ]
         wire_fails = []
         if not recs:
