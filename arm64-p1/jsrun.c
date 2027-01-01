@@ -10644,8 +10644,19 @@ static JSValue js_el_crossorigin_get(JSContext *ctx,
     if (dom_get_attr(node, "crossorigin", buf,
                      (int)sizeof buf) < 0)
         return JS_NULL;
-    if (strcmp(buf, "use-credentials") == 0)
-        return JS_NewString(ctx, "use-credentials");
+    {
+        const char *want = "use-credentials";
+        int i2, same = 1;
+        for (i2 = 0; want[i2]; i2++) {
+            char c2 = buf[i2];
+            if (c2 >= 'A' && c2 <= 'Z')
+                c2 = (char)(c2 - 'A' + 'a');
+            if (c2 != want[i2]) { same = 0; break; }
+        }
+        if (same && !buf[i2])
+            return JS_NewString(ctx,
+                                "use-credentials");
+    }
     return JS_NewString(ctx, "anonymous");
 }
 static JSValue js_el_crossorigin_set(JSContext *ctx,

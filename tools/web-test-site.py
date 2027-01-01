@@ -52501,6 +52501,221 @@ console.log("ORIGIN2 done=ok");
 </script></body></html>
 """
 
+# ORIGIN-S3: img/media/poster crossorigin.  The setup
+# page plants one cookie per host (cross via a
+# use-credentials img, same via a plain img); the img
+# page then runs 8 cross-origin legs, the same page
+# 3 same-origin legs, and two media pages cover
+# audio/video/source/poster.  Wire evidence is the
+# WEBTEST ORIGIN3 log line (Origin/Host/cookie
+# names/Sec-Fetch-Mode/Dest).
+_O3_HEAD = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>{title}</title><style>
+body {{ font-family: sans-serif; margin: 0; }}
+h1 {{ font-size: 40px; height: 60px; margin: 0;
+     background-color: rgb(60, 60, 60);
+     color: rgb(255,255,255); }}
+#ok {{ width: 240px; height: 80px;
+      background-color: rgb(200, 0, 0); }}
+#ok.good {{ background-color: rgb(0, 200, 0); }}
+#log {{ font-size: 30px; }}
+img {{ width: 60px; height: 60px; }}
+</style></head><body>
+<h1>{title}</h1>
+<div id="ok"></div>
+"""
+_O3_IMG_JS = """
+<script>
+var want = WANT;
+var got = {}, settled = 0, allOk = true;
+function leg(name, ok, detail) {
+  console.log("ORIGIN3 " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+Object.keys(want).forEach(function (id) {
+  var el = document.getElementById(id);
+  function done(kind) {
+    if (got[id]) return;
+    got[id] = kind;
+    settled++;
+    allOk = leg(id, kind === want[id],
+                "got=" + kind) && allOk;
+    if (settled === Object.keys(want).length) {
+      if (allOk)
+        document.getElementById("ok").className =
+          "good";
+      document.getElementById("log").textContent =
+        "origin3 img done";
+      console.log("ORIGIN3 done=" +
+                  (allOk ? "ok" : "FAIL"));
+    }
+  }
+  el.addEventListener("load", function () {
+    done("load");
+  });
+  el.addEventListener("error", function () {
+    done("error");
+  });
+});
+console.log("ORIGIN3 ready=ok");
+</script></body></html>
+"""
+ORIGIN3_SETUP_PAGE = (
+    _O3_HEAD.format(title="ORIGIN3 Setup") +
+    '<img id="setcross" crossorigin="use-credentials"'
+    ' src="http://localhost:8130/origin3-img'
+    '?leg=setcookie">\n'
+    '<img id="setsame" src="/origin3-img'
+    '?leg=setcookie-same">\n'
+    '<div id="log">setup</div>\n' +
+    _O3_IMG_JS.replace(
+        "WANT",
+        '{"setcross":"load","setsame":"load"}'))
+ORIGIN3_PAGE = (
+    _O3_HEAD.format(title="ORIGIN3 Img") +
+    '<img id="anon-star" crossorigin="anonymous"'
+    ' src="http://localhost:8130/origin3-img'
+    '?leg=anon-star">\n'
+    '<img id="anon-empty" crossorigin'
+    ' src="http://localhost:8130/origin3-img'
+    '?leg=anon-empty">\n'
+    '<img id="anon-bad" crossorigin="bogus"'
+    ' src="http://localhost:8130/origin3-img'
+    '?leg=anon-bad">\n'
+    '<img id="anon-none" crossorigin="anonymous"'
+    ' src="http://localhost:8130/origin3-img'
+    '?leg=anon-none">\n'
+    '<div id="log">img legs</div>\n' +
+    _O3_IMG_JS.replace(
+        "WANT",
+        '{"anon-star":"load","anon-empty":"load",'
+        '"anon-bad":"load","anon-none":"error"}'))
+# 4+4 split: 8 parallel cross-origin img jobs
+# dropped one connection (status -1, no wire) in
+# the first run; two pages of 4 keep the parallel
+# engine inside its proven envelope.
+ORIGIN3_CRED_PAGE = (
+    _O3_HEAD.format(title="ORIGIN3 Cred") +
+    '<img id="cred-ok" crossorigin="use-credentials"'
+    ' src="http://localhost:8130/origin3-img'
+    '?leg=cred-ok">\n'
+    '<img id="cred-badacac"'
+    ' crossorigin="use-credentials"'
+    ' src="http://localhost:8130/origin3-img'
+    '?leg=cred-badacac">\n'
+    '<img id="cred-star"'
+    ' crossorigin="use-credentials"'
+    ' src="http://localhost:8130/origin3-img'
+    '?leg=cred-star">\n'
+    '<img id="nocors"'
+    ' src="http://localhost:8130/origin3-img'
+    '?leg=nocors">\n'
+    '<div id="log">cred legs</div>\n' +
+    _O3_IMG_JS.replace(
+        "WANT",
+        '{"cred-ok":"load","cred-badacac":"error",'
+        '"cred-star":"error","nocors":"load"}'))
+ORIGIN3_SAME_PAGE = (
+    _O3_HEAD.format(title="ORIGIN3 Same") +
+    '<img id="same-anon" crossorigin="anonymous"'
+    ' src="/origin3-img?leg=same-anon">\n'
+    '<img id="same-cred"'
+    ' crossorigin="use-credentials"'
+    ' src="/origin3-img?leg=same-cred">\n'
+    '<img id="same-nocors"'
+    ' src="/origin3-img?leg=same-nocors">\n'
+    '<div id="log">same legs</div>\n' +
+    _O3_IMG_JS.replace(
+        "WANT",
+        '{"same-anon":"load","same-cred":"load",'
+        '"same-nocors":"load"}'))
+_O3_MEDIA_JS = """
+<script>
+var want = WANT;
+var got = {}, settled = 0, allOk = true;
+function leg(name, ok, detail) {
+  console.log("ORIGIN3 " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+Object.keys(want).forEach(function (id) {
+  var el = document.getElementById(id);
+  function done(kind) {
+    if (got[id]) return;
+    got[id] = kind;
+    settled++;
+    allOk = leg(id, kind === want[id],
+                "got=" + kind) && allOk;
+    if (settled === Object.keys(want).length) {
+      if (allOk)
+        document.getElementById("ok").className =
+          "good";
+      document.getElementById("log").textContent =
+        "origin3 media done";
+      console.log("ORIGIN3 done=" +
+                  (allOk ? "ok" : "FAIL"));
+    }
+  }
+  el.addEventListener("loadedmetadata",
+    function () { done("load"); });
+  el.addEventListener("error",
+    function () { done("error"); });
+});
+console.log("ORIGIN3 ready=ok");
+</script></body></html>
+"""
+ORIGIN3_MEDIA_PAGE = (
+    _O3_HEAD.format(title="ORIGIN3 Media") +
+    '<audio id="audio-anon" crossorigin="anonymous"'
+    ' src="http://localhost:8130/origin3-media'
+    '?leg=audio-anon" controls></audio>\n'
+    '<audio id="audio-cred"'
+    ' crossorigin="use-credentials"'
+    ' src="http://localhost:8130/origin3-media'
+    '?leg=audio-cred" controls></audio>\n'
+    '<audio id="audio-none" crossorigin="anonymous"'
+    ' src="http://localhost:8130/origin3-media'
+    '?leg=audio-none" controls></audio>\n'
+    '<video id="video-cred"'
+    ' crossorigin="use-credentials"'
+    ' src="http://localhost:8130/origin3-media'
+    '?leg=video-cred"'
+    ' poster="http://localhost:8130/origin3-img'
+    '?leg=poster-cred" controls></video>\n'
+    '<div id="log">media legs</div>\n' +
+    _O3_MEDIA_JS.replace(
+        "WANT",
+        '{"audio-anon":"load","audio-cred":"load",'
+        '"audio-none":"error","video-cred":"load"}'))
+ORIGIN3_MEDIA2_PAGE = (
+    _O3_HEAD.format(title="ORIGIN3 Media2") +
+    '<video id="poster-none" crossorigin="anonymous"'
+    ' src="/demo.webm"'
+    ' poster="http://localhost:8130/origin3-img'
+    '?leg=poster-none" controls></video>\n'
+    '<audio id="source-anon" controls>'
+    '<source crossorigin="anonymous"'
+    ' src="http://localhost:8130/origin3-media'
+    '?leg=source-anon"></audio>\n'
+    '<audio id="media-nocors"'
+    ' src="http://localhost:8130/origin3-media'
+    '?leg=media-nocors" controls></audio>\n'
+    '<audio id="media-badacac"'
+    ' crossorigin="use-credentials"'
+    ' src="http://localhost:8130/origin3-media'
+    '?leg=media-badacac" controls></audio>\n'
+    '<div id="log">media2 legs</div>\n' +
+    _O3_MEDIA_JS.replace(
+        "WANT",
+        '{"poster-none":"load","source-anon":"load",'
+        '"media-nocors":"load",'
+        '"media-badacac":"error"}'))
+
+
 WGATE_PAGE = _wgate_page("WGATE Fixture", "WGATE",
                          "/wgate-worker.js", "main")
 WGATE_CSP_PAGE = _wgate_page("WGATE CSP", "WGATECSP",
@@ -54551,6 +54766,12 @@ ROUTES = {
     "/origin2-frame.html": (200, ORIGIN2_FRAME_PAGE),
     "/origin2-worker.js": (200, ORIGIN2_WORKER_JS),
     "/origin2-csp.html": (200, ORIGIN2_CSP_PAGE),
+    "/origin3-setup.html": (200, ORIGIN3_SETUP_PAGE),
+    "/origin3.html": (200, ORIGIN3_PAGE),
+    "/origin3-cred.html": (200, ORIGIN3_CRED_PAGE),
+    "/origin3-same.html": (200, ORIGIN3_SAME_PAGE),
+    "/origin3-media.html": (200, ORIGIN3_MEDIA_PAGE),
+    "/origin3-media2.html": (200, ORIGIN3_MEDIA2_PAGE),
     "/wgate.html": (200, WGATE_PAGE),
     "/wgate-csp.html": (200, WGATE_CSP_PAGE),
     "/wgate-csp2.html": (200, WGATE_IMP_PAGE),
@@ -55318,6 +55539,90 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(out)
 
+    def _origin3(self, path):
+        """ORIGIN-S3: img/media/poster crossorigin
+        fixture.  Every hit logs Origin/Host/cookie
+        names/Sec-Fetch-Mode/Dest (wire evidence);
+        the leg query picks the ACAO/ACAC/Set-Cookie
+        variant.  Media legs serve the tone WAV (the
+        video leg the demo WebM) ignoring Range - a
+        200 whole body is the stream layer's stated
+        no-Range shape."""
+        q = urllib.parse.parse_qs(
+            urllib.parse.urlparse(self.path).query)
+        leg = (q.get("leg") or [""])[0]
+        origin = self.headers.get("Origin") or "-"
+        host = self.headers.get("Host") or "-"
+        raw_cookie = self.headers.get("Cookie") or ""
+        names = ",".join(
+            part.split("=")[0].strip()
+            for part in raw_cookie.split(";")
+            if "=" in part) or "-"
+        mode = self.headers.get("Sec-Fetch-Mode") or "-"
+        dest = self.headers.get("Sec-Fetch-Dest") or "-"
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST ORIGIN3 {self.command} "
+                f"{self.path} origin={origin} "
+                f"host={host} cookie={names} "
+                f"mode={mode} dest={dest}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+        exact = "http://127.0.0.1:8130"
+        hdrs = []
+        if leg in ("anon-star", "anon-bad",
+                   "audio-anon", "source-anon"):
+            hdrs.append(
+                ("Access-Control-Allow-Origin", "*"))
+        elif leg in ("anon-empty", "cred-badacac",
+                     "media-badacac"):
+            hdrs.append(
+                ("Access-Control-Allow-Origin", exact))
+        elif leg in ("setcookie", "cred-ok",
+                     "poster-cred", "audio-cred",
+                     "video-cred"):
+            hdrs.append(
+                ("Access-Control-Allow-Origin", exact))
+            hdrs.append(
+                ("Access-Control-Allow-Credentials",
+                 "true"))
+        elif leg == "cred-star":
+            hdrs.append(
+                ("Access-Control-Allow-Origin", "*"))
+            hdrs.append(
+                ("Access-Control-Allow-Credentials",
+                 "true"))
+        if leg == "setcookie":
+            hdrs.append(("Set-Cookie", "o3=cred; Path=/"))
+        if leg == "setcookie-same":
+            hdrs.append(
+                ("Set-Cookie", "o3same=1; Path=/"))
+        if path == "/origin3-media":
+            if leg == "video-cred":
+                out, ctype = DEMO_WEBM, "video/webm"
+            else:
+                out, ctype = TONE_WAV, "audio/wav"
+        elif path == "/origin3-img":
+            out, ctype = DEMO_PNG, "image/png"
+        else:
+            status, page = ROUTES.get(
+                path, (404, "no such origin3 fixture"))
+            out = page.encode("utf-8")
+            ctype = "text/html; charset=utf-8"
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length",
+                             str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        for k, v in hdrs:
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
     def _origin_echo(self):
         """ORIGIN-S1: echo Origin/Referer/Cookie/Host
         with ACAO * so opaque/cross children can read
@@ -56013,6 +56318,9 @@ class Handler(BaseHTTPRequestHandler):
                     f"user={user}\n")
             with open(LOGPATH, "a") as fh:
                 fh.write(line)
+        if path.startswith("/origin3"):
+            self._origin3(path)
+            return
         if path.startswith("/origin2"):
             self._origin2(path)
             return
