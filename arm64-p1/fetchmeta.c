@@ -584,13 +584,31 @@ int fm_headers(const struct fm_ctx *ctx,
                           "Referer: %s\r\n", ref);
     }
     if (fm_trustworthy(&b) && n < cap) {
+        const char *mode = ctx->mode;
         fm_site_value(ctx, target, site,
                       (int)sizeof site);
+        /* WGATE-S10: an importScripts classic-script
+           fetch derives its mode from each hop's
+           origin relation to the realm, so a redirect
+           crossing the boundary flips same-origin <->
+           no-cors on the wire (the host builders call
+           here per hop, like Site/Referer above).
+           Fetch/XHR modes are the request's own and
+           never flip - mode_hop is armed only by the
+           importScripts callers. */
+        if (ctx->mode_hop && ctx->initiator[0]) {
+            struct fm_url ia;
+            fm_parse_url(ctx->initiator, &ia);
+            if (ia.ok)
+                mode = fm_same_origin(&ia, &b)
+                           ? "same-origin"
+                           : "no-cors";
+        }
         n += snprintf(out + n, (size_t)(cap - n),
                       "Sec-Fetch-Dest: %s\r\n"
                       "Sec-Fetch-Mode: %s\r\n"
                       "Sec-Fetch-Site: %s\r\n",
-                      ctx->dest, ctx->mode, site);
+                      ctx->dest, mode, site);
         if (ctx->user && n < cap &&
             ci_eq(ctx->mode, "navigate"))
             n += snprintf(out + n, (size_t)(cap - n),

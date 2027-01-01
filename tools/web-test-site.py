@@ -51516,6 +51516,30 @@ self.onmessage = function () {
                 t.indexOf("impc=") < 0 &&
                 t.indexOf("corsc=") >= 0,
                 "body=" + t]);
+  /* WGATE-S10: Sec-Fetch-Mode recomputed per
+     redirect hop - same-origin start landing
+     cross-origin, and cross-origin start landing
+     back same-origin (wire log carries the mode
+     of every hop); under the csp2 script-src both
+     starts are CSP-blocked before any wire hit */
+  try {
+    importScripts("/wgate-lib-mode-redir.js");
+    results.push(["import-mode-cross",
+                  self.__impModeCross === 31,
+                  "lib=" + self.__impModeCross]);
+  } catch (e) {
+    results.push(["import-mode-cross-blocked", true,
+                  "err=" + (e && e.name)]);
+  }
+  try {
+    importScripts(X + "/wgate-lib-mode-redir-back.js");
+    results.push(["import-mode-same",
+                  self.__impModeSame === 32,
+                  "lib=" + self.__impModeSame]);
+  } catch (e) {
+    results.push(["import-mode-same-blocked", true,
+                  "err=" + (e && e.name)]);
+  }
   postMessage({ results: results });
   })();
 };
@@ -52540,6 +52564,22 @@ async function main() {
               (okp ? "ok" : "FAIL") + " type=" +
               (pm && pm.type));
   if (!okp) allOk = false;
+  /* WGATE-S10: page-realm Cache add threads the
+     Request's headers through the gate - the
+     custom header owes a preflight and rides the
+     actual GET (echoed into the stored body) */
+  await pc.add(new Request(
+    "http://localhost:8130/cors-pre-cacheadd" +
+    "?page=1",
+    { headers: { "X-Test": "cacheadd3" } }));
+  var hm3 = await pc.match(
+    "http://localhost:8130/cors-pre-cacheadd" +
+    "?page=1");
+  var ht3 = hm3 ? await hm3.text() : "missing";
+  var okh = ht3.indexOf("x-test=cacheadd3") >= 0;
+  console.log("WGATESW sw-cache-add-headers-page=" +
+              (okh ? "ok" : "FAIL") + " " + ht3);
+  if (!okh) allOk = false;
   }
   /* WGATE-S6: page fetch answered with an opaque
      response - no-cors gets the opaque shape even
@@ -52735,6 +52775,60 @@ try {
   addPostRej = e && e.name === "TypeError";
 }
 l("sw-cache-add-post-reject", addPostRej);
+/* WGATE-S10: Cache add/addAll thread the
+   Request's headers/body through the gate - the
+   custom header owes a preflight (wire) and both
+   header and body ride the actual GET, echoed
+   into the stored response */
+try {
+  await oc.add(new Request(
+    X + "/cors-pre-cacheadd",
+    { headers: { "X-Test": "cacheadd1" },
+      body: "cacheadd-body" }));
+  var hm = await oc.match(X + "/cors-pre-cacheadd");
+  var ht = hm ? await hm.text() : "missing";
+  l("sw-cache-add-headers-body",
+    ht.indexOf("x-test=cacheadd1") >= 0 &&
+    ht.indexOf("body=cacheadd-body") >= 0,
+    "body=" + ht);
+} catch (e) {
+  l("sw-cache-add-headers-body", false,
+    "err=" + (e && e.name));
+}
+try {
+  await oc.addAll([new Request(
+    X + "/cors-pre-cacheadd?all=1",
+    { headers: { "X-Test": "cacheadd2" } })]);
+  var hm2 = await oc.match(
+    X + "/cors-pre-cacheadd?all=1");
+  var ht2 = hm2 ? await hm2.text() : "missing";
+  l("sw-cache-addall-headers",
+    ht2.indexOf("x-test=cacheadd2") >= 0,
+    "body=" + ht2);
+} catch (e) {
+  l("sw-cache-addall-headers", false,
+    "err=" + (e && e.name));
+}
+/* WGATE-S10: importScripts Sec-Fetch-Mode per
+   redirect hop, both directions (wire log) */
+try {
+  importScripts("/wgate-lib-mode-redir.js");
+  l("sw-import-mode-cross",
+    self.__impModeCross === 31,
+    "lib=" + self.__impModeCross);
+} catch (e) {
+  l("sw-import-mode-cross", false,
+    "err=" + (e && e.name));
+}
+try {
+  importScripts(X + "/wgate-lib-mode-redir-back.js");
+  l("sw-import-mode-same",
+    self.__impModeSame === 32,
+    "lib=" + self.__impModeSame);
+} catch (e) {
+  l("sw-import-mode-same", false,
+    "err=" + (e && e.name));
+}
 };
 """
 
@@ -54239,6 +54333,55 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _imp_mode_lib(self, path):
+        """WGATE-S10: importScripts Sec-Fetch-Mode
+        per-hop evidence libs. Every hit is logged
+        with Host and the Sec-Fetch-* headers: a
+        same-origin start redirecting cross-origin
+        must flip same-origin -> no-cors on the
+        second hop, and a cross-origin start
+        redirecting back must flip no-cors ->
+        same-origin."""
+        host = self.headers.get("Host") or "-"
+        mode = self.headers.get("Sec-Fetch-Mode") or "-"
+        site = self.headers.get("Sec-Fetch-Site") or "-"
+        dest = self.headers.get("Sec-Fetch-Dest") or "-"
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST IMPMODE {self.command} {path} "
+                f"host={host} mode={mode} site={site} "
+                f"dest={dest}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+        redir = {
+            "/wgate-lib-mode-redir.js":
+                "http://localhost:8130/"
+                "wgate-lib-mode-cross.js",
+            "/wgate-lib-mode-redir-back.js":
+                "http://127.0.0.1:8130/"
+                "wgate-lib-mode-same.js",
+        }
+        if path in redir:
+            self.send_response(302)
+            self.send_header("Location", redir[path])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        raw = {
+            "/wgate-lib-mode-cross.js":
+                b"self.__impModeCross = 31;\n",
+            "/wgate-lib-mode-same.js":
+                b"self.__impModeSame = 32;\n",
+        }.get(path)
+        if raw is None:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type",
+                         "application/javascript")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def _cors(self, path):
         """CORS-S1: dual-origin fixture endpoints. The
         page lives on http://127.0.0.1:8130 and calls
@@ -54272,7 +54415,10 @@ class Handler(BaseHTTPRequestHandler):
                   "/cors-pre-json", "/cors-pre-cache0",
                   "/cors-pre-swcache", "/cors-pre-hop",
                   "/cors-pre-shared",
-                  "/cors-pre-persist")
+                  "/cors-pre-persist",
+                  # WGATE-S10: Cache add/addAll Request
+                  # headers/body owe this preflight
+                  "/cors-pre-cacheadd")
         if self.command == "OPTIONS":
             CORS_PRE_COUNT[path] = \
                 CORS_PRE_COUNT.get(path, 0) + 1
@@ -55187,6 +55333,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/wgate-lib-cookie.js":
             self._imp_cookie_lib()
+            return
+        if path.startswith("/wgate-lib-mode-"):
+            self._imp_mode_lib(path)
             return
         if path.startswith("/cors-") and not path.endswith(".html"):
             self._cors(path)

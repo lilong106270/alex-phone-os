@@ -2149,6 +2149,13 @@ static int wk_fetch_script(const char *url, char **out,
         struct fm_ctx fctx;
         fm_ctx_init(&fctx, initiator, policy, mode, dest,
                     0);
+        /* WGATE-S10: importScripts (dest "script")
+           recomputes Sec-Fetch-Mode per redirect hop
+           against the realm origin; the worker
+           script fetch itself (dest worker/
+           sharedworker) keeps its same-origin mode */
+        if (dest && wk_eq(dest, "script"))
+            fctx.mode_hop = 1;
         fm_arm(&fctx);
     }
     rc = sw_host_net_fetch(url, "GET", 0, 0, 0, 0, &status,

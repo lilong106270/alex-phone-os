@@ -27121,7 +27121,11 @@ extern int sw_cache_put_c(int ci, const char *url, int status,
                           int opaque);
 extern int sw_cache_add_c(int ci, const char *url,
                           const char *csp_realm_url,
-                          int mode, int cred, int redir);
+                          int mode, int cred, int redir,
+                          const char *hdrtext,
+                          const char *req_body,
+                          int req_blen,
+                          const char *ctype);
 extern int sw_cache_delete_entry_c(int ci, const char *url,
                                    int ignore_search);
 extern int sw_cache_keys_c(int ci, char urls[][512], int max);
@@ -27996,6 +28000,36 @@ static JSValue js_swcache_put(JSContext *ctx, JSValueConst t,
             ctx, js_sw_error(ctx, "TypeError", "cache full"));
     return js_sw_promise_resolved(ctx, JS_UNDEFINED);
 }
+/* WGATE-S10: the Request's headers/body for a
+   Cache add/addAll fetch (serialized copy, the
+   author's Headers object untouched; body borrows
+   from the Request). -1 on a disturbed body or a
+   header block that does not fit whole. */
+static int js_swcache_req_parts(struct js_request *q,
+                                char *hdrtext, int hcap,
+                                const char **body,
+                                int *blen,
+                                const char **ctype)
+{
+    hdrtext[0] = 0;
+    *body = 0;
+    *blen = 0;
+    *ctype = 0;
+    if (!q)
+        return 0;
+    if (q->disturbed && q->body)
+        return -1;
+    if (q->hdrs &&
+        js_hdr_serialize(q->hdrs, hdrtext, hcap) < 0)
+        return -1;
+    if (q->body && q->blen > 0) {
+        *body = q->body;
+        *blen = q->blen;
+    }
+    if (q->ctype[0])
+        *ctype = q->ctype;
+    return 0;
+}
 static JSValue js_swcache_add(JSContext *ctx, JSValueConst t,
                               int argc, JSValueConst *argv,
                               int magic)
@@ -28006,10 +28040,13 @@ static JSValue js_swcache_add(JSContext *ctx, JSValueConst t,
             ctx, js_sw_error(ctx, "TypeError", "bad request"));
     if (!magic) {
         char url[512];
-        int rc, mode = 0, cred = 0, redir = 0;
+        static char hdrtext[2048];
+        const char *req_body, *ctype;
+        int rc, mode = 0, cred = 0, redir = 0, req_blen;
         struct js_request *q = js_req_self(argv[0]);
-        if (q) { /* WGATE-S8: the Request's own
-                    mode/credentials/redirect */
+        if (q) { /* WGATE-S8/S10: the Request's own
+                    mode/credentials/redirect and
+                    headers/body */
             mode = q->mode;
             cred = q->cred;
             redir = q->redir;
@@ -28019,12 +28056,20 @@ static JSValue js_swcache_add(JSContext *ctx, JSValueConst t,
                                      "bad request"));
         }
         if (js_sw_arg_url(ctx, argv[0], url, (int)sizeof url,
-                          0, 0) != 0)
+                          0, 0) != 0 ||
+            js_swcache_req_parts(q, hdrtext,
+                                 (int)sizeof hdrtext,
+                                 &req_body, &req_blen,
+                                 &ctype) != 0)
             return js_sw_promise_rejected(
                 ctx, js_sw_error(ctx, "TypeError",
                                  "bad request"));
+        if (q && req_body)
+            q->disturbed = 1;
         rc = sw_cache_add_c(o->ci, url, 0, mode, cred,
-                            redir);
+                            redir,
+                            hdrtext[0] ? hdrtext : 0,
+                            req_body, req_blen, ctype);
         if (rc == -1)
             return js_sw_promise_rejected(
                 ctx, js_sw_error(ctx, "QuotaExceededError",
@@ -28050,7 +28095,10 @@ static JSValue js_swcache_add(JSContext *ctx, JSValueConst t,
                 JS_GetPropertyUint32(ctx, argv[0],
                                      (uint32_t)i);
             char url[512];
-            int rc, mode = 0, cred = 0, redir = 0;
+            static char hdrtext[2048];
+            const char *req_body, *ctype;
+            int rc, mode = 0, cred = 0, redir = 0,
+                req_blen;
             struct js_request *q = js_req_self(item);
             if (q) {
                 mode = q->mode;
@@ -28059,15 +28107,25 @@ static JSValue js_swcache_add(JSContext *ctx, JSValueConst t,
             }
             if (js_sw_arg_url(ctx, item, url,
                               (int)sizeof url, 0, 0) != 0 ||
-                (q && strcmp(q->method, "GET") != 0)) {
+                (q && strcmp(q->method, "GET") != 0) ||
+                js_swcache_req_parts(q, hdrtext,
+                                     (int)sizeof hdrtext,
+                                     &req_body, &req_blen,
+                                     &ctype) != 0) {
                 JS_FreeValue(ctx, item);
                 return js_sw_promise_rejected(
                     ctx, js_sw_error(ctx, "TypeError",
                                      "bad request"));
             }
-            JS_FreeValue(ctx, item);
+            if (q && req_body)
+                q->disturbed = 1;
+            /* item stays alive across the fetch: the
+               body pointer borrows from its Request */
             rc = sw_cache_add_c(o->ci, url, 0, mode, cred,
-                                redir);
+                                redir,
+                                hdrtext[0] ? hdrtext : 0,
+                                req_body, req_blen, ctype);
+            JS_FreeValue(ctx, item);
             if (rc == -1)
                 return js_sw_promise_rejected(
                     ctx, js_sw_error(ctx, "QuotaExceededError",

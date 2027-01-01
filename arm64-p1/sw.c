@@ -39,10 +39,11 @@
  *    WGATE-S4: cross-origin imports run, as classic
  *    no-cors scripts do - no ACAO requirement, the
  *    Sec-Fetch-Mode is "no-cors" cross-origin and
- *    "same-origin" same-origin (decided on the
- *    initial URL; the host follows redirects, so a
- *    hop crossing an origin boundary keeps the
- *    initial mode - stated). Gated by the realm
+ *    "same-origin" same-origin, recomputed per
+ *    redirect hop (WGATE-S10: the host builders
+ *    re-derive it against the realm origin for
+ *    every hop, so crossing the boundary flips
+ *    the mode on the wire). Gated by the realm
  *    policy's script-src when the SW script carried
  *    one (else the creating page's set, the stated
  *    inheritance), COEP/CORP checked on the
@@ -234,6 +235,21 @@ static int sw_eq_ci(const char *a, const char *b)
             return 1;
         i++;
     }
+}
+/* case-insensitive prefix of exactly n chars */
+static int sw_eq_ci_n(const char *a, const char *b, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z')
+            x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z')
+            y = (char)(y + 32);
+        if (!x || x != y)
+            return 0;
+    }
+    return 1;
 }
 static int sw_starts(const char *s, const char *pre)
 {
@@ -2046,27 +2062,91 @@ int sw_cache_put_c(int ci, const char *url, int status,
 }
 int sw_cache_add_c(int ci, const char *url,
                    const char *csp_realm_url,
-                   int mode, int cred, int redir)
+                   int mode, int cred, int redir,
+                   const char *hdrtext,
+                   const char *req_body, int req_blen,
+                   const char *ctype)
 {
     int status = -1, hlen = 0, blen = 0, rc;
     int opaque = 0, opaqueredir = 0;
     static char hdrs[4096];
+    static char wire_hdrs[2048];
+    char ctype_buf[160];
     char *body = 0;
     char final_url[SW_URL_MAX];
     char worker_url[SW_URL_MAX];
-    /* WGATE-S1/S8: Cache add/addAll fetch through
-       the gate (CSP connect-src + CORS + PNA +
-       Origin) with the Request's own mode /
-       credentials / redirect (string args keep the
-       cors / same-origin / follow defaults), so a
+    /* WGATE-S1/S8/S10: Cache add/addAll fetch
+       through the gate (CSP connect-src + CORS +
+       PNA + Origin) with the Request's own mode /
+       credentials / redirect / headers / body
+       (string args keep the cors / same-origin /
+       follow defaults and no headers/body), so a
        no-cors Request stores an opaque response
-       like put() can. The cache origin is the
-       realm origin for page and SW callers. */
+       like put() can and a custom header owes its
+       preflight like fetch() would. The cache
+       origin is the realm origin for page and SW
+       callers. Method stays GET-only at the
+       callers (the Cache spec rule: a non-GET
+       Request rejects before any fetch), so a
+       body rides only when the realm's Request
+       carries one on a GET. */
     snprintf(worker_url, sizeof worker_url, "%s/",
              ci >= 0 && ci < SW_MAX_CACHES &&
                      g_caches[ci].used
                  ? g_caches[ci].origin
                  : "");
+    /* Normalize the author block: a Content-Type
+       line moves into ctype (an explicit ctype
+       argument wins) so the builder never emits
+       it twice; a body with no Content-Type at
+       all defaults to text/plain (the string-body
+       fetch rule). Forbidden names are stripped
+       downstream in wg_fetch. */
+    wire_hdrs[0] = 0;
+    ctype_buf[0] = 0;
+    if (ctype && ctype[0])
+        sw_scopy(ctype_buf, ctype,
+                 (int)sizeof ctype_buf);
+    if (hdrtext) {
+        const char *p = hdrtext;
+        int o = 0;
+        while (*p) {
+            const char *eol = strchr(p, '\n');
+            int ll = eol ? (int)(eol - p) : sw_slen(p);
+            int tl = ll;
+            while (tl > 0 && p[tl - 1] == '\r')
+                tl--;
+            if (tl > 13 &&
+                sw_eq_ci_n(p, "content-type:", 13)) {
+                if (!ctype_buf[0]) {
+                    int vs = 13, vn;
+                    while (vs < tl &&
+                           (p[vs] == ' ' ||
+                            p[vs] == '\t'))
+                        vs++;
+                    vn = tl - vs;
+                    if (vn >= (int)sizeof ctype_buf)
+                        vn = (int)sizeof ctype_buf - 1;
+                    memcpy(ctype_buf, p + vs,
+                           (size_t)vn);
+                    ctype_buf[vn] = 0;
+                }
+            } else if (o + ll + 2 <
+                       (int)sizeof wire_hdrs) {
+                memcpy(wire_hdrs + o, p, (size_t)tl);
+                o += tl;
+                wire_hdrs[o++] = '\r';
+                wire_hdrs[o++] = '\n';
+                wire_hdrs[o] = 0;
+            }
+            if (!eol)
+                break;
+            p = eol + 1;
+        }
+    }
+    if (req_body && req_blen > 0 && !ctype_buf[0])
+        sw_scopy(ctype_buf, "text/plain;charset=UTF-8",
+                 (int)sizeof ctype_buf);
     {
         struct wg_req rq;
         struct wg_out gout;
@@ -2075,6 +2155,10 @@ int sw_cache_add_c(int ci, const char *url,
         rq.csp_realm_url = csp_realm_url;
         rq.url = url;
         rq.method = "GET";
+        rq.hdrtext = wire_hdrs[0] ? wire_hdrs : 0;
+        rq.body = req_body;
+        rq.blen = req_blen;
+        rq.ctype = ctype_buf[0] ? ctype_buf : 0;
         rq.mode = mode;
         rq.cred = cred;
         rq.redir = redir;
@@ -2228,15 +2312,22 @@ static int sw_arg_url(JSContext *ctx, JSValueConst arg,
         return rc;
     }
 }
-/* WGATE-S8: fetch options carried by a Cache
+/* WGATE-S8/S10: fetch options carried by a Cache
    add/addAll argument - a Request contributes its
-   mode/credentials/redirect/method, a string the
-   fetch defaults. Returns 0 ok, -1 invalid enum. */
+   mode/credentials/redirect/method/headers/body,
+   a string the fetch defaults. hdrtext receives
+   the serialized author headers (the Request's
+   own Headers object is not mutated); body/blen
+   point into the Request, valid for the call.
+   Returns 0 ok, -1 invalid enum, headers too
+   large, or a disturbed body. */
 static int sw_arg_fetch_opts(JSContext *ctx,
                              JSValueConst arg,
                              int *mode, int *cred,
                              int *redir, char *method,
-                             int mcap)
+                             int mcap, char *hdrtext,
+                             int hcap, const char **body,
+                             int *blen)
 {
     struct sw_req_obj *q = sw_req_self(arg);
     (void)ctx;
@@ -2245,6 +2336,10 @@ static int sw_arg_fetch_opts(JSContext *ctx,
     *redir = WG_REDIR_FOLLOW;
     if (method)
         sw_scopy(method, "GET", mcap);
+    if (hdrtext && hcap > 0)
+        hdrtext[0] = 0;
+    *body = 0;
+    *blen = 0;
     if (!q)
         return 0;
     *mode = wg_parse_mode(q->mode);
@@ -2252,9 +2347,20 @@ static int sw_arg_fetch_opts(JSContext *ctx,
     *redir = q->redir;
     if (method)
         sw_scopy(method, q->method, mcap);
-    return (*mode < 0 || *cred < 0 || *redir < 0)
-               ? -1
-               : 0;
+    if (*mode < 0 || *cred < 0 || *redir < 0)
+        return -1;
+    if (q->disturbed && q->body)
+        return -1;
+    if (q->hdrs && hdrtext &&
+        sw_hdr_serialize(q->hdrs, hdrtext, hcap) < 0)
+        return -1;
+    if (q->body && q->blen > 0) {
+        *body = q->body;
+        *blen = q->blen;
+        /* the caller marks disturbed once the GET
+           rule passes and the fetch actually runs */
+    }
+    return 0;
 }
 static int sw_arg_ignore_search(JSContext *ctx, int argc,
                                 JSValueConst *argv, int idx)
@@ -2435,18 +2541,28 @@ static JSValue sw_cache_add_fn(JSContext *ctx, JSValueConst t,
     }
     if (!magic) {
         char url[SW_URL_MAX], method[16];
-        int rc, mode, cred, redir;
+        static char hdrtext[2048];
+        const char *req_body;
+        int rc, mode, cred, redir, req_blen;
+        struct sw_req_obj *q;
         if (sw_arg_url(ctx, argv[0], url, SW_URL_MAX, 0,
                        0) != 0 ||
             sw_arg_fetch_opts(ctx, argv[0], &mode, &cred,
                               &redir, method,
-                              (int)sizeof method) != 0 ||
+                              (int)sizeof method, hdrtext,
+                              (int)sizeof hdrtext,
+                              &req_body, &req_blen) != 0 ||
             !sw_eq(method, "GET"))
             return sw_promise_rejected(
                 ctx, sw_type_error(ctx, "bad request"));
+        q = sw_req_self(argv[0]);
+        if (q && req_body)
+            q->disturbed = 1;
         rc = sw_cache_add_c(o->cache, url,
                             realm_url[0] ? realm_url : 0,
-                            mode, cred, redir);
+                            mode, cred, redir,
+                            hdrtext[0] ? hdrtext : 0,
+                            req_body, req_blen, 0);
         if (rc == -1)
             return sw_promise_rejected(ctx,
                                        sw_quota_error(ctx));
@@ -2470,23 +2586,35 @@ static JSValue sw_cache_add_fn(JSContext *ctx, JSValueConst t,
                 JS_GetPropertyUint32(ctx, argv[0],
                                      (uint32_t)i);
             char url[SW_URL_MAX], method[16];
-            int rc, mode, cred, redir;
+            static char hdrtext[2048];
+            const char *req_body;
+            int rc, mode, cred, redir, req_blen;
+            struct sw_req_obj *q;
             if (sw_arg_url(ctx, item, url, SW_URL_MAX, 0,
                            0) != 0 ||
                 sw_arg_fetch_opts(ctx, item, &mode,
                                   &cred, &redir, method,
-                                  (int)sizeof method) !=
-                    0 ||
+                                  (int)sizeof method,
+                                  hdrtext,
+                                  (int)sizeof hdrtext,
+                                  &req_body,
+                                  &req_blen) != 0 ||
                 !sw_eq(method, "GET")) {
                 JS_FreeValue(ctx, item);
                 return sw_promise_rejected(
                     ctx, sw_type_error(ctx, "bad request"));
             }
-            JS_FreeValue(ctx, item);
+            q = sw_req_self(item);
+            if (q && req_body)
+                q->disturbed = 1;
+            /* item stays alive across the fetch: the
+               body pointer borrows from its Request */
             rc = sw_cache_add_c(
                 o->cache, url,
                 realm_url[0] ? realm_url : 0, mode, cred,
-                redir);
+                redir, hdrtext[0] ? hdrtext : 0,
+                req_body, req_blen, 0);
+            JS_FreeValue(ctx, item);
             if (rc == -1)
                 return sw_promise_rejected(
                     ctx, sw_quota_error(ctx));
@@ -3313,6 +3441,8 @@ static JSValue sw_import_scripts_fn(JSContext *ctx,
                         FM_POL_DEFAULT,
                         xo ? "no-cors" : "same-origin",
                         "script", 0);
+            /* WGATE-S10: per-hop Sec-Fetch-Mode */
+            fctx.mode_hop = 1;
             fm_arm(&fctx);
         }
         /* WGATE-S6: credentials same-origin per hop

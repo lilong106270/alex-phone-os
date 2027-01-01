@@ -3951,3 +3951,76 @@ headers/body 不线程化；导入单独变更不更新
 检测；预检/导入超 quota 条目仅会话内。
 tls_root_ca.h 既有修改未纳入。
 **浏览器面：SW 导入 + 预检缓存持久化销账。**
+
+## WGATE-S10（2027-01-01，本地 wgate-s1）
+
+两项明标残余销账：Cache add/addAll 的 Request
+headers/body 线程化 + Sec-Fetch-Mode 逐跳重算；
+g_req_extra_hdrs cap 顺手评估销账。
+
+- Cache add/addAll（SW + 页面 realm）把 Request
+  的 headers/body 真发到网络并正确 gate：
+  sw_cache_add_c 接 hdrtext/body/ctype，自定义头
+  欠预检（acrm=GET）、禁头仍由 wg_fetch 剥离、
+  Content-Type 归一化不重复、无 CT 的 body 默认
+  text/plain、disturbed body 拒绝且 fetch 消费
+  后标记、headers 过大拒绝不静默丢。method 仍
+  GET-only（Cache 规范：非 GET Request 在 fetch
+  前拒绝，既有 sw-cache-add-post-reject 腿保留），
+  body 只在 realm 的 Request 于 GET 上携带时骑
+  线（页面 Request 构造器按规范拒绝 GET body，
+  SW realm 可构造）；传输层 ui.c 新增 GET-body
+  verb 通道（g_fetch_get_body，仅
+  sw_host_net_fetch 一腿武装，301/302/303 降级
+  清除），script builder 发 CT/CL+body。
+- Sec-Fetch-Mode 逐跳重算：fm_ctx 新增 mode_hop
+  标志，仅 importScripts 两 realm 武装
+  （worker dest=script、SW import）；fm_headers
+  本就逐跳调用，现按每跳 target 与 realm origin
+  关系重算 same-origin/no-cors，重定向跨 origin
+  双向翻转。fetch/XHR 的 mode 是请求自身属性、
+  不翻转（规范），页面子资源 script 的 no-cors
+  不变。
+- g_req_extra_hdrs 1024→2560 B（对齐 wgate
+  wire 块 Origin+cleaned headers，门控腿头不再
+  静默截断）；web_extra_hdr 预留尾部 512 B 给
+  Fetch Metadata + UA/Connection 行。
+
+夹具（全英文零新字）：新预检端点
+/cors-pre-cacheadd；SW 腿 sw-cache-add-headers-
+body（X-Test+body 回显入存）、sw-cache-addall-
+headers、sw-import-mode-cross/same；页面腿
+sw-cache-add-headers-page；worker imp 腿
+import-mode-cross/same（csp2 变体 blocked 两
+腿）；新 mode echo lib /wgate-lib-mode-*（302
+双向跨 origin，IMPMODE wire 行记 host/mode/
+site/dest）。wire 实证：cacheadd 三次 OPTIONS
+acrm=GET 带 x-test + 三次 GET；IMPMODE 四路径
+各两次（worker+SW），mode/site/dest 逐跳翻转
+如规范，CSP 阻断变体零 wire。
+
+验证：BUILD_UI rc=0，Image 43,549,640 B，MD5
+`9e9fd525132297f2dbdf2741ada6b58a`；wgate rc=0
+（30+3+4+6+6+4+1+47+3 腿、nav hard fail、
+22 wire、demo 绿盒、boot2 3 腿+2 wire）；cors
+rc=0（17+23 腿、24 wire）；sw rc=0（五阶段+
+offline）；worker rc=0（32 checks）；fetchmeta
+rc=0（12 wire）。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`（16,520 B）、
+s8 diff 零、font MD5
+`ce9d3ff55674695d9c436a55e7111f0c`。视频录制
+前两跑环境瞬断（SW 页 network error、
+cache-add-opaque 单腿，均非新腿），第三跑全过。
+验证视频 hidden_files/videos/wgate-s10.mp4
+（25 帧 25.0 s，末帧目检 SW 页绿盒+done）。
+
+**残余明标**：非 http(s) fetch 不 gate；
+opaque/opaqueredirect 原始 status/headers/body
+内部保留、仅 getter 遮蔽；shared worker 无专用
+腿；导入单独变更不更新检测；预检/导入超
+quota 条目仅会话内；Cache add 非 GET 仍拒绝
+（规范，非残余）；HEAD 带 body 传输仍丢弃
+（页面构造器已拒绝，SW fetch 未动）。
+tls_root_ca.h 既有修改未纳入。
+**浏览器面：Cache add headers/body 线程化 +
+Sec-Fetch-Mode 逐跳重算销账。**
