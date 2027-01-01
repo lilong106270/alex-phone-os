@@ -3187,3 +3187,123 @@ form/script 无 referrerPolicy IDL 反射（form 覆盖
 parse 期捕获、script 同）。**无新包**（商店仍
 23 包、邮箱 mail 1.4）。
 **浏览器面：Fetch Metadata＋Referrer Policy 子集落地。**
+
+## ORIGIN-S1（2027-01-01）
+
+仓库无 ORIGIN-S1 定义，按 IFRAME-S1／FETCHMETA-S1
+既有残余重构并明标。销账六项：
+
+1. **跨源 Location 读抛错**（IFRAME-S1 明标偏差）：
+   跨源 `contentWindow.location` 全部部件读
+   （href/origin/toString 等）与 `assign()` 抛
+   SecurityError，`href` setter／`replace()` 导航
+   保留；子帧 `parent.location` 同口径（setter
+   受 sandbox allow-top-navigation gate，阻断打
+   `IFRAME nav-blocked parent-location`）；
+   跨源 `window.origin` 读亦抛错。
+2. **document.domain 经典放宽子集**：读返回 host
+   （opaque 返回 ""）；setter 只接受 host 自身或
+   dot-suffix（至少两段、IP 只接受自身、已放宽
+   只能继续放宽），跨站抛 SecurityError。放宽后
+   effective origin 以 relaxed domain 替换 host
+   并去端口，联动 iframe 同源判定
+   （contentDocument/frameElement/parent 访问）与
+   postMessage（event.origin、exact targetOrigin、
+   "/"、opaque 的 "null" 均按 effective origin）。
+   明标子集：无 Origin-Agent-Cluster gate，公共
+   后缀判断为「至少两段」近似、无完整 PSL。
+3. **opaque origin 一致性**：sandbox 无
+   allow-same-origin、data: 子文档 origin 序列化
+   "null"（window/location/self、postMessage
+   event.origin、fetch Origin 头、ACAO 校验均
+   以 "null" 为准）；子帧 local/sessionStorage
+   按 child origin 分区（同源共享页面 store、
+   跨源内存分区表、opaque 访问抛 SecurityError），
+   不再串父 origin；子文档 document.cookie 走
+   ui.c 网络 jar（domain/path/HttpOnly 规则同
+   wire，脚本设 HttpOnly 忽略），opaque 抛错、
+   不与父共享；子帧 fetch 以子帧 effective
+   origin 计算 CORS/Origin/PNA initiator。
+4. **origin 继承**：srcdoc/about:blank 继承父
+   origin（sandbox opaque 时为 opaque）；blob URL
+   改形 `blob:<creator-origin>/alexphone-blob-<id>`
+   （MediaSource 同形），iframe blob: 子文档按内层
+   origin 加载、legacy 形继承页面 origin；跨源
+   blob Worker 构造同步抛 SecurityError，legacy
+   blob/data worker 继承创建者 origin 且 fetch
+   Origin/CORS 用继承 origin；worker/SW realm
+   `self.origin` 与 `location.origin` 一致，SW
+   scope 注册时已校验 same-origin。附带补 SW→page
+   消息通道（event.source／clients.matchAll 的
+   Client.postMessage，此前 source 为 null、无
+   通道）。
+5. **暴露与序列化**：顶层补 `window.origin`／
+   `self.origin`／`document.domain`／
+   `document.cookie`／`document.URL`／
+   `location.hash`；location 部件小写化、剥
+   userinfo、默认端口剥离（host/port/origin），
+   opaque origin 为 "null"；URL.origin 对 blob
+   解析内层、file/data/about 为 "null"；IDN
+   hostname punycode（RFC3492，nameprep 除小写
+   外未建模）；Origin 头去尾斜杠（FETCHMETA-S1
+   偏差，尾斜杠只留 Referer origin 形）。
+6. **referrer 联动**：默认
+   strict-origin-when-cross-origin 下，srcdoc/
+   about:blank 子帧 fetch 以父文档为 referrer
+   source，data:/sandbox-opaque 子帧无 referrer
+   source（Referer 抑制），跨源子帧 origin 形。
+
+**验收**：新增 ui-drive `origin` 模式 rc=0——
+/origin.html 23 腿（api、url-origin 含 IDN、
+domain-throw、blob-worker-url、
+cross-blob-worker-throw、blob-url、
+cross-location、same/cross/srcdoc/data/
+sandbox-opaque/sandbox-same/blob report、
+blank-inherit、storage-partition、
+cookie-partition、postmessage-target、
+fetch-origin、fetch-referrer、worker-origin、
+blob-worker-origin、sw-origin）＋绿盒截图；
+/origin-domain.html 5 腿（a/b.origin.test 经
+代理 alias、放宽前 contentDocument null＋
+location 读抛错、双边放宽后同源访问＋
+postMessage exact 投递/旧 origin 丢弃、非法
+放宽抛错）；/origin-ip.html 1 腿（IP domain
+放宽去端口）；wire 4 项（sandbox/data Origin
+null、cross Origin localhost、srcdoc referer
+父页）；demo 页点按绿盒＋`DEMO origin=ok`。
+证据 logs/parallel-origin-{serial,proxy,site}.log、
+results/parallel-origin-{page,demo}.png。
+夹具全英文零新字。
+
+**回归与门禁**：origin/iframe/csp/wgate/cors/
+worker/sw 七模式 rc=0。BUILD_UI rc=0，UI Image
+43,516,336 B／MD5 `e331428bcd934614a3c29eb4af6481bf`。
+三门禁全过：默认构建 MD5
+`07ff86acf3959c10ec7373ac93488b9a`、run-shell.sh
+与 s8 基线 diff 零、font_data.h MD5
+`ce9d3ff55674695d9c436a55e7111f0c` 零新字。
+环境插曲：中途 VM 换代丢工具链＋/tmp 草稿，
+按既定流程恢复（源备份
+state/origin-s1/ubuntu.sources.bak→清华源整行
+换 URIs→装 qemu-system-arm/gcc-aarch64-linux-gnu/
+device-tree-compiler/ipxe-qemu→还原 azure+cogent
+源行），独立核验 QEMU 8.2.2／gcc 13.3.0／
+dtc 1.7.0 与清单一致。tls_root_ca.h 既有修改
+未纳入本步。
+
+**残余明标**：document.domain 为经典子集（无
+Origin-Agent-Cluster gate、公共后缀近似）；
+跨源子帧 storage 为内存分区表不持久化、named
+property 未建模、容量 96 条且 key/value 截断；
+opaque 子帧裸 localStorage 标识符访问瞬间不
+抛错（方法/length 抛，window.localStorage 抛）；
+顶层 opaque document.cookie 返回 ""／setter
+抑制（与子帧抛错不同口径）；IDN 只有 punycode
+编码、UTS46 规范化未建模、地址栏直输 IDN 未
+验；file: 顶层页无可达夹具、仅序列化逻辑
+覆盖未客机实测；SW fetch origin 由 script/base
+URL 推导未显式传 registration origin；nested
+iframe、子 timer 无 frame context、子文档样式
+不隔离等 IFRAME-S1 既有残余未动。
+**浏览器面：origin 模型（跨源 Location、
+document.domain、opaque、继承、序列化）落地。**

@@ -67,6 +67,13 @@ struct wg_req {
     const char *worker_url; /* realm script URL: the
                                origin / address-space
                                initiator */
+    const char *origin;     /* ORIGIN-S1: realm origin
+                               override (blob:/data:
+                               workers inherit the
+                               creator origin, which
+                               the script URL alone
+                               does not carry); 0 =
+                               derive from worker_url */
     const char *csp_realm_url; /* CSP-S2: script URL
                                keying the realm policy
                                slot (0 = page set) */

@@ -26,9 +26,27 @@
  *    origins); cross-origin window access is the
  *    whitelist subset (postMessage/closed/blur/focus/
  *    length/frames/parent/top/self/window/opener,
- *    location.href set + read - the read is a stated
- *    deviation), everything else throws a
- *    SecurityError-shaped error.
+ *    location.href setter + replace() only; every
+ *    location read across origins throws), everything
+ *    else throws a SecurityError-shaped error.
+ *  - ORIGIN-S1: canonical origin serialization
+ *    (lowercase, userinfo stripped, default port
+ *    stripped, opaque = "null") shared by
+ *    window.origin / location.origin / postMessage
+ *    event.origin + targetOrigin / fetch Origin (via
+ *    iframe_current_origin); document.domain getter
+ *    + same-site-suffix relaxation setter (classic
+ *    form, stated: no Origin-Agent-Cluster gate)
+ *    feeding the same-origin checks and the
+ *    effective-origin serialization; srcdoc /
+ *    about:blank / blob: inherit the creator origin,
+ *    data: and sandbox-without-allow-same-origin are
+ *    opaque (storage + cookie access throw);
+ *    cross-origin child local/sessionStorage is
+ *    partitioned by child origin (in-memory table,
+ *    stated), same-origin child shares the page
+ *    store; child document.cookie rides the ui.c
+ *    network jar by child URL.
  *  - sandbox: allow-scripts / allow-same-origin /
  *    allow-forms / allow-popups / allow-top-navigation
  *    / allow-modals enforced (scripts skipped, opaque
@@ -63,7 +81,12 @@
  * per-frame and not shared with the network jar;
  * child timer callbacks run without frame context for
  * access checks (element handlers and message/load
- * listeners have it); loading=lazy is accepted but
+ * listeners have it); bare localStorage in an opaque
+ * child is a throwing-methods object (the access
+ * itself cannot throw through the wrapper binding,
+ * window.localStorage does throw); named-property
+ * storage access on the cross-origin child store is
+ * not modelled; loading=lazy is accepted but
  * loads eagerly;
  * referrerpolicy reflects only; allow carries the
  * PNA-S1 private-network-access token (a more-
@@ -87,6 +110,13 @@
 #include "fetchmeta.h" /* FETCHMETA-S1 */
 extern JSValue pp_make_obj(JSContext *ctx, int magic);
 extern void ui_ck_suppress_set(int v);
+/* ORIGIN-S1: ui.c cookie jar + worker.c blob store */
+extern int js_host_cookie_get(const char *url, char *out,
+                              int cap);
+extern void js_host_cookie_set(const char *url,
+                               const char *val);
+extern int wk_blob_url_lookup(const char *url, char **out,
+                              int *out_len);
 
 typedef unsigned long long u64;
 typedef unsigned char u8;
@@ -179,11 +209,11 @@ struct frame_state {
     int load_queued, error_queued;
     int isolated; /* COOPCOEP-S1 child isolation */
     int scroll_x, scroll_y;
-    char url[512];
+    char url[4096]; /* data: URLs ride whole */
     char origin[320];
     char title[160];
-    char last_key[512]; /* src value + srcdoc hash */
-    char pending_url[512];
+    char last_key[4096]; /* src value + srcdoc hash */
+    char pending_url[4096];
     char pending_method[8];
     /* FETCHMETA-S1: pending navigation metadata
        (link/form routed into this frame) */
@@ -193,7 +223,9 @@ struct frame_state {
     char pbody[2048];
     int pblen;
     char cookie[512];
-    JSValue win, doc, parent_proxy, loc;
+    char domain[256]; /* ORIGIN-S1 relaxed domain, "" =
+                         not relaxed */
+    JSValue win, doc, parent_proxy, loc, parent_loc;
     struct if_listener listeners[IF_LISTENERS];
     int nlisteners;
 };
@@ -208,6 +240,7 @@ struct iframe_state {
     JSValue glob, prev_add, prev_remove;
     char page_url[512];
     char page_origin[320];
+    char page_domain[256]; /* ORIGIN-S1 */
     struct frame_state fr[IF_MAX];
     int nfr;
     struct if_listener plisteners[IF_LISTENERS];
@@ -267,7 +300,21 @@ static void marker2(const char *what, const char *a,
    unparseable input give "null" */
 static void origin_of_url(const char *url, char *out, int cap)
 {
-    const char *p = url ? strstr(url, "://") : 0;
+    const char *p;
+    /* ORIGIN-S1: a blob: URL carries its creator
+       origin (blob:<origin>/<id>); legacy
+       blob:alexphone-* has none here */
+    if (url && starts_ci(url, "blob:")) {
+        const char *inner = url + 5;
+        if (starts_ci(inner, "http://") ||
+            starts_ci(inner, "https://")) {
+            origin_of_url(inner, out, cap);
+            return;
+        }
+        scopy(out, "null", cap);
+        return;
+    }
+    p = url ? strstr(url, "://") : 0;
     const char *auth, *end;
     int scheme_len, i;
     if (!p || p == url) {
@@ -336,6 +383,187 @@ static int origin_same(const char *a, const char *b)
     return a && b && !seq(a, "null") && seq(a, b);
 }
 
+/* ---------- ORIGIN-S1: effective origin / domain --- */
+/* host part of a serialized origin ("" for opaque) */
+static void origin_host(const char *origin, char *out,
+                        int cap)
+{
+    const char *p = origin ? strstr(origin, "://") : 0;
+    const char *auth, *end;
+    int n;
+    out[0] = 0;
+    if (!p)
+        return;
+    auth = p + 3;
+    end = auth;
+    if (*auth == '[') {
+        while (*end && *end != ']')
+            end++;
+        if (*end == ']')
+            end++;
+    } else {
+        while (*end && *end != ':')
+            end++;
+    }
+    n = (int)(end - auth);
+    if (n >= cap)
+        n = cap - 1;
+    memcpy(out, auth, (size_t)n);
+    out[n] = 0;
+}
+/* effective origin serialization: a relaxed
+   document.domain replaces the host and drops the
+   port (the HTML origin-tuple rule); opaque stays
+   "null" */
+static void effective_origin(const char *origin,
+                             const char *domain,
+                             char *out, int cap)
+{
+    const char *p;
+    if (!origin || seq(origin, "null") || !domain ||
+        !domain[0]) {
+        scopy(out, origin ? origin : "null", cap);
+        return;
+    }
+    p = strstr(origin, "://");
+    if (!p) {
+        scopy(out, "null", cap);
+        return;
+    }
+    snprintf(out, (size_t)cap, "%.*s://%s",
+             (int)(p - origin), origin, domain);
+}
+static void frame_effective_origin(int idx, char *out,
+                                   int cap)
+{
+    if (idx < 0)
+        effective_origin(g_if.page_origin,
+                         g_if.page_domain, out, cap);
+    else
+        effective_origin(g_if.fr[idx].origin,
+                         g_if.fr[idx].domain, out, cap);
+}
+/* same-origin between two documents (idx -1 = page),
+   document.domain relaxation included; opaque never
+   matches, not even itself */
+static int docs_same_origin(int a, int b)
+{
+    char ea[320], eb[320];
+    frame_effective_origin(a, ea, (int)sizeof ea);
+    frame_effective_origin(b, eb, (int)sizeof eb);
+    return origin_same(ea, eb);
+}
+static int host_is_ip(const char *h)
+{
+    int i, dots = 0;
+    if (h[0] == '[')
+        return 1;
+    for (i = 0; h[i]; i++) {
+        if (h[i] == '.')
+            dots++;
+        else if (h[i] < '0' || h[i] > '9')
+            return 0;
+    }
+    return dots == 3;
+}
+/* document.domain setter validation (classic form):
+   the value must be the host itself or a dot-suffix
+   of it with at least two labels (never a bare public
+   suffix, approximated), IP hosts accept only
+   themselves, and once relaxed only further
+   relaxation (a suffix of the current domain) is
+   allowed. Returns 1 and writes the normalized value
+   on success. */
+static int domain_set_ok(const char *origin,
+                         const char *cur_domain,
+                         const char *val, char *out,
+                         int cap)
+{
+    char host[256], v[256];
+    int i, n = 0, hl, vl, labels = 1;
+    if (!origin || seq(origin, "null") || !val)
+        return 0;
+    origin_host(origin, host, (int)sizeof host);
+    if (!host[0])
+        return 0;
+    while (val[n] && n < (int)sizeof v - 1) {
+        v[n] = (char)if_lower((u8)val[n]);
+        n++;
+    }
+    v[n] = 0;
+    while (n > 0 && v[n - 1] == '.')
+        v[--n] = 0;
+    if (v[0] == '.') {
+        memmove(v, v + 1, (size_t)n);
+        n--;
+    }
+    if (!n)
+        return 0;
+    for (i = 0; v[i]; i++) {
+        if (v[i] == '.')
+            labels++;
+        else if (!((v[i] >= 'a' && v[i] <= 'z') ||
+                   (v[i] >= '0' && v[i] <= '9') ||
+                   v[i] == '-' || v[i] == '_'))
+            return 0;
+    }
+    hl = (int)strlen(host);
+    vl = n;
+    if (host_is_ip(host)) {
+        if (!seq(v, host))
+            return 0;
+    } else if (seq(v, host)) {
+        /* exact host: always fine */
+    } else if (vl < hl && host[hl - vl - 1] == '.' &&
+               seq(host + hl - vl, v)) {
+        if (labels < 2)
+            return 0; /* bare suffix / public suffix */
+    } else
+        return 0;
+    if (cur_domain && cur_domain[0] &&
+        !seq(v, cur_domain)) {
+        int cl = (int)strlen(cur_domain);
+        if (!(vl < cl && cur_domain[cl - vl - 1] == '.' &&
+              seq(cur_domain + cl - vl, v)))
+            return 0; /* only further relaxation */
+    }
+    scopy(out, v, cap);
+    return 1;
+}
+/* current document's effective origin, for jsrun.c
+   fetch/XHR Origin + CORS (child fetch rides the
+   child's origin, opaque = "null") */
+void iframe_current_origin(char *out, int cap)
+{
+    frame_effective_origin(g_if.cur_frame, out, cap);
+}
+void iframe_page_origin(char *out, int cap)
+{
+    frame_effective_origin(-1, out, cap);
+}
+const char *iframe_page_domain_get(void)
+{
+    static char buf[256];
+    if (g_if.page_domain[0])
+        scopy(buf, g_if.page_domain, (int)sizeof buf);
+    else
+        origin_host(g_if.page_origin, buf,
+                    (int)sizeof buf);
+    return buf;
+}
+/* 0 ok, -1 throw SecurityError */
+int iframe_page_domain_set(const char *val)
+{
+    char norm[256];
+    if (!domain_set_ok(g_if.page_origin,
+                       g_if.page_domain, val, norm,
+                       (int)sizeof norm))
+        return -1;
+    scopy(g_if.page_domain, norm,
+          (int)sizeof g_if.page_domain);
+    return 0;
+}
+
 /* sandbox attribute -> flags (ui.c frame registry) */
 static int sandbox_flags(int host)
 {
@@ -387,20 +615,14 @@ static int can_access_frame(int idx)
 {
     if (g_if.cur_frame == idx)
         return 1;
-    if (g_if.cur_frame >= 0)
-        return origin_same(
-            g_if.fr[g_if.cur_frame].origin,
-            g_if.fr[idx].origin);
-    return origin_same(g_if.page_origin,
-                       g_if.fr[idx].origin);
+    return docs_same_origin(g_if.cur_frame, idx);
 }
 /* may frame idx's script touch the parent document? */
 static int frame_can_access_parent(int idx)
 {
     if (g_if.cur_frame < 0)
         return 1; /* parent script itself */
-    return origin_same(g_if.fr[idx].origin,
-                       g_if.page_origin);
+    return docs_same_origin(idx, -1);
 }
 
 static int listener_add(struct if_listener *tab, int *n,
@@ -504,10 +726,15 @@ static JSValue queue_message(JSContext *ctx, int to,
         if (argc >= 3)
             transfer = JS_DupValue(ctx, argv[2]);
     }
-    recv_origin = to < 0 ? g_if.page_origin
-                         : g_if.fr[to].origin;
-    send_origin = from < 0 ? g_if.page_origin
-                           : g_if.fr[from].origin;
+    {
+        static char recv_buf[320], send_buf[320];
+        frame_effective_origin(to, recv_buf,
+                               (int)sizeof recv_buf);
+        frame_effective_origin(from, send_buf,
+                               (int)sizeof send_buf);
+        recv_origin = recv_buf;
+        send_origin = send_buf;
+    }
     if (!seq(target, "*") &&
         !(seq(target, "/") &&
           origin_same(send_origin, recv_origin)) &&
@@ -888,8 +1115,36 @@ static JSValue win_location_set(JSContext *ctx,
 static JSValue parent_location_get(JSContext *ctx,
                                    JSValueConst t, int magic)
 {
-    (void)t; (void)magic;
-    return JS_GetPropertyStr(ctx, g_if.glob, "location");
+    (void)t;
+    return JS_DupValue(ctx, g_if.fr[magic].parent_loc);
+}
+/* ORIGIN-S1: window.origin - same-origin only (it is
+   not on the cross-origin whitelist) */
+static JSValue win_origin_get(JSContext *ctx,
+                              JSValueConst t, int magic)
+{
+    char buf[320];
+    (void)t;
+    if (!can_access_frame(magic))
+        return sec_error(ctx,
+                         "Blocked a frame with origin "
+                         "from accessing a cross-origin "
+                         "frame.");
+    frame_effective_origin(magic, buf, (int)sizeof buf);
+    return JS_NewString(ctx, buf);
+}
+static JSValue parent_origin_get(JSContext *ctx,
+                                 JSValueConst t, int magic)
+{
+    char buf[320];
+    (void)t;
+    if (!frame_can_access_parent(magic))
+        return sec_error(ctx,
+                         "Blocked a frame with origin "
+                         "from accessing a cross-origin "
+                         "frame.");
+    frame_effective_origin(-1, buf, (int)sizeof buf);
+    return JS_NewString(ctx, buf);
 }
 static JSValue win_frame_element_get(JSContext *ctx,
                                      JSValueConst t,
@@ -899,8 +1154,7 @@ static JSValue win_frame_element_get(JSContext *ctx,
     if (g_if.cur_frame == magic) {
         /* inside the child: null when cross-origin
            with the parent, the element otherwise */
-        if (!origin_same(g_if.fr[magic].origin,
-                         g_if.page_origin))
+        if (!docs_same_origin(magic, -1))
             return JS_NULL;
         return js_el_wrap_node(g_if.fr[magic].host);
     }
@@ -1179,8 +1433,19 @@ static JSValue loc_get(JSContext *ctx, JSValueConst t,
     int idx = magic / 16, part = magic % 16;
     char buf[640];
     (void)t;
-    if (part == 8)
-        return JS_NewString(ctx, g_if.fr[idx].origin);
+    /* ORIGIN-S1: every Location read across origins
+       throws; only the href setter and replace()
+       are cross-origin reachable */
+    if (!can_access_frame(idx))
+        return sec_error(ctx,
+                         "Blocked a frame with origin "
+                         "from accessing a cross-origin "
+                         "frame.");
+    if (part == 8) {
+        frame_effective_origin(idx, buf,
+                               (int)sizeof buf);
+        return JS_NewString(ctx, buf);
+    }
     loc_part(g_if.fr[idx].url, loc_whats[part], buf,
              (int)sizeof buf);
     return JS_NewString(ctx, buf);
@@ -1195,10 +1460,92 @@ static JSValue loc_assign(JSContext *ctx, JSValueConst t,
                           int argc, JSValueConst *argv,
                           int magic)
 {
+    /* magic: frame idx * 2 + (0 assign, 1 replace);
+       assign is not cross-origin reachable, replace
+       is (the cross-origin Location whitelist) */
+    int idx = magic / 2, is_replace = magic % 2;
     (void)t;
     if (argc < 1)
         return JS_UNDEFINED;
-    return win_location_set(ctx, t, argv[0], magic);
+    if (!is_replace && !can_access_frame(idx))
+        return sec_error(ctx,
+                         "Blocked a frame with origin "
+                         "from accessing a cross-origin "
+                         "frame.");
+    return win_location_set(ctx, t, argv[0], idx);
+}
+/* ORIGIN-S1: the parent Location as the child sees
+   it - same cross-origin rules, setter navigates
+   the top document (sandbox top-navigation gate
+   applies) */
+static JSValue parent_loc_get(JSContext *ctx,
+                              JSValueConst t, int magic)
+{
+    int idx = magic / 16, part = magic % 16;
+    char buf[640];
+    (void)t;
+    if (!frame_can_access_parent(idx))
+        return sec_error(ctx,
+                         "Blocked a frame with origin "
+                         "from accessing a cross-origin "
+                         "frame.");
+    if (part == 8) {
+        frame_effective_origin(-1, buf,
+                               (int)sizeof buf);
+        return JS_NewString(ctx, buf);
+    }
+    loc_part(g_if.page_url, loc_whats[part], buf,
+             (int)sizeof buf);
+    return JS_NewString(ctx, buf);
+}
+static JSValue parent_loc_set(JSContext *ctx,
+                              JSValueConst t,
+                              JSValueConst v, int magic)
+{
+    JSValue loc;
+    /* magic is the frame idx from the parent proxy,
+       idx*16 from the parent Location href setter */
+    if (magic >= IF_MAX)
+        magic /= 16;
+    (void)t;
+    if (frame_sandboxed(magic, FRAME_F_TOPNAV)) {
+        marker2("nav-blocked", "parent-location", "");
+        return JS_UNDEFINED;
+    }
+    loc = JS_GetPropertyStr(ctx, g_if.glob, "location");
+    JS_SetPropertyStr(ctx, loc, "href",
+                      JS_DupValue(ctx, v));
+    JS_FreeValue(ctx, loc);
+    return JS_UNDEFINED;
+}
+static JSValue parent_loc_assign(JSContext *ctx,
+                                 JSValueConst t, int argc,
+                                 JSValueConst *argv,
+                                 int magic)
+{
+    int idx = magic / 2, is_replace = magic % 2;
+    (void)t;
+    if (argc < 1)
+        return JS_UNDEFINED;
+    if (!is_replace && !frame_can_access_parent(idx))
+        return sec_error(ctx,
+                         "Blocked a frame with origin "
+                         "from accessing a cross-origin "
+                         "frame.");
+    return parent_loc_set(ctx, t, argv[0], idx);
+}
+static JSValue parent_loc_tostring(JSContext *ctx,
+                                   JSValueConst t, int argc,
+                                   JSValueConst *argv,
+                                   int magic)
+{
+    (void)t; (void)argc; (void)argv;
+    if (!frame_can_access_parent(magic))
+        return sec_error(ctx,
+                         "Blocked a frame with origin "
+                         "from accessing a cross-origin "
+                         "frame.");
+    return JS_NewString(ctx, g_if.page_url);
 }
 static JSValue loc_reload(JSContext *ctx, JSValueConst t,
                           int argc, JSValueConst *argv,
@@ -1217,6 +1564,11 @@ static JSValue loc_tostring(JSContext *ctx, JSValueConst t,
                             int magic)
 {
     (void)t; (void)argc; (void)argv;
+    if (!can_access_frame(magic))
+        return sec_error(ctx,
+                         "Blocked a frame with origin "
+                         "from accessing a cross-origin "
+                         "frame.");
     return JS_NewString(ctx, g_if.fr[magic].url);
 }
 
@@ -1426,84 +1778,92 @@ static JSValue doc_domain_get(JSContext *ctx,
 {
     char buf[320];
     (void)t;
-    loc_part(g_if.fr[magic].url, "hostname", buf,
-             (int)sizeof buf);
+    if (g_if.fr[magic].domain[0])
+        return JS_NewString(ctx,
+                            g_if.fr[magic].domain);
+    origin_host(g_if.fr[magic].origin, buf,
+                (int)sizeof buf);
     return JS_NewString(ctx, buf);
+}
+static JSValue doc_domain_set(JSContext *ctx,
+                              JSValueConst t,
+                              JSValueConst v, int magic)
+{
+    const char *sv = JS_ToCString(ctx, v);
+    char norm[256];
+    int ok;
+    (void)t;
+    ok = sv && domain_set_ok(g_if.fr[magic].origin,
+                             g_if.fr[magic].domain, sv,
+                             norm, (int)sizeof norm);
+    JS_FreeCString(ctx, sv);
+    if (!ok)
+        return sec_error(
+            ctx,
+            "Failed to set the 'domain' property on "
+            "'Document': the value is not a suffix of "
+            "the current domain.");
+    scopy(g_if.fr[magic].domain, norm,
+          (int)sizeof g_if.fr[magic].domain);
+    return JS_UNDEFINED;
 }
 static JSValue doc_cookie_get(JSContext *ctx,
                               JSValueConst t, int magic)
 {
+    char buf[2048];
     (void)t;
-    return JS_NewString(ctx, g_if.fr[magic].cookie);
+    /* ORIGIN-S1: opaque origin (sandbox / data:)
+       cookie access throws; otherwise the ui.c jar
+       answers by child URL (domain/path/HttpOnly
+       rules live there) */
+    if (seq(g_if.fr[magic].origin, "null"))
+        return sec_error(
+            ctx,
+            "Failed to read the 'cookie' property "
+            "from 'Document': the document is "
+            "sandboxed and lacks the "
+            "'allow-same-origin' flag.");
+    {
+        /* srcdoc / about:blank / blob: documents
+           inherit the origin; their cookie face is
+           that origin's jar root */
+        char curl[4400];
+        if (starts_ci(g_if.fr[magic].url, "http://") ||
+            starts_ci(g_if.fr[magic].url, "https://"))
+            scopy(curl, g_if.fr[magic].url,
+                  (int)sizeof curl);
+        else
+            snprintf(curl, sizeof curl, "%s/",
+                     g_if.fr[magic].origin);
+        js_host_cookie_get(curl, buf, (int)sizeof buf);
+    }
+    return JS_NewString(ctx, buf);
 }
 static JSValue doc_cookie_set(JSContext *ctx,
                               JSValueConst t,
                               JSValueConst v, int magic)
 {
-    /* stated subset: per-frame store, first pair only,
-       attributes ignored, not shared with the network
-       cookie jar */
-    const char *s = JS_ToCString(ctx, v);
-    char pair[256], name[96];
-    const char *semi, *eq;
-    int plen;
+    const char *sv;
     (void)t;
-    if (!s)
-        return JS_UNDEFINED;
-    semi = strchr(s, ';');
-    plen = semi ? (int)(semi - s) : (int)strlen(s);
-    if (plen >= (int)sizeof pair)
-        plen = (int)sizeof pair - 1;
-    memcpy(pair, s, plen);
-    pair[plen] = 0;
-    eq = strchr(pair, '=');
-    if (eq) {
-        int nl = (int)(eq - pair);
-        char *store = g_if.fr[magic].cookie;
-        if (nl >= (int)sizeof name)
-            nl = (int)sizeof name - 1;
-        memcpy(name, pair, nl);
-        name[nl] = 0;
-        /* drop an existing pair with this name */
-        {
-            char out[512];
-            const char *p = store;
-            out[0] = 0;
-            while (*p) {
-                const char *e = strstr(p, "; ");
-                int len = e ? (int)(e - p)
-                            : (int)strlen(p);
-                int keep = !(len > nl && p[nl] == '=' &&
-                             strncmp(p, name, nl) == 0);
-                if (keep) {
-                    int cur = (int)strlen(out);
-                    if (cur && cur < (int)sizeof out - 2) {
-                        out[cur++] = ';';
-                        out[cur++] = ' ';
-                        out[cur] = 0;
-                    }
-                    if (cur + len < (int)sizeof out) {
-                        memcpy(out + cur, p, len);
-                        out[cur + len] = 0;
-                    }
-                }
-                if (!e)
-                    break;
-                p = e + 2;
-            }
-            scopy(store, out, 512);
-        }
-        {
-            int cur = (int)strlen(store);
-            if (cur && cur < 510) {
-                store[cur++] = ';';
-                store[cur++] = ' ';
-                store[cur] = 0;
-            }
-            scopy(store + cur, pair, 512 - cur);
-        }
+    if (seq(g_if.fr[magic].origin, "null"))
+        return sec_error(
+            ctx,
+            "Failed to set the 'cookie' property on "
+            "'Document': the document is sandboxed "
+            "and lacks the 'allow-same-origin' flag.");
+    sv = JS_ToCString(ctx, v);
+    if (sv) {
+        char curl[4400];
+        if (starts_ci(g_if.fr[magic].url, "http://") ||
+            starts_ci(g_if.fr[magic].url, "https://"))
+            scopy(curl, g_if.fr[magic].url,
+                  (int)sizeof curl);
+        else
+            snprintf(curl, sizeof curl, "%s/",
+                     g_if.fr[magic].origin);
+        js_host_cookie_set(curl, sv);
     }
-    JS_FreeCString(ctx, s);
+    JS_FreeCString(ctx, sv);
     return JS_UNDEFINED;
 }
 static JSValue doc_create_element(JSContext *ctx,
@@ -1610,6 +1970,199 @@ static JSValue doc_has_focus(JSContext *ctx, JSValueConst t,
     return JS_TRUE;
 }
 
+/* ---------- ORIGIN-S1: child Web Storage ----------
+   Same-origin child shares the page store (the
+   forwarded global). A cross-origin child gets a
+   store partitioned by its own origin from this
+   in-memory table (stated: not persisted, named
+   properties not modelled, caps below). An opaque
+   child throws on window.localStorage access; the
+   bare identifier in child script binds to a
+   throwing-methods object (stated). */
+#define IF_STORE_MAX 96
+struct if_store_ent {
+    int used, kind; /* 0 local, 1 session */
+    char origin[320];
+    char key[128];
+    char val[1024];
+};
+static struct if_store_ent g_if_store[IF_STORE_MAX];
+static int store_find(int kind, const char *origin,
+                      const char *key)
+{
+    int i;
+    for (i = 0; i < IF_STORE_MAX; i++)
+        if (g_if_store[i].used &&
+            g_if_store[i].kind == kind &&
+            seq(g_if_store[i].origin, origin) &&
+            seq(g_if_store[i].key, key))
+            return i;
+    return -1;
+}
+/* magic: frame idx * 2 + kind; the origin is read
+   live so a navigated frame partitions by its new
+   origin */
+static const char *store_origin(int magic)
+{
+    return g_if.fr[magic / 2].origin;
+}
+static JSValue store_get_item(JSContext *ctx,
+                              JSValueConst t, int argc,
+                              JSValueConst *argv,
+                              int magic)
+{
+    const char *key;
+    int i;
+    (void)t;
+    if (argc < 1)
+        return JS_ThrowTypeError(
+            ctx, "getItem requires 1 argument");
+    key = JS_ToCString(ctx, argv[0]);
+    if (!key)
+        return JS_EXCEPTION;
+    i = store_find(magic % 2, store_origin(magic), key);
+    JS_FreeCString(ctx, key);
+    if (i < 0)
+        return JS_NULL;
+    return JS_NewString(ctx, g_if_store[i].val);
+}
+static JSValue store_set_item(JSContext *ctx,
+                              JSValueConst t, int argc,
+                              JSValueConst *argv,
+                              int magic)
+{
+    const char *key, *val;
+    int i;
+    (void)t;
+    if (argc < 2)
+        return JS_ThrowTypeError(
+            ctx, "setItem requires 2 arguments");
+    key = JS_ToCString(ctx, argv[0]);
+    val = key ? JS_ToCString(ctx, argv[1]) : 0;
+    if (!key || !val) {
+        JS_FreeCString(ctx, key);
+        JS_FreeCString(ctx, val);
+        return JS_EXCEPTION;
+    }
+    i = store_find(magic % 2, store_origin(magic), key);
+    if (i < 0) {
+        for (i = 0; i < IF_STORE_MAX; i++)
+            if (!g_if_store[i].used)
+                break;
+        if (i >= IF_STORE_MAX) {
+            JS_FreeCString(ctx, key);
+            JS_FreeCString(ctx, val);
+            return sec_error(ctx, "storage quota "
+                                  "exceeded");
+        }
+        g_if_store[i].used = 1;
+        g_if_store[i].kind = magic % 2;
+        scopy(g_if_store[i].origin,
+              store_origin(magic),
+              (int)sizeof g_if_store[i].origin);
+        scopy(g_if_store[i].key, key,
+              (int)sizeof g_if_store[i].key);
+    }
+    scopy(g_if_store[i].val, val,
+          (int)sizeof g_if_store[i].val);
+    JS_FreeCString(ctx, key);
+    JS_FreeCString(ctx, val);
+    return JS_UNDEFINED;
+}
+static JSValue store_remove_item(JSContext *ctx,
+                                 JSValueConst t,
+                                 int argc,
+                                 JSValueConst *argv,
+                                 int magic)
+{
+    const char *key;
+    int i;
+    (void)t;
+    if (argc < 1)
+        return JS_ThrowTypeError(
+            ctx, "removeItem requires 1 argument");
+    key = JS_ToCString(ctx, argv[0]);
+    if (!key)
+        return JS_EXCEPTION;
+    i = store_find(magic % 2, store_origin(magic), key);
+    if (i >= 0)
+        g_if_store[i].used = 0;
+    JS_FreeCString(ctx, key);
+    return JS_UNDEFINED;
+}
+static JSValue store_clear(JSContext *ctx,
+                           JSValueConst t, int argc,
+                           JSValueConst *argv, int magic)
+{
+    int i;
+    (void)t; (void)argc; (void)argv;
+    for (i = 0; i < IF_STORE_MAX; i++)
+        if (g_if_store[i].used &&
+            g_if_store[i].kind == magic % 2 &&
+            seq(g_if_store[i].origin,
+                store_origin(magic)))
+            g_if_store[i].used = 0;
+    return JS_UNDEFINED;
+}
+static JSValue store_key(JSContext *ctx, JSValueConst t,
+                         int argc, JSValueConst *argv,
+                         int magic)
+{
+    int32_t want = 0;
+    int i, n = 0;
+    (void)t;
+    if (argc < 1)
+        return JS_ThrowTypeError(
+            ctx, "key requires 1 argument");
+    JS_ToInt32(ctx, &want, argv[0]);
+    for (i = 0; i < IF_STORE_MAX; i++)
+        if (g_if_store[i].used &&
+            g_if_store[i].kind == magic % 2 &&
+            seq(g_if_store[i].origin,
+                store_origin(magic))) {
+            if (n == want)
+                return JS_NewString(
+                    ctx, g_if_store[i].key);
+            n++;
+        }
+    return JS_NULL;
+}
+static JSValue store_length_get(JSContext *ctx,
+                                JSValueConst t, int magic)
+{
+    int i, n = 0;
+    (void)t;
+    for (i = 0; i < IF_STORE_MAX; i++)
+        if (g_if_store[i].used &&
+            g_if_store[i].kind == magic % 2 &&
+            seq(g_if_store[i].origin,
+                store_origin(magic)))
+            n++;
+    return JS_NewInt32(ctx, n);
+}
+static JSValue store_throw_fn(JSContext *ctx,
+                              JSValueConst t, int argc,
+                              JSValueConst *argv,
+                              int magic)
+{
+    (void)t; (void)argc; (void)argv; (void)magic;
+    return sec_error(
+        ctx,
+        "Failed to read the 'localStorage' property "
+        "from 'Window': the document is sandboxed "
+        "and lacks the 'allow-same-origin' flag.");
+}
+static JSValue store_throw_get(JSContext *ctx,
+                               JSValueConst t, int magic)
+{
+    (void)t; (void)magic;
+    return sec_error(
+        ctx,
+        "Failed to read the 'localStorage' property "
+        "from 'Window': the document is sandboxed "
+        "and lacks the 'allow-same-origin' flag.");
+}
+
 /* ---------- object builders ---------- */
 static void set_prop(JSContext *ctx, JSValue obj,
                      const char *name, JSValue v)
@@ -1667,7 +2220,7 @@ static const char *const g_fwd_names[] = {
     "clearTimeout", "setInterval", "clearInterval",
     "requestAnimationFrame", "cancelAnimationFrame",
     "getComputedStyle", "matchMedia", "history",
-    "localStorage", "sessionStorage", "structuredClone",
+    "structuredClone",
     "MessageChannel", "MessagePort", "URL",
     "URLSearchParams", "Event", "CustomEvent",
     "MessageEvent", "getSelection", "crypto",
@@ -1692,6 +2245,64 @@ static void install_fwd_props(JSContext *ctx, JSValue win)
         def_getset(ctx, win, g_fwd_names[i], fwd_get, 0,
                    i);
 }
+/* ORIGIN-S1: the storage object a child script
+   binds to (see the table comment above) */
+static JSValue frame_storage_obj(JSContext *ctx, int idx,
+                                 int kind)
+{
+    JSValue o;
+    if (seq(g_if.fr[idx].origin, "null")) {
+        o = JS_NewObject(ctx);
+        def_fn(ctx, o, "getItem", 1, store_throw_fn, 0);
+        def_fn(ctx, o, "setItem", 2, store_throw_fn, 0);
+        def_fn(ctx, o, "removeItem", 1, store_throw_fn,
+               0);
+        def_fn(ctx, o, "clear", 0, store_throw_fn, 0);
+        def_fn(ctx, o, "key", 1, store_throw_fn, 0);
+        def_getset(ctx, o, "length", store_throw_get, 0,
+                   0);
+        return o;
+    }
+    if (origin_same(g_if.fr[idx].origin,
+                    g_if.page_origin))
+        return JS_GetPropertyStr(
+            ctx, g_if.glob,
+            kind ? "sessionStorage" : "localStorage");
+    o = JS_NewObject(ctx);
+    def_fn(ctx, o, "getItem", 1, store_get_item,
+           idx * 2 + kind);
+    def_fn(ctx, o, "setItem", 2, store_set_item,
+           idx * 2 + kind);
+    def_fn(ctx, o, "removeItem", 1, store_remove_item,
+           idx * 2 + kind);
+    def_fn(ctx, o, "clear", 0, store_clear,
+           idx * 2 + kind);
+    def_fn(ctx, o, "key", 1, store_key, idx * 2 + kind);
+    def_getset(ctx, o, "length", store_length_get, 0,
+               idx * 2 + kind);
+    return o;
+}
+static JSValue win_storage_get(JSContext *ctx,
+                               JSValueConst t, int magic)
+{
+    /* magic: frame idx * 2 + kind */
+    (void)t;
+    if (seq(g_if.fr[magic / 2].origin, "null"))
+        return sec_error(
+            ctx,
+            "Failed to read the 'localStorage' "
+            "property from 'Window': the document "
+            "is sandboxed and lacks the "
+            "'allow-same-origin' flag.");
+    if (!can_access_frame(magic / 2) &&
+        g_if.cur_frame != magic / 2)
+        return sec_error(ctx,
+                         "Blocked a frame with origin "
+                         "from accessing a cross-origin "
+                         "frame.");
+    return frame_storage_obj(ctx, magic / 2, magic % 2);
+}
+
 /* COOPCOEP-S1: child crossOriginIsolated truth */
 static JSValue win_isolated_get(JSContext *ctx,
                                 JSValueConst t,
@@ -1711,11 +2322,13 @@ static void build_frame_objects(int idx)
     JSValue doc = JS_NewObject(ctx);
     JSValue loc = JS_NewObject(ctx);
     JSValue par = JS_NewObject(ctx);
+    JSValue ploc = JS_NewObject(ctx);
     int i;
     F->win = win;
     F->doc = doc;
     F->loc = loc;
     F->parent_proxy = par;
+    F->parent_loc = ploc;
 
     /* location */
     for (i = 0; i < 9; i++)
@@ -1723,8 +2336,10 @@ static void build_frame_objects(int idx)
                    i == 0 ? loc_href_set : 0,
                    idx * 16 + i);
     {
-        def_fn(ctx, loc, "assign", 1, loc_assign, idx);
-        def_fn(ctx, loc, "replace", 1, loc_assign, idx);
+        def_fn(ctx, loc, "assign", 1, loc_assign,
+               idx * 2);
+        def_fn(ctx, loc, "replace", 1, loc_assign,
+               idx * 2 + 1);
         def_fn(ctx, loc, "reload", 0, loc_reload, idx);
         def_fn(ctx, loc, "toString", 0, loc_tostring, idx);
         def_getset(ctx, win, "document", win_document_get, 0, idx);
@@ -1735,6 +2350,12 @@ static void build_frame_objects(int idx)
         def_getset(ctx, win, "closed", win_closed_get, 0, idx);
         def_getset(ctx, win, "crossOriginIsolated",
                    win_isolated_get, 0, idx);
+        def_getset(ctx, win, "origin", win_origin_get, 0,
+                   idx);
+        def_getset(ctx, win, "localStorage",
+                   win_storage_get, 0, idx * 2);
+        def_getset(ctx, win, "sessionStorage",
+                   win_storage_get, 0, idx * 2 + 1);
         def_getset(ctx, win, "innerWidth", win_dim_get, 0, idx * 2);
         def_getset(ctx, win, "innerHeight", win_dim_get, 0, idx * 2 + 1);
         def_getset(ctx, win, "outerWidth", win_dim_get, 0, idx * 2);
@@ -1776,7 +2397,18 @@ static void build_frame_objects(int idx)
     /* parent proxy (what the child sees as parent/top) */
     {
         def_getset(ctx, par, "document", parent_document_get, 0, idx);
-        def_getset(ctx, par, "location", parent_location_get, 0, idx);
+        def_getset(ctx, par, "location", parent_location_get, parent_loc_set, idx);
+        def_getset(ctx, par, "origin", parent_origin_get, 0, idx);
+        for (i = 0; i < 9; i++)
+            def_getset(ctx, ploc, loc_whats[i],
+                       parent_loc_get,
+                       i == 0 ? parent_loc_set : 0, idx * 16 + i);
+        def_fn(ctx, ploc, "assign", 1,
+               parent_loc_assign, idx * 2);
+        def_fn(ctx, ploc, "replace", 1,
+               parent_loc_assign, idx * 2 + 1);
+        def_fn(ctx, ploc, "toString", 0,
+               parent_loc_tostring, idx);
         def_getset(ctx, par, "length", win_length_get, 0, idx);
         def_getset(ctx, par, "closed", win_closed_get, 0, idx);
         def_fn(ctx, par, "postMessage", 1, parent_post_message, idx);
@@ -1803,7 +2435,7 @@ static void build_frame_objects(int idx)
         def_getset(ctx, doc, "referrer", doc_referrer_get,
                    0, idx);
         def_getset(ctx, doc, "documentURI", doc_url_get, 0, idx);
-        def_getset(ctx, doc, "domain", doc_domain_get, 0, idx);
+        def_getset(ctx, doc, "domain", doc_domain_get, doc_domain_set, idx);
         def_getset(ctx, doc, "cookie", doc_cookie_get, doc_cookie_set, idx);
         def_getset(ctx, doc, "location", win_location_get, win_location_set, idx);
         def_fn(ctx, doc, "getElementById", 1, doc_get_by_id, idx);
@@ -1859,7 +2491,7 @@ static int ensure_frame(int host)
     F->host = host;
     F->root = -1;
     F->win = F->doc = F->parent_proxy = F->loc =
-        JS_UNDEFINED;
+        F->parent_loc = JS_UNDEFINED;
     scopy(F->url, "about:blank", (int)sizeof F->url);
     scopy(F->origin, g_if.page_origin,
           (int)sizeof F->origin);
@@ -1877,10 +2509,11 @@ static void run_child_script(int idx, const char *code,
         "(function(window,document,parent,top,frames,"
         "location,addEventListener,removeEventListener,"
         "postMessage,frameElement,name,self,alert,"
-        "confirm,prompt,open){\n";
+        "confirm,prompt,open,localStorage,"
+        "sessionStorage){\n";
     size_t cap = strlen(prefix) + strlen(code) + 8;
     char *src = (char *)malloc(cap);
-    JSValue fn, r, args[16];
+    JSValue fn, r, args[18];
     int saved, i;
     if (!src)
         return;
@@ -1915,7 +2548,7 @@ static void run_child_script(int idx, const char *code,
     args[8] = JS_NewCFunctionMagic(
         ctx, win_post_message, "postMessage", 1,
         JS_CFUNC_generic_magic, idx);
-    args[9] = origin_same(F->origin, g_if.page_origin)
+    args[9] = docs_same_origin(idx, -1)
                   ? js_el_wrap_node(F->host)
                   : JS_NULL;
     {
@@ -1938,9 +2571,11 @@ static void run_child_script(int idx, const char *code,
     args[15] = JS_NewCFunctionMagic(
         ctx, win_open, "open", 1,
         JS_CFUNC_generic_magic, idx);
+    args[16] = frame_storage_obj(ctx, idx, 0);
+    args[17] = frame_storage_obj(ctx, idx, 1);
     saved = g_if.cur_frame;
     g_if.cur_frame = idx;
-    r = JS_Call(ctx, fn, F->win, 16, args);
+    r = JS_Call(ctx, fn, F->win, 18, args);
     g_if.cur_frame = saved;
     if (JS_IsException(r)) {
         JSValue e = JS_GetException(ctx);
@@ -1951,7 +2586,7 @@ static void run_child_script(int idx, const char *code,
     }
     JS_FreeValue(ctx, r);
     JS_FreeValue(ctx, fn);
-    for (i = 0; i < 16; i++)
+    for (i = 0; i < 18; i++)
         JS_FreeValue(ctx, args[i]);
 }
 
@@ -2301,7 +2936,7 @@ static void load_frame(int idx, const char *url_override,
     struct frame_state *F = &g_if.fr[idx];
     int host = F->host, root, flags;
     char *html = 0;
-    char final_url[512];
+    char final_url[4096];
     static char child_hdrs[2048];
     int child_hlen = 0;
     int inherit_origin = 0, fetch_failed = 0;
@@ -2346,6 +2981,7 @@ static void load_frame(int idx, const char *url_override,
     frame_set_flags(host, flags);
     listeners_clear(F->listeners, &F->nlisteners);
     F->cookie[0] = 0;
+    F->domain[0] = 0; /* ORIGIN-S1: fresh document */
     F->scroll_x = F->scroll_y = 0;
     final_url[0] = 0;
 
@@ -2357,7 +2993,7 @@ static void load_frame(int idx, const char *url_override,
               (int)sizeof final_url);
         inherit_origin = 1;
     } else {
-        char src[512], abs[512];
+        char src[4096], abs[4096];
         const char *want = url_override;
         if (!want) {
             if (dom_get_attr(host, "src", src,
@@ -2429,6 +3065,33 @@ static void load_frame(int idx, const char *url_override,
                     }
                     html[o] = 0;
                 }
+            }
+        } else if (starts_ci(want, "blob:")) {
+            /* ORIGIN-S1: blob: subdocument inherits
+               the creator origin encoded in the URL
+               (legacy blob:alexphone-* inherits the
+               page origin); bytes from the worker.c
+               blob store */
+            char *body_out = 0;
+            int out_len = 0;
+            scopy(final_url, want,
+                  (int)sizeof final_url);
+            if (wk_blob_url_lookup(want, &body_out,
+                                   &out_len) == 0 &&
+                body_out) {
+                html = body_out;
+                if (starts_ci(want + 5, "http://") ||
+                    starts_ci(want + 5, "https://"))
+                    inherit_origin = 0;
+                else
+                    inherit_origin = 1;
+            } else {
+                fetch_failed = 1;
+                html = (char *)malloc(512);
+                if (html)
+                    snprintf(html, 512,
+                             "<p>frame load failed</p>");
+                inherit_origin = 1;
             }
         } else if (starts_ci(want, "javascript:")) {
             marker2("javascript-url-skip", want, "");
@@ -2667,7 +3330,7 @@ frame_done:
 /* ---------- scan / tick / install ---------- */
 static void frame_key(int host, char *out, int cap)
 {
-    char src[400];
+    char src[4096];
     if (dom_has_attr(host, "srcdoc")) {
         /* srcdoc wins; key on a cheap hash + length */
         char *buf = (char *)malloc(128 * 1024);
@@ -2692,7 +3355,7 @@ static void scan_frames(void)
 {
     int n, total = dom_node_count();
     for (n = 1; n < total; n++) {
-        char tag[24], key[512];
+        char tag[24], key[4096];
         int idx;
         if (dom_node_dead(n))
             continue;
@@ -2964,7 +3627,7 @@ static void iframe_tick_body(void *arg)
     for (i = 0; i < IF_MAX; i++) {
         struct frame_state *F = &g_if.fr[i];
         if (i < g_if.nfr && F->nav_pending) {
-            char url[512], method[8], body[2048];
+            char url[4096], method[8], body[2048];
             int blen = F->pblen;
             scopy(url, F->pending_url, (int)sizeof url);
             scopy(method, F->pending_method,
@@ -3005,6 +3668,7 @@ void iframe_end_page(void)
             JS_FreeValue(g_if.ctx, F->doc);
             JS_FreeValue(g_if.ctx, F->parent_proxy);
             JS_FreeValue(g_if.ctx, F->loc);
+            JS_FreeValue(g_if.ctx, F->parent_loc);
         }
         listeners_clear(g_if.plisteners,
                         &g_if.nplisteners);

@@ -24732,6 +24732,87 @@ static int cookie_header(const char *url, char *out,
     return n;
 }
 
+/* ORIGIN-S1: document.cookie script face over the
+   jar. The getter answers for url with HttpOnly
+   cookies withheld (the wire header keeps them);
+   the setter rides cookie_set_one, so domain/path/
+   expiry validation is the jar's own, except a
+   script-set HttpOnly attribute is ignored (the
+   browser rule) by stripping that attribute token
+   first. Opaque-origin callers never reach here
+   (iframe.c / jsrun.c throw or suppress). */
+int js_host_cookie_get(const char *url, char *out, int cap)
+{
+    char host[CK_DOM_CAP], path[CK_PATH_CAP];
+    int https = web_starts_ci(url, "https://");
+    int i, n = 0;
+    if (cap > 0)
+        out[0] = 0;
+    if (!web_starts_ci(url, "http://") && !https)
+        return 0;
+    ck_purge_expired();
+    ck_url_host(url, host, (int)sizeof(host));
+    ck_url_path(url, path, (int)sizeof(path));
+    for (i = 0; i < g_ncookies; i++) {
+        struct web_cookie *c = &g_cookies[i];
+        int need, k;
+        if (c->httponly)
+            continue;
+        if (c->secure && !https)
+            continue;
+        if (!ck_dom_match(c, host))
+            continue;
+        if (!ck_path_match(c, path))
+            continue;
+        need = web_slen(c->name) + 1 + web_slen(c->value) +
+               (n ? 2 : 0);
+        if (n + need > cap - 1)
+            continue;
+        if (n) {
+            out[n++] = ';';
+            out[n++] = ' ';
+        }
+        for (k = 0; c->name[k]; k++)
+            out[n++] = c->name[k];
+        out[n++] = '=';
+        for (k = 0; c->value[k]; k++)
+            out[n++] = c->value[k];
+        out[n] = 0;
+    }
+    return n;
+}
+void js_host_cookie_set(const char *url, const char *val)
+{
+    static char clean[CK_LINE_CAP];
+    int i = 0, o = 0;
+    if (!web_starts_ci(url, "http://") &&
+        !web_starts_ci(url, "https://"))
+        return;
+    /* copy, dropping a ; HttpOnly attribute segment */
+    while (val[i] && o < CK_LINE_CAP - 1) {
+        if (val[i] == ';') {
+            int j = i + 1, k;
+            static const char tok[] = "httponly";
+            while (val[j] == ' ')
+                j++;
+            for (k = 0; tok[k]; k++)
+                if (web_lower((u8)val[j + k]) != tok[k])
+                    break;
+            if (!tok[k] &&
+                (val[j + k] == ';' || val[j + k] == ' ' ||
+                 val[j + k] == 0 || val[j + k] == '=')) {
+                i = j + k;
+                while (val[i] && val[i] != ';')
+                    i++;
+                continue;
+            }
+        }
+        clean[o++] = val[i++];
+    }
+    clean[o] = 0;
+    cookie_set_one(url, (const u8 *)clean, o);
+}
+
 static void cookies_clear(void)
 {
     int n = g_ncookies;

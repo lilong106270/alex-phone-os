@@ -157,19 +157,25 @@ static void wk_marker(const char *a, const char *b)
     js_host_marker(buf);
 }
 /* origin of an http(s) URL, default port stripped;
-   "opaque" otherwise */
+   "null" otherwise (ORIGIN-S1 serialization; blob:
+   carries its creator origin) */
 static void wk_origin_of(const char *url, char *out, int cap)
 {
-    const char *p = strstr(url, "://");
+    const char *p;
     const char *auth, *end;
     int n, https;
+    if (wk_starts(url, "blob:")) {
+        wk_origin_of(url + 5, out, cap);
+        return;
+    }
+    p = strstr(url, "://");
     if (!p) {
-        wk_scopy(out, "opaque", cap);
+        wk_scopy(out, "null", cap);
         return;
     }
     https = (p - url == 5);
     if (!(p - url == 4 || https)) {
-        wk_scopy(out, "opaque", cap);
+        wk_scopy(out, "null", cap);
         return;
     }
     auth = p + 3;
@@ -1933,15 +1939,17 @@ void wk_blob_url_revoke(int id)
                    sizeof g_wk.bloburls[i]);
         }
 }
-static int wk_blob_url_lookup(const char *url, char **out,
-                              int *out_len)
+int wk_blob_url_lookup(const char *url, char **out,
+                       int *out_len)
 {
-    static const char pre[] = "blob:alexphone-blob-";
+    /* ORIGIN-S1: blob:<origin>/alexphone-blob-<id>,
+       legacy blob:alexphone-blob-<id> still parses */
+    const char *pre = strstr(url, "alexphone-blob-");
     int id = 0, i;
     const char *p;
-    if (!wk_starts(url, pre))
+    if (!pre || !wk_starts(url, "blob:"))
         return -1;
-    p = url + sizeof(pre) - 1;
+    p = pre + 15;
     if (!*p)
         return -1;
     while (*p >= '0' && *p <= '9')
@@ -2631,8 +2639,22 @@ static JSValue wk_create_worker(JSContext *ctx, int shared,
     }
     if (wk_starts(ref, "data:") || wk_starts(ref, "blob:")) {
         wk_scopy(url, ref, sizeof url);
-        wk_scopy(origin, g_wk.clients[client].origin,
-                 sizeof origin);
+        if (wk_starts(ref, "blob:") &&
+            strstr(ref, "alexphone-blob-") &&
+            ref[5] != 'a') {
+            /* ORIGIN-S1: a blob worker inherits the
+               creator origin encoded in the URL and
+               must match the creating document */
+            wk_origin_of(ref, origin, sizeof origin);
+            if (!wk_eq(origin,
+                       g_wk.clients[client].origin))
+                return wk_throw_dom(
+                    ctx, "SecurityError",
+                    "worker script must be same-origin");
+        } else
+            wk_scopy(origin,
+                     g_wk.clients[client].origin,
+                     sizeof origin);
     } else {
         if (sw_host_resolve(g_wk.clients[client].base_url,
                             ref, url, sizeof url) != 0)
@@ -3353,6 +3375,7 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
         int vlen;
         memset(&rq, 0, sizeof rq);
         rq.worker_url = g_wk.workers[wi].url;
+        rq.origin = g_wk.workers[wi].origin;
         rq.csp_realm_url = g_wk.workers[wi].url;
         rq.url = url;
         rq.method = method;
@@ -3667,8 +3690,18 @@ static JSValue wk_url_create(JSContext *ctx, JSValueConst t,
     id = wk_blob_url_register(b->data, (int)b->len, b->type);
     if (id < 0)
         return JS_ThrowRangeError(ctx, "too many blob URLs");
-    snprintf(buf, sizeof buf, "blob:alexphone-blob-%d", id);
-    return JS_NewString(ctx, buf);
+    {
+        int client = wk_client_of_ctx(ctx);
+        char big[512];
+        snprintf(big, sizeof big,
+                 "blob:%s/alexphone-blob-%d",
+                 client >= 0
+                     ? g_wk.clients[client].origin
+                     : "null",
+                 id);
+        (void)buf;
+        return JS_NewString(ctx, big);
+    }
 }
 static JSValue wk_url_revoke(JSContext *ctx, JSValueConst t,
                              int argc, JSValueConst *argv)
@@ -3677,10 +3710,11 @@ static JSValue wk_url_revoke(JSContext *ctx, JSValueConst t,
     if (argc > 0) {
         const char *s = JS_ToCString(ctx, argv[0]);
         if (s) {
-            static const char pre[] = "blob:alexphone-blob-";
-            if (wk_starts(s, pre))
+            const char *pre =
+                strstr(s, "alexphone-blob-");
+            if (pre && wk_starts(s, "blob:"))
                 {
-                const char *d = s + sizeof(pre) - 1;
+                const char *d = pre + 15;
                 int id = 0;
                 while (*d >= '0' && *d <= '9')
                     id = id * 10 + (*d++ - '0');
@@ -4203,6 +4237,9 @@ static void wk_install_worker_globals(JSContext *ctx, int wi)
     const char *u = W->url;
     JS_SetPropertyStr(ctx, glob, "self",
                       JS_DupValue(ctx, glob));
+    /* ORIGIN-S1: self.origin === location.origin */
+    JS_SetPropertyStr(ctx, glob, "origin",
+                      JS_NewString(ctx, W->origin));
     JS_SetPropertyStr(ctx, glob, "name",
                       JS_NewString(ctx, W->name));
     if (!W->shared)

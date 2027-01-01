@@ -51422,6 +51422,670 @@ function runWorker() {
        "console.log(PREFIX + ' ready=ok');"
        if extra else "runWorker();")
 
+
+# ORIGIN-S1 fixtures: origin serialization, cross-origin
+# Location whitelist, document.domain relaxation,
+# opaque origins (sandbox/data:), srcdoc/blob
+# inheritance, storage/cookie partitioning, fetch
+# Origin + referrer, worker/SW realm origin.
+ORIGIN_CHILD_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN Child</title></head><body>
+<p id="msg">origin-child</p>
+<script>
+var tag = (location.search.match(/tag=([a-z0-9]+)/) ||
+           [])[1] || "child";
+function attempt(fn) {
+  try { return { v: fn() }; }
+  catch (e) { return { err: e.name }; }
+}
+var store = attempt(function () {
+  localStorage.setItem("origin-child-" + tag, tag);
+  return localStorage.getItem("origin-child-" + tag);
+});
+var cook = attempt(function () {
+  document.cookie = "origin-c-" + tag + "=1; Path=/";
+  return document.cookie;
+});
+var report = {
+  type: "origin-report", tag: tag,
+  origin: window.origin, locOrigin: location.origin,
+  domain: document.domain, href: location.href,
+  referrer: document.referrer,
+  parentDoc: attempt(function () {
+    return parent.document.title; }),
+  parentLoc: attempt(function () {
+    return parent.location.href; }),
+  store: store, cookie: cook
+};
+parent.postMessage(report, "*");
+window.addEventListener("message", function (e) {
+  if (e.data && e.data.type === "ping")
+    parent.postMessage({ type: "pong", tag: tag,
+                         origin: window.origin }, "*");
+});
+fetch("http://127.0.0.1:8130/origin-echo?from=" + tag,
+      { method: "POST", body: "x" })
+  .then(function (r) { return r.text(); })
+  .then(function (t) {
+    parent.postMessage({ type: "origin-fetch",
+                         tag: tag, text: t }, "*");
+  })
+  .catch(function (e) {
+    parent.postMessage({ type: "origin-fetch",
+                         tag: tag,
+                         text: "ERR " + e.name }, "*");
+  });
+</script></body></html>
+"""
+
+ORIGIN_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN Fixture</title><style>
+body { font-family: sans-serif; margin: 0; }
+h1 { font-size: 36px; height: 50px; margin: 0; }
+iframe { display: block; width: 600px; height: 120px; }
+#ok { width: 200px; height: 60px;
+      background-color: rgb(200, 0, 0); }
+#ok.good { background-color: rgb(0, 200, 0); }
+#log { font-size: 28px; }
+</style></head><body>
+<h1>ORIGIN Fixture</h1>
+<iframe id="same" src="/origin-child.html?tag=same"></iframe>
+<iframe id="cross"
+  src="http://localhost:8130/origin-child.html?tag=cross"></iframe>
+<div id="ok"></div><div id="log">log</div>
+<script>
+var PAGE = "http://127.0.0.1:8130";
+var allOk = true;
+function leg(name, ok, detail) {
+  console.log("ORIGIN " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  if (!ok) allOk = false;
+  return ok;
+}
+function $(id) { return document.getElementById(id); }
+function throwsSec(fn) {
+  try { fn(); return ""; } catch (e) { return e.name; }
+}
+leg("api",
+  window.origin === PAGE &&
+  location.origin === PAGE && self.origin === PAGE &&
+  document.domain === "127.0.0.1" &&
+  document.URL.indexOf("/origin.html") > 0 &&
+  location.host === "127.0.0.1:8130" &&
+  location.hostname === "127.0.0.1" &&
+  location.port === "8130" && location.hash === "" &&
+  document.referrer === "",
+  "origin=" + window.origin + " dom=" + document.domain +
+  " url=" + document.URL + " host=" + location.host +
+  " hn=" + location.hostname + " port=" + location.port +
+  " hash=" + JSON.stringify(location.hash) +
+  " ref=" + JSON.stringify(document.referrer) +
+  " self=" + self.origin);
+leg("url-origin",
+  new URL("http://EXAMPLE.com:80/p").origin ===
+    "http://example.com" &&
+  new URL("https://user:pass@Example.com:443/p").origin ===
+    "https://example.com" &&
+  new URL("http://example.com:8080/p").origin ===
+    "http://example.com:8080" &&
+  new URL("file:///tmp/x").origin === "null" &&
+  new URL("data:text/html,hi").origin === "null" &&
+  new URL("about:blank").origin === "null" &&
+  new URL("blob:http://example.com:8080/abc").origin ===
+    "http://example.com:8080" &&
+  new URL("ws://example.com:80/s").origin ===
+    "ws://example.com" &&
+  new URL("http://m\u00fcnchen.example/").origin ===
+    "http://xn--mnchen-3ya.example",
+  "idn=" + new URL("http://m\u00fcnchen.example/").origin);
+leg("domain-throw",
+  throwsSec(function () {
+    document.domain = "0.0.1"; }) === "SecurityError" &&
+  throwsSec(function () {
+    document.domain = "localhost"; }) ===
+    "SecurityError" &&
+  throwsSec(function () {
+    document.domain = ""; }) === "SecurityError" &&
+  document.domain === "127.0.0.1");
+
+var reports = {}, fetches = {}, pongs = {};
+var crossNavDone = false;
+window.addEventListener("message", function (e) {
+  var d = e.data || {};
+  if (d.type === "origin-report") {
+    d._eventOrigin = e.origin;
+    reports[d.tag] = d;
+    if (d.tag === "crossnav") crossNavDone = true;
+  } else if (d.type === "origin-fetch") {
+    fetches[d.tag] = d.text;
+  } else if (d.type === "pong") {
+    pongs[d.tag] = (pongs[d.tag] || 0) + 1;
+    pongs[d.tag + "Origin"] = e.origin;
+  } else if (d.type === "origin-worker") {
+    reports.worker = d;
+  } else if (d.type === "origin-blob-worker") {
+    reports.blobWorker = d;
+  }
+});
+if (navigator.serviceWorker) {
+  navigator.serviceWorker.addEventListener("message",
+    function (e) {
+      if (e.data && e.data.type === "origin-sw")
+        reports.sw = e.data;
+    });
+  navigator.serviceWorker.register("/origin-sw/sw.js",
+      { scope: "/origin-sw/" })
+    .then(function (reg) {
+      function ping(w) {
+        if (w) w.postMessage({ type: "ping" });
+      }
+      if (reg.active) ping(reg.active);
+      var w = reg.installing || reg.waiting;
+      if (w) w.addEventListener("statechange",
+        function () {
+          if (w.state === "activated") ping(w);
+        });
+    })
+    .catch(function (e) {
+      reports.sw = { type: "origin-sw",
+                     origin: "ERR " + e.name + " " +
+                             (e.message || "") };
+    });
+}
+var worker = new Worker("/origin-worker.js");
+worker.onmessage = function (e) {
+  reports.worker = e.data;
+};
+var blobWorkerUrl = URL.createObjectURL(new Blob(
+  ["postMessage({type:'origin-blob-worker'," +
+   "origin:self.origin,loc:location.origin," +
+   "href:location.href});"],
+  { type: "text/javascript" }));
+var blobWorker = new Worker(blobWorkerUrl);
+blobWorker.onmessage = function (e) {
+  reports.blobWorker = e.data;
+};
+leg("blob-worker-url",
+  blobWorkerUrl.indexOf("blob:" + PAGE + "/") === 0 &&
+  new URL(blobWorkerUrl).origin === PAGE,
+  blobWorkerUrl);
+leg("cross-blob-worker-throw",
+  throwsSec(function () {
+    new Worker("blob:http://localhost:8130/" +
+               "alexphone-blob-999");
+  }) === "SecurityError");
+
+function reporter(tag) {
+  return "<p>" + tag + "</p><script>" +
+    "function attempt(fn){try{return{v:fn()};}" +
+    "catch(e){return{err:e.name};}}" +
+    "var store=attempt(function(){" +
+    "localStorage.setItem('origin-child-" + tag + "','" +
+    tag + "');" +
+    "return localStorage.getItem('origin-child-" +
+    tag + "');});" +
+    "var cook=attempt(function(){" +
+    "document.cookie='origin-c-" + tag + "=1; Path=/';" +
+    "return document.cookie;});" +
+    "parent.postMessage({type:'origin-report',tag:'" +
+    tag + "',origin:window.origin," +
+    "locOrigin:location.origin,domain:document.domain," +
+    "href:location.href,referrer:document.referrer," +
+    "parentDoc:attempt(function(){" +
+    "return parent.document.title;})," +
+    "parentLoc:attempt(function(){" +
+    "return parent.location.href;})," +
+    "store:store,cookie:cook},'*');" +
+    "window.addEventListener('message',function(e){" +
+    "if(e.data&&e.data.type==='ping')" +
+    "parent.postMessage({type:'pong',tag:'" + tag +
+    "',origin:window.origin},'*');});" +
+    "fetch('http://127.0.0.1:8130/origin-echo?from=" +
+    tag + "',{method:'POST',body:'x'})" +
+    ".then(function(r){return r.text();})" +
+    ".then(function(t){parent.postMessage(" +
+    "{type:'origin-fetch',tag:'" + tag +
+    "',text:t},'*');})" +
+    ".catch(function(e){parent.postMessage(" +
+    "{type:'origin-fetch',tag:'" + tag +
+    "',text:'ERR '+e.name},'*');});" +
+    "<\/script>";
+}
+function addFrame(id, setup) {
+  var f = document.createElement("iframe");
+  f.id = id;
+  setup(f);
+  document.body.appendChild(f);
+  return f;
+}
+var srcdocF = addFrame("srcdoc", function (f) {
+  f.srcdoc = reporter("srcdoc");
+});
+var dataF = addFrame("dataf", function (f) {
+  f.src = "data:text/html," +
+          encodeURIComponent(reporter("data"));
+});
+var sbF = addFrame("sbopaque", function (f) {
+  f.setAttribute("sandbox", "allow-scripts");
+  f.srcdoc = reporter("sbopaque");
+});
+var sbSameF = addFrame("sbsame", function (f) {
+  f.setAttribute("sandbox",
+                 "allow-scripts allow-same-origin");
+  f.srcdoc = reporter("sbsame");
+});
+var blobUrl = URL.createObjectURL(new Blob(
+  [reporter("blob")], { type: "text/html" }));
+var blobF = addFrame("blobf", function (f) {
+  f.src = blobUrl;
+});
+var blankF = addFrame("blank", function (f) {});
+leg("blob-url",
+  blobUrl.indexOf("blob:" + PAGE + "/") === 0 &&
+  new URL(blobUrl).origin === PAGE, blobUrl);
+
+var parentFetch = "";
+fetch("http://localhost:8130/origin-echo?from=parent",
+      { method: "POST", body: "x" })
+  .then(function (r) { return r.text(); })
+  .then(function (t) { parentFetch = t; });
+
+var tries = 0, pinged = false, naved = false;
+var iv = setInterval(function () {
+  tries++;
+  var ready = reports.same && reports.cross &&
+    reports.srcdoc && reports.data &&
+    reports.sbopaque && reports.sbsame &&
+    reports.blob && reports.worker &&
+    reports.blobWorker && reports.sw && parentFetch &&
+    fetches.same && fetches.cross && fetches.srcdoc &&
+    fetches.data && fetches.sbopaque && fetches.blob;
+  if (ready && !pinged) {
+    pinged = true;
+    $("same").contentWindow.postMessage(
+      { type: "ping" }, "/");
+    $("cross").contentWindow.postMessage(
+      { type: "ping" }, "http://localhost:8130");
+    $("cross").contentWindow.postMessage(
+      { type: "ping" }, PAGE);
+    sbF.contentWindow.postMessage(
+      { type: "ping" }, "null");
+    sbF.contentWindow.postMessage(
+      { type: "ping" }, PAGE);
+    return;
+  }
+  if (pinged && !naved && pongs.same && pongs.cross &&
+      pongs.sbopaque) {
+    naved = true;
+    /* cross-origin location: reads + assign throw,
+       href setter navigates */
+    var cw = $("cross").contentWindow;
+    leg("cross-location",
+      throwsSec(function () {
+        return cw.location.href; }) ===
+        "SecurityError" &&
+      throwsSec(function () {
+        return cw.location.origin; }) ===
+        "SecurityError" &&
+      throwsSec(function () { return cw.origin; }) ===
+        "SecurityError" &&
+      throwsSec(function () {
+        cw.location.assign(
+          "http://localhost:8130/origin-child.html" +
+          "?tag=badnav"); }) === "SecurityError" &&
+      $("cross").contentDocument === null);
+    cw.location.href =
+      "http://localhost:8130/origin-child.html" +
+      "?tag=crossnav";
+    return;
+  }
+  if (!(ready && crossNavDone) && tries <= 60) return;
+  clearInterval(iv);
+  var same = reports.same || {}, cross = reports.cross || {};
+  var sd = reports.srcdoc || {}, da = reports.data || {};
+  var sb = reports.sbopaque || {}, sbs = reports.sbsame || {};
+  var bl = reports.blob || {};
+  leg("same-report",
+    same.origin === PAGE && same.locOrigin === PAGE &&
+    same.domain === "127.0.0.1" &&
+    same._eventOrigin === PAGE &&
+    same.parentDoc && same.parentDoc.v ===
+      "ORIGIN Fixture" &&
+    same.referrer.indexOf("/origin.html") > 0,
+    JSON.stringify(same));
+  leg("cross-report",
+    cross.origin === "http://localhost:8130" &&
+    cross.domain === "localhost" &&
+    cross._eventOrigin === "http://localhost:8130" &&
+    cross.parentDoc && cross.parentDoc.err ===
+      "SecurityError" &&
+    cross.parentLoc && cross.parentLoc.err ===
+      "SecurityError" &&
+    cross.referrer === PAGE + "/",
+    JSON.stringify(cross));
+  leg("srcdoc-report",
+    sd.origin === PAGE && sd.href === "about:srcdoc" &&
+    sd.domain === "127.0.0.1" &&
+    sd._eventOrigin === PAGE &&
+    !!srcdocF.contentDocument,
+    JSON.stringify(sd));
+  leg("data-report",
+    da.origin === "null" && da.locOrigin === "null" &&
+    da.domain === "" && da._eventOrigin === "null" &&
+    dataF.contentDocument === null &&
+    da.store && da.store.err === "SecurityError" &&
+    da.cookie && da.cookie.err === "SecurityError",
+    JSON.stringify(da));
+  leg("sandbox-opaque-report",
+    sb.origin === "null" && sb.domain === "" &&
+    sb._eventOrigin === "null" &&
+    sbF.contentDocument === null &&
+    sb.store && sb.store.err === "SecurityError" &&
+    sb.cookie && sb.cookie.err === "SecurityError" &&
+    throwsSec(function () {
+      return sbF.contentWindow.location.href; }) ===
+      "SecurityError",
+    JSON.stringify(sb));
+  leg("sandbox-same-report",
+    sbs.origin === PAGE && !!sbSameF.contentDocument,
+    JSON.stringify(sbs));
+  leg("blob-report",
+    bl.origin === PAGE && bl._eventOrigin === PAGE &&
+    !!blobF.contentDocument,
+    JSON.stringify(bl));
+  leg("blank-inherit",
+    blankF.contentWindow.origin === PAGE &&
+    blankF.contentWindow.location.href ===
+      "about:blank" &&
+    blankF.contentDocument.domain === "127.0.0.1");
+  leg("storage-partition",
+    localStorage.getItem("origin-child-same") ===
+      "same" &&
+    localStorage.getItem("origin-child-srcdoc") ===
+      "srcdoc" &&
+    localStorage.getItem("origin-child-cross") ===
+      null &&
+    cross.store && cross.store.v === "cross",
+    "parent-k=" +
+      localStorage.getItem("origin-child-same"));
+  leg("cookie-partition",
+    document.cookie.indexOf("origin-c-same=1") >= 0 &&
+    document.cookie.indexOf("origin-c-srcdoc=1") >= 0 &&
+    document.cookie.indexOf("origin-c-cross=1") < 0 &&
+    cross.cookie &&
+    (cross.cookie.v || "").indexOf(
+      "origin-c-cross=1") >= 0,
+    "cookie=" + document.cookie);
+  leg("postmessage-target",
+    pongs.same === 1 && pongs.cross === 1 &&
+    pongs.sbopaque === 1 &&
+    pongs.crossOrigin === "http://localhost:8130" &&
+    pongs.sbopaqueOrigin === "null",
+    JSON.stringify(pongs));
+  leg("fetch-origin",
+    parentFetch.indexOf("origin=" + PAGE + " ") >= 0 &&
+    (fetches.same || "").indexOf(
+      "origin=" + PAGE + " ") >= 0 &&
+    (fetches.cross || "").indexOf(
+      "origin=http://localhost:8130 ") >= 0 &&
+    (fetches.srcdoc || "").indexOf(
+      "origin=" + PAGE + " ") >= 0 &&
+    (fetches.data || "").indexOf("origin=null ") >= 0 &&
+    (fetches.sbopaque || "").indexOf(
+      "origin=null ") >= 0 &&
+    (fetches.blob || "").indexOf(
+      "origin=" + PAGE + " ") >= 0,
+    "parent=" + parentFetch + " sb=" +
+      fetches.sbopaque);
+  leg("fetch-referrer",
+    (fetches.cross || "").indexOf(
+      "referer=http://localhost:8130/ ") >= 0 &&
+    (fetches.srcdoc || "").indexOf(
+      "referer=" + PAGE + "/origin.html ") >= 0 &&
+    (fetches.data || "").indexOf("referer=- ") >= 0 &&
+    (fetches.sbopaque || "").indexOf(
+      "referer=- ") >= 0,
+    "cross=" + fetches.cross + " sd=" +
+      fetches.srcdoc);
+  var wk = reports.worker || {}, bw = reports.blobWorker || {};
+  var sw = reports.sw || {};
+  leg("worker-origin",
+    wk.origin === PAGE && wk.loc === PAGE,
+    JSON.stringify(wk));
+  leg("blob-worker-origin",
+    bw.origin === PAGE && bw.loc === PAGE,
+    JSON.stringify(bw));
+  leg("sw-origin",
+    sw.origin === PAGE && sw.loc === PAGE &&
+    (sw.scope || "").indexOf("/origin-sw/") > 0,
+    JSON.stringify(sw));
+  if (allOk) $("ok").className = "good";
+  $("log").textContent = "origin done";
+  console.log("ORIGIN done=" + (allOk ? "ok" : "FAIL"));
+}, 250);
+console.log("ORIGIN ready=ok");
+</script></body></html>
+"""
+
+ORIGIN_WORKER_JS = r"""
+postMessage({ type: "origin-worker", origin: self.origin,
+              loc: location.origin, href: location.href });
+"""
+
+ORIGIN_SW_JS = r"""
+self.addEventListener("install", function (e) {
+  e.waitUntil(self.skipWaiting());
+});
+self.addEventListener("activate", function (e) {
+  e.waitUntil(self.clients.claim());
+});
+self.addEventListener("message", function (e) {
+  if (e.data && e.data.type === "ping" && e.source)
+    e.source.postMessage({
+      type: "origin-sw", origin: self.origin,
+      loc: location.origin,
+      scope: self.registration.scope });
+});
+"""
+
+ORIGIN_DOMAIN_CHILD_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN Domain Child</title></head><body>
+<p id="msg">domain-child</p>
+<script>
+parent.postMessage({ type: "dom-ready",
+                     origin: window.origin,
+                     domain: document.domain }, "*");
+window.addEventListener("message", function (e) {
+  var d = e.data || {};
+  if (d.type === "relax") {
+    var err = "";
+    try { document.domain = "test"; }
+    catch (x) { err = x.name; }
+    document.domain = "origin.test";
+    parent.postMessage({ type: "dom-relaxed",
+                         origin: window.origin,
+                         domain: document.domain,
+                         badErr: err },
+                       "http://origin.test");
+  } else if (d.type === "ping") {
+    parent.postMessage({ type: "dom-pong",
+                         origin: window.origin },
+                       "http://origin.test");
+  }
+});
+</script></body></html>
+"""
+
+ORIGIN_DOMAIN_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN Domain</title><style>
+body { font-family: sans-serif; margin: 0; }
+h1 { font-size: 36px; height: 50px; margin: 0; }
+iframe { display: block; width: 600px; height: 140px; }
+#ok { width: 200px; height: 60px;
+      background-color: rgb(200, 0, 0); }
+#ok.good { background-color: rgb(0, 200, 0); }
+#log { font-size: 28px; }
+</style></head><body>
+<h1>ORIGIN Domain</h1>
+<iframe id="kid"
+  src="http://b.origin.test:8130/origin-domain-child.html"></iframe>
+<div id="ok"></div><div id="log">log</div>
+<script>
+var allOk = true;
+function leg(name, ok, detail) {
+  console.log("ORIGINDOM " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  if (!ok) allOk = false;
+  return ok;
+}
+function throwsSec(fn) {
+  try { fn(); return ""; } catch (e) { return e.name; }
+}
+var kid = document.getElementById("kid");
+var stage = 0;
+window.addEventListener("message", function (e) {
+  var d = e.data || {};
+  if (d.type === "dom-ready" && stage === 0) {
+    stage = 1;
+    leg("pre-relax",
+      window.origin === "http://a.origin.test:8130" &&
+      document.domain === "a.origin.test" &&
+      d.origin === "http://b.origin.test:8130" &&
+      e.origin === "http://b.origin.test:8130" &&
+      kid.contentDocument === null &&
+      throwsSec(function () {
+        return kid.contentWindow.location.href; }) ===
+        "SecurityError",
+      "origin=" + window.origin);
+    leg("domain-set",
+      throwsSec(function () {
+        document.domain = "other.test"; }) ===
+        "SecurityError" &&
+      throwsSec(function () {
+        document.domain = "test"; }) ===
+        "SecurityError");
+    document.domain = "origin.test";
+    leg("domain-relaxed-self",
+      document.domain === "origin.test" &&
+      window.origin === "http://origin.test" &&
+      location.origin === "http://origin.test" &&
+      throwsSec(function () {
+        document.domain = "a.origin.test"; }) ===
+        "SecurityError");
+    kid.contentWindow.postMessage({ type: "relax" },
+                                  "*");
+  } else if (d.type === "dom-relaxed" && stage === 1) {
+    stage = 2;
+    leg("relaxed-access",
+      e.origin === "http://origin.test" &&
+      d.origin === "http://origin.test" &&
+      d.badErr === "SecurityError" &&
+      !!kid.contentDocument &&
+      kid.contentDocument.title ===
+        "ORIGIN Domain Child" &&
+      kid.contentWindow.origin ===
+        "http://origin.test" &&
+      kid.contentWindow.location.href.indexOf(
+        "b.origin.test") > 0,
+      "ev=" + e.origin);
+    kid.contentWindow.postMessage({ type: "ping" },
+                                  "http://origin.test");
+    kid.contentWindow.postMessage({ type: "ping" },
+                                  "http://a.origin.test:8130");
+  } else if (d.type === "dom-pong" && stage === 2) {
+    stage = 3;
+    setTimeout(function () {
+      leg("relaxed-postmessage",
+        e.origin === "http://origin.test");
+      if (allOk)
+        document.getElementById("ok").className =
+          "good";
+      document.getElementById("log").textContent =
+        "domain done";
+      console.log("ORIGINDOM done=" +
+                  (allOk ? "ok" : "FAIL"));
+    }, 600);
+  }
+});
+console.log("ORIGINDOM ready=ok");
+</script></body></html>
+"""
+
+ORIGIN_IP_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN IP</title><style>
+#ok { width: 200px; height: 60px;
+      background-color: rgb(200, 0, 0); }
+#ok.good { background-color: rgb(0, 200, 0); }
+</style></head><body>
+<h1>ORIGIN IP</h1><div id="ok"></div>
+<script>
+var ok = true;
+try { document.domain = "127.0.0.1"; }
+catch (e) { ok = false; }
+ok = ok && document.domain === "127.0.0.1" &&
+     window.origin === "http://127.0.0.1" &&
+     location.origin === "http://127.0.0.1";
+console.log("ORIGINIP exact=" + (ok ? "ok" : "FAIL") +
+            " origin=" + window.origin);
+if (ok) document.getElementById("ok").className = "good";
+console.log("ORIGINIP done=" + (ok ? "ok" : "FAIL"));
+</script></body></html>
+"""
+
+ORIGIN_DEMO_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ORIGIN Demo</title><style>
+body { font-family: sans-serif; margin: 0; }
+h1 { font-size: 44px; height: 70px; margin: 0;
+     background-color: rgb(60, 60, 60);
+     color: rgb(255,255,255); }
+#try { display: block; width: 700px; height: 140px;
+       font-size: 40px; background-color: rgb(200, 90, 0);
+       color: rgb(255,255,255); }
+iframe { display: block; width: 600px; height: 120px; }
+#log { font-size: 34px; height: 300px;
+       background-color: rgb(255, 245, 200); }
+#ok { width: 240px; height: 80px;
+      background-color: rgb(200, 0, 0); }
+#ok.good { background-color: rgb(0, 200, 0); }
+</style></head><body>
+<h1>ORIGIN Demo</h1>
+<button id="try">Check origins</button>
+<iframe id="cross"
+  src="http://localhost:8130/origin-child.html?tag=demo"></iframe>
+<div id="log">page origin http://127.0.0.1:8130</div>
+<div id="ok"></div>
+<script>
+document.getElementById("try").addEventListener(
+  "click", function () {
+    var lines = [];
+    lines.push("window.origin " + window.origin);
+    try {
+      void document.getElementById("cross")
+        .contentWindow.location.href;
+      lines.push("cross href readable (bad)");
+    } catch (e) {
+      lines.push("cross href " + e.name);
+    }
+    var u = URL.createObjectURL(new Blob(["x"]));
+    lines.push("blob " + new URL(u).origin);
+    lines.push("domain " + document.domain);
+    document.getElementById("log").textContent =
+      lines.join(" | ");
+    document.getElementById("ok").className = "good";
+    console.log("DEMO origin=ok " + lines.join("; "));
+  });
+console.log("DEMO ready=ok");
+</script></body></html>
+"""
+
 WGATE_PAGE = _wgate_page("WGATE Fixture", "WGATE",
                          "/wgate-worker.js", "main")
 WGATE_CSP_PAGE = _wgate_page("WGATE CSP", "WGATECSP",
@@ -52029,6 +52693,15 @@ ROUTES = {
     "/worker-shared.js": (200, WORKER_SHARED_JS),
     "/worker-throw.js": (200, WORKER_THROW_JS),
     "/worker-demo.js": (200, WORKER_DEMO_JS),
+    "/origin.html": (200, ORIGIN_PAGE),
+    "/origin-child.html": (200, ORIGIN_CHILD_PAGE),
+    "/origin-worker.js": (200, ORIGIN_WORKER_JS),
+    "/origin-sw/sw.js": (200, ORIGIN_SW_JS),
+    "/origin-domain.html": (200, ORIGIN_DOMAIN_PAGE),
+    "/origin-domain-child.html":
+        (200, ORIGIN_DOMAIN_CHILD_PAGE),
+    "/origin-ip.html": (200, ORIGIN_IP_PAGE),
+    "/origin-demo.html": (200, ORIGIN_DEMO_PAGE),
     "/wgate.html": (200, WGATE_PAGE),
     "/wgate-csp.html": (200, WGATE_CSP_PAGE),
     "/wgate-csp2.html": (200, WGATE_IMP_PAGE),
@@ -52458,6 +53131,37 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         for k, v in hdrs:
             self.send_header(k, v)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(out)
+
+
+    def _origin_echo(self):
+        """ORIGIN-S1: echo Origin/Referer/Cookie/Host
+        with ACAO * so opaque/cross children can read
+        what rode the wire."""
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 0:
+            self.rfile.read(n)
+        origin = self.headers.get("Origin") or "-"
+        referer = self.headers.get("Referer") or "-"
+        cookie = self.headers.get("Cookie") or "-"
+        host = self.headers.get("Host") or "-"
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST ORIGIN {self.command} "
+                f"{self.path} origin={origin} "
+                f"referer={referer} host={host}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+        body = (f"method={self.command} "
+                f"origin={origin} referer={referer} "
+                f"cookie={cookie} host={host}")
+        out = body.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Access-Control-Allow-Origin",
+                         "*")
         self.send_header("Content-Length", str(len(out)))
         self.end_headers()
         if self.command != "HEAD":
@@ -53076,6 +53780,9 @@ class Handler(BaseHTTPRequestHandler):
                     f"user={user}\n")
             with open(LOGPATH, "a") as fh:
                 fh.write(line)
+        if path == "/origin-echo":
+            self._origin_echo()
+            return
         if path.startswith("/cors-") and not path.endswith(".html"):
             self._cors(path)
             return
@@ -53236,6 +53943,18 @@ class Handler(BaseHTTPRequestHandler):
                              "application/javascript")
             self.send_header("Content-Security-Policy",
                              pol)
+            self.send_header("Content-Length",
+                             str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path == "/origin-sw/sw.js":
+            # ORIGIN-S1: scoped SW script, JS MIME
+            self._log(200)
+            raw = ORIGIN_SW_JS.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "application/javascript")
             self.send_header("Content-Length",
                              str(len(raw)))
             self.end_headers()
@@ -53756,6 +54475,9 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/fetchmeta-") and \
                 path not in ROUTES:
             self._fetchmeta(path)
+            return
+        if path == "/origin-echo":
+            self._origin_echo()
             return
         if path.startswith("/cors-") and not path.endswith(".html"):
             self._cors(path)

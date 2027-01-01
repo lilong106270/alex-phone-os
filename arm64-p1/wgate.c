@@ -602,7 +602,11 @@ int wg_fetch(const struct wg_req *rq, char *hdrs,
 
     memset(out, 0, sizeof *out);
     out->status = -1;
-    wg_origin_of(rq->worker_url, origin, (int)sizeof origin);
+    if (rq->origin && rq->origin[0])
+        wg_scopy(origin, rq->origin, (int)sizeof origin);
+    else
+        wg_origin_of(rq->worker_url, origin,
+                     (int)sizeof origin);
     wg_scopy(out->origin, origin, (int)sizeof out->origin);
     wg_scopy(final_url, rq->url, (int)sizeof final_url);
     wg_scopy(out->final_url, rq->url,
@@ -629,6 +633,11 @@ int wg_fetch(const struct wg_req *rq, char *hdrs,
     }
 
     xo = wg_is_xo(rq->url, origin);
+    if (strcmp(origin, "null") == 0) {
+        char to[320];
+        wg_origin_of(rq->url, to, (int)sizeof to);
+        xo = strcmp(to, "null") != 0;
+    }
     out->xo = xo;
     if (xo && rq->mode == WG_MODE_SAMEORIGIN) {
         wg_marker("blocked same-origin-mode", rq->url);
@@ -640,7 +649,12 @@ int wg_fetch(const struct wg_req *rq, char *hdrs,
      * creating page's Permissions-Policy must allow
      * private-network-access at all */
     pna = rq->mode != WG_MODE_SAMEORIGIN &&
-          pna_more_private(rq->worker_url, rq->url);
+          pna_more_private(
+              rq->origin && rq->origin[0] &&
+                      strcmp(rq->origin, "null") != 0
+                  ? rq->origin
+                  : rq->worker_url,
+              rq->url);
     if (pna && !pp_allows("private-network-access")) {
         wg_marker("blocked permpol", rq->url);
         return -1;
