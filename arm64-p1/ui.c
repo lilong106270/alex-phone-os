@@ -22787,6 +22787,11 @@ static void dyn_script_subtree(int node);
 static void dyn_mark_started(int node);
 static void dyn_script_reset(void);
 static void dyn_script_pump(void);
+/* DYNLOAD-S2: dynamic <img>/<link> hooks */
+static void dyn_sub_maybe(int node, int force);
+static void dyn_sub_subtree(int node);
+static void dyn_sub_reset(void);
+static void dyn_sub_pump(void);
 extern void js_end_page(void);
 extern void js_tick(void);
 /* SW-S1: service worker engine (sw.c) + the page-side
@@ -43430,6 +43435,23 @@ int dom_canvas_resize(int node, int w, int h)
 /* CANVAS-S1: a decoded <img>'s natural size, for
    drawImage's 3/5-argument forms (the width/height
    attributes are the display size, not the source) */
+/* DYNLOAD-S2: img element state for naturalWidth /
+   naturalHeight / complete (0 pending, 1 decoded,
+   2 failed, -1 no registry entry) */
+int dom_img_state(int node, int *w, int *h)
+{
+    int i;
+    *w = *h = 0;
+    for (i = 0; i < g_web_nimg; i++)
+        if (web_imgs[i].node == node) {
+            if (web_imgs[i].state == 1) {
+                *w = web_imgs[i].w;
+                *h = web_imgs[i].h;
+            }
+            return web_imgs[i].state;
+        }
+    return -1;
+}
 int dom_canvas_img_size(int node, int *w, int *h)
 {
     int i;
@@ -52129,8 +52151,12 @@ void dom_set_attr(int n, const char *name, const char *val)
     /* DYNLOAD-S1: src set on a connected script
        element prepares it (property + setAttribute
        both land here) */
-    if (s_eq(name, "src"))
+    if (s_eq(name, "src")) {
         dyn_script_maybe(n);
+        dyn_sub_maybe(n, 1); /* DYNLOAD-S2 img */
+    }
+    if (s_eq(name, "href") || s_eq(name, "rel"))
+        dyn_sub_maybe(n, 1); /* DYNLOAD-S2 link */
 }
 
 void dom_del_attr(int n, const char *name)
@@ -54123,6 +54149,7 @@ int dom_append_child(int parent, int child)
     dom_attach(parent, child);
     dom_note_mutation();
     dyn_script_subtree(child); /* DYNLOAD-S1 */
+    dyn_sub_subtree(child); /* DYNLOAD-S2 */
     return 0;
 }
 
@@ -54188,6 +54215,7 @@ int dom_attach_at(int parent, int child, int ref)
     dom_insert_before(parent, child, ref);
     dom_note_mutation();
     dyn_script_subtree(child); /* DYNLOAD-S1 */
+    dyn_sub_subtree(child); /* DYNLOAD-S2 */
     return 0;
 }
 
@@ -55079,6 +55107,7 @@ int dom_insert_adjacent(int n, const char *pos,
         int nx = dom_nodes[c].nsib;
         dom_detach(c);
         dom_insert_before(parent, c, ref);
+        dyn_sub_subtree(c); /* DYNLOAD-S2 */
         c = nx;
     }
     dom_note_mutation();
@@ -63483,6 +63512,14 @@ void dom_html_set(int n, const char *html)
         return;
     dom_clear_children(n);
     dom_frag_parse(n, html);
+    /* DYNLOAD-S2: innerHTML img/link fetch like
+       parser ones (innerHTML scripts stay inert) */
+    {
+        int c;
+        for (c = dom_nodes[n].child0; c >= 0;
+             c = dom_nodes[c].nsib)
+            dyn_sub_subtree(c);
+    }
     dom_note_mutation();
 }
 
@@ -63906,6 +63943,14 @@ static void web_dom_relayout(void)
             iused[j] = 1;
         }
     }
+    /* DYNLOAD-S2: snapshot entries the reparse did
+       not re-register are detached imgs (preloaded
+       via src assignment, not yet appended) - retain
+       them past the registry count so natural size
+       and a later append keep the decoded slot */
+    for (j = 0; j < nisnap; j++)
+        if (!iused[j] && g_web_nimg < WEB_MAXIMG)
+            web_imgs[g_web_nimg++] = isnap[j];
     g_web_png_pool_used = png_used;
     g_web_raw_used = raw_used;
     /* DYNLOAD-S1: the serialized tree carries dynamic
@@ -69614,6 +69659,7 @@ static void web_parse(const u8 *s, int len)
     if (!g_dom_reparse) {
         sri_clear_events(); /* SRI-S1 */
         dyn_script_reset(); /* DYNLOAD-S1 */
+        dyn_sub_reset(); /* DYNLOAD-S2 */
     }
     g_web_nscripts = 0;
     g_web_script_pool_len = 0;
@@ -73381,6 +73427,379 @@ static void dyn_script_pump(void)
             dyn_queue[i - 1] = dyn_queue[i];
         dyn_qn--;
         dyn_script_run_one(&d);
+    }
+}
+
+
+/* DYNLOAD-S2: dynamically inserted <img> and
+   stylesheet <link> fetching - the DYNLOAD-S1
+   residual. An <img> fetches when its src is set
+   (property or setAttribute, connected or detached -
+   the new Image() preload rule) or when an img with
+   a src is inserted (appendChild/append/prepend,
+   innerHTML, insertAdjacentHTML - fragment imgs
+   fetch, unlike fragment scripts). A stylesheet
+   <link> fetches when inserted connected with
+   rel=stylesheet + href, or when href/rel is set
+   while connected. Work queues here and runs on
+   the main-loop pump in insertion order (its own
+   queue behind the script pump - stated ordering
+   subset across kinds).
+   Img gates mirror parser imgs: CSP img-src, PNA,
+   CORS per crossorigin, COOP/COEP CORP, cookie
+   suppression, Fetch Metadata dest=image; the
+   fetch+decode itself is web_img_fetch_serial /
+   the TLS engine single job into the shared
+   web_imgs registry (cap WEB_MAXIMG shared with
+   parser imgs - a dynamic img past the cap fires
+   error, stated), so rendering, natural size and
+   the relayout URL-snapshot restore all work as
+   for parser imgs. Src re-assignment refetches
+   into the node's slot (pool bytes of the old
+   image are not reclaimed - stated).
+   Link registers a web_extcss entry (cap
+   WEB_MAXEXTCSS shared with parser sheets and
+   @imports - past the cap error, stated) and
+   web_css_load does the fetch, gates (CSP
+   style-src/nonce, PNA, SRI/CORS, CORP), @import
+   rounds and the applying relayout, exactly the
+   parser path. A media list that does not apply
+   registers state 3 and never fetches, no event -
+   the parser shape. load/error dispatch after
+   the fetch settles. Insertion scans dedupe
+   against the node's last queued URL and against
+   an existing parser registry entry, so moving a
+   loaded element never refetches; an explicit
+   src/href assignment always refetches. */
+#define DYN_SUB_MAXQ 16
+#define DYN_SUB_MAXSEEN 64
+struct dyn_sub {
+    int node;
+    int kind; /* 1 img, 2 link */
+    char url[WEB_URL_MAX];
+    char nonce[64];
+    char integrity[512];
+    int cors;
+    int refpol;
+    int media_skip;
+};
+static struct dyn_sub dyn_sub_queue[DYN_SUB_MAXQ];
+static int dyn_sub_qn;
+static struct {
+    int node, kind;
+    char url[WEB_URL_MAX];
+} dyn_sub_seen[DYN_SUB_MAXSEEN];
+static int dyn_sub_seen_n;
+static void dyn_sub_reset(void)
+{
+    dyn_sub_qn = 0;
+    dyn_sub_seen_n = 0;
+}
+static int dyn_sub_is_seen(int node, int kind,
+                           const char *url)
+{
+    int i;
+    for (i = 0; i < dyn_sub_seen_n; i++)
+        if (dyn_sub_seen[i].node == node &&
+            dyn_sub_seen[i].kind == kind &&
+            s_eq(dyn_sub_seen[i].url, url))
+            return 1;
+    return 0;
+}
+static void dyn_sub_mark_seen(int node, int kind,
+                              const char *url)
+{
+    int i;
+    for (i = 0; i < dyn_sub_seen_n; i++)
+        if (dyn_sub_seen[i].node == node &&
+            dyn_sub_seen[i].kind == kind) {
+            web_scopy(dyn_sub_seen[i].url, url,
+                      WEB_URL_MAX);
+            return;
+        }
+    if (dyn_sub_seen_n < DYN_SUB_MAXSEEN) {
+        i = dyn_sub_seen_n++;
+        dyn_sub_seen[i].node = node;
+        dyn_sub_seen[i].kind = kind;
+        web_scopy(dyn_sub_seen[i].url, url,
+                  WEB_URL_MAX);
+    }
+}
+static void dyn_sub_maybe(int node, int force)
+{
+    static char raw[WEB_URL_MAX], url[WEB_URL_MAX];
+    static char rel[64], media[128], co[64], rp[64];
+    struct dyn_sub *d;
+    int kind, i;
+    if (node <= 0 || node >= g_dom_nnodes ||
+        dom_nodes[node].dead)
+        return;
+    if (s_eq(dom_nodes[node].tag, "img"))
+        kind = 1;
+    else if (s_eq(dom_nodes[node].tag, "link"))
+        kind = 2;
+    else
+        return;
+    raw[0] = 0;
+    if (kind == 1) {
+        dom_get_attr(node, "src", raw, (int)sizeof raw);
+        if (!raw[0])
+            return;
+    } else {
+        rel[0] = 0;
+        dom_get_attr(node, "rel", rel, (int)sizeof rel);
+        if (!web_ci_contains(rel, "stylesheet") ||
+            !dom_is_connected(node))
+            return;
+        dom_get_attr(node, "href", raw, (int)sizeof raw);
+        if (!raw[0])
+            return;
+    }
+    url[0] = 0;
+    if (web_resolve(web_base_url(), raw, url) != 0) {
+        if (force) {
+            sri_queue_event(node, 1);
+            sri_dispatch_events();
+        }
+        return;
+    }
+    if (!force) {
+        if (dyn_sub_is_seen(node, kind, url))
+            return;
+        /* a parser-registered element being moved */
+        if (kind == 1) {
+            for (i = 0; i < g_web_nimg; i++)
+                if (web_imgs[i].node == node &&
+                    s_eq(web_imgs[i].url, url))
+                    return;
+        } else {
+            for (i = 0; i < g_web_nextcss_tab; i++)
+                if (web_extcss_tab[i].node == node &&
+                    s_eq(web_extcss_tab[i].url, url))
+                    return;
+        }
+    }
+    for (i = 0; i < dyn_sub_qn; i++)
+        if (dyn_sub_queue[i].node == node &&
+            dyn_sub_queue[i].kind == kind &&
+            s_eq(dyn_sub_queue[i].url, url))
+            return; /* already queued */
+    dyn_sub_mark_seen(node, kind, url);
+    if (dyn_sub_qn >= DYN_SUB_MAXQ) {
+        sri_queue_event(node, 1);
+        sri_dispatch_events();
+        return;
+    }
+    d = &dyn_sub_queue[dyn_sub_qn++];
+    d->node = node;
+    d->kind = kind;
+    web_scopy(d->url, url, WEB_URL_MAX);
+    d->nonce[0] = 0;
+    dom_get_attr(node, "nonce", d->nonce,
+                 (int)sizeof d->nonce);
+    d->integrity[0] = 0;
+    dom_get_attr(node, "integrity", d->integrity,
+                 (int)sizeof d->integrity);
+    co[0] = 0;
+    d->cors = dom_get_attr(node, "crossorigin", co,
+                           (int)sizeof co) >= 0
+                  ? sri_crossorigin_mode(co)
+                  : SRI_CORS_ABSENT;
+    rp[0] = rel[0] = 0;
+    dom_get_attr(node, "referrerpolicy", rp,
+                 (int)sizeof rp);
+    dom_get_attr(node, "rel", rel, (int)sizeof rel);
+    d->refpol = fm_override_policy(rp, rel);
+    d->media_skip = 0;
+    if (kind == 2) {
+        media[0] = 0;
+        dom_get_attr(node, "media", media,
+                     (int)sizeof media);
+        if (media[0] &&
+            !css_media_applies((const u8 *)media,
+                               web_slen(media)))
+            d->media_skip = 1;
+    }
+    u_puts("UI JS dynsub queue kind=");
+    u_puts(kind == 1 ? "img" : "link");
+    u_puts(" url=");
+    u_puts(d->url);
+    u_putc('\n');
+}
+static void dyn_sub_subtree(int node)
+{
+    int c;
+    if (node <= 0 || node >= g_dom_nnodes)
+        return;
+    dyn_sub_maybe(node, 0);
+    for (c = dom_nodes[node].child0; c >= 0;
+         c = dom_nodes[c].nsib)
+        dyn_sub_subtree(c);
+}
+static void dyn_sub_run_img(struct dyn_sub *d)
+{
+    int i, slot = -1, ok;
+    for (i = 0; i < g_web_nimg; i++)
+        if (web_imgs[i].node == d->node) {
+            slot = i;
+            break;
+        }
+    if (slot < 0) {
+        if (g_web_nimg >= WEB_MAXIMG) {
+            u_puts("UI JS dynsub img cap url=");
+            u_puts(d->url);
+            u_putc('\n');
+            sri_queue_event(d->node, 1);
+            sri_dispatch_events();
+            return;
+        }
+        slot = g_web_nimg++;
+    }
+    {
+        struct web_img *im = &web_imgs[slot];
+        web_scopy(im->url, d->url, WEB_URL_MAX);
+        im->state = 0;
+        im->w = im->h = 0;
+        im->off = 0;
+        im->dw = im->dh = 0;
+        im->rc = 0;
+        im->fmt = 0;
+        im->roff = -1;
+        im->rlen = 0;
+        im->node = d->node;
+        im->fixdw = 0;
+        im->fixdh = 0;
+        im->noexif = 0;
+        im->refpol = d->refpol;
+        im->cors = d->cors;
+        im->cur = 0;
+        web_anims[slot].nframes = 0;
+        web_anims[slot].loop = -1;
+        web_anims[slot].loops = 0;
+        web_anims[slot].done = 0;
+        web_anims[slot].due = 0;
+        web_imgrecs[slot].status = -1;
+        web_imgrecs[slot].bytes = 0;
+        web_imgrecs[slot].fmt = 0;
+        web_imgrecs[slot].anim_frames = 0;
+        web_imgrecs[slot].anim_capped = 0;
+    }
+    if (!csp_allow_url(CSPD_IMG, d->url) ||
+        !pna_allow_subresource("img", d->url)) {
+        web_imgs[slot].state = 2;
+        web_imgs[slot].rc = 0;
+        web_imgrecs[slot].status = 0;
+        u_puts("UI JS dynsub img blocked url=");
+        u_puts(d->url);
+        u_putc('\n');
+    } else if (web_starts_ci(d->url, "https://")) {
+        static struct tls_pjob job;
+        web_scopy(job.cur, d->url, WEB_URL_MAX);
+        job.idx = slot;
+        job.hops = 0;
+        web_fm_page_ctx(&job.fm,
+                        sri_fm_mode(d->cors),
+                        "image", d->refpol);
+        job.fm.cors_origin = d->cors != SRI_CORS_ABSENT;
+        job.no_cookies =
+            sri_ck_suppress(g_web_url, job.cur, d->cors);
+        tls_par_run(&job, 1, tls_img_done);
+    } else {
+        web_img_fetch_serial(slot);
+    }
+    ok = web_imgs[slot].state == 1;
+    u_puts("UI JS dynsub img url=");
+    u_puts(d->url);
+    u_puts(" status=");
+    if (web_imgrecs[slot].status < 0)
+        u_puts("-1");
+    else
+        u_dec((u64)web_imgrecs[slot].status);
+    u_puts(ok ? " result=ok\n" : " result=fail\n");
+    sri_queue_event(d->node, ok ? 0 : 1);
+    /* the decoded image (or its failure) changes
+       layout: relayout reparse registers the line
+       and the URL snapshot restores this slot */
+    dom_mark_dirty();
+    sri_dispatch_events();
+}
+static void dyn_sub_run_link(struct dyn_sub *d)
+{
+    int ei = extcss_find_key(d->url, d->integrity,
+                             d->cors);
+    if (ei >= 0 && web_extcss_tab[ei].state == 1) {
+        /* cached sheet: bind + apply via relayout */
+        web_extcss_tab[ei].node = d->node;
+        u_puts("UI JS dynsub link cached url=");
+        u_puts(d->url);
+        u_putc('\n');
+        dom_mark_dirty();
+        sri_queue_event(d->node, 0);
+        sri_dispatch_events();
+        return;
+    }
+    if (ei < 0) {
+        struct web_extcss *e;
+        if (g_web_nextcss_tab >= WEB_MAXEXTCSS) {
+            u_puts("UI JS dynsub link cap url=");
+            u_puts(d->url);
+            u_putc('\n');
+            sri_queue_event(d->node, 1);
+            sri_dispatch_events();
+            return;
+        }
+        ei = g_web_nextcss_tab++;
+        e = &web_extcss_tab[ei];
+        web_scopy(e->url, d->url, WEB_URL_MAX);
+        e->state = d->media_skip ? 3 : 0;
+        e->status = 0;
+        e->off = 0;
+        e->len = 0;
+        e->rules = 0;
+        e->depth = 0;
+        e->applying = 0;
+        e->scanned = 0;
+        web_scopy(e->nonce, d->nonce,
+                  (int)sizeof e->nonce);
+        e->refpol = d->refpol;
+        e->fm_init[0] = 0;
+        e->node = d->node;
+        web_scopy(e->integrity, d->integrity,
+                  (int)sizeof e->integrity);
+        e->cors = d->cors;
+    } else {
+        /* a failed/skipped entry re-queued by an
+           explicit href assignment: retry it */
+        web_extcss_tab[ei].state =
+            d->media_skip ? 3 : 0;
+        web_extcss_tab[ei].node = d->node;
+        web_scopy(web_extcss_tab[ei].nonce, d->nonce,
+                  (int)sizeof web_extcss_tab[ei].nonce);
+        web_extcss_tab[ei].refpol = d->refpol;
+    }
+    u_puts("UI JS dynsub link url=");
+    u_puts(d->url);
+    u_putc('\n');
+    /* fetch + gates + @imports + applying relayout
+       + load/error queueing: the parser path.
+       web_css_load prints the extcss markers for
+       every entry, as at page load. */
+    web_css_load();
+    sri_dispatch_events();
+}
+static void dyn_sub_pump(void)
+{
+    int guard = 0;
+    while (dyn_sub_qn > 0 && guard++ < 32) {
+        struct dyn_sub d = dyn_sub_queue[0];
+        int i;
+        for (i = 1; i < dyn_sub_qn; i++)
+            dyn_sub_queue[i - 1] = dyn_sub_queue[i];
+        dyn_sub_qn--;
+        if (d.kind == 1)
+            dyn_sub_run_img(&d);
+        else
+            dyn_sub_run_link(&d);
     }
 }
 
@@ -94362,6 +94781,7 @@ void ui_main(const void *dtb_ptr)
             ws_pump();
             pwa_host_poll(); /* PWA-S1 manifest judging */
             dyn_script_pump(); /* DYNLOAD-S1 */
+            dyn_sub_pump(); /* DYNLOAD-S2 */
             js_tick();
             if (nav_pending_consume()) {
                 /* cross-document navigation queued by

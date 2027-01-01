@@ -4389,3 +4389,62 @@ append 后改 textContent 不执行；动态 img/link 仍无抓取
 路径；CSS 背景图/PWA·通知图标仍 no-cors；
 tls_root_ca.h 既有修改未纳入。
 **浏览器面：动态 script 执行 + strict-dynamic 信任传播销账。**
+
+## DYNLOAD-S2（2027-01-02，本地 wgate-s1）
+
+动态插入 `<img>` 与 stylesheet `<link>` 抓取落地，
+销 DYNLOAD-S1「动态 img/link 仍无抓取路径」残余。
+img：src 赋值（属性/setAttribute，连接或分离均抓——
+new Image 预载规则）或带 src 插入（appendChild/
+append/prepend、innerHTML、insertAdjacentHTML，碎片
+img 抓、碎片 script 仍惰性）入队主循环泵按插入序
+抓取；闸口同构 parser img（CSP img-src、PNA、按
+crossorigin 的 CORS、COOP/COEP CORP、cookie 抑制、
+Fetch Metadata dest=image），抓取+解码走
+web_img_fetch_serial/TLS 单 job 进共享 web_imgs
+注册表（cap WEB_MAXIMG 8 与 parser 共用，超限
+error 明标），渲染/naturalWidth/relayout URL 快照
+恢复同 parser img；src 重赋值进节点槽位重抓（旧池
+字节不回收，明标）。link：连接态 rel=stylesheet+
+href 插入或连接态设 href/rel 入队，注册 web_extcss
+条目（cap WEB_MAXEXTCSS 3 与 parser/@import 共用，
+超限 error）后 web_css_load 全程同 parser 路径
+（CSP style-src/nonce、PNA、SRI/CORS、CORP、
+@import 轮次、应用 relayout）；media 不适用注册
+state 3 不抓无事件，同 parser 形。load/error 抓取
+落定后派发。插入扫描按节点上次入队 URL 与既有
+parser 注册表去重，移动已加载元素不重抓；显式
+src/href 赋值恒重抓。队列 cap 16。反射补齐：img
+src（解析读）、naturalWidth/Height、complete、
+link href、document.head。
+附带真修复：relayout 快照未被重解析重新注册的条目
+（分离预载 img）保留进注册表，此前分离 img 解码
+槽位会被 relayout 丢弃、append 后 naturalWidth=0。
+
+验证：BUILD_UI rc=0，Image 43,575,224 B，MD5
+`872611eaa612d5c318f19909f1cac5af`；dynload 模式
+rc=0（S1 四页 20 腿 + S2 主面 10 腿：img
+basic/分离预载/src 后设/setAttribute/innerHTML/
+404+parser 换 src/跨源 anon、link sheet/href 后设/
+404，computed style 实证应用；CSP img-src/style-src
+'self' 4 腿同源过跨源挡；14 wire 检查含被挡无
+wire、dest=image/style、mode/Origin）；csp rc=0
+（首跑 SW script fetch failed 环境瞬断，复跑过）、
+sri rc=0。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`（16,520 B）、
+run-shell 与 logs/s8-full-serial.log diff 零、font
+MD5 `ce9d3ff55674695d9c436a55e7111f0c`。验证视频
+hidden_files/videos/dynload-s2.mp4（7 帧 7.0 s，
+540×1200，脚本 record_dynload_s2.py 同目录；末帧
+目检 DYN2 CSP 绿盒+动态 img 渲染+CSP 四腿 ok+
+done=ok）。中途 VM 重启丢工具链，清华源恢复对版
+QEMU 8.2.2/gcc 13.3.0/dtc 1.7.0 并还原源行。
+
+**残余明标**：动态子资源队列在 script 泵之后，
+跨 kind 顺序为子集；img/link cap 与 parser 共用
+（8/3）未扩；srcset/sizes 动态选择、link
+rel=preload/modulepreload/icon 动态抓取、CSS
+背景图/PWA·通知图标仍 no-cors；crossorigin 在
+src 赋值后改不影响已入队抓取；tls_root_ca.h 既有
+修改未纳入。
+**浏览器面：动态 img/link 抓取销账。**
