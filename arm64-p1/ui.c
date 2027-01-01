@@ -31281,7 +31281,16 @@ static void jsf_http_complete(struct jsf_job *j)
                                   j->via);
         j->slot = -1;
         if (grc != 0) {
-            if (grc > 0)
+            if (grc == 2) {
+                /* WGATE-S7: redirect manual - deliver
+                   the 3xx whole (masked in jsrun) */
+                int id = j->id;
+                jsf_free(j);
+                jsf_marker("done", id, "why=redir-manual");
+                js_net_deliver(id, st, g_http_body,
+                               g_http_len, g_resp_hdrs,
+                               g_resp_hdrs_len);
+            } else if (grc > 0)
                 jsf_free(j); /* hop preflight owns it */
             else
                 jsf_fail(j, "why=redir-gate");
@@ -31874,7 +31883,15 @@ static int jsf_h3_try(struct jsf_job *j)
         fm_redirect_policy(&j->fm, g_resp_hdrs,
                            g_resp_hdrs_len);
         if (grc != 0) {
-            if (grc > 0)
+            if (grc == 2) {
+                int id = j->id;
+                jsf_free(j);
+                jsf_marker("done", id,
+                           "why=redir-manual-h3");
+                js_net_deliver(id, st, g_http_body,
+                               g_http_len, g_resp_hdrs,
+                               g_resp_hdrs_len);
+            } else if (grc > 0)
                 jsf_free(j);
             else
                 jsf_fail(j, "why=redir-gate");
@@ -31977,7 +31994,15 @@ static void jsf_https_complete(struct jsf_job *j)
             under the OLD (name, port), as tls_par_run */
         j->slot = -1;
         if (grc != 0) {
-            if (grc > 0)
+            if (grc == 2) {
+                int id = j->id;
+                jsf_free(j);
+                jsf_marker("done", id,
+                           "why=redir-manual-https");
+                js_net_deliver(id, st, g_http_body,
+                               g_http_len, g_resp_hdrs,
+                               g_resp_hdrs_len);
+            } else if (grc > 0)
                 jsf_free(j);
             else
                 jsf_fail(j, "why=redir-gate");
@@ -72267,6 +72292,16 @@ static void web_load_m(const char *url, int method,
     st = -1;
     if (method == 0)
         st = sw_nav_intercept(cur);
+    if (st == -2) {
+        /* WGATE-S7: respondWith(opaque) on a
+           navigation is a hard failure - an error
+           page, never a silent network fallback */
+        fm_disarm();
+        web_set_err("Service Worker 返回了不透明响应");
+        u_puts("UI WEB status=-2\n");
+        g_last_activity = rd_cntpct();
+        return;
+    }
     if (st < 0) {
     if (!g_net_ok) {
         fm_disarm();

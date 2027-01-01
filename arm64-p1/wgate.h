@@ -76,12 +76,20 @@ enum {
     WG_CRED_OMIT = 1,
     WG_CRED_INCLUDE = 2
 };
+/* WGATE-S7: redirect mode (fetch init) */
+enum {
+    WG_REDIR_FOLLOW = 0,
+    WG_REDIR_MANUAL = 1,
+    WG_REDIR_ERROR = 2
+};
 
 /* parse an init mode / credentials string; returns
  * the WG_* value, or -1 for an invalid enum (the
  * caller rejects TypeError, the page rule) */
 int wg_parse_mode(const char *s);
 int wg_parse_cred(const char *s);
+int wg_parse_redir(const char *s);
+const char *wg_redir_name(int redir);
 const char *wg_mode_name(int mode);
 const char *wg_cred_name(int cred);
 
@@ -118,6 +126,7 @@ struct wg_req {
                                for the body, may be 0 */
     int mode;               /* WG_MODE_* */
     int cred;               /* WG_CRED_* */
+    int redir;              /* WG_REDIR_* (S7) */
     /* FETCHMETA-S1 arming for the wire request */
     const char *fm_init;    /* initiator URL (0 =
                                worker_url) */
@@ -142,6 +151,10 @@ struct wg_out {
                           here for Cache storage,
                           which may hold opaque
                           responses) */
+    int opaqueredir;   /* WGATE-S7: redirect manual
+                          met a redirect - the caller
+                          masks like opaque but the
+                          type reads opaqueredirect */
     int xo;            /* final URL cross-origin vs
                           the worker origin */
     char origin[320];  /* worker origin */

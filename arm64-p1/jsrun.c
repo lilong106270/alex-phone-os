@@ -13783,6 +13783,8 @@ struct js_net_req {
     int cors_xo;
     int cors_blocked;
     int cors_opaque;
+    int redir_mode; /* WGATE-S7: 0 follow 1 manual 2 error */
+    int opaqueredir; /* manual met a redirect */
     int pna; /* PNA-S1: private-network preflight */
     int pre_idx;
     int act_idx;
@@ -14570,6 +14572,7 @@ struct js_request {
     int mode; /* CORS-S1: CORS_MODE_* */
     int cred; /* CORS-S1: CORS_CRED_* */
     int tas;  /* PNA-S1: declared target space, 0=unknown */
+    int redir; /* WGATE-S7 */
     /* FETCHMETA-S1: initiator snapshot, effective
        policy, override (-1 none), referrer kind
        0 client / 1 empty / 2 explicit / 3 about:client */
@@ -14604,6 +14607,8 @@ static JSValue js_resp_type_get(JSContext *ctx,
     int i = js_resp_idx(ctx, t);
     if (i < 0)
         return JS_NewString(ctx, "basic");
+    if (g_net_reqs[i].opaqueredir)
+        return JS_NewString(ctx, "opaqueredirect");
     if (g_net_reqs[i].cors_opaque)
         return JS_NewString(ctx, "opaque");
     return JS_NewString(ctx, g_net_reqs[i].cors_xo
@@ -14851,6 +14856,8 @@ static JSValue js_resp_clone(JSContext *ctx,
     nr->cred = r->cred;
     nr->cors_xo = r->cors_xo;
     nr->cors_opaque = r->cors_opaque;
+    nr->opaqueredir = r->opaqueredir;
+    nr->redir_mode = r->redir_mode;
     nr->pre_idx = -1;
     nr->act_idx = -1;
     js_scopy(nr->cors_origin, r->cors_origin,
@@ -15642,6 +15649,16 @@ static JSValue js_req_cred_get(JSContext *ctx,
                             ? "include"
                             : "same-origin");
 }
+static JSValue js_req_redir_get(JSContext *ctx,
+                                JSValueConst t)
+{
+    struct js_request *q = js_req_self(t);
+    return JS_NewString(
+        ctx, !q ? "follow"
+                : q->redir == 1 ? "manual"
+                : q->redir == 2 ? "error"
+                                : "follow");
+}
 static JSValue js_req_tas_get(JSContext *ctx,
                               JSValueConst t)
 {
@@ -15719,6 +15736,7 @@ static JSValue js_req_clone(JSContext *ctx,
     nq->mode = q->mode;
     nq->cred = q->cred;
     nq->tas = q->tas;
+    nq->redir = q->redir;
     js_scopy(nq->fm_init, q->fm_init, JS_NET_URL_MAX);
     nq->fm_pol = q->fm_pol;
     nq->fm_pol_ovr = q->fm_pol_ovr;
@@ -15744,6 +15762,8 @@ static const JSCFunctionListEntry js_req_proto_funcs[] = {
                    js_noop_set),
     JS_CGETSET_DEF("mode", js_req_mode_get, js_noop_set),
     JS_CGETSET_DEF("credentials", js_req_cred_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("redirect", js_req_redir_get,
                    js_noop_set),
     JS_CGETSET_DEF("targetAddressSpace", js_req_tas_get,
                    js_noop_set),
@@ -15776,6 +15796,7 @@ struct js_init_out {
     int mode; /* CORS-S1 */
     int cred;
     int tas; /* PNA-S1 */
+    int redir; /* WGATE-S7 */
     /* FETCHMETA-S1 */
     char fm_init[JS_NET_URL_MAX];
     int fm_pol;
@@ -15883,6 +15904,28 @@ static const char *js_init_parse(JSContext *ctx,
             JS_FreeCString(ctx, ms);
             JS_FreeValue(ctx, xv);
             return "bad credentials";
+        }
+        JS_FreeCString(ctx, ms);
+    }
+    JS_FreeValue(ctx, xv);
+    /* WGATE-S7: redirect enum */
+    xv = JS_GetPropertyStr(ctx, init, "redirect");
+    if (!JS_IsUndefined(xv) && !JS_IsNull(xv)) {
+        const char *ms = JS_ToCString(ctx, xv);
+        if (!ms) {
+            JS_FreeValue(ctx, xv);
+            return "bad redirect";
+        }
+        if (strcmp(ms, "follow") == 0)
+            o->redir = 0;
+        else if (strcmp(ms, "manual") == 0)
+            o->redir = 1;
+        else if (strcmp(ms, "error") == 0)
+            o->redir = 2;
+        else {
+            JS_FreeCString(ctx, ms);
+            JS_FreeValue(ctx, xv);
+            return "bad redirect";
         }
         JS_FreeCString(ctx, ms);
     }
@@ -16042,6 +16085,7 @@ static JSValue js_req_ctor(JSContext *ctx,
         o.mode = src->mode;
         o.cred = src->cred;
         o.tas = src->tas;
+        o.redir = src->redir;
         js_scopy(o.fm_init, src->fm_init,
                  JS_NET_URL_MAX);
         o.fm_pol = src->fm_pol;
@@ -16119,6 +16163,7 @@ static JSValue js_req_ctor(JSContext *ctx,
     q->mode = o.mode;
     q->cred = o.cred;
     q->tas = o.tas;
+    q->redir = o.redir;
     js_scopy(q->fm_init, o.fm_init, JS_NET_URL_MAX);
     q->fm_pol = o.fm_pol;
     q->fm_pol_ovr = o.fm_pol_ovr;
@@ -16190,6 +16235,7 @@ static JSValue js_fetch_fn(JSContext *ctx,
         o.mode = src->mode;
         o.cred = src->cred;
         o.tas = src->tas;
+        o.redir = src->redir;
         js_scopy(o.fm_init, src->fm_init,
                  JS_NET_URL_MAX);
         o.fm_pol = src->fm_pol;
@@ -16296,6 +16342,7 @@ static JSValue js_fetch_fn(JSContext *ctx,
             r->total = -1;
             r->mode = o.mode;
             r->cred = o.cred;
+            r->redir_mode = o.redir;
             js_scopy(r->fm_init, o.fm_init,
                      JS_NET_URL_MAX);
             r->fm_pol = o.fm_pol;
@@ -17503,6 +17550,27 @@ int js_net_redirect_gate(int id, int status,
         js_host_marker(mbuf);
         return -1;
     }
+    /* WGATE-S7: redirect manual/error - the
+       redirect response itself was checked above;
+       error refuses it (network error), manual
+       delivers it opaqueredirect (return 2, the
+       engine delivers the 3xx whole and
+       js_net_deliver masks it) */
+    if (r->redir_mode == 2) {
+        snprintf(mbuf, sizeof mbuf,
+                 "cors blocked redirect-error url=%s",
+                 cur);
+        js_host_marker(mbuf);
+        return -1;
+    }
+    if (r->redir_mode == 1) {
+        r->opaqueredir = 1;
+        r->cors_opaque = 1; /* masking twin */
+        snprintf(mbuf, sizeof mbuf,
+                 "cors opaqueredirect url=%s", cur);
+        js_host_marker(mbuf);
+        return 2;
+    }
     cors_origin_of(next_url, next_o,
                    (int)sizeof next_o);
     if (strcmp(next_o, "null") == 0) {
@@ -17805,7 +17873,15 @@ void js_net_deliver(int id, int status, const char *body,
            initial URL's origin (the final URL is not
            carried here - stated residual; the streamed
            head path checks the final URL) */
-        if (status >= 0 && r->cors_xo &&
+        if (status >= 0 && r->opaqueredir) {
+            /* WGATE-S7: masked whole (status/headers/
+               body never reach script; getters key
+               off opaqueredir/cors_opaque) */
+            body = 0;
+            blen = 0;
+            hdrs = 0;
+            hlen = 0;
+        } else if (status >= 0 && r->cors_xo &&
             r->mode == CORS_MODE_CORS &&
             !cors_acao_ok(hdrs, hlen,
                           r->cred == CORS_CRED_INCLUDE,
@@ -27892,6 +27968,10 @@ static JSValue js_swcache_put(JSContext *ctx, JSValueConst t,
             ctx, js_sw_error(ctx, "TypeError",
                              "not a Response"));
     r = &g_net_reqs[ri];
+    if (r->opaqueredir)
+        return js_sw_promise_rejected(
+            ctx, js_sw_error(ctx, "TypeError",
+                             "opaqueredirect not cacheable"));
     if (r->status == 206)
         return js_sw_promise_rejected(
             ctx, js_sw_error(ctx, "TypeError",

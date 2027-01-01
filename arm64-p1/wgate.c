@@ -123,6 +123,22 @@ int wg_parse_cred(const char *s)
         return WG_CRED_INCLUDE;
     return -1;
 }
+int wg_parse_redir(const char *s)
+{
+    if (wg_eq(s, "follow"))
+        return WG_REDIR_FOLLOW;
+    if (wg_eq(s, "manual"))
+        return WG_REDIR_MANUAL;
+    if (wg_eq(s, "error"))
+        return WG_REDIR_ERROR;
+    return -1;
+}
+const char *wg_redir_name(int redir)
+{
+    return redir == WG_REDIR_MANUAL ? "manual"
+           : redir == WG_REDIR_ERROR ? "error"
+                                     : "follow";
+}
 const char *wg_mode_name(int mode)
 {
     return mode == WG_MODE_NOCORS ? "no-cors"
@@ -1091,6 +1107,21 @@ int wg_fetch(const struct wg_req *rq, char *hdrs,
         }
         if (!is_redir)
             break;
+        /* WGATE-S7: redirect manual/error - the
+           redirect response itself was checked above
+           (ACAO/COEP); error refuses it, manual
+           returns it as opaqueredirect (masked by
+           the caller, never followed) */
+        if (rq->redir == WG_REDIR_ERROR) {
+            wg_marker("blocked redirect-error", cur);
+            free(body);
+            return -1;
+        }
+        if (rq->redir == WG_REDIR_MANUAL) {
+            out->opaqueredir = 1;
+            wg_marker("opaqueredirect", cur);
+            break;
+        }
 
         if (hops >= 20) {
             wg_marker("blocked redirect-limit", cur);
@@ -1148,7 +1179,9 @@ int wg_fetch(const struct wg_req *rq, char *hdrs,
     out->redirected = hops > 0;
     wg_scopy(out->final_url, cur,
              (int)sizeof out->final_url);
-    if (xo && rq->mode == WG_MODE_NOCORS) {
+    if (out->opaqueredir)
+        out->opaque = 1; /* masking twin; type differs */
+    else if (xo && rq->mode == WG_MODE_NOCORS) {
         out->opaque = 1;
         wg_marker("opaque", cur);
     }
