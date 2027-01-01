@@ -555,13 +555,15 @@ int wg_filter_headers(const char *hdrs, int hlen,
     return o;
 }
 
-/* ---------- WGATE-S2: preflight cache ----------
+/* ---------- WGATE-S2/S4: preflight cache ----------
  * origin+URL+credentials keyed, 16 entries, PNA
  * answers flagged; Access-Control-Max-Age default
- * 5 s clamped to 86400 s (the page cache rule),
- * expiry inclusive so Max-Age: 0 never covers.
- * Shared by the worker and SW realms (same origin
- * key); the page realm cache stays separate. */
+ * 5 s clamped to 86400 s, expiry inclusive so
+ * Max-Age: 0 never covers, and a "*" allow-headers
+ * answer never covers authorization. Shared by
+ * all three realms: worker/SW call directly, the
+ * page realm delegates from jsrun.c (WGATE-S4) -
+ * one cache, one semantics. */
 #define WG_PCACHE_MAX 16
 struct wg_pcache_ent {
     int used;
@@ -579,7 +581,7 @@ extern int sw_host_resolve(const char *base,
                            const char *ref, char *out,
                            int cap);
 
-static int wg_pcache_covers(const char *origin,
+int wg_pcache_covers(const char *origin,
                             const char *url, int cred,
                             const char *method,
                             const char *nonsafe, int pna)
@@ -624,7 +626,7 @@ static int wg_pcache_covers(const char *origin,
     }
     return 0;
 }
-static void wg_pcache_store(const char *origin,
+void wg_pcache_store(const char *origin,
                             const char *url, int cred,
                             const char *methods,
                             const char *headers,

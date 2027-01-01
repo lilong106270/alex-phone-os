@@ -39,6 +39,7 @@
 #include "quickjs.h"
 #include "pna.h" /* PNA-S1 */
 #include "fetchmeta.h" /* FETCHMETA-S1 */
+#include "wgate.h" /* WGATE-S4: shared preflight cache */
 
 extern void *malloc(size_t); /* CANVAS-S2: was implicit */
 
@@ -13845,11 +13846,13 @@ static JSValue js_net_error(JSContext *ctx,
  * OPTIONS with Access-Control-Request-Method/Headers,
  * Allow-Origin (* / exact echo / credentials
  * combination), Allow-Methods/Headers/Max-Age with a
- * preflight cache (16 entries, origin+URL+credentials
- * keyed, Max-Age default 5 s clamped to 86400 s, kept
- * across pages like the spec's origin-level cache but
- * not persisted), Expose-Headers filtering, opaque
- * no-cors responses. The Origin header rides
+ * preflight cache (WGATE-S4: the one cache in
+ * wgate.c, shared with the worker/SW realms -
+ * 16 entries, origin+URL+credentials keyed, Max-Age
+ * default 5 s clamped to 86400 s, expiry inclusive,
+ * kept across pages like the spec's origin-level
+ * cache but not persisted), Expose-Headers
+ * filtering, opaque no-cors responses. The Origin header rides
  * cross-origin cors/no-cors requests and same-origin
  * non-GET/HEAD requests; forbidden request headers
  * are stripped at the fetch/XHR/Request entry points
@@ -14152,64 +14155,25 @@ static int cors_acao_ok(const char *hdrs, int hdlen,
     }
     return 1;
 }
-/* preflight cache: origin + URL + credentials keyed */
-#define CORS_CACHE_MAX 16
-struct cors_cache_ent {
-    int used;
-    int cred;
-    int pna; /* PNA-S1: answer allowed private net */
-    char origin[320];
-    char url[JS_NET_URL_MAX];
-    char methods[256];
-    char headers[512];
-    u64 expiry; /* host millis */
-};
-static struct cors_cache_ent g_cors_cache[CORS_CACHE_MAX];
+/* WGATE-S4: the page realm shares the one
+ * preflight cache in wgate.c with the worker/SW
+ * realms (origin+URL+credentials keyed, PNA answers
+ * flagged) instead of keeping its own copy. These
+ * wrappers keep the page call sites and signatures;
+ * the semantics are wgate's - expiry inclusive
+ * (Max-Age: 0 never covers) and a "*" allow-headers
+ * answer never covering authorization. The cred
+ * values are identical (CORS_CRED_* == WG_CRED_*:
+ * 0/1/2) and both URL fields are 512 bytes, so the
+ * delegation is exact. */
 static int cors_cache_covers(const char *origin,
                              const char *url, int cred,
                              const char *method,
                              const char *nonsafe,
                              int pna)
 {
-    int i;
-    u64 now = js_host_millis();
-    for (i = 0; i < CORS_CACHE_MAX; i++) {
-        struct cors_cache_ent *e = &g_cors_cache[i];
-        const char *p;
-        if (!e->used || e->cred != cred ||
-            (pna && !e->pna) ||
-            strcmp(e->origin, origin) != 0 ||
-            strcmp(e->url, url) != 0)
-            continue;
-        if (now > e->expiry) {
-            e->used = 0;
-            continue;
-        }
-        if (!cors_method_simple(method) &&
-            !cors_list_has(e->methods, method) &&
-            !(cred != CORS_CRED_INCLUDE &&
-              cors_list_has(e->methods, "*")))
-            return 0;
-        p = nonsafe;
-        while (*p) {
-            char tok[JS_HDR_NAME_MAX];
-            int n = 0;
-            while (*p == ',' || *p == ' ')
-                p++;
-            while (*p && *p != ',' &&
-                   n < JS_HDR_NAME_MAX - 1)
-                tok[n++] = *p++;
-            tok[n] = 0;
-            if (!n)
-                break;
-            if (!cors_list_has(e->headers, tok) &&
-                !(cred != CORS_CRED_INCLUDE &&
-                  cors_list_has(e->headers, "*")))
-                return 0;
-        }
-        return 1;
-    }
-    return 0;
+    return wg_pcache_covers(origin, url, cred,
+                            method, nonsafe, pna);
 }
 static void cors_cache_store(const char *origin,
                              const char *url, int cred,
@@ -14218,55 +14182,8 @@ static void cors_cache_store(const char *origin,
                              const char *hdrs, int hdlen,
                              int pna)
 {
-    char ma[64];
-    long secs = 5;
-    int i, slot = -1;
-    u64 now = js_host_millis();
-    if (hdrs &&
-        js_hdr_raw_find(hdrs, hdlen,
-                        "access-control-max-age", ma,
-                        (int)sizeof ma) >= 0) {
-        long v = 0;
-        int any = 0;
-        const char *p = ma;
-        while (*p == ' ' || *p == '\t')
-            p++;
-        while (*p >= '0' && *p <= '9') {
-            v = v * 10 + (*p - '0');
-            if (v > 86400)
-                v = 86400;
-            p++;
-            any = 1;
-        }
-        if (any)
-            secs = v;
-    }
-    for (i = 0; i < CORS_CACHE_MAX; i++) {
-        struct cors_cache_ent *e = &g_cors_cache[i];
-        if (e->used && e->cred == cred &&
-            strcmp(e->origin, origin) == 0 &&
-            strcmp(e->url, url) == 0) {
-            slot = i;
-            break;
-        }
-        if (!e->used && slot < 0)
-            slot = i;
-    }
-    if (slot < 0)
-        slot = 0; /* full: evict the first (stated cap) */
-    {
-        struct cors_cache_ent *e = &g_cors_cache[slot];
-        e->used = 1;
-        e->cred = cred;
-        e->pna = pna;
-        js_scopy(e->origin, origin, (int)sizeof e->origin);
-        js_scopy(e->url, url, (int)sizeof e->url);
-        js_scopy(e->methods, methods ? methods : "",
-                 (int)sizeof e->methods);
-        js_scopy(e->headers, headers ? headers : "",
-                 (int)sizeof e->headers);
-        e->expiry = now + (u64)secs * 1000;
-    }
+    wg_pcache_store(origin, url, cred, methods,
+                    headers, hdrs, hdlen, pna);
 }
 /* is a response header script-visible on this record?
    Set-Cookie never; same-origin everything else;
