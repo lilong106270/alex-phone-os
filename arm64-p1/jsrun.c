@@ -8400,6 +8400,30 @@ static JSValue js_el_media_src_get(JSContext *ctx,
             }
         }
     }
+    /* DYNLOAD-S2: img src resolves against the page
+       (the iframe shape); setting it fetches via the
+       dom_set_attr hook */
+    {
+        char tag[24];
+        node = js_el_node(ctx, t);
+        if (node >= 0) {
+            dom_tag_name(node, tag, (int)sizeof tag);
+            if (strcmp(tag, "img") == 0) {
+                char abs[512];
+                extern int sw_host_resolve(
+                    const char *base, const char *ref,
+                    char *out, int cap);
+                if (dom_get_attr(node, "src", buf,
+                                 (int)sizeof buf) < 0 ||
+                    !buf[0])
+                    return JS_NewString(ctx, "");
+                if (sw_host_resolve(g_js_url, buf, abs,
+                                    (int)sizeof abs) == 0)
+                    return JS_NewString(ctx, abs);
+                return JS_NewString(ctx, buf);
+            }
+        }
+    }
     /* TT-S1: script src reads back the attribute */
     {
         char tag[24];
@@ -8465,6 +8489,22 @@ static JSValue js_el_media_src_set(JSContext *ctx,
                     JS_FreeCString(ctx, v);
                 }
                 JS_FreeValue(ctx, unwrapped);
+                return JS_DupValue(ctx, a);
+            }
+        }
+    }
+    /* DYNLOAD-S2: img src assignment */
+    {
+        char tag[24];
+        node = js_el_node(ctx, t);
+        if (node >= 0) {
+            dom_tag_name(node, tag, (int)sizeof tag);
+            if (strcmp(tag, "img") == 0) {
+                v = JS_ToCString(ctx, a);
+                if (v) {
+                    dom_set_attr(node, "src", v);
+                    JS_FreeCString(ctx, v);
+                }
                 return JS_DupValue(ctx, a);
             }
         }
@@ -10551,6 +10591,84 @@ static JSValue js_el_rel_set(JSContext *ctx,
     js_attr_set(ctx, t, a, "rel");
     return JS_DupValue(ctx, a);
 }
+/* DYNLOAD-S2: link href reflection (resolved read,
+   assignment fetches via the dom_set_attr hook) and
+   img natural size / complete */
+static JSValue js_el_href_get(JSContext *ctx,
+                              JSValueConst t)
+{
+    int node = js_el_node(ctx, t);
+    char tag[24], buf[512];
+    if (node < 0)
+        return JS_UNDEFINED;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "link"))
+        return JS_UNDEFINED;
+    if (dom_get_attr(node, "href", buf,
+                     (int)sizeof buf) < 0 || !buf[0])
+        return JS_NewString(ctx, "");
+    {
+        char abs[512];
+        extern int sw_host_resolve(const char *base,
+                                   const char *ref,
+                                   char *out, int cap);
+        if (sw_host_resolve(g_js_url, buf, abs,
+                            (int)sizeof abs) == 0)
+            return JS_NewString(ctx, abs);
+    }
+    return JS_NewString(ctx, buf);
+}
+static JSValue js_el_href_set(JSContext *ctx,
+                              JSValueConst t,
+                              JSValueConst a)
+{
+    int node = js_el_node(ctx, t);
+    char tag[24];
+    if (node < 0)
+        return JS_DupValue(ctx, a);
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "link"))
+        return JS_DupValue(ctx, a);
+    js_attr_set(ctx, t, a, "href");
+    return JS_DupValue(ctx, a);
+}
+extern int dom_img_state(int node, int *w, int *h);
+static JSValue js_el_img_nat(JSContext *ctx,
+                             JSValueConst t, int which)
+{
+    int node = js_el_node(ctx, t), w = 0, h = 0, st;
+    char tag[24];
+    if (node < 0)
+        return JS_UNDEFINED;
+    dom_tag_name(node, tag, (int)sizeof tag);
+    if (strcmp(tag, "img"))
+        return JS_UNDEFINED;
+    st = dom_img_state(node, &w, &h);
+    if (which == 2) /* complete: settled or no src */
+    {
+        char buf[64];
+        if (dom_get_attr(node, "src", buf,
+                         (int)sizeof buf) < 0 || !buf[0])
+            return JS_TRUE;
+        return st == 1 || st == 2 ? JS_TRUE : JS_FALSE;
+    }
+    return JS_NewInt32(ctx, which == 0 ? w : h);
+}
+static JSValue js_el_nat_w_get(JSContext *ctx,
+                               JSValueConst t)
+{
+    return js_el_img_nat(ctx, t, 0);
+}
+static JSValue js_el_nat_h_get(JSContext *ctx,
+                               JSValueConst t)
+{
+    return js_el_img_nat(ctx, t, 1);
+}
+static JSValue js_el_complete_get(JSContext *ctx,
+                                  JSValueConst t)
+{
+    return js_el_img_nat(ctx, t, 2);
+}
 static JSValue js_el_referrer_policy_set(JSContext *ctx,
                                          JSValueConst t,
                                          JSValueConst a)
@@ -10759,6 +10877,15 @@ static const JSCFunctionListEntry js_el_proto_funcs[] = {
     JS_CGETSET_DEF("type", js_el_type_get,
                    js_el_type_set), /* DYNLOAD-S1 */
     JS_CGETSET_DEF("rel", js_el_rel_get, js_el_rel_set),
+    /* DYNLOAD-S2 */
+    JS_CGETSET_DEF("href", js_el_href_get,
+                   js_el_href_set),
+    JS_CGETSET_DEF("naturalWidth", js_el_nat_w_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("naturalHeight", js_el_nat_h_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("complete", js_el_complete_get,
+                   js_noop_set),
     JS_CGETSET_DEF("scrolling", js_el_scrolling_get,
                    js_el_scrolling_set),
     JS_CGETSET_DEF("permissionsPolicy",
@@ -11530,6 +11657,14 @@ static JSValue js_doc_body_get(JSContext *ctx,
 {
     (void)this_val;
     return js_qs_common(ctx, "body", 0);
+}
+/* DYNLOAD-S2: document.head (dynamic stylesheet
+   links append there) */
+static JSValue js_doc_head_get(JSContext *ctx,
+                               JSValueConst this_val)
+{
+    (void)this_val;
+    return js_qs_common(ctx, "head", 0);
 }
 /* A11Y-S1: activeElement is the focused element, or
    <body> when nothing is focused (the browser rule) */
@@ -27006,6 +27141,17 @@ static void js_install_globals(JSContext *ctx)
                                              JS_CFUNC_getter, 0),
                             JS_UNDEFINED,
                             JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_FreeAtom(ctx, at);
+    at = JS_NewAtom(ctx, "head");
+    JS_DefinePropertyGetSet(ctx, doc, at,
+                            JS_NewCFunction2(ctx,
+                                             (JSCFunction *)
+                                                 js_doc_head_get,
+                                             "get head", 0,
+                                             JS_CFUNC_getter, 0),
+                            JS_UNDEFINED,
+                            JS_PROP_CONFIGURABLE |
+                                JS_PROP_ENUMERABLE);
     JS_FreeAtom(ctx, at);
     at = JS_NewAtom(ctx, "documentElement");
     JS_DefinePropertyGetSet(ctx, doc, at,

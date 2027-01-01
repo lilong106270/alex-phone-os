@@ -55048,6 +55048,21 @@ def main_dynload():
              serial=("UI JS dyn ext blocked url="
                      "http://127.0.0.1:8130"
                      "/dyn-nonce-no.js",))
+        # DYNLOAD-S2: dynamic img/link
+        page("127.0.0.1:8130/dynload2.html",
+             "DYN2 Fixture", "parallel-dynload2-page",
+             serial=("UI JS dynsub img url="
+                     "http://127.0.0.1:8130"
+                     "/dyn-img1.png status=200 "
+                     "result=ok",
+                     "UI JS dynsub link url="
+                     "http://127.0.0.1:8130"
+                     "/dyn-sheet.css"))
+        page("127.0.0.1:8130/dynload2-csp.html",
+             "DYN2 CSP", "parallel-dynload2-csp",
+             serial=("UI JS dynsub img blocked url="
+                     "http://localhost:8130"
+                     "/dyn-img-csp-cross.png",))
 
         time.sleep(1)
         try:
@@ -55108,6 +55123,26 @@ def main_dynload():
              has("/dyn-nonce-ok.js")),
             ("nonce bare blocked no wire",
              absent("/dyn-nonce-no.js")),
+            # DYNLOAD-S2 wire legs
+            ("dyn img dest=image mode=no-cors",
+             has("/dyn-img1.png", dest="image",
+                 mode="no-cors", origin="-",
+                 host="127.0.0.1:8130")),
+            ("dyn img cross anon Origin+mode=cors",
+             has("/dyn-img-cross.png", dest="image",
+                 mode="cors",
+                 origin="http://127.0.0.1:8130",
+                 host="localhost:8130")),
+            ("dyn link dest=style mode=no-cors",
+             has("/dyn-sheet.css", dest="style",
+                 mode="no-cors", origin="-",
+                 host="127.0.0.1:8130")),
+            ("dyn img innerHTML fetched",
+             has("/dyn-img5.png")),
+            ("csp cross img blocked no wire",
+             absent("/dyn-img-csp-cross.png")),
+            ("csp cross link blocked no wire",
+             absent("/dyn-sheet-csp-cross.css")),
         ]
         wire_fails = []
         if not recs:

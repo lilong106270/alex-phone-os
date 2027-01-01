@@ -51528,6 +51528,256 @@ var iv = setInterval(function () {
 </html>
 """
 
+# DYNLOAD-S2: dynamic <img> / stylesheet <link>.
+# Img bodies are DEMO_PNG (240x160); sheets paint
+# known boxes. Served by Handler._dyn (WEBTEST DYN
+# wire log), ACAO * on every leg.
+DYN_SUB = {
+    "/dyn-img1.png": (DEMO_PNG, "image/png"),
+    "/dyn-img2.png": (DEMO_PNG, "image/png"),
+    "/dyn-img3.png": (DEMO_PNG, "image/png"),
+    "/dyn-img4.png": (DEMO_PNG, "image/png"),
+    "/dyn-img5.png": (DEMO_PNG, "image/png"),
+    "/dyn-img6.png": (DEMO_PNG, "image/png"),
+    "/dyn-img7.png": (DEMO_PNG, "image/png"),
+    "/dyn-img-cross.png": (DEMO_PNG, "image/png"),
+    "/dyn-img-csp-same.png": (DEMO_PNG, "image/png"),
+    "/dyn-img-csp-cross.png": (DEMO_PNG, "image/png"),
+    "/dyn-sheet.css": (
+        b"#sheetbox { background-color: "
+        b"rgb(0, 200, 0); }\n", "text/css"),
+    "/dyn-sheet2.css": (
+        b"#latebox { background-color: "
+        b"rgb(0, 0, 200); }\n", "text/css"),
+    "/dyn-sheet-csp.css": (
+        b"#sheetbox { background-color: "
+        b"rgb(0, 200, 0); }\n", "text/css"),
+    "/dyn-sheet-csp-cross.css": (
+        b"#latebox { background-color: "
+        b"rgb(0, 0, 200); }\n", "text/css"),
+}
+
+DYN2_PAGE = DYN_HEAD + """<title>DYN2 Fixture</title>
+<style>
+  #sheetbox, #latebox { width: 200px; height: 60px;
+    background-color: rgb(200, 0, 0); }
+  img { width: 120px; height: 80px; }
+</style>
+</head>
+<body>
+<h1>DYN2 Fixture</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<div id="sheetbox"></div>
+<div id="latebox"></div>
+<div id="holder"></div>
+<img id="parserimg" src="/dyn-img7.png">
+<script>
+""" + DYN_COMMON + """
+var ev = {};
+function arm(s, id) {
+  s.addEventListener("load", function () {
+    ev[id] = "load";
+  });
+  s.addEventListener("error", function () {
+    ev[id] = "error";
+  });
+  return s;
+}
+function mki(src) {
+  var i = document.createElement("img");
+  if (src) i.src = src;
+  return i;
+}
+/* basic append */
+var i1 = arm(mki("/dyn-img1.png"), "basic");
+document.body.appendChild(i1);
+/* detached preload: src set fetches unconnected */
+var i2 = arm(mki("/dyn-img2.png"), "detached");
+/* src after append */
+var i3 = arm(mki(), "late");
+document.body.appendChild(i3);
+i3.src = "/dyn-img3.png";
+/* setAttribute src */
+var i4 = arm(mki(), "attr");
+document.body.appendChild(i4);
+i4.setAttribute("src", "/dyn-img4.png");
+/* innerHTML img fetches */
+var holder = document.getElementById("holder");
+holder.innerHTML = "<img id='innerimg' " +
+  "src='/dyn-img5.png'>";
+var i5 = arm(document.getElementById("innerimg"),
+             "inner");
+/* 404 error */
+document.body.appendChild(
+  arm(mki("/dyn-img-missing.png"), "missing"));
+/* cross-origin anonymous */
+var i6 = arm(mki(), "cross");
+i6.crossOrigin = "anonymous";
+i6.src = "http://localhost:8130/dyn-img-cross.png";
+document.body.appendChild(i6);
+/* dynamic stylesheet link */
+var l1 = arm(document.createElement("link"),
+             "sheet");
+l1.rel = "stylesheet";
+l1.href = "/dyn-sheet.css";
+document.head.appendChild(l1);
+/* link href after append */
+var l2 = arm(document.createElement("link"),
+             "latesheet");
+l2.rel = "stylesheet";
+document.head.appendChild(l2);
+l2.href = "/dyn-sheet2.css";
+/* link 404 */
+var l3 = arm(document.createElement("link"),
+             "missheet");
+l3.rel = "stylesheet";
+l3.href = "/dyn-sheet-missing.css";
+document.head.appendChild(l3);
+var tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  var settled = ev.basic && ev.detached && ev.late &&
+    ev.attr && ev.inner && ev.missing && ev.cross &&
+    ev.sheet && ev.latesheet && ev.missheet;
+  if (!settled && tries < 80) return;
+  clearInterval(iv);
+  /* parser img src swap refetches into its slot;
+     detached img appends already-loaded */
+  var pi = arm(document.getElementById("parserimg"),
+               "swap");
+  pi.src = "/dyn-img6.png";
+  document.body.appendChild(i2);
+  setTimeout(function () {
+    ok = leg("img-basic", ev.basic === "load" &&
+             i1.naturalWidth === 240 &&
+             i1.naturalHeight === 160 &&
+             i1.complete === true,
+             "ev=" + ev.basic + " nw=" +
+             i1.naturalWidth) && ok;
+    ok = leg("img-detached-preload",
+             ev.detached === "load" &&
+             i2.naturalWidth === 240,
+             "ev=" + ev.detached) && ok;
+    ok = leg("img-src-after-append",
+             ev.late === "load" &&
+             i3.naturalWidth === 240,
+             "ev=" + ev.late) && ok;
+    ok = leg("img-setattr-src",
+             ev.attr === "load" &&
+             i4.naturalWidth === 240,
+             "ev=" + ev.attr) && ok;
+    ok = leg("img-innerhtml", ev.inner === "load" &&
+             i5.naturalWidth === 240,
+             "ev=" + ev.inner) && ok;
+    ok = leg("img-error-404",
+             ev.missing === "error" &&
+             ev.swap === "load",
+             "ev=" + ev.missing + "/" + ev.swap) && ok;
+    ok = leg("img-cross-anon", ev.cross === "load" &&
+             i6.naturalWidth === 240,
+             "ev=" + ev.cross) && ok;
+    var sb = getComputedStyle(
+      document.getElementById("sheetbox"))
+      .backgroundColor;
+    ok = leg("link-sheet", ev.sheet === "load" &&
+             sb.indexOf("0, 200, 0") >= 0,
+             "ev=" + ev.sheet + " bg=" + sb) && ok;
+    var lb = getComputedStyle(
+      document.getElementById("latebox"))
+      .backgroundColor;
+    ok = leg("link-href-after-append",
+             ev.latesheet === "load" &&
+             lb.indexOf("0, 0, 200") >= 0,
+             "ev=" + ev.latesheet + " bg=" + lb) && ok;
+    ok = leg("link-error-404",
+             ev.missheet === "error",
+             "ev=" + ev.missheet) && ok;
+    finish();
+  }, 900);
+}, 250);
+</script>
+</body>
+</html>
+"""
+
+# CSP img-src/style-src 'self': same-origin dynamic
+# img+link load, cross-origin blocked pre-wire.
+DYN2_CSP_PAGE = DYN_HEAD + """<title>DYN2 CSP</title>
+<style>
+  #sheetbox, #latebox { width: 200px; height: 60px;
+    background-color: rgb(200, 0, 0); }
+  img { width: 120px; height: 80px; }
+</style>
+</head>
+<body>
+<h1>DYN2 CSP</h1>
+<div id="ok"></div>
+<div id="log">log</div>
+<div id="sheetbox"></div>
+<div id="latebox"></div>
+<script nonce="csp2">
+""" + DYN_COMMON + """
+var ev = {};
+function arm(s, id) {
+  s.addEventListener("load", function () {
+    ev[id] = "load";
+  });
+  s.addEventListener("error", function () {
+    ev[id] = "error";
+  });
+  return s;
+}
+var i1 = arm(document.createElement("img"), "same");
+i1.src = "/dyn-img-csp-same.png";
+document.body.appendChild(i1);
+var i2 = arm(document.createElement("img"), "cross");
+i2.src = "http://localhost:8130/dyn-img-csp-cross.png";
+document.body.appendChild(i2);
+var l1 = arm(document.createElement("link"),
+             "sheet");
+l1.rel = "stylesheet";
+l1.href = "/dyn-sheet-csp.css";
+document.head.appendChild(l1);
+var l2 = arm(document.createElement("link"),
+             "crosssheet");
+l2.rel = "stylesheet";
+l2.href =
+  "http://localhost:8130/dyn-sheet-csp-cross.css";
+document.head.appendChild(l2);
+var tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  if (!(ev.same && ev.cross && ev.sheet &&
+        ev.crosssheet) && tries < 80) return;
+  clearInterval(iv);
+  ok = leg("csp-img-same", ev.same === "load" &&
+           i1.naturalWidth === 240,
+           "ev=" + ev.same) && ok;
+  ok = leg("csp-img-cross-block",
+           ev.cross === "error" &&
+           i2.naturalWidth === 0,
+           "ev=" + ev.cross) && ok;
+  var sb = getComputedStyle(
+    document.getElementById("sheetbox"))
+    .backgroundColor;
+  ok = leg("csp-link-same", ev.sheet === "load" &&
+           sb.indexOf("0, 200, 0") >= 0,
+           "ev=" + ev.sheet + " bg=" + sb) && ok;
+  var lb = getComputedStyle(
+    document.getElementById("latebox"))
+    .backgroundColor;
+  ok = leg("csp-link-cross-block",
+           ev.crosssheet === "error" &&
+           lb.indexOf("0, 0, 200") < 0,
+           "ev=" + ev.crosssheet + " bg=" + lb) && ok;
+  finish();
+}, 250);
+</script>
+</body>
+</html>
+"""
+
 # WGATE-S1 fixtures: worker/SW realm fetch gate.
 # The page lives on http://127.0.0.1:8130, cross-origin
 # targets on http://localhost:8130 (the CORS-S1 dual
@@ -54602,6 +54852,11 @@ ROUTE_HEADERS = {
         ("Content-Security-Policy",
          "script-src 'nonce-xyz'"),
     ],
+    "/dynload2-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-csp2'; img-src 'self'; "
+         "style-src 'unsafe-inline' 'self'"),
+    ],
     "/permpol.html": [
         ("Permissions-Policy",
          "camera=(), microphone=(self), "
@@ -54796,6 +55051,8 @@ ROUTES = {
     "/dynload-csp.html": (200, DYN_CSP_PAGE),
     "/dynload-strict.html": (200, DYN_STRICT_PAGE),
     "/dynload-nonce.html": (200, DYN_NONCE_PAGE),
+    "/dynload2.html": (200, DYN2_PAGE),
+    "/dynload2-csp.html": (200, DYN2_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),
@@ -56525,13 +56782,16 @@ class Handler(BaseHTTPRequestHandler):
                 f"mode={mode} dest={dest}\n")
         with open(LOGPATH, "a") as fh:
             fh.write(line)
-        if path not in DYN_JS:
+        if path in DYN_SUB:
+            body, ctype = DYN_SUB[path]
+        elif path in DYN_JS:
+            body, ctype = (DYN_JS[path],
+                           "application/javascript")
+        else:
             self.send_error(404)
             return
-        body = DYN_JS[path]
         self.send_response(200)
-        self.send_header("Content-Type",
-                         "application/javascript")
+        self.send_header("Content-Type", ctype)
         self.send_header("Access-Control-Allow-Origin",
                          "*")
         self.send_header("Content-Length",
