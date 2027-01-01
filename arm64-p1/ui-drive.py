@@ -55198,6 +55198,16 @@ def main_wgate():
     any preflight. /wgate-sw/page.html: SW realm
     fetch legs + Cache add/addAll gate, reported
     through a fetch-intercepted results response.
+    WGATE-S2 legs: redirect hops re-gated (ACAO on
+    the hop, same->cross, cross->same Origin
+    removal, POST 302 downgrade, no-cors taint to
+    Origin null on the wire, 307/302-PUT preserve,
+    redirect limit, CSP/PNA on the hop), worker+SW
+    preflight cache (hit skips OPTIONS, mismatch
+    and Max-Age 0 re-preflight), HEAD cross, SW
+    importScripts (order/sync, cross/throw/missing
+    NetworkError) and /wgate-sw2/page.html realm
+    script-src blocking SW importScripts.
     /wgate-demo.html tap runs the headline legs.
     Evidence: logs/parallel-wgate-serial.log,
     results/parallel-wgate-{page,demo}.png.
@@ -55370,7 +55380,16 @@ def main_wgate():
               "mode-same-origin", "no-cors-opaque",
               "cred-include", "cred-same-origin-cross",
               "cred-omit", "bad-mode", "bad-credentials",
-              "forbidden-strip"],
+              "forbidden-strip",
+              "redir-acao-none", "redir-acao-ok",
+              "redir-same-cross", "redir-cross-same",
+              "redir-post-downgrade",
+              "redir-nocors-opaque",
+              "redir-307-preserve",
+              "redir-302-put-preserve", "redir-limit",
+              "preflight-cache",
+              "preflight-cache-mismatch",
+              "preflight-cache-expired", "head-cross"],
              serial=[
                  "wgate blocked cors "
                  "url=http://localhost:8130/cors-none",
@@ -55385,6 +55404,18 @@ def main_wgate():
                  "url=http://localhost:8130/cors-mode-so",
                  "wgate opaque "
                  "url=http://localhost:8130/cors-echo",
+                 "wgate blocked cors "
+                 "url=http://localhost:8130/"
+                 "cors-redir-acao-none",
+                 "wgate redirect status=302 "
+                 "url=http://localhost:8130/"
+                 "cors-redir-target",
+                 "wgate blocked redirect-limit "
+                 "url=http://127.0.0.1:8130/"
+                 "cors-redir-loop",
+                 "wgate preflight cache-hit "
+                 "url=http://localhost:8130/"
+                 "cors-pre-cache",
              ])
         img = shot("parallel-wgate-page")
         if not find_colour(img, (0, 200, 0)):
@@ -55393,8 +55424,12 @@ def main_wgate():
 
         page("127.0.0.1:8130/wgate-csp.html", "WGATE CSP",
              "WGATECSP",
-             ["csp-cross", "csp-same", "csp-import"],
-             serial=["CSP blocked directive=connect-src"])
+             ["csp-cross", "csp-redir-cross", "csp-same",
+              "csp-import"],
+             serial=["CSP blocked directive=connect-src",
+                     "wgate blocked csp "
+                     "url=http://localhost:8130/"
+                     "cors-redir-target"])
 
         page("127.0.0.1:8130/wgate-csp2.html",
              "WGATE Import", "WGATEIMP",
@@ -55403,7 +55438,8 @@ def main_wgate():
 
         page("93.184.216.34:8130/wgate-pna.html",
              "WGATE PNA", "WGATEPNA",
-             ["pna-ok", "pna-noallow"],
+             ["pna-ok", "pna-noallow", "pna-redir-ok",
+              "pna-redir-noallow"],
              serial=[
                  "wgate pna preflight "
                  "url=http://192.168.1.50:8130/pna-ok",
@@ -55412,6 +55448,12 @@ def main_wgate():
                  "wgate pna preflight blocked "
                  "url=http://192.168.1.50:8130/"
                  "pna-noallow",
+                 "wgate pna preflight "
+                 "url=http://192.168.1.50:8130/"
+                 "pna-redir-target",
+                 "wgate pna preflight blocked "
+                 "url=http://192.168.1.50:8130/"
+                 "pna-redir-noallow-target",
              ])
 
         page("93.184.216.34:8130/wgate-pp.html",
@@ -55428,7 +55470,28 @@ def main_wgate():
               "sw-cross-none", "sw-cross-acao",
               "sw-expose", "sw-mode-same-origin",
               "sw-no-cors-opaque", "sw-same",
-              "sw-request-attrs"])
+              "sw-request-attrs", "sw-import",
+              "sw-import-cross", "sw-import-throw",
+              "sw-import-missing",
+              "sw-preflight-cache", "sw-redir-ok",
+              "sw-redir-acao-none"],
+             serial=[
+                 "importScripts "
+                 "http://127.0.0.1:8130/wgate-sw-lib.js",
+                 "importScripts blocked origin "
+                 "http://localhost:8130/wgate-sw-lib.js",
+                 "wgate preflight cache-hit "
+                 "url=http://localhost:8130/"
+                 "cors-pre-swcache",
+             ])
+
+        page("127.0.0.1:8130/wgate-sw2/page.html",
+             "WGATE SW2", "WGATESW2",
+             ["controller", "sw2-import-blocked"],
+             serial=[
+                 "importScripts blocked csp "
+                 "http://127.0.0.1:8130/wgate-sw-lib.js",
+             ])
 
         # wire evidence from the site log
         with open(sitelog) as fh:
@@ -55469,6 +55532,41 @@ def main_wgate():
             ("pp block sent no preflight",
              pwire("OPTIONS", "/pna-cache") == [] and
              pwire("GET", "/pna-cache") == []),
+            # WGATE-S2 wire evidence
+            ("redir hop without ACAO never followed",
+             len(cwire("GET", "/cors-redir-acao-none"))
+             == 2),
+            ("preflight cache: one OPTIONS, two PUTs, "
+             "mismatch re-preflights and is refused",
+             len(cwire("OPTIONS", "/cors-pre-cache"))
+             == 2 and
+             len(cwire("PUT", "/cors-pre-cache")) == 2),
+            ("max-age 0 re-preflights",
+             len(cwire("OPTIONS", "/cors-pre-cache0"))
+             == 2 and
+             len(cwire("PUT", "/cors-pre-cache0")) == 2),
+            ("sw preflight cache: one OPTIONS",
+             len(cwire("OPTIONS", "/cors-pre-swcache"))
+             == 1 and
+             len(cwire("PUT", "/cors-pre-swcache"))
+             == 2),
+            ("no-cors tainted hop sent Origin null",
+             any("origin=null" in ln
+                 for ln in cwire("GET",
+                                 "/cors-redir-target"))),
+            ("cors downgrade hop kept realm Origin",
+             any("origin=http://127.0.0.1:8130" in ln
+                 for ln in cwire("GET",
+                                 "/cors-redir-target"))),
+            ("pna redirect hop preflighted with acrpn",
+             any("acrpn=true" in ln
+                 for ln in pwire("OPTIONS",
+                                 "/pna-redir-target"))),
+            ("pna redir noallow actual never sent",
+             pwire("GET",
+                   "/pna-redir-noallow-target") == []),
+            ("head cross sent once",
+             len(cwire("HEAD", "/cors-echo")) == 1),
         ]
         for name, good in checks:
             if not good:

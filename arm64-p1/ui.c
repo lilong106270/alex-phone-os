@@ -25632,6 +25632,13 @@ static int web_framing_done(const u8 *b, int len)
     if ((status >= 100 && status < 200) || status == 204 ||
         status == 304)
         return 1;
+    /* WGATE-S2: a HEAD response carries no body
+       whatever its Content-Length says (the verb
+       channel is armed only around one synchronous
+       worker/SW leg, so this cannot misread a page
+       response) */
+    if (s_eq(g_fetch_verb, "HEAD"))
+        return 1;
     if (web_resp_chunked(b, hoff))
         return web_chunks_scan(b, hoff, len) == 1;
     {
@@ -25708,6 +25715,8 @@ static int web_framed_total(const u8 *b, int len)
     if ((status >= 100 && status < 200) || status == 204 ||
         status == 304)
         return hoff;
+    if (s_eq(g_fetch_verb, "HEAD"))
+        return hoff; /* WGATE-S2: no body, see above */
     if (web_resp_chunked(b, hoff))
         return web_chunks_end(b, hoff, len);
     {
@@ -26677,6 +26686,13 @@ static int web_split_response(int total, char *loc, int loccap)
         i++;
     }
     blen = total - hoff;
+    /* WGATE-S2: HEAD - the head is the whole
+       response; never de-chunk or length-clamp a
+       body that cannot exist */
+    if (s_eq(g_fetch_verb, "HEAD")) {
+        blen = 0;
+        goto body_framed;
+    }
     /* HTTP11-S1: a chunked body is de-chunked in place
        and the Content-Length clamp below does not apply
        (RFC 9112 6.3: when both arrive, chunked wins and

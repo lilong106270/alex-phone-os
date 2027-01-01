@@ -1,5 +1,5 @@
-/* wgate.h - WGATE-S1: worker / service-worker realm
- * fetch gate, shared by worker.c and sw.c.
+/* wgate.h - WGATE-S1/S2: worker / service-worker
+ * realm fetch gate, shared by worker.c and sw.c.
  *
  * The five stated residuals this closes (CSP-S1 /
  * CORS-S1 / PNA-S1 / PERMPOL-S1 / FETCHMETA-S1):
@@ -22,15 +22,38 @@
  *    any page policy exists (no policy = allowed,
  *    as on the page).  Permissions-Policy state is
  *    still the creating page's.
- *  - Redirect hops are not re-gated one by one; the
- *    final URL re-decides cross-origin for the ACAO
- *    check and opaque masking (the CORS-S1 page
- *    residual, mirrored). Origin is not recomputed
- *    across redirects.
- *  - No preflight cache in the worker realm: every
- *    non-simple / private-network request preflights
- *    (the page cache is keyed to the page origin and
- *    not shared - stated).
+ *  - WGATE-S2: redirect hops ARE re-gated one by
+ *    one (the transport leg never follows; this
+ *    layer walks 301/302/303/307/308 itself, cap
+ *    20): every hop re-runs CSP connect-src, the
+ *    same-origin-mode refusal, the PNA/Permissions-
+ *    Policy check, a CORS/PNA preflight when the
+ *    hop owes one, the per-hop ACAO check on the
+ *    hop response (redirect responses included)
+ *    and the no-cors COEP/CORP check; the final
+ *    URL still decides xo/opaque. Origin is
+ *    recomputed per hop (fetch-spec subset): sent
+ *    on cross-origin cors/no-cors hops and on
+ *    same-origin non-GET/HEAD hops, removed when
+ *    a downgrade lands a GET/HEAD same-origin;
+ *    cors mode keeps the realm origin value across
+ *    hops, while a no-cors chain that crosses an
+ *    origin boundary taints - later hops send the
+ *    serialized opaque origin "null" (sticky).
+ *    303 downgrades any non-GET/HEAD to GET,
+ *    301/302 only POST; a downgrade drops the body
+ *    and the content headers. 307/308 preserve
+ *    method and body. A redirect to a non-http(s)
+ *    URL is a network error. Cookie suppression
+ *    is likewise decided per hop.
+ *  - WGATE-S2: a worker/SW preflight cache (16
+ *    entries, origin+URL+credentials keyed, PNA
+ *    answers flagged, Access-Control-Max-Age
+ *    default 5 s clamped to 86400 s, expiry
+ *    inclusive) shared by both realms; a covering
+ *    hit skips the OPTIONS leg, an expired or
+ *    non-covering entry re-preflights. The page
+ *    realm cache (jsrun.c) stays separate.
  *  - Non-http(s) targets are not gated (the page
  *    rule); the host fetch then fails them as before.
  */
@@ -106,6 +129,8 @@ struct wg_out {
     int hlen;          /* bytes in caller's hdrs */
     char *body;        /* malloc'd, caller frees */
     int blen;
+    int redirected;    /* WGATE-S2: at least one
+                          redirect hop was followed */
     int opaque;        /* no-cors cross-origin: the
                           caller masks status/ok/url/
                           headers/body (body is kept
