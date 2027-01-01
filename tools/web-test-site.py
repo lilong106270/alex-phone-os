@@ -51462,6 +51462,20 @@ self.onmessage = function () {
     results.push(["import-blocked", true,
                   "err=" + (e && e.name)]);
   }
+  try {
+    /* WGATE-S5: dedicated-worker cross-origin
+       importScripts runs no-cors (lib has no ACAO);
+       under a script-src without the cross origin
+       it is CSP-blocked instead */
+    importScripts("http://localhost:8130/" +
+                  "wgate-sw-lib-cross.js");
+    results.push(["import-cross",
+                  self.__swLibCross === 23,
+                  "lib=" + self.__swLibCross]);
+  } catch (e) {
+    results.push(["import-cross-blocked", true,
+                  "err=" + (e && e.name)]);
+  }
   postMessage({ results: results });
 };
 """
@@ -52193,6 +52207,9 @@ WGATE_CSP_PAGE = _wgate_page("WGATE CSP", "WGATECSP",
                              "/wgate-worker.js", "csp")
 WGATE_IMP_PAGE = _wgate_page("WGATE Import", "WGATEIMP",
                              "/wgate-worker-imp.js", "imp")
+WGATE_IMP_CROSS_PAGE = _wgate_page(
+    "WGATE Import Cross", "WGATEIMPC",
+    "/wgate-worker-imp.js", "imp")
 WGATE_PNA_PAGE = _wgate_page("WGATE PNA", "WGATEPNA",
                              "/wgate-worker.js", "pna")
 WGATE_PP_PAGE = _wgate_page("WGATE PP", "WGATEPP",
@@ -53551,6 +53568,7 @@ ROUTES = {
     "/wgate.html": (200, WGATE_PAGE),
     "/wgate-csp.html": (200, WGATE_CSP_PAGE),
     "/wgate-csp2.html": (200, WGATE_IMP_PAGE),
+    "/wgate-imp-cross.html": (200, WGATE_IMP_CROSS_PAGE),
     "/wgate-pna.html": (200, WGATE_PNA_PAGE),
     "/wgate-pp.html": (200, WGATE_PP_PAGE),
     "/wgate-demo.html": (200, WGATE_DEMO_PAGE),

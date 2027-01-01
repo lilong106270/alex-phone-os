@@ -3688,3 +3688,41 @@ g_req_extra_hdrs 1024B cap、非 http(s) fetch 不 gate
 保留。tls_root_ca.h 既有修改未纳入。
 **浏览器面：预检缓存三 realm 共享 + SW importScripts
 跨源销账。**
+
+## WGATE-S5（2027-01-01，主环境本地分支）
+
+dedicated worker importScripts 跨源 + 页面 hop 上限
+对齐，销 WGATE-S4 明标两残余。worker.c
+wk_import_scripts 删除同源阻断：非 http(s)（origin
+"null"）拒，跨源按经典 no-cors 脚本执行、无 ACAO
+要求、Sec-Fetch-Mode 跨源 "no-cors"/同源
+"same-origin"（镜像 SW WGATE-S4）；data:/blob: 在
+dedicated realm 保持放行；重定向落点复查 http(s)
+与 realm/继承 script-src，COEP/CORP 仍骑
+wk_fetch_script。ui.c JSF_MAXHOPS 5→20，页面 realm
+与 worker/SW 及 fetch 规范一致。
+
+夹具：imp worker 加 import-cross/import-cross-blocked
+腿；新页 /wgate-imp-cross.html（无 CSP，
+import-allowed+import-cross，跨源 lib 无 ACAO 全局
+23）；/wgate-csp2.html 增 import-cross-blocked 腿
+（script-src 无跨源、wire 不发）；wire 计数跨源 lib
+抓两次（SW+worker）。
+
+验证：BUILD_UI rc=0，Image 43,540,744 B，MD5
+`65f5f73d0ea5956ae2a37b8401d92915`；wgate rc=0
+（27+2+4+2+2+4+1+22+3 腿、18 wire、demo 绿盒；
+首跑 SW 页 network error 环境瞬断、次跑 wire 计数
+旧期望，修正后全过）；worker rc=0（32 checks）、
+cors rc=0（24 wire）。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`、s8 diff 零、
+font MD5 `ce9d3ff55674695d9c436a55e7111f0c`。
+
+**残余明标**：SW 导入字节不持久化；Sec-Fetch-Mode
+按初始 URL 定、重定向跨 origin 保留初始 mode；
+跨源导入 cookie 未加抑制；预检缓存满淘汰首条、
+不持久化；opaque respondWith 全语义、
+g_req_extra_hdrs 1024B cap、非 http(s) fetch 不
+gate 保留。tls_root_ca.h 既有修改未纳入。
+**浏览器面：dedicated worker importScripts 跨源 +
+页面 hop 上限 20 销账。**
