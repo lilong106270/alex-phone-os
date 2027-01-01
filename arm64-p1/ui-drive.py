@@ -55479,8 +55479,12 @@ def main_wgate():
 
         page("127.0.0.1:8130/wgate-csp2.html",
              "WGATE Import", "WGATEIMP",
-             ["import-blocked"],
+             ["import-blocked", "import-cross-blocked"],
              serial=["CSP blocked directive=script-src"])
+
+        page("127.0.0.1:8130/wgate-imp-cross.html",
+             "WGATE Import Cross", "WGATEIMPC",
+             ["import-allowed", "import-cross"])
 
         page("93.184.216.34:8130/wgate-pna.html",
              "WGATE PNA", "WGATEPNA",
@@ -55631,11 +55635,14 @@ def main_wgate():
              == 1 and
              len(cwire("PUT", "/cors-pre-shared"))
              == 3),
-            ("sw cross import fetched once, csp-"
-             "blocked cross never sent",
+            # WGATE-S5: SW + dedicated-worker cross
+            # imports fetch it; both CSP-blocked
+            # variants (sw2, wgate-csp2) never send
+            ("cross import fetched twice (sw+worker), "
+             "csp-blocked cross never sent",
              site.count("WEBTEST GET "
                         "/wgate-sw-lib-cross.js"
-                        " -> 200") == 1),
+                        " -> 200") == 2),
         ]
         for name, good in checks:
             if not good:

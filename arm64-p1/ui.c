@@ -30826,7 +30826,7 @@ static void cpool_clear_all(void)
    whole-body deliver remains for pre-head failures
    and the serial baseline. */
 #define JSF_MAX 4
-#define JSF_MAXHOPS 5
+#define JSF_MAXHOPS 20 /* WGATE-S5: page realm matches worker/SW (fetch spec) */
 #define JSF_BODY_MAX 2048
 struct jsf_job {
     int used;

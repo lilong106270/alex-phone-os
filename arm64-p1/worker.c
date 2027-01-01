@@ -3006,12 +3006,13 @@ static JSValue wk_import_scripts(JSContext *ctx,
         char ref[WK_URL_MAX], url[WK_URL_MAX], origin[320];
         char final_url[WK_URL_MAX];
         char *script = 0;
-        int slen = 0;
+        int slen = 0, xo;
         JSValue v;
         if (!s)
             return JS_EXCEPTION;
         wk_scopy(ref, s, sizeof ref);
         JS_FreeCString(ctx, s);
+        xo = 0;
         if (wk_starts(ref, "data:") || wk_starts(ref, "blob:")) {
             wk_scopy(url, ref, sizeof url);
         } else {
@@ -3020,17 +3021,23 @@ static JSValue wk_import_scripts(JSContext *ctx,
                 return wk_throw_dom(ctx, "NetworkError",
                                     "invalid import URL");
             wk_origin_of(url, origin, sizeof origin);
-            if (!wk_eq(origin, g_wk.workers[wi].origin))
+            if (wk_eq(origin, "null"))
                 return wk_throw_dom(
                     ctx, "NetworkError",
-                    "importScripts must be same-origin");
+                    "importScripts must be http(s)");
+            /* WGATE-S5: cross-origin importScripts runs
+               as a classic no-cors script (no ACAO
+               requirement), mirroring the SW realm
+               (WGATE-S4); data:/blob: stay allowed in
+               the dedicated-worker realm. */
+            xo = !wk_eq(origin, g_wk.workers[wi].origin);
         }
         /* WGATE-S1/CSP-S2: importScripts rides the
            realm's own script-src when the worker
            script carried a policy, else the creating
-           page's (stated inheritance); the same-origin
-           rule above stays.  An imported script's own
-           CSP header does not replace the realm set. */
+           page's (stated inheritance).  An imported
+           script's own CSP header does not replace
+           the realm set. */
         {
             int realm = csp_realm_allow_url(
                 g_wk.workers[wi].url, CSPD_SCRIPT, url);
@@ -3045,10 +3052,39 @@ static JSValue wk_import_scripts(JSContext *ctx,
         if (wk_fetch_script(url, &script, &slen, final_url,
                             sizeof final_url,
                             g_wk.workers[wi].url,
-                            FM_POL_DEFAULT, "same-origin",
+                            FM_POL_DEFAULT,
+                            xo ? "no-cors" : "same-origin",
                             "script", 0, 0, 0) != 0)
             return wk_throw_dom(ctx, "NetworkError",
                                 "importScripts load failed");
+        /* WGATE-S5: a redirect landing is re-checked
+           like the SW realm - still http(s) (or the
+           data:/blob: start) and still script-src
+           allowed; COEP/CORP rode wk_fetch_script. */
+        if (!wk_starts(final_url, "data:") &&
+            !wk_starts(final_url, "blob:")) {
+            int realm;
+            wk_origin_of(final_url, origin,
+                         sizeof origin);
+            if (wk_eq(origin, "null")) {
+                free(script);
+                return wk_throw_dom(
+                    ctx, "NetworkError",
+                    "importScripts must be http(s)");
+            }
+            realm = csp_realm_allow_url(
+                g_wk.workers[wi].url, CSPD_SCRIPT,
+                final_url);
+            if (realm == 0 ||
+                (realm < 0 &&
+                 !csp_allow_url(CSPD_SCRIPT,
+                                final_url))) {
+                free(script);
+                return wk_throw_dom(
+                    ctx, "NetworkError",
+                    "importScripts blocked by CSP");
+            }
+        }
         v = JS_Eval(ctx, script, (size_t)slen, url,
                     JS_EVAL_TYPE_GLOBAL);
         free(script);
