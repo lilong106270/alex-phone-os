@@ -27020,7 +27020,8 @@ extern int sw_page_fetch_c(const char *page_url,
                            const char *fm_init, int fm_pol,
                            int fm_no_ref, int *status,
                            char **hdrs, int *hlen,
-                           char **body_out, int *blen_out);
+                           char **body_out, int *blen_out,
+                           int *opaque_out);
 extern void sw_origin_c(const char *url, char *out, int cap);
 extern int sw_cache_open_c(const char *origin,
                            const char *name);
@@ -27035,10 +27036,12 @@ extern int sw_cache_match_c(int ci, const char *origin,
                             int ignore_search, int *status,
                             char **hdrs, int *hlen,
                             char **body, int *blen,
-                            char *matched_url, int mcap);
+                            char *matched_url, int mcap,
+                            int *opaque_out);
 extern int sw_cache_put_c(int ci, const char *url, int status,
                           const char *hdrs, int hlen,
-                          const char *body, int blen);
+                          const char *body, int blen,
+                          int opaque);
 extern int sw_cache_add_c(int ci, const char *url,
                           const char *csp_realm_url);
 extern int sw_cache_delete_entry_c(int ci, const char *url,
@@ -27727,7 +27730,8 @@ static JSValue js_sw_resp_from_parts(int status,
                                      int hlen,
                                      const char *body,
                                      int blen,
-                                     const char *url)
+                                     const char *url,
+                                     int opaque)
 {
     int i = js_net_alloc();
     struct js_net_req *r;
@@ -27740,6 +27744,9 @@ static JSValue js_sw_resp_from_parts(int status,
     r->kind = 0;
     r->state = 3;
     r->status = status;
+    /* WGATE-S6: a stored opaque response keeps its
+       raw parts in the record; every getter masks */
+    r->cors_opaque = opaque ? 1 : 0;
     js_scopy(r->url, url, JS_NET_URL_MAX);
     js_scopy(r->method, "GET", (int)sizeof r->method);
     if (hlen > 0) {
@@ -27773,7 +27780,7 @@ JSValue js_bgsync_response(JSContext *ctx, const char *body,
     (void)ctx;
     return js_sw_resp_from_parts(200, hdrs,
                                  (int)sizeof hdrs - 1,
-                                 body, blen, url);
+                                 body, blen, url, 0);
 }
 static JSValue js_swcache_match(JSContext *ctx,
                                 JSValueConst t, int argc,
@@ -27781,7 +27788,7 @@ static JSValue js_swcache_match(JSContext *ctx,
 {
     struct js_swcache_obj *o = js_swcache_self(t);
     char url[512], murl[512];
-    int status, hlen, blen;
+    int status, hlen, blen, opaque = 0;
     char *hdrs = 0, *body = 0;
     if (!o || argc < 1 ||
         js_sw_arg_url(ctx, argv[0], url, (int)sizeof url, 0,
@@ -27792,11 +27799,13 @@ static JSValue js_swcache_match(JSContext *ctx,
                           js_sw_arg_ignore(ctx, argc, argv,
                                            1),
                           &status, &hdrs, &hlen, &body,
-                          &blen, murl, (int)sizeof murl))
+                          &blen, murl, (int)sizeof murl,
+                          &opaque))
         return js_sw_promise_resolved(ctx, JS_UNDEFINED);
     {
         JSValue r = js_sw_resp_from_parts(status, hdrs, hlen,
-                                          body, blen, murl);
+                                          body, blen, murl,
+                                          opaque);
         free(hdrs);
         free(body);
         return js_sw_promise_resolved(ctx, r);
@@ -27822,7 +27831,7 @@ static JSValue js_swcache_matchall(JSContext *ctx,
     }
     n = sw_cache_keys_c(o->ci, urls, 64);
     for (i = 0; i < n; i++) {
-        int status, hlen, blen;
+        int status, hlen, blen, opaque = 0;
         char *hdrs = 0, *body = 0;
         char murl[512];
         if (have_want) {
@@ -27850,12 +27859,12 @@ static JSValue js_swcache_matchall(JSContext *ctx,
         if (!sw_cache_match_c(o->ci, o->origin, urls[i], 0,
                               &status, &hdrs, &hlen, &body,
                               &blen, murl,
-                              (int)sizeof murl))
+                              (int)sizeof murl, &opaque))
             continue;
         JS_SetPropertyUint32(
             ctx, arr, (uint32_t)out++,
             js_sw_resp_from_parts(status, hdrs, hlen, body,
-                                  blen, murl));
+                                  blen, murl, opaque));
         free(hdrs);
         free(body);
     }
@@ -27894,7 +27903,8 @@ static JSValue js_swcache_put(JSContext *ctx, JSValueConst t,
     r->disturbed = 1;
     rc = sw_cache_put_c(o->ci, url, r->status,
                         r->hdrs ? r->hdrs : "", r->hdlen,
-                        r->resp ? r->resp : "", r->rlen);
+                        r->resp ? r->resp : "", r->rlen,
+                        r->cors_opaque);
     if (rc == -1)
         return js_sw_promise_rejected(
             ctx, js_sw_error(ctx, "QuotaExceededError",
@@ -28103,7 +28113,7 @@ static JSValue js_swcaches_match(JSContext *ctx,
 {
     char *origin = js_swcaches_origin(t);
     char url[512], murl[512];
-    int status, hlen, blen;
+    int status, hlen, blen, opaque = 0;
     char *hdrs = 0, *body = 0;
     if (!origin || argc < 1 ||
         js_sw_arg_url(ctx, argv[0], url, (int)sizeof url, 0,
@@ -28114,11 +28124,13 @@ static JSValue js_swcaches_match(JSContext *ctx,
                           js_sw_arg_ignore(ctx, argc, argv,
                                            1),
                           &status, &hdrs, &hlen, &body,
-                          &blen, murl, (int)sizeof murl))
+                          &blen, murl, (int)sizeof murl,
+                          &opaque))
         return js_sw_promise_resolved(ctx, JS_UNDEFINED);
     {
         JSValue r = js_sw_resp_from_parts(status, hdrs, hlen,
-                                          body, blen, murl);
+                                          body, blen, murl,
+                                          opaque);
         free(hdrs);
         free(body);
         return js_sw_promise_resolved(ctx, r);
@@ -28231,7 +28243,7 @@ static JSValue js_resp_ctor(JSContext *ctx, JSValueConst t,
         JS_FreeValue(ctx, v);
     }
     return js_sw_resp_from_parts(status, hdrs, hlen, body,
-                                 blen, "");
+                                 blen, "", 0);
 }
 
 /* called from js_install_globals: navigator.serviceWorker
@@ -28301,11 +28313,17 @@ static void js_sw_end_page(void)
    engine. With no controlling worker every waiting
    preflight is simply released. A preflight record
    itself is never offered. */
-void js_sw_drain(void)
+/* WGATE-S6: returns how many records were offered
+   this call, so the pump can loop: a settle inside
+   the drain runs page continuations synchronously,
+   and a fetch they enqueue (possibly into a slot
+   this scan already passed) must be offered before
+   the engine takes it */
+int js_sw_drain(void)
 {
-    int i;
+    int i, offered = 0;
     if (!g_ctx)
-        return;
+        return 0;
     js_sw_deliver_events();
     if (!sw_page_controlled_c(g_js_url)) {
         for (i = 0; i < JS_NET_MAXREQ; i++) {
@@ -28314,11 +28332,12 @@ void js_sw_drain(void)
                 r->state == 5)
                 r->state = 1;
         }
-        return;
+        return 0;
     }
     for (i = 0; i < JS_NET_MAXREQ; i++) {
         struct js_net_req *r = &g_net_reqs[i];
         int status = 0, hlen = 0, blen = 0, rc;
+        int opaque = 0;
         char *hdrs = 0, *body = 0;
         char mbuf[160];
         if (!r->used || r->abort_pending ||
@@ -28328,6 +28347,7 @@ void js_sw_drain(void)
         r->sw_offered = 1; /* WGATE-S3: offer once -
                               a hop-preflight requeue
                               is not re-offered */
+        offered++;
         r->state = 2;
         rc = sw_page_fetch_c(
             g_js_url, r->url, r->method, r->hdrtext,
@@ -28340,7 +28360,7 @@ void js_sw_drain(void)
             r->cred, /* WGATE-S3: credentials ride
                         into event.request */
             r->fm_init, r->fm_pol, r->fm_no_ref,
-            &status, &hdrs, &hlen, &body, &blen);
+            &status, &hdrs, &hlen, &body, &blen, &opaque);
         if (rc == 0) {
             if (r->pre_idx >= 0) {
                 /* pass: release the preflight, stay
@@ -28362,6 +28382,11 @@ void js_sw_drain(void)
                  rc > 0 ? status : -1);
         js_host_marker(mbuf);
         cors_kill_preflight(r);
+        /* WGATE-S6: respondWith(opaque) to a no-cors
+           request - the record masks as opaque even
+           when the request URL itself is same-origin */
+        if (rc > 0 && opaque)
+            r->cors_opaque = 1;
         js_net_deliver(r->id, rc > 0 ? status : -1,
                        body, blen, hdrs, hlen);
         if (hdrs)
@@ -28370,6 +28395,7 @@ void js_sw_drain(void)
             free(body);
         js_sw_deliver_events();
     }
+    return offered;
 }
 
 /* ---------- page lifecycle ---------- */

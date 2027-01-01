@@ -51453,6 +51453,8 @@ WGATE_LIB_JS = "self.__wgateLib = 7;\n"
 WGATE_WORKER_IMP_JS = r"""
 self.onmessage = function () {
   var results = [];
+  var X = "http://localhost:8130";
+  (async function () {
   try {
     importScripts("/wgate-lib.js");
     results.push(["import-allowed",
@@ -51476,7 +51478,35 @@ self.onmessage = function () {
     results.push(["import-cross-blocked", true,
                   "err=" + (e && e.name)]);
   }
+  /* WGATE-S6: cross-origin importScripts cookie
+     suppression - plant corsc on the cross origin,
+     import the echo lib (its global reports the
+     Cookie header it was fetched with, and its
+     response carries Set-Cookie impc), then prove
+     neither rode: no corsc on the import wire, no
+     impc harvested into the jar afterwards */
+  var r = await fetch(X + "/cors-cred",
+                      { credentials: "include" });
+  await r.text();
+  try {
+    importScripts(X + "/wgate-lib-cookie.js");
+    results.push(["import-cross-cookie",
+                  ("" + self.__impCookieLib)
+                    .indexOf("corsc=") < 0,
+                  "echo=" + self.__impCookieLib]);
+  } catch (e) {
+    results.push(["import-cross-cookie-blocked", true,
+                  "err=" + (e && e.name)]);
+  }
+  r = await fetch(X + "/cors-cred",
+                  { credentials: "include" });
+  var t = await r.text();
+  results.push(["import-cookie-noharvest",
+                t.indexOf("impc=") < 0 &&
+                t.indexOf("corsc=") >= 0,
+                "body=" + t]);
   postMessage({ results: results });
+  })();
 };
 """
 
@@ -52219,7 +52249,8 @@ WGATE_DEMO_PAGE = _wgate_page(
     extra='<button id="go">Run worker gate</button>')
 
 WGATE_SW_JS = r"""
-importScripts("/wgate-sw-lib.js", "/wgate-sw-lib2.js");
+importScripts("/wgate-sw-lib.js", "/wgate-sw-lib2.js",
+              "/wgate-sw-lib3.js");
 var X = "http://localhost:8130";
 var installResults = [];
 function leg(name, ok, detail) {
@@ -52307,15 +52338,10 @@ async function runLegs() {
   l("sw-request-attrs", rq.mode === "no-cors" &&
     rq.credentials === "include",
     rq.mode + "/" + rq.credentials);
-  /* WGATE-S2: SW importScripts + redirect hops +
-     preflight cache */
   l("sw-import", self.__swLib === 11 &&
     self.__swLib2 === 12,
     "lib=" + self.__swLib + "/" + self.__swLib2);
   try {
-    /* WGATE-S4: cross-origin importScripts runs as
-       a classic no-cors script - the lib is served
-       with no ACAO at all */
     importScripts("http://localhost:8130/" +
                   "wgate-sw-lib-cross.js");
     l("sw-import-cross", self.__swLibCross === 23,
@@ -52350,6 +52376,7 @@ async function runLegs() {
       e && e.name === "NetworkError",
       "err=" + (e && e.name));
   }
+  await self.__s6legs(l);
   var cinit = { method: "PUT",
                 headers: { "X-Test": "swc" },
                 body: "x" };
@@ -52360,8 +52387,6 @@ async function runLegs() {
   l("sw-preflight-cache",
     ct1.indexOf("pre=1") >= 0 &&
     ct2.indexOf("pre=1") >= 0, ct1 + " | " + ct2);
-  /* WGATE-S4: worker + page already rode this
-     entry; the SW realm hits the same cache */
   r = await fetch(X + "/cors-pre-shared",
                   { method: "PUT",
                     headers: { "X-Test": "shared1" },
@@ -52381,6 +52406,16 @@ async function runLegs() {
   return results;
 }
 self.addEventListener("fetch", function (e) {
+  if (e.request.url.indexOf("/wgate-sw/opaque-") >= 0) {
+    /* WGATE-S6: respondWith(opaque) */
+    if (e.request.url.indexOf("opaque-cached") >= 0) {
+      e.respondWith(caches.match("/wgate-opaque-cached"));
+    } else {
+      e.respondWith(fetch(X + "/cors-echo",
+                          { mode: "no-cors" }));
+    }
+    return;
+  }
   if (e.request.url.indexOf("swcred=") >= 0) {
     /* WGATE-S3: fetch(event.request) must gate
        with the page request's credentials */
@@ -52448,6 +52483,50 @@ async function main() {
   console.log("WGATESW sw-cred-default=" +
               (okc2 ? "ok" : "FAIL") + " " + tc2);
   if (!okc2) allOk = false;
+  /* WGATE-S6: page fetch answered with an opaque
+     response - no-cors gets the opaque shape even
+     though the request URL is same-origin (the
+     sw2 page shares this template but its worker
+     has no opaque handler, so it skips these) */
+  if (location.pathname.indexOf("/wgate-sw2/") < 0) {
+  var ro = await fetch("/wgate-sw/opaque-nocors",
+                       { mode: "no-cors" });
+  var to = await ro.text();
+  var oko = ro.type === "opaque" && ro.status === 0 &&
+    ro.ok === false && ro.url === "" &&
+    ro.body === null &&
+    ro.headers.get("content-type") === null && to === "";
+  console.log("WGATESW sw-opaque-respondwith=" +
+              (oko ? "ok" : "FAIL") + " type=" + ro.type +
+              " status=" + ro.status);
+  if (!oko) allOk = false;
+  var rok = false;
+  try {
+    var rb = await fetch("/wgate-sw/opaque-cors");
+    await rb.text();
+  } catch (e) {
+    rok = e && e.name === "TypeError";
+  }
+  console.log("WGATESW sw-opaque-cors-blocked=" +
+              (rok ? "ok" : "FAIL"));
+  if (!rok) allOk = false;
+  var rc3 = await fetch("/wgate-sw/opaque-cached",
+                        { mode: "no-cors" });
+  var tc3 = await rc3.text();
+  var okc3 = rc3.type === "opaque" &&
+    rc3.status === 0 && tc3 === "";
+  console.log("WGATESW sw-opaque-cache-respondwith=" +
+              (okc3 ? "ok" : "FAIL") + " type=" + rc3.type);
+  if (!okc3) allOk = false;
+  var cm = await caches.match("/wgate-opaque-cached");
+  var tm = cm ? await cm.text() : "missing";
+  var okm = !!cm && cm.type === "opaque" &&
+    cm.status === 0 && cm.url === "" && tm === "";
+  console.log("WGATESW sw-opaque-cache-page=" +
+              (okm ? "ok" : "FAIL") + " type=" +
+              (cm && cm.type));
+  if (!okm) allOk = false;
+  }
   if (allOk)
     document.getElementById("ok").className = "good";
   document.getElementById("log").textContent =
@@ -52469,6 +52548,76 @@ WGATE_SW_LIB_THROW_JS = 'throw new Error("boom");\n'
 # WGATE-S4: served plain (no ACAO) - a cross-origin
 # importScripts must still execute it (no-cors)
 WGATE_SW_LIB_CROSS_JS = "self.__swLibCross = 23;\n"
+WGATE_SW_LIB3_JS = r"""
+/* WGATE-S6 legs live in an imported lib: the SW
+   script cap is 6144 B and the main fixture
+   script is already near it */
+self.__s6legs = async function (l) {
+var X = "http://localhost:8130";
+var r, t;
+/* importScripts cookie suppression: cross-origin
+   import sends no cookie and its Set-Cookie is
+   not harvested; same-origin import keeps both
+   (the echo lib reports the Cookie header it was
+   fetched with) */
+r = await fetch(X + "/cors-cred",
+                { credentials: "include" });
+await r.text();
+try {
+  importScripts(X + "/wgate-lib-cookie.js");
+  l("sw-import-cookie-cross",
+    ("" + self.__impCookieLib).indexOf("corsc=") < 0,
+    "echo=" + self.__impCookieLib);
+} catch (e) {
+  l("sw-import-cookie-cross", false,
+    "err=" + (e && e.name));
+}
+r = await fetch(X + "/cors-cred",
+                { credentials: "include" });
+t = await r.text();
+l("sw-import-cookie-noharvest",
+  t.indexOf("impc=") < 0 && t.indexOf("corsc=") >= 0,
+  "body=" + t);
+r = await fetch("/cors-same");
+await r.text();
+try {
+  importScripts("/wgate-lib-cookie.js");
+  var echoSame = "" + self.__impCookieLib;
+  r = await fetch("/cors-same-echo");
+  t = await r.text();
+  l("sw-import-cookie-same",
+    echoSame.indexOf("same=1") >= 0 &&
+    t.indexOf("impc=1") >= 0,
+    "echo=" + echoSame + " body=" + t);
+} catch (e) {
+  l("sw-import-cookie-same", false,
+    "err=" + (e && e.name));
+}
+/* opaque shape after a redirect hop
+   (redirected/statusText mask too) and opaque
+   Cache storage round-trip */
+r = await fetch(X + "/cors-redir-acao-ok",
+                { mode: "no-cors" });
+t = await r.text();
+l("sw-opaque-redirected",
+  r.type === "opaque" && r.status === 0 &&
+  r.redirected === false && r.statusText === "" &&
+  t === "",
+  "type=" + r.type + " redir=" + r.redirected);
+var oc = await caches.open("wgate-cache");
+r = await fetch(X + "/cors-echo", { mode: "no-cors" });
+await oc.put("/wgate-opaque-cached", r);
+var om = await oc.match("/wgate-opaque-cached");
+t = om ? await om.text() : "missing";
+l("sw-opaque-cache",
+  !!om && om.type === "opaque" && om.status === 0 &&
+  om.ok === false && om.url === "" &&
+  om.headers.get("content-type") === null && t === "",
+  "type=" + (om && om.type) +
+  " status=" + (om && om.status));
+};
+"""
+
 # WGATE-S2: the SW script response carries a realm
 # script-src without 'self', so its importScripts of
 # a same-origin lib is blocked by the realm policy
@@ -53580,6 +53729,7 @@ ROUTES = {
     "/wgate-sw-lib2.js": (200, WGATE_SW_LIB2_JS),
     "/wgate-sw-lib-throw.js": (200, WGATE_SW_LIB_THROW_JS),
     "/wgate-sw-lib-cross.js": (200, WGATE_SW_LIB_CROSS_JS),
+    "/wgate-sw-lib3.js": (200, WGATE_SW_LIB3_JS),
     "/wgate-shared.html": (200, WGATE_SHARED_PAGE),
     "/wgate-sw2/page.html": (200, WGATE_SW2_PAGE),
     "/webgpu.html": (200, WEBGPU),
@@ -53851,6 +54001,33 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(out)))
         self.end_headers()
         self.wfile.write(out)
+
+    def _imp_cookie_lib(self):
+        """WGATE-S6: importScripts cookie evidence
+        lib. The body reports the Cookie header the
+        import was fetched with as a realm global,
+        and the response carries Set-Cookie impc -
+        a cross-origin import must show neither
+        planted cookie on the wire nor harvest impc,
+        a same-origin import keeps both."""
+        host = self.headers.get("Host") or "-"
+        ck = self.headers.get("Cookie") or "-"
+        line = (time.strftime("%Y-%m-%dT%H:%M:%S ") +
+                f"WEBTEST IMPCOOKIE {self.command} "
+                f"/wgate-lib-cookie.js host={host} "
+                f"cookie={ck}\n")
+        with open(LOGPATH, "a") as fh:
+            fh.write(line)
+        safe = ck.replace("\\", "").replace('"', "")
+        raw = (f'self.__impCookieLib = '
+               f'"cookie={safe}";\n').encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type",
+                         "application/javascript")
+        self.send_header("Set-Cookie", "impc=1; Path=/")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
 
     def _cors(self, path):
         """CORS-S1: dual-origin fixture endpoints. The
@@ -54793,6 +54970,9 @@ class Handler(BaseHTTPRequestHandler):
                 fh.write(line)
         if path == "/origin-echo":
             self._origin_echo()
+            return
+        if path == "/wgate-lib-cookie.js":
+            self._imp_cookie_lib()
             return
         if path.startswith("/cors-") and not path.endswith(".html"):
             self._cors(path)

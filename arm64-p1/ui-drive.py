@@ -55245,6 +55245,15 @@ def main_wgate():
     data: import still NetworkError, and
     /wgate-sw2 realm script-src blocks a cross
     origin it does not name (no wire hit).
+    WGATE-S6 legs: cross-origin importScripts
+    cookie suppression in worker+SW realms (echo
+    lib global + wire log, Set-Cookie not
+    harvested, same-origin import keeps both),
+    respondWith(opaque) answering only no-cors
+    page fetches with the opaque shape (cors
+    blocked), opaque redirected/statusText
+    masking and opaque Cache round-trip in both
+    realms.
     /wgate-demo.html tap runs the headline legs.
     Evidence: logs/parallel-wgate-serial.log,
     results/parallel-wgate-{page,demo}.png.
@@ -55479,12 +55488,16 @@ def main_wgate():
 
         page("127.0.0.1:8130/wgate-csp2.html",
              "WGATE Import", "WGATEIMP",
-             ["import-blocked", "import-cross-blocked"],
+             ["import-blocked", "import-cross-blocked",
+              "import-cross-cookie-blocked",
+              "import-cookie-noharvest"],
              serial=["CSP blocked directive=script-src"])
 
         page("127.0.0.1:8130/wgate-imp-cross.html",
              "WGATE Import Cross", "WGATEIMPC",
-             ["import-allowed", "import-cross"])
+             ["import-allowed", "import-cross",
+              "import-cross-cookie",
+              "import-cookie-noharvest"])
 
         page("93.184.216.34:8130/wgate-pna.html",
              "WGATE PNA", "WGATEPNA",
@@ -55524,10 +55537,18 @@ def main_wgate():
               "sw-import-cross", "sw-import-data",
               "sw-import-throw",
               "sw-import-missing",
+              "sw-import-cookie-cross",
+              "sw-import-cookie-noharvest",
+              "sw-import-cookie-same",
+              "sw-opaque-redirected", "sw-opaque-cache",
               "sw-preflight-cache", "sw-shared-cache",
               "sw-redir-ok",
               "sw-redir-acao-none", "sw-cred-omit",
-              "sw-cred-default"],
+              "sw-cred-default",
+              "sw-opaque-respondwith",
+              "sw-opaque-cors-blocked",
+              "sw-opaque-cache-respondwith",
+              "sw-opaque-cache-page"],
              serial=[
                  "importScripts "
                  "http://127.0.0.1:8130/wgate-sw-lib.js",
@@ -55643,6 +55664,23 @@ def main_wgate():
              site.count("WEBTEST GET "
                         "/wgate-sw-lib-cross.js"
                         " -> 200") == 2),
+            # WGATE-S6 wire evidence: the cookie echo
+            # lib is fetched cross-origin by worker+SW
+            # with no planted cookie on the wire, and
+            # same-origin by the SW with same=1 riding
+            ("cross import cookie suppressed on wire, "
+             "same-origin import keeps cookie",
+             len([ln for ln in site.splitlines()
+                  if "WEBTEST IMPCOOKIE " in ln
+                  and "host=localhost:8130" in ln]) == 2
+             and all("corsc=" not in ln
+                     for ln in site.splitlines()
+                     if "WEBTEST IMPCOOKIE " in ln
+                     and "host=localhost:8130" in ln)
+             and any("host=127.0.0.1:8130" in ln
+                     and "same=1" in ln
+                     for ln in site.splitlines()
+                     if "WEBTEST IMPCOOKIE " in ln)),
         ]
         for name, good in checks:
             if not good:

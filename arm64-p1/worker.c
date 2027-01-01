@@ -56,6 +56,9 @@
 #include "fetchmeta.h" /* FETCHMETA-S1 */
 #include "wgate.h" /* WGATE-S1 */
 extern void ui_ck_suppress_set(int v);
+/* WGATE-S6: credentials same-origin per hop around
+   one importScripts host fetch; 0 disarms */
+extern void ui_ck_same_origin_set(const char *realm_url);
 
 extern void *malloc(size_t);
 extern void *calloc(size_t, size_t);
@@ -3049,14 +3052,25 @@ static JSValue wk_import_scripts(JSContext *ctx,
                     "importScripts blocked by CSP");
         }
         wk_scopy(final_url, url, sizeof final_url);
-        if (wk_fetch_script(url, &script, &slen, final_url,
-                            sizeof final_url,
-                            g_wk.workers[wi].url,
-                            FM_POL_DEFAULT,
-                            xo ? "no-cors" : "same-origin",
-                            "script", 0, 0, 0) != 0)
-            return wk_throw_dom(ctx, "NetworkError",
-                                "importScripts load failed");
+        /* WGATE-S6: credentials same-origin per hop
+           (classic no-cors script), mirroring the SW
+           realm: cross-origin hops send no cookie and
+           harvest no Set-Cookie; data:/blob: fetches
+           never reach the wire, so arming is inert */
+        ui_ck_same_origin_set(g_wk.workers[wi].url);
+        {
+            int frc = wk_fetch_script(
+                url, &script, &slen, final_url,
+                sizeof final_url, g_wk.workers[wi].url,
+                FM_POL_DEFAULT,
+                xo ? "no-cors" : "same-origin",
+                "script", 0, 0, 0);
+            ui_ck_same_origin_set(0);
+            if (frc != 0)
+                return wk_throw_dom(
+                    ctx, "NetworkError",
+                    "importScripts load failed");
+        }
         /* WGATE-S5: a redirect landing is re-checked
            like the SW realm - still http(s) (or the
            data:/blob: start) and still script-src
