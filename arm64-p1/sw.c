@@ -82,6 +82,7 @@
 #include "fetchmeta.h" /* FETCHMETA-S1 */
 #include "csp.h" /* CSP-S1 */
 #include "wgate.h" /* WGATE-S1 */
+#include "coopcoep.h" /* COOPCOEP-S1 */
 
 extern void *malloc(size_t);
 extern void *calloc(size_t, size_t);
@@ -3652,6 +3653,23 @@ static int sw_fetch_and_install(int ri, const char *script_url,
         sw_marker2("update fetch fail ", script_url);
         return -1;
     }
+    /* RESIDUAL-S2: the SW script response rides the
+       COEP/CORP gate like a worker script. Scripts
+       are same-origin by registration rule, so this
+       passes in the common case; a cross-origin
+       redirect target is gated on its own headers
+       before the redirect refusal below. */
+    if (!coop_subresource_allow(
+            "serviceworker",
+            final_url[0] ? final_url : script_url,
+            hdrs, hlen)) {
+        free(body);
+        sw_scopy(err, "script blocked by COEP/CORP",
+                 errcap);
+        sw_marker2("update coop-blocked ", script_url);
+        return -1;
+    }
+    sw_marker2("coop-gate ok ", script_url);
     if (!sw_eq(final_url, script_url)) {
         /* spec: a redirect on the script fetch fails
            registration (subset stated) */

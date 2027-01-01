@@ -66,32 +66,38 @@
  *  - Link and form navigation routes into frames
  *    (ui.c frame_route_target + iframe_navigate_host).
  *
- * Stated limits: no internal frame scrolling or
- * clipping - the subdocument flows in the page scroll
- * (height is a min-height in effect); child styles
- * leak into the page and page styles into the child
- * (no style isolation); script elements are removed
- * from the subdocument after execution; nested frames
- * load but their parent/top point at the top window;
- * child timers/fetch/storage are the page realm's
- * (localStorage is the page origin's); document.body
+ * RESIDUAL-S2: nested frames carry true parent/top/
+ * length/frames (parent is the containing document,
+ * top the top window proxy, length counts direct
+ * children only); child timers capture the frame
+ * context at registration and restore it at fire
+ * time, and contentWindow fetch/setTimeout wrappers
+ * run as the child; loading=lazy defers the load
+ * until the host nears the viewport; inline styles
+ * are isolated by the ui.c serializer rewrite (the
+ * shadow marker mechanism); a specified height
+ * clips child paint line-granularly and the child
+ * scroll offset shifts it (layout space is still
+ * the content height - stated).
+ * Stated limits: script elements are removed
+ * from the subdocument after execution;
+ * document.body
  * and documentElement are the frame root wrapper,
  * head is null; child document.write appends by
  * innerHTML concatenation; child cookie store is
  * per-frame and not shared with the network jar;
- * child timer callbacks run without frame context for
- * access checks (element handlers and message/load
- * listeners have it); bare localStorage in an opaque
+ * promise reactions still run without frame context
+ * (microtasks carry no document); bare localStorage
+ * in an opaque
  * child is a throwing-methods object (the access
  * itself cannot throw through the wrapper binding,
  * window.localStorage does throw); named-property
  * storage access on the cross-origin child store is
- * not modelled; loading=lazy is accepted but
- * loads eagerly;
- * referrerpolicy reflects only; allow carries the
- * PNA-S1 private-network-access token (a more-
- * private frame needs it plus the child response
- * opt-in); javascript: URLs
+ * not modelled; referrerpolicy drives the nested
+ * navigation Referer (FETCHMETA-S1) and allow
+ * delegates Permissions Policy (PERMPOL-S1) plus
+ * the PNA-S1 private-network-access token;
+ * javascript: URLs
  * do not execute; cap 8 frames per page, 16 message
  * listeners per window, 32 queued messages.
  * Per-page state joins the TAB-S2 live blob via
@@ -175,6 +181,8 @@ extern int frame_host_attach(int host);
 extern void frame_set_flags(int host, int flags);
 extern int frame_flags_of_host(int host);
 extern int frame_of_node(int n);
+extern int dom_node_below_viewport(int n);
+extern void dom_request_redraw(void);
 extern int sw_host_resolve(const char *base, const char *ref,
                            char *out, int cap);
 extern int sw_host_net_fetch(const char *url,
@@ -209,6 +217,7 @@ struct frame_state {
     int load_queued, error_queued;
     int isolated; /* COOPCOEP-S1 child isolation */
     int scroll_x, scroll_y;
+    int lazy_deferred; /* RESIDUAL-S2 */
     char url[4096]; /* data: URLs ride whole */
     char origin[320];
     char title[160];
@@ -251,6 +260,9 @@ struct iframe_state {
     int ticking;
 };
 static struct iframe_state g_if;
+static int frame_parent_idx(int idx);
+static int find_frame_by_host(int host);
+static int frame_child_count(int parent_idx);
 
 static void scopy(char *dst, const char *src, int cap)
 {
@@ -617,12 +629,17 @@ static int can_access_frame(int idx)
         return 1;
     return docs_same_origin(g_if.cur_frame, idx);
 }
-/* may frame idx's script touch the parent document? */
+/* may frame idx's script touch the parent document?
+   RESIDUAL-S2: the parent is the containing document
+   (nested frames), not always the top page */
 static int frame_can_access_parent(int idx)
 {
-    if (g_if.cur_frame < 0)
-        return 1; /* parent script itself */
-    return docs_same_origin(idx, -1);
+    int p = frame_parent_idx(idx);
+    if (g_if.cur_frame == p)
+        return 1; /* the parent document itself */
+    if (g_if.cur_frame < 0 && p < 0)
+        return 1; /* top script, top parent */
+    return docs_same_origin(idx, p);
 }
 
 static int listener_add(struct if_listener *tab, int *n,
@@ -930,9 +947,27 @@ static void dispatch_messages(void)
 /* ---------- child window / document / location ---- */
 /* PERMPOL-S1: which frame's script is running
    (-1 = top page), and host node -> frame idx */
+/* RESIDUAL-S2: ui.c paint clip reads the offset */
+int iframe_scroll_of_host(int host, int *sx, int *sy)
+{
+    int idx = find_frame_by_host(host);
+    if (idx < 0)
+        return 0;
+    *sx = g_if.fr[idx].scroll_x;
+    *sy = g_if.fr[idx].scroll_y;
+    return 1;
+}
 int iframe_cur_frame(void)
 {
     return g_if.cur_frame;
+}
+/* RESIDUAL-S2: jsrun timers capture the registering
+   frame and restore it while the callback runs */
+int iframe_set_cur_frame(int idx)
+{
+    int saved = g_if.cur_frame;
+    g_if.cur_frame = idx;
+    return saved;
 }
 int iframe_idx_of_host(int host)
 {
@@ -955,6 +990,70 @@ static void load_frame(int idx, const char *url_override,
                        const char *method, const char *body,
                        int blen);
 static void update_frames_props(void);
+/* RESIDUAL-S2: the containing document of frame idx
+   (-1 = top page), from the host's position in the
+   tree - a nested iframe host sits inside its parent
+   frame's root */
+static int frame_parent_idx(int idx)
+{
+    int host;
+    if (idx < 0 || idx >= g_if.nfr)
+        return -1;
+    host = frame_of_node(g_if.fr[idx].host);
+    if (host < 0)
+        return -1;
+    return find_frame_by_host(host);
+}
+static int frame_child_count(int parent_idx)
+{
+    int i, n = 0;
+    for (i = 0; i < g_if.nfr; i++) {
+        if (dom_node_dead(g_if.fr[i].host) ||
+            !dom_is_connected(g_if.fr[i].host))
+            continue;
+        if (frame_parent_idx(i) == parent_idx)
+            n++;
+    }
+    return n;
+}
+/* the window object a child sees as parent: the
+   containing frame's window, or the top proxy */
+static JSValue frame_parent_obj(int idx)
+{
+    int p = frame_parent_idx(idx);
+    if (p >= 0)
+        return JS_DupValue(g_if.ctx, g_if.fr[p].win);
+    return JS_DupValue(g_if.ctx,
+                       g_if.fr[idx].parent_proxy);
+}
+/* the window object a child sees as top: the
+   outermost frame's top proxy (identity-stable) */
+static JSValue frame_top_obj(int idx)
+{
+    int cur = idx, guard = 0;
+    while (guard++ < IF_MAX) {
+        int p = frame_parent_idx(cur);
+        if (p < 0)
+            break;
+        cur = p;
+    }
+    return JS_DupValue(g_if.ctx,
+                       g_if.fr[cur].parent_proxy);
+}
+static void refresh_frame_links(void)
+{
+    int i;
+    if (!g_if.ctx)
+        return;
+    for (i = 0; i < g_if.nfr; i++) {
+        JSValue par = frame_parent_obj(i);
+        JSValue top = frame_top_obj(i);
+        JS_SetPropertyStr(g_if.ctx, g_if.fr[i].win,
+                          "parent", par);
+        JS_SetPropertyStr(g_if.ctx, g_if.fr[i].win,
+                          "top", top);
+    }
+}
 
 static JSValue win_post_message(JSContext *ctx,
                                 JSValueConst t, int argc,
@@ -971,7 +1070,9 @@ static JSValue parent_post_message(JSContext *ctx,
                                    int magic)
 {
     (void)t;
-    return queue_message(ctx, -1, magic, argc, argv);
+    /* RESIDUAL-S2: parent is the containing document */
+    return queue_message(ctx, frame_parent_idx(magic),
+                         magic, argc, argv);
 }
 static JSValue glob_post_message(JSContext *ctx,
                                  JSValueConst t, int argc,
@@ -1050,11 +1151,22 @@ static JSValue parent_add_listener(JSContext *ctx,
                          "from accessing a cross-origin "
                          "frame.");
     }
-    if (seq(type, "message"))
-        listener_add(g_if.plisteners, &g_if.nplisteners,
-                     type, argv[1],
-                     opts_once(ctx, argc, argv, 2));
-    else if (JS_IsFunction(ctx, g_if.prev_add)) {
+    if (seq(type, "message")) {
+        int p = frame_parent_idx(magic);
+        if (p >= 0)
+            listener_add(g_if.fr[p].listeners,
+                         &g_if.fr[p].nlisteners, type,
+                         argv[1],
+                         opts_once(ctx, argc, argv, 2));
+        else
+            listener_add(g_if.plisteners,
+                         &g_if.nplisteners, type,
+                         argv[1],
+                         opts_once(ctx, argc, argv, 2));
+    } else if (frame_parent_idx(magic) >= 0) {
+        /* nested parent: only message listeners are
+           modelled on the containing window */
+    } else if (JS_IsFunction(ctx, g_if.prev_add)) {
         JSValue args[3];
         JSValue r;
         int na = argc > 3 ? 3 : argc;
@@ -1083,11 +1195,15 @@ static JSValue parent_document_get(JSContext *ctx,
                                    JSValueConst t, int magic)
 {
     (void)t;
+    int p;
     if (!frame_can_access_parent(magic))
         return sec_error(ctx,
                          "Blocked a frame with origin "
                          "from accessing a cross-origin "
                          "frame.");
+    p = frame_parent_idx(magic);
+    if (p >= 0)
+        return JS_DupValue(ctx, g_if.fr[p].doc);
     return JS_GetPropertyStr(ctx, g_if.glob, "document");
 }
 static JSValue win_location_get(JSContext *ctx,
@@ -1143,7 +1259,8 @@ static JSValue parent_origin_get(JSContext *ctx,
                          "Blocked a frame with origin "
                          "from accessing a cross-origin "
                          "frame.");
-    frame_effective_origin(-1, buf, (int)sizeof buf);
+    frame_effective_origin(frame_parent_idx(magic),
+                           buf, (int)sizeof buf);
     return JS_NewString(ctx, buf);
 }
 static JSValue win_frame_element_get(JSContext *ctx,
@@ -1154,7 +1271,8 @@ static JSValue win_frame_element_get(JSContext *ctx,
     if (g_if.cur_frame == magic) {
         /* inside the child: null when cross-origin
            with the parent, the element otherwise */
-        if (!docs_same_origin(magic, -1))
+        if (!docs_same_origin(
+                magic, frame_parent_idx(magic)))
             return JS_NULL;
         return js_el_wrap_node(g_if.fr[magic].host);
     }
@@ -1199,8 +1317,15 @@ static JSValue win_name_set(JSContext *ctx, JSValueConst t,
 static JSValue win_length_get(JSContext *ctx,
                               JSValueConst t, int magic)
 {
-    (void)t; (void)magic;
-    return JS_NewInt32(ctx, 0); /* nested frames: stated */
+    (void)t;
+    /* RESIDUAL-S2: length counts direct child frames;
+       magic >= 100 is the parent-proxy form (the
+       containing document's child count) */
+    if (magic >= 100)
+        return JS_NewInt32(
+            ctx, frame_child_count(
+                     frame_parent_idx(magic - 100)));
+    return JS_NewInt32(ctx, frame_child_count(magic));
 }
 static JSValue win_closed_get(JSContext *ctx,
                               JSValueConst t, int magic)
@@ -1252,10 +1377,21 @@ static JSValue win_scroll_to(JSContext *ctx, JSValueConst t,
         if (argc >= 2)
             JS_ToInt32(ctx, &y, argv[1]);
     }
-    /* stated: the subdocument flows in the page scroll,
-       so this only records the position */
-    g_if.fr[magic].scroll_x = x;
-    g_if.fr[magic].scroll_y = y;
+    /* RESIDUAL-S2: the recorded offset shifts child
+       paint inside the host clip (ui.c); layout space
+       is still the content height (stated) */
+    {
+        int idx = magic >= 100 ? magic - 100 : magic;
+        if (magic >= 100) { /* scrollBy */
+            x += g_if.fr[idx].scroll_x;
+            y += g_if.fr[idx].scroll_y;
+        }
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        g_if.fr[idx].scroll_x = x;
+        g_if.fr[idx].scroll_y = y;
+        dom_request_redraw();
+    }
     return JS_UNDEFINED;
 }
 static JSValue win_alert(JSContext *ctx, JSValueConst t,
@@ -1490,12 +1626,17 @@ static JSValue parent_loc_get(JSContext *ctx,
                          "from accessing a cross-origin "
                          "frame.");
     if (part == 8) {
-        frame_effective_origin(-1, buf,
-                               (int)sizeof buf);
+        frame_effective_origin(frame_parent_idx(idx),
+                               buf, (int)sizeof buf);
         return JS_NewString(ctx, buf);
     }
-    loc_part(g_if.page_url, loc_whats[part], buf,
-             (int)sizeof buf);
+    {
+        int par = frame_parent_idx(idx);
+        loc_part(par >= 0 ? g_if.fr[par].url
+                          : g_if.page_url,
+                 loc_whats[part], buf,
+                 (int)sizeof buf);
+    }
     return JS_NewString(ctx, buf);
 }
 static JSValue parent_loc_set(JSContext *ctx,
@@ -1511,6 +1652,26 @@ static JSValue parent_loc_set(JSContext *ctx,
     if (frame_sandboxed(magic, FRAME_F_TOPNAV)) {
         marker2("nav-blocked", "parent-location", "");
         return JS_UNDEFINED;
+    }
+    {
+        /* RESIDUAL-S2: navigate the containing
+           document (a parent frame, or the top) */
+        int par = frame_parent_idx(magic);
+        const char *s2;
+        if (par >= 0) {
+            s2 = JS_ToCString(ctx, v);
+            if (s2) {
+                scopy(g_if.fr[par].pending_url, s2,
+                      (int)sizeof
+                          g_if.fr[par].pending_url);
+                scopy(g_if.fr[par].pending_method,
+                      "GET", 8);
+                g_if.fr[par].pblen = 0;
+                g_if.fr[par].nav_pending = 1;
+                JS_FreeCString(ctx, s2);
+            }
+            return JS_UNDEFINED;
+        }
     }
     loc = JS_GetPropertyStr(ctx, g_if.glob, "location");
     JS_SetPropertyStr(ctx, loc, "href",
@@ -1540,12 +1701,16 @@ static JSValue parent_loc_tostring(JSContext *ctx,
                                    int magic)
 {
     (void)t; (void)argc; (void)argv;
+    int par;
     if (!frame_can_access_parent(magic))
         return sec_error(ctx,
                          "Blocked a frame with origin "
                          "from accessing a cross-origin "
                          "frame.");
-    return JS_NewString(ctx, g_if.page_url);
+    par = frame_parent_idx(magic);
+    return JS_NewString(
+        ctx, par >= 0 ? g_if.fr[par].url
+                      : g_if.page_url);
 }
 static JSValue loc_reload(JSContext *ctx, JSValueConst t,
                           int argc, JSValueConst *argv,
@@ -2314,6 +2479,64 @@ static JSValue win_isolated_get(JSContext *ctx,
     return JS_NewBool(ctx,
                       g_if.fr[magic].isolated);
 }
+/* RESIDUAL-S2: contentWindow fetch/timers run as
+   the child document even when the parent script
+   calls them (origin/CORS/CSP/referrer and timer
+   registration all capture the frame context) */
+static JSValue frame_cb_call(JSContext *ctx,
+                             JSValueConst t, int argc,
+                             JSValueConst *argv,
+                             int magic, JSValue *data)
+{
+    int saved = g_if.cur_frame;
+    JSValue r;
+    g_if.cur_frame = magic;
+    r = JS_Call(ctx, data[0], t, argc, argv);
+    g_if.cur_frame = saved;
+    return r;
+}
+static JSValue win_ctx_call(JSContext *ctx,
+                            JSValueConst t, int argc,
+                            JSValueConst *argv,
+                            int magic)
+{
+    /* magic: frame idx * 4 + slot
+       (0 fetch, 1 setTimeout, 2 setInterval,
+        3 queueMicrotask) */
+    static const char *const names[4] = {
+        "fetch", "setTimeout", "setInterval",
+        "queueMicrotask"
+    };
+    int idx = magic / 4, slot = magic % 4, saved;
+    JSValue fn, r;
+    (void)t;
+    fn = JS_GetPropertyStr(ctx, g_if.glob, names[slot]);
+    if (!JS_IsFunction(ctx, fn)) {
+        JS_FreeValue(ctx, fn);
+        return JS_UNDEFINED;
+    }
+    if (slot == 3 && argc >= 1 &&
+        JS_IsFunction(ctx, argv[0])) {
+        /* queueMicrotask: wrap the callback so the
+           reaction itself runs as the child */
+        JSValue wrapped = JS_NewCFunctionData(
+            ctx, frame_cb_call, 0, idx, 1, argv);
+        JSValue a1 = wrapped;
+        saved = g_if.cur_frame;
+        g_if.cur_frame = idx;
+        r = JS_Call(ctx, fn, g_if.glob, 1, &a1);
+        g_if.cur_frame = saved;
+        JS_FreeValue(ctx, wrapped);
+        JS_FreeValue(ctx, fn);
+        return r;
+    }
+    saved = g_if.cur_frame;
+    g_if.cur_frame = idx;
+    r = JS_Call(ctx, fn, g_if.glob, argc, argv);
+    g_if.cur_frame = saved;
+    JS_FreeValue(ctx, fn);
+    return r;
+}
 static void build_frame_objects(int idx)
 {
     JSContext *ctx = g_if.ctx;
@@ -2368,7 +2591,8 @@ static void build_frame_objects(int idx)
         def_fn(ctx, win, "addEventListener", 2, win_add_listener, idx);
         def_fn(ctx, win, "removeEventListener", 2, win_remove_listener, idx);
         def_fn(ctx, win, "scrollTo", 2, win_scroll_to, idx);
-        def_fn(ctx, win, "scrollBy", 2, win_scroll_to, idx);
+        def_fn(ctx, win, "scrollBy", 2, win_scroll_to,
+               idx + 100);
         def_fn(ctx, win, "scroll", 2, win_scroll_to, idx);
         def_fn(ctx, win, "alert", 1, win_alert, idx);
         def_fn(ctx, win, "confirm", 1, win_confirm, idx);
@@ -2393,6 +2617,28 @@ static void build_frame_objects(int idx)
     set_prop(ctx, win, "onload", JS_NULL);
     /* page-realm services, forwarded (stated) */
     install_fwd_props(ctx, win);
+    /* RESIDUAL-S2: frame-context wrappers over the
+       forwarded fetch/timers */
+    {
+        static const char *const wn[4] = {
+            "fetch", "setTimeout", "setInterval",
+            "queueMicrotask"
+        };
+        int k;
+        for (k = 0; k < 4; k++) {
+            JSAtom at = JS_NewAtom(ctx, wn[k]);
+            JS_DefinePropertyValue(
+                ctx, win, at,
+                JS_NewCFunctionMagic(
+                    ctx, win_ctx_call, wn[k], 1,
+                    JS_CFUNC_generic_magic,
+                    idx * 4 + k),
+                JS_PROP_CONFIGURABLE |
+                    JS_PROP_ENUMERABLE |
+                    JS_PROP_WRITABLE);
+            JS_FreeAtom(ctx, at);
+        }
+    }
 
     /* parent proxy (what the child sees as parent/top) */
     {
@@ -2409,7 +2655,8 @@ static void build_frame_objects(int idx)
                parent_loc_assign, idx * 2 + 1);
         def_fn(ctx, ploc, "toString", 0,
                parent_loc_tostring, idx);
-        def_getset(ctx, par, "length", win_length_get, 0, idx);
+        def_getset(ctx, par, "length", win_length_get, 0,
+                   idx + 100);
         def_getset(ctx, par, "closed", win_closed_get, 0, idx);
         def_fn(ctx, par, "postMessage", 1, parent_post_message, idx);
         def_fn(ctx, par, "addEventListener", 2, parent_add_listener, idx);
@@ -2535,8 +2782,8 @@ static void run_child_script(int idx, const char *code,
     }
     args[0] = JS_DupValue(ctx, F->win);
     args[1] = JS_DupValue(ctx, F->doc);
-    args[2] = JS_DupValue(ctx, F->parent_proxy);
-    args[3] = JS_DupValue(ctx, F->parent_proxy);
+    args[2] = frame_parent_obj(idx);
+    args[3] = frame_top_obj(idx);
     args[4] = JS_DupValue(ctx, F->win);
     args[5] = JS_DupValue(ctx, F->loc);
     args[6] = JS_NewCFunctionMagic(
@@ -2548,7 +2795,8 @@ static void run_child_script(int idx, const char *code,
     args[8] = JS_NewCFunctionMagic(
         ctx, win_post_message, "postMessage", 1,
         JS_CFUNC_generic_magic, idx);
-    args[9] = docs_same_origin(idx, -1)
+    args[9] = docs_same_origin(
+                  idx, frame_parent_idx(idx))
                   ? js_el_wrap_node(F->host)
                   : JS_NULL;
     {
@@ -3351,6 +3599,27 @@ static void frame_key(int host, char *out, int cap)
     snprintf(out, cap, "src:%s", src);
 }
 
+/* RESIDUAL-S2: loading=lazy hold - the frame stays
+   unloaded while its host is below the viewport */
+static int frame_lazy_hold(int host, int idx)
+{
+    char lv[24];
+    if (g_if.fr[idx].loaded ||
+        g_if.fr[idx].nav_pending)
+        return 0;
+    if (dom_get_attr(host, "loading", lv,
+                     (int)sizeof lv) < 0 ||
+        !seq(lv, "lazy"))
+        return 0;
+    if (dom_node_below_viewport(host) != 1)
+        return 0;
+    if (!g_if.fr[idx].lazy_deferred) {
+        g_if.fr[idx].lazy_deferred = 1;
+        marker2("lazy-defer",
+                g_if.fr[idx].last_key, "");
+    }
+    return 1;
+}
 static void scan_frames(void)
 {
     int n, total = dom_node_count();
@@ -3370,6 +3639,13 @@ static void scan_frames(void)
         if (idx < 0)
             continue;
         frame_key(n, key, (int)sizeof key);
+        if (frame_lazy_hold(n, idx))
+            continue;
+        if (g_if.fr[idx].lazy_deferred &&
+            !g_if.fr[idx].loaded) {
+            g_if.fr[idx].lazy_deferred = 0;
+            marker2("lazy-load", key, "");
+        }
         if (!g_if.fr[idx].loaded ||
             !seq(key, g_if.fr[idx].last_key)) {
             scopy(g_if.fr[idx].last_key, key,
@@ -3382,40 +3658,57 @@ static void scan_frames(void)
 static void update_frames_props(void)
 {
     JSContext *ctx = g_if.ctx;
-    int i, count = 0;
+    int i, j;
     if (!ctx)
         return;
-    for (i = 0; i < g_if.nfr; i++) {
-        struct frame_state *F = &g_if.fr[i];
-        char nm[128];
-        if (dom_node_dead(F->host) ||
-            !dom_is_connected(F->host))
-            continue;
-        JS_SetPropertyUint32(ctx, g_if.glob,
-                             (uint32_t)count,
-                             JS_DupValue(ctx, F->win));
-        if (dom_get_attr(F->host, "name", nm,
-                         (int)sizeof nm) >= 0 && nm[0]) {
-            /* named access lives on WindowProperties in
-               browsers: a page var of the same name
-               shadows it, so never overwrite a value
-               that is not already this frame window */
-            JSValue cur = JS_GetPropertyStr(ctx,
-                                            g_if.glob, nm);
-            int same = JS_VALUE_GET_TAG(cur) ==
-                           JS_VALUE_GET_TAG(F->win) &&
-                       JS_VALUE_GET_PTR(cur) ==
-                           JS_VALUE_GET_PTR(F->win);
-            if (JS_IsUndefined(cur) || same)
-                JS_SetPropertyStr(ctx, g_if.glob, nm,
-                                  JS_DupValue(ctx,
-                                              F->win));
-            JS_FreeValue(ctx, cur);
+    refresh_frame_links();
+    /* RESIDUAL-S2: indices/named access/length are
+       per containing document: the top window lists
+       top-level frames only, each frame window lists
+       its direct children */
+    for (j = -1; j < g_if.nfr; j++) {
+        JSValue owner = j < 0 ? g_if.glob
+                              : g_if.fr[j].win;
+        int count = 0;
+        for (i = 0; i < g_if.nfr; i++) {
+            struct frame_state *F = &g_if.fr[i];
+            char nm[128];
+            if (dom_node_dead(F->host) ||
+                !dom_is_connected(F->host))
+                continue;
+            if (frame_parent_idx(i) != j)
+                continue;
+            JS_SetPropertyUint32(
+                ctx, owner, (uint32_t)count,
+                JS_DupValue(ctx, F->win));
+            if (dom_get_attr(F->host, "name", nm,
+                             (int)sizeof nm) >= 0 &&
+                nm[0]) {
+                /* named access lives on
+                   WindowProperties in browsers: a
+                   page var of the same name shadows
+                   it, so never overwrite a value
+                   that is not already this frame
+                   window */
+                JSValue cur = JS_GetPropertyStr(
+                    ctx, owner, nm);
+                int same =
+                    JS_VALUE_GET_TAG(cur) ==
+                        JS_VALUE_GET_TAG(F->win) &&
+                    JS_VALUE_GET_PTR(cur) ==
+                        JS_VALUE_GET_PTR(F->win);
+                if (JS_IsUndefined(cur) || same)
+                    JS_SetPropertyStr(
+                        ctx, owner, nm,
+                        JS_DupValue(ctx, F->win));
+                JS_FreeValue(ctx, cur);
+            }
+            count++;
         }
-        count++;
+        if (j < 0)
+            JS_SetPropertyStr(ctx, owner, "length",
+                              JS_NewInt32(ctx, count));
     }
-    JS_SetPropertyStr(ctx, g_if.glob, "length",
-                      JS_NewInt32(ctx, count));
 }
 
 static void dispatch_load_events(void)
@@ -3760,7 +4053,9 @@ int iframe_ensure_loaded(int host)
     int idx = ensure_frame(host);
     if (idx < 0)
         return -1;
-    if (!g_if.fr[idx].loaded && dom_is_connected(host)) {
+    if (!g_if.fr[idx].loaded &&
+        dom_is_connected(host) &&
+        !frame_lazy_hold(host, idx)) {
         frame_key(host, g_if.fr[idx].last_key,
                   (int)sizeof g_if.fr[idx].last_key);
         load_frame(idx, 0, "GET", 0, 0);
@@ -3772,7 +4067,9 @@ JSValue iframe_content_window(JSContext *ctx, int host)
     int idx = ensure_frame(host);
     if (idx < 0)
         return JS_NULL;
-    if (!g_if.fr[idx].loaded && dom_is_connected(host)) {
+    if (!g_if.fr[idx].loaded &&
+        dom_is_connected(host) &&
+        !frame_lazy_hold(host, idx)) {
         frame_key(host, g_if.fr[idx].last_key,
                   (int)sizeof g_if.fr[idx].last_key);
         load_frame(idx, 0, "GET", 0, 0);
@@ -3784,7 +4081,9 @@ JSValue iframe_content_document(JSContext *ctx, int host)
     int idx = ensure_frame(host);
     if (idx < 0)
         return JS_NULL;
-    if (!g_if.fr[idx].loaded && dom_is_connected(host)) {
+    if (!g_if.fr[idx].loaded &&
+        dom_is_connected(host) &&
+        !frame_lazy_hold(host, idx)) {
         frame_key(host, g_if.fr[idx].last_key,
                   (int)sizeof g_if.fr[idx].last_key);
         load_frame(idx, 0, "GET", 0, 0);

@@ -1062,6 +1062,66 @@ static JSValue wk_sab_ctor(JSContext *ctx, JSValueConst t,
     g_wk.sabs[i].ptr = blk->data;
     return wk_sab_wrap(ctx, blk);
 }
+/* RESIDUAL-S2: SharedArrayBuffer.prototype.slice -
+   a fresh SAB holding a copy of the range */
+static JSValue wk_sab_slice(JSContext *ctx,
+                            JSValueConst t, int argc,
+                            JSValueConst *argv)
+{
+    size_t len = 0;
+    unsigned char *data;
+    double ds = 0, de;
+    long start, end, n;
+    int i;
+    struct wk_sab_block *blk;
+    JSValue out;
+    data = JS_GetArrayBuffer(ctx, &len, t);
+    if (!data)
+        return JS_EXCEPTION;
+    de = (double)len;
+    if (argc > 0 && !JS_IsUndefined(argv[0]))
+        JS_ToFloat64(ctx, &ds, argv[0]);
+    if (argc > 1 && !JS_IsUndefined(argv[1]))
+        JS_ToFloat64(ctx, &de, argv[1]);
+    start = ds < 0 ? (long)len + (long)ds : (long)ds;
+    end = de < 0 ? (long)len + (long)de : (long)de;
+    if (start < 0) start = 0;
+    if (start > (long)len) start = (long)len;
+    if (end < start) end = start;
+    if (end > (long)len) end = (long)len;
+    n = end - start;
+    for (i = 0; i < WK_MAX_SAB; i++)
+        if (!g_wk.sabs[i].blk)
+            break;
+    if (i >= WK_MAX_SAB)
+        return JS_ThrowRangeError(
+            ctx, "too many SharedArrayBuffers");
+    blk = (struct wk_sab_block *)calloc(
+        1, sizeof(struct wk_sab_block) + (size_t)n);
+    if (!blk)
+        return JS_ThrowOutOfMemory(ctx);
+    blk->ref = 1;
+    blk->len = (int)n;
+    memcpy(blk->data, data + start, (size_t)n);
+    g_wk.sabs[i].blk = blk;
+    g_wk.sabs[i].ptr = blk->data;
+    out = wk_sab_wrap(ctx, blk);
+    return out;
+}
+static JSValue wk_sab_growable(JSContext *ctx,
+                               JSValueConst t, int magic)
+{
+    (void)t; (void)magic;
+    return JS_FALSE; /* no maxByteLength option yet */
+}
+static JSValue wk_sab_grow(JSContext *ctx,
+                           JSValueConst t, int argc,
+                           JSValueConst *argv)
+{
+    (void)t; (void)argc; (void)argv;
+    return JS_ThrowRangeError(
+        ctx, "SharedArrayBuffer is not growable");
+}
 static JSValue wk_illegal_ctor(JSContext *ctx, JSValueConst t,
                                int argc, JSValueConst *argv)
 {
@@ -4026,7 +4086,7 @@ static void wk_install_common(JSContext *ctx, JSRuntime *rt,
         urlpat_install(ctx); /* URLPAT-S1 */
         stream_install(ctx); /* STREAM-S1 */
     }
-    JSValue ctor, proto, ab_proto;
+    JSValue ctor, proto;
     wk_register_class(ctx, rt, &g_wk_worker_class_id, "Worker",
                       wk_objref_finalizer, wk_worker_funcs,
                       WK_NFUNCS(wk_worker_funcs), glob,
@@ -4100,16 +4160,17 @@ static void wk_install_common(JSContext *ctx, JSRuntime *rt,
        BUFFER; our object is a plain ArrayBuffer over
        shared backing). WASM shared-memory buffers get
        this same prototype via wk_sab_wrap, so
-       instanceof SharedArrayBuffer still holds. */
+       instanceof SharedArrayBuffer still holds.
+       RESIDUAL-S2: the prototype inherits
+       Object.prototype only, as the spec has it -
+       it does NOT inherit ArrayBuffer.prototype, so
+       sab instanceof ArrayBuffer is false and the
+       ArrayBuffer methods (transfer/resize) are
+       absent; slice/growable/maxByteLength/grow and
+       Symbol.toStringTag are its own. */
     {
-        JSValue ab;
         JSAtom at;
         proto = JS_NewObject(ctx);
-        ab = JS_GetPropertyStr(ctx, glob, "ArrayBuffer");
-        ab_proto = JS_GetPropertyStr(ctx, ab, "prototype");
-        JS_SetPrototype(ctx, proto, ab_proto);
-        JS_FreeValue(ctx, ab_proto);
-        JS_FreeValue(ctx, ab);
         at = JS_NewAtom(ctx, "byteLength");
         JS_DefinePropertyGetSet(
             ctx, proto, at,
@@ -4119,6 +4180,47 @@ static void wk_install_common(JSContext *ctx, JSRuntime *rt,
                 JS_CFUNC_getter_magic, 0),
             JS_UNDEFINED, JS_PROP_CONFIGURABLE);
         JS_FreeAtom(ctx, at);
+        at = JS_NewAtom(ctx, "maxByteLength");
+        JS_DefinePropertyGetSet(
+            ctx, proto, at,
+            JS_NewCFunctionMagic(
+                ctx, (JSCFunctionMagic *)wk_sab_bytelen,
+                "get maxByteLength", 0,
+                JS_CFUNC_getter_magic, 0),
+            JS_UNDEFINED, JS_PROP_CONFIGURABLE);
+        JS_FreeAtom(ctx, at);
+        at = JS_NewAtom(ctx, "growable");
+        JS_DefinePropertyGetSet(
+            ctx, proto, at,
+            JS_NewCFunctionMagic(
+                ctx, (JSCFunctionMagic *)wk_sab_growable,
+                "get growable", 0,
+                JS_CFUNC_getter_magic, 0),
+            JS_UNDEFINED, JS_PROP_CONFIGURABLE);
+        JS_FreeAtom(ctx, at);
+        JS_SetPropertyStr(
+            ctx, proto, "slice",
+            JS_NewCFunction(ctx, wk_sab_slice,
+                            "slice", 2));
+        JS_SetPropertyStr(
+            ctx, proto, "grow",
+            JS_NewCFunction(ctx, wk_sab_grow,
+                            "grow", 1));
+        {
+            JSValue sym = JS_GetPropertyStr(
+                ctx, glob, "Symbol");
+            JSValue tag = JS_GetPropertyStr(
+                ctx, sym, "toStringTag");
+            JSAtom tat = JS_ValueToAtom(ctx, tag);
+            JS_DefinePropertyValue(
+                ctx, proto, tat,
+                JS_NewString(ctx,
+                             "SharedArrayBuffer"),
+                JS_PROP_CONFIGURABLE);
+            JS_FreeAtom(ctx, tat);
+            JS_FreeValue(ctx, tag);
+            JS_FreeValue(ctx, sym);
+        }
     }
     JS_SetPropertyStr(ctx, ctor, "prototype",
                       JS_DupValue(ctx, proto));
@@ -4162,6 +4264,17 @@ static void wk_install_common(JSContext *ctx, JSRuntime *rt,
             "if(t===undefined||t===Infinity)"
             "throw new TypeError('Atomics.wait would block "
             "the single-threaded agent');"
+            /* RESIDUAL-S2: a finite wait truly blocks
+               until the deadline (single agent: no
+               other agent can notify, so it always
+               runs to timed-out unless the value was
+               already unequal) */
+            "var dl=Date.now()+Math.max(0,t);"
+            "while(Date.now()<dl){"
+            "var c2=ta[i];"
+            "var s2=(typeof c2==='bigint')"
+            "?c2===BigInt(v):c2===(v|0);"
+            "if(!s2)return 'ok';}"
             "return 'timed-out';};"
             /* COOPCOEP-S1: always install the JS Atomics
                shim. Our SharedArrayBuffer wraps a plain

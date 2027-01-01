@@ -51823,6 +51823,7 @@ def main_input():
             raise RuntimeError("demo pad missing")
         steps.append("demo page ok")
 
+
         rc = 0
     except Exception as exc:
         steps.append(f"FAIL: {exc}")
@@ -52345,6 +52346,103 @@ def main_iframe():
         if not find_colour(img, (0, 200, 0)):
             raise RuntimeError("demo green ok box missing")
         steps.append("demo page ok")
+
+        # RESIDUAL-S2 legs
+        off = nav("127.0.0.1:8130/iframe2.html",
+                  "IFRAME Residual")
+        for w in ("style-iso", "nested", "ctx-timer",
+                  "allow-pp", "referrerpolicy",
+                  "ctx-fetch", "ctx-settimeout"):
+            if not wait_marker(
+                    off, f"UI JS log IFRAME2 {w}=ok", 90):
+                chunk = log_from(off)
+                fails = [ln for ln in chunk.splitlines()
+                         if "UI JS log IFRAME2 " in ln]
+                raise RuntimeError(
+                    f"IFRAME2 {w}=ok missing: {fails}")
+        if not wait_marker(
+                off, "UI JS log IFRAME2 done=ok", 30):
+            raise RuntimeError("IFRAME2 done missing")
+        steps.append("style iso/nested/ctx/allow/"
+                     "referrerpolicy ok")
+
+        off = nav("127.0.0.1:8130/iframe3.html",
+                  "IFRAME Residual3")
+        if not wait_marker(
+                off, "UI JS log IFRAME3 ready=ok", 60):
+            raise RuntimeError("IFRAME3 ready missing")
+        if not wait_marker(
+                off, "UI JS log IFRAME3 lazy-deferred=ok",
+                60):
+            chunk = log_from(off)
+            raise RuntimeError(
+                "lazy-deferred missing: " + str(
+                    [ln for ln in chunk.splitlines()
+                     if "IFRAME3" in ln or "lazy" in ln]
+                    [-8:]))
+        img = shot("parallel-iframe-clip0")
+        if find_colour(img, (30, 30, 220), tol=16):
+            raise RuntimeError(
+                "clip: blue visible before scroll")
+        if not find_colour(img, (220, 30, 30), tol=16):
+            raise RuntimeError(
+                "clip: red missing before scroll")
+        base = _log_size(log1)
+        tap_colour((230, 140, 0), "scroll child",
+                   scrolls=0)
+        if not wait_marker(
+                base, "UI JS log IFRAME3 scrolled=ok",
+                30):
+            raise RuntimeError("child scroll missing")
+        img = shot("parallel-iframe-clip1")
+        if not find_colour(img, (30, 30, 220), tol=16):
+            raise RuntimeError(
+                "clip: blue missing after scroll")
+        steps.append("frame clip + child scroll ok")
+
+        base = _log_size(log1)
+        tap_colour((0, 180, 180), "button submit")
+        if not wait_marker(
+                base,
+                "IFRAME load http://127.0.0.1:8130/"
+                "iframe-child.html?q=btn", 60):
+            chunk = log_from(base)
+            raise RuntimeError(
+                "button submit nav missing: " + str(
+                    [ln for ln in chunk.splitlines()
+                     if "FRAME" in ln or "submit" in ln]
+                    [-8:]))
+        steps.append("button type=submit ok")
+
+        base = _log_size(log1)
+        tap_colour((180, 0, 180), "button type button")
+        if not wait_marker(
+                base, "UI JS log IFRAME3 button-type=ok",
+                30):
+            raise RuntimeError("button-type click missing")
+        time.sleep(1.0)
+        if "iframe-child.html?q=nope" in log_from(base):
+            raise RuntimeError(
+                "button type=button submitted")
+        steps.append("button type=button inert ok")
+
+        for _ in range(10):
+            if "UI JS log IFRAME3 lazy-loaded=ok" in \
+                    log_from(off):
+                break
+            qmp.drag(540, 1800, 540, 700)
+            time.sleep(0.8)
+        if not wait_marker(
+                off, "UI JS log IFRAME3 lazy-loaded=ok",
+                30):
+            chunk = log_from(off)
+            raise RuntimeError(
+                "lazy-loaded missing: " + str(
+                    [ln for ln in chunk.splitlines()
+                     if "lazy" in ln][-8:]))
+        if "IFRAME lazy-defer" not in log_from(off):
+            raise RuntimeError("lazy-defer serial missing")
+        steps.append("loading=lazy defer + load ok")
 
         rc = 0
     except Exception as exc:
@@ -53614,6 +53712,84 @@ def main_coopcoep():
         if not find_colour(img, (0, 200, 0)):
             raise RuntimeError("demo green box missing")
         steps.append("demo tap + green box ok")
+
+        # RESIDUAL-S2 legs
+        off = page("127.0.0.1:8130/xiso2.html",
+                   "XISO Residual", "XISO2",
+                   ["isolated", "sab-proto",
+                    "atomics-wait-block", "sw-register",
+                    "sw-update"])
+        for needle in (
+                "COOPCOEP font blocked "
+                "url=http://localhost:8130/"
+                "xiso-font.woff2",
+                "COOPCOEP font allowed "
+                "url=http://localhost:8130/"
+                "xiso-font-corp.woff2",
+                "COOPCOEP font allowed "
+                "url=http://localhost:8130/"
+                "xiso-font-acao.woff2",
+                "COOPCOEP font allowed "
+                "url=http://127.0.0.1:8130/"
+                "xiso-font.woff2"):
+            if not wait_marker(off, needle, 30):
+                raise RuntimeError(
+                    f"font gate serial missing {needle!r}")
+        chunk = log_from(off)
+        if chunk.count("UI SW coop-gate ok") < 2:
+            raise RuntimeError(
+                "SW coop-gate markers < 2: " + str(
+                    [ln for ln in chunk.splitlines()
+                     if "coop-gate" in ln]))
+        steps.append("font + SW gates, SAB proto, "
+                     "Atomics.wait block ok")
+
+        page("127.0.0.1:8130/xiso3.html",
+             "XISO Target", "XISO3",
+             ["plain-kept", "target-coop-severed",
+              "nav-target-severed"],
+             serial=["COOP probe",
+                     "COOP severed-by-target",
+                     "COOP severed-by-navigation"])
+        page("127.0.0.1:8130/xiso3b.html",
+             "XISO Target AllowPop", "XISO3",
+             ["plain-kept", "target-coop-severed",
+              "nav-target-severed"],
+             serial=["COOP severed-by-target"])
+        steps.append("popup target COOP probe ok")
+
+        nav("127.0.0.1:8130/xiso-nav.html", "XISO Nav")
+        off = nav("localhost:8130/xiso-nav.html",
+                  "XISO Nav")
+        if not wait_marker(
+                off, "UI JS log XISONAV done=ok", 60):
+            raise RuntimeError("xiso-nav done missing")
+        if "COOP nav-severed" not in log_from(off):
+            raise RuntimeError(
+                "COOP nav-severed serial missing: " +
+                str([ln for ln in
+                     log_from(off).splitlines()
+                     if "COOP" in ln][-8:]))
+        if not wait_marker(
+                off,
+                "COOPCOEP report-sent type=coop", 30):
+            raise RuntimeError(
+                "COOP nav report-sent missing")
+        steps.append("COOP navigation severing ok")
+
+        page("127.0.0.1:8130/xiso-cred2.html",
+             "XISO Cred2", "XISOC2",
+             ["isolated", "fetch-corp-exempt",
+              "frame-corp-exempt"],
+             serial=[
+                 "COEP credentialless corp-exempt "
+                 "kind=image",
+                 "COEP credentialless corp-exempt "
+                 "kind=fetch",
+                 "COEP credentialless corp-exempt "
+                 "kind=iframe",
+             ])
+        steps.append("credentialless CORP exemption ok")
         rc = 0
     except Exception as exc:
         print(f"FAIL coopcoep: {exc}")

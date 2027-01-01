@@ -198,9 +198,14 @@ struct js_timer {
     int id;
     int active;
     int interval; /* ms, 0 = one-shot */
+    int frame;    /* RESIDUAL-S2: registering frame
+                     (-1 = top page); fills the old
+                     padding, size unchanged */
     u64 due;      /* monotonic ms */
     JSValue fn;
 };
+extern int iframe_cur_frame(void);
+extern int iframe_set_cur_frame(int idx);
 static struct js_timer g_timers[JS_MAX_TIMERS];
 static int g_timer_seq = 1;
 
@@ -228,6 +233,7 @@ static JSValue js_timer_fn(JSContext *ctx, JSValueConst this_val,
     g_timers[i].active = 1;
     g_timers[i].interval = magic ? (msd < 1 ? 1 : (int)msd) : 0;
     g_timers[i].due = js_host_millis() + (u64)msd;
+    g_timers[i].frame = iframe_cur_frame();
     g_timers[i].fn = JS_DupValue(ctx, argv[0]);
     return JS_NewInt32(ctx, id);
 }
@@ -9192,6 +9198,7 @@ static void js_queue_obj_event(JSContext *ctx,
     g_timers[i].active = 1;
     g_timers[i].interval = 0;
     g_timers[i].due = js_host_millis();
+    g_timers[i].frame = -1;
     g_timers[i].fn = fn;
 }
 static void js_mse_track(JSContext *ctx, JSValue obj,
@@ -12285,12 +12292,15 @@ int js_has_click_listener(int node)
             return 1;
     return 0;
 }
-void js_dom_click_at(int node, int x, int y, int detail)
+/* RESIDUAL-S2: returns 1 when a handler called
+   preventDefault (the tap default action checks) */
+int js_dom_click_at(int node, int x, int y, int detail)
 {
     struct js_click_job job;
+    int prevented = 0;
     char mbuf[80], tag[24];
     if (!g_ctx || node <= 0)
-        return;
+        return 0;
     dom_tag_name(node, tag, (int)sizeof tag);
     snprintf(mbuf, sizeof mbuf, "domclick node=%d tag=%s",
              node, tag);
@@ -12308,8 +12318,10 @@ void js_dom_click_at(int node, int x, int y, int detail)
     job.in.buttons = 0;
     job.in.detail = detail;
     job.in.related = -1;
+    job.prevented_out = &prevented;
     js_invoke((void *)js_click_body, &job,
               (void *)(g_js_stack + (1 << 20)));
+    return prevented;
 }
 void js_dom_click(int node)
 {
@@ -13627,6 +13639,23 @@ static const JSCFunctionListEntry js_sig_proto_funcs[] = {
  * and its jar. */
 extern int js_host_resolve(const char *ref, char *out,
                            int cap);
+extern int sw_host_resolve(const char *base,
+                           const char *ref, char *out,
+                           int cap);
+/* RESIDUAL-S2: a child frame's relative fetch/XHR/
+   Request URL resolves against the child document,
+   not the top page */
+static int js_resolve_current(const char *ref, char *out,
+                              int cap)
+{
+    char init[512];
+    if (iframe_cur_frame() >= 0) {
+        fm_current_initiator(init, (int)sizeof init);
+        if (init[0])
+            return sw_host_resolve(init, ref, out, cap);
+    }
+    return js_host_resolve(ref, out, cap);
+}
 extern void js_host_net_reset(void);
 extern void js_host_net_cancel(int id);
 
@@ -16087,7 +16116,7 @@ static JSValue js_req_ctor(JSContext *ctx,
     } else {
         const char *u = JS_ToCString(ctx, argv[0]);
         if (!u ||
-            js_host_resolve(u, resolved,
+            js_resolve_current(u, resolved,
                             (int)sizeof resolved) != 0) {
             if (u)
                 JS_FreeCString(ctx, u);
@@ -16234,9 +16263,9 @@ static JSValue js_fetch_fn(JSContext *ctx,
         o.fm_ref_kind = src->fm_ref_kind;
     } else {
         const char *u = JS_ToCString(ctx, argv[0]);
-        if (!u || js_host_resolve(u, resolved,
-                                  (int)sizeof resolved) !=
-                      0) {
+        if (!u || js_resolve_current(
+                      u, resolved,
+                      (int)sizeof resolved) != 0) {
             if (u)
                 JS_FreeCString(ctx, u);
             fail = "fetch: bad url";
@@ -16488,8 +16517,8 @@ static JSValue js_xhr_open(JSContext *ctx,
     m = JS_ToCString(ctx, argv[0]);
     u = JS_ToCString(ctx, argv[1]);
     if (m && u &&
-        js_host_resolve(u, resolved,
-                        (int)sizeof resolved) == 0) {
+        js_resolve_current(u, resolved,
+                           (int)sizeof resolved) == 0) {
         struct js_net_req *r = &g_net_reqs[i];
         char mm[16];
         /* FETCH-S1: any method token (validated and
@@ -29000,8 +29029,16 @@ void js_tick(void)
             JS_FreeValue(g_ctx, t->fn);
             t->active = 0;
         }
-        js_invoke((void *)js_call_body, &job,
-                  (void *)(g_js_stack + (1 << 20)));
+        {
+            /* RESIDUAL-S2: the callback runs as its
+               registering document */
+            int saved_frame =
+                iframe_set_cur_frame(t->frame);
+            js_invoke((void *)js_call_body, &job,
+                      (void *)(g_js_stack +
+                               (1 << 20)));
+            iframe_set_cur_frame(saved_frame);
+        }
         JS_FreeValue(g_ctx, job.fn);
         fired++;
         if (g_js_nav_set)

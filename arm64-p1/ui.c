@@ -22781,7 +22781,7 @@ static int nav_pending_consume(void);
    on a retained-tree node */
 extern void js_dom_click(int node);
 /* INPUT-S1: Pointer/Touch/Mouse/Wheel (input.c) */
-extern void js_dom_click_at(int node, int x, int y,
+extern int js_dom_click_at(int node, int x, int y,
                             int detail);
 extern int js_has_click_listener(int node);
 extern void input_press(int node, int x, int y,
@@ -40221,8 +40221,12 @@ static void css_parse_sheet(const u8 *s, int len)
                                     ? g_css_base
                                     : web_base_url(),
                                 raw, fres) == 0)
-                            csp_allow_url_dedupe(
-                                CSPD_FONT, fres);
+                            if (csp_allow_url_dedupe(
+                                    CSPD_FONT, fres))
+                                /* RESIDUAL-S2: the
+                                   would-be load is a
+                                   real gated fetch */
+                                coop_font_queue(fres);
                         break;
                     }
                 }
@@ -51994,6 +51998,22 @@ static int frame_find_root(int root)
             return i;
     return -1;
 }
+/* RESIDUAL-S2: unified style-isolation marker id
+   for a tree root - shadow roots keep their id,
+   frame roots take 100000+index, so the serializer
+   rewrite isolates subdocument styles from the
+   parent page in both directions exactly as it
+   isolates shadow trees */
+static int root_marker_id(int root)
+{
+    int i;
+    if (root <= 0)
+        return 0;
+    if (shadow_is_root(root))
+        return shadow_root_id(root);
+    i = frame_find_root(root);
+    return i >= 0 ? 100000 + i : 0;
+}
 int frame_is_root(int n)
 {
     return n > 0 && n < g_dom_nnodes &&
@@ -53030,7 +53050,7 @@ static void dom_ser_node(struct dom_wr *w, int n,
         return; /* roots are not serialized */
     dom_wr_put(w, "<", 1);
     dom_wr_str(w, N->tag);
-    if (render && g_shadow_n > 0) {
+    if (render && (g_shadow_n > 0 || g_frame_n > 0)) {
         int rid = dom_root_of(n);
         int hid = shadow_host_id(n);
         int slot = shadow_assigned_slot(n);
@@ -53041,7 +53061,7 @@ static void dom_ser_node(struct dom_wr *w, int n,
         if (rid > 0) {
             dom_wr_str(w, " data-sh=\"");
             m = 0;
-            i = shadow_root_id(rid);
+            i = root_marker_id(rid);
             if (i <= 0)
                 idb[m++] = '0';
             while (i > 0 && m < 15) {
@@ -53119,14 +53139,15 @@ static void dom_ser_node(struct dom_wr *w, int n,
         for (c = N->child0; c >= 0;
              c = dom_nodes[c].nsib) {
             if (raw && s_eq(dom_nodes[c].tag, "#text")) {
-                if (render && g_shadow_n > 0 &&
+                if (render &&
+                    (g_shadow_n > 0 || g_frame_n > 0) &&
                     s_eq(N->tag, "style") &&
                     dom_nodes[c].tlen <= 40960) {
                     int rid = dom_root_of(n);
                     sh_rewrite_sheet(
                         w, dom_tpool + dom_nodes[c].toff,
                         dom_nodes[c].tlen,
-                        rid > 0 ? shadow_root_id(rid)
+                        rid > 0 ? root_marker_id(rid)
                                 : 0,
                         0);
                 } else {
@@ -53203,7 +53224,7 @@ static int sel_dom_desc(void *ud, int h, struct sel_desc *out)
        exactly as the stream backend reads them off
        the serialized tag. A full attribute snapshot
        overwrites its last slot (stated). */
-    if (g_shadow_n > 0) {
+    if (g_shadow_n > 0 || g_frame_n > 0) {
         int rid = dom_root_of(h);
         int hid = shadow_host_id(h);
         int slot = shadow_assigned_slot(h);
@@ -53214,7 +53235,7 @@ static int sel_dom_desc(void *ud, int h, struct sel_desc *out)
         int nm = 0, mi;
         if (rid > 0) {
             marks[nm].name = "data-sh";
-            marks[nm].id = shadow_root_id(rid);
+            marks[nm].id = root_marker_id(rid);
             nm++;
         }
         if (hid > 0) {
@@ -63080,9 +63101,14 @@ static int line_node_focusable(int i)
     char v[32];
     if (s_eq(N->tag, "button") || s_eq(N->tag, "select") ||
         s_eq(N->tag, "textarea") ||
-        s_eq(N->tag, "summary") || s_eq(N->tag, "iframe") ||
-        s_eq(N->tag, "input"))
+        s_eq(N->tag, "summary") || s_eq(N->tag, "iframe"))
         return 1;
+    /* RESIDUAL-S2: a hidden input is not focusable
+       and must not claim its line over a button */
+    if (s_eq(N->tag, "input"))
+        return !(dom_get_attr(i, "type", v,
+                              (int)sizeof v) >= 0 &&
+                 s_eq(v, "hidden"));
     if ((s_eq(N->tag, "a") || s_eq(N->tag, "area")) &&
         dom_get_attr(i, "href", v, (int)sizeof v) >= 0)
         return 1;
@@ -63412,8 +63438,9 @@ static void web_dom_relayout(void)
             if (!s_eq(dom_nodes[sn].tag, "style"))
                 continue;
             rid = dom_root_of(sn);
-            if (rid <= 0)
-                continue;
+            if (rid <= 0 || !shadow_is_root(rid))
+                continue; /* frame sheets register
+                             in stream order */
             tc = dom_nodes[sn].child0;
             if (tc < 0 ||
                 !s_eq(dom_nodes[tc].tag, "#text") ||
@@ -70436,6 +70463,53 @@ static void web_parse(const u8 *s, int len)
                         web_autoclose_p();
                     dom_generic(name, s, p, tend,
                                 selfclose);
+                    if (s_eq(name, "button") &&
+                        g_web_cur_form >= 0) {
+                        /* RESIDUAL-S2: <button> in a form
+                           is a submit control unless
+                           type=button/reset (missing or
+                           invalid type submits, the HTML
+                           rule). No widget line: the
+                           button content lays out as
+                           authored; the tap default
+                           action submits. */
+                        static char btype[24];
+                        static char bname[WEB_FNAME_MAX];
+                        static char bval[WEB_FVAL_MAX];
+                        int q, fi;
+                        btype[0] = bname[0] = bval[0] = 0;
+                        web_attr(s, p, tend, "type",
+                                 btype,
+                                 (int)sizeof btype);
+                        for (q = 0; btype[q]; q++)
+                            btype[q] = (char)web_lower(
+                                (u8)btype[q]);
+                        if (!s_eq(btype, "button") &&
+                            !s_eq(btype, "reset")) {
+                            web_attr(s, p, tend, "name",
+                                     bname,
+                                     (int)sizeof bname);
+                            web_attr(s, p, tend, "value",
+                                     bval,
+                                     (int)sizeof bval);
+                            fi = web_field_add(
+                                g_web_cur_form, FT_SUBMIT,
+                                bname, bval);
+                            if (fi >= 0) {
+                                struct web_field *F =
+                                    &web_fields[fi];
+                                F->vis = st.vis;
+                                F->dis =
+                                    web_attr_present(
+                                        s, p, tend,
+                                        "disabled");
+                                F->nfiles = 0;
+                                F->multiple = 0;
+                                F->accept[0] = 0;
+                                web_field_css(fi, &st);
+                            }
+                        }
+                    }
                     web_push(name, &st);
                     {
                         /* CSS-S2: display:block makes an
@@ -74453,6 +74527,42 @@ int dom_host_scroll_y(void)
 {
     return g_web_scroll;
 }
+/* RESIDUAL-S2: is node below the viewport (with a
+   lookahead margin) for loading=lazy? 1 = below,
+   0 = in/above/near, -1 = geometry unknown */
+int dom_node_below_viewport(int n)
+{
+    int x, y, w, h, fx;
+    if (!dom_node_geom(n, &x, &y, &w, &h, &fx)) {
+        /* an unloaded iframe host owns no lines: its
+           line0 is where its content would start, so
+           the next line's top (or the page bottom)
+           approximates its position from below */
+        int l0;
+        if (n <= 0 || n >= g_dom_nnodes ||
+            dom_nodes[n].dead)
+            return -1;
+        l0 = dom_nodes[n].line0;
+        if (l0 < 0 || g_web_nlines <= 0)
+            return -1;
+        web_compute_tops();
+        y = l0 < g_web_nlines ? web_ltop[l0]
+                              : web_total_height();
+    }
+    return (y - g_web_scroll >
+            (WEB_BOT - WEB_TOP) + 256)
+               ? 1
+               : 0;
+}
+/* RESIDUAL-S2: repaint request (child scroll) */
+void dom_request_redraw(void)
+{
+    if (g_web_state == 1 && g_state == STATE_APP &&
+        app_at(g_app)->page == 25) {
+        draw_browser();
+        present();
+    }
+}
 int dom_host_scroll_to(int y)
 {
     int m = web_max_scroll();
@@ -74495,6 +74605,130 @@ int dom_prev_sib(int n)
     return -1;
 }
 
+/* RESIDUAL-S2: frame paint clip subset. A frame
+   host with a specified height clips its
+   subdocument's paint to the host rect, and the
+   child scroll offset shifts the paint inside it.
+   Layout space is still the content height (the
+   page flow does not shrink), lines clip
+   line-granularly, boxes truncate exactly, and
+   table/grid/float records clip by page-y
+   containment. Media/canvas paint is not clipped
+   (stated). */
+extern int iframe_scroll_of_host(int host, int *sx,
+                                 int *sy);
+struct frame_clip {
+    int host, cy0, cy1, sy, py0, py1;
+};
+static struct frame_clip g_fclip[FRAME_MAX];
+static int g_nfclip;
+static int g_line_clip[WEB_MAXLINES]; /* clip idx/-1 */
+static void frame_clip_build(void)
+{
+    int i, n;
+    g_nfclip = 0;
+    for (i = 0; i < g_web_nlines && i < WEB_MAXLINES;
+         i++)
+        g_line_clip[i] = -1;
+    if (g_frame_n <= 0)
+        return;
+    for (i = 0; i < g_frame_n; i++) {
+        int host = g_frame[i].host;
+        int x, y, w, h, fx, ch, sx = 0, sy = 0;
+        struct frame_clip *C;
+        if (host <= 0 || host >= g_dom_nnodes ||
+            dom_nodes[host].dead)
+            continue;
+        ch = dom_geom_px(host, "height");
+        if (ch <= 0)
+            continue; /* no specified height: no clip */
+        if (!dom_node_geom(host, &x, &y, &w, &h, &fx))
+            continue;
+        iframe_scroll_of_host(host, &sx, &sy);
+        C = &g_fclip[g_nfclip];
+        C->host = host;
+        C->cy0 = WEB_TOP - g_web_scroll + y;
+        C->cy1 = C->cy0 + ch;
+        C->sy = sy;
+        C->py0 = y;
+        /* content page range: the host line union */
+        C->py1 = y + (dom_nodes[host].line1 >=
+                              dom_nodes[host].line0 &&
+                          dom_nodes[host].line1 >= 0 &&
+                          dom_nodes[host].line1 <
+                              g_web_nlines
+                          ? web_ltop[dom_nodes[host]
+                                         .line1] +
+                                web_line_h(
+                                    &web_lines
+                                        [dom_nodes[host]
+                                             .line1]) -
+                                y
+                          : ch);
+        if (C->py1 < y + ch)
+            C->py1 = y + ch;
+        g_nfclip++;
+    }
+    if (!g_nfclip)
+        return;
+    /* line -> innermost clipped frame (later frame
+       registrations are the nested ones and win) */
+    for (n = 1; n < g_dom_nnodes; n++) {
+        int host, ci = -1, l;
+        if (dom_nodes[n].dead ||
+            dom_nodes[n].line0 < 0 ||
+            dom_nodes[n].line1 < dom_nodes[n].line0)
+            continue;
+        host = frame_of_node(n);
+        if (host < 0)
+            continue;
+        for (i = 0; i < g_nfclip; i++)
+            if (g_fclip[i].host == host)
+                ci = i;
+        if (ci < 0)
+            continue;
+        for (l = dom_nodes[n].line0;
+             l <= dom_nodes[n].line1 &&
+             l < WEB_MAXLINES;
+             l++)
+            g_line_clip[l] = ci;
+    }
+}
+static int frame_clip_for_line(int line)
+{
+    if (line < 0 || line >= WEB_MAXLINES)
+        return -1;
+    return g_line_clip[line];
+}
+static int frame_clip_for_page_y(int py)
+{
+    int i, ci = -1;
+    for (i = 0; i < g_nfclip; i++)
+        if (py >= g_fclip[i].py0 &&
+            py < g_fclip[i].py1)
+            ci = i;
+    return ci;
+}
+/* shift+truncate a screen rect by clip ci; returns
+   0 when nothing remains */
+static int frame_clip_rect(int ci, int *y, int *h)
+{
+    struct frame_clip *C;
+    if (ci < 0)
+        return 1;
+    C = &g_fclip[ci];
+    *y -= C->sy;
+    if (*y + *h <= C->cy0 || *y >= C->cy1)
+        return 0;
+    if (*y < C->cy0) {
+        *h -= C->cy0 - *y;
+        *y = C->cy0;
+    }
+    if (*y + *h > C->cy1)
+        *h = C->cy1 - *y;
+    return *h > 0;
+}
+
 /* CSS-S6: one box record's paint (background, then
    border), at its stored geometry plus its paint
    offset; a record inside a fixed subtree ignores
@@ -74513,6 +74747,9 @@ static void web_paint_box_rec(struct web_box *B)
          B->pdy;
     bh = web_ltop[B->l1] + web_line_h(&web_lines[B->l1]) +
          B->ebot - (web_ltop[B->l0] - B->etop);
+    if (!frame_clip_rect(frame_clip_for_line(B->l0),
+                         &by, &bh))
+        return; /* RESIDUAL-S2 frame clip */
     if (by + bh <= WEB_TOP || by >= WEB_BOT)
         return;
     if (B->vis)
@@ -74540,8 +74777,36 @@ static void web_paint_tblbox_rec(struct web_tblbox *B)
     int bx = WEB_MARGIN + B->x + B->pdx;
     int by = WEB_TOP - (B->fx ? 0 : g_web_scroll) + B->y +
              B->pdy;
+    int bh = B->h;
     if (B->w <= 0 || B->h <= 0)
         return;
+    if (!frame_clip_rect(frame_clip_for_page_y(B->y),
+                         &by, &bh))
+        return;
+    /* paint with the clipped height */
+    {
+        struct web_tblbox save = *B;
+        B->h = bh;
+        if (by + B->h > WEB_TOP && by < WEB_BOT &&
+            !B->vis) {
+            if (B->bg >= 0)
+                fill_rect_op(bx, by, B->w, B->h,
+                             (u32)B->bg, B->op);
+            if (B->bw > 0 && B->bc >= 0) {
+                u32 bc = (u32)B->bc;
+                fill_rect_op(bx, by, B->w, B->bw, bc,
+                             B->op);
+                fill_rect_op(bx, by + B->h - B->bw,
+                             B->w, B->bw, bc, B->op);
+                fill_rect_op(bx, by, B->bw, B->h, bc,
+                             B->op);
+                fill_rect_op(bx + B->w - B->bw, by,
+                             B->bw, B->h, bc, B->op);
+            }
+        }
+        *B = save;
+    }
+    return;
     if (by + B->h <= WEB_TOP || by >= WEB_BOT)
         return;
     if (B->vis)
@@ -74566,9 +74831,13 @@ static void web_paint_gridline_rec(struct web_gridline *G)
     int gx = WEB_MARGIN + G->x + G->pdx;
     int gy = WEB_TOP - (G->fx ? 0 : g_web_scroll) + G->y +
              G->pdy;
-    if (gy + G->h <= WEB_TOP || gy >= WEB_BOT)
+    int gh = G->h;
+    if (!frame_clip_rect(frame_clip_for_page_y(G->y),
+                         &gy, &gh))
         return;
-    fill_rect_op(gx, gy, G->w, G->h, (u32)G->color,
+    if (gy + gh <= WEB_TOP || gy >= WEB_BOT)
+        return;
+    fill_rect_op(gx, gy, G->w, gh, (u32)G->color,
                  G->op);
 }
 
@@ -74580,6 +74849,19 @@ static void web_paint_float_rec(struct web_float *F)
     int fx = WEB_MARGIN + F->x + F->pdx;
     int fy = WEB_TOP - (F->fx ? 0 : g_web_scroll) + F->y +
              F->pdy;
+    {
+        int fh = F->h;
+        if (!frame_clip_rect(
+                frame_clip_for_page_y(F->y), &fy, &fh))
+            return;
+        if (fh != F->h) {
+            /* clipped float: background subset only */
+            if (!F->vis && F->bg >= 0)
+                fill_rect_op(fx, fy, F->w, fh,
+                             (u32)F->bg, F->op);
+            return;
+        }
+    }
     if (fy + F->h <= WEB_TOP || fy >= WEB_BOT)
         return;
     if (F->vis)
@@ -82135,6 +82417,7 @@ pwa_page_area:
            under the text, then the floats, then the
            lines themselves */
         web_compute_tops();
+        frame_clip_build(); /* RESIDUAL-S2 */
         /* CSS-S6: paint in stacking groups (see
            web_paint_groups_build); the flow group alone
            reproduces the historical order exactly */
@@ -82257,6 +82540,18 @@ pwa_page_area:
                 y = WEB_TOP - (L->fx ? 0 : g_web_scroll) +
                     web_ltop[i] + L->pdy;
                 lx0 = WEB_MARGIN + L->xoff + L->pdx;
+                {
+                    /* RESIDUAL-S2: frame clip, line
+                       granular (a straddling line
+                       paints whole - stated) */
+                    int ci = frame_clip_for_line(i);
+                    if (ci >= 0) {
+                        y -= g_fclip[ci].sy;
+                        if (y + lh <= g_fclip[ci].cy0 ||
+                            y >= g_fclip[ci].cy1)
+                            continue;
+                    }
+                }
             /* CSS-S5: a visibility:hidden field or
                picture line keeps its space but paints
                nothing and registers no hits (text lines
@@ -84306,14 +84601,57 @@ static void web_hit(int tx, int ty)
                     int cnode = web_hits[i].node;
                     char idb[64], act[16];
                     int has_pop;
+                    /* RESIDUAL-S2: a hidden input never
+                       claims a tap (its line segment
+                       can overlap the submit button) */
+                    {
+                        int hfi = dom_node_field(cnode);
+                        if (hfi >= 0 &&
+                            web_fields[hfi].type ==
+                                FT_HIDDEN)
+                            continue;
+                    }
                     if (!a11y_tap_focus(cnode))
                         a11y_tap_blur(); /* A11Y-S1 */
-                    js_dom_click_at(
-                        cnode, tx, ty,
-                        input_click_detail());
-                    input_after_click(cnode, tx, ty);
-                    if (web_js_nav_pending())
-                        return;
+                    {
+                        int prevented = js_dom_click_at(
+                            cnode, tx, ty,
+                            input_click_detail());
+                        input_after_click(cnode, tx, ty);
+                        if (web_js_nav_pending())
+                            return;
+                        /* RESIDUAL-S2: a submit button's
+                           activation behavior - the tap
+                           (or a descendant of the button)
+                           submits its form unless the
+                           click was prevented */
+                        if (!prevented) {
+                            int bn = cnode, guard = 0;
+                            while (bn > 0 &&
+                                   guard++ < 32) {
+                                int fi =
+                                    dom_node_field(bn);
+                                if (fi >= 0 &&
+                                    web_fields[fi]
+                                            .type ==
+                                        FT_SUBMIT &&
+                                    s_eq(dom_nodes[bn]
+                                             .tag,
+                                         "button")) {
+                                    if (!web_fields[fi]
+                                             .dis)
+                                        web_submit_form(
+                                            fi);
+                                    draw_browser();
+                                    present();
+                                    return;
+                                }
+                                bn =
+                                    dom_nodes[bn]
+                                        .parent;
+                            }
+                        }
+                    }
                     /* POP-S1: popovertarget invoker */
                     has_pop =
                         dom_get_attr(cnode,

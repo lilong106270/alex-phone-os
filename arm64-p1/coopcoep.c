@@ -29,10 +29,15 @@
  * popups keeps the opener relationship, noopener /
  * noreferrer return null.  The sever decision uses
  * the opener page's policy and the target origin
- * only; the popup's own COOP is unknowable without
- * loading it (stated).  Top-level navigation severing
- * is report-only in effect here because opener is
- * always null in this browser (stated).
+ * only; RESIDUAL-S2: a cross-origin popup target's
+ * own COOP is probed with a header prefetch (the
+ * document still does not load, stated) and severs
+ * when the target itself is same-origin COOP.
+ * Top-level navigation severing executes in
+ * coop_page_begin: a cross-origin navigation where
+ * either document is COOP same-origin severs every
+ * live popup and reports before the state resets
+ * (the top opener itself is always null here).
  *
  * Stated subset: first header wins when a policy
  * header repeats; invalid values fall back to
@@ -40,8 +45,12 @@
  * host labels (no public-suffix list); credentialless
  * omits cookies on cross-origin no-cors fetch, iframe
  * documents, worker scripts and the ui.c subresource
- * paths, but CORP still enforces under it; caps 4
- * report endpoints, 16 queued reports, 8 popups.
+ * paths; RESIDUAL-S2: credentialless exempts CORP
+ * (cookies are what it omits), @font-face loads are
+ * fetched and gated like other subresources (the
+ * font bytes are not used - no webfont rendering);
+ * caps 4 report endpoints, 16 queued reports,
+ * 8 popups, 8 queued fonts.
  * Per-page state lives in g_coop, which joins the
  * TAB-S2 live-page blob via coop_live_table. */
 #include <stddef.h>
@@ -54,6 +63,7 @@
 #include "fetchmeta.h" /* FETCHMETA-S1 */
 
 extern void js_host_marker(const char *text);
+extern void ui_ck_suppress_set(int v);
 extern int sw_host_resolve(const char *base,
                            const char *ref, char *out,
                            int cap);
@@ -322,6 +332,14 @@ static struct {
     JSContext *js_ctx;
     JSValue glob;
     struct coop_popup popups[COOP_MAX_POPUPS];
+    /* RESIDUAL-S2: @font-face loads queued at CSS
+       parse time, fetched + gated on the tick (the
+       parser cannot fetch mid-document) */
+    struct {
+        char url[384];
+        int done;
+    } fonts[8];
+    int nfonts;
 } g_coop;
 
 static const char *coop_name(int v)
@@ -501,10 +519,109 @@ static void parse_report_to(const char *val)
         endpoint_add(group, url);
 }
 
+/* RESIDUAL-S2: COOP navigation severing. Runs at the
+   top of coop_page_begin while the previous page's
+   state (popups, endpoints) is still live: a
+   cross-origin top-level navigation severs the
+   opener relationship when either document carries
+   COOP same-origin (same-origin-allow-popups on the
+   previous page keeps it unless the new document is
+   itself same-origin). The report cannot POST here
+   (the document body buffer is still being read), so
+   it rides a carry slot sent on the next tick. */
+static struct {
+    int pending;
+    char endpoint_url[512];
+    char page_url[512];
+    char blocked[384];
+    char disposition[12];
+} g_nav_report;
+static void coop_nav_sever(const char *url,
+                           const char *hdrs, int hlen)
+{
+    struct url_parts nu;
+    char val[512], tok[64], rt[64], buf[768];
+    int new_coop = COOP_UNSAFE_NONE;
+    int new_ro = COOP_UNSAFE_NONE;
+    int sever, report_only, i;
+    const char *ep_name = 0;
+    if (!g_coop.page_url[0] || !url || !url[0])
+        return;
+    url_parse(url, &nu);
+    if (nu.opaque ||
+        same_origin_parts(&nu, &g_coop.page))
+        return;
+    if (hdr_get(hdrs, hlen,
+                "cross-origin-opener-policy",
+                val, (int)sizeof val) >= 0) {
+        policy_value(val, tok, (int)sizeof tok, rt,
+                     (int)sizeof rt);
+        new_coop = parse_coop(tok);
+    }
+    if (hdr_get(hdrs, hlen,
+                "cross-origin-opener-policy-report-only",
+                val, (int)sizeof val) >= 0) {
+        policy_value(val, tok, (int)sizeof tok, rt,
+                     (int)sizeof rt);
+        new_ro = parse_coop(tok);
+    }
+    sever = g_coop.coop == COOP_SAME_ORIGIN ||
+            new_coop == COOP_SAME_ORIGIN;
+    report_only = !sever &&
+                  (g_coop.coop_ro == COOP_SAME_ORIGIN ||
+                   new_ro == COOP_SAME_ORIGIN);
+    if (!sever && !report_only)
+        return;
+    if (sever) {
+        for (i = 0; i < COOP_MAX_POPUPS; i++)
+            if (g_coop.popups[i].used)
+                g_coop.popups[i].severed = 1;
+        snprintf(buf, sizeof buf,
+                 "COOP nav-severed from=%s to=%s "
+                 "prev-coop=%s new-coop=%s",
+                 g_coop.page_url, url,
+                 coop_name(g_coop.coop),
+                 coop_name(new_coop));
+        ep_name = g_coop.coop_report_to;
+    } else {
+        snprintf(buf, sizeof buf,
+                 "COOP nav-report from=%s to=%s",
+                 g_coop.page_url, url);
+        ep_name = g_coop.coop_ro_report_to;
+    }
+    js_host_marker(buf);
+    if (ep_name && ep_name[0]) {
+        for (i = 0; i < g_coop.nendpoints; i++) {
+            if (!ci_eq(g_coop.endpoints[i].name,
+                       ep_name))
+                continue;
+            if (sw_host_resolve(
+                    g_coop.page_url,
+                    g_coop.endpoints[i].url,
+                    g_nav_report.endpoint_url,
+                    (int)sizeof
+                        g_nav_report.endpoint_url) != 0)
+                return;
+            scopy(g_nav_report.page_url,
+                  g_coop.page_url,
+                  (int)sizeof g_nav_report.page_url);
+            scopy(g_nav_report.blocked, url,
+                  (int)sizeof g_nav_report.blocked);
+            scopy(g_nav_report.disposition,
+                  sever ? "enforce" : "report",
+                  (int)sizeof
+                      g_nav_report.disposition);
+            g_nav_report.pending = 1;
+            return;
+        }
+    }
+}
+
 void coop_page_begin(const char *url, const char *hdrs,
                      int hlen)
 {
     char val[1024], tok[64];
+    coop_nav_sever(url, hdrs, hlen);
     memset(&g_coop, 0, sizeof g_coop);
     scopy(g_coop.page_url, url,
           (int)sizeof g_coop.page_url);
@@ -701,9 +818,124 @@ static void send_report(struct coop_report *r)
     fm_disarm();
     if (out_body) free(out_body);
 }
+/* RESIDUAL-S2: @font-face load gate. The CSS parser
+   queues the resolved URL; the tick fetches it
+   (no-cors shape, credentialless cookie omission)
+   and runs the same CORP/COEP gate as other
+   subresources. Font bytes are discarded - this
+   engine renders no webfonts (stated), but the load
+   and its gate are real. */
+void coop_font_queue(const char *url)
+{
+    int i;
+    if (!url || !url[0])
+        return;
+    for (i = 0; i < g_coop.nfonts; i++)
+        if (ci_eq(g_coop.fonts[i].url, url))
+            return;
+    if (g_coop.nfonts >= 8)
+        return;
+    scopy(g_coop.fonts[g_coop.nfonts].url, url, 384);
+    g_coop.fonts[g_coop.nfonts].done = 0;
+    g_coop.nfonts++;
+}
+static void coop_font_fetch(int i)
+{
+    char *url = g_coop.fonts[i].url;
+    char hdrs[2048], final_url[512], buf[640];
+    char *body = 0;
+    int status = 0, hlen = 0, blen = 0, rc, ok;
+    g_coop.fonts[i].done = 1;
+    ui_ck_suppress_set(coop_credentialless() &&
+                       coop_url_cross_origin(url));
+    {
+        struct fm_ctx fctx;
+        fm_ctx_init(&fctx, g_coop.page_url,
+                    fm_page_policy(), "no-cors",
+                    "font", 0);
+        fm_arm(&fctx);
+    }
+    rc = sw_host_net_fetch(url, "GET", 0, 0, 0, 0,
+                           &status, hdrs,
+                           (int)sizeof hdrs, &hlen,
+                           &body, &blen, final_url,
+                           (int)sizeof final_url);
+    fm_disarm();
+    ui_ck_suppress_set(0);
+    if (rc != 0 || status < 200 || status >= 400) {
+        snprintf(buf, sizeof buf,
+                 "COOPCOEP font fetch-failed url=%s "
+                 "status=%d", url, status);
+        js_host_marker(buf);
+        free(body);
+        return;
+    }
+    ok = coop_subresource_allow(
+        "font", final_url[0] ? final_url : url,
+        hdrs, hlen);
+    snprintf(buf, sizeof buf,
+             "COOPCOEP font %s url=%s status=%d",
+             ok ? "allowed" : "blocked", url, status);
+    js_host_marker(buf);
+    free(body);
+}
+static void coop_nav_report_send(void)
+{
+    char body[2048], e_page[700], e_blocked[700];
+    char hdrs[64], final_url[512], buf[160];
+    char *out_body = 0;
+    int status = 0, hlen = 0, out_len = 0;
+    if (!g_nav_report.pending)
+        return;
+    g_nav_report.pending = 0;
+    json_escape(e_page, (int)sizeof e_page,
+                g_nav_report.page_url);
+    json_escape(e_blocked, (int)sizeof e_blocked,
+                g_nav_report.blocked);
+    snprintf(body, sizeof body,
+             "[{\"type\":\"coop\",\"age\":0,"
+             "\"url\":\"%s\","
+             "\"user_agent\":\"Mozilla/5.0 "
+             "(compatible; AlexPhoneOS/1.0; "
+             "ARM64) AlexBrowser/1.0\","
+             "\"body\":{\"disposition\":\"%s\","
+             "\"effectivePolicy\":\"same-origin\","
+             "\"previousResponseURL\":\"%s\","
+             "\"nextResponseURL\":\"%s\","
+             "\"property\":\"navigation\"}}]",
+             e_page, g_nav_report.disposition,
+             e_page, e_blocked);
+    {
+        struct fm_ctx fctx;
+        fm_ctx_init(&fctx, g_nav_report.page_url,
+                    fm_page_policy(), "no-cors",
+                    "empty", 0);
+        fm_arm(&fctx);
+    }
+    if (sw_host_net_fetch(g_nav_report.endpoint_url,
+                          "POST", 0, body,
+                          (int)strlen(body),
+                          "application/reports+json",
+                          &status, hdrs,
+                          (int)sizeof hdrs, &hlen,
+                          &out_body, &out_len,
+                          final_url,
+                          (int)sizeof final_url) == 0) {
+        snprintf(buf, sizeof buf,
+                 "COOPCOEP report-sent type=coop "
+                 "status=%d", status);
+        js_host_marker(buf);
+    }
+    fm_disarm();
+    free(out_body);
+}
 void coop_tick(void)
 {
     int i;
+    coop_nav_report_send();
+    for (i = 0; i < g_coop.nfonts; i++)
+        if (!g_coop.fonts[i].done)
+            coop_font_fetch(i);
     for (i = 0; i < g_coop.nreports; i++)
         if (!g_coop.reports[i].sent)
             send_report(&g_coop.reports[i]);
@@ -763,6 +995,16 @@ int coop_subresource_allow(const char *kind,
         return 1;
     corp = corp_of(hdrs, hlen);
     permits = corp_permits(corp, &u);
+    if (permits == 0 &&
+        g_coop.coep == COEP_CREDENTIALLESS) {
+        /* RESIDUAL-S2: credentialless exempts CORP -
+           the load rides without cookies instead */
+        snprintf(buf, sizeof buf,
+                 "COEP credentialless corp-exempt "
+                 "kind=%s url=%s", kind, url);
+        js_host_marker(buf);
+        return 1;
+    }
     if (permits == 0) {
         /* CORP enforces on its own, COEP or not */
         snprintf(buf, sizeof buf,
@@ -830,6 +1072,16 @@ int coop_frame_allow(const char *url, const char *hdrs,
     }
     corp = corp_of(hdrs, hlen);
     permits = corp_permits(corp, &u);
+    if (permits == 0 &&
+        g_coop.coep == COEP_CREDENTIALLESS) {
+        /* RESIDUAL-S2: credentialless frame loads
+           without cookies; CORP does not block it */
+        snprintf(buf, sizeof buf,
+                 "COEP credentialless corp-exempt "
+                 "kind=iframe url=%s", url);
+        js_host_marker(buf);
+        permits = 1;
+    }
     if (permits == 0) {
         snprintf(buf, sizeof buf,
                  "CORP blocked kind=iframe url=%s",
@@ -873,6 +1125,7 @@ int coop_frame_allow(const char *url, const char *hdrs,
 }
 
 /* ---------- JS surface: window.open proxy ---------- */
+static int coop_probe_target_coop(const char *url);
 static JSValue security_error(JSContext *ctx,
                               const char *msg)
 {
@@ -961,6 +1214,19 @@ static JSValue pop_href_set(JSContext *ctx,
                  "(document not loaded, stated)",
                  P->url);
         js_host_marker(buf);
+        /* RESIDUAL-S2: navigating the popup to a
+           cross-origin COOP same-origin document
+           severs the opener relationship */
+        if (coop_url_cross_origin(P->url) &&
+            (g_coop.coop == COOP_SAME_ORIGIN ||
+             coop_probe_target_coop(P->url) ==
+                 COOP_SAME_ORIGIN)) {
+            P->severed = 1;
+            snprintf(buf, sizeof buf,
+                     "COOP severed-by-navigation "
+                     "url=%s", P->url);
+            js_host_marker(buf);
+        }
         JS_FreeCString(ctx, s);
     }
     return JS_UNDEFINED;
@@ -1069,6 +1335,52 @@ static JSValue build_popup(JSContext *ctx, int idx)
     return obj;
 }
 
+/* RESIDUAL-S2: probe a cross-origin popup target's
+   own COOP with a header prefetch (body discarded,
+   document not loaded - stated). Returns the COOP_*
+   value, or -1 when the probe failed (the opener
+   policy alone then decides, as before). */
+static int coop_probe_target_coop(const char *url)
+{
+    char hdrs[2048], final_url[512], val[512];
+    char tok[64], rt[64], buf[640];
+    char *body = 0;
+    int status = 0, hlen = 0, blen = 0, rc;
+    int target = COOP_UNSAFE_NONE;
+    {
+        struct fm_ctx fctx;
+        fm_ctx_init(&fctx, g_coop.page_url,
+                    fm_page_policy(), "no-cors",
+                    "empty", 0);
+        fm_arm(&fctx);
+    }
+    rc = sw_host_net_fetch(url, "GET", 0, 0, 0, 0,
+                           &status, hdrs,
+                           (int)sizeof hdrs, &hlen,
+                           &body, &blen, final_url,
+                           (int)sizeof final_url);
+    fm_disarm();
+    free(body);
+    if (rc != 0 || status < 200 || status >= 400) {
+        snprintf(buf, sizeof buf,
+                 "COOP probe-failed url=%s status=%d",
+                 url, status);
+        js_host_marker(buf);
+        return -1;
+    }
+    if (hdr_get(hdrs, hlen,
+                "cross-origin-opener-policy",
+                val, (int)sizeof val) >= 0) {
+        policy_value(val, tok, (int)sizeof tok, rt,
+                     (int)sizeof rt);
+        target = parse_coop(tok);
+    }
+    snprintf(buf, sizeof buf,
+             "COOP probe url=%s target-coop=%s",
+             url, coop_name(target));
+    js_host_marker(buf);
+    return target;
+}
 static JSValue coop_open(JSContext *ctx,
                          JSValueConst t, int argc,
                          JSValueConst *argv)
@@ -1076,6 +1388,7 @@ static JSValue coop_open(JSContext *ctx,
     char url[512], name[64], features[256];
     const char *s;
     int i, idx = -1, noopener = 0, xo, severed = 0;
+    int target_coop = -1;
     struct coop_popup *P;
     char buf[768];
     (void)t;
@@ -1144,6 +1457,8 @@ static JSValue coop_open(JSContext *ctx,
             scopy(url, abs, (int)sizeof url);
     }
     xo = url[0] && coop_url_cross_origin(url);
+    if (xo && !noopener)
+        target_coop = coop_probe_target_coop(url);
     /* named-window reuse */
     if (!ci_eq(name, "_blank")) {
         for (i = 0; i < COOP_MAX_POPUPS; i++) {
@@ -1153,6 +1468,10 @@ static JSValue coop_open(JSContext *ctx,
                 if (url[0])
                     scopy(P->url, url,
                           (int)sizeof P->url);
+                if (xo &&
+                    (g_coop.coop == COOP_SAME_ORIGIN ||
+                     target_coop == COOP_SAME_ORIGIN))
+                    P->severed = 1;
                 snprintf(buf, sizeof buf,
                          "COOP open-reuse name=%s "
                          "url=%s", name, P->url);
@@ -1187,6 +1506,9 @@ static JSValue coop_open(JSContext *ctx,
         severed = 1;
     else if (xo && g_coop.coop == COOP_SAME_ORIGIN)
         severed = 1;
+    else if (xo && target_coop == COOP_SAME_ORIGIN)
+        severed = 1; /* target's own COOP severs,
+                        allow-popups included */
     P->severed = severed;
     build_popup(ctx, idx);
     snprintf(buf, sizeof buf,
@@ -1200,6 +1522,14 @@ static JSValue coop_open(JSContext *ctx,
                       "window.open");
         snprintf(buf, sizeof buf,
                  "COOP severed url=%s", url);
+        js_host_marker(buf);
+    } else if (xo &&
+               target_coop == COOP_SAME_ORIGIN) {
+        record_report("coop", g_coop.coop_report_to,
+                      url, "enforce", "same-origin",
+                      "window.open");
+        snprintf(buf, sizeof buf,
+                 "COOP severed-by-target url=%s", url);
         js_host_marker(buf);
     } else if (xo &&
                g_coop.coop_ro == COOP_SAME_ORIGIN) {

@@ -52253,6 +52253,482 @@ main().catch(function (e) {
 </body></html>
 """
 
+# RESIDUAL-S2 fixture pages (COOPCOEP/IFRAME residual
+# closure): font/SW gates, target-COOP probe, nav
+# severing, credentialless CORP exemption, SAB
+# prototype, Atomics.wait blocking; style isolation,
+# nested frames, child timer/fetch context, lazy,
+# referrerpolicy/allow, button submit, clip/scroll.
+XISO2_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>XISO Residual</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #log { font-size: 28px; }
+  @font-face { font-family: F1;
+    src: url(http://localhost:8130/xiso-font.woff2); }
+  @font-face { font-family: F2;
+    src: url(http://localhost:8130/xiso-font-corp.woff2); }
+  @font-face { font-family: F3;
+    src: url(http://localhost:8130/xiso-font-acao.woff2); }
+  @font-face { font-family: F4;
+    src: url(/xiso-font.woff2); }
+</style></head><body>
+<h1>XISO Residual</h1><div id="ok"></div>
+<div id="log">log</div>
+<script>
+function leg(name, ok, detail) {
+  console.log("XISO2 " + name + "=" + (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var ok = true;
+ok = leg("isolated",
+  window.crossOriginIsolated === true) && ok;
+try {
+  var sab = new SharedArrayBuffer(16);
+  var ia = new Int32Array(sab);
+  ia[0] = 5; ia[1] = 6;
+  var sl = sab.slice(4, 8);
+  var protoOk =
+    sab instanceof SharedArrayBuffer &&
+    !(sab instanceof ArrayBuffer) &&
+    Object.getPrototypeOf(SharedArrayBuffer.prototype) ===
+      Object.prototype &&
+    sab.byteLength === 16 &&
+    sab.maxByteLength === 16 &&
+    sab.growable === false &&
+    Object.prototype.toString.call(sab) ===
+      "[object SharedArrayBuffer]" &&
+    sl instanceof SharedArrayBuffer &&
+    sl.byteLength === 4 &&
+    new Int32Array(sl)[0] === 6 &&
+    typeof sab.transfer === "undefined";
+  ok = leg("sab-proto", protoOk,
+    Object.prototype.toString.call(sab)) && ok;
+  var t0 = Date.now();
+  var r = Atomics.wait(ia, 0, 5, 60);
+  var el = Date.now() - t0;
+  ok = leg("atomics-wait-block",
+    r === "timed-out" && el >= 40,
+    r + " elapsed=" + el) && ok;
+} catch (e) {
+  ok = leg("sab-proto", false, "" + e) && ok;
+}
+var chain = Promise.resolve();
+chain = chain.then(function () {
+  return navigator.serviceWorker.register(
+    "/xiso-sw2.js", { scope: "/" });
+}).then(function (reg) {
+  ok = leg("sw-register", !!reg) && ok;
+  return reg.update().then(function () {
+    ok = leg("sw-update", true) && ok;
+    return reg.unregister();
+  });
+}).catch(function (e) {
+  ok = leg("sw-register", false, "" + e) && ok;
+});
+chain.then(function () {
+  setTimeout(function () {
+    if (ok) document.getElementById("ok").className = "good";
+    document.getElementById("log").textContent = "xiso2 done";
+    console.log("XISO2 done=" + (ok ? "ok" : "FAIL"));
+  }, 800);
+});
+</script></body></html>
+"""
+XISO3_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>XISO Target</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+</style></head><body>
+<h1>XISO Target</h1><div id="ok"></div>
+<script>
+function leg(name, ok, detail) {
+  console.log("XISO3 " + name + "=" + (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var X = "http://localhost:8130";
+var ok = true;
+var p1 = window.open(X + "/xiso-child.html", "_blank");
+ok = leg("plain-kept", !!p1 && p1.opener === window) && ok;
+var p2 = window.open(X + "/xiso-child-coop.html", "_blank");
+ok = leg("target-coop-severed",
+  !!p2 && p2.opener === null) && ok;
+var p3 = window.open(X + "/xiso-child.html", "_blank");
+var keptBefore = !!p3 && p3.opener === window;
+if (p3) p3.location.href = X + "/xiso-child-coop.html";
+ok = leg("nav-target-severed",
+  keptBefore && p3.opener === null) && ok;
+if (ok) document.getElementById("ok").className = "good";
+console.log("XISO3 done=" + (ok ? "ok" : "FAIL"));
+</script></body></html>
+"""
+XISO3B_PAGE = XISO3_PAGE.replace("XISO Target",
+                                 "XISO Target AllowPop")
+XISO_NAV_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>XISO Nav</title></head><body>
+<h1>XISO Nav</h1>
+<script>
+console.log("XISONAV opener-null=" +
+  (window.opener === null ? "ok" : "FAIL"));
+console.log("XISONAV done=ok");
+</script></body></html>
+"""
+XISO_CRED2_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>XISO Cred2</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  img { width: 40px; height: 40px; }
+  iframe { display: block; width: 600px; height: 90px; }
+</style></head><body>
+<h1>XISO Cred2</h1><div id="ok"></div>
+<img src="http://localhost:8130/xiso-img-corp-so.png">
+<iframe id="fr"
+  src="http://localhost:8130/xiso-child-corp-so.html">
+</iframe>
+<script>
+function leg(name, ok, detail) {
+  console.log("XISOC2 " + name + "=" + (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+var X = "http://localhost:8130";
+var ok = true;
+var frameMsg = false;
+window.addEventListener("message", function (e) {
+  if (e.data && e.data.type === "corp-so-hello")
+    frameMsg = true;
+});
+ok = leg("isolated",
+  window.crossOriginIsolated === true) && ok;
+fetch(X + "/xiso-fetch-corp-so", { mode: "no-cors" })
+  .then(function (r) {
+    ok = leg("fetch-corp-exempt",
+             r.type === "opaque", r.type) && ok;
+  }, function (e) {
+    ok = leg("fetch-corp-exempt", false,
+             "" + (e && e.name)) && ok;
+  })
+  .then(function () {
+    return new Promise(function (res) {
+      setTimeout(res, 900);
+    });
+  })
+  .then(function () {
+    ok = leg("frame-corp-exempt", frameMsg) && ok;
+    if (ok) document.getElementById("ok").className = "good";
+    console.log("XISOC2 done=" + (ok ? "ok" : "FAIL"));
+  });
+</script></body></html>
+"""
+XISO_CHILD_CORPSO_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>XISO Child CorpSO</title></head><body>
+<p>corp-so child</p>
+<script>
+parent.postMessage({ type: "corp-so-hello" }, "*");
+</script></body></html>
+"""
+IFRAME2_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Residual</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; }
+  iframe { display: block; width: 640px; height: 120px;
+           margin: 0; padding: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  .iso { color: rgb(255, 0, 0); }
+  .ponly { color: rgb(0, 180, 0); }
+</style></head><body>
+<h1>IFRAME Residual</h1>
+<div id="piso" class="iso">parent iso</div>
+<div id="pconly" class="conly">parent conly</div>
+<iframe id="iso" srcdoc="&lt;style&gt;.iso{color:rgb(0,0,255)} .conly{color:rgb(180,0,180)}&lt;/style&gt;&lt;div id='ciso' class='iso'&gt;child iso&lt;/div&gt;&lt;div id='cponly' class='ponly'&gt;child ponly&lt;/div&gt;&lt;div id='cconly' class='conly'&gt;child conly&lt;/div&gt;"></iframe>
+<iframe id="nest" src="/iframe-nest.html"></iframe>
+<iframe id="ctx"
+  src="http://localhost:8130/iframe-ctx.html"></iframe>
+<iframe id="pp" allow="camera 'none'; geolocation"
+  src="/iframe-pp.html"></iframe>
+<iframe id="ref" referrerpolicy="no-referrer"
+  src="/iframe-ref.html"></iframe>
+<iframe id="refo" referrerpolicy="origin"
+  src="/iframe-ref.html"></iframe>
+<div id="ok"></div><div id="log">log</div>
+<script>
+function leg(name, ok, detail) {
+  console.log("IFRAME2 " + name + "=" +
+              (ok ? "ok" : "FAIL") +
+              (detail ? " " + detail : ""));
+  return ok;
+}
+function $(id) { return document.getElementById(id); }
+var ok = true;
+var got = {};
+window.addEventListener("message", function (e) {
+  var d = e.data || {};
+  if (d.type) got[d.type] = d;
+});
+function col(el) {
+  try { return getComputedStyle(el).color; }
+  catch (e) { return "" + e; }
+}
+var tries = 0;
+var iv = setInterval(function () {
+  tries++;
+  var nestWin = $("nest").contentWindow;
+  var ready = got["ctx-timer"] && got["nest-relay"] &&
+    nestWin && nestWin.length === 1 &&
+    $("pp").contentWindow.__pp &&
+    $("ref").contentWindow.__ref !== undefined &&
+    $("refo").contentWindow.__ref !== undefined;
+  if (!ready && tries <= 50) return;
+  clearInterval(iv);
+  var isoDoc = $("iso").contentDocument;
+  var pc = col($("piso"));
+  var cc = isoDoc ? col(isoDoc.getElementById("ciso")) : "";
+  var cp = isoDoc ? col(isoDoc.getElementById("cponly")) : "";
+  var pco = col($("pconly"));
+  ok = leg("style-iso",
+    pc.indexOf("255") >= 0 && cc.indexOf("255") >= 0 &&
+    cc !== pc && cp.indexOf("180") < 0 &&
+    pco.indexOf("180") < 0,
+    pc + "|" + cc + "|" + cp + "|" + pco) && ok;
+  var nest2Win = nestWin && nestWin.frames[0];
+  ok = leg("nested",
+    !!nest2Win && nestWin.length === 1 &&
+    nest2Win.parent === nestWin &&
+    nest2Win.top === nestWin.parent &&
+    nestWin.top === nestWin.parent &&
+    window.length === 6 &&
+    got["nest-relay"] &&
+    got["nest-relay"].plen === 1 &&
+    got["nest-relay"].pIsTop === false,
+    "len=" + window.length + " nest=" +
+    (nestWin && nestWin.length) + " relay=" +
+    JSON.stringify(got["nest-relay"])) && ok;
+  ok = leg("ctx-timer",
+    !!got["ctx-timer"] &&
+    got["ctx-timer"].body.indexOf(
+      "host=localhost:8130") >= 0 &&
+    got["ctx-timer"].body.indexOf(
+      "referer=http://localhost:8130/iframe-ctx.html") >= 0,
+    got["ctx-timer"] && got["ctx-timer"].body) && ok;
+  var pp = $("pp").contentWindow.__pp;
+  ok = leg("allow-pp",
+    !!pp && pp[0] === false && pp[1] === true,
+    JSON.stringify(pp)) && ok;
+  ok = leg("referrerpolicy",
+    $("ref").contentWindow.__ref === "" &&
+    $("refo").contentWindow.__ref ===
+      "http://127.0.0.1:8130/",
+    JSON.stringify($("ref").contentWindow.__ref) +
+    "|" +
+    JSON.stringify($("refo").contentWindow.__ref)) && ok;
+  var ctxWin = $("ctx").contentWindow;
+  ctxWin.fetch("http://localhost:8130/origin-echo")
+    .then(function (r) { return r.text(); })
+    .then(function (t) {
+      ok = leg("ctx-fetch",
+        t.indexOf("host=localhost:8130") >= 0 &&
+        t.indexOf(
+          "referer=http://localhost:8130/iframe-ctx.html")
+          >= 0,
+        t) && ok;
+      return new Promise(function (res) {
+        ctxWin.setTimeout(function () {
+          fetch("/origin-echo")
+            .then(function (r) { return r.text(); })
+            .then(function (t2) { res(t2); },
+                  function (e) { res("ERR " + e); });
+        }, 30);
+      });
+    })
+    .then(function (t2) {
+      ok = leg("ctx-settimeout",
+        t2.indexOf("host=localhost:8130") >= 0 &&
+        t2.indexOf(
+          "referer=http://localhost:8130/iframe-ctx.html")
+          >= 0,
+        t2) && ok;
+      if (ok) $("ok").className = "good";
+      $("log").textContent = "iframe2 done";
+      console.log("IFRAME2 done=" + (ok ? "ok" : "FAIL"));
+    })
+    .catch(function (e) {
+      ok = leg("ctx-fetch", false, "" + e) && ok;
+      console.log("IFRAME2 done=FAIL");
+    });
+}, 200);
+</script></body></html>
+"""
+IFRAME_NEST_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Nest</title></head><body>
+<p>nest level 1</p>
+<iframe id="nest2" src="/iframe-nest2.html"
+  style="display:block;width:500px;height:80px"></iframe>
+<script>
+window.addEventListener("message", function (e) {
+  var d = e.data || {};
+  if (d.type === "nest2-hello")
+    parent.postMessage({ type: "nest-relay",
+      plen: d.plen, pIsTop: d.pIsTop }, "*");
+});
+</script></body></html>
+"""
+IFRAME_NEST2_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Nest2</title></head><body>
+<p>nest level 2</p>
+<script>
+parent.postMessage({ type: "nest2-hello",
+  plen: parent.length,
+  pIsTop: parent === top }, "*");
+</script></body></html>
+"""
+IFRAME_CTX_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Ctx</title></head><body>
+<p>ctx child</p>
+<script>
+setTimeout(function () {
+  fetch("/origin-echo")
+    .then(function (r) { return r.text(); })
+    .then(function (t) {
+      parent.postMessage({ type: "ctx-timer",
+        body: t }, "*");
+    }, function (e) {
+      parent.postMessage({ type: "ctx-timer",
+        body: "ERR " + e }, "*");
+    });
+}, 50);
+</script></body></html>
+"""
+IFRAME_PP_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME PP</title></head><body>
+<p>pp child</p>
+<script>
+window.__pp = [
+  document.permissionsPolicy.allowsFeature("camera"),
+  document.permissionsPolicy.allowsFeature("geolocation")
+];
+</script></body></html>
+"""
+IFRAME_REF_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Ref</title></head><body>
+<p>ref child</p>
+<script>
+window.__ref = document.referrer;
+</script></body></html>
+"""
+IFRAME3_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Residual3</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  h1 { font-size: 36px; height: 50px; margin: 0; }
+  iframe { display: block; width: 640px; margin: 0;
+           padding: 0; }
+  #ok { width: 200px; height: 60px;
+        background-color: rgb(200, 0, 0); }
+  #ok.good { background-color: rgb(0, 200, 0); }
+  #scrollbtn { display: block; width: 640px;
+    height: 110px; font-size: 34px;
+    background-color: rgb(230, 140, 0);
+    color: rgb(255,255,255); }
+  #spacer { height: 2600px; }
+</style></head><body>
+<h1>IFRAME Residual3</h1>
+<iframe id="clip" src="/iframe-clip.html"
+  style="height:120px"></iframe>
+<button id="scrollbtn">Scroll child</button>
+<iframe id="btn" sandbox="allow-same-origin allow-forms"
+  style="height:170px"
+  srcdoc="&lt;form action='/iframe-child.html' method='get'&gt;&lt;input type='hidden' name='q' value='btn'&gt;&lt;button type='submit' style='display:block;width:520px;height:110px;background-color:rgb(0,180,180);font-size:34px'&gt;SEND BTN&lt;/button&gt;&lt;/form&gt;"></iframe>
+<iframe id="btnno"
+  sandbox="allow-same-origin allow-forms allow-scripts"
+  style="height:170px"
+  srcdoc="&lt;form action='/iframe-child.html' method='get'&gt;&lt;input type='hidden' name='q' value='nope'&gt;&lt;button type='button' onclick='parent.postMessage({type:&quot;btn-nope&quot;},&quot;*&quot;)' style='display:block;width:520px;height:110px;background-color:rgb(180,0,180);font-size:34px'&gt;NO SEND&lt;/button&gt;&lt;/form&gt;"></iframe>
+<div id="spacer"></div>
+<iframe id="lazy" loading="lazy" src="/iframe-lazy.html"
+  style="height:120px"></iframe>
+<div id="ok"></div><div id="log">log</div>
+<script>
+var lazyMsg = false;
+window.addEventListener("message", function (e) {
+  var d = e.data || {};
+  if (d.type === "lazy-hello") lazyMsg = true;
+  if (d.type === "btn-nope")
+    console.log("IFRAME3 button-type=ok");
+});
+document.getElementById("scrollbtn")
+  .addEventListener("click", function () {
+    document.getElementById("clip")
+      .contentWindow.scrollTo(0, 220);
+    console.log("IFRAME3 scrolled=ok");
+  });
+setTimeout(function () {
+  var doc = document.getElementById("lazy")
+    .contentDocument;
+  var title = doc ? doc.title : "null";
+  console.log("IFRAME3 lazy-deferred=" +
+    (!lazyMsg && title !== "IFRAME Lazy"
+       ? "ok" : "FAIL") + " title=" + title);
+}, 1000);
+var iv = setInterval(function () {
+  if (lazyMsg) {
+    clearInterval(iv);
+    document.getElementById("ok").className = "good";
+    console.log("IFRAME3 lazy-loaded=ok");
+    console.log("IFRAME3 done=ok");
+  }
+}, 200);
+console.log("IFRAME3 ready=ok");
+</script></body></html>
+"""
+IFRAME_CLIP_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Clip</title>
+<style>
+  body { margin: 0; }
+  .red { width: 600px; height: 200px;
+         background-color: rgb(220, 30, 30); }
+  .blue { width: 600px; height: 200px;
+          background-color: rgb(30, 30, 220); }
+</style></head><body>
+<div class="red">RED</div>
+<div class="blue">BLUE</div>
+</body></html>
+"""
+IFRAME_LAZY_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>IFRAME Lazy</title></head><body>
+<p>lazy child</p>
+<script>
+parent.postMessage({ type: "lazy-hello" }, "*");
+</script></body></html>
+"""
+
 ROUTE_HEADERS = {
     "/permpol.html": [
         ("Permissions-Policy",
@@ -52348,6 +52824,39 @@ ROUTE_HEADERS = {
     "/xiso-child-corp.html": [
         ("Cross-Origin-Resource-Policy",
          "cross-origin"),
+    ],
+    # RESIDUAL-S2
+    "/xiso2.html": [
+        ("Cross-Origin-Opener-Policy",
+         'same-origin; report-to="xiso"'),
+        ("Cross-Origin-Embedder-Policy",
+         'require-corp; report-to="xiso"'),
+        ("Reporting-Endpoints",
+         'xiso="/xiso-report"'),
+    ],
+    "/xiso3b.html": [
+        ("Cross-Origin-Opener-Policy",
+         "same-origin-allow-popups"),
+    ],
+    "/xiso-nav.html": [
+        ("Cross-Origin-Opener-Policy",
+         'same-origin; report-to="xiso"'),
+        ("Cross-Origin-Embedder-Policy",
+         "require-corp"),
+        ("Reporting-Endpoints",
+         'xiso="/xiso-report"'),
+    ],
+    "/xiso-cred2.html": [
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+        ("Cross-Origin-Embedder-Policy",
+         "credentialless"),
+    ],
+    "/xiso-child-coop.html": [
+        ("Cross-Origin-Opener-Policy", "same-origin"),
+    ],
+    "/xiso-child-corp-so.html": [
+        ("Cross-Origin-Resource-Policy",
+         "same-origin"),
     ],
     # WORKER-S1 / WASM-S2 pages use SharedArrayBuffer,
     # which COOPCOEP-S1 gates on isolation: serve them
@@ -52657,6 +53166,23 @@ ROUTES = {
     "/pna-local.html": (200, PNA_LOCAL_PAGE),
     "/pna-demo.html": (200, PNA_DEMO_PAGE),
     "/xiso-child.html": (200, XISO_CHILD_PAGE),
+    "/xiso2.html": (200, XISO2_PAGE),
+    "/xiso3.html": (200, XISO3_PAGE),
+    "/xiso3b.html": (200, XISO3B_PAGE),
+    "/xiso-nav.html": (200, XISO_NAV_PAGE),
+    "/xiso-cred2.html": (200, XISO_CRED2_PAGE),
+    "/xiso-child-coop.html": (200, XISO_CHILD_PAGE),
+    "/xiso-child-corp-so.html":
+        (200, XISO_CHILD_CORPSO_PAGE),
+    "/iframe2.html": (200, IFRAME2_PAGE),
+    "/iframe3.html": (200, IFRAME3_PAGE),
+    "/iframe-nest.html": (200, IFRAME_NEST_PAGE),
+    "/iframe-nest2.html": (200, IFRAME_NEST2_PAGE),
+    "/iframe-ctx.html": (200, IFRAME_CTX_PAGE),
+    "/iframe-pp.html": (200, IFRAME_PP_PAGE),
+    "/iframe-ref.html": (200, IFRAME_REF_PAGE),
+    "/iframe-clip.html": (200, IFRAME_CLIP_PAGE),
+    "/iframe-lazy.html": (200, IFRAME_LAZY_PAGE),
     "/xiso-child-coep.html": (200, XISO_CHILD_PAGE),
     "/xiso-child-corp.html": (200, XISO_CHILD_PAGE),
     "/sel-demo.html": (200, SEL_DEMO_PAGE),
@@ -53384,6 +53910,24 @@ class Handler(BaseHTTPRequestHandler):
                 b"xiso-fetch-ok\n", "text/plain",
                 [("Access-Control-Allow-Origin",
                   "*")]),
+            "/xiso-font.woff2": (
+                b"wOF2-fixture\n", "font/woff2", []),
+            "/xiso-font-corp.woff2": (
+                b"wOF2-fixture\n", "font/woff2",
+                [("Cross-Origin-Resource-Policy",
+                  "cross-origin")]),
+            "/xiso-font-acao.woff2": (
+                b"wOF2-fixture\n", "font/woff2",
+                [("Access-Control-Allow-Origin",
+                  "*")]),
+            "/xiso-fetch-corp-so": (
+                b"xiso-fetch-ok\n", "text/plain",
+                [("Cross-Origin-Resource-Policy",
+                  "same-origin")]),
+            "/xiso-sw2.js": (
+                b"self.addEventListener('install',"
+                b"function(e){});\n",
+                "application/javascript", []),
             "/xiso-echo-cookie": (
                 ("cookie=" +
                  (self.headers.get("Cookie") or "-") +
