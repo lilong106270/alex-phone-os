@@ -3796,3 +3796,58 @@ wk_import_scripts、同样武装（无专用腿）。tls_root_ca.h 既有修改�
 纳入。
 **浏览器面：跨源 importScripts cookie 抑制 +
 opaque respondWith 销账。**
+
+## WGATE-S7（2027-01-01，本地 wgate-s1）
+
+redirect manual/error 三 realm + opaqueredirect
+建模 + 导航 respondWith(opaque) 硬失败，销
+WGATE-S6 两项明标残余。页面：js_init_parse 解析
+redirect 枚举（坏值 TypeError）、Request.redirect、
+record redir_mode/opaqueredir；js_net_redirect_gate
+在重定向响应本身 ACAO/COEP 检查后分流——error
+拒绝、manual 返回 2，引擎 http/https/h3 三完成
+路径整段交付 3xx，js_net_deliver 遮蔽
+status/headers/body，type=opaqueredirect（其余
+getter 与 opaque 同遮蔽）。worker/SW：wgate
+wg_req.redir/wg_out.opaqueredir，walk 同分流；
+SW Request.redirect、fetch 坏枚举拒绝；三 realm
+Cache.put(opaqueredirect) 拒绝（页面+SW）。
+导航：sw_dispatch_fetch 对 navigate+opaque 返回
+-2，sw_nav_intercept 透传，ui.c 渲染错误页
+status=-2，不再网络 fallback；页面 fetch 仍 -1
+网络错误。
+
+夹具：cors2 加 redir-manual-same/cross、redir-error、
+redir-bad-enum、redir-request-attr（23 腿，wire
+24 不变——manual 目标未被抓）；worker runMain 加
+redir-manual/error、bad-redirect（30 腿）；SW
+lib3 加 sw-redir-manual/error、
+sw-opaqueredir-cache-reject（SW 页 34 腿）；
+ui-drive 导航 /wgate-sw/opaque-nav 断言
+status=-2 + hard fail marker + wire 站点无命中
+（20 wire）。
+
+验证：BUILD_UI rc=0，Image 43,543,240 B，MD5
+`06caef7978854aef5ce6acb2032b8442`；cors rc=0
+（17+23 腿、24 wire）；wgate rc=0（30+2+4+4+4+4+1
++34+3 腿、nav hard fail、20 wire、demo 绿盒；
+多跑环境瞬断轮换——worker script load fail、
+nav status -1、SW script fetch failed，均非新腿，
+最终全过）；worker rc=0（32 checks）、sw rc=0
+（五阶段+offline+boot2）。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`、s8 diff 零、
+font MD5 `ce9d3ff55674695d9c436a55e7111f0c`，
+无 QEMU 残留。
+
+**残余明标**：SW 导入字节不持久化；Cache
+add/addAll 仍 cors 模式不能存 opaque（put 可）；
+Sec-Fetch-Mode 按初始 URL 定；预检缓存不持久化；
+g_req_extra_hdrs 1024B cap；非 http(s) fetch 不
+gate；opaque/opaqueredirect 原始
+status/headers/body 内部保留、仅 getter 遮蔽；
+页面 fetch 经 SW 时 event.request.redirect 未
+线程化（SW fetch(event.request) 按 follow）；
+shared worker 无专用腿。tls_root_ca.h 既有修改
+未纳入。
+**浏览器面：opaqueredirect + 导航 opaque 硬失败
+销账。**

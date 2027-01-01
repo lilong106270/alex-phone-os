@@ -53063,7 +53063,10 @@ def main_cors():
               "hop-acao-none", "hop-preflight",
               "hop-preflight-blocked", "hop-mode-so",
               "hop-nocors-taint", "hop-post-downgrade",
-              "hop-302-put-preserve"])
+              "hop-302-put-preserve",
+              "redir-manual-same", "redir-manual-cross",
+              "redir-error", "redir-bad-enum",
+              "redir-request-attr"])
 
         # wire evidence from the fixture log
         with open(sitelog, errors="replace") as fh:
@@ -55433,6 +55436,8 @@ def main_wgate():
               "redir-nocors-opaque",
               "redir-307-preserve",
               "redir-302-put-preserve", "redir-limit",
+              "redir-manual", "redir-error",
+              "bad-redirect",
               "preflight-cache",
               "preflight-cache-mismatch",
               "preflight-cache-expired", "head-cross"],
@@ -55541,6 +55546,8 @@ def main_wgate():
               "sw-import-cookie-noharvest",
               "sw-import-cookie-same",
               "sw-opaque-redirected", "sw-opaque-cache",
+              "sw-redir-manual", "sw-redir-error",
+              "sw-opaqueredir-cache-reject",
               "sw-preflight-cache", "sw-shared-cache",
               "sw-redir-ok",
               "sw-redir-acao-none", "sw-cred-omit",
@@ -55574,6 +55581,26 @@ def main_wgate():
                  "http://192.168.1.50:8130/"
                  "wgate-sw-lib-cross.js",
              ])
+
+        # WGATE-S7: navigation answered opaque is a
+        # hard failure (status=-2, error page), never
+        # a network fallback - the site must see no
+        # hit for the path (wire check below)
+        qmp.tap(*WEB_ADDR_BAR)
+        time.sleep(0.3)
+        type_rich(qmp, "\b" * 48)
+        off = _log_size(log1)
+        type_rich(qmp, "127.0.0.1:8130/wgate-sw/"
+                       "opaque-nav")
+        qmp.key("ret")
+        if not wait_marker(off, "UI WEB status=-2", 60):
+            raise RuntimeError(
+                "nav opaque hard fail: no status=-2")
+        if "nav respondWith opaque hard fail" not in \
+                log_from(off):
+            raise RuntimeError(
+                "nav opaque hard fail marker missing")
+        steps.append("nav opaque hard fail ok")
 
         # wire evidence from the site log
         with open(sitelog) as fh:
@@ -55649,6 +55676,10 @@ def main_wgate():
                    "/pna-redir-noallow-target") == []),
             ("head cross sent once",
              len(cwire("HEAD", "/cors-echo")) == 1),
+            # WGATE-S7: nav opaque hard fail never
+            # fell back to the network
+            ("nav opaque never hit network",
+             "/wgate-sw/opaque-nav" not in site),
             # WGATE-S4 wire evidence
             ("shared cache: one OPTIONS for worker+"
              "page+SW PUTs",

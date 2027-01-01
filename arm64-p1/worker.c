@@ -3281,6 +3281,7 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
     char fm_mode[24], fm_init[WK_URL_MAX];
     int fm_pol = FM_POL_DEFAULT, fm_no_ref = 0;
     int wg_mode = WG_MODE_CORS, wg_cred = WG_CRED_SAMEORIGIN;
+    int wg_redir = WG_REDIR_FOLLOW;
     int wg_bad_enum = 0;
     wk_scopy(fm_mode, "cors", sizeof fm_mode);
     wk_scopy(fm_init, "", sizeof fm_init);
@@ -3395,6 +3396,19 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
             }
             JS_FreeValue(ctx, xv);
             xv = JS_GetPropertyStr(ctx, argv[1],
+                                   "redirect");
+            if (JS_IsString(xv)) {
+                const char *ms = JS_ToCString(ctx, xv);
+                int c = ms ? wg_parse_redir(ms) : -1;
+                if (c < 0)
+                    wg_bad_enum = 1;
+                else
+                    wg_redir = c;
+                if (ms)
+                    JS_FreeCString(ctx, ms);
+            }
+            JS_FreeValue(ctx, xv);
+            xv = JS_GetPropertyStr(ctx, argv[1],
                                    "referrerPolicy");
             if (JS_IsString(xv)) {
                 const char *ms = JS_ToCString(ctx, xv);
@@ -3495,6 +3509,7 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
         rq.ctype = ctype[0] ? ctype : 0;
         rq.mode = wg_mode;
         rq.cred = wg_cred;
+        rq.redir = wg_redir;
         rq.fm_init = fm_init[0] ? fm_init : 0;
         rq.fm_pol = fm_pol;
         rq.fm_mode = fm_mode;
@@ -3535,7 +3550,9 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
                                 gout.redirected));
         JS_SetPropertyStr(
             ctx, resp, "type",
-            JS_NewString(ctx, gout.opaque ? "opaque"
+            JS_NewString(ctx, gout.opaqueredir
+                                  ? "opaqueredirect"
+                               : gout.opaque ? "opaque"
                                : gout.xo ? "cors"
                                          : "basic"));
         if (gout.opaque)

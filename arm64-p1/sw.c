@@ -825,6 +825,7 @@ struct sw_req_obj {
     char fm_init[SW_URL_MAX];
     int fm_pol;
     int fm_no_ref;
+    int redir; /* WGATE-S7: WG_REDIR_* (-1 invalid) */
     int cred; /* WGATE-S1: WG_CRED_* (0 = same-origin,
                  the calloc default) */
     struct sw_headers *hdrs;
@@ -848,6 +849,7 @@ struct sw_resp_obj {
     int wg_cred;
     int wg_opaque;
     int wg_redirected; /* WGATE-S2 */
+    int wg_opaqueredir; /* WGATE-S7 */
 };
 struct sw_cache_obj {
     int cache; /* g_caches index */
@@ -1291,6 +1293,15 @@ static int sw_req_init(JSContext *ctx, struct sw_req_obj *q,
             JS_FreeCString(ctx, ms);
     }
     JS_FreeValue(ctx, v);
+    v = JS_GetPropertyStr(ctx, init, "redirect");
+    if (JS_IsString(v)) {
+        const char *ms = JS_ToCString(ctx, v);
+        int c = ms ? wg_parse_redir(ms) : -1;
+        q->redir = c; /* -1 invalid: fetch rejects */
+        if (ms)
+            JS_FreeCString(ctx, ms);
+    }
+    JS_FreeValue(ctx, v);
     v = JS_GetPropertyStr(ctx, init, "referrerPolicy");
     if (JS_IsString(v)) {
         const char *ms = JS_ToCString(ctx, v);
@@ -1399,6 +1410,14 @@ static JSValue sw_req_cred_get(JSContext *ctx, JSValueConst t)
                                  ? wg_cred_name(q->cred)
                                  : "same-origin");
 }
+static JSValue sw_req_redir_get(JSContext *ctx,
+                                JSValueConst t)
+{
+    struct sw_req_obj *q = sw_req_self(t);
+    return JS_NewString(ctx, q && q->redir >= 0
+                                 ? wg_redir_name(q->redir)
+                                 : "follow");
+}
 static JSValue sw_req_dest_get(JSContext *ctx, JSValueConst t)
 {
     struct sw_req_obj *q = sw_req_self(t);
@@ -1453,6 +1472,7 @@ static const JSCFunctionListEntry sw_req_proto[] = {
     JS_CGETSET_DEF("method", sw_req_method_get, 0),
     JS_CGETSET_DEF("mode", sw_req_mode_get, 0),
     JS_CGETSET_DEF("credentials", sw_req_cred_get, 0),
+    JS_CGETSET_DEF("redirect", sw_req_redir_get, 0),
     JS_CGETSET_DEF("destination", sw_req_dest_get, 0),
     JS_CGETSET_DEF("headers", sw_req_headers_get, 0),
     JS_CGETSET_DEF("bodyUsed", sw_req_bodyused_get, 0),
@@ -1607,6 +1627,8 @@ static JSValue sw_resp_type_get(JSContext *ctx, JSValueConst t)
 {
     struct sw_resp_obj *r = sw_resp_self(t);
     return JS_NewString(ctx, !r ? "default"
+                             : r->wg_opaqueredir
+                                   ? "opaqueredirect"
                              : r->wg_opaque ? "opaque"
                              : r->wg_xo ? "cors"
                                         : "basic");
@@ -2253,6 +2275,10 @@ static JSValue sw_cache_put_fn(JSContext *ctx, JSValueConst t,
     if (!r)
         return sw_promise_rejected(
             ctx, sw_type_error(ctx, "not a Response"));
+    if (r->wg_opaqueredir)
+        return sw_promise_rejected(
+            ctx, sw_type_error(
+                     ctx, "opaqueredirect not cacheable"));
     if (r->status == 206)
         return sw_promise_rejected(
             ctx, sw_type_error(ctx, "206 not cacheable"));
@@ -3231,7 +3257,8 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
     const char *ctype = 0;
     char ctype_buf[160];
     int wg_mode_v = WG_MODE_CORS, wg_xo_v = 0,
-        wg_opaque_v = 0, wg_redir_v = 0;
+        wg_opaque_v = 0, wg_redir_v = 0,
+        wg_opaqueredir_v = 0;
     (void)t;
     (void)magic;
     if (argc < 1)
@@ -3269,7 +3296,8 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
         int wg_mode = wg_parse_mode(q->mode);
         if (sw_eq(q->mode, "navigate"))
             wg_mode = WG_MODE_CORS;
-        if (wg_mode < 0 || q->cred < 0) {
+        if (wg_mode < 0 || q->cred < 0 ||
+            q->redir < 0) {
             if (q->hdrs)
                 free(q->hdrs);
             if (q->body)
@@ -3336,6 +3364,7 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
         rq.ctype = ctype;
         rq.mode = wg_mode_v;
         rq.cred = q->cred;
+        rq.redir = q->redir;
         rq.fm_init = q->fm_init[0] ? q->fm_init : base;
         rq.fm_pol = q->fm_pol;
         rq.fm_mode = q->mode[0] ? q->mode : "cors";
@@ -3352,6 +3381,7 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
             wg_xo_v = gout.xo;
             wg_opaque_v = gout.opaque;
             wg_redir_v = gout.redirected;
+            wg_opaqueredir_v = gout.opaqueredir;
         }
     }
     if (q->hdrs)
@@ -3376,6 +3406,7 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
                 ro->wg_xo = wg_xo_v;
                 ro->wg_opaque = wg_opaque_v;
                 ro->wg_redirected = wg_redir_v;
+                ro->wg_opaqueredir = wg_opaqueredir_v;
                 ro->wg_cred = cred;
             }
             if (body)
@@ -3398,7 +3429,7 @@ static void sw_install_classes(JSContext *ctx, JSRuntime *rt)
         {&g_sw_hdr_class, "Headers", sw_hdr_finalizer,
          sw_hdr_proto, 6},
         {&g_sw_req_class, "Request", sw_req_finalizer,
-         sw_req_proto, 11},
+         sw_req_proto, 12},
         {&g_sw_resp_class, "Response", sw_resp_finalizer,
          sw_resp_proto, 12},
         {&g_sw_cache_class, "Cache", sw_cache_finalizer,
@@ -4114,7 +4145,11 @@ static int sw_dispatch_fetch(int wi, const char *url,
             sw_host_marker(buf);
             JS_FreeValue(w->ctx, out);
             JS_FreeValue(w->ctx, ev);
-            return -1;
+            /* WGATE-S7: a navigation answered opaque
+               is a hard failure (-2), never a network
+               fallback; page fetch stays -1 (the
+               record settles as a network error) */
+            return sw_eq(mode, "navigate") ? -2 : -1;
         }
         if (r->wg_opaque) {
             /* WGATE-S6: the page receives the opaque
@@ -4232,6 +4267,11 @@ static int sw_nav_inner(void *arg)
             free(hdrs);
         if (body)
             free(body);
+        if (rc == -2) {
+            sw_host_marker(
+                "nav respondWith opaque hard fail");
+            return -2; /* WGATE-S7: no fallback */
+        }
         if (rc < 0)
             sw_host_marker(
                 "nav respondWith failed, network fallback");
