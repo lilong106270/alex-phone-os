@@ -407,6 +407,8 @@ extern void csp_tick(void);
 extern void csp_end_page(void);
 extern void *csp_live_table(int *size);
 extern int csp_allow_url(int dir, const char *url);
+extern int csp_allow_inline_handler(const char *text,
+                                    int len); /* CSP-S2 */
 #define CSPD_CONNECT_JS 4
 /* TT-S1: Trusted Types + Sanitizer subset (tt.c) */
 extern void tt_install(JSContext *ctx, JSRuntime *rt,
@@ -11837,6 +11839,70 @@ static void js_click_body(void *arg)
             if (fa_ev_flag(g_ctx, ev, "_imm"))
                 break;
         }
+        /* CSP-S2: inline event-handler attribute
+           (on<type>="...") runs at its chain node,
+           compiled as function(event){...} with
+           this=element, gated by the script-src-attr
+           rule ('unsafe-hashes' + hash, or
+           'unsafe-inline' when not ignored).  Before
+           this step only resource onload/onerror
+           attributes ran.  A script-set on<type>
+           property wins over the attribute (stated;
+           the property itself is not invoked by this
+           dispatch - the existing subset).  Returning
+           false cancels the event.  Order vs
+           addEventListener listeners: after them
+           (stated).  Child-document handlers route to
+           the child policy via iframe_dispatch_enter
+           + csp.c child routing. */
+        {
+            char pname[40], code[1024];
+            snprintf(pname, sizeof pname, "on%s", tname);
+            if (dom_get_attr(chain[i], pname, code,
+                             (int)sizeof code) >= 0 &&
+                code[0]) {
+                JSValue el = js_wrap_any(chain[i]);
+                JSValue prop = JS_GetPropertyStr(
+                    g_ctx, el, pname);
+                int prop_fn =
+                    JS_IsFunction(g_ctx, prop);
+                JS_FreeValue(g_ctx, prop);
+                if (!prop_fn &&
+                    csp_allow_inline_handler(
+                        code, (int)strlen(code))) {
+                    char src[1200];
+                    JSValue f;
+                    snprintf(src, sizeof src,
+                             "(function(event){%s})",
+                             code);
+                    g_js_interrupted = 0;
+                    g_js_deadline = js_host_millis() +
+                                    JS_TIMER_BUDGET_MS;
+                    f = JS_Eval(g_ctx, src,
+                                strlen(src),
+                                "inline-handler",
+                                JS_EVAL_TYPE_GLOBAL);
+                    if (JS_IsFunction(g_ctx, f)) {
+                        JSValue r = JS_Call(g_ctx, f, el,
+                                            1, &ev);
+                        if (JS_IsException(r))
+                            js_report_exception(g_ctx);
+                        else if (JS_IsBool(r) &&
+                                 JS_ToBool(g_ctx, r) == 0)
+                            JS_SetPropertyStr(
+                                g_ctx, ev,
+                                "defaultPrevented",
+                                JS_TRUE);
+                        JS_FreeValue(g_ctx, r);
+                    } else if (JS_IsException(f)) {
+                        js_report_exception(g_ctx);
+                    }
+                    JS_FreeValue(g_ctx, f);
+                    g_js_deadline = 0;
+                }
+                JS_FreeValue(g_ctx, el);
+            }
+        }
         {
             int stopped = fa_ev_flag(g_ctx, ev,
                                       "_stopped");
@@ -11917,7 +11983,7 @@ void js_dom_resource_event(int node, const char *type)
     /* handler property / attribute */
     {
         JSValue el = js_el_wrap(node);
-        char pname[16], code[1024];
+        char pname[16];
         JSValue fn;
         snprintf(pname, sizeof pname, "on%s", type);
         fn = JS_GetPropertyStr(g_ctx, el, pname);
@@ -11936,43 +12002,10 @@ void js_dom_resource_event(int node, const char *type)
                 js_report_exception(g_ctx);
             JS_FreeValue(g_ctx, r);
             JS_FreeValue(g_ctx, ev);
-        } else if (dom_get_attr(node, pname, code,
-                                (int)sizeof code) >= 0 &&
-                   code[0]) {
-            /* inline handler attribute: compiled as
-               function(event){...} with this=element;
-               CSP script-src-attr folds into the
-               inline-script gate */
-            extern int csp_allow_inline(int, const char *,
-                                        const char *, int);
-            if (csp_allow_inline(1 /* CSPD_SCRIPT */, "", code,
-                                 (int)strlen(code))) {
-                char src[1200];
-                JSValue f, ev, r;
-                snprintf(src, sizeof src,
-                         "(function(event){%s})", code);
-                f = JS_Eval(g_ctx, src, strlen(src),
-                            "inline-handler",
-                            JS_EVAL_TYPE_GLOBAL);
-                if (JS_IsFunction(g_ctx, f)) {
-                    ev = JS_NewObject(g_ctx);
-                    JS_SetPropertyStr(
-                        g_ctx, ev, "type",
-                        JS_NewString(g_ctx, type));
-                    JS_SetPropertyStr(
-                        g_ctx, ev, "target",
-                        JS_DupValue(g_ctx, el));
-                    r = JS_Call(g_ctx, f, el, 1, &ev);
-                    if (JS_IsException(r))
-                        js_report_exception(g_ctx);
-                    JS_FreeValue(g_ctx, r);
-                    JS_FreeValue(g_ctx, ev);
-                } else if (JS_IsException(f)) {
-                    js_report_exception(g_ctx);
-                }
-                JS_FreeValue(g_ctx, f);
-            }
         }
+        /* CSP-S2: the inline handler attribute ran in
+           js_click_body above (gated there); this
+           section keeps the onload/onerror property */
         JS_FreeValue(g_ctx, fn);
         JS_FreeValue(g_ctx, el);
     }
@@ -26509,7 +26542,8 @@ extern int sw_cache_match_c(int ci, const char *origin,
 extern int sw_cache_put_c(int ci, const char *url, int status,
                           const char *hdrs, int hlen,
                           const char *body, int blen);
-extern int sw_cache_add_c(int ci, const char *url);
+extern int sw_cache_add_c(int ci, const char *url,
+                          const char *csp_realm_url);
 extern int sw_cache_delete_entry_c(int ci, const char *url,
                                    int ignore_search);
 extern int sw_cache_keys_c(int ci, char urls[][512], int max);
@@ -27306,7 +27340,7 @@ static JSValue js_swcache_add(JSContext *ctx, JSValueConst t,
             return js_sw_promise_rejected(
                 ctx, js_sw_error(ctx, "TypeError",
                                  "bad request"));
-        rc = sw_cache_add_c(o->ci, url);
+        rc = sw_cache_add_c(o->ci, url, 0);
         if (rc == -1)
             return js_sw_promise_rejected(
                 ctx, js_sw_error(ctx, "QuotaExceededError",
@@ -27341,7 +27375,7 @@ static JSValue js_swcache_add(JSContext *ctx, JSValueConst t,
                                      "bad request"));
             }
             JS_FreeValue(ctx, item);
-            rc = sw_cache_add_c(o->ci, url);
+            rc = sw_cache_add_c(o->ci, url, 0);
             if (rc == -1)
                 return js_sw_promise_rejected(
                     ctx, js_sw_error(ctx, "QuotaExceededError",

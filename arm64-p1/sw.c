@@ -1876,7 +1876,8 @@ int sw_cache_put_c(int ci, const char *url, int status,
     sw_persist_caches();
     return 0;
 }
-int sw_cache_add_c(int ci, const char *url)
+int sw_cache_add_c(int ci, const char *url,
+                   const char *csp_realm_url)
 {
     int status = -1, hlen = 0, blen = 0, rc;
     static char hdrs[4096];
@@ -1898,6 +1899,7 @@ int sw_cache_add_c(int ci, const char *url)
         struct wg_out gout;
         memset(&rq, 0, sizeof rq);
         rq.worker_url = worker_url;
+        rq.csp_realm_url = csp_realm_url;
         rq.url = url;
         rq.method = "GET";
         rq.mode = WG_MODE_CORS;
@@ -2191,9 +2193,24 @@ static JSValue sw_cache_add_fn(JSContext *ctx, JSValueConst t,
                                int magic)
 {
     struct sw_cache_obj *o = sw_cache_self(t);
+    char realm_url[SW_URL_MAX];
     if (!o || argc < 1)
         return sw_promise_rejected(
             ctx, sw_type_error(ctx, "bad request"));
+    /* CSP-S2: Cache add/addAll in the SW realm ride
+       the script response policy */
+    {
+        JSValue glob = JS_GetGlobalObject(ctx);
+        JSValue bv = JS_GetPropertyStr(ctx, glob,
+                                      "__sw_base");
+        const char *bs = JS_ToCString(ctx, bv);
+        sw_scopy(realm_url, bs ? bs : "",
+                 (int)sizeof realm_url);
+        if (bs)
+            JS_FreeCString(ctx, bs);
+        JS_FreeValue(ctx, bv);
+        JS_FreeValue(ctx, glob);
+    }
     if (!magic) {
         char url[SW_URL_MAX];
         int rc;
@@ -2201,7 +2218,8 @@ static JSValue sw_cache_add_fn(JSContext *ctx, JSValueConst t,
                        0) != 0)
             return sw_promise_rejected(
                 ctx, sw_type_error(ctx, "bad request"));
-        rc = sw_cache_add_c(o->cache, url);
+        rc = sw_cache_add_c(o->cache, url,
+                            realm_url[0] ? realm_url : 0);
         if (rc == -1)
             return sw_promise_rejected(ctx,
                                        sw_quota_error(ctx));
@@ -2233,7 +2251,9 @@ static JSValue sw_cache_add_fn(JSContext *ctx, JSValueConst t,
                     ctx, sw_type_error(ctx, "bad request"));
             }
             JS_FreeValue(ctx, item);
-            rc = sw_cache_add_c(o->cache, url);
+            rc = sw_cache_add_c(
+                o->cache, url,
+                realm_url[0] ? realm_url : 0);
             if (rc == -1)
                 return sw_promise_rejected(
                     ctx, sw_quota_error(ctx));
@@ -3019,11 +3039,12 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
             hdrtext[0] = 0;
     }
     {
-        /* WGATE-S1: CSP connect-src + CORS/PNA/
-           Permissions-Policy gate + Origin injection.
-           The realm origin is the script URL; the
-           policy state is the creating page's
-           (stated inheritance). */
+        /* WGATE-S1/CSP-S2: CSP connect-src (the SW
+           script response policy when installed, else
+           the creating page's - stated inheritance)
+           + CORS/PNA/Permissions-Policy gate + Origin
+           injection.  The realm origin is the script
+           URL. */
         char base[SW_URL_MAX];
         struct wg_req rq;
         struct wg_out gout;
@@ -3039,6 +3060,7 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
         JS_FreeValue(ctx, glob);
         memset(&rq, 0, sizeof rq);
         rq.worker_url = base;
+        rq.csp_realm_url = base;
         rq.url = url;
         rq.method = method;
         rq.hdrtext = hdrtext[0] ? hdrtext : 0;
@@ -3618,6 +3640,11 @@ static int sw_fetch_and_install(int ri, const char *script_url,
         sw_scopy(err, "script too large", errcap);
         return -1;
     }
+    /* CSP-S2: the SW script response policy installs
+       as this realm's set, refreshed on every update
+       check even when the script bytes are unchanged
+       (a response without CSP clears the slot) */
+    csp_realm_install(script_url, hdrs, hlen);
     /* byte-compare against installing/waiting/active */
     for (slot = 0; slot < 3; slot++) {
         int wi = slot == 0 ? g->installing

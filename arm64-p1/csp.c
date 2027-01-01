@@ -1,4 +1,5 @@
-/* csp.c - CSP-S1: Content Security Policy subset.
+/* csp.c - CSP-S1/CSP-S2: Content Security Policy
+ * subset.
  *
  * Compiled in the BUILD_UI float group (QuickJS cluster).
  *
@@ -13,34 +14,55 @@
  * once; every enforcing policy must allow a load.
  *
  * Directives: default/script/style/img/connect/font/
- * media/frame/child/worker/object-src, base-uri,
- * form-action, frame-ancestors, report-uri.  Fallback
- * chains follow CSP3 (worker -> child -> script ->
- * default, frame -> child -> default, the rest ->
- * default; base-uri / form-action / frame-ancestors
- * have no fallback).  Source expressions: 'none',
- * 'self', 'unsafe-inline', 'unsafe-eval', 'nonce-...',
- * 'sha256-...' (sha384/sha512 parse but never match,
- * stated), scheme sources (https:, data:, blob:, ws:),
- * host sources with optional scheme / *. wildcard /
- * port / path prefix, and bare *.  When a nonce or
- * hash source is present 'unsafe-inline' is ignored
- * for inline script/style (CSP3).  'strict-dynamic'
- * parses but is not modelled (host sources still
- * apply, stated).  'unsafe-hashes' is not modelled.
+ * media/frame/child/worker/object/manifest-src,
+ * base-uri, form-action, frame-ancestors, report-uri.
+ * Fallback chains follow CSP3 (worker -> child ->
+ * script -> default, frame -> child -> default, the
+ * rest -> default; base-uri / form-action /
+ * frame-ancestors have no fallback).  Source
+ * expressions: 'none', 'self', 'unsafe-inline',
+ * 'unsafe-eval', 'nonce-...', 'sha256/384/512-...'
+ * (CSP-S2: all three hash families really match),
+ * scheme sources (https:, data:, blob:, ws:), host
+ * sources with optional scheme / *. wildcard / port /
+ * path prefix, and bare *.  When a nonce or hash
+ * source is present 'unsafe-inline' is ignored for
+ * inline script/style (CSP3).  CSP-S2 models
+ * 'strict-dynamic' for script-src (host/scheme/'self'
+ * URL sources and 'unsafe-inline' are ignored; a
+ * nonce still admits a parser-inserted script) and
+ * 'unsafe-hashes' for inline event-handler attributes,
+ * javascript: URL bodies and style attributes.  The
+ * engine has no dynamic-script execution path (a
+ * script element created by a trusted script is gated
+ * + attributed, never run - the TT-S1 stated subset),
+ * so strict-dynamic trust propagation to dynamically
+ * inserted sub-scripts has no path to model; that
+ * boundary is stated, not silently claimed.
  *
  * Enforcement hooks (ui.c / jsrun.c / iframe.c /
- * worker.c): external + inline script, external +
- * inline style and style attributes, images, media,
- * fetch/XHR/WebSocket (connect-src), worker and
- * service-worker scripts (worker-src), iframe loads
- * (frame-src), the child document's frame-ancestors,
+ * worker.c / sw.c / wgate.c): external + inline
+ * script, external + inline style and style
+ * attributes, images, media, fetch/XHR/WebSocket
+ * (connect-src), worker and service-worker scripts
+ * (worker-src), iframe loads (frame-src), the child
+ * document's frame-ancestors + X-Frame-Options,
  * <base href> (base-uri), form submission
  * (form-action), eval()/Function() ('unsafe-eval'),
  * @font-face src URLs (font-src; no webfont is ever
- * loaded - the check records the would-be load).
- * Inline event-handler attributes and javascript:
- * URLs are not gated (stated).
+ * loaded - the check records the would-be load),
+ * <object data>/<embed src> (object-src; the engine
+ * has no plugin/object load path, so the gate records
+ * and marks the would-be load, stated), the web app
+ * manifest fetch (manifest-src, redirect hops
+ * included), inline event-handler attributes and
+ * javascript: URL bodies (script-src-attr rules).
+ * CSP-S2 also installs the child document's own
+ * header + meta policy per frame (its script/style/
+ * img/object subresources are gated at process time,
+ * its connect-src while child code runs) and the
+ * worker/SW script response policy per realm (its
+ * connect-src governs realm fetch via wgate.c).
  *
  * A violation records a serial marker, queues a
  * securitypolicyviolation event for the document
@@ -54,13 +76,16 @@
  * fields subset (blockedURI is "inline"/"eval" for
  * those kinds, sample is the first 40 chars).
  *
- * Caps (stated): 4 policies, policy text 1024 chars,
- * per-directive source list 384 chars, 32 queued
- * violations.  Per-page state lives in g_csp, which
- * joins the TAB-S2 live-page blob via csp_live_table.
- * The iframe child-document scratch policy is not in
- * the blob (a kept background page re-runs frame
- * loads on restore, stated).
+ * Caps (stated): 4 page policies, policy text 1024
+ * chars, per-directive source list 384 chars, 32
+ * queued violations; child slots 8 frames x 2
+ * policies, realm slots 8 script URLs x 2 policies.
+ * Per-page state lives in g_csp, which joins the
+ * TAB-S2 live-page blob via csp_live_table.  Child
+ * and realm slots are not in the blob (a kept
+ * background page re-runs frame loads on restore;
+ * realm slots are keyed by script URL and survive
+ * page turns until evicted or cleared, stated).
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -227,6 +252,129 @@ static void b64_encode(const unsigned char *in, int len,
     out[o] = 0;
 }
 
+
+/* ---------- SHA-384/512 (CSP-S2 hash sources; the
+ * sha512-family core mirrors sri.c SRI-S1, whose copy
+ * is static to that translation unit - both ride the
+ * BUILD_UI link group, no new object) ---------- */
+typedef unsigned char u8;
+#define R64(x,n) (((x) >> (n)) | ((x) << (64 - (n))))
+static const u64 csp_k512[80] = {
+    0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL,
+    0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+    0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL,
+    0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+    0xd807aa98a3030242ULL, 0x12835b0145706fbeULL,
+    0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+    0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL,
+    0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+    0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL,
+    0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+    0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL,
+    0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+    0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL,
+    0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+    0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL,
+    0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+    0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL,
+    0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+    0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL,
+    0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+    0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL,
+    0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+    0xd192e819d6ef5218ULL, 0xd69906245565a910ULL,
+    0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+    0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL,
+    0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+    0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL,
+    0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+    0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL,
+    0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+    0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL,
+    0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+    0xca273eceea26619cULL, 0xd186b8c721c0c207ULL,
+    0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+    0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL,
+    0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+    0x28db77f523047d84ULL, 0x32caab7b40c72493ULL,
+    0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+    0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL,
+    0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL,
+};
+static void sha512_block_csp(u64 h[8], const unsigned char *p)
+{
+    u64 w[80], a, b, c, d, e, f, g, hh;
+    int i, j;
+    for (i = 0; i < 16; i++) {
+        u64 v = 0;
+        for (j = 0; j < 8; j++)
+            v = (v << 8) | p[8 * i + j];
+        w[i] = v;
+    }
+    for (i = 16; i < 80; i++) {
+        u64 s0 = R64(w[i - 15], 1) ^
+                 R64(w[i - 15], 8) ^ (w[i - 15] >> 7);
+        u64 s1 = R64(w[i - 2], 19) ^
+                 R64(w[i - 2], 61) ^ (w[i - 2] >> 6);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    a = h[0]; b = h[1]; c = h[2]; d = h[3];
+    e = h[4]; f = h[5]; g = h[6]; hh = h[7];
+    for (i = 0; i < 80; i++) {
+        u64 S1 = R64(e, 14) ^ R64(e, 18) ^ R64(e, 41);
+        u64 ch = (e & f) ^ (~e & g);
+        u64 t1 = hh + S1 + ch + csp_k512[i] + w[i];
+        u64 S0 = R64(a, 28) ^ R64(a, 34) ^ R64(a, 39);
+        u64 mj = (a & b) ^ (a & c) ^ (b & c);
+        u64 t2 = S0 + mj;
+        hh = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+/* alg 384 or 512; returns digest length */
+static int sha512fam_csp(int alg, const unsigned char *p, int len,
+                     unsigned char out[64])
+{
+    static const u64 iv512[8] = {
+        0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL,
+        0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+        0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL,
+        0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL,
+    };
+    static const u64 iv384[8] = {
+        0xcbbb9d5dc1059ed8ULL, 0x629a292a367cd507ULL,
+        0x9159015a3070dd17ULL, 0x152fecd8f70e5939ULL,
+        0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL,
+        0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL,
+    };
+    u64 h[8];
+    unsigned char tail[256];
+    int full = len & ~127, rem = len - full, i, tl;
+    int outlen = alg == 384 ? 48 : 64;
+    u64 bits = (u64)len * 8;
+    for (i = 0; i < 8; i++)
+        h[i] = alg == 384 ? iv384[i] : iv512[i];
+    for (i = 0; i < full; i += 128)
+        sha512_block_csp(h, p + i);
+    for (i = 0; i < rem; i++) tail[i] = p[full + i];
+    tail[rem] = 0x80;
+    tl = rem < 112 ? 128 : 256;
+    for (i = rem + 1; i < tl - 16; i++) tail[i] = 0;
+    for (i = 0; i < 8; i++)
+        tail[tl - 16 + i] = 0;
+    for (i = 0; i < 8; i++)
+        tail[tl - 8 + i] =
+            (unsigned char)(bits >> (56 - 8 * i));
+    sha512_block_csp(h, tail);
+    if (tl == 256) sha512_block_csp(h, tail + 128);
+    for (i = 0; i < outlen; i++)
+        out[i] =
+            (unsigned char)(h[i / 8] >> (56 - 8 * (i % 8)));
+    return outlen;
+}
+
 /* ---------- URL parts ---------- */
 struct url_parts {
     char scheme[16];
@@ -348,7 +496,8 @@ struct csp_policy {
 static const char *const csp_dir_names[CSPD_N] = {
     "default-src", "script-src", "style-src", "img-src",
     "connect-src", "font-src", "media-src", "frame-src",
-    "child-src", "worker-src", "object-src", "base-uri",
+    "child-src", "worker-src", "object-src",
+    "manifest-src", "base-uri",
     "form-action", "frame-ancestors",
     "require-trusted-types-for", "trusted-types"
 };
@@ -381,6 +530,7 @@ static const signed char csp_fallback[CSPD_N][4] = {
     { CSPD_DEFAULT, -1, -1, -1 },             /* child */
     { CSPD_CHILD, CSPD_SCRIPT, CSPD_DEFAULT, -1 },
     { CSPD_DEFAULT, -1, -1, -1 },             /* object */
+    { CSPD_DEFAULT, -1, -1, -1 },             /* manifest */
     { -1, -1, -1, -1 },                       /* base-uri */
     { -1, -1, -1, -1 },                       /* form */
     { -1, -1, -1, -1 },                       /* ancestors */
@@ -714,12 +864,23 @@ static int match_cb(const char *tok, int len, void *arg)
     }
     return 0;
 }
-static int src_allows_url(const char *src,
-                          const struct url_parts *u,
-                          const struct url_parts *page)
+static int src_allows_url_dir(const char *src, int dir,
+                              const struct url_parts *u,
+                              const struct url_parts *page)
 {
     struct match_arg a;
     if (src_count(src) == 1 && src_has(src, "'none'"))
+        return 0;
+    /* CSP-S2 'strict-dynamic': in script-src the
+       host/scheme/'self' URL sources are ignored - a
+       parser-inserted external script is admitted by
+       nonce only (the kind-3 caller checks it), and
+       trust would propagate to scripts it inserts
+       (no dynamic-script execution path in this
+       engine, stated in the header).  Other directives
+       are unaffected. */
+    if (dir == CSPD_SCRIPT &&
+        src_has(src, "'strict-dynamic'"))
         return 0;
     a.u = u;
     a.page = page;
@@ -728,7 +889,9 @@ static int src_allows_url(const char *src,
     return a.found;
 }
 /* inline script/style: unsafe-inline (ignored when a
-   nonce/hash source is present), nonce, sha256 hash */
+   nonce/hash source is present, and under
+   'strict-dynamic' for script), nonce, and
+   sha256/384/512 hash sources (CSP-S2) */
 struct nonce_arg { const char *nonce; int found; };
 static int nonce_cb(const char *tok, int len, void *arg)
 {
@@ -746,20 +909,26 @@ static int nonce_cb(const char *tok, int len, void *arg)
     }
     return 0;
 }
-struct hash_arg { char want[64]; int found; };
+struct hash_arg {
+    char want[128];       /* base64 digest, unpadded */
+    const char *pre;      /* "'sha256-" etc */
+    int found;
+};
 static int hash_cb(const char *tok, int len, void *arg)
 {
     struct hash_arg *a = arg;
-    /* 'sha256-BASE64' (padding-insensitive) */
-    if (len > 9 && tok[0] == '\'' &&
-        ci_prefix(tok + 1, "sha256-")) {
-        int vl = len - 9;
-        char have[64];
+    int pl = (int)strlen(a->pre);
+    /* 'shaNNN-BASE64' (padding-insensitive); all three
+       algorithm names are 6 chars, value at tok+8 */
+    if (len > pl + 1 && tok[0] == '\'' &&
+        ci_prefix(tok + 1, a->pre + 1)) {
+        int vl = len - pl - 1;
+        char have[128];
         int hl;
         if (tok[len - 1] != '\'') return 0;
         if (vl >= (int)sizeof have)
             vl = (int)sizeof have - 1;
-        memcpy(have, tok + 8, (size_t)vl);
+        memcpy(have, tok + pl, (size_t)vl);
         have[vl] = 0;
         hl = (int)strlen(have);
         while (hl > 0 && have[hl - 1] == '=')
@@ -771,16 +940,64 @@ static int hash_cb(const char *tok, int len, void *arg)
     }
     return 0;
 }
-static int src_allows_inline(const char *src,
-                             const char *nonce,
-                             const char *text, int len)
+/* any hash source in src matching text, all three
+   families; digests computed only for families the
+   source list actually names */
+static int src_hash_matches(const char *src,
+                            const char *text, int len)
+{
+    static const struct {
+        const char *pre;
+        int alg;          /* 256 / 384 / 512 */
+    } fams[3] = {
+        { "'sha256-", 256 },
+        { "'sha384-", 384 },
+        { "'sha512-", 512 }
+    };
+    int i;
+    if (!text)
+        return 0;
+    for (i = 0; i < 3; i++) {
+        unsigned char dig[64];
+        struct hash_arg a;
+        int dlen, wl;
+        if (!src_has_prefix(src, fams[i].pre))
+            continue;
+        if (fams[i].alg == 256) {
+            sha256((const unsigned char *)text, len,
+                   dig);
+            dlen = 32;
+        } else {
+            dlen = sha512fam_csp(
+                fams[i].alg,
+                (const unsigned char *)text, len, dig);
+        }
+        b64_encode(dig, dlen, a.want,
+                   (int)sizeof a.want);
+        wl = (int)strlen(a.want);
+        while (wl > 0 && a.want[wl - 1] == '=')
+            a.want[--wl] = 0;
+        a.pre = fams[i].pre;
+        a.found = 0;
+        src_each(src, hash_cb, &a);
+        if (a.found)
+            return 1;
+    }
+    return 0;
+}
+static int src_has_hash(const char *src)
+{
+    return src_has_prefix(src, "'sha256-") ||
+           src_has_prefix(src, "'sha384-") ||
+           src_has_prefix(src, "'sha512-");
+}
+static int src_allows_inline_dir(const char *src, int dir,
+                                 const char *nonce,
+                                 const char *text, int len)
 {
     int has_nonce_src =
         src_has_prefix(src, "'nonce-");
-    int has_hash_src =
-        src_has_prefix(src, "'sha256-") ||
-        src_has_prefix(src, "'sha384-") ||
-        src_has_prefix(src, "'sha512-");
+    int has_hash_src = src_has_hash(src);
     if (nonce && nonce[0] && has_nonce_src) {
         struct nonce_arg a;
         a.nonce = nonce;
@@ -788,20 +1005,31 @@ static int src_allows_inline(const char *src,
         src_each(src, nonce_cb, &a);
         if (a.found) return 1;
     }
-    if (text && has_hash_src) {
-        unsigned char dig[32];
-        struct hash_arg a;
-        int wl;
-        sha256((const unsigned char *)text, len, dig);
-        b64_encode(dig, 32, a.want, (int)sizeof a.want);
-        wl = (int)strlen(a.want);
-        while (wl > 0 && a.want[wl - 1] == '=')
-            a.want[--wl] = 0;
-        a.found = 0;
-        src_each(src, hash_cb, &a);
-        if (a.found) return 1;
-    }
+    if (has_hash_src && src_hash_matches(src, text, len))
+        return 1;
     if (!has_nonce_src && !has_hash_src &&
+        !(dir == CSPD_SCRIPT &&
+          src_has(src, "'strict-dynamic'")) &&
+        src_has(src, "'unsafe-inline'"))
+        return 1;
+    return 0;
+}
+/* CSP-S2: inline event-handler attribute,
+ * javascript: URL body, style attribute.  A hash
+ * source admits one only beside 'unsafe-hashes';
+ * 'unsafe-inline' admits one only when no nonce/hash
+ * source (and, for script, no 'strict-dynamic')
+ * makes the browser ignore it. */
+static int src_allows_attr(const char *src, int dir,
+                           const char *text, int len)
+{
+    if (src_has(src, "'unsafe-hashes'") &&
+        src_hash_matches(src, text, len))
+        return 1;
+    if (!src_has_prefix(src, "'nonce-") &&
+        !src_has_hash(src) &&
+        !(dir == CSPD_SCRIPT &&
+          src_has(src, "'strict-dynamic'")) &&
         src_has(src, "'unsafe-inline'"))
         return 1;
     return 0;
@@ -848,13 +1076,33 @@ static struct {
     JSValue ctor, proto, orig_eval, orig_func;
     int eval_wrapped;
 } g_csp;
-/* iframe child scratch policy (not in the live blob) */
+/* CSP-S2 child-document policy slots, one per frame
+ * index (iframe.c IF_MAX is 8; not in the live blob).
+ * Kept for the frame's lifetime: while that frame's
+ * script/handler runs, routed checks consult the
+ * child set instead of the embedding page's. */
+#define CSP_CHILD_SLOTS 8
+#define CSP_SLOT_POLICIES 2
 static struct {
     char url[512];
     struct url_parts page;
-    struct csp_policy pol;
+    struct csp_policy pol[CSP_SLOT_POLICIES];
+    int npol;
     int active;
-} g_csp_child;
+} g_csp_child[CSP_CHILD_SLOTS];
+/* CSP-S2 worker/SW realm policy slots, keyed by
+ * script URL, LRU-evicted (not in the live blob) */
+#define CSP_REALM_SLOTS 8
+static struct {
+    char url[512];
+    struct url_parts page;
+    struct csp_policy pol[CSP_SLOT_POLICIES];
+    int npol;
+    int used;
+    unsigned int seq;
+} g_csp_realm[CSP_REALM_SLOTS];
+static unsigned int g_csp_realm_seq;
+extern int iframe_cur_frame(void); /* iframe.c */
 
 static void record_violation(const struct csp_policy *pol,
                              int eff_dir,
@@ -895,33 +1143,40 @@ static void record_violation(const struct csp_policy *pol,
     }
 }
 
-/* generic check over all page policies.
+/* generic check over one policy set.
    kind: 0 = URL, 1 = inline, 2 = eval,
-   3 = URL-or-nonce (external script/style element).
+   3 = URL-or-nonce (external script/style element),
+   4 = attribute (handler / javascript: / style attr).
    record=0 probes without recording (dedupe path);
    *nvio_out counts policies that objected. */
-static int csp_check2(int dir, int kind, const char *url,
-                      const char *nonce, const char *text,
-                      int len, int record, int *nvio_out)
+static int check_set(const struct csp_policy *pols,
+                     int npol,
+                     const struct url_parts *page,
+                     int dir, int kind, const char *url,
+                     const char *nonce, const char *text,
+                     int len, int record, int *nvio_out)
 {
     int i, allowed = 1, nvio = 0;
     struct url_parts u;
     if (nvio_out) *nvio_out = 0;
-    if (g_csp.npol == 0) return 1;
+    if (npol == 0) return 1;
     if (kind == 0 || kind == 3) url_parse(url, &u);
-    for (i = 0; i < g_csp.npol; i++) {
-        const struct csp_policy *pol = &g_csp.pol[i];
+    for (i = 0; i < npol; i++) {
+        const struct csp_policy *pol = &pols[i];
         const char *src;
         int eff = eff_src(pol, dir, &src);
         int ok;
         if (eff < 0) continue;
         if (kind == 0)
-            ok = src_allows_url(src, &u, &g_csp.page);
+            ok = src_allows_url_dir(src, dir, &u, page);
         else if (kind == 3)
-            ok = src_allows_url(src, &u, &g_csp.page) ||
+            ok = src_allows_url_dir(src, dir, &u, page) ||
                  src_allows_nonce(src, nonce);
         else if (kind == 1)
-            ok = src_allows_inline(src, nonce, text, len);
+            ok = src_allows_inline_dir(src, dir, nonce,
+                                       text, len);
+        else if (kind == 4)
+            ok = src_allows_attr(src, dir, text, len);
         else
             ok = src_has(src, "'unsafe-eval'");
         if (!ok) {
@@ -931,14 +1186,38 @@ static int csp_check2(int dir, int kind, const char *url,
                     pol, eff,
                     (kind == 0 || kind == 3)
                         ? url
-                        : (kind == 1 ? "inline" : "eval"),
-                    kind == 1 ? text : 0);
+                        : (kind == 2 ? "eval" : "inline"),
+                    (kind == 1 || kind == 4) ? text : 0);
             if (!pol->report_only)
                 allowed = 0;
         }
     }
     if (nvio_out) *nvio_out = nvio;
     return allowed;
+}
+/* Page check, with CSP-S2 child routing: while a
+ * frame's script/handler runs (iframe_cur_frame) and
+ * that child carries its own policy, the child's set
+ * governs its loads instead of the embedding page's
+ * (frame-src itself stays the parent's embedding
+ * decision).  Async child callbacks that run as page
+ * timers carry no frame context and ride the page
+ * set - stated subset. */
+static int csp_check2(int dir, int kind, const char *url,
+                      const char *nonce, const char *text,
+                      int len, int record, int *nvio_out)
+{
+    int f = iframe_cur_frame();
+    if (f >= 0 && f < CSP_CHILD_SLOTS &&
+        g_csp_child[f].active && dir != CSPD_FRAME)
+        return check_set(g_csp_child[f].pol,
+                         g_csp_child[f].npol,
+                         &g_csp_child[f].page, dir, kind,
+                         url, nonce, text, len, record,
+                         nvio_out);
+    return check_set(g_csp.pol, g_csp.npol, &g_csp.page,
+                     dir, kind, url, nonce, text, len,
+                     record, nvio_out);
 }
 static int csp_check(int dir, int kind, const char *url,
                      const char *nonce, const char *text,
@@ -968,7 +1247,6 @@ int csp_allow_inline_dedupe(int dir, const char *nonce,
 {
     unsigned int h = 2166136261u;
     int i, nvio = 0, allowed;
-    if (g_csp.npol == 0) return 1;
     allowed = csp_check2(dir, 1, 0, nonce, text, len,
                          0, &nvio);
     if (nvio == 0) return allowed;
@@ -992,7 +1270,7 @@ int csp_allow_url_dedupe(int dir, const char *url)
 {
     unsigned int h = 2166136261u;
     int i, nvio = 0, allowed;
-    if (!url || !url[0] || g_csp.npol == 0) return 1;
+    if (!url || !url[0]) return 1;
     allowed = csp_check2(dir, 0, url, 0, 0, 0, 0, &nvio);
     if (nvio == 0) return allowed;
     h = (h ^ (unsigned int)(dir + 101)) * 16777619u;
@@ -1008,6 +1286,32 @@ int csp_allow_url_dedupe(int dir, const char *url)
 int csp_allow_eval(void)
 {
     return csp_check(CSPD_SCRIPT, 2, 0, 0, 0, 0);
+}
+int csp_allow_inline_handler(const char *text, int len)
+{
+    return csp_check(CSPD_SCRIPT, 4, 0, 0, text, len);
+}
+int csp_allow_style_attr(const char *text, int len)
+{
+    /* deduped like the inline-style gate: the cascade
+       re-walks attributes on every relayout */
+    unsigned int h = 2166136261u;
+    int i, nvio = 0, allowed;
+    allowed = csp_check2(CSPD_STYLE, 4, 0, 0, text, len,
+                         0, &nvio);
+    if (nvio == 0) return allowed;
+    h = (h ^ (unsigned int)(CSPD_STYLE + 201)) *
+        16777619u;
+    if (text)
+        for (i = 0; i < len; i++)
+            h = (h ^ (unsigned char)text[i]) *
+                16777619u;
+    for (i = 0; i < g_csp.ndedupe; i++)
+        if (g_csp.dedupe[i] == h)
+            return allowed;
+    if (g_csp.ndedupe < 32)
+        g_csp.dedupe[g_csp.ndedupe++] = h;
+    return csp_check(CSPD_STYLE, 4, 0, 0, text, len);
 }
 int csp_has_policy(void)
 {
@@ -1092,27 +1396,69 @@ void csp_add_meta(const char *content)
 
 /* frame-ancestors: the child's own header policy
    decides whether the embedding origin may frame it.
-   No directive = allowed (X-Frame-Options is not
-   modelled, stated). */
+   CSP-S2: X-Frame-Options rides alongside - DENY
+   refuses every embedder, SAMEORIGIN only a
+   same-origin one (scheme/host/effective-port vs the
+   child).  An enforcing frame-ancestors directive
+   overrides XFO entirely (the CSP rule); report-only
+   frame-ancestors records but does not override.
+   Several XFO headers: DENY wins over SAMEORIGIN
+   (most restrictive, stated); ALLOW-FROM and invalid
+   values are ignored (obsolete / parse-error rule). */
+static int xfo_value(const char *hdrs, int hlen)
+{
+    /* 0 none, 1 DENY, 2 SAMEORIGIN */
+    int p = 0, best = 0;
+    if (!hdrs || hlen <= 0) return 0;
+    while (p < hlen) {
+        int ls = p, le = p;
+        while (le < hlen && hdrs[le] != '\n') le++;
+        {
+            int e = le;
+            if (e > ls && hdrs[e - 1] == '\r') e--;
+            if (e - ls > 16 &&
+                ci_prefix(hdrs + ls,
+                          "x-frame-options:")) {
+                char val[64];
+                int n = e - (ls + 16), i = 0, o = 0;
+                const char *v = hdrs + ls + 16;
+                while (i < n && is_ws(v[i])) i++;
+                while (i < n && o < (int)sizeof val - 1 &&
+                       !is_ws(v[i]) && v[i] != ';')
+                    val[o++] = v[i++];
+                val[o] = 0;
+                if (ci_eq(val, "deny"))
+                    return 1;   /* most restrictive */
+                if (ci_eq(val, "sameorigin"))
+                    best = 2;
+            }
+        }
+        p = le + 1;
+    }
+    return best;
+}
 int csp_check_frame_ancestors(const char *hdrs, int hlen,
                               const char *child_url,
                               const char *parent_origin)
 {
     struct csp_policy pols[CSP_MAX_POLICIES];
-    int n = 0, i;
+    int n = 0, i, enforcing_ancestors = 0;
     struct url_parts parent, child;
     install_headers(hdrs, hlen, pols, &n,
                     CSP_MAX_POLICIES);
-    if (n == 0) return 1;
     url_parse(parent_origin, &parent);
     url_parse(child_url, &child);
     for (i = 0; i < n; i++) {
         const char *src;
         if (!pols[i].present[CSPD_FRAME_ANCESTORS])
             continue;
+        if (!pols[i].report_only)
+            enforcing_ancestors = 1;
         src = pols[i].src[CSPD_FRAME_ANCESTORS];
         /* 'self' is relative to the child origin */
-        if (!src_allows_url(src, &parent, &child)) {
+        if (!src_allows_url_dir(src,
+                                CSPD_FRAME_ANCESTORS,
+                                &parent, &child)) {
             record_violation(&pols[i],
                              CSPD_FRAME_ANCESTORS,
                              child_url, 0);
@@ -1120,50 +1466,173 @@ int csp_check_frame_ancestors(const char *hdrs, int hlen,
                 return 0;
         }
     }
+    if (!enforcing_ancestors) {
+        int xfo = xfo_value(hdrs, hlen);
+        int same = !parent.opaque && !child.opaque &&
+                   parent.host[0] && child.host[0] &&
+                   ci_eq(parent.scheme, child.scheme) &&
+                   ci_eq(parent.host, child.host) &&
+                   eff_port(&parent) == eff_port(&child);
+        if (xfo == 1 || (xfo == 2 && !same)) {
+            struct csp_policy syn;
+            char buf[640];
+            memset(&syn, 0, sizeof syn);
+            snprintf(syn.text, sizeof syn.text,
+                     "X-Frame-Options: %s",
+                     xfo == 1 ? "DENY" : "SAMEORIGIN");
+            snprintf(buf, sizeof buf,
+                     "CSP x-frame-options blocked "
+                     "value=%s url=%s",
+                     xfo == 1 ? "DENY" : "SAMEORIGIN",
+                     child_url ? child_url : "");
+            js_host_marker(buf);
+            record_violation(&syn,
+                             CSPD_FRAME_ANCESTORS,
+                             child_url, 0);
+            return 0;
+        }
+    }
     return 1;
 }
 
-/* child-document own policy for script gating */
-void csp_child_begin(const char *url, const char *hdrs,
-                     int hlen)
+/* CSP-S2 child-document own policy: header set at
+   load, meta appended by the frame processor; the
+   slot stays live for routed checks while child code
+   runs.  srcdoc/about:blank children carry no header
+   set (meta only); inheriting the embedding page's
+   policy for srcdoc is not modelled, stated. */
+void csp_child_begin(int idx, const char *url,
+                     const char *hdrs, int hlen)
 {
-    int n = 0;
-    memset(&g_csp_child, 0, sizeof g_csp_child);
-    scopy(g_csp_child.url, url,
-          (int)sizeof g_csp_child.url);
-    url_parse(url, &g_csp_child.page);
-    install_headers(hdrs, hlen, &g_csp_child.pol, &n, 1);
-    g_csp_child.active = n > 0;
-}
-int csp_child_allow_script(const char *url,
-                           const char *nonce,
-                           const char *text, int len)
-{
-    const char *src;
-    int eff, ok;
-    if (!g_csp_child.active) return 1;
-    eff = eff_src(&g_csp_child.pol, CSPD_SCRIPT, &src);
-    if (eff < 0) return 1;
-    if (url) {
-        struct url_parts u;
-        url_parse(url, &u);
-        ok = src_allows_url(src, &u, &g_csp_child.page) ||
-             src_allows_nonce(src, nonce);
-    } else {
-        ok = src_allows_inline(src, nonce, text, len);
+    if (idx < 0 || idx >= CSP_CHILD_SLOTS) return;
+    memset(&g_csp_child[idx], 0,
+           sizeof g_csp_child[idx]);
+    scopy(g_csp_child[idx].url, url,
+          (int)sizeof g_csp_child[idx].url);
+    url_parse(url, &g_csp_child[idx].page);
+    install_headers(hdrs, hlen, g_csp_child[idx].pol,
+                    &g_csp_child[idx].npol,
+                    CSP_SLOT_POLICIES);
+    g_csp_child[idx].active =
+        g_csp_child[idx].npol > 0;
+    if (g_csp_child[idx].active) {
+        char buf[640];
+        snprintf(buf, sizeof buf,
+                 "CSP child policy idx=%d n=%d url=%s",
+                 idx, g_csp_child[idx].npol,
+                 url ? url : "");
+        js_host_marker(buf);
     }
-    if (!ok) {
-        record_violation(&g_csp_child.pol, eff,
-                         url ? url : "inline",
-                         url ? 0 : text);
-        if (!g_csp_child.pol.report_only)
-            return 0;
-    }
-    return 1;
 }
-void csp_child_end(void)
+void csp_child_add_meta(int idx, const char *content)
 {
-    g_csp_child.active = 0;
+    if (idx < 0 || idx >= CSP_CHILD_SLOTS) return;
+    if (!content || !content[0]) return;
+    if (g_csp_child[idx].npol >= CSP_SLOT_POLICIES)
+        return;
+    policy_parse(
+        &g_csp_child[idx].pol[g_csp_child[idx].npol],
+        content, 0, 1);
+    g_csp_child[idx].npol++;
+    g_csp_child[idx].active = 1;
+    js_host_marker("CSP child meta policy installed");
+}
+int csp_child_allow(int idx, int dir, const char *url,
+                    const char *nonce, const char *text,
+                    int len)
+{
+    int kind;
+    if (idx < 0 || idx >= CSP_CHILD_SLOTS ||
+        !g_csp_child[idx].active)
+        return 1;
+    kind = url ? (nonce ? 3 : 0) : 1;
+    return check_set(g_csp_child[idx].pol,
+                     g_csp_child[idx].npol,
+                     &g_csp_child[idx].page, dir, kind,
+                     url, nonce, text, len, 1, 0);
+}
+
+/* child style-attribute gate (kind 4, style-src) */
+int csp_child_allow_attr(int idx, const char *text,
+                         int len)
+{
+    if (idx < 0 || idx >= CSP_CHILD_SLOTS ||
+        !g_csp_child[idx].active)
+        return 1;
+    return check_set(g_csp_child[idx].pol,
+                     g_csp_child[idx].npol,
+                     &g_csp_child[idx].page, CSPD_STYLE,
+                     4, 0, 0, text, len, 1, 0);
+}
+
+/* CSP-S2 worker/SW realm policy (see csp.h) */
+void csp_realm_install(const char *script_url,
+                       const char *hdrs, int hlen)
+{
+    int i, slot = -1, npol = 0;
+    struct csp_policy pols[CSP_SLOT_POLICIES];
+    if (!script_url || !script_url[0]) return;
+    install_headers(hdrs, hlen, pols, &npol,
+                    CSP_SLOT_POLICIES);
+    for (i = 0; i < CSP_REALM_SLOTS; i++)
+        if (g_csp_realm[i].used &&
+            strcmp(g_csp_realm[i].url, script_url) == 0)
+            slot = i;
+    if (npol == 0) {
+        /* the script response carries no policy now:
+           any stale slot for it clears, and the realm
+           falls back to the page set (stated) */
+        if (slot >= 0)
+            g_csp_realm[slot].used = 0;
+        return;
+    }
+    if (slot < 0) {
+        unsigned int oldest = ~0u;
+        for (i = 0; i < CSP_REALM_SLOTS; i++) {
+            if (!g_csp_realm[i].used) {
+                slot = i;
+                break;
+            }
+            if (g_csp_realm[i].seq < oldest) {
+                oldest = g_csp_realm[i].seq;
+                slot = i;
+            }
+        }
+    }
+    memset(&g_csp_realm[slot], 0,
+           sizeof g_csp_realm[slot]);
+    scopy(g_csp_realm[slot].url, script_url,
+          (int)sizeof g_csp_realm[slot].url);
+    url_parse(script_url, &g_csp_realm[slot].page);
+    memcpy(g_csp_realm[slot].pol, pols, sizeof pols);
+    g_csp_realm[slot].npol = npol;
+    g_csp_realm[slot].used = 1;
+    g_csp_realm[slot].seq = ++g_csp_realm_seq;
+    {
+        char buf[640];
+        snprintf(buf, sizeof buf,
+                 "CSP realm policy n=%d url=%s", npol,
+                 script_url);
+        js_host_marker(buf);
+    }
+}
+int csp_realm_allow_url(const char *script_url, int dir,
+                        const char *url)
+{
+    int i;
+    if (!script_url || !url || !url[0])
+        return -1;
+    for (i = 0; i < CSP_REALM_SLOTS; i++) {
+        if (!g_csp_realm[i].used ||
+            strcmp(g_csp_realm[i].url, script_url) != 0)
+            continue;
+        g_csp_realm[i].seq = ++g_csp_realm_seq;
+        return check_set(g_csp_realm[i].pol,
+                         g_csp_realm[i].npol,
+                         &g_csp_realm[i].page, dir, 0,
+                         url, 0, 0, 0, 1, 0);
+    }
+    return -1;
 }
 
 /* ---------- JS surface: event + reports ---------- */

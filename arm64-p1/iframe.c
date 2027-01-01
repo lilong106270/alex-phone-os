@@ -1966,6 +1966,12 @@ static void process_subdocument(int idx,
     int root = F->root;
     int scripts[64], nscripts = 0;
     int styles[32], nstyles = 0;
+    /* CSP-S2 child subresource gate lists */
+    int metas[8], nmetas = 0;
+    int imgs[64], nimgs = 0;
+    int links[32], nlinks = 0;
+    int objects[16], nobjects = 0;
+    int sattrs[64], nsattrs = 0;
     int body = -1, head = -1, html = -1;
     int stack[512], sp = 0, i;
     char tag[24];
@@ -1981,7 +1987,19 @@ static void process_subdocument(int idx,
                 scripts[nscripts++] = n;
             else if (seq(tag, "style") && nstyles < 32)
                 styles[nstyles++] = n;
-            else if (seq(tag, "title") && !F->title[0])
+            else if (seq(tag, "meta") && nmetas < 8)
+                metas[nmetas++] = n;
+            else if (seq(tag, "img") && nimgs < 64)
+                imgs[nimgs++] = n;
+            else if (seq(tag, "link") && nlinks < 32)
+                links[nlinks++] = n;
+            else if ((seq(tag, "object") ||
+                      seq(tag, "embed")) &&
+                     nobjects < 16)
+                objects[nobjects++] = n;
+            if (nsattrs < 64 && dom_has_attr(n, "style"))
+                sattrs[nsattrs++] = n;
+            if (seq(tag, "title") && !F->title[0])
                 dom_text_get(n, F->title,
                              (int)sizeof F->title);
             else if (seq(tag, "body") && body < 0)
@@ -1996,6 +2014,123 @@ static void process_subdocument(int idx,
             kids[nk++] = c;
         while (nk > 0 && sp < 512)
             stack[sp++] = kids[--nk];
+    }
+    /* CSP-S2: the child document's own policy -
+       header set from the load, then <meta> policies
+       in document order (position relative to the
+       scripts is not modelled: the whole document is
+       already parsed when this runs, stated).  Its
+       img/style/object subresources gate here: a
+       blocked img/link/object loses its URL
+       attribute, a blocked inline sheet is detached,
+       a blocked style attribute is cleared.  The
+       engine loads no child img/external sheet at
+       all (stated subset), so the gate is the
+       enforcement record plus attribute removal;
+       child connect-src gates live in csp.c routing
+       while child code runs. */
+    csp_child_begin(idx, F->url, child_hdrs, child_hlen);
+    for (i = 0; i < nmetas; i++) {
+        char equiv[64];
+        static char content[1024];
+        equiv[0] = 0;
+        content[0] = 0;
+        if (dom_get_attr(metas[i], "http-equiv", equiv,
+                         (int)sizeof equiv) >= 0 &&
+            dom_get_attr(metas[i], "content", content,
+                         (int)sizeof content) >= 0 &&
+            content[0]) {
+            /* case-insensitive contains, the ui.c
+               meta rule */
+            const char *want =
+                "content-security-policy";
+            int wl = 23, el = (int)strlen(equiv), a, b;
+            for (a = 0; a + wl <= el; a++) {
+                for (b = 0; b < wl; b++)
+                    if (if_lower((u8)equiv[a + b]) !=
+                        want[b])
+                        break;
+                if (b == wl) {
+                    csp_child_add_meta(idx, content);
+                    break;
+                }
+            }
+        }
+    }
+    for (i = 0; i < nimgs; i++) {
+        char src[512], abs[512];
+        if (dom_get_attr(imgs[i], "src", src,
+                         (int)sizeof src) >= 0 &&
+            src[0] &&
+            sw_host_resolve(F->url, src, abs,
+                            (int)sizeof abs) == 0 &&
+            !csp_child_allow(idx, CSPD_IMG, abs, 0, 0,
+                             0))
+            dom_set_attr(imgs[i], "src", "");
+    }
+    for (i = 0; i < nlinks; i++) {
+        char rel[64], href[512], abs[512], nonce[64];
+        rel[0] = 0;
+        nonce[0] = 0;
+        dom_get_attr(links[i], "rel", rel,
+                     (int)sizeof rel);
+        dom_get_attr(links[i], "nonce", nonce,
+                     (int)sizeof nonce);
+        if (dom_get_attr(links[i], "href", href,
+                         (int)sizeof href) >= 0 &&
+            href[0] && strstr(rel, "stylesheet") &&
+            sw_host_resolve(F->url, href, abs,
+                            (int)sizeof abs) == 0 &&
+            !csp_child_allow(idx, CSPD_STYLE, abs,
+                             nonce[0] ? nonce : 0, 0, 0))
+            dom_set_attr(links[i], "href", "");
+    }
+    for (i = 0; i < nstyles; i++) {
+        char nonce[64];
+        char *code = (char *)malloc(32 * 1024);
+        nonce[0] = 0;
+        dom_get_attr(styles[i], "nonce", nonce,
+                     (int)sizeof nonce);
+        if (code) {
+            int clen;
+            dom_text_get(styles[i], code, 32 * 1024);
+            clen = (int)strlen(code);
+            if (clen > 0 &&
+                !csp_child_allow(idx, CSPD_STYLE, 0,
+                                 nonce, code, clen))
+                dom_detach_node(styles[i]);
+            free(code);
+        }
+    }
+    for (i = 0; i < nsattrs; i++) {
+        static char sattr[1024];
+        if (dom_get_attr(sattrs[i], "style", sattr,
+                         (int)sizeof sattr) >= 0 &&
+            sattr[0]) {
+            /* style-attribute rule against the child
+               set (unsafe-hashes / unsafe-inline) */
+            if (!csp_child_allow_attr(
+                    idx, sattr, (int)strlen(sattr)))
+                dom_set_attr(sattrs[i], "style", "");
+        }
+    }
+    for (i = 0; i < nobjects; i++) {
+        char tag2[24], src[512], abs[512];
+        dom_tag_name(objects[i], tag2,
+                     (int)sizeof tag2);
+        if (dom_get_attr(objects[i],
+                         seq(tag2, "object") ? "data"
+                                             : "src",
+                         src, (int)sizeof src) >= 0 &&
+            src[0] &&
+            sw_host_resolve(F->url, src, abs,
+                            (int)sizeof abs) == 0 &&
+            !csp_child_allow(idx, CSPD_OBJECT, abs, 0,
+                             0, 0))
+            dom_set_attr(objects[i],
+                         seq(tag2, "object") ? "data"
+                                             : "src",
+                         "");
     }
     /* move head styles + body children to the root,
        then detach the html/head/body shells */
@@ -2021,10 +2156,10 @@ static void process_subdocument(int idx,
        the elements (stated) */
     {
         int run = !frame_sandboxed(idx, FRAME_F_SCRIPTS);
-        /* CSP-S1: the child document's own header policy
-           gates its scripts (meta policy in a child is
-           not modelled - stated) */
-        csp_child_begin(F->url, child_hdrs, child_hlen);
+        /* CSP-S1/S2: the child document's own policy
+           (installed above, header + meta) gates its
+           scripts; the slot stays live after this for
+           routed connect/handler checks */
         for (i = 0; i < nscripts; i++) {
             int sn = scripts[i];
             char type[64], src[512], nonce[64];
@@ -2066,8 +2201,9 @@ static void process_subdocument(int idx,
                     if (sw_host_resolve(F->url, src, abs,
                                         (int)sizeof abs) ==
                             0 &&
-                        csp_child_allow_script(abs, nonce,
-                                               0, 0) &&
+                        csp_child_allow(idx, CSPD_SCRIPT,
+                                        abs, nonce, 0,
+                                        0) &&
                         ({ struct fm_ctx sctx;
                            char rp[128];
                            int ovr = FM_POL_NONE;
@@ -2129,8 +2265,9 @@ static void process_subdocument(int idx,
                         dom_text_get(sn, code, 96 * 1024);
                         clen = (int)strlen(code);
                         if (code[0] &&
-                            csp_child_allow_script(
-                                0, nonce, code, clen))
+                            csp_child_allow(
+                                idx, CSPD_SCRIPT, 0,
+                                nonce, code, clen))
                             run_child_script(idx, code,
                                              "inline");
                         free(code);
@@ -2141,7 +2278,6 @@ static void process_subdocument(int idx,
         }
         if (!run && nscripts > 0)
             marker2("scripts-blocked", F->url, "");
-        csp_child_end();
     }
 }
 

@@ -52377,6 +52377,19 @@ def main_csp():
     /csp-ancestors.html frame-ancestors none/self/cross
     + child own policy. /csp-worker.html worker-src
     blob: only. /csp-eval.html unsafe-eval.
+    CSP-S2 legs: /csp2-hash.html sha384/512 script +
+    style hash sources. /csp2-strict.html
+    strict-dynamic (host + unsafe-inline ignored,
+    nonce admits). /csp2-handler*.html unsafe-hashes
+    handler + javascript: URL, unsafe-inline alone,
+    and both blocked. /csp2-object*.html object-src
+    none/self serial markers. /csp2-manifest*.html
+    manifest-src none/self. /csp2-xfo.html
+    X-Frame-Options DENY/SAMEORIGIN + frame-ancestors
+    override (serial). /csp2-child.html child header
+    + meta policy connect/img/style gates.
+    /csp2-worker*.html + /csp2-sw/page.html realm
+    script-response policy connect-src.
     /csp-base.html <base> resolution + same form submit
     tap navigates. /csp-demo.html tap blocked actions.
     Evidence: logs/parallel-csp-serial.log,
@@ -52599,6 +52612,102 @@ def main_csp():
              ["blob", "self-blocked"], "done")
         page("127.0.0.1:8130/csp-eval.html", "CSP Eval",
              "CSPEVAL", ["unsafe-eval"], "done")
+
+        # CSP-S2 legs
+        page("127.0.0.1:8130/csp2-hash.html",
+             "CSP2 Hash", "CSP2HASH",
+             ["sha384", "sha512", "hash-blocked",
+              "style-sha384"], "done")
+        page("127.0.0.1:8130/csp2-strict.html",
+             "CSP2 Strict", "CSP2SD",
+             ["ext-host-blocked", "ext-nonce",
+              "inline-blocked"], "done")
+        page("127.0.0.1:8130/csp2-handler.html",
+             "CSP2 Handler", "CSP2HND",
+             ["handler-hash", "handler-blocked",
+              "jsurl-hash"], "done")
+        page("127.0.0.1:8130/csp2-handler2.html",
+             "CSP2 Handler Unsafe", "CSP2HND2",
+             ["handler-unsafe-inline",
+              "jsurl-unsafe-inline"], "done")
+        page("127.0.0.1:8130/csp2-handler3.html",
+             "CSP2 Handler Blocked", "CSP2HND3",
+             ["handler-blocked", "jsurl-blocked"],
+             "done")
+        off = page("127.0.0.1:8130/csp2-object.html",
+                   "CSP2 Object", "CSP2OBJ",
+                   ["object-page"], "done")
+        chunk = log_from(off)
+        if chunk.count("UI CSP object blocked") < 2 or \
+                "directive=object-src" not in chunk:
+            raise RuntimeError(
+                "object-src block markers missing: " +
+                str([ln for ln in chunk.splitlines()
+                     if "object" in ln][-6:]))
+        steps.append("object-src none blocks object+embed")
+        off = page("127.0.0.1:8130/csp2-object-ok.html",
+                   "CSP2 Object OK", "CSP2OBJOK",
+                   ["object-ok-page"], "done")
+        if "UI CSP object allowed" not in log_from(off):
+            raise RuntimeError(
+                "object-src self allowed marker missing")
+        steps.append("object-src self allowed ok")
+        off = page("127.0.0.1:8130/csp2-manifest.html",
+                   "CSP2 Manifest", "CSP2MAN",
+                   ["manifest-page"], "done")
+        if not wait_marker(
+                off, "directive=manifest-src", 30) or \
+                not wait_marker(
+                    off,
+                    "notinstallable reason=manifest-csp",
+                    30):
+            raise RuntimeError(
+                "manifest-src block markers missing")
+        steps.append("manifest-src none blocks fetch")
+        off = page(
+            "127.0.0.1:8130/csp2-manifest-ok.html",
+            "CSP2 Manifest OK", "CSP2MANOK",
+            ["manifest-ok-page"], "done")
+        if not wait_marker(
+                off, "UI PWA manifest name=CSP2 App", 30):
+            raise RuntimeError(
+                "manifest-src self fetch marker missing")
+        steps.append("manifest-src self fetches ok")
+        off = page("127.0.0.1:8130/csp2-xfo.html",
+                   "CSP2 XFO", "CSP2XFO",
+                   ["xfo-deny", "xfo-sameorigin-cross",
+                    "xfo-sameorigin-same"], "done")
+        # 4th (override) frame load can lag the page
+        # script; wait for its serial load line
+        wait_marker(off, "csp2-kid-override", 30)
+        chunk = log_from(off)
+        if chunk.count(
+                "CSP x-frame-options blocked") != 2:
+            raise RuntimeError(
+                "xfo blocked count != 2: " +
+                str([ln for ln in chunk.splitlines()
+                     if "x-frame" in ln][-6:]))
+        if "csp2-kid-override" not in chunk:
+            raise RuntimeError(
+                "frame-ancestors override load missing")
+        steps.append(
+            "xfo deny/sameorigin + ancestors override")
+        page("127.0.0.1:8130/csp2-child.html",
+             "CSP2 Child", "CSP2CHILD",
+             ["child-connect", "child-img",
+              "child-style-link", "child-style-attr",
+              "child-meta-script", "child-meta-img"],
+             "done")
+        page("127.0.0.1:8130/csp2-worker.html",
+             "CSP2 Worker Realm", "CSP2WK",
+             ["realm-connect-allowed"], "done")
+        page("127.0.0.1:8130/csp2-worker2.html",
+             "CSP2 Worker Realm Blocked", "CSP2WK2",
+             ["realm-connect-blocked"], "done")
+        page("127.0.0.1:8130/csp2-sw/page.html",
+             "CSP2 SW Realm", "CSP2SW",
+             ["controller", "sw-realm-connect"],
+             "done")
 
         # base resolution + same-origin form submit tap
         page("127.0.0.1:8130/csp-base.html", "CSP Base",

@@ -40823,14 +40823,14 @@ static void web_cascade(const struct sel_ops *ops, int h,
     const struct web_cstyle *par = web_eff();
     int specs[CSP_N];
     int i;
-    /* CSP-S1: style-src gates style attributes
-       ('unsafe-inline' / hash; nonce cannot apply).
+    /* CSP-S1/S2: style-src gates style attributes
+       ('unsafe-hashes' + hash, or 'unsafe-inline'
+       when not ignored; nonce cannot apply).
        Deduped: the cascade runs per relayout/computed
        walk. CSSOM-set attributes ride the same gate -
        stated subset deviation. */
     if (has_inl && inl && inl[0] &&
-        !csp_allow_inline_dedupe(CSPD_STYLE, 0, inl,
-                                 web_slen(inl)))
+        !csp_allow_style_attr(inl, web_slen(inl)))
         has_inl = 0;
     out->color = par->color;
     out->bg = par->bg;
@@ -70184,6 +70184,36 @@ static void web_parse(const u8 *s, int len)
                     web_text_break();
                     g_web_prev_space = 1;
                 } else if (is_void) {
+                    /* CSP-S2: <embed> is void, so its
+                       object-src gate lives here; the
+                       <object> gate is in the element
+                       branch below.  Same stated
+                       no-load-path record. */
+                    if (!g_dom_reparse &&
+                        s_eq(name, "embed")) {
+                        static char esrc[WEB_URL_MAX];
+                        static char eres[WEB_URL_MAX];
+                        esrc[0] = 0;
+                        web_attr(s, p, tend, "src", esrc,
+                                 (int)sizeof esrc);
+                        if (esrc[0]) {
+                            int ok;
+                            web_decode_attr(esrc);
+                            if (web_resolve(
+                                    web_base_url(), esrc,
+                                    eres) != 0)
+                                web_scopy(eres, esrc,
+                                          WEB_URL_MAX);
+                            ok = csp_allow_url_dedupe(
+                                CSPD_OBJECT, eres);
+                            u_puts("UI CSP object ");
+                            u_puts(ok ? "allowed"
+                                      : "blocked");
+                            u_puts(" url=");
+                            u_puts(eres);
+                            u_putc('\n');
+                        }
+                    }
                     if (s_eq(name, "hr")) {
                         web_break(16 + g_web_pending_mb);
                         g_web_pending_mb = 0;
@@ -70192,6 +70222,44 @@ static void web_parse(const u8 *s, int len)
                 } else {
                     struct web_cstyle st;
                     int is_link = 0;
+                    /* CSP-S2: object-src gates <object
+                       data> / <embed src>.  The engine
+                       has no plugin/object load path, so
+                       the gate records the would-be load
+                       (violation + marker) and layout
+                       proceeds as before - stated.  Fresh
+                       parse only, so relayout reparses
+                       do not re-record. */
+                    if (!g_dom_reparse &&
+                        (s_eq(name, "object") ||
+                         s_eq(name, "embed"))) {
+                        static char osrc[WEB_URL_MAX];
+                        static char ores[WEB_URL_MAX];
+                        osrc[0] = 0;
+                        web_attr(s, p, tend,
+                                 s_eq(name, "object")
+                                     ? "data" : "src",
+                                 osrc, (int)sizeof osrc);
+                        if (osrc[0]) {
+                            web_decode_attr(osrc);
+                            if (web_resolve(
+                                    web_base_url(), osrc,
+                                    ores) != 0)
+                                web_scopy(ores, osrc,
+                                          WEB_URL_MAX);
+                            {
+                                int ok =
+                                    csp_allow_url_dedupe(
+                                        CSPD_OBJECT, ores);
+                                u_puts("UI CSP object ");
+                                u_puts(ok ? "allowed"
+                                          : "blocked");
+                                u_puts(" url=");
+                                u_puts(ores);
+                                u_putc('\n');
+                            }
+                        }
+                    }
                     if (s_eq(name, "a")) {
                         static char href[WEB_URL_MAX];
                         static char resolved[WEB_URL_MAX];
@@ -72339,6 +72407,56 @@ static void tls_js_done(struct tls_pjob *j)
     sri_queue_event(sc->node, sc->state != 1);
 }
 
+/* CSP-S2: a javascript: URL navigation (location
+   assignment / assign / replace - anchor hrefs with
+   this scheme never become links in this engine,
+   stated) evaluates its percent-decoded body in the
+   page, gated by the script-src-attr rule
+   ('unsafe-hashes' + hash of the decoded body, or
+   'unsafe-inline' when not ignored).  Returns 1 when
+   the URL was a javascript: URL (ran or blocked),
+   0 when it is an ordinary navigation.  The result
+   value / document replacement a string result would
+   cause in a browser is not modelled, stated. */
+static int web_js_url_nav(const char *url)
+{
+    static char code[WEB_URL_MAX];
+    const char *body;
+    int o = 0;
+    if (!web_starts_ci(url, "javascript:"))
+        return 0;
+    body = url + 11;
+    while (*body == ' ' || *body == '\t' ||
+           *body == '\n' || *body == '\r')
+        body++;
+    while (*body && o < WEB_URL_MAX - 1) {
+        if (*body == '%' && body[1] && body[2]) {
+            int hi = -1, lo = -1, k;
+            const char *hex = "0123456789abcdef";
+            for (k = 0; k < 16; k++) {
+                if (web_lower(body[1]) == hex[k])
+                    hi = k;
+                if (web_lower(body[2]) == hex[k])
+                    lo = k;
+            }
+            if (hi >= 0 && lo >= 0) {
+                code[o++] = (char)(hi * 16 + lo);
+                body += 3;
+                continue;
+            }
+        }
+        code[o++] = *body++;
+    }
+    code[o] = 0;
+    if (!csp_allow_inline_handler(code, o)) {
+        u_puts("UI WEB javascript-url blocked\n");
+        return 1;
+    }
+    u_puts("UI WEB javascript-url ran\n");
+    js_eval_script(code, o, "javascript:");
+    return 1;
+}
+
 static int web_js_load(void)
 {
     static char loc[WEB_URL_MAX], nxt[WEB_URL_MAX],
@@ -72474,6 +72592,10 @@ static int web_js_load(void)
             return 1;
         }
         if (js_take_nav(nav, (int)sizeof(nav))) {
+            /* CSP-S2: javascript: URL runs in-page,
+               no navigation, scripts continue */
+            if (web_js_url_nav(nav))
+                continue;
             js_end_page();
             if (g_js_hops >= 5) {
                 js_host_marker("navstop");
@@ -75560,6 +75682,13 @@ static void pwa_evaluate(void)
     g_pwa_cand.theme = PX(37, 99, 235);
     g_pwa_cand.bg = PX(13, 17, 38);
     web_scopy(g_pwa_cand.display, "browser", 16);
+    /* CSP-S2: manifest-src gates the manifest fetch
+       (each redirect hop re-gated below) */
+    if (!csp_allow_url(CSPD_MANIFEST,
+                       g_pwa_eval_manifest)) {
+        pwa_notinstallable("manifest-csp");
+        return;
+    }
     /* fetch manifest (redirects followed, 3 hops) */
     {
         static char cur[PWA_URL_MAX];
@@ -75578,6 +75707,11 @@ static void pwa_evaluate(void)
                 static char nxt[WEB_URL_MAX];
                 if (web_resolve(cur, loc, nxt) != 0)
                     break;
+                /* CSP-S2: redirect hop re-gated */
+                if (!csp_allow_url(CSPD_MANIFEST, nxt)) {
+                    st = -2;
+                    break;
+                }
                 web_scopy(cur, nxt, PWA_URL_MAX);
                 continue;
             }
@@ -75585,6 +75719,10 @@ static void pwa_evaluate(void)
         }
         fm_disarm();
         web_scopy(g_pwa_eval_manifest, cur, PWA_URL_MAX);
+    }
+    if (st == -2) {
+        pwa_notinstallable("manifest-csp");
+        return;
     }
     if (st != 200) {
         pwa_notinstallable("manifest-fetch");
@@ -83425,6 +83563,9 @@ static int web_js_nav_pending(void)
     if (nav_pending_consume())
         return 1;
     if (!js_take_nav(nav, (int)sizeof nav))
+        return 0;
+    /* CSP-S2: javascript: URL runs in-page */
+    if (web_js_url_nav(nav))
         return 0;
     web_fm_nav_arm_script();
     js_end_page();
@@ -93024,12 +93165,16 @@ void ui_main(const void *dtb_ptr)
             web_anim_tick();
             svg_smil_tick(); /* SVG-S2 */
             if (js_take_nav(jsnav, (int)sizeof(jsnav))) {
-                web_fm_nav_arm_script();
-                js_end_page();
-                if (web_resolve(web_base_url(), jsnav, jstgt) == 0)
-                    web_navigate(jstgt);
-                else
-                    web_navigate(jsnav);
+                /* CSP-S2: javascript: URL runs in-page */
+                if (!web_js_url_nav(jsnav)) {
+                    web_fm_nav_arm_script();
+                    js_end_page();
+                    if (web_resolve(web_base_url(), jsnav,
+                                    jstgt) == 0)
+                        web_navigate(jstgt);
+                    else
+                        web_navigate(jsnav);
+                }
             }
         }
         /* GIF-S2: pump the gallery GIF animation while

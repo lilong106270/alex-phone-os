@@ -610,12 +610,22 @@ int wg_fetch(const struct wg_req *rq, char *hdrs,
     if (hdrcap > 0)
         hdrs[0] = 0;
 
-    /* CSP-S1: connect-src gates the worker fetch
-     * against the creating page's policy (stated
-     * inheritance - see wgate.h) */
-    if (!csp_allow_url(CSPD_CONNECT, rq->url)) {
-        wg_marker("blocked csp", rq->url);
-        return -1;
+    /* CSP-S1/S2: connect-src gates the worker fetch.
+     * The realm's own script-response policy governs
+     * when one is installed; otherwise the creating
+     * page's set (stated inheritance - see wgate.h) */
+    {
+        int realm = rq->csp_realm_url
+                        ? csp_realm_allow_url(
+                              rq->csp_realm_url,
+                              CSPD_CONNECT, rq->url)
+                        : -1;
+        if (realm == 0 ||
+            (realm < 0 &&
+             !csp_allow_url(CSPD_CONNECT, rq->url))) {
+            wg_marker("blocked csp", rq->url);
+            return -1;
+        }
     }
 
     xo = wg_is_xo(rq->url, origin);

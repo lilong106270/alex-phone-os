@@ -2040,16 +2040,25 @@ static int wk_data_url_decode(const char *url, char **out,
     *out_len = o;
     return 0;
 }
-/* fetch a script body synchronously; 0 ok */
+/* fetch a script body synchronously; 0 ok.  CSP-S2:
+   the response header block is handed back (hdrs_out
+   may be 0) so the caller can install the realm
+   policy from the worker script response */
 static int wk_fetch_script(const char *url, char **out,
                            int *out_len, char *final_url,
                            int final_cap,
                            const char *initiator,
                            int policy, const char *mode,
-                           const char *dest)
+                           const char *dest,
+                           char *hdrs_out, int hdrs_cap,
+                           int *hlen_out)
 {
     int status = -1, hlen = 0;
     char hdrs[2048];
+    if (hdrs_out && hdrs_cap > 0)
+        hdrs_out[0] = 0;
+    if (hlen_out)
+        *hlen_out = 0;
     char *body = 0;
     int blen = 0, rc;
     if (wk_starts(url, "data:")) {
@@ -2095,6 +2104,14 @@ static int wk_fetch_script(const char *url, char **out,
     if (blen > WK_SCRIPT_MAX) {
         free(body);
         return -1;
+    }
+    if (hdrs_out && hdrs_cap > 0) {
+        int hn = hlen < hdrs_cap - 1 ? hlen
+                                     : hdrs_cap - 1;
+        memcpy(hdrs_out, hdrs, (size_t)hn);
+        hdrs_out[hn] = 0;
+        if (hlen_out)
+            *hlen_out = hn;
     }
     *out = body;
     *out_len = blen;
@@ -2681,22 +2698,37 @@ static JSValue wk_create_worker(JSContext *ctx, int shared,
         wk_scopy(g_wk.workers[wi].origin, origin,
                  sizeof g_wk.workers[wi].origin);
         wk_scopy(final_url, url, sizeof final_url);
-        if (wk_fetch_script(
-                url, &script, &slen, final_url,
-                sizeof final_url,
-                g_wk.clients[client].base_url,
-                fm_current_policy(), "same-origin",
-                shared ? "sharedworker" : "worker") != 0) {
-            g_wk.workers[wi].state = 3; /* dead: error event */
-            wk_marker("load fail ", url);
-        } else {
-            g_wk.workers[wi].script = script;
-            g_wk.workers[wi].script_len = slen;
-            g_wk.workers[wi].state = 0;
-            if (!wk_starts(final_url, "data:") &&
-                !wk_starts(final_url, "blob:"))
-                wk_scopy(g_wk.workers[wi].url, final_url,
-                         sizeof g_wk.workers[wi].url);
+        {
+            static char script_hdrs[2048];
+            int script_hlen = 0;
+            if (wk_fetch_script(
+                    url, &script, &slen, final_url,
+                    sizeof final_url,
+                    g_wk.clients[client].base_url,
+                    fm_current_policy(), "same-origin",
+                    shared ? "sharedworker" : "worker",
+                    script_hdrs,
+                    (int)sizeof script_hdrs,
+                    &script_hlen) != 0) {
+                g_wk.workers[wi].state = 3;
+                wk_marker("load fail ", url);
+            } else {
+                g_wk.workers[wi].script = script;
+                g_wk.workers[wi].script_len = slen;
+                g_wk.workers[wi].state = 0;
+                if (!wk_starts(final_url, "data:") &&
+                    !wk_starts(final_url, "blob:"))
+                    wk_scopy(g_wk.workers[wi].url,
+                             final_url,
+                             sizeof g_wk.workers[wi].url);
+                /* CSP-S2: the worker script response
+                   policy installs as this realm's set
+                   (a response without CSP clears any
+                   stale slot) */
+                csp_realm_install(g_wk.workers[wi].url,
+                                  script_hdrs,
+                                  script_hlen);
+            }
         }
     }
 worker_object:
@@ -2911,19 +2943,28 @@ static JSValue wk_import_scripts(JSContext *ctx,
                     ctx, "NetworkError",
                     "importScripts must be same-origin");
         }
-        /* WGATE-S1: importScripts rides the creating
-           page's CSP script-src (stated inheritance);
-           the same-origin rule above stays */
-        if (!csp_allow_url(CSPD_SCRIPT, url))
-            return wk_throw_dom(ctx, "NetworkError",
-                                "importScripts blocked "
-                                "by CSP");
+        /* WGATE-S1/CSP-S2: importScripts rides the
+           realm's own script-src when the worker
+           script carried a policy, else the creating
+           page's (stated inheritance); the same-origin
+           rule above stays.  An imported script's own
+           CSP header does not replace the realm set. */
+        {
+            int realm = csp_realm_allow_url(
+                g_wk.workers[wi].url, CSPD_SCRIPT, url);
+            if (realm == 0 ||
+                (realm < 0 &&
+                 !csp_allow_url(CSPD_SCRIPT, url)))
+                return wk_throw_dom(
+                    ctx, "NetworkError",
+                    "importScripts blocked by CSP");
+        }
         wk_scopy(final_url, url, sizeof final_url);
         if (wk_fetch_script(url, &script, &slen, final_url,
                             sizeof final_url,
                             g_wk.workers[wi].url,
                             FM_POL_DEFAULT, "same-origin",
-                            "script") != 0)
+                            "script", 0, 0, 0) != 0)
             return wk_throw_dom(ctx, "NetworkError",
                                 "importScripts load failed");
         v = JS_Eval(ctx, script, (size_t)slen, url,
@@ -3302,16 +3343,17 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
                  sizeof ctype);
     wk_scopy(final_url, url, sizeof final_url);
     {
-        /* WGATE-S1: CSP connect-src + CORS/PNA/
-           Permissions-Policy gate + Origin injection,
-           against the creating page's policy state
-           (stated inheritance) */
+        /* WGATE-S1/CSP-S2: CSP connect-src (realm
+           policy when installed, else the creating
+           page's - stated inheritance) + CORS/PNA/
+           Permissions-Policy gate + Origin injection */
         struct wg_req rq;
         struct wg_out gout;
         char vis[4096];
         int vlen;
         memset(&rq, 0, sizeof rq);
         rq.worker_url = g_wk.workers[wi].url;
+        rq.csp_realm_url = g_wk.workers[wi].url;
         rq.url = url;
         rq.method = method;
         rq.hdrtext = hdrtext[0] ? hdrtext : 0;
