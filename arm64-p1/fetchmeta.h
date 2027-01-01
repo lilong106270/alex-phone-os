@@ -46,6 +46,31 @@ struct fm_ctx {
     int cors_origin; /* SRI-S1: send Origin on a
                         cross-origin CORS-mode request
                         (script/link crossorigin) */
+    int origin_always; /* ORIGIN-S2: send Origin on
+                        every hop, same-origin hops
+                        included (form POST navigation,
+                        WebSocket handshake, manifest
+                        cors fetch, sendBeacon's plan
+                        twin in jsrun.c).  The value is
+                        origin_value when the caller
+                        captured the initiator document's
+                        effective origin (opaque =
+                        "null", document.domain relaxed
+                        form included); otherwise it is
+                        derived from the initiator URL,
+                        and an opaque / non-http(s) /
+                        empty initiator serializes as
+                        "null" (the spec rule).  The ctx
+                        rides the whole redirect walk
+                        unchanged, so the header is kept
+                        on every hop - including a
+                        301/302/303 downgrade to GET -
+                        stated, matching the fetch
+                        layer's per-hop Origin tainting
+                        rather than dropping it. */
+    char origin_value[320]; /* ORIGIN-S2: captured
+                        effective origin, "" = derive
+                        from initiator */
     int mode_hop;    /* WGATE-S10: classic-script
                         import (importScripts) -
                         Sec-Fetch-Mode is recomputed

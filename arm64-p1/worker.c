@@ -4450,6 +4450,174 @@ static void wk_define_on(JSContext *ctx, JSValue obj,
         JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
     JS_FreeAtom(ctx, at);
 }
+/* ORIGIN-S2: WorkerNavigator.sendBeacon - POST,
+   mode no-cors, credentials include, through the
+   same wg_fetch gate as worker fetch (CSP
+   connect-src inside, Origin injected by the gate:
+   a POST always carries it).  The worker realm's
+   fetch model is synchronous, so the beacon sends
+   synchronously too (stated; the page realm queues
+   asynchronously).  Returns true when the beacon
+   was accepted for sending (transport outcome is
+   fire-and-forget, the spec queue semantics),
+   false on a bad/non-http(s) URL or a body over
+   the 64 KiB beacon cap.  Data subset: string
+   (text/plain;charset=UTF-8), Blob (its type),
+   ArrayBuffer / typed array (octet-stream),
+   URLSearchParams (urlencoded); other values
+   stringify (stated).  No FormData in this realm. */
+static JSValue wk_send_beacon(JSContext *ctx,
+                              JSValueConst t, int argc,
+                              JSValueConst *argv)
+{
+    int client = wk_client_of_ctx(ctx);
+    int wi;
+    char ref[WK_URL_MAX], url[WK_URL_MAX];
+    char ctype[128];
+    char *body = 0;
+    int blen = 0;
+    (void)t;
+    if (argc < 1)
+        return JS_ThrowTypeError(
+            ctx, "sendBeacon requires a URL");
+    if (client < 0 || g_wk.clients[client].kind != 1)
+        return JS_NewBool(ctx, 0);
+    wi = g_wk.clients[client].worker;
+    {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (!s)
+            return JS_EXCEPTION;
+        wk_scopy(ref, s, sizeof ref);
+        JS_FreeCString(ctx, s);
+    }
+    if (sw_host_resolve(g_wk.workers[wi].url, ref,
+                        url, sizeof url) != 0 ||
+        !wg_is_http_url(url))
+        return JS_NewBool(ctx, 0);
+    ctype[0] = 0;
+    if (argc >= 2 && !JS_IsUndefined(argv[1]) &&
+        !JS_IsNull(argv[1])) {
+        struct wk_blob *b = wk_blob_of(argv[1]);
+        if (b) {
+            if (b->len > 65536)
+                return JS_NewBool(ctx, 0);
+            body = (char *)malloc(b->len + 1);
+            if (!body)
+                return JS_NewBool(ctx, 0);
+            memcpy(body, b->data, b->len);
+            body[b->len] = 0;
+            blen = (int)b->len;
+            wk_scopy(ctype,
+                     b->type[0] ? b->type
+                                : "application/octet-stream",
+                     sizeof ctype);
+        } else {
+            size_t alen = 0;
+            uint8_t *ap =
+                JS_GetArrayBuffer(ctx, &alen, argv[1]);
+            if (!ap) {
+                JSValue buf = JS_GetTypedArrayBuffer(
+                    ctx, argv[1], 0, 0, 0);
+                if (!JS_IsException(buf)) {
+                    ap = JS_GetArrayBuffer(ctx, &alen,
+                                           buf);
+                    JS_FreeValue(ctx, buf);
+                } else {
+                    JSValue e = JS_GetException(ctx);
+                    JS_FreeValue(ctx, e);
+                }
+            }
+            if (ap) {
+                if (alen > 65536)
+                    return JS_NewBool(ctx, 0);
+                body = (char *)malloc(alen + 1);
+                if (!body)
+                    return JS_NewBool(ctx, 0);
+                memcpy(body, ap, alen);
+                body[alen] = 0;
+                blen = (int)alen;
+                wk_scopy(ctype,
+                         "application/octet-stream",
+                         sizeof ctype);
+            } else {
+                size_t n = 0;
+                const char *s =
+                    JS_ToCStringLen(ctx, &n, argv[1]);
+                if (!s) {
+                    JSValue e = JS_GetException(ctx);
+                    JS_FreeValue(ctx, e);
+                    return JS_NewBool(ctx, 0);
+                }
+                if (n > 65536) {
+                    JS_FreeCString(ctx, s);
+                    return JS_NewBool(ctx, 0);
+                }
+                body = (char *)malloc(n + 1);
+                if (!body) {
+                    JS_FreeCString(ctx, s);
+                    return JS_NewBool(ctx, 0);
+                }
+                memcpy(body, s, n + 1);
+                blen = (int)n;
+                JS_FreeCString(ctx, s);
+                if (JS_IsString(argv[1]))
+                    wk_scopy(ctype,
+                             "text/plain;charset=UTF-8",
+                             sizeof ctype);
+                else {
+                    JSValue ctor = JS_GetPropertyStr(
+                        ctx, argv[1], "constructor");
+                    JSValue nm =
+                        JS_IsObject(ctor)
+                            ? JS_GetPropertyStr(ctx, ctor,
+                                                "name")
+                            : JS_UNDEFINED;
+                    const char *ns =
+                        JS_ToCString(ctx, nm);
+                    wk_scopy(
+                        ctype,
+                        ns && strcmp(ns,
+                                     "URLSearchParams") ==
+                                  0
+                            ? "application/x-www-form-"
+                              "urlencoded;charset=UTF-8"
+                            : "text/plain;charset=UTF-8",
+                        sizeof ctype);
+                    if (ns)
+                        JS_FreeCString(ctx, ns);
+                    JS_FreeValue(ctx, nm);
+                    JS_FreeValue(ctx, ctor);
+                }
+            }
+        }
+    }
+    {
+        struct wg_req rq;
+        struct wg_out gout;
+        char hdrs[4096];
+        memset(&rq, 0, sizeof rq);
+        memset(&gout, 0, sizeof gout);
+        rq.worker_url = g_wk.workers[wi].url;
+        rq.origin = g_wk.workers[wi].origin;
+        rq.csp_realm_url = g_wk.workers[wi].url;
+        rq.url = url;
+        rq.method = "POST";
+        rq.body = body;
+        rq.blen = blen;
+        rq.ctype = ctype[0] ? ctype : 0;
+        rq.mode = WG_MODE_NOCORS;
+        rq.cred = WG_CRED_INCLUDE;
+        rq.redir = WG_REDIR_FOLLOW;
+        rq.fm_pol = FM_POL_DEFAULT;
+        rq.fm_mode = "no-cors";
+        rq.fm_dest = "empty";
+        (void)wg_fetch(&rq, hdrs, (int)sizeof hdrs,
+                       &gout);
+        free(gout.body);
+    }
+    free(body);
+    return JS_NewBool(ctx, 1);
+}
 static void wk_install_worker_globals(JSContext *ctx, int wi)
 {
     JSValue glob = JS_GetGlobalObject(ctx);
@@ -4617,6 +4785,11 @@ static void wk_install_worker_globals(JSContext *ctx, int wi)
                                        const char *);
         sri_install_uadata(ctx, nav, W->url);
     }
+    /* ORIGIN-S2: navigator.sendBeacon */
+    JS_SetPropertyStr(
+        ctx, nav, "sendBeacon",
+        JS_NewCFunction(ctx, wk_send_beacon,
+                        "sendBeacon", 1));
     JS_SetPropertyStr(ctx, glob, "navigator", nav);
     JS_SetPropertyStr(
         ctx, glob, "fetch",
