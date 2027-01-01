@@ -1,4 +1,4 @@
-/* wgate.c - WGATE-S1: worker / service-worker realm
+/* wgate.c - WGATE-S1/S2: worker / service-worker realm
  * fetch gate. See wgate.h for the stated subset.
  *
  * Compiled in the BUILD_UI float group beside
@@ -13,9 +13,11 @@
  * Gate order mirrors the page realm (jsrun.c): CSP
  * connect-src first, then mode same-origin refusal,
  * the Permissions-Policy private-network check, the
- * CORS/PNA preflight when one is owed, then the
- * actual request with Origin injected, then the
- * final-response ACAO / opaque / COEP decision. */
+ * CORS/PNA preflight when one is owed (WGATE-S2:
+ * cache first), then the actual request with Origin
+ * injected, then the response ACAO / opaque / COEP
+ * decision. WGATE-S2 walks redirects itself, so
+ * that whole order re-runs on every hop. */
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -553,14 +555,246 @@ int wg_filter_headers(const char *hdrs, int hlen,
     return o;
 }
 
+/* ---------- WGATE-S2: preflight cache ----------
+ * origin+URL+credentials keyed, 16 entries, PNA
+ * answers flagged; Access-Control-Max-Age default
+ * 5 s clamped to 86400 s (the page cache rule),
+ * expiry inclusive so Max-Age: 0 never covers.
+ * Shared by the worker and SW realms (same origin
+ * key); the page realm cache stays separate. */
+#define WG_PCACHE_MAX 16
+struct wg_pcache_ent {
+    int used;
+    int cred;
+    int pna;
+    char origin[320];
+    char url[512];
+    char methods[256];
+    char headers[512];
+    uint64_t expiry; /* host millis */
+};
+static struct wg_pcache_ent g_wg_pcache[WG_PCACHE_MAX];
+extern uint64_t js_host_millis(void);
+extern int sw_host_resolve(const char *base,
+                           const char *ref, char *out,
+                           int cap);
+
+static int wg_pcache_covers(const char *origin,
+                            const char *url, int cred,
+                            const char *method,
+                            const char *nonsafe, int pna)
+{
+    int i;
+    uint64_t now = js_host_millis();
+    for (i = 0; i < WG_PCACHE_MAX; i++) {
+        struct wg_pcache_ent *e = &g_wg_pcache[i];
+        const char *p;
+        if (!e->used || e->cred != cred ||
+            (pna && !e->pna) ||
+            strcmp(e->origin, origin) != 0 ||
+            strcmp(e->url, url) != 0)
+            continue;
+        if (now >= e->expiry) {
+            e->used = 0;
+            continue;
+        }
+        if (!wg_method_simple(method) &&
+            !wg_list_has(e->methods, method) &&
+            !(cred != WG_CRED_INCLUDE &&
+              wg_list_has(e->methods, "*")))
+            return 0;
+        p = nonsafe;
+        while (*p) {
+            char tok[64];
+            int n = 0;
+            while (*p == ',' || *p == ' ')
+                p++;
+            while (*p && *p != ',' && n < 63)
+                tok[n++] = *p++;
+            tok[n] = 0;
+            if (!n)
+                break;
+            if (!wg_list_has(e->headers, tok) &&
+                !(cred != WG_CRED_INCLUDE &&
+                  wg_list_has(e->headers, "*") &&
+                  !wg_ci_eq(tok, "authorization")))
+                return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+static void wg_pcache_store(const char *origin,
+                            const char *url, int cred,
+                            const char *methods,
+                            const char *headers,
+                            const char *hdrs, int hlen,
+                            int pna)
+{
+    char ma[64];
+    long secs = 5;
+    int i, slot = -1;
+    uint64_t now = js_host_millis();
+    if (hdrs &&
+        wg_hdr_find(hdrs, hlen,
+                    "access-control-max-age", ma,
+                    (int)sizeof ma) >= 0) {
+        long v = 0;
+        int any = 0;
+        const char *p = ma;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10 + (*p - '0');
+            if (v > 86400)
+                v = 86400;
+            p++;
+            any = 1;
+        }
+        if (any)
+            secs = v;
+    }
+    for (i = 0; i < WG_PCACHE_MAX; i++) {
+        struct wg_pcache_ent *e = &g_wg_pcache[i];
+        if (e->used && e->cred == cred &&
+            strcmp(e->origin, origin) == 0 &&
+            strcmp(e->url, url) == 0) {
+            slot = i;
+            break;
+        }
+        if (!e->used && slot < 0)
+            slot = i;
+    }
+    if (slot < 0)
+        slot = 0; /* full: evict the first (stated cap) */
+    {
+        struct wg_pcache_ent *e = &g_wg_pcache[slot];
+        e->used = 1;
+        e->cred = cred;
+        e->pna = pna;
+        wg_scopy(e->origin, origin, (int)sizeof e->origin);
+        wg_scopy(e->url, url, (int)sizeof e->url);
+        wg_scopy(e->methods, methods ? methods : "",
+                 (int)sizeof e->methods);
+        wg_scopy(e->headers, headers ? headers : "",
+                 (int)sizeof e->headers);
+        e->expiry = now + (uint64_t)secs * 1000;
+    }
+}
+
+/* CSP connect-src for one hop URL: the realm's own
+ * script-response policy governs when installed,
+ * else the creating page's set (stated inheritance) */
+static int wg_csp_connect_ok(const struct wg_req *rq,
+                             const char *url)
+{
+    int realm = rq->csp_realm_url
+                    ? csp_realm_allow_url(
+                          rq->csp_realm_url,
+                          CSPD_CONNECT, url)
+                    : -1;
+    if (realm == 0)
+        return 0;
+    if (realm < 0 && !csp_allow_url(CSPD_CONNECT, url))
+        return 0;
+    return 1;
+}
+
+/* after a redirect downgrade the content headers
+ * leave the author block (fetch spec subset) */
+static void wg_strip_content_headers(char *clean)
+{
+    static const char *drop[] = {
+        "content-encoding", "content-language",
+        "content-location", "content-type"
+    };
+    char tmp[2048];
+    int o = 0;
+    const char *p = clean;
+    tmp[0] = 0;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        int linelen = eol ? (int)(eol - p) : wg_slen(p);
+        int ll = linelen, colon = -1, i, gone = 0;
+        while (ll > 0 && p[ll - 1] == '\r')
+            ll--;
+        for (i = 0; i < ll; i++)
+            if (p[i] == ':') {
+                colon = i;
+                break;
+            }
+        if (colon > 0)
+            for (i = 0;
+                 i < (int)(sizeof drop / sizeof drop[0]);
+                 i++)
+                if (wg_ci_eqn(p, colon, drop[i]))
+                    gone = 1;
+        if (!gone && o + ll + 3 < (int)sizeof tmp) {
+            memcpy(tmp + o, p, (size_t)ll);
+            o += ll;
+            tmp[o++] = '\r';
+            tmp[o++] = '\n';
+            tmp[o] = 0;
+        }
+        if (!eol)
+            break;
+        p = eol + 1;
+    }
+    wg_scopy(clean, tmp, 2048);
+}
+/* recompute the non-safelisted list from an already
+ * cleaned author block; returns header-simple */
+static int wg_list_nonsafe(const char *clean,
+                           char *nonsafe, int ncap)
+{
+    int simple = 1, no = 0;
+    const char *p = clean;
+    nonsafe[0] = 0;
+    while (p && *p) {
+        const char *eol = strchr(p, '\n');
+        int linelen = eol ? (int)(eol - p) : wg_slen(p);
+        int ll = linelen, colon = -1, i;
+        while (ll > 0 && p[ll - 1] == '\r')
+            ll--;
+        for (i = 0; i < ll; i++)
+            if (p[i] == ':') {
+                colon = i;
+                break;
+            }
+        if (colon > 0) {
+            const char *val = p + colon + 1;
+            int vn = ll - colon - 1;
+            while (vn > 0 && (*val == ' ' || *val == '\t')) {
+                val++;
+                vn--;
+            }
+            if (!wg_hdr_safelisted(p, colon, val, vn)) {
+                simple = 0;
+                if (no > 0 && no < ncap - 2)
+                    nonsafe[no++] = ',';
+                for (i = 0; i < colon && no < ncap - 1; i++)
+                    nonsafe[no++] = (char)wg_lower(
+                        (unsigned char)p[i]);
+                nonsafe[no] = 0;
+            }
+        }
+        if (!eol)
+            break;
+        p = eol + 1;
+    }
+    return simple;
+}
+
 /* one synchronous leg with the FETCHMETA context and
- * cookie switch armed; no_redirect for preflights
- * (a redirected preflight is a failed preflight) */
-static int wg_leg(const struct wg_req *rq,
+ * cookie switch armed; the transport never follows
+ * redirects here - wg_fetch walks hops itself so
+ * every hop is re-gated (WGATE-S2), and a redirected
+ * preflight is a failed preflight as before */
+static int wg_leg(const struct wg_req *rq, const char *url,
                   const char *method, const char *hdrtext,
                   const char *body, int blen,
                   const char *ctype, const char *fm_mode,
-                  int suppress_cookies, int no_redirect,
+                  int suppress_cookies,
                   int *status, char *hdrs, int hdrcap,
                   int *hlen, char **out_body, int *out_len,
                   char *final_url, int final_cap)
@@ -576,8 +810,8 @@ static int wg_leg(const struct wg_req *rq,
     fctx.no_referrer = rq->fm_no_ref;
     fm_arm(&fctx);
     ui_ck_suppress_set(suppress_cookies);
-    ui_net_no_redirect_set(no_redirect);
-    rc = sw_host_net_fetch(rq->url, method,
+    ui_net_no_redirect_set(1);
+    rc = sw_host_net_fetch(url, method,
                            hdrtext && hdrtext[0] ? hdrtext
                                                  : 0,
                            body, blen, ctype, status, hdrs,
@@ -594,11 +828,14 @@ int wg_fetch(const struct wg_req *rq, char *hdrs,
 {
     char origin[320];
     char clean[2048], nonsafe[512], wire[2560];
-    const char *method = rq->method ? rq->method : "GET";
-    int xo, pna, simple, need_preflight, suppress;
-    int send_origin, status = -1, hlen = 0, blen = 0, rc;
+    char cur[512], method[16];
+    const char *body_in = rq->body;
+    const char *ctype = rq->ctype;
+    int blen_in = rq->blen;
+    int hdr_simple, xo = 0, hops = 0, tainted = 0;
+    int status = -1, hlen = 0, blen = 0;
     char *body = 0;
-    char final_url[512];
+    const char *initiator;
 
     memset(out, 0, sizeof *out);
     out->status = -1;
@@ -608,230 +845,310 @@ int wg_fetch(const struct wg_req *rq, char *hdrs,
         wg_origin_of(rq->worker_url, origin,
                      (int)sizeof origin);
     wg_scopy(out->origin, origin, (int)sizeof out->origin);
-    wg_scopy(final_url, rq->url, (int)sizeof final_url);
+    wg_scopy(cur, rq->url, (int)sizeof cur);
     wg_scopy(out->final_url, rq->url,
              (int)sizeof out->final_url);
+    wg_scopy(method, rq->method ? rq->method : "GET",
+             (int)sizeof method);
     if (hdrcap > 0)
         hdrs[0] = 0;
+    initiator = rq->origin && rq->origin[0] &&
+                        strcmp(rq->origin, "null") != 0
+                    ? rq->origin
+                    : rq->worker_url;
 
-    /* CSP-S1/S2: connect-src gates the worker fetch.
-     * The realm's own script-response policy governs
-     * when one is installed; otherwise the creating
-     * page's set (stated inheritance - see wgate.h) */
-    {
-        int realm = rq->csp_realm_url
-                        ? csp_realm_allow_url(
-                              rq->csp_realm_url,
-                              CSPD_CONNECT, rq->url)
-                        : -1;
-        if (realm == 0 ||
-            (realm < 0 &&
-             !csp_allow_url(CSPD_CONNECT, rq->url))) {
-            wg_marker("blocked csp", rq->url);
+    hdr_simple = wg_clean_headers(rq->hdrtext, rq->mode,
+                                  clean, (int)sizeof clean,
+                                  nonsafe,
+                                  (int)sizeof nonsafe);
+
+    for (;;) {
+        char nonsafe_hop[512];
+        int pna, simple, need_preflight, suppress;
+        int send_origin, rc, is_redir = 0;
+        char loc[512], leg_final[512];
+
+        /* CSP-S1/S2 + WGATE-S2: connect-src gates
+           every hop, redirect targets included */
+        if (!wg_csp_connect_ok(rq, cur)) {
+            wg_marker("blocked csp", cur);
+            free(body);
             return -1;
         }
-    }
 
-    xo = wg_is_xo(rq->url, origin);
-    if (strcmp(origin, "null") == 0) {
-        char to[320];
-        wg_origin_of(rq->url, to, (int)sizeof to);
-        xo = strcmp(to, "null") != 0;
-    }
-    out->xo = xo;
-    if (xo && rq->mode == WG_MODE_SAMEORIGIN) {
-        wg_marker("blocked same-origin-mode", rq->url);
-        return -1;
-    }
-
-    /* PNA-S1 + PERMPOL-S1: a more-private target
-     * forces the private-network preflight, and the
-     * creating page's Permissions-Policy must allow
-     * private-network-access at all */
-    pna = rq->mode != WG_MODE_SAMEORIGIN &&
-          pna_more_private(
-              rq->origin && rq->origin[0] &&
-                      strcmp(rq->origin, "null") != 0
-                  ? rq->origin
-                  : rq->worker_url,
-              rq->url);
-    if (pna && !pp_allows("private-network-access")) {
-        wg_marker("blocked permpol", rq->url);
-        return -1;
-    }
-
-    simple = wg_clean_headers(rq->hdrtext, rq->mode, clean,
-                              (int)sizeof clean, nonsafe,
-                              (int)sizeof nonsafe) &&
-             wg_method_simple(method);
-    if (rq->ctype && rq->ctype[0] &&
-        !wg_ct_simple(rq->ctype, wg_slen(rq->ctype))) {
-        simple = 0;
-        if (!wg_list_has(nonsafe, "content-type")) {
-            int cur = wg_slen(nonsafe);
-            const char *ct = "content-type";
-            if (cur > 0 && cur < (int)sizeof nonsafe - 2)
-                nonsafe[cur++] = ',';
-            while (*ct && cur < (int)sizeof nonsafe - 1)
-                nonsafe[cur++] = *ct++;
-            nonsafe[cur] = 0;
+        xo = wg_is_xo(cur, origin);
+        if (strcmp(origin, "null") == 0) {
+            char to[320];
+            wg_origin_of(cur, to, (int)sizeof to);
+            xo = strcmp(to, "null") != 0;
         }
-    }
-    need_preflight =
-        (xo && rq->mode == WG_MODE_CORS && !simple) || pna;
+        if (xo && rq->mode == WG_MODE_SAMEORIGIN) {
+            wg_marker("blocked same-origin-mode", cur);
+            free(body);
+            return -1;
+        }
 
-    if (need_preflight) {
-        static char phdrs[4096];
-        char pre[1024], pfinal[512];
-        int pstatus = -1, phlen = 0, pblen = 0, ok = 0;
-        char *pbody = 0;
-        snprintf(pre, sizeof pre,
-                 "Origin: %s\r\n"
-                 "Access-Control-Request-Method: %s\r\n"
-                 "%s%s%s%s",
-                 origin, method,
-                 nonsafe[0]
-                     ? "Access-Control-Request-Headers: "
-                     : "",
-                 nonsafe, nonsafe[0] ? "\r\n" : "",
-                 pna ? "Access-Control-Request-"
-                       "Private-Network: true\r\n"
-                     : "");
-        wg_marker(pna ? "pna preflight" : "preflight",
-                  rq->url);
-        rc = wg_leg(rq, "OPTIONS", pre, 0, 0, 0, "cors",
-                    1 /* preflights never carry cookies */,
-                    1 /* nor follow redirects */,
-                    &pstatus, phdrs, (int)sizeof phdrs,
-                    &phlen, &pbody, &pblen, pfinal,
-                    (int)sizeof pfinal);
-        free(pbody);
-        if (rc == 0 && pstatus >= 200 && pstatus < 300 &&
-            wg_acao_ok(phdrs, phlen,
-                       rq->cred == WG_CRED_INCLUDE,
-                       origin)) {
-            char methods[512], headers[512];
-            ok = 1;
-            methods[0] = 0;
-            headers[0] = 0;
-            wg_hdr_find(phdrs, phlen,
-                        "access-control-allow-methods",
-                        methods, (int)sizeof methods);
-            wg_hdr_find(phdrs, phlen,
-                        "access-control-allow-headers",
-                        headers, (int)sizeof headers);
-            if (!wg_method_simple(method) &&
-                !wg_list_has(methods, method) &&
-                !(rq->cred != WG_CRED_INCLUDE &&
-                  wg_list_has(methods, "*")))
-                ok = 0;
-            if (pna && !pna_header_allow(phdrs, phlen))
-                ok = 0;
-            {
-                const char *p = nonsafe;
-                while (ok && *p) {
-                    char tok[64];
-                    int n = 0;
-                    while (*p == ',' || *p == ' ')
-                        p++;
-                    while (*p && *p != ',' && n < 63)
-                        tok[n++] = *p++;
-                    tok[n] = 0;
-                    if (!n)
-                        break;
-                    if (!wg_list_has(headers, tok) &&
-                        !(rq->cred != WG_CRED_INCLUDE &&
-                          wg_list_has(headers, "*") &&
-                          !wg_ci_eq(tok, "authorization")))
-                        ok = 0;
-                }
+        /* PNA-S1 + PERMPOL-S1, per hop: a more-private
+           hop target forces the private-network
+           preflight, and the creating page's
+           Permissions-Policy must allow it at all */
+        pna = rq->mode != WG_MODE_SAMEORIGIN &&
+              pna_more_private(initiator, cur);
+        if (pna && !pp_allows("private-network-access")) {
+            wg_marker("blocked permpol", cur);
+            free(body);
+            return -1;
+        }
+
+        wg_scopy(nonsafe_hop, nonsafe,
+                 (int)sizeof nonsafe_hop);
+        simple = hdr_simple && wg_method_simple(method);
+        if (ctype && ctype[0] &&
+            !wg_ct_simple(ctype, wg_slen(ctype))) {
+            simple = 0;
+            if (!wg_list_has(nonsafe_hop, "content-type")) {
+                int cur_n = wg_slen(nonsafe_hop);
+                const char *ct = "content-type";
+                if (cur_n > 0 &&
+                    cur_n < (int)sizeof nonsafe_hop - 2)
+                    nonsafe_hop[cur_n++] = ',';
+                while (*ct &&
+                       cur_n < (int)sizeof nonsafe_hop - 1)
+                    nonsafe_hop[cur_n++] = *ct++;
+                nonsafe_hop[cur_n] = 0;
             }
         }
-        if (!ok) {
-            char buf[640];
-            snprintf(buf, sizeof buf,
-                     "wgate %s preflight blocked url=%s "
-                     "status=%d",
-                     pna ? "pna" : "cors", rq->url,
-                     pstatus);
-            js_host_marker(buf);
-            return -1; /* the actual is never sent */
+        need_preflight =
+            (xo && rq->mode == WG_MODE_CORS && !simple) ||
+            pna;
+
+        if (need_preflight &&
+            wg_pcache_covers(origin, cur, rq->cred, method,
+                             nonsafe_hop, pna)) {
+            /* WGATE-S2: covering cache hit - the
+               OPTIONS leg is skipped entirely */
+            wg_marker(pna ? "pna preflight cache-hit"
+                          : "preflight cache-hit",
+                      cur);
+            need_preflight = 0;
         }
-        wg_marker(pna ? "pna preflight ok" : "preflight ok",
-                  rq->url);
-    }
+        if (need_preflight) {
+            static char phdrs[4096];
+            char pre[1024], pfinal[512];
+            int pstatus = -1, phlen = 0, pblen = 0, ok = 0;
+            char *pbody = 0;
+            char methods[512], headers[512];
+            methods[0] = 0;
+            headers[0] = 0;
+            snprintf(pre, sizeof pre,
+                     "Origin: %s\r\n"
+                     "Access-Control-Request-Method: %s\r\n"
+                     "%s%s%s%s",
+                     origin, method,
+                     nonsafe_hop[0]
+                         ? "Access-Control-Request-"
+                           "Headers: "
+                         : "",
+                     nonsafe_hop, nonsafe_hop[0] ? "\r\n" : "",
+                     pna ? "Access-Control-Request-"
+                           "Private-Network: true\r\n"
+                         : "");
+            wg_marker(pna ? "pna preflight" : "preflight",
+                      cur);
+            rc = wg_leg(rq, cur, "OPTIONS", pre, 0, 0, 0,
+                        "cors",
+                        1 /* preflights never carry
+                             cookies */,
+                        &pstatus, phdrs,
+                        (int)sizeof phdrs, &phlen, &pbody,
+                        &pblen, pfinal, (int)sizeof pfinal);
+            free(pbody);
+            if (rc == 0 && pstatus >= 200 &&
+                pstatus < 300 &&
+                wg_acao_ok(phdrs, phlen,
+                           rq->cred == WG_CRED_INCLUDE,
+                           origin)) {
+                ok = 1;
+                wg_hdr_find(phdrs, phlen,
+                            "access-control-allow-methods",
+                            methods, (int)sizeof methods);
+                wg_hdr_find(phdrs, phlen,
+                            "access-control-allow-headers",
+                            headers, (int)sizeof headers);
+                if (!wg_method_simple(method) &&
+                    !wg_list_has(methods, method) &&
+                    !(rq->cred != WG_CRED_INCLUDE &&
+                      wg_list_has(methods, "*")))
+                    ok = 0;
+                if (pna && !pna_header_allow(phdrs, phlen))
+                    ok = 0;
+                {
+                    const char *p = nonsafe_hop;
+                    while (ok && *p) {
+                        char tok[64];
+                        int n = 0;
+                        while (*p == ',' || *p == ' ')
+                            p++;
+                        while (*p && *p != ',' && n < 63)
+                            tok[n++] = *p++;
+                        tok[n] = 0;
+                        if (!n)
+                            break;
+                        if (!wg_list_has(headers, tok) &&
+                            !(rq->cred != WG_CRED_INCLUDE &&
+                              wg_list_has(headers, "*") &&
+                              !wg_ci_eq(tok,
+                                        "authorization")))
+                            ok = 0;
+                    }
+                }
+            }
+            if (!ok) {
+                char buf[640];
+                snprintf(buf, sizeof buf,
+                         "wgate %s preflight blocked "
+                         "url=%s status=%d",
+                         pna ? "pna" : "cors", cur, pstatus);
+                js_host_marker(buf);
+                free(body);
+                return -1; /* the hop is never sent */
+            }
+            wg_pcache_store(origin, cur, rq->cred, methods,
+                            headers, phdrs, phlen, pna);
+            wg_marker(pna ? "pna preflight ok"
+                          : "preflight ok",
+                      cur);
+        }
 
-    /* FETCHMETA-S1: Origin rides cross-origin
-     * cors/no-cors requests and same-origin
-     * non-GET/HEAD requests (the page rule) */
-    send_origin =
-        (xo && rq->mode != WG_MODE_SAMEORIGIN) ||
-        (!xo && !wg_eq(method, "GET") &&
-         !wg_eq(method, "HEAD"));
-    if (send_origin)
-        snprintf(wire, sizeof wire, "Origin: %s\r\n%s",
-                 origin, clean);
-    else
-        wg_scopy(wire, clean, (int)sizeof wire);
+        /* FETCHMETA-S1 + WGATE-S2: Origin recomputed
+           per hop - cross-origin cors/no-cors hops
+           and same-origin non-GET/HEAD hops carry
+           it, a downgraded same-origin GET/HEAD
+           drops it; cors keeps the realm value, a
+           tainted no-cors chain sends "null" */
+        send_origin =
+            (xo && rq->mode != WG_MODE_SAMEORIGIN) ||
+            (!xo && !wg_eq(method, "GET") &&
+             !wg_eq(method, "HEAD"));
+        if (send_origin)
+            snprintf(wire, sizeof wire, "Origin: %s\r\n%s",
+                     tainted && rq->mode != WG_MODE_CORS
+                         ? "null"
+                         : origin,
+                     clean);
+        else
+            wg_scopy(wire, clean, (int)sizeof wire);
 
-    /* credentials: omit never carries the jar,
-     * same-origin (the default) only same-origin;
-     * COOPCOEP-S1 credentialless no-cors likewise */
-    suppress = rq->cred == WG_CRED_OMIT ||
-               (rq->cred == WG_CRED_SAMEORIGIN && xo) ||
-               (rq->mode == WG_MODE_NOCORS && xo &&
-                coop_credentialless());
+        /* credentials, per hop: omit never carries
+           the jar, same-origin (the default) only
+           same-origin hops; COOPCOEP-S1
+           credentialless no-cors likewise */
+        suppress = rq->cred == WG_CRED_OMIT ||
+                   (rq->cred == WG_CRED_SAMEORIGIN && xo) ||
+                   (rq->mode == WG_MODE_NOCORS && xo &&
+                    coop_credentialless());
 
-    rc = wg_leg(rq, method, wire, rq->body, rq->blen,
-                rq->ctype,
-                rq->fm_mode ? rq->fm_mode
-                            : wg_mode_name(rq->mode),
-                suppress, 0, &status, hdrs, hdrcap, &hlen,
-                &body, &blen, final_url,
-                (int)sizeof final_url);
-    if (rc != 0) {
         free(body);
-        return -1;
+        body = 0;
+        blen = 0;
+        rc = wg_leg(rq, cur, method, wire, body_in,
+                    blen_in, ctype,
+                    rq->fm_mode ? rq->fm_mode
+                                : wg_mode_name(rq->mode),
+                    suppress, &status, hdrs, hdrcap, &hlen,
+                    &body, &blen, leg_final,
+                    (int)sizeof leg_final);
+        if (rc != 0) {
+            free(body);
+            return -1;
+        }
+        loc[0] = 0;
+        if ((status == 301 || status == 302 ||
+             status == 303 || status == 307 ||
+             status == 308) &&
+            wg_hdr_find(hdrs, hlen, "location", loc,
+                        (int)sizeof loc) > 0)
+            is_redir = 1;
+
+        /* CORS check on every hop response, redirect
+           responses included (WGATE-S2) */
+        if (xo && rq->mode == WG_MODE_CORS &&
+            !wg_acao_ok(hdrs, hlen,
+                        rq->cred == WG_CRED_INCLUDE,
+                        origin)) {
+            wg_marker("blocked cors", cur);
+            free(body);
+            return -1;
+        }
+        if (xo && rq->mode == WG_MODE_NOCORS &&
+            !coop_subresource_allow("fetch", cur, hdrs,
+                                    hlen)) {
+            wg_marker("blocked coop", cur);
+            free(body);
+            return -1;
+        }
+        if (!is_redir)
+            break;
+
+        if (hops >= 20) {
+            wg_marker("blocked redirect-limit", cur);
+            free(body);
+            return -1;
+        }
+        {
+            char next[512], cur_o[320], next_o[320];
+            char buf[640];
+            if (sw_host_resolve(cur, loc, next,
+                                (int)sizeof next) != 0) {
+                wg_marker("blocked redirect", cur);
+                free(body);
+                return -1;
+            }
+            wg_origin_of(next, next_o, (int)sizeof next_o);
+            if (strcmp(next_o, "null") == 0) {
+                /* redirect to a non-http(s) URL is a
+                   network error (fetch subset) */
+                wg_marker("blocked redirect", next);
+                free(body);
+                return -1;
+            }
+            wg_origin_of(cur, cur_o, (int)sizeof cur_o);
+            if (strcmp(cur_o, next_o) != 0)
+                tainted = 1;
+            /* downgrade rules: 303 any non-GET/HEAD,
+               301/302 POST only; 307/308 preserve */
+            if ((status == 303 && !wg_eq(method, "GET") &&
+                 !wg_eq(method, "HEAD")) ||
+                ((status == 301 || status == 302) &&
+                 wg_eq(method, "POST"))) {
+                wg_scopy(method, "GET", (int)sizeof method);
+                body_in = 0;
+                blen_in = 0;
+                ctype = 0;
+                wg_strip_content_headers(clean);
+                hdr_simple = wg_list_nonsafe(
+                    clean, nonsafe, (int)sizeof nonsafe);
+            }
+            snprintf(buf, sizeof buf,
+                     "wgate redirect status=%d url=%s",
+                     status, next);
+            js_host_marker(buf);
+            wg_scopy(cur, next, (int)sizeof cur);
+            hops++;
+        }
     }
+
     out->status = status;
     out->hlen = hlen;
     out->body = body;
     out->blen = blen;
-    wg_scopy(out->final_url, final_url,
-             (int)sizeof out->final_url);
-
-    /* the final URL re-decides cross-origin (redirect
-     * hops are not re-gated one by one - stated) */
-    xo = wg_is_xo(final_url, origin);
     out->xo = xo;
-    if (xo && rq->mode == WG_MODE_SAMEORIGIN) {
-        wg_marker("blocked same-origin-mode", rq->url);
-        free(body);
-        out->body = 0;
-        out->blen = 0;
-        return -1;
-    }
-    if (xo && rq->mode == WG_MODE_CORS &&
-        !wg_acao_ok(hdrs, hlen,
-                    rq->cred == WG_CRED_INCLUDE, origin)) {
-        wg_marker("blocked cors", rq->url);
-        free(body);
-        out->body = 0;
-        out->blen = 0;
-        return -1;
-    }
+    out->redirected = hops > 0;
+    wg_scopy(out->final_url, cur,
+             (int)sizeof out->final_url);
     if (xo && rq->mode == WG_MODE_NOCORS) {
-        /* COOPCOEP-S1: CORP / COEP gate, as the page */
-        if (!coop_subresource_allow("fetch", final_url,
-                                    hdrs, hlen)) {
-            wg_marker("blocked coop", rq->url);
-            free(body);
-            out->body = 0;
-            out->blen = 0;
-            return -1;
-        }
         out->opaque = 1;
-        wg_marker("opaque", rq->url);
+        wg_marker("opaque", cur);
     }
     return 0;
 }

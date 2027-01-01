@@ -3460,3 +3460,105 @@ reaction 无 frame context；lazy 几何未知急切
 为绘制子集（布局不收缩、行粒度、媒体不裁）。
 **浏览器面：COOPCOEP/IFRAME 两步残余基本
 销账，余项皆为明标子集边界。**
+
+## WGATE-S2 worker/SW 残余销账（2027-01-01 收官）
+
+按 WGATE-S1 明标残余销账三项（仓库无 WGATE-S2
+定义，口径对着 S1 残余清单）：
+
+1. **fetch 重定向逐跳重 gate**：wgate 传输腿恒
+   no-redirect，`wg_fetch` 自行走
+   301/302/303/307/308（上限 20 跳，超限拒绝）。
+   每跳重跑 CSP connect-src（realm 集优先、
+   无则创建页集）、same-origin mode 拒绝、
+   PNA/Permissions-Policy、该跳欠的 CORS/PNA
+   预检、该跳响应 ACAO 校验（重定向响应本身
+   亦校验，无 ACAO 的跨源跳不跟随）、no-cors
+   跨源跳 COEP/CORP；最终 URL 仍定 xo/opaque。
+   Origin 逐跳重算（fetch 规范子集）：跨源
+   cors/no-cors 跳与同源非 GET/HEAD 跳携带，
+   降级落同源 GET/HEAD 时移除；cors 模式全程
+   保持 realm origin 值，no-cors 链跨源后
+   tainted，后续跳发序列化 opaque origin
+   "null"（sticky）。303 任意非 GET/HEAD 降
+   GET、301/302 仅 POST 降（PUT 保留，修正旧
+   传输层全降），降级丢 body 与 content 头；
+   307/308 保 method/body。重定向到非
+   http(s) 为 network error。cookie 抑制亦
+   逐跳判定。worker/SW Response 补
+   `redirected`。附带 HEAD 无 body framing
+   修正（ui.c verb 通道 + 代理 short-body
+   检查），销 S1「HEAD 未专门夹具验证」。
+2. **CORS 预检缓存**：worker/SW 共用 16 条，
+   origin+URL+credentials 键、PNA 答案打标，
+   Access-Control-Max-Age 缺省 5 s、上限封顶
+   86400 s、到期含界（Max-Age: 0 永不覆盖）；
+   覆盖命中跳过 OPTIONS（`preflight
+   cache-hit` 标记），过期/方法或头不覆盖
+   重发预检。页面 realm 缓存仍独立。
+3. **SW importScripts**：同步、按参数序、相对
+   SW script URL 解析、仅同源（data:/blob:/
+   跨源抛 NetworkError），realm policy
+   script-src 闸口（无 realm 集回退创建页集），
+   响应过 COEP/CORP，重定向目标复查同源+
+   script-src，body 上限 64 KiB，realm 全局
+   执行、异常向调用方传播。导入字节不持久化，
+   realm 重建时主脚本重新 import（明标）。
+
+**验收**：wgate 模式扩腿 rc=0——worker 主页
+27 腿（新增 redir-acao-none/ok、same-cross、
+cross-same Origin 移除、post-downgrade、
+nocors-opaque、307/302-PUT preserve、
+redir-limit、preflight-cache/-mismatch/
+-expired、head-cross）、CSP 页 4 腿
+（csp-redir-cross 跳上 connect-src 阻断）、
+PNA 页 4 腿（pna-redir-ok/-noallow 跳上 PNA
+预检）、SW 页 18 腿（新增 sw-import 顺序
+同步、sw-import-cross/-throw/-missing、
+sw-preflight-cache、sw-redir-ok/-acao-none）、
+/wgate-sw2/page.html 2 腿（realm script-src
+阻断 SW importScripts）、wire 16 项（新增
+9 项：无 ACAO 跳不跟随、缓存 OPTIONS 计数、
+Max-Age 0 重发、SW 缓存、tainted Origin
+null、cors 降级保 Origin、PNA 跳预检
+acrpn、noallow actual 不发、HEAD 一发）、
+demo 绿盒。夹具全英文零新字。证据
+logs/parallel-wgate-{serial,proxy,site}.log、
+results/parallel-wgate-{page,demo}.png。
+
+**回归与门禁**：wgate/worker/sw/cors/pna
+rc=0；fetchmeta 首轮 nav status -1 瞬断、
+复跑 rc=0；csp 五轮均在不同页 nav status
+-1 瞬断（失败前腿全 ok），且 stash 本步
+改动以 RESIDUAL-S2 封存 Image（MD5
+`81d6d530…`）基线同跑 csp 亦同型失败于
+csp-base nav——环境瞬断非本步回归，如实记，
+csp 全腿在各轮合起来除 base/demo 外均已
+ok。BUILD_UI rc=0，UI Image 43,534,392 B／
+MD5 `877bfe7af0de9ec681f8318e0256987d`。三门禁
+全过：默认构建 MD5
+`07ff86acf3959c10ec7373ac93488b9a`（16,520 B）、
+run-shell.sh 与 s8 基线 diff 零、font_data.h
+MD5 `ce9d3ff55674695d9c436a55e7111f0c` 零新字、
+无 QEMU 残留。环境插曲：中途 VM 重启丢
+工具链，按既定流程恢复（源备份
+state/ubuntu.sources.wgate-s2.bak→清华源整行
+换 URIs→装 qemu-system-arm/
+gcc-aarch64-linux-gnu/device-tree-compiler/
+ipxe-qemu→还原 azure+cogent 源行），核验
+QEMU 8.2.2／gcc 13.3.0／dtc 1.7.0 对版。
+
+**残余明标**：页面 realm 重定向仍最终 URL
+判定（CORS-S1 残余未动，本步只销 worker/SW）；
+预检缓存与页面缓存不共享、满时淘汰首条；
+SW importScripts 仅同源子集（跨源/data/blob
+不收）、导入不持久化；SW fetch(event.request)
+页面 credentials 未线程化、opaque respondWith
+回 cors 请求全语义、worker fetch 字符串
+URL/plain headers/字符串 body 子集、
+g_req_extra_hdrs 1024B cap、非 http(s) 不
+gate 均保留。tls_root_ca.h 既有修改未纳入
+本步，产物/logs/results/state 不提交。
+**浏览器面：WGATE-S1 三项明标残余
+（逐跳重 gate、预检缓存、SW importScripts）
+销账。**

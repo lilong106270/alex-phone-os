@@ -3477,6 +3477,12 @@ static JSValue wk_worker_fetch(JSContext *ctx, JSValueConst t,
             ctx, resp, "url",
             JS_NewString(ctx, gout.opaque ? ""
                                           : final_url));
+        /* WGATE-S2: redirect hops were walked (and
+           re-gated) by wgate; opaque reads false */
+        JS_SetPropertyStr(
+            ctx, resp, "redirected",
+            JS_NewBool(ctx, !gout.opaque &&
+                                gout.redirected));
         JS_SetPropertyStr(
             ctx, resp, "type",
             JS_NewString(ctx, gout.opaque ? "opaque"

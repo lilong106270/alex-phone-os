@@ -209,7 +209,12 @@ def fetch(url, cookie=None, data=None, ctype=None,
         status = getattr(resp, "status", None) or \
             resp.getcode()
         clen = hdrs.get("content-length")
-        if clen is not None and len(body) < int(clen):
+        # WGATE-S2: a HEAD answer has no body by
+        # definition; its Content-Length describes
+        # the GET that never happened, so the
+        # short-body check must not retry it
+        if method != "HEAD" and clen is not None \
+                and len(body) < int(clen):
             last_exc = IOError(
                 f"short body {len(body)} < "
                 f"content-length {clen}")

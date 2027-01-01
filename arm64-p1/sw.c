@@ -24,7 +24,21 @@
  *  - Interception: GET navigations and page fetch/XHR
  *    from a controlled page. Subresources (img/css/
  *    script/media) are NOT intercepted in this step.
- *  - Push, navigation preload, importScripts,
+ *  - WGATE-S2: importScripts in the SW realm -
+ *    synchronous, arguments in order, resolved
+ *    against the SW script URL, same-origin only
+ *    (data:/blob:/cross-origin throw NetworkError),
+ *    gated by the realm policy's script-src when
+ *    the SW script carried one (else the creating
+ *    page's set, the stated inheritance), COEP/CORP
+ *    checked on the response, redirect targets
+ *    re-checked same-origin + script-src, body cap
+ *    64 KiB, evaluated in the realm global scope
+ *    with exceptions propagating to the caller.
+ *    Imported bytes are not persisted: a recreated
+ *    realm re-evaluates the main script, which
+ *    re-imports over the network (stated).
+ *  - Push, navigation preload,
  *    clients.get/openWindow: not implemented (absent,
  *    feature-detectable).  NOTIF-S1 adds
  *    registration.showNotification/getNotifications +
@@ -805,6 +819,7 @@ struct sw_resp_obj {
     int wg_xo;
     int wg_cred;
     int wg_opaque;
+    int wg_redirected; /* WGATE-S2 */
 };
 struct sw_cache_obj {
     int cache; /* g_caches index */
@@ -889,6 +904,17 @@ static JSValue sw_type_error(JSContext *ctx, const char *msg)
     JSValue e = JS_NewError(ctx);
     JS_SetPropertyStr(ctx, e, "name",
                       JS_NewString(ctx, "TypeError"));
+    JS_SetPropertyStr(ctx, e, "message",
+                      JS_NewString(ctx, msg));
+    return e;
+}
+static JSValue sw_dom_error(JSContext *ctx,
+                            const char *name,
+                            const char *msg)
+{
+    JSValue e = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, e, "name",
+                      JS_NewString(ctx, name));
     JS_SetPropertyStr(ctx, e, "message",
                       JS_NewString(ctx, msg));
     return e;
@@ -1557,6 +1583,12 @@ static JSValue sw_resp_type_get(JSContext *ctx, JSValueConst t)
                              : r->wg_xo ? "cors"
                                         : "basic");
 }
+static JSValue sw_resp_redirected_get(JSContext *ctx,
+                                      JSValueConst t)
+{
+    struct sw_resp_obj *r = sw_resp_self(t);
+    return JS_NewBool(ctx, r && r->wg_redirected);
+}
 static JSValue sw_resp_statustext_get(JSContext *ctx,
                                       JSValueConst t)
 {
@@ -1633,6 +1665,7 @@ static const JSCFunctionListEntry sw_resp_proto[] = {
     JS_CGETSET_DEF("url", sw_resp_url_get, 0),
     JS_CGETSET_DEF("type", sw_resp_type_get, 0),
     JS_CGETSET_DEF("statusText", sw_resp_statustext_get, 0),
+    JS_CGETSET_DEF("redirected", sw_resp_redirected_get, 0),
     JS_CGETSET_DEF("headers", sw_resp_headers_get, 0),
     JS_CGETSET_DEF("bodyUsed", sw_resp_bodyused_get, 0),
     JS_CFUNC_MAGIC_DEF("text", 0, sw_resp_consume, 0),
@@ -2990,6 +3023,133 @@ static JSValue sw_cleartimeout_fn(JSContext *ctx,
     }
     return JS_UNDEFINED;
 }
+/* WGATE-S2: SW realm importScripts - synchronous,
+   in argument order, same-origin only, realm
+   script-src gate (see the file-header subset) */
+static JSValue sw_import_scripts_fn(JSContext *ctx,
+                                    JSValueConst t,
+                                    int argc,
+                                    JSValueConst *argv,
+                                    int magic)
+{
+    struct sw_worker *w = &g_workers[magic];
+    int i;
+    (void)t;
+    for (i = 0; i < argc; i++) {
+        const char *s = JS_ToCString(ctx, argv[i]);
+        char ref[SW_URL_MAX], url[SW_URL_MAX];
+        char origin[320], final_url[SW_URL_MAX];
+        static char hdrs[4096];
+        char *body = 0;
+        int status = -1, hlen = 0, blen = 0, rc;
+        JSValue v;
+        if (!s)
+            return JS_EXCEPTION;
+        sw_scopy(ref, s, (int)sizeof ref);
+        JS_FreeCString(ctx, s);
+        if (sw_host_resolve(w->script_url, ref, url,
+                            (int)sizeof url) != 0)
+            return JS_Throw(ctx, sw_dom_error(
+                                     ctx, "NetworkError",
+                                     "invalid import URL"));
+        sw_origin_of(url, origin, (int)sizeof origin);
+        if (!sw_eq(origin, g_regs[w->reg].origin)) {
+            sw_marker2("importScripts blocked origin ",
+                       url);
+            return JS_Throw(
+                ctx, sw_dom_error(
+                         ctx, "NetworkError",
+                         "importScripts must be "
+                         "same-origin"));
+        }
+        {
+            int realm = csp_realm_allow_url(
+                w->script_url, CSPD_SCRIPT, url);
+            if (realm == 0 ||
+                (realm < 0 &&
+                 !csp_allow_url(CSPD_SCRIPT, url))) {
+                sw_marker2("importScripts blocked csp ",
+                           url);
+                return JS_Throw(
+                    ctx, sw_dom_error(
+                             ctx, "NetworkError",
+                             "importScripts blocked "
+                             "by CSP"));
+            }
+        }
+        {
+            struct fm_ctx fctx;
+            fm_ctx_init(&fctx, w->script_url,
+                        FM_POL_DEFAULT, "same-origin",
+                        "script", 0);
+            fm_arm(&fctx);
+        }
+        rc = sw_host_net_fetch(url, "GET", 0, 0, 0, 0,
+                               &status, hdrs,
+                               (int)sizeof hdrs, &hlen,
+                               &body, &blen, final_url,
+                               SW_URL_MAX);
+        fm_disarm();
+        if (rc != 0 || status < 200 || status >= 300 ||
+            blen > 64 * 1024) {
+            free(body);
+            sw_marker2("importScripts load failed ", url);
+            return JS_Throw(
+                ctx, sw_dom_error(
+                         ctx, "NetworkError",
+                         "importScripts load failed"));
+        }
+        /* a redirect target is re-checked: still
+           same-origin and still script-src allowed */
+        sw_origin_of(final_url, origin,
+                     (int)sizeof origin);
+        if (!sw_eq(origin, g_regs[w->reg].origin)) {
+            free(body);
+            sw_marker2("importScripts blocked origin ",
+                       final_url);
+            return JS_Throw(
+                ctx, sw_dom_error(
+                         ctx, "NetworkError",
+                         "importScripts must be "
+                         "same-origin"));
+        }
+        {
+            int realm = csp_realm_allow_url(
+                w->script_url, CSPD_SCRIPT, final_url);
+            if (realm == 0 ||
+                (realm < 0 &&
+                 !csp_allow_url(CSPD_SCRIPT, final_url))) {
+                free(body);
+                sw_marker2("importScripts blocked csp ",
+                           final_url);
+                return JS_Throw(
+                    ctx, sw_dom_error(
+                             ctx, "NetworkError",
+                             "importScripts blocked "
+                             "by CSP"));
+            }
+        }
+        if (!coop_subresource_allow("script", final_url,
+                                    hdrs, hlen)) {
+            free(body);
+            sw_marker2("importScripts blocked coop ",
+                       final_url);
+            return JS_Throw(
+                ctx, sw_dom_error(
+                         ctx, "NetworkError",
+                         "importScripts blocked "
+                         "by COEP/CORP"));
+        }
+        sw_marker2("importScripts ", final_url);
+        v = JS_Eval(ctx, body ? body : "", (size_t)blen,
+                    final_url, JS_EVAL_TYPE_GLOBAL);
+        free(body);
+        if (JS_IsException(v))
+            return v;
+        JS_FreeValue(ctx, v);
+    }
+    return JS_UNDEFINED;
+}
 /* worker fetch(): synchronous serial network, stated */
 static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
                            int argc, JSValueConst *argv,
@@ -3004,7 +3164,7 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
     const char *ctype = 0;
     char ctype_buf[160];
     int wg_mode_v = WG_MODE_CORS, wg_xo_v = 0,
-        wg_opaque_v = 0;
+        wg_opaque_v = 0, wg_redir_v = 0;
     (void)t;
     (void)magic;
     if (argc < 1)
@@ -3124,6 +3284,7 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
                      SW_URL_MAX);
             wg_xo_v = gout.xo;
             wg_opaque_v = gout.opaque;
+            wg_redir_v = gout.redirected;
         }
     }
     if (q->hdrs)
@@ -3147,6 +3308,7 @@ static JSValue sw_fetch_fn(JSContext *ctx, JSValueConst t,
             if (ro) {
                 ro->wg_xo = wg_xo_v;
                 ro->wg_opaque = wg_opaque_v;
+                ro->wg_redirected = wg_redir_v;
                 ro->wg_cred = cred;
             }
             if (body)
@@ -3171,7 +3333,7 @@ static void sw_install_classes(JSContext *ctx, JSRuntime *rt)
         {&g_sw_req_class, "Request", sw_req_finalizer,
          sw_req_proto, 11},
         {&g_sw_resp_class, "Response", sw_resp_finalizer,
-         sw_resp_proto, 11},
+         sw_resp_proto, 12},
         {&g_sw_cache_class, "Cache", sw_cache_finalizer,
          sw_cache_proto, 7},
         {&g_sw_caches_class, "CacheStorage",
@@ -3250,6 +3412,12 @@ static int sw_ensure_realm(int wi)
     JS_SetPropertyStr(
         w->ctx, glob, "fetch",
         JS_NewCFunctionMagic(w->ctx, sw_fetch_fn, "fetch", 1,
+                             JS_CFUNC_generic_magic, wi));
+    JS_SetPropertyStr(
+        w->ctx, glob, "importScripts",
+        JS_NewCFunctionMagic(w->ctx,
+                             sw_import_scripts_fn,
+                             "importScripts", 1,
                              JS_CFUNC_generic_magic, wi));
     JS_SetPropertyStr(
         w->ctx, glob, "setTimeout",

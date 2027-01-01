@@ -51292,10 +51292,89 @@ async function runMain() {
   leg("forbidden-strip",
       t.indexOf("origin=http://127.0.0.1:8130") >= 0 &&
       t.indexOf("evil") < 0, "body=" + t);
+  /* WGATE-S2: redirect hops re-gated one by one */
+  await expectReject("redir-acao-none",
+    fetch(X + "/cors-redir-acao-none"));
+  r = await fetch(X + "/cors-redir-acao-ok");
+  t = await r.text();
+  leg("redir-acao-ok", r.status === 200 &&
+      r.redirected === true &&
+      t.indexOf("origin=http://127.0.0.1:8130") >= 0,
+      "redir=" + r.redirected + " body=" + t);
+  r = await fetch("/cors-redir-same-cross");
+  t = await r.text();
+  leg("redir-same-cross", r.status === 200 &&
+      r.redirected === true &&
+      t.indexOf("origin=http://127.0.0.1:8130") >= 0,
+      "body=" + t);
+  r = await fetch(X + "/cors-redir-cross-same");
+  t = await r.text();
+  leg("redir-cross-same", r.status === 200 &&
+      r.type === "basic" &&
+      t.indexOf("origin=- ") >= 0,
+      "type=" + r.type + " body=" + t);
+  r = await fetch("/cors-redir-post-cross",
+                  { method: "POST", body: "hi" });
+  t = await r.text();
+  leg("redir-post-downgrade", r.status === 200 &&
+      t.indexOf("method=GET") >= 0 &&
+      t.indexOf("origin=http://127.0.0.1:8130") >= 0,
+      "body=" + t);
+  r = await fetch("/cors-redir-post-cross",
+                  { method: "POST", body: "hi",
+                    mode: "no-cors" });
+  leg("redir-nocors-opaque", r.type === "opaque" &&
+      r.status === 0, "type=" + r.type);
+  await r.text();
+  r = await fetch("/cors-redir-307",
+                  { method: "PUT",
+                    headers: { "X-Test": "r307" },
+                    body: "keep" });
+  t = await r.text();
+  leg("redir-307-preserve", r.status === 200 &&
+      t.indexOf("method=PUT") >= 0 &&
+      t.indexOf("x-test=r307") >= 0 &&
+      t.indexOf("body=keep") >= 0, "body=" + t);
+  r = await fetch("/cors-redir-302put",
+                  { method: "PUT", body: "keep2" });
+  t = await r.text();
+  leg("redir-302-put-preserve", r.status === 200 &&
+      t.indexOf("method=PUT") >= 0 &&
+      t.indexOf("body=keep2") >= 0, "body=" + t);
+  await expectReject("redir-limit",
+                     fetch("/cors-redir-loop"));
+  /* WGATE-S2: preflight cache */
+  var cinit = { method: "PUT",
+                headers: { "X-Test": "cache1" },
+                body: "x" };
+  r = await fetch(X + "/cors-pre-cache", cinit);
+  var ct1 = await r.text();
+  r = await fetch(X + "/cors-pre-cache", cinit);
+  var ct2 = await r.text();
+  leg("preflight-cache",
+      ct1.indexOf("pre=1") >= 0 &&
+      ct2.indexOf("pre=1") >= 0, ct1 + " | " + ct2);
+  await expectReject("preflight-cache-mismatch",
+    fetch(X + "/cors-pre-cache",
+          { method: "PUT",
+            headers: { "X-Other": "no" }, body: "x" }));
+  r = await fetch(X + "/cors-pre-cache0", cinit);
+  ct1 = await r.text();
+  r = await fetch(X + "/cors-pre-cache0", cinit);
+  ct2 = await r.text();
+  leg("preflight-cache-expired",
+      ct1.indexOf("pre=1") >= 0 &&
+      ct2.indexOf("pre=2") >= 0, ct1 + " | " + ct2);
+  r = await fetch(X + "/cors-echo", { method: "HEAD" });
+  t = await r.text();
+  leg("head-cross", r.status === 200 && t === "",
+      "status=" + r.status + " len=" + t.length);
 }
 async function runCsp() {
   await expectReject("csp-cross",
                      fetch(X + "/cors-echo"));
+  await expectReject("csp-redir-cross",
+                     fetch("/cors-redir-same-cross"));
   var r = await fetch("/cors-same");
   leg("csp-same", r.status === 200, "status=" + r.status);
   await r.text();
@@ -51315,6 +51394,12 @@ async function runPna() {
       t.indexOf("pna-ok") >= 0, "body=" + t);
   await expectReject("pna-noallow",
                      fetch(P + "/pna-noallow"));
+  r = await fetch("/pna-redir");
+  t = await r.text();
+  leg("pna-redir-ok", r.status === 200 &&
+      t.indexOf("pna-redir-target") >= 0, "body=" + t);
+  await expectReject("pna-redir-noallow",
+                     fetch("/pna-redir-noallow"));
 }
 async function runPp() {
   var P = "http://192.168.1.50:8130";
@@ -52101,6 +52186,7 @@ WGATE_DEMO_PAGE = _wgate_page(
     extra='<button id="go">Run worker gate</button>')
 
 WGATE_SW_JS = r"""
+importScripts("/wgate-sw-lib.js", "/wgate-sw-lib2.js");
 var X = "http://localhost:8130";
 var installResults = [];
 function leg(name, ok, detail) {
@@ -52188,6 +52274,54 @@ async function runLegs() {
   l("sw-request-attrs", rq.mode === "no-cors" &&
     rq.credentials === "include",
     rq.mode + "/" + rq.credentials);
+  /* WGATE-S2: SW importScripts + redirect hops +
+     preflight cache */
+  l("sw-import", self.__swLib === 11 &&
+    self.__swLib2 === 12,
+    "lib=" + self.__swLib + "/" + self.__swLib2);
+  try {
+    importScripts("http://localhost:8130/" +
+                  "wgate-sw-lib.js");
+    l("sw-import-cross", false, "resolved");
+  } catch (e) {
+    l("sw-import-cross",
+      e && e.name === "NetworkError",
+      "err=" + (e && e.name));
+  }
+  try {
+    importScripts("/wgate-sw-lib-throw.js");
+    l("sw-import-throw", false, "resolved");
+  } catch (e) {
+    l("sw-import-throw",
+      e && ("" + e.message).indexOf("boom") >= 0,
+      "err=" + (e && e.message));
+  }
+  try {
+    importScripts("/wgate-sw-lib-missing.js");
+    l("sw-import-missing", false, "resolved");
+  } catch (e) {
+    l("sw-import-missing",
+      e && e.name === "NetworkError",
+      "err=" + (e && e.name));
+  }
+  var cinit = { method: "PUT",
+                headers: { "X-Test": "swc" },
+                body: "x" };
+  r = await fetch(X + "/cors-pre-swcache", cinit);
+  var ct1 = await r.text();
+  r = await fetch(X + "/cors-pre-swcache", cinit);
+  var ct2 = await r.text();
+  l("sw-preflight-cache",
+    ct1.indexOf("pre=1") >= 0 &&
+    ct2.indexOf("pre=1") >= 0, ct1 + " | " + ct2);
+  r = await fetch(X + "/cors-redir-acao-ok");
+  t = await r.text();
+  l("sw-redir-ok", r.status === 200 &&
+    r.redirected === true &&
+    t.indexOf("origin=http://127.0.0.1:8130") >= 0,
+    "redir=" + r.redirected + " body=" + t);
+  await rej("sw-redir-acao-none",
+            fetch(X + "/cors-redir-acao-none"));
   return results;
 }
 self.addEventListener("fetch", function (e) {
@@ -52252,6 +52386,45 @@ main().catch(function (e) {
 </script>
 </body></html>
 """
+
+WGATE_SW_LIB_JS = "self.__swLib = 11;\n"
+WGATE_SW_LIB2_JS = "self.__swLib2 = self.__swLib + 1;\n"
+WGATE_SW_LIB_THROW_JS = 'throw new Error("boom");\n'
+# WGATE-S2: the SW script response carries a realm
+# script-src without 'self', so its importScripts of
+# a same-origin lib is blocked by the realm policy
+WGATE_SW2_JS = r"""
+var res = [];
+try {
+  importScripts("/wgate-sw-lib.js");
+  res.push(["sw2-import-blocked", false,
+            "resolved lib=" + self.__swLib]);
+} catch (e) {
+  res.push(["sw2-import-blocked",
+            e && e.name === "NetworkError",
+            "err=" + (e && e.name)]);
+}
+self.addEventListener("install", function (e) {
+  e.waitUntil(self.skipWaiting());
+});
+self.addEventListener("activate", function (e) {
+  e.waitUntil(self.clients.claim());
+});
+self.addEventListener("fetch", function (e) {
+  if (e.request.url.indexOf("/wgate-sw2/results") >= 0) {
+    e.respondWith(new Response(JSON.stringify(res), {
+      headers: { "Content-Type": "application/json" }
+    }));
+  }
+});
+"""
+CSP2_SCRIPT_ROUTES["/wgate-sw2/sw.js"] = (
+    WGATE_SW2_JS, "script-src http://localhost:8130")
+WGATE_SW2_PAGE = WGATE_SW_PAGE.replace(
+    "WGATE SW", "WGATE SW2").replace(
+    "/wgate-sw/sw.js", "/wgate-sw2/sw.js").replace(
+    "/wgate-sw/results", "/wgate-sw2/results").replace(
+    "WGATESW", "WGATESW2")
 
 # RESIDUAL-S2 fixture pages (COOPCOEP/IFRAME residual
 # closure): font/SW gates, target-COOP probe, nav
@@ -53238,6 +53411,10 @@ ROUTES = {
     "/wgate-worker-imp.js": (200, WGATE_WORKER_IMP_JS),
     "/wgate-lib.js": (200, WGATE_LIB_JS),
     "/wgate-sw/page.html": (200, WGATE_SW_PAGE),
+    "/wgate-sw-lib.js": (200, WGATE_SW_LIB_JS),
+    "/wgate-sw-lib2.js": (200, WGATE_SW_LIB2_JS),
+    "/wgate-sw-lib-throw.js": (200, WGATE_SW_LIB_THROW_JS),
+    "/wgate-sw2/page.html": (200, WGATE_SW2_PAGE),
     "/webgpu.html": (200, WEBGPU),
     "/css10.html": (200, CSS10),
     "/disp.html": (200, DISP_HTML),
@@ -53538,7 +53715,8 @@ class Handler(BaseHTTPRequestHandler):
                 f"cookie={cookie} "
                 f"body={raw.decode('utf-8', 'replace')}")
         pre_ok = ("/cors-pre", "/cors-pre-cache",
-                  "/cors-pre-json")
+                  "/cors-pre-json", "/cors-pre-cache0",
+                  "/cors-pre-swcache")
         if self.command == "OPTIONS":
             CORS_PRE_COUNT[path] = \
                 CORS_PRE_COUNT.get(path, 0) + 1
@@ -53564,7 +53742,9 @@ class Handler(BaseHTTPRequestHandler):
                     "Access-Control-Allow-Headers",
                     "X-Test, Content-Type")
                 self.send_header(
-                    "Access-Control-Max-Age", "600")
+                    "Access-Control-Max-Age",
+                    "0" if path == "/cors-pre-cache0"
+                    else "600")
             elif path == "/cors-pre-narrow":
                 self.send_header(
                     "Access-Control-Allow-Origin", origin)
@@ -53632,7 +53812,9 @@ class Handler(BaseHTTPRequestHandler):
             hdrs.append(
                 ("Access-Control-Allow-Credentials",
                  "true"))
-            if path == "/cors-pre-cache":
+            if path in ("/cors-pre-cache",
+                        "/cors-pre-cache0",
+                        "/cors-pre-swcache"):
                 body = (echo + " pre=" +
                         str(CORS_PRE_COUNT.get(path, 0)))
         elif path == "/cors-redir-cross":
@@ -53646,6 +53828,54 @@ class Handler(BaseHTTPRequestHandler):
             hdrs.append(
                 ("Location",
                  "http://localhost:8130/cors-none"))
+            body = ""
+        elif path == "/cors-redir-target":
+            # WGATE-S2: redirect landing, ACAO *
+            hdrs.append(
+                ("Access-Control-Allow-Origin", "*"))
+        elif path in ("/cors-redir-acao-none",
+                      "/cors-redir-same-cross",
+                      "/cors-redir-post-cross"):
+            # 302 cross-origin, no ACAO on the hop:
+            # blocked when the hop itself is cross
+            # (acao-none), allowed from a same-origin
+            # start (same-cross / post-cross)
+            status = 302
+            hdrs.append(
+                ("Location",
+                 "http://localhost:8130/"
+                 "cors-redir-target"))
+            body = ""
+        elif path == "/cors-redir-acao-ok":
+            status = 302
+            hdrs.append(
+                ("Access-Control-Allow-Origin", "*"))
+            hdrs.append(
+                ("Location",
+                 "http://localhost:8130/"
+                 "cors-redir-target"))
+            body = ""
+        elif path == "/cors-redir-cross-same":
+            status = 302
+            hdrs.append(
+                ("Access-Control-Allow-Origin", "*"))
+            hdrs.append(
+                ("Location",
+                 "http://127.0.0.1:8130/"
+                 "cors-same-echo"))
+            body = ""
+        elif path == "/cors-redir-307":
+            status = 307
+            hdrs.append(("Location", "/cors-same-echo"))
+            body = ""
+        elif path == "/cors-redir-302put":
+            status = 302
+            hdrs.append(("Location", "/cors-same-echo"))
+            body = ""
+        elif path == "/cors-redir-loop":
+            status = 302
+            hdrs.append(
+                ("Location", "/cors-redir-loop"))
             body = ""
         elif path == "/cors-mode-so":
             hdrs.append(
@@ -53692,6 +53922,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(out)
+
+    def do_HEAD(self):
+        path = self.path.split("?")[0]
+        if path.startswith("/cors-") and \
+                not path.endswith(".html"):
+            self._cors(path)
+            return
+        self._log(404)
+        self.send_error(404)
 
     def do_OPTIONS(self):
         path = self.path.split("?")[0]
@@ -53781,7 +54020,8 @@ class Handler(BaseHTTPRequestHandler):
                 f"acrpn={acrpn} acrm={acrm}\n")
         with open(LOGPATH, "a") as fh:
             fh.write(line)
-        allow = ("/pna-ok", "/pna-cache", "/pna-acao")
+        allow = ("/pna-ok", "/pna-cache", "/pna-acao",
+                 "/pna-redir-target")
         if self.command == "OPTIONS":
             PNA_PRE_COUNT[path] = \
                 PNA_PRE_COUNT.get(path, 0) + 1
@@ -53803,6 +54043,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if path in ("/pna-redir",
+                    "/pna-redir-noallow"):
+            # WGATE-S2: public-origin start redirecting
+            # to a private target; the hop must force
+            # the PNA preflight
+            self.send_response(302)
+            self.send_header(
+                "Location",
+                "http://192.168.1.50:8130" +
+                ("/pna-redir-target"
+                 if path == "/pna-redir"
+                 else "/pna-redir-noallow-target"))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         png = PAR_PNGS[0]
         table = {
             "/pna-ok": (b"pna-ok\n", "text/plain",
@@ -53815,6 +54070,15 @@ class Handler(BaseHTTPRequestHandler):
             "/pna-cache": (
                 ("pna-cache pre=%d\n" %
                  PNA_PRE_COUNT.get(path, 0)).encode(),
+                "text/plain",
+                [("Access-Control-Allow-Origin",
+                  origin)]),
+            "/pna-redir-target": (
+                b"pna-redir-target\n", "text/plain",
+                [("Access-Control-Allow-Origin",
+                  origin)]),
+            "/pna-redir-noallow-target": (
+                b"pna-redir-noallow-target\n",
                 "text/plain",
                 [("Access-Control-Allow-Origin",
                   origin)]),
