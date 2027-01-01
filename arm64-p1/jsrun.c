@@ -13696,6 +13696,9 @@ struct js_net_desc {
     int fm_pol;
     int fm_no_ref;
     const char *fm_mode;
+    /* WGATE-S3: redirect hops already followed, so a
+       hop-preflight requeue keeps the engine cap */
+    int hops;
 };
 
 struct js_net_req {
@@ -13784,6 +13787,19 @@ struct js_net_req {
     int act_idx;
     char cors_origin[320]; /* page origin snapshot */
     char final_url[JS_NET_URL_MAX];
+    /* WGATE-S3: page-realm redirect walk state -
+       cur_url is the hop being fetched (url stays
+       the initial URL for Response.url/redirected),
+       hops counts followed redirects across a
+       hop-preflight requeue, redir_tainted marks a
+       no-cors chain that crossed an origin boundary
+       (later hops send Origin: null), sw_offered
+       keeps a requeued hop from being offered to
+       the controlling worker a second time */
+    char cur_url[JS_NET_URL_MAX];
+    int hops;
+    int redir_tainted;
+    int sw_offered;
     /* FETCHMETA-S1 */
     char fm_init[JS_NET_URL_MAX];
     int fm_pol;
@@ -13838,14 +13854,15 @@ static JSValue js_net_error(JSContext *ctx,
  * non-GET/HEAD requests; forbidden request headers
  * are stripped at the fetch/XHR/Request entry points
  * (the Headers object itself has no guard - stated).
- * Residuals, stated: worker/SW-realm fetch is not
- * CORS-gated (the CSP-S1 precedent; a SW respondWith
- * answer to a page request IS checked); redirect hops
- * are not checked one by one - the final response is
- * checked against the final URL, and the cookie
- * decision is fixed at enqueue; the Origin header is
- * not recomputed across redirects; Range safelisting
- * covers a single bytes range. PNA-S1: a fetch/XHR
+ * WGATE-S3: redirect hops ARE re-gated one by one
+ * (js_net_redirect_gate - the redirect response's
+ * ACAO/COEP check, CSP connect-src, same-origin
+ * mode, PNA/Permissions-Policy, a hop preflight
+ * when owed, Origin and the cookie decision
+ * recomputed per hop), mirroring the worker/SW
+ * walk. Residuals, stated: the Headers object
+ * itself has no guard; Range safelisting covers a
+ * single bytes range. PNA-S1: a fetch/XHR
  * target in a more-private address space than the
  * page forces a preflight (even for simple and
  * no-cors requests) carrying Access-Control-Request-
@@ -17024,7 +17041,8 @@ int js_net_take(struct js_net_desc *d)
             r->state = 2;
             d->id = r->id;
             d->post = r->post;
-            d->url = r->url;
+            d->url = r->cur_url[0] ? r->cur_url : r->url;
+            d->hops = r->hops;
             d->body = r->body;
             d->blen = r->blen;
             d->method = r->method;
@@ -17070,7 +17088,8 @@ int js_net_peek(struct js_net_desc *d)
         if (r->used && r->state == 1) {
             d->id = r->id;
             d->post = r->post;
-            d->url = r->url;
+            d->url = r->cur_url[0] ? r->cur_url : r->url;
+            d->hops = r->hops;
             d->body = r->body;
             d->blen = r->blen;
             d->method = r->method;
@@ -17461,6 +17480,275 @@ static void cors_nonsafe_of(struct js_net_req *r,
             out[cur++] = *ct++;
         out[cur] = 0;
     }
+}
+/* WGATE-S3: page-realm redirect hops are re-gated
+ * one by one, mirroring the worker/SW walk
+ * (wgate.c WGATE-S2). The ui.c engine still owns
+ * the transport requeue; at every 3xx-with-Location
+ * it calls here before following. This layer:
+ * checks the redirect response itself (ACAO when
+ * the hop just fetched was cross-origin cors,
+ * COEP/CORP when it was no-cors), refuses a
+ * non-http(s) target, applies the fetch downgrade
+ * rules (303 any non-GET/HEAD, 301/302 POST only,
+ * 307/308 preserve method/body; a downgrade drops
+ * the body and the content headers), then re-runs
+ * the enqueue plan for the next hop - CSP
+ * connect-src, same-origin-mode refusal, PNA +
+ * Permissions-Policy, a CORS/PNA preflight when
+ * the hop owes one (preflight cache honoured),
+ * Origin recomputed (cors keeps the page origin,
+ * a tainted no-cors chain sends "null", a
+ * downgrade landing same-origin GET/HEAD drops
+ * it) and the cookie-suppression decision.
+ * Returns 0 = follow (method/hdrtext/blen/ctype/
+ * suppress outs carry the next hop's wire shape),
+ * 1 = held for a hop preflight (the engine frees
+ * its job without delivering; cors_preflight_done
+ * releases the record back to the queue at the
+ * next hop), -1 = blocked (network error, the
+ * hop is never sent). The hop cap stays the
+ * engine's JSF_MAXHOPS, carried across a
+ * hop-preflight requeue in the record. */
+static void cors_strip_hdr_lines(char *hdrtext,
+                                 const char *const *drop,
+                                 int ndrop)
+{
+    struct js_headers *h = js_hdr_new();
+    int i;
+    if (!h)
+        return;
+    js_hdr_parse_raw(h, hdrtext, (int)strlen(hdrtext));
+    for (i = 0; i < ndrop; i++)
+        while (js_hdr_get(h, drop[i]))
+            js_hdr_delete(h, drop[i]);
+    if (js_hdr_serialize(h, hdrtext,
+                         JS_HDR_TEXT_MAX) < 0)
+        hdrtext[0] = 0;
+    js_hdr_free(h);
+}
+int js_net_redirect_gate(int id, int status,
+                         const char *hdrs, int hlen,
+                         const char *from_url,
+                         const char *next_url,
+                         char *method_io, int mcap,
+                         char *hdrtext_io, int hcap,
+                         int *blen_io, char *ctype_io,
+                         int ccap, int *suppress_out)
+{
+    static const char *const content_hdrs[] = {
+        "content-encoding", "content-language",
+        "content-location", "content-type"
+    };
+    static const char *const origin_hdr[] = { "origin" };
+    struct js_net_req *r = 0;
+    char cur[JS_NET_URL_MAX], cur_o[320], next_o[320];
+    char nonsafe[512], mbuf[JS_NET_URL_MAX + 64];
+    int i, xo_cur, xo_next, pna, simple, need_pre;
+    int downgrade, send_origin;
+    if (!g_ctx)
+        return -1;
+    for (i = 0; i < JS_NET_MAXREQ; i++)
+        if (g_net_reqs[i].used &&
+            g_net_reqs[i].id == id &&
+            g_net_reqs[i].state == 2 &&
+            g_net_reqs[i].kind != 2) {
+            r = &g_net_reqs[i];
+            break;
+        }
+    if (!r)
+        return -1;
+    js_scopy(cur, r->cur_url[0] ? r->cur_url : r->url,
+             (int)sizeof cur);
+    if (from_url && from_url[0])
+        js_scopy(cur, from_url, (int)sizeof cur);
+    /* the redirect response is checked like any hop
+       response (WGATE-S2 parity) */
+    xo_cur = cors_is_xo(cur, r->cors_origin);
+    if (strcmp(r->cors_origin, "null") == 0) {
+        cors_origin_of(cur, cur_o, (int)sizeof cur_o);
+        xo_cur = strcmp(cur_o, "null") != 0;
+    }
+    if (xo_cur && r->mode == CORS_MODE_CORS &&
+        !cors_acao_ok(hdrs, hlen,
+                      r->cred == CORS_CRED_INCLUDE,
+                      r->cors_origin)) {
+        snprintf(mbuf, sizeof mbuf,
+                 "cors blocked url=%s", cur);
+        js_host_marker(mbuf);
+        return -1;
+    }
+    if (xo_cur && r->mode == CORS_MODE_NOCORS &&
+        !coop_subresource_allow("fetch", cur, hdrs,
+                                hlen)) {
+        snprintf(mbuf, sizeof mbuf,
+                 "coop blocked url=%s", cur);
+        js_host_marker(mbuf);
+        return -1;
+    }
+    cors_origin_of(next_url, next_o,
+                   (int)sizeof next_o);
+    if (strcmp(next_o, "null") == 0) {
+        snprintf(mbuf, sizeof mbuf,
+                 "cors blocked redirect url=%s",
+                 next_url);
+        js_host_marker(mbuf);
+        return -1; /* non-http(s) target */
+    }
+    cors_origin_of(cur, cur_o, (int)sizeof cur_o);
+    if (strcmp(cur_o, next_o) != 0)
+        r->redir_tainted = 1;
+    /* downgrade rules (fetch subset, WGATE-S2) */
+    downgrade =
+        (status == 303 &&
+         strcmp(r->method, "GET") != 0 &&
+         strcmp(r->method, "HEAD") != 0) ||
+        ((status == 301 || status == 302) &&
+         strcmp(r->method, "POST") == 0);
+    if (downgrade) {
+        js_scopy(r->method, "GET",
+                 (int)sizeof r->method);
+        r->blen = 0;
+        r->body[0] = 0;
+        r->post = 0;
+        r->ctype[0] = 0;
+        cors_strip_hdr_lines(r->hdrtext, content_hdrs,
+                             4);
+    }
+    /* next-hop plan, the enqueue rules re-run */
+    if (!csp_allow_url(CSPD_CONNECT_JS, next_url)) {
+        snprintf(mbuf, sizeof mbuf,
+                 "csp blocked url=%s", next_url);
+        js_host_marker(mbuf);
+        return -1;
+    }
+    xo_next = cors_is_xo(next_url, r->cors_origin);
+    if (strcmp(r->cors_origin, "null") == 0)
+        xo_next = 1; /* next_o is http(s) here */
+    if (xo_next && r->mode == CORS_MODE_SAMEORIGIN) {
+        snprintf(mbuf, sizeof mbuf,
+                 "cors blocked url=%s", next_url);
+        js_host_marker(mbuf);
+        return -1;
+    }
+    pna = r->mode != CORS_MODE_SAMEORIGIN &&
+          pna_more_private(
+              r->fm_init[0] ? r->fm_init : g_js_url,
+              next_url);
+    if (pna && !pp_allows("private-network-access")) {
+        snprintf(mbuf, sizeof mbuf,
+                 "pna blocked permpol url=%s", next_url);
+        js_host_marker(mbuf);
+        return -1;
+    }
+    cors_nonsafe_of(r, nonsafe, (int)sizeof nonsafe);
+    simple = cors_method_simple(r->method) &&
+             nonsafe[0] == 0;
+    need_pre = (xo_next &&
+                r->mode == CORS_MODE_CORS && !simple) ||
+               pna;
+    if (need_pre &&
+        cors_cache_covers(r->cors_origin, next_url,
+                          r->cred, r->method, nonsafe,
+                          pna)) {
+        snprintf(mbuf, sizeof mbuf,
+                 "%s preflight cache-hit url=%s",
+                 pna ? "pna" : "cors", next_url);
+        js_host_marker(mbuf);
+        need_pre = 0;
+    }
+    /* Origin recomputed for the next hop */
+    cors_strip_hdr_lines(r->hdrtext, origin_hdr, 1);
+    send_origin =
+        (xo_next && r->mode != CORS_MODE_SAMEORIGIN) ||
+        (!xo_next && strcmp(r->method, "GET") != 0 &&
+         strcmp(r->method, "HEAD") != 0);
+    if (send_origin &&
+        cors_prepend_origin(
+            r->hdrtext, JS_HDR_TEXT_MAX,
+            r->redir_tainted &&
+                    r->mode != CORS_MODE_CORS
+                ? "null"
+                : r->cors_origin) < 0)
+        return -1;
+    r->cors_xo = xo_next;
+    r->pna = pna;
+    js_scopy(r->cur_url, next_url, JS_NET_URL_MAX);
+    r->hops++;
+    snprintf(mbuf, sizeof mbuf,
+             "cors redirect status=%d url=%s", status,
+             next_url);
+    js_host_marker(mbuf);
+    if (need_pre) {
+        /* hold for the hop preflight: the preflight
+           record goes straight to the engine (state
+           1 - the SW already saw this request), the
+           actual waits in state 6 */
+        int pi = js_net_alloc();
+        struct js_net_req *pr;
+        if (pi < 0)
+            return -1;
+        pr = &g_net_reqs[pi];
+        memset(pr, 0, sizeof *pr);
+        pr->used = 1;
+        pr->id = g_net_seq++;
+        pr->kind = 2;
+        pr->state = 1;
+        pr->total = -1;
+        pr->mode = CORS_MODE_CORS;
+        pr->cred = CORS_CRED_OMIT;
+        pr->cors_xo = 1;
+        pr->pna = pna;
+        js_scopy(pr->fm_init, r->fm_init,
+                 JS_NET_URL_MAX);
+        pr->fm_pol = r->fm_pol;
+        pr->fm_no_ref = r->fm_no_ref;
+        pr->pre_idx = -1;
+        pr->act_idx = (int)(r - g_net_reqs);
+        js_scopy(pr->url, next_url, JS_NET_URL_MAX);
+        js_scopy(pr->method, "OPTIONS",
+                 (int)sizeof pr->method);
+        js_scopy(pr->cors_origin, r->cors_origin,
+                 (int)sizeof pr->cors_origin);
+        snprintf(pr->hdrtext, sizeof pr->hdrtext,
+                 "Origin: %s\r\n"
+                 "Access-Control-Request-Method: %s\r\n"
+                 "%s%s%s%s",
+                 r->cors_origin, r->method,
+                 nonsafe[0]
+                     ? "Access-Control-Request-"
+                       "Headers: "
+                     : "",
+                 nonsafe, nonsafe[0] ? "\r\n" : "",
+                 pna ? "Access-Control-Request-"
+                       "Private-Network: true\r\n"
+                     : "");
+        r->pre_idx = pi;
+        r->state = 6;
+        snprintf(mbuf, sizeof mbuf,
+                 "%s preflight url=%s method=%s",
+                 pna ? "pna" : "cors", next_url,
+                 r->method);
+        js_host_marker(mbuf);
+        return 1;
+    }
+    /* follow: hand the wire shape back to the engine */
+    if (method_io && mcap > 0)
+        js_scopy(method_io, r->method, mcap);
+    if (hdrtext_io && hcap > 0)
+        js_scopy(hdrtext_io, r->hdrtext, hcap);
+    if (blen_io)
+        *blen_io = r->blen;
+    if (ctype_io && ccap > 0)
+        js_scopy(ctype_io, r->ctype, ccap);
+    if (suppress_out)
+        *suppress_out =
+            r->cred == CORS_CRED_OMIT ||
+            (r->cred == CORS_CRED_SAMEORIGIN &&
+             xo_next) ||
+            (r->mode == CORS_MODE_NOCORS && xo_next &&
+             coop_credentialless());
+    return 0;
 }
 /* CORS-S1: a preflight response landed (head or whole
    delivery). Validate it; on success cache the answer
@@ -26811,7 +27099,7 @@ extern int sw_page_fetch_c(const char *page_url,
                            const char *hdrtext,
                            const char *body, int blen,
                            const char *ctype,
-                           const char *mode,
+                           const char *mode, int cred,
                            const char *fm_init, int fm_pol,
                            int fm_no_ref, int *status,
                            char **hdrs, int *hlen,
@@ -28118,8 +28406,11 @@ void js_sw_drain(void)
         char mbuf[160];
         if (!r->used || r->abort_pending ||
             (r->state != 1 && r->state != 4) ||
-            r->kind == 2)
+            r->kind == 2 || r->sw_offered)
             continue;
+        r->sw_offered = 1; /* WGATE-S3: offer once -
+                              a hop-preflight requeue
+                              is not re-offered */
         r->state = 2;
         rc = sw_page_fetch_c(
             g_js_url, r->url, r->method, r->hdrtext,
@@ -28129,6 +28420,8 @@ void js_sw_drain(void)
                 : r->mode == CORS_MODE_SAMEORIGIN
                       ? "same-origin"
                       : "cors",
+            r->cred, /* WGATE-S3: credentials ride
+                        into event.request */
             r->fm_init, r->fm_pol, r->fm_no_ref,
             &status, &hdrs, &hlen, &body, &blen);
         if (rc == 0) {

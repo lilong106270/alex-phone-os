@@ -22849,6 +22849,7 @@ struct js_net_desc {
     int fm_pol;
     int fm_no_ref;
     const char *fm_mode;
+    int hops; /* WGATE-S3: mirrors jsrun.c */
 };
 extern int js_net_take(struct js_net_desc *d);
 extern int js_net_peek(struct js_net_desc *d);
@@ -22865,6 +22866,19 @@ extern void js_net_chunk(int id, const char *data,
                          int len);
 extern void js_net_end(int id, int status);
 extern void js_net_upload(int id, int loaded, int total);
+/* WGATE-S3: page-realm per-hop redirect gate
+   (jsrun.c) - 0 follow, 1 held for a hop
+   preflight, -1 blocked */
+extern int js_net_redirect_gate(int id, int status,
+                                const char *hdrs,
+                                int hlen,
+                                const char *from_url,
+                                const char *next_url,
+                                char *method_io, int mcap,
+                                char *hdrtext_io,
+                                int hcap, int *blen_io,
+                                char *ctype_io, int ccap,
+                                int *suppress_out);
 /* WS-S1: the WebSocket bridge - jsrun.c owns the socket
    records, ui.c's WS engine (below the JSF engine) takes
    connect / send / close requests and reports events
@@ -31176,6 +31190,30 @@ static void jsf_fail(struct jsf_job *j, const char *why)
         js_net_deliver(id, -1, "", 0, 0, 0);
 }
 
+/* WGATE-S3: gate one redirect hop in jsrun.c
+   before following it (per-hop CSP/CORS/PNA/
+   preflight/Origin/cookies, the worker/SW walk's
+   page twin). The job's wire shape is updated in
+   place on a follow. Returns 0 follow, 1 held
+   for a hop preflight (free the job, deliver
+   nothing - the record requeues itself), -1
+   blocked (network error). */
+static int jsf_redirect_gate(struct jsf_job *j, int st,
+                             const char *nxt)
+{
+    int suppress = j->cred_suppress;
+    int rc = js_net_redirect_gate(
+        j->id, st, g_resp_hdrs, g_resp_hdrs_len,
+        j->cur, nxt, j->method, (int)sizeof(j->method),
+        j->hdrs, (int)sizeof(j->hdrs), &j->blen,
+        j->ctype, (int)sizeof(j->ctype), &suppress);
+    if (rc == 0) {
+        j->cred_suppress = suppress;
+        j->post = j->blen > 0 || s_eq(j->method, "POST");
+    }
+    return rc;
+}
+
 /* one job's response is complete: split it in the
    shared buffer (cookie harvest + body carve, exactly
    like the serial path), follow a redirect by
@@ -31201,25 +31239,27 @@ static void jsf_http_complete(struct jsf_job *j)
         web_resolve(j->cur, loc, nxt) == 0) {
         char name[256];
         int port;
+        int grc;
         cpool_url_key(j->cur, name, (int)sizeof(name),
                       &port); /* the OLD origin: the
                         redirect's response parks under
                         the URL that was fetched */
-        if (st == 301 || st == 302 || st == 303) {
-            j->post = 0; /* the browser downgrade rule */
-            web_scopy(j->method, "GET",
-                      (int)sizeof(j->method));
-            j->blen = 0;
-            j->ctype[0] = 0;
-        }
+        grc = jsf_redirect_gate(j, st, nxt);
         fm_redirect_policy(&j->fm, g_resp_hdrs,
                            g_resp_hdrs_len);
-        web_scopy(j->cur, nxt, WEB_URL_MAX);
-        j->hops++;
         cpool_plain_park_or_close(j->slot, c->rx,
                                   c->rx_len, name, port,
                                   j->via);
         j->slot = -1;
+        if (grc != 0) {
+            if (grc > 0)
+                jsf_free(j); /* hop preflight owns it */
+            else
+                jsf_fail(j, "why=redir-gate");
+            return;
+        }
+        web_scopy(j->cur, nxt, WEB_URL_MAX);
+        j->hops++;
         j->phase = 0;
         j->routed = 0; /* DNS-S3: the redirect target
                           gets its own route decision */
@@ -31801,15 +31841,16 @@ static int jsf_h3_try(struct jsf_job *j)
     if (st >= 300 && st < 400 && loc[0] &&
         j->hops < JSF_MAXHOPS && !j->cors_preflight &&
         web_resolve(j->cur, loc, nxt) == 0) {
-        if (st == 301 || st == 302 || st == 303) {
-            j->post = 0;
-            web_scopy(j->method, "GET",
-                      (int)sizeof(j->method));
-            j->blen = 0;
-            j->ctype[0] = 0;
-        }
+        int grc = jsf_redirect_gate(j, st, nxt);
         fm_redirect_policy(&j->fm, g_resp_hdrs,
                            g_resp_hdrs_len);
+        if (grc != 0) {
+            if (grc > 0)
+                jsf_free(j);
+            else
+                jsf_fail(j, "why=redir-gate");
+            return 1;
+        }
         web_scopy(j->cur, nxt, WEB_URL_MAX);
         j->hops++;
         j->slot = -1;
@@ -31900,20 +31941,21 @@ static void jsf_https_complete(struct jsf_job *j)
     if (st >= 300 && st < 400 && loc[0] &&
         j->hops < JSF_MAXHOPS && !j->cors_preflight &&
         web_resolve(j->cur, loc, nxt) == 0) {
-        if (st == 301 || st == 302 || st == 303) {
-            j->post = 0; /* the browser downgrade rule */
-            web_scopy(j->method, "GET",
-                      (int)sizeof(j->method));
-            j->blen = 0;
-            j->ctype[0] = 0;
-        }
+        int grc = jsf_redirect_gate(j, st, nxt);
         fm_redirect_policy(&j->fm, g_resp_hdrs,
                            g_resp_hdrs_len);
-        web_scopy(j->cur, nxt, WEB_URL_MAX);
-        j->hops++;
         tls_job_detach(ps, &j->tj, 1); /* CONN-S1: parks
             under the OLD (name, port), as tls_par_run */
         j->slot = -1;
+        if (grc != 0) {
+            if (grc > 0)
+                jsf_free(j);
+            else
+                jsf_fail(j, "why=redir-gate");
+            return;
+        }
+        web_scopy(j->cur, nxt, WEB_URL_MAX);
+        j->hops++;
         j->phase = 0;
         jsf_tls_arm(j);
         jsf_stream_reset(j); /* FETCH-S2 */
@@ -32088,6 +32130,7 @@ static void jsf_start(struct jsf_job *j,
     j->st_up = -1;
     j->st_cl = -1;
     j->st_left = -1;
+    j->hops = d->hops; /* WGATE-S3 */
     j->cred_suppress = d->cred;       /* CORS-S1 */
     j->cors_preflight = d->preflight; /* CORS-S1 */
     fm_ctx_init(&j->fm, d->fm_init ? d->fm_init : "",
