@@ -22973,6 +22973,23 @@ struct web_gref {
     int kind, num, oexp;
     char name[WEB_GRID_NAMELEN];
 };
+/* CSSGRAD-S1: gradient background layer (the same
+   CSP_BGIMG slot as the url() layer - mutually
+   exclusive, own only). kind 0 none, 1 linear,
+   2 radial, 3 repeating-linear, 4 repeating-radial.
+   ang is CSS degrees (0 = to top, 90 = to right,
+   180 = to bottom, the default). cx/cy_pct is the
+   radial centre (default 50/50). shape 0 ellipse
+   (normalised-distance), 1 circle. Stops carry
+   ARGB (svg_color_parse) + position permille
+   (1000 = 100%), resolved + monotonic-clamped at
+   parse. At most WEB_GRAD_MAXSTOP stops. */
+#define WEB_GRAD_MAXSTOP 8
+struct web_grad {
+    int kind, ang, cx_pct, cy_pct, shape, nstop;
+    u32 stop_col[WEB_GRAD_MAXSTOP];
+    int stop_pos[WEB_GRAD_MAXSTOP];
+};
 struct web_cstyle {
     int color;  /* PX() value or -1 = UA default text color */
     int bg;     /* PX() value or -1 = transparent */
@@ -23163,6 +23180,7 @@ struct web_cstyle {
     char bgimg[256];
     int bgrep, bgsize, bgsw, bgsh;
     int bgposx_pct, bgposx_px, bgposy_pct, bgposy_px;
+    struct web_grad bggrad; /* CSSGRAD-S1 */
 };
 #define WEB_STYLE_DEPTH 32
 struct web_elen {
@@ -23484,6 +23502,7 @@ struct web_box {
        node -2 entries) + tiling snapshot */
     int bgpic, bgrep, bgsize, bgsw, bgsh;
     int bgposx_pct, bgposx_px, bgposy_pct, bgposy_px;
+    struct web_grad bggrad; /* CSSGRAD-S1 snapshot */
 };
 static struct web_box web_boxes[WEB_BOX_MAX];
 static int g_web_nboxes;
@@ -35316,9 +35335,11 @@ struct web_cssdecl {
     int anch_has[4], anch_side[4];
     int anch_fb[4], anch_fbhas[4];
     char anch_nm[4][40];
-    /* CSSBG-S1: has_bgimg 1 url 2 none/clear */
+    /* CSSBG-S1: has_bgimg 1 url 2 none/clear;
+       CSSGRAD-S1: 3 gradient (bggrad) */
     int has_bgimg;
     char bgimg[256];
+    struct web_grad bggrad;
     int has_bgrep, bgrep;
     int has_bgsize, bgsize, bgsw, bgsh;
     int has_bgpos, bgposx_pct, bgposx_px;
@@ -38343,6 +38364,403 @@ static int css_bg_repeat_val(const char *val)
         return 0;
     return -1;
 }
+/* CSSGRAD-S1: linear/radial gradient parsing.
+   Values arrive lowercased (css_copy). One layer:
+   the first gradient/url() in the value wins the
+   CSP_BGIMG slot (stated subset, as CSSBG-S1).
+   Direction: "to <side>[ <side>]" (corner = fixed
+   45-degree steps, stated - the CSS magic-corner
+   aspect correction is not done) or <angle>deg
+   (turn/rad/grad also accepted), CSS semantics
+   0deg = to top, 90 = to right, default to bottom.
+   Radial: centre default, "at <pos>" keywords/%,
+   circle/ellipse shape (ellipse = normalised
+   distance at paint); size keywords (closest-side
+   etc.) accepted and ignored (stated). Stops: up
+   to 8, colour via svg_color_parse (hex incl.
+   alpha, rgb()/rgba(), named, transparent) with
+   css_color fallback, optional % position (px
+   positions ignored, stated; a double position
+   expands to two stops). Missing positions are
+   distributed per CSS (first 0, last 100, interior
+   even between known neighbours), then monotonic
+   clamped. repeating-* variants tile by the
+   first-to-last stop span at paint. */
+static int css_grad_find(const char *val, int *kind,
+                         int *fnlen)
+{
+    static const struct { const char *n; int k; }
+    fns[] = {
+        {"repeating-linear-gradient(", 3},
+        {"repeating-radial-gradient(", 4},
+        {"linear-gradient(", 1},
+        {"radial-gradient(", 2},
+        {0, 0}
+    };
+    int i, j, best = -1;
+    *kind = 0;
+    *fnlen = 0;
+    for (j = 0; fns[j].n; j++) {
+        int fl = web_slen(fns[j].n);
+        for (i = 0; val[i]; i++) {
+            int m = 0;
+            while (m < fl && val[i + m] == fns[j].n[m])
+                m++;
+            if (m == fl) {
+                if (best < 0 || i < best) {
+                    best = i;
+                    *kind = fns[j].k;
+                    *fnlen = fl;
+                }
+                break;
+            }
+        }
+    }
+    return best;
+}
+static int css_url_pos(const char *val)
+{
+    int i;
+    for (i = 0; val[i]; i++)
+        if (val[i] == 'u' && val[i + 1] == 'r' &&
+            val[i + 2] == 'l' && val[i + 3] == '(')
+            return i;
+    return -1;
+}
+/* signed decimal -> milli value; 0 = no number */
+static int css_grad_num(const char **pp, int *milli)
+{
+    const char *q = *pp;
+    int v = 0, frac = 0, fd = 0, any = 0, neg = 0;
+    while (*q == ' ' || *q == '\t')
+        q++;
+    if (*q == '-') { neg = 1; q++; }
+    else if (*q == '+') q++;
+    while (*q >= '0' && *q <= '9') {
+        v = v * 10 + *q - '0';
+        q++;
+        any = 1;
+    }
+    if (*q == '.') {
+        q++;
+        while (*q >= '0' && *q <= '9' && fd < 3) {
+            frac = frac * 10 + *q - '0';
+            fd++;
+            q++;
+            any = 1;
+        }
+        while (*q >= '0' && *q <= '9')
+            q++;
+        while (fd < 3) { frac *= 10; fd++; }
+    }
+    if (!any)
+        return 0;
+    *milli = (v * 1000 + frac) * (neg ? -1 : 1);
+    *pp = q;
+    return 1;
+}
+static int css_grad_word(const char *p, const char *w)
+{
+    int i = 0;
+    while (w[i] && p[i] == w[i])
+        i++;
+    if (w[i])
+        return 0;
+    return !(p[i] >= 'a' && p[i] <= 'z') && p[i] != '-';
+}
+static void css_grad_add_stop(struct web_grad *g, u32 col,
+                              int pos)
+{
+    if (g->nstop >= WEB_GRAD_MAXSTOP)
+        return;
+    g->stop_col[g->nstop] = col;
+    g->stop_pos[g->nstop] = pos;
+    g->nstop++;
+}
+/* one colour-stop segment (NUL-terminated, trimmed) */
+static int css_grad_stop(struct web_grad *g, char *seg)
+{
+    u32 rgba;
+    const char *end = 0, *q;
+    int poss[2], np = 0, i;
+    poss[0] = poss[1] = -100000;
+    if (!svg_color_parse(seg, &rgba, &end)) {
+        char tok[32];
+        int n = 0, c;
+        q = seg;
+        while (*q && *q != ' ' && *q != '\t' &&
+               n < (int)sizeof tok - 1)
+            tok[n++] = *q++;
+        tok[n] = 0;
+        c = css_color(tok);
+        if (c < 0)
+            return 0;
+        rgba = 0xFF000000u | (u32)c;
+        end = q;
+    }
+    q = end;
+    while (np < 2) {
+        const char *save = q;
+        int milli;
+        if (!css_grad_num(&q, &milli)) {
+            q = save;
+            break;
+        }
+        if (*q == '%') {
+            q++;
+            poss[np++] = milli / 100; /* permille */
+        } else if (q[0] == 'p' && q[1] == 'x') {
+            q += 2;
+            np++; /* px position ignored (stated) */
+        } else if (milli == 0) {
+            poss[np++] = 0;
+        } else {
+            break;
+        }
+    }
+    if (np == 0)
+        css_grad_add_stop(g, rgba, -100000);
+    for (i = 0; i < np; i++)
+        css_grad_add_stop(g, rgba, poss[i]);
+    return 1;
+}
+static int css_grad_parse(const char *val,
+                          struct web_grad *g)
+{
+    int kind, fnlen, at, depth, i, seg0;
+    const char *inner, *p;
+    int z;
+    for (z = 0; z < (int)sizeof *g; z++)
+        ((char *)g)[z] = 0;
+    at = css_grad_find(val, &kind, &fnlen);
+    if (at < 0)
+        return 0;
+    g->kind = kind;
+    g->ang = 180; /* to bottom */
+    g->cx_pct = 50;
+    g->cy_pct = 50;
+    inner = val + at + fnlen;
+    /* walk top-level comma segments inside the parens */
+    p = inner;
+    depth = 1;
+    seg0 = 1;
+    for (;;) {
+        const char *a = p, *b;
+        char seg[192];
+        int n = 0, is_dir = 0, is_pre = 0;
+        depth = 1;
+        b = p;
+        while (*b) {
+            if (*b == '(')
+                depth++;
+            else if (*b == ')') {
+                depth--;
+                if (depth == 0)
+                    break;
+            } else if (*b == ',' && depth == 1)
+                break;
+            b++;
+        }
+        while (a < b && (*a == ' ' || *a == '\t' ||
+                         *a == '\n' || *a == '\r'))
+            a++;
+        while (b > a && (b[-1] == ' ' || b[-1] == '\t' ||
+                         b[-1] == '\n' || b[-1] == '\r'))
+            b--;
+        while (a + n < b && n < (int)sizeof seg - 1) {
+            seg[n] = a[n];
+            n++;
+        }
+        seg[n] = 0;
+        if (seg0 && (kind == 1 || kind == 3)) {
+            const char *q = seg;
+            int milli;
+            if (css_grad_word(q, "to")) {
+                int vert = 0, horiz = 0;
+                q += 2;
+                while (*q) {
+                    while (*q == ' ' || *q == '\t')
+                        q++;
+                    if (css_grad_word(q, "top")) {
+                        vert = -1; q += 3;
+                    } else if (css_grad_word(q,
+                                             "bottom")) {
+                        vert = 1; q += 6;
+                    } else if (css_grad_word(q,
+                                             "left")) {
+                        horiz = -1; q += 4;
+                    } else if (css_grad_word(q,
+                                             "right")) {
+                        horiz = 1; q += 5;
+                    } else
+                        break;
+                }
+                if (vert || horiz) {
+                    static const int amap[3][3] = {
+                        {315, 0, 45}, {270, 180, 90},
+                        {225, 180, 135}
+                    };
+                    g->ang = amap[vert + 1][horiz + 1];
+                    is_dir = 1;
+                }
+            } else if (css_grad_num(&q, &milli) &&
+                       (css_grad_word(q, "deg") ||
+                        css_grad_word(q, "turn") ||
+                        css_grad_word(q, "rad") ||
+                        css_grad_word(q, "grad"))) {
+                int ang;
+                if (css_grad_word(q, "turn"))
+                    ang = milli * 360 / 1000;
+                else if (css_grad_word(q, "rad"))
+                    ang = (int)((long)milli * 57296 /
+                                1000000);
+                else if (css_grad_word(q, "grad"))
+                    ang = milli * 9 / 10000;
+                else
+                    ang = (milli + (milli >= 0 ? 500
+                                               : -500)) /
+                          1000;
+                g->ang = ((ang % 360) + 360) % 360;
+                is_dir = 1;
+            }
+        } else if (seg0 && (kind == 2 || kind == 4)) {
+            /* prelude iff it carries a shape/size/at
+               keyword or starts with a length/% */
+            const char *q = seg;
+            int milli;
+            const char *save = q;
+            if (css_grad_word(q, "circle") ||
+                css_grad_word(q, "ellipse") ||
+                css_grad_word(q, "at") ||
+                css_grad_word(q, "closest-side") ||
+                css_grad_word(q, "closest-corner") ||
+                css_grad_word(q, "farthest-side") ||
+                css_grad_word(q, "farthest-corner") ||
+                css_grad_word(q, "contain") ||
+                css_grad_word(q, "cover") ||
+                (css_grad_num(&q, &milli) &&
+                 (*q == '%' ||
+                  (q[0] == 'p' && q[1] == 'x')))) {
+                int cx_set = 0, cy_set = 0;
+                is_pre = 1;
+                q = save;
+                while (*q) {
+                    while (*q == ' ' || *q == '\t')
+                        q++;
+                    if (!*q)
+                        break;
+                    if (css_grad_word(q, "circle")) {
+                        g->shape = 1; q += 6;
+                    } else if (css_grad_word(q,
+                                             "ellipse")) {
+                        g->shape = 0; q += 7;
+                    } else if (css_grad_word(q,
+                                             "left")) {
+                        g->cx_pct = 0; cx_set = 1;
+                        q += 4;
+                    } else if (css_grad_word(q,
+                                             "right")) {
+                        g->cx_pct = 100; cx_set = 1;
+                        q += 5;
+                    } else if (css_grad_word(q,
+                                             "top")) {
+                        g->cy_pct = 0; cy_set = 1;
+                        q += 3;
+                    } else if (css_grad_word(q,
+                                             "bottom")) {
+                        g->cy_pct = 100; cy_set = 1;
+                        q += 6;
+                    } else if (css_grad_word(q,
+                                             "center")) {
+                        if (!cx_set) {
+                            g->cx_pct = 50; cx_set = 1;
+                        } else if (!cy_set) {
+                            g->cy_pct = 50; cy_set = 1;
+                        }
+                        q += 6;
+                    } else if (css_grad_num(&q,
+                                            &milli)) {
+                        if (*q == '%') {
+                            q++;
+                            if (!cx_set) {
+                                g->cx_pct = milli / 1000;
+                                cx_set = 1;
+                            } else if (!cy_set) {
+                                g->cy_pct = milli / 1000;
+                                cy_set = 1;
+                            }
+                        } else if (q[0] == 'p' &&
+                                   q[1] == 'x') {
+                            q += 2; /* px centre: stated
+                                       ignored */
+                        }
+                    } else {
+                        while (*q && *q != ' ' &&
+                               *q != '\t')
+                            q++;
+                    }
+                }
+            }
+        }
+        if (!is_dir && !is_pre && seg[0])
+            css_grad_stop(g, seg);
+        seg0 = 0;
+        /* b in the original string: recompute end */
+        {
+            const char *e = p;
+            depth = 1;
+            while (*e) {
+                if (*e == '(')
+                    depth++;
+                else if (*e == ')') {
+                    depth--;
+                    if (depth == 0)
+                        break;
+                } else if (*e == ',' && depth == 1)
+                    break;
+                e++;
+            }
+            if (*e != ',')
+                break;
+            p = e + 1;
+        }
+    }
+    if (g->nstop < 2) {
+        g->kind = 0;
+        return 0;
+    }
+    /* resolve missing positions (CSS distribution) */
+    if (g->stop_pos[0] == -100000)
+        g->stop_pos[0] = 0;
+    if (g->stop_pos[g->nstop - 1] == -100000)
+        g->stop_pos[g->nstop - 1] = 1000;
+    for (i = 1; i < g->nstop - 1; i++) {
+        if (g->stop_pos[i] != -100000)
+            continue;
+        {
+            int j = i;
+            while (j < g->nstop &&
+                   g->stop_pos[j] == -100000)
+                j++;
+            /* i..j-1 unknown between i-1 and j */
+            {
+                int lo = g->stop_pos[i - 1];
+                int hi = g->stop_pos[j];
+                int k;
+                for (k = i; k < j; k++)
+                    g->stop_pos[k] =
+                        lo + (hi - lo) * (k - i + 1) /
+                                 (j - i + 1);
+            }
+            i = j - 1;
+        }
+    }
+    /* monotonic clamp */
+    for (i = 1; i < g->nstop; i++)
+        if (g->stop_pos[i] < g->stop_pos[i - 1])
+            g->stop_pos[i] = g->stop_pos[i - 1];
+    return 1;
+}
 static void css_apply_decl(struct web_cssdecl *d,
                            const char *prop, const char *val)
 {
@@ -38432,12 +38850,73 @@ static void css_apply_decl(struct web_cssdecl *d,
             }
             if (d->paint_name[0])
                 d->has_paint = 1;
+        } else if ((s_eq(prop, "background") ||
+                    s_eq(prop, "background-image")) &&
+                   css_grad_find(val, &c, &px) >= 0 &&
+                   (css_url_pos(val) < 0 ||
+                    css_grad_find(val, &c, &px) <
+                        css_url_pos(val)) &&
+                   css_grad_parse(val, &d->bggrad)) {
+            /* CSSGRAD-S1: gradient layer wins the
+               CSP_BGIMG slot over any later url() in
+               the same value (first layer wins);
+               no fetch - CSP img-src does not apply */
+            d->has_bgimg = 3;
+            d->bgimg[0] = 0;
+            if (s_eq(prop, "background")) {
+                const char *q = val;
+                d->has_paint = 0;
+                d->has_bgrep = 1; d->bgrep = 0;
+                d->has_bgsize = 1; d->bgsize = 0;
+                d->bgsw = d->bgsh = -1;
+                d->has_bgpos = 1;
+                d->bgposx_pct = d->bgposy_pct = 0;
+                d->bgposx_px = d->bgposy_px = 0;
+                /* trailing/leading colour token
+                   outside the gradient parens */
+                while (*q) {
+                    char tok[32];
+                    int n = 0, cc;
+                    while (*q == ' ' || *q == '\t' ||
+                           *q == '\n' || *q == '\r')
+                        q++;
+                    if (!*q)
+                        break;
+                    if (css_grad_find(q, &c, &px) == 0) {
+                        int depth = 0;
+                        q += px;
+                        depth = 1;
+                        while (*q && depth > 0) {
+                            if (*q == '(') depth++;
+                            else if (*q == ')') depth--;
+                            q++;
+                        }
+                        continue;
+                    }
+                    while (*q && *q != ' ' &&
+                           *q != '\t' && *q != '\n' &&
+                           *q != '\r' &&
+                           n < (int)sizeof tok - 1)
+                        tok[n++] = *q++;
+                    tok[n] = 0;
+                    cc = css_color(tok);
+                    if (cc >= 0) {
+                        d->has_bg = 1;
+                        d->bg = cc;
+                    } else {
+                        int r = css_bg_repeat_val(tok);
+                        if (r >= 0)
+                            d->bgrep = r;
+                    }
+                }
+            }
         } else if (css_bg_url(val, d->bgimg,
                               (int)sizeof d->bgimg)) {
             /* CSSBG-S1: url() layer; the shorthand
                also resets repeat/size/position and
                takes a trailing color token */
             d->has_bgimg = 1;
+            d->bggrad.kind = 0; /* CSSGRAD-S1 mutex */
             if (s_eq(prop, "background")) {
                 const char *q = val;
                 d->has_paint = 0;
@@ -38514,6 +38993,7 @@ static void css_apply_decl(struct web_cssdecl *d,
                     s_eq(prop, "background"))) {
             d->has_bgimg = 2;
             d->bgimg[0] = 0;
+            d->bggrad.kind = 0; /* CSSGRAD-S1 */
             if (s_eq(prop, "background"))
                 d->has_paint = 0;
         } else {
@@ -38527,6 +39007,7 @@ static void css_apply_decl(struct web_cssdecl *d,
                        layer too (CSS rule) */
                     d->has_bgimg = 2;
                     d->bgimg[0] = 0;
+                    d->bggrad.kind = 0; /* CSSGRAD-S1 */
                     d->has_bgrep = 1; d->bgrep = 0;
                     d->has_bgsize = 1; d->bgsize = 0;
                     d->bgsw = d->bgsh = -1;
@@ -41561,6 +42042,13 @@ static void css_apply(struct web_cstyle *st,
     if (d->has_bgimg && spec >= specs[CSP_BGIMG]) {
         web_scopy(st->bgimg, d->bgimg,
                   (int)sizeof st->bgimg);
+        /* CSSGRAD-S1: same slot - url/none/colour
+           shorthand clear the gradient and vice
+           versa (has_bgimg 3 carries bggrad) */
+        if (d->has_bgimg == 3)
+            st->bggrad = d->bggrad;
+        else
+            st->bggrad.kind = 0;
         specs[CSP_BGIMG] = spec;
     }
     if (d->has_bgrep && spec >= specs[CSP_BGREPEAT]) {
@@ -41720,6 +42208,7 @@ static void houd_box_init(struct web_box *B,
     B->bgposx_px = st->bgposx_px;
     B->bgposy_pct = st->bgposy_pct;
     B->bgposy_px = st->bgposy_px;
+    B->bggrad = st->bggrad; /* CSSGRAD-S1 */
 }
 
 /* the computed style for one element: inheritance from the
@@ -41880,6 +42369,8 @@ static void web_cascade(const struct sel_ops *ops, int h,
     out->bgsw = out->bgsh = -1;
     out->bgposx_pct = out->bgposy_pct = 0;
     out->bgposx_px = out->bgposy_px = 0;
+    out->bggrad.kind = 0; /* CSSGRAD-S1: own only */
+    out->bggrad.nstop = 0;
     /* POP-S1: anchor/top-layer fields are own only */
     out->anchor_name[0] = 0;
     out->pos_anchor[0] = 0;
@@ -55699,6 +56190,119 @@ int dom_custom_names(int n, char names[][32], int cap)
         web_scopy(names[i], st.cust[i].name, 32);
     return st.ncust;
 }
+/* CSSGRAD-S1: backgroundImage serialization of the
+   gradient layer (direction/centre + stops), for
+   getComputedStyle. el.style reads the raw inline
+   declaration back, as for url(). */
+static void grad_ser_add(char *buf, int cap, int *o,
+                         const char *s)
+{
+    while (*s && *o < cap - 1)
+        buf[(*o)++] = *s++;
+    buf[*o] = 0;
+}
+static void grad_ser_num(char *buf, int cap, int *o,
+                         int v)
+{
+    char tmp[12];
+    int n = 0;
+    if (v < 0) {
+        grad_ser_add(buf, cap, o, "-");
+        v = -v;
+    }
+    do {
+        tmp[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v && n < 11);
+    while (n > 0) {
+        char one[2];
+        one[0] = tmp[--n];
+        one[1] = 0;
+        grad_ser_add(buf, cap, o, one);
+    }
+}
+static int grad_serialize(const struct web_grad *g,
+                          char *buf, int cap)
+{
+    int o = 0, i;
+    if (cap <= 0)
+        return -1;
+    buf[0] = 0;
+    if (g->kind >= 3)
+        grad_ser_add(buf, cap, &o, "repeating-");
+    if (g->kind == 1 || g->kind == 3) {
+        grad_ser_add(buf, cap, &o, "linear-gradient(");
+        grad_ser_num(buf, cap, &o, g->ang);
+        grad_ser_add(buf, cap, &o, "deg");
+    } else {
+        grad_ser_add(buf, cap, &o, "radial-gradient(");
+        grad_ser_add(buf, cap, &o,
+                     g->shape == 1 ? "circle at "
+                                   : "ellipse at ");
+        grad_ser_num(buf, cap, &o, g->cx_pct);
+        grad_ser_add(buf, cap, &o, "% ");
+        grad_ser_num(buf, cap, &o, g->cy_pct);
+        grad_ser_add(buf, cap, &o, "%");
+    }
+    for (i = 0; i < g->nstop; i++) {
+        u32 c = g->stop_col[i];
+        int a = (int)(c >> 24);
+        grad_ser_add(buf, cap, &o, ", ");
+        grad_ser_add(buf, cap, &o,
+                     a < 255 ? "rgba(" : "rgb(");
+        grad_ser_num(buf, cap, &o,
+                     (int)((c >> 16) & 255));
+        grad_ser_add(buf, cap, &o, ", ");
+        grad_ser_num(buf, cap, &o, (int)((c >> 8) & 255));
+        grad_ser_add(buf, cap, &o, ", ");
+        grad_ser_num(buf, cap, &o, (int)(c & 255));
+        if (a < 255) {
+            int am = a * 1000 / 255;
+            grad_ser_add(buf, cap, &o, ", ");
+            grad_ser_num(buf, cap, &o, am / 1000);
+            if (am % 1000) {
+                char fr[5];
+                fr[0] = '.';
+                fr[1] = (char)('0' + (am / 100) % 10);
+                fr[2] = (char)('0' + (am / 10) % 10);
+                fr[3] = (char)('0' + am % 10);
+                fr[4] = 0;
+                while (fr[3] == '0') {
+                    fr[3] = 0;
+                    if (fr[2] == '0') {
+                        fr[2] = 0;
+                        if (fr[1] == '0')
+                            fr[1] = 0;
+                    }
+                    break;
+                }
+                grad_ser_add(buf, cap, &o, fr);
+            }
+        }
+        grad_ser_add(buf, cap, &o, ") ");
+        /* position permille -> percent (1 decimal) */
+        {
+            int pos = g->stop_pos[i];
+            int whole = pos / 10, rem = pos % 10;
+            if (rem < 0) {
+                rem = -rem;
+                if (whole == 0)
+                    grad_ser_add(buf, cap, &o, "-");
+            }
+            grad_ser_num(buf, cap, &o, whole);
+            if (rem) {
+                char fr[3];
+                fr[0] = '.';
+                fr[1] = (char)('0' + rem);
+                fr[2] = 0;
+                grad_ser_add(buf, cap, &o, fr);
+            }
+            grad_ser_add(buf, cap, &o, "%");
+        }
+    }
+    grad_ser_add(buf, cap, &o, ")");
+    return 0;
+}
 int dom_computed(int n, const char *prop, char *buf,
                  int cap)
 {
@@ -55782,6 +56386,8 @@ int dom_computed(int n, const char *prop, char *buf,
                                    ? st.ta
                                    : 0]);
     } else if (s_eq(prop, "background-image")) {
+        if (st.bggrad.kind) /* CSSGRAD-S1 */
+            return grad_serialize(&st.bggrad, buf, cap);
         if (st.bgimg[0]) {
             int o = 0;
             const char *pfx = "url(\"";
@@ -77922,9 +78528,162 @@ static void web_paint_bgimg(struct web_box *B, int bx,
         }
     }
 }
+/* CSSGRAD-S1: paint one box's gradient layer.
+   Border-box clip (frame clip passed as cy0/cy1;
+   geometry stays the unclipped box so the gradient
+   does not rescale under clipping). Linear: CSS
+   gradient-line projection - direction (sin, -cos)
+   of the CSS angle, t normalised by
+   |W sin| + |H cos|. Radial ellipse: normalised
+   distance ((2dx/W)^2 + (2dy/H)^2)^.5 (edge
+   midpoints t=100%, stated - not farthest-corner
+   scaling); circle: distance over the farthest
+   corner distance. Stop interpolation is
+   premultiplied-alpha (CSS rule), then blended
+   over background-color with the box opacity,
+   like the url() layer. Repeating kinds tile by
+   the first-to-last stop span. */
+static void web_paint_grad(struct web_box *B, int bx,
+                           int by, int bh, int cy0,
+                           int cy1)
+{
+    const struct web_grad *g = &B->bggrad;
+    int W = B->w, H = bh, x, y, x0, x1, y0, y1;
+    int dx = 0, dy = 0, ccx = 0, ccy = 0, rmax = 1;
+    long denom = 1;
+    if (!g->kind || g->nstop < 2 || W <= 0 || H <= 0)
+        return;
+    if (g->kind == 1 || g->kind == 3) {
+        int sn, cs;
+        /* sincos_deg is wrong at exact 90/270 (it
+           returns sin=0 there) - cardinals direct */
+        if (g->ang == 0) { dx = 0; dy = -1000; }
+        else if (g->ang == 90) { dx = 1000; dy = 0; }
+        else if (g->ang == 180) { dx = 0; dy = 1000; }
+        else if (g->ang == 270) { dx = -1000; dy = 0; }
+        else {
+            sincos_deg(g->ang, &sn, &cs);
+            dx = sn;
+            dy = -cs;
+        }
+        denom = (long)(dx < 0 ? -dx : dx) * W +
+                (long)(dy < 0 ? -dy : dy) * H;
+        if (denom <= 0)
+            return;
+    } else {
+        int fx, fy;
+        ccx = bx + g->cx_pct * (W - 1) / 100;
+        ccy = by + g->cy_pct * (H - 1) / 100;
+        fx = ccx - bx > bx + W - 1 - ccx
+                 ? ccx - bx
+                 : bx + W - 1 - ccx;
+        fy = ccy - by > by + H - 1 - ccy
+                 ? ccy - by
+                 : by + H - 1 - ccy;
+        rmax = (int)isqrt64((u64)fx * fx + (u64)fy * fy);
+        if (rmax < 1)
+            rmax = 1;
+    }
+    x0 = bx < 0 ? 0 : bx;
+    x1 = bx + W > UI_W ? UI_W : bx + W;
+    y0 = by;
+    y1 = by + H;
+    if (y0 < WEB_TOP) y0 = WEB_TOP;
+    if (y0 < cy0) y0 = cy0;
+    if (y1 > WEB_BOT) y1 = WEB_BOT;
+    if (y1 > cy1) y1 = cy1;
+    for (y = y0; y < y1; y++) {
+        for (x = x0; x < x1; x++) {
+            int t, i, a, r, gg, b, cov;
+            u32 c0, c1;
+            if (g->kind == 1 || g->kind == 3) {
+                long X = 2L * (x - bx) - (W - 1);
+                long Y = 2L * (y - by) - (H - 1);
+                t = 500 + (int)(500L * (X * dx + Y * dy) /
+                                denom);
+            } else if (g->shape == 1) {
+                int ddx = x - ccx, ddy = y - ccy;
+                t = (int)isqrt64((u64)(ddx * ddx) +
+                                 (u64)(ddy * ddy)) *
+                    1000 / rmax;
+            } else {
+                long nx = (long)(x - ccx) * 2000 / W;
+                long ny = (long)(y - ccy) * 2000 / H;
+                t = (int)isqrt64((u64)(nx * nx) +
+                                 (u64)(ny * ny));
+            }
+            if (g->kind >= 3) {
+                int per = g->stop_pos[g->nstop - 1] -
+                          g->stop_pos[0];
+                if (per > 0) {
+                    t = (t - g->stop_pos[0]) % per;
+                    if (t < 0)
+                        t += per;
+                    t += g->stop_pos[0];
+                }
+            }
+            if (t <= g->stop_pos[0]) {
+                c0 = c1 = g->stop_col[0];
+                i = 0;
+                t = g->stop_pos[0];
+            } else if (t >=
+                       g->stop_pos[g->nstop - 1]) {
+                c0 = c1 = g->stop_col[g->nstop - 1];
+                i = g->nstop - 2;
+                t = g->stop_pos[g->nstop - 1];
+            } else {
+                i = 0;
+                while (i < g->nstop - 2 &&
+                       t >= g->stop_pos[i + 1])
+                    i++;
+                c0 = g->stop_col[i];
+                c1 = g->stop_col[i + 1];
+            }
+            {
+                int span = g->stop_pos[i + 1] -
+                           g->stop_pos[i];
+                int f = span > 0
+                            ? (t - g->stop_pos[i]) *
+                                  1000 / span
+                            : 1000;
+                int a0 = (int)(c0 >> 24);
+                int a1 = (int)(c1 >> 24);
+                int pr, pg, pb;
+                if (f < 0) f = 0;
+                if (f > 1000) f = 1000;
+                a = a0 + (a1 - a0) * f / 1000;
+                /* premultiplied interpolation */
+                pr = (int)((c0 >> 16) & 255) * a0 / 255 +
+                     ((int)((c1 >> 16) & 255) * a1 / 255 -
+                      (int)((c0 >> 16) & 255) * a0 / 255) *
+                         f / 1000;
+                pg = (int)((c0 >> 8) & 255) * a0 / 255 +
+                     ((int)((c1 >> 8) & 255) * a1 / 255 -
+                      (int)((c0 >> 8) & 255) * a0 / 255) *
+                         f / 1000;
+                pb = (int)(c0 & 255) * a0 / 255 +
+                     ((int)(c1 & 255) * a1 / 255 -
+                      (int)(c0 & 255) * a0 / 255) *
+                         f / 1000;
+                if (a <= 0)
+                    continue;
+                r = pr * 255 / a;
+                gg = pg * 255 / a;
+                b = pb * 255 / a;
+                if (r > 255) r = 255;
+                if (gg > 255) gg = 255;
+                if (b > 255) b = 255;
+            }
+            cov = a * B->op * 256 / (100 * 255);
+            if (cov > 256)
+                cov = 256;
+            blend_px(x, y, PX(r, gg, b), cov);
+        }
+    }
+}
 static void web_paint_box_rec(struct web_box *B)
 {
-    int bx, by, bh;
+    int bx, by, bh, oby, obh;
     int scr = B->fx ? 0 : g_web_scroll;
     if (B->l0 < 0 || B->l0 >= g_web_nlines ||
         B->l1 < B->l0 || B->l1 >= g_web_nlines)
@@ -77934,6 +78693,8 @@ static void web_paint_box_rec(struct web_box *B)
          B->pdy;
     bh = web_ltop[B->l1] + web_line_h(&web_lines[B->l1]) +
          B->ebot - (web_ltop[B->l0] - B->etop);
+    oby = by; /* CSSGRAD-S1: unclipped geometry */
+    obh = bh;
     if (!frame_clip_rect(frame_clip_for_line(B->l0),
                          &by, &bh))
         return; /* RESIDUAL-S2 frame clip */
@@ -77944,6 +78705,7 @@ static void web_paint_box_rec(struct web_box *B)
     if (B->bg >= 0)
         fill_rect_op(bx, by, B->w, bh, (u32)B->bg, B->op);
     web_paint_bgimg(B, bx, by, bh); /* CSSBG-S1 */
+    web_paint_grad(B, bx, oby, obh, by, by + bh);
     if (B->paint_name[0])
         houd_paint(B->paint_name, B->paint_args, bx, by,
                    B->w, bh, B->op, B->cust, B->ncust);

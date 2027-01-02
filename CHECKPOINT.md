@@ -4742,3 +4742,82 @@ CSS 值既有形态）、声明值 256B cap；PWA·通知
 图标仍 no-cors（既有）；tls_root_ca.h 既有修改
 未纳入。
 **浏览器面：CSS 背景图 url() 销账。**
+
+## CSSGRAD-S1: CSS linear/radial gradient 背景层
+
+CSSBG-S1 明标残余「gradient 未做」销账。ui.c 在
+既有背景层上加 linear-gradient/radial-gradient
+（repeating- 两形一并）：background-image 与
+background 简写（简写重置 repeat/size/position、
+取框外颜色 token）解析；方向 to 边/组合边
+（角为固定 45° 步进，明标无 magic-corner 长宽比
+修正）、<angle>deg（turn/rad/grad 亦收，CSS 语义
+0=to top、90=to right、缺省 to bottom）；radial
+缺省 center、at 关键字/% 定位、circle/ellipse
+形状（ellipse 为归一化距离、边中点 100%，明标非
+farthest-corner 缩放；size 关键字收而忽略）；
+color stops 最多 8 个，颜色走 svg_color_parse
+（#hex 含 alpha、rgb()/rgba()、命名色、
+transparent）+ css_color 回退，stop % 可选
+（缺省按 CSS 分布、首 0 尾 100、单调钳制，
+双位置展开两 stop）。级联与 url() 同 CSP_BGIMG
+槽互斥（gradient 覆盖 url、url/none/纯色简写清
+gradient，反之亦然；同值多层取首层），own only
+不继承，web_box 快照带 gradient，动态 style 经
+relayout 生效、无抓取（CSP img-src 不适用）。
+绘制：边框盒裁剪（frame clip 下几何不缩放）、
+逐像素投影插值（linear 方向向量归一化、radial
+中心归一化距离、repeating 按首尾 span 平铺），
+premultiplied-alpha 插值后按 opacity 与底色
+混合，位于 background-color 之上、paint()/边框/
+内容之下。getComputedStyle backgroundImage
+序列化方向/中心+stops，el.style 读回原始声明
+（jsrun.c 通用反射无需改动）。附带真修复：
+sincos_deg 在精确 90/270° 返回 sin=0 使 to right
+渐变被旋转 90°（截图目检发现），绘制层直角
+方向直给，ui-drive 加左红右蓝像素断言防回归。
+
+验证：BUILD_UI rc=0，Image 43,614,104 B，MD5
+`d25210a06f8028959840fcb19abd35c5`（门禁后重建
+一致）。dynload 模式 rc=0：S1–S5+CSSBG 十八页
+照旧 + cssgrad 两页 20 腿（linear 方向/缺省三
+stop 均分/45° stop 分布/radial circle/ellipse
+at/简写组合边/repeating/alpha stop/url↔gradient
+互斥/none 与纯色简写清层/动态 setProperty 全
+循环 + CSP img-src 'none' 下 gradient 照算照绘、
+url 挡）+ to-right 像素方向断言 + 75 wire 检查
+（cssgrad 4 条：被覆盖 url 与 CSP url 无 wire、
+url 夺槽 parser+动态抓取、gradient 零新增请求），
+二十页绿盒。截图目检：横向红→蓝、纵向三色、
+45° 黄→品红→青、radial 中心白/偏心橙、
+repeating 竖条纹、alpha 蓝底渐红、互斥/清层
+空盒、动态品红→青。环境插曲如实记：首跑整过
+后截图发现方向旋转、修复重建复跑两轮既有页
+瞬断（dynload5-csp status=-1、dynload4 webp 腿）
+第三轮整过；中途 VM 重启丢工具链，清华源整行
+换源恢复对版 QEMU 8.2.2/gcc 13.3.0/dtc 1.7.0
+（另补 ipxe-qemu 的 efi-virtio.rom）并还原源行。
+三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`（16,520 B）、
+run-shell 与 logs/s8-full-serial.log diff 零、
+font MD5 `ce9d3ff55674695d9c436a55e7111f0c`；无
+QEMU 残留。验证视频
+hidden_files/videos/cssgrad-s1.mp4（8 帧 8.0 s，
+540×1200 h264，脚本 record_cssgrad_s1.py 同
+目录；末帧目检 CSSGRAD CSP 绿盒+四腿 ok+
+done=ok，横向红→蓝/radial 黄绿/动态橙→紫、
+被挡 url 空盒）。
+
+**残余明标**：conic-gradient 未做；单层（多层
+取首层）；角方向固定 45°（无 magic-corner）；
+radial size 关键字忽略、ellipse 归一化距离
+（非 farthest-corner）、中心/stop 的 px 位置
+忽略、超 8 stop 截断、color hint 忽略；
+background-size/position/repeat 不作用于
+gradient（恒满边框盒）；paint() 与 gradient
+未同槽互斥（gradient 在 paint() 下绘制）；
+表格单元格/浮动块/行内无路径（同 CSSBG）；
+声明值 256B cap、简写带空格 rgb() 颜色 token
+不取（引擎既有形态）；tls_root_ca.h 既有修改
+未纳入。
+**浏览器面：CSS gradient 背景层销账。**
