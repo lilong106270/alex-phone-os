@@ -5314,3 +5314,115 @@ replaced/inline-block 无半径绘制路径
 tls_root_ca.h 既有修改未纳入。**浏览器
 面：CSS border-radius（简写/长手/椭圆/
 百分比 + 背景/边框/阴影随曲线）销账。**
+
+## CSSTEXTSHADOW-S1（2027-01-02，本地 wgate-s1，未 push）
+
+背景/阴影/圆角线后转相邻大项：text-shadow
+此前 ui.c/jsrun.c 均 0 命中，纯绘制加性面
+（无布局/命中变化），与 box-shadow 同构
+（逗号列表、颜色任意位、currentColor、
+computed Chrome 形），但为继承属性（与
+box-shadow own-only 不同），按规范做继承。
+struct web_tshadow（dx/dy/blur/cur/rgba 直
+alpha）上限 4，decl/cstyle 尾部追加，级联
+单槽 CSP_TSHADOW；级联起点为父 computed
+列表（快照形态与 color/deco 等继承属性
+一致：web_cascade 从 par 拷贝），级联声明
+整表替换、none/initial 清除继承，
+inherit/unset 保留继承表但占槽。
+currentColor 在声明元素级联末尾按其最终
+color 解析（未设为 UA 文字色、transparent
+为 alpha 0），故继承表带父已解析色——子
+元素改 color 不改继承影色（夹具实证：
+父 red 影、子 blue 字，computed 仍 red）。
+解析：逗号分段，段内颜色任意位
+（svg_color_parse 命名/hex 含 alpha/
+rgb()/rgba() + css_color 兜底），省略或
+currentcolor 记 cur；长度整数 px（引擎
+子集，em/%/小数段失效明标），2–3 个、
+blur 负无效、无 spread/inset（第四长度/
+inset token 失效），重复颜色/未知 token
+使整声明丢弃且先前级联/继承值保留
+（临时解析后提交，同块先 valid 后
+invalid 不腐蚀）；钳制偏移 ±512、blur
+0..128。computed Chrome 形：颜色在前
+rgb()/rgba()（alpha 千分去尾）+ dx dy
+blur px，空为 none；jsrun computed
+textShadow getter + style textShadow
+pair，getPropertyValue/setProperty 通用
+路照旧。绘制：文本段快照（web_seg_open
+捕获、段分裂判定加入影表，行内子元素
+声明/清除必分段），web_draw_seg 在字形
+前按列表逆序（首个在上、皆在字形下、
+背景/边框之上）以偏移重绘字形（粗体
+双遍同绘），覆盖乘颜色 alpha 与段
+opacity（glyph 覆盖缩放核心
+web_draw_glyph_cov）；blur 为多遍偏移
+采样近似（tap 网格半径 blur/2、绘制钳
+24px、至多 7×7 tap，峰值归一二次衰减
+((r+1)²−d²)/((r+1)²(1+r/6))，非高斯、
+墨量不守恒，明标）。background-clip:
+text 交互：字形掩码不含影，影在文字遍
+绘于掩码外；transparent 色段只绘影不绘
+字形/装饰，渐变字形压影（夹具实证）；
+text-decoration 线与链接下划线无自身
+影副本（字形影在其下，明标）；链接/
+粗体段同路。文本路径覆盖：凡 web_line
+段文本皆绘（块/行内/表格单元格/浮动/
+flex/grid/inline-block 内文本），表单
+控件/pic/canvas/svg/replaced 无文本段
+不绘。夹具 /csstextshadow.html 16 腿
+（默认 none/基本/blur+alpha/颜色在前/
+多阴影序/currentColor 默认与显式/继承/
+none 清除继承/继承 currentColor 父色/
+inherit+initial 关键字/级联/hex alpha/
+七种无效丢弃含同块保留/
+getPropertyValue/动态 style/动态 none）
++ /csstextshadow-csp.html 1 腿（img-src
+'none' 挡 url 层、阴影照算照绘）+ 像素
+断言（magenta 偏移 bbox (58,264,656,
+690)；orange 同偏移压 blue、blue=0；
+cyan blur 光晕 (34,180,846,898)；
+lime 继承影 (68,294,972,1006)；violet
+clip:text 影 (54,184,1076,1110) 红渐变
+798）+ 96 wire 检查（tshcsp 无 wire）。
+验证：BUILD_UI rc=0，Image 43,648,120 B
+MD5 `c71f5f0db7788abf1700efe423fc2dc8`；
+dynload 34 页 rc=0（csstextshadow 17
+DYN 行含 done、csstextshadow-csp 2 行、
+96 wire 检查、113 DYN lines）。环境插曲
+如实记：首轮 dynload 在新页 blur 像素
+断言失败（光晕过淡，tap 半径改 blur/2
++ 峰值归一衰减、夹具字号/blur 调整后
+像素实测过）；其余轮次既有页瞬断轮换
+（dynload4-dyn status=-1、dynload2
+img-basic、dynload4 parser-type-webp、
+dynload5 parser-cross-anon、dynload3
+parser-w-sizes、34 页全绿后 cssbgclip
+url wire 缺失一轮），复跑至整过；无
+QEMU 残留。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`
+（16,520 B）、run-shell 与
+logs/s8-full-serial.log diff 零、font MD5
+`ce9d3ff55674695d9c436a55e7111f0c`；门禁后
+重建 BUILD_UI MD5 一致。验证视频
+hidden_files/videos/csstextshadow-s1.mp4
+（8 帧 8.0 s，540×1200 h264，脚本
+record_csstextshadow_s1.py 同目录；主夹
+具帧 magenta 偏移/orange 压 blue/cyan
+blur 光晕/lime 继承影/violet clip 影
+可见，末帧目检 CSSTEXTSHADOW CSP 绿盒+
+tsh-csp-list ok+done=ok）。
+
+**残余明标**：长度整数 px 子集（em/%/
+小数整声明丢弃）；上限 4 阴影、声明值
+cap 256 B（引擎既有形态）；blur 多遍
+采样近似非高斯、tap 半径钳 24px；
+decoration/链接下划线无影副本；影按段
+序随文字绘（后段影可压先段字形，引擎
+既有文字序）；表单控件/replaced/
+canvas/svg 无影路径；命中测试不变
+（影不命中，规范同）；tls_root_ca.h
+既有修改未纳入。**浏览器面：CSS
+text-shadow（列表/继承/currentColor/
+blur）销账。**

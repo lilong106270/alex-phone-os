@@ -54954,6 +54954,11 @@ def main_dynload():
     gradient, border ring, shadows follow curve).
     /cssrad-csp.html (img-src 'none'): url layer
     blocked, radius/shadow compute/paint.
+    /csstextshadow.html: text-shadow list/inherit/
+    currentColor computed + paint (offset, stack
+    order, blur halo, inherited, clip:text).
+    /csstextshadow-csp.html (img-src 'none'): url
+    layer blocked, text shadows compute/paint.
     Wire: WEBTEST DYN lines (mode/dest/origin/host);
     blocked/inert/unselected targets must have no
     wire hit.
@@ -55677,6 +55682,98 @@ def main_dynload():
         page("127.0.0.1:8130/cssrad-csp.html",
              "CSSRAD CSP",
              "parallel-cssrad-csp")
+        # CSSTEXTSHADOW-S1: text-shadow
+        page("127.0.0.1:8130/csstextshadow.html",
+             "CSSTEXTSHADOW Fixture",
+             "parallel-csstextshadow-page")
+        # Pixel geometry, scan-based over the paint
+        # rows: magenta is the 18/14-offset shadow of
+        # SHADOW (bbox starts right of the glyph
+        # edge x=36); orange is the first of two
+        # same-offset shadows over blue, so blue must
+        # not show in orange's band (first on top);
+        # cyan is the 24px blur halo of BLUR reaching
+        # left of the glyph edge; lime is the shadow
+        # inherited by the span in INHERIT; violet is
+        # the offset shadow under the clip:text
+        # gradient glyphs of CLIP (red gradient pixels
+        # in its band, transparent colour).
+        _t = _Im.open(os.path.join(
+            RESULTS, "parallel-csstextshadow-page.png")
+        ).convert("RGB")
+        def _bbox5(pred, y1=1500):
+            xs, ys = [], []
+            for yy in range(380, y1, 2):
+                for xx in range(0, 1080, 2):
+                    if pred(_t.getpixel((xx, yy))):
+                        xs.append(xx); ys.append(yy)
+            if not xs:
+                return None
+            return (min(xs), max(xs), min(ys),
+                    max(ys), len(xs))
+        _mag5 = _bbox5(lambda c: c[0] > 200 and
+                       c[1] < 80 and c[2] > 200)
+        _org5 = _bbox5(lambda c: c[0] > 200 and
+                       120 < c[1] < 200 and c[2] < 80)
+        _cyn5 = _bbox5(lambda c: c[0] < 90 and
+                       c[1] > 80 and c[2] > 80 and
+                       c[2] > c[0] + 30)
+        _lim5 = _bbox5(lambda c: c[0] < 80 and
+                       c[1] > 240 and c[2] < 80)
+        _vio5 = _bbox5(lambda c: 90 < c[0] < 170 and
+                       c[1] < 80 and c[2] > 200)
+        if not (_mag5 and _mag5[0] >= 46 and
+                _mag5[4] > 150):
+            raise RuntimeError(
+                f"csstextshadow offset paint wrong: "
+                f"magenta bbox={_mag5}")
+        _blu5 = 0
+        if _org5:
+            for _yy in range(_org5[2] - 6,
+                             _org5[3] + 7):
+                for _xx in range(30, 560):
+                    _c = _t.getpixel((_xx, _yy))
+                    if _c[0] < 80 and _c[1] < 80 and \
+                            _c[2] > 200:
+                        _blu5 += 1
+        if not (_org5 and _org5[4] > 100 and
+                _blu5 <= 4):
+            raise RuntimeError(
+                f"csstextshadow stack paint wrong: "
+                f"orange bbox={_org5} blue={_blu5}")
+        if not (_cyn5 and _cyn5[0] <= 38 and
+                _cyn5[4] > 150):
+            raise RuntimeError(
+                f"csstextshadow blur paint wrong: "
+                f"cyan bbox={_cyn5}")
+        if not (_lim5 and _lim5[0] >= 44 and
+                _lim5[4] > 100):
+            raise RuntimeError(
+                f"csstextshadow inherit paint wrong: "
+                f"lime bbox={_lim5}")
+        _red5 = 0
+        if _vio5:
+            for _yy in range(_vio5[2] - 24,
+                             _vio5[3] + 1):
+                for _xx in range(30, 560):
+                    _c = _t.getpixel((_xx, _yy))
+                    if _c[0] > 150 and _c[1] < 80 and \
+                            _c[2] < 80:
+                        _red5 += 1
+        if not (_vio5 and _vio5[0] >= 42 and
+                _vio5[4] > 60 and _red5 > 40):
+            raise RuntimeError(
+                f"csstextshadow clip paint wrong: "
+                f"violet bbox={_vio5} red={_red5}")
+        steps.append(
+            "csstextshadow paint magenta offset "
+            f"{_mag5} orange-over-blue {_org5} "
+            f"blue={_blu5} cyan blur {_cyn5} "
+            f"lime inherited {_lim5} "
+            f"violet clip {_vio5} red={_red5}")
+        page("127.0.0.1:8130/csstextshadow-csp.html",
+             "CSSTEXTSHADOW CSP",
+             "parallel-csstextshadow-csp")
 
         time.sleep(1)
         try:
@@ -56041,6 +56138,8 @@ def main_dynload():
              absent("/dyn-bg-shadowcsp.png")),
             ("cssrad csp url blocked no wire",
              absent("/dyn-bg-radcsp.png")),
+            ("csstextshadow csp url blocked no wire",
+             absent("/dyn-bg-tshcsp.png")),
             ("cssconic url-first-layer fetched",
              has("/dyn-bg-conicfirst.png",
                  dest="image")),

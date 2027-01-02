@@ -54616,6 +54616,212 @@ setTimeout(function () {
 """
 
 
+# CSSTEXTSHADOW-S1 fixtures: text-shadow list
+# parse/cascade/inherit/computed/paint. Paint rows
+# first (magenta offset shadow, orange-over-blue
+# same-offset stack, cyan blur halo, lime inherited
+# shadow, violet shadow under background-clip:text
+# gradient glyphs with transparent colour), then
+# computed legs.
+CSSTEXTSHADOW_PAGE = DYN_HEAD + """<title>CSSTEXTSHADOW Fixture</title>
+<style>
+  .pp { font-size: 64px; color: white;
+        height: 84px; }
+  #p1 { text-shadow: 18px 14px magenta; }
+  #p2 { text-shadow: 16px 12px orange,
+                    16px 12px blue; }
+  #p3 { text-shadow: 0 0 24px cyan; }
+  #p4 { text-shadow: 16px 12px lime; }
+  #p5 { color: transparent;
+        background-image:
+          linear-gradient(90deg, red, blue);
+        -webkit-background-clip: text;
+        text-shadow: 14px 10px rgb(128, 0, 255); }
+  .cc { height: 8px; }
+  #b1 { text-shadow: 10px 12px red; }
+  #b2 { text-shadow: 4px 6px 8px
+                    rgba(0, 0, 255, 0.4); }
+  #b3 { text-shadow: blue -6px -4px; }
+  #b5 { text-shadow: 1px 2px red,
+                    3px 4px 5px blue; }
+  #b6 { color: magenta; text-shadow: 8px 8px; }
+  #b7 { color: teal;
+        text-shadow: currentcolor 8px 8px; }
+  #inh { text-shadow: 6px 6px red; }
+  #inhnone { text-shadow: none; }
+  #inhcur { color: red; text-shadow: 5px 5px; }
+  #inhcurc { color: blue; }
+  #inhkw { text-shadow: inherit; }
+  #inhinit { text-shadow: initial; }
+  .casc { text-shadow: 4px 4px red; }
+  #casc { text-shadow: 8px 8px blue; }
+  #b9 { text-shadow: 0 0 0 #00ff0080; }
+  #x1 { text-shadow: 10px; }
+  #x2 { text-shadow: 1px 2px -3px red; }
+  #x3 { text-shadow: 1px 2px 3px 4px red; }
+  #x4 { text-shadow: inset 1px 2px red; }
+  #x5 { text-shadow: 1px 2px bogus; }
+  #x6 { text-shadow: 7px 7px red;
+        text-shadow: 1px; }
+  #x7 { text-shadow: 1em 2px red; }
+</style>
+</head>
+<body>
+<h1>CSSTEXTSHADOW Fixture</h1>
+<div id="ok"></div>
+<div class="pp" id="p1">SHADOW</div>
+<div class="pp" id="p2">STACK</div>
+<div class="pp" id="p3">BLUR</div>
+<div class="pp" id="p4"><span>INHERIT</span></div>
+<div class="pp" id="p5">CLIP</div>
+<div class="cc" id="plain"></div>
+<div class="cc" id="b1"></div>
+<div class="cc" id="b2"></div>
+<div class="cc" id="b3"></div>
+<div class="cc" id="b5"></div>
+<div class="cc" id="b6"></div>
+<div class="cc" id="b7"></div>
+<div class="cc" id="inh"><span id="inhc">x</span><span id="inhnone">y</span><span id="inhkw">z</span><span id="inhinit">w</span></div>
+<div class="cc" id="inhcur"><span id="inhcurc">x</span></div>
+<div class="cc casc" id="casc"></div>
+<div class="cc" id="b9"></div>
+<div class="cc" id="x1"></div>
+<div class="cc" id="x2"></div>
+<div class="cc" id="x3"></div>
+<div class="cc" id="x4"></div>
+<div class="cc" id="x5"></div>
+<div class="cc" id="x6"></div>
+<div class="cc" id="x7"></div>
+<div class="cc" id="d1"></div>
+<div id="log">log</div>
+<script>
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+ok = leg("tsh-default",
+  cs("plain").textShadow === "none",
+  cs("plain").textShadow) && ok;
+ok = leg("tsh-basic",
+  cs("b1").textShadow ===
+    "rgb(255, 0, 0) 10px 12px 0px",
+  cs("b1").textShadow) && ok;
+ok = leg("tsh-blur-alpha",
+  cs("b2").textShadow ===
+    "rgba(0, 0, 255, 0.4) 4px 6px 8px",
+  cs("b2").textShadow) && ok;
+ok = leg("tsh-color-first",
+  cs("b3").textShadow ===
+    "rgb(0, 0, 255) -6px -4px 0px",
+  cs("b3").textShadow) && ok;
+ok = leg("tsh-multi",
+  cs("b5").textShadow ===
+    "rgb(255, 0, 0) 1px 2px 0px, " +
+    "rgb(0, 0, 255) 3px 4px 5px",
+  cs("b5").textShadow) && ok;
+ok = leg("tsh-currentcolor-default",
+  cs("b6").textShadow ===
+    "rgb(255, 0, 255) 8px 8px 0px",
+  cs("b6").textShadow) && ok;
+ok = leg("tsh-currentcolor-explicit",
+  cs("b7").textShadow ===
+    "rgb(0, 128, 128) 8px 8px 0px",
+  cs("b7").textShadow) && ok;
+ok = leg("tsh-inherit",
+  cs("inhc").textShadow ===
+    "rgb(255, 0, 0) 6px 6px 0px" &&
+  cs("inhnone").textShadow === "none",
+  cs("inhc").textShadow + "|" +
+  cs("inhnone").textShadow) && ok;
+ok = leg("tsh-inherit-currentcolor",
+  cs("inhcurc").textShadow ===
+    "rgb(255, 0, 0) 5px 5px 0px",
+  cs("inhcurc").textShadow) && ok;
+ok = leg("tsh-keywords",
+  cs("inhkw").textShadow ===
+    "rgb(255, 0, 0) 6px 6px 0px" &&
+  cs("inhinit").textShadow === "none",
+  cs("inhkw").textShadow + "|" +
+  cs("inhinit").textShadow) && ok;
+ok = leg("tsh-cascade-id",
+  cs("casc").textShadow ===
+    "rgb(0, 0, 255) 8px 8px 0px",
+  cs("casc").textShadow) && ok;
+ok = leg("tsh-hex-alpha",
+  cs("b9").textShadow ===
+    "rgba(0, 255, 0, 0.502) 0px 0px 0px",
+  cs("b9").textShadow) && ok;
+ok = leg("tsh-invalid-dropped",
+  cs("x1").textShadow === "none" &&
+  cs("x2").textShadow === "none" &&
+  cs("x3").textShadow === "none" &&
+  cs("x4").textShadow === "none" &&
+  cs("x5").textShadow === "none" &&
+  cs("x7").textShadow === "none" &&
+  cs("x6").textShadow ===
+    "rgb(255, 0, 0) 7px 7px 0px",
+  cs("x1").textShadow + "|" + cs("x3").textShadow +
+  "|" + cs("x6").textShadow) && ok;
+ok = leg("tsh-getproperty",
+  cs("b1").getPropertyValue("text-shadow") ===
+    cs("b1").textShadow,
+  cs("b1").getPropertyValue("text-shadow")) && ok;
+var d1 = document.getElementById("d1");
+d1.style.textShadow = "6px 6px 3px teal";
+ok = leg("tsh-dyn-style",
+  cs("d1").textShadow ===
+    "rgb(0, 128, 128) 6px 6px 3px" &&
+  d1.style.textShadow.indexOf("teal") >= 0,
+  cs("d1").textShadow + "|" + d1.style.textShadow) && ok;
+d1.style.setProperty("text-shadow", "none");
+ok = leg("tsh-dyn-none",
+  cs("d1").textShadow === "none",
+  cs("d1").textShadow) && ok;
+setTimeout(finish, 400);
+</script>
+</body>
+</html>
+"""
+CSSTEXTSHADOW_CSP_PAGE = DYN_HEAD + """<title>CSSTEXTSHADOW CSP</title>
+<style>
+  .pp { font-size: 64px; color: white;
+        height: 84px; }
+  #c1 { background-image:
+          url("/dyn-bg-tshcsp.png");
+        text-shadow: 16px 12px magenta; }
+  #c2 { text-shadow: 0 0 18px cyan,
+                    8px 8px lime; }
+</style>
+</head>
+<body>
+<h1>CSSTEXTSHADOW CSP</h1>
+<div id="ok"></div>
+<div class="pp" id="c1">CSP</div>
+<div class="pp" id="c2">BLUR</div>
+<div id="log">log</div>
+<script nonce="csstextshadow">
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+setTimeout(function () {
+  ok = leg("tsh-csp-list",
+    cs("c1").textShadow ===
+      "rgb(255, 0, 255) 16px 12px 0px" &&
+    cs("c1").backgroundImage.indexOf(
+      "/dyn-bg-tshcsp.png") > 0 &&
+    cs("c2").textShadow ===
+      "rgb(0, 255, 255) 0px 0px 18px, " +
+      "rgb(0, 255, 0) 8px 8px 0px",
+    cs("c1").textShadow + "|" + cs("c2").textShadow) && ok;
+  finish();
+}, 300);
+</script>
+</body>
+</html>
+"""
+
+
 # WGATE-S1 fixtures: worker/SW realm fetch gate.
 # The page lives on http://127.0.0.1:8130, cross-origin
 # targets on http://localhost:8130 (the CORS-S1 dual
@@ -57764,6 +57970,14 @@ ROUTE_HEADERS = {
          "img-src 'none'; "
          "style-src 'unsafe-inline' 'self'"),
     ],
+    # CSSTEXTSHADOW-S1: url layer blocked, text
+    # shadows still compute/paint.
+    "/csstextshadow-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-csstextshadow'; "
+         "img-src 'none'; "
+         "style-src 'unsafe-inline' 'self'"),
+    ],
     "/dynload5-csp.html": [
         ("Content-Security-Policy",
          "script-src 'nonce-csp5' 'self'; "
@@ -57997,6 +58211,9 @@ ROUTES = {
                             CSSSHADOW_CSP_PAGE),
     "/cssrad.html": (200, CSSRAD_PAGE),
     "/cssrad-csp.html": (200, CSSRAD_CSP_PAGE),
+    "/csstextshadow.html": (200, CSSTEXTSHADOW_PAGE),
+    "/csstextshadow-csp.html": (200,
+                                CSSTEXTSHADOW_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),
