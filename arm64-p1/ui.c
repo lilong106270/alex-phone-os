@@ -22036,6 +22036,20 @@ static void health_hit(int tx, int ty)
 #define WEB_TEXT_SZ (16 * 1024)
 #define WEB_MAXLINES 2600
 #define WEB_MAXSEG 8
+/* CSSTEXTSHADOW-S1: one text-shadow. Integer px
+   lengths (the engine subset), clamped at parse
+   (offset +-512, blur 0..128); rgba straight-alpha;
+   cur = currentColor (explicit or the omitted-colour
+   default), resolved against the declaring element's
+   colour at the end of its cascade, so an inherited
+   list carries the parent's resolved colour (the
+   computed-value inheritance rule). First shadow in
+   the list paints on top, all under the glyphs. */
+#define WEB_TSHADOW_MAX 4
+struct web_tshadow {
+    short dx, dy, blur, cur;
+    u32 rgba;
+};
 #define WEB_MAXIB 4
 #define WEB_MAXHITS 64
 #define WEB_MARGIN 36
@@ -22088,6 +22102,11 @@ struct web_line {
     int seg_deco[WEB_MAXSEG];
     int seg_vis[WEB_MAXSEG];
     int seg_ls[WEB_MAXSEG];
+    /* CSSTEXTSHADOW-S1: per-segment text-shadow
+       snapshot (colour already resolved) */
+    int seg_ntsh[WEB_MAXSEG];
+    struct web_tshadow seg_tsh[WEB_MAXSEG]
+                              [WEB_TSHADOW_MAX];
     int align; /* 0 left, 1 center, 2 right */
     int bg;    /* PX() value or -1 = transparent */
     int bg_op; /* CSS-S5: opacity percent for the bg fill */
@@ -23267,6 +23286,13 @@ struct web_cstyle {
        y pct against its height. Initial 0. */
     int radx_px[4], radx_pct[4];
     int rady_px[4], rady_pct[4];
+    /* CSSTEXTSHADOW-S1: text-shadow list, INHERITED
+       (unlike box-shadow): the cascade starts from
+       the parent's list, a cascaded declaration
+       replaces it whole, none clears it. Appended
+       last so the root initializer stays valid. */
+    int ntsh;
+    struct web_tshadow tsh[WEB_TSHADOW_MAX];
 };
 #define WEB_STYLE_DEPTH 32
 struct web_elen {
@@ -24253,6 +24279,10 @@ static int web_lseg_op[WEB_MAXSEG];
 static int web_lseg_deco[WEB_MAXSEG];
 static int web_lseg_vis[WEB_MAXSEG];
 static int web_lseg_ls[WEB_MAXSEG];
+/* CSSTEXTSHADOW-S1 */
+static int web_lseg_ntsh[WEB_MAXSEG];
+static struct web_tshadow web_lseg_tsh[WEB_MAXSEG]
+                                      [WEB_TSHADOW_MAX];
 /* CSS-S5: letter-spacing in whole px (the px*100
    style value rounded to nearest) */
 static int web_ls_px(const struct web_cstyle *es)
@@ -34163,6 +34193,17 @@ static void web_seg_open(void)
     web_lseg_deco[g_web_lseg] = es->deco;
     web_lseg_vis[g_web_lseg] = es->vis;
     web_lseg_ls[g_web_lseg] = web_ls_px(es);
+    /* CSSTEXTSHADOW-S1: snapshot the shadow list;
+       the console colour-force path paints plain
+       segments, so it takes no shadow */
+    web_lseg_ntsh[g_web_lseg] =
+        g_web_color_force >= 0 ? 0 : es->ntsh;
+    {
+        int ti;
+        for (ti = 0; ti < es->ntsh; ti++)
+            web_lseg_tsh[g_web_lseg][ti] =
+                es->tsh[ti];
+    }
     g_web_lseg++;
 }
 
@@ -34465,6 +34506,13 @@ static void web_flush_line(void)
         L->seg_deco[j] = web_lseg_deco[i];
         L->seg_vis[j] = web_lseg_vis[i];
         L->seg_ls[j] = web_lseg_ls[i];
+        L->seg_ntsh[j] = web_lseg_ntsh[i];
+        {
+            int ti;
+            for (ti = 0; ti < web_lseg_ntsh[i]; ti++)
+                L->seg_tsh[j][ti] =
+                    web_lseg_tsh[i][ti];
+        }
         if (web_lseg_scale[i] > L->scale)
             L->scale = web_lseg_scale[i];
     }
@@ -34596,6 +34644,28 @@ static int web_adv_cp(u32 cp)
     return adv;
 }
 
+/* CSSTEXTSHADOW-S1: does the open segment's shadow
+   snapshot still match the effective style? A change
+   (an inline child declaring/clearing text-shadow)
+   must split the segment, like colour/bold/deco. */
+static int web_lseg_tsh_same(void)
+{
+    const struct web_cstyle *es = web_eff();
+    int last = g_web_lseg - 1, ti;
+    int want = g_web_color_force >= 0 ? 0 : es->ntsh;
+    if (web_lseg_ntsh[last] != want)
+        return 0;
+    for (ti = 0; ti < want; ti++) {
+        const struct web_tshadow *a =
+            &web_lseg_tsh[last][ti];
+        const struct web_tshadow *b = &es->tsh[ti];
+        if (a->dx != b->dx || a->dy != b->dy ||
+            a->blur != b->blur || a->rgba != b->rgba)
+            return 0;
+    }
+    return 1;
+}
+
 static void web_put_cp(u32 cp)
 {
     int adv, n = 0, i;
@@ -34636,7 +34706,8 @@ static void web_put_cp(u32 cp)
              web_lseg_deco[g_web_lseg - 1] != web_eff()->deco ||
              web_lseg_vis[g_web_lseg - 1] != web_eff()->vis ||
              web_lseg_ls[g_web_lseg - 1] !=
-                 web_ls_px(web_eff()))
+                 web_ls_px(web_eff()) ||
+             !web_lseg_tsh_same())
         web_seg_open();
     if (cp < 0x80) {
         tmp[n++] = (char)cp;
@@ -35476,6 +35547,12 @@ struct web_cssdecl {
     int has_rad[4];
     int radx_px[4], radx_pct[4];
     int rady_px[4], rady_pct[4];
+    /* CSSTEXTSHADOW-S1: has_tsh with ntsh 0 is the
+       explicit none/initial; ntsh -1 is the
+       inherit/unset keyword (keep the inherited
+       list, but claim the cascade slot) */
+    int has_tsh, ntsh;
+    struct web_tshadow tsh[WEB_TSHADOW_MAX];
 };
 #define WEB_MAXRULES 128 /* CSS-S1: 48; CSS-S3: external
                             sheets join the same table */
@@ -39719,6 +39796,140 @@ static int css_shadow_parse(struct web_cssdecl *d,
     d->nshadow = n;
     return 1;
 }
+/* CSSTEXTSHADOW-S1: text-shadow list parse. Each
+   comma segment is <dx> <dy> [blur] [colour] with
+   the colour in any position (the CSS grammar; no
+   inset, no spread - a fourth length or an inset
+   token invalidates); the colour defaults to
+   currentColor. Lengths are the engine's integer px
+   (css_px - em/%/fractional fail the segment,
+   stated), clamped offset +-512 and blur 0..128; a
+   negative blur, fewer than two or more than three
+   lengths, a repeated colour or an unknown token
+   invalidates the WHOLE declaration, which is then
+   dropped and any earlier cascaded/inherited value
+   stands. Parsed into temporaries and committed
+   only on success, so a failed declaration in the
+   same block cannot corrupt an earlier valid one.
+   none/initial is the explicit empty list (clears
+   inheritance); inherit/unset keeps the inherited
+   list. At most WEB_TSHADOW_MAX shadows; further
+   segments are truncated (the css_bg_split cap,
+   stated). */
+static int css_tshadow_parse(struct web_cssdecl *d,
+                             const char *val)
+{
+    static char segs[WEB_TSHADOW_MAX][128];
+    struct web_tshadow tmp[WEB_TSHADOW_MAX];
+    int i, n;
+    if (s_eq(val, "none") || s_eq(val, "initial")) {
+        d->has_tsh = 1;
+        d->ntsh = 0;
+        return 1;
+    }
+    if (s_eq(val, "inherit") || s_eq(val, "unset")) {
+        d->has_tsh = 1;
+        d->ntsh = -1;
+        return 1;
+    }
+    n = css_bg_split(val, &segs[0][0], 128);
+    if (n <= 0)
+        return 0;
+    for (i = 0; i < n; i++) {
+        struct web_tshadow *S = &tmp[i];
+        const char *q = segs[i];
+        int lens[3], nl = 0, has_col = 0;
+        S->dx = S->dy = S->blur = 0;
+        S->cur = 1;
+        S->rgba = 0xFF000000u;
+        while (*q) {
+            char tok[64];
+            int m = 0, pxv;
+            u32 rgba;
+            const char *end = 0;
+            while (*q == ' ' || *q == '\t' ||
+                   *q == '\n' || *q == '\r')
+                q++;
+            if (!*q)
+                break;
+            /* one token; a function group (rgb() /
+               rgba()) rides whole, spaces and commas
+               inside included (the box-shadow shape) */
+            {
+                const char *t = q;
+                while (*t && *t != ' ' && *t != '\t' &&
+                       *t != '(')
+                    t++;
+                if (*t == '(') {
+                    int depth = 0;
+                    t = q; /* copy the name too */
+                    while (*t && m < (int)sizeof tok - 1) {
+                        tok[m++] = *t;
+                        if (*t == '(')
+                            depth++;
+                        else if (*t == ')') {
+                            depth--;
+                            t++;
+                            if (!depth)
+                                break;
+                            continue;
+                        }
+                        t++;
+                    }
+                    q = t;
+                } else {
+                    while (*q && *q != ' ' &&
+                           *q != '\t' && *q != '\n' &&
+                           *q != '\r' &&
+                           m < (int)sizeof tok - 1)
+                        tok[m++] = *q++;
+                }
+            }
+            tok[m] = 0;
+            if (s_eq(tok, "currentcolor")) {
+                if (has_col)
+                    return 0;
+                has_col = 1;
+                S->cur = 1;
+            } else if (css_px(tok, &pxv)) {
+                if (nl >= 3)
+                    return 0;
+                lens[nl++] = pxv;
+            } else if (svg_color_parse(tok, &rgba,
+                                       &end) &&
+                       end && !*end) {
+                if (has_col)
+                    return 0;
+                has_col = 1;
+                S->cur = 0;
+                S->rgba = rgba;
+            } else {
+                int cc = css_color(tok);
+                if (cc < 0 || has_col)
+                    return 0;
+                has_col = 1;
+                S->cur = 0;
+                S->rgba = 0xFF000000u | (u32)cc;
+            }
+        }
+        if (nl < 2)
+            return 0;
+        if (nl >= 3 && lens[2] < 0)
+            return 0; /* negative blur is invalid */
+        S->dx = (short)css_shadow_clamp(lens[0],
+                                        -512, 512);
+        S->dy = (short)css_shadow_clamp(lens[1],
+                                        -512, 512);
+        S->blur = (short)(nl >= 3
+                      ? css_shadow_clamp(lens[2], 0, 128)
+                      : 0);
+    }
+    for (i = 0; i < n; i++)
+        d->tsh[i] = tmp[i];
+    d->has_tsh = 1;
+    d->ntsh = n;
+    return 1;
+}
 /* CSSRAD-S1: border-radius parse. The shorthand is
    1-4 horizontal radii, optionally '/' and 1-4
    vertical radii (elliptical corners); each list
@@ -39920,6 +40131,9 @@ static void css_apply_decl(struct web_cssdecl *d,
                s_eq(prop, "-webkit-box-shadow")) {
         /* CSSSHADOW-S1 */
         css_shadow_parse(d, val);
+    } else if (s_eq(prop, "text-shadow")) {
+        /* CSSTEXTSHADOW-S1 */
+        css_tshadow_parse(d, val);
     } else if (s_eq(prop, "border-radius") ||
                s_eq(prop, "-webkit-border-radius")) {
         /* CSSRAD-S1 */
@@ -42611,6 +42825,7 @@ enum {
     CSP_SHADOW, /* CSSSHADOW-S1 */
     CSP_RAD_TL, CSP_RAD_TR, CSP_RAD_BR,
     CSP_RAD_BL, /* CSSRAD-S1: per corner */
+    CSP_TSHADOW, /* CSSTEXTSHADOW-S1 */
     CSP_N
 };
 /* CSS-S5: the font-size resolution bases for the
@@ -43071,6 +43286,20 @@ static void css_apply(struct web_cstyle *st,
             st->shadow[li] = d->shadow[li];
         specs[CSP_SHADOW] = spec;
     }
+    /* CSSTEXTSHADOW-S1: the shadow list, own slot;
+       ntsh -1 (inherit/unset) keeps the inherited
+       list but still claims the slot, so a later
+       lower-specificity declaration cannot replace
+       what the keyword resolved to */
+    if (d->has_tsh && spec >= specs[CSP_TSHADOW]) {
+        int li;
+        if (d->ntsh >= 0) {
+            st->ntsh = d->ntsh;
+            for (li = 0; li < d->ntsh; li++)
+                st->tsh[li] = d->tsh[li];
+        }
+        specs[CSP_TSHADOW] = spec;
+    }
     /* CSSRAD-S1: corners cascade one by one, so a
        longhand in one rule and the shorthand in
        another resolve per corner by specificity */
@@ -43350,6 +43579,16 @@ static void web_cascade(const struct sel_ops *ops, int h,
     out->deco = par->deco;
     out->vis = par->vis;
     out->ls100 = par->ls100;
+    /* CSSTEXTSHADOW-S1: text-shadow inherits the
+       parent's computed list (colours already
+       resolved there); a cascaded declaration below
+       replaces it, none clears it */
+    out->ntsh = par->ntsh;
+    {
+        int ti;
+        for (ti = 0; ti < par->ntsh; ti++)
+            out->tsh[ti] = par->tsh[ti];
+    }
     g_casc_par_fs = par->fs1000;
     g_casc_root_fs = g_web_root_fs;
     out->mt = 0;
@@ -43818,6 +44057,27 @@ static void web_cascade(const struct sel_ops *ops, int h,
        is the stack product, and an element computed at
        an empty stack is the document root - its size
        becomes the rem basis for everything below it */
+    /* CSSTEXTSHADOW-S1: resolve currentColor in a
+       list this element declared (inherited entries
+       arrive resolved, cur clear) against the final
+       colour - unset is the UA text colour the
+       painter uses, transparent is alpha 0 */
+    {
+        int ti;
+        for (ti = 0; ti < out->ntsh; ti++)
+            if (out->tsh[ti].cur) {
+                out->tsh[ti].cur = 0;
+                out->tsh[ti].rgba =
+                    out->color >= 0
+                        ? 0xFF000000u |
+                              (u32)out->color
+                        : out->color == -3
+                              ? 0u
+                              : 0xFF000000u |
+                                    (u32)PX(226, 232,
+                                            240);
+            }
+    }
     out->scale = css_gear(out->fs1000);
     out->op_eff = par->op_eff * out->op / 100;
     if (g_web_sp == 0)
@@ -57816,6 +58076,62 @@ int dom_computed(int n, const char *prop, char *buf,
                                  pcts[ci] >= 0 ? "%"
                                                : "px");
                 }
+            }
+        }
+        return 0;
+    } else if (s_eq(prop, "text-shadow")) {
+        /* CSSTEXTSHADOW-S1: Chrome's computed shape -
+           colour first (rgb()/rgba() with the alpha
+           trimmed to thousandths), then dx dy blur;
+           the inherited list serializes as the
+           parent's computed value, currentColor
+           already resolved at cascade time */
+        int o = 0, li;
+        if (st.ntsh <= 0)
+            return cs_str(buf, cap, "none");
+        buf[0] = 0;
+        for (li = 0; li < st.ntsh; li++) {
+            const struct web_tshadow *S = &st.tsh[li];
+            u32 rgba = S->rgba;
+            int a = (int)(rgba >> 24);
+            int lens[3], k;
+            if (li > 0)
+                grad_ser_add(buf, cap, &o, ", ");
+            grad_ser_add(buf, cap, &o,
+                         a >= 255 ? "rgb(" : "rgba(");
+            grad_ser_num(buf, cap, &o,
+                         (int)((rgba >> 16) & 0xFF));
+            grad_ser_add(buf, cap, &o, ", ");
+            grad_ser_num(buf, cap, &o,
+                         (int)((rgba >> 8) & 0xFF));
+            grad_ser_add(buf, cap, &o, ", ");
+            grad_ser_num(buf, cap, &o,
+                         (int)(rgba & 0xFF));
+            if (a < 255) {
+                int mil = (a * 1000 + 127) / 255;
+                grad_ser_add(buf, cap, &o, ", 0.");
+                {
+                    char dig[4];
+                    dig[0] = (char)('0' + mil / 100);
+                    dig[1] = (char)('0' +
+                                    mil / 10 % 10);
+                    dig[2] = (char)('0' + mil % 10);
+                    dig[3] = 0;
+                    if (dig[2] == '0') {
+                        dig[2] = 0;
+                        if (dig[1] == '0')
+                            dig[1] = 0;
+                    }
+                    grad_ser_add(buf, cap, &o, dig);
+                }
+            }
+            grad_ser_add(buf, cap, &o, ")");
+            lens[0] = S->dx; lens[1] = S->dy;
+            lens[2] = S->blur;
+            for (k = 0; k < 3; k++) {
+                grad_ser_add(buf, cap, &o, " ");
+                grad_ser_num(buf, cap, &o, lens[k]);
+                grad_ser_add(buf, cap, &o, "px");
             }
         }
         return 0;
@@ -79417,8 +79733,14 @@ int houd_host_clip_bot(void) { return WEB_BOT; }
    fractional scale fs/FONT_H: at the nominal sizes
    (36000/72000/108000) every sample lands exactly
    where the integer gear lands. */
-static void web_draw_glyph_fs(int x, int y, int fs1000,
-                              u32 color, int op, u32 cp)
+/* CSSTEXTSHADOW-S1: the coverage-scaled core
+   (cov256 0..256) the shadow painter drives, so a
+   shadow's alpha and blur-pass weight multiply the
+   glyph coverage exactly instead of rounding
+   through an opacity percent */
+static void web_draw_glyph_cov(int x, int y, int fs1000,
+                               u32 color, int cov256,
+                               u32 cp)
 {
     int w, rb, dx, dy;
     const u8 *bmp = glyph_bmp(cp, &w, &rb);
@@ -79445,11 +79767,20 @@ static void web_draw_glyph_fs(int x, int y, int fs1000,
                       glyph_alpha(bmp, rb, w, r0 + 1, c0 + 1) *
                           fx * fy;
             int cov = (sum + 1920) / 3840;
-            if (op < 100)
-                cov = cov * op / 100;
+            if (cov256 < 256)
+                cov = cov * cov256 / 256;
             blend_px(x + dx, y + dy, color, cov);
         }
     }
+}
+
+static void web_draw_glyph_fs(int x, int y, int fs1000,
+                              u32 color, int op, u32 cp)
+{
+    web_draw_glyph_cov(x, y, fs1000, color,
+                       op >= 100 ? 256
+                                 : op * 256 / 100,
+                       cp);
 }
 
 /* CSS-S5: the pixel height a segment's glyphs occupy
@@ -79463,18 +79794,45 @@ static int web_seg_gh(int fs1000)
    opacity and letter-spacing, with its decoration
    lines. The advance formula is web_adv_cp's on the
    segment's own captured style, so the ink lands
-   exactly where the layout put it. */
-static void web_draw_seg(int x, int y,
-                         const struct web_line *L, int s,
-                         u32 col)
+   exactly where the layout put it.
+   CSSTEXTSHADOW-S1: the segment's text-shadows paint
+   first, list in reverse (the first shadow on top,
+   all of them under the glyphs and over whatever
+   background/border the box pass already laid), each
+   a redraw of the glyphs - bold double-pass included
+   - at the shadow offset, coverage scaled by the
+   shadow alpha and the segment opacity. Blur is a
+   multi-pass offset sampling approximation (stated,
+   not a Gaussian): taps on a grid over half the
+   blur radius (the Gaussian sigma the blur value
+   names; tap radius paint-clamped to 24px, at most
+   7x7 taps),
+   each tap's coverage weighted by (r+1)^2 - d^2 and
+   normalized by the tap weight sum, so the halo
+   fades with distance and total ink is conserved.
+   Decoration lines and the caller's link underline
+   get no shadow copy of their own (stated); the
+   glyph shadow still paints under them. A
+   transparent-colour segment (the background-clip:
+   text companion) paints its shadows but no glyphs
+   or decoration, so the clipped background glyphs
+   sit over the shadow as in a browser. Shadows
+   paint segment by segment with the text, so a
+   later segment's shadow can cross an earlier
+   segment's glyphs (stated; the box/line order is
+   the engine's existing text order). */
+static void web_draw_seg_glyphs(int x, int y,
+                                const struct web_line *L,
+                                int s, u32 col,
+                                int cov256)
 {
-    int fs = L->seg_fs[s], op = L->seg_op[s];
+    int fs = L->seg_fs[s];
     int ls = L->seg_ls[s], bold = L->seg_bold[s];
     int bo = L->seg_boff[s];
     int be = s + 1 < L->nseg ? L->seg_boff[s + 1] : L->len;
     const char *p = web_pool + L->off + bo;
     const char *e = web_pool + L->off + be;
-    int cx = x, gh = web_seg_gh(fs);
+    int cx = x;
     while (p < e) {
         u32 cp;
         int n = utf8_next(p, &cp), w, rb, adv;
@@ -79485,9 +79843,96 @@ static void web_draw_seg(int x, int y,
               ls;
         if (adv < 1)
             adv = 1;
-        web_draw_glyph_fs(cx, y, fs, col, op, cp);
+        web_draw_glyph_cov(cx, y, fs, col, cov256, cp);
         if (bold)
-            web_draw_glyph_fs(cx + 1, y, fs, col, op, cp);
+            web_draw_glyph_cov(cx + 1, y, fs, col,
+                               cov256, cp);
+        cx += adv;
+        p += n;
+    }
+}
+static void web_draw_seg(int x, int y,
+                         const struct web_line *L, int s,
+                         u32 col)
+{
+    int fs = L->seg_fs[s], op = L->seg_op[s];
+    int ls = L->seg_ls[s];
+    int bo = L->seg_boff[s];
+    int be = s + 1 < L->nseg ? L->seg_boff[s + 1] : L->len;
+    const char *p = web_pool + L->off + bo;
+    const char *e = web_pool + L->off + be;
+    int cx = x, gh = web_seg_gh(fs), li;
+    /* CSSTEXTSHADOW-S1: shadows under the glyphs,
+       first in the list on top */
+    for (li = L->seg_ntsh[s] - 1; li >= 0; li--) {
+        const struct web_tshadow *S =
+            &L->seg_tsh[s][li];
+        int a = (int)(S->rgba >> 24);
+        int base, r;
+        u32 scol;
+        if (a <= 0 || op <= 0)
+            continue;
+        scol = S->rgba & 0xFFFFFFu;
+        base = (op >= 100 ? 256 : op * 256 / 100) *
+               a / 255;
+        if (base <= 0)
+            continue;
+        r = (S->blur + 1) / 2;
+        if (r > 24)
+            r = 24;
+        if (r <= 0) {
+            web_draw_seg_glyphs(x + S->dx, y + S->dy,
+                                L, s, scol, base);
+        } else {
+            /* blur taps: 7x7 grid over [-r, r] (a
+               plain -r..r grid for tiny radii),
+               quadratic falloff, normalized */
+            int offs[7], no = 0, i, j;
+            int ws[7][7];
+            if (r <= 2) {
+                for (i = -r; i <= r; i++)
+                    offs[no++] = i;
+            } else {
+                for (i = -3; i <= 3; i++)
+                    offs[no++] = i * r / 3;
+            }
+            for (j = 0; j < no; j++)
+                for (i = 0; i < no; i++) {
+                    int d2 = offs[i] * offs[i] +
+                             offs[j] * offs[j];
+                    int w = (r + 1) * (r + 1) - d2;
+                    ws[j][i] = w > 0 ? w : 0;
+                }
+            for (j = 0; j < no; j++)
+                for (i = 0; i < no; i++) {
+                    int cov = base * ws[j][i] /
+                              ((r + 1) * (r + 1) *
+                               (1 + r / 6));
+                    if (cov <= 0)
+                        continue;
+                    web_draw_seg_glyphs(
+                        x + S->dx + offs[i],
+                        y + S->dy + offs[j],
+                        L, s, scol, cov);
+                }
+        }
+    }
+    if (L->seg_color[s] == -3)
+        return; /* transparent text: shadow only */
+    web_draw_seg_glyphs(x, y, L, s, col,
+                        op >= 100 ? 256
+                                  : op * 256 / 100);
+    /* advance walk for the decoration width */
+    while (p < e) {
+        u32 cp;
+        int n = utf8_next(p, &cp), w, rb, adv;
+        if (p + n > e)
+            break;
+        (void)glyph_bmp(cp, &w, &rb);
+        adv = (int)(((long)(w + 2) * fs + 18000) / 36000) +
+              ls;
+        if (adv < 1)
+            adv = 1;
         cx += adv;
         p += n;
     }
@@ -89689,7 +90134,8 @@ pwa_page_area:
                            segment paints nothing and
                            registers no link hit */
                         if (!L->seg_vis[s] &&
-                            L->seg_color[s] != -3)
+                            (L->seg_color[s] != -3 ||
+                             L->seg_ntsh[s] > 0))
                             web_draw_seg(lx0 +
                                              aoff +
                                              L->seg_x0[s],

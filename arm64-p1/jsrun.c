@@ -2692,6 +2692,8 @@ JS_CS_GETTER(background_attachment,
              "background-attachment")
 /* CSSSHADOW-S1 */
 JS_CS_GETTER(box_shadow, "box-shadow")
+/* CSSTEXTSHADOW-S1 */
+JS_CS_GETTER(text_shadow, "text-shadow")
 /* CSSRAD-S1 */
 JS_CS_GETTER(border_radius, "border-radius")
 JS_CS_GETTER(border_top_left_radius,
@@ -2805,6 +2807,9 @@ static const JSCFunctionListEntry js_cs_proto_funcs[] = {
                    js_noop_set),
     /* CSSSHADOW-S1 */
     JS_CGETSET_DEF("boxShadow", js_cs_box_shadow_get,
+                   js_noop_set),
+    /* CSSTEXTSHADOW-S1 */
+    JS_CGETSET_DEF("textShadow", js_cs_text_shadow_get,
                    js_noop_set),
     /* CSSRAD-S1 */
     JS_CGETSET_DEF("borderRadius",
@@ -11558,6 +11563,7 @@ JS_ST_PAIR(position_anchor, "position-anchor")
 JS_ST_PAIR(touch_action, "touch-action")
 JS_ST_PAIR(background_image, "background-image") /* CSSBG-S1 */
 JS_ST_PAIR(box_shadow, "box-shadow") /* CSSSHADOW-S1 */
+JS_ST_PAIR(text_shadow, "text-shadow") /* CSSTEXTSHADOW-S1 */
 /* CSSRAD-S1 */
 JS_ST_PAIR(border_radius, "border-radius")
 JS_ST_PAIR(border_top_left_radius,
@@ -11666,6 +11672,9 @@ static const JSCFunctionListEntry js_st_proto_funcs[] = {
     /* CSSSHADOW-S1 */
     JS_CGETSET_DEF("boxShadow", js_st_box_shadow_get,
                    js_st_box_shadow_set),
+    /* CSSTEXTSHADOW-S1 */
+    JS_CGETSET_DEF("textShadow", js_st_text_shadow_get,
+                   js_st_text_shadow_set),
     /* CSSRAD-S1 */
     JS_CGETSET_DEF("borderRadius",
                    js_st_border_radius_get,
