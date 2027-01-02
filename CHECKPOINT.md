@@ -4685,3 +4685,60 @@ WEB_MAXIMG 8 与 parser 共用未扩；https preload
 未单独夹具腿（TLS 单 job 同构）；tls_root_ca.h
 既有修改未纳入。
 **浏览器面：link preload/modulepreload/icon 销账。**
+
+## CSSBG-S1: CSS background-image url() 图片层
+
+DYNLOAD-S5 明标残余「CSS 背景图 url() 无解析/
+抓取/绘制路径」销账。background-image:url() 与
+background 简写 url()+repeat/position/color token
+解析（单层，逗号多层取首 url 明标）；background-
+image:none 与纯色简写清层；background-repeat
+（repeat/no-repeat/repeat-x/y）、background-size
+（auto/cover/contain/显式 px·% 轴，auto 轴保比）、
+background-position（关键字/%/px）长手级联独立
+特异度槽。盒创建时注册进 web_imgs 共享管线
+（node=-2、按解析 URL 去重、WEB_MAXIMG cap 与
+<img> 共用明标），抓取闸口同构 img（CSP img-src、
+PNA、no-cors dest=image、COEP/CORP、cookie 抑制）；
+动态 style 变更经 relayout 重解析注册、串行补抓
+（同闸口，UI WEB bgreg/bgimg 标记）。绘制：边框盒
+裁剪、最近邻缩放、平铺、opacity 混合，位于
+background-color 之上、paint()/边框/内容之下。
+getComputedStyle/style backgroundImage 反射。
+附带真修复：声明分号切分不在括号/引号内切
+（url(&quot;..&quot;) 经序列化 style 属性往返、
+data: URL 分号）；url() 剥 &quot;/&#39; 实体；
+简写 token 分隔含换行。
+
+验证：BUILD_UI rc=0，Image 43,603,416 B，MD5
+`717e24095c866aa4f7eb9f0699f3f28a`（门禁后重建
+一致）。dynload 模式 rc=0：S1–S5 十五页照旧 +
+cssbg 三页 12 腿（parser 主图/简写 contain 居中/
+平铺/跨源 cover/none 不抓/简写清层不抓、动态
+setProperty+style 属性、CSP 同源过跨源 parser+
+动态挡）+ 71 wire 检查（dest=image mode=no-cors、
+none/clear/CSP 挡无 wire），十八页绿盒；截图
+目检四象限图尺寸/平铺/contain/cover 与 CSP 页
+同源有图跨源空盒。环境瞬断多轮（dyn-s4/s5
+status=-1、sri-match error 等既有页轮换）复跑
+整过；中途 VM 重启丢工具链，清华源恢复对版
+QEMU 8.2.2/gcc 13.3.0/dtc 1.7.0 并还原源行。
+三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`、s8 diff 零、
+font MD5 `ce9d3ff55674695d9c436a55e7111f0c`；无
+QEMU 残留。验证视频
+hidden_files/videos/cssbg-s1.mp4（8 帧 8.0 s，
+540×1200 h264，脚本 record_cssbg_s1.py 同目录；
+末帧目检 CSSBG CSP 绿盒+四腿 ok+done=ok，
+同源/动态同源有图、跨源空盒）。
+
+**残余明标**：单层（多层取首）；gradient 未做；
+外链样式表相对 URL 按页面 base 解析（规则不带
+sheet base）；background-clip/origin/attachment
+未做（边框盒裁剪）；表格单元格/浮动块/行内
+背景图无路径（块盒为主）；data: URL 不抓
+（web_resolve http 子集）；URL 值小写化（引擎
+CSS 值既有形态）、声明值 256B cap；PWA·通知
+图标仍 no-cors（既有）；tls_root_ca.h 既有修改
+未纳入。
+**浏览器面：CSS 背景图 url() 销账。**

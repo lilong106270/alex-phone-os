@@ -52855,6 +52855,169 @@ var iv = setInterval(function () {
 """
 
 
+# CSSBG-S1: CSS background-image url() layer. Each
+# target has its own endpoint so the wire log proves
+# fetch/no-fetch (none + shorthand-clear + CSP-blocked
+# must never hit the wire); boxes carry the DEMO_PNG
+# quadrants so screenshots prove paint/size/repeat.
+for _name in ("main", "short", "tile", "cross",
+              "none", "clear", "dyn", "dyn2",
+              "cspsame", "cspcross", "cspdynsame",
+              "cspdyncross"):
+    DYN_SUB[f"/dyn-bg-{_name}.png"] = (DEMO_PNG,
+                                   "image/png")
+CSSBG_PAGE = DYN_HEAD + """<title>CSSBG Fixture</title>
+<style>
+  .bb { width: 300px; height: 90px;
+        background-color: rgb(30, 41, 59); }
+  #b1 { background-image: url("/dyn-bg-main.png");
+        background-repeat: no-repeat;
+        background-size: 120px 80px; }
+  #b2 { background: url(/dyn-bg-short.png) no-repeat
+          center;
+        background-size: contain; }
+  #b3 { background-image: url('/dyn-bg-tile.png');
+        background-size: 60px 40px; }
+  #b4 { background-image:
+          url("http://localhost:8130/dyn-bg-cross.png");
+        background-repeat: no-repeat;
+        background-size: cover; }
+  #b5 { background-image: url("/dyn-bg-none.png"); }
+  #b5 { background-image: none; }
+  #b6 { background-image: url("/dyn-bg-clear.png"); }
+  #b6 { background: rgb(90, 90, 90); }
+</style>
+</head>
+<body>
+<h1>CSSBG Fixture</h1>
+<div id="ok"></div>
+<div class="bb" id="b1"></div>
+<div class="bb" id="b2"></div>
+<div class="bb" id="b3"></div>
+<div class="bb" id="b4"></div>
+<div class="bb" id="b5"></div>
+<div class="bb" id="b6"></div>
+<div id="log">log</div>
+<script>
+""" + DYN_COMMON + """
+function bg(id) {
+  return getComputedStyle(
+    document.getElementById(id)).backgroundImage;
+}
+ok = leg("bg-main-computed",
+         bg("b1").indexOf("/dyn-bg-main.png") >= 0,
+         bg("b1")) && ok;
+ok = leg("bg-shorthand-computed",
+         bg("b2").indexOf("/dyn-bg-short.png") >= 0,
+         bg("b2")) && ok;
+ok = leg("bg-tile-computed",
+         bg("b3").indexOf("/dyn-bg-tile.png") >= 0,
+         bg("b3")) && ok;
+ok = leg("bg-cross-computed",
+         bg("b4").indexOf("localhost") >= 0 &&
+         bg("b4").indexOf("/dyn-bg-cross.png") >= 0,
+         bg("b4")) && ok;
+ok = leg("bg-none-computed", bg("b5") === "none",
+         bg("b5")) && ok;
+ok = leg("bg-shorthand-clear-computed",
+         bg("b6") === "none", bg("b6")) && ok;
+finish();
+</script>
+</body>
+</html>
+"""
+CSSBG_DYN_PAGE = DYN_HEAD + """<title>CSSBG Dyn</title>
+<style>
+  .bb { width: 300px; height: 90px;
+        background-color: rgb(30, 41, 59);
+        background-repeat: no-repeat;
+        background-size: 120px 80px; }
+</style>
+</head>
+<body>
+<h1>CSSBG Dyn</h1>
+<div id="ok"></div>
+<div class="bb" id="d1"></div>
+<div class="bb" id="d2"></div>
+<div id="log">log</div>
+<script>
+""" + DYN_COMMON + """
+var d1 = document.getElementById("d1");
+var d2 = document.getElementById("d2");
+d1.style.setProperty("background-image",
+                     'url("/dyn-bg-dyn.png")');
+d2.setAttribute("style",
+  "width:300px;height:90px;" +
+  "background-image:url(/dyn-bg-dyn2.png);" +
+  "background-repeat:no-repeat;" +
+  "background-size:120px 80px");
+function bg(el) {
+  return getComputedStyle(el).backgroundImage;
+}
+setTimeout(function () {
+  ok = leg("bg-dyn-setproperty",
+           bg(d1).indexOf("/dyn-bg-dyn.png") >= 0,
+           bg(d1)) && ok;
+  ok = leg("bg-dyn-attr",
+           bg(d2).indexOf("/dyn-bg-dyn2.png") >= 0,
+           bg(d2)) && ok;
+  finish();
+}, 400);
+</script>
+</body>
+</html>
+"""
+CSSBG_CSP_PAGE = DYN_HEAD + """<title>CSSBG CSP</title>
+<style>
+  .bb { width: 300px; height: 90px;
+        background-color: rgb(30, 41, 59);
+        background-repeat: no-repeat;
+        background-size: 120px 80px; }
+  #c1 { background-image: url("/dyn-bg-cspsame.png"); }
+  #c2 { background-image:
+          url("http://localhost:8130/dyn-bg-cspcross.png"); }
+</style>
+</head>
+<body>
+<h1>CSSBG CSP</h1>
+<div id="ok"></div>
+<div class="bb" id="c1"></div>
+<div class="bb" id="c2"></div>
+<div class="bb" id="c3"></div>
+<div class="bb" id="c4"></div>
+<div id="log">log</div>
+<script nonce="cssbg">
+""" + DYN_COMMON + """
+var c3 = document.getElementById("c3");
+var c4 = document.getElementById("c4");
+c3.style.setProperty("background-image",
+                     'url("/dyn-bg-cspdynsame.png")');
+c4.style.setProperty("background-image",
+  'url("http://localhost:8130/dyn-bg-cspdyncross.png")');
+function bg(el) {
+  return getComputedStyle(el).backgroundImage;
+}
+setTimeout(function () {
+  ok = leg("bg-csp-same-computed",
+           bg(document.getElementById("c1"))
+             .indexOf("/dyn-bg-cspsame.png") >= 0) && ok;
+  ok = leg("bg-csp-cross-computed",
+           bg(document.getElementById("c2"))
+             .indexOf("/dyn-bg-cspcross.png") >= 0) && ok;
+  ok = leg("bg-csp-dyn-same-computed",
+           bg(c3).indexOf("/dyn-bg-cspdynsame.png") >= 0)
+       && ok;
+  ok = leg("bg-csp-dyn-cross-computed",
+           bg(c4).indexOf("/dyn-bg-cspdyncross.png") >= 0)
+       && ok;
+  finish();
+}, 400);
+</script>
+</body>
+</html>
+"""
+
+
 # WGATE-S1 fixtures: worker/SW realm fetch gate.
 # The page lives on http://127.0.0.1:8130, cross-origin
 # targets on http://localhost:8130 (the CORS-S1 dual
@@ -55944,6 +56107,11 @@ ROUTE_HEADERS = {
          "script-src 'nonce-csp4'; img-src 'self'; "
          "style-src 'unsafe-inline' 'self'"),
     ],
+    "/cssbg-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-cssbg'; img-src 'self'; "
+         "style-src 'unsafe-inline' 'self'"),
+    ],
     "/dynload5-csp.html": [
         ("Content-Security-Policy",
          "script-src 'nonce-csp5' 'self'; "
@@ -56156,6 +56324,9 @@ ROUTES = {
     "/dynload5.html": (200, DYN5_PAGE),
     "/dynload5-dyn.html": (200, DYN5_DYN_PAGE),
     "/dynload5-csp.html": (200, DYN5_CSP_PAGE),
+    "/cssbg.html": (200, CSSBG_PAGE),
+    "/cssbg-dyn.html": (200, CSSBG_DYN_PAGE),
+    "/cssbg-csp.html": (200, CSSBG_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),
