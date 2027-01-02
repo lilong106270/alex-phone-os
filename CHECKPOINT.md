@@ -5227,3 +5227,90 @@ shadow-csp-list ok+done=ok）。
 tls_root_ca.h 既有修改未纳入。**浏览器面：
 CSS box-shadow（外/内/多重/blur/spread/
 currentColor）销账。**
+
+## CSSRAD-S1（2027-01-02，本地 wgate-s1，未 push）
+
+按 CSSSHADOW-S1 明标的相邻大项做
+border-radius，此前全无。四角 TL/TR/BR/BL
+各轴 (px,pct) 对（css_len2 形，x pct 对
+边框盒宽、y pct 对高），decl/cstyle/box
+三处尾部追加，级联四角独立槽
+CSP_RAD_TL..BL（长手与简写逐角按
+specificity 解），own-only 不继承。解析：
+简写 1–4 值 + 可选斜杠 1–4 椭圆值（斜杠
+可贴连），长手 1–2 值，-webkit- 简写同路；
+整数 px/%（em/小数失效明标），负值/超 4
+值/空斜杠整声明丢弃且先前值保留（临时
+解析后提交），px 钳 4096、pct 钳 1000。
+computed Chrome 形：简写逐轴最小化
+（BL=TR 丢、BR=TL 丢、TR=TL 丢）+ 轴异
+时 " / y 表"，长手 "x" 或 "x y"；jsrun
+computed/style borderRadius + 四角长手。
+绘制：半径解析含 CSS 相邻和超边等比
+缩放；全局圆角覆盖掩码 g_rad_mask
+（tmask 同形，blend_px 缩放，fill_rect_op/
+bgimg 快路径避开）裁背景色与各背景层，
+clip 盒逐个收缩半径（padding 减边框宽、
+content 减边框+padding、text 用边框盒
+半径叠字形掩码）；边框为外曲线与
+padding 曲线间的圆环一次掩码填充（四条
+带会漏角对角）；阴影随半径——外阴影
+形状半径 +spread 且裁剪改圆角外（角部
+镂空透见）、内阴影洞半径为 padding 半径
+−spread 且裁 padding 曲线，椭圆角 SDF
+归一化近似（符号精确、量级近似明标）；
+行背景重绘 dup 判定加入半径（否则方角
+盖圆角）；纯半径块分配盒。方角盒走原
+路径逐位不变。附带：JS arena 16→24 MiB
+（dynload 32 页时第 31 页 QuickJS GC
+mark_children 空 shape 崩溃，隔离/四页
+序列均过，系导航累积 arena 压力；扩容后
+整过，BSS 仍在 512 MiB virt RAM 内）。
+夹具 /cssrad.html 16 腿（默认/一至四值/
+椭圆/贴连斜杠/百分比/长手覆简写/长手
+椭圆/级联三形/六种无效丢弃/
+getPropertyValue/动态 style/动态长手/
+动态清零）+ /cssrad-csp.html 1 腿
+（img-src 'none' 挡 url 层、半径与阴影
+照算照绘）+ 像素断言（magenta 色角切
+(36,354,620,674)、orange 边框环对角
+(36,370,692,762)、yellow 渐变角切、violet
+外阴影角切 (62,378,870,924)、cyan 50%
+椭圆角切、red 内阴影角切）+ 95 wire
+检查（radcsp 无 wire）。验证：BUILD_UI
+rc=0，Image 43,645,912 B MD5
+`fa554e32f1a5a28f6074aeb4168c1ad1`；
+dynload 32 页 rc=0（cssrad 17 DYN 行含
+done、cssrad-csp 2 行、113 DYN lines）。
+环境插曲如实记：首两轮 dynload 在
+cssrad 页 GC 崩溃（arena 扩容修复，见上）；
+一轮 dyn-zero 腿期望写错（style 文本中
+后置长手本应胜出，已修夹具）；中途 VM
+重启中断一轮且工具链被清（杀 apt replay
+后清华源恢复 QEMU 8.2.2/gcc 13.3.0/
+dtc 1.7.0 并还原源行）；无 QEMU 残留。
+三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`
+（16,520 B）、run-shell 与
+logs/s8-full-serial.log diff 零、font MD5
+`ce9d3ff55674695d9c436a55e7111f0c`；门禁后
+重建 BUILD_UI MD5 一致。验证视频
+hidden_files/videos/cssrad-s1.mp4（8 帧
+8.0 s，540×1200 h264，脚本
+record_cssrad_s1.py 同目录；主夹具帧
+magenta 圆角/orange 环/yellow 渐变/violet
+圆角阴影/cyan 椭圆/red 内框可见，末帧
+目检 CSSRAD CSP 绿盒+rad-csp-list ok+
+done=ok）。
+
+**残余明标**：整数 px/% 子集（em/小数整
+声明丢弃）；椭圆 SDF 量级近似；内容不
+裁剪（overflow visible 规范同，引擎无
+overflow 裁剪）；表格单元格/浮动块/行内/
+replaced/inline-block 无半径绘制路径
+（computed 照算）；命中测试不变（角部
+镂空仍命中，明标）；JS arena 累积压力
+根源（wrapper 泄漏）未治、仅扩容；
+tls_root_ca.h 既有修改未纳入。**浏览器
+面：CSS border-radius（简写/长手/椭圆/
+百分比 + 背景/边框/阴影随曲线）销账。**

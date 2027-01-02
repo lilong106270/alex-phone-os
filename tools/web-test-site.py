@@ -54405,6 +54405,217 @@ setTimeout(function () {
 """
 
 
+# CSSRAD-S1 fixtures: border-radius shorthand/
+# longhands/elliptical/percent computed + paint
+# (background colour, gradient layer, border ring,
+# outer/inset shadow all follow the curve).
+CSSRAD_PAGE = DYN_HEAD + """<title>CSSRAD Fixture</title>
+<style>
+  .bb { width: 320px; height: 56px;
+        background-color: rgb(30, 41, 59); }
+  #r1 { background-color: magenta;
+        border-radius: 28px; }
+  #r2 { background-color: lime;
+        border: 8px solid orange;
+        border-radius: 24px; }
+  #r3 { background-image:
+          linear-gradient(90deg, yellow, yellow);
+        border-radius: 28px; }
+  #r4 { border-radius: 28px;
+        box-shadow: 24px 18px 0 0 rgb(128, 0, 255); }
+  #r5 { background-color: cyan;
+        border-radius: 50%; }
+  #r6 { border-radius: 28px;
+        box-shadow: inset 0 0 0 10px red; }
+  #b1 { border-radius: 10px; }
+  #b2 { border-radius: 10px 20px; }
+  #b3 { border-radius: 10px 20px 30px; }
+  #b4 { border-radius: 1px 2px 3px 4px; }
+  #b5 { border-radius: 10px 20px / 30px 40px; }
+  #b6 { border-radius: 12px/6px; }
+  #b7 { border-radius: 50%; }
+  #b8 { border-radius: 10px;
+        border-top-left-radius: 99px; }
+  #b9 { border-top-right-radius: 8px 4px; }
+  .rad { border-radius: 4px; }
+  #casc { border-radius: 16px; }
+  .rad2 { border-top-left-radius: 7px; }
+  #casc2 { border-radius: 16px; }
+  #casc3 { border-top-left-radius: 7px; }
+  .rad3 { border-radius: 16px; }
+  #x1 { border-radius: -5px; }
+  #x2 { border-radius: 10em; }
+  #x3 { border-radius: 1px 2px 3px 4px 5px; }
+  #x4 { border-radius: 10px /; }
+  #x5 { border-radius: 12px;
+        border-radius: -5px; }
+  #x6 { border-top-left-radius: 1px 2px 3px; }
+</style>
+</head>
+<body>
+<h1>CSSRAD Fixture</h1>
+<div id="ok"></div>
+<div class="bb" id="r1"></div>
+<div class="bb" id="r2"></div>
+<div class="bb" id="r3"></div>
+<div class="bb" id="r4"></div>
+<div class="bb" id="r5"></div>
+<div class="bb" id="r6"></div>
+<div class="bb" id="plain"></div>
+<div class="bb" id="b1"></div>
+<div class="bb" id="b2"></div>
+<div class="bb" id="b3"></div>
+<div class="bb" id="b4"></div>
+<div class="bb" id="b5"></div>
+<div class="bb" id="b6"></div>
+<div class="bb" id="b7"></div>
+<div class="bb" id="b8"></div>
+<div class="bb" id="b9"></div>
+<div class="bb rad" id="casc"></div>
+<div class="bb rad2" id="casc2"></div>
+<div class="bb rad3" id="casc3"></div>
+<div class="bb" id="x1"></div>
+<div class="bb" id="x2"></div>
+<div class="bb" id="x3"></div>
+<div class="bb" id="x4"></div>
+<div class="bb" id="x5"></div>
+<div class="bb" id="x6"></div>
+<div class="bb" id="d1"></div>
+<div id="log">log</div>
+<script>
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+ok = leg("rad-default",
+  cs("plain").borderRadius === "0px" &&
+  cs("plain").borderTopLeftRadius === "0px",
+  cs("plain").borderRadius) && ok;
+ok = leg("rad-one",
+  cs("b1").borderRadius === "10px" &&
+  cs("b1").borderTopLeftRadius === "10px" &&
+  cs("b1").borderBottomRightRadius === "10px",
+  cs("b1").borderRadius) && ok;
+ok = leg("rad-two",
+  cs("b2").borderRadius === "10px 20px" &&
+  cs("b2").borderTopLeftRadius === "10px" &&
+  cs("b2").borderTopRightRadius === "20px" &&
+  cs("b2").borderBottomRightRadius === "10px" &&
+  cs("b2").borderBottomLeftRadius === "20px",
+  cs("b2").borderRadius) && ok;
+ok = leg("rad-three",
+  cs("b3").borderRadius === "10px 20px 30px" &&
+  cs("b3").borderBottomLeftRadius === "20px",
+  cs("b3").borderRadius) && ok;
+ok = leg("rad-four",
+  cs("b4").borderRadius === "1px 2px 3px 4px",
+  cs("b4").borderRadius) && ok;
+ok = leg("rad-elliptical",
+  cs("b5").borderRadius ===
+    "10px 20px / 30px 40px" &&
+  cs("b5").borderTopLeftRadius === "10px 30px" &&
+  cs("b5").borderTopRightRadius === "20px 40px",
+  cs("b5").borderRadius) && ok;
+ok = leg("rad-slash-attached",
+  cs("b6").borderRadius === "12px / 6px",
+  cs("b6").borderRadius) && ok;
+ok = leg("rad-percent",
+  cs("b7").borderRadius === "50%" &&
+  cs("r5").borderRadius === "50%",
+  cs("b7").borderRadius) && ok;
+ok = leg("rad-longhand-over-shorthand",
+  cs("b8").borderRadius === "99px 10px 10px" &&
+  cs("b8").borderTopLeftRadius === "99px",
+  cs("b8").borderRadius) && ok;
+ok = leg("rad-longhand-elliptical",
+  cs("b9").borderTopRightRadius === "8px 4px" &&
+  cs("b9").borderRadius ===
+    "0px 8px 0px 0px / 0px 4px 0px 0px",
+  cs("b9").borderRadius) && ok;
+ok = leg("rad-cascade",
+  cs("casc").borderRadius === "16px" &&
+  cs("casc2").borderRadius === "16px" &&
+  cs("casc3").borderRadius === "7px 16px 16px",
+  cs("casc").borderRadius + "|" +
+  cs("casc2").borderRadius + "|" +
+  cs("casc3").borderRadius) && ok;
+ok = leg("rad-invalid-dropped",
+  cs("x1").borderRadius === "0px" &&
+  cs("x2").borderRadius === "0px" &&
+  cs("x3").borderRadius === "0px" &&
+  cs("x4").borderRadius === "0px" &&
+  cs("x6").borderRadius === "0px" &&
+  cs("x5").borderRadius === "12px",
+  cs("x1").borderRadius + "|" +
+  cs("x5").borderRadius) && ok;
+ok = leg("rad-getproperty",
+  cs("b5").getPropertyValue("border-radius") ===
+    cs("b5").borderRadius &&
+  cs("b5").getPropertyValue(
+    "border-top-left-radius") === "10px 30px",
+  cs("b5").getPropertyValue("border-radius")) && ok;
+var d1 = document.getElementById("d1");
+d1.style.borderRadius = "18px 6px";
+ok = leg("rad-dyn-style",
+  cs("d1").borderRadius === "18px 6px" &&
+  d1.style.borderRadius.indexOf("18px") >= 0,
+  cs("d1").borderRadius + "|" +
+  d1.style.borderRadius) && ok;
+d1.style.borderTopLeftRadius = "3px 9px";
+ok = leg("rad-dyn-longhand",
+  cs("d1").borderTopLeftRadius === "3px 9px" &&
+  cs("d1").borderRadius ===
+    "3px 6px 18px / 9px 6px 18px",
+  cs("d1").borderRadius) && ok;
+d1.style.setProperty("border-top-left-radius",
+                     "0px");
+d1.style.setProperty("border-radius", "0px");
+ok = leg("rad-dyn-zero",
+  cs("d1").borderRadius === "0px",
+  cs("d1").borderRadius) && ok;
+setTimeout(finish, 400);
+</script>
+</body>
+</html>
+"""
+CSSRAD_CSP_PAGE = DYN_HEAD + """<title>CSSRAD CSP</title>
+<style>
+  .bb { width: 320px; height: 56px;
+        background-color: rgb(30, 41, 59); }
+  #c1 { background-image: url("/dyn-bg-radcsp.png");
+        border-radius: 24px;
+        box-shadow: 24px 18px 0 0 magenta; }
+  #c2 { border-radius: 50%;
+        border: 6px solid lime; }
+</style>
+</head>
+<body>
+<h1>CSSRAD CSP</h1>
+<div id="ok"></div>
+<div class="bb" id="c1"></div>
+<div class="bb" id="c2"></div>
+<div id="log">log</div>
+<script nonce="cssrad">
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+setTimeout(function () {
+  ok = leg("rad-csp-list",
+    cs("c1").borderRadius === "24px" &&
+    cs("c1").backgroundImage.indexOf(
+      "/dyn-bg-radcsp.png") > 0 &&
+    cs("c2").borderRadius === "50%",
+    cs("c1").borderRadius + "|" +
+    cs("c2").borderRadius) && ok;
+  finish();
+}, 300);
+</script>
+</body>
+</html>
+"""
+
+
 # WGATE-S1 fixtures: worker/SW realm fetch gate.
 # The page lives on http://127.0.0.1:8130, cross-origin
 # targets on http://localhost:8130 (the CORS-S1 dual
@@ -57545,6 +57756,14 @@ ROUTE_HEADERS = {
          "img-src 'none'; "
          "style-src 'unsafe-inline' 'self'"),
     ],
+    # CSSRAD-S1: url layer blocked, radius and
+    # shadow still compute/paint.
+    "/cssrad-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-cssrad'; "
+         "img-src 'none'; "
+         "style-src 'unsafe-inline' 'self'"),
+    ],
     "/dynload5-csp.html": [
         ("Content-Security-Policy",
          "script-src 'nonce-csp5' 'self'; "
@@ -57776,6 +57995,8 @@ ROUTES = {
     "/cssshadow.html": (200, CSSSHADOW_PAGE),
     "/cssshadow-csp.html": (200,
                             CSSSHADOW_CSP_PAGE),
+    "/cssrad.html": (200, CSSRAD_PAGE),
+    "/cssrad-csp.html": (200, CSSRAD_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),

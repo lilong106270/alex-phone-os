@@ -6,7 +6,7 @@
  * (js_host_epoch_ms in ui.c: TIME-S1's calibrated epoch)
  * instead of the experiment's fixed epoch 0.
  *
- * Provides, over a static 16 MiB arena + the PL011 UART:
+ * Provides, over a static 24 MiB arena + the PL011 UART:
  *   malloc/calloc/realloc/free/malloc_usable_size (first-fit free list,
  *   address-ordered insert with adjacent coalescing, 16B header)
  *   memcpy/memset/memmove/memcmp/memchr, strlen/strcpy/strcat/strcmp/
@@ -44,7 +44,15 @@ static void sh_puts(const char *s)
 }
 
 /* ---------------- allocator over a static arena ---------------- */
-#define ARENA_SIZE (16u << 20)
+/* CSSRAD-S1: 16 -> 24 MiB. The dynload suite at
+   32 pages crashed in QuickJS GC (mark_children,
+   null shape) on the 31st page while the same
+   pages pass in isolation - cumulative arena
+   pressure across navigations (per-page tables
+   are freed, but not every wrapper allocation
+   returns). BSS still ends well inside the
+   512 MiB virt RAM. */
+#define ARENA_SIZE (24u << 20)
 static u8 js_arena[ARENA_SIZE] __attribute__((aligned(16)));
 /* block: [u64 size|used-bit][u64 next-free / magic] payload... */
 #define BLK_USED 1ULL

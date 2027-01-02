@@ -54949,6 +54949,11 @@ def main_dynload():
     geometry, invalid dropped, dynamic style.
     /cssshadow-csp.html (img-src 'none'): url layer
     blocked, shadows compute/paint.
+    /cssrad.html: border-radius shorthand/longhand/
+    elliptical/percent computed + paint (colour,
+    gradient, border ring, shadows follow curve).
+    /cssrad-csp.html (img-src 'none'): url layer
+    blocked, radius/shadow compute/paint.
     Wire: WEBTEST DYN lines (mode/dest/origin/host);
     blocked/inert/unselected targets must have no
     wire hit.
@@ -55563,6 +55568,115 @@ def main_dynload():
         page("127.0.0.1:8130/cssshadow-csp.html",
              "CSSSHADOW CSP",
              "parallel-cssshadow-csp")
+        # CSSRAD-S1: border-radius
+        page("127.0.0.1:8130/cssrad.html",
+             "CSSRAD Fixture",
+             "parallel-cssrad-page")
+        # Pixel geometry, bbox-relative probes: each
+        # paint box is 320x56 at x=36; a 28px radius
+        # cuts the corner (bbox corner pixel is not
+        # the box colour) while the top/left edge
+        # midpoints paint. The orange border ring
+        # must cover its diagonal (x0+10, y0+10 for
+        # r=24, bw=8 - the four-strip paint would
+        # miss it). The violet outer shadow's
+        # bottom-right corner is cut; the red inset
+        # frame's corner is cut inside the curve.
+        _s = _Im.open(os.path.join(
+            RESULTS, "parallel-cssrad-page.png")
+        ).convert("RGB")
+        def _bbox4(pred):
+            xs, ys = [], []
+            for yy in range(380, 1300, 2):
+                for xx in range(0, 1080, 2):
+                    if pred(_s.getpixel((xx, yy))):
+                        xs.append(xx); ys.append(yy)
+            if not xs:
+                return None
+            return (min(xs), max(xs), min(ys),
+                    max(ys), len(xs))
+        _mag4 = _bbox4(lambda c: c[0] > 200 and
+                       c[1] < 80 and c[2] > 200)
+        _org4 = _bbox4(lambda c: c[0] > 200 and
+                       120 < c[1] < 200 and c[2] < 80)
+        _yel4 = _bbox4(lambda c: c[0] > 200 and
+                       c[1] > 200 and c[2] < 80)
+        _vio4 = _bbox4(lambda c: 90 < c[0] < 170 and
+                       c[1] < 80 and c[2] > 200)
+        _cyn4 = _bbox4(lambda c: c[0] < 80 and
+                       c[1] > 200 and c[2] > 200)
+        _red4 = _bbox4(lambda c: c[0] > 200 and
+                       c[1] < 80 and c[2] < 80)
+        def _is_mag(c):
+            return c[0] > 200 and c[1] < 80 and \
+                c[2] > 200
+        def _is_org(c):
+            return c[0] > 200 and 120 < c[1] < 200 \
+                and c[2] < 80
+        def _is_yel(c):
+            return c[0] > 200 and c[1] > 200 and \
+                c[2] < 80
+        def _is_vio(c):
+            return 90 < c[0] < 170 and c[1] < 80 \
+                and c[2] > 200
+        def _is_cyn(c):
+            return c[0] < 80 and c[1] > 200 and \
+                c[2] > 200
+        def _is_red(c):
+            return c[0] > 200 and c[1] < 80 and \
+                c[2] < 80
+        def _corner_cut(bb, pred, label):
+            if not bb:
+                raise RuntimeError(
+                    f"cssrad {label} missing")
+            x0, x1, y0, y1 = bb[0], bb[1], bb[2], \
+                bb[3]
+            mx, my = (x0 + x1) // 2, (y0 + y1) // 2
+            if pred(_s.getpixel((x0 + 2, y0 + 2))):
+                raise RuntimeError(
+                    f"cssrad {label} corner not cut: "
+                    f"bbox={bb}")
+            if not pred(_s.getpixel((mx, y0 + 2))):
+                raise RuntimeError(
+                    f"cssrad {label} top edge missing: "
+                    f"bbox={bb}")
+            if not pred(_s.getpixel((x0 + 2, my))):
+                raise RuntimeError(
+                    f"cssrad {label} left edge "
+                    f"missing: bbox={bb}")
+        _corner_cut(_mag4, _is_mag, "colour")
+        _corner_cut(_yel4, _is_yel, "gradient")
+        _corner_cut(_cyn4, _is_cyn, "percent")
+        _corner_cut(_red4, _is_red, "inset-shadow")
+        if not (_org4 and
+                not _is_org(_s.getpixel(
+                    (_org4[0] + 2, _org4[2] + 2))) and
+                _is_org(_s.getpixel(
+                    (_org4[0] + 10, _org4[2] + 10))) and
+                _is_org(_s.getpixel(
+                    ((_org4[0] + _org4[1]) // 2,
+                     _org4[2] + 3)))):
+            raise RuntimeError(
+                f"cssrad border ring wrong: "
+                f"orange bbox={_org4}")
+        if not (_vio4 and 372 <= _vio4[1] <= 388 and
+                not _is_vio(_s.getpixel(
+                    (_vio4[1] - 2, _vio4[3] - 2))) and
+                _is_vio(_s.getpixel(
+                    (_vio4[1] - 19, _vio4[3] - 2)))):
+            raise RuntimeError(
+                f"cssrad shadow corner wrong: "
+                f"violet bbox={_vio4}")
+        steps.append(
+            "cssrad paint magenta colour cut "
+            f"{_mag4} orange ring {_org4} "
+            f"yellow gradient cut {_yel4} "
+            f"violet shadow corner {_vio4} "
+            f"cyan percent cut {_cyn4} "
+            f"red inset cut {_red4}")
+        page("127.0.0.1:8130/cssrad-csp.html",
+             "CSSRAD CSP",
+             "parallel-cssrad-csp")
 
         time.sleep(1)
         try:
@@ -55925,6 +56039,8 @@ def main_dynload():
              absent("/dyn-bg-repcsp.png")),
             ("cssshadow csp url blocked no wire",
              absent("/dyn-bg-shadowcsp.png")),
+            ("cssrad csp url blocked no wire",
+             absent("/dyn-bg-radcsp.png")),
             ("cssconic url-first-layer fetched",
              has("/dyn-bg-conicfirst.png",
                  dest="image")),
