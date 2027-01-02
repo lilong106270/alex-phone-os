@@ -52865,7 +52865,8 @@ for _name in ("main", "short", "tile", "cross",
               "cspsame", "cspcross", "cspdynsame",
               "cspdyncross", "layer1", "layer2",
               "layer3", "layershort", "layerdyn",
-              "layercsp"):
+              "layercsp", "clip1", "clip2",
+              "clipcsp"):
     DYN_SUB[f"/dyn-bg-{_name}.png"] = (DEMO_PNG,
                                    "image/png")
 CSSBG_PAGE = DYN_HEAD + """<title>CSSBG Fixture</title>
@@ -53676,6 +53677,276 @@ setTimeout(function () {
       "/dyn-bg-layercsp.png") > 0 &&
     cs("c1").backgroundImage.indexOf(
       ", conic-gradient(") > 0,
+    cs("c1").backgroundImage) && ok;
+  finish();
+}, 300);
+</script>
+</body>
+</html>
+"""
+
+
+
+# CSSBG-S3: background-clip/origin/attachment
+# (border/padding/content/text, scroll/fixed/local)
+# plus paint() as a stacking layer kind.
+CSSBGCLIP_PAGE = DYN_HEAD + """<title>CSSBGCLIP Fixture</title>
+<style>
+  .bb { width: 320px; height: 56px;
+        background-color: rgb(30, 41, 59); }
+  .pad { padding: 20px;
+         border: 10px solid transparent; }
+  #f1 { height: 80px;
+        background-image:
+          linear-gradient(to bottom, orange, navy);
+        background-size: 400px 400px;
+        background-position: left top;
+        background-repeat: no-repeat;
+        background-attachment: fixed;
+        background-clip: border-box; }
+  #c1 { background-image:
+          linear-gradient(magenta, magenta);
+        background-repeat: no-repeat;
+        background-origin: border-box;
+        background-clip: content-box; }
+  #c2 { background-image:
+          linear-gradient(cyan, cyan);
+        background-size: 160px 56px;
+        background-position: left top;
+        background-repeat: no-repeat;
+        background-origin: content-box;
+        background-clip: padding-box; }
+  #t1 { font-size: 36px; color: transparent;
+        background-image:
+          linear-gradient(to right, red, blue);
+        background-size: 200px 56px;
+        background-repeat: no-repeat;
+        background-clip: text; }
+  #p1 { --split: 25%; --tint: yellow;
+        background-image: paint(split),
+          linear-gradient(lime, lime);
+        background-repeat: no-repeat; }
+  #p2 { --split: 50%; --tint: yellow;
+        background-image:
+          linear-gradient(rgba(255, 0, 0, 0.5),
+                          rgba(255, 0, 0, 0.5)),
+          paint(split);
+        background-repeat: no-repeat; }
+  #s1 { background:
+          linear-gradient(teal, teal)
+          content-box local no-repeat; }
+  #s2 { background: url("/dyn-bg-clip2.png")
+          padding-box content-box fixed
+          no-repeat; }
+  #l1 { background-image:
+          linear-gradient(red, blue),
+          linear-gradient(lime, navy),
+          linear-gradient(teal, maroon);
+        background-clip: content-box, padding-box;
+        background-origin: border-box;
+        background-attachment: fixed, local;
+        background-repeat: no-repeat; }
+  #u1 { background-image: url("/dyn-bg-clip1.png");
+        background-size: 80px 40px;
+        background-position: left top;
+        background-repeat: no-repeat;
+        background-origin: border-box;
+        background-clip: border-box; }
+  #m1 { background: paint(split); }
+  #m1 { background: rgb(90, 90, 90); }
+  #m2 { background-image: paint(split); }
+  #m2 { background-image:
+          linear-gradient(red, blue); }
+  #x1 { background-image:
+          linear-gradient(red, blue);
+        background-clip: bogus;
+        background-origin: text;
+        background-attachment: bogus; }
+  #a1 { background-image:
+          linear-gradient(red, blue);
+        -webkit-background-clip: text; }
+</style>
+</head>
+<body>
+<h1>CSSBGCLIP Fixture</h1>
+<div id="ok"></div>
+<div class="bb" id="f1"></div>
+<div class="bb pad" id="c1"></div>
+<div class="bb pad" id="c2"></div>
+<div class="bb" id="t1">TEXTCLIP</div>
+<div class="bb" id="p1"></div>
+<div class="bb" id="p2"></div>
+<div class="bb pad" id="s1"></div>
+<div class="bb pad" id="s2"></div>
+<div class="bb" id="l1"></div>
+<div class="bb pad" id="u1"></div>
+<div class="bb" id="m1"></div>
+<div class="bb" id="m2"></div>
+<div class="bb" id="x1"></div>
+<div class="bb" id="a1"></div>
+<div class="bb" id="plain"></div>
+<div class="bb" id="d1"></div>
+<div id="log">log</div>
+<script>
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+ok = leg("clip-defaults",
+  cs("plain").backgroundClip === "border-box" &&
+  cs("plain").backgroundOrigin === "padding-box" &&
+  cs("plain").backgroundAttachment === "scroll",
+  cs("plain").backgroundClip + "|" +
+  cs("plain").backgroundOrigin + "|" +
+  cs("plain").backgroundAttachment) && ok;
+ok = leg("clip-fixed",
+  cs("f1").backgroundAttachment === "fixed" &&
+  cs("f1").backgroundClip === "border-box",
+  cs("f1").backgroundAttachment) && ok;
+ok = leg("clip-content-origin-border",
+  cs("c1").backgroundClip === "content-box" &&
+  cs("c1").backgroundOrigin === "border-box",
+  cs("c1").backgroundClip + "|" +
+  cs("c1").backgroundOrigin) && ok;
+ok = leg("clip-padding-origin-content",
+  cs("c2").backgroundClip === "padding-box" &&
+  cs("c2").backgroundOrigin === "content-box",
+  cs("c2").backgroundClip + "|" +
+  cs("c2").backgroundOrigin) && ok;
+ok = leg("clip-text",
+  cs("t1").backgroundClip === "text" &&
+  cs("t1").color === "rgba(0, 0, 0, 0)",
+  cs("t1").backgroundClip + "|" +
+  cs("t1").color) && ok;
+ok = leg("clip-webkit-alias",
+  cs("a1").backgroundClip === "text",
+  cs("a1").backgroundClip) && ok;
+ok = leg("paint-layer-first",
+  cs("p1").backgroundImage.indexOf(
+    "paint(split), linear-gradient(") === 0,
+  cs("p1").backgroundImage) && ok;
+ok = leg("paint-layer-under-alpha",
+  cs("p2").backgroundImage.indexOf(
+    "linear-gradient(") === 0 &&
+  cs("p2").backgroundImage.indexOf(
+    ", paint(split)") > 0,
+  cs("p2").backgroundImage) && ok;
+ok = leg("shorthand-one-box-local",
+  cs("s1").backgroundClip === "content-box" &&
+  cs("s1").backgroundOrigin === "content-box" &&
+  cs("s1").backgroundAttachment === "local",
+  cs("s1").backgroundClip + "|" +
+  cs("s1").backgroundOrigin + "|" +
+  cs("s1").backgroundAttachment) && ok;
+ok = leg("shorthand-two-box-fixed",
+  cs("s2").backgroundOrigin === "padding-box" &&
+  cs("s2").backgroundClip === "content-box" &&
+  cs("s2").backgroundAttachment === "fixed" &&
+  cs("s2").backgroundImage.indexOf(
+    "/dyn-bg-clip2.png") >= 0,
+  cs("s2").backgroundOrigin + "|" +
+  cs("s2").backgroundClip + "|" +
+  cs("s2").backgroundAttachment) && ok;
+ok = leg("clip-list-cycle",
+  cs("l1").backgroundClip ===
+    "content-box, padding-box, content-box" &&
+  cs("l1").backgroundOrigin ===
+    "border-box, border-box, border-box" &&
+  cs("l1").backgroundAttachment ===
+    "fixed, local, fixed",
+  cs("l1").backgroundClip + "|" +
+  cs("l1").backgroundOrigin + "|" +
+  cs("l1").backgroundAttachment) && ok;
+ok = leg("clip-url-border",
+  cs("u1").backgroundClip === "border-box" &&
+  cs("u1").backgroundOrigin === "border-box" &&
+  cs("u1").backgroundImage.indexOf(
+    "/dyn-bg-clip1.png") >= 0,
+  cs("u1").backgroundImage) && ok;
+ok = leg("paint-shorthand-clear",
+  cs("m1").backgroundImage === "none" &&
+  cs("m1").backgroundColor === "rgb(90, 90, 90)",
+  cs("m1").backgroundImage + "|" +
+  cs("m1").backgroundColor) && ok;
+ok = leg("paint-replaced-by-gradient",
+  cs("m2").backgroundImage.indexOf(
+    "linear-gradient(") === 0 &&
+  cs("m2").backgroundImage.indexOf("paint(") < 0,
+  cs("m2").backgroundImage) && ok;
+ok = leg("clip-invalid-dropped",
+  cs("x1").backgroundClip === "border-box" &&
+  cs("x1").backgroundOrigin === "padding-box" &&
+  cs("x1").backgroundAttachment === "scroll",
+  cs("x1").backgroundClip + "|" +
+  cs("x1").backgroundOrigin + "|" +
+  cs("x1").backgroundAttachment) && ok;
+var d1 = document.getElementById("d1");
+d1.style.setProperty("background-image",
+  "linear-gradient(to right, red, blue), " +
+  "paint(split)");
+d1.style.setProperty("background-clip",
+                     "content-box, text");
+d1.style.setProperty("background-origin",
+                     "border-box");
+d1.style.setProperty("background-attachment",
+                     "local, fixed");
+ok = leg("clip-dyn-setproperty",
+  cs("d1").backgroundClip ===
+    "content-box, text" &&
+  cs("d1").backgroundOrigin ===
+    "border-box, border-box" &&
+  cs("d1").backgroundAttachment ===
+    "local, fixed" &&
+  cs("d1").backgroundImage.indexOf(
+    ", paint(split)") > 0,
+  cs("d1").backgroundClip + "|" +
+  cs("d1").backgroundAttachment + "|" +
+  cs("d1").backgroundImage) && ok;
+CSS.paintWorklet.addModule("/houdini-paint.js")
+  .then(function () {
+    ok = leg("paint-module", true) && ok;
+    setTimeout(finish, 400);
+  }, function (e) {
+    ok = leg("paint-module", false,
+             "" + (e && e.name)) && ok;
+    finish();
+  });
+</script>
+</body>
+</html>
+"""
+CSSBGCLIP_CSP_PAGE = DYN_HEAD + """<title>CSSBGCLIP CSP</title>
+<style>
+  .bb { width: 320px; height: 80px;
+        background-color: rgb(30, 41, 59); }
+  #c1 { background-image:
+          linear-gradient(to right, red, blue),
+          url("/dyn-bg-clipcsp.png");
+        background-clip: content-box, padding-box;
+        background-origin: border-box;
+        background-attachment: fixed, local;
+        background-repeat: no-repeat; }
+</style>
+</head>
+<body>
+<h1>CSSBGCLIP CSP</h1>
+<div id="ok"></div>
+<div class="bb" id="c1"></div>
+<div id="log">log</div>
+<script nonce="cssbgclip">
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+setTimeout(function () {
+  ok = leg("clip-csp-list",
+    cs("c1").backgroundClip ===
+      "content-box, padding-box" &&
+    cs("c1").backgroundAttachment ===
+      "fixed, local" &&
+    cs("c1").backgroundImage.indexOf(
+      "/dyn-bg-clipcsp.png") > 0,
+    cs("c1").backgroundClip + "|" +
     cs("c1").backgroundImage) && ok;
   finish();
 }, 300);
@@ -56801,6 +57072,14 @@ ROUTE_HEADERS = {
          "img-src 'none'; "
          "style-src 'unsafe-inline' 'self'"),
     ],
+    # CSSBG-S3: url layer blocked, clip/origin/
+    # attachment lists still compute.
+    "/cssbgclip-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-cssbgclip'; "
+         "img-src 'none'; "
+         "style-src 'unsafe-inline' 'self'"),
+    ],
     "/dynload5-csp.html": [
         ("Content-Security-Policy",
          "script-src 'nonce-csp5' 'self'; "
@@ -57023,6 +57302,9 @@ ROUTES = {
     "/cssbglayers.html": (200, CSSBGLAYERS_PAGE),
     "/cssbglayers-csp.html": (200,
                               CSSBGLAYERS_CSP_PAGE),
+    "/cssbgclip.html": (200, CSSBGCLIP_PAGE),
+    "/cssbgclip-csp.html": (200,
+                            CSSBGCLIP_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),

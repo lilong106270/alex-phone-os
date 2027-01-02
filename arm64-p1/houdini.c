@@ -2839,7 +2839,8 @@ static void hd_paint_run(void *arg)
 }
 int houd_paint(const char *name, const char *args,
                int x, int y, int w, int h, int op,
-               const struct houd_custom *props, int nprops)
+               const struct houd_custom *props, int nprops,
+               int cx, int cy, int cw, int ch)
 {
     struct hd_painter *p = 0;
     struct hd_paint_state ps;
@@ -2856,8 +2857,10 @@ int houd_paint(const char *name, const char *args,
     ps.bx = x; ps.by = y; ps.bw = w; ps.bh = h;
     ps.op = op;
     ps.a = ps.d = 1;
-    ps.clip_x = x; ps.clip_y = y;
-    ps.clip_w = w; ps.clip_h = h;
+    /* CSSBG-S3: clip to the layer's clip box,
+       which may be smaller than the tile */
+    ps.clip_x = cx; ps.clip_y = cy;
+    ps.clip_w = cw; ps.clip_h = ch;
     ps.fill = 0;
     ps.stroke = 0;
     ps.fill_alpha = ps.stroke_alpha = 1;
