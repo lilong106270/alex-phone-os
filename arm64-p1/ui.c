@@ -1331,6 +1331,15 @@ static int clamp_cov(int v)
    nothing paints. */
 static u8 g_bg_tmask[UI_W * UI_H];
 static int g_bg_tmask_on;
+/* CSSRAD-S1: border-radius clip mask, same shape:
+   while g_rad_mask_on, coverage is scaled by the
+   rounded-box coverage built in web_paint_box_rec
+   (background colour/layers, border ring). The
+   mask is only valid over the box it was built
+   for; every painter run under it clips to that
+   box, as the text mask's painters do. */
+static u8 g_rad_mask[UI_W * UI_H];
+static int g_rad_mask_on;
 static void blend_px(int x, int y, u32 c, int cov)
 {
     u32 d, r, g, b;
@@ -1338,6 +1347,11 @@ static void blend_px(int x, int y, u32 c, int cov)
         return;
     if (g_bg_tmask_on) {
         cov = cov * g_bg_tmask[y * UI_W + x] / 255;
+        if (cov <= 0)
+            return;
+    }
+    if (g_rad_mask_on) {
+        cov = cov * g_rad_mask[y * UI_W + x] / 255;
         if (cov <= 0)
             return;
     }
@@ -23246,6 +23260,13 @@ struct web_cstyle {
     /* CSSSHADOW-S1: box-shadow list, own only */
     int nshadow;
     struct web_shadow shadow[WEB_SHADOW_MAX];
+    /* CSSRAD-S1: border-radius corners TL TR BR BL,
+       own only. Each axis is a (px, pct) pair with
+       pct >= 0 winning (css_len2 shape): the x pct
+       resolves against the border-box width, the
+       y pct against its height. Initial 0. */
+    int radx_px[4], radx_pct[4];
+    int rady_px[4], rady_pct[4];
 };
 #define WEB_STYLE_DEPTH 32
 struct web_elen {
@@ -23592,6 +23613,11 @@ struct web_box {
        already resolved into rgba */
     int nshadow;
     struct web_shadow shadow[WEB_SHADOW_MAX];
+    /* CSSRAD-S1: border-radius snapshot, raw
+       (px, pct) pairs - pct resolves against the
+       painted box size, known only at paint */
+    int radx_px[4], radx_pct[4];
+    int rady_px[4], rady_pct[4];
 };
 static struct web_box web_boxes[WEB_BOX_MAX];
 static int g_web_nboxes;
@@ -35445,6 +35471,11 @@ struct web_cssdecl {
        the explicit none */
     int has_shadow, nshadow;
     struct web_shadow shadow[WEB_SHADOW_MAX];
+    /* CSSRAD-S1: per-corner presence, so a longhand
+       and the shorthand cascade corner by corner */
+    int has_rad[4];
+    int radx_px[4], radx_pct[4];
+    int rady_px[4], rady_pct[4];
 };
 #define WEB_MAXRULES 128 /* CSS-S1: 48; CSS-S3: external
                             sheets join the same table */
@@ -39688,6 +39719,143 @@ static int css_shadow_parse(struct web_cssdecl *d,
     d->nshadow = n;
     return 1;
 }
+/* CSSRAD-S1: border-radius parse. The shorthand is
+   1-4 horizontal radii, optionally '/' and 1-4
+   vertical radii (elliptical corners); each list
+   expands TL TR BR BL the CSS way (2: TL/BR and
+   TR/BL, 3: TL, TR/BL, BR). A corner longhand is
+   1-2 values (x, then y; one value is both). A
+   value is an integer px or integer percent
+   (css_len2 - em/fractional fail, stated), never
+   negative; px clamps to 4096, pct to 1000. Any
+   invalid token drops the WHOLE declaration and
+   an earlier cascaded value stands (the CSS
+   rule, as box-shadow). Parsed into temporaries
+   first so a failed shorthand touches nothing. */
+static int css_rad_val(const char *tok, int *px,
+                       int *pct)
+{
+    if (!css_len2(tok, px, pct))
+        return 0;
+    if (*pct >= 0) {
+        if (*pct > 1000)
+            *pct = 1000;
+    } else {
+        if (*px < 0)
+            return 0;
+        if (*px > 4096)
+            *px = 4096;
+    }
+    return 1;
+}
+/* next whitespace/slash token; '/' is its own
+   token whether spaced or attached */
+static int css_rad_tok(const char **qp, char *tok,
+                       int cap)
+{
+    const char *q = *qp;
+    int m = 0;
+    while (*q == ' ' || *q == '\t' || *q == '\n' ||
+           *q == '\r')
+        q++;
+    if (!*q) {
+        *qp = q;
+        return 0;
+    }
+    if (*q == '/') {
+        tok[0] = '/';
+        tok[1] = 0;
+        *qp = q + 1;
+        return 1;
+    }
+    while (*q && *q != ' ' && *q != '\t' &&
+           *q != '\n' && *q != '\r' && *q != '/' &&
+           m < cap - 1)
+        tok[m++] = *q++;
+    tok[m] = 0;
+    *qp = q;
+    return m > 0;
+}
+static void css_rad_expand(const int *px,
+                           const int *pct, int n,
+                           int *opx, int *opct)
+{
+    static const int idx[4][4] = {
+        {0, 0, 0, 0}, {0, 1, 0, 1},
+        {0, 1, 2, 1}, {0, 1, 2, 3}
+    };
+    int i;
+    for (i = 0; i < 4; i++) {
+        opx[i] = px[idx[n - 1][i]];
+        opct[i] = pct[idx[n - 1][i]];
+    }
+}
+static int css_rad_parse(struct web_cssdecl *d,
+                         const char *val)
+{
+    int xpx[4], xpct[4], ypx[4], ypct[4];
+    int nx = 0, ny = 0, slash = 0, i;
+    const char *q = val;
+    char tok[32];
+    while (css_rad_tok(&q, tok, (int)sizeof tok)) {
+        if (s_eq(tok, "/")) {
+            if (slash || nx == 0)
+                return 0;
+            slash = 1;
+            continue;
+        }
+        if (!slash) {
+            if (nx >= 4 ||
+                !css_rad_val(tok, &xpx[nx],
+                             &xpct[nx]))
+                return 0;
+            nx++;
+        } else {
+            if (ny >= 4 ||
+                !css_rad_val(tok, &ypx[ny],
+                             &ypct[ny]))
+                return 0;
+            ny++;
+        }
+    }
+    if (nx == 0 || (slash && ny == 0))
+        return 0;
+    css_rad_expand(xpx, xpct, nx, d->radx_px,
+                   d->radx_pct);
+    if (slash)
+        css_rad_expand(ypx, ypct, ny, d->rady_px,
+                       d->rady_pct);
+    else
+        for (i = 0; i < 4; i++) {
+            d->rady_px[i] = d->radx_px[i];
+            d->rady_pct[i] = d->radx_pct[i];
+        }
+    for (i = 0; i < 4; i++)
+        d->has_rad[i] = 1;
+    return 1;
+}
+static int css_rad_corner_parse(struct web_cssdecl *d,
+                                int corner,
+                                const char *val)
+{
+    int px[2], pct[2], n = 0;
+    const char *q = val;
+    char tok[32];
+    while (css_rad_tok(&q, tok, (int)sizeof tok)) {
+        if (n >= 2 || s_eq(tok, "/") ||
+            !css_rad_val(tok, &px[n], &pct[n]))
+            return 0;
+        n++;
+    }
+    if (n == 0)
+        return 0;
+    d->radx_px[corner] = px[0];
+    d->radx_pct[corner] = pct[0];
+    d->rady_px[corner] = px[n - 1];
+    d->rady_pct[corner] = pct[n - 1];
+    d->has_rad[corner] = 1;
+    return 1;
+}
 static void css_apply_decl(struct web_cssdecl *d,
                            const char *prop, const char *val)
 {
@@ -39752,6 +39920,20 @@ static void css_apply_decl(struct web_cssdecl *d,
                s_eq(prop, "-webkit-box-shadow")) {
         /* CSSSHADOW-S1 */
         css_shadow_parse(d, val);
+    } else if (s_eq(prop, "border-radius") ||
+               s_eq(prop, "-webkit-border-radius")) {
+        /* CSSRAD-S1 */
+        css_rad_parse(d, val);
+    } else if (s_eq(prop, "border-top-left-radius")) {
+        css_rad_corner_parse(d, 0, val);
+    } else if (s_eq(prop, "border-top-right-radius")) {
+        css_rad_corner_parse(d, 1, val);
+    } else if (s_eq(prop,
+                    "border-bottom-right-radius")) {
+        css_rad_corner_parse(d, 2, val);
+    } else if (s_eq(prop,
+                    "border-bottom-left-radius")) {
+        css_rad_corner_parse(d, 3, val);
     } else if (s_eq(prop, "background-color") ||
                s_eq(prop, "background") ||
                s_eq(prop, "background-image")) {
@@ -42427,6 +42609,8 @@ enum {
     CSP_BGCLIP, CSP_BGORIGIN, CSP_BGATTACH,
     /* CSSBG-S3 */
     CSP_SHADOW, /* CSSSHADOW-S1 */
+    CSP_RAD_TL, CSP_RAD_TR, CSP_RAD_BR,
+    CSP_RAD_BL, /* CSSRAD-S1: per corner */
     CSP_N
 };
 /* CSS-S5: the font-size resolution bases for the
@@ -42887,6 +43071,22 @@ static void css_apply(struct web_cstyle *st,
             st->shadow[li] = d->shadow[li];
         specs[CSP_SHADOW] = spec;
     }
+    /* CSSRAD-S1: corners cascade one by one, so a
+       longhand in one rule and the shorthand in
+       another resolve per corner by specificity */
+    {
+        int ci;
+        for (ci = 0; ci < 4; ci++) {
+            if (d->has_rad[ci] &&
+                spec >= specs[CSP_RAD_TL + ci]) {
+                st->radx_px[ci] = d->radx_px[ci];
+                st->radx_pct[ci] = d->radx_pct[ci];
+                st->rady_px[ci] = d->rady_px[ci];
+                st->rady_pct[ci] = d->rady_pct[ci];
+                specs[CSP_RAD_TL + ci] = spec;
+            }
+        }
+    }
 }
 
 /* HOUDINI-S1: var() substitution over declaration text.
@@ -43003,6 +43203,25 @@ static void houd_subst_var(const char *in,
    shared image registry (defined with web_img_register
    below); deduped by resolved URL, node -2 */
 static int web_bg_register(const char *src_raw);
+/* CSSRAD-S1: any nonzero corner radius declared */
+static int css_rad_any_st(const struct web_cstyle *st)
+{
+    int i;
+    for (i = 0; i < 4; i++)
+        if (st->radx_px[i] > 0 || st->radx_pct[i] > 0 ||
+            st->rady_px[i] > 0 || st->rady_pct[i] > 0)
+            return 1;
+    return 0;
+}
+static int css_rad_any_box(const struct web_box *B)
+{
+    int i;
+    for (i = 0; i < 4; i++)
+        if (B->radx_px[i] > 0 || B->radx_pct[i] > 0 ||
+            B->rady_px[i] > 0 || B->rady_pct[i] > 0)
+            return 1;
+    return 0;
+}
 /* HOUDINI-S1: snapshot paint() + custom map into a box */
 static void houd_box_init(struct web_box *B,
                           const struct web_cstyle *st)
@@ -43074,6 +43293,13 @@ static void houd_box_init(struct web_box *B,
                     : st->color == -3 ? 0u
                                       : 0xFF000000u;
         }
+    }
+    /* CSSRAD-S1: radius snapshot, raw pairs */
+    for (i = 0; i < 4; i++) {
+        B->radx_px[i] = st->radx_px[i];
+        B->radx_pct[i] = st->radx_pct[i];
+        B->rady_px[i] = st->rady_px[i];
+        B->rady_pct[i] = st->rady_pct[i];
     }
 }
 
@@ -43237,6 +43463,14 @@ static void web_cascade(const struct sel_ops *ops, int h,
     out->nbgorigin = 0;
     out->nbgattach = 0;
     out->nshadow = 0; /* CSSSHADOW-S1: own only */
+    /* CSSRAD-S1: own only, square by default */
+    {
+        int ci;
+        for (ci = 0; ci < 4; ci++) {
+            out->radx_px[ci] = out->rady_px[ci] = 0;
+            out->radx_pct[ci] = out->rady_pct[ci] = -1;
+        }
+    }
     /* POP-S1: anchor/top-layer fields are own only */
     out->anchor_name[0] = 0;
     out->pos_anchor[0] = 0;
@@ -44776,6 +45010,7 @@ static void web_frame_push(const char *name,
         if ((st->bg >= 0 || bw > 0 || st->pl || st->pr ||
              st->pt || st->pb || fr->hspec >= 0 ||
              st->nbgl > 0 || st->nshadow > 0 ||
+             css_rad_any_st(st) ||
              fr->posidx >= 0) &&
             g_web_nboxes < WEB_BOX_MAX) {
             /* CSS-S6: a positioned element always gets
@@ -57491,6 +57726,95 @@ int dom_computed(int n, const char *prop, char *buf,
                         grad_ser_num(buf, cap, &o, px);
                         grad_ser_add(buf, cap, &o, "px");
                     }
+                }
+            }
+        }
+        return 0;
+    } else if (s_eq(prop, "border-radius") ||
+               s_eq(prop, "border-top-left-radius") ||
+               s_eq(prop, "border-top-right-radius") ||
+               s_eq(prop,
+                      "border-bottom-right-radius") ||
+               s_eq(prop,
+                      "border-bottom-left-radius")) {
+        /* CSSRAD-S1: Chrome's computed shape - the
+           shorthand minimises each axis list (drop
+           BL when it equals TR, then BR when it
+           equals TL, then TR when it equals TL) and
+           appends " / <y list>" only when the axes
+           differ; a longhand is "x" or "x y" */
+        int o = 0, ci, corner = -1;
+        buf[0] = 0;
+        if (s_eq(prop, "border-top-left-radius"))
+            corner = 0;
+        else if (s_eq(prop, "border-top-right-radius"))
+            corner = 1;
+        else if (s_eq(prop,
+                      "border-bottom-right-radius"))
+            corner = 2;
+        else if (s_eq(prop,
+                      "border-bottom-left-radius"))
+            corner = 3;
+        if (corner >= 0) {
+            for (ci = 0; ci < 2; ci++) {
+                int px = ci == 0
+                             ? st.radx_px[corner]
+                             : st.rady_px[corner];
+                int pct = ci == 0
+                              ? st.radx_pct[corner]
+                              : st.rady_pct[corner];
+                if (ci > 0 &&
+                    px == st.radx_px[corner] &&
+                    pct == st.radx_pct[corner])
+                    break;
+                if (ci > 0)
+                    grad_ser_add(buf, cap, &o, " ");
+                grad_ser_num(buf, cap, &o,
+                             pct >= 0 ? pct : px);
+                grad_ser_add(buf, cap, &o,
+                             pct >= 0 ? "%" : "px");
+            }
+            return 0;
+        }
+        {
+            int ax, same = 1;
+            for (ci = 0; ci < 4; ci++)
+                if (st.radx_px[ci] != st.rady_px[ci] ||
+                    st.radx_pct[ci] !=
+                        st.rady_pct[ci])
+                    same = 0;
+            for (ax = 0; ax < (same ? 1 : 2); ax++) {
+                int pxs[4], pcts[4], n = 4;
+                for (ci = 0; ci < 4; ci++) {
+                    pxs[ci] = ax == 0
+                                  ? st.radx_px[ci]
+                                  : st.rady_px[ci];
+                    pcts[ci] = ax == 0
+                                   ? st.radx_pct[ci]
+                                   : st.rady_pct[ci];
+                }
+                if (pxs[3] == pxs[1] &&
+                    pcts[3] == pcts[1])
+                    n = 3;
+                if (n == 3 && pxs[2] == pxs[0] &&
+                    pcts[2] == pcts[0])
+                    n = 2;
+                if (n == 2 && pxs[1] == pxs[0] &&
+                    pcts[1] == pcts[0])
+                    n = 1;
+                if (ax > 0)
+                    grad_ser_add(buf, cap, &o, " / ");
+                for (ci = 0; ci < n; ci++) {
+                    if (ci > 0)
+                        grad_ser_add(buf, cap, &o,
+                                     " ");
+                    grad_ser_num(buf, cap, &o,
+                                 pcts[ci] >= 0
+                                     ? pcts[ci]
+                                     : pxs[ci]);
+                    grad_ser_add(buf, cap, &o,
+                                 pcts[ci] >= 0 ? "%"
+                                               : "px");
                 }
             }
         }
@@ -79065,7 +79389,8 @@ static void fill_rect_op(int x, int y, int w, int h, u32 c,
                          int op)
 {
     int i, j, cov;
-    if (op >= 100 && !g_bg_tmask_on) {
+    if (op >= 100 && !g_bg_tmask_on &&
+        !g_rad_mask_on) {
         fill_rect(x, y, w, h, c);
         return;
     }
@@ -79782,7 +80107,8 @@ static void web_paint_bgimg(struct web_box *B, int li,
                                 ((v & 31) << 3) |
                                     ((v & 31) >> 2));
                         if (B->op >= 100 &&
-                            !g_bg_tmask_on) {
+                            !g_bg_tmask_on &&
+                            !g_rad_mask_on) {
                             if (x >= 0 && x < UI_W &&
                                 y >= 0 && y < UI_H)
                                 fb[y * UI_W + x] = pc;
@@ -80296,6 +80622,162 @@ static int web_shadow_sdf(int px, int py, int rx,
     return dist_fp(ox, oy) +
            ((qx & 255) + (qy & 255)) / 2;
 }
+/* CSSRAD-S1: resolve the box's radii to px for a
+   w x h border box (x pct of w, y pct of h), then
+   the CSS overlap rule: when adjacent radii sum
+   past a side, every radius scales by the smallest
+   side/sum factor. rad[corner][0=x,1=y]. */
+static void web_rad_resolve(const struct web_box *B,
+                            int w, int h,
+                            int rad[4][2])
+{
+    int i, fn = 1, fd = 1;
+    static const int sides[4][3] = {
+        /* corner a, corner b, axis (0 x: vs w) */
+        {0, 1, 0}, {3, 2, 0}, {0, 3, 1}, {1, 2, 1}
+    };
+    for (i = 0; i < 4; i++) {
+        rad[i][0] = B->radx_pct[i] >= 0
+                        ? w * B->radx_pct[i] / 100
+                        : B->radx_px[i];
+        rad[i][1] = B->rady_pct[i] >= 0
+                        ? h * B->rady_pct[i] / 100
+                        : B->rady_px[i];
+        if (rad[i][0] < 0)
+            rad[i][0] = 0;
+        if (rad[i][1] < 0)
+            rad[i][1] = 0;
+    }
+    for (i = 0; i < 4; i++) {
+        int ax = sides[i][2];
+        int sum = rad[sides[i][0]][ax] +
+                  rad[sides[i][1]][ax];
+        int side = ax == 0 ? w : h;
+        if (sum > side && sum > 0 &&
+            (long)side * fd < (long)fn * sum) {
+            fn = side;
+            fd = sum;
+        }
+    }
+    if (fn < fd)
+        for (i = 0; i < 4; i++) {
+            rad[i][0] = rad[i][0] * fn / fd;
+            rad[i][1] = rad[i][1] * fn / fd;
+        }
+}
+/* CSSRAD-S1: inner-box radii - each corner shrinks
+   by the inset on its two sides, floored at 0 (the
+   padding-box radius is the border radius minus
+   the border width; content-box minus border and
+   padding). dx/dy are per-corner insets. */
+static void web_rad_inner(const int rad[4][2],
+                          const int dx[4],
+                          const int dy[4],
+                          int out[4][2])
+{
+    int i;
+    for (i = 0; i < 4; i++) {
+        out[i][0] = rad[i][0] - dx[i];
+        out[i][1] = rad[i][1] - dy[i];
+        if (out[i][0] < 0)
+            out[i][0] = 0;
+        if (out[i][1] < 0)
+            out[i][1] = 0;
+    }
+}
+/* CSSRAD-S1: signed distance (1/256 px, negative
+   inside) to a rounded rect with elliptical
+   corners. Inside a corner square the ellipse
+   distance is approximated by the normalised
+   radius scaled by the smaller semi-axis (sign
+   exact, magnitude approximate - stated; it only
+   drives 1px AA and the shadow blur falloff).
+   Square corners fall back to the rect SDF. */
+static int web_rounded_sdf(int px, int py, int rx,
+                           int ry, int rw, int rh,
+                           const int rad[4][2])
+{
+    int ci = -1, cx = 0, cy = 0;
+    if (rad[0][0] > 0 && rad[0][1] > 0 &&
+        px < rx + rad[0][0] && py < ry + rad[0][1]) {
+        ci = 0;
+        cx = rx + rad[0][0];
+        cy = ry + rad[0][1];
+    } else if (rad[1][0] > 0 && rad[1][1] > 0 &&
+               px >= rx + rw - rad[1][0] &&
+               py < ry + rad[1][1]) {
+        ci = 1;
+        cx = rx + rw - rad[1][0];
+        cy = ry + rad[1][1];
+    } else if (rad[2][0] > 0 && rad[2][1] > 0 &&
+               px >= rx + rw - rad[2][0] &&
+               py >= ry + rh - rad[2][1]) {
+        ci = 2;
+        cx = rx + rw - rad[2][0];
+        cy = ry + rh - rad[2][1];
+    } else if (rad[3][0] > 0 && rad[3][1] > 0 &&
+               px < rx + rad[3][0] &&
+               py >= ry + rh - rad[3][1]) {
+        ci = 3;
+        cx = rx + rad[3][0];
+        cy = ry + rh - rad[3][1];
+    }
+    if (ci < 0)
+        return web_shadow_sdf(px, py, rx, ry, rw, rh);
+    {
+        int ex = rad[ci][0], ey = rad[ci][1];
+        int dx = (px * 256 + 128) - cx * 256;
+        int dy = (py * 256 + 128) - cy * 256;
+        int nx = dx * 1000 / (ex * 256);
+        int ny = dy * 1000 / (ey * 256);
+        int q = (int)isqrt64((u64)((long)nx * nx +
+                                   (long)ny * ny));
+        int mn = ex < ey ? ex : ey;
+        return (q - 1000) * mn * 256 / 1000;
+    }
+}
+static int web_rounded_cov(int px, int py, int rx,
+                           int ry, int rw, int rh,
+                           const int rad[4][2])
+{
+    return clamp_cov(
+        128 - web_rounded_sdf(px, py, rx, ry, rw, rh,
+                              rad));
+}
+/* CSSRAD-S1: build the clip mask for one rounded
+   rect (screen-clipped). With ring set, the mask
+   is the border ring: outer coverage times the
+   complement of the inner (padding-box) coverage,
+   so the border paints as one fill. */
+static void web_rad_mask_build(int x, int y, int w,
+                               int h,
+                               const int rad[4][2],
+                               int ring, int bw)
+{
+    int x0 = x < 0 ? 0 : x;
+    int y0 = y < 0 ? 0 : y;
+    int x1 = x + w > UI_W ? UI_W : x + w;
+    int y1 = y + h > UI_H ? UI_H : y + h;
+    int px, py;
+    int irad[4][2];
+    if (ring) {
+        int d[4] = {bw, bw, bw, bw};
+        web_rad_inner(rad, d, d, irad);
+    }
+    for (py = y0; py < y1; py++)
+        for (px = x0; px < x1; px++) {
+            int cov = web_rounded_cov(px, py, x, y, w,
+                                      h, rad);
+            if (ring) {
+                int icov = web_rounded_cov(
+                    px, py, x + bw, y + bw, w - 2 * bw,
+                    h - 2 * bw, irad);
+                cov = cov * (256 - icov) / 256;
+            }
+            g_rad_mask[py * UI_W + px] =
+                (u8)(cov * 255 / 256);
+        }
+}
 /* CSSSHADOW-S1: paint one pass of the box's shadows
    (inset_pass 0 = outer, under the background; 1 =
    inset, over the background layers, under the
@@ -80314,19 +80796,33 @@ static int web_shadow_sdf(int px, int py, int rx,
    opacity. Vertical paint clips to [cy0,cy1) - the
    browser viewport intersected with any iframe clip
    - and the rect y already carries the iframe
-   scroll shift. Square corners: border-radius is
-   not implemented in this engine yet (stated), so
-   shadows are square like the boxes they follow. */
+   scroll shift. CSSRAD-S1: the shape and both
+   clips follow the border radius (see below). */
 static void web_paint_shadows(struct web_box *B,
                               int bx, int by, int bh,
                               int cy0, int cy1,
                               int inset_pass)
 {
     int li;
+    /* CSSRAD-S1: the shadow shape follows the
+       border radius - outer shape radii grow by
+       spread, the inset hole radii shrink from the
+       padding-box radii by spread, and both clips
+       (outside the border box / inside the padding
+       box) take the rounded coverage. Square boxes
+       keep the exact pre-radius path. */
+    int anyrad = css_rad_any_box(B);
+    int rad[4][2], prad[4][2];
+    if (anyrad) {
+        int d[4] = {B->bw, B->bw, B->bw, B->bw};
+        web_rad_resolve(B, B->w, bh, rad);
+        web_rad_inner(rad, d, d, prad);
+    }
     for (li = B->nshadow - 1; li >= 0; li--) {
         const struct web_shadow *S = &B->shadow[li];
         int a, rx, ry, rw, rh, x0, x1, y0, y1, px, py;
         int pad = S->blur / 2 + 1;
+        int srad[4][2];
         if (S->inset != inset_pass)
             continue;
         a = (int)(S->rgba >> 24);
@@ -80355,6 +80851,25 @@ static void web_paint_shadows(struct web_box *B,
             y0 = ry - pad;
             y1 = ry + rh + pad;
         }
+        if (anyrad) {
+            int ci;
+            for (ci = 0; ci < 4; ci++) {
+                int base = inset_pass ? prad[ci][0]
+                                      : rad[ci][0];
+                int basey = inset_pass ? prad[ci][1]
+                                       : rad[ci][1];
+                srad[ci][0] = inset_pass
+                                  ? base - S->spread
+                                  : base + S->spread;
+                srad[ci][1] = inset_pass
+                                  ? basey - S->spread
+                                  : basey + S->spread;
+                if (srad[ci][0] < 0)
+                    srad[ci][0] = 0;
+                if (srad[ci][1] < 0)
+                    srad[ci][1] = 0;
+            }
+        }
         if (x0 < 0)
             x0 = 0;
         if (x1 > UI_W)
@@ -80366,7 +80881,7 @@ static void web_paint_shadows(struct web_box *B,
         for (py = y0; py < y1; py++) {
             for (px = x0; px < x1; px++) {
                 int sdf, cov;
-                if (!inset_pass &&
+                if (!inset_pass && !anyrad &&
                     px >= bx && px < bx + B->w &&
                     py >= by && py < by + bh)
                     continue; /* clipped out of the
@@ -80376,8 +80891,13 @@ static void web_paint_shadows(struct web_box *B,
                        whole padding box is shadow */
                     cov = 256;
                 } else {
-                    sdf = web_shadow_sdf(px, py, rx,
-                                         ry, rw, rh);
+                    sdf = anyrad
+                              ? web_rounded_sdf(
+                                    px, py, rx, ry, rw,
+                                    rh, srad)
+                              : web_shadow_sdf(px, py,
+                                               rx, ry,
+                                               rw, rh);
                     if (S->blur <= 0) {
                         cov = inset_pass
                                   ? (sdf > 0 ? 256 : 0)
@@ -80395,6 +80915,30 @@ static void web_paint_shadows(struct web_box *B,
                     continue;
                 if (cov > 256)
                     cov = 256;
+                if (anyrad) {
+                    /* CSSRAD-S1: rounded clips -
+                       outer shadows show in the
+                       corner cutouts, inset shadows
+                       stay inside the padding curve */
+                    if (inset_pass)
+                        cov = cov *
+                              web_rounded_cov(
+                                  px, py, bx + B->bw,
+                                  by + B->bw,
+                                  B->w - 2 * B->bw,
+                                  bh - 2 * B->bw,
+                                  prad) /
+                              256;
+                    else
+                        cov = cov *
+                              (256 -
+                               web_rounded_cov(
+                                   px, py, bx, by,
+                                   B->w, bh, rad)) /
+                              256;
+                    if (cov <= 0)
+                        continue;
+                }
                 cov = cov * a / 255 * B->op / 100;
                 if (cov > 0)
                     blend_px(px, py,
@@ -80402,6 +80946,47 @@ static void web_paint_shadows(struct web_box *B,
             }
         }
     }
+}
+/* CSSRAD-S1: arm the radius clip mask for one
+   background-clip box (0 border, 1 padding,
+   2 content, 3 text = border box under the glyph
+   mask): inner boxes take the shrunken radii.
+   Returns 1 when the mask is on (caller turns it
+   off after painting); square boxes paint as
+   before with no mask at all. */
+static int web_rad_clip_mask(struct web_box *B,
+                             int bx, int oby, int obh,
+                             int clipkind,
+                             int rects[3][4])
+{
+    int rad[4][2], irad[4][2];
+    int *cr;
+    if (!css_rad_any_box(B))
+        return 0;
+    web_rad_resolve(B, B->w, obh, rad);
+    cr = rects[clipkind == 3 ? 0 : clipkind];
+    if (clipkind == 1) {
+        int d[4] = {B->bw, B->bw, B->bw, B->bw};
+        web_rad_inner(rad, d, d, irad);
+    } else if (clipkind == 2) {
+        int dx[4] = {B->bw + B->bgpl, B->bw + B->bgpr,
+                     B->bw + B->bgpr, B->bw + B->bgpl};
+        int dy[4] = {B->bw + B->bgpt, B->bw + B->bgpt,
+                     B->bw + B->bgpb, B->bw + B->bgpb};
+        web_rad_inner(rad, dx, dy, irad);
+    } else {
+        int ci;
+        for (ci = 0; ci < 4; ci++) {
+            irad[ci][0] = rad[ci][0];
+            irad[ci][1] = rad[ci][1];
+        }
+    }
+    (void)bx;
+    (void)oby;
+    web_rad_mask_build(cr[0], cr[1], cr[2], cr[3],
+                       irad, 0, 0);
+    g_rad_mask_on = 1;
+    return 1;
 }
 static void web_paint_box_rec(struct web_box *B)
 {
@@ -80483,10 +81068,14 @@ static void web_paint_box_rec(struct web_box *B)
             }
             if (cc == 3)
                 g_bg_tmask_on = 1;
+            /* CSSRAD-S1: colour clips to the curve */
+            web_rad_clip_mask(B, bx, oby, obh, cc,
+                              rects);
             if (fy1 > fy0)
                 fill_rect_op(cr[0], fy0, cr[2],
                              fy1 - fy0, (u32)B->bg,
                              B->op);
+            g_rad_mask_on = 0;
             g_bg_tmask_on = 0;
         }
         /* CSSBG-S2: first layer on top, so paint
@@ -80519,6 +81108,10 @@ static void web_paint_box_rec(struct web_box *B)
             }
             if (B->bgclip[li] == 3)
                 g_bg_tmask_on = 1;
+            /* CSSRAD-S1: layer clips to the curve
+               of its own clip box */
+            web_rad_clip_mask(B, bx, oby, obh,
+                              B->bgclip[li], rects);
             if (B->bgkind[li] == 1)
                 web_paint_bgimg(B, li, ox, oy, ow, oh,
                                 cr[0], cr[1], cr[2],
@@ -80533,6 +81126,7 @@ static void web_paint_box_rec(struct web_box *B)
                                      cr[1], cr[2],
                                      cr[3], by,
                                      by + bh);
+            g_rad_mask_on = 0;
             g_bg_tmask_on = 0;
         }
     }
@@ -80543,12 +81137,28 @@ static void web_paint_box_rec(struct web_box *B)
                           sh_cy0, sh_cy1, 1);
     if (B->bw > 0 && B->bc >= 0) {
         u32 bc = (u32)B->bc;
-        fill_rect_op(bx, by, B->w, B->bw, bc, B->op);
-        fill_rect_op(bx, by + bh - B->bw, B->w, B->bw, bc,
-                     B->op);
-        fill_rect_op(bx, by, B->bw, bh, bc, B->op);
-        fill_rect_op(bx + B->w - B->bw, by, B->bw, bh, bc,
-                     B->op);
+        if (css_rad_any_box(B)) {
+            /* CSSRAD-S1: the border is the ring
+               between the outer curve and the
+               padding-box curve, one masked fill
+               (the four strips would leave the
+               diagonal of each corner unpainted) */
+            int rad[4][2];
+            web_rad_resolve(B, B->w, obh, rad);
+            web_rad_mask_build(bx, oby, B->w, obh,
+                               rad, 1, B->bw);
+            g_rad_mask_on = 1;
+            fill_rect_op(bx, by, B->w, bh, bc, B->op);
+            g_rad_mask_on = 0;
+        } else {
+            fill_rect_op(bx, by, B->w, B->bw, bc,
+                         B->op);
+            fill_rect_op(bx, by + bh - B->bw, B->w,
+                         B->bw, bc, B->op);
+            fill_rect_op(bx, by, B->bw, bh, bc, B->op);
+            fill_rect_op(bx + B->w - B->bw, by, B->bw,
+                         bh, bc, B->op);
+        }
     }
 }
 
@@ -88935,6 +89545,12 @@ pwa_page_area:
                                      li2 < B->nshadow; li2++)
                                     if (B->shadow[li2].inset)
                                         clipset = 1;
+                                /* CSSRAD-S1: a rounded
+                                   background must not be
+                                   repainted as a square
+                                   line rect */
+                                if (css_rad_any_box(B))
+                                    clipset = 1;
                                 if (clipset ||
                                     (L->bg_op < 100 &&
                                      B->op == L->bg_op))

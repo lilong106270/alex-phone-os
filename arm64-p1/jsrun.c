@@ -2692,6 +2692,16 @@ JS_CS_GETTER(background_attachment,
              "background-attachment")
 /* CSSSHADOW-S1 */
 JS_CS_GETTER(box_shadow, "box-shadow")
+/* CSSRAD-S1 */
+JS_CS_GETTER(border_radius, "border-radius")
+JS_CS_GETTER(border_top_left_radius,
+             "border-top-left-radius")
+JS_CS_GETTER(border_top_right_radius,
+             "border-top-right-radius")
+JS_CS_GETTER(border_bottom_right_radius,
+             "border-bottom-right-radius")
+JS_CS_GETTER(border_bottom_left_radius,
+             "border-bottom-left-radius")
 
 static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("color", js_cs_color_get, js_noop_set),
@@ -2795,6 +2805,22 @@ static const JSCFunctionListEntry js_cs_proto_funcs[] = {
                    js_noop_set),
     /* CSSSHADOW-S1 */
     JS_CGETSET_DEF("boxShadow", js_cs_box_shadow_get,
+                   js_noop_set),
+    /* CSSRAD-S1 */
+    JS_CGETSET_DEF("borderRadius",
+                   js_cs_border_radius_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("borderTopLeftRadius",
+                   js_cs_border_top_left_radius_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("borderTopRightRadius",
+                   js_cs_border_top_right_radius_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("borderBottomRightRadius",
+                   js_cs_border_bottom_right_radius_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("borderBottomLeftRadius",
+                   js_cs_border_bottom_left_radius_get,
                    js_noop_set),
     JS_CFUNC_DEF("getPropertyValue", 1, js_cs_getprop),
 };
@@ -11532,6 +11558,16 @@ JS_ST_PAIR(position_anchor, "position-anchor")
 JS_ST_PAIR(touch_action, "touch-action")
 JS_ST_PAIR(background_image, "background-image") /* CSSBG-S1 */
 JS_ST_PAIR(box_shadow, "box-shadow") /* CSSSHADOW-S1 */
+/* CSSRAD-S1 */
+JS_ST_PAIR(border_radius, "border-radius")
+JS_ST_PAIR(border_top_left_radius,
+           "border-top-left-radius")
+JS_ST_PAIR(border_top_right_radius,
+           "border-top-right-radius")
+JS_ST_PAIR(border_bottom_right_radius,
+           "border-bottom-right-radius")
+JS_ST_PAIR(border_bottom_left_radius,
+           "border-bottom-left-radius")
 
 static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("display", js_st_display_get,
@@ -11630,6 +11666,22 @@ static const JSCFunctionListEntry js_st_proto_funcs[] = {
     /* CSSSHADOW-S1 */
     JS_CGETSET_DEF("boxShadow", js_st_box_shadow_get,
                    js_st_box_shadow_set),
+    /* CSSRAD-S1 */
+    JS_CGETSET_DEF("borderRadius",
+                   js_st_border_radius_get,
+                   js_st_border_radius_set),
+    JS_CGETSET_DEF("borderTopLeftRadius",
+                   js_st_border_top_left_radius_get,
+                   js_st_border_top_left_radius_set),
+    JS_CGETSET_DEF("borderTopRightRadius",
+                   js_st_border_top_right_radius_get,
+                   js_st_border_top_right_radius_set),
+    JS_CGETSET_DEF("borderBottomRightRadius",
+                   js_st_border_bottom_right_radius_get,
+                   js_st_border_bottom_right_radius_set),
+    JS_CGETSET_DEF("borderBottomLeftRadius",
+                   js_st_border_bottom_left_radius_get,
+                   js_st_border_bottom_left_radius_set),
     /* HOUDINI-S1 */
     JS_CFUNC_DEF("setProperty", 2, js_st_set_property),
     JS_CFUNC_DEF("getPropertyValue", 1,
