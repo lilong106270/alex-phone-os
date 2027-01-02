@@ -4821,3 +4821,73 @@ gradient（恒满边框盒）；paint() 与 gradient
 不取（引擎既有形态）；tls_root_ca.h 既有修改
 未纳入。
 **浏览器面：CSS gradient 背景层销账。**
+
+## CSSGRAD-S2: CSS conic-gradient 背景层
+
+CSSGRAD-S1 明标残余「conic-gradient 未做」销账。
+ui.c 沿用 S1 架构（CSP_BGIMG 槽、web_box 快照、
+边框盒绘制、computed 序列化）加 conic-gradient/
+repeating-conic-gradient（kind 5/6，复用 ang 作
+from 角、cx/cy_pct 作中心）：background-image 与
+background 简写解析；from <angle>（deg/turn/rad/
+grad，缺省 0deg 在顶部、顺时针）、at 位置（关键
+字/%，px 中心忽略明标，from/at 顺序皆收）；stops
+最多 8 个，% 及角度位置（deg/turn/rad/grad 存
+permille 一圈）、双位置展开、缺省 CSS 分布、单调
+钳制；与 url/linear/radial 同槽互斥（后声明胜、
+none/纯色简写清层；同值多层取首层——conic 首层
+压 url/linear、url/linear 首层压 conic 均有腿，
+多层真叠加仍未做）；own only 不继承，动态 style
+经 relayout 生效、无抓取（CSP img-src 不适用）。
+绘制：整数 CORDIC atan2 求像素角（0=顶部顺时针，
+中心像素读 0、角度误差 <1° 明标）、减 from 角、
+repeating 按首尾 span 平铺，premultiplied-alpha
+插值后按 opacity 混合，位于 background-color
+之上、paint()/边框/内容之下。getComputedStyle
+序列化 `conic-gradient(from Xdeg at CX% CY%, ...)`
+stops 以 deg（permille 量化，如 30deg→29.88deg
+明标），el.style 读回原始声明。
+
+验证：BUILD_UI rc=0，Image 43,616,328 B，MD5
+`976cdbe8cf9bc551acb1be944e9cc071`（门禁后重建
+一致）。dynload 模式 rc=0：既有二十页照旧 +
+cssconic 两页 25 腿（四象限双位置精确序列化/
+from+at/% 缺省分布/单调钳制/repeating/at 关键
+字/简写/alpha/turn 单位/url↔conic 互斥/none 与
+纯色简写清层/多层首层四形/动态 setProperty 全
+循环 + CSP img-src 'none' 下 conic/repeating/
+动态照算照绘、url 挡）+ 四象限像素方向断言
+（右上红/右下蓝/左下黄/左上品红，0deg 顶部
+顺时针）+ 81 wire 检查（cssconic 6 条：被覆盖
+url 与多层 url 与 CSP url 无 wire、url 夺槽
+parser+首层+动态抓取），二十二页绿盒。截图
+目检：四象限、from90 偏心、repeating 风车、
+alpha 蓝底渐红、互斥/清层空盒、多层 linear/
+url 首层、动态品红青风车；CSP 页 conic 有绘、
+被挡 url 空盒。环境插曲如实记：首跑 dynload
+中途 VM 重启丢工具链，清华源整行换源恢复对版
+QEMU 8.2.2/gcc 13.3.0/dtc 1.7.0（另补 ipxe-qemu）
+并还原源行；复跑两轮既有页瞬断（dynload4-dyn/
+dynload3-dyn status=-1）第三轮整过；无 QEMU
+残留。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`（16,520 B）、
+run-shell 与 logs/s8-full-serial.log diff 零、
+font MD5 `ce9d3ff55674695d9c436a55e7111f0c`。
+验证视频 hidden_files/videos/cssgrad-s2.mp4
+（8 帧 8.0 s，540×1200 h264，脚本
+record_cssgrad_s2.py 同目录；末帧目检 CSSCONIC
+CSP 绿盒+四腿 ok+done=ok，四象限/repeating
+黄绿风车/动态橙紫、被挡 url 空盒）。
+
+**残余明标**：单层（多层取首层，真叠加未做）；
+stop 位置 permille 量化（30deg 序列化 29.88deg）、
+CORDIC 角度误差 <1°、中心 px 位置忽略、超 8 stop
+截断、color hint 忽略、from/at 畸形前导宽容接受；
+background-size/position/repeat 不作用于 gradient
+（恒满边框盒）；paint() 与 gradient 未同槽互斥
+（gradient 在 paint() 下绘制）；表格单元格/浮动
+块/行内无路径（同 CSSBG）；声明值 256B cap、
+简写带空格 rgb() 颜色 token 不取（引擎既有
+形态）；S1 残余（magic-corner、radial size 关键
+字忽略等）照旧；tls_root_ca.h 既有修改未纳入。
+**浏览器面：CSS conic gradient 背景层销账。**

@@ -54920,6 +54920,12 @@ def main_dynload():
     dynamic setProperty cycle. /cssgrad-csp.html
     (img-src 'none'): gradients compute/paint with
     zero fetch (CSP img-src N/A), url() blocked.
+    /cssconic.html: conic/repeating-conic from/at,
+    deg+% stops, double position, monotonic clamp,
+    shorthand, alpha, turn units, url<->conic mutex,
+    multi-layer first-layer wins, dynamic cycle.
+    /cssconic-csp.html (img-src 'none'): conic
+    computes/paints zero-fetch, url() blocked.
     Wire: WEBTEST DYN lines (mode/dest/origin/host);
     blocked/inert/unselected targets must have no
     wire hit.
@@ -55198,6 +55204,37 @@ def main_dynload():
                      "left=red right=blue")
         page("127.0.0.1:8130/cssgrad-csp.html",
              "CSSGRAD CSP", "parallel-cssgrad-csp")
+        # CSSGRAD-S2: conic gradient background layer
+        page("127.0.0.1:8130/cssconic.html",
+             "CSSCONIC Fixture", "parallel-cssconic-page")
+        # CSSGRAD-S2 paint direction: k1 is a hard-stop
+        # quadrant conic (red 0-90, blue 90-180, yellow
+        # 180-270, magenta 270-360), so 0deg at top +
+        # clockwise puts red top-right, blue
+        # bottom-right, yellow bottom-left, magenta
+        # top-left; a rotated/mirrored angle fails this
+        _c = _Im.open(os.path.join(
+            RESULTS, "parallel-cssconic-page.png")
+        ).convert("RGB")
+        _tr = _c.getpixel((280, 642))
+        _br = _c.getpixel((280, 742))
+        _bl = _c.getpixel((120, 742))
+        _tl = _c.getpixel((120, 642))
+        if not (_tr[0] > 150 and _tr[1] < 100 and
+                _tr[2] < 100 and
+                _br[2] > 150 and _br[0] < 100 and
+                _bl[0] > 150 and _bl[1] > 150 and
+                _bl[2] < 100 and
+                _tl[0] > 150 and _tl[2] > 150 and
+                _tl[1] < 100):
+            raise RuntimeError(
+                f"cssconic quadrant paint wrong: "
+                f"tr={_tr} br={_br} bl={_bl} tl={_tl}")
+        steps.append("cssconic quadrant paint "
+                     "tr=red br=blue bl=yellow "
+                     "tl=magenta (0deg top, clockwise)")
+        page("127.0.0.1:8130/cssconic-csp.html",
+             "CSSCONIC CSP", "parallel-cssconic-csp")
 
         time.sleep(1)
         try:
@@ -55518,6 +55555,24 @@ def main_dynload():
              has("/dyn-bg-graddyn.png", dest="image")),
             ("cssgrad csp url blocked, grad no wire",
              absent("/dyn-bg-gradcsp.png")),
+            # CSSGRAD-S2 wire legs: conic fetches
+            # nothing; url() taking/holding the slot
+            # (parser, first layer, dynamic) fetches
+            ("cssconic overridden url no wire",
+             absent("/dyn-bg-conicwire1.png")),
+            ("cssconic url-over-conic fetched",
+             has("/dyn-bg-conicswap.png", dest="image",
+                 mode="no-cors", origin="-",
+                 host="127.0.0.1:8130")),
+            ("cssconic dyn url fetched",
+             has("/dyn-bg-conicdyn.png", dest="image")),
+            ("cssconic layer url no wire",
+             absent("/dyn-bg-coniclayer.png")),
+            ("cssconic url-first-layer fetched",
+             has("/dyn-bg-conicfirst.png",
+                 dest="image")),
+            ("cssconic csp url blocked, conic no wire",
+             absent("/dyn-bg-coniccsp.png")),
         ]
         wire_fails = []
         if not recs:
