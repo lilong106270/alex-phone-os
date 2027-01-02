@@ -23202,11 +23202,16 @@ struct web_cstyle {
     int ta;
     /* CSSBG-S1/S2: background layers, own only
        (never inherited), nbgl 0 = none.
-       bgrep 0 repeat 1 no-repeat 2 repeat-x
-       3 repeat-y; bgsize 0 auto 1 cover 2 contain
-       3 explicit (bgsw/bgsh px, -1 = auto axis);
-       bgpos pct -1 = px offset in bgpos*_px. The
-       three longhand lists cycle over the layers. */
+       bgrep two-axis (CSSBG-S4): xmode + 4*ymode,
+       mode 0 repeat 1 no-repeat 2 space 3 round
+       (repeat 0, no-repeat 5, repeat-x 4,
+       repeat-y 1); bgsize 0 auto 1 cover
+       2 contain 3 explicit (bgsw/bgsh px, -1 =
+       auto axis); bgpos pct -1 = px offset in
+       bgpos*_px, pct >= 0 adds bgpos*_px as a
+       correction (edge offsets: right 10px is
+       pct 100, px -10). The three
+       longhand lists cycle over the layers. */
     int nbgl;
     struct web_bglayer bgl[WEB_BG_MAXLAYER];
     int nbgrep, bgrep[WEB_BG_MAXLAYER];
@@ -38344,7 +38349,8 @@ static int css_bg_split(const char *val, char *segs,
     while (val[i] && n < WEB_BG_MAXLAYER) {
         int depth = 0, o = 0;
         char quote = 0;
-        while (val[i] == ' ' || val[i] == '\t')
+        while (val[i] == ' ' || val[i] == '\t' ||
+               val[i] == '\n' || val[i] == '\r')
             i++;
         while (val[i]) {
             char ch = val[i];
@@ -38364,7 +38370,9 @@ static int css_bg_split(const char *val, char *segs,
             i++;
         }
         while (o > 0 && (segs[n * cap + o - 1] == ' ' ||
-                         segs[n * cap + o - 1] == '\t'))
+                         segs[n * cap + o - 1] == '\t' ||
+                         segs[n * cap + o - 1] == '\n' ||
+                         segs[n * cap + o - 1] == '\r'))
             o--;
         segs[n * cap + o] = 0;
         if (o > 0)
@@ -38376,80 +38384,124 @@ static int css_bg_split(const char *val, char *segs,
     }
     return n;
 }
-/* one position token stream: keywords + lengths,
-   into list entry idx */
+/* CSSBG-S4: one <position> token stream into
+   list entry idx. Keywords left/right/top/bottom/
+   center plus length/% tokens, in the one, two,
+   three and four value forms: an edge keyword
+   followed by a length with another keyword in
+   the stream takes it as an offset from that
+   edge (right 10px bottom 20px, left top 10px);
+   otherwise lengths/center fill the unset axes
+   x then y (left 10px = x left, y 10px; 10px
+   top = x 10px, y top), and a lone component
+   centres the other axis. Storage: pct >= 0
+   with px as an additive correction, pct -1 =
+   px only. A % edge offset is stored as a pct
+   shift (right 10% -> 90%): the spec offset is
+   relative to the positioning area, the stored
+   pct resolves against free space - stated
+   approximation; px edge offsets are exact. */
 static void css_bg_pos_one(struct web_cssdecl *d, int idx,
                            const char *val)
 {
+    /* token kinds: 0 left 1 right 2 top 3 bottom
+       4 center 5 length (px/pct as css_bg_len) */
+    int kind[6], tpx[6], tpct[6], nt = 0, i;
+    int xset = 0, yset = 0, has_kw = 0;
     const char *q = val;
-    int axis = 0; /* next length fills x, then y */
     d->bgposx_pct[idx] = 0; d->bgposx_px[idx] = 0;
     d->bgposy_pct[idx] = 0; d->bgposy_px[idx] = 0;
-    /* CSSBG-S2: a lone position keyword centres
-       the other axis (center = 50% 50%) */
-    if (s_eq(val, "center")) {
-        d->bgposx_pct[idx] = 50;
-        d->bgposy_pct[idx] = 50;
-        return;
-    }
-    if (s_eq(val, "left") || s_eq(val, "right")) {
-        d->bgposx_pct[idx] = s_eq(val, "right") ? 100 : 0;
-        d->bgposy_pct[idx] = 50;
-        return;
-    }
-    if (s_eq(val, "top") || s_eq(val, "bottom")) {
-        d->bgposx_pct[idx] = 50;
-        d->bgposy_pct[idx] = s_eq(val, "bottom") ? 100 : 0;
-        return;
-    }
-    while (*q) {
+    while (*q && nt < 6) {
         char tok[24];
         int n = 0;
-        while (*q == ' ' || *q == '\t' || *q == ',')
+        while (*q == ' ' || *q == '\t' ||
+               *q == '\n' || *q == '\r' ||
+               *q == ',')
             q++;
         if (!*q)
             break;
-        if ((*q >= '0' && *q <= '9') || *q == '-') {
+        if ((*q >= '0' && *q <= '9') ||
+            (*q == '-' && q[1] >= '0' && q[1] <= '9')) {
             int px, pct;
             if (!css_bg_len(&q, &px, &pct))
                 break;
-            if (axis == 0) {
-                d->bgposx_px[idx] = px;
-                d->bgposx_pct[idx] = pct;
-            } else {
-                d->bgposy_px[idx] = px;
-                d->bgposy_pct[idx] = pct;
-            }
-            axis++;
+            kind[nt] = 5; tpx[nt] = px; tpct[nt] = pct;
+            nt++;
             continue;
         }
-        while (*q && *q != ' ' && *q != ',' &&
+        while (*q && *q != ' ' && *q != '\t' &&
+               *q != '\n' && *q != '\r' &&
+               *q != ',' &&
                n < (int)sizeof tok - 1)
             tok[n++] = *q++;
         tok[n] = 0;
-        if (s_eq(tok, "left")) {
-            d->bgposx_pct[idx] = 0;
-            d->bgposx_px[idx] = 0; axis = 1;
-        } else if (s_eq(tok, "right")) {
-            d->bgposx_pct[idx] = 100;
-            d->bgposx_px[idx] = 0;
-            axis = 1;
-        } else if (s_eq(tok, "top")) {
-            d->bgposy_pct[idx] = 0;
-            d->bgposy_px[idx] = 0;
-        } else if (s_eq(tok, "bottom")) {
-            d->bgposy_pct[idx] = 100;
-            d->bgposy_px[idx] = 0;
-        } else if (s_eq(tok, "center")) {
-            if (axis == 0) {
+        if (s_eq(tok, "left")) kind[nt] = 0;
+        else if (s_eq(tok, "right")) kind[nt] = 1;
+        else if (s_eq(tok, "top")) kind[nt] = 2;
+        else if (s_eq(tok, "bottom")) kind[nt] = 3;
+        else if (s_eq(tok, "center")) kind[nt] = 4;
+        else continue;
+        tpx[nt] = 0; tpct[nt] = -1;
+        nt++;
+    }
+    for (i = 0; i < nt; i++)
+        if (kind[i] < 5)
+            has_kw = 1;
+    for (i = 0; i < nt; i++) {
+        int k = kind[i];
+        if (k <= 3) {
+            /* edge keyword, maybe with offset */
+            int axis = k <= 1 ? 0 : 1;
+            int base = (k == 1 || k == 3) ? 100 : 0;
+            int sign = base ? -1 : 1;
+            int *ppct = axis ? &d->bgposy_pct[idx]
+                             : &d->bgposx_pct[idx];
+            int *ppx = axis ? &d->bgposy_px[idx]
+                            : &d->bgposx_px[idx];
+            *ppct = base;
+            *ppx = 0;
+            if (axis) yset = 1; else xset = 1;
+            /* offset form only when another keyword
+               shares the stream (three/four value);
+               a bare "left 10px" is the two-value
+               form and the length is the y axis */
+            if (i + 1 < nt && kind[i + 1] == 5 &&
+                nt >= 3 && has_kw) {
+                i++;
+                if (tpct[i] >= 0)
+                    *ppct = base + sign * tpct[i];
+                else
+                    *ppx = sign * tpx[i];
+            }
+        } else if (k == 4) {
+            if (!xset) {
                 d->bgposx_pct[idx] = 50;
                 d->bgposx_px[idx] = 0;
-                axis = 1;
-            } else {
+                xset = 1;
+            } else if (!yset) {
                 d->bgposy_pct[idx] = 50;
                 d->bgposy_px[idx] = 0;
+                yset = 1;
+            }
+        } else {
+            if (!xset) {
+                d->bgposx_pct[idx] = tpct[i];
+                d->bgposx_px[idx] = tpx[i];
+                xset = 1;
+            } else if (!yset) {
+                d->bgposy_pct[idx] = tpct[i];
+                d->bgposy_px[idx] = tpx[i];
+                yset = 1;
             }
         }
+    }
+    /* a lone component centres the other axis */
+    if (xset && !yset) {
+        d->bgposy_pct[idx] = 50;
+        d->bgposy_px[idx] = 0;
+    } else if (yset && !xset) {
+        d->bgposx_pct[idx] = 50;
+        d->bgposx_px[idx] = 0;
     }
 }
 static void css_bg_pos_parse(struct web_cssdecl *d,
@@ -38476,7 +38528,9 @@ static void css_bg_size_one(struct web_cssdecl *d,
     if (s_eq(val, "auto"))
         return;
     while (*q) {
-        while (*q == ' ' || *q == '\t' || *q == ',')
+        while (*q == ' ' || *q == '\t' ||
+               *q == '\n' || *q == '\r' ||
+               *q == ',')
             q++;
         if (!*q)
             break;
@@ -38513,17 +38567,85 @@ static void css_bg_size_parse(struct web_cssdecl *d,
     for (i = 0; i < d->nbgsize; i++)
         css_bg_size_one(d, i, n > 0 ? segs[i] : val);
 }
-static int css_bg_repeat_val(const char *val)
+/* CSSBG-S4: background-repeat two-axis value:
+   xmode + 4*ymode, mode 0 repeat 1 no-repeat
+   2 space 3 round. repeat-x = repeat no-repeat
+   (4), repeat-y = no-repeat repeat (1). */
+static int css_bg_repeat_mode(const char *val)
 {
-    if (s_eq(val, "no-repeat"))
-        return 1;
-    if (s_eq(val, "repeat-x"))
-        return 2;
-    if (s_eq(val, "repeat-y"))
-        return 3;
     if (s_eq(val, "repeat"))
         return 0;
+    if (s_eq(val, "no-repeat"))
+        return 1;
+    if (s_eq(val, "space"))
+        return 2;
+    if (s_eq(val, "round"))
+        return 3;
     return -1;
+}
+/* one shorthand token: a mode keyword is kept
+   per-axis by the caller; repeat-x/y carry the
+   whole value. Returns the encoded value for a
+   single token, -1 when not a repeat token. */
+static int css_bg_repeat_val(const char *val)
+{
+    int m = css_bg_repeat_mode(val);
+    if (m >= 0)
+        return m + 4 * m;
+    if (s_eq(val, "repeat-x"))
+        return 4;
+    if (s_eq(val, "repeat-y"))
+        return 1;
+    return -1;
+}
+/* one comma segment: one token (mode = both
+   axes, or repeat-x/y) or two mode tokens
+   (x then y; repeat-x/y only alone). Returns 1
+   and the encoded value when valid. */
+static int css_bg_repeat_seg(const char *seg, int *out)
+{
+    char tok[2][24];
+    int nt = 0;
+    const char *q = seg;
+    while (*q && nt < 3) {
+        int n = 0;
+        while (*q == ' ' || *q == '\t' ||
+               *q == '\n' || *q == '\r')
+            q++;
+        if (!*q)
+            break;
+        if (nt < 2) {
+            while (*q && *q != ' ' && *q != '\t' &&
+                   *q != '\n' && *q != '\r' &&
+                   n < (int)sizeof tok[0] - 1)
+                tok[nt][n++] = *q++;
+            tok[nt][n] = 0;
+            while (*q && *q != ' ' && *q != '\t' &&
+                       *q != '\n' && *q != '\r')
+                q++;
+        } else {
+            while (*q && *q != ' ' && *q != '\t' &&
+                       *q != '\n' && *q != '\r')
+                q++;
+        }
+        nt++;
+    }
+    if (nt == 1) {
+        int r = css_bg_repeat_val(tok[0]);
+        if (r < 0)
+            return 0;
+        *out = r;
+        return 1;
+    }
+    if (nt == 2) {
+        int mx = css_bg_repeat_mode(tok[0]);
+        int my = css_bg_repeat_mode(tok[1]);
+        if (mx < 0 || my < 0)
+            return 0;
+        *out = mx + 4 * my;
+        return 1;
+    }
+    return 0;
 }
 static void css_bg_repeat_parse(struct web_cssdecl *d,
                                 const char *val)
@@ -38532,20 +38654,15 @@ static void css_bg_repeat_parse(struct web_cssdecl *d,
     int i, n = css_bg_split(val, &segs[0][0], 48);
     int any = 0;
     for (i = 0; i < n; i++) {
-        /* two-value form "repeat no-repeat" stated
-           subset: first token wins */
-        char tok[24];
-        int m = 0, r;
-        while (segs[i][m] && segs[i][m] != ' ' &&
-               m < (int)sizeof tok - 1) {
-            tok[m] = segs[i][m];
-            m++;
-        }
-        tok[m] = 0;
-        r = css_bg_repeat_val(tok);
-        d->bgrep[i] = r >= 0 ? r : 0;
-        if (r >= 0)
+        int r;
+        /* an invalid segment takes the initial
+           repeat (stated, as the keyword lists);
+           a list with no valid segment is dropped */
+        if (css_bg_repeat_seg(segs[i], &r)) {
+            d->bgrep[i] = r;
             any = 1;
+        } else
+            d->bgrep[i] = 0;
     }
     if (any) {
         d->has_bgrep = 1;
@@ -39158,8 +39275,10 @@ static int css_grad_parse(const char *val,
    first image token wins a segment, stated). The
    shorthand also resets the repeat/size/position
    lists to per-layer defaults, then takes repeat
-   keywords, position keywords and a
-   <position>/<size> slash token per segment, and
+   keywords (CSSBG-S4: two-axis), position
+   keywords and lengths, and a <position>/<size>
+   slash (joined or standalone, size one or two
+   axes) per segment, and
    a colour token on the final segment only (the
    CSS rule). Returns 1 when at least one segment
    carried an image token. */
@@ -39227,6 +39346,21 @@ static int css_bg_layers_parse(struct web_cssdecl *d,
     for (i = 0; i < n; i++) {
         const char *q = segs[i];
         int nbox = 0;
+        /* CSSBG-S4: position tokens collect in
+           order (keywords and lengths mixed) and
+           parse once at the segment end; repeat
+           takes up to two mode tokens (x then y,
+           repeat-x/y the whole value); after the
+           slash up to two size tokens. A colour
+           with spaces (rgb(...)) is a function
+           group and still not taken (stated). */
+        char posbuf[96];
+        int poslen = 0;
+        char sizebuf[48];
+        int sizelen = 0, nsize = 0, slash = 0;
+        int repmode[2], nrep = 0, repwhole = -1;
+        posbuf[0] = 0;
+        sizebuf[0] = 0;
         d->bgrep[i] = 0;
         d->bgsize[i] = 0;
         d->bgsw[i] = d->bgsh[i] = -1;
@@ -39267,28 +39401,83 @@ static int css_bg_layers_parse(struct web_cssdecl *d,
                    m < (int)sizeof tok - 1)
                 tok[m++] = *q++;
             tok[m] = 0;
-            /* <position>/<size> slash token */
+            /* <position>/<size>: the slash may join
+               the last position token, stand alone
+               ("center / cover"), or open the size
+               ("/cover" after a position token);
+               the size may then take a second axis
+               token ("center/100px 50px") */
             {
                 int sl = -1, j;
                 for (j = 0; tok[j]; j++)
                     if (tok[j] == '/')
                         sl = j;
-                if (sl > 0) {
-                    char left[32];
-                    int lm = sl < 31 ? sl : 31;
-                    for (j = 0; j < lm; j++)
-                        left[j] = tok[j];
-                    left[lm] = 0;
-                    css_bg_pos_one(d, i, left);
-                    css_bg_size_one(d, i, tok + sl + 1);
+                if (sl >= 0 && !slash) {
+                    slash = 1;
+                    if (sl > 0) {
+                        tok[sl] = 0;
+                        /* left part is a position
+                           token (keyword or length) */
+                        if (poslen > 0 &&
+                            poslen <
+                                (int)sizeof posbuf - 1)
+                            posbuf[poslen++] = ' ';
+                        for (j = 0; tok[j] &&
+                             poslen <
+                                 (int)sizeof posbuf - 1;
+                             j++)
+                            posbuf[poslen++] = tok[j];
+                        posbuf[poslen] = 0;
+                    }
+                    if (tok[sl + 1]) {
+                        const char *sp = tok + sl + 1;
+                        if (s_eq(sp, "cover") ||
+                            s_eq(sp, "contain"))
+                            nsize = 2;
+                        else
+                            nsize = 1;
+                        for (j = 0; sp[j] &&
+                             sizelen <
+                                 (int)sizeof sizebuf - 1;
+                             j++)
+                            sizebuf[sizelen++] = sp[j];
+                        sizebuf[sizelen] = 0;
+                    }
                     continue;
                 }
             }
-            r = css_bg_repeat_val(tok);
+            if (slash && nsize < 2 &&
+                (s_eq(tok, "cover") ||
+                 s_eq(tok, "contain") ||
+                 s_eq(tok, "auto") ||
+                 (tok[0] >= '0' && tok[0] <= '9') ||
+                 (tok[0] == '-' && tok[1] >= '0' &&
+                  tok[1] <= '9'))) {
+                if (sizelen > 0 &&
+                    sizelen < (int)sizeof sizebuf - 1)
+                    sizebuf[sizelen++] = ' ';
+                for (m = 0; tok[m] &&
+                     sizelen < (int)sizeof sizebuf - 1;
+                     m++)
+                    sizebuf[sizelen++] = tok[m];
+                sizebuf[sizelen] = 0;
+                nsize += (s_eq(tok, "cover") ||
+                          s_eq(tok, "contain"))
+                             ? 2
+                             : 1;
+                continue;
+            }
+            r = css_bg_repeat_mode(tok);
             cc = css_color(tok);
-            if (r >= 0)
-                d->bgrep[i] = r;
-            else if (css_bg_attach_val(tok) >= 0)
+            if (r >= 0) {
+                if (repwhole < 0 && nrep < 2)
+                    repmode[nrep++] = r;
+            } else if (s_eq(tok, "repeat-x") ||
+                       s_eq(tok, "repeat-y")) {
+                if (nrep == 0 && repwhole < 0)
+                    repwhole =
+                        css_bg_repeat_val(tok);
+            } else if (css_bg_attach_val(tok) >= 0)
                 /* CSSBG-S3: attachment token */
                 d->bgattach[i] =
                     css_bg_attach_val(tok);
@@ -39314,24 +39503,33 @@ static int css_bg_layers_parse(struct web_cssdecl *d,
                        s_eq(tok, "left") ||
                        s_eq(tok, "right") ||
                        s_eq(tok, "top") ||
-                       s_eq(tok, "bottom")) {
-                /* merge one axis into the entry */
-                int sxp = d->bgposx_pct[i];
-                int sx = d->bgposx_px[i];
-                int syp = d->bgposy_pct[i];
-                int sy = d->bgposy_px[i];
-                css_bg_pos_one(d, i, tok);
-                if (s_eq(tok, "top") ||
-                    s_eq(tok, "bottom")) {
-                    d->bgposx_pct[i] = sxp;
-                    d->bgposx_px[i] = sx;
-                } else if (s_eq(tok, "left") ||
-                           s_eq(tok, "right")) {
-                    d->bgposy_pct[i] = syp;
-                    d->bgposy_px[i] = sy;
-                }
+                       s_eq(tok, "bottom") ||
+                       (tok[0] >= '0' && tok[0] <= '9') ||
+                       (tok[0] == '-' && tok[1] >= '0' &&
+                        tok[1] <= '9')) {
+                /* CSSBG-S4: a position token,
+                   keyword or length/%, in stream
+                   order for css_bg_pos_one */
+                if (poslen > 0 &&
+                    poslen < (int)sizeof posbuf - 1)
+                    posbuf[poslen++] = ' ';
+                for (m = 0; tok[m] &&
+                     poslen < (int)sizeof posbuf - 1;
+                     m++)
+                    posbuf[poslen++] = tok[m];
+                posbuf[poslen] = 0;
             }
         }
+        if (repwhole >= 0)
+            d->bgrep[i] = repwhole;
+        else if (nrep == 1)
+            d->bgrep[i] = repmode[0] + 4 * repmode[0];
+        else if (nrep == 2)
+            d->bgrep[i] = repmode[0] + 4 * repmode[1];
+        if (poslen > 0)
+            css_bg_pos_one(d, i, posbuf);
+        if (sizelen > 0)
+            css_bg_size_one(d, i, sizebuf);
     }
     return 1;
 }
@@ -57002,9 +57200,11 @@ int dom_computed(int n, const char *prop, char *buf,
         /* CSSBG-S2: the longhand lists, cycled to
            the layer count (one entry when no
            layers, the CSS computed shape) */
+        /* CSSBG-S4: two-axis repeat; the four
+           canonical pairs serialize as the single
+           keyword, the rest as "x y" mode pair */
         static const char *rep_names[4] = {
-            "repeat", "no-repeat", "repeat-x",
-            "repeat-y"
+            "repeat", "no-repeat", "space", "round"
         };
         int o = 0, li, nl = st.nbgl > 0 ? st.nbgl : 1;
         buf[0] = 0;
@@ -57015,9 +57215,30 @@ int dom_computed(int n, const char *prop, char *buf,
                 int r = st.nbgrep > 0
                             ? st.bgrep[li % st.nbgrep]
                             : 0;
-                grad_ser_add(buf, cap, &o,
-                             rep_names[r >= 0 && r < 4
-                                           ? r : 0]);
+                int mx, my;
+                if (r < 0 || r > 15)
+                    r = 0;
+                mx = r % 4;
+                my = r / 4;
+                if (mx == 0 && my == 0)
+                    grad_ser_add(buf, cap, &o,
+                                 "repeat");
+                else if (mx == 1 && my == 1)
+                    grad_ser_add(buf, cap, &o,
+                                 "no-repeat");
+                else if (mx == 0 && my == 1)
+                    grad_ser_add(buf, cap, &o,
+                                 "repeat-x");
+                else if (mx == 1 && my == 0)
+                    grad_ser_add(buf, cap, &o,
+                                 "repeat-y");
+                else {
+                    grad_ser_add(buf, cap, &o,
+                                 rep_names[mx]);
+                    grad_ser_add(buf, cap, &o, " ");
+                    grad_ser_add(buf, cap, &o,
+                                 rep_names[my]);
+                }
             } else if (s_eq(prop, "background-size")) {
                 int si = st.nbgsize > 0
                              ? li % st.nbgsize : -1;
@@ -57066,7 +57287,20 @@ int dom_computed(int n, const char *prop, char *buf,
                                  : st.bgposy_px[pi];
                     if (ax > 0)
                         grad_ser_add(buf, cap, &o, " ");
-                    if (pct >= 0) {
+                    if (pct >= 0 && px != 0) {
+                        /* CSSBG-S4: edge offset, the
+                           px correction on the pct */
+                        grad_ser_add(buf, cap, &o,
+                                     "calc(");
+                        grad_ser_num(buf, cap, &o, pct);
+                        grad_ser_add(buf, cap, &o,
+                                     px > 0 ? "% + "
+                                            : "% - ");
+                        grad_ser_num(buf, cap, &o,
+                                     px > 0 ? px : -px);
+                        grad_ser_add(buf, cap, &o,
+                                     "px)");
+                    } else if (pct >= 0) {
                         grad_ser_num(buf, cap, &o, pct);
                         grad_ser_add(buf, cap, &o, "%");
                     } else {
@@ -79090,6 +79324,104 @@ static int frame_clip_rect(int ci, int *y, int *h)
    the negative-z demotion can paint a single record
    ahead of its group. */
 
+/* CSSBG-S4: one axis of background tiling.
+   mode 0 repeat 1 no-repeat 2 space 3 round;
+   area0/area_len is the positioning area axis,
+   tile the tile length, off the position offset
+   from area0, clip0/clip1 the paint clip axis.
+   Fills starts[]/lens[] (absolute starts) and
+   returns the count, capped at WEB_BG_TILE_MAX
+   per axis (stated truncation: further tiles
+   on that axis are not painted). repeat tiles
+   cover the clip; no-repeat is the single tile
+   at the position; space fits as many whole
+   tiles as the area holds - two or more touch
+   both area edges with the gaps shared evenly
+   (position ignored on that axis), one or zero
+   fit falls back to the single positioned tile;
+   round rescales the tile to area/n with
+   n = max(1, round(area/tile)), tile lengths
+   differing by at most 1px, laid from the area
+   start (position ignored, stated). space and
+   round tiles stay inside the positioning area
+   even when the clip box is larger. */
+#define WEB_BG_TILE_MAX 64
+static int web_bg_axis_tiles(int mode, int area0,
+                             int area_len, int tile,
+                             int off, int clip0,
+                             int clip1, int *starts,
+                             int *lens)
+{
+    int n = 0, i;
+    if (tile < 1)
+        tile = 1;
+    if (mode == 2) {
+        int fit = area_len > 0 ? area_len / tile : 0;
+        if (fit >= 2) {
+            int cnt = fit < WEB_BG_TILE_MAX
+                          ? fit
+                          : WEB_BG_TILE_MAX;
+            for (i = 0; i < cnt; i++) {
+                starts[n] = area0 +
+                    (int)((long)i *
+                          (area_len - tile) /
+                          (fit - 1));
+                lens[n] = tile;
+                n++;
+            }
+            return n;
+        }
+        mode = 1; /* one or none fit: positioned */
+    }
+    if (mode == 3) {
+        int cnt;
+        if (area_len <= 0)
+            return 0;
+        cnt = (int)((2L * area_len + tile) /
+                    (2L * tile));
+        if (cnt < 1)
+            cnt = 1;
+        for (i = 0; i < cnt && n < WEB_BG_TILE_MAX;
+             i++) {
+            int a = area0 +
+                    (int)((long)i * area_len / cnt);
+            int b = area0 +
+                    (int)((long)(i + 1) * area_len /
+                          cnt);
+            starts[n] = a;
+            lens[n] = b - a > 0 ? b - a : 1;
+            n++;
+        }
+        return n;
+    }
+    if (mode == 1) {
+        starts[0] = area0 + off;
+        lens[0] = tile;
+        return 1;
+    }
+    /* repeat: align the first tile at or before
+       the clip start, then cover to clip1 */
+    {
+        int start = area0 + off;
+        if (start > clip0) {
+            int k = (start - clip0 + tile - 1) / tile;
+            start -= k * tile;
+        } else if (start + tile <= clip0) {
+            int k = (clip0 - start) / tile;
+            start += k * tile;
+            if (start + tile <= clip0)
+                start += tile;
+        }
+        while (start < clip1 && n < WEB_BG_TILE_MAX) {
+            starts[n] = start;
+            lens[n] = tile;
+            n++;
+            start += tile;
+        }
+        return n;
+    }
+}
+
 /* CSSBG-S1: paint one box's background image layer:
    size (auto natural / cover / contain / explicit
    px-or-percent axis, auto axis keeps aspect),
@@ -79144,11 +79476,16 @@ static void web_paint_bgimg(struct web_box *B, int li,
     }
     if (tw < 1) tw = 1;
     if (th < 1) th = 1;
+    /* CSSBG-S4: pct of free space plus the px
+       correction (edge offsets); pct -1 is px
+       only, and pre-S4 data has px 0 at pct >= 0 */
     ox = B->bgposx_pct[li] >= 0
-             ? (ow - tw) * B->bgposx_pct[li] / 100
+             ? (ow - tw) * B->bgposx_pct[li] / 100 +
+                   B->bgposx_px[li]
              : B->bgposx_px[li];
     oy = B->bgposy_pct[li] >= 0
-             ? (oh - th) * B->bgposy_pct[li] / 100
+             ? (oh - th) * B->bgposy_pct[li] / 100 +
+                   B->bgposy_px[li]
              : B->bgposy_px[li];
     x0 = cx; x1 = cx + cw;
     y0 = cy; y1 = cy + ch;
@@ -79156,47 +79493,59 @@ static void web_paint_bgimg(struct web_box *B, int li,
     if (y0 < fy0) y0 = fy0;
     if (y1 > WEB_BOT) y1 = WEB_BOT;
     if (y1 > fy1) y1 = fy1;
-    for (y = y0; y < y1; y++) {
-        int ry = y - oy0 - oy;
-        int sy;
-        const u16 *srow;
-        if (B->bgrep[li] == 1 || B->bgrep[li] == 2) {
-            if (ry < 0 || ry >= th)
-                continue;
-        } else {
-            ry %= th;
-            if (ry < 0)
-                ry += th;
-        }
-        sy = ry * im->h / th;
-        srow = web_png_pool + im->off +
-               im->cur * im->w * im->h + sy * im->w;
-        for (x = x0; x < x1; x++) {
-            int rx = x - ox0 - ox;
-            u32 v, pc;
-            if (B->bgrep[li] == 1 || B->bgrep[li] == 3) {
-                if (rx < 0 || rx >= tw)
-                    continue;
-            } else {
-                rx %= tw;
-                if (rx < 0)
-                    rx += tw;
+    {
+        int xs[WEB_BG_TILE_MAX], xl[WEB_BG_TILE_MAX];
+        int ys[WEB_BG_TILE_MAX], yl[WEB_BG_TILE_MAX];
+        int nx = web_bg_axis_tiles(
+            B->bgrep[li] % 4, ox0, ow, tw, ox, x0, x1,
+            xs, xl);
+        int ny = web_bg_axis_tiles(
+            B->bgrep[li] / 4, oy0, oh, th, oy, y0, y1,
+            ys, yl);
+        int xi, yi;
+        for (yi = 0; yi < ny; yi++) {
+            int ya = ys[yi] < y0 ? y0 : ys[yi];
+            int yb = ys[yi] + yl[yi] > y1
+                         ? y1
+                         : ys[yi] + yl[yi];
+            for (y = ya; y < yb; y++) {
+                int ry = y - ys[yi];
+                int sy = ry * im->h / yl[yi];
+                const u16 *srow =
+                    web_png_pool + im->off +
+                    im->cur * im->w * im->h +
+                    sy * im->w;
+                for (xi = 0; xi < nx; xi++) {
+                    int xa = xs[xi] < x0 ? x0 : xs[xi];
+                    int xb = xs[xi] + xl[xi] > x1
+                                 ? x1
+                                 : xs[xi] + xl[xi];
+                    for (x = xa; x < xb; x++) {
+                        int rx = x - xs[xi];
+                        u32 v, pc;
+                        v = srow[rx * im->w / xl[xi]];
+                        pc = PX((((v >> 11) & 31) << 3) |
+                                    (((v >> 11) & 31) >>
+                                     2),
+                                (((v >> 5) & 63) << 2) |
+                                    (((v >> 5) & 63) >>
+                                     4),
+                                ((v & 31) << 3) |
+                                    ((v & 31) >> 2));
+                        if (B->op >= 100 &&
+                            !g_bg_tmask_on) {
+                            if (x >= 0 && x < UI_W &&
+                                y >= 0 && y < UI_H)
+                                fb[y * UI_W + x] = pc;
+                        } else
+                            blend_px(x, y, pc,
+                                     B->op >= 100
+                                         ? 256
+                                         : B->op * 256 /
+                                               100);
+                    }
+                }
             }
-            v = srow[rx * im->w / tw];
-            pc = PX((((v >> 11) & 31) << 3) |
-                        (((v >> 11) & 31) >> 2),
-                    (((v >> 5) & 63) << 2) |
-                        (((v >> 5) & 63) >> 4),
-                    ((v & 31) << 3) | ((v & 31) >> 2));
-            if (B->op >= 100 && !g_bg_tmask_on) {
-                if (x >= 0 && x < UI_W &&
-                    y >= 0 && y < UI_H)
-                    fb[y * UI_W + x] = pc;
-            } else
-                blend_px(x, y, pc,
-                         B->op >= 100
-                             ? 256
-                             : B->op * 256 / 100);
         }
     }
 }
@@ -79270,7 +79619,7 @@ static void web_paint_grad(struct web_box *B, int li,
 {
     const struct web_grad *g = &B->bggrad[li];
     int W = bw2, H = bh;
-    int tw, th, ox, oy, tx, ty;
+    int tw, th, ox, oy;
     /* CSSBG-S2: the layer's size/position/repeat
        tile the gradient like an image whose
        intrinsic size is the origin box (CSSBG-S3;
@@ -79290,35 +79639,33 @@ static void web_paint_grad(struct web_box *B, int li,
     if (tw < 1) tw = 1;
     if (th < 1) th = 1;
     ox = B->bgposx_pct[li] >= 0
-             ? (W - tw) * B->bgposx_pct[li] / 100
+             ? (W - tw) * B->bgposx_pct[li] / 100 +
+                   B->bgposx_px[li]
              : B->bgposx_px[li];
     oy = B->bgposy_pct[li] >= 0
-             ? (H - th) * B->bgposy_pct[li] / 100
+             ? (H - th) * B->bgposy_pct[li] / 100 +
+                   B->bgposy_px[li]
              : B->bgposy_px[li];
-    /* tile origins covering the clip box */
-    ty = oy;
-    if (B->bgrep[li] != 1 && B->bgrep[li] != 2)
-        while (by + ty > cy)
-            ty -= th;
-    for (; by + ty < cy + ch; ty += th) {
-        if ((B->bgrep[li] == 1 || B->bgrep[li] == 2) &&
-            ty != oy)
-            break;
-        tx = ox;
-        if (B->bgrep[li] != 1 && B->bgrep[li] != 3)
-            while (bx + tx > cx)
-                tx -= tw;
-        for (; bx + tx < cx + cw; tx += tw) {
-            int tbx, tby;
-            if ((B->bgrep[li] == 1 ||
-                 B->bgrep[li] == 3) && tx != ox)
-                break;
-            tbx = bx + tx;
-            tby = by + ty;
-            web_paint_grad_tile(B, g, tbx, tby, tw, th,
-                                cx, cy, cw, ch, cy0,
-                                cy1);
-        }
+    /* CSSBG-S4: per-axis tile lists (repeat /
+       no-repeat / space / round); the tile size
+       each entry carries is the round-rescaled
+       length on a round axis */
+    {
+        int xs[WEB_BG_TILE_MAX], xl[WEB_BG_TILE_MAX];
+        int ys[WEB_BG_TILE_MAX], yl[WEB_BG_TILE_MAX];
+        int nx = web_bg_axis_tiles(
+            B->bgrep[li] % 4, bx, W, tw, ox, cx,
+            cx + cw, xs, xl);
+        int ny = web_bg_axis_tiles(
+            B->bgrep[li] / 4, by, H, th, oy, cy,
+            cy + ch, ys, yl);
+        int xi, yi;
+        for (yi = 0; yi < ny; yi++)
+            for (xi = 0; xi < nx; xi++)
+                web_paint_grad_tile(B, g, xs[xi],
+                                    ys[yi], xl[xi],
+                                    yl[yi], cx, cy,
+                                    cw, ch, cy0, cy1);
     }
 }
 /* CSSBG-S3: paint() layer tiling, like the
@@ -79334,7 +79681,7 @@ static void web_paint_paintlayer(struct web_box *B,
                                  int ch, int cy0,
                                  int cy1)
 {
-    int tw, th, ox, oy, tx, ty;
+    int tw, th, ox, oy;
     int kx0 = cx, ky0 = cy, kx1 = cx + cw,
         ky1 = cy + ch;
     if (ky0 < cy0) ky0 = cy0;
@@ -79354,33 +79701,34 @@ static void web_paint_paintlayer(struct web_box *B,
     if (tw < 1) tw = 1;
     if (th < 1) th = 1;
     ox = B->bgposx_pct[li] >= 0
-             ? (bw2 - tw) * B->bgposx_pct[li] / 100
+             ? (bw2 - tw) * B->bgposx_pct[li] / 100 +
+                   B->bgposx_px[li]
              : B->bgposx_px[li];
     oy = B->bgposy_pct[li] >= 0
-             ? (bh - th) * B->bgposy_pct[li] / 100
+             ? (bh - th) * B->bgposy_pct[li] / 100 +
+                   B->bgposy_px[li]
              : B->bgposy_px[li];
-    ty = oy;
-    if (B->bgrep[li] != 1 && B->bgrep[li] != 2)
-        while (by + ty > cy)
-            ty -= th;
-    for (; by + ty < cy + ch; ty += th) {
-        if ((B->bgrep[li] == 1 || B->bgrep[li] == 2) &&
-            ty != oy)
-            break;
-        tx = ox;
-        if (B->bgrep[li] != 1 && B->bgrep[li] != 3)
-            while (bx + tx > cx)
-                tx -= tw;
-        for (; bx + tx < cx + cw; tx += tw) {
-            if ((B->bgrep[li] == 1 ||
-                 B->bgrep[li] == 3) && tx != ox)
-                break;
-            houd_paint(B->bgpaint[li], B->bgpargs[li],
-                       bx + tx, by + ty, tw, th,
-                       B->op, B->cust, B->ncust,
-                       kx0, ky0, kx1 - kx0,
-                       ky1 - ky0);
-        }
+    /* CSSBG-S4: per-axis tile lists, as the
+       gradient layer; houd_paint gets each
+       tile's (possibly round-rescaled) size */
+    {
+        int xs[WEB_BG_TILE_MAX], xl[WEB_BG_TILE_MAX];
+        int ys[WEB_BG_TILE_MAX], yl[WEB_BG_TILE_MAX];
+        int nx = web_bg_axis_tiles(
+            B->bgrep[li] % 4, bx, bw2, tw, ox, cx,
+            cx + cw, xs, xl);
+        int ny = web_bg_axis_tiles(
+            B->bgrep[li] / 4, by, bh, th, oy, cy,
+            cy + ch, ys, yl);
+        int xi, yi;
+        for (yi = 0; yi < ny; yi++)
+            for (xi = 0; xi < nx; xi++)
+                houd_paint(B->bgpaint[li],
+                           B->bgpargs[li], xs[xi],
+                           ys[yi], xl[xi], yl[yi],
+                           B->op, B->cust, B->ncust,
+                           kx0, ky0, kx1 - kx0,
+                           ky1 - ky0);
     }
 }
 static void web_paint_grad_tile(struct web_box *B,

@@ -52866,7 +52866,8 @@ for _name in ("main", "short", "tile", "cross",
               "cspdyncross", "layer1", "layer2",
               "layer3", "layershort", "layerdyn",
               "layercsp", "clip1", "clip2",
-              "clipcsp"):
+              "clipcsp", "rep1", "rep2",
+              "repcsp"):
     DYN_SUB[f"/dyn-bg-{_name}.png"] = (DEMO_PNG,
                                    "image/png")
 CSSBG_PAGE = DYN_HEAD + """<title>CSSBG Fixture</title>
@@ -53948,6 +53949,273 @@ setTimeout(function () {
       "/dyn-bg-clipcsp.png") > 0,
     cs("c1").backgroundClip + "|" +
     cs("c1").backgroundImage) && ok;
+  finish();
+}, 300);
+</script>
+</body>
+</html>
+"""
+
+
+# CSSBG-S4: two-axis background-repeat (space/
+# round), three/four-value background-position
+# edge offsets, shorthand position lengths and
+# two-axis slash size.
+CSSBGREP_PAGE = DYN_HEAD + """<title>CSSBGREP Fixture</title>
+<style>
+  .bb { width: 320px; height: 56px;
+        background-color: rgb(30, 41, 59); }
+  #sp1 { background-image:
+           linear-gradient(magenta, magenta);
+         background-size: 70px 56px;
+         background-repeat: space no-repeat; }
+  #rd1 { background-image:
+           linear-gradient(to right,
+             rgb(255, 128, 0), rgb(0, 64, 255));
+         background-size: 90px 56px;
+         background-repeat: round no-repeat; }
+  #off1 { background-image:
+            linear-gradient(lime, lime);
+          background-size: 80px 40px;
+          background-position:
+            right 10px bottom 8px;
+          background-repeat: no-repeat; }
+  #usp { background-image: url("/dyn-bg-rep1.png");
+         background-size: 70px 56px;
+         background-repeat: space no-repeat; }
+  #r1 { background-image:
+          linear-gradient(teal, navy);
+        background-repeat: space round; }
+  #r2 { background-image:
+          linear-gradient(teal, navy);
+        background-repeat: repeat-x; }
+  #r3 { background-image:
+          linear-gradient(teal, navy);
+        background-repeat: repeat no-repeat; }
+  #r4 { background-image:
+          linear-gradient(teal, navy);
+        background-repeat: no-repeat repeat; }
+  #r5 { background-image:
+          linear-gradient(teal, navy);
+        background-repeat: space; }
+  #r6 { background-image:
+          linear-gradient(teal, navy),
+          linear-gradient(navy, teal);
+        background-repeat: space round, repeat-x; }
+  #r7 { background-image:
+          linear-gradient(teal, navy),
+          linear-gradient(navy, teal);
+        background-repeat: repeat-x space, round; }
+  #x1 { background-image:
+          linear-gradient(teal, navy);
+        background-repeat: bogus; }
+  #s1 { background:
+          linear-gradient(teal, navy) space round; }
+  #s2 { background:
+          linear-gradient(teal, navy)
+          10px 20px no-repeat; }
+  #s3 { background:
+          linear-gradient(teal, navy)
+          right 10px bottom 20px/100px 50px
+          no-repeat; }
+  #s4 { background:
+          linear-gradient(teal, navy)
+          center / cover no-repeat; }
+  #s5 { background:
+          linear-gradient(teal, navy)
+          10px 20px/50% auto space repeat; }
+  #s6 { background: url("/dyn-bg-rep2.png")
+          right 10px top/80px 40px
+          repeat space; }
+  #p1 { background-image:
+          linear-gradient(teal, navy);
+        background-position: left top 12px;
+        background-repeat: no-repeat; }
+  #p2 { background-image:
+          linear-gradient(teal, navy);
+        background-position: left 10px;
+        background-repeat: no-repeat; }
+  #p3 { background-image:
+          linear-gradient(teal, navy);
+        background-position: 10px top;
+        background-repeat: no-repeat; }
+</style>
+</head>
+<body>
+<h1>CSSBGREP Fixture</h1>
+<div id="ok"></div>
+<div class="bb" id="sp1"></div>
+<div class="bb" id="rd1"></div>
+<div class="bb" id="off1"></div>
+<div class="bb" id="usp"></div>
+<div class="bb" id="r1"></div>
+<div class="bb" id="r2"></div>
+<div class="bb" id="r3"></div>
+<div class="bb" id="r4"></div>
+<div class="bb" id="r5"></div>
+<div class="bb" id="r6"></div>
+<div class="bb" id="r7"></div>
+<div class="bb" id="x1"></div>
+<div class="bb" id="s1"></div>
+<div class="bb" id="s2"></div>
+<div class="bb" id="s3"></div>
+<div class="bb" id="s4"></div>
+<div class="bb" id="s5"></div>
+<div class="bb" id="s6"></div>
+<div class="bb" id="p1"></div>
+<div class="bb" id="p2"></div>
+<div class="bb" id="p3"></div>
+<div class="bb" id="plain"></div>
+<div class="bb" id="d1"></div>
+<div id="log">log</div>
+<script>
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+ok = leg("rep-default",
+  cs("plain").backgroundRepeat === "repeat" &&
+  cs("plain").backgroundPosition === "0% 0%",
+  cs("plain").backgroundRepeat + "|" +
+  cs("plain").backgroundPosition) && ok;
+ok = leg("rep-space-round",
+  cs("r1").backgroundRepeat === "space round",
+  cs("r1").backgroundRepeat) && ok;
+ok = leg("rep-x-canonical",
+  cs("r2").backgroundRepeat === "repeat-x" &&
+  cs("r3").backgroundRepeat === "repeat-x",
+  cs("r2").backgroundRepeat + "|" +
+  cs("r3").backgroundRepeat) && ok;
+ok = leg("rep-y-canonical",
+  cs("r4").backgroundRepeat === "repeat-y",
+  cs("r4").backgroundRepeat) && ok;
+ok = leg("rep-space-single",
+  cs("r5").backgroundRepeat === "space space",
+  cs("r5").backgroundRepeat) && ok;
+ok = leg("rep-list",
+  cs("r6").backgroundRepeat ===
+    "space round, repeat-x",
+  cs("r6").backgroundRepeat) && ok;
+ok = leg("rep-invalid-segment",
+  cs("r7").backgroundRepeat ===
+    "repeat, round round",
+  cs("r7").backgroundRepeat) && ok;
+ok = leg("rep-invalid-dropped",
+  cs("x1").backgroundRepeat === "repeat",
+  cs("x1").backgroundRepeat) && ok;
+ok = leg("rep-shorthand-double",
+  cs("s1").backgroundRepeat === "space round",
+  cs("s1").backgroundRepeat) && ok;
+ok = leg("pos-shorthand-lengths",
+  cs("s2").backgroundPosition === "10px 20px" &&
+  cs("s2").backgroundRepeat === "no-repeat",
+  cs("s2").backgroundPosition + "|" +
+  cs("s2").backgroundRepeat) && ok;
+ok = leg("pos-shorthand-four-slash-dual",
+  cs("s3").backgroundPosition ===
+    "calc(100% - 10px) calc(100% - 20px)" &&
+  cs("s3").backgroundSize === "100px 50px",
+  cs("s3").backgroundPosition + "|" +
+  cs("s3").backgroundSize) && ok;
+ok = leg("pos-shorthand-slash-standalone",
+  cs("s4").backgroundPosition === "50% 50%" &&
+  cs("s4").backgroundSize === "cover",
+  cs("s4").backgroundPosition + "|" +
+  cs("s4").backgroundSize) && ok;
+ok = leg("pos-shorthand-pct-auto-size",
+  cs("s5").backgroundPosition === "10px 20px" &&
+  cs("s5").backgroundSize === "50% auto" &&
+  cs("s5").backgroundRepeat === "space repeat",
+  cs("s5").backgroundPosition + "|" +
+  cs("s5").backgroundSize + "|" +
+  cs("s5").backgroundRepeat) && ok;
+ok = leg("rep-shorthand-url",
+  cs("s6").backgroundRepeat === "repeat space" &&
+  cs("s6").backgroundPosition ===
+    "calc(100% - 10px) 0%" &&
+  cs("s6").backgroundImage.indexOf(
+    "/dyn-bg-rep2.png") >= 0,
+  cs("s6").backgroundRepeat + "|" +
+  cs("s6").backgroundPosition) && ok;
+ok = leg("pos-three-value",
+  cs("p1").backgroundPosition ===
+    "0% calc(0% + 12px)",
+  cs("p1").backgroundPosition) && ok;
+ok = leg("pos-two-value-mixed",
+  cs("p2").backgroundPosition === "0% 10px" &&
+  cs("p3").backgroundPosition === "10px 0%",
+  cs("p2").backgroundPosition + "|" +
+  cs("p3").backgroundPosition) && ok;
+ok = leg("pos-four-value-paint-box",
+  cs("off1").backgroundPosition ===
+    "calc(100% - 10px) calc(100% - 8px)" &&
+  cs("sp1").backgroundRepeat ===
+    "space no-repeat" &&
+  cs("rd1").backgroundRepeat ===
+    "round no-repeat",
+  cs("off1").backgroundPosition + "|" +
+  cs("sp1").backgroundRepeat + "|" +
+  cs("rd1").backgroundRepeat) && ok;
+var d1 = document.getElementById("d1");
+d1.style.setProperty("background-image",
+  "linear-gradient(to right, teal, navy)");
+d1.style.setProperty("background-repeat",
+                     "space round");
+d1.style.setProperty("background-position",
+                     "right 5px top 6px");
+ok = leg("rep-dyn-setproperty",
+  cs("d1").backgroundRepeat === "space round" &&
+  cs("d1").backgroundPosition ===
+    "calc(100% - 5px) calc(0% + 6px)",
+  cs("d1").backgroundRepeat + "|" +
+  cs("d1").backgroundPosition) && ok;
+setTimeout(finish, 400);
+</script>
+</body>
+</html>
+"""
+CSSBGREP_CSP_PAGE = DYN_HEAD + """<title>CSSBGREP CSP</title>
+<style>
+  .bb { width: 320px; height: 80px;
+        background-color: rgb(30, 41, 59); }
+  #c1 { background-image:
+          linear-gradient(magenta, magenta),
+          url("/dyn-bg-repcsp.png");
+        background-size: 70px 80px, 80px 80px;
+        background-repeat: space no-repeat,
+                           round repeat;
+        background-position: left top,
+                             right 10px bottom 20px; }
+  #c2 { background-image:
+          linear-gradient(to right, cyan, navy);
+        background-size: 90px 80px;
+        background-repeat: round no-repeat; }
+</style>
+</head>
+<body>
+<h1>CSSBGREP CSP</h1>
+<div id="ok"></div>
+<div class="bb" id="c1"></div>
+<div class="bb" id="c2"></div>
+<div id="log">log</div>
+<script nonce="cssbgrep">
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+setTimeout(function () {
+  ok = leg("rep-csp-list",
+    cs("c1").backgroundRepeat ===
+      "space no-repeat, round repeat" &&
+    cs("c1").backgroundPosition ===
+      "0% 0%, calc(100% - 10px) " +
+      "calc(100% - 20px)" &&
+    cs("c1").backgroundImage.indexOf(
+      "/dyn-bg-repcsp.png") > 0 &&
+    cs("c2").backgroundRepeat ===
+      "round no-repeat",
+    cs("c1").backgroundRepeat + "|" +
+    cs("c1").backgroundPosition) && ok;
   finish();
 }, 300);
 </script>
@@ -57080,6 +57348,14 @@ ROUTE_HEADERS = {
          "img-src 'none'; "
          "style-src 'unsafe-inline' 'self'"),
     ],
+    # CSSBG-S4: url layer blocked, space/round
+    # gradient layers still compute/paint.
+    "/cssbgrep-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-cssbgrep'; "
+         "img-src 'none'; "
+         "style-src 'unsafe-inline' 'self'"),
+    ],
     "/dynload5-csp.html": [
         ("Content-Security-Policy",
          "script-src 'nonce-csp5' 'self'; "
@@ -57305,6 +57581,9 @@ ROUTES = {
     "/cssbgclip.html": (200, CSSBGCLIP_PAGE),
     "/cssbgclip-csp.html": (200,
                             CSSBGCLIP_CSP_PAGE),
+    "/cssbgrep.html": (200, CSSBGREP_PAGE),
+    "/cssbgrep-csp.html": (200,
+                           CSSBGREP_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),

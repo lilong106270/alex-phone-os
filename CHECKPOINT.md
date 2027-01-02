@@ -5029,3 +5029,100 @@ transform 等特殊几何近似）；简写 position
 关键字忽略等）照旧；tls_root_ca.h 既有修改
 未纳入。**浏览器面：CSS background clip/
 origin/attachment 与 paint() 层叠销账。**
+
+## CSSBG-S4（2027-01-02，本地 wgate-s1，未 push）
+
+销 CSSBG-S3 两残余：「简写 position 长度
+token 不取」与「repeat 双值取首 token」，连带
+做全两轴语义。bgrep 改两轴编码 xmode+4*ymode
+（mode 0 repeat/1 no-repeat/2 space/3 round；
+repeat=0、no-repeat=5、repeat-x=4、
+repeat-y=1），三处数组与级联/盒快照照旧逐层
+循环；computed 规范单值（repeat/no-repeat/
+repeat-x/repeat-y，含 repeat no-repeat 规范化
+为 repeat-x）输出单关键字，其余输出「x y」
+双值（space round、space space 等）。长手
+background-repeat 每段一或两个 token（单
+token 两轴同值，repeat-x/y 仅单 token 合法），
+无效段取初始 repeat、整表无有效段丢弃（沿
+既有口径）；顺带修 css_bg_split/repeat/pos/
+size 的多行列表换行空白（段首换行曾使第二段
+解析失效，CSP 夹具实测发现）。简写段内 repeat
+类 token 最多两个（首 x 次 y，repeat-x/y 占
+整值）；position 长度/% token 与关键字混排
+收集成流统一解析（一/二/三/四值：left 10px
+为二值 x=left y=10px、10px top、right 10px
+bottom、right 10px bottom 20px 边偏移）；
+斜杠可与 position 末 token 相连、独立成
+token（center / cover）或开 size（/cover），
+size 双轴（center/100px 50px、10px 20px/50%
+auto）。边偏移存储 pct+px 修正（right 10px
+= pct100 px-10），三绘制器 position 公式改
+pct 与 px 叠加（既有数据 pct>=0 时 px=0 不
+回归），computed 边偏移序列化 calc(100% -
+10px) 形；% 边偏移存为 pct 平移近似（规范
+相对定位区尺寸，存储相对自由空间，明标），
+px 边偏移精确。space/round 绘制三绘制器
+（url/gradient/paint）统一 axis tile helper
+（web_bg_axis_tiles，上限 64/轴截断明标）：
+repeat 覆盖 clip 不变、no-repeat 单 tile 于
+position；space 定位区内完整放下最大数
+n>=2 首尾贴边间隙均分（该轴 position 忽略）、
+n<=1 单 tile 按 position；round
+n=max(1,round(area/tile)) tile 缩放 area/n
+整数分布贴定位区起点（该轴 position 忽略，
+明标），url 缩放采样、gradient/paint tile
+尺寸随之；两轴独立组合；space/round 瓦片
+不出定位区（clip 更大时亦然）。夹具
+/cssbgrep.html 18 腿（默认/space round/
+repeat-x/y 规范化/space 单值/列表/无效段/
+无效丢弃/简写双 repeat/简写 position 长度/
+四值+斜杠双轴 size/独立斜杠 cover/50% auto
+size/简写 url repeat space/三值/二值混排/
+四值 paint 盒/动态 setProperty）+
+/cssbgrep-csp.html 1 腿（img-src 'none' 挡
+url 层、space/round gradient 照绘照算）+
+像素断言（space magenta bbox 36..354×
+620..674、间隙列 0/瓦片列 55；round orange
+36..292、第二瓦片橙 880/首瓦片末橙 0/右缘
+蓝 495；offset lime 266..344×772..810，右缘
+距盒右缘 10px）+ 93 wire 检查（rep1/rep2
+抓取、repcsp 无 wire）。验证：BUILD_UI rc=0，
+Image 43,634,776 B MD5
+`ac862189f4fcc0e9d5abb85627dd62dd`；dynload
+28 页 rc=0（cssbgrep 19 DYN 行含 done、
+cssbgrep-csp 2 行、113 DYN lines）。环境
+插曲如实记：既有页瞬断多轮轮换（dynload2
+link-sheet/img-basic、dynload4-dyn
+dyn-cross-anon-source、dynload-csp
+csp-self-same、dynload-strict
+strict-dynamic-cross、cssbgclip-csp nav
+502），一轮新页 CSP 腿因多行列表换行解析
+失效（已修空白处理并重构建），复跑至整过；
+无 QEMU 残留。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`
+（16,520 B）、run-shell 与
+logs/s8-full-serial.log diff 零、font MD5
+`ce9d3ff55674695d9c436a55e7111f0c`；门禁后
+重建 BUILD_UI MD5 一致。验证视频
+hidden_files/videos/cssbg-s4.mp4（8 帧
+8.0 s，540×1200 h264，脚本
+record_cssbg_s4.py 同目录；主夹具帧 space
+四瓦片间隙/round 四瓦片填满/lime 右下偏移/
+url space 可见，末帧目检 CSSBGREP CSP 绿盒+
+rep-csp-list ok+done=ok）。
+
+**残余明标**：% 边偏移 pct 平移近似（px
+精确）；space/round 该轴 position 忽略、
+瓦片不出定位区、64/轴截断；computed 边偏移
+calc() 形、space/round 单值双写（space
+space）；简写带空格 rgb() 颜色 token 不取、
+声明值 cap（引擎既有形态）；超 4 层截断、
+段内双 image 取最早 token；attachment:local
+绘制同 scroll；text clip 掩码不含
+text-decoration 线；表格单元格/浮动块/行内
+背景无层路径；paint computed 不序列化 args；
+gradient 既有残余照旧；tls_root_ca.h 既有
+修改未纳入。**浏览器面：CSS background
+两轴 repeat（space/round）与 position 边
+偏移销账。**
