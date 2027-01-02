@@ -22978,7 +22978,9 @@ struct web_gref {
    exclusive, own only). kind 0 none, 1 linear,
    2 radial, 3 repeating-linear, 4 repeating-radial.
    ang is CSS degrees (0 = to top, 90 = to right,
-   180 = to bottom, the default). cx/cy_pct is the
+   180 = to bottom, the default; conic kind 5/6
+   reuses it as the from angle, default 0, and
+   cx/cy_pct as its centre). cx/cy_pct is the
    radial centre (default 50/50). shape 0 ellipse
    (normalised-distance), 1 circle. Stops carry
    ARGB (svg_color_parse) + position permille
@@ -38364,7 +38366,12 @@ static int css_bg_repeat_val(const char *val)
         return 0;
     return -1;
 }
-/* CSSGRAD-S1: linear/radial gradient parsing.
+/* CSSGRAD-S1/S2: linear/radial/conic gradient
+   parsing. Conic (kind 5, repeating 6): optional
+   "from <angle>" (default 0deg = top, clockwise)
+   and "at <pos>" centre; stops take % or angle
+   positions (deg/turn/rad/grad), stored permille
+   of a turn.
    Values arrive lowercased (css_copy). One layer:
    the first gradient/url() in the value wins the
    CSP_BGIMG slot (stated subset, as CSSBG-S1).
@@ -38393,8 +38400,10 @@ static int css_grad_find(const char *val, int *kind,
     fns[] = {
         {"repeating-linear-gradient(", 3},
         {"repeating-radial-gradient(", 4},
+        {"repeating-conic-gradient(", 6},
         {"linear-gradient(", 1},
         {"radial-gradient(", 2},
+        {"conic-gradient(", 5},
         {0, 0}
     };
     int i, j, best = -1;
@@ -38468,6 +38477,34 @@ static int css_grad_word(const char *p, const char *w)
         return 0;
     return !(p[i] >= 'a' && p[i] <= 'z') && p[i] != '-';
 }
+/* CSSGRAD-S2: angle unit at q (deg/turn/rad/grad)
+   + milli value -> permille of a turn (1000 = 360deg)
+   and whole degrees; 0 = no angle unit at q. */
+static int css_grad_angle_unit(const char *q, int milli,
+                               int *permille, int *deg,
+                               int *ulen)
+{
+    if (css_grad_word(q, "deg")) {
+        *permille = (milli + (milli >= 0 ? 180 : -180)) /
+                    360;
+        *deg = (milli + (milli >= 0 ? 500 : -500)) / 1000;
+        *ulen = 3;
+    } else if (css_grad_word(q, "turn")) {
+        *permille = milli;
+        *deg = milli * 360 / 1000;
+        *ulen = 4;
+    } else if (css_grad_word(q, "rad")) {
+        *permille = (int)((long)milli * 1000 / 6283);
+        *deg = (int)((long)milli * 57296 / 1000000);
+        *ulen = 3;
+    } else if (css_grad_word(q, "grad")) {
+        *permille = milli / 400;
+        *deg = milli * 9 / 10000;
+        *ulen = 4;
+    } else
+        return 0;
+    return 1;
+}
 static void css_grad_add_stop(struct web_grad *g, u32 col,
                               int pos)
 {
@@ -38478,11 +38515,12 @@ static void css_grad_add_stop(struct web_grad *g, u32 col,
     g->nstop++;
 }
 /* one colour-stop segment (NUL-terminated, trimmed) */
-static int css_grad_stop(struct web_grad *g, char *seg)
+static int css_grad_stop(struct web_grad *g, char *seg,
+                         int conic)
 {
     u32 rgba;
     const char *end = 0, *q;
-    int poss[2], np = 0, i;
+    int poss[2], np = 0, i, ulen = 0, deg = 0;
     poss[0] = poss[1] = -100000;
     if (!svg_color_parse(seg, &rgba, &end)) {
         char tok[32];
@@ -38512,6 +38550,14 @@ static int css_grad_stop(struct web_grad *g, char *seg)
         } else if (q[0] == 'p' && q[1] == 'x') {
             q += 2;
             np++; /* px position ignored (stated) */
+        } else if (conic &&
+                   css_grad_angle_unit(q, milli,
+                                       &poss[np], &deg,
+                                       &ulen)) {
+            /* CSSGRAD-S2: conic stop in deg/turn/
+               rad/grad, stored permille of a turn */
+            q += ulen;
+            np++;
         } else if (milli == 0) {
             poss[np++] = 0;
         } else {
@@ -38536,7 +38582,7 @@ static int css_grad_parse(const char *val,
     if (at < 0)
         return 0;
     g->kind = kind;
-    g->ang = 180; /* to bottom */
+    g->ang = (kind == 5 || kind == 6) ? 0 : 180;
     g->cx_pct = 50;
     g->cy_pct = 50;
     inner = val + at + fnlen;
@@ -38603,25 +38649,13 @@ static int css_grad_parse(const char *val,
                     g->ang = amap[vert + 1][horiz + 1];
                     is_dir = 1;
                 }
-            } else if (css_grad_num(&q, &milli) &&
-                       (css_grad_word(q, "deg") ||
-                        css_grad_word(q, "turn") ||
-                        css_grad_word(q, "rad") ||
-                        css_grad_word(q, "grad"))) {
-                int ang;
-                if (css_grad_word(q, "turn"))
-                    ang = milli * 360 / 1000;
-                else if (css_grad_word(q, "rad"))
-                    ang = (int)((long)milli * 57296 /
-                                1000000);
-                else if (css_grad_word(q, "grad"))
-                    ang = milli * 9 / 10000;
-                else
-                    ang = (milli + (milli >= 0 ? 500
-                                               : -500)) /
-                          1000;
-                g->ang = ((ang % 360) + 360) % 360;
-                is_dir = 1;
+            } else if (css_grad_num(&q, &milli)) {
+                int perm, ang, ulen;
+                if (css_grad_angle_unit(q, milli, &perm,
+                                        &ang, &ulen)) {
+                    g->ang = ((ang % 360) + 360) % 360;
+                    is_dir = 1;
+                }
             }
         } else if (seg0 && (kind == 2 || kind == 4)) {
             /* prelude iff it carries a shape/size/at
@@ -38701,9 +38735,75 @@ static int css_grad_parse(const char *val,
                     }
                 }
             }
+        } else if (seg0 && (kind == 5 || kind == 6) &&
+                   (css_grad_word(seg, "from") ||
+                    css_grad_word(seg, "at"))) {
+            /* CSSGRAD-S2: conic prelude - from
+               <angle> and/or at <position> (keyword/
+               % centre, px ignored as radial; either
+               order accepted, stated subset) */
+            const char *q = seg;
+            int cx_set = 0, cy_set = 0;
+            is_pre = 1;
+            while (*q) {
+                int milli;
+                while (*q == ' ' || *q == '\t')
+                    q++;
+                if (!*q)
+                    break;
+                if (css_grad_word(q, "from")) {
+                    int perm, ang, ulen;
+                    q += 4;
+                    if (css_grad_num(&q, &milli) &&
+                        css_grad_angle_unit(q, milli,
+                                            &perm, &ang,
+                                            &ulen)) {
+                        g->ang = ((ang % 360) + 360) %
+                                 360;
+                        q += ulen;
+                    }
+                } else if (css_grad_word(q, "at")) {
+                    q += 2;
+                } else if (css_grad_word(q, "left")) {
+                    g->cx_pct = 0; cx_set = 1; q += 4;
+                } else if (css_grad_word(q, "right")) {
+                    g->cx_pct = 100; cx_set = 1; q += 5;
+                } else if (css_grad_word(q, "top")) {
+                    g->cy_pct = 0; cy_set = 1; q += 3;
+                } else if (css_grad_word(q, "bottom")) {
+                    g->cy_pct = 100; cy_set = 1; q += 6;
+                } else if (css_grad_word(q, "center")) {
+                    if (!cx_set) {
+                        g->cx_pct = 50; cx_set = 1;
+                    } else if (!cy_set) {
+                        g->cy_pct = 50; cy_set = 1;
+                    }
+                    q += 6;
+                } else if (css_grad_num(&q, &milli)) {
+                    if (*q == '%') {
+                        q++;
+                        if (!cx_set) {
+                            g->cx_pct = milli / 1000;
+                            cx_set = 1;
+                        } else if (!cy_set) {
+                            g->cy_pct = milli / 1000;
+                            cy_set = 1;
+                        }
+                    } else if (q[0] == 'p' &&
+                               q[1] == 'x') {
+                        q += 2; /* px centre: stated
+                                   ignored */
+                    }
+                } else {
+                    while (*q && *q != ' ' &&
+                           *q != '\t')
+                        q++;
+                }
+            }
         }
         if (!is_dir && !is_pre && seg[0])
-            css_grad_stop(g, seg);
+            css_grad_stop(g, seg,
+                          kind == 5 || kind == 6);
         seg0 = 0;
         /* b in the original string: recompute end */
         {
@@ -56228,12 +56328,23 @@ static int grad_serialize(const struct web_grad *g,
     if (cap <= 0)
         return -1;
     buf[0] = 0;
-    if (g->kind >= 3)
+    if (g->kind == 3 || g->kind == 4 || g->kind == 6)
         grad_ser_add(buf, cap, &o, "repeating-");
     if (g->kind == 1 || g->kind == 3) {
         grad_ser_add(buf, cap, &o, "linear-gradient(");
         grad_ser_num(buf, cap, &o, g->ang);
         grad_ser_add(buf, cap, &o, "deg");
+    } else if (g->kind == 5 || g->kind == 6) {
+        /* CSSGRAD-S2: from angle + centre; stops
+           serialize in deg below */
+        grad_ser_add(buf, cap, &o,
+                     "conic-gradient(from ");
+        grad_ser_num(buf, cap, &o, g->ang);
+        grad_ser_add(buf, cap, &o, "deg at ");
+        grad_ser_num(buf, cap, &o, g->cx_pct);
+        grad_ser_add(buf, cap, &o, "% ");
+        grad_ser_num(buf, cap, &o, g->cy_pct);
+        grad_ser_add(buf, cap, &o, "%");
     } else {
         grad_ser_add(buf, cap, &o, "radial-gradient(");
         grad_ser_add(buf, cap, &o,
@@ -56280,6 +56391,30 @@ static int grad_serialize(const struct web_grad *g,
             }
         }
         grad_ser_add(buf, cap, &o, ") ");
+        if (g->kind == 5 || g->kind == 6) {
+            /* CSSGRAD-S2: permille of a turn -> deg
+               (2 decimals, trailing zero trimmed) */
+            int d100 = g->stop_pos[i] * 36;
+            int rem;
+            if (d100 < 0) {
+                grad_ser_add(buf, cap, &o, "-");
+                d100 = -d100;
+            }
+            grad_ser_num(buf, cap, &o, d100 / 100);
+            rem = d100 % 100;
+            if (rem) {
+                char fr[4];
+                fr[0] = '.';
+                fr[1] = (char)('0' + rem / 10);
+                fr[2] = (char)('0' + rem % 10);
+                fr[3] = 0;
+                if (fr[2] == '0')
+                    fr[2] = 0;
+                grad_ser_add(buf, cap, &o, fr);
+            }
+            grad_ser_add(buf, cap, &o, "deg");
+            continue;
+        }
         /* position permille -> percent (1 decimal) */
         {
             int pos = g->stop_pos[i];
@@ -78543,6 +78678,47 @@ static void web_paint_bgimg(struct web_box *B, int bx,
    over background-color with the box opacity,
    like the url() layer. Repeating kinds tile by
    the first-to-last stop span. */
+/* CSSGRAD-S2: pixel angle as permille of a turn,
+   CSS conic convention (0 = top, clockwise), via
+   integer CORDIC vectoring on (x = up, y = right);
+   the centre pixel itself reads 0. */
+static int grad_conic_permille(int dx, int dy)
+{
+    static const int atan_tab[16] = {
+        45000, 26565, 14036, 7125, 3576, 1790, 895,
+        448, 224, 112, 56, 28, 14, 7, 4, 2
+    }; /* atan(2^-i) in milli-degrees */
+    long x = -(long)dy, y = dx;
+    int ang = 0, i;
+    if (!x && !y)
+        return 0;
+    if (x < 0) {
+        x = -x;
+        y = -y;
+        ang = 180000;
+    }
+    x <<= 12;
+    y <<= 12;
+    for (i = 0; i < 16; i++) {
+        long xn;
+        if (y > 0) {
+            xn = x + (y >> i);
+            y = y - (x >> i);
+            x = xn;
+            ang += atan_tab[i];
+        } else if (y < 0) {
+            xn = x - (y >> i);
+            y = y + (x >> i);
+            x = xn;
+            ang -= atan_tab[i];
+        } else
+            break;
+    }
+    ang %= 360000;
+    if (ang < 0)
+        ang += 360000;
+    return ang / 360;
+}
 static void web_paint_grad(struct web_box *B, int bx,
                            int by, int bh, int cy0,
                            int cy1)
@@ -78601,6 +78777,14 @@ static void web_paint_grad(struct web_box *B, int bx,
                 long Y = 2L * (y - by) - (H - 1);
                 t = 500 + (int)(500L * (X * dx + Y * dy) /
                                 denom);
+            } else if (g->kind == 5 || g->kind == 6) {
+                /* CSSGRAD-S2: angle about the centre,
+                   rotated by the from angle */
+                t = grad_conic_permille(x - ccx,
+                                        y - ccy) -
+                    (g->ang * 1000 + 180) / 360;
+                if (t < 0)
+                    t += 1000;
             } else if (g->shape == 1) {
                 int ddx = x - ccx, ddy = y - ccy;
                 t = (int)isqrt64((u64)(ddx * ddx) +
@@ -78612,7 +78796,8 @@ static void web_paint_grad(struct web_box *B, int bx,
                 t = (int)isqrt64((u64)(nx * nx) +
                                  (u64)(ny * ny));
             }
-            if (g->kind >= 3) {
+            if (g->kind == 3 || g->kind == 4 ||
+                g->kind == 6) {
                 int per = g->stop_pos[g->nstop - 1] -
                           g->stop_pos[0];
                 if (per > 0) {

@@ -53219,6 +53219,256 @@ setTimeout(function () {
 """
 
 
+# CSSGRAD-S2: conic gradient background layer.
+# Same slot/mutex/wire rules as CSSGRAD-S1: conic
+# never fetches; url() legs use their own endpoints
+# (conicwire1/coniclayer must never hit the wire -
+# the conic layer wins before registration;
+# conicswap/conicfirst/conicdyn prove a url()
+# taking the slot back, or holding the first layer,
+# does fetch; coniccsp proves CSP img-src 'none'
+# still blocks the url() beside a painting conic).
+for _name in ("conicwire1", "conicswap", "conicdyn",
+              "coniclayer", "conicfirst", "coniccsp"):
+    DYN_SUB[f"/dyn-bg-{_name}.png"] = (DEMO_PNG,
+                                   "image/png")
+CSSCONIC_PAGE = DYN_HEAD + """<title>CSSCONIC Fixture</title>
+<style>
+  .bb { width: 320px; height: 56px;
+        background-color: rgb(30, 41, 59); }
+  #k1 { height: 160px;
+        background-image: conic-gradient(
+          red 0deg 90deg, blue 90deg 180deg,
+          yellow 180deg 270deg,
+          magenta 270deg 360deg); }
+  #k2 { background-image:
+          conic-gradient(from 90deg at 25% 75%,
+                         red, blue); }
+  #k3 { background-image:
+          conic-gradient(red 0%, yellow, blue 100%); }
+  #k4 { background-image:
+          conic-gradient(red 180deg, blue 90deg,
+                         lime 360deg); }
+  #k5 { background-image:
+          repeating-conic-gradient(
+            red 0deg 45deg, blue 45deg 90deg); }
+  #k6 { background-image:
+          conic-gradient(at left top, orange,
+                         purple); }
+  #k7 { background:
+          conic-gradient(from 45deg, lime, navy)
+          #123456; }
+  #k8 { background-color: rgb(0, 0, 255);
+        background-image:
+          conic-gradient(rgba(255, 0, 0, 0),
+                         rgba(255, 0, 0, 1)); }
+  #k9 { background-image:
+          conic-gradient(from 0.25turn, red 0turn,
+                         blue 0.5turn); }
+  #m1 { background-image:
+          url("/dyn-bg-conicwire1.png"); }
+  #m1 { background-image:
+          conic-gradient(teal, maroon); }
+  #m2 { background-image:
+          conic-gradient(teal, maroon); }
+  #m2 { background-image:
+          url("/dyn-bg-conicswap.png");
+        background-repeat: no-repeat;
+        background-size: 120px 50px; }
+  #m3 { background-image:
+          conic-gradient(teal, maroon); }
+  #m3 { background-image: none; }
+  #m4 { background-image:
+          conic-gradient(teal, maroon); }
+  #m4 { background: rgb(90, 90, 90); }
+  #m5 { background-image:
+          conic-gradient(red, blue),
+          linear-gradient(to right, lime, navy); }
+  #m6 { background-image:
+          linear-gradient(to right, lime, navy),
+          conic-gradient(red, blue); }
+  #m7 { background-image:
+          conic-gradient(teal, maroon),
+          url("/dyn-bg-coniclayer.png"); }
+  #m8 { background-image:
+          url("/dyn-bg-conicfirst.png"),
+          conic-gradient(red, blue);
+        background-repeat: no-repeat;
+        background-size: 120px 50px; }
+</style>
+</head>
+<body>
+<h1>CSSCONIC Fixture</h1>
+<div id="ok"></div>
+<div class="bb" id="k1"></div>
+<div class="bb" id="k2"></div>
+<div class="bb" id="k3"></div>
+<div class="bb" id="k4"></div>
+<div class="bb" id="k5"></div>
+<div class="bb" id="k6"></div>
+<div class="bb" id="k7"></div>
+<div class="bb" id="k8"></div>
+<div class="bb" id="k9"></div>
+<div class="bb" id="m1"></div>
+<div class="bb" id="m2"></div>
+<div class="bb" id="m3"></div>
+<div class="bb" id="m4"></div>
+<div class="bb" id="m5"></div>
+<div class="bb" id="m6"></div>
+<div class="bb" id="m7"></div>
+<div class="bb" id="m8"></div>
+<div class="bb" id="d1"></div>
+<div id="log">log</div>
+<script>
+""" + DYN_COMMON + """
+function bg(id) {
+  return getComputedStyle(
+    document.getElementById(id)).backgroundImage;
+}
+ok = leg("conic-quadrants-double-pos",
+  bg("k1") === "conic-gradient(from 0deg at 50% 50%, " +
+    "rgb(255, 0, 0) 0deg, rgb(255, 0, 0) 90deg, " +
+    "rgb(0, 0, 255) 90deg, rgb(0, 0, 255) 180deg, " +
+    "rgb(255, 255, 0) 180deg, rgb(255, 255, 0) 270deg, " +
+    "rgb(255, 0, 255) 270deg, rgb(255, 0, 255) 360deg)",
+  bg("k1")) && ok;
+ok = leg("conic-from-at",
+  bg("k2").indexOf(
+    "conic-gradient(from 90deg at 25% 75%") === 0 &&
+  bg("k2").indexOf("rgb(0, 0, 255) 360deg") >= 0,
+  bg("k2")) && ok;
+ok = leg("conic-pct-missing-dist",
+  bg("k3").indexOf("rgb(255, 255, 0) 180deg") >= 0,
+  bg("k3")) && ok;
+ok = leg("conic-monotonic-clamp",
+  bg("k4").indexOf("rgb(0, 0, 255) 180deg") >= 0,
+  bg("k4")) && ok;
+ok = leg("conic-repeating",
+  bg("k5").indexOf(
+    "repeating-conic-gradient(from 0deg") === 0 &&
+  bg("k5").indexOf("rgb(0, 0, 255) 90deg") >= 0,
+  bg("k5")) && ok;
+ok = leg("conic-at-keyword",
+  bg("k6").indexOf("at 0% 0%") >= 0, bg("k6")) && ok;
+ok = leg("conic-shorthand",
+  bg("k7").indexOf("conic-gradient(from 45deg") === 0,
+  bg("k7")) && ok;
+ok = leg("conic-alpha-stop",
+  bg("k8").indexOf("rgba(255, 0, 0, 0) 0deg") >= 0,
+  bg("k8")) && ok;
+ok = leg("conic-turn-units",
+  bg("k9").indexOf("conic-gradient(from 90deg") === 0 &&
+  bg("k9").indexOf("rgb(0, 0, 255) 180deg") >= 0,
+  bg("k9")) && ok;
+ok = leg("conic-over-url",
+  bg("m1").indexOf("conic-gradient(") === 0,
+  bg("m1")) && ok;
+ok = leg("url-over-conic",
+  bg("m2").indexOf("/dyn-bg-conicswap.png") >= 0,
+  bg("m2")) && ok;
+ok = leg("conic-none-clear", bg("m3") === "none",
+  bg("m3")) && ok;
+ok = leg("conic-shorthand-clear", bg("m4") === "none",
+  bg("m4")) && ok;
+ok = leg("conic-layer-first",
+  bg("m5").indexOf("conic-gradient(") === 0,
+  bg("m5")) && ok;
+ok = leg("linear-layer-first",
+  bg("m6").indexOf("linear-gradient(90deg") === 0,
+  bg("m6")) && ok;
+ok = leg("conic-layer-over-url",
+  bg("m7").indexOf("conic-gradient(") === 0,
+  bg("m7")) && ok;
+ok = leg("url-layer-first",
+  bg("m8").indexOf("/dyn-bg-conicfirst.png") >= 0,
+  bg("m8")) && ok;
+var d1 = document.getElementById("d1");
+d1.style.setProperty("background-image",
+  "conic-gradient(from 90deg, red, blue)");
+ok = leg("conic-dyn-setproperty",
+  bg("d1").indexOf("conic-gradient(from 90deg") === 0 &&
+  d1.style.backgroundImage.indexOf(
+    "conic-gradient") >= 0,
+  bg("d1") + " | " + d1.style.backgroundImage) && ok;
+d1.style.setProperty("background-image", "none");
+ok = leg("conic-dyn-none", bg("d1") === "none",
+  bg("d1")) && ok;
+d1.style.setProperty("background-image",
+                     'url("/dyn-bg-conicdyn.png")');
+ok = leg("conic-dyn-url",
+  bg("d1").indexOf("/dyn-bg-conicdyn.png") >= 0,
+  bg("d1")) && ok;
+setTimeout(function () {
+  d1.style.setProperty("background-image",
+    "repeating-conic-gradient(magenta 0deg 30deg, " +
+    "cyan 30deg 60deg)");
+  ok = leg("conic-dyn-back",
+    bg("d1").indexOf(
+      "repeating-conic-gradient(from 0deg") === 0,
+    bg("d1")) && ok;
+  finish();
+}, 400);
+</script>
+</body>
+</html>
+"""
+CSSCONIC_CSP_PAGE = DYN_HEAD + """<title>CSSCONIC CSP</title>
+<style>
+  .bb { width: 320px; height: 80px;
+        background-color: rgb(30, 41, 59); }
+  #c1 { background-image:
+          conic-gradient(red 0deg 90deg,
+                         blue 90deg 180deg,
+                         yellow 180deg 270deg,
+                         magenta 270deg 360deg); }
+  #c2 { background-image:
+          url("/dyn-bg-coniccsp.png");
+        background-repeat: no-repeat;
+        background-size: 120px 80px; }
+  #c3 { background-image:
+          repeating-conic-gradient(
+            lime 0deg 30deg, navy 30deg 60deg); }
+</style>
+</head>
+<body>
+<h1>CSSCONIC CSP</h1>
+<div id="ok"></div>
+<div class="bb" id="c1"></div>
+<div class="bb" id="c2"></div>
+<div class="bb" id="c3"></div>
+<div class="bb" id="c4"></div>
+<div id="log">log</div>
+<script nonce="cssconic">
+""" + DYN_COMMON + """
+function bg(id) {
+  return getComputedStyle(
+    document.getElementById(id)).backgroundImage;
+}
+var c4 = document.getElementById("c4");
+c4.style.setProperty("background-image",
+  "conic-gradient(from 45deg, orange, purple)");
+setTimeout(function () {
+  ok = leg("conic-csp-conic",
+    bg("c1").indexOf("conic-gradient(from 0deg") === 0,
+    bg("c1")) && ok;
+  ok = leg("conic-csp-url-computed",
+    bg("c2").indexOf("/dyn-bg-coniccsp.png") >= 0,
+    bg("c2")) && ok;
+  ok = leg("conic-csp-repeating",
+    bg("c3").indexOf(
+      "repeating-conic-gradient(from 0deg") === 0,
+    bg("c3")) && ok;
+  ok = leg("conic-csp-dyn",
+    bg("c4").indexOf("conic-gradient(from 45deg") === 0,
+    bg("c4")) && ok;
+  finish();
+}, 400);
+</script>
+</body>
+</html>
+"""
+
+
 # WGATE-S1 fixtures: worker/SW realm fetch gate.
 # The page lives on http://127.0.0.1:8130, cross-origin
 # targets on http://localhost:8130 (the CORS-S1 dual
@@ -56321,6 +56571,12 @@ ROUTE_HEADERS = {
          "script-src 'nonce-cssgrad'; img-src 'none'; "
          "style-src 'unsafe-inline' 'self'"),
     ],
+    # CSSGRAD-S2: same img-src 'none' shape for conic.
+    "/cssconic-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-cssconic'; img-src 'none'; "
+         "style-src 'unsafe-inline' 'self'"),
+    ],
     "/dynload5-csp.html": [
         ("Content-Security-Policy",
          "script-src 'nonce-csp5' 'self'; "
@@ -56538,6 +56794,8 @@ ROUTES = {
     "/cssbg-csp.html": (200, CSSBG_CSP_PAGE),
     "/cssgrad.html": (200, CSSGRAD_PAGE),
     "/cssgrad-csp.html": (200, CSSGRAD_CSP_PAGE),
+    "/cssconic.html": (200, CSSCONIC_PAGE),
+    "/cssconic-csp.html": (200, CSSCONIC_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),
