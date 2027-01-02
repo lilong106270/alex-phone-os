@@ -2710,6 +2710,18 @@ JS_CS_GETTER(outline_width, "outline-width")
 JS_CS_GETTER(outline_style, "outline-style")
 JS_CS_GETTER(outline_color, "outline-color")
 JS_CS_GETTER(outline_offset, "outline-offset")
+/* BORDERIMG-S1 */
+JS_CS_GETTER(border_image, "border-image")
+JS_CS_GETTER(border_image_source,
+             "border-image-source")
+JS_CS_GETTER(border_image_slice,
+             "border-image-slice")
+JS_CS_GETTER(border_image_width,
+             "border-image-width")
+JS_CS_GETTER(border_image_outset,
+             "border-image-outset")
+JS_CS_GETTER(border_image_repeat,
+             "border-image-repeat")
 
 static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("color", js_cs_color_get, js_noop_set),
@@ -2847,6 +2859,25 @@ static const JSCFunctionListEntry js_cs_proto_funcs[] = {
                    js_noop_set),
     JS_CGETSET_DEF("outlineOffset",
                    js_cs_outline_offset_get,
+                   js_noop_set),
+    /* BORDERIMG-S1 */
+    JS_CGETSET_DEF("borderImage",
+                   js_cs_border_image_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("borderImageSource",
+                   js_cs_border_image_source_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("borderImageSlice",
+                   js_cs_border_image_slice_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("borderImageWidth",
+                   js_cs_border_image_width_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("borderImageOutset",
+                   js_cs_border_image_outset_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("borderImageRepeat",
+                   js_cs_border_image_repeat_get,
                    js_noop_set),
     JS_CFUNC_DEF("getPropertyValue", 1, js_cs_getprop),
 };
@@ -11601,6 +11632,18 @@ JS_ST_PAIR(outline_width, "outline-width")
 JS_ST_PAIR(outline_style, "outline-style")
 JS_ST_PAIR(outline_color, "outline-color")
 JS_ST_PAIR(outline_offset, "outline-offset")
+/* BORDERIMG-S1 */
+JS_ST_PAIR(border_image, "border-image")
+JS_ST_PAIR(border_image_source,
+           "border-image-source")
+JS_ST_PAIR(border_image_slice,
+           "border-image-slice")
+JS_ST_PAIR(border_image_width,
+           "border-image-width")
+JS_ST_PAIR(border_image_outset,
+           "border-image-outset")
+JS_ST_PAIR(border_image_repeat,
+           "border-image-repeat")
 
 static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("display", js_st_display_get,
@@ -11733,6 +11776,25 @@ static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("outlineOffset",
                    js_st_outline_offset_get,
                    js_st_outline_offset_set),
+    /* BORDERIMG-S1 */
+    JS_CGETSET_DEF("borderImage",
+                   js_st_border_image_get,
+                   js_st_border_image_set),
+    JS_CGETSET_DEF("borderImageSource",
+                   js_st_border_image_source_get,
+                   js_st_border_image_source_set),
+    JS_CGETSET_DEF("borderImageSlice",
+                   js_st_border_image_slice_get,
+                   js_st_border_image_slice_set),
+    JS_CGETSET_DEF("borderImageWidth",
+                   js_st_border_image_width_get,
+                   js_st_border_image_width_set),
+    JS_CGETSET_DEF("borderImageOutset",
+                   js_st_border_image_outset_get,
+                   js_st_border_image_outset_set),
+    JS_CGETSET_DEF("borderImageRepeat",
+                   js_st_border_image_repeat_get,
+                   js_st_border_image_repeat_set),
     /* HOUDINI-S1 */
     JS_CFUNC_DEF("setProperty", 2, js_st_set_property),
     JS_CFUNC_DEF("getPropertyValue", 1,

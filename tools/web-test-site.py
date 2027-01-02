@@ -245,6 +245,40 @@ def _demo_png():
 
 DEMO_PNG = _demo_png()
 
+
+def _bi_png():
+    """BORDERIMG-S1 known-pattern image, 90x90 RGB:
+    a 3x3 grid of 30px solid cells (red/magenta/
+    green, orange/white/cyan, blue/yellow/purple),
+    so border-image-slice 30 cuts exactly on the
+    cell boundaries and every nine-slice region
+    has its own colour."""
+    def chunk(typ, data):
+        c = struct.pack(">I", len(data)) + typ + data
+        return c + struct.pack(
+            ">I", zlib.crc32(typ + data) & 0xFFFFFFFF)
+
+    cells = [(255, 0, 0), (255, 0, 255), (0, 200, 0),
+             (255, 128, 0), (255, 255, 255),
+             (0, 255, 255),
+             (0, 0, 255), (255, 215, 0),
+             (128, 0, 255)]
+    raw = bytearray()
+    for y in range(90):
+        raw.append(0)
+        for x in range(90):
+            raw += bytes(cells[(y // 30) * 3 +
+                               x // 30])
+    png = bytearray(b"\x89PNG\r\n\x1a\n")
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", 90, 90,
+                                       8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(bytes(raw)))
+    png += chunk(b"IEND", b"")
+    return bytes(png)
+
+
+BI_PNG = _bi_png()
+
 # WEBP-S1 known-pattern image: 160x100 four-quadrant
 # pattern (red/green/blue/yellow) with a gray ramp band
 # across the middle, encoded by Pillow (quality=88) in
@@ -51533,6 +51567,8 @@ var iv = setInterval(function () {
 # known boxes. Served by Handler._dyn (WEBTEST DYN
 # wire log), ACAO * on every leg.
 DYN_SUB = {
+    "/dyn-bi.png": (BI_PNG, "image/png"),
+    "/dyn-bi-csp.png": (BI_PNG, "image/png"),
     "/dyn-img1.png": (DEMO_PNG, "image/png"),
     "/dyn-img2.png": (DEMO_PNG, "image/png"),
     "/dyn-img3.png": (DEMO_PNG, "image/png"),
@@ -55073,6 +55109,274 @@ setTimeout(function () {
 """
 
 
+# BORDERIMG-S1 fixtures: border-image shorthand/
+# longhands parse/cascade/computed/paint. Paint
+# rows first (url nine-slice, fill centre, space
+# gaps, outset expansion, round rescale, gradient
+# following border-radius), then computed legs.
+# The source image is BI_PNG: a 90x90 nine-colour
+# grid (30px cells), so slice 30 cuts exactly on
+# the cell boundaries.
+CSSBORDERIMG_PAGE = DYN_HEAD + """<title>CSSBORDERIMG Fixture</title>
+<style>
+  .pp { width: 260px; height: 56px;
+        margin: 24px 0 24px 70px;
+        border: 20px solid rgb(30, 41, 59);
+        background-color: rgb(30, 41, 59); }
+  #p1 { border-image: url("/dyn-bi.png") 30; }
+  #p2 { border-image: url("/dyn-bi.png") 30 fill; }
+  #p3 { border-image: url("/dyn-bi.png") 30
+          / 40px / 0 space; }
+  #p4 { border-image: url("/dyn-bi.png") 30
+          / 20px / 14px; }
+  #p5 { border-image: url("/dyn-bi.png") 30
+          / 40px / 0 round; }
+  #p6 { border-image:
+          linear-gradient(rgb(255, 0, 128),
+                          rgb(255, 0, 128))
+          25% / 24px;
+        border-radius: 34px; }
+  .cc { height: 8px; }
+  #b1 { border-image: url("/dyn-bi.png") 30; }
+  #b2 { border-image:
+          linear-gradient(to right, red, blue)
+          25% fill / 10px / 5px round; }
+  #b3 { border-image-width: 10px 20% 2 auto; }
+  #b4 { border-image-outset: 5px 2;
+        border-image-width: 1 2 1 2; }
+  #b5 { border-image-repeat: round space;
+        border-image-slice: 10 20 10 20; }
+  #b6 { border-image: url("/dyn-bi.png") 30 fill
+          / 10px / 5px round;
+        border-image: url("/dyn-bi.png"); }
+  #b7 { border-image-slice: 12.5;
+        border-image-width: 1.5; }
+  #b8 { border-image-source:
+          radial-gradient(circle, red, blue); }
+  #b9 { border-image-source:
+          conic-gradient(red, blue); }
+  .casc { border-image: url("/dyn-bi.png") 30
+            / 10px; }
+  #casc { border-image-width: 22px;
+          border-image-repeat: space; }
+  #par { border-image: url("/dyn-bi.png") 30 fill
+           / 10px / 5px round; }
+  #inh { border-image: inherit; }
+  #inh2 { border-image-slice: inherit;
+          border-image-repeat: inherit; }
+  #init { border-image: initial; }
+  #noinh { }
+  #x1 { border-image-slice: -5; }
+  #x2 { border-image-width: 1em; }
+  #x3 { border-image-repeat: wobbly; }
+  #x4 { border-image: url("/dyn-bi.png") 30
+          bogus; }
+  #x5 { border-image: / 10px; }
+  #x6 { border-image: url("/dyn-bi.png") 30;
+        border-image: url("/dyn-bi.png") 30
+          bogus; }
+  #x7 { border-image-slice: fill; }
+  #x8 { border-image-slice: 30;
+        border-image-slice: -5; }
+  #x9 { border-image-outset: 10%; }
+  #x10 { border-image: url("/dyn-bi.png")
+           url("/dyn-bi.png") 30; }
+</style>
+</head>
+<body>
+<h1>CSSBORDERIMG Fixture</h1>
+<div id="ok"></div>
+<div class="pp" id="p1"></div>
+<div class="pp" id="p2"></div>
+<div class="pp" id="p3"></div>
+<div class="pp" id="p4"></div>
+<div class="pp" id="p5"></div>
+<div class="pp" id="p6"></div>
+<div class="cc" id="plain"></div>
+<div class="cc" id="b1"></div>
+<div class="cc" id="b2"></div>
+<div class="cc" id="b3"></div>
+<div class="cc" id="b4"></div>
+<div class="cc" id="b5"></div>
+<div class="cc" id="b6"></div>
+<div class="cc" id="b7"></div>
+<div class="cc" id="b8"></div>
+<div class="cc" id="b9"></div>
+<div class="cc casc" id="casc"></div>
+<div class="cc" id="par"><span id="inh">x</span><span id="inh2">y</span><span id="init">z</span><span id="noinh">w</span></div>
+<div class="cc" id="x1"></div>
+<div class="cc" id="x2"></div>
+<div class="cc" id="x3"></div>
+<div class="cc" id="x4"></div>
+<div class="cc" id="x5"></div>
+<div class="cc" id="x6"></div>
+<div class="cc" id="x7"></div>
+<div class="cc" id="x8"></div>
+<div class="cc" id="x9"></div>
+<div class="cc" id="x10"></div>
+<div class="cc" id="d1"></div>
+<div id="log">log</div>
+<script>
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+ok = leg("bi-default",
+  cs("plain").borderImage ===
+    "none 100% / 1 / 0 stretch" &&
+  cs("plain").borderImageSource === "none" &&
+  cs("plain").borderImageSlice === "100%" &&
+  cs("plain").borderImageWidth === "1" &&
+  cs("plain").borderImageOutset === "0" &&
+  cs("plain").borderImageRepeat === "stretch",
+  cs("plain").borderImage) && ok;
+ok = leg("bi-basic-url",
+  cs("b1").borderImage ===
+    'url("/dyn-bi.png") 30 / 1 / 0 stretch' &&
+  cs("b1").borderImageSource ===
+    'url("/dyn-bi.png")' &&
+  cs("b1").borderImageSlice === "30",
+  cs("b1").borderImage) && ok;
+ok = leg("bi-gradient-fill",
+  cs("b2").borderImage ===
+    "linear-gradient(90deg, rgb(255, 0, 0) 0%, " +
+    "rgb(0, 0, 255) 100%) 25% fill / 10px / " +
+    "5px round" &&
+  cs("b2").borderImageSlice === "25% fill" &&
+  cs("b2").borderImageWidth === "10px" &&
+  cs("b2").borderImageOutset === "5px" &&
+  cs("b2").borderImageRepeat === "round",
+  cs("b2").borderImage) && ok;
+ok = leg("bi-width-forms",
+  cs("b3").borderImageWidth ===
+    "10px 20% 2 auto" &&
+  cs("b7").borderImageWidth === "1.5" &&
+  cs("b7").borderImageSlice === "12.5",
+  cs("b3").borderImageWidth + "|" +
+  cs("b7").borderImage) && ok;
+ok = leg("bi-outset-minimise",
+  cs("b4").borderImageOutset === "5px 2" &&
+  cs("b4").borderImageWidth === "1 2",
+  cs("b4").borderImage) && ok;
+ok = leg("bi-repeat-slice-minimise",
+  cs("b5").borderImageRepeat === "round space" &&
+  cs("b5").borderImageSlice === "10 20",
+  cs("b5").borderImage) && ok;
+ok = leg("bi-shorthand-reset",
+  cs("b6").borderImage ===
+    'url("/dyn-bi.png") 100% / 1 / 0 stretch',
+  cs("b6").borderImage) && ok;
+ok = leg("bi-radial-conic-source",
+  cs("b8").borderImageSource ===
+    "radial-gradient(circle at 50% 50%, " +
+    "rgb(255, 0, 0) 0%, rgb(0, 0, 255) 100%)" &&
+  cs("b9").borderImageSource ===
+    "conic-gradient(from 0deg at 50% 50%, " +
+    "rgb(255, 0, 0) 0deg, rgb(0, 0, 255) 360deg)",
+  cs("b8").borderImageSource + "|" +
+  cs("b9").borderImageSource) && ok;
+ok = leg("bi-cascade-longhand",
+  cs("casc").borderImage ===
+    'url("/dyn-bi.png") 30 / 22px / 0 space',
+  cs("casc").borderImage) && ok;
+ok = leg("bi-inherit",
+  cs("inh").borderImage ===
+    'url("/dyn-bi.png") 30 fill / 10px / 5px ' +
+    "round" &&
+  cs("inh2").borderImageSlice === "30 fill" &&
+  cs("inh2").borderImageRepeat === "round" &&
+  cs("init").borderImage ===
+    "none 100% / 1 / 0 stretch" &&
+  cs("noinh").borderImageSource === "none",
+  cs("inh").borderImage + "|" +
+  cs("noinh").borderImage) && ok;
+ok = leg("bi-invalid-dropped",
+  cs("x1").borderImageSlice === "100%" &&
+  cs("x2").borderImageWidth === "1" &&
+  cs("x3").borderImageRepeat === "stretch" &&
+  cs("x4").borderImageSource === "none" &&
+  cs("x5").borderImage ===
+    "none 100% / 1 / 0 stretch" &&
+  cs("x7").borderImageSlice === "100%" &&
+  cs("x9").borderImageOutset === "0" &&
+  cs("x10").borderImageSource === "none" &&
+  cs("x6").borderImage ===
+    'url("/dyn-bi.png") 30 / 1 / 0 stretch' &&
+  cs("x8").borderImageSlice === "30",
+  cs("x6").borderImage + "|" +
+  cs("x8").borderImage) && ok;
+ok = leg("bi-getproperty",
+  cs("b1").getPropertyValue("border-image") ===
+    cs("b1").borderImage &&
+  cs("b2").getPropertyValue(
+    "border-image-slice") === "25% fill",
+  cs("b1").getPropertyValue("border-image")) && ok;
+var d1 = document.getElementById("d1");
+d1.style.borderImage =
+  'url("/dyn-bi.png") 30 fill / 12px round';
+d1.style.borderImageSlice = "10%";
+ok = leg("bi-dyn-style",
+  cs("d1").borderImage ===
+    'url("/dyn-bi.png") 10% / 12px / 0 round' &&
+  d1.style.borderImage.indexOf("dyn-bi") >= 0,
+  cs("d1").borderImage + "|" +
+  d1.style.borderImage) && ok;
+d1.style.removeProperty("border-image-slice");
+d1.style.setProperty("border-image", "none");
+ok = leg("bi-dyn-none",
+  cs("d1").borderImage ===
+    "none 100% / 1 / 0 stretch" &&
+  cs("d1").borderImageSource === "none",
+  cs("d1").borderImage) && ok;
+setTimeout(finish, 400);
+</script>
+</body>
+</html>
+"""
+CSSBORDERIMG_CSP_PAGE = DYN_HEAD + """<title>CSSBORDERIMG CSP</title>
+<style>
+  .pp { width: 260px; height: 56px;
+        margin: 24px 0 24px 70px;
+        background-color: rgb(30, 41, 59); }
+  #c1 { border: 20px solid magenta;
+        border-image: url("/dyn-bi-csp.png") 30
+          / 20px; }
+  #c2 { border: 20px solid rgb(30, 41, 59);
+        border-image:
+          linear-gradient(rgb(0, 255, 0),
+                          rgb(0, 255, 0))
+          25% fill / 20px; }
+</style>
+</head>
+<body>
+<h1>CSSBORDERIMG CSP</h1>
+<div id="ok"></div>
+<div class="pp" id="c1"></div>
+<div class="pp" id="c2"></div>
+<div id="log">log</div>
+<script nonce="cssborderimg">
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+setTimeout(function () {
+  ok = leg("bi-csp-list",
+    cs("c1").borderImage ===
+      'url("/dyn-bi-csp.png") 30 / 20px / 0 ' +
+      "stretch" &&
+    cs("c2").borderImageSlice === "25% fill" &&
+    cs("c2").borderImageSource.indexOf(
+      "linear-gradient") === 0,
+    cs("c1").borderImage + "|" +
+    cs("c2").borderImage) && ok;
+  finish();
+}, 300);
+</script>
+</body>
+</html>
+"""
+
+
 # WGATE-S1 fixtures: worker/SW realm fetch gate.
 # The page lives on http://127.0.0.1:8130, cross-origin
 # targets on http://localhost:8130 (the CORS-S1 dual
@@ -58237,6 +58541,16 @@ ROUTE_HEADERS = {
          "img-src 'none'; "
          "style-src 'unsafe-inline' 'self'"),
     ],
+    # BORDERIMG-S1: img-src 'none' - the url()
+    # source is blocked pre-wire (the ordinary
+    # border paints instead), the gradient source
+    # computes/paints with zero fetch.
+    "/cssborderimg-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-cssborderimg'; "
+         "img-src 'none'; "
+         "style-src 'unsafe-inline' 'self'"),
+    ],
     "/dynload5-csp.html": [
         ("Content-Security-Policy",
          "script-src 'nonce-csp5' 'self'; "
@@ -58476,6 +58790,9 @@ ROUTES = {
     "/cssoutline.html": (200, CSSOUTLINE_PAGE),
     "/cssoutline-csp.html": (200,
                              CSSOUTLINE_CSP_PAGE),
+    "/cssborderimg.html": (200, CSSBORDERIMG_PAGE),
+    "/cssborderimg-csp.html": (200,
+                               CSSBORDERIMG_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),

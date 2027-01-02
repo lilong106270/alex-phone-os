@@ -54964,6 +54964,14 @@ def main_dynload():
     dotted, double, radius curve, groove tones).
     /cssoutline-csp.html (img-src 'none'): url
     layer blocked, outlines compute/paint.
+    /cssborderimg.html: border-image shorthand/
+    longhands computed + nine-slice paint (url
+    corners/edges, fill centre, space gaps,
+    outset expansion, round rescale, gradient
+    radius curve).
+    /cssborderimg-csp.html (img-src 'none'): url
+    source blocked (border fallback paints),
+    gradient source computes/paints.
     Wire: WEBTEST DYN lines (mode/dest/origin/host);
     blocked/inert/unselected targets must have no
     wire hit.
@@ -55912,7 +55920,150 @@ def main_dynload():
         page("127.0.0.1:8130/cssoutline-csp.html",
              "CSSOUTLINE CSP",
              "parallel-cssoutline-csp")
-
+        # BORDERIMG-S1: border-image
+        page("127.0.0.1:8130/cssborderimg.html",
+             "CSSBORDERIMG Fixture",
+             "parallel-cssborderimg-page")
+        # Pixel geometry, scan-based over the paint
+        # rows: the source is a 90x90 nine-colour
+        # grid sliced at 30, so corners/edges carry
+        # their cell colours. Magenta is the top
+        # edge of the five url rows (stretch, fill,
+        # space, outset, round): only the space
+        # row's band has gaps. White is the fill
+        # centre of exactly one row. Red's leftmost
+        # pixel is the outset row's expanded corner.
+        # Violet is the gradient row following the
+        # 34px border radius (corner cut).
+        _b = _Im.open(os.path.join(
+            RESULTS, "parallel-cssborderimg-page.png")
+        ).convert("RGB")
+        def _is_mag7(c):
+            return c[0] > 200 and c[1] < 80 and \
+                c[2] > 200
+        _bands7 = []
+        _run7 = None
+        for _yy in range(380, 1750):
+            _cnt7 = sum(
+                1 for _xx in range(40, 540, 2)
+                if _is_mag7(_b.getpixel((_xx, _yy))))
+            if _cnt7 > 20 and _run7 is None:
+                _run7 = _yy
+            elif _cnt7 <= 20 and _run7 is not None:
+                _bands7.append((_run7, _yy - 1))
+                _run7 = None
+        if _run7 is not None:
+            _bands7.append((_run7, 1749))
+        def _band_gap7(band):
+            _yy = (band[0] + band[1]) // 2
+            _xs = [_xx for _xx in range(40, 540)
+                   if _is_mag7(_b.getpixel((_xx, _yy)))]
+            if not _xs:
+                return None
+            _gap = 0
+            _maxgap = 0
+            for _xx in range(min(_xs), max(_xs) + 1):
+                if _is_mag7(_b.getpixel((_xx, _yy))):
+                    _gap = 0
+                else:
+                    _gap += 1
+                    _maxgap = max(_maxgap, _gap)
+            return _maxgap
+        _gaps7 = [_band_gap7(_bd) for _bd in _bands7[:5]]
+        if not (len(_bands7) >= 5 and
+                _gaps7[0] <= 2 and _gaps7[1] <= 2 and
+                _gaps7[2] >= 3 and _gaps7[3] <= 2 and
+                _gaps7[4] <= 2):
+            raise RuntimeError(
+                f"cssborderimg repeat paint wrong: "
+                f"bands={_bands7} gaps={_gaps7}")
+        def _count7(pred, y1=1400):
+            return sum(
+                1 for _yy in range(380, y1, 2)
+                for _xx in range(40, 540, 2)
+                if pred(_b.getpixel((_xx, _yy))))
+        _white7 = _count7(
+            lambda c: c[0] > 240 and c[1] > 240 and
+            c[2] > 240)
+        _cyan7 = _count7(
+            lambda c: c[0] < 80 and c[1] > 200 and
+            c[2] > 200)
+        _org7 = _count7(
+            lambda c: c[0] > 200 and
+            90 < c[1] < 170 and c[2] < 80)
+        _red_xs7 = [_xx for _yy in range(380, 1400, 2)
+                    for _xx in range(40, 200, 2)
+                    if (lambda c: c[0] > 200 and
+                        c[1] < 80 and c[2] < 80)(
+                        _b.getpixel((_xx, _yy)))]
+        if not (800 < _white7 < 6000 and
+                _cyan7 > 200 and _org7 > 200 and
+                _red_xs7 and min(_red_xs7) <= 98):
+            raise RuntimeError(
+                f"cssborderimg nine-slice paint wrong: "
+                f"white={_white7} cyan={_cyan7} "
+                f"orange={_org7} "
+                f"red_minx={min(_red_xs7) if _red_xs7 else None}")
+        def _bbox7(pred, y0=380, y1=1400):
+            xs, ys = [], []
+            for yy in range(y0, y1, 2):
+                for xx in range(0, 1080, 2):
+                    if pred(_b.getpixel((xx, yy))):
+                        xs.append(xx); ys.append(yy)
+            if not xs:
+                return None
+            return (min(xs), max(xs), min(ys),
+                    max(ys), len(xs))
+        _vio7 = _bbox7(lambda c: c[0] > 200 and
+                       c[1] < 80 and
+                       90 < c[2] < 170)
+        _vio_ok7 = False
+        if _vio7:
+            def _is_vio7(c):
+                return c[0] > 200 and c[1] < 80 and \
+                    90 < c[2] < 170
+            _vio_ok7 = (
+                not _is_vio7(_b.getpixel(
+                    (_vio7[0] + 2, _vio7[2] + 2))) and
+                _is_vio7(_b.getpixel(
+                    (_vio7[0] + 4,
+                     (_vio7[2] + _vio7[3]) // 2))))
+        if not (_vio7 and _vio7[4] > 200 and
+                _vio_ok7):
+            raise RuntimeError(
+                f"cssborderimg radius paint wrong: "
+                f"violet bbox={_vio7}")
+        steps.append(
+            "cssborderimg paint magenta bands "
+            f"{_bands7[:5]} gaps={_gaps7} "
+            f"white={_white7} cyan={_cyan7} "
+            f"orange={_org7} "
+            f"red_minx={min(_red_xs7)} "
+            f"violet radius {_vio7}")
+        page("127.0.0.1:8130/cssborderimg-csp.html",
+             "CSSBORDERIMG CSP",
+             "parallel-cssborderimg-csp")
+        _c7 = _Im.open(os.path.join(
+            RESULTS, "parallel-cssborderimg-csp.png")
+        ).convert("RGB")
+        _mag_c7 = sum(
+            1 for _yy in range(380, 1200, 2)
+            for _xx in range(40, 540, 2)
+            if _is_mag7(_c7.getpixel((_xx, _yy))))
+        _lime_c7 = sum(
+            1 for _yy in range(380, 1200, 2)
+            for _xx in range(40, 540, 2)
+            if (lambda c: c[0] < 80 and c[1] > 200
+                and c[2] < 80)(
+                _c7.getpixel((_xx, _yy))))
+        if not (_mag_c7 > 300 and _lime_c7 > 300):
+            raise RuntimeError(
+                f"cssborderimg csp paint wrong: "
+                f"magenta fallback={_mag_c7} "
+                f"lime gradient={_lime_c7}")
+        steps.append(
+            "cssborderimg csp paint magenta "
+            f"fallback={_mag_c7} lime={_lime_c7}")
 
         time.sleep(1)
         try:
@@ -56281,6 +56432,16 @@ def main_dynload():
              absent("/dyn-bg-tshcsp.png")),
             ("cssoutline csp url blocked no wire",
              absent("/dyn-bg-outcsp.png")),
+            # BORDERIMG-S1 wire legs: the url()
+            # source fetches dest=image like a
+            # background layer; the CSP page's
+            # source never hits the wire
+            ("cssborderimg url fetched dest=image",
+             has("/dyn-bi.png", dest="image",
+                 mode="no-cors", origin="-",
+                 host="127.0.0.1:8130")),
+            ("cssborderimg csp url blocked no wire",
+             absent("/dyn-bi-csp.png")),
             ("cssconic url-first-layer fetched",
              has("/dyn-bg-conicfirst.png",
                  dest="image")),
