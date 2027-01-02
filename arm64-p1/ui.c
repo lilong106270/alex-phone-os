@@ -23154,6 +23154,15 @@ struct web_cstyle {
        inherited): 0 auto, 1 none, 2 pan-x, 3 pan-y,
        4 manipulation, 5 pan-x pan-y. Appended last. */
     int ta;
+    /* CSSBG-S1: background-image url() layer, own
+       only (never inherited). bgimg "" = none.
+       bgrep 0 repeat 1 no-repeat 2 repeat-x
+       3 repeat-y; bgsize 0 auto 1 cover 2 contain
+       3 explicit (bgsw/bgsh px, -1 = auto axis);
+       bgpos pct -1 = px offset in bgpos*_px. */
+    char bgimg[256];
+    int bgrep, bgsize, bgsw, bgsh;
+    int bgposx_pct, bgposx_px, bgposy_pct, bgposy_px;
 };
 #define WEB_STYLE_DEPTH 32
 struct web_elen {
@@ -23471,6 +23480,10 @@ struct web_box {
     char paint_args[96];
     struct houd_custom cust[8];
     int ncust;
+    /* CSSBG-S1: background image (web_imgs index,
+       node -2 entries) + tiling snapshot */
+    int bgpic, bgrep, bgsize, bgsw, bgsh;
+    int bgposx_pct, bgposx_px, bgposy_pct, bgposy_px;
 };
 static struct web_box web_boxes[WEB_BOX_MAX];
 static int g_web_nboxes;
@@ -35303,6 +35316,13 @@ struct web_cssdecl {
     int anch_has[4], anch_side[4];
     int anch_fb[4], anch_fbhas[4];
     char anch_nm[4][40];
+    /* CSSBG-S1: has_bgimg 1 url 2 none/clear */
+    int has_bgimg;
+    char bgimg[256];
+    int has_bgrep, bgrep;
+    int has_bgsize, bgsize, bgsw, bgsh;
+    int has_bgpos, bgposx_pct, bgposx_px;
+    int bgposy_pct, bgposy_px;
 };
 #define WEB_MAXRULES 128 /* CSS-S1: 48; CSS-S3: external
                             sheets join the same table */
@@ -38151,6 +38171,178 @@ static void css_spec_append(char *spec, int cap,
         spec[n++] = ';';
     spec[n] = 0;
 }
+
+/* CSSBG-S1: background layer parsing. Values arrive
+   lowercased + trimmed (css_copy), so keyword tests
+   are exact and URLs are lowercase-only (the engine's
+   stated CSS value shape). One layer only: a comma
+   list keeps the first url() (stated subset). */
+static int css_bg_url(const char *val, char *out, int cap)
+{
+    const char *q = val;
+    int n = 0;
+    while (*q && !(q[0] == 'u' && q[1] == 'r' &&
+                   q[2] == 'l' && q[3] == '('))
+        q++;
+    if (!*q)
+        return 0;
+    q += 4;
+    while (*q == ' ' || *q == '\t')
+        q++;
+    /* CSSOM setProperty values round-trip through the
+       serialized style attribute, where quotes arrive
+       entity-escaped (&quot; / &#39;) - strip them */
+    if (q[0] == '&' && q[1] == 'q' && q[2] == 'u' &&
+        q[3] == 'o' && q[4] == 't' && q[5] == ';')
+        q += 6;
+    else if (q[0] == '&' && q[1] == '#' &&
+             q[2] == '3' && q[3] == '9' && q[4] == ';')
+        q += 5;
+    if (*q == '"' || *q == '\'') {
+        char quote = *q++;
+        while (*q && *q != quote && n < cap - 1)
+            out[n++] = *q++;
+        if (*q != quote)
+            return 0;
+    } else {
+        while (*q && *q != ')' && *q != ' ' &&
+               *q != '&' && n < cap - 1)
+            out[n++] = *q++;
+    }
+    out[n] = 0;
+    return n > 0;
+}
+static int css_bg_len(const char **pp, int *px, int *pct)
+{
+    const char *q = *pp;
+    int v = 0, any = 0, neg = 0;
+    *px = 0;
+    *pct = -1;
+    if (*q == '-') { neg = 1; q++; }
+    while (*q >= '0' && *q <= '9') {
+        v = v * 10 + *q - '0';
+        q++;
+        any = 1;
+    }
+    if (!any)
+        return 0;
+    if (neg)
+        v = -v;
+    if (*q == '%') {
+        *pct = v;
+        q++;
+    } else {
+        if (q[0] == 'p' && q[1] == 'x')
+            q += 2;
+        *px = v;
+    }
+    *pp = q;
+    return 1;
+}
+/* one position/size token stream: keywords + lengths */
+static void css_bg_pos_parse(struct web_cssdecl *d,
+                             const char *val)
+{
+    const char *q = val;
+    int axis = 0; /* next length fills x, then y */
+    d->has_bgpos = 1;
+    d->bgposx_pct = 0; d->bgposx_px = 0;
+    d->bgposy_pct = 0; d->bgposy_px = 0;
+    while (*q) {
+        char tok[24];
+        int n = 0;
+        while (*q == ' ' || *q == '\t' || *q == ',')
+            q++;
+        if (!*q)
+            break;
+        if ((*q >= '0' && *q <= '9') || *q == '-') {
+            int px, pct;
+            if (!css_bg_len(&q, &px, &pct))
+                break;
+            if (axis == 0) {
+                d->bgposx_px = px; d->bgposx_pct = pct;
+            } else {
+                d->bgposy_px = px; d->bgposy_pct = pct;
+            }
+            axis++;
+            continue;
+        }
+        while (*q && *q != ' ' && *q != ',' &&
+               n < (int)sizeof tok - 1)
+            tok[n++] = *q++;
+        tok[n] = 0;
+        if (s_eq(tok, "left")) {
+            d->bgposx_pct = 0; d->bgposx_px = 0; axis = 1;
+        } else if (s_eq(tok, "right")) {
+            d->bgposx_pct = 100; d->bgposx_px = 0;
+            axis = 1;
+        } else if (s_eq(tok, "top")) {
+            d->bgposy_pct = 0; d->bgposy_px = 0;
+        } else if (s_eq(tok, "bottom")) {
+            d->bgposy_pct = 100; d->bgposy_px = 0;
+        } else if (s_eq(tok, "center")) {
+            if (axis == 0) {
+                d->bgposx_pct = 50; d->bgposx_px = 0;
+                axis = 1;
+            } else {
+                d->bgposy_pct = 50; d->bgposy_px = 0;
+            }
+        }
+    }
+}
+static void css_bg_size_parse(struct web_cssdecl *d,
+                              const char *val)
+{
+    const char *q = val;
+    int axis = 0;
+    d->has_bgsize = 1;
+    d->bgsize = 0; d->bgsw = -1; d->bgsh = -1;
+    if (s_eq(val, "cover")) { d->bgsize = 1; return; }
+    if (s_eq(val, "contain")) { d->bgsize = 2; return; }
+    if (s_eq(val, "auto"))
+        return;
+    while (*q) {
+        while (*q == ' ' || *q == '\t' || *q == ',')
+            q++;
+        if (!*q)
+            break;
+        if (q[0] == 'a' && q[1] == 'u' && q[2] == 't' &&
+            q[3] == 'o') {
+            q += 4;
+            axis++;
+            continue;
+        }
+        {
+            int px, pct;
+            const char *save = q;
+            if (!css_bg_len(&q, &px, &pct))
+                break;
+            (void)save;
+            /* percent sizes: stated subset - stored
+               negative-encoded, resolved at paint */
+            if (pct >= 0)
+                px = -1000 - pct;
+            if (axis == 0)
+                d->bgsw = px;
+            else
+                d->bgsh = px;
+            d->bgsize = 3;
+            axis++;
+        }
+    }
+}
+static int css_bg_repeat_val(const char *val)
+{
+    if (s_eq(val, "no-repeat"))
+        return 1;
+    if (s_eq(val, "repeat-x"))
+        return 2;
+    if (s_eq(val, "repeat-y"))
+        return 3;
+    if (s_eq(val, "repeat"))
+        return 0;
+    return -1;
+}
 static void css_apply_decl(struct web_cssdecl *d,
                            const char *prop, const char *val)
 {
@@ -38186,6 +38378,16 @@ static void css_apply_decl(struct web_cssdecl *d,
                 d->scolor = rgba;
             }
         }
+    } else if (s_eq(prop, "background-repeat")) {
+        int r = css_bg_repeat_val(val);
+        if (r >= 0) {
+            d->has_bgrep = 1;
+            d->bgrep = r;
+        }
+    } else if (s_eq(prop, "background-size")) {
+        css_bg_size_parse(d, val);
+    } else if (s_eq(prop, "background-position")) {
+        css_bg_pos_parse(d, val);
     } else if (s_eq(prop, "background-color") ||
                s_eq(prop, "background") ||
                s_eq(prop, "background-image")) {
@@ -38230,13 +38432,105 @@ static void css_apply_decl(struct web_cssdecl *d,
             }
             if (d->paint_name[0])
                 d->has_paint = 1;
+        } else if (css_bg_url(val, d->bgimg,
+                              (int)sizeof d->bgimg)) {
+            /* CSSBG-S1: url() layer; the shorthand
+               also resets repeat/size/position and
+               takes a trailing color token */
+            d->has_bgimg = 1;
+            if (s_eq(prop, "background")) {
+                const char *q = val;
+                d->has_paint = 0;
+                d->has_bgrep = 1; d->bgrep = 0;
+                d->has_bgsize = 1; d->bgsize = 0;
+                d->bgsw = d->bgsh = -1;
+                d->has_bgpos = 1;
+                d->bgposx_pct = d->bgposy_pct = 0;
+                d->bgposx_px = d->bgposy_px = 0;
+                while (*q) {
+                    char tok[32];
+                    int n = 0;
+                    while (*q == ' ' || *q == '\t' ||
+                           *q == '\n' || *q == '\r')
+                        q++;
+                    if (!*q)
+                        break;
+                    if (q[0] == 'u' && q[1] == 'r' &&
+                        q[2] == 'l' && q[3] == '(') {
+                        int depth = 0;
+                        while (*q) {
+                            if (*q == '(') depth++;
+                            else if (*q == ')') {
+                                depth--;
+                                if (!depth) { q++; break; }
+                            }
+                            q++;
+                        }
+                        continue;
+                    }
+                    while (*q && *q != ' ' &&
+                           *q != '\t' && *q != '\n' &&
+                           *q != '\r' &&
+                           n < (int)sizeof tok - 1)
+                        tok[n++] = *q++;
+                    tok[n] = 0;
+                    {
+                        int r = css_bg_repeat_val(tok);
+                        int cc = css_color(tok);
+                        if (r >= 0)
+                            d->bgrep = r;
+                        else if (cc >= 0) {
+                            d->has_bg = 1;
+                            d->bg = cc;
+                        } else if (s_eq(tok, "center") ||
+                                   s_eq(tok, "left") ||
+                                   s_eq(tok, "right") ||
+                                   s_eq(tok, "top") ||
+                                   s_eq(tok, "bottom")) {
+                            struct web_cssdecl pd;
+                            int z;
+                            for (z = 0;
+                                 z < (int)sizeof pd; z++)
+                                ((char *)&pd)[z] = 0;
+                            css_bg_pos_parse(&pd, tok);
+                            if (s_eq(tok, "top") ||
+                                s_eq(tok, "bottom")) {
+                                d->bgposy_pct =
+                                    pd.bgposy_pct;
+                                d->bgposy_px =
+                                    pd.bgposy_px;
+                            } else {
+                                d->bgposx_pct =
+                                    pd.bgposx_pct;
+                                d->bgposx_px =
+                                    pd.bgposx_px;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (s_eq(val, "none") &&
+                   (s_eq(prop, "background-image") ||
+                    s_eq(prop, "background"))) {
+            d->has_bgimg = 2;
+            d->bgimg[0] = 0;
+            if (s_eq(prop, "background"))
+                d->has_paint = 0;
         } else {
             c = css_color(val);
             if (c >= 0) {
                 d->has_bg = 1;
                 d->bg = c;
-                if (s_eq(prop, "background"))
+                if (s_eq(prop, "background")) {
                     d->has_paint = 0;
+                    /* shorthand resets the image
+                       layer too (CSS rule) */
+                    d->has_bgimg = 2;
+                    d->bgimg[0] = 0;
+                    d->has_bgrep = 1; d->bgrep = 0;
+                    d->has_bgsize = 1; d->bgsize = 0;
+                    d->bgsw = d->bgsh = -1;
+                }
             }
         }
     } else if (s_eq(prop, "font-size")) {
@@ -39701,8 +39995,29 @@ static void css_parse_decls(const u8 *s, int len,
         pe = i;
         i++;
         vs = i;
-        while (i < len && s[i] != ';')
-            i++;
+        /* CSSBG-S1: a ';' inside parens/quotes is not
+           a declaration end (url(&quot;...&quot;)
+           round-trips through the serialized style
+           attribute; data: URLs carry ';' too) */
+        {
+            int depth = 0, quote = 0;
+            while (i < len) {
+                u8 ch = s[i];
+                if (quote) {
+                    if (ch == quote)
+                        quote = 0;
+                } else if (ch == '"' || ch == '\'')
+                    quote = ch;
+                else if (ch == '(')
+                    depth++;
+                else if (ch == ')') {
+                    if (depth > 0)
+                        depth--;
+                } else if (ch == ';' && depth == 0)
+                    break;
+                i++;
+            }
+        }
         ve = i;
         css_copy(prop, (int)sizeof prop, s + ps, pe - ps, 1);
         css_copy(val, (int)sizeof val, s + vs, ve - vs, 1);
@@ -40840,6 +41155,8 @@ enum {
     CSP_PAINT, /* HOUDINI-S1 */
     CSP_ANCHOR_NAME, CSP_POS_ANCHOR, /* POP-S1 */
     CSP_TA, /* INPUT-S1 */
+    CSP_BGIMG, CSP_BGREPEAT, CSP_BGSIZE,
+    CSP_BGPOS, /* CSSBG-S1 */
     CSP_N
 };
 /* CSS-S5: the font-size resolution bases for the
@@ -41240,6 +41557,29 @@ static void css_apply(struct web_cstyle *st,
         st->paint_name[0] = 0;
         st->paint_args[0] = 0;
     }
+    /* CSSBG-S1: url() layer + tiling longhands */
+    if (d->has_bgimg && spec >= specs[CSP_BGIMG]) {
+        web_scopy(st->bgimg, d->bgimg,
+                  (int)sizeof st->bgimg);
+        specs[CSP_BGIMG] = spec;
+    }
+    if (d->has_bgrep && spec >= specs[CSP_BGREPEAT]) {
+        st->bgrep = d->bgrep;
+        specs[CSP_BGREPEAT] = spec;
+    }
+    if (d->has_bgsize && spec >= specs[CSP_BGSIZE]) {
+        st->bgsize = d->bgsize;
+        st->bgsw = d->bgsw;
+        st->bgsh = d->bgsh;
+        specs[CSP_BGSIZE] = spec;
+    }
+    if (d->has_bgpos && spec >= specs[CSP_BGPOS]) {
+        st->bgposx_pct = d->bgposx_pct;
+        st->bgposx_px = d->bgposx_px;
+        st->bgposy_pct = d->bgposy_pct;
+        st->bgposy_px = d->bgposy_px;
+        specs[CSP_BGPOS] = spec;
+    }
 }
 
 /* HOUDINI-S1: var() substitution over declaration text.
@@ -41352,6 +41692,10 @@ static void houd_subst_var(const char *in,
     }
     web_scopy(out, tmp, cap);
 }
+/* CSSBG-S1: register a background url() in the
+   shared image registry (defined with web_img_register
+   below); deduped by resolved URL, node -2 */
+static int web_bg_register(const char *src_raw);
 /* HOUDINI-S1: snapshot paint() + custom map into a box */
 static void houd_box_init(struct web_box *B,
                           const struct web_cstyle *st)
@@ -41364,6 +41708,18 @@ static void houd_box_init(struct web_box *B,
     B->ncust = 0;
     for (i = 0; i < st->ncust && B->ncust < 8; i++)
         B->cust[B->ncust++] = st->cust[i];
+    /* CSSBG-S1 */
+    B->bgpic = st->bgimg[0]
+                   ? web_bg_register(st->bgimg)
+                   : -1;
+    B->bgrep = st->bgrep;
+    B->bgsize = st->bgsize;
+    B->bgsw = st->bgsw;
+    B->bgsh = st->bgsh;
+    B->bgposx_pct = st->bgposx_pct;
+    B->bgposx_px = st->bgposx_px;
+    B->bgposy_pct = st->bgposy_pct;
+    B->bgposy_px = st->bgposy_px;
 }
 
 /* the computed style for one element: inheritance from the
@@ -41517,6 +41873,13 @@ static void web_cascade(const struct sel_ops *ops, int h,
     out->ncust = 0;
     out->paint_name[0] = 0;
     out->paint_args[0] = 0;
+    /* CSSBG-S1: own only, defaults repeat/auto/0 0 */
+    out->bgimg[0] = 0;
+    out->bgrep = 0;
+    out->bgsize = 0;
+    out->bgsw = out->bgsh = -1;
+    out->bgposx_pct = out->bgposy_pct = 0;
+    out->bgposx_px = out->bgposy_px = 0;
     /* POP-S1: anchor/top-layer fields are own only */
     out->anchor_name[0] = 0;
     out->pos_anchor[0] = 0;
@@ -43633,6 +43996,59 @@ static int web_img_register(const char *src_raw)
     web_anims[slot].loops = 0;
     web_anims[slot].done = 0;
     web_anims[slot].due = 0;
+    return slot;
+}
+/* CSSBG-S1: a background-image url() joins the same
+   registry/fetch/gate pipeline as <img> (CSP img-src
+   + PNA at the fetch stage, no-cors image dest,
+   COEP/CORP + cookie suppression in the fetchers),
+   marked node -2 so no element events fire. Deduped
+   by resolved URL across boxes; the WEB_MAXIMG cap
+   is shared with <img> (stated). Resolution is
+   against the page base - external-sheet-relative
+   URLs are a stated residual (rules carry no sheet
+   base in this engine). */
+static int web_bg_register(const char *src_raw)
+{
+    static char resolved[WEB_URL_MAX];
+    int i, slot;
+    if (!src_raw || !src_raw[0])
+        return -1;
+    if (web_resolve(web_base_url(), src_raw,
+                    resolved) != 0)
+        return -1;
+    for (i = 0; i < g_web_nimg; i++)
+        if (web_imgs[i].node == -2 &&
+            s_eq(web_imgs[i].url, resolved))
+            return i;
+    if (g_web_nimg >= WEB_MAXIMG)
+        return -1;
+    slot = g_web_nimg++;
+    web_scopy(web_imgs[slot].url, resolved,
+              WEB_URL_MAX);
+    web_imgs[slot].state = 0;
+    web_imgs[slot].w = web_imgs[slot].h = 0;
+    web_imgs[slot].off = 0;
+    web_imgs[slot].dw = web_imgs[slot].dh = 0;
+    web_imgs[slot].rc = 0;
+    web_imgs[slot].fmt = 0;
+    web_imgs[slot].roff = -1;
+    web_imgs[slot].rlen = 0;
+    web_imgs[slot].node = -2;
+    web_imgs[slot].fixdw = 0;
+    web_imgs[slot].fixdh = 0;
+    web_imgs[slot].noexif = 0;
+    web_imgs[slot].refpol = FM_POL_NONE;
+    web_imgs[slot].cors = SRI_CORS_ABSENT;
+    web_imgs[slot].cur = 0;
+    web_anims[slot].nframes = 0;
+    web_anims[slot].loop = -1;
+    web_anims[slot].loops = 0;
+    web_anims[slot].done = 0;
+    web_anims[slot].due = 0;
+    u_puts("UI WEB bgreg url=");
+    u_puts(web_imgs[slot].url);
+    u_puts("\n");
     return slot;
 }
 
@@ -55366,6 +55782,20 @@ int dom_computed(int n, const char *prop, char *buf,
                                    ? st.ta
                                    : 0]);
     } else if (s_eq(prop, "background-image")) {
+        if (st.bgimg[0]) {
+            int o = 0;
+            const char *pfx = "url(\"";
+            const char *q;
+            while (*pfx && o < cap - 1)
+                buf[o++] = *pfx++;
+            q = st.bgimg;
+            while (*q && o < cap - 3)
+                buf[o++] = *q++;
+            if (o < cap - 2) buf[o++] = '"';
+            if (o < cap - 1) buf[o++] = ')';
+            buf[o] = 0;
+            return 0;
+        }
         if (!st.paint_name[0])
             return cs_str(buf, cap, "none");
         {
@@ -64812,6 +65242,30 @@ static void web_dom_relayout(void)
             web_imgs[g_web_nimg++] = isnap[j];
     g_web_png_pool_used = png_used;
     g_web_raw_used = raw_used;
+    /* CSSBG-S1: a background url() first seen in this
+       reparse (dynamic style change) fetches now,
+       serially, behind the same img-src/PNA gates;
+       snapshot-restored entries are already settled */
+    {
+        int bi;
+        for (bi = 0; bi < g_web_nimg; bi++)
+            if (web_imgs[bi].node == -2 &&
+                web_imgs[bi].state == 0) {
+                if (!csp_allow_url(CSPD_IMG,
+                                   web_imgs[bi].url) ||
+                    !pna_allow_subresource(
+                        "img", web_imgs[bi].url)) {
+                    web_imgs[bi].state = 2;
+                    web_imgs[bi].rc = 0;
+                } else
+                    web_img_fetch_serial(bi);
+                u_puts("UI WEB bgimg url=");
+                u_puts(web_imgs[bi].url);
+                u_puts(" state=");
+                u_dec((u64)web_imgs[bi].state);
+                u_puts("\n");
+            }
+    }
     /* DYNLOAD-S1: the serialized tree carries dynamic
        and innerHTML scripts too; the reparse registers
        them all, but the parser registry snapshot is
@@ -77368,6 +77822,106 @@ static int frame_clip_rect(int ci, int *y, int *h)
    the scroll offset. Extracted from draw_browser so
    the negative-z demotion can paint a single record
    ahead of its group. */
+
+/* CSSBG-S1: paint one box's background image layer:
+   size (auto natural / cover / contain / explicit
+   px-or-percent axis, auto axis keeps aspect),
+   position (percent of free space or px), repeat
+   tiling, clipped to the border box (background-clip
+   border-box default; padding/content clip stated
+   residual), nearest-neighbour scale, opacity blend.
+   The image paints above background-color and below
+   paint()/border/content. */
+static void web_paint_bgimg(struct web_box *B, int bx,
+                            int by, int bh)
+{
+    const struct web_img *im;
+    int tw, th, ox, oy, x0, x1, y0, y1, x, y;
+    if (B->bgpic < 0 || B->bgpic >= g_web_nimg)
+        return;
+    im = &web_imgs[B->bgpic];
+    if (im->state != 1 || im->w <= 0 || im->h <= 0)
+        return;
+    tw = im->w;
+    th = im->h;
+    if (B->bgsize == 1 || B->bgsize == 2) {
+        /* cover: max scale; contain: min scale */
+        int sx = B->w * 1000 / im->w;
+        int sy = bh * 1000 / im->h;
+        int sc = B->bgsize == 1
+                     ? (sx > sy ? sx : sy)
+                     : (sx < sy ? sx : sy);
+        tw = im->w * sc / 1000;
+        th = im->h * sc / 1000;
+    } else if (B->bgsize == 3) {
+        int ew = B->bgsw, eh = B->bgsh;
+        if (ew <= -1000)
+            ew = B->w * (-1000 - ew) / 100;
+        if (eh <= -1000)
+            eh = bh * (-1000 - eh) / 100;
+        if (ew > 0 && eh > 0) {
+            tw = ew; th = eh;
+        } else if (ew > 0) {
+            tw = ew;
+            th = im->h * ew / im->w;
+        } else if (eh > 0) {
+            th = eh;
+            tw = im->w * eh / im->h;
+        }
+    }
+    if (tw < 1) tw = 1;
+    if (th < 1) th = 1;
+    ox = B->bgposx_pct >= 0
+             ? (B->w - tw) * B->bgposx_pct / 100
+             : B->bgposx_px;
+    oy = B->bgposy_pct >= 0
+             ? (bh - th) * B->bgposy_pct / 100
+             : B->bgposy_px;
+    x0 = bx; x1 = bx + B->w;
+    y0 = by; y1 = by + bh;
+    if (y0 < WEB_TOP) y0 = WEB_TOP;
+    if (y1 > WEB_BOT) y1 = WEB_BOT;
+    for (y = y0; y < y1; y++) {
+        int ry = y - by - oy;
+        int sy;
+        const u16 *srow;
+        if (B->bgrep == 1 || B->bgrep == 2) {
+            if (ry < 0 || ry >= th)
+                continue;
+        } else {
+            ry %= th;
+            if (ry < 0)
+                ry += th;
+        }
+        sy = ry * im->h / th;
+        srow = web_png_pool + im->off +
+               im->cur * im->w * im->h + sy * im->w;
+        for (x = x0; x < x1; x++) {
+            int rx = x - bx - ox;
+            u32 v, pc;
+            if (B->bgrep == 1 || B->bgrep == 3) {
+                if (rx < 0 || rx >= tw)
+                    continue;
+            } else {
+                rx %= tw;
+                if (rx < 0)
+                    rx += tw;
+            }
+            v = srow[rx * im->w / tw];
+            pc = PX((((v >> 11) & 31) << 3) |
+                        (((v >> 11) & 31) >> 2),
+                    (((v >> 5) & 63) << 2) |
+                        (((v >> 5) & 63) >> 4),
+                    ((v & 31) << 3) | ((v & 31) >> 2));
+            if (B->op >= 100) {
+                if (x >= 0 && x < UI_W &&
+                    y >= 0 && y < UI_H)
+                    fb[y * UI_W + x] = pc;
+            } else
+                blend_px(x, y, pc, B->op * 256 / 100);
+        }
+    }
+}
 static void web_paint_box_rec(struct web_box *B)
 {
     int bx, by, bh;
@@ -77389,6 +77943,7 @@ static void web_paint_box_rec(struct web_box *B)
         return; /* CSS-S5: hidden box */
     if (B->bg >= 0)
         fill_rect_op(bx, by, B->w, bh, (u32)B->bg, B->op);
+    web_paint_bgimg(B, bx, by, bh); /* CSSBG-S1 */
     if (B->paint_name[0])
         houd_paint(B->paint_name, B->paint_args, bx, by,
                    B->w, bh, B->op, B->cust, B->ncust);

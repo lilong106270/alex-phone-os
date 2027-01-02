@@ -2679,6 +2679,7 @@ JS_CS_GETTER(anchor_name, "anchor-name")
 JS_CS_GETTER(position_anchor, "position-anchor")
 /* INPUT-S1 */
 JS_CS_GETTER(touch_action, "touch-action")
+JS_CS_GETTER(background_image, "background-image") /* CSSBG-S1 */
 
 static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("color", js_cs_color_get, js_noop_set),
@@ -2758,6 +2759,9 @@ static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     /* INPUT-S1 */
     JS_CGETSET_DEF("touchAction",
                    js_cs_touch_action_get, js_noop_set),
+    JS_CGETSET_DEF("backgroundImage",
+                   js_cs_background_image_get,
+                   js_noop_set), /* CSSBG-S1 */
     JS_CFUNC_DEF("getPropertyValue", 1, js_cs_getprop),
 };
 static JSValue js_gcs_fn(JSContext *ctx, JSValueConst t,
@@ -11492,6 +11496,7 @@ JS_ST_PAIR(anchor_name, "anchor-name")
 JS_ST_PAIR(position_anchor, "position-anchor")
 /* INPUT-S1 */
 JS_ST_PAIR(touch_action, "touch-action")
+JS_ST_PAIR(background_image, "background-image") /* CSSBG-S1 */
 
 static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("display", js_st_display_get,
@@ -11584,6 +11589,9 @@ static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("touchAction",
                    js_st_touch_action_get,
                    js_st_touch_action_set),
+    JS_CGETSET_DEF("backgroundImage",
+                   js_st_background_image_get,
+                   js_st_background_image_set),
     /* HOUDINI-S1 */
     JS_CFUNC_DEF("setProperty", 2, js_st_set_property),
     JS_CFUNC_DEF("getPropertyValue", 1,

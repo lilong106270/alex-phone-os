@@ -54908,6 +54908,12 @@ def main_dynload():
     /dynload5-csp.html: per-directive CSP mapping,
     cross script/style/image/font/fetch/module/icon
     blocked pre-wire, same loads.
+    /cssbg.html: parser background-image url() +
+    shorthand + tile + cross no-cors, none and
+    shorthand-clear never fetch. /cssbg-dyn.html:
+    setProperty + style-attr dynamic background.
+    /cssbg-csp.html (img-src 'self'): same loads,
+    cross parser+dynamic blocked pre-wire.
     Wire: WEBTEST DYN lines (mode/dest/origin/host);
     blocked/inert/unselected targets must have no
     wire hit.
@@ -55157,6 +55163,13 @@ def main_dynload():
                      "http://localhost:8130"
                      "/dyn-s5-cspdyncross.png "
                      "status=0 result=fail"))
+        # CSSBG-S1: background-image url() layer
+        page("127.0.0.1:8130/cssbg.html",
+             "CSSBG Fixture", "parallel-cssbg-page")
+        page("127.0.0.1:8130/cssbg-dyn.html",
+             "CSSBG Dyn", "parallel-cssbg-dyn")
+        page("127.0.0.1:8130/cssbg-csp.html",
+             "CSSBG CSP", "parallel-cssbg-csp")
 
         time.sleep(1)
         try:
@@ -55441,6 +55454,29 @@ def main_dynload():
              absent("/dyn-s5-cspxmod.js") and
              absent("/dyn-s5-cspxicon.png") and
              absent("/dyn-s5-cspdyncross.png")),
+            # CSSBG-S1 wire legs
+            ("cssbg parser main/short/tile fetched",
+             has("/dyn-bg-main.png", dest="image",
+                 mode="no-cors", origin="-",
+                 host="127.0.0.1:8130") and
+             has("/dyn-bg-short.png", dest="image") and
+             has("/dyn-bg-tile.png", dest="image")),
+            ("cssbg cross no-cors fetched",
+             has("/dyn-bg-cross.png", dest="image",
+                 mode="no-cors", origin="-",
+                 host="localhost:8130")),
+            ("cssbg none/clear no wire",
+             absent("/dyn-bg-none.png") and
+             absent("/dyn-bg-clear.png")),
+            ("cssbg dyn fetched",
+             has("/dyn-bg-dyn.png", dest="image") and
+             has("/dyn-bg-dyn2.png", dest="image")),
+            ("cssbg csp same fetched",
+             has("/dyn-bg-cspsame.png", dest="image") and
+             has("/dyn-bg-cspdynsame.png", dest="image")),
+            ("cssbg csp cross blocked no wire",
+             absent("/dyn-bg-cspcross.png") and
+             absent("/dyn-bg-cspdyncross.png")),
         ]
         wire_fails = []
         if not recs:
