@@ -54821,6 +54821,257 @@ setTimeout(function () {
 </html>
 """
 
+# CSSOUTLINE-S1 fixtures: outline shorthand/
+# longhands/offset parse/cascade/computed/paint.
+# Paint rows first (magenta solid+offset, orange
+# dashed, cyan dotted, lime double, violet solid
+# following border-radius, gray groove two-tone),
+# then computed legs.
+CSSOUTLINE_PAGE = DYN_HEAD + """<title>CSSOUTLINE Fixture</title>
+<style>
+  .pp { width: 340px; height: 76px;
+        margin: 30px 0 30px 70px;
+        background-color: rgb(30, 41, 59); }
+  #p1 { outline: 10px solid magenta;
+        outline-offset: 6px; }
+  #p2 { outline: 10px dashed orange;
+        outline-offset: 4px; }
+  #p3 { outline: 12px dotted cyan; }
+  #p4 { outline: 15px double lime;
+        outline-offset: 3px; }
+  #p5 { outline: 10px solid rgb(128, 0, 255);
+        outline-offset: 5px;
+        border-radius: 34px; }
+  #p6 { outline: 16px groove rgb(200, 200, 200); }
+  .cc { height: 8px; }
+  #b1 { outline: 5px solid red; }
+  #b2 { outline: thick dashed blue; }
+  #b3 { outline: thin dotted teal; }
+  #b4 { outline: rgba(0, 0, 255, 0.4) solid 4px; }
+  #b5 { color: teal; outline: solid; }
+  #b6 { color: magenta;
+        outline: 6px solid currentcolor; }
+  #b7 { color: lime; outline: 6px solid invert; }
+  #b8 { outline: none; }
+  #b9 { outline: 8px hidden red; }
+  #b10 { outline: 5px; }
+  #b11 { outline: 0 0 0 #00ff0080; }
+  #b12 { outline: auto; }
+  .casc { outline: 4px solid red; }
+  #casc { outline-color: blue;
+          outline-width: 9px; }
+  #rst { outline-offset: 7px;
+         outline: 2px solid red; }
+  #rst2 { outline: 6px dashed red;
+          outline: solid; }
+  #off { outline: 4px solid red;
+         outline-offset: -4px; }
+  #par { outline: 6px solid red;
+         outline-offset: 5px; }
+  #inh { outline: inherit;
+         outline-offset: inherit; }
+  #init { outline: initial;
+          outline-offset: initial; }
+  #noinh { }
+  #x1 { outline: 5px solid bogus; }
+  #x2 { outline: solid dashed red; }
+  #x3 { outline: -2px solid red; }
+  #x4 { outline: 1em solid red; }
+  #x5 { outline: 5px solid red blue; }
+  #x6 { outline: 7px solid red;
+        outline: 3px wobbly; }
+  #x7 { outline-offset: 2em; }
+</style>
+</head>
+<body>
+<h1>CSSOUTLINE Fixture</h1>
+<div id="ok"></div>
+<div class="pp" id="p1"></div>
+<div class="pp" id="p2"></div>
+<div class="pp" id="p3"></div>
+<div class="pp" id="p4"></div>
+<div class="pp" id="p5"></div>
+<div class="pp" id="p6"></div>
+<div class="cc" id="plain"></div>
+<div class="cc" id="b1"></div>
+<div class="cc" id="b2"></div>
+<div class="cc" id="b3"></div>
+<div class="cc" id="b4"></div>
+<div class="cc" id="b5"></div>
+<div class="cc" id="b6"></div>
+<div class="cc" id="b7"></div>
+<div class="cc" id="b8"></div>
+<div class="cc" id="b9"></div>
+<div class="cc" id="b10"></div>
+<div class="cc" id="b11"></div>
+<div class="cc" id="b12"></div>
+<div class="cc casc" id="casc"></div>
+<div class="cc" id="rst"></div>
+<div class="cc" id="rst2"></div>
+<div class="cc" id="off"></div>
+<div class="cc" id="par"><span id="inh">x</span><span id="init">y</span><span id="noinh">z</span></div>
+<div class="cc" id="x1"></div>
+<div class="cc" id="x2"></div>
+<div class="cc" id="x3"></div>
+<div class="cc" id="x4"></div>
+<div class="cc" id="x5"></div>
+<div class="cc" id="x6"></div>
+<div class="cc" id="x7"></div>
+<div class="cc" id="d1"></div>
+<div id="log">log</div>
+<script>
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+ok = leg("out-default",
+  cs("plain").outline ===
+    "rgb(226, 232, 240) none 0px" &&
+  cs("plain").outlineWidth === "0px" &&
+  cs("plain").outlineStyle === "none" &&
+  cs("plain").outlineOffset === "0px" &&
+  cs("plain").outlineColor ===
+    "rgb(226, 232, 240)",
+  cs("plain").outline) && ok;
+ok = leg("out-basic",
+  cs("b1").outline === "rgb(255, 0, 0) solid 5px" &&
+  cs("b1").outlineWidth === "5px" &&
+  cs("b1").outlineStyle === "solid" &&
+  cs("b1").outlineColor === "rgb(255, 0, 0)",
+  cs("b1").outline) && ok;
+ok = leg("out-width-keywords",
+  cs("b2").outline ===
+    "rgb(0, 0, 255) dashed 5px" &&
+  cs("b3").outline ===
+    "rgb(0, 128, 128) dotted 1px" &&
+  cs("b5").outlineWidth === "3px",
+  cs("b2").outline + "|" + cs("b3").outline) && ok;
+ok = leg("out-alpha",
+  cs("b4").outline ===
+    "rgba(0, 0, 255, 0.4) solid 4px",
+  cs("b4").outline) && ok;
+ok = leg("out-currentcolor",
+  cs("b5").outline ===
+    "rgb(0, 128, 128) solid 3px" &&
+  cs("b6").outline ===
+    "rgb(255, 0, 255) solid 6px" &&
+  cs("b7").outline === "rgb(0, 255, 0) solid 6px",
+  cs("b5").outline + "|" + cs("b6").outline +
+  "|" + cs("b7").outline) && ok;
+ok = leg("out-none-hidden",
+  cs("b8").outlineStyle === "none" &&
+  cs("b8").outlineWidth === "0px" &&
+  cs("b9").outlineStyle === "hidden" &&
+  cs("b9").outlineWidth === "0px" &&
+  cs("b10").outlineStyle === "none" &&
+  cs("b10").outlineWidth === "0px",
+  cs("b9").outline + "|" + cs("b10").outline) && ok;
+ok = leg("out-auto",
+  cs("b12").outlineStyle === "auto" &&
+  cs("b12").outlineWidth === "3px",
+  cs("b12").outline) && ok;
+ok = leg("out-cascade-longhand",
+  cs("casc").outline ===
+    "rgb(0, 0, 255) solid 9px",
+  cs("casc").outline) && ok;
+ok = leg("out-shorthand-reset",
+  cs("rst").outline ===
+    "rgb(255, 0, 0) solid 2px" &&
+  cs("rst").outlineOffset === "7px" &&
+  cs("rst2").outline ===
+    "rgb(226, 232, 240) solid 3px",
+  cs("rst").outline + "|" +
+  cs("rst").outlineOffset + "|" +
+  cs("rst2").outline) && ok;
+ok = leg("out-offset",
+  cs("off").outlineOffset === "-4px" &&
+  cs("p1").outlineOffset === "6px",
+  cs("off").outlineOffset) && ok;
+ok = leg("out-inherit",
+  cs("inh").outline ===
+    "rgb(255, 0, 0) solid 6px" &&
+  cs("inh").outlineOffset === "5px" &&
+  cs("init").outlineStyle === "none" &&
+  cs("init").outlineOffset === "0px" &&
+  cs("noinh").outlineStyle === "none",
+  cs("inh").outline + "|" +
+  cs("noinh").outline) && ok;
+ok = leg("out-invalid-dropped",
+  cs("x1").outlineStyle === "none" &&
+  cs("x2").outlineStyle === "none" &&
+  cs("x3").outlineStyle === "none" &&
+  cs("x4").outlineStyle === "none" &&
+  cs("x5").outlineStyle === "none" &&
+  cs("x7").outlineOffset === "0px" &&
+  cs("x6").outline ===
+    "rgb(255, 0, 0) solid 7px",
+  cs("x6").outline) && ok;
+ok = leg("out-getproperty",
+  cs("b1").getPropertyValue("outline") ===
+    cs("b1").outline &&
+  cs("off").getPropertyValue("outline-offset") ===
+    "-4px",
+  cs("b1").getPropertyValue("outline")) && ok;
+var d1 = document.getElementById("d1");
+d1.style.outline = "6px dashed teal";
+d1.style.outlineOffset = "3px";
+ok = leg("out-dyn-style",
+  cs("d1").outline ===
+    "rgb(0, 128, 128) dashed 6px" &&
+  cs("d1").outlineOffset === "3px" &&
+  d1.style.outline.indexOf("teal") >= 0,
+  cs("d1").outline + "|" + d1.style.outline) && ok;
+d1.style.setProperty("outline", "none");
+ok = leg("out-dyn-none",
+  cs("d1").outlineStyle === "none" &&
+  cs("d1").outlineWidth === "0px",
+  cs("d1").outline) && ok;
+setTimeout(finish, 400);
+</script>
+</body>
+</html>
+"""
+CSSOUTLINE_CSP_PAGE = DYN_HEAD + """<title>CSSOUTLINE CSP</title>
+<style>
+  .pp { width: 340px; height: 76px;
+        margin: 30px 0 30px 70px;
+        background-color: rgb(30, 41, 59); }
+  #c1 { background-image:
+          url("/dyn-bg-outcsp.png");
+        outline: 10px solid magenta;
+        outline-offset: 6px; }
+  #c2 { outline: 12px dashed cyan;
+        outline-offset: 4px; }
+</style>
+</head>
+<body>
+<h1>CSSOUTLINE CSP</h1>
+<div id="ok"></div>
+<div class="pp" id="c1"></div>
+<div class="pp" id="c2"></div>
+<div id="log">log</div>
+<script nonce="cssoutline">
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+setTimeout(function () {
+  ok = leg("out-csp-list",
+    cs("c1").outline ===
+      "rgb(255, 0, 255) solid 10px" &&
+    cs("c1").outlineOffset === "6px" &&
+    cs("c1").backgroundImage.indexOf(
+      "/dyn-bg-outcsp.png") > 0 &&
+    cs("c2").outline ===
+      "rgb(0, 255, 255) dashed 12px",
+    cs("c1").outline + "|" + cs("c2").outline) && ok;
+  finish();
+}, 300);
+</script>
+</body>
+</html>
+"""
+
 
 # WGATE-S1 fixtures: worker/SW realm fetch gate.
 # The page lives on http://127.0.0.1:8130, cross-origin
@@ -57978,6 +58229,14 @@ ROUTE_HEADERS = {
          "img-src 'none'; "
          "style-src 'unsafe-inline' 'self'"),
     ],
+    # CSSOUTLINE-S1: url layer blocked, outlines
+    # still compute/paint.
+    "/cssoutline-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-cssoutline'; "
+         "img-src 'none'; "
+         "style-src 'unsafe-inline' 'self'"),
+    ],
     "/dynload5-csp.html": [
         ("Content-Security-Policy",
          "script-src 'nonce-csp5' 'self'; "
@@ -58214,6 +58473,9 @@ ROUTES = {
     "/csstextshadow.html": (200, CSSTEXTSHADOW_PAGE),
     "/csstextshadow-csp.html": (200,
                                 CSSTEXTSHADOW_CSP_PAGE),
+    "/cssoutline.html": (200, CSSOUTLINE_PAGE),
+    "/cssoutline-csp.html": (200,
+                             CSSOUTLINE_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),

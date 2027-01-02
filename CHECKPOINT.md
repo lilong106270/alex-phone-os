@@ -5426,3 +5426,106 @@ canvas/svg 无影路径；命中测试不变
 既有修改未纳入。**浏览器面：CSS
 text-shadow（列表/继承/currentColor/
 blur）销账。**
+
+## CSSOUTLINE-S1（2027-01-02，本地 wgate-s1，未 push）
+
+阴影/圆角/文字阴影线后转相邻大项：outline
+此前全无（ui.c 仅 SVG stroke 义、jsrun 0
+命中，a11y 演示页的 :focus-visible outline
+一直被丢弃），纯绘制加性面（无布局/命中
+变化，规范同）。decl/cstyle/box 三处尾部
+追加（ow/ostyle/ooff/ocur/orgba），级联
+四槽 CSP_OW/OSTYLE/OCOLOR/OOFF，own-only
+不继承；initial/unset 复位、inherit 经
+级联父 stash 取父 computed（简写与长手
+皆可）。解析：简写 width||style||color
+任意序、省略部复位初始（medium/none/
+currentColor），长手 outline-width/-style/
+-color/-offset；宽度 thin/medium/thick =
+1/3/5px 或整数 px（em/%/小数失效明标）、
+负无效、钳 512，offset 有符号整数 px
+钳 ±512；样式 none/solid/dashed/dotted/
+double/groove/ridge/inset/outset/auto/
+hidden，颜色命名/hex 含 alpha/rgb()/rgba()
+任意位、currentcolor、invert 按
+currentColor（明标）、transparent；
+重复部/未知 token 整声明丢弃且先前值
+保留（临时解析后提交，同块先 valid 后
+invalid 不腐蚀，夹具实证）。computed
+Chrome 形：简写「颜色 样式 宽度px」
+（rgb()/rgba() alpha 千分去尾、
+currentColor 按元素 color 解析、未设为
+UA 文字色），style none/hidden 时宽度
+算 0px（border-width 规则）；jsrun
+computed/style outline + 四长手，
+getPropertyValue/setProperty 通用路照旧。
+绘制 web_paint_outline 在盒记录内边框后：
+内缘距边框盒 offset（负值入内）、环宽
+ow，角随 border-radius（内半径 +offset、
+外半径 +offset+ow、下限 0），圆角 SDF
+环覆盖（外覆盖 × 内补集，1px AA）乘
+颜色 alpha 与盒 opacity；dashed 沿边
+3ow 通 2ow 断、dotted 直径 ow 圆点
+2ow 间距、double 双环 ow/3 夹 ow/3
+隙、groove/ridge/inset/outset 双色调
+半环（暗 = 颜色减半、亮 = 向白一半，
+按边与环半分），auto 按 solid UA 形绘
+（明标）。纯 outline 块分配盒；行背景
+重绘 dup 判定加入 outline（否则盖环
+内侧）。夹具 /cssoutline.html 15 腿
+（默认/基本/宽度关键字/alpha/
+currentColor+invert/none+hidden+无样式/
+auto/长手级联/简写复位且不复位 offset/
+offset 负值/inherit+initial+不继承/
+七种无效丢弃含同块保留/
+getPropertyValue/动态 style/动态 none）
++ /cssoutline-csp.html 1 腿（img-src
+'none' 挡 url 层、outline 照算照绘）
++ 像素断言（magenta solid+offset bbox
+(90,460,634,740)；orange dashed 顶带
+有隙；cyan dotted 顶带有隙；lime
+double 隙行无 lime；violet 圆角切角
+(92,460,1124,1228)；groove 暗/亮各
+7042）+ 97 wire 检查（outcsp 无 wire）。
+验证：BUILD_UI rc=0，Image 43,654,936 B
+MD5 `dffcfabe0ed0dd8917bc6991712b5686`；
+dynload 36 页 rc=0（cssoutline 16 DYN
+行含 done、cssoutline-csp 2 行、97 wire
+检查、113 DYN lines）。环境插曲如实记：
+首轮构建 computed 块误插 css_apply_decl
+分发处（编译错，移至 computed 分支后
+过）；首轮 dynload 像素断言被下方
+computed 腿 div 自身 outline 污染
+（扫描收紧至绘制行区，实测几何无误）；
+次轮 36 页全绿后 cssconic dyn url wire
+缺失一轮（112 DYN lines），复跑整过；
+无 VM 重启、工具链未被清、无 QEMU
+残留。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`
+（16,520 B）、run-shell 与
+logs/s8-full-serial.log diff 零、font MD5
+`ce9d3ff55674695d9c436a55e7111f0c`；
+门禁后重建 BUILD_UI MD5 一致。验证视频
+hidden_files/videos/cssoutline-s1.mp4
+（8 帧 8.0 s，540×1200 h264，脚本
+record_cssoutline_s1.py 同目录；主夹具帧
+magenta 实环/orange 虚线/cyan 点线/lime
+双环/violet 圆角环/groove 双色调可见，
+末帧目检 CSSOUTLINE CSP 绿盒+
+out-csp-list ok+done=ok）。
+
+**残余明标**：整数 px 子集（em/%/小数
+整声明丢弃）；invert 按 currentColor、
+auto 按 solid 绘；dashed/dotted 图案
+为引擎定式（非 Chrome 精确图案）；
+盒记录序绘制（后盒/文字可盖 outline，
+引擎既有块序；规范 outline 在内容上）；
+表格单元格/浮动块/行内/replaced/
+inline-block/表单控件无 outline 绘制
+路径（computed 照算，:focus-visible
+演示页按钮 outline 仍不绘）；视口外盒
+outline 不绘；命中测试不变（outline
+不命中，规范同）；tls_root_ca.h 既有
+修改未纳入。**浏览器面：CSS outline
+（简写/长手/offset/全样式/圆角随曲线）
+销账。**

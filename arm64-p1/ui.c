@@ -23293,6 +23293,16 @@ struct web_cstyle {
        last so the root initializer stays valid. */
     int ntsh;
     struct web_tshadow tsh[WEB_TSHADOW_MAX];
+    /* CSSOUTLINE-S1: outline, own only (never
+       inherited). ow px (initial medium = 3),
+       ostyle 0 none 1 solid 2 dashed 3 dotted
+       4 double 5 groove 6 ridge 7 inset 8 outset
+       9 auto 10 hidden, ooff outline-offset px
+       (may be negative), ocur = colour is
+       currentColor (the initial value), orgba
+       straight-alpha otherwise. Appended last. */
+    int ow, ostyle, ooff, ocur;
+    u32 orgba;
 };
 #define WEB_STYLE_DEPTH 32
 struct web_elen {
@@ -23644,6 +23654,10 @@ struct web_box {
        painted box size, known only at paint */
     int radx_px[4], radx_pct[4];
     int rady_px[4], rady_pct[4];
+    /* CSSOUTLINE-S1: outline snapshot, currentColor
+       already resolved into orgba */
+    int ow, ostyle, ooff;
+    u32 orgba;
 };
 static struct web_box web_boxes[WEB_BOX_MAX];
 static int g_web_nboxes;
@@ -35553,6 +35567,16 @@ struct web_cssdecl {
        list, but claim the cascade slot) */
     int has_tsh, ntsh;
     struct web_tshadow tsh[WEB_TSHADOW_MAX];
+    /* CSSOUTLINE-S1: per-longhand presence so the
+       shorthand and longhands cascade slot by
+       slot; inherit is ow/ostyle -2, ooff -9999,
+       ocur 2 (resolved against the parent stash
+       in css_apply) */
+    int has_ow, ow;
+    int has_ostyle, ostyle;
+    int has_ocolor, ocur;
+    u32 orgba;
+    int has_ooff, ooff;
 };
 #define WEB_MAXRULES 128 /* CSS-S1: 48; CSS-S3: external
                             sheets join the same table */
@@ -40067,6 +40091,221 @@ static int css_rad_corner_parse(struct web_cssdecl *d,
     d->has_rad[corner] = 1;
     return 1;
 }
+
+/* CSSOUTLINE-S1: outline parse. The shorthand is
+   <width> || <style> || <color> in any order
+   (omitted parts reset to their initials: medium
+   width, none style, currentColor); longhands are
+   outline-width/-style/-color/-offset. Width is
+   thin/medium/thick (1/3/5px) or an integer px
+   (the engine subset - em/%/fractional fail,
+   stated), never negative, clamped to 512; offset
+   is a signed integer px clamped +-512. Colour is
+   named/hex (alpha included)/rgb()/rgba() via
+   svg_color_parse + css_color, currentcolor, or
+   invert (the legacy initial - painted and
+   computed as currentColor, stated). auto style
+   paints as a solid UA outline (stated). Any
+   repeated part or unknown token drops the WHOLE
+   declaration and an earlier cascaded value
+   stands (parsed into temporaries first).
+   initial/unset reset to the initial value
+   (outline is not inherited); inherit takes the
+   parent's computed value via the cascade stash. */
+static int css_outline_style_val(const char *tok)
+{
+    static const char *names[] = {
+        "none", "solid", "dashed", "dotted",
+        "double", "groove", "ridge", "inset",
+        "outset", "auto", "hidden", 0
+    };
+    int i;
+    for (i = 0; names[i]; i++)
+        if (s_eq(tok, names[i]))
+            return i;
+    return -1;
+}
+static int css_outline_width_val(const char *tok,
+                                 int *out)
+{
+    int px;
+    if (s_eq(tok, "thin")) { *out = 1; return 1; }
+    if (s_eq(tok, "medium")) { *out = 3; return 1; }
+    if (s_eq(tok, "thick")) { *out = 5; return 1; }
+    if (!css_px(tok, &px) || px < 0)
+        return 0;
+    *out = px > 512 ? 512 : px;
+    return 1;
+}
+/* one colour token -> (cur, rgba); 0 = not a colour */
+static int css_outline_color_val(const char *tok,
+                                 int *cur, u32 *rgba)
+{
+    const char *end = 0;
+    int cc;
+    if (s_eq(tok, "currentcolor") ||
+        s_eq(tok, "invert")) {
+        *cur = 1;
+        *rgba = 0xFF000000u;
+        return 1;
+    }
+    if (s_eq(tok, "transparent")) {
+        *cur = 0;
+        *rgba = 0;
+        return 1;
+    }
+    if (svg_color_parse(tok, rgba, &end) && end &&
+        !*end) {
+        *cur = 0;
+        return 1;
+    }
+    cc = css_color(tok);
+    if (cc >= 0) {
+        *cur = 0;
+        *rgba = 0xFF000000u | (u32)cc;
+        return 1;
+    }
+    return 0;
+}
+static int css_outline_parse(struct web_cssdecl *d,
+                             const char *val)
+{
+    int ow = 3, ostyle = 0, ocur = 1;
+    u32 orgba = 0xFF000000u;
+    int seen_w = 0, seen_s = 0, seen_c = 0, ntok = 0;
+    const char *q = val;
+    if (s_eq(val, "initial") || s_eq(val, "unset")) {
+        d->has_ow = 1; d->ow = 3;
+        d->has_ostyle = 1; d->ostyle = 0;
+        d->has_ocolor = 1; d->ocur = 1;
+        d->orgba = 0xFF000000u;
+        return 1;
+    }
+    if (s_eq(val, "inherit")) {
+        d->has_ow = 1; d->ow = -2;
+        d->has_ostyle = 1; d->ostyle = -2;
+        d->has_ocolor = 1; d->ocur = 2;
+        return 1;
+    }
+    while (*q) {
+        char tok[64];
+        int m = 0, wv, sv, cur;
+        u32 rgba;
+        while (*q == ' ' || *q == '\t' ||
+               *q == '\n' || *q == '\r')
+            q++;
+        if (!*q)
+            break;
+        /* one token; a function group (rgb() /
+           rgba()) rides whole (the shadow shape) */
+        {
+            const char *t = q;
+            while (*t && *t != ' ' && *t != '\t' &&
+                   *t != '(')
+                t++;
+            if (*t == '(') {
+                int depth = 0;
+                t = q;
+                while (*t && m < (int)sizeof tok - 1) {
+                    tok[m++] = *t;
+                    if (*t == '(')
+                        depth++;
+                    else if (*t == ')') {
+                        depth--;
+                        t++;
+                        if (!depth)
+                            break;
+                        continue;
+                    }
+                    t++;
+                }
+                q = t;
+            } else {
+                while (*q && *q != ' ' &&
+                       *q != '\t' && *q != '\n' &&
+                       *q != '\r' &&
+                       m < (int)sizeof tok - 1)
+                    tok[m++] = *q++;
+            }
+        }
+        tok[m] = 0;
+        ntok++;
+        if ((sv = css_outline_style_val(tok)) >= 0) {
+            if (seen_s)
+                return 0;
+            seen_s = 1;
+            ostyle = sv;
+        } else if (css_outline_width_val(tok, &wv)) {
+            if (seen_w)
+                return 0;
+            seen_w = 1;
+            ow = wv;
+        } else if (css_outline_color_val(tok, &cur,
+                                         &rgba)) {
+            if (seen_c)
+                return 0;
+            seen_c = 1;
+            ocur = cur;
+            orgba = rgba;
+        } else
+            return 0;
+    }
+    if (!ntok)
+        return 0;
+    d->has_ow = 1; d->ow = ow;
+    d->has_ostyle = 1; d->ostyle = ostyle;
+    d->has_ocolor = 1; d->ocur = ocur;
+    d->orgba = orgba;
+    return 1;
+}
+static void css_outline_longhand(struct web_cssdecl *d,
+                                 const char *prop,
+                                 const char *val)
+{
+    int wv, sv, cur, px;
+    u32 rgba;
+    if (s_eq(prop, "outline-width")) {
+        if (s_eq(val, "initial") ||
+            s_eq(val, "unset")) {
+            d->has_ow = 1; d->ow = 3;
+        } else if (s_eq(val, "inherit")) {
+            d->has_ow = 1; d->ow = -2;
+        } else if (css_outline_width_val(val, &wv)) {
+            d->has_ow = 1; d->ow = wv;
+        }
+    } else if (s_eq(prop, "outline-style")) {
+        if (s_eq(val, "initial") ||
+            s_eq(val, "unset")) {
+            d->has_ostyle = 1; d->ostyle = 0;
+        } else if (s_eq(val, "inherit")) {
+            d->has_ostyle = 1; d->ostyle = -2;
+        } else if ((sv = css_outline_style_val(val)) >= 0) {
+            d->has_ostyle = 1; d->ostyle = sv;
+        }
+    } else if (s_eq(prop, "outline-color")) {
+        if (s_eq(val, "initial") ||
+            s_eq(val, "unset")) {
+            d->has_ocolor = 1; d->ocur = 1;
+            d->orgba = 0xFF000000u;
+        } else if (s_eq(val, "inherit")) {
+            d->has_ocolor = 1; d->ocur = 2;
+        } else if (css_outline_color_val(val, &cur,
+                                         &rgba)) {
+            d->has_ocolor = 1; d->ocur = cur;
+            d->orgba = rgba;
+        }
+    } else if (s_eq(prop, "outline-offset")) {
+        if (s_eq(val, "initial") ||
+            s_eq(val, "unset")) {
+            d->has_ooff = 1; d->ooff = 0;
+        } else if (s_eq(val, "inherit")) {
+            d->has_ooff = 1; d->ooff = -9999;
+        } else if (css_px(val, &px)) {
+            d->has_ooff = 1;
+            d->ooff = css_shadow_clamp(px, -512, 512);
+        }
+    }
+}
 static void css_apply_decl(struct web_cssdecl *d,
                            const char *prop, const char *val)
 {
@@ -40148,6 +40387,14 @@ static void css_apply_decl(struct web_cssdecl *d,
     } else if (s_eq(prop,
                     "border-bottom-left-radius")) {
         css_rad_corner_parse(d, 3, val);
+    } else if (s_eq(prop, "outline")) {
+        /* CSSOUTLINE-S1 */
+        css_outline_parse(d, val);
+    } else if (s_eq(prop, "outline-width") ||
+               s_eq(prop, "outline-style") ||
+               s_eq(prop, "outline-color") ||
+               s_eq(prop, "outline-offset")) {
+        css_outline_longhand(d, prop, val);
     } else if (s_eq(prop, "background-color") ||
                s_eq(prop, "background") ||
                s_eq(prop, "background-image")) {
@@ -42826,6 +43073,8 @@ enum {
     CSP_RAD_TL, CSP_RAD_TR, CSP_RAD_BR,
     CSP_RAD_BL, /* CSSRAD-S1: per corner */
     CSP_TSHADOW, /* CSSTEXTSHADOW-S1 */
+    CSP_OW, CSP_OSTYLE, CSP_OCOLOR, CSP_OOFF,
+    /* CSSOUTLINE-S1: per longhand */
     CSP_N
 };
 /* CSS-S5: the font-size resolution bases for the
@@ -42833,6 +43082,13 @@ enum {
    the root element's (the rem basis, tracked by
    web_cascade whenever it runs at an empty stack) */
 static int g_casc_par_fs, g_casc_root_fs;
+/* CSSOUTLINE-S1: the parent's computed outline,
+   stashed for the inherit keyword (outline itself
+   is not inherited, so the cascade start is the
+   initial value, not the parent's) */
+static int g_casc_par_ow, g_casc_par_ostyle;
+static int g_casc_par_ooff, g_casc_par_ocur;
+static u32 g_casc_par_orgba;
 static int g_web_root_fs = 36000;
 static void css_apply(struct web_cstyle *st,
                       const struct web_cssdecl *d, int spec,
@@ -43316,6 +43572,37 @@ static void css_apply(struct web_cstyle *st,
             }
         }
     }
+    /* CSSOUTLINE-S1: width/style/colour/offset
+       cascade one by one, so a longhand in one
+       rule and the shorthand in another resolve
+       per part by specificity; the inherit
+       sentinels take the parent stash */
+    if (d->has_ow && spec >= specs[CSP_OW]) {
+        st->ow = d->ow == -2 ? g_casc_par_ow : d->ow;
+        specs[CSP_OW] = spec;
+    }
+    if (d->has_ostyle && spec >= specs[CSP_OSTYLE]) {
+        st->ostyle = d->ostyle == -2
+                         ? g_casc_par_ostyle
+                         : d->ostyle;
+        specs[CSP_OSTYLE] = spec;
+    }
+    if (d->has_ocolor && spec >= specs[CSP_OCOLOR]) {
+        if (d->ocur == 2) {
+            st->ocur = g_casc_par_ocur;
+            st->orgba = g_casc_par_orgba;
+        } else {
+            st->ocur = d->ocur;
+            st->orgba = d->orgba;
+        }
+        specs[CSP_OCOLOR] = spec;
+    }
+    if (d->has_ooff && spec >= specs[CSP_OOFF]) {
+        st->ooff = d->ooff == -9999
+                       ? g_casc_par_ooff
+                       : d->ooff;
+        specs[CSP_OOFF] = spec;
+    }
 }
 
 /* HOUDINI-S1: var() substitution over declaration text.
@@ -43530,6 +43817,23 @@ static void houd_box_init(struct web_box *B,
         B->rady_px[i] = st->rady_px[i];
         B->rady_pct[i] = st->rady_pct[i];
     }
+    /* CSSOUTLINE-S1: outline snapshot, resolving
+       currentColor against the element's colour
+       (unset colour = the UA text colour, as the
+       colour computed value; transparent = 0) */
+    B->ow = st->ow;
+    B->ostyle = st->ostyle;
+    B->ooff = st->ooff;
+    B->orgba = st->ocur
+                   ? (st->color >= 0
+                          ? 0xFF000000u |
+                                (u32)st->color
+                          : st->color == -3
+                                ? 0u
+                                : 0xFF000000u |
+                                      (u32)PX(226, 232,
+                                              240))
+                   : st->orgba;
 }
 
 /* the computed style for one element: inheritance from the
@@ -43591,6 +43895,18 @@ static void web_cascade(const struct sel_ops *ops, int h,
     }
     g_casc_par_fs = par->fs1000;
     g_casc_root_fs = g_web_root_fs;
+    /* CSSOUTLINE-S1: stash the parent outline for
+       inherit; the element's own starts initial */
+    g_casc_par_ow = par->ow;
+    g_casc_par_ostyle = par->ostyle;
+    g_casc_par_ooff = par->ooff;
+    g_casc_par_ocur = par->ocur;
+    g_casc_par_orgba = par->orgba;
+    out->ow = 3;
+    out->ostyle = 0;
+    out->ooff = 0;
+    out->ocur = 1;
+    out->orgba = 0xFF000000u;
     out->mt = 0;
     out->mb = 0;
     out->hidden = 0;
@@ -45271,6 +45587,8 @@ static void web_frame_push(const char *name,
              st->pt || st->pb || fr->hspec >= 0 ||
              st->nbgl > 0 || st->nshadow > 0 ||
              css_rad_any_st(st) ||
+             (st->ow > 0 && st->ostyle != 0 &&
+              st->ostyle != 10) ||
              fr->posidx >= 0) &&
             g_web_nboxes < WEB_BOX_MAX) {
             /* CSS-S6: a positioned element always gets
@@ -58078,6 +58396,94 @@ int dom_computed(int n, const char *prop, char *buf,
                 }
             }
         }
+        return 0;
+    } else if (s_eq(prop, "outline") ||
+               s_eq(prop, "outline-width") ||
+               s_eq(prop, "outline-style") ||
+               s_eq(prop, "outline-color") ||
+               s_eq(prop, "outline-offset")) {
+        /* CSSOUTLINE-S1: Chrome's computed shape -
+           the shorthand is "<colour> <style>
+           <width>px" (colour first, rgb()/rgba()
+           with the alpha trimmed to thousandths,
+           currentColor resolved against the
+           element's colour, unset colour = the UA
+           text colour); the width computes to 0px
+           while the style is none/hidden (the
+           border-width rule). */
+        static const char *snames[] = {
+            "none", "solid", "dashed", "dotted",
+            "double", "groove", "ridge", "inset",
+            "outset", "auto", "hidden"
+        };
+        int o = 0;
+        int cw = (st.ostyle == 0 || st.ostyle == 10)
+                     ? 0
+                     : st.ow;
+        u32 rgba = st.ocur
+                       ? (st.color >= 0
+                              ? 0xFF000000u |
+                                    (u32)st.color
+                              : st.color == -3
+                                    ? 0u
+                                    : 0xFF000000u |
+                                          (u32)PX(226,
+                                                  232,
+                                                  240))
+                       : st.orgba;
+        buf[0] = 0;
+        if (s_eq(prop, "outline-width")) {
+            grad_ser_num(buf, cap, &o, cw);
+            grad_ser_add(buf, cap, &o, "px");
+            return 0;
+        }
+        if (s_eq(prop, "outline-style"))
+            return cs_str(buf, cap,
+                          snames[st.ostyle]);
+        if (s_eq(prop, "outline-offset")) {
+            grad_ser_num(buf, cap, &o, st.ooff);
+            grad_ser_add(buf, cap, &o, "px");
+            return 0;
+        }
+        {
+            int a = (int)(rgba >> 24);
+            grad_ser_add(buf, cap, &o,
+                         a >= 255 ? "rgb(" : "rgba(");
+            grad_ser_num(buf, cap, &o,
+                         (int)((rgba >> 16) & 0xFF));
+            grad_ser_add(buf, cap, &o, ", ");
+            grad_ser_num(buf, cap, &o,
+                         (int)((rgba >> 8) & 0xFF));
+            grad_ser_add(buf, cap, &o, ", ");
+            grad_ser_num(buf, cap, &o,
+                         (int)(rgba & 0xFF));
+            if (a < 255) {
+                int mil = (a * 1000 + 127) / 255;
+                grad_ser_add(buf, cap, &o, ", 0.");
+                {
+                    char dig[4];
+                    dig[0] = (char)('0' + mil / 100);
+                    dig[1] = (char)('0' +
+                                    mil / 10 % 10);
+                    dig[2] = (char)('0' + mil % 10);
+                    dig[3] = 0;
+                    if (dig[2] == '0') {
+                        dig[2] = 0;
+                        if (dig[1] == '0')
+                            dig[1] = 0;
+                    }
+                    grad_ser_add(buf, cap, &o, dig);
+                }
+            }
+            grad_ser_add(buf, cap, &o, ")");
+        }
+        if (s_eq(prop, "outline-color"))
+            return 0;
+        grad_ser_add(buf, cap, &o, " ");
+        grad_ser_add(buf, cap, &o, snames[st.ostyle]);
+        grad_ser_add(buf, cap, &o, " ");
+        grad_ser_num(buf, cap, &o, cw);
+        grad_ser_add(buf, cap, &o, "px");
         return 0;
     } else if (s_eq(prop, "text-shadow")) {
         /* CSSTEXTSHADOW-S1: Chrome's computed shape -
@@ -81433,6 +81839,164 @@ static int web_rad_clip_mask(struct web_box *B,
     g_rad_mask_on = 1;
     return 1;
 }
+
+/* CSSOUTLINE-S1: paint the box's outline - a ring
+   outside the border box: the inner edge sits
+   outline-offset px from the border box (negative
+   pulls it inside), the ring is ow wide, and the
+   corners follow the border radius (inner radii
+   grow by offset, outer by offset+ow, floored at
+   0 - the Chrome curve). Styles: solid/auto one
+   ring; dashed dashes along each edge (3ow on,
+   2ow off, from the outer rect's start edge);
+   dotted round dots of diameter ow every 2ow;
+   double two rings of ow/3 with an ow/3 gap;
+   groove/ridge/inset/outset two-tone halves
+   (dark = colour halved, light = colour toward
+   white) split by side and by ring half. Coverage
+   is the rounded-rect SDF ring (outer coverage
+   times inner complement, 1px AA), scaled by the
+   colour alpha and the box opacity. The outline
+   never affects layout or hit testing (the spec
+   rule); vertical paint clips to [cy0,cy1) like
+   the shadows. */
+static u32 web_outline_shade(u32 rgb, int dark)
+{
+    int r = (int)((rgb >> 16) & 0xFF);
+    int g = (int)((rgb >> 8) & 0xFF);
+    int b = (int)(rgb & 0xFF);
+    if (dark) {
+        r /= 2; g /= 2; b /= 2;
+    } else {
+        r += (255 - r) / 2;
+        g += (255 - g) / 2;
+        b += (255 - b) / 2;
+    }
+    return PX(r, g, b);
+}
+static void web_paint_outline(struct web_box *B,
+                              int bx, int by, int bh,
+                              int cy0, int cy1)
+{
+    int ow = B->ow, off = B->ooff;
+    int ix, iy, iw, ih, ox, oy, ow2, oh;
+    int x0, x1, y0, y1, px, py, a;
+    int rad[4][2], irad[4][2], orad[4][2];
+    if (ow <= 0 || B->ostyle == 0 ||
+        B->ostyle == 10 || B->op <= 0)
+        return;
+    a = (int)(B->orgba >> 24);
+    if (a <= 0)
+        return;
+    ix = bx - off; iy = by - off;
+    iw = B->w + 2 * off; ih = bh + 2 * off;
+    ox = ix - ow; oy = iy - ow;
+    ow2 = iw + 2 * ow; oh = ih + 2 * ow;
+    if (ow2 <= 0 || oh <= 0)
+        return;
+    web_rad_resolve(B, B->w, bh, rad);
+    {
+        int ci;
+        for (ci = 0; ci < 4; ci++) {
+            irad[ci][0] = rad[ci][0] + off;
+            irad[ci][1] = rad[ci][1] + off;
+            orad[ci][0] = rad[ci][0] + off + ow;
+            orad[ci][1] = rad[ci][1] + off + ow;
+            if (irad[ci][0] < 0) irad[ci][0] = 0;
+            if (irad[ci][1] < 0) irad[ci][1] = 0;
+            if (orad[ci][0] < 0) orad[ci][0] = 0;
+            if (orad[ci][1] < 0) orad[ci][1] = 0;
+        }
+    }
+    x0 = ox < 0 ? 0 : ox;
+    x1 = ox + ow2 > UI_W ? UI_W : ox + ow2;
+    y0 = oy < cy0 ? cy0 : oy;
+    y1 = oy + oh > cy1 ? cy1 : oy + oh;
+    for (py = y0; py < y1; py++) {
+        for (px = x0; px < x1; px++) {
+            int cov, depth, side, u, v;
+            u32 col = B->orgba & 0xFFFFFFu;
+            cov = web_rounded_cov(px, py, ox, oy,
+                                  ow2, oh, orad);
+            if (iw > 0 && ih > 0)
+                cov = cov *
+                      (256 - web_rounded_cov(
+                                 px, py, ix, iy,
+                                 iw, ih, irad)) /
+                      256;
+            if (cov <= 0)
+                continue;
+            /* depth into the ring from its outer
+               edge (px, SDF-approximate) and the
+               nearest side (0 top 1 right 2 bottom
+               3 left) with along/across coords */
+            depth = -web_rounded_sdf(px, py, ox, oy,
+                                     ow2, oh, orad) /
+                    256;
+            {
+                int dt = py - oy, db = oy + oh - 1 - py;
+                int dl = px - ox, dr = ox + ow2 - 1 - px;
+                side = 0; v = dt; u = px - ox;
+                if (db < v) { side = 2; v = db; }
+                if (dl < v) {
+                    side = 3; v = dl; u = py - oy;
+                }
+                if (dr < v) {
+                    side = 1; v = dr; u = py - oy;
+                }
+            }
+            switch (B->ostyle) {
+            case 2: /* dashed */
+                if (u % (5 * ow) >= 3 * ow)
+                    continue;
+                break;
+            case 3: { /* dotted: round dots */
+                int cell = 2 * ow;
+                int du = u % cell - ow;
+                int dv = v * 2 - ow;
+                if (du * du * 4 + dv * dv > ow * ow)
+                    continue;
+                break;
+            }
+            case 4: { /* double */
+                int t = ow / 3;
+                if (t < 1)
+                    t = 1;
+                if (depth >= t && depth < ow - t)
+                    continue;
+                break;
+            }
+            case 5: case 6: case 7: case 8: {
+                /* groove/ridge/inset/outset: the
+                   outer half is inset-like for
+                   groove, outset-like for ridge;
+                   inset/outset are single-tone per
+                   side. Top/left dark = inset. */
+                int outer_half = depth * 2 < ow;
+                int inset_like;
+                int dark;
+                if (B->ostyle == 7)
+                    inset_like = 1;
+                else if (B->ostyle == 8)
+                    inset_like = 0;
+                else if (B->ostyle == 5)
+                    inset_like = outer_half;
+                else
+                    inset_like = !outer_half;
+                dark = (side == 0 || side == 3) ==
+                       (inset_like != 0);
+                col = web_outline_shade(col, dark);
+                break;
+            }
+            default: /* solid / auto */
+                break;
+            }
+            cov = cov * a / 255 * B->op / 100;
+            if (cov > 0)
+                blend_px(px, py, col, cov);
+        }
+    }
+}
 static void web_paint_box_rec(struct web_box *B)
 {
     int bx, by, bh, oby, obh;
@@ -81604,6 +82168,25 @@ static void web_paint_box_rec(struct web_box *B)
             fill_rect_op(bx + B->w - B->bw, by, B->bw,
                          bh, bc, B->op);
         }
+    }
+    /* CSSOUTLINE-S1: the outline over the border
+       (box-record order - later boxes/lines paint
+       over it, the engine's stated paint order);
+       geometry is the unclipped box, clipped to
+       the viewport/iframe band like the shadows */
+    if (B->ow > 0 && B->ostyle != 0 &&
+        B->ostyle != 10) {
+        int ocy0 = WEB_TOP, ocy1 = WEB_BOT, osy = 0;
+        int ci = frame_clip_for_line(B->l0);
+        if (ci >= 0) {
+            osy = g_fclip[ci].sy;
+            if (g_fclip[ci].cy0 > ocy0)
+                ocy0 = g_fclip[ci].cy0;
+            if (g_fclip[ci].cy1 < ocy1)
+                ocy1 = g_fclip[ci].cy1;
+        }
+        web_paint_outline(B, bx, oby - osy, obh,
+                          ocy0, ocy1);
     }
 }
 
@@ -89995,6 +90578,16 @@ pwa_page_area:
                                    repainted as a square
                                    line rect */
                                 if (css_rad_any_box(B))
+                                    clipset = 1;
+                                /* CSSOUTLINE-S1: an
+                                   outline ring paints
+                                   in the box pass; the
+                                   line rect would
+                                   cover its inner
+                                   part */
+                                if (B->ow > 0 &&
+                                    B->ostyle != 0 &&
+                                    B->ostyle != 10)
                                     clipset = 1;
                                 if (clipset ||
                                     (L->bg_op < 100 &&
