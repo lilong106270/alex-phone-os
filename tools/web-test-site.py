@@ -52863,7 +52863,9 @@ var iv = setInterval(function () {
 for _name in ("main", "short", "tile", "cross",
               "none", "clear", "dyn", "dyn2",
               "cspsame", "cspcross", "cspdynsame",
-              "cspdyncross"):
+              "cspdyncross", "layer1", "layer2",
+              "layer3", "layershort", "layerdyn",
+              "layercsp"):
     DYN_SUB[f"/dyn-bg-{_name}.png"] = (DEMO_PNG,
                                    "image/png")
 CSSBG_PAGE = DYN_HEAD + """<title>CSSBG Fixture</title>
@@ -53371,16 +53373,20 @@ ok = leg("conic-none-clear", bg("m3") === "none",
 ok = leg("conic-shorthand-clear", bg("m4") === "none",
   bg("m4")) && ok;
 ok = leg("conic-layer-first",
-  bg("m5").indexOf("conic-gradient(") === 0,
+  bg("m5").indexOf("conic-gradient(") === 0 &&
+  bg("m5").indexOf(", linear-gradient(90deg") > 0,
   bg("m5")) && ok;
 ok = leg("linear-layer-first",
-  bg("m6").indexOf("linear-gradient(90deg") === 0,
+  bg("m6").indexOf("linear-gradient(90deg") === 0 &&
+  bg("m6").indexOf(", conic-gradient(") > 0,
   bg("m6")) && ok;
 ok = leg("conic-layer-over-url",
-  bg("m7").indexOf("conic-gradient(") === 0,
+  bg("m7").indexOf("conic-gradient(") === 0 &&
+  bg("m7").indexOf("/dyn-bg-coniclayer.png") > 0,
   bg("m7")) && ok;
 ok = leg("url-layer-first",
-  bg("m8").indexOf("/dyn-bg-conicfirst.png") >= 0,
+  bg("m8").indexOf("/dyn-bg-conicfirst.png") >= 0 &&
+  bg("m8").indexOf(", conic-gradient(") > 0,
   bg("m8")) && ok;
 var d1 = document.getElementById("d1");
 d1.style.setProperty("background-image",
@@ -53463,6 +53469,216 @@ setTimeout(function () {
     bg("c4")) && ok;
   finish();
 }, 400);
+</script>
+</body>
+</html>
+"""
+
+
+
+# CSSBG-S2: multiple background layers stack (first
+# on top); repeat/size/position are comma lists
+# cycled over the layers; gradient layers take
+# size/position/repeat tiling too.
+CSSBGLAYERS_PAGE = DYN_HEAD + """<title>CSSBGLAYERS Fixture</title>
+<style>
+  .bb { width: 320px; height: 56px;
+        background-color: rgb(30, 41, 59); }
+  #L1 { height: 120px;
+        background-image:
+          linear-gradient(rgba(255, 0, 0, 0.5),
+                          rgba(255, 0, 0, 0.5)),
+          url("/dyn-bg-layer1.png");
+        background-repeat: no-repeat;
+        background-size: 160px 120px; }
+  #L2 { background-image:
+          url("/dyn-bg-layer2.png"),
+          linear-gradient(to right, lime, navy);
+        background-repeat: no-repeat, repeat;
+        background-size: 80px 40px, auto;
+        background-position: right top, left top; }
+  #L3 { background-image:
+          conic-gradient(red, blue),
+          radial-gradient(circle, yellow, purple),
+          linear-gradient(to bottom, teal, maroon);
+        background-repeat: no-repeat, repeat-x;
+        background-size: 50% 100%, cover;
+        background-position: left top, center; }
+  #L4 { background-image: none,
+          url("/dyn-bg-layer3.png");
+        background-repeat: no-repeat;
+        background-size: 80px 40px; }
+  #L5 { background:
+          linear-gradient(to right, orange, purple)
+            center/cover no-repeat,
+          url("/dyn-bg-layershort.png") left top
+            no-repeat #123456; }
+  #L6 { background-image:
+          linear-gradient(red, blue),
+          linear-gradient(lime, navy),
+          linear-gradient(teal, maroon),
+          linear-gradient(orange, purple),
+          linear-gradient(yellow, magenta); }
+  #L7 { height: 120px;
+        background-image:
+          linear-gradient(to right, red, red);
+        background-repeat: no-repeat;
+        background-size: 80px 60px;
+        background-position: right bottom; }
+</style>
+</head>
+<body>
+<h1>CSSBGLAYERS Fixture</h1>
+<div id="ok"></div>
+<div class="bb" id="L1"></div>
+<div class="bb" id="L2"></div>
+<div class="bb" id="L3"></div>
+<div class="bb" id="L4"></div>
+<div class="bb" id="L5"></div>
+<div class="bb" id="L6"></div>
+<div class="bb" id="L7"></div>
+<div class="bb" id="d1"></div>
+<div id="log">log</div>
+<script>
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+ok = leg("layers-grad-over-url",
+  cs("L1").backgroundImage.indexOf(
+    "linear-gradient(180deg") === 0 &&
+  cs("L1").backgroundImage.indexOf(
+    ", url(") > 0 &&
+  cs("L1").backgroundImage.indexOf(
+    "/dyn-bg-layer1.png") > 0,
+  cs("L1").backgroundImage) && ok;
+ok = leg("layers-repeat-cycle1",
+  cs("L1").backgroundRepeat ===
+    "no-repeat, no-repeat",
+  cs("L1").backgroundRepeat) && ok;
+ok = leg("layers-size-cycle1",
+  cs("L1").backgroundSize ===
+    "160px 120px, 160px 120px",
+  cs("L1").backgroundSize) && ok;
+ok = leg("layers-url-over-grad",
+  cs("L2").backgroundImage.indexOf(
+    "/dyn-bg-layer2.png") >= 0 &&
+  cs("L2").backgroundImage.indexOf(
+    ", linear-gradient(90deg") > 0,
+  cs("L2").backgroundImage) && ok;
+ok = leg("layers-repeat-list",
+  cs("L2").backgroundRepeat === "no-repeat, repeat",
+  cs("L2").backgroundRepeat) && ok;
+ok = leg("layers-size-list",
+  cs("L2").backgroundSize === "80px 40px, auto",
+  cs("L2").backgroundSize) && ok;
+ok = leg("layers-pos-list",
+  cs("L2").backgroundPosition ===
+    "100% 0%, 0% 0%",
+  cs("L2").backgroundPosition) && ok;
+ok = leg("layers-three-grads",
+  cs("L3").backgroundImage.indexOf(
+    "conic-gradient(") === 0 &&
+  cs("L3").backgroundImage.indexOf(
+    ", radial-gradient(") > 0 &&
+  cs("L3").backgroundImage.indexOf(
+    ", linear-gradient(180deg") > 0,
+  cs("L3").backgroundImage) && ok;
+ok = leg("layers-repeat-cycled",
+  cs("L3").backgroundRepeat ===
+    "no-repeat, repeat-x, no-repeat",
+  cs("L3").backgroundRepeat) && ok;
+ok = leg("layers-size-cycled",
+  cs("L3").backgroundSize ===
+    "50% 100%, cover, 50% 100%",
+  cs("L3").backgroundSize) && ok;
+ok = leg("layers-pos-cycled",
+  cs("L3").backgroundPosition ===
+    "0% 0%, 50% 50%, 0% 0%",
+  cs("L3").backgroundPosition) && ok;
+ok = leg("layers-none-first",
+  cs("L4").backgroundImage.indexOf("none, url(") === 0 &&
+  cs("L4").backgroundImage.indexOf(
+    "/dyn-bg-layer3.png") > 0,
+  cs("L4").backgroundImage) && ok;
+ok = leg("layers-shorthand",
+  cs("L5").backgroundImage.indexOf(
+    "linear-gradient(90deg") === 0 &&
+  cs("L5").backgroundImage.indexOf(
+    "/dyn-bg-layershort.png") > 0 &&
+  cs("L5").backgroundRepeat ===
+    "no-repeat, no-repeat" &&
+  cs("L5").backgroundSize === "cover, auto" &&
+  cs("L5").backgroundPosition === "50% 50%, 0% 0%",
+  cs("L5").backgroundImage + " | " +
+  cs("L5").backgroundRepeat + " | " +
+  cs("L5").backgroundSize + " | " +
+  cs("L5").backgroundPosition) && ok;
+ok = leg("layers-shorthand-color",
+  cs("L5").backgroundColor === "rgb(18, 52, 86)",
+  cs("L5").backgroundColor) && ok;
+ok = leg("layers-cap4",
+  cs("L6").backgroundImage.split(
+    "linear-gradient").length === 5,
+  cs("L6").backgroundImage) && ok;
+ok = leg("layers-grad-tile-computed",
+  cs("L7").backgroundSize === "80px 60px" &&
+  cs("L7").backgroundPosition === "100% 100%",
+  cs("L7").backgroundSize + " | " +
+  cs("L7").backgroundPosition) && ok;
+var d1 = document.getElementById("d1");
+d1.style.setProperty("background-image",
+  "linear-gradient(to right, red, blue), " +
+  'url("/dyn-bg-layerdyn.png")');
+ok = leg("layers-dyn-multi",
+  cs("d1").backgroundImage.indexOf(
+    "linear-gradient(90deg") === 0 &&
+  cs("d1").backgroundImage.indexOf(
+    "/dyn-bg-layerdyn.png") > 0,
+  cs("d1").backgroundImage) && ok;
+setTimeout(function () {
+  d1.style.setProperty("background-image", "none");
+  ok = leg("layers-dyn-clear",
+    cs("d1").backgroundImage === "none",
+    cs("d1").backgroundImage) && ok;
+  finish();
+}, 400);
+</script>
+</body>
+</html>
+"""
+CSSBGLAYERS_CSP_PAGE = DYN_HEAD + """<title>CSSBGLAYERS CSP</title>
+<style>
+  .bb { width: 320px; height: 80px;
+        background-color: rgb(30, 41, 59); }
+  #c1 { background-image:
+          linear-gradient(to right, red, blue),
+          url("/dyn-bg-layercsp.png"),
+          conic-gradient(lime, navy);
+        background-repeat: no-repeat; }
+</style>
+</head>
+<body>
+<h1>CSSBGLAYERS CSP</h1>
+<div id="ok"></div>
+<div class="bb" id="c1"></div>
+<div id="log">log</div>
+<script nonce="cssbglayers">
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+setTimeout(function () {
+  ok = leg("layers-csp-list",
+    cs("c1").backgroundImage.indexOf(
+      "linear-gradient(90deg") === 0 &&
+    cs("c1").backgroundImage.indexOf(
+      "/dyn-bg-layercsp.png") > 0 &&
+    cs("c1").backgroundImage.indexOf(
+      ", conic-gradient(") > 0,
+    cs("c1").backgroundImage) && ok;
+  finish();
+}, 300);
 </script>
 </body>
 </html>
@@ -56577,6 +56793,14 @@ ROUTE_HEADERS = {
          "script-src 'nonce-cssconic'; img-src 'none'; "
          "style-src 'unsafe-inline' 'self'"),
     ],
+    # CSSBG-S2: url layer blocked, gradient layers
+    # in the same list still compute/paint.
+    "/cssbglayers-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-cssbglayers'; "
+         "img-src 'none'; "
+         "style-src 'unsafe-inline' 'self'"),
+    ],
     "/dynload5-csp.html": [
         ("Content-Security-Policy",
          "script-src 'nonce-csp5' 'self'; "
@@ -56796,6 +57020,9 @@ ROUTES = {
     "/cssgrad-csp.html": (200, CSSGRAD_CSP_PAGE),
     "/cssconic.html": (200, CSSCONIC_PAGE),
     "/cssconic-csp.html": (200, CSSCONIC_CSP_PAGE),
+    "/cssbglayers.html": (200, CSSBGLAYERS_PAGE),
+    "/cssbglayers-csp.html": (200,
+                              CSSBGLAYERS_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),
