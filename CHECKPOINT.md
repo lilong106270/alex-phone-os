@@ -4891,3 +4891,56 @@ background-size/position/repeat 不作用于 gradient
 形态）；S1 残余（magic-corner、radial size 关键
 字忽略等）照旧；tls_root_ca.h 既有修改未纳入。
 **浏览器面：CSS conic gradient 背景层销账。**
+
+## CSSBG-S2：多层背景真叠加（2027-01-02）
+
+CHECKPOINT 尾部 CSSGRAD-S2 残余「单层（多层取
+首层，真叠加未做）」+「background-size/position/
+repeat 不作用于 gradient」一并销账：background-
+image/background 逗号列表逐段一层（url/gradient/
+none 混排，首层在上，上限 4 层截断明标），
+repeat/size/position 各自逗号列表按层循环，
+简写逐段重置三列表并取 repeat 关键字/position
+关键字/<position>/<size> 斜杠 token、颜色仅末段
+（CSS 规则）；gradient 层按 size/position/repeat
+瓦片绘制（auto/cover/contain=满盒，显式轴 px/%
+盒、auto 轴=盒轴）；computed backgroundImage 逐
+层序列化，新增 backgroundRepeat/Size/Position
+computed（按层数循环展开）+ CSSOM 驼峰 getter；
+孤 position 关键字居中另一轴（center=50% 50%）。
+cssconic 多层四腿改叠加语义（多层 url 现抓取）。
+
+验证：BUILD_UI rc=0，Image 43,623,560 B，MD5
+`99031b29a68c64168fde2220f9c83e4a`（门禁后重建
+一致）。dynload rc=0 二十四页：cssbglayers 19 腿
+（grad-over-url/url-over-grad/三 gradient/none
+首层/简写+末段色/4 层 cap/gradient 瓦片/三列表
+循环/动态 multi→clear）+ cssbglayers-csp 2 腿
+（img-src 'none' url 层挡、gradient 照算）+
+叠加像素断言（alpha 红 gradient 压蓝象限=紫、
+瓦片外不绘）+ 87 wire 检查（五 url 层抓取、
+CSP url 无 wire、conic 多层 url 改抓取）。环境
+插曲如实记：dynload 首跑 dynload3-csp 瞬断、
+二跑仅新页 2 腿 position 居中问题（已修）、三跑
+中途 VM 重启丢工具链（apt replay 卡 update，
+杀后清华源恢复对版 QEMU 8.2.2/gcc 13.3.0/dtc
+1.7.0 并还原源行）、四跑 dynload5-dyn 瞬断、
+五跑整过；无 QEMU 残留。三门禁全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`（16,520 B）、
+run-shell 与 logs/s8-full-serial.log diff 零、
+font MD5 `ce9d3ff55674695d9c436a55e7111f0c`。
+验证视频 hidden_files/videos/cssbg-s2.mp4
+（8 帧 8.0 s，540×1200 h264，脚本
+record_cssbg_s2.py 同目录；末帧目检 CSSBGLAYERS
+CSP 绿盒+layers-csp-list ok+done=ok）。
+
+**残余明标**：超 4 层截断、段内双 image 取首、
+background-clip/origin/attachment 未做、paint()
+仍单层且在全部背景层之上、简写 position 长度
+token 不取（关键字+斜杠子集）、repeat 双值取首
+token；表格单元格/浮动块/行内无路径（同 CSSBG）；
+声明值 cap、简写带空格 rgb() 颜色 token 不取
+（引擎既有形态）；gradient 既有残余（permille
+量化、CORDIC <1°、magic-corner、radial size
+关键字忽略等）照旧；tls_root_ca.h 既有修改未
+纳入。**浏览器面：CSS 多层背景叠加销账。**

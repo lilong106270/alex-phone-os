@@ -54926,6 +54926,12 @@ def main_dynload():
     multi-layer first-layer wins, dynamic cycle.
     /cssconic-csp.html (img-src 'none'): conic
     computes/paints zero-fetch, url() blocked.
+    /cssbglayers.html: multi-layer stacking,
+    repeat/size/position lists cycled, shorthand
+    layers + final colour, 4-layer cap, gradient
+    tile geometry, dynamic multi/clear.
+    /cssbglayers-csp.html (img-src 'none'): url
+    layer blocked pre-wire, gradients compute.
     Wire: WEBTEST DYN lines (mode/dest/origin/host);
     blocked/inert/unselected targets must have no
     wire hit.
@@ -55235,6 +55241,35 @@ def main_dynload():
                      "tl=magenta (0deg top, clockwise)")
         page("127.0.0.1:8130/cssconic-csp.html",
              "CSSCONIC CSP", "parallel-cssconic-csp")
+        # CSSBG-S2: multiple background layers
+        page("127.0.0.1:8130/cssbglayers.html",
+             "CSSBGLAYERS Fixture",
+             "parallel-cssbglayers-page")
+        # CSSBG-S2 paint: L1 is a 50%-red gradient
+        # layer over the quadrant url() layer, both
+        # sized 160x120 no-repeat in a 320-wide box.
+        # Bottom-left quadrant (blue) under the alpha
+        # layer reads purple - url-on-top would read
+        # pure blue; right of the tile the gradient
+        # does not paint (size tiling), plain bg.
+        _b = _Im.open(os.path.join(
+            RESULTS, "parallel-cssbglayers-page.png")
+        ).convert("RGB")
+        _bl = _b.getpixel((80, 690))
+        _rt = _b.getpixel((300, 675))
+        if not (_bl[0] > 80 and _bl[2] > 80 and
+                _bl[1] < 80 and
+                _rt[0] < 80 and _rt[1] < 80 and
+                _rt[2] < 100):
+            raise RuntimeError(
+                f"cssbglayers stack paint wrong: "
+                f"bl={_bl} rt={_rt}")
+        steps.append("cssbglayers stack paint "
+                     "alpha-grad over url purple, "
+                     "tile clipped right")
+        page("127.0.0.1:8130/cssbglayers-csp.html",
+             "CSSBGLAYERS CSP",
+             "parallel-cssbglayers-csp")
 
         time.sleep(1)
         try:
@@ -55566,8 +55601,23 @@ def main_dynload():
                  host="127.0.0.1:8130")),
             ("cssconic dyn url fetched",
              has("/dyn-bg-conicdyn.png", dest="image")),
-            ("cssconic layer url no wire",
-             absent("/dyn-bg-coniclayer.png")),
+            ("cssconic layer url fetched (S2 stack)",
+             has("/dyn-bg-coniclayer.png",
+                 dest="image")),
+            ("cssbglayers layer1 fetched",
+             has("/dyn-bg-layer1.png", dest="image")),
+            ("cssbglayers layer2 fetched",
+             has("/dyn-bg-layer2.png", dest="image")),
+            ("cssbglayers layer3 fetched",
+             has("/dyn-bg-layer3.png", dest="image")),
+            ("cssbglayers shorthand url fetched",
+             has("/dyn-bg-layershort.png",
+                 dest="image")),
+            ("cssbglayers dyn url fetched",
+             has("/dyn-bg-layerdyn.png",
+                 dest="image")),
+            ("cssbglayers csp url blocked no wire",
+             absent("/dyn-bg-layercsp.png")),
             ("cssconic url-first-layer fetched",
              has("/dyn-bg-conicfirst.png",
                  dest="image")),

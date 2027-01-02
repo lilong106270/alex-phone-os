@@ -2590,7 +2590,7 @@ static JSValue js_cs_fixed(JSContext *ctx,
                            JSValueConst t, const char *prop)
 {
     int node = js_cs_node(ctx, t);
-    char buf[288]; /* ANIMAPI-S1: transform/spec text */
+    char buf[768]; /* CSSBG-S2: layer list text */
     if (node < 0 ||
         dom_computed(node, prop, buf, (int)sizeof buf) != 0)
         return JS_NewString(ctx, "");
@@ -2617,7 +2617,7 @@ static JSValue js_cs_getprop(JSContext *ctx,
 {
     int node = js_cs_node(ctx, t);
     const char *nm;
-    char name[32], buf[288];
+    char name[32], buf[768];
     if (node < 0 || argc < 1)
         return JS_NewString(ctx, "");
     nm = JS_ToCString(ctx, argv[0]);
@@ -2679,6 +2679,11 @@ JS_CS_GETTER(anchor_name, "anchor-name")
 JS_CS_GETTER(position_anchor, "position-anchor")
 /* INPUT-S1 */
 JS_CS_GETTER(touch_action, "touch-action")
+/* CSSBG-S2 */
+JS_CS_GETTER(background_repeat, "background-repeat")
+JS_CS_GETTER(background_size, "background-size")
+JS_CS_GETTER(background_position,
+             "background-position")
 JS_CS_GETTER(background_image, "background-image") /* CSSBG-S1 */
 
 static const JSCFunctionListEntry js_cs_proto_funcs[] = {
@@ -2762,6 +2767,15 @@ static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("backgroundImage",
                    js_cs_background_image_get,
                    js_noop_set), /* CSSBG-S1 */
+    JS_CGETSET_DEF("backgroundRepeat",
+                   js_cs_background_repeat_get,
+                   js_noop_set), /* CSSBG-S2 */
+    JS_CGETSET_DEF("backgroundSize",
+                   js_cs_background_size_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("backgroundPosition",
+                   js_cs_background_position_get,
+                   js_noop_set),
     JS_CFUNC_DEF("getPropertyValue", 1, js_cs_getprop),
 };
 static JSValue js_gcs_fn(JSContext *ctx, JSValueConst t,
