@@ -1324,11 +1324,23 @@ static int clamp_cov(int v)
 {
     return v < 0 ? 0 : (v > 256 ? 256 : v);
 }
+/* CSSBG-S3: background-clip:text glyph mask. While
+   g_bg_tmask_on, blend_px/fill_rect_op coverage is
+   scaled by the mask (built from the box's line
+   glyphs in web_paint_box_rec); outside the mask
+   nothing paints. */
+static u8 g_bg_tmask[UI_W * UI_H];
+static int g_bg_tmask_on;
 static void blend_px(int x, int y, u32 c, int cov)
 {
     u32 d, r, g, b;
     if (x < 0 || y < 0 || x >= UI_W || y >= UI_H || cov <= 0)
         return;
+    if (g_bg_tmask_on) {
+        cov = cov * g_bg_tmask[y * UI_W + x] / 255;
+        if (cov <= 0)
+            return;
+    }
     if (cov >= 256) {
         fb[y * UI_W + x] = c;
         return;
@@ -22995,12 +23007,17 @@ struct web_grad {
 /* CSSBG-S2: multiple background layers, first on
    top. kind 0 none, 1 url(), 2 gradient. The
    repeat/size/position longhands are their own
-   comma lists, cycled over the layers at paint. */
+   comma lists, cycled over the layers at paint.
+   CSSBG-S3: kind 3 paint() joins the same list
+   (pname/pargs), so it stacks and is replaced
+   exactly like the other image kinds. */
 #define WEB_BG_MAXLAYER 4
 struct web_bglayer {
     int kind;
     char url[192];
     struct web_grad grad;
+    char pname[40];
+    char pargs[96];
 };
 struct web_cstyle {
     int color;  /* PX() value or -1 = UA default text color */
@@ -23199,6 +23216,16 @@ struct web_cstyle {
     int bgposx_px[WEB_BG_MAXLAYER];
     int bgposy_pct[WEB_BG_MAXLAYER];
     int bgposy_px[WEB_BG_MAXLAYER];
+    /* CSSBG-S3: clip/origin/attachment lists, own
+       only, cycled over the layers. clip/origin:
+       0 border-box 1 padding-box 2 content-box,
+       clip also 3 text. attachment: 0 scroll
+       1 fixed 2 local. n* 0 = initial value
+       (clip border-box, origin padding-box,
+       attachment scroll). */
+    int nbgclip, bgclip[WEB_BG_MAXLAYER];
+    int nbgorigin, bgorigin[WEB_BG_MAXLAYER];
+    int nbgattach, bgattach[WEB_BG_MAXLAYER];
 };
 #define WEB_STYLE_DEPTH 32
 struct web_elen {
@@ -23529,6 +23556,18 @@ struct web_box {
     int bgposy_pct[WEB_BG_MAXLAYER];
     int bgposy_px[WEB_BG_MAXLAYER];
     struct web_grad bggrad[WEB_BG_MAXLAYER];
+    /* CSSBG-S3: per-layer clip/origin/attachment
+       (lists already cycled; index 0 also carries
+       the clip for the background colour when
+       there are no layers), paint() name/args per
+       layer, and the padding snapshot the
+       padding/content boxes are derived from */
+    int bgclip[WEB_BG_MAXLAYER];
+    int bgorigin[WEB_BG_MAXLAYER];
+    int bgattach[WEB_BG_MAXLAYER];
+    char bgpaint[WEB_BG_MAXLAYER][40];
+    char bgpargs[WEB_BG_MAXLAYER][96];
+    int bgpt, bgpb, bgpl, bgpr;
 };
 static struct web_box web_boxes[WEB_BOX_MAX];
 static int g_web_nboxes;
@@ -35372,6 +35411,12 @@ struct web_cssdecl {
     int bgposx_px[WEB_BG_MAXLAYER];
     int bgposy_pct[WEB_BG_MAXLAYER];
     int bgposy_px[WEB_BG_MAXLAYER];
+    /* CSSBG-S3 */
+    int has_bgclip, nbgclip, bgclip[WEB_BG_MAXLAYER];
+    int has_bgorigin, nbgorigin;
+    int bgorigin[WEB_BG_MAXLAYER];
+    int has_bgattach, nbgattach;
+    int bgattach[WEB_BG_MAXLAYER];
 };
 #define WEB_MAXRULES 128 /* CSS-S1: 48; CSS-S3: external
                             sheets join the same table */
@@ -38507,6 +38552,111 @@ static void css_bg_repeat_parse(struct web_cssdecl *d,
         d->nbgrep = n;
     }
 }
+/* CSSBG-S3: clip/origin box keywords and
+   attachment keywords. Box: 0 border-box,
+   1 padding-box, 2 content-box, 3 text (clip
+   only). Attachment: 0 scroll, 1 fixed, 2 local. */
+static int css_bg_box_val(const char *val, int clip)
+{
+    if (s_eq(val, "border-box"))
+        return 0;
+    if (s_eq(val, "padding-box"))
+        return 1;
+    if (s_eq(val, "content-box"))
+        return 2;
+    if (clip && (s_eq(val, "text") ||
+                 s_eq(val, "-webkit-text")))
+        return 3;
+    return -1;
+}
+static int css_bg_attach_val(const char *val)
+{
+    if (s_eq(val, "scroll"))
+        return 0;
+    if (s_eq(val, "fixed"))
+        return 1;
+    if (s_eq(val, "local"))
+        return 2;
+    return -1;
+}
+/* one comma list of keywords into dst; an invalid
+   entry takes the initial value (stated), a list
+   with no valid entry is dropped whole */
+static int css_bg_kw_parse(const char *val, int *dst,
+                           int *ndst, int which)
+{
+    static char segs[WEB_BG_MAXLAYER][48];
+    int i, n = css_bg_split(val, &segs[0][0], 48);
+    int any = 0, dflt = which == 1 ? 1 : 0;
+    for (i = 0; i < n; i++) {
+        int v = which == 2
+                    ? css_bg_attach_val(segs[i])
+                    : css_bg_box_val(segs[i],
+                                     which == 0);
+        dst[i] = v >= 0 ? v : dflt;
+        if (v >= 0)
+            any = 1;
+    }
+    if (any)
+        *ndst = n;
+    return any;
+}
+/* CSSBG-S3: paint(name, args...) at the start of
+   a segment (leading space ok); fills the layer's
+   pname/pargs. Returns 1 on a paint() token. */
+static int css_bg_paint_parse(const char *seg,
+                              struct web_bglayer *L)
+{
+    const char *q = seg;
+    int n = 0;
+    while (*q == ' ' || *q == '\t')
+        q++;
+    if (!(q[0] == 'p' && q[1] == 'a' && q[2] == 'i' &&
+          q[3] == 'n' && q[4] == 't' && q[5] == '('))
+        return 0;
+    q += 6;
+    while (*q == ' ')
+        q++;
+    while (*q && *q != ',' && *q != ')' && *q != ' ' &&
+           n < (int)sizeof L->pname - 1)
+        L->pname[n++] = *q++;
+    L->pname[n] = 0;
+    while (*q == ' ')
+        q++;
+    L->pargs[0] = 0;
+    if (*q == ',') {
+        int m = 0, depth = 0;
+        q++;
+        while (*q == ' ')
+            q++;
+        while (*q && m < (int)sizeof L->pargs - 1) {
+            if (*q == '(')
+                depth++;
+            else if (*q == ')') {
+                if (depth == 0)
+                    break;
+                depth--;
+            }
+            L->pargs[m++] = *q++;
+        }
+        while (m > 0 && L->pargs[m - 1] == ' ')
+            m--;
+        L->pargs[m] = 0;
+    }
+    return L->pname[0] != 0;
+}
+static int css_paint_pos(const char *val)
+{
+    int i;
+    for (i = 0; val[i]; i++)
+        if (val[i] == 'p' && val[i + 1] == 'a' &&
+            val[i + 2] == 'i' && val[i + 3] == 'n' &&
+            val[i + 4] == 't' && val[i + 5] == '(' &&
+            (i == 0 || val[i - 1] == ' ' ||
+             val[i - 1] == '\t'))
+            return i;
+    return -1;
+}
 /* CSSGRAD-S1/S2: linear/radial/conic gradient
    parsing. Conic (kind 5, repeating 6): optional
    "from <angle>" (default 0deg = top, clockwise)
@@ -39024,18 +39174,32 @@ static int css_bg_layers_parse(struct web_cssdecl *d,
         return 0;
     for (i = 0; i < n; i++) {
         struct web_bglayer *L = &d->bgl[i];
-        int kind, fnlen, gp, up;
+        int kind, fnlen, gp, up, pp, best;
         L->kind = 0;
         L->url[0] = 0;
         L->grad.kind = 0;
         L->grad.nstop = 0;
+        L->pname[0] = 0;
+        L->pargs[0] = 0;
         gp = css_grad_find(segs[i], &kind, &fnlen);
         up = css_url_pos(segs[i]);
-        if (gp >= 0 && (up < 0 || gp < up) &&
-            css_grad_parse(segs[i], &L->grad)) {
+        pp = css_paint_pos(segs[i]);
+        /* CSSBG-S3: the earliest image token in the
+           segment wins it (paint() included) */
+        best = gp;
+        if (up >= 0 && (best < 0 || up < best))
+            best = up;
+        if (pp >= 0 && (best < 0 || pp < best))
+            best = pp;
+        if (best >= 0 && best == pp &&
+            css_bg_paint_parse(segs[i] + pp, L)) {
+            L->kind = 3;
+            any = 1;
+        } else if (gp >= 0 && best == gp &&
+                   css_grad_parse(segs[i], &L->grad)) {
             L->kind = 2;
             any = 1;
-        } else if (up >= 0 &&
+        } else if (up >= 0 && best == up &&
                    css_bg_url(segs[i], L->url,
                               (int)sizeof L->url)) {
             L->kind = 1;
@@ -39055,13 +39219,22 @@ static int css_bg_layers_parse(struct web_cssdecl *d,
     d->has_bgrep = 1; d->nbgrep = n;
     d->has_bgsize = 1; d->nbgsize = n;
     d->has_bgpos = 1; d->nbgpos = n;
+    /* CSSBG-S3: the shorthand also resets clip /
+       origin / attachment to their initials */
+    d->has_bgclip = 1; d->nbgclip = n;
+    d->has_bgorigin = 1; d->nbgorigin = n;
+    d->has_bgattach = 1; d->nbgattach = n;
     for (i = 0; i < n; i++) {
         const char *q = segs[i];
+        int nbox = 0;
         d->bgrep[i] = 0;
         d->bgsize[i] = 0;
         d->bgsw[i] = d->bgsh[i] = -1;
         d->bgposx_pct[i] = d->bgposy_pct[i] = 0;
         d->bgposx_px[i] = d->bgposy_px[i] = 0;
+        d->bgclip[i] = 0;
+        d->bgorigin[i] = 1;
+        d->bgattach[i] = 0;
         while (*q) {
             char tok[64];
             int m = 0, r, cc;
@@ -39115,6 +39288,25 @@ static int css_bg_layers_parse(struct web_cssdecl *d,
             cc = css_color(tok);
             if (r >= 0)
                 d->bgrep[i] = r;
+            else if (css_bg_attach_val(tok) >= 0)
+                /* CSSBG-S3: attachment token */
+                d->bgattach[i] =
+                    css_bg_attach_val(tok);
+            else if (css_bg_box_val(tok, 1) >= 0) {
+                /* CSSBG-S3: one <box> sets origin
+                   and clip, a second sets clip
+                   (the CSS shorthand rule); text
+                   is clip-only */
+                int bv = css_bg_box_val(tok, 1);
+                if (bv == 3)
+                    d->bgclip[i] = 3;
+                else if (nbox == 0) {
+                    d->bgorigin[i] = bv;
+                    d->bgclip[i] = bv;
+                    nbox++;
+                } else
+                    d->bgclip[i] = bv;
+            }
             else if (cc >= 0 && i == n - 1) {
                 d->has_bg = 1;
                 d->bg = cc;
@@ -39170,6 +39362,12 @@ static void css_apply_decl(struct web_cssdecl *d,
         if (c >= 0) {
             d->has_color = 1;
             d->color = c;
+        } else if (s_eq(val, "transparent")) {
+            /* CSSBG-S3: transparent text, the
+               background-clip:text companion;
+               -3 = transparent sentinel */
+            d->has_color = 1;
+            d->color = -3;
         }
         {
             u32 rgba;
@@ -39184,57 +39382,31 @@ static void css_apply_decl(struct web_cssdecl *d,
         css_bg_size_parse(d, val);
     } else if (s_eq(prop, "background-position")) {
         css_bg_pos_parse(d, val);
+    } else if (s_eq(prop, "background-clip") ||
+               s_eq(prop, "-webkit-background-clip")) {
+        if (css_bg_kw_parse(val, d->bgclip,
+                            &d->nbgclip, 0))
+            d->has_bgclip = 1;
+    } else if (s_eq(prop, "background-origin")) {
+        if (css_bg_kw_parse(val, d->bgorigin,
+                            &d->nbgorigin, 1))
+            d->has_bgorigin = 1;
+    } else if (s_eq(prop, "background-attachment")) {
+        if (css_bg_kw_parse(val, d->bgattach,
+                            &d->nbgattach, 2))
+            d->has_bgattach = 1;
     } else if (s_eq(prop, "background-color") ||
                s_eq(prop, "background") ||
                s_eq(prop, "background-image")) {
-        /* HOUDINI-S1: paint(name, args...) background */
+        /* CSSBG-S3: paint() is a layer kind now,
+           parsed by css_bg_layers_parse with the
+           url()/gradient/none kinds */
         if ((s_eq(prop, "background") ||
              s_eq(prop, "background-image")) &&
-            val[0] == 'p' && val[1] == 'a' &&
-            val[2] == 'i' && val[3] == 'n' &&
-            val[4] == 't' && val[5] == '(') {
-            const char *q = val + 6;
-            int n = 0;
-            while (*q == ' ')
-                q++;
-            while (*q && *q != ',' && *q != ')' &&
-                   *q != ' ' &&
-                   n < (int)sizeof d->paint_name - 1)
-                d->paint_name[n++] = *q++;
-            d->paint_name[n] = 0;
-            while (*q == ' ')
-                q++;
-            d->paint_args[0] = 0;
-            if (*q == ',') {
-                int m = 0, depth = 0;
-                q++;
-                while (*q == ' ')
-                    q++;
-                while (*q &&
-                       m < (int)sizeof d->paint_args - 1) {
-                    if (*q == '(')
-                        depth++;
-                    else if (*q == ')') {
-                        if (depth == 0)
-                            break;
-                        depth--;
-                    }
-                    d->paint_args[m++] = *q++;
-                }
-                while (m > 0 &&
-                       d->paint_args[m - 1] == ' ')
-                    m--;
-                d->paint_args[m] = 0;
-            }
-            if (d->paint_name[0])
-                d->has_paint = 1;
-        } else if ((s_eq(prop, "background") ||
-                    s_eq(prop, "background-image")) &&
-                   css_bg_layers_parse(
-                       d, val,
-                       s_eq(prop, "background"))) {
-            /* CSSBG-S2: layer list (url/gradient/none
-               per segment); gradients fetch nothing,
+            css_bg_layers_parse(
+                d, val, s_eq(prop, "background"))) {
+            /* CSSBG-S2: layer list per segment;
+               gradients and paint() fetch nothing,
                CSP img-src does not apply to them */
         } else {
             c = css_color(val);
@@ -39258,6 +39430,16 @@ static void css_apply_decl(struct web_cssdecl *d,
                         d->bgposy_pct[0] = 0;
                     d->bgposx_px[0] =
                         d->bgposy_px[0] = 0;
+                    /* CSSBG-S3: clip/origin/attach
+                       reset to initials too */
+                    d->has_bgclip = 1;
+                    d->nbgclip = 1; d->bgclip[0] = 0;
+                    d->has_bgorigin = 1;
+                    d->nbgorigin = 1;
+                    d->bgorigin[0] = 1;
+                    d->has_bgattach = 1;
+                    d->nbgattach = 1;
+                    d->bgattach[0] = 0;
                 }
             }
         }
@@ -41885,6 +42067,8 @@ enum {
     CSP_TA, /* INPUT-S1 */
     CSP_BGIMG, CSP_BGREPEAT, CSP_BGSIZE,
     CSP_BGPOS, /* CSSBG-S1 */
+    CSP_BGCLIP, CSP_BGORIGIN, CSP_BGATTACH,
+    /* CSSBG-S3 */
     CSP_N
 };
 /* CSS-S5: the font-size resolution bases for the
@@ -42272,19 +42456,10 @@ static void css_apply(struct web_cstyle *st,
             }
         }
     }
-    if (d->has_paint && spec >= specs[CSP_PAINT]) {
-        web_scopy(st->paint_name, d->paint_name,
-                  (int)sizeof st->paint_name);
-        web_scopy(st->paint_args, d->paint_args,
-                  (int)sizeof st->paint_args);
-        specs[CSP_PAINT] = spec;
-    } else if (d->has_bg && !d->has_paint &&
-               spec > specs[CSP_PAINT]) {
-        /* a later plain background shorthand clears
-           an earlier paint() layer (stated subset) */
-        st->paint_name[0] = 0;
-        st->paint_args[0] = 0;
-    }
+    /* CSSBG-S3: paint() rides the CSP_BGIMG layer
+       list; the legacy paint_name slot stays empty
+       and a plain shorthand clears paint() by
+       resetting the layer list itself */
     /* CSSBG-S1/S2: layer list + tiling longhand
        lists, each its own cascade slot */
     if (d->has_bgimg && spec >= specs[CSP_BGIMG]) {
@@ -42321,6 +42496,30 @@ static void css_apply(struct web_cstyle *st,
             st->bgposy_px[li] = d->bgposy_px[li];
         }
         specs[CSP_BGPOS] = spec;
+    }
+    /* CSSBG-S3: clip/origin/attachment slots */
+    if (d->has_bgclip && spec >= specs[CSP_BGCLIP]) {
+        int li;
+        st->nbgclip = d->nbgclip;
+        for (li = 0; li < d->nbgclip; li++)
+            st->bgclip[li] = d->bgclip[li];
+        specs[CSP_BGCLIP] = spec;
+    }
+    if (d->has_bgorigin &&
+        spec >= specs[CSP_BGORIGIN]) {
+        int li;
+        st->nbgorigin = d->nbgorigin;
+        for (li = 0; li < d->nbgorigin; li++)
+            st->bgorigin[li] = d->bgorigin[li];
+        specs[CSP_BGORIGIN] = spec;
+    }
+    if (d->has_bgattach &&
+        spec >= specs[CSP_BGATTACH]) {
+        int li;
+        st->nbgattach = d->nbgattach;
+        for (li = 0; li < d->nbgattach; li++)
+            st->bgattach[li] = d->bgattach[li];
+        specs[CSP_BGATTACH] = spec;
     }
 }
 
@@ -42450,6 +42649,11 @@ static void houd_box_init(struct web_box *B,
     B->ncust = 0;
     for (i = 0; i < st->ncust && B->ncust < 8; i++)
         B->cust[B->ncust++] = st->cust[i];
+    /* CSSBG-S3: padding snapshot for the
+       padding/content background boxes */
+    B->bgpt = st->pt; B->bgpb = st->pb;
+    B->bgpl = st->pl; B->bgpr = st->pr;
+    B->bgclip[0] = st->nbgclip > 0 ? st->bgclip[0] : 0;
     /* CSSBG-S1/S2: snapshot layers, cycling the
        longhand lists onto each layer */
     B->nbgl = st->nbgl;
@@ -42457,6 +42661,11 @@ static void houd_box_init(struct web_box *B,
         int ri = st->nbgrep > 0 ? i % st->nbgrep : -1;
         int si = st->nbgsize > 0 ? i % st->nbgsize : -1;
         int pi = st->nbgpos > 0 ? i % st->nbgpos : -1;
+        int ci = st->nbgclip > 0 ? i % st->nbgclip : -1;
+        int oi = st->nbgorigin > 0
+                     ? i % st->nbgorigin : -1;
+        int ai = st->nbgattach > 0
+                     ? i % st->nbgattach : -1;
         B->bgkind[i] = st->bgl[i].kind;
         B->bgpic[i] = st->bgl[i].kind == 1
                           ? web_bg_register(
@@ -42475,6 +42684,15 @@ static void houd_box_init(struct web_box *B,
             pi >= 0 ? st->bgposy_pct[pi] : 0;
         B->bgposy_px[i] =
             pi >= 0 ? st->bgposy_px[pi] : 0;
+        /* CSSBG-S3: initials clip border-box,
+           origin padding-box, attachment scroll */
+        B->bgclip[i] = ci >= 0 ? st->bgclip[ci] : 0;
+        B->bgorigin[i] = oi >= 0 ? st->bgorigin[oi] : 1;
+        B->bgattach[i] = ai >= 0 ? st->bgattach[ai] : 0;
+        web_scopy(B->bgpaint[i], st->bgl[i].pname,
+                  (int)sizeof B->bgpaint[i]);
+        web_scopy(B->bgpargs[i], st->bgl[i].pargs,
+                  (int)sizeof B->bgpargs[i]);
     }
 }
 
@@ -42634,6 +42852,9 @@ static void web_cascade(const struct sel_ops *ops, int h,
     out->nbgrep = 0;
     out->nbgsize = 0;
     out->nbgpos = 0;
+    out->nbgclip = 0;
+    out->nbgorigin = 0;
+    out->nbgattach = 0;
     /* POP-S1: anchor/top-layer fields are own only */
     out->anchor_name[0] = 0;
     out->pos_anchor[0] = 0;
@@ -44172,7 +44393,7 @@ static void web_frame_push(const char *name,
             cw = 24;
         if ((st->bg >= 0 || bw > 0 || st->pl || st->pr ||
              st->pt || st->pb || fr->hspec >= 0 ||
-             st->paint_name[0] ||
+             st->nbgl > 0 ||
              fr->posidx >= 0) &&
             g_web_nboxes < WEB_BOX_MAX) {
             /* CSS-S6: a positioned element always gets
@@ -56708,6 +56929,12 @@ int dom_computed(int n, const char *prop, char *buf,
                     grad_ser_add(buf, cap, &o,
                                  st.bgl[li].url);
                     grad_ser_add(buf, cap, &o, "\")");
+                } else if (st.bgl[li].kind == 3) {
+                    /* CSSBG-S3: paint() layer */
+                    grad_ser_add(buf, cap, &o, "paint(");
+                    grad_ser_add(buf, cap, &o,
+                                 st.bgl[li].pname);
+                    grad_ser_add(buf, cap, &o, ")");
                 } else {
                     grad_ser_add(buf, cap, &o, "none");
                 }
@@ -56724,6 +56951,51 @@ int dom_computed(int n, const char *prop, char *buf,
             grad_ser_add(buf, cap, &o, ")");
             return 0;
         }
+    } else if (s_eq(prop, "background-clip") ||
+               s_eq(prop, "background-origin") ||
+               s_eq(prop, "background-attachment")) {
+        /* CSSBG-S3: keyword lists cycled to the
+           layer count (one entry when no layers) */
+        static const char *box_names[4] = {
+            "border-box", "padding-box",
+            "content-box", "text"
+        };
+        static const char *att_names[3] = {
+            "scroll", "fixed", "local"
+        };
+        int o = 0, li, nl = st.nbgl > 0 ? st.nbgl : 1;
+        buf[0] = 0;
+        for (li = 0; li < nl; li++) {
+            int v;
+            if (li > 0)
+                grad_ser_add(buf, cap, &o, ", ");
+            if (s_eq(prop, "background-clip")) {
+                v = st.nbgclip > 0
+                        ? st.bgclip[li % st.nbgclip]
+                        : 0;
+                grad_ser_add(buf, cap, &o,
+                             box_names[v >= 0 && v < 4
+                                           ? v : 0]);
+            } else if (s_eq(prop,
+                            "background-origin")) {
+                v = st.nbgorigin > 0
+                        ? st.bgorigin[li %
+                                      st.nbgorigin]
+                        : 1;
+                grad_ser_add(buf, cap, &o,
+                             box_names[v >= 0 && v < 3
+                                           ? v : 1]);
+            } else {
+                v = st.nbgattach > 0
+                        ? st.bgattach[li %
+                                      st.nbgattach]
+                        : 0;
+                grad_ser_add(buf, cap, &o,
+                             att_names[v >= 0 && v < 3
+                                           ? v : 0]);
+            }
+        }
+        return 0;
     } else if (s_eq(prop, "background-repeat") ||
                s_eq(prop, "background-size") ||
                s_eq(prop, "background-position")) {
@@ -56810,7 +57082,10 @@ int dom_computed(int n, const char *prop, char *buf,
         int c = s_eq(prop, "color")
                     ? (st.color >= 0
                            ? st.color
-                           : (int)PX(226, 232, 240))
+                           : st.color == -3
+                                 ? -1 /* transparent */
+                                 : (int)PX(226, 232,
+                                           240))
                     : st.bg;
         char *p = buf, *end = buf + cap - 1;
         if (c < 0) {
@@ -78307,13 +78582,13 @@ static void fill_rect_op(int x, int y, int w, int h, u32 c,
                          int op)
 {
     int i, j, cov;
-    if (op >= 100) {
+    if (op >= 100 && !g_bg_tmask_on) {
         fill_rect(x, y, w, h, c);
         return;
     }
     if (op <= 0)
         return;
-    cov = op * 256 / 100;
+    cov = op >= 100 ? 256 : op * 256 / 100;
     for (j = 0; j < h; j++)
         for (i = 0; i < w; i++)
             blend_px(x + i, y + j, c, cov);
@@ -78819,13 +79094,19 @@ static int frame_clip_rect(int ci, int *y, int *h)
    size (auto natural / cover / contain / explicit
    px-or-percent axis, auto axis keeps aspect),
    position (percent of free space or px), repeat
-   tiling, clipped to the border box (background-clip
-   border-box default; padding/content clip stated
-   residual), nearest-neighbour scale, opacity blend.
-   The image paints above background-color and below
-   paint()/border/content. */
+   tiling, nearest-neighbour scale, opacity blend.
+   CSSBG-S3: size/position resolve against the
+   origin rect (ox,oy,ow,oh - the background-origin
+   box, or the viewport for attachment:fixed) and
+   painting is clipped to the clip rect
+   (cx,cy,cw,ch - the background-clip box) plus
+   the frame clip fy0..fy1. The image paints above
+   background-color and below border/content. */
 static void web_paint_bgimg(struct web_box *B, int li,
-                            int bx, int by, int bh)
+                            int ox0, int oy0, int ow,
+                            int oh, int cx, int cy,
+                            int cw, int ch, int fy0,
+                            int fy1)
 {
     const struct web_img *im;
     int tw, th, ox, oy, x0, x1, y0, y1, x, y;
@@ -78838,8 +79119,8 @@ static void web_paint_bgimg(struct web_box *B, int li,
     th = im->h;
     if (B->bgsize[li] == 1 || B->bgsize[li] == 2) {
         /* cover: max scale; contain: min scale */
-        int sx = B->w * 1000 / im->w;
-        int sy = bh * 1000 / im->h;
+        int sx = ow * 1000 / im->w;
+        int sy = oh * 1000 / im->h;
         int sc = B->bgsize[li] == 1
                      ? (sx > sy ? sx : sy)
                      : (sx < sy ? sx : sy);
@@ -78848,9 +79129,9 @@ static void web_paint_bgimg(struct web_box *B, int li,
     } else if (B->bgsize[li] == 3) {
         int ew = B->bgsw[li], eh = B->bgsh[li];
         if (ew <= -1000)
-            ew = B->w * (-1000 - ew) / 100;
+            ew = ow * (-1000 - ew) / 100;
         if (eh <= -1000)
-            eh = bh * (-1000 - eh) / 100;
+            eh = oh * (-1000 - eh) / 100;
         if (ew > 0 && eh > 0) {
             tw = ew; th = eh;
         } else if (ew > 0) {
@@ -78864,17 +79145,19 @@ static void web_paint_bgimg(struct web_box *B, int li,
     if (tw < 1) tw = 1;
     if (th < 1) th = 1;
     ox = B->bgposx_pct[li] >= 0
-             ? (B->w - tw) * B->bgposx_pct[li] / 100
+             ? (ow - tw) * B->bgposx_pct[li] / 100
              : B->bgposx_px[li];
     oy = B->bgposy_pct[li] >= 0
-             ? (bh - th) * B->bgposy_pct[li] / 100
+             ? (oh - th) * B->bgposy_pct[li] / 100
              : B->bgposy_px[li];
-    x0 = bx; x1 = bx + B->w;
-    y0 = by; y1 = by + bh;
+    x0 = cx; x1 = cx + cw;
+    y0 = cy; y1 = cy + ch;
     if (y0 < WEB_TOP) y0 = WEB_TOP;
+    if (y0 < fy0) y0 = fy0;
     if (y1 > WEB_BOT) y1 = WEB_BOT;
+    if (y1 > fy1) y1 = fy1;
     for (y = y0; y < y1; y++) {
-        int ry = y - by - oy;
+        int ry = y - oy0 - oy;
         int sy;
         const u16 *srow;
         if (B->bgrep[li] == 1 || B->bgrep[li] == 2) {
@@ -78889,7 +79172,7 @@ static void web_paint_bgimg(struct web_box *B, int li,
         srow = web_png_pool + im->off +
                im->cur * im->w * im->h + sy * im->w;
         for (x = x0; x < x1; x++) {
-            int rx = x - bx - ox;
+            int rx = x - ox0 - ox;
             u32 v, pc;
             if (B->bgrep[li] == 1 || B->bgrep[li] == 3) {
                 if (rx < 0 || rx >= tw)
@@ -78905,12 +79188,15 @@ static void web_paint_bgimg(struct web_box *B, int li,
                     (((v >> 5) & 63) << 2) |
                         (((v >> 5) & 63) >> 4),
                     ((v & 31) << 3) | ((v & 31) >> 2));
-            if (B->op >= 100) {
+            if (B->op >= 100 && !g_bg_tmask_on) {
                 if (x >= 0 && x < UI_W &&
                     y >= 0 && y < UI_H)
                     fb[y * UI_W + x] = pc;
             } else
-                blend_px(x, y, pc, B->op * 256 / 100);
+                blend_px(x, y, pc,
+                         B->op >= 100
+                             ? 256
+                             : B->op * 256 / 100);
         }
     }
 }
@@ -78977,17 +79263,20 @@ static void web_paint_grad_tile(struct web_box *B,
                                 int cw, int ch, int cy0,
                                 int cy1);
 static void web_paint_grad(struct web_box *B, int li,
-                           int bx, int by, int bh,
-                           int cy0, int cy1)
+                           int bx, int by, int bw2,
+                           int bh, int cx, int cy,
+                           int cw, int ch, int cy0,
+                           int cy1)
 {
     const struct web_grad *g = &B->bggrad[li];
-    int W = B->w, H = bh, x, y, x0, x1, y0, y1;
+    int W = bw2, H = bh;
     int tw, th, ox, oy, tx, ty;
     /* CSSBG-S2: the layer's size/position/repeat
        tile the gradient like an image whose
-       intrinsic size is the border box (auto/cover/
-       contain = full box; explicit axis px or % of
-       the box, auto axis = box axis) */
+       intrinsic size is the origin box (CSSBG-S3;
+       auto/cover/contain = full origin box,
+       explicit axis px or % of it, auto axis =
+       origin axis); tiles cover the clip box */
     tw = W; th = H;
     if (B->bgsize[li] == 3) {
         int ew = B->bgsw[li], eh = B->bgsh[li];
@@ -79006,18 +79295,20 @@ static void web_paint_grad(struct web_box *B, int li,
     oy = B->bgposy_pct[li] >= 0
              ? (H - th) * B->bgposy_pct[li] / 100
              : B->bgposy_px[li];
-    /* tile origins covering the box, per repeat */
-    for (ty = oy; ty > -th; ty -= th)
-        if (B->bgrep[li] == 1 || B->bgrep[li] == 2)
-            break;
-    for (; ty < H; ty += th) {
+    /* tile origins covering the clip box */
+    ty = oy;
+    if (B->bgrep[li] != 1 && B->bgrep[li] != 2)
+        while (by + ty > cy)
+            ty -= th;
+    for (; by + ty < cy + ch; ty += th) {
         if ((B->bgrep[li] == 1 || B->bgrep[li] == 2) &&
             ty != oy)
             break;
-        for (tx = ox; tx > -tw; tx -= tw)
-            if (B->bgrep[li] == 1 || B->bgrep[li] == 3)
-                break;
-        for (; tx < W; tx += tw) {
+        tx = ox;
+        if (B->bgrep[li] != 1 && B->bgrep[li] != 3)
+            while (bx + tx > cx)
+                tx -= tw;
+        for (; bx + tx < cx + cw; tx += tw) {
             int tbx, tby;
             if ((B->bgrep[li] == 1 ||
                  B->bgrep[li] == 3) && tx != ox)
@@ -79025,7 +79316,70 @@ static void web_paint_grad(struct web_box *B, int li,
             tbx = bx + tx;
             tby = by + ty;
             web_paint_grad_tile(B, g, tbx, tby, tw, th,
-                                bx, by, W, H, cy0, cy1);
+                                cx, cy, cw, ch, cy0,
+                                cy1);
+        }
+    }
+}
+/* CSSBG-S3: paint() layer tiling, like the
+   gradient layer: intrinsic size is the origin
+   box, size/position/repeat tile it, painting
+   clips to the clip box (houd_paint takes the
+   tile geometry plus the clip rect) */
+static void web_paint_paintlayer(struct web_box *B,
+                                 int li, int bx,
+                                 int by, int bw2,
+                                 int bh, int cx,
+                                 int cy, int cw,
+                                 int ch, int cy0,
+                                 int cy1)
+{
+    int tw, th, ox, oy, tx, ty;
+    int kx0 = cx, ky0 = cy, kx1 = cx + cw,
+        ky1 = cy + ch;
+    if (ky0 < cy0) ky0 = cy0;
+    if (ky1 > cy1) ky1 = cy1;
+    if (kx1 <= kx0 || ky1 <= ky0)
+        return;
+    tw = bw2; th = bh;
+    if (B->bgsize[li] == 3) {
+        int ew = B->bgsw[li], eh = B->bgsh[li];
+        if (ew <= -1000)
+            ew = bw2 * (-1000 - ew) / 100;
+        if (eh <= -1000)
+            eh = bh * (-1000 - eh) / 100;
+        if (ew > 0) tw = ew;
+        if (eh > 0) th = eh;
+    }
+    if (tw < 1) tw = 1;
+    if (th < 1) th = 1;
+    ox = B->bgposx_pct[li] >= 0
+             ? (bw2 - tw) * B->bgposx_pct[li] / 100
+             : B->bgposx_px[li];
+    oy = B->bgposy_pct[li] >= 0
+             ? (bh - th) * B->bgposy_pct[li] / 100
+             : B->bgposy_px[li];
+    ty = oy;
+    if (B->bgrep[li] != 1 && B->bgrep[li] != 2)
+        while (by + ty > cy)
+            ty -= th;
+    for (; by + ty < cy + ch; ty += th) {
+        if ((B->bgrep[li] == 1 || B->bgrep[li] == 2) &&
+            ty != oy)
+            break;
+        tx = ox;
+        if (B->bgrep[li] != 1 && B->bgrep[li] != 3)
+            while (bx + tx > cx)
+                tx -= tw;
+        for (; bx + tx < cx + cw; tx += tw) {
+            if ((B->bgrep[li] == 1 ||
+                 B->bgrep[li] == 3) && tx != ox)
+                break;
+            houd_paint(B->bgpaint[li], B->bgpargs[li],
+                       bx + tx, by + ty, tw, th,
+                       B->op, B->cust, B->ncust,
+                       kx0, ky0, kx1 - kx0,
+                       ky1 - ky0);
         }
     }
 }
@@ -79182,6 +79536,148 @@ static void web_paint_grad_tile(struct web_box *B,
         }
     }
 }
+/* CSSBG-S3: build the background-clip:text glyph
+   mask for one box from its lines' segments (the
+   same geometry draw_browser paints them at:
+   lx0 + alignment offset + seg_x0, line top + 9;
+   decoration lines are not part of the mask,
+   stated). Only the box rect rows are cleared. */
+static void web_bg_text_mask(struct web_box *B, int bx,
+                             int by, int bw2, int bh,
+                             int scr)
+{
+    int i, x, y;
+    int x0 = bx < 0 ? 0 : bx;
+    int x1 = bx + bw2 > UI_W ? UI_W : bx + bw2;
+    int y0 = by < 0 ? 0 : by;
+    int y1 = by + bh > UI_H ? UI_H : by + bh;
+    for (y = y0; y < y1; y++)
+        for (x = x0; x < x1; x++)
+            g_bg_tmask[y * UI_W + x] = 0;
+    for (i = B->l0; i <= B->l1 && i < g_web_nlines;
+         i++) {
+        struct web_line *L = &web_lines[i];
+        int lh = web_line_h(L), sg, ly, lx0, aoff;
+        int linew;
+        if (L->field >= 0 || L->img)
+            continue;
+        ly = WEB_TOP - (L->fx ? 0 : scr) +
+             web_ltop[i] + L->pdy;
+        {
+            int ci = frame_clip_for_line(i);
+            if (ci >= 0) {
+                ly -= g_fclip[ci].sy;
+                if (ly + lh <= g_fclip[ci].cy0 ||
+                    ly >= g_fclip[ci].cy1)
+                    continue;
+            }
+        }
+        lx0 = WEB_MARGIN + L->xoff + L->pdx;
+        linew = L->nseg > 0 ? L->seg_x1[L->nseg - 1] : 0;
+        aoff = 0;
+        if (L->align == 1)
+            aoff = (L->lw - linew) / 2;
+        else if (L->align == 2)
+            aoff = L->lw - linew;
+        if (aoff < 0)
+            aoff = 0;
+        for (sg = 0; sg < L->nseg; sg++) {
+            int fs, ls, bold, bo, be, cx;
+            const char *pp, *e;
+            if (L->seg_vis[sg])
+                continue;
+            fs = L->seg_fs[sg];
+            ls = L->seg_ls[sg];
+            bold = L->seg_bold[sg];
+            bo = L->seg_boff[sg];
+            be = sg + 1 < L->nseg
+                     ? L->seg_boff[sg + 1]
+                     : L->len;
+            pp = web_pool + L->off + bo;
+            e = web_pool + L->off + be;
+            cx = lx0 + aoff + L->seg_x0[sg];
+            while (pp < e) {
+                u32 cp;
+                int nn = utf8_next(pp, &cp), w, rb, adv;
+                int pass;
+                if (pp + nn > e)
+                    break;
+                (void)glyph_bmp(cp, &w, &rb);
+                adv = (int)(((long)(w + 2) * fs +
+                             18000) / 36000) + ls;
+                if (adv < 1)
+                    adv = 1;
+                for (pass = 0; pass < (bold ? 2 : 1);
+                     pass++) {
+                    /* web_draw_glyph_fs coverage,
+                       into the mask instead of fb */
+                    const u8 *bmp = glyph_bmp(cp, &w,
+                                              &rb);
+                    int s256 = (int)(((long)fs * 256) /
+                                     36000);
+                    int gw = (int)(((long)w * fs +
+                                    18000) / 36000);
+                    int gh = web_seg_gh(fs);
+                    int dx, dy;
+                    if (s256 < 8)
+                        s256 = 8;
+                    for (dy = 0; dy < gh; dy++) {
+                        int sy = (int)(((long)(dy * 2 +
+                                                1) *
+                                        32768) / s256) -
+                                 128;
+                        int r0 = sy >> 8;
+                        int fy = sy - (r0 << 8);
+                        int my = ly + 9 + dy;
+                        if (my < 0 || my >= UI_H)
+                            continue;
+                        for (dx = 0; dx < gw; dx++) {
+                            int sx = (int)(((long)(dx *
+                                                    2 +
+                                                    1) *
+                                            32768) /
+                                           s256) - 128;
+                            int c0 = sx >> 8;
+                            int fx = sx - (c0 << 8);
+                            int sum =
+                                glyph_alpha(bmp, rb, w,
+                                            r0, c0) *
+                                    (256 - fx) *
+                                    (256 - fy) +
+                                glyph_alpha(bmp, rb, w,
+                                            r0, c0 + 1) *
+                                    fx * (256 - fy) +
+                                glyph_alpha(bmp, rb, w,
+                                            r0 + 1, c0) *
+                                    (256 - fx) * fy +
+                                glyph_alpha(bmp, rb, w,
+                                            r0 + 1,
+                                            c0 + 1) *
+                                    fx * fy;
+                            int cov = (sum + 1920) /
+                                      3840;
+                            int mx = cx + pass + dx;
+                            int mv;
+                            if (mx < 0 || mx >= UI_W)
+                                continue;
+                            mv = cov * 255 / 256;
+                            if (mv > 255)
+                                mv = 255;
+                            if (mv > g_bg_tmask[my *
+                                                UI_W +
+                                                mx])
+                                g_bg_tmask[my * UI_W +
+                                           mx] =
+                                    (u8)mv;
+                        }
+                    }
+                }
+                cx += adv;
+                pp += nn;
+            }
+        }
+    }
+}
 static void web_paint_box_rec(struct web_box *B)
 {
     int bx, by, bh, oby, obh;
@@ -79203,23 +79699,103 @@ static void web_paint_box_rec(struct web_box *B)
         return;
     if (B->vis)
         return; /* CSS-S5: hidden box */
-    if (B->bg >= 0)
-        fill_rect_op(bx, by, B->w, bh, (u32)B->bg, B->op);
     {
-        int li;
+        /* CSSBG-S3: the three background boxes.
+           Content height derives from the border
+           box minus border+padding, so a specified
+           height's excess (in ebot) stays content */
+        int bw2 = B->bw;
+        int rects[3][4];
+        int li, need_mask = 0, mask_built = 0;
+        rects[0][0] = bx; rects[0][1] = oby;
+        rects[0][2] = B->w; rects[0][3] = obh;
+        rects[1][0] = bx + bw2;
+        rects[1][1] = oby + bw2;
+        rects[1][2] = B->w - 2 * bw2;
+        rects[1][3] = obh - 2 * bw2;
+        rects[2][0] = bx + bw2 + B->bgpl;
+        rects[2][1] = oby + bw2 + B->bgpt;
+        rects[2][2] = B->w - 2 * bw2 - B->bgpl -
+                      B->bgpr;
+        rects[2][3] = obh - 2 * bw2 - B->bgpt -
+                      B->bgpb;
+        for (li = 0; li < B->nbgl; li++)
+            if (B->bgclip[li] == 3)
+                need_mask = 1;
+        if (B->nbgl == 0 && B->bgclip[0] == 3)
+            need_mask = 1;
+        if (B->bg >= 0) {
+            /* the colour clips to the final layer's
+               background-clip (border-box when the
+               list is at its initial value) */
+            int cc = B->nbgl > 0
+                         ? B->bgclip[B->nbgl - 1]
+                         : B->bgclip[0];
+            int *cr = rects[cc == 3 ? 0 : cc];
+            int fy0 = cr[1] < by ? by : cr[1];
+            int fy1 = cr[1] + cr[3] > by + bh
+                          ? by + bh
+                          : cr[1] + cr[3];
+            if (cc == 3 && need_mask && !mask_built) {
+                web_bg_text_mask(B, bx, oby, B->w,
+                                 obh, scr);
+                mask_built = 1;
+            }
+            if (cc == 3)
+                g_bg_tmask_on = 1;
+            if (fy1 > fy0)
+                fill_rect_op(cr[0], fy0, cr[2],
+                             fy1 - fy0, (u32)B->bg,
+                             B->op);
+            g_bg_tmask_on = 0;
+        }
         /* CSSBG-S2: first layer on top, so paint
            bottom layer first */
         for (li = B->nbgl - 1; li >= 0; li--) {
+            int *cr = rects[B->bgclip[li] == 3
+                                ? 0
+                                : B->bgclip[li]];
+            int *orr = rects[B->bgorigin[li]];
+            int ox = orr[0], oy = orr[1];
+            int ow = orr[2], oh = orr[3];
+            if (B->bgattach[li] == 1) {
+                /* fixed: the positioning area is
+                   the viewport; the clip box still
+                   clips, so the layer stays put
+                   while the element scrolls under
+                   it. local paints as scroll: this
+                   engine has no per-element scroll
+                   for the layer to follow (stated) */
+                ox = 0; oy = WEB_TOP;
+                ow = UI_W; oh = WEB_BOT - WEB_TOP;
+            }
+            if (ow <= 0 || oh <= 0 || cr[2] <= 0 ||
+                cr[3] <= 0)
+                continue;
+            if (B->bgclip[li] == 3 && !mask_built) {
+                web_bg_text_mask(B, bx, oby, B->w,
+                                 obh, scr);
+                mask_built = 1;
+            }
+            if (B->bgclip[li] == 3)
+                g_bg_tmask_on = 1;
             if (B->bgkind[li] == 1)
-                web_paint_bgimg(B, li, bx, by, bh);
+                web_paint_bgimg(B, li, ox, oy, ow, oh,
+                                cr[0], cr[1], cr[2],
+                                cr[3], by, by + bh);
             else if (B->bgkind[li] == 2)
-                web_paint_grad(B, li, bx, oby, obh,
-                               by, by + bh);
+                web_paint_grad(B, li, ox, oy, ow, oh,
+                               cr[0], cr[1], cr[2],
+                               cr[3], by, by + bh);
+            else if (B->bgkind[li] == 3)
+                web_paint_paintlayer(B, li, ox, oy,
+                                     ow, oh, cr[0],
+                                     cr[1], cr[2],
+                                     cr[3], by,
+                                     by + bh);
+            g_bg_tmask_on = 0;
         }
     }
-    if (B->paint_name[0])
-        houd_paint(B->paint_name, B->paint_args, bx, by,
-                   B->w, bh, B->op, B->cust, B->ncust);
     if (B->bw > 0 && B->bc >= 0) {
         u32 bc = (u32)B->bc;
         fill_rect_op(bx, by, B->w, B->bw, bc, B->op);
@@ -87576,19 +88152,41 @@ pwa_page_area:
                            path is affected; opaque rendering
                            is bit-identical. */
                         int dup = 0;
-                        if (L->bg_op < 100) {
+                        {
                             int b, lt = web_ltop[i];
                             int lb = lt + lh;
                             for (b = 0; b < g_web_nboxes
                                         && !dup; b++) {
                                 struct web_box *B =
                                     &web_boxes[b];
-                                if (!B->vis && B->bg == L->bg
-                                    && B->op == L->bg_op
-                                    && i >= B->l0
-                                    && i <= B->l1)
+                                int li2, clipset = 0;
+                                if (B->vis ||
+                                    B->bg != L->bg ||
+                                    i < B->l0 ||
+                                    i > B->l1)
+                                    continue;
+                                /* CSSBG-S3: a clipped
+                                   background (final clip
+                                   not border-box, or any
+                                   text-clip layer) must
+                                   not be repainted as a
+                                   plain line rect - it
+                                   would cover the clipped
+                                   layers/glyphs */
+                                if ((B->nbgl > 0
+                                         ? B->bgclip[B->nbgl - 1]
+                                         : B->bgclip[0]) != 0)
+                                    clipset = 1;
+                                for (li2 = 0;
+                                     li2 < B->nbgl; li2++)
+                                    if (B->bgclip[li2] == 3)
+                                        clipset = 1;
+                                if (clipset ||
+                                    (L->bg_op < 100 &&
+                                     B->op == L->bg_op))
                                     dup = 1;
                             }
+                            if (L->bg_op < 100) {
                             for (b = 0; b < g_web_ntblboxes
                                         && !dup; b++) {
                                 struct web_tblbox *B =
@@ -87604,6 +88202,7 @@ pwa_page_area:
                                     && lb + L->pdy <=
                                            B->y + B->pdy + B->h)
                                     dup = 1;
+                            }
                             }
                         }
                         if (!dup)
@@ -87719,7 +88318,8 @@ pwa_page_area:
                            spacing / decoration; a hidden
                            segment paints nothing and
                            registers no link hit */
-                        if (!L->seg_vis[s])
+                        if (!L->seg_vis[s] &&
+                            L->seg_color[s] != -3)
                             web_draw_seg(lx0 +
                                              aoff +
                                              L->seg_x0[s],

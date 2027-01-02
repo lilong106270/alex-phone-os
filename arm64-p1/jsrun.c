@@ -2685,6 +2685,11 @@ JS_CS_GETTER(background_size, "background-size")
 JS_CS_GETTER(background_position,
              "background-position")
 JS_CS_GETTER(background_image, "background-image") /* CSSBG-S1 */
+/* CSSBG-S3 */
+JS_CS_GETTER(background_clip, "background-clip")
+JS_CS_GETTER(background_origin, "background-origin")
+JS_CS_GETTER(background_attachment,
+             "background-attachment")
 
 static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("color", js_cs_color_get, js_noop_set),
@@ -2775,6 +2780,16 @@ static const JSCFunctionListEntry js_cs_proto_funcs[] = {
                    js_noop_set),
     JS_CGETSET_DEF("backgroundPosition",
                    js_cs_background_position_get,
+                   js_noop_set),
+    /* CSSBG-S3 */
+    JS_CGETSET_DEF("backgroundClip",
+                   js_cs_background_clip_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("backgroundOrigin",
+                   js_cs_background_origin_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("backgroundAttachment",
+                   js_cs_background_attachment_get,
                    js_noop_set),
     JS_CFUNC_DEF("getPropertyValue", 1, js_cs_getprop),
 };

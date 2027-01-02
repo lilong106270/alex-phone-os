@@ -54932,6 +54932,11 @@ def main_dynload():
     tile geometry, dynamic multi/clear.
     /cssbglayers-csp.html (img-src 'none'): url
     layer blocked pre-wire, gradients compute.
+    /cssbgclip.html: background-clip/origin/
+    attachment lists + shorthand box tokens +
+    paint() stacking layer + clip:text mask.
+    /cssbgclip-csp.html (img-src 'none'): url
+    layer blocked, keyword lists compute.
     Wire: WEBTEST DYN lines (mode/dest/origin/host);
     blocked/inert/unselected targets must have no
     wire hit.
@@ -55270,6 +55275,86 @@ def main_dynload():
         page("127.0.0.1:8130/cssbglayers-csp.html",
              "CSSBGLAYERS CSP",
              "parallel-cssbglayers-csp")
+        # CSSBG-S3: clip/origin/attachment + paint()
+        page("127.0.0.1:8130/cssbgclip.html",
+             "CSSBGCLIP Fixture",
+             "parallel-cssbgclip-page")
+        # Pixel geometry, scan-based (bbox of the
+        # unique layer colours): magenta is clipped
+        # to the content box (x 66..386, 320 wide -
+        # border+padding at 36..66 stay dark); cyan
+        # starts at the content edge (origin
+        # content-box) 160 wide; yellow is the
+        # paint(split) layer over lime (left 25%
+        # of 320 = 80 wide, lime would show if
+        # paint still painted under/over wrongly
+        # the yellow bbox width changes); text-clip
+        # glyphs carry red..blue with no solid
+        # gradient block (red pixel count far
+        # below a filled 320x56 rect).
+        _k = _Im.open(os.path.join(
+            RESULTS, "parallel-cssbgclip-page.png")
+        ).convert("RGB")
+        def _bbox(pred):
+            xs, ys = [], []
+            for yy in range(380, 2350, 2):
+                for xx in range(0, 1080, 2):
+                    if pred(_k.getpixel((xx, yy))):
+                        xs.append(xx); ys.append(yy)
+            if not xs:
+                return None
+            return (min(xs), max(xs), min(ys),
+                    max(ys), len(xs))
+        _mag = _bbox(lambda c: c[0] > 200 and
+                     c[1] < 80 and c[2] > 200)
+        _cyn = _bbox(lambda c: c[0] < 80 and
+                     c[1] > 200 and c[2] > 200)
+        _yel = _bbox(lambda c: c[0] > 200 and
+                     c[1] > 200 and c[2] < 80)
+        if not (_mag and 60 <= _mag[0] <= 72 and
+                380 <= _mag[1] <= 392 and
+                50 <= _mag[3] - _mag[2] <= 62):
+            raise RuntimeError(
+                f"cssbgclip content-clip paint wrong: "
+                f"magenta bbox={_mag}")
+        if not (_cyn and 60 <= _cyn[0] <= 72 and
+                218 <= _cyn[1] <= 232):
+            raise RuntimeError(
+                f"cssbgclip origin-content paint "
+                f"wrong: cyan bbox={_cyn}")
+        if not (_yel and _yel[1] - _yel[0] < 130):
+            raise RuntimeError(
+                f"cssbgclip paint layer paint wrong: "
+                f"yellow bbox={_yel}")
+        # text-clip: the TEXTCLIP glyphs just above
+        # the paint box carry the red->blue
+        # gradient; a solid block (clip ignored)
+        # or a dark line rect over the glyphs
+        # (line-bg repaint) both fail the counts
+        _ty0 = _yel[2] - 84 if _yel else 0
+        _ty1 = _yel[2] - 8 if _yel else 0
+        _tred = _tblu = 0
+        for _yy in range(_ty0, _ty1):
+            for _xx in range(36, 356):
+                _c = _k.getpixel((_xx, _yy))
+                if _c[0] > 150 and _c[2] < 100:
+                    _tred += 1
+                if _c[2] > 150 and _c[0] < 100:
+                    _tblu += 1
+        if not (_tred > 100 and _tblu > 100 and
+                _tred + _tblu < 6000):
+            raise RuntimeError(
+                f"cssbgclip text-clip paint wrong: "
+                f"red={_tred} blue={_tblu} "
+                f"band={_ty0}..{_ty1}")
+        steps.append(
+            "cssbgclip paint magenta=content-box "
+            f"{_mag} cyan=origin-content {_cyn} "
+            f"paint-layer yellow {_yel} "
+            f"text-clip red={_tred} blue={_tblu}")
+        page("127.0.0.1:8130/cssbgclip-csp.html",
+             "CSSBGCLIP CSP",
+             "parallel-cssbgclip-csp")
 
         time.sleep(1)
         try:
@@ -55618,6 +55703,12 @@ def main_dynload():
                  dest="image")),
             ("cssbglayers csp url blocked no wire",
              absent("/dyn-bg-layercsp.png")),
+            ("cssbgclip url fetched",
+             has("/dyn-bg-clip1.png", dest="image")),
+            ("cssbgclip shorthand url fetched",
+             has("/dyn-bg-clip2.png", dest="image")),
+            ("cssbgclip csp url blocked no wire",
+             absent("/dyn-bg-clipcsp.png")),
             ("cssconic url-first-layer fetched",
              has("/dyn-bg-conicfirst.png",
                  dest="image")),

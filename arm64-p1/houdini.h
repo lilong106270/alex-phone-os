@@ -46,13 +46,17 @@ int houd_fill_initials(struct houd_custom *map, int n,
    invalid/duplicate registrations are ignored */
 void houd_register_css(const char *name, const char *syntax,
                        int inherits, const char *initial);
-/* paint worklet: draw painter `name` into the box rect
-   (page/screen coords as fill_rect_op takes), with the
-   element's custom-property map and paint() arguments
-   text.  Returns 1 if a painter ran. */
+/* paint worklet: draw painter `name` into the tile
+   rect (page/screen coords as fill_rect_op takes),
+   clipped to the clip rect (CSSBG-S3: the layer's
+   background-clip box; the tile may extend past
+   it), with the element's custom-property map and
+   paint() arguments text.  Returns 1 if a painter
+   ran. */
 int houd_paint(const char *name, const char *args,
                int x, int y, int w, int h, int op,
-               const struct houd_custom *props, int nprops);
+               const struct houd_custom *props, int nprops,
+               int cx, int cy, int cw, int ch);
 /* page lifecycle + JS surface (houdini_install,
    houdini_computed_map, houdini_attribute_map) are
    declared by jsrun.c itself, like the other float

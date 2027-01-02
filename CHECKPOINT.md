@@ -4944,3 +4944,88 @@ token；表格单元格/浮动块/行内无路径（同 CSSBG）；
 量化、CORDIC <1°、magic-corner、radial size
 关键字忽略等）照旧；tls_root_ca.h 既有修改未
 纳入。**浏览器面：CSS 多层背景叠加销账。**
+
+## CSSBG-S3（2027-01-02，本地 wgate-s1，未 push）
+
+销 CSSBG-S2 两残余：background-clip/origin/
+attachment 三属性全做 + paint() 进层列表。
+clip（border/padding/content-box/text，含
+-webkit- 别名）/origin（border/padding/
+content-box，text 无效丢弃）/attachment
+（scroll/fixed/local）三长手独立逗号列表、
+独立级联槽、逐层循环、computed 逐层序列化
+（backgroundClip/Origin/Attachment + getProperty
+Value）；简写逐段重置三列表，scroll/fixed/
+local token、一个 <box> 同设 origin+clip、
+第二个 <box> 只设 clip、text 只设 clip，纯色
+简写清层并重置三列表。绘制逐层 origin 盒
+定位（size/position/repeat 相对 origin，默认
+origin 由旧 border-box 改规范 padding-box）、
+clip 盒裁剪，background-color 按末层 clip
+裁剪（无层用列表首项）；fixed 定位区切
+viewport、clip 仍元素盒；local computed/简写
+支持、绘制同 scroll（引擎无 per-element
+scroll，明标）。clip:text 真字形掩码（复用
+文本段字形 coverage/字号/字距/粗体/对齐，
+blend 按掩码缩放，color:transparent 新增
+哨兵 -3、computed rgba(0,0,0,0)；行背景
+重绘在 clipped/text-clip 盒上跳过，免盖
+字形）。paint() 成层 kind 与 url/gradient/
+none 任意混排、首层在上、后声明同槽互斥
+替换、纯色简写清 paint，computed 逐层
+paint(name)；houd_paint tile+clip 双矩形，
+size/position/repeat 瓦片化（auto/cover/
+contain 按 origin 盒）。夹具 /cssbgclip.html
+18 腿（默认值/fixed/content+border origin/
+padding clip+content origin/text/webkit 别名/
+paint 压 lime/alpha 压 paint/简写一 box+local/
+两 box+fixed+url/三列表循环/url border/
+纯色清 paint/gradient 替 paint/无效丢弃/
+动态 setProperty/paint module）+
+/cssbgclip-csp.html 2 腿（img-src 'none' url
+层挡、clip 列表照算）+ 像素断言（magenta
+content-box bbox 66..384×746..800、cyan
+origin-content 66..224、paint yellow
+36..114、text-clip 红 338/蓝 137 像素）+
+90 wire 检查（clip1/clip2 抓取、clipcsp
+无 wire）。验证：BUILD_UI rc=0，Image
+43,630,648 B MD5
+`04644a556813bb872c7da1176ddf02b1`（重启后
+重构建复现同 MD5）；dynload 26 页 rc=0。
+环境插曲如实记：多轮既有页瞬断（dynload4-dyn
+status=-1、dynload3 media、dynload2-csp
+csp-img、dynload4 parser-media/type、dynload2
+img-basic），一轮新页 CSP nav status=-1
+（主夹具 18 腿与像素已过），一轮 text-clip
+被行背景暗矩形盖住（已修 dup 跳过）且蓝端
+落在字形外（夹具 size 200px 修），中途 VM
+重启丢工具链（apt replay 卡 update，杀后
+清华源恢复对版 QEMU 8.2.2/gcc 13.3.0/dtc
+1.7.0 并还原源行）；无 QEMU 残留。三门禁
+全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`（16,520 B）、
+run-shell 与 logs/s8-full-serial.log diff 零、
+font MD5 `ce9d3ff55674695d9c436a55e7111f0c`；
+门禁后重建 BUILD_UI MD5 一致。验证视频
+hidden_files/videos/cssbg-s3.mp4（8 帧 8.0 s，
+540×1200 h264，脚本 record_cssbg_s3.py 同
+目录；主夹具帧 TEXTCLIP 红蓝字形可见，末帧
+目检 CSSBGCLIP CSP 绿盒+clip-csp-list ok+
+done=ok）。
+
+**残余明标**：超 4 层截断、段内双 image 取
+最早 token；attachment:local 绘制同 scroll
+（无 per-element scroll）；text clip 掩码不含
+text-decoration 线；表格单元格/浮动块/行内
+背景无层路径；paint computed 不序列化 args、
+cover/contain 按 origin 盒；content box 由
+border box 减 border/padding 推导（deeppad/
+transform 等特殊几何近似）；简写 position
+长度 token 不取、repeat 双值取首 token；声明
+值 cap、简写带空格 rgb() 颜色 token 不取
+（引擎既有形态）；gradient 既有残余
+（permille 量化、CORDIC <1°、中心 px 忽略、
+超 8 stop 截断、magic-corner、radial size
+关键字忽略等）照旧；tls_root_ca.h 既有修改
+未纳入。**浏览器面：CSS background clip/
+origin/attachment 与 paint() 层叠销账。**
