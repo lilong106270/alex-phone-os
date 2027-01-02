@@ -23012,6 +23012,18 @@ struct web_grad {
    (pname/pargs), so it stacks and is replaced
    exactly like the other image kinds. */
 #define WEB_BG_MAXLAYER 4
+/* CSSSHADOW-S1: one box-shadow. Lengths are integer
+   px (the engine's length subset), clamped at parse
+   (offset/spread +-512, blur 0..128). rgba is
+   straight-alpha; cur = the colour is currentColor
+   (explicit or the omitted-colour default), resolved
+   against the element's colour at snapshot/computed
+   time. First shadow in the list paints on top. */
+#define WEB_SHADOW_MAX 4
+struct web_shadow {
+    int inset, dx, dy, blur, spread, cur;
+    u32 rgba;
+};
 struct web_bglayer {
     int kind;
     char url[192];
@@ -23231,6 +23243,9 @@ struct web_cstyle {
     int nbgclip, bgclip[WEB_BG_MAXLAYER];
     int nbgorigin, bgorigin[WEB_BG_MAXLAYER];
     int nbgattach, bgattach[WEB_BG_MAXLAYER];
+    /* CSSSHADOW-S1: box-shadow list, own only */
+    int nshadow;
+    struct web_shadow shadow[WEB_SHADOW_MAX];
 };
 #define WEB_STYLE_DEPTH 32
 struct web_elen {
@@ -23573,6 +23588,10 @@ struct web_box {
     char bgpaint[WEB_BG_MAXLAYER][40];
     char bgpargs[WEB_BG_MAXLAYER][96];
     int bgpt, bgpb, bgpl, bgpr;
+    /* CSSSHADOW-S1: shadow snapshot, currentColor
+       already resolved into rgba */
+    int nshadow;
+    struct web_shadow shadow[WEB_SHADOW_MAX];
 };
 static struct web_box web_boxes[WEB_BOX_MAX];
 static int g_web_nboxes;
@@ -35422,6 +35441,10 @@ struct web_cssdecl {
     int bgorigin[WEB_BG_MAXLAYER];
     int has_bgattach, nbgattach;
     int bgattach[WEB_BG_MAXLAYER];
+    /* CSSSHADOW-S1: has_shadow with nshadow 0 is
+       the explicit none */
+    int has_shadow, nshadow;
+    struct web_shadow shadow[WEB_SHADOW_MAX];
 };
 #define WEB_MAXRULES 128 /* CSS-S1: 48; CSS-S3: external
                             sheets join the same table */
@@ -39533,6 +39556,138 @@ static int css_bg_layers_parse(struct web_cssdecl *d,
     }
     return 1;
 }
+/* CSSSHADOW-S1: box-shadow list parse. Each comma
+   segment is [inset] <dx> <dy> [blur [spread]]
+   [colour] with inset and the colour in any
+   position (the CSS grammar); the colour defaults
+   to currentColor. Lengths are the engine's integer
+   px (css_px - em/%/fractional lengths fail the
+   segment, stated), clamped offset/spread +-512 and
+   blur 0..128; a negative blur, fewer than two or
+   more than four lengths, a repeated inset/colour
+   or an unknown token invalidates the WHOLE
+   declaration (the CSS rule), which is then dropped
+   and any earlier cascaded value stands. none is
+   the explicit empty list. At most WEB_SHADOW_MAX
+   shadows; further segments are truncated (the
+   css_bg_split cap, stated). */
+static int css_shadow_clamp(int v, int lo, int hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+static int css_shadow_parse(struct web_cssdecl *d,
+                            const char *val)
+{
+    static char segs[WEB_SHADOW_MAX][128];
+    int i, n;
+    if (s_eq(val, "none")) {
+        d->has_shadow = 1;
+        d->nshadow = 0;
+        return 1;
+    }
+    n = css_bg_split(val, &segs[0][0], 128);
+    if (n <= 0)
+        return 0;
+    for (i = 0; i < n; i++) {
+        struct web_shadow *S = &d->shadow[i];
+        const char *q = segs[i];
+        int lens[4], nl = 0, has_col = 0;
+        S->inset = 0;
+        S->dx = S->dy = S->blur = S->spread = 0;
+        S->cur = 1;
+        S->rgba = 0xFF000000u;
+        while (*q) {
+            char tok[64];
+            int m = 0, pxv;
+            u32 rgba;
+            const char *end = 0;
+            while (*q == ' ' || *q == '\t' ||
+                   *q == '\n' || *q == '\r')
+                q++;
+            if (!*q)
+                break;
+            /* one token; a function group (rgb() /
+               rgba()) rides whole, spaces and commas
+               inside included */
+            {
+                const char *t = q;
+                while (*t && *t != ' ' && *t != '\t' &&
+                       *t != '(')
+                    t++;
+                if (*t == '(') {
+                    int depth = 0;
+                    t = q; /* copy the name too */
+                    while (*t && m < (int)sizeof tok - 1) {
+                        tok[m++] = *t;
+                        if (*t == '(')
+                            depth++;
+                        else if (*t == ')') {
+                            depth--;
+                            t++;
+                            if (!depth)
+                                break;
+                            continue;
+                        }
+                        t++;
+                    }
+                    q = t;
+                } else {
+                    while (*q && *q != ' ' &&
+                           *q != '\t' && *q != '\n' &&
+                           *q != '\r' &&
+                           m < (int)sizeof tok - 1)
+                        tok[m++] = *q++;
+                }
+            }
+            tok[m] = 0;
+            if (s_eq(tok, "inset")) {
+                if (S->inset)
+                    return 0;
+                S->inset = 1;
+            } else if (s_eq(tok, "currentcolor")) {
+                if (has_col)
+                    return 0;
+                has_col = 1;
+                S->cur = 1;
+            } else if (css_px(tok, &pxv)) {
+                if (nl >= 4)
+                    return 0;
+                lens[nl++] = pxv;
+            } else if (svg_color_parse(tok, &rgba,
+                                       &end) &&
+                       end && !*end) {
+                if (has_col)
+                    return 0;
+                has_col = 1;
+                S->cur = 0;
+                S->rgba = rgba;
+            } else {
+                int cc = css_color(tok);
+                if (cc < 0 || has_col)
+                    return 0;
+                has_col = 1;
+                S->cur = 0;
+                S->rgba = 0xFF000000u | (u32)cc;
+            }
+        }
+        if (nl < 2)
+            return 0;
+        if (nl >= 3 && lens[2] < 0)
+            return 0; /* negative blur is invalid */
+        S->dx = css_shadow_clamp(lens[0], -512, 512);
+        S->dy = css_shadow_clamp(lens[1], -512, 512);
+        S->blur = nl >= 3
+                      ? css_shadow_clamp(lens[2], 0, 128)
+                      : 0;
+        S->spread = nl >= 4
+                        ? css_shadow_clamp(lens[3],
+                                           -512, 512)
+                        : 0;
+    }
+    d->has_shadow = 1;
+    d->nshadow = n;
+    return 1;
+}
 static void css_apply_decl(struct web_cssdecl *d,
                            const char *prop, const char *val)
 {
@@ -39593,6 +39748,10 @@ static void css_apply_decl(struct web_cssdecl *d,
         if (css_bg_kw_parse(val, d->bgattach,
                             &d->nbgattach, 2))
             d->has_bgattach = 1;
+    } else if (s_eq(prop, "box-shadow") ||
+               s_eq(prop, "-webkit-box-shadow")) {
+        /* CSSSHADOW-S1 */
+        css_shadow_parse(d, val);
     } else if (s_eq(prop, "background-color") ||
                s_eq(prop, "background") ||
                s_eq(prop, "background-image")) {
@@ -42267,6 +42426,7 @@ enum {
     CSP_BGPOS, /* CSSBG-S1 */
     CSP_BGCLIP, CSP_BGORIGIN, CSP_BGATTACH,
     /* CSSBG-S3 */
+    CSP_SHADOW, /* CSSSHADOW-S1 */
     CSP_N
 };
 /* CSS-S5: the font-size resolution bases for the
@@ -42719,6 +42879,14 @@ static void css_apply(struct web_cstyle *st,
             st->bgattach[li] = d->bgattach[li];
         specs[CSP_BGATTACH] = spec;
     }
+    /* CSSSHADOW-S1: the shadow list, own slot */
+    if (d->has_shadow && spec >= specs[CSP_SHADOW]) {
+        int li;
+        st->nshadow = d->nshadow;
+        for (li = 0; li < d->nshadow; li++)
+            st->shadow[li] = d->shadow[li];
+        specs[CSP_SHADOW] = spec;
+    }
 }
 
 /* HOUDINI-S1: var() substitution over declaration text.
@@ -42892,6 +43060,21 @@ static void houd_box_init(struct web_box *B,
         web_scopy(B->bgpargs[i], st->bgl[i].pargs,
                   (int)sizeof B->bgpargs[i]);
     }
+    /* CSSSHADOW-S1: snapshot the shadows, resolving
+       currentColor against the element's colour
+       (unset colour = black, transparent = alpha 0) */
+    B->nshadow = st->nshadow;
+    for (i = 0; i < st->nshadow; i++) {
+        B->shadow[i] = st->shadow[i];
+        if (B->shadow[i].cur) {
+            B->shadow[i].cur = 0;
+            B->shadow[i].rgba =
+                st->color >= 0
+                    ? 0xFF000000u | (u32)st->color
+                    : st->color == -3 ? 0u
+                                      : 0xFF000000u;
+        }
+    }
 }
 
 /* the computed style for one element: inheritance from the
@@ -43053,6 +43236,7 @@ static void web_cascade(const struct sel_ops *ops, int h,
     out->nbgclip = 0;
     out->nbgorigin = 0;
     out->nbgattach = 0;
+    out->nshadow = 0; /* CSSSHADOW-S1: own only */
     /* POP-S1: anchor/top-layer fields are own only */
     out->anchor_name[0] = 0;
     out->pos_anchor[0] = 0;
@@ -44591,7 +44775,7 @@ static void web_frame_push(const char *name,
             cw = 24;
         if ((st->bg >= 0 || bw > 0 || st->pl || st->pr ||
              st->pt || st->pb || fr->hspec >= 0 ||
-             st->nbgl > 0 ||
+             st->nbgl > 0 || st->nshadow > 0 ||
              fr->posidx >= 0) &&
             g_web_nboxes < WEB_BOX_MAX) {
             /* CSS-S6: a positioned element always gets
@@ -57309,6 +57493,71 @@ int dom_computed(int n, const char *prop, char *buf,
                     }
                 }
             }
+        }
+        return 0;
+    } else if (s_eq(prop, "box-shadow")) {
+        /* CSSSHADOW-S1: Chrome's computed shape -
+           colour first (rgb()/rgba() with the alpha
+           trimmed to thousandths), then the four
+           lengths, inset last; currentColor resolved
+           against the element's colour */
+        int o = 0, li;
+        if (st.nshadow <= 0)
+            return cs_str(buf, cap, "none");
+        buf[0] = 0;
+        for (li = 0; li < st.nshadow; li++) {
+            const struct web_shadow *S =
+                &st.shadow[li];
+            u32 rgba = S->cur
+                           ? (st.color >= 0
+                                  ? 0xFF000000u |
+                                        (u32)st.color
+                                  : st.color == -3
+                                        ? 0u
+                                        : 0xFF000000u)
+                           : S->rgba;
+            int a = (int)(rgba >> 24);
+            int lens[4], k;
+            if (li > 0)
+                grad_ser_add(buf, cap, &o, ", ");
+            grad_ser_add(buf, cap, &o,
+                         a >= 255 ? "rgb(" : "rgba(");
+            grad_ser_num(buf, cap, &o,
+                         (int)((rgba >> 16) & 0xFF));
+            grad_ser_add(buf, cap, &o, ", ");
+            grad_ser_num(buf, cap, &o,
+                         (int)((rgba >> 8) & 0xFF));
+            grad_ser_add(buf, cap, &o, ", ");
+            grad_ser_num(buf, cap, &o,
+                         (int)(rgba & 0xFF));
+            if (a < 255) {
+                int mil = (a * 1000 + 127) / 255;
+                grad_ser_add(buf, cap, &o, ", 0.");
+                {
+                    char dig[4];
+                    dig[0] = (char)('0' + mil / 100);
+                    dig[1] = (char)('0' +
+                                    mil / 10 % 10);
+                    dig[2] = (char)('0' + mil % 10);
+                    dig[3] = 0;
+                    if (dig[2] == '0') {
+                        dig[2] = 0;
+                        if (dig[1] == '0')
+                            dig[1] = 0;
+                    }
+                    grad_ser_add(buf, cap, &o, dig);
+                }
+            }
+            grad_ser_add(buf, cap, &o, ")");
+            lens[0] = S->dx; lens[1] = S->dy;
+            lens[2] = S->blur; lens[3] = S->spread;
+            for (k = 0; k < 4; k++) {
+                grad_ser_add(buf, cap, &o, " ");
+                grad_ser_num(buf, cap, &o, lens[k]);
+                grad_ser_add(buf, cap, &o, "px");
+            }
+            if (S->inset)
+                grad_ser_add(buf, cap, &o, " inset");
         }
         return 0;
     } else if (s_eq(prop, "color") ||
@@ -80026,9 +80275,138 @@ static void web_bg_text_mask(struct web_box *B, int bx,
         }
     }
 }
+/* CSSSHADOW-S1: signed distance from a pixel centre
+   to a rect, in 1/256 px (negative inside). */
+static int web_shadow_sdf(int px, int py, int rx,
+                          int ry, int rw, int rh)
+{
+    int qx = rx * 256 - (px * 256 + 128);
+    int qy = ry * 256 - (py * 256 + 128);
+    int ex = (px * 256 + 128) - (rx + rw) * 256;
+    int ey = (py * 256 + 128) - (ry + rh) * 256;
+    int ox, oy;
+    if (ex > qx)
+        qx = ex;
+    if (ey > qy)
+        qy = ey;
+    if (qx <= 0 || qy <= 0)
+        return qx > qy ? qx : qy;
+    ox = qx >> 8;
+    oy = qy >> 8;
+    return dist_fp(ox, oy) +
+           ((qx & 255) + (qy & 255)) / 2;
+}
+/* CSSSHADOW-S1: paint one pass of the box's shadows
+   (inset_pass 0 = outer, under the background; 1 =
+   inset, over the background layers, under the
+   border and content). Shadows paint last-first so
+   the first in the list lands on top. An outer
+   shadow is the border box offset by (dx,dy) and
+   grown by spread, clipped to OUTSIDE the border
+   box (so a transparent background does not show it
+   through); an inset shadow is the padding box
+   minus the same rect shrunk by spread and offset,
+   clipped to the padding box. Blur is a linear
+   coverage falloff across blur px centred on the
+   rect edge (a stated approximation of the Gaussian
+   - the shape, order and clipping are the spec's).
+   Coverage scales by the shadow alpha and the box
+   opacity. Vertical paint clips to [cy0,cy1) - the
+   browser viewport intersected with any iframe clip
+   - and the rect y already carries the iframe
+   scroll shift. Square corners: border-radius is
+   not implemented in this engine yet (stated), so
+   shadows are square like the boxes they follow. */
+static void web_paint_shadows(struct web_box *B,
+                              int bx, int by, int bh,
+                              int cy0, int cy1,
+                              int inset_pass)
+{
+    int li;
+    for (li = B->nshadow - 1; li >= 0; li--) {
+        const struct web_shadow *S = &B->shadow[li];
+        int a, rx, ry, rw, rh, x0, x1, y0, y1, px, py;
+        int pad = S->blur / 2 + 1;
+        if (S->inset != inset_pass)
+            continue;
+        a = (int)(S->rgba >> 24);
+        if (a <= 0 || B->op <= 0)
+            continue;
+        if (inset_pass) {
+            /* the hole: padding box shrunk by
+               spread, offset by (dx,dy) */
+            rx = bx + B->bw + S->spread + S->dx;
+            ry = by + B->bw + S->spread + S->dy;
+            rw = B->w - 2 * B->bw - 2 * S->spread;
+            rh = bh - 2 * B->bw - 2 * S->spread;
+            x0 = bx + B->bw;
+            x1 = bx + B->w - B->bw;
+            y0 = by + B->bw;
+            y1 = by + bh - B->bw;
+        } else {
+            rx = bx + S->dx - S->spread;
+            ry = by + S->dy - S->spread;
+            rw = B->w + 2 * S->spread;
+            rh = bh + 2 * S->spread;
+            if (rw <= 0 || rh <= 0)
+                continue;
+            x0 = rx - pad;
+            x1 = rx + rw + pad;
+            y0 = ry - pad;
+            y1 = ry + rh + pad;
+        }
+        if (x0 < 0)
+            x0 = 0;
+        if (x1 > UI_W)
+            x1 = UI_W;
+        if (y0 < cy0)
+            y0 = cy0;
+        if (y1 > cy1)
+            y1 = cy1;
+        for (py = y0; py < y1; py++) {
+            for (px = x0; px < x1; px++) {
+                int sdf, cov;
+                if (!inset_pass &&
+                    px >= bx && px < bx + B->w &&
+                    py >= by && py < by + bh)
+                    continue; /* clipped out of the
+                                 border box */
+                if (rw <= 0 || rh <= 0) {
+                    /* inset hole shrunk away: the
+                       whole padding box is shadow */
+                    cov = 256;
+                } else {
+                    sdf = web_shadow_sdf(px, py, rx,
+                                         ry, rw, rh);
+                    if (S->blur <= 0) {
+                        cov = inset_pass
+                                  ? (sdf > 0 ? 256 : 0)
+                                  : (sdf <= 0 ? 256 : 0);
+                    } else if (inset_pass) {
+                        cov = (sdf +
+                               S->blur * 128) * 256 /
+                              (S->blur * 256);
+                    } else {
+                        cov = (S->blur * 128 - sdf) *
+                              256 / (S->blur * 256);
+                    }
+                }
+                if (cov <= 0)
+                    continue;
+                if (cov > 256)
+                    cov = 256;
+                cov = cov * a / 255 * B->op / 100;
+                if (cov > 0)
+                    blend_px(px, py,
+                             S->rgba & 0xFFFFFFu, cov);
+            }
+        }
+    }
+}
 static void web_paint_box_rec(struct web_box *B)
 {
     int bx, by, bh, oby, obh;
+    int sh_sy = 0, sh_cy0 = WEB_TOP, sh_cy1 = WEB_BOT;
     int scr = B->fx ? 0 : g_web_scroll;
     if (B->l0 < 0 || B->l0 >= g_web_nlines ||
         B->l1 < B->l0 || B->l1 >= g_web_nlines)
@@ -80040,13 +80418,27 @@ static void web_paint_box_rec(struct web_box *B)
          B->ebot - (web_ltop[B->l0] - B->etop);
     oby = by; /* CSSGRAD-S1: unclipped geometry */
     obh = bh;
-    if (!frame_clip_rect(frame_clip_for_line(B->l0),
-                         &by, &bh))
-        return; /* RESIDUAL-S2 frame clip */
-    if (by + bh <= WEB_TOP || by >= WEB_BOT)
-        return;
-    if (B->vis)
-        return; /* CSS-S5: hidden box */
+    {
+        int ci = frame_clip_for_line(B->l0);
+        if (!frame_clip_rect(ci, &by, &bh))
+            return; /* RESIDUAL-S2 frame clip */
+        if (by + bh <= WEB_TOP || by >= WEB_BOT)
+            return;
+        if (B->vis)
+            return; /* CSS-S5: hidden box */
+        /* CSSSHADOW-S1: outer shadows under the
+           background, clipped to the viewport and
+           any iframe clip (with its scroll shift) */
+        if (B->nshadow > 0) {
+            sh_sy = ci >= 0 ? g_fclip[ci].sy : 0;
+            if (ci >= 0 && g_fclip[ci].cy0 > sh_cy0)
+                sh_cy0 = g_fclip[ci].cy0;
+            if (ci >= 0 && g_fclip[ci].cy1 < sh_cy1)
+                sh_cy1 = g_fclip[ci].cy1;
+            web_paint_shadows(B, bx, oby - sh_sy, obh,
+                              sh_cy0, sh_cy1, 0);
+        }
+    }
     {
         /* CSSBG-S3: the three background boxes.
            Content height derives from the border
@@ -80144,6 +80536,11 @@ static void web_paint_box_rec(struct web_box *B)
             g_bg_tmask_on = 0;
         }
     }
+    /* CSSSHADOW-S1: inset shadows over the
+       background, under the border and content */
+    if (B->nshadow > 0)
+        web_paint_shadows(B, bx, oby - sh_sy, obh,
+                          sh_cy0, sh_cy1, 1);
     if (B->bw > 0 && B->bc >= 0) {
         u32 bc = (u32)B->bc;
         fill_rect_op(bx, by, B->w, B->bw, bc, B->op);
@@ -88528,6 +88925,15 @@ pwa_page_area:
                                 for (li2 = 0;
                                      li2 < B->nbgl; li2++)
                                     if (B->bgclip[li2] == 3)
+                                        clipset = 1;
+                                /* CSSSHADOW-S1: an inset
+                                   shadow paints over the
+                                   background in the box
+                                   pass; the line rect
+                                   would cover it */
+                                for (li2 = 0;
+                                     li2 < B->nshadow; li2++)
+                                    if (B->shadow[li2].inset)
                                         clipset = 1;
                                 if (clipset ||
                                     (L->bg_op < 100 &&

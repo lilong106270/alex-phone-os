@@ -54944,6 +54944,11 @@ def main_dynload():
     size, space/round/offset paint geometry.
     /cssbgrep-csp.html (img-src 'none'): url
     layer blocked, space/round gradients paint.
+    /cssshadow.html: box-shadow outset/inset/multi/
+    blur/spread/currentColor computed + paint
+    geometry, invalid dropped, dynamic style.
+    /cssshadow-csp.html (img-src 'none'): url layer
+    blocked, shadows compute/paint.
     Wire: WEBTEST DYN lines (mode/dest/origin/host);
     blocked/inert/unselected targets must have no
     wire hit.
@@ -54995,12 +55000,21 @@ def main_dynload():
         return False
 
     def nav(typed, title):
-        # one retry: a nav fetch on a pooled keepalive
+        # retries: a nav fetch on a pooled keepalive
         # connection the proxy has idle-closed lands
         # status=-1 with no wire hit (seen twice on
         # the dynload3-csp transition, DYNLOAD-S3);
-        # the retry opens a fresh connection
-        for attempt in (0, 1):
+        # the retry opens a fresh connection. A shift
+        # release can also be missed while the guest
+        # is busy (CSSSHADOW-S1: the cssbgclip-csp
+        # transition typed "!@&>)>)>!..." four runs
+        # running), latching shift for the rest of
+        # the URL; a shift tap before retyping
+        # clears the latch.
+        for attempt in (0, 1, 2):
+            if attempt:
+                qmp.key("shift")
+                time.sleep(0.3)
             qmp.tap(*WEB_ADDR_BAR)
             time.sleep(0.3)
             type_rich(qmp, "\b" * 48)
@@ -55010,7 +55024,7 @@ def main_dynload():
             m = _wait_web_load(log1, off, 180)
             if m.get("status") == 200:
                 break
-            if attempt == 1:
+            if attempt == 2:
                 raise RuntimeError(
                     f"nav {typed}: status "
                     f"{m.get('status')}")
@@ -55463,6 +55477,92 @@ def main_dynload():
         page("127.0.0.1:8130/cssbgrep-csp.html",
              "CSSBGREP CSP",
              "parallel-cssbgrep-csp")
+        # CSSSHADOW-S1: box-shadow
+        page("127.0.0.1:8130/cssshadow.html",
+             "CSSSHADOW Fixture",
+             "parallel-cssshadow-page")
+        # Pixel geometry, scan-based: magenta outset
+        # (24px right / 18px down of a 320px box at
+        # x=36) reaches x~380; lime inset is a 10px
+        # frame inside its box (full width, hollow
+        # middle); orange (first shadow) reaches
+        # x~372 and blue (second) x~388 past it;
+        # violet on a transparent box is clipped out
+        # of the border box (visible strip starts at
+        # the box right edge x~356, not under the
+        # box); yellow is a shadow-only box (no bg /
+        # border / padding) reaching x~370; the cyan
+        # blur+spread halo reaches left of x=36 and
+        # right past x=366.
+        _s = _Im.open(os.path.join(
+            RESULTS, "parallel-cssshadow-page.png")
+        ).convert("RGB")
+        def _bbox3(pred):
+            # paint boxes only: the DYN log text below
+            # carries orange-ish anti-aliased pixels
+            xs, ys = [], []
+            for yy in range(380, 1300, 2):
+                for xx in range(0, 1080, 2):
+                    if pred(_s.getpixel((xx, yy))):
+                        xs.append(xx); ys.append(yy)
+            if not xs:
+                return None
+            return (min(xs), max(xs), min(ys),
+                    max(ys), len(xs))
+        _mag3 = _bbox3(lambda c: c[0] > 200 and
+                       c[1] < 80 and c[2] > 200)
+        _lim3 = _bbox3(lambda c: c[0] < 80 and
+                       c[1] > 240 and c[2] < 80)
+        _org3 = _bbox3(lambda c: c[0] > 200 and
+                       120 < c[1] < 200 and c[2] < 80)
+        _blu3 = _bbox3(lambda c: c[0] < 80 and
+                       c[1] < 80 and c[2] > 200)
+        _vio3 = _bbox3(lambda c: 90 < c[0] < 170 and
+                       c[1] < 80 and c[2] > 200)
+        _yel3 = _bbox3(lambda c: c[0] > 200 and
+                       c[1] > 200 and c[2] < 80)
+        _cyn3 = _bbox3(lambda c: c[0] < 90 and
+                       c[1] > 100 and c[2] > 100 and
+                       c[2] > c[0] + 40)
+        if not (_mag3 and 372 <= _mag3[1] <= 388 and
+                _mag3[0] >= 348):
+            raise RuntimeError(
+                f"cssshadow outset paint wrong: "
+                f"magenta bbox={_mag3}")
+        if not (_lim3 and 310 <= _lim3[1] - _lim3[0]
+                <= 330 and 800 < _lim3[4] < 2600):
+            raise RuntimeError(
+                f"cssshadow inset paint wrong: "
+                f"lime bbox={_lim3}")
+        if not (_org3 and 364 <= _org3[1] <= 380 and
+                _blu3 and 380 <= _blu3[1] <= 396):
+            raise RuntimeError(
+                f"cssshadow stack paint wrong: "
+                f"orange={_org3} blue={_blu3}")
+        if not (_vio3 and _vio3[0] >= 348 and
+                368 <= _vio3[1] <= 384):
+            raise RuntimeError(
+                f"cssshadow transparent clip wrong: "
+                f"violet bbox={_vio3}")
+        if not (_yel3 and 362 <= _yel3[1] <= 378):
+            raise RuntimeError(
+                f"cssshadow shadow-only box wrong: "
+                f"yellow bbox={_yel3}")
+        if not (_cyn3 and _cyn3[0] <= 28 and
+                _cyn3[1] >= 366):
+            raise RuntimeError(
+                f"cssshadow blur halo wrong: "
+                f"cyan bbox={_cyn3}")
+        steps.append(
+            "cssshadow paint magenta outset "
+            f"{_mag3} lime inset {_lim3} "
+            f"orange {_org3} blue {_blu3} "
+            f"violet clipped {_vio3} "
+            f"yellow shadow-only {_yel3} "
+            f"cyan halo {_cyn3}")
+        page("127.0.0.1:8130/cssshadow-csp.html",
+             "CSSSHADOW CSP",
+             "parallel-cssshadow-csp")
 
         time.sleep(1)
         try:
@@ -55823,6 +55923,8 @@ def main_dynload():
              has("/dyn-bg-rep2.png", dest="image")),
             ("cssbgrep csp url blocked no wire",
              absent("/dyn-bg-repcsp.png")),
+            ("cssshadow csp url blocked no wire",
+             absent("/dyn-bg-shadowcsp.png")),
             ("cssconic url-first-layer fetched",
              has("/dyn-bg-conicfirst.png",
                  dest="image")),
