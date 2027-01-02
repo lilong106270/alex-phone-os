@@ -54914,6 +54914,12 @@ def main_dynload():
     setProperty + style-attr dynamic background.
     /cssbg-csp.html (img-src 'self'): same loads,
     cross parser+dynamic blocked pre-wire.
+    /cssgrad.html: linear/radial/repeating gradient
+    computed serialization, shorthand, alpha stop,
+    url<->gradient mutex, none/shorthand clear,
+    dynamic setProperty cycle. /cssgrad-csp.html
+    (img-src 'none'): gradients compute/paint with
+    zero fetch (CSP img-src N/A), url() blocked.
     Wire: WEBTEST DYN lines (mode/dest/origin/host);
     blocked/inert/unselected targets must have no
     wire hit.
@@ -55170,6 +55176,28 @@ def main_dynload():
              "CSSBG Dyn", "parallel-cssbg-dyn")
         page("127.0.0.1:8130/cssbg-csp.html",
              "CSSBG CSP", "parallel-cssbg-csp")
+        # CSSGRAD-S1: gradient background layer
+        page("127.0.0.1:8130/cssgrad.html",
+             "CSSGRAD Fixture", "parallel-cssgrad-page")
+        # CSSGRAD-S1 paint direction: g1 is to-right
+        # red->blue, so its left edge is red and its
+        # right edge blue (a rotated projection -
+        # sincos_deg at exact 90deg - fails this)
+        from PIL import Image as _Im
+        _g = _Im.open(os.path.join(
+            RESULTS, "parallel-cssgrad-page.png")
+        ).convert("RGB")
+        _l = _g.getpixel((60, 640))
+        _r = _g.getpixel((340, 640))
+        if not (_l[0] > 150 and _l[2] < 100 and
+                _r[2] > 150 and _r[0] < 100):
+            raise RuntimeError(
+                f"cssgrad to-right paint rotated: "
+                f"left={_l} right={_r}")
+        steps.append("cssgrad to-right paint "
+                     "left=red right=blue")
+        page("127.0.0.1:8130/cssgrad-csp.html",
+             "CSSGRAD CSP", "parallel-cssgrad-csp")
 
         time.sleep(1)
         try:
@@ -55477,6 +55505,19 @@ def main_dynload():
             ("cssbg csp cross blocked no wire",
              absent("/dyn-bg-cspcross.png") and
              absent("/dyn-bg-cspdyncross.png")),
+            # CSSGRAD-S1 wire legs: gradients fetch
+            # nothing; only url() taking the slot
+            # back (parser + dynamic) hits the wire
+            ("cssgrad overridden url no wire",
+             absent("/dyn-bg-gradwire1.png")),
+            ("cssgrad url-over-grad fetched",
+             has("/dyn-bg-gradswap.png", dest="image",
+                 mode="no-cors", origin="-",
+                 host="127.0.0.1:8130")),
+            ("cssgrad dyn url fetched",
+             has("/dyn-bg-graddyn.png", dest="image")),
+            ("cssgrad csp url blocked, grad no wire",
+             absent("/dyn-bg-gradcsp.png")),
         ]
         wire_fails = []
         if not recs:

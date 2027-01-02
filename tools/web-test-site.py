@@ -53018,6 +53018,207 @@ setTimeout(function () {
 """
 
 
+# CSSGRAD-S1: gradient background layer. Gradients
+# never fetch (CSP img-src does not apply), so the
+# wire log must show no gradient-named request; the
+# url<->gradient mutex legs use their own endpoints
+# (gradwire1 must never hit the wire - the gradient
+# override wins before registration; gradswap and
+# graddyn prove a url() taking the slot back does
+# fetch; gradcsp proves CSP still blocks the url()
+# while the gradient beside it computes/paints).
+for _name in ("gradwire1", "gradswap", "graddyn",
+              "gradcsp"):
+    DYN_SUB[f"/dyn-bg-{_name}.png"] = (DEMO_PNG,
+                                   "image/png")
+CSSGRAD_PAGE = DYN_HEAD + """<title>CSSGRAD Fixture</title>
+<style>
+  .bb { width: 320px; height: 56px;
+        background-color: rgb(30, 41, 59); }
+  #g1 { background-image:
+          linear-gradient(to right, red, blue); }
+  #g2 { background-image:
+          linear-gradient(rgb(0, 200, 0),
+                          rgb(255, 255, 0),
+                          rgb(0, 0, 0)); }
+  #g3 { background-image:
+          linear-gradient(45deg, #ff0 0%,
+                          #f0f 25%, #0ff 100%); }
+  #g4 { background-image:
+          radial-gradient(circle, white, black); }
+  #g5 { background-image:
+          radial-gradient(ellipse at 25% 75%,
+                          orange, purple); }
+  #g6 { background:
+          linear-gradient(to bottom left,
+                          lime, navy) #123456; }
+  #g7 { background-image:
+          repeating-linear-gradient(to right,
+            red 0%, red 10%, blue 10%, blue 20%); }
+  #g8 { background-color: rgb(0, 0, 255);
+        background-image:
+          linear-gradient(to right,
+                          rgba(255, 0, 0, 0),
+                          rgba(255, 0, 0, 1)); }
+  #m1 { background-image: url("/dyn-bg-gradwire1.png"); }
+  #m1 { background-image:
+          linear-gradient(to right, teal, maroon); }
+  #m2 { background-image:
+          linear-gradient(to right, teal, maroon); }
+  #m2 { background-image: url("/dyn-bg-gradswap.png");
+        background-repeat: no-repeat;
+        background-size: 120px 50px; }
+  #m3 { background-image:
+          linear-gradient(to right, teal, maroon); }
+  #m3 { background-image: none; }
+  #m4 { background-image:
+          linear-gradient(to right, teal, maroon); }
+  #m4 { background: rgb(90, 90, 90); }
+</style>
+</head>
+<body>
+<h1>CSSGRAD Fixture</h1>
+<div id="ok"></div>
+<div class="bb" id="g1"></div>
+<div class="bb" id="g2"></div>
+<div class="bb" id="g3"></div>
+<div class="bb" id="g4"></div>
+<div class="bb" id="g5"></div>
+<div class="bb" id="g6"></div>
+<div class="bb" id="g7"></div>
+<div class="bb" id="g8"></div>
+<div class="bb" id="m1"></div>
+<div class="bb" id="m2"></div>
+<div class="bb" id="m3"></div>
+<div class="bb" id="m4"></div>
+<div class="bb" id="d1"></div>
+<div id="log">log</div>
+<script>
+""" + DYN_COMMON + """
+function bg(id) {
+  return getComputedStyle(
+    document.getElementById(id)).backgroundImage;
+}
+ok = leg("grad-linear-right",
+  bg("g1") === "linear-gradient(90deg, " +
+    "rgb(255, 0, 0) 0%, rgb(0, 0, 255) 100%)",
+  bg("g1")) && ok;
+ok = leg("grad-linear-default-3stop",
+  bg("g2").indexOf("linear-gradient(180deg") === 0 &&
+  bg("g2").indexOf("rgb(255, 255, 0) 50%") >= 0,
+  bg("g2")) && ok;
+ok = leg("grad-angle-stops",
+  bg("g3").indexOf("linear-gradient(45deg") === 0 &&
+  bg("g3").indexOf("rgb(255, 0, 255) 25%") >= 0 &&
+  bg("g3").indexOf("rgb(0, 255, 255) 100%") >= 0,
+  bg("g3")) && ok;
+ok = leg("grad-radial-circle",
+  bg("g4").indexOf(
+    "radial-gradient(circle at 50% 50%") === 0,
+  bg("g4")) && ok;
+ok = leg("grad-radial-ellipse-at",
+  bg("g5").indexOf(
+    "radial-gradient(ellipse at 25% 75%") === 0,
+  bg("g5")) && ok;
+ok = leg("grad-shorthand-combo",
+  bg("g6").indexOf("linear-gradient(225deg") === 0,
+  bg("g6")) && ok;
+ok = leg("grad-repeating",
+  bg("g7").indexOf(
+    "repeating-linear-gradient(90deg") === 0 &&
+  bg("g7").indexOf("10%") >= 0, bg("g7")) && ok;
+ok = leg("grad-alpha-stop",
+  bg("g8").indexOf("rgba(255, 0, 0, 0) 0%") >= 0,
+  bg("g8")) && ok;
+ok = leg("grad-over-url",
+  bg("m1").indexOf("linear-gradient(") === 0,
+  bg("m1")) && ok;
+ok = leg("url-over-grad",
+  bg("m2").indexOf("/dyn-bg-gradswap.png") >= 0,
+  bg("m2")) && ok;
+ok = leg("grad-none-clear", bg("m3") === "none",
+  bg("m3")) && ok;
+ok = leg("grad-shorthand-clear", bg("m4") === "none",
+  bg("m4")) && ok;
+var d1 = document.getElementById("d1");
+d1.style.setProperty("background-image",
+  "linear-gradient(to top, red, blue)");
+ok = leg("grad-dyn-setproperty",
+  bg("d1").indexOf("linear-gradient(0deg") === 0 &&
+  d1.style.backgroundImage.indexOf(
+    "linear-gradient") >= 0,
+  bg("d1") + " | " + d1.style.backgroundImage) && ok;
+d1.style.setProperty("background-image", "none");
+ok = leg("grad-dyn-none", bg("d1") === "none",
+  bg("d1")) && ok;
+d1.style.setProperty("background-image",
+                     'url("/dyn-bg-graddyn.png")');
+ok = leg("grad-dyn-url",
+  bg("d1").indexOf("/dyn-bg-graddyn.png") >= 0,
+  bg("d1")) && ok;
+setTimeout(function () {
+  d1.style.setProperty("background-image",
+    "linear-gradient(90deg, magenta, cyan)");
+  ok = leg("grad-dyn-back",
+    bg("d1").indexOf("linear-gradient(90deg") === 0,
+    bg("d1")) && ok;
+  finish();
+}, 400);
+</script>
+</body>
+</html>
+"""
+CSSGRAD_CSP_PAGE = DYN_HEAD + """<title>CSSGRAD CSP</title>
+<style>
+  .bb { width: 320px; height: 80px;
+        background-color: rgb(30, 41, 59); }
+  #c1 { background-image:
+          linear-gradient(to right, red, blue); }
+  #c2 { background-image: url("/dyn-bg-gradcsp.png");
+        background-repeat: no-repeat;
+        background-size: 120px 80px; }
+  #c3 { background-image:
+          radial-gradient(circle, yellow, green); }
+</style>
+</head>
+<body>
+<h1>CSSGRAD CSP</h1>
+<div id="ok"></div>
+<div class="bb" id="c1"></div>
+<div class="bb" id="c2"></div>
+<div class="bb" id="c3"></div>
+<div class="bb" id="c4"></div>
+<div id="log">log</div>
+<script nonce="cssgrad">
+""" + DYN_COMMON + """
+function bg(id) {
+  return getComputedStyle(
+    document.getElementById(id)).backgroundImage;
+}
+var c4 = document.getElementById("c4");
+c4.style.setProperty("background-image",
+  "linear-gradient(to bottom, orange, purple)");
+setTimeout(function () {
+  ok = leg("grad-csp-linear",
+    bg("c1").indexOf("linear-gradient(90deg") === 0,
+    bg("c1")) && ok;
+  ok = leg("grad-csp-url-computed",
+    bg("c2").indexOf("/dyn-bg-gradcsp.png") >= 0,
+    bg("c2")) && ok;
+  ok = leg("grad-csp-radial",
+    bg("c3").indexOf("radial-gradient(circle") === 0,
+    bg("c3")) && ok;
+  ok = leg("grad-csp-dyn",
+    bg("c4").indexOf("linear-gradient(180deg") === 0,
+    bg("c4")) && ok;
+  finish();
+}, 400);
+</script>
+</body>
+</html>
+"""
+
+
 # WGATE-S1 fixtures: worker/SW realm fetch gate.
 # The page lives on http://127.0.0.1:8130, cross-origin
 # targets on http://localhost:8130 (the CORS-S1 dual
@@ -56112,6 +56313,14 @@ ROUTE_HEADERS = {
          "script-src 'nonce-cssbg'; img-src 'self'; "
          "style-src 'unsafe-inline' 'self'"),
     ],
+    # CSSGRAD-S1: img-src 'none' - gradients carry
+    # no fetch so CSP img-src does not apply to them;
+    # the url() beside them stays blocked pre-wire.
+    "/cssgrad-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-cssgrad'; img-src 'none'; "
+         "style-src 'unsafe-inline' 'self'"),
+    ],
     "/dynload5-csp.html": [
         ("Content-Security-Policy",
          "script-src 'nonce-csp5' 'self'; "
@@ -56327,6 +56536,8 @@ ROUTES = {
     "/cssbg.html": (200, CSSBG_PAGE),
     "/cssbg-dyn.html": (200, CSSBG_DYN_PAGE),
     "/cssbg-csp.html": (200, CSSBG_CSP_PAGE),
+    "/cssgrad.html": (200, CSSGRAD_PAGE),
+    "/cssgrad-csp.html": (200, CSSGRAD_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),
