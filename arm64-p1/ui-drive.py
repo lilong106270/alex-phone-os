@@ -54937,6 +54937,13 @@ def main_dynload():
     paint() stacking layer + clip:text mask.
     /cssbgclip-csp.html (img-src 'none'): url
     layer blocked, keyword lists compute.
+    /cssbgrep.html: two-axis background-repeat
+    (space/round, canonical repeat-x/y),
+    three/four-value position edge offsets,
+    shorthand position lengths + two-axis slash
+    size, space/round/offset paint geometry.
+    /cssbgrep-csp.html (img-src 'none'): url
+    layer blocked, space/round gradients paint.
     Wire: WEBTEST DYN lines (mode/dest/origin/host);
     blocked/inert/unselected targets must have no
     wire hit.
@@ -55355,6 +55362,107 @@ def main_dynload():
         page("127.0.0.1:8130/cssbgclip-csp.html",
              "CSSBGCLIP CSP",
              "parallel-cssbgclip-csp")
+        # CSSBG-S4: two-axis repeat + position
+        # edge offsets
+        page("127.0.0.1:8130/cssbgrep.html",
+             "CSSBGREP Fixture",
+             "parallel-cssbgrep-page")
+        # Pixel geometry, scan-based: magenta
+        # space tiles (70px in a 320px box, four
+        # fit, gaps shared: tiles at 0/83/166/250,
+        # so the column 76px in is a gap with no
+        # magenta while 35px in is solid); the
+        # round gradient (90px tile rescaled to
+        # 4x80px) restarts orange at each 80px
+        # tile start and blue fills to the box
+        # right edge; lime sits 10px off the
+        # right edge and 8px off the bottom
+        # (80x40 tile, right edge 10px short of
+        # the 320px box right edge).
+        _r = _Im.open(os.path.join(
+            RESULTS, "parallel-cssbgrep-page.png")
+        ).convert("RGB")
+        def _bbox2(pred):
+            xs, ys = [], []
+            for yy in range(380, 2350, 2):
+                for xx in range(0, 1080, 2):
+                    if pred(_r.getpixel((xx, yy))):
+                        xs.append(xx); ys.append(yy)
+            if not xs:
+                return None
+            return (min(xs), max(xs), min(ys),
+                    max(ys), len(xs))
+        _mag2 = _bbox2(lambda c: c[0] > 200 and
+                       c[1] < 80 and c[2] > 200)
+        # lime is (0,255,0); the DEMO_PNG green
+        # quadrant expands to ~203, keep clear
+        _lim = _bbox2(lambda c: c[0] < 80 and
+                      c[1] > 240 and c[2] < 80)
+        _org = _bbox2(lambda c: c[0] > 200 and
+                      60 < c[1] < 190 and c[2] < 90)
+        if not (_mag2 and 30 <= _mag2[0] <= 42 and
+                348 <= _mag2[1] <= 362):
+            raise RuntimeError(
+                f"cssbgrep space paint wrong: "
+                f"magenta bbox={_mag2}")
+        _gap = _tile = 0
+        for _yy in range(_mag2[2], _mag2[3] + 1):
+            if _r.getpixel((_mag2[0] + 76,
+                            _yy))[0] > 200:
+                _gap += 1
+            if _r.getpixel((_mag2[0] + 35,
+                            _yy))[0] > 200:
+                _tile += 1
+        if not (_gap <= 4 and _tile >= 40):
+            raise RuntimeError(
+                f"cssbgrep space gap wrong: "
+                f"gap={_gap} tile={_tile} "
+                f"magenta={_mag2}")
+        if not (_org and 30 <= _org[0] <= 42):
+            raise RuntimeError(
+                f"cssbgrep round paint wrong: "
+                f"orange bbox={_org}")
+        # second round tile starts 80px in: orange
+        # restarts there; 64px in (end of tile 1)
+        # is blue, no orange; blue fills the last
+        # columns of the box in the round band
+        _o2 = _o1 = _blu = 0
+        for _yy in range(_org[2], _org[3] + 1):
+            for _xx in range(_org[0] + 80,
+                             _org[0] + 96):
+                _c = _r.getpixel((_xx, _yy))
+                if _c[0] > 200 and _c[2] < 90:
+                    _o2 += 1
+            _c = _r.getpixel((_org[0] + 72, _yy))
+            if _c[0] > 200 and _c[2] < 90:
+                _o1 += 1
+            for _xx in range(_mag2[1] - 8,
+                             _mag2[1] + 1):
+                _c = _r.getpixel((_xx, _yy))
+                if _c[2] > 180 and _c[0] < 90:
+                    _blu += 1
+        if not (_o2 > 100 and _o1 <= 4 and
+                _blu > 100):
+            raise RuntimeError(
+                f"cssbgrep round rescale wrong: "
+                f"tile2-orange={_o2} "
+                f"tile1-end-orange={_o1} "
+                f"right-blue={_blu} orange={_org}")
+        if not (_lim and 74 <= _lim[1] - _lim[0] <= 86
+                and 36 <= _lim[3] - _lim[2] <= 46
+                and 6 <= _mag2[1] - _lim[1] <= 14):
+            raise RuntimeError(
+                f"cssbgrep offset paint wrong: "
+                f"lime bbox={_lim} magenta={_mag2}")
+        steps.append(
+            "cssbgrep paint space magenta "
+            f"{_mag2} gap={_gap} tile={_tile} "
+            f"round orange={_org} tile2={_o2} "
+            f"right-blue={_blu} "
+            f"offset lime={_lim}")
+        page("127.0.0.1:8130/cssbgrep-csp.html",
+             "CSSBGREP CSP",
+             "parallel-cssbgrep-csp")
 
         time.sleep(1)
         try:
@@ -55709,6 +55817,12 @@ def main_dynload():
              has("/dyn-bg-clip2.png", dest="image")),
             ("cssbgclip csp url blocked no wire",
              absent("/dyn-bg-clipcsp.png")),
+            ("cssbgrep url fetched",
+             has("/dyn-bg-rep1.png", dest="image")),
+            ("cssbgrep shorthand url fetched",
+             has("/dyn-bg-rep2.png", dest="image")),
+            ("cssbgrep csp url blocked no wire",
+             absent("/dyn-bg-repcsp.png")),
             ("cssconic url-first-layer fetched",
              has("/dyn-bg-conicfirst.png",
                  dest="image")),
