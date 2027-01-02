@@ -54224,6 +54224,187 @@ setTimeout(function () {
 """
 
 
+# CSSSHADOW-S1 fixtures: box-shadow parse/cascade/
+# computed/paint. Paint boxes first (outset magenta,
+# blurred cyan halo, inset lime frame, stacked
+# orange-over-blue, transparent-bg violet clipped
+# out of the border box, shadow-only box with no
+# background/border/padding), then computed legs.
+CSSSHADOW_PAGE = DYN_HEAD + """<title>CSSSHADOW Fixture</title>
+<style>
+  .bb { width: 320px; height: 56px;
+        background-color: rgb(30, 41, 59); }
+  #o1 { box-shadow: 24px 18px 0 0 magenta; }
+  #o2 { box-shadow: 0 0 24px 10px cyan; }
+  #i1 { box-shadow: inset 0 0 0 10px lime; }
+  #m1 { box-shadow: 16px 16px 0 0 orange,
+                    32px 32px 0 0 blue; }
+  #t1 { width: 320px; height: 56px;
+        box-shadow: 20px 0 0 0 rgb(128, 0, 255); }
+  #s1 { width: 320px; height: 56px;
+        box-shadow: 14px 14px 0 0 yellow; }
+  #b1 { box-shadow: 10px 12px red; }
+  #b2 { box-shadow: 4px 6px 8px 2px
+                    rgba(0, 0, 255, 0.4); }
+  #b3 { box-shadow: blue -6px -4px; }
+  #b4 { box-shadow: inset 2px 3px 4px 5px teal; }
+  #b5 { box-shadow: 1px 2px red,
+                    inset 3px 4px 5px blue; }
+  #b6 { color: magenta; box-shadow: 8px 8px; }
+  #b7 { color: teal;
+        box-shadow: currentcolor 8px 8px; }
+  .shd { box-shadow: 9px 9px red; }
+  #b8 { box-shadow: none; }
+  .casc { box-shadow: 4px 4px red; }
+  #casc { box-shadow: 8px 8px blue; }
+  #b9 { box-shadow: 0 0 0 0 #00ff0080; }
+  #x1 { box-shadow: 10px; }
+  #x2 { box-shadow: 1px 2px -3px red; }
+  #x3 { box-shadow: 1px 2px bogus; }
+  #x4 { box-shadow: 1px 2px red, 3px; }
+</style>
+</head>
+<body>
+<h1>CSSSHADOW Fixture</h1>
+<div id="ok"></div>
+<div class="bb" id="o1"></div>
+<div class="bb" id="o2"></div>
+<div class="bb" id="i1"></div>
+<div class="bb" id="m1"></div>
+<div id="t1"></div>
+<div id="s1"></div>
+<div class="bb" id="plain"></div>
+<div class="bb" id="b1"></div>
+<div class="bb" id="b2"></div>
+<div class="bb" id="b3"></div>
+<div class="bb" id="b4"></div>
+<div class="bb" id="b5"></div>
+<div class="bb" id="b6"></div>
+<div class="bb" id="b7"></div>
+<div class="bb shd" id="b8"></div>
+<div class="bb casc" id="casc"></div>
+<div class="bb" id="b9"></div>
+<div class="bb" id="x1"></div>
+<div class="bb" id="x2"></div>
+<div class="bb" id="x3"></div>
+<div class="bb" id="x4"></div>
+<div class="bb" id="d1"></div>
+<div id="log">log</div>
+<script>
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+ok = leg("shadow-default",
+  cs("plain").boxShadow === "none",
+  cs("plain").boxShadow) && ok;
+ok = leg("shadow-basic",
+  cs("b1").boxShadow ===
+    "rgb(255, 0, 0) 10px 12px 0px 0px",
+  cs("b1").boxShadow) && ok;
+ok = leg("shadow-blur-spread-alpha",
+  cs("b2").boxShadow ===
+    "rgba(0, 0, 255, 0.4) 4px 6px 8px 2px",
+  cs("b2").boxShadow) && ok;
+ok = leg("shadow-color-first",
+  cs("b3").boxShadow ===
+    "rgb(0, 0, 255) -6px -4px 0px 0px",
+  cs("b3").boxShadow) && ok;
+ok = leg("shadow-inset",
+  cs("b4").boxShadow ===
+    "rgb(0, 128, 128) 2px 3px 4px 5px inset",
+  cs("b4").boxShadow) && ok;
+ok = leg("shadow-multi",
+  cs("b5").boxShadow ===
+    "rgb(255, 0, 0) 1px 2px 0px 0px, " +
+    "rgb(0, 0, 255) 3px 4px 5px 0px inset",
+  cs("b5").boxShadow) && ok;
+ok = leg("shadow-currentcolor-default",
+  cs("b6").boxShadow ===
+    "rgb(255, 0, 255) 8px 8px 0px 0px",
+  cs("b6").boxShadow) && ok;
+ok = leg("shadow-currentcolor-explicit",
+  cs("b7").boxShadow ===
+    "rgb(0, 128, 128) 8px 8px 0px 0px",
+  cs("b7").boxShadow) && ok;
+ok = leg("shadow-none-clears",
+  cs("b8").boxShadow === "none",
+  cs("b8").boxShadow) && ok;
+ok = leg("shadow-cascade-id",
+  cs("casc").boxShadow ===
+    "rgb(0, 0, 255) 8px 8px 0px 0px",
+  cs("casc").boxShadow) && ok;
+ok = leg("shadow-hex-alpha",
+  cs("b9").boxShadow ===
+    "rgba(0, 255, 0, 0.502) 0px 0px 0px 0px",
+  cs("b9").boxShadow) && ok;
+ok = leg("shadow-invalid-dropped",
+  cs("x1").boxShadow === "none" &&
+  cs("x2").boxShadow === "none" &&
+  cs("x3").boxShadow === "none" &&
+  cs("x4").boxShadow === "none",
+  cs("x1").boxShadow + "|" + cs("x2").boxShadow +
+  "|" + cs("x3").boxShadow + "|" +
+  cs("x4").boxShadow) && ok;
+ok = leg("shadow-getproperty",
+  cs("b1").getPropertyValue("box-shadow") ===
+    cs("b1").boxShadow,
+  cs("b1").getPropertyValue("box-shadow")) && ok;
+var d1 = document.getElementById("d1");
+d1.style.boxShadow = "6px 6px 3px 1px teal";
+ok = leg("shadow-dyn-style",
+  cs("d1").boxShadow ===
+    "rgb(0, 128, 128) 6px 6px 3px 1px" &&
+  d1.style.boxShadow.indexOf("teal") >= 0,
+  cs("d1").boxShadow + "|" + d1.style.boxShadow) && ok;
+d1.style.setProperty("box-shadow", "none");
+ok = leg("shadow-dyn-none",
+  cs("d1").boxShadow === "none",
+  cs("d1").boxShadow) && ok;
+setTimeout(finish, 400);
+</script>
+</body>
+</html>
+"""
+CSSSHADOW_CSP_PAGE = DYN_HEAD + """<title>CSSSHADOW CSP</title>
+<style>
+  .bb { width: 320px; height: 56px;
+        background-color: rgb(30, 41, 59); }
+  #c1 { background-image: url("/dyn-bg-shadowcsp.png");
+        box-shadow: 24px 18px 0 0 magenta,
+                    inset 0 0 0 8px lime; }
+  #c2 { box-shadow: 0 0 24px 10px cyan; }
+</style>
+</head>
+<body>
+<h1>CSSSHADOW CSP</h1>
+<div id="ok"></div>
+<div class="bb" id="c1"></div>
+<div class="bb" id="c2"></div>
+<div id="log">log</div>
+<script nonce="cssshadow">
+""" + DYN_COMMON + """
+function cs(id) {
+  return getComputedStyle(document.getElementById(id));
+}
+setTimeout(function () {
+  ok = leg("shadow-csp-list",
+    cs("c1").boxShadow ===
+      "rgb(255, 0, 255) 24px 18px 0px 0px, " +
+      "rgb(0, 255, 0) 0px 0px 0px 8px inset" &&
+    cs("c1").backgroundImage.indexOf(
+      "/dyn-bg-shadowcsp.png") > 0 &&
+    cs("c2").boxShadow ===
+      "rgb(0, 255, 255) 0px 0px 24px 10px",
+    cs("c1").boxShadow + "|" + cs("c2").boxShadow) && ok;
+  finish();
+}, 300);
+</script>
+</body>
+</html>
+"""
+
+
 # WGATE-S1 fixtures: worker/SW realm fetch gate.
 # The page lives on http://127.0.0.1:8130, cross-origin
 # targets on http://localhost:8130 (the CORS-S1 dual
@@ -57356,6 +57537,14 @@ ROUTE_HEADERS = {
          "img-src 'none'; "
          "style-src 'unsafe-inline' 'self'"),
     ],
+    # CSSSHADOW-S1: url layer blocked, shadows
+    # still compute/paint (no fetch of their own).
+    "/cssshadow-csp.html": [
+        ("Content-Security-Policy",
+         "script-src 'nonce-cssshadow'; "
+         "img-src 'none'; "
+         "style-src 'unsafe-inline' 'self'"),
+    ],
     "/dynload5-csp.html": [
         ("Content-Security-Policy",
          "script-src 'nonce-csp5' 'self'; "
@@ -57584,6 +57773,9 @@ ROUTES = {
     "/cssbgrep.html": (200, CSSBGREP_PAGE),
     "/cssbgrep-csp.html": (200,
                            CSSBGREP_CSP_PAGE),
+    "/cssshadow.html": (200, CSSSHADOW_PAGE),
+    "/cssshadow-csp.html": (200,
+                            CSSSHADOW_CSP_PAGE),
     "/media.html": (200, MEDIA),
     "/video.html": (200, VIDEO),
     "/opus.html": (200, OPUS),

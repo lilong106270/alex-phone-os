@@ -2690,6 +2690,8 @@ JS_CS_GETTER(background_clip, "background-clip")
 JS_CS_GETTER(background_origin, "background-origin")
 JS_CS_GETTER(background_attachment,
              "background-attachment")
+/* CSSSHADOW-S1 */
+JS_CS_GETTER(box_shadow, "box-shadow")
 
 static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("color", js_cs_color_get, js_noop_set),
@@ -2790,6 +2792,9 @@ static const JSCFunctionListEntry js_cs_proto_funcs[] = {
                    js_noop_set),
     JS_CGETSET_DEF("backgroundAttachment",
                    js_cs_background_attachment_get,
+                   js_noop_set),
+    /* CSSSHADOW-S1 */
+    JS_CGETSET_DEF("boxShadow", js_cs_box_shadow_get,
                    js_noop_set),
     JS_CFUNC_DEF("getPropertyValue", 1, js_cs_getprop),
 };
@@ -11526,6 +11531,7 @@ JS_ST_PAIR(position_anchor, "position-anchor")
 /* INPUT-S1 */
 JS_ST_PAIR(touch_action, "touch-action")
 JS_ST_PAIR(background_image, "background-image") /* CSSBG-S1 */
+JS_ST_PAIR(box_shadow, "box-shadow") /* CSSSHADOW-S1 */
 
 static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("display", js_st_display_get,
@@ -11621,6 +11627,9 @@ static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("backgroundImage",
                    js_st_background_image_get,
                    js_st_background_image_set),
+    /* CSSSHADOW-S1 */
+    JS_CGETSET_DEF("boxShadow", js_st_box_shadow_get,
+                   js_st_box_shadow_set),
     /* HOUDINI-S1 */
     JS_CFUNC_DEF("setProperty", 2, js_st_set_property),
     JS_CFUNC_DEF("getPropertyValue", 1,

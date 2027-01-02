@@ -5126,3 +5126,104 @@ gradient 既有残余照旧；tls_root_ca.h 既有
 修改未纳入。**浏览器面：CSS background
 两轴 repeat（space/round）与 position 边
 偏移销账。**
+
+## CSSSHADOW-S1（2027-01-02，本地 wgate-s1，未 push）
+
+背景线残余渐小（多为近似与上限），转路线
+大项：box-shadow 此前全无（CHECKPOINT 与
+ui/jsrun/site/drive 均 0 命中），且为纯绘制
+加性面（不裁剪其他绘制、无布局/命中变化、
+单级联槽），先于 border-radius（须裁剪背景
+色/各层/边框环/行背景重绘且四角长手多槽，
+留作相邻下一大项，届时阴影角随半径升级）。
+struct web_shadow（inset/dx/dy/blur/spread/
+cur/rgba 直 alpha）上限 4（css_bg_split cap
+同款）；decl/cstyle/box 三处尾部追加（root
+位置初始化不破），级联单槽 CSP_SHADOW，
+own-only 不继承，has_shadow+nshadow 0 为
+显式 none。解析：逗号分段，段内 inset 与
+颜色任意位，颜色 svg_color_parse（命名/
+hex 含 alpha/rgb()/rgba()）+css_color 兜底，
+省略或 currentcolor 记 cur 快照/computed 时
+按元素 color 解析；长度整数 px（引擎子集，
+em/%/小数段失效），2–4 个、blur 负无效、
+重复 inset/颜色/未知 token 使整声明丢弃
+（CSS 规则，先前级联值保留）；钳制偏移/
+spread ±512、blur 0..128。-webkit- 前缀
+同路。普通块分配盒条件加入 nshadow>0
+（纯阴影块此前无盒）；行背景重绘 dup 判定
+加入 inset 阴影（否则盖住盒内阴影）。
+computed Chrome 形：颜色在前（rgb()/rgba()
+alpha 千分去尾）+ dx dy blur spread px +
+inset 在后，空为 none；jsrun computed
+boxShadow getter + style boxShadow pair
+（backgroundImage 同例），setProperty 通用
+路照旧。绘制 web_paint_shadows 在盒记录内：
+外阴影于背景色前、内阴影于背景层后边框前，
+列表逆序绘（首个在上）；外阴影为边框盒偏移
++spread 扩张、裁于边框盒外（透明背景不透
+见）；内阴影为 padding 盒挖洞（洞为 padding
+盒收缩 spread 再偏移，洞消失则整盒阴影）；
+blur 为矩形边 SDF 线性覆盖衰减（高斯近似
+明标），覆盖乘颜色 alpha 与盒 opacity，
+blend_px 汇入（text-clip 掩码同享）；iframe
+帧裁剪与滚动偏移同背景层，视口外盒整盒
+剔除（阴影随之不绘，明标）。夹具
+/cssshadow.html 15 腿（默认 none/基本/
+blur+spread+rgba alpha/颜色在前/inset/
+多阴影序/currentColor 默认与显式/none
+清除/id 级联/hex alpha/四种无效丢弃/
+getPropertyValue/动态 style.boxShadow/
+动态 none）+ /cssshadow-csp.html 1 腿
+（img-src 'none' 挡 url 层、阴影照算照绘）
++ 像素断言（magenta 外阴影右条 356..378；
+lime inset 框 36..354×764..818 计数 1780
+中空；orange 首阴影至 370、blue 次阴影至
+386；violet 透明盒裁于盒外 356..374；
+yellow 纯阴影盒至 368；cyan blur+spread
+光晕左至 24 右至 368）+ 94 wire 检查
+（shadowcsp 无 wire）。驱动 nav 加固：
+重试增至两次且重试前点按 shift 清锁存
+（cssbgclip-csp 转换处 URL 被 shift 锁存
+打乱四轮，证据 "!@&>)>)>!..."）。验证：
+BUILD_UI rc=0，Image 43,639,096 B MD5
+`ce6d3f4f7e0296f674c258b0af01ca61`；dynload
+30 页 rc=0（cssshadow 16 DYN 行含 done、
+cssshadow-csp 2 行、113 DYN lines）。环境
+插曲如实记：既有页瞬断多轮轮换
+（cssbgclip-csp nav 502/-1 四轮、
+dynload4-csp csp-dyn-picture-same、
+dynload5-dyn modulepreload status=-1 两轮、
+dynload4-dyn img status=-1），一轮新页
+rgba 腿因函数 token 复制丢函数名失效
+（已修并重构建），一轮像素断言被日志文字
+污染（扫描收紧至绘制盒区、magenta 按右条
+几何），VM 重启中断一轮且工具链被清
+（清华源恢复 qemu 8.2.2/gcc 13.3.0 后源
+还原），复跑至整过；无 QEMU 残留。三门禁
+全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`
+（16,520 B）、run-shell 与
+logs/s8-full-serial.log diff 零、font MD5
+`ce9d3ff55674695d9c436a55e7111f0c`；门禁后
+重建 BUILD_UI MD5 一致。验证视频
+hidden_files/videos/cssshadow-s1.mp4（8 帧
+8.0 s，540×1200 h264，脚本
+record_cssshadow_s1.py 同目录；主夹具帧
+magenta 外阴影/cyan 光晕/lime inset 框/
+orange 压 blue/violet 裁条/yellow 纯阴影
+可见，末帧目检 CSSSHADOW CSP 绿盒+
+shadow-csp-list ok+done=ok）。
+
+**残余明标**：长度整数 px 子集（em/%/小数
+整声明丢弃）；上限 4 阴影、声明值 cap
+256 B（引擎既有形态）；blur 线性衰减近似
+非高斯、钳制 128；方角（border-radius 未
+实现，阴影角不随）；表格单元格/浮动块/
+行内/replaced 元素无阴影路径；盒记录序
+绘制（后盒阴影可盖先盒背景、皆在文字下，
+引擎既有块背景序）；视口外盒阴影不绘；
+命中测试不变（阴影不命中，规范同）；
+tls_root_ca.h 既有修改未纳入。**浏览器面：
+CSS box-shadow（外/内/多重/blur/spread/
+currentColor）销账。**
