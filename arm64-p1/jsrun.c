@@ -2704,6 +2704,12 @@ JS_CS_GETTER(border_bottom_right_radius,
              "border-bottom-right-radius")
 JS_CS_GETTER(border_bottom_left_radius,
              "border-bottom-left-radius")
+/* CSSOUTLINE-S1 */
+JS_CS_GETTER(outline, "outline")
+JS_CS_GETTER(outline_width, "outline-width")
+JS_CS_GETTER(outline_style, "outline-style")
+JS_CS_GETTER(outline_color, "outline-color")
+JS_CS_GETTER(outline_offset, "outline-offset")
 
 static const JSCFunctionListEntry js_cs_proto_funcs[] = {
     JS_CGETSET_DEF("color", js_cs_color_get, js_noop_set),
@@ -2826,6 +2832,21 @@ static const JSCFunctionListEntry js_cs_proto_funcs[] = {
                    js_noop_set),
     JS_CGETSET_DEF("borderBottomLeftRadius",
                    js_cs_border_bottom_left_radius_get,
+                   js_noop_set),
+    /* CSSOUTLINE-S1 */
+    JS_CGETSET_DEF("outline", js_cs_outline_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("outlineWidth",
+                   js_cs_outline_width_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("outlineStyle",
+                   js_cs_outline_style_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("outlineColor",
+                   js_cs_outline_color_get,
+                   js_noop_set),
+    JS_CGETSET_DEF("outlineOffset",
+                   js_cs_outline_offset_get,
                    js_noop_set),
     JS_CFUNC_DEF("getPropertyValue", 1, js_cs_getprop),
 };
@@ -11574,6 +11595,12 @@ JS_ST_PAIR(border_bottom_right_radius,
            "border-bottom-right-radius")
 JS_ST_PAIR(border_bottom_left_radius,
            "border-bottom-left-radius")
+/* CSSOUTLINE-S1 */
+JS_ST_PAIR(outline, "outline")
+JS_ST_PAIR(outline_width, "outline-width")
+JS_ST_PAIR(outline_style, "outline-style")
+JS_ST_PAIR(outline_color, "outline-color")
+JS_ST_PAIR(outline_offset, "outline-offset")
 
 static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("display", js_st_display_get,
@@ -11691,6 +11718,21 @@ static const JSCFunctionListEntry js_st_proto_funcs[] = {
     JS_CGETSET_DEF("borderBottomLeftRadius",
                    js_st_border_bottom_left_radius_get,
                    js_st_border_bottom_left_radius_set),
+    /* CSSOUTLINE-S1 */
+    JS_CGETSET_DEF("outline", js_st_outline_get,
+                   js_st_outline_set),
+    JS_CGETSET_DEF("outlineWidth",
+                   js_st_outline_width_get,
+                   js_st_outline_width_set),
+    JS_CGETSET_DEF("outlineStyle",
+                   js_st_outline_style_get,
+                   js_st_outline_style_set),
+    JS_CGETSET_DEF("outlineColor",
+                   js_st_outline_color_get,
+                   js_st_outline_color_set),
+    JS_CGETSET_DEF("outlineOffset",
+                   js_st_outline_offset_get,
+                   js_st_outline_offset_set),
     /* HOUDINI-S1 */
     JS_CFUNC_DEF("setProperty", 2, js_st_set_property),
     JS_CFUNC_DEF("getPropertyValue", 1,

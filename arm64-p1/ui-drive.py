@@ -54959,6 +54959,11 @@ def main_dynload():
     order, blur halo, inherited, clip:text).
     /csstextshadow-csp.html (img-src 'none'): url
     layer blocked, text shadows compute/paint.
+    /cssoutline.html: outline shorthand/longhands/
+    offset computed + paint (solid+offset, dashed,
+    dotted, double, radius curve, groove tones).
+    /cssoutline-csp.html (img-src 'none'): url
+    layer blocked, outlines compute/paint.
     Wire: WEBTEST DYN lines (mode/dest/origin/host);
     blocked/inert/unselected targets must have no
     wire hit.
@@ -55774,6 +55779,140 @@ def main_dynload():
         page("127.0.0.1:8130/csstextshadow-csp.html",
              "CSSTEXTSHADOW CSP",
              "parallel-csstextshadow-csp")
+        # CSSOUTLINE-S1: outline
+        page("127.0.0.1:8130/cssoutline.html",
+             "CSSOUTLINE Fixture",
+             "parallel-cssoutline-page")
+        # Pixel geometry, scan-based over the paint
+        # rows: magenta is the 10px solid ring 6px
+        # outside its 340px box at x=106 (outer edge
+        # x=90, right edge 462); orange dashed and
+        # cyan dotted must have gaps in their top
+        # bands; lime double (15px) has a gap row
+        # between its two 5px rings; violet follows
+        # the 34px border radius (corner cut, side
+        # present); gray groove paints both the
+        # dark (~100) and light (~227) tones below
+        # the violet row. Scans stop above the
+        # computed-leg divs, whose own outlines
+        # would contaminate the colours.
+        _o = _Im.open(os.path.join(
+            RESULTS, "parallel-cssoutline-page.png")
+        ).convert("RGB")
+        def _bbox6(pred, y0=380, y1=1240):
+            xs, ys = [], []
+            for yy in range(y0, y1, 2):
+                for xx in range(0, 1080, 2):
+                    if pred(_o.getpixel((xx, yy))):
+                        xs.append(xx); ys.append(yy)
+            if not xs:
+                return None
+            return (min(xs), max(xs), min(ys),
+                    max(ys), len(xs))
+        _mag6 = _bbox6(lambda c: c[0] > 200 and
+                       c[1] < 80 and c[2] > 200)
+        _org6 = _bbox6(lambda c: c[0] > 200 and
+                       120 < c[1] < 200 and c[2] < 80)
+        _cyn6 = _bbox6(lambda c: c[0] < 80 and
+                       c[1] > 200 and c[2] > 200)
+        _lim6 = _bbox6(lambda c: c[0] < 80 and
+                       c[1] > 240 and c[2] < 80)
+        _vio6 = _bbox6(lambda c: 90 < c[0] < 170 and
+                       c[1] < 80 and c[2] > 200)
+        if not (_mag6 and 84 <= _mag6[0] <= 96 and
+                454 <= _mag6[1] <= 468 and
+                _mag6[4] > 300):
+            raise RuntimeError(
+                f"cssoutline solid paint wrong: "
+                f"magenta bbox={_mag6}")
+        def _band_gap(bb, pred):
+            if not bb:
+                return False
+            yy = bb[2] + 5
+            seen = gap = False
+            for xx in range(bb[0], bb[1] + 1):
+                if pred(_o.getpixel((xx, yy))):
+                    if gap and seen:
+                        return True
+                    seen = True
+                elif seen:
+                    gap = True
+            return False
+        if not (_org6 and _org6[4] > 150 and
+                _band_gap(_org6, lambda c:
+                          c[0] > 200 and
+                          120 < c[1] < 200 and
+                          c[2] < 80)):
+            raise RuntimeError(
+                f"cssoutline dashed paint wrong: "
+                f"orange bbox={_org6}")
+        if not (_cyn6 and _cyn6[4] > 80 and
+                _band_gap(_cyn6, lambda c:
+                          c[0] < 80 and c[1] > 200
+                          and c[2] > 200)):
+            raise RuntimeError(
+                f"cssoutline dotted paint wrong: "
+                f"cyan bbox={_cyn6}")
+        _lim_ok = False
+        if _lim6:
+            _mx = (_lim6[0] + _lim6[1]) // 2
+            def _is_lim(c):
+                return c[0] < 80 and c[1] > 240 \
+                    and c[2] < 80
+            _lim_ok = (_is_lim(_o.getpixel(
+                           (_mx, _lim6[2] + 2))) and
+                       not _is_lim(_o.getpixel(
+                           (_mx, _lim6[2] + 7))) and
+                       _is_lim(_o.getpixel(
+                           (_mx, _lim6[2] + 12))))
+        if not (_lim6 and _lim6[4] > 200 and _lim_ok):
+            raise RuntimeError(
+                f"cssoutline double paint wrong: "
+                f"lime bbox={_lim6}")
+        _vio_ok = False
+        if _vio6:
+            def _is_vio(c):
+                return 90 < c[0] < 170 and \
+                    c[1] < 80 and c[2] > 200
+            _vio_ok = (not _is_vio(_o.getpixel(
+                           (_vio6[0] + 2,
+                            _vio6[2] + 2))) and
+                       _is_vio(_o.getpixel(
+                           (_vio6[0] + 4,
+                            (_vio6[2] + _vio6[3])
+                            // 2))))
+        if not (_vio6 and _vio6[4] > 200 and _vio_ok):
+            raise RuntimeError(
+                f"cssoutline radius paint wrong: "
+                f"violet bbox={_vio6}")
+        _dark6 = _light6 = 0
+        if _vio6:
+            for yy in range(_vio6[3] + 10, 1420):
+                for xx in range(60, 520):
+                    _c = _o.getpixel((xx, yy))
+                    if 88 <= _c[0] <= 116 and \
+                       abs(_c[0] - _c[1]) < 14 and \
+                       abs(_c[0] - _c[2]) < 14:
+                        _dark6 += 1
+                    if 212 <= _c[0] <= 242 and \
+                       abs(_c[0] - _c[1]) < 14 and \
+                       abs(_c[0] - _c[2]) < 14:
+                        _light6 += 1
+        if not (_dark6 > 400 and _light6 > 400):
+            raise RuntimeError(
+                f"cssoutline groove paint wrong: "
+                f"dark={_dark6} light={_light6}")
+        steps.append(
+            "cssoutline paint magenta solid+offset "
+            f"{_mag6} orange dashed {_org6} "
+            f"cyan dotted {_cyn6} lime double "
+            f"{_lim6} violet radius {_vio6} "
+            f"groove dark={_dark6} "
+            f"light={_light6}")
+        page("127.0.0.1:8130/cssoutline-csp.html",
+             "CSSOUTLINE CSP",
+             "parallel-cssoutline-csp")
+
 
         time.sleep(1)
         try:
@@ -56140,6 +56279,8 @@ def main_dynload():
              absent("/dyn-bg-radcsp.png")),
             ("csstextshadow csp url blocked no wire",
              absent("/dyn-bg-tshcsp.png")),
+            ("cssoutline csp url blocked no wire",
+             absent("/dyn-bg-outcsp.png")),
             ("cssconic url-first-layer fetched",
              has("/dyn-bg-conicfirst.png",
                  dest="image")),
