@@ -5529,3 +5529,120 @@ outline 不绘；命中测试不变（outline
 修改未纳入。**浏览器面：CSS outline
 （简写/长手/offset/全样式/圆角随曲线）
 销账。**
+
+## BORDERIMG-S1（2027-01-02，本地 wgate-s1，未 push）
+
+outline 线后转相邻大项：border-image 此前全无
+（ui.c/jsrun.c 0 命中），纯绘制加性面（无布局/
+命中变化，规范同），url 源复用 web_imgs
+node=-2 抓取管线与 img 同闸口（CSP img-src、
+PNA、no-cors dest=image、COEP/CORP、cookie
+抑制，参照 CSSBG-S1 背景图注册），gradient
+源复用既有 gradient 解析与采样数学。
+decl/cstyle/box 三处尾部追加 web_bimg（source
+kind/url/grad、slice 值+% 标+fill、width/
+outset kind+值、repeat 双轴，数值 milli），
+级联五槽 CSP_BISRC/BISLICE/BIWIDTH/BIOUTSET/
+BIREPEAT，own-only 不继承；initial/unset
+复位初始（none/100%/1/0/stretch）、inherit
+经级联父 stash 取父 computed（简写与五长手
+皆可，夹具实证子元素 inherit 得父
+url 30 fill / 10px / 5px round、无声明子
+元素不继承）。解析：简写 source || slice
+[ / width | / width? / outset ] || repeat
+任意序（斜杠组紧跟 slice）、省略部复位
+初始；source none/url()/linear/radial/conic
+及 repeating 形，slice 1-4 number/% + 可选
+fill，width 1-4 length（整数 px）/%/number/
+auto，outset 1-4 length/number，repeat 1-2
+stretch/repeat/round/space；负值/em/小数 px
+整声明丢弃且先前级联值保留（临时解析后
+提交，同块先 valid 后 invalid 不腐蚀，
+夹具实证）。computed Chrome 形：简写
+「source slice / width / outset repeat」全
+部件（默认 none 100% / 1 / 0 stretch）、
+四边列表逐边最小化、slice 带 fill、repeat
+单/双值；jsrun computed/style borderImage
+与五长手，getPropertyValue/setProperty
+通用路照旧。绘制九宫格：area = border box
+外扩 outset（number×border-width/length），
+width 决定各边厚度（auto=border-width、
+number×border-width、% 相对 area 尺寸，
+对边溢出等比缩），slice 切源图（number=
+源 px、% 相对源尺寸，对边溢出等比缩），
+四角拉伸、四边按 repeat 平铺（stretch 拉伸、
+repeat 居中裁剪、round 整 tile 重缩放、
+space 间隙分布、单 tile 居中、过小 space
+拉伸明标，tile 自然长按厚度比缩放）、
+中心仅 fill 绘；gradient 按 area 尺寸生成
+后同九宫格；url 未加载/被 CSP 挡时不绘、
+回退普通 border（规范回退），可用源替代
+border 绘制；随 border-radius 裁剪（半径
+随 outset 外扩，SDF 掩码），alpha×opacity。
+纯 border-image 块分配盒；行背景重绘 dup
+判定加入。夹具 /cssborderimg.html 14 腿
+（默认/基本 url/gradient fill/width 各形+
+小数/outset+width 最小化/repeat 双值+slice
+最小化/简写复位/radial+conic 源/长手级联/
+inherit+initial+不继承/十种无效丢弃含同块
+保留/getPropertyValue/动态 style/动态
+none）+ /cssborderimg-csp.html 1 腿
+（img-src 'none' 挡 url 源、border 回退
+照绘、gradient 源照绘、computed 照算）+
+像素断言（magenta 顶边五带
+(644,663)(780,799)(896,935)(998,1017)
+(1128,1167)、仅 space 带隙 5px；fill 白
+中心 4940、cyan/orange 边各 1900、outset
+红角 minx=92、粉红 gradient 圆角切角
+(106,404,1244,1358)；CSP magenta 回退
+3560、lime gradient 8700）+ 99 wire 检查
+（dyn-bi dest=image、dyn-bi-csp 无 wire）。
+验证：BUILD_UI rc=0，Image 43,672,440 B
+MD5 `9bd1ba27721ec96ce94e68f4d288948c`；
+dynload 38 页 rc=0（cssborderimg 15 DYN
+行含 done、cssborderimg-csp 2 行、99 wire
+检查、114 DYN lines）。环境插曲如实记：
+校准轮 bi-dyn-none 一腿 FAIL——style 文本
+里 slice 长手在简写 setProperty 后仍在
+（引擎 CSSOM 文本形，简写设置不清先前
+长手），夹具改先 removeProperty slice 再
+set none 后过，未记 PASS；同轮像素扫描被
+computed 腿污染（白/红/violet 计数含下方
+腿），扫描收紧至绘制行区、gradient 行改
+粉红与源图紫角区分后复跑；全量 dynload
+一轮整过，无 VM 重启、工具链未被清
+（QEMU 8.2.2 在位）、无 QEMU 残留。三门禁
+全过：默认 MD5
+`07ff86acf3959c10ec7373ac93488b9a`
+（16,520 B）、run-shell 与
+logs/s8-full-serial.log diff 零、font MD5
+`ce9d3ff55674695d9c436a55e7111f0c`；
+门禁后重建 BUILD_UI MD5 一致。验证视频
+hidden_files/videos/cssborderimg-s1.mp4
+（8 帧 8.0 s，540×1200 h264，脚本
+record_cssborderimg_s1.py 同目录；主夹具帧
+九宫格角/边/fill 白中心/space 间隙/outset
+外扩/round/粉红圆角环可见，末帧抽图目检
+CSSBORDERIMG CSP 绿盒+bi-csp-list ok+
+done=ok）。
+
+**残余明标**：length 整数 px 子集（em/小数
+px 整声明丢弃）；number/% 钳 1000、length
+钳 2048px、outset 使用值钳 1024；width auto
+= border-width（Chrome 为 slice 内在尺寸）；
+source 仅 none/url/gradient（image-set/
+cross-fade/element() 整声明丢弃，data: URL
+不抓为背景既有残余，外链 sheet 相对 URL
+按页 base 解析同背景）；WEB_MAXIMG 上限与
+img/background 共用；border 简写不复位
+border-image（引擎 border 简写子集）；
+CSSOM 简写设置不清 style 文本中先前长手
+（引擎文本形）；url 源 alpha 经 RGB565 池
+无 alpha（gradient alpha 照算）；盒记录序
+绘制（后盒/文字可盖，引擎既有块序）；
+表格单元格/浮动块/行内/replaced/
+inline-block/表单控件无绘制路径（computed
+照算）；视口外盒不绘；命中测试不变；
+tls_root_ca.h 既有修改未纳入。**浏览器面：
+CSS border-image（简写/五长手/九宫格/
+repeat 四模式/fill/outset/圆角裁剪）销账。**

@@ -23064,6 +23064,30 @@ struct web_bglayer {
     char pname[40];
     char pargs[96];
 };
+/* BORDERIMG-S1: border-image, own only (never
+   inherited). kind 0 none, 1 url(), 2 gradient
+   (the background layer kinds, minus paint()).
+   Sides are TRBL. slice values are milli-units
+   (number x1000, or percent x1000 when slice_pct)
+   plus the fill flag; width kind 0 number
+   (x border-width), 1 px length, 2 percent of
+   the border-image area, 3 auto; outset kind
+   0 number (x border-width), 1 px length; both
+   carry milli values (px stored x1000 too, the
+   length subset is integer px). repeat[0] is
+   the horizontal mode, repeat[1] vertical:
+   0 stretch, 1 repeat, 2 round, 3 space.
+   Initial: none / slice 100% / width 1 /
+   outset 0 / stretch. */
+struct web_bimg {
+    int kind;
+    char url[192];
+    struct web_grad grad;
+    int slice_val[4], slice_pct[4], fill;
+    int width_kind[4], width_val[4];
+    int outset_kind[4], outset_val[4];
+    int repeat[2];
+};
 struct web_cstyle {
     int color;  /* PX() value or -1 = UA default text color */
     int bg;     /* PX() value or -1 = transparent */
@@ -23303,6 +23327,11 @@ struct web_cstyle {
        straight-alpha otherwise. Appended last. */
     int ow, ostyle, ooff, ocur;
     u32 orgba;
+    /* BORDERIMG-S1: border-image, own only.
+       Appended last so the root initializer
+       stays valid (the cascade writes the
+       initial value into every element). */
+    struct web_bimg bi;
 };
 #define WEB_STYLE_DEPTH 32
 struct web_elen {
@@ -23658,6 +23687,11 @@ struct web_box {
        already resolved into orgba */
     int ow, ostyle, ooff;
     u32 orgba;
+    /* BORDERIMG-S1: border-image snapshot;
+       bipic is the web_imgs index (node -2,
+       the background-image registry) or -1 */
+    struct web_bimg bi;
+    int bipic;
 };
 static struct web_box web_boxes[WEB_BOX_MAX];
 static int g_web_nboxes;
@@ -35577,6 +35611,14 @@ struct web_cssdecl {
     int has_ocolor, ocur;
     u32 orgba;
     int has_ooff, ooff;
+    /* BORDERIMG-S1: per-longhand presence so
+       the shorthand and longhands cascade slot
+       by slot; inherit is kind/fill/width_kind[0]/
+       outset_kind[0]/repeat[0] = -2 (resolved
+       against the parent stash in css_apply) */
+    int has_bisrc, has_bislice, has_biwidth;
+    int has_bioutset, has_birepeat;
+    struct web_bimg bi;
 };
 #define WEB_MAXRULES 128 /* CSS-S1: 48; CSS-S3: external
                             sheets join the same table */
@@ -40092,6 +40134,525 @@ static int css_rad_corner_parse(struct web_cssdecl *d,
     return 1;
 }
 
+/* BORDERIMG-S1: border-image parse. The shorthand
+   is <source> || <slice> [ / <width> |
+   / <width>? / <outset> ] || <repeat>, the three
+   components in any order (the slash group rides
+   directly on the slice component, as the grammar
+   has it); omitted parts reset to their initials
+   (source none, slice 100%, width 1, outset 0,
+   repeat stretch). Longhands are border-image-
+   source/-slice/-width/-outset/-repeat. Source is
+   none, url() or a gradient (linear/radial/conic
+   and the repeating forms, the background parser);
+   slice is 1-4 numbers/percents plus an optional
+   fill keyword; width is 1-4 of auto / integer-px
+   length / percent / number; outset 1-4 of
+   integer-px length / number; repeat 1-2 of
+   stretch/repeat/round/space. Numbers and
+   percents keep milli precision; lengths are the
+   engine's integer-px subset (em/fractional px
+   fail, stated), nothing may be negative, and
+   values clamp (number/percent at 1000, length
+   at 2048px). Any repeated component, split
+   component or unknown token drops the WHOLE
+   declaration and an earlier cascaded value
+   stands (parsed into a temporary first, the
+   outline shape). initial/unset reset to the
+   initial value (border-image is not inherited);
+   inherit takes the parent's computed value via
+   the cascade stash. */
+static void css_bi_initial(struct web_bimg *bi)
+{
+    int i, z;
+    for (z = 0; z < (int)sizeof *bi; z++)
+        ((char *)bi)[z] = 0;
+    bi->kind = 0;
+    for (i = 0; i < 4; i++) {
+        bi->slice_val[i] = 100000; /* 100% */
+        bi->slice_pct[i] = 1;
+        bi->width_kind[i] = 0;     /* number 1 */
+        bi->width_val[i] = 1000;
+        bi->outset_kind[i] = 0;    /* number 0 */
+        bi->outset_val[i] = 0;
+    }
+    bi->fill = 0;
+    bi->repeat[0] = bi->repeat[1] = 0;
+}
+/* one numeric token -> milli value + class:
+   0 not numeric, 1 number, 2 percent, 3 px length
+   (integer px only). Negative fails. */
+static int css_bi_num(const char *tok, int *milli)
+{
+    const char *q = tok;
+    int v, n = web_slen(tok), i, digits = 0;
+    if (n <= 0 || tok[0] == '-' || tok[0] == '+')
+        return 0;
+    for (i = 0; tok[i] >= '0' && tok[i] <= '9'; i++)
+        digits++;
+    if (digits > 6)
+        return 0;
+    if (n > 2 && tok[n - 2] == 'p' && tok[n - 1] == 'x') {
+        int px;
+        if (!css_px(tok, &px) || px < 0)
+            return 0;
+        if (px > 2048)
+            px = 2048;
+        *milli = px * 1000;
+        return 3;
+    }
+    if (!css_grad_num(&q, &v) || v < 0)
+        return 0;
+    if (v > 1000000)
+        v = 1000000; /* 1000 */
+    if (*q == '%' && !q[1]) {
+        *milli = v;
+        return 2;
+    }
+    if (!*q) {
+        *milli = v;
+        return 1;
+    }
+    return 0;
+}
+static int css_bi_repeat_val(const char *tok)
+{
+    if (s_eq(tok, "stretch")) return 0;
+    if (s_eq(tok, "repeat")) return 1;
+    if (s_eq(tok, "round")) return 2;
+    if (s_eq(tok, "space")) return 3;
+    return -1;
+}
+/* one source token into bi (kind/url/grad);
+   0 = not a source */
+static int css_bi_source(struct web_bimg *bi,
+                         const char *tok)
+{
+    int kind, fnlen, at, n = web_slen(tok);
+    if (s_eq(tok, "none")) {
+        bi->kind = 0;
+        bi->url[0] = 0;
+        bi->grad.kind = 0;
+        bi->grad.nstop = 0;
+        return 1;
+    }
+    if (tok[0] == 'u' && tok[1] == 'r' &&
+        tok[2] == 'l' && tok[3] == '(' &&
+        n > 4 && tok[n - 1] == ')') {
+        if (!css_bg_url(tok, bi->url,
+                        (int)sizeof bi->url))
+            return 0;
+        bi->kind = 1;
+        bi->grad.kind = 0;
+        bi->grad.nstop = 0;
+        return 1;
+    }
+    at = css_grad_find(tok, &kind, &fnlen);
+    if (at == 0 && n > 0 && tok[n - 1] == ')' &&
+        css_grad_parse(tok, &bi->grad)) {
+        bi->kind = 2;
+        bi->url[0] = 0;
+        return 1;
+    }
+    return 0;
+}
+/* expand 1-4 collected (kind, val) pairs to TRBL */
+static void css_bi_expand(const int *kinds,
+                          const int *vals, int n,
+                          int *dk, int *dv)
+{
+    static const int idx[4][4] = {
+        {0, 0, 0, 0}, {0, 1, 0, 1},
+        {0, 1, 2, 1}, {0, 1, 2, 3}
+    };
+    int i;
+    for (i = 0; i < 4; i++) {
+        dk[i] = kinds[idx[n - 1][i]];
+        dv[i] = vals[idx[n - 1][i]];
+    }
+}
+/* the next shorthand token: a function group rides
+   whole (url()/gradient, spaces and slashes inside
+   the parens included), '/' is its own token, any
+   other token is a whitespace/slash-free run.
+   Returns the token length, 0 at end of value. */
+static int css_bi_token(const char **pp, char *tok,
+                        int cap)
+{
+    const char *q = *pp;
+    int m = 0;
+    while (*q == ' ' || *q == '\t' || *q == '\n' ||
+           *q == '\r')
+        q++;
+    if (!*q) {
+        *pp = q;
+        tok[0] = 0;
+        return 0;
+    }
+    if (*q == '/') {
+        tok[0] = '/';
+        tok[1] = 0;
+        *pp = q + 1;
+        return 1;
+    }
+    {
+        const char *t = q;
+        while (*t && *t != ' ' && *t != '\t' &&
+               *t != '\n' && *t != '\r' && *t != '/' &&
+               *t != '(')
+            t++;
+        if (*t == '(') {
+            int depth = 0;
+            t = q;
+            while (*t && m < cap - 1) {
+                tok[m++] = *t;
+                if (*t == '(')
+                    depth++;
+                else if (*t == ')') {
+                    depth--;
+                    t++;
+                    if (!depth)
+                        break;
+                    continue;
+                }
+                t++;
+            }
+            q = t;
+        } else {
+            while (*q && *q != ' ' && *q != '\t' &&
+                   *q != '\n' && *q != '\r' &&
+                   *q != '/' && m < cap - 1)
+                tok[m++] = *q++;
+        }
+    }
+    tok[m] = 0;
+    *pp = q;
+    return m;
+}
+static int css_bi_parse(struct web_cssdecl *d,
+                        const char *val)
+{
+    struct web_bimg bi;
+    const char *q = val;
+    int src_seen = 0, slice_seen = 0, rep_seen = 0;
+    int slash_done = 0, stage = 0, ntok = 0;
+    int last = 0; /* 1 source 2 slice 3 repeat */
+    int sk[4], sv[4], ns = 0, fill = 0;
+    int wk[4], wv[4], nw = 0;
+    int ok2[4], ov[4], no = 0;
+    int rep[2], nrep = 0;
+    css_bi_initial(&bi);
+    if (s_eq(val, "initial") || s_eq(val, "unset")) {
+        d->has_bisrc = d->has_bislice = 1;
+        d->has_biwidth = d->has_bioutset = 1;
+        d->has_birepeat = 1;
+        d->bi = bi;
+        return 1;
+    }
+    if (s_eq(val, "inherit")) {
+        css_bi_initial(&bi);
+        bi.kind = -2;
+        bi.fill = -2;
+        bi.width_kind[0] = -2;
+        bi.outset_kind[0] = -2;
+        bi.repeat[0] = -2;
+        d->has_bisrc = d->has_bislice = 1;
+        d->has_biwidth = d->has_bioutset = 1;
+        d->has_birepeat = 1;
+        d->bi = bi;
+        return 1;
+    }
+    for (;;) {
+        char tok[256];
+        int milli, cls, rv;
+        if (!css_bi_token(&q, tok, (int)sizeof tok))
+            break;
+        ntok++;
+        if (s_eq(tok, "/")) {
+            if (stage == 0 && last == 2 &&
+                !slash_done) {
+                stage = 1;
+                slash_done = 1;
+                continue;
+            }
+            if (stage == 1) {
+                stage = 2;
+                continue;
+            }
+            return 0;
+        }
+        cls = css_bi_num(tok, &milli);
+        if (stage == 1 &&
+            (cls == 1 || cls == 2 || cls == 3 ||
+             s_eq(tok, "auto"))) {
+            if (nw >= 4)
+                return 0;
+            wk[nw] = s_eq(tok, "auto") ? 3
+                     : cls == 1 ? 0
+                     : cls == 3 ? 1 : 2;
+            wv[nw] = s_eq(tok, "auto") ? 0 : milli;
+            nw++;
+            continue;
+        }
+        if (stage == 2 && (cls == 1 || cls == 3)) {
+            if (no >= 4)
+                return 0;
+            ok2[no] = cls == 1 ? 0 : 1;
+            ov[no] = milli;
+            no++;
+            continue;
+        }
+        if (stage > 0) {
+            /* a non-width/outset token ends the
+               slash group; it is re-read below as
+               a source/repeat component */
+            stage = 0;
+            last = 0;
+        }
+        if (cls == 1 || cls == 2 || s_eq(tok, "fill")) {
+            if (slash_done)
+                return 0;
+            if (slice_seen && last != 2)
+                return 0;
+            slice_seen = 1;
+            last = 2;
+            if (s_eq(tok, "fill")) {
+                if (fill)
+                    return 0;
+                fill = 1;
+            } else {
+                if (ns >= 4)
+                    return 0;
+                sk[ns] = cls == 2 ? 1 : 0;
+                sv[ns] = milli;
+                ns++;
+            }
+            continue;
+        }
+        if ((rv = css_bi_repeat_val(tok)) >= 0) {
+            if (rep_seen && last != 3)
+                return 0;
+            if (nrep >= 2)
+                return 0;
+            rep_seen = 1;
+            last = 3;
+            rep[nrep++] = rv;
+            continue;
+        }
+        if (css_bi_source(&bi, tok)) {
+            if (src_seen)
+                return 0;
+            src_seen = 1;
+            last = 1;
+            continue;
+        }
+        return 0;
+    }
+    if (!ntok)
+        return 0;
+    if (slice_seen && ns == 0)
+        return 0; /* fill with no slice values */
+    if (stage == 1 && nw == 0)
+        return 0; /* trailing slash */
+    if (stage == 2 && no == 0)
+        return 0;
+    if (slice_seen) {
+        css_bi_expand(sk, sv, ns, bi.slice_pct,
+                      bi.slice_val);
+        bi.fill = fill;
+    }
+    if (nw > 0)
+        css_bi_expand(wk, wv, nw, bi.width_kind,
+                      bi.width_val);
+    if (no > 0)
+        css_bi_expand(ok2, ov, no, bi.outset_kind,
+                      bi.outset_val);
+    if (nrep > 0) {
+        bi.repeat[0] = rep[0];
+        bi.repeat[1] = nrep > 1 ? rep[1] : rep[0];
+    }
+    d->has_bisrc = d->has_bislice = 1;
+    d->has_biwidth = d->has_bioutset = 1;
+    d->has_birepeat = 1;
+    d->bi = bi;
+    return 1;
+}
+static void css_bi_longhand(struct web_cssdecl *d,
+                            const char *prop,
+                            const char *val)
+{
+    struct web_bimg bi;
+    const char *q = val;
+    int is_init = s_eq(val, "initial") ||
+                  s_eq(val, "unset");
+    int is_inh = s_eq(val, "inherit");
+    css_bi_initial(&bi);
+    if (s_eq(prop, "border-image-source")) {
+        if (is_init) {
+            d->has_bisrc = 1;
+            d->bi.kind = 0;
+            d->bi.url[0] = 0;
+            d->bi.grad.kind = 0;
+            d->bi.grad.nstop = 0;
+        } else if (is_inh) {
+            d->has_bisrc = 1;
+            d->bi.kind = -2;
+        } else {
+            char tok[256], tok2[64];
+            if (css_bi_token(&q, tok,
+                             (int)sizeof tok) &&
+                !css_bi_token(&q, tok2,
+                              (int)sizeof tok2) &&
+                css_bi_source(&bi, tok)) {
+                d->has_bisrc = 1;
+                d->bi.kind = bi.kind;
+                web_scopy(d->bi.url, bi.url,
+                          (int)sizeof d->bi.url);
+                d->bi.grad = bi.grad;
+            }
+        }
+        return;
+    }
+    if (s_eq(prop, "border-image-slice")) {
+        int sk[4], sv[4], ns = 0, fill = 0, bad = 0;
+        if (is_init || is_inh) {
+            d->has_bislice = 1;
+            if (is_inh)
+                d->bi.fill = -2;
+            else {
+                int i;
+                for (i = 0; i < 4; i++) {
+                    d->bi.slice_val[i] = 100000;
+                    d->bi.slice_pct[i] = 1;
+                }
+                d->bi.fill = 0;
+            }
+            return;
+        }
+        for (;;) {
+            char tok[64];
+            int milli, cls;
+            if (!css_bi_token(&q, tok,
+                              (int)sizeof tok))
+                break;
+            cls = css_bi_num(tok, &milli);
+            if (s_eq(tok, "fill")) {
+                if (fill)
+                    bad = 1;
+                fill = 1;
+            } else if ((cls == 1 || cls == 2) &&
+                       ns < 4) {
+                sk[ns] = cls == 2 ? 1 : 0;
+                sv[ns] = milli;
+                ns++;
+            } else
+                bad = 1;
+        }
+        if (!bad && ns > 0) {
+            d->has_bislice = 1;
+            css_bi_expand(sk, sv, ns, d->bi.slice_pct,
+                          d->bi.slice_val);
+            d->bi.fill = fill;
+        }
+        return;
+    }
+    if (s_eq(prop, "border-image-width") ||
+        s_eq(prop, "border-image-outset")) {
+        int is_w = s_eq(prop, "border-image-width");
+        int kk[4], vv[4], n = 0, bad = 0;
+        if (is_init || is_inh) {
+            if (is_w) {
+                d->has_biwidth = 1;
+                if (is_inh)
+                    d->bi.width_kind[0] = -2;
+                else {
+                    int i;
+                    for (i = 0; i < 4; i++) {
+                        d->bi.width_kind[i] = 0;
+                        d->bi.width_val[i] = 1000;
+                    }
+                }
+            } else {
+                d->has_bioutset = 1;
+                if (is_inh)
+                    d->bi.outset_kind[0] = -2;
+                else {
+                    int i;
+                    for (i = 0; i < 4; i++) {
+                        d->bi.outset_kind[i] = 0;
+                        d->bi.outset_val[i] = 0;
+                    }
+                }
+            }
+            return;
+        }
+        for (;;) {
+            char tok[64];
+            int milli, cls;
+            if (!css_bi_token(&q, tok,
+                              (int)sizeof tok))
+                break;
+            cls = css_bi_num(tok, &milli);
+            if (is_w && s_eq(tok, "auto") && n < 4) {
+                kk[n] = 3;
+                vv[n] = 0;
+                n++;
+            } else if (n < 4 &&
+                       (cls == 1 || cls == 3 ||
+                        (is_w && cls == 2))) {
+                kk[n] = cls == 1 ? 0
+                        : cls == 3 ? 1 : 2;
+                vv[n] = milli;
+                n++;
+            } else
+                bad = 1;
+        }
+        if (!bad && n > 0) {
+            if (is_w) {
+                d->has_biwidth = 1;
+                css_bi_expand(kk, vv, n,
+                              d->bi.width_kind,
+                              d->bi.width_val);
+            } else {
+                d->has_bioutset = 1;
+                css_bi_expand(kk, vv, n,
+                              d->bi.outset_kind,
+                              d->bi.outset_val);
+            }
+        }
+        return;
+    }
+    if (s_eq(prop, "border-image-repeat")) {
+        int rep[2], nrep = 0, bad = 0;
+        if (is_init || is_inh) {
+            d->has_birepeat = 1;
+            if (is_inh)
+                d->bi.repeat[0] = -2;
+            else
+                d->bi.repeat[0] = d->bi.repeat[1] = 0;
+            return;
+        }
+        for (;;) {
+            char tok[64];
+            int rv;
+            if (!css_bi_token(&q, tok,
+                              (int)sizeof tok))
+                break;
+            rv = css_bi_repeat_val(tok);
+            if (rv >= 0 && nrep < 2)
+                rep[nrep++] = rv;
+            else
+                bad = 1;
+        }
+        if (!bad && nrep > 0) {
+            d->has_birepeat = 1;
+            d->bi.repeat[0] = rep[0];
+            d->bi.repeat[1] =
+                nrep > 1 ? rep[1] : rep[0];
+        }
+    }
+}
+
 /* CSSOUTLINE-S1: outline parse. The shorthand is
    <width> || <style> || <color> in any order
    (omitted parts reset to their initials: medium
@@ -40395,6 +40956,15 @@ static void css_apply_decl(struct web_cssdecl *d,
                s_eq(prop, "outline-color") ||
                s_eq(prop, "outline-offset")) {
         css_outline_longhand(d, prop, val);
+    } else if (s_eq(prop, "border-image")) {
+        /* BORDERIMG-S1 */
+        css_bi_parse(d, val);
+    } else if (s_eq(prop, "border-image-source") ||
+               s_eq(prop, "border-image-slice") ||
+               s_eq(prop, "border-image-width") ||
+               s_eq(prop, "border-image-outset") ||
+               s_eq(prop, "border-image-repeat")) {
+        css_bi_longhand(d, prop, val);
     } else if (s_eq(prop, "background-color") ||
                s_eq(prop, "background") ||
                s_eq(prop, "background-image")) {
@@ -43075,6 +43645,9 @@ enum {
     CSP_TSHADOW, /* CSSTEXTSHADOW-S1 */
     CSP_OW, CSP_OSTYLE, CSP_OCOLOR, CSP_OOFF,
     /* CSSOUTLINE-S1: per longhand */
+    CSP_BISRC, CSP_BISLICE, CSP_BIWIDTH,
+    CSP_BIOUTSET, CSP_BIREPEAT,
+    /* BORDERIMG-S1: per longhand */
     CSP_N
 };
 /* CSS-S5: the font-size resolution bases for the
@@ -43089,6 +43662,10 @@ static int g_casc_par_fs, g_casc_root_fs;
 static int g_casc_par_ow, g_casc_par_ostyle;
 static int g_casc_par_ooff, g_casc_par_ocur;
 static u32 g_casc_par_orgba;
+/* BORDERIMG-S1: the parent's computed border-image,
+   stashed for the inherit keyword (the same shape
+   as the outline stash above) */
+static struct web_bimg g_casc_par_bi;
 static int g_web_root_fs = 36000;
 static void css_apply(struct web_cstyle *st,
                       const struct web_cssdecl *d, int spec,
@@ -43603,6 +44180,86 @@ static void css_apply(struct web_cstyle *st,
                        : d->ooff;
         specs[CSP_OOFF] = spec;
     }
+    /* BORDERIMG-S1: source/slice/width/outset/
+       repeat cascade one by one, so a longhand in
+       one rule and the shorthand in another
+       resolve per part by specificity; the
+       inherit sentinels take the parent stash */
+    if (d->has_bisrc && spec >= specs[CSP_BISRC]) {
+        if (d->bi.kind == -2) {
+            st->bi.kind = g_casc_par_bi.kind;
+            web_scopy(st->bi.url, g_casc_par_bi.url,
+                      (int)sizeof st->bi.url);
+            st->bi.grad = g_casc_par_bi.grad;
+        } else {
+            st->bi.kind = d->bi.kind;
+            web_scopy(st->bi.url, d->bi.url,
+                      (int)sizeof st->bi.url);
+            st->bi.grad = d->bi.grad;
+        }
+        specs[CSP_BISRC] = spec;
+    }
+    if (d->has_bislice &&
+        spec >= specs[CSP_BISLICE]) {
+        int li;
+        if (d->bi.fill == -2) {
+            for (li = 0; li < 4; li++) {
+                st->bi.slice_val[li] =
+                    g_casc_par_bi.slice_val[li];
+                st->bi.slice_pct[li] =
+                    g_casc_par_bi.slice_pct[li];
+            }
+            st->bi.fill = g_casc_par_bi.fill;
+        } else {
+            for (li = 0; li < 4; li++) {
+                st->bi.slice_val[li] =
+                    d->bi.slice_val[li];
+                st->bi.slice_pct[li] =
+                    d->bi.slice_pct[li];
+            }
+            st->bi.fill = d->bi.fill;
+        }
+        specs[CSP_BISLICE] = spec;
+    }
+    if (d->has_biwidth &&
+        spec >= specs[CSP_BIWIDTH]) {
+        int li;
+        const struct web_bimg *src =
+            d->bi.width_kind[0] == -2
+                ? &g_casc_par_bi : &d->bi;
+        for (li = 0; li < 4; li++) {
+            st->bi.width_kind[li] =
+                src->width_kind[li];
+            st->bi.width_val[li] =
+                src->width_val[li];
+        }
+        specs[CSP_BIWIDTH] = spec;
+    }
+    if (d->has_bioutset &&
+        spec >= specs[CSP_BIOUTSET]) {
+        int li;
+        const struct web_bimg *src =
+            d->bi.outset_kind[0] == -2
+                ? &g_casc_par_bi : &d->bi;
+        for (li = 0; li < 4; li++) {
+            st->bi.outset_kind[li] =
+                src->outset_kind[li];
+            st->bi.outset_val[li] =
+                src->outset_val[li];
+        }
+        specs[CSP_BIOUTSET] = spec;
+    }
+    if (d->has_birepeat &&
+        spec >= specs[CSP_BIREPEAT]) {
+        if (d->bi.repeat[0] == -2) {
+            st->bi.repeat[0] = g_casc_par_bi.repeat[0];
+            st->bi.repeat[1] = g_casc_par_bi.repeat[1];
+        } else {
+            st->bi.repeat[0] = d->bi.repeat[0];
+            st->bi.repeat[1] = d->bi.repeat[1];
+        }
+        specs[CSP_BIREPEAT] = spec;
+    }
 }
 
 /* HOUDINI-S1: var() substitution over declaration text.
@@ -43834,6 +44491,17 @@ static void houd_box_init(struct web_box *B,
                                       (u32)PX(226, 232,
                                               240))
                    : st->orgba;
+    /* BORDERIMG-S1: border-image snapshot; a url()
+       source registers in the shared image
+       registry (node -2, deduped by resolved URL)
+       exactly like a background layer, so the
+       fetch gates (CSP img-src, PNA, no-cors
+       image dest, COEP/CORP, cookie suppression)
+       are the image pipeline's own */
+    B->bi = st->bi;
+    B->bipic = st->bi.kind == 1
+                   ? web_bg_register(st->bi.url)
+                   : -1;
 }
 
 /* the computed style for one element: inheritance from the
@@ -43907,6 +44575,15 @@ static void web_cascade(const struct sel_ops *ops, int h,
     out->ooff = 0;
     out->ocur = 1;
     out->orgba = 0xFF000000u;
+    /* BORDERIMG-S1: stash the parent border-image
+       for inherit (the root frame's zeroed tail is
+       the initial value, not a declared one); the
+       element's own starts initial */
+    if (g_web_sp > 0)
+        g_casc_par_bi = par->bi;
+    else
+        css_bi_initial(&g_casc_par_bi);
+    css_bi_initial(&out->bi);
     out->mt = 0;
     out->mb = 0;
     out->hidden = 0;
@@ -45589,6 +46266,7 @@ static void web_frame_push(const char *name,
              css_rad_any_st(st) ||
              (st->ow > 0 && st->ostyle != 0 &&
               st->ostyle != 10) ||
+             st->bi.kind != 0 ||
              fr->posidx >= 0) &&
             g_web_nboxes < WEB_BOX_MAX) {
             /* CSS-S6: a positioned element always gets
@@ -58026,6 +58704,128 @@ static int grad_serialize(const struct web_grad *g,
     grad_serialize_at(g, buf, cap, &o);
     return 0;
 }
+/* BORDERIMG-S1: border-image computed
+   serialization, Chrome's shape: the shorthand
+   is "<source> <slice> / <width> / <outset>
+   <repeat>" with every part present (the default
+   reads none 100% / 1 / 0 stretch); each
+   four-side list minimises like a box list (drop
+   left when it equals right, then bottom when it
+   equals top, then right when it equals top);
+   slice appends fill, repeat is one keyword when
+   both axes agree. */
+static void bi_ser_milli(char *buf, int cap, int *o,
+                         int milli)
+{
+    int whole = milli / 1000, rem = milli % 1000;
+    grad_ser_num(buf, cap, o, whole);
+    if (rem) {
+        char fr[5];
+        fr[0] = '.';
+        fr[1] = (char)('0' + rem / 100);
+        fr[2] = (char)('0' + rem / 10 % 10);
+        fr[3] = (char)('0' + rem % 10);
+        fr[4] = 0;
+        if (fr[3] == '0') {
+            fr[3] = 0;
+            if (fr[2] == '0')
+                fr[2] = 0;
+        }
+        grad_ser_add(buf, cap, o, fr);
+    }
+}
+static int bi_ser_count(const int *kinds,
+                        const int *vals)
+{
+    int n = 4;
+    if (kinds[3] == kinds[1] && vals[3] == vals[1])
+        n = 3;
+    if (n == 3 && kinds[2] == kinds[0] &&
+        vals[2] == vals[0])
+        n = 2;
+    if (n == 2 && kinds[1] == kinds[0] &&
+        vals[1] == vals[0])
+        n = 1;
+    return n;
+}
+static void bi_ser_source(const struct web_bimg *bi,
+                          char *buf, int cap, int *o)
+{
+    if (bi->kind == 1) {
+        grad_ser_add(buf, cap, o, "url(\"");
+        grad_ser_add(buf, cap, o, bi->url);
+        grad_ser_add(buf, cap, o, "\")");
+    } else if (bi->kind == 2) {
+        grad_serialize_at(&bi->grad, buf, cap, o);
+    } else
+        grad_ser_add(buf, cap, o, "none");
+}
+static void bi_ser_slice(const struct web_bimg *bi,
+                         char *buf, int cap, int *o)
+{
+    int n = bi_ser_count(bi->slice_pct,
+                         bi->slice_val);
+    int i;
+    for (i = 0; i < n; i++) {
+        if (i > 0)
+            grad_ser_add(buf, cap, o, " ");
+        bi_ser_milli(buf, cap, o, bi->slice_val[i]);
+        if (bi->slice_pct[i])
+            grad_ser_add(buf, cap, o, "%");
+    }
+    if (bi->fill)
+        grad_ser_add(buf, cap, o, " fill");
+}
+static void bi_ser_width(const struct web_bimg *bi,
+                         char *buf, int cap, int *o)
+{
+    int n = bi_ser_count(bi->width_kind,
+                         bi->width_val);
+    int i;
+    for (i = 0; i < n; i++) {
+        if (i > 0)
+            grad_ser_add(buf, cap, o, " ");
+        if (bi->width_kind[i] == 3) {
+            grad_ser_add(buf, cap, o, "auto");
+            continue;
+        }
+        bi_ser_milli(buf, cap, o, bi->width_val[i]);
+        if (bi->width_kind[i] == 1)
+            grad_ser_add(buf, cap, o, "px");
+        else if (bi->width_kind[i] == 2)
+            grad_ser_add(buf, cap, o, "%");
+    }
+}
+static void bi_ser_outset(const struct web_bimg *bi,
+                          char *buf, int cap, int *o)
+{
+    int n = bi_ser_count(bi->outset_kind,
+                         bi->outset_val);
+    int i;
+    for (i = 0; i < n; i++) {
+        if (i > 0)
+            grad_ser_add(buf, cap, o, " ");
+        bi_ser_milli(buf, cap, o,
+                     bi->outset_val[i]);
+        if (bi->outset_kind[i] == 1)
+            grad_ser_add(buf, cap, o, "px");
+    }
+}
+static void bi_ser_repeat(const struct web_bimg *bi,
+                          char *buf, int cap, int *o)
+{
+    static const char *names[4] = {
+        "stretch", "repeat", "round", "space"
+    };
+    int r0 = bi->repeat[0], r1 = bi->repeat[1];
+    if (r0 < 0 || r0 > 3) r0 = 0;
+    if (r1 < 0 || r1 > 3) r1 = 0;
+    grad_ser_add(buf, cap, o, names[r0]);
+    if (r1 != r0) {
+        grad_ser_add(buf, cap, o, " ");
+        grad_ser_add(buf, cap, o, names[r1]);
+    }
+}
 int dom_computed(int n, const char *prop, char *buf,
                  int cap)
 {
@@ -58395,6 +59195,39 @@ int dom_computed(int n, const char *prop, char *buf,
                                                : "px");
                 }
             }
+        }
+        return 0;
+    } else if (s_eq(prop, "border-image") ||
+               s_eq(prop, "border-image-source") ||
+               s_eq(prop, "border-image-slice") ||
+               s_eq(prop, "border-image-width") ||
+               s_eq(prop, "border-image-outset") ||
+               s_eq(prop, "border-image-repeat")) {
+        /* BORDERIMG-S1: see bi_ser_* above */
+        int o = 0;
+        buf[0] = 0;
+        if (s_eq(prop, "border-image-source")) {
+            bi_ser_source(&st.bi, buf, cap, &o);
+        } else if (s_eq(prop, "border-image-slice")) {
+            bi_ser_slice(&st.bi, buf, cap, &o);
+        } else if (s_eq(prop, "border-image-width")) {
+            bi_ser_width(&st.bi, buf, cap, &o);
+        } else if (s_eq(prop,
+                        "border-image-outset")) {
+            bi_ser_outset(&st.bi, buf, cap, &o);
+        } else if (s_eq(prop,
+                        "border-image-repeat")) {
+            bi_ser_repeat(&st.bi, buf, cap, &o);
+        } else {
+            bi_ser_source(&st.bi, buf, cap, &o);
+            grad_ser_add(buf, cap, &o, " ");
+            bi_ser_slice(&st.bi, buf, cap, &o);
+            grad_ser_add(buf, cap, &o, " / ");
+            bi_ser_width(&st.bi, buf, cap, &o);
+            grad_ser_add(buf, cap, &o, " / ");
+            bi_ser_outset(&st.bi, buf, cap, &o);
+            grad_ser_add(buf, cap, &o, " ");
+            bi_ser_repeat(&st.bi, buf, cap, &o);
         }
         return 0;
     } else if (s_eq(prop, "outline") ||
@@ -81997,6 +82830,436 @@ static void web_paint_outline(struct web_box *B,
         }
     }
 }
+/* BORDERIMG-S1: paint the box's border-image -
+   the nine-slice. The border-image area is the
+   border box grown by the outset on each side
+   (number = a multiple of the border width,
+   length = px); the width values are the four
+   side thicknesses inside it (number x border
+   width, length, percent of the area dimension,
+   auto = the border width - the stated subset;
+   Chrome's auto is the slice's intrinsic size),
+   scaled down proportionally when opposite
+   widths overflow the area. The source (the
+   decoded url() image, or the gradient generated
+   at the area size) is cut by the slice offsets
+   (number = source px, percent of the source
+   dimension, opposite slices scaled down when
+   they overflow): corners stretch into the area
+   corners, edges tile along their axis by the
+   repeat mode (stretch / repeat centred and
+   clipped / round rescaled to a whole tile
+   count / space with the slack as gaps, a lone
+   tile centred, too-small space stretching -
+   stated) with the cross axis stretched to the
+   side thickness and the tile's natural length
+   scaled by the thickness ratio, and the centre
+   paints only under fill. Coverage scales by
+   the source alpha and the box opacity, and the
+   whole image clips to the border-radius curve
+   grown by the outset (the SDF mask). A source
+   that is none, still loading or blocked (CSP
+   img-src and the rest of the image gates) does
+   not paint and the ordinary border paints
+   instead - the spec fallback; a paintable
+   source replaces the border paint. Vertical
+   paint clips to [cy0,cy1) like the shadows.
+   Layout and hit testing never see it. */
+static int web_bi_available(struct web_box *B)
+{
+    if (B->bi.kind == 2)
+        return B->bi.grad.nstop >= 2;
+    if (B->bi.kind == 1)
+        return B->bipic >= 0 &&
+               B->bipic < g_web_nimg &&
+               web_imgs[B->bipic].state == 1 &&
+               web_imgs[B->bipic].w > 0 &&
+               web_imgs[B->bipic].h > 0;
+    return 0;
+}
+struct web_bi_ctx {
+    struct web_box *B;
+    const struct web_img *im; /* url source */
+    int iw, ih;               /* source size */
+    int dx, dy, ccx, ccy, rmax; /* gradient */
+    long denom;
+    int cy0, cy1;
+};
+static u32 web_bi_sample(struct web_bi_ctx *C,
+                         int sx, int sy)
+{
+    if (C->im) {
+        u32 v = web_png_pool[C->im->off +
+                             C->im->cur *
+                                 C->im->w *
+                                 C->im->h +
+                             sy * C->im->w + sx];
+        return 0xFF000000u |
+               PX((((v >> 11) & 31) << 3) |
+                      (((v >> 11) & 31) >> 2),
+                  (((v >> 5) & 63) << 2) |
+                      (((v >> 5) & 63) >> 4),
+                  ((v & 31) << 3) | ((v & 31) >> 2));
+    }
+    {
+        /* the gradient at (sx, sy) of the
+           area-sized generated image - the
+           web_paint_grad_tile math, one pixel */
+        const struct web_grad *g = &C->B->bi.grad;
+        int t, i, a, r, gg, b;
+        u32 c0, c1;
+        if (g->kind == 1 || g->kind == 3) {
+            long X = 2L * sx - (C->iw - 1);
+            long Y = 2L * sy - (C->ih - 1);
+            t = 500 + (int)(500L *
+                            (X * C->dx + Y * C->dy) /
+                            C->denom);
+        } else if (g->kind == 5 || g->kind == 6) {
+            t = grad_conic_permille(sx - C->ccx,
+                                    sy - C->ccy) -
+                (g->ang * 1000 + 180) / 360;
+            if (t < 0)
+                t += 1000;
+        } else if (g->shape == 1) {
+            int ddx = sx - C->ccx, ddy = sy - C->ccy;
+            t = (int)isqrt64((u64)(ddx * ddx) +
+                             (u64)(ddy * ddy)) *
+                1000 / C->rmax;
+        } else {
+            long nx = (long)(sx - C->ccx) * 2000 /
+                      C->iw;
+            long ny = (long)(sy - C->ccy) * 2000 /
+                      C->ih;
+            t = (int)isqrt64((u64)(nx * nx) +
+                             (u64)(ny * ny));
+        }
+        if (g->kind == 3 || g->kind == 4 ||
+            g->kind == 6) {
+            int per = g->stop_pos[g->nstop - 1] -
+                      g->stop_pos[0];
+            if (per > 0) {
+                t = (t - g->stop_pos[0]) % per;
+                if (t < 0)
+                    t += per;
+                t += g->stop_pos[0];
+            }
+        }
+        if (t <= g->stop_pos[0]) {
+            c0 = c1 = g->stop_col[0];
+            i = 0;
+            t = g->stop_pos[0];
+        } else if (t >= g->stop_pos[g->nstop - 1]) {
+            c0 = c1 = g->stop_col[g->nstop - 1];
+            i = g->nstop - 2;
+            t = g->stop_pos[g->nstop - 1];
+        } else {
+            i = 0;
+            while (i < g->nstop - 2 &&
+                   t >= g->stop_pos[i + 1])
+                i++;
+            c0 = g->stop_col[i];
+            c1 = g->stop_col[i + 1];
+        }
+        {
+            int span = g->stop_pos[i + 1] -
+                       g->stop_pos[i];
+            int f = span > 0
+                        ? (t - g->stop_pos[i]) *
+                              1000 / span
+                        : 1000;
+            int a0 = (int)(c0 >> 24);
+            int a1 = (int)(c1 >> 24);
+            int pr, pg, pb;
+            if (f < 0) f = 0;
+            if (f > 1000) f = 1000;
+            a = a0 + (a1 - a0) * f / 1000;
+            if (a <= 0)
+                return 0;
+            pr = (int)((c0 >> 16) & 255) * a0 / 255 +
+                 ((int)((c1 >> 16) & 255) * a1 / 255 -
+                  (int)((c0 >> 16) & 255) * a0 /
+                      255) *
+                     f / 1000;
+            pg = (int)((c0 >> 8) & 255) * a0 / 255 +
+                 ((int)((c1 >> 8) & 255) * a1 / 255 -
+                  (int)((c0 >> 8) & 255) * a0 /
+                      255) *
+                     f / 1000;
+            pb = (int)(c0 & 255) * a0 / 255 +
+                 ((int)(c1 & 255) * a1 / 255 -
+                  (int)(c0 & 255) * a0 / 255) *
+                     f / 1000;
+            r = pr * 255 / a;
+            gg = pg * 255 / a;
+            b = pb * 255 / a;
+            if (r > 255) r = 255;
+            if (gg > 255) gg = 255;
+            if (b > 255) b = 255;
+        }
+        return ((u32)a << 24) | PX(r, gg, b);
+    }
+}
+/* one axis of one region: dest offset u of dlen
+   -> source offset of slen, or -1 for a space
+   gap. tile is the natural tile length in dest
+   px for the tiling modes. */
+static int web_bi_axis(int u, int dlen, int slen,
+                       int mode, int tile)
+{
+    if (dlen <= 0 || slen <= 0)
+        return -1;
+    if (mode == 0 || tile <= 0)
+        return u * slen / dlen;
+    if (mode == 1) { /* repeat, centred */
+        int n = (dlen + tile - 1) / tile;
+        int start = (dlen - n * tile) / 2;
+        int pos = u - start;
+        return (pos % tile) * slen / tile;
+    }
+    if (mode == 2) { /* round */
+        int n = (dlen + tile / 2) / tile;
+        if (n < 1)
+            n = 1;
+        return (int)(((long)(u * n % dlen) * slen) /
+                     dlen);
+    }
+    /* space */
+    {
+        int n = dlen / tile;
+        int k;
+        if (n <= 0)
+            return u * slen / dlen;
+        if (n == 1) {
+            int start = (dlen - tile) / 2;
+            if (u < start || u >= start + tile)
+                return -1;
+            return (u - start) * slen / tile;
+        }
+        for (k = 0; k < n; k++) {
+            int start = k * tile +
+                        (dlen - n * tile) * k /
+                            (n - 1);
+            if (u >= start && u < start + tile)
+                return (u - start) * slen / tile;
+        }
+        return -1;
+    }
+}
+static void web_bi_region(struct web_bi_ctx *C,
+                          int dx, int dy, int dw,
+                          int dh, int sx, int sy,
+                          int sw, int sh, int modex,
+                          int modey)
+{
+    int x0, x1, y0, y1, x, y, tilex, tiley;
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
+        return;
+    tilex = modex == 0 ? dw : sw * dh / sh;
+    tiley = modey == 0 ? dh : sh * dw / sw;
+    if (tilex < 1) tilex = 1;
+    if (tiley < 1) tiley = 1;
+    x0 = dx < 0 ? 0 : dx;
+    x1 = dx + dw > UI_W ? UI_W : dx + dw;
+    y0 = dy < C->cy0 ? C->cy0 : dy;
+    y1 = dy + dh > C->cy1 ? C->cy1 : dy + dh;
+    for (y = y0; y < y1; y++) {
+        int ry = web_bi_axis(y - dy, dh, sh, modey,
+                             tiley);
+        if (ry < 0)
+            continue;
+        for (x = x0; x < x1; x++) {
+            int rx = web_bi_axis(x - dx, dw, sw,
+                                 modex, tilex);
+            u32 rgba;
+            int a, cov;
+            if (rx < 0)
+                continue;
+            rgba = web_bi_sample(C, sx + rx,
+                                 sy + ry);
+            a = (int)(rgba >> 24);
+            if (a <= 0)
+                continue;
+            cov = a * C->B->op * 256 / (100 * 255);
+            if (cov > 256)
+                cov = 256;
+            blend_px(x, y, rgba & 0xFFFFFFu, cov);
+        }
+    }
+}
+static void web_paint_border_image(struct web_box *B,
+                                   int bx, int by,
+                                   int bh, int cy0,
+                                   int cy1)
+{
+    struct web_bi_ctx C;
+    const struct web_bimg *bi = &B->bi;
+    int out[4], wid[4], sl[4];
+    int ax, ay, aw, ah, i;
+    if (!web_bi_available(B) || B->op <= 0)
+        return;
+    C.B = B;
+    C.cy0 = cy0;
+    C.cy1 = cy1;
+    C.im = bi->kind == 1 ? &web_imgs[B->bipic] : 0;
+    for (i = 0; i < 4; i++) {
+        out[i] = bi->outset_kind[i] == 1
+                     ? bi->outset_val[i] / 1000
+                     : (int)(((long)bi->outset_val[i] *
+                              B->bw + 500) /
+                             1000);
+        if (out[i] > 1024)
+            out[i] = 1024;
+        if (out[i] < 0)
+            out[i] = 0;
+    }
+    ax = bx - out[3];
+    ay = by - out[0];
+    aw = B->w + out[3] + out[1];
+    ah = bh + out[0] + out[2];
+    if (aw <= 0 || ah <= 0)
+        return;
+    C.iw = C.im ? C.im->w : aw;
+    C.ih = C.im ? C.im->h : ah;
+    if (!C.im) {
+        const struct web_grad *g = &bi->grad;
+        C.dx = C.dy = 0;
+        C.denom = 1;
+        C.ccx = g->cx_pct * (aw - 1) / 100;
+        C.ccy = g->cy_pct * (ah - 1) / 100;
+        if (g->kind == 1 || g->kind == 3) {
+            int sn, cs;
+            if (g->ang == 0) { C.dx = 0; C.dy = -1000; }
+            else if (g->ang == 90) {
+                C.dx = 1000; C.dy = 0;
+            } else if (g->ang == 180) {
+                C.dx = 0; C.dy = 1000;
+            } else if (g->ang == 270) {
+                C.dx = -1000; C.dy = 0;
+            } else {
+                sincos_deg(g->ang, &sn, &cs);
+                C.dx = sn;
+                C.dy = -cs;
+            }
+            C.denom = (long)(C.dx < 0 ? -C.dx : C.dx) *
+                          aw +
+                      (long)(C.dy < 0 ? -C.dy : C.dy) *
+                          ah;
+            if (C.denom <= 0)
+                return;
+        } else {
+            int fx = C.ccx > aw - 1 - C.ccx
+                         ? C.ccx
+                         : aw - 1 - C.ccx;
+            int fy = C.ccy > ah - 1 - C.ccy
+                         ? C.ccy
+                         : ah - 1 - C.ccy;
+            C.rmax = (int)isqrt64((u64)fx * fx +
+                                  (u64)fy * fy);
+            if (C.rmax < 1)
+                C.rmax = 1;
+        }
+    }
+    for (i = 0; i < 4; i++) {
+        int dim = (i == 0 || i == 2) ? ah : aw;
+        if (bi->width_kind[i] == 3)
+            wid[i] = B->bw;
+        else if (bi->width_kind[i] == 1)
+            wid[i] = bi->width_val[i] / 1000;
+        else if (bi->width_kind[i] == 2)
+            wid[i] = (int)(((long)dim *
+                            bi->width_val[i] + 50000) /
+                           100000);
+        else
+            wid[i] = (int)(((long)bi->width_val[i] *
+                            B->bw + 500) /
+                           1000);
+        if (wid[i] < 0)
+            wid[i] = 0;
+    }
+    /* opposite widths overflowing the area scale
+       down proportionally (the spec rule) */
+    if (wid[3] + wid[1] > aw && wid[3] + wid[1] > 0) {
+        wid[3] = wid[3] * aw / (wid[3] + wid[1]);
+        wid[1] = aw - wid[3];
+    }
+    if (wid[0] + wid[2] > ah && wid[0] + wid[2] > 0) {
+        wid[0] = wid[0] * ah / (wid[0] + wid[2]);
+        wid[2] = ah - wid[0];
+    }
+    for (i = 0; i < 4; i++) {
+        int dim = (i == 0 || i == 2) ? C.ih : C.iw;
+        sl[i] = bi->slice_pct[i]
+                    ? (int)(((long)dim *
+                             bi->slice_val[i] +
+                             50000) /
+                            100000)
+                    : (bi->slice_val[i] + 500) / 1000;
+        if (sl[i] < 0)
+            sl[i] = 0;
+    }
+    if (sl[3] + sl[1] > C.iw && sl[3] + sl[1] > 0) {
+        sl[3] = sl[3] * C.iw / (sl[3] + sl[1]);
+        sl[1] = C.iw - sl[3];
+    }
+    if (sl[0] + sl[2] > C.ih && sl[0] + sl[2] > 0) {
+        sl[0] = sl[0] * C.ih / (sl[0] + sl[2]);
+        sl[2] = C.ih - sl[0];
+    }
+    /* the radius curve, grown by the outset */
+    if (css_rad_any_box(B)) {
+        int rad[4][2], orad[4][2], ci;
+        static const int cxo[4] = {3, 1, 1, 3};
+        static const int cyo[4] = {0, 0, 2, 2};
+        web_rad_resolve(B, B->w, bh, rad);
+        for (ci = 0; ci < 4; ci++) {
+            orad[ci][0] = rad[ci][0] + out[cxo[ci]];
+            orad[ci][1] = rad[ci][1] + out[cyo[ci]];
+        }
+        web_rad_mask_build(ax, ay, aw, ah, orad, 0,
+                           0);
+        g_rad_mask_on = 1;
+    }
+    /* corners */
+    web_bi_region(&C, ax, ay, wid[3], wid[0], 0, 0,
+                  sl[3], sl[0], 0, 0);
+    web_bi_region(&C, ax + aw - wid[1], ay, wid[1],
+                  wid[0], C.iw - sl[1], 0, sl[1],
+                  sl[0], 0, 0);
+    web_bi_region(&C, ax + aw - wid[1],
+                  ay + ah - wid[2], wid[1], wid[2],
+                  C.iw - sl[1], C.ih - sl[2], sl[1],
+                  sl[2], 0, 0);
+    web_bi_region(&C, ax, ay + ah - wid[2], wid[3],
+                  wid[2], 0, C.ih - sl[2], sl[3],
+                  sl[2], 0, 0);
+    /* edges */
+    web_bi_region(&C, ax + wid[3], ay,
+                  aw - wid[3] - wid[1], wid[0],
+                  sl[3], 0, C.iw - sl[3] - sl[1],
+                  sl[0], bi->repeat[0], 0);
+    web_bi_region(&C, ax + wid[3], ay + ah - wid[2],
+                  aw - wid[3] - wid[1], wid[2],
+                  sl[3], C.ih - sl[2],
+                  C.iw - sl[3] - sl[1], sl[2],
+                  bi->repeat[0], 0);
+    web_bi_region(&C, ax, ay + wid[0], wid[3],
+                  ah - wid[0] - wid[2], 0, sl[0],
+                  sl[3], C.ih - sl[0] - sl[2], 0,
+                  bi->repeat[1]);
+    web_bi_region(&C, ax + aw - wid[1], ay + wid[0],
+                  wid[1], ah - wid[0] - wid[2],
+                  C.iw - sl[1], sl[0], sl[1],
+                  C.ih - sl[0] - sl[2], 0,
+                  bi->repeat[1]);
+    /* centre, fill only */
+    if (bi->fill)
+        web_bi_region(&C, ax + wid[3], ay + wid[0],
+                      aw - wid[3] - wid[1],
+                      ah - wid[0] - wid[2], sl[3],
+                      sl[0], C.iw - sl[3] - sl[1],
+                      C.ih - sl[0] - sl[2], 0, 0);
+    g_rad_mask_on = 0;
+}
 static void web_paint_box_rec(struct web_box *B)
 {
     int bx, by, bh, oby, obh;
@@ -82144,7 +83407,11 @@ static void web_paint_box_rec(struct web_box *B)
     if (B->nshadow > 0)
         web_paint_shadows(B, bx, oby - sh_sy, obh,
                           sh_cy0, sh_cy1, 1);
-    if (B->bw > 0 && B->bc >= 0) {
+    /* BORDERIMG-S1: a paintable border-image
+       replaces the border paint; an unavailable
+       source falls back to it (the spec rule) */
+    if (B->bw > 0 && B->bc >= 0 &&
+        !web_bi_available(B)) {
         u32 bc = (u32)B->bc;
         if (css_rad_any_box(B)) {
             /* CSSRAD-S1: the border is the ring
@@ -82168,6 +83435,25 @@ static void web_paint_box_rec(struct web_box *B)
             fill_rect_op(bx + B->w - B->bw, by, B->bw,
                          bh, bc, B->op);
         }
+    }
+    /* BORDERIMG-S1: the border-image where the
+       border would paint (over the background and
+       inset shadows, under the outline and the
+       content lines); geometry is the unclipped
+       box, clipped to the viewport/iframe band
+       like the shadows */
+    if (web_bi_available(B)) {
+        int bcy0 = WEB_TOP, bcy1 = WEB_BOT, bsy = 0;
+        int ci = frame_clip_for_line(B->l0);
+        if (ci >= 0) {
+            bsy = g_fclip[ci].sy;
+            if (g_fclip[ci].cy0 > bcy0)
+                bcy0 = g_fclip[ci].cy0;
+            if (g_fclip[ci].cy1 < bcy1)
+                bcy1 = g_fclip[ci].cy1;
+        }
+        web_paint_border_image(B, bx, oby - bsy, obh,
+                               bcy0, bcy1);
     }
     /* CSSOUTLINE-S1: the outline over the border
        (box-record order - later boxes/lines paint
@@ -90588,6 +91874,14 @@ pwa_page_area:
                                 if (B->ow > 0 &&
                                     B->ostyle != 0 &&
                                     B->ostyle != 10)
+                                    clipset = 1;
+                                /* BORDERIMG-S1: the
+                                   nine-slice paints
+                                   in the box pass;
+                                   the line rect
+                                   would cover its
+                                   inner part */
+                                if (B->bi.kind != 0)
                                     clipset = 1;
                                 if (clipset ||
                                     (L->bg_op < 100 &&
